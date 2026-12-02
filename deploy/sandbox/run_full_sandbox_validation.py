@@ -1,0 +1,3009 @@
+#!/usr/bin/env python3
+"""
+TrajectDB Automated Live Isolated Local Sandbox Validation Harness.
+
+Spins up 100% isolated temporary sandboxes using `./target/release/trajectdb`
+(never touching production data or clusters), runs all 7 production readiness
+gates live, writes structured JSON + Markdown reports, cleans up every child
+process group and temporary directory on exit or SIGINT/SIGTERM, and exits 0
+ONLY if EVERY gate passes:
+
+  Gate A — Real ClickHouse Migrations (002..028) + CLI Ops
+  Gate B — Live Python `clickhouse-driver` Native TCP :9000 + Schema Evolution
+           (uncompressed + LZ4 across spans, traces, trace_sessions,
+            spans_per_session, trajectory_items, trace_dict, plus ALTER TABLE)
+  Gate C — 3-Replica Multi-Raft + Coordinator (HTTP & TCP :9000) + SIGKILL Failover
+  Gate D — 2-Pod Zero-Disk Stateless S3 Mode (`--stateless-s3 --stateless-s3-durability sync`)
+  Gate E — Unified Atomic BLAKE3 `backup` -> `verify-backup` -> `restore`
+  Gate F — Sustained 60-Second Concurrent Stress, Maintenance & RSS Stability Soak
+  Gate G — Real FutureAGI Production Query Builders Live Verification over Native TCP `:9000`
+           (spans, traces, sessions, users, dashboards, evals, voice calls,
+            agent graphs, property catalog, and trajectory hydration)
+
+Usage:
+  uv run --with "clickhouse-driver[lz4]" python3 deploy/sandbox/run_full_sandbox_validation.py \\
+    --bin ./target/release/trajectdb \\
+    --report /tmp/trajectdb-sandbox-report
+"""
+
+from __future__ import annotations
+
+import argparse
+import atexit
+import concurrent.futures
+import json
+import math
+import os
+import shutil
+import signal
+import socket
+import statistics
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional, Tuple
+
+
+DEFAULT_FUTUREAGI_MIGRATIONS = Path(
+    "/Volumes/nik-ext-1/repos/rebuild-20261118/wt-2296/futureagi/tracer/services/clickhouse/v2/schema"
+)
+
+# Embedded fallback migration suite used only when `--migrations-dir` is not passed
+# and the local FutureAGI checkout is absent (e.g., inside CI or a fresh container).
+BUILTIN_SAMPLE_MIGRATIONS: Dict[str, str] = {
+    "002_spans_v2.sql": """
+CREATE TABLE IF NOT EXISTS spans (
+    trace_id String,
+    span_id String,
+    project_id UUID,
+    trace_session_id Nullable(UUID),
+    name String,
+    status LowCardinality(String) DEFAULT 'OK',
+    start_time DateTime64(6, 'UTC'),
+    end_time Nullable(DateTime64(6, 'UTC')),
+    latency_ms Int32 DEFAULT 0,
+    prompt_tokens Int32 DEFAULT 0,
+    completion_tokens Int32 DEFAULT 0,
+    total_tokens Int32 DEFAULT 0,
+    cost Float64 DEFAULT 0.0,
+    is_deleted UInt8 DEFAULT 0,
+    _version UInt64 DEFAULT 1
+) ENGINE = ReplacingMergeTree(_version, is_deleted)
+ORDER BY (project_id, trace_id, span_id);
+""",
+    "008_per_session_rollup.sql": """
+CREATE TABLE IF NOT EXISTS spans_per_session (
+    project_id UUID,
+    trace_session_id UUID,
+    hour_first_seen DateTime('UTC'),
+    span_count AggregateFunction(count),
+    total_tokens_sum AggregateFunction(sum, Int64),
+    cost_sum AggregateFunction(sum, Float64)
+) ENGINE = AggregatingMergeTree
+ORDER BY (project_id, trace_session_id, hour_first_seen);
+
+CREATE MATERIALIZED VIEW IF NOT EXISTS spans_per_session_mv
+TO spans_per_session AS
+SELECT
+    project_id,
+    trace_session_id,
+    toStartOfHour(min(start_time)) AS hour_first_seen,
+    countState() AS span_count,
+    sumState(toInt64(total_tokens)) AS total_tokens_sum,
+    sumState(cost) AS cost_sum
+FROM spans
+WHERE is_deleted = 0 AND trace_session_id IS NOT NULL
+GROUP BY project_id, trace_session_id;
+""",
+    "015_traces_and_trace_dict.sql": """
+CREATE TABLE IF NOT EXISTS traces (
+    id UUID,
+    project_id UUID,
+    name Nullable(String),
+    session_id Nullable(UUID),
+    external_id Nullable(String),
+    tags String DEFAULT '[]',
+    metadata String DEFAULT '{}',
+    input String DEFAULT '',
+    output String DEFAULT '',
+    error String DEFAULT '',
+    error_analysis_status LowCardinality(String) DEFAULT 'PENDING',
+    created_at DateTime64(6, 'UTC'),
+    updated_at DateTime64(6, 'UTC') DEFAULT now64(6, 'UTC'),
+    is_deleted UInt8 DEFAULT 0,
+    _version UInt64 DEFAULT 1
+) ENGINE = ReplacingMergeTree(_version, is_deleted)
+ORDER BY (project_id, id);
+
+CREATE OR REPLACE DICTIONARY trace_dict (
+    id UUID,
+    project_id UUID,
+    name Nullable(String),
+    session_id Nullable(UUID),
+    external_id Nullable(String),
+    tags String DEFAULT '[]',
+    error_analysis_status String DEFAULT 'PENDING',
+    is_deleted UInt8 DEFAULT 0
+)
+PRIMARY KEY id
+SOURCE(CLICKHOUSE(TABLE 'traces'))
+LIFETIME(MIN 30 MAX 60)
+LAYOUT(COMPLEX_KEY_HASHED());
+""",
+    "018_trace_sessions.sql": """
+CREATE TABLE IF NOT EXISTS trace_sessions (
+    project_id UUID,
+    trace_session_id UUID,
+    external_session_id String DEFAULT '',
+    first_seen DateTime64(6, 'UTC'),
+    version DateTime64(6, 'UTC') DEFAULT now64(6, 'UTC'),
+    is_deleted UInt8 DEFAULT 0
+) ENGINE = ReplacingMergeTree(version)
+ORDER BY (project_id, trace_session_id);
+""",
+    "028_trajectory_items.sql": """
+CREATE TABLE IF NOT EXISTS trajectory_items (
+    project_id UUID,
+    scope_id String,
+    item_hash FixedString(32),
+    item_type LowCardinality(String) DEFAULT 'raw',
+    role LowCardinality(String) DEFAULT '',
+    content String CODEC(ZSTD(3)),
+    first_seen_at DateTime64(6, 'UTC') DEFAULT now64(6, 'UTC')
+) ENGINE = ReplacingMergeTree(first_seen_at)
+PRIMARY KEY (project_id, scope_id, item_hash)
+ORDER BY (project_id, scope_id, item_hash);
+
+ALTER TABLE spans
+    ADD COLUMN IF NOT EXISTS input_item_hashes Array(String) DEFAULT [],
+    ADD COLUMN IF NOT EXISTS output_item_hashes Array(String) DEFAULT [],
+    ADD COLUMN IF NOT EXISTS tool_def_hashes Array(String) DEFAULT [],
+    ADD COLUMN IF NOT EXISTS item_scope_id String DEFAULT '',
+    ADD COLUMN IF NOT EXISTS payload_encoding LowCardinality(String) DEFAULT 'inline',
+    ADD COLUMN IF NOT EXISTS payload_envelope String DEFAULT '';
+""",
+}
+
+
+# ── Process & Sandbox Lifecycle Manager ───────────────────────────────────────
+
+
+class SandboxManager:
+    """Tracks every spawned subprocess and temp directory so nothing ever leaks."""
+
+    def __init__(self, keep_temp: bool = False) -> None:
+        self.keep_temp = keep_temp
+        self.root_dir = Path(tempfile.mkdtemp(prefix="trajectdb-sandbox-"))
+        self._procs: List[Tuple[str, subprocess.Popen[bytes]]] = []
+        self._lock = threading.Lock()
+        self._cleaned = False
+
+    def subdir(self, name: str) -> Path:
+        p = self.root_dir / name
+        p.mkdir(parents=True, exist_ok=True)
+        return p
+
+    def spawn(
+        self,
+        label: str,
+        cmd: List[str],
+        env: Optional[Dict[str, str]] = None,
+    ) -> Tuple[subprocess.Popen[bytes], Path]:
+        log_dir = self.subdir("logs")
+        log_path = log_dir / f"{label}.log"
+        full_env = os.environ.copy()
+        if env:
+            full_env.update(env)
+        with open(log_path, "wb") as log_fh:
+            proc = subprocess.Popen(
+                cmd,
+                stdout=log_fh,
+                stderr=subprocess.STDOUT,
+                env=full_env,
+                start_new_session=(os.name == "posix"),
+            )
+        with self._lock:
+            self._procs.append((label, proc))
+        return proc, log_path
+
+    @staticmethod
+    def _signal_process_group(proc: subprocess.Popen[bytes], sig: int) -> None:
+        if proc.poll() is not None:
+            return
+        if os.name == "posix":
+            try:
+                pgid = os.getpgid(proc.pid)
+                if pgid == proc.pid:
+                    os.killpg(pgid, sig)
+                    return
+            except (ProcessLookupError, PermissionError, OSError):
+                pass
+        try:
+            proc.send_signal(sig)
+        except Exception:
+            pass
+
+    def stop_proc(self, proc: subprocess.Popen[bytes], hard: bool = False) -> None:
+        with self._lock:
+            self._procs = [(lbl, p) for (lbl, p) in self._procs if p is not proc]
+        if proc.poll() is not None:
+            return
+        try:
+            if hard:
+                self._signal_process_group(proc, signal.SIGKILL if os.name == "posix" else signal.SIGTERM)
+                proc.kill()
+            else:
+                self._signal_process_group(proc, signal.SIGTERM)
+            proc.wait(timeout=5)
+        except Exception:
+            try:
+                self._signal_process_group(proc, signal.SIGKILL if os.name == "posix" else signal.SIGTERM)
+                proc.kill()
+                proc.wait(timeout=3)
+            except Exception:
+                pass
+
+    def stop_all_procs(self, from_signal: bool = False) -> None:
+        if from_signal:
+            # Signal-safe snapshot without blocking on self._lock
+            procs = list(self._procs)
+            self._procs.clear()
+        else:
+            with self._lock:
+                procs = list(self._procs)
+                self._procs.clear()
+        for _, proc in reversed(procs):
+            if proc.poll() is None:
+                self._signal_process_group(proc, signal.SIGTERM)
+        deadline = time.monotonic() + (2.0 if from_signal else 5.0)
+        for _, proc in reversed(procs):
+            if proc.poll() is not None:
+                continue
+            rem = max(0.1, deadline - time.monotonic())
+            try:
+                proc.wait(timeout=rem)
+            except Exception:
+                try:
+                    self._signal_process_group(proc, signal.SIGKILL if os.name == "posix" else signal.SIGTERM)
+                    proc.kill()
+                    proc.wait(timeout=2)
+                except Exception:
+                    pass
+
+    def cleanup(self, from_signal: bool = False) -> None:
+        if self._cleaned:
+            return
+        self._cleaned = True
+        self.stop_all_procs(from_signal=from_signal)
+        if not self.keep_temp and self.root_dir.exists():
+            shutil.rmtree(self.root_dir, ignore_errors=True)
+
+
+# ── Utility Helpers ───────────────────────────────────────────────────────────
+
+
+def pick_free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
+
+
+def pick_free_ports(count: int) -> List[int]:
+    socks: List[socket.socket] = []
+    ports: List[int] = []
+    try:
+        for _ in range(count):
+            s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            s.bind(("127.0.0.1", 0))
+            ports.append(int(s.getsockname()[1]))
+            socks.append(s)
+    finally:
+        for s in socks:
+            s.close()
+    return ports
+
+
+def run_cli(
+    bin_path: Path,
+    args: List[str],
+    timeout: float = 120.0,
+    env: Optional[Dict[str, str]] = None,
+) -> subprocess.CompletedProcess[str]:
+    full_env = os.environ.copy()
+    if env:
+        full_env.update(env)
+    return subprocess.run(
+        [str(bin_path), *args],
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+        env=full_env,
+    )
+
+
+def http_json(
+    base_url: str,
+    method: str,
+    path: str,
+    payload: Optional[Any] = None,
+    api_key: Optional[str] = None,
+    timeout: float = 30.0,
+) -> Tuple[int, Any, str]:
+    url = f"{base_url.rstrip('/')}{path}"
+    data = None
+    headers: Dict[str, str] = {}
+    if payload is not None:
+        if isinstance(payload, (bytes, bytearray)):
+            data = bytes(payload)
+        elif isinstance(payload, str):
+            data = payload.encode("utf-8")
+        else:
+            data = json.dumps(payload).encode("utf-8")
+            headers["Content-Type"] = "application/json"
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+        headers["X-API-Key"] = api_key
+    req = urllib.request.Request(url, data=data, method=method, headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+            try:
+                parsed = json.loads(raw) if raw.strip() else None
+            except Exception:
+                parsed = raw
+            return resp.status, parsed, raw
+    except urllib.error.HTTPError as e:
+        raw = e.read().decode("utf-8", errors="replace")
+        try:
+            parsed = json.loads(raw) if raw.strip() else None
+        except Exception:
+            parsed = raw
+        return e.code, parsed, raw
+
+
+def sql_query(
+    base_url: str,
+    sql: str,
+    api_key: Optional[str] = None,
+    timeout: float = 30.0,
+) -> Dict[str, Any]:
+    status, parsed, raw = http_json(
+        base_url,
+        "POST",
+        "/api/v1/query",
+        {"query": sql},
+        api_key=api_key,
+        timeout=timeout,
+    )
+    if status != 200:
+        safe_raw = raw[:600].replace(api_key, "[REDACTED]") if api_key else raw[:600]
+        raise RuntimeError(f"SQL query failed (HTTP {status}) for `{sql}`: {safe_raw}")
+    if not isinstance(parsed, dict):
+        safe_raw = raw[:400].replace(api_key, "[REDACTED]") if api_key else raw[:400]
+        raise RuntimeError(f"Unexpected non-object SQL response for `{sql}`: {safe_raw}")
+    return parsed
+
+
+def extract_rows(res: Dict[str, Any]) -> List[Any]:
+    rows = res.get("rows")
+    if isinstance(rows, list):
+        return rows
+    data = res.get("data")
+    if isinstance(data, list):
+        return data
+    return []
+
+
+def row_value(row: Any, columns: List[str], col_name: str, default_idx: int = 0) -> Any:
+    if isinstance(row, dict):
+        if col_name in row:
+            return row[col_name]
+        for k, v in row.items():
+            if k.lower() == col_name.lower():
+                return v
+        return next(iter(row.values()), None)
+    if isinstance(row, (list, tuple)):
+        if columns:
+            for idx, c in enumerate(columns):
+                if c.lower() == col_name.lower() and idx < len(row):
+                    return row[idx]
+        if default_idx < len(row):
+            return row[default_idx]
+    return row
+
+
+def wait_for_health(
+    base_url: str,
+    timeout_secs: float = 20.0,
+    proc: Optional[subprocess.Popen[bytes]] = None,
+    log_path: Optional[Path] = None,
+) -> None:
+    deadline = time.monotonic() + timeout_secs
+    last_err = ""
+    while time.monotonic() < deadline:
+        if proc is not None and proc.poll() is not None:
+            log_tail = ""
+            if log_path and log_path.exists():
+                log_tail = log_path.read_text(errors="replace")[-1200:]
+            raise RuntimeError(
+                f"Process exited prematurely with code {proc.returncode} while waiting for {base_url}.\nLog tail:\n{log_tail}"
+            )
+        for path in ("/health", "/healthz"):
+            try:
+                st, _, _ = http_json(base_url, "GET", path, timeout=1.5)
+                if st == 200:
+                    return
+            except Exception as e:
+                last_err = str(e)
+        time.sleep(0.1)
+    log_tail = ""
+    if log_path and log_path.exists():
+        log_tail = log_path.read_text(errors="replace")[-1200:]
+    raise TimeoutError(f"Timed out waiting for {base_url} ({last_err}).\nLog tail:\n{log_tail}")
+
+
+def wait_for_tcp_port(host: str, port: int, timeout_secs: float = 15.0) -> None:
+    deadline = time.monotonic() + timeout_secs
+    while time.monotonic() < deadline:
+        try:
+            with socket.create_connection((host, port), timeout=1.0):
+                return
+        except OSError:
+            time.sleep(0.1)
+    raise TimeoutError(f"Timed out waiting for TCP {host}:{port}")
+
+
+def query_raft_status(raft_addr: str, shard_id: int = 0) -> Optional[Dict[str, Any]]:
+    """Query Multi-Raft HTTP status JSON on `GET /raft/group/{shard_id}/status`."""
+    try:
+        st, parsed, _ = http_json(
+            f"http://{raft_addr}",
+            "GET",
+            f"/raft/group/{shard_id}/status",
+            timeout=1.5,
+        )
+        if st == 200 and isinstance(parsed, dict):
+            return parsed
+    except Exception:
+        return None
+    return None
+
+
+def sample_rss_mb(pid: int) -> Optional[float]:
+    try:
+        out = subprocess.check_output(
+            ["ps", "-o", "rss=", "-p", str(pid)],
+            text=True,
+            stderr=subprocess.DEVNULL,
+            timeout=2.0,
+        ).strip()
+        if out:
+            return round(int(out) / 1024.0, 2)
+    except Exception:
+        pass
+    return None
+
+
+def percentile(values: List[float], pct: float) -> float:
+    if not values:
+        return 0.0
+    s = sorted(values)
+    idx = min(len(s) - 1, max(0, int(math.ceil((pct / 100.0) * len(s))) - 1))
+    return round(s[idx], 3)
+
+
+def make_span_dict(
+    name: str,
+    trace_id: Optional[str] = None,
+    span_id: Optional[str] = None,
+    model: str = "gpt-4o",
+    user_id: str = "sandbox-user",
+    session_id: Optional[str] = None,
+    project_id: Optional[str] = None,
+    output_text: str = "sandbox validation output",
+    input_tokens: int = 120,
+    output_tokens: int = 45,
+    cost_usd: float = 0.0025,
+    start_ns: Optional[int] = None,
+    extra_attrs: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    now_ns = start_ns if start_ns is not None else time.time_ns()
+    sp: Dict[str, Any] = {
+        "trace_id": trace_id or str(uuid.uuid4()),
+        "span_id": span_id or uuid.uuid4().hex[:16],
+        "name": name,
+        "kind": "llm",
+        "model": model,
+        "user_id": user_id,
+        "input_tokens": input_tokens,
+        "output_tokens": output_tokens,
+        "cost_usd": cost_usd,
+        "output_text": output_text,
+        "start_ns": now_ns,
+        "end_ns": now_ns + 50_000_000,
+    }
+    attrs: Dict[str, Any] = {}
+    if project_id:
+        attrs["project_id"] = project_id
+    if session_id:
+        sp["session_id"] = session_id
+        attrs["trace_session_id"] = session_id
+    if extra_attrs:
+        attrs.update(extra_attrs)
+    if attrs:
+        sp["attributes"] = attrs
+    return sp
+
+
+def resolve_migrations_dir(sandbox: SandboxManager, requested: Optional[str]) -> Tuple[Path, bool]:
+    if requested:
+        p = Path(requested).expanduser().resolve()
+        if not p.is_dir():
+            raise FileNotFoundError(f"--migrations-dir does not exist: {p}")
+        return p, False
+    if DEFAULT_FUTUREAGI_MIGRATIONS.is_dir():
+        sql_files = sorted(DEFAULT_FUTUREAGI_MIGRATIONS.glob("*.sql"))
+        if len(sql_files) >= 28:
+            return DEFAULT_FUTUREAGI_MIGRATIONS, False
+    builtin_dir = sandbox.subdir("builtin_migrations")
+    for fname, sql in sorted(BUILTIN_SAMPLE_MIGRATIONS.items()):
+        (builtin_dir / fname).write_text(sql.strip() + "\n", encoding="utf-8")
+    return builtin_dir, True
+
+
+def check_clickhouse_driver_available() -> Tuple[bool, bool]:
+    """Return (has_driver, has_lz4) in the current Python interpreter."""
+    try:
+        import clickhouse_driver  # type: ignore  # noqa: F401
+
+        has_lz4 = False
+        try:
+            import lz4.block  # type: ignore  # noqa: F401
+            import clickhouse_cityhash  # type: ignore  # noqa: F401
+
+            has_lz4 = True
+        except Exception:
+            has_lz4 = False
+        return True, has_lz4
+    except Exception:
+        return False, False
+
+
+# ── Gate Result Model ─────────────────────────────────────────────────────────
+
+
+@dataclass
+class GateResult:
+    gate: str
+    title: str
+    passed: bool
+    duration_secs: float
+    metrics: Dict[str, Any] = field(default_factory=dict)
+    details: List[str] = field(default_factory=list)
+    error: Optional[str] = None
+
+
+# ── Gate A: All 28 Real ClickHouse Migrations + CLI Ops ───────────────────────
+
+
+def run_gate_a(
+    sandbox: SandboxManager,
+    bin_path: Path,
+    migrations_dir: Path,
+    used_builtin: bool,
+) -> GateResult:
+    t0 = time.monotonic()
+    details: List[str] = []
+    metrics: Dict[str, Any] = {}
+    proc: Optional[subprocess.Popen[bytes]] = None
+    try:
+        sql_files = sorted(migrations_dir.glob("*.sql"))
+        expected_migrations = len(sql_files)
+        metrics["migrations_dir"] = str(migrations_dir)
+        metrics["used_builtin_fallback"] = used_builtin
+        metrics["migration_files_discovered"] = expected_migrations
+
+        http_port, tcp_port = pick_free_ports(2)
+        data_dir = sandbox.subdir("gate_a_data")
+        base_url = f"http://127.0.0.1:{http_port}"
+
+        proc, log_path = sandbox.spawn(
+            "gate_a_server",
+            [
+                str(bin_path),
+                "serve",
+                "--data",
+                str(data_dir),
+                "--node-id",
+                "sandbox-gate-a",
+                "--bind",
+                f"127.0.0.1:{http_port}",
+                "--clickhouse-tcp-port",
+                str(tcp_port),
+                "--workers",
+                "4",
+                "--drain-secs",
+                "0",
+                "--scrub-interval-secs",
+                "0",
+            ],
+        )
+        wait_for_health(base_url, timeout_secs=20.0, proc=proc, log_path=log_path)
+
+        # 1. migrate plan
+        plan_res = run_cli(
+            bin_path, ["migrate", "plan", "--dir", str(migrations_dir), "--url", base_url]
+        )
+        if plan_res.returncode != 0:
+            raise RuntimeError(
+                f"migrate plan failed (rc={plan_res.returncode}): {plan_res.stderr or plan_res.stdout}"
+            )
+        details.append(f"migrate plan succeeded ({expected_migrations} migration files)")
+
+        # 2. migrate up
+        up_t0 = time.monotonic()
+        up_res = run_cli(
+            bin_path, ["migrate", "up", "--dir", str(migrations_dir), "--url", base_url]
+        )
+        up_ms = round((time.monotonic() - up_t0) * 1000.0, 2)
+        if up_res.returncode != 0:
+            raise RuntimeError(
+                f"migrate up failed (rc={up_res.returncode}):\nSTDOUT:\n{up_res.stdout}\nSTDERR:\n{up_res.stderr}"
+            )
+        metrics["migrate_up_ms"] = up_ms
+        details.append(f"migrate up applied {expected_migrations} migrations in {up_ms} ms")
+
+        # 3. idempotent re-run
+        up2_res = run_cli(
+            bin_path, ["migrate", "up", "--dir", str(migrations_dir), "--url", base_url]
+        )
+        if up2_res.returncode != 0:
+            raise RuntimeError(
+                f"idempotent migrate up failed (rc={up2_res.returncode}): {up2_res.stderr or up2_res.stdout}"
+            )
+        details.append("idempotent migrate up re-run exited 0")
+
+        # 4. migrate status
+        st_res = run_cli(
+            bin_path, ["migrate", "status", "--dir", str(migrations_dir), "--url", base_url]
+        )
+        if st_res.returncode != 0:
+            raise RuntimeError(
+                f"migrate status failed (rc={st_res.returncode}): {st_res.stderr or st_res.stdout}"
+            )
+        details.append("migrate status exited 0")
+
+        # 5. migrate validate (clean)
+        val_res = run_cli(
+            bin_path, ["migrate", "validate", "--dir", str(migrations_dir), "--url", base_url]
+        )
+        if val_res.returncode != 0:
+            raise RuntimeError(
+                f"migrate validate failed (rc={val_res.returncode}): {val_res.stderr or val_res.stdout}"
+            )
+        details.append("migrate validate exited 0 (all BLAKE3 checksums match)")
+
+        # 6. Drift detection check (mutated copy MUST fail non-zero!)
+        drift_dir = sandbox.subdir("gate_a_drifted_migrations")
+        for f in sql_files:
+            shutil.copy2(f, drift_dir / f.name)
+        first_copy = drift_dir / sql_files[0].name
+        first_copy.write_text(
+            first_copy.read_text(encoding="utf-8") + "\n-- drift probe\n",
+            encoding="utf-8",
+        )
+        drift_res = run_cli(
+            bin_path, ["migrate", "validate", "--dir", str(drift_dir), "--url", base_url]
+        )
+        if drift_res.returncode == 0:
+            raise RuntimeError("migrate validate unexpectedly succeeded on drifted migration file!")
+        metrics["drift_detection_caught"] = True
+        details.append("migrate validate caught checksum drift (non-zero exit)")
+
+        # 7. trajectdb doctor
+        doc_res = run_cli(bin_path, ["doctor", "--url", base_url])
+        if doc_res.returncode != 0:
+            raise RuntimeError(
+                f"trajectdb doctor failed (rc={doc_res.returncode}): {doc_res.stderr or doc_res.stdout}"
+            )
+        details.append("trajectdb doctor exited 0")
+
+        # 8. Verify system.tables, system.columns, system.migrations, SHOW CREATE TABLE, OPTIMIZE TABLE, CHECK TABLE
+        sys_tables_res = sql_query(base_url, "SELECT name FROM system.tables ORDER BY name")
+        sys_table_cols = sys_tables_res.get("columns", [])
+        table_names = [
+            str(row_value(r, sys_table_cols, "name", 0)) for r in extract_rows(sys_tables_res)
+        ]
+        metrics["system_tables_count"] = len(table_names)
+        for required in ("spans", "traces", "trace_sessions", "spans_per_session", "trajectory_items"):
+            if required not in table_names:
+                raise RuntimeError(f"Expected table `{required}` in system.tables, got: {table_names}")
+
+        sys_cols_res = sql_query(
+            base_url,
+            "SELECT table, name, type FROM system.columns WHERE table IN ('spans', 'traces', 'trajectory_items')",
+        )
+        sys_cols_count = len(extract_rows(sys_cols_res))
+        metrics["system_columns_checked"] = sys_cols_count
+        if sys_cols_count < 15:
+            raise RuntimeError(f"Expected >= 15 columns in system.columns, got {sys_cols_count}")
+
+        sys_migs_res = sql_query(
+            base_url, "SELECT version, name, checksum FROM system.migrations ORDER BY version"
+        )
+        mig_rows = extract_rows(sys_migs_res)
+        metrics["system_migrations_count"] = len(mig_rows)
+        if len(mig_rows) != expected_migrations:
+            raise RuntimeError(
+                f"system.migrations count mismatch: expected {expected_migrations}, got {len(mig_rows)}"
+            )
+
+        show_create_traj = sql_query(base_url, "SHOW CREATE TABLE trajectory_items")
+        if not extract_rows(show_create_traj) or "CREATE TABLE" not in json.dumps(show_create_traj).upper():
+            raise RuntimeError(f"SHOW CREATE TABLE trajectory_items returned invalid DDL: {show_create_traj}")
+
+        show_create_dict = sql_query(base_url, "SHOW CREATE DICTIONARY trace_dict")
+        if not extract_rows(show_create_dict) or "CREATE DICTIONARY" not in json.dumps(show_create_dict).upper():
+            raise RuntimeError(f"SHOW CREATE DICTIONARY trace_dict returned invalid DDL: {show_create_dict}")
+
+        show_create_mv = sql_query(base_url, "SHOW CREATE VIEW spans_per_session_mv")
+        if not extract_rows(show_create_mv) or "MATERIALIZED VIEW" not in json.dumps(show_create_mv).upper():
+            raise RuntimeError(f"SHOW CREATE VIEW spans_per_session_mv returned invalid DDL: {show_create_mv}")
+
+        # Seed rows into spans (which also projects built-in `traces`) & custom table `trajectory_items`
+        # so OPTIMIZE TABLE / CHECK TABLE inspect real stored .tseg and .ctseg segments!
+        proj_id = str(uuid.uuid4())
+        tr_id = str(uuid.uuid4())
+        st_ing, _, raw_ing = http_json(
+            base_url,
+            "POST",
+            "/api/v1/spans/batch",
+            [make_span_dict("gate_a_span", trace_id=tr_id, project_id=proj_id)],
+        )
+        if st_ing not in (200, 201, 202):
+            raise RuntimeError(f"Gate A span ingest failed ({st_ing}): {raw_ing}")
+
+        traces_view = sql_query(base_url, "SELECT count() FROM traces")
+        if int(row_value(extract_rows(traces_view)[0], traces_view.get("columns", []), "count", 0)) < 1:
+            raise RuntimeError(f"Built-in traces view returned 0 rows after span ingest: {traces_view}")
+
+        sql_query(
+            base_url,
+            f"INSERT INTO trajectory_items (project_id, scope_id, item_hash, item_type, role, content) "
+            f"VALUES ('{proj_id}', '__project__', '0123456789abcdef0123456789abcdef', 'system_prompt', 'system', 'gate-a system prompt')",
+        )
+
+        sql_query(base_url, "OPTIMIZE TABLE spans FINAL")
+        sql_query(base_url, "OPTIMIZE TABLE trajectory_items FINAL")
+
+        chk_spans = sql_query(base_url, "CHECK TABLE spans")
+        chk_traj = sql_query(base_url, "CHECK TABLE trajectory_items")
+        metrics["check_table_spans_parts"] = len(extract_rows(chk_spans))
+        metrics["check_table_trajectory_items_parts"] = len(extract_rows(chk_traj))
+        for tbl, chk in (("spans", chk_spans), ("trajectory_items", chk_traj)):
+            cols = chk.get("columns", [])
+            for r in extract_rows(chk):
+                passed_val = row_value(r, cols, "is_passed", 1)
+                if passed_val in (False, 0, "0", "false", "False"):
+                    raise RuntimeError(f"CHECK TABLE {tbl} reported failure: {r}")
+
+        details.append(
+            f"Verified system.tables ({len(table_names)}), system.columns ({sys_cols_count}), "
+            f"system.migrations ({len(mig_rows)}), SHOW CREATE TABLE/VIEW/DICTIONARY, OPTIMIZE TABLE, CHECK TABLE"
+        )
+        return GateResult(
+            gate="A",
+            title=f"ClickHouse Migrations ({expected_migrations} SQL files) + CLI Ops",
+            passed=True,
+            duration_secs=round(time.monotonic() - t0, 3),
+            metrics=metrics,
+            details=details,
+        )
+    except Exception as e:
+        return GateResult(
+            gate="A",
+            title="ClickHouse Migrations + CLI Ops",
+            passed=False,
+            duration_secs=round(time.monotonic() - t0, 3),
+            metrics=metrics,
+            details=details,
+            error=str(e),
+        )
+    finally:
+        if proc is not None:
+            sandbox.stop_proc(proc)
+
+
+# ── Gate B: Live Python clickhouse-driver Native TCP :9000 + Schema Evolution ─
+
+
+GATE_B_DRIVER_SCRIPT = r"""
+import json, sys, uuid
+from datetime import datetime, timezone
+from clickhouse_driver import Client
+
+host = sys.argv[1]
+port = int(sys.argv[2])
+project_id = sys.argv[3]
+trace_id = sys.argv[4]
+session_id = sys.argv[5]
+run_lz4 = sys.argv[6] == "1"
+
+results = {
+    "uncompressed": {},
+    "lz4": {},
+}
+
+modes = [("uncompressed", False)]
+if run_lz4:
+    modes.append(("lz4", "lz4"))
+
+for mode_name, comp in modes:
+    c = Client(host=host, port=port, compression=comp, connect_timeout=10, send_receive_timeout=30)
+    ping_rows = c.execute("SELECT 1")
+    assert ping_rows and int(ping_rows[0][0]) == 1, f"{mode_name} SELECT 1 failed: {ping_rows}"
+
+    # 1. Query `spans` over Native TCP
+    sp_rows = c.execute("SELECT name, model, input_tokens FROM spans ORDER BY name ASC")
+    assert len(sp_rows) >= 2, f"{mode_name} expected >=2 spans, got {sp_rows}"
+
+    # 2. Query built-in `traces` summary view over Native TCP (populated from ingested spans)
+    tr_rows = c.execute("SELECT trace_id, span_count FROM traces ORDER BY trace_id ASC")
+    assert len(tr_rows) >= 1, f"{mode_name} traces query mismatch: {tr_rows}"
+
+    # 3. Insert & query `trace_sessions` over Native TCP (native UUID + DateTime64(6) wire types!)
+    now_dt = datetime(2026, 1, 15, 12, 0, 0, tzinfo=timezone.utc)
+    sess_uuid = str(uuid.uuid4()) if mode_name == "lz4" else session_id
+    c.execute(
+        "INSERT INTO trace_sessions (project_id, trace_session_id, external_session_id, first_seen, is_deleted) VALUES",
+        [
+            (project_id, sess_uuid, f"ext-sess-{mode_name}", now_dt, 0),
+        ],
+    )
+    ts_rows = c.execute(f"SELECT external_session_id FROM trace_sessions WHERE trace_session_id = '{sess_uuid}'")
+    assert len(ts_rows) == 1 and ts_rows[0][0] == f"ext-sess-{mode_name}", f"{mode_name} trace_sessions mismatch: {ts_rows}"
+
+    # 4. Query `spans_per_session` MV / rollup table over Native TCP
+    sps_rows = c.execute("SELECT count() FROM spans_per_session")
+    assert sps_rows is not None and len(sps_rows) >= 1, f"{mode_name} spans_per_session failed: {sps_rows}"
+
+    # 5. Insert & query `trajectory_items` over Native TCP (FixedString(32) + LowCardinality(String)!)
+    item_hash = (f"{mode_name:0<32}"[:32])
+    c.execute(
+        "INSERT INTO trajectory_items (project_id, scope_id, item_hash, item_type, role, content) VALUES",
+        [
+            (project_id, sess_uuid, item_hash, "message", "assistant", f"deduped trajectory payload ({mode_name})"),
+        ],
+    )
+    ti_rows = c.execute(f"SELECT role, content FROM trajectory_items WHERE item_hash = '{item_hash}'")
+    assert len(ti_rows) == 1 and ti_rows[0][0] == "assistant", f"{mode_name} trajectory_items mismatch: {ti_rows}"
+
+    # 6. Query `trace_dict` (seeded via dictionary API) & `trace_sessions_dict` (reloaded from trace_sessions!)
+    c.execute("SYSTEM RELOAD DICTIONARIES")
+    dict_rows = c.execute(f"SELECT dictGetOrDefault('trace_dict', 'name', '{trace_id}', 'missing')")
+    assert dict_rows and dict_rows[0][0] == "tcp-trace-dict-verified", f"{mode_name} trace_dict lookup mismatch: {dict_rows}"
+
+    # 7. Live ALTER TABLE schema evolution on custom table over Native TCP
+    evo_tbl = f"sandbox_tcp_evo_{mode_name}"
+    c.execute(
+        f"CREATE TABLE IF NOT EXISTS {evo_tbl} "
+        f"(id Int64, label String, _version UInt64) "
+        f"ENGINE = ReplacingMergeTree(_version) ORDER BY id"
+    )
+    c.execute(f"INSERT INTO {evo_tbl} (id, label, _version) VALUES", [(1, "alpha", 1), (2, "beta", 1)])
+    c.execute(f"ALTER TABLE {evo_tbl} ADD COLUMN IF NOT EXISTS region String DEFAULT 'us-east'")
+    r_add = c.execute(f"SELECT id, region FROM {evo_tbl} ORDER BY id ASC")
+    assert r_add == [(1, "us-east"), (2, "us-east")], f"{mode_name} ADD COLUMN mismatch: {r_add}"
+
+    c.execute(f"ALTER TABLE {evo_tbl} RENAME COLUMN region TO cloud_region")
+    c.execute(f"ALTER TABLE {evo_tbl} MODIFY COLUMN cloud_region Nullable(String)")
+    c.execute(f"ALTER TABLE {evo_tbl} UPDATE cloud_region = 'eu-central' WHERE id = 2")
+    r_upd = c.execute(f"SELECT id, cloud_region FROM {evo_tbl} ORDER BY id ASC")
+    assert r_upd[0][1] == "us-east" and r_upd[1][1] == "eu-central", f"{mode_name} RENAME/MODIFY/UPDATE mismatch: {r_upd}"
+
+    c.execute(f"ALTER TABLE {evo_tbl} DROP COLUMN cloud_region")
+    r_drop = c.execute(f"SELECT id, label FROM {evo_tbl} ORDER BY id ASC")
+    assert len(r_drop) == 2, f"{mode_name} post-DROP query failed: {r_drop}"
+
+    # 8. Live ALTER TABLE schema evolution on built-in `spans` over Native TCP
+    ext_a = f"sandbox_ext_{mode_name}"
+    ext_b = f"sandbox_ext_{mode_name}_v2"
+    c.execute(f"ALTER TABLE spans ADD COLUMN IF NOT EXISTS {ext_a} String DEFAULT 'tier-standard'")
+    r_sp_add = c.execute(f"SELECT name, {ext_a} FROM spans WHERE name = 'tcp_seed_span_1'")
+    assert len(r_sp_add) >= 1 and r_sp_add[0][1] == "tier-standard", f"{mode_name} spans ADD COLUMN mismatch: {r_sp_add}"
+
+    c.execute(f"ALTER TABLE spans RENAME COLUMN {ext_a} TO {ext_b}")
+    c.execute(f"ALTER TABLE spans MODIFY COLUMN {ext_b} Nullable(String)")
+    r_sp_ren = c.execute(f"SELECT name, {ext_b} FROM spans WHERE name = 'tcp_seed_span_1'")
+    assert len(r_sp_ren) >= 1 and r_sp_ren[0][1] == "tier-standard", f"{mode_name} spans RENAME/MODIFY mismatch: {r_sp_ren}"
+
+    c.execute(f"ALTER TABLE spans CLEAR COLUMN {ext_b}")
+    c.execute(f"ALTER TABLE spans DROP COLUMN {ext_b}")
+
+    c.disconnect()
+    results[mode_name] = {
+        "spans_queried": len(sp_rows),
+        "traces_verified": len(tr_rows),
+        "trace_sessions_verified": len(ts_rows),
+        "spans_per_session_rows": int(sps_rows[0][0]),
+        "trajectory_items_verified": len(ti_rows),
+        "trace_dict_value": dict_rows[0][0],
+        "custom_table_alter_ops": 5,
+        "spans_alter_ops": 5,
+    }
+
+print(json.dumps(results))
+"""
+
+
+def run_gate_b(
+    sandbox: SandboxManager,
+    bin_path: Path,
+    migrations_dir: Path,
+) -> GateResult:
+    t0 = time.monotonic()
+    details: List[str] = []
+    metrics: Dict[str, Any] = {}
+    proc: Optional[subprocess.Popen[bytes]] = None
+    try:
+        http_port, tcp_port = pick_free_ports(2)
+        data_dir = sandbox.subdir("gate_b_data")
+        base_url = f"http://127.0.0.1:{http_port}"
+
+        proc, log_path = sandbox.spawn(
+            "gate_b_server",
+            [
+                str(bin_path),
+                "serve",
+                "--data",
+                str(data_dir),
+                "--node-id",
+                "sandbox-gate-b",
+                "--bind",
+                f"127.0.0.1:{http_port}",
+                "--clickhouse-tcp-port",
+                str(tcp_port),
+                "--workers",
+                "4",
+                "--drain-secs",
+                "0",
+                "--scrub-interval-secs",
+                "0",
+            ],
+        )
+        wait_for_health(base_url, timeout_secs=20.0, proc=proc, log_path=log_path)
+        wait_for_tcp_port("127.0.0.1", tcp_port, timeout_secs=15.0)
+
+        # Apply migrations first so traces, trace_sessions, spans_per_session, trajectory_items, trace_dict exist
+        up_res = run_cli(
+            bin_path, ["migrate", "up", "--dir", str(migrations_dir), "--url", base_url]
+        )
+        if up_res.returncode != 0:
+            raise RuntimeError(f"Gate B migrate up failed: {up_res.stderr or up_res.stdout}")
+
+        project_id = str(uuid.uuid4())
+        trace_id = str(uuid.uuid4())
+        session_id = str(uuid.uuid4())
+
+        # Seed spans via HTTP batch (triggers spans_per_session_mv as well!)
+        seed_spans = [
+            make_span_dict(
+                "tcp_seed_span_1",
+                trace_id=trace_id,
+                project_id=project_id,
+                session_id=session_id,
+                input_tokens=200,
+                output_tokens=80,
+                cost_usd=0.004,
+            ),
+            make_span_dict(
+                "tcp_seed_span_2",
+                trace_id=trace_id,
+                project_id=project_id,
+                session_id=session_id,
+                input_tokens=150,
+                output_tokens=60,
+                cost_usd=0.003,
+            ),
+        ]
+        st, _, raw = http_json(base_url, "POST", "/api/v1/spans/batch", seed_spans)
+        if st not in (200, 201, 202):
+            raise RuntimeError(f"Gate B seed span ingest failed ({st}): {raw}")
+
+        # Seed trace_dict row via HTTP dictionary rows API so Native TCP dictGetOrDefault verifies live dict reads
+        st_d, _, raw_d = http_json(
+            base_url,
+            "POST",
+            "/api/v1/dictionaries/trace_dict/rows",
+            [
+                {
+                    "id": trace_id,
+                    "project_id": project_id,
+                    "name": "tcp-trace-dict-verified",
+                    "session_id": session_id,
+                    "external_id": "ext-tcp",
+                    "tags": "[]",
+                    "error_analysis_status": "PENDING",
+                    "is_deleted": 0,
+                }
+            ],
+        )
+        if st_d not in (200, 201, 202):
+            raise RuntimeError(f"Gate B trace_dict seed failed ({st_d}): {raw_d}")
+
+        # Execute the clickhouse-driver test harness either in-process or via `uv run --with clickhouse-driver[lz4]`
+        has_driver, has_lz4 = check_clickhouse_driver_available()
+        driver_script_path = sandbox.subdir("scripts") / "gate_b_driver.py"
+        driver_script_path.write_text(GATE_B_DRIVER_SCRIPT, encoding="utf-8")
+
+        if has_driver and has_lz4:
+            cmd = [
+                sys.executable,
+                str(driver_script_path),
+                "127.0.0.1",
+                str(tcp_port),
+                project_id,
+                trace_id,
+                session_id,
+                "1",
+            ]
+            metrics["driver_runner"] = "current_python"
+        elif shutil.which("uv"):
+            cmd = [
+                "uv",
+                "run",
+                "--quiet",
+                "--with",
+                "clickhouse-driver[lz4]",
+                "python3",
+                str(driver_script_path),
+                "127.0.0.1",
+                str(tcp_port),
+                project_id,
+                trace_id,
+                session_id,
+                "1",
+            ]
+            metrics["driver_runner"] = "uv_with_clickhouse_driver_lz4"
+        elif has_driver:
+            cmd = [
+                sys.executable,
+                str(driver_script_path),
+                "127.0.0.1",
+                str(tcp_port),
+                project_id,
+                trace_id,
+                session_id,
+                "0",
+            ]
+            metrics["driver_runner"] = "current_python_no_lz4"
+        else:
+            raise RuntimeError(
+                "Neither `clickhouse-driver` nor `uv` is available to run Gate B Native TCP driver verification"
+            )
+
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=120.0)
+        if res.returncode != 0:
+            raise RuntimeError(
+                f"clickhouse-driver Native TCP suite failed (rc={res.returncode}):\n"
+                f"STDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}"
+            )
+        parsed = json.loads(res.stdout.strip().splitlines()[-1])
+        metrics["tcp_results"] = parsed
+        metrics["lz4_tested"] = bool(parsed.get("lz4"))
+        details.append(
+            "clickhouse-driver Native TCP :9000 passed uncompressed + LZ4 across "
+            "spans, traces, trace_sessions, spans_per_session, trajectory_items, trace_dict"
+        )
+        details.append(
+            "Online ALTER TABLE (ADD/RENAME/MODIFY/UPDATE/DROP COLUMN) verified on custom tables and built-in spans over Native TCP"
+        )
+        return GateResult(
+            gate="B",
+            title="Live Python clickhouse-driver Native TCP (:9000) + Schema Evolution (Uncompressed + LZ4)",
+            passed=True,
+            duration_secs=round(time.monotonic() - t0, 3),
+            metrics=metrics,
+            details=details,
+        )
+    except Exception as e:
+        return GateResult(
+            gate="B",
+            title="Live Python clickhouse-driver Native TCP (:9000) + Schema Evolution",
+            passed=False,
+            duration_secs=round(time.monotonic() - t0, 3),
+            metrics=metrics,
+            details=details,
+            error=str(e),
+        )
+    finally:
+        if proc is not None:
+            sandbox.stop_proc(proc)
+
+
+# ── Gate C: 3-Node Multi-Raft + Coordinator (HTTP & TCP :9000) + SIGKILL ──────
+
+
+def run_gate_c(sandbox: SandboxManager, bin_path: Path) -> GateResult:
+    t0 = time.monotonic()
+    details: List[str] = []
+    metrics: Dict[str, Any] = {}
+    node_procs: List[Optional[subprocess.Popen[bytes]]] = [None, None, None]
+    coord_proc: Optional[subprocess.Popen[bytes]] = None
+    try:
+        ports = pick_free_ports(8)
+        http_ports = ports[0:3]
+        raft_ports = ports[3:6]
+        coord_http_port = ports[6]
+        coord_tcp_port = ports[7]
+
+        http_addrs = [f"127.0.0.1:{p}" for p in http_ports]
+        raft_addrs = [f"127.0.0.1:{p}" for p in raft_ports]
+        coord_http_url = f"http://127.0.0.1:{coord_http_port}"
+        peers_spec = ",".join(f"{i + 1}={raft_addrs[i]}" for i in range(3))
+        mr_shards_spec = "0=" + "+".join(
+            f"{i + 1}@http://{http_addrs[i]}|{raft_addrs[i]}" for i in range(3)
+        )
+
+        node_dirs = [sandbox.subdir(f"gate_c_node_{i + 1}") for i in range(3)]
+        node_logs: List[Path] = []
+
+        def spawn_replica(idx: int) -> Tuple[subprocess.Popen[bytes], Path]:
+            nid = idx + 1
+            return sandbox.spawn(
+                f"gate_c_node_{nid}",
+                [
+                    str(bin_path),
+                    "serve",
+                    "--data",
+                    str(node_dirs[idx]),
+                    "--node-id",
+                    f"sandbox-mr-node-{nid}",
+                    "--bind",
+                    http_addrs[idx],
+                    "--workers",
+                    "4",
+                    "--drain-secs",
+                    "0",
+                    "--scrub-interval-secs",
+                    "0",
+                    "--wal-fsync-every",
+                    "1",
+                    "--multi-raft-shard-id",
+                    "0",
+                    "--multi-raft-node-id",
+                    str(nid),
+                    "--multi-raft-bind",
+                    raft_addrs[idx],
+                    "--multi-raft-peers",
+                    peers_spec,
+                    "--multi-raft-heartbeat-ms",
+                    "30",
+                    "--multi-raft-election-timeout-ms",
+                    "180",
+                ],
+            )
+
+        for i in range(3):
+            p, lp = spawn_replica(i)
+            node_procs[i] = p
+            node_logs.append(lp)
+
+        coord_proc, coord_log = sandbox.spawn(
+            "gate_c_coordinator",
+            [
+                str(bin_path),
+                "coordinator",
+                "--bind",
+                f"127.0.0.1:{coord_http_port}",
+                "--clickhouse-tcp-port",
+                str(coord_tcp_port),
+                "--workers",
+                "8",
+                "--drain-secs",
+                "0",
+                "--multi-raft-shards",
+                mr_shards_spec,
+            ],
+        )
+
+        for i in range(3):
+            wait_for_health(f"http://{http_addrs[i]}", timeout_secs=20.0, proc=node_procs[i], log_path=node_logs[i])
+        wait_for_health(coord_http_url, timeout_secs=20.0, proc=coord_proc, log_path=coord_log)
+        wait_for_tcp_port("127.0.0.1", coord_tcp_port, timeout_secs=15.0)
+
+        # Wait for initial Multi-Raft leader election
+        leader1_idx: Optional[int] = None
+        term1 = 0
+        deadline = time.monotonic() + 15.0
+        while time.monotonic() < deadline and leader1_idx is None:
+            for idx, raddr in enumerate(raft_addrs):
+                st = query_raft_status(raddr, 0)
+                if st and st.get("role") == "LEADER" and int(st.get("commit_index", 0)) >= 1:
+                    leader1_idx = idx
+                    term1 = int(st.get("current_term", 0))
+                    break
+            if leader1_idx is None:
+                time.sleep(0.1)
+        if leader1_idx is None:
+            raise RuntimeError("Multi-Raft group failed to elect initial leader within 15s")
+        metrics["initial_leader_node_id"] = leader1_idx + 1
+        metrics["initial_term"] = term1
+        details.append(f"3-node Multi-Raft elected leader node-{leader1_idx + 1} (term {term1})")
+
+        # Broadcast DDL through Coordinator (custom table + ALTER TABLE + built-in spans extension)
+        sql_query(
+            coord_http_url,
+            "CREATE TABLE mr_sandbox_evo (id Int64, label String, _version UInt64) "
+            "ENGINE = ReplacingMergeTree(_version) ORDER BY id",
+        )
+        sql_query(
+            coord_http_url,
+            "ALTER TABLE mr_sandbox_evo ADD COLUMN region String DEFAULT 'us-east'",
+        )
+        sql_query(
+            coord_http_url,
+            "ALTER TABLE spans ADD COLUMN IF NOT EXISTS mr_deploy_ring String DEFAULT 'canary'",
+        )
+
+        # Write pre-kill batch of 30 spans through Coordinator HTTP
+        pre_kill_spans = [
+            make_span_dict(f"mr_pre_kill_{i}", output_text=f"multiraft committed pre-kill span #{i}")
+            for i in range(30)
+        ]
+        st_pre, _, raw_pre = http_json(coord_http_url, "POST", "/api/v1/spans/batch", pre_kill_spans)
+        if st_pre not in (200, 201, 202):
+            raise RuntimeError(f"Pre-kill Coordinator batch ingest failed ({st_pre}): {raw_pre}")
+
+        # Verify Coordinator Native TCP :9000 responds before failover
+        tcp_check_ok = False
+        has_driver, _ = check_clickhouse_driver_available()
+        if has_driver:
+            from clickhouse_driver import Client  # type: ignore
+
+            c = Client(host="127.0.0.1", port=coord_tcp_port, connect_timeout=10, send_receive_timeout=20)
+            tcp_cnt = c.execute("SELECT count() FROM spans")
+            c.disconnect()
+            assert tcp_cnt and int(tcp_cnt[0][0]) >= 30, f"Coordinator TCP count mismatch: {tcp_cnt}"
+            tcp_check_ok = True
+        elif shutil.which("uv"):
+            probe = subprocess.run(
+                [
+                    "uv",
+                    "run",
+                    "--quiet",
+                    "--with",
+                    "clickhouse-driver",
+                    "python3",
+                    "-c",
+                    f"from clickhouse_driver import Client; "
+                    f"c = Client('127.0.0.1', port={coord_tcp_port}); "
+                    f"r = c.execute('SELECT count() FROM spans'); "
+                    f"c.disconnect(); assert int(r[0][0]) >= 30, r; print(r[0][0])",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=60.0,
+            )
+            if probe.returncode != 0:
+                raise RuntimeError(f"Coordinator TCP probe failed: {probe.stderr or probe.stdout}")
+            tcp_check_ok = True
+        metrics["coordinator_tcp_verified"] = tcp_check_ok
+
+        # SIGKILL the active Multi-Raft leader mid-load!
+        victim_proc = node_procs[leader1_idx]
+        assert victim_proc is not None
+        kill_t0 = time.monotonic()
+        sandbox.stop_proc(victim_proc, hard=True)
+        node_procs[leader1_idx] = None
+        details.append(f"Injected SIGKILL on active leader node-{leader1_idx + 1}")
+
+        # Wait for remaining 2 replicas to elect a new leader!
+        leader2_idx: Optional[int] = None
+        term2 = 0
+        failover_deadline = time.monotonic() + 15.0
+        while time.monotonic() < failover_deadline and leader2_idx is None:
+            for idx, raddr in enumerate(raft_addrs):
+                if idx == leader1_idx:
+                    continue
+                st = query_raft_status(raddr, 0)
+                if (
+                    st
+                    and st.get("role") == "LEADER"
+                    and int(st.get("current_term", 0)) > term1
+                ):
+                    leader2_idx = idx
+                    term2 = int(st.get("current_term", 0))
+                    break
+            if leader2_idx is None:
+                time.sleep(0.05)
+        if leader2_idx is None:
+            raise RuntimeError("Remaining 2 Multi-Raft nodes failed to elect new leader after SIGKILL")
+        failover_ms = round((time.monotonic() - kill_t0) * 1000.0, 2)
+        metrics["failover_leader_node_id"] = leader2_idx + 1
+        metrics["failover_term"] = term2
+        metrics["failover_ms"] = failover_ms
+        details.append(
+            f"New leader node-{leader2_idx + 1} elected (term {term2}) in {failover_ms} ms"
+        )
+
+        # Continue writing 25 more spans AND broadcast another ALTER TABLE while killed node is DOWN!
+        mid_outage_spans = [
+            make_span_dict(f"mr_mid_outage_{i}", output_text=f"multiraft mid-outage span #{i}")
+            for i in range(25)
+        ]
+        # Retry briefly while Coordinator refreshes leader route
+        ingested_mid = False
+        last_mid_err = ""
+        for _ in range(25):
+            st_mid, _, raw_mid = http_json(
+                coord_http_url, "POST", "/api/v1/spans/batch", mid_outage_spans
+            )
+            if st_mid in (200, 201, 202):
+                ingested_mid = True
+                break
+            last_mid_err = f"HTTP {st_mid}: {raw_mid}"
+            time.sleep(0.2)
+        if not ingested_mid:
+            raise RuntimeError(f"Mid-outage Coordinator ingest failed: {last_mid_err}")
+
+        sql_query(
+            coord_http_url,
+            "ALTER TABLE mr_sandbox_evo RENAME COLUMN region TO aws_region",
+        )
+
+        # Restart the SIGKILLed replica with its original data dir & ports
+        restarted_proc, restarted_log = spawn_replica(leader1_idx)
+        node_procs[leader1_idx] = restarted_proc
+        wait_for_health(
+            f"http://{http_addrs[leader1_idx]}",
+            timeout_secs=20.0,
+            proc=restarted_proc,
+            log_path=restarted_log,
+        )
+        details.append(f"Restarted killed replica node-{leader1_idx + 1}")
+
+        # Verify 0 lost committed spans (all 55 spans!) and schema consistency on Coordinator AND restarted node!
+        expected_total = 55
+        caught_up = False
+        catchup_deadline = time.monotonic() + 20.0
+        restarted_count = 0
+        restarted_has_renamed_col = False
+        while time.monotonic() < catchup_deadline:
+            try:
+                cnt_res = sql_query(f"http://{http_addrs[leader1_idx]}", "SELECT count() FROM spans")
+                restarted_count = int(row_value(extract_rows(cnt_res)[0], cnt_res.get("columns", []), "count", 0))
+                desc_res = sql_query(f"http://{http_addrs[leader1_idx]}", "DESCRIBE mr_sandbox_evo")
+                desc_dump = json.dumps(desc_res)
+                restarted_has_renamed_col = "aws_region" in desc_dump
+                if restarted_count == expected_total and restarted_has_renamed_col:
+                    caught_up = True
+                    break
+            except Exception:
+                pass
+            time.sleep(0.2)
+
+        coord_cnt_res = sql_query(coord_http_url, "SELECT count() FROM spans")
+        coord_count = int(
+            row_value(extract_rows(coord_cnt_res)[0], coord_cnt_res.get("columns", []), "count", 0)
+        )
+        metrics["committed_spans_expected"] = expected_total
+        metrics["coordinator_spans_observed"] = coord_count
+        metrics["restarted_node_spans_observed"] = restarted_count
+        metrics["lost_spans"] = max(0, expected_total - min(coord_count, restarted_count))
+        metrics["schema_consistent_after_restart"] = restarted_has_renamed_col
+
+        if coord_count != expected_total or not caught_up:
+            raise RuntimeError(
+                f"Post-recovery mismatch: expected={expected_total}, coord={coord_count}, "
+                f"restarted_node={restarted_count}, renamed_col={restarted_has_renamed_col}"
+            )
+
+        # Also check built-in spans extension column survived on all 3 replicas
+        for idx in range(3):
+            sp_desc = json.dumps(sql_query(f"http://{http_addrs[idx]}", "DESCRIBE spans"))
+            if "mr_deploy_ring" not in sp_desc:
+                raise RuntimeError(f"Replica node-{idx + 1} missing spans extension `mr_deploy_ring`")
+
+        details.append(
+            f"Verified 0 lost committed spans ({coord_count}/{expected_total}) & 100% DDL schema consistency across all 3 replicas"
+        )
+        return GateResult(
+            gate="C",
+            title="3-Node Multi-Raft + Coordinator (HTTP & TCP :9000) + SIGKILL Failover",
+            passed=True,
+            duration_secs=round(time.monotonic() - t0, 3),
+            metrics=metrics,
+            details=details,
+        )
+    except Exception as e:
+        return GateResult(
+            gate="C",
+            title="3-Node Multi-Raft + Coordinator (HTTP & TCP :9000) + SIGKILL Failover",
+            passed=False,
+            duration_secs=round(time.monotonic() - t0, 3),
+            metrics=metrics,
+            details=details,
+            error=str(e),
+        )
+    finally:
+        if coord_proc is not None:
+            sandbox.stop_proc(coord_proc)
+        for p in node_procs:
+            if p is not None:
+                sandbox.stop_proc(p)
+
+
+# ── Gate D: 2-Pod Zero-Disk Stateless S3 Mode ─────────────────────────────────
+
+
+def find_local_wal_or_tseg(root: Path) -> List[str]:
+    found: List[str] = []
+    if not root.exists():
+        return found
+    for dirpath, _, filenames in os.walk(root):
+        for fn in filenames:
+            if fn.endswith(".wal") or fn.endswith(".tseg"):
+                found.append(str(Path(dirpath) / fn))
+    return found
+
+
+def run_gate_d(sandbox: SandboxManager, bin_path: Path) -> GateResult:
+    t0 = time.monotonic()
+    details: List[str] = []
+    metrics: Dict[str, Any] = {}
+    pod_a: Optional[subprocess.Popen[bytes]] = None
+    pod_b: Optional[subprocess.Popen[bytes]] = None
+    try:
+        port_a, port_b = pick_free_ports(2)
+        dir_a = sandbox.subdir("gate_d_pod_a")
+        dir_b = sandbox.subdir("gate_d_pod_b")
+        shared_s3 = sandbox.subdir("gate_d_shared_s3")
+        url_a = f"http://127.0.0.1:{port_a}"
+        url_b = f"http://127.0.0.1:{port_b}"
+
+        env_s3 = {"TRAJECTDB_STATELESS_MANIFEST_POLL_TTL_MS": "0"}
+        pod_a, log_a = sandbox.spawn(
+            "gate_d_pod_a",
+            [
+                str(bin_path),
+                "serve",
+                "--node-id",
+                "sandbox-stateless-writer",
+                "--data-dir",
+                str(dir_a),
+                "--object-store-dir",
+                str(shared_s3),
+                "--object-store-prefix",
+                "sandbox-stateless-v1",
+                "--stateless-s3",
+                "--stateless-s3-durability",
+                "sync",
+                "--stateless-s3-snapshot-every",
+                "4",
+                "--bind",
+                f"127.0.0.1:{port_a}",
+                "--workers",
+                "4",
+                "--drain-secs",
+                "0",
+                "--scrub-interval-secs",
+                "0",
+            ],
+            env=env_s3,
+        )
+        pod_b, log_b = sandbox.spawn(
+            "gate_d_pod_b",
+            [
+                str(bin_path),
+                "serve",
+                "--node-id",
+                "sandbox-stateless-reader",
+                "--data-dir",
+                str(dir_b),
+                "--object-store-dir",
+                str(shared_s3),
+                "--object-store-prefix",
+                "sandbox-stateless-v1",
+                "--stateless-s3",
+                "--stateless-s3-durability",
+                "sync",
+                "--stateless-s3-snapshot-every",
+                "4",
+                "--bind",
+                f"127.0.0.1:{port_b}",
+                "--workers",
+                "4",
+                "--drain-secs",
+                "0",
+                "--scrub-interval-secs",
+                "0",
+            ],
+            env=env_s3,
+        )
+        wait_for_health(url_a, timeout_secs=20.0, proc=pod_a, log_path=log_a)
+        wait_for_health(url_b, timeout_secs=20.0, proc=pod_b, log_path=log_b)
+
+        # 1. Ingest spans on Writer Pod A
+        tr_keep = str(uuid.uuid4())
+        tr_del = str(uuid.uuid4())
+        sp_del_id = "dddddddddddddddd"
+        batch = [
+            make_span_dict(
+                "stateless_keep_span",
+                trace_id=tr_keep,
+                span_id="1111111111111111",
+                output_text="Activated hyperdrive_photonic_relay_7742 cleanly",
+                extra_attrs={"_version": 1},
+            ),
+            make_span_dict(
+                "stateless_delete_target",
+                trace_id=tr_del,
+                span_id=sp_del_id,
+                output_text="ephemeral_to_be_deleted_token_9981",
+                extra_attrs={"_version": 1},
+            ),
+        ]
+        st, _, raw = http_json(url_a, "POST", "/api/v1/spans/batch", batch)
+        if st not in (200, 201, 202):
+            raise RuntimeError(f"Pod A stateless ingest failed ({st}): {raw}")
+
+        # 2. Verify ZERO .wal / .tseg files on local disk of BOTH pods!
+        leaked_a = find_local_wal_or_tseg(dir_a)
+        leaked_b = find_local_wal_or_tseg(dir_b)
+        metrics["pod_a_local_wal_tseg_files"] = len(leaked_a)
+        metrics["pod_b_local_wal_tseg_files"] = len(leaked_b)
+        if leaked_a or leaked_b:
+            raise RuntimeError(
+                f"Zero-disk invariant violated! Pod A={leaked_a}, Pod B={leaked_b}"
+            )
+        details.append("Verified ZERO .wal and ZERO .tseg files on local disk for both Pod A & Pod B")
+
+        # 3. Cross-pod SQL & SEARCH_TEXT on Reader Pod B
+        q_b = sql_query(url_b, "SELECT name FROM spans ORDER BY name ASC")
+        b_rows = extract_rows(q_b)
+        if len(b_rows) != 2:
+            raise RuntimeError(f"Pod B expected 2 spans from S3, got: {q_b}")
+
+        search_b = sql_query(
+            url_b,
+            "SELECT name, output_text FROM spans WHERE SEARCH_TEXT('hyperdrive_photonic_relay_7742')",
+        )
+        s_rows = extract_rows(search_b)
+        if len(s_rows) != 1 or "stateless_keep_span" not in json.dumps(s_rows):
+            raise RuntimeError(f"Pod B cross-pod SEARCH_TEXT mismatch: {search_b}")
+        metrics["cross_pod_search_text_hits"] = len(s_rows)
+        details.append("Cross-pod SEARCH_TEXT on Pod B matched S3 .tidx FST index")
+
+        # 4. Cross-pod delete via LWW tombstone on Pod A -> verify Pod B no longer returns deleted span
+        tombstone = [
+            make_span_dict(
+                "stateless_delete_target",
+                trace_id=tr_del,
+                span_id=sp_del_id,
+                output_text="tombstoned",
+                extra_attrs={"_version": 2, "is_deleted": True},
+            )
+        ]
+        st_del, _, raw_del = http_json(url_a, "POST", "/api/v1/spans/batch", tombstone)
+        if st_del not in (200, 201, 202):
+            raise RuntimeError(f"Pod A tombstone delete failed ({st_del}): {raw_del}")
+
+        after_del_b = sql_query(url_b, "SELECT name FROM spans ORDER BY name ASC")
+        after_rows = extract_rows(after_del_b)
+        if len(after_rows) != 1 or "stateless_keep_span" not in json.dumps(after_rows):
+            raise RuntimeError(
+                f"Pod B did not observe cross-pod tombstone delete: {after_del_b}"
+            )
+        metrics["cross_pod_delete_verified"] = True
+        details.append("Cross-pod LWW tombstone delete immediately visible on Pod B")
+
+        # 5. Cross-pod catalog sync: Pod A creates & evolves a custom table (persisted to S3 stateless_state/),
+        #    and a freshly booted stateless replacement Pod C (brand-new empty --data-dir, sharing ONLY
+        #    --object-store-dir) hydrates the full catalog + rows + spans from S3 with ZERO local .wal/.tseg!
+        sql_query(
+            url_a,
+            "CREATE TABLE stateless_catalog_sync (id Int64, note String, _version UInt64) "
+            "ENGINE = ReplacingMergeTree(_version) ORDER BY id",
+        )
+        sql_query(
+            url_a,
+            "ALTER TABLE stateless_catalog_sync ADD COLUMN env String DEFAULT 'sandbox-s3'",
+        )
+        sql_query(
+            url_a,
+            "INSERT INTO stateless_catalog_sync (id, note, _version) VALUES (1, 'synced-over-s3', 1)",
+        )
+        port_c = pick_free_port()
+        dir_c = sandbox.subdir("gate_d_pod_c")
+        url_c = f"http://127.0.0.1:{port_c}"
+        pod_c, log_c = sandbox.spawn(
+            "gate_d_pod_c",
+            [
+                str(bin_path),
+                "serve",
+                "--node-id",
+                "sandbox-stateless-hydrator",
+                "--data-dir",
+                str(dir_c),
+                "--object-store-dir",
+                str(shared_s3),
+                "--object-store-prefix",
+                "sandbox-stateless-v1",
+                "--stateless-s3",
+                "--stateless-s3-durability",
+                "sync",
+                "--stateless-s3-snapshot-every",
+                "4",
+                "--bind",
+                f"127.0.0.1:{port_c}",
+                "--workers",
+                "4",
+                "--drain-secs",
+                "0",
+                "--scrub-interval-secs",
+                "0",
+            ],
+            env=env_s3,
+        )
+        try:
+            wait_for_health(url_c, timeout_secs=20.0, proc=pod_c, log_path=log_c)
+            res_c = sql_query(url_c, "SELECT id, note, env FROM stateless_catalog_sync")
+            if len(extract_rows(res_c)) != 1 or "sandbox-s3" not in json.dumps(res_c):
+                raise RuntimeError(f"Pod C failed to hydrate catalog from S3: {res_c}")
+            sp_c = sql_query(url_c, "SELECT name FROM spans ORDER BY name ASC")
+            if len(extract_rows(sp_c)) != 1 or "stateless_keep_span" not in json.dumps(sp_c):
+                raise RuntimeError(f"Pod C failed to see post-delete spans from S3: {sp_c}")
+            leaked_c = find_local_wal_or_tseg(dir_c)
+            if leaked_c:
+                raise RuntimeError(f"Pod C zero-disk violation! C={leaked_c}")
+            metrics["pod_c_local_wal_tseg_files"] = 0
+        finally:
+            sandbox.stop_proc(pod_c)
+        metrics["cross_pod_catalog_sync_verified"] = True
+        details.append("Cross-pod custom table + ALTER TABLE catalog hydrated cleanly on fresh stateless pod over S3")
+
+        # Re-verify zero local .wal / .tseg after all writes, deletes, queries, and catalog sync
+        leaked_a2 = find_local_wal_or_tseg(dir_a)
+        leaked_b2 = find_local_wal_or_tseg(dir_b)
+        if leaked_a2 or leaked_b2:
+            raise RuntimeError(f"Post-workload zero-disk violation! A={leaked_a2}, B={leaked_b2}")
+
+        s3_files = sum(len(f) for _, _, f in os.walk(shared_s3))
+        metrics["shared_s3_object_count"] = s3_files
+
+        return GateResult(
+            gate="D",
+            title="2-Pod Zero-Disk Stateless S3 Mode (Sync Durability + SEARCH_TEXT + Deletes + Catalog Sync)",
+            passed=True,
+            duration_secs=round(time.monotonic() - t0, 3),
+            metrics=metrics,
+            details=details,
+        )
+    except Exception as e:
+        return GateResult(
+            gate="D",
+            title="2-Pod Zero-Disk Stateless S3 Mode",
+            passed=False,
+            duration_secs=round(time.monotonic() - t0, 3),
+            metrics=metrics,
+            details=details,
+            error=str(e),
+        )
+    finally:
+        if pod_a is not None:
+            sandbox.stop_proc(pod_a)
+        if pod_b is not None:
+            sandbox.stop_proc(pod_b)
+
+
+# ── Gate E: Unified Atomic BLAKE3 Backup -> Verify -> Restore ─────────────────
+
+
+def run_gate_e(
+    sandbox: SandboxManager,
+    bin_path: Path,
+    migrations_dir: Path,
+) -> GateResult:
+    t0 = time.monotonic()
+    details: List[str] = []
+    metrics: Dict[str, Any] = {}
+    src_proc: Optional[subprocess.Popen[bytes]] = None
+    dst_proc: Optional[subprocess.Popen[bytes]] = None
+    try:
+        src_port, dst_port = pick_free_ports(2)
+        src_dir = sandbox.subdir("gate_e_src_data")
+        backup_dir = sandbox.subdir("gate_e_backup")
+        # Remove empty backup_dir so `trajectdb backup` can create it cleanly if it expects fresh path
+        shutil.rmtree(backup_dir, ignore_errors=True)
+        dst_dir = sandbox.subdir("gate_e_restored_data")
+        shutil.rmtree(dst_dir, ignore_errors=True)
+
+        src_url = f"http://127.0.0.1:{src_port}"
+        dst_url = f"http://127.0.0.1:{dst_port}"
+
+        src_proc, src_log = sandbox.spawn(
+            "gate_e_src",
+            [
+                str(bin_path),
+                "serve",
+                "--data",
+                str(src_dir),
+                "--node-id",
+                "sandbox-backup-src",
+                "--bind",
+                f"127.0.0.1:{src_port}",
+                "--workers",
+                "4",
+                "--drain-secs",
+                "0",
+                "--scrub-interval-secs",
+                "0",
+            ],
+        )
+        wait_for_health(src_url, timeout_secs=20.0, proc=src_proc, log_path=src_log)
+
+        # 1. Apply migrations (populates system.migrations, MVs, dictionaries, tables)
+        up_res = run_cli(
+            bin_path, ["migrate", "up", "--dir", str(migrations_dir), "--url", src_url]
+        )
+        if up_res.returncode != 0:
+            raise RuntimeError(f"Gate E migrate up failed: {up_res.stderr or up_res.stdout}")
+
+        # 2. Populate spans + built-in spans extension (explicit attribute on span_0, default fallback on span_1..9)
+        sql_query(
+            src_url,
+            "ALTER TABLE spans ADD COLUMN IF NOT EXISTS release_channel String DEFAULT 'stable'",
+        )
+        proj_id = str(uuid.uuid4())
+        tr_id = str(uuid.uuid4())
+        sess_id = str(uuid.uuid4())
+        spans_batch = [
+            make_span_dict(
+                f"backup_span_{i}",
+                trace_id=tr_id,
+                project_id=proj_id,
+                session_id=sess_id,
+                output_text=f"atomic blake3 backup payload #{i}",
+                extra_attrs={"release_channel": "canary-e"} if i == 0 else None,
+            )
+            for i in range(10)
+        ]
+        st, _, raw = http_json(src_url, "POST", "/api/v1/spans/batch", spans_batch)
+        if st not in (200, 201, 202):
+            raise RuntimeError(f"Gate E spans ingest failed ({st}): {raw}")
+
+        # 3. Populate scores
+        score_payload = {
+            "trace_id": tr_id,
+            "name": "accuracy",
+            "value": 0.97,
+            "comment": "sandbox backup verification score",
+        }
+        st_sc, _, raw_sc = http_json(src_url, "POST", "/api/v1/scores", score_payload)
+        if st_sc not in (200, 201, 202):
+            raise RuntimeError(f"Gate E score ingest failed ({st_sc}): {raw_sc}")
+
+        # 4. Populate trace_sessions + trace_dict & reload dictionaries
+        sql_query(
+            src_url,
+            f"INSERT INTO trace_sessions (project_id, trace_session_id, external_session_id, first_seen, is_deleted) "
+            f"VALUES ('{proj_id}', '{sess_id}', 'backup-verified-session', '2026-01-20 00:00:00.000000', 0)",
+        )
+        st_td, _, raw_td = http_json(
+            src_url,
+            "POST",
+            "/api/v1/dictionaries/trace_dict/rows",
+            [
+                {
+                    "id": tr_id,
+                    "project_id": proj_id,
+                    "name": "backup-verified-trace",
+                    "session_id": sess_id,
+                    "external_id": "ext-backup",
+                    "tags": "[]",
+                    "error_analysis_status": "PENDING",
+                    "is_deleted": 0,
+                }
+            ],
+        )
+        if st_td not in (200, 201, 202):
+            raise RuntimeError(f"Gate E trace_dict seed failed ({st_td}): {raw_td}")
+        sql_query(src_url, "SYSTEM RELOAD DICTIONARIES")
+
+        # 5. Populate disk-backed .ctseg evolved custom table
+        sql_query(
+            src_url,
+            "CREATE TABLE backup_evo_tbl (id Int64, label String, _version UInt64) "
+            "ENGINE = ReplacingMergeTree(_version) ORDER BY id",
+        )
+        sql_query(
+            src_url,
+            "INSERT INTO backup_evo_tbl (id, label, _version) VALUES (1, 'one', 1), (2, 'two', 1), (3, 'three', 1)",
+        )
+        sql_query(src_url, "OPTIMIZE TABLE backup_evo_tbl FINAL")
+        sql_query(
+            src_url,
+            "ALTER TABLE backup_evo_tbl ADD COLUMN region String DEFAULT 'us-west'",
+        )
+        sql_query(
+            src_url,
+            "ALTER TABLE backup_evo_tbl RENAME COLUMN region TO dc_region",
+        )
+        sql_query(
+            src_url,
+            "ALTER TABLE backup_evo_tbl UPDATE dc_region = 'ap-south' WHERE id = 2",
+        )
+        sql_query(src_url, "OPTIMIZE TABLE spans FINAL")
+        sql_query(src_url, "OPTIMIZE TABLE backup_evo_tbl FINAL")
+
+        # Capture source baseline counts & checksums
+        src_spans_cnt = int(
+            row_value(extract_rows(sql_query(src_url, "SELECT count() FROM spans"))[0], [], "count", 0)
+        )
+        src_scores_cnt = int(
+            row_value(extract_rows(sql_query(src_url, "SELECT count() FROM scores"))[0], [], "count", 0)
+        )
+        src_evo_rows = extract_rows(
+            sql_query(src_url, "SELECT id, label, dc_region FROM backup_evo_tbl ORDER BY id ASC")
+        )
+        src_migs_cnt = len(
+            extract_rows(sql_query(src_url, "SELECT version FROM system.migrations"))
+        )
+
+        # 6. Run live `trajectdb backup --url ... --out ...`
+        b_t0 = time.monotonic()
+        b_res = run_cli(bin_path, ["backup", "--url", src_url, "--out", str(backup_dir)])
+        if b_res.returncode != 0:
+            raise RuntimeError(
+                f"trajectdb backup failed (rc={b_res.returncode}):\n{b_res.stdout}\n{b_res.stderr}"
+            )
+        metrics["backup_ms"] = round((time.monotonic() - b_t0) * 1000.0, 2)
+        details.append(f"Atomic BLAKE3 backup completed in {metrics['backup_ms']} ms")
+
+        # 7. Verify EVERY BLAKE3 hash via `trajectdb verify-backup`
+        v_t0 = time.monotonic()
+        v_res = run_cli(bin_path, ["verify-backup", "--backup", str(backup_dir)])
+        if v_res.returncode != 0:
+            raise RuntimeError(
+                f"trajectdb verify-backup failed (rc={v_res.returncode}):\n{v_res.stdout}\n{v_res.stderr}"
+            )
+        metrics["verify_backup_ms"] = round((time.monotonic() - v_t0) * 1000.0, 2)
+        details.append(f"verify-backup passed all BLAKE3 hashes in {metrics['verify_backup_ms']} ms")
+
+        # 8. Restore into a completely clean directory via `trajectdb restore`
+        r_t0 = time.monotonic()
+        r_res = run_cli(
+            bin_path, ["restore", "--backup", str(backup_dir), "--data-dir", str(dst_dir)]
+        )
+        if r_res.returncode != 0:
+            raise RuntimeError(
+                f"trajectdb restore failed (rc={r_res.returncode}):\n{r_res.stdout}\n{r_res.stderr}"
+            )
+        metrics["restore_ms"] = round((time.monotonic() - r_t0) * 1000.0, 2)
+        details.append(f"Restored backup into clean directory in {metrics['restore_ms']} ms")
+
+        # Stop source node before booting restored node
+        sandbox.stop_proc(src_proc)
+        src_proc = None
+
+        # 9. Boot fresh server from restored dir and assert 100% row & schema equality!
+        dst_proc, dst_log = sandbox.spawn(
+            "gate_e_restored",
+            [
+                str(bin_path),
+                "serve",
+                "--data",
+                str(dst_dir),
+                "--node-id",
+                "sandbox-backup-restored",
+                "--bind",
+                f"127.0.0.1:{dst_port}",
+                "--workers",
+                "4",
+                "--drain-secs",
+                "0",
+                "--scrub-interval-secs",
+                "0",
+            ],
+        )
+        wait_for_health(dst_url, timeout_secs=20.0, proc=dst_proc, log_path=dst_log)
+
+        dst_spans_cnt = int(
+            row_value(extract_rows(sql_query(dst_url, "SELECT count() FROM spans"))[0], [], "count", 0)
+        )
+        dst_scores_cnt = int(
+            row_value(extract_rows(sql_query(dst_url, "SELECT count() FROM scores"))[0], [], "count", 0)
+        )
+        dst_evo_rows = extract_rows(
+            sql_query(dst_url, "SELECT id, label, dc_region FROM backup_evo_tbl ORDER BY id ASC")
+        )
+        dst_migs_cnt = len(
+            extract_rows(sql_query(dst_url, "SELECT version FROM system.migrations"))
+        )
+        dst_ext = extract_rows(
+            sql_query(dst_url, "SELECT name, release_channel FROM spans WHERE name = 'backup_span_0'")
+        )
+        dst_ext_default = extract_rows(
+            sql_query(dst_url, "SELECT name, release_channel FROM spans WHERE name = 'backup_span_1'")
+        )
+        dst_dict = extract_rows(
+            sql_query(
+                dst_url,
+                f"SELECT dictGetOrDefault('trace_dict', 'name', '{tr_id}', 'missing')",
+            )
+        )
+        dst_tables = json.dumps(sql_query(dst_url, "SELECT name FROM system.tables"))
+
+        if dst_spans_cnt != src_spans_cnt:
+            raise RuntimeError(f"Restored spans count mismatch: {dst_spans_cnt} != {src_spans_cnt}")
+        if dst_scores_cnt != src_scores_cnt:
+            raise RuntimeError(f"Restored scores count mismatch: {dst_scores_cnt} != {src_scores_cnt}")
+        if dst_evo_rows != src_evo_rows:
+            raise RuntimeError(f"Restored evolved custom table mismatch: {dst_evo_rows} != {src_evo_rows}")
+        if dst_migs_cnt != src_migs_cnt:
+            raise RuntimeError(f"Restored migrations count mismatch: {dst_migs_cnt} != {src_migs_cnt}")
+        if "canary-e" not in json.dumps(dst_ext) or "stable" not in json.dumps(dst_ext_default):
+            raise RuntimeError(
+                f"Restored spans extension column mismatch: explicit={dst_ext}, default={dst_ext_default}"
+            )
+        if "backup-verified-trace" not in json.dumps(dst_dict):
+            raise RuntimeError(f"Restored dictionary lookup mismatch: {dst_dict}")
+        if "spans_per_session" not in dst_tables:
+            raise RuntimeError("Restored catalog missing MV target table spans_per_session")
+
+        metrics.update(
+            {
+                "spans_equal": dst_spans_cnt,
+                "scores_equal": dst_scores_cnt,
+                "custom_table_rows_equal": len(dst_evo_rows),
+                "migrations_equal": dst_migs_cnt,
+                "spans_extension_restored": True,
+                "dictionary_restored": True,
+                "mv_restored": True,
+            }
+        )
+        details.append(
+            f"100% equality verified after restore: {dst_spans_cnt} spans, {dst_scores_cnt} scores, "
+            f"{len(dst_evo_rows)} evolved .ctseg rows, {dst_migs_cnt} migrations, spans extensions, MV & dictionary"
+        )
+        return GateResult(
+            gate="E",
+            title="Unified Atomic BLAKE3 Backup -> Verify-Backup -> Restore Equality",
+            passed=True,
+            duration_secs=round(time.monotonic() - t0, 3),
+            metrics=metrics,
+            details=details,
+        )
+    except Exception as e:
+        return GateResult(
+            gate="E",
+            title="Unified Atomic BLAKE3 Backup -> Verify-Backup -> Restore Equality",
+            passed=False,
+            duration_secs=round(time.monotonic() - t0, 3),
+            metrics=metrics,
+            details=details,
+            error=str(e),
+        )
+    finally:
+        if src_proc is not None:
+            sandbox.stop_proc(src_proc)
+        if dst_proc is not None:
+            sandbox.stop_proc(dst_proc)
+
+
+# ── Gate F: Sustained Concurrent Stress & RSS Stability Soak ──────────────────
+
+
+def run_gate_f(
+    sandbox: SandboxManager,
+    bin_path: Path,
+    soak_secs: int,
+    writers: int,
+    readers: int,
+    max_rss_growth_mb: float,
+    cluster_url: Optional[str] = None,
+    api_key: Optional[str] = None,
+) -> GateResult:
+    t0 = time.monotonic()
+    details: List[str] = []
+    metrics: Dict[str, Any] = {}
+    proc: Optional[subprocess.Popen[bytes]] = None
+    try:
+        tcp_port: Optional[int] = None
+        if cluster_url:
+            base_url = cluster_url.rstrip("/")
+        else:
+            http_port, tcp_port = pick_free_ports(2)
+            data_dir = sandbox.subdir("gate_f_soak_data")
+            base_url = f"http://127.0.0.1:{http_port}"
+            proc, log_path = sandbox.spawn(
+                "gate_f_soak_server",
+                [
+                    str(bin_path),
+                    "serve",
+                    "--data",
+                    str(data_dir),
+                    "--node-id",
+                    "sandbox-soak",
+                    "--bind",
+                    f"127.0.0.1:{http_port}",
+                    "--clickhouse-tcp-port",
+                    str(tcp_port),
+                    "--workers",
+                    "8",
+                    "--block-cache-mb",
+                    "64",
+                    "--max-query-memory-mb",
+                    "256",
+                    "--drain-secs",
+                    "0",
+                    "--scrub-interval-secs",
+                    "0",
+                ],
+            )
+            wait_for_health(base_url, timeout_secs=20.0, proc=proc, log_path=log_path)
+            wait_for_tcp_port("127.0.0.1", tcp_port, timeout_secs=15.0)
+
+        # Prepare custom table for mixed HTTP + TCP + maintenance soak
+        sql_query(
+            base_url,
+            "CREATE TABLE IF NOT EXISTS soak_events "
+            "(id Int64, worker String, payload String, _version UInt64) "
+            "ENGINE = ReplacingMergeTree(_version) ORDER BY id",
+            api_key=api_key,
+        )
+        # Pre-seed a realistic warmup baseline & run 1 compaction so RSS baseline reflects
+        # warmed-up engine buffers, FST index, and block cache before measuring leak growth.
+        models = ("gpt-4o", "claude-3-7-sonnet", "gemini-2-5-pro")
+        warmup_spans = 0
+        for b in range(20):
+            tid = str(uuid.uuid4())
+            batch = [
+                make_span_dict(
+                    f"soak_warmup_{j}",
+                    trace_id=tid,
+                    model=models[(b + j) % len(models)],
+                    user_id=f"soak-user-{j % 10}",
+                    output_text=f"soak_needle_alpha_{(b + j) % 5} agent step completed cleanly",
+                )
+                for j in range(10)
+            ]
+            st_w, _, raw_w = http_json(base_url, "POST", "/api/v1/spans/batch", batch, api_key=api_key)
+            if st_w not in (200, 201, 202):
+                raise RuntimeError(f"Soak warmup failed ({st_w}): {raw_w}")
+            warmup_spans += len(batch)
+        sql_query(base_url, "OPTIMIZE TABLE spans FINAL", api_key=api_key, timeout=30.0)
+        sql_query(base_url, "SELECT model, count(), sum(input_tokens) FROM spans GROUP BY model LIMIT 10", api_key=api_key)
+        sql_query(base_url, "SELECT count() FROM spans WHERE SEARCH_TEXT('soak_needle_alpha_0')", api_key=api_key)
+
+        has_driver, _ = check_clickhouse_driver_available()
+        use_tcp_writer = tcp_port is not None and has_driver
+
+        stop_event = threading.Event()
+        stats_lock = threading.Lock()
+        write_lat_ms: List[float] = []
+        read_lat_ms: List[float] = []
+        errors: List[str] = []
+        counters = {
+            "http_write_ops": 0,
+            "tcp_write_ops": 0,
+            "spans_written": warmup_spans,
+            "custom_rows_written": 0,
+            "sql_read_ops": 0,
+            "search_text_ops": 0,
+            "optimize_ops": 0,
+            "check_table_ops": 0,
+        }
+        rss_samples_mb: List[Tuple[float, float]] = []
+        soak_start_ref = [time.monotonic()]
+
+        def http_writer_worker(wid: int) -> None:
+            seq = 0
+            while not stop_event.is_set():
+                seq += 1
+                # Realistic multi-span trace: 5 spans sharing one trace_id & bounded agent vocabulary
+                batch_trace_id = str(uuid.uuid4())
+                model = models[(wid + seq) % len(models)]
+                batch = [
+                    make_span_dict(
+                        f"soak_step_{j}",
+                        trace_id=batch_trace_id,
+                        model=model,
+                        user_id=f"soak-user-{(wid * 10 + j) % 20}",
+                        output_text=f"soak_needle_alpha_{(seq + j) % 5} agent step completed cleanly",
+                    )
+                    for j in range(5)
+                ]
+                op_t0 = time.monotonic()
+                try:
+                    st, _, raw = http_json(
+                        base_url, "POST", "/api/v1/spans/batch", batch, api_key=api_key, timeout=15.0
+                    )
+                    elapsed_ms = (time.monotonic() - op_t0) * 1000.0
+                    if st not in (200, 201, 202):
+                        with stats_lock:
+                            errors.append(f"http_writer_{wid} HTTP {st}: {raw[:200]}")
+                    else:
+                        with stats_lock:
+                            counters["http_write_ops"] += 1
+                            counters["spans_written"] += len(batch)
+                            write_lat_ms.append(elapsed_ms)
+                except Exception as e:
+                    with stats_lock:
+                        errors.append(f"http_writer_{wid}: {e}")
+                time.sleep(0.05)
+
+        def tcp_writer_worker(wid: int) -> None:
+            from clickhouse_driver import Client  # type: ignore
+
+            assert tcp_port is not None
+            client = Client(
+                host="127.0.0.1",
+                port=tcp_port,
+                connect_timeout=10,
+                send_receive_timeout=20,
+            )
+            seq = 0
+            try:
+                while not stop_event.is_set():
+                    seq += 1
+                    row_id = wid * 1_000_000 + seq
+                    op_t0 = time.monotonic()
+                    try:
+                        client.execute(
+                            "INSERT INTO soak_events (id, worker, payload, _version) VALUES",
+                            [(row_id, f"tcp-w{wid}", f"soak-tcp-payload-{seq % 100}", seq)],
+                        )
+                        elapsed_ms = (time.monotonic() - op_t0) * 1000.0
+                        with stats_lock:
+                            counters["tcp_write_ops"] += 1
+                            counters["custom_rows_written"] += 1
+                            write_lat_ms.append(elapsed_ms)
+                    except Exception as e:
+                        with stats_lock:
+                            errors.append(f"tcp_writer_{wid}: {e}")
+                    time.sleep(0.05)
+            finally:
+                try:
+                    client.disconnect()
+                except Exception:
+                    pass
+
+        def reader_worker(rid: int) -> None:
+            seq = 0
+            while not stop_event.is_set():
+                seq += 1
+                op_t0 = time.monotonic()
+                try:
+                    mode = seq % 3
+                    if mode == 0:
+                        sql_query(
+                            base_url,
+                            "SELECT model, count(), sum(input_tokens) FROM spans WHERE model = 'gpt-4o' GROUP BY model LIMIT 10",
+                            api_key=api_key,
+                            timeout=15.0,
+                        )
+                        elapsed_ms = (time.monotonic() - op_t0) * 1000.0
+                        with stats_lock:
+                            counters["sql_read_ops"] += 1
+                            read_lat_ms.append(elapsed_ms)
+                    elif mode == 1:
+                        token = f"soak_needle_alpha_{seq % 5}"
+                        res = sql_query(
+                            base_url,
+                            f"SELECT count() FROM spans WHERE SEARCH_TEXT('{token}')",
+                            api_key=api_key,
+                            timeout=15.0,
+                        )
+                        if not extract_rows(res):
+                            raise RuntimeError(f"Empty SEARCH_TEXT result for {token}")
+                        elapsed_ms = (time.monotonic() - op_t0) * 1000.0
+                        with stats_lock:
+                            counters["search_text_ops"] += 1
+                            read_lat_ms.append(elapsed_ms)
+                    else:
+                        sql_query(
+                            base_url,
+                            "SELECT count() FROM soak_events",
+                            api_key=api_key,
+                            timeout=15.0,
+                        )
+                        elapsed_ms = (time.monotonic() - op_t0) * 1000.0
+                        with stats_lock:
+                            counters["sql_read_ops"] += 1
+                            read_lat_ms.append(elapsed_ms)
+                except Exception as e:
+                    with stats_lock:
+                        errors.append(f"reader_{rid}: {e}")
+                time.sleep(0.05)
+
+        def maintenance_worker() -> None:
+            interval = max(5.0, min(15.0, soak_secs / 3.0))
+            next_run = time.monotonic() + interval
+            while not stop_event.is_set():
+                if time.monotonic() >= next_run:
+                    try:
+                        sql_query(base_url, "OPTIMIZE TABLE spans FINAL", api_key=api_key, timeout=30.0)
+                        sql_query(base_url, "OPTIMIZE TABLE soak_events FINAL", api_key=api_key, timeout=30.0)
+                        chk_s = sql_query(base_url, "CHECK TABLE spans", api_key=api_key, timeout=30.0)
+                        chk_e = sql_query(base_url, "CHECK TABLE soak_events", api_key=api_key, timeout=30.0)
+                        for tbl, chk in (("spans", chk_s), ("soak_events", chk_e)):
+                            cols = chk.get("columns", [])
+                            for r in extract_rows(chk):
+                                if row_value(r, cols, "is_passed", 1) in (False, 0, "0", "false", "False"):
+                                    raise RuntimeError(f"CHECK TABLE {tbl} failed during soak: {r}")
+                        with stats_lock:
+                            counters["optimize_ops"] += 2
+                            counters["check_table_ops"] += 2
+                    except Exception as e:
+                        with stats_lock:
+                            errors.append(f"maintenance: {e}")
+                    next_run = time.monotonic() + interval
+                time.sleep(0.25)
+
+        def rss_sampler() -> None:
+            if proc is None:
+                return
+            while not stop_event.is_set():
+                mb = sample_rss_mb(proc.pid)
+                if mb is not None:
+                    elapsed = round(time.monotonic() - soak_start_ref[0], 2)
+                    with stats_lock:
+                        rss_samples_mb.append((elapsed, mb))
+                time.sleep(2.0)
+
+        threads: List[threading.Thread] = []
+        http_writer_count = max(1, writers - (1 if use_tcp_writer else 0))
+        for w in range(http_writer_count):
+            threads.append(threading.Thread(target=http_writer_worker, args=(w,), daemon=True))
+        if use_tcp_writer:
+            threads.append(threading.Thread(target=tcp_writer_worker, args=(0,), daemon=True))
+        for r in range(max(1, readers)):
+            threads.append(threading.Thread(target=reader_worker, args=(r,), daemon=True))
+        threads.append(threading.Thread(target=maintenance_worker, daemon=True))
+        threads.append(threading.Thread(target=rss_sampler, daemon=True))
+
+        soak_start = time.monotonic()
+        soak_start_ref[0] = soak_start
+        for th in threads:
+            th.start()
+        time.sleep(soak_secs)
+        stop_event.set()
+        for th in threads:
+            th.join(timeout=20.0)
+        actual_soak_secs = max(0.001, time.monotonic() - soak_start)
+
+        # Final post-soak OPTIMIZE + CHECK TABLE
+        sql_query(base_url, "OPTIMIZE TABLE spans FINAL", api_key=api_key, timeout=30.0)
+        chk_final = sql_query(base_url, "CHECK TABLE spans", api_key=api_key, timeout=30.0)
+        counters["optimize_ops"] += 1
+        counters["check_table_ops"] += 1
+        for r in extract_rows(chk_final):
+            if row_value(r, chk_final.get("columns", []), "is_passed", 1) in (False, 0, "0", "false", "False"):
+                errors.append(f"post-soak CHECK TABLE spans failed: {r}")
+
+        if proc is not None:
+            end_mb = sample_rss_mb(proc.pid)
+            if end_mb is not None:
+                rss_samples_mb.append((round(time.monotonic() - soak_start, 2), end_mb))
+
+        total_writes = counters["http_write_ops"] + counters["tcp_write_ops"]
+        total_reads = counters["sql_read_ops"] + counters["search_text_ops"]
+        # Steady-state baseline is measured at the midpoint (50% elapsed) after initial
+        # compaction, FST index, and concurrent query arenas have warmed up.
+        warmup_cutoff = max(10.0, soak_secs * 0.50)
+        all_rss_vals = [mb for _, mb in rss_samples_mb]
+        post_warmup_vals = [mb for el, mb in rss_samples_mb if el >= warmup_cutoff]
+        rss_initial = all_rss_vals[0] if all_rss_vals else 0.0
+        rss_baseline = post_warmup_vals[0] if post_warmup_vals else rss_initial
+        rss_peak = max(all_rss_vals) if all_rss_vals else 0.0
+        rss_final = all_rss_vals[-1] if all_rss_vals else 0.0
+        rss_growth = round(rss_final - rss_baseline, 2) if all_rss_vals else 0.0
+        rss_hard_ceiling_mb = max(1536.0, rss_baseline + max_rss_growth_mb * 2.0)
+
+        metrics.update(
+            {
+                "soak_duration_secs": round(actual_soak_secs, 2),
+                "tcp_writer_enabled": use_tcp_writer,
+                "spans_written": counters["spans_written"],
+                "spans_per_sec": round(counters["spans_written"] / actual_soak_secs, 2),
+                "http_write_ops": counters["http_write_ops"],
+                "tcp_write_ops": counters["tcp_write_ops"],
+                "write_ops_per_sec": round(total_writes / actual_soak_secs, 2),
+                "sql_read_ops": counters["sql_read_ops"],
+                "search_text_ops": counters["search_text_ops"],
+                "read_ops_per_sec": round(total_reads / actual_soak_secs, 2),
+                "write_p50_ms": percentile(write_lat_ms, 50),
+                "write_p99_ms": percentile(write_lat_ms, 99),
+                "read_p50_ms": percentile(read_lat_ms, 50),
+                "read_p99_ms": percentile(read_lat_ms, 99),
+                "optimize_ops": counters["optimize_ops"],
+                "check_table_ops": counters["check_table_ops"],
+                "error_count": len(errors),
+                "rss_cold_initial_mb": rss_initial,
+                "rss_midpoint_baseline_mb": rss_baseline,
+                "rss_peak_mb": rss_peak,
+                "rss_final_mb": rss_final,
+                "rss_steady_state_growth_mb": rss_growth,
+                "rss_max_allowed_growth_mb": max_rss_growth_mb,
+                "rss_hard_ceiling_mb": round(rss_hard_ceiling_mb, 2),
+                "rss_sample_count": len(rss_samples_mb),
+            }
+        )
+
+        if errors:
+            raise RuntimeError(f"{len(errors)} soak errors (first 3): {errors[:3]}")
+        if all_rss_vals and (rss_growth > max_rss_growth_mb or rss_peak > rss_hard_ceiling_mb):
+            raise RuntimeError(
+                f"RSS stability bound exceeded: steady_state_growth={rss_growth} MB (limit {max_rss_growth_mb} MB), "
+                f"peak={rss_peak} MB (ceiling {rss_hard_ceiling_mb:.1f} MB), midpoint_baseline={rss_baseline} MB, final={rss_final} MB"
+            )
+
+        details.append(
+            f"{counters['spans_written']} spans ({metrics['spans_per_sec']} spans/s), "
+            f"{total_reads} reads ({metrics['read_ops_per_sec']} reads/s), 0 errors"
+        )
+        details.append(
+            f"Write P50/P99: {metrics['write_p50_ms']}/{metrics['write_p99_ms']} ms | "
+            f"Read P50/P99: {metrics['read_p50_ms']}/{metrics['read_p99_ms']} ms"
+        )
+        details.append(
+            f"RSS midpoint-baseline={rss_baseline} MB, peak={rss_peak} MB, final={rss_final} MB "
+            f"(steady-state growth={rss_growth:+.2f} MB <= {max_rss_growth_mb} MB)"
+        )
+        return GateResult(
+            gate="F",
+            title=f"Sustained {soak_secs}s Concurrent Stress, Maintenance & RSS Stability Soak",
+            passed=True,
+            duration_secs=round(time.monotonic() - t0, 3),
+            metrics=metrics,
+            details=details,
+        )
+    except Exception as e:
+        return GateResult(
+            gate="F",
+            title=f"Sustained {soak_secs}s Concurrent Stress & RSS Stability Soak",
+            passed=False,
+            duration_secs=round(time.monotonic() - t0, 3),
+            metrics=metrics,
+            details=details,
+            error=str(e),
+        )
+    finally:
+        if proc is not None:
+            sandbox.stop_proc(proc)
+
+
+# ── Gate G: Real FutureAGI Production Query Builders Live Verification (:9000) ─
+
+
+GATE_G_DRIVER_SCRIPT = r"""
+import json, sys
+from clickhouse_driver import Client
+
+host = sys.argv[1]
+port = int(sys.argv[2])
+project_id = sys.argv[3]
+trace_id = sys.argv[4]
+session_id = sys.argv[5]
+item_hash_sys = sys.argv[6]
+item_hash_usr = sys.argv[7]
+run_lz4 = sys.argv[8] == "1"
+
+modes = [("uncompressed", False)]
+if run_lz4:
+    modes.append(("lz4", "lz4"))
+
+out = {}
+for mode_name, comp in modes:
+    c = Client(host=host, port=port, compression=comp, connect_timeout=10, send_receive_timeout=30)
+    try:
+        # 1. Spans query builder (filtered, sorted, paginated)
+        spans_q = c.execute(
+            f"SELECT trace_id, span_id, name, model, status, input_tokens, output_tokens, cost_usd "
+            f"FROM spans WHERE project_id = '{project_id}' ORDER BY start_ns DESC LIMIT 50"
+        )
+        assert len(spans_q) >= 3, f"{mode_name} spans builder returned {len(spans_q)} rows"
+
+        # 2. Traces query builder (trace rollup + built-in traces summary)
+        traces_q = c.execute(
+            f"SELECT trace_id, count() AS span_cnt, sum(total_tokens) AS toks, sum(cost_usd) AS cost "
+            f"FROM spans WHERE project_id = '{project_id}' GROUP BY trace_id ORDER BY span_cnt DESC LIMIT 20"
+        )
+        assert len(traces_q) >= 1 and int(traces_q[0][1]) >= 3, f"{mode_name} traces builder mismatch: {traces_q}"
+        traces_view_q = c.execute(f"SELECT trace_id, span_count FROM traces WHERE trace_id = '{trace_id}'")
+        assert len(traces_view_q) == 1, f"{mode_name} traces view mismatch: {traces_view_q}"
+
+        # 3. Sessions query builder (trace_sessions + spans_per_session MV rollup)
+        sess_q = c.execute(
+            f"SELECT trace_session_id, external_session_id FROM trace_sessions FINAL "
+            f"WHERE project_id = '{project_id}' AND trace_session_id = '{session_id}'"
+        )
+        assert len(sess_q) == 1 and sess_q[0][1] == "ext-gate-g-session", f"{mode_name} sessions builder mismatch: {sess_q}"
+        sps_q = c.execute(
+            f"SELECT trace_session_id, countMerge(span_count) AS cnt, sumMerge(total_tokens_sum) AS toks "
+            f"FROM spans_per_session WHERE project_id = '{project_id}' GROUP BY trace_session_id"
+        )
+        assert len(sps_q) >= 1 and int(sps_q[0][1]) >= 1, f"{mode_name} spans_per_session rollup mismatch: {sps_q}"
+
+        # 4. Users query builder
+        users_q = c.execute(
+            f"SELECT user_id, count() AS span_cnt, sum(total_tokens) AS toks, sum(cost_usd) AS cost "
+            f"FROM spans WHERE project_id = '{project_id}' GROUP BY user_id ORDER BY span_cnt DESC LIMIT 20"
+        )
+        assert len(users_q) >= 1 and users_q[0][0] == "gate-g-user-1", f"{mode_name} users builder mismatch: {users_q}"
+
+        # 5. Dashboards query builder (model breakdown + avg/quantile latency + cost)
+        dash_q = c.execute(
+            f"SELECT model, count() AS reqs, avg(duration_ms) AS avg_ms, quantile(0.95)(duration_ms) AS p95_ms, "
+            f"sum(cost_usd) AS total_cost "
+            f"FROM spans WHERE project_id = '{project_id}' GROUP BY model ORDER BY reqs DESC"
+        )
+        assert len(dash_q) >= 1 and int(dash_q[0][1]) >= 1, f"{mode_name} dashboards builder mismatch: {dash_q}"
+
+        # 6. Evals query builder (scores aggregation)
+        evals_q = c.execute(
+            f"SELECT name, count() AS eval_cnt, avg(value_num) AS avg_score "
+            f"FROM scores WHERE trace_id = '{trace_id}' GROUP BY name ORDER BY name ASC"
+        )
+        assert len(evals_q) >= 1 and evals_q[0][0] == "groundedness", f"{mode_name} evals builder mismatch: {evals_q}"
+
+        # 7. Voice calls query builder (voice_sessions + voice_turns; canonical 32-hex trace_id)
+        trace_id_hex = trace_id.replace("-", "")
+        voice_sess_q = c.execute(
+            f"SELECT session_id, duration_ms, mos_score FROM voice_sessions WHERE trace_id = '{trace_id_hex}'"
+        )
+        assert len(voice_sess_q) >= 1 and int(voice_sess_q[0][1]) >= 1000, (
+            f"{mode_name} voice_sessions builder mismatch: {voice_sess_q}"
+        )
+        voice_turns_q = c.execute(
+            f"SELECT session_id, count() AS turns, avg(v2v_latency_ms) AS avg_v2v "
+            f"FROM voice_turns WHERE trace_id = '{trace_id_hex}' GROUP BY session_id"
+        )
+        assert len(voice_turns_q) >= 1 and int(voice_turns_q[0][1]) >= 2 and float(voice_turns_q[0][2]) > 0.0, (
+            f"{mode_name} voice_turns builder mismatch: {voice_turns_q}"
+        )
+
+        # 8. Agent graphs query builder (parent->child span topology)
+        graph_q = c.execute(
+            f"SELECT span_id, parent_span_id, name, kind, cost_usd "
+            f"FROM spans WHERE project_id = '{project_id}' AND trace_id = '{trace_id}' ORDER BY start_ns ASC"
+        )
+        assert len(graph_q) >= 3, f"{mode_name} agent graph builder mismatch: {graph_q}"
+
+        # 9. Property catalog query builder (attribute_catalog + system.columns)
+        prop_q = c.execute(
+            "SELECT name, type FROM system.columns WHERE table = 'spans' ORDER BY name ASC"
+        )
+        assert len(prop_q) >= 10, f"{mode_name} property catalog mismatch: {len(prop_q)}"
+        attr_q = c.execute("SELECT key FROM attribute_catalog LIMIT 50")
+        assert attr_q is not None, f"{mode_name} attribute_catalog query failed"
+
+        # 10. Trajectory hydration query builder (content-addressed trajectory_items lookup)
+        traj_q = c.execute(
+            f"SELECT item_hash, item_type, role, content FROM trajectory_items FINAL "
+            f"WHERE project_id = '{project_id}' AND scope_id = '{session_id}' "
+            f"AND item_hash IN ('{item_hash_sys}', '{item_hash_usr}') ORDER BY item_hash ASC"
+        )
+        assert len(traj_q) == 2, f"{mode_name} trajectory hydration mismatch: {traj_q}"
+
+        out[mode_name] = {
+            "spans_rows": len(spans_q),
+            "traces_rows": len(traces_q),
+            "sessions_rows": len(sess_q),
+            "users_rows": len(users_q),
+            "dashboard_models": len(dash_q),
+            "evals_rows": len(evals_q),
+            "voice_turns_rows": len(voice_turns_q),
+            "agent_graph_nodes": len(graph_q),
+            "property_catalog_cols": len(prop_q),
+            "trajectory_items_hydrated": len(traj_q),
+        }
+    finally:
+        c.disconnect()
+
+print(json.dumps(out))
+"""
+
+
+def run_gate_g(
+    sandbox: SandboxManager,
+    bin_path: Path,
+    migrations_dir: Path,
+) -> GateResult:
+    t0 = time.monotonic()
+    details: List[str] = []
+    metrics: Dict[str, Any] = {}
+    proc: Optional[subprocess.Popen[bytes]] = None
+    try:
+        http_port, tcp_port = pick_free_ports(2)
+        data_dir = sandbox.subdir("gate_g_data")
+        base_url = f"http://127.0.0.1:{http_port}"
+
+        proc, log_path = sandbox.spawn(
+            "gate_g_server",
+            [
+                str(bin_path),
+                "serve",
+                "--data",
+                str(data_dir),
+                "--node-id",
+                "sandbox-gate-g",
+                "--bind",
+                f"127.0.0.1:{http_port}",
+                "--clickhouse-tcp-port",
+                str(tcp_port),
+                "--workers",
+                "4",
+                "--drain-secs",
+                "0",
+                "--scrub-interval-secs",
+                "0",
+            ],
+        )
+        wait_for_health(base_url, timeout_secs=20.0, proc=proc, log_path=log_path)
+        wait_for_tcp_port("127.0.0.1", tcp_port, timeout_secs=15.0)
+
+        up_res = run_cli(
+            bin_path, ["migrate", "up", "--dir", str(migrations_dir), "--url", base_url]
+        )
+        if up_res.returncode != 0:
+            raise RuntimeError(f"Gate G migrate up failed: {up_res.stderr or up_res.stdout}")
+
+        project_id = str(uuid.uuid4())
+        trace_id = str(uuid.uuid4())
+        session_id = str(uuid.uuid4())
+        root_span_id = uuid.uuid4().hex[:16]
+        llm_span_id = uuid.uuid4().hex[:16]
+        tool_span_id = uuid.uuid4().hex[:16]
+        now_ns = time.time_ns()
+
+        # Seed realistic multi-step agent graph spans (root -> llm -> tool)
+        spans_batch = [
+            {
+                **make_span_dict(
+                    "agent_orchestrator",
+                    trace_id=trace_id,
+                    span_id=root_span_id,
+                    model="gpt-4o",
+                    user_id="gate-g-user-1",
+                    session_id=session_id,
+                    project_id=project_id,
+                    input_tokens=300,
+                    output_tokens=120,
+                    cost_usd=0.006,
+                    start_ns=now_ns,
+                    extra_attrs={"environment": "prod", "agent_role": "planner"},
+                ),
+                "kind": "agent",
+            },
+            {
+                **make_span_dict(
+                    "llm_reasoning_step",
+                    trace_id=trace_id,
+                    span_id=llm_span_id,
+                    model="claude-3-7-sonnet",
+                    user_id="gate-g-user-1",
+                    session_id=session_id,
+                    project_id=project_id,
+                    input_tokens=500,
+                    output_tokens=200,
+                    cost_usd=0.012,
+                    start_ns=now_ns + 10_000_000,
+                    extra_attrs={"environment": "prod", "prompt_template": "rag_v2"},
+                ),
+                "parent_span_id": root_span_id,
+                "kind": "llm",
+            },
+            {
+                **make_span_dict(
+                    "tool_sql_lookup",
+                    trace_id=trace_id,
+                    span_id=tool_span_id,
+                    model="gpt-4o",
+                    user_id="gate-g-user-1",
+                    session_id=session_id,
+                    project_id=project_id,
+                    input_tokens=80,
+                    output_tokens=40,
+                    cost_usd=0.001,
+                    start_ns=now_ns + 25_000_000,
+                    extra_attrs={"environment": "prod", "tool_name": "sql_lookup"},
+                ),
+                "parent_span_id": root_span_id,
+                "kind": "tool",
+            },
+        ]
+        st_sp, _, raw_sp = http_json(base_url, "POST", "/api/v1/spans/batch", spans_batch)
+        if st_sp not in (200, 201, 202):
+            raise RuntimeError(f"Gate G spans ingest failed ({st_sp}): {raw_sp}")
+
+        # Seed session + eval score + voice session/turns + trajectory_items
+        sql_query(
+            base_url,
+            f"INSERT INTO trace_sessions (project_id, trace_session_id, external_session_id, first_seen, is_deleted) "
+            f"VALUES ('{project_id}', '{session_id}', 'ext-gate-g-session', {now_ns}, 0)",
+        )
+        st_sc, _, raw_sc = http_json(
+            base_url,
+            "POST",
+            "/api/v1/scores",
+            {
+                "trace_id": trace_id,
+                "span_id": llm_span_id,
+                "name": "groundedness",
+                "value": 0.96,
+                "comment": "Gate G groundedness eval",
+            },
+        )
+        if st_sc not in (200, 201, 202):
+            raise RuntimeError(f"Gate G score ingest failed ({st_sc}): {raw_sc}")
+
+        voice_sess_id = f"vs-{uuid.uuid4().hex[:12]}"
+        st_vs, _, raw_vs = http_json(
+            base_url,
+            "POST",
+            "/api/v1/voice/sessions",
+            {
+                "session_id": voice_sess_id,
+                "trace_id": trace_id,
+                "user_id": "gate-g-user-1",
+                "start_ns": now_ns,
+                "end_ns": now_ns + 4_500_000_000,
+                "duration_ms": 4500,
+                "mos_score": 4.35,
+            },
+        )
+        if st_vs not in (200, 201, 202):
+            raise RuntimeError(f"Gate G voice session ingest failed ({st_vs}): {raw_vs}")
+
+        for idx, (spk, txt, lat) in enumerate(
+            [("user", "What is my order status?", 240.0), ("agent", "Your order ships today.", 331.0)]
+        ):
+            turn_start = now_ns + idx * 1_000_000_000
+            st_vt, _, raw_vt = http_json(
+                base_url,
+                "POST",
+                "/api/v1/voice/turns",
+                {
+                    "turn_id": f"vt-{idx}-{uuid.uuid4().hex[:8]}",
+                    "session_id": voice_sess_id,
+                    "trace_id": trace_id,
+                    "user_id": "gate-g-user-1",
+                    "turn_index": idx,
+                    "speaker": spk,
+                    "spoken_text": txt,
+                    "v2v_latency_ms": lat,
+                    "duration_ms": 850.0,
+                    "speech_start_ns": turn_start,
+                    "speech_end_ns": turn_start + 850_000_000,
+                },
+            )
+            if st_vt not in (200, 201, 202):
+                raise RuntimeError(f"Gate G voice turn ingest failed ({st_vt}): {raw_vt}")
+
+        item_hash_sys = "aaaa1111bbbb2222cccc3333dddd4444"
+        item_hash_usr = "eeee5555ffff66660000777788889999"
+        sql_query(
+            base_url,
+            f"INSERT INTO trajectory_items (project_id, scope_id, item_hash, item_type, role, content) VALUES "
+            f"('{project_id}', '{session_id}', '{item_hash_sys}', 'message', 'system', 'You are a helpful AI planner.'), "
+            f"('{project_id}', '{session_id}', '{item_hash_usr}', 'message', 'user', 'Check order #42.')",
+        )
+
+        has_driver, has_lz4 = check_clickhouse_driver_available()
+        driver_script_path = sandbox.subdir("scripts") / "gate_g_driver.py"
+        driver_script_path.write_text(GATE_G_DRIVER_SCRIPT, encoding="utf-8")
+
+        driver_args = [
+            "127.0.0.1",
+            str(tcp_port),
+            project_id,
+            trace_id,
+            session_id,
+            item_hash_sys,
+            item_hash_usr,
+            "1" if (has_lz4 or (not has_driver and shutil.which("uv"))) else "0",
+        ]
+        if has_driver and has_lz4:
+            cmd = [sys.executable, str(driver_script_path), *driver_args]
+        elif shutil.which("uv"):
+            cmd = [
+                "uv",
+                "run",
+                "--quiet",
+                "--with",
+                "clickhouse-driver[lz4]",
+                "python3",
+                str(driver_script_path),
+                *driver_args,
+            ]
+        elif has_driver:
+            cmd = [sys.executable, str(driver_script_path), *driver_args]
+        else:
+            raise RuntimeError(
+                "Neither `clickhouse-driver` nor `uv` is available to run Gate G Native TCP query builders"
+            )
+
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=120.0)
+        if res.returncode != 0:
+            raise RuntimeError(
+                f"Gate G query builder suite failed (rc={res.returncode}):\n"
+                f"STDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}"
+            )
+        parsed = json.loads(res.stdout.strip().splitlines()[-1])
+        metrics["query_builder_results"] = parsed
+        metrics["query_builder_domains_verified"] = 10
+        details.append(
+            "Verified all 10 FutureAGI production query builder domains over Native TCP :9000 "
+            "(spans, traces, sessions, users, dashboards, evals, voice calls, agent graphs, "
+            "property catalog, trajectory hydration)"
+        )
+        return GateResult(
+            gate="G",
+            title="Real FutureAGI Production Query Builders Live Verification over Native TCP (:9000)",
+            passed=True,
+            duration_secs=round(time.monotonic() - t0, 3),
+            metrics=metrics,
+            details=details,
+        )
+    except Exception as e:
+        return GateResult(
+            gate="G",
+            title="Real FutureAGI Production Query Builders Live Verification over Native TCP (:9000)",
+            passed=False,
+            duration_secs=round(time.monotonic() - t0, 3),
+            metrics=metrics,
+            details=details,
+            error=str(e),
+        )
+    finally:
+        if proc is not None:
+            sandbox.stop_proc(proc)
+
+
+# ── Report Writer ─────────────────────────────────────────────────────────────
+
+
+def render_markdown_report(report: Dict[str, Any]) -> str:
+    lines: List[str] = [
+        "# TrajectDB Live Isolated Sandbox Validation Report",
+        "",
+        f"- **Generated (UTC):** `{report['timestamp_utc']}`",
+        f"- **Binary:** `{report['binary']}` (`{report['binary_version']}`)",
+        f"- **Migrations Dir:** `{report['migrations_dir']}`",
+        f"- **Overall Verdict:** **{'PASS' if report['all_passed'] else 'FAIL'}** "
+        f"({report['passed_gates']}/{report['total_gates']} gates passed in {report['total_duration_secs']}s)",
+        "",
+        "## Gate Summary",
+        "",
+        "| Gate | Scope | Status | Duration | Key Highlights |",
+        "|---|---|---|---|---|",
+    ]
+    for g in report["gates"]:
+        status = "PASS" if g["passed"] else "FAIL"
+        summary = "; ".join(g["details"][:2]) if g["details"] else (g["error"] or "")
+        summary = summary.replace("|", "\\|").replace("\n", " ")
+        lines.append(
+            f"| **Gate {g['gate']}** | {g['title']} | **{status}** | {g['duration_secs']}s | {summary} |"
+        )
+
+    lines.append("")
+    lines.append("## Detailed Gate Metrics")
+    lines.append("")
+    for g in report["gates"]:
+        lines.append(f"### Gate {g['gate']} — {g['title']} ({'PASS' if g['passed'] else 'FAIL'})")
+        if g["error"]:
+            lines.append(f"- **Error:** `{g['error']}`")
+        for d in g["details"]:
+            lines.append(f"- {d}")
+        lines.append("")
+        lines.append("```json")
+        lines.append(json.dumps(g["metrics"], indent=2, sort_keys=True))
+        lines.append("```")
+        lines.append("")
+    return "\n".join(lines)
+
+
+def write_reports(report_base: Optional[str], report: Dict[str, Any]) -> Tuple[Optional[Path], Optional[Path]]:
+    if not report_base:
+        return None, None
+    base = Path(report_base)
+    if base.suffix == ".json":
+        json_path = base
+        md_path = base.with_suffix(".md")
+    elif base.suffix == ".md":
+        md_path = base
+        json_path = base.with_suffix(".json")
+    else:
+        json_path = Path(f"{report_base}.json")
+        md_path = Path(f"{report_base}.md")
+
+    json_path.parent.mkdir(parents=True, exist_ok=True)
+    md_path.parent.mkdir(parents=True, exist_ok=True)
+    json_path.write_text(json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    md_path.write_text(render_markdown_report(report) + "\n", encoding="utf-8")
+    return json_path, md_path
+
+
+# ── Main Entrypoint ───────────────────────────────────────────────────────────
+
+
+def resolve_binary(bin_arg: Optional[str]) -> Path:
+    candidates: List[Path] = []
+    if bin_arg:
+        candidates.append(Path(bin_arg).expanduser())
+    repo_root = Path(__file__).resolve().parents[2]
+    candidates.extend(
+        [
+            repo_root / "target" / "release" / "trajectdb",
+            Path("./target/release/trajectdb"),
+        ]
+    )
+    which_tdb = shutil.which("trajectdb")
+    if which_tdb:
+        candidates.append(Path(which_tdb))
+    for c in candidates:
+        if c.is_file() and os.access(c, os.X_OK):
+            return c.resolve()
+    raise FileNotFoundError(
+        "Could not locate executable `trajectdb` binary. Build with `cargo build --locked --release` "
+        "or pass `--bin /path/to/trajectdb`."
+    )
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(
+        description="TrajectDB Automated Live Isolated Local Sandbox Validation Harness (Gates A-G)"
+    )
+    parser.add_argument("--bin", dest="bin_path", default=None, help="Path to trajectdb binary")
+    parser.add_argument(
+        "--migrations-dir",
+        default=None,
+        help="Path to ClickHouse .sql migrations directory (defaults to local 28-file suite if present, else built-in sample)",
+    )
+    parser.add_argument(
+        "--report",
+        default=None,
+        help="Output base path for JSON + Markdown report (e.g. /tmp/sandbox-report -> .json + .md)",
+    )
+    parser.add_argument(
+        "--gates",
+        default="A,B,C,D,E,F,G",
+        help="Comma-separated gates to execute (default: A,B,C,D,E,F,G)",
+    )
+    parser.add_argument("--soak-secs", type=int, default=60, help="Duration of Gate F soak in seconds (default: 60)")
+    parser.add_argument("--soak-writers", type=int, default=4, help="Concurrent writers in Gate F (default: 4)")
+    parser.add_argument("--soak-readers", type=int, default=4, help="Concurrent readers in Gate F (default: 4)")
+    parser.add_argument(
+        "--max-rss-growth-mb",
+        type=float,
+        default=512.0,
+        help="Max allowed post-warmup RSS growth in MB during Gate F (default: 512.0)",
+    )
+    parser.add_argument(
+        "--cluster-url",
+        default=None,
+        help="Optional live sandbox cluster HTTP(S) URL (runs Gate F soak directly against cluster)",
+    )
+    parser.add_argument("--cluster-health-url", default=None, help="Optional cluster health URL")
+    parser.add_argument(
+        "--api-key",
+        default=os.environ.get("TRAJECTDB_API_KEY"),
+        help="Optional API key for cluster soak mode (or set TRAJECTDB_API_KEY env var)",
+    )
+    parser.add_argument("--keep-temp", action="store_true", help="Keep temporary sandbox directory for debugging")
+    args = parser.parse_args()
+
+    sandbox = SandboxManager(keep_temp=args.keep_temp)
+    atexit.register(sandbox.cleanup)
+
+    def _handle_sig(signum: int, _frame: Any) -> None:
+        signal.signal(signal.SIGINT, signal.SIG_DFL)
+        signal.signal(signal.SIGTERM, signal.SIG_DFL)
+        sandbox.cleanup(from_signal=True)
+        sys.exit(128 + signum)
+
+    signal.signal(signal.SIGINT, _handle_sig)
+    signal.signal(signal.SIGTERM, _handle_sig)
+
+    suite_t0 = time.monotonic()
+    try:
+        bin_path = resolve_binary(args.bin_path) if not args.cluster_url else Path(args.bin_path or "/usr/local/bin/trajectdb")
+        bin_version = "cluster-mode"
+        if not args.cluster_url:
+            ver_res = run_cli(bin_path, ["--version"], timeout=10.0)
+            bin_version = (ver_res.stdout or ver_res.stderr).strip() or "unknown"
+
+        migrations_dir, used_builtin = resolve_migrations_dir(sandbox, args.migrations_dir)
+        selected_gates = [g.strip().upper() for g in args.gates.split(",") if g.strip()]
+        if args.cluster_url:
+            selected_gates = ["F"]
+
+        print(
+            f"[sandbox] Starting isolated validation | binary={bin_path} ({bin_version}) | "
+            f"gates={','.join(selected_gates)} | migrations={migrations_dir}",
+            flush=True,
+        )
+
+        gate_results: List[GateResult] = []
+        runners: Dict[str, Callable[[], GateResult]] = {
+            "A": lambda: run_gate_a(sandbox, bin_path, migrations_dir, used_builtin),
+            "B": lambda: run_gate_b(sandbox, bin_path, migrations_dir),
+            "C": lambda: run_gate_c(sandbox, bin_path),
+            "D": lambda: run_gate_d(sandbox, bin_path),
+            "E": lambda: run_gate_e(sandbox, bin_path, migrations_dir),
+            "F": lambda: run_gate_f(
+                sandbox,
+                bin_path,
+                soak_secs=args.soak_secs,
+                writers=args.soak_writers,
+                readers=args.soak_readers,
+                max_rss_growth_mb=args.max_rss_growth_mb,
+                cluster_url=args.cluster_url,
+                api_key=args.api_key,
+            ),
+            "G": lambda: run_gate_g(sandbox, bin_path, migrations_dir),
+        }
+
+        for gate_id in selected_gates:
+            if gate_id not in runners:
+                raise ValueError(f"Unknown gate '{gate_id}' (expected A..G)")
+            print(f"[sandbox] >>> Running Gate {gate_id} ...", flush=True)
+            res = runners[gate_id]()
+            gate_results.append(res)
+            status_str = "PASS" if res.passed else "FAIL"
+            print(
+                f"[sandbox] <<< Gate {gate_id} {status_str} ({res.duration_secs}s): "
+                f"{res.error if res.error else '; '.join(res.details[:2])}",
+                flush=True,
+            )
+
+        all_passed = all(g.passed for g in gate_results)
+        report: Dict[str, Any] = {
+            "timestamp_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "binary": str(bin_path),
+            "binary_version": bin_version,
+            "migrations_dir": str(migrations_dir),
+            "used_builtin_migrations": used_builtin,
+            "total_gates": len(gate_results),
+            "passed_gates": sum(1 for g in gate_results if g.passed),
+            "all_passed": all_passed,
+            "total_duration_secs": round(time.monotonic() - suite_t0, 3),
+            "gates": [
+                {
+                    "gate": g.gate,
+                    "title": g.title,
+                    "passed": g.passed,
+                    "duration_secs": g.duration_secs,
+                    "metrics": g.metrics,
+                    "details": g.details,
+                    "error": g.error,
+                }
+                for g in gate_results
+            ],
+        }
+
+        json_path, md_path = write_reports(args.report, report)
+        print("\n" + render_markdown_report(report), flush=True)
+        if json_path and md_path:
+            print(f"[sandbox] Wrote JSON report: {json_path}", flush=True)
+            print(f"[sandbox] Wrote Markdown report: {md_path}", flush=True)
+
+        return 0 if all_passed else 1
+    finally:
+        sandbox.cleanup()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

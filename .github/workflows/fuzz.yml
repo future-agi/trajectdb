@@ -1,0 +1,33 @@
+name: Continuous Fuzzing (cargo-fuzz)
+
+on:
+  schedule:
+    - cron: "0 3 * * *"
+  workflow_dispatch:
+    inputs:
+      duration_secs:
+        description: "Seconds per fuzz target"
+        default: "120"
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  fuzz:
+    name: libFuzzer (${{ matrix.target }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - fuzz_sql_parser
+          - fuzz_otlp_ingest
+          - fuzz_json_and_proto
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+      - name: Install cargo-fuzz
+        run: cargo install cargo-fuzz --locked
+      - name: Run ${{ matrix.target }}
+        run: cargo +nightly fuzz run ${{ matrix.target }} -- -max_total_time=${{ github.event.inputs.duration_secs || '120' }}

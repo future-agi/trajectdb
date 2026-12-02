@@ -1,0 +1,4602 @@
+//! Recursive-descent parser for ANSI SQL + ATQL Agent, RL, Memory, Robotics & Admin Commands
+//! with strict recursion-depth protection.
+
+use crate::error::{DbError, Result};
+use crate::query::ast::*;
+use crate::query::lexer::{tokenize_query, Token};
+use crate::storage::relations::ColumnDef;
+
+const MAX_PARSE_DEPTH: usize = 64;
+
+pub fn parse_query(sql: &str) -> Result<Statement> {
+    let trimmed = sql.trim().trim_end_matches(';').trim();
+    let upper = trimmed.to_ascii_uppercase();
+    // Intercept `PREPARE <name> AS <sql_template>` preserving `$1`, `$2` placeholders verbatim!
+    if upper.starts_with("PREPARE ")
+        && let Some(as_pos) = upper.find(" AS ") {
+            let header = trimmed[..as_pos].trim();
+            let sql_template = trimmed[as_pos + 4..].trim().to_string();
+            let parts: Vec<&str> = header.split_whitespace().collect();
+            if parts.len() == 2
+                && parts[0].eq_ignore_ascii_case("PREPARE")
+                && !sql_template.is_empty()
+            {
+                let name = parts[1].trim_matches('\'').trim_matches('"').to_string();
+                return Ok(Statement::PrepareStmt { name, sql_template });
+            }
+        }
+    // Intercept legacy `CREATE MATERIALIZED VIEW <name> AS <query_sql>` before tokenizing to preserve
+    // exact SQL text, EXCEPT when ClickHouse DDL clauses (`OR REPLACE`, `IF NOT EXISTS`, `TO`,
+    // `ENGINE`, `ORDER BY`) or `*State` combinators are used (those route to `CreateClickHouseMv`).
+    if upper.starts_with("CREATE ")
+        && upper.contains("MATERIALIZED VIEW ")
+        && let Some(as_pos) = upper.find(" AS ")
+    {
+        let header = trimmed[..as_pos].trim();
+        let query_sql = trimmed[as_pos + 4..].trim().to_string();
+        let parts: Vec<&str> = header.split_whitespace().collect();
+        if parts.len() == 4
+            && parts[0].eq_ignore_ascii_case("CREATE")
+            && parts[1].eq_ignore_ascii_case("MATERIALIZED")
+            && parts[2].eq_ignore_ascii_case("VIEW")
+            && !query_sql.is_empty()
+        {
+            let name = parts[3].trim_matches('\'').trim_matches('"').to_string();
+            // Validate the inner SQL parses cleanly!
+            let inner_stmt = parse_query(&query_sql)?;
+            let uses_state_combinator = matches!(&inner_stmt, Statement::Select(sel) if select_uses_mv_state_combinators(sel));
+            if !uses_state_combinator {
+                return Ok(Statement::CreateMaterializedView { name, query_sql });
+            }
+        }
+    }
+
+    let tokens = tokenize_query(sql)?;
+    let mut p = Parser {
+        tokens,
+        pos: 0,
+        depth: 0,
+        expr_nodes: 0,
+    };
+    let stmt = p.parse_statement()?;
+    if matches!(p.peek(), Token::Semicolon) {
+        p.advance();
+    }
+    if !matches!(p.peek(), Token::Eof) {
+        return Err(DbError::QueryParse(format!(
+            "unexpected trailing token: {:?}",
+            p.peek()
+        )));
+    }
+    Ok(stmt)
+}
+
+const MAX_EXPR_NODES: usize = 2_048;
+
+struct Parser {
+    tokens: Vec<Token>,
+    pos: usize,
+    depth: usize,
+    expr_nodes: usize,
+}
+
+impl Parser {
+    fn bump_expr_node(&mut self) -> Result<()> {
+        self.expr_nodes += 1;
+        if self.expr_nodes > MAX_EXPR_NODES {
+            return Err(DbError::QueryParse(
+                "query expression complexity limit exceeded (max 2048 AST nodes)".into(),
+            ));
+        }
+        Ok(())
+    }
+    fn enter_depth(&mut self) -> Result<()> {
+        self.depth += 1;
+        if self.depth > MAX_PARSE_DEPTH {
+            return Err(DbError::QueryParse("query nesting depth exceeded".into()));
+        }
+        Ok(())
+    }
+
+    fn leave_depth(&mut self) {
+        self.depth = self.depth.saturating_sub(1);
+    }
+
+    fn peek(&self) -> &Token {
+        self.tokens.get(self.pos).unwrap_or(&Token::Eof)
+    }
+
+    fn peek_at(&self, offset: usize) -> &Token {
+        self.tokens.get(self.pos + offset).unwrap_or(&Token::Eof)
+    }
+
+    fn advance(&mut self) -> Token {
+        let t = self.peek().clone();
+        if self.pos < self.tokens.len() {
+            self.pos += 1;
+        }
+        t
+    }
+
+    fn peek_kw(&self, kw: &str) -> bool {
+        matches!(self.peek(), Token::Ident(s) if s.eq_ignore_ascii_case(kw))
+    }
+
+    fn peek_kw_at(&self, offset: usize, kw: &str) -> bool {
+        matches!(self.peek_at(offset), Token::Ident(s) if s.eq_ignore_ascii_case(kw))
+    }
+
+    fn skip_optional_on_cluster(&mut self) -> Result<()> {
+        if self.peek_kw("ON") && self.peek_kw_at(1, "CLUSTER") {
+            self.advance();
+            self.advance();
+            let _ = self.expect_str_or_ident()?;
+        }
+        Ok(())
+    }
+
+    fn eat_kw(&mut self, kw: &str) -> bool {
+        if self.peek_kw(kw) {
+            self.advance();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn expect_kw(&mut self, kw: &str) -> Result<()> {
+        if self.eat_kw(kw) {
+            Ok(())
+        } else {
+            Err(DbError::QueryParse(format!(
+                "expected keyword '{kw}', found {:?}",
+                self.peek()
+            )))
+        }
+    }
+
+    fn expect_str_or_ident(&mut self) -> Result<String> {
+        match self.advance() {
+            Token::StringLit(s) | Token::Ident(s) => Ok(s),
+            other => Err(DbError::QueryParse(format!(
+                "expected string or identifier, found {other:?}"
+            ))),
+        }
+    }
+
+    fn expect_f64(&mut self) -> Result<f64> {
+        match self.advance() {
+            Token::FloatLit(f) => Ok(f),
+            Token::IntLit(i) => Ok(i as f64),
+            other => Err(DbError::QueryParse(format!("expected number, found {other:?}"))),
+        }
+    }
+
+    fn parse_statement(&mut self) -> Result<Statement> {
+        self.enter_depth()?;
+        let res = self.parse_statement_inner();
+        self.leave_depth();
+        res
+    }
+
+    fn parse_statement_inner(&mut self) -> Result<Statement> {
+        if self.eat_kw("EXPLAIN") {
+            if self.eat_kw("ESTIMATE") {
+                let inner = self.parse_statement()?;
+                return Ok(Statement::ExplainEstimate(Box::new(inner)));
+            }
+            let analyze = self.eat_kw("ANALYZE");
+            if !analyze {
+                // Accept optional ClickHouse EXPLAIN mode keywords (PLAN / PIPELINE / SYNTAX / AST)
+                let _ = self.eat_kw("PLAN")
+                    || self.eat_kw("PIPELINE")
+                    || self.eat_kw("SYNTAX")
+                    || self.eat_kw("AST");
+            }
+            let inner = self.parse_statement()?;
+            return Ok(if analyze {
+                Statement::ExplainAnalyze(Box::new(inner))
+            } else {
+                Statement::Explain(Box::new(inner))
+            });
+        }
+        if self.eat_kw("WITH") {
+            let ctes = self.parse_ctes()?;
+            self.expect_kw("SELECT")?;
+            let mut sel = self.parse_select()?;
+            sel.ctes = ctes;
+            return self.parse_optional_set_ops(Statement::Select(sel));
+        }
+        if self.eat_kw("SELECT") {
+            let sel = self.parse_select()?;
+            return self.parse_optional_set_ops(Statement::Select(sel));
+        }
+        if self.eat_kw("BEGIN") {
+            let _ = self.eat_kw("TRANSACTION");
+            return Ok(Statement::BeginTx);
+        }
+        if self.eat_kw("COMMIT") {
+            let _ = self.eat_kw("TRANSACTION");
+            return Ok(Statement::CommitTx);
+        }
+        if self.eat_kw("SAVEPOINT") {
+            let name = self.expect_str_or_ident()?;
+            return Ok(Statement::Savepoint { name });
+        }
+        if self.eat_kw("ROLLBACK") {
+            if self.eat_kw("TO") {
+                let _ = self.eat_kw("SAVEPOINT");
+                let name = self.expect_str_or_ident()?;
+                return Ok(Statement::RollbackToSavepoint { name });
+            }
+            let _ = self.eat_kw("TRANSACTION");
+            return Ok(Statement::RollbackTx);
+        }
+        if self.eat_kw("CREATE") {
+            return self.parse_create_stmt();
+        }
+        if self.eat_kw("ALTER") {
+            return self.parse_alter_table_stmt();
+        }
+        if self.eat_kw("RENAME") {
+            if !self.eat_kw("TABLE") && !self.eat_kw("TABLES") {
+                return Err(DbError::QueryParse(
+                    "expected TABLE after RENAME".into(),
+                ));
+            }
+            let old_name = self.parse_qualified_table_ident()?;
+            self.expect_kw("TO")?;
+            let new_name = self.parse_qualified_table_ident()?;
+            self.skip_optional_on_cluster()?;
+            return Ok(Statement::RenameTable { old_name, new_name });
+        }
+        if self.eat_kw("TRUNCATE") {
+            let _ = self.eat_kw("TABLE");
+            let if_exists = self.parse_if_exists()?;
+            let name = self.parse_qualified_table_ident()?;
+            self.skip_optional_on_cluster()?;
+            return Ok(Statement::TruncateTable { name, if_exists });
+        }
+        if self.eat_kw("SYSTEM") {
+            return self.parse_system_stmt();
+        }
+        if self.eat_kw("OPTIMIZE") {
+            self.expect_kw("TABLE")?;
+            let table = self.parse_qualified_table_ident()?;
+            self.skip_optional_on_cluster()?;
+            if self.eat_kw("PARTITION") {
+                let _ = self.parse_expr()?;
+            }
+            let mut final_modifier = false;
+            let mut deduplicate = false;
+            loop {
+                if self.eat_kw("FINAL") {
+                    final_modifier = true;
+                } else if self.eat_kw("DEDUPLICATE") {
+                    deduplicate = true;
+                    if self.eat_kw("BY") {
+                        let _ = self.parse_key_list()?;
+                    }
+                } else {
+                    break;
+                }
+            }
+            if self.eat_kw("SETTINGS") {
+                self.parse_clickhouse_settings()?;
+            }
+            return Ok(Statement::OptimizeTable {
+                table,
+                final_modifier,
+                deduplicate,
+            });
+        }
+        if self.eat_kw("CHECK") {
+            self.expect_kw("TABLE")?;
+            let table = self.parse_qualified_table_ident()?;
+            self.skip_optional_on_cluster()?;
+            if self.eat_kw("SETTINGS") {
+                self.parse_clickhouse_settings()?;
+            }
+            return Ok(Statement::CheckTable { table });
+        }
+        if self.eat_kw("USE") {
+            let name = self.expect_str_or_ident()?;
+            return Ok(Statement::UseDatabase { name });
+        }
+        if self.eat_kw("KILL") {
+            self.expect_kw("QUERY")?;
+            self.skip_optional_on_cluster()?;
+            let query_id = if self.eat_kw("WHERE") {
+                let _lhs = self.expect_str_or_ident()?;
+                if !matches!(self.advance(), Token::Eq) {
+                    return Err(DbError::QueryParse(
+                        "expected '=' in KILL QUERY WHERE query_id = '...'".into(),
+                    ));
+                }
+                self.expect_str_or_ident()?
+            } else {
+                self.expect_str_or_ident()?
+            };
+            let sync = if self.eat_kw("SYNC") {
+                true
+            } else {
+                let _ = self.eat_kw("ASYNC") || self.eat_kw("TEST");
+                false
+            };
+            return Ok(Statement::KillQuery { query_id, sync });
+        }
+        if self.eat_kw("RELOAD") {
+            if self.eat_kw("DICTIONARIES") {
+                return Ok(Statement::SystemCmd(SystemCommand::ReloadDictionaries));
+            }
+            self.expect_kw("DICTIONARY")?;
+            let name = self.parse_qualified_table_ident()?;
+            return Ok(Statement::ReloadDictionary { name });
+        }
+        if self.eat_kw("INSERT") {
+            self.expect_kw("INTO")?;
+            let table = self.parse_qualified_table_ident()?;
+            let mut columns = Vec::new();
+            if matches!(self.peek(), Token::LParen) {
+                self.advance();
+                loop {
+                    columns.push(self.expect_str_or_ident()?);
+                    if matches!(self.peek(), Token::Comma) {
+                        self.advance();
+                    } else {
+                        break;
+                    }
+                }
+                if !matches!(self.advance(), Token::RParen) {
+                    return Err(DbError::QueryParse("expected ')' after INSERT columns".into()));
+                }
+            }
+            self.expect_kw("VALUES")?;
+            let mut values = Vec::new();
+            loop {
+                if !matches!(self.advance(), Token::LParen) {
+                    return Err(DbError::QueryParse("expected '(' in VALUES tuple".into()));
+                }
+                let mut tuple = Vec::new();
+                loop {
+                    tuple.push(self.parse_expr()?);
+                    if matches!(self.peek(), Token::Comma) {
+                        self.advance();
+                    } else {
+                        break;
+                    }
+                }
+                if !matches!(self.advance(), Token::RParen) {
+                    return Err(DbError::QueryParse("expected ')' closing VALUES tuple".into()));
+                }
+                values.push(tuple);
+                if matches!(self.peek(), Token::Comma) {
+                    self.advance();
+                } else {
+                    break;
+                }
+            }
+            return Ok(Statement::InsertInto {
+                table,
+                columns,
+                values,
+            });
+        }
+        if self.eat_kw("UPDATE") {
+            let table = self.parse_qualified_table_ident()?;
+            self.expect_kw("SET")?;
+            let mut assignments = Vec::new();
+            loop {
+                let col = self.expect_str_or_ident()?;
+                if !matches!(self.advance(), Token::Eq) {
+                    return Err(DbError::QueryParse("expected '=' in UPDATE SET".into()));
+                }
+                let val = self.parse_expr()?;
+                assignments.push((col, val));
+                if matches!(self.peek(), Token::Comma) {
+                    self.advance();
+                } else {
+                    break;
+                }
+            }
+            let where_clause = if self.eat_kw("WHERE") {
+                Some(self.parse_expr()?)
+            } else {
+                None
+            };
+            return Ok(Statement::UpdateTable {
+                table,
+                assignments,
+                where_clause,
+            });
+        }
+        if self.eat_kw("GRANT") {
+            let mut can_write = false;
+            if self.eat_kw("ALL") || self.eat_kw("WRITE") || self.eat_kw("INSERT") {
+                can_write = true;
+            } else {
+                let _ = self.eat_kw("SELECT") || self.eat_kw("READ");
+            }
+            self.expect_kw("ON")?;
+            let table = if matches!(self.peek(), Token::Star) {
+                self.advance();
+                "*".to_string()
+            } else {
+                self.expect_str_or_ident()?
+            };
+            self.expect_kw("TO")?;
+            let role_name = self.expect_str_or_ident()?;
+            return Ok(Statement::GrantRole {
+                role_name,
+                table,
+                can_write,
+            });
+        }
+        if self.eat_kw("SET") {
+            self.expect_kw("ROLE")?;
+            let role_name = if self.eat_kw("NONE") {
+                None
+            } else {
+                Some(self.expect_str_or_ident()?)
+            };
+            return Ok(Statement::SetRole { role_name });
+        }
+        if self.eat_kw("RESET") {
+            self.expect_kw("ROLE")?;
+            return Ok(Statement::SetRole { role_name: None });
+        }
+        if self.eat_kw("EXECUTE") {
+            let name = self.expect_str_or_ident()?;
+            let mut params = Vec::new();
+            if matches!(self.peek(), Token::LParen) {
+                self.advance();
+                if !matches!(self.peek(), Token::RParen) {
+                    loop {
+                        let p = match self.advance() {
+                            Token::StringLit(s) => s,
+                            Token::IntLit(i) => i.to_string(),
+                            Token::FloatLit(f) => f.to_string(),
+                            Token::Ident(s) => s,
+                            other => {
+                                return Err(DbError::QueryParse(format!(
+                                    "unexpected EXECUTE param {other:?}"
+                                )))
+                            }
+                        };
+                        params.push(p);
+                        if matches!(self.peek(), Token::Comma) {
+                            self.advance();
+                        } else {
+                            break;
+                        }
+                    }
+                }
+                if !matches!(self.advance(), Token::RParen) {
+                    return Err(DbError::QueryParse("expected ')' in EXECUTE".into()));
+                }
+            }
+            return Ok(Statement::ExecutePrepared { name, params });
+        }
+        if self.eat_kw("DEALLOCATE") {
+            let name = self.expect_str_or_ident()?;
+            return Ok(Statement::DeallocatePrepared { name });
+        }
+        if self.eat_kw("COPY") {
+            let table = self.expect_str_or_ident()?;
+            let is_to = if self.eat_kw("TO") {
+                true
+            } else {
+                self.expect_kw("FROM")?;
+                false
+            };
+            let path = self.expect_str_or_ident()?;
+            let mut format = "CSV".to_string();
+            if matches!(self.peek(), Token::LParen) {
+                self.advance();
+                let _ = self.eat_kw("FORMAT");
+                format = self.expect_str_or_ident()?;
+                if matches!(self.peek(), Token::RParen) {
+                    self.advance();
+                }
+            } else if self.eat_kw("FORMAT") {
+                format = self.expect_str_or_ident()?;
+            }
+            return Ok(if is_to {
+                Statement::CopyTo {
+                    table,
+                    path,
+                    format,
+                }
+            } else {
+                Statement::CopyFrom {
+                    table,
+                    path,
+                    format,
+                }
+            });
+        }
+        if self.eat_kw("NOTIFY") {
+            let channel = self.expect_str_or_ident()?;
+            let payload = if matches!(self.peek(), Token::Comma) {
+                self.advance();
+                self.expect_str_or_ident()?
+            } else if matches!(self.peek(), Token::StringLit(_)) {
+                self.expect_str_or_ident()?
+            } else {
+                String::new()
+            };
+            return Ok(Statement::Notify { channel, payload });
+        }
+        if self.eat_kw("LISTEN") {
+            let channel = self.expect_str_or_ident()?;
+            let limit = if self.eat_kw("LIMIT") {
+                match self.advance() {
+                    Token::IntLit(i) if i > 0 => i.min(1000) as usize,
+                    _ => 50,
+                }
+            } else {
+                50
+            };
+            return Ok(Statement::Listen { channel, limit });
+        }
+        if self.eat_kw("SHOW") {
+            if self.eat_kw("CREATE") {
+                let kind = if self.eat_kw("DICTIONARY") {
+                    ShowCreateKind::Dictionary
+                } else if self.eat_kw("MATERIALIZED") {
+                    self.expect_kw("VIEW")?;
+                    ShowCreateKind::View
+                } else if self.eat_kw("VIEW") {
+                    ShowCreateKind::View
+                } else {
+                    let _ = self.eat_kw("TABLE");
+                    ShowCreateKind::Table
+                };
+                let name = self.parse_qualified_table_ident()?;
+                return Ok(Statement::ShowCreate { kind, name });
+            }
+            if self.eat_kw("DATABASES") {
+                if self.eat_kw("LIKE") {
+                    let _ = self.expect_str_or_ident()?;
+                }
+                return Ok(Statement::ShowDatabases);
+            }
+            if self.eat_kw("PROCESSES") || self.eat_kw("PROCESSLIST") {
+                return Ok(Statement::ShowProcesses);
+            }
+            if self.eat_kw("LINEAGE") {
+                return Ok(Statement::ShowLineage);
+            }
+            if self.eat_kw("TIMELINE") {
+                let trace_id = self.expect_str_or_ident()?;
+                return Ok(Statement::ShowTimeline { trace_id });
+            }
+            if self.eat_kw("TABLES") {
+                if self.eat_kw("FROM") || self.eat_kw("IN") {
+                    let _ = self.expect_str_or_ident()?;
+                }
+                if self.eat_kw("LIKE") {
+                    let _ = self.expect_str_or_ident()?;
+                }
+                return Ok(Statement::ShowTables);
+            }
+            if self.eat_kw("VIEWS") {
+                return Ok(Statement::ShowViews);
+            }
+            if self.eat_kw("DICTIONARIES") {
+                return Ok(Statement::ShowDictionaries);
+            }
+            if self.eat_kw("TIERS") {
+                return Ok(Statement::ShowTiers);
+            }
+            if self.eat_kw("QUERIES") {
+                let limit = if self.eat_kw("LIMIT") {
+                    match self.advance() {
+                        Token::IntLit(i) if i > 0 => i.min(256) as usize,
+                        _ => 25,
+                    }
+                } else {
+                    25
+                };
+                return Ok(Statement::ShowQueries { limit });
+            }
+            if self.eat_kw("INDEXES") {
+                return Ok(Statement::ShowIndexes);
+            }
+            if self.eat_kw("ROLES") {
+                return Ok(Statement::ShowRoles);
+            }
+            if self.eat_kw("POLICIES") {
+                return Ok(Statement::ShowPolicies);
+            }
+            if self.eat_kw("TRIGGERS") {
+                return Ok(Statement::ShowTriggers);
+            }
+            self.expect_kw("TREE")?;
+            let trace_id = self.expect_str_or_ident()?;
+            return Ok(Statement::ShowTree { trace_id });
+        }
+        if self.eat_kw("DESCRIBE") || self.eat_kw("DESC") {
+            let _ = self.eat_kw("TABLE");
+            let table = self.parse_qualified_table_ident()?;
+            return Ok(Statement::DescribeTable { table });
+        }
+        if self.eat_kw("REFRESH") {
+            self.expect_kw("MATERIALIZED")?;
+            self.expect_kw("VIEW")?;
+            let name = self.parse_qualified_table_ident()?;
+            return Ok(Statement::RefreshMaterializedView { name });
+        }
+        if self.eat_kw("DROP") {
+            if self.eat_kw("DATABASE") {
+                let if_exists = self.parse_if_exists()?;
+                let name = self.expect_str_or_ident()?;
+                self.skip_optional_on_cluster()?;
+                return Ok(Statement::DropDatabase { name, if_exists });
+            }
+            if self.eat_kw("TABLE") {
+                let if_exists = self.parse_if_exists()?;
+                let name = self.parse_qualified_table_ident()?;
+                self.skip_optional_on_cluster()?;
+                return Ok(Statement::DropTable { name, if_exists });
+            }
+            if self.eat_kw("DICTIONARY") {
+                let if_exists = self.parse_if_exists()?;
+                let name = self.parse_qualified_table_ident()?;
+                self.skip_optional_on_cluster()?;
+                return Ok(Statement::DropDictionary { name, if_exists });
+            }
+            if self.eat_kw("INDEX") {
+                let index_name = self.expect_str_or_ident()?;
+                return Ok(Statement::DropIndex { index_name });
+            }
+            if self.eat_kw("ROLE") {
+                let role_name = self.expect_str_or_ident()?;
+                return Ok(Statement::DropRole { role_name });
+            }
+            if self.eat_kw("POLICY") {
+                let policy_name = self.expect_str_or_ident()?;
+                return Ok(Statement::DropPolicy { policy_name });
+            }
+            if self.eat_kw("TRIGGER") {
+                let trigger_name = self.expect_str_or_ident()?;
+                return Ok(Statement::DropTrigger { trigger_name });
+            }
+            let _ = self.eat_kw("MATERIALIZED");
+            self.expect_kw("VIEW")?;
+            let if_exists = self.parse_if_exists()?;
+            let name = self.parse_qualified_table_ident()?;
+            self.skip_optional_on_cluster()?;
+            return Ok(Statement::DropMaterializedView { name, if_exists });
+        }
+        if self.eat_kw("ARCHIVE") {
+            let _ = self.eat_kw("TO");
+            self.expect_kw("TAPE")?;
+            let tape_path = self.expect_str_or_ident()?;
+            let mut before_ns = None;
+            let mut offload = false;
+            loop {
+                if self.eat_kw("BEFORE") {
+                    if let Token::IntLit(i) = self.advance()
+                        && i >= 0 {
+                            before_ns = Some(i as u64);
+                        }
+                } else if self.eat_kw("OFFLOAD") {
+                    offload = true;
+                } else {
+                    break;
+                }
+            }
+            return Ok(Statement::ArchiveToTape {
+                tape_path,
+                before_ns,
+                offload,
+            });
+        }
+        if self.eat_kw("RESTORE") {
+            if self.eat_kw("PITR") {
+                let source_dir = self.expect_str_or_ident()?;
+                self.expect_kw("TO")?;
+                let target_dir = self.expect_str_or_ident()?;
+                self.expect_kw("LSN")?;
+                let target_lsn = match self.advance() {
+                    Token::IntLit(i) if i >= 0 => i as u64,
+                    other => {
+                        return Err(DbError::QueryParse(format!(
+                            "expected integer LSN, found {other:?}"
+                        )))
+                    }
+                };
+                return Ok(Statement::RestorePitr {
+                    source_dir,
+                    target_dir,
+                    target_lsn,
+                });
+            }
+            let _ = self.eat_kw("FROM");
+            self.expect_kw("TAPE")?;
+            let tape_path = self.expect_str_or_ident()?;
+            return Ok(Statement::RestoreFromTape { tape_path });
+        }
+        if self.eat_kw("APPLY") {
+            self.expect_kw("RETENTION")?;
+            return Ok(Statement::ApplyRetention);
+        }
+        if self.eat_kw("BACKUP") {
+            let _ = self.eat_kw("TO");
+            let dir = self.expect_str_or_ident()?;
+            return Ok(Statement::BackupTo { dir });
+        }
+        if self.eat_kw("DELETE") {
+            if self.eat_kw("FROM") {
+                let table = self.parse_qualified_table_ident()?;
+                let where_clause = if self.eat_kw("WHERE") {
+                    Some(self.parse_expr()?)
+                } else {
+                    None
+                };
+                return Ok(Statement::DeleteFrom {
+                    table,
+                    where_clause,
+                });
+            }
+            self.expect_kw("USER")?;
+            let user_id = self.expect_str_or_ident()?;
+            return Ok(Statement::DeleteUser { user_id });
+        }
+        if self.eat_kw("PURGE") {
+            self.expect_kw("TRACE")?;
+            let trace_id = self.expect_str_or_ident()?;
+            return Ok(Statement::PurgeTrace { trace_id });
+        }
+        if self.eat_kw("VACUUM") {
+            if self.eat_kw("TABLE") {
+                let table = self.parse_qualified_table_ident()?;
+                return Ok(Statement::VacuumTable { table });
+            }
+            if !matches!(self.peek(), Token::Eof | Token::Semicolon) {
+                let table = self.parse_qualified_table_ident()?;
+                return Ok(Statement::VacuumTable { table });
+            }
+            return Ok(Statement::Vacuum);
+        }
+        if self.eat_kw("ANALYZE") {
+            if self.eat_kw("CACHE") {
+                let trace_id = self.expect_str_or_ident()?;
+                return Ok(Statement::AnalyzeCache { trace_id });
+            }
+            if self.eat_kw("VOICE") {
+                let target_id = self.expect_str_or_ident()?;
+                return Ok(Statement::AnalyzeVoice { target_id });
+            }
+            let _ = self.eat_kw("TABLE");
+            let table_name = self.parse_qualified_table_ident()?;
+            return Ok(Statement::AnalyzeTable { table_name });
+        }
+        if self.eat_kw("SYNC") {
+            let _ = self.eat_kw("MULTIMODAL");
+            let trace_id = self.expect_str_or_ident()?;
+            let mut start_ms = None;
+            let mut end_ms = None;
+            if self.eat_kw("FROM")
+                && let Token::IntLit(v) = self.advance()
+                && v >= 0
+            {
+                start_ms = Some(v as u64);
+            }
+            if self.eat_kw("TO")
+                && let Token::IntLit(v) = self.advance()
+                && v >= 0
+            {
+                end_ms = Some(v as u64);
+            }
+            return Ok(Statement::SyncMultimodal {
+                trace_id,
+                start_ms,
+                end_ms,
+            });
+        }
+        if self.eat_kw("MINE") {
+            if self.eat_kw("DPO") {
+                let _ = self.eat_kw("PAIRS");
+                let min_margin = if self.eat_kw("MIN_MARGIN") {
+                    self.expect_f64()?
+                } else {
+                    0.2
+                };
+                return Ok(Statement::MineDpo { min_margin });
+            }
+            if self.eat_kw("GRPO") {
+                let _ = self.eat_kw("GROUPS");
+                let min_std = if self.eat_kw("MIN_STD") {
+                    self.expect_f64()?
+                } else {
+                    0.01
+                };
+                return Ok(Statement::MineGrpo { min_std });
+            }
+            return Err(DbError::QueryParse("expected DPO or GRPO after MINE".into()));
+        }
+        if self.eat_kw("RECALL") {
+            let _ = self.eat_kw("MEMORY");
+            let query = self.expect_str_or_ident()?;
+            let mut user_id = None;
+            let mut as_of_ns = None;
+            let mut limit = 10usize;
+            loop {
+                if self.eat_kw("USER") {
+                    user_id = Some(self.expect_str_or_ident()?);
+                } else if self.eat_kw("AS") {
+                    let _ = self.eat_kw("OF");
+                    if let Token::IntLit(ts) = self.advance()
+                        && ts >= 0 {
+                            as_of_ns = Some(ts as u64);
+                        }
+                } else if self.eat_kw("LIMIT") {
+                    if let Token::IntLit(i) = self.advance() {
+                        limit = i.clamp(1, 1000) as usize;
+                    }
+                } else {
+                    break;
+                }
+            }
+            return Ok(Statement::RecallMemory {
+                query,
+                user_id,
+                as_of_ns,
+                limit,
+            });
+        }
+        if self.eat_kw("EXPORT") {
+            self.expect_kw("LEROBOT")?;
+            let episode_id = self.expect_str_or_ident()?;
+            return Ok(Statement::ExportLeRobot { episode_id });
+        }
+        if self.eat_kw("VERIFY") {
+            let _ = self.eat_kw("INTEGRITY");
+            return Ok(Statement::VerifyIntegrity);
+        }
+        if self.eat_kw("DIFF") {
+            if self.eat_kw("EXPERIMENTS") || self.eat_kw("EXPERIMENT") {
+                let exp_a = self.expect_str_or_ident()?;
+                self.expect_kw("VS")?;
+                let exp_b = self.expect_str_or_ident()?;
+                let metric = if self.eat_kw("METRIC") {
+                    self.expect_str_or_ident()?
+                } else {
+                    "correctness".to_string()
+                };
+                return Ok(Statement::DiffExperiments {
+                    exp_a,
+                    exp_b,
+                    metric,
+                });
+            }
+            if self.eat_kw("TRAJECTORIES") || self.eat_kw("TRAJECTORY") {
+                let trace_a = self.expect_str_or_ident()?;
+                self.expect_kw("VS")?;
+                let trace_b = self.expect_str_or_ident()?;
+                return Ok(Statement::DiffTrajectories { trace_a, trace_b });
+            }
+            return Err(DbError::QueryParse(
+                "expected EXPERIMENTS or TRAJECTORIES after DIFF".into(),
+            ));
+        }
+        if self.eat_kw("PROMOTE") {
+            let _ = self.eat_kw("TO");
+            self.expect_kw("DATASET")?;
+            let dataset_name = self.expect_str_or_ident()?;
+            let _ = self.eat_kw("FROM");
+            let _ = self.eat_kw("TRACES");
+            let where_clause = if self.eat_kw("WHERE") {
+                Some(self.parse_expr()?)
+            } else {
+                None
+            };
+            return Ok(Statement::PromoteDataset {
+                dataset_name,
+                where_clause,
+            });
+        }
+        if self.eat_kw("REPLAY") {
+            let trace_id = self.expect_str_or_ident()?;
+            let _ = self.eat_kw("FROM");
+            let _ = self.eat_kw("STEP");
+            let from_step = match self.advance() {
+                Token::IntLit(i) if i >= 0 && i <= u32::MAX as i64 => i as u32,
+                other => {
+                    return Err(DbError::QueryParse(format!(
+                        "expected valid step integer, found {other:?}"
+                    )))
+                }
+            };
+            return Ok(Statement::Replay {
+                trace_id,
+                from_step,
+            });
+        }
+        if self.eat_kw("CLUSTER") {
+            let entity = if self.eat_kw("FAILURES") {
+                "failures".to_string()
+            } else if self.eat_kw("SPANS") {
+                "spans".to_string()
+            } else if self.eat_kw("TRACES") {
+                "traces".to_string()
+            } else if self.eat_kw("USERS") {
+                "users".to_string()
+            } else if self.eat_kw("SESSIONS") || self.eat_kw("CONVERSATIONS") {
+                "sessions".to_string()
+            } else {
+                return Err(DbError::QueryParse(
+                    "expected FAILURES, SPANS, TRACES, USERS, or SESSIONS after CLUSTER".into(),
+                ));
+            };
+            let mut k = 4usize;
+            let mut experiment = None;
+            let mut where_clause = None;
+            loop {
+                if self.eat_kw("K") {
+                    if matches!(self.peek(), Token::Eq) {
+                        self.advance();
+                    }
+                    if let Token::IntLit(i) = self.advance() {
+                        k = i.clamp(1, 100) as usize;
+                    }
+                } else if self.eat_kw("EXPERIMENT") {
+                    if matches!(self.peek(), Token::Eq) {
+                        self.advance();
+                    }
+                    experiment = Some(self.expect_str_or_ident()?);
+                } else if self.eat_kw("WHERE") {
+                    where_clause = Some(self.parse_expr()?);
+                    break;
+                } else {
+                    break;
+                }
+            }
+            return Ok(Statement::ClusterFailures {
+                k,
+                experiment,
+                entity,
+                where_clause,
+            });
+        }
+        if self.eat_kw("HYBRID") {
+            self.expect_kw("SEARCH")?;
+            let query = self.expect_str_or_ident()?;
+            let limit = if self.eat_kw("LIMIT") {
+                match self.advance() {
+                    Token::IntLit(i) if i > 0 => i.min(1000) as usize,
+                    _ => 10,
+                }
+            } else {
+                10
+            };
+            return Ok(Statement::HybridSearch { query, limit });
+        }
+        if self.eat_kw("STATS") {
+            return Ok(Statement::Stats);
+        }
+        if self.eat_kw("FLUSH") {
+            return Ok(Statement::Flush);
+        }
+        if self.eat_kw("COMPACT") {
+            return Ok(Statement::Compact);
+        }
+
+        Err(DbError::QueryParse(format!(
+            "unrecognized statement starting with {:?}",
+            self.peek()
+        )))
+    }
+
+    fn parse_select(&mut self) -> Result<SelectStmt> {
+        let distinct = self.eat_kw("DISTINCT");
+        let mut projections = Vec::new();
+        loop {
+            if matches!(self.peek(), Token::Star) {
+                self.advance();
+                if self.eat_kw("EXCEPT") {
+                    let excluded = self.parse_except_col_list()?;
+                    let mut args = Vec::with_capacity(1 + excluded.len());
+                    args.push(Expr::Column("*".into()));
+                    for c in excluded {
+                        args.push(Expr::Literal(Literal::Str(c)));
+                    }
+                    projections.push(SelectItem::Expr {
+                        expr: Expr::Function {
+                            name: "__WILDCARD_EXCEPT__".into(),
+                            args,
+                        },
+                        alias: None,
+                    });
+                } else {
+                    projections.push(SelectItem::Wildcard);
+                }
+            } else if let Token::Ident(tbl) = self.peek().clone()
+                && matches!(self.peek_at(1), Token::Dot)
+                && matches!(self.peek_at(2), Token::Star)
+            {
+                self.advance(); // tbl
+                self.advance(); // .
+                self.advance(); // *
+                let qualified_star = format!("{tbl}.*");
+                if self.eat_kw("EXCEPT") {
+                    let excluded = self.parse_except_col_list()?;
+                    let mut args = Vec::with_capacity(1 + excluded.len());
+                    args.push(Expr::Column(qualified_star));
+                    for c in excluded {
+                        args.push(Expr::Literal(Literal::Str(c)));
+                    }
+                    projections.push(SelectItem::Expr {
+                        expr: Expr::Function {
+                            name: "__WILDCARD_EXCEPT__".into(),
+                            args,
+                        },
+                        alias: None,
+                    });
+                } else {
+                    projections.push(SelectItem::Expr {
+                        expr: Expr::Column(qualified_star),
+                        alias: None,
+                    });
+                }
+            } else {
+                if let Token::Ident(s) = self.peek()
+                    && matches!(
+                        s.to_ascii_uppercase().as_str(),
+                        "FROM"
+                            | "PREWHERE"
+                            | "WHERE"
+                            | "GROUP"
+                            | "HAVING"
+                            | "ORDER"
+                            | "LIMIT"
+                            | "OFFSET"
+                            | "SETTINGS"
+                            | "UNION"
+                            | "INTERSECT"
+                            | "EXCEPT"
+                    )
+                {
+                    return Err(DbError::QueryParse(format!(
+                        "expected expression in SELECT projection list, found keyword '{s}'"
+                    )));
+                }
+                let expr = self.parse_expr()?;
+                let alias = if self.eat_kw("AS") {
+                    Some(self.expect_str_or_ident()?)
+                } else if let Token::Ident(s) = self.peek() {
+                    if !is_clause_keyword(s) {
+                        Some(self.expect_str_or_ident()?)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                projections.push(SelectItem::Expr { expr, alias });
+            }
+            if matches!(self.peek(), Token::Comma) {
+                self.advance();
+            } else {
+                break;
+            }
+        }
+
+        let (from, from_raw_name, final_modifier, from_alias) = if self.eat_kw("FROM") {
+            let (tbl, raw) = self.parse_table_ref_with_raw()?;
+            let mut is_final = self.eat_kw("FINAL");
+            let alias = self.parse_optional_alias()?;
+            if self.eat_kw("FINAL") {
+                is_final = true;
+            }
+            (tbl, raw, is_final, alias)
+        } else {
+            (TableRef::MaterializedView("__dual__".into()), None, false, None)
+        };
+
+        let sample = if self.eat_kw("SAMPLE") {
+            Some(self.expect_f64()?)
+        } else {
+            None
+        };
+
+        let mut joins = Vec::new();
+        let mut array_joins = Vec::new();
+        loop {
+            if self.peek_kw("LEFT") && self.peek_kw_at(1, "ARRAY") && self.peek_kw_at(2, "JOIN") {
+                self.advance();
+                self.advance();
+                self.advance();
+                loop {
+                    let expr = self.parse_expr()?;
+                    let alias = self.parse_optional_alias()?;
+                    array_joins.push(ArrayJoinClause {
+                        expr,
+                        alias,
+                        left: true,
+                    });
+                    if matches!(self.peek(), Token::Comma) {
+                        self.advance();
+                    } else {
+                        break;
+                    }
+                }
+                continue;
+            }
+            if self.peek_kw("INNER") && self.peek_kw_at(1, "ARRAY") && self.peek_kw_at(2, "JOIN") {
+                self.advance();
+                self.advance();
+                self.advance();
+                loop {
+                    let expr = self.parse_expr()?;
+                    let alias = self.parse_optional_alias()?;
+                    array_joins.push(ArrayJoinClause {
+                        expr,
+                        alias,
+                        left: false,
+                    });
+                    if matches!(self.peek(), Token::Comma) {
+                        self.advance();
+                    } else {
+                        break;
+                    }
+                }
+                continue;
+            }
+            if self.peek_kw("ARRAY") && self.peek_kw_at(1, "JOIN") {
+                self.advance();
+                self.advance();
+                loop {
+                    let expr = self.parse_expr()?;
+                    let alias = self.parse_optional_alias()?;
+                    array_joins.push(ArrayJoinClause {
+                        expr,
+                        alias,
+                        left: false,
+                    });
+                    if matches!(self.peek(), Token::Comma) {
+                        self.advance();
+                    } else {
+                        break;
+                    }
+                }
+                continue;
+            }
+            let saved_join_pos = self.pos;
+            let _ = self.eat_kw("GLOBAL");
+            let mut strictness_eaten =
+                self.eat_kw("ANY") || self.eat_kw("ALL") || self.eat_kw("SEMI") || self.eat_kw("ANTI") || self.eat_kw("ASOF");
+            let kind = if self.eat_kw("INNER") {
+                if !strictness_eaten {
+                    let _ = self.eat_kw("ANY") || self.eat_kw("ALL");
+                }
+                self.expect_kw("JOIN")?;
+                Some(JoinKind::Inner)
+            } else if self.eat_kw("LEFT") {
+                let _ = self.eat_kw("OUTER");
+                if !strictness_eaten {
+                    let _ = self.eat_kw("ANY") || self.eat_kw("ALL") || self.eat_kw("SEMI") || self.eat_kw("ANTI") || self.eat_kw("ASOF");
+                }
+                self.expect_kw("JOIN")?;
+                Some(JoinKind::Left)
+            } else if self.eat_kw("RIGHT") {
+                let _ = self.eat_kw("OUTER");
+                if !strictness_eaten {
+                    let _ = self.eat_kw("ANY") || self.eat_kw("ALL") || self.eat_kw("SEMI") || self.eat_kw("ANTI");
+                }
+                self.expect_kw("JOIN")?;
+                Some(JoinKind::Right)
+            } else if self.eat_kw("FULL") {
+                let _ = self.eat_kw("OUTER");
+                if !strictness_eaten {
+                    let _ = self.eat_kw("ANY") || self.eat_kw("ALL");
+                }
+                self.expect_kw("JOIN")?;
+                Some(JoinKind::Full)
+            } else if self.eat_kw("CROSS") {
+                self.expect_kw("JOIN")?;
+                Some(JoinKind::Cross)
+            } else if self.eat_kw("JOIN") {
+                strictness_eaten = true;
+                Some(JoinKind::Inner)
+            } else {
+                self.pos = saved_join_pos;
+                let _ = strictness_eaten;
+                None
+            };
+            let Some(jk) = kind else { break };
+            let (jtable, jraw) = self.parse_table_ref_with_raw()?;
+            let mut jfinal = self.eat_kw("FINAL");
+            let jalias = self.parse_optional_alias()?;
+            if self.eat_kw("FINAL") {
+                jfinal = true;
+            }
+            let on = if self.eat_kw("ON") {
+                Some(self.parse_expr()?)
+            } else {
+                None
+            };
+            joins.push(JoinClause {
+                kind: jk,
+                table: jtable,
+                table_raw_name: jraw,
+                final_modifier: jfinal,
+                alias: jalias,
+                on,
+            });
+        }
+
+        let prewhere_clause = if self.eat_kw("PREWHERE") {
+            Some(self.parse_expr()?)
+        } else {
+            None
+        };
+
+        let raw_where = if self.eat_kw("WHERE") {
+            Some(self.parse_expr()?)
+        } else {
+            None
+        };
+
+        let where_clause = match (prewhere_clause, raw_where) {
+            (Some(pw), Some(w)) => Some(Expr::Binary {
+                left: Box::new(pw),
+                op: BinOp::And,
+                right: Box::new(w),
+            }),
+            (Some(pw), None) => Some(pw),
+            (None, Some(w)) => Some(w),
+            (None, None) => None,
+        };
+
+        let mut group_by = Vec::new();
+        let mut group_by_exprs = Vec::new();
+        let mut with_rollup = false;
+        if self.eat_kw("GROUP") {
+            self.expect_kw("BY")?;
+            loop {
+                let expr = self.parse_expr()?;
+                group_by.push(expr_to_group_label(&expr));
+                group_by_exprs.push(expr);
+                if matches!(self.peek(), Token::Comma) {
+                    self.advance();
+                } else {
+                    break;
+                }
+            }
+            if self.eat_kw("WITH") && self.eat_kw("ROLLUP") {
+                with_rollup = true;
+            }
+        }
+
+        let having = if self.eat_kw("HAVING") {
+            Some(self.parse_expr()?)
+        } else {
+            None
+        };
+
+        let mut order_by = Vec::new();
+        if self.eat_kw("ORDER") {
+            self.expect_kw("BY")?;
+            loop {
+                let expr = self.parse_expr()?;
+                let column = expr_to_group_label(&expr);
+                let desc = if self.eat_kw("DESC") {
+                    true
+                } else {
+                    let _ = self.eat_kw("ASC");
+                    false
+                };
+                order_by.push(OrderByItem {
+                    column,
+                    desc,
+                    expr: Some(expr),
+                });
+                if matches!(self.peek(), Token::Comma) {
+                    self.advance();
+                } else {
+                    break;
+                }
+            }
+        }
+
+        let mut limit_by: Option<(usize, Vec<Expr>)> = None;
+        let mut limit: Option<usize> = None;
+        let mut offset: usize = 0;
+
+        if self.eat_kw("LIMIT") {
+            let first = match self.advance() {
+                Token::IntLit(i) if i >= 0 => i as usize,
+                other => return Err(DbError::QueryParse(format!("invalid LIMIT {other:?}"))),
+            };
+            if self.eat_kw("BY") {
+                let mut by_exprs = Vec::new();
+                loop {
+                    by_exprs.push(self.parse_expr()?);
+                    if matches!(self.peek(), Token::Comma) {
+                        self.advance();
+                    } else {
+                        break;
+                    }
+                }
+                limit_by = Some((first, by_exprs));
+                if self.eat_kw("LIMIT") {
+                    let l1 = match self.advance() {
+                        Token::IntLit(i) if i >= 0 => i as usize,
+                        other => {
+                            return Err(DbError::QueryParse(format!("invalid LIMIT {other:?}")))
+                        }
+                    };
+                    if matches!(self.peek(), Token::Comma) {
+                        self.advance();
+                        let l2 = match self.advance() {
+                            Token::IntLit(i) if i >= 0 => i as usize,
+                            other => {
+                                return Err(DbError::QueryParse(format!(
+                                    "invalid LIMIT count {other:?}"
+                                )))
+                            }
+                        };
+                        offset = l1;
+                        limit = Some(l2);
+                    } else {
+                        limit = Some(l1);
+                    }
+                }
+            } else if matches!(self.peek(), Token::Comma) {
+                self.advance();
+                let count = match self.advance() {
+                    Token::IntLit(i) if i >= 0 => i as usize,
+                    other => {
+                        return Err(DbError::QueryParse(format!(
+                            "invalid LIMIT count {other:?}"
+                        )))
+                    }
+                };
+                offset = first;
+                limit = Some(count);
+            } else {
+                limit = Some(first);
+            }
+        }
+
+        if self.eat_kw("OFFSET") {
+            offset = match self.advance() {
+                Token::IntLit(i) if i >= 0 => i as usize,
+                other => return Err(DbError::QueryParse(format!("invalid OFFSET {other:?}"))),
+            };
+        }
+
+        if self.eat_kw("SETTINGS") {
+            self.parse_clickhouse_settings()?;
+        }
+
+        Ok(SelectStmt {
+            ctes: Vec::new(),
+            distinct,
+            projections,
+            from,
+            from_raw_name,
+            final_modifier,
+            from_alias,
+            joins,
+            array_joins,
+            sample,
+            where_clause,
+            group_by,
+            group_by_exprs,
+            with_rollup,
+            having,
+            order_by,
+            limit_by,
+            limit,
+            offset,
+            set_ops: Vec::new(),
+        })
+    }
+
+    /// Parse `EXCEPT (col1, col2, ...)` or `EXCEPT col1` following `*` or `alias.*`.
+    fn parse_except_col_list(&mut self) -> Result<Vec<String>> {
+        let mut cols = Vec::new();
+        if matches!(self.peek(), Token::LParen) {
+            self.advance();
+            if !matches!(self.peek(), Token::RParen) {
+                loop {
+                    cols.push(self.expect_str_or_ident()?);
+                    if matches!(self.peek(), Token::Comma) {
+                        self.advance();
+                    } else {
+                        break;
+                    }
+                }
+            }
+            if !matches!(self.advance(), Token::RParen) {
+                return Err(DbError::QueryParse(
+                    "expected ')' closing EXCEPT column list".into(),
+                ));
+            }
+        } else {
+            cols.push(self.expect_str_or_ident()?);
+        }
+        Ok(cols)
+    }
+
+    /// Parse a nested SELECT statement that may have its own `WITH` CTEs and trailing
+    /// `UNION [ALL | DISTINCT] / INTERSECT / EXCEPT` branches (used inside subqueries/CTEs/IN).
+    fn parse_select_with_ctes_and_set_ops(&mut self) -> Result<SelectStmt> {
+        const MAX_SET_OPS: usize = 32;
+        self.enter_depth()?;
+        let res = (|| -> Result<SelectStmt> {
+            let ctes = if self.eat_kw("WITH") {
+                self.parse_ctes()?
+            } else {
+                Vec::new()
+            };
+            self.expect_kw("SELECT")?;
+            let mut base = self.parse_select()?;
+            base.ctes = ctes;
+            let mut set_ops_count = 0usize;
+            loop {
+                let op = if self.eat_kw("UNION") {
+                    if self.eat_kw("ALL") {
+                        Some(SetOpKind::UnionAll)
+                    } else {
+                        let _ = self.eat_kw("DISTINCT");
+                        Some(SetOpKind::Union)
+                    }
+                } else if self.eat_kw("INTERSECT") {
+                    Some(SetOpKind::Intersect)
+                } else if self.eat_kw("EXCEPT") {
+                    Some(SetOpKind::Except)
+                } else {
+                    None
+                };
+                let Some(op) = op else { break };
+                set_ops_count += 1;
+                if set_ops_count > MAX_SET_OPS {
+                    return Err(DbError::QueryParse(
+                        "excessive chained UNION/INTERSECT/EXCEPT set operations (max 32)".into(),
+                    ));
+                }
+                self.expect_kw("SELECT")?;
+                let right = self.parse_select()?;
+                base.set_ops.push((op, right));
+            }
+            if self.eat_kw("SETTINGS") {
+                self.parse_clickhouse_settings()?;
+            }
+            Ok(base)
+        })();
+        self.leave_depth();
+        res
+    }
+
+    fn parse_clickhouse_settings(&mut self) -> Result<()> {
+        let _ = self.parse_clickhouse_settings_map()?;
+        Ok(())
+    }
+
+    fn parse_clickhouse_settings_map(&mut self) -> Result<Vec<(String, String)>> {
+        let mut out = Vec::new();
+        loop {
+            let key = self.expect_str_or_ident()?;
+            if !matches!(self.advance(), Token::Eq) {
+                return Err(DbError::QueryParse("expected '=' in SETTINGS clause".into()));
+            }
+            let neg = if matches!(self.peek(), Token::Minus) {
+                self.advance();
+                true
+            } else {
+                if matches!(self.peek(), Token::Plus) {
+                    self.advance();
+                }
+                false
+            };
+            let val = match self.advance() {
+                Token::IntLit(i) => {
+                    if neg {
+                        (-i).to_string()
+                    } else {
+                        i.to_string()
+                    }
+                }
+                Token::FloatLit(f) => {
+                    if neg {
+                        (-f).to_string()
+                    } else {
+                        f.to_string()
+                    }
+                }
+                Token::StringLit(s) | Token::Ident(s) => s,
+                other => {
+                    return Err(DbError::QueryParse(format!(
+                        "invalid value in SETTINGS clause: {other:?}"
+                    )))
+                }
+            };
+            out.push((key, val));
+            if matches!(self.peek(), Token::Comma) && matches!(self.peek_at(2), Token::Eq) {
+                self.advance();
+            } else {
+                break;
+            }
+        }
+        Ok(out)
+    }
+
+    fn parse_optional_alias(&mut self) -> Result<Option<String>> {
+        if self.eat_kw("AS") {
+            return Ok(Some(self.expect_str_or_ident()?));
+        }
+        if self.peek_kw("ARRAY") && self.peek_kw_at(1, "JOIN") {
+            return Ok(None);
+        }
+        if (self.peek_kw("ANY")
+            || self.peek_kw("ALL")
+            || self.peek_kw("SEMI")
+            || self.peek_kw("ANTI")
+            || self.peek_kw("ASOF")
+            || self.peek_kw("GLOBAL"))
+            && (self.peek_kw_at(1, "JOIN")
+                || self.peek_kw_at(1, "LEFT")
+                || self.peek_kw_at(1, "RIGHT")
+                || self.peek_kw_at(1, "INNER")
+                || self.peek_kw_at(1, "FULL")
+                || self.peek_kw_at(1, "CROSS")
+                || self.peek_kw_at(1, "ANY")
+                || self.peek_kw_at(1, "ALL")
+                || self.peek_kw_at(1, "SEMI")
+                || self.peek_kw_at(1, "ANTI")
+                || self.peek_kw_at(1, "ASOF"))
+        {
+            return Ok(None);
+        }
+        if let Token::Ident(s) = self.peek()
+            && !is_clause_keyword(s) {
+                return Ok(Some(self.expect_str_or_ident()?));
+            }
+        Ok(None)
+    }
+
+    fn parse_ctes(&mut self) -> Result<Vec<CteDef>> {
+        let mut ctes = Vec::new();
+        loop {
+            let name = self.expect_str_or_ident()?;
+            self.expect_kw("AS")?;
+            if !matches!(self.advance(), Token::LParen) {
+                return Err(DbError::QueryParse("expected '(' after CTE AS".into()));
+            }
+            let query = self.parse_select_with_ctes_and_set_ops()?;
+            if !matches!(self.advance(), Token::RParen) {
+                return Err(DbError::QueryParse("expected ')' closing CTE".into()));
+            }
+            ctes.push(CteDef { name, query });
+            if matches!(self.peek(), Token::Comma) {
+                self.advance();
+            } else {
+                break;
+            }
+        }
+        Ok(ctes)
+    }
+
+    fn parse_optional_set_ops(&mut self, mut left: Statement) -> Result<Statement> {
+        const MAX_SET_OPS: usize = 32;
+        let mut set_ops = 0usize;
+        loop {
+            let op = if self.eat_kw("UNION") {
+                if self.eat_kw("ALL") {
+                    Some(SetOpKind::UnionAll)
+                } else {
+                    let _ = self.eat_kw("DISTINCT");
+                    Some(SetOpKind::Union)
+                }
+            } else if self.eat_kw("INTERSECT") {
+                Some(SetOpKind::Intersect)
+            } else if self.eat_kw("EXCEPT") {
+                Some(SetOpKind::Except)
+            } else {
+                None
+            };
+            let Some(op) = op else { break };
+            set_ops += 1;
+            if set_ops > MAX_SET_OPS {
+                return Err(DbError::QueryParse(
+                    "excessive chained UNION/INTERSECT/EXCEPT set operations (max 32)".into(),
+                ));
+            }
+            self.enter_depth()?;
+            self.expect_kw("SELECT")?;
+            let right_res = self.parse_select();
+            self.leave_depth();
+            let right = Statement::Select(right_res?);
+            left = Statement::SetOp {
+                left: Box::new(left),
+                op,
+                right: Box::new(right),
+            };
+        }
+        if self.eat_kw("SETTINGS") {
+            self.parse_clickhouse_settings()?;
+        }
+        Ok(left)
+    }
+
+    fn parse_if_not_exists(&mut self) -> Result<bool> {
+        if self.eat_kw("IF") {
+            self.expect_kw("NOT")?;
+            self.expect_kw("EXISTS")?;
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
+    fn parse_if_exists(&mut self) -> Result<bool> {
+        if self.eat_kw("IF") {
+            self.expect_kw("EXISTS")?;
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
+    /// Parse `<name>` or `<db>.<name>`, stripping any database prefix (e.g. `default.tbl` -> `tbl`).
+    fn parse_qualified_table_ident(&mut self) -> Result<String> {
+        let (_, tbl) = self.parse_db_and_table_ident()?;
+        Ok(tbl)
+    }
+
+    /// Parse `<name>` or `<db>.<name>`, returning `(Some(db), name)` or `(None, name)`.
+    fn parse_db_and_table_ident(&mut self) -> Result<(Option<String>, String)> {
+        let first = self.expect_str_or_ident()?;
+        if matches!(self.peek(), Token::Dot) {
+            let mut db = first;
+            let mut name = String::new();
+            while matches!(self.peek(), Token::Dot) {
+                self.advance();
+                if !name.is_empty() {
+                    db = name;
+                }
+                name = self.expect_str_or_ident()?;
+            }
+            Ok((Some(db), name))
+        } else {
+            Ok((None, first))
+        }
+    }
+
+    fn parse_system_stmt(&mut self) -> Result<Statement> {
+        if self.eat_kw("FLUSH") {
+            let _ = self.eat_kw("LOGS");
+            return Ok(Statement::SystemCmd(SystemCommand::FlushLogs));
+        }
+        if self.eat_kw("STOP") {
+            self.expect_kw("MERGES")?;
+            let table = if !matches!(self.peek(), Token::Eof | Token::Semicolon) {
+                Some(self.parse_qualified_table_ident()?)
+            } else {
+                None
+            };
+            return Ok(Statement::SystemCmd(SystemCommand::StopMerges { table }));
+        }
+        if self.eat_kw("START") {
+            self.expect_kw("MERGES")?;
+            let table = if !matches!(self.peek(), Token::Eof | Token::Semicolon) {
+                Some(self.parse_qualified_table_ident()?)
+            } else {
+                None
+            };
+            return Ok(Statement::SystemCmd(SystemCommand::StartMerges { table }));
+        }
+        if self.eat_kw("RELOAD") {
+            if self.eat_kw("DICTIONARIES") {
+                return Ok(Statement::SystemCmd(SystemCommand::ReloadDictionaries));
+            }
+            self.expect_kw("DICTIONARY")?;
+            let name = self.parse_qualified_table_ident()?;
+            return Ok(Statement::ReloadDictionary { name });
+        }
+        if self.eat_kw("COMPACT") {
+            let table = if !matches!(self.peek(), Token::Eof | Token::Semicolon) {
+                Some(self.parse_qualified_table_ident()?)
+            } else {
+                None
+            };
+            return Ok(Statement::SystemCmd(SystemCommand::Compact { table }));
+        }
+        if self.eat_kw("DROP") {
+            let _ = self.eat_kw("MARK")
+                || self.eat_kw("UNCOMPRESSED")
+                || self.eat_kw("QUERY")
+                || self.eat_kw("COMPILED")
+                || self.eat_kw("EXPRESSION");
+            self.expect_kw("CACHE")?;
+            return Ok(Statement::SystemCmd(SystemCommand::DropMarkCache));
+        }
+        if self.eat_kw("SYNC") {
+            self.expect_kw("REPLICA")?;
+            let table = if !matches!(self.peek(), Token::Eof | Token::Semicolon) {
+                Some(self.parse_qualified_table_ident()?)
+            } else {
+                None
+            };
+            return Ok(Statement::SystemCmd(SystemCommand::SyncReplica { table }));
+        }
+        Err(DbError::QueryParse(format!(
+            "unsupported SYSTEM command near {:?}",
+            self.peek()
+        )))
+    }
+
+    /// Capture the tokens inside a balanced `(...)` block as a formatted SQL fragment (without outer parens).
+    fn capture_balanced_parens_text(&mut self) -> Result<String> {
+        const MAX_PAREN_DEPTH: usize = 64;
+        if !matches!(self.advance(), Token::LParen) {
+            return Err(DbError::QueryParse("expected '('".into()));
+        }
+        let mut depth = 1usize;
+        let mut toks = Vec::new();
+        while depth > 0 {
+            let tok = self.advance();
+            match tok {
+                Token::LParen => {
+                    depth += 1;
+                    if depth > MAX_PAREN_DEPTH {
+                        return Err(DbError::QueryParse(
+                            "excessive parenthesis nesting in DDL clause (max 64)".into(),
+                        ));
+                    }
+                    toks.push(tok);
+                }
+                Token::RParen => {
+                    depth -= 1;
+                    if depth > 0 {
+                        toks.push(tok);
+                    }
+                }
+                Token::Eof => {
+                    return Err(DbError::QueryParse("unterminated '(' in DDL clause".into()));
+                }
+                other => toks.push(other),
+            }
+        }
+        Ok(tokens_to_sql_fragment(&toks))
+    }
+
+    /// Parse a table-level `TTL ...` clause (supporting multiple comma-separated rules with
+    /// `DELETE`, `TO VOLUME '...'`, `TO DISK '...'`, `RECOMPRESS CODEC(...)`, `WHERE ...`).
+    fn parse_table_ttl_clause(&mut self) -> Result<String> {
+        let mut toks = Vec::new();
+        let mut depth = 0usize;
+        while !matches!(self.peek(), Token::Eof | Token::Semicolon) {
+            if depth == 0 {
+                if matches!(self.peek(), Token::RParen) {
+                    break;
+                }
+                // Inside comma-separated `ALTER TABLE ... MODIFY TTL <expr>, <next_action>`:
+                // stop before `,` when the next token begins another ALTER TABLE action!
+                if matches!(self.peek(), Token::Comma)
+                    && let Token::Ident(next_kw) = self.peek_at(1)
+                    && (matches!(
+                        next_kw.to_ascii_uppercase().as_str(),
+                        "ADD"
+                            | "DROP"
+                            | "MODIFY"
+                            | "REMOVE"
+                            | "RENAME"
+                            | "CLEAR"
+                            | "MATERIALIZE"
+                            | "UPDATE"
+                    ) || (next_kw.eq_ignore_ascii_case("DELETE")
+                        && self.peek_kw_at(2, "WHERE")))
+                {
+                    break;
+                }
+                if let Token::Ident(s) = self.peek()
+                    && matches!(
+                        s.to_ascii_uppercase().as_str(),
+                        "SETTINGS"
+                            | "COMMENT"
+                            | "ENGINE"
+                            | "ORDER"
+                            | "PRIMARY"
+                            | "PARTITION"
+                            | "SAMPLE"
+                            | "AS"
+                            | "POPULATE"
+                    )
+                {
+                    break;
+                }
+            }
+            let tok = self.advance();
+            match tok {
+                Token::LParen => depth += 1,
+                Token::RParen => depth = depth.saturating_sub(1),
+                _ => {}
+            }
+            toks.push(tok);
+        }
+        if toks.is_empty() {
+            return Err(DbError::QueryParse("expected expression after TTL".into()));
+        }
+        Ok(tokens_to_sql_fragment(&toks))
+    }
+
+    /// Parse a column-level `TTL ...` modifier inside `CREATE TABLE (...)` or `ALTER TABLE`.
+    fn parse_column_ttl_clause(&mut self) -> Result<String> {
+        let mut toks = Vec::new();
+        let mut depth = 0usize;
+        while !matches!(self.peek(), Token::Eof | Token::Semicolon) {
+            if depth == 0 {
+                if matches!(self.peek(), Token::Comma | Token::RParen) {
+                    break;
+                }
+                if let Token::Ident(s) = self.peek()
+                    && matches!(
+                        s.to_ascii_uppercase().as_str(),
+                        "CODEC"
+                            | "COMMENT"
+                            | "FIRST"
+                            | "AFTER"
+                            | "SETTINGS"
+                            | "DEFAULT"
+                            | "MATERIALIZED"
+                            | "ALIAS"
+                    )
+                {
+                    break;
+                }
+            }
+            let tok = self.advance();
+            match tok {
+                Token::LParen => depth += 1,
+                Token::RParen => depth = depth.saturating_sub(1),
+                _ => {}
+            }
+            toks.push(tok);
+        }
+        if toks.is_empty() {
+            return Err(DbError::QueryParse(
+                "expected TTL expression after column TTL".into(),
+            ));
+        }
+        if depth > 0 {
+            return Err(DbError::QueryParse(
+                "unterminated '(' in column TTL clause".into(),
+            ));
+        }
+        Ok(tokens_to_sql_fragment(&toks))
+    }
+
+    /// Parse a ClickHouse skipping index spec: `<name> <expr> TYPE <type>[([args])] [GRANULARITY <n>]`.
+    fn parse_clickhouse_index_spec(&mut self) -> Result<ClickHouseIndexSpec> {
+        let name = self.expect_str_or_ident()?;
+        let mut expr_toks = Vec::new();
+        let mut depth = 0usize;
+        while !matches!(self.peek(), Token::Eof | Token::Semicolon) {
+            if depth == 0 && self.peek_kw("TYPE") {
+                break;
+            }
+            if depth == 0 && matches!(self.peek(), Token::Comma | Token::RParen) {
+                return Err(DbError::QueryParse(format!(
+                    "expected TYPE in INDEX '{name}' definition"
+                )));
+            }
+            let tok = self.advance();
+            match tok {
+                Token::LParen => depth += 1,
+                Token::RParen => depth = depth.saturating_sub(1),
+                _ => {}
+            }
+            expr_toks.push(tok);
+        }
+        if expr_toks.is_empty() {
+            return Err(DbError::QueryParse(format!(
+                "expected expression in INDEX '{name}' definition before TYPE"
+            )));
+        }
+        if depth > 0 {
+            return Err(DbError::QueryParse(format!(
+                "unterminated '(' in INDEX '{name}' expression"
+            )));
+        }
+        self.expect_kw("TYPE")?;
+        let index_type = self.parse_clickhouse_type()?;
+        let granularity = if self.eat_kw("GRANULARITY") {
+            match self.advance() {
+                Token::IntLit(i) if i >= 0 => i as u32,
+                other => {
+                    return Err(DbError::QueryParse(format!(
+                        "expected integer GRANULARITY, found {other:?}"
+                    )))
+                }
+            }
+        } else {
+            1
+        };
+        Ok(ClickHouseIndexSpec {
+            name,
+            expr: tokens_to_sql_fragment(&expr_toks),
+            index_type,
+            granularity,
+        })
+    }
+
+    /// Check whether the current `INDEX` token starts a table-level `INDEX <name> <expr> TYPE ...`
+    /// definition inside `CREATE TABLE (...)` (as opposed to a column named `index`).
+    fn looks_like_inline_table_index(&self) -> bool {
+        if !self.peek_kw("INDEX") {
+            return false;
+        }
+        let mut i = 1usize;
+        let mut depth = 0usize;
+        while let Some(tok) = self.tokens.get(self.pos + i) {
+            match tok {
+                Token::LParen => depth += 1,
+                Token::RParen => {
+                    if depth == 0 {
+                        return false;
+                    }
+                    depth -= 1;
+                }
+                Token::Comma if depth == 0 => return false,
+                Token::Ident(s) if depth == 0 && i >= 2 && s.eq_ignore_ascii_case("TYPE") => {
+                    return true;
+                }
+                Token::Eof => return false,
+                _ => {}
+            }
+            i += 1;
+        }
+        false
+    }
+
+    /// Check whether the current `PROJECTION` token starts a table-level `PROJECTION <name> (...)`.
+    fn looks_like_inline_table_projection(&self) -> bool {
+        self.peek_kw("PROJECTION")
+            && matches!(self.peek_at(1), Token::Ident(_) | Token::StringLit(_))
+            && matches!(self.peek_at(2), Token::LParen)
+    }
+
+    /// Parse `PARTITION BY <expr>` tokens cleanly into a SQL expression string.
+    fn parse_partition_by_sql(&mut self) -> Result<String> {
+        let mut toks = Vec::new();
+        let mut depth = 0usize;
+        while !matches!(self.peek(), Token::Eof | Token::Semicolon) {
+            if depth == 0 {
+                if matches!(self.peek(), Token::RParen) {
+                    break;
+                }
+                if let Token::Ident(s) = self.peek()
+                    && matches!(
+                        s.to_ascii_uppercase().as_str(),
+                        "ORDER"
+                            | "PRIMARY"
+                            | "SAMPLE"
+                            | "TTL"
+                            | "SETTINGS"
+                            | "COMMENT"
+                            | "ENGINE"
+                            | "AS"
+                            | "POPULATE"
+                    )
+                {
+                    break;
+                }
+            }
+            let tok = self.advance();
+            match tok {
+                Token::LParen => depth += 1,
+                Token::RParen => depth = depth.saturating_sub(1),
+                _ => {}
+            }
+            toks.push(tok);
+        }
+        Ok(tokens_to_sql_fragment(&toks))
+    }
+
+    /// Parse a ClickHouse type expression such as `String`, `Nullable(UUID)`, `DateTime64(6, 'UTC')`,
+    /// `LowCardinality(String)`, `Map(String, String)`, `Array(Float64)`, `JSON`, `Object('json')`,
+    /// `Dynamic`, `Variant(String, Int64)`, `INT`, `TEXT`.
+    fn parse_clickhouse_type(&mut self) -> Result<String> {
+        const MAX_TYPE_DEPTH: usize = 32;
+        let mut out = self.expect_str_or_ident()?;
+        if matches!(self.peek(), Token::LParen) {
+            self.advance();
+            out.push('(');
+            let mut depth = 1usize;
+            while depth > 0 {
+                let needs_space = !out.ends_with('(')
+                    && !out.ends_with(' ')
+                    && !out.ends_with('.')
+                    && !out.ends_with('-');
+                match self.advance() {
+                    Token::LParen => {
+                        depth += 1;
+                        if depth > MAX_TYPE_DEPTH {
+                            return Err(DbError::QueryParse(
+                                "excessive nesting depth in ClickHouse column type (max 32)".into(),
+                            ));
+                        }
+                        out.push('(');
+                    }
+                    Token::RParen => {
+                        depth -= 1;
+                        out.push(')');
+                    }
+                    Token::Comma => out.push_str(", "),
+                    Token::Dot => out.push('.'),
+                    Token::Ident(s) => {
+                        if needs_space {
+                            out.push(' ');
+                        }
+                        out.push_str(&s);
+                    }
+                    Token::StringLit(s) => {
+                        if needs_space {
+                            out.push(' ');
+                        }
+                        out.push('\'');
+                        out.push_str(&s);
+                        out.push('\'');
+                    }
+                    Token::IntLit(i) => {
+                        if needs_space {
+                            out.push(' ');
+                        }
+                        out.push_str(&i.to_string());
+                    }
+                    Token::FloatLit(f) => {
+                        if needs_space {
+                            out.push(' ');
+                        }
+                        out.push_str(&f.to_string());
+                    }
+                    Token::Eq => out.push_str(" = "),
+                    Token::Minus => out.push('-'),
+                    Token::Eof => {
+                        return Err(DbError::QueryParse(
+                            "unterminated '(' in ClickHouse column type".into(),
+                        ));
+                    }
+                    other => {
+                        return Err(DbError::QueryParse(format!(
+                            "unexpected token {other:?} inside column type"
+                        )));
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Skip a balanced parenthesized block `(...)`.
+    fn skip_balanced_parens(&mut self) -> Result<()> {
+        if !matches!(self.advance(), Token::LParen) {
+            return Err(DbError::QueryParse("expected '('".into()));
+        }
+        let mut depth = 1usize;
+        while depth > 0 {
+            match self.advance() {
+                Token::LParen => depth += 1,
+                Token::RParen => depth -= 1,
+                Token::Eof => {
+                    return Err(DbError::QueryParse("unterminated '(' in DDL clause".into()));
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// Parse `ORDER BY (k1, k2)` or `ORDER BY k1` or `ORDER BY tuple()`.
+    fn parse_key_list(&mut self) -> Result<Vec<String>> {
+        let mut keys = Vec::new();
+        if matches!(self.peek(), Token::LParen) {
+            self.advance();
+            if !matches!(self.peek(), Token::RParen) {
+                loop {
+                    let expr = self.parse_expr()?;
+                    let lbl = expr_to_group_label(&expr);
+                    if !lbl.is_empty() && !lbl.eq_ignore_ascii_case("tuple()") {
+                        keys.push(lbl);
+                    }
+                    if matches!(self.peek(), Token::Comma) {
+                        self.advance();
+                    } else {
+                        break;
+                    }
+                }
+            }
+            if !matches!(self.advance(), Token::RParen) {
+                return Err(DbError::QueryParse("expected ')' closing key list".into()));
+            }
+        } else if self.eat_kw("TUPLE") {
+            if matches!(self.peek(), Token::LParen) {
+                self.skip_balanced_parens()?;
+            }
+        } else {
+            loop {
+                let k = self.expect_str_or_ident()?;
+                keys.push(k);
+                if matches!(self.peek(), Token::Comma) {
+                    self.advance();
+                } else {
+                    break;
+                }
+            }
+        }
+        Ok(keys)
+    }
+
+    fn parse_create_stmt(&mut self) -> Result<Statement> {
+        let or_replace = if self.eat_kw("OR") {
+            self.expect_kw("REPLACE")?;
+            true
+        } else {
+            false
+        };
+
+        if self.eat_kw("DATABASE") {
+            let if_not_exists = self.parse_if_not_exists()?;
+            let name = self.expect_str_or_ident()?;
+            self.skip_optional_on_cluster()?;
+            loop {
+                if self.eat_kw("ENGINE") {
+                    let _ = matches!(self.peek(), Token::Eq).then(|| self.advance());
+                    let _ = self.expect_str_or_ident()?;
+                    if matches!(self.peek(), Token::LParen) {
+                        self.skip_balanced_parens()?;
+                    }
+                } else if self.eat_kw("COMMENT") {
+                    let _ = self.expect_str_or_ident()?;
+                } else if self.eat_kw("SETTINGS") {
+                    self.parse_clickhouse_settings()?;
+                } else {
+                    break;
+                }
+            }
+            return Ok(Statement::CreateDatabase {
+                name,
+                if_not_exists,
+            });
+        }
+
+        if self.eat_kw("MATERIALIZED") {
+            self.expect_kw("VIEW")?;
+            let if_not_exists = self.parse_if_not_exists()?;
+            let name = self.parse_qualified_table_ident()?;
+            self.skip_optional_on_cluster()?;
+            let mut target_table: Option<String> = None;
+            let mut order_by: Vec<String> = Vec::new();
+            let mut populate = false;
+
+            loop {
+                if self.eat_kw("TO") {
+                    target_table = Some(self.parse_qualified_table_ident()?);
+                } else if self.eat_kw("ENGINE") {
+                    let _ = matches!(self.peek(), Token::Eq).then(|| self.advance());
+                    let _engine_name = self.expect_str_or_ident()?;
+                    if matches!(self.peek(), Token::LParen) {
+                        self.skip_balanced_parens()?;
+                    }
+                } else if self.eat_kw("ORDER") {
+                    self.expect_kw("BY")?;
+                    order_by = self.parse_key_list()?;
+                } else if self.eat_kw("PRIMARY") {
+                    self.expect_kw("KEY")?;
+                    let pk = self.parse_key_list()?;
+                    if order_by.is_empty() {
+                        order_by = pk;
+                    }
+                } else if self.eat_kw("PARTITION") {
+                    self.expect_kw("BY")?;
+                    let _ = self.parse_partition_by_sql()?;
+                } else if self.eat_kw("TTL") {
+                    let _ = self.parse_table_ttl_clause()?;
+                } else if self.eat_kw("POPULATE") {
+                    populate = true;
+                } else if self.eat_kw("SETTINGS") {
+                    self.parse_clickhouse_settings()?;
+                } else if self.eat_kw("COMMENT") {
+                    let _ = self.expect_str_or_ident()?;
+                } else {
+                    break;
+                }
+            }
+
+            self.expect_kw("AS")?;
+            self.expect_kw("SELECT")?;
+            let select = self.parse_select()?;
+            return Ok(Statement::CreateClickHouseMv {
+                name,
+                or_replace,
+                if_not_exists,
+                target_table,
+                order_by,
+                populate,
+                select: Box::new(select),
+            });
+        }
+
+        if self.eat_kw("DICTIONARY") {
+            let if_not_exists = self.parse_if_not_exists()?;
+            let name = self.parse_qualified_table_ident()?;
+            self.skip_optional_on_cluster()?;
+            if !matches!(self.advance(), Token::LParen) {
+                return Err(DbError::QueryParse(
+                    "expected '(' in CREATE DICTIONARY".into(),
+                ));
+            }
+            let mut columns = Vec::new();
+            while !matches!(self.peek(), Token::RParen | Token::Eof) {
+                let col_name = self.expect_str_or_ident()?;
+                let ch_type = self.parse_clickhouse_type()?;
+                let mut default_expr = None;
+                let mut comment = None;
+                loop {
+                    if self.eat_kw("DEFAULT") {
+                        default_expr = Some(self.parse_expr()?);
+                    } else if self.eat_kw("HIERARCHICAL")
+                        || self.eat_kw("INJECTIVE")
+                        || self.eat_kw("IS_OBJECT_ID")
+                        || self.eat_kw("NOT") && self.eat_kw("NULL")
+                    {
+                        // Accepted attribute modifiers.
+                    } else if self.eat_kw("EXPRESSION") {
+                        let _ = self.parse_expr()?;
+                    } else if self.eat_kw("COMMENT") {
+                        comment = Some(self.expect_str_or_ident()?);
+                    } else {
+                        break;
+                    }
+                }
+                columns.push(ClickHouseColSpec {
+                    name: col_name,
+                    ch_type,
+                    default_expr,
+                    materialized_expr: None,
+                    alias_expr: None,
+                    codec: None,
+                    comment,
+                    ttl: None,
+                });
+                if matches!(self.peek(), Token::Comma) {
+                    self.advance();
+                } else {
+                    break;
+                }
+            }
+            if !matches!(self.advance(), Token::RParen) {
+                return Err(DbError::QueryParse(
+                    "expected ')' closing CREATE DICTIONARY column list".into(),
+                ));
+            }
+
+            let mut primary_keys: Vec<String> = Vec::new();
+            let mut source = ClickHouseDictSourceSpec::Inline;
+            let mut layout: Option<String> = None;
+            let mut lifetime_secs: u64 = 60;
+
+            loop {
+                if self.eat_kw("PRIMARY") {
+                    self.expect_kw("KEY")?;
+                    primary_keys = self.parse_key_list()?;
+                } else if self.eat_kw("SOURCE") {
+                    source = self.parse_dict_source_clause()?;
+                } else if self.eat_kw("LAYOUT") {
+                    layout = Some(self.parse_dict_layout_clause()?);
+                } else if self.eat_kw("LIFETIME") {
+                    lifetime_secs = self.parse_dict_lifetime_clause()?;
+                } else if self.eat_kw("SETTINGS") {
+                    if matches!(self.peek(), Token::LParen) {
+                        self.skip_balanced_parens()?;
+                    } else {
+                        self.parse_clickhouse_settings()?;
+                    }
+                } else if self.eat_kw("COMMENT") {
+                    let _ = self.expect_str_or_ident()?;
+                } else {
+                    break;
+                }
+            }
+
+            if primary_keys.is_empty()
+                && let Some(first_col) = columns.first()
+            {
+                primary_keys.push(first_col.name.clone());
+            }
+            let effective_layout = layout.unwrap_or_else(|| {
+                if primary_keys.len() > 1 {
+                    "COMPLEX_KEY_HASHED".into()
+                } else {
+                    "HASHED".into()
+                }
+            });
+
+            return Ok(Statement::CreateDictionary {
+                name,
+                or_replace,
+                if_not_exists,
+                columns,
+                primary_keys,
+                source,
+                layout: effective_layout,
+                lifetime_secs,
+            });
+        }
+
+        if self.eat_kw("TABLE") {
+            let if_not_exists = self.parse_if_not_exists()?;
+            let (database, name) = self.parse_db_and_table_ident()?;
+            self.skip_optional_on_cluster()?;
+            if !matches!(self.advance(), Token::LParen) {
+                return Err(DbError::QueryParse("expected '(' in CREATE TABLE".into()));
+            }
+            let mut legacy_cols = Vec::new();
+            let mut ch_cols = Vec::new();
+            let mut indexes: Vec<ClickHouseIndexSpec> = Vec::new();
+            let mut projections: Vec<ClickHouseProjectionSpec> = Vec::new();
+            let mut any_ch_col_feature = false;
+
+            while !matches!(self.peek(), Token::RParen | Token::Eof) {
+                // Inline table-level `INDEX <name> <expr> TYPE <type> [GRANULARITY <n>]`
+                if self.looks_like_inline_table_index() {
+                    self.advance(); // INDEX
+                    any_ch_col_feature = true;
+                    indexes.push(self.parse_clickhouse_index_spec()?);
+                    if matches!(self.peek(), Token::Comma) {
+                        self.advance();
+                    }
+                    continue;
+                }
+                // Inline table-level `PROJECTION <name> (SELECT ...)`
+                if self.looks_like_inline_table_projection() {
+                    self.advance(); // PROJECTION
+                    any_ch_col_feature = true;
+                    let proj_name = self.expect_str_or_ident()?;
+                    let proj_query = self.capture_balanced_parens_text()?;
+                    projections.push(ClickHouseProjectionSpec {
+                        name: proj_name,
+                        query: proj_query,
+                    });
+                    if matches!(self.peek(), Token::Comma) {
+                        self.advance();
+                    }
+                    continue;
+                }
+                // Inline table-level `CONSTRAINT ...` or `PRIMARY KEY (...)`
+                if self.eat_kw("CONSTRAINT")
+                    || (self.peek_kw("PRIMARY") && self.peek_kw_at(1, "KEY"))
+                {
+                    let mut depth = 0usize;
+                    while !matches!(self.peek(), Token::Eof) {
+                        if depth == 0 && matches!(self.peek(), Token::Comma | Token::RParen) {
+                            break;
+                        }
+                        match self.advance() {
+                            Token::LParen => depth += 1,
+                            Token::RParen => depth = depth.saturating_sub(1),
+                            _ => {}
+                        }
+                    }
+                    if matches!(self.peek(), Token::Comma) {
+                        self.advance();
+                    }
+                    continue;
+                }
+                let col_name = self.expect_str_or_ident()?;
+                let raw_type = self.parse_clickhouse_type()?;
+                let mut primary_key = false;
+                let mut not_null = false;
+                let mut default_expr: Option<Expr> = None;
+                let mut materialized_expr: Option<Expr> = None;
+                let mut alias_expr: Option<Expr> = None;
+                let mut codec: Option<String> = None;
+                let mut comment: Option<String> = None;
+                let mut col_ttl: Option<String> = None;
+
+                if is_clickhouse_specific_type(&raw_type) {
+                    any_ch_col_feature = true;
+                }
+                loop {
+                    if self.eat_kw("PRIMARY") {
+                        self.expect_kw("KEY")?;
+                        primary_key = true;
+                        not_null = true;
+                    } else if self.eat_kw("NOT") {
+                        self.expect_kw("NULL")?;
+                        not_null = true;
+                    } else if self.eat_kw("NULL") {
+                        // Nullable modifier
+                    } else if self.eat_kw("DEFAULT") {
+                        any_ch_col_feature = true;
+                        default_expr = Some(self.parse_expr()?);
+                    } else if self.eat_kw("MATERIALIZED") {
+                        any_ch_col_feature = true;
+                        materialized_expr = Some(self.parse_expr()?);
+                    } else if self.eat_kw("ALIAS") {
+                        any_ch_col_feature = true;
+                        alias_expr = Some(self.parse_expr()?);
+                    } else if self.eat_kw("EPHEMERAL") {
+                        any_ch_col_feature = true;
+                        if !matches!(self.peek(), Token::Comma | Token::RParen | Token::Eof)
+                            && !self.peek_kw("CODEC")
+                            && !self.peek_kw("COMMENT")
+                            && !self.peek_kw("TTL")
+                        {
+                            let _ = self.parse_expr()?;
+                        }
+                    } else if self.eat_kw("CODEC") {
+                        any_ch_col_feature = true;
+                        if matches!(self.peek(), Token::LParen) {
+                            codec = Some(self.capture_balanced_parens_text()?);
+                        }
+                    } else if self.eat_kw("TTL") {
+                        any_ch_col_feature = true;
+                        col_ttl = Some(self.parse_column_ttl_clause()?);
+                    } else if self.eat_kw("COMMENT") {
+                        any_ch_col_feature = true;
+                        comment = Some(self.expect_str_or_ident()?);
+                    } else {
+                        break;
+                    }
+                }
+
+                legacy_cols.push(ColumnDef {
+                    name: col_name.clone(),
+                    col_type: raw_type.to_ascii_uppercase(),
+                    primary_key,
+                    not_null,
+                });
+                ch_cols.push(ClickHouseColSpec {
+                    name: col_name,
+                    ch_type: raw_type,
+                    default_expr,
+                    materialized_expr,
+                    alias_expr,
+                    codec,
+                    comment,
+                    ttl: col_ttl,
+                });
+                if matches!(self.peek(), Token::Comma) {
+                    self.advance();
+                } else {
+                    break;
+                }
+            }
+            if !matches!(self.advance(), Token::RParen) {
+                return Err(DbError::QueryParse("expected ')' closing CREATE TABLE".into()));
+            }
+
+            let mut engine: Option<ClickHouseTableEngineSpec> = None;
+            let mut partition_by: Option<String> = None;
+            let mut primary_key: Vec<String> = Vec::new();
+            let mut order_by: Vec<String> = Vec::new();
+            let mut ttl: Option<String> = None;
+            let mut settings: Vec<(String, String)> = Vec::new();
+            let mut comment: Option<String> = None;
+            let mut allow_extra_columns: Option<bool> = None;
+            let mut has_ch_table_clause = false;
+
+            loop {
+                if self.eat_kw("ENGINE") {
+                    has_ch_table_clause = true;
+                    let _ = matches!(self.peek(), Token::Eq).then(|| self.advance());
+                    let eng_name = self.expect_str_or_ident()?;
+                    let mut eng_args: Vec<String> = Vec::new();
+                    if matches!(self.peek(), Token::LParen) {
+                        self.advance();
+                        if !matches!(self.peek(), Token::RParen) {
+                            loop {
+                                if matches!(self.peek(), Token::LParen) {
+                                    // Tuple argument e.g. `SummingMergeTree((a, b))`
+                                    let inner = self.capture_balanced_parens_text()?;
+                                    for part in inner.split(',') {
+                                        let p = part.trim().trim_matches('\'').trim_matches('"');
+                                        if !p.is_empty() {
+                                            eng_args.push(p.to_string());
+                                        }
+                                    }
+                                } else {
+                                    eng_args.push(self.expect_str_or_ident()?);
+                                }
+                                if matches!(self.peek(), Token::Comma) {
+                                    self.advance();
+                                } else {
+                                    break;
+                                }
+                            }
+                        }
+                        if !matches!(self.advance(), Token::RParen) {
+                            return Err(DbError::QueryParse(
+                                "expected ')' closing ENGINE(...)".into(),
+                            ));
+                        }
+                    }
+                    let eng_low = eng_name.to_ascii_lowercase();
+                    // Replicated*MergeTree engines take (zk_path, replica_name, ...) as their first 2 args.
+                    let param_offset = if eng_low.starts_with("replicated") { 2 } else { 0 };
+                    engine = Some(if eng_low.contains("replacingmergetree") {
+                        ClickHouseTableEngineSpec::ReplacingMergeTree {
+                            version_col: eng_args.get(param_offset).cloned(),
+                            is_deleted_col: eng_args.get(param_offset + 1).cloned(),
+                        }
+                    } else if eng_low.contains("aggregatingmergetree") {
+                        ClickHouseTableEngineSpec::AggregatingMergeTree
+                    } else if eng_low.contains("summingmergetree") {
+                        let cols = if eng_args.len() > param_offset {
+                            eng_args[param_offset..].to_vec()
+                        } else {
+                            Vec::new()
+                        };
+                        ClickHouseTableEngineSpec::SummingMergeTree { cols }
+                    } else if eng_low.contains("versionedcollapsingmergetree") {
+                        let sign_col = eng_args
+                            .get(param_offset)
+                            .cloned()
+                            .unwrap_or_else(|| "sign".into());
+                        let version_col = eng_args
+                            .get(param_offset + 1)
+                            .cloned()
+                            .unwrap_or_else(|| "version".into());
+                        ClickHouseTableEngineSpec::VersionedCollapsingMergeTree {
+                            sign_col,
+                            version_col,
+                        }
+                    } else if eng_low.contains("collapsingmergetree") {
+                        let sign_col = eng_args
+                            .get(param_offset)
+                            .cloned()
+                            .unwrap_or_else(|| "sign".into());
+                        ClickHouseTableEngineSpec::CollapsingMergeTree { sign_col }
+                    } else {
+                        ClickHouseTableEngineSpec::MergeTree
+                    });
+                } else if self.eat_kw("ORDER") {
+                    has_ch_table_clause = true;
+                    self.expect_kw("BY")?;
+                    order_by = self.parse_key_list()?;
+                } else if self.eat_kw("PRIMARY") {
+                    has_ch_table_clause = true;
+                    self.expect_kw("KEY")?;
+                    primary_key = self.parse_key_list()?;
+                } else if self.eat_kw("PARTITION") {
+                    has_ch_table_clause = true;
+                    self.expect_kw("BY")?;
+                    let pb = self.parse_partition_by_sql()?;
+                    if !pb.is_empty() {
+                        partition_by = Some(pb);
+                    }
+                } else if self.eat_kw("SAMPLE") {
+                    has_ch_table_clause = true;
+                    self.expect_kw("BY")?;
+                    let _ = self.parse_expr()?;
+                } else if self.eat_kw("TTL") {
+                    has_ch_table_clause = true;
+                    ttl = Some(self.parse_table_ttl_clause()?);
+                } else if self.eat_kw("SETTINGS") {
+                    has_ch_table_clause = true;
+                    for (k, v) in self.parse_clickhouse_settings_map()? {
+                        if k.eq_ignore_ascii_case("allow_extra_columns") {
+                            let v_low = v.trim().to_ascii_lowercase();
+                            allow_extra_columns =
+                                Some(matches!(v_low.as_str(), "1" | "true" | "yes" | "on"));
+                        }
+                        settings.push((k, v));
+                    }
+                } else if self.eat_kw("COMMENT") {
+                    has_ch_table_clause = true;
+                    comment = Some(self.expect_str_or_ident()?);
+                } else {
+                    break;
+                }
+            }
+
+            if order_by.is_empty() && !primary_key.is_empty() {
+                order_by = primary_key.clone();
+            }
+
+            if has_ch_table_clause || if_not_exists || any_ch_col_feature || database.is_some() {
+                return Ok(Statement::CreateCustomTable {
+                    database,
+                    name,
+                    if_not_exists,
+                    columns: ch_cols,
+                    engine: engine.unwrap_or(ClickHouseTableEngineSpec::MergeTree),
+                    partition_by,
+                    primary_key,
+                    order_by,
+                    ttl,
+                    settings,
+                    comment,
+                    indexes,
+                    projections,
+                    allow_extra_columns,
+                });
+            }
+            return Ok(Statement::CreateTable {
+                name,
+                columns: legacy_cols,
+            });
+        }
+        if self.eat_kw("INDEX") {
+            let index_name = self.expect_str_or_ident()?;
+            self.expect_kw("ON")?;
+            let table_name = self.expect_str_or_ident()?;
+            if !matches!(self.advance(), Token::LParen) {
+                return Err(DbError::QueryParse("expected '(' in CREATE INDEX".into()));
+            }
+            let column_name = self.expect_str_or_ident()?;
+            if !matches!(self.advance(), Token::RParen) {
+                return Err(DbError::QueryParse("expected ')' in CREATE INDEX".into()));
+            }
+            let index_kind = if self.eat_kw("USING") {
+                self.expect_str_or_ident()?.to_ascii_uppercase()
+            } else {
+                "HASH".into()
+            };
+            return Ok(Statement::CreateIndex {
+                index_name,
+                table_name,
+                column_name,
+                index_kind,
+            });
+        }
+        if self.eat_kw("ROLE") {
+            let role_name = self.expect_str_or_ident()?;
+            let mut is_superuser = false;
+            let mut can_write = false;
+            let mut api_key = None;
+            loop {
+                if self.eat_kw("SUPERUSER") {
+                    is_superuser = true;
+                    can_write = true;
+                } else if self.eat_kw("WRITE") {
+                    can_write = true;
+                } else if self.eat_kw("API_KEY") {
+                    api_key = Some(self.expect_str_or_ident()?);
+                } else {
+                    break;
+                }
+            }
+            return Ok(Statement::CreateRole {
+                role_name,
+                is_superuser,
+                can_write,
+                api_key,
+            });
+        }
+        if self.eat_kw("POLICY") {
+            let policy_name = self.expect_str_or_ident()?;
+            self.expect_kw("ON")?;
+            let table_name = self.expect_str_or_ident()?;
+            self.expect_kw("FOR")?;
+            let role_name = self.expect_str_or_ident()?;
+            self.expect_kw("USING")?;
+            let wrapped = matches!(self.peek(), Token::LParen);
+            if wrapped {
+                self.advance();
+            }
+            let filter_column = self.expect_str_or_ident()?;
+            if !matches!(self.advance(), Token::Eq) {
+                return Err(DbError::QueryParse("expected '=' in CREATE POLICY USING".into()));
+            }
+            let filter_value = self.expect_str_or_ident()?;
+            if wrapped && matches!(self.peek(), Token::RParen) {
+                self.advance();
+            }
+            return Ok(Statement::CreatePolicy {
+                policy_name,
+                table_name,
+                role_name,
+                filter_column,
+                filter_value,
+            });
+        }
+        if self.eat_kw("TRIGGER") {
+            let trigger_name = self.expect_str_or_ident()?;
+            self.expect_kw("ON")?;
+            let table_name = self.expect_str_or_ident()?;
+            self.expect_kw("WHEN")?;
+            let field_name = self.expect_str_or_ident()?;
+            if !matches!(self.advance(), Token::Eq) {
+                return Err(DbError::QueryParse("expected '=' in CREATE TRIGGER WHEN".into()));
+            }
+            let expected_value = self.expect_str_or_ident()?;
+            self.expect_kw("NOTIFY")?;
+            let notify_channel = self.expect_str_or_ident()?;
+            return Ok(Statement::CreateTrigger {
+                trigger_name,
+                table_name,
+                field_name,
+                expected_value,
+                notify_channel,
+            });
+        }
+        Err(DbError::QueryParse(format!(
+            "unsupported CREATE statement near {:?}",
+            self.peek()
+        )))
+    }
+
+    fn parse_alter_table_stmt(&mut self) -> Result<Statement> {
+        const MAX_ALTER_ACTIONS: usize = 256;
+        const MAX_COL_MODIFIERS: usize = 32;
+        const MAX_UPDATE_ASSIGNMENTS: usize = 256;
+        self.enter_depth()?;
+        let res = (|| -> Result<Statement> {
+        self.expect_kw("TABLE")?;
+        let table = self.parse_qualified_table_ident()?;
+        self.skip_optional_on_cluster()?;
+        let mut actions = Vec::new();
+        loop {
+            if actions.len() >= MAX_ALTER_ACTIONS {
+                return Err(DbError::QueryParse(
+                    "excessive ALTER TABLE actions in single statement (max 256)".into(),
+                ));
+            }
+            let action = if self.eat_kw("ADD") {
+                if self.eat_kw("INDEX") {
+                    let if_not_exists = self.parse_if_not_exists()?;
+                    let index = self.parse_clickhouse_index_spec()?;
+                    if self.eat_kw("FIRST") {
+                        // optional positioning
+                    } else if self.eat_kw("AFTER") {
+                        let _ = self.expect_str_or_ident()?;
+                    }
+                    AlterTableAction::AddIndex {
+                        if_not_exists,
+                        index,
+                    }
+                } else if self.eat_kw("PROJECTION") {
+                    let if_not_exists = self.parse_if_not_exists()?;
+                    let proj_name = self.expect_str_or_ident()?;
+                    let proj_query = self.capture_balanced_parens_text()?;
+                    AlterTableAction::AddProjection {
+                        if_not_exists,
+                        projection: ClickHouseProjectionSpec {
+                            name: proj_name,
+                            query: proj_query,
+                        },
+                    }
+                } else {
+                    let _ = self.eat_kw("COLUMN");
+                    let if_not_exists = self.parse_if_not_exists()?;
+                    let col_name = self.expect_str_or_ident()?;
+                    let ch_type = self.parse_clickhouse_type()?;
+                    let mut primary_key = false;
+                    let mut not_null = false;
+                    let mut default_expr: Option<Expr> = None;
+                    let mut materialized_expr: Option<Expr> = None;
+                    let mut alias_expr: Option<Expr> = None;
+                    let mut codec: Option<String> = None;
+                    let mut comment: Option<String> = None;
+                    let mut col_ttl: Option<String> = None;
+                    let mut position = AlterColumnPosition::End;
+                    let mut mod_count = 0usize;
+                    loop {
+                        if mod_count >= MAX_COL_MODIFIERS {
+                            return Err(DbError::QueryParse(
+                                "excessive column modifiers in ALTER TABLE ADD COLUMN (max 32)"
+                                    .into(),
+                            ));
+                        }
+                        if self.eat_kw("PRIMARY") {
+                            self.expect_kw("KEY")?;
+                            primary_key = true;
+                            not_null = true;
+                        } else if self.eat_kw("NOT") {
+                            self.expect_kw("NULL")?;
+                            not_null = true;
+                        } else if self.eat_kw("NULL") {
+                            // Nullable modifier
+                        } else if self.eat_kw("DEFAULT") {
+                            default_expr = Some(self.parse_expr()?);
+                        } else if self.eat_kw("MATERIALIZED") {
+                            materialized_expr = Some(self.parse_expr()?);
+                        } else if self.eat_kw("ALIAS") {
+                            alias_expr = Some(self.parse_expr()?);
+                        } else if self.eat_kw("EPHEMERAL") {
+                            if !matches!(self.peek(), Token::Comma | Token::Semicolon | Token::Eof)
+                                && !self.peek_kw("CODEC")
+                                && !self.peek_kw("COMMENT")
+                                && !self.peek_kw("TTL")
+                                && !self.peek_kw("FIRST")
+                                && !self.peek_kw("AFTER")
+                            {
+                                let _ = self.parse_expr()?;
+                            }
+                        } else if self.eat_kw("CODEC") {
+                            if !matches!(self.peek(), Token::LParen) {
+                                return Err(DbError::QueryParse(
+                                    "expected '(' after CODEC in ALTER TABLE ADD COLUMN".into(),
+                                ));
+                            }
+                            codec = Some(self.capture_balanced_parens_text()?);
+                        } else if self.eat_kw("TTL") {
+                            col_ttl = Some(self.parse_column_ttl_clause()?);
+                        } else if self.eat_kw("COMMENT") {
+                            comment = Some(self.expect_str_or_ident()?);
+                        } else if self.eat_kw("FIRST") {
+                            position = AlterColumnPosition::First;
+                        } else if self.eat_kw("AFTER") {
+                            let after_col = self.expect_str_or_ident()?;
+                            position = AlterColumnPosition::After(after_col);
+                        } else {
+                            break;
+                        }
+                        mod_count += 1;
+                    }
+                    AlterTableAction::AddColumn {
+                        if_not_exists,
+                        column: ClickHouseColSpec {
+                            name: col_name,
+                            ch_type,
+                            default_expr,
+                            materialized_expr,
+                            alias_expr,
+                            codec,
+                            comment,
+                            ttl: col_ttl,
+                        },
+                        primary_key,
+                        not_null,
+                        position,
+                    }
+                }
+            } else if self.eat_kw("DROP") {
+                if self.eat_kw("INDEX") {
+                    let if_exists = self.parse_if_exists()?;
+                    let name = self.expect_str_or_ident()?;
+                    AlterTableAction::DropIndex { if_exists, name }
+                } else if self.eat_kw("PROJECTION") {
+                    let if_exists = self.parse_if_exists()?;
+                    let name = self.expect_str_or_ident()?;
+                    AlterTableAction::DropProjection { if_exists, name }
+                } else {
+                    let _ = self.eat_kw("COLUMN");
+                    let if_exists = self.parse_if_exists()?;
+                    let name = self.expect_str_or_ident()?;
+                    AlterTableAction::DropColumn { if_exists, name }
+                }
+            } else if self.eat_kw("MATERIALIZE") {
+                if self.eat_kw("INDEX") {
+                    let if_exists = self.parse_if_exists()?;
+                    let name = self.expect_str_or_ident()?;
+                    let partition = if self.eat_kw("IN") {
+                        self.expect_kw("PARTITION")?;
+                        Some(expr_to_group_label(&self.parse_expr()?))
+                    } else {
+                        None
+                    };
+                    AlterTableAction::MaterializeIndex {
+                        if_exists,
+                        name,
+                        partition,
+                    }
+                } else if self.eat_kw("PROJECTION") {
+                    let if_exists = self.parse_if_exists()?;
+                    let name = self.expect_str_or_ident()?;
+                    let partition = if self.eat_kw("IN") {
+                        self.expect_kw("PARTITION")?;
+                        Some(expr_to_group_label(&self.parse_expr()?))
+                    } else {
+                        None
+                    };
+                    AlterTableAction::MaterializeProjection {
+                        if_exists,
+                        name,
+                        partition,
+                    }
+                } else if self.eat_kw("TTL") {
+                    if self.eat_kw("IN") {
+                        self.expect_kw("PARTITION")?;
+                        let _ = self.parse_expr()?;
+                    }
+                    AlterTableAction::ModifySetting {
+                        settings: Vec::new(),
+                    }
+                } else {
+                    return Err(DbError::QueryParse(format!(
+                        "expected INDEX, PROJECTION, or TTL after MATERIALIZE, found {:?}",
+                        self.peek()
+                    )));
+                }
+            } else if self.eat_kw("MODIFY") {
+                if self.eat_kw("TTL") {
+                    let ttl = self.parse_table_ttl_clause()?;
+                    if ttl.trim().is_empty() {
+                        return Err(DbError::QueryParse(
+                            "expected TTL expression after MODIFY TTL".into(),
+                        ));
+                    }
+                    AlterTableAction::ModifyTtl { ttl }
+                } else if self.eat_kw("SETTING") || self.eat_kw("SETTINGS") {
+                    let settings = self.parse_clickhouse_settings_map()?;
+                    AlterTableAction::ModifySetting { settings }
+                } else if self.eat_kw("COMMENT") {
+                    let comment = self.expect_str_or_ident()?;
+                    AlterTableAction::ModifyComment { comment }
+                } else {
+                    let _ = self.eat_kw("COLUMN");
+                    let if_exists = self.parse_if_exists()?;
+                    let name = self.expect_str_or_ident()?;
+                    let ch_type = self.parse_clickhouse_type()?;
+                    let mut default_expr: Option<Expr> = None;
+                    let mut materialized_expr: Option<Expr> = None;
+                    let mut alias_expr: Option<Expr> = None;
+                    let mut codec: Option<String> = None;
+                    let mut comment: Option<String> = None;
+                    let mut col_ttl: Option<String> = None;
+                    let mut mod_count = 0usize;
+                    loop {
+                        if mod_count >= MAX_COL_MODIFIERS {
+                            return Err(DbError::QueryParse(
+                                "excessive column modifiers in ALTER TABLE MODIFY COLUMN (max 32)"
+                                    .into(),
+                            ));
+                        }
+                        if self.eat_kw("NOT") {
+                            self.expect_kw("NULL")?;
+                        } else if self.eat_kw("NULL") {
+                            // Accepted
+                        } else if self.eat_kw("DEFAULT") {
+                            default_expr = Some(self.parse_expr()?);
+                        } else if self.eat_kw("MATERIALIZED") {
+                            materialized_expr = Some(self.parse_expr()?);
+                        } else if self.eat_kw("ALIAS") {
+                            alias_expr = Some(self.parse_expr()?);
+                        } else if self.eat_kw("CODEC") {
+                            if !matches!(self.peek(), Token::LParen) {
+                                return Err(DbError::QueryParse(
+                                    "expected '(' after CODEC in ALTER TABLE MODIFY COLUMN".into(),
+                                ));
+                            }
+                            codec = Some(self.capture_balanced_parens_text()?);
+                        } else if self.eat_kw("TTL") {
+                            col_ttl = Some(self.parse_column_ttl_clause()?);
+                        } else if self.eat_kw("COMMENT") {
+                            comment = Some(self.expect_str_or_ident()?);
+                        } else if self.eat_kw("REMOVE") {
+                            let _ = self.expect_str_or_ident()?;
+                        } else if self.eat_kw("FIRST") {
+                            // Accepted
+                        } else if self.eat_kw("AFTER") {
+                            let _ = self.expect_str_or_ident()?;
+                        } else {
+                            break;
+                        }
+                        mod_count += 1;
+                    }
+                    AlterTableAction::ModifyColumn {
+                        if_exists,
+                        name,
+                        ch_type,
+                        default_expr,
+                        materialized_expr,
+                        alias_expr,
+                        codec,
+                        comment,
+                        ttl: col_ttl,
+                    }
+                }
+            } else if self.eat_kw("REMOVE") {
+                self.expect_kw("TTL")?;
+                AlterTableAction::RemoveTtl
+            } else if self.eat_kw("RENAME") {
+                let _ = self.eat_kw("COLUMN");
+                let if_exists = self.parse_if_exists()?;
+                let old_name = self.expect_str_or_ident()?;
+                self.expect_kw("TO")?;
+                let new_name = self.expect_str_or_ident()?;
+                AlterTableAction::RenameColumn {
+                    if_exists,
+                    old_name,
+                    new_name,
+                }
+            } else if self.eat_kw("CLEAR") {
+                if self.eat_kw("INDEX") {
+                    let if_exists = self.parse_if_exists()?;
+                    let name = self.expect_str_or_ident()?;
+                    let partition = if self.eat_kw("IN") {
+                        self.expect_kw("PARTITION")?;
+                        Some(expr_to_group_label(&self.parse_expr()?))
+                    } else {
+                        None
+                    };
+                    AlterTableAction::ClearIndex {
+                        if_exists,
+                        name,
+                        partition,
+                    }
+                } else if self.eat_kw("PROJECTION") {
+                    let if_exists = self.parse_if_exists()?;
+                    let name = self.expect_str_or_ident()?;
+                    let partition = if self.eat_kw("IN") {
+                        self.expect_kw("PARTITION")?;
+                        Some(expr_to_group_label(&self.parse_expr()?))
+                    } else {
+                        None
+                    };
+                    AlterTableAction::ClearProjection {
+                        if_exists,
+                        name,
+                        partition,
+                    }
+                } else {
+                    let _ = self.eat_kw("COLUMN");
+                    let if_exists = self.parse_if_exists()?;
+                    let name = self.expect_str_or_ident()?;
+                    if self.eat_kw("IN") {
+                        self.expect_kw("PARTITION")?;
+                        let _ = self.parse_expr()?;
+                    }
+                    AlterTableAction::ClearColumn { if_exists, name }
+                }
+            } else if self.eat_kw("UPDATE") {
+                let mut assignments = Vec::new();
+                loop {
+                    if assignments.len() >= MAX_UPDATE_ASSIGNMENTS {
+                        return Err(DbError::QueryParse(
+                            "excessive assignments in ALTER TABLE UPDATE (max 256)".into(),
+                        ));
+                    }
+                    let col = self.expect_str_or_ident()?;
+                    if !matches!(self.advance(), Token::Eq) {
+                        return Err(DbError::QueryParse(
+                            "expected '=' in ALTER TABLE UPDATE".into(),
+                        ));
+                    }
+                    let val = self.parse_expr()?;
+                    assignments.push((col, val));
+                    if matches!(self.peek(), Token::Comma) {
+                        self.advance();
+                    } else {
+                        break;
+                    }
+                }
+                self.expect_kw("WHERE")?;
+                let where_clause = self.parse_expr()?;
+                AlterTableAction::Update {
+                    assignments,
+                    where_clause,
+                }
+            } else if self.eat_kw("DELETE") {
+                self.expect_kw("WHERE")?;
+                let where_clause = self.parse_expr()?;
+                AlterTableAction::DeleteWhere { where_clause }
+            } else {
+                return Err(DbError::QueryParse(format!(
+                    "unsupported ALTER TABLE action near {:?}",
+                    self.peek()
+                )));
+            };
+            actions.push(action);
+            if matches!(self.peek(), Token::Comma) {
+                self.advance();
+            } else {
+                break;
+            }
+        }
+        if self.eat_kw("SETTINGS") {
+            self.parse_clickhouse_settings()?;
+        }
+        Ok(Statement::AlterTable { table, actions })
+        })();
+        self.leave_depth();
+        res
+    }
+
+    fn parse_group_or_order_col(&mut self) -> Result<String> {
+        let mut col = self.expect_str_or_ident()?;
+        while matches!(self.peek(), Token::Dot) {
+            self.advance();
+            let next = self.expect_str_or_ident()?;
+            col.push('.');
+            col.push_str(&next);
+        }
+        if matches!(self.peek(), Token::Arrow) {
+            self.advance();
+            let path = self.expect_str_or_ident()?;
+            return Ok(format!("{}->{path}", normalize_map_column(&col)));
+        }
+        if matches!(self.peek(), Token::LBracket) {
+            self.advance();
+            let key = self.expect_str_or_ident()?;
+            if !matches!(self.advance(), Token::RBracket) {
+                return Err(DbError::QueryParse(
+                    "expected ']' closing map subscript".into(),
+                ));
+            }
+            return Ok(format!("{}->{key}", normalize_map_column(&col)));
+        }
+        Ok(col)
+    }
+
+    fn parse_dict_source_clause(&mut self) -> Result<ClickHouseDictSourceSpec> {
+        if !matches!(self.advance(), Token::LParen) {
+            return Err(DbError::QueryParse("expected '(' after SOURCE".into()));
+        }
+        let mut depth = 1usize;
+        let mut tokens_inside = Vec::new();
+        while depth > 0 {
+            let tok = self.advance();
+            match tok {
+                Token::LParen => {
+                    depth += 1;
+                    tokens_inside.push(tok);
+                }
+                Token::RParen => {
+                    depth -= 1;
+                    if depth > 0 {
+                        tokens_inside.push(tok);
+                    }
+                }
+                Token::Eof => {
+                    return Err(DbError::QueryParse("unterminated SOURCE(...)".into()));
+                }
+                other => tokens_inside.push(other),
+            }
+        }
+        // Inspect tokens for TABLE <name> or PATH <file_path>
+        for i in 0..tokens_inside.len() {
+            if let Token::Ident(ref kw) = tokens_inside[i] {
+                if kw.eq_ignore_ascii_case("TABLE") {
+                    let mut j = i + 1;
+                    if matches!(tokens_inside.get(j), Some(Token::LParen | Token::Eq)) {
+                        j += 1;
+                    }
+                    if let Some(Token::StringLit(t) | Token::Ident(t)) = tokens_inside.get(j) {
+                        return Ok(ClickHouseDictSourceSpec::Table(t.clone()));
+                    }
+                } else if kw.eq_ignore_ascii_case("PATH") || kw.eq_ignore_ascii_case("JSONFILE") {
+                    let mut j = i + 1;
+                    if matches!(tokens_inside.get(j), Some(Token::LParen | Token::Eq)) {
+                        j += 1;
+                    }
+                    if let Some(Token::StringLit(p) | Token::Ident(p)) = tokens_inside.get(j) {
+                        return Ok(ClickHouseDictSourceSpec::JsonFile(p.clone()));
+                    }
+                }
+            }
+        }
+        Ok(ClickHouseDictSourceSpec::Inline)
+    }
+
+    fn parse_dict_layout_clause(&mut self) -> Result<String> {
+        if !matches!(self.advance(), Token::LParen) {
+            return Err(DbError::QueryParse("expected '(' after LAYOUT".into()));
+        }
+        let layout_name = self.expect_str_or_ident()?.to_ascii_uppercase();
+        if matches!(self.peek(), Token::LParen) {
+            self.skip_balanced_parens()?;
+        }
+        if !matches!(self.advance(), Token::RParen) {
+            return Err(DbError::QueryParse("expected ')' closing LAYOUT(...)".into()));
+        }
+        Ok(layout_name)
+    }
+
+    fn parse_dict_lifetime_clause(&mut self) -> Result<u64> {
+        if !matches!(self.advance(), Token::LParen) {
+            return Err(DbError::QueryParse("expected '(' after LIFETIME".into()));
+        }
+        let mut secs: u64 = 60;
+        let mut depth = 1usize;
+        while depth > 0 {
+            match self.advance() {
+                Token::LParen => depth += 1,
+                Token::RParen => depth -= 1,
+                Token::IntLit(i) if i >= 0 => {
+                    secs = i as u64;
+                }
+                Token::Eof => {
+                    return Err(DbError::QueryParse("unterminated LIFETIME(...)".into()));
+                }
+                _ => {}
+            }
+        }
+        Ok(secs)
+    }
+
+    fn parse_table_ref_with_raw(&mut self) -> Result<(TableRef, Option<String>)> {
+        if matches!(self.peek(), Token::LParen) {
+            self.advance();
+            let sub = self.parse_select_with_ctes_and_set_ops()?;
+            if !matches!(self.advance(), Token::RParen) {
+                return Err(DbError::QueryParse("expected ')' closing subquery table".into()));
+            }
+            return Ok((TableRef::Subquery(Box::new(sub)), None));
+        }
+        let mut name = self.expect_str_or_ident()?;
+        while matches!(self.peek(), Token::Dot) {
+            self.advance();
+            let part = self.expect_str_or_ident()?;
+            name.push('.');
+            name.push_str(&part);
+        }
+        if let Some((db_pfx, tbl)) = name.rsplit_once('.')
+            && db_pfx.eq_ignore_ascii_case("system")
+        {
+            let sys_tbl = tbl.to_ascii_lowercase();
+            let raw_sys = format!("system.{sys_tbl}");
+            return Ok((TableRef::MaterializedView(raw_sys.clone()), Some(raw_sys)));
+        }
+        let bare_name = name
+            .rsplit_once('.')
+            .map(|(_, tbl)| tbl.to_string())
+            .unwrap_or_else(|| name.clone());
+        let raw_opt = Some(bare_name.clone());
+        let tref = match bare_name.to_ascii_lowercase().as_str() {
+            "spans" | "observations" | "tracer_observation_span" | "tracer_observation_span_v2" => {
+                TableRef::Spans
+            }
+            "traces" | "tracer_trace" => TableRef::Traces,
+            "conversations" | "sessions" | "trace_sessions" => TableRef::Conversations,
+            "users" | "end_users" => TableRef::Users,
+            "scores"
+            | "eval_results"
+            | "annotations"
+            | "tracer_eval_logger"
+            | "tracer_eval_logger_v2"
+            | "model_hub_score" => TableRef::Scores,
+            "datasets" => TableRef::Datasets,
+            "dataset" => {
+                if !matches!(self.peek(), Token::LParen) {
+                    return Ok((TableRef::Datasets, raw_opt));
+                }
+                self.advance();
+                let ds_name = self.expect_str_or_ident()?;
+                let version = if matches!(self.peek(), Token::Comma) {
+                    self.advance();
+                    match self.advance() {
+                        Token::IntLit(v) if v > 0 && v <= u32::MAX as i64 => Some(v as u32),
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                if matches!(self.peek(), Token::RParen) {
+                    self.advance();
+                }
+                return Ok((
+                    TableRef::DatasetNamed {
+                        name: ds_name,
+                        version,
+                    },
+                    None,
+                ));
+            }
+            "experiments" | "dataset_runs" => TableRef::Experiments,
+            "experiment" => {
+                if !matches!(self.peek(), Token::LParen) {
+                    return Ok((TableRef::Experiments, raw_opt));
+                }
+                self.advance();
+                let id = self.expect_str_or_ident()?;
+                if matches!(self.peek(), Token::RParen) {
+                    self.advance();
+                }
+                return Ok((TableRef::ExperimentNamed { id }, None));
+            }
+            "checkpoints" => TableRef::Checkpoints,
+            "prompt_cache_stats" => TableRef::PromptCacheStats,
+            "memories" => TableRef::Memories,
+            "generations" => TableRef::Generations,
+            "rl_signals" => TableRef::RlSignals,
+            "sensor_frames" => TableRef::SensorFrames,
+            "plans" => TableRef::Plans,
+            "media_assets" | "media" => TableRef::MediaAssets,
+            "computer_actions" | "computer_use" => TableRef::ComputerActions,
+            "voice_sessions" | "calls" => TableRef::VoiceSessions,
+            "voice_turns" => TableRef::VoiceTurns,
+            "media_tracks" | "streams" => TableRef::MediaTracks,
+            "storage_tiers" | "tiers" => TableRef::StorageTiers,
+            "query_log" | "system.query_log" => TableRef::QueryLog,
+            "table_stats" | "pg_stats" => TableRef::TableStats,
+            "attribute_catalog" | "observed_attribute_keys" | "property_definition_catalog" => {
+                TableRef::AttributeCatalog
+            }
+            _ => TableRef::MaterializedView(bare_name),
+        };
+        Ok((tref, raw_opt))
+    }
+
+    fn parse_expr(&mut self) -> Result<Expr> {
+        self.enter_depth()?;
+        let r = self.parse_or();
+        self.leave_depth();
+        r
+    }
+
+    fn parse_or(&mut self) -> Result<Expr> {
+        let mut left = self.parse_and()?;
+        while self.eat_kw("OR") {
+            self.bump_expr_node()?;
+            let right = self.parse_and()?;
+            left = Expr::Binary {
+                left: Box::new(left),
+                op: BinOp::Or,
+                right: Box::new(right),
+            };
+        }
+        Ok(left)
+    }
+
+    fn parse_and(&mut self) -> Result<Expr> {
+        let mut left = self.parse_not()?;
+        while self.eat_kw("AND") {
+            self.bump_expr_node()?;
+            let right = self.parse_not()?;
+            left = Expr::Binary {
+                left: Box::new(left),
+                op: BinOp::And,
+                right: Box::new(right),
+            };
+        }
+        Ok(left)
+    }
+
+    fn parse_not(&mut self) -> Result<Expr> {
+        if self.eat_kw("NOT") {
+            self.enter_depth()?;
+            let inner = self.parse_not();
+            self.leave_depth();
+            return Ok(Expr::Not(Box::new(inner?)));
+        }
+        self.parse_comparison()
+    }
+
+    fn parse_comparison(&mut self) -> Result<Expr> {
+        if self.eat_kw("MATCHES") {
+            let q = self.expect_str_or_ident()?;
+            return Ok(Expr::Matches(q));
+        }
+        if self.eat_kw("SIMILAR_TO") {
+            let text = self.expect_str_or_ident()?;
+            let top_k = if self.eat_kw("TOP") {
+                match self.advance() {
+                    Token::IntLit(i) if i > 0 => i.min(10_000) as usize,
+                    _ => 20,
+                }
+            } else {
+                20
+            };
+            return Ok(Expr::SimilarTo { text, top_k });
+        }
+        if self.eat_kw("TRAJECTORY") {
+            let pat = self.expect_str_or_ident()?;
+            return Ok(Expr::Trajectory(pat));
+        }
+
+        if self.eat_kw("EXISTS") {
+            if !matches!(self.advance(), Token::LParen) {
+                return Err(DbError::QueryParse("expected '(' after EXISTS".into()));
+            }
+            let sub = self.parse_select_with_ctes_and_set_ops()?;
+            if !matches!(self.advance(), Token::RParen) {
+                return Err(DbError::QueryParse("expected ')' closing EXISTS".into()));
+            }
+            return Ok(Expr::Exists(Box::new(sub)));
+        }
+        let left = self.parse_additive()?;
+
+        if self.eat_kw("IS") {
+            let negated = self.eat_kw("NOT");
+            self.expect_kw("NULL")?;
+            return Ok(Expr::IsNull {
+                expr: Box::new(left),
+                negated,
+            });
+        }
+        // ClickHouse `GLOBAL [NOT] IN (...)`
+        let has_global = self.eat_kw("GLOBAL");
+        if self.eat_kw("IN") {
+            return self.parse_in_rhs(left, false);
+        }
+        if has_global {
+            if self.eat_kw("NOT") && self.eat_kw("IN") {
+                return self.parse_in_rhs(left, true);
+            }
+            return Err(DbError::QueryParse(
+                "expected IN or NOT IN after GLOBAL".into(),
+            ));
+        }
+        if self.eat_kw("BETWEEN") {
+            let low = self.parse_additive()?;
+            self.expect_kw("AND")?;
+            let high = self.parse_additive()?;
+            return Ok(Expr::Between {
+                expr: Box::new(left),
+                low: Box::new(low),
+                high: Box::new(high),
+                negated: false,
+            });
+        }
+        if self.eat_kw("NOT") {
+            if self.eat_kw("BETWEEN") {
+                let low = self.parse_additive()?;
+                self.expect_kw("AND")?;
+                let high = self.parse_additive()?;
+                return Ok(Expr::Between {
+                    expr: Box::new(left),
+                    low: Box::new(low),
+                    high: Box::new(high),
+                    negated: true,
+                });
+            }
+            let _ = self.eat_kw("GLOBAL");
+            if self.eat_kw("IN") {
+                return self.parse_in_rhs(left, true);
+            }
+            if self.eat_kw("LIKE") {
+                let right = self.parse_additive()?;
+                return Ok(Expr::Binary {
+                    left: Box::new(left),
+                    op: BinOp::NotLike,
+                    right: Box::new(right),
+                });
+            }
+            if self.eat_kw("ILIKE") {
+                let right = self.parse_additive()?;
+                return Ok(Expr::Binary {
+                    left: Box::new(left),
+                    op: BinOp::NotILike,
+                    right: Box::new(right),
+                });
+            }
+            if self.eat_kw("REGEXP") || self.eat_kw("RLIKE") {
+                let right = self.parse_additive()?;
+                return Ok(Expr::Binary {
+                    left: Box::new(left),
+                    op: BinOp::NotRegex,
+                    right: Box::new(right),
+                });
+            }
+            return Err(DbError::QueryParse(
+                "expected BETWEEN, IN, LIKE, ILIKE, or REGEXP after NOT".into(),
+            ));
+        }
+        if self.eat_kw("LIKE") {
+            let right = self.parse_additive()?;
+            return Ok(Expr::Binary {
+                left: Box::new(left),
+                op: BinOp::Like,
+                right: Box::new(right),
+            });
+        }
+        if self.eat_kw("ILIKE") {
+            let right = self.parse_additive()?;
+            return Ok(Expr::Binary {
+                left: Box::new(left),
+                op: BinOp::ILike,
+                right: Box::new(right),
+            });
+        }
+        if self.eat_kw("REGEXP") || self.eat_kw("RLIKE") {
+            let right = self.parse_additive()?;
+            return Ok(Expr::Binary {
+                left: Box::new(left),
+                op: BinOp::Regex,
+                right: Box::new(right),
+            });
+        }
+
+        let op = match self.peek() {
+            Token::Eq => Some(BinOp::Eq),
+            Token::Neq => Some(BinOp::Neq),
+            Token::Lt => Some(BinOp::Lt),
+            Token::Le => Some(BinOp::Le),
+            Token::Gt => Some(BinOp::Gt),
+            Token::Ge => Some(BinOp::Ge),
+            Token::Regex => Some(BinOp::Regex),
+            Token::IRegex => Some(BinOp::IRegex),
+            Token::NotRegex => Some(BinOp::NotRegex),
+            Token::NotIRegex => Some(BinOp::NotIRegex),
+            _ => None,
+        };
+        if let Some(op) = op {
+            self.advance();
+            let right = self.parse_additive()?;
+            return Ok(Expr::Binary {
+                left: Box::new(left),
+                op,
+                right: Box::new(right),
+            });
+        }
+
+        Ok(left)
+    }
+
+    fn parse_in_rhs(&mut self, left: Expr, negated: bool) -> Result<Expr> {
+        // ClickHouse also allows `x IN ['a', 'b']` (array literal) or `x IN col` (rare) alongside `x IN (...)`!
+        if matches!(self.peek(), Token::LBracket) {
+            let arr_expr = self.parse_primary()?;
+            return Ok(if negated {
+                Expr::Not(Box::new(Expr::Function {
+                    name: "HAS".into(),
+                    args: vec![arr_expr, left],
+                }))
+            } else {
+                Expr::Function {
+                    name: "HAS".into(),
+                    args: vec![arr_expr, left],
+                }
+            });
+        }
+        if !matches!(self.advance(), Token::LParen) {
+            return Err(DbError::QueryParse(if negated {
+                "expected '(' after NOT IN".into()
+            } else {
+                "expected '(' after IN".into()
+            }));
+        }
+        if self.peek_kw("SELECT") || self.peek_kw("WITH") {
+            let sub = self.parse_select_with_ctes_and_set_ops()?;
+            if !matches!(self.advance(), Token::RParen) {
+                return Err(DbError::QueryParse(
+                    "expected ')' closing IN subquery".into(),
+                ));
+            }
+            return Ok(if negated {
+                Expr::NotInSubquery {
+                    expr: Box::new(left),
+                    subquery: Box::new(sub),
+                }
+            } else {
+                Expr::InSubquery {
+                    expr: Box::new(left),
+                    subquery: Box::new(sub),
+                }
+            });
+        }
+        if matches!(self.peek(), Token::RParen) {
+            self.advance();
+            return Ok(if negated {
+                Expr::NotInList {
+                    expr: Box::new(left),
+                    list: Vec::new(),
+                }
+            } else {
+                Expr::InList {
+                    expr: Box::new(left),
+                    list: Vec::new(),
+                }
+            });
+        }
+        let mut exprs = Vec::new();
+        loop {
+            exprs.push(self.parse_expr()?);
+            if matches!(self.peek(), Token::Comma) {
+                self.advance();
+            } else {
+                break;
+            }
+        }
+        if !matches!(self.advance(), Token::RParen) {
+            return Err(DbError::QueryParse("expected ')' closing IN list".into()));
+        }
+        if exprs.iter().all(|e| matches!(e, Expr::Literal(_))) {
+            let list = exprs
+                .into_iter()
+                .map(|e| match e {
+                    Expr::Literal(l) => l,
+                    _ => unreachable!(),
+                })
+                .collect();
+            return Ok(if negated {
+                Expr::NotInList {
+                    expr: Box::new(left),
+                    list,
+                }
+            } else {
+                Expr::InList {
+                    expr: Box::new(left),
+                    list,
+                }
+            });
+        }
+        let mut args = Vec::with_capacity(1 + exprs.len());
+        args.push(left);
+        args.extend(exprs);
+        Ok(Expr::Function {
+            name: if negated {
+                "__NOT_IN_EXPR_LIST__".into()
+            } else {
+                "__IN_EXPR_LIST__".into()
+            },
+            args,
+        })
+    }
+
+    fn parse_additive(&mut self) -> Result<Expr> {
+        let mut left = self.parse_multiplicative()?;
+        loop {
+            let op = match self.peek() {
+                Token::Plus => Some(BinOp::Add),
+                Token::Minus => Some(BinOp::Sub),
+                Token::Concat => Some(BinOp::Concat),
+                _ => None,
+            };
+            let Some(op) = op else { break };
+            self.bump_expr_node()?;
+            self.advance();
+            let right = self.parse_multiplicative()?;
+            left = Expr::Binary {
+                left: Box::new(left),
+                op,
+                right: Box::new(right),
+            };
+        }
+        Ok(left)
+    }
+
+    fn parse_multiplicative(&mut self) -> Result<Expr> {
+        let mut left = self.parse_unary()?;
+        loop {
+            let op = match self.peek() {
+                Token::Star => Some(BinOp::Mul),
+                Token::Slash => Some(BinOp::Div),
+                Token::Percent => Some(BinOp::Mod),
+                _ => None,
+            };
+            let Some(op) = op else { break };
+            self.bump_expr_node()?;
+            self.advance();
+            let right = self.parse_unary()?;
+            left = Expr::Binary {
+                left: Box::new(left),
+                op,
+                right: Box::new(right),
+            };
+        }
+        Ok(left)
+    }
+
+    fn parse_unary(&mut self) -> Result<Expr> {
+        if matches!(self.peek(), Token::Minus) {
+            self.advance();
+            self.enter_depth()?;
+            let inner = self.parse_unary();
+            self.leave_depth();
+            return Ok(Expr::UnaryNeg(Box::new(inner?)));
+        }
+        self.parse_postfix()
+    }
+
+    fn parse_postfix(&mut self) -> Result<Expr> {
+        let mut expr = self.parse_primary()?;
+        loop {
+            // Tuple 1-based positional access: `expr.1`, `argMax(tuple(x), _version).1`, `s.9.1`
+            if matches!(self.peek(), Token::Dot) && matches!(self.peek_at(1), Token::IntLit(_)) {
+                self.advance(); // .
+                let idx = match self.advance() {
+                    Token::IntLit(i) if i >= 1 => i,
+                    other => {
+                        return Err(DbError::QueryParse(format!(
+                            "tuple element index must be a positive integer >= 1, got {other:?}"
+                        )));
+                    }
+                };
+                self.bump_expr_node()?;
+                expr = Expr::Function {
+                    name: "TUPLEELEMENT".into(),
+                    args: vec![expr, Expr::Literal(Literal::Int(idx))],
+                };
+            } else if matches!(self.peek(), Token::LBracket) {
+                self.advance(); // [
+                let idx_expr = self.parse_expr()?;
+                if !matches!(self.advance(), Token::RBracket) {
+                    return Err(DbError::QueryParse(
+                        "expected ']' closing subscript".into(),
+                    ));
+                }
+                self.bump_expr_node()?;
+                if let (Expr::Column(col), Expr::Literal(Literal::Str(key))) = (&expr, &idx_expr)
+                    && is_attr_map_column(col)
+                {
+                    expr = Expr::JsonExtract {
+                        column: normalize_map_column(col),
+                        path: key.clone(),
+                    };
+                } else {
+                    expr = Expr::Function {
+                        name: "ARRAYELEMENT".into(),
+                        args: vec![expr, idx_expr],
+                    };
+                }
+            } else if matches!(self.peek(), Token::DoubleColon) {
+                self.advance(); // ::
+                let target_type = self.parse_clickhouse_type()?.to_ascii_uppercase();
+                self.bump_expr_node()?;
+                expr = Expr::Cast {
+                    expr: Box::new(expr),
+                    target_type,
+                };
+            } else {
+                break;
+            }
+        }
+        Ok(expr)
+    }
+
+    fn parse_primary(&mut self) -> Result<Expr> {
+        match self.peek().clone() {
+            Token::LParen => {
+                self.advance();
+                let first = self.parse_expr()?;
+                if matches!(self.peek(), Token::Comma) {
+                    let mut items = vec![first];
+                    while matches!(self.peek(), Token::Comma) {
+                        self.advance();
+                        items.push(self.parse_expr()?);
+                    }
+                    if !matches!(self.advance(), Token::RParen) {
+                        return Err(DbError::QueryParse("expected ')' closing tuple".into()));
+                    }
+                    return Ok(Expr::Function {
+                        name: "TUPLE".into(),
+                        args: items,
+                    });
+                }
+                if !matches!(self.advance(), Token::RParen) {
+                    return Err(DbError::QueryParse("expected ')'".into()));
+                }
+                Ok(first)
+            }
+            Token::LBracket => {
+                self.advance();
+                let mut items = Vec::new();
+                if !matches!(self.peek(), Token::RBracket) {
+                    loop {
+                        items.push(self.parse_expr()?);
+                        if matches!(self.peek(), Token::Comma) {
+                            self.advance();
+                        } else {
+                            break;
+                        }
+                    }
+                }
+                if !matches!(self.advance(), Token::RBracket) {
+                    return Err(DbError::QueryParse("expected ']' closing array literal".into()));
+                }
+                Ok(Expr::Function {
+                    name: "ARRAY".into(),
+                    args: items,
+                })
+            }
+            Token::IntLit(i) => {
+                self.advance();
+                Ok(Expr::Literal(Literal::Int(i)))
+            }
+            Token::FloatLit(f) => {
+                self.advance();
+                Ok(Expr::Literal(Literal::Float(f)))
+            }
+            Token::StringLit(s) => {
+                self.advance();
+                Ok(Expr::Literal(Literal::Str(s)))
+            }
+            Token::Ident(name) => {
+                self.advance();
+                if name.eq_ignore_ascii_case("TRUE") {
+                    return Ok(Expr::Literal(Literal::Bool(true)));
+                }
+                if name.eq_ignore_ascii_case("FALSE") {
+                    return Ok(Expr::Literal(Literal::Bool(false)));
+                }
+                if name.eq_ignore_ascii_case("NULL") {
+                    return Ok(Expr::Literal(Literal::Null));
+                }
+                if name.eq_ignore_ascii_case("CASE") {
+                    let mut branches = Vec::new();
+                    while self.eat_kw("WHEN") {
+                        let cond = self.parse_expr()?;
+                        self.expect_kw("THEN")?;
+                        let val = self.parse_expr()?;
+                        branches.push((cond, val));
+                    }
+                    let else_expr = if self.eat_kw("ELSE") {
+                        Some(Box::new(self.parse_expr()?))
+                    } else {
+                        None
+                    };
+                    self.expect_kw("END")?;
+                    return Ok(Expr::Case {
+                        branches,
+                        else_expr,
+                    });
+                }
+                if name.eq_ignore_ascii_case("CAST") && matches!(self.peek(), Token::LParen) {
+                    self.advance();
+                    let inner = self.parse_expr()?;
+                    let target_type = if self.eat_kw("AS") {
+                        self.parse_clickhouse_type()?.to_ascii_uppercase()
+                    } else if matches!(self.peek(), Token::Comma) {
+                        self.advance();
+                        match self.peek().clone() {
+                            Token::StringLit(s) => {
+                                self.advance();
+                                s.trim().to_ascii_uppercase()
+                            }
+                            _ => self.parse_clickhouse_type()?.to_ascii_uppercase(),
+                        }
+                    } else {
+                        return Err(DbError::QueryParse(
+                            "expected AS or ',' in CAST(...)".into(),
+                        ));
+                    };
+                    if !matches!(self.advance(), Token::RParen) {
+                        return Err(DbError::QueryParse("expected ')' in CAST".into()));
+                    }
+                    return Ok(Expr::Cast {
+                        expr: Box::new(inner),
+                        target_type,
+                    });
+                }
+                if name.eq_ignore_ascii_case("INTERVAL")
+                    && matches!(
+                        self.peek(),
+                        Token::IntLit(_) | Token::FloatLit(_) | Token::StringLit(_)
+                    )
+                {
+                    let n_expr = match self.advance() {
+                        Token::IntLit(i) => Expr::Literal(Literal::Int(i)),
+                        Token::FloatLit(f) => Expr::Literal(Literal::Float(f)),
+                        Token::StringLit(s) => {
+                            if let Ok(i) = s.trim().parse::<i64>() {
+                                Expr::Literal(Literal::Int(i))
+                            } else if let Ok(f) = s.trim().parse::<f64>() {
+                                Expr::Literal(Literal::Float(f))
+                            } else {
+                                Expr::Literal(Literal::Str(s))
+                            }
+                        }
+                        _ => unreachable!(),
+                    };
+                    let unit = self.expect_str_or_ident()?.to_ascii_uppercase();
+                    return Ok(Expr::Function {
+                        name: "INTERVAL".into(),
+                        args: vec![n_expr, Expr::Literal(Literal::Str(unit))],
+                    });
+                }
+                if matches!(self.peek(), Token::LParen) {
+                    self.advance();
+                    if name.eq_ignore_ascii_case("COUNT") && self.eat_kw("DISTINCT") {
+                        let inner = self.parse_expr()?;
+                        if !matches!(self.advance(), Token::RParen) {
+                            return Err(DbError::QueryParse(
+                                "expected ')' in COUNT(DISTINCT ...)".into(),
+                            ));
+                        }
+                        return Ok(Expr::CountDistinct(Box::new(inner)));
+                    }
+                    let is_higher_order = matches!(
+                        name.to_ascii_uppercase().as_str(),
+                        "ARRAYMAP"
+                            | "ARRAYEXISTS"
+                            | "ARRAYALL"
+                            | "ARRAYFILTER"
+                            | "ARRAYFIRST"
+                            | "ARRAYFIRSTINDEX"
+                            | "ARRAYLAST"
+                            | "ARRAYLASTINDEX"
+                            | "ARRAYCOUNT"
+                            | "ARRAYSUM"
+                            | "ARRAYMIN"
+                            | "ARRAYMAX"
+                            | "ARRAYAVG"
+                            | "ARRAYSORT"
+                            | "ARRAYREVERSESORT"
+                            | "ARRAYSPLIT"
+                            | "ARRAYFOLD"
+                            | "MAPFILTER"
+                    );
+                    let mut args = Vec::new();
+                    if !matches!(self.peek(), Token::RParen) {
+                        loop {
+                            if matches!(self.peek(), Token::Star) {
+                                self.advance();
+                                args.push(Expr::Column("*".into()));
+                            } else if is_higher_order
+                                && let Some(lam) = self.try_parse_lambda()?
+                            {
+                                args.push(lam);
+                            } else {
+                                args.push(self.parse_expr()?);
+                            }
+                            if matches!(self.peek(), Token::Comma) {
+                                self.advance();
+                            } else {
+                                break;
+                            }
+                        }
+                    }
+                    if !matches!(self.advance(), Token::RParen) {
+                        return Err(DbError::QueryParse("expected ')' in function call".into()));
+                    }
+                    let func_upper = name.to_ascii_uppercase();
+                    // ClickHouse parametric aggregate syntax:
+                    // `quantile(0.95)(duration_ms)`, `quantileState(0.95)(duration_ms)`,
+                    // `quantilesTDigestState(0.5, 0.95, 0.99)(duration_ms)`,
+                    // `quantileMerge(0.95)(col)`, `quantilesTDigestMerge(0.5, 0.95, 0.99)(col)`,
+                    // `quantileIfState(0.95)(duration_ms, cond)`
+                    if is_parametric_quantile_func(&func_upper)
+                        && !args.is_empty()
+                        && matches!(self.peek(), Token::LParen)
+                    {
+                        self.advance();
+                        let mut val_args = Vec::new();
+                        if !matches!(self.peek(), Token::RParen) {
+                            loop {
+                                val_args.push(self.parse_expr()?);
+                                if matches!(self.peek(), Token::Comma) {
+                                    self.advance();
+                                } else {
+                                    break;
+                                }
+                            }
+                        }
+                        if !matches!(self.advance(), Token::RParen) {
+                            return Err(DbError::QueryParse(
+                                "expected ')' in parametric quantile(...)(...)".into(),
+                            ));
+                        }
+                        let is_plain_single = matches!(
+                            func_upper.as_str(),
+                            "QUANTILE" | "QUANTILEEXACT" | "QUANTILESTDIGEST" | "QUANTILETDIGEST"
+                        ) && args.len() == 1
+                            && val_args.len() == 1;
+                        let mut combined = args;
+                        combined.extend(val_args);
+                        return Ok(Expr::Function {
+                            name: if is_plain_single {
+                                "QUANTILE".into()
+                            } else {
+                                func_upper
+                            },
+                            args: combined,
+                        });
+                    }
+                    // PostgreSQL ordered-set aggregate syntax: `PERCENTILE_CONT(0.95) WITHIN GROUP (ORDER BY col [ASC|DESC])`
+                    if matches!(func_upper.as_str(), "PERCENTILE_CONT" | "PERCENTILE_DISC")
+                        && args.len() == 1
+                        && self.eat_kw("WITHIN")
+                    {
+                        self.expect_kw("GROUP")?;
+                        if !matches!(self.advance(), Token::LParen) {
+                            return Err(DbError::QueryParse(
+                                "expected '(' after WITHIN GROUP".into(),
+                            ));
+                        }
+                        self.expect_kw("ORDER")?;
+                        self.expect_kw("BY")?;
+                        let val_expr = self.parse_expr()?;
+                        let is_desc = if self.eat_kw("DESC") {
+                            true
+                        } else {
+                            let _ = self.eat_kw("ASC");
+                            false
+                        };
+                        if !matches!(self.advance(), Token::RParen) {
+                            return Err(DbError::QueryParse(
+                                "expected ')' closing WITHIN GROUP".into(),
+                            ));
+                        }
+                        let mut q_expr = args.pop().unwrap();
+                        if is_desc {
+                            q_expr = match q_expr {
+                                Expr::Literal(Literal::Float(q)) => {
+                                    Expr::Literal(Literal::Float((1.0 - q).clamp(0.0, 1.0)))
+                                }
+                                Expr::Literal(Literal::Int(q)) => {
+                                    Expr::Literal(Literal::Float((1.0 - q as f64).clamp(0.0, 1.0)))
+                                }
+                                other => Expr::Binary {
+                                    left: Box::new(Expr::Literal(Literal::Float(1.0))),
+                                    op: BinOp::Sub,
+                                    right: Box::new(other),
+                                },
+                            };
+                        }
+                        return Ok(Expr::Function {
+                            name: "QUANTILE".into(),
+                            args: vec![q_expr, val_expr],
+                        });
+                    }
+                    // SQL-standard `COUNT(*|col) FILTER (WHERE cond)` / `SUM(x) FILTER (WHERE cond)` / `AVG(x) FILTER (WHERE cond)`
+                    if self.eat_kw("FILTER") {
+                        if !matches!(self.advance(), Token::LParen) {
+                            return Err(DbError::QueryParse("expected '(' after FILTER".into()));
+                        }
+                        self.expect_kw("WHERE")?;
+                        let cond = self.parse_expr()?;
+                        if !matches!(self.advance(), Token::RParen) {
+                            return Err(DbError::QueryParse("expected ')' closing FILTER".into()));
+                        }
+                        match func_upper.as_str() {
+                            "COUNT" => {
+                                let is_star = args.is_empty()
+                                    || matches!(args.first(), Some(Expr::Column(c)) if c == "*");
+                                let effective_cond = if is_star {
+                                    cond
+                                } else if args.len() == 1 {
+                                    let col_expr = args.pop().unwrap();
+                                    Expr::Binary {
+                                        left: Box::new(cond),
+                                        op: BinOp::And,
+                                        right: Box::new(Expr::IsNull {
+                                            expr: Box::new(col_expr),
+                                            negated: true,
+                                        }),
+                                    }
+                                } else {
+                                    return Err(DbError::QueryParse(
+                                        "COUNT(...) FILTER (WHERE ...) expects at most 1 argument"
+                                            .into(),
+                                    ));
+                                };
+                                return Ok(Expr::Function {
+                                    name: "COUNT_IF".into(),
+                                    args: vec![effective_cond],
+                                });
+                            }
+                            "SUM" if args.len() == 1 => {
+                                return Ok(Expr::Function {
+                                    name: "SUM_IF".into(),
+                                    args: vec![args.pop().unwrap(), cond],
+                                });
+                            }
+                            "AVG" if args.len() == 1 => {
+                                return Ok(Expr::Function {
+                                    name: "AVG_IF".into(),
+                                    args: vec![args.pop().unwrap(), cond],
+                                });
+                            }
+                            _ => {
+                                return Err(DbError::QueryParse(format!(
+                                    "FILTER (WHERE ...) is only supported for COUNT, SUM, and AVG (got {func_upper})"
+                                )));
+                            }
+                        }
+                    }
+                    // Check for Postgres/ClickHouse Window Function `OVER ([PARTITION BY ...] [ORDER BY ...])`!
+                    if self.eat_kw("OVER") {
+                        if !matches!(self.advance(), Token::LParen) {
+                            return Err(DbError::QueryParse("expected '(' after OVER".into()));
+                        }
+                        let mut partition_by = Vec::new();
+                        if self.eat_kw("PARTITION") {
+                            self.expect_kw("BY")?;
+                            loop {
+                                partition_by.push(self.parse_group_or_order_col()?);
+                                if matches!(self.peek(), Token::Comma) {
+                                    self.advance();
+                                } else {
+                                    break;
+                                }
+                            }
+                        }
+                        let mut order_by = Vec::new();
+                        if self.eat_kw("ORDER") {
+                            self.expect_kw("BY")?;
+                            loop {
+                                let column = self.parse_group_or_order_col()?;
+                                let desc = if self.eat_kw("DESC") {
+                                    true
+                                } else {
+                                    let _ = self.eat_kw("ASC");
+                                    false
+                                };
+                                order_by.push(OrderByItem {
+                                    column,
+                                    desc,
+                                    expr: None,
+                                });
+                                if matches!(self.peek(), Token::Comma) {
+                                    self.advance();
+                                } else {
+                                    break;
+                                }
+                            }
+                        }
+                        if !matches!(self.advance(), Token::RParen) {
+                            return Err(DbError::QueryParse("expected ')' closing OVER(...)".into()));
+                        }
+                        return Ok(Expr::Window {
+                            func: func_upper,
+                            args,
+                            partition_by,
+                            order_by,
+                        });
+                    }
+                    // ClickHouse `multiIf(c1, v1, c2, v2, ..., else_v)` -> SQL `CASE WHEN ... ELSE ... END`
+                    if func_upper == "MULTIIF" {
+                        if args.len() < 3 || args.len() % 2 == 0 {
+                            return Err(DbError::QueryParse(
+                                "multiIf expects an odd number of arguments >= 3 (cond1, val1, ..., else_val)"
+                                    .into(),
+                            ));
+                        }
+                        let else_expr = Some(Box::new(args.pop().unwrap()));
+                        let mut branches = Vec::with_capacity(args.len() / 2);
+                        let mut iter = args.into_iter();
+                        while let (Some(cond), Some(val)) = (iter.next(), iter.next()) {
+                            branches.push((cond, val));
+                        }
+                        return Ok(Expr::Case {
+                            branches,
+                            else_expr,
+                        });
+                    }
+                    // ClickHouse `mapContains(attrs_string|attrs_number|attrs_bool|attributes, 'key')` -> `attributes->'key' IS NOT NULL`
+                    if func_upper == "MAPCONTAINS"
+                        && args.len() == 2
+                        && let (Expr::Column(col), Expr::Literal(Literal::Str(key))) =
+                            (&args[0], &args[1])
+                        && is_attr_map_column(col)
+                    {
+                        return Ok(Expr::IsNull {
+                            expr: Box::new(Expr::JsonExtract {
+                                column: normalize_map_column(col),
+                                path: key.clone(),
+                            }),
+                            negated: true,
+                        });
+                    }
+                    return Ok(Expr::Function {
+                        name: func_upper,
+                        args,
+                    });
+                }
+                let mut full_name = name;
+                while matches!(self.peek(), Token::Dot) {
+                    // Tuple positional access `ident.1`, `ident.2` (1-based, not inside a dotted JSON path
+                    // like `payload.items.0.name`) is handled in `parse_postfix`.
+                    if let Token::IntLit(i) = self.peek_at(1)
+                        && *i >= 1
+                        && !full_name.contains('.')
+                        && !(matches!(self.peek_at(2), Token::Dot)
+                            && matches!(self.peek_at(3), Token::Ident(_)))
+                    {
+                        break;
+                    }
+                    // ClickHouse 25.x typed JSON path access: `col.path.sub.:Type`
+                    if matches!(self.peek_at(1), Token::Colon) {
+                        self.advance(); // .
+                        self.advance(); // :
+                        let target_type = self.parse_clickhouse_type()?.to_ascii_uppercase();
+                        let parts: Vec<&str> = full_name.split('.').collect();
+                        let (col_name, json_path) = if parts.len() >= 3
+                            && !is_json_container_col(parts[0])
+                            && is_json_container_col(parts[1])
+                        {
+                            (
+                                format!("{}.{}", parts[0], parts[1]),
+                                parts[2..].join("."),
+                            )
+                        } else if parts.len() >= 2 {
+                            (parts[0].to_string(), parts[1..].join("."))
+                        } else {
+                            return Ok(Expr::Cast {
+                                expr: Box::new(Expr::Column(full_name)),
+                                target_type,
+                            });
+                        };
+                        let col_resolved = if col_name
+                            .rsplit('.')
+                            .next()
+                            .unwrap_or(&col_name)
+                            .eq_ignore_ascii_case("attributes_extra")
+                        {
+                            col_name
+                        } else {
+                            normalize_map_column(&col_name)
+                        };
+                        let extracted = Expr::JsonExtract {
+                            column: col_resolved,
+                            path: json_path,
+                        };
+                        return Ok(Expr::Cast {
+                            expr: Box::new(extracted),
+                            target_type,
+                        });
+                    }
+                    self.advance();
+                    let next = match self.peek() {
+                        Token::IntLit(i) => {
+                            let s = i.to_string();
+                            self.advance();
+                            s
+                        }
+                        _ => self.expect_str_or_ident()?,
+                    };
+                    full_name.push('.');
+                    full_name.push_str(&next);
+                }
+                if matches!(self.peek(), Token::Arrow) {
+                    self.advance();
+                    let mut path = self.expect_str_or_ident()?;
+                    while matches!(self.peek(), Token::Arrow) {
+                        self.advance();
+                        let seg = match self.peek() {
+                            Token::IntLit(i) => {
+                                let s = i.to_string();
+                                self.advance();
+                                s
+                            }
+                            _ => self.expect_str_or_ident()?,
+                        };
+                        path.push('.');
+                        path.push_str(&seg);
+                    }
+                    return Ok(Expr::JsonExtract {
+                        column: normalize_map_column(&full_name),
+                        path,
+                    });
+                }
+                Ok(Expr::Column(full_name))
+            }
+            other => Err(DbError::QueryParse(format!(
+                "unexpected token in expression: {other:?}"
+            ))),
+        }
+    }
+
+    fn try_parse_lambda(&mut self) -> Result<Option<Expr>> {
+        // Single-parameter lambda: `x -> expr`
+        if let Token::Ident(param) = self.peek().clone()
+            && matches!(self.peek_at(1), Token::Arrow)
+        {
+            self.advance(); // param
+            self.advance(); // ->
+            let body = self.parse_expr()?;
+            return Ok(Some(Expr::Lambda {
+                params: vec![param],
+                body: Box::new(body),
+            }));
+        }
+        // Multi-parameter lambda: `(x, y) -> expr`
+        if matches!(self.peek(), Token::LParen) {
+            let saved = self.pos;
+            self.advance(); // (
+            let mut params = Vec::new();
+            let mut ok = true;
+            if !matches!(self.peek(), Token::RParen) {
+                loop {
+                    if let Token::Ident(p) = self.peek().clone() {
+                        self.advance();
+                        params.push(p);
+                    } else {
+                        ok = false;
+                        break;
+                    }
+                    if matches!(self.peek(), Token::Comma) {
+                        self.advance();
+                    } else {
+                        break;
+                    }
+                }
+            }
+            if ok && matches!(self.peek(), Token::RParen) && matches!(self.peek_at(1), Token::Arrow) {
+                self.advance(); // )
+                self.advance(); // ->
+                let body = self.parse_expr()?;
+                return Ok(Some(Expr::Lambda {
+                    params,
+                    body: Box::new(body),
+                }));
+            }
+            self.pos = saved;
+        }
+        Ok(None)
+    }
+}
+
+fn is_clause_keyword(s: &str) -> bool {
+    matches!(
+        s.to_ascii_uppercase().as_str(),
+        "FROM"
+            | "FINAL"
+            | "PREWHERE"
+            | "WHERE"
+            | "GROUP"
+            | "HAVING"
+            | "ORDER"
+            | "LIMIT"
+            | "OFFSET"
+            | "SETTINGS"
+            | "BY"
+            | "AND"
+            | "OR"
+            | "WHEN"
+            | "THEN"
+            | "ELSE"
+            | "END"
+            | "JOIN"
+            | "INNER"
+            | "LEFT"
+            | "RIGHT"
+            | "FULL"
+            | "CROSS"
+            | "OUTER"
+            | "ON"
+            | "UNION"
+            | "INTERSECT"
+            | "EXCEPT"
+            | "SAMPLE"
+            | "WITH"
+            | "SET"
+            | "INTO"
+            | "VALUES"
+            | "OVER"
+    )
+}
+
+fn is_json_container_col(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "attributes_extra" | "resource_attrs" | "metadata" | "attributes" | "span_attributes_raw"
+    )
+}
+
+fn is_attr_map_column(full_name: &str) -> bool {
+    let base = full_name.rsplit('.').next().unwrap_or(full_name);
+    matches!(
+        base.to_ascii_lowercase().as_str(),
+        "attrs_string" | "attrs_number" | "attrs_bool" | "attributes" | "attributes_extra"
+    )
+}
+
+fn normalize_map_column(full_name: &str) -> String {
+    if let Some((prefix, col)) = full_name.rsplit_once('.') {
+        if is_attr_map_column(col) {
+            return format!("{prefix}.attributes");
+        }
+    } else if is_attr_map_column(full_name) {
+        return "attributes".to_string();
+    }
+    full_name.to_string()
+}
+
+fn expr_to_group_label(expr: &Expr) -> String {
+    match expr {
+        Expr::Column(c) => c.clone(),
+        Expr::JsonExtract { column, path } => format!("{column}->{path}"),
+        Expr::Literal(Literal::Int(i)) => i.to_string(),
+        Expr::Literal(Literal::Str(s)) => s.clone(),
+        Expr::Function { name, args } => {
+            let rendered: Vec<String> = args.iter().map(expr_to_group_label).collect();
+            format!("{}({})", name.to_ascii_lowercase(), rendered.join(", "))
+        }
+        Expr::CountDistinct(inner) => format!("count_distinct({})", expr_to_group_label(inner)),
+        other => format!("{other:?}"),
+    }
+}
+
+fn tokens_to_sql_fragment(tokens: &[Token]) -> String {
+    let mut out = String::new();
+    let mut prev: Option<&Token> = None;
+    for tok in tokens {
+        let needs_space = !matches!(
+            (prev, tok),
+            (None, _)
+                | (_, Token::Comma | Token::RParen | Token::RBracket | Token::Dot | Token::Semicolon)
+                | (Some(Token::LParen | Token::LBracket | Token::Dot), _)
+                | (Some(Token::Ident(_)), Token::LParen | Token::LBracket)
+        );
+        if needs_space {
+            out.push(' ');
+        }
+        match tok {
+            Token::Ident(s) => out.push_str(s),
+            Token::StringLit(s) => {
+                out.push('\'');
+                out.push_str(&s.replace('\'', "''"));
+                out.push('\'');
+            }
+            Token::IntLit(i) => out.push_str(&i.to_string()),
+            Token::FloatLit(f) => out.push_str(&f.to_string()),
+            Token::Comma => out.push(','),
+            Token::Dot => out.push('.'),
+            Token::Star => out.push('*'),
+            Token::Plus => out.push('+'),
+            Token::Minus => out.push('-'),
+            Token::Slash => out.push('/'),
+            Token::Percent => out.push('%'),
+            Token::Concat => out.push_str("||"),
+            Token::LParen => out.push('('),
+            Token::RParen => out.push(')'),
+            Token::LBracket => out.push('['),
+            Token::RBracket => out.push(']'),
+            Token::Eq => out.push('='),
+            Token::Neq => out.push_str("!="),
+            Token::Lt => out.push('<'),
+            Token::Le => out.push_str("<="),
+            Token::Gt => out.push('>'),
+            Token::Ge => out.push_str(">="),
+            Token::Regex => out.push('~'),
+            Token::IRegex => out.push_str("~*"),
+            Token::NotRegex => out.push_str("!~"),
+            Token::NotIRegex => out.push_str("!~*"),
+            Token::Arrow => out.push_str("->"),
+            Token::Colon => out.push(':'),
+            Token::DoubleColon => out.push_str("::"),
+            Token::Semicolon => out.push(';'),
+            Token::Eof => {}
+        }
+        prev = Some(tok);
+    }
+    out
+}
+
+fn is_clickhouse_specific_type(raw_type: &str) -> bool {
+    let low = raw_type.trim().to_ascii_lowercase();
+    low.starts_with("nullable(")
+        || low.starts_with("lowcardinality(")
+        || low.starts_with("aggregatefunction(")
+        || low.starts_with("simpleaggregatefunction(")
+        || low.starts_with("datetime64")
+        || low.starts_with("datetime")
+        || low.starts_with("map(")
+        || low.starts_with("array(")
+        || low.starts_with("tuple(")
+        || low.starts_with("vector(")
+        || low.starts_with("fixedstring(")
+        || low.starts_with("enum")
+        || low.starts_with("decimal")
+        || low.starts_with("json(")
+        || low.starts_with("object(")
+        || low.starts_with("dynamic(")
+        || low.starts_with("variant(")
+        || matches!(
+            low.as_str(),
+            "string"
+                | "uuid"
+                | "date"
+                | "date32"
+                | "ipv4"
+                | "ipv6"
+                | "json"
+                | "jsonb"
+                | "dynamic"
+                | "int8"
+                | "int16"
+                | "int32"
+                | "int64"
+                | "int128"
+                | "uint8"
+                | "uint16"
+                | "uint32"
+                | "uint64"
+                | "uint128"
+                | "float32"
+                | "float64"
+        )
+}
+
+fn is_parametric_quantile_func(func_upper: &str) -> bool {
+    matches!(
+        func_upper,
+        "QUANTILE"
+            | "QUANTILES"
+            | "QUANTILEEXACT"
+            | "QUANTILESEXACT"
+            | "QUANTILESTDIGEST"
+            | "QUANTILETDIGEST"
+            | "QUANTILEIF"
+            | "QUANTILESIF"
+            | "QUANTILEEXACTIF"
+            | "QUANTILESEXACTIF"
+            | "QUANTILETDIGESTIF"
+            | "QUANTILESTDIGESTIF"
+            | "QUANTILESTATE"
+            | "QUANTILESSTATE"
+            | "QUANTILEEXACTSTATE"
+            | "QUANTILESEXACTSTATE"
+            | "QUANTILETDIGESTSTATE"
+            | "QUANTILESTDIGESTSTATE"
+            | "QUANTILEIFSTATE"
+            | "QUANTILESTATEIF"
+            | "QUANTILESSTATEIF"
+            | "QUANTILEEXACTSTATEIF"
+            | "QUANTILETDIGESTIFSTATE"
+            | "QUANTILETDIGESTSTATEIF"
+            | "QUANTILESTDIGESTIFSTATE"
+            | "QUANTILESTDIGESTSTATEIF"
+            | "QUANTILEMERGE"
+            | "QUANTILESMERGE"
+            | "QUANTILEEXACTMERGE"
+            | "QUANTILESEXACTMERGE"
+            | "QUANTILETDIGESTMERGE"
+            | "QUANTILESTDIGESTMERGE"
+            | "QUANTILEMERGEIF"
+            | "QUANTILEIFMERGE"
+            | "QUANTILEEXACTIFMERGE"
+            | "QUANTILESTDIGESTMERGEIF"
+    )
+}
+
+fn expr_uses_mv_state_combinator(expr: &Expr) -> bool {
+    match expr {
+        Expr::Function { name, args } => {
+            let up = name.to_ascii_uppercase();
+            let is_state = matches!(
+                up.as_str(),
+                "COUNTSTATE"
+                    | "COUNTIFSTATE"
+                    | "COUNTSTATEIF"
+                    | "SUMSTATE"
+                    | "SUMIFSTATE"
+                    | "SUMSTATEIF"
+                    | "AVGSTATE"
+                    | "AVGIFSTATE"
+                    | "AVGSTATEIF"
+                    | "MINSTATE"
+                    | "MINIFSTATE"
+                    | "MINSTATEIF"
+                    | "MAXSTATE"
+                    | "MAXIFSTATE"
+                    | "MAXSTATEIF"
+                    | "UNIQSTATE"
+                    | "UNIQEXACTSTATE"
+                    | "UNIQIFSTATE"
+                    | "UNIQSTATEIF"
+                    | "UNIQEXACTIFSTATE"
+                    | "UNIQEXACTSTATEIF"
+                    | "QUANTILESTATE"
+                    | "QUANTILESSTATE"
+                    | "QUANTILEEXACTSTATE"
+                    | "QUANTILETDIGESTSTATE"
+                    | "QUANTILESTDIGESTSTATE"
+                    | "QUANTILEIFSTATE"
+                    | "QUANTILESTATEIF"
+                    | "QUANTILESSTATEIF"
+                    | "QUANTILEEXACTSTATEIF"
+                    | "QUANTILETDIGESTIFSTATE"
+                    | "QUANTILETDIGESTSTATEIF"
+                    | "QUANTILESTDIGESTIFSTATE"
+                    | "QUANTILESTDIGESTSTATEIF"
+                    | "ARGMAXSTATE"
+                    | "ARGMAXIFSTATE"
+                    | "ARGMAXSTATEIF"
+                    | "ARGMINSTATE"
+                    | "ARGMINIFSTATE"
+                    | "ARGMINSTATEIF"
+            );
+            is_state || args.iter().any(expr_uses_mv_state_combinator)
+        }
+        Expr::Binary { left, right, .. } => {
+            expr_uses_mv_state_combinator(left) || expr_uses_mv_state_combinator(right)
+        }
+        Expr::Not(e)
+        | Expr::UnaryNeg(e)
+        | Expr::Cast { expr: e, .. }
+        | Expr::IsNull { expr: e, .. }
+        | Expr::CountDistinct(e) => expr_uses_mv_state_combinator(e),
+        Expr::Case {
+            branches,
+            else_expr,
+        } => {
+            branches
+                .iter()
+                .any(|(c, v)| expr_uses_mv_state_combinator(c) || expr_uses_mv_state_combinator(v))
+                || else_expr
+                    .as_deref()
+                    .is_some_and(expr_uses_mv_state_combinator)
+        }
+        _ => false,
+    }
+}
+
+fn select_uses_mv_state_combinators(stmt: &SelectStmt) -> bool {
+    stmt.projections.iter().any(|p| match p {
+        SelectItem::Expr { expr, .. } => expr_uses_mv_state_combinator(expr),
+        _ => false,
+    })
+}

@@ -1,0 +1,35 @@
+[package]
+name = "trajectdb-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+
+[dependencies.trajectdb]
+path = ".."
+
+[[bin]]
+name = "fuzz_sql_parser"
+path = "fuzz_targets/fuzz_sql_parser.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_otlp_ingest"
+path = "fuzz_targets/fuzz_otlp_ingest.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_json_and_proto"
+path = "fuzz_targets/fuzz_json_and_proto.rs"
+test = false
+doc = false
+bench = false

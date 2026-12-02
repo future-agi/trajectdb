@@ -1,0 +1,198 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: trajectdb-shards
+  namespace: trajectdb
+  labels:
+    app: trajectdb-shard
+spec:
+  clusterIP: None
+  # Never expose unready shard pods to client/coordinator discovery
+  publishNotReadyAddresses: false
+  selector:
+    app: trajectdb-shard
+  ports:
+    - name: https
+      port: 4318
+      targetPort: 4318
+    - name: pgwire
+      port: 5432
+      targetPort: 5432
+    - name: health
+      port: 8081
+      targetPort: 8081
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: trajectdb-shard
+  namespace: trajectdb
+spec:
+  serviceName: trajectdb-shards
+  replicas: 3
+  podManagementPolicy: Parallel
+  selector:
+    matchLabels:
+      app: trajectdb-shard
+  template:
+    metadata:
+      labels:
+        app: trajectdb-shard
+    spec:
+      serviceAccountName: trajectdb-sa
+      terminationGracePeriodSeconds: 120
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      affinity:
+        podAntiAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - labelSelector:
+                matchLabels:
+                  app: trajectdb-shard
+              topologyKey: kubernetes.io/hostname
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: topology.kubernetes.io/zone
+          whenUnsatisfiable: DoNotSchedule
+          labelSelector:
+            matchLabels:
+              app: trajectdb-shard
+      containers:
+        - name: trajectdb
+          # Pin to immutable @sha256:<digest> in release CI
+          image: ghcr.io/future-agi/trajectdb:0.3.0
+          imagePullPolicy: IfNotPresent
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          envFrom:
+            - configMapRef:
+                name: trajectdb-config
+            - secretRef:
+                name: trajectdb-s3-creds
+          env:
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+          args:
+            - serve
+            - --data
+            - /data
+            - --node-id
+            - $(POD_NAME)
+            - --object-store-prefix
+            - cluster-v3/$(POD_NAME)
+            - --bind
+            - 0.0.0.0:4318
+            - --health-bind
+            - 0.0.0.0:8081
+            - --pg-bind
+            - 0.0.0.0:5432
+            - --tls-cert
+            - /etc/trajectdb/mesh-tls/tls.crt
+            - --tls-key
+            - /etc/trajectdb/mesh-tls/tls.key
+            - --tls-client-ca
+            - /etc/trajectdb/mesh-tls/ca.crt
+            - --api-keys-file
+            - /etc/trajectdb/auth/api-keys
+            - --kms-key-file
+            - /etc/trajectdb/kms/kms-keys
+            - --object-store-primary
+            - --pii-redact
+          ports:
+            - name: https
+              containerPort: 4318
+            - name: pgwire
+              containerPort: 5432
+            - name: health
+              containerPort: 8081
+          # Guaranteed QoS (requests == limits) prevents CFS throttling on hot ingest paths;
+          # petabyte capacity lives in S3-primary while local NVMe serves hot WAL & LRU cache.
+          resources:
+            requests:
+              cpu: "4"
+              memory: "16Gi"
+            limits:
+              cpu: "4"
+              memory: "16Gi"
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: 8081
+            initialDelaySeconds: 3
+            periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 8081
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          lifecycle:
+            preStop:
+              exec:
+                command:
+                  - /bin/sh
+                  - -c
+                  - >-
+                    exec /usr/local/bin/trajectdb flush
+                    --url https://${POD_NAME}.trajectdb-shards.trajectdb.svc.cluster.local:4318/api/v1/admin/flush
+                    --ca-cert /etc/trajectdb/mesh-tls/ca.crt
+                    --client-cert /etc/trajectdb/mesh-tls/tls.crt
+                    --client-key /etc/trajectdb/mesh-tls/tls.key
+                    --api-key-file /etc/trajectdb/auth/api-keys
+                    --timeout-secs 45
+          volumeMounts:
+            - name: data
+              mountPath: /data
+            - name: mesh-tls
+              mountPath: /etc/trajectdb/mesh-tls
+              readOnly: true
+            - name: auth
+              mountPath: /etc/trajectdb/auth
+              readOnly: true
+            - name: kms
+              mountPath: /etc/trajectdb/kms
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: mesh-tls
+          secret:
+            secretName: trajectdb-mesh-tls
+        - name: auth
+          secret:
+            secretName: trajectdb-auth
+        - name: kms
+          secret:
+            secretName: trajectdb-kms
+        - name: tmp
+          emptyDir: {}
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        storageClassName: fast-nvme
+        resources:
+          requests:
+            storage: 200Gi
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: trajectdb-shard-pdb
+  namespace: trajectdb
+spec:
+  minAvailable: 2
+  selector:
+    matchLabels:
+      app: trajectdb-shard

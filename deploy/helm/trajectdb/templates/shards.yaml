@@ -1,0 +1,319 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "trajectdb.fullname" . }}-shards
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "trajectdb.commonLabels" . | nindent 4 }}
+    app: {{ include "trajectdb.fullname" . }}-shard
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: {{ .Values.multiRaft.enabled }}
+  selector:
+    app: {{ include "trajectdb.fullname" . }}-shard
+  ports:
+    - name: https
+      port: 4318
+      targetPort: 4318
+    - name: pgwire
+      port: 5432
+      targetPort: 5432
+    - name: health
+      port: 8081
+      targetPort: 8081
+    {{- if .Values.multiRaft.enabled }}
+    - name: multi-raft
+      port: {{ .Values.multiRaft.port }}
+      targetPort: {{ .Values.multiRaft.port }}
+    {{- end }}
+    {{- if .Values.clickhouseTcp.enabled }}
+    - name: clickhouse-tcp
+      port: {{ .Values.clickhouseTcp.port }}
+      targetPort: {{ .Values.clickhouseTcp.port }}
+    {{- end }}
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: {{ include "trajectdb.fullname" . }}-shard
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "trajectdb.commonLabels" . | nindent 4 }}
+spec:
+  serviceName: {{ include "trajectdb.fullname" . }}-shards
+  replicas: {{ .Values.shards.replicas }}
+  podManagementPolicy: Parallel
+  selector:
+    matchLabels:
+      app: {{ include "trajectdb.fullname" . }}-shard
+  template:
+    metadata:
+      labels:
+        {{- include "trajectdb.commonLabels" . | nindent 8 }}
+        app: {{ include "trajectdb.fullname" . }}-shard
+    spec:
+      serviceAccountName: {{ include "trajectdb.serviceAccountName" . }}
+      terminationGracePeriodSeconds: {{ .Values.shards.terminationGracePeriodSeconds }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                labelSelector:
+                  matchLabels:
+                    app: {{ include "trajectdb.fullname" . }}-shard
+                topologyKey: kubernetes.io/hostname
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: topology.kubernetes.io/zone
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app: {{ include "trajectdb.fullname" . }}-shard
+      containers:
+        - name: trajectdb
+          image: {{ include "trajectdb.image" . | quote }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          envFrom:
+            - configMapRef:
+                name: {{ include "trajectdb.fullname" . }}-config
+            {{- if and (not .Values.objectStore.useIrsa) .Values.objectStore.credentialsSecret }}
+            - secretRef:
+                name: {{ .Values.objectStore.credentialsSecret }}
+            {{- end }}
+          env:
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: TRAJECTDB_WAL_FSYNC_EVERY
+              value: {{ .Values.engine.walFsyncEvery | default 1 | quote }}
+            {{- if .Values.statelessS3.enabled }}
+            - name: TRAJECTDB_STATELESS_S3
+              value: "true"
+            - name: TRAJECTDB_STATELESS_DURABILITY
+              value: {{ .Values.statelessS3.durability | default "sync" | quote }}
+            - name: TRAJECTDB_STATELESS_SNAPSHOT_EVERY
+              value: {{ .Values.statelessS3.snapshotEvery | default 64 | quote }}
+            {{- end }}
+            {{- if .Values.clickhouseTcp.enabled }}
+            - name: TRAJECTDB_CLICKHOUSE_TCP_PORT
+              value: {{ .Values.clickhouseTcp.port | default 9000 | quote }}
+            {{- end }}
+            {{- if .Values.multiRaft.enabled }}
+            {{- $full := include "trajectdb.fullname" . }}
+            {{- $ns := .Release.Namespace }}
+            {{- $scheme := include "trajectdb.shardScheme" . }}
+            {{- $mrPort := int .Values.multiRaft.port }}
+            {{- $rps := int (max 1 (int .Values.multiRaft.replicasPerShard)) }}
+            {{- $total := int .Values.shards.replicas }}
+            - name: TRAJECTDB_MULTI_RAFT_BIND
+              value: {{ printf "0.0.0.0:%d" $mrPort | quote }}
+            - name: TRAJECTDB_MULTI_RAFT_REPLICAS_PER_SHARD
+              value: {{ $rps | quote }}
+            {{- if le $total $rps }}
+            {{- $peers := list }}
+            {{- range $i := until $total }}
+            {{- $peers = append $peers (printf "%d=%s-shard-%d.%s-shards.%s.svc.cluster.local:%d" (add $i 1) $full $i $full $ns $mrPort) }}
+            {{- end }}
+            - name: TRAJECTDB_MULTI_RAFT_SHARD_ID
+              value: "0"
+            - name: TRAJECTDB_MULTI_RAFT_PEERS
+              value: {{ join "," $peers | quote }}
+            {{- else }}
+            {{- $numShards := int (div (add $total (sub $rps 1)) $rps) }}
+            {{- $shardSpecs := list }}
+            {{- range $s := until $numShards }}
+            {{- $start := int (mul $s $rps) }}
+            {{- $end := int (min (add $start $rps) $total) }}
+            {{- $reps := list }}
+            {{- range $i := untilStep $start $end 1 }}
+            {{- $host := printf "%s-shard-%d.%s-shards.%s.svc.cluster.local" $full $i $full $ns }}
+            {{- $reps = append $reps (printf "%d@%s://%s:4318|%s:%d" (add $i 1) $scheme $host $host $mrPort) }}
+            {{- end }}
+            {{- $shardSpecs = append $shardSpecs (printf "%d=%s" $s (join "+" $reps)) }}
+            {{- end }}
+            - name: TRAJECTDB_MULTI_RAFT_SHARDS
+              value: {{ join "," $shardSpecs | quote }}
+            {{- end }}
+            {{- if .Values.tls.enabled }}
+            - name: TRAJECTDB_MULTI_RAFT_CA
+              value: "/etc/trajectdb/mesh-tls/ca.crt"
+            - name: TRAJECTDB_MULTI_RAFT_CLIENT_CERT
+              value: "/etc/trajectdb/mesh-tls/tls.crt"
+            - name: TRAJECTDB_MULTI_RAFT_CLIENT_KEY
+              value: "/etc/trajectdb/mesh-tls/tls.key"
+            - name: TRAJECTDB_MULTI_RAFT_SNI
+              value: {{ printf "%s-shards.%s.svc.cluster.local" $full $ns | quote }}
+            {{- end }}
+            {{- end }}
+          args:
+            - serve
+            - --data
+            - /data
+            - --node-id
+            - $(POD_NAME)
+            - --object-store-prefix
+            - {{ .Values.objectStore.prefixRoot }}/$(POD_NAME)
+            - --bind
+            - 0.0.0.0:4318
+            - --health-bind
+            - 0.0.0.0:8081
+            - --pg-bind
+            - 0.0.0.0:5432
+            {{- if .Values.tls.enabled }}
+            - --tls-cert
+            - /etc/trajectdb/mesh-tls/tls.crt
+            - --tls-key
+            - /etc/trajectdb/mesh-tls/tls.key
+            - --tls-client-ca
+            - /etc/trajectdb/mesh-tls/ca.crt
+            {{- end }}
+            {{- if .Values.auth.enabled }}
+            - --api-keys-file
+            - /etc/trajectdb/auth/api-keys
+            {{- end }}
+            {{- if .Values.kms.enabled }}
+            - --kms-key-file
+            - /etc/trajectdb/kms/kms-keys
+            {{- end }}
+            {{- if .Values.objectStore.primary }}
+            - --object-store-primary
+            {{- end }}
+            {{- if .Values.statelessS3.enabled }}
+            - --stateless-s3
+            - --stateless-s3-durability
+            - {{ .Values.statelessS3.durability | default "sync" | quote }}
+            - --stateless-s3-snapshot-every
+            - {{ .Values.statelessS3.snapshotEvery | default 64 | quote }}
+            {{- end }}
+            {{- if .Values.clickhouseTcp.enabled }}
+            - --clickhouse-tcp-port
+            - {{ .Values.clickhouseTcp.port | default 9000 | quote }}
+            {{- end }}
+            {{- if .Values.engine.piiRedact }}
+            - --pii-redact
+            {{- end }}
+          ports:
+            - name: https
+              containerPort: 4318
+            - name: pgwire
+              containerPort: 5432
+            - name: health
+              containerPort: 8081
+            {{- if .Values.multiRaft.enabled }}
+            - name: multi-raft
+              containerPort: {{ .Values.multiRaft.port }}
+            {{- end }}
+            {{- if .Values.clickhouseTcp.enabled }}
+            - name: clickhouse-tcp
+              containerPort: {{ .Values.clickhouseTcp.port }}
+            {{- end }}
+          resources:
+            {{- toYaml .Values.shards.resources | nindent 12 }}
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: 8081
+            initialDelaySeconds: 3
+            periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 8081
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          lifecycle:
+            preStop:
+              exec:
+                command:
+                  - /bin/sh
+                  - -c
+                  - >-
+                    exec /usr/local/bin/trajectdb flush
+                    --url {{ include "trajectdb.shardScheme" . }}://${POD_NAME}.{{ include "trajectdb.fullname" . }}-shards.{{ .Release.Namespace }}.svc.cluster.local:4318/api/v1/admin/flush
+                    {{- if .Values.tls.enabled }}
+                    --ca-cert /etc/trajectdb/mesh-tls/ca.crt
+                    --client-cert /etc/trajectdb/mesh-tls/tls.crt
+                    --client-key /etc/trajectdb/mesh-tls/tls.key
+                    {{- end }}
+                    {{- if .Values.auth.enabled }}
+                    --api-key-file /etc/trajectdb/auth/api-keys
+                    {{- end }}
+                    --timeout-secs 45
+          volumeMounts:
+            - name: data
+              mountPath: /data
+            {{- if .Values.tls.enabled }}
+            - name: mesh-tls
+              mountPath: /etc/trajectdb/mesh-tls
+              readOnly: true
+            {{- end }}
+            {{- if .Values.auth.enabled }}
+            - name: auth
+              mountPath: /etc/trajectdb/auth
+              readOnly: true
+            {{- end }}
+            {{- if .Values.kms.enabled }}
+            - name: kms
+              mountPath: /etc/trajectdb/kms
+              readOnly: true
+            {{- end }}
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        {{- if .Values.tls.enabled }}
+        - name: mesh-tls
+          secret:
+            secretName: {{ .Values.meshTls.existingSecret }}
+        {{- end }}
+        {{- if .Values.auth.enabled }}
+        - name: auth
+          secret:
+            secretName: {{ .Values.auth.existingSecret }}
+        {{- end }}
+        {{- if .Values.kms.enabled }}
+        - name: kms
+          secret:
+            secretName: {{ .Values.kms.existingSecret }}
+        {{- end }}
+        - name: tmp
+          emptyDir: {}
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        {{- if .Values.shards.storageClassName }}
+        storageClassName: {{ .Values.shards.storageClassName }}
+        {{- end }}
+        resources:
+          requests:
+            storage: {{ .Values.shards.storageSize }}
+{{- if .Values.podDisruptionBudget.enabled }}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ include "trajectdb.fullname" . }}-shard-pdb
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "trajectdb.commonLabels" . | nindent 4 }}
+spec:
+  minAvailable: {{ .Values.shards.minAvailable }}
+  selector:
+    matchLabels:
+      app: {{ include "trajectdb.fullname" . }}-shard
+{{- end }}

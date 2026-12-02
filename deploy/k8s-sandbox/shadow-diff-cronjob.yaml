@@ -1,0 +1,216 @@
+# Scheduled ClickHouse Sandbox <-> TrajectDB Sandbox Shadow-Diff Parity Verifier
+#
+# Periodically runs `deploy/migration/clickhouse_to_trajectdb.py --shadow-diff`
+# between `clickhouse-sandbox` (:8123, read-only user `sandbox`) and
+# `trajectdb-sandbox` (:4318), writes a structured JSON report, and emits
+# Prometheus pass/mismatch gauge metrics so staging dashboards alert immediately
+# on any parity drift.
+#
+# Security:
+#   - Credentials (`CLICKHOUSE_PASSWORD`, `TRAJECTDB_API_KEY`) are loaded
+#     exclusively from Kubernetes Secrets via environment variables and are NEVER
+#     passed on process command-line arguments or defaulted to hardcoded values.
+#
+# Prerequisite ConfigMap (mounted read-only):
+#   kubectl -n trajectdb-sandbox create configmap trajectdb-migration-scripts \
+#     --from-file=clickhouse_to_trajectdb.py=deploy/migration/clickhouse_to_trajectdb.py \
+#     --dry-run=client -o yaml | kubectl apply -f -
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: shadow-diff-config
+  namespace: trajectdb-sandbox
+  labels:
+    app.kubernetes.io/name: shadow-diff
+    app.kubernetes.io/part-of: trajectdb-sandbox
+data:
+  CH_URL: "http://clickhouse-sandbox.trajectdb-sandbox.svc.cluster.local:8123"
+  CH_DATABASE: "sandbox"
+  CLICKHOUSE_USER: "sandbox"
+  TDB_URL: "https://trajectdb-sandbox.trajectdb-sandbox.svc.cluster.local:4318"
+  SHADOW_TABLES: "spans,scores,annotations"
+  SAMPLE_SIZE: "50"
+  FLOAT_TOLERANCE: "1e-4"
+  MAX_BYTES_PER_QUERY: "500000000"
+  MAX_EXECUTION_TIME: "60"
+  # Optional Prometheus Pushgateway endpoint inside `trajectdb-sandbox` or `monitoring`
+  PROMETHEUS_PUSHGATEWAY_URL: ""
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: trajectdb-sandbox-shadow-diff
+  namespace: trajectdb-sandbox
+  labels:
+    app: trajectdb-shadow-diff
+    app.kubernetes.io/name: shadow-diff
+    app.kubernetes.io/part-of: trajectdb-sandbox
+spec:
+  schedule: "*/15 * * * *"
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 5
+  failedJobsHistoryLimit: 5
+  jobTemplate:
+    metadata:
+      labels:
+        app: trajectdb-shadow-diff
+        app.kubernetes.io/name: shadow-diff
+        app.kubernetes.io/part-of: trajectdb-sandbox
+    spec:
+      backoffLimit: 1
+      activeDeadlineSeconds: 600
+      ttlSecondsAfterFinished: 86400
+      template:
+        metadata:
+          labels:
+            app: trajectdb-shadow-diff
+            app.kubernetes.io/name: shadow-diff
+            app.kubernetes.io/part-of: trajectdb-sandbox
+        spec:
+          automountServiceAccountToken: false
+          restartPolicy: Never
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 10001
+            runAsGroup: 10001
+            fsGroup: 10001
+            seccompProfile:
+              type: RuntimeDefault
+          containers:
+            - name: shadow-diff
+              image: python:3.12-slim
+              imagePullPolicy: IfNotPresent
+              securityContext:
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities:
+                  drop: ["ALL"]
+              envFrom:
+                - configMapRef:
+                    name: shadow-diff-config
+              env:
+                # `clickhouse_to_trajectdb.py` natively reads CLICKHOUSE_USER,
+                # CLICKHOUSE_PASSWORD, and TRAJECTDB_API_KEY from env (never argv!).
+                - name: CLICKHOUSE_PASSWORD
+                  valueFrom:
+                    secretKeyRef:
+                      name: clickhouse-sandbox-creds
+                      key: ro-password
+                - name: TRAJECTDB_API_KEY
+                  valueFrom:
+                    secretKeyRef:
+                      name: trajectdb-sandbox-auth
+                      key: admin-api-key
+                      optional: true
+                - name: SSL_CERT_FILE
+                  value: "/etc/trajectdb/public-tls/ca.crt"
+              command:
+                - /bin/sh
+                - -eu
+                - -c
+              args:
+                - |
+                  REPORT_JSON="/tmp/shadow-diff-report.json"
+                  METRICS_PROM="/tmp/shadow-diff.prom"
+                  DIFF_EXIT=0
+
+                  python3 /opt/trajectdb/migration/clickhouse_to_trajectdb.py \
+                    --ch-url "${CH_URL}" \
+                    --ch-database "${CH_DATABASE}" \
+                    --tdb-url "${TDB_URL}" \
+                    --tables "${SHADOW_TABLES}" \
+                    --sample-size "${SAMPLE_SIZE}" \
+                    --float-tolerance "${FLOAT_TOLERANCE}" \
+                    --max-bytes-per-query "${MAX_BYTES_PER_QUERY}" \
+                    --max-execution-time "${MAX_EXECUTION_TIME}" \
+                    --shadow-diff \
+                    --output-json "${REPORT_JSON}" || DIFF_EXIT=$?
+
+                  python3 - "${REPORT_JSON}" "${METRICS_PROM}" "${DIFF_EXIT}" <<'PY'
+                  import json, os, sys, time, urllib.request
+
+                  report_path, prom_path, exit_code = sys.argv[1], sys.argv[2], int(sys.argv[3])
+                  passed = 0
+                  mismatches = 0
+                  checked = 0
+                  if os.path.exists(report_path):
+                      with open(report_path, "r", encoding="utf-8") as fh:
+                          data = json.load(fh)
+                      checks = data.get("checks", [])
+                      if isinstance(checks, list) and checks:
+                          checked = len(checks)
+                          passed = sum(1 for c in checks if c.get("passed") is True or c.get("status") == "pass")
+                          mismatches = checked - passed
+                      else:
+                          ok = bool(data.get("passed", data.get("all_passed", exit_code == 0)))
+                          checked = 1
+                          passed = 1 if ok else 0
+                          mismatches = 0 if ok else 1
+                  else:
+                      mismatches = 1 if exit_code != 0 else 0
+
+                  status_gauge = 1 if (exit_code == 0 and mismatches == 0) else 0
+                  now_ts = int(time.time())
+                  prom_payload = "\n".join([
+                      "# HELP trajectdb_sandbox_shadow_diff_pass 1 if shadow-diff passed with zero mismatches, 0 otherwise",
+                      "# TYPE trajectdb_sandbox_shadow_diff_pass gauge",
+                      f'trajectdb_sandbox_shadow_diff_pass{{namespace="trajectdb-sandbox"}} {status_gauge}',
+                      "# HELP trajectdb_sandbox_shadow_diff_checks_total Total shadow-diff parity checks executed",
+                      "# TYPE trajectdb_sandbox_shadow_diff_checks_total gauge",
+                      f'trajectdb_sandbox_shadow_diff_checks_total{{namespace="trajectdb-sandbox"}} {checked}',
+                      "# HELP trajectdb_sandbox_shadow_diff_passed_total Shadow-diff parity checks passed",
+                      "# TYPE trajectdb_sandbox_shadow_diff_passed_total gauge",
+                      f'trajectdb_sandbox_shadow_diff_passed_total{{namespace="trajectdb-sandbox"}} {passed}',
+                      "# HELP trajectdb_sandbox_shadow_diff_mismatches_total Shadow-diff parity mismatches detected",
+                      "# TYPE trajectdb_sandbox_shadow_diff_mismatches_total gauge",
+                      f'trajectdb_sandbox_shadow_diff_mismatches_total{{namespace="trajectdb-sandbox"}} {mismatches}',
+                      "# HELP trajectdb_sandbox_shadow_diff_last_run_timestamp_seconds Unix timestamp of last shadow-diff run",
+                      "# TYPE trajectdb_sandbox_shadow_diff_last_run_timestamp_seconds gauge",
+                      f'trajectdb_sandbox_shadow_diff_last_run_timestamp_seconds{{namespace="trajectdb-sandbox"}} {now_ts}',
+                      "",
+                  ])
+                  with open(prom_path, "w", encoding="utf-8") as fh:
+                      fh.write(prom_payload)
+                  print(prom_payload, flush=True)
+
+                  push_url = os.environ.get("PROMETHEUS_PUSHGATEWAY_URL", "").strip()
+                  if push_url:
+                      req = urllib.request.Request(
+                          f"{push_url.rstrip('/')}/metrics/job/trajectdb_sandbox_shadow_diff",
+                          data=prom_payload.encode("utf-8"),
+                          method="PUT",
+                          headers={"Content-Type": "text/plain; version=0.0.4"},
+                      )
+                      with urllib.request.urlopen(req, timeout=10) as resp:
+                          print(f"Pushed shadow-diff metrics: HTTP {resp.status}", flush=True)
+                  PY
+
+                  exit "${DIFF_EXIT}"
+              resources:
+                requests:
+                  cpu: "250m"
+                  memory: "256Mi"
+                limits:
+                  cpu: "500m"
+                  memory: "512Mi"
+              volumeMounts:
+                - name: migration-scripts
+                  mountPath: /opt/trajectdb/migration
+                  readOnly: true
+                - name: public-tls
+                  mountPath: /etc/trajectdb/public-tls
+                  readOnly: true
+                - name: tmp
+                  mountPath: /tmp
+          volumes:
+            - name: migration-scripts
+              configMap:
+                name: trajectdb-migration-scripts
+                defaultMode: 0555
+            - name: public-tls
+              secret:
+                secretName: trajectdb-sandbox-public-tls
+                optional: true
+            - name: tmp
+              emptyDir: {}

@@ -1,0 +1,190 @@
+# TrajectDB Staging Sandbox Validation & Soak Job
+#
+# Runs `deploy/sandbox/run_full_sandbox_validation.py` inside `python:3.12-slim`
+# (with an initContainer staging `/usr/local/bin/trajectdb` from the minimal
+# `ghcr.io/future-agi/trajectdb:1.0.1` image into a shared `emptyDir`, since the
+# runtime `trajectdb` image intentionally omits Python).
+#
+# Least-privilege security:
+#   - Requires ZERO Kubernetes API RBAC permissions (`automountServiceAccountToken: false`).
+#   - Runs non-root (`10001:10001`), read-only root filesystem, `RuntimeDefault` seccomp,
+#     and all Linux capabilities dropped.
+#
+# Modes (`SOAK_MODE` in `sandbox-soak-config`):
+#   1. `embedded` (default): executes the full self-contained isolated validation suite
+#      inside the Job pod against the staged `trajectdb` binary — covering migrations +
+#      CLI ops (Gate A), Multi-Raft + Coordinator + process `SIGKILL` failover (Gate C),
+#      2-pod zero-disk Stateless S3 (Gate D), atomic BLAKE3 backup/verify/restore (Gate E),
+#      and the sustained concurrent HTTP/SQL/SEARCH_TEXT/`OPTIMIZE TABLE`/`CHECK TABLE`/RSS
+#      stability soak (Gate F). Pass `GATES="A,B,C,D,E,F"` with `clickhouse-driver` pre-bundled
+#      in a custom runner image to also run Gate B Native TCP driver checks.
+#   2. `cluster`: drives Gate F sustained concurrent HTTP writes + SQL/`SEARCH_TEXT` reads +
+#      periodic `OPTIMIZE TABLE` + `CHECK TABLE` directly against the live Helm-deployed
+#      `trajectdb-sandbox` Coordinator service (no Kubernetes pod deletion is performed).
+#
+# Prerequisite ConfigMap:
+#   kubectl -n trajectdb-sandbox create configmap trajectdb-sandbox-harness \
+#     --from-file=run_full_sandbox_validation.py=deploy/sandbox/run_full_sandbox_validation.py \
+#     --dry-run=client -o yaml | kubectl apply -f -
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: sandbox-soak-config
+  namespace: trajectdb-sandbox
+  labels:
+    app.kubernetes.io/name: sandbox-soak
+    app.kubernetes.io/part-of: trajectdb-sandbox
+data:
+  SOAK_MODE: "embedded"
+  SOAK_GATES: "A,C,D,E,F"
+  SOAK_DURATION_SECS: "60"
+  SOAK_WRITERS: "4"
+  SOAK_READERS: "4"
+  SOAK_MAX_RSS_GROWTH_MB: "512"
+  TDB_URL: "https://trajectdb-sandbox.trajectdb-sandbox.svc.cluster.local:4318"
+  TDB_HEALTH_URL: "http://trajectdb-sandbox.trajectdb-sandbox.svc.cluster.local:8081"
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: trajectdb-sandbox-soak
+  namespace: trajectdb-sandbox
+  labels:
+    app: trajectdb-sandbox-soak
+    app.kubernetes.io/name: sandbox-soak
+    app.kubernetes.io/part-of: trajectdb-sandbox
+spec:
+  backoffLimit: 0
+  activeDeadlineSeconds: 3600
+  ttlSecondsAfterFinished: 86400
+  template:
+    metadata:
+      labels:
+        app: trajectdb-sandbox-soak
+        app.kubernetes.io/name: sandbox-soak
+        app.kubernetes.io/part-of: trajectdb-sandbox
+    spec:
+      automountServiceAccountToken: false
+      restartPolicy: Never
+      terminationGracePeriodSeconds: 30
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      initContainers:
+        - name: stage-trajectdb-bin
+          image: ghcr.io/future-agi/trajectdb:1.0.1
+          imagePullPolicy: IfNotPresent
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          command:
+            - /bin/cp
+            - /usr/local/bin/trajectdb
+            - /opt/trajectdb/bin/trajectdb
+          resources:
+            requests:
+              cpu: "100m"
+              memory: "64Mi"
+            limits:
+              cpu: "250m"
+              memory: "128Mi"
+          volumeMounts:
+            - name: trajectdb-bin
+              mountPath: /opt/trajectdb/bin
+      containers:
+        - name: sandbox-soak
+          image: python:3.12-slim
+          imagePullPolicy: IfNotPresent
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          envFrom:
+            - configMapRef:
+                name: sandbox-soak-config
+          env:
+            - name: TDB_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: trajectdb-sandbox-auth
+                  key: admin-api-key
+                  optional: true
+            - name: SSL_CERT_FILE
+              value: "/etc/trajectdb/public-tls/ca.crt"
+            - name: TMPDIR
+              value: "/tmp"
+          command:
+            - /bin/sh
+            - -eu
+            - -c
+          args:
+            - |
+              mkdir -p /work/reports
+              if [ "${SOAK_MODE}" = "embedded" ]; then
+                python3 /opt/trajectdb/sandbox/run_full_sandbox_validation.py \
+                  --bin /opt/trajectdb/bin/trajectdb \
+                  --gates "${SOAK_GATES}" \
+                  --soak-secs "${SOAK_DURATION_SECS}" \
+                  --soak-writers "${SOAK_WRITERS}" \
+                  --soak-readers "${SOAK_READERS}" \
+                  --max-rss-growth-mb "${SOAK_MAX_RSS_GROWTH_MB}" \
+                  --report /work/reports/sandbox-validation-report
+              else
+                python3 /opt/trajectdb/sandbox/run_full_sandbox_validation.py \
+                  --cluster-url "${TDB_URL}" \
+                  --cluster-health-url "${TDB_HEALTH_URL}" \
+                  ${TDB_API_KEY:+--api-key "${TDB_API_KEY}"} \
+                  --soak-secs "${SOAK_DURATION_SECS}" \
+                  --soak-writers "${SOAK_WRITERS}" \
+                  --soak-readers "${SOAK_READERS}" \
+                  --max-rss-growth-mb "${SOAK_MAX_RSS_GROWTH_MB}" \
+                  --report /work/reports/sandbox-cluster-soak-report
+              fi
+              cat /work/reports/*.md || true
+          resources:
+            requests:
+              cpu: "2"
+              memory: "2Gi"
+            limits:
+              cpu: "4"
+              memory: "4Gi"
+          volumeMounts:
+            - name: trajectdb-bin
+              mountPath: /opt/trajectdb/bin
+              readOnly: true
+            - name: sandbox-harness
+              mountPath: /opt/trajectdb/sandbox
+              readOnly: true
+            - name: public-tls
+              mountPath: /etc/trajectdb/public-tls
+              readOnly: true
+            - name: work
+              mountPath: /work
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: trajectdb-bin
+          emptyDir:
+            sizeLimit: 128Mi
+        - name: sandbox-harness
+          configMap:
+            name: trajectdb-sandbox-harness
+            defaultMode: 0555
+        - name: public-tls
+          secret:
+            secretName: trajectdb-sandbox-public-tls
+            optional: true
+        - name: work
+          emptyDir:
+            sizeLimit: 10Gi
+        - name: tmp
+          emptyDir:
+            sizeLimit: 2Gi

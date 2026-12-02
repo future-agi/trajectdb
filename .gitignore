@@ -1,0 +1,31 @@
+# Rust build artifacts
+/target/
+**/*.rs.bk
+*.pdb
+
+# Local TrajectDB data & secrets (NEVER commit production keys or PEM files!)
+trajectdb_data/
+trajectdb_dev/
+trajectdb_quickstart/
+trajectdb_raft/
+demo_db/
+deploy/local-secrets/
+/fuzz/target/
+/fuzz/artifacts/
+/fuzz/corpus/
+*.pem
+*.key
+*.crt
+.env
+.env.*
+
+# Python / Node / Go local artifacts
+__pycache__/
+*.py[cod]
+.venv/
+dist/
+build/
+*.egg-info/
+node_modules/
+sdk/typescript/dist/
+.DS_Store

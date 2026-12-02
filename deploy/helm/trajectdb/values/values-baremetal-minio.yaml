@@ -1,0 +1,39 @@
+# On-Prem / Bare-Metal / Air-Gapped GPU Cluster Overlay (MinIO / Ceph RGW + Local NVMe)
+# Usage:
+#   helm upgrade --install trajectdb ./deploy/helm/trajectdb \
+#     -n trajectdb --create-namespace \
+#     -f ./deploy/helm/trajectdb/values/values-baremetal-minio.yaml
+
+objectStore:
+  primary: true
+  uri: "s3://trajectdb"
+  endpoint: "https://minio.storage.svc.cluster.local:9000"
+  region: "us-east-1"
+  useIrsa: false
+  credentialsSecret: "trajectdb-s3-creds"
+
+shards:
+  replicas: 3
+  storageClassName: "local-nvme"
+  storageSize: "500Gi"
+  minAvailable: 2
+  resources:
+    requests:
+      cpu: "8"
+      memory: "32Gi"
+    limits:
+      cpu: "8"
+      memory: "32Gi"
+
+coordinator:
+  replicas: 2
+  serviceType: LoadBalancer
+
+compactor:
+  enabled: true
+  replicas: 2
+
+raft:
+  enabled: true
+  replicas: 3
+  storageClassName: "local-nvme"

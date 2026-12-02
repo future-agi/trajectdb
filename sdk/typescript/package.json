@@ -1,0 +1,27 @@
+{
+  "name": "@trajectdb/sdk",
+  "version": "1.0.1",
+  "description": "Zero-dependency TypeScript/Node.js SDK for TrajectDB — the AI Agent Telemetry, Voice/Robotics Multimodal, Cognitive Memory & RLVR Database",
+  "type": "module",
+  "main": "./trajectdb.ts",
+  "types": "./trajectdb.ts",
+  "exports": {
+    ".": "./trajectdb.ts"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "license": "Apache-2.0",
+  "keywords": [
+    "trajectdb",
+    "ai-agents",
+    "observability",
+    "telemetry",
+    "mcp",
+    "rlvr",
+    "otlp"
+  ],
+  "scripts": {
+    "test": "node --experimental-strip-types ./test_sdk_e2e.ts"
+  }
+}

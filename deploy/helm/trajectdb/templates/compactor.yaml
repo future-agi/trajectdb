@@ -1,0 +1,170 @@
+{{- if .Values.compactor.enabled }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "trajectdb.fullname" . }}-compactor
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "trajectdb.commonLabels" . | nindent 4 }}
+    app: {{ include "trajectdb.fullname" . }}-compactor
+spec:
+  clusterIP: None
+  selector:
+    app: {{ include "trajectdb.fullname" . }}-compactor
+  ports:
+    - name: health
+      port: 8081
+      targetPort: 8081
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "trajectdb.fullname" . }}-compactor
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "trajectdb.commonLabels" . | nindent 4 }}
+spec:
+  replicas: {{ .Values.compactor.replicas }}
+  selector:
+    matchLabels:
+      app: {{ include "trajectdb.fullname" . }}-compactor
+  template:
+    metadata:
+      labels:
+        {{- include "trajectdb.commonLabels" . | nindent 8 }}
+        app: {{ include "trajectdb.fullname" . }}-compactor
+    spec:
+      serviceAccountName: {{ include "trajectdb.serviceAccountName" . }}
+      terminationGracePeriodSeconds: 60
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: compactor
+          image: {{ include "trajectdb.image" . | quote }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          envFrom:
+            - configMapRef:
+                name: {{ include "trajectdb.fullname" . }}-config
+            {{- if and (not .Values.objectStore.useIrsa) .Values.objectStore.credentialsSecret }}
+            - secretRef:
+                name: {{ .Values.objectStore.credentialsSecret }}
+            {{- end }}
+          env:
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+          args:
+            - compactor
+            - --worker-id
+            - $(POD_NAME)
+            - --scratch-dir
+            - /scratch
+            {{- if .Values.kms.enabled }}
+            - --kms-key-file
+            - /etc/trajectdb/kms/kms-keys
+            {{- end }}
+            - --health-bind
+            - 0.0.0.0:8081
+          ports:
+            - name: health
+              containerPort: 8081
+          resources:
+            {{- toYaml .Values.compactor.resources | nindent 12 }}
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: 8081
+            initialDelaySeconds: 3
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 8081
+            initialDelaySeconds: 5
+            periodSeconds: 15
+          volumeMounts:
+            {{- if .Values.kms.enabled }}
+            - name: kms
+              mountPath: /etc/trajectdb/kms
+              readOnly: true
+            {{- end }}
+            - name: scratch
+              mountPath: /scratch
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        {{- if .Values.kms.enabled }}
+        - name: kms
+          secret:
+            secretName: {{ .Values.kms.existingSecret }}
+        {{- end }}
+        - name: scratch
+          emptyDir:
+            sizeLimit: {{ .Values.compactor.scratchSizeLimit }}
+        - name: tmp
+          emptyDir: {}
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: {{ include "trajectdb.fullname" . }}-gc
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "trajectdb.commonLabels" . | nindent 4 }}
+spec:
+  schedule: {{ .Values.compactor.gcCronSchedule | quote }}
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      template:
+        metadata:
+          labels:
+            {{- include "trajectdb.commonLabels" . | nindent 12 }}
+            app: {{ include "trajectdb.fullname" . }}-gc
+        spec:
+          serviceAccountName: {{ include "trajectdb.serviceAccountName" . }}
+          restartPolicy: OnFailure
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 10001
+            runAsGroup: 10001
+            fsGroup: 10001
+            seccompProfile:
+              type: RuntimeDefault
+          containers:
+            - name: gc
+              image: {{ include "trajectdb.image" . | quote }}
+              securityContext:
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities:
+                  drop: ["ALL"]
+              envFrom:
+                - configMapRef:
+                    name: {{ include "trajectdb.fullname" . }}-config
+                {{- if and (not .Values.objectStore.useIrsa) .Values.objectStore.credentialsSecret }}
+                - secretRef:
+                    name: {{ .Values.objectStore.credentialsSecret }}
+                {{- end }}
+              args:
+                - gc
+              volumeMounts:
+                - name: tmp
+                  mountPath: /tmp
+          volumes:
+            - name: tmp
+              emptyDir: {}
+{{- end }}

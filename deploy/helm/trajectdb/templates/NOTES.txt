@@ -1,0 +1,18 @@
+TrajectDB v{{ .Chart.AppVersion }} has been deployed to namespace '{{ .Release.Namespace }}'!
+
+1. Coordinator Service ({{ include "trajectdb.shardScheme" . }}):
+   {{ include "trajectdb.shardScheme" . }}://{{ include "trajectdb.fullname" . }}.{{ .Release.Namespace }}.svc.cluster.local:4318
+
+   Endpoints:
+   - OTLP Ingest:       POST /v1/traces (JSON or Binary Protobuf)
+   - ClickHouse HTTP:   POST /?query=INSERT+INTO+observations+FORMAT+JSONEachRow
+   - SQL / ATQL Query:  POST /api/v1/query
+   - Native MCP Server: POST /mcp
+   - Apache Parquet:    POST /api/v1/export/parquet
+   - Prometheus:        GET  :8081/metrics
+
+2. Shard PGwire (psql / psycopg / pg / SQLAlchemy):
+   Host: {{ include "trajectdb.fullname" . }}-shard-0.{{ include "trajectdb.fullname" . }}-shards.{{ .Release.Namespace }}.svc.cluster.local:5432
+
+3. Verify cluster readiness:
+   kubectl -n {{ .Release.Namespace }} get pods,svc,pdb

@@ -1,0 +1,1681 @@
+//! Core AI Agent Span, ChatMessage, ToolCall, and SpanEvent data models.
+//! Aligns with OpenTelemetry GenAI, MCP, and OpenInference semantic conventions.
+
+use std::borrow::Cow;
+use std::collections::BTreeMap;
+
+use crate::codec::json::{self, JsonValue};
+use crate::codec::varint;
+use crate::error::{DbError, Result};
+pub use crate::model::ids::{
+    is_internal_raw_id_attr, ATTR_RAW_PARENT_SPAN_ID, ATTR_RAW_SPAN_ID, ATTR_RAW_TRACE_ID,
+};
+use crate::model::ids::{Hash256, SpanId, TraceId};
+
+/// Canonical tenant-isolated, collision-free Last-Write-Wins (LWW) deduplication key for spans.
+///
+/// Keying by `(tenant_scope, trace_id, span_id, raw_span_id)` ensures:
+/// - Cross-tenant isolation: Tenant A can NEVER overwrite or delete Tenant B's span on ID collision.
+/// - Lossless arbitrary-string isolation: two distinct non-canonical `span_id` strings that hash
+///   to the same 8-byte `SpanId` NEVER collide during LWW deduplication or compaction.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct SpanLwwKey {
+    pub tenant_scope: String,
+    pub trace_id: TraceId,
+    pub span_id: SpanId,
+    pub raw_span_id: Option<String>,
+}
+
+/// Shared canonical LWW tie-breaker used identically across ingest, read-time dedup, local
+/// `ColumnarSegment::compact_all`, and stateless S3 compaction:
+///
+/// 1. Strictly higher `_version` wins (`incoming_ver > existing_ver`).
+/// 2. At equal `_version`, a delete tombstone beats a live row (`incoming_del && !existing_del`).
+/// 3. At equal `_version` and equal delete flag, strictly higher `rank` (later segment/write) wins.
+#[inline]
+pub fn lww_winner_replaces(
+    existing_ver: u64,
+    existing_del: bool,
+    existing_rank: usize,
+    incoming_ver: u64,
+    incoming_del: bool,
+    incoming_rank: usize,
+) -> bool {
+    (incoming_ver, incoming_del, incoming_rank) > (existing_ver, existing_del, existing_rank)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[repr(u8)]
+pub enum SpanKind {
+    Agent = 0,
+    Llm = 1,
+    Tool = 2,
+    Mcp = 3,
+    Retriever = 4,
+    Embedding = 5,
+    Guardrail = 6,
+    Evaluator = 7,
+    Chain = 8,
+    Handoff = 9,
+    Checkpoint = 10,
+    Custom = 11,
+}
+
+impl SpanKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            SpanKind::Agent => "AGENT",
+            SpanKind::Llm => "LLM",
+            SpanKind::Tool => "TOOL",
+            SpanKind::Mcp => "MCP",
+            SpanKind::Retriever => "RETRIEVER",
+            SpanKind::Embedding => "EMBEDDING",
+            SpanKind::Guardrail => "GUARDRAIL",
+            SpanKind::Evaluator => "EVALUATOR",
+            SpanKind::Chain => "CHAIN",
+            SpanKind::Handoff => "HANDOFF",
+            SpanKind::Checkpoint => "CHECKPOINT",
+            SpanKind::Custom => "CUSTOM",
+        }
+    }
+
+    pub fn from_str_loose(s: &str) -> Self {
+        match s.trim().to_ascii_uppercase().as_str() {
+            "AGENT" | "INVOKE_AGENT" => SpanKind::Agent,
+            "LLM" | "GENERATION" | "CHAT" => SpanKind::Llm,
+            "TOOL" | "EXECUTE_TOOL" | "FUNCTION" => SpanKind::Tool,
+            "MCP" => SpanKind::Mcp,
+            "RETRIEVER" | "RETRIEVAL" => SpanKind::Retriever,
+            "EMBEDDING" => SpanKind::Embedding,
+            "GUARDRAIL" => SpanKind::Guardrail,
+            "EVALUATOR" | "EVAL" => SpanKind::Evaluator,
+            "CHAIN" | "WORKFLOW" => SpanKind::Chain,
+            "HANDOFF" => SpanKind::Handoff,
+            "CHECKPOINT" => SpanKind::Checkpoint,
+            _ => SpanKind::Custom,
+        }
+    }
+
+    pub fn from_u8(v: u8) -> Self {
+        match v {
+            0 => SpanKind::Agent,
+            1 => SpanKind::Llm,
+            2 => SpanKind::Tool,
+            3 => SpanKind::Mcp,
+            4 => SpanKind::Retriever,
+            5 => SpanKind::Embedding,
+            6 => SpanKind::Guardrail,
+            7 => SpanKind::Evaluator,
+            8 => SpanKind::Chain,
+            9 => SpanKind::Handoff,
+            10 => SpanKind::Checkpoint,
+            _ => SpanKind::Custom,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[repr(u8)]
+pub enum SpanStatus {
+    Unset = 0,
+    Ok = 1,
+    Error = 2,
+}
+
+impl SpanStatus {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            SpanStatus::Unset => "UNSET",
+            SpanStatus::Ok => "OK",
+            SpanStatus::Error => "ERROR",
+        }
+    }
+
+    pub fn from_str_loose(s: &str) -> Self {
+        match s.trim().to_ascii_uppercase().as_str() {
+            "OK" | "STATUS_CODE_OK" | "1" => SpanStatus::Ok,
+            "ERROR" | "ERR" | "STATUS_CODE_ERROR" | "FAILED" | "2" => SpanStatus::Error,
+            _ => SpanStatus::Unset,
+        }
+    }
+
+    pub fn from_u8(v: u8) -> Self {
+        match v {
+            1 => SpanStatus::Ok,
+            2 => SpanStatus::Error,
+            _ => SpanStatus::Unset,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ToolCall {
+    pub id: String,
+    pub name: String,
+    pub arguments: String,
+}
+
+impl ToolCall {
+    pub fn to_json(&self) -> JsonValue {
+        let mut m = BTreeMap::new();
+        m.insert("id".into(), JsonValue::String(self.id.clone()));
+        m.insert("name".into(), JsonValue::String(self.name.clone()));
+        m.insert("arguments".into(), JsonValue::String(self.arguments.clone()));
+        JsonValue::Object(m)
+    }
+
+    pub fn from_json(v: &JsonValue) -> Option<Self> {
+        let name = v.get("name").and_then(|x| x.as_str())?.to_string();
+        let id = v.get("id").and_then(|x| x.as_str()).unwrap_or("").to_string();
+        let arguments = match v.get("arguments") {
+            Some(JsonValue::String(s)) => s.clone(),
+            Some(other) => other.to_canonical_string(),
+            None => String::new(),
+        };
+        Some(Self { id, name, arguments })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ChatMessage {
+    pub role: String,
+    pub content: String,
+    pub name: Option<String>,
+    pub tool_call_id: Option<String>,
+    pub tool_calls: Vec<ToolCall>,
+}
+
+impl ChatMessage {
+    pub fn new(role: impl Into<String>, content: impl Into<String>) -> Self {
+        Self {
+            role: role.into(),
+            content: content.into(),
+            name: None,
+            tool_call_id: None,
+            tool_calls: Vec::new(),
+        }
+    }
+
+    pub fn to_json(&self) -> JsonValue {
+        let mut m = BTreeMap::new();
+        m.insert("role".into(), JsonValue::String(self.role.clone()));
+        m.insert("content".into(), JsonValue::String(self.content.clone()));
+        if let Some(n) = &self.name {
+            m.insert("name".into(), JsonValue::String(n.clone()));
+        }
+        if let Some(tcid) = &self.tool_call_id {
+            m.insert("tool_call_id".into(), JsonValue::String(tcid.clone()));
+        }
+        if !self.tool_calls.is_empty() {
+            m.insert(
+                "tool_calls".into(),
+                JsonValue::Array(self.tool_calls.iter().map(|t| t.to_json()).collect()),
+            );
+        }
+        JsonValue::Object(m)
+    }
+
+    pub fn from_json(v: &JsonValue) -> Option<Self> {
+        let role = v.get("role").and_then(|x| x.as_str()).unwrap_or("user").to_string();
+        let content = match v.get("content") {
+            Some(JsonValue::String(s)) => s.clone(),
+            Some(JsonValue::Null) | None => String::new(),
+            Some(other) => other.to_canonical_string(),
+        };
+        let name = v.get("name").and_then(|x| x.as_str()).map(|s| s.to_string());
+        let tool_call_id = v.get("tool_call_id").and_then(|x| x.as_str()).map(|s| s.to_string());
+        let tool_calls = v
+            .get("tool_calls")
+            .and_then(|x| x.as_array())
+            .map(|arr| arr.iter().filter_map(ToolCall::from_json).collect())
+            .unwrap_or_default();
+        Some(Self {
+            role,
+            content,
+            name,
+            tool_call_id,
+            tool_calls,
+        })
+    }
+
+    pub fn canonical_bytes(&self) -> Vec<u8> {
+        self.to_json().to_canonical_string().into_bytes()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct SpanEvent {
+    pub name: String,
+    pub timestamp_ns: u64,
+    pub attributes: BTreeMap<String, JsonValue>,
+}
+
+impl SpanEvent {
+    pub fn to_json(&self) -> JsonValue {
+        let mut m = BTreeMap::new();
+        m.insert("name".into(), JsonValue::String(self.name.clone()));
+        m.insert("timestamp_ns".into(), JsonValue::Int(self.timestamp_ns as i64));
+        m.insert("attributes".into(), JsonValue::Object(self.attributes.clone()));
+        JsonValue::Object(m)
+    }
+
+    pub fn from_json(v: &JsonValue) -> Option<Self> {
+        let name = v.get("name").and_then(|x| x.as_str())?.to_string();
+        let timestamp_ns = v.get("timestamp_ns").and_then(|x| x.as_u64()).unwrap_or(0);
+        let attributes = v
+            .get("attributes")
+            .and_then(|x| x.as_object())
+            .cloned()
+            .unwrap_or_default();
+        Some(Self {
+            name,
+            timestamp_ns,
+            attributes,
+        })
+    }
+}
+
+/// Primary AI Agent Telemetry Span record.
+#[derive(Debug, Clone)]
+pub struct Span {
+    pub trace_id: TraceId,
+    pub span_id: SpanId,
+    pub parent_span_id: Option<SpanId>,
+    pub session_id: String,
+    pub conversation_id: String,
+    pub user_id: String,
+    pub agent_name: String,
+    pub agent_version: String,
+    pub generation_id: String,
+    pub rollout_group_id: String,
+    pub embodiment_id: String,
+    pub name: String,
+    pub operation_name: String,
+    pub kind: SpanKind,
+    pub provider: String,
+    pub model: String,
+    pub start_ns: u64,
+    pub end_ns: u64,
+    pub status: SpanStatus,
+    pub status_message: String,
+    pub finish_reason: String,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cache_read_tokens: u64,
+    pub cache_write_tokens: u64,
+    pub reasoning_tokens: u64,
+    pub cost_usd: f64,
+    pub step_index: u32,
+    pub tool_name: String,
+    pub mcp_method: String,
+    pub mcp_resource_uri: String,
+    /// Merkle-DAG head node hash representing the full prefix-deduplicated input conversation.
+    pub context_dag_head: Option<Hash256>,
+    pub context_depth: u32,
+    /// Content-addressed blob references for heavy payloads.
+    pub output_blob_ref: Option<Hash256>,
+    pub tool_args_ref: Option<Hash256>,
+    pub tool_result_ref: Option<Hash256>,
+    /// Optional raw payload fields accepted on ingest (interned into Merkle-DAG/ChunkStore on write).
+    pub input_messages: Vec<ChatMessage>,
+    pub output_text: String,
+    pub tool_args: String,
+    pub tool_result: String,
+    /// Experiment / dataset / replay linkage.
+    pub experiment_id: String,
+    pub dataset_item_id: String,
+    pub forked_from_trace: Option<TraceId>,
+    pub forked_from_step: Option<u32>,
+    /// Optional dense semantic embedding (if omitted, engine generates a deterministic semantic sketch).
+    pub embedding: Option<Vec<f32>>,
+    pub tags: Vec<String>,
+    pub attributes: BTreeMap<String, JsonValue>,
+    pub events: Vec<SpanEvent>,
+}
+
+impl Default for Span {
+    fn default() -> Self {
+        Self {
+            trace_id: TraceId::ZERO,
+            span_id: SpanId::ZERO,
+            parent_span_id: None,
+            session_id: String::new(),
+            conversation_id: String::new(),
+            user_id: String::new(),
+            agent_name: String::new(),
+            agent_version: String::new(),
+            generation_id: String::new(),
+            rollout_group_id: String::new(),
+            embodiment_id: String::new(),
+            name: String::new(),
+            operation_name: String::new(),
+            kind: SpanKind::Custom,
+            provider: String::new(),
+            model: String::new(),
+            start_ns: 0,
+            end_ns: 0,
+            status: SpanStatus::Ok,
+            status_message: String::new(),
+            finish_reason: String::new(),
+            input_tokens: 0,
+            output_tokens: 0,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+            reasoning_tokens: 0,
+            cost_usd: 0.0,
+            step_index: 0,
+            tool_name: String::new(),
+            mcp_method: String::new(),
+            mcp_resource_uri: String::new(),
+            context_dag_head: None,
+            context_depth: 0,
+            output_blob_ref: None,
+            tool_args_ref: None,
+            tool_result_ref: None,
+            input_messages: Vec::new(),
+            output_text: String::new(),
+            tool_args: String::new(),
+            tool_result: String::new(),
+            experiment_id: String::new(),
+            dataset_item_id: String::new(),
+            forked_from_trace: None,
+            forked_from_step: None,
+            embedding: None,
+            tags: Vec::new(),
+            attributes: BTreeMap::new(),
+            events: Vec::new(),
+        }
+    }
+}
+
+impl Span {
+    pub fn duration_ns(&self) -> u64 {
+        self.end_ns.saturating_sub(self.start_ns)
+    }
+
+    pub fn duration_ms(&self) -> f64 {
+        (self.duration_ns() as f64) / 1_000_000.0
+    }
+
+    pub fn total_tokens(&self) -> u64 {
+        self.input_tokens.saturating_add(self.output_tokens)
+    }
+
+    /// Set `trace_id`, `span_id`, and/or `parent_span_id` from arbitrary raw strings, storing
+    /// internal `__trajectdb_raw_*` attributes ONLY when a string is non-canonical (zero overhead
+    /// for standard canonical lowercase OTel hex IDs).
+    pub fn set_raw_ids(
+        &mut self,
+        raw_trace_id: Option<&str>,
+        raw_span_id: Option<&str>,
+        raw_parent_span_id: Option<&str>,
+    ) {
+        if let Some(raw_tid) = raw_trace_id {
+            let trimmed = raw_tid.trim();
+            if !trimmed.is_empty() {
+                let (tid, raw_opt) = TraceId::parse_lossless(trimmed);
+                self.trace_id = tid;
+                match raw_opt {
+                    Some(raw) => {
+                        self.attributes
+                            .insert(ATTR_RAW_TRACE_ID.into(), JsonValue::String(raw));
+                    }
+                    None => {
+                        self.attributes.remove(ATTR_RAW_TRACE_ID);
+                    }
+                }
+            }
+        }
+        if let Some(raw_sid) = raw_span_id {
+            let trimmed = raw_sid.trim();
+            if !trimmed.is_empty() {
+                let (sid, raw_opt) = SpanId::parse_lossless(trimmed);
+                self.span_id = sid;
+                match raw_opt {
+                    Some(raw) => {
+                        self.attributes
+                            .insert(ATTR_RAW_SPAN_ID.into(), JsonValue::String(raw));
+                    }
+                    None => {
+                        self.attributes.remove(ATTR_RAW_SPAN_ID);
+                    }
+                }
+            }
+        }
+        if let Some(raw_pid) = raw_parent_span_id {
+            let trimmed = raw_pid.trim();
+            if is_nil_uuid_or_zero_hex(trimmed) {
+                self.parent_span_id = None;
+                self.attributes.remove(ATTR_RAW_PARENT_SPAN_ID);
+            } else {
+                let (pid, raw_opt) = SpanId::parse_lossless(trimmed);
+                self.parent_span_id = Some(pid);
+                match raw_opt {
+                    Some(raw) => {
+                        self.attributes
+                            .insert(ATTR_RAW_PARENT_SPAN_ID.into(), JsonValue::String(raw));
+                    }
+                    None => {
+                        self.attributes.remove(ATTR_RAW_PARENT_SPAN_ID);
+                    }
+                }
+            }
+        }
+    }
+
+    #[inline]
+    pub fn raw_span_id(&self) -> Option<&str> {
+        self.attributes
+            .get(ATTR_RAW_SPAN_ID)
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+    }
+
+    #[inline]
+    pub fn raw_trace_id(&self) -> Option<&str> {
+        self.attributes
+            .get(ATTR_RAW_TRACE_ID)
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+    }
+
+    #[inline]
+    pub fn raw_parent_span_id(&self) -> Option<&str> {
+        self.attributes
+            .get(ATTR_RAW_PARENT_SPAN_ID)
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+    }
+
+    /// Return the exact lossless original `span_id` if non-canonical, else canonical 16-hex.
+    #[inline]
+    pub fn display_span_id(&self) -> Cow<'_, str> {
+        if let Some(raw) = self.raw_span_id() {
+            Cow::Borrowed(raw)
+        } else {
+            Cow::Owned(self.span_id.to_hex())
+        }
+    }
+
+    /// Return the exact lossless original `trace_id` if non-canonical, else canonical 32-hex.
+    #[inline]
+    pub fn display_trace_id(&self) -> Cow<'_, str> {
+        if let Some(raw) = self.raw_trace_id() {
+            Cow::Borrowed(raw)
+        } else {
+            Cow::Owned(self.trace_id.to_hex())
+        }
+    }
+
+    /// Return the exact lossless original `parent_span_id` if non-canonical, else canonical 16-hex.
+    #[inline]
+    pub fn display_parent_span_id(&self) -> Option<Cow<'_, str>> {
+        if let Some(raw) = self.raw_parent_span_id() {
+            Some(Cow::Borrowed(raw))
+        } else {
+            self.parent_span_id.map(|p| Cow::Owned(p.to_hex()))
+        }
+    }
+
+    /// Extract canonical tenant/project isolation scope from span attributes
+    /// (`project_id` > `tenant_id` > `org_id` > `workspace_id`, or `""` when untenant-scoped).
+    pub fn tenant_scope(&self) -> String {
+        for k in ["project_id", "tenant_id", "org_id", "workspace_id"] {
+            if let Some(val) = self.attributes.get(k) {
+                match val {
+                    JsonValue::String(s) if !s.trim().is_empty() => return s.trim().to_string(),
+                    JsonValue::Int(i) => return i.to_string(),
+                    _ => {}
+                }
+            }
+        }
+        String::new()
+    }
+
+    /// Build the canonical tenant-isolated, lossless-ID-safe LWW deduplication key for this span.
+    pub fn lww_key(&self) -> SpanLwwKey {
+        SpanLwwKey {
+            tenant_scope: self.tenant_scope(),
+            trace_id: self.trace_id,
+            span_id: self.span_id,
+            raw_span_id: self.raw_span_id().map(|s| s.to_string()),
+        }
+    }
+
+    /// Extract the LWW `_version` / `_peerdb_version` counter (0 when unversioned).
+    #[inline]
+    pub fn lww_version(&self) -> u64 {
+        self.attributes
+            .get("_version")
+            .and_then(|v| v.as_u64())
+            .or_else(|| {
+                self.attributes
+                    .get("_peerdb_version")
+                    .and_then(|v| v.as_u64())
+            })
+            .unwrap_or(0)
+    }
+
+    /// Return `true` when this span carries a truthy LWW soft-delete flag
+    /// (`is_deleted` or `_peerdb_is_deleted`).
+    #[inline]
+    pub fn is_lww_deleted(&self) -> bool {
+        self.attributes
+            .get("is_deleted")
+            .or_else(|| self.attributes.get("_peerdb_is_deleted"))
+            .and_then(parse_flexible_bool)
+            .unwrap_or(false)
+    }
+
+    /// Return `true` when this span carries any LWW versioning or soft-delete attributes.
+    #[inline]
+    pub fn has_lww_attrs(&self) -> bool {
+        self.attributes.contains_key("_version")
+            || self.attributes.contains_key("_peerdb_version")
+            || self.attributes.contains_key("is_deleted")
+            || self.attributes.contains_key("_peerdb_is_deleted")
+    }
+
+    /// Build a minimal compact tombstone row preserving ONLY identity, tenant scope, raw IDs,
+    /// timestamps, `_version`, and `is_deleted: true` (stripping all heavy payloads) so
+    /// cross-bucket compaction can retain winning tombstones at minimal storage cost until all
+    /// older time buckets are compacted or tombstone TTL expires.
+    pub fn compact_tombstone_copy(&self) -> Self {
+        let mut attrs = BTreeMap::new();
+        for k in ["project_id", "tenant_id", "org_id", "workspace_id"] {
+            if let Some(v) = self.attributes.get(k) {
+                attrs.insert(k.to_string(), v.clone());
+                break;
+            }
+        }
+        for k in [ATTR_RAW_TRACE_ID, ATTR_RAW_SPAN_ID, ATTR_RAW_PARENT_SPAN_ID] {
+            if let Some(v) = self.attributes.get(k) {
+                attrs.insert(k.to_string(), v.clone());
+            }
+        }
+        let ver = self.lww_version();
+        attrs.insert("_version".into(), JsonValue::Int(ver.min(i64::MAX as u64) as i64));
+        attrs.insert("is_deleted".into(), JsonValue::Bool(true));
+        Self {
+            trace_id: self.trace_id,
+            span_id: self.span_id,
+            parent_span_id: self.parent_span_id,
+            start_ns: self.start_ns,
+            end_ns: self.end_ns,
+            attributes: attrs,
+            ..Default::default()
+        }
+    }
+
+    /// Return canonical input text extracted either from `attributes["input"]` (FutureAGI / ClickHouse
+    /// `input` column) or joined `input_messages` contents.
+    pub fn input_text(&self) -> String {
+        if let Some(s) = self.attributes.get("input").and_then(|v| v.as_str()) {
+            return s.to_string();
+        }
+        if !self.input_messages.is_empty() {
+            return self
+                .input_messages
+                .iter()
+                .map(|m| m.content.as_str())
+                .filter(|c| !c.is_empty())
+                .collect::<Vec<_>>()
+                .join("\n");
+        }
+        String::new()
+    }
+
+    /// Encode compact binary representation for WAL & segment payloads (excludes raw interned bodies
+    /// when already stored in Merkle-DAG / ChunkStore, keeping WAL & segments compact).
+    pub fn encode_bin(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(256);
+        out.extend_from_slice(&self.trace_id.0);
+        out.extend_from_slice(&self.span_id.0);
+        match self.parent_span_id {
+            Some(p) => {
+                out.push(1);
+                out.extend_from_slice(&p.0);
+            }
+            None => out.push(0),
+        }
+        write_str(&self.session_id, &mut out);
+        write_str(&self.conversation_id, &mut out);
+        write_str(&self.user_id, &mut out);
+        write_str(&self.agent_name, &mut out);
+        write_str(&self.agent_version, &mut out);
+        write_str(&self.generation_id, &mut out);
+        write_str(&self.rollout_group_id, &mut out);
+        write_str(&self.embodiment_id, &mut out);
+        write_str(&self.name, &mut out);
+        write_str(&self.operation_name, &mut out);
+        out.push(self.kind as u8);
+        write_str(&self.provider, &mut out);
+        write_str(&self.model, &mut out);
+        varint::encode_u64(self.start_ns, &mut out);
+        varint::encode_u64(self.end_ns, &mut out);
+        out.push(self.status as u8);
+        write_str(&self.status_message, &mut out);
+        write_str(&self.finish_reason, &mut out);
+        varint::encode_u64(self.input_tokens, &mut out);
+        varint::encode_u64(self.output_tokens, &mut out);
+        varint::encode_u64(self.cache_read_tokens, &mut out);
+        varint::encode_u64(self.cache_write_tokens, &mut out);
+        varint::encode_u64(self.reasoning_tokens, &mut out);
+        out.extend_from_slice(&self.cost_usd.to_le_bytes());
+        varint::encode_u64(self.step_index as u64, &mut out);
+        write_str(&self.tool_name, &mut out);
+        write_str(&self.mcp_method, &mut out);
+        write_str(&self.mcp_resource_uri, &mut out);
+        write_opt_hash(self.context_dag_head, &mut out);
+        varint::encode_u64(self.context_depth as u64, &mut out);
+        write_opt_hash(self.output_blob_ref, &mut out);
+        write_opt_hash(self.tool_args_ref, &mut out);
+        write_opt_hash(self.tool_result_ref, &mut out);
+        write_str(&self.experiment_id, &mut out);
+        write_str(&self.dataset_item_id, &mut out);
+        match self.forked_from_trace {
+            Some(ft) => {
+                out.push(1);
+                out.extend_from_slice(&ft.0);
+                varint::encode_u64(self.forked_from_step.unwrap_or(0) as u64, &mut out);
+            }
+            None => out.push(0),
+        }
+        varint::encode_u64(self.tags.len() as u64, &mut out);
+        for t in &self.tags {
+            write_str(t, &mut out);
+        }
+        let attrs_json = JsonValue::Object(self.attributes.clone()).to_canonical_string();
+        write_str(&attrs_json, &mut out);
+        let events_json =
+            JsonValue::Array(self.events.iter().map(|e| e.to_json()).collect()).to_canonical_string();
+        write_str(&events_json, &mut out);
+        match &self.embedding {
+            Some(emb) => {
+                varint::encode_u64(emb.len() as u64, &mut out);
+                for &f in emb {
+                    out.extend_from_slice(&f.to_le_bytes());
+                }
+            }
+            None => varint::encode_u64(0, &mut out),
+        }
+        out
+    }
+
+    pub fn decode_bin(data: &[u8]) -> Result<Self> {
+        let mut pos = 0usize;
+        if data.len() < 25 {
+            return Err(DbError::Codec("truncated span binary header".into()));
+        }
+        let mut tid = [0u8; 16];
+        tid.copy_from_slice(&data[pos..pos + 16]);
+        pos += 16;
+        let mut sid = [0u8; 8];
+        sid.copy_from_slice(&data[pos..pos + 8]);
+        pos += 8;
+        let has_parent = read_u8(data, &mut pos)?;
+        let parent_span_id = if has_parent != 0 {
+            if pos + 8 > data.len() {
+                return Err(DbError::Codec("truncated parent_span_id".into()));
+            }
+            let mut p = [0u8; 8];
+            p.copy_from_slice(&data[pos..pos + 8]);
+            pos += 8;
+            Some(SpanId(p))
+        } else {
+            None
+        };
+        let session_id = read_str(data, &mut pos)?;
+        let conversation_id = read_str(data, &mut pos)?;
+        let user_id = read_str(data, &mut pos)?;
+        let agent_name = read_str(data, &mut pos)?;
+        let agent_version = read_str(data, &mut pos)?;
+        let generation_id = read_str(data, &mut pos)?;
+        let rollout_group_id = read_str(data, &mut pos)?;
+        let embodiment_id = read_str(data, &mut pos)?;
+        let name = read_str(data, &mut pos)?;
+        let operation_name = read_str(data, &mut pos)?;
+        let kind = SpanKind::from_u8(read_u8(data, &mut pos)?);
+        let provider = read_str(data, &mut pos)?;
+        let model = read_str(data, &mut pos)?;
+        let start_ns = varint::decode_u64(data, &mut pos)?;
+        let end_ns = varint::decode_u64(data, &mut pos)?;
+        let status = SpanStatus::from_u8(read_u8(data, &mut pos)?);
+        let status_message = read_str(data, &mut pos)?;
+        let finish_reason = read_str(data, &mut pos)?;
+        let input_tokens = varint::decode_u64(data, &mut pos)?;
+        let output_tokens = varint::decode_u64(data, &mut pos)?;
+        let cache_read_tokens = varint::decode_u64(data, &mut pos)?;
+        let cache_write_tokens = varint::decode_u64(data, &mut pos)?;
+        let reasoning_tokens = varint::decode_u64(data, &mut pos)?;
+        if pos + 8 > data.len() {
+            return Err(DbError::Codec("truncated cost_usd".into()));
+        }
+        let cost_usd = f64::from_le_bytes(data[pos..pos + 8].try_into().unwrap());
+        pos += 8;
+        let step_index = varint::decode_u64(data, &mut pos)? as u32;
+        let tool_name = read_str(data, &mut pos)?;
+        let mcp_method = read_str(data, &mut pos)?;
+        let mcp_resource_uri = read_str(data, &mut pos)?;
+        let context_dag_head = read_opt_hash(data, &mut pos)?;
+        let context_depth = varint::decode_u64(data, &mut pos)? as u32;
+        let output_blob_ref = read_opt_hash(data, &mut pos)?;
+        let tool_args_ref = read_opt_hash(data, &mut pos)?;
+        let tool_result_ref = read_opt_hash(data, &mut pos)?;
+        let experiment_id = read_str(data, &mut pos)?;
+        let dataset_item_id = read_str(data, &mut pos)?;
+        let has_fork = read_u8(data, &mut pos)?;
+        let (forked_from_trace, forked_from_step) = if has_fork != 0 {
+            if pos + 16 > data.len() {
+                return Err(DbError::Codec("truncated forked_from_trace".into()));
+            }
+            let mut ft = [0u8; 16];
+            ft.copy_from_slice(&data[pos..pos + 16]);
+            pos += 16;
+            let step = varint::decode_u64(data, &mut pos)? as u32;
+            (Some(TraceId(ft)), Some(step))
+        } else {
+            (None, None)
+        };
+        let tag_len = varint::decode_u64(data, &mut pos)? as usize;
+        let mut tags = Vec::with_capacity(tag_len);
+        for _ in 0..tag_len {
+            tags.push(read_str(data, &mut pos)?);
+        }
+        let attrs_str = read_str(data, &mut pos)?;
+        let attributes = if attrs_str.is_empty() || attrs_str == "{}" {
+            BTreeMap::new()
+        } else {
+            json::parse(&attrs_str)?
+                .as_object()
+                .cloned()
+                .unwrap_or_default()
+        };
+        let events_str = read_str(data, &mut pos)?;
+        let events = if events_str.is_empty() || events_str == "[]" {
+            Vec::new()
+        } else {
+            json::parse(&events_str)?
+                .as_array()
+                .map(|a| a.iter().filter_map(SpanEvent::from_json).collect())
+                .unwrap_or_default()
+        };
+        let emb_len = varint::decode_u64(data, &mut pos)? as usize;
+        let embedding = if emb_len > 0 {
+            if pos + emb_len * 4 > data.len() {
+                return Err(DbError::Codec("truncated embedding".into()));
+            }
+            let mut v = Vec::with_capacity(emb_len);
+            for _ in 0..emb_len {
+                v.push(f32::from_le_bytes(data[pos..pos + 4].try_into().unwrap()));
+                pos += 4;
+            }
+            Some(v)
+        } else {
+            None
+        };
+
+        Ok(Self {
+            trace_id: TraceId(tid),
+            span_id: SpanId(sid),
+            parent_span_id,
+            session_id,
+            conversation_id,
+            user_id,
+            agent_name,
+            agent_version,
+            generation_id,
+            rollout_group_id,
+            embodiment_id,
+            name,
+            operation_name,
+            kind,
+            provider,
+            model,
+            start_ns,
+            end_ns,
+            status,
+            status_message,
+            finish_reason,
+            input_tokens,
+            output_tokens,
+            cache_read_tokens,
+            cache_write_tokens,
+            reasoning_tokens,
+            cost_usd,
+            step_index,
+            tool_name,
+            mcp_method,
+            mcp_resource_uri,
+            context_dag_head,
+            context_depth,
+            output_blob_ref,
+            tool_args_ref,
+            tool_result_ref,
+            input_messages: Vec::new(),
+            output_text: String::new(),
+            tool_args: String::new(),
+            tool_result: String::new(),
+            experiment_id,
+            dataset_item_id,
+            forked_from_trace,
+            forked_from_step,
+            embedding,
+            tags,
+            attributes,
+            events,
+        })
+    }
+
+    pub fn to_json(&self) -> JsonValue {
+        let mut m = BTreeMap::new();
+        m.insert(
+            "trace_id".into(),
+            JsonValue::String(self.display_trace_id().into_owned()),
+        );
+        m.insert(
+            "span_id".into(),
+            JsonValue::String(self.display_span_id().into_owned()),
+        );
+        if let Some(p) = self.display_parent_span_id() {
+            m.insert("parent_span_id".into(), JsonValue::String(p.into_owned()));
+        }
+        m.insert("session_id".into(), JsonValue::String(self.session_id.clone()));
+        m.insert("conversation_id".into(), JsonValue::String(self.conversation_id.clone()));
+        m.insert("user_id".into(), JsonValue::String(self.user_id.clone()));
+        m.insert("agent_name".into(), JsonValue::String(self.agent_name.clone()));
+        m.insert("agent_version".into(), JsonValue::String(self.agent_version.clone()));
+        if !self.generation_id.is_empty() {
+            m.insert("generation_id".into(), JsonValue::String(self.generation_id.clone()));
+        }
+        if !self.rollout_group_id.is_empty() {
+            m.insert("rollout_group_id".into(), JsonValue::String(self.rollout_group_id.clone()));
+        }
+        if !self.embodiment_id.is_empty() {
+            m.insert("embodiment_id".into(), JsonValue::String(self.embodiment_id.clone()));
+        }
+        m.insert("name".into(), JsonValue::String(self.name.clone()));
+        m.insert("operation_name".into(), JsonValue::String(self.operation_name.clone()));
+        m.insert("kind".into(), JsonValue::String(self.kind.as_str().into()));
+        m.insert("provider".into(), JsonValue::String(self.provider.clone()));
+        m.insert("model".into(), JsonValue::String(self.model.clone()));
+        m.insert("start_ns".into(), JsonValue::Int(self.start_ns as i64));
+        m.insert("end_ns".into(), JsonValue::Int(self.end_ns as i64));
+        m.insert("duration_ms".into(), JsonValue::Float(self.duration_ms()));
+        m.insert("status".into(), JsonValue::String(self.status.as_str().into()));
+        if !self.status_message.is_empty() {
+            m.insert("status_message".into(), JsonValue::String(self.status_message.clone()));
+        }
+        if !self.finish_reason.is_empty() {
+            m.insert("finish_reason".into(), JsonValue::String(self.finish_reason.clone()));
+        }
+        m.insert("input_tokens".into(), JsonValue::Int(self.input_tokens as i64));
+        m.insert("output_tokens".into(), JsonValue::Int(self.output_tokens as i64));
+        m.insert("cache_read_tokens".into(), JsonValue::Int(self.cache_read_tokens as i64));
+        m.insert("cache_write_tokens".into(), JsonValue::Int(self.cache_write_tokens as i64));
+        m.insert("reasoning_tokens".into(), JsonValue::Int(self.reasoning_tokens as i64));
+        m.insert("cost_usd".into(), JsonValue::Float(self.cost_usd));
+        m.insert("step_index".into(), JsonValue::Int(self.step_index as i64));
+        if !self.tool_name.is_empty() {
+            m.insert("tool_name".into(), JsonValue::String(self.tool_name.clone()));
+        }
+        if !self.mcp_method.is_empty() {
+            m.insert("mcp_method".into(), JsonValue::String(self.mcp_method.clone()));
+        }
+        if !self.mcp_resource_uri.is_empty() {
+            m.insert("mcp_resource_uri".into(), JsonValue::String(self.mcp_resource_uri.clone()));
+        }
+        if let Some(h) = self.context_dag_head {
+            m.insert("context_dag_head".into(), JsonValue::String(h.to_hex()));
+            m.insert("context_depth".into(), JsonValue::Int(self.context_depth as i64));
+        }
+        if !self.input_messages.is_empty() {
+            m.insert(
+                "input_messages".into(),
+                JsonValue::Array(self.input_messages.iter().map(|c| c.to_json()).collect()),
+            );
+        }
+        if !self.output_text.is_empty() {
+            m.insert("output_text".into(), JsonValue::String(self.output_text.clone()));
+        }
+        if !self.tool_args.is_empty() {
+            m.insert("tool_args".into(), JsonValue::String(self.tool_args.clone()));
+        }
+        if !self.tool_result.is_empty() {
+            m.insert("tool_result".into(), JsonValue::String(self.tool_result.clone()));
+        }
+        if !self.experiment_id.is_empty() {
+            m.insert("experiment_id".into(), JsonValue::String(self.experiment_id.clone()));
+        }
+        if !self.dataset_item_id.is_empty() {
+            m.insert("dataset_item_id".into(), JsonValue::String(self.dataset_item_id.clone()));
+        }
+        if let Some(ft) = self.forked_from_trace {
+            m.insert("forked_from_trace".into(), JsonValue::String(ft.to_hex()));
+            if let Some(fs) = self.forked_from_step {
+                m.insert("forked_from_step".into(), JsonValue::Int(fs as i64));
+            }
+        }
+        if !self.tags.is_empty() {
+            m.insert(
+                "tags".into(),
+                JsonValue::Array(self.tags.iter().map(|t| JsonValue::String(t.clone())).collect()),
+            );
+        }
+        if !self.attributes.is_empty() {
+            let has_internal = self.attributes.keys().any(|k| is_internal_raw_id_attr(k));
+            if has_internal {
+                let public_attrs: BTreeMap<String, JsonValue> = self
+                    .attributes
+                    .iter()
+                    .filter(|(k, _)| !is_internal_raw_id_attr(k))
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect();
+                if !public_attrs.is_empty() {
+                    m.insert("attributes".into(), JsonValue::Object(public_attrs));
+                }
+            } else {
+                m.insert("attributes".into(), JsonValue::Object(self.attributes.clone()));
+            }
+        }
+        if !self.events.is_empty() {
+            m.insert(
+                "events".into(),
+                JsonValue::Array(self.events.iter().map(|e| e.to_json()).collect()),
+            );
+        }
+        if let Some(ref emb) = self.embedding {
+            m.insert(
+                "embedding".into(),
+                JsonValue::Array(emb.iter().map(|&f| JsonValue::Float(f as f64)).collect()),
+            );
+        }
+        JsonValue::Object(m)
+    }
+
+    #[allow(clippy::field_reassign_with_default)]
+    pub fn from_json(v: &JsonValue) -> Result<Self> {
+        let mut s = Span::default();
+        let first_non_empty_str = |keys: &[&str]| -> Option<&str> {
+            keys.iter()
+                .filter_map(|k| v.get(k).and_then(|x| x.as_str()).map(str::trim))
+                .find(|st| !st.is_empty())
+        };
+        let first_non_null = |keys: &[&str]| -> Option<&JsonValue> {
+            keys.iter()
+                .filter_map(|k| v.get(k))
+                .find(|val| !matches!(val, JsonValue::Null))
+        };
+        let (trace_id, raw_trace_id) = match first_non_empty_str(&["trace_id"]) {
+            Some(ts) => TraceId::parse_lossless(ts),
+            None => (TraceId::new_random(), None),
+        };
+        s.trace_id = trace_id;
+        let (span_id, raw_span_id) = match first_non_empty_str(&["span_id", "id"]) {
+            Some(ss) => SpanId::parse_lossless(ss),
+            None => (SpanId::new_random(), None),
+        };
+        s.span_id = span_id;
+        let mut raw_parent_span_id: Option<String> = None;
+        if let Some(ps) = first_non_empty_str(&["parent_span_id", "parent_id"])
+            && !is_nil_uuid_or_zero_hex(ps)
+        {
+            let (pid, raw_pid) = SpanId::parse_lossless(ps);
+            s.parent_span_id = Some(pid);
+            raw_parent_span_id = raw_pid;
+        }
+        if let Some(x) = first_non_empty_str(&["session_id", "trace_session_id"]) {
+            s.session_id = x.to_string();
+        }
+        if let Some(x) = v.get("conversation_id").and_then(|x| x.as_str()) {
+            s.conversation_id = x.to_string();
+        } else if !s.session_id.is_empty() {
+            s.conversation_id = s.session_id.clone();
+        }
+        if let Some(x) = first_non_empty_str(&["user_id", "end_user_id"]) {
+            s.user_id = x.to_string();
+        }
+        if let Some(x) = first_non_empty_str(&["agent_name", "service_name"]) {
+            s.agent_name = x.to_string();
+        }
+        if let Some(x) = v.get("agent_version").and_then(|x| x.as_str()) {
+            s.agent_version = x.to_string();
+        }
+        if let Some(x) = v.get("generation_id").and_then(|x| x.as_str()) {
+            s.generation_id = x.to_string();
+        }
+        if let Some(x) = v.get("rollout_group_id").and_then(|x| x.as_str()) {
+            s.rollout_group_id = x.to_string();
+        }
+        if let Some(x) = v.get("embodiment_id").and_then(|x| x.as_str()) {
+            s.embodiment_id = x.to_string();
+        }
+        if let Some(x) = v.get("name").and_then(|x| x.as_str()) {
+            s.name = x.to_string();
+        }
+        if let Some(x) = v.get("operation_name").and_then(|x| x.as_str()) {
+            s.operation_name = x.to_string();
+        }
+        if let Some(x) = first_non_empty_str(&["kind", "observation_type", "type"]) {
+            s.kind = SpanKind::from_str_loose(x);
+        }
+        if let Some(x) = first_non_empty_str(&["provider", "llm_provider"]) {
+            s.provider = x.to_string();
+        }
+        if let Some(x) = first_non_empty_str(&["model", "model_name"]) {
+            s.model = x.to_string();
+        }
+        // Faithful timestamp parsing: native `start_ns` first, then ClickHouse / ISO-8601 `start_time`
+        // (NEVER silently overwrite a provided `start_time` with `now()`!).
+        s.start_ns = parse_raw_ns_or_timestamp(v.get("start_ns"))
+            .or_else(|| v.get("start_time").and_then(parse_timestamp_to_ns))
+            .or_else(|| v.get("start_time_unix_nano").and_then(parse_timestamp_to_ns))
+            .or_else(|| v.get("timestamp").and_then(parse_timestamp_to_ns))
+            .unwrap_or_else(crate::model::ids::now_unix_nanos);
+        s.end_ns = parse_raw_ns_or_timestamp(v.get("end_ns"))
+            .or_else(|| v.get("end_time").and_then(parse_timestamp_to_ns))
+            .or_else(|| v.get("end_time_unix_nano").and_then(parse_timestamp_to_ns))
+            .or_else(|| {
+                first_non_null(&["latency_ms", "duration_ms"])
+                    .and_then(|x| x.as_f64())
+                    .map(|ms| s.start_ns.saturating_add((ms.max(0.0) * 1e6) as u64))
+            })
+            .unwrap_or(s.start_ns);
+        if let Some(st_val) = first_non_null(&["status", "status_code"]) {
+            if let Some(x) = st_val.as_str() {
+                s.status = SpanStatus::from_str_loose(x);
+            } else if let Some(code) = st_val.as_u64() {
+                s.status = SpanStatus::from_u8(code as u8);
+            }
+        }
+        if let Some(x) = v.get("status_message").and_then(|x| x.as_str()) {
+            s.status_message = x.to_string();
+        }
+        if let Some(x) = v.get("finish_reason").and_then(|x| x.as_str()) {
+            s.finish_reason = x.to_string();
+        }
+        s.input_tokens = first_non_null(&["input_tokens", "prompt_tokens"])
+            .and_then(|x| x.as_u64())
+            .unwrap_or(0);
+        s.output_tokens = first_non_null(&["output_tokens", "completion_tokens"])
+            .and_then(|x| x.as_u64())
+            .unwrap_or(0);
+        s.cache_read_tokens = v.get("cache_read_tokens").and_then(|x| x.as_u64()).unwrap_or(0);
+        s.cache_write_tokens = v.get("cache_write_tokens").and_then(|x| x.as_u64()).unwrap_or(0);
+        s.reasoning_tokens = v.get("reasoning_tokens").and_then(|x| x.as_u64()).unwrap_or(0);
+        s.cost_usd = first_non_null(&["cost_usd", "cost", "total_cost"])
+            .and_then(|x| x.as_f64())
+            .unwrap_or(0.0);
+        s.step_index = v.get("step_index").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
+        if let Some(x) = v.get("tool_name").and_then(|x| x.as_str()) {
+            s.tool_name = x.to_string();
+        }
+        if let Some(x) = v.get("mcp_method").and_then(|x| x.as_str()) {
+            s.mcp_method = x.to_string();
+        }
+        if let Some(x) = v.get("mcp_resource_uri").and_then(|x| x.as_str()) {
+            s.mcp_resource_uri = x.to_string();
+        }
+        if let Some(arr) = v.get("input_messages").and_then(|x| x.as_array()) {
+            s.input_messages = arr.iter().filter_map(ChatMessage::from_json).collect();
+        }
+        let mut parsed_input_attr: Option<String> = None;
+        if let Some(inp) = first_non_null(&["input", "input_text"]) {
+            let raw_input_str = match inp {
+                JsonValue::String(st) => st.clone(),
+                other => other.to_canonical_string(),
+            };
+            if !raw_input_str.is_empty() {
+                if s.input_messages.is_empty() {
+                    s.input_messages = parse_input_to_messages(inp, &raw_input_str);
+                }
+                parsed_input_attr = Some(raw_input_str);
+            }
+        }
+        if let Some(x) = first_non_null(&["output_text", "output"]) {
+            s.output_text = match x {
+                JsonValue::String(st) => st.clone(),
+                JsonValue::Null => String::new(),
+                other => other.to_canonical_string(),
+            };
+        }
+        if let Some(x) = v.get("tool_args") {
+            s.tool_args = match x {
+                JsonValue::String(st) => st.clone(),
+                JsonValue::Null => String::new(),
+                other => other.to_canonical_string(),
+            };
+        }
+        if let Some(x) = v.get("tool_result") {
+            s.tool_result = match x {
+                JsonValue::String(st) => st.clone(),
+                JsonValue::Null => String::new(),
+                other => other.to_canonical_string(),
+            };
+        }
+        if let Some(x) = v.get("experiment_id").and_then(|x| x.as_str()) {
+            s.experiment_id = x.to_string();
+        }
+        if let Some(x) = v.get("dataset_item_id").and_then(|x| x.as_str()) {
+            s.dataset_item_id = x.to_string();
+        }
+        if let Some(ft) = v.get("forked_from_trace").and_then(|x| x.as_str())
+            && !ft.is_empty() {
+                s.forked_from_trace = Some(TraceId::parse_flexible(ft)?);
+            }
+        s.forked_from_step = v.get("forked_from_step").and_then(|x| x.as_u64()).map(|u| u as u32);
+        if let Some(arr) = v.get("embedding").and_then(|x| x.as_array()) {
+            let emb: Vec<f32> = arr.iter().filter_map(|x| x.as_f64().map(|f| f as f32)).collect();
+            if !emb.is_empty() {
+                s.embedding = Some(emb);
+            }
+        }
+        if let Some(arr) = v.get("tags").and_then(|x| x.as_array()) {
+            s.tags = arr.iter().filter_map(|x| x.as_str().map(|st| st.to_string())).collect();
+        }
+        if let Some(obj) = v.get("attributes").and_then(|x| x.as_object()) {
+            s.attributes = obj.clone();
+        }
+        if let Some(inp_text) = parsed_input_attr {
+            s.attributes
+                .entry("input".into())
+                .or_insert(JsonValue::String(inp_text));
+        }
+
+        // Merge ClickHouse / FutureAGI `fi-collector` typed attribute maps cleanly into `s.attributes`:
+        if let Some(obj) = v.get("attrs_string").and_then(|x| x.as_object()) {
+            for (k, val) in obj {
+                if !matches!(val, JsonValue::Null) && !s.attributes.contains_key(k) {
+                    let sv = match val {
+                        JsonValue::String(st) => JsonValue::String(st.clone()),
+                        other => JsonValue::String(other.to_canonical_string()),
+                    };
+                    s.attributes.insert(k.clone(), sv);
+                }
+            }
+        }
+        if let Some(obj) = v.get("attrs_number").and_then(|x| x.as_object()) {
+            for (k, val) in obj {
+                if !matches!(val, JsonValue::Null) && !s.attributes.contains_key(k) {
+                    let nv = match val {
+                        JsonValue::Int(i) => JsonValue::Int(*i),
+                        JsonValue::Float(f) if f.is_finite() => JsonValue::Float(*f),
+                        JsonValue::String(st) => {
+                            if let Ok(i) = st.trim().parse::<i64>() {
+                                JsonValue::Int(i)
+                            } else if let Ok(f) = st.trim().parse::<f64>()
+                                && f.is_finite()
+                            {
+                                JsonValue::Float(f)
+                            } else {
+                                JsonValue::String(st.clone())
+                            }
+                        }
+                        other => other.clone(),
+                    };
+                    s.attributes.insert(k.clone(), nv);
+                }
+            }
+        }
+        if let Some(obj) = v.get("attrs_bool").and_then(|x| x.as_object()) {
+            for (k, val) in obj {
+                if !matches!(val, JsonValue::Null)
+                    && !s.attributes.contains_key(k)
+                    && let Some(b) = parse_flexible_bool(val)
+                {
+                    s.attributes.insert(k.clone(), JsonValue::Bool(b));
+                }
+            }
+        }
+        merge_object_or_json_str(&mut s.attributes, v.get("attributes_extra"), Some("attributes_extra"));
+        merge_object_or_json_str(&mut s.attributes, v.get("resource_attrs"), None);
+        merge_object_or_json_str(&mut s.attributes, v.get("metadata"), None);
+
+        // Promote FutureAGI / Langfuse / Multi-Tenant scope, prompt & gateway top-level JSON fields
+        // into canonical shredded attributes (zero breaking .tseg format change, full zonemap/RLS support!)
+        for (src_key, dst_key) in [
+            ("project_id", "project_id"),
+            ("tracer_project_id", "project_id"),
+            ("tenant_id", "tenant_id"),
+            ("org_id", "org_id"),
+            ("organization_id", "org_id"),
+            ("workspace_id", "workspace_id"),
+            ("service_name", "service_name"),
+            ("environment", "environment"),
+            ("prompt_name", "prompt_name"),
+            ("prompt_version", "prompt_version"),
+            ("prompt_version_id", "prompt_version"),
+            ("trace_name", "trace_name"),
+            ("ttft_ms", "ttft_ms"),
+            ("guardrail_triggered", "guardrail_triggered"),
+            ("guardrail_policy", "guardrail_policy"),
+            ("cache_hit", "cache_hit"),
+            ("fallback_used", "fallback_used"),
+        ] {
+            if let Some(val) = v.get(src_key)
+                && !matches!(val, JsonValue::Null)
+                && !s.attributes.contains_key(dst_key)
+            {
+                s.attributes.insert(dst_key.into(), val.clone());
+            }
+        }
+        // Preserve ClickHouse ReplacingMergeTree / PeerDB LWW versioning & soft-delete flags!
+        if let Some(ver) = first_non_null(&["_version", "_peerdb_version"])
+            .or_else(|| s.attributes.get("_peerdb_version"))
+            .and_then(|x| x.as_u64())
+        {
+            s.attributes
+                .insert("_version".into(), JsonValue::Int(ver.min(i64::MAX as u64) as i64));
+        }
+        if let Some(deleted) = first_non_null(&["is_deleted", "_peerdb_is_deleted"])
+            .or_else(|| s.attributes.get("_peerdb_is_deleted"))
+            .and_then(parse_flexible_bool)
+        {
+            s.attributes
+                .insert("is_deleted".into(), JsonValue::Bool(deleted));
+        }
+        // Store lossless original raw IDs ONLY when non-canonical (ZERO overhead for OTel hex!).
+        if let Some(raw_tid) = raw_trace_id {
+            s.attributes
+                .insert(ATTR_RAW_TRACE_ID.into(), JsonValue::String(raw_tid));
+        } else if first_non_empty_str(&["trace_id"]).is_some() {
+            s.attributes.remove(ATTR_RAW_TRACE_ID);
+        }
+        if let Some(raw_sid) = raw_span_id {
+            s.attributes
+                .insert(ATTR_RAW_SPAN_ID.into(), JsonValue::String(raw_sid));
+        } else if first_non_empty_str(&["span_id", "id"]).is_some() {
+            s.attributes.remove(ATTR_RAW_SPAN_ID);
+        }
+        if let Some(raw_pid) = raw_parent_span_id {
+            s.attributes
+                .insert(ATTR_RAW_PARENT_SPAN_ID.into(), JsonValue::String(raw_pid));
+        } else if first_non_empty_str(&["parent_span_id", "parent_id"]).is_some() {
+            s.attributes.remove(ATTR_RAW_PARENT_SPAN_ID);
+        }
+        if let Some(arr) = v.get("events").and_then(|x| x.as_array()) {
+            s.events = arr.iter().filter_map(SpanEvent::from_json).collect();
+        }
+        Ok(s)
+    }
+}
+
+/// Pure-Rust ISO-8601 / ClickHouse `DateTime64` / numeric epoch timestamp parser returning Unix nanoseconds.
+///
+/// Accepts:
+/// - ClickHouse `DateTime64` / `DateTime`: `"2026-06-06 12:34:56.789123"`, `"2026-06-06 12:34:56"`
+/// - ISO-8601 / RFC 3339: `"2026-06-06T12:34:56.789Z"`, `"2026-06-06T12:34:56.789123+05:30"`, `"2026-06-06"`
+/// - Numeric epoch seconds / milliseconds / microseconds / nanoseconds (JSON number or numeric string)
+pub fn parse_timestamp_to_ns(v: &JsonValue) -> Option<u64> {
+    match v {
+        JsonValue::Int(i) if *i >= 0 => scale_epoch_u64_to_ns(*i as u64),
+        JsonValue::Float(f) if f.is_finite() && *f >= 0.0 => scale_epoch_f64_to_ns(*f),
+        JsonValue::String(s) => parse_timestamp_str_to_ns(s),
+        _ => None,
+    }
+}
+
+/// Parse an ISO-8601, ClickHouse `DateTime64`, or numeric epoch string into Unix nanoseconds.
+pub fn parse_timestamp_str_to_ns(raw: &str) -> Option<u64> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+
+    // Fast path: purely numeric epoch string (integer or decimal seconds/ms/us/ns)
+    if s.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
+        if let Some((int_part, frac_part)) = s.split_once('.') {
+            if frac_part.contains('.') || int_part.is_empty() {
+                return None;
+            }
+            let whole = int_part.parse::<u64>().ok()?;
+            let frac_ns = parse_fractional_nanos(frac_part)?;
+            if whole < 10_000_000_000 {
+                return whole
+                    .checked_mul(1_000_000_000)?
+                    .checked_add(frac_ns);
+            }
+            // Sub-millisecond/microsecond decimal epoch fallback
+            let f = s.parse::<f64>().ok()?;
+            return scale_epoch_f64_to_ns(f);
+        } else {
+            let u = s.parse::<u64>().ok()?;
+            return scale_epoch_u64_to_ns(u);
+        }
+    }
+
+    // ISO-8601 / ClickHouse DateTime64: `YYYY-MM-DD[T| ]HH:MM:SS[.frac][Z|+HH:MM|-HH:MM|+HHMM|-HHMM|+HH|-HH]`
+    let bytes = s.as_bytes();
+    if bytes.len() < 10 || bytes[4] != b'-' || bytes[7] != b'-' {
+        return None;
+    }
+    let year: i64 = s[0..4].parse().ok()?;
+    let month: u32 = s[5..7].parse().ok()?;
+    let day: u32 = s[8..10].parse().ok()?;
+    if !(1..=12).contains(&month) || day < 1 || day > days_in_month(year, month) {
+        return None;
+    }
+
+    let (hour, minute, second, nanos, tz_offset_secs) = if bytes.len() == 10 {
+        (0u32, 0u32, 0u32, 0u64, 0i64)
+    } else {
+        if bytes.len() < 19 || (bytes[10] != b'T' && bytes[10] != b't' && bytes[10] != b' ') {
+            return None;
+        }
+        if bytes[13] != b':' || bytes[16] != b':' {
+            return None;
+        }
+        let hour: u32 = s[11..13].parse().ok()?;
+        let minute: u32 = s[14..16].parse().ok()?;
+        let second: u32 = s[17..19].parse().ok()?;
+        if hour > 23 || minute > 59 || second > 60 {
+            return None;
+        }
+
+        let mut rest = &s[19..];
+        let mut nanos = 0u64;
+        if let Some(after_dot) = rest.strip_prefix('.') {
+            let frac_len = after_dot
+                .bytes()
+                .take_while(|b| b.is_ascii_digit())
+                .count();
+            if frac_len == 0 {
+                return None;
+            }
+            nanos = parse_fractional_nanos(&after_dot[..frac_len])?;
+            rest = &after_dot[frac_len..];
+        }
+
+        let rest = rest.trim();
+        let tz_offset_secs = if rest.is_empty() || rest.eq_ignore_ascii_case("Z") {
+            0i64
+        } else if let Some(sign_char) = rest.as_bytes().first().copied()
+            && (sign_char == b'+' || sign_char == b'-')
+        {
+            let sign: i64 = if sign_char == b'+' { 1 } else { -1 };
+            let tz = &rest[1..];
+            let (tzh, tzm): (i64, i64) = if let Some((h_s, m_s)) = tz.split_once(':') {
+                if h_s.len() != 2 || m_s.len() != 2 {
+                    return None;
+                }
+                (h_s.parse().ok()?, m_s.parse().ok()?)
+            } else if tz.len() == 4 {
+                (tz[0..2].parse().ok()?, tz[2..4].parse().ok()?)
+            } else if tz.len() == 2 {
+                (tz.parse().ok()?, 0)
+            } else {
+                return None;
+            };
+            if !(0..=23).contains(&tzh) || !(0..=59).contains(&tzm) {
+                return None;
+            }
+            sign * (tzh * 3600 + tzm * 60)
+        } else {
+            return None;
+        };
+        (hour, minute, second, nanos, tz_offset_secs)
+    };
+
+    let days = days_from_civil(year, month, day);
+    let local_secs = days
+        .checked_mul(86_400)?
+        .checked_add((hour as i64) * 3600 + (minute as i64) * 60 + (second.min(59) as i64))?;
+    let utc_secs = local_secs.checked_sub(tz_offset_secs)?;
+    if utc_secs < 0 {
+        return None;
+    }
+    let extra_leap = if second == 60 { 1_000_000_000u64 } else { 0 };
+    (utc_secs as u64)
+        .checked_mul(1_000_000_000)?
+        .checked_add(nanos)?
+        .checked_add(extra_leap)
+}
+
+fn parse_raw_ns_or_timestamp(opt: Option<&JsonValue>) -> Option<u64> {
+    let val = opt?;
+    match val {
+        JsonValue::Int(i) if *i >= 0 => Some(*i as u64),
+        JsonValue::Float(f) if f.is_finite() && *f >= 0.0 => Some(*f as u64),
+        JsonValue::String(s) => {
+            let t = s.trim();
+            if t.is_empty() {
+                return None;
+            }
+            if t.bytes().all(|b| b.is_ascii_digit()) {
+                t.parse::<u64>().ok()
+            } else {
+                parse_timestamp_str_to_ns(t)
+            }
+        }
+        _ => None,
+    }
+}
+
+fn scale_epoch_u64_to_ns(u: u64) -> Option<u64> {
+    if u == 0 {
+        Some(0)
+    } else if u < 10_000_000_000 {
+        // Epoch seconds (up to year 2286)
+        u.checked_mul(1_000_000_000)
+    } else if u < 10_000_000_000_000 {
+        // Epoch milliseconds
+        u.checked_mul(1_000_000)
+    } else if u < 10_000_000_000_000_000 {
+        // Epoch microseconds
+        u.checked_mul(1_000)
+    } else {
+        // Epoch nanoseconds
+        Some(u)
+    }
+}
+
+fn scale_epoch_f64_to_ns(f: f64) -> Option<u64> {
+    if !f.is_finite() || f < 0.0 {
+        return None;
+    }
+    if f == 0.0 {
+        Some(0)
+    } else if f < 1e10 {
+        Some((f * 1e9).round() as u64)
+    } else if f < 1e13 {
+        Some((f * 1e6).round() as u64)
+    } else if f < 1e16 {
+        Some((f * 1e3).round() as u64)
+    } else {
+        Some(f.round() as u64)
+    }
+}
+
+fn parse_fractional_nanos(digits: &str) -> Option<u64> {
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let mut ns = 0u64;
+    let mut scale = 100_000_000u64;
+    for b in digits.bytes().take(9) {
+        ns += ((b - b'0') as u64) * scale;
+        scale /= 10;
+    }
+    Some(ns)
+}
+
+fn is_leap_year(year: i64) -> bool {
+    (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0)
+}
+
+fn days_in_month(year: i64, month: u32) -> u32 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if is_leap_year(year) {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 0,
+    }
+}
+
+/// Howard Hinnant's exact Gregorian civil date -> days since 1970-01-01.
+fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = y.div_euclid(400);
+    let yoe = (y - era * 400) as u64;
+    let m = month as u64;
+    let d = day as u64;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + (doe as i64) - 719_468
+}
+
+pub(crate) fn parse_flexible_bool(v: &JsonValue) -> Option<bool> {
+    match v {
+        JsonValue::Bool(b) => Some(*b),
+        JsonValue::Int(i) => Some(*i != 0),
+        JsonValue::Float(f) if f.is_finite() => Some(*f != 0.0),
+        JsonValue::String(s) => match s.trim().to_ascii_lowercase().as_str() {
+            "true" | "1" | "yes" | "t" => Some(true),
+            "false" | "0" | "no" | "f" => Some(false),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+pub(crate) fn is_nil_uuid_or_zero_hex(s: &str) -> bool {
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let mut saw_hex = false;
+    for b in trimmed.bytes() {
+        if b == b'-' {
+            continue;
+        }
+        if b != b'0' {
+            return false;
+        }
+        saw_hex = true;
+    }
+    saw_hex
+}
+
+fn parse_input_to_messages(val: &JsonValue, raw_str: &str) -> Vec<ChatMessage> {
+    if let Some(arr) = val.as_array() {
+        let msgs: Vec<ChatMessage> = arr
+            .iter()
+            .filter(|it| it.get("role").is_some() || it.get("content").is_some())
+            .filter_map(ChatMessage::from_json)
+            .collect();
+        if !msgs.is_empty() {
+            return msgs;
+        }
+    } else if let JsonValue::String(st) = val {
+        let trimmed = st.trim();
+        if trimmed.starts_with('[')
+            && let Ok(JsonValue::Array(arr)) = json::parse(trimmed)
+        {
+            let msgs: Vec<ChatMessage> = arr
+                .iter()
+                .filter(|it| it.get("role").is_some() || it.get("content").is_some())
+                .filter_map(ChatMessage::from_json)
+                .collect();
+            if !msgs.is_empty() {
+                return msgs;
+            }
+        }
+    }
+    vec![ChatMessage::new("user", raw_str.to_string())]
+}
+
+fn merge_object_or_json_str(
+    dst: &mut BTreeMap<String, JsonValue>,
+    src: Option<&JsonValue>,
+    fallback_key: Option<&str>,
+) {
+    let Some(val) = src else {
+        return;
+    };
+    match val {
+        JsonValue::Object(obj) => {
+            for (k, v) in obj {
+                if !matches!(v, JsonValue::Null) && !dst.contains_key(k) {
+                    dst.insert(k.clone(), v.clone());
+                }
+            }
+        }
+        JsonValue::String(s) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() || trimmed == "{}" {
+                return;
+            }
+            if trimmed.starts_with('{')
+                && let Ok(JsonValue::Object(obj)) = json::parse(trimmed)
+            {
+                for (k, v) in obj {
+                    if !matches!(v, JsonValue::Null) && !dst.contains_key(&k) {
+                        dst.insert(k, v);
+                    }
+                }
+                return;
+            }
+            if let Some(fk) = fallback_key
+                && !dst.contains_key(fk)
+            {
+                dst.insert(fk.to_string(), JsonValue::String(trimmed.to_string()));
+            }
+        }
+        _ => {}
+    }
+}
+
+pub(crate) fn write_str(s: &str, out: &mut Vec<u8>) {
+    varint::encode_u64(s.len() as u64, out);
+    out.extend_from_slice(s.as_bytes());
+}
+
+pub(crate) fn read_str(data: &[u8], pos: &mut usize) -> Result<String> {
+    let len = varint::decode_u64(data, pos)? as usize;
+    if *pos + len > data.len() {
+        return Err(DbError::Codec("truncated string field".into()));
+    }
+    let s = String::from_utf8(data[*pos..*pos + len].to_vec())
+        .map_err(|e| DbError::Codec(format!("invalid utf8: {e}")))?;
+    *pos += len;
+    Ok(s)
+}
+
+pub(crate) fn read_u8(data: &[u8], pos: &mut usize) -> Result<u8> {
+    if *pos >= data.len() {
+        return Err(DbError::Codec("unexpected EOF reading u8".into()));
+    }
+    let v = data[*pos];
+    *pos += 1;
+    Ok(v)
+}
+
+pub(crate) fn write_opt_hash(h: Option<Hash256>, out: &mut Vec<u8>) {
+    match h {
+        Some(hash) => {
+            out.push(1);
+            out.extend_from_slice(&hash.0);
+        }
+        None => out.push(0),
+    }
+}
+
+pub(crate) fn read_opt_hash(data: &[u8], pos: &mut usize) -> Result<Option<Hash256>> {
+    let flag = read_u8(data, pos)?;
+    if flag == 0 {
+        return Ok(None);
+    }
+    if *pos + 32 > data.len() {
+        return Err(DbError::Codec("truncated Hash256".into()));
+    }
+    let mut arr = [0u8; 32];
+    arr.copy_from_slice(&data[*pos..*pos + 32]);
+    *pos += 32;
+    Ok(Some(Hash256(arr)))
+}

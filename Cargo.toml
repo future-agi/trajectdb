@@ -1,0 +1,41 @@
+[package]
+name = "trajectdb"
+version = "1.0.1"
+edition = "2024"
+rust-version = "1.88"
+description = "Frontier-lab production Rust database for AI agent telemetry, Merkle-DAG trajectories, RLVR/evals, voice/multimodal streams, mTLS Raft control plane, and S3-primary stateless compute."
+license = "Apache-2.0"
+
+[lib]
+name = "trajectdb"
+path = "src/lib.rs"
+
+[[bin]]
+name = "trajectdb"
+path = "src/bin/trajectdb.rs"
+
+# Production frontier-lab foundations (v0.2):
+# Core storage engine, WAL, Merkle-DAG, columnar shredded store, BM25, HNSW, SQL/ATQL parser/executor,
+# RLVR engine, and Raft consensus are built from scratch in Rust; audited industry crates provide
+# NIST AES-256-GCM + HKDF-SHA256 envelope crypto, TLS 1.3/mTLS (rustls + ring), Zstandard compression,
+# and official Apache Arrow IPC + streaming Zstd Parquet v2 interoperability.
+[dependencies]
+aes-gcm = "0.10"
+hkdf = "0.12"
+sha2 = "0.10"
+getrandom = "0.2"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+arrow-array = "60"
+arrow-schema = "60"
+arrow-ipc = "60"
+bytes = "1"
+parquet = { version = "60", default-features = false, features = ["arrow", "zstd", "snap", "flate2-zlib-rs"] }
+
+[dev-dependencies]
+rcgen = "0.13"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = false
