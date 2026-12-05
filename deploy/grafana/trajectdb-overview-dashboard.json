@@ -1,0 +1,570 @@
+{
+  "annotations": {
+    "list": [
+      {
+        "builtIn": 1,
+        "datasource": {
+          "type": "grafana",
+          "uid": "-- Grafana --"
+        },
+        "enable": true,
+        "hide": true,
+        "iconColor": "rgba(0, 211, 255, 1)",
+        "name": "Annotations & Alerts",
+        "type": "dashboard"
+      }
+    ]
+  },
+  "description": "TrajectDB Enterprise AI Agent Telemetry, Evaluation Quality, Cost/Token Burn, and Storage Reliability Overview (PGwire SQL + Prometheus /metrics)",
+  "editable": true,
+  "fiscalYearStartMonth": 0,
+  "graphTooltip": 1,
+  "id": null,
+  "links": [],
+  "liveNow": false,
+  "panels": [
+    {
+      "collapsed": false,
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 0 },
+      "id": 100,
+      "title": "Executive AI Agent Telemetry & Evaluation KPIs (TrajectDB PGwire SQL)",
+      "type": "row"
+    },
+    {
+      "datasource": { "type": "postgres", "uid": "trajectdb-pgwire" },
+      "fieldConfig": {
+        "defaults": {
+          "color": { "mode": "thresholds" },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [{ "color": "blue", "value": null }]
+          },
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "gridPos": { "h": 4, "w": 4, "x": 0, "y": 1 },
+      "id": 1,
+      "options": {
+        "colorMode": "value",
+        "graphMode": "none",
+        "justifyMode": "auto",
+        "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false }
+      },
+      "targets": [
+        {
+          "datasource": { "type": "postgres", "uid": "trajectdb-pgwire" },
+          "editorMode": "code",
+          "format": "table",
+          "rawQuery": true,
+          "rawSql": "SELECT COUNT(*) AS total_spans FROM spans",
+          "refId": "A"
+        }
+      ],
+      "title": "Total Spans",
+      "type": "stat"
+    },
+    {
+      "datasource": { "type": "postgres", "uid": "trajectdb-pgwire" },
+      "fieldConfig": {
+        "defaults": {
+          "color": { "mode": "thresholds" },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [{ "color": "purple", "value": null }]
+          },
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "gridPos": { "h": 4, "w": 4, "x": 4, "y": 1 },
+      "id": 2,
+      "options": {
+        "colorMode": "value",
+        "graphMode": "none",
+        "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false }
+      },
+      "targets": [
+        {
+          "datasource": { "type": "postgres", "uid": "trajectdb-pgwire" },
+          "editorMode": "code",
+          "format": "table",
+          "rawQuery": true,
+          "rawSql": "SELECT COUNT(*) AS total_traces FROM traces",
+          "refId": "A"
+        }
+      ],
+      "title": "Total Traces",
+      "type": "stat"
+    },
+    {
+      "datasource": { "type": "postgres", "uid": "trajectdb-pgwire" },
+      "fieldConfig": {
+        "defaults": {
+          "color": { "mode": "thresholds" },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [{ "color": "semi-dark-orange", "value": null }]
+          },
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "gridPos": { "h": 4, "w": 4, "x": 8, "y": 1 },
+      "id": 3,
+      "options": {
+        "colorMode": "value",
+        "graphMode": "none",
+        "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false }
+      },
+      "targets": [
+        {
+          "datasource": { "type": "postgres", "uid": "trajectdb-pgwire" },
+          "editorMode": "code",
+          "format": "table",
+          "rawQuery": true,
+          "rawSql": "SELECT SUM(input_tokens) + SUM(output_tokens) AS total_tokens FROM spans",
+          "refId": "A"
+        }
+      ],
+      "title": "Total Token Burn",
+      "type": "stat"
+    },
+    {
+      "datasource": { "type": "postgres", "uid": "trajectdb-pgwire" },
+      "fieldConfig": {
+        "defaults": {
+          "color": { "mode": "thresholds" },
+          "decimals": 4,
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "green", "value": null },
+              { "color": "yellow", "value": 100 },
+              { "color": "red", "value": 1000 }
+            ]
+          },
+          "unit": "currencyUSD"
+        },
+        "overrides": []
+      },
+      "gridPos": { "h": 4, "w": 4, "x": 12, "y": 1 },
+      "id": 4,
+      "options": {
+        "colorMode": "value",
+        "graphMode": "none",
+        "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false }
+      },
+      "targets": [
+        {
+          "datasource": { "type": "postgres", "uid": "trajectdb-pgwire" },
+          "editorMode": "code",
+          "format": "table",
+          "rawQuery": true,
+          "rawSql": "SELECT SUM(cost_usd) AS total_cost_usd FROM spans",
+          "refId": "A"
+        }
+      ],
+      "title": "Total LLM Cost (USD)",
+      "type": "stat"
+    },
+    {
+      "datasource": { "type": "postgres", "uid": "trajectdb-pgwire" },
+      "fieldConfig": {
+        "defaults": {
+          "color": { "mode": "thresholds" },
+          "decimals": 2,
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "green", "value": null },
+              { "color": "yellow", "value": 2 },
+              { "color": "red", "value": 5 }
+            ]
+          },
+          "unit": "percent"
+        },
+        "overrides": []
+      },
+      "gridPos": { "h": 4, "w": 4, "x": 16, "y": 1 },
+      "id": 5,
+      "options": {
+        "colorMode": "background",
+        "graphMode": "none",
+        "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false }
+      },
+      "targets": [
+        {
+          "datasource": { "type": "postgres", "uid": "trajectdb-pgwire" },
+          "editorMode": "code",
+          "format": "table",
+          "rawQuery": true,
+          "rawSql": "SELECT 100.0 * COUNT_IF(status = 'ERROR') / COUNT(*) AS error_rate_pct FROM spans",
+          "refId": "A"
+        }
+      ],
+      "title": "Span Error Rate (%)",
+      "type": "stat"
+    },
+    {
+      "datasource": { "type": "postgres", "uid": "trajectdb-pgwire" },
+      "fieldConfig": {
+        "defaults": {
+          "color": { "mode": "thresholds" },
+          "decimals": 2,
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "red", "value": null },
+              { "color": "yellow", "value": 80 },
+              { "color": "green", "value": 92 }
+            ]
+          },
+          "unit": "percent"
+        },
+        "overrides": []
+      },
+      "gridPos": { "h": 4, "w": 4, "x": 20, "y": 1 },
+      "id": 6,
+      "options": {
+        "colorMode": "background",
+        "graphMode": "none",
+        "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false }
+      },
+      "targets": [
+        {
+          "datasource": { "type": "postgres", "uid": "trajectdb-pgwire" },
+          "editorMode": "code",
+          "format": "table",
+          "rawQuery": true,
+          "rawSql": "SELECT 100.0 * COUNT_IF(value_bool = true) / COUNT(*) AS eval_pass_rate_pct FROM scores",
+          "refId": "A"
+        }
+      ],
+      "title": "Eval Pass Rate (%)",
+      "type": "stat"
+    },
+    {
+      "collapsed": false,
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 5 },
+      "id": 101,
+      "title": "Throughput & P50 / P95 / P99 Latency (TrajectDB SQL)",
+      "type": "row"
+    },
+    {
+      "datasource": { "type": "postgres", "uid": "trajectdb-pgwire" },
+      "fieldConfig": {
+        "defaults": {
+          "custom": { "drawStyle": "bars", "fillOpacity": 60, "lineWidth": 1 },
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 6 },
+      "id": 7,
+      "options": {
+        "legend": { "displayMode": "list", "placement": "bottom" },
+        "tooltip": { "mode": "multi" }
+      },
+      "targets": [
+        {
+          "datasource": { "type": "postgres", "uid": "trajectdb-pgwire" },
+          "editorMode": "code",
+          "format": "time_series",
+          "rawQuery": true,
+          "rawSql": "SELECT DATE_TRUNC('minute', start_ns) AS time_bucket_ns, COUNT(*) AS spans_per_min, COUNT_IF(status = 'ERROR') AS error_spans FROM spans GROUP BY 1 ORDER BY 1 ASC",
+          "refId": "A"
+        }
+      ],
+      "title": "Span Throughput & Errors per Minute",
+      "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "postgres", "uid": "trajectdb-pgwire" },
+      "fieldConfig": {
+        "defaults": {
+          "custom": { "drawStyle": "line", "fillOpacity": 15, "lineWidth": 2 },
+          "unit": "ms"
+        },
+        "overrides": []
+      },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 6 },
+      "id": 8,
+      "options": {
+        "legend": { "displayMode": "table", "placement": "bottom" },
+        "tooltip": { "mode": "multi" }
+      },
+      "targets": [
+        {
+          "datasource": { "type": "postgres", "uid": "trajectdb-pgwire" },
+          "editorMode": "code",
+          "format": "time_series",
+          "rawQuery": true,
+          "rawSql": "SELECT DATE_TRUNC('minute', start_ns) AS time_bucket_ns, P50(duration_ms) AS p50_ms, P95(duration_ms) AS p95_ms, P99(duration_ms) AS p99_ms FROM spans GROUP BY 1 ORDER BY 1 ASC",
+          "refId": "A"
+        }
+      ],
+      "title": "Span Latency Percentiles (P50 / P95 / P99 ms)",
+      "type": "timeseries"
+    },
+    {
+      "collapsed": false,
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 14 },
+      "id": 102,
+      "title": "Token/Cost Burn, Top Failing Models/Agents & User Analytics",
+      "type": "row"
+    },
+    {
+      "datasource": { "type": "postgres", "uid": "trajectdb-pgwire" },
+      "fieldConfig": {
+        "defaults": { "custom": { "align": "auto" } },
+        "overrides": [
+          {
+            "matcher": { "id": "byName", "options": "cost_usd" },
+            "properties": [{ "id": "unit", "value": "currencyUSD" }]
+          },
+          {
+            "matcher": { "id": "byName", "options": "p95_ms" },
+            "properties": [{ "id": "unit", "value": "ms" }]
+          }
+        ]
+      },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 15 },
+      "id": 9,
+      "options": { "showHeader": true, "sortBy": [{ "desc": true, "displayName": "cost_usd" }] },
+      "targets": [
+        {
+          "datasource": { "type": "postgres", "uid": "trajectdb-pgwire" },
+          "editorMode": "code",
+          "format": "table",
+          "rawQuery": true,
+          "rawSql": "SELECT model, COUNT(*) AS spans, SUM(input_tokens) AS input_tokens, SUM(output_tokens) AS output_tokens, SUM(cost_usd) AS cost_usd, P50(duration_ms) AS p50_ms, P95(duration_ms) AS p95_ms, P99(duration_ms) AS p99_ms FROM spans GROUP BY model ORDER BY cost_usd DESC",
+          "refId": "A"
+        }
+      ],
+      "title": "Token Burn, Cost & Latency by Model",
+      "type": "table"
+    },
+    {
+      "datasource": { "type": "postgres", "uid": "trajectdb-pgwire" },
+      "fieldConfig": {
+        "defaults": { "custom": { "align": "auto" } },
+        "overrides": []
+      },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 15 },
+      "id": 10,
+      "options": { "showHeader": true },
+      "targets": [
+        {
+          "datasource": { "type": "postgres", "uid": "trajectdb-pgwire" },
+          "editorMode": "code",
+          "format": "table",
+          "rawQuery": true,
+          "rawSql": "SELECT model, agent_name, COUNT(*) AS error_spans, AVG(duration_ms) AS avg_error_ms, SUM(cost_usd) AS error_cost_usd FROM spans WHERE status = 'ERROR' GROUP BY model, agent_name ORDER BY error_spans DESC LIMIT 20",
+          "refId": "A"
+        }
+      ],
+      "title": "Top Failing Models & Agents",
+      "type": "table"
+    },
+    {
+      "datasource": { "type": "postgres", "uid": "trajectdb-pgwire" },
+      "fieldConfig": {
+        "defaults": { "custom": { "align": "auto" } },
+        "overrides": [
+          {
+            "matcher": { "id": "byName", "options": "total_cost_usd" },
+            "properties": [{ "id": "unit", "value": "currencyUSD" }]
+          }
+        ]
+      },
+      "gridPos": { "h": 7, "w": 12, "x": 0, "y": 23 },
+      "id": 11,
+      "options": { "showHeader": true },
+      "targets": [
+        {
+          "datasource": { "type": "postgres", "uid": "trajectdb-pgwire" },
+          "editorMode": "code",
+          "format": "table",
+          "rawQuery": true,
+          "rawSql": "SELECT user_id, trace_count, span_count, total_cost_usd, pass_rate FROM users ORDER BY total_cost_usd DESC LIMIT 20",
+          "refId": "A"
+        }
+      ],
+      "title": "Top Users by Cost Burn & Eval Pass Rate",
+      "type": "table"
+    },
+    {
+      "datasource": { "type": "postgres", "uid": "trajectdb-pgwire" },
+      "fieldConfig": {
+        "defaults": { "custom": { "align": "auto" } },
+        "overrides": []
+      },
+      "gridPos": { "h": 7, "w": 12, "x": 12, "y": 23 },
+      "id": 12,
+      "options": { "showHeader": true },
+      "targets": [
+        {
+          "datasource": { "type": "postgres", "uid": "trajectdb-pgwire" },
+          "editorMode": "code",
+          "format": "table",
+          "rawQuery": true,
+          "rawSql": "SELECT name AS evaluator, COUNT(*) AS evals, AVG(value_num) AS avg_score, 100.0 * COUNT_IF(value_bool = true) / COUNT(*) AS pass_rate_pct FROM scores GROUP BY name ORDER BY evals DESC",
+          "refId": "A"
+        }
+      ],
+      "title": "Evaluation Quality & Pass Rate by Scorer",
+      "type": "table"
+    },
+    {
+      "datasource": { "type": "postgres", "uid": "trajectdb-pgwire" },
+      "fieldConfig": {
+        "defaults": { "custom": { "align": "auto" } },
+        "overrides": []
+      },
+      "gridPos": { "h": 7, "w": 24, "x": 0, "y": 30 },
+      "id": 13,
+      "options": { "showHeader": true },
+      "targets": [
+        {
+          "datasource": { "type": "postgres", "uid": "trajectdb-pgwire" },
+          "editorMode": "code",
+          "format": "table",
+          "rawQuery": true,
+          "rawSql": "SELECT trace_id, user_id, agent_name, span_count, duration_ms, cost_usd, error_count, status FROM traces ORDER BY duration_ms DESC LIMIT 25",
+          "refId": "A"
+        }
+      ],
+      "title": "Slowest & Highest-Impact Agent Traces",
+      "type": "table"
+    },
+    {
+      "collapsed": false,
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 37 },
+      "id": 103,
+      "title": "Storage Engine, Group-Commit WAL & Cluster Health (Prometheus /metrics)",
+      "type": "row"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "trajectdb-prometheus" },
+      "fieldConfig": {
+        "defaults": { "unit": "ops" },
+        "overrides": []
+      },
+      "gridPos": { "h": 7, "w": 8, "x": 0, "y": 38 },
+      "id": 14,
+      "targets": [
+        {
+          "datasource": { "type": "prometheus", "uid": "trajectdb-prometheus" },
+          "expr": "sum(rate(trajectdb_ingests_total[5m]))",
+          "legendFormat": "Ingests / sec",
+          "refId": "A"
+        },
+        {
+          "datasource": { "type": "prometheus", "uid": "trajectdb-prometheus" },
+          "expr": "sum(rate(trajectdb_queries_total[5m]))",
+          "legendFormat": "SQL Queries / sec",
+          "refId": "B"
+        },
+        {
+          "datasource": { "type": "prometheus", "uid": "trajectdb-prometheus" },
+          "expr": "sum(rate(trajectdb_query_cache_hits_total[5m]))",
+          "legendFormat": "Query Cache Hits / sec",
+          "refId": "C"
+        }
+      ],
+      "title": "Engine Ingest & Query Throughput (/metrics)",
+      "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "trajectdb-prometheus" },
+      "fieldConfig": {
+        "defaults": { "unit": "short" },
+        "overrides": []
+      },
+      "gridPos": { "h": 7, "w": 8, "x": 8, "y": 38 },
+      "id": 15,
+      "targets": [
+        {
+          "datasource": { "type": "prometheus", "uid": "trajectdb-prometheus" },
+          "expr": "avg(trajectdb_merkle_dedup_ratio)",
+          "legendFormat": "Merkle Prompt Dedup Ratio (x)",
+          "refId": "A"
+        },
+        {
+          "datasource": { "type": "prometheus", "uid": "trajectdb-prometheus" },
+          "expr": "sum(trajectdb_columnar_segments)",
+          "legendFormat": "Active .tseg Columnar Segments",
+          "refId": "B"
+        },
+        {
+          "datasource": { "type": "prometheus", "uid": "trajectdb-prometheus" },
+          "expr": "sum(rate(trajectdb_group_commit_writers_coalesced_total[5m])) / clamp_min(sum(rate(trajectdb_group_commit_batches_total[5m])), 1)",
+          "legendFormat": "WAL Group Commit Fan-In",
+          "refId": "C"
+        }
+      ],
+      "title": "Merkle-DAG Dedup, Segments & WAL Group Commit",
+      "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "trajectdb-prometheus" },
+      "fieldConfig": {
+        "defaults": {
+          "color": { "mode": "thresholds" },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "green", "value": null },
+              { "color": "red", "value": 1 }
+            ]
+          },
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "gridPos": { "h": 7, "w": 8, "x": 16, "y": 38 },
+      "id": 16,
+      "targets": [
+        {
+          "datasource": { "type": "prometheus", "uid": "trajectdb-prometheus" },
+          "expr": "sum(trajectdb_scrub_corrupted_objects)",
+          "legendFormat": "Bit-Rot Corrupted Objects",
+          "refId": "A"
+        },
+        {
+          "datasource": { "type": "prometheus", "uid": "trajectdb-prometheus" },
+          "expr": "sum(increase(trajectdb_wal_errors_total[5m])) + sum(increase(trajectdb_flush_errors_total[5m]))",
+          "legendFormat": "WAL/Flush Errors (5m)",
+          "refId": "B"
+        },
+        {
+          "datasource": { "type": "prometheus", "uid": "trajectdb-prometheus" },
+          "expr": "sum(increase(trajectdb_s3_errors_total[5m]))",
+          "legendFormat": "S3 Sync Errors (5m)",
+          "refId": "C"
+        },
+        {
+          "datasource": { "type": "prometheus", "uid": "trajectdb-prometheus" },
+          "expr": "sum(trajectdb_coordinator_ejected_endpoints)",
+          "legendFormat": "Ejected Shard Endpoints",
+          "refId": "D"
+        }
+      ],
+      "title": "Durability, Bit-Rot Scrubber & Circuit Breaker Errors",
+      "type": "timeseries"
+    }
+  ],
+  "refresh": "15s",
+  "schemaVersion": 39,
+  "tags": ["trajectdb", "ai-telemetry", "pgwire", "prometheus", "v0.7"],
+  "templating": {
+    "list": []
+  },
+  "time": { "from": "now-6h", "to": "now" },
+  "timepicker": {},
+  "timezone": "utc",
+  "title": "TrajectDB Enterprise — AI Agent Telemetry, Evals & Storage Overview",
+  "uid": "trajectdb-overview-v07",
+  "version": 1
+}

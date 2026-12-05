@@ -1,0 +1,198 @@
+# Ephemeral Isolated ClickHouse Sandbox (HTTP :8123 + Native TCP :9000)
+#
+# Used as the isolated replay source inside `trajectdb-sandbox` for loading an
+# anonymized / snapshot copy of ClickHouse data and running side-by-side
+# `--shadow-diff` parity checks against `trajectdb-sandbox` without ever touching
+# production ClickHouse.
+#
+# Security hardening:
+#   - `sandbox` user (used by `shadow-diff-cronjob.yaml`) is strictly `<readonly>1</readonly>`
+#     with `<access_management>0</access_management>`.
+#   - Both users are restricted to cluster-local private/loopback CIDRs (never `::/0`).
+#   - Passwords are injected exclusively from Kubernetes Secret `clickhouse-sandbox-creds`
+#     via ClickHouse `from_env` (never hardcoded in ConfigMaps or manifests).
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: clickhouse-sandbox-config
+  namespace: trajectdb-sandbox
+  labels:
+    app.kubernetes.io/name: clickhouse-sandbox
+    app.kubernetes.io/part-of: trajectdb-sandbox
+data:
+  sandbox-network.xml: |
+    <clickhouse>
+      <listen_host>0.0.0.0</listen_host>
+      <http_port>8123</http_port>
+      <tcp_port>9000</tcp_port>
+      <max_concurrent_queries>64</max_concurrent_queries>
+      <max_server_memory_usage_to_ram_ratio>0.8</max_server_memory_usage_to_ram_ratio>
+      <logger>
+        <level>information</level>
+        <console>true</console>
+      </logger>
+    </clickhouse>
+  sandbox-users.xml: |
+    <clickhouse>
+      <profiles>
+        <sandbox_ro>
+          <readonly>1</readonly>
+          <max_memory_usage>2147483648</max_memory_usage>
+          <max_bytes_to_read>1000000000</max_bytes_to_read>
+          <max_execution_time>60</max_execution_time>
+        </sandbox_ro>
+        <sandbox_loader>
+          <readonly>0</readonly>
+          <max_memory_usage>2147483648</max_memory_usage>
+          <max_bytes_to_read>2000000000</max_bytes_to_read>
+          <max_execution_time>120</max_execution_time>
+        </sandbox_loader>
+      </profiles>
+      <users>
+        <sandbox>
+          <password from_env="CLICKHOUSE_SANDBOX_RO_PASSWORD"/>
+          <networks>
+            <ip>10.0.0.0/8</ip>
+            <ip>172.16.0.0/12</ip>
+            <ip>192.168.0.0/16</ip>
+            <ip>127.0.0.1/32</ip>
+            <ip>::1/128</ip>
+          </networks>
+          <profile>sandbox_ro</profile>
+          <quota>default</quota>
+          <access_management>0</access_management>
+        </sandbox>
+        <sandbox_loader>
+          <password from_env="CLICKHOUSE_SANDBOX_LOADER_PASSWORD"/>
+          <networks>
+            <ip>10.0.0.0/8</ip>
+            <ip>172.16.0.0/12</ip>
+            <ip>192.168.0.0/16</ip>
+            <ip>127.0.0.1/32</ip>
+            <ip>::1/128</ip>
+          </networks>
+          <profile>sandbox_loader</profile>
+          <quota>default</quota>
+          <access_management>0</access_management>
+        </sandbox_loader>
+      </users>
+    </clickhouse>
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: clickhouse-sandbox
+  namespace: trajectdb-sandbox
+  labels:
+    app: clickhouse-sandbox
+    app.kubernetes.io/name: clickhouse-sandbox
+    app.kubernetes.io/part-of: trajectdb-sandbox
+spec:
+  type: ClusterIP
+  selector:
+    app: clickhouse-sandbox
+  ports:
+    - name: http
+      port: 8123
+      targetPort: 8123
+      protocol: TCP
+    - name: native-tcp
+      port: 9000
+      targetPort: 9000
+      protocol: TCP
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: clickhouse-sandbox
+  namespace: trajectdb-sandbox
+  labels:
+    app: clickhouse-sandbox
+    app.kubernetes.io/name: clickhouse-sandbox
+    app.kubernetes.io/part-of: trajectdb-sandbox
+spec:
+  serviceName: clickhouse-sandbox
+  replicas: 1
+  selector:
+    matchLabels:
+      app: clickhouse-sandbox
+  template:
+    metadata:
+      labels:
+        app: clickhouse-sandbox
+        app.kubernetes.io/name: clickhouse-sandbox
+        app.kubernetes.io/part-of: trajectdb-sandbox
+    spec:
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 30
+      securityContext:
+        fsGroup: 101
+      containers:
+        - name: clickhouse
+          image: clickhouse/clickhouse-server:25.3-alpine
+          imagePullPolicy: IfNotPresent
+          env:
+            - name: CLICKHOUSE_DB
+              value: "sandbox"
+            - name: CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT
+              value: "0"
+            - name: CLICKHOUSE_SANDBOX_RO_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: clickhouse-sandbox-creds
+                  key: ro-password
+            - name: CLICKHOUSE_SANDBOX_LOADER_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: clickhouse-sandbox-creds
+                  key: loader-password
+          ports:
+            - name: http
+              containerPort: 8123
+            - name: native-tcp
+              containerPort: 9000
+          resources:
+            requests:
+              cpu: "1"
+              memory: "2Gi"
+            limits:
+              cpu: "2"
+              memory: "4Gi"
+          readinessProbe:
+            httpGet:
+              path: /ping
+              port: 8123
+            initialDelaySeconds: 5
+            periodSeconds: 5
+            timeoutSeconds: 3
+          livenessProbe:
+            httpGet:
+              path: /ping
+              port: 8123
+            initialDelaySeconds: 15
+            periodSeconds: 10
+            timeoutSeconds: 3
+          volumeMounts:
+            - name: clickhouse-data
+              mountPath: /var/lib/clickhouse
+            - name: clickhouse-config
+              mountPath: /etc/clickhouse-server/config.d/sandbox-network.xml
+              subPath: sandbox-network.xml
+              readOnly: true
+            - name: clickhouse-config
+              mountPath: /etc/clickhouse-server/users.d/sandbox-users.xml
+              subPath: sandbox-users.xml
+              readOnly: true
+      volumes:
+        - name: clickhouse-config
+          configMap:
+            name: clickhouse-sandbox-config
+  volumeClaimTemplates:
+    - metadata:
+        name: clickhouse-data
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        resources:
+          requests:
+            storage: 20Gi

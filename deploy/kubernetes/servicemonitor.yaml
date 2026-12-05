@@ -1,0 +1,110 @@
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: trajectdb-metrics
+  namespace: trajectdb
+spec:
+  selector:
+    matchExpressions:
+      - key: app
+        operator: In
+        values:
+          - trajectdb-shard
+          - trajectdb-coordinator
+          - trajectdb-raft
+          - trajectdb-compactor
+  endpoints:
+    # Dedicated internal plaintext metrics/health port (8081), isolated from mTLS client port (4318)
+    # and protected by NetworkPolicy restricting port 8081 to the monitoring namespace.
+    - port: health
+      path: /metrics
+      interval: 15s
+---
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: trajectdb-alerts
+  namespace: trajectdb
+spec:
+  groups:
+    - name: trajectdb.slo.and.durability
+      rules:
+        - alert: TrajectDbTargetDown
+          expr: up{namespace="trajectdb"} == 0
+          for: 1m
+          labels:
+            severity: critical
+          annotations:
+            summary: "TrajectDB shard or coordinator target is down ({{ $labels.pod }})"
+
+        - alert: TrajectDbPodCrashLooping
+          expr: increase(kube_pod_container_status_restarts_total{namespace="trajectdb"}[15m]) >= 3
+          for: 2m
+          labels:
+            severity: critical
+          annotations:
+            summary: "TrajectDB pod {{ $labels.pod }} restarted >=3 times in 15m"
+
+        - alert: TrajectDbShardEndpointsEjected
+          expr: trajectdb_coordinator_ejected_endpoints > 0
+          for: 1m
+          labels:
+            severity: critical
+          annotations:
+            summary: "Coordinator circuit breaker has ejected {{ $value }} unhealthy shard endpoint(s)"
+
+        - alert: TrajectDbReplicaFailoverSpike
+          expr: increase(trajectdb_coordinator_replica_failovers_total[5m]) > 5
+          for: 2m
+          labels:
+            severity: warning
+          annotations:
+            summary: "TrajectDB Coordinator failing over to replicas repeatedly"
+
+        - alert: TrajectDbWalOrFlushErrors
+          expr: increase(trajectdb_wal_errors_total[5m]) > 0 or increase(trajectdb_flush_errors_total[5m]) > 0
+          for: 1m
+          labels:
+            severity: critical
+          annotations:
+            summary: "TrajectDB WAL fsync or flush errors detected on {{ $labels.pod }}"
+
+        - alert: TrajectDbBitRotCorruptionDetected
+          expr: trajectdb_scrub_corrupted_objects > 0
+          for: 0m
+          labels:
+            severity: critical
+          annotations:
+            summary: "CRITICAL: BLAKE3/CRC32C integrity scrub detected corrupted objects on {{ $labels.pod }}"
+
+        - alert: TrajectDbS3SyncErrors
+          expr: increase(trajectdb_s3_errors_total[5m]) > 3
+          for: 2m
+          labels:
+            severity: warning
+          annotations:
+            summary: "Repeated S3 object-store upload/CAS errors on {{ $labels.pod }}"
+
+        - alert: TrajectDbPvcDiskUsageHigh
+          expr: (kubelet_volume_stats_used_bytes{namespace="trajectdb"} / kubelet_volume_stats_capacity_bytes{namespace="trajectdb"}) > 0.80
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: "TrajectDB NVMe WAL/cache PVC >80% full on {{ $labels.persistentvolumeclaim }}"
+
+        - alert: TrajectDbComponentNotReady
+          expr: trajectdb_component_ready == 0
+          for: 1m
+          labels:
+            severity: critical
+          annotations:
+            summary: "TrajectDB {{ $labels.role }} pod {{ $labels.pod }} lost readiness/quorum"
+
+        - alert: TrajectDbMerkleDedupDrop
+          expr: trajectdb_merkle_dedup_ratio < 2.0
+          for: 15m
+          labels:
+            severity: info
+          annotations:
+            summary: "Prompt prefix deduplication ratio dropped below 2x (check for dynamic system-prompt cache busts)"

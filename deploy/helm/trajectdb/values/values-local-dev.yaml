@@ -1,0 +1,62 @@
+# Local Kubernetes Dev Overlay (Kind / Minikube / OrbStack / Docker Desktop)
+# Boots a fast 1-shard dev cluster with zero TLS/KMS/S3 prerequisites!
+# Usage:
+#   helm upgrade --install trajectdb ./deploy/helm/trajectdb \
+#     -n trajectdb-dev --create-namespace \
+#     -f ./deploy/helm/trajectdb/values/values-local-dev.yaml
+
+tls:
+  enabled: false
+
+auth:
+  enabled: false
+
+kms:
+  enabled: false
+
+objectStore:
+  primary: false
+  uri: ""
+  endpoint: ""
+  credentialsSecret: ""
+
+shards:
+  replicas: 1
+  storageClassName: ""
+  storageSize: "5Gi"
+  minAvailable: 0
+  resources:
+    requests:
+      cpu: "250m"
+      memory: "512Mi"
+    limits:
+      cpu: "1"
+      memory: "2Gi"
+
+coordinator:
+  replicas: 1
+  workers: 8
+  hpa:
+    enabled: false
+  resources:
+    requests:
+      cpu: "100m"
+      memory: "256Mi"
+    limits:
+      cpu: "500m"
+      memory: "512Mi"
+
+compactor:
+  enabled: false
+
+raft:
+  enabled: false
+
+podDisruptionBudget:
+  enabled: false
+
+networkPolicy:
+  enabled: false
+
+serviceMonitor:
+  enabled: false

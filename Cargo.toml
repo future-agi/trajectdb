@@ -1,0 +1,73 @@
+[package]
+name = "trajectdb"
+version = "1.7.0"
+edition = "2024"
+rust-version = "1.88"
+description = "Frontier-lab production Rust database for AI agent telemetry, Merkle-DAG trajectories, RLVR/evals, voice/multimodal streams, mTLS Raft control plane, and S3-primary stateless compute."
+license = "Apache-2.0"
+
+[lib]
+name = "trajectdb"
+path = "src/lib.rs"
+crate-type = ["rlib", "cdylib", "staticlib"]
+
+[[bin]]
+name = "trajectdb"
+path = "src/bin/trajectdb.rs"
+required-features = ["full"]
+
+[[bin]]
+name = "trajectdb-edge"
+path = "src/bin/trajectdb_edge.rs"
+
+[features]
+default = ["full"]
+full = [
+    "dep:aes-gcm",
+    "dep:hkdf",
+    "dep:sha2",
+    "dep:getrandom",
+    "dep:rustls",
+    "dep:arrow-array",
+    "dep:arrow-schema",
+    "dep:arrow-ipc",
+    "dep:bytes",
+    "dep:zstd",
+    "dep:parquet",
+]
+edge = []
+
+# Production frontier-lab foundations (v0.2):
+# Core storage engine, WAL, Merkle-DAG, columnar shredded store, BM25, HNSW, SQL/ATQL parser/executor,
+# RLVR engine, and Raft consensus are built from scratch in Rust; audited industry crates provide
+# NIST AES-256-GCM + HKDF-SHA256 envelope crypto, TLS 1.3/mTLS (rustls + ring), Zstandard compression,
+# and official Apache Arrow IPC + streaming Zstd Parquet v2 interoperability.
+[dependencies]
+aes-gcm = { version = "0.10", optional = true }
+hkdf = { version = "0.12", optional = true }
+sha2 = { version = "0.10", optional = true }
+getrandom = { version = "0.2", optional = true }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"], optional = true }
+arrow-array = { version = "60", optional = true }
+arrow-schema = { version = "60", optional = true }
+arrow-ipc = { version = "60", optional = true }
+bytes = { version = "1", optional = true }
+zstd = { version = "0.14", optional = true }
+parquet = { version = "60", default-features = false, features = ["arrow", "zstd", "snap", "flate2-zlib-rs"], optional = true }
+
+[dev-dependencies]
+rcgen = "0.13"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = false
+
+[profile.edge]
+inherits = "release"
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true

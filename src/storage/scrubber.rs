@@ -1,0 +1,704 @@
+//! Deep End-to-End Storage Integrity Scrubber (`VERIFY INTEGRITY`).
+//!
+//! Actively detects silent disk bit-rot across every on-disk structure:
+//! - Columnar `.tseg` segments (magic + full-file CRC32C)
+//! - Merkle-DAG packfiles `.pak` (per-chunk CRC32C + decompress + full BLAKE3 content re-hash!)
+//! - Merkle-DAG node log `dag_nodes.log` (per-record CRC32C)
+//! - Eval LSM `.tsst` SSTables (magic + full-file CRC32C)
+//! - BM25 `.tidx` & HNSW `.thnsw` secondary indexes (CRC32C)
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fs::{self, File};
+use std::io::{Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
+
+use crate::codec::json::JsonValue;
+use crate::codec::media::{
+    decode_frame_delta_lossless, decode_raw_image_lossless, PixelFormat, IMAGE_HEADER_LEN,
+    IMAGE_MAGIC, MAX_IMAGE_PIXELS,
+};
+use crate::crypto::aead;
+use crate::crypto::blake3::Blake3Hasher;
+use crate::crypto::crc32c::crc32c;
+use crate::storage::columnar_seg::ColumnarSegment;
+use crate::storage::fulltext::FullTextIndex;
+use crate::storage::merkle_dag::{
+    decode_chunk_payload, decode_seekable_dict_block_full, FASTCDC_MANIFEST_MAGIC,
+    IMAGE_DELTA_ENVELOPE_MAGIC, MAX_SOLID_BLOCK_RAW_BYTES, SOLID_BLOCK_SENTINEL,
+    SOLID_DICT_BLOCK_SENTINEL,
+};
+use crate::storage::vector::HnswIndex;
+
+#[derive(Debug, Default, Clone)]
+pub struct ScrubReport {
+    pub segments_checked: usize,
+    pub chunks_blake3_verified: usize,
+    pub dag_nodes_checked: usize,
+    pub eval_ssts_checked: usize,
+    pub indexes_checked: usize,
+    pub corruptions_found: Vec<String>,
+}
+
+impl ScrubReport {
+    pub fn is_healthy(&self) -> bool {
+        self.corruptions_found.is_empty()
+    }
+
+    pub fn to_json(&self) -> JsonValue {
+        let mut m = BTreeMap::new();
+        m.insert("healthy".into(), JsonValue::Bool(self.is_healthy()));
+        m.insert("segments_checked".into(), JsonValue::Int(self.segments_checked as i64));
+        m.insert("chunks_blake3_verified".into(), JsonValue::Int(self.chunks_blake3_verified as i64));
+        m.insert("dag_nodes_checked".into(), JsonValue::Int(self.dag_nodes_checked as i64));
+        m.insert("eval_ssts_checked".into(), JsonValue::Int(self.eval_ssts_checked as i64));
+        m.insert("indexes_checked".into(), JsonValue::Int(self.indexes_checked as i64));
+        m.insert(
+            "corruptions".into(),
+            JsonValue::Array(
+                self.corruptions_found
+                    .iter()
+                    .map(|c| JsonValue::String(c.clone()))
+                    .collect(),
+            ),
+        );
+        JsonValue::Object(m)
+    }
+
+    pub fn render_ascii(&self) -> String {
+        format!(
+            "=== TrajectDB Deep Storage Integrity Scrub ===\n\
+             Status:                  {}\n\
+             Columnar .tseg checked:  {}\n\
+             Chunks BLAKE3 verified:  {}\n\
+             DAG nodes CRC32C checked:{}\n\
+             Eval .tsst checked:      {}\n\
+             Secondary indexes:       {}\n\
+             Corruptions detected:    {}\n{}",
+            if self.is_healthy() { "HEALTHY (0 bit-rot errors)" } else { "CORRUPTED" },
+            self.segments_checked,
+            self.chunks_blake3_verified,
+            self.dag_nodes_checked,
+            self.eval_ssts_checked,
+            self.indexes_checked,
+            self.corruptions_found.len(),
+            if self.corruptions_found.is_empty() {
+                String::new()
+            } else {
+                format!("Details:\n  - {}\n", self.corruptions_found.join("\n  - "))
+            }
+        )
+    }
+}
+
+/// Scrub every file in `data_dir`, verifying CRC32C checksums and BLAKE3 chunk hashes.
+pub fn scrub_directory(data_dir: &Path) -> ScrubReport {
+    scrub_directory_with_key(data_dir, None)
+}
+
+/// Scrub every file in `data_dir`, using `encryption_key` when at-rest AEAD encryption is enabled.
+pub fn scrub_directory_with_key(data_dir: &Path, encryption_key: Option<[u8; 32]>) -> ScrubReport {
+    scrub_directory_with_keyring(data_dir, aead::KeyRing::from_optional_key(encryption_key))
+}
+
+/// Scrub every file in `data_dir` using a live rotatable KMS `KeyRing` (verifies historical & rotated key IDs!).
+pub fn scrub_directory_with_keyring(data_dir: &Path, key_ring: Option<aead::KeyRing>) -> ScrubReport {
+    let mut rep = ScrubReport::default();
+
+    // 1. Scrub columnar segments (.tseg)
+    let segs_dir = data_dir.join("segments");
+    if let Ok(entries) = fs::read_dir(&segs_dir) {
+        for e in entries.flatten() {
+            let p = e.path();
+            if p.extension().and_then(|s| s.to_str()) == Some("tseg") {
+                rep.segments_checked += 1;
+                if let Err(err) = ColumnarSegment::open_with_keyring(&p, key_ring.clone()) {
+                    rep.corruptions_found.push(format!("{:?}: {err}", p.file_name().unwrap()));
+                }
+            }
+        }
+    }
+
+    // 2. Scrub Merkle-DAG packfiles (CRC32C + optional KMS KeyRing decrypt + TC01/LZ4/Solid-Zstd decompress + BLAKE3 check!)
+    let chunks_dir = data_dir.join("chunks");
+    let mut chunk_locs: HashMap<[u8; 32], ScrubChunkLoc> = HashMap::new();
+    let mut pending_fm01: Vec<(String, usize, [u8; 32], Vec<u8>)> = Vec::new();
+    let mut pending_images: Vec<(String, usize, [u8; 32])> = Vec::new();
+    if let Ok(entries) = fs::read_dir(&chunks_dir) {
+        for e in entries.flatten() {
+            let p = e.path();
+            if p.extension().and_then(|s| s.to_str()) == Some("pak")
+                && let Ok(mut f) = File::open(&p)
+            {
+                let fname = p
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_default();
+                let mut data = Vec::new();
+                if f.read_to_end(&mut data).is_ok() {
+                    let mut pos = 0usize;
+                    while pos + 44 <= data.len() {
+                        let mut stored_hash = [0u8; 32];
+                        stored_hash.copy_from_slice(&data[pos..pos + 32]);
+                        let raw_len =
+                            u32::from_le_bytes(data[pos + 32..pos + 36].try_into().unwrap())
+                                as usize;
+                        let comp_len =
+                            u32::from_le_bytes(data[pos + 36..pos + 40].try_into().unwrap())
+                                as usize;
+                        let stored_crc =
+                            u32::from_le_bytes(data[pos + 40..pos + 44].try_into().unwrap());
+                        let end = pos + 44 + comp_len;
+                        if end > data.len() {
+                            rep.corruptions_found
+                                .push(format!("{fname:?}: truncated chunk at {pos}"));
+                            break;
+                        }
+                        let comp = &data[pos + 44..end];
+                        if crc32c(comp) != stored_crc {
+                            rep.corruptions_found
+                                .push(format!("{fname:?}: chunk CRC32C mismatch at {pos}"));
+                        } else if stored_hash == SOLID_BLOCK_SENTINEL {
+                            if raw_len > MAX_SOLID_BLOCK_RAW_BYTES || comp.len() < 4 {
+                                rep.corruptions_found.push(format!(
+                                    "{fname:?}: corrupt solid block header at {pos}"
+                                ));
+                            } else {
+                                let toc_count =
+                                    u32::from_le_bytes(comp[0..4].try_into().unwrap()) as usize;
+                                let toc_bytes = toc_count.saturating_mul(40).saturating_add(4);
+                                if toc_bytes > comp.len() {
+                                    rep.corruptions_found.push(format!(
+                                        "{fname:?}: truncated solid block TOC at {pos}"
+                                    ));
+                                } else {
+                                    let aad = if toc_count > 0 {
+                                        let mut a = [0u8; 32];
+                                        a.copy_from_slice(&comp[4..36]);
+                                        a
+                                    } else {
+                                        SOLID_BLOCK_SENTINEL
+                                    };
+                                    let enc_body = &comp[toc_bytes..];
+                                    let plain_zstd: std::result::Result<Vec<u8>, String> =
+                                        match key_ring.as_ref() {
+                                            Some(kr) => {
+                                                if !aead::is_aead_envelope(enc_body) {
+                                                    Err("plaintext solid block rejected while KMS KeyRing is configured".into())
+                                                } else {
+                                                    kr.decrypt(&aad, enc_body)
+                                                        .map_err(|e| format!("AEAD error: {e}"))
+                                                }
+                                            }
+                                            None => {
+                                                if aead::is_aead_envelope(enc_body) {
+                                                    Err("encrypted solid block encountered without KMS KeyRing".into())
+                                                } else {
+                                                    Ok(enc_body.to_vec())
+                                                }
+                                            }
+                                        };
+                                    match plain_zstd.and_then(|zb| {
+                                        if raw_len == 0 {
+                                            Ok(Vec::new())
+                                        } else {
+                                            zstd::bulk::decompress(&zb, raw_len)
+                                                .map_err(|e| format!("solid Zstd error: {e}"))
+                                        }
+                                    }) {
+                                        Err(err) => rep.corruptions_found
+                                            .push(format!("{fname:?}: {err} at {pos}")),
+                                        Ok(raw_block) if raw_block.len() != raw_len => {
+                                            rep.corruptions_found.push(format!(
+                                                "{fname:?}: solid block decoded len {} != {raw_len} at {pos}",
+                                                raw_block.len()
+                                            ));
+                                        }
+                                        Ok(raw_block) => {
+                                            for i in 0..toc_count {
+                                                let base = 4 + i * 40;
+                                                let mut ch = [0u8; 32];
+                                                ch.copy_from_slice(&comp[base..base + 32]);
+                                                let inner_off = u32::from_le_bytes(
+                                                    comp[base + 32..base + 36].try_into().unwrap(),
+                                                )
+                                                    as usize;
+                                                let clen = u32::from_le_bytes(
+                                                    comp[base + 36..base + 40].try_into().unwrap(),
+                                                )
+                                                    as usize;
+                                                let Some(cend) = inner_off.checked_add(clen) else {
+                                                    rep.corruptions_found.push(format!(
+                                                        "{fname:?}: solid chunk slice overflow at {pos}"
+                                                    ));
+                                                    continue;
+                                                };
+                                                if cend > raw_block.len() {
+                                                    rep.corruptions_found.push(format!(
+                                                        "{fname:?}: solid chunk slice out of bounds at {pos}"
+                                                    ));
+                                                    continue;
+                                                }
+                                                chunk_locs.insert(
+                                                    ch,
+                                                    ScrubChunkLoc::Solid {
+                                                        path: p.clone(),
+                                                        block_offset: pos as u64,
+                                                        block_raw_len: raw_len,
+                                                        payload_len: comp_len,
+                                                        inner_off,
+                                                        raw_len: clen,
+                                                    },
+                                                );
+                                                let raw = &raw_block[inner_off..cend];
+                                                let mut h = Blake3Hasher::new();
+                                                h.update(&[0x00]);
+                                                h.update(raw);
+                                                if h.finalize() == ch {
+                                                    rep.chunks_blake3_verified += 1;
+                                                } else if raw.len() >= 16
+                                                    && &raw[..4] == FASTCDC_MANIFEST_MAGIC
+                                                {
+                                                    pending_fm01.push((
+                                                        fname.clone(),
+                                                        pos,
+                                                        ch,
+                                                        raw.to_vec(),
+                                                    ));
+                                                } else if (raw.len() >= IMAGE_HEADER_LEN
+                                                    && &raw[..4] == IMAGE_MAGIC)
+                                                    || (raw.len() >= 46
+                                                        && &raw[..4] == IMAGE_DELTA_ENVELOPE_MAGIC)
+                                                {
+                                                    pending_images.push((fname.clone(), pos, ch));
+                                                } else {
+                                                    rep.corruptions_found.push(format!(
+                                                        "{fname:?}: solid chunk BLAKE3 bit-rot at offset {pos}"
+                                                    ));
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        } else if stored_hash == SOLID_DICT_BLOCK_SENTINEL {
+                            if raw_len > MAX_SOLID_BLOCK_RAW_BYTES {
+                                rep.corruptions_found.push(format!(
+                                    "{fname:?}: corrupt ZDF2 seekable dict block raw_len {raw_len} at {pos}"
+                                ));
+                            } else {
+                                let lbl = format!("{fname:?}@{pos}");
+                                match decode_seekable_dict_block_full(
+                                    &lbl,
+                                    comp,
+                                    raw_len,
+                                    key_ring.as_ref(),
+                                ) {
+                                    Err(err) => rep.corruptions_found.push(format!(
+                                        "{fname:?}: ZDF2 error {err} at {pos}"
+                                    )),
+                                    Ok((toc_entries, raw_block)) => {
+                                        for (ch_h, inner_off_u32, clen_u32) in toc_entries {
+                                            let ch = ch_h.0;
+                                            let inner_off = inner_off_u32 as usize;
+                                            let clen = clen_u32 as usize;
+                                            let Some(cend) = inner_off.checked_add(clen) else {
+                                                rep.corruptions_found.push(format!(
+                                                    "{fname:?}: ZDF2 chunk slice overflow at {pos}"
+                                                ));
+                                                continue;
+                                            };
+                                            if cend > raw_block.len() {
+                                                rep.corruptions_found.push(format!(
+                                                    "{fname:?}: ZDF2 chunk slice out of bounds at {pos}"
+                                                ));
+                                                continue;
+                                            }
+                                            chunk_locs.insert(
+                                                ch,
+                                                ScrubChunkLoc::Solid {
+                                                    path: p.clone(),
+                                                    block_offset: pos as u64,
+                                                    block_raw_len: raw_len,
+                                                    payload_len: comp_len,
+                                                    inner_off,
+                                                    raw_len: clen,
+                                                },
+                                            );
+                                            let raw = &raw_block[inner_off..cend];
+                                            let mut h = Blake3Hasher::new();
+                                            h.update(&[0x00]);
+                                            h.update(raw);
+                                            if h.finalize() == ch {
+                                                rep.chunks_blake3_verified += 1;
+                                            } else if raw.len() >= 16
+                                                && &raw[..4] == FASTCDC_MANIFEST_MAGIC
+                                            {
+                                                pending_fm01.push((
+                                                    fname.clone(),
+                                                    pos,
+                                                    ch,
+                                                    raw.to_vec(),
+                                                ));
+                                            } else if (raw.len() >= IMAGE_HEADER_LEN
+                                                && &raw[..4] == IMAGE_MAGIC)
+                                                || (raw.len() >= 46
+                                                    && &raw[..4] == IMAGE_DELTA_ENVELOPE_MAGIC)
+                                            {
+                                                pending_images.push((fname.clone(), pos, ch));
+                                            } else {
+                                                rep.corruptions_found.push(format!(
+                                                    "{fname:?}: ZDF2 chunk BLAKE3 bit-rot at offset {pos}"
+                                                ));
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        } else {
+                            let plain_comp: std::result::Result<Vec<u8>, String> =
+                                match key_ring.as_ref() {
+                                    Some(kr) => {
+                                        if !aead::is_aead_envelope(comp) {
+                                            Err("plaintext chunk rejected while KMS KeyRing is configured".into())
+                                        } else {
+                                            kr.decrypt(&stored_hash, comp)
+                                                .map_err(|e| format!("AEAD error: {e}"))
+                                        }
+                                    }
+                                    None => {
+                                        if aead::is_aead_envelope(comp) {
+                                            Err("encrypted chunk encountered without KMS KeyRing".into())
+                                        } else {
+                                            Ok(comp.to_vec())
+                                        }
+                                    }
+                                };
+                            match plain_comp {
+                                Err(err) => rep.corruptions_found
+                                    .push(format!("{fname:?}: {err} at {pos}")),
+                                Ok(comp_bytes) => match decode_chunk_payload(&comp_bytes, raw_len) {
+                                    Ok(raw) => {
+                                        chunk_locs.insert(
+                                            stored_hash,
+                                            ScrubChunkLoc::Single {
+                                                path: p.clone(),
+                                                offset: pos as u64,
+                                                raw_len,
+                                                comp_len,
+                                            },
+                                        );
+                                        let mut h = Blake3Hasher::new();
+                                        h.update(&[0x00]);
+                                        h.update(&raw);
+                                        if h.finalize() == stored_hash {
+                                            rep.chunks_blake3_verified += 1;
+                                        } else if raw.len() >= 16
+                                            && &raw[..4] == FASTCDC_MANIFEST_MAGIC
+                                        {
+                                            pending_fm01.push((fname.clone(), pos, stored_hash, raw));
+                                        } else if (raw.len() >= IMAGE_HEADER_LEN
+                                            && &raw[..4] == IMAGE_MAGIC)
+                                            || (raw.len() >= 46
+                                                && &raw[..4] == IMAGE_DELTA_ENVELOPE_MAGIC)
+                                        {
+                                            pending_images.push((fname.clone(), pos, stored_hash));
+                                        } else {
+                                            rep.corruptions_found.push(format!(
+                                                "{fname:?}: BLAKE3 bit-rot detected at offset {pos}"
+                                            ));
+                                        }
+                                    }
+                                    Err(err) => rep.corruptions_found.push(format!(
+                                        "{fname:?}: chunk decode error at {pos}: {err}"
+                                    )),
+                                },
+                            }
+                        }
+                        pos = end;
+                    }
+                }
+            }
+        }
+    }
+
+    // Verify FastCDC FM01 manifests (0x02 || reassembled_chunks) read-only without buffering full blob
+    let mut solid_cache: Option<(PathBuf, u64, Vec<u8>)> = None;
+    for (fname, pos, expected_hash, manifest) in pending_fm01 {
+        let raw_len = u64::from_le_bytes(manifest[4..12].try_into().unwrap());
+        let chunk_count = u32::from_le_bytes(manifest[12..16].try_into().unwrap()) as usize;
+        if manifest.len() != 16 + chunk_count.saturating_mul(32) {
+            rep.corruptions_found.push(format!(
+                "{fname:?}: corrupt FM01 manifest size at offset {pos}"
+            ));
+            continue;
+        }
+        let mut hasher = Blake3Hasher::new();
+        hasher.update(&[0x02]);
+        let mut total_bytes = 0u64;
+        let mut ok = true;
+        for i in 0..chunk_count {
+            let mut ch = [0u8; 32];
+            ch.copy_from_slice(&manifest[16 + i * 32..16 + (i + 1) * 32]);
+            match read_scrub_chunk(&chunk_locs, &ch, key_ring.as_ref(), &mut solid_cache) {
+                Ok(bytes) => {
+                    total_bytes = total_bytes.saturating_add(bytes.len() as u64);
+                    hasher.update(&bytes);
+                }
+                Err(err) => {
+                    rep.corruptions_found.push(format!(
+                        "{fname:?}: FM01 chunk read error at offset {pos}: {err}"
+                    ));
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        if ok {
+            if total_bytes != raw_len || hasher.finalize() != expected_hash {
+                rep.corruptions_found.push(format!(
+                    "{fname:?}: FM01 BLAKE3(0x02) bit-rot detected at offset {pos}"
+                ));
+            } else {
+                rep.chunks_blake3_verified += 1;
+            }
+        }
+    }
+
+    // Verify TI01 / FD01 lossless images (0x03 || width || height || fmt || pixels) iteratively
+    for (fname, pos, expected_hash) in pending_images {
+        match verify_scrub_image(&chunk_locs, expected_hash, key_ring.as_ref(), &mut solid_cache) {
+            Ok(()) => rep.chunks_blake3_verified += 1,
+            Err(err) => rep.corruptions_found.push(format!(
+                "{fname:?}: lossless image bit-rot at offset {pos}: {err}"
+            )),
+        }
+    }
+
+    // 3. Scrub dag_nodes.log
+    let dag_log = chunks_dir.join("dag_nodes.log");
+    if let Ok(data) = fs::read(&dag_log) {
+        let mut pos = 0usize;
+        while pos + 109 <= data.len() {
+            let rec = &data[pos..pos + 109];
+            let stored = u32::from_le_bytes(rec[105..109].try_into().unwrap());
+            if crc32c(&rec[0..105]) != stored {
+                rep.corruptions_found.push(format!("dag_nodes.log: CRC32C error at {pos}"));
+            }
+            rep.dag_nodes_checked += 1;
+            pos += 109;
+        }
+    }
+
+    // 4. Scrub Eval LSM .tsst files
+    let lsm_dir = data_dir.join("eval_lsm");
+    if let Ok(entries) = fs::read_dir(&lsm_dir) {
+        for e in entries.flatten() {
+            let p = e.path();
+            if p.extension().and_then(|s| s.to_str()) == Some("tsst") {
+                rep.eval_ssts_checked += 1;
+                match fs::read(&p) {
+                    Ok(data) if data.len() >= 12 && &data[0..4] == b"TSST" => {
+                        let stored = u32::from_le_bytes(data[data.len() - 4..].try_into().unwrap());
+                        if crc32c(&data[..data.len() - 4]) != stored {
+                            rep.corruptions_found.push(format!("{:?}: SSTable CRC32C mismatch", p.file_name().unwrap()));
+                        }
+                    }
+                    _ => rep.corruptions_found.push(format!("{:?}: invalid .tsst header", p.file_name().unwrap())),
+                }
+            }
+        }
+    }
+
+    // 5. Scrub secondary indexes
+    let tidx = data_dir.join("indexes/fulltext.tidx");
+    if tidx.exists() {
+        rep.indexes_checked += 1;
+        if let Err(err) = FullTextIndex::load(&tidx) {
+            rep.corruptions_found.push(format!("fulltext.tidx: {err}"));
+        }
+    }
+    let thnsw = data_dir.join("indexes/vectors.thnsw");
+    if thnsw.exists() {
+        rep.indexes_checked += 1;
+        if let Err(err) = HnswIndex::load(&thnsw) {
+            rep.corruptions_found.push(format!("vectors.thnsw: {err}"));
+        }
+    }
+
+    rep
+}
+
+enum ScrubChunkLoc {
+    Single {
+        path: PathBuf,
+        offset: u64,
+        raw_len: usize,
+        comp_len: usize,
+    },
+    Solid {
+        path: PathBuf,
+        block_offset: u64,
+        block_raw_len: usize,
+        payload_len: usize,
+        inner_off: usize,
+        raw_len: usize,
+    },
+}
+
+fn read_scrub_chunk(
+    chunk_locs: &HashMap<[u8; 32], ScrubChunkLoc>,
+    hash: &[u8; 32],
+    key_ring: Option<&aead::KeyRing>,
+    solid_cache: &mut Option<(PathBuf, u64, Vec<u8>)>,
+) -> std::result::Result<Vec<u8>, String> {
+    let Some(loc) = chunk_locs.get(hash) else {
+        return Err("missing referenced chunk".into());
+    };
+    match loc {
+        ScrubChunkLoc::Single {
+            path,
+            offset,
+            raw_len,
+            comp_len,
+        } => {
+            let mut f = File::open(path).map_err(|e| format!("open pack: {e}"))?;
+            f.seek(SeekFrom::Start(offset + 40))
+                .map_err(|e| format!("seek pack: {e}"))?;
+            let mut buf = vec![0u8; 4 + *comp_len];
+            f.read_exact(&mut buf)
+                .map_err(|e| format!("read pack: {e}"))?;
+            let stored_crc = u32::from_le_bytes(buf[0..4].try_into().unwrap());
+            let comp = &buf[4..];
+            if crc32c(comp) != stored_crc {
+                return Err("referenced chunk CRC32C mismatch".into());
+            }
+            let plain = match key_ring {
+                Some(kr) => kr.decrypt(hash, comp).map_err(|e| format!("AEAD error: {e}"))?,
+                None => comp.to_vec(),
+            };
+            decode_chunk_payload(&plain, *raw_len).map_err(|e| format!("{e}"))
+        }
+        ScrubChunkLoc::Solid {
+            path,
+            block_offset,
+            block_raw_len,
+            payload_len,
+            inner_off,
+            raw_len,
+        } => {
+            let cache_hit = solid_cache
+                .as_ref()
+                .is_some_and(|(cp, co, _)| cp == path && *co == *block_offset);
+            if !cache_hit {
+                let mut f = File::open(path).map_err(|e| format!("open pack: {e}"))?;
+                f.seek(SeekFrom::Start(*block_offset))
+                    .map_err(|e| format!("seek solid pack: {e}"))?;
+                let mut buf = vec![0u8; 44 + *payload_len];
+                f.read_exact(&mut buf)
+                    .map_err(|e| format!("read solid pack: {e}"))?;
+                let stored_crc = u32::from_le_bytes(buf[40..44].try_into().unwrap());
+                let payload = &buf[44..];
+                if crc32c(payload) != stored_crc {
+                    return Err("referenced solid block CRC32C mismatch".into());
+                }
+                let raw_block = if buf[0..32] == SOLID_DICT_BLOCK_SENTINEL {
+                    let (_, raw) = decode_seekable_dict_block_full(
+                        &format!("{path:?}@{block_offset}"),
+                        payload,
+                        *block_raw_len,
+                        key_ring,
+                    )
+                    .map_err(|e| format!("ZDF2 error: {e}"))?;
+                    raw
+                } else {
+                    if payload.len() < 4 {
+                        return Err("truncated solid block TOC".into());
+                    }
+                    let toc_count = u32::from_le_bytes(payload[0..4].try_into().unwrap()) as usize;
+                    let toc_bytes = toc_count.saturating_mul(40).saturating_add(4);
+                    if toc_bytes > payload.len() {
+                        return Err("solid block TOC overflow".into());
+                    }
+                    let aad = if toc_count > 0 {
+                        let mut a = [0u8; 32];
+                        a.copy_from_slice(&payload[4..36]);
+                        a
+                    } else {
+                        SOLID_BLOCK_SENTINEL
+                    };
+                    let enc = &payload[toc_bytes..];
+                    let plain = match key_ring {
+                        Some(kr) => kr.decrypt(&aad, enc).map_err(|e| format!("AEAD error: {e}"))?,
+                        None => enc.to_vec(),
+                    };
+                    if *block_raw_len == 0 {
+                        Vec::new()
+                    } else {
+                        zstd::bulk::decompress(&plain, *block_raw_len)
+                            .map_err(|e| format!("solid Zstd error: {e}"))?
+                    }
+                };
+                *solid_cache = Some((path.clone(), *block_offset, raw_block));
+            }
+            let (_, _, raw_block) = solid_cache.as_ref().unwrap();
+            let end = inner_off.saturating_add(*raw_len);
+            if end > raw_block.len() {
+                return Err("solid chunk slice out of bounds".into());
+            }
+            Ok(raw_block[*inner_off..end].to_vec())
+        }
+    }
+}
+
+fn verify_scrub_image(
+    chunk_locs: &HashMap<[u8; 32], ScrubChunkLoc>,
+    media_hash: [u8; 32],
+    key_ring: Option<&aead::KeyRing>,
+    solid_cache: &mut Option<(PathBuf, u64, Vec<u8>)>,
+) -> std::result::Result<(), String> {
+    let mut curr = media_hash;
+    let mut delta_stack: Vec<(u32, u32, PixelFormat, Vec<u8>)> = Vec::new();
+    let mut visited: HashSet<[u8; 32]> = HashSet::new();
+
+    loop {
+        if !visited.insert(curr) {
+            return Err("cycle in FD01 delta chain".into());
+        }
+        let raw = read_scrub_chunk(chunk_locs, &curr, key_ring, solid_cache)?;
+        if raw.len() >= IMAGE_HEADER_LEN && &raw[..4] == IMAGE_MAGIC {
+            let mut img = decode_raw_image_lossless(&raw, MAX_IMAGE_PIXELS)
+                .map_err(|e| format!("TI01 decode: {e}"))?;
+            while let Some((w, h, fmt, td01)) = delta_stack.pop() {
+                if img.width != w || img.height != h || img.format != fmt {
+                    return Err("FD01 chain dimension/format mismatch".into());
+                }
+                img.pixels = decode_frame_delta_lossless(&img.pixels, &td01)
+                    .map_err(|e| format!("TD01 decode: {e}"))?;
+            }
+            let mut hasher = Blake3Hasher::new();
+            hasher.update(&[0x03]);
+            hasher.update(&img.width.to_le_bytes());
+            hasher.update(&img.height.to_le_bytes());
+            hasher.update(&[img.format as u8]);
+            hasher.update(&img.pixels);
+            if hasher.finalize() != media_hash {
+                return Err("BLAKE3(0x03) hash mismatch".into());
+            }
+            return Ok(());
+        } else if raw.len() >= 46 && &raw[..4] == IMAGE_DELTA_ENVELOPE_MAGIC {
+            if delta_stack.len() >= 32 {
+                return Err("FD01 delta chain depth exceeded 32".into());
+            }
+            let mut prev = [0u8; 32];
+            prev.copy_from_slice(&raw[4..36]);
+            let width = u32::from_le_bytes(raw[37..41].try_into().unwrap());
+            let height = u32::from_le_bytes(raw[41..45].try_into().unwrap());
+            let fmt = PixelFormat::from_u8(raw[45])
+                .ok_or_else(|| format!("unknown FD01 pixel format {}", raw[45]))?;
+            delta_stack.push((width, height, fmt, raw[46..].to_vec()));
+            curr = prev;
+        } else {
+            return Err("invalid image chunk magic".into());
+        }
+    }
+}

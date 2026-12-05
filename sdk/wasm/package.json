@@ -1,0 +1,44 @@
+{
+  "name": "@future-agi/trajectdb-edge",
+  "version": "1.7.0",
+  "description": "Ultra-compact zero-dependency WebAssembly local-AI database with BLAKE3 Merkle-DAG prefix dedup, FastCDC chunking, SQ8+BM25 hybrid search, bi-temporal agent memory, CRC32C micro-WAL, and Merkle delta sync.",
+  "license": "Apache-2.0",
+  "type": "module",
+  "main": "./trajectdb_wasm.mjs",
+  "module": "./trajectdb_wasm.mjs",
+  "types": "./trajectdb_wasm.d.ts",
+  "exports": {
+    ".": {
+      "types": "./trajectdb_wasm.d.ts",
+      "import": "./trajectdb_wasm.mjs"
+    },
+    "./trajectdb.wasm": "./trajectdb.wasm"
+  },
+  "files": [
+    "trajectdb_wasm.mjs",
+    "trajectdb_wasm.d.ts",
+    "trajectdb.wasm"
+  ],
+  "sideEffects": false,
+  "keywords": [
+    "trajectdb",
+    "edge-database",
+    "webassembly",
+    "wasm",
+    "local-ai",
+    "vector-search",
+    "bm25",
+    "agent-memory",
+    "merkle-dag",
+    "opfs",
+    "indexeddb"
+  ],
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/future-agi/trajectdb.git",
+    "directory": "sdk/wasm"
+  }
+}

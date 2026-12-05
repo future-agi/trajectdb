@@ -1,0 +1,99 @@
+# Isolated Staging Sandbox Namespace & Egress Guardrails
+#
+# Guarantees that workloads running inside `trajectdb-sandbox` can communicate ONLY
+# with pods inside `trajectdb-sandbox`, cluster DNS (`kube-system`), and explicitly
+# configured sandbox object storage (HTTPS :443 / MinIO :9000) — and are BLOCKED
+# from accidentally reaching production namespaces (`trajectdb`, `production`,
+# `clickhouse`, `clickhouse-prod`, `futureagi-prod`, `default`).
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: trajectdb-sandbox
+  labels:
+    app.kubernetes.io/part-of: trajectdb-sandbox
+    environment: sandbox
+    trajectdb.io/isolation: strict
+    pod-security.kubernetes.io/enforce: baseline
+    pod-security.kubernetes.io/audit: restricted
+    pod-security.kubernetes.io/warn: restricted
+---
+# Default-deny cross-namespace egress for every pod in `trajectdb-sandbox`.
+# Only intra-namespace traffic, cluster DNS, and S3/MinIO object storage egress
+# (explicitly excluding production namespaces!) are permitted.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: sandbox-isolate-egress-block-prod
+  namespace: trajectdb-sandbox
+  labels:
+    app.kubernetes.io/part-of: trajectdb-sandbox
+    trajectdb.io/isolation: strict
+spec:
+  podSelector: {}
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    # Allow intra-namespace traffic between ClickHouse sandbox, TrajectDB shards/coordinator,
+    # shadow-diff CronJob, and soak Job pods.
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: trajectdb-sandbox
+    # Allow Prometheus scraping of /metrics on :8081 and :9108 from monitoring namespace.
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: monitoring
+      ports:
+        - protocol: TCP
+          port: 8081
+        - protocol: TCP
+          port: 9108
+  egress:
+    # 1. Intra-namespace communication ONLY (clickhouse-sandbox <-> trajectdb-sandbox <-> jobs).
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: trajectdb-sandbox
+    # 2. Cluster DNS resolution (CoreDNS / kube-dns in kube-system).
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    # 3. External HTTPS (:443) for sandbox S3 bucket / image registries ONLY —
+    #    explicitly blocking RFC1918 cluster-internal production CIDRs by denying
+    #    pod-to-pod egress to any namespace outside `trajectdb-sandbox`.
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except:
+              - 10.0.0.0/8
+              - 172.16.0.0/12
+              - 192.168.0.0/16
+      ports:
+        - protocol: TCP
+          port: 443
+---
+# ResourceQuota so sandbox replay/soak workloads can never starve a shared staging cluster.
+apiVersion: v1
+kind: ResourceQuota
+metadata:
+  name: trajectdb-sandbox-quota
+  namespace: trajectdb-sandbox
+  labels:
+    app.kubernetes.io/part-of: trajectdb-sandbox
+spec:
+  hard:
+    requests.cpu: "24"
+    requests.memory: "48Gi"
+    limits.cpu: "32"
+    limits.memory: "64Gi"
+    persistentvolumeclaims: "16"
+    pods: "30"

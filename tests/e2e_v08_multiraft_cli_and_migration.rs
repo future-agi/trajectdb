@@ -1,0 +1,1409 @@
+//! End-to-End Verification Suite for TrajectDB v0.8.0:
+//! 1. CLI Multi-Raft, Stateless-S3 & WAL-fsync flag help + security/validation checks
+//! 2. Live 4-process CLI binary Multi-Raft cluster (3 `trajectdb serve` replicas + 1 `trajectdb coordinator`):
+//!    quorum-replicated ingest across all 3 OS processes, active leader `SIGKILL`, automatic
+//!    re-election in higher term, transparent Coordinator failover, 0 lost/duplicate spans!
+//! 3. Live Resumable ClickHouse -> TrajectDB Migration + Crash/Resume + Shadow-Diff Parity:
+//!    real mock ClickHouse HTTP server + real TrajectDB HTTP server, FutureAGI column mapping,
+//!    SQLite WAL checkpoint journal, injected mid-migration failure + pre-checkpoint SIGKILL
+//!    replay dedup + `--resume` + `--shadow-diff` positive & negative parity verification!
+
+use std::collections::{BTreeMap, HashSet};
+use std::fs;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use trajectdb::codec::json::{self, JsonValue};
+use trajectdb::model::ids::{SpanId, TraceId};
+use trajectdb::server::http::spawn_server;
+use trajectdb::{DbConfig, Span, SpanKind, TrajectDb};
+
+fn make_temp_dir(label: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "trajectdb_v08_cli_mig_{label}_{}",
+        SpanId::new_random().to_hex()
+    ));
+    fs::create_dir_all(&dir).expect("create temp test dir");
+    dir
+}
+
+fn free_local_port() -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+    listener.local_addr().expect("local addr").port()
+}
+
+struct ChildGuard {
+    child: Option<Child>,
+}
+
+impl ChildGuard {
+    fn new(child: Child) -> Self {
+        Self { child: Some(child) }
+    }
+
+    fn kill_and_wait(&mut self) {
+        if let Some(mut c) = self.child.take() {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+    }
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        self.kill_and_wait();
+    }
+}
+
+fn http_request(addr: &str, method: &str, path: &str, body: Option<&[u8]>) -> Result<(u16, Vec<u8>), String> {
+    let mut stream = TcpStream::connect_timeout(
+        &addr.parse().map_err(|e| format!("bad addr {addr}: {e}"))?,
+        Duration::from_secs(2),
+    )
+    .map_err(|e| format!("connect {addr}: {e}"))?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+    let payload = body.unwrap_or(&[]);
+    let ct = if body.is_some() {
+        "Content-Type: application/json\r\n"
+    } else {
+        ""
+    };
+    let req = format!(
+        "{method} {path} HTTP/1.1\r\nHost: {addr}\r\n{ct}Content-Length: {}\r\nConnection: close\r\n\r\n",
+        payload.len()
+    );
+    stream
+        .write_all(req.as_bytes())
+        .map_err(|e| format!("write headers: {e}"))?;
+    if !payload.is_empty() {
+        stream
+            .write_all(payload)
+            .map_err(|e| format!("write body: {e}"))?;
+    }
+    stream.flush().map_err(|e| format!("flush: {e}"))?;
+
+    let mut raw = Vec::new();
+    stream
+        .read_to_end(&mut raw)
+        .map_err(|e| format!("read response: {e}"))?;
+    let split = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .ok_or_else(|| "malformed HTTP response".to_string())?;
+    let head = String::from_utf8_lossy(&raw[..split]);
+    let status = head
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|c| c.parse::<u16>().ok())
+        .ok_or_else(|| format!("missing status code in '{head}'"))?;
+    Ok((status, raw[split + 4..].to_vec()))
+}
+
+fn wait_until<F>(timeout: Duration, desc: &str, mut cond: F)
+where
+    F: FnMut() -> bool,
+{
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if cond() {
+            return;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    panic!("timed out waiting for: {desc}");
+}
+
+fn query_span_count(http_addr: &str) -> Option<i64> {
+    let body = br#"{"query":"SELECT COUNT(*) AS cnt FROM spans"}"#;
+    let (code, resp) = http_request(http_addr, "POST", "/api/v1/query", Some(body)).ok()?;
+    if code != 200 {
+        return None;
+    }
+    let s = std::str::from_utf8(&resp).ok()?;
+    let v = json::parse(s).ok()?;
+    let rows = v.get("rows")?.as_array()?;
+    let first = rows.first()?;
+    first
+        .get("cnt")
+        .or_else(|| first.get("COUNT(*)"))
+        .and_then(|x| x.as_i64())
+}
+
+fn query_raft_status(raft_addr: &str, shard_id: u32) -> Option<JsonValue> {
+    let path = format!("/raft/group/{shard_id}/status");
+    let (code, resp) = http_request(raft_addr, "GET", &path, None).ok()?;
+    if code != 200 {
+        return None;
+    }
+    let s = std::str::from_utf8(&resp).ok()?;
+    json::parse(s).ok()
+}
+
+// ── Test 1: CLI Help, Multi-Raft / Stateless-S3 / WAL Flags & Fail-Closed Security Validation ─────
+
+#[test]
+fn test_01_cli_help_and_multiraft_flag_validation() {
+    let bin = env!("CARGO_BIN_EXE_trajectdb");
+
+    // 1. Top-level `--help` documents all new v0.8 flags
+    let top_help = Command::new(bin)
+        .arg("--help")
+        .output()
+        .expect("run trajectdb --help");
+    assert!(top_help.status.success(), "trajectdb --help must exit 0");
+    let top_out = String::from_utf8_lossy(&top_help.stdout);
+    for needle in [
+        "--multi-raft-shard-id",
+        "--multi-raft-node-id",
+        "--multi-raft-bind",
+        "--multi-raft-peers",
+        "--multi-raft-shards",
+        "--stateless-s3",
+        "--wal-fsync-every",
+    ] {
+        assert!(
+            top_out.contains(needle),
+            "trajectdb --help missing expected flag {needle}:\n{top_out}"
+        );
+    }
+
+    // 2. `trajectdb serve --help` exits 0 and documents Multi-Raft, Stateless-S3 & WAL fsync flags
+    let serve_help = Command::new(bin)
+        .args(["serve", "--help"])
+        .output()
+        .expect("run trajectdb serve --help");
+    assert!(serve_help.status.success(), "trajectdb serve --help must exit 0");
+    let serve_out = String::from_utf8_lossy(&serve_help.stdout);
+    for needle in [
+        "--multi-raft-shard-id",
+        "--multi-raft-node-id",
+        "--multi-raft-bind",
+        "--multi-raft-peers",
+        "--stateless-s3",
+        "--wal-fsync-every",
+    ] {
+        assert!(
+            serve_out.contains(needle),
+            "trajectdb serve --help missing {needle}:\n{serve_out}"
+        );
+    }
+
+    // 3. `trajectdb coordinator --help` exits 0 and documents `--multi-raft-shards`
+    let coord_help = Command::new(bin)
+        .args(["coordinator", "--help"])
+        .output()
+        .expect("run trajectdb coordinator --help");
+    assert!(
+        coord_help.status.success(),
+        "trajectdb coordinator --help must exit 0"
+    );
+    let coord_out = String::from_utf8_lossy(&coord_help.stdout);
+    assert!(
+        coord_out.contains("--multi-raft-shards"),
+        "trajectdb coordinator --help missing --multi-raft-shards:\n{coord_out}"
+    );
+
+    // 4. Fail-closed checks: `--stateless-s3` without object store MUST fail loudly
+    let bad_s3 = Command::new(bin)
+        .args(["serve", "--bind", "127.0.0.1:0", "--stateless-s3"])
+        .output()
+        .expect("run serve --stateless-s3 without object store");
+    assert!(
+        !bad_s3.status.success(),
+        "serve --stateless-s3 without object store must fail"
+    );
+    let bad_s3_err = String::from_utf8_lossy(&bad_s3.stderr);
+    assert!(
+        bad_s3_err.contains("--stateless-s3"),
+        "unexpected stderr: {bad_s3_err}"
+    );
+
+    // 5. Fail-closed checks: non-loopback plaintext `--multi-raft-shards` without TLS MUST fail
+    let bad_mr_tls = Command::new(bin)
+        .args([
+            "coordinator",
+            "--bind",
+            "127.0.0.1:0",
+            "--multi-raft-shards",
+            "0=1@http://10.0.0.10:4318|10.0.0.10:7200+2@http://10.0.0.11:4318|10.0.0.11:7200",
+        ])
+        .output()
+        .expect("run coordinator with non-loopback plaintext multi-raft-shards");
+    assert!(
+        !bad_mr_tls.status.success(),
+        "coordinator must refuse non-loopback plaintext --multi-raft-shards without TLS"
+    );
+    let bad_mr_err = String::from_utf8_lossy(&bad_mr_tls.stderr);
+    assert!(
+        bad_mr_err.contains("--multi-raft-shards"),
+        "unexpected stderr: {bad_mr_err}"
+    );
+
+    // 6. Malformed `--multi-raft-shards` spec MUST be rejected cleanly
+    let bad_mr_parse = Command::new(bin)
+        .args([
+            "coordinator",
+            "--bind",
+            "127.0.0.1:0",
+            "--multi-raft-shards",
+            "0=not_a_valid_replica",
+        ])
+        .output()
+        .expect("run coordinator with malformed --multi-raft-shards");
+    assert!(
+        !bad_mr_parse.status.success(),
+        "coordinator must reject malformed --multi-raft-shards"
+    );
+}
+
+// ── Test 2: Live 4-Process CLI Binary Multi-Raft Quorum Cluster + Leader Kill Failover ───────────
+
+#[test]
+fn test_02_live_cli_three_node_multi_raft_cluster_and_leader_failover() {
+    let bin = env!("CARGO_BIN_EXE_trajectdb");
+    let dir = make_temp_dir("live_cli_multiraft");
+
+    let http_ports = [free_local_port(), free_local_port(), free_local_port()];
+    let raft_ports = [free_local_port(), free_local_port(), free_local_port()];
+    let coord_port = free_local_port();
+
+    let http_addrs: Vec<String> = http_ports
+        .iter()
+        .map(|p| format!("127.0.0.1:{p}"))
+        .collect();
+    let raft_addrs: Vec<String> = raft_ports
+        .iter()
+        .map(|p| format!("127.0.0.1:{p}"))
+        .collect();
+    let coord_addr = format!("127.0.0.1:{coord_port}");
+
+    let peers_spec = format!(
+        "1={},2={},3={}",
+        raft_addrs[0], raft_addrs[1], raft_addrs[2]
+    );
+    let multi_raft_shards_spec = format!(
+        "0=1@http://{}|{}+2@http://{}|{}+3@http://{}|{}",
+        http_addrs[0],
+        raft_addrs[0],
+        http_addrs[1],
+        raft_addrs[1],
+        http_addrs[2],
+        raft_addrs[2]
+    );
+
+    // Spawn 3 real `trajectdb serve` CLI processes forming Multi-Raft Shard 0!
+    let mut shard_procs: Vec<ChildGuard> = Vec::new();
+    for idx in 0..3usize {
+        let node_id = (idx + 1) as u64;
+        let data_dir = dir.join(format!("shard0_node_{node_id}"));
+        let child = Command::new(bin)
+            .args([
+                "serve",
+                "--data",
+                data_dir.to_str().unwrap(),
+                "--node-id",
+                &format!("cli-shard0-node-{node_id}"),
+                "--bind",
+                &http_addrs[idx],
+                "--workers",
+                "4",
+                "--drain-secs",
+                "0",
+                "--scrub-interval-secs",
+                "0",
+                "--wal-fsync-every",
+                "1",
+                "--multi-raft-shard-id",
+                "0",
+                "--multi-raft-node-id",
+                &node_id.to_string(),
+                "--multi-raft-bind",
+                &raft_addrs[idx],
+                "--multi-raft-peers",
+                &peers_spec,
+                "--multi-raft-heartbeat-ms",
+                "30",
+                "--multi-raft-election-timeout-ms",
+                "180",
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn trajectdb serve multi-raft replica");
+        shard_procs.push(ChildGuard::new(child));
+    }
+
+    // Spawn 1 real `trajectdb coordinator` CLI process wired via `--multi-raft-shards`!
+    let coord_child = Command::new(bin)
+        .args([
+            "coordinator",
+            "--bind",
+            &coord_addr,
+            "--workers",
+            "8",
+            "--drain-secs",
+            "0",
+            "--multi-raft-shards",
+            &multi_raft_shards_spec,
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn trajectdb coordinator");
+    let _coord_proc = ChildGuard::new(coord_child);
+
+    // Wait for all 3 shard HTTP servers + coordinator to come online
+    wait_until(
+        Duration::from_secs(10),
+        "all 3 CLI shard HTTP servers and coordinator respond /health",
+        || {
+            http_addrs
+                .iter()
+                .all(|a| http_request(a, "GET", "/health", None).is_ok_and(|(c, _)| c == 200))
+                && http_request(&coord_addr, "GET", "/health", None).is_ok_and(|(c, _)| c == 200)
+        },
+    );
+
+    // Wait for Shard 0 Multi-Raft group to elect an initial leader with committed no-op
+    let mut old_leader_idx: Option<usize> = None;
+    let mut old_leader_id: u64 = 0;
+    let mut old_term: u64 = 0;
+    wait_until(
+        Duration::from_secs(10),
+        "Shard 0 CLI Multi-Raft group elects initial leader",
+        || {
+            for (idx, raddr) in raft_addrs.iter().enumerate() {
+                if let Some(st) = query_raft_status(raddr, 0)
+                    && st.get("role").and_then(|v| v.as_str()) == Some("LEADER")
+                    && st.get("commit_index").and_then(|v| v.as_u64()).unwrap_or(0) >= 1
+                {
+                    old_leader_idx = Some(idx);
+                    old_leader_id = st.get("node_id").and_then(|v| v.as_u64()).unwrap_or(0);
+                    old_term = st.get("current_term").and_then(|v| v.as_u64()).unwrap_or(0);
+                    return true;
+                }
+            }
+            false
+        },
+    );
+    let leader1_idx = old_leader_idx.expect("initial leader index");
+    assert!(old_leader_id >= 1 && old_term >= 1);
+
+    // Helper to build a JSON batch of N spans
+    let make_batch = |prefix: &str, count: usize| -> Vec<u8> {
+        let mut arr = Vec::with_capacity(count);
+        for i in 0..count {
+            let sp = Span {
+                trace_id: TraceId::new_random(),
+                span_id: SpanId::new_random(),
+                name: format!("{prefix}_{i}"),
+                kind: SpanKind::Llm,
+                model: "claude-3-7-sonnet".into(),
+                user_id: format!("cli_user_{}", i % 3),
+                input_tokens: 100 + i as u64,
+                output_tokens: 40 + i as u64,
+                cost_usd: 0.0025,
+                output_text: format!("cli multi-raft quorum payload {prefix} #{i}"),
+                ..Span::default()
+            };
+            arr.push(sp.to_json());
+        }
+        JsonValue::Array(arr).to_canonical_string().into_bytes()
+    };
+
+    // 1. Ingest Batch 1 (12 spans) through the CLI Coordinator -> quorum committed on all 3 shards!
+    let batch1 = make_batch("pre_failover", 12);
+    let (st1, body1) =
+        http_request(&coord_addr, "POST", "/api/v1/spans/batch", Some(&batch1)).expect("POST batch1");
+    assert_eq!(
+        st1,
+        201,
+        "Coordinator batch 1 ingest failed: {}",
+        String::from_utf8_lossy(&body1)
+    );
+
+    // Confirm ALL 3 CLI shard OS processes have applied all 12 spans!
+    wait_until(
+        Duration::from_secs(8),
+        "all 3 CLI shard processes replicate batch 1 (12 spans)",
+        || {
+            http_addrs
+                .iter()
+                .all(|a| query_span_count(a) == Some(12))
+        },
+    );
+
+    // 2. SIGKILL the active leader CLI shard process mid-flight!
+    shard_procs[leader1_idx].kill_and_wait();
+
+    // 3. Wait for one of the 2 surviving CLI shard processes to win election in a strictly higher term!
+    let mut new_leader_id = 0u64;
+    let mut new_term = 0u64;
+    wait_until(
+        Duration::from_secs(10),
+        "surviving 2 CLI shard processes elect a new Multi-Raft leader in higher term",
+        || {
+            for (idx, raddr) in raft_addrs.iter().enumerate() {
+                if idx == leader1_idx {
+                    continue;
+                }
+                if let Some(st) = query_raft_status(raddr, 0)
+                    && st.get("role").and_then(|v| v.as_str()) == Some("LEADER")
+                {
+                    let nid = st.get("node_id").and_then(|v| v.as_u64()).unwrap_or(0);
+                    let term = st.get("current_term").and_then(|v| v.as_u64()).unwrap_or(0);
+                    if nid != old_leader_id && term > old_term {
+                        new_leader_id = nid;
+                        new_term = term;
+                        return true;
+                    }
+                }
+            }
+            false
+        },
+    );
+    assert_ne!(new_leader_id, old_leader_id);
+    assert!(new_term > old_term);
+
+    // 4. Ingest Batch 2 (12 more spans) through the EXACT SAME CLI Coordinator -> automatic failover!
+    let batch2 = make_batch("post_failover", 12);
+    let (st2, body2) =
+        http_request(&coord_addr, "POST", "/api/v1/spans/batch", Some(&batch2)).expect("POST batch2");
+    assert_eq!(
+        st2,
+        201,
+        "Coordinator post-failover batch 2 ingest failed: {}",
+        String::from_utf8_lossy(&body2)
+    );
+
+    // 5. Verify BOTH surviving CLI shard processes AND Coordinator SQL query report exact 24 spans!
+    wait_until(
+        Duration::from_secs(8),
+        "both surviving CLI shards apply all 24 pre+post failover spans",
+        || {
+            http_addrs
+                .iter()
+                .enumerate()
+                .filter(|&(i, _)| i != leader1_idx)
+                .all(|(_, a)| query_span_count(a) == Some(24))
+        },
+    );
+    let coord_cnt = query_span_count(&coord_addr);
+    assert_eq!(
+        coord_cnt,
+        Some(24),
+        "Coordinator SELECT COUNT(*) after failover must return exact 24 spans"
+    );
+
+    drop(_coord_proc);
+    drop(shard_procs);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+// ── Mock ClickHouse HTTP Server for Deliverable 2 E2E Verification ───────────────────────────────
+
+#[derive(Clone)]
+struct MockChSpan {
+    partition: String,
+    id: String,
+    trace_id: String,
+    parent_span_id: String,
+    project_id: String,
+    end_user_id: String,
+    trace_session_id: String,
+    name: String,
+    model: String,
+    status: String,
+    start_time: String,
+    latency_ms: f64,
+    prompt_tokens: u64,
+    completion_tokens: u64,
+    cost: f64,
+    input: String,
+    output: String,
+    env_attr: String,
+    tier_num: i64,
+    flagged: bool,
+    version: u64,
+    peerdb_version: Option<u64>,
+}
+
+impl MockChSpan {
+    fn to_json_each_row(&self) -> String {
+        let mut attrs_s = BTreeMap::new();
+        attrs_s.insert("env".into(), JsonValue::String(self.env_attr.clone()));
+        attrs_s.insert("region".into(), JsonValue::String("us-east-1".into()));
+
+        let mut attrs_n = BTreeMap::new();
+        attrs_n.insert("tier_num".into(), JsonValue::Int(self.tier_num));
+
+        let mut attrs_b = BTreeMap::new();
+        attrs_b.insert("flagged".into(), JsonValue::Bool(self.flagged));
+
+        let mut extra = BTreeMap::new();
+        extra.insert("source_system".into(), JsonValue::String("clickhouse_legacy".into()));
+
+        let mut m = BTreeMap::new();
+        m.insert("id".into(), JsonValue::String(self.id.clone()));
+        m.insert("trace_id".into(), JsonValue::String(self.trace_id.clone()));
+        if !self.parent_span_id.is_empty() {
+            m.insert(
+                "parent_span_id".into(),
+                JsonValue::String(self.parent_span_id.clone()),
+            );
+        }
+        m.insert("project_id".into(), JsonValue::String(self.project_id.clone()));
+        m.insert("end_user_id".into(), JsonValue::String(self.end_user_id.clone()));
+        m.insert(
+            "trace_session_id".into(),
+            JsonValue::String(self.trace_session_id.clone()),
+        );
+        m.insert("name".into(), JsonValue::String(self.name.clone()));
+        m.insert("kind".into(), JsonValue::String("llm".into()));
+        m.insert("provider".into(), JsonValue::String("futureagi-gateway".into()));
+        m.insert("model".into(), JsonValue::String(self.model.clone()));
+        m.insert("status".into(), JsonValue::String(self.status.clone()));
+        m.insert("start_time".into(), JsonValue::String(self.start_time.clone()));
+        m.insert("latency_ms".into(), JsonValue::Float(self.latency_ms));
+        m.insert("prompt_tokens".into(), JsonValue::Int(self.prompt_tokens as i64));
+        m.insert(
+            "completion_tokens".into(),
+            JsonValue::Int(self.completion_tokens as i64),
+        );
+        m.insert("cost".into(), JsonValue::Float(self.cost));
+        m.insert("input".into(), JsonValue::String(self.input.clone()));
+        m.insert("output".into(), JsonValue::String(self.output.clone()));
+        m.insert("attrs_string".into(), JsonValue::Object(attrs_s));
+        m.insert("attrs_number".into(), JsonValue::Object(attrs_n));
+        m.insert("attrs_bool".into(), JsonValue::Object(attrs_b));
+        m.insert(
+            "attributes_extra".into(),
+            JsonValue::String(JsonValue::Object(extra).to_canonical_string()),
+        );
+        m.insert("_version".into(), JsonValue::Int(self.version as i64));
+        m.insert("is_deleted".into(), JsonValue::Int(0));
+        if let Some(pv) = self.peerdb_version {
+            m.insert("_peerdb_version".into(), JsonValue::Int(pv as i64));
+            m.insert("_peerdb_is_deleted".into(), JsonValue::Int(0));
+        }
+        JsonValue::Object(m).to_canonical_string()
+    }
+}
+
+#[derive(Clone)]
+struct MockChScore {
+    id: String,
+    trace_id: String,
+    span_id: String,
+    project_id: String,
+    name: String,
+    value_num: f64,
+    label: String,
+    source: String,
+    comment: String,
+}
+
+impl MockChScore {
+    fn to_json_each_row(&self) -> String {
+        let mut m = BTreeMap::new();
+        m.insert("id".into(), JsonValue::String(self.id.clone()));
+        m.insert("trace_id".into(), JsonValue::String(self.trace_id.clone()));
+        m.insert("span_id".into(), JsonValue::String(self.span_id.clone()));
+        m.insert("tracer_project_id".into(), JsonValue::String(self.project_id.clone()));
+        m.insert("name".into(), JsonValue::String(self.name.clone()));
+        m.insert("value_num".into(), JsonValue::Float(self.value_num));
+        m.insert("label".into(), JsonValue::String(self.label.clone()));
+        m.insert("source".into(), JsonValue::String(self.source.clone()));
+        m.insert("comment".into(), JsonValue::String(self.comment.clone()));
+        m.insert("is_deleted".into(), JsonValue::Int(0));
+        JsonValue::Object(m).to_canonical_string()
+    }
+}
+
+struct MockClickHouseState {
+    spans: Vec<MockChSpan>,
+    scores: Vec<MockChScore>,
+    fail_p2_keyset_page2: AtomicBool,
+    p1_fetch_count: AtomicUsize,
+    keyset_queries_seen: AtomicUsize,
+    safety_settings_violations: AtomicUsize,
+}
+
+fn extract_quoted_after(haystack: &str, prefix: &str) -> Option<String> {
+    let idx = haystack.find(prefix)?;
+    let rest = &haystack[idx + prefix.len()..];
+    let end = rest.find('\'')?;
+    Some(rest[..end].to_string())
+}
+
+fn extract_keyset_tuple(haystack: &str) -> Option<(String, String)> {
+    let marker = "(start_time, id) > ('";
+    let idx = haystack.find(marker)?;
+    let rest = &haystack[idx + marker.len()..];
+    let ts_end = rest.find("', '")?;
+    let ts = rest[..ts_end].to_string();
+    let after_sep = &rest[ts_end + 4..];
+    let id_end = after_sep.find('\'')?;
+    let id = after_sep[..id_end].to_string();
+    Some((ts, id))
+}
+
+fn extract_usize_after(haystack: &str, token: &str) -> Option<usize> {
+    let idx = haystack.find(token)?;
+    let rest = haystack[idx + token.len()..].trim_start();
+    let num_str: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    num_str.parse::<usize>().ok()
+}
+
+fn is_span_ch_table_sql(sql: &str) -> bool {
+    sql.contains("FROM `spans`")
+        || sql.contains("FROM `observations`")
+        || sql.contains("FROM `tracer_observation_span`")
+}
+
+fn is_score_ch_table_sql(sql: &str) -> bool {
+    sql.contains("FROM `scores`")
+        || sql.contains("FROM `tracer_eval_logger`")
+        || sql.contains("FROM `tracer_eval_logger_v2`")
+        || sql.contains("FROM `model_hub_score`")
+}
+
+fn handle_mock_clickhouse_query(
+    state: &MockClickHouseState,
+    query_string: &str,
+    sql: &str,
+) -> (u16, String) {
+    // Enforce mandatory ClickHouse read-only & resource safety caps!
+    if !query_string.contains("readonly=1")
+        || !sql.contains("max_execution_time=")
+        || !sql.contains("max_bytes_to_read=")
+        || !sql.contains("FORMAT JSONEachRow")
+    {
+        state
+            .safety_settings_violations
+            .fetch_add(1, Ordering::SeqCst);
+        return (400, "missing required ClickHouse safety settings".into());
+    }
+
+    // 1. system.parts partition discovery
+    if sql.contains("FROM system.parts") {
+        if sql.contains("table = 'spans'")
+            || sql.contains("table = 'observations'")
+            || sql.contains("table = 'tracer_observation_span'")
+        {
+            let p1 = state.spans.iter().filter(|s| s.partition == "20260301").count();
+            let p2 = state.spans.iter().filter(|s| s.partition == "20260302").count();
+            let body = format!(
+                "{{\"partition_key\":\"20260301\",\"total_rows\":{p1}}}\n\
+                 {{\"partition_key\":\"20260302\",\"total_rows\":{p2}}}\n"
+            );
+            return (200, body);
+        }
+        if sql.contains("table = 'scores'")
+            || sql.contains("table = 'tracer_eval_logger'")
+            || sql.contains("table = 'tracer_eval_logger_v2'")
+            || sql.contains("table = 'model_hub_score'")
+        {
+            let total = state.scores.len();
+            let body = format!("{{\"partition_key\":\"20260301\",\"total_rows\":{total}}}\n");
+            return (200, body);
+        }
+        return (200, String::new());
+    }
+
+    // Every non-system table query MUST use `FINAL` and MUST NOT use drifting `OFFSET`!
+    if !sql.contains(" FINAL ") || sql.contains(" OFFSET ") {
+        state
+            .safety_settings_violations
+            .fetch_add(1, Ordering::SeqCst);
+        return (
+            400,
+            format!("table query must use FINAL and keyset pagination (no OFFSET): {sql}"),
+        );
+    }
+
+    // 2. Shadow-diff aggregates on span tables
+    if sql.contains("AS total_rows FROM ") && is_span_ch_table_sql(sql) {
+        return (
+            200,
+            format!("{{\"total_rows\":{}}}\n", state.spans.len()),
+        );
+    }
+    if sql.contains("AS error_count") && is_span_ch_table_sql(sql) {
+        let errs = state.spans.iter().filter(|s| s.status == "ERROR").count();
+        return (200, format!("{{\"error_count\":{errs}}}\n"));
+    }
+    if sql.contains("AS distinct_traces") && is_span_ch_table_sql(sql) {
+        let uniq: HashSet<&str> = state.spans.iter().map(|s| s.trace_id.as_str()).collect();
+        return (200, format!("{{\"distinct_traces\":{}}}\n", uniq.len()));
+    }
+    if sql.contains("GROUP BY model") && is_span_ch_table_sql(sql) {
+        let mut by_model: BTreeMap<&str, (usize, f64, u64, u64)> = BTreeMap::new();
+        for sp in &state.spans {
+            let e = by_model.entry(sp.model.as_str()).or_insert((0, 0.0, 0, 0));
+            e.0 += 1;
+            e.1 += sp.cost;
+            e.2 += sp.prompt_tokens;
+            e.3 += sp.completion_tokens;
+        }
+        let mut lines = Vec::new();
+        for (model, (cnt, cost, in_t, out_t)) in by_model {
+            lines.push(format!(
+                "{{\"model\":\"{model}\",\"cnt\":{cnt},\"total_cost\":{cost:.8},\"total_input_tokens\":{in_t},\"total_output_tokens\":{out_t}}}"
+            ));
+        }
+        return (200, lines.join("\n") + "\n");
+    }
+
+    // 3. Shadow-diff sample point lookup rows on span tables
+    if sql.starts_with("SELECT id, trace_id, model, status, cost, prompt_tokens, completion_tokens")
+        && is_span_ch_table_sql(sql)
+    {
+        let limit = extract_usize_after(sql, "LIMIT").unwrap_or(20);
+        let mut sorted: Vec<&MockChSpan> = state.spans.iter().collect();
+        sorted.sort_by(|a, b| (&a.start_time, &a.id).cmp(&(&b.start_time, &b.id)));
+        let mut lines = Vec::new();
+        for sp in sorted.into_iter().take(limit) {
+            lines.push(format!(
+                "{{\"id\":\"{}\",\"trace_id\":\"{}\",\"model\":\"{}\",\"status\":\"{}\",\"cost\":{:.8},\"prompt_tokens\":{},\"completion_tokens\":{}}}",
+                sp.id, sp.trace_id, sp.model, sp.status, sp.cost, sp.prompt_tokens, sp.completion_tokens
+            ));
+        }
+        return (200, lines.join("\n") + "\n");
+    }
+
+    // 4. Keyset-paginated `FINAL` partition extraction on span tables
+    if sql.starts_with("SELECT * FROM ") && is_span_ch_table_sql(sql) {
+        let pk = extract_quoted_after(sql, "_partition_id = '");
+        let limit = extract_usize_after(sql, "LIMIT").unwrap_or(2000);
+        let cursor = extract_keyset_tuple(sql);
+        if cursor.is_some() {
+            state.keyset_queries_seen.fetch_add(1, Ordering::SeqCst);
+        }
+        if pk.as_deref() == Some("20260301") {
+            state.p1_fetch_count.fetch_add(1, Ordering::SeqCst);
+        }
+        if pk.as_deref() == Some("20260302")
+            && cursor.is_some()
+            && state.fail_p2_keyset_page2.load(Ordering::Acquire)
+        {
+            return (503, "simulated ClickHouse mid-migration outage".into());
+        }
+        let mut matching: Vec<&MockChSpan> = state
+            .spans
+            .iter()
+            .filter(|s| pk.as_deref().is_none_or(|p| s.partition == p))
+            .collect();
+        matching.sort_by(|a, b| (&a.start_time, &a.id).cmp(&(&b.start_time, &b.id)));
+        let filtered: Vec<&MockChSpan> = matching
+            .into_iter()
+            .filter(|s| match cursor {
+                Some((ref cts, ref cid)) => {
+                    (s.start_time.as_str(), s.id.as_str()) > (cts.as_str(), cid.as_str())
+                }
+                None => true,
+            })
+            .take(limit)
+            .collect();
+        let mut out = String::new();
+        for sp in filtered {
+            out.push_str(&sp.to_json_each_row());
+            out.push('\n');
+        }
+        return (200, out);
+    }
+
+    // 5. Score/eval table count & keyset extraction
+    if sql.contains("AS total_rows FROM ") && is_score_ch_table_sql(sql) {
+        return (
+            200,
+            format!("{{\"total_rows\":{}}}\n", state.scores.len()),
+        );
+    }
+    if sql.starts_with("SELECT * FROM ") && is_score_ch_table_sql(sql) {
+        let limit = extract_usize_after(sql, "LIMIT").unwrap_or(2000);
+        let cursor_id = extract_quoted_after(sql, "id > '");
+        let mut sorted: Vec<&MockChScore> = state.scores.iter().collect();
+        sorted.sort_by(|a, b| a.id.cmp(&b.id));
+        let filtered: Vec<&MockChScore> = sorted
+            .into_iter()
+            .filter(|sc| match cursor_id {
+                Some(ref cid) => sc.id.as_str() > cid.as_str(),
+                None => true,
+            })
+            .take(limit)
+            .collect();
+        let mut out = String::new();
+        for sc in filtered {
+            out.push_str(&sc.to_json_each_row());
+            out.push('\n');
+        }
+        return (200, out);
+    }
+
+    (404, format!("unhandled mock ClickHouse query: {sql}"))
+}
+
+fn spawn_mock_clickhouse_server(
+    state: Arc<MockClickHouseState>,
+) -> (String, Arc<AtomicBool>, thread::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock clickhouse");
+    let addr = listener.local_addr().expect("mock ch addr").to_string();
+    listener.set_nonblocking(true).expect("nonblocking");
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let sd = shutdown.clone();
+
+    let handle = thread::spawn(move || {
+        while !sd.load(Ordering::Acquire) {
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+                    let st = state.clone();
+                    thread::spawn(move || {
+                        let mut reader = BufReader::new(stream);
+                        let mut req_line = String::new();
+                        if reader.read_line(&mut req_line).unwrap_or(0) == 0 {
+                            return;
+                        }
+                        let target = req_line.split_whitespace().nth(1).unwrap_or("/");
+                        let query_string = target.split_once('?').map(|(_, q)| q).unwrap_or("");
+
+                        let mut content_len = 0usize;
+                        loop {
+                            let mut hline = String::new();
+                            if reader.read_line(&mut hline).unwrap_or(0) == 0 {
+                                break;
+                            }
+                            if hline == "\r\n" || hline == "\n" {
+                                break;
+                            }
+                            if let Some((k, v)) = hline.split_once(':')
+                                && k.trim().eq_ignore_ascii_case("content-length")
+                            {
+                                content_len = v.trim().parse::<usize>().unwrap_or(0);
+                            }
+                        }
+                        let mut body_buf = vec![0u8; content_len];
+                        if content_len > 0 {
+                            let _ = reader.read_exact(&mut body_buf);
+                        }
+                        let sql = String::from_utf8_lossy(&body_buf).to_string();
+                        let (code, resp_body) =
+                            handle_mock_clickhouse_query(&st, query_string, &sql);
+                        let status_text = match code {
+                            200 => "OK",
+                            400 => "Bad Request",
+                            404 => "Not Found",
+                            _ => "Service Unavailable",
+                        };
+                        let resp = format!(
+                            "HTTP/1.1 {code} {status_text}\r\nContent-Type: application/x-ndjson\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                            resp_body.len()
+                        );
+                        let mut sock = reader.into_inner();
+                        let _ = sock.write_all(resp.as_bytes());
+                        let _ = sock.flush();
+                    });
+                }
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    (addr, shutdown, handle)
+}
+
+// ── Test 3: Live Resumable ClickHouse -> TrajectDB Migration + Crash/Resume + Shadow-Diff ────────
+
+#[test]
+fn test_03_live_resumable_clickhouse_migration_crash_resume_and_shadow_diff() {
+    let dir = make_temp_dir("ch_migration");
+    let ckpt_db = dir.join("migration_checkpoint.sqlite");
+    let script_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("deploy/migration/clickhouse_to_trajectdb.py");
+    assert!(script_path.exists(), "migration script must exist");
+
+    // Build 50 realistic FutureAGI ClickHouse spans across 2 partitions, 15 traces, 3 models
+    let trace_ids: Vec<String> = (0..15)
+        .map(|i| format!("{:032x}", 0x1000_0000_0000u128 + i as u128))
+        .collect();
+    let models = ["claude-3-7-sonnet", "gpt-4o", "gemini-2.5-pro"];
+    let mut mock_spans = Vec::with_capacity(50);
+    for idx in 0..50usize {
+        let partition = if idx < 25 { "20260301" } else { "20260302" };
+        let day = if idx < 25 { "01" } else { "02" };
+        let tid = trace_ids[idx % trace_ids.len()].clone();
+        let sid = format!("{:016x}", 0xA000_0000u64 + idx as u64);
+        let parent_sid = if idx >= 15 {
+            format!("{:016x}", 0xA000_0000u64 + (idx % 15) as u64)
+        } else {
+            String::new()
+        };
+        let status = if idx % 6 == 0 { "ERROR" } else { "OK" }; // 9 errors (0,6,12,18,24,30,36,42,48)
+        let start_time = if idx == 0 {
+            // Exact DateTime64(9) timestamp whose bottom digits would be corrupted by IEEE-754 f64!
+            "2026-03-01 10:00:00.123456789".to_string()
+        } else {
+            format!("2026-03-{day} 10:00:{:02}.{:09}", idx % 60, (idx * 17_123_457) % 1_000_000_000)
+        };
+        mock_spans.push(MockChSpan {
+            partition: partition.into(),
+            id: sid,
+            trace_id: tid,
+            parent_span_id: parent_sid,
+            project_id: format!("proj_{}", idx % 2),
+            end_user_id: format!("end_user_{}", idx % 5),
+            trace_session_id: format!("sess_{}", idx % 7),
+            name: format!("futureagi_llm_step_{idx}"),
+            model: models[idx % models.len()].into(),
+            status: status.into(),
+            start_time,
+            latency_ms: 125.5 + (idx as f64) * 3.25,
+            prompt_tokens: 200 + (idx as u64) * 10,
+            completion_tokens: 50 + (idx as u64) * 5,
+            cost: 0.00125 * ((idx % 5) + 1) as f64,
+            input: format!("User prompt #{idx}: summarize FutureAGI telemetry"),
+            output: format!("Assistant response #{idx}: migration verified"),
+            env_attr: if idx % 2 == 0 { "prod".into() } else { "staging".into() },
+            tier_num: (idx % 4) as i64,
+            flagged: idx % 5 == 0,
+            version: 10 + idx as u64,
+            peerdb_version: if idx % 2 == 0 { Some(100 + idx as u64) } else { None },
+        });
+    }
+
+    // Build 6 FutureAGI eval scores (4 automated + 2 human annotations)
+    let mut mock_scores = Vec::new();
+    for (idx, sp) in mock_spans.iter().take(6).enumerate() {
+        let is_human = idx >= 4;
+        mock_scores.push(MockChScore {
+            id: format!("score_{idx:03}"),
+            trace_id: sp.trace_id.clone(),
+            span_id: sp.id.clone(),
+            project_id: sp.project_id.clone(),
+            name: if is_human {
+                "human_review".into()
+            } else {
+                "faithfulness".into()
+            },
+            value_num: 0.8 + (idx as f64) * 0.02,
+            label: if is_human { "approved".into() } else { "pass".into() },
+            source: if is_human { "human".into() } else { "llm_judge".into() },
+            comment: format!("score rationale #{idx}"),
+        });
+    }
+
+    let expected_errors = mock_spans.iter().filter(|s| s.status == "ERROR").count() as i64;
+    let ch_state = Arc::new(MockClickHouseState {
+        spans: mock_spans,
+        scores: mock_scores,
+        fail_p2_keyset_page2: AtomicBool::new(true),
+        p1_fetch_count: AtomicUsize::new(0),
+        keyset_queries_seen: AtomicUsize::new(0),
+        safety_settings_violations: AtomicUsize::new(0),
+    });
+    let (ch_addr, ch_shutdown, ch_join) = spawn_mock_clickhouse_server(ch_state.clone());
+
+    // Start real local TrajectDB HTTP server
+    let mut db_cfg = DbConfig::new(dir.join("tdb_data"));
+    db_cfg.auto_sketch_embeddings = false;
+    db_cfg.async_secondary_indexing = false;
+    let db = TrajectDb::open(db_cfg).expect("open TrajectDb");
+    let tdb_srv = spawn_server(db.clone(), "127.0.0.1:0", 4).expect("spawn TrajectDB HTTP");
+    let ch_url = format!("http://{ch_addr}");
+    let tdb_url = format!("http://{}", tdb_srv.addr);
+
+    // ── RUN 1: Mid-migration failure using FutureAGI production table names & default safety caps ─
+    let run1 = Command::new("python3")
+        .arg(&script_path)
+        .args([
+            "--ch-url",
+            &ch_url,
+            "--tdb-url",
+            &tdb_url,
+            "--checkpoint-db",
+            ckpt_db.to_str().unwrap(),
+            "--tables",
+            "tracer_observation_span,tracer_eval_logger_v2",
+            "--batch-size",
+            "10",
+            "--workers",
+            "1",
+            "--max-retries",
+            "1",
+        ])
+        .output()
+        .expect("execute run1 migration");
+    assert!(
+        !run1.status.success(),
+        "run1 must fail on simulated mid-migration 503 outage; stdout={}",
+        String::from_utf8_lossy(&run1.stdout)
+    );
+    let partial_count = db
+        .query("SELECT COUNT(*) FROM spans")
+        .expect("partial count")
+        .rows[0][0]
+        .as_i64()
+        .unwrap();
+    assert_eq!(
+        partial_count, 35,
+        "Run 1 should have durably migrated 25 (p1) + 10 (p2 batch 0) = 35 spans before outage"
+    );
+    let p1_fetches_after_run1 = ch_state.p1_fetch_count.load(Ordering::SeqCst);
+    assert_eq!(
+        p1_fetches_after_run1, 3,
+        "Partition 1 (25 rows / batch_size 10) should take exactly 3 ClickHouse keyset fetches"
+    );
+
+    // Simulate a SIGKILL right AFTER TrajectDB committed p2 batch 0, BEFORE SQLite updated status!
+    // (Proves `--resume` replaying an in-progress keyset batch produces ZERO duplicate spans!)
+    let mutate_ckpt = Command::new("python3")
+        .args([
+            "-c",
+            "import sqlite3, sys; c = sqlite3.connect(sys.argv[1]); \
+             c.execute(\"UPDATE checkpoints SET status='in_progress' WHERE table_name='tracer_observation_span' AND partition_key='20260302' AND batch_offset=0\"); \
+             c.commit(); c.close()",
+            ckpt_db.to_str().unwrap(),
+        ])
+        .output()
+        .expect("simulate pre-commit crash in sqlite checkpoint");
+    assert!(mutate_ckpt.status.success());
+
+    // ── RUN 2: Heal ClickHouse & `--resume` -> skips completed p1, replays p2 batch 0 deduped, finishes rest!
+    ch_state.fail_p2_keyset_page2.store(false, Ordering::Release);
+    let run2 = Command::new("python3")
+        .arg(&script_path)
+        .args([
+            "--ch-url",
+            &ch_url,
+            "--tdb-url",
+            &tdb_url,
+            "--checkpoint-db",
+            ckpt_db.to_str().unwrap(),
+            "--tables",
+            "tracer_observation_span,tracer_eval_logger_v2",
+            "--batch-size",
+            "10",
+            "--workers",
+            "2",
+            "--resume",
+        ])
+        .output()
+        .expect("execute run2 --resume migration");
+    assert!(
+        run2.status.success(),
+        "run2 --resume must succeed!\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&run2.stdout),
+        String::from_utf8_lossy(&run2.stderr)
+    );
+    let run2_json = json::parse(&String::from_utf8_lossy(&run2.stdout))
+        .expect("parse run2 JSON summary");
+    assert_eq!(run2_json.get("status").and_then(|v| v.as_str()), Some("ok"));
+    assert!(
+        run2_json
+            .get("batches_skipped")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0)
+            >= 3,
+        "run2 --resume must skip completed Partition 1 batches: {}",
+        run2_json.to_canonical_string()
+    );
+    assert_eq!(
+        ch_state.p1_fetch_count.load(Ordering::SeqCst),
+        p1_fetches_after_run1,
+        "Partition 1 was already completed and must NOT be re-queried on --resume!"
+    );
+    assert!(
+        ch_state.keyset_queries_seen.load(Ordering::SeqCst) >= 4,
+        "Migration must paginate via (start_time, id) > (last_ts, last_id) keyset queries"
+    );
+
+    // Verify exact 50 spans (0 lost, 0 duplicates!) and exact 6 scores in TrajectDB!
+    let total_spans = db
+        .query("SELECT COUNT(*) FROM spans")
+        .expect("total spans")
+        .rows[0][0]
+        .as_i64()
+        .unwrap();
+    assert_eq!(total_spans, 50, "exact 50 spans expected (0 lost, 0 duplicates)");
+    let total_scores = db
+        .query("SELECT COUNT(*) FROM scores")
+        .expect("total scores")
+        .rows[0][0]
+        .as_i64()
+        .unwrap();
+    assert_eq!(total_scores, 6, "exact 6 scores/annotations expected");
+
+    // Verify FutureAGI column mappings, EXACT nanosecond timestamp (zero f64 rounding!),
+    // AND `_version`/`_peerdb_version`/`is_deleted` landed cleanly in TrajectDB!
+    let mapped_check = db
+        .query(
+            "SELECT span_id, user_id, session_id, attributes->'project_id' AS proj, \
+             attributes->'env' AS env_a, attributes->'tier_num' AS tier_a, \
+             attributes->'source_system' AS src_sys, output_text, start_ns, \
+             attributes->'_version' AS ver_a, attributes->'_peerdb_version' AS pver_a \
+             FROM spans WHERE span_id = '00000000a0000000'",
+        )
+        .expect("query mapped span");
+    assert_eq!(mapped_check.rows.len(), 1);
+    assert_eq!(mapped_check.rows[0][1].as_str(), Some("end_user_0"));
+    assert_eq!(mapped_check.rows[0][2].as_str(), Some("sess_0"));
+    assert_eq!(mapped_check.rows[0][3].as_str(), Some("proj_0"));
+    assert_eq!(mapped_check.rows[0][4].as_str(), Some("prod"));
+    assert_eq!(mapped_check.rows[0][5].as_i64(), Some(0));
+    assert_eq!(mapped_check.rows[0][6].as_str(), Some("clickhouse_legacy"));
+    assert!(
+        mapped_check.rows[0][7]
+            .as_str()
+            .unwrap_or("")
+            .contains("Assistant response #0")
+    );
+    assert_eq!(
+        mapped_check.rows[0][8].as_i64(),
+        Some(1_772_359_200_123_456_789),
+        "DateTime64(9) start_ns must be exact to the single nanosecond (zero float rounding!)"
+    );
+    assert_eq!(mapped_check.rows[0][9].as_i64(), Some(10));
+    assert_eq!(mapped_check.rows[0][10].as_i64(), Some(100));
+
+    // ── RUN 3: `--shadow-diff` Parity Verification (MUST report `parity_ok: true`, 0 diffs!) ─────
+    let diff_out = Command::new("python3")
+        .arg(&script_path)
+        .args([
+            "--ch-url",
+            &ch_url,
+            "--tdb-url",
+            &tdb_url,
+            "--tables",
+            "tracer_observation_span,tracer_eval_logger_v2",
+            "--shadow-diff",
+            "--sample-size",
+            "15",
+        ])
+        .output()
+        .expect("execute --shadow-diff");
+    assert!(
+        diff_out.status.success(),
+        "--shadow-diff must exit 0 when parity holds!\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&diff_out.stdout),
+        String::from_utf8_lossy(&diff_out.stderr)
+    );
+    let diff_json = json::parse(&String::from_utf8_lossy(&diff_out.stdout))
+        .expect("parse --shadow-diff JSON report");
+    assert_eq!(
+        diff_json.get("parity_ok").and_then(|v| v.as_bool()),
+        Some(true),
+        "parity_ok must be true: {}",
+        diff_json.to_canonical_string()
+    );
+    assert_eq!(
+        diff_json
+            .get("diffs")
+            .and_then(|v| v.as_array())
+            .map(|a| a.len()),
+        Some(0)
+    );
+    let checks = diff_json.get("checks").expect("checks object");
+    assert_eq!(
+        checks
+            .get("total_row_count")
+            .and_then(|c| c.get("trajectdb"))
+            .and_then(|v| v.as_i64()),
+        Some(50)
+    );
+    assert_eq!(
+        checks
+            .get("error_count")
+            .and_then(|c| c.get("trajectdb"))
+            .and_then(|v| v.as_i64()),
+        Some(expected_errors)
+    );
+    assert_eq!(
+        checks
+            .get("distinct_trace_count")
+            .and_then(|c| c.get("trajectdb"))
+            .and_then(|v| v.as_i64()),
+        Some(15)
+    );
+    assert_eq!(
+        checks
+            .get("per_model")
+            .and_then(|c| c.get("models_compared"))
+            .and_then(|v| v.as_i64()),
+        Some(3)
+    );
+    assert_eq!(
+        checks
+            .get("sample_point_lookups")
+            .and_then(|c| c.get("matched"))
+            .and_then(|v| v.as_i64()),
+        Some(15)
+    );
+    assert_eq!(
+        checks
+            .get("scores_row_count")
+            .and_then(|c| c.get("trajectdb"))
+            .and_then(|v| v.as_i64()),
+        Some(6)
+    );
+    assert_eq!(
+        ch_state.safety_settings_violations.load(Ordering::SeqCst),
+        0,
+        "Every ClickHouse query must enforce FINAL, keyset pagination (no OFFSET), readonly=1, max_execution_time, max_bytes_to_read, JSONEachRow"
+    );
+
+    // ── RUN 4: Negative `--shadow-diff` Verification (inject 1 extra span -> MUST detect drift!) ─
+    db.ingest_span(Span {
+        trace_id: TraceId::new_random(),
+        span_id: SpanId::new_random(),
+        name: "drift_canary".into(),
+        kind: SpanKind::Llm,
+        model: "claude-3-7-sonnet".into(),
+        ..Span::default()
+    })
+    .expect("ingest drift canary");
+    let drift_out = Command::new("python3")
+        .arg(&script_path)
+        .args([
+            "--ch-url",
+            &ch_url,
+            "--tdb-url",
+            &tdb_url,
+            "--tables",
+            "tracer_observation_span",
+            "--shadow-diff",
+            "--sample-size",
+            "5",
+        ])
+        .output()
+        .expect("execute drift --shadow-diff");
+    assert_eq!(
+        drift_out.status.code(),
+        Some(2),
+        "shadow-diff must exit 2 when drift is detected"
+    );
+    let drift_json = json::parse(&String::from_utf8_lossy(&drift_out.stdout))
+        .expect("parse drift JSON");
+    assert_eq!(
+        drift_json.get("parity_ok").and_then(|v| v.as_bool()),
+        Some(false)
+    );
+    assert!(
+        drift_json
+            .get("diffs")
+            .and_then(|v| v.as_array())
+            .is_some_and(|a| !a.is_empty()),
+        "drift report must detail exact diffs"
+    );
+
+    ch_shutdown.store(true, Ordering::Release);
+    let _ = ch_join.join();
+    tdb_srv.stop();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+// ── Test 4: Migrator Production Safety Contracts (Exact Ns, LWW/PeerDB, Score Scope, Defaults) ──
+
+#[test]
+fn test_04_migrator_lww_peerdb_exact_ns_and_futureagi_tables() {
+    let script_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("deploy/migration/clickhouse_to_trajectdb.py");
+    let py = r#"
+import importlib.util, sys
+spec = importlib.util.spec_from_file_location("mig", sys.argv[1])
+mig = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mig)
+
+# 1. Default safety caps bumped to 500MB / 60s
+args = mig.build_arg_parser().parse_args(["--ch-url", "http://ch:8123", "--tdb-url", "http://tdb:4318"])
+assert args.max_bytes_per_query == 500_000_000, args.max_bytes_per_query
+assert args.max_execution_time == 60, args.max_execution_time
+
+# 2. All FutureAGI ClickHouse table names accepted & classified cleanly
+assert mig.table_kind("tracer_observation_span") == "spans"
+assert mig.table_kind("tracer_eval_logger") == "scores"
+assert mig.table_kind("tracer_eval_logger_v2") == "scores"
+assert mig.table_kind("model_hub_score") == "scores"
+
+# 3. Exact integer nanosecond timestamps (ZERO float precision loss!)
+exact_ns = 1772359200123456789
+assert mig.parse_timestamp_to_ns(exact_ns) == exact_ns
+assert mig.parse_timestamp_to_ns(str(exact_ns)) == exact_ns
+assert mig.parse_timestamp_to_ns("2026-03-01 10:00:00.123456789") == exact_ns
+assert mig.parse_timestamp_to_ns("2026-03-01T10:00:00.123456789Z") == exact_ns
+assert mig.parse_timestamp_to_ns("1772359200.123456789") == exact_ns
+
+# 4. Span `_version`/`is_deleted` AND `_peerdb_version`/`_peerdb_is_deleted` preserved
+sp = mig.map_clickhouse_span({
+    "id": "00000000a0000009",
+    "trace_id": "00000000000000000000000000000009",
+    "start_time": "2026-03-01 10:00:00.123456789",
+    "latency_ms": "12.345678",
+    "_peerdb_version": 999,
+    "_peerdb_is_deleted": 1,
+})
+assert sp["start_ns"] == exact_ns
+assert sp["end_ns"] == exact_ns + 12345678
+assert sp["_version"] == 999
+assert sp["_peerdb_version"] == 999
+assert sp["is_deleted"] is True
+assert sp["_peerdb_is_deleted"] is True
+assert sp["attributes"]["_version"] == 999
+assert sp["attributes"]["_peerdb_version"] == 999
+assert sp["attributes"]["is_deleted"] is True
+assert sp["attributes"]["_peerdb_is_deleted"] is True
+
+# 5. Score `project_id` (`tracer_project_id`), `is_deleted`, `_peerdb_version`, `_peerdb_is_deleted` preserved
+sc = mig.map_clickhouse_score({
+    "id": "sc_del_1",
+    "trace_id": "00000000000000000000000000000009",
+    "tracer_project_id": "proj_futureagi_99",
+    "eval_type_id": "toxicity",
+    "output_float": 0.12,
+    "_peerdb_version": 77,
+    "is_deleted": 1,
+})
+assert sc["project_id"] == "proj_futureagi_99"
+assert sc["is_deleted"] is True
+assert sc["_version"] == 77
+assert sc["_peerdb_version"] == 77
+assert sc["version_ns"] == 77
+assert sc["name"] == "toxicity"
+assert abs(sc["value_num"] - 0.12) < 1e-9
+
+ann = mig.map_clickhouse_annotation({
+    "trace_id": "00000000000000000000000000000009",
+    "tracer_project_id": "proj_ann_1",
+    "name": "human_label",
+    "label": "good",
+    "_peerdb_is_deleted": 1,
+})
+assert ann["project_id"] == "proj_ann_1"
+assert ann["is_deleted"] is True
+assert ann["_peerdb_is_deleted"] is True
+print("OK")
+"#;
+    let out = Command::new("python3")
+        .args(["-c", py, script_path.to_str().unwrap()])
+        .output()
+        .expect("run migrator safety contract checks");
+    assert!(
+        out.status.success(),
+        "migrator safety contract check failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}

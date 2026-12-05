@@ -1,0 +1,1875 @@
+//! End-to-End Test Suite for v0.7 Wave 2:
+//! 1. 3-Shard Distributed Apache Arrow IPC Shuffle Exchange (cross-shard arbitrary JOINs,
+//!    cross-shard `users` & `conversations` post-merge `WHERE`, deduped `COUNT(*)`,
+//!    `score_count`-weighted `avg_score`, and orphan cross-shard eval score attribution).
+//! 2. Live 3-Replica Multi-Raft `ShardLeaderRouter` wired into `Coordinator` with mid-run
+//!    active leader kill, automatic re-election failover, and 0 lost spans.
+//! 3. O(1) Roaring `.tdv` SQL `DELETE FROM spans` without rewriting `.tseg` (exact bytes &
+//!    mtime verified unchanged, persistence across DB restart, vectorized/slow query & stats &
+//!    autocomplete masking, and physical reclamation via `COMPACT`).
+//! 4. Real-World Query Hotspots:
+//!    - Vectorized shredded numeric `WIDTH_BUCKET(attributes->'j0', -3.0, 3.0, 12)` fast-path
+//!      (verified under tight RAM cap + exact parity with slow path including NULL/0/buckets+1).
+//!    - `SEARCH_TEXT` lazy Merkle-DAG hydration & dropped-row memory release under a tight
+//!      `max_query_memory_bytes` cap smaller than the uncompressed corpus.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fs;
+use std::io::{Read, Write};
+use std::net::TcpStream;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::thread;
+use std::time::{Duration, Instant, SystemTime};
+
+use arrow_ipc::reader::StreamReader as ArrowIpcStreamReader;
+use trajectdb::cluster::coordinator::{spawn_coordinator_with_config, CoordinatorConfig};
+use trajectdb::cluster::multi_raft::{
+    MultiRaftClusterNode, MultiRaftNodeConfig, ShardGroupStatus, ShardLeaderRouter,
+    ShardReplicaEndpoint,
+};
+use trajectdb::cluster::raft::RaftRole;
+use trajectdb::cluster::sharding::ConsistentHashRing;
+use trajectdb::codec::json::{self, JsonValue};
+use trajectdb::crypto::blake3;
+use trajectdb::memory::{MemoryRecord, MemoryTier};
+use trajectdb::model::eval::{EvalScore, ScoreSource};
+use trajectdb::model::ids::{now_unix_nanos, SpanId, TraceId};
+use trajectdb::model::span::{Span, SpanKind, SpanStatus};
+use trajectdb::query::executor::{
+    extract_entity_shuffle_accumulators, extract_trace_entity_lookup,
+};
+use trajectdb::security::{sign_jwt_hs256, OidcConfig, RlsPolicy, RoleDef};
+use trajectdb::server::http::spawn_server;
+use trajectdb::storage::columnar_seg::ColumnarSegment;
+use trajectdb::storage::object_store::{LocalFsObjectStore, ObjectStore};
+use trajectdb::storage::tiering::{read_and_verify_tape_archive, RetentionPolicy};
+use trajectdb::{DbConfig, TrajectDb};
+
+fn make_temp_dir(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "trajectdb_v07_dist_hotspots_{name}_{}",
+        SpanId::new_random().to_hex()
+    ));
+    fs::create_dir_all(&dir).expect("create temp test dir");
+    dir
+}
+
+fn http_call(addr: &str, method: &str, path: &str, body: Option<&[u8]>) -> (u16, Vec<u8>) {
+    http_call_headers(addr, method, path, &[], body)
+}
+
+fn http_call_headers(
+    addr: &str,
+    method: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+    body: Option<&[u8]>,
+) -> (u16, Vec<u8>) {
+    let mut stream = TcpStream::connect(addr).expect("connect HTTP server");
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
+    let payload = body.unwrap_or(&[]);
+    let mut req = format!(
+        "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\n"
+    );
+    for (k, v) in headers {
+        req.push_str(&format!("{k}: {v}\r\n"));
+    }
+    req.push_str(&format!(
+        "Content-Length: {}\r\nConnection: close\r\n\r\n",
+        payload.len()
+    ));
+    stream.write_all(req.as_bytes()).expect("write HTTP head");
+    if !payload.is_empty() {
+        stream.write_all(payload).expect("write HTTP body");
+    }
+    stream.flush().expect("flush HTTP");
+
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).expect("read HTTP response");
+    let header_end = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .expect("HTTP header separator");
+    let head = String::from_utf8_lossy(&raw[..header_end]).to_string();
+    let status = head
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|s| s.parse::<u16>().ok())
+        .expect("HTTP status code");
+    let is_chunked = head
+        .to_ascii_lowercase()
+        .contains("transfer-encoding: chunked");
+    let body_raw = &raw[header_end + 4..];
+    if !is_chunked {
+        return (status, body_raw.to_vec());
+    }
+    let mut decoded = Vec::new();
+    let mut pos = 0usize;
+    while pos < body_raw.len() {
+        let Some(rel_crlf) = body_raw[pos..].windows(2).position(|w| w == b"\r\n") else {
+            break;
+        };
+        let sz_str = String::from_utf8_lossy(&body_raw[pos..pos + rel_crlf]);
+        let hex = sz_str.split(';').next().unwrap_or("").trim();
+        let len = usize::from_str_radix(hex, 16).unwrap_or(0);
+        pos += rel_crlf + 2;
+        if len == 0 {
+            break;
+        }
+        let end = (pos + len).min(body_raw.len());
+        decoded.extend_from_slice(&body_raw[pos..end]);
+        pos = end.saturating_add(2);
+    }
+    (status, decoded)
+}
+
+fn coord_query(coord_addr: &str, sql: &str) -> (u16, JsonValue) {
+    let mut m = BTreeMap::new();
+    m.insert("query".into(), JsonValue::String(sql.to_string()));
+    let body = JsonValue::Object(m).to_canonical_string().into_bytes();
+    let (status, resp) = http_call(coord_addr, "POST", "/api/v1/query", Some(&body));
+    let parsed = json::parse(&String::from_utf8_lossy(&resp))
+        .unwrap_or_else(|_| JsonValue::String(String::from_utf8_lossy(&resp).to_string()));
+    (status, parsed)
+}
+
+fn cell<'a>(row: &'a JsonValue, idx: usize, cols: &[String]) -> &'a JsonValue {
+    match row {
+        JsonValue::Array(arr) => arr.get(idx).unwrap_or(&JsonValue::Null),
+        JsonValue::Object(map) => cols
+            .get(idx)
+            .and_then(|c| map.get(c))
+            .unwrap_or(&JsonValue::Null),
+        _ => &JsonValue::Null,
+    }
+}
+
+fn extract_cols_rows(doc: &JsonValue) -> (Vec<String>, Vec<JsonValue>) {
+    let cols = doc
+        .get("columns")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|c| c.as_str().map(|s| s.to_string()))
+                .collect()
+        })
+        .unwrap_or_default();
+    let rows = doc
+        .get("rows")
+        .and_then(|v| v.as_array())
+        .map(|a| a.to_vec())
+        .unwrap_or_default();
+    (cols, rows)
+}
+
+fn wait_for_shard_leader(
+    nodes: &[Arc<MultiRaftClusterNode>],
+    shard_id: u32,
+    timeout: Duration,
+) -> (usize, ShardGroupStatus) {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        let mut best: Option<(usize, ShardGroupStatus)> = None;
+        for (i, n) in nodes.iter().enumerate() {
+            if n.is_partitioned() {
+                continue;
+            }
+            if let Ok(st) = n.shard_status(shard_id)
+                && st.role == RaftRole::Leader
+                && st.commit_index >= 1
+            {
+                let replace = best
+                    .as_ref()
+                    .is_none_or(|(_, prev)| st.current_term > prev.current_term);
+                if replace {
+                    best = Some((i, st));
+                }
+            }
+        }
+        if let Some(found) = best {
+            return found;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    panic!("timed out waiting for leader on shard {shard_id}");
+}
+
+fn wait_until<F>(timeout: Duration, desc: &str, mut cond: F)
+where
+    F: FnMut() -> bool,
+{
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if cond() {
+            return;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    panic!("timed out waiting for condition: {desc}");
+}
+
+// ── Test 1: 3-Shard Distributed Arrow IPC Shuffle (JOINs + Cross-Shard Users/Conversations) ────
+
+#[test]
+fn test_01_three_shard_arrow_shuffle_joins_and_entity_rollups() {
+    let base = make_temp_dir("t1_3shard_shuffle");
+    let base_ns = now_unix_nanos();
+
+    let mut dbs = Vec::new();
+    let mut servers = Vec::new();
+    let mut ring = ConsistentHashRing::new(64);
+    for sid in 0..3u32 {
+        let mut cfg = DbConfig::new(base.join(format!("shard_{sid}")));
+        cfg.node_id = format!("shard-{sid}");
+        cfg.auto_cost_estimation = false;
+        cfg.auto_sketch_embeddings = false;
+        cfg.async_secondary_indexing = false;
+        let db = Arc::new(TrajectDb::open(cfg).expect("open shard db"));
+        let srv = spawn_server((*db).clone(), "127.0.0.1:0", 4).expect("spawn shard http");
+        ring.add_shard(sid, vec![format!("http://{}", srv.addr)]);
+        dbs.push(db);
+        servers.push(srv);
+    }
+
+    let coord = spawn_coordinator_with_config(ring, CoordinatorConfig::new("127.0.0.1:0"))
+        .expect("spawn coordinator");
+
+    // Populate user `u_split` across Shard 0 ($6.00) and Shard 1 ($6.00) -> total $12.00 (> $10!),
+    // neither shard alone exceeds $10.00!
+    // Also attach eval scores across ALL 3 shards:
+    // - Shard 0: 1 score = 0.90 on tid_s0
+    // - Shard 1: 3 scores = 0.50, 0.50, 0.50 on tid_s1
+    // - Shard 2: 1 cross-shard eval score = 1.00 on tid_s0 (orphan on Shard 2!)
+    // Weighted exact avg_score = (0.90 + 1.50 + 1.00) / 5 = 3.40 / 5 = 0.68!
+    let tid_s0 = TraceId::new_random();
+    let tid_s1 = TraceId::new_random();
+    let tid_s2 = TraceId::new_random();
+
+    // Shard 0: 3 spans for u_split ($2.00 each = $6.00) in conversation `conv_split`
+    for i in 0..3u64 {
+        dbs[0]
+            .ingest_span(Span {
+                trace_id: tid_s0,
+                span_id: SpanId::new_random(),
+                name: format!("s0_step_{i}"),
+                kind: SpanKind::Llm,
+                model: "claude-opus-4".into(),
+                user_id: "u_split".into(),
+                conversation_id: "conv_split".into(),
+                start_ns: base_ns + i * 1_000_000,
+                end_ns: base_ns + (i + 1) * 1_000_000,
+                input_tokens: 100,
+                output_tokens: 50,
+                cost_usd: 2.0,
+                status: SpanStatus::Ok,
+                ..Span::default()
+            })
+            .unwrap();
+    }
+    dbs[0]
+        .put_score(EvalScore {
+            score_id: "sc_s0_1".into(),
+            trace_id: tid_s0,
+            span_id: None,
+            name: "quality".into(),
+            value_num: Some(0.90),
+            value_bool: Some(true),
+            value_cat: None,
+            source: ScoreSource::LlmJudge,
+            evaluator_version: "v1".into(),
+            experiment_id: String::new(),
+            dataset_item_id: String::new(),
+            rationale: "great".into(),
+            created_ns: base_ns,
+            version_ns: base_ns,
+        })
+        .unwrap();
+    dbs[0].flush().unwrap();
+
+    // Shard 1: 3 spans for u_split ($2.00 each = $6.00) in same conversation `conv_split`
+    for i in 0..3u64 {
+        dbs[1]
+            .ingest_span(Span {
+                trace_id: tid_s1,
+                span_id: SpanId::new_random(),
+                name: format!("s1_step_{i}"),
+                kind: SpanKind::Llm,
+                model: "gpt-5".into(),
+                user_id: "u_split".into(),
+                conversation_id: "conv_split".into(),
+                start_ns: base_ns + (10 + i) * 1_000_000,
+                end_ns: base_ns + (11 + i) * 1_000_000,
+                input_tokens: 200,
+                output_tokens: 100,
+                cost_usd: 2.0,
+                status: SpanStatus::Ok,
+                ..Span::default()
+            })
+            .unwrap();
+    }
+    for j in 0..3 {
+        dbs[1]
+            .put_score(EvalScore {
+                score_id: format!("sc_s1_{j}"),
+                trace_id: tid_s1,
+                span_id: None,
+                name: "quality".into(),
+                value_num: Some(0.50),
+                value_bool: Some(false),
+                value_cat: None,
+                source: ScoreSource::LlmJudge,
+                evaluator_version: "v1".into(),
+                experiment_id: String::new(),
+                dataset_item_id: String::new(),
+                rationale: "mid".into(),
+                created_ns: base_ns + j,
+                version_ns: base_ns + j,
+            })
+            .unwrap();
+    }
+    dbs[1].flush().unwrap();
+
+    // Shard 2: `u_small` ($2.00 total) + orphan eval score `1.00` for `tid_s0` + Memory for `u_split`!
+    dbs[2]
+        .ingest_span(Span {
+            trace_id: tid_s2,
+            span_id: SpanId::new_random(),
+            name: "s2_small".into(),
+            kind: SpanKind::Llm,
+            model: "gemini-2.5-pro".into(),
+            user_id: "u_small".into(),
+            conversation_id: "conv_small".into(),
+            start_ns: base_ns + 50_000_000,
+            end_ns: base_ns + 51_000_000,
+            input_tokens: 50,
+            output_tokens: 25,
+            cost_usd: 2.0,
+            status: SpanStatus::Ok,
+            ..Span::default()
+        })
+        .unwrap();
+    dbs[2]
+        .put_score(EvalScore {
+            score_id: "sc_s2_cross".into(),
+            trace_id: tid_s0,
+            span_id: None,
+            name: "cross_shard_judge".into(),
+            value_num: Some(1.00),
+            value_bool: Some(true),
+            value_cat: None,
+            source: ScoreSource::Human,
+            evaluator_version: "v2".into(),
+            experiment_id: String::new(),
+            dataset_item_id: String::new(),
+            rationale: "cross-shard eval".into(),
+            created_ns: base_ns + 99,
+            version_ns: base_ns + 99,
+        })
+        .unwrap();
+    dbs[2]
+        .put_memory(MemoryRecord {
+            memory_id: "mem_u_split_1".into(),
+            tier: MemoryTier::Semantic,
+            user_id: "u_split".into(),
+            agent_name: "planner".into(),
+            conversation_id: "conv_split".into(),
+            content: "prefers concise rust patches".into(),
+            edges: Vec::new(),
+            salience: 0.9,
+            confidence: 0.95,
+            source_trace_id: Some(tid_s0),
+            source_span_id: None,
+            valid_from_ns: base_ns,
+            valid_until_ns: None,
+            recorded_ns: base_ns,
+            superseded_by: None,
+            tags: Vec::new(),
+            attributes: BTreeMap::new(),
+        })
+        .unwrap();
+    dbs[2].flush().unwrap();
+
+    // 1a. Cross-shard `users` post-merge `WHERE cost_usd > 10` + exact weighted `avg_score`!
+    let (st, doc) = coord_query(
+        &coord.addr,
+        "SELECT user_id, cost_usd, avg_score, score_count, trace_count FROM users WHERE cost_usd > 10",
+    );
+    assert_eq!(st, 200, "users post-merge WHERE failed: {doc:?}");
+    let (cols, rows) = extract_cols_rows(&doc);
+    assert_eq!(rows.len(), 1, "expected only u_split > $10, got {rows:?}");
+    assert_eq!(cell(&rows[0], 0, &cols).as_str(), Some("u_split"));
+    let cost = cell(&rows[0], 1, &cols).as_f64().unwrap();
+    assert!((cost - 12.0).abs() < 1e-6, "expected cost=12.0, got {cost}");
+    let avg_sc = cell(&rows[0], 2, &cols).as_f64().unwrap();
+    assert!(
+        (avg_sc - 0.68).abs() < 1e-6,
+        "expected weighted avg_score=0.68 (3.40/5), got {avg_sc}"
+    );
+    assert_eq!(cell(&rows[0], 3, &cols).as_i64(), Some(5));
+    assert_eq!(cell(&rows[0], 4, &cols).as_i64(), Some(2));
+
+    // 1b. Cross-shard `SELECT COUNT(*) FROM users` & `SELECT SUM(cost_usd) FROM users` (deduped!)
+    let (st_c, doc_c) = coord_query(&coord.addr, "SELECT COUNT(*), SUM(cost_usd) FROM users");
+    assert_eq!(st_c, 200, "users COUNT(*) failed: {doc_c:?}");
+    let (ccols, crows) = extract_cols_rows(&doc_c);
+    assert_eq!(crows.len(), 1);
+    assert_eq!(
+        cell(&crows[0], 0, &ccols).as_i64(),
+        Some(2),
+        "deduped user COUNT(*) must be 2 (u_split + u_small), not double-counted!"
+    );
+    let tot_cost = cell(&crows[0], 1, &ccols).as_f64().unwrap();
+    assert!((tot_cost - 14.0).abs() < 1e-6, "expected SUM(cost_usd)=14.0, got {tot_cost}");
+
+    // 1c. Cross-shard `conversations` post-merge `WHERE cost_usd > 10`
+    let (st_cv, doc_cv) = coord_query(
+        &coord.addr,
+        "SELECT conversation_id, cost_usd, trace_count FROM conversations WHERE cost_usd > 10",
+    );
+    assert_eq!(st_cv, 200, "conversations post-merge WHERE failed: {doc_cv:?}");
+    let (cvcols, cvrows) = extract_cols_rows(&doc_cv);
+    assert_eq!(cvrows.len(), 1);
+    assert_eq!(cell(&cvrows[0], 0, &cvcols).as_str(), Some("conv_split"));
+    assert!((cell(&cvrows[0], 1, &cvcols).as_f64().unwrap() - 12.0).abs() < 1e-6);
+    assert_eq!(cell(&cvrows[0], 2, &cvcols).as_i64(), Some(2));
+
+    // 1d. Cross-shard `spans JOIN scores` via Arrow IPC Shuffle (including Shard 0 spans x Shard 2 score!)
+    let (st_j, doc_j) = coord_query(
+        &coord.addr,
+        "SELECT s.trace_id, s.model, sc.score FROM spans s JOIN scores sc ON s.trace_id = sc.trace_id ORDER BY sc.score DESC",
+    );
+    assert_eq!(st_j, 200, "cross-shard spans JOIN scores failed: {doc_j:?}");
+    let (jcols, jrows) = extract_cols_rows(&doc_j);
+    // tid_s0: 3 spans × 2 scores (1 on shard 0 + 1 on shard 2) = 6 joined rows
+    // tid_s1: 3 spans × 3 scores = 9 joined rows
+    // Total = 15 exact cross-shard joined rows!
+    assert_eq!(
+        jrows.len(),
+        15,
+        "expected 15 joined rows (6 for tid_s0 incl. cross-shard score + 9 for tid_s1), got {}",
+        jrows.len()
+    );
+    // Top rows must be the cross-shard score 1.00 from Shard 2 joined with Shard 0's claude-opus-4 spans!
+    assert_eq!(cell(&jrows[0], 0, &jcols).as_str(), Some(tid_s0.to_hex().as_str()));
+    assert_eq!(cell(&jrows[0], 1, &jcols).as_str(), Some("claude-opus-4"));
+    assert!((cell(&jrows[0], 2, &jcols).as_f64().unwrap() - 1.00).abs() < 1e-6);
+
+    // 1e. Cross-shard `traces JOIN scores` AND `spans JOIN memories`
+    let (st_tj, doc_tj) = coord_query(
+        &coord.addr,
+        "SELECT t.trace_id, t.cost_usd, sc.score FROM traces t JOIN scores sc ON t.trace_id = sc.trace_id",
+    );
+    assert_eq!(st_tj, 200, "traces JOIN scores failed: {doc_tj:?}");
+    let (_, tjrows) = extract_cols_rows(&doc_tj);
+    // 2 scores for tid_s0 + 3 scores for tid_s1 = 5 rows
+    assert_eq!(tjrows.len(), 5);
+
+    let (st_mj, doc_mj) = coord_query(
+        &coord.addr,
+        "SELECT s.user_id, m.content FROM spans s JOIN memories m ON s.user_id = m.user_id",
+    );
+    assert_eq!(st_mj, 200, "spans JOIN memories failed: {doc_mj:?}");
+    let (mcols, mrows) = extract_cols_rows(&doc_mj);
+    // 6 spans of u_split (3 on shard 0 + 3 on shard 1) joined with 1 memory on shard 2 = 6 rows!
+    assert_eq!(mrows.len(), 6);
+    assert_eq!(cell(&mrows[0], 1, &mcols).as_str(), Some("prefers concise rust patches"));
+
+    // 1f. Verify `/api/v1/flight/query` streams valid Arrow IPC for cross-shard JOIN too!
+    let flight_req =
+        br#"{"query":"SELECT s.trace_id, s.model, sc.score FROM spans s JOIN scores sc ON s.trace_id = sc.trace_id"}"#;
+    let (st_fl, fl_bytes) = http_call(
+        &coord.addr,
+        "POST",
+        "/api/v1/flight/query",
+        Some(flight_req),
+    );
+    assert_eq!(st_fl, 200, "flight shuffle join failed");
+    let reader = ArrowIpcStreamReader::try_new(std::io::Cursor::new(fl_bytes), None)
+        .expect("decode Arrow IPC stream from /api/v1/flight/query");
+    let fl_rows: usize = reader.map(|b| b.unwrap().num_rows()).sum();
+    assert_eq!(fl_rows, 15);
+
+    coord.stop();
+    drop(servers);
+    drop(dbs);
+    let _ = fs::remove_dir_all(&base);
+}
+
+// ── Test 2: Coordinator Wired with Live 3-Replica MultiRaft ShardLeaderRouter Failover ─────────
+
+#[test]
+fn test_02_coordinator_multi_raft_shard_leader_router_failover() {
+    let base = make_temp_dir("t2_coord_multiraft");
+    let shard_id = 0u32;
+
+    // 1. Spawn 3 live Multi-Raft nodes + 3 replica TrajectDb stores + HTTP servers
+    let mut nodes: Vec<Arc<MultiRaftClusterNode>> = Vec::new();
+    let mut dbs: Vec<Arc<TrajectDb>> = Vec::new();
+    let mut http_servers = Vec::new();
+
+    for node_id in 1..=3u64 {
+        let mut rcfg = MultiRaftNodeConfig::new(
+            node_id,
+            "127.0.0.1:0",
+            base.join(format!("raft_node_{node_id}")),
+        );
+        rcfg.heartbeat_ms = 35;
+        rcfg.election_timeout_ms = 180;
+        let node = MultiRaftClusterNode::spawn(rcfg).expect("spawn MultiRaft node");
+
+        let mut db_cfg = DbConfig::new(base.join(format!("db_node_{node_id}")));
+        db_cfg.node_id = format!("replica-{node_id}");
+        db_cfg.auto_sketch_embeddings = false;
+        db_cfg.async_secondary_indexing = false;
+        let db = Arc::new(TrajectDb::open(db_cfg).expect("open replica db"));
+        let srv = spawn_server((*db).clone(), "127.0.0.1:0", 4).expect("spawn replica http");
+
+        nodes.push(node);
+        dbs.push(db);
+        http_servers.push(srv);
+    }
+
+    for (idx, node) in nodes.iter().enumerate() {
+        let self_id = node.node_id();
+        let peers: HashMap<u64, String> = nodes
+            .iter()
+            .filter(|n| n.node_id() != self_id)
+            .map(|n| (n.node_id(), n.addr().to_string()))
+            .collect();
+        node.add_shard(shard_id, peers, dbs[idx].clone(), None)
+            .expect("attach shard 0 Raft group");
+    }
+
+    let (leader1_idx, leader1_st) =
+        wait_for_shard_leader(&nodes, shard_id, Duration::from_secs(6));
+
+    // 2. Wire `ShardLeaderRouter` into `CoordinatorConfig::with_multi_raft_router`!
+    let replicas: Vec<ShardReplicaEndpoint> = nodes
+        .iter()
+        .enumerate()
+        .map(|(i, n)| {
+            ShardReplicaEndpoint::new(
+                n.node_id(),
+                shard_id,
+                format!("http://{}", http_servers[i].addr),
+                n.addr().to_string(),
+            )
+        })
+        .collect();
+    let mut rep_map = HashMap::new();
+    rep_map.insert(shard_id, replicas);
+    let router = Arc::new(ShardLeaderRouter::with_replicas(rep_map, None, "localhost"));
+
+    let mut ring = ConsistentHashRing::new(64);
+    let http_eps: Vec<String> = http_servers
+        .iter()
+        .map(|s| format!("http://{}", s.addr))
+        .collect();
+    ring.add_shard(shard_id, http_eps);
+
+    let coord_cfg = CoordinatorConfig::new("127.0.0.1:0").with_multi_raft_router(router.clone());
+    let coord = spawn_coordinator_with_config(ring, coord_cfg).expect("spawn coordinator");
+
+    // 3. Ingest batch 1 (20 spans: 10 via HTTP POST /api/v1/spans + 10 via coord.ingest_spans)
+    let mut expected_ids: HashSet<(TraceId, SpanId)> = HashSet::new();
+    let mut batch1_http = Vec::new();
+    for i in 0..10 {
+        let sp = Span {
+            trace_id: TraceId::new_random(),
+            span_id: SpanId::new_random(),
+            name: format!("mr_batch1_http_{i}"),
+            kind: SpanKind::Llm,
+            model: "claude-4".into(),
+            user_id: "quorum_user".into(),
+            ..Span::default()
+        };
+        expected_ids.insert((sp.trace_id, sp.span_id));
+        batch1_http.push(sp.to_json());
+    }
+    let b1_bytes = JsonValue::Array(batch1_http)
+        .to_canonical_string()
+        .into_bytes();
+    let (st1, resp1) = http_call(&coord.addr, "POST", "/api/v1/spans", Some(&b1_bytes));
+    assert_eq!(
+        st1,
+        201,
+        "batch 1 HTTP ingest failed: {}",
+        String::from_utf8_lossy(&resp1)
+    );
+
+    let mut batch1_direct = Vec::new();
+    for i in 0..10 {
+        let sp = Span {
+            trace_id: TraceId::new_random(),
+            span_id: SpanId::new_random(),
+            name: format!("mr_batch1_direct_{i}"),
+            kind: SpanKind::Llm,
+            model: "claude-4".into(),
+            user_id: "quorum_user".into(),
+            ..Span::default()
+        };
+        expected_ids.insert((sp.trace_id, sp.span_id));
+        batch1_direct.push(sp);
+    }
+    let ingested_direct = coord.ingest_spans(batch1_direct).expect("direct ingest_spans");
+    assert_eq!(ingested_direct, 10);
+
+    // Confirm all 3 replicas applied batch 1 before killing the leader
+    wait_until(Duration::from_secs(5), "batch 1 replicated to all 3 replicas", || {
+        dbs.iter()
+            .all(|db| db.stats().map(|s| s.total_spans >= 20).unwrap_or(false))
+    });
+
+    // 4. KILL active Shard 0 leader mid-run!
+    nodes[leader1_idx].stop();
+
+    // Wait for surviving 2 nodes to elect a NEW leader in a higher term
+    let survivors: Vec<Arc<MultiRaftClusterNode>> = nodes
+        .iter()
+        .enumerate()
+        .filter(|&(i, _)| i != leader1_idx)
+        .map(|(_, n)| n.clone())
+        .collect();
+    let (_, leader2_st) = wait_for_shard_leader(&survivors, shard_id, Duration::from_secs(6));
+    assert_ne!(
+        leader2_st.node_id, leader1_st.node_id,
+        "a surviving node must become the new leader"
+    );
+    assert!(
+        leader2_st.current_term > leader1_st.current_term,
+        "new leader term must advance"
+    );
+
+    // 5. Ingest batch 2 (20 spans) through the SAME Coordinator -> automatic leader failover!
+    let mut batch2_http = Vec::new();
+    for i in 0..20 {
+        let sp = Span {
+            trace_id: TraceId::new_random(),
+            span_id: SpanId::new_random(),
+            name: format!("mr_batch2_failover_{i}"),
+            kind: SpanKind::Llm,
+            model: "gpt-5".into(),
+            user_id: "quorum_user".into(),
+            ..Span::default()
+        };
+        expected_ids.insert((sp.trace_id, sp.span_id));
+        batch2_http.push(sp.to_json());
+    }
+    let b2_bytes = JsonValue::Array(batch2_http)
+        .to_canonical_string()
+        .into_bytes();
+    let (st2, resp2) = http_call(&coord.addr, "POST", "/api/v1/spans", Some(&b2_bytes));
+    assert_eq!(
+        st2,
+        201,
+        "batch 2 HTTP ingest after leader kill failed: {}",
+        String::from_utf8_lossy(&resp2)
+    );
+
+    // 6. Verify 0 lost spans across BOTH surviving replicas!
+    wait_until(Duration::from_secs(5), "all 40 spans applied on surviving replicas", || {
+        dbs.iter()
+            .enumerate()
+            .filter(|&(i, _)| i != leader1_idx)
+            .all(|(_, db)| db.stats().map(|s| s.total_spans >= 40).unwrap_or(false))
+    });
+
+    for (i, db) in dbs.iter().enumerate() {
+        if i == leader1_idx {
+            continue;
+        }
+        let spans = db.export_hydrated_spans_page(0, 100).unwrap();
+        let actual_ids: HashSet<(TraceId, SpanId)> =
+            spans.iter().map(|s| (s.trace_id, s.span_id)).collect();
+        assert_eq!(
+            actual_ids.len(),
+            40,
+            "surviving replica {i} must contain all 40 spans"
+        );
+        assert_eq!(actual_ids, expected_ids, "0 lost spans across failover");
+    }
+
+    coord.stop();
+    for (i, n) in nodes.iter().enumerate() {
+        if i != leader1_idx {
+            n.stop();
+        }
+    }
+    drop(http_servers);
+    drop(dbs);
+    let _ = fs::remove_dir_all(&base);
+}
+
+// ── Test 3: O(1) `.tdv` SQL DELETE Without Rewriting `.tseg` + COMPACT Physical Reclamation ────
+
+fn snapshot_tseg_files(seg_dir: &Path) -> BTreeMap<PathBuf, ([u8; 32], SystemTime)> {
+    let mut out = BTreeMap::new();
+    for entry in fs::read_dir(seg_dir).expect("read segments dir") {
+        let p = entry.unwrap().path();
+        if p.extension().and_then(|e| e.to_str()) == Some("tseg") {
+            let bytes = fs::read(&p).unwrap();
+            let hash = blake3::hash(&bytes);
+            let mtime = fs::metadata(&p).unwrap().modified().unwrap();
+            out.insert(p, (hash, mtime));
+        }
+    }
+    out
+}
+
+fn list_tdv_files(seg_dir: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for entry in fs::read_dir(seg_dir).expect("read segments dir") {
+        let p = entry.unwrap().path();
+        if p.extension().and_then(|e| e.to_str()) == Some("tdv") {
+            out.push(p);
+        }
+    }
+    out
+}
+
+#[test]
+fn test_03_o1_tdv_delete_without_rewriting_tseg_and_compact_reclaim() {
+    let base = make_temp_dir("t3_tdv_o1_delete");
+    let seg_dir = base.join("segments");
+    let base_ns = now_unix_nanos();
+
+    let mut victim_tids: HashSet<String> = HashSet::new();
+    let expected_survivor_cost: f64;
+    let before_tseg_snap: BTreeMap<PathBuf, ([u8; 32], SystemTime)>;
+
+    {
+        let mut cfg = DbConfig::new(&base);
+        cfg.auto_cost_estimation = false;
+        cfg.auto_sketch_embeddings = false;
+        cfg.async_secondary_indexing = false;
+        cfg.span_memtable_flush_rows = 10_000;
+        let db = TrajectDb::open(cfg).expect("open db");
+
+        let mut spans = Vec::with_capacity(2_000);
+        let mut surv_cost = 0.0f64;
+        for i in 0..2_000usize {
+            let is_victim = i % 10 == 0; // exact 200 victim spans, 1,800 survivors!
+            let tid = TraceId::new_random();
+            let uid = if is_victim {
+                victim_tids.insert(tid.to_hex());
+                "gdpr_victim".to_string()
+            } else {
+                format!("user_{}", i % 20)
+            };
+            let model = if i % 2 == 0 { "claude-4" } else { "gpt-5" };
+            let cost = if is_victim { 99.0 } else { 0.25 };
+            if !is_victim {
+                surv_cost += cost;
+            }
+            spans.push(Span {
+                trace_id: tid,
+                span_id: SpanId::new_random(),
+                name: format!("span_{i}"),
+                kind: SpanKind::Llm,
+                model: model.into(),
+                user_id: uid,
+                conversation_id: format!("conv_{}", i % 50),
+                start_ns: base_ns + (i as u64) * 1_000,
+                end_ns: base_ns + (i as u64) * 1_000 + 500,
+                cost_usd: cost,
+                output_text: if is_victim {
+                    "secret gdpr payload".into()
+                } else {
+                    "normal payload".into()
+                },
+                status: SpanStatus::Ok,
+                ..Span::default()
+            });
+        }
+        expected_survivor_cost = surv_cost;
+        db.ingest_spans(spans).expect("ingest 2000 spans");
+        db.flush().expect("flush to .tseg");
+
+        // Record exact `.tseg` bytes (BLAKE3 hash) & mtime BEFORE delete!
+        before_tseg_snap = snapshot_tseg_files(&seg_dir);
+        assert!(!before_tseg_snap.is_empty(), "must have flushed .tseg");
+        assert!(list_tdv_files(&seg_dir).is_empty(), "no .tdv before delete");
+
+        // Sleep briefly so any rewrite would observably change filesystem mtime!
+        thread::sleep(Duration::from_millis(25));
+
+        // Execute O(1) SQL `DELETE FROM spans WHERE user_id = 'gdpr_victim'`!
+        let del_res = db
+            .query("DELETE FROM spans WHERE user_id = 'gdpr_victim'")
+            .expect("SQL DELETE FROM spans");
+        assert_eq!(del_res.rows[0][1].as_i64(), Some(200));
+
+        // Verify `.tseg` bytes AND mtime are 100% UNCHANGED, while `.tdv` sidecar exists!
+        let after_tseg_snap = snapshot_tseg_files(&seg_dir);
+        assert_eq!(
+            after_tseg_snap, before_tseg_snap,
+            "immutable .tseg bytes and mtime MUST be 100% unchanged after O(1) .tdv delete!"
+        );
+        let tdvs = list_tdv_files(&seg_dir);
+        assert!(!tdvs.is_empty(), ".tdv sidecar file MUST exist after O(1) delete");
+
+        // Verify EVERY query path excludes deleted rows!
+        let verify_all_queries = |inst: &TrajectDb| {
+            // 1. O(1) metadata-guarded COUNT(*)
+            let cnt = inst.query("SELECT COUNT(*) FROM spans").unwrap();
+            assert_eq!(cnt.rows[0][0].as_i64(), Some(1_800));
+
+            // 2. Vectorized MIN/MAX/SUM (victim had cost=99.0, survivors all 0.25!)
+            let agg = inst
+                .query("SELECT MIN(cost_usd), MAX(cost_usd), SUM(cost_usd) FROM spans")
+                .unwrap();
+            assert!((agg.rows[0][0].as_f64().unwrap() - 0.25).abs() < 1e-6);
+            assert!(
+                (agg.rows[0][1].as_f64().unwrap() - 0.25).abs() < 1e-6,
+                "MAX(cost_usd) MUST NOT see deleted victim's 99.0 from zonemap!"
+            );
+            assert!(
+                (agg.rows[0][2].as_f64().unwrap() - expected_survivor_cost).abs() < 1e-4
+            );
+
+            // 3. Vectorized GROUP BY
+            let gb = inst
+                .query("SELECT model, COUNT(*) FROM spans GROUP BY model ORDER BY model")
+                .unwrap();
+            let gb_sum: i64 = gb.rows.iter().map(|r| r[1].as_i64().unwrap()).sum();
+            assert_eq!(gb_sum, 1_800);
+
+            // 4. Vectorized span scan (Top-K & unordered)
+            let scan = inst
+                .query("SELECT user_id FROM spans WHERE user_id = 'gdpr_victim' ORDER BY start_ns DESC LIMIT 10")
+                .unwrap();
+            assert!(scan.rows.is_empty());
+
+            // 5. Entity rollups (`traces` & `users`)
+            let tr_cnt = inst.query("SELECT COUNT(*) FROM traces").unwrap();
+            assert_eq!(tr_cnt.rows[0][0].as_i64(), Some(1_800));
+            let u_victim = inst
+                .query("SELECT user_id FROM users WHERE user_id = 'gdpr_victim'")
+                .unwrap();
+            assert!(u_victim.rows.is_empty());
+
+            // 6. Slow path (`SEARCH_TEXT` / full row hydration)
+            let slow = inst
+                .query("SELECT span_id, output_text FROM spans WHERE SEARCH_TEXT('secret gdpr payload')")
+                .unwrap();
+            assert!(slow.rows.is_empty(), "slow path MUST exclude .tdv-deleted rows");
+
+            // 7. `stats()` and `autocomplete_attribute_values()`
+            let st = inst.stats().unwrap();
+            assert_eq!(st.total_spans, 1_800);
+            let ac = inst
+                .autocomplete_attribute_values("user_id", "gdpr_victim", 50, None)
+                .unwrap();
+            assert!(ac.is_empty(), "autocomplete MUST NOT leak deleted user_id");
+        };
+
+        verify_all_queries(&db);
+    }
+
+    // Reopen DB from disk -> verify `.tdv` persists across restart AND `.tseg` is STILL untouched!
+    {
+        let mut cfg = DbConfig::new(&base);
+        cfg.auto_cost_estimation = false;
+        cfg.auto_sketch_embeddings = false;
+        cfg.async_secondary_indexing = false;
+        let db2 = TrajectDb::open(cfg).expect("reopen db");
+
+        assert_eq!(
+            snapshot_tseg_files(&seg_dir),
+            before_tseg_snap,
+            ".tseg must remain untouched across restart"
+        );
+        assert_eq!(
+            db2.query("SELECT COUNT(*) FROM spans").unwrap().rows[0][0].as_i64(),
+            Some(1_800)
+        );
+        assert_eq!(
+            db2.query("SELECT COUNT(*) FROM users WHERE user_id = 'gdpr_victim'")
+                .unwrap()
+                .rows[0][0]
+                .as_i64(),
+            Some(0)
+        );
+        assert_eq!(db2.stats().unwrap().total_spans, 1_800);
+
+        // Run `COMPACT` -> physically reclaim `.tdv` sidecar!
+        db2.query("COMPACT").expect("SQL COMPACT");
+        assert!(
+            list_tdv_files(&seg_dir).is_empty(),
+            "COMPACT MUST physically reclaim and remove all .tdv sidecar files!"
+        );
+        assert_eq!(
+            db2.query("SELECT COUNT(*) FROM spans").unwrap().rows[0][0].as_i64(),
+            Some(1_800)
+        );
+        assert_eq!(
+            db2.query("SELECT MAX(cost_usd) FROM spans").unwrap().rows[0][0].as_f64(),
+            Some(0.25)
+        );
+    }
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+// ── Test 4: Real-World Query Hotspots (Vectorized Shredded WIDTH_BUCKET + SEARCH_TEXT Mem Release) ─
+
+#[test]
+fn test_04_real_world_hotspots_shredded_width_bucket_and_search_text_memory_release() {
+    // ── Part A: Vectorized Shredded Numeric `WIDTH_BUCKET(attributes->'j0', -3.0, 3.0, 12)` ──
+    let dir_wb = make_temp_dir("t4_width_bucket");
+    let base_ns = now_unix_nanos();
+    {
+        let mut cfg = DbConfig::new(&dir_wb);
+        cfg.auto_cost_estimation = false;
+        cfg.auto_sketch_embeddings = false;
+        cfg.async_secondary_indexing = false;
+        cfg.span_memtable_flush_rows = 10_000;
+        let db = TrajectDb::open(cfg).expect("open wb db");
+
+        let mut spans = Vec::with_capacity(5_000);
+        for i in 0..5_000usize {
+            let mut attrs = BTreeMap::new();
+            // Cover underflow (< -3.0 -> 0), exact lo (-3.0 -> 1), interior buckets (1..=12),
+            // exact hi (3.0 -> 13), overflow (> 3.0 -> 13), AND NULL (missing attribute)!
+            match i % 20 {
+                0 => {
+                    attrs.insert("j0".into(), JsonValue::Float(-4.5)); // underflow -> 0
+                }
+                1 => {
+                    attrs.insert("j0".into(), JsonValue::Float(-3.0)); // exact min -> 1
+                }
+                2 => {
+                    attrs.insert("j0".into(), JsonValue::Float(3.0)); // exact max -> 13
+                }
+                3 => {
+                    attrs.insert("j0".into(), JsonValue::Float(5.25)); // overflow -> 13
+                }
+                4 => {
+                    // Missing `j0` -> SQL NULL bucket!
+                }
+                m => {
+                    let v = -2.75 + ((m - 5) as f64) * 0.37; // spans across buckets 1..=12
+                    attrs.insert("j0".into(), JsonValue::Float(v));
+                }
+            }
+            attrs.insert("j_int".into(), JsonValue::Int((i % 15) as i64 - 2));
+            spans.push(Span {
+                trace_id: TraceId::new_random(),
+                span_id: SpanId::new_random(),
+                name: format!("frame_{i}"),
+                kind: SpanKind::Tool,
+                model: "droid-franka".into(),
+                start_ns: base_ns + (i as u64) * 1_000,
+                end_ns: base_ns + (i as u64) * 1_000 + 500,
+                output_text: "ok".into(),
+                attributes: attrs,
+                ..Span::default()
+            });
+        }
+        db.ingest_spans(spans).expect("ingest 5000 frames");
+        db.flush().expect("flush frames");
+
+        // Compare vectorized fast-path vs forced slow-path (`LENGTH(output_text) >= 0` forces heavy RowMap!)
+        let fast_res = db
+            .query("SELECT WIDTH_BUCKET(attributes->'j0', -3.0, 3.0, 12) AS b, COUNT(*) AS cnt FROM spans GROUP BY b ORDER BY b")
+            .expect("vectorized WIDTH_BUCKET");
+        let slow_res = db
+            .query("SELECT WIDTH_BUCKET(attributes->'j0', -3.0, 3.0, 12) AS b, COUNT(*) AS cnt FROM spans WHERE LENGTH(output_text) >= 0 GROUP BY b ORDER BY b")
+            .expect("slow WIDTH_BUCKET");
+
+        assert_eq!(
+            fast_res.rows, slow_res.rows,
+            "vectorized shredded WIDTH_BUCKET MUST match slow path 100% (incl. NULL, 0, 1..=12, 13)!"
+        );
+        assert!(fast_res.segments_scanned > 0);
+        let total_cnt: i64 = fast_res.rows.iter().map(|r| r[1].as_i64().unwrap()).sum();
+        assert_eq!(total_cnt, 5_000);
+        // Verify NULL (250 rows), underflow 0 (250 rows), and overflow 13 (500 rows) are all present!
+        let by_bucket: HashMap<Option<i64>, i64> = fast_res
+            .rows
+            .iter()
+            .map(|r| (r[0].as_i64(), r[1].as_i64().unwrap()))
+            .collect();
+        assert_eq!(by_bucket.get(&None), Some(&250), "NULL bucket count");
+        assert_eq!(by_bucket.get(&Some(0)), Some(&250), "underflow bucket 0 count");
+        assert_eq!(by_bucket.get(&Some(13)), Some(&500), "overflow bucket 13 count");
+
+        // Also verify shredded integer attribute `j_int` parity!
+        let fast_int = db
+            .query("SELECT WIDTH_BUCKET(attributes->'j_int', 0, 10, 5) AS b, COUNT(*) FROM spans GROUP BY b ORDER BY b")
+            .expect("vectorized int WIDTH_BUCKET");
+        let slow_int = db
+            .query("SELECT WIDTH_BUCKET(attributes->'j_int', 0, 10, 5) AS b, COUNT(*) FROM spans WHERE LENGTH(output_text) >= 0 GROUP BY b ORDER BY b")
+            .expect("slow int WIDTH_BUCKET");
+        assert_eq!(fast_int.rows, slow_int.rows);
+    }
+
+    // Reopen with a tight 256 KiB `max_query_memory_bytes` cap:
+    // RowMap materialization of 5,000 rows would need >= 5 MiB (aborts immediately!),
+    // proving our shredded `WidthBucketAttr` executes strictly in the vectorized fast-path!
+    {
+        let mut cfg = DbConfig::new(&dir_wb);
+        cfg.max_query_memory_bytes = 256 * 1024;
+        cfg.enable_query_cache = false;
+        let db_tight = TrajectDb::open(cfg).expect("open tight-mem wb db");
+        let res = db_tight
+            .query("SELECT WIDTH_BUCKET(attributes->'j0', -3.0, 3.0, 12) AS b, COUNT(*) AS cnt FROM spans GROUP BY b ORDER BY b")
+            .expect("vectorized shredded WIDTH_BUCKET must succeed under 256 KiB cap!");
+        let tot: i64 = res.rows.iter().map(|r| r[1].as_i64().unwrap()).sum();
+        assert_eq!(tot, 5_000);
+    }
+    let _ = fs::remove_dir_all(&dir_wb);
+
+    // ── Part B: `SEARCH_TEXT` Lazy Merkle Hydration & Dropped-Row Memory Release ──
+    let dir_st = make_temp_dir("t4_search_text_mem");
+    {
+        let mut cfg = DbConfig::new(&dir_st);
+        cfg.auto_cost_estimation = false;
+        cfg.auto_sketch_embeddings = false;
+        cfg.async_secondary_indexing = false;
+        let db = TrajectDb::open(cfg).expect("open search_text db");
+
+        // 120 spans × ~48 KiB unique Merkle-offloaded payload = ~5.7 MiB uncompressed corpus!
+        let mut spans = Vec::with_capacity(120);
+        for i in 0..120usize {
+            let mut body = String::with_capacity(49_152);
+            for line in 0..768 {
+                body.push_str(&format!(
+                    "fn module_{i}_line_{line:04}(x: usize) -> usize {{ x + {} }}\n",
+                    (i * 1009 + line * 37) % 9973
+                ));
+            }
+            if i == 37 || i == 91 {
+                body.push_str("\n// needle_rare_v07_token_found_here\n");
+            }
+            let model = if i == 37 { "claude-4" } else { "gpt-5" };
+            spans.push(Span {
+                trace_id: TraceId::new_random(),
+                span_id: SpanId::new_random(),
+                name: format!("swe_step_{i}"),
+                kind: SpanKind::Llm,
+                model: model.into(),
+                start_ns: base_ns + (i as u64) * 10_000,
+                end_ns: base_ns + (i as u64) * 10_000 + 1_000,
+                output_text: body,
+                ..Span::default()
+            });
+        }
+        db.ingest_spans(spans).expect("ingest 120 large spans");
+        db.flush().expect("flush large Merkle-offloaded spans");
+    }
+
+    // Reopen under a tight 1.5 MiB `max_query_memory_bytes` cap (< 1/3 of the ~5.7 MiB corpus!):
+    // Without dropped-row `qctx.release_memory(hbytes)`, scanning all 120 spans would hit 5.7 MiB -> OOM!
+    {
+        let mut cfg = DbConfig::new(&dir_st);
+        cfg.max_query_memory_bytes = 1_500_000;
+        cfg.enable_query_cache = false;
+        let db_tight = TrajectDb::open(cfg).expect("open tight search_text db");
+
+        // 1. Unfiltered non-LIMIT `SEARCH_TEXT` scan over full ~5.7 MiB Merkle corpus
+        let r1 = db_tight
+            .query("SELECT trace_id, model FROM spans WHERE SEARCH_TEXT('needle_rare_v07_token_found_here') ORDER BY model")
+            .expect("SEARCH_TEXT must release dropped-row Merkle memory mid-scan!");
+        assert_eq!(r1.rows.len(), 2, "expected exact 2 rare matches");
+        assert_eq!(r1.rows[0][1].as_str(), Some("claude-4"));
+        assert_eq!(r1.rows[1][1].as_str(), Some("gpt-5"));
+
+        // 2. Compound cheap + payload predicate (`model = 'claude-4' AND SEARCH_TEXT(...)`) with LIMIT
+        // Skips Merkle hydration completely for all 119 `gpt-5` spans!
+        let r2 = db_tight
+            .query("SELECT trace_id, model FROM spans WHERE model = 'claude-4' AND SEARCH_TEXT('needle_rare_v07_token_found_here') LIMIT 5")
+            .expect("compound cheap+SEARCH_TEXT must succeed under tight memory cap!");
+        assert_eq!(r2.rows.len(), 1);
+        assert_eq!(r2.rows[0][1].as_str(), Some("claude-4"));
+
+        // 3. Aggregate COUNT(*) over `SEARCH_TEXT` under tight memory cap
+        let r3 = db_tight
+            .query("SELECT COUNT(*) FROM spans WHERE SEARCH_TEXT('needle_rare_v07_token_found_here')")
+            .expect("COUNT(*) + SEARCH_TEXT must succeed under tight memory cap!");
+        assert_eq!(r3.rows[0][0].as_i64(), Some(2));
+    }
+
+    let _ = fs::remove_dir_all(&dir_st);
+}
+
+// ── Test 5: Wave 3 Security & Perf Regressions (#1, #2b, #3a, Perf #1) ───────────────────────
+
+#[test]
+fn test_05_wave3_oidc_requires_auth_wildcard_rls_kms_fail_closed_and_buffered_audit() {
+    let dir = make_temp_dir("t5_wave3_oidc_kms_audit");
+    let mut cfg = DbConfig::new(&dir);
+    cfg.auto_cost_estimation = false;
+    cfg.auto_sketch_embeddings = false;
+    cfg.async_secondary_indexing = false;
+    let db = TrajectDb::open(cfg).expect("open db");
+
+    // 1. Audit #1 [P0]: `requires_auth()` MUST become true in OIDC-only deployments (no API keys!)
+    assert!(
+        !db.requires_auth(),
+        "empty dev DB with zero keys and zero OIDC should not require auth"
+    );
+    let secret = "wave3_oidc_super_secret_key_32bytes!";
+    let mut oidc = OidcConfig::new("https://idp.example.com", "trajectdb-api");
+    oidc.hs256_secret = Some(secret.into());
+    oidc.tenant_rls_column = "project_id".into();
+    oidc.admin_roles = vec!["platform_admin".into()];
+    oidc.write_roles = vec!["ingestor".into()];
+    db.configure_oidc(oidc).expect("configure OIDC");
+    assert!(
+        db.requires_auth(),
+        "Audit #1: OIDC-only DB MUST return requires_auth() == true!"
+    );
+
+    // Create user-defined SQL tables to verify `table_name: "*"` tenant RLS!
+    db.query("CREATE TABLE tenant_notes (id TEXT, project_id TEXT, secret TEXT)")
+        .unwrap();
+    db.query(
+        "INSERT INTO tenant_notes (id, project_id, secret) VALUES ('n1', 'alpha', 'alpha_secret')",
+    )
+    .unwrap();
+    db.query(
+        "INSERT INTO tenant_notes (id, project_id, secret) VALUES ('n2', 'beta', 'beta_secret')",
+    )
+    .unwrap();
+    db.query("CREATE TABLE global_secrets (id TEXT, secret TEXT)")
+        .unwrap();
+    db.query("INSERT INTO global_secrets (id, secret) VALUES ('g1', 'top_secret')")
+        .unwrap();
+
+    let now_s = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let exp_s = now_s + 3600;
+    let mint = |sub: &str, role: &str, tenant: Option<&str>| -> String {
+        let mut claims = BTreeMap::new();
+        claims.insert("iss".into(), JsonValue::String("https://idp.example.com".into()));
+        claims.insert("aud".into(), JsonValue::String("trajectdb-api".into()));
+        claims.insert("sub".into(), JsonValue::String(sub.into()));
+        claims.insert("exp".into(), JsonValue::Int(exp_s as i64));
+        claims.insert("role".into(), JsonValue::String(role.into()));
+        if let Some(t) = tenant {
+            claims.insert("tenant_id".into(), JsonValue::String(t.into()));
+        }
+        sign_jwt_hs256(None, &claims, secret.as_bytes())
+    };
+
+    // 2. Audit #2b [P0]: "admin" NOT in `admin_roles` cannot escalate without allowlist!
+    let tok_unlisted_admin = mint("u_fake_admin", "admin", None);
+    assert!(
+        db.authenticate_http_bearer(Some(&tok_unlisted_admin)).is_err(),
+        "Audit #2b: unlisted 'admin' role without tenant MUST fail closed!"
+    );
+
+    // Unknown IdP role WITH tenant -> auto-provisioned strictly read-only (`can_write == false`)
+    // AND tenant RLS scoped to `table_name: "*"` protecting user-created SQL tables!
+    let tok_unknown_ro = mint("u_idp_group", "idp_group_uuid_999", Some("alpha"));
+    let p_ro = db
+        .authenticate_http_bearer(Some(&tok_unknown_ro))
+        .expect("tenant-scoped unknown OIDC role authenticates as read-only");
+    assert!(!p_ro.is_admin);
+    assert!(
+        !p_ro.can_write,
+        "Audit #2b: unknown OIDC role MUST default strictly read-only!"
+    );
+    let ro_role = p_ro.resolved_role.as_deref().expect("scoped role name");
+    let notes_res = db
+        .query_as_role("SELECT id, secret FROM tenant_notes ORDER BY id", Some(ro_role))
+        .expect("tenant query on user table");
+    assert_eq!(notes_res.rows.len(), 1);
+    assert_eq!(notes_res.rows[0][0].as_str(), Some("n1"));
+    assert_eq!(notes_res.rows[0][1].as_str(), Some("alpha_secret"));
+
+    let global_res = db
+        .query_as_role("SELECT id FROM global_secrets", Some(ro_role))
+        .expect("tenant query on unscoped user table");
+    assert!(
+        global_res.rows.is_empty(),
+        "Audit #2b: `table_name: '*'` RLS MUST hide user tables lacking tenant column!"
+    );
+
+    // Explicitly allowlisted `write_roles` gets `can_write: true` (still non-admin & tenant-scoped)
+    let tok_writer = mint("u_writer", "ingestor", Some("alpha"));
+    let p_rw = db
+        .authenticate_http_bearer(Some(&tok_writer))
+        .expect("allowlisted write_role");
+    assert!(!p_rw.is_admin);
+    assert!(p_rw.can_write);
+
+    // Explicitly allowlisted `admin_roles` (no tenant) gets full admin
+    let tok_admin = mint("u_admin", "platform_admin", None);
+    let p_adm = db
+        .authenticate_http_bearer(Some(&tok_admin))
+        .expect("allowlisted admin_role");
+    assert!(p_adm.is_admin);
+    assert!(p_adm.can_write);
+
+    // 3. Audit #3a [P0]: `rotate_kms_key` MUST fail closed when no KMS provider is configured!
+    let rot_err = db.rotate_kms_key("admin");
+    assert!(
+        rot_err.is_err(),
+        "Audit #3a: rotate_kms_key MUST fail closed when kms_envelope_manager() is None!"
+    );
+    assert!(
+        db.kms_envelope_manager().is_none(),
+        "Audit #3a: rotate_kms_key MUST NOT create an ephemeral RAM master key!"
+    );
+
+    // 4. Perf #1: HTTP read-only SELECT uses buffered hash-chained audit logging while mutations
+    // keep sync fsync — verify chain integrity (`valid == true`) with both events present!
+    let srv = spawn_server(db.clone(), "127.0.0.1:0", 2).expect("spawn http");
+    let auth_hdr = format!("Bearer {tok_admin}");
+    let (st_sel, _) = http_call_headers(
+        &srv.addr,
+        "POST",
+        "/api/v1/query",
+        &[("Authorization", auth_hdr.as_str())],
+        Some(br#"{"query":"SELECT COUNT(*) FROM spans"}"#),
+    );
+    assert_eq!(st_sel, 200);
+    let (st_del, _) = http_call_headers(
+        &srv.addr,
+        "POST",
+        "/api/v1/query",
+        &[("Authorization", auth_hdr.as_str())],
+        Some(br#"{"query":"DELETE FROM spans WHERE user_id = 'nonexistent'"}"#),
+    );
+    assert_eq!(st_del, 200);
+
+    let report = db.audit_logger().verify_chain().expect("verify audit chain");
+    assert!(
+        report.valid,
+        "SIEM hash chain MUST verify valid after buffered SELECT + sync DELETE"
+    );
+    let q_logs = db
+        .audit_logger()
+        .query_logs(50, Some("sql.query"))
+        .expect("query audit logs");
+    assert!(
+        q_logs.iter().any(|e| e.resource.contains("SELECT COUNT")),
+        "buffered SELECT audit event must be persisted in chain"
+    );
+    assert!(
+        q_logs.iter().any(|e| e.resource.contains("DELETE FROM spans")),
+        "sync DELETE audit event must be persisted in chain"
+    );
+
+    drop(srv);
+    drop(db);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+// ── Test 6: Wave 3 Distributed Shuffle Tenant RBAC/RLS & Orphan-Score Isolation (#4) ─────────
+
+#[test]
+fn test_06_wave3_distributed_shuffle_tenant_rbac_rls_and_orphan_isolation() {
+    let base = make_temp_dir("t6_wave3_shuffle_rls");
+    let base_ns = now_unix_nanos();
+
+    let mut dbs = Vec::new();
+    let mut servers = Vec::new();
+    let mut ring = ConsistentHashRing::new(64);
+
+    for sid in 0..2u32 {
+        let mut cfg = DbConfig::new(base.join(format!("shard_{sid}")));
+        cfg.node_id = format!("shard-{sid}");
+        cfg.api_keys = vec!["admin_cluster_key".into()];
+        cfg.auto_cost_estimation = false;
+        cfg.auto_sketch_embeddings = false;
+        cfg.async_secondary_indexing = false;
+        let db = TrajectDb::open(cfg).expect("open shard db");
+        let srv = spawn_server(db.clone(), "127.0.0.1:0", 4).expect("spawn shard http");
+        ring.add_shard(sid, vec![format!("http://{}", srv.addr)]);
+        dbs.push(db);
+        servers.push(srv);
+    }
+
+    let coord_cfg =
+        CoordinatorConfig::new("127.0.0.1:0").with_api_keys(&["admin_cluster_key".to_string()]);
+    let coord = spawn_coordinator_with_config(ring, coord_cfg).expect("spawn coord");
+
+    // Ingest multi-tenant spans + cross-shard scores:
+    // - `proj_a` user `alice`: $4 on Shard 0 + $7 on Shard 1 ($11 total > $10) + score on Shard 1
+    // - `proj_b` user `bob`: $50 on Shard 0 + ORPHAN score on Shard 1 (spans on Shard 0!)
+    // - Mixed-tenant trace `t_mixed` on Shard 0 with 1 `proj_a` span + 1 `proj_b` span
+    let tid_alice_0 = TraceId::new_random();
+    let sid_alice_0 = SpanId::new_random();
+    let tid_alice_1 = TraceId::new_random();
+    let tid_bob_0 = TraceId::new_random();
+    let tid_mixed = TraceId::new_random();
+
+    let make_tenant_span = |tid: TraceId, sid: SpanId, uid: &str, proj: &str, cost: f64| -> Span {
+        let mut attrs = BTreeMap::new();
+        attrs.insert("project_id".into(), JsonValue::String(proj.into()));
+        Span {
+            trace_id: tid,
+            span_id: sid,
+            name: format!("span_{uid}_{proj}"),
+            kind: SpanKind::Llm,
+            model: "claude-4".into(),
+            user_id: uid.into(),
+            conversation_id: format!("conv_{uid}"),
+            start_ns: base_ns,
+            end_ns: base_ns + 1_000,
+            cost_usd: cost,
+            status: SpanStatus::Ok,
+            attributes: attrs,
+            ..Span::default()
+        }
+    };
+
+    dbs[0]
+        .ingest_spans(vec![
+            make_tenant_span(tid_alice_0, sid_alice_0, "alice", "proj_a", 4.0),
+            make_tenant_span(tid_bob_0, SpanId::new_random(), "bob", "proj_b", 50.0),
+            make_tenant_span(tid_mixed, SpanId::new_random(), "mixed_a", "proj_a", 1.0),
+            make_tenant_span(tid_mixed, SpanId::new_random(), "mixed_b", "proj_b", 1.0),
+        ])
+        .unwrap();
+    dbs[0].flush().unwrap();
+
+    dbs[1]
+        .ingest_spans(vec![make_tenant_span(
+            tid_alice_1,
+            SpanId::new_random(),
+            "alice",
+            "proj_a",
+            7.0,
+        )])
+        .unwrap();
+    dbs[1]
+        .put_score(EvalScore {
+            score_id: "sc_alice_1".into(),
+            trace_id: tid_alice_1,
+            span_id: None,
+            name: "accuracy".into(),
+            value_num: Some(0.95),
+            value_bool: Some(true),
+            value_cat: None,
+            source: ScoreSource::LlmJudge,
+            evaluator_version: "v1".into(),
+            experiment_id: String::new(),
+            dataset_item_id: String::new(),
+            rationale: String::new(),
+            created_ns: base_ns + 100,
+            version_ns: base_ns + 100,
+        })
+        .unwrap();
+    // Orphan score for `proj_b`'s trace `tid_bob_0` placed on Shard 1 (spans live on Shard 0!)
+    dbs[1]
+        .put_score(EvalScore {
+            score_id: "sc_bob_orphan".into(),
+            trace_id: tid_bob_0,
+            span_id: None,
+            name: "accuracy".into(),
+            value_num: Some(0.11),
+            value_bool: Some(false),
+            value_cat: None,
+            source: ScoreSource::LlmJudge,
+            evaluator_version: "v1".into(),
+            experiment_id: String::new(),
+            dataset_item_id: String::new(),
+            rationale: String::new(),
+            created_ns: base_ns + 200,
+            version_ns: base_ns + 200,
+        })
+        .unwrap();
+    dbs[1].flush().unwrap();
+
+    // Provision RBAC roles + RLS policies identically across both shards!
+    let sid_alice_0_hex = sid_alice_0.to_hex();
+    for db in &dbs {
+        for (rname, akey, proj) in [
+            ("tenant_a", "key_tenant_a", "proj_a"),
+            ("tenant_b", "key_tenant_b", "proj_b"),
+        ] {
+            db.create_role(RoleDef {
+                role_name: rname.into(),
+                is_superuser: false,
+                can_write: false,
+                can_admin: false,
+                allowed_tables: HashSet::new(),
+                api_key: Some(akey.into()),
+                created_ns: base_ns,
+            })
+            .unwrap();
+            db.create_policy(RlsPolicy {
+                policy_name: format!("rls_{rname}"),
+                table_name: "*".into(),
+                role_name: rname.into(),
+                filter_column: "project_id".into(),
+                filter_value: proj.into(),
+                created_ns: base_ns,
+            })
+            .unwrap();
+        }
+        // Uncompilable `span_id` RLS policy (Audit #4b)
+        db.create_role(RoleDef {
+            role_name: "span_id_rls".into(),
+            is_superuser: false,
+            can_write: false,
+            can_admin: false,
+            allowed_tables: HashSet::new(),
+            api_key: Some("key_span_id_rls".into()),
+            created_ns: base_ns,
+        })
+        .unwrap();
+        db.create_policy(RlsPolicy {
+            policy_name: "rls_span_id".into(),
+            table_name: "spans".into(),
+            role_name: "span_id_rls".into(),
+            filter_column: "span_id".into(),
+            filter_value: sid_alice_0_hex.clone(),
+            created_ns: base_ns,
+        })
+        .unwrap();
+        // Unknown column entity RLS policy (Audit #4c: must fail closed, NOT `_ => true`!)
+        db.create_role(RoleDef {
+            role_name: "bad_entity_rls".into(),
+            is_superuser: false,
+            can_write: false,
+            can_admin: false,
+            allowed_tables: HashSet::new(),
+            api_key: Some("key_bad_entity".into()),
+            created_ns: base_ns,
+        })
+        .unwrap();
+        db.create_policy(RlsPolicy {
+            policy_name: "rls_bad_ent".into(),
+            table_name: "users".into(),
+            role_name: "bad_entity_rls".into(),
+            filter_column: "nonexistent_tenant_col".into(),
+            filter_value: "alpha".into(),
+            created_ns: base_ns,
+        })
+        .unwrap();
+        // Memories-only role (Audit #4e: `extract_trace_entity_lookup` must enforce `allowed_tables`!)
+        let mut only_mem = HashSet::new();
+        only_mem.insert("memories".to_string());
+        db.create_role(RoleDef {
+            role_name: "memories_only".into(),
+            is_superuser: false,
+            can_write: false,
+            can_admin: false,
+            allowed_tables: only_mem,
+            api_key: Some("key_mem_only".into()),
+            created_ns: base_ns,
+        })
+        .unwrap();
+    }
+
+    // (a) Non-admin `tenant_a` runs cross-shard `users` post-merge WHERE & cross-shard JOIN via Coordinator!
+    let q_users = br#"{"query":"SELECT user_id, cost_usd, avg_score FROM users WHERE cost_usd > 10 ORDER BY user_id"}"#;
+    let (st_u, body_u) = http_call_headers(
+        &coord.addr,
+        "POST",
+        "/api/v1/query",
+        &[("X-Api-Key", "key_tenant_a")],
+        Some(q_users),
+    );
+    assert_eq!(
+        st_u,
+        200,
+        "Audit #4a: non-admin tenant cross-shard users shuffle MUST succeed: {}",
+        String::from_utf8_lossy(&body_u)
+    );
+    let ju = json::parse(std::str::from_utf8(&body_u).unwrap()).unwrap();
+    let u_rows = ju.get("rows").and_then(|v| v.as_array()).unwrap();
+    assert_eq!(u_rows.len(), 1, "tenant_a must ONLY see alice ($11), never bob ($50)!");
+    assert_eq!(u_rows[0].as_array().unwrap()[0].as_str(), Some("alice"));
+    assert!((u_rows[0].as_array().unwrap()[1].as_f64().unwrap() - 11.0).abs() < 1e-6);
+    assert!((u_rows[0].as_array().unwrap()[2].as_f64().unwrap() - 0.95).abs() < 1e-6);
+
+    let q_join = br#"{"query":"SELECT s.user_id, sc.score FROM spans s JOIN scores sc ON s.trace_id = sc.trace_id ORDER BY s.user_id"}"#;
+    let (st_j, body_j) = http_call_headers(
+        &coord.addr,
+        "POST",
+        "/api/v1/query",
+        &[("X-Api-Key", "key_tenant_a")],
+        Some(q_join),
+    );
+    assert_eq!(
+        st_j,
+        200,
+        "Audit #4a: non-admin tenant cross-shard JOIN shuffle MUST succeed: {}",
+        String::from_utf8_lossy(&body_j)
+    );
+    let jj = json::parse(std::str::from_utf8(&body_j).unwrap()).unwrap();
+    let j_rows = jj.get("rows").and_then(|v| v.as_array()).unwrap();
+    assert_eq!(j_rows.len(), 1, "tenant_a JOIN must only return alice's score");
+    assert_eq!(j_rows[0].as_array().unwrap()[0].as_str(), Some("alice"));
+
+    // (b) Uncompilable `span_id` RLS policy falls back to exact row-level RLS (NO bypass!)
+    let (s_cols, s_rows) =
+        extract_entity_shuffle_accumulators(&dbs[0], "users", &[], Some("span_id_rls"))
+            .expect("span_id RLS row-level fallback");
+    let key_i = s_cols.iter().position(|c| c == "entity_key").unwrap();
+    let keys: Vec<&str> = s_rows
+        .iter()
+        .filter_map(|r| r[key_i].as_str().filter(|s| !s.is_empty()))
+        .collect();
+    assert_eq!(
+        keys,
+        vec!["alice"],
+        "Audit #4b: uncompilable span_id RLS MUST only return exact matching span's user!"
+    );
+
+    // (c) Unknown entity_rls column MUST fail closed (`_ => false`), returning 0 rows!
+    let (_, bad_rows) =
+        extract_entity_shuffle_accumulators(&dbs[0], "users", &[], Some("bad_entity_rls"))
+            .expect("unknown entity_rls");
+    assert!(
+        bad_rows.is_empty(),
+        "Audit #4c: unknown entity_rls filter_column MUST fail closed with 0 rows!"
+    );
+
+    // (d) Orphan scores on Shard 1 MUST NOT be emitted under tenant RLS!
+    let (o_cols, o_rows) =
+        extract_entity_shuffle_accumulators(&dbs[1], "users", &[], Some("tenant_a"))
+            .expect("tenant_a accumulators on shard 1");
+    let orphan_i = o_cols.iter().position(|c| c == "orphan_trace_id").unwrap();
+    let leaked_orphans: Vec<&str> = o_rows
+        .iter()
+        .filter_map(|r| r[orphan_i].as_str().filter(|s| !s.is_empty()))
+        .collect();
+    assert!(
+        leaked_orphans.is_empty(),
+        "Audit #4d: orphan scores MUST NOT leak under tenant RLS (got {leaked_orphans:?})!"
+    );
+
+    // (e) `extract_trace_entity_lookup` enforces `allowed_tables` AND excludes mixed-tenant traces!
+    let t_mixed_hex = tid_mixed.to_hex();
+    let t_alice0_hex = tid_alice_0.to_hex();
+    let denied = extract_trace_entity_lookup(
+        &dbs[0],
+        std::slice::from_ref(&t_alice0_hex),
+        Some("memories_only"),
+    );
+    assert!(
+        denied.is_err(),
+        "Audit #4e: memories_only role MUST be denied on trace_entity_lookup!"
+    );
+
+    let (_, lookup_rows) = extract_trace_entity_lookup(
+        &dbs[0],
+        &[t_mixed_hex.clone(), t_alice0_hex.clone()],
+        Some("tenant_a"),
+    )
+    .expect("tenant_a trace_entity_lookup");
+    assert_eq!(
+        lookup_rows.len(),
+        1,
+        "Audit #4e: mixed-tenant trace MUST be excluded from trace_entity_lookup!"
+    );
+    assert_eq!(lookup_rows[0][0].as_str(), Some(t_alice0_hex.as_str()));
+    assert_eq!(lookup_rows[0][1].as_str(), Some("alice"));
+
+    coord.stop();
+    drop(servers);
+    drop(dbs);
+    let _ = fs::remove_dir_all(&base);
+}
+
+// ── Test 7: Wave 3 `.tdv` Export Pagination (#7), Cold/Tape Archival (#8b) & Catalog (#13) ───
+
+#[test]
+fn test_07_wave3_tdv_export_pagination_cold_tape_archival_and_catalog_masking() {
+    let base = make_temp_dir("t7_wave3_tdv_export_archival_catalog");
+    let base_ns = now_unix_nanos();
+
+    // ── Part A: `#7` (`export_hydrated_spans_page` pagination across `.tdv` holes)
+    //           + `#13` (`attribute_catalog` + `read_analytical_projections` `.tdv` masking) ──
+    {
+        let mut cfg = DbConfig::new(base.join("part_a"));
+        cfg.auto_cost_estimation = false;
+        cfg.auto_sketch_embeddings = false;
+        cfg.async_secondary_indexing = false;
+        cfg.span_memtable_flush_rows = 10_000;
+        let db = TrajectDb::open(cfg).expect("open part_a db");
+
+        // Flush Segment 0 (200 spans: 40 `gdpr_victim` + 160 `live_user`)
+        let mut seg0 = Vec::with_capacity(200);
+        for i in 0..200usize {
+            let is_victim = i % 5 == 0; // exact 40 deleted rows scattered in Seg 0!
+            let mut attrs = BTreeMap::new();
+            if is_victim {
+                attrs.insert("gdpr_only_attr".into(), JsonValue::Float(999_999.0));
+                attrs.insert("shared_metric".into(), JsonValue::Float(1_000.0));
+            } else {
+                attrs.insert("shared_metric".into(), JsonValue::Float((i % 10 + 1) as f64));
+            }
+            seg0.push(Span {
+                trace_id: TraceId::new_random(),
+                span_id: SpanId::new_random(),
+                name: format!("seg0_{i}"),
+                kind: SpanKind::Llm,
+                user_id: if is_victim {
+                    "gdpr_victim".into()
+                } else {
+                    "live_user".into()
+                },
+                start_ns: base_ns + i as u64,
+                end_ns: base_ns + i as u64 + 10,
+                attributes: attrs,
+                ..Span::default()
+            });
+        }
+        db.ingest_spans(seg0).unwrap();
+        db.flush().unwrap();
+
+        // Flush Segment 1 (200 live spans)
+        let mut seg1 = Vec::with_capacity(200);
+        for i in 0..200usize {
+            let mut attrs = BTreeMap::new();
+            attrs.insert("shared_metric".into(), JsonValue::Float(5.0));
+            seg1.push(Span {
+                trace_id: TraceId::new_random(),
+                span_id: SpanId::new_random(),
+                name: format!("seg1_{i}"),
+                kind: SpanKind::Llm,
+                user_id: "live_user".into(),
+                start_ns: base_ns + 1_000 + i as u64,
+                end_ns: base_ns + 1_000 + i as u64 + 10,
+                attributes: attrs,
+                ..Span::default()
+            });
+        }
+        db.ingest_spans(seg1).unwrap();
+        db.flush().unwrap();
+
+        // Keep 50 live spans in memtable (total live after delete = 160 + 200 + 50 = 410!)
+        let mut mem = Vec::with_capacity(50);
+        for i in 0..50usize {
+            mem.push(Span {
+                trace_id: TraceId::new_random(),
+                span_id: SpanId::new_random(),
+                name: format!("mem_{i}"),
+                kind: SpanKind::Llm,
+                user_id: "live_user".into(),
+                start_ns: base_ns + 2_000 + i as u64,
+                end_ns: base_ns + 2_000 + i as u64 + 10,
+                ..Span::default()
+            });
+        }
+        db.ingest_spans(mem).unwrap();
+
+        // O(1) `.tdv` delete 40 victim rows from Segment 0
+        let del = db
+            .query("DELETE FROM spans WHERE user_id = 'gdpr_victim'")
+            .unwrap();
+        assert_eq!(del.rows[0][1].as_i64(), Some(40));
+
+        // Audit #7: paginate with limit = 200 -> MUST return 200, 200, 10 (total 410, 0 deleted, 0 dup!)
+        let p1 = db.export_hydrated_spans_page(0, 200).unwrap();
+        assert_eq!(
+            p1.len(),
+            200,
+            "Audit #7: page 1 must fill full 200 live rows across Seg 0 (.tdv) + Seg 1!"
+        );
+        let p2 = db.export_hydrated_spans_page(200, 200).unwrap();
+        assert_eq!(
+            p2.len(),
+            200,
+            "Audit #7: page 2 must fill full 200 live rows across Seg 1 + memtable!"
+        );
+        let p3 = db.export_hydrated_spans_page(400, 200).unwrap();
+        assert_eq!(p3.len(), 10, "Audit #7: page 3 must return final 10 live rows!");
+
+        let mut all_ids: HashSet<(TraceId, SpanId)> = HashSet::new();
+        for sp in p1.iter().chain(p2.iter()).chain(p3.iter()) {
+            assert_ne!(sp.user_id, "gdpr_victim", "deleted span leaked in export");
+            assert!(
+                all_ids.insert((sp.trace_id, sp.span_id)),
+                "duplicate span returned across export pages"
+            );
+        }
+        assert_eq!(all_ids.len(), 410);
+
+        // Audit #13a: non-RLS `attribute_catalog` MUST exclude `.tdv`-deleted keys & max values!
+        let cat = db
+            .query("SELECT attr_key, non_null_rows, max_num FROM attribute_catalog")
+            .unwrap();
+        let cat_map: HashMap<String, (i64, Option<f64>)> = cat
+            .rows
+            .iter()
+            .map(|r| {
+                (
+                    r[0].as_str().unwrap().to_string(),
+                    (r[1].as_i64().unwrap(), r[2].as_f64()),
+                )
+            })
+            .collect();
+        assert!(
+            !cat_map.contains_key("gdpr_only_attr"),
+            "Audit #13: deleted-only attribute MUST NOT appear in attribute_catalog!"
+        );
+        let (cnt, mx) = cat_map.get("shared_metric").copied().expect("shared_metric present");
+        assert_eq!(cnt, 360, "shared_metric non_null_rows must exclude 40 deleted rows");
+        assert!(
+            mx.unwrap_or(9999.0) <= 10.0,
+            "Audit #13: attribute_catalog max_num must exclude deleted row's 1000.0 (got {mx:?})"
+        );
+
+        // Audit #13b: `read_analytical_projections()` MUST exclude `.tdv`-deleted rows!
+        let (projs, mem_spans) = db.read_analytical_projections().unwrap();
+        let seg_proj_rows: usize = projs.iter().map(|p| p.trace_ids.len()).sum();
+        assert_eq!(
+            seg_proj_rows + mem_spans.len(),
+            410,
+            "Audit #13: read_analytical_projections must return exact 410 live rows"
+        );
+        for p in &projs {
+            assert!(
+                !p.user_ids.iter().any(|u| u == "gdpr_victim"),
+                "Audit #13: deleted user_id leaked into AnalyticalProjection!"
+            );
+        }
+    }
+
+    // ── Part B: `#8b` (`apply_retention` Cold S3 & ArchiveTape reclaim `.tdv` & skip 0-live segs!) ──
+    {
+        let mut cfg = DbConfig::new(base.join("part_b_cold"));
+        cfg.auto_cost_estimation = false;
+        cfg.auto_sketch_embeddings = false;
+        cfg.async_secondary_indexing = false;
+        cfg.span_memtable_flush_rows = 10_000;
+        let db = TrajectDb::open(cfg).expect("open part_b_cold db");
+
+        let old_ns = 1_000_000_000u64; // T = 1s
+        let future_ns = old_ns + 40 * 86_400 * 1_000_000_000u64; // +40 days -> Cold!
+
+        // Seg A: 100 spans (30 `gdpr_victim` + 70 `survivor`)
+        let mut seg_a = Vec::with_capacity(100);
+        for i in 0..100usize {
+            seg_a.push(Span {
+                trace_id: TraceId::new_random(),
+                span_id: SpanId::new_random(),
+                name: format!("cold_a_{i}"),
+                kind: SpanKind::Llm,
+                user_id: if i < 30 { "gdpr_victim".into() } else { "survivor".into() },
+                start_ns: old_ns + i as u64,
+                end_ns: old_ns + i as u64 + 5,
+                ..Span::default()
+            });
+        }
+        db.ingest_spans(seg_a).unwrap();
+        db.flush().unwrap();
+
+        // Seg B: 50 spans, ALL `gdpr_victim` (0 live after delete -> must NEVER upload!)
+        let mut seg_b = Vec::with_capacity(50);
+        for i in 0..50usize {
+            seg_b.push(Span {
+                trace_id: TraceId::new_random(),
+                span_id: SpanId::new_random(),
+                name: format!("cold_b_{i}"),
+                kind: SpanKind::Llm,
+                user_id: "gdpr_victim".into(),
+                start_ns: old_ns + i as u64,
+                end_ns: old_ns + i as u64 + 5,
+                ..Span::default()
+            });
+        }
+        db.ingest_spans(seg_b).unwrap();
+        db.flush().unwrap();
+
+        let del = db
+            .query("DELETE FROM spans WHERE user_id = 'gdpr_victim'")
+            .unwrap();
+        assert_eq!(del.rows[0][1].as_i64(), Some(80));
+
+        let cold_dir = base.join("cold_store");
+        let cold_store = LocalFsObjectStore::new(&cold_dir).unwrap();
+        let pol = RetentionPolicy {
+            warm_after_secs: Some(7 * 86_400),
+            cold_after_secs: Some(30 * 86_400),
+            tape_after_secs: Some(180 * 86_400),
+            expire_after_secs: Some(365 * 86_400),
+            ..RetentionPolicy::default()
+        };
+        db.set_retention_policy(pol).unwrap();
+
+        db.apply_retention(Some(&cold_store), None, Some(future_ns))
+            .expect("apply Cold retention");
+
+        let cold_keys = cold_store.list("cold/").unwrap();
+        assert_eq!(
+            cold_keys.len(),
+            1,
+            "Audit #8b: only the 1 non-empty reclaimed segment must be uploaded to Cold store (got {cold_keys:?})"
+        );
+        let uploaded_bytes = cold_store.get(&cold_keys[0]).unwrap();
+        let tmp_cold = base.join("verify_cold.tseg");
+        fs::write(&tmp_cold, &uploaded_bytes).unwrap();
+        let opened = ColumnarSegment::open(&tmp_cold).unwrap();
+        let cold_spans = opened.read_all_spans().unwrap();
+        assert_eq!(cold_spans.len(), 70, "Cold .tseg must contain exact 70 live spans");
+        assert!(
+            !cold_spans.iter().any(|s| s.user_id == "gdpr_victim"),
+            "Audit #8b: deleted GDPR rows MUST NEVER resurrect in Cold S3 .tseg!"
+        );
+    }
+
+    // ArchiveTape `.ttape` verification
+    {
+        let mut cfg = DbConfig::new(base.join("part_b_tape"));
+        cfg.auto_cost_estimation = false;
+        cfg.auto_sketch_embeddings = false;
+        cfg.async_secondary_indexing = false;
+        cfg.span_memtable_flush_rows = 10_000;
+        let db = TrajectDb::open(cfg).expect("open part_b_tape db");
+
+        let old_ns = 1_000_000_000u64;
+        let tape_future_ns = old_ns + 200 * 86_400 * 1_000_000_000u64; // +200 days -> ArchiveTape!
+
+        let mut spans = Vec::with_capacity(60);
+        for i in 0..60usize {
+            spans.push(Span {
+                trace_id: TraceId::new_random(),
+                span_id: SpanId::new_random(),
+                name: format!("tape_{i}"),
+                kind: SpanKind::Llm,
+                user_id: if i < 20 { "gdpr_victim".into() } else { "survivor".into() },
+                start_ns: old_ns + i as u64,
+                end_ns: old_ns + i as u64 + 5,
+                ..Span::default()
+            });
+        }
+        db.ingest_spans(spans).unwrap();
+        db.flush().unwrap();
+        let del = db
+            .query("DELETE FROM spans WHERE user_id = 'gdpr_victim'")
+            .unwrap();
+        assert_eq!(del.rows[0][1].as_i64(), Some(20));
+
+        let tape_dir = base.join("tapes");
+        fs::create_dir_all(&tape_dir).unwrap();
+        db.apply_retention(None, Some(&tape_dir), Some(tape_future_ns))
+            .expect("apply ArchiveTape retention");
+
+        let tape_files: Vec<PathBuf> = fs::read_dir(&tape_dir)
+            .unwrap()
+            .filter_map(|e| e.ok().map(|x| x.path()))
+            .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("ttape"))
+            .collect();
+        assert_eq!(tape_files.len(), 1, "expected 1 .ttape archive written");
+
+        let (rep, entries) = read_and_verify_tape_archive(&tape_files[0]).unwrap();
+        assert!(rep.healthy);
+        assert_eq!(entries.len(), 1);
+        let tmp_tape_seg = base.join("verify_tape.tseg");
+        fs::write(&tmp_tape_seg, &entries[0].1).unwrap();
+        let opened = ColumnarSegment::open(&tmp_tape_seg).unwrap();
+        let tape_spans = opened.read_all_spans().unwrap();
+        assert_eq!(tape_spans.len(), 40, "ArchiveTape .tseg must contain exact 40 live spans");
+        assert!(
+            !tape_spans.iter().any(|s| s.user_id == "gdpr_victim"),
+            "Audit #8b: deleted GDPR rows MUST NEVER resurrect in .ttape archive!"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&base);
+}

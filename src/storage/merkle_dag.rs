@@ -1,0 +1,8053 @@
+//! Content-Addressed Merkle-DAG Prefix-Deduplicated Chunk Store.
+//!
+//! Solves the O(N^2) context prefix blowup of multi-turn AI agents:
+//! - Every unique message or payload blob is BLAKE3-hashed and stored once (LZ4-compressed in packfiles).
+//! - Each conversation turn stores a single 32-byte `dag_node` hash chained to its parent prefix node:
+//!   `chunk_hash(m_i) = BLAKE3(0x00 || canonical_json(m_i))`
+//!   `dag_node(i)     = BLAKE3(0x01 || parent_dag_node || chunk_hash(m_i))`
+//! - Reconstructs full conversation histories in microseconds and provides native Prompt-Cache Hit
+//!   & Invalidation Diagnostics (pinpointing exact cache-bust steps and invalidated token counts).
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, RwLock, Weak};
+
+use crate::codec::compress::{
+    compress_with_codec, detect_media_format, frame_codec, CompressionCodec, CompressionProfile,
+    MediaFormat, FRAME_HEADER_LEN, FRAME_MAGIC,
+};
+use crate::codec::json;
+use crate::codec::lz4;
+use crate::codec::media::{
+    decode_blob_lossless, decode_frame_delta_lossless, decode_raw_image_lossless,
+    encode_blob_lossless, encode_frame_delta_lossless, encode_raw_image_lossless, fastcdc_split,
+    DecodedRawImage, PixelFormat, DELTA_HEADER_LEN, IMAGE_HEADER_LEN, IMAGE_MAGIC,
+    MAX_IMAGE_PIXELS,
+};
+use crate::crypto::aead::KeyRing;
+use crate::crypto::blake3::Blake3Hasher;
+use crate::crypto::crc32c::{crc32c, crc32c_append};
+use crate::error::{DbError, Result};
+use crate::model::ids::{Hash256, SpanId, TraceId};
+use crate::model::pricing::approx_tokens;
+use crate::model::span::ChatMessage;
+use crate::storage::disk_index::DiskHashIndex;
+use crate::storage::object_store::{
+    ByteRange, ObjectStore, DEFAULT_COALESCE_MAX_GAP_BYTES, DEFAULT_COALESCE_MAX_MERGED_BYTES,
+};
+
+pub const DEFAULT_MAX_RAM_INDEX_ENTRIES: usize = 262_144;
+const DEFAULT_DISK_INDEX_CACHE_BYTES: usize = 8 * 1024 * 1024;
+const CHUNK_LOC_VSIZE: usize = 20;
+const DAG_NODE_VSIZE: usize = 77;
+
+/// Maximum target size for one batched remote `.tpak` Merkle packfile (`64 MiB`).
+pub const MAX_REMOTE_TPAK_BYTES: usize = 64 * 1024 * 1024;
+const REMOTE_TPAK_MAGIC: &[u8; 4] = b"TPAK";
+const REMOTE_TPAK_VERSION: u32 = 1;
+const REMOTE_TIDX_MAGIC: &[u8; 4] = b"MTIX";
+const REMOTE_TIDX_VERSION: u32 = 1;
+const REMOTE_TIDX_VERSION_V2: u32 = 2;
+/// Maximum number of local `.pak` files loaded into RAM per streaming `publish_remote_packs` wave
+/// (~512 MiB ceiling even when publishing multi-terabyte shards!).
+const REMOTE_PUBLISH_PACK_WINDOW: usize = 8;
+const CHECKPOINT_META_MAGIC: &[u8; 4] = b"MCKP";
+const CHECKPOINT_META_VERSION: u32 = 1;
+const CHECKPOINT_META_LEN: usize = 48;
+
+pub(crate) const FASTCDC_MANIFEST_MAGIC: &[u8; 4] = b"FM01";
+pub(crate) const IMAGE_DELTA_ENVELOPE_MAGIC: &[u8; 4] = b"FD01";
+const IMAGE_DELTA_ENVELOPE_HEADER_LEN: usize = 46;
+const MAX_IMAGE_DELTA_DEPTH: usize = 32;
+const FASTCDC_MIN_CHUNK: usize = 4096;
+const FASTCDC_AVG_CHUNK: usize = 16384;
+const FASTCDC_MAX_CHUNK: usize = 65536;
+const FASTCDC_LARGE_MIN_CHUNK: usize = 16384;
+const FASTCDC_LARGE_AVG_CHUNK: usize = 65536;
+const FASTCDC_LARGE_MAX_CHUNK: usize = 262144;
+
+/// Sentinel 32-byte header marker identifying a solid-block Zstd pack entry inside `pack_*.pak`.
+/// Combines global content-addressed BLAKE3 deduplication with multi-megabyte cross-chunk Zstd
+/// compression (25×–35× compression on real LLM JSON telemetry while preserving O(1) dedup!).
+pub(crate) const SOLID_BLOCK_SENTINEL: [u8; 32] = *b"TDB_SOLID_BLOCK_V1\0\0\0\0\0\0\0\0\0\0\0\0\0\0";
+/// Sentinel 32-byte header marker identifying a **Trained Zstd-Dictionary Seekable-Frame** solid
+/// block (`v1.2.0` `ZDF2`): trains a shared `64–112 KiB` Zstd dictionary across the prefix-sorted
+/// `8–16 MiB` batch while packing chunks into independently seekable `64 KiB` frames so random
+/// point-reads and Cold S3/GCS Range GETs decompress ONLY `~64 KiB` instead of `16 MiB` (~250× less)!
+pub(crate) const SOLID_DICT_BLOCK_SENTINEL: [u8; 32] =
+    *b"TDB_SOLID_DICT_V2\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0";
+/// Sub-header magic inside `SOLID_DICT_BLOCK_SENTINEL` payloads.
+const ZDF2_MAGIC: &[u8; 4] = b"ZDF2";
+/// Fixed byte size of the `ZDF2` payload header (`magic..meta_crc32c`).
+const ZDF2_HEADER_LEN: usize = 60;
+/// Fixed byte size of one `ZDF2` frame-table entry (`raw_start`, `raw_len`, `comp_off`, `comp_len`, `crc`).
+const ZDF2_FRAME_ENTRY_LEN: usize = 20;
+/// Target uncompressed bytes per independently seekable dictionary-compressed frame (`64 KiB`).
+pub const SEEKABLE_FRAME_TARGET_BYTES: usize = 64 * 1024;
+/// Minimum uncompressed batch bytes before emitting a seekable `ZDF2` trained-dict block (`128 KiB`).
+const SEEKABLE_DICT_MIN_RAW_BYTES: usize = 128 * 1024;
+/// Safety ceiling on frame count inside a single `ZDF2` block.
+const MAX_SEEKABLE_FRAMES: usize = 65_536;
+/// Safety ceiling on uncompressed Zstd dictionary size (`2 MiB`, supporting `<= 1 MiB` raw-content prefix dicts).
+const MAX_DICT_RAW_BYTES: usize = 2 * 1024 * 1024;
+/// Max cached `SeekableDictBlockMeta` entries (`frame_table + digested DecoderDictionary`).
+const DICT_META_CACHE_MAX_ENTRIES: usize = 256;
+/// Remote Cold-S3 prefetch window (`160 KiB`) when probing huge (`> 1 MiB` compressed) blocks.
+const REMOTE_DICT_PREFETCH_BYTES: u64 = 160 * 1024;
+/// Remote Cold-S3 threshold (`1 MiB` compressed): for `ZDF2` blocks whose entire compressed size
+/// fits inside `<= 1 MiB` (e.g., `8 MiB` LLM blocks compressed `15×–30×` to `~300–600 KiB`), fetch
+/// the compressed block in ONE single Range GET, cache it **compressed** inside `dict_meta_cache`
+/// (`~18×` smaller RAM than caching decompressed `8 MiB` blocks!), and decode ONLY the needed
+/// `64–512 KiB` frame in `~0.10 ms` — eliminating multi-RTT Cold S3/GCS latency!
+const REMOTE_COMPRESSED_CACHE_MAX_BYTES: u64 = 1024 * 1024;
+/// High bit on `ChunkLocation::pack_id` indicating a chunk stored inside a solid Zstd block.
+const SOLID_PACK_BIT: u32 = 0x8000_0000;
+/// High bit on `TID2` `.idx` 64-bit offset indicating a solid-block chunk entry.
+const IDX_SOLID_OFFSET_BIT: u64 = 1u64 << 63;
+/// Target uncompressed bytes per solid Zstd-LDM block (`8 MiB` in `Balanced` mode).
+pub const SOLID_BLOCK_TARGET_BYTES: usize = 8 * 1024 * 1024;
+/// Target uncompressed bytes per solid Zstd-LDM block in `MaxRatio` archival mode (`16 MiB`).
+pub const SOLID_BLOCK_MAX_RATIO_TARGET_BYTES: usize = 16 * 1024 * 1024;
+/// Safety ceiling on a single solid Zstd block's uncompressed size (`64 MiB`).
+pub(crate) const MAX_SOLID_BLOCK_RAW_BYTES: usize = 64 * 1024 * 1024;
+/// Byte-bounded LRU cache for recently decompressed solid Zstd blocks (`512 MiB` = 32 × `16 MiB`
+/// solid blocks so parallel `.tidx`/query workers NEVER thrash the solid block cache!).
+const SOLID_BLOCK_CACHE_MAX_BYTES: usize = 512 * 1024 * 1024;
+
+/// Pre-compressed solid Zstd-LDM block built 100% lock-free in parallel Phase 1 before acquiring
+/// `DbInner::write()`, then committed sequentially in O(1) syscall time.
+pub struct PrecompressedSolidBlock {
+    pub toc_entries: Vec<(Hash256, u32, u32)>,
+    pub raw_len: u32,
+    pub record_bytes: Vec<u8>,
+}
+
+/// Compress a solid Merkle block with Zstd Long-Distance Matching (`windowLog = 26` -> `64 MiB`),
+/// emitting standard Zstd frames transparently decoded by every existing `zstd::bulk::decompress`
+/// reader (`windowLogMax = 27` = `128 MiB`).
+fn compress_solid_zstd_ldm(raw_concat: &[u8], zstd_level: i32) -> Result<Vec<u8>> {
+    if raw_concat.is_empty() {
+        return Ok(Vec::new());
+    }
+    if raw_concat.len() >= 128 * 1024
+        && let Ok(mut comp) = zstd::bulk::Compressor::new(zstd_level)
+    {
+        let wlog = if raw_concat.len() > 16 * 1024 * 1024 { 26 } else { 25 };
+        comp.set_parameter(zstd::zstd_safe::CParameter::EnableLongDistanceMatching(true))
+            .map_err(|e| DbError::Codec(format!("solid Merkle Zstd LDM enable error: {e}")))?;
+        comp.set_parameter(zstd::zstd_safe::CParameter::WindowLog(wlog))
+            .map_err(|e| DbError::Codec(format!("solid Merkle Zstd windowLog({wlog}) error: {e}")))?;
+        return comp
+            .compress(raw_concat)
+            .map_err(|e| DbError::Codec(format!("solid Merkle Zstd-LDM encode error: {e}")));
+    }
+    zstd::bulk::compress(raw_concat, zstd_level)
+        .map_err(|e| DbError::Codec(format!("solid Merkle Zstd encode error: {e}")))
+}
+
+/// Encode and prefix-sorted Zstd-LDM-compress (and optionally AEAD-encrypt) a batch of unique
+/// `(Hash256, raw_bytes)` chunks into a self-contained solid-block `.pak` record completely off-lock.
+pub fn build_precompressed_solid_block(
+    chunks: &[(Hash256, Vec<u8>)],
+    zstd_level: i32,
+    key_ring: Option<&KeyRing>,
+) -> Result<PrecompressedSolidBlock> {
+    if chunks.is_empty() {
+        return Err(DbError::InvalidArgument(
+            "cannot build empty solid Merkle block".into(),
+        ));
+    }
+    let total_raw: usize = chunks.iter().map(|(_, b)| b.len()).sum();
+    if total_raw > MAX_SOLID_BLOCK_RAW_BYTES {
+        return Err(DbError::PayloadTooLarge(format!(
+            "solid Merkle block raw size {total_raw} exceeds safety cap {MAX_SOLID_BLOCK_RAW_BYTES}"
+        )));
+    }
+    // Losslessly cluster chunks by their first 64 bytes + length so structurally similar JSON
+    // messages, system prompts, and tool schemas sit immediately adjacent inside the Zstd-LDM window!
+    let mut order: Vec<usize> = (0..chunks.len()).collect();
+    if order.len() > 1 {
+        order.sort_unstable_by(|&a, &b| {
+            let ba = chunks[a].1.as_slice();
+            let bb = chunks[b].1.as_slice();
+            let pa = &ba[..ba.len().min(64)];
+            let pb = &bb[..bb.len().min(64)];
+            pa.cmp(pb).then_with(|| ba.len().cmp(&bb.len()))
+        });
+    }
+    let mut raw_concat = Vec::with_capacity(total_raw);
+    let mut toc_entries = Vec::with_capacity(chunks.len());
+    for idx in order {
+        let (h, bytes) = &chunks[idx];
+        let off = raw_concat.len() as u32;
+        raw_concat.extend_from_slice(bytes);
+        toc_entries.push((*h, off, bytes.len() as u32));
+    }
+    encode_solid_block_record(&raw_concat, toc_entries, zstd_level, key_ring)
+}
+
+/// Legacy v1 monolithic solid-block builder (`TDB_SOLID_BLOCK_V1`) retained for backward-compat
+/// verification and A/B point-read benchmarking against `v1.2.0` `ZDF2` seekable dict blocks.
+pub fn build_precompressed_solid_block_v1(
+    chunks: &[(Hash256, Vec<u8>)],
+    zstd_level: i32,
+    key_ring: Option<&KeyRing>,
+) -> Result<PrecompressedSolidBlock> {
+    if chunks.is_empty() {
+        return Err(DbError::InvalidArgument(
+            "cannot build empty solid Merkle block".into(),
+        ));
+    }
+    let total_raw: usize = chunks.iter().map(|(_, b)| b.len()).sum();
+    if total_raw > MAX_SOLID_BLOCK_RAW_BYTES {
+        return Err(DbError::PayloadTooLarge(format!(
+            "solid Merkle block raw size {total_raw} exceeds safety cap {MAX_SOLID_BLOCK_RAW_BYTES}"
+        )));
+    }
+    let mut order: Vec<usize> = (0..chunks.len()).collect();
+    if order.len() > 1 {
+        order.sort_unstable_by(|&a, &b| {
+            let ba = chunks[a].1.as_slice();
+            let bb = chunks[b].1.as_slice();
+            let pa = &ba[..ba.len().min(64)];
+            let pb = &bb[..bb.len().min(64)];
+            pa.cmp(pb).then_with(|| ba.len().cmp(&bb.len()))
+        });
+    }
+    let mut raw_concat = Vec::with_capacity(total_raw);
+    let mut toc_entries = Vec::with_capacity(chunks.len());
+    for idx in order {
+        let (h, bytes) = &chunks[idx];
+        let off = raw_concat.len() as u32;
+        raw_concat.extend_from_slice(bytes);
+        toc_entries.push((*h, off, bytes.len() as u32));
+    }
+    encode_solid_block_record_v1(&raw_concat, toc_entries, zstd_level, key_ring)
+}
+
+/// Metadata entry for one independently seekable `64 KiB` Zstd-dict frame inside a `ZDF2` block.
+#[derive(Debug, Clone, Copy)]
+struct SeekableFrameEntry {
+    raw_start: u32,
+    raw_len: u32,
+    comp_off: u32,
+    comp_len: u32,
+    frame_crc32c: u32,
+}
+
+/// Cached per-block metadata (`frame_table` + digested `DecoderDictionary`) for a `ZDF2` seekable
+/// trained-dictionary solid Merkle block.
+struct SeekableDictBlockMeta {
+    block_raw_len: u32,
+    frames_rel_off: u32,
+    aad_hash: [u8; 32],
+    frames: Vec<SeekableFrameEntry>,
+    ddict: Option<zstd::dict::DecoderDictionary<'static>>,
+    /// Optional compressed frames slice (`<= 1 MiB`) retained on Cold S3/GCS reads so sibling
+    /// frames in the same solid block decode on demand in `~0.10 ms` with ZERO extra HTTP RTTs
+    /// while using `~18×` less RAM than caching uncompressed `8 MiB` solid blocks!
+    compressed_frames: Option<Arc<Vec<u8>>>,
+}
+
+impl SeekableDictBlockMeta {
+    #[inline]
+    fn find_frame(&self, inner_off: u32) -> Option<usize> {
+        let idx = self
+            .frames
+            .partition_point(|f| f.raw_start.saturating_add(f.raw_len) <= inner_off);
+        if idx < self.frames.len() {
+            let f = &self.frames[idx];
+            if inner_off >= f.raw_start && inner_off < f.raw_start.saturating_add(f.raw_len) {
+                return Some(idx);
+            }
+        }
+        None
+    }
+}
+
+#[inline]
+fn zdf2_frame_aad(aad_hash: &[u8; 32], frame_idx: usize) -> [u8; 36] {
+    let mut aad = [0u8; 36];
+    aad[0..32].copy_from_slice(aad_hash);
+    aad[32..36].copy_from_slice(&(frame_idx as u32).to_le_bytes());
+    aad
+}
+
+/// Parse ONLY the TOC entries at the tail of a `SOLID_DICT_BLOCK_SENTINEL` (`ZDF2`) payload
+/// without decompressing any frames or dictionaries.
+pub(crate) fn parse_seekable_dict_block_toc(payload: &[u8]) -> Result<Vec<(Hash256, u32, u32)>> {
+    if payload.len() < ZDF2_HEADER_LEN || &payload[0..4] != ZDF2_MAGIC {
+        return Err(DbError::Corruption("truncated or invalid ZDF2 header".into()));
+    }
+    let toc_rel_off = u32::from_le_bytes(payload[4..8].try_into().unwrap()) as usize;
+    if toc_rel_off < ZDF2_HEADER_LEN || toc_rel_off + 4 > payload.len() {
+        return Err(DbError::Corruption("invalid ZDF2 toc_rel_off".into()));
+    }
+    let toc_slice = &payload[toc_rel_off..];
+    let toc_count = u32::from_le_bytes(toc_slice[0..4].try_into().unwrap()) as usize;
+    let toc_bytes = toc_count
+        .checked_mul(40)
+        .and_then(|v| v.checked_add(4))
+        .ok_or_else(|| DbError::Corruption("ZDF2 TOC length overflow".into()))?;
+    if toc_bytes > toc_slice.len() {
+        return Err(DbError::Corruption("truncated ZDF2 TOC".into()));
+    }
+    let mut entries = Vec::with_capacity(toc_count);
+    for i in 0..toc_count {
+        let base = 4 + i * 40;
+        let mut ch = [0u8; 32];
+        ch.copy_from_slice(&toc_slice[base..base + 32]);
+        let inner_off = u32::from_le_bytes(toc_slice[base + 32..base + 36].try_into().unwrap());
+        let clen = u32::from_le_bytes(toc_slice[base + 36..base + 40].try_into().unwrap());
+        entries.push((Hash256(ch), inner_off, clen));
+    }
+    Ok(entries)
+}
+
+/// Parse & CRC32C/AEAD-verify the `ZDF2` metadata header (`frame_table` + trained Zstd dictionary)
+/// from a payload prefix buffer containing at least `frames_rel_off` bytes.
+fn parse_seekable_dict_meta(
+    label: &str,
+    block_raw_len: u32,
+    payload_prefix: &[u8],
+    key_ring: Option<&KeyRing>,
+) -> Result<SeekableDictBlockMeta> {
+    if block_raw_len as usize > MAX_SOLID_BLOCK_RAW_BYTES {
+        return Err(DbError::Corruption(format!(
+            "{label}: ZDF2 block_raw_len {block_raw_len} exceeds safety cap"
+        )));
+    }
+    if payload_prefix.len() < ZDF2_HEADER_LEN || &payload_prefix[0..4] != ZDF2_MAGIC {
+        return Err(DbError::Corruption(format!(
+            "{label}: invalid or truncated ZDF2 header"
+        )));
+    }
+    let toc_rel_off = u32::from_le_bytes(payload_prefix[4..8].try_into().unwrap()) as usize;
+    let frames_rel_off = u32::from_le_bytes(payload_prefix[8..12].try_into().unwrap()) as usize;
+    let dict_raw_len = u32::from_le_bytes(payload_prefix[12..16].try_into().unwrap()) as usize;
+    let dict_comp_len = u32::from_le_bytes(payload_prefix[16..20].try_into().unwrap()) as usize;
+    let frame_count = u32::from_le_bytes(payload_prefix[20..24].try_into().unwrap()) as usize;
+    let mut aad_hash = [0u8; 32];
+    aad_hash.copy_from_slice(&payload_prefix[24..56]);
+    let stored_meta_crc = u32::from_le_bytes(payload_prefix[56..60].try_into().unwrap());
+
+    if frame_count == 0 || frame_count > MAX_SEEKABLE_FRAMES {
+        return Err(DbError::Corruption(format!(
+            "{label}: ZDF2 frame_count {frame_count} out of safe bounds"
+        )));
+    }
+    if dict_raw_len > MAX_DICT_RAW_BYTES {
+        return Err(DbError::Corruption(format!(
+            "{label}: ZDF2 dict_raw_len {dict_raw_len} exceeds cap {MAX_DICT_RAW_BYTES}"
+        )));
+    }
+    let table_bytes = frame_count
+        .checked_mul(ZDF2_FRAME_ENTRY_LEN)
+        .ok_or_else(|| DbError::Corruption(format!("{label}: ZDF2 frame table overflow")))?;
+    let expected_frames_off = ZDF2_HEADER_LEN
+        .checked_add(table_bytes)
+        .and_then(|v| v.checked_add(dict_comp_len))
+        .ok_or_else(|| DbError::Corruption(format!("{label}: ZDF2 frames_rel_off overflow")))?;
+    if frames_rel_off != expected_frames_off || toc_rel_off < frames_rel_off {
+        return Err(DbError::Corruption(format!(
+            "{label}: ZDF2 header offsets inconsistent (frames_rel_off={frames_rel_off}, expected={expected_frames_off}, toc_rel_off={toc_rel_off})"
+        )));
+    }
+    if payload_prefix.len() < frames_rel_off {
+        return Err(DbError::Corruption(format!(
+            "{label}: ZDF2 metadata prefix truncated ({} < {frames_rel_off})",
+            payload_prefix.len()
+        )));
+    }
+
+    let calc_meta_crc = crc32c_append(
+        crc32c(&payload_prefix[0..56]),
+        &payload_prefix[ZDF2_HEADER_LEN..frames_rel_off],
+    );
+    if calc_meta_crc != stored_meta_crc {
+        return Err(DbError::Corruption(format!(
+            "{label}: ZDF2 metadata CRC32C mismatch"
+        )));
+    }
+
+    let mut frames = Vec::with_capacity(frame_count);
+    let mut expected_raw_start = 0u32;
+    let frames_body_len = toc_rel_off - frames_rel_off;
+    for fi in 0..frame_count {
+        let base = ZDF2_HEADER_LEN + fi * ZDF2_FRAME_ENTRY_LEN;
+        let raw_start =
+            u32::from_le_bytes(payload_prefix[base..base + 4].try_into().unwrap());
+        let raw_len =
+            u32::from_le_bytes(payload_prefix[base + 4..base + 8].try_into().unwrap());
+        let comp_off =
+            u32::from_le_bytes(payload_prefix[base + 8..base + 12].try_into().unwrap());
+        let comp_len =
+            u32::from_le_bytes(payload_prefix[base + 12..base + 16].try_into().unwrap());
+        let frame_crc32c =
+            u32::from_le_bytes(payload_prefix[base + 16..base + 20].try_into().unwrap());
+        if raw_start != expected_raw_start {
+            return Err(DbError::Corruption(format!(
+                "{label}: ZDF2 frame {fi} non-contiguous raw_start {raw_start} != {expected_raw_start}"
+            )));
+        }
+        expected_raw_start = expected_raw_start
+            .checked_add(raw_len)
+            .ok_or_else(|| DbError::Corruption(format!("{label}: ZDF2 raw_len overflow")))?;
+        let comp_end = (comp_off as usize)
+            .checked_add(comp_len as usize)
+            .ok_or_else(|| DbError::Corruption(format!("{label}: ZDF2 comp range overflow")))?;
+        if comp_end > frames_body_len {
+            return Err(DbError::Corruption(format!(
+                "{label}: ZDF2 frame {fi} comp range {comp_end} exceeds frames_body_len {frames_body_len}"
+            )));
+        }
+        frames.push(SeekableFrameEntry {
+            raw_start,
+            raw_len,
+            comp_off,
+            comp_len,
+            frame_crc32c,
+        });
+    }
+    if expected_raw_start != block_raw_len {
+        return Err(DbError::Corruption(format!(
+            "{label}: ZDF2 frame raw total {expected_raw_start} != block_raw_len {block_raw_len}"
+        )));
+    }
+
+    let dict_start = ZDF2_HEADER_LEN + table_bytes;
+    let dict_stored = &payload_prefix[dict_start..frames_rel_off];
+    let ddict = if dict_raw_len > 0 {
+        if dict_stored.is_empty() {
+            return Err(DbError::Corruption(format!(
+                "{label}: ZDF2 dict_raw_len={dict_raw_len} but dict_comp_len=0"
+            )));
+        }
+        let dict_dec: Vec<u8>;
+        let dict_zstd: &[u8] = if let Some(kr) = key_ring {
+            if !crate::crypto::aead::is_aead_envelope(dict_stored) {
+                return Err(DbError::Corruption(
+                    "plaintext ZDF2 dictionary rejected while KMS KeyRing is configured (downgrade protection)".into(),
+                ));
+            }
+            dict_dec = kr.decrypt(&aad_hash, dict_stored)?;
+            &dict_dec
+        } else if crate::crypto::aead::is_aead_envelope(dict_stored) {
+            return Err(DbError::Corruption(
+                "ZDF2 dictionary is AEAD-encrypted but no KMS KeyRing was configured".into(),
+            ));
+        } else {
+            dict_stored
+        };
+        let dict_raw = zstd::bulk::decompress(dict_zstd, dict_raw_len).map_err(|e| {
+            DbError::Corruption(format!("{label}: ZDF2 dictionary Zstd decode error: {e}"))
+        })?;
+        if dict_raw.len() != dict_raw_len {
+            return Err(DbError::Corruption(format!(
+                "{label}: ZDF2 dictionary decoded len {} != {dict_raw_len}",
+                dict_raw.len()
+            )));
+        }
+        let prepared = zstd::dict::DecoderDictionary::try_copy(&dict_raw).map_err(|e| {
+            DbError::Corruption(format!("{label}: ZDF2 invalid Zstd dictionary: {e}"))
+        })?;
+        Some(prepared)
+    } else {
+        if !dict_stored.is_empty() {
+            return Err(DbError::Corruption(format!(
+                "{label}: ZDF2 dict_raw_len=0 but dict_comp_len={}",
+                dict_stored.len()
+            )));
+        }
+        None
+    };
+
+    Ok(SeekableDictBlockMeta {
+        block_raw_len,
+        frames_rel_off: frames_rel_off as u32,
+        aad_hash,
+        frames,
+        ddict,
+        compressed_frames: None,
+    })
+}
+
+/// Verify per-frame CRC32C, KMS AEAD downgrade protection, and Zstd-dict decompress ONE
+/// `64 KiB` seekable frame from a `ZDF2` block.
+fn decode_seekable_dict_frame(
+    label: &str,
+    meta: &SeekableDictBlockMeta,
+    frame_idx: usize,
+    stored_frame: &[u8],
+    key_ring: Option<&KeyRing>,
+) -> Result<Vec<u8>> {
+    let f = meta.frames.get(frame_idx).ok_or_else(|| {
+        DbError::Corruption(format!("{label}: ZDF2 frame_idx {frame_idx} out of bounds"))
+    })?;
+    if stored_frame.len() != f.comp_len as usize {
+        return Err(DbError::Corruption(format!(
+            "{label}: ZDF2 frame {frame_idx} len {} != expected {}",
+            stored_frame.len(),
+            f.comp_len
+        )));
+    }
+    if crc32c(stored_frame) != f.frame_crc32c {
+        return Err(DbError::Corruption(format!(
+            "{label}: ZDF2 frame {frame_idx} CRC32C mismatch"
+        )));
+    }
+    let decrypted: Vec<u8>;
+    let zstd_slice: &[u8] = if let Some(kr) = key_ring {
+        if !crate::crypto::aead::is_aead_envelope(stored_frame) {
+            return Err(DbError::Corruption(
+                "plaintext ZDF2 frame rejected while KMS KeyRing is configured (downgrade protection)".into(),
+            ));
+        }
+        let aad = zdf2_frame_aad(&meta.aad_hash, frame_idx);
+        decrypted = kr.decrypt(&aad, stored_frame)?;
+        &decrypted
+    } else if crate::crypto::aead::is_aead_envelope(stored_frame) {
+        return Err(DbError::Corruption(
+            "ZDF2 frame is AEAD-encrypted but no KMS KeyRing was configured".into(),
+        ));
+    } else {
+        stored_frame
+    };
+    let raw_len = f.raw_len as usize;
+    if raw_len == 0 {
+        return Ok(Vec::new());
+    }
+    let mut decomp = match &meta.ddict {
+        Some(dd) => zstd::bulk::Decompressor::with_prepared_dictionary(dd).map_err(|e| {
+            DbError::Corruption(format!("{label}: ZDF2 decompressor init error: {e}"))
+        })?,
+        None => zstd::bulk::Decompressor::new().map_err(|e| {
+            DbError::Corruption(format!("{label}: ZDF2 decompressor init error: {e}"))
+        })?,
+    };
+    let decoded = decomp.decompress(zstd_slice, raw_len).map_err(|e| {
+        DbError::Corruption(format!(
+            "{label}: ZDF2 frame {frame_idx} Zstd decode error: {e}"
+        ))
+    })?;
+    if decoded.len() != raw_len {
+        return Err(DbError::Corruption(format!(
+            "{label}: ZDF2 frame {frame_idx} decoded len {} != expected {raw_len}",
+            decoded.len()
+        )));
+    }
+    Ok(decoded)
+}
+
+/// Full verification & reconstruction of a `SOLID_DICT_BLOCK_SENTINEL` (`ZDF2`) payload
+/// (used by offline integrity scrubber & full-block decode paths).
+#[allow(clippy::type_complexity)]
+pub(crate) fn decode_seekable_dict_block_full(
+    label: &str,
+    payload: &[u8],
+    expected_raw_len: usize,
+    key_ring: Option<&KeyRing>,
+) -> Result<(Vec<(Hash256, u32, u32)>, Vec<u8>)> {
+    let block_raw_len = u32::try_from(expected_raw_len)
+        .map_err(|_| DbError::Corruption(format!("{label}: ZDF2 raw_len exceeds u32::MAX")))?;
+    let meta = parse_seekable_dict_meta(label, block_raw_len, payload, key_ring)?;
+    let toc = parse_seekable_dict_block_toc(payload)?;
+    let frames_base = meta.frames_rel_off as usize;
+    let mut full_raw = Vec::with_capacity(expected_raw_len);
+    for (fi, f) in meta.frames.iter().enumerate() {
+        let start = frames_base + (f.comp_off as usize);
+        let end = start + (f.comp_len as usize);
+        if end > payload.len() {
+            return Err(DbError::Corruption(format!(
+                "{label}: ZDF2 frame {fi} out of payload bounds"
+            )));
+        }
+        let decoded = decode_seekable_dict_frame(label, &meta, fi, &payload[start..end], key_ring)?;
+        full_raw.extend_from_slice(&decoded);
+    }
+    if full_raw.len() != expected_raw_len {
+        return Err(DbError::Corruption(format!(
+            "{label}: ZDF2 full decoded len {} != expected {expected_raw_len}",
+            full_raw.len()
+        )));
+    }
+    Ok((toc, full_raw))
+}
+
+/// Legacy v1 monolithic solid-block encoder (`SOLID_BLOCK_SENTINEL`), kept for small blocks
+/// (`< 128 KiB`) and explicit v1 backward-compatibility verification.
+pub(crate) fn encode_solid_block_record_v1(
+    raw_concat: &[u8],
+    toc_entries: Vec<(Hash256, u32, u32)>,
+    zstd_level: i32,
+    key_ring: Option<&KeyRing>,
+) -> Result<PrecompressedSolidBlock> {
+    let raw_len = u32::try_from(raw_concat.len())
+        .map_err(|_| DbError::PayloadTooLarge("solid Merkle block exceeds u32::MAX".into()))?;
+    let zstd_bytes = compress_solid_zstd_ldm(raw_concat, zstd_level)?;
+    let comp_payload = if let Some(kr) = key_ring {
+        // Bind AEAD AAD to the first chunk's BLAKE3 hash so blocks can never be swapped.
+        let aad = toc_entries
+            .first()
+            .map(|(h, _, _)| h.0)
+            .unwrap_or(SOLID_BLOCK_SENTINEL);
+        kr.encrypt(&aad, &zstd_bytes)?
+    } else {
+        zstd_bytes
+    };
+    let toc_count = u32::try_from(toc_entries.len())
+        .map_err(|_| DbError::PayloadTooLarge("solid Merkle TOC count exceeds u32::MAX".into()))?;
+    let payload_len = 4usize
+        .checked_add(toc_entries.len().saturating_mul(40))
+        .and_then(|v| v.checked_add(comp_payload.len()))
+        .ok_or_else(|| DbError::PayloadTooLarge("solid Merkle record length overflow".into()))?;
+    let payload_len_u32 = u32::try_from(payload_len)
+        .map_err(|_| DbError::PayloadTooLarge("solid Merkle record exceeds u32::MAX".into()))?;
+
+    let mut payload = Vec::with_capacity(payload_len);
+    payload.extend_from_slice(&toc_count.to_le_bytes());
+    for &(h, inner_off, clen) in &toc_entries {
+        payload.extend_from_slice(&h.0);
+        payload.extend_from_slice(&inner_off.to_le_bytes());
+        payload.extend_from_slice(&clen.to_le_bytes());
+    }
+    payload.extend_from_slice(&comp_payload);
+    let checksum = crc32c(&payload);
+
+    let mut record_bytes = Vec::with_capacity(44 + payload.len());
+    record_bytes.extend_from_slice(&SOLID_BLOCK_SENTINEL);
+    record_bytes.extend_from_slice(&raw_len.to_le_bytes());
+    record_bytes.extend_from_slice(&payload_len_u32.to_le_bytes());
+    record_bytes.extend_from_slice(&checksum.to_le_bytes());
+    record_bytes.extend_from_slice(&payload);
+
+    Ok(PrecompressedSolidBlock {
+        toc_entries,
+        raw_len,
+        record_bytes,
+    })
+}
+
+/// Encode a prefix-sorted chunk batch as a **Trained Zstd-Dictionary `64 KiB` Seekable-Frame**
+/// (`SOLID_DICT_BLOCK_SENTINEL` / `ZDF2`) record when `raw_concat >= 128 KiB` and `>= 4` chunks
+/// span `>= 2` frames; otherwise falls back seamlessly to `encode_solid_block_record_v1`.
+fn encode_solid_block_record(
+    raw_concat: &[u8],
+    toc_entries: Vec<(Hash256, u32, u32)>,
+    zstd_level: i32,
+    key_ring: Option<&KeyRing>,
+) -> Result<PrecompressedSolidBlock> {
+    if raw_concat.len() < SEEKABLE_DICT_MIN_RAW_BYTES || toc_entries.len() < 4 {
+        return encode_solid_block_record_v1(raw_concat, toc_entries, zstd_level, key_ring);
+    }
+
+    // Adaptive seekable frame sizing:
+    // - Small chunks (`<= 4 KiB` avg): `64 KiB` frames (`~16–64` chunks/frame, minimal read amp)
+    // - Large multi-turn LLM payloads (`> 4 KiB` avg): scale up to `512 KiB` frames (`~16–32`
+    //   prefix-sorted adjacent turns per frame) so cross-turn prefix dedup achieves `~27×`
+    //   compression while point reads still decompress `~16×` less data in `~0.10 ms`!
+    let avg_chunk_len = raw_concat.len() / toc_entries.len().max(1);
+    let frame_target = if avg_chunk_len <= 4 * 1024 {
+        SEEKABLE_FRAME_TARGET_BYTES
+    } else {
+        avg_chunk_len
+            .saturating_mul(24)
+            .clamp(SEEKABLE_FRAME_TARGET_BYTES, 512 * 1024)
+    };
+
+    // Verify contiguous ascending layout so every chunk fits whole inside a single seekable frame.
+    let mut cursor = 0usize;
+    let mut frame_ranges: Vec<(usize, usize)> = Vec::new();
+    let mut frame_start = 0usize;
+    for &(_, inner_off, clen) in &toc_entries {
+        let off = inner_off as usize;
+        let len = clen as usize;
+        if off != cursor || off.saturating_add(len) > raw_concat.len() {
+            return encode_solid_block_record_v1(raw_concat, toc_entries, zstd_level, key_ring);
+        }
+        let cur_frame_len = cursor - frame_start;
+        if cur_frame_len > 0 && cur_frame_len.saturating_add(len) > frame_target {
+            frame_ranges.push((frame_start, cursor));
+            frame_start = cursor;
+        }
+        cursor += len;
+    }
+    if cursor != raw_concat.len() {
+        return encode_solid_block_record_v1(raw_concat, toc_entries, zstd_level, key_ring);
+    }
+    if cursor > frame_start {
+        frame_ranges.push((frame_start, cursor));
+    }
+    if frame_ranges.len() < 2 || frame_ranges.len() > MAX_SEEKABLE_FRAMES {
+        return encode_solid_block_record_v1(raw_concat, toc_entries, zstd_level, key_ring);
+    }
+
+    // Build per-block shared Zstd dictionary:
+    // - Large multi-MB blocks (`>= 1 MiB`, `>= 4` frames): zero-training raw-content prefix
+    //   dictionary (`<= 1 MiB`, sampled across prefix-sorted frames). `6×` faster to build than
+    //   `ZDICT_trainFromBuffer` AND preserves full multi-KB system prompts / JSON schemas across
+    //   all frames (`27×+` compression on real multi-turn LLM payloads)!
+    // - Smaller blocks (`< 1 MiB`): fast `zstd::dict::from_samples` (`8–112 KiB`).
+    let dict_raw: Vec<u8> = if raw_concat.len() >= 1024 * 1024 && frame_ranges.len() >= 4 {
+        let dict_cap = (raw_concat.len() / 8).clamp(64 * 1024, 1024 * 1024);
+        let target_slices = (dict_cap / (64 * 1024)).max(4);
+        let stride = (frame_ranges.len() / target_slices).max(1);
+        let mut buf = Vec::with_capacity(dict_cap);
+        for &(f0, f1) in frame_ranges.iter().step_by(stride) {
+            let take = (f1 - f0).min(64 * 1024);
+            if buf.len().saturating_add(take) <= dict_cap {
+                buf.extend_from_slice(&raw_concat[f0..f0 + take]);
+            }
+        }
+        buf
+    } else {
+        const MAX_TRAIN_SAMPLES: usize = 128;
+        const MAX_SAMPLE_CHUNK_BYTES: usize = 16 * 1024;
+        const MAX_TOTAL_SAMPLE_BYTES: usize = 2 * 1024 * 1024;
+        let step = (toc_entries.len() / MAX_TRAIN_SAMPLES).max(1);
+        let mut samples: Vec<&[u8]> = Vec::with_capacity(MAX_TRAIN_SAMPLES.min(toc_entries.len()));
+        let mut total_sample_bytes = 0usize;
+        let mut si = 0usize;
+        while si < toc_entries.len() && samples.len() < MAX_TRAIN_SAMPLES {
+            let (_, off, len) = toc_entries[si];
+            let take = (len as usize).min(MAX_SAMPLE_CHUNK_BYTES);
+            if take >= 32 && total_sample_bytes.saturating_add(take) <= MAX_TOTAL_SAMPLE_BYTES {
+                samples.push(&raw_concat[off as usize..off as usize + take]);
+                total_sample_bytes += take;
+            }
+            si += step;
+        }
+        if samples.len() >= 8 && total_sample_bytes >= 32 * 1024 {
+            let dict_target = (total_sample_bytes / 10)
+                .min(raw_concat.len() / 16)
+                .clamp(8 * 1024, 112 * 1024);
+            match zstd::dict::from_samples(&samples, dict_target) {
+                Ok(d) if !d.is_empty() && d.len() <= MAX_DICT_RAW_BYTES => d,
+                _ => Vec::new(),
+            }
+        } else {
+            Vec::new()
+        }
+    };
+
+    let aad_hash = toc_entries
+        .first()
+        .map(|(h, _, _)| h.0)
+        .unwrap_or(SOLID_DICT_BLOCK_SENTINEL);
+
+    let dict_raw_len = dict_raw.len() as u32;
+    let dict_stored: Vec<u8> = if !dict_raw.is_empty() {
+        let mut dcomp = zstd::bulk::Compressor::new(zstd_level.max(3))
+            .map_err(|e| DbError::Codec(format!("ZDF2 dict compressor init error: {e}")))?;
+        let _ = dcomp.long_distance_matching(true);
+        let dz = dcomp
+            .compress(&dict_raw)
+            .map_err(|e| DbError::Codec(format!("ZDF2 dict Zstd compress error: {e}")))?;
+        if let Some(kr) = key_ring {
+            kr.encrypt(&aad_hash, &dz)?
+        } else {
+            dz
+        }
+    } else {
+        Vec::new()
+    };
+
+    let cdict = if !dict_raw.is_empty() {
+        Some(
+            zstd::dict::EncoderDictionary::try_copy(&dict_raw, zstd_level).map_err(|e| {
+                DbError::Codec(format!("ZDF2 EncoderDictionary build error: {e}"))
+            })?,
+        )
+    } else {
+        None
+    };
+
+    let mut comp = match &cdict {
+        Some(cd) => zstd::bulk::Compressor::with_prepared_dictionary(cd)
+            .map_err(|e| DbError::Codec(format!("ZDF2 Compressor init error: {e}")))?,
+        None => zstd::bulk::Compressor::new(zstd_level)
+            .map_err(|e| DbError::Codec(format!("ZDF2 Compressor init error: {e}")))?,
+    };
+    if frame_target >= 256 * 1024 {
+        let _ = comp.long_distance_matching(true);
+    }
+
+    let mut frame_entries: Vec<SeekableFrameEntry> = Vec::with_capacity(frame_ranges.len());
+    let mut frames_body: Vec<u8> = Vec::with_capacity(raw_concat.len() / 4);
+    for (fi, &(fstart, fend)) in frame_ranges.iter().enumerate() {
+        let fslice = &raw_concat[fstart..fend];
+        let fzstd = comp
+            .compress(fslice)
+            .map_err(|e| DbError::Codec(format!("ZDF2 frame {fi} Zstd compress error: {e}")))?;
+        let fstored = if let Some(kr) = key_ring {
+            let faad = zdf2_frame_aad(&aad_hash, fi);
+            kr.encrypt(&faad, &fzstd)?
+        } else {
+            fzstd
+        };
+        let comp_off = u32::try_from(frames_body.len())
+            .map_err(|_| DbError::PayloadTooLarge("ZDF2 frames_body exceeds u32::MAX".into()))?;
+        let comp_len = u32::try_from(fstored.len())
+            .map_err(|_| DbError::PayloadTooLarge("ZDF2 frame exceeds u32::MAX".into()))?;
+        let frame_crc32c = crc32c(&fstored);
+        frames_body.extend_from_slice(&fstored);
+        frame_entries.push(SeekableFrameEntry {
+            raw_start: fstart as u32,
+            raw_len: (fend - fstart) as u32,
+            comp_off,
+            comp_len,
+            frame_crc32c,
+        });
+    }
+
+    let raw_len = u32::try_from(raw_concat.len())
+        .map_err(|_| DbError::PayloadTooLarge("ZDF2 block raw_len exceeds u32::MAX".into()))?;
+    let table_bytes = frame_entries.len() * ZDF2_FRAME_ENTRY_LEN;
+    let frames_rel_off = ZDF2_HEADER_LEN
+        .checked_add(table_bytes)
+        .and_then(|v| v.checked_add(dict_stored.len()))
+        .ok_or_else(|| DbError::PayloadTooLarge("ZDF2 frames_rel_off overflow".into()))?;
+    let toc_rel_off = frames_rel_off
+        .checked_add(frames_body.len())
+        .ok_or_else(|| DbError::PayloadTooLarge("ZDF2 toc_rel_off overflow".into()))?;
+    let toc_bytes = 4usize
+        .checked_add(toc_entries.len().saturating_mul(40))
+        .ok_or_else(|| DbError::PayloadTooLarge("ZDF2 TOC length overflow".into()))?;
+    let payload_len = toc_rel_off
+        .checked_add(toc_bytes)
+        .ok_or_else(|| DbError::PayloadTooLarge("ZDF2 payload length overflow".into()))?;
+    let payload_len_u32 = u32::try_from(payload_len)
+        .map_err(|_| DbError::PayloadTooLarge("ZDF2 payload exceeds u32::MAX".into()))?;
+
+    let mut payload = Vec::with_capacity(payload_len);
+    payload.extend_from_slice(ZDF2_MAGIC);
+    payload.extend_from_slice(&(toc_rel_off as u32).to_le_bytes());
+    payload.extend_from_slice(&(frames_rel_off as u32).to_le_bytes());
+    payload.extend_from_slice(&dict_raw_len.to_le_bytes());
+    payload.extend_from_slice(&(dict_stored.len() as u32).to_le_bytes());
+    payload.extend_from_slice(&(frame_entries.len() as u32).to_le_bytes());
+    payload.extend_from_slice(&aad_hash);
+    payload.extend_from_slice(&0u32.to_le_bytes()); // placeholder for meta_crc32c at [56..60]
+    for f in &frame_entries {
+        payload.extend_from_slice(&f.raw_start.to_le_bytes());
+        payload.extend_from_slice(&f.raw_len.to_le_bytes());
+        payload.extend_from_slice(&f.comp_off.to_le_bytes());
+        payload.extend_from_slice(&f.comp_len.to_le_bytes());
+        payload.extend_from_slice(&f.frame_crc32c.to_le_bytes());
+    }
+    payload.extend_from_slice(&dict_stored);
+    let meta_crc = crc32c_append(
+        crc32c(&payload[0..56]),
+        &payload[ZDF2_HEADER_LEN..frames_rel_off],
+    );
+    payload[56..60].copy_from_slice(&meta_crc.to_le_bytes());
+
+    payload.extend_from_slice(&frames_body);
+    payload.extend_from_slice(&(toc_entries.len() as u32).to_le_bytes());
+    for &(h, inner_off, clen) in &toc_entries {
+        payload.extend_from_slice(&h.0);
+        payload.extend_from_slice(&inner_off.to_le_bytes());
+        payload.extend_from_slice(&clen.to_le_bytes());
+    }
+    debug_assert_eq!(payload.len(), payload_len);
+    let checksum = crc32c(&payload);
+
+    let mut record_bytes = Vec::with_capacity(44 + payload.len());
+    record_bytes.extend_from_slice(&SOLID_DICT_BLOCK_SENTINEL);
+    record_bytes.extend_from_slice(&raw_len.to_le_bytes());
+    record_bytes.extend_from_slice(&payload_len_u32.to_le_bytes());
+    record_bytes.extend_from_slice(&checksum.to_le_bytes());
+    record_bytes.extend_from_slice(&payload);
+
+    Ok(PrecompressedSolidBlock {
+        toc_entries,
+        raw_len,
+        record_bytes,
+    })
+}
+
+/// Pre-hashed, intra-batch deduplicated, and parallel-compressed Merkle + WAL payload produced
+/// 100% lock-free in Phase 1 outside `DbInner::write()`!
+pub struct PreparedMerkleBatch {
+    pub solid_blocks: Vec<PrecompressedSolidBlock>,
+    pub passthrough_chunks: Vec<(Hash256, Vec<u8>)>,
+    pub dag_nodes: Vec<DagNode>,
+    pub encoded_bins: Vec<Vec<u8>>,
+    pub logical_bytes_delta: u64,
+    pub msg_refs_delta: u64,
+    pub deduped_msg_refs_delta: u64,
+}
+
+/// 100% lock-free parallel Phase 1 Merkle FastCDC + BLAKE3 + Solid-Block Zstd(3) + `encode_bin()`
+/// preparation across CPU cores BEFORE acquiring `DbInner::write()`!
+pub fn prepare_spans_merkle_parallel(
+    spans: &mut [crate::model::span::Span],
+    read_handle: &MerkleReadHandle,
+    zstd_level: i32,
+    key_ring: Option<&KeyRing>,
+    attr_intern_min_bytes: usize,
+    attr_cdc_str_prefix: &str,
+    attr_cdc_json_prefix: &str,
+) -> Result<PreparedMerkleBatch> {
+    use crate::codec::json::JsonValue;
+
+    struct WorkerOut {
+        solid_chunks: Vec<(Hash256, Vec<u8>)>,
+        passthrough_chunks: Vec<(Hash256, Vec<u8>)>,
+        dag_nodes: Vec<DagNode>,
+        encoded_bins: Vec<Vec<u8>>,
+        logical_bytes_delta: u64,
+        msg_refs_delta: u64,
+        deduped_msg_refs_delta: u64,
+    }
+
+    let solid_target_bytes = if zstd_level >= 4 {
+        SOLID_BLOCK_MAX_RATIO_TARGET_BYTES
+    } else {
+        SOLID_BLOCK_TARGET_BYTES
+    };
+
+    let process_slice = |slice: &mut [crate::model::span::Span]| -> Result<WorkerOut> {
+        let mut out = WorkerOut {
+            solid_chunks: Vec::new(),
+            passthrough_chunks: Vec::new(),
+            dag_nodes: Vec::new(),
+            encoded_bins: Vec::with_capacity(slice.len()),
+            logical_bytes_delta: 0,
+            msg_refs_delta: 0,
+            deduped_msg_refs_delta: 0,
+        };
+        let mut local_seen_chunks: HashSet<Hash256> = HashSet::new();
+        let mut local_seen_nodes: HashSet<Hash256> = HashSet::new();
+
+        for sp in slice.iter_mut() {
+            if !sp.input_messages.is_empty() {
+                let mut parent: Option<Hash256> = None;
+                for (idx, msg) in sp.input_messages.iter().enumerate() {
+                    let bytes = msg.canonical_bytes();
+                    let tokens = approx_tokens(&msg.content) as u32 + 4;
+                    let mut ch = Blake3Hasher::new();
+                    ch.update(&[0x00]);
+                    ch.update(&bytes);
+                    let chunk_hash = Hash256(ch.finalize());
+
+                    out.msg_refs_delta += 1;
+                    out.logical_bytes_delta += bytes.len() as u64;
+                    if local_seen_chunks.contains(&chunk_hash)
+                        || read_handle.contains_chunk_fast(&chunk_hash)?
+                    {
+                        out.deduped_msg_refs_delta += 1;
+                    } else {
+                        local_seen_chunks.insert(chunk_hash);
+                        if detect_media_format(&bytes).is_already_compressed() {
+                            out.passthrough_chunks.push((chunk_hash, bytes));
+                        } else {
+                            out.solid_chunks.push((chunk_hash, bytes));
+                        }
+                    }
+
+                    let mut nh = Blake3Hasher::new();
+                    nh.update(&[0x01]);
+                    nh.update(&parent.unwrap_or(Hash256::ZERO).0);
+                    nh.update(&chunk_hash.0);
+                    let node_hash = Hash256(nh.finalize());
+                    if !local_seen_nodes.contains(&node_hash)
+                        && read_handle.get_dag_node(node_hash)?.is_none()
+                    {
+                        local_seen_nodes.insert(node_hash);
+                        out.dag_nodes.push(DagNode {
+                            node_hash,
+                            parent_hash: parent,
+                            chunk_hash,
+                            depth: (idx + 1) as u32,
+                            approx_tokens: tokens,
+                        });
+                    }
+                    parent = Some(node_hash);
+                }
+                sp.context_dag_head = parent;
+                sp.context_depth = sp.input_messages.len() as u32;
+            }
+
+            let mut intern_field = |text: &mut String| -> Result<Option<Hash256>> {
+                if text.is_empty() {
+                    return Ok(None);
+                }
+                let raw_vec = std::mem::take(text).into_bytes();
+                let mut h = Blake3Hasher::new();
+                h.update(&[0x00]);
+                h.update(&raw_vec);
+                let hash = Hash256(h.finalize());
+                out.logical_bytes_delta += raw_vec.len() as u64;
+                if !local_seen_chunks.contains(&hash) && !read_handle.contains_chunk_fast(&hash)? {
+                    local_seen_chunks.insert(hash);
+                    if detect_media_format(&raw_vec).is_already_compressed()
+                        || raw_vec.len() >= solid_target_bytes
+                    {
+                        out.passthrough_chunks.push((hash, raw_vec));
+                    } else {
+                        out.solid_chunks.push((hash, raw_vec));
+                    }
+                }
+                Ok(Some(hash))
+            };
+
+            if !sp.output_text.is_empty() {
+                sp.output_blob_ref = intern_field(&mut sp.output_text)?;
+            }
+            if !sp.tool_args.is_empty() {
+                sp.tool_args_ref = intern_field(&mut sp.tool_args)?;
+            }
+            if !sp.tool_result.is_empty() {
+                sp.tool_result_ref = intern_field(&mut sp.tool_result)?;
+            }
+
+            for (ak, av) in sp.attributes.iter_mut() {
+                if ak.starts_with("__tdb_") {
+                    continue;
+                }
+                let (raw_bytes, prefix): (Option<Vec<u8>>, &str) = match av {
+                    JsonValue::String(s)
+                        if s.len() >= attr_intern_min_bytes
+                            && !s.starts_with(attr_cdc_str_prefix)
+                            && !s.starts_with(attr_cdc_json_prefix) =>
+                    {
+                        (Some(std::mem::take(s).into_bytes()), attr_cdc_str_prefix)
+                    }
+                    JsonValue::Object(_) | JsonValue::Array(_) => {
+                        let raw = av.to_canonical_string();
+                        if raw.len() >= attr_intern_min_bytes {
+                            (Some(raw.into_bytes()), attr_cdc_json_prefix)
+                        } else {
+                            (None, "")
+                        }
+                    }
+                    _ => (None, ""),
+                };
+                let Some(data) = raw_bytes else {
+                    continue;
+                };
+                let mut bh = Blake3Hasher::new();
+                bh.update(&[0x02]);
+                bh.update(&data);
+                let blob_hash = Hash256(bh.finalize());
+
+                if local_seen_chunks.contains(&blob_hash)
+                    || read_handle.contains_chunk_fast(&blob_hash)?
+                {
+                    out.logical_bytes_delta += data.len() as u64;
+                } else {
+                    let media_fmt = detect_media_format(&data);
+                    let ranges: Vec<(usize, usize)> = if data.is_empty() {
+                        Vec::new()
+                    } else if data.len() <= FASTCDC_LARGE_AVG_CHUNK {
+                        vec![(0, data.len())]
+                    } else {
+                        fastcdc_split(
+                            &data,
+                            FASTCDC_LARGE_MIN_CHUNK,
+                            FASTCDC_LARGE_AVG_CHUNK,
+                            FASTCDC_LARGE_MAX_CHUNK,
+                        )
+                    };
+                    let mut chunk_hashes = Vec::with_capacity(ranges.len());
+                    for (off, len) in ranges {
+                        let slice = &data[off..off + len];
+                        let mut ch = Blake3Hasher::new();
+                        ch.update(&[0x00]);
+                        ch.update(slice);
+                        let chunk_hash = Hash256(ch.finalize());
+                        out.logical_bytes_delta += len as u64;
+                        if !local_seen_chunks.contains(&chunk_hash)
+                            && !read_handle.contains_chunk_fast(&chunk_hash)?
+                        {
+                            local_seen_chunks.insert(chunk_hash);
+                            if media_fmt.is_already_compressed() {
+                                out.passthrough_chunks.push((chunk_hash, slice.to_vec()));
+                            } else {
+                                out.solid_chunks.push((chunk_hash, slice.to_vec()));
+                            }
+                        }
+                        chunk_hashes.push(chunk_hash);
+                    }
+                    let mut manifest = Vec::with_capacity(16 + chunk_hashes.len() * 32);
+                    manifest.extend_from_slice(FASTCDC_MANIFEST_MAGIC);
+                    manifest.extend_from_slice(&(data.len() as u64).to_le_bytes());
+                    let chunk_count_u32 = u32::try_from(chunk_hashes.len()).map_err(|_| {
+                        DbError::PayloadTooLarge("FastCDC chunk count exceeds u32::MAX".into())
+                    })?;
+                    manifest.extend_from_slice(&chunk_count_u32.to_le_bytes());
+                    for ch in &chunk_hashes {
+                        manifest.extend_from_slice(&ch.0);
+                    }
+                    local_seen_chunks.insert(blob_hash);
+                    out.solid_chunks.push((blob_hash, manifest));
+                }
+                *av = JsonValue::String(format!("{prefix}{}", blob_hash.to_hex()));
+            }
+
+            sp.input_messages.clear();
+            sp.output_text.clear();
+            sp.tool_args.clear();
+            sp.tool_result.clear();
+            out.encoded_bins.push(sp.encode_bin());
+        }
+        Ok(out)
+    };
+
+    let worker_count = if spans.len() >= 2 {
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .clamp(2, 16)
+            .min(spans.len())
+    } else {
+        1
+    };
+
+    let worker_outs: Vec<WorkerOut> = if worker_count <= 1 {
+        vec![process_slice(spans)?]
+    } else {
+        // Dynamic work-stealing over small 8-span tiles so one 2 MiB outlier span never stalls
+        // the other 15 cores, while preserving exact original span order for `encoded_bins`!
+        let tile_sz = (spans.len() / (worker_count * 4)).clamp(1, 8);
+        let tile_count = spans.len().div_ceil(tile_sz);
+        let tiles: std::sync::Mutex<std::collections::VecDeque<(usize, &mut [crate::model::span::Span])>> =
+            std::sync::Mutex::new(spans.chunks_mut(tile_sz).enumerate().collect());
+        let mut ordered_outs: Vec<Option<WorkerOut>> = (0..tile_count).map(|_| None).collect();
+        let results_vec = std::thread::scope(|scope| -> Result<Vec<Vec<(usize, WorkerOut)>>> {
+            let mut handles = Vec::with_capacity(worker_count);
+            for _ in 0..worker_count {
+                let tiles_ref = &tiles;
+                handles.push(scope.spawn(|| -> Result<Vec<(usize, WorkerOut)>> {
+                    let mut local = Vec::new();
+                    loop {
+                        let next = tiles_ref.lock().ok().and_then(|mut q| q.pop_front());
+                        let Some((idx, chunk)) = next else {
+                            break;
+                        };
+                        local.push((idx, process_slice(chunk)?));
+                    }
+                    Ok(local)
+                }));
+            }
+            let mut all = Vec::with_capacity(handles.len());
+            for h in handles {
+                let res = h
+                    .join()
+                    .map_err(|_| DbError::Storage("parallel Merkle prep worker panicked".into()))?;
+                all.push(res?);
+            }
+            Ok(all)
+        })?;
+        for batch in results_vec {
+            for (idx, wo) in batch {
+                ordered_outs[idx] = Some(wo);
+            }
+        }
+        ordered_outs.into_iter().flatten().collect()
+    };
+
+    // Merge worker outputs with exact global intra-batch deduplication & span ordering!
+    let mut global_seen_chunks: HashSet<Hash256> = HashSet::new();
+    let mut global_seen_nodes: HashSet<Hash256> = HashSet::new();
+    let mut passthrough_chunks: Vec<(Hash256, Vec<u8>)> = Vec::new();
+    let mut dag_nodes: Vec<DagNode> = Vec::new();
+    let mut encoded_bins: Vec<Vec<u8>> = Vec::with_capacity(spans.len());
+    let mut logical_bytes_delta = 0u64;
+    let mut msg_refs_delta = 0u64;
+    let mut deduped_msg_refs_delta = 0u64;
+
+    let mut all_solid_chunks: Vec<(Hash256, Vec<u8>)> = Vec::new();
+
+    for wo in worker_outs {
+        logical_bytes_delta = logical_bytes_delta.saturating_add(wo.logical_bytes_delta);
+        msg_refs_delta = msg_refs_delta.saturating_add(wo.msg_refs_delta);
+        deduped_msg_refs_delta = deduped_msg_refs_delta.saturating_add(wo.deduped_msg_refs_delta);
+        encoded_bins.extend(wo.encoded_bins);
+        for (h, raw) in wo.passthrough_chunks {
+            if global_seen_chunks.insert(h) {
+                passthrough_chunks.push((h, raw));
+            }
+        }
+        for node in wo.dag_nodes {
+            if global_seen_nodes.insert(node.node_hash) {
+                dag_nodes.push(node);
+            }
+        }
+        for (h, raw) in wo.solid_chunks {
+            if global_seen_chunks.insert(h) {
+                all_solid_chunks.push((h, raw));
+            }
+        }
+    }
+    // Globally cluster all unique solid chunks across the batch by 64B prefix + length BEFORE
+    // slicing into 8–16 MiB Zstd-LDM solid blocks so structurally identical prompts/tools/schemas
+    // pack tightly into the same solid window!
+    if all_solid_chunks.len() > 1 {
+        all_solid_chunks.sort_unstable_by(|a, b| {
+            let ba = a.1.as_slice();
+            let bb = b.1.as_slice();
+            let pa = &ba[..ba.len().min(64)];
+            let pb = &bb[..bb.len().min(64)];
+            pa.cmp(pb).then_with(|| ba.len().cmp(&bb.len()))
+        });
+    }
+    let mut solid_buckets: Vec<Vec<(Hash256, Vec<u8>)>> = Vec::new();
+    let mut cur_bucket: Vec<(Hash256, Vec<u8>)> = Vec::new();
+    let mut cur_bucket_bytes = 0usize;
+    for (h, raw) in all_solid_chunks {
+        let rlen = raw.len();
+        if !cur_bucket.is_empty()
+            && cur_bucket_bytes.saturating_add(rlen) > solid_target_bytes
+        {
+            solid_buckets.push(std::mem::take(&mut cur_bucket));
+            cur_bucket_bytes = 0;
+        }
+        cur_bucket_bytes = cur_bucket_bytes.saturating_add(rlen);
+        cur_bucket.push((h, raw));
+        if cur_bucket_bytes >= solid_target_bytes {
+            solid_buckets.push(std::mem::take(&mut cur_bucket));
+            cur_bucket_bytes = 0;
+        }
+    }
+    if !cur_bucket.is_empty() {
+        solid_buckets.push(cur_bucket);
+    }
+
+    // Compress solid Zstd-LDM blocks with bounded concurrency (<= 2 workers per call) so
+    // multi-shard bulk ingest never spawns dozens of simultaneous 32–64 MiB WindowLog CCtxs!
+    let solid_blocks: Vec<PrecompressedSolidBlock> = if solid_buckets.len() <= 1 {
+        let mut out = Vec::with_capacity(solid_buckets.len());
+        for b in solid_buckets {
+            out.push(build_precompressed_solid_block(&b, zstd_level, key_ring)?);
+        }
+        out
+    } else {
+        let total_buckets = solid_buckets.len();
+        let compress_workers = total_buckets.min(2);
+        let queue = std::sync::Mutex::new(
+            solid_buckets
+                .into_iter()
+                .enumerate()
+                .collect::<std::collections::VecDeque<_>>(),
+        );
+        let results: Vec<Result<Vec<(usize, PrecompressedSolidBlock)>>> =
+            std::thread::scope(|scope| {
+                let qref = &queue;
+                let handles: Vec<_> = (0..compress_workers)
+                    .map(|_| {
+                        scope.spawn(move || -> Result<Vec<(usize, PrecompressedSolidBlock)>> {
+                            let mut local = Vec::new();
+                            loop {
+                                let next = {
+                                    let mut g = qref.lock().unwrap_or_else(|e| e.into_inner());
+                                    g.pop_front()
+                                };
+                                let Some((idx, bucket)) = next else {
+                                    break;
+                                };
+                                let blk =
+                                    build_precompressed_solid_block(&bucket, zstd_level, key_ring)?;
+                                local.push((idx, blk));
+                            }
+                            Ok(local)
+                        })
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|h| {
+                        h.join().unwrap_or_else(|_| {
+                            Err(DbError::Storage(
+                                "parallel solid Zstd compression worker panicked".into(),
+                            ))
+                        })
+                    })
+                    .collect()
+            });
+        let mut indexed = Vec::with_capacity(total_buckets);
+        for r in results {
+            indexed.extend(r?);
+        }
+        indexed.sort_unstable_by_key(|(idx, _)| *idx);
+        indexed.into_iter().map(|(_, blk)| blk).collect()
+    };
+
+    Ok(PreparedMerkleBatch {
+        solid_blocks,
+        passthrough_chunks,
+        dag_nodes,
+        encoded_bins,
+        logical_bytes_delta,
+        msg_refs_delta,
+        deduped_msg_refs_delta,
+    })
+}
+
+/// Fast ASCII-case-insensitive byte substring search (`needle_lower` must already be ASCII lowercase).
+#[inline]
+pub(crate) fn contains_ascii_ci(haystack: &[u8], needle_lower: &[u8]) -> bool {
+    let nlen = needle_lower.len();
+    if nlen == 0 {
+        return true;
+    }
+    if haystack.len() < nlen {
+        return false;
+    }
+    let first = needle_lower[0];
+    let first_upper = first.to_ascii_uppercase();
+    let end = haystack.len() - nlen + 1;
+    let mut i = 0usize;
+    while i < end {
+        let b = haystack[i];
+        if b == first || b == first_upper {
+            let mut matched = true;
+            for j in 1..nlen {
+                if haystack[i + j].to_ascii_lowercase() != needle_lower[j] {
+                    matched = false;
+                    break;
+                }
+            }
+            if matched {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Metadata returned when storing a FastCDC-chunked multimodal blob.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredBlobInfo {
+    pub blob_hash: Hash256,
+    pub raw_bytes: u64,
+    pub stored_bytes: u64,
+    pub chunk_count: usize,
+    pub deduped_chunks: usize,
+    pub media_format: &'static str,
+}
+
+/// Metadata returned when storing a bit-exact lossless raw image or temporal frame delta.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredImageInfo {
+    pub media_hash: Hash256,
+    pub raw_bytes: u64,
+    pub stored_bytes: u64,
+    pub codec: &'static str,
+    pub is_delta: bool,
+}
+
+/// Stable string label for a detected `MediaFormat`.
+pub fn media_format_str(fmt: MediaFormat) -> &'static str {
+    match fmt {
+        MediaFormat::Unknown => "unknown",
+        MediaFormat::Jpeg => "jpeg",
+        MediaFormat::Png => "png",
+        MediaFormat::Webp => "webp",
+        MediaFormat::Gif => "gif",
+        MediaFormat::IsoBmff => "iso_bmff",
+        MediaFormat::Pdf => "pdf",
+        MediaFormat::Flac => "flac",
+        MediaFormat::OggOpus => "ogg_opus",
+        MediaFormat::Mp3 => "mp3",
+        MediaFormat::Gzip => "gzip",
+        MediaFormat::Zstd => "zstd",
+        MediaFormat::ZipOrParquet => "zip_or_parquet",
+    }
+}
+
+/// Transparently decode either a `TC01` adaptive lossless frame or a legacy LZ4 chunk frame.
+pub(crate) fn decode_chunk_payload(payload: &[u8], expected_raw_len: usize) -> Result<Vec<u8>> {
+    let raw = if payload.len() >= FRAME_HEADER_LEN && &payload[..4] == FRAME_MAGIC {
+        decode_blob_lossless(payload, expected_raw_len)?
+    } else {
+        lz4::decompress_bounded(payload, expected_raw_len)?
+    };
+    if raw.len() != expected_raw_len {
+        return Err(DbError::Corruption(format!(
+            "chunk decoded length {} != expected {expected_raw_len}",
+            raw.len()
+        )));
+    }
+    Ok(raw)
+}
+
+fn image_codec_label(encoded: &[u8], is_delta: bool) -> &'static str {
+    if is_delta {
+        let inner_off = IMAGE_DELTA_ENVELOPE_HEADER_LEN + DELTA_HEADER_LEN;
+        let inner = encoded.get(inner_off..).and_then(frame_codec);
+        match inner {
+            Some(CompressionCodec::Raw) => "fd01_td01_raw",
+            Some(CompressionCodec::Rle) => "fd01_td01_rle",
+            Some(CompressionCodec::Lz4Fast) => "fd01_td01_lz4_fast",
+            Some(CompressionCodec::Lz4Hc) => "fd01_td01_lz4_hc",
+            Some(CompressionCodec::Rans) => "fd01_td01_rans",
+            Some(CompressionCodec::LzRans) => "fd01_td01_lz_rans",
+            Some(CompressionCodec::DeltaRans) => "fd01_td01_delta_rans",
+            Some(CompressionCodec::BwtMtfRleRans) => "fd01_td01_bwt_mtf_rle_rans",
+            Some(CompressionCodec::Zstd) => "fd01_td01_zstd",
+            None => "fd01_td01",
+        }
+    } else {
+        let inner = encoded.get(IMAGE_HEADER_LEN..).and_then(frame_codec);
+        match inner {
+            Some(CompressionCodec::Raw) => "ti01_raw",
+            Some(CompressionCodec::Rle) => "ti01_rle",
+            Some(CompressionCodec::Lz4Fast) => "ti01_lz4_fast",
+            Some(CompressionCodec::Lz4Hc) => "ti01_lz4_hc",
+            Some(CompressionCodec::Rans) => "ti01_rans",
+            Some(CompressionCodec::LzRans) => "ti01_lz_rans",
+            Some(CompressionCodec::DeltaRans) => "ti01_delta_rans",
+            Some(CompressionCodec::BwtMtfRleRans) => "ti01_bwt_mtf_rle_rans",
+            Some(CompressionCodec::Zstd) => "ti01_zstd",
+            None => "ti01",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ChunkLocation {
+    pack_id: u32,
+    offset: u64,
+    compressed_len: u32,
+    raw_len: u32,
+}
+
+impl ChunkLocation {
+    #[inline]
+    fn encode_fixed(&self) -> [u8; CHUNK_LOC_VSIZE] {
+        let mut buf = [0u8; CHUNK_LOC_VSIZE];
+        buf[0..4].copy_from_slice(&self.pack_id.to_le_bytes());
+        buf[4..12].copy_from_slice(&self.offset.to_le_bytes());
+        buf[12..16].copy_from_slice(&self.compressed_len.to_le_bytes());
+        buf[16..20].copy_from_slice(&self.raw_len.to_le_bytes());
+        buf
+    }
+
+    #[inline]
+    fn decode_fixed(buf: &[u8; CHUNK_LOC_VSIZE]) -> Self {
+        Self {
+            pack_id: u32::from_le_bytes(buf[0..4].try_into().unwrap()),
+            offset: u64::from_le_bytes(buf[4..12].try_into().unwrap()),
+            compressed_len: u32::from_le_bytes(buf[12..16].try_into().unwrap()),
+            raw_len: u32::from_le_bytes(buf[16..20].try_into().unwrap()),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct DagNode {
+    pub node_hash: Hash256,
+    pub parent_hash: Option<Hash256>,
+    pub chunk_hash: Hash256,
+    pub depth: u32,
+    pub approx_tokens: u32,
+}
+
+impl DagNode {
+    #[inline]
+    fn encode_fixed(&self) -> [u8; DAG_NODE_VSIZE] {
+        let mut buf = [0u8; DAG_NODE_VSIZE];
+        match self.parent_hash {
+            Some(p) => {
+                buf[0] = 1;
+                buf[1..33].copy_from_slice(&p.0);
+            }
+            None => {
+                buf[0] = 0;
+            }
+        }
+        buf[33..65].copy_from_slice(&self.chunk_hash.0);
+        buf[65..69].copy_from_slice(&self.depth.to_le_bytes());
+        buf[69..73].copy_from_slice(&self.approx_tokens.to_le_bytes());
+        let crc = crc32c(&buf[0..73]);
+        buf[73..77].copy_from_slice(&crc.to_le_bytes());
+        buf
+    }
+
+    #[inline]
+    fn decode_fixed(node_hash: Hash256, buf: &[u8; DAG_NODE_VSIZE]) -> Result<Self> {
+        let stored_crc = u32::from_le_bytes(buf[73..77].try_into().unwrap());
+        if crc32c(&buf[0..73]) != stored_crc {
+            return Err(DbError::Corruption(format!(
+                "disk index DAG node {} CRC32C mismatch",
+                node_hash.to_hex()
+            )));
+        }
+        let parent_hash = match buf[0] {
+            0 => None,
+            1 => {
+                let mut ph = [0u8; 32];
+                ph.copy_from_slice(&buf[1..33]);
+                Some(Hash256(ph))
+            }
+            v => {
+                return Err(DbError::Corruption(format!(
+                    "disk index DAG node {} invalid has_parent flag {v}",
+                    node_hash.to_hex()
+                )));
+            }
+        };
+        let mut ch = [0u8; 32];
+        ch.copy_from_slice(&buf[33..65]);
+        let depth = u32::from_le_bytes(buf[65..69].try_into().unwrap());
+        let approx_tokens = u32::from_le_bytes(buf[69..73].try_into().unwrap());
+        Ok(Self {
+            node_hash,
+            parent_hash,
+            chunk_hash: Hash256(ch),
+            depth,
+            approx_tokens,
+        })
+    }
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct MerkleDagStats {
+    pub unique_chunks: usize,
+    pub unique_dag_nodes: usize,
+    pub total_logical_bytes: u64,
+    pub total_physical_bytes: u64,
+    pub total_message_refs: u64,
+    pub deduplicated_message_refs: u64,
+    pub ram_index_entries: usize,
+    pub disk_index_entries: u64,
+    /// Bytes of packfile + `dag_nodes.log` replayed on `open()` (0 when booted from a fresh `checkpoint.meta`!).
+    pub replayed_log_bytes: u64,
+}
+
+impl MerkleDagStats {
+    pub fn dedup_savings_ratio(&self) -> f64 {
+        if self.total_physical_bytes == 0 {
+            1.0
+        } else {
+            (self.total_logical_bytes as f64) / (self.total_physical_bytes as f64)
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct CacheStepDiagnosis {
+    pub span_id: SpanId,
+    pub step_index: u32,
+    pub total_messages: u32,
+    pub total_tokens: u64,
+    pub shared_prefix_messages: u32,
+    pub shared_prefix_tokens: u64,
+    pub cache_hit_rate: f64,
+    pub cache_busted: bool,
+    pub bust_reason: Option<String>,
+    pub invalidated_tokens: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct PromptCacheReport {
+    pub turns_analyzed: usize,
+    pub total_prompt_tokens: u64,
+    pub total_reusable_prefix_tokens: u64,
+    pub overall_prefix_reuse_rate: f64,
+    pub cache_bust_count: usize,
+    pub steps: Vec<CacheStepDiagnosis>,
+}
+
+/// Telemetry returned by [`MerkleReadHandle::search_dag_heads_ascii_ci`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MerkleDagSearchStats {
+    /// Total logical DAG node evaluations across all input `(trace_id, head)` chains.
+    /// Always satisfies `nodes_visited == unique_chunks_scanned + duplicate_chunks_skipped`.
+    pub nodes_visited: u64,
+    /// Number of distinct `chunk_hash` blobs actually decompressed & scanned.
+    pub unique_chunks_scanned: u64,
+    /// Number of DAG node evaluations resolved without decompressing/scanning a blob
+    /// (via `node_hit` prefix memoization, cross-branch `chunk_hit` memoization, or ancestor-hit short-circuit).
+    pub duplicate_chunks_skipped: u64,
+}
+
+struct MerkleReadIndex {
+    chunks: HashMap<Hash256, ChunkLocation>,
+    nodes: HashMap<Hash256, DagNode>,
+    /// Unflushed solid-block staging buffer (immediately readable & deduplicatable before disk flush!).
+    staged_raw: Vec<u8>,
+    staged_entries: Vec<(Hash256, u32, u32)>,
+    staged_index: HashMap<Hash256, (usize, usize)>,
+    /// True byte- and entry-bounded LRU cache (`hash -> (payload, last_access_tick)`).
+    blob_cache: HashMap<Hash256, (Vec<u8>, u64)>,
+    /// Byte-bounded LRU cache of decompressed solid Zstd blocks (`(pack_id, offset) -> (Arc<raw>, tick)`).
+    #[allow(clippy::type_complexity)]
+    solid_block_cache: HashMap<(u32, u64), (Arc<Vec<u8>>, u64)>,
+    /// Bounded LRU cache of parsed `ZDF2` seekable-frame metadata + digested `DecoderDictionary`s.
+    #[allow(clippy::type_complexity)]
+    dict_meta_cache: HashMap<(u32, u64), (Arc<SeekableDictBlockMeta>, u64)>,
+    /// Byte-bounded LRU cache of individual decompressed `64 KiB` `ZDF2` frames
+    /// (`(pack_id, block_offset, frame_idx) -> (Arc<raw_frame>, tick)`).
+    #[allow(clippy::type_complexity)]
+    solid_frame_cache: HashMap<(u32, u64, u32), (Arc<Vec<u8>>, u64)>,
+    /// Cumulative uncompressed bytes decompressed from solid/seekable Merkle blocks (observability).
+    solid_bytes_decompressed: AtomicU64,
+    /// Cumulative individual `64 KiB` `ZDF2` seekable frames decompressed (observability).
+    dict_frames_decompressed: AtomicU64,
+    /// Cumulative payload chunk reads issued through `read_blob` / `read_blobs_batch` (observability).
+    chunk_reads: AtomicU64,
+    lru_tick: u64,
+    cache_bytes: usize,
+    max_cache_entries: usize,
+    max_cache_bytes: usize,
+    solid_cache_bytes: usize,
+    max_solid_cache_bytes: usize,
+}
+
+impl MerkleReadIndex {
+    fn cache_insert(&mut self, hash: Hash256, data: Vec<u8>) {
+        let len = data.len();
+        if len > 256 * 1024 || len > self.max_cache_bytes {
+            return;
+        }
+        self.lru_tick = self.lru_tick.wrapping_add(1);
+        let tick = self.lru_tick;
+        if let Some((old, _)) = self.blob_cache.insert(hash, (data, tick)) {
+            self.cache_bytes = self.cache_bytes.saturating_sub(old.len());
+        }
+        self.cache_bytes = self.cache_bytes.saturating_add(len);
+        // Evict strictly the oldest (least-recently-used) entries until within both caps!
+        while self.blob_cache.len() > self.max_cache_entries
+            || self.cache_bytes > self.max_cache_bytes
+        {
+            let Some((&victim, _)) = self.blob_cache.iter().min_by_key(|(_, (_, t))| *t) else {
+                break;
+            };
+            if let Some((evicted, _)) = self.blob_cache.remove(&victim) {
+                self.cache_bytes = self.cache_bytes.saturating_sub(evicted.len());
+            }
+        }
+    }
+
+    fn solid_cache_insert(&mut self, key: (u32, u64), block: Arc<Vec<u8>>) {
+        let len = block.len();
+        if len > self.max_solid_cache_bytes {
+            return;
+        }
+        self.lru_tick = self.lru_tick.wrapping_add(1);
+        let tick = self.lru_tick;
+        if let Some((old, _)) = self.solid_block_cache.insert(key, (block, tick)) {
+            self.solid_cache_bytes = self.solid_cache_bytes.saturating_sub(old.len());
+        }
+        self.solid_cache_bytes = self.solid_cache_bytes.saturating_add(len);
+        while self.solid_cache_bytes > self.max_solid_cache_bytes {
+            let oldest_blk = self
+                .solid_block_cache
+                .iter()
+                .min_by_key(|(_, (_, t))| *t)
+                .map(|(&k, (_, t))| (k, *t));
+            let oldest_frm = self
+                .solid_frame_cache
+                .iter()
+                .min_by_key(|(_, (_, t))| *t)
+                .map(|(&k, (_, t))| (k, *t));
+            match (oldest_blk, oldest_frm) {
+                (Some((bk, bt)), Some((fk, ft))) => {
+                    if bt <= ft {
+                        if let Some((evicted, _)) = self.solid_block_cache.remove(&bk) {
+                            self.solid_cache_bytes =
+                                self.solid_cache_bytes.saturating_sub(evicted.len());
+                        }
+                    } else if let Some((evicted, _)) = self.solid_frame_cache.remove(&fk) {
+                        self.solid_cache_bytes =
+                            self.solid_cache_bytes.saturating_sub(evicted.len());
+                    }
+                }
+                (Some((bk, _)), None) => {
+                    if let Some((evicted, _)) = self.solid_block_cache.remove(&bk) {
+                        self.solid_cache_bytes =
+                            self.solid_cache_bytes.saturating_sub(evicted.len());
+                    }
+                }
+                (None, Some((fk, _))) => {
+                    if let Some((evicted, _)) = self.solid_frame_cache.remove(&fk) {
+                        self.solid_cache_bytes =
+                            self.solid_cache_bytes.saturating_sub(evicted.len());
+                    }
+                }
+                (None, None) => break,
+            }
+        }
+    }
+
+    fn dict_meta_cache_insert(&mut self, key: (u32, u64), meta: Arc<SeekableDictBlockMeta>) {
+        self.lru_tick = self.lru_tick.wrapping_add(1);
+        let tick = self.lru_tick;
+        self.dict_meta_cache.insert(key, (meta, tick));
+        while self.dict_meta_cache.len() > DICT_META_CACHE_MAX_ENTRIES {
+            let Some((&victim, _)) = self.dict_meta_cache.iter().min_by_key(|(_, (_, t))| *t)
+            else {
+                break;
+            };
+            self.dict_meta_cache.remove(&victim);
+        }
+    }
+
+    fn solid_frame_cache_insert(&mut self, key: (u32, u64, u32), frame: Arc<Vec<u8>>) {
+        let len = frame.len();
+        if len > self.max_solid_cache_bytes {
+            return;
+        }
+        self.lru_tick = self.lru_tick.wrapping_add(1);
+        let tick = self.lru_tick;
+        if let Some((old, _)) = self.solid_frame_cache.insert(key, (frame, tick)) {
+            self.solid_cache_bytes = self.solid_cache_bytes.saturating_sub(old.len());
+        }
+        self.solid_cache_bytes = self.solid_cache_bytes.saturating_add(len);
+        while self.solid_cache_bytes > self.max_solid_cache_bytes {
+            let oldest_blk = self
+                .solid_block_cache
+                .iter()
+                .min_by_key(|(_, (_, t))| *t)
+                .map(|(&k, (_, t))| (k, *t));
+            let oldest_frm = self
+                .solid_frame_cache
+                .iter()
+                .min_by_key(|(_, (_, t))| *t)
+                .map(|(&k, (_, t))| (k, *t));
+            match (oldest_blk, oldest_frm) {
+                (Some((bk, bt)), Some((fk, ft))) => {
+                    if bt <= ft {
+                        if let Some((evicted, _)) = self.solid_block_cache.remove(&bk) {
+                            self.solid_cache_bytes =
+                                self.solid_cache_bytes.saturating_sub(evicted.len());
+                        }
+                    } else if let Some((evicted, _)) = self.solid_frame_cache.remove(&fk) {
+                        self.solid_cache_bytes =
+                            self.solid_cache_bytes.saturating_sub(evicted.len());
+                    }
+                }
+                (Some((bk, _)), None) => {
+                    if let Some((evicted, _)) = self.solid_block_cache.remove(&bk) {
+                        self.solid_cache_bytes =
+                            self.solid_cache_bytes.saturating_sub(evicted.len());
+                    }
+                }
+                (None, Some((fk, _))) => {
+                    if let Some((evicted, _)) = self.solid_frame_cache.remove(&fk) {
+                        self.solid_cache_bytes =
+                            self.solid_cache_bytes.saturating_sub(evicted.len());
+                    }
+                }
+                (None, None) => break,
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct RemoteChunkLoc {
+    /// Bit 31 (`SOLID_PACK_BIT`) set => chunk lives inside a remote solid Zstd block at `offset`
+    /// in `pack_(pack_id & !SOLID_PACK_BIT).tpak`, with `comp_len` storing `inner_off` inside
+    /// the decompressed solid block and `raw_len` storing the chunk's raw byte length.
+    /// Bit 31 clear => standalone chunk record at `offset` with `comp_len` payload bytes.
+    pack_id: u32,
+    offset: u64,
+    raw_len: u32,
+    comp_len: u32,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct RemoteSolidBlockLoc {
+    offset: u64,
+    block_raw_len: u32,
+    block_comp_len: u32,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct RemoteDagLoc {
+    pack_id: u32,
+    offset: u64,
+}
+
+/// Maximum cached remote `DagNode` entries per `RemotePackDirectory` (~5 MiB ceiling).
+const REMOTE_DAG_CACHE_MAX_ENTRIES: usize = 65_536;
+/// Maximum contiguous byte span prefetched around a cold remote `DagNode` (`64 KiB`).
+const REMOTE_DAG_PREFETCH_MAX_BYTES: u64 = 64 * 1024;
+/// Maximum parallel pack / `.tidx` worker threads during cold remote Merkle hydration.
+const REMOTE_MERKLE_PARALLEL_CONCURRENCY: usize = 16;
+
+#[derive(Default)]
+struct RemotePackRefreshState {
+    in_flight: bool,
+    generation: u64,
+    last_loaded: usize,
+}
+
+#[derive(Default)]
+struct RemotePackRefreshGate {
+    state: Mutex<RemotePackRefreshState>,
+    condvar: Condvar,
+}
+
+struct RefreshFlightGuard<'a> {
+    gate: &'a RemotePackRefreshGate,
+    completed_loaded: Option<usize>,
+}
+
+impl Drop for RefreshFlightGuard<'_> {
+    fn drop(&mut self) {
+        let mut st = self
+            .gate
+            .state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        st.in_flight = false;
+        st.generation = st.generation.wrapping_add(1);
+        st.last_loaded = self.completed_loaded.unwrap_or(0);
+        self.gate.condvar.notify_all();
+    }
+}
+
+fn spawn_remote_pack_dir_prewarm_impl(
+    remote_store: &Option<(Arc<dyn ObjectStore>, String)>,
+    remote_packs: &Arc<RwLock<RemotePackDirectory>>,
+    remote_refresh_gate: &Arc<RemotePackRefreshGate>,
+    remote_prewarm_started: &Arc<AtomicBool>,
+    shutdown: &Arc<AtomicBool>,
+    prelisted_tidx_keys: Option<Vec<(u32, String)>>,
+) {
+    let Some((store, prefix)) = remote_store.as_ref() else {
+        return;
+    };
+    if shutdown.load(Ordering::Acquire) {
+        return;
+    }
+    if remote_prewarm_started
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+    let dir_weak: Weak<RwLock<RemotePackDirectory>> = Arc::downgrade(remote_packs);
+    let gate_weak: Weak<RemotePackRefreshGate> = Arc::downgrade(remote_refresh_gate);
+    let shutdown_bg = Arc::clone(shutdown);
+    let store_bg = Arc::clone(store);
+    let prefix_bg = prefix.clone();
+    let spawn_res = std::thread::Builder::new()
+        .name("trajectdb-merkle-prewarm".into())
+        .spawn(move || {
+            if shutdown_bg.load(Ordering::Acquire) {
+                return;
+            }
+            let (Some(dir_lock), Some(gate)) = (dir_weak.upgrade(), gate_weak.upgrade()) else {
+                return;
+            };
+            let _ = refresh_remote_pack_dir_inner(
+                &dir_lock,
+                &gate,
+                store_bg.as_ref(),
+                &prefix_bg,
+                prelisted_tidx_keys,
+                Some(&shutdown_bg),
+                true,
+            );
+        });
+    if spawn_res.is_err() {
+        remote_prewarm_started.store(false, Ordering::Release);
+    }
+}
+
+#[derive(Default)]
+struct RemotePackDirectory {
+    loaded_pack_ids: HashSet<u32>,
+    chunks: HashMap<Hash256, RemoteChunkLoc>,
+    nodes: HashMap<Hash256, RemoteDagLoc>,
+    /// `(real_pack_id, block_offset) -> (block_raw_len, block_comp_len)` for MTIX v2 solid blocks.
+    solid_blocks: HashMap<(u32, u64), (u32, u32)>,
+    /// Sorted DAG record byte offsets per remote pack for single-RTT contiguous DAG window prefetch.
+    pack_dag_offsets: HashMap<u32, Vec<u64>>,
+    /// Bounded cache of CRC-verified remote `DagNode`s so repeated cold prefix walks hit RAM in O(1).
+    dag_cache: HashMap<Hash256, DagNode>,
+}
+
+impl RemotePackDirectory {
+    fn insert_pack(
+        &mut self,
+        pid: u32,
+        chunk_locs: Vec<(Hash256, RemoteChunkLoc)>,
+        dag_locs: Vec<(Hash256, RemoteDagLoc)>,
+        solid_blocks: Vec<RemoteSolidBlockLoc>,
+    ) {
+        if !self.loaded_pack_ids.insert(pid) {
+            return;
+        }
+        for sb in solid_blocks {
+            self.solid_blocks
+                .insert((pid, sb.offset), (sb.block_raw_len, sb.block_comp_len));
+        }
+        for (h, loc) in chunk_locs {
+            self.chunks.insert(h, loc);
+        }
+        let mut dag_offsets = Vec::with_capacity(dag_locs.len());
+        for (h, loc) in dag_locs {
+            dag_offsets.push(loc.offset);
+            self.nodes.insert(h, loc);
+        }
+        dag_offsets.sort_unstable();
+        dag_offsets.dedup();
+        if !dag_offsets.is_empty() {
+            self.pack_dag_offsets.insert(pid, dag_offsets);
+        }
+    }
+}
+
+/// Lock-free (with respect to `DbInner`) cloneable handle for hydrating spans from local packfiles,
+/// bounded disk-backed Merkle indexes, or remote S3 ObjectStore WITHOUT holding the global database lock!
+#[derive(Clone)]
+pub struct MerkleReadHandle {
+    dir: PathBuf,
+    index: Arc<RwLock<MerkleReadIndex>>,
+    chunk_disk_idx: Arc<DiskHashIndex<CHUNK_LOC_VSIZE>>,
+    node_disk_idx: Arc<DiskHashIndex<DAG_NODE_VSIZE>>,
+    key_ring: Option<KeyRing>,
+    remote_store: Option<(Arc<dyn ObjectStore>, String)>,
+    remote_packs: Arc<RwLock<RemotePackDirectory>>,
+    remote_refresh_gate: Arc<RemotePackRefreshGate>,
+    remote_prewarm_started: Arc<AtomicBool>,
+    shutdown: Arc<AtomicBool>,
+}
+
+impl MerkleReadHandle {
+    /// Lock-free O(1) check whether a chunk hash is already persisted or staged (used by parallel Phase 1 ingest!).
+    pub fn contains_chunk_fast(&self, hash: &Hash256) -> Result<bool> {
+        {
+            let idx = self
+                .index
+                .read()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            if idx.staged_index.contains_key(hash) || idx.chunks.contains_key(hash) {
+                return Ok(true);
+            }
+        }
+        self.chunk_disk_idx.contains(&hash.0)
+    }
+
+    pub fn has_remote_store(&self) -> bool {
+        self.remote_store.is_some()
+    }
+
+    /// Idempotently spawn a non-blocking background thread to pre-warm the remote Merkle
+    /// `pack_*.tidx` directory so the first cold query avoids listing and fetching `.tidx` files.
+    pub fn spawn_remote_pack_dir_prewarm(&self) {
+        spawn_remote_pack_dir_prewarm_impl(
+            &self.remote_store,
+            &self.remote_packs,
+            &self.remote_refresh_gate,
+            &self.remote_prewarm_started,
+            &self.shutdown,
+            None,
+        );
+    }
+
+    pub fn key_ring_clone(&self) -> Option<KeyRing> {
+        self.key_ring.clone()
+    }
+
+    /// Cumulative uncompressed bytes decompressed from solid/seekable Merkle blocks.
+    pub fn solid_bytes_decompressed(&self) -> u64 {
+        self.index
+            .read()
+            .map(|g| g.solid_bytes_decompressed.load(Ordering::Relaxed))
+            .unwrap_or(0)
+    }
+
+    /// Cumulative individual `64 KiB` `ZDF2` seekable frames decompressed.
+    pub fn dict_frames_decompressed(&self) -> u64 {
+        self.index
+            .read()
+            .map(|g| g.dict_frames_decompressed.load(Ordering::Relaxed))
+            .unwrap_or(0)
+    }
+
+    /// Cumulative payload chunk reads issued via `read_blob` / `read_blobs_batch` (0 for DAG-only metadata walks).
+    pub fn chunk_reads(&self) -> u64 {
+        self.index
+            .read()
+            .map(|g| g.chunk_reads.load(Ordering::Relaxed))
+            .unwrap_or(0)
+    }
+
+    /// Clear in-RAM solid-block, `ZDF2` metadata, `ZDF2` frame, and blob LRU caches (used by cold
+    /// point-read benchmarks & integration tests to verify true zero-cache seekable reads).
+    pub fn clear_solid_caches(&self) {
+        if let Ok(mut idx) = self.index.write() {
+            idx.blob_cache.clear();
+            idx.cache_bytes = 0;
+            idx.solid_block_cache.clear();
+            idx.dict_meta_cache.clear();
+            idx.solid_frame_cache.clear();
+            idx.solid_cache_bytes = 0;
+            idx.solid_bytes_decompressed.store(0, Ordering::Relaxed);
+            idx.dict_frames_decompressed.store(0, Ordering::Relaxed);
+            idx.chunk_reads.store(0, Ordering::Relaxed);
+        }
+    }
+
+    /// O(1) packfile location lookup `(real_pack_id, block_offset)` for locality-sorted scans
+    /// (e.g., sorting `.tidx` FST span indexing by solid-block offset so every 4 MiB Zstd block
+    /// is decompressed at most once!).
+    pub fn chunk_pack_location(&self, hash: Hash256) -> Option<(u32, u64)> {
+        self.lookup_chunk_location(hash)
+            .ok()
+            .flatten()
+            .map(|loc| (loc.pack_id & !SOLID_PACK_BIT, loc.offset))
+    }
+
+    /// O(1) ZERO-I/O lower-bound check for large-chunk FastCDC `FM01` manifests (`ATTR_CDC_*`):
+    /// since every chunk except the last is `>= FASTCDC_LARGE_MIN_CHUNK` (16 KiB), a manifest of
+    /// length `16 + 32 * N` guarantees raw length `>= (N - 1) * 16_384 + 1`. Returns `true`
+    /// immediately WITHOUT reading or decompressing any solid block when that lower bound exceeds `max_bytes`!
+    pub fn fastcdc_large_manifest_exceeds(&self, blob_hash: &Hash256, max_bytes: usize) -> bool {
+        let Ok(Some(mlen)) = self.blob_raw_len(*blob_hash) else {
+            return false;
+        };
+        let mlen = mlen as usize;
+        if mlen < 16 || !(mlen - 16).is_multiple_of(32) {
+            return false;
+        }
+        let n_chunks = (mlen - 16) / 32;
+        n_chunks >= 2 && (n_chunks - 1).saturating_mul(FASTCDC_LARGE_MIN_CHUNK) >= max_bytes
+    }
+
+    fn lookup_chunk_location(&self, hash: Hash256) -> Result<Option<ChunkLocation>> {
+        let hot = self
+            .index
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?
+            .chunks
+            .get(&hash)
+            .copied();
+        if hot.is_some() {
+            return Ok(hot);
+        }
+        if let Some(raw) = self.chunk_disk_idx.get(&hash.0)? {
+            return Ok(Some(ChunkLocation::decode_fixed(&raw)));
+        }
+        Ok(None)
+    }
+
+    /// Verify sentinel, CRC32C, KMS AEAD downgrade protection, and Zstd-decompress a complete
+    /// on-disk / remote solid block record (`[44-byte header][TOC][compressed payload]`).
+    fn decode_solid_block_bytes(&self, label: &str, buf: &[u8]) -> Result<Vec<u8>> {
+        if buf.len() < 48 {
+            return Err(DbError::Corruption(format!("{label}: truncated solid block")));
+        }
+        if buf[0..32] != SOLID_BLOCK_SENTINEL {
+            return Err(DbError::Corruption(format!(
+                "{label}: invalid solid block sentinel"
+            )));
+        }
+        let block_raw_len = u32::from_le_bytes(buf[32..36].try_into().unwrap()) as usize;
+        let payload_len = u32::from_le_bytes(buf[36..40].try_into().unwrap()) as usize;
+        let stored_crc = u32::from_le_bytes(buf[40..44].try_into().unwrap());
+        if block_raw_len > MAX_SOLID_BLOCK_RAW_BYTES {
+            return Err(DbError::Corruption(format!(
+                "{label}: solid block raw_len {block_raw_len} exceeds safety cap {MAX_SOLID_BLOCK_RAW_BYTES}"
+            )));
+        }
+        if payload_len < 4 || 44 + payload_len != buf.len() {
+            return Err(DbError::Corruption(format!(
+                "{label}: solid block payload length mismatch ({} vs {})",
+                buf.len(),
+                44 + payload_len
+            )));
+        }
+        let payload = &buf[44..];
+        if crc32c(payload) != stored_crc {
+            return Err(DbError::Corruption(format!("{label}: solid block CRC32C mismatch")));
+        }
+        let toc_count = u32::from_le_bytes(payload[0..4].try_into().unwrap()) as usize;
+        let toc_bytes = toc_count
+            .checked_mul(40)
+            .and_then(|v| v.checked_add(4))
+            .ok_or_else(|| DbError::Corruption("solid block TOC overflow".into()))?;
+        if toc_bytes > payload.len() {
+            return Err(DbError::Corruption("solid block TOC truncated".into()));
+        }
+        let aad = if toc_count > 0 {
+            let mut a = [0u8; 32];
+            a.copy_from_slice(&payload[4..36]);
+            a
+        } else {
+            SOLID_BLOCK_SENTINEL
+        };
+        let comp = &payload[toc_bytes..];
+        let decrypted: Vec<u8>;
+        let zstd_slice: &[u8] = if let Some(kr) = self.key_ring.as_ref() {
+            if !crate::crypto::aead::is_aead_envelope(comp) {
+                return Err(DbError::Corruption(
+                    "plaintext solid Merkle block rejected while KMS KeyRing is configured (downgrade protection)".into(),
+                ));
+            }
+            decrypted = kr.decrypt(&aad, comp)?;
+            &decrypted
+        } else if crate::crypto::aead::is_aead_envelope(comp) {
+            return Err(DbError::Corruption(
+                "solid Merkle block is AEAD-encrypted but no KMS KeyRing was configured".into(),
+            ));
+        } else {
+            comp
+        };
+        if block_raw_len == 0 {
+            Ok(Vec::new())
+        } else {
+            let decoded = zstd::bulk::decompress(zstd_slice, block_raw_len)
+                .map_err(|e| DbError::Corruption(format!("solid Merkle Zstd decode error: {e}")))?;
+            if decoded.len() != block_raw_len {
+                return Err(DbError::Corruption(format!(
+                    "solid Merkle decoded length {} != expected {block_raw_len}",
+                    decoded.len()
+                )));
+            }
+            Ok(decoded)
+        }
+    }
+
+    fn slice_solid_block(block: &[u8], hash: Hash256, inner_off: usize, raw_len: usize) -> Result<Vec<u8>> {
+        let end = inner_off
+            .checked_add(raw_len)
+            .ok_or_else(|| DbError::Corruption("solid Merkle chunk slice overflow".into()))?;
+        if end > block.len() {
+            return Err(DbError::Corruption(format!(
+                "solid Merkle chunk {} slice {}..{} exceeds block len {}",
+                hash.to_hex(),
+                inner_off,
+                end,
+                block.len()
+            )));
+        }
+        Ok(block[inner_off..end].to_vec())
+    }
+
+    fn slice_seekable_frame(
+        frame: &[u8],
+        f: &SeekableFrameEntry,
+        hash: Hash256,
+        inner_off: usize,
+        raw_len: usize,
+    ) -> Result<Vec<u8>> {
+        let rel = inner_off.checked_sub(f.raw_start as usize).ok_or_else(|| {
+            DbError::Corruption(format!(
+                "ZDF2 chunk {} inner_off {inner_off} < frame raw_start {}",
+                hash.to_hex(),
+                f.raw_start
+            ))
+        })?;
+        let end = rel
+            .checked_add(raw_len)
+            .ok_or_else(|| DbError::Corruption("ZDF2 chunk slice overflow".into()))?;
+        if end > frame.len() {
+            return Err(DbError::Corruption(format!(
+                "ZDF2 chunk {} slice {rel}..{end} exceeds frame len {}",
+                hash.to_hex(),
+                frame.len()
+            )));
+        }
+        Ok(frame[rel..end].to_vec())
+    }
+
+    /// Point-read ONE chunk from a local solid block (`SOLID_BLOCK_SENTINEL` v1 OR `ZDF2`
+    /// trained-dictionary `64 KiB` seekable-frame v2). For `ZDF2`, reads & decompresses ONLY the
+    /// single `64 KiB` frame containing `inner_off` instead of the full `8–16 MiB` block!
+    fn read_solid_chunk(
+        &self,
+        real_pack_id: u32,
+        block_offset: u64,
+        hash: Hash256,
+        inner_off: usize,
+        raw_len: usize,
+    ) -> Result<Vec<u8>> {
+        let block_key = (real_pack_id, block_offset);
+        let cached_meta: Option<Arc<SeekableDictBlockMeta>> = {
+            let idx = self
+                .index
+                .read()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            if let Some((blk, _)) = idx.solid_block_cache.get(&block_key) {
+                return Self::slice_solid_block(blk, hash, inner_off, raw_len);
+            }
+            if let Some((meta, _)) = idx.dict_meta_cache.get(&block_key) {
+                if let Some(fi) = meta.find_frame(inner_off as u32)
+                    && let Some((frm, _)) =
+                        idx.solid_frame_cache
+                            .get(&(real_pack_id, block_offset, fi as u32))
+                {
+                    return Self::slice_seekable_frame(frm, &meta.frames[fi], hash, inner_off, raw_len);
+                }
+                Some(Arc::clone(meta))
+            } else {
+                None
+            }
+        };
+
+        let label = format!("pack_{real_pack_id:06}.pak@{block_offset}");
+        let mut f = File::open(pack_path(&self.dir, real_pack_id))?;
+
+        let meta = if let Some(m) = cached_meta {
+            m
+        } else {
+            f.seek(SeekFrom::Start(block_offset))?;
+            let mut hdr = [0u8; 44];
+            f.read_exact(&mut hdr)?;
+            let block_raw_len = u32::from_le_bytes(hdr[32..36].try_into().unwrap());
+            let payload_len = u32::from_le_bytes(hdr[36..40].try_into().unwrap()) as usize;
+            if payload_len > MAX_SOLID_BLOCK_RAW_BYTES.saturating_add(16 * 1024 * 1024) {
+                return Err(DbError::Corruption(format!(
+                    "{label} solid block payload_len {payload_len} exceeds safety cap"
+                )));
+            }
+            if hdr[0..32] == SOLID_DICT_BLOCK_SENTINEL {
+                if payload_len < ZDF2_HEADER_LEN {
+                    return Err(DbError::Corruption(format!(
+                        "{label}: truncated ZDF2 payload_len {payload_len}"
+                    )));
+                }
+                let mut zhdr = [0u8; ZDF2_HEADER_LEN];
+                f.read_exact(&mut zhdr)?;
+                let frames_rel_off = u32::from_le_bytes(zhdr[8..12].try_into().unwrap()) as usize;
+                if frames_rel_off < ZDF2_HEADER_LEN || frames_rel_off > payload_len {
+                    return Err(DbError::Corruption(format!(
+                        "{label}: invalid ZDF2 frames_rel_off {frames_rel_off} (payload_len={payload_len})"
+                    )));
+                }
+                let mut meta_buf = vec![0u8; frames_rel_off];
+                meta_buf[0..ZDF2_HEADER_LEN].copy_from_slice(&zhdr);
+                if frames_rel_off > ZDF2_HEADER_LEN {
+                    f.read_exact(&mut meta_buf[ZDF2_HEADER_LEN..])?;
+                }
+                let parsed = Arc::new(parse_seekable_dict_meta(
+                    &label,
+                    block_raw_len,
+                    &meta_buf,
+                    self.key_ring.as_ref(),
+                )?);
+                if let Ok(mut idx) = self.index.write() {
+                    idx.dict_meta_cache_insert(block_key, Arc::clone(&parsed));
+                }
+                parsed
+            } else {
+                // Legacy v1 monolithic solid block (`SOLID_BLOCK_SENTINEL`)
+                let mut full = vec![0u8; 44 + payload_len];
+                full[0..44].copy_from_slice(&hdr);
+                f.read_exact(&mut full[44..])?;
+                let raw_block = self.decode_solid_block_bytes(&label, &full)?;
+                let arc_block = Arc::new(raw_block);
+                if let Ok(mut idx) = self.index.write() {
+                    idx.solid_bytes_decompressed
+                        .fetch_add(arc_block.len() as u64, Ordering::Relaxed);
+                    idx.solid_cache_insert(block_key, Arc::clone(&arc_block));
+                }
+                return Self::slice_solid_block(&arc_block, hash, inner_off, raw_len);
+            }
+        };
+
+        let fi = meta.find_frame(inner_off as u32).ok_or_else(|| {
+            DbError::Corruption(format!(
+                "{label}: ZDF2 inner_off {inner_off} outside block_raw_len {}",
+                meta.block_raw_len
+            ))
+        })?;
+        let fe = meta.frames[fi];
+        let frame_abs_off = block_offset
+            .checked_add(44)
+            .and_then(|v| v.checked_add(meta.frames_rel_off as u64))
+            .and_then(|v| v.checked_add(fe.comp_off as u64))
+            .ok_or_else(|| DbError::Corruption(format!("{label}: ZDF2 frame offset overflow")))?;
+        f.seek(SeekFrom::Start(frame_abs_off))?;
+        let mut stored_frame = vec![0u8; fe.comp_len as usize];
+        f.read_exact(&mut stored_frame)?;
+        let decoded_frame = decode_seekable_dict_frame(
+            &label,
+            &meta,
+            fi,
+            &stored_frame,
+            self.key_ring.as_ref(),
+        )?;
+        let arc_frame = Arc::new(decoded_frame);
+        if let Ok(mut idx) = self.index.write() {
+            idx.solid_bytes_decompressed
+                .fetch_add(arc_frame.len() as u64, Ordering::Relaxed);
+            idx.dict_frames_decompressed.fetch_add(1, Ordering::Relaxed);
+            idx.solid_frame_cache_insert((real_pack_id, block_offset, fi as u32), Arc::clone(&arc_frame));
+        }
+        Self::slice_seekable_frame(&arc_frame, &fe, hash, inner_off, raw_len)
+    }
+
+    /// Point-read ONE chunk from a remote Cold-S3/GCS `.tpak` solid block (`SOLID_BLOCK_SENTINEL` v1
+    /// OR `ZDF2` seekable trained-dictionary v2). For `ZDF2`, fetches ONLY the `~30 KiB` metadata
+    /// once (cached) + the single `~4–8 KiB` target frame instead of downloading `8–16 MiB`!
+    #[allow(clippy::too_many_arguments)]
+    fn read_remote_solid_chunk(
+        &self,
+        store: &dyn ObjectStore,
+        prefix: &str,
+        real_pack_id: u32,
+        block_offset: u64,
+        hash: Hash256,
+        inner_off: usize,
+        raw_len: usize,
+    ) -> Result<Vec<u8>> {
+        let cache_key = (real_pack_id | SOLID_PACK_BIT, block_offset);
+        let cached_meta: Option<Arc<SeekableDictBlockMeta>> = {
+            let idx = self
+                .index
+                .read()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            if let Some((blk, _)) = idx.solid_block_cache.get(&cache_key) {
+                return Self::slice_solid_block(blk, hash, inner_off, raw_len);
+            }
+            if let Some((meta, _)) = idx.dict_meta_cache.get(&cache_key) {
+                if let Some(fi) = meta.find_frame(inner_off as u32)
+                    && let Some((frm, _)) = idx.solid_frame_cache.get(&(
+                        real_pack_id | SOLID_PACK_BIT,
+                        block_offset,
+                        fi as u32,
+                    ))
+                {
+                    return Self::slice_seekable_frame(frm, &meta.frames[fi], hash, inner_off, raw_len);
+                }
+                Some(Arc::clone(meta))
+            } else {
+                None
+            }
+        };
+
+        let tpak_key = remote_pack_key(prefix, real_pack_id);
+        let label = format!("{tpak_key}@{block_offset}");
+
+        if let Some(meta) = cached_meta {
+            let fi = meta.find_frame(inner_off as u32).ok_or_else(|| {
+                DbError::Corruption(format!(
+                    "{label}: ZDF2 inner_off {inner_off} outside block_raw_len {}",
+                    meta.block_raw_len
+                ))
+            })?;
+            let fe = meta.frames[fi];
+            let fetched_remote: Vec<u8>;
+            let stored_frame: &[u8] = if let Some(ref cf) = meta.compressed_frames
+                && (fe.comp_off as usize)
+                    .checked_add(fe.comp_len as usize)
+                    .is_some_and(|end| end <= cf.len())
+            {
+                &cf[fe.comp_off as usize..(fe.comp_off as usize + fe.comp_len as usize)]
+            } else if fe.comp_len == 0 {
+                &[]
+            } else {
+                let frame_abs_off = block_offset
+                    .checked_add(44)
+                    .and_then(|v| v.checked_add(meta.frames_rel_off as u64))
+                    .and_then(|v| v.checked_add(fe.comp_off as u64))
+                    .ok_or_else(|| {
+                        DbError::Corruption(format!("{label}: ZDF2 frame offset overflow"))
+                    })?;
+                fetched_remote = store.get_range(
+                    &tpak_key,
+                    frame_abs_off,
+                    frame_abs_off + (fe.comp_len as u64) - 1,
+                )?;
+                &fetched_remote
+            };
+            let decoded_frame = decode_seekable_dict_frame(
+                &label,
+                &meta,
+                fi,
+                stored_frame,
+                self.key_ring.as_ref(),
+            )?;
+            let arc_frame = Arc::new(decoded_frame);
+            if let Ok(mut idx) = self.index.write() {
+                idx.solid_bytes_decompressed
+                    .fetch_add(arc_frame.len() as u64, Ordering::Relaxed);
+                idx.dict_frames_decompressed.fetch_add(1, Ordering::Relaxed);
+                idx.solid_frame_cache_insert(
+                    (real_pack_id | SOLID_PACK_BIT, block_offset, fi as u32),
+                    Arc::clone(&arc_frame),
+                );
+            }
+            return Self::slice_seekable_frame(&arc_frame, &fe, hash, inner_off, raw_len);
+        }
+
+        let mut dims = self
+            .remote_packs
+            .read()
+            .ok()
+            .and_then(|g| g.solid_blocks.get(&(real_pack_id, block_offset)).copied());
+        if dims.is_none() {
+            dims = refresh_remote_pack_dir_for_miss(
+                &self.remote_packs,
+                &self.remote_refresh_gate,
+                store,
+                prefix,
+                |g| g.solid_blocks.get(&(real_pack_id, block_offset)).copied(),
+            );
+        }
+        let (block_raw_len, block_comp_len) = dims.ok_or_else(|| {
+            DbError::Corruption(format!(
+                "remote solid block pack_{real_pack_id:08}.tpak@{block_offset} missing metadata in .tidx"
+            ))
+        })?;
+        let rec_len = 44u64
+            .checked_add(block_comp_len as u64)
+            .ok_or_else(|| DbError::Corruption("remote solid block length overflow".into()))?;
+        let prefetch_len = if rec_len <= REMOTE_COMPRESSED_CACHE_MAX_BYTES {
+            rec_len
+        } else {
+            rec_len.min(REMOTE_DICT_PREFETCH_BYTES)
+        };
+        let mut buf = store.get_range(&tpak_key, block_offset, block_offset + prefetch_len - 1)?;
+        if buf.len() < 44 {
+            return Err(DbError::Corruption(format!(
+                "{label}: truncated remote solid block header"
+            )));
+        }
+
+        if buf[0..32] == SOLID_DICT_BLOCK_SENTINEL {
+            if buf.len() < 44 + ZDF2_HEADER_LEN {
+                return Err(DbError::Corruption(format!(
+                    "{label}: truncated remote ZDF2 header"
+                )));
+            }
+            let frames_rel_off = u32::from_le_bytes(buf[44 + 8..44 + 12].try_into().unwrap()) as usize;
+            let meta_end_in_rec = 44usize
+                .checked_add(frames_rel_off)
+                .ok_or_else(|| DbError::Corruption(format!("{label}: ZDF2 frames_rel_off overflow")))?;
+            if meta_end_in_rec as u64 > rec_len {
+                return Err(DbError::Corruption(format!(
+                    "{label}: ZDF2 frames_rel_off {frames_rel_off} exceeds block_comp_len {block_comp_len}"
+                )));
+            }
+            if meta_end_in_rec > buf.len() {
+                let tail_start = block_offset + (buf.len() as u64);
+                let tail_end = block_offset + (meta_end_in_rec as u64) - 1;
+                let extra = store.get_range(&tpak_key, tail_start, tail_end)?;
+                buf.extend_from_slice(&extra);
+            }
+            let mut meta_owned = parse_seekable_dict_meta(
+                &label,
+                block_raw_len,
+                &buf[44..meta_end_in_rec],
+                self.key_ring.as_ref(),
+            )?;
+            if buf.len() as u64 == rec_len && rec_len <= REMOTE_COMPRESSED_CACHE_MAX_BYTES {
+                let toc_rel_off =
+                    u32::from_le_bytes(buf[44 + 12..44 + 16].try_into().unwrap()) as usize;
+                let frames_end = 44usize.saturating_add(toc_rel_off).min(buf.len());
+                if frames_end >= meta_end_in_rec {
+                    meta_owned.compressed_frames =
+                        Some(Arc::new(buf[meta_end_in_rec..frames_end].to_vec()));
+                }
+            }
+            let meta = Arc::new(meta_owned);
+            if let Ok(mut idx) = self.index.write() {
+                idx.dict_meta_cache_insert(cache_key, Arc::clone(&meta));
+            }
+            let fi = meta.find_frame(inner_off as u32).ok_or_else(|| {
+                DbError::Corruption(format!(
+                    "{label}: ZDF2 inner_off {inner_off} outside block_raw_len {block_raw_len}"
+                ))
+            })?;
+            let fe = meta.frames[fi];
+            let f_rec_start = meta_end_in_rec
+                .checked_add(fe.comp_off as usize)
+                .ok_or_else(|| DbError::Corruption(format!("{label}: ZDF2 frame start overflow")))?;
+            let f_rec_end = f_rec_start
+                .checked_add(fe.comp_len as usize)
+                .ok_or_else(|| DbError::Corruption(format!("{label}: ZDF2 frame end overflow")))?;
+            let fetched_frame: Vec<u8>;
+            let frame_slice: &[u8] = if f_rec_end <= buf.len() {
+                &buf[f_rec_start..f_rec_end]
+            } else {
+                let abs_start = block_offset + (f_rec_start as u64);
+                let abs_end = block_offset + (f_rec_end as u64) - 1;
+                fetched_frame = store.get_range(&tpak_key, abs_start, abs_end)?;
+                &fetched_frame
+            };
+            let decoded_frame = decode_seekable_dict_frame(
+                &label,
+                &meta,
+                fi,
+                frame_slice,
+                self.key_ring.as_ref(),
+            )?;
+            let arc_frame = Arc::new(decoded_frame);
+            if let Ok(mut idx) = self.index.write() {
+                idx.solid_bytes_decompressed
+                    .fetch_add(arc_frame.len() as u64, Ordering::Relaxed);
+                idx.dict_frames_decompressed.fetch_add(1, Ordering::Relaxed);
+                idx.solid_frame_cache_insert(
+                    (real_pack_id | SOLID_PACK_BIT, block_offset, fi as u32),
+                    Arc::clone(&arc_frame),
+                );
+            }
+            return Self::slice_seekable_frame(&arc_frame, &fe, hash, inner_off, raw_len);
+        }
+
+        // Legacy v1 monolithic remote solid block (`SOLID_BLOCK_SENTINEL`)
+        if (buf.len() as u64) < rec_len {
+            let tail_start = block_offset + (buf.len() as u64);
+            let tail_end = block_offset + rec_len - 1;
+            let rest = store.get_range(&tpak_key, tail_start, tail_end)?;
+            buf.extend_from_slice(&rest);
+        }
+        let raw_block = self.decode_solid_block_bytes(&label, &buf)?;
+        if raw_block.len() != block_raw_len as usize {
+            return Err(DbError::Corruption(format!(
+                "{label} decoded len {} != expected {block_raw_len}",
+                raw_block.len()
+            )));
+        }
+        let arc_block = Arc::new(raw_block);
+        if let Ok(mut idx) = self.index.write() {
+            idx.solid_bytes_decompressed
+                .fetch_add(arc_block.len() as u64, Ordering::Relaxed);
+            idx.solid_cache_insert(cache_key, Arc::clone(&arc_block));
+        }
+        Self::slice_solid_block(&arc_block, hash, inner_off, raw_len)
+    }
+
+    pub fn get_dag_node(&self, hash: Hash256) -> Result<Option<DagNode>> {
+        let hot = self
+            .index
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?
+            .nodes
+            .get(&hash)
+            .copied();
+        if hot.is_some() {
+            return Ok(hot);
+        }
+        if let Some(raw) = self.node_disk_idx.get(&hash.0)? {
+            return Ok(Some(DagNode::decode_fixed(hash, &raw)?));
+        }
+        Ok(None)
+    }
+
+    fn decode_chunk_bytes(&self, hash: Hash256, raw_len: u32, stored_crc: u32, comp: &[u8]) -> Result<Vec<u8>> {
+        if crc32c(comp) != stored_crc {
+            return Err(DbError::Corruption(format!(
+                "chunk {} CRC32C mismatch on read",
+                hash.to_hex()
+            )));
+        }
+        let decrypted: Vec<u8>;
+        let lz4_bytes: &[u8] = if let Some(kr) = self.key_ring.as_ref() {
+            if !crate::crypto::aead::is_aead_envelope(comp) {
+                return Err(DbError::Corruption(format!(
+                    "plaintext Merkle chunk {} rejected while KMS KeyRing is configured (downgrade protection)",
+                    hash.to_hex()
+                )));
+            }
+            decrypted = kr.decrypt(&hash.0, comp)?;
+            &decrypted
+        } else if crate::crypto::aead::is_aead_envelope(comp) {
+            return Err(DbError::Corruption(
+                "Merkle chunk is AEAD-encrypted but no KMS KeyRing was configured".into(),
+            ));
+        } else {
+            comp
+        };
+        decode_chunk_payload(lz4_bytes, raw_len as usize).map_err(|e| match e {
+            DbError::Corruption(msg) => {
+                DbError::Corruption(format!("chunk {}: {msg}", hash.to_hex()))
+            }
+            other => other,
+        })
+    }
+
+    fn decode_remote_chunk_record(&self, hash: Hash256, buf: &[u8]) -> Result<Vec<u8>> {
+        if buf.len() < 44 || &buf[0..32] != hash.0.as_slice() {
+            return Err(DbError::Corruption(format!(
+                "remote Merkle chunk {} header/hash mismatch",
+                hash.to_hex()
+            )));
+        }
+        let rlen = u32::from_le_bytes(buf[32..36].try_into().unwrap());
+        let clen = u32::from_le_bytes(buf[36..40].try_into().unwrap()) as usize;
+        let scrc = u32::from_le_bytes(buf[40..44].try_into().unwrap());
+        if 44 + clen != buf.len() {
+            return Err(DbError::Corruption(format!(
+                "remote Merkle chunk {} truncated",
+                hash.to_hex()
+            )));
+        }
+        self.decode_chunk_bytes(hash, rlen, scrc, &buf[44..])
+    }
+
+    /// Batch-hydrate multiple content-addressed blobs in exact caller order.
+    ///
+    /// In cold `--object-store-primary` mode (no local `.pak` files), groups remote chunks by
+    /// `.tpak` packfile, issues coalesced + parallel `store.get_ranges_coalesced(...)` calls per
+    /// pack, and fans out across distinct packfiles in parallel via `std::thread::scope` over
+    /// pooled TLS 1.3 keep-alive connections!
+    pub fn read_blobs_batch(&self, hashes: &[Hash256]) -> Result<Vec<Vec<u8>>> {
+        if hashes.is_empty() {
+            return Ok(Vec::new());
+        }
+        if hashes.len() == 1 {
+            return Ok(vec![self.read_blob(hashes[0])?]);
+        }
+
+        let mut results: Vec<Option<Vec<u8>>> = vec![None; hashes.len()];
+        let mut pending: HashMap<Hash256, Vec<usize>> = HashMap::new();
+        let mut local_locs: Vec<(Hash256, ChunkLocation)> = Vec::new();
+        let mut disk_or_remote: Vec<Hash256> = Vec::new();
+
+        // Pass 1: resolve hot staged/cached blobs under ONE read lock.
+        {
+            let idx = self
+                .index
+                .read()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            idx.chunk_reads
+                .fetch_add(hashes.len() as u64, Ordering::Relaxed);
+            for (i, &h) in hashes.iter().enumerate() {
+                if let Some(&(off, len)) = idx.staged_index.get(&h) {
+                    results[i] = Some(idx.staged_raw[off..off + len].to_vec());
+                    continue;
+                }
+                if let Some((cached, _)) = idx.blob_cache.get(&h) {
+                    results[i] = Some(cached.clone());
+                    continue;
+                }
+                let slots = pending.entry(h).or_default();
+                if slots.is_empty() {
+                    if let Some(&loc) = idx.chunks.get(&h) {
+                        local_locs.push((h, loc));
+                    } else {
+                        disk_or_remote.push(h);
+                    }
+                }
+                slots.push(i);
+            }
+        }
+
+        // Pass 2: check bounded disk hash index for any non-RAM local entries.
+        let mut remote_missing: Vec<Hash256> = Vec::new();
+        for h in disk_or_remote {
+            if let Some(raw) = self.chunk_disk_idx.get(&h.0)? {
+                local_locs.push((h, ChunkLocation::decode_fixed(&raw)));
+            } else {
+                remote_missing.push(h);
+            }
+        }
+
+        // Pass 3: hydrate local packfile blobs sorted by (pack_id, offset) for solid-block locality.
+        if !local_locs.is_empty() {
+            local_locs.sort_unstable_by_key(|(_, loc)| (loc.pack_id & !SOLID_PACK_BIT, loc.offset));
+            for (h, _) in local_locs {
+                let blob = self.read_blob(h)?;
+                if let Some(slots) = pending.remove(&h) {
+                    for idx in slots {
+                        results[idx] = Some(blob.clone());
+                    }
+                }
+            }
+        }
+
+        // Pass 4: cold remote `.tpak` coalesced + parallel batch hydration!
+        if !remote_missing.is_empty() {
+            let Some((ref store, ref prefix)) = self.remote_store else {
+                return Err(DbError::NotFound(format!(
+                    "chunk {}",
+                    remote_missing[0].to_hex()
+                )));
+            };
+
+            let mut loc_map: Vec<(Hash256, Option<RemoteChunkLoc>)> = {
+                let g = self
+                    .remote_packs
+                    .read()
+                    .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                remote_missing
+                    .iter()
+                    .map(|&h| (h, g.chunks.get(&h).copied()))
+                    .collect()
+            };
+            if loc_map.iter().any(|(_, loc)| loc.is_none()) {
+                let outcome = refresh_remote_pack_dir_inner(
+                    &self.remote_packs,
+                    &self.remote_refresh_gate,
+                    store.as_ref(),
+                    prefix,
+                    None,
+                    None,
+                    false,
+                )
+                .ok();
+                {
+                    let g = self
+                        .remote_packs
+                        .read()
+                        .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                    for (h, loc) in &mut loc_map {
+                        if loc.is_none() {
+                            *loc = g.chunks.get(h).copied();
+                        }
+                    }
+                }
+                if outcome.is_some_and(|o| o.waited_on_existing)
+                    && loc_map.iter().any(|(_, loc)| loc.is_none())
+                {
+                    let _ = refresh_remote_pack_dir_inner(
+                        &self.remote_packs,
+                        &self.remote_refresh_gate,
+                        store.as_ref(),
+                        prefix,
+                        None,
+                        None,
+                        false,
+                    );
+                    let g = self
+                        .remote_packs
+                        .read()
+                        .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                    for (h, loc) in &mut loc_map {
+                        if loc.is_none() {
+                            *loc = g.chunks.get(h).copied();
+                        }
+                    }
+                }
+            }
+
+            let mut by_pack: BTreeMap<u32, Vec<(Hash256, RemoteChunkLoc)>> = BTreeMap::new();
+            let mut legacy_hashes: Vec<Hash256> = Vec::new();
+            for (h, loc) in loc_map {
+                match loc {
+                    Some(rloc) => by_pack
+                        .entry(rloc.pack_id & !SOLID_PACK_BIT)
+                        .or_default()
+                        .push((h, rloc)),
+                    None => legacy_hashes.push(h),
+                }
+            }
+
+            let fetch_pack_entries = |real_pack_id: u32,
+                                      entries: &[(Hash256, RemoteChunkLoc)]|
+             -> Result<Vec<(Hash256, Vec<u8>)>> {
+                let tpak_key = remote_pack_key(prefix, real_pack_id);
+                let mut decoded = Vec::with_capacity(entries.len());
+                let mut standalone: Vec<(Hash256, RemoteChunkLoc)> = Vec::new();
+                // Group uncached solid chunks by `block_offset` so each solid block / `ZDF2` frame
+                // is fetched & decompressed ONCE across the entire batch!
+                let mut solid_by_off: BTreeMap<u64, Vec<(Hash256, usize, usize)>> = BTreeMap::new();
+                type DictFrameGroup = (Arc<SeekableDictBlockMeta>, Vec<(Hash256, usize, usize)>);
+                let mut dict_frames_by_key: BTreeMap<(u64, usize), DictFrameGroup> = BTreeMap::new();
+
+                {
+                    let idx_r = self
+                        .index
+                        .read()
+                        .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                    for &(h, rloc) in entries {
+                        if (rloc.pack_id & SOLID_PACK_BIT) != 0 {
+                            let cache_key = (real_pack_id | SOLID_PACK_BIT, rloc.offset);
+                            if let Some((blk, _)) = idx_r.solid_block_cache.get(&cache_key) {
+                                decoded.push((
+                                    h,
+                                    Self::slice_solid_block(
+                                        blk,
+                                        h,
+                                        rloc.comp_len as usize,
+                                        rloc.raw_len as usize,
+                                    )?,
+                                ));
+                            } else if let Some((meta, _)) = idx_r.dict_meta_cache.get(&cache_key)
+                                && let Some(fi) = meta.find_frame(rloc.comp_len)
+                            {
+                                let fkey = (real_pack_id | SOLID_PACK_BIT, rloc.offset, fi as u32);
+                                if let Some((frm, _)) = idx_r.solid_frame_cache.get(&fkey) {
+                                    decoded.push((
+                                        h,
+                                        Self::slice_seekable_frame(
+                                            frm,
+                                            &meta.frames[fi],
+                                            h,
+                                            rloc.comp_len as usize,
+                                            rloc.raw_len as usize,
+                                        )?,
+                                    ));
+                                } else {
+                                    dict_frames_by_key
+                                        .entry((rloc.offset, fi))
+                                        .or_insert_with(|| (Arc::clone(meta), Vec::new()))
+                                        .1
+                                        .push((h, rloc.comp_len as usize, rloc.raw_len as usize));
+                                }
+                            } else {
+                                solid_by_off.entry(rloc.offset).or_default().push((
+                                    h,
+                                    rloc.comp_len as usize,
+                                    rloc.raw_len as usize,
+                                ));
+                            }
+                        } else {
+                            standalone.push((h, rloc));
+                        }
+                    }
+                }
+
+                type SolidFetchPlan = (u64, u32, u32, Vec<(Hash256, usize, usize)>);
+                let mut solid_blocks_to_fetch: Vec<SolidFetchPlan> =
+                    Vec::with_capacity(solid_by_off.len());
+                if !solid_by_off.is_empty() {
+                    let dims_map: Vec<SolidFetchPlan> = {
+                        let g = self
+                            .remote_packs
+                            .read()
+                            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                        let mut out = Vec::with_capacity(solid_by_off.len());
+                        for (off, members) in solid_by_off {
+                            let &(block_raw_len, block_comp_len) =
+                                g.solid_blocks.get(&(real_pack_id, off)).ok_or_else(|| {
+                                    DbError::Corruption(format!(
+                                        "remote solid block {tpak_key}@{off} missing metadata in .tidx"
+                                    ))
+                                })?;
+                            out.push((off, block_raw_len, block_comp_len, members));
+                        }
+                        out
+                    };
+                    for (off, block_raw_len, block_comp_len, members) in dims_map {
+                        // Sparse point-hydration from a large block: probe via `read_remote_solid_chunk`
+                        // on the first member (128 KiB prefetch for ZDF2 meta+dict) so remaining
+                        // members coalesce ONLY their ~4 KiB frames instead of pulling 16 MiB!
+                        if members.len() <= 16
+                            && (block_comp_len as u64) > REMOTE_COMPRESSED_CACHE_MAX_BYTES
+                        {
+                            let (h0, off0, len0) = members[0];
+                            decoded.push((
+                                h0,
+                                self.read_remote_solid_chunk(
+                                    store.as_ref(),
+                                    prefix,
+                                    real_pack_id,
+                                    off,
+                                    h0,
+                                    off0,
+                                    len0,
+                                )?,
+                            ));
+                            if members.len() > 1 {
+                                let cache_key = (real_pack_id | SOLID_PACK_BIT, off);
+                                let mut fallback_members: Vec<(Hash256, usize, usize)> = Vec::new();
+                                {
+                                    let idx_r = self
+                                        .index
+                                        .read()
+                                        .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                                    for &(h, inner_off, raw_len) in &members[1..] {
+                                        if let Some((blk, _)) =
+                                            idx_r.solid_block_cache.get(&cache_key)
+                                        {
+                                            decoded.push((
+                                                h,
+                                                Self::slice_solid_block(
+                                                    blk, h, inner_off, raw_len,
+                                                )?,
+                                            ));
+                                        } else if let Some((meta, _)) =
+                                            idx_r.dict_meta_cache.get(&cache_key)
+                                            && let Some(fi) = meta.find_frame(inner_off as u32)
+                                        {
+                                            let fkey =
+                                                (real_pack_id | SOLID_PACK_BIT, off, fi as u32);
+                                            if let Some((frm, _)) =
+                                                idx_r.solid_frame_cache.get(&fkey)
+                                            {
+                                                decoded.push((
+                                                    h,
+                                                    Self::slice_seekable_frame(
+                                                        frm,
+                                                        &meta.frames[fi],
+                                                        h,
+                                                        inner_off,
+                                                        raw_len,
+                                                    )?,
+                                                ));
+                                            } else {
+                                                dict_frames_by_key
+                                                    .entry((off, fi))
+                                                    .or_insert_with(|| {
+                                                        (Arc::clone(meta), Vec::new())
+                                                    })
+                                                    .1
+                                                    .push((h, inner_off, raw_len));
+                                            }
+                                        } else {
+                                            fallback_members.push((h, inner_off, raw_len));
+                                        }
+                                    }
+                                }
+                                for (h, inner_off, raw_len) in fallback_members {
+                                    decoded.push((
+                                        h,
+                                        self.read_remote_solid_chunk(
+                                            store.as_ref(),
+                                            prefix,
+                                            real_pack_id,
+                                            off,
+                                            h,
+                                            inner_off,
+                                            raw_len,
+                                        )?,
+                                    ));
+                                }
+                            }
+                        } else {
+                            solid_blocks_to_fetch.push((off, block_raw_len, block_comp_len, members));
+                        }
+                    }
+                }
+
+                type FrameCacheEntry = ((u32, u64, u32), Arc<Vec<u8>>);
+                let mut newly_cached_frames: Vec<FrameCacheEntry> = Vec::new();
+                let mut decomp_bytes_delta = 0u64;
+                let mut dict_frames_delta = 0u64;
+
+                // Decode any frames whose compressed ZDF2 block is already cached in RAM (`0` HTTP GETs!).
+                let mut dict_frame_jobs: Vec<((u64, usize), DictFrameGroup)> =
+                    Vec::with_capacity(dict_frames_by_key.len());
+                for ((off, fi), (meta, members)) in dict_frames_by_key {
+                    let fe = meta.frames[fi];
+                    if let Some(ref cf) = meta.compressed_frames
+                        && (fe.comp_off as usize)
+                            .checked_add(fe.comp_len as usize)
+                            .is_some_and(|end| end <= cf.len())
+                    {
+                        let label = format!("{tpak_key}@{off}");
+                        let raw_frame = decode_seekable_dict_frame(
+                            &label,
+                            &meta,
+                            fi,
+                            &cf[fe.comp_off as usize..(fe.comp_off as usize + fe.comp_len as usize)],
+                            self.key_ring.as_ref(),
+                        )?;
+                        decomp_bytes_delta += raw_frame.len() as u64;
+                        dict_frames_delta += 1;
+                        let arc_frame = Arc::new(raw_frame);
+                        for (h, inner_off, raw_len) in members {
+                            decoded.push((
+                                h,
+                                Self::slice_seekable_frame(&arc_frame, &fe, h, inner_off, raw_len)?,
+                            ));
+                        }
+                        newly_cached_frames.push((
+                            (real_pack_id | SOLID_PACK_BIT, off, fi as u32),
+                            arc_frame,
+                        ));
+                    } else {
+                        dict_frame_jobs.push(((off, fi), (meta, members)));
+                    }
+                }
+
+                let total_ranges =
+                    standalone.len() + dict_frame_jobs.len() + solid_blocks_to_fetch.len();
+                if total_ranges == 0 {
+                    if (!newly_cached_frames.is_empty() || decomp_bytes_delta > 0)
+                        && let Ok(mut idx_w) = self.index.write()
+                    {
+                        if decomp_bytes_delta > 0 {
+                            idx_w
+                                .solid_bytes_decompressed
+                                .fetch_add(decomp_bytes_delta, Ordering::Relaxed);
+                        }
+                        if dict_frames_delta > 0 {
+                            idx_w
+                                .dict_frames_decompressed
+                                .fetch_add(dict_frames_delta, Ordering::Relaxed);
+                        }
+                        for (k, frm) in newly_cached_frames {
+                            idx_w.solid_frame_cache_insert(k, frm);
+                        }
+                    }
+                    return Ok(decoded);
+                }
+
+                let mut ranges = Vec::with_capacity(total_ranges);
+                for (_, rloc) in &standalone {
+                    let rec_len = 44u64.checked_add(rloc.comp_len as u64).ok_or_else(|| {
+                        DbError::Corruption("remote tpak chunk length overflow".into())
+                    })?;
+                    ranges.push(ByteRange::new(rloc.offset, rec_len));
+                }
+                for &((off, fi), (ref meta, _)) in &dict_frame_jobs {
+                    let fe = meta.frames[fi];
+                    let frame_abs_off = off
+                        .checked_add(44)
+                        .and_then(|v| v.checked_add(meta.frames_rel_off as u64))
+                        .and_then(|v| v.checked_add(fe.comp_off as u64))
+                        .ok_or_else(|| {
+                            DbError::Corruption("remote ZDF2 frame offset overflow".into())
+                        })?;
+                    ranges.push(ByteRange::new(frame_abs_off, fe.comp_len as u64));
+                }
+                for &(off, _, block_comp_len, _) in &solid_blocks_to_fetch {
+                    let rec_len = 44u64.checked_add(block_comp_len as u64).ok_or_else(|| {
+                        DbError::Corruption("remote solid block length overflow".into())
+                    })?;
+                    ranges.push(ByteRange::new(off, rec_len));
+                }
+
+                let raw_slices = store.get_ranges_coalesced(
+                    &tpak_key,
+                    &ranges,
+                    DEFAULT_COALESCE_MAX_GAP_BYTES,
+                    DEFAULT_COALESCE_MAX_MERGED_BYTES,
+                )?;
+                if raw_slices.len() != total_ranges {
+                    return Err(DbError::Corruption(format!(
+                        "remote tpak '{tpak_key}' returned {} slices, expected {total_ranges}",
+                        raw_slices.len()
+                    )));
+                }
+
+                for ((h, _), buf) in standalone.iter().zip(raw_slices.iter().take(standalone.len())) {
+                    decoded.push((*h, self.decode_remote_chunk_record(*h, buf)?));
+                }
+
+                type SolidCacheEntry = ((u32, u64), Arc<Vec<u8>>);
+                type MetaCacheEntry = ((u32, u64), Arc<SeekableDictBlockMeta>);
+                let mut newly_cached_blocks: Vec<SolidCacheEntry> =
+                    Vec::with_capacity(solid_blocks_to_fetch.len());
+                let mut newly_cached_metas: Vec<MetaCacheEntry> = Vec::new();
+
+                let frame_slice_start = standalone.len();
+                for (((off, fi), (meta, members)), buf) in dict_frame_jobs
+                    .iter()
+                    .zip(raw_slices.iter().skip(frame_slice_start).take(dict_frame_jobs.len()))
+                {
+                    let label = format!("{tpak_key}@{off}");
+                    let raw_frame = decode_seekable_dict_frame(
+                        &label,
+                        meta,
+                        *fi,
+                        buf,
+                        self.key_ring.as_ref(),
+                    )?;
+                    decomp_bytes_delta += raw_frame.len() as u64;
+                    dict_frames_delta += 1;
+                    let arc_frame = Arc::new(raw_frame);
+                    let fe = meta.frames[*fi];
+                    for &(h, inner_off, raw_len) in members {
+                        decoded.push((
+                            h,
+                            Self::slice_seekable_frame(&arc_frame, &fe, h, inner_off, raw_len)?,
+                        ));
+                    }
+                    newly_cached_frames.push((
+                        (real_pack_id | SOLID_PACK_BIT, *off, *fi as u32),
+                        arc_frame,
+                    ));
+                }
+
+                let solid_slice_start = frame_slice_start + dict_frame_jobs.len();
+                for ((off, block_raw_len, _, members), buf) in solid_blocks_to_fetch
+                    .iter()
+                    .zip(raw_slices.iter().skip(solid_slice_start))
+                {
+                    let label = format!("{tpak_key}@{off}");
+                    if buf.len() >= 44 && buf[0..32] == SOLID_DICT_BLOCK_SENTINEL {
+                        let stored_crc = u32::from_le_bytes(buf[40..44].try_into().unwrap());
+                        let payload = &buf[44..];
+                        if crc32c(payload) != stored_crc {
+                            return Err(DbError::Corruption(format!(
+                                "{label}: remote ZDF2 block CRC32C mismatch"
+                            )));
+                        }
+                        let mut meta_owned = parse_seekable_dict_meta(
+                            &label,
+                            *block_raw_len,
+                            payload,
+                            self.key_ring.as_ref(),
+                        )?;
+                        let frames_base = meta_owned.frames_rel_off as usize;
+                        if buf.len() as u64 <= REMOTE_COMPRESSED_CACHE_MAX_BYTES
+                            && payload.len() >= 16
+                        {
+                            let toc_rel_off =
+                                u32::from_le_bytes(payload[12..16].try_into().unwrap()) as usize;
+                            let frames_end = toc_rel_off.min(payload.len());
+                            if frames_end >= frames_base {
+                                meta_owned.compressed_frames =
+                                    Some(Arc::new(payload[frames_base..frames_end].to_vec()));
+                            }
+                        }
+                        let meta = Arc::new(meta_owned);
+                        let mut by_fi: BTreeMap<usize, Vec<(Hash256, usize, usize)>> =
+                            BTreeMap::new();
+                        for &(h, inner_off, raw_len) in members {
+                            let fi = meta.find_frame(inner_off as u32).ok_or_else(|| {
+                                DbError::Corruption(format!(
+                                    "{label}: ZDF2 inner_off {inner_off} outside block_raw_len {block_raw_len}"
+                                ))
+                            })?;
+                            by_fi.entry(fi).or_default().push((h, inner_off, raw_len));
+                        }
+                        for (fi, fmembers) in by_fi {
+                            let fe = meta.frames[fi];
+                            let fstart = frames_base + (fe.comp_off as usize);
+                            let fend = fstart + (fe.comp_len as usize);
+                            let raw_frame = decode_seekable_dict_frame(
+                                &label,
+                                &meta,
+                                fi,
+                                &payload[fstart..fend],
+                                self.key_ring.as_ref(),
+                            )?;
+                            decomp_bytes_delta += raw_frame.len() as u64;
+                            dict_frames_delta += 1;
+                            let arc_frame = Arc::new(raw_frame);
+                            for (h, inner_off, raw_len) in fmembers {
+                                decoded.push((
+                                    h,
+                                    Self::slice_seekable_frame(
+                                        &arc_frame, &fe, h, inner_off, raw_len,
+                                    )?,
+                                ));
+                            }
+                            newly_cached_frames.push((
+                                (real_pack_id | SOLID_PACK_BIT, *off, fi as u32),
+                                arc_frame,
+                            ));
+                        }
+                        newly_cached_metas.push(((real_pack_id | SOLID_PACK_BIT, *off), meta));
+                    } else {
+                        let raw_block = self.decode_solid_block_bytes(&label, buf)?;
+                        if raw_block.len() != *block_raw_len as usize {
+                            return Err(DbError::Corruption(format!(
+                                "remote solid block {tpak_key}@{off} decoded len {} != expected {block_raw_len}",
+                                raw_block.len()
+                            )));
+                        }
+                        decomp_bytes_delta += raw_block.len() as u64;
+                        let arc_block = Arc::new(raw_block);
+                        for &(h, inner_off, raw_len) in members {
+                            decoded.push((
+                                h,
+                                Self::slice_solid_block(&arc_block, h, inner_off, raw_len)?,
+                            ));
+                        }
+                        newly_cached_blocks
+                            .push(((real_pack_id | SOLID_PACK_BIT, *off), arc_block));
+                    }
+                }
+                if (!newly_cached_blocks.is_empty()
+                    || !newly_cached_frames.is_empty()
+                    || !newly_cached_metas.is_empty()
+                    || decomp_bytes_delta > 0)
+                    && let Ok(mut idx_w) = self.index.write()
+                {
+                    if decomp_bytes_delta > 0 {
+                        idx_w
+                            .solid_bytes_decompressed
+                            .fetch_add(decomp_bytes_delta, Ordering::Relaxed);
+                    }
+                    if dict_frames_delta > 0 {
+                        idx_w
+                            .dict_frames_decompressed
+                            .fetch_add(dict_frames_delta, Ordering::Relaxed);
+                    }
+                    for (k, m) in newly_cached_metas {
+                        idx_w.dict_meta_cache_insert(k, m);
+                    }
+                    for (k, frm) in newly_cached_frames {
+                        idx_w.solid_frame_cache_insert(k, frm);
+                    }
+                    for (k, blk) in newly_cached_blocks {
+                        idx_w.solid_cache_insert(k, blk);
+                    }
+                }
+                Ok(decoded)
+            };
+
+            let mut fetched_blobs: Vec<(Hash256, Vec<u8>)> =
+                Vec::with_capacity(remote_missing.len());
+
+            let pack_jobs: Vec<(u32, Vec<(Hash256, RemoteChunkLoc)>)> =
+                by_pack.into_iter().collect();
+            if pack_jobs.len() == 1 {
+                let (pid, entries) = &pack_jobs[0];
+                fetched_blobs.extend(fetch_pack_entries(*pid, entries)?);
+            } else if pack_jobs.len() >= 2 {
+                let concurrency = pack_jobs.len().min(REMOTE_MERKLE_PARALLEL_CONCURRENCY);
+                let next_idx = AtomicUsize::new(0);
+                let cancel = AtomicBool::new(false);
+                let out_mutex: Mutex<Vec<(Hash256, Vec<u8>)>> =
+                    Mutex::new(Vec::with_capacity(remote_missing.len()));
+                let first_err: Mutex<Option<DbError>> = Mutex::new(None);
+
+                std::thread::scope(|scope| {
+                    for _ in 0..concurrency {
+                        let jobs_ref = &pack_jobs;
+                        let next_ref = &next_idx;
+                        let cancel_ref = &cancel;
+                        let out_ref = &out_mutex;
+                        let err_ref = &first_err;
+                        let fetch_fn = &fetch_pack_entries;
+                        scope.spawn(move || {
+                            loop {
+                                if cancel_ref.load(Ordering::Acquire) {
+                                    break;
+                                }
+                                let ji = next_ref.fetch_add(1, Ordering::Relaxed);
+                                if ji >= jobs_ref.len() {
+                                    break;
+                                }
+                                let (pid, ref entries) = jobs_ref[ji];
+                                match fetch_fn(pid, entries) {
+                                    Ok(batch) => {
+                                        if let Ok(mut out_g) = out_ref.lock() {
+                                            out_g.extend(batch);
+                                        }
+                                    }
+                                    Err(e) => {
+                                        cancel_ref.store(true, Ordering::Release);
+                                        if let Ok(mut eg) = err_ref.lock()
+                                            && eg.is_none()
+                                        {
+                                            *eg = Some(e);
+                                        }
+                                        break;
+                                    }
+                                }
+                            }
+                        });
+                    }
+                });
+
+                if let Some(e) = first_err.into_inner().ok().flatten() {
+                    return Err(e);
+                }
+                if let Ok(batch) = out_mutex.into_inner() {
+                    fetched_blobs.extend(batch);
+                }
+            }
+
+            if legacy_hashes.len() == 1 {
+                let h = legacy_hashes[0];
+                let key = format!("{prefix}/chunks/{}.blk", h.to_hex());
+                let buf = store.get(&key)?;
+                fetched_blobs.push((h, self.decode_remote_chunk_record(h, &buf)?));
+            } else if legacy_hashes.len() >= 2 {
+                let concurrency = legacy_hashes.len().min(REMOTE_MERKLE_PARALLEL_CONCURRENCY);
+                let next_idx = AtomicUsize::new(0);
+                let cancel = AtomicBool::new(false);
+                let out_mutex: Mutex<Vec<(Hash256, Vec<u8>)>> =
+                    Mutex::new(Vec::with_capacity(legacy_hashes.len()));
+                let first_err: Mutex<Option<DbError>> = Mutex::new(None);
+
+                std::thread::scope(|scope| {
+                    for _ in 0..concurrency {
+                        let legacy_ref = &legacy_hashes;
+                        let next_ref = &next_idx;
+                        let cancel_ref = &cancel;
+                        let out_ref = &out_mutex;
+                        let err_ref = &first_err;
+                        scope.spawn(move || {
+                            loop {
+                                if cancel_ref.load(Ordering::Acquire) {
+                                    break;
+                                }
+                                let ji = next_ref.fetch_add(1, Ordering::Relaxed);
+                                if ji >= legacy_ref.len() {
+                                    break;
+                                }
+                                let h = legacy_ref[ji];
+                                let key = format!("{prefix}/chunks/{}.blk", h.to_hex());
+                                match store
+                                    .get(&key)
+                                    .and_then(|buf| self.decode_remote_chunk_record(h, &buf))
+                                {
+                                    Ok(raw) => {
+                                        if let Ok(mut out_g) = out_ref.lock() {
+                                            out_g.push((h, raw));
+                                        }
+                                    }
+                                    Err(e) => {
+                                        cancel_ref.store(true, Ordering::Release);
+                                        if let Ok(mut eg) = err_ref.lock()
+                                            && eg.is_none()
+                                        {
+                                            *eg = Some(e);
+                                        }
+                                        break;
+                                    }
+                                }
+                            }
+                        });
+                    }
+                });
+
+                if let Some(e) = first_err.into_inner().ok().flatten() {
+                    return Err(e);
+                }
+                if let Ok(batch) = out_mutex.into_inner() {
+                    fetched_blobs.extend(batch);
+                }
+            }
+
+            if let Ok(mut idx) = self.index.write() {
+                for (h, raw) in &fetched_blobs {
+                    if raw.len() <= 256 * 1024 {
+                        idx.cache_insert(*h, raw.clone());
+                    }
+                }
+            }
+            for (h, raw) in fetched_blobs {
+                if let Some(slots) = pending.remove(&h) {
+                    for idx in slots {
+                        results[idx] = Some(raw.clone());
+                    }
+                }
+            }
+        }
+
+        let mut out = Vec::with_capacity(hashes.len());
+        for (i, slot) in results.into_iter().enumerate() {
+            out.push(slot.ok_or_else(|| {
+                DbError::NotFound(format!("chunk {}", hashes[i].to_hex()))
+            })?);
+        }
+        Ok(out)
+    }
+
+    pub fn read_blob(&self, hash: Hash256) -> Result<Vec<u8>> {
+        let local_loc = {
+            let idx = self
+                .index
+                .read()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            idx.chunk_reads.fetch_add(1, Ordering::Relaxed);
+            if let Some(&(off, len)) = idx.staged_index.get(&hash) {
+                return Ok(idx.staged_raw[off..off + len].to_vec());
+            }
+            if let Some((cached, _)) = idx.blob_cache.get(&hash) {
+                let hit = cached.clone();
+                drop(idx);
+                if let Ok(mut w) = self.index.write() {
+                    w.lru_tick = w.lru_tick.wrapping_add(1);
+                    let tick = w.lru_tick;
+                    if let Some((_, t)) = w.blob_cache.get_mut(&hash) {
+                        *t = tick;
+                    }
+                }
+                return Ok(hit);
+            }
+            idx.chunks.get(&hash).copied()
+        };
+        let local_loc = match local_loc {
+            Some(loc) => Some(loc),
+            None => self
+                .chunk_disk_idx
+                .get(&hash.0)?
+                .map(|raw| ChunkLocation::decode_fixed(&raw)),
+        };
+
+        if let Some(loc) = local_loc
+            && (loc.pack_id & SOLID_PACK_BIT) != 0
+        {
+            let real_pack_id = loc.pack_id & !SOLID_PACK_BIT;
+            return self.read_solid_chunk(
+                real_pack_id,
+                loc.offset,
+                hash,
+                loc.compressed_len as usize,
+                loc.raw_len as usize,
+            );
+        }
+
+        let raw = if let Some(loc) = local_loc {
+            let mut f = File::open(pack_path(&self.dir, loc.pack_id))?;
+            f.seek(SeekFrom::Start(loc.offset + 40))?;
+            let mut crc_and_comp = vec![0u8; 4 + loc.compressed_len as usize];
+            f.read_exact(&mut crc_and_comp)?;
+            let scrc = u32::from_le_bytes(crc_and_comp[0..4].try_into().unwrap());
+            self.decode_chunk_bytes(hash, loc.raw_len, scrc, &crc_and_comp[4..])?
+        } else if let Some((ref store, ref prefix)) = self.remote_store {
+            let mut packed_loc = self
+                .remote_packs
+                .read()
+                .ok()
+                .and_then(|g| g.chunks.get(&hash).copied());
+            if packed_loc.is_none() {
+                packed_loc = refresh_remote_pack_dir_for_miss(
+                    &self.remote_packs,
+                    &self.remote_refresh_gate,
+                    store.as_ref(),
+                    prefix,
+                    |g| g.chunks.get(&hash).copied(),
+                );
+            }
+            if let Some(rloc) = packed_loc
+                && (rloc.pack_id & SOLID_PACK_BIT) != 0
+            {
+                let real_pack_id = rloc.pack_id & !SOLID_PACK_BIT;
+                return self.read_remote_solid_chunk(
+                    store.as_ref(),
+                    prefix,
+                    real_pack_id,
+                    rloc.offset,
+                    hash,
+                    rloc.comp_len as usize,
+                    rloc.raw_len as usize,
+                );
+            }
+            let buf = if let Some(rloc) = packed_loc {
+                let tpak_key = remote_pack_key(prefix, rloc.pack_id);
+                let rec_len = 44u64
+                    .checked_add(rloc.comp_len as u64)
+                    .ok_or_else(|| DbError::Corruption("remote tpak chunk length overflow".into()))?;
+                let end_inclusive = rloc
+                    .offset
+                    .checked_add(rec_len.saturating_sub(1))
+                    .ok_or_else(|| DbError::Corruption("remote tpak chunk offset overflow".into()))?;
+                store.get_range(&tpak_key, rloc.offset, end_inclusive)?
+            } else {
+                // 100% backwards-compatible fallback to legacy per-chunk `{prefix}/chunks/{hash}.blk`
+                let key = format!("{prefix}/chunks/{}.blk", hash.to_hex());
+                store.get(&key)?
+            };
+            self.decode_remote_chunk_record(hash, &buf)?
+        } else {
+            return Err(DbError::NotFound(format!("chunk {}", hash.to_hex())));
+        };
+
+        // Populate byte-bounded LRU blob_cache so repeated hydrations of shared prompt prefixes hit RAM!
+        if raw.len() <= 256 * 1024
+            && let Ok(mut idx) = self.index.write()
+        {
+            idx.cache_insert(hash, raw.clone());
+        }
+        Ok(raw)
+    }
+
+    pub fn read_blob_optional(&self, hash: Hash256) -> Result<Option<Vec<u8>>> {
+        match self.read_blob(hash) {
+            Ok(v) => Ok(Some(v)),
+            Err(DbError::NotFound(_)) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Reconstruct a FastCDC multi-chunk multimodal blob from its `FM01` manifest,
+    /// enforcing `raw_len <= max_bytes` BEFORE allocation and verifying exact BLAKE3(`0x02 || data`).
+    pub fn get_blob_fastcdc(
+        &self,
+        blob_hash: &Hash256,
+        max_bytes: usize,
+    ) -> Result<Option<Vec<u8>>> {
+        let Some(manifest) = self.read_blob_optional(*blob_hash)? else {
+            return Ok(None);
+        };
+        if manifest.len() < 16 || &manifest[0..4] != FASTCDC_MANIFEST_MAGIC {
+            return Err(DbError::Corruption(format!(
+                "blob {} invalid FM01 manifest header",
+                blob_hash.to_hex()
+            )));
+        }
+        let raw_len = u64::from_le_bytes(manifest[4..12].try_into().unwrap());
+        let chunk_count = u32::from_le_bytes(manifest[12..16].try_into().unwrap()) as usize;
+        let expected_manifest_len = chunk_count
+            .checked_mul(32)
+            .and_then(|v| v.checked_add(16))
+            .ok_or_else(|| DbError::Corruption("FM01 manifest length overflow".into()))?;
+        if manifest.len() != expected_manifest_len {
+            return Err(DbError::Corruption(format!(
+                "blob {} FM01 manifest length {} != expected {expected_manifest_len}",
+                blob_hash.to_hex(),
+                manifest.len()
+            )));
+        }
+        if raw_len > max_bytes as u64 {
+            return Err(DbError::PayloadTooLarge(format!(
+                "blob {} size {raw_len} exceeds limit {max_bytes}",
+                blob_hash.to_hex()
+            )));
+        }
+        let raw_len_usize = usize::try_from(raw_len)
+            .map_err(|_| DbError::PayloadTooLarge("blob size exceeds addressable memory".into()))?;
+        let mut chunk_hashes = Vec::with_capacity(chunk_count);
+        for i in 0..chunk_count {
+            let base = 16 + i * 32;
+            let mut ch = [0u8; 32];
+            ch.copy_from_slice(&manifest[base..base + 32]);
+            chunk_hashes.push(Hash256(ch));
+        }
+        let chunks = self.read_blobs_batch(&chunk_hashes)?;
+        let mut out = Vec::with_capacity(raw_len_usize);
+        for chunk in chunks {
+            let new_len = out.len().checked_add(chunk.len()).ok_or_else(|| {
+                DbError::Corruption("FM01 reassembled blob length overflow".into())
+            })?;
+            if new_len > raw_len_usize {
+                return Err(DbError::Corruption(format!(
+                    "blob {} reassembled chunks exceed declared raw_len {raw_len_usize}",
+                    blob_hash.to_hex()
+                )));
+            }
+            out.extend_from_slice(&chunk);
+        }
+        if out.len() != raw_len_usize {
+            return Err(DbError::Corruption(format!(
+                "blob {} reassembled length {} != declared {raw_len_usize}",
+                blob_hash.to_hex(),
+                out.len()
+            )));
+        }
+        let mut hasher = Blake3Hasher::new();
+        hasher.update(&[0x02]);
+        hasher.update(&out);
+        if hasher.finalize() != blob_hash.0 {
+            return Err(DbError::Corruption(format!(
+                "blob {} BLAKE3(0x02 || data) mismatch after FastCDC reassembly",
+                blob_hash.to_hex()
+            )));
+        }
+        Ok(Some(out))
+    }
+
+    /// Reconstruct a bit-exact lossless raw image (`TI01` keyframe or `FD01`/`TD01` temporal delta chain),
+    /// iteratively resolving up to 32 delta hops with zero recursion and strict pixel bounds.
+    pub fn get_raw_image_lossless(
+        &self,
+        media_hash: &Hash256,
+        max_pixels: usize,
+    ) -> Result<Option<DecodedRawImage>> {
+        let cap_pixels = max_pixels.min(MAX_IMAGE_PIXELS);
+        let mut curr = *media_hash;
+        let mut delta_stack: Vec<(u32, u32, PixelFormat, Vec<u8>)> = Vec::new();
+        let mut visited: HashSet<Hash256> = HashSet::new();
+
+        loop {
+            if !visited.insert(curr) {
+                return Err(DbError::Corruption(format!(
+                    "cycle detected in FD01 image delta chain at {}",
+                    curr.to_hex()
+                )));
+            }
+            let raw = match self.read_blob_optional(curr)? {
+                Some(b) => b,
+                None if delta_stack.is_empty() => return Ok(None),
+                None => {
+                    return Err(DbError::Corruption(format!(
+                        "missing reference frame {} in FD01 delta chain",
+                        curr.to_hex()
+                    )));
+                }
+            };
+
+            if raw.len() >= IMAGE_HEADER_LEN && &raw[..4] == IMAGE_MAGIC {
+                let mut img = decode_raw_image_lossless(&raw, cap_pixels)?;
+                while let Some((w, h, fmt, td01)) = delta_stack.pop() {
+                    if img.width != w || img.height != h || img.format != fmt {
+                        return Err(DbError::Corruption(
+                            "FD01 delta chain dimension/format mismatch".into(),
+                        ));
+                    }
+                    img.pixels = decode_frame_delta_lossless(&img.pixels, &td01)?;
+                }
+                // End-to-end cryptographic verification against requested `media_hash`
+                let mut hasher = Blake3Hasher::new();
+                hasher.update(&[0x03]);
+                hasher.update(&img.width.to_le_bytes());
+                hasher.update(&img.height.to_le_bytes());
+                hasher.update(&[img.format as u8]);
+                hasher.update(&img.pixels);
+                if hasher.finalize() != media_hash.0 {
+                    return Err(DbError::Corruption(format!(
+                        "image {} BLAKE3(0x03) mismatch after reconstruction",
+                        media_hash.to_hex()
+                    )));
+                }
+                return Ok(Some(img));
+            } else if raw.len() >= IMAGE_DELTA_ENVELOPE_HEADER_LEN
+                && &raw[..4] == IMAGE_DELTA_ENVELOPE_MAGIC
+            {
+                if delta_stack.len() >= MAX_IMAGE_DELTA_DEPTH {
+                    return Err(DbError::Corruption(format!(
+                        "FD01 image delta chain exceeds max depth {MAX_IMAGE_DELTA_DEPTH}"
+                    )));
+                }
+                let mut prev = [0u8; 32];
+                prev.copy_from_slice(&raw[4..36]);
+                let chain_depth = raw[36] as usize;
+                if chain_depth == 0 || chain_depth > MAX_IMAGE_DELTA_DEPTH {
+                    return Err(DbError::Corruption(format!(
+                        "invalid FD01 chain_depth {chain_depth}"
+                    )));
+                }
+                let width = u32::from_le_bytes(raw[37..41].try_into().unwrap());
+                let height = u32::from_le_bytes(raw[41..45].try_into().unwrap());
+                let fmt = PixelFormat::from_u8(raw[45]).ok_or_else(|| {
+                    DbError::Codec(format!("unknown FD01 pixel format {}", raw[45]))
+                })?;
+                let num_pixels = (width as usize)
+                    .checked_mul(height as usize)
+                    .ok_or_else(|| DbError::Codec("FD01 image dimensions overflow".into()))?;
+                if num_pixels > cap_pixels {
+                    return Err(DbError::PayloadTooLarge(format!(
+                        "FD01 pixel count {num_pixels} exceeds limit {cap_pixels}"
+                    )));
+                }
+                delta_stack.push((
+                    width,
+                    height,
+                    fmt,
+                    raw[IMAGE_DELTA_ENVELOPE_HEADER_LEN..].to_vec(),
+                ));
+                curr = Hash256(prev);
+            } else {
+                return Err(DbError::Codec(format!(
+                    "chunk {} is not a valid TI01 or FD01 lossless image",
+                    curr.to_hex()
+                )));
+            }
+        }
+    }
+
+    /// Resolve a single 77-byte `DagNode` across hot RAM index -> 64-partition `DiskHashIndex` ->
+    /// remote `dag_cache` / `.tpak` 64 KiB prefetch window / legacy `.dag` object WITHOUT reading
+    /// or decompressing any payload chunk!
+    pub fn resolve_dag_node(&self, h: Hash256) -> Result<Option<DagNode>> {
+        if let Some(n) = self.get_dag_node(h)? {
+            return Ok(Some(n));
+        }
+        let Some((ref store, ref prefix)) = self.remote_store else {
+            return Ok(None);
+        };
+        if let Some(cached) = self
+            .remote_packs
+            .read()
+            .ok()
+            .and_then(|g| g.dag_cache.get(&h).copied())
+        {
+            return Ok(Some(cached));
+        }
+        let mut packed_loc = self
+            .remote_packs
+            .read()
+            .ok()
+            .and_then(|g| g.nodes.get(&h).copied());
+        if packed_loc.is_none() {
+            packed_loc = refresh_remote_pack_dir_for_miss(
+                &self.remote_packs,
+                &self.remote_refresh_gate,
+                store.as_ref(),
+                prefix,
+                |g| g.nodes.get(&h).copied(),
+            );
+        }
+        if let Some(rloc) = packed_loc {
+            let tpak_key = remote_pack_key(prefix, rloc.pack_id);
+            // Prefetch up to 64 KiB of adjacent DAG records in the SAME `.tpak` in
+            // ONE single HTTP Range GET so multi-turn prefix walks resolve in 1 RTT!
+            let window_offsets: Vec<u64> = self
+                .remote_packs
+                .read()
+                .ok()
+                .and_then(|g| {
+                    let offs = g.pack_dag_offsets.get(&rloc.pack_id)?;
+                    let pos = offs.binary_search(&rloc.offset).ok()?;
+                    let mut lo = pos;
+                    let mut hi = pos;
+                    while lo > 0 {
+                        let cand = offs[lo - 1];
+                        if rloc.offset.saturating_sub(cand) <= 48 * 1024 && hi - (lo - 1) < 512 {
+                            lo -= 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    while hi + 1 < offs.len() {
+                        let cand = offs[hi + 1];
+                        let span = cand.saturating_add(109).saturating_sub(offs[lo]);
+                        if span <= REMOTE_DAG_PREFETCH_MAX_BYTES && (hi + 1) - lo < 512 {
+                            hi += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    Some(offs[lo..=hi].to_vec())
+                })
+                .unwrap_or_else(|| vec![rloc.offset]);
+
+            let min_off = window_offsets[0];
+            let max_off = *window_offsets.last().unwrap_or(&rloc.offset);
+            let end_inclusive = max_off
+                .checked_add(108)
+                .ok_or_else(|| DbError::Corruption("remote tpak dag offset overflow".into()))?;
+            let buf = store.get_range(&tpak_key, min_off, end_inclusive)?;
+
+            let target_rel = usize::try_from(rloc.offset - min_off)
+                .map_err(|_| DbError::Corruption("remote tpak dag window offset overflow".into()))?;
+            let target_slice = buf.get(target_rel..target_rel + 109).ok_or_else(|| {
+                DbError::Corruption(format!(
+                    "remote DAG node {} truncated in prefetch window",
+                    h.to_hex()
+                ))
+            })?;
+            let target_node = decode_remote_dag_record(h, target_slice)?;
+
+            let mut prefetched = Vec::with_capacity(window_offsets.len());
+            prefetched.push(target_node);
+            for off in window_offsets {
+                if off == rloc.offset {
+                    continue;
+                }
+                if let Ok(rel) = usize::try_from(off - min_off)
+                    && let Some(slice) = buf.get(rel..rel + 109)
+                    && let Ok(dn) = decode_remote_dag_record_any(slice)
+                {
+                    prefetched.push(dn);
+                }
+            }
+            if let Ok(mut g) = self.remote_packs.write() {
+                if g.dag_cache.len().saturating_add(prefetched.len()) > REMOTE_DAG_CACHE_MAX_ENTRIES
+                {
+                    g.dag_cache.clear();
+                }
+                for dn in prefetched {
+                    g.dag_cache.insert(dn.node_hash, dn);
+                }
+            }
+            return Ok(Some(target_node));
+        }
+
+        // 100% backwards-compatible fallback to legacy per-node `{prefix}/dag/{hash}.dag`
+        let key = format!("{prefix}/dag/{}.dag", h.to_hex());
+        let rec = match store.get(&key) {
+            Ok(bytes) => bytes,
+            Err(DbError::NotFound(_)) => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        let dn = decode_remote_dag_record(h, &rec)?;
+        if let Ok(mut g) = self.remote_packs.write() {
+            if g.dag_cache.len() >= REMOTE_DAG_CACHE_MAX_ENTRIES {
+                g.dag_cache.clear();
+            }
+            g.dag_cache.insert(dn.node_hash, dn);
+        }
+        Ok(Some(dn))
+    }
+
+    pub fn node_chain(&self, head: Hash256) -> Result<Vec<DagNode>> {
+        let mut chain = Vec::new();
+        let mut curr = Some(head);
+        let mut guard = 0usize;
+        while let Some(h) = curr {
+            guard += 1;
+            if guard > 100_000 {
+                return Err(DbError::Corruption("cycle detected in Merkle-DAG".into()));
+            }
+            let Some(node) = self.resolve_dag_node(h)? else {
+                return Err(DbError::NotFound(format!("DAG node {}", h.to_hex())));
+            };
+            chain.push(node);
+            curr = node.parent_hash;
+        }
+        chain.reverse();
+        Ok(chain)
+    }
+
+    /// O(1) lookup of a chunk's uncompressed byte length without reading or decompressing its payload.
+    pub fn blob_raw_len(&self, hash: Hash256) -> Result<Option<u32>> {
+        let local_loc = {
+            let idx = self
+                .index
+                .read()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            if let Some(&(_, len)) = idx.staged_index.get(&hash) {
+                return Ok(Some(len as u32));
+            }
+            if let Some((cached, _)) = idx.blob_cache.get(&hash) {
+                return Ok(Some(cached.len() as u32));
+            }
+            idx.chunks.get(&hash).copied()
+        };
+        if let Some(loc) = local_loc {
+            return Ok(Some(loc.raw_len));
+        }
+        if let Some(loc) = self.lookup_chunk_location(hash)? {
+            return Ok(Some(loc.raw_len));
+        }
+        if let Some((ref store, ref prefix)) = self.remote_store {
+            let mut packed_loc = self
+                .remote_packs
+                .read()
+                .ok()
+                .and_then(|g| g.chunks.get(&hash).copied());
+            if packed_loc.is_none() {
+                packed_loc = refresh_remote_pack_dir_for_miss(
+                    &self.remote_packs,
+                    &self.remote_refresh_gate,
+                    store.as_ref(),
+                    prefix,
+                    |g| g.chunks.get(&hash).copied(),
+                );
+            }
+            if let Some(rloc) = packed_loc {
+                return Ok(Some(rloc.raw_len));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Streaming zero-hydration ASCII-case-insensitive check over a single Merkle blob.
+    /// `needle_lower` MUST already be ASCII lowercase.
+    pub fn blob_contains_ascii_ci(&self, hash: Hash256, needle_lower: &[u8]) -> Result<bool> {
+        if needle_lower.is_empty() {
+            return Ok(true);
+        }
+        let Some(bytes) = self.read_blob_optional(hash)? else {
+            return Ok(false);
+        };
+        Ok(contains_ascii_ci(&bytes, needle_lower))
+    }
+
+    /// Streaming chunk-by-chunk ASCII-case-insensitive search over a FastCDC `FM01` multi-chunk blob.
+    /// Reads one `64 KiB` chunk at a time (carrying a `needle.len() - 1` boundary overlap window) and
+    /// stops on the VERY FIRST matching chunk without hydrating multi-MB payloads into RAM!
+    pub fn fastcdc_blob_contains_ascii_ci(
+        &self,
+        blob_hash: &Hash256,
+        needle_lower: &[u8],
+    ) -> Result<bool> {
+        if needle_lower.is_empty() {
+            return Ok(true);
+        }
+        let Some(manifest) = self.read_blob_optional(*blob_hash)? else {
+            return Ok(false);
+        };
+        if manifest.len() < 16 || &manifest[0..4] != FASTCDC_MANIFEST_MAGIC {
+            return Ok(false);
+        }
+        let chunk_count = u32::from_le_bytes(manifest[12..16].try_into().unwrap()) as usize;
+        let expected_len = chunk_count.saturating_mul(32).saturating_add(16);
+        if manifest.len() != expected_len {
+            return Ok(false);
+        }
+        let overlap = needle_lower.len().saturating_sub(1);
+        let mut tail: Vec<u8> = Vec::with_capacity(overlap);
+        let mut boundary_buf: Vec<u8> = Vec::with_capacity(overlap.saturating_mul(2));
+
+        for i in 0..chunk_count {
+            let base = 16 + i * 32;
+            let mut ch = [0u8; 32];
+            ch.copy_from_slice(&manifest[base..base + 32]);
+            let Some(chunk) = self.read_blob_optional(Hash256(ch))? else {
+                continue;
+            };
+            if !tail.is_empty() && overlap > 0 {
+                boundary_buf.clear();
+                boundary_buf.extend_from_slice(&tail);
+                let take = overlap.min(chunk.len());
+                boundary_buf.extend_from_slice(&chunk[..take]);
+                if contains_ascii_ci(&boundary_buf, needle_lower) {
+                    return Ok(true);
+                }
+            }
+            if contains_ascii_ci(&chunk, needle_lower) {
+                return Ok(true);
+            }
+            if overlap > 0 {
+                tail.clear();
+                let start = chunk.len().saturating_sub(overlap);
+                tail.extend_from_slice(&chunk[start..]);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Streaming zero-JSON-parse ASCII-case-insensitive check across a Merkle-DAG message chain.
+    pub fn messages_contain_ascii_ci(&self, head: Hash256, needle_lower: &[u8]) -> Result<bool> {
+        if needle_lower.is_empty() {
+            return Ok(true);
+        }
+        let chain = self.node_chain(head)?;
+        for node in chain {
+            if self.blob_contains_ascii_ci(node.chunk_hash, needle_lower)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// DAG-memoized compressed-domain ASCII-case-insensitive search across a fleet of
+    /// `(trace_id, context_dag_head)` pairs.
+    ///
+    /// Walks the 77-byte `DagNode` parent pointers and memoizes both:
+    /// - `chunk_hit: HashMap<Hash256, bool>` so every unique `chunk_hash` is decompressed & scanned
+    ///   **at most once** across the entire fleet (even across diverging branches that share identical
+    ///   messages), and
+    /// - `node_hit: HashMap<Hash256, bool>` so shared prefix subtrees are resolved in O(1) without
+    ///   re-walking ancestors or decompressing downstream chunks after an ancestor hit.
+    ///
+    /// Guarantees 100% bit-exact parity with per-trace [`Self::messages_contain_ascii_ci`].
+    pub fn search_dag_heads_ascii_ci(
+        &self,
+        heads: &[(TraceId, Hash256)],
+        needle: &[u8],
+    ) -> Result<(Vec<TraceId>, MerkleDagSearchStats)> {
+        let mut stats = MerkleDagSearchStats::default();
+        if heads.is_empty() {
+            return Ok((Vec::new(), stats));
+        }
+
+        let mut matched: Vec<TraceId> = Vec::new();
+        let mut matched_set: HashSet<TraceId> = HashSet::new();
+        if needle.is_empty() {
+            for &(trace_id, _) in heads {
+                if matched_set.insert(trace_id) {
+                    matched.push(trace_id);
+                }
+            }
+            return Ok((matched, stats));
+        }
+
+        let needle_lower: Vec<u8> = needle.iter().map(|b| b.to_ascii_lowercase()).collect();
+        let mut chunk_hit: HashMap<Hash256, bool> = HashMap::new();
+        let mut node_hit: HashMap<Hash256, bool> = HashMap::new();
+        let mut node_chain_len: HashMap<Hash256, u64> = HashMap::new();
+        let mut path: Vec<DagNode> = Vec::new();
+
+        for &(trace_id, head) in heads {
+            // Fast path: head prefix already memoized across the fleet.
+            if let Some(&hit) = node_hit.get(&head) {
+                let len = node_chain_len.get(&head).copied().unwrap_or(1);
+                stats.nodes_visited += len;
+                stats.duplicate_chunks_skipped += len;
+                if hit && matched_set.insert(trace_id) {
+                    matched.push(trace_id);
+                }
+                continue;
+            }
+
+            // Walk parent pointers upward ONLY until root or an already-memoized prefix node.
+            path.clear();
+            let mut curr = Some(head);
+            let mut guard = 0usize;
+            let mut ancestor_hit = false;
+            let mut ancestor_len = 0u64;
+
+            while let Some(h) = curr {
+                if let Some(&hit) = node_hit.get(&h) {
+                    ancestor_hit = hit;
+                    ancestor_len = node_chain_len.get(&h).copied().unwrap_or(1);
+                    break;
+                }
+                guard += 1;
+                if guard > 100_000 {
+                    return Err(DbError::Corruption("cycle detected in Merkle-DAG".into()));
+                }
+                let Some(node) = self.resolve_dag_node(h)? else {
+                    return Err(DbError::NotFound(format!("DAG node {}", h.to_hex())));
+                };
+                curr = node.parent_hash;
+                path.push(node);
+            }
+
+            if ancestor_len > 0 {
+                stats.nodes_visited += ancestor_len;
+                stats.duplicate_chunks_skipped += ancestor_len;
+            }
+
+            // Propagate topologically root-to-head:
+            //   node_hit[u] = node_hit[parent(u)] || chunk_hit[u.chunk_hash]
+            let mut running_hit = ancestor_hit;
+            let mut running_len = ancestor_len;
+            for node in path.iter().rev() {
+                stats.nodes_visited += 1;
+                running_len += 1;
+                if running_hit {
+                    // Ancestor prefix already matched -> skip chunk decompression entirely!
+                    stats.duplicate_chunks_skipped += 1;
+                    node_hit.insert(node.node_hash, true);
+                    node_chain_len.insert(node.node_hash, running_len);
+                    continue;
+                }
+                let c_hit = if let Some(&cached) = chunk_hit.get(&node.chunk_hash) {
+                    stats.duplicate_chunks_skipped += 1;
+                    cached
+                } else {
+                    stats.unique_chunks_scanned += 1;
+                    let scanned = self.blob_contains_ascii_ci(node.chunk_hash, &needle_lower)?;
+                    chunk_hit.insert(node.chunk_hash, scanned);
+                    scanned
+                };
+                running_hit = c_hit;
+                node_hit.insert(node.node_hash, running_hit);
+                node_chain_len.insert(node.node_hash, running_len);
+            }
+
+            if running_hit && matched_set.insert(trace_id) {
+                matched.push(trace_id);
+            }
+        }
+
+        Ok((matched, stats))
+    }
+
+    /// Read ONLY the compact `FM01` FastCDC manifest header to inspect the total uncompressed
+    /// blob length in O(1) without decompressing any data chunks.
+    pub fn fastcdc_blob_raw_len(&self, blob_hash: &Hash256) -> Result<Option<u64>> {
+        let Some(manifest) = self.read_blob_optional(*blob_hash)? else {
+            return Ok(None);
+        };
+        if manifest.len() < 16 || &manifest[0..4] != FASTCDC_MANIFEST_MAGIC {
+            return Ok(None);
+        }
+        let raw_len = u64::from_le_bytes(manifest[4..12].try_into().unwrap());
+        Ok(Some(raw_len))
+    }
+
+    /// Reconstruct conversation messages ONLY if their total raw byte size fits within `max_bytes`
+    /// (checks `blob_raw_len` in O(1) BEFORE reading/decompressing any chunks — returns `Ok(None)`
+    /// immediately when the chain exceeds `max_bytes`!).
+    pub fn reconstruct_messages_bounded(
+        &self,
+        head: Hash256,
+        max_bytes: usize,
+    ) -> Result<Option<Vec<ChatMessage>>> {
+        let chain = self.node_chain(head)?;
+        let mut total = 0usize;
+        for node in &chain {
+            let Some(rl) = self.blob_raw_len(node.chunk_hash)? else {
+                return Ok(None);
+            };
+            total = total.saturating_add(rl as usize);
+            if total > max_bytes {
+                return Ok(None);
+            }
+        }
+        let chunk_hashes: Vec<Hash256> = chain.iter().map(|n| n.chunk_hash).collect();
+        let blobs = self.read_blobs_batch(&chunk_hashes)?;
+        let mut msgs = Vec::with_capacity(blobs.len());
+        for bytes in blobs {
+            let s = std::str::from_utf8(&bytes)
+                .map_err(|e| DbError::Corruption(format!("invalid UTF-8 in message chunk: {e}")))?;
+            let val = json::parse(s)?;
+            if let Some(m) = ChatMessage::from_json(&val) {
+                msgs.push(m);
+            }
+        }
+        Ok(Some(msgs))
+    }
+
+    pub fn reconstruct_messages(&self, head: Hash256) -> Result<Vec<ChatMessage>> {
+        let chain = self.node_chain(head)?;
+        let chunk_hashes: Vec<Hash256> = chain.iter().map(|n| n.chunk_hash).collect();
+        let blobs = self.read_blobs_batch(&chunk_hashes)?;
+        let mut msgs = Vec::with_capacity(blobs.len());
+        for bytes in blobs {
+            let s = std::str::from_utf8(&bytes)
+                .map_err(|e| DbError::Corruption(format!("invalid UTF-8 in message chunk: {e}")))?;
+            let val = json::parse(s)?;
+            if let Some(m) = ChatMessage::from_json(&val) {
+                msgs.push(m);
+            }
+        }
+        Ok(msgs)
+    }
+}
+
+/// Complete on-disk solid Zstd block record ready for zero-recompression passthrough into a
+/// remote `.tpak` packfile (retains the full 2.5×–3.5× cross-chunk Zstd compression in GCS/S3!).
+#[derive(Debug, Clone)]
+struct PendingRemoteSolidBlock {
+    record_bytes: Vec<u8>,
+    block_raw_len: u32,
+    block_comp_len: u32,
+    toc_entries: Vec<(Hash256, u32, u32)>,
+}
+
+/// Off-lock batched remote Merkle upload payload (holds solid blocks + standalone chunks + DAG
+/// records to be packed into 64 MiB `.tpak` + `.tidx` packfiles and uploaded to `ObjectStore`
+/// 8-way in parallel with ZERO DB lock held and ZERO solid-block recompression!).
+pub struct PendingRemoteMerkleBatch {
+    store: Arc<dyn ObjectStore>,
+    prefix: String,
+    first_pack_id: u32,
+    solid_blocks: Vec<PendingRemoteSolidBlock>,
+    chunks: Vec<(Hash256, Vec<u8>)>,
+    dags: Vec<(Hash256, [u8; 109])>,
+    pub_pack_id: u32,
+    pub_pack_offset: u64,
+    pub_dag_offset: u64,
+}
+
+type DecodedRemotePack = (
+    u32,
+    Vec<(Hash256, RemoteChunkLoc)>,
+    Vec<(Hash256, RemoteDagLoc)>,
+    Vec<RemoteSolidBlockLoc>,
+);
+
+/// Receipt returned after off-lock `.tpak` + `.tidx` upload completes; recorded into `MerkleDagStore`
+/// under a brief lock in Phase 3.
+pub struct UploadedRemoteMerkleBatch {
+    pub packs_uploaded: usize,
+    pub puts_issued: usize,
+    next_pack_id: u32,
+    pub_pack_id: u32,
+    pub_pack_offset: u64,
+    pub_dag_offset: u64,
+    loaded_packs: Vec<DecodedRemotePack>,
+}
+
+impl PendingRemoteMerkleBatch {
+    /// Pack pending solid blocks, standalone chunks & DAG nodes into 64 MiB `.tpak` + compact
+    /// `MTIX` v1/v2 `.tidx` packfiles and upload to `ObjectStore` 8-way in parallel completely OFF
+    /// any database lock (retains full 4 MiB solid Zstd compression in GCS/S3!).
+    pub fn upload(
+        mut self,
+    ) -> std::result::Result<UploadedRemoteMerkleBatch, Box<(DbError, PendingRemoteMerkleBatch)>> {
+        if self.solid_blocks.is_empty() && self.chunks.is_empty() && self.dags.is_empty() {
+            return Ok(UploadedRemoteMerkleBatch {
+                packs_uploaded: 0,
+                puts_issued: 0,
+                next_pack_id: self.first_pack_id,
+                pub_pack_id: self.pub_pack_id,
+                pub_pack_offset: self.pub_pack_offset,
+                pub_dag_offset: self.pub_dag_offset,
+                loaded_packs: Vec::new(),
+            });
+        }
+
+        // Deduplicate chunks (solid blocks first so they preserve cross-chunk Zstd compression!)
+        // and DAG nodes within this batch while preserving order.
+        let mut seen_chunks: HashSet<Hash256> = HashSet::with_capacity(
+            self.chunks.len()
+                + self
+                    .solid_blocks
+                    .iter()
+                    .map(|b| b.toc_entries.len())
+                    .sum::<usize>(),
+        );
+        let solid_blocks = std::mem::take(&mut self.solid_blocks);
+        let standalone_chunks = std::mem::take(&mut self.chunks);
+        let mut seen_dags: HashSet<Hash256> = HashSet::with_capacity(self.dags.len());
+        let unique_dags: Vec<(Hash256, [u8; 109])> = self
+            .dags
+            .drain(..)
+            .filter(|(h, _)| seen_dags.insert(*h))
+            .collect();
+
+        // Partition into 64 MiB-bounded packs: (pack_id, tpak_bytes, tidx_bytes, ...)
+        struct BuiltPack {
+            pack_id: u32,
+            tpak_bytes: Vec<u8>,
+            tidx_bytes: Vec<u8>,
+            chunk_locs: Vec<(Hash256, RemoteChunkLoc)>,
+            dag_locs: Vec<(Hash256, RemoteDagLoc)>,
+            solid_locs: Vec<RemoteSolidBlockLoc>,
+            raw_solid_blocks: Vec<PendingRemoteSolidBlock>,
+            raw_chunks: Vec<(Hash256, Vec<u8>)>,
+            raw_dags: Vec<(Hash256, [u8; 109])>,
+        }
+
+        let finalize_pack = |pack_id: u32,
+                             mut tpak: Vec<u8>,
+                             mut chunk_locs: Vec<(Hash256, RemoteChunkLoc)>,
+                             mut dag_locs: Vec<(Hash256, RemoteDagLoc)>,
+                             solid_locs: Vec<RemoteSolidBlockLoc>,
+                             raw_solid_blocks: Vec<PendingRemoteSolidBlock>,
+                             raw_chunks: Vec<(Hash256, Vec<u8>)>,
+                             raw_dags: Vec<(Hash256, [u8; 109])>|
+         -> BuiltPack {
+            let tpak_crc = crc32c(&tpak);
+            tpak.extend_from_slice(&tpak_crc.to_le_bytes());
+
+            chunk_locs.sort_by_key(|(h, _)| h.0);
+            dag_locs.sort_by_key(|(h, _)| h.0);
+            let tidx_bytes =
+                encode_remote_pack_tidx(pack_id, &chunk_locs, &dag_locs, &solid_locs);
+            BuiltPack {
+                pack_id,
+                tpak_bytes: tpak,
+                tidx_bytes,
+                chunk_locs,
+                dag_locs,
+                solid_locs,
+                raw_solid_blocks,
+                raw_chunks,
+                raw_dags,
+            }
+        };
+
+        let start_pack_buf = |pack_id: u32| -> Vec<u8> {
+            let mut buf = Vec::with_capacity(64 * 1024);
+            buf.extend_from_slice(REMOTE_TPAK_MAGIC);
+            buf.extend_from_slice(&REMOTE_TPAK_VERSION.to_le_bytes());
+            buf.extend_from_slice(&pack_id.to_le_bytes());
+            buf
+        };
+
+        let mut packs: Vec<BuiltPack> = Vec::new();
+        let mut cur_pack_id = self.first_pack_id.max(1);
+        let mut cur_tpak = start_pack_buf(cur_pack_id);
+        let mut cur_chunk_locs: Vec<(Hash256, RemoteChunkLoc)> = Vec::new();
+        let mut cur_dag_locs: Vec<(Hash256, RemoteDagLoc)> = Vec::new();
+        let mut cur_solid_locs: Vec<RemoteSolidBlockLoc> = Vec::new();
+        let mut cur_raw_solid_blocks: Vec<PendingRemoteSolidBlock> = Vec::new();
+        let mut cur_raw_chunks: Vec<(Hash256, Vec<u8>)> = Vec::new();
+        let mut cur_raw_dags: Vec<(Hash256, [u8; 109])> = Vec::new();
+
+        for sb in solid_blocks {
+            if sb.record_bytes.len() < 48 || sb.toc_entries.is_empty() {
+                continue;
+            }
+            if !sb.toc_entries.iter().any(|(h, _, _)| !seen_chunks.contains(h)) {
+                continue;
+            }
+            if cur_tpak.len() > 12
+                && cur_tpak.len() + sb.record_bytes.len() + 4 > MAX_REMOTE_TPAK_BYTES
+            {
+                packs.push(finalize_pack(
+                    cur_pack_id,
+                    cur_tpak,
+                    cur_chunk_locs,
+                    cur_dag_locs,
+                    cur_solid_locs,
+                    cur_raw_solid_blocks,
+                    cur_raw_chunks,
+                    cur_raw_dags,
+                ));
+                cur_pack_id = cur_pack_id.saturating_add(1);
+                cur_tpak = start_pack_buf(cur_pack_id);
+                cur_chunk_locs = Vec::new();
+                cur_dag_locs = Vec::new();
+                cur_solid_locs = Vec::new();
+                cur_raw_solid_blocks = Vec::new();
+                cur_raw_chunks = Vec::new();
+                cur_raw_dags = Vec::new();
+            }
+            let block_offset = cur_tpak.len() as u64;
+            cur_tpak.extend_from_slice(&sb.record_bytes);
+            cur_solid_locs.push(RemoteSolidBlockLoc {
+                offset: block_offset,
+                block_raw_len: sb.block_raw_len,
+                block_comp_len: sb.block_comp_len,
+            });
+            for &(ch, inner_off, raw_len) in &sb.toc_entries {
+                if seen_chunks.insert(ch) {
+                    cur_chunk_locs.push((
+                        ch,
+                        RemoteChunkLoc {
+                            pack_id: cur_pack_id | SOLID_PACK_BIT,
+                            offset: block_offset,
+                            raw_len,
+                            comp_len: inner_off,
+                        },
+                    ));
+                }
+            }
+            cur_raw_solid_blocks.push(sb);
+        }
+
+        for (h, buf) in standalone_chunks {
+            if buf.len() < 44 || !seen_chunks.insert(h) {
+                continue;
+            }
+            if cur_tpak.len() > 12 && cur_tpak.len() + buf.len() + 4 > MAX_REMOTE_TPAK_BYTES {
+                packs.push(finalize_pack(
+                    cur_pack_id,
+                    cur_tpak,
+                    cur_chunk_locs,
+                    cur_dag_locs,
+                    cur_solid_locs,
+                    cur_raw_solid_blocks,
+                    cur_raw_chunks,
+                    cur_raw_dags,
+                ));
+                cur_pack_id = cur_pack_id.saturating_add(1);
+                cur_tpak = start_pack_buf(cur_pack_id);
+                cur_chunk_locs = Vec::new();
+                cur_dag_locs = Vec::new();
+                cur_solid_locs = Vec::new();
+                cur_raw_solid_blocks = Vec::new();
+                cur_raw_chunks = Vec::new();
+                cur_raw_dags = Vec::new();
+            }
+            let offset = cur_tpak.len() as u64;
+            let raw_len = u32::from_le_bytes(buf[32..36].try_into().unwrap());
+            let comp_len = u32::from_le_bytes(buf[36..40].try_into().unwrap());
+            cur_tpak.extend_from_slice(&buf);
+            cur_chunk_locs.push((
+                h,
+                RemoteChunkLoc {
+                    pack_id: cur_pack_id,
+                    offset,
+                    raw_len,
+                    comp_len,
+                },
+            ));
+            cur_raw_chunks.push((h, buf));
+        }
+
+        for (h, rec) in unique_dags {
+            if cur_tpak.len() > 12 && cur_tpak.len() + 109 + 4 > MAX_REMOTE_TPAK_BYTES {
+                packs.push(finalize_pack(
+                    cur_pack_id,
+                    cur_tpak,
+                    cur_chunk_locs,
+                    cur_dag_locs,
+                    cur_solid_locs,
+                    cur_raw_solid_blocks,
+                    cur_raw_chunks,
+                    cur_raw_dags,
+                ));
+                cur_pack_id = cur_pack_id.saturating_add(1);
+                cur_tpak = start_pack_buf(cur_pack_id);
+                cur_chunk_locs = Vec::new();
+                cur_dag_locs = Vec::new();
+                cur_solid_locs = Vec::new();
+                cur_raw_solid_blocks = Vec::new();
+                cur_raw_chunks = Vec::new();
+                cur_raw_dags = Vec::new();
+            }
+            let offset = cur_tpak.len() as u64;
+            cur_tpak.extend_from_slice(&rec);
+            cur_dag_locs.push((
+                h,
+                RemoteDagLoc {
+                    pack_id: cur_pack_id,
+                    offset,
+                },
+            ));
+            cur_raw_dags.push((h, rec));
+        }
+
+        if !cur_chunk_locs.is_empty() || !cur_dag_locs.is_empty() {
+            packs.push(finalize_pack(
+                cur_pack_id,
+                cur_tpak,
+                cur_chunk_locs,
+                cur_dag_locs,
+                cur_solid_locs,
+                cur_raw_solid_blocks,
+                cur_raw_chunks,
+                cur_raw_dags,
+            ));
+            cur_pack_id = cur_pack_id.saturating_add(1);
+        }
+
+        if packs.is_empty() {
+            return Ok(UploadedRemoteMerkleBatch {
+                packs_uploaded: 0,
+                puts_issued: 0,
+                next_pack_id: cur_pack_id,
+                pub_pack_id: self.pub_pack_id,
+                pub_pack_offset: self.pub_pack_offset,
+                pub_dag_offset: self.pub_dag_offset,
+                loaded_packs: Vec::new(),
+            });
+        }
+
+        let put_with_retry = |key: &str, data: &[u8]| -> Result<()> {
+            let mut last_err = None;
+            for _ in 0..3 {
+                match self.store.put(key, data) {
+                    Ok(()) => return Ok(()),
+                    Err(e) => last_err = Some(e),
+                }
+            }
+            Err(last_err.unwrap())
+        };
+
+        // Upload `.tpak` payload FIRST, then `.tidx` pack directory (up to 8 packs in parallel over
+        // pooled Keep-Alive TLS 1.3 connections!) so stateless readers NEVER see a dangling `.tidx`.
+        let pack_count = packs.len();
+        let uploaded_flags: Vec<AtomicBool> =
+            (0..pack_count).map(|_| AtomicBool::new(false)).collect();
+        let first_err: Mutex<Option<DbError>> = Mutex::new(None);
+        let cancel = AtomicBool::new(false);
+
+        if pack_count == 1 {
+            let p = &packs[0];
+            let tpak_key = remote_pack_key(&self.prefix, p.pack_id);
+            let tidx_key = remote_pack_tidx_key(&self.prefix, p.pack_id);
+            match put_with_retry(&tpak_key, &p.tpak_bytes)
+                .and_then(|()| put_with_retry(&tidx_key, &p.tidx_bytes))
+            {
+                Ok(()) => uploaded_flags[0].store(true, Ordering::Release),
+                Err(e) => {
+                    *first_err.lock().unwrap() = Some(e);
+                }
+            }
+        } else {
+            let concurrency = pack_count.min(REMOTE_MERKLE_PARALLEL_CONCURRENCY);
+            let next_idx = AtomicUsize::new(0);
+            std::thread::scope(|scope| {
+                for _ in 0..concurrency {
+                    let packs_ref = &packs;
+                    let flags_ref = &uploaded_flags;
+                    let next_ref = &next_idx;
+                    let cancel_ref = &cancel;
+                    let err_ref = &first_err;
+                    let prefix_ref = &self.prefix;
+                    let put_fn = &put_with_retry;
+                    scope.spawn(move || {
+                        loop {
+                            if cancel_ref.load(Ordering::Acquire) {
+                                break;
+                            }
+                            let idx = next_ref.fetch_add(1, Ordering::Relaxed);
+                            if idx >= packs_ref.len() {
+                                break;
+                            }
+                            let p = &packs_ref[idx];
+                            let tpak_key = remote_pack_key(prefix_ref, p.pack_id);
+                            let tidx_key = remote_pack_tidx_key(prefix_ref, p.pack_id);
+                            match put_fn(&tpak_key, &p.tpak_bytes)
+                                .and_then(|()| put_fn(&tidx_key, &p.tidx_bytes))
+                            {
+                                Ok(()) => flags_ref[idx].store(true, Ordering::Release),
+                                Err(e) => {
+                                    cancel_ref.store(true, Ordering::Release);
+                                    if let Ok(mut eg) = err_ref.lock()
+                                        && eg.is_none()
+                                    {
+                                        *eg = Some(e);
+                                    }
+                                    break;
+                                }
+                            }
+                        }
+                    });
+                }
+            });
+        }
+
+        if let Some(e) = first_err.into_inner().ok().flatten() {
+            let mut rem_solids = Vec::new();
+            let mut rem_chunks = Vec::new();
+            let mut rem_dags = Vec::new();
+            for (i, pack) in packs.into_iter().enumerate() {
+                if !uploaded_flags[i].load(Ordering::Acquire) {
+                    rem_solids.extend(pack.raw_solid_blocks);
+                    rem_chunks.extend(pack.raw_chunks);
+                    rem_dags.extend(pack.raw_dags);
+                }
+            }
+            self.solid_blocks = rem_solids;
+            self.chunks = rem_chunks;
+            self.dags = rem_dags;
+            return Err(Box::new((e, self)));
+        }
+
+        let mut loaded_packs = Vec::with_capacity(pack_count);
+        for pack in packs {
+            loaded_packs.push((
+                pack.pack_id,
+                pack.chunk_locs,
+                pack.dag_locs,
+                pack.solid_locs,
+            ));
+        }
+        let puts_issued = loaded_packs.len().saturating_mul(2);
+
+        Ok(UploadedRemoteMerkleBatch {
+            packs_uploaded: loaded_packs.len(),
+            puts_issued,
+            next_pack_id: cur_pack_id,
+            pub_pack_id: self.pub_pack_id,
+            pub_pack_offset: self.pub_pack_offset,
+            pub_dag_offset: self.pub_dag_offset,
+            loaded_packs,
+        })
+    }
+}
+
+pub struct MerkleDagStore {
+    dir: PathBuf,
+    active_pack_id: u32,
+    active_pack: File,
+    active_pack_len: u64,
+    pack_dirty: bool,
+    dag_log: File,
+    dag_dirty: bool,
+    pending_dag_buf: Vec<u8>,
+    solid_batch_depth: usize,
+    index: Arc<RwLock<MerkleReadIndex>>,
+    chunk_disk_idx: Arc<DiskHashIndex<CHUNK_LOC_VSIZE>>,
+    node_disk_idx: Arc<DiskHashIndex<DAG_NODE_VSIZE>>,
+    max_ram_index_entries: usize,
+    key_ring: Option<KeyRing>,
+    compression_profile: CompressionProfile,
+    /// Optional remote ObjectStore + prefix for stateless S3-primary batched `.tpak`/`.tidx` chunks & DAG nodes!
+    remote_store: Option<(Arc<dyn ObjectStore>, String)>,
+    remote_packs: Arc<RwLock<RemotePackDirectory>>,
+    remote_refresh_gate: Arc<RemotePackRefreshGate>,
+    remote_prewarm_started: Arc<AtomicBool>,
+    shutdown: Arc<AtomicBool>,
+    next_remote_pack_id: u32,
+    remote_published_pack_id: u32,
+    remote_published_pack_offset: u64,
+    remote_published_dag_offset: u64,
+    pending_remote_solid_blocks: Vec<PendingRemoteSolidBlock>,
+    pending_remote_chunks: Vec<(Hash256, Vec<u8>)>,
+    pending_remote_dags: Vec<(Hash256, [u8; 109])>,
+    pub stats: MerkleDagStats,
+}
+
+impl MerkleDagStore {
+    pub fn open(dir: impl AsRef<Path>) -> Result<Self> {
+        Self::open_with_keyring(dir, None)
+    }
+
+    pub fn open_with_encryption(
+        dir: impl AsRef<Path>,
+        encryption_key: Option<[u8; 32]>,
+    ) -> Result<Self> {
+        Self::open_with_keyring(dir, KeyRing::from_optional_key(encryption_key))
+    }
+
+    pub fn open_with_keyring(
+        dir: impl AsRef<Path>,
+        key_ring: Option<KeyRing>,
+    ) -> Result<Self> {
+        Self::open_with_max_ram_index_entries(dir, key_ring, DEFAULT_MAX_RAM_INDEX_ENTRIES)
+    }
+
+    /// Open a `MerkleDagStore` with an explicit upper bound on hot in-RAM index entries
+    /// (`chunks.len() + nodes.len() <= max_ram_index_entries`). Cold entries spill transparently
+    /// into 64-partition disk-backed `DiskHashIndex`es under `<dir>/merkle_idx/{chunks,nodes}`,
+    /// and a valid `merkle_idx/checkpoint.meta` enables O(tail) fast boot by seeking directly
+    /// past already-indexed packfiles and `dag_nodes.log` offsets!
+    pub fn open_with_max_ram_index_entries(
+        dir: impl AsRef<Path>,
+        key_ring: Option<KeyRing>,
+        max_ram_index_entries: usize,
+    ) -> Result<Self> {
+        let dir = dir.as_ref().to_path_buf();
+        fs::create_dir_all(&dir)?;
+
+        let max_ram = max_ram_index_entries.max(1);
+        let idx_root = dir.join("merkle_idx");
+        let chunk_disk_idx = Arc::new(DiskHashIndex::<CHUNK_LOC_VSIZE>::open(
+            idx_root.join("chunks"),
+            DEFAULT_DISK_INDEX_CACHE_BYTES,
+        )?);
+        let node_disk_idx = Arc::new(DiskHashIndex::<DAG_NODE_VSIZE>::open(
+            idx_root.join("nodes"),
+            DEFAULT_DISK_INDEX_CACHE_BYTES,
+        )?);
+
+        let mut chunks: HashMap<Hash256, ChunkLocation> = HashMap::new();
+        let mut stats = MerkleDagStats::default();
+
+        let mut pack_ids = list_pack_ids(&dir)?;
+        pack_ids.sort_unstable();
+        let dag_path = dir.join("dag_nodes.log");
+        let dag_disk_len = if dag_path.exists() {
+            fs::metadata(&dag_path)?.len()
+        } else {
+            0
+        };
+
+        // Check for valid CRC32C-verified `merkle_idx/checkpoint.meta` for O(tail) fast boot!
+        let valid_checkpoint = read_checkpoint_meta(&dir).filter(|cp| {
+            let has_disk_entries =
+                chunk_disk_idx.disk_entry_count() > 0 || node_disk_idx.disk_entry_count() > 0;
+            let offsets_zero = cp.indexed_pack_offset == 0 && cp.indexed_dag_offset == 0;
+            if !has_disk_entries && !offsets_zero {
+                return false;
+            }
+            if cp.indexed_dag_offset > dag_disk_len {
+                return false;
+            }
+            if cp.indexed_pack_id == 0 {
+                return cp.indexed_pack_offset == 0;
+            }
+            let p = pack_path(&dir, cp.indexed_pack_id);
+            match fs::metadata(&p) {
+                Ok(m) => cp.indexed_pack_offset <= m.len(),
+                Err(_) => cp.indexed_pack_id == 1 && cp.indexed_pack_offset == 0 && pack_ids.is_empty(),
+            }
+        });
+
+        let mut replayed_log_bytes = 0u64;
+        if let Some(cp) = valid_checkpoint {
+            stats.total_physical_bytes = cp.total_physical_bytes;
+            stats.total_logical_bytes = cp.total_logical_bytes;
+        }
+
+        // Scan existing packfiles (skipping packs & offsets already checkpointed in `DiskHashIndex`!).
+        for (idx, &pid) in pack_ids.iter().enumerate() {
+            let is_last = idx + 1 == pack_ids.len();
+            if let Some(cp) = valid_checkpoint {
+                if pid < cp.indexed_pack_id {
+                    continue;
+                }
+                let start_offset = if pid == cp.indexed_pack_id {
+                    cp.indexed_pack_offset
+                } else {
+                    0
+                };
+                replayed_log_bytes = replayed_log_bytes.saturating_add(
+                    scan_packfile_from_offset(
+                        &dir,
+                        pid,
+                        is_last,
+                        start_offset,
+                        &mut chunks,
+                        &chunk_disk_idx,
+                        max_ram,
+                        &mut stats,
+                    )?,
+                );
+            } else {
+                replayed_log_bytes = replayed_log_bytes.saturating_add(scan_packfile_from_offset(
+                    &dir,
+                    pid,
+                    is_last,
+                    0,
+                    &mut chunks,
+                    &chunk_disk_idx,
+                    max_ram,
+                    &mut stats,
+                )?);
+            }
+        }
+
+        let (active_pack_id, active_pack, active_pack_len) = if let Some(&last_id) = pack_ids.last()
+        {
+            let p = pack_path(&dir, last_id);
+            let mut f = OpenOptions::new().read(true).write(true).open(&p)?;
+            let len = f.seek(SeekFrom::End(0))?;
+            (last_id, f, len)
+        } else {
+            let p = pack_path(&dir, 1);
+            let f = OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .read(true)
+                .write(true)
+                .open(&p)?;
+            (1, f, 0)
+        };
+
+        // Load Merkle-DAG nodes log (seeking directly past `indexed_dag_offset` when checkpointed!).
+        let mut nodes: HashMap<Hash256, DagNode> = HashMap::new();
+        if dag_path.exists() {
+            let dag_start_offset = valid_checkpoint.map_or(0, |cp| cp.indexed_dag_offset);
+            let (dag_records, dag_replayed) = load_dag_nodes_from_offset(
+                &dag_path,
+                dag_start_offset,
+                &mut nodes,
+                &mut chunks,
+                &chunk_disk_idx,
+                &node_disk_idx,
+                max_ram,
+            )?;
+            stats.total_physical_bytes += dag_records * 109;
+            replayed_log_bytes = replayed_log_bytes.saturating_add(dag_replayed);
+        }
+        if chunks.len().saturating_add(nodes.len()) > max_ram {
+            spill_maps_to_disk(&mut chunks, &mut nodes, &chunk_disk_idx, &node_disk_idx, max_ram)?;
+        }
+
+        let disk_chunks = chunk_disk_idx.disk_entry_count();
+        let disk_nodes = node_disk_idx.disk_entry_count();
+        stats.unique_chunks = (disk_chunks as usize).saturating_add(chunks.len());
+        stats.unique_dag_nodes = (disk_nodes as usize).saturating_add(nodes.len());
+        stats.ram_index_entries = chunks.len().saturating_add(nodes.len());
+        stats.disk_index_entries = disk_chunks.saturating_add(disk_nodes);
+        stats.replayed_log_bytes = replayed_log_bytes;
+
+        let dag_log = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .append(true)
+            .open(&dag_path)?;
+
+        Ok(Self {
+            dir,
+            active_pack_id,
+            active_pack,
+            active_pack_len,
+            pack_dirty: false,
+            dag_log,
+            dag_dirty: false,
+            pending_dag_buf: Vec::with_capacity(16 * 1024),
+            solid_batch_depth: 0,
+            index: Arc::new(RwLock::new(MerkleReadIndex {
+                chunks,
+                nodes,
+                staged_raw: Vec::new(),
+                staged_entries: Vec::new(),
+                staged_index: HashMap::new(),
+                blob_cache: HashMap::new(),
+                solid_block_cache: HashMap::new(),
+                dict_meta_cache: HashMap::new(),
+                solid_frame_cache: HashMap::new(),
+                solid_bytes_decompressed: AtomicU64::new(0),
+                dict_frames_decompressed: AtomicU64::new(0),
+                chunk_reads: AtomicU64::new(0),
+                lru_tick: 0,
+                cache_bytes: 0,
+                max_cache_entries: 4096,
+                max_cache_bytes: 64 * 1024 * 1024,
+                solid_cache_bytes: 0,
+                max_solid_cache_bytes: SOLID_BLOCK_CACHE_MAX_BYTES,
+            })),
+            chunk_disk_idx,
+            node_disk_idx,
+            max_ram_index_entries: max_ram,
+            key_ring,
+            compression_profile: CompressionProfile::Balanced,
+            remote_store: None,
+            remote_packs: Arc::new(RwLock::new(RemotePackDirectory::default())),
+            remote_refresh_gate: Arc::new(RemotePackRefreshGate::default()),
+            remote_prewarm_started: Arc::new(AtomicBool::new(false)),
+            shutdown: Arc::new(AtomicBool::new(false)),
+            next_remote_pack_id: 1,
+            remote_published_pack_id: 0,
+            remote_published_pack_offset: 0,
+            remote_published_dag_offset: 0,
+            pending_remote_solid_blocks: Vec::new(),
+            pending_remote_chunks: Vec::new(),
+            pending_remote_dags: Vec::new(),
+            stats,
+        })
+    }
+
+    /// Bytes of packfiles + `dag_nodes.log` replayed during `MerkleDagStore::open`
+    /// (`0` when booted from an up-to-date `merkle_idx/checkpoint.meta`!).
+    pub fn replayed_log_bytes(&self) -> u64 {
+        self.stats.replayed_log_bytes
+    }
+
+    /// Builder method configuring the upper bound on in-RAM hot index entries (immediately spills
+    /// excess hot entries to the disk-backed 64-partition index if already above `max_entries`).
+    pub fn with_max_ram_index_entries(mut self, max_entries: usize) -> Self {
+        let _ = self.set_max_ram_index_entries(max_entries);
+        self
+    }
+
+    /// Builder method configuring the decompressed solid-block LRU cache cap in bytes.
+    pub fn with_solid_block_cache_bytes(self, max_bytes: usize) -> Self {
+        if let Ok(mut idx) = self.index.write() {
+            idx.max_solid_cache_bytes = max_bytes.max(16 * 1024 * 1024);
+        }
+        self
+    }
+
+    /// Dynamically adjust `max_ram_index_entries`, spilling excess entries to disk immediately.
+    pub fn set_max_ram_index_entries(&mut self, max_entries: usize) -> Result<()> {
+        self.max_ram_index_entries = max_entries.max(1);
+        self.spill_if_needed()
+    }
+
+    pub fn max_ram_index_entries(&self) -> usize {
+        self.max_ram_index_entries
+    }
+
+    /// Current number of chunk + DAG node index entries held in hot RAM.
+    pub fn ram_index_entries(&self) -> usize {
+        self.index
+            .read()
+            .map(|idx| idx.chunks.len().saturating_add(idx.nodes.len()))
+            .unwrap_or(self.stats.ram_index_entries)
+    }
+
+    /// Total number of chunk + DAG node index entries spilled to the 64-partition `DiskHashIndex`.
+    pub fn disk_index_entries(&self) -> u64 {
+        self.chunk_disk_idx
+            .disk_entry_count()
+            .saturating_add(self.node_disk_idx.disk_entry_count())
+    }
+
+    /// Force-spill all current hot RAM index entries into `DiskHashIndex`es and atomically persist
+    /// `merkle_idx/checkpoint.meta` so subsequent `MerkleDagStore::open` seeks directly past all
+    /// indexed bytes (`O(tail)` fast boot)!
+    pub fn spill_ram_index_to_disk(&mut self) -> Result<()> {
+        // Ensure active packfile and pending DAG buffer are flushed to disk BEFORE checkpointing
+        // offsets so `checkpoint.meta` NEVER points ahead of durable log bytes!
+        self.flush_local_batch(true)?;
+
+        let (chunk_batch, node_batch) = {
+            let idx = self
+                .index
+                .read()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            let cb: Vec<([u8; 32], [u8; CHUNK_LOC_VSIZE])> = idx
+                .chunks
+                .iter()
+                .map(|(h, loc)| (h.0, loc.encode_fixed()))
+                .collect();
+            let nb: Vec<([u8; 32], [u8; DAG_NODE_VSIZE])> = idx
+                .nodes
+                .iter()
+                .map(|(h, node)| (h.0, node.encode_fixed()))
+                .collect();
+            (cb, nb)
+        };
+        // Crash/concurrency safety: write to DiskHashIndex FIRST while entries are still in hot RAM,
+        // so concurrent lock-free readers NEVER miss a key during spill!
+        if !chunk_batch.is_empty() {
+            self.chunk_disk_idx.insert_batch(&chunk_batch)?;
+        }
+        if !node_batch.is_empty() {
+            self.node_disk_idx.insert_batch(&node_batch)?;
+        }
+        let (ram_chunks, ram_nodes) = {
+            let mut idx_w = self
+                .index
+                .write()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            for (k, _) in &chunk_batch {
+                idx_w.chunks.remove(&Hash256(*k));
+            }
+            for (k, _) in &node_batch {
+                idx_w.nodes.remove(&Hash256(*k));
+            }
+            let target_cap = self.max_ram_index_entries.min(4_096);
+            if idx_w.chunks.capacity() > target_cap.saturating_mul(2) {
+                idx_w.chunks.shrink_to(target_cap);
+            }
+            if idx_w.nodes.capacity() > target_cap.saturating_mul(2) {
+                idx_w.nodes.shrink_to(target_cap);
+            }
+            (idx_w.chunks.len(), idx_w.nodes.len())
+        };
+        self.refresh_index_stats(ram_chunks, ram_nodes);
+
+        // Atomically persist `merkle_idx/checkpoint.meta` (temp + fsync + rename + CRC32C)
+        // when all hot entries have been committed to `DiskHashIndex`!
+        if ram_chunks == 0 && ram_nodes == 0 {
+            let dag_len = self.dag_log.metadata().map(|m| m.len()).unwrap_or(0);
+            write_checkpoint_meta(
+                &self.dir,
+                &MerkleIndexCheckpoint {
+                    indexed_pack_id: self.active_pack_id,
+                    indexed_pack_offset: self.active_pack_len,
+                    indexed_dag_offset: dag_len,
+                    total_physical_bytes: self.stats.total_physical_bytes,
+                    total_logical_bytes: self.stats.total_logical_bytes,
+                },
+            )?;
+        }
+        Ok(())
+    }
+
+    fn spill_if_needed(&mut self) -> Result<()> {
+        let ram_len = {
+            let idx = self
+                .index
+                .read()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            idx.chunks.len().saturating_add(idx.nodes.len())
+        };
+        if ram_len > self.max_ram_index_entries {
+            self.spill_ram_index_to_disk()?;
+        }
+        Ok(())
+    }
+
+    fn refresh_index_stats(&mut self, ram_chunks: usize, ram_nodes: usize) {
+        let disk_chunks = self.chunk_disk_idx.disk_entry_count();
+        let disk_nodes = self.node_disk_idx.disk_entry_count();
+        self.stats.unique_chunks = (disk_chunks as usize).saturating_add(ram_chunks);
+        self.stats.unique_dag_nodes = (disk_nodes as usize).saturating_add(ram_nodes);
+        self.stats.ram_index_entries = ram_chunks.saturating_add(ram_nodes);
+        self.stats.disk_index_entries = disk_chunks.saturating_add(disk_nodes);
+    }
+
+    fn contains_chunk(&self, hash: &Hash256) -> Result<bool> {
+        let in_ram = {
+            let idx = self
+                .index
+                .read()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            idx.staged_index.contains_key(hash) || idx.chunks.contains_key(hash)
+        };
+        if in_ram {
+            return Ok(true);
+        }
+        self.chunk_disk_idx.contains(&hash.0)
+    }
+
+    #[inline]
+    pub fn use_solid_blocks(&self) -> bool {
+        self.remote_store.is_none() && self.compression_profile != CompressionProfile::Fast
+    }
+
+    #[inline]
+    pub fn solid_zstd_level(&self) -> i32 {
+        match self.compression_profile {
+            CompressionProfile::MaxRatio => 4,
+            _ => 3,
+        }
+    }
+
+    #[inline]
+    pub fn solid_block_target_bytes(&self) -> usize {
+        match self.compression_profile {
+            CompressionProfile::MaxRatio => SOLID_BLOCK_MAX_RATIO_TARGET_BYTES,
+            CompressionProfile::Balanced => SOLID_BLOCK_TARGET_BYTES,
+            CompressionProfile::Fast => 4 * 1024 * 1024,
+        }
+    }
+
+    pub fn begin_solid_batch(&mut self) {
+        self.solid_batch_depth = self.solid_batch_depth.saturating_add(1);
+    }
+
+    pub fn end_solid_batch(&mut self) -> Result<()> {
+        self.solid_batch_depth = self.solid_batch_depth.saturating_sub(1);
+        if self.solid_batch_depth == 0 {
+            let _ = self.flush_solid_staging()?;
+        }
+        Ok(())
+    }
+
+    fn contains_node(&self, hash: &Hash256) -> Result<bool> {
+        let in_ram = self
+            .index
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?
+            .nodes
+            .contains_key(hash);
+        if in_ram {
+            return Ok(true);
+        }
+        self.node_disk_idx.contains(&hash.0)
+    }
+
+    pub fn with_profile(mut self, profile: CompressionProfile) -> Self {
+        self.compression_profile = profile;
+        self
+    }
+
+    pub fn set_compression_profile(&mut self, profile: CompressionProfile) {
+        self.compression_profile = profile;
+    }
+
+    pub fn compression_profile(&self) -> CompressionProfile {
+        self.compression_profile
+    }
+
+    /// Obtain a lightweight lock-free `MerkleReadHandle` so queries can drop `DbInner` read lock
+    /// BEFORE performing local packfile, disk-index, or remote S3 Merkle-DAG hydration!
+    pub fn read_handle(&self) -> MerkleReadHandle {
+        MerkleReadHandle {
+            dir: self.dir.clone(),
+            index: self.index.clone(),
+            chunk_disk_idx: self.chunk_disk_idx.clone(),
+            node_disk_idx: self.node_disk_idx.clone(),
+            key_ring: self.key_ring.clone(),
+            remote_store: self.remote_store.clone(),
+            remote_packs: self.remote_packs.clone(),
+            remote_refresh_gate: self.remote_refresh_gate.clone(),
+            remote_prewarm_started: self.remote_prewarm_started.clone(),
+            shutdown: self.shutdown.clone(),
+        }
+    }
+
+    /// Convenience alias for `intern_blob`.
+    pub fn put_chunk_bytes(&mut self, data: &[u8]) -> Result<Hash256> {
+        self.intern_blob(data)
+    }
+
+    /// Convenience alias for `read_blob`.
+    pub fn get_chunk_bytes(&self, hash: Hash256) -> Result<Vec<u8>> {
+        self.read_blob(hash)
+    }
+
+    /// Look up a single `DagNode` across hot RAM index -> 64-partition `DiskHashIndex`.
+    pub fn get_dag_node(&self, hash: Hash256) -> Result<Option<DagNode>> {
+        self.read_handle().get_dag_node(hash)
+    }
+
+    /// Explicitly insert a `DagNode` into the Merkle-DAG log and bounded hot/disk index.
+    pub fn put_dag_node(
+        &mut self,
+        parent_hash: Option<Hash256>,
+        chunk_hash: Hash256,
+        depth: u32,
+        approx_tokens: u32,
+    ) -> Result<DagNode> {
+        let mut nh = Blake3Hasher::new();
+        nh.update(&[0x01]);
+        nh.update(&parent_hash.unwrap_or(Hash256::ZERO).0);
+        nh.update(&chunk_hash.0);
+        let node_hash = Hash256(nh.finalize());
+
+        if let Some(existing) = self.get_dag_node(node_hash)? {
+            return Ok(existing);
+        }
+        let node = DagNode {
+            node_hash,
+            parent_hash,
+            chunk_hash,
+            depth,
+            approx_tokens,
+        };
+        self.append_dag_node(&node)?;
+        let (ram_chunks, ram_nodes) = {
+            let mut idx_w = self
+                .index
+                .write()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            idx_w.nodes.insert(node_hash, node);
+            (idx_w.chunks.len(), idx_w.nodes.len())
+        };
+        self.refresh_index_stats(ram_chunks, ram_nodes);
+        self.spill_if_needed()?;
+        Ok(node)
+    }
+
+    /// Attach a remote `ObjectStore` + prefix so chunks & DAG nodes are published as batched 64 MiB
+    /// `.tpak` + `.tidx` packfiles (`{prefix}/merkle/packs/pack_{id:08}.{tpak,tidx}`) and readable
+    /// by stateless pods via byte-range GETs (with legacy `.blk`/`.dag` read fallback)!
+    pub fn attach_remote_store(&mut self, store: Arc<dyn ObjectStore>, prefix: impl Into<String>) {
+        let clean = prefix.into().trim_matches('/').to_string();
+        let eff_prefix = if clean.is_empty() {
+            "trajectdb".to_string()
+        } else {
+            clean
+        };
+        self.remote_prewarm_started.store(false, Ordering::Release);
+        // Discover highest existing remote pack ID so restarts never overwrite sealed remote packs,
+        // and capture existing `.tidx` keys to overlap background pre-warming with pod boot!
+        let mut existing_tidx_keys: Vec<(u32, String)> = Vec::new();
+        if let Ok(keys) = store.list(&format!("{eff_prefix}/merkle/packs/")) {
+            let mut max_id = 0u32;
+            for k in keys {
+                if let Some(pid) = parse_remote_pack_id_from_key(&k, ".tidx") {
+                    max_id = max_id.max(pid);
+                    existing_tidx_keys.push((pid, k));
+                } else if let Some(pid) = parse_remote_pack_id_from_key(&k, ".tpak") {
+                    max_id = max_id.max(pid);
+                }
+            }
+            self.next_remote_pack_id = self.next_remote_pack_id.max(max_id.saturating_add(1));
+        }
+        self.remote_store = Some((store, eff_prefix));
+        if !existing_tidx_keys.is_empty() {
+            spawn_remote_pack_dir_prewarm_impl(
+                &self.remote_store,
+                &self.remote_packs,
+                &self.remote_refresh_gate,
+                &self.remote_prewarm_started,
+                &self.shutdown,
+                Some(existing_tidx_keys),
+            );
+        }
+    }
+
+    /// Idempotently spawn a non-blocking background thread to pre-warm the remote Merkle
+    /// `pack_*.tidx` directory (at most once per attached remote store; uses `Weak` references
+    /// and a shutdown check so dropping `MerkleDagStore` never blocks or leaks).
+    pub fn spawn_remote_pack_dir_prewarm(&self) {
+        spawn_remote_pack_dir_prewarm_impl(
+            &self.remote_store,
+            &self.remote_packs,
+            &self.remote_refresh_gate,
+            &self.remote_prewarm_started,
+            &self.shutdown,
+            None,
+        );
+    }
+
+    pub fn set_key_ring(&mut self, key_ring: Option<KeyRing>) {
+        self.key_ring = key_ring;
+    }
+
+    /// Intern an arbitrary payload blob (output text, tool args, tool result, multimodal asset).
+    pub fn intern_blob(&mut self, data: &[u8]) -> Result<Hash256> {
+        let (hash, _, _) = self.intern_blob_with_dedup(data)?;
+        Ok(hash)
+    }
+
+    /// Intern a payload blob and return `(hash, was_deduplicated, newly_written_physical_bytes)`.
+    pub fn intern_blob_with_dedup(&mut self, data: &[u8]) -> Result<(Hash256, bool, u64)> {
+        let mut h = Blake3Hasher::new();
+        h.update(&[0x00]);
+        h.update(data);
+        let hash = Hash256(h.finalize());
+
+        self.stats.total_logical_bytes += data.len() as u64;
+        if self.contains_chunk(&hash)? {
+            return Ok((hash, true, 0));
+        }
+        let phys_before = self.stats.total_physical_bytes;
+        self.write_chunk(hash, data)?;
+        let phys_delta = self.stats.total_physical_bytes.saturating_sub(phys_before);
+        Ok((hash, false, phys_delta))
+    }
+
+    /// Read and decompress a content-addressed blob (falls back to remote ObjectStore in stateless mode!).
+    pub fn read_blob(&self, hash: Hash256) -> Result<Vec<u8>> {
+        self.read_handle().read_blob(hash)
+    }
+
+    /// Batch-hydrate multiple content-addressed blobs in exact caller order, coalescing and
+    /// parallelizing cold remote `.tpak` reads over `ObjectStore::get_ranges_coalesced`.
+    pub fn read_blobs_batch(&self, hashes: &[Hash256]) -> Result<Vec<Vec<u8>>> {
+        self.read_handle().read_blobs_batch(hashes)
+    }
+
+    /// Inspect the `TC01` lossless codec tag stored on disk for a local unencrypted chunk.
+    pub fn chunk_codec(&self, hash: Hash256) -> Result<Option<CompressionCodec>> {
+        if self.key_ring.is_some() {
+            return Ok(None);
+        }
+        {
+            let idx = self
+                .index
+                .read()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            if idx.staged_index.contains_key(&hash) {
+                return Ok(Some(CompressionCodec::Zstd));
+            }
+        }
+        let Some(loc) = self.read_handle().lookup_chunk_location(hash)? else {
+            return Ok(None);
+        };
+        if (loc.pack_id & SOLID_PACK_BIT) != 0 {
+            return Ok(Some(CompressionCodec::Zstd));
+        }
+        if (loc.compressed_len as usize) < FRAME_HEADER_LEN {
+            return Ok(None);
+        }
+        let mut f = File::open(pack_path(&self.dir, loc.pack_id))?;
+        f.seek(SeekFrom::Start(loc.offset + 44))?;
+        let mut hdr = [0u8; FRAME_HEADER_LEN];
+        f.read_exact(&mut hdr)?;
+        Ok(frame_codec(&hdr))
+    }
+
+    /// Store an arbitrary multimodal blob with shift-invariant **FastCDC** content-defined chunking
+    /// (`4 KiB / 16 KiB / 64 KiB`, or single chunk when `<= 16 KiB`), automatic magic-byte bypass for
+    /// already-compressed media, content-addressed deduplication, and an `FM01` manifest keyed by
+    /// `BLAKE3(0x02 || data)`.
+    pub fn put_blob_fastcdc(&mut self, data: &[u8]) -> Result<StoredBlobInfo> {
+        self.put_blob_fastcdc_params(data, FASTCDC_MIN_CHUNK, FASTCDC_AVG_CHUNK, FASTCDC_MAX_CHUNK)
+    }
+
+    /// Store a large text/JSON attribute payload using 64 KiB average FastCDC chunks (16 KiB..256 KiB):
+    /// gives Zstd a 4× wider LZ77 compression window while preserving multi-turn prefix dedup and
+    /// cutting chunk-index metadata overhead by 4×.
+    pub fn put_blob_fastcdc_large(&mut self, data: &[u8]) -> Result<StoredBlobInfo> {
+        self.put_blob_fastcdc_params(
+            data,
+            FASTCDC_LARGE_MIN_CHUNK,
+            FASTCDC_LARGE_AVG_CHUNK,
+            FASTCDC_LARGE_MAX_CHUNK,
+        )
+    }
+
+    fn put_blob_fastcdc_params(
+        &mut self,
+        data: &[u8],
+        min_chunk: usize,
+        avg_chunk: usize,
+        max_chunk: usize,
+    ) -> Result<StoredBlobInfo> {
+        let mut h = Blake3Hasher::new();
+        h.update(&[0x02]);
+        h.update(data);
+        let blob_hash = Hash256(h.finalize());
+
+        let media_fmt = detect_media_format(data);
+        // O(1) exact-duplicate fast-path: skip FastCDC chunking & per-chunk hashing completely
+        // when the exact same multi-hundred-KiB prompt/attribute blob is already persisted!
+        if self.contains_chunk(&blob_hash)? {
+            self.stats.total_logical_bytes += data.len() as u64;
+            return Ok(StoredBlobInfo {
+                blob_hash,
+                raw_bytes: data.len() as u64,
+                stored_bytes: 0,
+                chunk_count: 1,
+                deduped_chunks: 1,
+                media_format: media_format_str(media_fmt),
+            });
+        }
+        let ranges: Vec<(usize, usize)> = if data.is_empty() {
+            Vec::new()
+        } else if data.len() <= avg_chunk {
+            vec![(0, data.len())]
+        } else {
+            fastcdc_split(data, min_chunk, avg_chunk, max_chunk)
+        };
+
+        let mut chunk_hashes = Vec::with_capacity(ranges.len());
+        let mut deduped_chunks = 0usize;
+        let mut stored_bytes = 0u64;
+        let use_solid = self.use_solid_blocks() && !media_fmt.is_already_compressed();
+
+        for (off, len) in ranges {
+            let slice = &data[off..off + len];
+            let mut ch = Blake3Hasher::new();
+            ch.update(&[0x00]);
+            ch.update(slice);
+            let chunk_hash = Hash256(ch.finalize());
+
+            self.stats.total_logical_bytes += len as u64;
+            let exists = self.contains_chunk(&chunk_hash)?;
+            if exists {
+                deduped_chunks += 1;
+            } else if media_fmt.is_already_compressed() {
+                stored_bytes += self.write_chunk_raw_passthrough(chunk_hash, slice)?;
+            } else if use_solid {
+                stored_bytes += self.stage_chunk_for_solid(chunk_hash, slice)?;
+            } else {
+                let compressed = encode_blob_lossless(slice, self.compression_profile);
+                stored_bytes += self.write_chunk_compressed(chunk_hash, slice, compressed)?;
+            }
+            chunk_hashes.push(chunk_hash);
+        }
+
+        // Persist compact FM01 manifest keyed by `blob_hash` for automatic restart durability
+        let manifest_exists = self.contains_chunk(&blob_hash)?;
+        if !manifest_exists {
+            let mut manifest = Vec::with_capacity(16 + chunk_hashes.len() * 32);
+            manifest.extend_from_slice(FASTCDC_MANIFEST_MAGIC);
+            manifest.extend_from_slice(&(data.len() as u64).to_le_bytes());
+            let chunk_count_u32 = u32::try_from(chunk_hashes.len())
+                .map_err(|_| DbError::PayloadTooLarge("FastCDC chunk count exceeds u32::MAX".into()))?;
+            manifest.extend_from_slice(&chunk_count_u32.to_le_bytes());
+            for ch in &chunk_hashes {
+                manifest.extend_from_slice(&ch.0);
+            }
+            if self.use_solid_blocks() {
+                stored_bytes += self.stage_chunk_for_solid(blob_hash, &manifest)?;
+            } else {
+                stored_bytes += self.write_chunk_raw_passthrough(blob_hash, &manifest)?;
+            }
+        }
+
+        if self.solid_batch_depth == 0 {
+            stored_bytes += self.flush_solid_staging()?;
+        }
+
+        Ok(StoredBlobInfo {
+            blob_hash,
+            raw_bytes: data.len() as u64,
+            stored_bytes,
+            chunk_count: chunk_hashes.len(),
+            deduped_chunks,
+            media_format: media_format_str(media_fmt),
+        })
+    }
+
+    /// Reconstruct a FastCDC multimodal blob by `blob_hash`, enforcing `raw_len <= max_bytes`
+    /// BEFORE allocation.
+    pub fn get_blob_fastcdc(
+        &self,
+        blob_hash: &Hash256,
+        max_bytes: usize,
+    ) -> Result<Option<Vec<u8>>> {
+        self.read_handle().get_blob_fastcdc(blob_hash, max_bytes)
+    }
+
+    /// Store raw pixels 100% bit-exact losslessly as either a `TI01` keyframe (`YCoCg-R` + adaptive
+    /// PNG spatial predictors + `TC01`) or a compact `FD01`/`TD01` temporal frame delta when
+    /// `prev_frame_hash` is provided, chain depth `< 32`, dimensions/format match, and the delta is
+    /// strictly smaller than the keyframe. Keyed by `BLAKE3(0x03 || width || height || fmt || pixels)`.
+    pub fn put_raw_image_lossless(
+        &mut self,
+        width: u32,
+        height: u32,
+        fmt: PixelFormat,
+        pixels: &[u8],
+        prev_frame_hash: Option<&Hash256>,
+    ) -> Result<StoredImageInfo> {
+        // Validate dimensions/buffer and encode lossless TI01 keyframe
+        let keyframe = encode_raw_image_lossless(width, height, fmt, pixels, self.compression_profile)?;
+
+        let mut hasher = Blake3Hasher::new();
+        hasher.update(&[0x03]);
+        hasher.update(&width.to_le_bytes());
+        hasher.update(&height.to_le_bytes());
+        hasher.update(&[fmt as u8]);
+        hasher.update(pixels);
+        let media_hash = Hash256(hasher.finalize());
+
+        self.stats.total_logical_bytes += pixels.len() as u64;
+
+        // Deduplicate identical frames (and guarantee zero self-reference delta cycles!)
+        let already_exists = self.contains_chunk(&media_hash)?;
+        if already_exists {
+            let existing = self.read_blob(media_hash)?;
+            let is_delta = existing.len() >= IMAGE_DELTA_ENVELOPE_HEADER_LEN
+                && &existing[..4] == IMAGE_DELTA_ENVELOPE_MAGIC;
+            let codec = image_codec_label(&existing, is_delta);
+            return Ok(StoredImageInfo {
+                media_hash,
+                raw_bytes: pixels.len() as u64,
+                stored_bytes: existing.len() as u64,
+                codec,
+                is_delta,
+            });
+        }
+
+        let mut chosen = keyframe;
+        let mut is_delta = false;
+
+        if let Some(&prev_hash) = prev_frame_hash
+            && prev_hash != media_hash
+            && let Some(prev_raw) = self.read_handle().read_blob_optional(prev_hash)?
+        {
+            let prev_depth: Option<u8> = if prev_raw.len() >= IMAGE_HEADER_LEN
+                && &prev_raw[..4] == IMAGE_MAGIC
+            {
+                Some(0)
+            } else if prev_raw.len() >= IMAGE_DELTA_ENVELOPE_HEADER_LEN
+                && &prev_raw[..4] == IMAGE_DELTA_ENVELOPE_MAGIC
+            {
+                Some(prev_raw[36])
+            } else {
+                None
+            };
+
+            if let Some(pd) = prev_depth
+                && (pd as usize) < MAX_IMAGE_DELTA_DEPTH
+                && let Ok(Some(prev_img)) =
+                    self.read_handle().get_raw_image_lossless(&prev_hash, MAX_IMAGE_PIXELS)
+                && prev_img.width == width
+                && prev_img.height == height
+                && prev_img.format == fmt
+            {
+                let td01 = encode_frame_delta_lossless(
+                    &prev_img.pixels,
+                    pixels,
+                    self.compression_profile,
+                )?;
+                let fd01_len = IMAGE_DELTA_ENVELOPE_HEADER_LEN + td01.len();
+                if fd01_len < chosen.len() {
+                    let mut fd01 = Vec::with_capacity(fd01_len);
+                    fd01.extend_from_slice(IMAGE_DELTA_ENVELOPE_MAGIC);
+                    fd01.extend_from_slice(&prev_hash.0);
+                    fd01.push(pd + 1);
+                    fd01.extend_from_slice(&width.to_le_bytes());
+                    fd01.extend_from_slice(&height.to_le_bytes());
+                    fd01.push(fmt as u8);
+                    fd01.extend_from_slice(&td01);
+                    chosen = fd01;
+                    is_delta = true;
+                }
+            }
+        }
+
+        let codec = image_codec_label(&chosen, is_delta);
+        let stored_bytes = chosen.len() as u64;
+        self.write_chunk_raw_passthrough(media_hash, &chosen)?;
+
+        Ok(StoredImageInfo {
+            media_hash,
+            raw_bytes: pixels.len() as u64,
+            stored_bytes,
+            codec,
+            is_delta,
+        })
+    }
+
+    /// Reconstruct a bit-exact lossless raw image (iteratively resolving any `FD01` delta chain
+    /// with strict max depth `<= 32`).
+    pub fn get_raw_image_lossless(
+        &self,
+        media_hash: &Hash256,
+        max_pixels: usize,
+    ) -> Result<Option<DecodedRawImage>> {
+        self.read_handle()
+            .get_raw_image_lossless(media_hash, max_pixels)
+    }
+
+    /// Intern an ordered conversation history into the Merkle-DAG, returning `(head_hash, depth)`.
+    /// Shared prefixes across turns or across different agents require zero duplicate payload writes!
+    pub fn intern_messages(&mut self, messages: &[ChatMessage]) -> Result<(Option<Hash256>, u32)> {
+        if messages.is_empty() {
+            return Ok((None, 0));
+        }
+        let was_unbatched = self.solid_batch_depth == 0;
+        self.solid_batch_depth = self.solid_batch_depth.saturating_add(1);
+        let mut parent: Option<Hash256> = None;
+        for (idx, msg) in messages.iter().enumerate() {
+            let bytes = msg.canonical_bytes();
+            let tokens = approx_tokens(&msg.content) as u32 + 4;
+            let mut ch = Blake3Hasher::new();
+            ch.update(&[0x00]);
+            ch.update(&bytes);
+            let chunk_hash = Hash256(ch.finalize());
+
+            self.stats.total_message_refs += 1;
+            self.stats.total_logical_bytes += bytes.len() as u64;
+            let has_chunk = self.contains_chunk(&chunk_hash)?;
+            if has_chunk {
+                self.stats.deduplicated_message_refs += 1;
+            } else {
+                self.write_chunk(chunk_hash, &bytes)?;
+            }
+
+            let mut nh = Blake3Hasher::new();
+            nh.update(&[0x01]);
+            nh.update(&parent.unwrap_or(Hash256::ZERO).0);
+            nh.update(&chunk_hash.0);
+            let node_hash = Hash256(nh.finalize());
+
+            let has_node = self.contains_node(&node_hash)?;
+            if !has_node {
+                let node = DagNode {
+                    node_hash,
+                    parent_hash: parent,
+                    chunk_hash,
+                    depth: (idx + 1) as u32,
+                    approx_tokens: tokens,
+                };
+                self.append_dag_node(&node)?;
+                let (ram_chunks, ram_nodes) = {
+                    let mut idx_w = self
+                        .index
+                        .write()
+                        .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                    idx_w.nodes.insert(node_hash, node);
+                    (idx_w.chunks.len(), idx_w.nodes.len())
+                };
+                self.refresh_index_stats(ram_chunks, ram_nodes);
+                self.spill_if_needed()?;
+            }
+            parent = Some(node_hash);
+        }
+        self.solid_batch_depth = self.solid_batch_depth.saturating_sub(1);
+        // Flush all staged chunks + DAG node records in ONE batched syscall (zero per-message fsyncs!)
+        if was_unbatched {
+            self.flush_batch(false)?;
+        }
+        Ok((parent, messages.len() as u32))
+    }
+
+    /// Reconstruct the full chronological `Vec<ChatMessage>` from a Merkle-DAG head hash.
+    pub fn reconstruct_messages(&self, head: Hash256) -> Result<Vec<ChatMessage>> {
+        self.read_handle().reconstruct_messages(head)
+    }
+
+    pub fn blob_raw_len(&self, hash: Hash256) -> Result<Option<u32>> {
+        self.read_handle().blob_raw_len(hash)
+    }
+
+    pub fn fastcdc_blob_raw_len(&self, blob_hash: &Hash256) -> Result<Option<u64>> {
+        self.read_handle().fastcdc_blob_raw_len(blob_hash)
+    }
+
+    pub fn reconstruct_messages_bounded(
+        &self,
+        head: Hash256,
+        max_bytes: usize,
+    ) -> Result<Option<Vec<ChatMessage>>> {
+        self.read_handle().reconstruct_messages_bounded(head, max_bytes)
+    }
+
+    /// Get ordered list of `DagNode`s from root to `head` (no blob I/O needed!).
+    pub fn node_chain(&self, head: Hash256) -> Result<Vec<DagNode>> {
+        self.read_handle().node_chain(head)
+    }
+
+    /// DAG-memoized compressed-domain ASCII-case-insensitive search across a fleet of
+    /// `(trace_id, context_dag_head)` pairs.
+    pub fn search_dag_heads_ascii_ci(
+        &self,
+        heads: &[(TraceId, Hash256)],
+        needle: &[u8],
+    ) -> Result<(Vec<TraceId>, MerkleDagSearchStats)> {
+        self.read_handle().search_dag_heads_ascii_ci(heads, needle)
+    }
+
+    /// Analyze prompt-cache reuse and detect exact prefix-cache invalidations across an agent trace!
+    /// Operates directly on the 80-byte Merkle-DAG node graph without decompressing message bodies.
+    pub fn analyze_prefix_reuse(&self, turns: &[(SpanId, u32, Hash256)]) -> Result<PromptCacheReport> {
+        let mut steps = Vec::with_capacity(turns.len());
+        let mut prev_chain: Vec<DagNode> = Vec::new();
+        let mut total_prompt_tokens = 0u64;
+        let mut total_reusable_tokens = 0u64;
+        let mut cache_bust_count = 0usize;
+
+        for (i, &(span_id, step_index, head)) in turns.iter().enumerate() {
+            let chain = self.node_chain(head)?;
+            let turn_tokens: u64 = chain.iter().map(|n| n.approx_tokens as u64).sum();
+            total_prompt_tokens += turn_tokens;
+
+            if i == 0 {
+                steps.push(CacheStepDiagnosis {
+                    span_id,
+                    step_index,
+                    total_messages: chain.len() as u32,
+                    total_tokens: turn_tokens,
+                    shared_prefix_messages: 0,
+                    shared_prefix_tokens: 0,
+                    cache_hit_rate: 0.0,
+                    cache_busted: false,
+                    bust_reason: None,
+                    invalidated_tokens: 0,
+                });
+                prev_chain = chain;
+                continue;
+            }
+
+            let min_len = prev_chain.len().min(chain.len());
+            let mut shared = 0usize;
+            while shared < min_len && prev_chain[shared].node_hash == chain[shared].node_hash {
+                shared += 1;
+            }
+            let shared_tokens: u64 = chain[..shared].iter().map(|n| n.approx_tokens as u64).sum();
+            let prev_tokens: u64 = prev_chain.iter().map(|n| n.approx_tokens as u64).sum();
+            total_reusable_tokens += shared_tokens;
+
+            let cache_hit_rate = if turn_tokens > 0 {
+                (shared_tokens as f64) / (turn_tokens as f64)
+            } else {
+                0.0
+            };
+
+            // A cache bust occurs when the new turn failed to preserve the entire previous prompt prefix
+            let cache_busted = shared < prev_chain.len();
+            let invalidated_tokens = prev_tokens.saturating_sub(shared_tokens);
+            let bust_reason = if cache_busted {
+                cache_bust_count += 1;
+                if shared == 0 {
+                    Some(format!(
+                        "Prefix diverged at message[0] (system prompt or root context mutated); invalidated ~{invalidated_tokens} cached tokens"
+                    ))
+                } else if chain.len() < prev_chain.len() {
+                    Some(format!(
+                        "History truncated/summarized at message[{shared}] ({} -> {} msgs); invalidated ~{invalidated_tokens} cached tokens",
+                        prev_chain.len(),
+                        chain.len()
+                    ))
+                } else {
+                    Some(format!(
+                        "Earlier turn rewritten at message[{shared}]; invalidated ~{invalidated_tokens} cached tokens"
+                    ))
+                }
+            } else {
+                None
+            };
+
+            steps.push(CacheStepDiagnosis {
+                span_id,
+                step_index,
+                total_messages: chain.len() as u32,
+                total_tokens: turn_tokens,
+                shared_prefix_messages: shared as u32,
+                shared_prefix_tokens: shared_tokens,
+                cache_hit_rate,
+                cache_busted,
+                bust_reason,
+                invalidated_tokens,
+            });
+            prev_chain = chain;
+        }
+
+        let overall_rate = if total_prompt_tokens > 0 {
+            (total_reusable_tokens as f64) / (total_prompt_tokens as f64)
+        } else {
+            0.0
+        };
+
+        Ok(PromptCacheReport {
+            turns_analyzed: turns.len(),
+            total_prompt_tokens,
+            total_reusable_prefix_tokens: total_reusable_tokens,
+            overall_prefix_reuse_rate: overall_rate,
+            cache_bust_count,
+            steps,
+        })
+    }
+
+    /// Flush local staged solid chunks & DAG nodes and optionally fsync local `active_pack`
+    /// strictly BEFORE `dag_log` WITHOUT performing any remote `ObjectStore` network I/O.
+    pub fn flush_local_batch(&mut self, sync: bool) -> Result<()> {
+        if sync || self.solid_batch_depth == 0 {
+            let _ = self.flush_solid_staging()?;
+        }
+        if sync && self.pack_dirty {
+            self.active_pack.sync_data()?;
+            self.pack_dirty = false;
+        }
+        if !self.pending_dag_buf.is_empty() {
+            let orig_len = self.dag_log.metadata()?.len();
+            let write_res = self
+                .dag_log
+                .write_all(&self.pending_dag_buf)
+                .and_then(|_| if sync { self.dag_log.sync_data() } else { Ok(()) });
+            if let Err(e) = write_res {
+                let _ = self.dag_log.set_len(orig_len);
+                let _ = self.dag_log.seek(SeekFrom::End(0));
+                return Err(e.into());
+            }
+            self.pending_dag_buf.clear();
+            self.dag_dirty = !sync;
+        } else if sync && self.dag_dirty {
+            self.dag_log.sync_data()?;
+            self.dag_dirty = false;
+        }
+        Ok(())
+    }
+
+    /// Fsync local packfile + `dag_nodes.log` ONLY (zero S3 network I/O; used in Phase 1 of
+    /// off-lock `TrajectDb::flush()` before releasing the global DB write lock!).
+    pub fn sync_local_only(&mut self) -> Result<()> {
+        self.flush_local_batch(true)
+    }
+
+    /// Collect all unpublished remote solid blocks, chunks & DAG nodes into a
+    /// `PendingRemoteMerkleBatch` under a brief lock so the caller can release the DB lock BEFORE
+    /// uploading `.tpak` + `.tidx` packfiles to `ObjectStore`!
+    pub fn take_pending_remote_batch(&mut self) -> Result<Option<PendingRemoteMerkleBatch>> {
+        let Some((store, prefix)) = self.remote_store.clone() else {
+            return Ok(None);
+        };
+        let dag_len = self.dag_log.metadata().map(|m| m.len()).unwrap_or(0);
+        let mut solid_blocks = std::mem::take(&mut self.pending_remote_solid_blocks);
+        let mut chunks = std::mem::take(&mut self.pending_remote_chunks);
+        let mut dags = std::mem::take(&mut self.pending_remote_dags);
+
+        // Also support the case where local chunks/DAGs were written BEFORE `attach_remote_store`
+        // was called: scan only local bytes beyond the last published watermark (ZERO decompression!).
+        if solid_blocks.is_empty()
+            && chunks.is_empty()
+            && (self.active_pack_id > self.remote_published_pack_id
+                || (self.active_pack_id == self.remote_published_pack_id
+                    && self.active_pack_len > self.remote_published_pack_offset))
+        {
+            let mut pack_ids = list_pack_ids(&self.dir)?;
+            pack_ids.sort_unstable();
+            for pid in pack_ids {
+                if pid < self.remote_published_pack_id {
+                    continue;
+                }
+                let start_off = if pid == self.remote_published_pack_id {
+                    self.remote_published_pack_offset
+                } else {
+                    0
+                };
+                read_raw_records_from_pack(
+                    &self.dir,
+                    pid,
+                    start_off,
+                    &mut solid_blocks,
+                    &mut chunks,
+                )?;
+            }
+        }
+        if dags.is_empty() && dag_len > self.remote_published_dag_offset {
+            let dag_path = self.dir.join("dag_nodes.log");
+            if dag_path.exists() {
+                read_raw_dags_from_log(&dag_path, self.remote_published_dag_offset, &mut dags)?;
+            }
+        }
+
+        if solid_blocks.is_empty() && chunks.is_empty() && dags.is_empty() {
+            return Ok(None);
+        }
+
+        let total_bytes: usize = solid_blocks
+            .iter()
+            .map(|b| b.record_bytes.len())
+            .sum::<usize>()
+            + chunks.iter().map(|(_, b)| b.len()).sum::<usize>()
+            + dags.len().saturating_mul(109);
+        let est_packs = (total_bytes / MAX_REMOTE_TPAK_BYTES).saturating_add(1) as u32;
+        let first_pack_id = self.next_remote_pack_id.max(1);
+        self.next_remote_pack_id = first_pack_id.saturating_add(est_packs);
+
+        Ok(Some(PendingRemoteMerkleBatch {
+            store,
+            prefix,
+            first_pack_id,
+            solid_blocks,
+            chunks,
+            dags,
+            pub_pack_id: self.active_pack_id,
+            pub_pack_offset: self.active_pack_len,
+            pub_dag_offset: dag_len,
+        }))
+    }
+
+    /// Phase 3 commit after `PendingRemoteMerkleBatch::upload` succeeds off-lock.
+    pub fn record_uploaded_remote_batch(&mut self, uploaded: UploadedRemoteMerkleBatch) {
+        self.next_remote_pack_id = self.next_remote_pack_id.max(uploaded.next_pack_id);
+        if uploaded.pub_pack_id > self.remote_published_pack_id
+            || (uploaded.pub_pack_id == self.remote_published_pack_id
+                && uploaded.pub_pack_offset > self.remote_published_pack_offset)
+        {
+            self.remote_published_pack_id = uploaded.pub_pack_id;
+            self.remote_published_pack_offset = uploaded.pub_pack_offset;
+        }
+        self.remote_published_dag_offset = self
+            .remote_published_dag_offset
+            .max(uploaded.pub_dag_offset);
+        if let Ok(mut dir) = self.remote_packs.write() {
+            for (pid, chunk_locs, dag_locs, solid_locs) in uploaded.loaded_packs {
+                dir.insert_pack(pid, chunk_locs, dag_locs, solid_locs);
+            }
+        }
+    }
+
+    /// Restore any un-uploaded solid blocks/chunks/DAGs if an off-lock remote upload failed so the
+    /// next flush retries cleanly.
+    pub fn restore_failed_remote_batch(&mut self, mut failed: PendingRemoteMerkleBatch) {
+        failed
+            .solid_blocks
+            .append(&mut self.pending_remote_solid_blocks);
+        self.pending_remote_solid_blocks = failed.solid_blocks;
+        failed.chunks.append(&mut self.pending_remote_chunks);
+        self.pending_remote_chunks = failed.chunks;
+        failed.dags.append(&mut self.pending_remote_dags);
+        self.pending_remote_dags = failed.dags;
+    }
+
+    /// Publish all pending chunks & DAG nodes to the attached remote `ObjectStore` as batched 64 MiB
+    /// solid-block `.tpak` + `.tidx` packfiles (8-way parallel upload + bounded O(1) streaming RAM
+    /// across multi-GiB shards!). Returns the number of remote packfiles uploaded.
+    pub fn publish_remote_packs(&mut self) -> Result<usize> {
+        self.sync_local_only()?;
+        let Some((store, prefix)) = self.remote_store.clone() else {
+            return Ok(0);
+        };
+
+        let mut total_uploaded = 0usize;
+
+        // Fast path 1: upload any already-buffered live pending records first.
+        if !self.pending_remote_solid_blocks.is_empty()
+            || !self.pending_remote_chunks.is_empty()
+            || !self.pending_remote_dags.is_empty()
+        {
+            if let Some(batch) = self.take_pending_remote_batch()? {
+                match batch.upload() {
+                    Ok(uploaded) => {
+                        total_uploaded += uploaded.packs_uploaded;
+                        self.record_uploaded_remote_batch(uploaded);
+                    }
+                    Err(boxed) => {
+                        let (e, remaining) = *boxed;
+                        self.restore_failed_remote_batch(remaining);
+                        return Err(e);
+                    }
+                }
+            }
+            return Ok(total_uploaded);
+        }
+
+        // Fast path 2 (bulk-convert --publish-only / post-attach backfill): stream local `.pak`
+        // files in bounded windows (`REMOTE_PUBLISH_PACK_WINDOW` = 8 packs ≈ 512 MiB peak RAM)
+        // with ZERO Zstd decompression/recompression and 8-way parallel GCS/S3 PUTs!
+        if self.active_pack_id > self.remote_published_pack_id
+            || (self.active_pack_id == self.remote_published_pack_id
+                && self.active_pack_len > self.remote_published_pack_offset)
+        {
+            let mut pack_ids: Vec<u32> = list_pack_ids(&self.dir)?
+                .into_iter()
+                .filter(|&pid| pid >= self.remote_published_pack_id)
+                .collect();
+            pack_ids.sort_unstable();
+
+            for window in pack_ids.chunks(REMOTE_PUBLISH_PACK_WINDOW) {
+                let mut solid_blocks = Vec::new();
+                let mut chunks = Vec::new();
+                for &pid in window {
+                    let start_off = if pid == self.remote_published_pack_id {
+                        self.remote_published_pack_offset
+                    } else {
+                        0
+                    };
+                    read_raw_records_from_pack(
+                        &self.dir,
+                        pid,
+                        start_off,
+                        &mut solid_blocks,
+                        &mut chunks,
+                    )?;
+                }
+                let last_pid = *window.last().unwrap();
+                let (next_pub_pid, next_pub_off) = if last_pid >= self.active_pack_id {
+                    (self.active_pack_id, self.active_pack_len)
+                } else {
+                    (last_pid.saturating_add(1), 0)
+                };
+                if solid_blocks.is_empty() && chunks.is_empty() {
+                    self.remote_published_pack_id = next_pub_pid;
+                    self.remote_published_pack_offset = next_pub_off;
+                    continue;
+                }
+                let first_pack_id = self.next_remote_pack_id.max(1);
+                let batch = PendingRemoteMerkleBatch {
+                    store: Arc::clone(&store),
+                    prefix: prefix.clone(),
+                    first_pack_id,
+                    solid_blocks,
+                    chunks,
+                    dags: Vec::new(),
+                    pub_pack_id: next_pub_pid,
+                    pub_pack_offset: next_pub_off,
+                    pub_dag_offset: self.remote_published_dag_offset,
+                };
+                match batch.upload() {
+                    Ok(uploaded) => {
+                        total_uploaded += uploaded.packs_uploaded;
+                        self.record_uploaded_remote_batch(uploaded);
+                    }
+                    Err(boxed) => {
+                        let (e, remaining) = *boxed;
+                        self.restore_failed_remote_batch(remaining);
+                        return Err(e);
+                    }
+                }
+            }
+        }
+
+        // Finally stream unpublished `dag_nodes.log` records (109 B each).
+        let dag_len = self.dag_log.metadata().map(|m| m.len()).unwrap_or(0);
+        if dag_len > self.remote_published_dag_offset {
+            let dag_path = self.dir.join("dag_nodes.log");
+            if dag_path.exists() {
+                let mut dags = Vec::new();
+                read_raw_dags_from_log(&dag_path, self.remote_published_dag_offset, &mut dags)?;
+                if !dags.is_empty() {
+                    let first_pack_id = self.next_remote_pack_id.max(1);
+                    let batch = PendingRemoteMerkleBatch {
+                        store,
+                        prefix,
+                        first_pack_id,
+                        solid_blocks: Vec::new(),
+                        chunks: Vec::new(),
+                        dags,
+                        pub_pack_id: self.remote_published_pack_id,
+                        pub_pack_offset: self.remote_published_pack_offset,
+                        pub_dag_offset: dag_len,
+                    };
+                    match batch.upload() {
+                        Ok(uploaded) => {
+                            total_uploaded += uploaded.packs_uploaded;
+                            self.record_uploaded_remote_batch(uploaded);
+                        }
+                        Err(boxed) => {
+                            let (e, remaining) = *boxed;
+                            self.restore_failed_remote_batch(remaining);
+                            return Err(e);
+                        }
+                    }
+                }
+            }
+        }
+
+        Ok(total_uploaded)
+    }
+
+    /// Flush any staged DAG nodes in one batched write syscall, optionally fsyncing `active_pack`
+    /// strictly BEFORE `dag_log` for crash-safe pointer ordering, and (when `sync == true` with a
+    /// remote store attached) uploading batched 64 MiB `.tpak` + `.tidx` packfiles!
+    pub fn flush_batch(&mut self, sync: bool) -> Result<()> {
+        self.flush_local_batch(sync)?;
+        if sync && self.remote_store.is_some() {
+            let _ = self.publish_remote_packs()?;
+        }
+        Ok(())
+    }
+
+    pub fn sync(&mut self) -> Result<()> {
+        self.flush_batch(true)
+    }
+
+    fn write_chunk(&mut self, hash: Hash256, raw: &[u8]) -> Result<()> {
+        if self.use_solid_blocks() && !detect_media_format(raw).is_already_compressed() {
+            let _ = self.stage_chunk_for_solid(hash, raw)?;
+            if self.solid_batch_depth == 0 {
+                let _ = self.flush_solid_staging()?;
+            }
+            return Ok(());
+        }
+        let compressed = encode_blob_lossless(raw, self.compression_profile);
+        let _ = self.write_chunk_compressed(hash, raw, compressed)?;
+        Ok(())
+    }
+
+    fn stage_chunk_for_solid(&mut self, hash: Hash256, raw: &[u8]) -> Result<u64> {
+        let target_bytes = self.solid_block_target_bytes();
+        let should_flush = {
+            let mut idx = self
+                .index
+                .write()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            if idx.staged_index.contains_key(&hash) || idx.chunks.contains_key(&hash) {
+                return Ok(0);
+            }
+            // If adding this chunk would overflow MAX_SOLID_BLOCK_RAW_BYTES, flush first.
+            let over_cap = !idx.staged_raw.is_empty()
+                && idx.staged_raw.len().saturating_add(raw.len()) > MAX_SOLID_BLOCK_RAW_BYTES;
+            if over_cap {
+                drop(idx);
+                let flushed = self.flush_solid_staging()?;
+                let mut idx2 = self
+                    .index
+                    .write()
+                    .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                let off = idx2.staged_raw.len();
+                idx2.staged_raw.extend_from_slice(raw);
+                idx2.staged_entries.push((hash, off as u32, raw.len() as u32));
+                idx2.staged_index.insert(hash, (off, raw.len()));
+                let hit_target = idx2.staged_raw.len() >= target_bytes;
+                drop(idx2);
+                if hit_target {
+                    return Ok(flushed.saturating_add(self.flush_solid_staging()?));
+                }
+                return Ok(flushed);
+            }
+            let off = idx.staged_raw.len();
+            idx.staged_raw.extend_from_slice(raw);
+            idx.staged_entries.push((hash, off as u32, raw.len() as u32));
+            idx.staged_index.insert(hash, (off, raw.len()));
+            idx.staged_raw.len() >= target_bytes
+        };
+        if should_flush {
+            self.flush_solid_staging()
+        } else {
+            Ok(0)
+        }
+    }
+
+    /// Compress and append any staged solid-block chunks to `active_pack` as ONE prefix-sorted
+    /// solid Zstd-LDM block, atomically promoting all staged chunk hashes into `chunks` +
+    /// `solid_block_cache` with zero read gap for concurrent readers!
+    pub fn flush_solid_staging(&mut self) -> Result<u64> {
+        let (raw_concat, toc_entries) = {
+            let idx = self
+                .index
+                .read()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            if idx.staged_entries.is_empty() {
+                return Ok(0);
+            }
+            (idx.staged_raw.clone(), idx.staged_entries.clone())
+        };
+        let (sorted_raw, sorted_toc) = if toc_entries.len() > 1 {
+            let mut order: Vec<usize> = (0..toc_entries.len()).collect();
+            order.sort_unstable_by(|&a, &b| {
+                let (_, oa, la) = toc_entries[a];
+                let (_, ob, lb) = toc_entries[b];
+                let sa = &raw_concat[oa as usize..(oa as usize + la as usize)];
+                let sb = &raw_concat[ob as usize..(ob as usize + lb as usize)];
+                let pa = &sa[..sa.len().min(64)];
+                let pb = &sb[..sb.len().min(64)];
+                pa.cmp(pb).then_with(|| sa.len().cmp(&sb.len()))
+            });
+            let mut sraw = Vec::with_capacity(raw_concat.len());
+            let mut stoc = Vec::with_capacity(toc_entries.len());
+            for i in order {
+                let (h, old_off, len) = toc_entries[i];
+                let new_off = sraw.len() as u32;
+                sraw.extend_from_slice(&raw_concat[old_off as usize..(old_off as usize + len as usize)]);
+                stoc.push((h, new_off, len));
+            }
+            (sraw, stoc)
+        } else {
+            (raw_concat, toc_entries)
+        };
+        let level = self.solid_zstd_level();
+        let pre = encode_solid_block_record(&sorted_raw, sorted_toc, level, self.key_ring.as_ref())?;
+        let entry_len = self.write_solid_block_record(&pre, Some(Arc::new(sorted_raw)), true)?;
+        Ok(entry_len)
+    }
+
+    /// Commit a list of pre-compressed solid Zstd blocks built 100% lock-free in parallel Phase 1!
+    /// Skips any block whose chunks were already committed concurrently; updates stats & index cleanly.
+    pub fn commit_precompressed_solid_blocks(
+        &mut self,
+        blocks: Vec<PrecompressedSolidBlock>,
+        logical_bytes_delta: u64,
+        msg_refs_delta: u64,
+        deduped_msg_refs_delta: u64,
+    ) -> Result<()> {
+        self.stats.total_logical_bytes = self.stats.total_logical_bytes.saturating_add(logical_bytes_delta);
+        self.stats.total_message_refs = self.stats.total_message_refs.saturating_add(msg_refs_delta);
+        self.stats.deduplicated_message_refs = self
+            .stats
+            .deduplicated_message_refs
+            .saturating_add(deduped_msg_refs_delta);
+        for block in blocks {
+            if block.toc_entries.is_empty() {
+                continue;
+            }
+            // Fast check: skip the entire block if every single chunk already exists.
+            let mut any_new = false;
+            for &(h, _, _) in &block.toc_entries {
+                if !self.contains_chunk(&h)? {
+                    any_new = true;
+                    break;
+                }
+            }
+            if !any_new {
+                continue;
+            }
+            let _ = self.write_solid_block_record(&block, None, false)?;
+        }
+        Ok(())
+    }
+
+    /// Commit pre-hashed passthrough (already-compressed media) chunks from parallel Phase 1!
+    pub fn commit_passthrough_chunks(&mut self, chunks: Vec<(Hash256, Vec<u8>)>) -> Result<()> {
+        for (h, raw) in chunks {
+            if !self.contains_chunk(&h)? {
+                let _ = self.write_chunk_raw_passthrough(h, &raw)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Commit a list of pre-hashed `DagNode`s built 100% lock-free in parallel Phase 1!
+    pub fn commit_prepared_dag_nodes(&mut self, nodes: Vec<DagNode>) -> Result<()> {
+        if nodes.is_empty() {
+            return Ok(());
+        }
+        let mut added = Vec::new();
+        for node in nodes {
+            if !self.contains_node(&node.node_hash)? {
+                self.append_dag_node(&node)?;
+                added.push(node);
+            }
+        }
+        if !added.is_empty() {
+            let (ram_chunks, ram_nodes) = {
+                let mut idx_w = self
+                    .index
+                    .write()
+                    .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                for node in added {
+                    idx_w.nodes.insert(node.node_hash, node);
+                }
+                (idx_w.chunks.len(), idx_w.nodes.len())
+            };
+            self.refresh_index_stats(ram_chunks, ram_nodes);
+            self.spill_if_needed()?;
+        }
+        Ok(())
+    }
+
+    fn rotate_pack_if_needed(&mut self, entry_len: u64) -> Result<()> {
+        if self.active_pack_len + entry_len > 64 * 1024 * 1024 && self.active_pack_len > 0 {
+            self.active_pack.sync_data()?;
+            self.pack_dirty = false;
+            write_pack_idx_from_packfile(&self.dir, self.active_pack_id)?;
+            self.active_pack_id += 1;
+            let p = pack_path(&self.dir, self.active_pack_id);
+            self.active_pack = OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .read(true)
+                .write(true)
+                .open(p)?;
+            File::open(&self.dir)?.sync_all()?;
+            self.active_pack_len = 0;
+        }
+        Ok(())
+    }
+
+    fn write_solid_block_record(
+        &mut self,
+        pre: &PrecompressedSolidBlock,
+        decompressed_cache: Option<Arc<Vec<u8>>>,
+        clear_staging: bool,
+    ) -> Result<u64> {
+        let entry_len = pre.record_bytes.len() as u64;
+        self.rotate_pack_if_needed(entry_len)?;
+        let block_offset = self.active_pack_len;
+        if let Err(e) = self.active_pack.write_all(&pre.record_bytes) {
+            let _ = self.active_pack.set_len(block_offset);
+            let _ = self.active_pack.seek(SeekFrom::Start(block_offset));
+            return Err(e.into());
+        }
+        self.active_pack_len += entry_len;
+        self.pack_dirty = true;
+        if self.remote_store.is_some() && pre.record_bytes.len() >= 48 {
+            let block_raw_len =
+                u32::from_le_bytes(pre.record_bytes[32..36].try_into().unwrap());
+            let block_comp_len =
+                u32::from_le_bytes(pre.record_bytes[36..40].try_into().unwrap());
+            self.pending_remote_solid_blocks.push(PendingRemoteSolidBlock {
+                record_bytes: pre.record_bytes.clone(),
+                block_raw_len,
+                block_comp_len,
+                toc_entries: pre.toc_entries.clone(),
+            });
+        }
+        let solid_pack_id = self.active_pack_id | SOLID_PACK_BIT;
+        let real_pack_id = self.active_pack_id;
+
+        let (ram_chunks, ram_nodes) = {
+            let mut idx_w = self
+                .index
+                .write()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            for &(h, inner_off, raw_len) in &pre.toc_entries {
+                idx_w.chunks.entry(h).or_insert(ChunkLocation {
+                    pack_id: solid_pack_id,
+                    offset: block_offset,
+                    compressed_len: inner_off,
+                    raw_len,
+                });
+            }
+            if let Some(arc_raw) = decompressed_cache {
+                idx_w.solid_cache_insert((real_pack_id, block_offset), arc_raw);
+            }
+            if clear_staging {
+                idx_w.staged_raw.clear();
+                idx_w.staged_entries.clear();
+                idx_w.staged_index.clear();
+                if idx_w.staged_raw.capacity() > SOLID_BLOCK_TARGET_BYTES * 2 {
+                    idx_w.staged_raw.shrink_to(SOLID_BLOCK_TARGET_BYTES);
+                }
+            }
+            (idx_w.chunks.len(), idx_w.nodes.len())
+        };
+        self.stats.total_physical_bytes += entry_len;
+        self.refresh_index_stats(ram_chunks, ram_nodes);
+        self.spill_if_needed()?;
+        Ok(entry_len)
+    }
+
+    fn write_chunk_raw_passthrough(&mut self, hash: Hash256, raw: &[u8]) -> Result<u64> {
+        let compressed = compress_with_codec(raw, CompressionCodec::Raw);
+        self.write_chunk_compressed(hash, raw, compressed)
+    }
+
+    fn write_chunk_compressed(
+        &mut self,
+        hash: Hash256,
+        raw: &[u8],
+        compressed: Vec<u8>,
+    ) -> Result<u64> {
+        let comp = if let Some(ref kr) = self.key_ring {
+            kr.encrypt(&hash.0, &compressed)?
+        } else {
+            compressed
+        };
+        let entry_len = 44 + comp.len() as u64;
+        // Rotate packfile at 64 MiB: write compact sorted `.idx` sidecar from sealed packfile + fsync dir!
+        self.rotate_pack_if_needed(entry_len)?;
+
+        let offset = self.active_pack_len;
+        let checksum = crc32c(&comp);
+        let mut buf = Vec::with_capacity(entry_len as usize);
+        buf.extend_from_slice(&hash.0);
+        buf.extend_from_slice(&(raw.len() as u32).to_le_bytes());
+        buf.extend_from_slice(&(comp.len() as u32).to_le_bytes());
+        buf.extend_from_slice(&checksum.to_le_bytes());
+        buf.extend_from_slice(&comp);
+
+        if let Err(e) = self.active_pack.write_all(&buf) {
+            let _ = self.active_pack.set_len(offset);
+            let _ = self.active_pack.seek(SeekFrom::Start(offset));
+            return Err(e.into());
+        }
+        self.active_pack_len += entry_len;
+        self.pack_dirty = true;
+        if self.remote_store.is_some() {
+            self.pending_remote_chunks.push((hash, buf));
+        }
+
+        let (ram_chunks, ram_nodes) = {
+            let mut idx_w = self
+                .index
+                .write()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            idx_w.chunks.insert(
+                hash,
+                ChunkLocation {
+                    pack_id: self.active_pack_id,
+                    offset,
+                    compressed_len: comp.len() as u32,
+                    raw_len: raw.len() as u32,
+                },
+            );
+            idx_w.cache_insert(hash, raw.to_vec());
+            (idx_w.chunks.len(), idx_w.nodes.len())
+        };
+        self.stats.total_physical_bytes += entry_len;
+        self.refresh_index_stats(ram_chunks, ram_nodes);
+        self.spill_if_needed()?;
+        Ok(entry_len)
+    }
+
+    fn append_dag_node(&mut self, node: &DagNode) -> Result<()> {
+        // Fixed 109-byte record: [node_hash:32][has_parent:1][parent_hash:32][chunk_hash:32][depth:4][tokens:4][crc32c:4]
+        let mut rec = [0u8; 109];
+        rec[0..32].copy_from_slice(&node.node_hash.0);
+        match node.parent_hash {
+            Some(p) => {
+                rec[32] = 1;
+                rec[33..65].copy_from_slice(&p.0);
+            }
+            None => rec[32] = 0,
+        }
+        rec[65..97].copy_from_slice(&node.chunk_hash.0);
+        rec[97..101].copy_from_slice(&node.depth.to_le_bytes());
+        rec[101..105].copy_from_slice(&node.approx_tokens.to_le_bytes());
+        let crc = crc32c(&rec[0..105]);
+        rec[105..109].copy_from_slice(&crc.to_le_bytes());
+        self.pending_dag_buf.extend_from_slice(&rec);
+        if self.remote_store.is_some() {
+            self.pending_remote_dags.push((node.node_hash, rec));
+        }
+        self.stats.total_physical_bytes += 109;
+        Ok(())
+    }
+}
+
+impl Drop for MerkleDagStore {
+    fn drop(&mut self) {
+        self.shutdown.store(true, Ordering::Release);
+        self.solid_batch_depth = 0;
+        let _ = self.flush_batch(false);
+    }
+}
+
+fn pack_path(dir: &Path, id: u32) -> PathBuf {
+    dir.join(format!("pack_{id:06}.pak"))
+}
+
+fn pack_idx_path(dir: &Path, id: u32) -> PathBuf {
+    dir.join(format!("pack_{id:06}.idx"))
+}
+
+/// Spill hot startup maps to `DiskHashIndex`es and clear them to keep startup RAM strictly bounded.
+fn spill_maps_to_disk(
+    chunks: &mut HashMap<Hash256, ChunkLocation>,
+    nodes: &mut HashMap<Hash256, DagNode>,
+    chunk_disk_idx: &DiskHashIndex<CHUNK_LOC_VSIZE>,
+    node_disk_idx: &DiskHashIndex<DAG_NODE_VSIZE>,
+    max_ram: usize,
+) -> Result<()> {
+    if !chunks.is_empty() {
+        let batch: Vec<([u8; 32], [u8; CHUNK_LOC_VSIZE])> = chunks
+            .iter()
+            .map(|(h, loc)| (h.0, loc.encode_fixed()))
+            .collect();
+        chunk_disk_idx.insert_batch(&batch)?;
+        chunks.clear();
+        chunks.shrink_to(max_ram.min(4_096));
+    }
+    if !nodes.is_empty() {
+        let batch: Vec<([u8; 32], [u8; DAG_NODE_VSIZE])> = nodes
+            .iter()
+            .map(|(h, node)| (h.0, node.encode_fixed()))
+            .collect();
+        node_disk_idx.insert_batch(&batch)?;
+        nodes.clear();
+        nodes.shrink_to(max_ram.min(4_096));
+    }
+    Ok(())
+}
+
+/// Write a compact sorted `.idx` sidecar (`48B/entry + CRC32C`, `TID2` supporting both legacy
+/// single chunks and solid Zstd block chunks) directly from a sealed packfile header/TOC scan
+/// WITHOUT decompressing any payloads!
+fn write_pack_idx_from_packfile(dir: &Path, pack_id: u32) -> Result<()> {
+    let p = pack_path(dir, pack_id);
+    let mut f = File::open(&p)?;
+    let file_len = f.metadata()?.len();
+    let mut entries: Vec<(Hash256, ChunkLocation)> = Vec::new();
+    let mut pos = 0u64;
+    let mut hdr = [0u8; 44];
+    while pos + 44 <= file_len {
+        f.seek(SeekFrom::Start(pos))?;
+        f.read_exact(&mut hdr)?;
+        let mut h = [0u8; 32];
+        h.copy_from_slice(&hdr[0..32]);
+        let raw_len = u32::from_le_bytes(hdr[32..36].try_into().unwrap());
+        let comp_len = u32::from_le_bytes(hdr[36..40].try_into().unwrap());
+        let Some(end) = pos.checked_add(44).and_then(|v| v.checked_add(comp_len as u64)) else {
+            break;
+        };
+        if end > file_len {
+            break;
+        }
+        if h == SOLID_BLOCK_SENTINEL {
+            if comp_len < 4 {
+                break;
+            }
+            let mut cnt_buf = [0u8; 4];
+            f.read_exact(&mut cnt_buf)?;
+            let toc_count = u32::from_le_bytes(cnt_buf) as usize;
+            let toc_bytes = toc_count.saturating_mul(40);
+            if 4 + toc_bytes > comp_len as usize {
+                break;
+            }
+            let mut toc = vec![0u8; toc_bytes];
+            f.read_exact(&mut toc)?;
+            let solid_pid = pack_id | SOLID_PACK_BIT;
+            for i in 0..toc_count {
+                let base = i * 40;
+                let mut ch = [0u8; 32];
+                ch.copy_from_slice(&toc[base..base + 32]);
+                let inner_off = u32::from_le_bytes(toc[base + 32..base + 36].try_into().unwrap());
+                let chunk_raw = u32::from_le_bytes(toc[base + 36..base + 40].try_into().unwrap());
+                entries.push((
+                    Hash256(ch),
+                    ChunkLocation {
+                        pack_id: solid_pid,
+                        offset: pos,
+                        compressed_len: inner_off,
+                        raw_len: chunk_raw,
+                    },
+                ));
+            }
+        } else if h == SOLID_DICT_BLOCK_SENTINEL {
+            if (comp_len as usize) < ZDF2_HEADER_LEN {
+                break;
+            }
+            let mut zhdr = [0u8; ZDF2_HEADER_LEN];
+            f.read_exact(&mut zhdr)?;
+            if &zhdr[0..4] != ZDF2_MAGIC {
+                break;
+            }
+            let toc_rel_off = u32::from_le_bytes(zhdr[4..8].try_into().unwrap()) as usize;
+            if toc_rel_off < ZDF2_HEADER_LEN || toc_rel_off + 4 > comp_len as usize {
+                break;
+            }
+            f.seek(SeekFrom::Start(pos + 44 + (toc_rel_off as u64)))?;
+            let mut cnt_buf = [0u8; 4];
+            f.read_exact(&mut cnt_buf)?;
+            let toc_count = u32::from_le_bytes(cnt_buf) as usize;
+            let toc_bytes = toc_count.saturating_mul(40);
+            if toc_rel_off.saturating_add(4).saturating_add(toc_bytes) > comp_len as usize {
+                break;
+            }
+            let mut toc = vec![0u8; toc_bytes];
+            f.read_exact(&mut toc)?;
+            let solid_pid = pack_id | SOLID_PACK_BIT;
+            for i in 0..toc_count {
+                let base = i * 40;
+                let mut ch = [0u8; 32];
+                ch.copy_from_slice(&toc[base..base + 32]);
+                let inner_off = u32::from_le_bytes(toc[base + 32..base + 36].try_into().unwrap());
+                let chunk_raw = u32::from_le_bytes(toc[base + 36..base + 40].try_into().unwrap());
+                entries.push((
+                    Hash256(ch),
+                    ChunkLocation {
+                        pack_id: solid_pid,
+                        offset: pos,
+                        compressed_len: inner_off,
+                        raw_len: chunk_raw,
+                    },
+                ));
+            }
+        } else {
+            entries.push((
+                Hash256(h),
+                ChunkLocation {
+                    pack_id,
+                    offset: pos,
+                    compressed_len: comp_len,
+                    raw_len,
+                },
+            ));
+        }
+        pos = end;
+    }
+    entries.sort_by_key(|(h, _)| h.0);
+    let mut buf = Vec::with_capacity(12 + entries.len() * 48);
+    buf.extend_from_slice(b"TID2");
+    buf.extend_from_slice(&(entries.len() as u32).to_le_bytes());
+    for (h, loc) in entries {
+        buf.extend_from_slice(&h.0);
+        let enc_off = if (loc.pack_id & SOLID_PACK_BIT) != 0 {
+            loc.offset | IDX_SOLID_OFFSET_BIT
+        } else {
+            loc.offset
+        };
+        buf.extend_from_slice(&enc_off.to_le_bytes());
+        buf.extend_from_slice(&loc.raw_len.to_le_bytes());
+        buf.extend_from_slice(&loc.compressed_len.to_le_bytes());
+    }
+    let crc = crc32c(&buf);
+    buf.extend_from_slice(&crc.to_le_bytes());
+    let tmp = dir.join(format!("pack_{pack_id:06}.idx.tmp"));
+    let dst = pack_idx_path(dir, pack_id);
+    {
+        let mut out = File::create(&tmp)?;
+        out.write_all(&buf)?;
+        out.sync_data()?;
+    }
+    fs::rename(&tmp, &dst)?;
+    if let Ok(df) = File::open(dir) {
+        df.sync_all()?;
+    }
+    Ok(())
+}
+
+fn try_load_pack_idx(
+    dir: &Path,
+    pack_id: u32,
+    chunks: &mut HashMap<Hash256, ChunkLocation>,
+    chunk_disk_idx: &DiskHashIndex<CHUNK_LOC_VSIZE>,
+    max_ram: usize,
+    stats: &mut MerkleDagStats,
+) -> Result<bool> {
+    let p = pack_idx_path(dir, pack_id);
+    let Ok(data) = fs::read(&p) else {
+        return Ok(false);
+    };
+    if data.len() < 12 || (&data[0..4] != b"TIDX" && &data[0..4] != b"TID2") {
+        return Ok(false);
+    }
+    let is_v2 = &data[0..4] == b"TID2";
+    let stored_crc = u32::from_le_bytes(data[data.len() - 4..].try_into().unwrap());
+    if crc32c(&data[..data.len() - 4]) != stored_crc {
+        return Ok(false);
+    }
+    let count = u32::from_le_bytes(data[4..8].try_into().unwrap()) as usize;
+    let Some(expected_len) = count
+        .checked_mul(48)
+        .and_then(|v| v.checked_add(12))
+    else {
+        return Ok(false);
+    };
+    if expected_len != data.len() {
+        return Ok(false);
+    }
+    for i in 0..count {
+        let base = 8 + i * 48;
+        let mut h = [0u8; 32];
+        h.copy_from_slice(&data[base..base + 32]);
+        let enc_offset = u64::from_le_bytes(data[base + 32..base + 40].try_into().unwrap());
+        let (eff_pack_id, offset) = if is_v2 && (enc_offset & IDX_SOLID_OFFSET_BIT) != 0 {
+            (pack_id | SOLID_PACK_BIT, enc_offset & !IDX_SOLID_OFFSET_BIT)
+        } else {
+            (pack_id, enc_offset)
+        };
+        let raw_len = u32::from_le_bytes(data[base + 40..base + 44].try_into().unwrap());
+        let compressed_len = u32::from_le_bytes(data[base + 44..base + 48].try_into().unwrap());
+        if !chunk_disk_idx.contains(&h)? {
+            chunks.insert(
+                Hash256(h),
+                ChunkLocation {
+                    pack_id: eff_pack_id,
+                    offset,
+                    compressed_len,
+                    raw_len,
+                },
+            );
+            if chunks.len() > max_ram {
+                let batch: Vec<([u8; 32], [u8; CHUNK_LOC_VSIZE])> = chunks
+                    .iter()
+                    .map(|(k, loc)| (k.0, loc.encode_fixed()))
+                    .collect();
+                chunk_disk_idx.insert_batch(&batch)?;
+                chunks.clear();
+                chunks.shrink_to(max_ram.min(4_096));
+            }
+        }
+        if !is_v2 {
+            stats.total_physical_bytes += (44 + compressed_len) as u64;
+        }
+        stats.total_logical_bytes += raw_len as u64;
+    }
+    if is_v2 {
+        let pak_len = fs::metadata(pack_path(dir, pack_id))
+            .map(|m| m.len())
+            .unwrap_or(0);
+        stats.total_physical_bytes += pak_len;
+    }
+    Ok(true)
+}
+
+fn list_pack_ids(dir: &Path) -> Result<Vec<u32>> {
+    let mut ids = Vec::new();
+    for entry in fs::read_dir(dir)? {
+        let name = entry?.file_name().to_string_lossy().to_string();
+        if let Some(rest) = name.strip_prefix("pack_").and_then(|s| s.strip_suffix(".pak"))
+            && let Ok(id) = rest.parse::<u32>() {
+                ids.push(id);
+            }
+    }
+    Ok(ids)
+}
+
+fn remote_pack_key(prefix: &str, pack_id: u32) -> String {
+    format!("{prefix}/merkle/packs/pack_{pack_id:08}.tpak")
+}
+
+fn remote_pack_tidx_key(prefix: &str, pack_id: u32) -> String {
+    format!("{prefix}/merkle/packs/pack_{pack_id:08}.tidx")
+}
+
+fn parse_remote_pack_id_from_key(key: &str, suffix: &str) -> Option<u32> {
+    let fname = key.rsplit('/').next()?;
+    let inner = fname.strip_prefix("pack_")?.strip_suffix(suffix)?;
+    inner.parse::<u32>().ok()
+}
+
+fn encode_remote_pack_tidx(
+    pack_id: u32,
+    chunks: &[(Hash256, RemoteChunkLoc)],
+    dags: &[(Hash256, RemoteDagLoc)],
+    solid_blocks: &[RemoteSolidBlockLoc],
+) -> Vec<u8> {
+    if solid_blocks.is_empty() {
+        let mut buf = Vec::with_capacity(24 + chunks.len() * 48 + dags.len() * 40);
+        buf.extend_from_slice(REMOTE_TIDX_MAGIC);
+        buf.extend_from_slice(&REMOTE_TIDX_VERSION.to_le_bytes());
+        buf.extend_from_slice(&pack_id.to_le_bytes());
+        buf.extend_from_slice(&(chunks.len() as u32).to_le_bytes());
+        buf.extend_from_slice(&(dags.len() as u32).to_le_bytes());
+        for (h, loc) in chunks {
+            buf.extend_from_slice(&h.0);
+            buf.extend_from_slice(&loc.offset.to_le_bytes());
+            buf.extend_from_slice(&loc.raw_len.to_le_bytes());
+            buf.extend_from_slice(&loc.comp_len.to_le_bytes());
+        }
+        for (h, loc) in dags {
+            buf.extend_from_slice(&h.0);
+            buf.extend_from_slice(&loc.offset.to_le_bytes());
+        }
+        let crc = crc32c(&buf);
+        buf.extend_from_slice(&crc.to_le_bytes());
+        return buf;
+    }
+
+    let mut off_to_idx: HashMap<u64, u32> = HashMap::with_capacity(solid_blocks.len());
+    for (idx, sb) in solid_blocks.iter().enumerate() {
+        off_to_idx.insert(sb.offset, idx as u32);
+    }
+    let mut standalone: Vec<&(Hash256, RemoteChunkLoc)> = Vec::new();
+    let mut solid_chunks: Vec<(Hash256, u32, u32, u32)> = Vec::with_capacity(chunks.len());
+    for entry in chunks {
+        if (entry.1.pack_id & SOLID_PACK_BIT) != 0 {
+            if let Some(&bidx) = off_to_idx.get(&entry.1.offset) {
+                solid_chunks.push((entry.0, bidx, entry.1.comp_len, entry.1.raw_len));
+            }
+        } else {
+            standalone.push(entry);
+        }
+    }
+
+    let mut buf = Vec::with_capacity(
+        32 + standalone.len() * 48
+            + dags.len() * 40
+            + solid_blocks.len() * 16
+            + solid_chunks.len() * 44,
+    );
+    buf.extend_from_slice(REMOTE_TIDX_MAGIC);
+    buf.extend_from_slice(&REMOTE_TIDX_VERSION_V2.to_le_bytes());
+    buf.extend_from_slice(&pack_id.to_le_bytes());
+    buf.extend_from_slice(&(standalone.len() as u32).to_le_bytes());
+    buf.extend_from_slice(&(dags.len() as u32).to_le_bytes());
+    buf.extend_from_slice(&(solid_blocks.len() as u32).to_le_bytes());
+    buf.extend_from_slice(&(solid_chunks.len() as u32).to_le_bytes());
+    for (h, loc) in standalone {
+        buf.extend_from_slice(&h.0);
+        buf.extend_from_slice(&loc.offset.to_le_bytes());
+        buf.extend_from_slice(&loc.raw_len.to_le_bytes());
+        buf.extend_from_slice(&loc.comp_len.to_le_bytes());
+    }
+    for (h, loc) in dags {
+        buf.extend_from_slice(&h.0);
+        buf.extend_from_slice(&loc.offset.to_le_bytes());
+    }
+    for sb in solid_blocks {
+        buf.extend_from_slice(&sb.offset.to_le_bytes());
+        buf.extend_from_slice(&sb.block_raw_len.to_le_bytes());
+        buf.extend_from_slice(&sb.block_comp_len.to_le_bytes());
+    }
+    for (h, bidx, inner_off, raw_len) in solid_chunks {
+        buf.extend_from_slice(&h.0);
+        buf.extend_from_slice(&bidx.to_le_bytes());
+        buf.extend_from_slice(&inner_off.to_le_bytes());
+        buf.extend_from_slice(&raw_len.to_le_bytes());
+    }
+    let crc = crc32c(&buf);
+    buf.extend_from_slice(&crc.to_le_bytes());
+    buf
+}
+
+fn decode_remote_pack_tidx(data: &[u8]) -> Result<DecodedRemotePack> {
+    if data.len() < 24 || &data[0..4] != REMOTE_TIDX_MAGIC {
+        return Err(DbError::Corruption("invalid remote Merkle .tidx magic".into()));
+    }
+    let ver = u32::from_le_bytes(data[4..8].try_into().unwrap());
+    if ver != REMOTE_TIDX_VERSION && ver != REMOTE_TIDX_VERSION_V2 {
+        return Err(DbError::Corruption(format!(
+            "unsupported remote Merkle .tidx version {ver}"
+        )));
+    }
+    let stored_crc = u32::from_le_bytes(data[data.len() - 4..].try_into().unwrap());
+    if crc32c(&data[..data.len() - 4]) != stored_crc {
+        return Err(DbError::Corruption(
+            "remote Merkle .tidx CRC32C mismatch".into(),
+        ));
+    }
+    let pack_id = u32::from_le_bytes(data[8..12].try_into().unwrap());
+    let chunk_count = u32::from_le_bytes(data[12..16].try_into().unwrap()) as usize;
+    let dag_count = u32::from_le_bytes(data[16..20].try_into().unwrap()) as usize;
+    let (solid_block_count, solid_chunk_count, header_len) = if ver == REMOTE_TIDX_VERSION_V2 {
+        if data.len() < 32 {
+            return Err(DbError::Corruption("truncated remote Merkle .tidx v2 header".into()));
+        }
+        (
+            u32::from_le_bytes(data[20..24].try_into().unwrap()) as usize,
+            u32::from_le_bytes(data[24..28].try_into().unwrap()) as usize,
+            28usize,
+        )
+    } else {
+        (0usize, 0usize, 20usize)
+    };
+    let expected_len = (header_len + 4)
+        .checked_add(
+            chunk_count
+                .checked_mul(48)
+                .ok_or_else(|| DbError::Corruption("remote Merkle .tidx chunk overflow".into()))?,
+        )
+        .and_then(|v| dag_count.checked_mul(40).and_then(|d| v.checked_add(d)))
+        .and_then(|v| solid_block_count.checked_mul(16).and_then(|d| v.checked_add(d)))
+        .and_then(|v| solid_chunk_count.checked_mul(44).and_then(|d| v.checked_add(d)))
+        .ok_or_else(|| DbError::Corruption("remote Merkle .tidx length overflow".into()))?;
+    if expected_len != data.len() {
+        return Err(DbError::Corruption(format!(
+            "remote Merkle .tidx length {} != expected {expected_len}",
+            data.len()
+        )));
+    }
+    let mut pos = header_len;
+    let mut chunks = Vec::with_capacity(chunk_count.saturating_add(solid_chunk_count));
+    for _ in 0..chunk_count {
+        let mut h = [0u8; 32];
+        h.copy_from_slice(&data[pos..pos + 32]);
+        let offset = u64::from_le_bytes(data[pos + 32..pos + 40].try_into().unwrap());
+        let raw_len = u32::from_le_bytes(data[pos + 40..pos + 44].try_into().unwrap());
+        let comp_len = u32::from_le_bytes(data[pos + 44..pos + 48].try_into().unwrap());
+        pos += 48;
+        chunks.push((
+            Hash256(h),
+            RemoteChunkLoc {
+                pack_id,
+                offset,
+                raw_len,
+                comp_len,
+            },
+        ));
+    }
+    let mut dags = Vec::with_capacity(dag_count);
+    for _ in 0..dag_count {
+        let mut h = [0u8; 32];
+        h.copy_from_slice(&data[pos..pos + 32]);
+        let offset = u64::from_le_bytes(data[pos + 32..pos + 40].try_into().unwrap());
+        pos += 40;
+        dags.push((Hash256(h), RemoteDagLoc { pack_id, offset }));
+    }
+    let mut solid_blocks = Vec::with_capacity(solid_block_count);
+    for _ in 0..solid_block_count {
+        let offset = u64::from_le_bytes(data[pos..pos + 8].try_into().unwrap());
+        let block_raw_len = u32::from_le_bytes(data[pos + 8..pos + 12].try_into().unwrap());
+        let block_comp_len = u32::from_le_bytes(data[pos + 12..pos + 16].try_into().unwrap());
+        pos += 16;
+        solid_blocks.push(RemoteSolidBlockLoc {
+            offset,
+            block_raw_len,
+            block_comp_len,
+        });
+    }
+    let solid_pid = pack_id | SOLID_PACK_BIT;
+    for _ in 0..solid_chunk_count {
+        let mut h = [0u8; 32];
+        h.copy_from_slice(&data[pos..pos + 32]);
+        let block_idx = u32::from_le_bytes(data[pos + 32..pos + 36].try_into().unwrap()) as usize;
+        let inner_off = u32::from_le_bytes(data[pos + 36..pos + 40].try_into().unwrap());
+        let raw_len = u32::from_le_bytes(data[pos + 40..pos + 44].try_into().unwrap());
+        pos += 44;
+        let sb = solid_blocks.get(block_idx).ok_or_else(|| {
+            DbError::Corruption(format!(
+                "remote Merkle .tidx solid block_idx {block_idx} out of bounds ({})",
+                solid_blocks.len()
+            ))
+        })?;
+        chunks.push((
+            Hash256(h),
+            RemoteChunkLoc {
+                pack_id: solid_pid,
+                offset: sb.offset,
+                raw_len,
+                comp_len: inner_off,
+            },
+        ));
+    }
+    Ok((pack_id, chunks, dags, solid_blocks))
+}
+
+fn decode_remote_dag_record(expected_hash: Hash256, rec: &[u8]) -> Result<DagNode> {
+    if rec.len() != 109 {
+        return Err(DbError::Corruption(format!(
+            "remote DAG node {} invalid size {}",
+            expected_hash.to_hex(),
+            rec.len()
+        )));
+    }
+    let expected_crc = u32::from_le_bytes(rec[105..109].try_into().unwrap());
+    if crc32c(&rec[0..105]) != expected_crc {
+        return Err(DbError::Corruption(format!(
+            "remote DAG node {} CRC32C mismatch",
+            expected_hash.to_hex()
+        )));
+    }
+    let mut nh = [0u8; 32];
+    nh.copy_from_slice(&rec[0..32]);
+    let parent_hash = if rec[32] == 1 {
+        let mut ph = [0u8; 32];
+        ph.copy_from_slice(&rec[33..65]);
+        Some(Hash256(ph))
+    } else {
+        None
+    };
+    let mut ch = [0u8; 32];
+    ch.copy_from_slice(&rec[65..97]);
+    let depth = u32::from_le_bytes(rec[97..101].try_into().unwrap());
+    let approx_tokens = u32::from_le_bytes(rec[101..105].try_into().unwrap());
+    Ok(DagNode {
+        node_hash: Hash256(nh),
+        parent_hash,
+        chunk_hash: Hash256(ch),
+        depth,
+        approx_tokens,
+    })
+}
+
+fn decode_remote_dag_record_any(rec: &[u8]) -> Result<DagNode> {
+    if rec.len() != 109 || rec[32] > 1 {
+        return Err(DbError::Corruption(format!(
+            "remote DAG node invalid size or parent flag (len={})",
+            rec.len()
+        )));
+    }
+    let mut nh = [0u8; 32];
+    nh.copy_from_slice(&rec[0..32]);
+    decode_remote_dag_record(Hash256(nh), rec)
+}
+
+struct RefreshRemotePackOutcome {
+    loaded_count: usize,
+    waited_on_existing: bool,
+}
+
+fn refresh_remote_pack_dir_for_miss<T, F>(
+    dir_lock: &RwLock<RemotePackDirectory>,
+    gate: &RemotePackRefreshGate,
+    store: &dyn ObjectStore,
+    prefix: &str,
+    mut lookup: F,
+) -> Option<T>
+where
+    F: FnMut(&RemotePackDirectory) -> Option<T>,
+{
+    let outcome =
+        refresh_remote_pack_dir_inner(dir_lock, gate, store, prefix, None, None, false).ok();
+    let found = dir_lock.read().ok().and_then(|g| lookup(&g));
+    if found.is_some() {
+        return found;
+    }
+    // If we coalesced behind an earlier refresh whose listing predated a newly published pack,
+    // run at most ONE fresh single-flight refresh before concluding the key is absent.
+    if outcome.is_some_and(|o| o.waited_on_existing) {
+        let _ = refresh_remote_pack_dir_inner(dir_lock, gate, store, prefix, None, None, false);
+        return dir_lock.read().ok().and_then(|g| lookup(&g));
+    }
+    None
+}
+
+#[allow(dead_code)]
+fn refresh_remote_pack_dir(
+    dir_lock: &RwLock<RemotePackDirectory>,
+    gate: &RemotePackRefreshGate,
+    store: &dyn ObjectStore,
+    prefix: &str,
+) -> Result<usize> {
+    refresh_remote_pack_dir_inner(dir_lock, gate, store, prefix, None, None, false)
+        .map(|o| o.loaded_count)
+}
+
+fn refresh_remote_pack_dir_inner(
+    dir_lock: &RwLock<RemotePackDirectory>,
+    gate: &RemotePackRefreshGate,
+    store: &dyn ObjectStore,
+    prefix: &str,
+    prelisted_tidx_keys: Option<Vec<(u32, String)>>,
+    shutdown: Option<&AtomicBool>,
+    skip_if_in_flight: bool,
+) -> Result<RefreshRemotePackOutcome> {
+    if shutdown.is_some_and(|s| s.load(Ordering::Acquire)) {
+        return Ok(RefreshRemotePackOutcome {
+            loaded_count: 0,
+            waited_on_existing: false,
+        });
+    }
+
+    // Single-flight deduplication gate: ONLY ONE thread executes `list()` + parallel `.tidx`
+    // downloads at a time; concurrent query threads wait on the Condvar instead of storming GCS.
+    {
+        let mut st = gate.state.lock().unwrap_or_else(|p| p.into_inner());
+        if st.in_flight {
+            if skip_if_in_flight {
+                return Ok(RefreshRemotePackOutcome {
+                    loaded_count: 0,
+                    waited_on_existing: true,
+                });
+            }
+            let wait_gen = st.generation;
+            while st.in_flight && st.generation == wait_gen {
+                if shutdown.is_some_and(|s| s.load(Ordering::Acquire)) {
+                    return Ok(RefreshRemotePackOutcome {
+                        loaded_count: 0,
+                        waited_on_existing: true,
+                    });
+                }
+                st = gate.condvar.wait(st).unwrap_or_else(|p| p.into_inner());
+            }
+            return Ok(RefreshRemotePackOutcome {
+                loaded_count: st.last_loaded,
+                waited_on_existing: true,
+            });
+        }
+        st.in_flight = true;
+    }
+
+    let mut flight_guard = RefreshFlightGuard {
+        gate,
+        completed_loaded: None,
+    };
+
+    let already_loaded: HashSet<u32> = dir_lock
+        .read()
+        .map_err(|e| DbError::LockPoisoned(e.to_string()))?
+        .loaded_pack_ids
+        .clone();
+
+    let mut to_fetch: Vec<(u32, String)> = if let Some(prelisted) = prelisted_tidx_keys {
+        prelisted
+            .into_iter()
+            .filter(|(pid, _)| !already_loaded.contains(pid))
+            .collect()
+    } else {
+        let list_pref = format!("{prefix}/merkle/packs/");
+        let keys = store.list(&list_pref)?;
+        let mut pending = Vec::new();
+        for key in keys {
+            if let Some(pid) = parse_remote_pack_id_from_key(&key, ".tidx")
+                && !already_loaded.contains(&pid)
+            {
+                pending.push((pid, key));
+            }
+        }
+        pending
+    };
+
+    if to_fetch.is_empty() || shutdown.is_some_and(|s| s.load(Ordering::Acquire)) {
+        flight_guard.completed_loaded = Some(0);
+        return Ok(RefreshRemotePackOutcome {
+            loaded_count: 0,
+            waited_on_existing: false,
+        });
+    }
+    to_fetch.sort_unstable_by_key(|(pid, _)| *pid);
+    to_fetch.dedup_by_key(|(pid, _)| *pid);
+
+    let parsed: Vec<DecodedRemotePack> = if to_fetch.len() == 1 {
+        if shutdown.is_some_and(|s| s.load(Ordering::Acquire)) {
+            flight_guard.completed_loaded = Some(0);
+            return Ok(RefreshRemotePackOutcome {
+                loaded_count: 0,
+                waited_on_existing: false,
+            });
+        }
+        let raw = store.get(&to_fetch[0].1)?;
+        vec![decode_remote_pack_tidx(&raw)?]
+    } else {
+        let concurrency = to_fetch.len().clamp(1, REMOTE_MERKLE_PARALLEL_CONCURRENCY);
+        let next_idx = AtomicUsize::new(0);
+        let cancel = AtomicBool::new(false);
+        let slots: Vec<Mutex<Option<DecodedRemotePack>>> =
+            (0..to_fetch.len()).map(|_| Mutex::new(None)).collect();
+        let first_err: Mutex<Option<DbError>> = Mutex::new(None);
+
+        std::thread::scope(|scope| {
+            for _ in 0..concurrency {
+                let to_fetch_ref = &to_fetch;
+                let next_ref = &next_idx;
+                let cancel_ref = &cancel;
+                let slots_ref = &slots;
+                let err_ref = &first_err;
+                scope.spawn(move || {
+                    loop {
+                        if cancel_ref.load(Ordering::Acquire)
+                            || shutdown.is_some_and(|s| s.load(Ordering::Acquire))
+                        {
+                            break;
+                        }
+                        let idx = next_ref.fetch_add(1, Ordering::Relaxed);
+                        if idx >= to_fetch_ref.len() {
+                            break;
+                        }
+                        match store
+                            .get(&to_fetch_ref[idx].1)
+                            .and_then(|raw| decode_remote_pack_tidx(&raw))
+                        {
+                            Ok(dec) => {
+                                if let Ok(mut s) = slots_ref[idx].lock() {
+                                    *s = Some(dec);
+                                }
+                            }
+                            Err(e) => {
+                                cancel_ref.store(true, Ordering::Release);
+                                if let Ok(mut eg) = err_ref.lock()
+                                    && eg.is_none()
+                                {
+                                    *eg = Some(e);
+                                }
+                                break;
+                            }
+                        }
+                    }
+                });
+            }
+        });
+
+        if shutdown.is_some_and(|s| s.load(Ordering::Acquire)) {
+            flight_guard.completed_loaded = Some(0);
+            return Ok(RefreshRemotePackOutcome {
+                loaded_count: 0,
+                waited_on_existing: false,
+            });
+        }
+        if let Some(e) = first_err.into_inner().ok().flatten() {
+            return Err(e);
+        }
+        let mut out = Vec::with_capacity(to_fetch.len());
+        for s in slots {
+            if let Some(dec) = s.into_inner().ok().flatten() {
+                out.push(dec);
+            }
+        }
+        out
+    };
+
+    if shutdown.is_some_and(|s| s.load(Ordering::Acquire)) {
+        flight_guard.completed_loaded = Some(0);
+        return Ok(RefreshRemotePackOutcome {
+            loaded_count: 0,
+            waited_on_existing: false,
+        });
+    }
+
+    let loaded_count = parsed.len();
+    {
+        let mut g = dir_lock
+            .write()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        for (pid, chunks, dags, solid_blocks) in parsed {
+            g.insert_pack(pid, chunks, dags, solid_blocks);
+        }
+    }
+    flight_guard.completed_loaded = Some(loaded_count);
+    drop(flight_guard);
+    Ok(RefreshRemotePackOutcome {
+        loaded_count,
+        waited_on_existing: false,
+    })
+}
+
+/// Zero-recompression reader for local `pack_NNNNNN.pak` files: solid Zstd blocks are passed
+/// straight through intact (parsing ONLY their tiny TOC without decompressing!) while standalone
+/// records are passed through byte-for-byte.
+fn read_raw_records_from_pack(
+    dir: &Path,
+    pack_id: u32,
+    start_offset: u64,
+    out_solids: &mut Vec<PendingRemoteSolidBlock>,
+    out_chunks: &mut Vec<(Hash256, Vec<u8>)>,
+) -> Result<()> {
+    let path = pack_path(dir, pack_id);
+    if !path.exists() {
+        return Ok(());
+    }
+    let mut f = File::open(&path)?;
+    let file_len = f.metadata()?.len();
+    if start_offset >= file_len {
+        return Ok(());
+    }
+    f.seek(SeekFrom::Start(start_offset))?;
+    let mut data = Vec::new();
+    f.read_to_end(&mut data)?;
+    let mut pos = 0usize;
+    while pos + 44 <= data.len() {
+        let mut h = [0u8; 32];
+        h.copy_from_slice(&data[pos..pos + 32]);
+        let raw_len = u32::from_le_bytes(data[pos + 32..pos + 36].try_into().unwrap()) as usize;
+        let comp_len = u32::from_le_bytes(data[pos + 36..pos + 40].try_into().unwrap()) as usize;
+        let expected_crc = u32::from_le_bytes(data[pos + 40..pos + 44].try_into().unwrap());
+        let Some(end) = pos.checked_add(44).and_then(|v| v.checked_add(comp_len)) else {
+            break;
+        };
+        if end > data.len() || crc32c(&data[pos + 44..end]) != expected_crc {
+            break;
+        }
+        if h == SOLID_BLOCK_SENTINEL {
+            let payload = &data[pos + 44..end];
+            if payload.len() >= 4 && raw_len <= MAX_SOLID_BLOCK_RAW_BYTES {
+                let toc_count = u32::from_le_bytes(payload[0..4].try_into().unwrap()) as usize;
+                let toc_bytes = toc_count.saturating_mul(40).saturating_add(4);
+                if toc_bytes <= payload.len() && toc_count > 0 {
+                    let mut toc_entries = Vec::with_capacity(toc_count);
+                    for i in 0..toc_count {
+                        let base = 4 + i * 40;
+                        let mut ch = [0u8; 32];
+                        ch.copy_from_slice(&payload[base..base + 32]);
+                        let inner_off =
+                            u32::from_le_bytes(payload[base + 32..base + 36].try_into().unwrap());
+                        let clen =
+                            u32::from_le_bytes(payload[base + 36..base + 40].try_into().unwrap());
+                        toc_entries.push((Hash256(ch), inner_off, clen));
+                    }
+                    out_solids.push(PendingRemoteSolidBlock {
+                        record_bytes: data[pos..end].to_vec(),
+                        block_raw_len: raw_len as u32,
+                        block_comp_len: comp_len as u32,
+                        toc_entries,
+                    });
+                }
+            }
+        } else if h == SOLID_DICT_BLOCK_SENTINEL {
+            let payload = &data[pos + 44..end];
+            if raw_len <= MAX_SOLID_BLOCK_RAW_BYTES
+                && let Ok(toc_entries) = parse_seekable_dict_block_toc(payload)
+                && !toc_entries.is_empty()
+            {
+                out_solids.push(PendingRemoteSolidBlock {
+                    record_bytes: data[pos..end].to_vec(),
+                    block_raw_len: raw_len as u32,
+                    block_comp_len: comp_len as u32,
+                    toc_entries,
+                });
+            }
+        } else {
+            out_chunks.push((Hash256(h), data[pos..end].to_vec()));
+        }
+        pos = end;
+    }
+    Ok(())
+}
+
+fn read_raw_dags_from_log(
+    path: &Path,
+    start_offset: u64,
+    out: &mut Vec<(Hash256, [u8; 109])>,
+) -> Result<()> {
+    let mut f = File::open(path)?;
+    let file_len = f.metadata()?.len();
+    if start_offset >= file_len {
+        return Ok(());
+    }
+    f.seek(SeekFrom::Start(start_offset))?;
+    let mut data = Vec::new();
+    f.read_to_end(&mut data)?;
+    let mut pos = 0usize;
+    while pos + 109 <= data.len() {
+        let rec_slice = &data[pos..pos + 109];
+        let expected = u32::from_le_bytes(rec_slice[105..109].try_into().unwrap());
+        if crc32c(&rec_slice[0..105]) != expected {
+            break;
+        }
+        let mut nh = [0u8; 32];
+        nh.copy_from_slice(&rec_slice[0..32]);
+        let mut rec = [0u8; 109];
+        rec.copy_from_slice(rec_slice);
+        out.push((Hash256(nh), rec));
+        pos += 109;
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, Copy)]
+struct MerkleIndexCheckpoint {
+    indexed_pack_id: u32,
+    indexed_pack_offset: u64,
+    indexed_dag_offset: u64,
+    total_physical_bytes: u64,
+    total_logical_bytes: u64,
+}
+
+fn checkpoint_meta_path(dir: &Path) -> PathBuf {
+    dir.join("merkle_idx").join("checkpoint.meta")
+}
+
+fn write_checkpoint_meta(dir: &Path, cp: &MerkleIndexCheckpoint) -> Result<()> {
+    let idx_dir = dir.join("merkle_idx");
+    fs::create_dir_all(&idx_dir)?;
+    let mut buf = [0u8; CHECKPOINT_META_LEN];
+    buf[0..4].copy_from_slice(CHECKPOINT_META_MAGIC);
+    buf[4..8].copy_from_slice(&CHECKPOINT_META_VERSION.to_le_bytes());
+    buf[8..12].copy_from_slice(&cp.indexed_pack_id.to_le_bytes());
+    buf[12..20].copy_from_slice(&cp.indexed_pack_offset.to_le_bytes());
+    buf[20..28].copy_from_slice(&cp.indexed_dag_offset.to_le_bytes());
+    buf[28..36].copy_from_slice(&cp.total_physical_bytes.to_le_bytes());
+    buf[36..44].copy_from_slice(&cp.total_logical_bytes.to_le_bytes());
+    let crc = crc32c(&buf[0..44]);
+    buf[44..48].copy_from_slice(&crc.to_le_bytes());
+
+    let tmp_path = idx_dir.join("checkpoint.meta.tmp");
+    let final_path = checkpoint_meta_path(dir);
+    {
+        let mut f = File::create(&tmp_path)?;
+        f.write_all(&buf)?;
+        f.sync_data()?;
+    }
+    fs::rename(&tmp_path, &final_path)?;
+    let _ = File::open(&idx_dir).and_then(|d| d.sync_all());
+    Ok(())
+}
+
+fn read_checkpoint_meta(dir: &Path) -> Option<MerkleIndexCheckpoint> {
+    let data = fs::read(checkpoint_meta_path(dir)).ok()?;
+    if data.len() != CHECKPOINT_META_LEN || &data[0..4] != CHECKPOINT_META_MAGIC {
+        return None;
+    }
+    let ver = u32::from_le_bytes(data[4..8].try_into().ok()?);
+    if ver != CHECKPOINT_META_VERSION {
+        return None;
+    }
+    let stored_crc = u32::from_le_bytes(data[44..48].try_into().ok()?);
+    if crc32c(&data[0..44]) != stored_crc {
+        return None;
+    }
+    Some(MerkleIndexCheckpoint {
+        indexed_pack_id: u32::from_le_bytes(data[8..12].try_into().ok()?),
+        indexed_pack_offset: u64::from_le_bytes(data[12..20].try_into().ok()?),
+        indexed_dag_offset: u64::from_le_bytes(data[20..28].try_into().ok()?),
+        total_physical_bytes: u64::from_le_bytes(data[28..36].try_into().ok()?),
+        total_logical_bytes: u64::from_le_bytes(data[36..44].try_into().ok()?),
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn scan_packfile_from_offset(
+    dir: &Path,
+    pack_id: u32,
+    is_active: bool,
+    start_offset: u64,
+    chunks: &mut HashMap<Hash256, ChunkLocation>,
+    chunk_disk_idx: &DiskHashIndex<CHUNK_LOC_VSIZE>,
+    max_ram: usize,
+    stats: &mut MerkleDagStats,
+) -> Result<u64> {
+    // Fast O(entries) sidecar `.idx` path for sealed historical packs when starting from offset 0.
+    if start_offset == 0
+        && !is_active
+        && try_load_pack_idx(dir, pack_id, chunks, chunk_disk_idx, max_ram, stats)?
+    {
+        let idx_len = fs::metadata(pack_idx_path(dir, pack_id))
+            .map(|m| m.len())
+            .unwrap_or(0);
+        return Ok(idx_len);
+    }
+    let path = pack_path(dir, pack_id);
+    let mut f = File::open(&path)?;
+    let file_len = f.metadata()?.len();
+    if start_offset >= file_len {
+        return Ok(0);
+    }
+    f.seek(SeekFrom::Start(start_offset))?;
+    let mut data = Vec::new();
+    f.read_to_end(&mut data)?;
+    let replayed = data.len() as u64;
+    let mut pos = 0usize;
+    let mut valid_end = 0usize;
+
+    while pos + 44 <= data.len() {
+        let mut h = [0u8; 32];
+        h.copy_from_slice(&data[pos..pos + 32]);
+        let raw_len = u32::from_le_bytes(data[pos + 32..pos + 36].try_into().unwrap());
+        let comp_len = u32::from_le_bytes(data[pos + 36..pos + 40].try_into().unwrap());
+        let expected_crc = u32::from_le_bytes(data[pos + 40..pos + 44].try_into().unwrap());
+        let Some(end) = pos
+            .checked_add(44)
+            .and_then(|v| v.checked_add(comp_len as usize))
+        else {
+            break;
+        };
+        if end > data.len() {
+            break;
+        }
+        if crc32c(&data[pos + 44..end]) != expected_crc {
+            break;
+        }
+        let block_abs_offset = start_offset.saturating_add(pos as u64);
+        if h == SOLID_BLOCK_SENTINEL {
+            let payload = &data[pos + 44..end];
+            if payload.len() < 4 {
+                break;
+            }
+            let toc_count = u32::from_le_bytes(payload[0..4].try_into().unwrap()) as usize;
+            let toc_bytes = toc_count.saturating_mul(40).saturating_add(4);
+            if toc_bytes > payload.len() {
+                break;
+            }
+            let solid_pid = pack_id | SOLID_PACK_BIT;
+            for i in 0..toc_count {
+                let base = 4 + i * 40;
+                let mut ch = [0u8; 32];
+                ch.copy_from_slice(&payload[base..base + 32]);
+                let inner_off =
+                    u32::from_le_bytes(payload[base + 32..base + 36].try_into().unwrap());
+                let chunk_raw =
+                    u32::from_le_bytes(payload[base + 36..base + 40].try_into().unwrap());
+                if !chunk_disk_idx.contains(&ch)? {
+                    chunks.insert(
+                        Hash256(ch),
+                        ChunkLocation {
+                            pack_id: solid_pid,
+                            offset: block_abs_offset,
+                            compressed_len: inner_off,
+                            raw_len: chunk_raw,
+                        },
+                    );
+                    if chunks.len() > max_ram {
+                        let batch: Vec<([u8; 32], [u8; CHUNK_LOC_VSIZE])> = chunks
+                            .iter()
+                            .map(|(k, loc)| (k.0, loc.encode_fixed()))
+                            .collect();
+                        chunk_disk_idx.insert_batch(&batch)?;
+                        chunks.clear();
+                        chunks.shrink_to(max_ram.min(4_096));
+                    }
+                }
+            }
+        } else if h == SOLID_DICT_BLOCK_SENTINEL {
+            let payload = &data[pos + 44..end];
+            let Ok(toc_entries) = parse_seekable_dict_block_toc(payload) else {
+                break;
+            };
+            let solid_pid = pack_id | SOLID_PACK_BIT;
+            for (ch, inner_off, chunk_raw) in toc_entries {
+                if !chunk_disk_idx.contains(&ch.0)? {
+                    chunks.insert(
+                        ch,
+                        ChunkLocation {
+                            pack_id: solid_pid,
+                            offset: block_abs_offset,
+                            compressed_len: inner_off,
+                            raw_len: chunk_raw,
+                        },
+                    );
+                    if chunks.len() > max_ram {
+                        let batch: Vec<([u8; 32], [u8; CHUNK_LOC_VSIZE])> = chunks
+                            .iter()
+                            .map(|(k, loc)| (k.0, loc.encode_fixed()))
+                            .collect();
+                        chunk_disk_idx.insert_batch(&batch)?;
+                        chunks.clear();
+                        chunks.shrink_to(max_ram.min(4_096));
+                    }
+                }
+            }
+        } else if !chunk_disk_idx.contains(&h)? {
+            chunks.insert(
+                Hash256(h),
+                ChunkLocation {
+                    pack_id,
+                    offset: block_abs_offset,
+                    compressed_len: comp_len,
+                    raw_len,
+                },
+            );
+            if chunks.len() > max_ram {
+                let batch: Vec<([u8; 32], [u8; CHUNK_LOC_VSIZE])> = chunks
+                    .iter()
+                    .map(|(k, loc)| (k.0, loc.encode_fixed()))
+                    .collect();
+                chunk_disk_idx.insert_batch(&batch)?;
+                chunks.clear();
+                chunks.shrink_to(max_ram.min(4_096));
+            }
+        }
+        stats.total_physical_bytes += (44 + comp_len) as u64;
+        stats.total_logical_bytes += raw_len as u64;
+        pos = end;
+        valid_end = pos;
+    }
+
+    if valid_end < data.len() {
+        let abs_valid_end = start_offset.saturating_add(valid_end as u64);
+        if is_active {
+            // Safely truncate torn tail chunk on active packfile only
+            let f = OpenOptions::new().write(true).open(&path)?;
+            f.set_len(abs_valid_end)?;
+            f.sync_data()?;
+        } else {
+            return Err(DbError::Corruption(format!(
+                "corrupted historical packfile {:?} at offset {abs_valid_end}",
+                path
+            )));
+        }
+    }
+    Ok(replayed)
+}
+
+fn load_dag_nodes_from_offset(
+    path: &Path,
+    start_offset: u64,
+    nodes: &mut HashMap<Hash256, DagNode>,
+    chunks: &mut HashMap<Hash256, ChunkLocation>,
+    chunk_disk_idx: &DiskHashIndex<CHUNK_LOC_VSIZE>,
+    node_disk_idx: &DiskHashIndex<DAG_NODE_VSIZE>,
+    max_ram: usize,
+) -> Result<(u64, u64)> {
+    let mut f = File::open(path)?;
+    let file_len = f.metadata()?.len();
+    if start_offset >= file_len {
+        return Ok((0, 0));
+    }
+    f.seek(SeekFrom::Start(start_offset))?;
+    let mut data = Vec::new();
+    f.read_to_end(&mut data)?;
+    let replayed = data.len() as u64;
+    let mut pos = 0usize;
+    let mut valid_end = 0usize;
+    let mut record_count = 0u64;
+    while pos + 109 <= data.len() {
+        let rec = &data[pos..pos + 109];
+        let expected = u32::from_le_bytes(rec[105..109].try_into().unwrap());
+        if crc32c(&rec[0..105]) != expected {
+            break;
+        }
+        let mut nh = [0u8; 32];
+        nh.copy_from_slice(&rec[0..32]);
+        let parent_hash = if rec[32] != 0 {
+            let mut ph = [0u8; 32];
+            ph.copy_from_slice(&rec[33..65]);
+            Some(Hash256(ph))
+        } else {
+            None
+        };
+        let mut ch = [0u8; 32];
+        ch.copy_from_slice(&rec[65..97]);
+        let depth = u32::from_le_bytes(rec[97..101].try_into().unwrap());
+        let approx_tokens = u32::from_le_bytes(rec[101..105].try_into().unwrap());
+        if !node_disk_idx.contains(&nh)? {
+            nodes.insert(
+                Hash256(nh),
+                DagNode {
+                    node_hash: Hash256(nh),
+                    parent_hash,
+                    chunk_hash: Hash256(ch),
+                    depth,
+                    approx_tokens,
+                },
+            );
+            if chunks.len().saturating_add(nodes.len()) > max_ram {
+                spill_maps_to_disk(chunks, nodes, chunk_disk_idx, node_disk_idx, max_ram)?;
+            }
+        }
+        record_count += 1;
+        pos += 109;
+        valid_end = pos;
+    }
+    if valid_end < data.len() {
+        let abs_valid_end = start_offset.saturating_add(valid_end as u64);
+        let f = OpenOptions::new().write(true).open(path)?;
+        f.set_len(abs_valid_end)?;
+        f.sync_data()?;
+    }
+    Ok((record_count, replayed))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_merkle_dag_prefix_dedup_and_cache_analysis() {
+        let dir = std::env::temp_dir().join(format!(
+            "trajectdb_merkle_test_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let mut store = MerkleDagStore::open(&dir).unwrap();
+
+        let sys_prompt = ChatMessage::new(
+            "system",
+            "You are an autonomous Rust engineering agent. ".repeat(80),
+        );
+        let mut history = vec![sys_prompt.clone()];
+        let mut turns = Vec::new();
+
+        for step in 0..25u32 {
+            history.push(ChatMessage::new("user", format!("Step {step} observation: {}", "data ".repeat(30))));
+            let (head, depth) = store.intern_messages(&history).unwrap();
+            assert_eq!(depth, history.len() as u32);
+            turns.push((SpanId::new_random(), step, head.unwrap()));
+            history.push(ChatMessage::new("assistant", format!("Thought {step}: calling bash tool")));
+        }
+
+        // Verify massive O(N^2) -> O(N) compression!
+        assert!(
+            store.stats.dedup_savings_ratio() > 10.0,
+            "expected >10x savings on 25-turn agent, got {:.2}x",
+            store.stats.dedup_savings_ratio()
+        );
+
+        // Verify lossless reconstruction
+        let last_head = turns.last().unwrap().2;
+        let reconstructed = store.reconstruct_messages(last_head).unwrap();
+        assert_eq!(reconstructed.len(), 50); // 1 sys + 25 user + 24 assistant
+        assert_eq!(reconstructed[0].role, "system");
+
+        // Now simulate a prompt-cache bust by mutating system prompt on turn 25
+        let mut busted = history.clone();
+        busted[0] = ChatMessage::new("system", "MUTATED SYSTEM PROMPT");
+        let (bust_head, _) = store.intern_messages(&busted).unwrap();
+        turns.push((SpanId::new_random(), 25, bust_head.unwrap()));
+
+        let report = store.analyze_prefix_reuse(&turns).unwrap();
+        assert_eq!(report.cache_bust_count, 1);
+        assert!(report.steps.last().unwrap().cache_busted);
+        assert!(report.steps.last().unwrap().bust_reason.as_ref().unwrap().contains("message[0]"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_merkle_legacy_lz4_compat_and_image_delta_depth_cap() {
+        let dir = std::env::temp_dir().join(format!(
+            "trajectdb_merkle_compat_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // 1. Hand-craft a legacy raw-LZ4 chunk entry inside pack_000001.pak
+        let legacy_raw = b"legacy pre-TC01 merkle chunk payload repeated repeated repeated".repeat(16);
+        let mut h = Blake3Hasher::new();
+        h.update(&[0x00]);
+        h.update(&legacy_raw);
+        let legacy_hash = Hash256(h.finalize());
+        let legacy_comp = lz4::compress(&legacy_raw);
+        let mut entry = Vec::with_capacity(44 + legacy_comp.len());
+        entry.extend_from_slice(&legacy_hash.0);
+        entry.extend_from_slice(&(legacy_raw.len() as u32).to_le_bytes());
+        entry.extend_from_slice(&(legacy_comp.len() as u32).to_le_bytes());
+        entry.extend_from_slice(&crc32c(&legacy_comp).to_le_bytes());
+        entry.extend_from_slice(&legacy_comp);
+        fs::write(pack_path(&dir, 1), &entry).unwrap();
+
+        // 2. Open MerkleDagStore, read legacy LZ4 chunk AND write new TC01 chunk + 34-frame image chain
+        let mut store = MerkleDagStore::open(&dir).unwrap();
+        assert_eq!(store.read_blob(legacy_hash).unwrap(), legacy_raw);
+
+        let new_raw = b"new TC01 adaptive chunk payload repeated repeated repeated".repeat(16);
+        let new_hash = store.intern_blob(&new_raw).unwrap();
+        assert_eq!(store.read_blob(new_hash).unwrap(), new_raw);
+
+        // 3. 34-frame image chain: frame 0 = TI01, frames 1..=32 = FD01, frame 33 = forced TI01 keyframe!
+        // Use a textured 64x64 background so TI01 keyframe is ~12 KiB while 1-pixel FD01 delta is <120 B.
+        let mut s: u64 = 0x1234_5678_9ABC_DEF0;
+        let mut px: Vec<u8> = (0..64 * 64 * 4)
+            .map(|_| {
+                s = s
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                (s >> 56) as u8
+            })
+            .collect();
+        let mut prev_hash = None;
+        let mut infos = Vec::new();
+        for step in 0..34usize {
+            // Mutate 1 unique pixel per frame so hashes differ and deltas stay tiny
+            let idx = (step * 4) % px.len();
+            px[idx] = px[idx].wrapping_add(13);
+            let info = store
+                .put_raw_image_lossless(64, 64, PixelFormat::Rgba8, &px, prev_hash.as_ref())
+                .unwrap();
+            prev_hash = Some(info.media_hash);
+            infos.push((info, px.clone()));
+        }
+        assert!(!infos[0].0.is_delta, "frame 0 must be keyframe");
+        assert!(infos[1].0.is_delta, "frame 1 should be delta");
+        assert!(infos[32].0.is_delta, "frame 32 (depth 32) should still be delta");
+        assert!(!infos[33].0.is_delta, "frame 33 must reset to TI01 keyframe (depth cap 32)");
+
+        let last_dec = store
+            .get_raw_image_lossless(&infos[33].0.media_hash, 64 * 64)
+            .unwrap()
+            .unwrap();
+        assert_eq!(last_dec.pixels, infos[33].1);
+        let d32_dec = store
+            .get_raw_image_lossless(&infos[32].0.media_hash, 64 * 64)
+            .unwrap()
+            .unwrap();
+        assert_eq!(d32_dec.pixels, infos[32].1);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_remote_solid_tpak_v2_compression_parity_and_kms_roundtrip() {
+        use crate::storage::object_store::LocalFsObjectStore;
+
+        let base = std::env::temp_dir().join(format!(
+            "trajectdb_solid_remote_v2_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let writer_dir = base.join("writer");
+        let reader_dir = base.join("reader");
+        let obj_dir = base.join("objstore");
+        let key_ring = KeyRing::from_optional_key(Some([0x42u8; 32]));
+
+        // 1. Write 200 realistic repetitive JSON blobs into local solid Zstd blocks BEFORE attach
+        //    (matches `bulk-convert` followed by `bulk-convert --publish-only`!)
+        let mut writer = MerkleDagStore::open_with_keyring(&writer_dir, key_ring.clone()).unwrap();
+        writer.begin_solid_batch();
+        let mut pairs: Vec<(Hash256, Vec<u8>)> = Vec::with_capacity(200);
+        for i in 0..200usize {
+            let payload = format!(
+                r#"{{"role":"assistant","turn":{i},"tool":"search_docs","body":"{}","sig":"{i:06}"}}"#,
+                "repeated_llm_json_context_window_segment_".repeat(48)
+            )
+            .into_bytes();
+            let h = writer.intern_blob(&payload).unwrap();
+            pairs.push((h, payload));
+        }
+        writer.end_solid_batch().unwrap();
+        writer.sync_local_only().unwrap();
+        let local_pak_bytes = fs::metadata(pack_path(&writer_dir, 1)).unwrap().len();
+
+        // 2. Attach LocalFsObjectStore and publish via streaming solid-block passthrough!
+        let store: Arc<dyn ObjectStore> = Arc::new(LocalFsObjectStore::new(&obj_dir).unwrap());
+        writer.attach_remote_store(Arc::clone(&store), "tenant_a/shard_0");
+        let packs_uploaded = writer.publish_remote_packs().unwrap();
+        assert_eq!(packs_uploaded, 1);
+
+        let tpak_bytes = store
+            .get(&remote_pack_key("tenant_a/shard_0", 1))
+            .unwrap();
+        let tidx_bytes = store
+            .get(&remote_pack_tidx_key("tenant_a/shard_0", 1))
+            .unwrap();
+        assert_eq!(&tidx_bytes[0..4], REMOTE_TIDX_MAGIC);
+        assert_eq!(
+            u32::from_le_bytes(tidx_bytes[4..8].try_into().unwrap()),
+            REMOTE_TIDX_VERSION_V2,
+            "solid-block remote pack must emit MTIX v2"
+        );
+        // Zero-recompression passthrough: `.tpak` must match local `.pak` size + 16 B framing!
+        assert_eq!(
+            tpak_bytes.len() as u64,
+            local_pak_bytes + 16,
+            "remote solid .tpak must not recompress/bloat local solid .pak!"
+        );
+        drop(writer);
+
+        // 3. Cold stateless reader (EMPTY local dir) with matching KMS KeyRing verifies every chunk!
+        let mut reader = MerkleDagStore::open_with_keyring(&reader_dir, key_ring).unwrap();
+        reader.attach_remote_store(Arc::clone(&store), "tenant_a/shard_0");
+        let hashes: Vec<Hash256> = pairs.iter().map(|(h, _)| *h).collect();
+        let batch_out = reader.read_blobs_batch(&hashes).unwrap();
+        assert_eq!(batch_out.len(), pairs.len());
+        for ((h, want), got) in pairs.iter().zip(batch_out.iter()) {
+            assert_eq!(got, want);
+            assert_eq!(reader.blob_raw_len(*h).unwrap(), Some(want.len() as u32));
+        }
+        // Single-blob read also succeeds identically via remote solid-block cache & Range GET
+        assert_eq!(reader.read_blob(pairs[42].0).unwrap(), pairs[42].1);
+
+        // 4. Cold reader WITHOUT KeyRing must reject AEAD-encrypted remote solid block cleanly!
+        let reader_no_kms_dir = base.join("reader_no_kms");
+        let mut reader_no_kms = MerkleDagStore::open(&reader_no_kms_dir).unwrap();
+        reader_no_kms.attach_remote_store(Arc::clone(&store), "tenant_a/shard_0");
+        assert!(reader_no_kms.read_blob(pairs[0].0).is_err());
+
+        // 5. Legacy MTIX v1 encode/decode remains 100% backwards-compatible!
+        let h_v1 = pairs[0].0;
+        let v1_tidx = encode_remote_pack_tidx(
+            7,
+            &[(
+                h_v1,
+                RemoteChunkLoc {
+                    pack_id: 7,
+                    offset: 12,
+                    raw_len: 123,
+                    comp_len: 45,
+                },
+            )],
+            &[],
+            &[],
+        );
+        assert_eq!(
+            u32::from_le_bytes(v1_tidx[4..8].try_into().unwrap()),
+            REMOTE_TIDX_VERSION
+        );
+        let (dec_pid, dec_chunks, dec_dags, dec_solids) =
+            decode_remote_pack_tidx(&v1_tidx).unwrap();
+        assert_eq!(dec_pid, 7);
+        assert_eq!(dec_chunks.len(), 1);
+        assert!(dec_dags.is_empty());
+        assert!(dec_solids.is_empty());
+        assert_eq!(dec_chunks[0].0, h_v1);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_search_dag_heads_ascii_ci_parity_and_fleet_memoization() {
+        let dir = std::env::temp_dir().join(format!(
+            "trajectdb_merkle_dag_search_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let mut store = MerkleDagStore::open(&dir).unwrap();
+        store.begin_solid_batch();
+
+        // 4-turn shared prefix across ALL 50 GRPO traces (system prompt + tool schemas + task + plan).
+        let shared_prefix = vec![
+            ChatMessage::new(
+                "system",
+                format!(
+                    "SYS_PREFIX_ANCHOR You are a frontier coding agent. {}",
+                    "policy_rule_block ".repeat(60)
+                ),
+            ),
+            ChatMessage::new(
+                "user",
+                format!("Tool schema catalog v1.3: {}", "schema_field ".repeat(50)),
+            ),
+            ChatMessage::new(
+                "assistant",
+                format!("Acknowledged tool schemas. {}", "plan_context ".repeat(40)),
+            ),
+            ChatMessage::new(
+                "user",
+                format!("Fix flaky lock ordering bug #4092. {}", "issue_body ".repeat(40)),
+            ),
+        ];
+
+        // Shared cross-branch tool error chunk (same `chunk_hash`, different `node_hash`es!).
+        let shared_err_msg = ChatMessage::new(
+            "tool",
+            "CROSS_BRANCH_TIMEOUT: connection reset by peer on worker shard",
+        );
+
+        let mut heads: Vec<(TraceId, Hash256)> = Vec::with_capacity(50);
+        for i in 0..50usize {
+            let tid = TraceId::new_random();
+            let mut msgs = shared_prefix.clone();
+            if i < 20 {
+                // 20 traces share a common 5th turn AND branch on turn 6 (testing both `node_hit` and `chunk_hit`).
+                msgs.push(ChatMessage::new(
+                    "assistant",
+                    format!("Branch group {} exploring patch candidate", i % 4),
+                ));
+                if i % 2 == 0 {
+                    msgs.push(shared_err_msg.clone());
+                } else {
+                    msgs.push(ChatMessage::new(
+                        "tool",
+                        format!("pytest passed on attempt {i} with UNIQUE_HIT_{}", i % 5),
+                    ));
+                }
+            } else if i < 35 {
+                // 15 traces share the exact same 5-turn head (tests O(1) `node_hit` head memoization).
+                msgs.push(ChatMessage::new(
+                    "assistant",
+                    "Identical rollout final answer with SHARED_LEAF_TOKEN",
+                ));
+            } else {
+                // 15 traces have unique 5th turns; only 3 match RARE_NEEDLE.
+                let body = if i % 5 == 0 {
+                    format!("Trace {i}: discovered Rare_Needle_Alpha in stack trace")
+                } else {
+                    format!("Trace {i}: standard execution output without marker")
+                };
+                msgs.push(ChatMessage::new("assistant", body));
+            }
+            let (head, _) = store.intern_messages(&msgs).unwrap();
+            heads.push((tid, head.unwrap()));
+        }
+        store.end_solid_batch().unwrap();
+        store.sync_local_only().unwrap();
+
+        let handle = store.read_handle();
+
+        // Helper proving 100% bit-exact parity against per-trace `messages_contain_ascii_ci`
+        // AND exact chunk-read accounting!
+        let verify_needle = |needle: &[u8]| -> (Vec<TraceId>, MerkleDagSearchStats) {
+            let needle_lower: Vec<u8> = needle.iter().map(|b| b.to_ascii_lowercase()).collect();
+            let expected: Vec<TraceId> = heads
+                .iter()
+                .filter(|&&(_, h)| handle.messages_contain_ascii_ci(h, &needle_lower).unwrap())
+                .map(|&(tid, _)| tid)
+                .collect();
+
+            handle.clear_solid_caches();
+            let (got, stats) = handle.search_dag_heads_ascii_ci(&heads, needle).unwrap();
+            let actual_chunk_reads = handle.chunk_reads();
+
+            assert_eq!(
+                got,
+                expected,
+                "parity mismatch for needle {:?}",
+                String::from_utf8_lossy(needle)
+            );
+            assert_eq!(
+                stats.nodes_visited,
+                stats.unique_chunks_scanned + stats.duplicate_chunks_skipped,
+                "conservation identity failed for needle {:?}",
+                String::from_utf8_lossy(needle)
+            );
+            assert_eq!(
+                actual_chunk_reads,
+                stats.unique_chunks_scanned,
+                "every unique_chunks_scanned must correspond 1:1 to actual chunk reads"
+            );
+            (got, stats)
+        };
+
+        // 1. Needle NOT present anywhere -> forces full fleet scan; shared 4-turn prefix (4 chunks)
+        //    + shared branches + shared cross-branch chunk scanned AT MOST ONCE!
+        //    Total logical nodes: 20*6 + 30*5 = 270.
+        //    Unique chunks: 4 (prefix) + 4 (branch groups) + 1 (shared_err) + 10 (odd pytests)
+        //                   + 1 (shared leaf) + 15 (unique turns) = 35!
+        let (none_hits, none_stats) = verify_needle(b"definitely_not_in_any_trace_xyz");
+        assert!(none_hits.is_empty());
+        assert_eq!(none_stats.nodes_visited, 270);
+        assert_eq!(none_stats.unique_chunks_scanned, 35);
+        assert_eq!(none_stats.duplicate_chunks_skipped, 235);
+        assert!(
+            none_stats.unique_chunks_scanned * 5 < none_stats.nodes_visited,
+            "expected unique_chunks_scanned ({}) << nodes_visited ({})",
+            none_stats.unique_chunks_scanned,
+            none_stats.nodes_visited
+        );
+
+        // 2. Needle in shared root turn 0 (mixed-case) -> matches ALL 50 traces with ONLY 1 chunk scan!
+        let (root_hits, root_stats) = verify_needle(b"sys_Prefix_Anchor");
+        assert_eq!(root_hits.len(), 50);
+        assert_eq!(root_stats.nodes_visited, 270);
+        assert_eq!(root_stats.unique_chunks_scanned, 1);
+        assert_eq!(root_stats.duplicate_chunks_skipped, 269);
+
+        // 3. Needle in cross-branch shared chunk (`chunk_hit` memoized across 4 distinct branches!)
+        let (err_hits, err_stats) = verify_needle(b"cross_branch_timeout");
+        assert_eq!(err_hits.len(), 10);
+        assert_eq!(err_stats.nodes_visited, 270);
+        assert_eq!(err_stats.unique_chunks_scanned, 35);
+
+        // 4. Needle in rare unique late turns (mixed-case ASCII CI)
+        let (rare_hits, rare_stats) = verify_needle(b"RARE_NEEDLE_ALPHA");
+        assert_eq!(rare_hits.len(), 3);
+        assert_eq!(rare_stats.unique_chunks_scanned, 35);
+
+        // 5. Needle in shared leaf head (15 traces share same head)
+        let (leaf_hits, _) = verify_needle(b"shared_leaf_token");
+        assert_eq!(leaf_hits.len(), 15);
+
+        // 6. Empty needle matches every trace with 0 chunk scans (parity with messages_contain_ascii_ci)
+        let (empty_hits, empty_stats) = verify_needle(b"");
+        assert_eq!(empty_hits.len(), 50);
+        assert_eq!(empty_stats.unique_chunks_scanned, 0);
+
+        // 7. Duplicate TraceId across multiple turn heads deduplicates cleanly in first-match order
+        let dup_tid = heads[0].0;
+        let dup_heads = vec![(dup_tid, heads[0].1), (dup_tid, heads[25].1)];
+        let (dup_got, _) = handle
+            .search_dag_heads_ascii_ci(&dup_heads, b"sys_prefix_anchor")
+            .unwrap();
+        assert_eq!(dup_got, vec![dup_tid]);
+
+        // 8. Missing DagNode propagates DbError::NotFound (parity with messages_contain_ascii_ci)
+        let missing = Hash256([0xAB; 32]);
+        assert!(matches!(
+            handle.search_dag_heads_ascii_ci(&[(TraceId::new_random(), missing)], b"abc"),
+            Err(DbError::NotFound(_))
+        ));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_search_dag_heads_ascii_ci_remote_cold_store_parity() {
+        use crate::storage::object_store::LocalFsObjectStore;
+
+        let base = std::env::temp_dir().join(format!(
+            "trajectdb_merkle_remote_search_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let writer_dir = base.join("writer");
+        let reader_dir = base.join("reader");
+        let obj_dir = base.join("obj");
+
+        let mut writer = MerkleDagStore::open(&writer_dir).unwrap();
+        writer.begin_solid_batch();
+        let prefix = vec![
+            ChatMessage::new("system", "Remote fleet system prompt ".repeat(40)),
+            ChatMessage::new("user", "Shared task specification ".repeat(40)),
+        ];
+        let mut heads = Vec::new();
+        for i in 0..12usize {
+            let mut m = prefix.clone();
+            m.push(ChatMessage::new(
+                "assistant",
+                if i % 3 == 0 {
+                    format!("Remote hit {i}: MAGIC_REMOTE_MATCH")
+                } else {
+                    format!("Remote miss {i}: normal step")
+                },
+            ));
+            let (h, _) = writer.intern_messages(&m).unwrap();
+            heads.push((TraceId::new_random(), h.unwrap()));
+        }
+        writer.end_solid_batch().unwrap();
+        writer.sync_local_only().unwrap();
+
+        let obj_store: Arc<dyn ObjectStore> = Arc::new(LocalFsObjectStore::new(&obj_dir).unwrap());
+        writer.attach_remote_store(Arc::clone(&obj_store), "fleet/s0");
+        writer.publish_remote_packs().unwrap();
+        drop(writer);
+
+        let mut reader = MerkleDagStore::open(&reader_dir).unwrap();
+        reader.attach_remote_store(Arc::clone(&obj_store), "fleet/s0");
+        let handle = reader.read_handle();
+        let (got, stats) = handle
+            .search_dag_heads_ascii_ci(&heads, b"magic_remote_match")
+            .unwrap();
+        assert_eq!(got.len(), 4);
+        assert_eq!(stats.nodes_visited, 36);
+        assert_eq!(stats.unique_chunks_scanned, 14); // 2 shared prefix + 12 unique leaves
+        assert_eq!(stats.duplicate_chunks_skipped, 22);
+
+        let expected: Vec<TraceId> = heads
+            .iter()
+            .filter(|&&(_, h)| {
+                handle
+                    .messages_contain_ascii_ci(h, b"magic_remote_match")
+                    .unwrap()
+            })
+            .map(|&(tid, _)| tid)
+            .collect();
+        assert_eq!(got, expected);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    struct CountingDelayedRemoteStore {
+        inner: crate::storage::object_store::InMemoryObjectStore,
+        list_calls: AtomicUsize,
+        tidx_get_calls: AtomicUsize,
+        list_delay_ms: AtomicU64,
+        tidx_delay_ms: AtomicU64,
+    }
+
+    impl CountingDelayedRemoteStore {
+        fn new(list_delay_ms: u64, tidx_delay_ms: u64) -> Self {
+            Self {
+                inner: crate::storage::object_store::InMemoryObjectStore::new(),
+                list_calls: AtomicUsize::new(0),
+                tidx_get_calls: AtomicUsize::new(0),
+                list_delay_ms: AtomicU64::new(list_delay_ms),
+                tidx_delay_ms: AtomicU64::new(tidx_delay_ms),
+            }
+        }
+    }
+
+    impl ObjectStore for CountingDelayedRemoteStore {
+        fn put(&self, key: &str, data: &[u8]) -> Result<()> {
+            self.inner.put(key, data)
+        }
+        fn put_if_none_match(&self, key: &str, data: &[u8]) -> Result<bool> {
+            self.inner.put_if_none_match(key, data)
+        }
+        fn get(&self, key: &str) -> Result<Vec<u8>> {
+            if key.ends_with(".tidx") {
+                self.tidx_get_calls.fetch_add(1, Ordering::SeqCst);
+                let d = self.tidx_delay_ms.load(Ordering::Acquire);
+                if d > 0 {
+                    std::thread::sleep(std::time::Duration::from_millis(d));
+                }
+            }
+            self.inner.get(key)
+        }
+        fn get_range(&self, key: &str, start: u64, end_inclusive: u64) -> Result<Vec<u8>> {
+            self.inner.get_range(key, start, end_inclusive)
+        }
+        fn exists(&self, key: &str) -> Result<bool> {
+            self.inner.exists(key)
+        }
+        fn delete(&self, key: &str) -> Result<()> {
+            self.inner.delete(key)
+        }
+        fn list(&self, prefix: &str) -> Result<Vec<String>> {
+            self.list_calls.fetch_add(1, Ordering::SeqCst);
+            let d = self.list_delay_ms.load(Ordering::Acquire);
+            if d > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(d));
+            }
+            self.inner.list(prefix)
+        }
+    }
+
+    #[test]
+    fn test_refresh_remote_pack_dir_single_flight_eliminates_thundering_herd() {
+        let base = std::env::temp_dir().join(format!(
+            "trajectdb_merkle_single_flight_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let writer_dir = base.join("writer");
+        let reader_dir = base.join("reader");
+        let _ = fs::remove_dir_all(&base);
+
+        let counting = Arc::new(CountingDelayedRemoteStore::new(40, 35));
+        let obj_store: Arc<dyn ObjectStore> = counting.clone();
+
+        // Attach remote store to cold reader BEFORE packs exist so `remote_packs` starts empty.
+        let mut reader = MerkleDagStore::open(&reader_dir).unwrap();
+        reader.attach_remote_store(Arc::clone(&obj_store), "sf/s0");
+
+        // Publish 4 separate remote packs from an independent writer.
+        let mut writer = MerkleDagStore::open(&writer_dir).unwrap();
+        writer.attach_remote_store(Arc::clone(&obj_store), "sf/s0");
+        let mut expected_blobs: Vec<(Hash256, Vec<u8>)> = Vec::new();
+        for pack_round in 0..4usize {
+            for j in 0..4usize {
+                let payload = format!("single_flight_pack_{pack_round}_chunk_{j}_payload")
+                    .into_bytes();
+                let h = writer.intern_blob(&payload).unwrap();
+                expected_blobs.push((h, payload));
+            }
+            let uploaded = writer.publish_remote_packs().unwrap();
+            assert_eq!(uploaded, 1);
+        }
+        drop(writer);
+
+        // Reset counters before launching 8 concurrent cold worker threads on a barrier!
+        counting.list_calls.store(0, Ordering::SeqCst);
+        counting.tidx_get_calls.store(0, Ordering::SeqCst);
+
+        let handle = reader.read_handle();
+        let barrier = Arc::new(std::sync::Barrier::new(8));
+        std::thread::scope(|s| {
+            for tid in 0..8usize {
+                let rh = handle.clone();
+                let b = Arc::clone(&barrier);
+                let (h, want) = expected_blobs[tid % expected_blobs.len()].clone();
+                s.spawn(move || {
+                    b.wait();
+                    let got = rh.read_blob(h).unwrap();
+                    assert_eq!(got, want);
+                });
+            }
+        });
+
+        assert_eq!(
+            counting.list_calls.load(Ordering::SeqCst),
+            1,
+            "8 concurrent cold readers must coalesce into EXACTLY 1 remote pack list()"
+        );
+        assert_eq!(
+            counting.tidx_get_calls.load(Ordering::SeqCst),
+            4,
+            "8 concurrent cold readers must fetch each of the 4 pack_*.tidx files EXACTLY ONCE"
+        );
+        assert_eq!(
+            REMOTE_MERKLE_PARALLEL_CONCURRENCY, 16,
+            "cold remote Merkle parallel concurrency must be 16"
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_spawn_remote_pack_dir_prewarm_idempotent_nonblocking_and_drop_safe() {
+        let base = std::env::temp_dir().join(format!(
+            "trajectdb_merkle_prewarm_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let writer_dir = base.join("writer");
+        let reader_dir = base.join("reader");
+        let reader_drop_dir = base.join("reader_drop");
+        let _ = fs::remove_dir_all(&base);
+
+        let counting = Arc::new(CountingDelayedRemoteStore::new(15, 15));
+        let obj_store: Arc<dyn ObjectStore> = counting.clone();
+
+        // Attach reader BEFORE publishing so we test explicit `spawn_remote_pack_dir_prewarm()`.
+        let mut reader = MerkleDagStore::open(&reader_dir).unwrap();
+        reader.attach_remote_store(Arc::clone(&obj_store), "pw/s0");
+
+        let mut writer = MerkleDagStore::open(&writer_dir).unwrap();
+        writer.attach_remote_store(Arc::clone(&obj_store), "pw/s0");
+        let b1 = b"prewarm_pack_1_blob_alpha".to_vec();
+        let h1 = writer.intern_blob(&b1).unwrap();
+        assert_eq!(writer.publish_remote_packs().unwrap(), 1);
+        let b2 = b"prewarm_pack_2_blob_beta".to_vec();
+        let h2 = writer.intern_blob(&b2).unwrap();
+        assert_eq!(writer.publish_remote_packs().unwrap(), 1);
+
+        counting.list_calls.store(0, Ordering::SeqCst);
+        counting.tidx_get_calls.store(0, Ordering::SeqCst);
+
+        // Repeated calls to `spawn_remote_pack_dir_prewarm` are non-blocking and idempotent!
+        for _ in 0..5 {
+            reader.spawn_remote_pack_dir_prewarm();
+        }
+        // Wait briefly for background pre-warm to finish loading both packs.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while std::time::Instant::now() < deadline {
+            let loaded = reader
+                .remote_packs
+                .read()
+                .map(|g| g.loaded_pack_ids.len())
+                .unwrap_or(0);
+            if loaded >= 2 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(reader.remote_packs.read().unwrap().loaded_pack_ids.len(), 2);
+        assert_eq!(counting.list_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(counting.tidx_get_calls.load(Ordering::SeqCst), 2);
+
+        // Cold blobs in packs 1 & 2 resolve immediately with ZERO additional list/.tidx GETs!
+        assert_eq!(reader.read_blob(h1).unwrap(), b1);
+        assert_eq!(reader.read_blob(h2).unwrap(), b2);
+        assert_eq!(counting.list_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(counting.tidx_get_calls.load(Ordering::SeqCst), 2);
+
+        // Publish a 3rd pack AFTER prewarm finished -> miss triggers incremental refresh cleanly!
+        let b3 = b"post_prewarm_pack_3_blob_gamma".to_vec();
+        let h3 = writer.intern_blob(&b3).unwrap();
+        assert_eq!(writer.publish_remote_packs().unwrap(), 1);
+        assert_eq!(reader.read_blob(h3).unwrap(), b3);
+        assert_eq!(counting.tidx_get_calls.load(Ordering::SeqCst), 3);
+
+        // Dropping `MerkleDagStore` while a slow pre-warm is running MUST NOT block or hang!
+        counting.tidx_delay_ms.store(1_500, Ordering::Release);
+        let mut slow_reader = MerkleDagStore::open(&reader_drop_dir).unwrap();
+        slow_reader.attach_remote_store(Arc::clone(&obj_store), "pw/s0");
+        let t_drop = std::time::Instant::now();
+        drop(slow_reader);
+        assert!(
+            t_drop.elapsed() < std::time::Duration::from_millis(250),
+            "dropping MerkleDagStore during slow prewarm must not block, took {:?}",
+            t_drop.elapsed()
+        );
+
+        drop(writer);
+        drop(reader);
+        let _ = fs::remove_dir_all(&base);
+    }
+}
