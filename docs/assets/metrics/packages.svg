@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="221" height="24" role="img" aria-label="private sdks: py • npm • go">
+  <title>private sdks: py • npm • go</title>
+  <defs>
+    <clipPath id="r"><rect width="221" height="24" rx="6" fill="#fff"/></clipPath>
+  </defs>
+  <g clip-path="url(#r)">
+    <rect width="106" height="24" fill="#121318"/>
+    <rect x="106" width="115" height="24" fill="#7C3AED"/>
+    <rect width="221" height="24" rx="6" fill="none" stroke="#2E313D" stroke-width="1"/>
+  </g>
+  <g fill="#FAFAFA" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,JetBrains Mono,monospace" font-size="11" font-weight="600">
+    <text x="53.0" y="16" fill="#A1A1AA">private sdks</text>
+    <text x="163.5" y="16" fill="#FAFAFA">py • npm • go</text>
+  </g>
+</svg>

@@ -1,0 +1,45 @@
+# AWS EKS Production Overlay (S3-Primary + EKS IRSA STS + gp3/NVMe + Prometheus)
+# Usage:
+#   helm upgrade --install trajectdb ./deploy/helm/trajectdb \
+#     -n trajectdb --create-namespace \
+#     -f ./deploy/helm/trajectdb/values/values-aws-eks.yaml \
+#     --set objectStore.uri=s3://YOUR-BUCKET \
+#     --set serviceAccount.annotations."eks\.amazonaws\.com/role-arn"=arn:aws:iam::ACCOUNT:role/trajectdb-s3
+
+serviceAccount:
+  create: true
+  annotations:
+    eks.amazonaws.com/role-arn: "arn:aws:iam::123456789012:role/trajectdb-s3-role"
+
+objectStore:
+  primary: true
+  uri: "s3://trajectdb-prod-us-east-1"
+  endpoint: "https://s3.us-east-1.amazonaws.com"
+  region: "us-east-1"
+  useIrsa: true
+  credentialsSecret: ""
+
+shards:
+  replicas: 6
+  storageClassName: "gp3"
+  storageSize: "200Gi"
+  minAvailable: 4
+
+coordinator:
+  replicas: 3
+  hpa:
+    enabled: true
+    minReplicas: 3
+    maxReplicas: 30
+
+compactor:
+  enabled: true
+  replicas: 2
+
+raft:
+  enabled: true
+  replicas: 3
+  storageClassName: "gp3"
+
+serviceMonitor:
+  enabled: true

@@ -1,0 +1,30 @@
+# Fast multi-arch release container reusing natively-compiled Linux binaries from CI (`build-binaries`).
+# Matches the runtime user, ports, healthcheck, and entrypoint of the root `Dockerfile`, while using
+# `ubuntu:24.04` to match the exact glibc 2.39 ABI of `ubuntu-latest` and `ubuntu-24.04-arm` runners
+# (eliminating 90-minute QEMU Rust compilation timeouts during multi-arch releases).
+FROM ubuntu:24.04
+ARG TARGETARCH
+ARG TRAJECTDB_VERSION=1.8.0
+
+LABEL org.opencontainers.image.title="TrajectDB" \
+      org.opencontainers.image.description="Frontier-lab production Rust database for AI agent telemetry, Merkle-DAG trajectories, RLVR/evals, voice/multimodal streams, mTLS Raft control plane, and S3-primary stateless compute." \
+      org.opencontainers.image.version="${TRAJECTDB_VERSION}" \
+      org.opencontainers.image.licenses="Apache-2.0" \
+      org.opencontainers.image.source="https://github.com/TrajectDB/trajectdb"
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates \
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd --no-create-home --shell /usr/sbin/nologin -u 10001 traject \
+    && mkdir -p /data /tmp/trajectdb \
+    && chown -R traject:traject /data /tmp/trajectdb
+
+COPY --chmod=0755 binaries/linux-${TARGETARCH}/trajectdb /usr/local/bin/trajectdb
+
+USER 10001:10001
+WORKDIR /data
+VOLUME ["/data"]
+EXPOSE 4317 4318 5432 7000 8081
+HEALTHCHECK --interval=10s --timeout=3s --retries=3 CMD ["/usr/local/bin/trajectdb", "healthcheck", "--url", "http://127.0.0.1:8081/healthz", "--timeout-secs", "3"]
+ENTRYPOINT ["/usr/local/bin/trajectdb"]
+CMD ["serve", "--data", "/data", "--bind", "0.0.0.0:4318", "--health-bind", "0.0.0.0:8081", "--workers", "16"]

@@ -1,0 +1,2019 @@
+#!/usr/bin/env python3
+"""TrajectDB v0.8.0 — Production Resumable Checkpointed ClickHouse -> TrajectDB Migration & Shadow-Diff Engine.
+
+Zero external dependencies (Python 3 stdlib only). Replaces external Postgres/TaskDB
+orchestration with a durable local SQLite WAL checkpoint journal, read-only bounded
+ClickHouse `FINAL` + keyset pagination extraction (`(start_time, id) > (last_ts, last_id)`),
+exact integer nanosecond timestamp conversion, FutureAGI table & LWW (`_version`/`is_deleted`/
+`_peerdb_version`/`_peerdb_is_deleted`) preservation, deterministic Idempotency-Key + span-ID
+deduplicated TrajectDB ingestion, and paired SQL shadow-diff parity verification.
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import concurrent.futures
+import datetime as dt
+from decimal import Decimal, InvalidOperation
+import hashlib
+import json
+import logging
+import math
+import os
+import re
+import sqlite3
+import sys
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+LOG = logging.getLogger("clickhouse_to_trajectdb")
+
+SPAN_TABLES = ("spans", "observations", "tracer_observation_span")
+SCORE_TABLES = (
+    "scores",
+    "eval_results",
+    "tracer_eval_logger",
+    "tracer_eval_logger_v2",
+    "model_hub_score",
+)
+ANNOTATION_TABLES = ("annotations",)
+ALLOWED_TABLES = SPAN_TABLES + SCORE_TABLES + ANNOTATION_TABLES
+
+DEFAULT_MAX_BYTES_PER_QUERY = 500_000_000
+DEFAULT_MAX_EXECUTION_TIME = 60
+
+HEX_RE = re.compile(r"^[0-9a-fA-F]+$")
+SQL_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+INT_STR_RE = re.compile(r"^[0-9]+$")
+DEC_STR_RE = re.compile(r"^[0-9]+\.[0-9]+$")
+EPOCH_UTC = dt.datetime(1970, 1, 1, tzinfo=dt.timezone.utc)
+
+
+def table_kind(table_name: str) -> str:
+    low = table_name.strip().lower()
+    if low in SPAN_TABLES:
+        return "spans"
+    if low in SCORE_TABLES:
+        return "scores"
+    if low in ANNOTATION_TABLES:
+        return "annotations"
+    raise ValueError(f"unsupported table {table_name!r} (expected subset of {ALLOWED_TABLES})")
+
+
+def utc_now_iso() -> str:
+    return dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+
+def escape_sql_literal(value: str) -> str:
+    return value.replace("\\", "\\\\").replace("'", "\\'")
+
+
+def escape_tdb_sql_literal(value: str) -> str:
+    return value.replace("'", "''")
+
+
+def validate_sql_ident(name: str, label: str) -> str:
+    if not SQL_IDENT_RE.match(name):
+        raise ValueError(f"invalid {label} identifier: {name!r}")
+    return name
+
+
+def normalize_status(raw: Any) -> str:
+    if raw is None:
+        return "UNSET"
+    s = str(raw).strip().upper()
+    if s in ("OK", "STATUS_CODE_OK", "1", "SUCCESS"):
+        return "OK"
+    if s in ("ERROR", "ERR", "STATUS_CODE_ERROR", "FAILED", "FAIL", "2"):
+        return "ERROR"
+    return "UNSET"
+
+
+def parse_flexible_bool(val: Any) -> Optional[bool]:
+    if val is None or val == "":
+        return None
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, int):
+        return val != 0
+    if isinstance(val, float):
+        return math.isfinite(val) and val != 0.0
+    s = str(val).strip().lower()
+    if s in ("1", "true", "yes", "t", "y"):
+        return True
+    if s in ("0", "false", "no", "f", "n"):
+        return False
+    return None
+
+
+def parse_optional_u64(val: Any) -> Optional[int]:
+    if val is None or val == "" or isinstance(val, bool):
+        return None
+    if isinstance(val, int):
+        return val if val >= 0 else None
+    s = str(val).strip()
+    if INT_STR_RE.match(s):
+        return int(s)
+    try:
+        d = Decimal(s)
+        if d.is_finite() and d >= 0 and d == int(d):
+            return int(d)
+    except (InvalidOperation, ValueError):
+        pass
+    return None
+
+
+def canonical_hex_id(raw: Any, expected_hex_len: int) -> str:
+    if raw is None:
+        return ""
+    s = str(raw).strip()
+    if not s:
+        return ""
+    cleaned = s.replace("-", "").lower()
+    if len(cleaned) == expected_hex_len and HEX_RE.match(cleaned):
+        return cleaned
+    return s
+
+
+def _scale_epoch_int_to_ns(num: int) -> Optional[int]:
+    if num <= 0:
+        return None
+    if num >= 10**17:
+        return num
+    if num >= 10**14:
+        return num * 1_000
+    if num >= 10**11:
+        return num * 1_000_000
+    return num * 1_000_000_000
+
+
+def _scale_decimal_epoch_to_ns(int_part: str, frac_part: str) -> Optional[int]:
+    whole = int(int_part)
+    if whole <= 0:
+        return None
+    frac_digits = re.sub(r"[^0-9]", "", frac_part)
+    if whole >= 10**17:
+        return whole
+    if whole >= 10**14:
+        sub = int((frac_digits + "000")[:3]) if frac_digits else 0
+        return whole * 1_000 + sub
+    if whole >= 10**11:
+        sub = int((frac_digits + "000000")[:6]) if frac_digits else 0
+        return whole * 1_000_000 + sub
+    sub = int((frac_digits + "000000000")[:9]) if frac_digits else 0
+    return whole * 1_000_000_000 + sub
+
+
+def parse_timestamp_to_ns(val: Any) -> Optional[int]:
+    """Parse ClickHouse DateTime/DateTime64(9) string or integer/decimal epoch into EXACT Unix ns.
+
+    Uses pure arbitrary-precision integer arithmetic (ZERO IEEE-754 float precision loss!).
+    """
+    if val is None or val == "" or isinstance(val, bool):
+        return None
+    if isinstance(val, int):
+        return _scale_epoch_int_to_ns(val)
+    if isinstance(val, float):
+        if not math.isfinite(val) or val <= 0:
+            return None
+        s_dec = format(Decimal(str(val)), "f")
+        if "." in s_dec:
+            ip, fp = s_dec.split(".", 1)
+            return _scale_decimal_epoch_to_ns(ip, fp)
+        return _scale_epoch_int_to_ns(int(s_dec))
+
+    s = str(val).strip()
+    if not s:
+        return None
+    if INT_STR_RE.match(s):
+        return _scale_epoch_int_to_ns(int(s))
+    if DEC_STR_RE.match(s):
+        ip, fp = s.split(".", 1)
+        return _scale_decimal_epoch_to_ns(ip, fp)
+
+    # ISO-8601 / ClickHouse DateTime64: "YYYY-MM-DD HH:MM:SS[.fffffffff][Z|+00:00]"
+    iso = s.replace(" ", "T")
+    if iso.endswith("Z") or iso.endswith("z"):
+        iso = iso[:-1]
+        tz_suffix = "+00:00"
+    else:
+        m_tz = re.search(r"([+-]\d{2}:?\d{2})$", iso)
+        if m_tz:
+            tz_suffix = m_tz.group(1)
+            iso = iso[: m_tz.start()]
+        else:
+            tz_suffix = "+00:00"
+
+    frac_ns = 0
+    if "." in iso:
+        base_part, frac_part = iso.split(".", 1)
+        digits = re.sub(r"[^0-9]", "", frac_part)
+        if digits:
+            frac_ns = int((digits + "000000000")[:9])
+    else:
+        base_part = iso
+
+    try:
+        parsed = dt.datetime.fromisoformat(base_part + tz_suffix)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=dt.timezone.utc)
+    delta = parsed.astimezone(dt.timezone.utc) - EPOCH_UTC
+    whole_secs = delta.days * 86_400 + delta.seconds
+    if whole_secs < 0:
+        return 0
+    return whole_secs * 1_000_000_000 + frac_ns
+
+
+def latency_ms_to_ns(val: Any) -> int:
+    if val is None or val == "" or isinstance(val, bool):
+        return 0
+    try:
+        d = Decimal(str(val))
+        if not d.is_finite() or d <= 0:
+            return 0
+        return int(d * Decimal(1_000_000))
+    except (InvalidOperation, ValueError):
+        return 0
+
+
+def parse_json_if_str(val: Any) -> Any:
+    if not isinstance(val, str):
+        return val
+    stripped = val.strip()
+    if not stripped or stripped[0] not in ("{", "["):
+        return val
+    try:
+        return json.loads(stripped)
+    except (ValueError, TypeError):
+        return val
+
+
+def to_number(val: Any, default: float = 0.0) -> float:
+    if val is None or val == "":
+        return default
+    try:
+        f = float(val)
+        return f if math.isfinite(f) else default
+    except (ValueError, TypeError):
+        return default
+
+
+def to_int(val: Any, default: int = 0) -> int:
+    if val is None or val == "" or isinstance(val, bool):
+        return default
+    if isinstance(val, int):
+        return val
+    s = str(val).strip()
+    if INT_STR_RE.match(s) or (s.startswith("-") and INT_STR_RE.match(s[1:])):
+        return int(s)
+    try:
+        return int(Decimal(s))
+    except (InvalidOperation, ValueError):
+        return default
+
+
+def _extract_lww_fields(row: Dict[str, Any]) -> Tuple[Optional[int], Optional[int], Optional[bool], Optional[bool]]:
+    ver = parse_optional_u64(row.get("_version"))
+    peerdb_ver = parse_optional_u64(row.get("_peerdb_version"))
+    is_del = parse_flexible_bool(row.get("is_deleted"))
+    peerdb_del = parse_flexible_bool(row.get("_peerdb_is_deleted"))
+    return ver, peerdb_ver, is_del, peerdb_del
+
+
+def map_clickhouse_span(row: Dict[str, Any]) -> Dict[str, Any]:
+    """Map a FutureAGI ClickHouse `spans`/`tracer_observation_span` row into TrajectDB JSON."""
+    span_id = canonical_hex_id(row.get("span_id") or row.get("id"), 16)
+    trace_id = canonical_hex_id(row.get("trace_id"), 32)
+    parent_span_id = canonical_hex_id(row.get("parent_span_id"), 16)
+
+    user_id = str(row.get("user_id") or row.get("end_user_id") or "")
+    session_id = str(row.get("session_id") or row.get("trace_session_id") or "")
+    conversation_id = str(row.get("conversation_id") or session_id)
+
+    start_ns = parse_timestamp_to_ns(row.get("start_ns"))
+    if start_ns is None:
+        start_ns = parse_timestamp_to_ns(row.get("start_time"))
+    if start_ns is None:
+        start_ns = parse_timestamp_to_ns(row.get("start_time_unix_nano") or row.get("timestamp"))
+    if start_ns is None:
+        start_ns = time.time_ns()
+
+    end_ns = parse_timestamp_to_ns(row.get("end_ns"))
+    if end_ns is None:
+        end_ns = parse_timestamp_to_ns(row.get("end_time"))
+    if end_ns is None:
+        end_ns = parse_timestamp_to_ns(row.get("end_time_unix_nano"))
+    latency_ms = row.get("latency_ms") if row.get("latency_ms") is not None else row.get("duration_ms")
+    if end_ns is None:
+        if latency_ms is not None and latency_ms != "":
+            end_ns = start_ns + latency_ms_to_ns(latency_ms)
+        else:
+            end_ns = start_ns
+    if end_ns < start_ns:
+        end_ns = start_ns
+
+    input_tokens = to_int(
+        row.get("input_tokens")
+        if row.get("input_tokens") is not None
+        else row.get("prompt_tokens"),
+        0,
+    )
+    output_tokens = to_int(
+        row.get("output_tokens")
+        if row.get("output_tokens") is not None
+        else row.get("completion_tokens"),
+        0,
+    )
+    cost_usd = to_number(
+        row.get("cost_usd")
+        if row.get("cost_usd") is not None
+        else (
+            row.get("cost")
+            if row.get("cost") is not None
+            else row.get("total_cost")
+        ),
+        0.0,
+    )
+
+    # Merge typed ClickHouse attribute maps + JSON extras + resource_attrs + metadata
+    attributes: Dict[str, Any] = {}
+    for src_key in ("attributes", "attributes_extra", "resource_attrs", "metadata"):
+        parsed = parse_json_if_str(row.get(src_key))
+        if isinstance(parsed, dict):
+            for k, v in parsed.items():
+                if v is not None:
+                    attributes[str(k)] = v
+
+    attrs_string = parse_json_if_str(row.get("attrs_string"))
+    if isinstance(attrs_string, dict):
+        for k, v in attrs_string.items():
+            if v is not None:
+                attributes[str(k)] = str(v)
+
+    attrs_number = parse_json_if_str(row.get("attrs_number"))
+    if isinstance(attrs_number, dict):
+        for k, v in attrs_number.items():
+            if v is not None:
+                fval = to_number(v)
+                attributes[str(k)] = int(fval) if fval.is_integer() else fval
+
+    attrs_bool = parse_json_if_str(row.get("attrs_bool"))
+    if isinstance(attrs_bool, dict):
+        for k, v in attrs_bool.items():
+            bval = parse_flexible_bool(v)
+            if bval is not None:
+                attributes[str(k)] = bval
+
+    # Promote FutureAGI scope & gateway columns into attributes as well as top-level
+    promoted_fields = (
+        ("project_id", "project_id"),
+        ("tracer_project_id", "project_id"),
+        ("org_id", "org_id"),
+        ("organization_id", "org_id"),
+        ("workspace_id", "workspace_id"),
+        ("service_name", "service_name"),
+        ("environment", "environment"),
+        ("prompt_name", "prompt_name"),
+        ("prompt_version", "prompt_version"),
+        ("prompt_version_id", "prompt_version"),
+        ("trace_name", "trace_name"),
+        ("ttft_ms", "ttft_ms"),
+        ("guardrail_triggered", "guardrail_triggered"),
+        ("guardrail_policy", "guardrail_policy"),
+        ("cache_hit", "cache_hit"),
+        ("fallback_used", "fallback_used"),
+    )
+    out: Dict[str, Any] = {
+        "trace_id": trace_id,
+        "span_id": span_id,
+        "user_id": user_id,
+        "session_id": session_id,
+        "conversation_id": conversation_id,
+        "agent_name": str(row.get("agent_name") or row.get("service_name") or ""),
+        "agent_version": str(row.get("agent_version") or ""),
+        "name": str(row.get("name") or row.get("span_name") or ""),
+        "operation_name": str(row.get("operation_name") or ""),
+        "kind": str(
+            row.get("kind")
+            or row.get("observation_type")
+            or row.get("span_kind")
+            or row.get("type")
+            or "llm"
+        ),
+        "provider": str(row.get("provider") or row.get("llm_provider") or ""),
+        "model": str(row.get("model") or row.get("model_name") or ""),
+        "start_ns": start_ns,
+        "end_ns": end_ns,
+        "status": normalize_status(
+            row.get("status") if row.get("status") is not None else row.get("status_code")
+        ),
+        "status_message": str(row.get("status_message") or ""),
+        "finish_reason": str(row.get("finish_reason") or ""),
+        "input_tokens": max(0, input_tokens),
+        "output_tokens": max(0, output_tokens),
+        "cache_read_tokens": max(0, to_int(row.get("cache_read_tokens"), 0)),
+        "cache_write_tokens": max(0, to_int(row.get("cache_write_tokens"), 0)),
+        "reasoning_tokens": max(0, to_int(row.get("reasoning_tokens"), 0)),
+        "cost_usd": cost_usd,
+    }
+    if parent_span_id:
+        out["parent_span_id"] = parent_span_id
+
+    for src_col, dst_key in promoted_fields:
+        val = row.get(src_col)
+        if val is not None and val != "":
+            out.setdefault(dst_key, val)
+            attributes.setdefault(dst_key, val)
+
+    # Preserve ClickHouse ReplacingMergeTree & PeerDB LWW versioning / soft-delete metadata!
+    ver, peerdb_ver, is_del, peerdb_del = _extract_lww_fields(row)
+    effective_ver = ver if ver is not None else peerdb_ver
+    if effective_ver is not None:
+        out["_version"] = effective_ver
+        attributes["_version"] = effective_ver
+    if peerdb_ver is not None:
+        out["_peerdb_version"] = peerdb_ver
+        attributes["_peerdb_version"] = peerdb_ver
+    effective_del = is_del if is_del is not None else peerdb_del
+    if effective_del is not None:
+        out["is_deleted"] = effective_del
+        attributes["is_deleted"] = effective_del
+    if peerdb_del is not None:
+        out["_peerdb_is_deleted"] = peerdb_del
+        attributes["_peerdb_is_deleted"] = peerdb_del
+
+    # Map `input` -> `input_text` + `input_messages` (for TrajectDB Merkle-DAG & search indexing)
+    if isinstance(row.get("input_messages"), list) and row["input_messages"]:
+        out["input_messages"] = row["input_messages"]
+    else:
+        raw_input = row.get("input_text") if row.get("input_text") is not None else row.get("input")
+        if raw_input is not None and raw_input != "":
+            parsed_in = parse_json_if_str(raw_input)
+            if (
+                isinstance(parsed_in, list)
+                and parsed_in
+                and all(isinstance(m, dict) and "content" in m for m in parsed_in)
+            ):
+                out["input_messages"] = [
+                    {
+                        "role": str(m.get("role") or "user"),
+                        "content": (
+                            m["content"]
+                            if isinstance(m["content"], str)
+                            else json.dumps(m["content"], sort_keys=True)
+                        ),
+                    }
+                    for m in parsed_in
+                ]
+                out["input_text"] = (
+                    raw_input
+                    if isinstance(raw_input, str)
+                    else json.dumps(raw_input, sort_keys=True)
+                )
+            else:
+                in_str = (
+                    raw_input
+                    if isinstance(raw_input, str)
+                    else json.dumps(raw_input, sort_keys=True)
+                )
+                out["input_text"] = in_str
+                out["input_messages"] = [{"role": "user", "content": in_str}]
+
+    # Map `output` -> `output_text`
+    raw_output = row.get("output_text") if row.get("output_text") is not None else row.get("output")
+    if raw_output is not None and raw_output != "":
+        out["output_text"] = (
+            raw_output if isinstance(raw_output, str) else json.dumps(raw_output, sort_keys=True)
+        )
+
+    for opt_field in (
+        "tool_name",
+        "tool_args",
+        "tool_result",
+        "experiment_id",
+        "dataset_item_id",
+        "generation_id",
+        "rollout_group_id",
+    ):
+        val = row.get(opt_field)
+        if val is not None and val != "":
+            out[opt_field] = val if isinstance(val, str) else json.dumps(val, sort_keys=True)
+
+    tags = parse_json_if_str(row.get("tags"))
+    if isinstance(tags, list) and tags:
+        out["tags"] = [str(t) for t in tags if t is not None]
+
+    if attributes:
+        out["attributes"] = attributes
+    return out
+
+
+def map_clickhouse_annotation(row: Dict[str, Any]) -> Dict[str, Any]:
+    """Map a ClickHouse `annotations` or human `scores` row into `/api/v1/annotations` payload."""
+    trace_id = canonical_hex_id(row.get("trace_id"), 32)
+    span_id = canonical_hex_id(
+        row.get("span_id") or row.get("observation_id") or row.get("observation_span_id"),
+        16,
+    )
+    payload: Dict[str, Any] = {
+        "trace_id": trace_id,
+        "name": str(
+            row.get("name")
+            or row.get("eval_name")
+            or row.get("eval_type_id")
+            or row.get("label_id")
+            or row.get("custom_eval_config_id")
+            or "annotation"
+        ),
+        "annotator": str(
+            row.get("annotator")
+            or row.get("annotator_id")
+            or row.get("author")
+            or row.get("evaluator_version")
+            or "human"
+        ),
+        "comment": str(
+            row.get("comment")
+            or row.get("rationale")
+            or row.get("reason")
+            or row.get("eval_explanation")
+            or row.get("notes")
+            or ""
+        ),
+    }
+    if span_id:
+        payload["span_id"] = span_id
+    project_id = row.get("project_id") or row.get("tracer_project_id")
+    if project_id is not None and str(project_id) != "":
+        payload["project_id"] = str(project_id)
+    for scope_src, scope_dst in (
+        ("org_id", "org_id"),
+        ("organization_id", "org_id"),
+        ("workspace_id", "workspace_id"),
+        ("session_id", "session_id"),
+        ("trace_session_id", "session_id"),
+    ):
+        val = row.get(scope_src)
+        if val is not None and str(val) != "":
+            payload.setdefault(scope_dst, str(val))
+
+    ver, peerdb_ver, is_del, peerdb_del = _extract_lww_fields(row)
+    effective_ver = ver if ver is not None else peerdb_ver
+    if effective_ver is not None:
+        payload["_version"] = effective_ver
+    if peerdb_ver is not None:
+        payload["_peerdb_version"] = peerdb_ver
+    effective_del = is_del if is_del is not None else peerdb_del
+    if effective_del is not None:
+        payload["is_deleted"] = effective_del
+    if peerdb_del is not None:
+        payload["_peerdb_is_deleted"] = peerdb_del
+
+    label = (
+        row.get("label")
+        or row.get("value_cat")
+        or row.get("string_value")
+        or row.get("output_str")
+    )
+    if label is not None and str(label) != "":
+        payload["label"] = str(label)
+    score_val = (
+        row.get("score")
+        if row.get("score") is not None
+        else (
+            row.get("value_num")
+            if row.get("value_num") is not None
+            else (
+                row.get("output_float")
+                if row.get("output_float") is not None
+                else row.get("value")
+            )
+        )
+    )
+    if score_val is not None and score_val != "" and not isinstance(score_val, bool):
+        try:
+            payload["score"] = float(score_val)
+        except (ValueError, TypeError):
+            if "label" not in payload:
+                payload["label"] = str(score_val)
+    return payload
+
+
+def map_clickhouse_score(row: Dict[str, Any]) -> Dict[str, Any]:
+    """Map a FutureAGI ClickHouse `scores`/`tracer_eval_logger_v2`/`model_hub_score` row."""
+    payload: Dict[str, Any] = {
+        "score_id": str(row.get("score_id") or row.get("id") or ""),
+        "trace_id": canonical_hex_id(row.get("trace_id"), 32),
+        "name": str(
+            row.get("name")
+            or row.get("eval_name")
+            or row.get("eval_type_id")
+            or row.get("label_id")
+            or row.get("metric_name")
+            or row.get("custom_eval_config_id")
+            or "score"
+        ),
+        "source": str(
+            row.get("source")
+            or row.get("score_source")
+            or row.get("eval_source")
+            or ("human" if (row.get("annotator_id") or row.get("annotator")) else "heuristic")
+        ),
+        "evaluator_version": str(
+            row.get("evaluator_version")
+            or row.get("custom_eval_config_id")
+            or row.get("config_id")
+            or row.get("annotator_id")
+            or "v1"
+        ),
+        "rationale": str(
+            row.get("rationale")
+            or row.get("comment")
+            or row.get("reason")
+            or row.get("eval_explanation")
+            or row.get("notes")
+            or ""
+        ),
+    }
+    if not payload["score_id"]:
+        payload.pop("score_id")
+    if not payload["trace_id"]:
+        payload.pop("trace_id")
+    span_id = canonical_hex_id(
+        row.get("span_id") or row.get("observation_id") or row.get("observation_span_id"),
+        16,
+    )
+    if span_id:
+        payload["span_id"] = span_id
+
+    # Preserve FutureAGI tenant scope & metadata columns (`project_id`, `session_id`, `annotator_id`, etc.)
+    for src_col, dst_col in (
+        ("project_id", "project_id"),
+        ("tracer_project_id", "project_id"),
+        ("org_id", "org_id"),
+        ("organization_id", "org_id"),
+        ("workspace_id", "workspace_id"),
+        ("session_id", "session_id"),
+        ("trace_session_id", "session_id"),
+        ("custom_eval_config_id", "custom_eval_config_id"),
+        ("target_type", "target_type"),
+        ("annotator_id", "annotator_id"),
+        ("annotator", "annotator"),
+    ):
+        val = row.get(src_col)
+        if val is not None and str(val) != "":
+            payload.setdefault(dst_col, str(val))
+
+    for key in ("value_num", "output_float", "score", "numeric_value"):
+        if row.get(key) is not None and row.get(key) != "":
+            try:
+                payload["value_num"] = float(row[key])
+                break
+            except (ValueError, TypeError):
+                pass
+    for key in ("value_bool", "output_bool", "passed", "pass"):
+        bval = parse_flexible_bool(row.get(key))
+        if bval is not None:
+            payload["value_bool"] = bval
+            break
+    for key in ("value_cat", "string_value", "output_str", "label"):
+        if row.get(key) is not None and str(row[key]) != "":
+            payload["value_cat"] = str(row[key])
+            break
+    if (
+        "value_num" not in payload
+        and "value_bool" not in payload
+        and "value_cat" not in payload
+        and row.get("value") is not None
+    ):
+        payload["value"] = row["value"]
+
+    created_ns = parse_timestamp_to_ns(
+        row.get("created_ns") or row.get("created_at") or row.get("timestamp") or row.get("start_time")
+    )
+    if created_ns is not None:
+        payload["created_ns"] = created_ns
+
+    ver, peerdb_ver, is_del, peerdb_del = _extract_lww_fields(row)
+    effective_ver = ver if ver is not None else peerdb_ver
+    version_ns = parse_timestamp_to_ns(row.get("version_ns") or row.get("updated_at"))
+    if version_ns is not None:
+        payload["version_ns"] = version_ns
+    elif effective_ver is not None:
+        payload["version_ns"] = effective_ver
+
+    if effective_ver is not None:
+        payload["_version"] = effective_ver
+    if peerdb_ver is not None:
+        payload["_peerdb_version"] = peerdb_ver
+    effective_del = is_del if is_del is not None else peerdb_del
+    if effective_del is not None:
+        payload["is_deleted"] = effective_del
+    if peerdb_del is not None:
+        payload["_peerdb_is_deleted"] = peerdb_del
+
+    for opt in ("experiment_id", "dataset_item_id", "dataset_run_id", "dataset_row_id"):
+        if row.get(opt):
+            payload[opt] = str(row[opt])
+    return payload
+
+
+class CheckpointJournal:
+    """Durable SQLite WAL checkpoint store with keyset cursor persistence for crash-resumable migration."""
+
+    def __init__(self, db_path: str) -> None:
+        self.db_path = db_path
+        parent = os.path.dirname(os.path.abspath(db_path))
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        self._lock = threading.Lock()
+        self._conn = sqlite3.connect(db_path, check_same_thread=False, timeout=30.0)
+        self._conn.execute("PRAGMA journal_mode=WAL;")
+        self._conn.execute("PRAGMA synchronous=FULL;")
+        self._conn.execute("PRAGMA busy_timeout=10000;")
+        self._init_schema()
+
+    def _init_schema(self) -> None:
+        with self._lock:
+            self._conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS checkpoints (
+                    table_name      TEXT NOT NULL,
+                    partition_key   TEXT NOT NULL,
+                    batch_offset    INTEGER NOT NULL,
+                    rows_migrated   INTEGER NOT NULL DEFAULT 0,
+                    status          TEXT NOT NULL,
+                    sha256_batch    TEXT NOT NULL DEFAULT '',
+                    idempotency_key TEXT NOT NULL DEFAULT '',
+                    last_ts         TEXT NOT NULL DEFAULT '',
+                    last_id         TEXT NOT NULL DEFAULT '',
+                    error_message   TEXT NOT NULL DEFAULT '',
+                    updated_at      TEXT NOT NULL,
+                    PRIMARY KEY (table_name, partition_key, batch_offset)
+                );
+
+                CREATE TABLE IF NOT EXISTS partition_state (
+                    table_name      TEXT NOT NULL,
+                    partition_key   TEXT NOT NULL,
+                    total_rows      INTEGER NOT NULL DEFAULT 0,
+                    rows_migrated   INTEGER NOT NULL DEFAULT 0,
+                    last_ts         TEXT NOT NULL DEFAULT '',
+                    last_id         TEXT NOT NULL DEFAULT '',
+                    status          TEXT NOT NULL,
+                    updated_at      TEXT NOT NULL,
+                    PRIMARY KEY (table_name, partition_key)
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_checkpoints_status
+                    ON checkpoints (table_name, partition_key, status);
+                """
+            )
+            # Backwards-compatible migration for existing checkpoint DBs without keyset columns
+            for tbl in ("checkpoints", "partition_state"):
+                cols = {
+                    r[1] for r in self._conn.execute(f"PRAGMA table_info({tbl})").fetchall()
+                }
+                if "last_ts" not in cols:
+                    self._conn.execute(f"ALTER TABLE {tbl} ADD COLUMN last_ts TEXT NOT NULL DEFAULT ''")
+                if "last_id" not in cols:
+                    self._conn.execute(f"ALTER TABLE {tbl} ADD COLUMN last_id TEXT NOT NULL DEFAULT ''")
+            self._conn.commit()
+
+    def close(self) -> None:
+        with self._lock:
+            self._conn.close()
+
+    def is_partition_completed(self, table_name: str, partition_key: str) -> bool:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT status FROM partition_state WHERE table_name = ? AND partition_key = ?",
+                (table_name, partition_key),
+            ).fetchone()
+            return bool(row and row[0] == "completed")
+
+    def upsert_partition(
+        self,
+        table_name: str,
+        partition_key: str,
+        total_rows: int,
+        status: str,
+        last_ts: str = "",
+        last_id: str = "",
+    ) -> None:
+        with self._lock:
+            migrated = self._conn.execute(
+                "SELECT COALESCE(SUM(rows_migrated), 0) FROM checkpoints "
+                "WHERE table_name = ? AND partition_key = ? AND status = 'completed'",
+                (table_name, partition_key),
+            ).fetchone()[0]
+            self._conn.execute(
+                """
+                INSERT INTO partition_state
+                    (table_name, partition_key, total_rows, rows_migrated, last_ts, last_id, status, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(table_name, partition_key) DO UPDATE SET
+                    total_rows = MAX(partition_state.total_rows, excluded.total_rows),
+                    rows_migrated = excluded.rows_migrated,
+                    last_ts = CASE WHEN excluded.last_ts != '' THEN excluded.last_ts ELSE partition_state.last_ts END,
+                    last_id = CASE WHEN excluded.last_id != '' THEN excluded.last_id ELSE partition_state.last_id END,
+                    status = excluded.status,
+                    updated_at = excluded.updated_at
+                """,
+                (table_name, partition_key, total_rows, migrated, last_ts, last_id, status, utc_now_iso()),
+            )
+            self._conn.commit()
+
+    def get_batch(
+        self, table_name: str, partition_key: str, batch_offset: int
+    ) -> Optional[Tuple[str, int, str, str, str]]:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT status, rows_migrated, sha256_batch, last_ts, last_id FROM checkpoints "
+                "WHERE table_name = ? AND partition_key = ? AND batch_offset = ?",
+                (table_name, partition_key, batch_offset),
+            ).fetchone()
+            if not row:
+                return None
+            return (str(row[0]), int(row[1]), str(row[2]), str(row[3]), str(row[4]))
+
+    def record_batch(
+        self,
+        table_name: str,
+        partition_key: str,
+        batch_offset: int,
+        rows_migrated: int,
+        status: str,
+        sha256_batch: str,
+        idempotency_key: str,
+        last_ts: str = "",
+        last_id: str = "",
+        error_message: str = "",
+    ) -> None:
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO checkpoints
+                    (table_name, partition_key, batch_offset, rows_migrated, status,
+                     sha256_batch, idempotency_key, last_ts, last_id, error_message, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(table_name, partition_key, batch_offset) DO UPDATE SET
+                    rows_migrated = excluded.rows_migrated,
+                    status = excluded.status,
+                    sha256_batch = excluded.sha256_batch,
+                    idempotency_key = excluded.idempotency_key,
+                    last_ts = excluded.last_ts,
+                    last_id = excluded.last_id,
+                    error_message = excluded.error_message,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    table_name,
+                    partition_key,
+                    batch_offset,
+                    rows_migrated,
+                    status,
+                    sha256_batch,
+                    idempotency_key,
+                    last_ts,
+                    last_id,
+                    error_message[:500],
+                    utc_now_iso(),
+                ),
+            )
+            self._conn.commit()
+
+    def summary(self) -> Dict[str, Any]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT table_name, status, COUNT(*), COALESCE(SUM(rows_migrated), 0) "
+                "FROM checkpoints GROUP BY table_name, status"
+            ).fetchall()
+        out: Dict[str, Any] = {}
+        for tbl, st, cnt, migrated in rows:
+            out.setdefault(tbl, {})[st] = {"batches": int(cnt), "rows": int(migrated)}
+        return out
+
+
+class ClickHouseClient:
+    """Safe, read-only, bounded ClickHouse HTTP JSONEachRow client with FINAL + keyset pagination."""
+
+    def __init__(
+        self,
+        base_url: str,
+        database: str = "default",
+        user: str = "",
+        password: str = "",
+        max_bytes_per_query: int = DEFAULT_MAX_BYTES_PER_QUERY,
+        max_execution_time: int = DEFAULT_MAX_EXECUTION_TIME,
+        timeout_secs: float = 30.0,
+        max_retries: int = 5,
+    ) -> None:
+        self.base_url = base_url.rstrip("/")
+        self.database = database
+        self.user = user
+        self.password = password
+        self.max_bytes_per_query = max(1, int(max_bytes_per_query))
+        self.max_execution_time = max(1, int(max_execution_time))
+        self.timeout_secs = max(1.0, float(timeout_secs))
+        self.max_retries = max(1, int(max_retries))
+
+    def _headers(self) -> Dict[str, str]:
+        hdrs = {"Content-Type": "text/plain; charset=utf-8", "Accept": "application/x-ndjson"}
+        if self.user:
+            hdrs["X-ClickHouse-User"] = self.user
+        if self.password:
+            hdrs["X-ClickHouse-Key"] = self.password
+        if self.user or self.password:
+            tok = base64.b64encode(f"{self.user}:{self.password}".encode("utf-8")).decode("ascii")
+            hdrs["Authorization"] = f"Basic {tok}"
+        return hdrs
+
+    def query_json_each_row(self, sql: str) -> List[Dict[str, Any]]:
+        clean_sql = sql.strip().rstrip(";")
+        bounded_sql = (
+            f"{clean_sql} "
+            f"SETTINGS max_execution_time={self.max_execution_time}, "
+            f"max_bytes_to_read={self.max_bytes_per_query} "
+            f"FORMAT JSONEachRow"
+        )
+        qs = urllib.parse.urlencode(
+            {
+                "database": self.database,
+                "readonly": "1",
+                "max_execution_time": str(self.max_execution_time),
+                "max_bytes_to_read": str(self.max_bytes_per_query),
+            }
+        )
+        url = f"{self.base_url}/?{qs}"
+        body = bounded_sql.encode("utf-8")
+
+        last_err: Optional[Exception] = None
+        for attempt in range(self.max_retries):
+            req = urllib.request.Request(url, data=body, headers=self._headers(), method="POST")
+            try:
+                with urllib.request.urlopen(req, timeout=self.timeout_secs) as resp:
+                    raw = resp.read().decode("utf-8", errors="replace")
+                rows: List[Dict[str, Any]] = []
+                for line in raw.splitlines():
+                    line = line.strip()
+                    if not line:
+                        continue
+                    rows.append(json.loads(line))
+                return rows
+            except urllib.error.HTTPError as e:
+                err_body = e.read().decode("utf-8", errors="replace")[:512]
+                last_err = RuntimeError(f"ClickHouse HTTP {e.code}: {err_body}")
+                if e.code in (429, 500, 502, 503, 504) and attempt + 1 < self.max_retries:
+                    delay = min(10.0, 0.2 * (2 ** attempt))
+                    retry_after = e.headers.get("Retry-After") if e.headers else None
+                    if retry_after:
+                        try:
+                            delay = max(delay, min(30.0, float(retry_after)))
+                        except ValueError:
+                            pass
+                    time.sleep(delay)
+                    continue
+                raise last_err from e
+            except (urllib.error.URLError, TimeoutError, OSError) as e:
+                last_err = e
+                if attempt + 1 < self.max_retries:
+                    time.sleep(min(10.0, 0.2 * (2 ** attempt)))
+                    continue
+                raise RuntimeError(f"ClickHouse connection failed: {e}") from e
+        raise RuntimeError(f"ClickHouse query failed: {last_err}")
+
+    def discover_partitions(self, table: str) -> Tuple[str, List[Tuple[str, int]]]:
+        """Discover partitions via system.parts -> toDate(start_time) -> single 'all' fallback.
+
+        Returns `(partition_mode, [(partition_key, total_rows), ...])` where `partition_mode` is
+        one of `'partition_id'`, `'date'`, or `'all'`.
+        """
+        validate_sql_ident(table, "table")
+        kind = table_kind(table)
+        db_lit = escape_sql_literal(self.database)
+        tbl_lit = escape_sql_literal(table)
+
+        # 1. Preferred: ClickHouse system.parts active partitions (zero data scan)
+        try:
+            parts = self.query_json_each_row(
+                f"SELECT partition_id AS partition_key, sum(rows) AS total_rows "
+                f"FROM system.parts "
+                f"WHERE active = 1 AND database = '{db_lit}' AND table = '{tbl_lit}' "
+                f"GROUP BY partition_key ORDER BY partition_key ASC"
+            )
+            parsed_parts: List[Tuple[str, int]] = []
+            for p in parts:
+                pk = str(p.get("partition_key") or "").strip()
+                cnt = to_int(p.get("total_rows"), 0)
+                if pk and cnt > 0:
+                    parsed_parts.append((pk, cnt))
+            if parsed_parts:
+                if len(parsed_parts) == 1 and parsed_parts[0][0] in ("all", "tuple()"):
+                    return ("all", [("all", parsed_parts[0][1])])
+                return ("partition_id", parsed_parts)
+        except Exception as exc:
+            LOG.debug("system.parts discovery unavailable for %s: %s", table, exc)
+
+        # 2. Fallback: day partitions on start_time (for span tables)
+        if kind == "spans":
+            try:
+                day_parts = self.query_json_each_row(
+                    f"SELECT toString(toDate(start_time)) AS partition_key, count() AS total_rows "
+                    f"FROM `{table}` FINAL GROUP BY partition_key ORDER BY partition_key ASC"
+                )
+                parsed_days = [
+                    (str(p.get("partition_key") or "").strip(), to_int(p.get("total_rows"), 0))
+                    for p in day_parts
+                    if p.get("partition_key") and to_int(p.get("total_rows"), 0) > 0
+                ]
+                if parsed_days:
+                    return ("date", parsed_days)
+            except Exception as exc:
+                LOG.debug("toDate(start_time) partition discovery failed for %s: %s", table, exc)
+
+        # 3. Universal fallback: single logical partition 'all'
+        cnt_rows = self.query_json_each_row(f"SELECT count() AS total_rows FROM `{table}` FINAL")
+        total = to_int(cnt_rows[0].get("total_rows"), 0) if cnt_rows else 0
+        if total == 0:
+            return ("all", [])
+        return ("all", [("all", total)])
+
+    def fetch_batch_keyset(
+        self,
+        table: str,
+        partition_mode: str,
+        partition_key: str,
+        batch_size: int,
+        last_ts: str = "",
+        last_id: str = "",
+    ) -> List[Dict[str, Any]]:
+        """Fetch the next batch using ClickHouse `FINAL` and drift-free keyset pagination."""
+        validate_sql_ident(table, "table")
+        kind = table_kind(table)
+        pk_lit = escape_sql_literal(partition_key)
+
+        predicates: List[str] = []
+        if partition_mode == "partition_id":
+            predicates.append(f"_partition_id = '{pk_lit}'")
+        elif partition_mode == "date":
+            predicates.append(f"toString(toDate(start_time)) = '{pk_lit}'")
+
+        if kind == "spans":
+            if last_ts or last_id:
+                ts_lit = escape_sql_literal(last_ts)
+                id_lit = escape_sql_literal(last_id)
+                predicates.append(f"(start_time, id) > ('{ts_lit}', '{id_lit}')")
+            order_clause = "ORDER BY start_time ASC, id ASC"
+        else:
+            if last_id:
+                id_lit = escape_sql_literal(last_id)
+                predicates.append(f"id > '{id_lit}'")
+            order_clause = "ORDER BY id ASC"
+
+        where_clause = f"WHERE {' AND '.join(predicates)}" if predicates else ""
+        sql = f"SELECT * FROM `{table}` FINAL {where_clause} {order_clause} LIMIT {int(batch_size)}"
+        return self.query_json_each_row(sql)
+
+
+class TrajectDbClient:
+    """HTTP client for TrajectDB ingestion & SQL verification queries with retry & Idempotency-Key."""
+
+    def __init__(
+        self,
+        base_url: str,
+        api_key: str = "",
+        timeout_secs: float = 30.0,
+        max_retries: int = 5,
+    ) -> None:
+        self.base_url = base_url.rstrip("/")
+        self.api_key = api_key
+        self.timeout_secs = max(1.0, float(timeout_secs))
+        self.max_retries = max(1, int(max_retries))
+
+    def _post_json(
+        self,
+        path: str,
+        payload_bytes: bytes,
+        idempotency_key: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        url = f"{self.base_url}{path}"
+        headers = {"Content-Type": "application/json", "Accept": "application/json"}
+        if self.api_key:
+            headers["Authorization"] = f"Bearer {self.api_key}"
+        if idempotency_key:
+            headers["Idempotency-Key"] = idempotency_key
+
+        last_err: Optional[Exception] = None
+        for attempt in range(self.max_retries):
+            req = urllib.request.Request(url, data=payload_bytes, headers=headers, method="POST")
+            try:
+                with urllib.request.urlopen(req, timeout=self.timeout_secs) as resp:
+                    raw = resp.read().decode("utf-8", errors="replace")
+                return json.loads(raw) if raw.strip() else {}
+            except urllib.error.HTTPError as e:
+                err_body = e.read().decode("utf-8", errors="replace")[:512]
+                last_err = RuntimeError(f"TrajectDB POST {path} HTTP {e.code}: {err_body}")
+                if e.code in (409, 429, 500, 502, 503, 504) and attempt + 1 < self.max_retries:
+                    delay = min(10.0, 0.2 * (2 ** attempt))
+                    retry_after = e.headers.get("Retry-After") if e.headers else None
+                    if retry_after:
+                        try:
+                            delay = max(delay, min(30.0, float(retry_after)))
+                        except ValueError:
+                            pass
+                    time.sleep(delay)
+                    continue
+                raise last_err from e
+            except (urllib.error.URLError, TimeoutError, OSError) as e:
+                last_err = e
+                if attempt + 1 < self.max_retries:
+                    time.sleep(min(10.0, 0.2 * (2 ** attempt)))
+                    continue
+                raise RuntimeError(f"TrajectDB POST {path} failed: {e}") from e
+        raise RuntimeError(f"TrajectDB POST {path} exhausted retries: {last_err}")
+
+    def ingest_spans_batch(
+        self, spans: List[Dict[str, Any]], idempotency_key: str
+    ) -> Tuple[Dict[str, Any], str]:
+        body = json.dumps(spans, separators=(",", ":"), sort_keys=True).encode("utf-8")
+        digest = hashlib.sha256(body).hexdigest()
+        resp = self._post_json(
+            "/api/v1/spans/batch?dedup_span_id=1",
+            body,
+            idempotency_key=idempotency_key,
+        )
+        return resp, digest
+
+    def post_annotation(self, annotation: Dict[str, Any], idempotency_key: str) -> Dict[str, Any]:
+        body = json.dumps(annotation, separators=(",", ":"), sort_keys=True).encode("utf-8")
+        return self._post_json("/api/v1/annotations", body, idempotency_key=idempotency_key)
+
+    def put_scores_batch(self, scores: List[Dict[str, Any]], idempotency_key: str) -> Dict[str, Any]:
+        body = json.dumps(scores, separators=(",", ":"), sort_keys=True).encode("utf-8")
+        return self._post_json("/api/v1/scores", body, idempotency_key=idempotency_key)
+
+    def query_sql(self, sql: str) -> List[Dict[str, Any]]:
+        body = json.dumps({"query": sql}, separators=(",", ":")).encode("utf-8")
+        resp = self._post_json("/api/v1/query", body)
+        rows = resp.get("rows")
+        if isinstance(rows, list):
+            return rows
+        return []
+
+
+def _extract_row_cursor(row: Dict[str, Any], kind: str) -> Tuple[str, str]:
+    row_id = str(row.get("id") or row.get("span_id") or row.get("score_id") or "")
+    if kind == "spans":
+        raw_ts = row.get("start_time")
+        if raw_ts is None:
+            raw_ts = row.get("start_ns")
+        row_ts = str(raw_ts) if raw_ts is not None else ""
+        return (row_ts, row_id)
+    return ("", row_id)
+
+
+def migrate_partition(
+    ch: ClickHouseClient,
+    tdb: TrajectDbClient,
+    journal: CheckpointJournal,
+    table: str,
+    partition_mode: str,
+    partition_key: str,
+    total_rows: int,
+    batch_size: int,
+    resume: bool,
+) -> Dict[str, int]:
+    kind = table_kind(table)
+    stats = {
+        "rows_migrated": 0,
+        "rows_skipped": 0,
+        "batches_completed": 0,
+        "batches_skipped": 0,
+    }
+    if resume and journal.is_partition_completed(table, partition_key):
+        LOG.info("Skipping completed partition %s/%s (%d rows)", table, partition_key, total_rows)
+        stats["rows_skipped"] = total_rows
+        stats["batches_skipped"] = max(1, (total_rows + batch_size - 1) // batch_size)
+        return stats
+
+    journal.upsert_partition(table, partition_key, total_rows, "in_progress")
+    batch_offset = 0
+    cursor_ts = ""
+    cursor_id = ""
+    while True:
+        if resume:
+            existing = journal.get_batch(table, partition_key, batch_offset)
+            if existing and existing[0] == "completed":
+                prev_rows = existing[1]
+                prev_ts = existing[3]
+                prev_id = existing[4]
+                stats["batches_skipped"] += 1
+                stats["rows_skipped"] += prev_rows
+                LOG.debug(
+                    "Skipping completed batch %s/%s offset=%d (%d rows, cursor=(%s, %s))",
+                    table,
+                    partition_key,
+                    batch_offset,
+                    prev_rows,
+                    prev_ts,
+                    prev_id,
+                )
+                cursor_ts = prev_ts
+                cursor_id = prev_id
+                batch_offset += prev_rows
+                if prev_rows < batch_size:
+                    break
+                continue
+
+        raw_rows = ch.fetch_batch_keyset(
+            table=table,
+            partition_mode=partition_mode,
+            partition_key=partition_key,
+            batch_size=batch_size,
+            last_ts=cursor_ts,
+            last_id=cursor_id,
+        )
+        if not raw_rows:
+            break
+
+        next_ts, next_id = _extract_row_cursor(raw_rows[-1], kind)
+
+        if kind == "spans":
+            mapped = [map_clickhouse_span(r) for r in raw_rows]
+            canonical = json.dumps(mapped, separators=(",", ":"), sort_keys=True).encode("utf-8")
+            sha_hex = hashlib.sha256(canonical).hexdigest()
+            idem_key = f"chmig:{table}:{partition_key}:{batch_offset}:{sha_hex[:24]}"
+            journal.record_batch(
+                table,
+                partition_key,
+                batch_offset,
+                0,
+                "in_progress",
+                sha_hex,
+                idem_key,
+                last_ts=next_ts,
+                last_id=next_id,
+            )
+            try:
+                tdb.ingest_spans_batch(mapped, idempotency_key=idem_key)
+            except Exception as exc:
+                journal.record_batch(
+                    table,
+                    partition_key,
+                    batch_offset,
+                    0,
+                    "failed",
+                    sha_hex,
+                    idem_key,
+                    last_ts=cursor_ts,
+                    last_id=cursor_id,
+                    error_message=str(exc),
+                )
+                raise
+            journal.record_batch(
+                table,
+                partition_key,
+                batch_offset,
+                len(mapped),
+                "completed",
+                sha_hex,
+                idem_key,
+                last_ts=next_ts,
+                last_id=next_id,
+            )
+        elif kind == "annotations":
+            mapped_ann = [map_clickhouse_annotation(r) for r in raw_rows]
+            canonical = json.dumps(mapped_ann, separators=(",", ":"), sort_keys=True).encode("utf-8")
+            sha_hex = hashlib.sha256(canonical).hexdigest()
+            batch_idem = f"chmig:{table}:{partition_key}:{batch_offset}:{sha_hex[:24]}"
+            journal.record_batch(
+                table,
+                partition_key,
+                batch_offset,
+                0,
+                "in_progress",
+                sha_hex,
+                batch_idem,
+                last_ts=next_ts,
+                last_id=next_id,
+            )
+            try:
+                for idx, ann in enumerate(mapped_ann):
+                    row_idem = f"{batch_idem}:r{idx}"
+                    if ann.get("is_deleted") is True or ann.get("_peerdb_is_deleted") is True:
+                        tdb.put_scores_batch([map_clickhouse_score(raw_rows[idx])], idempotency_key=row_idem)
+                    else:
+                        tdb.post_annotation(ann, idempotency_key=row_idem)
+            except Exception as exc:
+                journal.record_batch(
+                    table,
+                    partition_key,
+                    batch_offset,
+                    0,
+                    "failed",
+                    sha_hex,
+                    batch_idem,
+                    last_ts=cursor_ts,
+                    last_id=cursor_id,
+                    error_message=str(exc),
+                )
+                raise
+            journal.record_batch(
+                table,
+                partition_key,
+                batch_offset,
+                len(mapped_ann),
+                "completed",
+                sha_hex,
+                batch_idem,
+                last_ts=next_ts,
+                last_id=next_id,
+            )
+        elif kind == "scores":
+            human_ann: List[Tuple[int, Dict[str, Any]]] = []
+            eval_scores: List[Dict[str, Any]] = []
+            for idx, r in enumerate(raw_rows):
+                src = str(r.get("source") or r.get("score_source") or "").strip().lower()
+                dtype = str(r.get("data_type") or "").strip().upper()
+                _, _, is_del, peerdb_del = _extract_lww_fields(r)
+                deleted = bool(is_del) or bool(peerdb_del)
+                if not deleted and (src in ("human", "annotation") or dtype == "ANNOTATION"):
+                    human_ann.append((idx, map_clickhouse_annotation(r)))
+                else:
+                    eval_scores.append(map_clickhouse_score(r))
+            canonical = json.dumps(
+                {"scores": eval_scores, "annotations": [a for _, a in human_ann]},
+                separators=(",", ":"),
+                sort_keys=True,
+            ).encode("utf-8")
+            sha_hex = hashlib.sha256(canonical).hexdigest()
+            batch_idem = f"chmig:{table}:{partition_key}:{batch_offset}:{sha_hex[:24]}"
+            journal.record_batch(
+                table,
+                partition_key,
+                batch_offset,
+                0,
+                "in_progress",
+                sha_hex,
+                batch_idem,
+                last_ts=next_ts,
+                last_id=next_id,
+            )
+            try:
+                if eval_scores:
+                    tdb.put_scores_batch(eval_scores, idempotency_key=batch_idem)
+                for idx, ann in human_ann:
+                    tdb.post_annotation(ann, idempotency_key=f"{batch_idem}:a{idx}")
+            except Exception as exc:
+                journal.record_batch(
+                    table,
+                    partition_key,
+                    batch_offset,
+                    0,
+                    "failed",
+                    sha_hex,
+                    batch_idem,
+                    last_ts=cursor_ts,
+                    last_id=cursor_id,
+                    error_message=str(exc),
+                )
+                raise
+            journal.record_batch(
+                table,
+                partition_key,
+                batch_offset,
+                len(raw_rows),
+                "completed",
+                sha_hex,
+                batch_idem,
+                last_ts=next_ts,
+                last_id=next_id,
+            )
+        else:
+            raise ValueError(f"unsupported table: {table}")
+
+        stats["rows_migrated"] += len(raw_rows)
+        stats["batches_completed"] += 1
+        cursor_ts = next_ts
+        cursor_id = next_id
+        batch_offset += len(raw_rows)
+        if len(raw_rows) < batch_size:
+            break
+
+    journal.upsert_partition(
+        table,
+        partition_key,
+        max(total_rows, batch_offset),
+        "completed",
+        last_ts=cursor_ts,
+        last_id=cursor_id,
+    )
+    return stats
+
+
+def run_migration(
+    ch: ClickHouseClient,
+    tdb: TrajectDbClient,
+    journal: CheckpointJournal,
+    tables: Sequence[str],
+    batch_size: int,
+    workers: int,
+    resume: bool,
+) -> Dict[str, Any]:
+    started = time.monotonic()
+    table_reports: Dict[str, Any] = {}
+    total_rows_migrated = 0
+    total_rows_skipped = 0
+    total_batches_completed = 0
+    total_batches_skipped = 0
+
+    for table in tables:
+        if table not in ALLOWED_TABLES:
+            raise ValueError(f"unsupported table {table!r} (expected one of {ALLOWED_TABLES})")
+        partition_mode, partitions = ch.discover_partitions(table)
+        LOG.info(
+            "Table '%s' (kind=%s): discovered %d partition(s) via mode=%s",
+            table,
+            table_kind(table),
+            len(partitions),
+            partition_mode,
+        )
+        t_rows_mig = 0
+        t_rows_skip = 0
+        t_batches_done = 0
+        t_batches_skip = 0
+
+        max_w = max(1, min(workers, len(partitions) or 1))
+        if max_w == 1 or len(partitions) <= 1:
+            for pk, nrows in partitions:
+                st = migrate_partition(
+                    ch, tdb, journal, table, partition_mode, pk, nrows, batch_size, resume
+                )
+                t_rows_mig += st["rows_migrated"]
+                t_rows_skip += st["rows_skipped"]
+                t_batches_done += st["batches_completed"]
+                t_batches_skip += st["batches_skipped"]
+        else:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=max_w) as pool:
+                futs = {
+                    pool.submit(
+                        migrate_partition,
+                        ch,
+                        tdb,
+                        journal,
+                        table,
+                        partition_mode,
+                        pk,
+                        nrows,
+                        batch_size,
+                        resume,
+                    ): pk
+                    for pk, nrows in partitions
+                }
+                for fut in concurrent.futures.as_completed(futs):
+                    st = fut.result()
+                    t_rows_mig += st["rows_migrated"]
+                    t_rows_skip += st["rows_skipped"]
+                    t_batches_done += st["batches_completed"]
+                    t_batches_skip += st["batches_skipped"]
+
+        table_reports[table] = {
+            "kind": table_kind(table),
+            "partition_mode": partition_mode,
+            "partitions": len(partitions),
+            "rows_migrated": t_rows_mig,
+            "rows_skipped": t_rows_skip,
+            "batches_completed": t_batches_done,
+            "batches_skipped": t_batches_skip,
+        }
+        total_rows_migrated += t_rows_mig
+        total_rows_skipped += t_rows_skip
+        total_batches_completed += t_batches_done
+        total_batches_skipped += t_batches_skip
+
+    return {
+        "mode": "migrate",
+        "status": "ok",
+        "resume": resume,
+        "checkpoint_db": journal.db_path,
+        "tables": table_reports,
+        "rows_migrated": total_rows_migrated,
+        "rows_skipped": total_rows_skipped,
+        "batches_completed": total_batches_completed,
+        "batches_skipped": total_batches_skipped,
+        "checkpoint_summary": journal.summary(),
+        "elapsed_secs": round(time.monotonic() - started, 4),
+    }
+
+
+def floats_close(a: float, b: float, tol: float) -> bool:
+    return abs(a - b) <= max(tol, tol * max(abs(a), abs(b)))
+
+
+def _first_val(rows: List[Dict[str, Any]], *keys: str) -> Any:
+    if not rows:
+        return None
+    row = rows[0]
+    for k in keys:
+        if k in row and row[k] is not None:
+            return row[k]
+    return next(iter(row.values()), None)
+
+
+def run_shadow_diff(
+    ch: ClickHouseClient,
+    tdb: TrajectDbClient,
+    tables: Sequence[str],
+    sample_size: int = 20,
+    float_tolerance: float = 1e-4,
+) -> Dict[str, Any]:
+    """Run paired `FINAL` verification queries against ClickHouse & TrajectDB and return parity JSON."""
+    started = time.monotonic()
+    checks: Dict[str, Any] = {}
+    diffs: List[Dict[str, Any]] = []
+
+    span_source_tables = [t for t in tables if table_kind(t) == "spans"]
+    if span_source_tables:
+        span_tbl = validate_sql_ident(span_source_tables[0], "table")
+
+        # 1. Total row count
+        ch_total = to_int(
+            _first_val(
+                ch.query_json_each_row(f"SELECT count() AS total_rows FROM `{span_tbl}` FINAL"),
+                "total_rows",
+                "count()",
+            ),
+            0,
+        )
+        tdb_total = to_int(
+            _first_val(
+                tdb.query_sql("SELECT COUNT(*) AS total_rows FROM spans"),
+                "total_rows",
+                "COUNT(*)",
+            ),
+            0,
+        )
+        total_ok = ch_total == tdb_total
+        checks["total_row_count"] = {
+            "ok": total_ok,
+            "table": span_tbl,
+            "clickhouse": ch_total,
+            "trajectdb": tdb_total,
+        }
+        if not total_ok:
+            diffs.append(
+                {
+                    "check": "total_row_count",
+                    "table": span_tbl,
+                    "clickhouse": ch_total,
+                    "trajectdb": tdb_total,
+                    "delta": tdb_total - ch_total,
+                }
+            )
+
+        # 2. Error count
+        ch_errors = to_int(
+            _first_val(
+                ch.query_json_each_row(
+                    f"SELECT countIf(upperUTF8(toString(status)) IN "
+                    f"('ERROR', 'ERR', 'FAILED', 'STATUS_CODE_ERROR', '2')) AS error_count "
+                    f"FROM `{span_tbl}` FINAL"
+                ),
+                "error_count",
+            ),
+            0,
+        )
+        tdb_errors = to_int(
+            _first_val(
+                tdb.query_sql("SELECT COUNT(*) AS error_count FROM spans WHERE status = 'ERROR'"),
+                "error_count",
+                "COUNT(*)",
+            ),
+            0,
+        )
+        err_ok = ch_errors == tdb_errors
+        checks["error_count"] = {
+            "ok": err_ok,
+            "clickhouse": ch_errors,
+            "trajectdb": tdb_errors,
+        }
+        if not err_ok:
+            diffs.append(
+                {
+                    "check": "error_count",
+                    "clickhouse": ch_errors,
+                    "trajectdb": tdb_errors,
+                    "delta": tdb_errors - ch_errors,
+                }
+            )
+
+        # 3. Distinct trace count
+        ch_traces = to_int(
+            _first_val(
+                ch.query_json_each_row(
+                    f"SELECT uniqExact(trace_id) AS distinct_traces FROM `{span_tbl}` FINAL"
+                ),
+                "distinct_traces",
+            ),
+            0,
+        )
+        tdb_traces = to_int(
+            _first_val(
+                tdb.query_sql("SELECT COUNT(DISTINCT trace_id) AS distinct_traces FROM spans"),
+                "distinct_traces",
+                "COUNT(DISTINCT trace_id)",
+            ),
+            0,
+        )
+        traces_ok = ch_traces == tdb_traces
+        checks["distinct_trace_count"] = {
+            "ok": traces_ok,
+            "clickhouse": ch_traces,
+            "trajectdb": tdb_traces,
+        }
+        if not traces_ok:
+            diffs.append(
+                {
+                    "check": "distinct_trace_count",
+                    "clickhouse": ch_traces,
+                    "trajectdb": tdb_traces,
+                    "delta": tdb_traces - ch_traces,
+                }
+            )
+
+        # 4. Per-model counts, cost, input_tokens, output_tokens
+        ch_model_rows = ch.query_json_each_row(
+            f"SELECT model, "
+            f"count() AS cnt, "
+            f"sum(cost) AS total_cost, "
+            f"sum(prompt_tokens) AS total_input_tokens, "
+            f"sum(completion_tokens) AS total_output_tokens "
+            f"FROM `{span_tbl}` FINAL GROUP BY model ORDER BY model ASC"
+        )
+        tdb_model_rows = tdb.query_sql(
+            "SELECT model, "
+            "COUNT(*) AS cnt, "
+            "SUM(cost_usd) AS total_cost, "
+            "SUM(input_tokens) AS total_input_tokens, "
+            "SUM(output_tokens) AS total_output_tokens "
+            "FROM spans GROUP BY model ORDER BY model ASC"
+        )
+
+        ch_by_model: Dict[str, Dict[str, Any]] = {}
+        for r in ch_model_rows:
+            m = str(r.get("model") or "")
+            ch_by_model[m] = {
+                "cnt": to_int(r.get("cnt"), 0),
+                "total_cost": round(to_number(r.get("total_cost"), 0.0), 8),
+                "total_input_tokens": to_int(r.get("total_input_tokens"), 0),
+                "total_output_tokens": to_int(r.get("total_output_tokens"), 0),
+            }
+        tdb_by_model: Dict[str, Dict[str, Any]] = {}
+        for r in tdb_model_rows:
+            m = str(r.get("model") or "")
+            tdb_by_model[m] = {
+                "cnt": to_int(r.get("cnt"), 0),
+                "total_cost": round(to_number(r.get("total_cost"), 0.0), 8),
+                "total_input_tokens": to_int(r.get("total_input_tokens"), 0),
+                "total_output_tokens": to_int(r.get("total_output_tokens"), 0),
+            }
+
+        all_models = sorted(set(ch_by_model.keys()) | set(tdb_by_model.keys()))
+        model_ok = True
+        for m in all_models:
+            c_m = ch_by_model.get(m)
+            t_m = tdb_by_model.get(m)
+            if c_m is None or t_m is None:
+                model_ok = False
+                diffs.append(
+                    {
+                        "check": "per_model",
+                        "model": m,
+                        "clickhouse": c_m,
+                        "trajectdb": t_m,
+                    }
+                )
+                continue
+            if (
+                c_m["cnt"] != t_m["cnt"]
+                or c_m["total_input_tokens"] != t_m["total_input_tokens"]
+                or c_m["total_output_tokens"] != t_m["total_output_tokens"]
+                or not floats_close(c_m["total_cost"], t_m["total_cost"], float_tolerance)
+            ):
+                model_ok = False
+                diffs.append(
+                    {
+                        "check": "per_model",
+                        "model": m,
+                        "clickhouse": c_m,
+                        "trajectdb": t_m,
+                    }
+                )
+        checks["per_model"] = {
+            "ok": model_ok,
+            "models_compared": len(all_models),
+            "clickhouse": ch_by_model,
+            "trajectdb": tdb_by_model,
+        }
+
+        # 5. Sample point lookups by span_id
+        ch_samples = ch.query_json_each_row(
+            f"SELECT id, trace_id, model, status, cost, prompt_tokens, completion_tokens "
+            f"FROM `{span_tbl}` FINAL ORDER BY start_time ASC, id ASC LIMIT {max(1, int(sample_size))}"
+        )
+        matched = 0
+        missing = 0
+        duplicates = 0
+        mismatches = 0
+        for srow in ch_samples:
+            sid = canonical_hex_id(srow.get("span_id") or srow.get("id"), 16)
+            tid = canonical_hex_id(srow.get("trace_id"), 32)
+            sid_lit = escape_tdb_sql_literal(sid)
+            found = tdb.query_sql(
+                f"SELECT span_id, trace_id, model, status, cost_usd, input_tokens, output_tokens "
+                f"FROM spans WHERE span_id = '{sid_lit}'"
+            )
+            if len(found) == 0:
+                missing += 1
+                diffs.append({"check": "sample_point_lookup", "span_id": sid, "issue": "missing"})
+                continue
+            if len(found) > 1:
+                duplicates += 1
+                diffs.append(
+                    {
+                        "check": "sample_point_lookup",
+                        "span_id": sid,
+                        "issue": "duplicate",
+                        "count": len(found),
+                    }
+                )
+                continue
+            tr = found[0]
+            ch_status = normalize_status(srow.get("status"))
+            tdb_status = normalize_status(tr.get("status"))
+            ch_in = to_int(
+                srow.get("input_tokens")
+                if srow.get("input_tokens") is not None
+                else srow.get("prompt_tokens"),
+                0,
+            )
+            ch_out = to_int(
+                srow.get("output_tokens")
+                if srow.get("output_tokens") is not None
+                else srow.get("completion_tokens"),
+                0,
+            )
+            ch_cost = to_number(
+                srow.get("cost_usd") if srow.get("cost_usd") is not None else srow.get("cost"),
+                0.0,
+            )
+            tdb_tid = canonical_hex_id(tr.get("trace_id"), 32)
+            if (
+                tdb_tid != tid
+                or str(tr.get("model") or "") != str(srow.get("model") or "")
+                or tdb_status != ch_status
+                or to_int(tr.get("input_tokens"), 0) != ch_in
+                or to_int(tr.get("output_tokens"), 0) != ch_out
+                or not floats_close(to_number(tr.get("cost_usd"), 0.0), ch_cost, float_tolerance)
+            ):
+                mismatches += 1
+                diffs.append(
+                    {
+                        "check": "sample_point_lookup",
+                        "span_id": sid,
+                        "issue": "field_mismatch",
+                        "clickhouse": {
+                            "trace_id": tid,
+                            "model": str(srow.get("model") or ""),
+                            "status": ch_status,
+                            "input_tokens": ch_in,
+                            "output_tokens": ch_out,
+                            "cost_usd": ch_cost,
+                        },
+                        "trajectdb": tr,
+                    }
+                )
+            else:
+                matched += 1
+
+        sample_ok = missing == 0 and duplicates == 0 and mismatches == 0
+        checks["sample_point_lookups"] = {
+            "ok": sample_ok,
+            "sampled": len(ch_samples),
+            "matched": matched,
+            "missing": missing,
+            "duplicates": duplicates,
+            "mismatches": mismatches,
+        }
+
+    # 6. Scores / Annotations count parity (including FutureAGI eval tables!)
+    eval_tables = [t for t in tables if table_kind(t) in ("scores", "annotations")]
+    if eval_tables:
+        ch_eval_total = 0
+        for et in eval_tables:
+            validate_sql_ident(et, "table")
+            ch_eval_total += to_int(
+                _first_val(
+                    ch.query_json_each_row(f"SELECT count() AS total_rows FROM `{et}` FINAL"),
+                    "total_rows",
+                    "count()",
+                ),
+                0,
+            )
+        tdb_eval_total = to_int(
+            _first_val(
+                tdb.query_sql("SELECT COUNT(*) AS total_rows FROM scores"),
+                "total_rows",
+                "COUNT(*)",
+            ),
+            0,
+        )
+        eval_ok = ch_eval_total == tdb_eval_total
+        checks["scores_row_count"] = {
+            "ok": eval_ok,
+            "tables": eval_tables,
+            "clickhouse": ch_eval_total,
+            "trajectdb": tdb_eval_total,
+        }
+        if not eval_ok:
+            diffs.append(
+                {
+                    "check": "scores_row_count",
+                    "clickhouse": ch_eval_total,
+                    "trajectdb": tdb_eval_total,
+                    "delta": tdb_eval_total - ch_eval_total,
+                }
+            )
+
+    parity_ok = len(diffs) == 0 and all(c.get("ok", False) for c in checks.values())
+    return {
+        "mode": "shadow_diff",
+        "parity_ok": parity_ok,
+        "ch_url": ch.base_url,
+        "tdb_url": tdb.base_url,
+        "tables": list(tables),
+        "checks": checks,
+        "diffs": diffs,
+        "elapsed_secs": round(time.monotonic() - started, 4),
+    }
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        description=(
+            "TrajectDB v0.8.0 Resumable Checkpointed ClickHouse -> TrajectDB Migration "
+            "& Shadow-Diff Engine (stdlib-only Python 3)"
+        )
+    )
+    p.add_argument("--ch-url", required=True, help="ClickHouse HTTP URL (e.g. http://127.0.0.1:8123)")
+    p.add_argument("--tdb-url", required=True, help="TrajectDB HTTP URL (e.g. http://127.0.0.1:4318)")
+    p.add_argument("--ch-database", default="default", help="ClickHouse database name (default: default)")
+    p.add_argument("--ch-user", default=os.environ.get("CLICKHOUSE_USER", ""), help="ClickHouse username")
+    p.add_argument("--ch-password", default=os.environ.get("CLICKHOUSE_PASSWORD", ""), help="ClickHouse password")
+    p.add_argument("--tdb-api-key", default=os.environ.get("TRAJECTDB_API_KEY", ""), help="TrajectDB API key")
+    p.add_argument(
+        "--checkpoint-db",
+        default="./trajectdb_migration_checkpoint.sqlite",
+        help="SQLite WAL checkpoint journal path",
+    )
+    p.add_argument(
+        "--tables",
+        default="spans,scores",
+        help=(
+            "Comma-separated ClickHouse tables to migrate/verify "
+            "(supports spans, observations, tracer_observation_span, scores, eval_results, "
+            "tracer_eval_logger, tracer_eval_logger_v2, model_hub_score, annotations)"
+        ),
+    )
+    p.add_argument(
+        "--batch-size",
+        type=int,
+        default=2000,
+        help="Rows per ClickHouse/TrajectDB batch (1..=10000, default: 2000)",
+    )
+    p.add_argument("--workers", type=int, default=4, help="Parallel partition workers (default: 4)")
+    p.add_argument(
+        "--resume",
+        action="store_true",
+        help="Resume from --checkpoint-db skipping already completed partitions/batches",
+    )
+    p.add_argument(
+        "--shadow-diff",
+        action="store_true",
+        help="Run paired ClickHouse vs TrajectDB parity verification and output JSON report",
+    )
+    p.add_argument(
+        "--max-bytes-per-query",
+        type=int,
+        default=DEFAULT_MAX_BYTES_PER_QUERY,
+        help=f"ClickHouse SETTINGS max_bytes_to_read safety cap (default: {DEFAULT_MAX_BYTES_PER_QUERY})",
+    )
+    p.add_argument(
+        "--max-execution-time",
+        type=int,
+        default=DEFAULT_MAX_EXECUTION_TIME,
+        help=f"ClickHouse SETTINGS max_execution_time safety cap in seconds (default: {DEFAULT_MAX_EXECUTION_TIME})",
+    )
+    p.add_argument("--max-retries", type=int, default=5, help="Max HTTP retry attempts (default: 5)")
+    p.add_argument("--timeout-secs", type=float, default=30.0, help="HTTP request timeout in seconds")
+    p.add_argument(
+        "--sample-size",
+        type=int,
+        default=20,
+        help="Number of sample span point lookups during --shadow-diff (default: 20)",
+    )
+    p.add_argument(
+        "--float-tolerance",
+        type=float,
+        default=1e-4,
+        help="Relative/absolute float tolerance for cost comparison in --shadow-diff",
+    )
+    p.add_argument("--output-json", default="", help="Optional path to also write JSON report")
+    p.add_argument("--verbose", action="store_true", help="Enable verbose debug logging on stderr")
+    return p
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    parser = build_arg_parser()
+    args = parser.parse_args(argv)
+    logging.basicConfig(
+        level=logging.DEBUG if args.verbose else logging.INFO,
+        format="%(asctime)s [%(levelname)s] %(message)s",
+        stream=sys.stderr,
+    )
+
+    tables = [t.strip().lower() for t in args.tables.split(",") if t.strip()]
+    if not tables:
+        LOG.error("--tables must specify at least one table")
+        return 1
+    for t in tables:
+        if t not in ALLOWED_TABLES:
+            LOG.error("Unsupported table %r (expected subset of %s)", t, ALLOWED_TABLES)
+            return 1
+
+    batch_size = max(1, min(10_000, int(args.batch_size)))
+    workers = max(1, min(64, int(args.workers)))
+
+    ch = ClickHouseClient(
+        base_url=args.ch_url,
+        database=args.ch_database,
+        user=args.ch_user,
+        password=args.ch_password,
+        max_bytes_per_query=args.max_bytes_per_query,
+        max_execution_time=args.max_execution_time,
+        timeout_secs=args.timeout_secs,
+        max_retries=args.max_retries,
+    )
+    tdb = TrajectDbClient(
+        base_url=args.tdb_url,
+        api_key=args.tdb_api_key,
+        timeout_secs=args.timeout_secs,
+        max_retries=args.max_retries,
+    )
+
+    if args.shadow_diff:
+        report = run_shadow_diff(
+            ch=ch,
+            tdb=tdb,
+            tables=tables,
+            sample_size=args.sample_size,
+            float_tolerance=args.float_tolerance,
+        )
+        rendered = json.dumps(report, indent=2, sort_keys=True)
+        print(rendered)
+        if args.output_json:
+            with open(args.output_json, "w", encoding="utf-8") as fh:
+                fh.write(rendered + "\n")
+        return 0 if report["parity_ok"] else 2
+
+    journal = CheckpointJournal(args.checkpoint_db)
+    try:
+        report = run_migration(
+            ch=ch,
+            tdb=tdb,
+            journal=journal,
+            tables=tables,
+            batch_size=batch_size,
+            workers=workers,
+            resume=args.resume,
+        )
+    finally:
+        journal.close()
+
+    rendered = json.dumps(report, indent=2, sort_keys=True)
+    print(rendered)
+    if args.output_json:
+        with open(args.output_json, "w", encoding="utf-8") as fh:
+            fh.write(rendered + "\n")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

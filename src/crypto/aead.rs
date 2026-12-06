@@ -1,0 +1,1857 @@
+//! Production Audited Multi-Cipher Authenticated Encryption (AEAD) & KMS Envelope KeyRing.
+//!
+//! - Agile Multi-Cipher Format (`TAE3`):
+//!   Wire format:
+//!   `[magic: b"TAE3" (4B)][cipher_id: u8][kdf_id: u8][flags: u16 LE][kid: u32 LE][nonce_len: u8][nonce: 12B|24B][body]`
+//!   Supports 5 cryptographic suites with full header authentication (zero cipher/KDF downgrade):
+//!   1. `Aes256Gcm` — NIST SP 800-38D AES-256-GCM + HKDF-SHA512 (CNSA 2.0 / FIPS 140-3)
+//!   2. `XChaCha20Poly1305` — RFC 8439 + draft-irtf-cfrg-xchacha (192-bit nonce, constant-time ARX)
+//!   3. `CascadeAes256GcmXChaCha20` — Dual-family defense-in-depth cascade (inner XChaCha20-Poly1305
+//!      with BLAKE3-KDF + outer AES-256-GCM with HKDF-SHA512)
+//!   4. `SivXChaCha20Blake3` — Nonce-Misuse-Resistant 192-bit Synthetic-IV AEAD (BLAKE3-SIV + XChaCha20-Poly1305)
+//!   5. `AppleDataProtectionHybrid` — Per-block ephemeral 256-bit File DEK wrapped via HKDF-SHA512 +
+//!      AES-256-GCM and payload sealed via XChaCha20-Poly1305 (192-bit nonce)
+//! - Default wire format (`TAE2`): **NIST SP 800-38D AES-256-GCM** (`aes-gcm` crate) with
+//!   **HKDF-SHA256** per-domain DEK derivation, OS CSPRNG 96-bit nonces (`getrandom`),
+//!   and explicit 32-bit Key IDs (`kid`) enabling zero-downtime live KMS key rotation!
+//!   Wire format: `[magic: b"TAE2"][kid: 4B LE][nonce: 12B][ciphertext + 16B GCM tag]`.
+//! - Legacy compatibility (`TAE1`): transparently verifies and decrypts legacy BLAKE3-AEAD envelopes.
+
+use std::collections::HashMap;
+use std::sync::{Arc, RwLock};
+
+use aes_gcm::aead::{Aead, KeyInit, Payload};
+use aes_gcm::{Aes256Gcm, Nonce};
+use hkdf::Hkdf;
+use sha2::{Sha256, Sha512};
+
+use crate::crypto::blake3::Blake3Hasher;
+use crate::crypto::xchacha20::{xchacha20_poly1305_decrypt, xchacha20_poly1305_encrypt};
+use crate::error::{DbError, Result};
+
+const AEAD_MAGIC_V1: &[u8; 4] = b"TAE1";
+const AEAD_MAGIC_V2: &[u8; 4] = b"TAE2";
+const AEAD_MAGIC_V3: &[u8; 4] = b"TAE3";
+const TAE2_HEADER_LEN: usize = 4 + 4 + 12; // magic + kid + 96-bit nonce
+const TAE2_MIN_LEN: usize = TAE2_HEADER_LEN + 16; // + 128-bit GCM auth tag
+const TAE3_PREFIX_LEN: usize = 4 + 1 + 1 + 2 + 4 + 1; // magic(4) + cipher_id(1) + kdf_id(1) + flags(2) + kid(4) + nonce_len(1) = 13B
+const SIV_SALT_LEN: usize = 16;
+const APPLE_WRAPPED_DEK_LEN: usize = 32 + 16; // 256-bit ephemeral DEK + 128-bit GCM tag
+
+/// Multi-cipher cryptographic suite for `TAE3` (and default `TAE2`) AEAD envelopes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CipherSuite {
+    /// NIST SP 800-38D AES-256-GCM + HKDF-SHA512 (FIPS 140-3 / hardware AES-NI & ARMv8 Crypto).
+    #[default]
+    Aes256Gcm,
+    /// RFC 8439 + draft-irtf-cfrg-xchacha XChaCha20-Poly1305 (192-bit nonce, constant-time ARX).
+    XChaCha20Poly1305,
+    /// Dual-Family Defense-in-Depth Cascade: Inner XChaCha20-Poly1305 (BLAKE3-KDF) + Outer AES-256-GCM (HKDF-SHA512).
+    /// Survives complete cryptanalytic break of EITHER AES/SHA-2 OR ChaCha20/BLAKE3!
+    CascadeAes256GcmXChaCha20,
+    /// Nonce-Misuse-Resistant Synthetic-IV AEAD (BLAKE3-Keyed 192-bit SIV + XChaCha20-Poly1305).
+    /// Immune to catastrophic VM snapshot rollback / CSPRNG nonce reuse!
+    SivXChaCha20Blake3,
+    /// Apple Data Protection / FileVault-inspired Hybrid Class-Key Envelope:
+    /// Per-block ephemeral 256-bit File DEK wrapped via HKDF-SHA512 + Dual-Layer AES-256-GCM + XChaCha20-Poly1305!
+    AppleDataProtectionHybrid,
+}
+
+impl CipherSuite {
+    /// Parse a cipher suite from a canonical name or common alias (case-insensitive).
+    pub fn parse(s: &str) -> Result<Self> {
+        match s.trim().to_ascii_uppercase().as_str() {
+            "AES256_GCM" | "AES-256-GCM" | "AES256GCM" | "FIPS" => Ok(Self::Aes256Gcm),
+            "XCHACHA20_POLY1305" | "XCHACHA20-POLY1305" | "XCHACHA20" => {
+                Ok(Self::XChaCha20Poly1305)
+            }
+            "CASCADE"
+            | "CASCADE_AES_XCHACHA"
+            | "CASCADE_AES256GCM_XCHACHA20"
+            | "HYBRID_CASCADE" => Ok(Self::CascadeAes256GcmXChaCha20),
+            "SIV" | "SIV_XCHACHA20_BLAKE3" | "NMR" => Ok(Self::SivXChaCha20Blake3),
+            "APPLE_HYBRID"
+            | "APPLE_DATA_PROTECTION"
+            | "APPLE_DATA_PROTECTION_HYBRID"
+            | "SECURE_ENCLAVE_HYBRID" => Ok(Self::AppleDataProtectionHybrid),
+            other => Err(DbError::InvalidArgument(format!(
+                "unsupported cipher suite '{other}' (expected AES256_GCM, XCHACHA20_POLY1305, CASCADE_AES_XCHACHA, SIV_XCHACHA20_BLAKE3, or APPLE_DATA_PROTECTION)"
+            ))),
+        }
+    }
+
+    /// Canonical string name (round-trips through `CipherSuite::parse`).
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Aes256Gcm => "AES256_GCM",
+            Self::XChaCha20Poly1305 => "XCHACHA20_POLY1305",
+            Self::CascadeAes256GcmXChaCha20 => "CASCADE_AES_XCHACHA",
+            Self::SivXChaCha20Blake3 => "SIV_XCHACHA20_BLAKE3",
+            Self::AppleDataProtectionHybrid => "APPLE_DATA_PROTECTION",
+        }
+    }
+
+    /// Stable 1-byte wire identifier stored in the `TAE3` header (`1..=5`).
+    pub fn cipher_id(&self) -> u8 {
+        match self {
+            Self::Aes256Gcm => 1,
+            Self::XChaCha20Poly1305 => 2,
+            Self::CascadeAes256GcmXChaCha20 => 3,
+            Self::SivXChaCha20Blake3 => 4,
+            Self::AppleDataProtectionHybrid => 5,
+        }
+    }
+
+    /// Decode a `TAE3` 1-byte `cipher_id` into a `CipherSuite`.
+    pub fn from_cipher_id(id: u8) -> Option<Self> {
+        match id {
+            1 => Some(Self::Aes256Gcm),
+            2 => Some(Self::XChaCha20Poly1305),
+            3 => Some(Self::CascadeAes256GcmXChaCha20),
+            4 => Some(Self::SivXChaCha20Blake3),
+            5 => Some(Self::AppleDataProtectionHybrid),
+            _ => None,
+        }
+    }
+
+    /// Nonce length in bytes stored in the `TAE3` header (`12` or `24`).
+    pub fn nonce_len(&self) -> usize {
+        match self {
+            Self::Aes256Gcm => 12,
+            Self::XChaCha20Poly1305
+            | Self::CascadeAes256GcmXChaCha20
+            | Self::SivXChaCha20Blake3
+            | Self::AppleDataProtectionHybrid => 24,
+        }
+    }
+
+    /// Default KDF suite bound into the `TAE3` header for this cipher suite.
+    pub fn default_kdf(&self) -> KdfSuite {
+        match self {
+            Self::Aes256Gcm => KdfSuite::HkdfSha512,
+            Self::XChaCha20Poly1305 | Self::SivXChaCha20Blake3 => KdfSuite::Blake3Kdf,
+            Self::CascadeAes256GcmXChaCha20 | Self::AppleDataProtectionHybrid => {
+                KdfSuite::HybridHkdfSha512Blake3
+            }
+        }
+    }
+
+    fn min_body_len(&self) -> usize {
+        match self {
+            Self::Aes256Gcm | Self::XChaCha20Poly1305 => 16,
+            Self::CascadeAes256GcmXChaCha20 => 32,
+            Self::SivXChaCha20Blake3 => SIV_SALT_LEN + 16,
+            Self::AppleDataProtectionHybrid => APPLE_WRAPPED_DEK_LEN + 16,
+        }
+    }
+}
+
+/// Key Derivation Function suite recorded in `TAE3` headers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum KdfSuite {
+    /// RFC 5869 HKDF-SHA256 (`TAE2` legacy default).
+    HkdfSha256,
+    /// CNSA 2.0 / NIST SP 800-56C RFC 5869 HKDF-SHA512.
+    #[default]
+    HkdfSha512,
+    /// Domain-separated BLAKE3-256 KDF.
+    Blake3Kdf,
+    /// Dual-family hybrid KDF combining HKDF-SHA512 and BLAKE3-KDF.
+    HybridHkdfSha512Blake3,
+}
+
+impl KdfSuite {
+    pub fn kdf_id(&self) -> u8 {
+        match self {
+            Self::HkdfSha256 => 1,
+            Self::HkdfSha512 => 2,
+            Self::Blake3Kdf => 3,
+            Self::HybridHkdfSha512Blake3 => 4,
+        }
+    }
+
+    pub fn from_kdf_id(id: u8) -> Option<Self> {
+        match id {
+            1 => Some(Self::HkdfSha256),
+            2 => Some(Self::HkdfSha512),
+            3 => Some(Self::Blake3Kdf),
+            4 => Some(Self::HybridHkdfSha512Blake3),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::HkdfSha256 => "HKDF_SHA256",
+            Self::HkdfSha512 => "HKDF_SHA512",
+            Self::Blake3Kdf => "BLAKE3_KDF",
+            Self::HybridHkdfSha512Blake3 => "HYBRID_HKDF_SHA512_BLAKE3",
+        }
+    }
+}
+
+/// Best-effort volatile zeroization of sensitive key material so the compiler cannot elide it.
+#[inline(never)]
+pub fn zeroize_bytes(buf: &mut [u8]) {
+    for b in buf.iter_mut() {
+        // SAFETY: `b` is a valid, aligned, exclusively borrowed mutable reference to a `u8`.
+        unsafe { std::ptr::write_volatile(b, 0u8) };
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Metadata summary for a named KMS encryption key (NEVER exposes raw key material!).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NamedKeyInfo {
+    pub name: String,
+    pub active_kid: u32,
+    pub key_count: usize,
+    pub cipher_suite: CipherSuite,
+}
+
+/// Validate a named KMS key identifier (1..=128 ASCII chars: `[A-Za-z0-9_.:-]`).
+pub fn validate_named_key_name(name: &str) -> Result<String> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() || trimmed.len() > 128 {
+        return Err(DbError::InvalidArgument(
+            "encryption key name must be 1..=128 ASCII characters".into(),
+        ));
+    }
+    if !trimmed
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b':'))
+    {
+        return Err(DbError::InvalidArgument(format!(
+            "invalid encryption key name '{trimmed}': only [A-Za-z0-9_.:-] allowed"
+        )));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn csprng_96bit_nonce() -> Result<[u8; 12]> {
+    let mut nonce = [0u8; 12];
+    getrandom::getrandom(&mut nonce).map_err(|e| {
+        DbError::Io(std::io::Error::other(format!(
+            "OS CSPRNG getrandom failed for AES-256-GCM nonce: {e}"
+        )))
+    })?;
+    Ok(nonce)
+}
+
+fn csprng_192bit_nonce() -> Result<[u8; 24]> {
+    let mut nonce = [0u8; 24];
+    getrandom::getrandom(&mut nonce).map_err(|e| {
+        DbError::Io(std::io::Error::other(format!(
+            "OS CSPRNG getrandom failed for 192-bit TAE3 nonce: {e}"
+        )))
+    })?;
+    Ok(nonce)
+}
+
+fn csprng_128bit_salt() -> Result<[u8; 16]> {
+    let mut salt = [0u8; 16];
+    getrandom::getrandom(&mut salt).map_err(|e| {
+        DbError::Io(std::io::Error::other(format!(
+            "OS CSPRNG getrandom failed for 128-bit SIV salt: {e}"
+        )))
+    })?;
+    Ok(salt)
+}
+
+/// Derive a domain-separated 256-bit subkey using standard RFC 5869 HKDF-SHA256 (`TAE2`).
+fn hkdf_derive_256(master_key: &[u8; 32], salt: &[u8], info: &[u8]) -> [u8; 32] {
+    let hk = Hkdf::<Sha256>::new(Some(salt), master_key);
+    let mut okm = [0u8; 32];
+    hk.expand(info, &mut okm)
+        .expect("32-byte HKDF-SHA256 output length is always valid");
+    okm
+}
+
+/// Derive a domain-separated 256-bit subkey using CNSA 2.0 / NIST SP 800-56C RFC 5869 HKDF-SHA512.
+pub fn hkdf_sha512_derive_256(master_key: &[u8; 32], salt: &[u8], info: &[u8]) -> [u8; 32] {
+    let hk = Hkdf::<Sha512>::new(Some(salt), master_key);
+    let mut okm = [0u8; 32];
+    hk.expand(info, &mut okm)
+        .expect("32-byte HKDF-SHA512 output length is always valid");
+    okm
+}
+
+/// Derive a domain-separated 256-bit subkey using length-prefixed BLAKE3-KDF.
+pub fn blake3_kdf_derive_256(master_key: &[u8; 32], salt: &[u8], info: &[u8]) -> [u8; 32] {
+    let mut h = Blake3Hasher::new();
+    h.update(b"trajectdb-blake3-kdf-v3\0");
+    h.update(master_key);
+    h.update(&(salt.len() as u64).to_le_bytes());
+    h.update(salt);
+    h.update(&(info.len() as u64).to_le_bytes());
+    h.update(info);
+    h.finalize()
+}
+
+/// Memory-hard salted iterated BLAKE3 + HKDF-SHA512 hybrid passphrase key stretching.
+///
+/// Sequentially fills a 1 MiB (`16_384 * 64B`) data-dependent scratchpad buffer, executes
+/// `16_384 + iterations.max(1)` data-dependent random-access read-modify-write mixing steps
+/// across the 1 MiB buffer (resisting GPU/ASIC brute-force attacks with zero external crates),
+/// finalizes through RFC 5869 HKDF-SHA512, and volatile-zeroizes the entire scratchpad before returning.
+pub fn derive_key_hardened_passphrase(passphrase: &str, salt: &[u8], iterations: u32) -> [u8; 32] {
+    const BLOCK_BYTES: usize = 64;
+    const NUM_BLOCKS: usize = 16_384; // 16,384 * 64B = exact 1 MiB scratchpad
+    const SCRATCH_BYTES: usize = NUM_BLOCKS * BLOCK_BYTES;
+
+    let effective_iters = iterations.max(1);
+    let mut init_info = Vec::with_capacity(32 + 4);
+    init_info.extend_from_slice(b"trajectdb-hardened-kdf-init-v3:");
+    init_info.extend_from_slice(&effective_iters.to_le_bytes());
+
+    let hk_init = Hkdf::<Sha512>::new(Some(salt), passphrase.as_bytes());
+    let mut init_block = [0u8; BLOCK_BYTES];
+    hk_init
+        .expand(&init_info, &mut init_block)
+        .expect("64-byte HKDF-SHA512 expand valid");
+
+    let mut salt_hash = crate::crypto::blake3::hash(salt);
+    let mut mem = vec![0u8; SCRATCH_BYTES];
+    mem[..BLOCK_BYTES].copy_from_slice(&init_block);
+
+    // Phase 1: Sequential fill across the entire 1 MiB scratchpad (block[i] depends on block[i-1]).
+    let mut work = [0u8; BLOCK_BYTES];
+    for i in 1..NUM_BLOCKS {
+        let prev_off = (i - 1) * BLOCK_BYTES;
+        work.copy_from_slice(&mem[prev_off..prev_off + BLOCK_BYTES]);
+        let idx_bytes = (i as u64).to_le_bytes();
+        for j in 0..8 {
+            work[j] ^= idx_bytes[j];
+        }
+        for j in 0..32 {
+            work[32 + j] ^= salt_hash[j];
+        }
+        let mut h = Blake3Hasher::new();
+        h.update(&work);
+        let cur_off = i * BLOCK_BYTES;
+        h.finalize_xof(&mut mem[cur_off..cur_off + BLOCK_BYTES]);
+    }
+
+    // Phase 2: Data-dependent random-access memory mixing across the 1 MiB scratchpad.
+    let mut acc = [0u8; BLOCK_BYTES];
+    acc.copy_from_slice(&mem[SCRATCH_BYTES - BLOCK_BYTES..SCRATCH_BYTES]);
+    let total_steps = NUM_BLOCKS.saturating_add(effective_iters as usize);
+    for step in 0..total_steps {
+        let lane = u64::from_le_bytes(acc[0..8].try_into().unwrap()) as usize % NUM_BLOCKS;
+        let off = lane * BLOCK_BYTES;
+        for j in 0..BLOCK_BYTES {
+            work[j] = acc[j] ^ mem[off + j];
+        }
+        let step_bytes = (step as u64).to_le_bytes();
+        for j in 0..8 {
+            work[8 + j] ^= step_bytes[j];
+        }
+        let mut h = Blake3Hasher::new();
+        h.update(&work);
+        h.finalize_xof(&mut acc);
+        // Feed updated state back into scratchpad lane to enforce full 1 MiB RAM residency.
+        for j in 0..BLOCK_BYTES {
+            mem[off + j] ^= acc[j];
+        }
+    }
+
+    // Phase 3: Fold scratchpad anchors + accumulator into HKDF-SHA512 finalization.
+    let mut fold = Blake3Hasher::new();
+    fold.update(b"trajectdb-hardened-kdf-fold-v3\0");
+    fold.update(&effective_iters.to_le_bytes());
+    fold.update(&acc);
+    fold.update(&mem[..BLOCK_BYTES]);
+    fold.update(&mem[SCRATCH_BYTES / 2..SCRATCH_BYTES / 2 + BLOCK_BYTES]);
+    fold.update(&mem[SCRATCH_BYTES - BLOCK_BYTES..SCRATCH_BYTES]);
+    let mut folded = fold.finalize();
+
+    let mut final_info = Vec::with_capacity(32 + 4);
+    final_info.extend_from_slice(b"trajectdb-hardened-kdf-out-v3:");
+    final_info.extend_from_slice(&effective_iters.to_le_bytes());
+    let out = hkdf_sha512_derive_256(&folded, salt, &final_info);
+
+    // Volatile-zeroize entire 1 MiB scratchpad and all intermediate key buffers.
+    zeroize_bytes(&mut mem);
+    zeroize_bytes(&mut acc);
+    zeroize_bytes(&mut work);
+    zeroize_bytes(&mut init_block);
+    zeroize_bytes(&mut folded);
+    zeroize_bytes(&mut salt_hash);
+    out
+}
+
+/// Derive a 32-byte master key from a passphrase/KMS secret with an explicit salt via HKDF-SHA256.
+pub fn derive_key_with_salt(secret: &str, salt: &[u8]) -> [u8; 32] {
+    let hk = Hkdf::<Sha256>::new(Some(salt), secret.as_bytes());
+    let mut okm = [0u8; 32];
+    hk.expand(b"trajectdb-kms-master-v2", &mut okm)
+        .expect("32-byte HKDF-SHA256 expand valid");
+    okm
+}
+
+/// Derive a deterministic 32-byte master key from a KMS secret string via HKDF-SHA256.
+pub fn derive_key_from_secret(secret: &str) -> [u8; 32] {
+    derive_key_with_salt(secret, b"trajectdb-default-kms-salt-v2")
+}
+
+/// Generate a fresh cryptographically random 256-bit Data Encryption Key (DEK) from the OS CSPRNG.
+pub fn generate_random_key() -> Result<[u8; 32]> {
+    let mut k = [0u8; 32];
+    getrandom::getrandom(&mut k).map_err(|e| {
+        DbError::Io(std::io::Error::other(format!(
+            "OS CSPRNG getrandom failed for DEK generation: {e}"
+        )))
+    })?;
+    Ok(k)
+}
+
+#[inline(never)]
+fn ct_eq_24(a: &[u8; 24], b: &[u8; 24]) -> bool {
+    let mut diff = 0u8;
+    for i in 0..24 {
+        diff |= std::hint::black_box(a[i] ^ b[i]);
+    }
+    std::hint::black_box(diff) == 0
+}
+
+fn parse_tae3_header(bytes: &[u8]) -> Option<(CipherSuite, KdfSuite, u16, u32, usize)> {
+    if bytes.len() < TAE3_PREFIX_LEN || &bytes[0..4] != AEAD_MAGIC_V3 {
+        return None;
+    }
+    let suite = CipherSuite::from_cipher_id(bytes[4])?;
+    let kdf = KdfSuite::from_kdf_id(bytes[5])?;
+    let flags = u16::from_le_bytes([bytes[6], bytes[7]]);
+    let kid = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
+    let nonce_len = bytes[12] as usize;
+    if nonce_len != suite.nonce_len() {
+        return None;
+    }
+    let min_total = TAE3_PREFIX_LEN + nonce_len + suite.min_body_len();
+    if bytes.len() < min_total {
+        return None;
+    }
+    Some((suite, kdf, flags, kid, nonce_len))
+}
+
+/// Returns true if `bytes` carries a recognized TrajectDB AEAD envelope (`TAE3`, `TAE2`, or legacy `TAE1`).
+pub fn is_aead_envelope(bytes: &[u8]) -> bool {
+    parse_tae3_header(bytes).is_some()
+        || (bytes.len() >= TAE2_MIN_LEN && &bytes[0..4] == AEAD_MAGIC_V2)
+        || (bytes.len() >= 4 + 16 + 32 && &bytes[0..4] == AEAD_MAGIC_V1)
+}
+
+/// Extract the 32-bit KMS Key ID (`kid`) from a `TAE3` or `TAE2` envelope (returns `Some(0)` for legacy `TAE1`).
+pub fn envelope_key_id(bytes: &[u8]) -> Option<u32> {
+    if let Some((_, _, _, kid, _)) = parse_tae3_header(bytes) {
+        Some(kid)
+    } else if bytes.len() >= TAE2_MIN_LEN && &bytes[0..4] == AEAD_MAGIC_V2 {
+        Some(u32::from_le_bytes(bytes[4..8].try_into().unwrap()))
+    } else if bytes.len() >= 4 + 16 + 32 && &bytes[0..4] == AEAD_MAGIC_V1 {
+        Some(0)
+    } else {
+        None
+    }
+}
+
+/// Extract the `CipherSuite` recorded in a `TAE3` or `TAE2` envelope header (`None` for legacy `TAE1` or invalid bytes).
+pub fn envelope_cipher_suite(bytes: &[u8]) -> Option<CipherSuite> {
+    if let Some((suite, _, _, _, _)) = parse_tae3_header(bytes) {
+        Some(suite)
+    } else if bytes.len() >= TAE2_MIN_LEN && &bytes[0..4] == AEAD_MAGIC_V2 {
+        Some(CipherSuite::Aes256Gcm)
+    } else {
+        None
+    }
+}
+
+/// Extract the `KdfSuite` recorded in a `TAE3` or `TAE2` envelope header.
+pub fn envelope_kdf_suite(bytes: &[u8]) -> Option<KdfSuite> {
+    if let Some((_, kdf, _, _, _)) = parse_tae3_header(bytes) {
+        Some(kdf)
+    } else if bytes.len() >= TAE2_MIN_LEN && &bytes[0..4] == AEAD_MAGIC_V2 {
+        Some(KdfSuite::HkdfSha256)
+    } else {
+        None
+    }
+}
+
+fn build_tae3_prefix(suite: CipherSuite, kdf: KdfSuite, flags: u16, kid: u32) -> [u8; TAE3_PREFIX_LEN] {
+    let mut prefix = [0u8; TAE3_PREFIX_LEN];
+    prefix[0..4].copy_from_slice(AEAD_MAGIC_V3);
+    prefix[4] = suite.cipher_id();
+    prefix[5] = kdf.kdf_id();
+    prefix[6..8].copy_from_slice(&flags.to_le_bytes());
+    prefix[8..12].copy_from_slice(&kid.to_le_bytes());
+    prefix[12] = suite.nonce_len() as u8;
+    prefix
+}
+
+fn compute_siv_24(
+    k_siv: &[u8; 32],
+    header_prefix: &[u8],
+    aad: &[u8],
+    plaintext: &[u8],
+    csprng_salt: &[u8; SIV_SALT_LEN],
+) -> [u8; 24] {
+    let mut h = Blake3Hasher::new();
+    h.update(b"trajectdb-tae3-siv-nonce-v1\0");
+    h.update(k_siv);
+    h.update(header_prefix);
+    h.update(&(aad.len() as u64).to_le_bytes());
+    h.update(aad);
+    h.update(&(plaintext.len() as u64).to_le_bytes());
+    h.update(plaintext);
+    h.update(csprng_salt);
+    let mut digest = h.finalize();
+    let mut siv = [0u8; 24];
+    siv.copy_from_slice(&digest[..24]);
+    zeroize_bytes(&mut digest);
+    siv
+}
+
+/// Deterministic `SivXChaCha20Blake3` (`TAE3`) encryption using an explicit 16-byte salt.
+///
+/// Exposed for formal nonce-misuse-resistance verification (e.g. forcing an all-zero salt to
+/// simulate catastrophic CSPRNG failure or VM snapshot rollback, proving distinct plaintexts
+/// STILL derive distinct 192-bit synthetic nonces with zero XOR plaintext leakage).
+pub fn encrypt_siv_with_salt(
+    kid: u32,
+    master_key: &[u8; 32],
+    aad: &[u8],
+    plaintext: &[u8],
+    csprng_salt: [u8; SIV_SALT_LEN],
+) -> Result<Vec<u8>> {
+    let suite = CipherSuite::SivXChaCha20Blake3;
+    let kdf = suite.default_kdf();
+    let prefix = build_tae3_prefix(suite, kdf, 0, kid);
+
+    let mut k_siv = blake3_kdf_derive_256(master_key, &prefix, b"trajectdb-tae3-siv-mac-key");
+    let mut k_enc = blake3_kdf_derive_256(master_key, &prefix, b"trajectdb-tae3-siv-enc-key");
+
+    let siv = compute_siv_24(&k_siv, &prefix, aad, plaintext, &csprng_salt);
+    zeroize_bytes(&mut k_siv);
+
+    let header_len = TAE3_PREFIX_LEN + 24;
+    let mut full_aad = Vec::with_capacity(header_len + aad.len());
+    full_aad.extend_from_slice(&prefix);
+    full_aad.extend_from_slice(&siv);
+    full_aad.extend_from_slice(aad);
+
+    let mut framed_pt = Vec::with_capacity(SIV_SALT_LEN + plaintext.len());
+    framed_pt.extend_from_slice(&csprng_salt);
+    framed_pt.extend_from_slice(plaintext);
+
+    let ct_and_tag = xchacha20_poly1305_encrypt(&k_enc, &siv, &full_aad, &framed_pt);
+    zeroize_bytes(&mut k_enc);
+    zeroize_bytes(&mut framed_pt);
+
+    let mut out = Vec::with_capacity(header_len + ct_and_tag.len());
+    out.extend_from_slice(&prefix);
+    out.extend_from_slice(&siv);
+    out.extend_from_slice(&ct_and_tag);
+    Ok(out)
+}
+
+/// Encrypt & authenticate `plaintext` bound to `aad` using any of the 5 `CipherSuite`s in `TAE3` format.
+///
+/// Authenticates the ENTIRE `TAE3` header (`magic || cipher_id || kdf_id || flags || kid || nonce_len || nonce`)
+/// plus caller `aad` inside AEAD AAD so cipher-downgrade, KDF-downgrade, flag-flip, and key-ID tampering are impossible.
+pub fn encrypt_aead_with_suite(
+    kid: u32,
+    suite: CipherSuite,
+    master_key: &[u8; 32],
+    aad: &[u8],
+    plaintext: &[u8],
+) -> Result<Vec<u8>> {
+    match suite {
+        CipherSuite::Aes256Gcm => {
+            let kdf = suite.default_kdf();
+            let prefix = build_tae3_prefix(suite, kdf, 0, kid);
+            let nonce_bytes = csprng_96bit_nonce()?;
+            let mut dek =
+                hkdf_sha512_derive_256(master_key, &nonce_bytes, b"trajectdb-tae3-aes256gcm");
+            let cipher_res = Aes256Gcm::new_from_slice(&dek);
+            zeroize_bytes(&mut dek);
+            let cipher = cipher_res
+                .map_err(|e| DbError::Corruption(format!("AES-256-GCM init failed: {e}")))?;
+
+            let header_len = TAE3_PREFIX_LEN + 12;
+            let mut full_aad = Vec::with_capacity(header_len + aad.len());
+            full_aad.extend_from_slice(&prefix);
+            full_aad.extend_from_slice(&nonce_bytes);
+            full_aad.extend_from_slice(aad);
+
+            let ct_and_tag = cipher
+                .encrypt(
+                    Nonce::from_slice(&nonce_bytes),
+                    Payload {
+                        msg: plaintext,
+                        aad: &full_aad,
+                    },
+                )
+                .map_err(|_| DbError::Corruption("TAE3 AES-256-GCM encryption failed".into()))?;
+
+            let mut out = Vec::with_capacity(header_len + ct_and_tag.len());
+            out.extend_from_slice(&prefix);
+            out.extend_from_slice(&nonce_bytes);
+            out.extend_from_slice(&ct_and_tag);
+            Ok(out)
+        }
+        CipherSuite::XChaCha20Poly1305 => {
+            let kdf = suite.default_kdf();
+            let prefix = build_tae3_prefix(suite, kdf, 0, kid);
+            let nonce_bytes = csprng_192bit_nonce()?;
+            let mut dek = blake3_kdf_derive_256(
+                master_key,
+                &nonce_bytes,
+                b"trajectdb-tae3-xchacha20poly1305",
+            );
+
+            let header_len = TAE3_PREFIX_LEN + 24;
+            let mut full_aad = Vec::with_capacity(header_len + aad.len());
+            full_aad.extend_from_slice(&prefix);
+            full_aad.extend_from_slice(&nonce_bytes);
+            full_aad.extend_from_slice(aad);
+
+            let ct_and_tag = xchacha20_poly1305_encrypt(&dek, &nonce_bytes, &full_aad, plaintext);
+            zeroize_bytes(&mut dek);
+
+            let mut out = Vec::with_capacity(header_len + ct_and_tag.len());
+            out.extend_from_slice(&prefix);
+            out.extend_from_slice(&nonce_bytes);
+            out.extend_from_slice(&ct_and_tag);
+            Ok(out)
+        }
+        CipherSuite::CascadeAes256GcmXChaCha20 => {
+            let kdf = suite.default_kdf();
+            let prefix = build_tae3_prefix(suite, kdf, 0, kid);
+            let nonce_bytes = csprng_192bit_nonce()?;
+
+            let header_len = TAE3_PREFIX_LEN + 24;
+            let mut full_aad = Vec::with_capacity(header_len + aad.len());
+            full_aad.extend_from_slice(&prefix);
+            full_aad.extend_from_slice(&nonce_bytes);
+            full_aad.extend_from_slice(aad);
+
+            // Inner layer: XChaCha20-Poly1305 with BLAKE3-KDF subkey
+            let mut k_inner = blake3_kdf_derive_256(
+                master_key,
+                &nonce_bytes,
+                b"trajectdb-tae3-cascade-inner-xchacha20",
+            );
+            let mut inner_ct =
+                xchacha20_poly1305_encrypt(&k_inner, &nonce_bytes, &full_aad, plaintext);
+            zeroize_bytes(&mut k_inner);
+
+            // Outer layer: AES-256-GCM with independent HKDF-SHA512 subkey
+            let mut k_outer = hkdf_sha512_derive_256(
+                master_key,
+                &nonce_bytes,
+                b"trajectdb-tae3-cascade-outer-aes256gcm",
+            );
+            let cipher_res = Aes256Gcm::new_from_slice(&k_outer);
+            zeroize_bytes(&mut k_outer);
+            let cipher = cipher_res
+                .map_err(|e| DbError::Corruption(format!("Cascade AES-256-GCM init failed: {e}")))?;
+
+            let outer_res = cipher.encrypt(
+                Nonce::from_slice(&nonce_bytes[..12]),
+                Payload {
+                    msg: &inner_ct,
+                    aad: &full_aad,
+                },
+            );
+            zeroize_bytes(&mut inner_ct);
+            let outer_ct = outer_res
+                .map_err(|_| DbError::Corruption("TAE3 Cascade outer AES-256-GCM failed".into()))?;
+
+            let mut out = Vec::with_capacity(header_len + outer_ct.len());
+            out.extend_from_slice(&prefix);
+            out.extend_from_slice(&nonce_bytes);
+            out.extend_from_slice(&outer_ct);
+            Ok(out)
+        }
+        CipherSuite::SivXChaCha20Blake3 => {
+            let salt = csprng_128bit_salt()?;
+            encrypt_siv_with_salt(kid, master_key, aad, plaintext, salt)
+        }
+        CipherSuite::AppleDataProtectionHybrid => {
+            let kdf = suite.default_kdf();
+            let prefix = build_tae3_prefix(suite, kdf, 0, kid);
+            let nonce_bytes = csprng_192bit_nonce()?;
+
+            let header_len = TAE3_PREFIX_LEN + 24;
+            let mut wrap_aad = Vec::with_capacity(header_len + aad.len());
+            wrap_aad.extend_from_slice(&prefix);
+            wrap_aad.extend_from_slice(&nonce_bytes);
+            wrap_aad.extend_from_slice(aad);
+
+            // 1. Fresh random 256-bit ephemeral per-block File DEK
+            let mut ephemeral_dek = generate_random_key()?;
+
+            // 2. Wrap ephemeral DEK with master/class key via HKDF-SHA512 + AES-256-GCM
+            let mut wrap_kek = hkdf_sha512_derive_256(
+                master_key,
+                &nonce_bytes,
+                b"trajectdb-tae3-apple-dp-wrap-v1",
+            );
+            let wrap_cipher_res = Aes256Gcm::new_from_slice(&wrap_kek);
+            zeroize_bytes(&mut wrap_kek);
+            let wrap_cipher = match wrap_cipher_res {
+                Ok(c) => c,
+                Err(e) => {
+                    zeroize_bytes(&mut ephemeral_dek);
+                    return Err(DbError::Corruption(format!(
+                        "Apple Data Protection wrap AES-256-GCM init failed: {e}"
+                    )));
+                }
+            };
+            let wrapped_dek = match wrap_cipher.encrypt(
+                Nonce::from_slice(&nonce_bytes[..12]),
+                Payload {
+                    msg: &ephemeral_dek,
+                    aad: &wrap_aad,
+                },
+            ) {
+                Ok(w) => w,
+                Err(_) => {
+                    zeroize_bytes(&mut ephemeral_dek);
+                    return Err(DbError::Corruption(
+                        "Apple Data Protection ephemeral DEK wrap failed".into(),
+                    ));
+                }
+            };
+            debug_assert_eq!(wrapped_dek.len(), APPLE_WRAPPED_DEK_LEN);
+
+            // 3. Encrypt payload with ephemeral DEK via XChaCha20-Poly1305 (192-bit nonce),
+            //    binding header + wrapped_dek + caller AAD into the payload MAC!
+            let mut payload_aad =
+                Vec::with_capacity(header_len + wrapped_dek.len() + aad.len());
+            payload_aad.extend_from_slice(&prefix);
+            payload_aad.extend_from_slice(&nonce_bytes);
+            payload_aad.extend_from_slice(&wrapped_dek);
+            payload_aad.extend_from_slice(aad);
+
+            let payload_ct =
+                xchacha20_poly1305_encrypt(&ephemeral_dek, &nonce_bytes, &payload_aad, plaintext);
+            // Volatile-zeroize ephemeral per-block DEK immediately!
+            zeroize_bytes(&mut ephemeral_dek);
+
+            let mut out = Vec::with_capacity(header_len + wrapped_dek.len() + payload_ct.len());
+            out.extend_from_slice(&prefix);
+            out.extend_from_slice(&nonce_bytes);
+            out.extend_from_slice(&wrapped_dek);
+            out.extend_from_slice(&payload_ct);
+            Ok(out)
+        }
+    }
+}
+
+fn decrypt_tae3(master_key: &[u8; 32], aad: &[u8], sealed: &[u8]) -> Result<Vec<u8>> {
+    let (suite, kdf, flags, _kid, nonce_len) = parse_tae3_header(sealed).ok_or_else(|| {
+        DbError::Corruption("invalid or truncated TAE3 multi-cipher envelope header".into())
+    })?;
+    if flags != 0 {
+        return Err(DbError::Corruption(format!(
+            "unsupported or tampered TAE3 flags: 0x{flags:04x}"
+        )));
+    }
+    if kdf != suite.default_kdf() {
+        return Err(DbError::Corruption(format!(
+            "TAE3 KDF downgrade/mismatch for {}: got {}, expected {}",
+            suite.as_str(),
+            kdf.as_str(),
+            suite.default_kdf().as_str()
+        )));
+    }
+    let header_len = TAE3_PREFIX_LEN + nonce_len;
+    let header = &sealed[..header_len];
+    let prefix = &sealed[..TAE3_PREFIX_LEN];
+    let nonce_slice = &sealed[TAE3_PREFIX_LEN..header_len];
+    let body = &sealed[header_len..];
+
+    let mut full_aad = Vec::with_capacity(header_len + aad.len());
+    full_aad.extend_from_slice(header);
+    full_aad.extend_from_slice(aad);
+
+    match suite {
+        CipherSuite::Aes256Gcm => {
+            let mut dek =
+                hkdf_sha512_derive_256(master_key, nonce_slice, b"trajectdb-tae3-aes256gcm");
+            let cipher_res = Aes256Gcm::new_from_slice(&dek);
+            zeroize_bytes(&mut dek);
+            let cipher = cipher_res
+                .map_err(|e| DbError::Corruption(format!("AES-256-GCM init failed: {e}")))?;
+            cipher
+                .decrypt(
+                    Nonce::from_slice(nonce_slice),
+                    Payload {
+                        msg: body,
+                        aad: &full_aad,
+                    },
+                )
+                .map_err(|_| {
+                    DbError::Corruption(
+                        "TAE3 AES-256-GCM authentication tag mismatch (tampering, wrong AAD, or wrong key)"
+                            .into(),
+                    )
+                })
+        }
+        CipherSuite::XChaCha20Poly1305 => {
+            let nonce24: [u8; 24] = nonce_slice.try_into().unwrap();
+            let mut dek = blake3_kdf_derive_256(
+                master_key,
+                &nonce24,
+                b"trajectdb-tae3-xchacha20poly1305",
+            );
+            let res = xchacha20_poly1305_decrypt(&dek, &nonce24, &full_aad, body);
+            zeroize_bytes(&mut dek);
+            res
+        }
+        CipherSuite::CascadeAes256GcmXChaCha20 => {
+            let nonce24: [u8; 24] = nonce_slice.try_into().unwrap();
+            let mut k_outer = hkdf_sha512_derive_256(
+                master_key,
+                &nonce24,
+                b"trajectdb-tae3-cascade-outer-aes256gcm",
+            );
+            let cipher_res = Aes256Gcm::new_from_slice(&k_outer);
+            zeroize_bytes(&mut k_outer);
+            let cipher = cipher_res
+                .map_err(|e| DbError::Corruption(format!("Cascade AES-256-GCM init failed: {e}")))?;
+            let mut inner_ct = cipher
+                .decrypt(
+                    Nonce::from_slice(&nonce24[..12]),
+                    Payload {
+                        msg: body,
+                        aad: &full_aad,
+                    },
+                )
+                .map_err(|_| {
+                    DbError::Corruption(
+                        "TAE3 Cascade outer AES-256-GCM authentication failed".into(),
+                    )
+                })?;
+
+            let mut k_inner = blake3_kdf_derive_256(
+                master_key,
+                &nonce24,
+                b"trajectdb-tae3-cascade-inner-xchacha20",
+            );
+            let res = xchacha20_poly1305_decrypt(&k_inner, &nonce24, &full_aad, &inner_ct);
+            zeroize_bytes(&mut k_inner);
+            zeroize_bytes(&mut inner_ct);
+            res
+        }
+        CipherSuite::SivXChaCha20Blake3 => {
+            let header_siv: [u8; 24] = nonce_slice.try_into().unwrap();
+            let mut k_siv =
+                blake3_kdf_derive_256(master_key, prefix, b"trajectdb-tae3-siv-mac-key");
+            let mut k_enc =
+                blake3_kdf_derive_256(master_key, prefix, b"trajectdb-tae3-siv-enc-key");
+
+            let raw_res = xchacha20_poly1305_decrypt(&k_enc, &header_siv, &full_aad, body);
+            zeroize_bytes(&mut k_enc);
+            let mut raw = match raw_res {
+                Ok(r) => r,
+                Err(e) => {
+                    zeroize_bytes(&mut k_siv);
+                    return Err(e);
+                }
+            };
+            if raw.len() < SIV_SALT_LEN {
+                zeroize_bytes(&mut k_siv);
+                zeroize_bytes(&mut raw);
+                return Err(DbError::Corruption(
+                    "TAE3 SIV payload shorter than 16-byte salt".into(),
+                ));
+            }
+            let salt: [u8; SIV_SALT_LEN] = raw[..SIV_SALT_LEN].try_into().unwrap();
+            let pt = &raw[SIV_SALT_LEN..];
+            let expected_siv = compute_siv_24(&k_siv, prefix, aad, pt, &salt);
+            zeroize_bytes(&mut k_siv);
+            if !ct_eq_24(&expected_siv, &header_siv) {
+                zeroize_bytes(&mut raw);
+                return Err(DbError::Corruption(
+                    "TAE3 SIV synthetic-IV recomputation mismatch (tampering or nonce forgery)"
+                        .into(),
+                ));
+            }
+            let out = pt.to_vec();
+            zeroize_bytes(&mut raw);
+            Ok(out)
+        }
+        CipherSuite::AppleDataProtectionHybrid => {
+            let nonce24: [u8; 24] = nonce_slice.try_into().unwrap();
+            if body.len() < APPLE_WRAPPED_DEK_LEN + 16 {
+                return Err(DbError::Corruption(
+                    "TAE3 Apple Data Protection payload truncated".into(),
+                ));
+            }
+            let wrapped_dek = &body[..APPLE_WRAPPED_DEK_LEN];
+            let payload_ct = &body[APPLE_WRAPPED_DEK_LEN..];
+
+            let mut wrap_kek = hkdf_sha512_derive_256(
+                master_key,
+                &nonce24,
+                b"trajectdb-tae3-apple-dp-wrap-v1",
+            );
+            let wrap_cipher_res = Aes256Gcm::new_from_slice(&wrap_kek);
+            zeroize_bytes(&mut wrap_kek);
+            let wrap_cipher = wrap_cipher_res.map_err(|e| {
+                DbError::Corruption(format!("Apple Data Protection unwrap init failed: {e}"))
+            })?;
+            let mut dek_vec = wrap_cipher
+                .decrypt(
+                    Nonce::from_slice(&nonce24[..12]),
+                    Payload {
+                        msg: wrapped_dek,
+                        aad: &full_aad,
+                    },
+                )
+                .map_err(|_| {
+                    DbError::Corruption(
+                        "TAE3 Apple Data Protection wrapped File DEK authentication failed".into(),
+                    )
+                })?;
+            if dek_vec.len() != 32 {
+                zeroize_bytes(&mut dek_vec);
+                return Err(DbError::Corruption(
+                    "TAE3 Apple Data Protection unwrapped File DEK invalid length".into(),
+                ));
+            }
+            let mut ephemeral_dek = [0u8; 32];
+            ephemeral_dek.copy_from_slice(&dek_vec);
+            zeroize_bytes(&mut dek_vec);
+
+            let mut payload_aad =
+                Vec::with_capacity(header_len + wrapped_dek.len() + aad.len());
+            payload_aad.extend_from_slice(header);
+            payload_aad.extend_from_slice(wrapped_dek);
+            payload_aad.extend_from_slice(aad);
+
+            let res =
+                xchacha20_poly1305_decrypt(&ephemeral_dek, &nonce24, &payload_aad, payload_ct);
+            zeroize_bytes(&mut ephemeral_dek);
+            res
+        }
+    }
+}
+
+/// Encrypt & authenticate `plaintext` bound to `aad` using NIST AES-256-GCM (`TAE2`, `kid = 1`).
+pub fn encrypt_aead(master_key: &[u8; 32], aad: &[u8], plaintext: &[u8]) -> Result<Vec<u8>> {
+    encrypt_aead_with_kid(1, master_key, aad, plaintext)
+}
+
+/// Encrypt & authenticate `plaintext` bound to `aad` using NIST AES-256-GCM (`TAE2`) tagged with explicit `kid`.
+pub fn encrypt_aead_with_kid(
+    kid: u32,
+    master_key: &[u8; 32],
+    aad: &[u8],
+    plaintext: &[u8],
+) -> Result<Vec<u8>> {
+    let nonce_bytes = csprng_96bit_nonce()?;
+    let mut dek = hkdf_derive_256(master_key, &nonce_bytes, b"trajectdb-tae2-aes256gcm");
+    let cipher_res = Aes256Gcm::new_from_slice(&dek);
+    zeroize_bytes(&mut dek);
+    let cipher = cipher_res
+        .map_err(|e| DbError::Corruption(format!("AES-256-GCM init failed: {e}")))?;
+    let nonce = Nonce::from_slice(&nonce_bytes);
+
+    // Bind magic + kid + caller AAD into GCM authenticated additional data so kid cannot be tampered!
+    let mut full_aad = Vec::with_capacity(8 + aad.len());
+    full_aad.extend_from_slice(AEAD_MAGIC_V2);
+    full_aad.extend_from_slice(&kid.to_le_bytes());
+    full_aad.extend_from_slice(aad);
+
+    let ct_and_tag = cipher
+        .encrypt(
+            nonce,
+            Payload {
+                msg: plaintext,
+                aad: &full_aad,
+            },
+        )
+        .map_err(|_| DbError::Corruption("AES-256-GCM encryption failed".into()))?;
+
+    let mut out = Vec::with_capacity(TAE2_HEADER_LEN + ct_and_tag.len());
+    out.extend_from_slice(AEAD_MAGIC_V2);
+    out.extend_from_slice(&kid.to_le_bytes());
+    out.extend_from_slice(&nonce_bytes);
+    out.extend_from_slice(&ct_and_tag);
+    Ok(out)
+}
+
+/// Verify authentication tag & decrypt `TAE3` (multi-cipher), `TAE2` (NIST AES-256-GCM),
+/// or legacy `TAE1` envelope.
+pub fn decrypt_aead(master_key: &[u8; 32], aad: &[u8], sealed: &[u8]) -> Result<Vec<u8>> {
+    if sealed.len() >= 4 && &sealed[0..4] == AEAD_MAGIC_V3 {
+        decrypt_tae3(master_key, aad, sealed)
+    } else if sealed.len() >= TAE2_MIN_LEN && &sealed[0..4] == AEAD_MAGIC_V2 {
+        let kid = u32::from_le_bytes(sealed[4..8].try_into().unwrap());
+        let nonce_bytes: [u8; 12] = sealed[8..20].try_into().unwrap();
+        let ct_and_tag = &sealed[20..];
+
+        let mut dek = hkdf_derive_256(master_key, &nonce_bytes, b"trajectdb-tae2-aes256gcm");
+        let cipher_res = Aes256Gcm::new_from_slice(&dek);
+        zeroize_bytes(&mut dek);
+        let cipher = cipher_res
+            .map_err(|e| DbError::Corruption(format!("AES-256-GCM init failed: {e}")))?;
+        let nonce = Nonce::from_slice(&nonce_bytes);
+
+        let mut full_aad = Vec::with_capacity(8 + aad.len());
+        full_aad.extend_from_slice(AEAD_MAGIC_V2);
+        full_aad.extend_from_slice(&kid.to_le_bytes());
+        full_aad.extend_from_slice(aad);
+
+        cipher
+            .decrypt(
+                nonce,
+                Payload {
+                    msg: ct_and_tag,
+                    aad: &full_aad,
+                },
+            )
+            .map_err(|_| {
+                DbError::Corruption(
+                    "AES-256-GCM authentication tag mismatch (tampering, wrong AAD, or wrong key)"
+                        .into(),
+                )
+            })
+    } else if sealed.len() >= 4 + 16 + 32 && &sealed[0..4] == AEAD_MAGIC_V1 {
+        decrypt_legacy_tae1(master_key, aad, sealed)
+    } else {
+        Err(DbError::Corruption(
+            "invalid AEAD envelope (expected TAE3, TAE2 AES-256-GCM, or TAE1)".into(),
+        ))
+    }
+}
+
+/// Thread-safe KMS Envelope `KeyRing` supporting zero-downtime live key rotation,
+/// multi-cipher cryptographic agility (`TAE3` + `TAE2`), and DEK wrapping.
+/// - All new writes encrypt under `active_kid` using the configured `CipherSuite`
+///   (`TAE2` for default `Aes256Gcm`, `TAE3` for all agile suites).
+/// - Reads inspect the exact `kid` and `CipherSuite` embedded in each envelope header, seamlessly
+///   decrypting historical segments/WAL frames encrypted under older keys or prior cipher suites!
+#[derive(Clone)]
+pub struct KeyRing {
+    inner: Arc<RwLock<KeyRingInner>>,
+}
+
+struct NamedKeySlot {
+    active_kid: u32,
+    cipher_suite: CipherSuite,
+    keys: HashMap<u32, [u8; 32]>,
+}
+
+impl Drop for NamedKeySlot {
+    fn drop(&mut self) {
+        for key in self.keys.values_mut() {
+            zeroize_bytes(key);
+        }
+    }
+}
+
+struct KeyRingInner {
+    active_kid: u32,
+    cipher_suite: CipherSuite,
+    keys: HashMap<u32, [u8; 32]>,
+    named: HashMap<String, NamedKeySlot>,
+}
+
+impl Drop for KeyRingInner {
+    fn drop(&mut self) {
+        for key in self.keys.values_mut() {
+            zeroize_bytes(key);
+        }
+    }
+}
+
+fn named_key_aad(name: &str, aad: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(6 + 4 + name.len() + aad.len());
+    out.extend_from_slice(b"named:");
+    out.extend_from_slice(&(name.len() as u32).to_le_bytes());
+    out.extend_from_slice(name.as_bytes());
+    out.extend_from_slice(aad);
+    out
+}
+
+impl std::fmt::Debug for KeyRing {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (active, count, named_count, suite) = self
+            .inner
+            .read()
+            .map(|g| (g.active_kid, g.keys.len(), g.named.len(), g.cipher_suite))
+            .unwrap_or((0, 0, 0, CipherSuite::Aes256Gcm));
+        f.debug_struct("KeyRing")
+            .field("active_kid", &active)
+            .field("cipher_suite", &suite)
+            .field("key_count", &count)
+            .field("named_key_count", &named_count)
+            .finish()
+    }
+}
+
+impl KeyRing {
+    pub fn new(initial_kid: u32, initial_key: [u8; 32]) -> Self {
+        let mut keys = HashMap::new();
+        keys.insert(initial_kid, initial_key);
+        Self {
+            inner: Arc::new(RwLock::new(KeyRingInner {
+                active_kid: initial_kid,
+                cipher_suite: CipherSuite::Aes256Gcm,
+                keys,
+                named: HashMap::new(),
+            })),
+        }
+    }
+
+    /// Builder: configure the active `CipherSuite` on this `KeyRing`.
+    pub fn with_cipher_suite(self, suite: CipherSuite) -> Self {
+        if let Ok(mut g) = self.inner.write() {
+            g.cipher_suite = suite;
+        }
+        self
+    }
+
+    /// Live-switch the active `CipherSuite` for future writes without rewriting historical envelopes!
+    pub fn set_cipher_suite(&self, suite: CipherSuite) -> Result<()> {
+        let mut g = self
+            .inner
+            .write()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        g.cipher_suite = suite;
+        Ok(())
+    }
+
+    /// Return the active `CipherSuite` configured on this `KeyRing`.
+    pub fn cipher_suite(&self) -> CipherSuite {
+        self.inner
+            .read()
+            .map(|g| g.cipher_suite)
+            .unwrap_or(CipherSuite::Aes256Gcm)
+    }
+
+    /// Create an empty vault-only `KeyRing` (for per-column named KMS keys without whole-DB TDE).
+    pub fn new_named_vault_only() -> Self {
+        Self {
+            inner: Arc::new(RwLock::new(KeyRingInner {
+                active_kid: 0,
+                cipher_suite: CipherSuite::Aes256Gcm,
+                keys: HashMap::new(),
+                named: HashMap::new(),
+            })),
+        }
+    }
+
+    /// True if a whole-database master key (`active_kid >= 1`) is configured on this `KeyRing`.
+    pub fn has_master_key(&self) -> bool {
+        self.inner
+            .read()
+            .map(|g| g.active_kid >= 1 && g.keys.contains_key(&g.active_kid))
+            .unwrap_or(false)
+    }
+
+    /// Return the total number of master key versions currently loaded (active + historical).
+    pub fn master_key_count(&self) -> usize {
+        self.inner.read().map(|g| g.keys.len()).unwrap_or(0)
+    }
+
+    /// Immediately volatile-zeroize and evict all master & named keys from RAM (Apple Class A lock).
+    /// Every subsequent encrypt/decrypt on this `KeyRing` (and all its clones) fails closed until unlocked.
+    pub fn lock_and_zeroize(&self) -> Result<()> {
+        let mut g = self
+            .inner
+            .write()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        for key in g.keys.values_mut() {
+            zeroize_bytes(key);
+        }
+        g.keys.clear();
+        g.active_kid = 0;
+        for (_, mut slot) in g.named.drain() {
+            for key in slot.keys.values_mut() {
+                zeroize_bytes(key);
+            }
+            slot.keys.clear();
+        }
+        Ok(())
+    }
+
+    /// Restore a master key `(kid, key)` into a previously locked `KeyRing` (unlocking it).
+    pub fn restore_master_key(&self, kid: u32, key: [u8; 32]) -> Result<()> {
+        if kid == 0 {
+            return Err(DbError::InvalidArgument(
+                "KMS key ID 0 is reserved for legacy TAE1 envelopes; use kid >= 1".into(),
+            ));
+        }
+        let mut g = self
+            .inner
+            .write()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        g.keys.insert(kid, key);
+        g.active_kid = kid;
+        Ok(())
+    }
+
+    /// Snapshot the currently active master key into an isolated standalone `KeyRing` handle
+    /// (used for Apple Class B `CompleteUnlessOpen` open sessions that survive lock until dropped).
+    pub fn snapshot_active_key(&self) -> Result<Self> {
+        let g = self
+            .inner
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        let active_key = *g
+            .keys
+            .get(&g.active_kid)
+            .ok_or_else(|| DbError::PermissionDenied("active KMS key missing or locked".into()))?;
+        Ok(Self::new(g.active_kid, active_key).with_cipher_suite(g.cipher_suite))
+    }
+
+    /// Register a new named KMS key (e.g. for per-column or per-tenant encryption) at `kid = 1`
+    /// using default `CipherSuite::Aes256Gcm`.
+    pub fn register_named_key(&self, name: &str, key: [u8; 32]) -> Result<u32> {
+        self.register_named_key_with_cipher(name, key, CipherSuite::Aes256Gcm)
+    }
+
+    /// Register a new named KMS key at `kid = 1` pinned to an explicit `CipherSuite`.
+    pub fn register_named_key_with_cipher(
+        &self,
+        name: &str,
+        key: [u8; 32],
+        suite: CipherSuite,
+    ) -> Result<u32> {
+        let clean = validate_named_key_name(name)?;
+        let mut g = self
+            .inner
+            .write()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        if g.named.contains_key(&clean) {
+            return Err(DbError::InvalidArgument(format!(
+                "encryption key '{clean}' already exists; use ROTATE ENCRYPTION KEY to rotate"
+            )));
+        }
+        let mut keys = HashMap::new();
+        keys.insert(1, key);
+        g.named.insert(
+            clean,
+            NamedKeySlot {
+                active_kid: 1,
+                cipher_suite: suite,
+                keys,
+            },
+        );
+        Ok(1)
+    }
+
+    /// Return the configured `CipherSuite` for named KMS key `name`.
+    pub fn named_key_cipher(&self, name: &str) -> Result<CipherSuite> {
+        let clean = validate_named_key_name(name)?;
+        let g = self
+            .inner
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        let slot = g.named.get(&clean).ok_or_else(|| {
+            DbError::NotFound(format!("encryption key '{clean}' not found"))
+        })?;
+        Ok(slot.cipher_suite)
+    }
+
+    /// Rotate an existing named KMS key to `active_kid + 1`, retaining prior versions for decryption.
+    pub fn rotate_named_key(&self, name: &str, new_key: [u8; 32]) -> Result<u32> {
+        let clean = validate_named_key_name(name)?;
+        let mut g = self
+            .inner
+            .write()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        let slot = g.named.get_mut(&clean).ok_or_else(|| {
+            DbError::NotFound(format!("encryption key '{clean}' not found"))
+        })?;
+        let next_kid = slot.active_kid.checked_add(1).ok_or_else(|| {
+            DbError::InvalidArgument(format!("encryption key '{clean}' kid overflow"))
+        })?;
+        slot.keys.insert(next_kid, new_key);
+        slot.active_kid = next_kid;
+        Ok(next_kid)
+    }
+
+    /// Cryptographically shred a named KMS key: volatile-zeroizes all versions and removes it.
+    /// Any data encrypted under this key becomes permanently unrecoverable in <1 ms!
+    pub fn shred_named_key(&self, name: &str) -> Result<bool> {
+        let clean = validate_named_key_name(name)?;
+        let mut g = self
+            .inner
+            .write()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        Ok(g.named.remove(&clean).is_some())
+    }
+
+    /// Check whether a named KMS key is currently loaded (not missing or shredded).
+    pub fn has_named_key(&self, name: &str) -> Result<bool> {
+        let clean = validate_named_key_name(name)?;
+        let g = self
+            .inner
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        Ok(g.named.contains_key(&clean))
+    }
+
+    /// List all registered named KMS keys (metadata only — never returns raw key bytes).
+    pub fn list_named_keys(&self) -> Result<Vec<NamedKeyInfo>> {
+        let g = self
+            .inner
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        let mut out: Vec<NamedKeyInfo> = g
+            .named
+            .iter()
+            .map(|(name, slot)| NamedKeyInfo {
+                name: name.clone(),
+                active_kid: slot.active_kid,
+                key_count: slot.keys.len(),
+                cipher_suite: slot.cipher_suite,
+            })
+            .collect();
+        out.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(out)
+    }
+
+    /// Encrypt `plaintext` under named KMS key `name` with domain-separated AAD.
+    pub fn encrypt_named(&self, name: &str, aad: &[u8], plaintext: &[u8]) -> Result<Vec<u8>> {
+        let clean = validate_named_key_name(name)?;
+        let (kid, suite, mut key) = {
+            let g = self
+                .inner
+                .read()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            let slot = g.named.get(&clean).ok_or_else(|| {
+                DbError::PermissionDenied(format!(
+                    "encryption key '{clean}' not found or cryptographically shredded"
+                ))
+            })?;
+            let k = *slot.keys.get(&slot.active_kid).ok_or_else(|| {
+                DbError::Corruption(format!("active version missing for encryption key '{clean}'"))
+            })?;
+            (slot.active_kid, slot.cipher_suite, k)
+        };
+        let bound_aad = named_key_aad(&clean, aad);
+        let res = if suite == CipherSuite::Aes256Gcm {
+            encrypt_aead_with_kid(kid, &key, &bound_aad, plaintext)
+        } else {
+            encrypt_aead_with_suite(kid, suite, &key, &bound_aad, plaintext)
+        };
+        zeroize_bytes(&mut key);
+        res
+    }
+
+    /// Decrypt `sealed` under named KMS key `name` using the `kid` & `CipherSuite` embedded in the header.
+    pub fn decrypt_named(&self, name: &str, aad: &[u8], sealed: &[u8]) -> Result<Vec<u8>> {
+        let clean = validate_named_key_name(name)?;
+        let kid = envelope_key_id(sealed)
+            .ok_or_else(|| DbError::Corruption("invalid AEAD envelope header".into()))?;
+        if kid == 0 {
+            return Err(DbError::Corruption(
+                "named encryption key envelopes require TAE2/TAE3 kid >= 1".into(),
+            ));
+        }
+        let mut key = {
+            let g = self
+                .inner
+                .read()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            let slot = g.named.get(&clean).ok_or_else(|| {
+                DbError::PermissionDenied(format!(
+                    "encryption key '{clean}' not found or cryptographically shredded"
+                ))
+            })?;
+            *slot.keys.get(&kid).ok_or_else(|| {
+                DbError::PermissionDenied(format!(
+                    "encryption key '{clean}' version {kid} not found or shredded"
+                ))
+            })?
+        };
+        let bound_aad = named_key_aad(&clean, aad);
+        let res = decrypt_aead(&key, &bound_aad, sealed);
+        zeroize_bytes(&mut key);
+        res
+    }
+
+    /// Seal all named KMS keys into an authenticated AEAD vault blob using the master key.
+    pub fn export_named_keys_sealed(&self) -> Result<Vec<u8>> {
+        use crate::codec::json::JsonValue;
+        use std::collections::BTreeMap;
+        let payload_json = {
+            let g = self
+                .inner
+                .read()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            let mut root = BTreeMap::new();
+            for (name, slot) in &g.named {
+                let mut sm = BTreeMap::new();
+                sm.insert("active_kid".into(), JsonValue::Int(slot.active_kid as i64));
+                sm.insert(
+                    "cipher".into(),
+                    JsonValue::String(slot.cipher_suite.as_str().into()),
+                );
+                let mut kmap = BTreeMap::new();
+                for (&kid, key_bytes) in &slot.keys {
+                    kmap.insert(
+                        kid.to_string(),
+                        JsonValue::String(crate::codec::base64::hex_encode(key_bytes)),
+                    );
+                }
+                sm.insert("keys".into(), JsonValue::Object(kmap));
+                root.insert(name.clone(), JsonValue::Object(sm));
+            }
+            JsonValue::Object(root).to_canonical_string()
+        };
+        let mut pt = payload_json.into_bytes();
+        let res = self.encrypt(b"trajectdb-kms-named-keys-vault-v1", &pt);
+        zeroize_bytes(&mut pt);
+        res
+    }
+
+    /// Unseal and load named KMS keys from a sealed vault blob using the master key.
+    pub fn import_named_keys_sealed(&self, sealed: &[u8]) -> Result<usize> {
+        let mut pt = self.decrypt(b"trajectdb-kms-named-keys-vault-v1", sealed)?;
+        let parsed = std::str::from_utf8(&pt)
+            .map_err(|_| DbError::Corruption("invalid UTF-8 in sealed KMS named-key vault".into()))
+            .and_then(crate::codec::json::parse);
+        zeroize_bytes(&mut pt);
+        let val = parsed?;
+        let Some(obj) = val.as_object() else {
+            return Err(DbError::Corruption(
+                "sealed KMS named-key vault must be a JSON object".into(),
+            ));
+        };
+        let mut loaded = HashMap::with_capacity(obj.len());
+        for (name, entry) in obj {
+            let clean = validate_named_key_name(name)?;
+            let active_kid = entry
+                .get("active_kid")
+                .and_then(|x| x.as_u64())
+                .ok_or_else(|| DbError::Corruption("KMS vault entry missing active_kid".into()))?
+                as u32;
+            if active_kid == 0 {
+                return Err(DbError::Corruption("KMS vault active_kid must be >= 1".into()));
+            }
+            let cipher_suite = match entry.get("cipher").and_then(|x| x.as_str()) {
+                Some(cs) => CipherSuite::parse(cs)?,
+                None => CipherSuite::Aes256Gcm,
+            };
+            let Some(kmap) = entry.get("keys").and_then(|x| x.as_object()) else {
+                return Err(DbError::Corruption("KMS vault entry missing keys".into()));
+            };
+            let mut keys = HashMap::with_capacity(kmap.len());
+            for (ks, kv) in kmap {
+                let kid: u32 = ks.parse().map_err(|_| {
+                    DbError::Corruption(format!("invalid KMS vault kid '{ks}'"))
+                })?;
+                if kid == 0 {
+                    return Err(DbError::Corruption("KMS vault kid 0 is reserved".into()));
+                }
+                let hex = kv
+                    .as_str()
+                    .ok_or_else(|| DbError::Corruption("KMS vault key must be hex string".into()))?;
+                let mut raw = crate::codec::base64::hex_decode(hex.trim())?;
+                if raw.len() != 32 {
+                    zeroize_bytes(&mut raw);
+                    return Err(DbError::Corruption("KMS vault key must be 32 bytes".into()));
+                }
+                let mut arr = [0u8; 32];
+                arr.copy_from_slice(&raw);
+                zeroize_bytes(&mut raw);
+                keys.insert(kid, arr);
+            }
+            if !keys.contains_key(&active_kid) {
+                return Err(DbError::Corruption(format!(
+                    "KMS vault active_kid {active_kid} missing for '{clean}'"
+                )));
+            }
+            loaded.insert(
+                clean,
+                NamedKeySlot {
+                    active_kid,
+                    cipher_suite,
+                    keys,
+                },
+            );
+        }
+        let count = loaded.len();
+        let mut g = self
+            .inner
+            .write()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        g.named = loaded;
+        Ok(count)
+    }
+
+    pub fn active_kid(&self) -> Result<u32> {
+        Ok(self
+            .inner
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?
+            .active_kid)
+    }
+
+    /// Rotate to a new active KEK/master key (`new_kid`) while retaining all previous keys for decryption.
+    /// Rejects `new_kid == 0` (reserved for legacy `TAE1`) and rejects overwriting any existing live key ID!
+    pub fn rotate(&self, new_kid: u32, new_key: [u8; 32]) -> Result<()> {
+        if new_kid == 0 {
+            return Err(DbError::InvalidArgument(
+                "KMS key ID 0 is reserved for legacy TAE1 envelopes; use kid >= 1".into(),
+            ));
+        }
+        let mut g = self
+            .inner
+            .write()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        if g.keys.contains_key(&new_kid) {
+            return Err(DbError::InvalidArgument(format!(
+                "KMS key ID {new_kid} already exists; refusing to overwrite a live key"
+            )));
+        }
+        g.keys.insert(new_kid, new_key);
+        g.active_kid = new_kid;
+        Ok(())
+    }
+
+    /// Retire/revoke an old key ID (cannot retire the currently active key!).
+    pub fn retire_key(&self, kid: u32) -> Result<bool> {
+        let mut g = self
+            .inner
+            .write()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        if g.active_kid == kid {
+            return Err(DbError::InvalidArgument(
+                "cannot retire currently active KMS key; rotate to a new key first".into(),
+            ));
+        }
+        if let Some(mut old) = g.keys.remove(&kid) {
+            zeroize_bytes(&mut old);
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
+    /// Encrypt under the current `active_kid` using the configured `CipherSuite`
+    /// (`TAE2` for default `Aes256Gcm`, `TAE3` for agile suites).
+    pub fn encrypt(&self, aad: &[u8], plaintext: &[u8]) -> Result<Vec<u8>> {
+        let (kid, suite, mut key) = {
+            let g = self
+                .inner
+                .read()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            let k = *g
+                .keys
+                .get(&g.active_kid)
+                .ok_or_else(|| DbError::Corruption("active KMS key missing or locked".into()))?;
+            (g.active_kid, g.cipher_suite, k)
+        };
+        let res = if suite == CipherSuite::Aes256Gcm {
+            encrypt_aead_with_kid(kid, &key, aad, plaintext)
+        } else {
+            encrypt_aead_with_suite(kid, suite, &key, aad, plaintext)
+        };
+        zeroize_bytes(&mut key);
+        res
+    }
+
+    /// Wrap an optional static 32-byte key into a `KeyRing` with `kid = 1`.
+    pub fn from_optional_key(key: Option<[u8; 32]>) -> Option<Self> {
+        key.map(|k| Self::new(1, k))
+    }
+
+    /// Parse a KMS key ring from either a 64-char hex 256-bit key (assigned `kid = 1`)
+    /// OR a JSON multi-key spec `{"active_kid": 2, "cipher_suite": "CASCADE_AES_XCHACHA", "keys": {"1": "<64-hex>", "2": "<64-hex>"}}`.
+    pub fn parse_spec(spec: &str) -> Result<Self> {
+        let trimmed = spec.trim();
+        if trimmed.starts_with('{') {
+            let v = crate::codec::json::parse(trimmed)?;
+            let active_kid = v
+                .get("active_kid")
+                .and_then(|x| x.as_u64())
+                .ok_or_else(|| DbError::InvalidArgument("KMS JSON missing active_kid".into()))?
+                as u32;
+            if active_kid == 0 {
+                return Err(DbError::InvalidArgument("KMS active_kid must be >= 1".into()));
+            }
+            let cipher_suite = match v
+                .get("cipher_suite")
+                .or_else(|| v.get("cipher"))
+                .and_then(|x| x.as_str())
+            {
+                Some(cs) => CipherSuite::parse(cs)?,
+                None => CipherSuite::Aes256Gcm,
+            };
+            let Some(crate::codec::json::JsonValue::Object(kmap)) = v.get("keys") else {
+                return Err(DbError::InvalidArgument("KMS JSON missing keys map".into()));
+            };
+            let mut keys = HashMap::new();
+            for (ks, kv) in kmap {
+                let kid: u32 = ks.parse().map_err(|_| {
+                    DbError::InvalidArgument(format!("invalid KMS key id '{ks}'"))
+                })?;
+                if kid == 0 {
+                    return Err(DbError::InvalidArgument("KMS key id 0 is reserved".into()));
+                }
+                let hex = kv
+                    .as_str()
+                    .ok_or_else(|| DbError::InvalidArgument("KMS key value must be hex string".into()))?;
+                let mut bytes = crate::codec::base64::hex_decode(hex.trim())?;
+                if bytes.len() != 32 {
+                    zeroize_bytes(&mut bytes);
+                    return Err(DbError::InvalidArgument(format!(
+                        "KMS key {kid} must be 32 bytes (64 hex chars), got {}",
+                        bytes.len()
+                    )));
+                }
+                let mut arr = [0u8; 32];
+                arr.copy_from_slice(&bytes);
+                zeroize_bytes(&mut bytes);
+                keys.insert(kid, arr);
+            }
+            if !keys.contains_key(&active_kid) {
+                return Err(DbError::InvalidArgument(format!(
+                    "KMS active_kid {active_kid} not present in keys map"
+                )));
+            }
+            return Ok(Self {
+                inner: Arc::new(RwLock::new(KeyRingInner {
+                    active_kid,
+                    cipher_suite,
+                    keys,
+                    named: HashMap::new(),
+                })),
+            });
+        }
+        let mut raw = crate::codec::base64::hex_decode(trimmed)?;
+        if raw.len() != 32 {
+            zeroize_bytes(&mut raw);
+            return Err(DbError::InvalidArgument(format!(
+                "KMS hex key must be 32 bytes (64 hex chars), got {}",
+                raw.len()
+            )));
+        }
+        let mut arr = [0u8; 32];
+        arr.copy_from_slice(&raw);
+        zeroize_bytes(&mut raw);
+        Ok(Self::new(1, arr))
+    }
+
+    /// Load a KMS key ring from a mounted Kubernetes Secret file.
+    pub fn from_file(path: impl AsRef<std::path::Path>) -> Result<Self> {
+        let text = std::fs::read_to_string(path)?;
+        Self::parse_spec(&text)
+    }
+
+    /// Decrypt any `TAE3`, `TAE2`, or legacy `TAE1` envelope using the exact `kid` & `CipherSuite`
+    /// stored in its header!
+    pub fn decrypt(&self, aad: &[u8], sealed: &[u8]) -> Result<Vec<u8>> {
+        let kid = envelope_key_id(sealed)
+            .ok_or_else(|| DbError::Corruption("invalid AEAD envelope header".into()))?;
+        let mut key = {
+            let g = self
+                .inner
+                .read()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            if kid == 0 {
+                // Legacy TAE1 envelope -> try kid 1 or active_kid
+                *g.keys
+                    .get(&1)
+                    .or_else(|| g.keys.get(&g.active_kid))
+                    .ok_or_else(|| DbError::Corruption("no KMS key available for legacy TAE1".into()))?
+            } else {
+                *g.keys.get(&kid).ok_or_else(|| {
+                    DbError::Corruption(format!("KMS key_id {kid} not found in KeyRing (or locked)"))
+                })?
+            }
+        };
+        let res = decrypt_aead(&key, aad, sealed);
+        zeroize_bytes(&mut key);
+        res
+    }
+
+    /// Wrap a per-file Data Encryption Key (DEK) with the active KEK (envelope encryption pattern).
+    pub fn wrap_dek(&self, dek: &[u8; 32], context: &[u8]) -> Result<Vec<u8>> {
+        self.encrypt(context, dek)
+    }
+
+    /// Unwrap a previously wrapped 256-bit DEK.
+    pub fn unwrap_dek(&self, wrapped: &[u8], context: &[u8]) -> Result<[u8; 32]> {
+        let mut raw = self.decrypt(context, wrapped)?;
+        if raw.len() != 32 {
+            zeroize_bytes(&mut raw);
+            return Err(DbError::Corruption("unwrapped DEK has invalid length".into()));
+        }
+        let mut dek = [0u8; 32];
+        dek.copy_from_slice(&raw);
+        zeroize_bytes(&mut raw);
+        Ok(dek)
+    }
+
+    /// Re-encrypt an envelope from an older key ID or cipher suite onto the current active key ID & cipher suite.
+    pub fn rewrap_envelope(&self, aad: &[u8], sealed: &[u8]) -> Result<Vec<u8>> {
+        let mut pt = self.decrypt(aad, sealed)?;
+        let res = self.encrypt(aad, &pt);
+        zeroize_bytes(&mut pt);
+        res
+    }
+}
+
+// ---- Legacy TAE1 decryptor for seamless migration compatibility ----
+
+fn legacy_derive_subkey(master_key: &[u8; 32], domain: &[u8]) -> [u8; 32] {
+    let mut h = Blake3Hasher::new();
+    h.update(b"trajectdb-aead-v2-subkey:");
+    h.update(&(domain.len() as u32).to_le_bytes());
+    h.update(domain);
+    h.update(master_key);
+    h.finalize()
+}
+
+fn legacy_keystream_xor(enc_key: &[u8; 32], nonce: &[u8; 16], input: &[u8]) -> Vec<u8> {
+    let mut out = vec![0u8; input.len()];
+    let mut block_idx = 0u64;
+    let mut offset = 0usize;
+    while offset < input.len() {
+        let mut h = Blake3Hasher::new();
+        h.update(b"trajectdb-aead-v2-ks:");
+        h.update(enc_key);
+        h.update(nonce);
+        h.update(&block_idx.to_le_bytes());
+        let mask = h.finalize();
+        let take = (input.len() - offset).min(32);
+        for i in 0..take {
+            out[offset + i] = input[offset + i] ^ mask[i];
+        }
+        offset += take;
+        block_idx += 1;
+    }
+    out
+}
+
+fn legacy_compute_mac(
+    mac_key: &[u8; 32],
+    nonce: &[u8; 16],
+    aad: &[u8],
+    ciphertext: &[u8],
+) -> [u8; 32] {
+    let mut h = Blake3Hasher::new();
+    h.update(b"trajectdb-aead-v2-mac:");
+    h.update(mac_key);
+    h.update(nonce);
+    h.update(&(aad.len() as u64).to_le_bytes());
+    h.update(aad);
+    h.update(&(ciphertext.len() as u64).to_le_bytes());
+    h.update(ciphertext);
+    h.finalize()
+}
+
+#[inline(never)]
+fn ct_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
+    let mut diff = 0u8;
+    for i in 0..32 {
+        diff |= std::hint::black_box(a[i] ^ b[i]);
+    }
+    std::hint::black_box(diff) == 0
+}
+
+fn decrypt_legacy_tae1(master_key: &[u8; 32], aad: &[u8], sealed: &[u8]) -> Result<Vec<u8>> {
+    let nonce: [u8; 16] = sealed[4..20].try_into().unwrap();
+    let ct_end = sealed.len() - 32;
+    let ciphertext = &sealed[20..ct_end];
+    let tag: [u8; 32] = sealed[ct_end..].try_into().unwrap();
+
+    let mut enc_key = legacy_derive_subkey(master_key, b"enc");
+    let mut mac_key = legacy_derive_subkey(master_key, b"mac");
+    let expected = legacy_compute_mac(&mac_key, &nonce, aad, ciphertext);
+    zeroize_bytes(&mut mac_key);
+    if !ct_eq_32(&expected, &tag) {
+        zeroize_bytes(&mut enc_key);
+        return Err(DbError::Corruption(
+            "legacy TAE1 AEAD authentication tag mismatch".into(),
+        ));
+    }
+    let pt = legacy_keystream_xor(&enc_key, &nonce, ciphertext);
+    zeroize_bytes(&mut enc_key);
+    Ok(pt)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_aead_encrypt_decrypt_and_tamper_rejection() {
+        let key = derive_key_from_secret("frontier-lab-kms-root-key");
+        let pt = b"Confidential agent trajectory with PII & proprietary weights";
+        let aad = b"tenant=openai:seg=42";
+        let sealed = encrypt_aead(&key, aad, pt).unwrap();
+        assert_eq!(&sealed[0..4], b"TAE2");
+        assert_ne!(&sealed[20..20 + pt.len()], pt);
+
+        // Two encryptions of identical plaintext MUST use distinct random CSPRNG nonces!
+        let sealed2 = encrypt_aead(&key, aad, pt).unwrap();
+        assert_ne!(&sealed[8..20], &sealed2[8..20]);
+
+        let dec = decrypt_aead(&key, aad, &sealed).unwrap();
+        assert_eq!(dec, pt);
+
+        // Empty plaintext boundary
+        let empty_sealed = encrypt_aead(&key, aad, b"").unwrap();
+        assert_eq!(empty_sealed.len(), TAE2_MIN_LEN);
+        assert_eq!(decrypt_aead(&key, aad, &empty_sealed).unwrap(), b"");
+
+        // Truncated envelopes must fail
+        assert!(decrypt_aead(&key, aad, &empty_sealed[..TAE2_MIN_LEN - 1]).is_err());
+        assert!(decrypt_aead(&key, aad, b"TAE2").is_err());
+
+        // Tampering with key_id in header must fail GCM auth!
+        let mut tampered_kid = sealed.clone();
+        tampered_kid[4] ^= 0x01;
+        assert!(decrypt_aead(&key, aad, &tampered_kid).is_err());
+
+        // Wrong AAD must fail
+        assert!(decrypt_aead(&key, b"tenant=other:seg=42", &sealed).is_err());
+
+        // Single bit-flip in ciphertext must fail authentication
+        let mut tampered = sealed.clone();
+        tampered[25] ^= 0x01;
+        assert!(decrypt_aead(&key, aad, &tampered).is_err());
+
+        // Wrong key must fail authentication
+        let wrong_key = derive_key_from_secret("wrong-key");
+        assert!(decrypt_aead(&wrong_key, aad, &sealed).is_err());
+
+        // KeyRing live rotation & DEK envelope wrapping!
+        let k1 = generate_random_key().unwrap();
+        let k2 = generate_random_key().unwrap();
+        let kr = KeyRing::new(1, k1);
+        let c1 = kr.encrypt(b"seg:1", b"epoch-1-data").unwrap();
+        assert_eq!(envelope_key_id(&c1), Some(1));
+
+        kr.rotate(2, k2).unwrap();
+        let c2 = kr.encrypt(b"seg:2", b"epoch-2-data").unwrap();
+        assert_eq!(envelope_key_id(&c2), Some(2));
+        // Both old & new envelopes decrypt transparently!
+        assert_eq!(kr.decrypt(b"seg:1", &c1).unwrap(), b"epoch-1-data");
+        assert_eq!(kr.decrypt(b"seg:2", &c2).unwrap(), b"epoch-2-data");
+
+        // Rewrap old envelope onto kid=2 and retire kid=1!
+        let c1_rewrapped = kr.rewrap_envelope(b"seg:1", &c1).unwrap();
+        assert_eq!(envelope_key_id(&c1_rewrapped), Some(2));
+        assert!(kr.retire_key(1).unwrap());
+        assert!(kr.decrypt(b"seg:1", &c1).is_err());
+        assert_eq!(kr.decrypt(b"seg:1", &c1_rewrapped).unwrap(), b"epoch-1-data");
+
+        // DEK wrapping roundtrip
+        let file_dek = generate_random_key().unwrap();
+        let wrapped = kr.wrap_dek(&file_dek, b"file:seg_000001.tseg").unwrap();
+        assert_eq!(
+            kr.unwrap_dek(&wrapped, b"file:seg_000001.tseg").unwrap(),
+            file_dek
+        );
+    }
+}

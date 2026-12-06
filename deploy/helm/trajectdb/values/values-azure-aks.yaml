@@ -1,0 +1,39 @@
+# Azure AKS Production Overlay (S3-Compatible Object Gateway / MinIO + managed-csi-premium)
+# Works seamlessly with Azure Blob via S3Proxy/MinIO Gateway or Cloudflare R2 / AWS S3 cross-cloud.
+# Usage:
+#   helm upgrade --install trajectdb ./deploy/helm/trajectdb \
+#     -n trajectdb --create-namespace \
+#     -f ./deploy/helm/trajectdb/values/values-azure-aks.yaml
+
+objectStore:
+  primary: true
+  uri: "s3://trajectdb-prod-aks"
+  endpoint: "https://s3-gateway.trajectdb.svc.cluster.local:9000"
+  region: "eastus"
+  useIrsa: false
+  credentialsSecret: "trajectdb-s3-creds"
+
+shards:
+  replicas: 6
+  storageClassName: "managed-csi-premium"
+  storageSize: "256Gi"
+  minAvailable: 4
+
+coordinator:
+  replicas: 3
+  hpa:
+    enabled: true
+    minReplicas: 3
+    maxReplicas: 24
+
+compactor:
+  enabled: true
+  replicas: 2
+
+raft:
+  enabled: true
+  replicas: 3
+  storageClassName: "managed-csi-premium"
+
+serviceMonitor:
+  enabled: true

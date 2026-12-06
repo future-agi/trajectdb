@@ -1,0 +1,182 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: trajectdb-coordinator
+  namespace: trajectdb
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: trajectdb-coordinator
+  template:
+    metadata:
+      labels:
+        app: trajectdb-coordinator
+    spec:
+      serviceAccountName: trajectdb-sa
+      terminationGracePeriodSeconds: 60
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: topology.kubernetes.io/zone
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app: trajectdb-coordinator
+      containers:
+        - name: coordinator
+          # Pin to immutable @sha256:<digest> in release CI
+          image: ghcr.io/future-agi/trajectdb:0.3.0
+          imagePullPolicy: IfNotPresent
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          envFrom:
+            - configMapRef:
+                name: trajectdb-config
+          args:
+            - coordinator
+            - --bind
+            - 0.0.0.0:4318
+            - --health-bind
+            - 0.0.0.0:8081
+            - --workers
+            - "32"
+            - --tls-cert
+            - /etc/trajectdb/public-tls/tls.crt
+            - --tls-key
+            - /etc/trajectdb/public-tls/tls.key
+            - --shard-ca
+            - /etc/trajectdb/mesh-tls/ca.crt
+            - --shard-client-cert
+            - /etc/trajectdb/mesh-tls/tls.crt
+            - --shard-client-key
+            - /etc/trajectdb/mesh-tls/tls.key
+            - --raft-ca
+            - /etc/trajectdb/raft-tls/ca.crt
+            - --raft-client-cert
+            - /etc/trajectdb/raft-tls/tls.crt
+            - --raft-client-key
+            - /etc/trajectdb/raft-tls/tls.key
+            - --api-keys-file
+            - /etc/trajectdb/auth/api-keys
+            - --raft-endpoints
+            - "https://trajectdb-raft-0.trajectdb-raft.trajectdb.svc.cluster.local:7001,https://trajectdb-raft-1.trajectdb-raft.trajectdb.svc.cluster.local:7001,https://trajectdb-raft-2.trajectdb-raft.trajectdb.svc.cluster.local:7001"
+            - --drain-secs
+            - "10"
+          ports:
+            - name: https
+              containerPort: 4318
+            - name: health
+              containerPort: 8081
+          resources:
+            requests:
+              cpu: "2"
+              memory: "2Gi"
+            limits:
+              cpu: "2"
+              memory: "2Gi"
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: 8081
+            initialDelaySeconds: 2
+            periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 8081
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          lifecycle:
+            preStop:
+              exec:
+                command: ["/bin/sleep", "10"]
+          volumeMounts:
+            - name: public-tls
+              mountPath: /etc/trajectdb/public-tls
+              readOnly: true
+            - name: mesh-tls
+              mountPath: /etc/trajectdb/mesh-tls
+              readOnly: true
+            - name: raft-tls
+              mountPath: /etc/trajectdb/raft-tls
+              readOnly: true
+            - name: auth
+              mountPath: /etc/trajectdb/auth
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: public-tls
+          secret:
+            secretName: trajectdb-public-tls
+        - name: mesh-tls
+          secret:
+            secretName: trajectdb-mesh-tls
+        - name: raft-tls
+          secret:
+            secretName: trajectdb-raft-client-tls
+        - name: auth
+          secret:
+            secretName: trajectdb-auth
+        - name: tmp
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: trajectdb
+  namespace: trajectdb
+  labels:
+    app: trajectdb-coordinator
+spec:
+  type: ClusterIP
+  selector:
+    app: trajectdb-coordinator
+  ports:
+    - name: https-otlp
+      port: 4318
+      targetPort: 4318
+    - name: health
+      port: 8081
+      targetPort: 8081
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: trajectdb-coordinator-hpa
+  namespace: trajectdb
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: trajectdb-coordinator
+  minReplicas: 2
+  maxReplicas: 20
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: 70
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: trajectdb-coordinator-pdb
+  namespace: trajectdb
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app: trajectdb-coordinator

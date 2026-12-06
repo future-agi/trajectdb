@@ -1,0 +1,29 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "trajectdb.fullname" . }}-config
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "trajectdb.commonLabels" . | nindent 4 }}
+data:
+  TRAJECTDB_WORKERS: {{ .Values.engine.workers | quote }}
+  TRAJECTDB_PG_MAX_CONNS: {{ .Values.engine.pgMaxConns | quote }}
+  TRAJECTDB_DRAIN_SECS: {{ .Values.engine.drainSecs | quote }}
+  TRAJECTDB_BLOCK_CACHE_MB: {{ .Values.engine.blockCacheMb | quote }}
+  TRAJECTDB_MAX_QUERY_MS: {{ .Values.engine.maxQueryMs | quote }}
+  TRAJECTDB_MAX_QUERY_MEMORY_MB: {{ .Values.engine.maxQueryMemoryMb | quote }}
+  TRAJECTDB_RATE_LIMIT_RPS: {{ .Values.engine.rateLimitRps | quote }}
+  TRAJECTDB_OBJECT_STORE: {{ .Values.objectStore.uri | quote }}
+  TRAJECTDB_OBJECT_STORE_PRIMARY: {{ .Values.objectStore.primary | quote }}
+  TRAJECTDB_OBJECT_STORE_PREFIXES: {{ include "trajectdb.shardPrefixes" . | quote }}
+  TRAJECTDB_S3_ENDPOINT: {{ .Values.objectStore.endpoint | quote }}
+  TRAJECTDB_S3_REGION: {{ .Values.objectStore.region | quote }}
+  TRAJECTDB_COMPACT_INTERVAL_SECS: {{ .Values.engine.compactIntervalSecs | quote }}
+  TRAJECTDB_SCRUB_INTERVAL_SECS: {{ .Values.engine.scrubIntervalSecs | quote }}
+  TRAJECTDB_GC_GRACE_SECS: {{ .Values.engine.gcGraceSecs | quote }}
+  TRAJECTDB_KEEP_MANIFESTS: {{ .Values.engine.keepManifests | quote }}
+  TRAJECTDB_SHARDS: {{ include "trajectdb.shardEndpoints" . | quote }}
+  {{- if .Values.raft.enabled }}
+  TRAJECTDB_RAFT_SNI: {{ printf "%s-raft.%s.svc.cluster.local" (include "trajectdb.fullname" .) .Release.Namespace | quote }}
+  TRAJECTDB_RAFT_PEERS: {{ include "trajectdb.raftPeers" . | quote }}
+  {{- end }}

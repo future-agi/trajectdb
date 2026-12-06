@@ -1,0 +1,548 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="color-scheme" content="dark">
+  <title>TrajectDB WASM Playground — Zero-Backend In-Browser Local-AI Database</title>
+  <link rel="stylesheet" href="./playground.css">
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Top Header -->
+    <header class="top-header">
+      <div class="brand-group">
+        <div class="brand-logo" aria-hidden="true">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none">
+            <path d="M4 6.5L12 3L20 6.5V17.5L12 21L4 17.5V6.5Z" stroke="#A78BFA" stroke-width="1.8"/>
+            <path d="M12 3V21M4 6.5L12 10L20 6.5" stroke="#38BDF8" stroke-width="1.6"/>
+            <circle cx="12" cy="10" r="2.2" fill="#10B981"/>
+          </svg>
+        </div>
+        <div class="brand-title-wrap">
+          <h1 class="brand-title">
+            TrajectDB WASM Playground
+            <span class="badge badge-purple mono" id="wasmVersionBadge">loading…</span>
+            <span class="badge badge-emerald">
+              <span class="status-dot loading" id="engineStatusDot"></span>
+              <span id="engineStatusText">Booting trajectdb.wasm</span>
+            </span>
+          </h1>
+          <p class="brand-subtitle">
+            100% client-side Rust → WebAssembly local-AI database · BLAKE3 Merkle-DAG · FastCDC · SQ8+BM25 RRF · Embedded SQL · CRC32C Micro-WAL · Merkle Delta Sync
+          </p>
+        </div>
+      </div>
+      <div class="header-actions">
+        <span class="badge badge-cyan">Zero Backend · Offline-Ready</span>
+        <a class="btn btn-sm" href="../" target="_top">Docs Portal</a>
+      </div>
+    </header>
+
+    <!-- Live Top Telemetry Bar -->
+    <section class="telemetry-bar" aria-label="Live WASM Engine Telemetry">
+      <div class="telemetry-metrics">
+        <div class="metric-tile highlight-purple">
+          <span class="metric-label">WASM Binary</span>
+          <span class="metric-value purple" id="telWasmSize">—</span>
+          <span class="metric-sub mono" id="telWasmSub">Fetching trajectdb.wasm</span>
+        </div>
+        <div class="metric-tile">
+          <span class="metric-label">Active Spans</span>
+          <span class="metric-value" id="telSpans">0</span>
+          <span class="metric-sub mono" id="telEntities">0 nodes · 0 blobs · 0 vecs</span>
+        </div>
+        <div class="metric-tile">
+          <span class="metric-label">Logical → Stored</span>
+          <span class="metric-value cyan" id="telBytesFlow">0 B → 0 B</span>
+          <span class="metric-sub mono" id="telBytesSaved">0.0% space saved</span>
+        </div>
+        <div class="metric-tile highlight-emerald">
+          <span class="metric-label">Universal Dedup Ratio</span>
+          <span class="metric-value emerald" id="telDedupRatio">1.00×</span>
+          <span class="metric-sub mono" id="telChunksSub">0 unique / 0 chunk refs</span>
+        </div>
+        <div class="metric-tile highlight-cyan">
+          <span class="metric-label">.tedge.wal Buffer</span>
+          <span class="metric-value cyan" id="telWalFrames">0 frames</span>
+          <span class="metric-sub mono" id="telWalBytes">0 B · seq 0</span>
+        </div>
+        <div class="metric-tile">
+          <span class="metric-label">KV-Cache Reuse</span>
+          <span class="metric-value emerald" id="telKvReuse">0.0%</span>
+          <span class="metric-sub mono" id="telKvCliffs">0 cache-bust cliffs</span>
+        </div>
+      </div>
+
+      <div class="persistence-strip">
+        <div class="persistence-info">
+          <span class="badge badge-cyan mono" id="storageBackendBadge">Storage: detecting…</span>
+          <span id="persistenceStatusText">No snapshot saved yet · Micro-WAL recording active</span>
+        </div>
+        <div class="persistence-actions">
+          <button type="button" class="btn-cyan btn-sm" id="btnSaveSnapshot">Save Snapshot</button>
+          <button type="button" class="btn-emerald btn-sm" id="btnCheckpointWal">Checkpoint WAL</button>
+          <button type="button" class="btn-amber btn-sm" id="btnCrashRecoverTop">Simulate Crash &amp; Recover WAL</button>
+          <button type="button" class="btn-danger btn-sm" id="btnResetDb">Reset DB</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- Navigation Tabs -->
+    <nav class="tabs-bar" role="tablist" aria-label="Playground Labs">
+      <button type="button" class="tab-btn active" role="tab" aria-selected="true" data-tab="tab-merkle">
+        <span class="tab-index">1</span> Multi-Turn Chat &amp; Merkle Dedup
+      </button>
+      <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="tab-multimodal">
+        <span class="tab-index">2</span> 6-Modality Dedup &amp; Hybrid Search
+      </button>
+      <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="tab-sql">
+        <span class="tab-index">3</span> Embedded SQL Console
+      </button>
+      <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="tab-wal-sync">
+        <span class="tab-index">4</span> .tedge.wal Recovery &amp; Merkle Sync
+      </button>
+    </nav>
+
+    <!-- ====================================================================
+         TAB 1: Multi-Turn Agent Chat & Merkle-DAG Prefix Dedup
+         ==================================================================== -->
+    <section class="tab-panel active" id="tab-merkle" role="tabpanel">
+      <div class="card">
+        <div class="card-header">
+          <div>
+            <h2 class="card-title">Multi-Turn Agent Chat &amp; BLAKE3 Merkle-DAG Prefix Dedup</h2>
+            <p class="card-desc">
+              Every LLM turn re-sends the full conversation history (<span class="mono">O(N²)</span> raw JSON). TrajectDB interns each message into a content-addressed BLAKE3 Merkle-DAG + LZ4 chunk store and detects silent KV-cache prefix busts automatically.
+            </p>
+          </div>
+          <div class="action-row">
+            <button type="button" class="btn-primary" id="btnRun20Turns">Run 20-Turn Coding Agent</button>
+            <button type="button" class="btn-danger" id="btnTriggerCliff">Trigger System-Prompt Cache-Bust Cliff</button>
+            <button type="button" class="btn-cyan" id="btnReconstructConv">Reconstruct Latest Conversation</button>
+          </div>
+        </div>
+
+        <!-- Real-time Merkle & KV-Cache KPIs -->
+        <div class="grid-4">
+          <div class="metric-tile">
+            <span class="metric-label">Raw JSON History (Logical)</span>
+            <span class="metric-value" id="mLogicalBytes">0 B</span>
+            <span class="metric-sub mono" id="mTotalTurns">0 turns ingested</span>
+          </div>
+          <div class="metric-tile highlight-purple">
+            <span class="metric-label">Merkle-DAG Stored (Physical)</span>
+            <span class="metric-value purple" id="mPhysicalBytes">0 B</span>
+            <span class="metric-sub mono" id="mMerkleNodes">0 unique Merkle nodes</span>
+          </div>
+          <div class="metric-tile highlight-emerald">
+            <span class="metric-label">Merkle Dedup Ratio</span>
+            <span class="metric-value emerald" id="mDedupRatio">1.00×</span>
+            <span class="metric-sub mono" id="mKvReusePct">0.0% KV-cache prefix reuse</span>
+          </div>
+          <div class="metric-tile">
+            <span class="metric-label">Cache-Bust Cliffs</span>
+            <span class="metric-value rose" id="mCliffCount">0</span>
+            <span class="metric-sub mono" id="mReusedTurns">0 / 0 prefix turns reused</span>
+          </div>
+        </div>
+
+        <!-- Raw JSON vs Merkle-DAG Visual Comparison -->
+        <div class="bar-compare">
+          <div class="bar-item">
+            <div class="bar-meta">
+              <span>Raw JSON Conversation Log (<span class="mono">O(N²)</span> re-serialized history)</span>
+              <span class="mono" id="mBarRawLabel">0 B (100%)</span>
+            </div>
+            <div class="bar-track">
+              <div class="bar-fill raw" id="mBarRaw" style="width: 100%;"></div>
+            </div>
+          </div>
+          <div class="bar-item">
+            <div class="bar-meta">
+              <span>TrajectDB Merkle-DAG + LZ4 Physical Storage</span>
+              <span class="mono" id="mBarPhysLabel">0 B (0.0%)</span>
+            </div>
+            <div class="bar-track">
+              <div class="bar-fill emerald" id="mBarPhys" style="width: 2%;"></div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Cache-Bust Cliff Alerts -->
+        <div id="cliffAlertRegion"></div>
+      </div>
+
+      <div class="grid-2">
+        <!-- Add Custom Turn Form -->
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <h3 class="card-title">Add Custom Conversation Turn</h3>
+              <p class="card-desc">Appends a turn to active trace <span class="mono" id="activeTraceBadge">trace_coding_agent</span> and calls <span class="mono">db.ingestMessages()</span> live.</p>
+            </div>
+          </div>
+          <div class="form-grid">
+            <div>
+              <label class="field-label" for="customRole">Role</label>
+              <select id="customRole">
+                <option value="user">user</option>
+                <option value="assistant">assistant</option>
+                <option value="tool">tool</option>
+              </select>
+            </div>
+            <div>
+              <label class="field-label" for="customModel">Model</label>
+              <select id="customModel">
+                <option value="claude-sonnet-4">claude-sonnet-4</option>
+                <option value="gpt-4.1">gpt-4.1</option>
+                <option value="gemini-2.5-pro">gemini-2.5-pro</option>
+              </select>
+            </div>
+            <div>
+              <label class="field-label" for="customStatus">Span Status</label>
+              <select id="customStatus">
+                <option value="ok">ok</option>
+                <option value="error">error</option>
+              </select>
+            </div>
+          </div>
+          <div>
+            <label class="field-label" for="customContent">Turn Message Content</label>
+            <textarea id="customContent" rows="3" placeholder="e.g. Refactor the CRC32C frame decoder to avoid extra slice allocations and add a torn-tail fuzz case.">Refactor the CRC32C frame decoder to validate frame bounds before allocating and add a torn-tail unit test.</textarea>
+          </div>
+          <div class="action-row">
+            <button type="button" class="btn-primary" id="btnAddCustomTurn">Append Turn via WASM</button>
+            <span class="mono" style="font-size: 11.5px; color: var(--text-secondary);" id="lastIngestSummary">Ready</span>
+          </div>
+        </div>
+
+        <!-- Reconstructed Conversation Viewer -->
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <h3 class="card-title">Bit-Exact Merkle Reconstruction</h3>
+              <p class="card-desc">Verifies <span class="mono">db.reconstructConversation(head_hash)</span> walks BLAKE3 parent hashes back to turn 0.</p>
+            </div>
+            <span class="badge badge-purple mono" id="latestHeadHashBadge">head: none</span>
+          </div>
+          <div class="code-block" id="reconstructOutput">Click "Run 20-Turn Coding Agent" or "Reconstruct Latest Conversation" to inspect bit-exact Merkle-DAG reconstruction.</div>
+        </div>
+      </div>
+
+      <!-- Turn History Table -->
+      <div class="card">
+        <div class="card-header">
+          <div>
+            <h3 class="card-title">Live Merkle-DAG Turn Ingestion Log</h3>
+            <p class="card-desc">Every row reflects the real return object from <span class="mono">db.ingestMessages()</span> inside <span class="mono">trajectdb.wasm</span>.</p>
+          </div>
+          <span class="badge mono" id="merkleTableCount">0 turns</span>
+        </div>
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>#</th>
+                <th>Span ID</th>
+                <th>Role</th>
+                <th>Model</th>
+                <th>Total Turns</th>
+                <th>Reused Prefix</th>
+                <th>KV Reuse %</th>
+                <th>Logical B</th>
+                <th>Physical +B</th>
+                <th>BLAKE3 Head</th>
+              </tr>
+            </thead>
+            <tbody id="merkleTurnRows">
+              <tr><td colspan="10" class="empty-state">No turns ingested yet.</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- ====================================================================
+         TAB 2: Universal 6-Modality Dedup & Hybrid BM25 + Vector RRF Search
+         ==================================================================== -->
+    <section class="tab-panel" id="tab-multimodal" role="tabpanel">
+      <div class="card">
+        <div class="card-header">
+          <div>
+            <h2 class="card-title">Universal 6-Modality Content-Addressed Deduplication</h2>
+            <p class="card-desc">
+              One tiny WASM engine deduplicates FastCDC RAG blobs &amp; tool outputs, interned strings, 128d SQ8 + 1-bit Hamming vectors, XOR-delta camera frames, XOR+RLE robotics sensor streams, and bi-temporal cognitive memories.
+            </p>
+          </div>
+          <div class="action-row">
+            <button type="button" class="btn-primary" id="btnSeedAllModalities">Seed All 6 Modalities</button>
+            <button type="button" class="btn-sm" id="btnSeedBlobs">+ RAG Blobs (FastCDC)</button>
+            <button type="button" class="btn-sm" id="btnSeedVectors">+ 128d Vectors (SQ8)</button>
+            <button type="button" class="btn-sm" id="btnSeedFrames">+ Camera Frames (XOR)</button>
+            <button type="button" class="btn-sm" id="btnSeedSensors">+ Robotics Sensors</button>
+            <button type="button" class="btn-sm" id="btnSeedMemories">+ Cognitive Memories</button>
+          </div>
+        </div>
+
+        <!-- 6-Modality Live Breakdown Bars -->
+        <div class="grid-3" id="modalityBreakdownGrid"></div>
+      </div>
+
+      <div class="grid-2">
+        <!-- Live Hybrid BM25 + Vector RRF Search -->
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <h3 class="card-title">Hybrid BM25 + Vector RRF Search</h3>
+              <p class="card-desc">Executes <span class="mono">db.hybridSearch()</span> (Reciprocal Rank Fusion of BM25 + 1-bit Hamming prefilter + SQ8 cosine) or pure <span class="mono">db.searchVectors()</span>.</p>
+            </div>
+            <span class="badge badge-emerald mono" id="hybridLatencyBadge">latency: —</span>
+          </div>
+          <div class="form-grid" style="grid-template-columns: 2fr 1fr 0.7fr;">
+            <div>
+              <label class="field-label" for="hybridQueryInput">Search Query</label>
+              <input type="text" id="hybridQueryInput" value="merkle prefix kv-cache dedup" placeholder="Search RAG docs &amp; tool payloads...">
+            </div>
+            <div>
+              <label class="field-label" for="hybridModeSelect">Mode</label>
+              <select id="hybridModeSelect">
+                <option value="hybrid">Hybrid BM25 + Vector RRF</option>
+                <option value="vector">Vector Cosine (SQ8)</option>
+              </select>
+            </div>
+            <div>
+              <label class="field-label" for="hybridTopK">Top K</label>
+              <select id="hybridTopK">
+                <option value="5">5</option>
+                <option value="8">8</option>
+                <option value="10">10</option>
+              </select>
+            </div>
+          </div>
+          <div class="pill-row">
+            <button type="button" class="preset-chip" data-hquery="merkle prefix kv-cache dedup">merkle prefix kv-cache</button>
+            <button type="button" class="preset-chip" data-hquery="robotics imu joint torque telemetry">robotics imu telemetry</button>
+            <button type="button" class="preset-chip" data-hquery="crc32c micro wal torn tail recovery">wal torn-tail recovery</button>
+            <button type="button" class="preset-chip" data-hquery="fastcdc content defined chunking lz4">fastcdc lz4 chunking</button>
+            <button type="button" class="btn-cyan btn-sm" id="btnRunHybridSearch" style="margin-left: auto;">Run Search</button>
+          </div>
+          <div class="result-list" id="hybridResultsList">
+            <div class="empty-state">Seed modalities and run a query to inspect live RRF / SQ8 vector hits.</div>
+          </div>
+        </div>
+
+        <!-- Bi-Temporal Cognitive Agent Memory Recall -->
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <h3 class="card-title">Bi-Temporal Cognitive Memory &amp; 1-Hop Graph Recall</h3>
+              <p class="card-desc">Time-travel across fact validity windows (<span class="mono">as_of_ms</span>) via <span class="mono">db.recall()</span> with 1-hop knowledge graph edges.</p>
+            </div>
+            <span class="badge badge-purple mono" id="memoryLatencyBadge">latency: —</span>
+          </div>
+          <div class="form-grid" style="grid-template-columns: 1fr 1.6fr 1.2fr;">
+            <div>
+              <label class="field-label" for="memUserInput">User ID</label>
+              <input type="text" id="memUserInput" value="agent_architect">
+            </div>
+            <div>
+              <label class="field-label" for="memQueryInput">Recall Query</label>
+              <input type="text" id="memQueryInput" value="deployment runtime target" placeholder="e.g. model preference, runtime...">
+            </div>
+            <div>
+              <label class="field-label" for="memAsOfSelect">Time-Travel (<span class="mono">as_of_ms</span>)</label>
+              <select id="memAsOfSelect">
+                <option value="">Current (Active Only)</option>
+                <option value="1500">t = 1500 (Before Migration)</option>
+                <option value="2800">t = 2800 (After Migration)</option>
+              </select>
+            </div>
+          </div>
+          <div class="action-row">
+            <button type="button" class="btn-primary btn-sm" id="btnRunMemoryRecall">Recall Memory</button>
+            <button type="button" class="btn-sm" id="btnAddCustomMemory">+ Add &amp; Link New Fact</button>
+          </div>
+          <div class="result-list" id="memoryResultsList">
+            <div class="empty-state">Seed memories and recall at t=1500 vs t=2800 to see bi-temporal invalidation &amp; graph neighbors.</div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ====================================================================
+         TAB 3: Embedded SQL Console
+         ==================================================================== -->
+    <section class="tab-panel" id="tab-sql" role="tabpanel">
+      <div class="card">
+        <div class="card-header">
+          <div>
+            <h2 class="card-title">Embedded Zero-Dependency SQL Console</h2>
+            <p class="card-desc">
+              Queries execute directly inside <span class="mono">trajectdb.wasm</span> via <span class="mono">db.querySql(sql)</span> over virtual tables:
+              <span class="mono">spans</span>, <span class="mono">memories</span>, <span class="mono">vectors</span>, <span class="mono">sensors</span>, <span class="mono">kv_cache</span>, <span class="mono">agent_loops</span>, <span class="mono">dedup_stats</span>.
+            </p>
+          </div>
+          <div class="action-row">
+            <span class="badge badge-emerald mono" id="sqlLatencyBadge">ready</span>
+            <button type="button" class="btn-primary" id="btnRunSql">Run SQL (⌘/Ctrl + Enter)</button>
+          </div>
+        </div>
+
+        <div class="pill-row" id="sqlPresetsRow">
+          <button type="button" class="preset-chip" data-sql="SELECT model, COUNT(*) AS spans, AVG(latency_ms) AS avg_ms, SUM(input_tokens) AS in_tokens, SUM(cost_usd) AS cost_usd FROM spans GROUP BY model ORDER BY spans DESC">GROUP BY model</button>
+          <button type="button" class="preset-chip" data-sql="SELECT span_id, trace_id, model, status, error_message, latency_ms FROM spans WHERE status = 'error' ORDER BY latency_ms DESC">ERROR spans</button>
+          <button type="button" class="preset-chip" data-sql="SELECT kind, status, COUNT(*) AS span_count, AVG(latency_ms) AS avg_latency_ms, MAX(latency_ms) AS max_latency_ms FROM spans GROUP BY kind, status ORDER BY avg_latency_ms DESC">AVG(latency_ms)</button>
+          <button type="button" class="preset-chip" data-sql="SELECT trace_id, COUNT(*) AS spans, SUM(input_tokens) AS total_in_tokens, AVG(latency_ms) AS avg_ms FROM spans GROUP BY trace_id ORDER BY total_in_tokens DESC LIMIT 10">TOP traces</button>
+          <button type="button" class="preset-chip" data-sql="SELECT * FROM kv_cache">KV-Cache Stats</button>
+          <button type="button" class="preset-chip" data-sql="SELECT * FROM dedup_stats">Universal Dedup</button>
+          <button type="button" class="preset-chip" data-sql="SELECT id, user_id, content, valid_from_ms, valid_until_ms, importance FROM memories ORDER BY importance DESC">All Memories</button>
+          <button type="button" class="preset-chip" data-sql="SELECT episode_id, modality, COUNT(*) AS frames, AVG(mean) AS avg_mean, MAX(max_val) AS peak_val FROM sensors GROUP BY episode_id, modality">Robotics Sensors</button>
+        </div>
+
+        <textarea id="sqlEditor" class="sql-editor" spellcheck="false">SELECT model, COUNT(*) AS spans, AVG(latency_ms) AS avg_ms, SUM(input_tokens) AS in_tokens, SUM(cost_usd) AS cost_usd FROM spans GROUP BY model ORDER BY spans DESC</textarea>
+
+        <div id="sqlErrorRegion"></div>
+
+        <div class="card-header" style="padding-top: 4px;">
+          <span class="mono" style="font-size: 12px; color: var(--text-secondary);" id="sqlRowSummary">Click any column header to sort results.</span>
+          <button type="button" class="btn-sm" id="btnCopySqlJson">Copy JSON</button>
+        </div>
+        <div class="table-wrap">
+          <table class="data-table" id="sqlResultTable">
+            <thead id="sqlResultHead"></thead>
+            <tbody id="sqlResultBody">
+              <tr><td class="empty-state">Execute a SQL query above to view results.</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- ====================================================================
+         TAB 4: .tedge.wal Crash Recovery & BLAKE3 Merkle Delta Sync
+         ==================================================================== -->
+    <section class="tab-panel" id="tab-wal-sync" role="tabpanel">
+      <!-- Lab A: Micro-WAL Crash Recovery -->
+      <div class="card">
+        <div class="card-header">
+          <div>
+            <h2 class="card-title">Crash-Safe <span class="mono">.tedge.wal</span> Micro-WAL &amp; Torn-Tail Recovery</h2>
+            <p class="card-desc">
+              Every mutation appends a CRC32C-verified <span class="mono">TDWF</span> frame into the <span class="mono">TEDW\x01</span> micro-WAL. On browser crash or power loss, TrajectDB reloads the last <span class="mono">EDGE_VERSION=2</span> snapshot, replays valid WAL frames, heals corrupt torn tails, and skips already-checkpointed sequences idempotently.
+            </p>
+          </div>
+        </div>
+
+        <div class="action-row">
+          <button type="button" class="btn-cyan" id="btnWalAppend5">1. Append 5 Uncommitted WAL Turns</button>
+          <button type="button" class="btn-amber" id="btnWalSimulateCrash">2. Simulate Browser Crash + 17B Torn Tail</button>
+          <button type="button" class="btn-emerald" id="btnWalCheckpointTest">3. Checkpoint &amp; Verify Idempotent Replay</button>
+        </div>
+
+        <div class="grid-4">
+          <div class="metric-tile">
+            <span class="metric-label">Baseline Snapshot</span>
+            <span class="metric-value" id="walSnapBytes">0 B</span>
+            <span class="metric-sub mono" id="walSnapVersion">EDGE_VERSION=2</span>
+          </div>
+          <div class="metric-tile highlight-cyan">
+            <span class="metric-label">Uncommitted WAL</span>
+            <span class="metric-value cyan" id="walLiveFrames">0 frames</span>
+            <span class="metric-sub mono" id="walLiveBytes">0 B · seq 0</span>
+          </div>
+          <div class="metric-tile highlight-emerald">
+            <span class="metric-label">Recovered Frames</span>
+            <span class="metric-value emerald" id="walRecovered">0</span>
+            <span class="metric-sub mono" id="walCheckpoints">0 checkpoints total</span>
+          </div>
+          <div class="metric-tile">
+            <span class="metric-label">Healed Torn Tail</span>
+            <span class="metric-value amber" id="walTruncated">0 B</span>
+            <span class="metric-sub mono" id="walLostTurns">0 turns lost</span>
+          </div>
+        </div>
+
+        <div class="grid-2">
+          <div>
+            <label class="field-label">Live <span class="mono">.tedge.wal</span> Binary Header &amp; Frame Inspector (<span class="mono">TEDW\x01</span> + <span class="mono">TDWF</span>)</label>
+            <div class="code-block" id="walHexPreview">WAL buffer empty (0 bytes). Append uncommitted writes to inspect live TEDW\x01 + TDWF CRC32C frames.</div>
+          </div>
+          <div>
+            <label class="field-label">Crash Recovery &amp; Checkpoint Verification Log</label>
+            <div class="code-block" id="walEventLog">Ready. Run steps 1 → 2 → 3 above to test live CRC32C WAL crash recovery &amp; EDGE_VERSION=2 idempotent compaction.</div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Lab B: Two-Instance Edge-A <-> Edge-B BLAKE3 Merkle Delta Sync -->
+      <div class="card">
+        <div class="card-header">
+          <div>
+            <h2 class="card-title">Two-Instance <span class="mono">Edge-A ↔ Edge-B</span> BLAKE3 Merkle Delta Sync</h2>
+            <p class="card-desc">
+              Runs two independent <span class="mono">TrajectEdgeInstance</span> WASM databases in-browser. <span class="mono">Edge-A</span> diffs against <span class="mono">Edge-B</span>'s BLAKE3 chunk manifest and ships ONLY missing LZ4-compressed chunks + new Merkle nodes — achieving 95%–99%+ wire bandwidth reduction vs full NDJSON.
+            </p>
+          </div>
+          <span class="badge badge-emerald mono" id="syncSavingsBadge">Bandwidth Saved: —</span>
+        </div>
+
+        <div class="action-row">
+          <button type="button" class="btn-primary" id="btnSyncInit">1. Seed 18-Turn Shared Base &amp; Sync</button>
+          <button type="button" class="btn-cyan" id="btnSyncDiverge">2. Append 4 New Turns + Memory on Edge-A</button>
+          <button type="button" class="btn-emerald" id="btnSyncRunDelta">3. Sync BLAKE3 Merkle Delta (Edge-A → Edge-B)</button>
+        </div>
+
+        <div class="peer-grid">
+          <div class="peer-card edge-a">
+            <div class="card-header">
+              <strong>Edge-A (On-Device Agent)</strong>
+              <span class="badge badge-purple mono" id="edgeAStatus">idle</span>
+            </div>
+            <div class="kv-mini-grid mono" id="edgeAMetrics"></div>
+          </div>
+          <div class="peer-card edge-b">
+            <div class="card-header">
+              <strong>Edge-B (Cloud / Peer Replica)</strong>
+              <span class="badge badge-cyan mono" id="edgeBStatus">idle</span>
+            </div>
+            <div class="kv-mini-grid mono" id="edgeBMetrics"></div>
+          </div>
+        </div>
+
+        <div class="bar-compare">
+          <div class="bar-item">
+            <div class="bar-meta">
+              <span>Full NDJSON Export (<span class="mono">edgeA.exportNdjson()</span>)</span>
+              <span class="mono" id="syncBarNdjsonLabel">0 B</span>
+            </div>
+            <div class="bar-track">
+              <div class="bar-fill raw" id="syncBarNdjson" style="width: 100%;"></div>
+            </div>
+          </div>
+          <div class="bar-item">
+            <div class="bar-meta">
+              <span>BLAKE3 Merkle Delta Payload (<span class="mono">edgeA.buildSyncDelta()</span>)</span>
+              <span class="mono" id="syncBarDeltaLabel">0 B</span>
+            </div>
+            <div class="bar-track">
+              <div class="bar-fill emerald" id="syncBarDelta" style="width: 1%;"></div>
+            </div>
+          </div>
+        </div>
+
+        <div class="code-block" id="syncEventLog">Click step 1 → 2 → 3 above to run a real two-instance BLAKE3 Merkle delta sync inside trajectdb.wasm.</div>
+      </div>
+    </section>
+
+    <footer class="app-footer">
+      <span>Powered by compiled pure-Rust <span class="mono">trajectdb.wasm</span> · Zero CDN dependencies · Zero backend servers</span>
+      <span class="mono" id="footerRuntimeMeta">TrajectDB Edge WASM</span>
+    </footer>
+  </div>
+
+  <div class="toast-container" id="toastContainer" aria-live="polite"></div>
+
+  <script type="module" src="./playground.js"></script>
+</body>
+</html>

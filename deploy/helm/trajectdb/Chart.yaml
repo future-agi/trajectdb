@@ -1,0 +1,21 @@
+apiVersion: v2
+name: trajectdb
+description: Frontier-lab Rust database for AI agent trajectories, voice/multimodal telemetry, RLVR/evals, cognitive memory, and S3-primary stateless compute.
+type: application
+version: 1.8.0
+appVersion: "1.8.0"
+keywords:
+  - ai
+  - agents
+  - observability
+  - telemetry
+  - rlvr
+  - opentelemetry
+  - clickhouse
+  - postgres
+  - mcp
+home: https://github.com/future-agi/trajectdb
+sources:
+  - https://github.com/future-agi/trajectdb
+maintainers:
+  - name: TrajectDB Maintainers

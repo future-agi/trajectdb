@@ -1,0 +1,16 @@
+pub mod ast;
+pub mod cbo;
+pub mod dag_algebra;
+pub mod executor;
+pub mod expr_vm;
+pub mod kv_telemetry;
+pub mod lexer;
+pub mod merkle_diff;
+pub mod morsel;
+pub mod mv_rewrite;
+pub mod parser;
+pub mod planner;
+pub mod regex;
+pub mod simd;
+pub mod spill;
+pub mod analytics;
