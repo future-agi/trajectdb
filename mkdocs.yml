@@ -1,0 +1,138 @@
+site_name: TrajectDB Documentation
+site_description: >-
+  Built for LLM & AI Agent Trajectories, Flexible Like ClickHouse — One Pure-Rust
+  Database for Trajectories, Evals, Embeddings, Robotics & Arbitrary Disk-Backed Tables.
+site_url: https://future-agi.github.io/trajectdb/
+repo_url: https://github.com/future-agi/trajectdb
+repo_name: future-agi/trajectdb
+edit_uri: edit/main/docs/
+docs_dir: docs
+strict: true
+
+theme:
+  name: material
+  language: en
+  font: false
+  palette:
+    - scheme: slate
+      primary: custom
+      accent: custom
+      toggle:
+        icon: material/brightness-4
+        name: Switch to light mode
+    - scheme: default
+      primary: custom
+      accent: custom
+      toggle:
+        icon: material/brightness-7
+        name: Switch to dark mode
+  features:
+    - navigation.instant
+    - navigation.tracking
+    - navigation.tabs
+    - navigation.tabs.sticky
+    - navigation.sections
+    - navigation.top
+    - navigation.indexes
+    - search.suggest
+    - search.highlight
+    - search.share
+    - content.code.copy
+    - content.code.annotate
+    - content.action.edit
+    - toc.follow
+
+plugins:
+  - search
+
+extra_css:
+  - stylesheets/extra.css
+
+markdown_extensions:
+  - abbr
+  - admonition
+  - attr_list
+  - def_list
+  - footnotes
+  - md_in_html
+  - tables
+  - toc:
+      permalink: true
+  - pymdownx.betterem
+  - pymdownx.caret
+  - pymdownx.details
+  - pymdownx.highlight:
+      anchor_linenums: true
+      line_spans: __span
+      pygments_lang_class: true
+  - pymdownx.inlinehilite
+  - pymdownx.keys
+  - pymdownx.mark
+  - pymdownx.smartsymbols
+  - pymdownx.superfences:
+      custom_fences:
+        - name: mermaid
+          class: mermaid
+          format: !!python/name:pymdownx.superfences.fence_code_format
+  - pymdownx.tabbed:
+      alternate_style: true
+  - pymdownx.tasklist:
+      custom_checkbox: true
+  - pymdownx.tilde
+
+nav:
+  - Home: README.md
+  - WASM Playground: playground.md
+  - Getting Started:
+      - Installation & System Tuning: getting-started/installation.md
+      - 5-Minute Quickstart: getting-started/quickstart.md
+      - Core Concepts: getting-started/concepts.md
+      - SDKs & Ingestion Pipelines: getting-started/sdks-and-ingestion.md
+      - Zero-SDK Quickstart: ZERO_SDK_QUICKSTART.md
+      - ClickHouse Migration Guide: MIGRATION_CLICKHOUSE.md
+  - Data Model & Reference:
+      - Data Types Reference: reference/data-types.md
+      - Built-In Tables Reference: reference/built-in-tables.md
+      - Table Engines & Storage: reference/table-engines.md
+      - System Tables (system.*): reference/system-tables.md
+  - SQL & ATQL:
+      - SQL & ATQL Index: guides/sql-reference.md
+      - SELECT Statements: sql/statements-select.md
+      - DDL Statements: sql/statements-ddl.md
+      - DML & Mutations: sql/statements-dml.md
+      - Maintenance & Admin SQL: sql/statements-maintenance.md
+      - Scalar Functions: sql/functions-scalar.md
+      - Aggregate & Window Functions: sql/functions-aggregate.md
+      - ATQL & AI Trajectory Queries: sql/atql-and-ai-queries.md
+      - ATQL Quick Reference: ATQL_REFERENCE.md
+      - PostgreSQL & ClickHouse Parity Map: POSTGRES_CLICKHOUSE_PARITY.md
+  - Interfaces & CLI:
+      - CLI Reference (trajectdb): interfaces/cli-reference.md
+      - HTTP & REST API: interfaces/http-rest-api.md
+      - ClickHouse Native TCP (:9000): interfaces/clickhouse-native-tcp.md
+      - PGwire, Arrow Flight SQL & OTLP: interfaces/pgwire-and-flight-sql.md
+      - OpenTelemetry & OpenInference Compatibility: OTLP_COMPATIBILITY.md
+  - Operations:
+      - Private Package Publishing: operations/private-publishing.md
+      - Schema Migrations Playbook: operations/schema-migrations.md
+      - Maintenance & Compaction: operations/maintenance-and-compaction.md
+      - Backup, Restore & PITR: operations/backup-restore-pitr.md
+      - Sandbox & Shadow Validation: operations/sandbox-and-shadow-validation.md
+      - Monitoring & Alerts: operations/monitoring-and-alerts.md
+      - Troubleshooting Playbooks: operations/troubleshooting.md
+      - Production Deployment & Operations: operations/production-deployment.md
+      - Enterprise Security & Cryptography: operations/enterprise-security.md
+      - Deploy Any Cloud: DEPLOY_ANY_CLOUD.md
+  - Architecture & Guides:
+      - Engine Internals: architecture/engine-internals.md
+      - Universal Lossless Compression: architecture/lossless-compression.md
+      - 1920–2026 Research Lineage & PB/ZB Roadmap: architecture/research-lineage-1920-2026.md
+      - Architecture Overview: ARCHITECTURE.md
+      - Memory & Storage Engine: MEMORY_AND_STORAGE.md
+      - Search, Indexing & Autocomplete: SEARCH_AND_INDEXING.md
+      - Production Best Practices: guides/best-practices.md
+      - Robotics, Voice & Multimodal Agents: guides/robotics-and-multimodal.md
+      - Voice, Robotics & Wide-Attribute Modalities: MODALITIES_VOICE_ROBOTICS.md
+  - Benchmarks:
+      - 200x Multi-Agent Scale vs ClickHouse: benchmarks/multi-agent-scale-vs-clickhouse.md
+      - Real-World Benchmarks & Datasets: benchmarks/real-world-benchmarks.md

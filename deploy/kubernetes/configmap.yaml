@@ -1,0 +1,28 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: trajectdb-config
+  namespace: trajectdb
+data:
+  TRAJECTDB_WORKERS: "16"
+  TRAJECTDB_PG_MAX_CONNS: "256"
+  TRAJECTDB_DRAIN_SECS: "10"
+  TRAJECTDB_BLOCK_CACHE_MB: "4096"
+  TRAJECTDB_MAX_QUERY_MS: "30000"
+  TRAJECTDB_MAX_QUERY_MEMORY_MB: "1024"
+  TRAJECTDB_RATE_LIMIT_RPS: "2000"
+  # Bucket URI only (no shared trailing prefix!) — every shard pod sets its OWN isolated
+  # `--object-store-prefix cluster-v3/$(POD_NAME)` so independent shard WALs NEVER share a manifest!
+  TRAJECTDB_OBJECT_STORE: "s3://trajectdb-petabyte-prod"
+  TRAJECTDB_OBJECT_STORE_PRIMARY: "true"
+  # Multi-shard prefix list consumed by the stateless Compactor Deployment & GC CronJob:
+  TRAJECTDB_OBJECT_STORE_PREFIXES: "cluster-v3/trajectdb-shard-0,cluster-v3/trajectdb-shard-1,cluster-v3/trajectdb-shard-2"
+  TRAJECTDB_S3_ENDPOINT: "https://s3.us-east-1.amazonaws.com"
+  TRAJECTDB_S3_REGION: "us-east-1"
+  TRAJECTDB_COMPACT_INTERVAL_SECS: "30"
+  TRAJECTDB_SCRUB_INTERVAL_SECS: "3600"
+  TRAJECTDB_GC_GRACE_SECS: "3600"
+  TRAJECTDB_KEEP_MANIFESTS: "32"
+  TRAJECTDB_RAFT_SNI: "trajectdb-raft.trajectdb.svc.cluster.local"
+  TRAJECTDB_RAFT_PEERS: "1=trajectdb-raft-0.trajectdb-raft.trajectdb.svc.cluster.local:7000,2=trajectdb-raft-1.trajectdb-raft.trajectdb.svc.cluster.local:7000,3=trajectdb-raft-2.trajectdb-raft.trajectdb.svc.cluster.local:7000"
+  TRAJECTDB_SHARDS: "0=https://trajectdb-shard-0.trajectdb-shards.trajectdb.svc.cluster.local:4318,1=https://trajectdb-shard-1.trajectdb-shards.trajectdb.svc.cluster.local:4318,2=https://trajectdb-shard-2.trajectdb-shards.trajectdb.svc.cluster.local:4318"

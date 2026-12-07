@@ -1,0 +1,247 @@
+# Production-style local distributed stack:
+# - MinIO S3-compatible object store (petabyte S3-primary backend)
+# - 3 mTLS Storage Shards (private internal network — NOT published on host!)
+# - 1 Stateless S3 Compactor daemon
+# - 1 mTLS Distributed Coordinator (the ONLY published entrypoint on 4318)
+#
+# Quick setup: place PEM certs & secrets under ./deploy/local-secrets/
+# (ca.crt, server.crt, server.key, client.crt, client.key, api-keys, kms-keys)
+# before running `docker compose up --build`.
+services:
+  minio:
+    image: minio/minio:RELEASE.2025-02-07T23-21-09Z
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:?set MINIO_ROOT_USER in environment or .env}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:?set MINIO_ROOT_PASSWORD in environment or .env}
+    volumes:
+      - minio_data:/data
+    networks:
+      - trajectdb-internal
+    healthcheck:
+      test: ["CMD", "mc", "ready", "local"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  minio-init:
+    image: minio/mc:RELEASE.2025-02-04T04-57-56Z
+    depends_on:
+      minio:
+        condition: service_healthy
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:?set MINIO_ROOT_USER in environment or .env}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:?set MINIO_ROOT_PASSWORD in environment or .env}
+    entrypoint: >
+      /bin/sh -c "
+      mc alias set local http://minio:9000 \"$$MINIO_ROOT_USER\" \"$$MINIO_ROOT_PASSWORD\" &&
+      mc mb --ignore-existing local/trajectdb
+      "
+    networks:
+      - trajectdb-internal
+
+  trajectdb-shard-0:
+    build: .
+    depends_on:
+      minio-init:
+        condition: service_completed_successfully
+    environment:
+      POD_NAME: trajectdb-shard-0
+      AWS_ACCESS_KEY_ID: ${MINIO_ROOT_USER:?set MINIO_ROOT_USER in environment or .env}
+      AWS_SECRET_ACCESS_KEY: ${MINIO_ROOT_PASSWORD:?set MINIO_ROOT_PASSWORD in environment or .env}
+    command:
+      [
+        "serve",
+        "--data", "/data",
+        "--node-id", "trajectdb-shard-0",
+        "--bind", "0.0.0.0:4318",
+        "--health-bind", "0.0.0.0:8081",
+        "--workers", "16",
+        "--tls-cert", "/run/secrets/server.crt",
+        "--tls-key", "/run/secrets/server.key",
+        "--tls-client-ca", "/run/secrets/ca.crt",
+        "--api-keys-file", "/run/secrets/api-keys",
+        "--kms-key-file", "/run/secrets/kms-keys",
+        "--object-store", "s3://trajectdb/shard-0",
+        "--s3-endpoint", "http://minio:9000",
+        "--s3-region", "us-east-1",
+        "--object-store-primary"
+      ]
+    volumes:
+      - shard0_data:/data
+      - ./deploy/local-secrets:/run/secrets:ro
+    networks:
+      - trajectdb-internal
+    read_only: true
+    tmpfs:
+      - /tmp
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/trajectdb", "healthcheck", "--url", "http://127.0.0.1:8081/readyz"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  trajectdb-shard-1:
+    build: .
+    depends_on:
+      minio-init:
+        condition: service_completed_successfully
+    environment:
+      POD_NAME: trajectdb-shard-1
+      AWS_ACCESS_KEY_ID: ${MINIO_ROOT_USER:?set MINIO_ROOT_USER in environment or .env}
+      AWS_SECRET_ACCESS_KEY: ${MINIO_ROOT_PASSWORD:?set MINIO_ROOT_PASSWORD in environment or .env}
+    command:
+      [
+        "serve",
+        "--data", "/data",
+        "--node-id", "trajectdb-shard-1",
+        "--bind", "0.0.0.0:4318",
+        "--health-bind", "0.0.0.0:8081",
+        "--workers", "16",
+        "--tls-cert", "/run/secrets/server.crt",
+        "--tls-key", "/run/secrets/server.key",
+        "--tls-client-ca", "/run/secrets/ca.crt",
+        "--api-keys-file", "/run/secrets/api-keys",
+        "--kms-key-file", "/run/secrets/kms-keys",
+        "--object-store", "s3://trajectdb/shard-1",
+        "--s3-endpoint", "http://minio:9000",
+        "--s3-region", "us-east-1",
+        "--object-store-primary"
+      ]
+    volumes:
+      - shard1_data:/data
+      - ./deploy/local-secrets:/run/secrets:ro
+    networks:
+      - trajectdb-internal
+    read_only: true
+    tmpfs:
+      - /tmp
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/trajectdb", "healthcheck", "--url", "http://127.0.0.1:8081/readyz"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  trajectdb-shard-2:
+    build: .
+    depends_on:
+      minio-init:
+        condition: service_completed_successfully
+    environment:
+      POD_NAME: trajectdb-shard-2
+      AWS_ACCESS_KEY_ID: ${MINIO_ROOT_USER:?set MINIO_ROOT_USER in environment or .env}
+      AWS_SECRET_ACCESS_KEY: ${MINIO_ROOT_PASSWORD:?set MINIO_ROOT_PASSWORD in environment or .env}
+    command:
+      [
+        "serve",
+        "--data", "/data",
+        "--node-id", "trajectdb-shard-2",
+        "--bind", "0.0.0.0:4318",
+        "--health-bind", "0.0.0.0:8081",
+        "--workers", "16",
+        "--tls-cert", "/run/secrets/server.crt",
+        "--tls-key", "/run/secrets/server.key",
+        "--tls-client-ca", "/run/secrets/ca.crt",
+        "--api-keys-file", "/run/secrets/api-keys",
+        "--kms-key-file", "/run/secrets/kms-keys",
+        "--object-store", "s3://trajectdb/shard-2",
+        "--s3-endpoint", "http://minio:9000",
+        "--s3-region", "us-east-1",
+        "--object-store-primary"
+      ]
+    volumes:
+      - shard2_data:/data
+      - ./deploy/local-secrets:/run/secrets:ro
+    networks:
+      - trajectdb-internal
+    read_only: true
+    tmpfs:
+      - /tmp
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/trajectdb", "healthcheck", "--url", "http://127.0.0.1:8081/readyz"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  trajectdb-compactor:
+    build: .
+    depends_on:
+      minio-init:
+        condition: service_completed_successfully
+    environment:
+      AWS_ACCESS_KEY_ID: ${MINIO_ROOT_USER:?set MINIO_ROOT_USER in environment or .env}
+      AWS_SECRET_ACCESS_KEY: ${MINIO_ROOT_PASSWORD:?set MINIO_ROOT_PASSWORD in environment or .env}
+    command:
+      [
+        "compactor",
+        "--worker-id", "compactor-0",
+        "--object-store", "s3://trajectdb",
+        "--object-store-prefixes", "shard-0,shard-1,shard-2",
+        "--s3-endpoint", "http://minio:9000",
+        "--s3-region", "us-east-1",
+        "--kms-key-file", "/run/secrets/kms-keys",
+        "--scratch-dir", "/tmp/compactor",
+        "--health-bind", "0.0.0.0:8081",
+        "--interval-secs", "30"
+      ]
+    volumes:
+      - ./deploy/local-secrets:/run/secrets:ro
+    networks:
+      - trajectdb-internal
+    read_only: true
+    tmpfs:
+      - /tmp
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/trajectdb", "healthcheck", "--url", "http://127.0.0.1:8081/readyz"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+
+  trajectdb-coordinator:
+    build: .
+    depends_on:
+      trajectdb-shard-0:
+        condition: service_healthy
+      trajectdb-shard-1:
+        condition: service_healthy
+      trajectdb-shard-2:
+        condition: service_healthy
+    command:
+      [
+        "coordinator",
+        "--bind", "0.0.0.0:4318",
+        "--health-bind", "0.0.0.0:8081",
+        "--workers", "32",
+        "--tls-cert", "/run/secrets/server.crt",
+        "--tls-key", "/run/secrets/server.key",
+        "--tls-client-ca", "/run/secrets/ca.crt",
+        "--shard-ca", "/run/secrets/ca.crt",
+        "--shard-client-cert", "/run/secrets/client.crt",
+        "--shard-client-key", "/run/secrets/client.key",
+        "--api-keys-file", "/run/secrets/api-keys",
+        "--shards", "0=https://trajectdb-shard-0:4318,1=https://trajectdb-shard-1:4318,2=https://trajectdb-shard-2:4318"
+      ]
+    volumes:
+      - ./deploy/local-secrets:/run/secrets:ro
+    networks:
+      - trajectdb-internal
+    ports:
+      - "4318:4318"
+    read_only: true
+    tmpfs:
+      - /tmp
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/trajectdb", "healthcheck", "--url", "http://127.0.0.1:8081/readyz"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+networks:
+  trajectdb-internal:
+    driver: bridge
+
+volumes:
+  minio_data:
+  shard0_data:
+  shard1_data:
+  shard2_data:

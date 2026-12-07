@@ -1,0 +1,161 @@
+# TrajectDB Helm Values Overlay — Isolated Staging Sandbox (`trajectdb-sandbox`)
+#
+# Production-mirrored topology (3-replica Multi-Raft shard quorum, TLS 1.3 mTLS,
+# ClickHouse Native TCP :9000, KMS envelope encryption, Prometheus ServiceMonitor,
+# and bounded staging resource limits) pointed exclusively at sandbox secrets and
+# a dedicated sandbox S3 bucket/prefix.
+#
+# Validate locally:
+#   helm template trajectdb-sandbox deploy/helm/trajectdb \
+#     -n trajectdb-sandbox \
+#     -f deploy/k8s-sandbox/trajectdb-values-sandbox.yaml
+#
+# Deploy into `trajectdb-sandbox`:
+#   helm upgrade --install trajectdb-sandbox deploy/helm/trajectdb \
+#     -n trajectdb-sandbox --create-namespace \
+#     -f deploy/k8s-sandbox/trajectdb-values-sandbox.yaml
+
+image:
+  repository: ghcr.io/future-agi/trajectdb
+  tag: "" # Defaults to Chart.appVersion
+  digest: ""
+  pullPolicy: IfNotPresent
+
+serviceAccount:
+  create: true
+  name: "trajectdb-sandbox-sa"
+  annotations: {}
+
+objectStore:
+  primary: true
+  # Dedicated sandbox bucket & prefix — NEVER point at a production bucket!
+  uri: "s3://trajectdb-staging-sandbox"
+  endpoint: "https://s3.us-east-1.amazonaws.com"
+  region: "us-east-1"
+  prefixRoot: "sandbox-replay"
+  useIrsa: false
+  credentialsSecret: "trajectdb-sandbox-s3-creds"
+
+tls:
+  enabled: true
+  existingSecret: "trajectdb-sandbox-public-tls"
+  clientAuth:
+    enabled: false
+    caSecret: "trajectdb-sandbox-public-client-ca"
+
+meshTls:
+  existingSecret: "trajectdb-sandbox-mesh-tls"
+
+auth:
+  enabled: true
+  existingSecret: "trajectdb-sandbox-auth"
+
+kms:
+  enabled: true
+  existingSecret: "trajectdb-sandbox-kms"
+
+engine:
+  workers: 8
+  pgMaxConns: 128
+  drainSecs: 10
+  blockCacheMb: 1024
+  maxQueryMs: 30000
+  maxQueryMemoryMb: 512
+  rateLimitRps: 2000
+  piiRedact: true
+  walFsyncEvery: 1
+  scrubIntervalSecs: 1800
+  compactIntervalSecs: 30
+  gcGraceSecs: 1800
+  keepManifests: 16
+
+multiRaft:
+  enabled: true
+  port: 7200
+  replicasPerShard: 3
+
+statelessS3:
+  enabled: false
+  durability: "sync"
+  snapshotEvery: 64
+
+clickhouseTcp:
+  enabled: true
+  port: 9000
+
+shards:
+  replicas: 3
+  storageClassName: ""
+  storageSize: "20Gi"
+  terminationGracePeriodSeconds: 60
+  minAvailable: 2
+  resources:
+    requests:
+      cpu: "1"
+      memory: "2Gi"
+    limits:
+      cpu: "2"
+      memory: "4Gi"
+
+coordinator:
+  replicas: 2
+  workers: 8
+  serviceType: ClusterIP
+  minAvailable: 1
+  hpa:
+    enabled: false
+    minReplicas: 2
+    maxReplicas: 6
+    targetCPUUtilizationPercentage: 70
+  resources:
+    requests:
+      cpu: "500m"
+      memory: "512Mi"
+    limits:
+      cpu: "1"
+      memory: "1Gi"
+
+compactor:
+  enabled: true
+  replicas: 1
+  scratchSizeLimit: "5Gi"
+  gcCronSchedule: "30 * * * *"
+  resources:
+    requests:
+      cpu: "500m"
+      memory: "1Gi"
+    limits:
+      cpu: "1"
+      memory: "2Gi"
+
+raft:
+  enabled: true
+  replicas: 3
+  tls:
+    existingSecret: "trajectdb-sandbox-raft-tls"
+    clientSecret: "trajectdb-sandbox-raft-client-tls"
+    perPodCerts: true
+    verifyPeerIdentity: true
+  storageClassName: ""
+  storageSize: "5Gi"
+  minAvailable: 2
+  resources:
+    requests:
+      cpu: "250m"
+      memory: "256Mi"
+    limits:
+      cpu: "500m"
+      memory: "512Mi"
+
+podDisruptionBudget:
+  enabled: true
+
+networkPolicy:
+  enabled: true
+
+serviceMonitor:
+  enabled: true
+  interval: "15s"
+  additionalLabels:
+    release: kube-prometheus-stack
+    environment: sandbox

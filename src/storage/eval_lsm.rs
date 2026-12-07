@@ -1,0 +1,7111 @@
+//! Mutable LSM-Tree Overlay (`eval_lsm`) for Late-Arriving Eval Scores, Annotations,
+//! Zero-Copy Dataset Snapshots, Experiments, and Replay Checkpoints.
+//!
+//! Keeps immutable columnar `.tseg` trace segments untouched while supporting high-throughput
+//! upserts, LWW versioning, tombstones, sorted `.tsst` SSTables, Bloom filters, and leveled compaction.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fs::{self, File};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, RwLock};
+
+use crate::codec::json::{self, JsonValue};
+use crate::codec::lz4;
+use crate::codec::varint;
+use crate::crypto::aead::KeyRing;
+use crate::crypto::crc32c::crc32c;
+use crate::error::{DbError, Result};
+use crate::memory::MemoryRecord;
+use crate::model::eval::{DatasetSnapshot, EvalScore, Experiment, ReplayCheckpoint};
+use crate::model::ids::{SpanId, TraceId, ATTR_RAW_SPAN_ID, ATTR_RAW_TRACE_ID};
+use crate::model::rl::{PolicyGeneration, RlSignal};
+use crate::multimodal::{
+    ComputerAction, MediaAsset, MediaChunkRef, MediaTrack, VoiceSession, VoiceTurn,
+};
+use crate::robotics::{PlanGraph, SensorFrame};
+use crate::security::{RlsPolicy, RoleDef};
+use crate::storage::backup::MaterializedView;
+use crate::storage::bloom::BloomFilter;
+use crate::storage::compactor::ManifestEvalSstEntry;
+use crate::storage::object_store::ObjectStore;
+use crate::storage::relations::{SecondaryIndexDef, UserTable};
+use crate::streaming::TriggerDef;
+
+const TSST_MAGIC: &[u8; 4] = b"TSST";
+const MAX_SST_META_BYTES: u64 = 64 * 1024 * 1024;
+const SCORE_NS_PREFIX: &str = "1:";
+const MAX_EXACT_ZM_CARDINALITY: usize = 2_048;
+const MAX_HOT_SCORE_CACHE_ENTRIES: usize = 500_000;
+const HOUR_NS: u64 = 3_600_000_000_000;
+
+/// Columnar/indexed pushdown filter for `EvalLsmStore` score queries (`scores` / `eval_results`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EvalScoreFilter {
+    /// Optional `project_id` equality match (extracted from score metadata).
+    pub project_id: Option<String>,
+    /// Optional canonical 128-bit `trace_id` exact match.
+    pub trace_id: Option<TraceId>,
+    /// Optional lossless raw `trace_id` string (e.g. dashed UUID or custom non-hex ID).
+    pub raw_trace_id: Option<String>,
+    /// Optional canonical 64-bit `span_id` exact match.
+    pub span_id: Option<SpanId>,
+    /// Optional lossless raw `span_id` string.
+    pub raw_span_id: Option<String>,
+    /// Optional evaluation metric `name` equality match.
+    pub name: Option<String>,
+    /// Optional `custom_eval_config_id` equality match (from score metadata).
+    pub custom_eval_config_id: Option<String>,
+    /// Optional inclusive lower bound on `created_ns` (Unix nanoseconds).
+    pub min_created_ns: Option<u64>,
+    /// Optional inclusive upper bound on `created_ns` (Unix nanoseconds).
+    pub max_created_ns: Option<u64>,
+    /// Optional maximum number of scores returned by `query_scores_filtered`.
+    pub limit: Option<usize>,
+    /// If `true`, `query_scores_filtered` returns scores sorted by `created_ns` DESC
+    /// (breaking ties deterministically by `score_id`).
+    pub desc_created_at: bool,
+}
+
+impl EvalScoreFilter {
+    /// Set `trace_id` (and lossless `raw_trace_id` when non-canonical) from a raw SQL string.
+    pub fn with_trace_id_str(mut self, raw: &str) -> Self {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            let (tid, raw_opt) = TraceId::parse_lossless(trimmed);
+            self.trace_id = Some(tid);
+            self.raw_trace_id = raw_opt;
+        }
+        self
+    }
+
+    /// Set `span_id` (and lossless `raw_span_id` when non-canonical) from a raw SQL string.
+    pub fn with_span_id_str(mut self, raw: &str) -> Self {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            let (sid, raw_opt) = SpanId::parse_lossless(trimmed);
+            self.span_id = Some(sid);
+            self.raw_span_id = raw_opt;
+        }
+        self
+    }
+
+    fn is_statically_empty(&self) -> bool {
+        if let (Some(lo), Some(hi)) = (self.min_created_ns, self.max_created_ns)
+            && lo > hi
+        {
+            return true;
+        }
+        false
+    }
+}
+
+/// Grouping dimension for zero-allocation `EvalLsmStore::aggregate_scores_filtered`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EvalScoreGroupBy {
+    /// Single global aggregate across all matching scores.
+    None,
+    /// `GROUP BY name`.
+    Name,
+    /// `GROUP BY custom_eval_config_id`.
+    CustomEvalConfigId,
+    /// `GROUP BY project_id`.
+    ProjectId,
+    /// `GROUP BY toStartOfHour(created_ns)` (Unix nanosecond timestamp floored to hour).
+    HourBucket,
+}
+
+/// Aggregated statistics for one group returned by `EvalLsmStore::aggregate_scores_filtered`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct EvalScoreGroupAgg {
+    pub group_key: Option<String>,
+    pub group_hour_ns: Option<u64>,
+    pub count: u64,
+    pub value_num_count: u64,
+    pub value_num_sum: f64,
+    pub value_num_sum_sq: f64,
+    pub value_num_min: Option<f64>,
+    pub value_num_max: Option<f64>,
+    pub pass_count: u64,
+    pub fail_count: u64,
+}
+
+#[derive(Clone)]
+enum ValueMembership {
+    Exact(HashSet<String>),
+    Bloom(BloomFilter),
+}
+
+impl ValueMembership {
+    fn new() -> Self {
+        ValueMembership::Exact(HashSet::new())
+    }
+
+    fn insert(&mut self, val: &str) {
+        if val.is_empty() {
+            return;
+        }
+        match self {
+            ValueMembership::Exact(set) => {
+                if set.contains(val) {
+                    return;
+                }
+                if set.len() >= MAX_EXACT_ZM_CARDINALITY {
+                    let mut bf = BloomFilter::with_capacity(MAX_EXACT_ZM_CARDINALITY * 8, 10);
+                    for existing in set.iter() {
+                        bf.insert(existing.as_bytes());
+                    }
+                    bf.insert(val.as_bytes());
+                    *self = ValueMembership::Bloom(bf);
+                } else {
+                    set.insert(val.to_string());
+                }
+            }
+            ValueMembership::Bloom(bf) => {
+                bf.insert(val.as_bytes());
+            }
+        }
+    }
+
+    fn may_contain(&self, val: &str) -> bool {
+        match self {
+            ValueMembership::Exact(set) => set.contains(val),
+            ValueMembership::Bloom(bf) => bf.may_contain(val.as_bytes()),
+        }
+    }
+}
+
+/// Lightweight per-`.tsst` in-memory score zone map & bloom filter (built on open & flush
+/// with ZERO disk format change so existing staging `.tsst` files get instant pruning!).
+#[derive(Clone)]
+struct SstScoreZoneMap {
+    score_count: u32,
+    has_tombstones: bool,
+    min_created_ns: u64,
+    max_created_ns: u64,
+    project_ids: ValueMembership,
+    names: ValueMembership,
+    custom_eval_config_ids: ValueMembership,
+    trace_id_bloom: BloomFilter,
+    has_trace_bloom: bool,
+}
+
+impl SstScoreZoneMap {
+    fn empty() -> Self {
+        Self {
+            score_count: 0,
+            has_tombstones: false,
+            min_created_ns: u64::MAX,
+            max_created_ns: 0,
+            project_ids: ValueMembership::new(),
+            names: ValueMembership::new(),
+            custom_eval_config_ids: ValueMembership::new(),
+            trace_id_bloom: BloomFilter::with_capacity(1, 10),
+            has_trace_bloom: true,
+        }
+    }
+
+    /// Returns `false` if this SST can be skipped with 100% mathematical certainty.
+    /// When `allow_secondary_prune` is `false` (uncompacted overlapping SSTs with LWW),
+    /// only skips empty-score SSTs (no live scores and no tombstones) or `trace_id` mismatches
+    /// (since tombstone keys also populate `trace_id_bloom`).
+    fn may_match(&self, filter: &EvalScoreFilter, allow_secondary_prune: bool) -> bool {
+        if self.score_count == 0 && !self.has_tombstones {
+            return false;
+        }
+        if self.has_trace_bloom
+            && let Some(tid) = filter.trace_id
+            && !self.trace_id_bloom.may_contain(&tid.0)
+        {
+            return false;
+        }
+        if !allow_secondary_prune {
+            return true;
+        }
+        if self.score_count == 0 {
+            return false;
+        }
+        if let Some(lo) = filter.min_created_ns
+            && self.max_created_ns < lo
+        {
+            return false;
+        }
+        if let Some(hi) = filter.max_created_ns
+            && self.min_created_ns > hi
+        {
+            return false;
+        }
+        if let Some(ref pid) = filter.project_id
+            && !self.project_ids.may_contain(pid)
+        {
+            return false;
+        }
+        if let Some(ref nm) = filter.name
+            && !self.names.may_contain(nm)
+        {
+            return false;
+        }
+        if let Some(ref cfg) = filter.custom_eval_config_id
+            && !self.custom_eval_config_ids.may_contain(cfg)
+        {
+            return false;
+        }
+        true
+    }
+}
+
+/// Compact pre-aggregated per-`.tsst` score rollup stored inside the optional `0xB3` metadata
+/// trailer so `GROUP BY name / project_id / custom_eval_config_id / toStartOfHour` and global
+/// `COUNT/AVG/MIN/MAX/STDDEV` execute in O(1) (`< 1 ms`) with ZERO block reads on Hot SSD & Cold GCS!
+#[derive(Clone)]
+struct SstScoreRollup {
+    score_count: u32,
+    has_tombstones: bool,
+    min_created_ns: u64,
+    max_created_ns: u64,
+    total: AggSlot,
+    by_project_name: Option<Vec<(Option<String>, String, AggSlot)>>,
+    by_config: Option<Vec<(Option<String>, AggSlot)>>,
+    by_hour: Option<Vec<(u64, AggSlot)>>,
+}
+
+impl SstScoreRollup {
+    fn to_remote_zonemap(&self) -> Option<SstScoreZoneMap> {
+        let pn = self.by_project_name.as_ref()?;
+        let cfgs = self.by_config.as_ref()?;
+        let mut project_ids = ValueMembership::new();
+        let mut names = ValueMembership::new();
+        for (pid_opt, name, _) in pn {
+            if let Some(pid) = pid_opt {
+                project_ids.insert(pid);
+            }
+            names.insert(name);
+        }
+        let mut custom_eval_config_ids = ValueMembership::new();
+        for (cfg_opt, _) in cfgs {
+            if let Some(cfg) = cfg_opt {
+                custom_eval_config_ids.insert(cfg);
+            }
+        }
+        Some(SstScoreZoneMap {
+            score_count: self.score_count,
+            has_tombstones: self.has_tombstones,
+            min_created_ns: self.min_created_ns,
+            max_created_ns: self.max_created_ns,
+            project_ids,
+            names,
+            custom_eval_config_ids,
+            trace_id_bloom: BloomFilter::with_capacity(1, 10),
+            has_trace_bloom: false,
+        })
+    }
+}
+
+/// Bounded in-memory LWW-resolved indexed view over live `EvalScore` entries for
+/// sub-millisecond point lookups and zero-clone filtered aggregations under 32-way concurrency.
+struct ScoreHotIndex {
+    scores: Vec<EvalScore>,
+    created_ns: Vec<u64>,
+    value_num: Vec<f64>,
+    eff_pass: Vec<u8>, // 0 = None, 1 = false, 2 = true
+    project_id_idx: Vec<u32>,
+    name_idx: Vec<u32>,
+    config_id_idx: Vec<u32>,
+    raw_trace_ids: Vec<Option<String>>,
+    raw_span_ids: Vec<Option<String>>,
+    project_dict: Vec<String>,
+    project_to_id: HashMap<String, u32>,
+    name_dict: Vec<String>,
+    name_to_id: HashMap<String, u32>,
+    config_dict: Vec<String>,
+    config_to_id: HashMap<String, u32>,
+    by_trace_id: HashMap<TraceId, Vec<u32>>,
+    by_project: HashMap<String, Vec<u32>>,
+    by_name: HashMap<String, Vec<u32>>,
+    by_config: HashMap<String, Vec<u32>>,
+    min_created_ns: u64,
+    max_created_ns: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[repr(u8)]
+pub enum LsmNamespace {
+    Score = 1,
+    Dataset = 2,
+    Experiment = 3,
+    Checkpoint = 4,
+    Generation = 5,
+    RlSignal = 6,
+    Memory = 7,
+    SensorFrame = 8,
+    PlanGraph = 9,
+    MediaAsset = 10,
+    ComputerAction = 11,
+    MaterializedView = 12,
+    UserTable = 13,
+    SecondaryIndex = 14,
+    Role = 15,
+    RlsPolicy = 16,
+    Trigger = 17,
+    VoiceSession = 18,
+    VoiceTurn = 19,
+    MediaTrack = 20,
+    MediaChunk = 21,
+}
+
+#[derive(Debug, Clone)]
+struct LsmEntry {
+    version_ns: u64,
+    deleted: bool,
+    payload: Vec<u8>,
+}
+
+#[derive(Debug, Clone)]
+struct SstBlockMeta {
+    min_key: String,
+    max_key: String,
+    /// Offset relative to start of data body section in the `.tsst` file.
+    rel_offset: u64,
+    byte_len: u32,
+}
+
+const SCOL_GRANULE_ROWS: usize = 4_096;
+const SCOL_MAX_GRANULE_ROWS: usize = 65_536;
+const SCOL_MAX_GRANULE_BYTES: usize = 16 * 1024 * 1024;
+const SCOL_MAX_DIR_BYTES: usize = 16 * 1024 * 1024;
+const SCOL_FLAG_HAS_PROJECT_ID: u8 = 1 << 0;
+const SCOL_FLAG_HAS_CUSTOM_CFG: u8 = 1 << 1;
+const SCOL_FLAG_HAS_SPAN_ID: u8 = 1 << 2;
+const SCOL_FLAG_HAS_RAW_IDS: u8 = 1 << 3;
+/// Every score in this granule has `raw_trace_id == Some(trace_id_to_uuid_dashed(trace_id))`
+/// (canonical lowercase RFC-4122 dashed UUID).
+const SCOL_FLAG_ALL_RAW_TID_DASHED: u8 = 1 << 4;
+/// Every score in this granule has `raw_trace_id == None` (canonical 32-char lowercase hex).
+const SCOL_FLAG_NO_RAW_TID: u8 = 1 << 5;
+/// Mixed granule where every `tid_run` is uniform (`0 = None`, `1 = lowercase dashed UUID`):
+/// `num_runs` bytes are appended at the tail of the granule body indicating each run's kind.
+const SCOL_FLAG_HAS_RUN_RAW_TID_KINDS: u8 = 1 << 6;
+
+#[inline]
+fn trace_id_to_uuid_dashed(tid: TraceId) -> String {
+    let h = tid.to_hex();
+    let mut out = String::with_capacity(36);
+    out.push_str(&h[0..8]);
+    out.push('-');
+    out.push_str(&h[8..12]);
+    out.push('-');
+    out.push_str(&h[12..16]);
+    out.push('-');
+    out.push_str(&h[16..20]);
+    out.push('-');
+    out.push_str(&h[20..32]);
+    out
+}
+
+/// Metadata for one 4,096-row columnar score projection granule (`0xB4` `SCOL` trailer in `.tsst`).
+/// Stores ONLY `(trace_id, name, value_num, pass, created_ns, project_id, custom_eval_config_id, span_id)`
+/// — excluding large `rationale` / `metadata` text blobs for 10-30× smaller & faster score analytics!
+#[derive(Clone, Debug)]
+struct ScolGranuleMeta {
+    min_tid: TraceId,
+    max_tid: TraceId,
+    min_created_ns: u64,
+    max_created_ns: u64,
+    row_count: u32,
+    rel_offset: u64,
+    byte_len: u32,
+    flags: u8,
+}
+
+#[derive(Clone)]
+struct SstMeta {
+    id: u64,
+    level: u8,
+    path: PathBuf,
+    min_key: String,
+    max_key: String,
+    _entry_count: u32,
+    bloom: BloomFilter,
+    /// Absolute byte offset where the data blocks begin in the `.tsst` file.
+    data_base_offset: u64,
+    file_size_bytes: u64,
+    /// Sorted 64-entry block index enabling O(log B) single-block seek on point/prefix reads!
+    blocks: Vec<SstBlockMeta>,
+    /// Optional remote S3/ObjectStore backing for stateless compute pods!
+    remote_key: Option<String>,
+    remote_store: Option<Arc<dyn ObjectStore>>,
+    /// Lightweight per-SST in-memory score zone map & bloom filter (None for unindexed remote SSTs).
+    score_zm: Option<Arc<SstScoreZoneMap>>,
+    /// Pre-aggregated O(1) score rollup decoded from the optional `0xB3` `.tsst` metadata trailer.
+    score_rollup: Option<Arc<SstScoreRollup>>,
+    /// Optional 4,096-row columnar score projection granules decoded from the `0xB4` `.tsst` trailer.
+    scol_granules: Vec<ScolGranuleMeta>,
+    /// True when `scol_granules` are strictly non-decreasing in `min_tid`/`max_tid` (enables O(log G) seek).
+    scol_tid_sorted: bool,
+}
+
+/// Dedicated LSM-Tree engine for mutable agent evaluation entities.
+pub struct EvalLsmStore {
+    dir: PathBuf,
+    memtable: BTreeMap<String, LsmEntry>,
+    memtable_bytes: usize,
+    flush_threshold_bytes: usize,
+    ssts: Vec<SstMeta>,
+    next_sst_id: u64,
+    /// O(1) cache of appended chunk counts per `track_id` to eliminate O(N^2) MediaTrack rewrites.
+    media_chunk_counts: HashMap<String, u32>,
+    key_ring: Option<KeyRing>,
+    /// Pending remote SSTs recorded in LSM_MANIFEST before an ObjectStore is attached.
+    pending_remote: Vec<ManifestEvalSstEntry>,
+    /// Lazily-populated bounded hot score index shared across concurrent readers via `Arc`.
+    hot_score_cache: RwLock<Option<Arc<ScoreHotIndex>>>,
+}
+
+impl EvalLsmStore {
+    pub fn open(dir: impl AsRef<Path>, flush_threshold_bytes: usize) -> Result<Self> {
+        Self::open_with_keyring(dir, flush_threshold_bytes, None)
+    }
+
+    pub fn open_with_encryption(
+        dir: impl AsRef<Path>,
+        flush_threshold_bytes: usize,
+        encryption_key: Option<[u8; 32]>,
+    ) -> Result<Self> {
+        Self::open_with_keyring(dir, flush_threshold_bytes, KeyRing::from_optional_key(encryption_key))
+    }
+
+    pub fn open_with_keyring(
+        dir: impl AsRef<Path>,
+        flush_threshold_bytes: usize,
+        key_ring: Option<KeyRing>,
+    ) -> Result<Self> {
+        let dir = dir.as_ref().to_path_buf();
+        fs::create_dir_all(&dir)?;
+
+        let mut ssts = Vec::new();
+        let mut pending_remote = Vec::new();
+        let mut next_sst_id = 1u64;
+        let manifest = dir.join("LSM_MANIFEST");
+        if manifest.exists() {
+            let text = fs::read_to_string(&manifest)?;
+            for line in text.lines() {
+                if let Some(rest) = line.strip_prefix("next_id=") {
+                    next_sst_id = rest.parse().unwrap_or(1);
+                } else if let Some(rest) = line.strip_prefix("sst=") {
+                    let parts: Vec<&str> = rest.split('|').collect();
+                    if parts.len() == 3 {
+                        let id: u64 = parts[0].parse().unwrap_or(0);
+                        let level: u8 = parts[1].parse().unwrap_or(0);
+                        let path = dir.join(parts[2]);
+                        if !path.exists() {
+                            return Err(DbError::Corruption(format!(
+                                "missing SSTable referenced in LSM_MANIFEST: {:?}",
+                                path
+                            )));
+                        }
+                        let active_kr = key_ring.as_ref().filter(|k| k.has_master_key());
+                        let meta = read_sst_meta(id, level, &path, active_kr)?;
+                        // Fail fast on open if key mismatch or plaintext downgrade on any existing SST!
+                        if !meta.blocks.is_empty() {
+                            let _ = read_sst_block(&meta, 0, active_kr)?;
+                        } else if active_kr.is_some() {
+                            return Err(DbError::Corruption(format!(
+                                "legacy plaintext .tsst {:?} rejected while encryption key_ring is configured",
+                                path
+                            )));
+                        }
+                        next_sst_id = next_sst_id.max(id + 1);
+                        ssts.push(meta);
+                    }
+                } else if let Some(rest) = line.strip_prefix("remote_sst=") {
+                    let parts: Vec<&str> = rest.split('|').collect();
+                    if parts.len() == 5
+                        && let (Ok(id), Ok(level), Ok(sz)) = (
+                            parts[0].parse::<u64>(),
+                            parts[1].parse::<u8>(),
+                            parts[4].parse::<u64>(),
+                        )
+                    {
+                        next_sst_id = next_sst_id.max(id + 1);
+                        pending_remote.push(ManifestEvalSstEntry {
+                            sst_id: id,
+                            level,
+                            filename: parts[2].to_string(),
+                            object_key: parts[3].to_string(),
+                            file_size_bytes: sz,
+                        });
+                    }
+                }
+            }
+        }
+
+        Ok(Self {
+            dir,
+            memtable: BTreeMap::new(),
+            memtable_bytes: 0,
+            flush_threshold_bytes: flush_threshold_bytes.max(32 * 1024),
+            ssts,
+            next_sst_id,
+            media_chunk_counts: HashMap::new(),
+            key_ring,
+            pending_remote,
+            hot_score_cache: RwLock::new(None),
+        })
+    }
+
+    #[inline]
+    fn invalidate_score_cache(&mut self) {
+        if let Ok(slot) = self.hot_score_cache.get_mut() {
+            *slot = None;
+        }
+    }
+
+    /// Live-rotate the active encryption KeyRing for future SST flushes while retaining older
+    /// key IDs for transparent decryption of historical SSTs!
+    pub fn set_key_ring(&mut self, key_ring: Option<KeyRing>) {
+        self.key_ring = key_ring;
+        self.invalidate_score_cache();
+    }
+
+    /// Mount remote `.tsst` files from the versioned `ObjectStoreManifest` (plus any `pending_remote`
+    /// entries from local `LSM_MANIFEST`) so stateless compute pods serve eval scores, RL signals,
+    /// voice sessions, media tracks, memories, roles, and views directly via byte-range GETs!
+    pub fn mount_remote_ssts(
+        &mut self,
+        entries: &[ManifestEvalSstEntry],
+        store: Arc<dyn ObjectStore>,
+    ) -> Result<usize> {
+        // Build combined list WITHOUT mutating `self.pending_remote` or `self.ssts` until EVERY
+        // remote fetch succeeds so any transient S3/GCS error leaves existing state 100% intact!
+        let mut combined: Vec<ManifestEvalSstEntry> =
+            Vec::with_capacity(self.pending_remote.len() + entries.len());
+        combined.extend(self.pending_remote.iter().cloned());
+        combined.extend(entries.iter().cloned());
+
+        let mut existing_remote: HashMap<String, usize> = HashMap::new();
+        let mut local_count = 0usize;
+        for (idx, sst) in self.ssts.iter().enumerate() {
+            if let Some(ref rk) = sst.remote_key {
+                existing_remote.insert(rk.clone(), idx);
+            } else {
+                local_count += 1;
+            }
+        }
+
+        let mut seen = std::collections::HashSet::new();
+        let mut mounted = Vec::with_capacity(combined.len() + local_count);
+        let mut newly_mounted = 0usize;
+        let mut max_next_sst_id = self.next_sst_id;
+        for entry in combined {
+            if !seen.insert(entry.object_key.clone()) {
+                continue;
+            }
+            if let Some(&idx) = existing_remote.get(&entry.object_key) {
+                let mut reuse = self.ssts[idx].clone();
+                reuse.remote_store = Some(store.clone());
+                mounted.push(reuse);
+            } else {
+                let active_kr = self.key_ring.as_ref().filter(|k| k.has_master_key());
+                let meta = read_sst_meta_remote(
+                    entry.sst_id,
+                    entry.level,
+                    self.dir.join(&entry.filename),
+                    entry.object_key.clone(),
+                    entry.file_size_bytes,
+                    store.clone(),
+                    active_kr,
+                )?;
+                if !meta.blocks.is_empty() && active_kr.is_some() {
+                    let _ = read_sst_block(&meta, 0, active_kr)?;
+                }
+                max_next_sst_id = max_next_sst_id.max(entry.sst_id.saturating_add(1));
+                mounted.push(meta);
+                newly_mounted += 1;
+            }
+        }
+        for sst in &self.ssts {
+            if sst.remote_key.is_none() {
+                mounted.push(sst.clone());
+            }
+        }
+        // All remote fetches succeeded: commit atomically!
+        self.ssts = mounted;
+        self.pending_remote.clear();
+        self.next_sst_id = max_next_sst_id;
+        self.invalidate_score_cache();
+        Ok(newly_mounted)
+    }
+
+    /// Upload all locally flushed `.tsst` files to `ObjectStore`, returning their manifest entries
+    /// (caller commits them into `ObjectStoreManifest`, then calls `mark_ssts_published` to unlink local copies!).
+    pub fn upload_local_ssts_to_object_store(
+        &self,
+        store: &Arc<dyn ObjectStore>,
+        prefix: &str,
+    ) -> Result<Vec<(ManifestEvalSstEntry, PathBuf)>> {
+        let clean_prefix = prefix.trim_matches('/');
+        let mut uploaded = Vec::new();
+        for sst in &self.ssts {
+            if sst.remote_key.is_some() || !sst.path.exists() {
+                continue;
+            }
+            let raw = fs::read(&sst.path)?;
+            let fname = sst
+                .path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| format!("L{}_{:08}.tsst", sst.level, sst.id));
+            let nonce = SpanId::new_random().to_hex();
+            let object_key = format!(
+                "{clean_prefix}/eval_lsm/L{}_{:08}_{nonce}.tsst",
+                sst.level, sst.id
+            );
+            store.put(&object_key, &raw)?;
+            uploaded.push((
+                ManifestEvalSstEntry {
+                    sst_id: sst.id,
+                    level: sst.level,
+                    filename: fname,
+                    object_key,
+                    file_size_bytes: raw.len() as u64,
+                },
+                sst.path.clone(),
+            ));
+        }
+        Ok(uploaded)
+    }
+
+    /// Transition published local `.tsst` files to remote-backed, commit `LSM_MANIFEST` FIRST,
+    /// and ONLY THEN unlink local `.tsst` files!
+    pub fn mark_ssts_published(
+        &mut self,
+        published: &[(ManifestEvalSstEntry, PathBuf)],
+        store: Arc<dyn ObjectStore>,
+    ) -> Result<()> {
+        if published.is_empty() {
+            return Ok(());
+        }
+        let mut to_unlink = Vec::new();
+        for (entry, local_path) in published {
+            if let Some(sst) = self
+                .ssts
+                .iter_mut()
+                .find(|s| s.remote_key.is_none() && s.path == *local_path)
+            {
+                sst.remote_key = Some(entry.object_key.clone());
+                sst.remote_store = Some(store.clone());
+                sst.file_size_bytes = entry.file_size_bytes;
+                to_unlink.push(local_path.clone());
+            }
+        }
+        self.commit_manifest()?;
+        for p in to_unlink {
+            if p.exists() {
+                let _ = fs::remove_file(p);
+            }
+        }
+        Ok(())
+    }
+
+    fn composite_key(ns: LsmNamespace, key: &str) -> String {
+        format!("{}:{key}", ns as u8)
+    }
+
+    fn put_raw(&mut self, ns: LsmNamespace, key: &str, version_ns: u64, payload: Vec<u8>) -> Result<()> {
+        let ck = Self::composite_key(ns, key);
+        let should_insert = match self.memtable.get(&ck) {
+            Some(existing) => version_ns >= existing.version_ns,
+            None => true,
+        };
+        if should_insert {
+            if ns == LsmNamespace::Score {
+                self.invalidate_score_cache();
+            }
+            self.memtable_bytes += ck.len() + payload.len() + 16;
+            self.memtable.insert(
+                ck,
+                LsmEntry {
+                    version_ns,
+                    deleted: false,
+                    payload,
+                },
+            );
+            if self.memtable_bytes >= self.flush_threshold_bytes {
+                self.flush()?;
+            }
+        }
+        Ok(())
+    }
+
+    fn delete_raw(&mut self, ns: LsmNamespace, key: &str, version_ns: u64) -> Result<()> {
+        let ck = Self::composite_key(ns, key);
+        let should_insert = match self.memtable.get(&ck) {
+            Some(existing) => version_ns >= existing.version_ns,
+            None => true,
+        };
+        if should_insert {
+            if ns == LsmNamespace::Score {
+                self.invalidate_score_cache();
+            }
+            self.memtable_bytes += ck.len() + 16;
+            self.memtable.insert(
+                ck,
+                LsmEntry {
+                    version_ns,
+                    deleted: true,
+                    payload: Vec::new(),
+                },
+            );
+            if self.memtable_bytes >= self.flush_threshold_bytes {
+                self.flush()?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Flush active memtable to an immutable L0 `.tsst` SSTable.
+    pub fn flush(&mut self) -> Result<bool> {
+        if self.memtable.is_empty() {
+            return Ok(false);
+        }
+        let id = self.next_sst_id;
+        self.next_sst_id += 1;
+        let meta = write_sst(
+            &self.dir,
+            id,
+            0,
+            &self.memtable,
+            self.key_ring.as_ref(),
+        )?;
+        self.ssts.push(meta);
+        self.memtable.clear();
+        self.memtable_bytes = 0;
+        self.commit_manifest()?;
+
+        // Auto-compact if local L0 has >= 4 tables
+        let l0_count = self
+            .ssts
+            .iter()
+            .filter(|s| s.level == 0 && s.remote_key.is_none())
+            .count();
+        if l0_count >= 4 {
+            let _ = self.compact()?;
+        }
+        Ok(true)
+    }
+
+    /// Bounded-memory K-way streaming leveled compaction over local SSTs:
+    /// streams 1 block (64 entries) per SST at a time through a min-heap, resolves LWW versions,
+    /// purges tombstones (when no remote SSTs exist; retains tombstones when remote SSTs exist so
+    /// deletions shadow older remote entries!), and emits bounded L1 `.tsst` files.
+    /// Commits `LSM_MANIFEST` BEFORE mutating `self.ssts` or unlinking old SSTs!
+    pub fn compact(&mut self) -> Result<usize> {
+        let local_ssts: Vec<SstMeta> = self
+            .ssts
+            .iter()
+            .filter(|s| s.remote_key.is_none())
+            .cloned()
+            .collect();
+        let remote_ssts: Vec<SstMeta> = self
+            .ssts
+            .iter()
+            .filter(|s| s.remote_key.is_some())
+            .cloned()
+            .collect();
+        let keep_tombstones = !remote_ssts.is_empty() || !self.pending_remote.is_empty();
+        if local_ssts.len() <= 1 {
+            return Ok(0);
+        }
+        self.compact_local_ssts_inner(local_ssts, remote_ssts, keep_tombstones)
+    }
+
+    /// Flush active memtable and merge ALL local `.tsst` files (including a single L0 SST)
+    /// into minimal disjoint sorted L1 runs with tombstones purged (when no remote SSTs exist).
+    pub fn compact_all(&mut self) -> Result<usize> {
+        let _ = self.flush()?;
+        let local_ssts: Vec<SstMeta> = self
+            .ssts
+            .iter()
+            .filter(|s| s.remote_key.is_none())
+            .cloned()
+            .collect();
+        let remote_ssts: Vec<SstMeta> = self
+            .ssts
+            .iter()
+            .filter(|s| s.remote_key.is_some())
+            .cloned()
+            .collect();
+        let keep_tombstones = !remote_ssts.is_empty() || !self.pending_remote.is_empty();
+        if local_ssts.is_empty() {
+            return Ok(0);
+        }
+        let scol_v2_ready = local_ssts[0].scol_granules.iter().all(|g| {
+            (g.flags
+                & (SCOL_FLAG_ALL_RAW_TID_DASHED
+                    | SCOL_FLAG_NO_RAW_TID
+                    | SCOL_FLAG_HAS_RUN_RAW_TID_KINDS))
+                != 0
+        });
+        if local_ssts.len() == 1
+            && local_ssts[0].level >= 1
+            && (keep_tombstones
+                || !local_ssts[0]
+                    .score_zm
+                    .as_ref()
+                    .is_some_and(|zm| zm.has_tombstones))
+            && ((!local_ssts[0].scol_granules.is_empty() && scol_v2_ready)
+                || local_ssts[0]
+                    .score_zm
+                    .as_ref()
+                    .is_some_and(|zm| zm.score_count == 0))
+        {
+            return Ok(0);
+        }
+        self.compact_local_ssts_inner(local_ssts, remote_ssts, keep_tombstones)
+    }
+
+    fn compact_local_ssts_inner(
+        &mut self,
+        local_ssts: Vec<SstMeta>,
+        remote_ssts: Vec<SstMeta>,
+        keep_tombstones: bool,
+    ) -> Result<usize> {
+        use std::cmp::Reverse;
+        use std::collections::{BinaryHeap, VecDeque};
+
+        const MAX_L1_ENTRIES: usize = 65_536;
+        const MAX_L1_BYTES: usize = 32 * 1024 * 1024;
+
+        let old_count = local_ssts.len();
+        let old_paths: Vec<PathBuf> = local_ssts.iter().map(|s| s.path.clone()).collect();
+
+        struct SstCursor {
+            next_block: usize,
+            legacy_loaded: bool,
+            buf: VecDeque<(String, LsmEntry)>,
+        }
+
+        #[derive(Eq, PartialEq)]
+        struct HeapItem {
+            key: String,
+            version_ns: u64,
+            deleted: bool,
+            sst_id: u64,
+            cursor_idx: usize,
+        }
+        impl Ord for HeapItem {
+            fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+                // Min-heap on key, then MAX version_ns first, then newest sst_id first
+                // (matching `scan_prefix` and `get_exact` on equal `version_ns`!), then
+                // deleted flag and cursor_idx so LWW resolution is 100% deterministic & consistent!
+                other
+                    .key
+                    .cmp(&self.key)
+                    .then_with(|| self.version_ns.cmp(&other.version_ns))
+                    .then_with(|| self.sst_id.cmp(&other.sst_id))
+                    .then_with(|| self.deleted.cmp(&other.deleted))
+                    .then_with(|| self.cursor_idx.cmp(&other.cursor_idx))
+            }
+        }
+        impl PartialOrd for HeapItem {
+            fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+                Some(self.cmp(other))
+            }
+        }
+
+        let mut cursors: Vec<SstCursor> = local_ssts
+            .iter()
+            .map(|_| SstCursor {
+                next_block: 0,
+                legacy_loaded: false,
+                buf: VecDeque::new(),
+            })
+            .collect();
+
+        let next_from_cursor = |idx: usize,
+                                cursors: &mut [SstCursor],
+                                ssts: &[SstMeta],
+                                kr: Option<&KeyRing>|
+         -> Result<Option<(String, LsmEntry)>> {
+            let cur = &mut cursors[idx];
+            if cur.buf.is_empty() {
+                let sst = &ssts[idx];
+                if !sst.blocks.is_empty() {
+                    if cur.next_block < sst.blocks.len() {
+                        let rows = read_sst_block(sst, cur.next_block, kr)?;
+                        cur.next_block += 1;
+                        cur.buf.extend(rows);
+                    }
+                } else if !cur.legacy_loaded {
+                    cur.legacy_loaded = true;
+                    cur.buf.extend(read_sst_all(sst, kr)?);
+                }
+            }
+            Ok(cur.buf.pop_front())
+        };
+
+        let mut heap: BinaryHeap<HeapItem> = BinaryHeap::new();
+        let mut active_entries: Vec<Option<(String, LsmEntry)>> = vec![None; local_ssts.len()];
+        let kr_ref = self.key_ring.as_ref();
+
+        for (idx, slot) in active_entries.iter_mut().enumerate() {
+            if let Some((k, e)) = next_from_cursor(idx, &mut cursors, &local_ssts, kr_ref)? {
+                let v = e.version_ns;
+                let del = e.deleted;
+                *slot = Some((k.clone(), e));
+                heap.push(HeapItem {
+                    key: k,
+                    version_ns: v,
+                    deleted: del,
+                    sst_id: local_ssts[idx].id,
+                    cursor_idx: idx,
+                });
+            }
+        }
+
+        let mut new_local_ssts: Vec<SstMeta> = Vec::new();
+        let mut next_id = self.next_sst_id;
+        let mut out_batch: BTreeMap<String, LsmEntry> = BTreeMap::new();
+        let mut out_bytes = 0usize;
+        let mut last_emitted_key: Option<String> = None;
+
+        let stream_res: Result<()> = (|| {
+            while let Some(top) = heap.pop() {
+                let idx = top.cursor_idx;
+                let (k, entry) = active_entries[idx].take().unwrap();
+                // Advance cursor for this SST
+                if let Some((nk, ne)) = next_from_cursor(idx, &mut cursors, &local_ssts, kr_ref)? {
+                    let nv = ne.version_ns;
+                    let ndel = ne.deleted;
+                    active_entries[idx] = Some((nk.clone(), ne));
+                    heap.push(HeapItem {
+                        key: nk,
+                        version_ns: nv,
+                        deleted: ndel,
+                        sst_id: local_ssts[idx].id,
+                        cursor_idx: idx,
+                    });
+                }
+
+                // Highest-version entry for each distinct key pops FIRST due to HeapItem::cmp!
+                if last_emitted_key.as_deref() == Some(k.as_str()) {
+                    continue;
+                }
+                last_emitted_key = Some(k.clone());
+                if entry.deleted && !keep_tombstones {
+                    continue; // Purge tombstones when no older remote SSTs can be shadowed
+                }
+                out_bytes += k.len() + entry.payload.len() + 16;
+                out_batch.insert(k, entry);
+                if out_batch.len() >= MAX_L1_ENTRIES || out_bytes >= MAX_L1_BYTES {
+                    let id = next_id;
+                    next_id += 1;
+                    let meta = write_sst(&self.dir, id, 1, &out_batch, kr_ref)?;
+                    new_local_ssts.push(meta);
+                    out_batch.clear();
+                    out_bytes = 0;
+                }
+            }
+            if !out_batch.is_empty() {
+                let id = next_id;
+                next_id += 1;
+                let meta = write_sst(&self.dir, id, 1, &out_batch, kr_ref)?;
+                new_local_ssts.push(meta);
+            }
+            // Keep unused Reverse import silence clean
+            let _ = Reverse(0u8);
+            Ok(())
+        })();
+
+        if let Err(e) = stream_res {
+            for s in new_local_ssts {
+                let _ = fs::remove_file(&s.path);
+            }
+            return Err(e);
+        }
+
+        let mut combined_ssts = remote_ssts;
+        combined_ssts.extend(new_local_ssts.clone());
+        if let Err(e) = self.commit_manifest_with(&combined_ssts, next_id) {
+            for s in new_local_ssts {
+                let _ = fs::remove_file(&s.path);
+            }
+            return Err(e);
+        }
+
+        self.ssts = combined_ssts;
+        self.next_sst_id = next_id;
+        self.invalidate_score_cache();
+        for p in old_paths {
+            let _ = fs::remove_file(p);
+        }
+        Ok(old_count)
+    }
+
+    /// Scan all live (non-tombstoned, latest-version) entries in a namespace with optional prefix,
+    /// using per-SST block indexes to skip non-overlapping blocks without decompressing the entire SST!
+    fn scan_prefix(&self, ns: LsmNamespace, key_prefix: &str) -> Result<Vec<(String, Vec<u8>)>> {
+        let full_prefix = Self::composite_key(ns, key_prefix);
+        let mut merged: BTreeMap<String, LsmEntry> = BTreeMap::new();
+
+        // Read SSTables (oldest to newest; version_ns resolves LWW accurately)
+        for sst in &self.ssts {
+            if !sst.max_key.is_empty() && sst.max_key < full_prefix {
+                continue;
+            }
+            if !sst.min_key.is_empty()
+                && !sst.min_key.starts_with(&full_prefix)
+                && sst.min_key > full_prefix
+            {
+                continue;
+            }
+            for (k, entry) in read_sst_prefix(sst, &full_prefix, self.key_ring.as_ref())? {
+                if k.starts_with(&full_prefix) {
+                    match merged.get(&k) {
+                        Some(curr) if curr.version_ns > entry.version_ns => {}
+                        _ => {
+                            merged.insert(k, entry);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Overlay active memtable
+        for (k, entry) in self.memtable.range(full_prefix.clone()..) {
+            if !k.starts_with(&full_prefix) {
+                break;
+            }
+            match merged.get(k) {
+                Some(curr) if curr.version_ns > entry.version_ns => {}
+                _ => {
+                    merged.insert(k.clone(), entry.clone());
+                }
+            }
+        }
+
+        let ns_strip = format!("{}:", ns as u8);
+        Ok(merged
+            .into_iter()
+            .filter(|(_, e)| !e.deleted)
+            .map(|(k, e)| (k.strip_prefix(&ns_strip).unwrap_or(&k).to_string(), e.payload))
+            .collect())
+    }
+
+    /// O(log B) block-indexed point lookup: checks Bloom filter + binary searches 64-entry blocks
+    /// so only ONE small block is ever read & decompressed from disk!
+    fn get_exact(&self, ns: LsmNamespace, key: &str) -> Result<Option<Vec<u8>>> {
+        let ck = Self::composite_key(ns, key);
+        let mut best: Option<LsmEntry> = self.memtable.get(&ck).cloned();
+
+        for sst in self.ssts.iter().rev() {
+            if ck < sst.min_key || ck > sst.max_key || !sst.bloom.may_contain(ck.as_bytes()) {
+                continue;
+            }
+            if let Some(entry) = read_sst_point(sst, &ck, self.key_ring.as_ref())? {
+                match &best {
+                    Some(b) if b.version_ns >= entry.version_ns => {}
+                    _ => best = Some(entry),
+                }
+            }
+        }
+
+        Ok(best.and_then(|e| if e.deleted { None } else { Some(e.payload) }))
+    }
+
+    // ---- High-Level Typed API ----
+
+    pub fn put_score(&mut self, score: &EvalScore) -> Result<()> {
+        self.put_raw(LsmNamespace::Score, &score.lsm_key(), score.version_ns, score.encode_bin())
+    }
+
+    pub fn delete_score(&mut self, lsm_key: &str, version_ns: u64) -> Result<()> {
+        self.delete_raw(LsmNamespace::Score, lsm_key, version_ns)
+    }
+
+    pub fn scores_for_trace(&self, trace_id: &TraceId) -> Result<Vec<EvalScore>> {
+        self.query_scores_filtered(&EvalScoreFilter {
+            trace_id: Some(*trace_id),
+            ..Default::default()
+        })
+    }
+
+    pub fn all_scores(&self) -> Result<Vec<EvalScore>> {
+        if let Some(hot) = self.get_or_build_hot_score_index()? {
+            return Ok(hot.scores.clone());
+        }
+        let rows = self.scan_prefix(LsmNamespace::Score, "")?;
+        rows.into_iter()
+            .map(|(_, bytes)| EvalScore::decode_bin(&bytes))
+            .collect()
+    }
+
+    /// Indexed & zone-map pruned filtered score query (`< 1 ms` for `trace_id` point lookups
+    /// both cold and warm, zero unnecessary `.tsst` reads, optional `ORDER BY created_ns DESC`
+    /// + `LIMIT` early-stop).
+    pub fn query_scores_filtered(&self, filter: &EvalScoreFilter) -> Result<Vec<EvalScore>> {
+        if filter.limit == Some(0) || filter.is_statically_empty() {
+            return Ok(Vec::new());
+        }
+
+        // Fast Path A: `trace_id` point lookup!
+        // Uses cached `ScoreHotIndex` if already warm; otherwise does a direct O(log B)
+        // single-block `.tsst` prefix seek WITHOUT triggering a full 100k hot-index build!
+        if filter.trace_id.is_some() {
+            let cached = self
+                .hot_score_cache
+                .read()
+                .ok()
+                .and_then(|g| g.clone());
+            if let Some(hot) = cached {
+                return Ok(hot.query(filter));
+            }
+            return self.query_scores_by_trace_cold(filter);
+        }
+
+        // Fast Path B: Check if all SSTs + memtable are statically pruned before touching disk!
+        if self.all_sources_pruned_by_zonemap(filter) {
+            return Ok(Vec::new());
+        }
+
+        if let Some(hot) = self.get_or_build_hot_score_index()? {
+            return Ok(hot.query(filter));
+        }
+
+        // Bounded-memory disk streaming fallback (remote-only SSTs or > MAX_HOT_SCORE_CACHE_ENTRIES).
+        let mut out = Vec::new();
+        let cap_before_sort = if filter.desc_created_at {
+            None
+        } else {
+            filter.limit
+        };
+        let mut inner_filter = filter.clone();
+        inner_filter.limit = cap_before_sort;
+        self.for_each_score_filtered_disk(&inner_filter, |sc| {
+            out.push(sc.clone());
+        })?;
+        if filter.desc_created_at {
+            out.sort_unstable_by(|a, b| {
+                b.created_ns
+                    .cmp(&a.created_ns)
+                    .then_with(|| a.score_id.cmp(&b.score_id))
+            });
+            if let Some(lim) = filter.limit {
+                out.truncate(lim);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Zero-clone streaming visitor over all live `EvalScore` entries matching `filter`.
+    /// Avoids allocating/cloning a `Vec<EvalScore>` when callers compute custom aggregations
+    /// or projections (e.g. `GROUP BY name`, `GROUP BY toStartOfHour(created_at)`).
+    pub fn for_each_score_filtered<F>(&self, filter: &EvalScoreFilter, mut f: F) -> Result<()>
+    where
+        F: FnMut(&EvalScore),
+    {
+        if filter.limit == Some(0) || filter.is_statically_empty() {
+            return Ok(());
+        }
+
+        if filter.trace_id.is_some() {
+            let cached = self
+                .hot_score_cache
+                .read()
+                .ok()
+                .and_then(|g| g.clone());
+            if let Some(hot) = cached {
+                hot.for_each(filter, f);
+                return Ok(());
+            }
+            let scores = self.query_scores_by_trace_cold(filter)?;
+            for sc in &scores {
+                f(sc);
+            }
+            return Ok(());
+        }
+
+        if self.all_sources_pruned_by_zonemap(filter) {
+            return Ok(());
+        }
+
+        if let Some(hot) = self.get_or_build_hot_score_index()? {
+            hot.for_each(filter, f);
+            return Ok(());
+        }
+
+        self.for_each_score_filtered_disk(filter, f)
+    }
+
+    /// Zero-clone, zero-`RowMap` filtered columnar/indexed score aggregation supporting
+    /// global (`None`), `GROUP BY name`, `GROUP BY custom_eval_config_id`,
+    /// `GROUP BY project_id`, and `GROUP BY toStartOfHour(created_ns)`.
+    pub fn aggregate_scores_filtered(
+        &self,
+        filter: &EvalScoreFilter,
+        group_by: EvalScoreGroupBy,
+    ) -> Result<Vec<EvalScoreGroupAgg>> {
+        if filter.is_statically_empty() || self.all_sources_pruned_by_zonemap(filter) {
+            return Ok(empty_score_agg_result(group_by));
+        }
+
+        // O(1) zero-I/O metadata rollup fast path (works on BOTH Hot SSD & stateless Cold S3/GCS!).
+        if let Some(rolled) = self.try_aggregate_scores_from_rollups(filter, group_by) {
+            return Ok(rolled);
+        }
+
+        // For `trace_id` queries when hot cache isn't built yet, use O(log B) cold seek directly!
+        if filter.trace_id.is_some() {
+            let cached = self
+                .hot_score_cache
+                .read()
+                .ok()
+                .and_then(|g| g.clone());
+            if let Some(hot) = cached {
+                return Ok(hot.aggregate(filter, group_by));
+            }
+            let mut acc = ScoreAggAccumulator::new(group_by);
+            let mut scan_filter = filter.clone();
+            scan_filter.limit = None;
+            scan_filter.desc_created_at = false;
+            if self.is_disjoint_compacted_scores() {
+                self.aggregate_scores_disjoint_streaming(&scan_filter, &mut acc)?;
+                return Ok(acc.finalize());
+            }
+            let scores = self.query_scores_by_trace_cold(&scan_filter)?;
+            for sc in &scores {
+                acc.add_score(sc);
+            }
+            return Ok(acc.finalize());
+        }
+
+        if let Some(hot) = self.get_or_build_hot_score_index()? {
+            return Ok(hot.aggregate(filter, group_by));
+        }
+
+        let mut acc = ScoreAggAccumulator::new(group_by);
+        let mut scan_filter = filter.clone();
+        scan_filter.limit = None;
+        scan_filter.desc_created_at = false;
+        if self.is_disjoint_compacted_scores() {
+            self.aggregate_scores_disjoint_streaming(&scan_filter, &mut acc)?;
+            return Ok(acc.finalize());
+        }
+        self.for_each_score_filtered_disk(&scan_filter, |sc| {
+            acc.add_score(sc);
+        })?;
+        Ok(acc.finalize())
+    }
+
+    /// Returns `true` when at least one SST in this store carries a `0xB4` `SCOL` columnar score index.
+    pub fn has_scol_index(&self) -> bool {
+        self.ssts.iter().any(|s| !s.scol_granules.is_empty())
+    }
+
+    /// Zero-allocation slab-streaming binary score aggregation across disjoint compacted L1 SSTs:
+    /// prefers the `0xB4` `SCOL` columnar score projection granules (reads ONLY `(trace_id, name,
+    /// value_num, pass, created_ns, ...)` without touching large `rationale` text blobs!), and
+    /// transparently falls back to `8 MiB` slab-streaming over raw LZ4 row blocks for legacy `.tsst`.
+    fn aggregate_scores_disjoint_streaming(
+        &self,
+        filter: &EvalScoreFilter,
+        acc: &mut ScoreAggAccumulator,
+    ) -> Result<()> {
+        let full_prefix = match filter.trace_id {
+            Some(tid) => format!("{SCORE_NS_PREFIX}{}:", tid.to_hex()),
+            None => SCORE_NS_PREFIX.to_string(),
+        };
+        for sst in &self.ssts {
+            if !sst_key_range_overlaps_prefix(sst, &full_prefix) {
+                continue;
+            }
+            if let Some(ref zm) = sst.score_zm
+                && !zm.may_match(filter, true)
+            {
+                continue;
+            }
+            if filter.raw_span_id.is_none()
+                && !sst.scol_granules.is_empty()
+                && scol_can_answer_sst(sst, filter)
+            {
+                aggregate_sst_from_scol(sst, filter, self.key_ring.as_ref(), acc)?;
+                continue;
+            }
+            visit_sst_prefix_raw_slices(
+                sst,
+                &full_prefix,
+                self.key_ring.as_ref(),
+                |k, deleted, payload| {
+                    if deleted || !k.starts_with(&full_prefix) {
+                        return Ok(true);
+                    }
+                    let raw = extract_score_agg_fields_fast(payload).ok_or_else(|| {
+                        DbError::Corruption("corrupt EvalScore binary payload in .tsst".into())
+                    })?;
+                    if raw_score_matches_filter(&raw, filter) {
+                        acc.add_raw_fields(&raw);
+                    }
+                    Ok(true)
+                },
+            )?;
+        }
+        Ok(())
+    }
+
+    /// True when memtable has no score entries, NO score-bearing SST carries tombstones,
+    /// and all score-bearing SST key ranges are strictly disjoint (so every live score key
+    /// appears in at most one SST and O(1) `0xB3` rollups are 100% exact!).
+    fn is_disjoint_score_ssts_no_tombstones(&self) -> bool {
+        if self.memtable_has_scores() {
+            return false;
+        }
+        let mut ranges: Vec<(&str, &str)> = Vec::new();
+        for sst in &self.ssts {
+            if !sst_key_range_overlaps_prefix(sst, SCORE_NS_PREFIX) {
+                continue;
+            }
+            let Some(ref r) = sst.score_rollup else {
+                return false;
+            };
+            if r.has_tombstones {
+                return false;
+            }
+            if r.score_count == 0 {
+                continue;
+            }
+            if sst.min_key.is_empty() || sst.max_key.is_empty() {
+                return false;
+            }
+            ranges.push((sst.min_key.as_str(), sst.max_key.as_str()));
+        }
+        if ranges.len() <= 1 {
+            return true;
+        }
+        ranges.sort_unstable_by(|a, b| a.0.cmp(b.0));
+        for w in ranges.windows(2) {
+            if w[0].1 >= w[1].0 {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Answer `aggregate_scores_filtered` in O(1) (`< 0.1 ms`, ZERO block reads / ZERO GCS GETs)
+    /// directly from per-`.tsst` `0xB3` metadata rollups whenever every invariant holds strictly.
+    fn try_aggregate_scores_from_rollups(
+        &self,
+        filter: &EvalScoreFilter,
+        group_by: EvalScoreGroupBy,
+    ) -> Option<Vec<EvalScoreGroupAgg>> {
+        if filter.trace_id.is_some()
+            || filter.raw_trace_id.is_some()
+            || filter.span_id.is_some()
+            || filter.raw_span_id.is_some()
+        {
+            return None;
+        }
+        if !self.is_disjoint_score_ssts_no_tombstones() {
+            return None;
+        }
+        let mut global = AggSlot::new();
+        let mut by_str: HashMap<Option<String>, AggSlot> = HashMap::new();
+        let mut by_hour: HashMap<u64, AggSlot> = HashMap::new();
+
+        for sst in &self.ssts {
+            if !sst_key_range_overlaps_prefix(sst, SCORE_NS_PREFIX) {
+                continue;
+            }
+            let r = sst.score_rollup.as_ref()?;
+            if r.score_count == 0 {
+                continue;
+            }
+            if let Some(lo) = filter.min_created_ns {
+                if r.max_created_ns < lo {
+                    continue;
+                }
+                if r.min_created_ns < lo {
+                    return None;
+                }
+            }
+            if let Some(hi) = filter.max_created_ns {
+                if r.min_created_ns > hi {
+                    continue;
+                }
+                if r.max_created_ns > hi {
+                    return None;
+                }
+            }
+            match group_by {
+                EvalScoreGroupBy::None
+                    if filter.project_id.is_none()
+                        && filter.name.is_none()
+                        && filter.custom_eval_config_id.is_none() =>
+                {
+                    global.merge(&r.total);
+                }
+                EvalScoreGroupBy::None | EvalScoreGroupBy::Name | EvalScoreGroupBy::ProjectId
+                    if filter.custom_eval_config_id.is_none() =>
+                {
+                    let pn = r.by_project_name.as_ref()?;
+                    for (pid_opt, name, slot) in pn {
+                        if let Some(ref want_pid) = filter.project_id
+                            && pid_opt.as_deref() != Some(want_pid.as_str())
+                        {
+                            continue;
+                        }
+                        if let Some(ref want_name) = filter.name
+                            && name != want_name
+                        {
+                            continue;
+                        }
+                        match group_by {
+                            EvalScoreGroupBy::None => global.merge(slot),
+                            EvalScoreGroupBy::Name => {
+                                by_str
+                                    .entry(Some(name.clone()))
+                                    .or_insert_with(AggSlot::new)
+                                    .merge(slot);
+                            }
+                            EvalScoreGroupBy::ProjectId => {
+                                by_str
+                                    .entry(pid_opt.clone())
+                                    .or_insert_with(AggSlot::new)
+                                    .merge(slot);
+                            }
+                            _ => unreachable!(),
+                        }
+                    }
+                }
+                EvalScoreGroupBy::None | EvalScoreGroupBy::CustomEvalConfigId
+                    if filter.project_id.is_none() && filter.name.is_none() =>
+                {
+                    let cfgs = r.by_config.as_ref()?;
+                    for (cfg_opt, slot) in cfgs {
+                        if let Some(ref want_cfg) = filter.custom_eval_config_id
+                            && cfg_opt.as_deref() != Some(want_cfg.as_str())
+                        {
+                            continue;
+                        }
+                        match group_by {
+                            EvalScoreGroupBy::None => global.merge(slot),
+                            EvalScoreGroupBy::CustomEvalConfigId => {
+                                by_str
+                                    .entry(cfg_opt.clone())
+                                    .or_insert_with(AggSlot::new)
+                                    .merge(slot);
+                            }
+                            _ => unreachable!(),
+                        }
+                    }
+                }
+                EvalScoreGroupBy::HourBucket
+                    if filter.project_id.is_none()
+                        && filter.name.is_none()
+                        && filter.custom_eval_config_id.is_none() =>
+                {
+                    let hours = r.by_hour.as_ref()?;
+                    for (h, slot) in hours {
+                        by_hour
+                            .entry(*h)
+                            .or_insert_with(AggSlot::new)
+                            .merge(slot);
+                    }
+                }
+                _ => return None,
+            }
+        }
+
+        Some(match group_by {
+            EvalScoreGroupBy::None => vec![global.into_group(None, None)],
+            EvalScoreGroupBy::Name
+            | EvalScoreGroupBy::ProjectId
+            | EvalScoreGroupBy::CustomEvalConfigId => by_str
+                .into_iter()
+                .map(|(k, slot)| slot.into_group(k, None))
+                .collect(),
+            EvalScoreGroupBy::HourBucket => by_hour
+                .into_iter()
+                .map(|(h, slot)| slot.into_group(None, Some(h)))
+                .collect(),
+        })
+    }
+
+    fn has_remote_only_ssts(&self) -> bool {
+        self.ssts
+            .iter()
+            .any(|s| s.remote_key.is_some() && !s.path.exists())
+    }
+
+    fn memtable_has_scores(&self) -> bool {
+        self.memtable
+            .range(SCORE_NS_PREFIX.to_string()..)
+            .next()
+            .is_some_and(|(k, _)| k.starts_with(SCORE_NS_PREFIX))
+    }
+
+    /// True when all score-bearing SSTs are non-overlapping compacted L1 runs AND memtable
+    /// contains no score entries — enabling 100% zero-`BTreeMap` streaming & full secondary pruning!
+    fn is_disjoint_compacted_scores(&self) -> bool {
+        if self.memtable_has_scores() {
+            return false;
+        }
+        let mut score_ranges: Vec<(&str, &str)> = Vec::new();
+        for sst in &self.ssts {
+            if let Some(ref zm) = sst.score_zm
+                && zm.score_count == 0
+                && !zm.has_tombstones
+            {
+                continue;
+            }
+            if sst.level < 1 {
+                return false;
+            }
+            if sst.min_key.is_empty() || sst.max_key.is_empty() {
+                return false;
+            }
+            score_ranges.push((sst.min_key.as_str(), sst.max_key.as_str()));
+        }
+        if score_ranges.len() <= 1 {
+            return true;
+        }
+        score_ranges.sort_unstable_by(|a, b| a.0.cmp(b.0));
+        for w in score_ranges.windows(2) {
+            if w[0].1 >= w[1].0 {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn estimated_score_count(&self) -> usize {
+        let mut total = 0usize;
+        for sst in &self.ssts {
+            if let Some(ref zm) = sst.score_zm {
+                total = total.saturating_add(zm.score_count as usize);
+            } else {
+                total = total.saturating_add(sst._entry_count as usize);
+            }
+        }
+        if self.memtable_has_scores() {
+            total = total.saturating_add(self.memtable.len());
+        }
+        total
+    }
+
+    fn all_sources_pruned_by_zonemap(&self, filter: &EvalScoreFilter) -> bool {
+        if self.memtable_has_scores() {
+            return false;
+        }
+        let disjoint = self.is_disjoint_compacted_scores();
+        for sst in &self.ssts {
+            if !sst_key_range_overlaps_scores(sst, filter.trace_id) {
+                continue;
+            }
+            match &sst.score_zm {
+                Some(zm) => {
+                    let allow_sec = disjoint || !zm.has_tombstones;
+                    // For non-disjoint SSTs, only prune safely on `score_count == 0` or `trace_id`
+                    // unless we are disjoint L1!
+                    if zm.may_match(filter, disjoint && allow_sec) {
+                        return false;
+                    }
+                }
+                None => return false,
+            }
+        }
+        true
+    }
+
+    fn get_or_build_hot_score_index(&self) -> Result<Option<Arc<ScoreHotIndex>>> {
+        if let Ok(guard) = self.hot_score_cache.read()
+            && let Some(ref hot) = *guard
+        {
+            return Ok(Some(Arc::clone(hot)));
+        }
+        if self.has_remote_only_ssts() || self.estimated_score_count() > MAX_HOT_SCORE_CACHE_ENTRIES
+        {
+            return Ok(None);
+        }
+        let Ok(mut write_guard) = self.hot_score_cache.write() else {
+            return Ok(None);
+        };
+        if let Some(ref hot) = *write_guard {
+            return Ok(Some(Arc::clone(hot)));
+        }
+        let mut live_scores = Vec::with_capacity(self.estimated_score_count().min(65_536));
+        let empty_filter = EvalScoreFilter::default();
+        self.for_each_score_filtered_disk(&empty_filter, |sc| {
+            live_scores.push(sc.clone());
+        })?;
+        if live_scores.len() > MAX_HOT_SCORE_CACHE_ENTRIES {
+            return Ok(None);
+        }
+        let hot = Arc::new(ScoreHotIndex::build(live_scores));
+        *write_guard = Some(Arc::clone(&hot));
+        Ok(Some(hot))
+    }
+
+    /// Direct O(log B) cold point/prefix seek for `filter.trace_id = Some(tid)`:
+    /// prunes SSTs via key range + `trace_id_bloom`, opens each surviving SST ONCE,
+    /// binary searches `sst.blocks` for `1:{tid_hex}:`, and resolves LWW over only
+    /// that single trace's entries!
+    fn query_scores_by_trace_cold(&self, filter: &EvalScoreFilter) -> Result<Vec<EvalScore>> {
+        let Some(tid) = filter.trace_id else {
+            return Ok(Vec::new());
+        };
+        let full_prefix = format!("{SCORE_NS_PREFIX}{}:", tid.to_hex());
+        let mut merged: BTreeMap<String, LsmEntry> = BTreeMap::new();
+
+        for sst in &self.ssts {
+            if !sst.max_key.is_empty() && sst.max_key < full_prefix {
+                continue;
+            }
+            if !sst.min_key.is_empty()
+                && !sst.min_key.starts_with(&full_prefix)
+                && sst.min_key > full_prefix
+            {
+                continue;
+            }
+            if let Some(ref zm) = sst.score_zm
+                && !zm.may_match(filter, false)
+            {
+                continue;
+            }
+            for (k, entry) in read_sst_prefix(sst, &full_prefix, self.key_ring.as_ref())? {
+                if k.starts_with(&full_prefix) {
+                    match merged.get(&k) {
+                        Some(curr) if curr.version_ns > entry.version_ns => {}
+                        _ => {
+                            merged.insert(k, entry);
+                        }
+                    }
+                }
+            }
+        }
+
+        for (k, entry) in self.memtable.range(full_prefix.clone()..) {
+            if !k.starts_with(&full_prefix) {
+                break;
+            }
+            match merged.get(k) {
+                Some(curr) if curr.version_ns > entry.version_ns => {}
+                _ => {
+                    merged.insert(k.clone(), entry.clone());
+                }
+            }
+        }
+
+        let mut out = Vec::new();
+        for (_, entry) in merged {
+            if entry.deleted {
+                continue;
+            }
+            let sc = EvalScore::decode_bin(&entry.payload)?;
+            if score_matches_filter(&sc, filter) {
+                out.push(sc);
+                if !filter.desc_created_at
+                    && let Some(lim) = filter.limit
+                    && out.len() >= lim
+                {
+                    break;
+                }
+            }
+        }
+        if filter.desc_created_at {
+            out.sort_unstable_by(|a, b| {
+                b.created_ns
+                    .cmp(&a.created_ns)
+                    .then_with(|| a.score_id.cmp(&b.score_id))
+            });
+            if let Some(lim) = filter.limit {
+                out.truncate(lim);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Disk-streaming filtered score visitor with zone-map pruning, single-file-handle
+    /// sequential block I/O, and zero-`BTreeMap` streaming on disjoint compacted L1 runs.
+    fn for_each_score_filtered_disk<F>(&self, filter: &EvalScoreFilter, mut f: F) -> Result<()>
+    where
+        F: FnMut(&EvalScore),
+    {
+        let full_prefix = match filter.trace_id {
+            Some(tid) => format!("{SCORE_NS_PREFIX}{}:", tid.to_hex()),
+            None => SCORE_NS_PREFIX.to_string(),
+        };
+        let disjoint = self.is_disjoint_compacted_scores();
+        let mut emitted = 0usize;
+
+        if disjoint {
+            // 100% zero-`BTreeMap` streaming directly over disjoint compacted L1 SST blocks!
+            let mut sst_order: Vec<usize> = (0..self.ssts.len()).collect();
+            sst_order.sort_by(|&a, &b| self.ssts[a].min_key.cmp(&self.ssts[b].min_key));
+            for idx in sst_order {
+                let sst = &self.ssts[idx];
+                if !sst_key_range_overlaps_prefix(sst, &full_prefix) {
+                    continue;
+                }
+                if let Some(ref zm) = sst.score_zm
+                    && !zm.may_match(filter, true)
+                {
+                    continue;
+                }
+                let mut stop = false;
+                visit_sst_prefix_streaming(
+                    sst,
+                    &full_prefix,
+                    self.key_ring.as_ref(),
+                    |k, entry| {
+                        if stop {
+                            return Ok(false);
+                        }
+                        if entry.deleted || !k.starts_with(&full_prefix) {
+                            return Ok(true);
+                        }
+                        // Pre-filter via zero-alloc binary metadata scan before full EvalScore::decode_bin!
+                        if !raw_score_payload_may_match_filter(&entry.payload, filter) {
+                            return Ok(true);
+                        }
+                        let sc = EvalScore::decode_bin(&entry.payload)?;
+                        if score_matches_filter(&sc, filter) {
+                            f(&sc);
+                            emitted += 1;
+                            if !filter.desc_created_at
+                                && let Some(lim) = filter.limit
+                                && emitted >= lim
+                            {
+                                stop = true;
+                                return Ok(false);
+                            }
+                        }
+                        Ok(true)
+                    },
+                )?;
+                if stop {
+                    break;
+                }
+            }
+            return Ok(());
+        }
+
+        // Overlapping SSTs / active memtable: resolve LWW accurately while still skipping
+        // empty-score SSTs and `trace_id`-pruned SSTs!
+        let mut merged: BTreeMap<String, LsmEntry> = BTreeMap::new();
+        for sst in &self.ssts {
+            if !sst_key_range_overlaps_prefix(sst, &full_prefix) {
+                continue;
+            }
+            if let Some(ref zm) = sst.score_zm
+                && !zm.may_match(filter, false)
+            {
+                continue;
+            }
+            visit_sst_prefix_streaming(
+                sst,
+                &full_prefix,
+                self.key_ring.as_ref(),
+                |k, entry| {
+                    if k.starts_with(&full_prefix) {
+                        match merged.get(&k) {
+                            Some(curr) if curr.version_ns > entry.version_ns => {}
+                            _ => {
+                                merged.insert(k, entry);
+                            }
+                        }
+                    }
+                    Ok(true)
+                },
+            )?;
+        }
+
+        for (k, entry) in self.memtable.range(full_prefix.clone()..) {
+            if !k.starts_with(&full_prefix) {
+                break;
+            }
+            match merged.get(k) {
+                Some(curr) if curr.version_ns > entry.version_ns => {}
+                _ => {
+                    merged.insert(k.clone(), entry.clone());
+                }
+            }
+        }
+
+        for (_, entry) in merged {
+            if entry.deleted {
+                continue;
+            }
+            if !raw_score_payload_may_match_filter(&entry.payload, filter) {
+                continue;
+            }
+            let sc = EvalScore::decode_bin(&entry.payload)?;
+            if score_matches_filter(&sc, filter) {
+                f(&sc);
+                emitted += 1;
+                if !filter.desc_created_at
+                    && let Some(lim) = filter.limit
+                    && emitted >= lim
+                {
+                    break;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn put_dataset(&mut self, ds: &DatasetSnapshot) -> Result<()> {
+        self.put_raw(LsmNamespace::Dataset, &ds.lsm_key(), ds.created_ns, ds.encode_bin())
+    }
+
+    pub fn get_dataset(&self, name: &str, version: Option<u32>) -> Result<Option<DatasetSnapshot>> {
+        if let Some(v) = version {
+            let key = format!("{name}:v{v:06}");
+            return match self.get_exact(LsmNamespace::Dataset, &key)? {
+                Some(b) => Ok(Some(DatasetSnapshot::decode_bin(&b)?)),
+                None => Ok(None),
+            };
+        }
+        let rows = self.scan_prefix(LsmNamespace::Dataset, &format!("{name}:v"))?;
+        let mut latest: Option<DatasetSnapshot> = None;
+        for (_, b) in rows {
+            let ds = DatasetSnapshot::decode_bin(&b)?;
+            if latest.as_ref().map(|l| ds.version > l.version).unwrap_or(true) {
+                latest = Some(ds);
+            }
+        }
+        Ok(latest)
+    }
+
+    pub fn all_datasets(&self) -> Result<Vec<DatasetSnapshot>> {
+        let rows = self.scan_prefix(LsmNamespace::Dataset, "")?;
+        rows.into_iter()
+            .map(|(_, b)| DatasetSnapshot::decode_bin(&b))
+            .collect()
+    }
+
+    pub fn put_experiment(&mut self, exp: &Experiment) -> Result<()> {
+        self.put_raw(
+            LsmNamespace::Experiment,
+            &exp.experiment_id,
+            exp.created_ns,
+            exp.encode_bin(),
+        )
+    }
+
+    pub fn get_experiment(&self, experiment_id: &str) -> Result<Option<Experiment>> {
+        match self.get_exact(LsmNamespace::Experiment, experiment_id)? {
+            Some(b) => Ok(Some(Experiment::decode_bin(&b)?)),
+            None => Ok(None),
+        }
+    }
+
+    pub fn all_experiments(&self) -> Result<Vec<Experiment>> {
+        let rows = self.scan_prefix(LsmNamespace::Experiment, "")?;
+        rows.into_iter()
+            .map(|(_, b)| Experiment::decode_bin(&b))
+            .collect()
+    }
+
+    pub fn put_checkpoint(&mut self, cp: &ReplayCheckpoint) -> Result<()> {
+        self.put_raw(LsmNamespace::Checkpoint, &cp.lsm_key(), cp.created_ns, cp.encode_bin())
+    }
+
+    pub fn checkpoints_for_trace(&self, trace_id: &TraceId) -> Result<Vec<ReplayCheckpoint>> {
+        let rows = self.scan_prefix(LsmNamespace::Checkpoint, &format!("{}:", trace_id.to_hex()))?;
+        rows.into_iter()
+            .map(|(_, b)| ReplayCheckpoint::decode_bin(&b))
+            .collect()
+    }
+
+    pub fn all_checkpoints(&self) -> Result<Vec<ReplayCheckpoint>> {
+        let rows = self.scan_prefix(LsmNamespace::Checkpoint, "")?;
+        rows.into_iter()
+            .map(|(_, b)| ReplayCheckpoint::decode_bin(&b))
+            .collect()
+    }
+
+    pub fn put_generation(&mut self, generation: &PolicyGeneration) -> Result<()> {
+        self.put_raw(
+            LsmNamespace::Generation,
+            &generation.generation_id,
+            generation.created_ns,
+            generation.encode_bin(),
+        )
+    }
+
+    pub fn all_generations(&self) -> Result<Vec<PolicyGeneration>> {
+        let rows = self.scan_prefix(LsmNamespace::Generation, "")?;
+        rows.into_iter()
+            .map(|(_, b)| PolicyGeneration::decode_bin(&b))
+            .collect()
+    }
+
+    pub fn put_rl_signal(&mut self, sig: &RlSignal) -> Result<()> {
+        self.put_raw(
+            LsmNamespace::RlSignal,
+            &sig.lsm_key(),
+            sig.created_ns,
+            sig.encode_bin(),
+        )
+    }
+
+    pub fn all_rl_signals(&self) -> Result<Vec<RlSignal>> {
+        let rows = self.scan_prefix(LsmNamespace::RlSignal, "")?;
+        rows.into_iter()
+            .map(|(_, b)| RlSignal::decode_bin(&b))
+            .collect()
+    }
+
+    pub fn put_memory(&mut self, mem: &MemoryRecord) -> Result<()> {
+        self.put_raw(
+            LsmNamespace::Memory,
+            &mem.memory_id,
+            mem.recorded_ns,
+            mem.encode_bin(),
+        )
+    }
+
+    pub fn get_memory(&self, memory_id: &str) -> Result<Option<MemoryRecord>> {
+        match self.get_exact(LsmNamespace::Memory, memory_id)? {
+            Some(b) => Ok(Some(MemoryRecord::decode_bin(&b)?)),
+            None => Ok(None),
+        }
+    }
+
+    pub fn all_memories(&self) -> Result<Vec<MemoryRecord>> {
+        let rows = self.scan_prefix(LsmNamespace::Memory, "")?;
+        rows.into_iter()
+            .map(|(_, b)| MemoryRecord::decode_bin(&b))
+            .collect()
+    }
+
+    pub fn put_sensor_frame(&mut self, frame: &SensorFrame) -> Result<()> {
+        self.put_raw(
+            LsmNamespace::SensorFrame,
+            &frame.lsm_key(),
+            frame.timestamp_ns,
+            frame.encode_bin(),
+        )
+    }
+
+    pub fn all_sensor_frames(&self) -> Result<Vec<SensorFrame>> {
+        let rows = self.scan_prefix(LsmNamespace::SensorFrame, "")?;
+        rows.into_iter()
+            .map(|(_, b)| SensorFrame::decode_bin(&b))
+            .collect()
+    }
+
+    pub fn put_plan(&mut self, plan: &PlanGraph) -> Result<()> {
+        self.put_raw(
+            LsmNamespace::PlanGraph,
+            &plan.lsm_key(),
+            plan.created_ns,
+            plan.encode_bin(),
+        )
+    }
+
+    pub fn all_plans(&self) -> Result<Vec<PlanGraph>> {
+        let rows = self.scan_prefix(LsmNamespace::PlanGraph, "")?;
+        rows.into_iter()
+            .map(|(_, b)| PlanGraph::decode_bin(&b))
+            .collect()
+    }
+
+    pub fn put_media_asset(&mut self, asset: &MediaAsset) -> Result<()> {
+        self.put_raw(
+            LsmNamespace::MediaAsset,
+            &asset.lsm_key(),
+            asset.timestamp_ns,
+            asset.encode_bin(),
+        )
+    }
+
+    pub fn all_media_assets(&self) -> Result<Vec<MediaAsset>> {
+        let rows = self.scan_prefix(LsmNamespace::MediaAsset, "")?;
+        rows.into_iter()
+            .map(|(_, b)| MediaAsset::decode_bin(&b))
+            .collect()
+    }
+
+    pub fn delete_media_asset(&mut self, lsm_key: &str, version_ns: u64) -> Result<()> {
+        self.delete_raw(LsmNamespace::MediaAsset, lsm_key, version_ns)
+    }
+
+    pub fn put_computer_action(&mut self, action: &ComputerAction) -> Result<()> {
+        self.put_raw(
+            LsmNamespace::ComputerAction,
+            &action.lsm_key(),
+            action.timestamp_ns,
+            action.encode_bin(),
+        )
+    }
+
+    pub fn all_computer_actions(&self) -> Result<Vec<ComputerAction>> {
+        let rows = self.scan_prefix(LsmNamespace::ComputerAction, "")?;
+        rows.into_iter()
+            .map(|(_, b)| ComputerAction::decode_bin(&b))
+            .collect()
+    }
+
+    pub fn delete_computer_action(&mut self, lsm_key: &str, version_ns: u64) -> Result<()> {
+        self.delete_raw(LsmNamespace::ComputerAction, lsm_key, version_ns)
+    }
+
+    pub fn put_materialized_view(&mut self, view: &MaterializedView) -> Result<()> {
+        self.put_raw(
+            LsmNamespace::MaterializedView,
+            &view.name.to_ascii_lowercase(),
+            view.last_refreshed_ns,
+            view.encode_bin(),
+        )
+    }
+
+    pub fn get_materialized_view(&self, name: &str) -> Result<Option<MaterializedView>> {
+        match self.get_exact(LsmNamespace::MaterializedView, &name.to_ascii_lowercase())? {
+            Some(b) => Ok(Some(MaterializedView::decode_bin(&b)?)),
+            None => Ok(None),
+        }
+    }
+
+    pub fn all_materialized_views(&self) -> Result<Vec<MaterializedView>> {
+        let rows = self.scan_prefix(LsmNamespace::MaterializedView, "")?;
+        rows.into_iter()
+            .map(|(_, b)| MaterializedView::decode_bin(&b))
+            .collect()
+    }
+
+    pub fn delete_materialized_view(&mut self, name: &str, version_ns: u64) -> Result<()> {
+        self.delete_raw(
+            LsmNamespace::MaterializedView,
+            &name.to_ascii_lowercase(),
+            version_ns,
+        )
+    }
+
+    pub fn delete_memory(&mut self, memory_id: &str, version_ns: u64) -> Result<()> {
+        self.delete_raw(LsmNamespace::Memory, memory_id, version_ns)
+    }
+
+    pub fn delete_rl_signal(&mut self, lsm_key: &str, version_ns: u64) -> Result<()> {
+        self.delete_raw(LsmNamespace::RlSignal, lsm_key, version_ns)
+    }
+
+    pub fn delete_sensor_frame(&mut self, lsm_key: &str, version_ns: u64) -> Result<()> {
+        self.delete_raw(LsmNamespace::SensorFrame, lsm_key, version_ns)
+    }
+
+    pub fn delete_plan(&mut self, lsm_key: &str, version_ns: u64) -> Result<()> {
+        self.delete_raw(LsmNamespace::PlanGraph, lsm_key, version_ns)
+    }
+
+    pub fn put_user_table(&mut self, tbl: &UserTable) -> Result<()> {
+        self.put_raw(
+            LsmNamespace::UserTable,
+            &tbl.name.to_ascii_lowercase(),
+            tbl.updated_ns,
+            tbl.encode_bin(),
+        )
+    }
+
+    pub fn get_user_table(&self, name: &str) -> Result<Option<UserTable>> {
+        match self.get_exact(LsmNamespace::UserTable, &name.to_ascii_lowercase())? {
+            Some(b) => Ok(Some(UserTable::decode_bin(&b)?)),
+            None => Ok(None),
+        }
+    }
+
+    pub fn all_user_tables(&self) -> Result<Vec<UserTable>> {
+        let rows = self.scan_prefix(LsmNamespace::UserTable, "")?;
+        rows.into_iter()
+            .map(|(_, b)| UserTable::decode_bin(&b))
+            .collect()
+    }
+
+    pub fn delete_user_table(&mut self, name: &str, version_ns: u64) -> Result<()> {
+        self.delete_raw(
+            LsmNamespace::UserTable,
+            &name.to_ascii_lowercase(),
+            version_ns,
+        )
+    }
+
+    pub fn put_secondary_index(&mut self, idx: &SecondaryIndexDef) -> Result<()> {
+        self.put_raw(
+            LsmNamespace::SecondaryIndex,
+            &idx.index_name.to_ascii_lowercase(),
+            idx.created_ns,
+            idx.encode_bin(),
+        )
+    }
+
+    pub fn all_secondary_indexes(&self) -> Result<Vec<SecondaryIndexDef>> {
+        let rows = self.scan_prefix(LsmNamespace::SecondaryIndex, "")?;
+        rows.into_iter()
+            .map(|(_, b)| SecondaryIndexDef::decode_bin(&b))
+            .collect()
+    }
+
+    pub fn delete_secondary_index(&mut self, name: &str, version_ns: u64) -> Result<()> {
+        self.delete_raw(
+            LsmNamespace::SecondaryIndex,
+            &name.to_ascii_lowercase(),
+            version_ns,
+        )
+    }
+
+    pub fn put_role(&mut self, role: &RoleDef) -> Result<()> {
+        self.put_raw(
+            LsmNamespace::Role,
+            &role.role_name.to_ascii_lowercase(),
+            role.created_ns,
+            role.encode_bin(),
+        )
+    }
+
+    pub fn get_role(&self, name: &str) -> Result<Option<RoleDef>> {
+        match self.get_exact(LsmNamespace::Role, &name.to_ascii_lowercase())? {
+            Some(b) => Ok(Some(RoleDef::decode_bin(&b)?)),
+            None => Ok(None),
+        }
+    }
+
+    pub fn all_roles(&self) -> Result<Vec<RoleDef>> {
+        let rows = self.scan_prefix(LsmNamespace::Role, "")?;
+        rows.into_iter()
+            .map(|(_, b)| RoleDef::decode_bin(&b))
+            .collect()
+    }
+
+    pub fn delete_role(&mut self, name: &str, version_ns: u64) -> Result<()> {
+        self.delete_raw(LsmNamespace::Role, &name.to_ascii_lowercase(), version_ns)
+    }
+
+    pub fn put_policy(&mut self, pol: &RlsPolicy) -> Result<()> {
+        self.put_raw(
+            LsmNamespace::RlsPolicy,
+            &pol.policy_name.to_ascii_lowercase(),
+            pol.created_ns,
+            pol.encode_bin(),
+        )
+    }
+
+    pub fn all_policies(&self) -> Result<Vec<RlsPolicy>> {
+        let rows = self.scan_prefix(LsmNamespace::RlsPolicy, "")?;
+        rows.into_iter()
+            .map(|(_, b)| RlsPolicy::decode_bin(&b))
+            .collect()
+    }
+
+    pub fn delete_policy(&mut self, name: &str, version_ns: u64) -> Result<()> {
+        self.delete_raw(
+            LsmNamespace::RlsPolicy,
+            &name.to_ascii_lowercase(),
+            version_ns,
+        )
+    }
+
+    pub fn put_trigger(&mut self, trig: &TriggerDef) -> Result<()> {
+        self.put_raw(
+            LsmNamespace::Trigger,
+            &trig.trigger_name.to_ascii_lowercase(),
+            trig.created_ns,
+            trig.encode_bin(),
+        )
+    }
+
+    pub fn all_triggers(&self) -> Result<Vec<TriggerDef>> {
+        let rows = self.scan_prefix(LsmNamespace::Trigger, "")?;
+        rows.into_iter()
+            .map(|(_, b)| TriggerDef::decode_bin(&b))
+            .collect()
+    }
+
+    pub fn delete_trigger(&mut self, name: &str, version_ns: u64) -> Result<()> {
+        self.delete_raw(
+            LsmNamespace::Trigger,
+            &name.to_ascii_lowercase(),
+            version_ns,
+        )
+    }
+
+    pub fn put_voice_session(&mut self, sess: &VoiceSession) -> Result<()> {
+        self.put_raw(
+            LsmNamespace::VoiceSession,
+            &sess.lsm_key(),
+            sess.end_ns.max(sess.start_ns),
+            sess.encode_bin(),
+        )
+    }
+
+    pub fn all_voice_sessions(&self) -> Result<Vec<VoiceSession>> {
+        let rows = self.scan_prefix(LsmNamespace::VoiceSession, "")?;
+        rows.into_iter()
+            .map(|(_, b)| VoiceSession::decode_bin(&b))
+            .collect()
+    }
+
+    pub fn delete_voice_session(&mut self, lsm_key: &str, version_ns: u64) -> Result<()> {
+        self.delete_raw(LsmNamespace::VoiceSession, lsm_key, version_ns)
+    }
+
+    pub fn put_voice_turn(&mut self, turn: &VoiceTurn) -> Result<()> {
+        self.put_raw(
+            LsmNamespace::VoiceTurn,
+            &turn.lsm_key(),
+            turn.speech_end_ns.max(turn.speech_start_ns),
+            turn.encode_bin(),
+        )
+    }
+
+    pub fn all_voice_turns(&self) -> Result<Vec<VoiceTurn>> {
+        let rows = self.scan_prefix(LsmNamespace::VoiceTurn, "")?;
+        rows.into_iter()
+            .map(|(_, b)| VoiceTurn::decode_bin(&b))
+            .collect()
+    }
+
+    pub fn delete_voice_turn(&mut self, lsm_key: &str, version_ns: u64) -> Result<()> {
+        self.delete_raw(LsmNamespace::VoiceTurn, lsm_key, version_ns)
+    }
+
+    /// Store MediaTrack metadata (O(1) size, keyed directly by `track_id`);
+    /// any chunks present on `track.chunks` are stored individually in `LsmNamespace::MediaChunk`.
+    pub fn put_media_track(&mut self, track: &MediaTrack) -> Result<()> {
+        let ver = crate::model::ids::now_unix_nanos().max(track.start_ns);
+        let mut meta = track.clone();
+        let inline_chunks = std::mem::take(&mut meta.chunks);
+        self.put_raw(
+            LsmNamespace::MediaTrack,
+            &meta.track_id,
+            ver,
+            meta.encode_bin(),
+        )?;
+        for c in &inline_chunks {
+            self.put_media_chunk(&meta.track_id, c)?;
+        }
+        Ok(())
+    }
+
+    /// O(1) append of a single time-indexed `MediaChunkRef` without rewriting the entire track!
+    pub fn put_media_chunk(&mut self, track_id: &str, chunk: &MediaChunkRef) -> Result<()> {
+        let key = format!("{track_id}:{:010}", chunk.chunk_index);
+        let ver = crate::model::ids::now_unix_nanos().max(chunk.timestamp_ns);
+        self.put_raw(LsmNamespace::MediaChunk, &key, ver, chunk.encode_bin())?;
+        let entry = self
+            .media_chunk_counts
+            .entry(track_id.to_string())
+            .or_insert(0);
+        *entry = (*entry).max(chunk.chunk_index + 1);
+        Ok(())
+    }
+
+    /// O(1) point lookup of `MediaTrack` metadata without loading all tracks or all chunks.
+    pub fn get_media_track_meta(&self, track_id: &str) -> Result<Option<MediaTrack>> {
+        match self.get_exact(LsmNamespace::MediaTrack, track_id)? {
+            Some(b) => Ok(Some(MediaTrack::decode_bin(&b)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// O(1) next chunk index lookup (populates cache once per track on cold open).
+    pub fn next_media_chunk_index(&mut self, track_id: &str) -> Result<u32> {
+        if let Some(&cnt) = self.media_chunk_counts.get(track_id) {
+            return Ok(cnt);
+        }
+        let prefix = format!("{track_id}:");
+        let existing = self.scan_prefix(LsmNamespace::MediaChunk, &prefix)?;
+        let cnt = existing.len() as u32;
+        self.media_chunk_counts.insert(track_id.to_string(), cnt);
+        Ok(cnt)
+    }
+
+    /// Hydrated point lookup of a single `MediaTrack` with its time-ordered chunks.
+    pub fn get_media_track(&self, track_id: &str) -> Result<Option<MediaTrack>> {
+        let Some(mut track) = self.get_media_track_meta(track_id)? else {
+            return Ok(None);
+        };
+        let prefix = format!("{track_id}:");
+        let rows = self.scan_prefix(LsmNamespace::MediaChunk, &prefix)?;
+        let mut chunks = Vec::with_capacity(rows.len());
+        for (_, b) in rows {
+            chunks.push(MediaChunkRef::decode_bin(&b)?);
+        }
+        chunks.sort_by_key(|c| c.chunk_index);
+        track.chunks = chunks;
+        Ok(Some(track))
+    }
+
+    pub fn all_media_tracks(&self) -> Result<Vec<MediaTrack>> {
+        let rows = self.scan_prefix(LsmNamespace::MediaTrack, "")?;
+        let mut tracks = Vec::with_capacity(rows.len());
+        for (_, b) in rows {
+            let mut t = MediaTrack::decode_bin(&b)?;
+            let prefix = format!("{}:", t.track_id);
+            let crows = self.scan_prefix(LsmNamespace::MediaChunk, &prefix)?;
+            let mut chunks = Vec::with_capacity(crows.len());
+            for (_, cb) in crows {
+                chunks.push(MediaChunkRef::decode_bin(&cb)?);
+            }
+            chunks.sort_by_key(|c| c.chunk_index);
+            t.chunks = chunks;
+            tracks.push(t);
+        }
+        Ok(tracks)
+    }
+
+    pub fn delete_media_track(&mut self, track_id: &str, version_ns: u64) -> Result<()> {
+        self.delete_raw(LsmNamespace::MediaTrack, track_id, version_ns)?;
+        let prefix = format!("{track_id}:");
+        let existing = self.scan_prefix(LsmNamespace::MediaChunk, &prefix)?;
+        for (ck, _) in existing {
+            self.delete_raw(LsmNamespace::MediaChunk, &ck, version_ns)?;
+        }
+        self.media_chunk_counts.remove(track_id);
+        Ok(())
+    }
+
+    pub fn sst_count(&self) -> usize {
+        self.ssts.len()
+    }
+
+    pub fn memtable_len(&self) -> usize {
+        self.memtable.len()
+    }
+
+    fn commit_manifest(&self) -> Result<()> {
+        self.commit_manifest_with(&self.ssts, self.next_sst_id)
+    }
+
+    fn commit_manifest_with(&self, ssts: &[SstMeta], next_id: u64) -> Result<()> {
+        let mut s = format!("next_id={next_id}\n");
+        for sst in ssts {
+            if let Some(fname) = sst.path.file_name().and_then(|n| n.to_str()) {
+                if let Some(ref rkey) = sst.remote_key {
+                    s.push_str(&format!(
+                        "remote_sst={}|{}|{fname}|{rkey}|{}\n",
+                        sst.id, sst.level, sst.file_size_bytes
+                    ));
+                } else {
+                    s.push_str(&format!("sst={}|{}|{fname}\n", sst.id, sst.level));
+                }
+            }
+        }
+        for r in &self.pending_remote {
+            s.push_str(&format!(
+                "remote_sst={}|{}|{}|{}|{}\n",
+                r.sst_id, r.level, r.filename, r.object_key, r.file_size_bytes
+            ));
+        }
+        let tmp = self.dir.join("LSM_MANIFEST.tmp");
+        let dst = self.dir.join("LSM_MANIFEST");
+        {
+            let mut f = File::create(&tmp)?;
+            f.write_all(s.as_bytes())?;
+            f.sync_data()?;
+        }
+        fs::rename(&tmp, &dst)?;
+        File::open(&self.dir)?.sync_all()?;
+        Ok(())
+    }
+}
+
+const SST_BLOCK_ENTRIES: usize = 64;
+
+fn decode_entries_raw(raw: &[u8]) -> Result<Vec<(String, LsmEntry)>> {
+    let mut pos = 0;
+    let n = varint::decode_u64(raw, &mut pos)? as usize;
+    let mut out = Vec::with_capacity(n.min(raw.len() / 10 + 1));
+    for _ in 0..n {
+        let klen = varint::decode_u64(raw, &mut pos)? as usize;
+        let kend = pos
+            .checked_add(klen)
+            .ok_or_else(|| DbError::Corruption("SST key len overflow".into()))?;
+        if kend + 9 > raw.len() {
+            return Err(DbError::Corruption("truncated SST entry".into()));
+        }
+        let k = String::from_utf8(raw[pos..kend].to_vec())
+            .map_err(|e| DbError::Corruption(e.to_string()))?;
+        pos = kend;
+        let version_ns = u64::from_le_bytes(raw[pos..pos + 8].try_into().unwrap());
+        pos += 8;
+        let deleted = raw[pos] != 0;
+        pos += 1;
+        let plen = varint::decode_u64(raw, &mut pos)? as usize;
+        let pend = pos
+            .checked_add(plen)
+            .ok_or_else(|| DbError::Corruption("SST payload len overflow".into()))?;
+        if pend > raw.len() {
+            return Err(DbError::Corruption("truncated SST payload".into()));
+        }
+        let payload = raw[pos..pend].to_vec();
+        pos = pend;
+        out.push((
+            k,
+            LsmEntry {
+                version_ns,
+                deleted,
+                payload,
+            },
+        ));
+    }
+    Ok(out)
+}
+
+fn write_sst(
+    dir: &Path,
+    id: u64,
+    level: u8,
+    entries: &BTreeMap<String, LsmEntry>,
+    key_ring: Option<&KeyRing>,
+) -> Result<SstMeta> {
+    let mut bloom = BloomFilter::with_capacity(entries.len(), 10);
+    let mut min_key = String::new();
+    let mut max_key = String::new();
+    let all_items: Vec<(&String, &LsmEntry)> = entries.iter().collect();
+    if let Some((first_k, _)) = all_items.first() {
+        min_key = (*first_k).clone();
+    }
+    if let Some((last_k, _)) = all_items.last() {
+        max_key = (*last_k).clone();
+    }
+    for (k, _) in &all_items {
+        bloom.insert(k.as_bytes());
+    }
+
+    let active_kr = key_ring.filter(|k| k.has_master_key());
+
+    // Encode entries in sorted 64-entry LZ4 (+ optional AEAD KeyRing) blocks with per-block index!
+    let mut blocks_body = Vec::new();
+    let mut blocks = Vec::new();
+    for (blk_idx, chunk) in all_items.chunks(SST_BLOCK_ENTRIES).enumerate() {
+        let b_min = chunk.first().unwrap().0.clone();
+        let b_max = chunk.last().unwrap().0.clone();
+        let mut raw_blk = Vec::new();
+        varint::encode_u64(chunk.len() as u64, &mut raw_blk);
+        for (k, e) in chunk {
+            varint::encode_u64(k.len() as u64, &mut raw_blk);
+            raw_blk.extend_from_slice(k.as_bytes());
+            raw_blk.extend_from_slice(&e.version_ns.to_le_bytes());
+            raw_blk.push(if e.deleted { 1 } else { 0 });
+            varint::encode_u64(e.payload.len() as u64, &mut raw_blk);
+            raw_blk.extend_from_slice(&e.payload);
+        }
+        let comp = lz4::compress(&raw_blk);
+        let stored = if let Some(kr) = active_kr {
+            let aad = format!("tsst:{id}:blk:{blk_idx}");
+            kr.encrypt(aad.as_bytes(), &comp)?
+        } else {
+            comp
+        };
+        let rel_offset = blocks_body.len() as u64;
+        let byte_len = u32::try_from(stored.len())
+            .map_err(|_| DbError::Storage("SST block exceeds u32::MAX".into()))?;
+        blocks_body.extend_from_slice(&stored);
+        blocks.push(SstBlockMeta {
+            min_key: b_min,
+            max_key: b_max,
+            rel_offset,
+            byte_len,
+        });
+    }
+
+    let bloom_bytes = bloom.encode();
+    let mut meta_buf = Vec::new();
+    varint::encode_u64(entries.len() as u64, &mut meta_buf);
+    varint::encode_u64(min_key.len() as u64, &mut meta_buf);
+    meta_buf.extend_from_slice(min_key.as_bytes());
+    varint::encode_u64(max_key.len() as u64, &mut meta_buf);
+    meta_buf.extend_from_slice(max_key.as_bytes());
+    varint::encode_u64(bloom_bytes.len() as u64, &mut meta_buf);
+    meta_buf.extend_from_slice(&bloom_bytes);
+    // Append v2 block index marker (`0xB2`) + block entries (backwards compatible with v1 readers!)
+    meta_buf.push(0xB2);
+    varint::encode_u64(blocks.len() as u64, &mut meta_buf);
+    for b in &blocks {
+        varint::encode_u64(b.min_key.len() as u64, &mut meta_buf);
+        meta_buf.extend_from_slice(b.min_key.as_bytes());
+        varint::encode_u64(b.max_key.len() as u64, &mut meta_buf);
+        meta_buf.extend_from_slice(b.max_key.as_bytes());
+        meta_buf.extend_from_slice(&b.rel_offset.to_le_bytes());
+        meta_buf.extend_from_slice(&b.byte_len.to_le_bytes());
+    }
+
+    // Append v4 `0xB4` `SCOL` 4,096-row columnar score projection granules at the tail of
+    // `blocks_body` (AEAD-encrypted when `key_ring` is active; 100% ignored by v1-v3 readers!).
+    let (scol_granules, scol_tid_sorted) =
+        append_scol_granules_to_body(id, &all_items, &mut blocks_body, active_kr)?;
+
+    // Append v3 score rollup summary (`0xB3`) for O(1) Hot SSD & Cold S3/GCS score analytics
+    // (skipped when at-rest AEAD encryption is active so plaintext metadata never leaks!).
+    let score_rollup = if active_kr.is_none() {
+        let rollup = build_score_rollup_from_entries(&all_items);
+        if let Ok(encoded) = encode_score_rollup(&rollup) {
+            meta_buf.push(0xB3);
+            varint::encode_u64(encoded.len() as u64, &mut meta_buf);
+            meta_buf.extend_from_slice(&encoded);
+        }
+        Some(Arc::new(rollup))
+    } else {
+        None
+    };
+
+    // Append v4 `0xB4` `SCOL` granule directory to `meta_buf` (AEAD-encrypted when `key_ring`
+    // is configured so `min/max_tid` and `min/max_created_ns` never sit plaintext under KMS!).
+    if !scol_granules.is_empty() {
+        let scol_meta_plain = encode_scol_granule_dir(&scol_granules, scol_tid_sorted);
+        let scol_meta = if let Some(kr) = active_kr {
+            let aad = format!("tsst:{id}:scol_dir");
+            kr.encrypt(aad.as_bytes(), &scol_meta_plain)?
+        } else {
+            scol_meta_plain
+        };
+        meta_buf.push(0xB4);
+        varint::encode_u64(scol_meta.len() as u64, &mut meta_buf);
+        meta_buf.extend_from_slice(&scol_meta);
+    }
+
+    // Seal the ENTIRE `meta_buf` (including `min_key`, `max_key`, bloom, and per-block routing keys)
+    // inside an authenticated AEAD envelope whenever a master `KeyRing` is configured!
+    let stored_meta = if let Some(kr) = active_kr {
+        let mut meta_aad = Vec::with_capacity(10 + 8);
+        meta_aad.extend_from_slice(b"tsst:meta:");
+        meta_aad.extend_from_slice(&id.to_le_bytes());
+        kr.encrypt(&meta_aad, &meta_buf)?
+    } else {
+        meta_buf
+    };
+
+    let meta_len_u32 = u32::try_from(stored_meta.len())
+        .map_err(|_| DbError::Storage("SST meta exceeds u32::MAX".into()))?;
+    let body_len_u32 = u32::try_from(blocks_body.len())
+        .map_err(|_| DbError::Storage("SST body exceeds u32::MAX".into()))?;
+    let data_base_offset = 8 + (stored_meta.len() as u64) + 4;
+
+    let mut out = Vec::with_capacity(16 + stored_meta.len() + blocks_body.len());
+    out.extend_from_slice(TSST_MAGIC);
+    out.extend_from_slice(&meta_len_u32.to_le_bytes());
+    out.extend_from_slice(&stored_meta);
+    out.extend_from_slice(&body_len_u32.to_le_bytes());
+    out.extend_from_slice(&blocks_body);
+    let crc = crc32c(&out);
+    out.extend_from_slice(&crc.to_le_bytes());
+
+    let fname = format!("L{level}_{id:08}.tsst");
+    let final_path = dir.join(&fname);
+    let tmp_path = dir.join(format!("{fname}.tmp"));
+    let file_size_bytes = out.len() as u64;
+    {
+        let mut f = File::create(&tmp_path)?;
+        f.write_all(&out)?;
+        f.sync_data()?;
+    }
+    fs::rename(&tmp_path, &final_path)?;
+    File::open(dir)?.sync_all()?;
+
+    let score_zm = Some(Arc::new(build_score_zonemap_from_entries(&all_items)));
+
+    Ok(SstMeta {
+        id,
+        level,
+        path: final_path,
+        min_key,
+        max_key,
+        _entry_count: entries.len() as u32,
+        bloom,
+        data_base_offset,
+        file_size_bytes,
+        blocks,
+        remote_key: None,
+        remote_store: None,
+        score_zm,
+        score_rollup,
+        scol_granules,
+        scol_tid_sorted,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn parse_sst_meta_slice(
+    id: u64,
+    level: u8,
+    path: PathBuf,
+    raw_meta: &[u8],
+    data_base_offset: u64,
+    file_size_bytes: u64,
+    remote: Option<(String, Arc<dyn ObjectStore>)>,
+    key_ring: Option<&KeyRing>,
+) -> Result<SstMeta> {
+    let active_kr = key_ring.filter(|k| k.has_master_key());
+    let meta_plain_owned: Vec<u8>;
+    let m: &[u8] = if crate::crypto::aead::is_aead_envelope(raw_meta) {
+        let kr = active_kr.ok_or_else(|| {
+            DbError::Corruption(
+                ".tsst metadata is AEAD-encrypted but no encryption key_ring was configured".into(),
+            )
+        })?;
+        let mut meta_aad = Vec::with_capacity(10 + 8);
+        meta_aad.extend_from_slice(b"tsst:meta:");
+        meta_aad.extend_from_slice(&id.to_le_bytes());
+        meta_plain_owned = kr.decrypt(&meta_aad, raw_meta)?;
+        &meta_plain_owned
+    } else if active_kr.is_some() {
+        return Err(DbError::Corruption(
+            "plaintext .tsst metadata rejected while at-rest encryption is configured (downgrade protection)"
+                .into(),
+        ));
+    } else {
+        raw_meta
+    };
+
+    let mut pos = 0;
+    let entry_count = varint::decode_u64(m, &mut pos)? as u32;
+    let min_len = varint::decode_u64(m, &mut pos)? as usize;
+    let min_end = pos
+        .checked_add(min_len)
+        .ok_or_else(|| DbError::Corruption("min_len overflow in .tsst".into()))?;
+    if min_end > m.len() {
+        return Err(DbError::Corruption("truncated min_key in .tsst".into()));
+    }
+    let min_key = String::from_utf8(m[pos..min_end].to_vec())
+        .map_err(|e| DbError::Corruption(e.to_string()))?;
+    pos = min_end;
+    let max_len = varint::decode_u64(m, &mut pos)? as usize;
+    let max_end = pos
+        .checked_add(max_len)
+        .ok_or_else(|| DbError::Corruption("max_len overflow in .tsst".into()))?;
+    if max_end > m.len() {
+        return Err(DbError::Corruption("truncated max_key in .tsst".into()));
+    }
+    let max_key = String::from_utf8(m[pos..max_end].to_vec())
+        .map_err(|e| DbError::Corruption(e.to_string()))?;
+    pos = max_end;
+    let blen = varint::decode_u64(m, &mut pos)? as usize;
+    let bloom_end = pos
+        .checked_add(blen)
+        .ok_or_else(|| DbError::Corruption("bloom len overflow in .tsst".into()))?;
+    if bloom_end > m.len() {
+        return Err(DbError::Corruption("truncated bloom in .tsst".into()));
+    }
+    let bloom = BloomFilter::decode(&m[pos..bloom_end])?;
+    pos = bloom_end;
+
+    const MAX_SST_BLOCK_BYTES: u32 = 64 * 1024 * 1024;
+    let max_data_end = file_size_bytes.saturating_sub(4);
+    let mut blocks = Vec::new();
+    if pos < m.len() && m[pos] == 0xB2 {
+        pos += 1;
+        let nb = varint::decode_u64(m, &mut pos)? as usize;
+        // Each 0xB2 block entry requires at least 2 length varints + 12 bytes (rel_offset + byte_len) = 14 bytes.
+        if nb > m.len().saturating_sub(pos) / 14 {
+            return Err(DbError::Corruption(format!(
+                ".tsst block count {nb} exceeds metadata bounds"
+            )));
+        }
+        blocks.reserve(nb.min(65_536));
+        for _ in 0..nb {
+            let bml = varint::decode_u64(m, &mut pos)? as usize;
+            let bme = pos
+                .checked_add(bml)
+                .ok_or_else(|| DbError::Corruption("block min_key overflow".into()))?;
+            if bme > m.len() {
+                return Err(DbError::Corruption("truncated block min_key".into()));
+            }
+            let b_min = String::from_utf8(m[pos..bme].to_vec())
+                .map_err(|e| DbError::Corruption(e.to_string()))?;
+            pos = bme;
+            let bxl = varint::decode_u64(m, &mut pos)? as usize;
+            let bxe = pos
+                .checked_add(bxl)
+                .ok_or_else(|| DbError::Corruption("block max_key overflow".into()))?;
+            let entry_end = bxe
+                .checked_add(12)
+                .ok_or_else(|| DbError::Corruption("block index entry offset overflow".into()))?;
+            if entry_end > m.len() {
+                return Err(DbError::Corruption("truncated block index entry".into()));
+            }
+            let b_max = String::from_utf8(m[pos..bxe].to_vec())
+                .map_err(|e| DbError::Corruption(e.to_string()))?;
+            pos = bxe;
+            let rel_offset = u64::from_le_bytes(m[pos..pos + 8].try_into().unwrap());
+            let byte_len = u32::from_le_bytes(m[pos + 8..pos + 12].try_into().unwrap());
+            pos += 12;
+            if byte_len > MAX_SST_BLOCK_BYTES {
+                return Err(DbError::Corruption(format!(
+                    ".tsst block byte_len {byte_len} exceeds safety cap {MAX_SST_BLOCK_BYTES}"
+                )));
+            }
+            let blk_end = data_base_offset
+                .checked_add(rel_offset)
+                .and_then(|s| s.checked_add(byte_len as u64))
+                .ok_or_else(|| DbError::Corruption(".tsst block offset overflow".into()))?;
+            if blk_end > max_data_end {
+                return Err(DbError::Corruption(format!(
+                    ".tsst block end {blk_end} exceeds file data end {max_data_end}"
+                )));
+            }
+            blocks.push(SstBlockMeta {
+                min_key: b_min,
+                max_key: b_max,
+                rel_offset,
+                byte_len,
+            });
+        }
+    }
+
+    let mut score_rollup: Option<Arc<SstScoreRollup>> = None;
+    if pos < m.len() && m[pos] == 0xB3 {
+        pos += 1;
+        let rlen = varint::decode_u64(m, &mut pos)? as usize;
+        let rend = pos
+            .checked_add(rlen)
+            .ok_or_else(|| DbError::Corruption("score rollup len overflow".into()))?;
+        if rend > m.len() {
+            return Err(DbError::Corruption("truncated score rollup in .tsst".into()));
+        }
+        if let Ok(r) = decode_score_rollup(&m[pos..rend]) {
+            score_rollup = Some(Arc::new(r));
+        }
+        pos = rend;
+    }
+
+    let mut scol_granules: Vec<ScolGranuleMeta> = Vec::new();
+    let mut scol_tid_sorted = false;
+    if pos < m.len() && m[pos] == 0xB4 {
+        pos += 1;
+        let slen = varint::decode_u64(m, &mut pos)? as usize;
+        if slen > SCOL_MAX_DIR_BYTES {
+            return Err(DbError::Corruption(format!(
+                "SCOL dir length {slen} exceeds max {SCOL_MAX_DIR_BYTES}"
+            )));
+        }
+        let send = pos
+            .checked_add(slen)
+            .ok_or_else(|| DbError::Corruption("SCOL dir len overflow".into()))?;
+        if send > m.len() {
+            return Err(DbError::Corruption("truncated SCOL dir in .tsst".into()));
+        }
+        let scol_slice = &m[pos..send];
+        let scol_plain_owned: Vec<u8>;
+        let scol_plain: &[u8] = if crate::crypto::aead::is_aead_envelope(scol_slice) {
+            let kr = active_kr.ok_or_else(|| {
+                DbError::Corruption(
+                    ".tsst 0xB4 SCOL dir is AEAD-encrypted but no encryption key_ring was configured"
+                        .into(),
+                )
+            })?;
+            let aad = format!("tsst:{id}:scol_dir");
+            scol_plain_owned = kr.decrypt(aad.as_bytes(), scol_slice)?;
+            &scol_plain_owned
+        } else if active_kr.is_some() {
+            return Err(DbError::Corruption(
+                "plaintext .tsst 0xB4 SCOL dir rejected while at-rest encryption is configured (downgrade protection)".into(),
+            ));
+        } else {
+            scol_slice
+        };
+        let (grans, sorted) = decode_scol_granule_dir(scol_plain)?;
+        scol_granules = grans;
+        scol_tid_sorted = sorted;
+        pos = send;
+    }
+    let _ = pos;
+
+    let score_zm = if remote.is_some() {
+        score_rollup
+            .as_ref()
+            .and_then(|r| r.to_remote_zonemap())
+            .map(Arc::new)
+    } else {
+        None
+    };
+    let (remote_key, remote_store) = match remote {
+        Some((k, s)) => (Some(k), Some(s)),
+        None => (None, None),
+    };
+    Ok(SstMeta {
+        id,
+        level,
+        path,
+        min_key,
+        max_key,
+        _entry_count: entry_count,
+        bloom,
+        data_base_offset,
+        file_size_bytes,
+        blocks,
+        remote_key,
+        remote_store,
+        score_zm,
+        score_rollup,
+        scol_granules,
+        scol_tid_sorted,
+    })
+}
+
+fn read_sst_meta(
+    id: u64,
+    level: u8,
+    path: &Path,
+    key_ring: Option<&KeyRing>,
+) -> Result<SstMeta> {
+    let data = fs::read(path)?;
+    if data.len() < 12 || &data[0..4] != TSST_MAGIC {
+        return Err(DbError::Corruption(format!("invalid .tsst magic in {:?}", path)));
+    }
+    let stored_crc = u32::from_le_bytes(data[data.len() - 4..].try_into().unwrap());
+    if crc32c(&data[..data.len() - 4]) != stored_crc {
+        return Err(DbError::Corruption(format!("CRC32C mismatch in {:?}", path)));
+    }
+    let meta_len_u64 = u32::from_le_bytes(data[4..8].try_into().unwrap()) as u64;
+    if meta_len_u64 > MAX_SST_META_BYTES {
+        return Err(DbError::Corruption(format!(
+            "invalid .tsst meta_len {meta_len_u64} exceeds MAX_SST_META_BYTES ({MAX_SST_META_BYTES})"
+        )));
+    }
+    let meta_len = meta_len_u64 as usize;
+    let meta_end = 8usize
+        .checked_add(meta_len)
+        .ok_or_else(|| DbError::Corruption("meta_len overflow in .tsst".into()))?;
+    if meta_end.checked_add(4).is_none_or(|e| e > data.len()) {
+        return Err(DbError::Corruption("truncated meta in .tsst".into()));
+    }
+    let mut meta = parse_sst_meta_slice(
+        id,
+        level,
+        path.to_path_buf(),
+        &data[8..meta_end],
+        (meta_end + 4) as u64,
+        data.len() as u64,
+        None,
+        key_ring,
+    )?;
+    // Build lightweight in-memory per-SST score zone map directly from the already-read
+    // `data` buffer (zero extra disk I/O, zero disk format change!).
+    if !sst_key_range_overlaps_prefix(&meta, SCORE_NS_PREFIX) {
+        meta.score_zm = Some(Arc::new(SstScoreZoneMap::empty()));
+    } else if !meta.blocks.is_empty()
+        && let Ok(zm) = build_score_zonemap_from_file_bytes(&meta, &data, key_ring)
+    {
+        meta.score_zm = Some(Arc::new(zm));
+    }
+    Ok(meta)
+}
+
+/// Range-GET ONLY the header + metadata section of a remote `.tsst` SSTable from `ObjectStore`!
+fn read_sst_meta_remote(
+    id: u64,
+    level: u8,
+    placeholder_path: PathBuf,
+    remote_key: String,
+    file_size_bytes: u64,
+    store: Arc<dyn ObjectStore>,
+    key_ring: Option<&KeyRing>,
+) -> Result<SstMeta> {
+    if file_size_bytes < 16 {
+        return Err(DbError::Corruption(format!(
+            "remote .tsst '{remote_key}' shorter than 16 bytes"
+        )));
+    }
+    let head = store.get_range(&remote_key, 0, 7)?;
+    if head.len() != 8 || &head[0..4] != TSST_MAGIC {
+        return Err(DbError::Corruption(format!(
+            "invalid remote .tsst magic for '{remote_key}'"
+        )));
+    }
+    let meta_len = u32::from_le_bytes(head[4..8].try_into().unwrap()) as u64;
+    if meta_len == 0 || meta_len > MAX_SST_META_BYTES {
+        return Err(DbError::Corruption(format!(
+            "invalid remote .tsst meta_len {meta_len} for '{remote_key}' (max {MAX_SST_META_BYTES})"
+        )));
+    }
+    let meta_end = 8u64
+        .checked_add(meta_len)
+        .ok_or_else(|| DbError::Corruption("remote .tsst meta_len overflow".into()))?;
+    if meta_end.checked_add(8).is_none_or(|e| e > file_size_bytes) {
+        return Err(DbError::Corruption(format!(
+            "invalid remote .tsst meta_len {meta_len} for '{remote_key}'"
+        )));
+    }
+    let meta_bytes = store.get_range(&remote_key, 8, meta_end - 1)?;
+    if meta_bytes.len() as u64 != meta_len {
+        return Err(DbError::Corruption(format!(
+            "short remote .tsst meta read for '{remote_key}'"
+        )));
+    }
+    parse_sst_meta_slice(
+        id,
+        level,
+        placeholder_path,
+        &meta_bytes,
+        meta_end + 4,
+        file_size_bytes,
+        Some((remote_key, store)),
+        key_ring,
+    )
+}
+
+fn decode_sst_block_buf(
+    sst_id: u64,
+    blk_idx: usize,
+    buf: &[u8],
+    key_ring: Option<&KeyRing>,
+) -> Result<Vec<(String, LsmEntry)>> {
+    let active_kr = key_ring.filter(|k| k.has_master_key());
+    let comp_owned: Vec<u8>;
+    let comp: &[u8] = if crate::crypto::aead::is_aead_envelope(buf) {
+        let kr = active_kr.ok_or_else(|| {
+            DbError::Corruption(
+                ".tsst block is AEAD-encrypted but no encryption key_ring was configured".into(),
+            )
+        })?;
+        let aad = format!("tsst:{sst_id}:blk:{blk_idx}");
+        comp_owned = kr.decrypt(aad.as_bytes(), buf)?;
+        &comp_owned
+    } else if active_kr.is_some() {
+        return Err(DbError::Corruption(
+            "plaintext .tsst block rejected while at-rest encryption is configured (downgrade protection)".into(),
+        ));
+    } else {
+        buf
+    };
+    let raw = lz4::decompress(comp)?;
+    decode_entries_raw(&raw)
+}
+
+fn read_sst_block_from_file(
+    file: &mut File,
+    sst: &SstMeta,
+    blk_idx: usize,
+    key_ring: Option<&KeyRing>,
+) -> Result<Vec<(String, LsmEntry)>> {
+    let blk = &sst.blocks[blk_idx];
+    let abs_off = sst
+        .data_base_offset
+        .checked_add(blk.rel_offset)
+        .ok_or_else(|| DbError::Corruption(".tsst block offset overflow".into()))?;
+    let abs_end = abs_off
+        .checked_add(blk.byte_len as u64)
+        .ok_or_else(|| DbError::Corruption(".tsst block end overflow".into()))?;
+    if abs_end > sst.file_size_bytes.saturating_sub(4) {
+        return Err(DbError::Corruption(".tsst block exceeds file bounds".into()));
+    }
+    file.seek(SeekFrom::Start(abs_off))?;
+    let mut buf = vec![0u8; blk.byte_len as usize];
+    file.read_exact(&mut buf)?;
+    decode_sst_block_buf(sst.id, blk_idx, &buf, key_ring)
+}
+
+fn read_sst_block(
+    sst: &SstMeta,
+    blk_idx: usize,
+    key_ring: Option<&KeyRing>,
+) -> Result<Vec<(String, LsmEntry)>> {
+    let blk = &sst.blocks[blk_idx];
+    let abs_off = sst
+        .data_base_offset
+        .checked_add(blk.rel_offset)
+        .ok_or_else(|| DbError::Corruption(".tsst block offset overflow".into()))?;
+    let abs_end = abs_off
+        .checked_add(blk.byte_len as u64)
+        .ok_or_else(|| DbError::Corruption(".tsst block end overflow".into()))?;
+    if abs_end > sst.file_size_bytes.saturating_sub(4) {
+        return Err(DbError::Corruption(".tsst block exceeds file bounds".into()));
+    }
+    let buf = if sst.path.exists() {
+        let mut f = File::open(&sst.path)?;
+        f.seek(SeekFrom::Start(abs_off))?;
+        let mut buf = vec![0u8; blk.byte_len as usize];
+        f.read_exact(&mut buf)?;
+        buf
+    } else if let (Some(rkey), Some(store)) = (&sst.remote_key, &sst.remote_store) {
+        if blk.byte_len == 0 {
+            Vec::new()
+        } else {
+            let got = store.get_range(rkey, abs_off, abs_end - 1)?;
+            if got.len() != blk.byte_len as usize {
+                return Err(DbError::Corruption(format!(
+                    "short remote .tsst block read for '{rkey}': expected {}, got {}",
+                    blk.byte_len,
+                    got.len()
+                )));
+            }
+            got
+        }
+    } else {
+        return Err(DbError::NotFound(format!(
+            "SST {:?} missing locally and no ObjectStore attached",
+            sst.path
+        )));
+    };
+    decode_sst_block_buf(sst.id, blk_idx, &buf, key_ring)
+}
+
+fn read_sst_point(
+    sst: &SstMeta,
+    ck: &str,
+    key_ring: Option<&KeyRing>,
+) -> Result<Option<LsmEntry>> {
+    if sst.blocks.is_empty() {
+        for (k, e) in read_sst_all(sst, key_ring)? {
+            if k == ck {
+                return Ok(Some(e));
+            }
+        }
+        return Ok(None);
+    }
+    // Binary search for the single block whose max_key >= ck!
+    let idx = sst.blocks.partition_point(|b| b.max_key.as_str() < ck);
+    if idx >= sst.blocks.len() || sst.blocks[idx].min_key.as_str() > ck {
+        return Ok(None);
+    }
+    for (k, e) in read_sst_block(sst, idx, key_ring)? {
+        if k == ck {
+            return Ok(Some(e));
+        }
+    }
+    Ok(None)
+}
+
+/// Stream a contiguous range of blocks `[start_idx..end_idx)` from a cold remote `.tsst` in
+/// `8 MiB` contiguous slabs (replacing 1,000+ serial 64-entry HTTP Range GETs with 1–3 slab GETs!).
+fn visit_remote_sst_block_range<F>(
+    sst: &SstMeta,
+    rkey: &str,
+    store: &dyn ObjectStore,
+    start_idx: usize,
+    end_idx: usize,
+    key_ring: Option<&KeyRing>,
+    mut on_entry: F,
+) -> Result<()>
+where
+    F: FnMut(String, LsmEntry) -> Result<bool>,
+{
+    const REMOTE_SST_SLAB_BYTES: u64 = 8 * 1024 * 1024;
+    let mut bi = start_idx;
+    while bi < end_idx {
+        let slab_start_off = sst
+            .data_base_offset
+            .checked_add(sst.blocks[bi].rel_offset)
+            .ok_or_else(|| DbError::Corruption(".tsst remote slab start overflow".into()))?;
+        let mut slab_end_idx = bi + 1;
+        let mut slab_end_off = slab_start_off
+            .checked_add(sst.blocks[bi].byte_len as u64)
+            .ok_or_else(|| DbError::Corruption(".tsst remote slab end overflow".into()))?;
+        while slab_end_idx < end_idx {
+            let nb = &sst.blocks[slab_end_idx];
+            let nb_off = sst
+                .data_base_offset
+                .checked_add(nb.rel_offset)
+                .ok_or_else(|| DbError::Corruption(".tsst remote block offset overflow".into()))?;
+            let nb_end = nb_off
+                .checked_add(nb.byte_len as u64)
+                .ok_or_else(|| DbError::Corruption(".tsst remote block end overflow".into()))?;
+            // Only coalesce contiguous blocks up to `REMOTE_SST_SLAB_BYTES`
+            if nb_off < slab_end_off || nb_end.saturating_sub(slab_start_off) > REMOTE_SST_SLAB_BYTES
+            {
+                break;
+            }
+            slab_end_off = nb_end;
+            slab_end_idx += 1;
+        }
+        let slab_len = slab_end_off.saturating_sub(slab_start_off);
+        let slab = if slab_len == 0 {
+            Vec::new()
+        } else {
+            let got = store.get_range(rkey, slab_start_off, slab_end_off - 1)?;
+            if got.len() as u64 != slab_len {
+                return Err(DbError::Corruption(format!(
+                    "short remote .tsst slab read for '{rkey}': expected {slab_len}, got {}",
+                    got.len()
+                )));
+            }
+            got
+        };
+        for cur in bi..slab_end_idx {
+            let blk = &sst.blocks[cur];
+            let blk_off = sst
+                .data_base_offset
+                .checked_add(blk.rel_offset)
+                .ok_or_else(|| DbError::Corruption(".tsst remote block offset overflow".into()))?;
+            let rel_u64 = blk_off
+                .checked_sub(slab_start_off)
+                .ok_or_else(|| DbError::Corruption(".tsst remote block rel underflow".into()))?;
+            let rel = usize::try_from(rel_u64)
+                .map_err(|_| DbError::Corruption(".tsst remote block rel usize overflow".into()))?;
+            let end = rel
+                .checked_add(blk.byte_len as usize)
+                .ok_or_else(|| DbError::Corruption(".tsst remote block slice overflow".into()))?;
+            if end > slab.len() {
+                return Err(DbError::Corruption(".tsst remote block slice out of bounds".into()));
+            }
+            let entries = decode_sst_block_buf(sst.id, cur, &slab[rel..end], key_ring)?;
+            for (k, e) in entries {
+                if !on_entry(k, e)? {
+                    return Ok(());
+                }
+            }
+        }
+        bi = slab_end_idx;
+    }
+    Ok(())
+}
+
+/// Zero-allocation raw-slice visitor over one decompressed `.tsst` block: avoids allocating
+/// per-entry `String`, `Vec<u8>`, `BTreeMap`, and `EvalScore` objects during streaming aggregation!
+fn visit_sst_block_entries_raw<F>(
+    sst_id: u64,
+    blk_idx: usize,
+    buf: &[u8],
+    key_ring: Option<&KeyRing>,
+    on_entry: &mut F,
+) -> Result<bool>
+where
+    F: FnMut(&str, bool, &[u8]) -> Result<bool>,
+{
+    let active_kr = key_ring.filter(|k| k.has_master_key());
+    let comp_owned: Vec<u8>;
+    let comp: &[u8] = if crate::crypto::aead::is_aead_envelope(buf) {
+        let kr = active_kr.ok_or_else(|| {
+            DbError::Corruption(
+                ".tsst block is AEAD-encrypted but no encryption key_ring was configured".into(),
+            )
+        })?;
+        let aad = format!("tsst:{sst_id}:blk:{blk_idx}");
+        comp_owned = kr.decrypt(aad.as_bytes(), buf)?;
+        &comp_owned
+    } else if active_kr.is_some() {
+        return Err(DbError::Corruption(
+            "plaintext .tsst block rejected while at-rest encryption is configured (downgrade protection)".into(),
+        ));
+    } else {
+        buf
+    };
+    let raw = lz4::decompress(comp)?;
+    let mut pos = 0usize;
+    let n = varint::decode_u64(&raw, &mut pos)? as usize;
+    for _ in 0..n {
+        let klen = varint::decode_u64(&raw, &mut pos)? as usize;
+        let kend = pos
+            .checked_add(klen)
+            .ok_or_else(|| DbError::Corruption("SST key len overflow".into()))?;
+        if kend + 9 > raw.len() {
+            return Err(DbError::Corruption("truncated SST entry".into()));
+        }
+        let k = std::str::from_utf8(&raw[pos..kend])
+            .map_err(|e| DbError::Corruption(e.to_string()))?;
+        pos = kend + 8; // skip version_ns
+        let deleted = raw[pos] != 0;
+        pos += 1;
+        let plen = varint::decode_u64(&raw, &mut pos)? as usize;
+        let pend = pos
+            .checked_add(plen)
+            .ok_or_else(|| DbError::Corruption("SST payload len overflow".into()))?;
+        if pend > raw.len() {
+            return Err(DbError::Corruption("truncated SST payload".into()));
+        }
+        let payload = &raw[pos..pend];
+        pos = pend;
+        if !on_entry(k, deleted, payload)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Zero-allocation contiguous `8 MiB` slab streaming over `[start_idx..end_idx)` matching `prefix`
+/// on BOTH local SSD (1 sequential `read_exact` slab instead of thousands of `seek`+`read`!) AND
+/// Cold S3/GCS (1 coalesced slab Range GET)!
+fn visit_sst_prefix_raw_slices<F>(
+    sst: &SstMeta,
+    prefix: &str,
+    key_ring: Option<&KeyRing>,
+    mut on_entry: F,
+) -> Result<()>
+where
+    F: FnMut(&str, bool, &[u8]) -> Result<bool>,
+{
+    if sst.blocks.is_empty() {
+        for (k, e) in read_sst_all(sst, key_ring)? {
+            if !on_entry(&k, e.deleted, &e.payload)? {
+                break;
+            }
+        }
+        return Ok(());
+    }
+    let start_idx = sst.blocks.partition_point(|b| b.max_key.as_str() < prefix);
+    if start_idx >= sst.blocks.len() {
+        return Ok(());
+    }
+    let mut end_idx = start_idx;
+    while end_idx < sst.blocks.len() {
+        let b = &sst.blocks[end_idx];
+        if !b.min_key.starts_with(prefix) && b.min_key.as_str() > prefix {
+            break;
+        }
+        end_idx += 1;
+    }
+    if end_idx <= start_idx {
+        return Ok(());
+    }
+
+    const SLAB_BYTES: u64 = 8 * 1024 * 1024;
+    if sst.path.exists() {
+        let mut f = File::open(&sst.path)?;
+        let mut slab_buf: Vec<u8> = Vec::new();
+        let mut bi = start_idx;
+        while bi < end_idx {
+            let slab_start = sst
+                .data_base_offset
+                .checked_add(sst.blocks[bi].rel_offset)
+                .ok_or_else(|| DbError::Corruption(".tsst local slab start overflow".into()))?;
+            let mut slab_end_idx = bi + 1;
+            let mut slab_end = slab_start
+                .checked_add(sst.blocks[bi].byte_len as u64)
+                .ok_or_else(|| DbError::Corruption(".tsst local slab end overflow".into()))?;
+            while slab_end_idx < end_idx {
+                let nb = &sst.blocks[slab_end_idx];
+                let nb_off = sst
+                    .data_base_offset
+                    .checked_add(nb.rel_offset)
+                    .ok_or_else(|| DbError::Corruption(".tsst local block offset overflow".into()))?;
+                let nb_end = nb_off
+                    .checked_add(nb.byte_len as u64)
+                    .ok_or_else(|| DbError::Corruption(".tsst local block end overflow".into()))?;
+                if nb_off < slab_end || nb_end.saturating_sub(slab_start) > SLAB_BYTES {
+                    break;
+                }
+                slab_end = nb_end;
+                slab_end_idx += 1;
+            }
+            let slab_len = usize::try_from(slab_end.saturating_sub(slab_start))
+                .map_err(|_| DbError::Corruption(".tsst local slab len overflow".into()))?;
+            slab_buf.resize(slab_len, 0);
+            if slab_len > 0 {
+                f.seek(SeekFrom::Start(slab_start))?;
+                f.read_exact(&mut slab_buf)?;
+            }
+            for cur in bi..slab_end_idx {
+                let blk = &sst.blocks[cur];
+                let blk_off = sst
+                    .data_base_offset
+                    .checked_add(blk.rel_offset)
+                    .ok_or_else(|| DbError::Corruption(".tsst local block offset overflow".into()))?;
+                let rel_u64 = blk_off
+                    .checked_sub(slab_start)
+                    .ok_or_else(|| DbError::Corruption(".tsst local block rel underflow".into()))?;
+                let rel = usize::try_from(rel_u64)
+                    .map_err(|_| DbError::Corruption(".tsst local block rel usize overflow".into()))?;
+                let end = rel
+                    .checked_add(blk.byte_len as usize)
+                    .ok_or_else(|| DbError::Corruption(".tsst local block slice overflow".into()))?;
+                if end > slab_buf.len() {
+                    return Err(DbError::Corruption(".tsst local block slice out of bounds".into()));
+                }
+                if !visit_sst_block_entries_raw(
+                    sst.id,
+                    cur,
+                    &slab_buf[rel..end],
+                    key_ring,
+                    &mut on_entry,
+                )? {
+                    return Ok(());
+                }
+            }
+            bi = slab_end_idx;
+        }
+        return Ok(());
+    }
+
+    if let (Some(rkey), Some(store)) = (&sst.remote_key, &sst.remote_store) {
+        let mut bi = start_idx;
+        while bi < end_idx {
+            let slab_start = sst
+                .data_base_offset
+                .checked_add(sst.blocks[bi].rel_offset)
+                .ok_or_else(|| DbError::Corruption(".tsst remote slab start overflow".into()))?;
+            let mut slab_end_idx = bi + 1;
+            let mut slab_end = slab_start
+                .checked_add(sst.blocks[bi].byte_len as u64)
+                .ok_or_else(|| DbError::Corruption(".tsst remote slab end overflow".into()))?;
+            while slab_end_idx < end_idx {
+                let nb = &sst.blocks[slab_end_idx];
+                let nb_off = sst
+                    .data_base_offset
+                    .checked_add(nb.rel_offset)
+                    .ok_or_else(|| DbError::Corruption(".tsst remote block offset overflow".into()))?;
+                let nb_end = nb_off
+                    .checked_add(nb.byte_len as u64)
+                    .ok_or_else(|| DbError::Corruption(".tsst remote block end overflow".into()))?;
+                if nb_off < slab_end || nb_end.saturating_sub(slab_start) > SLAB_BYTES {
+                    break;
+                }
+                slab_end = nb_end;
+                slab_end_idx += 1;
+            }
+            let slab_len = slab_end.saturating_sub(slab_start);
+            let slab = if slab_len == 0 {
+                Vec::new()
+            } else {
+                let got = store.get_range(rkey, slab_start, slab_end - 1)?;
+                if got.len() as u64 != slab_len {
+                    return Err(DbError::Corruption(format!(
+                        "short remote .tsst slab read for '{rkey}': expected {slab_len}, got {}",
+                        got.len()
+                    )));
+                }
+                got
+            };
+            for cur in bi..slab_end_idx {
+                let blk = &sst.blocks[cur];
+                let blk_off = sst
+                    .data_base_offset
+                    .checked_add(blk.rel_offset)
+                    .ok_or_else(|| DbError::Corruption(".tsst remote block offset overflow".into()))?;
+                let rel_u64 = blk_off
+                    .checked_sub(slab_start)
+                    .ok_or_else(|| DbError::Corruption(".tsst remote block rel underflow".into()))?;
+                let rel = usize::try_from(rel_u64)
+                    .map_err(|_| DbError::Corruption(".tsst remote block rel usize overflow".into()))?;
+                let end = rel
+                    .checked_add(blk.byte_len as usize)
+                    .ok_or_else(|| DbError::Corruption(".tsst remote block slice overflow".into()))?;
+                if end > slab.len() {
+                    return Err(DbError::Corruption(".tsst remote block slice out of bounds".into()));
+                }
+                if !visit_sst_block_entries_raw(
+                    sst.id,
+                    cur,
+                    &slab[rel..end],
+                    key_ring,
+                    &mut on_entry,
+                )? {
+                    return Ok(());
+                }
+            }
+            bi = slab_end_idx;
+        }
+        return Ok(());
+    }
+
+    Err(DbError::NotFound(format!(
+        "SST {:?} missing locally and no ObjectStore attached",
+        sst.path
+    )))
+}
+
+/// Stream entries matching `prefix` from a single SST using ONE file handle per local SST or
+/// contiguous `8 MiB` slab Range GETs on cold remote `.tsst` files!
+fn visit_sst_prefix_streaming<F>(
+    sst: &SstMeta,
+    prefix: &str,
+    key_ring: Option<&KeyRing>,
+    mut on_entry: F,
+) -> Result<()>
+where
+    F: FnMut(String, LsmEntry) -> Result<bool>,
+{
+    if sst.blocks.is_empty() {
+        for (k, e) in read_sst_all(sst, key_ring)? {
+            if !on_entry(k, e)? {
+                break;
+            }
+        }
+        return Ok(());
+    }
+    let start_idx = sst.blocks.partition_point(|b| b.max_key.as_str() < prefix);
+    if start_idx >= sst.blocks.len() {
+        return Ok(());
+    }
+    let mut end_idx = start_idx;
+    while end_idx < sst.blocks.len() {
+        let b = &sst.blocks[end_idx];
+        if !b.min_key.starts_with(prefix) && b.min_key.as_str() > prefix {
+            break;
+        }
+        end_idx += 1;
+    }
+    if end_idx <= start_idx {
+        return Ok(());
+    }
+    if sst.path.exists() {
+        let mut f = File::open(&sst.path)?;
+        for bi in start_idx..end_idx {
+            for (k, e) in read_sst_block_from_file(&mut f, sst, bi, key_ring)? {
+                if !on_entry(k, e)? {
+                    return Ok(());
+                }
+            }
+        }
+        return Ok(());
+    }
+    if let (Some(rkey), Some(store)) = (&sst.remote_key, &sst.remote_store) {
+        return visit_remote_sst_block_range(
+            sst,
+            rkey,
+            store.as_ref(),
+            start_idx,
+            end_idx,
+            key_ring,
+            on_entry,
+        );
+    }
+    Err(DbError::NotFound(format!(
+        "SST {:?} missing locally and no ObjectStore attached",
+        sst.path
+    )))
+}
+
+fn read_sst_prefix(
+    sst: &SstMeta,
+    prefix: &str,
+    key_ring: Option<&KeyRing>,
+) -> Result<Vec<(String, LsmEntry)>> {
+    let mut out = Vec::new();
+    visit_sst_prefix_streaming(sst, prefix, key_ring, |k, e| {
+        out.push((k, e));
+        Ok(true)
+    })?;
+    Ok(out)
+}
+
+fn read_sst_all(
+    sst: &SstMeta,
+    key_ring: Option<&KeyRing>,
+) -> Result<Vec<(String, LsmEntry)>> {
+    if !sst.blocks.is_empty() {
+        let mut out = Vec::new();
+        if sst.path.exists() {
+            let mut f = File::open(&sst.path)?;
+            for bi in 0..sst.blocks.len() {
+                out.extend(read_sst_block_from_file(&mut f, sst, bi, key_ring)?);
+            }
+            return Ok(out);
+        }
+        if let (Some(rkey), Some(store)) = (&sst.remote_key, &sst.remote_store) {
+            visit_remote_sst_block_range(
+                sst,
+                rkey,
+                store.as_ref(),
+                0,
+                sst.blocks.len(),
+                key_ring,
+                |k, e| {
+                    out.push((k, e));
+                    Ok(true)
+                },
+            )?;
+            return Ok(out);
+        }
+        return Err(DbError::NotFound(format!(
+            "SST {:?} missing locally and no ObjectStore attached",
+            sst.path
+        )));
+    }
+    // Legacy v1 single-block `.tsst` fallback (rejected if at-rest encryption is active!)
+    let active_kr = key_ring.filter(|k| k.has_master_key());
+    if active_kr.is_some() {
+        return Err(DbError::Corruption(
+            "legacy plaintext v1 .tsst rejected while at-rest encryption is configured (downgrade protection)".into(),
+        ));
+    }
+    let data = if sst.path.exists() {
+        fs::read(&sst.path)?
+    } else if let (Some(rkey), Some(store)) = (&sst.remote_key, &sst.remote_store) {
+        store.get(rkey)?
+    } else {
+        return Err(DbError::NotFound(format!("SST {:?} missing", sst.path)));
+    };
+    if data.len() < 16 || &data[0..4] != TSST_MAGIC {
+        return Err(DbError::Corruption("invalid .tsst magic".into()));
+    }
+    let stored_crc = u32::from_le_bytes(data[data.len() - 4..].try_into().unwrap());
+    if crc32c(&data[..data.len() - 4]) != stored_crc {
+        return Err(DbError::Corruption(format!("CRC32C mismatch in {:?}", sst.path)));
+    }
+    let meta_len_u64 = u32::from_le_bytes(data[4..8].try_into().unwrap()) as u64;
+    if meta_len_u64 > MAX_SST_META_BYTES {
+        return Err(DbError::Corruption(format!(
+            "invalid .tsst meta_len {meta_len_u64} exceeds MAX_SST_META_BYTES ({MAX_SST_META_BYTES})"
+        )));
+    }
+    let meta_len = meta_len_u64 as usize;
+    let body_len_off = 8usize
+        .checked_add(meta_len)
+        .ok_or_else(|| DbError::Corruption("SST meta_len overflow".into()))?;
+    if body_len_off + 4 > data.len() - 4 {
+        return Err(DbError::Corruption("truncated SST body header".into()));
+    }
+    let body_len =
+        u32::from_le_bytes(data[body_len_off..body_len_off + 4].try_into().unwrap()) as usize;
+    let body_end = body_len_off
+        .checked_add(4)
+        .and_then(|x| x.checked_add(body_len))
+        .ok_or_else(|| DbError::Corruption("SST body_len overflow".into()))?;
+    if body_end > data.len() - 4 {
+        return Err(DbError::Corruption("truncated SST body".into()));
+    }
+    let raw = lz4::decompress(&data[body_len_off + 4..body_end])?;
+    decode_entries_raw(&raw)
+}
+
+// =============================================================================
+// Score Zone Maps, Zero-Alloc Binary Metadata Scan & Hot Score Index
+// =============================================================================
+
+fn sst_key_range_overlaps_prefix(sst: &SstMeta, prefix: &str) -> bool {
+    if !sst.max_key.is_empty() && sst.max_key.as_str() < prefix {
+        return false;
+    }
+    if !sst.min_key.is_empty()
+        && !sst.min_key.starts_with(prefix)
+        && sst.min_key.as_str() > prefix
+    {
+        return false;
+    }
+    true
+}
+
+fn sst_key_range_overlaps_scores(sst: &SstMeta, trace_id: Option<TraceId>) -> bool {
+    match trace_id {
+        Some(tid) => {
+            let pfx = format!("{SCORE_NS_PREFIX}{}:", tid.to_hex());
+            sst_key_range_overlaps_prefix(sst, &pfx)
+        }
+        None => sst_key_range_overlaps_prefix(sst, SCORE_NS_PREFIX),
+    }
+}
+
+/// Parse a 32-hex `TraceId` directly from a composite score key `"1:<32-hex>:..."` (works for tombstones!).
+fn parse_trace_id_from_score_key(key: &str) -> Option<TraceId> {
+    let rest = key.strip_prefix(SCORE_NS_PREFIX)?;
+    if rest.len() < 32 {
+        return None;
+    }
+    TraceId::from_hex(&rest[..32]).ok()
+}
+
+/// Zero-alloc slice view of all filter + aggregation fields extracted directly from
+/// `EvalScore::encode_bin()` bytes without allocating a single `String`!
+struct RawScoreAggFields<'a> {
+    trace_id: TraceId,
+    span_id: Option<SpanId>,
+    name: &'a str,
+    value_num: Option<f64>,
+    value_bool: Option<bool>,
+    rationale: &'a str,
+    created_ns: u64,
+}
+
+fn extract_score_agg_fields_fast(data: &[u8]) -> Option<RawScoreAggFields<'_>> {
+    let mut pos = 0usize;
+    let _score_id = skip_bin_str(data, &mut pos)?;
+    if pos + 16 > data.len() {
+        return None;
+    }
+    let mut tid = [0u8; 16];
+    tid.copy_from_slice(&data[pos..pos + 16]);
+    pos += 16;
+    if pos >= data.len() {
+        return None;
+    }
+    let has_span = data[pos];
+    pos += 1;
+    let span_id = if has_span != 0 {
+        if pos + 8 > data.len() {
+            return None;
+        }
+        let mut sid = [0u8; 8];
+        sid.copy_from_slice(&data[pos..pos + 8]);
+        pos += 8;
+        Some(SpanId(sid))
+    } else {
+        None
+    };
+    let name = skip_bin_str(data, &mut pos)?;
+    if pos >= data.len() {
+        return None;
+    }
+    let value_num = if data[pos] != 0 {
+        pos += 1;
+        if pos + 8 > data.len() {
+            return None;
+        }
+        let v = f64::from_le_bytes(data[pos..pos + 8].try_into().unwrap());
+        pos += 8;
+        Some(v)
+    } else {
+        pos += 1;
+        None
+    };
+    if pos >= data.len() {
+        return None;
+    }
+    let value_bool = if data[pos] != 0 {
+        pos += 1;
+        if pos >= data.len() {
+            return None;
+        }
+        let b = data[pos] != 0;
+        pos += 1;
+        Some(b)
+    } else {
+        pos += 1;
+        None
+    };
+    // value_cat
+    if pos >= data.len() {
+        return None;
+    }
+    let has_cat = data[pos];
+    pos += 1;
+    if has_cat != 0 {
+        let _ = skip_bin_str(data, &mut pos)?;
+    }
+    // source
+    if pos >= data.len() {
+        return None;
+    }
+    pos += 1;
+    // evaluator_version
+    let _ = skip_bin_str(data, &mut pos)?;
+    // rationale
+    let rationale = skip_bin_str(data, &mut pos)?;
+    // experiment_id, dataset_item_id
+    let _ = skip_bin_str(data, &mut pos)?;
+    let _ = skip_bin_str(data, &mut pos)?;
+    // created_ns
+    let created_ns = varint::decode_u64(data, &mut pos).ok()?;
+    Some(RawScoreAggFields {
+        trace_id: TraceId(tid),
+        span_id,
+        name,
+        value_num,
+        value_bool,
+        rationale,
+        created_ns,
+    })
+}
+
+#[inline]
+fn raw_score_matches_filter(raw: &RawScoreAggFields<'_>, filter: &EvalScoreFilter) -> bool {
+    if let Some(tid) = filter.trace_id
+        && raw.trace_id != tid
+    {
+        return false;
+    }
+    if let Some(sid) = filter.span_id
+        && raw.span_id != Some(sid)
+    {
+        return false;
+    }
+    if let Some(ref nm) = filter.name
+        && raw.name != nm.as_str()
+    {
+        return false;
+    }
+    if let Some(lo) = filter.min_created_ns
+        && raw.created_ns < lo
+    {
+        return false;
+    }
+    if let Some(hi) = filter.max_created_ns
+        && raw.created_ns > hi
+    {
+        return false;
+    }
+    if filter.project_id.is_some()
+        || filter.custom_eval_config_id.is_some()
+        || filter.raw_trace_id.is_some()
+        || filter.raw_span_id.is_some()
+    {
+        let rmeta = extract_rationale_meta_fast(raw.rationale);
+        if let Some(ref pid) = filter.project_id
+            && rmeta.project_id.as_deref() != Some(pid.as_str())
+        {
+            return false;
+        }
+        if let Some(ref cfg) = filter.custom_eval_config_id
+            && rmeta.custom_eval_config_id.as_deref() != Some(cfg.as_str())
+        {
+            return false;
+        }
+        if let Some(ref rtid) = filter.raw_trace_id
+            && rmeta.raw_trace_id.as_deref() != Some(rtid.as_str())
+        {
+            return false;
+        }
+        if let Some(ref rsid) = filter.raw_span_id
+            && rmeta.raw_span_id.as_deref() != Some(rsid.as_str())
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn encode_scol_granule_dir(granules: &[ScolGranuleMeta], tid_sorted: bool) -> Vec<u8> {
+    let mut out = Vec::with_capacity(16 + granules.len() * 64);
+    out.push(if tid_sorted { 1 } else { 0 });
+    varint::encode_u64(granules.len() as u64, &mut out);
+    for g in granules {
+        out.extend_from_slice(&g.min_tid.0);
+        out.extend_from_slice(&g.max_tid.0);
+        varint::encode_u64(g.min_created_ns, &mut out);
+        varint::encode_u64(g.max_created_ns.saturating_sub(g.min_created_ns), &mut out);
+        varint::encode_u64(g.row_count as u64, &mut out);
+        out.extend_from_slice(&g.rel_offset.to_le_bytes());
+        out.extend_from_slice(&g.byte_len.to_le_bytes());
+        out.push(g.flags);
+    }
+    out
+}
+
+fn decode_scol_granule_dir(buf: &[u8]) -> Result<(Vec<ScolGranuleMeta>, bool)> {
+    if buf.is_empty() {
+        return Ok((Vec::new(), false));
+    }
+    let tid_sorted = buf[0] != 0;
+    let mut pos = 1usize;
+    let count = varint::decode_u64(buf, &mut pos)? as usize;
+    let max_possible = (buf.len().saturating_sub(pos) / 48).min(1_048_576);
+    if count > max_possible {
+        return Err(DbError::Corruption(format!(
+            "SCOL granule dir count {count} exceeds max plausible {max_possible}"
+        )));
+    }
+    let mut out = Vec::with_capacity(count.min(65_536));
+    for _ in 0..count {
+        if pos + 32 > buf.len() {
+            return Err(DbError::Corruption("truncated SCOL tid range".into()));
+        }
+        let mut min_t = [0u8; 16];
+        min_t.copy_from_slice(&buf[pos..pos + 16]);
+        pos += 16;
+        let mut max_t = [0u8; 16];
+        max_t.copy_from_slice(&buf[pos..pos + 16]);
+        pos += 16;
+        let min_created_ns = varint::decode_u64(buf, &mut pos)?;
+        let span_created = varint::decode_u64(buf, &mut pos)?;
+        let row_count = varint::decode_u64(buf, &mut pos)? as u32;
+        if pos + 13 > buf.len() {
+            return Err(DbError::Corruption("truncated SCOL granule offsets".into()));
+        }
+        let rel_offset = u64::from_le_bytes(buf[pos..pos + 8].try_into().unwrap());
+        let byte_len = u32::from_le_bytes(buf[pos + 8..pos + 12].try_into().unwrap());
+        let flags = buf[pos + 12];
+        pos += 13;
+        if byte_len == 0 || (byte_len as usize) > SCOL_MAX_GRANULE_BYTES {
+            return Err(DbError::Corruption(format!(
+                "invalid SCOL granule byte_len {byte_len} in dir"
+            )));
+        }
+        out.push(ScolGranuleMeta {
+            min_tid: TraceId(min_t),
+            max_tid: TraceId(max_t),
+            min_created_ns,
+            max_created_ns: min_created_ns.saturating_add(span_created),
+            row_count,
+            rel_offset,
+            byte_len,
+            flags,
+        });
+    }
+    Ok((out, tid_sorted))
+}
+
+fn encode_scol_dict_u16(ids: &[u32], dict: &[String], out: &mut Vec<u8>) {
+    varint::encode_u64(dict.len() as u64, out);
+    for s in dict {
+        varint::encode_u64(s.len() as u64, out);
+        out.extend_from_slice(s.as_bytes());
+    }
+    if dict.len() <= 255 {
+        out.push(1);
+        for &id in ids {
+            out.push(id as u8);
+        }
+    } else {
+        out.push(2);
+        for &id in ids {
+            varint::encode_u64(id as u64, out);
+        }
+    }
+}
+
+fn decode_scol_dict_u16(
+    buf: &[u8],
+    pos: &mut usize,
+    n: usize,
+) -> Result<(Vec<String>, Vec<u32>)> {
+    if n > SCOL_MAX_GRANULE_ROWS {
+        return Err(DbError::Corruption(format!(
+            "SCOL dict row count {n} exceeds max {SCOL_MAX_GRANULE_ROWS}"
+        )));
+    }
+    let dlen = varint::decode_u64(buf, pos)? as usize;
+    if dlen > SCOL_MAX_GRANULE_ROWS + 1 {
+        return Err(DbError::Corruption(format!(
+            "SCOL dict length {dlen} exceeds max {}",
+            SCOL_MAX_GRANULE_ROWS + 1
+        )));
+    }
+    let mut dict = Vec::with_capacity(dlen.min(65_536));
+    for _ in 0..dlen {
+        let sl = varint::decode_u64(buf, pos)? as usize;
+        let end = pos
+            .checked_add(sl)
+            .ok_or_else(|| DbError::Corruption("SCOL dict str overflow".into()))?;
+        if end > buf.len() {
+            return Err(DbError::Corruption("truncated SCOL dict str".into()));
+        }
+        let s = String::from_utf8(buf[*pos..end].to_vec())
+            .map_err(|e| DbError::Corruption(e.to_string()))?;
+        *pos = end;
+        dict.push(s);
+    }
+    if *pos >= buf.len() {
+        return Err(DbError::Corruption("truncated SCOL dict id mode".into()));
+    }
+    let mode = buf[*pos];
+    *pos += 1;
+    let mut ids = Vec::with_capacity(n);
+    if mode == 1 {
+        let end = pos
+            .checked_add(n)
+            .ok_or_else(|| DbError::Corruption("SCOL u8 ids overflow".into()))?;
+        if end > buf.len() {
+            return Err(DbError::Corruption("truncated SCOL u8 ids".into()));
+        }
+        for &b in &buf[*pos..end] {
+            let id = b as usize;
+            if id >= dict.len() {
+                return Err(DbError::Corruption(format!(
+                    "SCOL dict u8 id {id} out of bounds (dict len {})",
+                    dict.len()
+                )));
+            }
+            ids.push(b as u32);
+        }
+        *pos = end;
+    } else if mode == 2 {
+        for _ in 0..n {
+            let raw_id = varint::decode_u64(buf, pos)?;
+            let id = usize::try_from(raw_id)
+                .map_err(|_| DbError::Corruption("SCOL dict id overflow".into()))?;
+            if id >= dict.len() {
+                return Err(DbError::Corruption(format!(
+                    "SCOL dict id {id} out of bounds (dict len {})",
+                    dict.len()
+                )));
+            }
+            ids.push(id as u32);
+        }
+    } else {
+        return Err(DbError::Corruption(format!(
+            "invalid SCOL dict id mode {mode}"
+        )));
+    }
+    Ok((dict, ids))
+}
+
+fn append_scol_granules_to_body(
+    sst_id: u64,
+    all_items: &[(&String, &LsmEntry)],
+    blocks_body: &mut Vec<u8>,
+    key_ring: Option<&KeyRing>,
+) -> Result<(Vec<ScolGranuleMeta>, bool)> {
+    let mut live_scores: Vec<(&[u8], usize)> = Vec::new();
+    for (idx, (k, e)) in all_items.iter().enumerate() {
+        if !e.deleted && k.starts_with(SCORE_NS_PREFIX) {
+            live_scores.push((e.payload.as_slice(), idx));
+        }
+    }
+    if live_scores.is_empty() {
+        return Ok((Vec::new(), true));
+    }
+
+    let mut granules: Vec<ScolGranuleMeta> =
+        Vec::with_capacity(live_scores.len().div_ceil(SCOL_GRANULE_ROWS));
+    let mut tid_sorted = true;
+    let mut prev_max_tid: Option<TraceId> = None;
+
+    for (g_idx, chunk) in live_scores.chunks(SCOL_GRANULE_ROWS).enumerate() {
+        let mut parsed: Vec<RawScoreAggFields<'_>> = Vec::with_capacity(chunk.len());
+        for &(payload, _) in chunk {
+            let Some(raw) = extract_score_agg_fields_fast(payload) else {
+                return Ok((Vec::new(), false));
+            };
+            parsed.push(raw);
+        }
+        let n = parsed.len();
+        let mut min_tid = parsed[0].trace_id;
+        let mut max_tid = parsed[0].trace_id;
+        let mut min_created_ns = u64::MAX;
+        let mut max_created_ns = 0u64;
+
+        let mut name_dict: Vec<String> = Vec::new();
+        let mut name_map: HashMap<&str, u32> = HashMap::new();
+        let mut name_ids: Vec<u32> = Vec::with_capacity(n);
+
+        let mut proj_dict: Vec<String> = Vec::new();
+        let mut proj_map: HashMap<String, u32> = HashMap::new();
+        let mut proj_ids: Vec<u32> = Vec::with_capacity(n);
+
+        let mut cfg_dict: Vec<String> = Vec::new();
+        let mut cfg_map: HashMap<String, u32> = HashMap::new();
+        let mut cfg_ids: Vec<u32> = Vec::with_capacity(n);
+
+        let mut tid_runs: Vec<(TraceId, u32)> = Vec::new();
+        let mut run_raw_tid_kinds: Vec<u8> = Vec::new();
+        let mut cached_dashed_tid: Option<(TraceId, String)> = None;
+        let mut val_bitmap = vec![0u8; n.div_ceil(8)];
+        let mut valid_vals: Vec<f64> = Vec::with_capacity(n);
+        let mut pass_packed = vec![0u8; n.div_ceil(4)];
+        let mut span_bitmap = vec![0u8; n.div_ceil(8)];
+        let mut present_sids: Vec<[u8; 8]> = Vec::new();
+
+        let mut has_any_proj = false;
+        let mut has_any_cfg = false;
+        let mut has_any_sid = false;
+        let mut has_raw_ids = false;
+        let mut all_dashed_raw_tid = true;
+        let mut all_no_raw_tid = true;
+
+        for (i, raw) in parsed.iter().enumerate() {
+            if raw.trace_id.0 < min_tid.0 {
+                min_tid = raw.trace_id;
+            }
+            if raw.trace_id.0 > max_tid.0 {
+                max_tid = raw.trace_id;
+            }
+            if raw.created_ns < min_created_ns {
+                min_created_ns = raw.created_ns;
+            }
+            if raw.created_ns > max_created_ns {
+                max_created_ns = raw.created_ns;
+            }
+            let rmeta = extract_rationale_meta_fast(raw.rationale);
+            if rmeta.raw_trace_id.is_some() || rmeta.raw_span_id.is_some() {
+                has_raw_ids = true;
+            }
+            let row_rtid_kind: u8 = match rmeta.raw_trace_id.as_deref() {
+                None => 0,
+                Some(rt) if rt.len() == 36 => {
+                    let dashed = match cached_dashed_tid {
+                        Some((ctid, ref s)) if ctid == raw.trace_id => s.as_str(),
+                        _ => {
+                            cached_dashed_tid =
+                                Some((raw.trace_id, trace_id_to_uuid_dashed(raw.trace_id)));
+                            cached_dashed_tid.as_ref().unwrap().1.as_str()
+                        }
+                    };
+                    if rt == dashed { 1 } else { 2 }
+                }
+                Some(_) => 2,
+            };
+            if row_rtid_kind != 0 {
+                all_no_raw_tid = false;
+            }
+            if row_rtid_kind != 1 {
+                all_dashed_raw_tid = false;
+            }
+            if let Some(last) = tid_runs.last_mut()
+                && last.0 == raw.trace_id
+            {
+                last.1 += 1;
+                if let Some(last_kind) = run_raw_tid_kinds.last_mut()
+                    && *last_kind != row_rtid_kind
+                {
+                    *last_kind = 2;
+                }
+            } else {
+                tid_runs.push((raw.trace_id, 1));
+                run_raw_tid_kinds.push(row_rtid_kind);
+            }
+            let nid = if let Some(&id) = name_map.get(raw.name) {
+                id
+            } else {
+                let id = name_dict.len() as u32;
+                name_dict.push(raw.name.to_string());
+                name_map.insert(raw.name, id);
+                id
+            };
+            name_ids.push(nid);
+
+            if let Some(v) = raw.value_num.filter(|f| f.is_finite()) {
+                val_bitmap[i >> 3] |= 1u8 << (i & 7);
+                valid_vals.push(v);
+            }
+            let eff_pass = raw.value_bool.or_else(|| raw.value_num.map(|v| v >= 0.5));
+            let ptag: u8 = match eff_pass {
+                Some(true) => 2,
+                Some(false) => 1,
+                None => 0,
+            };
+            pass_packed[i >> 2] |= ptag << ((i & 3) * 2);
+
+            if let Some(sid) = raw.span_id {
+                has_any_sid = true;
+                span_bitmap[i >> 3] |= 1u8 << (i & 7);
+                present_sids.push(sid.0);
+            }
+
+            if let Some(pid) = rmeta.project_id {
+                has_any_proj = true;
+                let id = if let Some(&existing) = proj_map.get(pid.as_ref()) {
+                    existing
+                } else {
+                    let id = (proj_dict.len() + 1) as u32;
+                    let owned = pid.into_owned();
+                    proj_dict.push(owned.clone());
+                    proj_map.insert(owned, id);
+                    id
+                };
+                proj_ids.push(id);
+            } else {
+                proj_ids.push(0);
+            }
+            if let Some(cfg) = rmeta.custom_eval_config_id {
+                has_any_cfg = true;
+                let id = if let Some(&existing) = cfg_map.get(cfg.as_ref()) {
+                    existing
+                } else {
+                    let id = (cfg_dict.len() + 1) as u32;
+                    let owned = cfg.into_owned();
+                    cfg_dict.push(owned.clone());
+                    cfg_map.insert(owned, id);
+                    id
+                };
+                cfg_ids.push(id);
+            } else {
+                cfg_ids.push(0);
+            }
+        }
+
+        if let Some(prev) = prev_max_tid
+            && min_tid.0 < prev.0
+        {
+            tid_sorted = false;
+        }
+        prev_max_tid = Some(max_tid);
+
+        let mut flags = 0u8;
+        if has_any_proj {
+            flags |= SCOL_FLAG_HAS_PROJECT_ID;
+        }
+        if has_any_cfg {
+            flags |= SCOL_FLAG_HAS_CUSTOM_CFG;
+        }
+        if has_any_sid {
+            flags |= SCOL_FLAG_HAS_SPAN_ID;
+        }
+        if has_raw_ids {
+            flags |= SCOL_FLAG_HAS_RAW_IDS;
+        }
+        if all_dashed_raw_tid {
+            flags |= SCOL_FLAG_ALL_RAW_TID_DASHED;
+        } else if all_no_raw_tid {
+            flags |= SCOL_FLAG_NO_RAW_TID;
+        } else if run_raw_tid_kinds.iter().all(|&k| k <= 1) {
+            flags |= SCOL_FLAG_HAS_RUN_RAW_TID_KINDS;
+        }
+
+        let mut raw_g = Vec::with_capacity(n * 14);
+        varint::encode_u64(n as u64, &mut raw_g);
+        raw_g.push(flags);
+
+        varint::encode_u64(tid_runs.len() as u64, &mut raw_g);
+        for (tid, rlen) in &tid_runs {
+            raw_g.extend_from_slice(&tid.0);
+            varint::encode_u64(*rlen as u64, &mut raw_g);
+        }
+
+        encode_scol_dict_u16(&name_ids, &name_dict, &mut raw_g);
+
+        raw_g.extend_from_slice(&val_bitmap);
+        varint::encode_u64(valid_vals.len() as u64, &mut raw_g);
+        for v in &valid_vals {
+            raw_g.extend_from_slice(&v.to_le_bytes());
+        }
+
+        raw_g.extend_from_slice(&pass_packed);
+
+        varint::encode_u64(min_created_ns, &mut raw_g);
+        for raw in &parsed {
+            varint::encode_u64(raw.created_ns.saturating_sub(min_created_ns), &mut raw_g);
+        }
+
+        if has_any_proj {
+            let mut full_dict = Vec::with_capacity(proj_dict.len() + 1);
+            full_dict.push(String::new());
+            full_dict.extend(proj_dict);
+            encode_scol_dict_u16(&proj_ids, &full_dict, &mut raw_g);
+        }
+
+        if has_any_cfg {
+            let mut full_dict = Vec::with_capacity(cfg_dict.len() + 1);
+            full_dict.push(String::new());
+            full_dict.extend(cfg_dict);
+            encode_scol_dict_u16(&cfg_ids, &full_dict, &mut raw_g);
+        }
+
+        if has_any_sid {
+            raw_g.extend_from_slice(&span_bitmap);
+            varint::encode_u64(present_sids.len() as u64, &mut raw_g);
+            for sid in &present_sids {
+                raw_g.extend_from_slice(sid);
+            }
+        }
+
+        if (flags & SCOL_FLAG_HAS_RUN_RAW_TID_KINDS) != 0 {
+            raw_g.extend_from_slice(&run_raw_tid_kinds);
+        }
+
+        let comp = lz4::compress(&raw_g);
+        let stored = if let Some(kr) = key_ring.filter(|k| k.has_master_key()) {
+            let aad = format!("tsst:{sst_id}:scol:{g_idx}");
+            kr.encrypt(aad.as_bytes(), &comp)?
+        } else {
+            comp
+        };
+        let rel_offset = blocks_body.len() as u64;
+        let byte_len = u32::try_from(stored.len())
+            .map_err(|_| DbError::Storage("SCOL granule exceeds u32::MAX".into()))?;
+        blocks_body.extend_from_slice(&stored);
+        granules.push(ScolGranuleMeta {
+            min_tid,
+            max_tid,
+            min_created_ns,
+            max_created_ns,
+            row_count: n as u32,
+            rel_offset,
+            byte_len,
+            flags,
+        });
+    }
+
+    Ok((granules, tid_sorted))
+}
+
+fn scol_overlapping_granule_range(sst: &SstMeta, filter: &EvalScoreFilter) -> (usize, usize) {
+    let grans = &sst.scol_granules;
+    if grans.is_empty() {
+        return (0, 0);
+    }
+    if let Some(tid) = filter.trace_id
+        && sst.scol_tid_sorted
+    {
+        let s = grans.partition_point(|g| g.max_tid.0 < tid.0);
+        if s >= grans.len() {
+            return (0, 0);
+        }
+        let mut e = s;
+        while e < grans.len() && grans[e].min_tid.0 <= tid.0 {
+            e += 1;
+        }
+        (s, e)
+    } else {
+        (0, grans.len())
+    }
+}
+
+fn scol_filter_is_canonical_dashed_raw_tid(filter: &EvalScoreFilter) -> bool {
+    match (filter.trace_id, filter.raw_trace_id.as_deref()) {
+        (Some(tid), Some(rtid)) => rtid.len() == 36 && rtid == trace_id_to_uuid_dashed(tid),
+        _ => false,
+    }
+}
+
+/// Returns `true` iff every overlapping `0xB4` SCOL granule in `sst` can answer `filter`
+/// with 100.00% bit-exact parity (including canonical dashed UUID `raw_trace_id` filters!).
+fn scol_can_answer_sst(sst: &SstMeta, filter: &EvalScoreFilter) -> bool {
+    if filter.raw_span_id.is_some() {
+        return false;
+    }
+    if filter.raw_trace_id.is_none() {
+        return true;
+    }
+    let is_canon_dashed = scol_filter_is_canonical_dashed_raw_tid(filter);
+    let (start_g, end_g) = scol_overlapping_granule_range(sst, filter);
+    for g in &sst.scol_granules[start_g..end_g] {
+        if let Some(tid) = filter.trace_id
+            && (tid.0 < g.min_tid.0 || tid.0 > g.max_tid.0)
+        {
+            continue;
+        }
+        if let Some(lo) = filter.min_created_ns
+            && g.max_created_ns < lo
+        {
+            continue;
+        }
+        if let Some(hi) = filter.max_created_ns
+            && g.min_created_ns > hi
+        {
+            continue;
+        }
+        if filter.project_id.is_some() && (g.flags & SCOL_FLAG_HAS_PROJECT_ID) == 0 {
+            continue;
+        }
+        if filter.custom_eval_config_id.is_some() && (g.flags & SCOL_FLAG_HAS_CUSTOM_CFG) == 0 {
+            continue;
+        }
+        if filter.span_id.is_some() && (g.flags & SCOL_FLAG_HAS_SPAN_ID) == 0 {
+            continue;
+        }
+        if (g.flags & SCOL_FLAG_NO_RAW_TID) != 0 {
+            continue;
+        }
+        if is_canon_dashed
+            && (g.flags & (SCOL_FLAG_ALL_RAW_TID_DASHED | SCOL_FLAG_HAS_RUN_RAW_TID_KINDS)) != 0
+        {
+            continue;
+        }
+        return false;
+    }
+    true
+}
+
+/// Ultra-fast columnar aggregation directly over `0xB4` `SCOL` granules (works identically on
+/// local SSD and stateless Cold S3/GCS with `8 MiB` coalesced slab reads & zero `rationale` I/O!).
+fn aggregate_sst_from_scol(
+    sst: &SstMeta,
+    filter: &EvalScoreFilter,
+    key_ring: Option<&KeyRing>,
+    acc: &mut ScoreAggAccumulator,
+) -> Result<()> {
+    let grans = &sst.scol_granules;
+    if grans.is_empty() {
+        return Ok(());
+    }
+    let (start_g, end_g) = scol_overlapping_granule_range(sst, filter);
+    if end_g <= start_g {
+        return Ok(());
+    }
+
+    let mut matched_indices: Vec<usize> = Vec::with_capacity(end_g - start_g);
+    for (gi, g) in grans[start_g..end_g].iter().enumerate() {
+        if let Some(tid) = filter.trace_id
+            && (tid.0 < g.min_tid.0 || tid.0 > g.max_tid.0)
+        {
+            continue;
+        }
+        if let Some(lo) = filter.min_created_ns
+            && g.max_created_ns < lo
+        {
+            continue;
+        }
+        if let Some(hi) = filter.max_created_ns
+            && g.min_created_ns > hi
+        {
+            continue;
+        }
+        if filter.project_id.is_some() && (g.flags & SCOL_FLAG_HAS_PROJECT_ID) == 0 {
+            continue;
+        }
+        if filter.custom_eval_config_id.is_some() && (g.flags & SCOL_FLAG_HAS_CUSTOM_CFG) == 0 {
+            continue;
+        }
+        if filter.span_id.is_some() && (g.flags & SCOL_FLAG_HAS_SPAN_ID) == 0 {
+            continue;
+        }
+        if filter.raw_trace_id.is_some() && (g.flags & SCOL_FLAG_NO_RAW_TID) != 0 {
+            continue;
+        }
+        matched_indices.push(start_g + gi);
+    }
+    if matched_indices.is_empty() {
+        return Ok(());
+    }
+
+    // Validate every matched granule's bounds upfront (prevents u64 overflow, 0-byte underflow,
+    // and uncapped 4 GiB slab allocations on corrupt/untrusted `.tsst` metadata!).
+    for &g_idx in &matched_indices {
+        let g = &grans[g_idx];
+        if g.byte_len == 0 || (g.byte_len as usize) > SCOL_MAX_GRANULE_BYTES {
+            return Err(DbError::Corruption(format!(
+                "invalid SCOL granule byte_len {} (must be 1..={SCOL_MAX_GRANULE_BYTES})",
+                g.byte_len
+            )));
+        }
+        let g_start = sst
+            .data_base_offset
+            .checked_add(g.rel_offset)
+            .ok_or_else(|| DbError::Corruption("SCOL granule offset overflow".into()))?;
+        let g_end = g_start
+            .checked_add(g.byte_len as u64)
+            .ok_or_else(|| DbError::Corruption("SCOL granule end offset overflow".into()))?;
+        if g_end > sst.file_size_bytes {
+            return Err(DbError::Corruption(format!(
+                "SCOL granule range [{g_start}..{g_end}) exceeds .tsst file size {}",
+                sst.file_size_bytes
+            )));
+        }
+    }
+
+    let need_created_ns = filter.min_created_ns.is_some()
+        || filter.max_created_ns.is_some()
+        || matches!(acc.group_by, EvalScoreGroupBy::HourBucket);
+    let need_proj =
+        filter.project_id.is_some() || matches!(acc.group_by, EvalScoreGroupBy::ProjectId);
+    let need_cfg = filter.custom_eval_config_id.is_some()
+        || matches!(acc.group_by, EvalScoreGroupBy::CustomEvalConfigId);
+    let need_span = filter.span_id.is_some();
+    let want_dashed_raw_tid = filter.raw_trace_id.is_some();
+
+    let active_kr = key_ring.filter(|k| k.has_master_key());
+    let decode_and_accum =
+        |g_idx: usize, stored: &[u8], acc: &mut ScoreAggAccumulator| -> Result<()> {
+            let comp: std::borrow::Cow<'_, [u8]> = if crate::crypto::aead::is_aead_envelope(stored) {
+                let kr = active_kr.ok_or_else(|| {
+                    DbError::Corruption(
+                        "SCOL granule is AEAD-encrypted but no encryption key_ring was configured"
+                            .into(),
+                    )
+                })?;
+                let aad = format!("tsst:{}:scol:{g_idx}", sst.id);
+                std::borrow::Cow::Owned(kr.decrypt(aad.as_bytes(), stored)?)
+            } else if active_kr.is_some() {
+                return Err(DbError::Corruption(
+                    "plaintext SCOL granule rejected while at-rest encryption is configured (downgrade protection)".into(),
+                ));
+            } else {
+                std::borrow::Cow::Borrowed(stored)
+            };
+            let raw = lz4::decompress_bounded(&comp, SCOL_MAX_GRANULE_BYTES)?;
+            let mut pos = 0usize;
+            let n = varint::decode_u64(&raw, &mut pos)? as usize;
+            if n == 0 {
+                return Ok(());
+            }
+            if n > SCOL_MAX_GRANULE_ROWS {
+                return Err(DbError::Corruption(format!(
+                    "SCOL granule row count {n} exceeds max {SCOL_MAX_GRANULE_ROWS}"
+                )));
+            }
+            if pos >= raw.len() {
+                return Err(DbError::Corruption("truncated SCOL granule flags".into()));
+            }
+            let flags = raw[pos];
+            pos += 1;
+
+            if want_dashed_raw_tid {
+                if (flags & SCOL_FLAG_NO_RAW_TID) != 0 {
+                    return Ok(());
+                }
+                if (flags & (SCOL_FLAG_ALL_RAW_TID_DASHED | SCOL_FLAG_HAS_RUN_RAW_TID_KINDS)) == 0 {
+                    return Err(DbError::Corruption(
+                        "SCOL granule flags do not support dashed raw_trace_id filter".into(),
+                    ));
+                }
+            }
+
+            let num_runs = varint::decode_u64(&raw, &mut pos)? as usize;
+            if num_runs == 0 || num_runs > n {
+                return Err(DbError::Corruption(format!(
+                    "SCOL granule num_runs {num_runs} invalid for row count {n}"
+                )));
+            }
+            let (raw_body, run_raw_tid_kinds): (&[u8], Option<&[u8]>) =
+                if (flags & SCOL_FLAG_HAS_RUN_RAW_TID_KINDS) != 0 {
+                    if raw.len().saturating_sub(pos) < num_runs {
+                        return Err(DbError::Corruption(
+                            "truncated SCOL per-run raw_trace_id kinds".into(),
+                        ));
+                    }
+                    let split = raw.len() - num_runs;
+                    let kinds = &raw[split..];
+                    if kinds.iter().any(|&k| k > 1) {
+                        return Err(DbError::Corruption(
+                            "invalid SCOL per-run raw_trace_id kind".into(),
+                        ));
+                    }
+                    (&raw[..split], Some(kinds))
+                } else {
+                    (&raw[..], None)
+                };
+
+            let mut tid_runs: Vec<(TraceId, usize)> = Vec::with_capacity(num_runs);
+            let mut single_tid_match = false;
+            if num_runs == 1 {
+                let end = pos
+                    .checked_add(16)
+                    .ok_or_else(|| DbError::Corruption("SCOL tid run overflow".into()))?;
+                if end > raw_body.len() {
+                    return Err(DbError::Corruption("truncated SCOL tid run".into()));
+                }
+                let mut t = [0u8; 16];
+                t.copy_from_slice(&raw_body[pos..end]);
+                pos = end;
+                let rlen = varint::decode_u64(raw_body, &mut pos)? as usize;
+                let run_tid = TraceId(t);
+                let run_raw_ok = !want_dashed_raw_tid || run_raw_tid_kinds.is_none_or(|k| k[0] == 1);
+                if !run_raw_ok {
+                    return Ok(());
+                }
+                if let Some(ft) = filter.trace_id {
+                    if run_tid != ft {
+                        return Ok(());
+                    }
+                    single_tid_match = true;
+                }
+                tid_runs.push((run_tid, rlen));
+            } else {
+                let mut any_match = false;
+                for ri in 0..num_runs {
+                    let end = pos
+                        .checked_add(16)
+                        .ok_or_else(|| DbError::Corruption("SCOL tid run overflow".into()))?;
+                    if end > raw_body.len() {
+                        return Err(DbError::Corruption("truncated SCOL tid run".into()));
+                    }
+                    let mut t = [0u8; 16];
+                    t.copy_from_slice(&raw_body[pos..end]);
+                    pos = end;
+                    let rlen = varint::decode_u64(raw_body, &mut pos)? as usize;
+                    let run_tid = TraceId(t);
+                    let run_raw_ok =
+                        !want_dashed_raw_tid || run_raw_tid_kinds.is_none_or(|k| k[ri] == 1);
+                    if run_raw_ok && filter.trace_id.is_none_or(|ft| ft == run_tid) {
+                        any_match = true;
+                    }
+                    tid_runs.push((run_tid, rlen));
+                }
+                if !any_match {
+                    return Ok(());
+                }
+            }
+
+            let (name_dict, name_ids) = decode_scol_dict_u16(raw_body, &mut pos, n)?;
+            let filter_name_id: Option<u32> = if let Some(ref fnm) = filter.name {
+                match name_dict.iter().position(|s| s == fnm) {
+                    Some(idx) => Some(idx as u32),
+                    None => return Ok(()),
+                }
+            } else {
+                None
+            };
+
+            let vbm_len = n.div_ceil(8);
+            let vbm_end = pos
+                .checked_add(vbm_len)
+                .ok_or_else(|| DbError::Corruption("SCOL val bitmap overflow".into()))?;
+            if vbm_end > raw_body.len() {
+                return Err(DbError::Corruption("truncated SCOL val bitmap".into()));
+            }
+            let val_bitmap = &raw_body[pos..vbm_end];
+            pos = vbm_end;
+            let num_valid_vals = varint::decode_u64(raw_body, &mut pos)? as usize;
+            if num_valid_vals > n {
+                return Err(DbError::Corruption(format!(
+                    "SCOL num_valid_vals {num_valid_vals} exceeds row count {n}"
+                )));
+            }
+            let vals_byte_len = num_valid_vals
+                .checked_mul(8)
+                .ok_or_else(|| DbError::Corruption("SCOL vals overflow".into()))?;
+            let vals_end = pos
+                .checked_add(vals_byte_len)
+                .ok_or_else(|| DbError::Corruption("SCOL vals end overflow".into()))?;
+            if vals_end > raw_body.len() {
+                return Err(DbError::Corruption("truncated SCOL f64 vals".into()));
+            }
+            let vals_bytes = &raw_body[pos..vals_end];
+            pos = vals_end;
+
+            let p_len = n.div_ceil(4);
+            let p_end = pos
+                .checked_add(p_len)
+                .ok_or_else(|| DbError::Corruption("SCOL pass_packed overflow".into()))?;
+            if p_end > raw_body.len() {
+                return Err(DbError::Corruption("truncated SCOL pass_packed".into()));
+            }
+            let pass_packed = &raw_body[pos..p_end];
+            pos = p_end;
+
+            let mut created_ns_vec: Vec<u64> = Vec::new();
+            let need_after_created = need_proj || need_cfg || need_span;
+            if need_created_ns || need_after_created {
+                let min_c = varint::decode_u64(raw_body, &mut pos)?;
+                if need_created_ns {
+                    created_ns_vec.reserve(n);
+                    for _ in 0..n {
+                        let d = varint::decode_u64(raw_body, &mut pos)?;
+                        created_ns_vec.push(min_c.saturating_add(d));
+                    }
+                } else {
+                    for _ in 0..n {
+                        let _ = varint::decode_u64(raw_body, &mut pos)?;
+                    }
+                }
+            }
+
+            let mut proj_col: Option<(Vec<String>, Vec<u32>)> = None;
+            let mut filter_proj_id: Option<u32> = None;
+            if (flags & SCOL_FLAG_HAS_PROJECT_ID) != 0 && (need_proj || need_cfg || need_span) {
+                let (pdict, pids) = decode_scol_dict_u16(raw_body, &mut pos, n)?;
+                if let Some(ref fpid) = filter.project_id {
+                    match pdict.iter().skip(1).position(|s| s == fpid) {
+                        Some(idx) => filter_proj_id = Some((idx + 1) as u32),
+                        None => return Ok(()),
+                    }
+                }
+                if need_proj {
+                    proj_col = Some((pdict, pids));
+                }
+            } else if filter.project_id.is_some() {
+                return Ok(());
+            }
+
+            let mut cfg_col: Option<(Vec<String>, Vec<u32>)> = None;
+            let mut filter_cfg_id: Option<u32> = None;
+            if (flags & SCOL_FLAG_HAS_CUSTOM_CFG) != 0 && (need_cfg || need_span) {
+                let (cdict, cids) = decode_scol_dict_u16(raw_body, &mut pos, n)?;
+                if let Some(ref fcfg) = filter.custom_eval_config_id {
+                    match cdict.iter().skip(1).position(|s| s == fcfg) {
+                        Some(idx) => filter_cfg_id = Some((idx + 1) as u32),
+                        None => return Ok(()),
+                    }
+                }
+                if need_cfg {
+                    cfg_col = Some((cdict, cids));
+                }
+            } else if filter.custom_eval_config_id.is_some() {
+                return Ok(());
+            }
+
+            let mut span_match_bitmap: Option<Vec<u8>> = None;
+            if let Some(target_sid) = filter.span_id {
+                if (flags & SCOL_FLAG_HAS_SPAN_ID) == 0 {
+                    return Ok(());
+                }
+                let sbm_len = n.div_ceil(8);
+                let sbm_end = pos
+                    .checked_add(sbm_len)
+                    .ok_or_else(|| DbError::Corruption("SCOL span bitmap overflow".into()))?;
+                if sbm_end > raw_body.len() {
+                    return Err(DbError::Corruption("truncated SCOL span bitmap".into()));
+                }
+                let sbm = &raw_body[pos..sbm_end];
+                pos = sbm_end;
+                let nsids = varint::decode_u64(raw_body, &mut pos)? as usize;
+                if nsids > n {
+                    return Err(DbError::Corruption(format!(
+                        "SCOL nsids {nsids} exceeds row count {n}"
+                    )));
+                }
+                let sbytes_len = nsids
+                    .checked_mul(8)
+                    .ok_or_else(|| DbError::Corruption("SCOL sids overflow".into()))?;
+                let sbytes_end = pos
+                    .checked_add(sbytes_len)
+                    .ok_or_else(|| DbError::Corruption("SCOL sids end overflow".into()))?;
+                if sbytes_end > raw_body.len() {
+                    return Err(DbError::Corruption("truncated SCOL sids".into()));
+                }
+                let sbytes = &raw_body[pos..sbytes_end];
+                let mut sm = vec![0u8; sbm_len];
+                let mut s_cursor = 0usize;
+                for i in 0..n {
+                    if (sbm[i >> 3] & (1u8 << (i & 7))) != 0 {
+                        if s_cursor >= nsids {
+                            return Err(DbError::Corruption(
+                                "SCOL span bitmap set bits exceed nsids".into(),
+                            ));
+                        }
+                        if sbytes[s_cursor * 8..(s_cursor + 1) * 8] == target_sid.0 {
+                            sm[i >> 3] |= 1u8 << (i & 7);
+                        }
+                        s_cursor += 1;
+                    }
+                }
+                span_match_bitmap = Some(sm);
+            }
+
+            let all_vals_valid = num_valid_vals == n;
+            let simple_row_filter = filter_name_id.is_none()
+                && filter.min_created_ns.is_none()
+                && filter.max_created_ns.is_none()
+                && filter_proj_id.is_none()
+                && filter_cfg_id.is_none()
+                && span_match_bitmap.is_none();
+            let all_runs_raw_ok =
+                !want_dashed_raw_tid || run_raw_tid_kinds.is_none() || single_tid_match;
+
+            if (filter.trace_id.is_none() || single_tid_match)
+                && all_runs_raw_ok
+                && simple_row_filter
+                && matches!(acc.group_by, EvalScoreGroupBy::Name | EvalScoreGroupBy::None)
+            {
+                match acc.group_by {
+                    EvalScoreGroupBy::None => {
+                        let mut vc = 0usize;
+                        for i in 0..n {
+                            let vnum = if all_vals_valid {
+                                f64::from_le_bytes(
+                                    vals_bytes[i * 8..(i + 1) * 8].try_into().unwrap(),
+                                )
+                            } else if (val_bitmap[i >> 3] & (1u8 << (i & 7))) != 0 {
+                                if vc >= num_valid_vals {
+                                    return Err(DbError::Corruption(
+                                        "SCOL val bitmap set bits exceed num_valid_vals".into(),
+                                    ));
+                                }
+                                let v = f64::from_le_bytes(
+                                    vals_bytes[vc * 8..(vc + 1) * 8].try_into().unwrap(),
+                                );
+                                vc += 1;
+                                v
+                            } else {
+                                f64::NAN
+                            };
+                            let ptag = (pass_packed[i >> 2] >> ((i & 3) * 2)) & 3;
+                            acc.global.add_dense(vnum, ptag);
+                        }
+                        return Ok(());
+                    }
+                    EvalScoreGroupBy::Name => {
+                        let mut slots: Vec<AggSlot> = vec![AggSlot::new(); name_dict.len()];
+                        let mut vc = 0usize;
+                        for i in 0..n {
+                            let vnum = if all_vals_valid {
+                                f64::from_le_bytes(
+                                    vals_bytes[i * 8..(i + 1) * 8].try_into().unwrap(),
+                                )
+                            } else if (val_bitmap[i >> 3] & (1u8 << (i & 7))) != 0 {
+                                if vc >= num_valid_vals {
+                                    return Err(DbError::Corruption(
+                                        "SCOL val bitmap set bits exceed num_valid_vals".into(),
+                                    ));
+                                }
+                                let v = f64::from_le_bytes(
+                                    vals_bytes[vc * 8..(vc + 1) * 8].try_into().unwrap(),
+                                );
+                                vc += 1;
+                                v
+                            } else {
+                                f64::NAN
+                            };
+                            let ptag = (pass_packed[i >> 2] >> ((i & 3) * 2)) & 3;
+                            let slot = slots.get_mut(name_ids[i] as usize).ok_or_else(|| {
+                                DbError::Corruption("SCOL name_id out of bounds".into())
+                            })?;
+                            slot.add_dense(vnum, ptag);
+                        }
+                        for (name, slot) in name_dict.into_iter().zip(slots) {
+                            if slot.count > 0 {
+                                acc.by_non_null_str
+                                    .entry(name)
+                                    .and_modify(|dst| dst.merge(&slot))
+                                    .or_insert(slot);
+                            }
+                        }
+                        return Ok(());
+                    }
+                    _ => {}
+                }
+            }
+
+            let mut flat_name_slots: Vec<AggSlot> =
+                if matches!(acc.group_by, EvalScoreGroupBy::Name) {
+                    vec![AggSlot::new(); name_dict.len()]
+                } else {
+                    Vec::new()
+                };
+            let mut val_cursor = 0usize;
+            let mut row_i = 0usize;
+            for (ri, (run_tid, rlen)) in tid_runs.into_iter().enumerate() {
+                let run_raw_ok =
+                    !want_dashed_raw_tid || run_raw_tid_kinds.is_none_or(|k| k[ri] == 1);
+                let tid_ok = run_raw_ok && filter.trace_id.is_none_or(|ft| ft == run_tid);
+                let run_end = row_i.saturating_add(rlen).min(n);
+                if !tid_ok {
+                    if !all_vals_valid {
+                        for r in row_i..run_end {
+                            if (val_bitmap[r >> 3] & (1u8 << (r & 7))) != 0 {
+                                val_cursor += 1;
+                            }
+                        }
+                    }
+                    row_i = run_end;
+                    continue;
+                }
+                for i in row_i..run_end {
+                    let vnum = if all_vals_valid {
+                        f64::from_le_bytes(vals_bytes[i * 8..(i + 1) * 8].try_into().unwrap())
+                    } else if (val_bitmap[i >> 3] & (1u8 << (i & 7))) != 0 {
+                        if val_cursor >= num_valid_vals {
+                            return Err(DbError::Corruption(
+                                "SCOL val bitmap set bits exceed num_valid_vals".into(),
+                            ));
+                        }
+                        let v = f64::from_le_bytes(
+                            vals_bytes[val_cursor * 8..(val_cursor + 1) * 8]
+                                .try_into()
+                                .unwrap(),
+                        );
+                        val_cursor += 1;
+                        v
+                    } else {
+                        f64::NAN
+                    };
+                    if let Some(fnid) = filter_name_id
+                        && name_ids[i] != fnid
+                    {
+                        continue;
+                    }
+                    if let Some(lo) = filter.min_created_ns
+                        && created_ns_vec[i] < lo
+                    {
+                        continue;
+                    }
+                    if let Some(hi) = filter.max_created_ns
+                        && created_ns_vec[i] > hi
+                    {
+                        continue;
+                    }
+                    if let Some(fpid) = filter_proj_id
+                        && let Some((_, ref pids)) = proj_col
+                        && pids[i] != fpid
+                    {
+                        continue;
+                    }
+                    if let Some(fcid) = filter_cfg_id
+                        && let Some((_, ref cids)) = cfg_col
+                        && cids[i] != fcid
+                    {
+                        continue;
+                    }
+                    if let Some(ref sm) = span_match_bitmap
+                        && (sm[i >> 3] & (1u8 << (i & 7))) == 0
+                    {
+                        continue;
+                    }
+                    let ptag = (pass_packed[i >> 2] >> ((i & 3) * 2)) & 3;
+                    match acc.group_by {
+                        EvalScoreGroupBy::None => acc.global.add_dense(vnum, ptag),
+                        EvalScoreGroupBy::Name => {
+                            let slot =
+                                flat_name_slots.get_mut(name_ids[i] as usize).ok_or_else(|| {
+                                    DbError::Corruption("SCOL name_id out of bounds".into())
+                                })?;
+                            slot.add_dense(vnum, ptag);
+                        }
+                        EvalScoreGroupBy::ProjectId => {
+                            let pid_opt = match proj_col.as_ref() {
+                                Some((d, ids)) => {
+                                    let id = ids[i] as usize;
+                                    if id == 0 {
+                                        None
+                                    } else {
+                                        let s = d.get(id).ok_or_else(|| {
+                                            DbError::Corruption("SCOL proj_id out of bounds".into())
+                                        })?;
+                                        Some(s.as_str())
+                                    }
+                                }
+                                None => None,
+                            };
+                            match pid_opt {
+                                Some(p) => {
+                                    if let Some(slot) = acc.by_non_null_str.get_mut(p) {
+                                        slot.add_dense(vnum, ptag);
+                                    } else {
+                                        let mut slot = AggSlot::new();
+                                        slot.add_dense(vnum, ptag);
+                                        acc.by_non_null_str.insert(p.to_string(), slot);
+                                    }
+                                }
+                                None => {
+                                    acc.by_str
+                                        .entry(None)
+                                        .or_insert_with(AggSlot::new)
+                                        .add_dense(vnum, ptag);
+                                }
+                            }
+                        }
+                        EvalScoreGroupBy::CustomEvalConfigId => {
+                            let cfg_opt = match cfg_col.as_ref() {
+                                Some((d, ids)) => {
+                                    let id = ids[i] as usize;
+                                    if id == 0 {
+                                        None
+                                    } else {
+                                        let s = d.get(id).ok_or_else(|| {
+                                            DbError::Corruption("SCOL cfg_id out of bounds".into())
+                                        })?;
+                                        Some(s.as_str())
+                                    }
+                                }
+                                None => None,
+                            };
+                            match cfg_opt {
+                                Some(c) => {
+                                    if let Some(slot) = acc.by_non_null_str.get_mut(c) {
+                                        slot.add_dense(vnum, ptag);
+                                    } else {
+                                        let mut slot = AggSlot::new();
+                                        slot.add_dense(vnum, ptag);
+                                        acc.by_non_null_str.insert(c.to_string(), slot);
+                                    }
+                                }
+                                None => {
+                                    acc.by_str
+                                        .entry(None)
+                                        .or_insert_with(AggSlot::new)
+                                        .add_dense(vnum, ptag);
+                                }
+                            }
+                        }
+                        EvalScoreGroupBy::HourBucket => {
+                            let hb = (created_ns_vec[i] / HOUR_NS) * HOUR_NS;
+                            acc.by_hour
+                                .entry(hb)
+                                .or_insert_with(AggSlot::new)
+                                .add_dense(vnum, ptag);
+                        }
+                    }
+                }
+                row_i = run_end;
+            }
+            if matches!(acc.group_by, EvalScoreGroupBy::Name) {
+                for (name, slot) in name_dict.into_iter().zip(flat_name_slots) {
+                    if slot.count > 0 {
+                        acc.by_non_null_str
+                            .entry(name)
+                            .and_modify(|dst| dst.merge(&slot))
+                            .or_insert(slot);
+                    }
+                }
+            }
+            Ok(())
+        };
+
+    const SCOL_SLAB_BYTES: u64 = 8 * 1024 * 1024;
+    const SCOL_MAX_GAP_BYTES: u64 = 256 * 1024;
+    if sst.path.exists() {
+        let mut f = File::open(&sst.path)?;
+        let mut slab_buf: Vec<u8> = Vec::new();
+        let mut mi = 0usize;
+        while mi < matched_indices.len() {
+            let g0 = &grans[matched_indices[mi]];
+            let slab_start = sst
+                .data_base_offset
+                .checked_add(g0.rel_offset)
+                .ok_or_else(|| DbError::Corruption("SCOL slab start overflow".into()))?;
+            let mut slab_end = slab_start
+                .checked_add(g0.byte_len as u64)
+                .ok_or_else(|| DbError::Corruption("SCOL slab end overflow".into()))?;
+            let mut me = mi + 1;
+            while me < matched_indices.len() {
+                let gn = &grans[matched_indices[me]];
+                let noff = sst
+                    .data_base_offset
+                    .checked_add(gn.rel_offset)
+                    .ok_or_else(|| DbError::Corruption("SCOL granule offset overflow".into()))?;
+                let nend = noff
+                    .checked_add(gn.byte_len as u64)
+                    .ok_or_else(|| DbError::Corruption("SCOL granule end overflow".into()))?;
+                if noff >= slab_end
+                    && noff - slab_end <= SCOL_MAX_GAP_BYTES
+                    && nend - slab_start <= SCOL_SLAB_BYTES
+                {
+                    slab_end = nend;
+                    me += 1;
+                } else {
+                    break;
+                }
+            }
+            let slab_len = usize::try_from(slab_end - slab_start)
+                .map_err(|_| DbError::Corruption("SCOL slab length overflow".into()))?;
+            if slab_len > SCOL_MAX_GRANULE_BYTES {
+                return Err(DbError::Corruption("SCOL slab length exceeds cap".into()));
+            }
+            slab_buf.resize(slab_len, 0);
+            f.seek(SeekFrom::Start(slab_start))?;
+            f.read_exact(&mut slab_buf)?;
+            for &g_idx in &matched_indices[mi..me] {
+                let g = &grans[g_idx];
+                let g_abs = sst
+                    .data_base_offset
+                    .checked_add(g.rel_offset)
+                    .ok_or_else(|| DbError::Corruption("SCOL granule offset overflow".into()))?;
+                let rel = usize::try_from(
+                    g_abs
+                        .checked_sub(slab_start)
+                        .ok_or_else(|| DbError::Corruption("SCOL granule rel underflow".into()))?,
+                )
+                .map_err(|_| DbError::Corruption("SCOL rel overflow".into()))?;
+                let end = rel
+                    .checked_add(g.byte_len as usize)
+                    .ok_or_else(|| DbError::Corruption("SCOL slice end overflow".into()))?;
+                if end > slab_buf.len() {
+                    return Err(DbError::Corruption(
+                        "SCOL granule slice exceeds local slab buffer".into(),
+                    ));
+                }
+                decode_and_accum(g_idx, &slab_buf[rel..end], acc)?;
+            }
+            mi = me;
+        }
+    } else if let (Some(rkey), Some(rstore)) = (&sst.remote_key, &sst.remote_store) {
+        let mut mi = 0usize;
+        while mi < matched_indices.len() {
+            let g0 = &grans[matched_indices[mi]];
+            let slab_start = sst
+                .data_base_offset
+                .checked_add(g0.rel_offset)
+                .ok_or_else(|| DbError::Corruption("SCOL slab start overflow".into()))?;
+            let mut slab_end = slab_start
+                .checked_add(g0.byte_len as u64)
+                .ok_or_else(|| DbError::Corruption("SCOL slab end overflow".into()))?;
+            let mut me = mi + 1;
+            while me < matched_indices.len() {
+                let gn = &grans[matched_indices[me]];
+                let noff = sst
+                    .data_base_offset
+                    .checked_add(gn.rel_offset)
+                    .ok_or_else(|| DbError::Corruption("SCOL granule offset overflow".into()))?;
+                let nend = noff
+                    .checked_add(gn.byte_len as u64)
+                    .ok_or_else(|| DbError::Corruption("SCOL granule end overflow".into()))?;
+                if noff >= slab_end
+                    && noff - slab_end <= SCOL_MAX_GAP_BYTES
+                    && nend - slab_start <= SCOL_SLAB_BYTES
+                {
+                    slab_end = nend;
+                    me += 1;
+                } else {
+                    break;
+                }
+            }
+            let expected_slab_len = usize::try_from(slab_end - slab_start)
+                .map_err(|_| DbError::Corruption("SCOL remote slab length overflow".into()))?;
+            if expected_slab_len == 0 || expected_slab_len > SCOL_MAX_GRANULE_BYTES {
+                return Err(DbError::Corruption(
+                    "SCOL remote slab length invalid".into(),
+                ));
+            }
+            let slab_buf = rstore.get_range(rkey, slab_start, slab_end - 1)?;
+            if slab_buf.len() != expected_slab_len {
+                return Err(DbError::Corruption(format!(
+                    "short remote SCOL slab read: expected {expected_slab_len} bytes, got {}",
+                    slab_buf.len()
+                )));
+            }
+            for &g_idx in &matched_indices[mi..me] {
+                let g = &grans[g_idx];
+                let g_abs = sst
+                    .data_base_offset
+                    .checked_add(g.rel_offset)
+                    .ok_or_else(|| DbError::Corruption("SCOL granule offset overflow".into()))?;
+                let rel = usize::try_from(
+                    g_abs
+                        .checked_sub(slab_start)
+                        .ok_or_else(|| DbError::Corruption("SCOL granule rel underflow".into()))?,
+                )
+                .map_err(|_| DbError::Corruption("SCOL rel overflow".into()))?;
+                let end = rel
+                    .checked_add(g.byte_len as usize)
+                    .ok_or_else(|| DbError::Corruption("SCOL slice end overflow".into()))?;
+                if end > slab_buf.len() {
+                    return Err(DbError::Corruption(
+                        "SCOL granule slice exceeds remote slab buffer".into(),
+                    ));
+                }
+                decode_and_accum(g_idx, &slab_buf[rel..end], acc)?;
+            }
+            mi = me;
+        }
+    }
+    Ok(())
+}
+
+/// Zero-alloc slice view of key metadata fields extracted directly from `EvalScore::encode_bin()` bytes.
+struct RawScoreMeta<'a> {
+    trace_id: TraceId,
+    span_id: Option<SpanId>,
+    name: &'a str,
+    rationale: &'a str,
+    created_ns: u64,
+}
+
+fn skip_bin_str<'a>(data: &'a [u8], pos: &mut usize) -> Option<&'a str> {
+    let len = varint::decode_u64(data, pos).ok()? as usize;
+    let end = pos.checked_add(len)?;
+    if end > data.len() {
+        return None;
+    }
+    let s = std::str::from_utf8(&data[*pos..end]).ok()?;
+    *pos = end;
+    Some(s)
+}
+
+fn extract_score_meta_from_bin(data: &[u8]) -> Option<RawScoreMeta<'_>> {
+    let mut pos = 0usize;
+    let _score_id = skip_bin_str(data, &mut pos)?;
+    if pos + 16 > data.len() {
+        return None;
+    }
+    let mut tid = [0u8; 16];
+    tid.copy_from_slice(&data[pos..pos + 16]);
+    pos += 16;
+    if pos >= data.len() {
+        return None;
+    }
+    let has_span = data[pos];
+    pos += 1;
+    let span_id = if has_span != 0 {
+        if pos + 8 > data.len() {
+            return None;
+        }
+        let mut sid = [0u8; 8];
+        sid.copy_from_slice(&data[pos..pos + 8]);
+        pos += 8;
+        Some(SpanId(sid))
+    } else {
+        None
+    };
+    let name = skip_bin_str(data, &mut pos)?;
+    // value_num
+    if pos >= data.len() {
+        return None;
+    }
+    if data[pos] != 0 {
+        pos = pos.checked_add(9)?;
+    } else {
+        pos += 1;
+    }
+    // value_bool
+    if pos >= data.len() {
+        return None;
+    }
+    if data[pos] != 0 {
+        pos = pos.checked_add(2)?;
+    } else {
+        pos += 1;
+    }
+    // value_cat
+    if pos >= data.len() {
+        return None;
+    }
+    let has_cat = data[pos];
+    pos += 1;
+    if has_cat != 0 {
+        let _ = skip_bin_str(data, &mut pos)?;
+    }
+    // source
+    if pos >= data.len() {
+        return None;
+    }
+    pos += 1;
+    // evaluator_version
+    let _ = skip_bin_str(data, &mut pos)?;
+    // rationale
+    let rationale = skip_bin_str(data, &mut pos)?;
+    // experiment_id, dataset_item_id
+    let _ = skip_bin_str(data, &mut pos)?;
+    let _ = skip_bin_str(data, &mut pos)?;
+    // created_ns
+    let created_ns = varint::decode_u64(data, &mut pos).ok()?;
+    Some(RawScoreMeta {
+        trace_id: TraceId(tid),
+        span_id,
+        name,
+        rationale,
+        created_ns,
+    })
+}
+
+fn rationale_json_slice(rationale: &str) -> Option<&str> {
+    let trimmed = rationale.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.starts_with('{') && trimmed.ends_with('}') {
+        Some(trimmed)
+    } else if let Some((_, tail)) = trimmed.rsplit_once("\n__meta__:") {
+        let t = tail.trim();
+        if t.starts_with('{') && t.ends_with('}') {
+            Some(t)
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// Fast zero-DOM extractor for top-level string/int fields in score rationale JSON
+/// (`project_id`, `custom_eval_config_id`, `__trajectdb_raw_trace_id`, `__trajectdb_raw_span_id`).
+/// Falls back to `json::parse` ONLY when backslash escapes or non-string numbers appear.
+struct ExtractedRationaleMeta<'a> {
+    project_id: Option<std::borrow::Cow<'a, str>>,
+    custom_eval_config_id: Option<std::borrow::Cow<'a, str>>,
+    raw_trace_id: Option<std::borrow::Cow<'a, str>>,
+    raw_span_id: Option<std::borrow::Cow<'a, str>>,
+}
+
+fn extract_rationale_meta_fast(rationale: &str) -> ExtractedRationaleMeta<'_> {
+    use std::borrow::Cow;
+    let mut out = ExtractedRationaleMeta {
+        project_id: None,
+        custom_eval_config_id: None,
+        raw_trace_id: None,
+        raw_span_id: None,
+    };
+    let Some(obj) = rationale_json_slice(rationale) else {
+        return out;
+    };
+
+    // Fast single-pass scan of top-level JSON object keys (zero heap allocation when unescaped!).
+    let bytes = obj.as_bytes();
+    let n = bytes.len();
+    let mut i = 1usize; // skip opening '{'
+    let mut depth = 1usize;
+    let mut need_full_parse = false;
+
+    while i < n {
+        while i < n && matches!(bytes[i], b' ' | b'\t' | b'\r' | b'\n' | b',') {
+            i += 1;
+        }
+        if i >= n {
+            break;
+        }
+        if bytes[i] == b'}' {
+            depth -= 1;
+            i += 1;
+            if depth == 0 {
+                break;
+            }
+            continue;
+        }
+        if depth != 1 || bytes[i] != b'"' {
+            need_full_parse = true;
+            break;
+        }
+        // Parse key string
+        i += 1;
+        let k_start = i;
+        let mut k_escaped = false;
+        while i < n && bytes[i] != b'"' {
+            if bytes[i] == b'\\' {
+                k_escaped = true;
+                i += 2;
+                continue;
+            }
+            i += 1;
+        }
+        if i >= n || k_escaped {
+            need_full_parse = true;
+            break;
+        }
+        let key = &obj[k_start..i];
+        i += 1; // closing '"'
+        while i < n && matches!(bytes[i], b' ' | b'\t' | b'\r' | b'\n') {
+            i += 1;
+        }
+        if i >= n || bytes[i] != b':' {
+            need_full_parse = true;
+            break;
+        }
+        i += 1;
+        while i < n && matches!(bytes[i], b' ' | b'\t' | b'\r' | b'\n') {
+            i += 1;
+        }
+        if i >= n {
+            need_full_parse = true;
+            break;
+        }
+        let want = matches!(
+            key,
+            "project_id" | "custom_eval_config_id" | ATTR_RAW_TRACE_ID | ATTR_RAW_SPAN_ID
+        );
+        match bytes[i] {
+            b'"' => {
+                i += 1;
+                let v_start = i;
+                let mut v_escaped = false;
+                while i < n && bytes[i] != b'"' {
+                    if bytes[i] == b'\\' {
+                        v_escaped = true;
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                }
+                if i >= n {
+                    need_full_parse = true;
+                    break;
+                }
+                if want {
+                    if v_escaped {
+                        need_full_parse = true;
+                        break;
+                    }
+                    let val = &obj[v_start..i];
+                    if !val.is_empty() {
+                        match key {
+                            "project_id" => out.project_id = Some(Cow::Borrowed(val)),
+                            "custom_eval_config_id" => {
+                                out.custom_eval_config_id = Some(Cow::Borrowed(val));
+                            }
+                            ATTR_RAW_TRACE_ID => out.raw_trace_id = Some(Cow::Borrowed(val)),
+                            ATTR_RAW_SPAN_ID => out.raw_span_id = Some(Cow::Borrowed(val)),
+                            _ => {}
+                        }
+                    }
+                }
+                i += 1; // closing '"'
+            }
+            b'{' | b'[' => {
+                if want {
+                    need_full_parse = true;
+                    break;
+                }
+                let mut sub_depth = 1usize;
+                i += 1;
+                let mut in_str = false;
+                while i < n && sub_depth > 0 {
+                    if in_str {
+                        if bytes[i] == b'\\' {
+                            i += 2;
+                            continue;
+                        }
+                        if bytes[i] == b'"' {
+                            in_str = false;
+                        }
+                    } else {
+                        match bytes[i] {
+                            b'"' => in_str = true,
+                            b'{' | b'[' => sub_depth += 1,
+                            b'}' | b']' => sub_depth -= 1,
+                            _ => {}
+                        }
+                    }
+                    i += 1;
+                }
+            }
+            _ => {
+                let v_start = i;
+                while i < n && !matches!(bytes[i], b',' | b'}' | b' ' | b'\t' | b'\r' | b'\n') {
+                    i += 1;
+                }
+                if want {
+                    let raw_tok = &obj[v_start..i];
+                    if raw_tok != "null" && !raw_tok.is_empty() {
+                        match key {
+                            "project_id" => out.project_id = Some(Cow::Borrowed(raw_tok)),
+                            "custom_eval_config_id" => {
+                                out.custom_eval_config_id = Some(Cow::Borrowed(raw_tok));
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if need_full_parse
+        && let Ok(JsonValue::Object(m)) = json::parse(obj)
+    {
+        let get_str = |k: &str| -> Option<Cow<'static, str>> {
+            match m.get(k)? {
+                JsonValue::String(s) if !s.is_empty() => Some(Cow::Owned(s.clone())),
+                JsonValue::Int(v) => Some(Cow::Owned(v.to_string())),
+                _ => None,
+            }
+        };
+        out.project_id = get_str("project_id");
+        out.custom_eval_config_id = get_str("custom_eval_config_id");
+        out.raw_trace_id = get_str(ATTR_RAW_TRACE_ID);
+        out.raw_span_id = get_str(ATTR_RAW_SPAN_ID);
+    }
+    out
+}
+
+fn build_score_zonemap_from_entries(entries: &[(&String, &LsmEntry)]) -> SstScoreZoneMap {
+    let mut score_count = 0u32;
+    let mut has_tombstones = false;
+    let mut min_created_ns = u64::MAX;
+    let mut max_created_ns = 0u64;
+    let mut project_ids = ValueMembership::new();
+    let mut names = ValueMembership::new();
+    let mut custom_eval_config_ids = ValueMembership::new();
+    let mut trace_ids_seen: Vec<[u8; 16]> = Vec::new();
+
+    for (k, e) in entries {
+        if !k.starts_with(SCORE_NS_PREFIX) {
+            continue;
+        }
+        if e.deleted {
+            has_tombstones = true;
+            if let Some(tid) = parse_trace_id_from_score_key(k) {
+                trace_ids_seen.push(tid.0);
+            }
+            continue;
+        }
+        score_count = score_count.saturating_add(1);
+        if let Some(meta) = extract_score_meta_from_bin(&e.payload) {
+            min_created_ns = min_created_ns.min(meta.created_ns);
+            max_created_ns = max_created_ns.max(meta.created_ns);
+            names.insert(meta.name);
+            trace_ids_seen.push(meta.trace_id.0);
+            let rmeta = extract_rationale_meta_fast(meta.rationale);
+            if let Some(ref pid) = rmeta.project_id {
+                project_ids.insert(pid.as_ref());
+            }
+            if let Some(ref cfg) = rmeta.custom_eval_config_id {
+                custom_eval_config_ids.insert(cfg.as_ref());
+            }
+        }
+    }
+
+    let mut trace_id_bloom = BloomFilter::with_capacity(trace_ids_seen.len().max(1), 10);
+    for tid in &trace_ids_seen {
+        trace_id_bloom.insert(tid);
+    }
+    SstScoreZoneMap {
+        score_count,
+        has_tombstones,
+        min_created_ns,
+        max_created_ns,
+        project_ids,
+        names,
+        custom_eval_config_ids,
+        trace_id_bloom,
+        has_trace_bloom: true,
+    }
+}
+
+fn build_score_zonemap_from_file_bytes(
+    meta: &SstMeta,
+    data: &[u8],
+    key_ring: Option<&KeyRing>,
+) -> Result<SstScoreZoneMap> {
+    let mut score_count = 0u32;
+    let mut has_tombstones = false;
+    let mut min_created_ns = u64::MAX;
+    let mut max_created_ns = 0u64;
+    let mut project_ids = ValueMembership::new();
+    let mut names = ValueMembership::new();
+    let mut custom_eval_config_ids = ValueMembership::new();
+    let mut trace_ids_seen: Vec<[u8; 16]> = Vec::new();
+
+    let start_idx = meta
+        .blocks
+        .partition_point(|b| b.max_key.as_str() < SCORE_NS_PREFIX);
+    for bi in start_idx..meta.blocks.len() {
+        let b = &meta.blocks[bi];
+        if !b.min_key.starts_with(SCORE_NS_PREFIX) && b.min_key.as_str() > SCORE_NS_PREFIX {
+            break;
+        }
+        let abs_off_u64 = meta
+            .data_base_offset
+            .checked_add(b.rel_offset)
+            .ok_or_else(|| DbError::Corruption("block offset overflow in .tsst".into()))?;
+        let abs_off = usize::try_from(abs_off_u64)
+            .map_err(|_| DbError::Corruption("block offset usize overflow in .tsst".into()))?;
+        let end = abs_off
+            .checked_add(b.byte_len as usize)
+            .ok_or_else(|| DbError::Corruption("block end overflow in .tsst".into()))?;
+        if end > data.len() {
+            return Err(DbError::Corruption("block offset exceeds .tsst size".into()));
+        }
+        let entries = decode_sst_block_buf(meta.id, bi, &data[abs_off..end], key_ring)?;
+        for (k, e) in entries {
+            if !k.starts_with(SCORE_NS_PREFIX) {
+                continue;
+            }
+            if e.deleted {
+                has_tombstones = true;
+                if let Some(tid) = parse_trace_id_from_score_key(&k) {
+                    trace_ids_seen.push(tid.0);
+                }
+                continue;
+            }
+            score_count = score_count.saturating_add(1);
+            if let Some(smeta) = extract_score_meta_from_bin(&e.payload) {
+                min_created_ns = min_created_ns.min(smeta.created_ns);
+                max_created_ns = max_created_ns.max(smeta.created_ns);
+                names.insert(smeta.name);
+                trace_ids_seen.push(smeta.trace_id.0);
+                let rmeta = extract_rationale_meta_fast(smeta.rationale);
+                if let Some(ref pid) = rmeta.project_id {
+                    project_ids.insert(pid.as_ref());
+                }
+                if let Some(ref cfg) = rmeta.custom_eval_config_id {
+                    custom_eval_config_ids.insert(cfg.as_ref());
+                }
+            }
+        }
+    }
+
+    let mut trace_id_bloom = BloomFilter::with_capacity(trace_ids_seen.len().max(1), 10);
+    for tid in &trace_ids_seen {
+        trace_id_bloom.insert(tid);
+    }
+    Ok(SstScoreZoneMap {
+        score_count,
+        has_tombstones,
+        min_created_ns,
+        max_created_ns,
+        project_ids,
+        names,
+        custom_eval_config_ids,
+        trace_id_bloom,
+        has_trace_bloom: true,
+    })
+}
+
+const MAX_ROLLUP_PROJECT_NAME_GROUPS: usize = 8_192;
+const MAX_ROLLUP_DIM_GROUPS: usize = 2_048;
+
+fn build_score_rollup_from_entries(entries: &[(&String, &LsmEntry)]) -> SstScoreRollup {
+    let mut score_count = 0u32;
+    let mut has_tombstones = false;
+    let mut min_created_ns = u64::MAX;
+    let mut max_created_ns = 0u64;
+    let mut total = AggSlot::new();
+    let mut by_pn: Option<BTreeMap<(Option<String>, String), AggSlot>> = Some(BTreeMap::new());
+    let mut by_cfg: Option<BTreeMap<Option<String>, AggSlot>> = Some(BTreeMap::new());
+    let mut by_hr: Option<BTreeMap<u64, AggSlot>> = Some(BTreeMap::new());
+
+    for (k, e) in entries {
+        if !k.starts_with(SCORE_NS_PREFIX) {
+            continue;
+        }
+        if e.deleted {
+            has_tombstones = true;
+            continue;
+        }
+        let Ok(sc) = EvalScore::decode_bin(&e.payload) else {
+            // Unparseable payload -> force exact fallback via tombstone flag.
+            has_tombstones = true;
+            continue;
+        };
+        score_count = score_count.saturating_add(1);
+        min_created_ns = min_created_ns.min(sc.created_ns);
+        max_created_ns = max_created_ns.max(sc.created_ns);
+        let vnum = sc.value_num.filter(|f| f.is_finite()).unwrap_or(f64::NAN);
+        let pass_tag = match sc.effective_pass() {
+            Some(true) => 2u8,
+            Some(false) => 1u8,
+            None => 0u8,
+        };
+        total.add_dense(vnum, pass_tag);
+
+        let rmeta = extract_rationale_meta_fast(&sc.rationale);
+        if let Some(ref mut map) = by_pn {
+            let key = (rmeta.project_id.as_ref().map(|c| c.to_string()), sc.name.clone());
+            if let Some(slot) = map.get_mut(&key) {
+                slot.add_dense(vnum, pass_tag);
+            } else if map.len() < MAX_ROLLUP_PROJECT_NAME_GROUPS {
+                let mut slot = AggSlot::new();
+                slot.add_dense(vnum, pass_tag);
+                map.insert(key, slot);
+            } else {
+                by_pn = None;
+            }
+        }
+        if let Some(ref mut map) = by_cfg {
+            let key = rmeta.custom_eval_config_id.as_ref().map(|c| c.to_string());
+            if let Some(slot) = map.get_mut(&key) {
+                slot.add_dense(vnum, pass_tag);
+            } else if map.len() < MAX_ROLLUP_DIM_GROUPS {
+                let mut slot = AggSlot::new();
+                slot.add_dense(vnum, pass_tag);
+                map.insert(key, slot);
+            } else {
+                by_cfg = None;
+            }
+        }
+        if let Some(ref mut map) = by_hr {
+            let bucket = (sc.created_ns / HOUR_NS) * HOUR_NS;
+            if let Some(slot) = map.get_mut(&bucket) {
+                slot.add_dense(vnum, pass_tag);
+            } else if map.len() < MAX_ROLLUP_DIM_GROUPS {
+                let mut slot = AggSlot::new();
+                slot.add_dense(vnum, pass_tag);
+                map.insert(bucket, slot);
+            } else {
+                by_hr = None;
+            }
+        }
+    }
+
+    SstScoreRollup {
+        score_count,
+        has_tombstones,
+        min_created_ns,
+        max_created_ns,
+        total,
+        by_project_name: by_pn.map(|m| m.into_iter().map(|((p, n), s)| (p, n, s)).collect()),
+        by_config: by_cfg.map(|m| m.into_iter().collect()),
+        by_hour: by_hr.map(|m| m.into_iter().collect()),
+    }
+}
+
+fn encode_agg_slot(slot: &AggSlot, out: &mut Vec<u8>) {
+    varint::encode_u64(slot.count, out);
+    varint::encode_u64(slot.value_num_count, out);
+    out.extend_from_slice(&slot.value_num_sum.to_le_bytes());
+    out.extend_from_slice(&slot.value_num_sum_sq.to_le_bytes());
+    out.extend_from_slice(&slot.value_num_min.to_le_bytes());
+    out.extend_from_slice(&slot.value_num_max.to_le_bytes());
+    varint::encode_u64(slot.pass_count, out);
+    varint::encode_u64(slot.fail_count, out);
+}
+
+fn decode_agg_slot(buf: &[u8], pos: &mut usize) -> Result<AggSlot> {
+    let count = varint::decode_u64(buf, pos)?;
+    let value_num_count = varint::decode_u64(buf, pos)?;
+    if *pos + 32 > buf.len() {
+        return Err(DbError::Corruption("truncated AggSlot floats in .tsst rollup".into()));
+    }
+    let value_num_sum = f64::from_le_bytes(buf[*pos..*pos + 8].try_into().unwrap());
+    let value_num_sum_sq = f64::from_le_bytes(buf[*pos + 8..*pos + 16].try_into().unwrap());
+    let value_num_min = f64::from_le_bytes(buf[*pos + 16..*pos + 24].try_into().unwrap());
+    let value_num_max = f64::from_le_bytes(buf[*pos + 24..*pos + 32].try_into().unwrap());
+    *pos += 32;
+    let pass_count = varint::decode_u64(buf, pos)?;
+    let fail_count = varint::decode_u64(buf, pos)?;
+    Ok(AggSlot {
+        count,
+        value_num_count,
+        value_num_sum,
+        value_num_sum_sq,
+        value_num_min,
+        value_num_max,
+        pass_count,
+        fail_count,
+    })
+}
+
+fn encode_opt_str(s: Option<&str>, out: &mut Vec<u8>) {
+    match s {
+        Some(v) => {
+            out.push(1);
+            varint::encode_u64(v.len() as u64, out);
+            out.extend_from_slice(v.as_bytes());
+        }
+        None => out.push(0),
+    }
+}
+
+fn decode_opt_str(buf: &[u8], pos: &mut usize) -> Result<Option<String>> {
+    if *pos >= buf.len() {
+        return Err(DbError::Corruption("truncated opt str flag in .tsst rollup".into()));
+    }
+    let tag = buf[*pos];
+    *pos += 1;
+    if tag == 0 {
+        return Ok(None);
+    }
+    let len = varint::decode_u64(buf, pos)? as usize;
+    let end = pos
+        .checked_add(len)
+        .ok_or_else(|| DbError::Corruption("opt str len overflow in .tsst rollup".into()))?;
+    if end > buf.len() {
+        return Err(DbError::Corruption("truncated opt str in .tsst rollup".into()));
+    }
+    let s = String::from_utf8(buf[*pos..end].to_vec())
+        .map_err(|e| DbError::Corruption(e.to_string()))?;
+    *pos = end;
+    Ok(Some(s))
+}
+
+fn encode_score_rollup(r: &SstScoreRollup) -> Result<Vec<u8>> {
+    let mut raw = Vec::with_capacity(256);
+    raw.push(1u8); // rollup schema v1
+    raw.extend_from_slice(&r.score_count.to_le_bytes());
+    raw.push(if r.has_tombstones { 1 } else { 0 });
+    raw.extend_from_slice(&r.min_created_ns.to_le_bytes());
+    raw.extend_from_slice(&r.max_created_ns.to_le_bytes());
+    encode_agg_slot(&r.total, &mut raw);
+
+    match &r.by_project_name {
+        Some(items) => {
+            raw.push(1);
+            varint::encode_u64(items.len() as u64, &mut raw);
+            for (pid, name, slot) in items {
+                encode_opt_str(pid.as_deref(), &mut raw);
+                varint::encode_u64(name.len() as u64, &mut raw);
+                raw.extend_from_slice(name.as_bytes());
+                encode_agg_slot(slot, &mut raw);
+            }
+        }
+        None => raw.push(0),
+    }
+    match &r.by_config {
+        Some(items) => {
+            raw.push(1);
+            varint::encode_u64(items.len() as u64, &mut raw);
+            for (cfg, slot) in items {
+                encode_opt_str(cfg.as_deref(), &mut raw);
+                encode_agg_slot(slot, &mut raw);
+            }
+        }
+        None => raw.push(0),
+    }
+    match &r.by_hour {
+        Some(items) => {
+            raw.push(1);
+            varint::encode_u64(items.len() as u64, &mut raw);
+            for (h, slot) in items {
+                raw.extend_from_slice(&h.to_le_bytes());
+                encode_agg_slot(slot, &mut raw);
+            }
+        }
+        None => raw.push(0),
+    }
+    let comp = zstd::bulk::compress(&raw, 3)
+        .map_err(|e| DbError::Codec(format!("tsst rollup zstd compress: {e}")))?;
+    let mut out = Vec::with_capacity(4 + comp.len());
+    out.extend_from_slice(&(raw.len() as u32).to_le_bytes());
+    out.extend_from_slice(&comp);
+    Ok(out)
+}
+
+fn decode_score_rollup(bytes: &[u8]) -> Result<SstScoreRollup> {
+    if bytes.len() < 4 {
+        return Err(DbError::Corruption("truncated .tsst rollup header".into()));
+    }
+    let raw_len = u32::from_le_bytes(bytes[0..4].try_into().unwrap()) as usize;
+    if raw_len > 32 * 1024 * 1024 {
+        return Err(DbError::Corruption("oversized .tsst rollup".into()));
+    }
+    let raw = crate::codec::compress::zstd_decompress_bounded(&bytes[4..], raw_len)
+        .map_err(|e| DbError::Corruption(format!("tsst rollup zstd decode: {e}")))?;
+    if raw.len() != raw_len {
+        return Err(DbError::Corruption(format!(
+            "tsst rollup zstd decoded len {} != declared {raw_len}",
+            raw.len()
+        )));
+    }
+    if raw.len() < 22 || raw[0] != 1 {
+        return Err(DbError::Corruption("invalid .tsst rollup version".into()));
+    }
+    let score_count = u32::from_le_bytes(raw[1..5].try_into().unwrap());
+    let has_tombstones = raw[5] != 0;
+    let min_created_ns = u64::from_le_bytes(raw[6..14].try_into().unwrap());
+    let max_created_ns = u64::from_le_bytes(raw[14..22].try_into().unwrap());
+    let mut pos = 22usize;
+    let total = decode_agg_slot(&raw, &mut pos)?;
+
+    let by_project_name = if pos < raw.len() && raw[pos] == 1 {
+        pos += 1;
+        let n = varint::decode_u64(&raw, &mut pos)? as usize;
+        if n > MAX_ROLLUP_PROJECT_NAME_GROUPS {
+            return Err(DbError::Corruption("excessive rollup project_name groups".into()));
+        }
+        let mut items = Vec::with_capacity(n);
+        for _ in 0..n {
+            let pid = decode_opt_str(&raw, &mut pos)?;
+            let nlen = varint::decode_u64(&raw, &mut pos)? as usize;
+            let nend = pos
+                .checked_add(nlen)
+                .ok_or_else(|| DbError::Corruption("rollup name len overflow".into()))?;
+            if nend > raw.len() {
+                return Err(DbError::Corruption("truncated rollup name".into()));
+            }
+            let name = String::from_utf8(raw[pos..nend].to_vec())
+                .map_err(|e| DbError::Corruption(e.to_string()))?;
+            pos = nend;
+            let slot = decode_agg_slot(&raw, &mut pos)?;
+            items.push((pid, name, slot));
+        }
+        Some(items)
+    } else {
+        if pos < raw.len() {
+            pos += 1;
+        }
+        None
+    };
+
+    let by_config = if pos < raw.len() && raw[pos] == 1 {
+        pos += 1;
+        let n = varint::decode_u64(&raw, &mut pos)? as usize;
+        if n > MAX_ROLLUP_DIM_GROUPS {
+            return Err(DbError::Corruption("excessive rollup config groups".into()));
+        }
+        let mut items = Vec::with_capacity(n);
+        for _ in 0..n {
+            let cfg = decode_opt_str(&raw, &mut pos)?;
+            let slot = decode_agg_slot(&raw, &mut pos)?;
+            items.push((cfg, slot));
+        }
+        Some(items)
+    } else {
+        if pos < raw.len() {
+            pos += 1;
+        }
+        None
+    };
+
+    let by_hour = if pos < raw.len() && raw[pos] == 1 {
+        pos += 1;
+        let n = varint::decode_u64(&raw, &mut pos)? as usize;
+        if n > MAX_ROLLUP_DIM_GROUPS {
+            return Err(DbError::Corruption("excessive rollup hour groups".into()));
+        }
+        let mut items = Vec::with_capacity(n);
+        for _ in 0..n {
+            if pos + 8 > raw.len() {
+                return Err(DbError::Corruption("truncated rollup hour".into()));
+            }
+            let h = u64::from_le_bytes(raw[pos..pos + 8].try_into().unwrap());
+            pos += 8;
+            let slot = decode_agg_slot(&raw, &mut pos)?;
+            items.push((h, slot));
+        }
+        Some(items)
+    } else {
+        None
+    };
+
+    Ok(SstScoreRollup {
+        score_count,
+        has_tombstones,
+        min_created_ns,
+        max_created_ns,
+        total,
+        by_project_name,
+        by_config,
+        by_hour,
+    })
+}
+
+/// Zero-alloc fast pre-filter on raw `EvalScore::encode_bin()` bytes BEFORE full `EvalScore::decode_bin`!
+fn raw_score_payload_may_match_filter(payload: &[u8], filter: &EvalScoreFilter) -> bool {
+    let has_any = filter.trace_id.is_some()
+        || filter.span_id.is_some()
+        || filter.name.is_some()
+        || filter.project_id.is_some()
+        || filter.custom_eval_config_id.is_some()
+        || filter.min_created_ns.is_some()
+        || filter.max_created_ns.is_some();
+    if !has_any {
+        return true;
+    }
+    let Some(meta) = extract_score_meta_from_bin(payload) else {
+        return true;
+    };
+    if let Some(tid) = filter.trace_id
+        && meta.trace_id != tid
+    {
+        return false;
+    }
+    if let Some(sid) = filter.span_id
+        && meta.span_id != Some(sid)
+    {
+        return false;
+    }
+    if let Some(ref nm) = filter.name
+        && meta.name != nm.as_str()
+    {
+        return false;
+    }
+    if let Some(lo) = filter.min_created_ns
+        && meta.created_ns < lo
+    {
+        return false;
+    }
+    if let Some(hi) = filter.max_created_ns
+        && meta.created_ns > hi
+    {
+        return false;
+    }
+    if filter.project_id.is_some()
+        || filter.custom_eval_config_id.is_some()
+        || filter.raw_trace_id.is_some()
+        || filter.raw_span_id.is_some()
+    {
+        let rmeta = extract_rationale_meta_fast(meta.rationale);
+        if let Some(ref pid) = filter.project_id
+            && rmeta.project_id.as_deref() != Some(pid.as_str())
+        {
+            return false;
+        }
+        if let Some(ref cfg) = filter.custom_eval_config_id
+            && rmeta.custom_eval_config_id.as_deref() != Some(cfg.as_str())
+        {
+            return false;
+        }
+        if let Some(ref rtid) = filter.raw_trace_id {
+            match rmeta.raw_trace_id.as_deref() {
+                Some(stored) if stored == rtid.as_str() => {}
+                _ => return false,
+            }
+        }
+        if let Some(ref rsid) = filter.raw_span_id {
+            match rmeta.raw_span_id.as_deref() {
+                Some(stored) if stored == rsid.as_str() => {}
+                _ => return false,
+            }
+        }
+    }
+    true
+}
+
+fn score_matches_filter(sc: &EvalScore, filter: &EvalScoreFilter) -> bool {
+    if let Some(tid) = filter.trace_id
+        && sc.trace_id != tid
+    {
+        return false;
+    }
+    if let Some(sid) = filter.span_id
+        && sc.span_id != Some(sid)
+    {
+        return false;
+    }
+    if let Some(ref nm) = filter.name
+        && sc.name != *nm
+    {
+        return false;
+    }
+    if let Some(lo) = filter.min_created_ns
+        && sc.created_ns < lo
+    {
+        return false;
+    }
+    if let Some(hi) = filter.max_created_ns
+        && sc.created_ns > hi
+    {
+        return false;
+    }
+    if filter.project_id.is_some()
+        || filter.custom_eval_config_id.is_some()
+        || filter.raw_trace_id.is_some()
+        || filter.raw_span_id.is_some()
+    {
+        let rmeta = extract_rationale_meta_fast(&sc.rationale);
+        if let Some(ref pid) = filter.project_id
+            && rmeta.project_id.as_deref() != Some(pid.as_str())
+        {
+            return false;
+        }
+        if let Some(ref cfg) = filter.custom_eval_config_id
+            && rmeta.custom_eval_config_id.as_deref() != Some(cfg.as_str())
+        {
+            return false;
+        }
+        if let Some(ref rtid) = filter.raw_trace_id
+            && rmeta.raw_trace_id.as_deref() != Some(rtid.as_str())
+        {
+            return false;
+        }
+        if let Some(ref rsid) = filter.raw_span_id
+            && rmeta.raw_span_id.as_deref() != Some(rsid.as_str())
+        {
+            return false;
+        }
+    }
+    true
+}
+
+#[derive(Clone)]
+struct AggSlot {
+    count: u64,
+    value_num_count: u64,
+    value_num_sum: f64,
+    value_num_sum_sq: f64,
+    value_num_min: f64,
+    value_num_max: f64,
+    pass_count: u64,
+    fail_count: u64,
+}
+
+impl AggSlot {
+    fn new() -> Self {
+        Self {
+            count: 0,
+            value_num_count: 0,
+            value_num_sum: 0.0,
+            value_num_sum_sq: 0.0,
+            value_num_min: f64::INFINITY,
+            value_num_max: f64::NEG_INFINITY,
+            pass_count: 0,
+            fail_count: 0,
+        }
+    }
+
+    #[inline]
+    fn add_dense(&mut self, vnum: f64, pass_tag: u8) {
+        self.count += 1;
+        if !vnum.is_nan() {
+            self.value_num_count += 1;
+            self.value_num_sum += vnum;
+            self.value_num_sum_sq += vnum * vnum;
+            if vnum < self.value_num_min {
+                self.value_num_min = vnum;
+            }
+            if vnum > self.value_num_max {
+                self.value_num_max = vnum;
+            }
+        }
+        match pass_tag {
+            2 => self.pass_count += 1,
+            1 => self.fail_count += 1,
+            _ => {}
+        }
+    }
+
+    #[inline]
+    fn merge(&mut self, other: &AggSlot) {
+        self.count += other.count;
+        if other.value_num_count > 0 {
+            self.value_num_count += other.value_num_count;
+            self.value_num_sum += other.value_num_sum;
+            self.value_num_sum_sq += other.value_num_sum_sq;
+            if other.value_num_min < self.value_num_min {
+                self.value_num_min = other.value_num_min;
+            }
+            if other.value_num_max > self.value_num_max {
+                self.value_num_max = other.value_num_max;
+            }
+        }
+        self.pass_count += other.pass_count;
+        self.fail_count += other.fail_count;
+    }
+
+    fn into_group(self, group_key: Option<String>, group_hour_ns: Option<u64>) -> EvalScoreGroupAgg {
+        EvalScoreGroupAgg {
+            group_key,
+            group_hour_ns,
+            count: self.count,
+            value_num_count: self.value_num_count,
+            value_num_sum: self.value_num_sum,
+            value_num_sum_sq: self.value_num_sum_sq,
+            value_num_min: if self.value_num_count > 0 {
+                Some(self.value_num_min)
+            } else {
+                None
+            },
+            value_num_max: if self.value_num_count > 0 {
+                Some(self.value_num_max)
+            } else {
+                None
+            },
+            pass_count: self.pass_count,
+            fail_count: self.fail_count,
+        }
+    }
+}
+
+fn empty_score_agg_result(group_by: EvalScoreGroupBy) -> Vec<EvalScoreGroupAgg> {
+    match group_by {
+        EvalScoreGroupBy::None => vec![AggSlot::new().into_group(None, None)],
+        _ => Vec::new(),
+    }
+}
+
+struct ScoreAggAccumulator {
+    group_by: EvalScoreGroupBy,
+    global: AggSlot,
+    by_str: HashMap<Option<String>, AggSlot>,
+    by_non_null_str: HashMap<String, AggSlot>,
+    by_hour: HashMap<u64, AggSlot>,
+}
+
+impl ScoreAggAccumulator {
+    fn new(group_by: EvalScoreGroupBy) -> Self {
+        Self {
+            group_by,
+            global: AggSlot::new(),
+            by_str: HashMap::new(),
+            by_non_null_str: HashMap::new(),
+            by_hour: HashMap::new(),
+        }
+    }
+
+    #[inline]
+    fn add_raw_fields(&mut self, raw: &RawScoreAggFields<'_>) {
+        let vnum = raw.value_num.filter(|f| f.is_finite()).unwrap_or(f64::NAN);
+        let eff_pass = raw.value_bool.or_else(|| raw.value_num.map(|n| n >= 0.5));
+        let pass_tag = match eff_pass {
+            Some(true) => 2u8,
+            Some(false) => 1u8,
+            None => 0u8,
+        };
+        match self.group_by {
+            EvalScoreGroupBy::None => self.global.add_dense(vnum, pass_tag),
+            EvalScoreGroupBy::Name => {
+                if let Some(slot) = self.by_non_null_str.get_mut(raw.name) {
+                    slot.add_dense(vnum, pass_tag);
+                } else {
+                    let mut slot = AggSlot::new();
+                    slot.add_dense(vnum, pass_tag);
+                    self.by_non_null_str.insert(raw.name.to_string(), slot);
+                }
+            }
+            EvalScoreGroupBy::ProjectId => {
+                let pid = extract_rationale_meta_fast(raw.rationale).project_id;
+                match pid {
+                    Some(p) => {
+                        if let Some(slot) = self.by_non_null_str.get_mut(p.as_ref()) {
+                            slot.add_dense(vnum, pass_tag);
+                        } else {
+                            let mut slot = AggSlot::new();
+                            slot.add_dense(vnum, pass_tag);
+                            self.by_non_null_str.insert(p.into_owned(), slot);
+                        }
+                    }
+                    None => self
+                        .by_str
+                        .entry(None)
+                        .or_insert_with(AggSlot::new)
+                        .add_dense(vnum, pass_tag),
+                }
+            }
+            EvalScoreGroupBy::CustomEvalConfigId => {
+                let cfg = extract_rationale_meta_fast(raw.rationale).custom_eval_config_id;
+                match cfg {
+                    Some(c) => {
+                        if let Some(slot) = self.by_non_null_str.get_mut(c.as_ref()) {
+                            slot.add_dense(vnum, pass_tag);
+                        } else {
+                            let mut slot = AggSlot::new();
+                            slot.add_dense(vnum, pass_tag);
+                            self.by_non_null_str.insert(c.into_owned(), slot);
+                        }
+                    }
+                    None => self
+                        .by_str
+                        .entry(None)
+                        .or_insert_with(AggSlot::new)
+                        .add_dense(vnum, pass_tag),
+                }
+            }
+            EvalScoreGroupBy::HourBucket => {
+                let bucket = (raw.created_ns / HOUR_NS) * HOUR_NS;
+                let slot = self.by_hour.entry(bucket).or_insert_with(AggSlot::new);
+                slot.add_dense(vnum, pass_tag);
+            }
+        }
+    }
+
+    fn add_score(&mut self, sc: &EvalScore) {
+        let vnum = sc.value_num.filter(|f| f.is_finite()).unwrap_or(f64::NAN);
+        let pass_tag = match sc.effective_pass() {
+            Some(true) => 2u8,
+            Some(false) => 1u8,
+            None => 0u8,
+        };
+        match self.group_by {
+            EvalScoreGroupBy::None => self.global.add_dense(vnum, pass_tag),
+            EvalScoreGroupBy::Name => {
+                if let Some(slot) = self.by_non_null_str.get_mut(sc.name.as_str()) {
+                    slot.add_dense(vnum, pass_tag);
+                } else {
+                    let mut slot = AggSlot::new();
+                    slot.add_dense(vnum, pass_tag);
+                    self.by_non_null_str.insert(sc.name.clone(), slot);
+                }
+            }
+            EvalScoreGroupBy::ProjectId => {
+                let pid = extract_rationale_meta_fast(&sc.rationale)
+                    .project_id
+                    .map(|c| c.into_owned());
+                let slot = self.by_str.entry(pid).or_insert_with(AggSlot::new);
+                slot.add_dense(vnum, pass_tag);
+            }
+            EvalScoreGroupBy::CustomEvalConfigId => {
+                let cfg = extract_rationale_meta_fast(&sc.rationale)
+                    .custom_eval_config_id
+                    .map(|c| c.into_owned());
+                let slot = self.by_str.entry(cfg).or_insert_with(AggSlot::new);
+                slot.add_dense(vnum, pass_tag);
+            }
+            EvalScoreGroupBy::HourBucket => {
+                let bucket = (sc.created_ns / HOUR_NS) * HOUR_NS;
+                let slot = self.by_hour.entry(bucket).or_insert_with(AggSlot::new);
+                slot.add_dense(vnum, pass_tag);
+            }
+        }
+    }
+
+    fn finalize(self) -> Vec<EvalScoreGroupAgg> {
+        match self.group_by {
+            EvalScoreGroupBy::None => vec![self.global.into_group(None, None)],
+            EvalScoreGroupBy::Name
+            | EvalScoreGroupBy::ProjectId
+            | EvalScoreGroupBy::CustomEvalConfigId => {
+                let mut merged = self.by_str;
+                for (k, slot) in self.by_non_null_str {
+                    merged
+                        .entry(Some(k))
+                        .or_insert_with(AggSlot::new)
+                        .merge(&slot);
+                }
+                merged
+                    .into_iter()
+                    .map(|(k, slot)| slot.into_group(k, None))
+                    .collect()
+            }
+            EvalScoreGroupBy::HourBucket => self
+                .by_hour
+                .into_iter()
+                .map(|(h, slot)| slot.into_group(None, Some(h)))
+                .collect(),
+        }
+    }
+}
+
+enum HotCandidateIter<'a> {
+    Empty,
+    Slice(&'a [u32]),
+    All(usize),
+}
+
+impl ScoreHotIndex {
+    fn build(scores: Vec<EvalScore>) -> Self {
+        let n = scores.len();
+        let mut created_ns = Vec::with_capacity(n);
+        let mut value_num = Vec::with_capacity(n);
+        let mut eff_pass = Vec::with_capacity(n);
+        let mut project_id_idx = Vec::with_capacity(n);
+        let mut name_idx = Vec::with_capacity(n);
+        let mut config_id_idx = Vec::with_capacity(n);
+        let mut raw_trace_ids = Vec::with_capacity(n);
+        let mut raw_span_ids = Vec::with_capacity(n);
+
+        let mut project_dict: Vec<String> = Vec::new();
+        let mut project_to_id: HashMap<String, u32> = HashMap::new();
+        let mut name_dict: Vec<String> = Vec::new();
+        let mut name_to_id: HashMap<String, u32> = HashMap::new();
+        let mut config_dict: Vec<String> = Vec::new();
+        let mut config_to_id: HashMap<String, u32> = HashMap::new();
+
+        let mut by_trace_id: HashMap<TraceId, Vec<u32>> = HashMap::with_capacity(n / 2);
+        let mut by_project: HashMap<String, Vec<u32>> = HashMap::new();
+        let mut by_name: HashMap<String, Vec<u32>> = HashMap::new();
+        let mut by_config: HashMap<String, Vec<u32>> = HashMap::new();
+
+        let mut min_created_ns = u64::MAX;
+        let mut max_created_ns = 0u64;
+
+        for (i, sc) in scores.iter().enumerate() {
+            let idx = i as u32;
+            min_created_ns = min_created_ns.min(sc.created_ns);
+            max_created_ns = max_created_ns.max(sc.created_ns);
+            created_ns.push(sc.created_ns);
+            value_num.push(sc.value_num.filter(|f| f.is_finite()).unwrap_or(f64::NAN));
+            eff_pass.push(match sc.effective_pass() {
+                Some(true) => 2u8,
+                Some(false) => 1u8,
+                None => 0u8,
+            });
+
+            by_trace_id.entry(sc.trace_id).or_default().push(idx);
+
+            let nid = if let Some(&id) = name_to_id.get(sc.name.as_str()) {
+                id
+            } else {
+                let id = name_dict.len() as u32;
+                name_dict.push(sc.name.clone());
+                name_to_id.insert(sc.name.clone(), id);
+                id
+            };
+            name_idx.push(nid);
+            by_name.entry(sc.name.clone()).or_default().push(idx);
+
+            let rmeta = extract_rationale_meta_fast(&sc.rationale);
+            if let Some(pid_cow) = rmeta.project_id {
+                let pid_id = if let Some(&id) = project_to_id.get(pid_cow.as_ref()) {
+                    id
+                } else {
+                    let id = project_dict.len() as u32;
+                    let owned = pid_cow.to_string();
+                    project_dict.push(owned.clone());
+                    project_to_id.insert(owned, id);
+                    id
+                };
+                project_id_idx.push(pid_id);
+                if let Some(vec) = by_project.get_mut(pid_cow.as_ref()) {
+                    vec.push(idx);
+                } else {
+                    by_project.insert(pid_cow.into_owned(), vec![idx]);
+                }
+            } else {
+                project_id_idx.push(u32::MAX);
+            }
+
+            if let Some(cfg_cow) = rmeta.custom_eval_config_id {
+                let cid = if let Some(&id) = config_to_id.get(cfg_cow.as_ref()) {
+                    id
+                } else {
+                    let id = config_dict.len() as u32;
+                    let owned = cfg_cow.to_string();
+                    config_dict.push(owned.clone());
+                    config_to_id.insert(owned, id);
+                    id
+                };
+                config_id_idx.push(cid);
+                if let Some(vec) = by_config.get_mut(cfg_cow.as_ref()) {
+                    vec.push(idx);
+                } else {
+                    by_config.insert(cfg_cow.into_owned(), vec![idx]);
+                }
+            } else {
+                config_id_idx.push(u32::MAX);
+            }
+
+            raw_trace_ids.push(rmeta.raw_trace_id.map(|c| c.into_owned()));
+            raw_span_ids.push(rmeta.raw_span_id.map(|c| c.into_owned()));
+        }
+
+        Self {
+            scores,
+            created_ns,
+            value_num,
+            eff_pass,
+            project_id_idx,
+            name_idx,
+            config_id_idx,
+            raw_trace_ids,
+            raw_span_ids,
+            project_dict,
+            project_to_id,
+            name_dict,
+            name_to_id,
+            config_dict,
+            config_to_id,
+            by_trace_id,
+            by_project,
+            by_name,
+            by_config,
+            min_created_ns,
+            max_created_ns,
+        }
+    }
+
+    fn resolve_filter(
+        &self,
+        filter: &EvalScoreFilter,
+    ) -> (HotCandidateIter<'_>, Option<u32>, Option<u32>, Option<u32>) {
+        if self.scores.is_empty() {
+            return (HotCandidateIter::Empty, None, None, None);
+        }
+        if let Some(lo) = filter.min_created_ns
+            && self.max_created_ns < lo
+        {
+            return (HotCandidateIter::Empty, None, None, None);
+        }
+        if let Some(hi) = filter.max_created_ns
+            && self.min_created_ns > hi
+        {
+            return (HotCandidateIter::Empty, None, None, None);
+        }
+
+        let target_pid = if let Some(ref pid) = filter.project_id {
+            let Some(&id) = self.project_to_id.get(pid.as_str()) else {
+                return (HotCandidateIter::Empty, None, None, None);
+            };
+            Some(id)
+        } else {
+            None
+        };
+        let target_name = if let Some(ref nm) = filter.name {
+            let Some(&id) = self.name_to_id.get(nm.as_str()) else {
+                return (HotCandidateIter::Empty, None, None, None);
+            };
+            Some(id)
+        } else {
+            None
+        };
+        let target_cfg = if let Some(ref cfg) = filter.custom_eval_config_id {
+            let Some(&id) = self.config_to_id.get(cfg.as_str()) else {
+                return (HotCandidateIter::Empty, None, None, None);
+            };
+            Some(id)
+        } else {
+            None
+        };
+
+        let mut best: Option<&[u32]> = None;
+
+        if let Some(tid) = filter.trace_id {
+            match self.by_trace_id.get(&tid) {
+                Some(v) => {
+                    if best.is_none_or(|cur| v.len() < cur.len()) {
+                        best = Some(v.as_slice());
+                    }
+                }
+                None => return (HotCandidateIter::Empty, None, None, None),
+            }
+        }
+        if let Some(ref pid) = filter.project_id {
+            match self.by_project.get(pid.as_str()) {
+                Some(v) => {
+                    if best.is_none_or(|cur| v.len() < cur.len()) {
+                        best = Some(v.as_slice());
+                    }
+                }
+                None => return (HotCandidateIter::Empty, None, None, None),
+            }
+        }
+        if let Some(ref nm) = filter.name {
+            match self.by_name.get(nm.as_str()) {
+                Some(v) => {
+                    if best.is_none_or(|cur| v.len() < cur.len()) {
+                        best = Some(v.as_slice());
+                    }
+                }
+                None => return (HotCandidateIter::Empty, None, None, None),
+            }
+        }
+        if let Some(ref cfg) = filter.custom_eval_config_id {
+            match self.by_config.get(cfg.as_str()) {
+                Some(v) => {
+                    if best.is_none_or(|cur| v.len() < cur.len()) {
+                        best = Some(v.as_slice());
+                    }
+                }
+                None => return (HotCandidateIter::Empty, None, None, None),
+            }
+        }
+
+        let iter = match best {
+            Some([]) => HotCandidateIter::Empty,
+            Some(s) => HotCandidateIter::Slice(s),
+            None => HotCandidateIter::All(self.scores.len()),
+        };
+        (iter, target_pid, target_name, target_cfg)
+    }
+
+    #[inline]
+    fn matches_idx(
+        &self,
+        idx: usize,
+        filter: &EvalScoreFilter,
+        target_pid: Option<u32>,
+        target_name: Option<u32>,
+        target_cfg: Option<u32>,
+    ) -> bool {
+        if let Some(pid) = target_pid
+            && self.project_id_idx[idx] != pid
+        {
+            return false;
+        }
+        if let Some(nid) = target_name
+            && self.name_idx[idx] != nid
+        {
+            return false;
+        }
+        if let Some(cid) = target_cfg
+            && self.config_id_idx[idx] != cid
+        {
+            return false;
+        }
+        let ts = self.created_ns[idx];
+        if let Some(lo) = filter.min_created_ns
+            && ts < lo
+        {
+            return false;
+        }
+        if let Some(hi) = filter.max_created_ns
+            && ts > hi
+        {
+            return false;
+        }
+        if let Some(tid) = filter.trace_id
+            && self.scores[idx].trace_id != tid
+        {
+            return false;
+        }
+        if let Some(ref rtid) = filter.raw_trace_id
+            && self.raw_trace_ids[idx].as_deref() != Some(rtid.as_str())
+        {
+            return false;
+        }
+        if let Some(sid) = filter.span_id
+            && self.scores[idx].span_id != Some(sid)
+        {
+            return false;
+        }
+        if let Some(ref rsid) = filter.raw_span_id
+            && self.raw_span_ids[idx].as_deref() != Some(rsid.as_str())
+        {
+            return false;
+        }
+        true
+    }
+
+    fn for_each<F>(&self, filter: &EvalScoreFilter, mut f: F)
+    where
+        F: FnMut(&EvalScore),
+    {
+        let (cands, target_pid, target_name, target_cfg) = self.resolve_filter(filter);
+        let lim = if filter.desc_created_at {
+            None
+        } else {
+            filter.limit
+        };
+        let mut emitted = 0usize;
+        match cands {
+            HotCandidateIter::Empty => {}
+            HotCandidateIter::Slice(slice) => {
+                for &idx_u32 in slice {
+                    let idx = idx_u32 as usize;
+                    if self.matches_idx(idx, filter, target_pid, target_name, target_cfg) {
+                        f(&self.scores[idx]);
+                        emitted += 1;
+                        if lim == Some(emitted) {
+                            break;
+                        }
+                    }
+                }
+            }
+            HotCandidateIter::All(n) => {
+                for idx in 0..n {
+                    if self.matches_idx(idx, filter, target_pid, target_name, target_cfg) {
+                        f(&self.scores[idx]);
+                        emitted += 1;
+                        if lim == Some(emitted) {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn query(&self, filter: &EvalScoreFilter) -> Vec<EvalScore> {
+        let (cands, target_pid, target_name, target_cfg) = self.resolve_filter(filter);
+        if !filter.desc_created_at {
+            let mut out = Vec::new();
+            let lim = filter.limit;
+            match cands {
+                HotCandidateIter::Empty => {}
+                HotCandidateIter::Slice(slice) => {
+                    for &idx_u32 in slice {
+                        let idx = idx_u32 as usize;
+                        if self.matches_idx(idx, filter, target_pid, target_name, target_cfg) {
+                            out.push(self.scores[idx].clone());
+                            if lim == Some(out.len()) {
+                                break;
+                            }
+                        }
+                    }
+                }
+                HotCandidateIter::All(n) => {
+                    for idx in 0..n {
+                        if self.matches_idx(idx, filter, target_pid, target_name, target_cfg) {
+                            out.push(self.scores[idx].clone());
+                            if lim == Some(out.len()) {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            return out;
+        }
+
+        // `desc_created_at == true`: collect ONLY `(created_ns, idx)` pairs (16 bytes each,
+        // ZERO EvalScore clones!) -> O(N) partial Top-K -> clone ONLY the final `<= limit` scores!
+        let mut matched: Vec<(u64, u32)> = Vec::new();
+        match cands {
+            HotCandidateIter::Empty => return Vec::new(),
+            HotCandidateIter::Slice(slice) => {
+                matched.reserve(slice.len());
+                for &idx_u32 in slice {
+                    let idx = idx_u32 as usize;
+                    if self.matches_idx(idx, filter, target_pid, target_name, target_cfg) {
+                        matched.push((self.created_ns[idx], idx_u32));
+                    }
+                }
+            }
+            HotCandidateIter::All(n) => {
+                for idx in 0..n {
+                    if self.matches_idx(idx, filter, target_pid, target_name, target_cfg) {
+                        matched.push((self.created_ns[idx], idx as u32));
+                    }
+                }
+            }
+        }
+        let cmp_desc = |a: &(u64, u32), b: &(u64, u32)| {
+            b.0.cmp(&a.0).then_with(|| {
+                self.scores[a.1 as usize]
+                    .score_id
+                    .cmp(&self.scores[b.1 as usize].score_id)
+            })
+        };
+        if let Some(lim) = filter.limit
+            && matched.len() > lim
+        {
+            matched.select_nth_unstable_by(lim, cmp_desc);
+            matched.truncate(lim);
+        }
+        matched.sort_unstable_by(cmp_desc);
+        matched
+            .into_iter()
+            .map(|(_, idx)| self.scores[idx as usize].clone())
+            .collect()
+    }
+
+    fn aggregate(
+        &self,
+        filter: &EvalScoreFilter,
+        group_by: EvalScoreGroupBy,
+    ) -> Vec<EvalScoreGroupAgg> {
+        let (cands, target_pid, target_name, target_cfg) = self.resolve_filter(filter);
+        if matches!(cands, HotCandidateIter::Empty) {
+            return empty_score_agg_result(group_by);
+        }
+
+        macro_rules! run_loop {
+            ($body:expr) => {
+                match cands {
+                    HotCandidateIter::Empty => {}
+                    HotCandidateIter::Slice(slice) => {
+                        for &idx_u32 in slice {
+                            let idx = idx_u32 as usize;
+                            if self.matches_idx(idx, filter, target_pid, target_name, target_cfg) {
+                                $body(idx);
+                            }
+                        }
+                    }
+                    HotCandidateIter::All(n) => {
+                        for idx in 0..n {
+                            if self.matches_idx(idx, filter, target_pid, target_name, target_cfg) {
+                                $body(idx);
+                            }
+                        }
+                    }
+                }
+            };
+        }
+
+        match group_by {
+            EvalScoreGroupBy::None => {
+                let mut slot = AggSlot::new();
+                run_loop!(|idx: usize| {
+                    slot.add_dense(self.value_num[idx], self.eff_pass[idx]);
+                });
+                vec![slot.into_group(None, None)]
+            }
+            EvalScoreGroupBy::Name => {
+                let mut slots = vec![AggSlot::new(); self.name_dict.len()];
+                run_loop!(|idx: usize| {
+                    let g = self.name_idx[idx] as usize;
+                    slots[g].add_dense(self.value_num[idx], self.eff_pass[idx]);
+                });
+                slots
+                    .into_iter()
+                    .enumerate()
+                    .filter(|(_, s)| s.count > 0)
+                    .map(|(g, s)| s.into_group(Some(self.name_dict[g].clone()), None))
+                    .collect()
+            }
+            EvalScoreGroupBy::ProjectId => {
+                let mut slots = vec![AggSlot::new(); self.project_dict.len()];
+                let mut null_slot = AggSlot::new();
+                run_loop!(|idx: usize| {
+                    let g = self.project_id_idx[idx];
+                    if g == u32::MAX {
+                        null_slot.add_dense(self.value_num[idx], self.eff_pass[idx]);
+                    } else {
+                        slots[g as usize].add_dense(self.value_num[idx], self.eff_pass[idx]);
+                    }
+                });
+                let mut out: Vec<EvalScoreGroupAgg> = slots
+                    .into_iter()
+                    .enumerate()
+                    .filter(|(_, s)| s.count > 0)
+                    .map(|(g, s)| s.into_group(Some(self.project_dict[g].clone()), None))
+                    .collect();
+                if null_slot.count > 0 {
+                    out.push(null_slot.into_group(None, None));
+                }
+                out
+            }
+            EvalScoreGroupBy::CustomEvalConfigId => {
+                let mut slots = vec![AggSlot::new(); self.config_dict.len()];
+                let mut null_slot = AggSlot::new();
+                run_loop!(|idx: usize| {
+                    let g = self.config_id_idx[idx];
+                    if g == u32::MAX {
+                        null_slot.add_dense(self.value_num[idx], self.eff_pass[idx]);
+                    } else {
+                        slots[g as usize].add_dense(self.value_num[idx], self.eff_pass[idx]);
+                    }
+                });
+                let mut out: Vec<EvalScoreGroupAgg> = slots
+                    .into_iter()
+                    .enumerate()
+                    .filter(|(_, s)| s.count > 0)
+                    .map(|(g, s)| s.into_group(Some(self.config_dict[g].clone()), None))
+                    .collect();
+                if null_slot.count > 0 {
+                    out.push(null_slot.into_group(None, None));
+                }
+                out
+            }
+            EvalScoreGroupBy::HourBucket => {
+                let mut buckets: HashMap<u64, AggSlot> = HashMap::new();
+                run_loop!(|idx: usize| {
+                    let h = (self.created_ns[idx] / HOUR_NS) * HOUR_NS;
+                    buckets
+                        .entry(h)
+                        .or_insert_with(AggSlot::new)
+                        .add_dense(self.value_num[idx], self.eff_pass[idx]);
+                });
+                buckets
+                    .into_iter()
+                    .map(|(h, s)| s.into_group(None, Some(h)))
+                    .collect()
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::eval::ScoreSource;
+
+    #[test]
+    fn test_eval_lsm_lww_tombstone_and_compaction() {
+        let dir = std::env::temp_dir().join(format!(
+            "trajectdb_lsm_test_{}",
+            crate::model::ids::SpanId::new_random().to_hex()
+        ));
+        let tid = TraceId::new_random();
+        {
+            let mut lsm = EvalLsmStore::open(&dir, 32 * 1024).unwrap();
+            let mut s1 = EvalScore {
+                score_id: "s1".into(),
+                trace_id: tid,
+                span_id: None,
+                name: "correctness".into(),
+                value_num: Some(0.4),
+                value_bool: None,
+                value_cat: None,
+                source: ScoreSource::LlmJudge,
+                evaluator_version: "v1".into(),
+                rationale: "initial".into(),
+                experiment_id: "exp1".into(),
+                dataset_item_id: "item1".into(),
+                created_ns: 100,
+                version_ns: 100,
+            };
+            lsm.put_score(&s1).unwrap();
+            lsm.flush().unwrap();
+
+            // Update score later (LWW!)
+            s1.value_num = Some(0.95);
+            s1.rationale = "human override".into();
+            s1.source = ScoreSource::Human;
+            s1.version_ns = 200;
+            lsm.put_score(&s1).unwrap();
+            lsm.flush().unwrap();
+            lsm.compact().unwrap();
+        }
+        // Reopen from disk
+        let lsm2 = EvalLsmStore::open(&dir, 32 * 1024).unwrap();
+        let scores = lsm2.scores_for_trace(&tid).unwrap();
+        assert_eq!(scores.len(), 1);
+        assert!((scores[0].value_num.unwrap() - 0.95).abs() < 1e-9);
+        assert_eq!(scores[0].source, ScoreSource::Human);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_scol_dashed_uuid_unlock_mixed_granules_and_parity() {
+        let dir = std::env::temp_dir().join(format!(
+            "trajectdb_scol_dashed_{}",
+            crate::model::ids::SpanId::new_random().to_hex()
+        ));
+        let dashed_uuid = "ab07f52c-1a4a-41c6-a2fe-57e1ba2c3fce";
+        let hex_only_uuid = "bb07f52c1a4a41c6a2fe57e1ba2c3fce";
+        let hex_only_dashed_form = "bb07f52c-1a4a-41c6-a2fe-57e1ba2c3fce";
+        let custom_raw_tid = "custom_trace_non_canonical_99";
+        let eval_names = ["faithfulness", "toxicity", "hallucination", "coherence"];
+        let base_ts = 1_700_000_000_000_000_000u64;
+
+        let mut lsm = EvalLsmStore::open(&dir, 4 * 1024 * 1024).unwrap();
+        // 5,000 dashed-UUID scores (spans >1 granule, creating BOTH pure dashed & mixed boundary!)
+        for i in 0..5_000u64 {
+            let mut sc = EvalScore {
+                score_id: format!("d_{i:06}"),
+                trace_id: TraceId::ZERO,
+                span_id: None,
+                name: eval_names[(i as usize) % eval_names.len()].to_string(),
+                value_num: if i % 100 == 0 {
+                    Some(f64::NAN)
+                } else {
+                    Some(((i % 100) as f64) / 100.0)
+                },
+                value_bool: Some(i % 2 == 0),
+                value_cat: None,
+                source: ScoreSource::LlmJudge,
+                evaluator_version: "v2".into(),
+                rationale: format!(
+                    "{{\"project_id\":\"proj_c5\",\"custom_eval_config_id\":\"cfg_{}\"}}",
+                    i % 2
+                ),
+                experiment_id: String::new(),
+                dataset_item_id: String::new(),
+                created_ns: base_ts + i * 1_000,
+                version_ns: base_ts + i * 1_000,
+            };
+            sc.set_raw_ids(Some(dashed_uuid), None);
+            lsm.put_score(&sc).unwrap();
+        }
+        // 500 canonical 32-char hex scores (no raw_trace_id) in the same SST!
+        for i in 0..500u64 {
+            let mut sc = EvalScore {
+                score_id: format!("h_{i:06}"),
+                trace_id: TraceId::ZERO,
+                span_id: None,
+                name: eval_names[(i as usize) % eval_names.len()].to_string(),
+                value_num: Some(0.5),
+                value_bool: Some(true),
+                value_cat: None,
+                source: ScoreSource::Heuristic,
+                evaluator_version: "v2".into(),
+                rationale: "{\"project_id\":\"proj_hex\"}".into(),
+                experiment_id: String::new(),
+                dataset_item_id: String::new(),
+                created_ns: base_ts + i * 1_000,
+                version_ns: base_ts + i * 1_000,
+            };
+            sc.set_raw_ids(Some(hex_only_uuid), None);
+            lsm.put_score(&sc).unwrap();
+        }
+        lsm.compact_all().unwrap();
+        assert!(lsm.has_scol_index());
+
+        // 1. Dashed-UUID query MUST hit 0xB4 SCOL (`scol_can_answer_sst == true`)!
+        let f_dashed = EvalScoreFilter::default().with_trace_id_str(dashed_uuid);
+        assert!(f_dashed.raw_trace_id.is_some());
+        assert!(
+            lsm.ssts
+                .iter()
+                .all(|sst| scol_can_answer_sst(sst, &f_dashed)),
+            "dashed-UUID C5 filter MUST be eligible for 0xB4 SCOL!"
+        );
+        let mut scol_res = lsm
+            .aggregate_scores_filtered(&f_dashed, EvalScoreGroupBy::Name)
+            .unwrap();
+        scol_res.sort_by(|a, b| a.group_key.cmp(&b.group_key));
+
+        // Compare bit-for-bit against row-oriented `query_scores_by_trace_cold`!
+        let cold_scores = lsm.query_scores_by_trace_cold(&f_dashed).unwrap();
+        let mut ref_acc = ScoreAggAccumulator::new(EvalScoreGroupBy::Name);
+        for sc in &cold_scores {
+            ref_acc.add_score(sc);
+        }
+        let mut ref_res = ref_acc.finalize();
+        ref_res.sort_by(|a, b| a.group_key.cmp(&b.group_key));
+        assert_eq!(scol_res.len(), 4);
+        assert_eq!(scol_res.len(), ref_res.len());
+        for (a, b) in scol_res.iter().zip(ref_res.iter()) {
+            assert_eq!(a.group_key, b.group_key);
+            assert_eq!(a.group_hour_ns, b.group_hour_ns);
+            assert_eq!(a.count, b.count);
+            assert_eq!(a.value_num_count, b.value_num_count);
+            assert!((a.value_num_sum - b.value_num_sum).abs() < 1e-9);
+            assert!((a.value_num_sum_sq - b.value_num_sum_sq).abs() < 1e-9);
+            assert_eq!(a.value_num_min, b.value_num_min);
+            assert_eq!(a.value_num_max, b.value_num_max);
+            assert_eq!(a.pass_count, b.pass_count);
+            assert_eq!(a.fail_count, b.fail_count);
+        }
+        assert_eq!(scol_res.iter().map(|g| g.count).sum::<u64>(), 5_000);
+
+        // 2. Querying the hex-ingested trace WITH dashed UUID must return 0 rows (matching raw filter!)
+        let f_hex_as_dashed = EvalScoreFilter::default().with_trace_id_str(hex_only_dashed_form);
+        assert!(
+            lsm.ssts
+                .iter()
+                .all(|sst| scol_can_answer_sst(sst, &f_hex_as_dashed))
+        );
+        let hex_as_dashed_res = lsm
+            .aggregate_scores_filtered(&f_hex_as_dashed, EvalScoreGroupBy::None)
+            .unwrap();
+        assert_eq!(hex_as_dashed_res.len(), 1);
+        assert_eq!(hex_as_dashed_res[0].count, 0);
+        assert!(
+            lsm.aggregate_scores_filtered(&f_hex_as_dashed, EvalScoreGroupBy::Name)
+                .unwrap()
+                .is_empty()
+        );
+
+        // 3. Querying the hex-ingested trace WITH 32-char hex returns all 500 scores via SCOL!
+        let f_hex = EvalScoreFilter::default().with_trace_id_str(hex_only_uuid);
+        let hex_res = lsm
+            .aggregate_scores_filtered(&f_hex, EvalScoreGroupBy::None)
+            .unwrap();
+        assert_eq!(hex_res.len(), 1);
+        assert_eq!(hex_res[0].count, 500);
+
+        // 4. Add a custom non-canonical raw_trace_id -> SCOL safely falls back with exact parity!
+        for i in 0..10u64 {
+            let mut sc = EvalScore {
+                score_id: format!("c_{i:06}"),
+                trace_id: TraceId::ZERO,
+                span_id: None,
+                name: "faithfulness".into(),
+                value_num: Some(0.8),
+                value_bool: Some(true),
+                value_cat: None,
+                source: ScoreSource::Human,
+                evaluator_version: "v2".into(),
+                rationale: String::new(),
+                experiment_id: String::new(),
+                dataset_item_id: String::new(),
+                created_ns: base_ts + i,
+                version_ns: base_ts + i,
+            };
+            sc.set_raw_ids(Some(custom_raw_tid), None);
+            lsm.put_score(&sc).unwrap();
+        }
+        lsm.compact_all().unwrap();
+        let f_custom = EvalScoreFilter::default().with_trace_id_str(custom_raw_tid);
+        assert!(
+            lsm.ssts
+                .iter()
+                .any(|sst| !scol_can_answer_sst(sst, &f_custom)),
+            "custom non-canonical raw_trace_id must fall back safely"
+        );
+        let custom_res = lsm
+            .aggregate_scores_filtered(&f_custom, EvalScoreGroupBy::None)
+            .unwrap();
+        assert_eq!(custom_res.len(), 1);
+        assert_eq!(custom_res[0].count, 10);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_scol_corrupt_oob_and_short_remote_return_corruption_no_panic() {
+        struct ShortReadStore(Vec<u8>);
+        impl ObjectStore for ShortReadStore {
+            fn put(&self, _key: &str, _data: &[u8]) -> Result<()> {
+                Ok(())
+            }
+            fn put_if_none_match(&self, _key: &str, _data: &[u8]) -> Result<bool> {
+                Ok(true)
+            }
+            fn get(&self, _key: &str) -> Result<Vec<u8>> {
+                Ok(self.0.clone())
+            }
+            fn get_range(&self, _key: &str, _start: u64, _end_inclusive: u64) -> Result<Vec<u8>> {
+                Ok(self.0.clone())
+            }
+            fn exists(&self, _key: &str) -> Result<bool> {
+                Ok(true)
+            }
+            fn delete(&self, _key: &str) -> Result<()> {
+                Ok(())
+            }
+            fn list(&self, _prefix: &str) -> Result<Vec<String>> {
+                Ok(Vec::new())
+            }
+        }
+
+        let make_sst_with_raw_granule =
+            |raw_granule: &[u8], rel_offset: u64, byte_len: u32, file_size: u64, flags: u8| {
+                let comp = lz4::compress(raw_granule);
+                let store: Arc<dyn ObjectStore> = Arc::new(ShortReadStore(comp.clone()));
+                let actual_len = if byte_len == u32::MAX {
+                    comp.len() as u32
+                } else {
+                    byte_len
+                };
+                SstMeta {
+                    id: 1,
+                    level: 1,
+                    path: PathBuf::from("/nonexistent_scol_test.tsst"),
+                    min_key: "1:".into(),
+                    max_key: "1:~".into(),
+                    _entry_count: 1,
+                    bloom: BloomFilter::with_capacity(16, 10),
+                    data_base_offset: 0,
+                    file_size_bytes: file_size.max(actual_len as u64),
+                    blocks: Vec::new(),
+                    remote_key: Some("k".into()),
+                    remote_store: Some(store),
+                    score_zm: None,
+                    score_rollup: None,
+                    scol_granules: vec![ScolGranuleMeta {
+                        min_tid: TraceId([0u8; 16]),
+                        max_tid: TraceId([0xFFu8; 16]),
+                        min_created_ns: 0,
+                        max_created_ns: u64::MAX,
+                        row_count: 2,
+                        rel_offset,
+                        byte_len: actual_len,
+                        flags,
+                    }],
+                    scol_tid_sorted: true,
+                }
+            };
+
+        let run_case = |sst: &SstMeta, filter: &EvalScoreFilter, gb: EvalScoreGroupBy| {
+            let mut acc = ScoreAggAccumulator::new(gb);
+            aggregate_sst_from_scol(sst, filter, None, &mut acc)
+        };
+
+        // 1. byte_len == 0 -> Corruption (no underflow!)
+        let sst_zero = make_sst_with_raw_granule(&[0], 0, 0, 100, 0);
+        assert!(matches!(
+            run_case(&sst_zero, &EvalScoreFilter::default(), EvalScoreGroupBy::None),
+            Err(DbError::Corruption(_))
+        ));
+
+        // 2. byte_len > 16 MiB -> Corruption (no 4 GiB alloc!)
+        let sst_huge = make_sst_with_raw_granule(&[0], 0, 32 * 1024 * 1024, 64 * 1024 * 1024, 0);
+        assert!(matches!(
+            run_case(&sst_huge, &EvalScoreFilter::default(), EvalScoreGroupBy::None),
+            Err(DbError::Corruption(_))
+        ));
+
+        // 3. data_base_offset + rel_offset overflow -> Corruption!
+        let sst_ovf = make_sst_with_raw_granule(&[0], u64::MAX - 2, 10, u64::MAX, 0);
+        assert!(matches!(
+            run_case(&sst_ovf, &EvalScoreFilter::default(), EvalScoreGroupBy::None),
+            Err(DbError::Corruption(_))
+        ));
+
+        // 4. Remote short read (get_range returns fewer bytes than byte_len) -> Corruption!
+        let sst_short = make_sst_with_raw_granule(&[1, 0, 1], 0, 1024, 2048, 0);
+        assert!(matches!(
+            run_case(&sst_short, &EvalScoreFilter::default(), EvalScoreGroupBy::None),
+            Err(DbError::Corruption(_))
+        ));
+
+        // 5. Uncapped n > 65_536 -> Corruption!
+        let mut bad_n = Vec::new();
+        varint::encode_u64(100_000, &mut bad_n);
+        bad_n.push(0);
+        let sst_n = make_sst_with_raw_granule(&bad_n, 0, u32::MAX, 1024, 0);
+        assert!(matches!(
+            run_case(&sst_n, &EvalScoreFilter::default(), EvalScoreGroupBy::None),
+            Err(DbError::Corruption(_))
+        ));
+
+        // 6. num_runs > n -> Corruption!
+        let mut bad_runs = Vec::new();
+        varint::encode_u64(2, &mut bad_runs);
+        bad_runs.push(0);
+        varint::encode_u64(99, &mut bad_runs);
+        let sst_runs = make_sst_with_raw_granule(&bad_runs, 0, u32::MAX, 1024, 0);
+        assert!(matches!(
+            run_case(&sst_runs, &EvalScoreFilter::default(), EvalScoreGroupBy::None),
+            Err(DbError::Corruption(_))
+        ));
+
+        // 7. OOB dict id (`name_id >= name_dict.len()`) -> Corruption!
+        let mut bad_dict = Vec::new();
+        varint::encode_u64(1, &mut bad_dict);
+        bad_dict.push(0);
+        varint::encode_u64(1, &mut bad_dict);
+        bad_dict.extend_from_slice(&[1u8; 16]);
+        varint::encode_u64(1, &mut bad_dict);
+        varint::encode_u64(1, &mut bad_dict); // dict len = 1
+        varint::encode_u64(1, &mut bad_dict);
+        bad_dict.push(b'a');
+        bad_dict.push(1); // u8 mode
+        bad_dict.push(7); // OOB id 7 >= 1!
+        let sst_dict = make_sst_with_raw_granule(&bad_dict, 0, u32::MAX, 1024, 0);
+        assert!(matches!(
+            run_case(&sst_dict, &EvalScoreFilter::default(), EvalScoreGroupBy::Name),
+            Err(DbError::Corruption(_))
+        ));
+
+        // 8. OOB `vc >= num_valid_vals` (val_bitmap has 2 bits set, num_valid_vals = 1) -> Corruption!
+        let mut bad_vc = Vec::new();
+        varint::encode_u64(2, &mut bad_vc);
+        bad_vc.push(0);
+        varint::encode_u64(1, &mut bad_vc);
+        bad_vc.extend_from_slice(&[1u8; 16]);
+        varint::encode_u64(2, &mut bad_vc);
+        encode_scol_dict_u16(&[0, 0], &["m".into()], &mut bad_vc);
+        bad_vc.push(0b11); // 2 bits set
+        varint::encode_u64(1, &mut bad_vc); // only 1 valid f64!
+        bad_vc.extend_from_slice(&1.0f64.to_le_bytes());
+        bad_vc.push(0); // pass_packed
+        let sst_vc = make_sst_with_raw_granule(&bad_vc, 0, u32::MAX, 1024, 0);
+        assert!(matches!(
+            run_case(&sst_vc, &EvalScoreFilter::default(), EvalScoreGroupBy::None),
+            Err(DbError::Corruption(_))
+        ));
+        assert!(matches!(
+            run_case(&sst_vc, &EvalScoreFilter::default(), EvalScoreGroupBy::Name),
+            Err(DbError::Corruption(_))
+        ));
+
+        // 9. OOB `s_cursor >= nsids` (span_bitmap has 2 bits set, nsids = 1) -> Corruption!
+        let mut bad_sid = Vec::new();
+        varint::encode_u64(2, &mut bad_sid);
+        bad_sid.push(SCOL_FLAG_HAS_SPAN_ID);
+        varint::encode_u64(1, &mut bad_sid);
+        bad_sid.extend_from_slice(&[1u8; 16]);
+        varint::encode_u64(2, &mut bad_sid);
+        encode_scol_dict_u16(&[0, 0], &["m".into()], &mut bad_sid);
+        bad_sid.push(0); // val_bitmap
+        varint::encode_u64(0, &mut bad_sid); // 0 valid vals
+        bad_sid.push(0); // pass_packed
+        varint::encode_u64(100, &mut bad_sid); // min_created_ns
+        varint::encode_u64(0, &mut bad_sid);
+        varint::encode_u64(0, &mut bad_sid);
+        bad_sid.push(0b11); // 2 span bits set
+        varint::encode_u64(1, &mut bad_sid); // only 1 span id!
+        bad_sid.extend_from_slice(&[2u8; 8]);
+        let sst_sid = make_sst_with_raw_granule(&bad_sid, 0, u32::MAX, 1024, SCOL_FLAG_HAS_SPAN_ID);
+        let f_sid = EvalScoreFilter {
+            span_id: Some(SpanId([2u8; 8])),
+            ..Default::default()
+        };
+        assert!(matches!(
+            run_case(&sst_sid, &f_sid, EvalScoreGroupBy::None),
+            Err(DbError::Corruption(_))
+        ));
+    }
+
+    #[test]
+    fn test_scol_0xb4_dir_encrypted_under_kms_and_fails_closed_on_wrong_key() {
+        let dir = std::env::temp_dir().join(format!(
+            "trajectdb_scol_kms_dir_{}",
+            crate::model::ids::SpanId::new_random().to_hex()
+        ));
+        let kr1 = KeyRing::new(1, [0x42u8; 32]);
+        let kr_wrong = KeyRing::new(1, [0x99u8; 32]);
+        let tid = TraceId([0xDE; 16]);
+        {
+            let mut lsm = EvalLsmStore::open_with_keyring(&dir, 4 * 1024 * 1024, Some(kr1.clone()))
+                .unwrap();
+            let sc = EvalScore {
+                score_id: "kms_s1".into(),
+                trace_id: tid,
+                span_id: None,
+                name: "faithfulness".into(),
+                value_num: Some(0.9),
+                value_bool: Some(true),
+                value_cat: None,
+                source: ScoreSource::LlmJudge,
+                evaluator_version: "v2".into(),
+                rationale: String::new(),
+                experiment_id: String::new(),
+                dataset_item_id: String::new(),
+                created_ns: 1_700_000_000_123_456_789,
+                version_ns: 1_700_000_000_123_456_789,
+            };
+            lsm.put_score(&sc).unwrap();
+            lsm.compact_all().unwrap();
+            assert!(lsm.has_scol_index());
+        }
+        // Reopen with correct key succeeds and keeps SCOL active!
+        let ok_lsm = EvalLsmStore::open_with_keyring(&dir, 4 * 1024 * 1024, Some(kr1)).unwrap();
+        assert!(ok_lsm.has_scol_index());
+        // Reopen with wrong key or no key MUST fail closed!
+        assert!(EvalLsmStore::open_with_keyring(&dir, 4 * 1024 * 1024, Some(kr_wrong)).is_err());
+        assert!(EvalLsmStore::open_with_keyring(&dir, 4 * 1024 * 1024, None).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

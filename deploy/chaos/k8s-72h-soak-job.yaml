@@ -1,0 +1,203 @@
+# TrajectDB v0.7 — 72-Hour Multi-Node Jepsen-Style Chaos & Soak Test (EKS / GKE + S3)
+#
+# Runs `deploy/chaos/chaos_soak_runner.py --duration-secs 259200` against a live 3-shard
+# TrajectDB cluster with continuous SIGKILL injection, concurrent analytical SQL, live
+# compaction storms, Prometheus `/metrics` scraping, deep `VERIFY INTEGRITY` scrubbing,
+# and structured JSON report upload to S3!
+#
+# Prerequisites:
+#   1. Namespace `trajectdb`, ServiceAccount `trajectdb-sa` (with EKS IRSA / GKE WI for S3),
+#      and Secret `trajectdb-s3-creds` exist (see deploy/kubernetes/).
+#   2. Create ConfigMap `trajectdb-chaos-runner` from `deploy/chaos/chaos_soak_runner.py`:
+#        kubectl -n trajectdb create configmap trajectdb-chaos-runner \
+#          --from-file=chaos_soak_runner.py=deploy/chaos/chaos_soak_runner.py
+#   3. Apply this manifest:
+#        kubectl apply -f deploy/chaos/k8s-72h-soak-job.yaml
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: trajectdb-72h-soak-env
+  namespace: trajectdb
+  labels:
+    app.kubernetes.io/name: trajectdb
+    app.kubernetes.io/component: chaos-soak
+data:
+  SOAK_DURATION_SECS: "259200"
+  SOAK_SHARDS: "3"
+  SOAK_KILL_INTERVAL_SECS: "300"
+  SOAK_COMPACT_INTERVAL_SECS: "180"
+  SOAK_WRITERS: "6"
+  SOAK_READERS: "4"
+  SOAK_MAX_RSS_MB: "8192"
+  SOAK_S3_BUCKET: "trajectdb-soak-artifacts"
+  SOAK_S3_PREFIX: "v0.7-72h-chaos-soak"
+  AWS_REGION: "us-east-1"
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: trajectdb-72h-soak-nvme
+  namespace: trajectdb
+  labels:
+    app.kubernetes.io/name: trajectdb
+    app.kubernetes.io/component: chaos-soak
+spec:
+  accessModes:
+    - ReadWriteOnce
+  storageClassName: fast-nvme
+  resources:
+    requests:
+      storage: 200Gi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: trajectdb-72h-soak-metrics
+  namespace: trajectdb
+  labels:
+    app: trajectdb-chaos-soak
+    app.kubernetes.io/name: trajectdb
+    app.kubernetes.io/component: chaos-soak
+spec:
+  clusterIP: None
+  selector:
+    app: trajectdb-chaos-soak
+  ports:
+    - name: metrics
+      port: 9108
+      targetPort: 9108
+---
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: trajectdb-72h-soak-monitor
+  namespace: trajectdb
+  labels:
+    app.kubernetes.io/name: trajectdb
+    app.kubernetes.io/component: chaos-soak
+spec:
+  selector:
+    matchLabels:
+      app: trajectdb-chaos-soak
+  endpoints:
+    - port: metrics
+      path: /metrics
+      interval: 15s
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: trajectdb-72h-chaos-soak
+  namespace: trajectdb
+  labels:
+    app: trajectdb-chaos-soak
+    app.kubernetes.io/name: trajectdb
+    app.kubernetes.io/component: chaos-soak
+    trajectdb.io/release: v0.7.0
+spec:
+  # Fail loudly without silently masking a durability or integrity failure
+  backoffLimit: 0
+  # 72h (259200s) soak + up to 3h buffer for final durability audit & S3 artifact upload
+  activeDeadlineSeconds: 270000
+  ttlSecondsAfterFinished: 604800
+  template:
+    metadata:
+      labels:
+        app: trajectdb-chaos-soak
+        app.kubernetes.io/name: trajectdb
+        app.kubernetes.io/component: chaos-soak
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "9108"
+        prometheus.io/path: "/metrics"
+    spec:
+      serviceAccountName: trajectdb-sa
+      restartPolicy: Never
+      terminationGracePeriodSeconds: 120
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: chaos-soak-runner
+          # Image containing /usr/local/bin/trajectdb, python3, and awscli for S3 artifact upload
+          image: ghcr.io/future-agi/trajectdb:0.7.0-chaos
+          imagePullPolicy: IfNotPresent
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: false
+            capabilities:
+              drop: ["ALL"]
+          envFrom:
+            - configMapRef:
+                name: trajectdb-72h-soak-env
+            - secretRef:
+                name: trajectdb-s3-creds
+                optional: true
+          env:
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+          command:
+            - /bin/sh
+            - -euo
+            - pipefail
+            - -c
+          args:
+            - |
+              REPORT_FILE="/artifacts/soak-72h-${POD_NAME}.json"
+              SOAK_STATUS=0
+              python3 /opt/trajectdb/chaos/chaos_soak_runner.py \
+                --duration-secs "${SOAK_DURATION_SECS}" \
+                --shards "${SOAK_SHARDS}" \
+                --kill-interval-secs "${SOAK_KILL_INTERVAL_SECS}" \
+                --compact-interval-secs "${SOAK_COMPACT_INTERVAL_SECS}" \
+                --writers "${SOAK_WRITERS}" \
+                --readers "${SOAK_READERS}" \
+                --binary /usr/local/bin/trajectdb \
+                --object-store "s3://${SOAK_S3_BUCKET}/${SOAK_S3_PREFIX}/${POD_NAME}" \
+                --work-dir /soak-nvme/run \
+                --report-path "${REPORT_FILE}" \
+                --metrics-port 9108 \
+                --max-rss-mb "${SOAK_MAX_RSS_MB}" \
+                --keep-work-dir || SOAK_STATUS=$?
+
+              if [ -f "${REPORT_FILE}" ] && command -v aws >/dev/null 2>&1; then
+                aws s3 cp "${REPORT_FILE}" \
+                  "s3://${SOAK_S3_BUCKET}/${SOAK_S3_PREFIX}/reports/$(basename "${REPORT_FILE}")" || true
+              fi
+              exit "${SOAK_STATUS}"
+          ports:
+            - name: metrics
+              containerPort: 9108
+              protocol: TCP
+          resources:
+            requests:
+              cpu: "8"
+              memory: "16Gi"
+            limits:
+              cpu: "8"
+              memory: "16Gi"
+          volumeMounts:
+            - name: soak-nvme
+              mountPath: /soak-nvme
+            - name: artifacts
+              mountPath: /artifacts
+            - name: chaos-script
+              mountPath: /opt/trajectdb/chaos
+              readOnly: true
+      volumes:
+        - name: soak-nvme
+          persistentVolumeClaim:
+            claimName: trajectdb-72h-soak-nvme
+        - name: artifacts
+          emptyDir: {}
+        - name: chaos-script
+          configMap:
+            name: trajectdb-chaos-runner
+            defaultMode: 0555

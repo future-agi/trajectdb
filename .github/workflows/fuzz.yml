@@ -1,0 +1,74 @@
+name: Continuous Fuzzing (cargo-fuzz)
+
+on:
+  schedule:
+    - cron: "0 3 * * *"
+  pull_request:
+    branches: [main]
+    paths:
+      - "fuzz/**"
+      - ".github/workflows/fuzz.yml"
+  workflow_dispatch:
+    inputs:
+      duration_secs:
+        description: "Seconds per fuzz target"
+        type: string
+        default: "120"
+        required: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fuzz-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  fuzz:
+    name: libFuzzer (${{ matrix.target }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - fuzz_sql_parser
+          - fuzz_otlp_ingest
+          - fuzz_json_and_proto
+    steps:
+      - name: Free runner disk space & configure swap for ASan codegen
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc
+          sudo fallocate -l 6G /mnt/fuzz-swapfile
+          sudo chmod 600 /mnt/fuzz-swapfile
+          sudo mkswap /mnt/fuzz-swapfile
+          sudo swapon /mnt/fuzz-swapfile
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@nightly
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "fuzz -> target"
+          prefix-key: "v1-fuzz"
+          shared-key: "fuzz-nightly"
+          cache-on-failure: true
+      - name: Install cargo-fuzz
+        run: cargo install cargo-fuzz --locked
+      - name: Run ${{ matrix.target }}
+        env:
+          FUZZ_DURATION_SECS: ${{ inputs.duration_secs || (github.event_name == 'pull_request' && '15' || '120') }}
+          CARGO_PROFILE_DEV_DEBUG: "0"
+          CARGO_PROFILE_DEV_CODEGEN_UNITS: "64"
+          CARGO_BUILD_JOBS: "2"
+        run: >-
+          cargo +nightly fuzz run --dev ${{ matrix.target }} --
+          -max_total_time=${FUZZ_DURATION_SECS}
+          -rss_limit_mb=4096
+          -timeout=25
+      - name: Upload crash artifacts on failure
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: fuzz-crash-${{ matrix.target }}
+          path: fuzz/artifacts/${{ matrix.target }}
+          if-no-files-found: ignore
+          retention-days: 14

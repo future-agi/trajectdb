@@ -1,0 +1,3782 @@
+//! Object-Store-First Versioned Manifest Catalog (`If-None-Match: *` Atomic CAS with
+//! Commit-Nonce Ambiguity Resolution) & Distributed Stateless Compaction Worker with
+//! Deferred Grace-Period Garbage Collection!
+//!
+//! Guarantees at petabyte scale (matching Snowflake / ClickHouse SharedMergeTree / Turbopuffer):
+//! - Compute pods are 100% stateless and boot directly from `{prefix}/manifests/v{epoch:016}.json`.
+//! - Every manifest commit carries a unique random `commit_nonce`. If S3 conditional `PUT If-None-Match: *`
+//!   returns `412` OR an ambiguous transport/5xx error (lost response), `try_commit` reads back
+//!   `manifest_key(epoch)` and checks `commit_nonce` — so a lost HTTP response NEVER tricks a compactor
+//!   into deleting its own newly committed live segment!
+//! - Compaction NEVER deletes replaced input segments immediately; instead it appends them to the
+//!   manifest's `retired_segments` tombstone queue with `retired_at_ns`. `gc_retired_segments(grace_period_ns)`
+//!   ONLY deletes objects after the grace period elapses AND after committing the tombstone removal via CAS!
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use crate::codec::json::{self, JsonValue};
+use crate::crypto::aead::KeyRing;
+use crate::error::{DbError, Result};
+use crate::model::ids::{now_unix_nanos, SpanId, TraceId, ATTR_RAW_SPAN_ID};
+use crate::model::span::{lww_winner_replaces, Span, SpanLwwKey};
+use crate::storage::columnar_seg::{ColMask, ColumnarSegment, ColumnarStore};
+use crate::storage::eval_lsm::EvalLsmStore;
+use crate::storage::object_store::ObjectStore;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ManifestSegmentEntry {
+    pub segment_id: u64,
+    pub filename: String,
+    pub object_key: String,
+    pub file_size_bytes: u64,
+    pub row_count: u64,
+    pub min_start_ns: u64,
+    pub max_start_ns: u64,
+    pub min_lsn: u64,
+    pub max_lsn: u64,
+}
+
+impl ManifestSegmentEntry {
+    pub fn to_json(&self) -> JsonValue {
+        let mut m = BTreeMap::new();
+        m.insert("segment_id".into(), JsonValue::Int(self.segment_id as i64));
+        m.insert("filename".into(), JsonValue::String(self.filename.clone()));
+        m.insert(
+            "object_key".into(),
+            JsonValue::String(self.object_key.clone()),
+        );
+        m.insert(
+            "file_size_bytes".into(),
+            JsonValue::Int(self.file_size_bytes as i64),
+        );
+        m.insert("row_count".into(), JsonValue::Int(self.row_count as i64));
+        m.insert(
+            "min_start_ns".into(),
+            JsonValue::Int(self.min_start_ns as i64),
+        );
+        m.insert(
+            "max_start_ns".into(),
+            JsonValue::Int(self.max_start_ns as i64),
+        );
+        m.insert("min_lsn".into(), JsonValue::Int(self.min_lsn as i64));
+        m.insert("max_lsn".into(), JsonValue::Int(self.max_lsn as i64));
+        JsonValue::Object(m)
+    }
+
+    pub fn from_json(v: &JsonValue) -> Result<Self> {
+        let segment_id = v
+            .get("segment_id")
+            .and_then(|x| x.as_u64())
+            .ok_or_else(|| DbError::Corruption("manifest segment missing segment_id".into()))?;
+        let filename = v
+            .get("filename")
+            .and_then(|x| x.as_str())
+            .ok_or_else(|| DbError::Corruption("manifest segment missing filename".into()))?
+            .to_string();
+        let object_key = v
+            .get("object_key")
+            .and_then(|x| x.as_str())
+            .ok_or_else(|| DbError::Corruption("manifest segment missing object_key".into()))?
+            .to_string();
+        let file_size_bytes = v
+            .get("file_size_bytes")
+            .and_then(|x| x.as_u64())
+            .ok_or_else(|| {
+                DbError::Corruption("manifest segment missing file_size_bytes".into())
+            })?;
+        let row_count = v.get("row_count").and_then(|x| x.as_u64()).unwrap_or(0);
+        let min_start_ns = v.get("min_start_ns").and_then(|x| x.as_u64()).unwrap_or(0);
+        let max_start_ns = v.get("max_start_ns").and_then(|x| x.as_u64()).unwrap_or(0);
+        let min_lsn = v.get("min_lsn").and_then(|x| x.as_u64()).unwrap_or(0);
+        let max_lsn = v.get("max_lsn").and_then(|x| x.as_u64()).unwrap_or(0);
+        Ok(Self {
+            segment_id,
+            filename,
+            object_key,
+            file_size_bytes,
+            row_count,
+            min_start_ns,
+            max_start_ns,
+            min_lsn,
+            max_lsn,
+        })
+    }
+}
+
+/// Tombstone entry for deferred grace-period garbage collection of compacted segments.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RetiredSegmentEntry {
+    pub object_key: String,
+    pub retired_at_ns: u64,
+    pub retired_at_epoch: u64,
+}
+
+impl RetiredSegmentEntry {
+    pub fn to_json(&self) -> JsonValue {
+        let mut m = BTreeMap::new();
+        m.insert(
+            "object_key".into(),
+            JsonValue::String(self.object_key.clone()),
+        );
+        m.insert(
+            "retired_at_ns".into(),
+            JsonValue::Int(self.retired_at_ns as i64),
+        );
+        m.insert(
+            "retired_at_epoch".into(),
+            JsonValue::Int(self.retired_at_epoch as i64),
+        );
+        JsonValue::Object(m)
+    }
+
+    pub fn from_json(v: &JsonValue) -> Result<Self> {
+        let object_key = v
+            .get("object_key")
+            .and_then(|x| x.as_str())
+            .ok_or_else(|| DbError::Corruption("retired segment missing object_key".into()))?
+            .to_string();
+        let retired_at_ns = v.get("retired_at_ns").and_then(|x| x.as_u64()).unwrap_or(0);
+        let retired_at_epoch = v
+            .get("retired_at_epoch")
+            .and_then(|x| x.as_u64())
+            .unwrap_or(0);
+        Ok(Self {
+            object_key,
+            retired_at_ns,
+            retired_at_epoch,
+        })
+    }
+}
+
+/// Remote Eval LSM `.tsst` entry tracked in `ObjectStoreManifest` so stateless compute pods
+/// transparently serve scores, RL signals, voice sessions, media tracks, roles, and views from S3!
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ManifestEvalSstEntry {
+    pub sst_id: u64,
+    pub level: u8,
+    pub filename: String,
+    pub object_key: String,
+    pub file_size_bytes: u64,
+}
+
+impl ManifestEvalSstEntry {
+    pub fn to_json(&self) -> JsonValue {
+        let mut m = BTreeMap::new();
+        m.insert("sst_id".into(), JsonValue::Int(self.sst_id as i64));
+        m.insert("level".into(), JsonValue::Int(self.level as i64));
+        m.insert("filename".into(), JsonValue::String(self.filename.clone()));
+        m.insert(
+            "object_key".into(),
+            JsonValue::String(self.object_key.clone()),
+        );
+        m.insert(
+            "file_size_bytes".into(),
+            JsonValue::Int(self.file_size_bytes as i64),
+        );
+        JsonValue::Object(m)
+    }
+
+    pub fn from_json(v: &JsonValue) -> Result<Self> {
+        let sst_id = v
+            .get("sst_id")
+            .and_then(|x| x.as_u64())
+            .ok_or_else(|| DbError::Corruption("manifest eval_sst missing sst_id".into()))?;
+        let level = v.get("level").and_then(|x| x.as_u64()).unwrap_or(0) as u8;
+        let filename = v
+            .get("filename")
+            .and_then(|x| x.as_str())
+            .ok_or_else(|| DbError::Corruption("manifest eval_sst missing filename".into()))?
+            .to_string();
+        let object_key = v
+            .get("object_key")
+            .and_then(|x| x.as_str())
+            .ok_or_else(|| DbError::Corruption("manifest eval_sst missing object_key".into()))?
+            .to_string();
+        let file_size_bytes = v
+            .get("file_size_bytes")
+            .and_then(|x| x.as_u64())
+            .ok_or_else(|| {
+                DbError::Corruption("manifest eval_sst missing file_size_bytes".into())
+            })?;
+        Ok(Self {
+            sst_id,
+            level,
+            filename,
+            object_key,
+            file_size_bytes,
+        })
+    }
+}
+
+/// Maximum inline segment entries before freezing older entries into an immutable
+/// Iceberg-style manifest partition file (`{prefix}/manifests/part_{epoch}_{nonce}.json`)
+/// so every CAS commit remains O(1) KB even at 1,000,000+ segments!
+const INLINE_MANIFEST_SEGMENTS_LIMIT: usize = 256;
+
+/// Immutable, monotonically versioned object-store manifest snapshot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ObjectStoreManifest {
+    pub epoch: u64,
+    pub parent_epoch: u64,
+    pub flushed_lsn: u64,
+    pub next_segment_id: u64,
+    pub created_ns: u64,
+    pub writer_id: String,
+    /// Unique random per-commit nonce enabling exact ambiguity resolution after lost S3 responses!
+    pub commit_nonce: String,
+    /// Inline delta segments (bounded <= `INLINE_MANIFEST_SEGMENTS_LIMIT` during normal commits).
+    pub segments: Vec<ManifestSegmentEntry>,
+    /// Immutable Iceberg-style sub-manifest partition object keys holding historical segments.
+    pub segment_list_refs: Vec<String>,
+    /// Remote Eval LSM `.tsst` files published alongside columnar segments.
+    pub eval_ssts: Vec<ManifestEvalSstEntry>,
+    /// Deferred GC queue of replaced segments awaiting grace-period expiration before physical delete.
+    pub retired_segments: Vec<RetiredSegmentEntry>,
+}
+
+impl ObjectStoreManifest {
+    pub fn empty(writer_id: impl Into<String>) -> Self {
+        Self {
+            epoch: 0,
+            parent_epoch: 0,
+            flushed_lsn: 0,
+            next_segment_id: 1,
+            created_ns: now_unix_nanos(),
+            writer_id: writer_id.into(),
+            commit_nonce: SpanId::new_random().to_hex(),
+            segments: Vec::new(),
+            segment_list_refs: Vec::new(),
+            eval_ssts: Vec::new(),
+            retired_segments: Vec::new(),
+        }
+    }
+
+    /// Resolve all live segments across immutable `segment_list_refs` partitions AND inline `segments`.
+    pub fn all_segments(&self, store: &dyn ObjectStore) -> Result<Vec<ManifestSegmentEntry>> {
+        if self.segment_list_refs.is_empty() {
+            return Ok(self.segments.clone());
+        }
+        let mut out = Vec::with_capacity(self.segments.len() + self.segment_list_refs.len() * 64);
+        let mut seen = HashSet::new();
+        for part_key in &self.segment_list_refs {
+            let bytes = store.get(part_key)?;
+            let s = std::str::from_utf8(&bytes)
+                .map_err(|_| DbError::Corruption("non-utf8 manifest partition".into()))?;
+            let v = json::parse(s)?;
+            if let Some(arr) = v.as_array() {
+                for sv in arr {
+                    let entry = ManifestSegmentEntry::from_json(sv)?;
+                    if seen.insert(entry.object_key.clone()) {
+                        out.push(entry);
+                    }
+                }
+            }
+        }
+        for entry in &self.segments {
+            if seen.insert(entry.object_key.clone()) {
+                out.push(entry.clone());
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn to_json_bytes(&self) -> Vec<u8> {
+        let mut m = BTreeMap::new();
+        m.insert("epoch".into(), JsonValue::Int(self.epoch as i64));
+        m.insert(
+            "parent_epoch".into(),
+            JsonValue::Int(self.parent_epoch as i64),
+        );
+        m.insert("flushed_lsn".into(), JsonValue::Int(self.flushed_lsn as i64));
+        m.insert(
+            "next_segment_id".into(),
+            JsonValue::Int(self.next_segment_id as i64),
+        );
+        m.insert("created_ns".into(), JsonValue::Int(self.created_ns as i64));
+        m.insert(
+            "writer_id".into(),
+            JsonValue::String(self.writer_id.clone()),
+        );
+        m.insert(
+            "commit_nonce".into(),
+            JsonValue::String(self.commit_nonce.clone()),
+        );
+        m.insert(
+            "segments".into(),
+            JsonValue::Array(self.segments.iter().map(|s| s.to_json()).collect()),
+        );
+        if !self.segment_list_refs.is_empty() {
+            m.insert(
+                "segment_list_refs".into(),
+                JsonValue::Array(
+                    self.segment_list_refs
+                        .iter()
+                        .map(|k| JsonValue::String(k.clone()))
+                        .collect(),
+                ),
+            );
+        }
+        m.insert(
+            "eval_ssts".into(),
+            JsonValue::Array(self.eval_ssts.iter().map(|s| s.to_json()).collect()),
+        );
+        m.insert(
+            "retired_segments".into(),
+            JsonValue::Array(self.retired_segments.iter().map(|r| r.to_json()).collect()),
+        );
+        JsonValue::Object(m).to_canonical_string().into_bytes()
+    }
+
+    pub fn from_json_bytes(bytes: &[u8]) -> Result<Self> {
+        let s = std::str::from_utf8(bytes)
+            .map_err(|_| DbError::Corruption("non-utf8 ObjectStoreManifest".into()))?;
+        let v = json::parse(s)?;
+        let epoch = v
+            .get("epoch")
+            .and_then(|x| x.as_u64())
+            .ok_or_else(|| DbError::Corruption("manifest missing epoch".into()))?;
+        let parent_epoch = v.get("parent_epoch").and_then(|x| x.as_u64()).unwrap_or(0);
+        let flushed_lsn = v.get("flushed_lsn").and_then(|x| x.as_u64()).unwrap_or(0);
+        let next_segment_id = v
+            .get("next_segment_id")
+            .and_then(|x| x.as_u64())
+            .unwrap_or(1);
+        let created_ns = v.get("created_ns").and_then(|x| x.as_u64()).unwrap_or(0);
+        let writer_id = v
+            .get("writer_id")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .to_string();
+        let commit_nonce = v
+            .get("commit_nonce")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .to_string();
+        let segs_arr = v
+            .get("segments")
+            .and_then(|x| x.as_array())
+            .ok_or_else(|| DbError::Corruption("manifest missing segments array".into()))?;
+        let mut segments = Vec::with_capacity(segs_arr.len());
+        for sv in segs_arr {
+            segments.push(ManifestSegmentEntry::from_json(sv)?);
+        }
+        let mut segment_list_refs = Vec::new();
+        if let Some(parr) = v.get("segment_list_refs").and_then(|x| x.as_array()) {
+            for pv in parr {
+                if let Some(k) = pv.as_str() {
+                    segment_list_refs.push(k.to_string());
+                }
+            }
+        }
+        let mut eval_ssts = Vec::new();
+        if let Some(earr) = v.get("eval_ssts").and_then(|x| x.as_array()) {
+            for ev in earr {
+                eval_ssts.push(ManifestEvalSstEntry::from_json(ev)?);
+            }
+        }
+        let mut retired_segments = Vec::new();
+        if let Some(rarr) = v.get("retired_segments").and_then(|x| x.as_array()) {
+            for rv in rarr {
+                retired_segments.push(RetiredSegmentEntry::from_json(rv)?);
+            }
+        }
+        Ok(Self {
+            epoch,
+            parent_epoch,
+            flushed_lsn,
+            next_segment_id,
+            created_ns,
+            writer_id,
+            commit_nonce,
+            segments,
+            segment_list_refs,
+            eval_ssts,
+            retired_segments,
+        })
+    }
+}
+
+/// Manages versioned manifests under `{prefix}/manifests/v{epoch:016}.json` using S3 conditional CAS
+/// plus an O(1) `{prefix}/manifests/_latest` hint pointer with forward `HEAD` probing!
+pub struct ManifestCatalog {
+    store: Arc<dyn ObjectStore>,
+    prefix: String,
+}
+
+impl ManifestCatalog {
+    pub fn new(store: Arc<dyn ObjectStore>, prefix: impl Into<String>) -> Self {
+        let clean = prefix.into().trim_matches('/').to_string();
+        Self {
+            store,
+            prefix: if clean.is_empty() {
+                "trajectdb".into()
+            } else {
+                clean
+            },
+        }
+    }
+
+    pub fn prefix(&self) -> &str {
+        &self.prefix
+    }
+
+    pub fn manifest_key(&self, epoch: u64) -> String {
+        format!("{}/manifests/v{epoch:016}.json", self.prefix)
+    }
+
+    pub fn latest_hint_key(&self) -> String {
+        format!("{}/manifests/_latest", self.prefix)
+    }
+
+    /// Monotonic pruned-epoch floor key (`{prefix}/manifests/_floor`): prevents a heavily stalled
+    /// writer from committing into an already-pruned historical epoch slot (even when `min_age_ns == 0`).
+    pub fn floor_hint_key(&self) -> String {
+        format!("{}/manifests/_floor", self.prefix)
+    }
+
+    pub fn segment_key(&self, segment_id: u64) -> String {
+        let nonce = SpanId::new_random().to_hex();
+        format!("{}/segments/seg_{segment_id:08}_{nonce}.tseg", self.prefix)
+    }
+
+    /// O(1) discovery of the highest committed manifest epoch:
+    /// 1. Reads `{prefix}/manifests/_latest` hint and probes `epoch+1, epoch+2, ...` via cheap `HEAD`
+    ///    (`exists`) until the first miss (zero unbounded S3 `LIST` scans!).
+    /// 2. Falls back to `store.list` ONLY when `_latest` hint is absent or stale beyond probe window.
+    pub fn load_latest(&self) -> Result<Option<ObjectStoreManifest>> {
+        let floor_epoch = self
+            .store
+            .get(&self.floor_hint_key())
+            .ok()
+            .and_then(|b| std::str::from_utf8(&b).ok().and_then(|s| s.trim().parse::<u64>().ok()))
+            .unwrap_or(0);
+        let hint_key = self.latest_hint_key();
+        if let Ok(hint_bytes) = self.store.get(&hint_key)
+            && let Ok(s) = std::str::from_utf8(&hint_bytes)
+            && let Ok(hint_epoch) = s.trim().parse::<u64>()
+            && hint_epoch >= 1
+            && hint_epoch > floor_epoch
+        {
+            let mut best = hint_epoch;
+            if self.store.exists(&self.manifest_key(best))? {
+                // True exponential + binary forward probe (O(log gap) HEADs — zero O(N) S3 LIST!)
+                let mut step = 1u64;
+                while self.store.exists(&self.manifest_key(best + step))? {
+                    best += step;
+                    step = step.saturating_mul(2);
+                }
+                // Binary search within (best, best + step)
+                let mut lo = best;
+                let mut hi = best + step;
+                while lo + 1 < hi {
+                    let mid = lo + (hi - lo) / 2;
+                    if self.store.exists(&self.manifest_key(mid))? {
+                        lo = mid;
+                    } else {
+                        hi = mid;
+                    }
+                }
+                best = lo;
+                let key = self.manifest_key(best);
+                let bytes = self.store.get(&key)?;
+                let manifest = ObjectStoreManifest::from_json_bytes(&bytes)?;
+                if manifest.epoch != best {
+                    return Err(DbError::Corruption(format!(
+                        "manifest epoch mismatch: key '{key}' implies {best}, payload says {}",
+                        manifest.epoch
+                    )));
+                }
+                if best > hint_epoch {
+                    self.advance_latest_hint_monotonic(best);
+                }
+                return Ok(Some(manifest));
+            }
+        }
+
+        // Cold-start / pruned-hint / legacy bucket fallback: discover via LIST and seed `_latest` hint!
+        let dir_prefix = format!("{}/manifests/", self.prefix);
+        let keys = self.store.list(&dir_prefix)?;
+        let mut best: Option<(u64, String)> = None;
+        for k in keys {
+            if let Some(ep) = parse_manifest_epoch(&k)
+                && best.as_ref().is_none_or(|(b, _)| ep > *b)
+            {
+                best = Some((ep, k));
+            }
+        }
+        let Some((expected_epoch, key)) = best else {
+            return Ok(None);
+        };
+        let bytes = self.store.get(&key)?;
+        let manifest = ObjectStoreManifest::from_json_bytes(&bytes)?;
+        if manifest.epoch != expected_epoch {
+            return Err(DbError::Corruption(format!(
+                "manifest epoch mismatch: key '{key}' implies {expected_epoch}, payload says {}",
+                manifest.epoch
+            )));
+        }
+        self.advance_latest_hint_monotonic(expected_epoch);
+        Ok(Some(manifest))
+    }
+
+    fn advance_latest_hint_monotonic(&self, epoch: u64) {
+        let hint_key = self.latest_hint_key();
+        let cur_latest = self
+            .store
+            .get(&hint_key)
+            .ok()
+            .and_then(|b| std::str::from_utf8(&b).ok().and_then(|s| s.trim().parse::<u64>().ok()))
+            .unwrap_or(0);
+        if epoch > cur_latest {
+            let _ = self.store.put(&hint_key, epoch.to_string().as_bytes());
+        }
+    }
+
+    /// Prune historical `v{epoch}.json` manifests beyond the most recent `keep_last_n`
+    /// whose `created_ns + min_age_ns <= now_ns`, AND safely garbage-collect expired unreferenced
+    /// `part_{epoch}_{nonce}.json` manifest partition files (Iceberg orphan-file rule: NEVER deletes
+    /// any partition with `part_epoch >= oldest_surviving_epoch`, nor if any surviving manifest failed to load!).
+    ///
+    /// Persists `_floor = oldest_surviving_epoch - 1` STRICTLY BEFORE deleting any `v*.json` file
+    /// so stalled writers can never race into a pruned epoch slot.
+    pub fn prune_manifests(&self, keep_last_n: usize, min_age_ns: u64) -> Result<usize> {
+        let keep_last_n = keep_last_n.max(1);
+        let dir_prefix = format!("{}/manifests/", self.prefix);
+        let keys = self.store.list(&dir_prefix)?;
+        let mut epochs: Vec<(u64, String)> = Vec::new();
+        let mut part_keys: Vec<(u64, String)> = Vec::new();
+        for k in keys {
+            if let Some(ep) = parse_manifest_epoch(&k) {
+                epochs.push((ep, k));
+            } else if let Some(pep) = parse_part_epoch(&k) {
+                part_keys.push((pep, k));
+            }
+        }
+        epochs.sort_by_key(|(ep, _)| *ep);
+        let now_ns = now_unix_nanos();
+        let cutoff = epochs.len().saturating_sub(keep_last_n);
+        let mut pruned = 0usize;
+        let mut live_refs: HashSet<String> = HashSet::new();
+        let mut oldest_surviving_epoch: Option<u64> = None;
+        let mut all_surviving_loaded = true;
+        let mut to_delete_manifests: Vec<(u64, String)> = Vec::new();
+
+        // Pass 1: Determine surviving set and candidates WITHOUT deleting any `v*.json` files yet!
+        for (idx, (ep, key)) in epochs.iter().enumerate() {
+            let loaded_manifest = self
+                .store
+                .get(key)
+                .ok()
+                .and_then(|bytes| ObjectStoreManifest::from_json_bytes(&bytes).ok());
+            let should_delete = idx < cutoff
+                && match (&loaded_manifest, min_age_ns) {
+                    (_, 0) => true,
+                    (Some(m), _) => m.created_ns.saturating_add(min_age_ns) <= now_ns,
+                    (None, _) => false,
+                };
+            if should_delete {
+                to_delete_manifests.push((*ep, key.clone()));
+            } else {
+                oldest_surviving_epoch = Some(match oldest_surviving_epoch {
+                    Some(cur) => cur.min(*ep),
+                    None => *ep,
+                });
+                if let Some(m) = loaded_manifest {
+                    for r in m.segment_list_refs {
+                        live_refs.insert(r);
+                    }
+                } else {
+                    all_surviving_loaded = false;
+                }
+            }
+        }
+
+        // Persist monotonic `_floor = oldest_surviving_epoch - 1` STRICTLY BEFORE deleting ANY
+        // `v*.json` files so stalled writers targeting pruned epochs are immediately rejected!
+        if !to_delete_manifests.is_empty()
+            && let Some(oldest_ep) = oldest_surviving_epoch
+        {
+            let prev_floor = self
+                .store
+                .get(&self.floor_hint_key())
+                .ok()
+                .and_then(|b| std::str::from_utf8(&b).ok().and_then(|s| s.trim().parse::<u64>().ok()))
+                .unwrap_or(0);
+            let new_floor = prev_floor.max(oldest_ep.saturating_sub(1));
+            if new_floor > prev_floor {
+                self.store
+                    .put(&self.floor_hint_key(), new_floor.to_string().as_bytes())?;
+            }
+        }
+
+        // Pass 2: Now that `_floor` is durable, delete pruned `v*.json` manifests.
+        for (_ep, key) in to_delete_manifests {
+            if self.store.delete(&key).is_ok() {
+                pruned += 1;
+            }
+        }
+
+        // Iceberg-safe orphan partition GC:
+        // Only delete unreferenced `part_{epoch}_{nonce}.json` when:
+        // 1. ALL surviving manifests loaded cleanly (so `live_refs` is 100% complete), AND
+        // 2. `part_epoch < oldest_surviving_epoch` (so pre-commit in-flight writers targeting
+        //    `latest_epoch + 1` or any epoch >= oldest_surviving_epoch can NEVER be raced!).
+        if all_surviving_loaded
+            && let Some(oldest_ep) = oldest_surviving_epoch
+        {
+            for (pep, pk) in part_keys {
+                if pep < oldest_ep && !live_refs.contains(&pk) && self.store.delete(&pk).is_ok() {
+                    pruned += 1;
+                }
+            }
+        }
+        Ok(pruned)
+    }
+
+    /// Atomically commit `manifest` at `manifest.epoch` using conditional `put_if_none_match`.
+    /// On HTTP 412 OR ambiguous transport/5xx error (lost response!), reads back `manifest_key(epoch)`
+    /// and verifies `commit_nonce` so a lost response is NEVER misclassified as a lost race!
+    /// Refuses stale epochs at or below `_floor` or `_latest` so a stalled writer can NEVER commit
+    /// into an already-pruned or already-committed epoch slot.
+    pub fn try_commit(&self, manifest: &ObjectStoreManifest) -> Result<bool> {
+        if manifest.epoch == 0 {
+            return Err(DbError::InvalidArgument(
+                "manifest epoch must be >= 1".into(),
+            ));
+        }
+        // Guard against stalled writers reusing an already-pruned or superseded epoch slot!
+        if let Ok(b) = self.store.get(&self.floor_hint_key())
+            && let Ok(s) = std::str::from_utf8(&b)
+            && let Ok(floor_ep) = s.trim().parse::<u64>()
+            && manifest.epoch <= floor_ep
+        {
+            return Ok(false);
+        }
+        if let Ok(b) = self.store.get(&self.latest_hint_key())
+            && let Ok(s) = std::str::from_utf8(&b)
+            && let Ok(latest_ep) = s.trim().parse::<u64>()
+            && manifest.epoch <= latest_ep
+        {
+            return Ok(false);
+        }
+        let key = self.manifest_key(manifest.epoch);
+        let bytes = manifest.to_json_bytes();
+        let committed = match self.store.put_if_none_match(&key, &bytes) {
+            Ok(true) => true,
+            Ok(false) => {
+                // Verify whether OUR commit_nonce actually landed (e.g., proxy/retry ambiguity)
+                !manifest.commit_nonce.is_empty()
+                    && self
+                        .store
+                        .get(&key)
+                        .ok()
+                        .and_then(|b| ObjectStoreManifest::from_json_bytes(&b).ok())
+                        .is_some_and(|existing| existing.commit_nonce == manifest.commit_nonce)
+            }
+            Err(e) => {
+                // Ambiguous transport/5xx error: read back key to determine exact outcome!
+                if !manifest.commit_nonce.is_empty()
+                    && let Ok(existing_bytes) = self.store.get(&key)
+                    && let Ok(existing) = ObjectStoreManifest::from_json_bytes(&existing_bytes)
+                {
+                    existing.commit_nonce == manifest.commit_nonce
+                } else {
+                    return Err(e);
+                }
+            }
+        };
+        if committed {
+            // Never regress `_latest` if a concurrent higher epoch already updated it!
+            self.advance_latest_hint_monotonic(manifest.epoch);
+        }
+        Ok(committed)
+    }
+
+    /// Atomically append newly uploaded remote segments using a CAS retry loop.
+    pub fn append_segments_cas(
+        &self,
+        writer_id: &str,
+        new_segments: &[ManifestSegmentEntry],
+        flushed_lsn: u64,
+        max_retries: usize,
+    ) -> Result<ObjectStoreManifest> {
+        self.append_entries_cas(writer_id, new_segments, &[], flushed_lsn, max_retries)
+    }
+
+    /// Freeze inline segments into an immutable sub-manifest partition object if inline length exceeds limit.
+    fn maybe_partition_segments(
+        &self,
+        next_epoch: u64,
+        mut segments: Vec<ManifestSegmentEntry>,
+        mut refs: Vec<String>,
+    ) -> Result<(Vec<ManifestSegmentEntry>, Vec<String>)> {
+        if segments.len() > INLINE_MANIFEST_SEGMENTS_LIMIT {
+            let nonce = SpanId::new_random().to_hex();
+            let part_key = format!(
+                "{}/manifests/part_{next_epoch:016}_{nonce}.json",
+                self.prefix
+            );
+            let bytes = JsonValue::Array(segments.iter().map(|s| s.to_json()).collect())
+                .to_canonical_string()
+                .into_bytes();
+            self.store.put(&part_key, &bytes)?;
+            refs.push(part_key);
+            segments.clear();
+        }
+        Ok((segments, refs))
+    }
+
+    /// Atomically append newly uploaded remote `.tseg` segments AND Eval LSM `.tsst` entries via CAS.
+    pub fn append_entries_cas(
+        &self,
+        writer_id: &str,
+        new_segments: &[ManifestSegmentEntry],
+        new_eval_ssts: &[ManifestEvalSstEntry],
+        flushed_lsn: u64,
+        max_retries: usize,
+    ) -> Result<ObjectStoreManifest> {
+        for _attempt in 0..max_retries.max(1) {
+            let base = self
+                .load_latest()?
+                .unwrap_or_else(|| ObjectStoreManifest::empty(writer_id));
+            let mut merged = base.segments.clone();
+            let existing_keys: HashSet<&str> =
+                base.segments.iter().map(|s| s.object_key.as_str()).collect();
+            let mut next_seg_id = base.next_segment_id;
+            let mut max_lsn = base.flushed_lsn.max(flushed_lsn);
+            for ns in new_segments {
+                if !existing_keys.contains(ns.object_key.as_str()) {
+                    merged.push(ns.clone());
+                }
+                next_seg_id = next_seg_id.max(ns.segment_id + 1);
+                max_lsn = max_lsn.max(ns.max_lsn);
+            }
+            let (inline_segs, seg_refs) =
+                self.maybe_partition_segments(base.epoch + 1, merged, base.segment_list_refs)?;
+            let mut merged_eval = base.eval_ssts.clone();
+            let existing_eval_keys: HashSet<&str> =
+                base.eval_ssts.iter().map(|s| s.object_key.as_str()).collect();
+            for es in new_eval_ssts {
+                if !existing_eval_keys.contains(es.object_key.as_str()) {
+                    merged_eval.push(es.clone());
+                }
+            }
+            let next = ObjectStoreManifest {
+                epoch: base.epoch + 1,
+                parent_epoch: base.epoch,
+                flushed_lsn: max_lsn,
+                next_segment_id: next_seg_id,
+                created_ns: now_unix_nanos(),
+                writer_id: writer_id.to_string(),
+                commit_nonce: SpanId::new_random().to_hex(),
+                segments: inline_segs,
+                segment_list_refs: seg_refs,
+                eval_ssts: merged_eval,
+                retired_segments: base.retired_segments,
+            };
+            if self.try_commit(&next)? {
+                return Ok(next);
+            }
+        }
+        Err(DbError::Storage(format!(
+            "manifest CAS append exceeded {max_retries} retries due to contention"
+        )))
+    }
+
+    /// Atomically replace/retire `remove_keys` in the latest `ObjectStoreManifest` (handling both
+    /// inline `segments` and Iceberg `segment_list_refs` partitions) and add `add_segments` via
+    /// conditional CAS, recording retired keys in `retired_segments`.
+    ///
+    /// Preserves the base manifest's `writer_id` when `writer_id_override` is `None` or empty so
+    /// single-writer WAL prefix isolation remains intact across GDPR rewrites.
+    pub fn replace_segments_cas(
+        &self,
+        writer_id_override: Option<&str>,
+        remove_keys: &[String],
+        add_segments: &[ManifestSegmentEntry],
+        flushed_lsn: u64,
+        max_retries: usize,
+    ) -> Result<ObjectStoreManifest> {
+        let remove_set: HashSet<&str> = remove_keys.iter().map(|s| s.as_str()).collect();
+        for _attempt in 0..max_retries.max(1) {
+            let Some(base) = self.load_latest()? else {
+                return Err(DbError::NotFound(format!(
+                    "ObjectStoreManifest not found under prefix '{}'",
+                    self.prefix
+                )));
+            };
+            let next_epoch = base.epoch + 1;
+            let now_ns = now_unix_nanos();
+            let mut kept_part_refs: Vec<String> = Vec::with_capacity(base.segment_list_refs.len());
+            let mut inline_candidates: Vec<ManifestSegmentEntry> = Vec::new();
+            for part_key in &base.segment_list_refs {
+                let raw = self.store.get(part_key)?;
+                let part_segs = parse_segment_list_bytes(&raw)?;
+                let touched = part_segs
+                    .iter()
+                    .any(|s| remove_set.contains(s.object_key.as_str()));
+                if !touched {
+                    kept_part_refs.push(part_key.clone());
+                } else {
+                    for s in part_segs {
+                        if !remove_set.contains(s.object_key.as_str()) {
+                            inline_candidates.push(s);
+                        }
+                    }
+                }
+            }
+            for s in base.segments {
+                if !remove_set.contains(s.object_key.as_str()) {
+                    inline_candidates.push(s);
+                }
+            }
+            let existing_keys: HashSet<String> = inline_candidates
+                .iter()
+                .map(|s| s.object_key.clone())
+                .collect();
+            let mut next_seg_id = base.next_segment_id;
+            let mut max_lsn = base.flushed_lsn.max(flushed_lsn);
+            for ns in add_segments {
+                if !existing_keys.contains(&ns.object_key) {
+                    inline_candidates.push(ns.clone());
+                }
+                next_seg_id = next_seg_id.max(ns.segment_id + 1);
+                max_lsn = max_lsn.max(ns.max_lsn);
+            }
+            let (inline_segs, seg_refs) =
+                self.maybe_partition_segments(next_epoch, inline_candidates, kept_part_refs)?;
+            let mut next_retired = base.retired_segments;
+            let existing_retired: HashSet<String> =
+                next_retired.iter().map(|r| r.object_key.clone()).collect();
+            for rk in remove_keys {
+                if !existing_retired.contains(rk) {
+                    next_retired.push(RetiredSegmentEntry {
+                        object_key: rk.clone(),
+                        retired_at_ns: now_ns,
+                        retired_at_epoch: next_epoch,
+                    });
+                }
+            }
+            let writer_id = writer_id_override
+                .filter(|w| !w.is_empty())
+                .unwrap_or(&base.writer_id)
+                .to_string();
+            let next = ObjectStoreManifest {
+                epoch: next_epoch,
+                parent_epoch: base.epoch,
+                flushed_lsn: max_lsn,
+                next_segment_id: next_seg_id,
+                created_ns: now_ns,
+                writer_id,
+                commit_nonce: SpanId::new_random().to_hex(),
+                segments: inline_segs,
+                segment_list_refs: seg_refs,
+                eval_ssts: base.eval_ssts,
+                retired_segments: next_retired,
+            };
+            if self.try_commit(&next)? {
+                return Ok(next);
+            }
+        }
+        Err(DbError::Storage(format!(
+            "manifest CAS replace_segments exceeded {max_retries} retries due to contention"
+        )))
+    }
+}
+
+fn parse_segment_list_bytes(raw: &[u8]) -> Result<Vec<ManifestSegmentEntry>> {
+    let text = std::str::from_utf8(raw)
+        .map_err(|e| DbError::Corruption(format!("manifest partition utf8: {e}")))?;
+    let v = json::parse(text)?;
+    let arr = v
+        .as_array()
+        .ok_or_else(|| DbError::Corruption("manifest partition must be JSON array".into()))?;
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        out.push(ManifestSegmentEntry::from_json(item)?);
+    }
+    Ok(out)
+}
+
+fn parse_part_epoch(key: &str) -> Option<u64> {
+    let fname = key.rsplit('/').next()?;
+    let rest = fname.strip_prefix("part_")?.strip_suffix(".json")?;
+    let epoch_str = rest.split('_').next()?;
+    epoch_str.parse::<u64>().ok()
+}
+
+fn parse_manifest_epoch(key: &str) -> Option<u64> {
+    let fname = key.rsplit('/').next()?;
+    let inner = fname.strip_prefix('v')?.strip_suffix(".json")?;
+    inner.parse::<u64>().ok()
+}
+
+#[derive(Debug, Clone)]
+pub struct CompactionReport {
+    pub committed: bool,
+    pub cas_conflict: bool,
+    pub base_epoch: u64,
+    pub new_epoch: Option<u64>,
+    pub input_segments: usize,
+    pub compacted_rows: usize,
+    pub output_key: Option<String>,
+    pub retired_keys: Vec<String>,
+}
+
+/// Handle to a running continuous stateless compaction + deferred GC + manifest pruning daemon.
+pub struct CompactorDaemonHandle {
+    stop: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl CompactorDaemonHandle {
+    pub fn stop(&self) {
+        self.stop.store(true, Ordering::Release);
+    }
+
+    pub fn join(mut self) {
+        self.stop();
+        if let Some(h) = self.thread.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+impl Drop for CompactorDaemonHandle {
+    fn drop(&mut self) {
+        self.stop();
+        if let Some(h) = self.thread.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+/// Maximum entries held in the compaction sliding dedup window (`~16 MiB` hard ceiling
+/// regardless of total compaction row count at petabyte scale).
+const DEFAULT_DEDUP_WINDOW_CAP: usize = 262_144;
+
+/// Callback returning `true` when immutable segment `segment_id` is pinned by an active
+/// Copy-on-Write branch and MUST NOT be compacted away or deleted by garbage collection.
+pub type SegmentPinChecker = Arc<dyn Fn(u64) -> bool + Send + Sync>;
+
+/// Parse a numeric `segment_id` from a canonical remote segment key (`.../seg_00000007_nonce.tseg`
+/// or `.../seg_00000007.tseg` or `.../seg_00000007.ctseg`).
+fn parse_segment_id_from_key(object_key: &str) -> Option<u64> {
+    let fname = object_key.rsplit('/').next().unwrap_or(object_key);
+    let rest = fname.strip_prefix("seg_")?;
+    let digits_end = rest
+        .bytes()
+        .take_while(|b| b.is_ascii_digit())
+        .count();
+    if digits_end == 0 {
+        return None;
+    }
+    rest[..digits_end].parse::<u64>().ok()
+}
+
+/// Independent stateless distributed compaction worker operating purely over `ObjectStore` + scratch dir.
+pub struct StatelessCompactor {
+    pub worker_id: String,
+    store: Arc<dyn ObjectStore>,
+    catalog: ManifestCatalog,
+    scratch_dir: PathBuf,
+    key_ring: Option<KeyRing>,
+    pub target_segment_rows: u64,
+    /// Time bucket width (nanoseconds) for zonemap-preserving tiered compaction (default 1 hour).
+    pub time_bucket_ns: u64,
+    /// Tombstone retention TTL (nanoseconds relative to the manifest's max `start_ns`, default 7 days).
+    /// When uncompacted time buckets exist in the manifest, winning tombstones younger than this TTL
+    /// are retained as compact tombstone rows so older versions in other buckets NEVER resurrect!
+    pub tombstone_ttl_ns: u64,
+    /// Hard upper bound on sliding dedup window entries (consecutive duplicates are always caught in O(1)).
+    dedup_window_cap: usize,
+    /// Optional CoW branch GC pin guard preventing deletion of immutable segments pinned by live branches.
+    segment_pin_checker: Option<SegmentPinChecker>,
+}
+
+/// Default cross-bucket LWW tombstone retention window (7 days in nanoseconds).
+pub const DEFAULT_TOMBSTONE_TTL_NS: u64 = 7 * 86_400 * 1_000_000_000;
+
+impl StatelessCompactor {
+    pub fn new(
+        worker_id: impl Into<String>,
+        store: Arc<dyn ObjectStore>,
+        prefix: impl Into<String>,
+        scratch_dir: impl AsRef<Path>,
+        encryption_key: Option<[u8; 32]>,
+    ) -> Result<Self> {
+        Self::new_with_keyring(
+            worker_id,
+            store,
+            prefix,
+            scratch_dir,
+            KeyRing::from_optional_key(encryption_key),
+        )
+    }
+
+    pub fn new_with_keyring(
+        worker_id: impl Into<String>,
+        store: Arc<dyn ObjectStore>,
+        prefix: impl Into<String>,
+        scratch_dir: impl AsRef<Path>,
+        key_ring: Option<KeyRing>,
+    ) -> Result<Self> {
+        fs::create_dir_all(scratch_dir.as_ref())?;
+        let catalog = ManifestCatalog::new(store.clone(), prefix);
+        Ok(Self {
+            worker_id: worker_id.into(),
+            store,
+            catalog,
+            scratch_dir: scratch_dir.as_ref().to_path_buf(),
+            key_ring,
+            target_segment_rows: 131_072,
+            time_bucket_ns: 3_600_000_000_000, // 1 hour
+            tombstone_ttl_ns: DEFAULT_TOMBSTONE_TTL_NS,
+            dedup_window_cap: DEFAULT_DEDUP_WINDOW_CAP,
+            segment_pin_checker: None,
+        })
+    }
+
+    /// Attach a Copy-on-Write branch segment pin checker so compaction and deferred GC NEVER
+    /// retire or delete any immutable `.tseg`/`.ctseg` segment pinned by a live branch.
+    pub fn with_segment_pin_checker(mut self, checker: SegmentPinChecker) -> Self {
+        self.segment_pin_checker = Some(checker);
+        self
+    }
+
+    /// Update or clear the Copy-on-Write branch segment pin checker.
+    pub fn set_segment_pin_checker(&mut self, checker: Option<SegmentPinChecker>) {
+        self.segment_pin_checker = checker;
+    }
+
+    #[inline]
+    fn is_segment_pinned(&self, segment_id: u64) -> bool {
+        self.segment_pin_checker
+            .as_ref()
+            .is_some_and(|check| check(segment_id))
+    }
+
+    #[inline]
+    fn is_object_key_pinned(&self, object_key: &str) -> bool {
+        self.segment_pin_checker.as_ref().is_some_and(|check| {
+            parse_segment_id_from_key(object_key).is_some_and(|sid| check(sid))
+        })
+    }
+
+    pub fn catalog(&self) -> &ManifestCatalog {
+        &self.catalog
+    }
+
+    /// Spawn a continuous background compaction + deferred GC + manifest pruning daemon loop!
+    pub fn spawn_daemon(
+        self: Arc<Self>,
+        interval: Duration,
+        gc_grace_ns: u64,
+        keep_manifests: usize,
+        max_segments: usize,
+        max_rows: usize,
+    ) -> CompactorDaemonHandle {
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = stop.clone();
+        let thread = thread::spawn(move || {
+            let sleep_step = Duration::from_millis(100);
+            while !stop_bg.load(Ordering::Acquire) {
+                let _ = self.compact_with_retry(max_segments, max_rows, 4);
+                let _ = self.gc_retired_segments(gc_grace_ns);
+                let _ = self.catalog.prune_manifests(keep_manifests, gc_grace_ns);
+
+                let mut slept = Duration::ZERO;
+                while slept < interval && !stop_bg.load(Ordering::Acquire) {
+                    let chunk = (interval - slept).min(sleep_step);
+                    thread::sleep(chunk);
+                    slept += chunk;
+                }
+            }
+        });
+        CompactorDaemonHandle {
+            stop,
+            thread: Some(thread),
+        }
+    }
+
+    /// Execute one atomic CAS compaction round with time-bucketed size-tiered selection and DEFERRED GC:
+    /// 1. Read latest manifest (`base_epoch`)
+    /// 2. Pick up to `max_segments` small segments (`<= max_rows` combined), preferring same time bucket
+    ///    so compaction preserves tight time-range zonemaps (falling back to adjacent small segments)
+    /// 3. Merge into one compacted row-group `.tseg` and upload under a globally unique object key
+    /// 4. Atomically commit `base_epoch + 1` (moving replaced keys into `retired_segments` tombstone queue!)
+    /// 5. ONLY if `try_commit` conclusively reports `Ok(false)` (a DIFFERENT `commit_nonce` won),
+    ///    delete our unreferenced orphan output `.tseg`! On ambiguous error, leave orphan for GC (zero data loss!).
+    pub fn compact_once(&self, max_segments: usize, max_rows: usize) -> Result<CompactionReport> {
+        let Some(base) = self.catalog.load_latest()? else {
+            return Ok(CompactionReport {
+                committed: false,
+                cas_conflict: false,
+                base_epoch: 0,
+                new_epoch: None,
+                input_segments: 0,
+                compacted_rows: 0,
+                output_key: None,
+                retired_keys: Vec::new(),
+            });
+        };
+
+        // Resolve full segment set across Iceberg-style partition refs + inline delta
+        let all_base_segments = base.all_segments(self.store.as_ref())?;
+        // Group candidate small segments by time bucket to preserve tight zonemaps; pick the
+        // bucket with the most small segments (>= 2), else fall back to time-ordered small segments.
+        let mut small: Vec<ManifestSegmentEntry> = all_base_segments
+            .iter()
+            .filter(|s| {
+                s.row_count < self.target_segment_rows && !self.is_segment_pinned(s.segment_id)
+            })
+            .cloned()
+            .collect();
+        small.sort_by_key(|s| (s.min_start_ns, s.row_count, s.segment_id));
+
+        let bucket_ns = self.time_bucket_ns.max(1);
+        let mut buckets: BTreeMap<u64, Vec<ManifestSegmentEntry>> = BTreeMap::new();
+        for seg in &small {
+            buckets.entry(seg.min_start_ns / bucket_ns).or_default().push(seg.clone());
+        }
+        let candidates: Vec<ManifestSegmentEntry> = buckets
+            .into_values()
+            .filter(|b| b.len() >= 2)
+            .max_by_key(|b| b.len())
+            .unwrap_or(small);
+
+        let mut selected: Vec<ManifestSegmentEntry> = Vec::new();
+        let mut selected_rows = 0usize;
+        for seg in candidates {
+            if !selected.is_empty()
+                && (selected.len() >= max_segments
+                    || selected_rows.saturating_add(seg.row_count as usize) > max_rows)
+            {
+                break;
+            }
+            selected_rows = selected_rows.saturating_add(seg.row_count as usize);
+            selected.push(seg);
+        }
+        if selected.len() < 2 {
+            return Ok(CompactionReport {
+                committed: false,
+                cas_conflict: false,
+                base_epoch: base.epoch,
+                new_epoch: None,
+                input_segments: 0,
+                compacted_rows: 0,
+                output_key: None,
+                retired_keys: Vec::new(),
+            });
+        }
+
+        // Bounded streaming K-way row-group min-heap merge across sorted input segments:
+        // pulls at most ONE compressed row group per input segment at a time (never loads all
+        // input segments simultaneously into memory!), aligns per-trace `trace_proj` sort keys
+        // with `ColumnarSegment::write`, deduplicates `(trace_id, span_id)` in strictly bounded
+        // memory (O(1) `last_key` + bounded sliding window), and flushes bounded `.tseg` chunks!
+        use std::collections::{BinaryHeap, HashMap, VecDeque};
+
+        #[inline]
+        fn span_proj_key(sp: &crate::model::span::Span) -> &str {
+            sp.attributes
+                .get("project_id")
+                .or_else(|| sp.attributes.get("org_id"))
+                .or_else(|| sp.attributes.get("workspace_id"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+        }
+
+        struct SegRgCursor {
+            seg: ColumnarSegment,
+            rg_indices: VecDeque<u32>,
+            legacy_done: bool,
+            emitted_ord: usize,
+            last_trace: Option<(crate::model::ids::TraceId, String)>,
+            buf: VecDeque<(String, crate::model::span::Span)>,
+        }
+        impl SegRgCursor {
+            fn refill_from_spans(&mut self, spans: Vec<crate::model::span::Span>) {
+                if spans.is_empty() {
+                    return;
+                }
+                // Match `ColumnarSegment::write`'s exact per-trace `trace_proj` sort key so
+                // untagged spans inside a tagged trace stay monotonically sorted in the heap!
+                let mut trace_proj: HashMap<crate::model::ids::TraceId, String> =
+                    HashMap::with_capacity(spans.len() / 4 + 1);
+                if let Some((prev_tid, prev_proj)) = &self.last_trace
+                    && !prev_proj.is_empty()
+                {
+                    trace_proj.insert(*prev_tid, prev_proj.clone());
+                }
+                for s in &spans {
+                    let pk = span_proj_key(s);
+                    trace_proj
+                        .entry(s.trace_id)
+                        .and_modify(|cur| {
+                            if cur.is_empty() && !pk.is_empty() {
+                                *cur = pk.to_string();
+                            }
+                        })
+                        .or_insert_with(|| pk.to_string());
+                }
+                if let Some(last_sp) = spans.last() {
+                    let lp = trace_proj
+                        .get(&last_sp.trace_id)
+                        .cloned()
+                        .unwrap_or_default();
+                    self.last_trace = Some((last_sp.trace_id, lp));
+                }
+                for sp in spans {
+                    let proj = trace_proj.get(&sp.trace_id).cloned().unwrap_or_default();
+                    self.buf.push_back((proj, sp));
+                }
+            }
+
+            fn next_span(&mut self) -> Result<Option<(String, crate::model::span::Span, usize)>> {
+                if self.buf.is_empty() {
+                    if self.seg.has_row_groups() {
+                        if let Some(rg_idx) = self.rg_indices.pop_front() {
+                            let spans = self.seg.read_row_group(rg_idx)?;
+                            self.refill_from_spans(spans);
+                        }
+                    } else if !self.legacy_done {
+                        self.legacy_done = true;
+                        let spans = self.seg.read_all_spans()?;
+                        self.refill_from_spans(spans);
+                    }
+                }
+                Ok(self.buf.pop_front().map(|(proj, sp)| {
+                    let ord = self.emitted_ord;
+                    self.emitted_ord += 1;
+                    (proj, sp, ord)
+                }))
+            }
+        }
+        #[inline]
+        fn json_val_is_deleted(val: &JsonValue) -> bool {
+            match val {
+                JsonValue::Bool(b) => *b,
+                JsonValue::Int(i) => *i != 0,
+                JsonValue::Float(f) => *f != 0.0,
+                JsonValue::String(s) => {
+                    let t = s.trim();
+                    t.eq_ignore_ascii_case("true") || t == "1"
+                }
+                _ => false,
+            }
+        }
+
+        #[inline]
+        fn span_lww_version(sp: &crate::model::span::Span) -> u64 {
+            sp.attributes
+                .get("_version")
+                .and_then(|v| v.as_u64())
+                .or_else(|| sp.attributes.get("_peerdb_version").and_then(|v| v.as_u64()))
+                .unwrap_or(0)
+        }
+
+        #[inline]
+        fn span_is_deleted(sp: &crate::model::span::Span) -> bool {
+            sp.attributes
+                .get("is_deleted")
+                .or_else(|| sp.attributes.get("_peerdb_is_deleted"))
+                .is_some_and(json_val_is_deleted)
+        }
+
+        #[inline]
+        fn extract_attr_scope_from_cols(
+            row_id: u32,
+            col_proj: Option<&crate::storage::attr_store::DecodedAttrColumn>,
+            col_tenant: Option<&crate::storage::attr_store::DecodedAttrColumn>,
+            col_org: Option<&crate::storage::attr_store::DecodedAttrColumn>,
+            col_ws: Option<&crate::storage::attr_store::DecodedAttrColumn>,
+        ) -> String {
+            for col in [col_proj, col_tenant, col_org, col_ws].into_iter().flatten() {
+                if let Some(val) = col.get_row(row_id) {
+                    match val {
+                        JsonValue::String(s) if !s.trim().is_empty() => {
+                            return s.trim().to_string();
+                        }
+                        JsonValue::Int(i) => return i.to_string(),
+                        _ => {}
+                    }
+                }
+            }
+            String::new()
+        }
+
+        #[derive(Eq, PartialEq)]
+        struct MergeHeapEntry {
+            primary_project: String,
+            trace_id: crate::model::ids::TraceId,
+            start_ns: u64,
+            span_id: SpanId,
+            tenant_scope: String,
+            raw_span_id: Option<String>,
+            version: u64,
+            is_deleted: bool,
+            segment_id: u64,
+            row_ord: usize,
+            cursor_idx: usize,
+        }
+        impl Ord for MergeHeapEntry {
+            fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+                // Reverse for min-heap matching `.tseg` physical sort order
+                // `(trace_proj ASC, trace_id ASC, start_ns ASC, span_id ASC)`,
+                // partitioning distinct `SpanLwwKey`s (`tenant_scope`, `raw_span_id`) cleanly,
+                // and breaking duplicate `SpanLwwKey` ties by `lww_winner_replaces` order
+                // (`version DESC, is_deleted DESC, segment_id DESC, row_ord DESC`)!
+                other
+                    .primary_project
+                    .cmp(&self.primary_project)
+                    .then_with(|| other.trace_id.cmp(&self.trace_id))
+                    .then_with(|| other.start_ns.cmp(&self.start_ns))
+                    .then_with(|| other.span_id.cmp(&self.span_id))
+                    .then_with(|| other.tenant_scope.cmp(&self.tenant_scope))
+                    .then_with(|| other.raw_span_id.cmp(&self.raw_span_id))
+                    .then_with(|| self.version.cmp(&other.version))
+                    .then_with(|| self.is_deleted.cmp(&other.is_deleted))
+                    .then_with(|| self.segment_id.cmp(&other.segment_id))
+                    .then_with(|| self.row_ord.cmp(&other.row_ord))
+                    .then_with(|| other.cursor_idx.cmp(&self.cursor_idx))
+            }
+        }
+        impl PartialOrd for MergeHeapEntry {
+            fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+                Some(self.cmp(other))
+            }
+        }
+
+        let mut cursors: Vec<SegRgCursor> = Vec::with_capacity(selected.len());
+        let mut cursor_seg_ids: Vec<u64> = Vec::with_capacity(selected.len());
+        let mut min_lsn = u64::MAX;
+        let mut max_lsn = 0u64;
+        for entry in &selected {
+            let remote_seg = ColumnarSegment::open_remote_with_keyring(
+                self.scratch_dir.join(&entry.filename),
+                entry.object_key.clone(),
+                entry.file_size_bytes,
+                self.store.clone(),
+                self.key_ring.clone(),
+            )?;
+            min_lsn = min_lsn.min(remote_seg.zonemap.min_lsn);
+            max_lsn = max_lsn.max(entry.max_lsn).max(remote_seg.zonemap.max_lsn);
+            let rg_indices: VecDeque<u32> = if remote_seg.has_row_groups() {
+                let mut rgs: Vec<u32> = remote_seg
+                    .read_row_group_dir()?
+                    .into_iter()
+                    .map(|rg| rg.rg_idx)
+                    .collect();
+                rgs.sort_unstable();
+                rgs.into_iter().collect()
+            } else {
+                VecDeque::new()
+            };
+            cursors.push(SegRgCursor {
+                seg: remote_seg,
+                rg_indices,
+                legacy_done: false,
+                emitted_ord: 0,
+                last_trace: None,
+                buf: VecDeque::new(),
+            });
+            cursor_seg_ids.push(entry.segment_id);
+        }
+        if min_lsn == u64::MAX {
+            min_lsn = 0;
+        }
+
+        // Global O(1)-per-span LWW winner index across the compaction batch (ONLY allocated when
+        // input segments actually contain LWW attributes `_version` / `_peerdb_version` /
+        // `is_deleted` / `_peerdb_is_deleted`, so non-LWW compactions pay ZERO extra RAM!).
+        // Guarantees exact LWW deduplication & tombstone suppression EVEN WHEN `start_ns` changes
+        // across versions and rows are non-adjacent in merge sort order or span chunk boundaries!
+        let lww_probe_keys = [
+            "_version".to_string(),
+            "_peerdb_version".to_string(),
+            "is_deleted".to_string(),
+            "_peerdb_is_deleted".to_string(),
+        ];
+        let mut seg_lww_probe = Vec::with_capacity(cursors.len());
+        let mut has_any_lww = false;
+        for c in &cursors {
+            let probed = c.seg.read_shredded_attributes(&lww_probe_keys)?;
+            if probed.values().any(|col| !col.is_empty()) {
+                has_any_lww = true;
+            }
+            seg_lww_probe.push(probed);
+        }
+
+        let mut seg_base_rank = vec![0usize; cursors.len()];
+        let global_lww_winners: Option<HashMap<SpanLwwKey, (u64, bool, usize)>> = if has_any_lww {
+            let mut order: Vec<(u64, usize)> = cursor_seg_ids
+                .iter()
+                .enumerate()
+                .map(|(i, &sid)| (sid, i))
+                .collect();
+            order.sort_unstable();
+            let mut next_rank = 0usize;
+            for &(_, idx) in &order {
+                seg_base_rank[idx] = next_rank;
+                next_rank =
+                    next_rank.saturating_add(cursors[idx].seg.zonemap.row_count as usize + 1);
+            }
+
+            let extra_attr_keys = [
+                "project_id".to_string(),
+                "tenant_id".to_string(),
+                "org_id".to_string(),
+                "workspace_id".to_string(),
+                ATTR_RAW_SPAN_ID.to_string(),
+            ];
+            let mut winners: HashMap<SpanLwwKey, (u64, bool, usize)> =
+                HashMap::with_capacity(selected_rows);
+
+            for (idx, c) in cursors.iter().enumerate() {
+                let cols = c
+                    .seg
+                    .read_projected_columns(ColMask(ColMask::TRACE_ID | ColMask::SPAN_ID))?;
+                let trace_ids = cols.trace_ids.as_deref().ok_or_else(|| {
+                    DbError::Corruption("compactor missing col_trace_ids projection".into())
+                })?;
+                let span_ids = cols.span_ids.as_deref().ok_or_else(|| {
+                    DbError::Corruption("compactor missing col_span_ids projection".into())
+                })?;
+                let lww_cols = &seg_lww_probe[idx];
+                let extra_cols = c.seg.read_shredded_attributes(&extra_attr_keys)?;
+                let col_ver = lww_cols.get("_version");
+                let col_pver = lww_cols.get("_peerdb_version");
+                let col_del = lww_cols.get("is_deleted");
+                let col_pdel = lww_cols.get("_peerdb_is_deleted");
+                let col_proj = extra_cols.get("project_id");
+                let col_tenant = extra_cols.get("tenant_id");
+                let col_org = extra_cols.get("org_id");
+                let col_ws = extra_cols.get("workspace_id");
+                let col_raw_sid = extra_cols.get(ATTR_RAW_SPAN_ID);
+
+                let mut live_ord = 0usize;
+                let row_count = trace_ids.len().min(span_ids.len());
+                for row_idx in 0..row_count {
+                    if c.seg.is_row_deleted(row_idx) {
+                        continue;
+                    }
+                    let r = row_idx as u32;
+                    let tenant_scope = extract_attr_scope_from_cols(
+                        r, col_proj, col_tenant, col_org, col_ws,
+                    );
+                    let raw_span_id = col_raw_sid
+                        .and_then(|col| col.get_row(r))
+                        .and_then(|v| match v {
+                            JsonValue::String(s) if !s.is_empty() => Some(s),
+                            _ => None,
+                        });
+                    let ver = col_ver
+                        .and_then(|col| col.get_row(r))
+                        .and_then(|v| v.as_u64())
+                        .or_else(|| {
+                            col_pver
+                                .and_then(|col| col.get_row(r))
+                                .and_then(|v| v.as_u64())
+                        })
+                        .unwrap_or(0);
+                    let is_del = col_del
+                        .and_then(|col| col.get_row(r))
+                        .or_else(|| col_pdel.and_then(|col| col.get_row(r)))
+                        .is_some_and(|v| json_val_is_deleted(&v));
+
+                    let key = SpanLwwKey {
+                        tenant_scope,
+                        trace_id: trace_ids[row_idx],
+                        span_id: span_ids[row_idx],
+                        raw_span_id,
+                    };
+                    let rank = seg_base_rank[idx] + live_ord;
+                    live_ord += 1;
+
+                    winners
+                        .entry(key)
+                        .and_modify(|cur| {
+                            if lww_winner_replaces(cur.0, cur.1, cur.2, ver, is_del, rank) {
+                                *cur = (ver, is_del, rank);
+                            }
+                        })
+                        .or_insert((ver, is_del, rank));
+                }
+            }
+            Some(winners)
+        } else {
+            None
+        };
+        drop(seg_lww_probe);
+
+        // Determine whether OTHER uncompacted segments / time buckets exist outside `selected`:
+        // when uncompacted buckets exist, retain winning tombstones as compact tombstone rows
+        // (until all buckets are compacted together OR the tombstone exceeds `tombstone_ttl_ns`)
+        // so older live versions in other time buckets NEVER resurrect!
+        let has_uncompacted_segments = selected.len() < all_base_segments.len();
+        let catalog_max_start_ns = all_base_segments
+            .iter()
+            .map(|s| s.max_start_ns)
+            .max()
+            .unwrap_or(0);
+
+        let mut heap: BinaryHeap<MergeHeapEntry> = BinaryHeap::new();
+        let mut head_spans: Vec<Option<crate::model::span::Span>> = vec![None; cursors.len()];
+        for (idx, slot) in head_spans.iter_mut().enumerate() {
+            if let Some((proj, sp, row_ord)) = cursors[idx].next_span()? {
+                heap.push(MergeHeapEntry {
+                    primary_project: proj,
+                    trace_id: sp.trace_id,
+                    start_ns: sp.start_ns,
+                    span_id: sp.span_id,
+                    tenant_scope: sp.tenant_scope(),
+                    raw_span_id: sp.raw_span_id().map(|s| s.to_string()),
+                    version: span_lww_version(&sp),
+                    is_deleted: span_is_deleted(&sp),
+                    segment_id: cursor_seg_ids[idx],
+                    row_ord,
+                    cursor_idx: idx,
+                });
+                *slot = Some(sp);
+            }
+        }
+
+        let chunk_limit = self.target_segment_rows.max(1) as usize;
+        let mut next_seg_id = base.next_segment_id.max(
+            all_base_segments
+                .iter()
+                .map(|s| s.segment_id + 1)
+                .max()
+                .unwrap_or(1),
+        );
+        let run_nonce = SpanId::new_random().to_hex();
+        let run_dir = self.scratch_dir.join(format!("run_{run_nonce}"));
+        fs::create_dir_all(&run_dir)?;
+
+        let mut out_batch: Vec<Option<crate::model::span::Span>> =
+            Vec::with_capacity(selected_rows.min(chunk_limit));
+        let mut live_in_batch = 0usize;
+        let mut built_entries: Vec<ManifestSegmentEntry> = Vec::new();
+        let mut uploaded_keys: Vec<String> = Vec::new();
+        let mut total_compacted_rows = 0usize;
+        // Strictly bounded tenant-isolated dedup for non-LWW runs (zero extra RAM vs LWW global winner map):
+        // - O(1) consecutive `last_key` catches sorted duplicates across arbitrary petabyte runs
+        // - Bounded FIFO sliding window (`<= dedup_window_cap`) catches out-of-order duplicates!
+        struct LwwEntryMeta {
+            version: u64,
+            segment_id: u64,
+            batch_slot: Option<usize>,
+        }
+        let dedup_cap = self.dedup_window_cap.max(1);
+        let init_dedup_cap = if global_lww_winners.is_some() {
+            0
+        } else {
+            selected_rows.min(dedup_cap)
+        };
+        let mut last_key: Option<(SpanLwwKey, u64, u64)> = None;
+        let mut seen_meta: HashMap<SpanLwwKey, LwwEntryMeta> =
+            HashMap::with_capacity(init_dedup_cap);
+        let mut seen_order: VecDeque<SpanLwwKey> = VecDeque::with_capacity(init_dedup_cap);
+
+        let flush_chunk = |batch: &mut Vec<Option<crate::model::span::Span>>,
+                           live_cnt: &mut usize,
+                           seen_meta: &mut HashMap<SpanLwwKey, LwwEntryMeta>,
+                           seg_id: &mut u64,
+                           built_entries: &mut Vec<ManifestSegmentEntry>,
+                           uploaded_keys: &mut Vec<String>,
+                           total_rows: &mut usize|
+         -> Result<()> {
+            let live_spans: Vec<crate::model::span::Span> = batch.drain(..).flatten().collect();
+            *live_cnt = 0;
+            for meta in seen_meta.values_mut() {
+                meta.batch_slot = None;
+            }
+            if live_spans.is_empty() {
+                return Ok(());
+            }
+            let sid = *seg_id;
+            *seg_id += 1;
+            let built = ColumnarSegment::write_with_keyring(
+                &run_dir,
+                sid,
+                min_lsn,
+                max_lsn,
+                &live_spans,
+                self.key_ring.clone(),
+            )?;
+            let raw_bytes = fs::read(&built.path)?;
+            let tidx_local = crate::storage::fst_index::tidx_path_for_segment(&built.path);
+            let tidx_bytes = if tidx_local.exists() {
+                let bytes = fs::read(&tidx_local)?;
+                let _ = fs::remove_file(&tidx_local);
+                Some(bytes)
+            } else {
+                None
+            };
+            let _ = fs::remove_file(&built.path);
+            let output_key = self.catalog.segment_key(sid);
+            let output_filename = format!("seg_{sid:08}.tseg");
+            self.store.put(&output_key, &raw_bytes)?;
+            uploaded_keys.push(output_key.clone());
+            // Upload Row-ID-aligned `.tidx` FST inverted index sidecar alongside compacted `.tseg`
+            // so compacted remote segments retain full FST index acceleration immediately!
+            if let Some(tb) = tidx_bytes {
+                let tidx_key = crate::storage::fst_index::tidx_key_for_segment_key(&output_key);
+                self.store.put(&tidx_key, &tb)?;
+            }
+            *total_rows += live_spans.len();
+            built_entries.push(ManifestSegmentEntry {
+                segment_id: sid,
+                filename: output_filename,
+                object_key: output_key,
+                file_size_bytes: raw_bytes.len() as u64,
+                row_count: built.zonemap.row_count as u64,
+                min_start_ns: built.zonemap.min_start_ns,
+                max_start_ns: built.zonemap.max_start_ns,
+                min_lsn: built.zonemap.min_lsn,
+                max_lsn: built.zonemap.max_lsn,
+            });
+            Ok(())
+        };
+
+        let merge_res: Result<()> = (|| {
+            while let Some(top) = heap.pop() {
+                let idx = top.cursor_idx;
+                let ver = top.version;
+                let seg_id = top.segment_id;
+                let row_ord = top.row_ord;
+                let sp = head_spans[idx].take().unwrap();
+                if let Some((next_proj, next_sp, next_ord)) = cursors[idx].next_span()? {
+                    heap.push(MergeHeapEntry {
+                        primary_project: next_proj,
+                        trace_id: next_sp.trace_id,
+                        start_ns: next_sp.start_ns,
+                        span_id: next_sp.span_id,
+                        tenant_scope: next_sp.tenant_scope(),
+                        raw_span_id: next_sp.raw_span_id().map(|s| s.to_string()),
+                        version: span_lww_version(&next_sp),
+                        is_deleted: span_is_deleted(&next_sp),
+                        segment_id: cursor_seg_ids[idx],
+                        row_ord: next_ord,
+                        cursor_idx: idx,
+                    });
+                    head_spans[idx] = Some(next_sp);
+                }
+                let k = SpanLwwKey {
+                    tenant_scope: top.tenant_scope,
+                    trace_id: top.trace_id,
+                    span_id: top.span_id,
+                    raw_span_id: top.raw_span_id,
+                };
+
+                // Exact global LWW winner filter when LWW attributes exist on the compaction batch:
+                // handles arbitrary `start_ns` shifts across versions AND retains compact winning
+                // tombstones whenever uncompacted time buckets exist (preventing cross-bucket
+                // resurrection until all buckets compact or tombstone TTL expires)!
+                if let Some(ref winners) = global_lww_winners {
+                    let rank = seg_base_rank[idx] + row_ord;
+                    let Some(&(win_ver, win_del, win_rank)) = winners.get(&k) else {
+                        continue;
+                    };
+                    if ver != win_ver || rank != win_rank {
+                        continue;
+                    }
+                    let row_to_emit = if win_del {
+                        let expired = self.tombstone_ttl_ns == 0
+                            || catalog_max_start_ns.saturating_sub(sp.start_ns)
+                                > self.tombstone_ttl_ns;
+                        if has_uncompacted_segments && !expired {
+                            sp.compact_tombstone_copy()
+                        } else {
+                            continue;
+                        }
+                    } else {
+                        sp
+                    };
+                    out_batch.push(Some(row_to_emit));
+                    live_in_batch += 1;
+                    if live_in_batch >= chunk_limit {
+                        flush_chunk(
+                            &mut out_batch,
+                            &mut live_in_batch,
+                            &mut seen_meta,
+                            &mut next_seg_id,
+                            &mut built_entries,
+                            &mut uploaded_keys,
+                            &mut total_compacted_rows,
+                        )?;
+                    }
+                    continue;
+                }
+
+                let is_del = span_is_deleted(&sp);
+
+                // O(1) sorted consecutive fast-path: highest `(version, segment_id)` already popped first!
+                if let Some((ref lk, lver, lseg)) = last_key
+                    && lk == &k
+                    && (ver, seg_id) <= (lver, lseg)
+                {
+                    continue;
+                }
+
+                if let Some(prev) = seen_meta.get(&k) {
+                    if (ver, seg_id) <= (prev.version, prev.segment_id) {
+                        continue;
+                    }
+                    let prev_slot = prev.batch_slot;
+                    // Strictly newer `_version` (or newer segment tie-break) arrived out-of-order:
+                    // supersede or physically drop the earlier buffered copy!
+                    if let Some(slot) = prev_slot {
+                        if is_del {
+                            if out_batch[slot].take().is_some() {
+                                live_in_batch = live_in_batch.saturating_sub(1);
+                            }
+                            seen_meta.insert(
+                                k.clone(),
+                                LwwEntryMeta {
+                                    version: ver,
+                                    segment_id: seg_id,
+                                    batch_slot: None,
+                                },
+                            );
+                        } else {
+                            out_batch[slot] = Some(sp);
+                            seen_meta.insert(
+                                k.clone(),
+                                LwwEntryMeta {
+                                    version: ver,
+                                    segment_id: seg_id,
+                                    batch_slot: Some(slot),
+                                },
+                            );
+                        }
+                    } else if is_del {
+                        seen_meta.insert(
+                            k.clone(),
+                            LwwEntryMeta {
+                                version: ver,
+                                segment_id: seg_id,
+                                batch_slot: None,
+                            },
+                        );
+                    } else {
+                        let slot = out_batch.len();
+                        out_batch.push(Some(sp));
+                        live_in_batch += 1;
+                        seen_meta.insert(
+                            k.clone(),
+                            LwwEntryMeta {
+                                version: ver,
+                                segment_id: seg_id,
+                                batch_slot: Some(slot),
+                            },
+                        );
+                    }
+                    last_key = Some((k, ver, seg_id));
+                    if live_in_batch >= chunk_limit {
+                        flush_chunk(
+                            &mut out_batch,
+                            &mut live_in_batch,
+                            &mut seen_meta,
+                            &mut next_seg_id,
+                            &mut built_entries,
+                            &mut uploaded_keys,
+                            &mut total_compacted_rows,
+                        )?;
+                    }
+                    continue;
+                }
+
+                if seen_meta.len() >= dedup_cap
+                    && let Some(evicted) = seen_order.pop_front()
+                {
+                    seen_meta.remove(&evicted);
+                }
+                seen_order.push_back(k.clone());
+                last_key = Some((k.clone(), ver, seg_id));
+
+                if is_del {
+                    // Winning version is marked `is_deleted` -> physically drop span (and remember
+                    // its version so older copies in lower-version segments are dropped too!).
+                    seen_meta.insert(
+                        k,
+                        LwwEntryMeta {
+                            version: ver,
+                            segment_id: seg_id,
+                            batch_slot: None,
+                        },
+                    );
+                } else {
+                    let slot = out_batch.len();
+                    out_batch.push(Some(sp));
+                    live_in_batch += 1;
+                    seen_meta.insert(
+                        k,
+                        LwwEntryMeta {
+                            version: ver,
+                            segment_id: seg_id,
+                            batch_slot: Some(slot),
+                        },
+                    );
+                    if live_in_batch >= chunk_limit {
+                        flush_chunk(
+                            &mut out_batch,
+                            &mut live_in_batch,
+                            &mut seen_meta,
+                            &mut next_seg_id,
+                            &mut built_entries,
+                            &mut uploaded_keys,
+                            &mut total_compacted_rows,
+                        )?;
+                    }
+                }
+            }
+            flush_chunk(
+                &mut out_batch,
+                &mut live_in_batch,
+                &mut seen_meta,
+                &mut next_seg_id,
+                &mut built_entries,
+                &mut uploaded_keys,
+                &mut total_compacted_rows,
+            )?;
+            Ok(())
+        })();
+        let _ = fs::remove_dir_all(&run_dir);
+        if let Err(e) = merge_res {
+            for k in &uploaded_keys {
+                let _ = self.store.delete(k);
+                let _ = self
+                    .store
+                    .delete(&crate::storage::fst_index::tidx_key_for_segment_key(k));
+            }
+            return Err(e);
+        }
+
+        let output_key = uploaded_keys.first().cloned();
+        let replaced_keys: HashSet<&str> =
+            selected.iter().map(|s| s.object_key.as_str()).collect();
+        let now_ns = now_unix_nanos();
+        let next_epoch = base.epoch + 1;
+
+        // Preserve unmodified Iceberg-style manifest partition files! Only rewrite a partition
+        // if it actually contained one of the compacted segments (never collapses all partitions!).
+        let mut kept_part_refs: Vec<String> = Vec::with_capacity(base.segment_list_refs.len());
+        let mut inline_candidates: Vec<ManifestSegmentEntry> = Vec::new();
+        for part_key in &base.segment_list_refs {
+            let raw = self.store.get(part_key)?;
+            let part_segs = parse_segment_list_bytes(&raw)?;
+            let touched = part_segs
+                .iter()
+                .any(|s| replaced_keys.contains(s.object_key.as_str()));
+            if !touched {
+                kept_part_refs.push(part_key.clone());
+            } else {
+                for s in part_segs {
+                    if !replaced_keys.contains(s.object_key.as_str()) {
+                        inline_candidates.push(s);
+                    }
+                }
+            }
+        }
+        for s in base.segments {
+            if !replaced_keys.contains(s.object_key.as_str()) {
+                inline_candidates.push(s);
+            }
+        }
+        inline_candidates.extend(built_entries);
+        let (inline_segs, seg_refs) =
+            self.catalog
+                .maybe_partition_segments(next_epoch, inline_candidates, kept_part_refs)?;
+        let mut next_retired = base.retired_segments.clone();
+        for s in &selected {
+            next_retired.push(RetiredSegmentEntry {
+                object_key: s.object_key.clone(),
+                retired_at_ns: now_ns,
+                retired_at_epoch: next_epoch,
+            });
+        }
+
+        let next_manifest = ObjectStoreManifest {
+            epoch: next_epoch,
+            parent_epoch: base.epoch,
+            flushed_lsn: base.flushed_lsn.max(max_lsn),
+            next_segment_id: next_seg_id,
+            created_ns: now_ns,
+            writer_id: self.worker_id.clone(),
+            commit_nonce: SpanId::new_random().to_hex(),
+            segments: inline_segs,
+            segment_list_refs: seg_refs,
+            eval_ssts: base.eval_ssts,
+            retired_segments: next_retired,
+        };
+
+        // Atomic S3 Conditional CAS commit with commit_nonce ambiguity resolution!
+        let won_cas = self.catalog.try_commit(&next_manifest)?;
+        if !won_cas {
+            // Conclusively confirmed a DIFFERENT commit_nonce won `next_epoch` -> safe to remove our orphans!
+            for k in &uploaded_keys {
+                let _ = self.store.delete(k);
+                let _ = self
+                    .store
+                    .delete(&crate::storage::fst_index::tidx_key_for_segment_key(k));
+            }
+            return Ok(CompactionReport {
+                committed: false,
+                cas_conflict: true,
+                base_epoch: base.epoch,
+                new_epoch: None,
+                input_segments: selected.len(),
+                compacted_rows: total_compacted_rows,
+                output_key: None,
+                retired_keys: Vec::new(),
+            });
+        }
+
+        let retired_keys: Vec<String> = selected.into_iter().map(|s| s.object_key).collect();
+        Ok(CompactionReport {
+            committed: true,
+            cas_conflict: false,
+            base_epoch: base.epoch,
+            new_epoch: Some(next_manifest.epoch),
+            input_segments: retired_keys.len(),
+            compacted_rows: total_compacted_rows,
+            output_key,
+            retired_keys,
+        })
+    }
+
+    /// Deferred grace-period garbage collector: deletes ONLY retired segments whose
+    /// `retired_at_ns + grace_period_ns <= now` AND are not active in the latest manifest,
+    /// committing the updated manifest via CAS BEFORE physically removing objects!
+    pub fn gc_retired_segments(&self, grace_period_ns: u64) -> Result<Vec<String>> {
+        let Some(base) = self.catalog.load_latest()? else {
+            return Ok(Vec::new());
+        };
+        let now_ns = now_unix_nanos();
+        let all_active = base.all_segments(self.store.as_ref())?;
+        let active: HashSet<&str> = all_active.iter().map(|s| s.object_key.as_str()).collect();
+        let mut to_delete = Vec::new();
+        let mut keep_retired = Vec::new();
+        for r in &base.retired_segments {
+            if !active.contains(r.object_key.as_str())
+                && !self.is_object_key_pinned(&r.object_key)
+                && r.retired_at_ns.saturating_add(grace_period_ns) <= now_ns
+            {
+                to_delete.push(r.object_key.clone());
+            } else {
+                keep_retired.push(r.clone());
+            }
+        }
+        if to_delete.is_empty() {
+            return Ok(Vec::new());
+        }
+        let next = ObjectStoreManifest {
+            epoch: base.epoch + 1,
+            parent_epoch: base.epoch,
+            flushed_lsn: base.flushed_lsn,
+            next_segment_id: base.next_segment_id,
+            created_ns: now_ns,
+            writer_id: self.worker_id.clone(),
+            commit_nonce: SpanId::new_random().to_hex(),
+            segments: base.segments,
+            segment_list_refs: base.segment_list_refs,
+            eval_ssts: base.eval_ssts,
+            retired_segments: keep_retired,
+        };
+        if !self.catalog.try_commit(&next)? {
+            return Ok(Vec::new());
+        }
+        for k in &to_delete {
+            let _ = self.store.delete(k);
+            let _ = self
+                .store
+                .delete(&crate::storage::fst_index::tidx_key_for_segment_key(k));
+        }
+        Ok(to_delete)
+    }
+
+    /// Retry compaction on transient CAS conflicts up to `max_attempts`.
+    pub fn compact_with_retry(
+        &self,
+        max_segments: usize,
+        max_rows: usize,
+        max_attempts: usize,
+    ) -> Result<CompactionReport> {
+        let mut last = None;
+        for _ in 0..max_attempts.max(1) {
+            let rep = self.compact_once(max_segments, max_rows)?;
+            if !rep.cas_conflict {
+                return Ok(rep);
+            }
+            last = Some(rep);
+        }
+        Ok(last.unwrap())
+    }
+}
+
+// ── Pillar 5: Continuous Online Background Tenant-Partitioned Compactor ────────────────────────
+
+/// Configuration for the continuous online background tenant-partitioned compactor.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AutoTenantCompactorConfig {
+    /// Enable background tenant-partitioned compaction and automatic `0xB4 SCOL` score upgrades.
+    pub enabled: bool,
+    /// Periodic wakeup interval between automatic inspection cycles (default `30s`).
+    pub check_interval: Duration,
+    /// Minimum mixed-tenant local segments required before triggering a repacking pass (default `2`).
+    pub min_mixed_segments: usize,
+    /// Minimum accumulated rows for a tenant to be split into its own dedicated tenant-pure `.tseg`
+    /// segment (default `50_000`).
+    pub tenant_split_threshold_rows: usize,
+    /// Automatically compact L0 / legacy non-`0xB4 SCOL` score `.tsst` files into L1 `0xB4 SCOL`
+    /// columnar score granules (default `true`).
+    pub auto_upgrade_scores_scol: bool,
+    /// Hard cap on how many mixed segments are repacked in a single cycle to bound tail I/O (default `16`).
+    pub max_segments_per_cycle: usize,
+}
+
+impl Default for AutoTenantCompactorConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            check_interval: Duration::from_secs(30),
+            min_mixed_segments: 2,
+            tenant_split_threshold_rows: 50_000,
+            auto_upgrade_scores_scol: true,
+            max_segments_per_cycle: 16,
+        }
+    }
+}
+
+impl AutoTenantCompactorConfig {
+    pub fn with_enabled(mut self, enabled: bool) -> Self {
+        self.enabled = enabled;
+        self
+    }
+
+    pub fn with_check_interval(mut self, interval: Duration) -> Self {
+        self.check_interval = interval.max(Duration::from_millis(1));
+        self
+    }
+
+    pub fn with_min_mixed_segments(mut self, min_mixed: usize) -> Self {
+        self.min_mixed_segments = min_mixed.max(1);
+        self
+    }
+
+    pub fn with_tenant_split_threshold_rows(mut self, rows: usize) -> Self {
+        self.tenant_split_threshold_rows = rows.max(1);
+        self
+    }
+
+    pub fn with_auto_upgrade_scores_scol(mut self, upgrade: bool) -> Self {
+        self.auto_upgrade_scores_scol = upgrade;
+        self
+    }
+
+    pub fn with_max_segments_per_cycle(mut self, max_segs: usize) -> Self {
+        self.max_segments_per_cycle = max_segs.max(1);
+        self
+    }
+}
+
+/// Live atomic telemetry counters for [`AutoTenantCompactorHandle`].
+#[derive(Debug, Default)]
+pub struct AutoTenantCompactorStats {
+    pub cycles_run: AtomicU64,
+    pub tenant_compactions_completed: AtomicU64,
+    pub segments_repacked: AtomicU64,
+    pub score_ssts_upgraded: AtomicU64,
+    pub last_cycle_ms: AtomicU64,
+    pub errors: AtomicU64,
+}
+
+/// Plain-value snapshot of [`AutoTenantCompactorStats`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct AutoTenantCompactorStatsSnapshot {
+    pub cycles_run: u64,
+    pub tenant_compactions_completed: u64,
+    pub segments_repacked: u64,
+    pub score_ssts_upgraded: u64,
+    pub last_cycle_ms: u64,
+    pub errors: u64,
+}
+
+impl AutoTenantCompactorStats {
+    pub fn snapshot(&self) -> AutoTenantCompactorStatsSnapshot {
+        AutoTenantCompactorStatsSnapshot {
+            cycles_run: self.cycles_run.load(Ordering::Relaxed),
+            tenant_compactions_completed: self
+                .tenant_compactions_completed
+                .load(Ordering::Relaxed),
+            segments_repacked: self.segments_repacked.load(Ordering::Relaxed),
+            score_ssts_upgraded: self.score_ssts_upgraded.load(Ordering::Relaxed),
+            last_cycle_ms: self.last_cycle_ms.load(Ordering::Relaxed),
+            errors: self.errors.load(Ordering::Relaxed),
+        }
+    }
+}
+
+/// Detailed result of one [`run_auto_compaction_pass`] execution.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct AutoCompactionPassResult {
+    pub mixed_segments_detected: usize,
+    pub segments_repacked: usize,
+    pub output_segments_created: usize,
+    pub tenant_pure_segments_created: usize,
+    pub rows_repacked: usize,
+    pub score_ssts_upgraded: usize,
+    pub did_work: bool,
+    pub duration_ms: u64,
+}
+
+/// Off-lock tenant-partitioned compaction artifact built without holding any `ColumnarStore` write lock.
+///
+/// Call [`PlannedTenantRepack::commit_to_columnar_store`] under a brief write lock to validate no
+/// concurrent soft-deletes/compactions raced on the input segments, publish new segments to `MANIFEST`,
+/// and retire replaced segments safely via refcounted `SegmentDropGuard` (zero reader stalls!).
+pub struct PlannedTenantRepack {
+    /// Input `(segment_id, deleted_row_count_snapshot)` verified before atomic commit.
+    pub replaced_segments: Vec<(u64, u64)>,
+    /// Newly written tenant-pure / tenant-sorted segments ready to register.
+    pub new_segments: Vec<ColumnarSegment>,
+    pub max_lsn: u64,
+    pub rows_repacked: usize,
+    pub tenant_pure_segments_created: usize,
+}
+
+impl PlannedTenantRepack {
+    /// Remove all newly built `.tseg` and `.tidx` files from disk (e.g. if optimistic validation failed).
+    pub fn cleanup_files(self) {
+        for seg in self.new_segments {
+            let p = seg.path.clone();
+            drop(seg);
+            let _ = fs::remove_file(&p);
+            let _ = fs::remove_file(crate::storage::fst_index::tidx_path_for_segment(&p));
+        }
+    }
+
+    /// Optimistically validate that all `replaced_segments` are still live with unchanged `.tdv`
+    /// deletion counts, commit every new segment to `store`, and retire replaced segments safely
+    /// via `remove_segment_by_id` (deferred unlink on last reader `Arc` drop).
+    ///
+    /// Returns `Ok(true)` if swapped cleanly, or `Ok(false)` if a concurrent modification raced
+    /// (cleaning up all temporary built segment files automatically).
+    pub fn commit_to_columnar_store(self, store: &mut ColumnarStore) -> Result<bool> {
+        self.commit_to_columnar_store_with_pin_check(store, |_| false)
+    }
+
+    /// Optimistically validate that all `replaced_segments` are still live, unpinned by any
+    /// active CoW branch (`!is_pinned(old_id)`), and have unchanged `.tdv` deletion counts before
+    /// atomically committing new segments and retiring replaced segments.
+    pub fn commit_to_columnar_store_with_pin_check<F>(
+        self,
+        store: &mut ColumnarStore,
+        is_pinned: F,
+    ) -> Result<bool>
+    where
+        F: Fn(u64) -> bool,
+    {
+        for &(old_id, expected_del) in &self.replaced_segments {
+            if is_pinned(old_id) {
+                self.cleanup_files();
+                return Ok(false);
+            }
+            let still_valid = store.segments.iter().any(|s| {
+                !s.is_remote()
+                    && s.zonemap.segment_id == old_id
+                    && s.deleted_row_count() == expected_del
+            });
+            if !still_valid {
+                self.cleanup_files();
+                return Ok(false);
+            }
+        }
+
+        let Self {
+            replaced_segments,
+            new_segments,
+            max_lsn,
+            ..
+        } = self;
+
+        let remove_ids: Vec<u64> = replaced_segments.iter().map(|(id, _)| *id).collect();
+        let new_paths: Vec<PathBuf> = new_segments.iter().map(|s| s.path.clone()).collect();
+        if let Err(e) = store.swap_segments(new_segments, &remove_ids, max_lsn) {
+            for p in new_paths {
+                let _ = fs::remove_file(&p);
+                let _ = fs::remove_file(crate::storage::fst_index::tidx_path_for_segment(&p));
+            }
+            return Err(e);
+        }
+        Ok(true)
+    }
+}
+
+/// Returns `true` when `seg` is a local segment containing live spans from `> 1` distinct primary
+/// tenant (`project_id`, falling back to `org_id` / `workspace_id`).
+///
+/// Uses zero-I/O `SegmentZoneMap` pruning on already tenant-pure and untagged segments, verifying
+/// distinct primary tenants on multi-project candidates so segments carrying both `project_id` and
+/// a shared `org_id` for a single tenant never trigger false-positive re-compaction loops!
+pub fn is_mixed_tenant_segment(seg: &ColumnarSegment) -> bool {
+    if seg.is_remote() || seg.live_row_count() == 0 {
+        return false;
+    }
+    match &seg.zonemap.exact_projects {
+        Some(exact) if exact.len() <= 1 => return false,
+        None if seg.zonemap.project_bloom.is_none() => return false,
+        _ => {}
+    }
+    match extract_primary_tenant_rows(seg) {
+        Ok(by_tenant) => by_tenant.len() > 1,
+        Err(_) => false,
+    }
+}
+
+/// Select up to `config.max_segments_per_cycle` local mixed-tenant segments ordered by
+/// `segment_id ASC` for monotonic LWW compaction; returns empty if fewer than `min_mixed_segments`.
+pub fn select_mixed_segments_for_cycle(
+    segments: &[Arc<ColumnarSegment>],
+    config: &AutoTenantCompactorConfig,
+) -> Vec<Arc<ColumnarSegment>> {
+    select_mixed_segments_for_cycle_with_pin_check(segments, config, |_| false)
+}
+
+/// Same as [`select_mixed_segments_for_cycle`] while skipping any immutable segment pinned by
+/// an active Copy-on-Write branch (`is_pinned(segment_id) == true`).
+pub fn select_mixed_segments_for_cycle_with_pin_check<F>(
+    segments: &[Arc<ColumnarSegment>],
+    config: &AutoTenantCompactorConfig,
+    is_pinned: F,
+) -> Vec<Arc<ColumnarSegment>>
+where
+    F: Fn(u64) -> bool,
+{
+    let mut mixed: Vec<Arc<ColumnarSegment>> = segments
+        .iter()
+        .filter(|s| !is_pinned(s.zonemap.segment_id) && is_mixed_tenant_segment(s))
+        .cloned()
+        .collect();
+    if mixed.len() < config.min_mixed_segments.max(1) {
+        return Vec::new();
+    }
+    mixed.sort_by_key(|s| s.zonemap.segment_id);
+    mixed.truncate(config.max_segments_per_cycle.max(1));
+    mixed
+}
+
+/// Bounded-memory local compaction of unpinned hot `.tseg` segments that guarantees ZERO segments
+/// pinned by any live CoW branch (`is_pinned(seg_id) == true`) are ever replaced or unlinked.
+pub fn compact_local_unpinned_segments<F>(
+    columnar: &mut ColumnarStore,
+    merkle_handle: Option<&crate::storage::merkle_dag::MerkleReadHandle>,
+    is_pinned: F,
+) -> Result<usize>
+where
+    F: Fn(u64) -> bool,
+{
+    const MAX_SPANS_PER_COMPACTED_SEG: usize = 131_072;
+    const MAX_SPANS_PER_COMPACTION_BATCH: usize = 262_144;
+    const MAX_DISK_BYTES_PER_COMPACTED_SEG: u64 = 96 * 1024 * 1024;
+
+    let snapshot = columnar.snapshot_segments();
+    let total_segments_before = snapshot.len();
+    let small_hot_indices: Vec<usize> = snapshot
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| {
+            !s.is_cold_remote()
+                && !is_pinned(s.zonemap.segment_id)
+                && (s.zonemap.row_count as usize) < MAX_SPANS_PER_COMPACTED_SEG
+                && s.file_size_bytes < MAX_DISK_BYTES_PER_COMPACTED_SEG
+        })
+        .map(|(idx, _)| idx)
+        .collect();
+    if small_hot_indices.len() <= 1 {
+        return Ok(0);
+    }
+
+    let mut batches: Vec<Vec<usize>> = Vec::new();
+    let mut curr_batch: Vec<usize> = Vec::new();
+    let mut curr_rows = 0usize;
+    let mut curr_bytes = 0u64;
+    for idx in small_hot_indices {
+        let rc = snapshot[idx].zonemap.row_count as usize;
+        let sz = snapshot[idx].file_size_bytes;
+        if !curr_batch.is_empty()
+            && (curr_rows + rc > MAX_SPANS_PER_COMPACTION_BATCH
+                || curr_bytes.saturating_add(sz) > MAX_DISK_BYTES_PER_COMPACTED_SEG)
+        {
+            batches.push(std::mem::take(&mut curr_batch));
+            curr_rows = 0;
+            curr_bytes = 0;
+        }
+        curr_batch.push(idx);
+        curr_rows += rc;
+        curr_bytes = curr_bytes.saturating_add(sz);
+    }
+    if !curr_batch.is_empty() {
+        batches.push(curr_batch);
+    }
+    let active_batches: Vec<Vec<usize>> = batches.into_iter().filter(|b| b.len() >= 2).collect();
+    if active_batches.is_empty() {
+        return Ok(0);
+    }
+
+    let out_dir = columnar.dir().to_path_buf();
+    let key_ring = columnar.key_ring_clone();
+    let mut new_segs: Vec<ColumnarSegment> = Vec::new();
+    let mut created_paths: Vec<PathBuf> = Vec::new();
+    let mut remove_ids: Vec<u64> = Vec::new();
+    let mut max_lsn_overall = 0u64;
+    let mut compacted_count = 0usize;
+
+    let build_res: Result<()> = (|| {
+        for batch in &active_batches {
+            let mut ordered_batch = batch.clone();
+            ordered_batch.sort_by_key(|&idx| snapshot[idx].zonemap.segment_id);
+            let retain_tombstones = ordered_batch.len() < total_segments_before;
+
+            let mut merged: HashMap<SpanLwwKey, (u64, bool, usize, Span)> = HashMap::new();
+            let mut min_lsn = u64::MAX;
+            let mut max_lsn = 0u64;
+            let mut next_rank = 0usize;
+            for &idx in &ordered_batch {
+                let seg = &snapshot[idx];
+                min_lsn = min_lsn.min(seg.zonemap.min_lsn);
+                max_lsn = max_lsn.max(seg.zonemap.max_lsn);
+                max_lsn_overall = max_lsn_overall.max(seg.zonemap.max_lsn);
+                for sp in seg.read_all_spans()? {
+                    let key = sp.lww_key();
+                    let ver = sp.lww_version();
+                    let del = sp.is_lww_deleted();
+                    let rank = next_rank;
+                    next_rank += 1;
+                    match merged.entry(key) {
+                        std::collections::hash_map::Entry::Vacant(v) => {
+                            v.insert((ver, del, rank, sp));
+                        }
+                        std::collections::hash_map::Entry::Occupied(mut o) => {
+                            let (cur_ver, cur_del, cur_rank, _) = o.get();
+                            if lww_winner_replaces(*cur_ver, *cur_del, *cur_rank, ver, del, rank) {
+                                o.insert((ver, del, rank, sp));
+                            }
+                        }
+                    }
+                }
+                remove_ids.push(seg.zonemap.segment_id);
+                compacted_count += 1;
+            }
+            if merged.is_empty() {
+                continue;
+            }
+            let mut spans: Vec<Span> = merged
+                .into_values()
+                .filter_map(|(_, del, _, sp)| {
+                    if del {
+                        if retain_tombstones {
+                            Some(sp.compact_tombstone_copy())
+                        } else {
+                            None
+                        }
+                    } else {
+                        Some(sp)
+                    }
+                })
+                .collect();
+            if spans.is_empty() {
+                continue;
+            }
+            let mut trace_proj: HashMap<TraceId, String> =
+                HashMap::with_capacity(spans.len() / 4 + 1);
+            for s in &spans {
+                let pk = compact_span_tenant_tuple(s).0;
+                if !pk.is_empty() {
+                    trace_proj
+                        .entry(s.trace_id)
+                        .or_insert_with(|| pk.to_string());
+                }
+            }
+            spans.sort_by(|a, b| {
+                let pa = trace_proj.get(&a.trace_id).map(|s| s.as_str()).unwrap_or("");
+                let pb = trace_proj.get(&b.trace_id).map(|s| s.as_str()).unwrap_or("");
+                pa.cmp(pb)
+                    .then_with(|| a.trace_id.cmp(&b.trace_id))
+                    .then_with(|| a.start_ns.cmp(&b.start_ns))
+                    .then_with(|| a.span_id.cmp(&b.span_id))
+            });
+            for chunk in spans.chunks(MAX_SPANS_PER_COMPACTED_SEG) {
+                let (seg_id, allow_mmap) = columnar.reserve_offlock_flush_slot();
+                let new_seg = ColumnarSegment::write_with_options_handle(
+                    &out_dir,
+                    seg_id,
+                    min_lsn,
+                    max_lsn,
+                    chunk,
+                    key_ring.clone(),
+                    merkle_handle,
+                    allow_mmap,
+                )?;
+                created_paths.push(new_seg.path.clone());
+                new_segs.push(new_seg);
+            }
+        }
+        Ok(())
+    })();
+
+    if let Err(e) = build_res {
+        drop(new_segs);
+        for p in created_paths {
+            let _ = fs::remove_file(&p);
+            let _ = fs::remove_file(crate::storage::fst_index::tidx_path_for_segment(&p));
+        }
+        return Err(e);
+    }
+
+    drop(snapshot);
+    // Re-check `!is_pinned(id)` immediately before swapping so any segment pinned concurrently
+    // by a `CREATE BRANCH` during off-lock compaction is NEVER unlinked!
+    if remove_ids.iter().any(|&id| is_pinned(id)) {
+        drop(new_segs);
+        for p in created_paths {
+            let _ = fs::remove_file(&p);
+            let _ = fs::remove_file(crate::storage::fst_index::tidx_path_for_segment(&p));
+        }
+        return Ok(0);
+    }
+    if let Err(e) = columnar.swap_segments(new_segs, &remove_ids, max_lsn_overall) {
+        for p in created_paths {
+            let _ = fs::remove_file(&p);
+            let _ = fs::remove_file(crate::storage::fst_index::tidx_path_for_segment(&p));
+        }
+        return Err(e);
+    }
+    Ok(compacted_count)
+}
+
+/// Tenant-partitioned compaction restricted strictly to unpinned local `.tseg` segments so
+/// CoW branch-pinned immutable segments are never replaced or deleted.
+pub fn compact_local_tenant_partitioned_unpinned<F>(
+    columnar: &mut ColumnarStore,
+    merkle_handle: Option<&crate::storage::merkle_dag::MerkleReadHandle>,
+    target_rows: usize,
+    is_pinned: F,
+) -> Result<usize>
+where
+    F: Fn(u64) -> bool,
+{
+    let snapshot = columnar.snapshot_segments();
+    let total_segs = snapshot.len();
+    let mut unpinned: Vec<Arc<ColumnarSegment>> = snapshot
+        .iter()
+        .filter(|s| !s.is_cold_remote() && !is_pinned(s.zonemap.segment_id))
+        .cloned()
+        .collect();
+    if unpinned.is_empty() {
+        return Ok(0);
+    }
+    unpinned.sort_by_key(|s| s.zonemap.segment_id);
+    let cfg = AutoTenantCompactorConfig::default()
+        .with_min_mixed_segments(1)
+        .with_tenant_split_threshold_rows(target_rows.clamp(16_384, 524_288))
+        .with_max_segments_per_cycle(unpinned.len().max(1));
+    let out_dir = columnar.dir().to_path_buf();
+    let key_ring = columnar.key_ring_clone();
+    let Some(plan) = build_tenant_repack_offlock(
+        &unpinned,
+        total_segs,
+        &out_dir,
+        &cfg,
+        key_ring,
+        merkle_handle,
+        || Ok(columnar.reserve_offlock_flush_slot()),
+    )?
+    else {
+        return Ok(0);
+    };
+    let in_cnt = plan.replaced_segments.len();
+    drop(unpinned);
+    drop(snapshot);
+    if plan.commit_to_columnar_store_with_pin_check(columnar, is_pinned)? {
+        Ok(in_cnt)
+    } else {
+        Ok(0)
+    }
+}
+
+fn fill_tenant_attr_column(
+    col: &crate::storage::attr_store::DecodedAttrColumn,
+    n: usize,
+    seg: &ColumnarSegment,
+    out: &mut [Option<String>],
+) {
+    use crate::storage::attr_store::DecodedAttrColRepr;
+    match &col.repr {
+        DecodedAttrColRepr::DictStr {
+            row_ids,
+            dict,
+            val_ids,
+        } => {
+            for (&r, &vid) in row_ids.iter().zip(val_ids.iter()) {
+                let ri = r as usize;
+                if ri < n && out[ri].is_none() && !seg.is_row_deleted(ri) {
+                    let s = dict.get(vid as usize).map_or("", String::as_str);
+                    if !s.is_empty() {
+                        out[ri] = Some(s.to_string());
+                    }
+                }
+            }
+        }
+        DecodedAttrColRepr::DictStrRle {
+            row_ids,
+            dict,
+            run_ids,
+            run_ends,
+        } => {
+            let mut ps = 0usize;
+            for (&vid, &pe_u32) in run_ids.iter().zip(run_ends.iter()) {
+                let pe = (pe_u32 as usize).min(row_ids.len());
+                let s = dict.get(vid as usize).map_or("", String::as_str);
+                if !s.is_empty() {
+                    for &r in &row_ids[ps..pe] {
+                        let ri = r as usize;
+                        if ri < n && out[ri].is_none() && !seg.is_row_deleted(ri) {
+                            out[ri] = Some(s.to_string());
+                        }
+                    }
+                }
+                ps = pe;
+            }
+        }
+        DecodedAttrColRepr::DirectStr { row_ids, vals } => {
+            for (&r, val) in row_ids.iter().zip(vals.iter()) {
+                let ri = r as usize;
+                if ri < n && out[ri].is_none() && !seg.is_row_deleted(ri) && !val.is_empty() {
+                    out[ri] = Some(val.clone());
+                }
+            }
+        }
+        DecodedAttrColRepr::FsstStr { row_ids, col: fcol } => {
+            for (pos, &r) in row_ids.iter().enumerate() {
+                let ri = r as usize;
+                if ri < n && out[ri].is_none() && !seg.is_row_deleted(ri) {
+                    let s = fcol.decompress_slice_to_string(fcol.compressed_slice(pos));
+                    if !s.is_empty() {
+                        out[ri] = Some(s);
+                    }
+                }
+            }
+        }
+        DecodedAttrColRepr::Ints { row_ids, vals } => {
+            for (&r, &val) in row_ids.iter().zip(vals.iter()) {
+                let ri = r as usize;
+                if ri < n && out[ri].is_none() && !seg.is_row_deleted(ri) {
+                    out[ri] = Some(val.to_string());
+                }
+            }
+        }
+        _ => {
+            for (ri, slot) in out.iter_mut().enumerate().take(n) {
+                if slot.is_some() || seg.is_row_deleted(ri) {
+                    continue;
+                }
+                match col.get_row(ri as u32) {
+                    Some(JsonValue::String(s)) if !s.is_empty() => *slot = Some(s),
+                    Some(JsonValue::Int(i)) => *slot = Some(i.to_string()),
+                    _ => {}
+                }
+            }
+        }
+    }
+}
+
+fn extract_primary_tenant_rows(seg: &ColumnarSegment) -> Result<HashMap<String, Vec<u32>>> {
+    let n = seg.zonemap.row_count as usize;
+    if n == 0 || seg.live_row_count() == 0 {
+        return Ok(HashMap::new());
+    }
+    let keys = [
+        "project_id".to_string(),
+        "org_id".to_string(),
+        "workspace_id".to_string(),
+    ];
+    let attrs = seg.read_shredded_attributes(&keys)?;
+    let mut row_tenant: Vec<Option<String>> = vec![None; n];
+    for k in &keys {
+        if let Some(col) = attrs.get(k) {
+            fill_tenant_attr_column(col, n, seg, &mut row_tenant);
+        }
+    }
+    let mut by_tenant: HashMap<String, Vec<u32>> = HashMap::new();
+    for (ri, t_opt) in row_tenant.into_iter().enumerate() {
+        if seg.is_row_deleted(ri) {
+            continue;
+        }
+        by_tenant
+            .entry(t_opt.unwrap_or_default())
+            .or_default()
+            .push(ri as u32);
+    }
+    Ok(by_tenant)
+}
+
+fn compact_span_tenant_tuple(s: &Span) -> (&str, &str, &str, &str) {
+    let get = |k: &str| {
+        s.attributes
+            .get(k)
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+    };
+    let proj = get("project_id");
+    let org = get("org_id");
+    let ws = get("workspace_id");
+    let cust = get("customer_id");
+    let primary = if !proj.is_empty() {
+        proj
+    } else if !org.is_empty() {
+        org
+    } else {
+        ws
+    };
+    (primary, org, ws, cust)
+}
+
+/// Build tenant-pure / tenant-partitioned replacement `.tseg` segments 100% OFF-LOCK from a
+/// snapshot of mixed segments (`selected`, sorted by `segment_id ASC`).
+///
+/// `reserve_slot` is invoked briefly only when allocating a new `(segment_id, allow_mmap)` slot
+/// for each output segment, allowing callers (such as `engine.rs`) to perform all reading, LWW
+/// deduplication, sorting, compression, and disk writes without blocking concurrent readers!
+#[allow(clippy::too_many_arguments)]
+pub fn build_tenant_repack_offlock<F>(
+    selected: &[Arc<ColumnarSegment>],
+    total_store_segments: usize,
+    output_dir: &Path,
+    config: &AutoTenantCompactorConfig,
+    key_ring: Option<KeyRing>,
+    merkle_handle: Option<&crate::storage::merkle_dag::MerkleReadHandle>,
+    mut reserve_slot: F,
+) -> Result<Option<PlannedTenantRepack>>
+where
+    F: FnMut() -> Result<(u64, bool)>,
+{
+    if selected.is_empty() {
+        return Ok(None);
+    }
+    let retain_tombstones = selected.len() < total_store_segments;
+    let dedicated_thresh = config.tenant_split_threshold_rows.max(1);
+    let target_rows = config
+        .tenant_split_threshold_rows
+        .clamp(16_384, 524_288);
+
+    // Pass 1: Discover `(tenant -> [(seg_idx, live_row_ids)])` without hydrating full spans.
+    let mut tenant_rows_by_seg: BTreeMap<String, Vec<(usize, Vec<u32>)>> = BTreeMap::new();
+    let mut tenant_total_rows: BTreeMap<String, usize> = BTreeMap::new();
+    let mut total_live_rows = 0usize;
+
+    for (seg_idx, seg) in selected.iter().enumerate() {
+        let local_map = extract_primary_tenant_rows(seg)?;
+        for (tid, rids) in local_map {
+            if rids.is_empty() {
+                continue;
+            }
+            total_live_rows = total_live_rows.saturating_add(rids.len());
+            *tenant_total_rows.entry(tid.clone()).or_insert(0) += rids.len();
+            tenant_rows_by_seg
+                .entry(tid)
+                .or_default()
+                .push((seg_idx, rids));
+        }
+    }
+    if tenant_total_rows.is_empty() {
+        return Ok(None);
+    }
+
+    // Convergence guard: only repack when splitting a tenant into its own pure segment,
+    // consolidating a tenant fragmented across >= 2 segments, or shrinking total segment count!
+    let has_splittable_tenant = tenant_total_rows
+        .iter()
+        .any(|(tid, &cnt)| !tid.is_empty() && cnt >= dedicated_thresh);
+    let has_fragmented_tenant = tenant_rows_by_seg.values().any(|segs| segs.len() >= 2);
+    let can_shrink_segments = selected.len() >= 2 && total_live_rows <= target_rows;
+    if !has_splittable_tenant && !has_fragmented_tenant && !can_shrink_segments {
+        return Ok(None);
+    }
+
+    // Partition tenants into dedicated tenant-pure groups vs packed small-tenant groups.
+    let mut groups: Vec<(bool, Vec<String>)> = Vec::new();
+    let mut small_group: Vec<String> = Vec::new();
+    let mut small_rows = 0usize;
+    for (tid, &cnt) in &tenant_total_rows {
+        if !tid.is_empty() && cnt >= dedicated_thresh {
+            groups.push((true, vec![tid.clone()]));
+        } else {
+            if !small_group.is_empty() && small_rows.saturating_add(cnt) > target_rows {
+                let is_pure = small_group.len() == 1;
+                groups.push((is_pure, std::mem::take(&mut small_group)));
+                small_rows = 0;
+            }
+            small_group.push(tid.clone());
+            small_rows = small_rows.saturating_add(cnt);
+        }
+    }
+    if !small_group.is_empty() {
+        let is_pure = small_group.len() == 1;
+        groups.push((is_pure, small_group));
+    }
+
+    let min_lsn = selected
+        .iter()
+        .map(|s| s.zonemap.min_lsn)
+        .min()
+        .unwrap_or(0);
+    let max_lsn = selected
+        .iter()
+        .map(|s| s.zonemap.max_lsn)
+        .max()
+        .unwrap_or(0);
+    let replaced_segments: Vec<(u64, u64)> = selected
+        .iter()
+        .map(|s| (s.zonemap.segment_id, s.deleted_row_count()))
+        .collect();
+
+    let mut new_segments: Vec<ColumnarSegment> = Vec::new();
+    let mut created_paths: Vec<PathBuf> = Vec::new();
+    let mut rows_repacked = 0usize;
+    let mut tenant_pure_segments_created = 0usize;
+
+    let build_res: Result<()> = (|| {
+        // P1-4: Global cross-group LWW reconciliation across ALL selected segments BEFORE
+        // partitioning into tenant groups, so a tombstone in group `""` (or a migrated tenant)
+        // ALWAYS suppresses an older live span with the same `SpanLwwKey` in another tenant group!
+        let mut ordered_selected: Vec<(u64, usize)> = selected
+            .iter()
+            .enumerate()
+            .map(|(i, s)| (s.zonemap.segment_id, i))
+            .collect();
+        ordered_selected.sort_by_key(|&(sid, _)| sid);
+
+        let mut global_lww: HashMap<SpanLwwKey, (u64, bool, usize)> = HashMap::new();
+        let mut global_rank = 0usize;
+        for &(_, seg_idx) in &ordered_selected {
+            let seg = &selected[seg_idx];
+            let live_rows = seg.zonemap.row_count;
+            let all_rids: Vec<u32> = (0..live_rows)
+                .filter(|&r| !seg.is_row_deleted(r as usize))
+                .collect();
+            for chunk_rids in all_rids.chunks(8_192) {
+                let spans = seg.read_spans_at_rows(chunk_rids)?;
+                for sp in spans {
+                    global_rank += 1;
+                    let k = sp.lww_key();
+                    let v = sp.lww_version();
+                    let del = sp.is_lww_deleted();
+                    match global_lww.get_mut(&k) {
+                        Some((ev, edel, erank)) => {
+                            if lww_winner_replaces(*ev, *edel, *erank, v, del, global_rank) {
+                                *ev = v;
+                                *edel = del;
+                                *erank = global_rank;
+                            }
+                        }
+                        None => {
+                            global_lww.insert(k, (v, del, global_rank));
+                        }
+                    }
+                }
+            }
+        }
+
+        for (is_dedicated_pure, group_tids) in &groups {
+            let mut per_seg_rids: BTreeMap<usize, Vec<u32>> = BTreeMap::new();
+            for tid in group_tids {
+                if let Some(entries) = tenant_rows_by_seg.get(tid) {
+                    for (seg_idx, rids) in entries {
+                        per_seg_rids
+                            .entry(*seg_idx)
+                            .or_default()
+                            .extend_from_slice(rids);
+                    }
+                }
+            }
+            if per_seg_rids.is_empty() {
+                continue;
+            }
+
+            let mut ordered_seg_rids: Vec<(u64, usize, Vec<u32>)> = per_seg_rids
+                .into_iter()
+                .map(|(idx, mut rids)| {
+                    rids.sort_unstable();
+                    rids.dedup();
+                    (selected[idx].zonemap.segment_id, idx, rids)
+                })
+                .collect();
+            ordered_seg_rids.sort_by_key(|&(sid, _, _)| sid);
+
+            let mut merged: HashMap<SpanLwwKey, (u64, bool, usize, Span)> = HashMap::new();
+            let mut rank = 0usize;
+            for &(_, seg_idx, ref rids) in &ordered_seg_rids {
+                let seg = &selected[seg_idx];
+                for chunk_rids in rids.chunks(8_192) {
+                    let spans = seg.read_spans_at_rows(chunk_rids)?;
+                    for sp in spans {
+                        rank += 1;
+                        let k = sp.lww_key();
+                        let v = sp.lww_version();
+                        let del = sp.is_lww_deleted();
+                        // Suppress any span shadowed by a newer version or tombstone in another tenant group!
+                        if let Some(&(gv, gdel, _)) = global_lww.get(&k)
+                            && (gv > v || (gv == v && gdel && !del))
+                        {
+                            continue;
+                        }
+                        match merged.get_mut(&k) {
+                            Some((ev, edel, erank, esp)) => {
+                                if lww_winner_replaces(*ev, *edel, *erank, v, del, rank) {
+                                    *ev = v;
+                                    *edel = del;
+                                    *erank = rank;
+                                    *esp = sp;
+                                }
+                            }
+                            None => {
+                                merged.insert(k, (v, del, rank, sp));
+                            }
+                        }
+                    }
+                }
+            }
+
+            let mut spans: Vec<Span> = merged
+                .into_values()
+                .filter_map(|(_, del, _, sp)| {
+                    if del {
+                        if retain_tombstones {
+                            Some(sp.compact_tombstone_copy())
+                        } else {
+                            None
+                        }
+                    } else {
+                        Some(sp)
+                    }
+                })
+                .collect();
+            if spans.is_empty() {
+                continue;
+            }
+
+            // Sort by 4-level tenant hierarchy keeping every trace 100% contiguous.
+            let mut trace_t: HashMap<TraceId, (String, String, String, String)> =
+                HashMap::with_capacity(spans.len() / 4 + 1);
+            for s in &spans {
+                let tt = compact_span_tenant_tuple(s);
+                trace_t
+                    .entry(s.trace_id)
+                    .and_modify(|cur| {
+                        if cur.0.is_empty() && !tt.0.is_empty() {
+                            cur.0 = tt.0.to_string();
+                        }
+                        if cur.1.is_empty() && !tt.1.is_empty() {
+                            cur.1 = tt.1.to_string();
+                        }
+                        if cur.2.is_empty() && !tt.2.is_empty() {
+                            cur.2 = tt.2.to_string();
+                        }
+                        if cur.3.is_empty() && !tt.3.is_empty() {
+                            cur.3 = tt.3.to_string();
+                        }
+                    })
+                    .or_insert_with(|| {
+                        (
+                            tt.0.to_string(),
+                            tt.1.to_string(),
+                            tt.2.to_string(),
+                            tt.3.to_string(),
+                        )
+                    });
+            }
+            spans.sort_by(|a, b| {
+                let ta = trace_t.get(&a.trace_id);
+                let tb = trace_t.get(&b.trace_id);
+                ta.cmp(&tb)
+                    .then_with(|| a.trace_id.cmp(&b.trace_id))
+                    .then_with(|| a.start_ns.cmp(&b.start_ns))
+                    .then_with(|| a.span_id.cmp(&b.span_id))
+            });
+            drop(trace_t);
+
+            // Split cleanly at `trace_id` boundaries around `target_rows`.
+            let max_hard = target_rows.saturating_mul(2);
+            while !spans.is_empty() {
+                let mut end = target_rows.min(spans.len());
+                if end < spans.len() {
+                    let boundary_tid = spans[end - 1].trace_id;
+                    let mut ext = end;
+                    while ext < spans.len()
+                        && ext < max_hard
+                        && spans[ext].trace_id == boundary_tid
+                    {
+                        ext += 1;
+                    }
+                    if ext == spans.len() || spans[ext].trace_id != boundary_tid {
+                        end = ext;
+                    } else {
+                        let mut back = end;
+                        while back > target_rows / 2 && spans[back - 1].trace_id == boundary_tid {
+                            back -= 1;
+                        }
+                        if back > target_rows / 2 {
+                            end = back;
+                        }
+                    }
+                }
+                let chunk_spans: Vec<Span> = spans.drain(..end).collect();
+                let (seg_id, allow_mmap) = reserve_slot()?;
+                let new_seg = ColumnarSegment::write_with_options_handle(
+                    output_dir,
+                    seg_id,
+                    min_lsn,
+                    max_lsn,
+                    &chunk_spans,
+                    key_ring.clone(),
+                    merkle_handle,
+                    allow_mmap,
+                )?;
+                rows_repacked = rows_repacked.saturating_add(chunk_spans.len());
+                if *is_dedicated_pure && !is_mixed_tenant_segment(&new_seg) {
+                    tenant_pure_segments_created += 1;
+                }
+                created_paths.push(new_seg.path.clone());
+                new_segments.push(new_seg);
+            }
+        }
+        Ok(())
+    })();
+
+    if let Err(e) = build_res {
+        for seg in new_segments {
+            drop(seg);
+        }
+        for p in created_paths {
+            let _ = fs::remove_file(&p);
+            let _ = fs::remove_file(crate::storage::fst_index::tidx_path_for_segment(&p));
+        }
+        return Err(e);
+    }
+
+    Ok(Some(PlannedTenantRepack {
+        replaced_segments,
+        new_segments,
+        max_lsn,
+        rows_repacked,
+        tenant_pure_segments_created,
+    }))
+}
+
+/// Run one automatic tenant-partitioned compaction + `0xB4 SCOL` score upgrade pass directly
+/// against open [`ColumnarStore`] and optional [`EvalLsmStore`] instances.
+pub fn run_auto_compaction_pass_on_stores(
+    columnar: &mut ColumnarStore,
+    eval_lsm: Option<&mut EvalLsmStore>,
+    config: &AutoTenantCompactorConfig,
+) -> Result<AutoCompactionPassResult> {
+    let t0 = Instant::now();
+    if !config.enabled {
+        return Ok(AutoCompactionPassResult::default());
+    }
+
+    let snapshot = columnar.snapshot_segments();
+    let total_segs = snapshot.len();
+    let selected = select_mixed_segments_for_cycle(&snapshot, config);
+    let mixed_detected = selected.len();
+
+    let mut segments_repacked = 0usize;
+    let mut output_segments_created = 0usize;
+    let mut tenant_pure_segments_created = 0usize;
+    let mut rows_repacked = 0usize;
+
+    if !selected.is_empty() {
+        let dir = columnar.dir().to_path_buf();
+        let kr = columnar.key_ring_clone();
+        if let Some(plan) = build_tenant_repack_offlock(
+            &selected,
+            total_segs,
+            &dir,
+            config,
+            kr,
+            None,
+            || Ok(columnar.reserve_offlock_flush_slot()),
+        )? {
+            let in_cnt = plan.replaced_segments.len();
+            let out_cnt = plan.new_segments.len();
+            let pure_cnt = plan.tenant_pure_segments_created;
+            let repacked = plan.rows_repacked;
+            if plan.commit_to_columnar_store(columnar)? {
+                segments_repacked = in_cnt;
+                output_segments_created = out_cnt;
+                tenant_pure_segments_created = pure_cnt;
+                rows_repacked = repacked;
+            }
+        }
+    }
+
+    let mut score_ssts_upgraded = 0usize;
+    if config.auto_upgrade_scores_scol
+        && let Some(lsm) = eval_lsm
+    {
+        score_ssts_upgraded = lsm.compact_all()?;
+    }
+
+    let did_work = segments_repacked > 0 || score_ssts_upgraded > 0;
+    Ok(AutoCompactionPassResult {
+        mixed_segments_detected: mixed_detected,
+        segments_repacked,
+        output_segments_created,
+        tenant_pure_segments_created,
+        rows_repacked,
+        score_ssts_upgraded,
+        did_work,
+        duration_ms: t0.elapsed().as_millis() as u64,
+    })
+}
+
+/// Self-contained online compaction pass over a TrajectDB data directory (supporting both standard
+/// `<data_dir>/segments` + `<data_dir>/eval_lsm` layout and a direct segments directory).
+pub fn run_auto_compaction_pass(
+    data_dir: &Path,
+    config: &AutoTenantCompactorConfig,
+    key_ring: Option<KeyRing>,
+) -> Result<AutoCompactionPassResult> {
+    let t0 = Instant::now();
+    if !config.enabled {
+        return Ok(AutoCompactionPassResult::default());
+    }
+
+    let segs_dir = if data_dir.join("segments").is_dir() {
+        Some(data_dir.join("segments"))
+    } else if data_dir.join("MANIFEST").is_file() {
+        Some(data_dir.to_path_buf())
+    } else {
+        None
+    };
+
+    let eval_dir = if data_dir.join("eval_lsm").is_dir() {
+        Some(data_dir.join("eval_lsm"))
+    } else if data_dir.join("LSM_MANIFEST").is_file() {
+        Some(data_dir.to_path_buf())
+    } else {
+        None
+    };
+
+    let mut eval_lsm = if config.auto_upgrade_scores_scol {
+        match eval_dir {
+            Some(ref d) => Some(EvalLsmStore::open_with_keyring(
+                d,
+                4 * 1024 * 1024,
+                key_ring.clone(),
+            )?),
+            None => None,
+        }
+    } else {
+        None
+    };
+
+    if let Some(ref sd) = segs_dir {
+        let mut columnar = ColumnarStore::open_with_keyring(sd, key_ring)?;
+        return run_auto_compaction_pass_on_stores(&mut columnar, eval_lsm.as_mut(), config);
+    }
+
+    let mut score_ssts_upgraded = 0usize;
+    if let Some(ref mut lsm) = eval_lsm {
+        score_ssts_upgraded = lsm.compact_all()?;
+    }
+    Ok(AutoCompactionPassResult {
+        mixed_segments_detected: 0,
+        segments_repacked: 0,
+        output_segments_created: 0,
+        tenant_pure_segments_created: 0,
+        rows_repacked: 0,
+        score_ssts_upgraded,
+        did_work: score_ssts_upgraded > 0,
+        duration_ms: t0.elapsed().as_millis() as u64,
+    })
+}
+
+struct AutoCompactorSignal {
+    stop: bool,
+    trigger_seq: u64,
+    completed_seq: u64,
+}
+
+/// Handle to a running named background thread (`trajectdb-auto-tenant-compactor`) that periodically
+/// (or on demand via [`AutoTenantCompactorHandle::trigger_now`]) converges mixed-tenant segments into
+/// tenant-pure segments and upgrades legacy/L0 score `.tsst` files to `0xB4 SCOL`, stopping cleanly
+/// and promptly on [`AutoTenantCompactorHandle::shutdown`] / `Drop`.
+pub struct AutoTenantCompactorHandle {
+    state: Arc<(Mutex<AutoCompactorSignal>, Condvar)>,
+    stats: Arc<AutoTenantCompactorStats>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl AutoTenantCompactorHandle {
+    /// Spawn the named background auto-compactor thread driven by a caller-provided pass closure
+    /// (enabling `engine.rs` to perform off-lock repacking + brief atomic manifest swaps!).
+    pub fn spawn_with_callback<F>(
+        config: AutoTenantCompactorConfig,
+        pass_fn: F,
+    ) -> Result<Self>
+    where
+        F: Fn() -> Result<AutoCompactionPassResult> + Send + 'static,
+    {
+        let stats = Arc::new(AutoTenantCompactorStats::default());
+        let state = Arc::new((
+            Mutex::new(AutoCompactorSignal {
+                stop: !config.enabled,
+                trigger_seq: 0,
+                completed_seq: 0,
+            }),
+            Condvar::new(),
+        ));
+
+        if !config.enabled {
+            return Ok(Self {
+                state,
+                stats,
+                thread: None,
+            });
+        }
+
+        let state_bg = Arc::clone(&state);
+        let stats_bg = Arc::clone(&stats);
+        let check_interval = config.check_interval.max(Duration::from_millis(1));
+        let handle = thread::Builder::new()
+            .name("trajectdb-auto-tenant-compactor".to_string())
+            .spawn(move || {
+                let (lock, cvar) = &*state_bg;
+                loop {
+                    let target_seq = {
+                        let guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+                        let (guard, _) = cvar
+                            .wait_timeout_while(guard, check_interval, |s| {
+                                !s.stop && s.trigger_seq == s.completed_seq
+                            })
+                            .unwrap_or_else(|p| p.into_inner());
+                        if guard.stop {
+                            break;
+                        }
+                        guard.trigger_seq
+                    };
+
+                    let t0 = Instant::now();
+                    match pass_fn() {
+                        Ok(res) => {
+                            stats_bg.cycles_run.fetch_add(1, Ordering::Relaxed);
+                            stats_bg
+                                .last_cycle_ms
+                                .store(res.duration_ms, Ordering::Relaxed);
+                            if res.segments_repacked > 0 {
+                                stats_bg
+                                    .tenant_compactions_completed
+                                    .fetch_add(1, Ordering::Relaxed);
+                                stats_bg
+                                    .segments_repacked
+                                    .fetch_add(res.segments_repacked as u64, Ordering::Relaxed);
+                            }
+                            if res.score_ssts_upgraded > 0 {
+                                stats_bg
+                                    .score_ssts_upgraded
+                                    .fetch_add(res.score_ssts_upgraded as u64, Ordering::Relaxed);
+                            }
+                        }
+                        Err(_) => {
+                            stats_bg.cycles_run.fetch_add(1, Ordering::Relaxed);
+                            stats_bg
+                                .last_cycle_ms
+                                .store(t0.elapsed().as_millis() as u64, Ordering::Relaxed);
+                            stats_bg.errors.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+
+                    {
+                        let mut guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+                        guard.completed_seq = guard.completed_seq.max(target_seq);
+                        cvar.notify_all();
+                    }
+                }
+            })
+            .map_err(DbError::Io)?;
+
+        Ok(Self {
+            state,
+            stats,
+            thread: Some(handle),
+        })
+    }
+
+    /// Spawn the named background auto-compactor thread directly against a TrajectDB data directory.
+    pub fn spawn_for_dir(
+        data_dir: PathBuf,
+        config: AutoTenantCompactorConfig,
+        key_ring: Option<KeyRing>,
+    ) -> Result<Self> {
+        let cfg_bg = config.clone();
+        Self::spawn_with_callback(config, move || {
+            run_auto_compaction_pass(&data_dir, &cfg_bg, key_ring.clone())
+        })
+    }
+
+    /// Immediately wake the background thread to execute a compaction pass via `Condvar`.
+    pub fn trigger_now(&self) {
+        let (lock, cvar) = &*self.state;
+        let mut guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+        if !guard.stop {
+            guard.trigger_seq = guard.trigger_seq.wrapping_add(1);
+            cvar.notify_all();
+        }
+    }
+
+    /// Wake the background thread immediately and wait up to `timeout` for that pass to finish.
+    /// Returns `true` when the triggered pass completed before `timeout` (and thread wasn't stopped).
+    pub fn trigger_now_and_wait(&self, timeout: Duration) -> bool {
+        let (lock, cvar) = &*self.state;
+        let mut guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+        if guard.stop {
+            return false;
+        }
+        guard.trigger_seq = guard.trigger_seq.wrapping_add(1);
+        let target = guard.trigger_seq;
+        cvar.notify_all();
+        let (guard, _) = cvar
+            .wait_timeout_while(guard, timeout, |s| !s.stop && s.completed_seq < target)
+            .unwrap_or_else(|p| p.into_inner());
+        guard.completed_seq >= target
+    }
+
+    pub fn stats(&self) -> &Arc<AutoTenantCompactorStats> {
+        &self.stats
+    }
+
+    pub fn stats_snapshot(&self) -> AutoTenantCompactorStatsSnapshot {
+        self.stats.snapshot()
+    }
+
+    /// Promptly stop and join the background compactor thread (idempotent).
+    pub fn shutdown(&mut self) {
+        let (lock, cvar) = &*self.state;
+        {
+            let mut guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+            guard.stop = true;
+            cvar.notify_all();
+        }
+        if let Some(h) = self.thread.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+impl Drop for AutoTenantCompactorHandle {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::ids::TraceId;
+    use crate::model::span::{Span, SpanKind, SpanStatus};
+    use crate::storage::object_store::LocalFsObjectStore;
+
+    fn make_test_span(
+        trace_id: TraceId,
+        span_id: SpanId,
+        start_ns: u64,
+        project_id: Option<&str>,
+    ) -> Span {
+        let mut attrs = BTreeMap::new();
+        if let Some(p) = project_id {
+            attrs.insert("project_id".into(), JsonValue::String(p.into()));
+        }
+        Span {
+            trace_id,
+            span_id,
+            name: "op".into(),
+            kind: SpanKind::Llm,
+            start_ns,
+            end_ns: start_ns + 1_000,
+            status: SpanStatus::Ok,
+            attributes: attrs,
+            ..Default::default()
+        }
+    }
+
+    fn publish_segment(
+        store: &Arc<dyn ObjectStore>,
+        catalog: &ManifestCatalog,
+        tmp_dir: &Path,
+        seg_id: u64,
+        spans: &[Span],
+    ) {
+        let built = ColumnarSegment::write_with_keyring(tmp_dir, seg_id, seg_id, seg_id, spans, None)
+            .unwrap();
+        let raw = fs::read(&built.path).unwrap();
+        let _ = fs::remove_file(&built.path);
+        let key = catalog.segment_key(seg_id);
+        store.put(&key, &raw).unwrap();
+        let entry = ManifestSegmentEntry {
+            segment_id: seg_id,
+            filename: format!("seg_{seg_id:08}.tseg"),
+            object_key: key,
+            file_size_bytes: raw.len() as u64,
+            row_count: built.zonemap.row_count as u64,
+            min_start_ns: built.zonemap.min_start_ns,
+            max_start_ns: built.zonemap.max_start_ns,
+            min_lsn: built.zonemap.min_lsn,
+            max_lsn: built.zonemap.max_lsn,
+        };
+        catalog
+            .append_segments_cas("test-writer", &[entry], seg_id, 4)
+            .unwrap();
+    }
+
+    #[test]
+    fn test_compactor_bounded_dedup_window_and_mixed_trace_project_order() {
+        let nonce = SpanId::new_random().to_hex();
+        let base_dir = std::env::temp_dir().join(format!("trajectdb_compactor_unit_{nonce}"));
+        let obj_dir = base_dir.join("obj");
+        let seg_dir = base_dir.join("segs");
+        let scratch_dir = base_dir.join("scratch");
+        fs::create_dir_all(&seg_dir).unwrap();
+
+        let store: Arc<dyn ObjectStore> = Arc::new(LocalFsObjectStore::new(&obj_dir).unwrap());
+        let prefix = "trajectdb/compactor_unit";
+        let catalog = ManifestCatalog::new(store.clone(), prefix);
+        let base_ns = 1_730_000_000_000_000_000u64;
+
+        // Build 60 unique traces (each with 2 spans: one UNTAGGED earlier span + one TAGGED `proj_z`
+        // later span so `ColumnarSegment::write` sorts BOTH under `trace_proj = "proj_z"`!).
+        let mut all_spans = Vec::new();
+        for i in 0..60u64 {
+            let tid = TraceId::new_random();
+            let s1 = make_test_span(tid, SpanId::new_random(), base_ns + i * 100, None);
+            let s2 = make_test_span(tid, SpanId::new_random(), base_ns + i * 100 + 50, Some("proj_z"));
+            all_spans.push(s1);
+            all_spans.push(s2);
+        }
+
+        // Segment 1: all 120 spans; Segment 2: duplicate copy of all 120 spans!
+        publish_segment(&store, &catalog, &seg_dir, 1, &all_spans);
+        publish_segment(&store, &catalog, &seg_dir, 2, &all_spans);
+
+        let mut compactor =
+            StatelessCompactor::new("worker-bounded", store.clone(), prefix, &scratch_dir, None)
+                .unwrap();
+        // Tiny dedup window cap (far smaller than 120 rows!) proves sorted consecutive dedup +
+        // aligned per-trace `trace_proj` sort keys eliminate ALL 120 duplicates with O(1) RAM!
+        compactor.dedup_window_cap = 8;
+
+        let report = compactor.compact_once(4, 100_000).unwrap();
+        assert!(report.committed);
+        assert_eq!(report.input_segments, 2);
+        assert_eq!(
+            report.compacted_rows, 120,
+            "all 120 duplicate spans (including untagged spans inside tagged traces) must be deduplicated even with tiny bounded dedup window"
+        );
+
+        let _ = fs::remove_dir_all(&base_dir);
+    }
+
+    fn strip_scol_0xb4_from_tsst_file(path: &Path) {
+        let mut raw = fs::read(path).unwrap();
+        assert!(raw.len() > 16);
+        assert_eq!(&raw[0..4], b"TSST");
+        let meta_len = u32::from_le_bytes(raw[4..8].try_into().unwrap()) as usize;
+        let meta_start = 8usize;
+        let meta_end = meta_start + meta_len;
+        let body_and_len = raw[meta_end..raw.len() - 4].to_vec();
+
+        // Parse meta_buf up to 0xB4 (entry_count varint + min/max_key + bloom + 0xB2 blocks + optional 0xB3).
+        let m = &raw[meta_start..meta_end];
+        let mut pos = 0usize;
+        let _entry_count = crate::codec::varint::decode_u64(m, &mut pos).unwrap();
+        for _ in 0..2 {
+            let l = crate::codec::varint::decode_u64(m, &mut pos).unwrap() as usize;
+            pos += l;
+        }
+        let blen = crate::codec::varint::decode_u64(m, &mut pos).unwrap() as usize;
+        pos += blen;
+        if pos < m.len() && m[pos] == 0xB2 {
+            pos += 1;
+            let bcnt = crate::codec::varint::decode_u64(m, &mut pos).unwrap() as usize;
+            for _ in 0..bcnt {
+                let l1 = crate::codec::varint::decode_u64(m, &mut pos).unwrap() as usize;
+                pos += l1;
+                let l2 = crate::codec::varint::decode_u64(m, &mut pos).unwrap() as usize;
+                pos += l2;
+                pos += 12;
+            }
+        }
+        // Optional 0xB3 score rollup
+        if pos < m.len() && m[pos] == 0xB3 {
+            pos += 1;
+            let rlen = crate::codec::varint::decode_u64(m, &mut pos).unwrap() as usize;
+            pos += rlen;
+        }
+        assert!(
+            pos < m.len() && m[pos] == 0xB4,
+            "expected 0xB4 SCOL trailer in freshly compacted .tsst"
+        );
+        let trimmed_meta = &m[..pos];
+        let mut rebuilt = Vec::with_capacity(8 + trimmed_meta.len() + body_and_len.len() + 4);
+        rebuilt.extend_from_slice(b"TSST");
+        rebuilt.extend_from_slice(&(trimmed_meta.len() as u32).to_le_bytes());
+        rebuilt.extend_from_slice(trimmed_meta);
+        rebuilt.extend_from_slice(&body_and_len);
+        let crc = crate::crypto::crc32c::crc32c(&rebuilt);
+        rebuilt.extend_from_slice(&crc.to_le_bytes());
+        raw.clear();
+        raw.extend_from_slice(&rebuilt);
+        fs::write(path, &raw).unwrap();
+    }
+
+    #[test]
+    fn test_auto_tenant_compactor_converges_mixed_segments_and_legacy_scol_and_handle_lifecycle() {
+        use crate::model::eval::{EvalScore, ScoreSource};
+
+        let nonce = SpanId::new_random().to_hex();
+        let data_dir = std::env::temp_dir().join(format!("trajectdb_auto_compact_{nonce}"));
+        let segs_dir = data_dir.join("segments");
+        let lsm_dir = data_dir.join("eval_lsm");
+        fs::create_dir_all(&segs_dir).unwrap();
+        fs::create_dir_all(&lsm_dir).unwrap();
+
+        let tenants = ["proj_alpha", "proj_beta", "proj_gamma"];
+        let base_ns = 1_740_000_000_000_000_000u64;
+        let mut expected_spans: HashMap<(TraceId, SpanId), String> = HashMap::new();
+
+        // 1. Write 3 mixed-tenant `.tseg` segments (each containing all 3 tenants: 30 spans/tenant/seg).
+        {
+            let mut cstore = ColumnarStore::open(&segs_dir).unwrap();
+            let mut lsn = 1u64;
+            for seg_round in 0..3u64 {
+                let mut batch = Vec::new();
+                let start_lsn = lsn;
+                for (ti, &tenant) in tenants.iter().enumerate() {
+                    for row in 0..30u64 {
+                        let tid = TraceId::new_random();
+                        let sid = SpanId::new_random();
+                        let mut sp = make_test_span(
+                            tid,
+                            sid,
+                            base_ns + seg_round * 1_000_000 + (ti as u64) * 10_000 + row * 10,
+                            Some(tenant),
+                        );
+                        sp.attributes
+                            .insert("org_id".into(), JsonValue::String("shared_org".into()));
+                        expected_spans.insert((tid, sid), tenant.to_string());
+                        batch.push(sp);
+                        lsn += 1;
+                    }
+                }
+                cstore.flush_spans(&batch, start_lsn, lsn - 1).unwrap();
+            }
+            assert_eq!(cstore.segments.len(), 3);
+            for seg in &cstore.segments {
+                assert!(
+                    is_mixed_tenant_segment(seg),
+                    "input segment {} must be detected as mixed-tenant",
+                    seg.zonemap.segment_id
+                );
+            }
+        }
+
+        // 2. Write 45 eval scores into EvalLsmStore, compact to L1, and strip 0xB4 SCOL trailer
+        //    to simulate a legacy pre-SCOL `.tsst` file on disk!
+        let mut expected_score_ids: HashSet<String> = HashSet::new();
+        {
+            let mut lsm = EvalLsmStore::open(&lsm_dir, 4 * 1024 * 1024).unwrap();
+            for i in 0..45u64 {
+                let tid = TraceId::new_random();
+                let score = EvalScore {
+                    score_id: format!("sc_{i:04}"),
+                    trace_id: tid,
+                    span_id: None,
+                    name: if i % 2 == 0 {
+                        "accuracy".into()
+                    } else {
+                        "latency_grade".into()
+                    },
+                    value_num: Some((i as f64) / 45.0),
+                    value_bool: Some(i % 2 == 0),
+                    value_cat: None,
+                    source: ScoreSource::LlmJudge,
+                    evaluator_version: "v1".into(),
+                    rationale: format!("rationale payload {i}"),
+                    experiment_id: String::new(),
+                    dataset_item_id: String::new(),
+                    created_ns: base_ns + i * 1_000,
+                    version_ns: base_ns + i * 1_000,
+                };
+                expected_score_ids.insert(score.score_id.clone());
+                lsm.put_score(&score).unwrap();
+            }
+            lsm.compact_all().unwrap();
+            assert!(lsm.has_scol_index());
+        }
+        // Strip 0xB4 trailer from every `.tsst` file in `lsm_dir`.
+        for entry in fs::read_dir(&lsm_dir).unwrap() {
+            let p = entry.unwrap().path();
+            if p.extension().and_then(|e| e.to_str()) == Some("tsst") {
+                strip_scol_0xb4_from_tsst_file(&p);
+            }
+        }
+        {
+            let legacy_lsm = EvalLsmStore::open(&lsm_dir, 4 * 1024 * 1024).unwrap();
+            assert!(
+                !legacy_lsm.has_scol_index(),
+                "legacy stripped .tsst must report has_scol_index() == false before auto-compactor runs"
+            );
+            assert_eq!(legacy_lsm.all_scores().unwrap().len(), 45);
+        }
+
+        // 3. Run one direct `run_auto_compaction_pass`: must converge mixed segments -> 3 tenant-pure
+        //    segments AND upgrade legacy score `.tsst` -> `0xB4 SCOL` with 100% row preservation!
+        let cfg = AutoTenantCompactorConfig::default()
+            .with_min_mixed_segments(2)
+            .with_tenant_split_threshold_rows(50)
+            .with_auto_upgrade_scores_scol(true)
+            .with_max_segments_per_cycle(16);
+        let res = run_auto_compaction_pass(&data_dir, &cfg, None).unwrap();
+        assert!(res.did_work);
+        assert_eq!(res.mixed_segments_detected, 3);
+        assert_eq!(res.segments_repacked, 3);
+        assert_eq!(res.output_segments_created, 3);
+        assert_eq!(res.tenant_pure_segments_created, 3);
+        assert_eq!(res.rows_repacked, 270);
+        assert!(res.score_ssts_upgraded >= 1);
+
+        // Verify 100% span preservation AND tenant purity (including shared org_id non-loop safety!).
+        {
+            let reopened = ColumnarStore::open(&segs_dir).unwrap();
+            assert_eq!(reopened.segments.len(), 3);
+            let mut observed: HashMap<(TraceId, SpanId), String> = HashMap::new();
+            for seg in &reopened.segments {
+                assert!(
+                    !is_mixed_tenant_segment(seg),
+                    "output segment {} must be tenant-pure (even with shared org_id!)",
+                    seg.zonemap.segment_id
+                );
+                let spans = seg.read_all_spans().unwrap();
+                assert_eq!(spans.len(), 90);
+                let first_proj = spans[0]
+                    .attributes
+                    .get("project_id")
+                    .and_then(|v| v.as_str())
+                    .unwrap()
+                    .to_string();
+                for sp in spans {
+                    let p = sp
+                        .attributes
+                        .get("project_id")
+                        .and_then(|v| v.as_str())
+                        .unwrap()
+                        .to_string();
+                    assert_eq!(p, first_proj, "all rows in output segment must belong to one tenant");
+                    observed.insert((sp.trace_id, sp.span_id), p);
+                }
+            }
+            assert_eq!(observed, expected_spans);
+        }
+
+        // Verify 100% score preservation AND `0xB4 SCOL` upgrade!
+        {
+            let upgraded_lsm = EvalLsmStore::open(&lsm_dir, 4 * 1024 * 1024).unwrap();
+            assert!(
+                upgraded_lsm.has_scol_index(),
+                "auto-compactor must upgrade legacy score SST to 0xB4 SCOL"
+            );
+            let got_ids: HashSet<String> = upgraded_lsm
+                .all_scores()
+                .unwrap()
+                .into_iter()
+                .map(|s| s.score_id)
+                .collect();
+            assert_eq!(got_ids, expected_score_ids);
+        }
+
+        // Second pass immediately after convergence MUST be a zero-work no-op!
+        let res2 = run_auto_compaction_pass(&data_dir, &cfg, None).unwrap();
+        assert!(!res2.did_work);
+        assert_eq!(res2.segments_repacked, 0);
+        assert_eq!(res2.score_ssts_upgraded, 0);
+
+        // 4. Test background `AutoTenantCompactorHandle` (`trigger_now_and_wait` + prompt `Drop`)!
+        let bg_dir = std::env::temp_dir().join(format!("trajectdb_auto_bg_{nonce}"));
+        let bg_segs = bg_dir.join("segments");
+        let bg_lsm = bg_dir.join("eval_lsm");
+        fs::create_dir_all(&bg_segs).unwrap();
+        fs::create_dir_all(&bg_lsm).unwrap();
+        {
+            let mut cstore = ColumnarStore::open(&bg_segs).unwrap();
+            for r in 0..2u64 {
+                let mut batch = Vec::new();
+                for t in ["tenant_x", "tenant_y"] {
+                    for i in 0..35u64 {
+                        batch.push(make_test_span(
+                            TraceId::new_random(),
+                            SpanId::new_random(),
+                            base_ns + r * 100_000 + i,
+                            Some(t),
+                        ));
+                    }
+                }
+                cstore.flush_spans(&batch, r * 100 + 1, r * 100 + 70).unwrap();
+            }
+            let mut lsm = EvalLsmStore::open(&bg_lsm, 4 * 1024 * 1024).unwrap();
+            for r in 0..2u64 {
+                for i in 0..10u64 {
+                    lsm.put_score(&EvalScore {
+                        score_id: format!("bg_{r}_{i}"),
+                        trace_id: TraceId::new_random(),
+                        span_id: None,
+                        name: "helpfulness".into(),
+                        value_num: Some(0.95),
+                        value_bool: Some(true),
+                        value_cat: None,
+                        source: ScoreSource::Heuristic,
+                        evaluator_version: "v1".into(),
+                        rationale: String::new(),
+                        experiment_id: String::new(),
+                        dataset_item_id: String::new(),
+                        created_ns: base_ns + r * 1000 + i,
+                        version_ns: base_ns + r * 1000 + i,
+                    })
+                    .unwrap();
+                }
+                lsm.flush().unwrap();
+            }
+        }
+
+        let bg_cfg = AutoTenantCompactorConfig::default()
+            .with_check_interval(Duration::from_secs(30))
+            .with_min_mixed_segments(2)
+            .with_tenant_split_threshold_rows(50)
+            .with_auto_upgrade_scores_scol(true);
+        let handle = AutoTenantCompactorHandle::spawn_for_dir(bg_dir.clone(), bg_cfg, None).unwrap();
+        assert!(
+            handle.trigger_now_and_wait(Duration::from_secs(10)),
+            "background auto-compactor must wake immediately via Condvar"
+        );
+        let snap = handle.stats_snapshot();
+        assert!(snap.cycles_run >= 1);
+        assert_eq!(snap.tenant_compactions_completed, 1);
+        assert_eq!(snap.segments_repacked, 2);
+        assert!(snap.score_ssts_upgraded >= 2);
+        assert_eq!(snap.errors, 0);
+
+        // Prompt shutdown via `Drop` MUST NOT wait for the 30s check interval!
+        let drop_t0 = Instant::now();
+        drop(handle);
+        assert!(
+            drop_t0.elapsed() < Duration::from_secs(1),
+            "AutoTenantCompactorHandle Drop must shut down promptly without sleeping check_interval"
+        );
+
+        let bg_reopened = ColumnarStore::open(&bg_segs).unwrap();
+        assert_eq!(bg_reopened.segments.len(), 2);
+        assert_eq!(bg_reopened.total_rows(), 140);
+        for seg in &bg_reopened.segments {
+            assert!(!is_mixed_tenant_segment(seg));
+        }
+        let bg_lsm_reopened = EvalLsmStore::open(&bg_lsm, 4 * 1024 * 1024).unwrap();
+        assert!(bg_lsm_reopened.has_scol_index());
+        assert_eq!(bg_lsm_reopened.all_scores().unwrap().len(), 20);
+
+        let _ = fs::remove_dir_all(&data_dir);
+        let _ = fs::remove_dir_all(&bg_dir);
+    }
+
+    #[test]
+    fn test_auto_tenant_compactor_concurrent_reader_safety_and_tdv_optimistic_abort() {
+        let nonce = SpanId::new_random().to_hex();
+        let segs_dir = std::env::temp_dir().join(format!("trajectdb_auto_reader_{nonce}"));
+        fs::create_dir_all(&segs_dir).unwrap();
+        let base_ns = 1_745_000_000_000_000_000u64;
+
+        let mut store = ColumnarStore::open(&segs_dir).unwrap();
+        for r in 0..2u64 {
+            let mut batch = Vec::new();
+            for t in ["t1", "t2"] {
+                for i in 0..20u64 {
+                    batch.push(make_test_span(
+                        TraceId::new_random(),
+                        SpanId::new_random(),
+                        base_ns + r * 10_000 + i,
+                        Some(t),
+                    ));
+                }
+            }
+            store.flush_spans(&batch, r * 50 + 1, r * 50 + 40).unwrap();
+        }
+
+        // 1. Optimistic validation aborts cleanly if a concurrent `.tdv` soft-delete lands while
+        //    off-lock repacking is in flight (NEVER resurrects deleted rows!).
+        let cfg = AutoTenantCompactorConfig::default()
+            .with_min_mixed_segments(2)
+            .with_tenant_split_threshold_rows(25);
+        {
+            let snap1 = store.snapshot_segments();
+            let selected1 = select_mixed_segments_for_cycle(&snap1, &cfg);
+            assert_eq!(selected1.len(), 2);
+            let seg0_id = selected1[0].zonemap.segment_id;
+            let plan = build_tenant_repack_offlock(
+                &selected1,
+                snap1.len(),
+                &segs_dir,
+                &cfg,
+                None,
+                None,
+                || Ok(store.reserve_offlock_flush_slot()),
+            )
+            .unwrap()
+            .expect("expected repack plan");
+            let built_paths: Vec<PathBuf> =
+                plan.new_segments.iter().map(|s| s.path.clone()).collect();
+            // Concurrent soft-delete mutates seg0 before `commit_to_columnar_store`!
+            store.soft_delete_rows_in_segment(seg0_id, &[0, 1]).unwrap();
+            let committed = plan.commit_to_columnar_store(&mut store).unwrap();
+            assert!(!committed, "commit must abort cleanly on concurrent .tdv mutation");
+            for bp in &built_paths {
+                assert!(!bp.exists(), "aborted repack output must be cleaned up from disk");
+            }
+        }
+
+        // 2. Concurrent reader holding `Arc<ColumnarSegment>` across compaction still reads cleanly,
+        //    and retired file unlinks only after the last reader Arc drops!
+        let reader_arc = Arc::clone(&store.segments[0]);
+        let retired_path = reader_arc.path.clone();
+        let pass_res = run_auto_compaction_pass_on_stores(&mut store, None, &cfg).unwrap();
+        assert!(pass_res.did_work);
+        assert_eq!(pass_res.segments_repacked, 2);
+        assert_eq!(store.total_rows(), 78); // 80 - 2 soft-deleted rows!
+        // Retired file is STILL readable while reader holds `reader_arc`!
+        assert!(retired_path.exists());
+        assert_eq!(reader_arc.read_all_spans().unwrap().len(), 38);
+        drop(reader_arc);
+        assert!(
+            !retired_path.exists(),
+            "retired .tseg must unlink automatically once last reader Arc drops"
+        );
+
+        let _ = fs::remove_dir_all(&segs_dir);
+    }
+}
