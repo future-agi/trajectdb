@@ -1,0 +1,13232 @@
+//! Ultra-Compact Zero-Dependency Local-AI Engine (`TrajectEdgeDb`).
+//!
+//! Engineered for phones (iOS / Android), edge robotics (Raspberry Pi / Jetson / ROS2),
+//! desktop apps, and WebAssembly (`wasm32-unknown-unknown`) in browsers & edge workers.
+//!
+//! Core capabilities (pure Rust `std`, ZERO external crates):
+//! 1. **Universal Content-Addressed Deduplication (BLAKE3 + FastCDC + LZ4):**
+//!    - Unified chunk pool with Gear-hash FastCDC rolling boundaries (`2 KiB..8 KiB`)
+//!      deduplicating prompt turns, tool args/results, span outputs, memory contents,
+//!      vector document texts, and arbitrary binary blobs (`put_blob`/`get_blob`).
+//!    - Merkle-DAG conversation prefix deduplication + KV-cache reuse & cliff analytics.
+//!    - Temporal XOR-delta frame deduplication (`put_frame`/`get_frame`) for screen/camera streams.
+//!    - Global string interning dictionary (`u32` IDs) for all repeated metadata.
+//!    - Content-addressed SQ8 quantized vector pool (+ optional exact f32 + 1-bit sign sketch).
+//!    - Lossless temporal float-XOR + zero-run RLE deduplication for robotics sensor rings.
+//! 2. **Native Compact Vector Search** (Cosine / Dot / L2 + 1-bit Hamming prefilter + rerank).
+//! 3. **Native BM25 Full-Text Search + Reciprocal Rank Fusion (RRF) Hybrid Search.**
+//! 4. **Bi-Temporal Cognitive Agent Memory** (valid-time windows + 1-hop knowledge graph).
+//! 5. **Trajectory Pattern Matching & On-Device Agent Loop Detection.**
+//! 6. **Lightweight Embedded SQL Engine** over virtual tables (`spans`, `memories`, `vectors`,
+//!    `sensors`, `kv_cache`, `agent_loops`, `dedup_stats`).
+//! 7. **Single-Buffer / Single-File `.tedge` Binary Snapshot** (`TEDG\x01`, LZ4 + CRC32C verified
+//!    BEFORE decompression, strict 256 MiB zip-bomb cap), **Crash-Safe `.tedge.wal` Micro-WAL**
+//!    (`TEDW\x01`, `TDWF` CRC32C-framed append log with torn-tail recovery & atomic checkpoint),
+//!    and **Bidirectional BLAKE3 Merkle-Hash Delta Sync** (`Edge <-> Cloud`).
+
+use std::borrow::Cow;
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+#[cfg(not(target_arch = "wasm32"))]
+use std::fs;
+#[cfg(not(target_arch = "wasm32"))]
+use std::io::{Read, Seek, SeekFrom, Write};
+#[cfg(not(target_arch = "wasm32"))]
+use std::path::{Path, PathBuf};
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use crate::codec::base64::{
+    base64_decode, base64_decode_bounded, base64_encode, hex_decode, hex_encode,
+};
+use crate::codec::json::{self, JsonValue};
+use crate::codec::lz4;
+use crate::codec::varint;
+use crate::crypto::blake3::{self, Blake3Hasher};
+use crate::crypto::crc32c::{crc32c, crc32c_append};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::crypto::proofs::{HybridPqSignature, HybridPqVerifyingKey};
+use crate::crypto::xchacha20;
+use crate::edge_compaction::{
+    EdgeCompactionLedger, EdgeCompactionRecord, EdgeRehydrateMode, EdgeTurn, EDGE_MAX_LEDGER_BYTES,
+};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::edge_flight_recorder::{PolicyAuthMode, MIN_FLEET_SIGNING_KEY_BYTES};
+use crate::edge_flight_recorder::{
+    EdgeEncryptionKey as FlightEncryptionKey, EdgeFlightRecorder, EnqueueStatus,
+    FlightRecorderConfig, FrameModality, FrozenClip, PolicyDeploymentSummary,
+    RecorderFrame, ThresholdOp, TriggerCondition, TriggerEvent, TriggerPolicy, TriggerRule,
+    MAX_CLIP_BUNDLE_BYTES, MAX_FRAME_METRICS, MAX_IDENTIFIER_BYTES, MAX_POLICY_RULES,
+    MAX_TRIGGER_CONDITION_DEPTH,
+};
+use crate::error::{DbError, Result};
+
+/// `.tedge` file magic bytes (`TEDG`).
+pub const EDGE_MAGIC: [u8; 4] = *b"TEDG";
+/// Encrypted `.tedge` envelope magic bytes (`TEDE`).
+pub const EDGE_ENCRYPTED_MAGIC: [u8; 4] = *b"TEDE";
+/// Encrypted `.tedge` envelope format version.
+pub const EDGE_ENCRYPTED_VERSION: u16 = 1;
+/// Encrypted `.tedge` envelope header size: magic(4) + version(2) + flags(2) + nonce(24).
+pub const EDGE_ENCRYPTED_HEADER_BYTES: usize = 32;
+/// `.tedge` binary format version (v2 persists `checkpoint_wal_seq` watermark; v1 still readable).
+pub const EDGE_VERSION: u8 = 2;
+/// Flag bit indicating LZ4-compressed canonical payload.
+pub const EDGE_FLAG_LZ4: u8 = 0x01;
+/// Hard safety cap against zip-bomb snapshots (256 MiB).
+pub const MAX_EDGE_SNAPSHOT_BYTES: usize = 256 * 1024 * 1024;
+/// `.tedge.wal` stream/file magic bytes (`TEDW`).
+pub const EDGE_WAL_MAGIC: [u8; 4] = *b"TEDW";
+/// `.tedge.wal` binary format version.
+pub const EDGE_WAL_VERSION: u8 = 1;
+/// Per-frame micro-WAL magic bytes (`TDWF`).
+pub const EDGE_WAL_FRAME_MAGIC: [u8; 4] = *b"TDWF";
+/// Fixed micro-WAL frame header size: magic(4) + seq(8) + op_tag(1) + payload_len(4) + crc32c(4).
+pub const EDGE_WAL_FRAME_HEADER_BYTES: usize = 21;
+/// Encrypted per-frame micro-WAL magic bytes (`TEWE`).
+pub const EDGE_WAL_ENC_FRAME_MAGIC: [u8; 4] = *b"TEWE";
+/// Encrypted micro-WAL frame format version.
+pub const EDGE_WAL_ENC_VERSION: u16 = 1;
+/// Flag bit on `TEWE` v1 encrypted WAL frames binding `wal_encryption_epoch` into AEAD AAD.
+pub const EDGE_WAL_ENC_FLAG_EPOCH_BOUND: u16 = 0x0001;
+/// Fixed encrypted micro-WAL frame header size: magic(4) + version(2) + flags(2) + seq(8) + nonce(24) + ct_len(4).
+pub const EDGE_WAL_ENC_FRAME_HEADER_BYTES: usize = 44;
+/// Hard safety cap per single micro-WAL frame payload (32 MiB).
+pub const MAX_EDGE_WAL_FRAME_BYTES: usize = 32 * 1024 * 1024;
+/// Default WAL auto-checkpoint threshold (4 MiB).
+pub const DEFAULT_WAL_CHECKPOINT_THRESHOLD_BYTES: usize = 4 * 1024 * 1024;
+/// Default bounded capacity for robotics sensor ring buffer.
+pub const DEFAULT_MAX_SENSOR_FRAMES: usize = 100_000;
+
+const WAL_OP_INGEST_SPAN: u8 = 1;
+const WAL_OP_INGEST_MESSAGES: u8 = 2;
+const WAL_OP_PUT_BLOB: u8 = 3;
+const WAL_OP_PUT_FRAME: u8 = 4;
+const WAL_OP_UPSERT_VECTOR: u8 = 5;
+const WAL_OP_REMEMBER: u8 = 6;
+const WAL_OP_INVALIDATE_MEMORY: u8 = 7;
+const WAL_OP_ADD_MEMORY_EDGE: u8 = 8;
+const WAL_OP_INGEST_SENSOR_FRAME: u8 = 9;
+const WAL_OP_COMPACTION_TURN: u8 = 10;
+const WAL_OP_COMPACTION_EDGE: u8 = 11;
+const WAL_OP_COMPACTION_HEAD: u8 = 12;
+const WAL_OP_COMPACTION_DELTA: u8 = 13;
+const MAX_SYNC_DELTA_ITEMS: usize = 100_000;
+const PROLLY_MIN_ENTRIES: usize = 4;
+const PROLLY_MAX_ENTRIES: usize = 64;
+const PROLLY_BOUNDARY_THRESHOLD: u16 = 4096; // 65536 / 16 (avg fanout ~16)
+const MAX_PROLLY_REQUEST_HASHES: usize = 256;
+const MAX_PROLLY_RESPONSE_ITEMS: usize = 16_384;
+
+const FASTCDC_THRESHOLD: usize = 4096;
+const FASTCDC_MIN_CHUNK: usize = 2048;
+const FASTCDC_AVG_CHUNK: usize = 4096;
+const FASTCDC_MAX_CHUNK: usize = 8192;
+// Normalized FastCDC masks (13 bits before AVG_CHUNK, 11 bits after AVG_CHUNK)
+const FASTCDC_MASK_S: u64 = 0x0000_d900_0353_0000;
+const FASTCDC_MASK_L: u64 = 0x0000_d900_0003_0000;
+
+const MAX_FRAME_DELTA_CHAIN: u16 = 64;
+const SENSOR_KEYFRAME_INTERVAL: u32 = 64;
+const MAX_SECTION_ITEMS: usize = 10_000_000;
+const MAX_STORED_CHUNK_RAW_BYTES: u32 = 64 * 1024;
+const MAX_INITIAL_CAPACITY: usize = 4096;
+const MAX_SNAPSHOT_BM25_BYTES: usize = 32 * 1024 * 1024;
+const MAX_SNAPSHOT_BM25_DOC_BYTES: usize = 128 * 1024;
+const MAX_SNAPSHOT_SENSOR_SAMPLES: usize = 64 * 1024 * 1024;
+const RRF_K: f64 = 60.0;
+
+/// Deterministic 256-entry 64-bit Gear hash table (SplitMix64, lazily initialized to avoid
+/// embedding 2 KiB of incompressible random bytes in WASM `.rodata`).
+fn gear_table() -> &'static [u64; 256] {
+    static TABLE: std::sync::OnceLock<[u64; 256]> = std::sync::OnceLock::new();
+    TABLE.get_or_init(|| {
+        let mut table = [0u64; 256];
+        let mut i = 0usize;
+        let mut state = 0x5445_4447_2026_0001u64; // "TEDG" seed
+        while i < 256 {
+            state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            table[i] = z ^ (z >> 31);
+            i += 1;
+        }
+        table
+    })
+}
+
+/// Pure-Rust Gear-hash FastCDC rolling chunker.
+/// Returns slice views over `data` with content-defined boundaries (`2 KiB..8 KiB` for `>= 4 KiB`).
+pub fn fastcdc_chunk(data: &[u8]) -> Vec<&[u8]> {
+    if data.is_empty() {
+        return Vec::new();
+    }
+    if data.len() < FASTCDC_THRESHOLD {
+        return vec![data];
+    }
+    let table = gear_table();
+    let mut chunks = Vec::with_capacity(data.len() / FASTCDC_AVG_CHUNK + 2);
+    let mut offset = 0usize;
+    while offset < data.len() {
+        let remaining = data.len() - offset;
+        if remaining <= FASTCDC_MIN_CHUNK {
+            chunks.push(&data[offset..]);
+            break;
+        }
+        let max_len = remaining.min(FASTCDC_MAX_CHUNK);
+        let normal_end = remaining.min(FASTCDC_AVG_CHUNK);
+        let slice = &data[offset..offset + max_len];
+        let mut fp: u64 = 0;
+        let mut i = FASTCDC_MIN_CHUNK;
+        let mut cut = max_len;
+
+        while i < normal_end {
+            fp = (fp << 1).wrapping_add(table[slice[i] as usize]);
+            if (fp & FASTCDC_MASK_S) == 0 {
+                cut = i + 1;
+                break;
+            }
+            i += 1;
+        }
+        if cut == max_len {
+            while i < max_len {
+                fp = (fp << 1).wrapping_add(table[slice[i] as usize]);
+                if (fp & FASTCDC_MASK_L) == 0 {
+                    cut = i + 1;
+                    break;
+                }
+                i += 1;
+            }
+        }
+        chunks.push(&data[offset..offset + cut]);
+        offset += cut;
+    }
+    chunks
+}
+
+// ── Public Data Types ────────────────────────────────────────────────────────────────────────────
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum EdgeDistanceMetric {
+    #[default]
+    Cosine,
+    Dot,
+    L2,
+}
+
+impl EdgeDistanceMetric {
+    pub fn parse(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "dot" | "ip" | "inner_product" => Self::Dot,
+            "l2" | "euclidean" => Self::L2,
+            _ => Self::Cosine,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct EdgeSpanMeta {
+    pub span_id: Option<String>,
+    pub parent_span_id: Option<String>,
+    pub name: Option<String>,
+    pub kind: Option<String>,
+    pub model: Option<String>,
+    pub tool_name: Option<String>,
+    pub tool_args: Option<String>,
+    pub tool_result: Option<String>,
+    pub status: Option<String>,
+    pub error_message: Option<String>,
+    pub timestamp_ms: u64,
+    pub latency_ms: f64,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cost_usd: f64,
+    pub output_text: Option<String>,
+    pub attrs: BTreeMap<String, JsonValue>,
+}
+
+#[derive(Debug, Clone)]
+pub struct EdgeSpan {
+    pub span_id: String,
+    pub trace_id: String,
+    pub parent_span_id: Option<String>,
+    pub name: String,
+    pub kind: String,
+    pub model: Option<String>,
+    pub tool_name: Option<String>,
+    pub tool_args: Option<String>,
+    pub tool_result: Option<String>,
+    pub status: String,
+    pub error_message: Option<String>,
+    pub timestamp_ms: u64,
+    pub latency_ms: f64,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cost_usd: f64,
+    pub prompt_head_hash: Option<String>,
+    pub output_text: Option<String>,
+    pub messages: Option<Vec<(String, String)>>,
+    pub attrs: BTreeMap<String, JsonValue>,
+}
+
+impl Default for EdgeSpan {
+    fn default() -> Self {
+        Self {
+            span_id: String::new(),
+            trace_id: String::new(),
+            parent_span_id: None,
+            name: String::new(),
+            kind: "llm".to_string(),
+            model: None,
+            tool_name: None,
+            tool_args: None,
+            tool_result: None,
+            status: "ok".to_string(),
+            error_message: None,
+            timestamp_ms: 0,
+            latency_ms: 0.0,
+            input_tokens: 0,
+            output_tokens: 0,
+            cost_usd: 0.0,
+            prompt_head_hash: None,
+            output_text: None,
+            messages: None,
+            attrs: BTreeMap::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct EdgeIngestResult {
+    pub span_id: String,
+    pub trace_id: String,
+    pub head_hash: String,
+    pub total_turns: usize,
+    pub reused_prefix_turns: usize,
+    pub new_nodes: usize,
+    pub logical_bytes: u64,
+    pub physical_bytes_added: u64,
+    pub kv_cache_reuse_ratio: f64,
+}
+
+#[derive(Debug, Clone)]
+pub struct EdgeCacheBustCliff {
+    pub trace_id: String,
+    pub span_id: String,
+    pub turn_index: usize,
+    pub total_turns: usize,
+    pub previous_reuse_ratio: f64,
+    pub current_reuse_ratio: f64,
+    pub busted_tokens_est: u64,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct EdgeKvCacheStats {
+    pub total_conversations: u64,
+    pub total_merkle_nodes: usize,
+    pub total_logical_bytes: u64,
+    pub total_physical_bytes: u64,
+    pub compression_dedup_ratio: f64,
+    pub total_turns_ingested: u64,
+    pub reused_prefix_turns: u64,
+    pub kv_cache_reuse_ratio: f64,
+    pub cache_bust_cliffs: Vec<EdgeCacheBustCliff>,
+}
+
+#[derive(Debug, Clone)]
+pub struct EdgeSearchHit {
+    pub id: String,
+    pub kind: String,
+    pub namespace: String,
+    pub score: f64,
+    pub text: Option<String>,
+    pub metadata: BTreeMap<String, JsonValue>,
+}
+
+#[derive(Debug, Clone)]
+pub struct EdgeMemory {
+    pub id: String,
+    pub user_id: String,
+    pub content: String,
+    pub embedding: Option<Vec<f32>>,
+    pub valid_from_ms: u64,
+    pub valid_until_ms: Option<u64>,
+    pub ingested_at_ms: u64,
+    pub importance: f32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EdgeMemoryEdge {
+    pub from_id: String,
+    pub relation: String,
+    pub to_id: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct EdgeMemoryNeighbor {
+    pub relation: String,
+    pub direction: String,
+    pub target_id: String,
+    pub target_content: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct EdgeMemoryHit {
+    pub id: String,
+    pub user_id: String,
+    pub content: String,
+    pub score: f64,
+    pub valid_from_ms: u64,
+    pub valid_until_ms: Option<u64>,
+    pub importance: f32,
+    pub neighbors: Vec<EdgeMemoryNeighbor>,
+}
+
+#[derive(Debug, Clone)]
+pub struct EdgeLoopFinding {
+    pub trace_id: String,
+    pub step_signature: String,
+    pub repeat_count: usize,
+    pub start_index: usize,
+    pub span_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct EdgeSensorFrame {
+    pub episode_id: String,
+    pub timestamp_ms: u64,
+    pub modality: String,
+    pub values: Vec<f32>,
+}
+
+#[derive(Debug, Clone)]
+pub struct EdgeQueryResult {
+    pub columns: Vec<String>,
+    pub rows: Vec<Vec<JsonValue>>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct EdgeDedupStats {
+    pub logical_bytes_total: u64,
+    pub stored_bytes_total: u64,
+    pub dedup_ratio: f64,
+    pub unique_chunks: usize,
+    pub total_chunk_refs: u64,
+    pub chunk_logical_bytes: u64,
+    pub chunk_stored_bytes: u64,
+    pub unique_strings: usize,
+    pub total_string_refs: u64,
+    pub string_logical_bytes: u64,
+    pub string_stored_bytes: u64,
+    pub unique_vectors: usize,
+    pub total_vector_refs: u64,
+    pub vector_logical_bytes: u64,
+    pub vector_stored_bytes: u64,
+    pub frames_stored: usize,
+    pub frame_logical_bytes: u64,
+    pub frame_stored_bytes: u64,
+    pub sensor_frames_stored: usize,
+    pub sensor_logical_bytes: u64,
+    pub sensor_stored_bytes: u64,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct EdgeStats {
+    pub spans: usize,
+    pub merkle_nodes: usize,
+    pub blobs: usize,
+    pub vectors: usize,
+    pub memories: usize,
+    pub memory_edges: usize,
+    pub frames: usize,
+    pub sensor_frames: usize,
+    pub kv_cache: EdgeKvCacheStats,
+    pub dedup: EdgeDedupStats,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct EdgeWalStats {
+    pub enabled: bool,
+    pub persistent_file: bool,
+    pub sync_on_append: bool,
+    pub wal_seq: u64,
+    pub frames_since_checkpoint: u64,
+    pub bytes_since_checkpoint: u64,
+    pub checkpoint_threshold_bytes: usize,
+    pub needs_checkpoint: bool,
+    pub total_checkpoints: u64,
+    pub recovered_frames: u64,
+    pub truncated_tail_bytes: u64,
+    pub last_error: Option<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct EdgeWalReplayReport {
+    pub frames_replayed: u64,
+    pub valid_bytes: usize,
+    pub truncated_tail_bytes: usize,
+    pub last_seq: u64,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct EdgeCheckpointReport {
+    pub snapshot_bytes: usize,
+    pub wal_bytes_cleared: u64,
+    pub wal_frames_cleared: u64,
+    pub total_checkpoints: u64,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct EdgeSyncManifest {
+    pub chunk_hashes: Vec<String>,
+    pub merkle_heads: Vec<String>,
+    pub span_ids: Vec<String>,
+    pub memory_ids: Vec<String>,
+    pub sync_seq: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct EdgeSyncChunk {
+    pub hash: String,
+    pub raw_len: u32,
+    pub lz4_bytes: Vec<u8>,
+}
+
+#[derive(Debug, Clone)]
+pub struct EdgeSyncBlob {
+    pub hash: String,
+    pub raw_len: u64,
+    pub chunk_hashes: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct EdgeSyncMerkleNode {
+    pub hash: String,
+    pub parent: Option<String>,
+    pub depth: u32,
+    pub role: String,
+    pub content_blob: String,
+    pub raw_len: u32,
+    pub token_est: u32,
+}
+
+#[derive(Debug, Clone)]
+pub struct EdgeSyncSpan {
+    pub span_id: String,
+    pub trace_id: String,
+    pub parent_span_id: Option<String>,
+    pub name: String,
+    pub kind: String,
+    pub model: Option<String>,
+    pub tool_name: Option<String>,
+    pub tool_args_blob: Option<String>,
+    pub tool_result_blob: Option<String>,
+    pub status: String,
+    pub error_blob: Option<String>,
+    pub timestamp_ms: u64,
+    pub latency_ms: f64,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cost_usd: f64,
+    pub prompt_head_hash: Option<String>,
+    pub output_blob: Option<String>,
+    pub attrs_blob: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct EdgeSyncMemory {
+    pub id: String,
+    pub user_id: String,
+    pub content_blob: String,
+    pub content_override: Option<String>,
+    pub embedding: Option<Vec<f32>>,
+    pub valid_from_ms: u64,
+    pub valid_until_ms: Option<u64>,
+    pub ingested_at_ms: u64,
+    pub importance: f32,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct EdgeSyncDelta {
+    pub sync_seq: u64,
+    pub from_span_count: usize,
+    pub chunks: Vec<EdgeSyncChunk>,
+    pub blobs: Vec<EdgeSyncBlob>,
+    pub merkle_nodes: Vec<EdgeSyncMerkleNode>,
+    pub spans: Vec<EdgeSyncSpan>,
+    pub memories: Vec<EdgeSyncMemory>,
+    pub memory_edges: Vec<EdgeMemoryEdge>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct EdgeSyncApplyResult {
+    pub chunks_inserted: usize,
+    pub chunks_deduped: usize,
+    pub merkle_nodes_inserted: usize,
+    pub spans_inserted: usize,
+    pub spans_skipped: usize,
+    pub memories_inserted: usize,
+    pub memories_updated: usize,
+    pub edges_inserted: usize,
+}
+
+/// Internal child pointer inside a content-defined BLAKE3 Prolly-Tree (`ProllySyncTree`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProllyNodeRef {
+    pub max_key: String,
+    pub subtree_hash: [u8; 32],
+    pub item_count: u32,
+}
+
+/// Compact `< 1 KiB` root summary for initiating `O(d log N)` Prolly-Tree set reconciliation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProllySyncSummary {
+    pub root_hash: [u8; 32],
+    pub height: u8,
+    pub total_items: u32,
+    pub children: Vec<ProllyNodeRef>,
+}
+
+/// Leaf entry inside a Prolly-Tree covering all 4 sync namespaces (`chunk:`, `node:`, `span:`, `mem:`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProllyLeafEntry {
+    pub key: String,
+    pub version_hash: [u8; 32],
+}
+
+/// Expanded children (internal node) or leaf entries returned for a requested Prolly node hash.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProllyNodeDetail {
+    Internal {
+        hash: [u8; 32],
+        level: u8,
+        children: Vec<ProllyNodeRef>,
+    },
+    Leaf {
+        hash: [u8; 32],
+        entries: Vec<ProllyLeafEntry>,
+    },
+}
+
+/// Result of multi-round `O(d log N)` Prolly-Tree set reconciliation between two peers.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ProllyDiffStats {
+    pub missing_on_remote: Vec<String>,
+    pub missing_on_local: Vec<String>,
+    pub rounds: usize,
+    pub handshake_bytes_exchanged: usize,
+}
+
+#[derive(Debug, Clone)]
+enum ProllyStoredNode {
+    Internal {
+        level: u8,
+        children: Vec<ProllyNodeRef>,
+    },
+    Leaf {
+        entries: Vec<ProllyLeafEntry>,
+    },
+}
+
+/// Deterministic, history-independent, zero-dependency BLAKE3 Prolly-Tree for `O(d log N)` sync.
+#[derive(Debug, Clone)]
+pub struct ProllySyncTree {
+    root_hash: [u8; 32],
+    height: u8,
+    total_items: u32,
+    top_children: Vec<ProllyNodeRef>,
+    nodes: Vec<([u8; 32], ProllyStoredNode)>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug)]
+struct NativeWalState {
+    db_path: PathBuf,
+    wal_path: PathBuf,
+    file: Option<fs::File>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Clone for NativeWalState {
+    fn clone(&self) -> Self {
+        // Clones detach from the live WAL file descriptor so two instances never race on disk.
+        Self {
+            db_path: self.db_path.clone(),
+            wal_path: self.wal_path.clone(),
+            file: None,
+        }
+    }
+}
+
+// ── Internal Universal Deduplication Stores ──────────────────────────────────────────────────────
+
+#[derive(Debug, Clone)]
+struct StringPool {
+    strings: Vec<String>,
+    lookup: HashMap<String, u32>,
+    total_refs: u64,
+    logical_bytes: u64,
+    stored_bytes: u64,
+}
+
+impl Default for StringPool {
+    fn default() -> Self {
+        let mut lookup = HashMap::new();
+        lookup.insert(String::new(), 0);
+        Self {
+            strings: vec![String::new()],
+            lookup,
+            total_refs: 0,
+            logical_bytes: 0,
+            stored_bytes: 0,
+        }
+    }
+}
+
+impl StringPool {
+    fn intern(&mut self, s: &str) -> u32 {
+        self.total_refs += 1;
+        self.logical_bytes += s.len() as u64;
+        if let Some(&id) = self.lookup.get(s) {
+            return id;
+        }
+        let id = self.strings.len() as u32;
+        self.stored_bytes += s.len() as u64;
+        let owned = s.to_string();
+        self.lookup.insert(owned.clone(), id);
+        self.strings.push(owned);
+        id
+    }
+
+    fn resolve(&self, id: u32) -> &str {
+        self.strings.get(id as usize).map(String::as_str).unwrap_or("")
+    }
+
+    fn unique_count(&self) -> usize {
+        self.strings.len().saturating_sub(1)
+    }
+}
+
+#[derive(Debug, Clone)]
+struct StoredChunk {
+    raw_len: u32,
+    compressed: Vec<u8>,
+    ref_count: u64,
+}
+
+#[derive(Debug, Clone)]
+struct BlobRecipe {
+    raw_len: u64,
+    chunk_hashes: Vec<[u8; 32]>,
+    ref_count: u64,
+}
+
+#[derive(Debug, Clone, Default)]
+struct ChunkPool {
+    chunks: HashMap<[u8; 32], StoredChunk>,
+    blobs: HashMap<[u8; 32], BlobRecipe>,
+    total_chunk_refs: u64,
+    logical_bytes: u64,
+    stored_bytes: u64,
+}
+
+impl ChunkPool {
+    /// Put arbitrary bytes via FastCDC + BLAKE3 + LZ4. Returns `(blob_hash, physical_bytes_added)`.
+    fn put(&mut self, bytes: &[u8]) -> ([u8; 32], u64) {
+        let blob_hash = blake3::hash(bytes);
+        self.logical_bytes += bytes.len() as u64;
+
+        if let Some(recipe) = self.blobs.get_mut(&blob_hash) {
+            recipe.ref_count += 1;
+            let chunk_count = recipe.chunk_hashes.len() as u64;
+            self.total_chunk_refs += chunk_count;
+            let hashes = recipe.chunk_hashes.clone();
+            for ch in hashes {
+                if let Some(c) = self.chunks.get_mut(&ch) {
+                    c.ref_count += 1;
+                }
+            }
+            return (blob_hash, 0);
+        }
+
+        let slices = fastcdc_chunk(bytes);
+        let mut chunk_hashes = Vec::with_capacity(slices.len());
+        let mut added: u64 = 0;
+
+        for slice in slices {
+            let ch = blake3::hash(slice);
+            chunk_hashes.push(ch);
+            self.total_chunk_refs += 1;
+            if let Some(existing) = self.chunks.get_mut(&ch) {
+                existing.ref_count += 1;
+            } else {
+                let compressed = lz4::compress(slice);
+                let clen = compressed.len() as u64;
+                added += clen;
+                self.stored_bytes += clen;
+                self.chunks.insert(
+                    ch,
+                    StoredChunk {
+                        raw_len: slice.len() as u32,
+                        compressed,
+                        ref_count: 1,
+                    },
+                );
+            }
+        }
+
+        self.blobs.insert(
+            blob_hash,
+            BlobRecipe {
+                raw_len: bytes.len() as u64,
+                chunk_hashes,
+                ref_count: 1,
+            },
+        );
+        (blob_hash, added)
+    }
+
+    fn get(&self, blob_hash: &[u8; 32]) -> Result<Vec<u8>> {
+        let recipe = self
+            .blobs
+            .get(blob_hash)
+            .ok_or_else(|| not_found("blob not found"))?;
+        if recipe.raw_len > MAX_EDGE_SNAPSHOT_BYTES as u64 {
+            return Err(too_large("blob recipe length exceeds safety limit"));
+        }
+        let init_cap = usize::try_from(recipe.raw_len)
+            .unwrap_or(64 * 1024)
+            .min(64 * 1024);
+        let mut out = Vec::with_capacity(init_cap);
+        for ch in &recipe.chunk_hashes {
+            let chunk = self
+                .chunks
+                .get(ch)
+                .ok_or_else(|| corrupt("missing chunk in blob"))?;
+            if chunk.raw_len > MAX_STORED_CHUNK_RAW_BYTES {
+                return Err(corrupt("chunk declared raw_len exceeds max"));
+            }
+            let raw = lz4::decompress_bounded(&chunk.compressed, chunk.raw_len as usize)?;
+            if raw.len() != chunk.raw_len as usize {
+                return Err(corrupt("chunk decompressed length mismatch"));
+            }
+            let next_len = out
+                .len()
+                .checked_add(raw.len())
+                .ok_or_else(|| too_large("blob expansion overflowed usize"))?;
+            if next_len > MAX_EDGE_SNAPSHOT_BYTES {
+                return Err(too_large("blob expansion exceeds safety limit"));
+            }
+            out.extend_from_slice(&raw);
+        }
+        if out.len() as u64 != recipe.raw_len {
+            return Err(corrupt("blob reconstructed length mismatch"));
+        }
+        Ok(out)
+    }
+
+    fn get_string(&self, blob_hash: &[u8; 32]) -> Result<String> {
+        let bytes = self.get(blob_hash)?;
+        String::from_utf8(bytes).map_err(|_| corrupt("blob UTF-8 decode error"))
+    }
+}
+
+#[derive(Debug, Clone)]
+struct MerkleNode {
+    parent: Option<[u8; 32]>,
+    depth: u32,
+    role_id: u32,
+    content_blob: [u8; 32],
+    raw_len: u32,
+    token_est: u32,
+    ref_count: u64,
+}
+
+/// Norm-preserving deterministic orthogonal FWHT rotation (`O(D log D)` in-place).
+/// Uses exact power-of-2 butterfly blocks so `<R(x), R(y)> == <x, y>` and `||R(x)|| == ||x||`
+/// for every dimension `D >= 1` with zero padding.
+pub fn fwht_rotate_edge(buf: &mut [f32]) {
+    let n = buf.len();
+    if n <= 1 {
+        return;
+    }
+    fn fwht_pow2(s: &mut [f32]) {
+        let m = s.len();
+        if m <= 1 {
+            return;
+        }
+        let mut step = 1usize;
+        while step < m {
+            let stride = step << 1;
+            for base in (0..m).step_by(stride) {
+                for i in 0..step {
+                    let a = s[base + i];
+                    let b = s[base + i + step];
+                    s[base + i] = a + b;
+                    s[base + i + step] = a - b;
+                }
+            }
+            step = stride;
+        }
+        let inv = 1.0f32 / (m as f32).sqrt();
+        for x in s.iter_mut() {
+            *x *= inv;
+        }
+    }
+    fn apply_signs(s: &mut [f32], mut seed: u64) {
+        for x in s.iter_mut() {
+            seed = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let z = (seed ^ (seed >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            if (z >> 63) != 0 {
+                *x = -*x;
+            }
+        }
+    }
+    apply_signs(buf, 0x5445_4447_5242_5431);
+    let mut off = 0usize;
+    while off < n {
+        let blk = 1usize << (usize::BITS - 1 - (n - off).leading_zeros());
+        fwht_pow2(&mut buf[off..off + blk]);
+        off += blk;
+    }
+    if !n.is_power_of_two() {
+        apply_signs(buf, 0x5445_4447_5242_5432);
+        let mut end = n;
+        while end > 0 {
+            let blk = 1usize << (usize::BITS - 1 - end.leading_zeros());
+            fwht_pow2(&mut buf[end - blk..end]);
+            end -= blk;
+        }
+    }
+}
+
+/// Compact 4-bit FWHT-rotated RaBitQ code (`dim/2` bytes/vector = 8x smaller than f32, 2x smaller than SQ8).
+#[derive(Debug, Clone, Default)]
+struct RabitQ4Code {
+    codes: Vec<u8>,
+    scale: f32,
+    offset: f32,
+}
+
+impl RabitQ4Code {
+    #[inline(never)]
+    fn encode(vector: &[f32], norm: f32) -> Self {
+        let dim = vector.len();
+        let packed_len = dim.div_ceil(2);
+        if dim == 0 || norm <= 0.0 || !norm.is_finite() {
+            return Self {
+                codes: vec![0u8; packed_len],
+                scale: 0.0,
+                offset: 0.0,
+            };
+        }
+        let mut rot = vector.to_vec();
+        fwht_rotate_edge(&mut rot);
+
+        let mut min_r = f32::INFINITY;
+        let mut max_r = f32::NEG_INFINITY;
+        for &v in &rot {
+            if v < min_r {
+                min_r = v;
+            }
+            if v > max_r {
+                max_r = v;
+            }
+        }
+        let max_abs = min_r.abs().max(max_r.abs());
+        if max_abs <= 0.0 || !max_abs.is_finite() {
+            return Self {
+                codes: vec![0u8; packed_len],
+                scale: 0.0,
+                offset: 0.0,
+            };
+        }
+
+        // Evaluate full range + 3 symmetric RaBitQ clip intervals to maximize cos(r, r_hat)
+        let intervals = [
+            (min_r, max_r),
+            (-max_abs, max_abs),
+            (-max_abs * 0.85, max_abs * 0.85),
+            (-max_abs * 0.72, max_abs * 0.72),
+        ];
+        let mut best_cos = -2.0f64;
+        let mut best_scale = 0.0f32;
+        let mut best_offset = 0.0f32;
+        let mut best_codes = vec![0u8; packed_len];
+        let mut cand_codes = vec![0u8; packed_len];
+        let norm64 = norm as f64;
+
+        for (lo, hi) in intervals {
+            let range = hi - lo;
+            if range <= 0.0 {
+                continue;
+            }
+            let sc = range / 15.0;
+            let inv = 1.0 / sc;
+            let mut dot_rh = 0.0f64;
+            let mut nh2 = 0.0f64;
+            cand_codes.fill(0);
+            for (i, &x) in rot.iter().enumerate() {
+                let q = ((x - lo) * inv).round().clamp(0.0, 15.0) as u8;
+                let xh = (lo + (q as f32) * sc) as f64;
+                dot_rh += (x as f64) * xh;
+                nh2 += xh * xh;
+                if (i & 1) == 0 {
+                    cand_codes[i >> 1] = q;
+                } else {
+                    cand_codes[i >> 1] |= q << 4;
+                }
+            }
+            if nh2 > 0.0 {
+                let cos_sim = dot_rh / (norm64 * nh2.sqrt());
+                if cos_sim > best_cos {
+                    best_cos = cos_sim;
+                    // Fold unbiased RaBitQ rescaling alpha = <r, r_hat> / ||r_hat||^2 into (scale, offset)
+                    let alpha = (dot_rh / nh2) as f32;
+                    best_scale = alpha * sc;
+                    best_offset = alpha * lo;
+                    best_codes.copy_from_slice(&cand_codes);
+                }
+            }
+        }
+
+        Self {
+            codes: best_codes,
+            scale: best_scale,
+            offset: best_offset,
+        }
+    }
+
+    #[inline(never)]
+    fn quantize_query(query: &[f32]) -> (Vec<i16>, f32, f64) {
+        let mut q_rot = query.to_vec();
+        fwht_rotate_edge(&mut q_rot);
+        let mut q_sum = 0.0f64;
+        let mut max_abs = 0.0f32;
+        for &v in &q_rot {
+            q_sum += v as f64;
+            let a = v.abs();
+            if a > max_abs {
+                max_abs = a;
+            }
+        }
+        if max_abs <= 0.0 || !max_abs.is_finite() || !q_sum.is_finite() {
+            return (vec![0i16; q_rot.len()], 0.0, 0.0);
+        }
+        let q_scale = max_abs / 2047.0;
+        let inv = 1.0 / q_scale;
+        let q_i16: Vec<i16> = q_rot
+            .iter()
+            .map(|&v| (v * inv).round().clamp(-2047.0, 2047.0) as i16)
+            .collect();
+        (q_i16, q_scale, q_sum)
+    }
+
+    #[inline]
+    fn dot_i16(&self, q_i16: &[i16], q_scale: f32, q_sum: f64) -> f64 {
+        let pairs = q_i16.len() / 2;
+        if self.codes.len() < q_i16.len().div_ceil(2) {
+            return 0.0;
+        }
+        let mut acc = 0i64;
+        for (&b, pair) in self.codes[..pairs].iter().zip(q_i16.as_chunks::<2>().0) {
+            acc += ((b & 0x0F) as i64) * (pair[0] as i64)
+                + ((b >> 4) as i64) * (pair[1] as i64);
+        }
+        if (q_i16.len() & 1) == 1 {
+            acc += ((self.codes[pairs] & 0x0F) as i64) * (q_i16[q_i16.len() - 1] as i64);
+        }
+        let res = (self.offset as f64) * q_sum
+            + (self.scale as f64) * ((acc as f64) * (q_scale as f64));
+        if res.is_finite() { res } else { 0.0 }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct StoredVector {
+    dim: u32,
+    norm: f32,
+    min_val: f32,
+    scale: f32,
+    sq8: Vec<u8>,
+    sign_bits: Vec<u64>,
+    rabitq4: RabitQ4Code,
+    exact_f32: Option<Vec<f32>>,
+    ref_count: u64,
+}
+
+impl StoredVector {
+    fn encode(vector: &[f32], store_exact_f32: bool) -> Self {
+        let dim = vector.len() as u32;
+        let mut norm_sq = 0.0f64;
+        let mut min_v = f32::INFINITY;
+        let mut max_v = f32::NEG_INFINITY;
+        for &v in vector {
+            norm_sq += (v as f64) * (v as f64);
+            if v < min_v {
+                min_v = v;
+            }
+            if v > max_v {
+                max_v = v;
+            }
+        }
+        let norm = norm_sq.sqrt() as f32;
+        let range = max_v - min_v;
+        let scale = if range > 0.0 { range / 255.0 } else { 0.0 };
+        let inv_scale = if scale > 0.0 { 1.0 / scale } else { 0.0 };
+
+        let mut sq8 = Vec::with_capacity(vector.len());
+        let mut sign_bits = vec![0u64; vector.len().div_ceil(64)];
+        for (i, &v) in vector.iter().enumerate() {
+            if v >= 0.0 {
+                sign_bits[i >> 6] |= 1u64 << (i & 63);
+            }
+            let q = if inv_scale > 0.0 {
+                ((v - min_v) * inv_scale).round().clamp(0.0, 255.0) as u8
+            } else {
+                0u8
+            };
+            sq8.push(q);
+        }
+        let rabitq4 = RabitQ4Code::encode(vector, norm);
+
+        Self {
+            dim,
+            norm,
+            min_val: min_v,
+            scale,
+            sq8,
+            sign_bits,
+            rabitq4,
+            exact_f32: if store_exact_f32 {
+                Some(vector.to_vec())
+            } else {
+                None
+            },
+            ref_count: 1,
+        }
+    }
+
+    #[inline]
+    fn score_rabitq4(
+        &self,
+        q_i16: &[i16],
+        q_scale: f32,
+        q_sum: f64,
+        q_norm: f32,
+        metric: EdgeDistanceMetric,
+    ) -> f64 {
+        let est_dot = self.rabitq4.dot_i16(q_i16, q_scale, q_sum);
+        let raw = match metric {
+            EdgeDistanceMetric::Cosine => {
+                let denom = (self.norm as f64) * (q_norm as f64);
+                if denom > 0.0 {
+                    (est_dot / denom).clamp(-1.0, 1.0)
+                } else {
+                    0.0
+                }
+            }
+            EdgeDistanceMetric::Dot => est_dot,
+            EdgeDistanceMetric::L2 => {
+                let n2 = (self.norm as f64) * (self.norm as f64)
+                    + (q_norm as f64) * (q_norm as f64)
+                    - 2.0 * est_dot;
+                -n2.max(0.0).sqrt()
+            }
+        };
+        if raw.is_finite() { raw } else { f64::NEG_INFINITY }
+    }
+
+    fn stored_bytes(&self) -> usize {
+        self.sq8.len()
+            + self.sign_bits.len() * 8
+            + 12
+            + self.exact_f32.as_ref().map_or(0, |v| v.len() * 4)
+    }
+
+    fn decode_f32(&self) -> Vec<f32> {
+        if let Some(ref exact) = self.exact_f32 {
+            return exact.clone();
+        }
+        let min_v = self.min_val;
+        let scale = self.scale;
+        self.sq8
+            .iter()
+            .map(|&q| min_v + (q as f32) * scale)
+            .collect()
+    }
+
+    fn score(&self, query: &[f32], query_norm: f32, metric: EdgeDistanceMetric) -> f64 {
+        if let Some(ref exact) = self.exact_f32 {
+            return score_f32_slices(exact, self.norm, query, query_norm, metric);
+        }
+        let min_v = self.min_val as f64;
+        let scale = self.scale as f64;
+        match metric {
+            EdgeDistanceMetric::Cosine => {
+                if query_norm <= 0.0 || self.norm <= 0.0 {
+                    return 0.0;
+                }
+                let mut dot = 0.0f64;
+                let mut v_norm_sq = 0.0f64;
+                for (&q_byte, &qv) in self.sq8.iter().zip(query.iter()) {
+                    let v = min_v + (q_byte as f64) * scale;
+                    dot += v * (qv as f64);
+                    v_norm_sq += v * v;
+                }
+                let denom = v_norm_sq.sqrt() * (query_norm as f64);
+                if denom > 0.0 {
+                    (dot / denom).clamp(-1.0, 1.0)
+                } else {
+                    0.0
+                }
+            }
+            EdgeDistanceMetric::Dot => {
+                let mut dot = 0.0f64;
+                for (&q_byte, &qv) in self.sq8.iter().zip(query.iter()) {
+                    let v = min_v + (q_byte as f64) * scale;
+                    dot += v * (qv as f64);
+                }
+                dot
+            }
+            EdgeDistanceMetric::L2 => {
+                let mut dist_sq = 0.0f64;
+                for (&q_byte, &qv) in self.sq8.iter().zip(query.iter()) {
+                    let diff = (min_v + (q_byte as f64) * scale) - (qv as f64);
+                    dist_sq += diff * diff;
+                }
+                -dist_sq.sqrt()
+            }
+        }
+    }
+}
+
+fn score_f32_slices(
+    v: &[f32],
+    v_norm: f32,
+    q: &[f32],
+    q_norm: f32,
+    metric: EdgeDistanceMetric,
+) -> f64 {
+    match metric {
+        EdgeDistanceMetric::Cosine => {
+            if v_norm <= 0.0 || q_norm <= 0.0 {
+                return 0.0;
+            }
+            let mut dot = 0.0f64;
+            for (&a, &b) in v.iter().zip(q.iter()) {
+                dot += (a as f64) * (b as f64);
+            }
+            (dot / ((v_norm as f64) * (q_norm as f64))).clamp(-1.0, 1.0)
+        }
+        EdgeDistanceMetric::Dot => {
+            let mut dot = 0.0f64;
+            for (&a, &b) in v.iter().zip(q.iter()) {
+                dot += (a as f64) * (b as f64);
+            }
+            dot
+        }
+        EdgeDistanceMetric::L2 => {
+            let mut dist_sq = 0.0f64;
+            for (&a, &b) in v.iter().zip(q.iter()) {
+                let d = (a as f64) - (b as f64);
+                dist_sq += d * d;
+            }
+            -dist_sq.sqrt()
+        }
+    }
+}
+
+fn hash_f32_slice(vec: &[f32]) -> [u8; 32] {
+    let mut h = Blake3Hasher::new();
+    h.update(&(vec.len() as u32).to_le_bytes());
+    for &v in vec {
+        // Normalize -0.0 to +0.0 for deterministic content addressing
+        let bits = if v == 0.0 { 0u32 } else { v.to_bits() };
+        h.update(&bits.to_le_bytes());
+    }
+    h.finalize()
+}
+
+#[derive(Debug, Clone, Default)]
+struct VectorPool {
+    vectors: HashMap<[u8; 32], StoredVector>,
+    total_refs: u64,
+    logical_bytes: u64,
+    stored_bytes: u64,
+}
+
+impl VectorPool {
+    fn intern(&mut self, vec: &[f32], store_exact_f32: bool) -> [u8; 32] {
+        let h = hash_f32_slice(vec);
+        self.total_refs += 1;
+        self.logical_bytes += (vec.len() * 4) as u64;
+        if let Some(existing) = self.vectors.get_mut(&h) {
+            existing.ref_count += 1;
+            if store_exact_f32 && existing.exact_f32.is_none() {
+                existing.exact_f32 = Some(vec.to_vec());
+                self.stored_bytes += (vec.len() * 4) as u64;
+            }
+            return h;
+        }
+        let sv = StoredVector::encode(vec, store_exact_f32);
+        self.stored_bytes += sv.stored_bytes() as u64;
+        self.vectors.insert(h, sv);
+        h
+    }
+
+    fn get(&self, hash: &[u8; 32]) -> Option<&StoredVector> {
+        self.vectors.get(hash)
+    }
+}
+
+struct ChosenFrameDelta {
+    base_hash: [u8; 32],
+    xor_buf: Vec<u8>,
+    delta_lz4: Vec<u8>,
+    chain_depth: u16,
+}
+
+struct InternChainResult {
+    head: [u8; 32],
+    reused_prefix_turns: usize,
+    new_nodes: usize,
+    logical_bytes: u64,
+    physical_added: u64,
+    kv_cache_reuse_ratio: f64,
+    prefix_head: Option<[u8; 32]>,
+    prefix_len: usize,
+}
+
+type WalMessageTail<'a> = Option<(Option<[u8; 32]>, &'a [(String, String)])>;
+
+#[derive(Debug, Clone)]
+enum FrameEncoding {
+    Full {
+        blob_hash: [u8; 32],
+    },
+    XorDelta {
+        base_hash: [u8; 32],
+        delta_blob: [u8; 32],
+        chain_depth: u16,
+    },
+}
+
+#[derive(Debug, Clone)]
+struct FrameEntry {
+    raw_len: u32,
+    width: u32,
+    height: u32,
+    format_id: u32,
+    encoding: FrameEncoding,
+    ref_count: u64,
+}
+
+#[derive(Debug, Clone)]
+struct InternalSpan {
+    span_id: String,
+    trace_id_str: u32,
+    parent_span_id: Option<String>,
+    name_id: u32,
+    kind_id: u32,
+    model_id: Option<u32>,
+    tool_name_id: Option<u32>,
+    tool_args_blob: Option<[u8; 32]>,
+    tool_result_blob: Option<[u8; 32]>,
+    status_id: u32,
+    error_blob: Option<[u8; 32]>,
+    timestamp_ms: u64,
+    latency_ms: f64,
+    input_tokens: u64,
+    output_tokens: u64,
+    cost_usd: f64,
+    prompt_head_hash: Option<[u8; 32]>,
+    output_blob: Option<[u8; 32]>,
+    attrs_blob: Option<[u8; 32]>,
+}
+
+#[derive(Debug, Clone)]
+struct InternalVectorDoc {
+    id: String,
+    namespace_id: u32,
+    vec_hash: [u8; 32],
+    text_blob: Option<[u8; 32]>,
+    metadata_blob: Option<[u8; 32]>,
+}
+
+#[derive(Debug, Clone)]
+struct InternalMemory {
+    id: String,
+    user_id_str: u32,
+    content_blob: [u8; 32],
+    vec_hash: Option<[u8; 32]>,
+    valid_from_ms: u64,
+    valid_until_ms: Option<u64>,
+    ingested_at_ms: u64,
+    importance: f32,
+}
+
+#[derive(Debug, Clone)]
+struct InternalMemoryEdge {
+    from_id: String,
+    relation_id: u32,
+    to_id: String,
+}
+
+#[derive(Debug, Clone)]
+struct CompressedSensorFrame {
+    episode_id_str: u32,
+    modality_id: u32,
+    timestamp_ms: u64,
+    dim: u32,
+    is_keyframe: bool,
+    encoded: Vec<u8>,
+    mean: f32,
+    min_val: f32,
+    max_val: f32,
+}
+
+// Lossless float-XOR + zero-run RLE encoder/decoder for smooth robotics telemetry.
+fn encode_sensor_values(values: &[f32], prev: Option<&[f32]>) -> (bool, Vec<u8>) {
+    let is_delta = prev.is_some_and(|p| p.len() == values.len());
+    let mut out = Vec::with_capacity(values.len() + 8);
+    if !is_delta {
+        for &v in values {
+            out.extend_from_slice(&v.to_bits().to_le_bytes());
+        }
+        return (true, out);
+    }
+    let prev_slice = prev.unwrap();
+    let mut i = 0usize;
+    while i < values.len() {
+        let x = values[i].to_bits() ^ prev_slice[i].to_bits();
+        if x == 0 {
+            let mut run = 1u64;
+            while i + (run as usize) < values.len()
+                && (values[i + (run as usize)].to_bits()
+                    ^ prev_slice[i + (run as usize)].to_bits())
+                    == 0
+            {
+                run += 1;
+            }
+            out.push(0u8);
+            v_enc(run, &mut out);
+            i += run as usize;
+        } else if x <= 0xFF {
+            out.push(1u8);
+            out.push(x as u8);
+            i += 1;
+        } else if x <= 0xFFFF {
+            out.push(2u8);
+            out.extend_from_slice(&(x as u16).to_le_bytes());
+            i += 1;
+        } else if x <= 0x00FF_FFFF {
+            out.push(3u8);
+            let b = x.to_le_bytes();
+            out.extend_from_slice(&b[..3]);
+            i += 1;
+        } else {
+            out.push(4u8);
+            out.extend_from_slice(&x.to_le_bytes());
+            i += 1;
+        }
+    }
+    // Only keep delta if smaller than raw keyframe!
+    if out.len() < values.len() * 4 {
+        (false, out)
+    } else {
+        let mut raw = Vec::with_capacity(values.len() * 4);
+        for &v in values {
+            raw.extend_from_slice(&v.to_bits().to_le_bytes());
+        }
+        (true, raw)
+    }
+}
+
+fn decode_sensor_values(
+    is_keyframe: bool,
+    dim: usize,
+    encoded: &[u8],
+    prev: Option<&[f32]>,
+) -> Result<Vec<f32>> {
+    if is_keyframe {
+        let expected_len = dim
+            .checked_mul(4)
+            .ok_or_else(|| corrupt("sensor keyframe dimension overflow"))?;
+        if encoded.len() != expected_len {
+            return Err(corrupt("sensor keyframe length mismatch"));
+        }
+        let mut out = Vec::with_capacity(dim);
+        for chunk in encoded.as_chunks::<4>().0 {
+            let bits = u32::from_le_bytes(*chunk);
+            out.push(f32::from_bits(bits));
+        }
+        return Ok(out);
+    }
+    let prev_slice = prev.ok_or_else(|| {
+        corrupt("sensor delta frame missing prior stream state")
+    })?;
+    if prev_slice.len() != dim {
+        return Err(corrupt("sensor delta dimension mismatch"));
+    }
+    let mut out = Vec::with_capacity(dim);
+    let mut pos = 0usize;
+    let mut idx = 0usize;
+    while idx < dim {
+        if pos >= encoded.len() {
+            return Err(corrupt("truncated sensor delta stream"));
+        }
+        let tag = encoded[pos];
+        pos += 1;
+        match tag {
+            0 => {
+                let run_u64 = v_dec(encoded, &mut pos)?;
+                if run_u64 == 0 {
+                    return Err(corrupt("zero-length sensor RLE run"));
+                }
+                let run = usize::try_from(run_u64)
+                    .map_err(|_| corrupt("sensor RLE run overflow"))?;
+                if idx.checked_add(run).is_none_or(|end| end > dim) {
+                    return Err(corrupt("sensor RLE run exceeds frame dim"));
+                }
+                for _ in 0..run {
+                    out.push(prev_slice[idx]);
+                    idx += 1;
+                }
+            }
+            1 => {
+                if pos >= encoded.len() {
+                    return Err(corrupt("truncated sensor delta tag 1"));
+                }
+                let x = encoded[pos] as u32;
+                pos += 1;
+                out.push(f32::from_bits(prev_slice[idx].to_bits() ^ x));
+                idx += 1;
+            }
+            2 => {
+                if pos.checked_add(2).is_none_or(|end| end > encoded.len()) {
+                    return Err(corrupt("truncated sensor delta tag 2"));
+                }
+                let x = u16::from_le_bytes([encoded[pos], encoded[pos + 1]]) as u32;
+                pos += 2;
+                out.push(f32::from_bits(prev_slice[idx].to_bits() ^ x));
+                idx += 1;
+            }
+            3 => {
+                if pos.checked_add(3).is_none_or(|end| end > encoded.len()) {
+                    return Err(corrupt("truncated sensor delta tag 3"));
+                }
+                let x = u32::from_le_bytes([encoded[pos], encoded[pos + 1], encoded[pos + 2], 0]);
+                pos += 3;
+                out.push(f32::from_bits(prev_slice[idx].to_bits() ^ x));
+                idx += 1;
+            }
+            4 => {
+                if pos.checked_add(4).is_none_or(|end| end > encoded.len()) {
+                    return Err(corrupt("truncated sensor delta tag 4"));
+                }
+                let x = u32::from_le_bytes([
+                    encoded[pos],
+                    encoded[pos + 1],
+                    encoded[pos + 2],
+                    encoded[pos + 3],
+                ]);
+                pos += 4;
+                out.push(f32::from_bits(prev_slice[idx].to_bits() ^ x));
+                idx += 1;
+            }
+            _ => return Err(corrupt("unknown sensor delta tag")),
+        }
+    }
+    Ok(out)
+}
+
+// ── BM25 Full-Text Index ─────────────────────────────────────────────────────────────────────────
+
+#[derive(Debug, Clone)]
+struct Bm25Doc {
+    external_id: String,
+    kind: &'static str,
+    namespace: String,
+    text_preview: String,
+    length: u32,
+    active: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+struct Bm25Index {
+    docs: Vec<Bm25Doc>,
+    key_to_doc: HashMap<String, u32>,
+    postings: HashMap<String, Vec<(u32, u32)>>,
+    active_docs: u64,
+    total_doc_len: u64,
+}
+
+fn tokenize_text(text: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut cur = String::new();
+    for ch in text.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '_' || !ch.is_ascii() {
+            let lc = ch.to_ascii_lowercase();
+            if cur.len() < 64 {
+                cur.push(lc);
+            }
+        } else if !cur.is_empty() {
+            tokens.push(std::mem::take(&mut cur));
+        }
+    }
+    if !cur.is_empty() {
+        tokens.push(cur);
+    }
+    tokens
+}
+
+impl Bm25Index {
+    fn index_doc(&mut self, key: String, external_id: String, kind: &'static str, namespace: String, text: &str) {
+        if let Some(&old_id) = self.key_to_doc.get(&key)
+            && let Some(old) = self.docs.get_mut(old_id as usize)
+            && old.active
+        {
+            old.active = false;
+            self.active_docs = self.active_docs.saturating_sub(1);
+            self.total_doc_len = self.total_doc_len.saturating_sub(old.length as u64);
+        }
+
+        let tokens = tokenize_text(text);
+        let len = tokens.len() as u32;
+        let doc_id = self.docs.len() as u32;
+        let preview = if text.len() > 256 {
+            let mut end = 256;
+            while end > 0 && !text.is_char_boundary(end) {
+                end -= 1;
+            }
+            text[..end].to_string()
+        } else {
+            text.to_string()
+        };
+
+        self.docs.push(Bm25Doc {
+            external_id,
+            kind,
+            namespace,
+            text_preview: preview,
+            length: len,
+            active: true,
+        });
+        self.key_to_doc.insert(key, doc_id);
+        self.active_docs += 1;
+        self.total_doc_len += len as u64;
+
+        let mut tf_map: HashMap<String, u32> = HashMap::new();
+        for tok in tokens {
+            *tf_map.entry(tok).or_insert(0) += 1;
+        }
+        for (term, tf) in tf_map {
+            self.postings.entry(term).or_default().push((doc_id, tf));
+        }
+    }
+
+    fn search(
+        &self,
+        query: &str,
+        namespace: Option<&str>,
+        kind_filter: Option<&str>,
+        top_k: usize,
+    ) -> Vec<(String, &'static str, String, f64, String)> {
+        if top_k == 0 || self.active_docs == 0 {
+            return Vec::new();
+        }
+        let terms = tokenize_text(query);
+        if terms.is_empty() {
+            return Vec::new();
+        }
+        let n = self.active_docs as f64;
+        let avgdl = (self.total_doc_len as f64 / n).max(1.0);
+        const K1: f64 = 1.2;
+        const B: f64 = 0.75;
+
+        let mut scores = vec![0.0f64; self.docs.len()];
+        let mut touched: Vec<u32> = Vec::new();
+        for term in &terms {
+            let Some(plist) = self.postings.get(term) else {
+                continue;
+            };
+            let df = plist
+                .iter()
+                .filter(|(did, _)| self.docs[*did as usize].active)
+                .count() as f64;
+            if df <= 0.0 {
+                continue;
+            }
+            let idf = (1.0 + (n - df + 0.5) / (df + 0.5)).ln();
+            for &(doc_id, tf) in plist {
+                let doc = &self.docs[doc_id as usize];
+                if !doc.active {
+                    continue;
+                }
+                if let Some(ns) = namespace
+                    && doc.namespace != ns
+                {
+                    continue;
+                }
+                if let Some(kf) = kind_filter
+                    && doc.kind != kf
+                {
+                    continue;
+                }
+                let tf_f = tf as f64;
+                let dl = doc.length as f64;
+                let num = tf_f * (K1 + 1.0);
+                let den = tf_f + K1 * (1.0 - B + B * (dl / avgdl));
+                let slot = &mut scores[doc_id as usize];
+                if *slot == 0.0 {
+                    touched.push(doc_id);
+                }
+                *slot += idf * (num / den);
+            }
+        }
+
+        let mut ranked: Vec<(u32, f64)> = touched
+            .into_iter()
+            .map(|did| (did, scores[did as usize]))
+            .collect();
+        heapsort_by(&mut ranked, |a, b| {
+            b.1.total_cmp(&a.1)
+                .then_with(|| self.docs[a.0 as usize].external_id.cmp(&self.docs[b.0 as usize].external_id))
+        });
+        ranked.truncate(top_k);
+        ranked
+            .into_iter()
+            .map(|(doc_id, score)| {
+                let d = &self.docs[doc_id as usize];
+                (
+                    d.external_id.clone(),
+                    d.kind,
+                    d.namespace.clone(),
+                    score,
+                    d.text_preview.clone(),
+                )
+            })
+            .collect()
+    }
+}
+
+/// Redacted, heap-boxed, volatile-zeroized 256-bit XChaCha20-Poly1305 encryption key wrapper.
+/// Boxing avoids copying raw key bytes across stack frames on struct moves.
+#[derive(Clone)]
+struct EdgeEncryptionKey(Box<[u8; 32]>);
+
+impl std::fmt::Debug for EdgeEncryptionKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("EdgeEncryptionKey([REDACTED])")
+    }
+}
+
+impl Drop for EdgeEncryptionKey {
+    fn drop(&mut self) {
+        xchacha20::zeroize_bytes(self.0.as_mut());
+    }
+}
+
+fn tewe_epoch_aad(
+    tewe_hdr: &[u8; EDGE_WAL_ENC_FRAME_HEADER_BYTES],
+    epoch: u64,
+) -> [u8; EDGE_WAL_ENC_FRAME_HEADER_BYTES + 8] {
+    let mut aad = [0u8; EDGE_WAL_ENC_FRAME_HEADER_BYTES + 8];
+    aad[..EDGE_WAL_ENC_FRAME_HEADER_BYTES].copy_from_slice(tewe_hdr);
+    aad[EDGE_WAL_ENC_FRAME_HEADER_BYTES..].copy_from_slice(&epoch.to_le_bytes());
+    aad
+}
+
+fn bytes_contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
+    !needle.is_empty()
+        && needle.len() <= haystack.len()
+        && haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+struct StagedWalMessages {
+    prefix_head: Option<[u8; 32]>,
+    tail: Vec<(String, String)>,
+}
+
+enum StagedWalOp {
+    IngestSpan {
+        span_id: String,
+        trace_id: String,
+        ts: u64,
+        meta: Box<EdgeSpanMeta>,
+        messages: Option<StagedWalMessages>,
+        prompt_head: Option<[u8; 32]>,
+    },
+    PutBlobRef([u8; 32]),
+    PutBlobRaw(Vec<u8>),
+    PutFrameRef {
+        hash: [u8; 32],
+        fmt: String,
+    },
+    PutFrameData {
+        base_hash: Option<[u8; 32]>,
+        data: Vec<u8>,
+        width: u32,
+        height: u32,
+        fmt: String,
+    },
+    UpsertVector {
+        id: String,
+        namespace: String,
+        vec: Vec<f32>,
+        text: Option<String>,
+        meta: BTreeMap<String, JsonValue>,
+    },
+    Remember {
+        id: String,
+        user_id: String,
+        content: String,
+        embedding: Option<Vec<f32>>,
+        valid_from_ms: u64,
+        ingested_at_ms: u64,
+        importance: f32,
+    },
+    InvalidateMemory {
+        id: String,
+        invalid_at_ms: u64,
+    },
+    AddMemoryEdge {
+        from_id: String,
+        relation: String,
+        to_id: String,
+    },
+    IngestSensorFrame {
+        episode_id: String,
+        ts: u64,
+        modality: String,
+        vals: Vec<f32>,
+    },
+    CompactionTurn {
+        trace_id: String,
+        tenant_id: String,
+        parent_hash: Option<[u8; 32]>,
+        role: String,
+        content: String,
+        tool_name: Option<String>,
+    },
+    CompactionEdge(Box<EdgeCompactionRecord>),
+    CompactionHead {
+        trace_id: String,
+        tenant_id: String,
+        head: [u8; 32],
+    },
+    CompactionDelta(Box<EdgeCompactionLedger>),
+}
+
+struct StagedWalEntry {
+    seq: u64,
+    op: StagedWalOp,
+    raw_start: usize,
+    raw_end: usize,
+    is_encrypted: bool,
+}
+
+// ── TrajectEdgeDb Main Struct ────────────────────────────────────────────────────────────────────
+
+/// Ultra-compact pure-Rust Local-AI database with universal content-addressed deduplication.
+pub struct TrajectEdgeDb {
+    next_seq: u64,
+    store_exact_f32: bool,
+    max_sensor_frames: usize,
+
+    // Universal deduplication pools
+    strings: StringPool,
+    chunks: ChunkPool,
+    vector_pool: VectorPool,
+
+    // Merkle-DAG conversation turns & KV-cache tracking
+    merkle_nodes: HashMap<[u8; 32], MerkleNode>,
+    total_conversations: u64,
+    total_turns_ingested: u64,
+    reused_prefix_turns: u64,
+    merkle_logical_bytes: u64,
+    merkle_physical_bytes: u64,
+    trace_last_kv: Vec<(String, usize, f64)>,
+    cache_bust_cliffs: Vec<EdgeCacheBustCliff>,
+
+    // Primary entity stores
+    spans: Vec<InternalSpan>,
+    trace_spans: HashMap<String, Vec<usize>>,
+    vectors: HashMap<String, InternalVectorDoc>,
+    memories: HashMap<String, InternalMemory>,
+    memory_edges: Vec<InternalMemoryEdge>,
+
+    // Temporal frame-delta store
+    frames: HashMap<[u8; 32], FrameEntry>,
+    frame_logical_bytes: u64,
+    frame_stored_bytes: u64,
+
+    // Bounded robotics sensor ring with lossless temporal float-XOR + RLE
+    sensor_frames: VecDeque<CompressedSensorFrame>,
+    sensor_last_state: HashMap<(u32, u32), (Vec<f32>, u32)>,
+    sensor_oldest_state: HashMap<(u32, u32), (Vec<f32>, u32)>,
+    sensor_logical_bytes: u64,
+    sensor_stored_bytes: u64,
+
+    // Derived full-text BM25 index (rebuilt cleanly on load)
+    bm25: Bm25Index,
+
+    // Crash-safe append-only micro-WAL (in-memory stream on WASM + optional file on native)
+    wal_enabled: bool,
+    wal_sync: bool,
+    wal_checkpoint_threshold_bytes: usize,
+    wal_seq: u64,
+    checkpoint_wal_seq: u64,
+    wal_buf: Vec<u8>,
+    wal_frames_since_checkpoint: u64,
+    wal_bytes_since_checkpoint: u64,
+    wal_total_checkpoints: u64,
+    wal_recovered_frames: u64,
+    wal_truncated_tail_bytes: u64,
+    wal_last_error: Option<String>,
+    wal_replaying: bool,
+    #[cfg(not(target_arch = "wasm32"))]
+    native_wal: Option<NativeWalState>,
+
+    // Zero-dependency XChaCha20-Poly1305 encryption at rest (volatile-zeroized on Drop)
+    encryption_key: Option<EdgeEncryptionKey>,
+    wal_encryption_epoch: u64,
+    wal_frame_seq: u64,
+
+    // Context-Compaction Ledger & Dropped-Entity Forensics (lazy/empty until used)
+    compaction_ledger: EdgeCompactionLedger,
+
+    // Tesla Shadow-Mode Flight-Data-Recorder & Priority Upload Queue (lazy/empty until used)
+    flight_recorder: EdgeFlightRecorder,
+    #[cfg(not(target_arch = "wasm32"))]
+    flight_policy_auth: Option<Box<PolicyAuthMode>>,
+}
+
+impl std::fmt::Debug for TrajectEdgeDb {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TrajectEdgeDb")
+            .field("spans", &self.spans.len())
+            .field("merkle_nodes", &self.merkle_nodes.len())
+            .field("vectors", &self.vectors.len())
+            .field("memories", &self.memories.len())
+            .field("compaction_turns", &self.compaction_ledger.turn_count())
+            .field("compaction_edges", &self.compaction_ledger.edge_count())
+            .field("flight_ring_frames", &self.flight_recorder.ring_len())
+            .field(
+                "encryption_key",
+                &self.encryption_key.as_ref().map(|_| "[REDACTED]"),
+            )
+            .finish_non_exhaustive()
+    }
+}
+
+impl Clone for TrajectEdgeDb {
+    fn clone(&self) -> Self {
+        let mut flight_recorder =
+            EdgeFlightRecorder::new(self.flight_recorder.config().clone())
+                .unwrap_or_else(|_| unreachable!());
+        if let Some(p) = self.flight_recorder.active_policy() {
+            let _ = flight_recorder.deploy_trigger_policy(p.clone());
+        }
+        Self {
+            next_seq: self.next_seq,
+            store_exact_f32: self.store_exact_f32,
+            max_sensor_frames: self.max_sensor_frames,
+            strings: self.strings.clone(),
+            chunks: self.chunks.clone(),
+            vector_pool: self.vector_pool.clone(),
+            merkle_nodes: self.merkle_nodes.clone(),
+            total_conversations: self.total_conversations,
+            total_turns_ingested: self.total_turns_ingested,
+            reused_prefix_turns: self.reused_prefix_turns,
+            merkle_logical_bytes: self.merkle_logical_bytes,
+            merkle_physical_bytes: self.merkle_physical_bytes,
+            trace_last_kv: self.trace_last_kv.clone(),
+            cache_bust_cliffs: self.cache_bust_cliffs.clone(),
+            spans: self.spans.clone(),
+            trace_spans: self.trace_spans.clone(),
+            vectors: self.vectors.clone(),
+            memories: self.memories.clone(),
+            memory_edges: self.memory_edges.clone(),
+            frames: self.frames.clone(),
+            frame_logical_bytes: self.frame_logical_bytes,
+            frame_stored_bytes: self.frame_stored_bytes,
+            sensor_frames: self.sensor_frames.clone(),
+            sensor_last_state: self.sensor_last_state.clone(),
+            sensor_oldest_state: self.sensor_oldest_state.clone(),
+            sensor_logical_bytes: self.sensor_logical_bytes,
+            sensor_stored_bytes: self.sensor_stored_bytes,
+            bm25: self.bm25.clone(),
+            wal_enabled: self.wal_enabled,
+            wal_sync: self.wal_sync,
+            wal_checkpoint_threshold_bytes: self.wal_checkpoint_threshold_bytes,
+            wal_seq: self.wal_seq,
+            checkpoint_wal_seq: self.checkpoint_wal_seq,
+            wal_buf: self.wal_buf.clone(),
+            wal_frames_since_checkpoint: self.wal_frames_since_checkpoint,
+            wal_bytes_since_checkpoint: self.wal_bytes_since_checkpoint,
+            wal_total_checkpoints: self.wal_total_checkpoints,
+            wal_recovered_frames: self.wal_recovered_frames,
+            wal_truncated_tail_bytes: self.wal_truncated_tail_bytes,
+            wal_last_error: self.wal_last_error.clone(),
+            wal_replaying: self.wal_replaying,
+            #[cfg(not(target_arch = "wasm32"))]
+            native_wal: self.native_wal.clone(),
+            encryption_key: self.encryption_key.clone(),
+            wal_encryption_epoch: self.wal_encryption_epoch,
+            wal_frame_seq: self.wal_frame_seq,
+            compaction_ledger: self.compaction_ledger.clone(),
+            flight_recorder,
+            #[cfg(not(target_arch = "wasm32"))]
+            flight_policy_auth: self.flight_policy_auth.clone(),
+        }
+    }
+}
+
+impl Drop for TrajectEdgeDb {
+    fn drop(&mut self) {
+        if let Some(ref mut key) = self.encryption_key {
+            xchacha20::zeroize_bytes(key.0.as_mut());
+        }
+        self.encryption_key = None;
+    }
+}
+
+impl Default for TrajectEdgeDb {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl TrajectEdgeDb {
+    pub fn new() -> Self {
+        Self {
+            next_seq: 1,
+            store_exact_f32: false,
+            max_sensor_frames: DEFAULT_MAX_SENSOR_FRAMES,
+            strings: StringPool::default(),
+            chunks: ChunkPool::default(),
+            vector_pool: VectorPool::default(),
+            merkle_nodes: HashMap::new(),
+            total_conversations: 0,
+            total_turns_ingested: 0,
+            reused_prefix_turns: 0,
+            merkle_logical_bytes: 0,
+            merkle_physical_bytes: 0,
+            trace_last_kv: Vec::new(),
+            cache_bust_cliffs: Vec::new(),
+            spans: Vec::new(),
+            trace_spans: HashMap::new(),
+            vectors: HashMap::new(),
+            memories: HashMap::new(),
+            memory_edges: Vec::new(),
+            frames: HashMap::new(),
+            frame_logical_bytes: 0,
+            frame_stored_bytes: 0,
+            sensor_frames: VecDeque::new(),
+            sensor_last_state: HashMap::new(),
+            sensor_oldest_state: HashMap::new(),
+            sensor_logical_bytes: 0,
+            sensor_stored_bytes: 0,
+            bm25: Bm25Index::default(),
+            wal_enabled: false,
+            wal_sync: false,
+            wal_checkpoint_threshold_bytes: DEFAULT_WAL_CHECKPOINT_THRESHOLD_BYTES,
+            wal_seq: 0,
+            checkpoint_wal_seq: 0,
+            wal_buf: Vec::new(),
+            wal_frames_since_checkpoint: 0,
+            wal_bytes_since_checkpoint: 0,
+            wal_total_checkpoints: 0,
+            wal_recovered_frames: 0,
+            wal_truncated_tail_bytes: 0,
+            wal_last_error: None,
+            wal_replaying: false,
+            #[cfg(not(target_arch = "wasm32"))]
+            native_wal: None,
+            encryption_key: None,
+            wal_encryption_epoch: 0,
+            wal_frame_seq: 0,
+            compaction_ledger: EdgeCompactionLedger::new(),
+            flight_recorder: EdgeFlightRecorder::new(FlightRecorderConfig::default())
+                .unwrap_or_else(|_| unreachable!()),
+            #[cfg(not(target_arch = "wasm32"))]
+            flight_policy_auth: None,
+        }
+    }
+
+    /// Set a 256-bit XChaCha20-Poly1305 encryption key for `.tedge` (`TEDE` v1) snapshots,
+    /// `.tedge.wal` (`TEWE` v1) frames, and `TDFR` v1 flight-recorder clips.
+    /// Any previous key is volatile-zeroized.
+    pub fn set_encryption_key(&mut self, mut key: [u8; 32]) {
+        self.flight_recorder
+            .rotate_encryption_key(Some(FlightEncryptionKey::from_bytes(key)));
+        self.encryption_key = Some(EdgeEncryptionKey(Box::new(key)));
+        xchacha20::zeroize_bytes(&mut key);
+        self.wal_encryption_epoch = self.wal_encryption_epoch.saturating_add(1);
+    }
+
+    /// Crate-internal helper to copy the active 256-bit encryption key (caller MUST volatile-zeroize).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn encryption_key_copy(&self) -> Option<[u8; 32]> {
+        self.encryption_key.as_ref().map(|k| *k.0)
+    }
+
+    /// Derive and activate a 256-bit XChaCha20-Poly1305 encryption key from `(passphrase, salt)`
+    /// using 100,000 rounds of domain-separated salted BLAKE3 KDF.
+    /// Rejects empty passphrases or salts shorter than 8 bytes.
+    pub fn set_encryption_passphrase(&mut self, passphrase: &str, salt: &[u8]) -> Result<()> {
+        if passphrase.is_empty() {
+            return Err(inv_arg("encryption passphrase must not be empty"));
+        }
+        if salt.len() < xchacha20::MIN_KDF_SALT_LEN {
+            return Err(inv_arg("encryption salt must be at least 8 bytes"));
+        }
+        let mut derived = xchacha20::derive_edge_key_from_passphrase(
+            passphrase.as_bytes(),
+            salt,
+            xchacha20::DEFAULT_KDF_ROUNDS,
+        );
+        self.set_encryption_key(derived);
+        xchacha20::zeroize_bytes(&mut derived);
+        Ok(())
+    }
+
+    /// Clear and volatile-zeroize the active encryption key (including on the flight recorder).
+    pub fn clear_encryption_key(&mut self) {
+        if let Some(ref mut k) = self.encryption_key {
+            xchacha20::zeroize_bytes(k.0.as_mut());
+        }
+        self.encryption_key = None;
+        self.flight_recorder.rotate_encryption_key(None);
+    }
+
+    /// Return `true` if XChaCha20-Poly1305 encryption at rest is enabled on this database.
+    pub fn is_encrypted(&self) -> bool {
+        self.encryption_key.is_some()
+    }
+
+    /// Rotate to a new 256-bit XChaCha20-Poly1305 key, volatile-zeroizing the old key and
+    /// immediately rewriting the checkpoint snapshot and truncating the WAL when file-backed
+    /// (or when uncommitted in-memory WAL frames exist) so no old-key WAL frames remain.
+    pub fn rotate_encryption_key(&mut self, mut new_key: [u8; 32]) -> Result<()> {
+        let old_key = self.encryption_key.take();
+        let old_epoch = self.wal_encryption_epoch;
+        self.flight_recorder
+            .rotate_encryption_key(Some(FlightEncryptionKey::from_bytes(new_key)));
+        self.encryption_key = Some(EdgeEncryptionKey(Box::new(new_key)));
+        xchacha20::zeroize_bytes(&mut new_key);
+        self.wal_encryption_epoch = self.wal_encryption_epoch.saturating_add(1);
+
+        #[cfg(not(target_arch = "wasm32"))]
+        let needs_rewrite = self.native_wal.is_some() || !self.wal_buf.is_empty();
+        #[cfg(target_arch = "wasm32")]
+        let needs_rewrite = !self.wal_buf.is_empty();
+
+        if needs_rewrite && let Err(e) = self.checkpoint() {
+            let rollback_fr = old_key
+                .as_ref()
+                .map(|k| FlightEncryptionKey::from_bytes(*k.0));
+            self.flight_recorder.rotate_encryption_key(rollback_fr);
+            self.encryption_key = old_key;
+            self.wal_encryption_epoch = old_epoch;
+            return Err(e);
+        }
+        // `old_key` drops here, volatile-zeroizing the retired key.
+        Ok(())
+    }
+
+    /// Enable/disable storing raw `f32` vectors alongside compact 4x-smaller SQ8 vectors.
+    pub fn set_store_exact_f32(&mut self, enabled: bool) {
+        self.store_exact_f32 = enabled;
+    }
+
+    /// Configure the bounded capacity for the robotics sensor telemetry ring buffer.
+    pub fn set_max_sensor_frames(&mut self, max_frames: usize) {
+        self.max_sensor_frames = max_frames;
+        while self.sensor_frames.len() > self.max_sensor_frames {
+            self.evict_oldest_sensor_frame();
+        }
+    }
+
+    fn alloc_seq(&mut self) -> u64 {
+        let s = self.next_seq;
+        self.next_seq += 1;
+        s
+    }
+
+    fn current_timestamp_ms(&mut self, provided: u64) -> u64 {
+        if provided > 0 {
+            return provided;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or_else(|_| self.alloc_seq())
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.alloc_seq()
+        }
+    }
+
+    fn intern_optional_text(&mut self, text: Option<&str>) -> Option<[u8; 32]> {
+        text.filter(|s| !s.is_empty()).map(|s| self.chunks.put(s.as_bytes()).0)
+    }
+
+    fn intern_attrs(&mut self, attrs: &BTreeMap<String, JsonValue>) -> Option<[u8; 32]> {
+        if attrs.is_empty() {
+            return None;
+        }
+        // Intern all attribute keys and short string values into StringPool so metadata stats reflect reuse
+        for (k, v) in attrs {
+            self.strings.intern(k);
+            if let JsonValue::String(s) = v
+                && s.len() <= 128
+            {
+                self.strings.intern(s);
+            }
+        }
+        let canonical = JsonValue::Object(attrs.clone()).to_canonical_string();
+        Some(self.chunks.put(canonical.as_bytes()).0)
+    }
+
+    fn resolve_attrs(&self, blob: Option<[u8; 32]>) -> BTreeMap<String, JsonValue> {
+        let Some(h) = blob else {
+            return BTreeMap::new();
+        };
+        let Ok(s) = self.chunks.get_string(&h) else {
+            return BTreeMap::new();
+        };
+        match json::parse(&s) {
+            Ok(JsonValue::Object(m)) => m,
+            _ => BTreeMap::new(),
+        }
+    }
+
+    // ── 1. Universal Content-Addressed Blobs (FastCDC + BLAKE3 + LZ4) ────────────────────────────
+
+    /// Store arbitrary binary or text bytes in the universal FastCDC + BLAKE3 + LZ4 chunk pool.
+    /// Returns the 64-char hex BLAKE3 hash of the full logical payload.
+    pub fn put_blob(&mut self, bytes: &[u8]) -> String {
+        let should_wal = self.wal_enabled && !self.wal_replaying;
+        let existed = should_wal && self.chunks.blobs.contains_key(&blake3::hash(bytes));
+        let (h, _) = self.chunks.put(bytes);
+        if should_wal {
+            let mut p = Vec::with_capacity(if existed { 33 } else { bytes.len().min(4096) + 16 });
+            if existed {
+                p.push(0u8);
+                p.extend_from_slice(&h);
+            } else {
+                p.push(1u8);
+                v_enc(bytes.len() as u64, &mut p);
+                let comp = lz4::compress(bytes);
+                write_bytes(&mut p, &comp);
+            }
+            let _ = self.append_wal_frame(WAL_OP_PUT_BLOB, &p);
+        }
+        hex_encode(&h)
+    }
+
+    /// Reconstruct exact original bytes for a blob hash stored via `put_blob`.
+    pub fn get_blob(&self, hash_hex: &str) -> Result<Vec<u8>> {
+        let h = parse_hash32(hash_hex)?;
+        self.chunks.get(&h)
+    }
+
+    // ── 2. Temporal Frame-Delta Deduplication (Screenshots / Camera Frames) ──────────────────────
+
+    /// Store a GUI screenshot or robotics camera frame, optionally delta-encoded via XOR + LZ4
+    /// against `prev_frame_hash` when smaller than full storage. Returns 64-char hex BLAKE3 hash.
+    pub fn put_frame(
+        &mut self,
+        bytes: &[u8],
+        prev_frame_hash: Option<&str>,
+        width: u32,
+        height: u32,
+        format: &str,
+    ) -> Result<String> {
+        let frame_hash = blake3::hash(bytes);
+        let format_id = self.strings.intern(format);
+        self.frame_logical_bytes += bytes.len() as u64;
+
+        if let Some(existing) = self.frames.get_mut(&frame_hash) {
+            existing.ref_count += 1;
+            if self.wal_enabled && !self.wal_replaying {
+                let mut p = Vec::with_capacity(40 + format.len());
+                p.push(0u8);
+                p.extend_from_slice(&frame_hash);
+                write_str(&mut p, format);
+                self.append_wal_frame(WAL_OP_PUT_FRAME, &p)?;
+            }
+            return Ok(hex_encode(&frame_hash));
+        }
+
+        let direct_lz4 = lz4::compress(bytes);
+        let direct_lz4_len = direct_lz4.len();
+        let mut chosen_delta: Option<ChosenFrameDelta> = None;
+
+        if let Some(prev_hex) = prev_frame_hash
+            && let Ok(prev_h) = parse_hash32(prev_hex)
+            && let Some(prev_entry) = self.frames.get(&prev_h)
+        {
+            let prev_depth = match prev_entry.encoding {
+                FrameEncoding::Full { .. } => 0,
+                FrameEncoding::XorDelta { chain_depth, .. } => chain_depth,
+            };
+            if prev_entry.raw_len as usize == bytes.len()
+                && prev_depth < MAX_FRAME_DELTA_CHAIN
+                && let Ok(prev_bytes) = self.reconstruct_frame_bytes(&prev_h)
+            {
+                let mut xor_buf = Vec::with_capacity(bytes.len());
+                for (&a, &b) in bytes.iter().zip(prev_bytes.iter()) {
+                    xor_buf.push(a ^ b);
+                }
+                let delta_lz4 = lz4::compress(&xor_buf);
+                if delta_lz4.len() < direct_lz4_len {
+                    chosen_delta = Some(ChosenFrameDelta {
+                        base_hash: prev_h,
+                        xor_buf,
+                        delta_lz4,
+                        chain_depth: prev_depth + 1,
+                    });
+                }
+            }
+        }
+
+        let wal_frame_payload = if self.wal_enabled && !self.wal_replaying {
+            let mut p = Vec::new();
+            if let Some(ref d) = chosen_delta {
+                p.push(2u8);
+                p.extend_from_slice(&d.base_hash);
+                v_enc(width as u64, &mut p);
+                v_enc(height as u64, &mut p);
+                write_str(&mut p, format);
+                v_enc(bytes.len() as u64, &mut p);
+                write_bytes(&mut p, &d.delta_lz4);
+            } else {
+                p.push(1u8);
+                v_enc(width as u64, &mut p);
+                v_enc(height as u64, &mut p);
+                write_str(&mut p, format);
+                v_enc(bytes.len() as u64, &mut p);
+                write_bytes(&mut p, &direct_lz4);
+            }
+            Some(p)
+        } else {
+            None
+        };
+
+        let encoding = if let Some(d) = chosen_delta {
+            let (delta_blob, added) = self.chunks.put(&d.xor_buf);
+            self.frame_stored_bytes += added;
+            FrameEncoding::XorDelta {
+                base_hash: d.base_hash,
+                delta_blob,
+                chain_depth: d.chain_depth,
+            }
+        } else {
+            let (blob_hash, added) = self.chunks.put(bytes);
+            self.frame_stored_bytes += added;
+            FrameEncoding::Full { blob_hash }
+        };
+
+        self.frames.insert(
+            frame_hash,
+            FrameEntry {
+                raw_len: bytes.len() as u32,
+                width,
+                height,
+                format_id,
+                encoding,
+                ref_count: 1,
+            },
+        );
+        if let Some(p) = wal_frame_payload {
+            self.append_wal_frame(WAL_OP_PUT_FRAME, &p)?;
+        }
+        Ok(hex_encode(&frame_hash))
+    }
+
+    /// Reconstruct exact lossless bytes for a stored screen/camera frame.
+    pub fn get_frame(&self, hash_hex: &str) -> Result<Vec<u8>> {
+        let h = parse_hash32(hash_hex)?;
+        self.reconstruct_frame_bytes(&h)
+    }
+
+    fn reconstruct_frame_bytes(&self, target: &[u8; 32]) -> Result<Vec<u8>> {
+        let mut deltas: Vec<[u8; 32]> = Vec::new();
+        let mut curr = *target;
+        let expected_len = self
+            .frames
+            .get(&curr)
+            .ok_or_else(|| not_found("frame not found"))?
+            .raw_len as usize;
+
+        let base_blob = loop {
+            if deltas.len() > (MAX_FRAME_DELTA_CHAIN as usize) + 2 {
+                return Err(corrupt("frame delta cycle or depth exceeded"));
+            }
+            let entry = self
+                .frames
+                .get(&curr)
+                .ok_or_else(|| corrupt("missing base frame"))?;
+            match entry.encoding {
+                FrameEncoding::Full { blob_hash } => break blob_hash,
+                FrameEncoding::XorDelta {
+                    base_hash,
+                    delta_blob,
+                    ..
+                } => {
+                    deltas.push(delta_blob);
+                    curr = base_hash;
+                }
+            }
+        };
+
+        let mut buf = self.chunks.get(&base_blob)?;
+        for delta_blob in deltas.into_iter().rev() {
+            let delta = self.chunks.get(&delta_blob)?;
+            if delta.len() != buf.len() {
+                return Err(corrupt("frame XOR delta length mismatch"));
+            }
+            for (b, d) in buf.iter_mut().zip(delta.iter()) {
+                *b ^= *d;
+            }
+        }
+        if buf.len() != expected_len {
+            return Err(corrupt("reconstructed frame length mismatch"));
+        }
+        Ok(buf)
+    }
+
+    // ── 3. Content-Addressed Merkle-DAG Prompt Prefix Deduplication ──────────────────────────────
+
+    fn intern_message_chain(
+        &mut self,
+        trace_id: &str,
+        span_id: &str,
+        role_contents: &[(String, String)],
+    ) -> InternChainResult {
+        self.intern_message_turns_core(trace_id, span_id, None, 0, role_contents)
+    }
+
+    /// O(1)-tail Merkle replay helper: reuses an existing `prefix_head` chain without re-hashing
+    /// or decompressing prior turns, then appends `tail_turns`.
+    fn intern_message_chain_from_prefix(
+        &mut self,
+        trace_id: &str,
+        span_id: &str,
+        prefix_head: Option<[u8; 32]>,
+        tail_turns: &[(String, String)],
+    ) -> Result<([u8; 32], Option<String>)> {
+        let mut prefix_hashes = Vec::new();
+        let mut curr = prefix_head;
+        while let Some(h) = curr {
+            if prefix_hashes.len() >= 100_000 {
+                return Err(corrupt("WAL Merkle prefix depth exceeded"));
+            }
+            let parent = self
+                .merkle_nodes
+                .get(&h)
+                .ok_or_else(|| corrupt("WAL references unknown Merkle prefix"))?
+                .parent;
+            prefix_hashes.push(h);
+            curr = parent;
+        }
+        let mut prefix_tok_est = 0u64;
+        for h in &prefix_hashes {
+            if let Some(node) = self.merkle_nodes.get_mut(h) {
+                node.ref_count += 1;
+                self.total_turns_ingested += 1;
+                self.reused_prefix_turns += 1;
+                self.merkle_logical_bytes += node.raw_len as u64;
+                prefix_tok_est += node.token_est as u64;
+            }
+        }
+        let ic = self.intern_message_turns_core(
+            trace_id,
+            span_id,
+            prefix_head,
+            prefix_hashes.len(),
+            tail_turns,
+        );
+        if prefix_tok_est > 0
+            && let Some(c) = self.cache_bust_cliffs.last_mut()
+            && c.span_id == span_id
+        {
+            c.busted_tokens_est = c.busted_tokens_est.saturating_add(prefix_tok_est);
+        }
+        let last_snippet = if let Some((_, c)) = tail_turns.last() {
+            Some(c.clone())
+        } else if let Some(ph) = prefix_head {
+            self.merkle_nodes
+                .get(&ph)
+                .and_then(|n| self.chunks.get_string(&n.content_blob).ok())
+        } else {
+            None
+        };
+        Ok((ic.head, last_snippet))
+    }
+
+    #[inline(never)]
+    fn intern_message_turns_core(
+        &mut self,
+        trace_id: &str,
+        span_id: &str,
+        initial_parent: Option<[u8; 32]>,
+        prefix_count: usize,
+        turns: &[(String, String)],
+    ) -> InternChainResult {
+        self.total_conversations += 1;
+        let total_turns = prefix_count + turns.len();
+        let mut parent = initial_parent;
+        let mut prefix_head = initial_parent;
+        let mut prefix_len = prefix_count;
+        let mut reused_prefix_turns = prefix_count;
+        let mut contiguous_reused = prefix_count;
+        let mut prefix_broken = false;
+        let mut new_nodes = 0usize;
+        let mut logical_bytes = 0u64;
+        let mut physical_added = 0u64;
+        let mut total_tokens_est = 0u64;
+
+        for (offset, (role, content)) in turns.iter().enumerate() {
+            let idx = prefix_count + offset;
+            let node_hash = compute_merkle_node_hash(parent, role, content.as_bytes());
+
+            let turn_raw_len = (role.len() + content.len()) as u64;
+            let tok_est = (role.len() + content.len()).div_ceil(4) as u64;
+            logical_bytes += turn_raw_len;
+            total_tokens_est += tok_est;
+            self.total_turns_ingested += 1;
+            self.merkle_logical_bytes += turn_raw_len;
+
+            if let Some(existing) = self.merkle_nodes.get_mut(&node_hash) {
+                existing.ref_count += 1;
+                reused_prefix_turns += 1;
+                self.reused_prefix_turns += 1;
+                if !prefix_broken {
+                    contiguous_reused += 1;
+                    prefix_head = Some(node_hash);
+                    prefix_len = idx + 1;
+                }
+            } else {
+                prefix_broken = true;
+                new_nodes += 1;
+                let role_id = self.strings.intern(role);
+                let (content_blob, added) = self.chunks.put(content.as_bytes());
+                physical_added += added;
+                self.merkle_physical_bytes += added;
+                self.merkle_nodes.insert(
+                    node_hash,
+                    MerkleNode {
+                        parent,
+                        depth: (idx + 1) as u32,
+                        role_id,
+                        content_blob,
+                        raw_len: turn_raw_len.min(u32::MAX as u64) as u32,
+                        token_est: tok_est.min(u32::MAX as u64) as u32,
+                        ref_count: 1,
+                    },
+                );
+            }
+            parent = Some(node_hash);
+        }
+
+        let kv_cache_reuse_ratio = if total_turns == 0 {
+            0.0
+        } else {
+            contiguous_reused as f64 / total_turns as f64
+        };
+
+        let kv_pos = self
+            .trace_last_kv
+            .binary_search_by(|(k, _, _)| k.as_str().cmp(trace_id));
+        if let Ok(idx) = kv_pos {
+            let (_, prev_turns, prev_ratio) = self.trace_last_kv[idx];
+            if prev_turns >= 1
+                && total_turns >= 2
+                && (contiguous_reused == 0
+                    || (prev_ratio >= 0.4 && prev_ratio - kv_cache_reuse_ratio >= 0.4))
+            {
+                self.cache_bust_cliffs.push(EdgeCacheBustCliff {
+                    trace_id: trace_id.to_string(),
+                    span_id: span_id.to_string(),
+                    turn_index: contiguous_reused,
+                    total_turns,
+                    previous_reuse_ratio: prev_ratio,
+                    current_reuse_ratio: kv_cache_reuse_ratio,
+                    busted_tokens_est: total_tokens_est,
+                });
+            }
+        }
+        if total_turns > 0 {
+            match kv_pos {
+                Ok(idx) => {
+                    self.trace_last_kv[idx].1 = total_turns;
+                    self.trace_last_kv[idx].2 = kv_cache_reuse_ratio;
+                }
+                Err(idx) => {
+                    self.trace_last_kv.insert(
+                        idx,
+                        (trace_id.to_string(), total_turns, kv_cache_reuse_ratio),
+                    );
+                }
+            }
+        }
+
+        InternChainResult {
+            head: parent.unwrap_or([0u8; 32]),
+            reused_prefix_turns,
+            new_nodes,
+            logical_bytes,
+            physical_added,
+            kv_cache_reuse_ratio,
+            prefix_head,
+            prefix_len,
+        }
+    }
+
+    /// Ingest a multi-turn conversation with BLAKE3 Merkle-DAG prefix deduplication and LZ4 chunking.
+    pub fn ingest_messages(
+        &mut self,
+        trace_id: &str,
+        role_contents: &[(String, String)],
+        mut meta: EdgeSpanMeta,
+    ) -> EdgeIngestResult {
+        let seq = self.alloc_seq();
+        let span_id = meta
+            .span_id
+            .clone()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| prefixed_u64("sp_", seq));
+        let trace_id_eff = if trace_id.is_empty() {
+            prefixed_u64("tr_", seq)
+        } else {
+            trace_id.to_string()
+        };
+
+        let ic = self.intern_message_chain(&trace_id_eff, &span_id, role_contents);
+        let head_hex = if role_contents.is_empty() {
+            String::new()
+        } else {
+            hex_encode(&ic.head)
+        };
+
+        let ts = self.current_timestamp_ms(meta.timestamp_ms);
+        if meta.name.is_none() {
+            meta.name = Some("llm.chat".into());
+        }
+        let wal_payload = if self.wal_enabled && !self.wal_replaying {
+            let mut p = Vec::with_capacity(256);
+            write_str(&mut p, &span_id);
+            write_str(&mut p, &trace_id_eff);
+            v_enc(ts, &mut p);
+            write_opt_hash(&mut p, ic.prefix_head);
+            let tail = &role_contents[ic.prefix_len..];
+            v_enc(tail.len() as u64, &mut p);
+            for (r, c) in tail {
+                write_str(&mut p, r);
+                write_str(&mut p, c);
+            }
+            encode_span_meta_wal(&mut p, &meta);
+            Some(p)
+        } else {
+            None
+        };
+
+        let last_snip = role_contents.last().map(|(_, c)| c.clone());
+        let prompt_h = if role_contents.is_empty() { None } else { Some(ic.head) };
+        self.push_span_record(span_id.clone(), trace_id_eff.clone(), ts, meta, prompt_h, last_snip);
+
+        if let Some(p) = wal_payload {
+            let _ = self.append_wal_frame(WAL_OP_INGEST_MESSAGES, &p);
+        }
+
+        EdgeIngestResult {
+            span_id,
+            trace_id: trace_id_eff,
+            head_hash: head_hex,
+            total_turns: role_contents.len(),
+            reused_prefix_turns: ic.reused_prefix_turns,
+            new_nodes: ic.new_nodes,
+            logical_bytes: ic.logical_bytes,
+            physical_bytes_added: ic.physical_added,
+            kv_cache_reuse_ratio: ic.kv_cache_reuse_ratio,
+        }
+    }
+
+    /// Reconstruct the complete `(role, content)` conversation in `O(turns)` from a head Merkle hash.
+    pub fn reconstruct_conversation(&self, head_hex: &str) -> Result<Vec<(String, String)>> {
+        let mut curr = Some(parse_hash32(head_hex)?);
+        let mut turns = Vec::new();
+        let mut steps = 0usize;
+        while let Some(h) = curr {
+            steps += 1;
+            if steps > 100_000 {
+                return Err(corrupt("Merkle-DAG cycle or depth limit exceeded"));
+            }
+            let node = self
+                .merkle_nodes
+                .get(&h)
+                .ok_or_else(|| not_found("Merkle node not found"))?;
+            let role = self.strings.resolve(node.role_id).to_string();
+            let content = self.chunks.get_string(&node.content_blob)?;
+            turns.push((role, content));
+            curr = node.parent;
+        }
+        turns.reverse();
+        Ok(turns)
+    }
+
+    /// Compute exact KV-cache prefix reuse ratio and cache-bust cliffs with zero chunk decompression.
+    pub fn kv_cache_stats(&self) -> EdgeKvCacheStats {
+        let compression_dedup_ratio = if self.merkle_physical_bytes > 0 {
+            self.merkle_logical_bytes as f64 / self.merkle_physical_bytes as f64
+        } else {
+            1.0
+        };
+        let kv_cache_reuse_ratio = if self.total_turns_ingested > 0 {
+            self.reused_prefix_turns as f64 / self.total_turns_ingested as f64
+        } else {
+            0.0
+        };
+        EdgeKvCacheStats {
+            total_conversations: self.total_conversations,
+            total_merkle_nodes: self.merkle_nodes.len(),
+            total_logical_bytes: self.merkle_logical_bytes,
+            total_physical_bytes: self.merkle_physical_bytes,
+            compression_dedup_ratio,
+            total_turns_ingested: self.total_turns_ingested,
+            reused_prefix_turns: self.reused_prefix_turns,
+            kv_cache_reuse_ratio,
+            cache_bust_cliffs: self.cache_bust_cliffs.clone(),
+        }
+    }
+
+    // ── 4. Native Compact Vector Index (SQ8 / Exact f32 + 1-Bit Sign Prefilter) ──────────────────
+
+    /// Insert or update a vector document. Identical embeddings are content-addressed and stored once;
+    /// document texts are deduplicated through the universal FastCDC + BLAKE3 chunk pool and indexed in BM25.
+    pub fn upsert_vector(
+        &mut self,
+        id: &str,
+        namespace: &str,
+        vector: &[f32],
+        text: Option<&str>,
+        metadata: BTreeMap<String, JsonValue>,
+    ) -> Result<()> {
+        if id.is_empty() {
+            return Err(inv_arg("vector id must not be empty"));
+        }
+        validate_vector(vector)?;
+
+        let namespace_id = self.strings.intern(namespace);
+        let vec_hash = self.vector_pool.intern(vector, self.store_exact_f32);
+        let text_blob = self.intern_optional_text(text);
+        let metadata_blob = self.intern_attrs(&metadata);
+
+        if let Some(t) = text
+            && !t.is_empty()
+        {
+            self.bm25.index_doc(
+                concat2("vec:", id),
+                id.to_string(),
+                "vector",
+                namespace.to_string(),
+                t,
+            );
+        }
+
+        self.vectors.insert(
+            id.to_string(),
+            InternalVectorDoc {
+                id: id.to_string(),
+                namespace_id,
+                vec_hash,
+                text_blob,
+                metadata_blob,
+            },
+        );
+        if self.wal_enabled && !self.wal_replaying {
+            let mut p = Vec::with_capacity(64 + vector.len() * 4);
+            write_str(&mut p, id);
+            write_str(&mut p, namespace);
+            write_f32_slice(&mut p, vector);
+            write_opt_str(&mut p, text);
+            if metadata.is_empty() {
+                p.push(0u8);
+            } else {
+                p.push(1u8);
+                write_str(&mut p, &JsonValue::Object(metadata).to_canonical_string());
+            }
+            self.append_wal_frame(WAL_OP_UPSERT_VECTOR, &p)?;
+        }
+        Ok(())
+    }
+
+    /// Cosine similarity vector search (FWHT 4-bit RaBitQ prefilter for large sets + SQ8/exact rerank).
+    pub fn search_vectors(
+        &self,
+        query: &[f32],
+        namespace: Option<&str>,
+        top_k: usize,
+    ) -> Vec<EdgeSearchHit> {
+        self.search_vectors_with_metric(query, namespace, top_k, EdgeDistanceMetric::Cosine)
+    }
+
+    /// On-device FWHT 4-bit RaBitQ cosine vector search (`dim/2` bytes/vector FastScan prefilter + rerank).
+    pub fn search_vectors_rabitq4(
+        &self,
+        query: &[f32],
+        namespace: Option<&str>,
+        top_k: usize,
+    ) -> Vec<EdgeSearchHit> {
+        self.search_vectors_rabitq4_with_metric(query, namespace, top_k, EdgeDistanceMetric::Cosine)
+    }
+
+    /// On-device FWHT 4-bit RaBitQ vector search supporting Cosine, Dot, and L2 metrics.
+    pub fn search_vectors_rabitq4_with_metric(
+        &self,
+        query: &[f32],
+        namespace: Option<&str>,
+        top_k: usize,
+        metric: EdgeDistanceMetric,
+    ) -> Vec<EdgeSearchHit> {
+        self.search_vectors_inner(query, namespace, top_k, metric, true)
+    }
+
+    /// Total packed 4-bit RaBitQ code bytes across all unique vectors in the pool (`dim/2` B/vector).
+    pub fn rabitq4_code_bytes(&self) -> usize {
+        self.vector_pool
+            .vectors
+            .values()
+            .map(|sv| sv.rabitq4.codes.len())
+            .sum()
+    }
+
+    /// Vector search supporting Cosine, Dot, or L2 metric with zero NaN panics & deterministic tie-breaking.
+    /// Automatically uses FWHT 4-bit RaBitQ FastScan prefiltering when searching large vector sets.
+    pub fn search_vectors_with_metric(
+        &self,
+        query: &[f32],
+        namespace: Option<&str>,
+        top_k: usize,
+        metric: EdgeDistanceMetric,
+    ) -> Vec<EdgeSearchHit> {
+        self.search_vectors_inner(query, namespace, top_k, metric, false)
+    }
+
+    fn search_vectors_inner(
+        &self,
+        query: &[f32],
+        namespace: Option<&str>,
+        top_k: usize,
+        metric: EdgeDistanceMetric,
+        force_rabitq4: bool,
+    ) -> Vec<EdgeSearchHit> {
+        if top_k == 0 || query.is_empty() || query.iter().any(|x| !x.is_finite()) {
+            return Vec::new();
+        }
+        let q_norm = query
+            .iter()
+            .map(|&x| (x as f64) * (x as f64))
+            .sum::<f64>()
+            .sqrt() as f32;
+        let dim = query.len() as u32;
+
+        let mut candidates: Vec<(&InternalVectorDoc, &StoredVector)> = Vec::new();
+        for doc in self.vectors.values() {
+            if let Some(ns) = namespace
+                && self.strings.resolve(doc.namespace_id) != ns
+            {
+                continue;
+            }
+            if let Some(sv) = self.vector_pool.get(&doc.vec_hash)
+                && sv.dim == dim
+            {
+                candidates.push((doc, sv));
+            }
+        }
+        if candidates.is_empty() {
+            return Vec::new();
+        }
+
+        // Stage 1: FWHT 4-bit RaBitQ asymmetric dot-product prefilter (all 3 metrics, 8x smaller than f32)
+        // Uses a bounded size-`rerank_k` min-heap: O(N log k) with O(k) memory and fast rejection.
+        let prefilter_threshold = (top_k.saturating_mul(8)).max(256);
+        let rerank_k = (top_k.saturating_mul(8)).max(64).min(candidates.len());
+        let use_rabitq4 = (force_rabitq4 && candidates.len() > rerank_k)
+            || (query.len() >= 16 && candidates.len() > prefilter_threshold);
+        let rerank_pool: Vec<(&InternalVectorDoc, &StoredVector)> = if use_rabitq4 {
+            let (q_i16, q_scale, q_sum) = RabitQ4Code::quantize_query(query);
+            let mut heap: Vec<(f64, usize)> = Vec::with_capacity(rerank_k);
+            for (idx, (_, sv)) in candidates.iter().enumerate() {
+                let sc_raw = sv.score_rabitq4(&q_i16, q_scale, q_sum, q_norm, metric);
+                let sc = if sc_raw.is_finite() { sc_raw } else { f64::NEG_INFINITY };
+                if heap.len() < rerank_k {
+                    heap.push((sc, idx));
+                    let mut i = heap.len() - 1;
+                    while i > 0 {
+                        let p = (i - 1) >> 1;
+                        if heap[i].0.total_cmp(&heap[p].0).is_lt() {
+                            heap.swap(i, p);
+                            i = p;
+                        } else {
+                            break;
+                        }
+                    }
+                } else if sc.total_cmp(&heap[0].0).is_gt() {
+                    heap[0] = (sc, idx);
+                    let mut i = 0;
+                    loop {
+                        let l = (i << 1) + 1;
+                        if l >= heap.len() {
+                            break;
+                        }
+                        let r = l + 1;
+                        let smallest = if r < heap.len()
+                            && heap[r].0.total_cmp(&heap[l].0).is_lt()
+                        {
+                            r
+                        } else {
+                            l
+                        };
+                        if heap[smallest].0.total_cmp(&heap[i].0).is_lt() {
+                            heap.swap(i, smallest);
+                            i = smallest;
+                        } else {
+                            break;
+                        }
+                    }
+                }
+            }
+            heap.into_iter().map(|(_, idx)| candidates[idx]).collect()
+        } else {
+            candidates
+        };
+
+        // Stage 2: Exact (or high-precision SQ8) rerank
+        let mut scored: Vec<(&InternalVectorDoc, f64)> = rerank_pool
+            .into_iter()
+            .map(|(doc, sv)| (doc, sv.score(query, q_norm, metric)))
+            .collect();
+        heapsort_by(&mut scored, |a, b| b.1.total_cmp(&a.1).then_with(|| a.0.id.cmp(&b.0.id)));
+        scored.truncate(top_k);
+
+        scored
+            .into_iter()
+            .map(|(doc, score)| EdgeSearchHit {
+                id: doc.id.clone(),
+                kind: "vector".to_string(),
+                namespace: self.strings.resolve(doc.namespace_id).to_string(),
+                score,
+                text: doc
+                    .text_blob
+                    .and_then(|h| self.chunks.get_string(&h).ok()),
+                metadata: self.resolve_attrs(doc.metadata_blob),
+            })
+            .collect()
+    }
+
+    // ── 5. Native BM25 Full-Text & Reciprocal Rank Fusion (RRF) Hybrid Search ────────────────────
+
+    /// Full-text BM25 search across indexed vector docs, spans, and memories.
+    pub fn search_text(
+        &self,
+        query: &str,
+        namespace: Option<&str>,
+        top_k: usize,
+    ) -> Vec<EdgeSearchHit> {
+        self.bm25
+            .search(query, namespace, None, top_k)
+            .into_iter()
+            .map(|(id, kind, ns, score, preview)| {
+                let (full_text, metadata) = if kind == "vector" {
+                    if let Some(vdoc) = self.vectors.get(&id) {
+                        (
+                            vdoc.text_blob
+                                .and_then(|h| self.chunks.get_string(&h).ok())
+                                .or(Some(preview)),
+                            self.resolve_attrs(vdoc.metadata_blob),
+                        )
+                    } else {
+                        (Some(preview), BTreeMap::new())
+                    }
+                } else {
+                    (Some(preview), BTreeMap::new())
+                };
+                EdgeSearchHit {
+                    id,
+                    kind: kind.to_string(),
+                    namespace: ns,
+                    score,
+                    text: full_text,
+                    metadata,
+                }
+            })
+            .collect()
+    }
+
+    /// Hybrid BM25 + Vector search fused via Reciprocal Rank Fusion (`1 / (60 + rank)`).
+    pub fn hybrid_search(
+        &self,
+        query_text: &str,
+        query_vec: Option<&[f32]>,
+        namespace: Option<&str>,
+        top_k: usize,
+    ) -> Vec<EdgeSearchHit> {
+        if top_k == 0 {
+            return Vec::new();
+        }
+        let fanout = (top_k.saturating_mul(4)).max(32);
+        let text_hits = if !query_text.trim().is_empty() {
+            self.search_text(query_text, namespace, fanout)
+        } else {
+            Vec::new()
+        };
+        let vec_hits = if let Some(qv) = query_vec {
+            self.search_vectors(qv, namespace, fanout)
+        } else {
+            Vec::new()
+        };
+
+        let mut results: Vec<EdgeSearchHit> =
+            Vec::with_capacity(text_hits.len() + vec_hits.len());
+        for (rank, hit) in text_hits.into_iter().enumerate() {
+            let rrf = 1.0 / (RRF_K + (rank + 1) as f64);
+            if let Some(e) = results.iter_mut().find(|e| e.id == hit.id) {
+                e.score += rrf;
+            } else {
+                results.push(EdgeSearchHit { score: rrf, ..hit });
+            }
+        }
+        for (rank, hit) in vec_hits.into_iter().enumerate() {
+            let rrf = 1.0 / (RRF_K + (rank + 1) as f64);
+            if let Some(e) = results.iter_mut().find(|e| e.id == hit.id) {
+                e.score += rrf;
+                if e.metadata.is_empty() && !hit.metadata.is_empty() {
+                    e.metadata = hit.metadata;
+                }
+                if e.text.is_none() && hit.text.is_some() {
+                    e.text = hit.text;
+                }
+            } else {
+                results.push(EdgeSearchHit { score: rrf, ..hit });
+            }
+        }
+
+        heapsort_by(&mut results, |a, b| b.score.total_cmp(&a.score).then_with(|| a.id.cmp(&b.id)));
+        results.truncate(top_k);
+        results
+    }
+
+    // ── 6. Bi-Temporal Cognitive Agent Memory ────────────────────────────────────────────────────
+
+    /// Store or update a bi-temporal agent memory fact (deduplicating content & embedding).
+    pub fn remember(
+        &mut self,
+        id: &str,
+        user_id: &str,
+        content: &str,
+        embedding: Option<Vec<f32>>,
+        valid_from_ms: u64,
+        importance: f32,
+    ) -> Result<()> {
+        let ingested_at_ms = self.current_timestamp_ms(valid_from_ms);
+        self.remember_with_ingested_at(
+            id,
+            user_id,
+            content,
+            embedding,
+            valid_from_ms,
+            ingested_at_ms,
+            importance,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn remember_with_ingested_at(
+        &mut self,
+        id: &str,
+        user_id: &str,
+        content: &str,
+        embedding: Option<Vec<f32>>,
+        valid_from_ms: u64,
+        ingested_at_ms: u64,
+        importance: f32,
+    ) -> Result<()> {
+        if id.is_empty() {
+            return Err(inv_arg("memory id must not be empty"));
+        }
+        if user_id.is_empty() {
+            return Err(inv_arg("user_id must not be empty"));
+        }
+        if !importance.is_finite() {
+            return Err(inv_arg("importance must be finite"));
+        }
+        let vec_hash = if let Some(ref emb) = embedding {
+            validate_vector(emb)?;
+            Some(self.vector_pool.intern(emb, self.store_exact_f32))
+        } else {
+            None
+        };
+
+        let user_id_str = self.strings.intern(user_id);
+        let (content_blob, _) = self.chunks.put(content.as_bytes());
+        let clamped_importance = importance.clamp(0.0, 1.0);
+
+        self.bm25.index_doc(
+            concat2("mem:", id),
+            id.to_string(),
+            "memory",
+            concat2("mem:", user_id),
+            content,
+        );
+
+        self.memories.insert(
+            id.to_string(),
+            InternalMemory {
+                id: id.to_string(),
+                user_id_str,
+                content_blob,
+                vec_hash,
+                valid_from_ms,
+                valid_until_ms: None,
+                ingested_at_ms,
+                importance: clamped_importance,
+            },
+        );
+        if self.wal_enabled && !self.wal_replaying {
+            let mut p = Vec::with_capacity(64 + content.len());
+            write_str(&mut p, id);
+            write_str(&mut p, user_id);
+            write_str(&mut p, content);
+            if let Some(ref emb) = embedding {
+                p.push(1u8);
+                write_f32_slice(&mut p, emb);
+            } else {
+                p.push(0u8);
+            }
+            v_enc(valid_from_ms, &mut p);
+            v_enc(ingested_at_ms, &mut p);
+            p.extend_from_slice(&clamped_importance.to_le_bytes());
+            self.append_wal_frame(WAL_OP_REMEMBER, &p)?;
+        }
+        Ok(())
+    }
+
+    /// Close a memory's valid-time window `[valid_from_ms, invalid_at_ms)`.
+    pub fn invalidate_memory(&mut self, id: &str, invalid_at_ms: u64) -> bool {
+        if let Some(mem) = self.memories.get_mut(id) {
+            mem.valid_until_ms = Some(invalid_at_ms);
+            if self.wal_enabled && !self.wal_replaying {
+                let mut p = Vec::with_capacity(16 + id.len());
+                write_str(&mut p, id);
+                v_enc(invalid_at_ms, &mut p);
+                let _ = self.append_wal_frame(WAL_OP_INVALIDATE_MEMORY, &p);
+            }
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Add a directed semantic knowledge-graph edge between two memories/entities.
+    pub fn add_memory_edge(&mut self, from_id: &str, relation: &str, to_id: &str) {
+        let _ = self.add_memory_edge_checked(from_id, relation, to_id);
+    }
+
+    fn add_memory_edge_checked(
+        &mut self,
+        from_id: &str,
+        relation: &str,
+        to_id: &str,
+    ) -> Result<bool> {
+        let relation_id = self.strings.intern(relation);
+        let exists = self.memory_edges.iter().any(|e| {
+            e.from_id == from_id && e.relation_id == relation_id && e.to_id == to_id
+        });
+        if !exists {
+            self.memory_edges.push(InternalMemoryEdge {
+                from_id: from_id.to_string(),
+                relation_id,
+                to_id: to_id.to_string(),
+            });
+            if self.wal_enabled && !self.wal_replaying {
+                let mut p = Vec::with_capacity(16 + from_id.len() + relation.len() + to_id.len());
+                write_str(&mut p, from_id);
+                write_str(&mut p, relation);
+                write_str(&mut p, to_id);
+                self.append_wal_frame(WAL_OP_ADD_MEMORY_EDGE, &p)?;
+            }
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
+    fn memory_valid_at(mem: &InternalMemory, as_of_ms: Option<u64>) -> bool {
+        match as_of_ms {
+            Some(t) => mem.valid_from_ms <= t && mem.valid_until_ms.is_none_or(|end| t < end),
+            None => mem.valid_until_ms.is_none(),
+        }
+    }
+
+    /// Recall memories for `user_id` strictly within valid-time window `[valid_from_ms, valid_until_ms)`,
+    /// fusing BM25 + vector cosine + importance and attaching 1-hop knowledge-graph neighbors.
+    pub fn recall_memory(
+        &self,
+        user_id: &str,
+        query_text: &str,
+        query_vec: Option<&[f32]>,
+        as_of_ms: Option<u64>,
+        top_k: usize,
+    ) -> Vec<EdgeMemoryHit> {
+        if top_k == 0 {
+            return Vec::new();
+        }
+        let mut valid_mems: Vec<&InternalMemory> = self
+            .memories
+            .values()
+            .filter(|m| {
+                self.strings.resolve(m.user_id_str) == user_id
+                    && Self::memory_valid_at(m, as_of_ms)
+            })
+            .collect();
+        if valid_mems.is_empty() {
+            return Vec::new();
+        }
+        heapsort_by(&mut valid_mems, |a, b| a.id.cmp(&b.id));
+
+        let has_text = !query_text.trim().is_empty();
+        let valid_vec = query_vec.filter(|v| !v.is_empty() && v.iter().all(|x| x.is_finite()));
+
+        let mut mem_scores = vec![0.0f64; valid_mems.len()];
+
+        if has_text {
+            let ns = concat2("mem:", user_id);
+            let bm25_hits = self
+                .bm25
+                .search(query_text, Some(&ns), Some("memory"), valid_mems.len().max(32));
+            let mut rank = 0usize;
+            for (id, _, _, _, _) in bm25_hits {
+                if let Ok(idx) = valid_mems.binary_search_by(|m| m.id.as_str().cmp(id.as_str())) {
+                    rank += 1;
+                    mem_scores[idx] += 1.0 / (RRF_K + rank as f64);
+                }
+            }
+        }
+
+        if let Some(qv) = valid_vec {
+            let q_norm = qv
+                .iter()
+                .map(|&x| (x as f64) * (x as f64))
+                .sum::<f64>()
+                .sqrt() as f32;
+            let mut vec_ranked: Vec<(usize, f64)> = Vec::new();
+            for (idx, mem) in valid_mems.iter().enumerate() {
+                if let Some(vh) = mem.vec_hash
+                    && let Some(sv) = self.vector_pool.get(&vh)
+                    && sv.dim as usize == qv.len()
+                {
+                    let sim = sv.score(qv, q_norm, EdgeDistanceMetric::Cosine);
+                    vec_ranked.push((idx, sim));
+                }
+            }
+            heapsort_by(&mut vec_ranked, |a, b| {
+                b.1.total_cmp(&a.1)
+                    .then_with(|| valid_mems[a.0].id.cmp(&valid_mems[b.0].id))
+            });
+            for (rank, (idx, _)) in vec_ranked.into_iter().enumerate() {
+                mem_scores[idx] += 1.0 / (RRF_K + (rank + 1) as f64);
+            }
+        }
+
+        let mut ranked: Vec<(&InternalMemory, f64)> = if !has_text && valid_vec.is_none() {
+            valid_mems
+                .iter()
+                .map(|m| (*m, m.importance as f64))
+                .collect()
+        } else {
+            valid_mems
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, mem)| {
+                    let base = mem_scores[idx];
+                    if base == 0.0 {
+                        return None;
+                    }
+                    let weighted = base * (0.7 + 0.6 * (mem.importance as f64));
+                    Some((*mem, weighted))
+                })
+                .collect()
+        };
+
+        heapsort_by(&mut ranked, |a, b| {
+            b.1.total_cmp(&a.1)
+                .then_with(|| b.0.valid_from_ms.cmp(&a.0.valid_from_ms))
+                .then_with(|| a.0.id.cmp(&b.0.id))
+        });
+        ranked.truncate(top_k);
+
+        ranked
+            .into_iter()
+            .map(|(mem, score)| {
+                let mut neighbors = Vec::new();
+                for edge in &self.memory_edges {
+                    if edge.from_id == mem.id {
+                        let target_content = self
+                            .memories
+                            .get(&edge.to_id)
+                            .filter(|tm| Self::memory_valid_at(tm, as_of_ms))
+                            .and_then(|tm| self.chunks.get_string(&tm.content_blob).ok());
+                        neighbors.push(EdgeMemoryNeighbor {
+                            relation: self.strings.resolve(edge.relation_id).to_string(),
+                            direction: "out".to_string(),
+                            target_id: edge.to_id.clone(),
+                            target_content,
+                        });
+                    } else if edge.to_id == mem.id {
+                        let target_content = self
+                            .memories
+                            .get(&edge.from_id)
+                            .filter(|tm| Self::memory_valid_at(tm, as_of_ms))
+                            .and_then(|tm| self.chunks.get_string(&tm.content_blob).ok());
+                        neighbors.push(EdgeMemoryNeighbor {
+                            relation: self.strings.resolve(edge.relation_id).to_string(),
+                            direction: "in".to_string(),
+                            target_id: edge.from_id.clone(),
+                            target_content,
+                        });
+                    }
+                }
+                EdgeMemoryHit {
+                    id: mem.id.clone(),
+                    user_id: user_id.to_string(),
+                    content: self.chunks.get_string(&mem.content_blob).unwrap_or_default(),
+                    score,
+                    valid_from_ms: mem.valid_from_ms,
+                    valid_until_ms: mem.valid_until_ms,
+                    importance: mem.importance,
+                    neighbors,
+                }
+            })
+            .collect()
+    }
+
+    // ── 7. Span Ingest, Trajectory Matching, Loop Detector & Robotics Sensor Ring ────────────────
+
+    /// Ingest an agent telemetry span. Automatically Merkle-deduplicates `messages`,
+    /// FastCDC-deduplicates `tool_args`, `tool_result`, `output_text`, `error_message`,
+    /// and interns all repeated metadata strings.
+    pub fn ingest_span(&mut self, span: EdgeSpan) -> Result<()> {
+        let seq = self.alloc_seq();
+        let span_id = if span.span_id.is_empty() {
+            prefixed_u64("sp_", seq)
+        } else {
+            span.span_id
+        };
+        let trace_id = if span.trace_id.is_empty() {
+            prefixed_u64("tr_", seq)
+        } else {
+            span.trace_id
+        };
+
+        let mut prompt_head_hash = if let Some(ref hh) = span.prompt_head_hash {
+            if hh.is_empty() {
+                None
+            } else {
+                Some(parse_hash32(hh)?)
+            }
+        } else {
+            None
+        };
+
+        let mut last_msg_snippet = None;
+        let mut msg_wal_prefix: Option<(Option<[u8; 32]>, usize)> = None;
+        if let Some(ref msgs) = span.messages
+            && !msgs.is_empty()
+        {
+            let ic = self.intern_message_chain(&trace_id, &span_id, msgs);
+            prompt_head_hash = Some(ic.head);
+            last_msg_snippet = msgs.last().map(|(_, c)| c.clone());
+            msg_wal_prefix = Some((ic.prefix_head, ic.prefix_len));
+        }
+
+        let ts = self.current_timestamp_ms(span.timestamp_ms);
+        let meta = EdgeSpanMeta {
+            span_id: Some(span_id.clone()),
+            parent_span_id: span.parent_span_id,
+            name: if span.name.is_empty() { None } else { Some(span.name) },
+            kind: if span.kind.is_empty() { None } else { Some(span.kind) },
+            model: span.model,
+            tool_name: span.tool_name,
+            tool_args: span.tool_args,
+            tool_result: span.tool_result,
+            status: if span.status.is_empty() { None } else { Some(span.status) },
+            error_message: span.error_message,
+            timestamp_ms: ts,
+            latency_ms: span.latency_ms,
+            input_tokens: span.input_tokens,
+            output_tokens: span.output_tokens,
+            cost_usd: span.cost_usd,
+            output_text: span.output_text,
+            attrs: span.attrs,
+        };
+        let wal_payload = if self.wal_enabled && !self.wal_replaying {
+            let tail = match (&span.messages, msg_wal_prefix) {
+                (Some(msgs), Some((ph, plen))) => Some((ph, &msgs[plen..])),
+                _ => None,
+            };
+            Some(encode_wal_span_payload(&span_id, &trace_id, ts, &meta, tail, prompt_head_hash))
+        } else {
+            None
+        };
+        self.push_span_record(span_id, trace_id, ts, meta, prompt_head_hash, last_msg_snippet);
+        if let Some(p) = wal_payload {
+            self.append_wal_frame(WAL_OP_INGEST_SPAN, &p)?;
+        }
+        Ok(())
+    }
+
+    fn ordered_trace_spans(&self, trace_id: &str) -> Vec<&InternalSpan> {
+        let Some(indices) = self.trace_spans.get(trace_id) else {
+            return Vec::new();
+        };
+        let mut items: Vec<(usize, &InternalSpan)> = indices
+            .iter()
+            .filter_map(|&i| self.spans.get(i).map(|s| (i, s)))
+            .collect();
+        heapsort_by(&mut items, |&(ia, sa), &(ib, sb)| {
+            sa.timestamp_ms.cmp(&sb.timestamp_ms).then_with(|| ia.cmp(&ib))
+        });
+        items.into_iter().map(|(_, s)| s).collect()
+    }
+
+    fn span_matches_step(&self, span: &InternalSpan, step: &str) -> bool {
+        let s = step.trim();
+        if s == "*" {
+            return true;
+        }
+        let kind = self.strings.resolve(span.kind_id);
+        let name = self.strings.resolve(span.name_id);
+        let status = self.strings.resolve(span.status_id);
+        let tool = span.tool_name_id.map(|id| self.strings.resolve(id));
+        let model = span.model_id.map(|id| self.strings.resolve(id));
+
+        if let Some((lhs, rhs)) = s.split_once(':') {
+            let lhs_l = lhs.trim().to_ascii_lowercase();
+            let rhs_t = rhs.trim();
+            return match lhs_l.as_str() {
+                "kind" => kind.eq_ignore_ascii_case(rhs_t),
+                "tool" => tool.is_some_and(|t| t.eq_ignore_ascii_case(rhs_t)),
+                "name" => name.eq_ignore_ascii_case(rhs_t),
+                "status" => status.eq_ignore_ascii_case(rhs_t),
+                "model" => model.is_some_and(|m| m.eq_ignore_ascii_case(rhs_t)),
+                _ => kind.eq_ignore_ascii_case(lhs.trim()) && name.eq_ignore_ascii_case(rhs_t),
+            };
+        }
+        kind.eq_ignore_ascii_case(s)
+            || name.eq_ignore_ascii_case(s)
+            || status.eq_ignore_ascii_case(s)
+            || tool.is_some_and(|t| t.eq_ignore_ascii_case(s))
+    }
+
+    /// Match `->` step/tool/kind sequences across local traces (e.g. `"llm -> tool:search -> error"`).
+    pub fn match_trajectory(&self, pattern: &str) -> Vec<String> {
+        let mut steps: Vec<&str> = Vec::new();
+        let pb = pattern.as_bytes();
+        let mut start = 0usize;
+        let mut i = 0usize;
+        while i + 1 < pb.len() {
+            if pb[i] == b'-' && pb[i + 1] == b'>' {
+                let seg = pattern[start..i].trim();
+                if !seg.is_empty() {
+                    steps.push(seg);
+                }
+                i += 2;
+                start = i;
+            } else {
+                i += 1;
+            }
+        }
+        let tail = pattern[start..].trim();
+        if !tail.is_empty() {
+            steps.push(tail);
+        }
+        if steps.is_empty() {
+            return Vec::new();
+        }
+        let mut matched = Vec::new();
+        for trace_id in self.trace_spans.keys() {
+            let spans = self.ordered_trace_spans(trace_id);
+            let mut step_idx = 0usize;
+            for sp in spans {
+                if self.span_matches_step(sp, steps[step_idx]) {
+                    step_idx += 1;
+                    if step_idx == steps.len() {
+                        matched.push(trace_id.clone());
+                        break;
+                    }
+                }
+            }
+        }
+        heapsort_ord(&mut matched);
+        matched
+    }
+
+    /// Detect on-device infinite agent tool/step loops (direct repeats and period-2/3 cycles).
+    pub fn detect_agent_loops(&self, min_repeats: usize) -> Vec<EdgeLoopFinding> {
+        let threshold = min_repeats.max(2);
+        let mut findings = Vec::new();
+        let mut trace_ids: Vec<&String> = self.trace_spans.keys().collect();
+        heapsort_ord(&mut trace_ids);
+
+        for trace_id in trace_ids {
+            let spans = self.ordered_trace_spans(trace_id);
+            if spans.len() < threshold {
+                continue;
+            }
+            let sigs: Vec<String> = spans
+                .iter()
+                .map(|s| {
+                    if let Some(tid) = s.tool_name_id {
+                        concat2("tool:", self.strings.resolve(tid))
+                    } else {
+                        let k = self.strings.resolve(s.kind_id);
+                        let n = self.strings.resolve(s.name_id);
+                        let mut out = String::with_capacity(k.len() + 1 + n.len());
+                        out.push_str(k);
+                        out.push(':');
+                        out.push_str(n);
+                        out
+                    }
+                })
+                .collect();
+
+            let mut i = 0usize;
+            while i < sigs.len() {
+                // Check period 1, then 2, then 3
+                let mut found_here = false;
+                for period in 1..=3usize {
+                    if i + period * threshold > sigs.len() {
+                        continue;
+                    }
+                    // For period > 1, ensure the cycle itself isn't all identical (handled by period 1)
+                    if period > 1 && sigs[i..i + period].iter().all(|x| x == &sigs[i]) {
+                        continue;
+                    }
+                    let mut reps = 1usize;
+                    while i + (reps + 1) * period <= sigs.len()
+                        && sigs[i + reps * period..i + (reps + 1) * period]
+                            == sigs[i..i + period]
+                    {
+                        reps += 1;
+                    }
+                    if reps >= threshold {
+                        let end = i + reps * period;
+                        let step_sig = sigs[i..i + period].join(" -> ");
+                        let span_ids = spans[i..end]
+                            .iter()
+                            .map(|s| s.span_id.clone())
+                            .collect();
+                        findings.push(EdgeLoopFinding {
+                            trace_id: trace_id.clone(),
+                            step_signature: step_sig,
+                            repeat_count: reps,
+                            start_index: i,
+                            span_ids,
+                        });
+                        i = end;
+                        found_here = true;
+                        break;
+                    }
+                }
+                if !found_here {
+                    i += 1;
+                }
+            }
+        }
+        findings
+    }
+
+    /// Ingest a robotics / IoT sensor telemetry frame into the bounded ring using lossless
+    /// temporal float-XOR + zero-run RLE deduplication.
+    pub fn ingest_sensor_frame(
+        &mut self,
+        episode_id: &str,
+        timestamp_ms: u64,
+        modality: &str,
+        values: Vec<f32>,
+    ) {
+        if self.max_sensor_frames == 0 {
+            return;
+        }
+        let ts = self.current_timestamp_ms(timestamp_ms);
+        let ep_id = self.strings.intern(episode_id);
+        let mod_id = self.strings.intern(modality);
+        let stream_key = (ep_id, mod_id);
+
+        let (mean, min_val, max_val) = if values.is_empty() {
+            (0.0, 0.0, 0.0)
+        } else {
+            let mut sum = 0.0f64;
+            let mut mn = f32::INFINITY;
+            let mut mx = f32::NEG_INFINITY;
+            for &v in &values {
+                sum += v as f64;
+                if v < mn {
+                    mn = v;
+                }
+                if v > mx {
+                    mx = v;
+                }
+            }
+            ((sum / values.len() as f64) as f32, mn, mx)
+        };
+
+        if self.max_sensor_frames == 0 {
+            return;
+        }
+        // Evict BEFORE delta-encoding so if the evicted frame was the only frame for `stream_key`,
+        // `sensor_last_state` is cleared first and the incoming frame is encoded as a fresh keyframe
+        // rather than an orphaned delta.
+        while self.sensor_frames.len() >= self.max_sensor_frames {
+            self.evict_oldest_sensor_frame();
+        }
+
+        let force_keyframe = match self.sensor_last_state.get(&stream_key) {
+            Some((_, since_kf)) => *since_kf >= SENSOR_KEYFRAME_INTERVAL,
+            None => true,
+        };
+
+        let prev = if force_keyframe {
+            None
+        } else {
+            self.sensor_last_state.get(&stream_key).map(|(v, _)| v.as_slice())
+        };
+        let (is_keyframe, encoded) = encode_sensor_values(&values, prev);
+        let logical_len = (values.len() * 4) as u64;
+        let stored_len = encoded.len() as u64;
+
+        let since_kf = if is_keyframe {
+            0
+        } else {
+            self.sensor_last_state
+                .get(&stream_key)
+                .map_or(0, |(_, c)| c + 1)
+        };
+        let wal_payload = if self.wal_enabled && !self.wal_replaying {
+            let mut p = Vec::with_capacity(32 + episode_id.len() + modality.len() + values.len() * 4);
+            write_str(&mut p, episode_id);
+            v_enc(ts, &mut p);
+            write_str(&mut p, modality);
+            write_f32_slice(&mut p, &values);
+            Some(p)
+        } else {
+            None
+        };
+        self.sensor_last_state
+            .insert(stream_key, (values, since_kf));
+
+        self.sensor_logical_bytes += logical_len;
+        self.sensor_stored_bytes += stored_len;
+        self.sensor_frames.push_back(CompressedSensorFrame {
+            episode_id_str: ep_id,
+            modality_id: mod_id,
+            timestamp_ms: ts,
+            dim: (logical_len / 4) as u32,
+            is_keyframe,
+            encoded,
+            mean,
+            min_val,
+            max_val,
+        });
+        if let Some(p) = wal_payload {
+            let _ = self.append_wal_frame(WAL_OP_INGEST_SENSOR_FRAME, &p);
+        }
+    }
+
+    fn evict_oldest_sensor_frame(&mut self) {
+        let Some(old) = self.sensor_frames.pop_front() else {
+            return;
+        };
+        let key = (old.episode_id_str, old.modality_id);
+        let decoded_old = decode_sensor_values(
+            old.is_keyframe,
+            old.dim as usize,
+            &old.encoded,
+            self.sensor_oldest_state
+                .get(&key)
+                .map(|(v, _)| v.as_slice()),
+        )
+        .ok();
+        self.sensor_logical_bytes = self
+            .sensor_logical_bytes
+            .saturating_sub((old.dim as u64) * 4);
+        self.sensor_stored_bytes = self
+            .sensor_stored_bytes
+            .saturating_sub(old.encoded.len() as u64);
+
+        if let Some(old_vals) = decoded_old {
+            // Promote the next remaining frame in the same stream to a keyframe if it was a delta!
+            let mut promoted = false;
+            for f in &mut self.sensor_frames {
+                if (f.episode_id_str, f.modality_id) == key {
+                    if !f.is_keyframe
+                        && let Ok(next_vals) = decode_sensor_values(
+                            false,
+                            f.dim as usize,
+                            &f.encoded,
+                            Some(&old_vals),
+                        )
+                    {
+                        let old_enc_len = f.encoded.len() as u64;
+                        let (_, raw_kf) = encode_sensor_values(&next_vals, None);
+                        let new_enc_len = raw_kf.len() as u64;
+                        f.is_keyframe = true;
+                        f.encoded = raw_kf;
+                        self.sensor_stored_bytes = self
+                            .sensor_stored_bytes
+                            .saturating_sub(old_enc_len)
+                            .saturating_add(new_enc_len);
+                    }
+                    promoted = true;
+                    break;
+                }
+            }
+            if promoted {
+                self.sensor_oldest_state.remove(&key);
+            } else {
+                self.sensor_oldest_state.remove(&key);
+                self.sensor_last_state.remove(&key);
+            }
+        }
+    }
+
+    /// Reconstruct lossless sensor frames (optionally filtered by `episode_id` and/or `modality`).
+    pub fn get_sensor_frames(
+        &self,
+        episode_id: Option<&str>,
+        modality: Option<&str>,
+    ) -> Result<Vec<EdgeSensorFrame>> {
+        let mut states: HashMap<(u32, u32), (Vec<f32>, u32)> = HashMap::new();
+        let mut out = Vec::new();
+        for f in &self.sensor_frames {
+            let key = (f.episode_id_str, f.modality_id);
+            let vals = decode_sensor_values(
+                f.is_keyframe,
+                f.dim as usize,
+                &f.encoded,
+                states.get(&key).map(|(v, _)| v.as_slice()),
+            )?;
+            states.insert(key, (vals.clone(), 0));
+            let ep = self.strings.resolve(f.episode_id_str);
+            let md = self.strings.resolve(f.modality_id);
+            if episode_id.is_some_and(|want| want != ep) {
+                continue;
+            }
+            if modality.is_some_and(|want| want != md) {
+                continue;
+            }
+            out.push(EdgeSensorFrame {
+                episode_id: ep.to_string(),
+                timestamp_ms: f.timestamp_ms,
+                modality: md.to_string(),
+                values: vals,
+            });
+        }
+        Ok(out)
+    }
+
+    // ── 8. Universal Dedup Telemetry & Overall Stats ─────────────────────────────────────────────
+
+    /// Report detailed universal deduplication telemetry across all 6 storage layers.
+    pub fn dedup_stats(&self) -> EdgeDedupStats {
+        let logical_total = self.chunks.logical_bytes
+            + self.strings.logical_bytes
+            + self.vector_pool.logical_bytes
+            + self.sensor_logical_bytes;
+        let stored_total = self.chunks.stored_bytes
+            + self.strings.stored_bytes
+            + self.vector_pool.stored_bytes
+            + self.sensor_stored_bytes;
+        let dedup_ratio = if stored_total > 0 {
+            logical_total as f64 / stored_total as f64
+        } else {
+            1.0
+        };
+        EdgeDedupStats {
+            logical_bytes_total: logical_total,
+            stored_bytes_total: stored_total,
+            dedup_ratio,
+            unique_chunks: self.chunks.chunks.len(),
+            total_chunk_refs: self.chunks.total_chunk_refs,
+            chunk_logical_bytes: self.chunks.logical_bytes,
+            chunk_stored_bytes: self.chunks.stored_bytes,
+            unique_strings: self.strings.unique_count(),
+            total_string_refs: self.strings.total_refs,
+            string_logical_bytes: self.strings.logical_bytes,
+            string_stored_bytes: self.strings.stored_bytes,
+            unique_vectors: self.vector_pool.vectors.len(),
+            total_vector_refs: self.vector_pool.total_refs,
+            vector_logical_bytes: self.vector_pool.logical_bytes,
+            vector_stored_bytes: self.vector_pool.stored_bytes,
+            frames_stored: self.frames.len(),
+            frame_logical_bytes: self.frame_logical_bytes,
+            frame_stored_bytes: self.frame_stored_bytes,
+            sensor_frames_stored: self.sensor_frames.len(),
+            sensor_logical_bytes: self.sensor_logical_bytes,
+            sensor_stored_bytes: self.sensor_stored_bytes,
+        }
+    }
+
+    /// Return comprehensive engine statistics including KV-cache and universal deduplication metrics.
+    pub fn stats(&self) -> EdgeStats {
+        EdgeStats {
+            spans: self.spans.len(),
+            merkle_nodes: self.merkle_nodes.len(),
+            blobs: self.chunks.blobs.len(),
+            vectors: self.vectors.len(),
+            memories: self.memories.len(),
+            memory_edges: self.memory_edges.len(),
+            frames: self.frames.len(),
+            sensor_frames: self.sensor_frames.len(),
+            kv_cache: self.kv_cache_stats(),
+            dedup: self.dedup_stats(),
+        }
+    }
+
+    // ── 9. Lightweight Embedded SQL Engine ───────────────────────────────────────────────────────
+
+    /// Execute embedded SQL over virtual tables:
+    /// `spans`, `memories`, `vectors`, `sensors`, `kv_cache`, `agent_loops`, `dedup_stats`.
+    pub fn query_sql(&self, sql: &str) -> Result<EdgeQueryResult> {
+        let parsed = parse_edge_sql(sql)?;
+        let rows = self.materialize_table(&parsed.table)?;
+
+        let filtered: Vec<BTreeMap<String, JsonValue>> = rows
+            .into_iter()
+            .filter(|row| parsed.where_clauses.iter().all(|p| eval_sql_pred(row, p)))
+            .collect();
+
+        let has_agg = parsed.select_items.iter().any(|s| s.agg.is_some());
+        let (columns, mut out_rows): (Vec<String>, Vec<Vec<JsonValue>>) =
+            if !parsed.group_by.is_empty() || has_agg {
+                let mut groups: HashMap<String, Vec<usize>> = HashMap::new();
+                if parsed.group_by.is_empty() {
+                    groups.insert(String::new(), (0..filtered.len()).collect());
+                } else {
+                    for (ri, row) in filtered.iter().enumerate() {
+                        let mut key = String::new();
+                        for (gi, c) in parsed.group_by.iter().enumerate() {
+                            if gi > 0 {
+                                key.push('\0');
+                            }
+                            if let Some(v) = row.get(c) {
+                                key.push_str(&v.to_canonical_string());
+                            } else {
+                                key.push_str("null");
+                            }
+                        }
+                        groups.entry(key).or_default().push(ri);
+                    }
+                }
+                let mut gkeys: Vec<String> = groups.keys().cloned().collect();
+                heapsort_ord(&mut gkeys);
+                let cols: Vec<String> = parsed
+                    .select_items
+                    .iter()
+                    .map(|item| item.output_name())
+                    .collect();
+                let mut rows_vec = Vec::with_capacity(gkeys.len());
+                for gk in &gkeys {
+                    let idxs = &groups[gk];
+                    let mut vals = Vec::with_capacity(parsed.select_items.len());
+                    for item in &parsed.select_items {
+                        vals.push(eval_select_agg(&filtered, idxs, item));
+                    }
+                    rows_vec.push(vals);
+                }
+                (cols, rows_vec)
+            } else {
+                let cols = if parsed.select_star {
+                    default_table_columns(&parsed.table)
+                } else {
+                    parsed
+                        .select_items
+                        .iter()
+                        .map(|item| item.output_name())
+                        .collect()
+                };
+                let mut rows_vec = Vec::with_capacity(filtered.len());
+                for row in &filtered {
+                    let vals: Vec<JsonValue> = if parsed.select_star {
+                        cols.iter()
+                            .map(|c| row.get(c).cloned().unwrap_or(JsonValue::Null))
+                            .collect()
+                    } else {
+                        parsed
+                            .select_items
+                            .iter()
+                            .map(|item| row.get(&item.expr).cloned().unwrap_or(JsonValue::Null))
+                            .collect()
+                    };
+                    rows_vec.push(vals);
+                }
+                (cols, rows_vec)
+            };
+
+        if let Some((ref order_col, desc)) = parsed.order_by {
+            let order_idx = columns
+                .iter()
+                .position(|c| c.eq_ignore_ascii_case(order_col));
+            if let Some(idx) = order_idx {
+                let mut indexed: Vec<(usize, Vec<JsonValue>)> =
+                    out_rows.into_iter().enumerate().collect();
+                heapsort_by(&mut indexed, |a, b| {
+                    let ord = cmp_json_values(&a.1[idx], &b.1[idx]);
+                    let ord = if desc { ord.reverse() } else { ord };
+                    ord.then_with(|| a.0.cmp(&b.0))
+                });
+                out_rows = indexed.into_iter().map(|(_, r)| r).collect();
+            } else if !has_agg && parsed.group_by.is_empty() && !filtered.is_empty() {
+                // Sort using filtered rows if ORDER BY column wasn't projected
+                let mut paired: Vec<(usize, JsonValue, Vec<JsonValue>)> = filtered
+                    .iter()
+                    .zip(out_rows)
+                    .enumerate()
+                    .map(|(i, (r, v))| (i, r.get(order_col).cloned().unwrap_or(JsonValue::Null), v))
+                    .collect();
+                heapsort_by(&mut paired, |a, b| {
+                    let ord = cmp_json_values(&a.1, &b.1);
+                    let ord = if desc { ord.reverse() } else { ord };
+                    ord.then_with(|| a.0.cmp(&b.0))
+                });
+                out_rows = paired.into_iter().map(|(_, _, v)| v).collect();
+            }
+        }
+
+        if let Some(lim) = parsed.limit {
+            out_rows.truncate(lim);
+        }
+
+        Ok(EdgeQueryResult {
+            columns,
+            rows: out_rows,
+        })
+    }
+
+    #[inline(never)]
+    fn materialize_table(&self, table: &str) -> Result<Vec<BTreeMap<String, JsonValue>>> {
+        match table.to_ascii_lowercase().as_str() {
+            "spans" => {
+                let mut out = Vec::with_capacity(self.spans.len());
+                for s in &self.spans {
+                    let mut m = BTreeMap::new();
+                    j_str(&mut m, "span_id", &s.span_id);
+                    j_str(&mut m, "trace_id", self.strings.resolve(s.trace_id_str));
+                    j_str_or_null(&mut m, "parent_span_id", s.parent_span_id.as_deref());
+                    j_str(&mut m, "name", self.strings.resolve(s.name_id));
+                    j_str(&mut m, "kind", self.strings.resolve(s.kind_id));
+                    j_str_or_null(&mut m, "model", s.model_id.map(|id| self.strings.resolve(id)));
+                    j_str_or_null(
+                        &mut m,
+                        "tool_name",
+                        s.tool_name_id.map(|id| self.strings.resolve(id)),
+                    );
+                    j_str(&mut m, "status", self.strings.resolve(s.status_id));
+                    let err_s = s.error_blob.and_then(|h| self.chunks.get_string(&h).ok());
+                    j_str_or_null(&mut m, "error_message", err_s.as_deref());
+                    j_int(&mut m, "timestamp_ms", s.timestamp_ms as i64);
+                    j_f64(&mut m, "latency_ms", s.latency_ms);
+                    j_int(&mut m, "input_tokens", s.input_tokens as i64);
+                    j_int(&mut m, "output_tokens", s.output_tokens as i64);
+                    j_f64(&mut m, "cost_usd", s.cost_usd);
+                    let ph_s = s.prompt_head_hash.map(|h| hex_encode(&h));
+                    j_str_or_null(&mut m, "prompt_head_hash", ph_s.as_deref());
+                    let out_s = s.output_blob.and_then(|h| self.chunks.get_string(&h).ok());
+                    j_str_or_null(&mut m, "output_text", out_s.as_deref());
+                    for (ak, av) in self.resolve_attrs(s.attrs_blob) {
+                        let mut k = String::with_capacity(6 + ak.len());
+                        k.push_str("attrs.");
+                        k.push_str(&ak);
+                        m.insert(k, av);
+                    }
+                    out.push(m);
+                }
+                Ok(out)
+            }
+            "memories" => {
+                let mut mkeys: Vec<&str> = self.memories.keys().map(String::as_str).collect();
+                heapsort_ord(&mut mkeys);
+                let mut out = Vec::with_capacity(mkeys.len());
+                for mk in mkeys {
+                    let mem = &self.memories[mk];
+                    let mut m = BTreeMap::new();
+                    j_str(&mut m, "id", &mem.id);
+                    j_str(&mut m, "user_id", self.strings.resolve(mem.user_id_str));
+                    j_str(
+                        &mut m,
+                        "content",
+                        &self.chunks.get_string(&mem.content_blob).unwrap_or_default(),
+                    );
+                    j_int(&mut m, "valid_from_ms", mem.valid_from_ms as i64);
+                    m.insert(
+                        "valid_until_ms".into(),
+                        mem.valid_until_ms
+                            .map(|v| JsonValue::Int(v as i64))
+                            .unwrap_or(JsonValue::Null),
+                    );
+                    j_int(&mut m, "ingested_at_ms", mem.ingested_at_ms as i64);
+                    j_f64(&mut m, "importance", mem.importance as f64);
+                    j_bool(&mut m, "active", mem.valid_until_ms.is_none());
+                    out.push(m);
+                }
+                Ok(out)
+            }
+            "vectors" => {
+                let mut vkeys: Vec<&str> = self.vectors.keys().map(String::as_str).collect();
+                heapsort_ord(&mut vkeys);
+                let mut out = Vec::with_capacity(vkeys.len());
+                for vk in vkeys {
+                    let vdoc = &self.vectors[vk];
+                    let mut m = BTreeMap::new();
+                    j_str(&mut m, "id", &vdoc.id);
+                    j_str(&mut m, "namespace", self.strings.resolve(vdoc.namespace_id));
+                    let (dim, norm) = self
+                        .vector_pool
+                        .get(&vdoc.vec_hash)
+                        .map_or((0, 0.0), |sv| (sv.dim, sv.norm as f64));
+                    j_int(&mut m, "dim", dim as i64);
+                    j_f64(&mut m, "norm", norm);
+                    let txt = vdoc.text_blob.and_then(|h| self.chunks.get_string(&h).ok());
+                    j_str_or_null(&mut m, "text", txt.as_deref());
+                    for (mk, mv) in self.resolve_attrs(vdoc.metadata_blob) {
+                        m.entry(mk).or_insert(mv);
+                    }
+                    out.push(m);
+                }
+                Ok(out)
+            }
+            "sensors" => {
+                let mut out = Vec::with_capacity(self.sensor_frames.len());
+                for sf in &self.sensor_frames {
+                    let mut m = BTreeMap::new();
+                    j_str(&mut m, "episode_id", self.strings.resolve(sf.episode_id_str));
+                    j_int(&mut m, "timestamp_ms", sf.timestamp_ms as i64);
+                    j_str(&mut m, "modality", self.strings.resolve(sf.modality_id));
+                    j_int(&mut m, "dim", sf.dim as i64);
+                    j_f64(&mut m, "mean", sf.mean as f64);
+                    j_f64(&mut m, "min_val", sf.min_val as f64);
+                    j_f64(&mut m, "max_val", sf.max_val as f64);
+                    out.push(m);
+                }
+                Ok(out)
+            }
+            "kv_cache" => {
+                let kv = self.kv_cache_stats();
+                let mut m = BTreeMap::new();
+                j_int(&mut m, "total_conversations", kv.total_conversations as i64);
+                j_int(&mut m, "total_merkle_nodes", kv.total_merkle_nodes as i64);
+                j_int(&mut m, "total_logical_bytes", kv.total_logical_bytes as i64);
+                j_int(&mut m, "total_physical_bytes", kv.total_physical_bytes as i64);
+                j_f64(&mut m, "compression_dedup_ratio", kv.compression_dedup_ratio);
+                j_int(&mut m, "total_turns_ingested", kv.total_turns_ingested as i64);
+                j_int(&mut m, "reused_prefix_turns", kv.reused_prefix_turns as i64);
+                j_f64(&mut m, "kv_cache_reuse_ratio", kv.kv_cache_reuse_ratio);
+                j_int(&mut m, "cache_bust_cliffs", kv.cache_bust_cliffs.len() as i64);
+                Ok(vec![m])
+            }
+            "agent_loops" => {
+                let loops = self.detect_agent_loops(3);
+                let mut out = Vec::with_capacity(loops.len());
+                for lp in loops {
+                    let mut m = BTreeMap::new();
+                    j_str(&mut m, "trace_id", &lp.trace_id);
+                    j_str(&mut m, "step_signature", &lp.step_signature);
+                    j_int(&mut m, "repeat_count", lp.repeat_count as i64);
+                    j_int(&mut m, "start_index", lp.start_index as i64);
+                    out.push(m);
+                }
+                Ok(out)
+            }
+            "dedup_stats" => {
+                let d = self.dedup_stats();
+                let mut m = BTreeMap::new();
+                j_int(&mut m, "logical_bytes_total", d.logical_bytes_total as i64);
+                j_int(&mut m, "stored_bytes_total", d.stored_bytes_total as i64);
+                j_f64(&mut m, "dedup_ratio", d.dedup_ratio);
+                j_int(&mut m, "unique_chunks", d.unique_chunks as i64);
+                j_int(&mut m, "total_chunk_refs", d.total_chunk_refs as i64);
+                j_int(&mut m, "unique_strings", d.unique_strings as i64);
+                j_int(&mut m, "total_string_refs", d.total_string_refs as i64);
+                j_int(&mut m, "unique_vectors", d.unique_vectors as i64);
+                j_int(&mut m, "total_vector_refs", d.total_vector_refs as i64);
+                j_int(&mut m, "frames_stored", d.frames_stored as i64);
+                j_int(&mut m, "sensor_frames_stored", d.sensor_frames_stored as i64);
+                Ok(vec![m])
+            }
+            _ => Err(DbError::QueryExec("unknown edge table".into())),
+        }
+    }
+
+    // ── 10. Single-Buffer / Single-File `.tedge` Binary Snapshot + Cloud NDJSON Sync ─────────────
+
+    /// Serialize the entire database into a self-verifying `.tedge` binary buffer.
+    ///
+    /// When an encryption key is configured (`is_encrypted() == true`), emits an authenticated
+    /// `TEDE` v1 XChaCha20-Poly1305 envelope wrapping the canonical `TEDG` snapshot.
+    /// Otherwise emits plaintext `TEDG` v2 (`TEDG\x02`, raw length, CRC32C checksum, LZ4 payload).
+    pub fn to_bytes(&self) -> Result<Vec<u8>> {
+        if let Some(ref enc_key) = self.encryption_key {
+            self.export_snapshot_bytes_encrypted(enc_key.0.as_ref())
+        } else {
+            self.to_plaintext_bytes_inner(false)
+        }
+    }
+
+    /// Convenience alias for `to_bytes()`.
+    pub fn to_snapshot_bytes(&self) -> Result<Vec<u8>> {
+        self.to_bytes()
+    }
+
+    /// Serialize the database into an authenticated `TEDE` v1 XChaCha20-Poly1305 snapshot
+    /// encrypted under the supplied 256-bit `key` (without mutating `self`).
+    ///
+    /// Wire format:
+    /// `[b"TEDE" (4B)][version: u16 LE = 1][flags: u16 LE = 0][nonce: 24B][xchacha20_poly1305(inner_tedg, aad = header[0..32])]`
+    pub fn export_snapshot_bytes_encrypted(&self, key: &[u8; 32]) -> Result<Vec<u8>> {
+        let mut inner = self.to_plaintext_bytes_inner(true)?;
+        let mut hdr = [0u8; EDGE_ENCRYPTED_HEADER_BYTES];
+        hdr[0..4].copy_from_slice(&EDGE_ENCRYPTED_MAGIC);
+        hdr[4..6].copy_from_slice(&EDGE_ENCRYPTED_VERSION.to_le_bytes());
+        hdr[6..8].copy_from_slice(&0u16.to_le_bytes());
+
+        let nonce = match xchacha20::generate_nonce_24_with_context(
+            Some(key),
+            &hdr[0..8],
+            self.wal_encryption_epoch,
+        ) {
+            Ok(n) => n,
+            Err(e) => {
+                xchacha20::zeroize_bytes(&mut inner);
+                return Err(e);
+            }
+        };
+        hdr[8..32].copy_from_slice(&nonce);
+
+        let ct_and_tag = xchacha20::xchacha20_poly1305_encrypt(key, &nonce, &hdr, &inner);
+        xchacha20::zeroize_bytes(&mut inner);
+
+        let mut out = Vec::with_capacity(EDGE_ENCRYPTED_HEADER_BYTES + ct_and_tag.len());
+        out.extend_from_slice(&hdr);
+        out.extend_from_slice(&ct_and_tag);
+        Ok(out)
+    }
+
+    #[inline(never)]
+    fn to_plaintext_bytes_inner(&self, zeroize_sensitive: bool) -> Result<Vec<u8>> {
+        let mut raw = Vec::with_capacity(4096);
+
+        // Header counters
+        v_enc(self.next_seq, &mut raw);
+        raw.push(u8::from(self.store_exact_f32));
+        v_enc(self.max_sensor_frames as u64, &mut raw);
+        v_enc(self.total_conversations, &mut raw);
+        v_enc(self.total_turns_ingested, &mut raw);
+        v_enc(self.reused_prefix_turns, &mut raw);
+        v_enc(self.merkle_logical_bytes, &mut raw);
+        v_enc(self.merkle_physical_bytes, &mut raw);
+        v_enc(self.frame_logical_bytes, &mut raw);
+        v_enc(self.frame_stored_bytes, &mut raw);
+
+        // 1. StringPool (skip index 0 empty string)
+        v_enc(self.strings.strings.len() as u64, &mut raw);
+        v_enc(self.strings.total_refs, &mut raw);
+        v_enc(self.strings.logical_bytes, &mut raw);
+        for s in &self.strings.strings {
+            write_str(&mut raw, s);
+        }
+
+        // 2. ChunkPool: chunks + blobs (deterministic sorted order)
+        v_enc(self.chunks.total_chunk_refs, &mut raw);
+        v_enc(self.chunks.logical_bytes, &mut raw);
+        let mut chunk_keys: Vec<&[u8; 32]> = self.chunks.chunks.keys().collect();
+        heapsort_ord(&mut chunk_keys);
+        v_enc(chunk_keys.len() as u64, &mut raw);
+        for k in chunk_keys {
+            let c = &self.chunks.chunks[k];
+            raw.extend_from_slice(k);
+            v_enc(c.raw_len as u64, &mut raw);
+            v_enc(c.ref_count, &mut raw);
+            write_bytes(&mut raw, &c.compressed);
+        }
+
+        let mut blob_keys: Vec<&[u8; 32]> = self.chunks.blobs.keys().collect();
+        heapsort_ord(&mut blob_keys);
+        v_enc(blob_keys.len() as u64, &mut raw);
+        for k in blob_keys {
+            let b = &self.chunks.blobs[k];
+            raw.extend_from_slice(k);
+            v_enc(b.raw_len, &mut raw);
+            v_enc(b.ref_count, &mut raw);
+            v_enc(b.chunk_hashes.len() as u64, &mut raw);
+            for ch in &b.chunk_hashes {
+                raw.extend_from_slice(ch);
+            }
+        }
+
+        // 3. VectorPool (sorted by hash)
+        v_enc(self.vector_pool.total_refs, &mut raw);
+        v_enc(self.vector_pool.logical_bytes, &mut raw);
+        let mut vec_keys: Vec<&[u8; 32]> = self.vector_pool.vectors.keys().collect();
+        heapsort_ord(&mut vec_keys);
+        v_enc(vec_keys.len() as u64, &mut raw);
+        for k in vec_keys {
+            let sv = &self.vector_pool.vectors[k];
+            raw.extend_from_slice(k);
+            v_enc(sv.dim as u64, &mut raw);
+            raw.extend_from_slice(&sv.norm.to_le_bytes());
+            raw.extend_from_slice(&sv.min_val.to_le_bytes());
+            raw.extend_from_slice(&sv.scale.to_le_bytes());
+            v_enc(sv.ref_count, &mut raw);
+            write_bytes(&mut raw, &sv.sq8);
+            v_enc(sv.sign_bits.len() as u64, &mut raw);
+            for &w in &sv.sign_bits {
+                raw.extend_from_slice(&w.to_le_bytes());
+            }
+            if let Some(ref exact) = sv.exact_f32 {
+                raw.push(1u8);
+                for &f in exact {
+                    raw.extend_from_slice(&f.to_le_bytes());
+                }
+            } else {
+                raw.push(0u8);
+            }
+        }
+
+        // 4. Merkle nodes (sorted by hash)
+        let mut mn_keys: Vec<&[u8; 32]> = self.merkle_nodes.keys().collect();
+        heapsort_ord(&mut mn_keys);
+        v_enc(mn_keys.len() as u64, &mut raw);
+        for k in mn_keys {
+            let n = &self.merkle_nodes[k];
+            raw.extend_from_slice(k);
+            write_opt_hash(&mut raw, n.parent);
+            v_enc(n.depth as u64, &mut raw);
+            v_enc(n.role_id as u64, &mut raw);
+            raw.extend_from_slice(&n.content_blob);
+            v_enc(n.raw_len as u64, &mut raw);
+            v_enc(n.token_est as u64, &mut raw);
+            v_enc(n.ref_count, &mut raw);
+        }
+
+        // 5. Cache-bust cliffs & trace_last_kv
+        v_enc(self.cache_bust_cliffs.len() as u64, &mut raw);
+        for c in &self.cache_bust_cliffs {
+            write_str(&mut raw, &c.trace_id);
+            write_str(&mut raw, &c.span_id);
+            v_enc(c.turn_index as u64, &mut raw);
+            v_enc(c.total_turns as u64, &mut raw);
+            raw.extend_from_slice(&c.previous_reuse_ratio.to_le_bytes());
+            raw.extend_from_slice(&c.current_reuse_ratio.to_le_bytes());
+            v_enc(c.busted_tokens_est, &mut raw);
+        }
+        v_enc(self.trace_last_kv.len() as u64, &mut raw);
+        for (k, turns, ratio) in &self.trace_last_kv {
+            write_str(&mut raw, k);
+            v_enc(*turns as u64, &mut raw);
+            raw.extend_from_slice(&ratio.to_le_bytes());
+        }
+
+        // 6. Spans
+        v_enc(self.spans.len() as u64, &mut raw);
+        for s in &self.spans {
+            write_str(&mut raw, &s.span_id);
+            v_enc(s.trace_id_str as u64, &mut raw);
+            write_opt_str(&mut raw, s.parent_span_id.as_deref());
+            v_enc(s.name_id as u64, &mut raw);
+            v_enc(s.kind_id as u64, &mut raw);
+            write_opt_u32(&mut raw, s.model_id);
+            write_opt_u32(&mut raw, s.tool_name_id);
+            write_opt_hash(&mut raw, s.tool_args_blob);
+            write_opt_hash(&mut raw, s.tool_result_blob);
+            v_enc(s.status_id as u64, &mut raw);
+            write_opt_hash(&mut raw, s.error_blob);
+            v_enc(s.timestamp_ms, &mut raw);
+            raw.extend_from_slice(&s.latency_ms.to_le_bytes());
+            v_enc(s.input_tokens, &mut raw);
+            v_enc(s.output_tokens, &mut raw);
+            raw.extend_from_slice(&s.cost_usd.to_le_bytes());
+            write_opt_hash(&mut raw, s.prompt_head_hash);
+            write_opt_hash(&mut raw, s.output_blob);
+            write_opt_hash(&mut raw, s.attrs_blob);
+        }
+
+        // 7. Vectors (sorted by id for deterministic snapshots)
+        let mut vdoc_keys: Vec<&str> = self.vectors.keys().map(String::as_str).collect();
+        heapsort_ord(&mut vdoc_keys);
+        v_enc(vdoc_keys.len() as u64, &mut raw);
+        for vk in vdoc_keys {
+            let v = &self.vectors[vk];
+            write_str(&mut raw, &v.id);
+            v_enc(v.namespace_id as u64, &mut raw);
+            raw.extend_from_slice(&v.vec_hash);
+            write_opt_hash(&mut raw, v.text_blob);
+            write_opt_hash(&mut raw, v.metadata_blob);
+        }
+
+        // 8. Memories & edges (sorted by id for deterministic snapshots)
+        let mut mem_keys: Vec<&str> = self.memories.keys().map(String::as_str).collect();
+        heapsort_ord(&mut mem_keys);
+        v_enc(mem_keys.len() as u64, &mut raw);
+        for mk in mem_keys {
+            let m = &self.memories[mk];
+            write_str(&mut raw, &m.id);
+            v_enc(m.user_id_str as u64, &mut raw);
+            raw.extend_from_slice(&m.content_blob);
+            write_opt_hash(&mut raw, m.vec_hash);
+            v_enc(m.valid_from_ms, &mut raw);
+            if let Some(vu) = m.valid_until_ms {
+                raw.push(1u8);
+                v_enc(vu, &mut raw);
+            } else {
+                raw.push(0u8);
+            }
+            v_enc(m.ingested_at_ms, &mut raw);
+            raw.extend_from_slice(&m.importance.to_le_bytes());
+        }
+        v_enc(self.memory_edges.len() as u64, &mut raw);
+        for e in &self.memory_edges {
+            write_str(&mut raw, &e.from_id);
+            v_enc(e.relation_id as u64, &mut raw);
+            write_str(&mut raw, &e.to_id);
+        }
+
+        // 9. Frames (sorted by hash)
+        let mut f_keys: Vec<&[u8; 32]> = self.frames.keys().collect();
+        heapsort_ord(&mut f_keys);
+        v_enc(f_keys.len() as u64, &mut raw);
+        for k in f_keys {
+            let f = &self.frames[k];
+            raw.extend_from_slice(k);
+            v_enc(f.raw_len as u64, &mut raw);
+            v_enc(f.width as u64, &mut raw);
+            v_enc(f.height as u64, &mut raw);
+            v_enc(f.format_id as u64, &mut raw);
+            v_enc(f.ref_count, &mut raw);
+            match f.encoding {
+                FrameEncoding::Full { blob_hash } => {
+                    raw.push(0u8);
+                    raw.extend_from_slice(&blob_hash);
+                }
+                FrameEncoding::XorDelta {
+                    base_hash,
+                    delta_blob,
+                    chain_depth,
+                } => {
+                    raw.push(1u8);
+                    raw.extend_from_slice(&base_hash);
+                    raw.extend_from_slice(&delta_blob);
+                    v_enc(chain_depth as u64, &mut raw);
+                }
+            }
+        }
+
+        // 10. Sensor frames
+        v_enc(self.sensor_frames.len() as u64, &mut raw);
+        for sf in &self.sensor_frames {
+            v_enc(sf.episode_id_str as u64, &mut raw);
+            v_enc(sf.modality_id as u64, &mut raw);
+            v_enc(sf.timestamp_ms, &mut raw);
+            v_enc(sf.dim as u64, &mut raw);
+            raw.push(u8::from(sf.is_keyframe));
+            raw.extend_from_slice(&sf.mean.to_le_bytes());
+            raw.extend_from_slice(&sf.min_val.to_le_bytes());
+            raw.extend_from_slice(&sf.max_val.to_le_bytes());
+            write_bytes(&mut raw, &sf.encoded);
+        }
+
+        // 11. Checkpoint WAL watermark (v2)
+        v_enc(self.checkpoint_wal_seq.max(self.wal_seq), &mut raw);
+        // 12. Encrypted WAL epoch watermark (optional trailing v2 field; emitted only when
+        // encrypted or when compaction ledger follows so plaintext v2 snapshots stay identical).
+        let has_compaction = self.compaction_ledger.turn_count() > 0
+            || self.compaction_ledger.edge_count() > 0
+            || !self.compaction_ledger.trace_owners().is_empty();
+        if self.wal_encryption_epoch > 0 || has_compaction {
+            v_enc(self.wal_encryption_epoch, &mut raw);
+        }
+        // 13. Optional trailing EdgeCompactionLedger (`TECL` CRC32C binary)
+        if has_compaction {
+            let mut tecl = self.compaction_ledger.encode_binary()?;
+            write_bytes(&mut raw, &tecl);
+            if zeroize_sensitive {
+                xchacha20::zeroize_bytes(&mut tecl);
+            }
+        }
+
+        if raw.len() > MAX_EDGE_SNAPSHOT_BYTES {
+            if zeroize_sensitive {
+                xchacha20::zeroize_bytes(&mut raw);
+            }
+            return Err(too_large("edge snapshot raw size exceeds byte limit"));
+        }
+
+        let raw_len = raw.len();
+        let mut compressed = lz4::compress(&raw);
+        if zeroize_sensitive {
+            xchacha20::zeroize_bytes(&mut raw);
+        }
+        let crc = crc32c(&compressed);
+
+        let mut out = Vec::with_capacity(14 + compressed.len());
+        out.extend_from_slice(&EDGE_MAGIC);
+        out.push(EDGE_VERSION);
+        out.push(EDGE_FLAG_LZ4);
+        out.extend_from_slice(&(raw_len as u32).to_le_bytes());
+        out.extend_from_slice(&crc.to_le_bytes());
+        out.extend_from_slice(&compressed);
+        if zeroize_sensitive {
+            xchacha20::zeroize_bytes(&mut compressed);
+        }
+        Ok(out)
+    }
+
+    /// Deserialize a `.tedge` binary buffer, verifying magic, version, zip-bomb cap, and CRC32C
+    /// BEFORE decompressing, and automatically rebuilding derived in-memory indexes.
+    ///
+    /// Fails closed with `DbError::PermissionDenied` if `bytes` is an encrypted `TEDE` snapshot
+    /// (use `from_snapshot_bytes_with_key` to decrypt).
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
+        Self::from_snapshot_bytes_with_key(bytes, None)
+    }
+
+    /// Convenience alias for `from_bytes()`.
+    pub fn from_snapshot_bytes(bytes: &[u8]) -> Result<Self> {
+        Self::from_bytes(bytes)
+    }
+
+    /// Deserialize a plaintext (`TEDG` v1/v2) or XChaCha20-Poly1305 encrypted (`TEDE` v1)
+    /// `.tedge` snapshot buffer.
+    ///
+    /// - Encrypted `TEDE` with `key = None` -> **FAIL CLOSED** (`DbError::PermissionDenied`).
+    /// - Encrypted `TEDE` with wrong key / tampered header, nonce, ciphertext, or tag -> **FAIL CLOSED** (`DbError::Corruption`).
+    /// - Plaintext `TEDG` with `key = Some(_)` -> **FAIL CLOSED** (`DbError::PermissionDenied`, blocks downgrade).
+    /// - Plaintext `TEDG` with `key = None` -> 100% backward compatible v1/v2 decode.
+    pub fn from_snapshot_bytes_with_key(bytes: &[u8], mut key: Option<[u8; 32]>) -> Result<Self> {
+        let res = Self::from_snapshot_bytes_with_key_inner(bytes, key.as_ref());
+        if let Some(ref mut k) = key {
+            xchacha20::zeroize_bytes(k);
+        }
+        res
+    }
+
+    fn from_snapshot_bytes_with_key_inner(
+        bytes: &[u8],
+        key: Option<&[u8; 32]>,
+    ) -> Result<Self> {
+        if bytes.len() >= 4 && bytes[0..4] == EDGE_ENCRYPTED_MAGIC {
+            let Some(k) = key else {
+                return Err(perm_denied("encrypted .tedge snapshot requires encryption key"));
+            };
+            let min_len = EDGE_ENCRYPTED_HEADER_BYTES + xchacha20::TAG_LEN;
+            if bytes.len() < min_len {
+                return Err(corrupt("truncated encrypted TEDE .tedge snapshot"));
+            }
+            let max_len = MAX_EDGE_SNAPSHOT_BYTES + 1024 + EDGE_ENCRYPTED_HEADER_BYTES + xchacha20::TAG_LEN;
+            if bytes.len() > max_len {
+                return Err(too_large("encrypted .tedge snapshot exceeds safety cap"));
+            }
+            let version = u16::from_le_bytes([bytes[4], bytes[5]]);
+            if version != EDGE_ENCRYPTED_VERSION {
+                return Err(corrupt("unsupported encrypted .tedge TEDE version"));
+            }
+            let flags = u16::from_le_bytes([bytes[6], bytes[7]]);
+            if flags != 0 {
+                return Err(corrupt("unsupported encrypted .tedge TEDE flags"));
+            }
+            let aad = &bytes[0..EDGE_ENCRYPTED_HEADER_BYTES];
+            let mut nonce = [0u8; 24];
+            nonce.copy_from_slice(&bytes[8..32]);
+            let ct_and_tag = &bytes[EDGE_ENCRYPTED_HEADER_BYTES..];
+
+            let mut inner = xchacha20::xchacha20_poly1305_decrypt(k, &nonce, aad, ct_and_tag)?;
+            let parsed = Self::from_plaintext_bytes_inner(&inner, true);
+            xchacha20::zeroize_bytes(&mut inner);
+            let mut db = parsed?;
+            let persisted_epoch = db.wal_encryption_epoch;
+            db.flight_recorder
+                .rotate_encryption_key(Some(FlightEncryptionKey::from_bytes(*k)));
+            db.encryption_key = Some(EdgeEncryptionKey(Box::new(*k)));
+            db.wal_encryption_epoch = if persisted_epoch > 0 { persisted_epoch } else { 1 };
+            return Ok(db);
+        }
+
+        if bytes.len() >= 4 && bytes[0..4] == EDGE_MAGIC && key.is_some() {
+            return Err(perm_denied("plaintext .tedge snapshot rejected when encryption key is required"));
+        }
+
+        Self::from_plaintext_bytes_inner(bytes, false)
+    }
+
+    #[inline(never)]
+    fn from_plaintext_bytes_inner(bytes: &[u8], zeroize_sensitive: bool) -> Result<Self> {
+        struct SensitiveCowGuard<'a> {
+            data: Cow<'a, [u8]>,
+            zeroize: bool,
+        }
+        impl Drop for SensitiveCowGuard<'_> {
+            fn drop(&mut self) {
+                if self.zeroize
+                    && let Cow::Owned(ref mut buf) = self.data
+                {
+                    xchacha20::zeroize_bytes(buf);
+                }
+            }
+        }
+
+        if bytes.len() < 14 {
+            return Err(corrupt("truncated .tedge snapshot header"));
+        }
+        if bytes[0..4] != EDGE_MAGIC {
+            return Err(corrupt("invalid .tedge magic bytes"));
+        }
+        let version = bytes[4];
+        if version != 1 && version != EDGE_VERSION {
+            return Err(corrupt("unsupported .tedge version"));
+        }
+        let flags = bytes[5];
+        let raw_len = u32::from_le_bytes([bytes[6], bytes[7], bytes[8], bytes[9]]) as usize;
+        if raw_len > MAX_EDGE_SNAPSHOT_BYTES {
+            return Err(too_large(".tedge declared raw length exceeds safety limit"));
+        }
+        let expected_crc = u32::from_le_bytes([bytes[10], bytes[11], bytes[12], bytes[13]]);
+        let body = &bytes[14..];
+        let actual_crc = crc32c(body);
+        if actual_crc != expected_crc {
+            return Err(corrupt(".tedge CRC32C mismatch"));
+        }
+
+        let raw_guard = SensitiveCowGuard {
+            data: if (flags & EDGE_FLAG_LZ4) != 0 {
+                Cow::Owned(lz4::decompress_bounded(body, raw_len)?)
+            } else {
+                if body.len() != raw_len {
+                    return Err(corrupt(".tedge uncompressed length mismatch"));
+                }
+                Cow::Borrowed(body)
+            },
+            zeroize: zeroize_sensitive,
+        };
+        let raw: &[u8] = &raw_guard.data;
+        if raw.len() != raw_len {
+            return Err(corrupt(".tedge decompressed length mismatch"));
+        }
+
+        let mut pos = 0usize;
+        let mut db = Self::new();
+
+        db.next_seq = v_dec(raw, &mut pos)?;
+        db.store_exact_f32 = read_u8(raw, &mut pos)? != 0;
+        db.max_sensor_frames = usize::try_from(v_dec(raw, &mut pos)?)
+            .unwrap_or(DEFAULT_MAX_SENSOR_FRAMES);
+        db.total_conversations = v_dec(raw, &mut pos)?;
+        db.total_turns_ingested = v_dec(raw, &mut pos)?;
+        db.reused_prefix_turns = v_dec(raw, &mut pos)?;
+        db.merkle_logical_bytes = v_dec(raw, &mut pos)?;
+        db.merkle_physical_bytes = v_dec(raw, &mut pos)?;
+        db.frame_logical_bytes = v_dec(raw, &mut pos)?;
+        db.frame_stored_bytes = v_dec(raw, &mut pos)?;
+
+        // 1. StringPool
+        let str_count = read_count(raw, &mut pos)?;
+        let str_total_refs = v_dec(raw, &mut pos)?;
+        let str_logical = v_dec(raw, &mut pos)?;
+        let str_cap = str_count
+            .min(raw.len().saturating_sub(pos))
+            .min(MAX_INITIAL_CAPACITY);
+        let mut strings = Vec::with_capacity(str_cap);
+        let mut lookup = HashMap::with_capacity(str_cap);
+        let mut str_stored = 0u64;
+        for i in 0..str_count {
+            let s = read_str(raw, &mut pos)?;
+            if i > 0 {
+                str_stored += s.len() as u64;
+            }
+            lookup.insert(s.clone(), i as u32);
+            strings.push(s);
+        }
+        if strings.is_empty() {
+            strings.push(String::new());
+            lookup.insert(String::new(), 0);
+        }
+        db.strings = StringPool {
+            strings,
+            lookup,
+            total_refs: str_total_refs,
+            logical_bytes: str_logical,
+            stored_bytes: str_stored,
+        };
+
+        // 2. ChunkPool
+        db.chunks.total_chunk_refs = v_dec(raw, &mut pos)?;
+        db.chunks.logical_bytes = v_dec(raw, &mut pos)?;
+        let chunk_count = read_count(raw, &mut pos)?;
+        for _ in 0..chunk_count {
+            let h = read_hash(raw, &mut pos)?;
+            let c_raw_len_u64 = v_dec(raw, &mut pos)?;
+            if c_raw_len_u64 > MAX_STORED_CHUNK_RAW_BYTES as u64 {
+                return Err(corrupt("chunk raw_len exceeds safety cap"));
+            }
+            let c_raw_len = c_raw_len_u64 as u32;
+            let ref_count = v_dec(raw, &mut pos)?;
+            let compressed = read_bytes(raw, &mut pos)?;
+            db.chunks.stored_bytes += compressed.len() as u64;
+            db.chunks.chunks.insert(
+                h,
+                StoredChunk {
+                    raw_len: c_raw_len,
+                    compressed,
+                    ref_count,
+                },
+            );
+        }
+        let blob_count = read_count(raw, &mut pos)?;
+        for _ in 0..blob_count {
+            let h = read_hash(raw, &mut pos)?;
+            let b_raw_len = v_dec(raw, &mut pos)?;
+            if b_raw_len > MAX_EDGE_SNAPSHOT_BYTES as u64 {
+                return Err(too_large("blob declared raw_len exceeds safety limit"));
+            }
+            let ref_count = v_dec(raw, &mut pos)?;
+            let ch_cnt = read_count(raw, &mut pos)?;
+            let mut chunk_hashes = Vec::with_capacity(
+                ch_cnt
+                    .min(raw.len().saturating_sub(pos) / 32)
+                    .min(MAX_INITIAL_CAPACITY),
+            );
+            let mut sum_raw_len: u64 = 0;
+            for _ in 0..ch_cnt {
+                let ch = read_hash(raw, &mut pos)?;
+                let chunk = db
+                    .chunks
+                    .chunks
+                    .get(&ch)
+                    .ok_or_else(|| corrupt("blob references missing chunk"))?;
+                sum_raw_len = sum_raw_len
+                    .checked_add(chunk.raw_len as u64)
+                    .ok_or_else(|| too_large("blob chunk sum overflowed u64"))?;
+                if sum_raw_len > MAX_EDGE_SNAPSHOT_BYTES as u64 {
+                    return Err(too_large("blob expanded size exceeds safety limit"));
+                }
+                chunk_hashes.push(ch);
+            }
+            if sum_raw_len != b_raw_len {
+                return Err(corrupt("blob declared raw_len mismatch"));
+            }
+            db.chunks.blobs.insert(
+                h,
+                BlobRecipe {
+                    raw_len: b_raw_len,
+                    chunk_hashes,
+                    ref_count,
+                },
+            );
+        }
+
+        // 3. VectorPool
+        db.vector_pool.total_refs = v_dec(raw, &mut pos)?;
+        db.vector_pool.logical_bytes = v_dec(raw, &mut pos)?;
+        let vp_count = read_count(raw, &mut pos)?;
+        for _ in 0..vp_count {
+            let h = read_hash(raw, &mut pos)?;
+            let dim = v_dec(raw, &mut pos)? as u32;
+            let norm = read_f32(raw, &mut pos)?;
+            let min_val = read_f32(raw, &mut pos)?;
+            let scale = read_f32(raw, &mut pos)?;
+            let ref_count = v_dec(raw, &mut pos)?;
+            let sq8 = read_bytes(raw, &mut pos)?;
+            let sb_len = read_count(raw, &mut pos)?;
+            let mut sign_bits = Vec::with_capacity(
+                sb_len
+                    .min(raw.len().saturating_sub(pos) / 8)
+                    .min(MAX_INITIAL_CAPACITY),
+            );
+            for _ in 0..sb_len {
+                sign_bits.push(read_u64_le(raw, &mut pos)?);
+            }
+            let has_exact = read_u8(raw, &mut pos)? != 0;
+            let exact_f32 = if has_exact {
+                let mut ex = Vec::with_capacity(
+                    (dim as usize)
+                        .min(raw.len().saturating_sub(pos) / 4)
+                        .min(MAX_INITIAL_CAPACITY),
+                );
+                for _ in 0..dim {
+                    ex.push(read_f32(raw, &mut pos)?);
+                }
+                Some(ex)
+            } else {
+                None
+            };
+            let rabitq4 = if let Some(ref ex) = exact_f32
+                && ex.len() == dim as usize
+            {
+                RabitQ4Code::encode(ex, norm)
+            } else if sq8.len() == dim as usize {
+                let decoded: Vec<f32> = sq8
+                    .iter()
+                    .map(|&q| min_val + (q as f32) * scale)
+                    .collect();
+                RabitQ4Code::encode(&decoded, norm)
+            } else {
+                RabitQ4Code::default()
+            };
+            let sv = StoredVector {
+                dim,
+                norm,
+                min_val,
+                scale,
+                sq8,
+                sign_bits,
+                rabitq4,
+                exact_f32,
+                ref_count,
+            };
+            db.vector_pool.stored_bytes += sv.stored_bytes() as u64;
+            db.vector_pool.vectors.insert(h, sv);
+        }
+
+        // 4. Merkle nodes
+        let mn_count = read_count(raw, &mut pos)?;
+        for _ in 0..mn_count {
+            let h = read_hash(raw, &mut pos)?;
+            let parent = read_opt_hash(raw, &mut pos)?;
+            let depth = v_dec(raw, &mut pos)? as u32;
+            let role_id = v_dec(raw, &mut pos)? as u32;
+            let content_blob = read_hash(raw, &mut pos)?;
+            let n_raw_len = v_dec(raw, &mut pos)? as u32;
+            let token_est = v_dec(raw, &mut pos)? as u32;
+            let ref_count = v_dec(raw, &mut pos)?;
+            db.merkle_nodes.insert(
+                h,
+                MerkleNode {
+                    parent,
+                    depth,
+                    role_id,
+                    content_blob,
+                    raw_len: n_raw_len,
+                    token_est,
+                    ref_count,
+                },
+            );
+        }
+
+        // 5. Cache-bust cliffs & trace_last_kv
+        let cliff_count = read_count(raw, &mut pos)?;
+        for _ in 0..cliff_count {
+            db.cache_bust_cliffs.push(EdgeCacheBustCliff {
+                trace_id: read_str(raw, &mut pos)?,
+                span_id: read_str(raw, &mut pos)?,
+                turn_index: v_dec(raw, &mut pos)? as usize,
+                total_turns: v_dec(raw, &mut pos)? as usize,
+                previous_reuse_ratio: read_f64(raw, &mut pos)?,
+                current_reuse_ratio: read_f64(raw, &mut pos)?,
+                busted_tokens_est: v_dec(raw, &mut pos)?,
+            });
+        }
+        let kv_count = read_count(raw, &mut pos)?;
+        for _ in 0..kv_count {
+            let tid = read_str(raw, &mut pos)?;
+            let turns = v_dec(raw, &mut pos)? as usize;
+            let ratio = read_f64(raw, &mut pos)?;
+            match db
+                .trace_last_kv
+                .binary_search_by(|(k, _, _)| k.as_str().cmp(tid.as_str()))
+            {
+                Ok(idx) => {
+                    db.trace_last_kv[idx].1 = turns;
+                    db.trace_last_kv[idx].2 = ratio;
+                }
+                Err(idx) => db.trace_last_kv.insert(idx, (tid, turns, ratio)),
+            }
+        }
+
+        // Cumulative BM25 rebuild byte budget so adversarial snapshots with many records referencing
+        // one shared large blob cannot cause OOM/CPU amplification on load.
+        let mut bm25_budget_remaining = MAX_SNAPSHOT_BM25_BYTES;
+
+        // 6. Spans
+        let span_count = read_count(raw, &mut pos)?;
+        for idx in 0..span_count {
+            let span_id = read_str(raw, &mut pos)?;
+            let trace_id_str = v_dec(raw, &mut pos)? as u32;
+            let parent_span_id = read_opt_str(raw, &mut pos)?;
+            let name_id = v_dec(raw, &mut pos)? as u32;
+            let kind_id = v_dec(raw, &mut pos)? as u32;
+            let model_id = read_opt_u32(raw, &mut pos)?;
+            let tool_name_id = read_opt_u32(raw, &mut pos)?;
+            let tool_args_blob = read_opt_hash(raw, &mut pos)?;
+            let tool_result_blob = read_opt_hash(raw, &mut pos)?;
+            let status_id = v_dec(raw, &mut pos)? as u32;
+            let error_blob = read_opt_hash(raw, &mut pos)?;
+            let timestamp_ms = v_dec(raw, &mut pos)?;
+            let latency_ms = read_f64(raw, &mut pos)?;
+            let input_tokens = v_dec(raw, &mut pos)?;
+            let output_tokens = v_dec(raw, &mut pos)?;
+            let cost_usd = read_f64(raw, &mut pos)?;
+            let prompt_head_hash = read_opt_hash(raw, &mut pos)?;
+            let output_blob = read_opt_hash(raw, &mut pos)?;
+            let attrs_blob = read_opt_hash(raw, &mut pos)?;
+
+            let trace_str = db.strings.resolve(trace_id_str).to_string();
+            db.trace_spans.entry(trace_str).or_default().push(idx);
+
+            // Rebuild BM25 entry for span (strictly bounded by cumulative snapshot budget)
+            if bm25_budget_remaining > 0 {
+                let doc_cap = MAX_SNAPSHOT_BM25_DOC_BYTES.min(bm25_budget_remaining);
+                let mut search_buf = db.strings.resolve(name_id).to_string();
+                if let Some(tid) = tool_name_id {
+                    search_buf.push(' ');
+                    search_buf.push_str(db.strings.resolve(tid));
+                }
+                if let Some(eb) = error_blob {
+                    append_blob_bounded(&db.chunks, &eb, &mut search_buf, doc_cap);
+                }
+                if let Some(ob) = output_blob {
+                    append_blob_bounded(&db.chunks, &ob, &mut search_buf, doc_cap);
+                }
+                if let Some(trb) = tool_result_blob {
+                    append_blob_bounded(&db.chunks, &trb, &mut search_buf, doc_cap);
+                }
+                if let Some(hh) = prompt_head_hash
+                    && let Some(node) = db.merkle_nodes.get(&hh)
+                {
+                    append_blob_bounded(&db.chunks, &node.content_blob, &mut search_buf, doc_cap);
+                }
+                bm25_budget_remaining = bm25_budget_remaining.saturating_sub(search_buf.len());
+                db.bm25.index_doc(
+                    concat2("span:", &span_id),
+                    span_id.clone(),
+                    "span",
+                    "spans".to_string(),
+                    &search_buf,
+                );
+            }
+
+            db.spans.push(InternalSpan {
+                span_id,
+                trace_id_str,
+                parent_span_id,
+                name_id,
+                kind_id,
+                model_id,
+                tool_name_id,
+                tool_args_blob,
+                tool_result_blob,
+                status_id,
+                error_blob,
+                timestamp_ms,
+                latency_ms,
+                input_tokens,
+                output_tokens,
+                cost_usd,
+                prompt_head_hash,
+                output_blob,
+                attrs_blob,
+            });
+        }
+
+        // 7. Vectors
+        let vec_count = read_count(raw, &mut pos)?;
+        for _ in 0..vec_count {
+            let id = read_str(raw, &mut pos)?;
+            let namespace_id = v_dec(raw, &mut pos)? as u32;
+            let vec_hash = read_hash(raw, &mut pos)?;
+            let text_blob = read_opt_hash(raw, &mut pos)?;
+            let metadata_blob = read_opt_hash(raw, &mut pos)?;
+            if bm25_budget_remaining > 0
+                && let Some(tb) = text_blob
+            {
+                let doc_cap = MAX_SNAPSHOT_BM25_DOC_BYTES.min(bm25_budget_remaining);
+                let mut txt = String::new();
+                append_blob_bounded(&db.chunks, &tb, &mut txt, doc_cap);
+                if !txt.is_empty() {
+                    bm25_budget_remaining = bm25_budget_remaining.saturating_sub(txt.len());
+                    let ns = db.strings.resolve(namespace_id).to_string();
+                    db.bm25
+                        .index_doc(concat2("vec:", &id), id.clone(), "vector", ns, txt.trim_start());
+                }
+            }
+            db.vectors.insert(
+                id.clone(),
+                InternalVectorDoc {
+                    id,
+                    namespace_id,
+                    vec_hash,
+                    text_blob,
+                    metadata_blob,
+                },
+            );
+        }
+
+        // 8. Memories & edges
+        let mem_count = read_count(raw, &mut pos)?;
+        for _ in 0..mem_count {
+            let id = read_str(raw, &mut pos)?;
+            let user_id_str = v_dec(raw, &mut pos)? as u32;
+            let content_blob = read_hash(raw, &mut pos)?;
+            let vec_hash = read_opt_hash(raw, &mut pos)?;
+            let valid_from_ms = v_dec(raw, &mut pos)?;
+            let valid_until_ms = if read_u8(raw, &mut pos)? != 0 {
+                Some(v_dec(raw, &mut pos)?)
+            } else {
+                None
+            };
+            let ingested_at_ms = v_dec(raw, &mut pos)?;
+            let importance = read_f32(raw, &mut pos)?;
+            if bm25_budget_remaining > 0 {
+                let doc_cap = MAX_SNAPSHOT_BM25_DOC_BYTES.min(bm25_budget_remaining);
+                let mut content = String::new();
+                append_blob_bounded(&db.chunks, &content_blob, &mut content, doc_cap);
+                if !content.is_empty() {
+                    bm25_budget_remaining = bm25_budget_remaining.saturating_sub(content.len());
+                    let uid = db.strings.resolve(user_id_str);
+                    db.bm25.index_doc(
+                        concat2("mem:", &id),
+                        id.clone(),
+                        "memory",
+                        concat2("mem:", uid),
+                        content.trim_start(),
+                    );
+                }
+            }
+            db.memories.insert(
+                id.clone(),
+                InternalMemory {
+                    id,
+                    user_id_str,
+                    content_blob,
+                    vec_hash,
+                    valid_from_ms,
+                    valid_until_ms,
+                    ingested_at_ms,
+                    importance,
+                },
+            );
+        }
+        let edge_count = read_count(raw, &mut pos)?;
+        for _ in 0..edge_count {
+            let from_id = read_str(raw, &mut pos)?;
+            let relation_id = v_dec(raw, &mut pos)? as u32;
+            let to_id = read_str(raw, &mut pos)?;
+            db.memory_edges.push(InternalMemoryEdge {
+                from_id,
+                relation_id,
+                to_id,
+            });
+        }
+
+        // 9. Frames
+        let frame_count = read_count(raw, &mut pos)?;
+        for _ in 0..frame_count {
+            let h = read_hash(raw, &mut pos)?;
+            let f_raw_len = v_dec(raw, &mut pos)? as u32;
+            let width = v_dec(raw, &mut pos)? as u32;
+            let height = v_dec(raw, &mut pos)? as u32;
+            let format_id = v_dec(raw, &mut pos)? as u32;
+            let ref_count = v_dec(raw, &mut pos)?;
+            let enc_tag = read_u8(raw, &mut pos)?;
+            let encoding = match enc_tag {
+                0 => FrameEncoding::Full {
+                    blob_hash: read_hash(raw, &mut pos)?,
+                },
+                1 => FrameEncoding::XorDelta {
+                    base_hash: read_hash(raw, &mut pos)?,
+                    delta_blob: read_hash(raw, &mut pos)?,
+                    chain_depth: v_dec(raw, &mut pos)? as u16,
+                },
+                _ => return Err(corrupt("unknown frame encoding")),
+            };
+            db.frames.insert(
+                h,
+                FrameEntry {
+                    raw_len: f_raw_len,
+                    width,
+                    height,
+                    format_id,
+                    encoding,
+                    ref_count,
+                },
+            );
+        }
+
+        // 10. Sensor frames (also reconstruct stream_last_state so subsequent appends delta-encode cleanly!)
+        let sf_count = read_count(raw, &mut pos)?;
+        let mut replay_state: HashMap<(u32, u32), (Vec<f32>, u32)> = HashMap::new();
+        let mut cumulative_sensor_samples: usize = 0;
+        for _ in 0..sf_count {
+            let episode_id_str = v_dec(raw, &mut pos)? as u32;
+            let modality_id = v_dec(raw, &mut pos)? as u32;
+            let timestamp_ms = v_dec(raw, &mut pos)?;
+            let dim_u64 = v_dec(raw, &mut pos)?;
+            let dim_usize = usize::try_from(dim_u64)
+                .map_err(|_| corrupt("sensor dim overflow"))?;
+            let dim = u32::try_from(dim_u64)
+                .map_err(|_| corrupt("sensor dim exceeds u32"))?;
+            cumulative_sensor_samples = cumulative_sensor_samples
+                .checked_add(dim_usize)
+                .ok_or_else(|| {
+                    too_large("sensor sample count overflowed usize")
+                })?;
+            if cumulative_sensor_samples > MAX_SNAPSHOT_SENSOR_SAMPLES {
+                return Err(too_large("snapshot sensor samples exceed safety cap"));
+            }
+            let is_keyframe = read_u8(raw, &mut pos)? != 0;
+            let mean = read_f32(raw, &mut pos)?;
+            let min_val = read_f32(raw, &mut pos)?;
+            let max_val = read_f32(raw, &mut pos)?;
+            let encoded = read_bytes(raw, &mut pos)?;
+            let key = (episode_id_str, modality_id);
+            let vals = decode_sensor_values(
+                is_keyframe,
+                dim_usize,
+                &encoded,
+                replay_state.get(&key).map(|(v, _)| v.as_slice()),
+            )?;
+            let since_kf = if is_keyframe {
+                0
+            } else {
+                replay_state.get(&key).map_or(0, |(_, c)| c + 1)
+            };
+            replay_state.insert(key, (vals, since_kf));
+            db.sensor_logical_bytes += (dim as u64) * 4;
+            db.sensor_stored_bytes += encoded.len() as u64;
+            db.sensor_frames.push_back(CompressedSensorFrame {
+                episode_id_str,
+                modality_id,
+                timestamp_ms,
+                dim,
+                is_keyframe,
+                encoded,
+                mean,
+                min_val,
+                max_val,
+            });
+        }
+        db.sensor_last_state = replay_state;
+
+        // 11. Checkpoint WAL watermark (v2; v1 defaults to 0)
+        if version >= 2 {
+            let ckpt_seq = v_dec(raw, &mut pos)?;
+            db.checkpoint_wal_seq = ckpt_seq;
+            db.wal_seq = ckpt_seq;
+            // 12. Optional persisted WAL encryption epoch (present on encrypted snapshots or when compaction follows)
+            if pos < raw.len() {
+                db.wal_encryption_epoch = v_dec(raw, &mut pos)?;
+            }
+            // 13. Optional persisted EdgeCompactionLedger (`TECL` CRC32C binary, zero-copy bounded borrow)
+            if pos < raw.len() {
+                let tecl_len_u64 = v_dec(raw, &mut pos)?;
+                let tecl_len = usize::try_from(tecl_len_u64)
+                    .map_err(|_| corrupt("TECL length exceeds usize"))?;
+                if tecl_len > EDGE_MAX_LEDGER_BYTES {
+                    return Err(too_large("TECL section exceeds EDGE_MAX_LEDGER_BYTES"));
+                }
+                let tecl_slice = read_exact_slice(raw, &mut pos, tecl_len)?;
+                if !tecl_slice.is_empty() {
+                    db.compaction_ledger = EdgeCompactionLedger::decode_binary(tecl_slice)?;
+                }
+            }
+        }
+        if pos != raw.len() {
+            return Err(corrupt("trailing unexpected bytes in .tedge snapshot"));
+        }
+
+        Ok(db)
+    }
+
+    /// Atomically save this database to a single `.tedge` file (exclusive temp -> `sync_all` -> `rename`).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn save_file(&self, path: impl AsRef<Path>) -> Result<usize> {
+        static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+        let path = path.as_ref();
+        let bytes = self.to_bytes()?;
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent)?;
+        }
+        let pid = std::process::id();
+        let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let tmp_name = format!(
+            ".{}.tedge.tmp.{}.{}",
+            path.file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("edge"),
+            pid,
+            seq
+        );
+        let tmp_path = path.with_file_name(tmp_name);
+        let write_res = (|| -> std::io::Result<()> {
+            let mut file = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp_path)?;
+            file.write_all(&bytes)?;
+            file.sync_all()?;
+            Ok(())
+        })();
+        if let Err(e) = write_res {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(e.into());
+        }
+        if let Err(e) = fs::rename(&tmp_path, path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(e.into());
+        }
+        Ok(bytes.len())
+    }
+
+    /// Convenience alias for `save_file()`.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn save_snapshot(&self, path: impl AsRef<Path>) -> Result<usize> {
+        self.save_file(path)
+    }
+
+    /// Open a `.tedge` snapshot file from disk (bounded read, rejects non-regular files & TOCTOU growth).
+    /// Fails closed with `DbError::PermissionDenied` if the file is an encrypted `TEDE` snapshot.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn open_file(path: impl AsRef<Path>) -> Result<Self> {
+        let bytes = read_snapshot_file_bounded(path.as_ref())?;
+        Self::from_bytes(&bytes)
+    }
+
+    /// Open an encrypted (`TEDE` v1) `.tedge` snapshot file from disk using a 256-bit key.
+    /// Fails closed on missing/wrong key, tampered bytes, or plaintext downgrade.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn open_encrypted(path: impl AsRef<Path>, mut key: [u8; 32]) -> Result<Self> {
+        let bytes = match read_snapshot_file_bounded(path.as_ref()) {
+            Ok(b) => b,
+            Err(e) => {
+                xchacha20::zeroize_bytes(&mut key);
+                return Err(e);
+            }
+        };
+        let res = Self::from_snapshot_bytes_with_key(&bytes, Some(key));
+        xchacha20::zeroize_bytes(&mut key);
+        res
+    }
+
+    /// Export all local spans as newline-delimited JSON (NDJSON) for cloud TrajectDB sync.
+    #[inline(never)]
+    pub fn export_spans_ndjson(&self) -> String {
+        let mut out = String::new();
+        for (i, s) in self.spans.iter().enumerate() {
+            if i > 0 {
+                out.push('\n');
+            }
+            let mut m = BTreeMap::new();
+            j_str(&mut m, "span_id", &s.span_id);
+            j_str(&mut m, "trace_id", self.strings.resolve(s.trace_id_str));
+            j_opt_str(&mut m, "parent_span_id", &s.parent_span_id);
+            j_str(&mut m, "name", self.strings.resolve(s.name_id));
+            j_str(&mut m, "kind", self.strings.resolve(s.kind_id));
+            if let Some(mid) = s.model_id {
+                j_str(&mut m, "model", self.strings.resolve(mid));
+            }
+            if let Some(tid) = s.tool_name_id {
+                j_str(&mut m, "tool_name", self.strings.resolve(tid));
+            }
+            if let Some(ta) = s.tool_args_blob
+                && let Ok(txt) = self.chunks.get_string(&ta)
+            {
+                j_str(&mut m, "tool_args", &txt);
+            }
+            if let Some(tr) = s.tool_result_blob
+                && let Ok(txt) = self.chunks.get_string(&tr)
+            {
+                j_str(&mut m, "tool_result", &txt);
+            }
+            j_str(&mut m, "status", self.strings.resolve(s.status_id));
+            if let Some(eb) = s.error_blob
+                && let Ok(txt) = self.chunks.get_string(&eb)
+            {
+                j_str(&mut m, "error_message", &txt);
+            }
+            j_int(&mut m, "timestamp_ms", s.timestamp_ms as i64);
+            j_f64(&mut m, "latency_ms", s.latency_ms);
+            j_int(&mut m, "input_tokens", s.input_tokens as i64);
+            j_int(&mut m, "output_tokens", s.output_tokens as i64);
+            j_f64(&mut m, "cost_usd", s.cost_usd);
+            if let Some(ob) = s.output_blob
+                && let Ok(txt) = self.chunks.get_string(&ob)
+            {
+                j_str(&mut m, "output_text", &txt);
+            }
+            if let Some(hh) = s.prompt_head_hash {
+                let hex = hex_encode(&hh);
+                j_str(&mut m, "prompt_head_hash", &hex);
+                if let Ok(msgs) = self.reconstruct_conversation(&hex) {
+                    let arr: Vec<JsonValue> = msgs
+                        .into_iter()
+                        .map(|(role, content)| {
+                            let mut obj = BTreeMap::new();
+                            j_str(&mut obj, "role", &role);
+                            j_str(&mut obj, "content", &content);
+                            JsonValue::Object(obj)
+                        })
+                        .collect();
+                    m.insert("messages".into(), JsonValue::Array(arr));
+                }
+            }
+            let attrs = self.resolve_attrs(s.attrs_blob);
+            if !attrs.is_empty() {
+                m.insert("attrs".into(), JsonValue::Object(attrs));
+            }
+            out.push_str(&JsonValue::Object(m).to_canonical_string());
+        }
+        out
+    }
+
+    /// Import spans from NDJSON (one JSON span object per line), automatically deduplicating everything.
+    pub fn import_spans_ndjson(&mut self, ndjson: &str) -> Result<usize> {
+        let mut count = 0usize;
+        for line in ndjson.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let val = json::parse(trimmed)?;
+            let span = parse_span_from_json(&val)?;
+            self.ingest_span(span)?;
+            count += 1;
+        }
+        Ok(count)
+    }
+
+    /// Return a stored vector (dequantized from SQ8 or exact f32 if enabled) by ID.
+    pub fn get_vector(&self, id: &str) -> Option<Vec<f32>> {
+        let doc = self.vectors.get(id)?;
+        self.vector_pool.get(&doc.vec_hash).map(StoredVector::decode_f32)
+    }
+
+    // ── 11. Crash-Safe Append-Only `.tedge.wal` Micro-WAL ────────────────────────────────────────
+
+    /// Enable or disable append-only micro-WAL recording for subsequent mutations.
+    pub fn enable_wal(&mut self, enabled: bool) {
+        self.wal_enabled = enabled;
+    }
+
+    /// Configure whether native `.tedge.wal` appends call `sync_data()` per frame.
+    pub fn set_wal_sync(&mut self, sync: bool) {
+        self.wal_sync = sync;
+    }
+
+    /// Configure the WAL byte threshold after which persistent DBs auto-checkpoint (default 4 MiB;
+    /// set to `0` to disable automatic checkpointing).
+    pub fn set_wal_checkpoint_threshold(&mut self, threshold_bytes: usize) {
+        self.wal_checkpoint_threshold_bytes = threshold_bytes;
+    }
+
+    /// Return current micro-WAL state and recovery telemetry.
+    pub fn wal_stats(&self) -> EdgeWalStats {
+        #[cfg(not(target_arch = "wasm32"))]
+        let persistent_file = self.native_wal.is_some();
+        #[cfg(target_arch = "wasm32")]
+        let persistent_file = false;
+        let needs_checkpoint = self.wal_checkpoint_threshold_bytes > 0
+            && self.wal_bytes_since_checkpoint >= self.wal_checkpoint_threshold_bytes as u64;
+        EdgeWalStats {
+            enabled: self.wal_enabled,
+            persistent_file,
+            sync_on_append: self.wal_sync,
+            wal_seq: self.wal_seq,
+            frames_since_checkpoint: self.wal_frames_since_checkpoint,
+            bytes_since_checkpoint: self.wal_bytes_since_checkpoint,
+            checkpoint_threshold_bytes: self.wal_checkpoint_threshold_bytes,
+            needs_checkpoint,
+            total_checkpoints: self.wal_total_checkpoints,
+            recovered_frames: self.wal_recovered_frames,
+            truncated_tail_bytes: self.wal_truncated_tail_bytes,
+            last_error: self.wal_last_error.clone(),
+        }
+    }
+
+    /// Return the sibling `.wal` path for a `.tedge` database path (e.g. `foo.tedge` -> `foo.tedge.wal`).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn wal_path_for(path: impl AsRef<Path>) -> PathBuf {
+        let mut os = path.as_ref().as_os_str().to_os_string();
+        os.push(".wal");
+        PathBuf::from(os)
+    }
+
+    /// Open (or create) a crash-safe persistent database backed by `<path>` (`.tedge` snapshot)
+    /// and `<path>.wal` (append-only CRC32C-framed micro-WAL with automatic torn-tail recovery).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn open_persistent(path: impl AsRef<Path>) -> Result<Self> {
+        Self::open_persistent_with_options(path, false, DEFAULT_WAL_CHECKPOINT_THRESHOLD_BYTES)
+    }
+
+    /// Open a persistent `.tedge` + `.tedge.wal` database with explicit `fsync` and auto-checkpoint settings.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn open_persistent_with_options(
+        path: impl AsRef<Path>,
+        wal_sync: bool,
+        checkpoint_threshold_bytes: usize,
+    ) -> Result<Self> {
+        let db_path = path.as_ref().to_path_buf();
+        let wal_path = Self::wal_path_for(&db_path);
+        if let Some(parent) = db_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent)?;
+        }
+
+        let mut db = if db_path.exists() && fs::metadata(&db_path)?.len() > 0 {
+            Self::open_file(&db_path)?
+        } else {
+            let fresh = Self::new();
+            fresh.save_file(&db_path)?;
+            fresh
+        };
+
+        if wal_path.exists() {
+            let wal_bytes = read_file_bounded(&wal_path, MAX_EDGE_SNAPSHOT_BYTES + 1024)?;
+            let rep = db.apply_wal_bytes(&wal_bytes)?;
+            db.wal_buf.clear();
+            db.wal_recovered_frames = rep.frames_replayed;
+            db.wal_truncated_tail_bytes = rep.truncated_tail_bytes as u64;
+            db.wal_frames_since_checkpoint = rep.frames_replayed;
+            if rep.frames_replayed == 0
+                && !wal_bytes.is_empty()
+                && rep.last_seq <= db.checkpoint_wal_seq
+            {
+                let f = fs::OpenOptions::new().write(true).open(&wal_path)?;
+                f.set_len(0)?;
+                f.sync_all()?;
+                db.wal_bytes_since_checkpoint = 0;
+            } else {
+                db.wal_bytes_since_checkpoint = rep.valid_bytes as u64;
+                if rep.truncated_tail_bytes > 0 {
+                    let f = fs::OpenOptions::new().write(true).open(&wal_path)?;
+                    f.set_len(rep.valid_bytes as u64)?;
+                    f.sync_all()?;
+                }
+            }
+        }
+
+        let mut wal_file = fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&wal_path)?;
+        let len = wal_file.seek(SeekFrom::End(0))?;
+        db.wal_bytes_since_checkpoint = len;
+        db.wal_enabled = true;
+        db.wal_sync = wal_sync;
+        db.wal_checkpoint_threshold_bytes = checkpoint_threshold_bytes;
+        db.native_wal = Some(NativeWalState {
+            db_path,
+            wal_path,
+            file: Some(wal_file),
+        });
+        Ok(db)
+    }
+
+    /// Open (or create) an XChaCha20-Poly1305 encrypted persistent database backed by
+    /// `snap_path` (`TEDE` v1) and `wal_path` (`TEWE` v1 encrypted WAL frames).
+    /// Zero plaintext turns, memories, blobs, or vectors ever hit disk.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn open_with_wal_encrypted(
+        snap_path: impl AsRef<Path>,
+        wal_path: impl AsRef<Path>,
+        key: [u8; 32],
+    ) -> Result<Self> {
+        Self::open_with_wal_encrypted_options(
+            snap_path,
+            wal_path,
+            key,
+            false,
+            DEFAULT_WAL_CHECKPOINT_THRESHOLD_BYTES,
+        )
+    }
+
+    /// Open (or create) an encrypted persistent database at `<path>` + `<path>.wal`.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn open_persistent_encrypted(path: impl AsRef<Path>, key: [u8; 32]) -> Result<Self> {
+        let snap = path.as_ref();
+        let wal = Self::wal_path_for(snap);
+        Self::open_with_wal_encrypted(snap, wal, key)
+    }
+
+    /// Open (or create) an encrypted persistent `.tedge` + `.tedge.wal` database with explicit
+    /// `fsync` and auto-checkpoint settings.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn open_with_wal_encrypted_options(
+        snap_path: impl AsRef<Path>,
+        wal_path: impl AsRef<Path>,
+        mut key: [u8; 32],
+        wal_sync: bool,
+        checkpoint_threshold_bytes: usize,
+    ) -> Result<Self> {
+        let db_path = snap_path.as_ref().to_path_buf();
+        let wal_path = wal_path.as_ref().to_path_buf();
+        let res = (|| -> Result<Self> {
+            if let Some(parent) = db_path.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                fs::create_dir_all(parent)?;
+            }
+            if let Some(parent) = wal_path.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                fs::create_dir_all(parent)?;
+            }
+
+            let mut db = if db_path.exists() && fs::metadata(&db_path)?.len() > 0 {
+                Self::open_encrypted(&db_path, key)?
+            } else {
+                let mut fresh = Self::new();
+                fresh.set_encryption_key(key);
+                fresh.save_file(&db_path)?;
+                fresh
+            };
+
+            if wal_path.exists() {
+                let wal_bytes = read_file_bounded(&wal_path, MAX_EDGE_SNAPSHOT_BYTES + 1024)?;
+                let rep = db.apply_wal_bytes(&wal_bytes)?;
+                db.wal_buf.clear();
+                db.wal_recovered_frames = rep.frames_replayed;
+                db.wal_truncated_tail_bytes = rep.truncated_tail_bytes as u64;
+                db.wal_frames_since_checkpoint = rep.frames_replayed;
+                if rep.frames_replayed == 0
+                    && !wal_bytes.is_empty()
+                    && rep.last_seq <= db.checkpoint_wal_seq
+                {
+                    let f = fs::OpenOptions::new().write(true).open(&wal_path)?;
+                    f.set_len(0)?;
+                    f.sync_all()?;
+                    db.wal_bytes_since_checkpoint = 0;
+                } else {
+                    db.wal_bytes_since_checkpoint = rep.valid_bytes as u64;
+                    if rep.truncated_tail_bytes > 0 {
+                        let f = fs::OpenOptions::new().write(true).open(&wal_path)?;
+                        f.set_len(rep.valid_bytes as u64)?;
+                        f.sync_all()?;
+                    }
+                }
+            }
+
+            let mut wal_file = fs::OpenOptions::new()
+                .create(true)
+                .read(true)
+                .write(true)
+                .truncate(false)
+                .open(&wal_path)?;
+            let len = wal_file.seek(SeekFrom::End(0))?;
+            db.wal_bytes_since_checkpoint = len;
+            db.wal_enabled = true;
+            db.wal_sync = wal_sync;
+            db.wal_checkpoint_threshold_bytes = checkpoint_threshold_bytes;
+            db.native_wal = Some(NativeWalState {
+                db_path,
+                wal_path,
+                file: Some(wal_file),
+            });
+            Ok(db)
+        })();
+        xchacha20::zeroize_bytes(&mut key);
+        res
+    }
+
+    /// Flush & `sync_data()` the active native `.tedge.wal` file descriptor.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn sync_wal(&mut self) -> Result<()> {
+        if let Some(ref mut nw) = self.native_wal
+            && let Some(ref mut f) = nw.file
+        {
+            f.sync_data()?;
+        }
+        Ok(())
+    }
+
+    /// Append a CRC32C-framed micro-WAL record `[TDWF][seq:u64][op_tag:u8][len:u32][crc32c:u32][payload]`.
+    pub fn append_wal_frame(&mut self, op_tag: u8, payload: &[u8]) -> Result<u64> {
+        match self.append_wal_frame_inner(op_tag, payload) {
+            Ok(seq) => Ok(seq),
+            Err(e) => {
+                self.wal_last_error = Some(e.to_string());
+                Err(e)
+            }
+        }
+    }
+
+    fn append_wal_frame_inner(&mut self, op_tag: u8, payload: &[u8]) -> Result<u64> {
+        if !self.wal_enabled || self.wal_replaying {
+            return Ok(self.wal_seq);
+        }
+        if payload.len() > MAX_EDGE_WAL_FRAME_BYTES {
+            return Err(too_large("WAL frame exceeds max"));
+        }
+        let seq = self
+            .wal_seq
+            .checked_add(1)
+            .ok_or_else(|| corrupt("WAL sequence overflow"))?;
+
+        let payload_len = payload.len() as u32;
+        let mut hdr = [0u8; EDGE_WAL_FRAME_HEADER_BYTES];
+        hdr[0..4].copy_from_slice(&EDGE_WAL_FRAME_MAGIC);
+        hdr[4..12].copy_from_slice(&seq.to_le_bytes());
+        hdr[12] = op_tag;
+        hdr[13..17].copy_from_slice(&payload_len.to_le_bytes());
+        let crc = crc32c_append(crc32c(&hdr[4..17]), payload);
+        hdr[17..21].copy_from_slice(&crc.to_le_bytes());
+
+        // When encryption is active, wrap the inner TDWF frame in an authenticated TEWE v1 frame:
+        // [b"TEWE"(4)][version:u16=1][flags:u16=0x0001][seq:u64 LE][nonce:24B][ct_len:u32 LE][ct+tag]
+        // with AEAD AAD = [tewe_hdr (44B) || wal_encryption_epoch (8B LE)].
+        let encrypted_frame: Option<Vec<u8>> = if let Some(ref enc_key) = self.encryption_key {
+            let mut inner_frame = Vec::with_capacity(EDGE_WAL_FRAME_HEADER_BYTES + payload.len());
+            inner_frame.extend_from_slice(&hdr);
+            inner_frame.extend_from_slice(payload);
+
+            let ct_len = inner_frame
+                .len()
+                .checked_add(xchacha20::TAG_LEN)
+                .and_then(|v| u32::try_from(v).ok())
+                .ok_or_else(|| too_large("encrypted WAL frame length overflow"))?;
+
+            let mut tewe_hdr = [0u8; EDGE_WAL_ENC_FRAME_HEADER_BYTES];
+            tewe_hdr[0..4].copy_from_slice(&EDGE_WAL_ENC_FRAME_MAGIC);
+            tewe_hdr[4..6].copy_from_slice(&EDGE_WAL_ENC_VERSION.to_le_bytes());
+            tewe_hdr[6..8].copy_from_slice(&EDGE_WAL_ENC_FLAG_EPOCH_BOUND.to_le_bytes());
+            tewe_hdr[8..16].copy_from_slice(&seq.to_le_bytes());
+            let nonce = match xchacha20::generate_nonce_24_with_context(
+                Some(enc_key.0.as_ref()),
+                &tewe_hdr[0..16],
+                self.wal_encryption_epoch,
+            ) {
+                Ok(n) => n,
+                Err(e) => {
+                    xchacha20::zeroize_bytes(&mut inner_frame);
+                    return Err(e);
+                }
+            };
+            tewe_hdr[16..40].copy_from_slice(&nonce);
+            tewe_hdr[40..44].copy_from_slice(&ct_len.to_le_bytes());
+
+            let tewe_aad = tewe_epoch_aad(&tewe_hdr, self.wal_encryption_epoch);
+            let ct_and_tag = xchacha20::xchacha20_poly1305_encrypt(
+                enc_key.0.as_ref(),
+                &nonce,
+                &tewe_aad,
+                &inner_frame,
+            );
+            xchacha20::zeroize_bytes(&mut inner_frame);
+
+            let mut framed = Vec::with_capacity(EDGE_WAL_ENC_FRAME_HEADER_BYTES + ct_and_tag.len());
+            framed.extend_from_slice(&tewe_hdr);
+            framed.extend_from_slice(&ct_and_tag);
+            Some(framed)
+        } else {
+            None
+        };
+
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(ref mut nw) = self.native_wal {
+            let need_header = self.wal_bytes_since_checkpoint == 0;
+            let frame_len = encrypted_frame
+                .as_ref()
+                .map_or(EDGE_WAL_FRAME_HEADER_BYTES + payload.len(), Vec::len);
+            let mut buf = Vec::with_capacity((if need_header { 5 } else { 0 }) + frame_len);
+            if need_header {
+                buf.extend_from_slice(&EDGE_WAL_MAGIC);
+                buf.push(EDGE_WAL_VERSION);
+            }
+            if let Some(ref ef) = encrypted_frame {
+                buf.extend_from_slice(ef);
+            } else {
+                buf.extend_from_slice(&hdr);
+                buf.extend_from_slice(payload);
+            }
+
+            if nw.file.is_none() {
+                let mut f = fs::OpenOptions::new()
+                    .create(true)
+                    .read(true)
+                    .write(true)
+                    .truncate(false)
+                    .open(&nw.wal_path)?;
+                f.seek(SeekFrom::End(0))?;
+                nw.file = Some(f);
+            }
+            if let Some(ref mut f) = nw.file {
+                f.write_all(&buf)?;
+                if self.wal_sync {
+                    f.sync_data()?;
+                }
+            }
+            self.wal_seq = seq;
+            self.wal_frame_seq = self.wal_frame_seq.saturating_add(1);
+            self.wal_bytes_since_checkpoint = self
+                .wal_bytes_since_checkpoint
+                .saturating_add(buf.len() as u64);
+            self.wal_frames_since_checkpoint = self.wal_frames_since_checkpoint.saturating_add(1);
+            if self.wal_checkpoint_threshold_bytes > 0
+                && self.wal_bytes_since_checkpoint >= self.wal_checkpoint_threshold_bytes as u64
+            {
+                self.checkpoint()?;
+            }
+            return Ok(seq);
+        }
+
+        if self.wal_buf.is_empty() {
+            self.wal_buf.extend_from_slice(&EDGE_WAL_MAGIC);
+            self.wal_buf.push(EDGE_WAL_VERSION);
+        }
+        if let Some(ref ef) = encrypted_frame {
+            self.wal_buf.extend_from_slice(ef);
+        } else {
+            self.wal_buf.extend_from_slice(&hdr);
+            self.wal_buf.extend_from_slice(payload);
+        }
+        self.wal_seq = seq;
+        self.wal_frame_seq = self.wal_frame_seq.saturating_add(1);
+        self.wal_bytes_since_checkpoint = self.wal_buf.len() as u64;
+        self.wal_frames_since_checkpoint = self.wal_frames_since_checkpoint.saturating_add(1);
+        Ok(seq)
+    }
+
+    /// Export uncommitted micro-WAL bytes (`TEDW\x01` + `TDWF`/`TEWE` frames) for browser
+    /// OPFS/IndexedDB incremental persistence or remote replication.
+    pub fn export_wal_bytes(&self) -> Vec<u8> {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(ref nw) = self.native_wal
+            && let Ok(bytes) = read_file_bounded(&nw.wal_path, MAX_EDGE_SNAPSHOT_BYTES + 1024)
+        {
+            return bytes;
+        }
+        self.wal_buf.clone()
+    }
+
+    /// Replay a micro-WAL byte stream (`TEDW\x01` with `TDWF` or encrypted `TEWE` v1 frames).
+    ///
+    /// - Plaintext `TDWF`: verifies magic, 32 MiB cap, bounds, and CRC32C; stops cleanly at a
+    ///   truncated or corrupt trailing frame (power-loss torn-tail recovery).
+    /// - Encrypted `TEWE` v1: **FAILS CLOSED** if encryption key is missing, wrong, or ANY byte
+    ///   (header, seq, nonce, ciphertext, or Poly1305 tag) is tampered; preserves torn-tail
+    ///   recovery ONLY when the frame is genuinely truncated at EOF (`rem < 44` or `frame_end > bytes.len()`).
+    pub fn apply_wal_bytes(&mut self, bytes: &[u8]) -> Result<EdgeWalReplayReport> {
+        if bytes.is_empty() {
+            return Ok(EdgeWalReplayReport {
+                frames_replayed: 0,
+                valid_bytes: 0,
+                truncated_tail_bytes: 0,
+                last_seq: self.wal_seq,
+            });
+        }
+        if bytes.len() < 5 {
+            if bytes.len() >= 4
+                && bytes[0..4] == EDGE_WAL_ENC_FRAME_MAGIC
+                && self.encryption_key.is_none()
+            {
+                return Err(perm_denied("encrypted .tedge.wal frame requires encryption key"));
+            }
+            // Torn file header from mid-write power loss -> recover cleanly at offset 0.
+            return Ok(EdgeWalReplayReport {
+                frames_replayed: 0,
+                valid_bytes: 0,
+                truncated_tail_bytes: bytes.len(),
+                last_seq: self.wal_seq,
+            });
+        }
+        let mut pos = if bytes[0..4] == EDGE_WAL_MAGIC {
+            if bytes[4] != EDGE_WAL_VERSION {
+                return Err(corrupt("unsupported .tedge.wal version"));
+            }
+            5usize
+        } else if bytes[0..4] == EDGE_WAL_ENC_FRAME_MAGIC {
+            0usize
+        } else {
+            return Err(corrupt("invalid .tedge.wal magic bytes"));
+        };
+
+        #[cfg(not(target_arch = "wasm32"))]
+        let retain_in_mem = self.native_wal.is_none();
+        #[cfg(target_arch = "wasm32")]
+        let retain_in_mem = true;
+
+        let mut seen_span_ids: HashSet<String> =
+            self.spans.iter().map(|s| s.span_id.clone()).collect();
+        let prev_replaying = self.wal_replaying;
+        self.wal_replaying = true;
+
+        let loop_res = self.apply_wal_frames_loop(bytes, &mut pos, retain_in_mem, &mut seen_span_ids);
+        self.wal_replaying = prev_replaying;
+
+        let (frames_replayed, last_seq, truncated_tail_bytes) = loop_res?;
+        self.wal_recovered_frames = self.wal_recovered_frames.saturating_add(frames_replayed);
+        self.wal_truncated_tail_bytes = self
+            .wal_truncated_tail_bytes
+            .saturating_add(truncated_tail_bytes as u64);
+
+        Ok(EdgeWalReplayReport {
+            frames_replayed,
+            valid_bytes: pos,
+            truncated_tail_bytes,
+            last_seq,
+        })
+    }
+
+    fn apply_wal_frames_loop(
+        &mut self,
+        bytes: &[u8],
+        pos: &mut usize,
+        retain_in_mem: bool,
+        seen_span_ids: &mut HashSet<String>,
+    ) -> Result<(u64, u64, usize)> {
+        // ── Phase 1: Strictly read-only decrypt, Poly1305 authenticate, contiguous-sequence verify,
+        // and parse ALL frames into `staged` before mutating ANY state in `self`! ──
+        let mut cur_pos = *pos;
+        let mut last_seq = self.wal_seq;
+        let mut truncated_tail_bytes = 0usize;
+        let mut expected_enc_seq = self
+            .checkpoint_wal_seq
+            .max(self.wal_seq)
+            .checked_add(1)
+            .ok_or_else(|| corrupt("WAL sequence overflow"))?;
+        let mut last_stale_enc_seq = 0u64;
+        let mut seen_live_enc_frame = false;
+        let mut staged: Vec<StagedWalEntry> = Vec::new();
+
+        while cur_pos < bytes.len() {
+            let rem = bytes.len() - cur_pos;
+
+            if rem >= 4 && bytes[cur_pos..cur_pos + 4] == EDGE_WAL_ENC_FRAME_MAGIC {
+                let Some(enc_key) = self.encryption_key.as_ref() else {
+                    return Err(perm_denied("encrypted .tedge.wal frame requires encryption key"));
+                };
+                if rem < EDGE_WAL_ENC_FRAME_HEADER_BYTES {
+                    if bytes_contains_subslice(&bytes[cur_pos + 4..], &EDGE_WAL_ENC_FRAME_MAGIC) {
+                        return Err(corrupt("encrypted .tedge.wal TEWE header truncated mid-stream"));
+                    }
+                    truncated_tail_bytes = rem;
+                    break;
+                }
+                let version = u16::from_le_bytes([bytes[cur_pos + 4], bytes[cur_pos + 5]]);
+                if version != EDGE_WAL_ENC_VERSION {
+                    return Err(corrupt("unsupported encrypted .tedge.wal TEWE version"));
+                }
+                let flags = u16::from_le_bytes([bytes[cur_pos + 6], bytes[cur_pos + 7]]);
+                if flags != EDGE_WAL_ENC_FLAG_EPOCH_BOUND
+                    && !(flags == 0 && self.wal_encryption_epoch <= 1)
+                {
+                    return Err(corrupt("unsupported or expired encrypted .tedge.wal TEWE flags"));
+                }
+                let outer_seq =
+                    u64::from_le_bytes(bytes[cur_pos + 8..cur_pos + 16].try_into().unwrap());
+                let mut nonce = [0u8; 24];
+                nonce.copy_from_slice(&bytes[cur_pos + 16..cur_pos + 40]);
+                let ct_len =
+                    u32::from_le_bytes(bytes[cur_pos + 40..cur_pos + 44].try_into().unwrap())
+                        as usize;
+
+                let min_ct_len = EDGE_WAL_FRAME_HEADER_BYTES + xchacha20::TAG_LEN;
+                let max_ct_len =
+                    MAX_EDGE_WAL_FRAME_BYTES + EDGE_WAL_FRAME_HEADER_BYTES + xchacha20::TAG_LEN;
+                if ct_len < min_ct_len || ct_len > max_ct_len {
+                    return Err(corrupt("invalid encrypted .tedge.wal TEWE ciphertext length"));
+                }
+                let Some(ct_start) = cur_pos.checked_add(EDGE_WAL_ENC_FRAME_HEADER_BYTES) else {
+                    return Err(corrupt("TEWE frame header offset overflow"));
+                };
+                let Some(frame_end) = ct_start.checked_add(ct_len) else {
+                    return Err(corrupt("TEWE frame end offset overflow"));
+                };
+                if frame_end > bytes.len() {
+                    // Fail closed if another `TEWE` frame follows in the buffer (mid-stream `ct_len`
+                    // tamper); allow crash torn-tail recovery ONLY for genuine EOF truncation!
+                    if bytes_contains_subslice(&bytes[cur_pos + 4..], &EDGE_WAL_ENC_FRAME_MAGIC) {
+                        return Err(corrupt("encrypted .tedge.wal TEWE ct_len tampered mid-stream"));
+                    }
+                    truncated_tail_bytes = rem;
+                    break;
+                }
+
+                let tewe_hdr: [u8; EDGE_WAL_ENC_FRAME_HEADER_BYTES] =
+                    bytes[cur_pos..ct_start].try_into().unwrap();
+                let ct_and_tag = &bytes[ct_start..frame_end];
+                let mut inner = if flags == EDGE_WAL_ENC_FLAG_EPOCH_BOUND {
+                    let cur_aad = tewe_epoch_aad(&tewe_hdr, self.wal_encryption_epoch);
+                    match xchacha20::xchacha20_poly1305_decrypt(
+                        enc_key.0.as_ref(),
+                        &nonce,
+                        &cur_aad,
+                        ct_and_tag,
+                    ) {
+                        Ok(pt) => pt,
+                        Err(e) => {
+                            if outer_seq <= self.checkpoint_wal_seq && self.wal_encryption_epoch > 1
+                            {
+                                let prev_aad =
+                                    tewe_epoch_aad(&tewe_hdr, self.wal_encryption_epoch - 1);
+                                xchacha20::xchacha20_poly1305_decrypt(
+                                    enc_key.0.as_ref(),
+                                    &nonce,
+                                    &prev_aad,
+                                    ct_and_tag,
+                                )?
+                            } else {
+                                return Err(e);
+                            }
+                        }
+                    }
+                } else {
+                    xchacha20::xchacha20_poly1305_decrypt(
+                        enc_key.0.as_ref(),
+                        &nonce,
+                        &tewe_hdr,
+                        ct_and_tag,
+                    )?
+                };
+
+                if inner.len() < EDGE_WAL_FRAME_HEADER_BYTES
+                    || inner[0..4] != EDGE_WAL_FRAME_MAGIC
+                {
+                    xchacha20::zeroize_bytes(&mut inner);
+                    return Err(corrupt("decrypted TEWE frame does not contain valid TDWF inner header"));
+                }
+                let inner_seq = u64::from_le_bytes(inner[4..12].try_into().unwrap());
+                let op_tag = inner[12];
+                let inner_payload_len =
+                    u32::from_le_bytes(inner[13..17].try_into().unwrap()) as usize;
+                let inner_expected_crc = u32::from_le_bytes(inner[17..21].try_into().unwrap());
+                if inner_seq != outer_seq
+                    || EDGE_WAL_FRAME_HEADER_BYTES.checked_add(inner_payload_len)
+                        != Some(inner.len())
+                {
+                    xchacha20::zeroize_bytes(&mut inner);
+                    return Err(corrupt("decrypted TEWE frame inner seq/length mismatch"));
+                }
+                let inner_payload = &inner[EDGE_WAL_FRAME_HEADER_BYTES..];
+                let inner_crc = crc32c_append(crc32c(&inner[4..17]), inner_payload);
+                if inner_crc != inner_expected_crc {
+                    xchacha20::zeroize_bytes(&mut inner);
+                    return Err(corrupt("decrypted TEWE frame inner CRC32C mismatch"));
+                }
+
+                if outer_seq <= self.checkpoint_wal_seq {
+                    xchacha20::zeroize_bytes(&mut inner);
+                    if seen_live_enc_frame || outer_seq <= last_stale_enc_seq {
+                        return Err(corrupt(
+                            "encrypted .tedge.wal out-of-order or duplicate stale sequence",
+                        ));
+                    }
+                    last_stale_enc_seq = outer_seq;
+                    last_seq = last_seq.max(outer_seq);
+                    cur_pos = frame_end;
+                    continue;
+                }
+
+                if outer_seq != expected_enc_seq {
+                    xchacha20::zeroize_bytes(&mut inner);
+                    return Err(corrupt(
+                        "encrypted .tedge.wal sequence gap, reorder, or duplicate",
+                    ));
+                }
+                seen_live_enc_frame = true;
+                expected_enc_seq = expected_enc_seq
+                    .checked_add(1)
+                    .ok_or_else(|| corrupt("WAL sequence overflow"))?;
+
+                let parsed_op = Self::parse_wal_op(op_tag, inner_payload);
+                xchacha20::zeroize_bytes(&mut inner);
+                let op = parsed_op?;
+
+                staged.push(StagedWalEntry {
+                    seq: outer_seq,
+                    op,
+                    raw_start: cur_pos,
+                    raw_end: frame_end,
+                    is_encrypted: true,
+                });
+                last_seq = last_seq.max(outer_seq);
+                cur_pos = frame_end;
+                continue;
+            }
+
+            if rem >= 4 && bytes[cur_pos..cur_pos + 4] == EDGE_WAL_FRAME_MAGIC {
+                if self.encryption_key.is_some() {
+                    return Err(perm_denied("plaintext TDWF WAL frame rejected on encrypted EdgeDb"));
+                }
+                if rem < EDGE_WAL_FRAME_HEADER_BYTES {
+                    truncated_tail_bytes = rem;
+                    break;
+                }
+                let seq = u64::from_le_bytes(bytes[cur_pos + 4..cur_pos + 12].try_into().unwrap());
+                let op_tag = bytes[cur_pos + 12];
+                let payload_len =
+                    u32::from_le_bytes(bytes[cur_pos + 13..cur_pos + 17].try_into().unwrap())
+                        as usize;
+                let expected_crc =
+                    u32::from_le_bytes(bytes[cur_pos + 17..cur_pos + 21].try_into().unwrap());
+
+                if payload_len > MAX_EDGE_WAL_FRAME_BYTES {
+                    truncated_tail_bytes = rem;
+                    break;
+                }
+                let Some(payload_start) = cur_pos.checked_add(EDGE_WAL_FRAME_HEADER_BYTES) else {
+                    truncated_tail_bytes = rem;
+                    break;
+                };
+                let Some(frame_end) = payload_start.checked_add(payload_len) else {
+                    truncated_tail_bytes = rem;
+                    break;
+                };
+                if frame_end > bytes.len() {
+                    truncated_tail_bytes = rem;
+                    break;
+                }
+
+                let payload = &bytes[payload_start..frame_end];
+                let actual_crc = crc32c_append(crc32c(&bytes[cur_pos + 4..cur_pos + 17]), payload);
+                if actual_crc != expected_crc {
+                    truncated_tail_bytes = rem;
+                    break;
+                }
+
+                if seq <= self.checkpoint_wal_seq {
+                    last_seq = last_seq.max(seq);
+                    cur_pos = frame_end;
+                    continue;
+                }
+
+                let op = Self::parse_wal_op(op_tag, payload)?;
+                staged.push(StagedWalEntry {
+                    seq,
+                    op,
+                    raw_start: cur_pos,
+                    raw_end: frame_end,
+                    is_encrypted: false,
+                });
+                last_seq = last_seq.max(seq);
+                cur_pos = frame_end;
+                continue;
+            }
+
+            // Unrecognized magic bytes:
+            // On encrypted DBs, fail closed when >= 4 bytes remain (prevents magic-bit-flip
+            // tampering from silently dropping frames); allow < 4 byte EOF torn tail.
+            if self.encryption_key.is_some() && rem >= 4 {
+                return Err(corrupt("corrupted or tampered encrypted .tedge.wal frame magic"));
+            }
+            truncated_tail_bytes = rem;
+            break;
+        }
+
+        // ── Phase 2: All frames passed Poly1305/CRC32C, sequence, and op validation; commit atomically! ──
+        let mut frames_replayed = 0u64;
+        for entry in staged {
+            self.apply_staged_wal_op(entry.op, seen_span_ids)?;
+            if retain_in_mem {
+                if self.wal_buf.is_empty() {
+                    self.wal_buf.extend_from_slice(&EDGE_WAL_MAGIC);
+                    self.wal_buf.push(EDGE_WAL_VERSION);
+                }
+                self.wal_buf
+                    .extend_from_slice(&bytes[entry.raw_start..entry.raw_end]);
+                self.wal_bytes_since_checkpoint = self.wal_buf.len() as u64;
+                self.wal_frames_since_checkpoint =
+                    self.wal_frames_since_checkpoint.saturating_add(1);
+            }
+            frames_replayed += 1;
+            self.wal_seq = self.wal_seq.max(entry.seq);
+            if entry.is_encrypted {
+                self.wal_frame_seq = self.wal_frame_seq.saturating_add(1);
+            }
+        }
+        *pos = cur_pos;
+
+        Ok((frames_replayed, last_seq, truncated_tail_bytes))
+    }
+
+    #[inline(never)]
+    fn parse_wal_op(op_tag: u8, payload: &[u8]) -> Result<StagedWalOp> {
+        let mut pos = 0usize;
+        match op_tag {
+            WAL_OP_INGEST_SPAN => {
+                let span_id = read_str(payload, &mut pos)?;
+                let trace_id = read_str(payload, &mut pos)?;
+                let ts = v_dec(payload, &mut pos)?;
+                let meta = decode_span_meta_wal(payload, &mut pos)?;
+                let has_messages = read_u8(payload, &mut pos)? != 0;
+                if has_messages {
+                    let prefix_head = read_opt_hash(payload, &mut pos)?;
+                    let tail = Self::read_wal_msg_tail(payload, &mut pos)?;
+                    Ok(StagedWalOp::IngestSpan {
+                        span_id,
+                        trace_id,
+                        ts,
+                        meta: Box::new(meta),
+                        messages: Some(StagedWalMessages { prefix_head, tail }),
+                        prompt_head: None,
+                    })
+                } else {
+                    let ph = read_opt_hash(payload, &mut pos)?;
+                    Ok(StagedWalOp::IngestSpan {
+                        span_id,
+                        trace_id,
+                        ts,
+                        meta: Box::new(meta),
+                        messages: None,
+                        prompt_head: ph,
+                    })
+                }
+            }
+            WAL_OP_INGEST_MESSAGES => {
+                let span_id = read_str(payload, &mut pos)?;
+                let trace_id = read_str(payload, &mut pos)?;
+                let ts = v_dec(payload, &mut pos)?;
+                let prefix_head = read_opt_hash(payload, &mut pos)?;
+                let tail = Self::read_wal_msg_tail(payload, &mut pos)?;
+                let mut meta = decode_span_meta_wal(payload, &mut pos)?;
+                if meta.name.is_none() {
+                    meta.name = Some("llm.chat".into());
+                }
+                Ok(StagedWalOp::IngestSpan {
+                    span_id,
+                    trace_id,
+                    ts,
+                    meta: Box::new(meta),
+                    messages: Some(StagedWalMessages { prefix_head, tail }),
+                    prompt_head: None,
+                })
+            }
+            WAL_OP_PUT_BLOB => {
+                let mode = read_u8(payload, &mut pos)?;
+                if mode == 0 {
+                    Ok(StagedWalOp::PutBlobRef(read_hash(payload, &mut pos)?))
+                } else if mode == 1 {
+                    let raw_len = usize::try_from(v_dec(payload, &mut pos)?)
+                        .map_err(|_| corrupt("WAL blob len overflow"))?;
+                    if raw_len > MAX_EDGE_WAL_FRAME_BYTES {
+                        return Err(too_large("WAL blob exceeds frame cap"));
+                    }
+                    let comp = read_bytes(payload, &mut pos)?;
+                    let raw = lz4::decompress_bounded(&comp, raw_len)?;
+                    Ok(StagedWalOp::PutBlobRaw(raw))
+                } else {
+                    Err(corrupt("unknown WAL put_blob mode"))
+                }
+            }
+            WAL_OP_PUT_FRAME => {
+                let mode = read_u8(payload, &mut pos)?;
+                match mode {
+                    0 => {
+                        let hash = read_hash(payload, &mut pos)?;
+                        let fmt = read_str(payload, &mut pos)?;
+                        Ok(StagedWalOp::PutFrameRef { hash, fmt })
+                    }
+                    1 | 2 => {
+                        let base_hash = if mode == 2 {
+                            Some(read_hash(payload, &mut pos)?)
+                        } else {
+                            None
+                        };
+                        let (width, height, fmt, data) =
+                            Self::read_wal_lz4_frame(payload, &mut pos)?;
+                        Ok(StagedWalOp::PutFrameData {
+                            base_hash,
+                            data,
+                            width,
+                            height,
+                            fmt,
+                        })
+                    }
+                    _ => Err(corrupt("unknown WAL put_frame mode")),
+                }
+            }
+            WAL_OP_UPSERT_VECTOR => {
+                let id = read_str(payload, &mut pos)?;
+                let namespace = read_str(payload, &mut pos)?;
+                let vec = read_f32_slice(payload, &mut pos)?;
+                if id.is_empty() {
+                    return Err(inv_arg("vector id must not be empty"));
+                }
+                validate_vector(&vec)?;
+                let text = read_opt_str(payload, &mut pos)?;
+                let meta = if read_u8(payload, &mut pos)? != 0 {
+                    let s = read_str(payload, &mut pos)?;
+                    match json::parse(&s)? {
+                        JsonValue::Object(m) => m,
+                        _ => BTreeMap::new(),
+                    }
+                } else {
+                    BTreeMap::new()
+                };
+                Ok(StagedWalOp::UpsertVector {
+                    id,
+                    namespace,
+                    vec,
+                    text,
+                    meta,
+                })
+            }
+            WAL_OP_REMEMBER => {
+                let id = read_str(payload, &mut pos)?;
+                let user_id = read_str(payload, &mut pos)?;
+                let content = read_str(payload, &mut pos)?;
+                let embedding = if read_u8(payload, &mut pos)? != 0 {
+                    Some(read_f32_slice(payload, &mut pos)?)
+                } else {
+                    None
+                };
+                let valid_from_ms = v_dec(payload, &mut pos)?;
+                let ingested_at_ms = v_dec(payload, &mut pos)?;
+                let importance = read_f32(payload, &mut pos)?;
+                if id.is_empty() {
+                    return Err(inv_arg("memory id must not be empty"));
+                }
+                if user_id.is_empty() {
+                    return Err(inv_arg("user_id must not be empty"));
+                }
+                if !importance.is_finite() {
+                    return Err(inv_arg("importance must be finite"));
+                }
+                if let Some(ref emb) = embedding {
+                    validate_vector(emb)?;
+                }
+                Ok(StagedWalOp::Remember {
+                    id,
+                    user_id,
+                    content,
+                    embedding,
+                    valid_from_ms,
+                    ingested_at_ms,
+                    importance,
+                })
+            }
+            WAL_OP_INVALIDATE_MEMORY => {
+                let id = read_str(payload, &mut pos)?;
+                let invalid_at_ms = v_dec(payload, &mut pos)?;
+                Ok(StagedWalOp::InvalidateMemory { id, invalid_at_ms })
+            }
+            WAL_OP_ADD_MEMORY_EDGE => {
+                let from_id = read_str(payload, &mut pos)?;
+                let relation = read_str(payload, &mut pos)?;
+                let to_id = read_str(payload, &mut pos)?;
+                Ok(StagedWalOp::AddMemoryEdge {
+                    from_id,
+                    relation,
+                    to_id,
+                })
+            }
+            WAL_OP_INGEST_SENSOR_FRAME => {
+                let episode_id = read_str(payload, &mut pos)?;
+                let ts = v_dec(payload, &mut pos)?;
+                let modality = read_str(payload, &mut pos)?;
+                let vals = read_f32_slice(payload, &mut pos)?;
+                Ok(StagedWalOp::IngestSensorFrame {
+                    episode_id,
+                    ts,
+                    modality,
+                    vals,
+                })
+            }
+            WAL_OP_COMPACTION_TURN..=WAL_OP_COMPACTION_DELTA => {
+                Self::parse_wal_compaction_op(op_tag, payload)
+            }
+            _ => Err(corrupt("unknown WAL op_tag")),
+        }
+    }
+
+    #[inline(never)]
+    fn read_wal_msg_tail(payload: &[u8], pos: &mut usize) -> Result<Vec<(String, String)>> {
+        let tail_cnt = read_count(payload, pos)?;
+        let mut tail = Vec::with_capacity(tail_cnt.min(MAX_INITIAL_CAPACITY));
+        for _ in 0..tail_cnt {
+            let r = read_str(payload, pos)?;
+            let c = read_str(payload, pos)?;
+            tail.push((r, c));
+        }
+        Ok(tail)
+    }
+
+    #[inline(never)]
+    fn read_wal_lz4_frame(payload: &[u8], pos: &mut usize) -> Result<(u32, u32, String, Vec<u8>)> {
+        let width = v_dec(payload, pos)? as u32;
+        let height = v_dec(payload, pos)? as u32;
+        let fmt = read_str(payload, pos)?;
+        let raw_len = usize::try_from(v_dec(payload, pos)?)
+            .map_err(|_| corrupt("WAL frame len overflow"))?;
+        if raw_len > MAX_EDGE_WAL_FRAME_BYTES {
+            return Err(too_large("WAL frame exceeds cap"));
+        }
+        let comp = read_bytes(payload, pos)?;
+        let raw = lz4::decompress_bounded(&comp, raw_len)?;
+        Ok((width, height, fmt, raw))
+    }
+
+    #[inline(never)]
+    fn parse_wal_compaction_op(op_tag: u8, payload: &[u8]) -> Result<StagedWalOp> {
+        let mut pos = 0usize;
+        match op_tag {
+            WAL_OP_COMPACTION_TURN => Ok(StagedWalOp::CompactionTurn {
+                trace_id: read_str(payload, &mut pos)?,
+                tenant_id: read_str(payload, &mut pos)?,
+                parent_hash: read_opt_hash(payload, &mut pos)?,
+                role: read_str(payload, &mut pos)?,
+                content: read_str(payload, &mut pos)?,
+                tool_name: read_opt_str(payload, &mut pos)?,
+            }),
+            WAL_OP_COMPACTION_EDGE => Ok(StagedWalOp::CompactionEdge(Box::new(
+                EdgeCompactionRecord::decode_from(payload, &mut pos)?,
+            ))),
+            WAL_OP_COMPACTION_HEAD => Ok(StagedWalOp::CompactionHead {
+                trace_id: read_str(payload, &mut pos)?,
+                tenant_id: read_str(payload, &mut pos)?,
+                head: read_hash(payload, &mut pos)?,
+            }),
+            WAL_OP_COMPACTION_DELTA => Ok(StagedWalOp::CompactionDelta(Box::new(
+                EdgeCompactionLedger::decode_binary(payload)?,
+            ))),
+            _ => Err(corrupt("unknown WAL op_tag")),
+        }
+    }
+
+    #[inline(never)]
+    fn apply_staged_wal_op(
+        &mut self,
+        op: StagedWalOp,
+        seen_span_ids: &mut HashSet<String>,
+    ) -> Result<()> {
+        match op {
+            StagedWalOp::IngestSpan {
+                span_id,
+                trace_id,
+                ts,
+                meta,
+                messages,
+                prompt_head,
+            } => {
+                if !span_id.is_empty() && seen_span_ids.contains(&span_id) {
+                    return Ok(());
+                }
+                let (prompt_head_hash, last_msg_snippet) =
+                    if let Some(StagedWalMessages { prefix_head, tail }) = messages {
+                        let (head, snip) = self.intern_message_chain_from_prefix(
+                            &trace_id,
+                            &span_id,
+                            prefix_head,
+                            &tail,
+                        )?;
+                        let has_any = prefix_head.is_some() || !tail.is_empty();
+                        (if has_any { Some(head) } else { None }, snip)
+                    } else {
+                        (prompt_head, None)
+                    };
+                if !span_id.is_empty() {
+                    seen_span_ids.insert(span_id.clone());
+                }
+                let _ = self.alloc_seq();
+                self.push_span_record(
+                    span_id,
+                    trace_id,
+                    ts,
+                    *meta,
+                    prompt_head_hash,
+                    last_msg_snippet,
+                );
+                Ok(())
+            }
+            StagedWalOp::PutBlobRef(h) => {
+                if let Some(recipe) = self.chunks.blobs.get_mut(&h) {
+                    recipe.ref_count += 1;
+                    let rlen = recipe.raw_len;
+                    let chs = recipe.chunk_hashes.clone();
+                    self.chunks.logical_bytes += rlen;
+                    self.chunks.total_chunk_refs += chs.len() as u64;
+                    for ch in chs {
+                        if let Some(c) = self.chunks.chunks.get_mut(&ch) {
+                            c.ref_count += 1;
+                        }
+                    }
+                }
+                Ok(())
+            }
+            StagedWalOp::PutBlobRaw(raw) => {
+                self.chunks.put(&raw);
+                Ok(())
+            }
+            StagedWalOp::PutFrameRef { hash, fmt } => {
+                self.strings.intern(&fmt);
+                if let Some(e) = self.frames.get_mut(&hash) {
+                    e.ref_count += 1;
+                    self.frame_logical_bytes += e.raw_len as u64;
+                }
+                Ok(())
+            }
+            StagedWalOp::PutFrameData {
+                base_hash,
+                data,
+                width,
+                height,
+                fmt,
+            } => {
+                if let Some(bh) = base_hash {
+                    let mut full = self.reconstruct_frame_bytes(&bh)?;
+                    if full.len() != data.len() {
+                        return Err(corrupt("WAL frame delta len mismatch"));
+                    }
+                    for (b, x) in full.iter_mut().zip(data.iter()) {
+                        *b ^= *x;
+                    }
+                    let base_hex = hex_encode(&bh);
+                    let _ = self.put_frame(&full, Some(&base_hex), width, height, &fmt)?;
+                } else {
+                    let _ = self.put_frame(&data, None, width, height, &fmt)?;
+                }
+                Ok(())
+            }
+            StagedWalOp::UpsertVector {
+                id,
+                namespace,
+                vec,
+                text,
+                meta,
+            } => self.upsert_vector(&id, &namespace, &vec, text.as_deref(), meta),
+            StagedWalOp::Remember {
+                id,
+                user_id,
+                content,
+                embedding,
+                valid_from_ms,
+                ingested_at_ms,
+                importance,
+            } => self.remember_with_ingested_at(
+                &id,
+                &user_id,
+                &content,
+                embedding,
+                valid_from_ms,
+                ingested_at_ms,
+                importance,
+            ),
+            StagedWalOp::InvalidateMemory { id, invalid_at_ms } => {
+                let _ = self.invalidate_memory(&id, invalid_at_ms);
+                Ok(())
+            }
+            StagedWalOp::AddMemoryEdge {
+                from_id,
+                relation,
+                to_id,
+            } => {
+                self.add_memory_edge(&from_id, &relation, &to_id);
+                Ok(())
+            }
+            StagedWalOp::IngestSensorFrame {
+                episode_id,
+                ts,
+                modality,
+                vals,
+            } => {
+                self.ingest_sensor_frame(&episode_id, ts, &modality, vals);
+                Ok(())
+            }
+            StagedWalOp::CompactionTurn {
+                trace_id,
+                tenant_id,
+                parent_hash,
+                role,
+                content,
+                tool_name,
+            } => {
+                let _ = self.compaction_ledger.append_turn(
+                    &trace_id,
+                    &tenant_id,
+                    parent_hash,
+                    &role,
+                    &content,
+                    tool_name.as_deref(),
+                )?;
+                Ok(())
+            }
+            StagedWalOp::CompactionEdge(rec) => {
+                let _ = self.compaction_ledger.record_compaction(*rec)?;
+                Ok(())
+            }
+            StagedWalOp::CompactionHead {
+                trace_id,
+                tenant_id,
+                head,
+            } => self
+                .compaction_ledger
+                .record_trace_head(&trace_id, &tenant_id, head),
+            StagedWalOp::CompactionDelta(ledger) => {
+                let _ = self.compaction_ledger.merge_delta(&ledger)?;
+                Ok(())
+            }
+        }
+    }
+
+    #[inline(never)]
+    fn push_span_record(
+        &mut self,
+        span_id: String,
+        trace_id: String,
+        ts: u64,
+        meta: EdgeSpanMeta,
+        prompt_head_hash: Option<[u8; 32]>,
+        last_msg_snippet: Option<String>,
+    ) {
+        let trace_id_str = self.strings.intern(&trace_id);
+        let name_str = meta.name.as_deref().unwrap_or("span");
+        let name_id = self.strings.intern(name_str);
+        let kind_str = meta.kind.as_deref().unwrap_or("llm");
+        let kind_id = self.strings.intern(kind_str);
+        let model_id = meta
+            .model
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .map(|m| self.strings.intern(m));
+        let tool_name_id = meta
+            .tool_name
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .map(|t| self.strings.intern(t));
+        let status_str = meta.status.as_deref().unwrap_or("ok");
+        let status_id = self.strings.intern(status_str);
+
+        let tool_args_blob = self.intern_optional_text(meta.tool_args.as_deref());
+        let tool_result_blob = self.intern_optional_text(meta.tool_result.as_deref());
+        let error_blob = self.intern_optional_text(meta.error_message.as_deref());
+        let output_blob = self.intern_optional_text(meta.output_text.as_deref());
+        let attrs_blob = self.intern_attrs(&meta.attrs);
+
+        let mut search_buf = String::from(name_str);
+        if let Some(ref tn) = meta.tool_name {
+            search_buf.push(' ');
+            search_buf.push_str(tn);
+        }
+        if let Some(ref err) = meta.error_message {
+            search_buf.push(' ');
+            search_buf.push_str(err);
+        }
+        if let Some(ref out) = meta.output_text {
+            search_buf.push(' ');
+            search_buf.push_str(out);
+        }
+        if let Some(ref tr) = meta.tool_result {
+            search_buf.push(' ');
+            search_buf.push_str(tr);
+        }
+        if let Some(ref msg) = last_msg_snippet {
+            search_buf.push(' ');
+            search_buf.push_str(msg);
+        }
+        self.bm25.index_doc(
+            concat2("span:", &span_id),
+            span_id.clone(),
+            "span",
+            "spans".to_string(),
+            &search_buf,
+        );
+
+        let idx = self.spans.len();
+        self.spans.push(InternalSpan {
+            span_id,
+            trace_id_str,
+            parent_span_id: meta.parent_span_id,
+            name_id,
+            kind_id,
+            model_id,
+            tool_name_id,
+            tool_args_blob,
+            tool_result_blob,
+            status_id,
+            error_blob,
+            timestamp_ms: ts,
+            latency_ms: meta.latency_ms,
+            input_tokens: meta.input_tokens,
+            output_tokens: meta.output_tokens,
+            cost_usd: meta.cost_usd,
+            prompt_head_hash,
+            output_blob,
+            attrs_blob,
+        });
+        self.trace_spans.entry(trace_id).or_default().push(idx);
+    }
+
+    /// Atomically compact the current state into `.tedge` (temp file + `create_new` + `sync_all`
+    /// + `rename` on native) and truncate `.tedge.wal` (or reset the in-memory WAL buffer on WASM).
+    pub fn checkpoint(&mut self) -> Result<EdgeCheckpointReport> {
+        let cleared_bytes = self.wal_bytes_since_checkpoint;
+        let cleared_frames = self.wal_frames_since_checkpoint;
+        let prev_checkpoint_wal_seq = self.checkpoint_wal_seq;
+        let prev_wal_encryption_epoch = self.wal_encryption_epoch;
+        self.checkpoint_wal_seq = self.checkpoint_wal_seq.max(self.wal_seq);
+        if self.encryption_key.is_some() {
+            self.wal_encryption_epoch = self.wal_encryption_epoch.saturating_add(1);
+        }
+
+        #[cfg(not(target_arch = "wasm32"))]
+        let snapshot_bytes = if let Some((db_path, wal_path)) = self
+            .native_wal
+            .as_ref()
+            .map(|nw| (nw.db_path.clone(), nw.wal_path.clone()))
+        {
+            let written = match self.save_file(&db_path) {
+                Ok(w) => w,
+                Err(e) => {
+                    self.checkpoint_wal_seq = prev_checkpoint_wal_seq;
+                    self.wal_encryption_epoch = prev_wal_encryption_epoch;
+                    return Err(e);
+                }
+            };
+            if let Some(ref mut nw) = self.native_wal {
+                // Drop old descriptor, truncate WAL atomically, fsync, and reopen at offset 0.
+                nw.file = None;
+                let mut f = fs::OpenOptions::new()
+                    .create(true)
+                    .read(true)
+                    .write(true)
+                    .truncate(true)
+                    .open(&wal_path)?;
+                f.set_len(0)?;
+                f.sync_all()?;
+                f.seek(SeekFrom::Start(0))?;
+                nw.file = Some(f);
+            }
+            written
+        } else {
+            match self.to_bytes() {
+                Ok(b) => b.len(),
+                Err(e) => {
+                    self.checkpoint_wal_seq = prev_checkpoint_wal_seq;
+                    self.wal_encryption_epoch = prev_wal_encryption_epoch;
+                    return Err(e);
+                }
+            }
+        };
+
+        #[cfg(target_arch = "wasm32")]
+        let snapshot_bytes = match self.to_bytes() {
+            Ok(b) => b.len(),
+            Err(e) => {
+                self.checkpoint_wal_seq = prev_checkpoint_wal_seq;
+                self.wal_encryption_epoch = prev_wal_encryption_epoch;
+                return Err(e);
+            }
+        };
+
+        self.wal_buf.clear();
+        self.wal_bytes_since_checkpoint = 0;
+        self.wal_frames_since_checkpoint = 0;
+        self.wal_last_error = None;
+        self.wal_total_checkpoints = self.wal_total_checkpoints.saturating_add(1);
+
+        Ok(EdgeCheckpointReport {
+            snapshot_bytes,
+            wal_bytes_cleared: cleared_bytes,
+            wal_frames_cleared: cleared_frames,
+            total_checkpoints: self.wal_total_checkpoints,
+        })
+    }
+
+    // ── 12. Bidirectional BLAKE3 Merkle-Hash Delta Sync (`Edge <-> Cloud`) ───────────────────────
+
+    /// Build a compact sync manifest advertising all locally stored BLAKE3 chunk hashes,
+    /// Merkle conversation heads, span IDs, memory IDs, and monotonic sync sequence.
+    pub fn sync_manifest(&self) -> EdgeSyncManifest {
+        let mut chunk_hashes: Vec<String> =
+            self.chunks.chunks.keys().map(|h| hex_encode(h)).collect();
+        heapsort_ord(&mut chunk_hashes);
+
+        let mut head_set: HashSet<[u8; 32]> = HashSet::new();
+        for s in &self.spans {
+            if let Some(h) = s.prompt_head_hash {
+                head_set.insert(h);
+            }
+        }
+        let mut merkle_heads: Vec<String> = head_set.iter().map(|h| hex_encode(h)).collect();
+        heapsort_ord(&mut merkle_heads);
+
+        let span_ids: Vec<String> = self.spans.iter().map(|s| s.span_id.clone()).collect();
+        let mut memory_ids: Vec<String> = self.memories.keys().cloned().collect();
+        heapsort_ord(&mut memory_ids);
+
+        EdgeSyncManifest {
+            chunk_hashes,
+            merkle_heads,
+            span_ids,
+            memory_ids,
+            sync_seq: self.next_seq,
+        }
+    }
+
+    /// Package ONLY chunks whose BLAKE3 hash is NOT in `remote_known_chunk_hashes` (still
+    /// LZ4-compressed!) plus only new spans, Merkle nodes, memories, and edges since `since_span_count`.
+    pub fn build_sync_delta(
+        &self,
+        remote_known_chunk_hashes: &HashSet<String>,
+        since_span_count: usize,
+    ) -> EdgeSyncDelta {
+        let start_idx = since_span_count.min(self.spans.len());
+
+        // 1. Only missing chunks (still LZ4-compressed — zero re-compression & zero re-transmission!)
+        let mut chunk_keys: Vec<&[u8; 32]> = self.chunks.chunks.keys().collect();
+        heapsort_ord(&mut chunk_keys);
+        let mut new_chunk_set: HashSet<[u8; 32]> = HashSet::new();
+        let mut chunks = Vec::new();
+        for k in chunk_keys {
+            let hex = hex_encode(k);
+            if !remote_known_chunk_hashes.contains(&hex) {
+                let c = &self.chunks.chunks[k];
+                new_chunk_set.insert(*k);
+                chunks.push(EdgeSyncChunk {
+                    hash: hex,
+                    raw_len: c.raw_len,
+                    lz4_bytes: c.compressed.clone(),
+                });
+            }
+        }
+
+        // 2. Determine Merkle nodes already reachable before `start_idx` so we only ship new nodes!
+        let mut old_nodes: HashSet<[u8; 32]> = HashSet::new();
+        for s in &self.spans[..start_idx] {
+            let mut curr = s.prompt_head_hash;
+            while let Some(h) = curr {
+                if !old_nodes.insert(h) {
+                    break;
+                }
+                curr = self.merkle_nodes.get(&h).and_then(|n| n.parent);
+            }
+        }
+
+        let mut needed_node_hashes: HashSet<[u8; 32]> = HashSet::new();
+        if start_idx == 0 {
+            for &h in self.merkle_nodes.keys() {
+                needed_node_hashes.insert(h);
+            }
+        } else {
+            for s in &self.spans[start_idx..] {
+                let mut curr = s.prompt_head_hash;
+                while let Some(h) = curr {
+                    if old_nodes.contains(&h) || !needed_node_hashes.insert(h) {
+                        break;
+                    }
+                    curr = self.merkle_nodes.get(&h).and_then(|n| n.parent);
+                }
+            }
+        }
+
+        let mut node_list: Vec<([u8; 32], &MerkleNode)> = needed_node_hashes
+            .iter()
+            .filter_map(|h| self.merkle_nodes.get(h).map(|n| (*h, n)))
+            .collect();
+        sort_sync_merkle_nodes(&mut node_list);
+
+        let mut referenced_blobs: HashSet<[u8; 32]> = HashSet::new();
+        let mut merkle_nodes = Vec::with_capacity(node_list.len());
+        for (h, n) in node_list {
+            referenced_blobs.insert(n.content_blob);
+            merkle_nodes.push(self.node_to_sync(h, n));
+        }
+
+        // 3. New spans since `start_idx` (referencing content blobs by hash — zero payload duplication!)
+        let mut spans = Vec::with_capacity(self.spans.len() - start_idx);
+        for s in &self.spans[start_idx..] {
+            spans.push(self.span_to_sync(s, &mut referenced_blobs));
+        }
+
+        // 4. Memories & edges (metadata only — content text rides via deduplicated ChunkPool!)
+        let mut mem_keys: Vec<&str> = self.memories.keys().map(String::as_str).collect();
+        heapsort_ord(&mut mem_keys);
+        let mut memories = Vec::with_capacity(mem_keys.len());
+        for mk in mem_keys {
+            let m = &self.memories[mk];
+            referenced_blobs.insert(m.content_blob);
+            memories.push(self.memory_to_sync(m));
+        }
+        let memory_edges: Vec<EdgeMemoryEdge> = self
+            .memory_edges
+            .iter()
+            .map(|e| EdgeMemoryEdge {
+                from_id: e.from_id.clone(),
+                relation: self.strings.resolve(e.relation_id).to_string(),
+                to_id: e.to_id.clone(),
+            })
+            .collect();
+
+        // 5. Blob recipes: include blobs that contain at least one newly shipped chunk OR
+        // multi-chunk blobs referenced by newly shipped items (single-chunk known blobs auto-resolve!).
+        let blobs = self.collect_sync_blobs(&new_chunk_set, &referenced_blobs);
+
+        EdgeSyncDelta {
+            sync_seq: self.next_seq,
+            from_span_count: start_idx,
+            chunks,
+            blobs,
+            merkle_nodes,
+            spans,
+            memories,
+            memory_edges,
+        }
+    }
+
+    fn ensure_blob_recipe_present(&mut self, blob_hash: [u8; 32]) -> Result<()> {
+        if self.chunks.blobs.contains_key(&blob_hash) {
+            return Ok(());
+        }
+        if let Some(ch) = self.chunks.chunks.get(&blob_hash) {
+            let raw_len = ch.raw_len as u64;
+            self.chunks.blobs.insert(
+                blob_hash,
+                BlobRecipe {
+                    raw_len,
+                    chunk_hashes: vec![blob_hash],
+                    ref_count: 1,
+                },
+            );
+            return Ok(());
+        }
+        if blob_hash == blake3::hash(b"") {
+            self.chunks.blobs.insert(
+                blob_hash,
+                BlobRecipe {
+                    raw_len: 0,
+                    chunk_hashes: Vec::new(),
+                    ref_count: 1,
+                },
+            );
+            return Ok(());
+        }
+        Err(corrupt("sync delta references missing blob"))
+    }
+
+    /// Atomically verify and idempotently apply an incoming `EdgeSyncDelta`.
+    /// Strictly 2-phase atomic: validates ALL chunks, blob recipes (`BLAKE3(concat(chunks)) == bh`),
+    /// Merkle nodes (`TEDG-NODE\0` BLAKE3 + parent existence + acyclicity), spans (deduping within
+    /// the delta + blob references), and memories (blob references + finite vectors) BEFORE mutating
+    /// any state in `self`.
+    pub fn apply_sync_delta(&mut self, delta: &EdgeSyncDelta) -> Result<EdgeSyncApplyResult> {
+        if delta.chunks.len() > MAX_SYNC_DELTA_ITEMS
+            || delta.blobs.len() > MAX_SYNC_DELTA_ITEMS
+            || delta.merkle_nodes.len() > MAX_SYNC_DELTA_ITEMS
+            || delta.spans.len() > MAX_SYNC_DELTA_ITEMS
+            || delta.memories.len() > MAX_SYNC_DELTA_ITEMS
+            || delta.memory_edges.len() > MAX_SYNC_DELTA_ITEMS
+        {
+            return Err(too_large("sync delta item count exceeds safety cap"));
+        }
+
+        // ── Phase 1: Strictly read-only cryptographic & structural validation (ZERO mutation!) ──
+        struct VerifiedSyncChunk {
+            hash: [u8; 32],
+            raw_len: u32,
+            compressed: Vec<u8>,
+            raw: Vec<u8>,
+        }
+        struct ParsedSyncNode {
+            hash: [u8; 32],
+            parent: Option<[u8; 32]>,
+            content_blob: [u8; 32],
+            src_idx: usize,
+        }
+
+        // Pre-check cumulative declared raw chunk bytes before decompressing any chunk so a
+        // multi-chunk decompression bomb is rejected in O(N) with zero wasted RAM.
+        let mut declared_total_raw_bytes: usize = 0;
+        for ch in &delta.chunks {
+            if ch.raw_len > MAX_STORED_CHUNK_RAW_BYTES {
+                return Err(too_large("sync chunk raw_len exceeds cap"));
+            }
+            declared_total_raw_bytes = declared_total_raw_bytes
+                .checked_add(ch.raw_len as usize)
+                .ok_or_else(|| {
+                    too_large("sync delta cumulative raw bytes overflowed usize")
+                })?;
+            if declared_total_raw_bytes > MAX_EDGE_SNAPSHOT_BYTES {
+                return Err(too_large("sync delta cumulative decompressed bytes exceed cap"));
+            }
+        }
+
+        let mut verified_chunks: Vec<VerifiedSyncChunk> = Vec::with_capacity(delta.chunks.len());
+        let mut chunk_idx: HashMap<[u8; 32], usize> = HashMap::with_capacity(delta.chunks.len());
+        let mut total_verified_raw_bytes: usize = 0;
+        for ch in &delta.chunks {
+            let expected = parse_hash32(&ch.hash)?;
+            if ch.raw_len > MAX_STORED_CHUNK_RAW_BYTES {
+                return Err(too_large("sync chunk raw_len exceeds cap"));
+            }
+            let raw = lz4::decompress_bounded(&ch.lz4_bytes, ch.raw_len as usize)?;
+            if raw.len() != ch.raw_len as usize {
+                return Err(corrupt("sync chunk decompressed length mismatch"));
+            }
+            total_verified_raw_bytes = total_verified_raw_bytes
+                .checked_add(raw.len())
+                .ok_or_else(|| {
+                    too_large("sync delta cumulative verified raw bytes overflowed usize")
+                })?;
+            if total_verified_raw_bytes > MAX_EDGE_SNAPSHOT_BYTES {
+                return Err(too_large(
+                    "sync delta cumulative verified decompressed bytes exceed cap",
+                ));
+            }
+            if blake3::hash(&raw) != expected {
+                return Err(corrupt("sync chunk BLAKE3 hash mismatch"));
+            }
+            let idx = verified_chunks.len();
+            verified_chunks.push(VerifiedSyncChunk {
+                hash: expected,
+                raw_len: ch.raw_len,
+                compressed: ch.lz4_bytes.clone(),
+                raw,
+            });
+            chunk_idx.entry(expected).or_insert(idx);
+        }
+
+        let empty_blob_hash = blake3::hash(b"");
+        let mut parsed_blobs: Vec<([u8; 32], u64, Vec<[u8; 32]>)> =
+            Vec::with_capacity(delta.blobs.len());
+        let mut blob_idx: HashMap<[u8; 32], usize> = HashMap::with_capacity(delta.blobs.len());
+        for b in &delta.blobs {
+            let bh = parse_hash32(&b.hash)?;
+            if b.raw_len > MAX_EDGE_SNAPSHOT_BYTES as u64 {
+                return Err(too_large("sync blob exceeds snapshot cap"));
+            }
+            if b.chunk_hashes.len() > MAX_SYNC_DELTA_ITEMS {
+                return Err(too_large("sync blob chunk count exceeds cap"));
+            }
+            let mut chs = Vec::with_capacity(b.chunk_hashes.len());
+            let mut hasher = Blake3Hasher::new();
+            let mut sum_len = 0u64;
+            for ch_hex in &b.chunk_hashes {
+                let ch = parse_hash32(ch_hex)?;
+                if let Some(&ci) = chunk_idx.get(&ch) {
+                    let raw = &verified_chunks[ci].raw;
+                    sum_len = sum_len
+                        .checked_add(raw.len() as u64)
+                        .ok_or_else(|| too_large("sync blob length overflow"))?;
+                    hasher.update(raw);
+                } else if let Some(stored) = self.chunks.chunks.get(&ch) {
+                    let dec = lz4::decompress_bounded(&stored.compressed, stored.raw_len as usize)?;
+                    if dec.len() != stored.raw_len as usize {
+                        return Err(corrupt("stored chunk length mismatch"));
+                    }
+                    sum_len = sum_len
+                        .checked_add(dec.len() as u64)
+                        .ok_or_else(|| too_large("sync blob length overflow"))?;
+                    hasher.update(&dec);
+                } else {
+                    return Err(corrupt("sync blob missing chunk"));
+                }
+                chs.push(ch);
+            }
+            if sum_len != b.raw_len {
+                return Err(corrupt("sync blob declared length mismatch"));
+            }
+            if hasher.finalize() != bh {
+                return Err(corrupt("sync blob BLAKE3 hash mismatch"));
+            }
+            let idx = parsed_blobs.len();
+            parsed_blobs.push((bh, b.raw_len, chs));
+            blob_idx.entry(bh).or_insert(idx);
+        }
+
+        let blob_available = |bh: &[u8; 32]| -> bool {
+            self.chunks.blobs.contains_key(bh)
+                || blob_idx.contains_key(bh)
+                || chunk_idx.contains_key(bh)
+                || self.chunks.chunks.contains_key(bh)
+                || *bh == empty_blob_hash
+        };
+
+        let read_blob_phase1 = |bh: &[u8; 32]| -> Result<Vec<u8>> {
+            if self.chunks.blobs.contains_key(bh) {
+                return self.chunks.get(bh);
+            }
+            if let Some(&bi) = blob_idx.get(bh) {
+                let (_, raw_len, ref chs) = parsed_blobs[bi];
+                let mut out = Vec::with_capacity((raw_len as usize).min(64 * 1024));
+                for ch in chs {
+                    if let Some(&ci) = chunk_idx.get(ch) {
+                        out.extend_from_slice(&verified_chunks[ci].raw);
+                    } else if let Some(stored) = self.chunks.chunks.get(ch) {
+                        out.extend_from_slice(&lz4::decompress_bounded(
+                            &stored.compressed,
+                            stored.raw_len as usize,
+                        )?);
+                    } else {
+                        return Err(corrupt("sync blob missing chunk"));
+                    }
+                }
+                return Ok(out);
+            }
+            if let Some(&ci) = chunk_idx.get(bh) {
+                return Ok(verified_chunks[ci].raw.clone());
+            }
+            if let Some(stored) = self.chunks.chunks.get(bh) {
+                return lz4::decompress_bounded(&stored.compressed, stored.raw_len as usize);
+            }
+            if *bh == empty_blob_hash {
+                return Ok(Vec::new());
+            }
+            Err(corrupt("sync delta references missing blob"))
+        };
+
+        // Pre-parse Merkle nodes & validate parent existence, acyclicity, and exact BLAKE3 node hash
+        let mut parsed_nodes: Vec<ParsedSyncNode> = Vec::with_capacity(delta.merkle_nodes.len());
+        let mut node_idx: HashMap<[u8; 32], usize> =
+            HashMap::with_capacity(delta.merkle_nodes.len());
+        for (src_idx, n) in delta.merkle_nodes.iter().enumerate() {
+            let nh = parse_hash32(&n.hash)?;
+            let parent = match &n.parent {
+                Some(p) if !p.is_empty() => Some(parse_hash32(p)?),
+                _ => None,
+            };
+            let content_blob = parse_hash32(&n.content_blob)?;
+            if let Some(&prev_i) = node_idx.get(&nh) {
+                if parsed_nodes[prev_i].parent != parent
+                    || parsed_nodes[prev_i].content_blob != content_blob
+                {
+                    return Err(corrupt("conflicting duplicate sync Merkle node"));
+                }
+                continue;
+            }
+            let idx = parsed_nodes.len();
+            parsed_nodes.push(ParsedSyncNode {
+                hash: nh,
+                parent,
+                content_blob,
+                src_idx,
+            });
+            node_idx.insert(nh, idx);
+        }
+
+        let mut verified_acyclic: HashSet<[u8; 32]> = HashSet::with_capacity(parsed_nodes.len());
+        let mut visiting: HashSet<[u8; 32]> = HashSet::new();
+        for pn in &parsed_nodes {
+            if verified_acyclic.contains(&pn.hash) {
+                continue;
+            }
+            visiting.clear();
+            let mut curr = Some(pn.hash);
+            let mut steps = 0usize;
+            while let Some(h) = curr {
+                if verified_acyclic.contains(&h) {
+                    break;
+                }
+                if !visiting.insert(h) {
+                    return Err(corrupt("sync Merkle node cycle detected"));
+                }
+                steps += 1;
+                if steps > 100_000 {
+                    return Err(corrupt("sync Merkle-DAG depth limit exceeded"));
+                }
+                if let Some(&ni) = node_idx.get(&h) {
+                    curr = parsed_nodes[ni].parent;
+                } else if let Some(existing) = self.merkle_nodes.get(&h) {
+                    curr = existing.parent;
+                } else {
+                    return Err(corrupt("sync Merkle node missing parent"));
+                }
+            }
+            verified_acyclic.extend(visiting.drain());
+        }
+
+        for pn in &parsed_nodes {
+            let n = &delta.merkle_nodes[pn.src_idx];
+            let content_bytes = read_blob_phase1(&pn.content_blob)?;
+            if std::str::from_utf8(&content_bytes).is_err() {
+                return Err(corrupt("sync Merkle node content is not UTF-8"));
+            }
+            if compute_merkle_node_hash(pn.parent, &n.role, &content_bytes) != pn.hash {
+                return Err(corrupt("sync Merkle node BLAKE3 hash mismatch"));
+            }
+        }
+
+        // Pre-validate all spans & deduplicate duplicate `span_id`s both against `self` AND within `delta`
+        let opt_blob = |h: &Option<String>| -> Result<Option<[u8; 32]>> {
+            match h {
+                Some(x) if !x.is_empty() => Ok(Some(parse_hash32(x)?)),
+                _ => Ok(None),
+            }
+        };
+        let mut seen_span_ids: HashSet<String> =
+            self.spans.iter().map(|s| s.span_id.clone()).collect();
+        let mut validated_spans: Vec<(usize, [Option<[u8; 32]>; 6])> =
+            Vec::with_capacity(delta.spans.len());
+        let mut spans_skipped = 0usize;
+        for (src_i, s) in delta.spans.iter().enumerate() {
+            if !seen_span_ids.insert(s.span_id.clone()) {
+                spans_skipped += 1;
+                continue;
+            }
+            let hashes = [
+                opt_blob(&s.tool_args_blob)?,
+                opt_blob(&s.tool_result_blob)?,
+                opt_blob(&s.error_blob)?,
+                opt_blob(&s.output_blob)?,
+                opt_blob(&s.attrs_blob)?,
+                opt_blob(&s.prompt_head_hash)?,
+            ];
+            for b in hashes[..5].iter().copied().flatten() {
+                if !blob_available(&b) {
+                    return Err(corrupt("sync span references missing blob"));
+                }
+            }
+            validated_spans.push((src_i, hashes));
+        }
+
+        // Pre-validate all memories (hashes, blob existence, finite importance, finite embeddings)
+        let mut validated_memories: Vec<(usize, Option<[u8; 32]>)> =
+            Vec::with_capacity(delta.memories.len());
+        for (src_i, m) in delta.memories.iter().enumerate() {
+            if m.id.is_empty() {
+                return Err(inv_arg("memory id must not be empty"));
+            }
+            if !m.importance.is_finite() {
+                return Err(inv_arg("importance must be finite"));
+            }
+            let content_blob = if m.content_override.is_some() {
+                None
+            } else {
+                let bh = parse_hash32(&m.content_blob)?;
+                if !blob_available(&bh) {
+                    return Err(corrupt("sync memory references missing blob"));
+                }
+                Some(bh)
+            };
+            if let Some(ref emb) = m.embedding {
+                validate_vector(emb)?;
+            }
+            validated_memories.push((src_i, content_blob));
+        }
+
+        // ── Phase 2: All checks passed — idempotently commit to `self` ──
+        drop(chunk_idx);
+        drop(blob_idx);
+        drop(node_idx);
+        drop(verified_acyclic);
+        drop(visiting);
+        drop(seen_span_ids);
+
+        let mut res = EdgeSyncApplyResult {
+            spans_skipped,
+            ..Default::default()
+        };
+        for vc in verified_chunks {
+            if self.chunks.chunks.contains_key(&vc.hash) {
+                res.chunks_deduped += 1;
+            } else {
+                self.chunks.stored_bytes += vc.compressed.len() as u64;
+                self.chunks.logical_bytes += vc.raw_len as u64;
+                self.chunks.total_chunk_refs += 1;
+                self.chunks.chunks.insert(
+                    vc.hash,
+                    StoredChunk {
+                        raw_len: vc.raw_len,
+                        compressed: vc.compressed,
+                        ref_count: 1,
+                    },
+                );
+                res.chunks_inserted += 1;
+            }
+        }
+
+        for (bh, raw_len, chs) in parsed_blobs {
+            if self.chunks.blobs.contains_key(&bh) {
+                continue;
+            }
+            self.chunks.blobs.insert(
+                bh,
+                BlobRecipe {
+                    raw_len,
+                    chunk_hashes: chs,
+                    ref_count: 1,
+                },
+            );
+        }
+
+        for pn in parsed_nodes {
+            if self.merkle_nodes.contains_key(&pn.hash) {
+                continue;
+            }
+            let n = &delta.merkle_nodes[pn.src_idx];
+            self.ensure_blob_recipe_present(pn.content_blob)?;
+            let role_id = self.strings.intern(&n.role);
+            self.merkle_nodes.insert(
+                pn.hash,
+                MerkleNode {
+                    parent: pn.parent,
+                    depth: n.depth,
+                    role_id,
+                    content_blob: pn.content_blob,
+                    raw_len: n.raw_len,
+                    token_est: n.token_est,
+                    ref_count: 1,
+                },
+            );
+            res.merkle_nodes_inserted += 1;
+        }
+
+        let mut inserted_spans_for_wal: Vec<Vec<u8>> = Vec::new();
+        for (src_i, hashes) in validated_spans {
+            let s = &delta.spans[src_i];
+            let [
+                tool_args_blob,
+                tool_result_blob,
+                error_blob,
+                output_blob,
+                attrs_blob,
+                prompt_head_hash,
+            ] = hashes;
+            for b in hashes[..5].iter().copied().flatten() {
+                self.ensure_blob_recipe_present(b)?;
+            }
+
+            let trace_id_str = self.strings.intern(&s.trace_id);
+            let name_id = self.strings.intern(&s.name);
+            let kind_id = self.strings.intern(&s.kind);
+            let model_id = s.model.as_deref().map(|m| self.strings.intern(m));
+            let tool_name_id = s.tool_name.as_deref().map(|t| self.strings.intern(t));
+            let status_id = self.strings.intern(&s.status);
+
+            let mut search_buf = s.name.clone();
+            if let Some(ref tn) = s.tool_name {
+                search_buf.push(' ');
+                search_buf.push_str(tn);
+            }
+            if let Some(ob) = output_blob
+                && let Ok(txt) = self.chunks.get_string(&ob)
+            {
+                search_buf.push(' ');
+                search_buf.push_str(&txt);
+            }
+            if let Some(trb) = tool_result_blob
+                && let Ok(txt) = self.chunks.get_string(&trb)
+            {
+                search_buf.push(' ');
+                search_buf.push_str(&txt);
+            }
+            if let Some(hh) = prompt_head_hash
+                && let Some(node) = self.merkle_nodes.get(&hh)
+                && let Ok(txt) = self.chunks.get_string(&node.content_blob)
+            {
+                search_buf.push(' ');
+                search_buf.push_str(&txt);
+            }
+            self.bm25.index_doc(
+                concat2("span:", &s.span_id),
+                s.span_id.clone(),
+                "span",
+                "spans".to_string(),
+                &search_buf,
+            );
+
+            if self.wal_enabled && !self.wal_replaying {
+                let messages = prompt_head_hash
+                    .and_then(|hh| self.reconstruct_conversation(&hex_encode(&hh)).ok());
+                let meta = EdgeSpanMeta {
+                    span_id: Some(s.span_id.clone()),
+                    parent_span_id: s.parent_span_id.clone(),
+                    name: Some(s.name.clone()),
+                    kind: Some(s.kind.clone()),
+                    model: s.model.clone(),
+                    tool_name: s.tool_name.clone(),
+                    tool_args: tool_args_blob.and_then(|b| self.chunks.get_string(&b).ok()),
+                    tool_result: tool_result_blob.and_then(|b| self.chunks.get_string(&b).ok()),
+                    status: Some(s.status.clone()),
+                    error_message: error_blob.and_then(|b| self.chunks.get_string(&b).ok()),
+                    timestamp_ms: s.timestamp_ms,
+                    latency_ms: s.latency_ms,
+                    input_tokens: s.input_tokens,
+                    output_tokens: s.output_tokens,
+                    cost_usd: s.cost_usd,
+                    output_text: output_blob.and_then(|b| self.chunks.get_string(&b).ok()),
+                    attrs: self.resolve_attrs(attrs_blob),
+                };
+                let tail = messages.as_deref().map(|m| (None, m));
+                inserted_spans_for_wal.push(encode_wal_span_payload(
+                    &s.span_id,
+                    &s.trace_id,
+                    s.timestamp_ms,
+                    &meta,
+                    tail,
+                    prompt_head_hash,
+                ));
+            }
+
+            let idx = self.spans.len();
+            self.spans.push(InternalSpan {
+                span_id: s.span_id.clone(),
+                trace_id_str,
+                parent_span_id: s.parent_span_id.clone(),
+                name_id,
+                kind_id,
+                model_id,
+                tool_name_id,
+                tool_args_blob,
+                tool_result_blob,
+                status_id,
+                error_blob,
+                timestamp_ms: s.timestamp_ms,
+                latency_ms: s.latency_ms,
+                input_tokens: s.input_tokens,
+                output_tokens: s.output_tokens,
+                cost_usd: s.cost_usd,
+                prompt_head_hash,
+                output_blob,
+                attrs_blob,
+            });
+            self.trace_spans.entry(s.trace_id.clone()).or_default().push(idx);
+            res.spans_inserted += 1;
+        }
+
+        // LWW conflict resolution for memories (`ingested_at_ms` / `valid_until_ms`)
+        for (src_i, parsed_bh) in validated_memories {
+            let m = &delta.memories[src_i];
+            let content_blob = if let Some(ref txt) = m.content_override {
+                self.chunks.put(txt.as_bytes()).0
+            } else {
+                let bh = parsed_bh.unwrap();
+                self.ensure_blob_recipe_present(bh)?;
+                bh
+            };
+            let should_apply = if let Some(existing) = self.memories.get(&m.id) {
+                if m.ingested_at_ms > existing.ingested_at_ms {
+                    true
+                } else if m.ingested_at_ms == existing.ingested_at_ms {
+                    match (existing.valid_until_ms, m.valid_until_ms) {
+                        (None, Some(_)) => true,
+                        (Some(old_u), Some(new_u)) if new_u > old_u => true,
+                        _ => false,
+                    }
+                } else {
+                    false
+                }
+            } else {
+                true
+            };
+            if !should_apply {
+                continue;
+            }
+            let was_existing = self.memories.contains_key(&m.id);
+            let vec_hash = m
+                .embedding
+                .as_deref()
+                .map(|emb| self.vector_pool.intern(emb, self.store_exact_f32));
+            let user_id_str = self.strings.intern(&m.user_id);
+            let content_str = self.chunks.get_string(&content_blob).unwrap_or_default();
+            self.bm25.index_doc(
+                concat2("mem:", &m.id),
+                m.id.clone(),
+                "memory",
+                concat2("mem:", &m.user_id),
+                &content_str,
+            );
+            self.memories.insert(
+                m.id.clone(),
+                InternalMemory {
+                    id: m.id.clone(),
+                    user_id_str,
+                    content_blob,
+                    vec_hash,
+                    valid_from_ms: m.valid_from_ms,
+                    valid_until_ms: m.valid_until_ms,
+                    ingested_at_ms: m.ingested_at_ms,
+                    importance: m.importance.clamp(0.0, 1.0),
+                },
+            );
+            if self.wal_enabled && !self.wal_replaying {
+                let mut p = Vec::with_capacity(64 + content_str.len());
+                write_str(&mut p, &m.id);
+                write_str(&mut p, &m.user_id);
+                write_str(&mut p, &content_str);
+                if let Some(ref emb) = m.embedding {
+                    p.push(1u8);
+                    write_f32_slice(&mut p, emb);
+                } else {
+                    p.push(0u8);
+                }
+                v_enc(m.valid_from_ms, &mut p);
+                v_enc(m.ingested_at_ms, &mut p);
+                p.extend_from_slice(&m.importance.clamp(0.0, 1.0).to_le_bytes());
+                self.append_wal_frame(WAL_OP_REMEMBER, &p)?;
+                if let Some(vu) = m.valid_until_ms {
+                    let mut pi = Vec::with_capacity(16 + m.id.len());
+                    write_str(&mut pi, &m.id);
+                    v_enc(vu, &mut pi);
+                    self.append_wal_frame(WAL_OP_INVALIDATE_MEMORY, &pi)?;
+                }
+            }
+            if was_existing {
+                res.memories_updated += 1;
+            } else {
+                res.memories_inserted += 1;
+            }
+        }
+
+        for e in &delta.memory_edges {
+            if self.add_memory_edge_checked(&e.from_id, &e.relation, &e.to_id)? {
+                res.edges_inserted += 1;
+            }
+        }
+
+        // Persist synced spans to WAL when WAL mode is active
+        for p in inserted_spans_for_wal {
+            self.append_wal_frame(WAL_OP_INGEST_SPAN, &p)?;
+        }
+
+        self.next_seq = self.next_seq.max(delta.sync_seq);
+        Ok(res)
+    }
+
+    #[inline(never)]
+    fn node_to_sync(&self, h: [u8; 32], n: &MerkleNode) -> EdgeSyncMerkleNode {
+        EdgeSyncMerkleNode {
+            hash: hex_encode(&h),
+            parent: n.parent.as_ref().map(|x| hex_encode(x)),
+            depth: n.depth,
+            role: self.strings.resolve(n.role_id).to_string(),
+            content_blob: hex_encode(&n.content_blob),
+            raw_len: n.raw_len,
+            token_est: n.token_est,
+        }
+    }
+
+    #[inline(never)]
+    fn span_to_sync(
+        &self,
+        s: &InternalSpan,
+        referenced_blobs: &mut HashSet<[u8; 32]>,
+    ) -> EdgeSyncSpan {
+        for b in [
+            s.tool_args_blob,
+            s.tool_result_blob,
+            s.error_blob,
+            s.output_blob,
+            s.attrs_blob,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            referenced_blobs.insert(b);
+        }
+        EdgeSyncSpan {
+            span_id: s.span_id.clone(),
+            trace_id: self.strings.resolve(s.trace_id_str).to_string(),
+            parent_span_id: s.parent_span_id.clone(),
+            name: self.strings.resolve(s.name_id).to_string(),
+            kind: self.strings.resolve(s.kind_id).to_string(),
+            model: s.model_id.map(|id| self.strings.resolve(id).to_string()),
+            tool_name: s.tool_name_id.map(|id| self.strings.resolve(id).to_string()),
+            tool_args_blob: s.tool_args_blob.as_ref().map(|x| hex_encode(x)),
+            tool_result_blob: s.tool_result_blob.as_ref().map(|x| hex_encode(x)),
+            status: self.strings.resolve(s.status_id).to_string(),
+            error_blob: s.error_blob.as_ref().map(|x| hex_encode(x)),
+            timestamp_ms: s.timestamp_ms,
+            latency_ms: s.latency_ms,
+            input_tokens: s.input_tokens,
+            output_tokens: s.output_tokens,
+            cost_usd: s.cost_usd,
+            prompt_head_hash: s.prompt_head_hash.as_ref().map(|x| hex_encode(x)),
+            output_blob: s.output_blob.as_ref().map(|x| hex_encode(x)),
+            attrs_blob: s.attrs_blob.as_ref().map(|x| hex_encode(x)),
+        }
+    }
+
+    #[inline(never)]
+    fn memory_to_sync(&self, m: &InternalMemory) -> EdgeSyncMemory {
+        EdgeSyncMemory {
+            id: m.id.clone(),
+            user_id: self.strings.resolve(m.user_id_str).to_string(),
+            content_blob: hex_encode(&m.content_blob),
+            content_override: None,
+            embedding: m
+                .vec_hash
+                .and_then(|vh| self.vector_pool.get(&vh).map(StoredVector::decode_f32)),
+            valid_from_ms: m.valid_from_ms,
+            valid_until_ms: m.valid_until_ms,
+            ingested_at_ms: m.ingested_at_ms,
+            importance: m.importance,
+        }
+    }
+
+    #[inline(never)]
+    fn collect_sync_blobs(
+        &self,
+        shipped_chunks: &HashSet<[u8; 32]>,
+        referenced_blobs: &HashSet<[u8; 32]>,
+    ) -> Vec<EdgeSyncBlob> {
+        let mut blob_keys: Vec<&[u8; 32]> = self.chunks.blobs.keys().collect();
+        heapsort_ord(&mut blob_keys);
+        let mut blobs = Vec::new();
+        for k in blob_keys {
+            if blobs.len() >= MAX_SYNC_DELTA_ITEMS {
+                break;
+            }
+            let b = &self.chunks.blobs[k];
+            let has_new_chunk = b.chunk_hashes.iter().any(|ch| shipped_chunks.contains(ch));
+            let is_referenced_multichunk = b.chunk_hashes.len() > 1 && referenced_blobs.contains(k);
+            if has_new_chunk || is_referenced_multichunk {
+                blobs.push(EdgeSyncBlob {
+                    hash: hex_encode(k),
+                    raw_len: b.raw_len,
+                    chunk_hashes: b.chunk_hashes.iter().map(|x| hex_encode(x)).collect(),
+                });
+            }
+        }
+        blobs
+    }
+
+    // ── 13. Content-Defined Prolly-Tree `O(d log N)` Set Reconciliation ──────────────────────────
+
+    #[inline(never)]
+    fn canonical_span_hash(&self, s: &InternalSpan) -> [u8; 32] {
+        let mut h = Blake3Hasher::new();
+        h.update(b"TEDG-PSPAN\0");
+        hash_len_str(&mut h, &s.span_id);
+        hash_len_str(&mut h, self.strings.resolve(s.trace_id_str));
+        hash_opt_str(&mut h, s.parent_span_id.as_deref());
+        hash_len_str(&mut h, self.strings.resolve(s.name_id));
+        hash_len_str(&mut h, self.strings.resolve(s.kind_id));
+        hash_opt_str(&mut h, s.model_id.map(|id| self.strings.resolve(id)));
+        hash_opt_str(&mut h, s.tool_name_id.map(|id| self.strings.resolve(id)));
+        hash_opt_hash(&mut h, s.tool_args_blob);
+        hash_opt_hash(&mut h, s.tool_result_blob);
+        hash_len_str(&mut h, self.strings.resolve(s.status_id));
+        hash_opt_hash(&mut h, s.error_blob);
+        h.update(&s.timestamp_ms.to_le_bytes());
+        h.update(&canon_f64_bits(s.latency_ms).to_le_bytes());
+        h.update(&s.input_tokens.to_le_bytes());
+        h.update(&s.output_tokens.to_le_bytes());
+        h.update(&canon_f64_bits(s.cost_usd).to_le_bytes());
+        hash_opt_hash(&mut h, s.prompt_head_hash);
+        hash_opt_hash(&mut h, s.output_blob);
+        hash_opt_hash(&mut h, s.attrs_blob);
+        h.finalize()
+    }
+
+    #[inline(never)]
+    fn canonical_memory_hash(
+        &self,
+        m: &InternalMemory,
+        out_edges: &[(&str, &str, &str)],
+    ) -> [u8; 32] {
+        let mut h = Blake3Hasher::new();
+        h.update(b"TEDG-PMEM\0");
+        hash_len_str(&mut h, &m.id);
+        hash_len_str(&mut h, self.strings.resolve(m.user_id_str));
+        h.update(&m.content_blob);
+        if let Some(vh) = m.vec_hash {
+            h.update(&[1u8]);
+            let dim = self.vector_pool.get(&vh).map_or(0u32, |sv| sv.dim);
+            h.update(&dim.to_le_bytes());
+        } else {
+            h.update(&[0u8]);
+        }
+        h.update(&m.valid_from_ms.to_le_bytes());
+        if let Some(vu) = m.valid_until_ms {
+            h.update(&[1u8]);
+            h.update(&vu.to_le_bytes());
+        } else {
+            h.update(&[0u8]);
+        }
+        h.update(&m.ingested_at_ms.to_le_bytes());
+        h.update(&canon_f32_bits(m.importance.clamp(0.0, 1.0)).to_le_bytes());
+        h.update(&(out_edges.len() as u32).to_le_bytes());
+        for &(_, rel, to_id) in out_edges {
+            hash_len_str(&mut h, rel);
+            hash_len_str(&mut h, to_id);
+        }
+        h.finalize()
+    }
+
+    /// Build the deterministic BLAKE3 Prolly-Tree across all 4 sync namespaces
+    /// (`chunk:<hex>`, `node:<hex>`, `span:<id>`, `mem:<id>`).
+    #[inline(never)]
+    pub fn prolly_sync_tree(&self) -> ProllySyncTree {
+        let total = self.chunks.chunks.len()
+            + self.merkle_nodes.len()
+            + self.spans.len()
+            + self.memories.len();
+        let mut entries: Vec<(String, [u8; 32])> = Vec::with_capacity(total);
+
+        for &h in self.chunks.chunks.keys() {
+            let mut k = String::with_capacity(70);
+            k.push_str("chunk:");
+            k.push_str(&hex_encode(&h));
+            entries.push((k, h));
+        }
+        for &h in self.merkle_nodes.keys() {
+            let mut k = String::with_capacity(69);
+            k.push_str("node:");
+            k.push_str(&hex_encode(&h));
+            entries.push((k, h));
+        }
+        for s in &self.spans {
+            let mut k = String::with_capacity(5 + s.span_id.len());
+            k.push_str("span:");
+            k.push_str(&s.span_id);
+            entries.push((k, self.canonical_span_hash(s)));
+        }
+
+        // Flat sorted edge slice merged in O(M + E log E) with BTreeMap `self.memories`
+        let mut sorted_edges: Vec<(&str, &str, &str)> = self
+            .memory_edges
+            .iter()
+            .map(|e| (e.from_id.as_str(), self.strings.resolve(e.relation_id), e.to_id.as_str()))
+            .collect();
+        heapsort_by(&mut sorted_edges, |a, b| a.cmp(b));
+        sorted_edges.dedup();
+        let mut mem_keys: Vec<&str> = self.memories.keys().map(String::as_str).collect();
+        heapsort_ord(&mut mem_keys);
+        let mut edge_pos = 0usize;
+        for mk in mem_keys {
+            let m = &self.memories[mk];
+            while edge_pos < sorted_edges.len() && sorted_edges[edge_pos].0 < m.id.as_str() {
+                edge_pos += 1;
+            }
+            let edge_start = edge_pos;
+            while edge_pos < sorted_edges.len() && sorted_edges[edge_pos].0 == m.id.as_str() {
+                edge_pos += 1;
+            }
+            let mut k = String::with_capacity(4 + m.id.len());
+            k.push_str("mem:");
+            k.push_str(&m.id);
+            entries.push((k, self.canonical_memory_hash(m, &sorted_edges[edge_start..edge_pos])));
+        }
+
+        ProllySyncTree::from_entries(entries)
+    }
+
+    /// Return the compact `< 1 KiB` Prolly-Tree root summary (`root_hash`, `height`,
+    /// `total_items`, and top-level children) for initiating `O(d log N)` reconciliation.
+    pub fn prolly_sync_summary(&self) -> ProllySyncSummary {
+        self.prolly_sync_tree().summary()
+    }
+
+    /// Return bounded children (for internal nodes) or leaf entries (for leaf nodes) matching
+    /// `parent_hashes`. Unknown hashes are ignored and batch/response counts are strictly bounded.
+    pub fn prolly_children_for_hashes(&self, parent_hashes: &[[u8; 32]]) -> Vec<ProllyNodeDetail> {
+        self.prolly_sync_tree().children_for_hashes(parent_hashes)
+    }
+
+    /// Exact multi-round `O(d log N)` set reconciliation driver between two Prolly-Trees.
+    pub fn prolly_reconcile_diff(
+        local: &ProllySyncTree,
+        remote: &ProllySyncTree,
+    ) -> ProllyDiffStats {
+        prolly_reconcile_diff(local, remote)
+    }
+
+    /// Emit a standard cryptographically verified `EdgeSyncDelta` containing ONLY the exact
+    /// requested keys (`chunk:<hex>`, `node:<hex>`, `span:<id>`, `mem:<id>`), seamlessly
+    /// compatible with `apply_sync_delta`.
+    #[inline(never)]
+    pub fn build_sync_delta_for_keys(&self, needed_keys: &[String]) -> EdgeSyncDelta {
+        let mut req_chunks: HashSet<[u8; 32]> = HashSet::new();
+        let mut req_nodes: HashSet<[u8; 32]> = HashSet::new();
+        let mut req_spans: HashSet<String> = HashSet::new();
+        let mut req_mems: HashSet<String> = HashSet::new();
+
+        for key in needed_keys {
+            if let Some(hex) = key.strip_prefix("chunk:") {
+                if let Ok(h) = parse_hash32(hex) {
+                    req_chunks.insert(h);
+                }
+            } else if let Some(hex) = key.strip_prefix("node:") {
+                if let Ok(h) = parse_hash32(hex) {
+                    req_nodes.insert(h);
+                }
+            } else if let Some(sid) = key.strip_prefix("span:") {
+                req_spans.insert(sid.to_string());
+            } else if let Some(mid) = key.strip_prefix("mem:") {
+                req_mems.insert(mid.to_string());
+            }
+        }
+
+        // 1. Requested chunks (still LZ4-compressed — zero re-compression!)
+        let mut chunk_keys: Vec<&[u8; 32]> = self
+            .chunks
+            .chunks
+            .keys()
+            .filter(|h| req_chunks.contains(*h))
+            .collect();
+        heapsort_ord(&mut chunk_keys);
+        chunk_keys.truncate(MAX_SYNC_DELTA_ITEMS);
+        let mut shipped_chunks: HashSet<[u8; 32]> = HashSet::with_capacity(chunk_keys.len());
+        let mut chunks = Vec::with_capacity(chunk_keys.len());
+        for k in chunk_keys {
+            let c = &self.chunks.chunks[k];
+            shipped_chunks.insert(*k);
+            chunks.push(EdgeSyncChunk {
+                hash: hex_encode(k),
+                raw_len: c.raw_len,
+                lz4_bytes: c.compressed.clone(),
+            });
+        }
+
+        // 2. Requested Merkle nodes (sorted parent-before-child by `(depth, hash)`)
+        let mut node_list: Vec<([u8; 32], &MerkleNode)> = req_nodes
+            .into_iter()
+            .filter_map(|h| self.merkle_nodes.get(&h).map(|n| (h, n)))
+            .collect();
+        sort_sync_merkle_nodes(&mut node_list);
+        node_list.truncate(MAX_SYNC_DELTA_ITEMS);
+        let mut referenced_blobs: HashSet<[u8; 32]> = HashSet::new();
+        let mut merkle_nodes = Vec::with_capacity(node_list.len());
+        for (h, n) in node_list {
+            referenced_blobs.insert(n.content_blob);
+            merkle_nodes.push(self.node_to_sync(h, n));
+        }
+
+        // 3. Requested spans (deduping duplicate `span_id` if present)
+        let mut spans = Vec::new();
+        if !req_spans.is_empty() {
+            let mut emitted: HashSet<String> = HashSet::with_capacity(req_spans.len());
+            for s in &self.spans {
+                if spans.len() >= MAX_SYNC_DELTA_ITEMS {
+                    break;
+                }
+                if req_spans.contains(&s.span_id) && emitted.insert(s.span_id.clone()) {
+                    spans.push(self.span_to_sync(s, &mut referenced_blobs));
+                }
+            }
+        }
+
+        // 4. Requested memories + incident knowledge-graph edges
+        let mut memories = Vec::new();
+        if !req_mems.is_empty() {
+            for m in self.memories.values() {
+                if memories.len() >= MAX_SYNC_DELTA_ITEMS {
+                    break;
+                }
+                if req_mems.contains(&m.id) {
+                    referenced_blobs.insert(m.content_blob);
+                    memories.push(self.memory_to_sync(m));
+                }
+            }
+        }
+        let mut memory_edges = Vec::new();
+        if !req_mems.is_empty() {
+            for e in &self.memory_edges {
+                if memory_edges.len() >= MAX_SYNC_DELTA_ITEMS {
+                    break;
+                }
+                if req_mems.contains(&e.from_id) || req_mems.contains(&e.to_id) {
+                    memory_edges.push(EdgeMemoryEdge {
+                        from_id: e.from_id.clone(),
+                        relation: self.strings.resolve(e.relation_id).to_string(),
+                        to_id: e.to_id.clone(),
+                    });
+                }
+            }
+        }
+
+        // 5. Blob recipes covering newly shipped chunks or multi-chunk blobs referenced by items
+        let blobs = self.collect_sync_blobs(&shipped_chunks, &referenced_blobs);
+
+        EdgeSyncDelta {
+            sync_seq: self.next_seq,
+            from_span_count: 0,
+            chunks,
+            blobs,
+            merkle_nodes,
+            spans,
+            memories,
+            memory_edges,
+        }
+    }
+
+    // ── 13. Context-Compaction Ledger, Dropped-Entity Forensics & Prolly Compaction Sync ───────
+
+    /// Borrow the embedded [`EdgeCompactionLedger`].
+    pub fn compaction_ledger(&self) -> &EdgeCompactionLedger {
+        &self.compaction_ledger
+    }
+
+    /// Mutably borrow the embedded [`EdgeCompactionLedger`].
+    pub fn compaction_ledger_mut(&mut self) -> &mut EdgeCompactionLedger {
+        &mut self.compaction_ledger
+    }
+
+    fn resolve_compaction_tenant<'a>(&'a self, trace_id: &str) -> &'a str {
+        self.compaction_ledger
+            .trace_owners()
+            .get(trace_id)
+            .map(String::as_str)
+            .unwrap_or("default")
+    }
+
+    /// Append a content-addressed conversation turn into the embedded compaction ledger
+    /// and persist via micro-WAL (`TEDW`/`TEWE`) when WAL recording is enabled.
+    pub fn record_compaction_turn(
+        &mut self,
+        trace_id: &str,
+        tenant_id: &str,
+        parent_hash: Option<[u8; 32]>,
+        role: &str,
+        content: &str,
+        tool_name: Option<&str>,
+    ) -> Result<[u8; 32]> {
+        let h = self.compaction_ledger.append_turn(
+            trace_id,
+            tenant_id,
+            parent_hash,
+            role,
+            content,
+            tool_name,
+        )?;
+        if self.wal_enabled && !self.wal_replaying {
+            let mut p = Vec::with_capacity(64 + trace_id.len() + tenant_id.len() + content.len());
+            write_str(&mut p, trace_id);
+            write_str(&mut p, tenant_id);
+            write_opt_hash(&mut p, parent_hash);
+            write_str(&mut p, role);
+            write_str(&mut p, content);
+            write_opt_str(&mut p, tool_name);
+            self.append_wal_frame(WAL_OP_COMPACTION_TURN, &p)?;
+        }
+        Ok(h)
+    }
+
+    /// Record a validated, cycle-free compaction edge into the embedded compaction ledger
+    /// and persist via micro-WAL (`TEDW`/`TEWE`) when WAL recording is enabled.
+    pub fn record_compaction_edge(
+        &mut self,
+        record: EdgeCompactionRecord,
+    ) -> Result<EdgeCompactionRecord> {
+        let saved = self.compaction_ledger.record_compaction(record)?;
+        if self.wal_enabled && !self.wal_replaying {
+            let mut p = Vec::with_capacity(128 + saved.compacted_turn_hashes.len() * 32);
+            saved.encode_into(&mut p)?;
+            self.append_wal_frame(WAL_OP_COMPACTION_EDGE, &p)?;
+        }
+        Ok(saved)
+    }
+
+    /// Explicitly update the latest head hash for `(trace_id, tenant_id)` in the compaction
+    /// ledger and persist via micro-WAL (`TEDW`/`TEWE`) when WAL recording is enabled.
+    pub fn record_compaction_head(
+        &mut self,
+        trace_id: &str,
+        tenant_id: &str,
+        head: [u8; 32],
+    ) -> Result<()> {
+        self.compaction_ledger
+            .record_trace_head(trace_id, tenant_id, head)?;
+        if self.wal_enabled && !self.wal_replaying {
+            let mut p = Vec::with_capacity(48 + trace_id.len() + tenant_id.len());
+            write_str(&mut p, trace_id);
+            write_str(&mut p, tenant_id);
+            p.extend_from_slice(&head);
+            self.append_wal_frame(WAL_OP_COMPACTION_HEAD, &p)?;
+        }
+        Ok(())
+    }
+
+    /// Record a compaction turn, compaction edge, or trace head from a JSON request string.
+    #[inline(never)]
+    pub fn record_compaction_json(&mut self, req_json: &str) -> Result<String> {
+        let val = json::parse(req_json)?;
+        Ok(self.record_compaction_val(&val)?.to_canonical_string())
+    }
+
+    #[inline(never)]
+    pub(crate) fn record_compaction_val(&mut self, val: &JsonValue) -> Result<JsonValue> {
+        let obj = val
+            .as_object()
+            .ok_or_else(|| inv_arg("compaction request must be a JSON object"))?;
+        let trace_id = val
+            .get("trace_id")
+            .and_then(JsonValue::as_str)
+            .ok_or_else(|| inv_arg("trace_id"))?;
+        let tenant_id = val
+            .get("tenant_id")
+            .and_then(JsonValue::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("default");
+        let kind = val.get("kind").and_then(JsonValue::as_str).unwrap_or_else(|| {
+            if obj.contains_key("compacted_turn_hashes") {
+                "edge"
+            } else if obj.contains_key("head_hash") && !obj.contains_key("content") {
+                "head"
+            } else {
+                "turn"
+            }
+        });
+        match kind {
+            "turn" => {
+                let role = val.get("role").and_then(JsonValue::as_str).unwrap_or("user");
+                let content = val
+                    .get("content")
+                    .and_then(JsonValue::as_str)
+                    .ok_or_else(|| inv_arg("content"))?;
+                let parent_hash = j_opt_hash32(val, "parent_hash")?;
+                let tool_name = val.get("tool_name").and_then(JsonValue::as_str);
+                let h = self.record_compaction_turn(
+                    trace_id,
+                    tenant_id,
+                    parent_hash,
+                    role,
+                    content,
+                    tool_name,
+                )?;
+                let approx_tokens = self
+                    .compaction_ledger
+                    .get_turn(&h)
+                    .map_or(0, |t| t.approx_tokens);
+                let mut m = BTreeMap::new();
+                j_str(&mut m, "kind", "turn");
+                j_str(&mut m, "trace_id", trace_id);
+                j_str(&mut m, "tenant_id", tenant_id);
+                j_str(&mut m, "turn_hash", &hex_encode(&h));
+                m.insert(
+                    "parent_hash".into(),
+                    parent_hash.map_or(JsonValue::Null, |p| JsonValue::String(hex_encode(&p))),
+                );
+                j_int(&mut m, "approx_tokens", approx_tokens as i64);
+                Ok(JsonValue::Object(m))
+            }
+            "edge" => self.record_compaction_edge_val(val, obj, trace_id, tenant_id),
+            "head" => {
+                let head_str = val
+                    .get("head_hash")
+                    .and_then(JsonValue::as_str)
+                    .ok_or_else(|| inv_arg("head_hash"))?;
+                let head = parse_hash32(head_str)?;
+                self.record_compaction_head(trace_id, tenant_id, head)?;
+                let mut m = BTreeMap::new();
+                j_str(&mut m, "kind", "head");
+                j_str(&mut m, "trace_id", trace_id);
+                j_str(&mut m, "tenant_id", tenant_id);
+                j_str(&mut m, "head_hash", &hex_encode(&head));
+                Ok(JsonValue::Object(m))
+            }
+            _ => Err(inv_arg("unsupported compaction record kind")),
+        }
+    }
+
+    #[inline(never)]
+    fn record_compaction_edge_val(
+        &mut self,
+        val: &JsonValue,
+        obj: &BTreeMap<String, JsonValue>,
+        trace_id: &str,
+        tenant_id: &str,
+    ) -> Result<JsonValue> {
+        let arr = obj
+            .get("compacted_turn_hashes")
+            .and_then(JsonValue::as_array)
+            .ok_or_else(|| inv_arg("missing 'compacted_turn_hashes'"))?;
+        let mut compacted = Vec::with_capacity(arr.len().min(MAX_INITIAL_CAPACITY));
+        for item in arr {
+            let s = item
+                .as_str()
+                .ok_or_else(|| inv_arg("compacted_turn_hashes must be hex strings"))?;
+            compacted.push(parse_hash32(s)?);
+        }
+        if compacted.is_empty() {
+            return Err(inv_arg("compacted_turn_hashes must not be empty"));
+        }
+        let pre_head =
+            j_opt_hash32(val, "pre_compaction_head")?.unwrap_or(*compacted.last().unwrap());
+
+        // Atomic pre-computation: compute summary hash & validate BOTH summary turn and edge
+        // BEFORE mutating `compaction_ledger` or writing any WAL frames!
+        let pending_summary: Option<(Option<[u8; 32]>, &str, &str, EdgeTurn)>;
+        let summary_hash = if let Some(sh) = j_opt_hash32(val, "summary_node_hash")? {
+            pending_summary = None;
+            sh
+        } else if let Some(summary_content) = val.get("summary_content").and_then(JsonValue::as_str)
+        {
+            let s_parent = j_opt_hash32(val, "summary_parent_hash")?;
+            let s_role = val
+                .get("summary_role")
+                .and_then(JsonValue::as_str)
+                .unwrap_or("system");
+            let turn = EdgeTurn::new(s_parent, s_role, summary_content, None);
+            let sh = turn.turn_hash;
+            self.compaction_ledger.validate_append_turn(
+                trace_id,
+                tenant_id,
+                s_parent,
+                summary_content,
+                &sh,
+            )?;
+            pending_summary = Some((s_parent, s_role, summary_content, turn));
+            sh
+        } else {
+            return Err(inv_arg("missing 'summary_node_hash' or 'summary_content'"));
+        };
+        let post_first = j_opt_hash32(val, "post_compaction_first_hash")?;
+        let compaction_seq = match j_strict_opt_u32(val, "compaction_seq")? {
+            Some(v) => v,
+            None => self
+                .compaction_ledger
+                .edges_for_trace(trace_id, tenant_id)
+                .map_or(0, |v| v.len() as u32)
+                .saturating_add(1),
+        };
+        let pre_tokens = match j_strict_opt_u64(val, "pre_tokens")? {
+            Some(v) => v,
+            None => compacted
+                .iter()
+                .filter_map(|h| self.compaction_ledger.get_turn(h))
+                .map(|t| t.approx_tokens as u64)
+                .sum(),
+        };
+        let summary_tokens = match j_strict_opt_u64(val, "summary_tokens")? {
+            Some(v) => v,
+            None => pending_summary
+                .as_ref()
+                .map(|(_, _, _, t)| t.approx_tokens as u64)
+                .or_else(|| {
+                    self.compaction_ledger
+                        .get_turn(&summary_hash)
+                        .map(|t| t.approx_tokens as u64)
+                })
+                .unwrap_or(0),
+        };
+        let timestamp_ns = j_strict_opt_i64(val, "timestamp_ns")?.unwrap_or(0);
+        let strategy = val
+            .get("strategy")
+            .and_then(JsonValue::as_str)
+            .unwrap_or("sliding_summary")
+            .to_string();
+        let mut metadata = BTreeMap::new();
+        if let Some(mo) = obj.get("metadata").and_then(JsonValue::as_object) {
+            for (k, v) in mo {
+                if let Some(sv) = v.as_str() {
+                    metadata.insert(k.clone(), sv.to_string());
+                }
+            }
+        }
+        let rec = EdgeCompactionRecord::new(
+            trace_id.to_string(),
+            tenant_id.to_string(),
+            compaction_seq,
+            pre_head,
+            compacted,
+            summary_hash,
+            post_first,
+            pre_tokens,
+            summary_tokens,
+            timestamp_ns,
+            strategy,
+            metadata,
+        );
+        // Validate the entire edge BEFORE committing the optional summary turn!
+        let (validated_rec, _) = self
+            .compaction_ledger
+            .validate_compaction_record(rec, pending_summary.is_some())?;
+        if let Some((s_parent, s_role, summary_content, _)) = pending_summary {
+            let _ = self.record_compaction_turn(
+                trace_id,
+                tenant_id,
+                s_parent,
+                s_role,
+                summary_content,
+                None,
+            )?;
+        }
+        let saved = self.record_compaction_edge(validated_rec)?;
+        let mut out = match saved.to_json() {
+            JsonValue::Object(m) => m,
+            _ => BTreeMap::new(),
+        };
+        j_str(&mut out, "kind", "edge");
+        Ok(JsonValue::Object(out))
+    }
+
+    /// Rehydrate a compacted trace in `"exact_llm"`, `"full_lossless"`, or `"at_turn:<n>"` mode.
+    #[inline(never)]
+    pub fn rehydrate_compaction_json(&self, trace_id: &str, mode: &str) -> Result<String> {
+        Ok(self
+            .rehydrate_compaction_val(trace_id, mode)?
+            .to_canonical_string())
+    }
+
+    #[inline(never)]
+    pub(crate) fn rehydrate_compaction_val(&self, trace_id: &str, mode: &str) -> Result<JsonValue> {
+        let tenant = self.resolve_compaction_tenant(trace_id);
+        self.rehydrate_compaction_for_tenant_val(trace_id, tenant, mode)
+    }
+
+    /// Rehydrate a compacted trace with an explicit tenant isolation check.
+    #[inline(never)]
+    pub fn rehydrate_compaction_for_tenant_json(
+        &self,
+        trace_id: &str,
+        tenant_id: &str,
+        mode: &str,
+    ) -> Result<String> {
+        Ok(self
+            .rehydrate_compaction_for_tenant_val(trace_id, tenant_id, mode)?
+            .to_canonical_string())
+    }
+
+    #[inline(never)]
+    pub(crate) fn rehydrate_compaction_for_tenant_val(
+        &self,
+        trace_id: &str,
+        tenant_id: &str,
+        mode: &str,
+    ) -> Result<JsonValue> {
+        if trace_id.trim().is_empty() {
+            return Err(inv_arg("trace_id must not be empty"));
+        }
+        if trace_id.len() > 65_536 {
+            return Err(too_large("trace_id exceeds maximum length"));
+        }
+        let parsed_mode = parse_rehydrate_mode(mode)?;
+        let traj = self
+            .compaction_ledger
+            .rehydrate(trace_id, tenant_id, parsed_mode)?;
+        Ok(traj.to_json())
+    }
+
+    /// Analyze dropped-entity / fact recall forensics across all compaction edges of `trace_id`.
+    #[inline(never)]
+    pub fn analyze_compaction_json(&self, trace_id: &str) -> Result<String> {
+        Ok(self.analyze_compaction_val(trace_id)?.to_canonical_string())
+    }
+
+    #[inline(never)]
+    pub(crate) fn analyze_compaction_val(&self, trace_id: &str) -> Result<JsonValue> {
+        let tenant = self.resolve_compaction_tenant(trace_id);
+        self.analyze_compaction_for_tenant_val(trace_id, tenant)
+    }
+
+    /// Analyze dropped-entity / fact recall forensics for `(trace_id, tenant_id)`.
+    #[inline(never)]
+    pub fn analyze_compaction_for_tenant_json(
+        &self,
+        trace_id: &str,
+        tenant_id: &str,
+    ) -> Result<String> {
+        Ok(self
+            .analyze_compaction_for_tenant_val(trace_id, tenant_id)?
+            .to_canonical_string())
+    }
+
+    #[inline(never)]
+    pub(crate) fn analyze_compaction_for_tenant_val(
+        &self,
+        trace_id: &str,
+        tenant_id: &str,
+    ) -> Result<JsonValue> {
+        if trace_id.trim().is_empty() {
+            return Err(inv_arg("trace_id must not be empty"));
+        }
+        if trace_id.len() > 65_536 {
+            return Err(too_large("trace_id exceeds maximum length"));
+        }
+        let edges = self.compaction_ledger.edges_for_trace(trace_id, tenant_id)?;
+        let recall = self
+            .compaction_ledger
+            .entity_recall_for_trace(trace_id, tenant_id)?;
+        let mut total_pre_tokens = 0u64;
+        let mut total_summary_tokens = 0u64;
+        let mut per_edge = Vec::with_capacity(edges.len());
+        for e in &edges {
+            total_pre_tokens = total_pre_tokens.saturating_add(e.pre_tokens);
+            total_summary_tokens = total_summary_tokens.saturating_add(e.summary_tokens);
+            let mut em = BTreeMap::new();
+            j_str(&mut em, "edge_id", &hex_encode(&e.edge_id));
+            j_int(&mut em, "compaction_seq", e.compaction_seq as i64);
+            j_str(&mut em, "strategy", &e.strategy);
+            j_int(&mut em, "pre_tokens", e.pre_tokens as i64);
+            j_int(&mut em, "summary_tokens", e.summary_tokens as i64);
+            if let Ok(er) = self
+                .compaction_ledger
+                .entity_recall_for_edge(&e.edge_id, tenant_id)
+            {
+                em.insert("entity_recall".into(), er.to_json());
+            }
+            per_edge.push(JsonValue::Object(em));
+        }
+        let compression_ratio = if total_summary_tokens > 0 {
+            total_pre_tokens as f64 / total_summary_tokens as f64
+        } else {
+            1.0
+        };
+        let recall_json = recall.to_json();
+        let mut m = BTreeMap::new();
+        j_str(&mut m, "trace_id", trace_id);
+        j_str(&mut m, "tenant_id", tenant_id);
+        j_int(&mut m, "compaction_count", edges.len() as i64);
+        j_int(&mut m, "total_pre_tokens", total_pre_tokens as i64);
+        j_int(&mut m, "total_summary_tokens", total_summary_tokens as i64);
+        j_f64(&mut m, "compression_ratio", compression_ratio);
+        j_int(&mut m, "total_pre_entities", recall.total_pre_entities as i64);
+        j_f64(
+            &mut m,
+            "entity_retention_ratio",
+            recall.entity_retention_ratio,
+        );
+        j_f64(&mut m, "entity_drop_rate", recall.entity_drop_rate);
+        if let Some(p) = recall_json.get("preserved_entities") {
+            m.insert("preserved_entities".into(), p.clone());
+        }
+        if let Some(d) = recall_json.get("dropped_entities") {
+            m.insert("dropped_entities".into(), d.clone());
+        }
+        m.insert("entity_recall".into(), recall_json);
+        m.insert("per_edge".into(), JsonValue::Array(per_edge));
+        j_str(
+            &mut m,
+            "prolly_root_hash",
+            &hex_encode(&self.compaction_prolly_root_hash()),
+        );
+        Ok(JsonValue::Object(m))
+    }
+
+    /// Return deterministic Prolly-Tree `(key, hash)` entries (`cturn:`, `cedge:`) for compaction sync.
+    pub fn compaction_prolly_entries(&self) -> Vec<(String, [u8; 32])> {
+        self.compaction_ledger.prolly_entries()
+    }
+
+    /// Return the history-independent BLAKE3 Prolly-Tree root digest of the embedded compaction
+    /// ledger (guaranteed identical to `compaction_prolly_summary().root_hash`).
+    pub fn compaction_prolly_root_hash(&self) -> [u8; 32] {
+        ProllySyncTree::from_entries(self.compaction_ledger.prolly_entries()).root_hash()
+    }
+
+    /// Build a compact `< 1 KiB` Prolly-Tree root summary over the compaction ledger namespaces.
+    pub fn compaction_prolly_summary(&self) -> ProllySyncSummary {
+        ProllySyncTree::from_entries(self.compaction_ledger.prolly_entries()).summary()
+    }
+
+    /// Export a CRC32C-verified `TECL` compaction sync delta for peer-to-peer / cloud sync.
+    pub fn export_compaction_sync_delta(&self) -> Result<Vec<u8>> {
+        self.compaction_ledger.encode_binary()
+    }
+
+    /// Verify and idempotently merge a `TECL` compaction sync delta into this database,
+    /// persisting newly merged records via micro-WAL (`TEDW`/`TEWE`) when WAL is enabled.
+    pub fn apply_compaction_sync_delta(&mut self, delta_bytes: &[u8]) -> Result<usize> {
+        let incoming = EdgeCompactionLedger::decode_binary(delta_bytes)?;
+        let merged = self.compaction_ledger.merge_delta(&incoming)?;
+        if merged > 0 && self.wal_enabled && !self.wal_replaying {
+            self.append_wal_frame(WAL_OP_COMPACTION_DELTA, delta_bytes)?;
+        }
+        Ok(merged)
+    }
+
+    // ── 14. Tesla Shadow-Mode Flight-Data-Recorder & Priority LTE Upload Queue ───────────────────
+
+    /// Borrow the embedded [`EdgeFlightRecorder`].
+    pub fn flight_recorder(&self) -> &EdgeFlightRecorder {
+        &self.flight_recorder
+    }
+
+    /// Mutably borrow the embedded [`EdgeFlightRecorder`].
+    pub fn flight_recorder_mut(&mut self) -> &mut EdgeFlightRecorder {
+        &mut self.flight_recorder
+    }
+
+    /// Reconfigure ring-buffer memory and duration limits on the embedded flight recorder
+    /// in-place while preserving active ring frames, armed clips, upload queue, encryption key,
+    /// policy high-water marks, and deployed trigger policy.
+    #[inline(never)]
+    pub fn configure_flight_recorder(
+        &mut self,
+        max_ring_bytes: usize,
+        max_ring_duration_ms: i64,
+    ) -> Result<()> {
+        let mut cfg = self.flight_recorder.config().clone();
+        cfg.max_ring_bytes = max_ring_bytes;
+        cfg.max_ring_duration_ms = max_ring_duration_ms;
+        self.configure_flight_recorder_config(cfg)
+    }
+
+    /// Update the embedded flight recorder configuration in-place (automatically inheriting the DB's
+    /// active XChaCha20-Poly1305 encryption key when `config.encryption_key` is `None`),
+    /// preserving ring frames, pending clips, upload queue, acked IDs, and anti-rollback state.
+    #[inline(never)]
+    pub fn configure_flight_recorder_config(
+        &mut self,
+        mut config: FlightRecorderConfig,
+    ) -> Result<()> {
+        if config.encryption_key.is_none()
+            && let Some(ref db_key) = self.encryption_key
+        {
+            config.encryption_key = Some(FlightEncryptionKey::from_bytes(*db_key.0));
+        }
+        self.flight_recorder.update_config(config)
+    }
+
+    /// Configure mandatory OTA fleet policy authentication (`PolicyAuthMode::HybridPqPublicKey`
+    /// or `PolicyAuthMode::HmacSharedSecret`) for [`Self::deploy_flight_trigger_policy_json`].
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn set_flight_policy_auth(&mut self, auth: Option<PolicyAuthMode>) {
+        self.flight_policy_auth = auth.map(Box::new);
+    }
+
+    /// Pin a symmetric HMAC-SHA256 shared key (minimum 16 bytes) for verifying OTA trigger policies.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn set_flight_policy_hmac_secret(&mut self, secret: Vec<u8>) -> Result<()> {
+        if secret.len() < MIN_FLEET_SIGNING_KEY_BYTES {
+            return Err(inv_arg("fleet policy HMAC secret must be at least 16 bytes"));
+        }
+        self.flight_policy_auth = Some(Box::new(PolicyAuthMode::HmacSharedSecret(secret)));
+        Ok(())
+    }
+
+    /// Pin an asymmetric Hybrid Post-Quantum (`ML-DSA-65 + Ed25519`) public verifying key for
+    /// verifying OTA trigger policies without any shared secret on the edge device.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn set_flight_policy_hybrid_pq_verifying_key(&mut self, vk: HybridPqVerifyingKey) {
+        self.flight_policy_auth = Some(Box::new(PolicyAuthMode::HybridPqPublicKey(vk)));
+    }
+
+    /// Return the currently configured OTA fleet policy authentication mode, if any.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn flight_policy_auth(&self) -> Option<&PolicyAuthMode> {
+        self.flight_policy_auth.as_deref()
+    }
+
+    /// Hot-deploy a versioned, BLAKE3-verified fleet trigger policy from JSON.
+    #[inline(never)]
+    pub fn deploy_flight_trigger_policy_json(&mut self, policy_json: &str) -> Result<String> {
+        let val = json::parse(policy_json)?;
+        Ok(self
+            .deploy_flight_trigger_policy_val(&val)?
+            .to_canonical_string())
+    }
+
+    #[inline(never)]
+    pub(crate) fn deploy_flight_trigger_policy_val(&mut self, val: &JsonValue) -> Result<JsonValue> {
+        let obj = val
+            .as_object()
+            .ok_or_else(|| inv_arg("flight policy must be a JSON object"))?;
+        let policy_id = j_req_s(val, "policy_id")?;
+        let version = j_strict_opt_u64(val, "version")?
+            .ok_or_else(|| inv_arg("missing integer 'version'"))?;
+        let rules_arr = obj
+            .get("rules")
+            .and_then(JsonValue::as_array)
+            .ok_or_else(|| inv_arg("missing array 'rules'"))?;
+        if rules_arr.len() > MAX_POLICY_RULES {
+            return Err(inv_arg("too many trigger policy rules"));
+        }
+        let mut rules = Vec::with_capacity(rules_arr.len());
+        for item in rules_arr {
+            rules.push(parse_trigger_rule_json(item)?);
+        }
+        let fleet_id_opt = j_strict_opt_str(val, "fleet_id")?;
+        let mut policy = match fleet_id_opt {
+            Some(fid) if !fid.is_empty() => {
+                TriggerPolicy::new_for_fleet(policy_id, fid, version, rules)?
+            }
+            _ => TriggerPolicy::new(policy_id, version, rules)?,
+        };
+        if let Some(hash_hex) = j_strict_opt_str(val, "policy_hash")?.filter(|s| !s.is_empty()) {
+            policy.policy_hash = parse_hash32(hash_hex)?;
+        }
+        let fleet_sig_val = obj
+            .get("fleet_signature")
+            .filter(|v| !matches!(v, JsonValue::Null));
+        let signer_kid_val = obj
+            .get("signer_key_id")
+            .filter(|v| !matches!(v, JsonValue::Null));
+        let hybrid_pq_val = obj
+            .get("hybrid_pq_signature")
+            .filter(|v| !matches!(v, JsonValue::Null));
+
+        // Validate policy integrity, signature authentication, fleet binding, AND anti-rollback
+        // BEFORE applying any config overrides so a rejected policy NEVER mutates config or state!
+        policy.verify_integrity()?;
+        #[cfg(not(target_arch = "wasm32"))]
+        let policy_auth_configured = self.flight_policy_auth.is_some();
+        #[cfg(target_arch = "wasm32")]
+        let policy_auth_configured = false;
+
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(ref auth) = self.flight_policy_auth {
+            if let Some(fid) = fleet_id_opt
+                && !fid.is_empty()
+                && fid != self.flight_recorder.config().fleet_id
+            {
+                return Err(perm_denied(
+                    "policy JSON cannot overwrite flight recorder fleet_id when policy authentication is configured",
+                ));
+            }
+            if let Some(sig_val) = fleet_sig_val {
+                let sig_hex = sig_val
+                    .as_str()
+                    .ok_or_else(|| inv_arg("'fleet_signature' must be a 64-character hex string"))?;
+                policy.fleet_signature = Some(parse_hash32(sig_hex)?);
+            }
+            if let Some(kid_val) = signer_kid_val {
+                let kid = kid_val
+                    .as_str()
+                    .ok_or_else(|| inv_arg("'signer_key_id' must be a string"))?;
+                if kid.is_empty() || kid.len() > MAX_IDENTIFIER_BYTES {
+                    return Err(inv_arg("invalid 'signer_key_id' length"));
+                }
+                policy.signer_key_id = Some(kid.to_string());
+            }
+            match auth.as_ref() {
+                PolicyAuthMode::HmacSharedSecret(secret) => {
+                    policy.verify_signature(secret)?;
+                }
+                PolicyAuthMode::HybridPqPublicKey(vk) => {
+                    if let Some(pq_val) = hybrid_pq_val {
+                        let sig = match pq_val {
+                            JsonValue::Object(_) => HybridPqSignature::from_json_value(pq_val)?,
+                            JsonValue::String(s) => {
+                                let bytes =
+                                    hex_decode(s.trim()).or_else(|_| base64_decode(s.trim()))?;
+                                HybridPqSignature::from_bytes(&bytes)?
+                            }
+                            _ => {
+                                return Err(inv_arg(
+                                    "'hybrid_pq_signature' must be a JSON object, hex string, or base64 string",
+                                ));
+                            }
+                        };
+                        policy.hybrid_pq_signature = Some(sig);
+                    }
+                    policy.verify_hybrid_pq_signature(vk)?;
+                }
+            }
+        } else if fleet_sig_val.is_some()
+            || hybrid_pq_val.is_some()
+            || signer_kid_val.is_some()
+        {
+            return Err(perm_denied(
+                "signed TriggerPolicy cannot be verified: no policy authentication key is configured on recorder",
+            ));
+        }
+
+        #[cfg(target_arch = "wasm32")]
+        if fleet_sig_val.is_some() || hybrid_pq_val.is_some() || signer_kid_val.is_some() {
+            return Err(perm_denied(
+                "signed TriggerPolicy cannot be verified: no policy authentication key is configured on recorder",
+            ));
+        }
+
+        self.flight_recorder.check_policy_anti_rollback(&policy)?;
+
+        // Parse & validate optional config overrides upfront before mutating anything.
+        let mut cfg = self.flight_recorder.config().clone();
+        let mut cfg_changed = false;
+        if !policy_auth_configured && let Some(fid) = fleet_id_opt {
+            cfg.fleet_id = fid.to_string();
+            cfg_changed = true;
+        }
+        if let Some(vid) = j_strict_opt_str(val, "vehicle_or_node_id")? {
+            cfg.vehicle_or_node_id = vid.to_string();
+            cfg_changed = true;
+        }
+        if let Some(v) = j_strict_opt_usize(val, "max_ring_bytes")? {
+            cfg.max_ring_bytes = v;
+            cfg_changed = true;
+        }
+        if let Some(v) = j_strict_opt_i64(val, "max_ring_duration_ms")? {
+            cfg.max_ring_duration_ms = v;
+            cfg_changed = true;
+        }
+        if let Some(v) = j_strict_opt_usize(val, "max_frozen_clips")? {
+            cfg.max_frozen_clips = v;
+            cfg_changed = true;
+        }
+        if let Some(v) = j_strict_opt_usize(val, "max_upload_queue_bytes")? {
+            cfg.max_upload_queue_bytes = v;
+            cfg_changed = true;
+        }
+        if let Some(v) = j_strict_opt_bool(val, "compress_clips")? {
+            cfg.compress_clips = v;
+            cfg_changed = true;
+        }
+        if cfg_changed {
+            cfg.validate()?;
+            self.configure_flight_recorder_config(cfg)?;
+        }
+
+        #[cfg(not(target_arch = "wasm32"))]
+        let summary = match self.flight_policy_auth.as_deref() {
+            Some(PolicyAuthMode::HmacSharedSecret(secret)) => self
+                .flight_recorder
+                .deploy_signed_trigger_policy(policy, secret)?,
+            Some(PolicyAuthMode::HybridPqPublicKey(vk)) => self
+                .flight_recorder
+                .deploy_hybrid_signed_trigger_policy(policy, vk)?,
+            None => self.flight_recorder.deploy_trigger_policy(policy)?,
+        };
+        #[cfg(target_arch = "wasm32")]
+        let summary = self.flight_recorder.deploy_trigger_policy(policy)?;
+        Ok(policy_summary_to_json(&summary))
+    }
+
+    /// Ingest a multimodal telemetry frame from JSON into the flight recorder ring buffer,
+    /// evaluate all active trigger rules inline, and return triggered events + ring telemetry JSON.
+    #[inline(never)]
+    pub fn flight_ingest_frame_json(&mut self, frame_json: &str) -> Result<String> {
+        let val = json::parse(frame_json)?;
+        Ok(self.flight_ingest_frame_val(&val)?.to_canonical_string())
+    }
+
+    #[inline(never)]
+    pub(crate) fn flight_ingest_frame_val(&mut self, val: &JsonValue) -> Result<JsonValue> {
+        let obj = val
+            .as_object()
+            .ok_or_else(|| inv_arg("flight frame must be a JSON object"))?;
+        let timestamp_ms = j_strict_opt_i64(val, "timestamp_ms")?
+            .ok_or_else(|| inv_arg("missing integer 'timestamp_ms'"))?;
+        let modality_str = j_strict_opt_str(val, "modality")?.unwrap_or("can_bus");
+        let camera_id = j_strict_opt_u8(val, "camera_id")?.unwrap_or(0);
+        let modality = parse_frame_modality(modality_str, camera_id)?;
+        let payload = if let Some(b64) = j_strict_opt_str(val, "payload_b64")? {
+            let max_b64 = MAX_CLIP_BUNDLE_BYTES
+                .div_ceil(3)
+                .saturating_mul(4)
+                .saturating_add(MAX_CLIP_BUNDLE_BYTES / 4)
+                .saturating_add(64);
+            if b64.len() > max_b64 {
+                return Err(too_large("frame payload_b64 exceeds limit"));
+            }
+            base64_decode_bounded(b64, MAX_CLIP_BUNDLE_BYTES)?
+        } else if let Some(txt) = j_strict_opt_str(val, "payload_text")? {
+            if txt.len() > MAX_CLIP_BUNDLE_BYTES {
+                return Err(too_large("frame payload exceeds limit"));
+            }
+            txt.as_bytes().to_vec()
+        } else {
+            Vec::new()
+        };
+        let mut metrics = BTreeMap::new();
+        if let Some(mv) = obj.get("metrics")
+            && !matches!(mv, JsonValue::Null)
+        {
+            let mo = mv
+                .as_object()
+                .ok_or_else(|| inv_arg("metrics must be a JSON object"))?;
+            if mo.len() > MAX_FRAME_METRICS {
+                return Err(too_large("frame metrics count exceeds cap"));
+            }
+            for (k, v) in mo {
+                if k.len() > MAX_IDENTIFIER_BYTES {
+                    return Err(inv_arg("metric key exceeds maximum length"));
+                }
+                let num = match v {
+                    JsonValue::Float(f) => *f,
+                    JsonValue::Int(i) => *i as f64,
+                    _ => return Err(inv_arg("metric must be numeric")),
+                };
+                if !num.is_finite() {
+                    return Err(inv_arg("metric must be finite"));
+                }
+                metrics.insert(k.clone(), num);
+            }
+        }
+        let frame = RecorderFrame::new(timestamp_ms, modality, payload).with_metrics(metrics);
+        let events = self.flight_recorder.ingest_frame(frame)?;
+
+        let mut m = BTreeMap::new();
+        j_bool(&mut m, "triggered", !events.is_empty());
+        m.insert(
+            "events".into(),
+            JsonValue::Array(events.iter().map(trigger_event_to_json).collect()),
+        );
+        j_ints(
+            &mut m,
+            &[
+                ("triggered_count", events.len() as i64),
+                ("ring_frames", self.flight_recorder.ring_len() as i64),
+                ("ring_bytes", self.flight_recorder.ring_bytes() as i64),
+                ("pending_clips", self.flight_recorder.pending_clip_count() as i64),
+                ("upload_queue_clips", self.flight_recorder.upload_queue().len() as i64),
+            ],
+        );
+        Ok(JsonValue::Object(m))
+    }
+
+    /// Immediately seal and enqueue all armed post-trigger clips (returns count flushed).
+    pub fn flight_flush_clips(&mut self) -> Result<usize> {
+        Ok(self.flight_recorder.flush_pending_clips()?.len())
+    }
+
+    /// Drain a byte-budgeted priority batch of sealed `TDFR` v1 clip bundles (base64 + metadata).
+    #[inline(never)]
+    pub fn flight_drain_upload_batch_json(&mut self, max_bytes: usize) -> Result<String> {
+        Ok(self
+            .flight_drain_upload_batch_val(max_bytes)
+            .to_canonical_string())
+    }
+
+    #[inline(never)]
+    pub(crate) fn flight_drain_upload_batch_val(&mut self, max_bytes: usize) -> JsonValue {
+        let clips = self.flight_recorder.drain_upload_batch(max_bytes);
+        frozen_clips_batch_to_json(&clips)
+    }
+
+    /// Idempotently acknowledge durable cloud upload of `clip_id_hex` (64-char BLAKE3 hex).
+    #[inline(never)]
+    pub fn flight_ack_clip(&mut self, clip_id_hex: &str) -> Result<bool> {
+        let clip_id = parse_hash32(clip_id_hex)?;
+        Ok(self.flight_recorder.ack_uploaded(clip_id))
+    }
+
+    /// Return a drained in-flight clip back into the priority upload queue after a transient
+    /// network failure (LTE retry). Returns `true` if the clip was re-enqueued.
+    #[inline(never)]
+    pub fn flight_nack_clip(&mut self, clip_id_hex: &str) -> Result<bool> {
+        let clip_id = parse_hash32(clip_id_hex)?;
+        Ok(matches!(
+            self.flight_recorder.reclaim_in_flight(clip_id),
+            Some(EnqueueStatus::Enqueued { .. })
+        ))
+    }
+
+    /// Return comprehensive JSON telemetry for the embedded flight recorder & upload queue.
+    #[inline(never)]
+    pub fn flight_recorder_stats_json(&self) -> String {
+        self.flight_recorder_stats_val().to_canonical_string()
+    }
+
+    #[inline(never)]
+    pub(crate) fn flight_recorder_stats_val(&self) -> JsonValue {
+        let st = self.flight_recorder.stats();
+        let cfg = self.flight_recorder.config();
+        let mut m = BTreeMap::new();
+        j_strs(
+            &mut m,
+            &[
+                ("fleet_id", &cfg.fleet_id),
+                ("vehicle_or_node_id", &cfg.vehicle_or_node_id),
+            ],
+        );
+        j_bool(&mut m, "encrypted", cfg.encryption_key.is_some());
+        j_bool(&mut m, "compress_clips", cfg.compress_clips);
+        if let Some(p) = self.flight_recorder.active_policy() {
+            j_str(&mut m, "active_policy_id", &p.policy_id);
+            j_int(&mut m, "active_policy_version", p.version as i64);
+        }
+        j_ints(
+            &mut m,
+            &[
+                ("max_ring_bytes", cfg.max_ring_bytes as i64),
+                ("max_ring_duration_ms", cfg.max_ring_duration_ms),
+                ("frames_ingested", st.frames_ingested as i64),
+                ("bytes_ingested", st.bytes_ingested as i64),
+                ("frames_evicted_bytes", st.frames_evicted_bytes as i64),
+                ("frames_evicted_duration", st.frames_evicted_duration as i64),
+                ("frames_dropped_oversized", st.frames_dropped_oversized as i64),
+                ("ring_frames_current", st.ring_frames_current as i64),
+                ("ring_bytes_current", st.ring_bytes_current as i64),
+                ("ring_peak_bytes", st.ring_peak_bytes as i64),
+                ("triggers_fired", st.triggers_fired as i64),
+                ("triggers_merged", st.triggers_merged as i64),
+                (
+                    "triggers_suppressed_cooldown",
+                    st.triggers_suppressed_cooldown as i64,
+                ),
+                (
+                    "triggers_suppressed_rate_limit",
+                    st.triggers_suppressed_rate_limit as i64,
+                ),
+                ("clips_frozen", st.clips_frozen as i64),
+                ("clips_encrypted", st.clips_encrypted as i64),
+                ("seal_errors", st.seal_errors as i64),
+                ("frozen_raw_bytes_total", st.frozen_raw_bytes_total as i64),
+                (
+                    "frozen_sealed_bytes_total",
+                    st.frozen_sealed_bytes_total as i64,
+                ),
+                ("pending_clips_current", st.pending_clips_current as i64),
+                ("upload_queue_clips", st.upload_queue_clips as i64),
+                ("upload_queue_bytes", st.upload_queue_bytes as i64),
+                (
+                    "clips_evicted_low_priority",
+                    st.clips_evicted_low_priority as i64,
+                ),
+                (
+                    "clips_dropped_low_priority",
+                    st.clips_dropped_low_priority as i64,
+                ),
+                ("clips_dropped_duplicate", st.clips_dropped_duplicate as i64),
+                ("clips_acked", st.clips_acked as i64),
+            ],
+        );
+        JsonValue::Object(m)
+    }
+}
+
+#[inline(never)]
+fn append_blob_bounded(chunks: &ChunkPool, hash: &[u8; 32], dst: &mut String, doc_cap: usize) {
+    if dst.len() >= doc_cap {
+        return;
+    }
+    if let Some(recipe) = chunks.blobs.get(hash)
+        && recipe.raw_len as usize <= MAX_SNAPSHOT_BM25_DOC_BYTES * 4
+        && let Ok(s) = chunks.get_string(hash)
+    {
+        dst.push(' ');
+        let take = doc_cap.saturating_sub(dst.len());
+        if s.len() <= take {
+            dst.push_str(&s);
+        } else {
+            let mut cut = take;
+            while cut > 0 && !s.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            dst.push_str(&s[..cut]);
+        }
+    }
+}
+
+#[inline(never)]
+pub(crate) fn inv_arg(msg: &str) -> DbError {
+    DbError::InvalidArgument(msg.to_string())
+}
+
+#[inline(never)]
+pub(crate) fn not_found(msg: &str) -> DbError {
+    DbError::NotFound(msg.to_string())
+}
+
+#[inline(never)]
+pub(crate) fn qparse(msg: &str) -> DbError {
+    DbError::QueryParse(msg.to_string())
+}
+
+#[inline(never)]
+pub(crate) fn perm_denied(msg: &str) -> DbError {
+    DbError::PermissionDenied(msg.to_string())
+}
+
+#[inline(never)]
+pub(crate) fn lock_poisoned() -> DbError {
+    DbError::LockPoisoned("edge handle mutex poisoned".to_string())
+}
+
+#[inline(never)]
+pub(crate) fn concat2(a: &str, b: &str) -> String {
+    let mut s = String::with_capacity(a.len() + b.len());
+    s.push_str(a);
+    s.push_str(b);
+    s
+}
+
+#[inline(never)]
+pub(crate) fn prefixed_u64(prefix: &str, n: u64) -> String {
+    let mut s = String::with_capacity(prefix.len() + 20);
+    s.push_str(prefix);
+    let mut buf = [0u8; 20];
+    let mut i = 20usize;
+    let mut v = n;
+    if v == 0 {
+        i -= 1;
+        buf[i] = b'0';
+    } else {
+        while v > 0 {
+            i -= 1;
+            buf[i] = b'0' + (v % 10) as u8;
+            v /= 10;
+        }
+    }
+    // SAFETY: `buf[i..]` contains only ASCII digits `b'0'..=b'9'`.
+    s.push_str(unsafe { std::str::from_utf8_unchecked(&buf[i..]) });
+    s
+}
+
+#[inline(never)]
+fn j_opt_hash32(val: &JsonValue, k: &str) -> Result<Option<[u8; 32]>> {
+    match val.get(k) {
+        Some(JsonValue::String(s)) if !s.is_empty() => Ok(Some(parse_hash32(s)?)),
+        _ => Ok(None),
+    }
+}
+
+#[inline(never)]
+fn j_req_f64(val: &JsonValue, k: &str) -> Result<f64> {
+    match val.get(k) {
+        Some(JsonValue::Float(f)) if f.is_finite() => Ok(*f),
+        Some(JsonValue::Int(i)) => Ok(*i as f64),
+        _ => Err(inv_arg(k)),
+    }
+}
+
+#[inline(never)]
+fn j_strict_opt_f64(val: &JsonValue, k: &str) -> Result<Option<f64>> {
+    match val.get(k) {
+        None | Some(JsonValue::Null) => Ok(None),
+        Some(JsonValue::Float(f)) if f.is_finite() => Ok(Some(*f)),
+        Some(JsonValue::Int(i)) => Ok(Some(*i as f64)),
+        _ => Err(inv_arg("invalid finite number field")),
+    }
+}
+
+#[inline(never)]
+fn j_strict_opt_u64_max(val: &JsonValue, k: &str, max: u64) -> Result<Option<u64>> {
+    match val.get(k) {
+        None | Some(JsonValue::Null) => Ok(None),
+        Some(JsonValue::Int(i)) if *i >= 0 && (*i as u64) <= max => Ok(Some(*i as u64)),
+        _ => Err(inv_arg("invalid integer field")),
+    }
+}
+
+#[inline]
+pub(crate) fn j_strict_opt_u64(val: &JsonValue, k: &str) -> Result<Option<u64>> {
+    j_strict_opt_u64_max(val, k, u64::MAX)
+}
+
+#[inline(never)]
+pub(crate) fn j_strict_opt_i64(val: &JsonValue, k: &str) -> Result<Option<i64>> {
+    match val.get(k) {
+        None | Some(JsonValue::Null) => Ok(None),
+        Some(JsonValue::Int(i)) => Ok(Some(*i)),
+        _ => Err(inv_arg("invalid integer field")),
+    }
+}
+
+#[inline]
+pub(crate) fn j_strict_opt_usize(val: &JsonValue, k: &str) -> Result<Option<usize>> {
+    Ok(j_strict_opt_u64_max(val, k, usize::MAX as u64)?.map(|v| v as usize))
+}
+
+#[inline]
+fn j_strict_opt_u32(val: &JsonValue, k: &str) -> Result<Option<u32>> {
+    Ok(j_strict_opt_u64_max(val, k, u32::MAX as u64)?.map(|v| v as u32))
+}
+
+#[inline]
+fn j_strict_opt_u8(val: &JsonValue, k: &str) -> Result<Option<u8>> {
+    Ok(j_strict_opt_u64_max(val, k, u8::MAX as u64)?.map(|v| v as u8))
+}
+
+#[inline(never)]
+fn j_strict_opt_bool(val: &JsonValue, k: &str) -> Result<Option<bool>> {
+    match val.get(k) {
+        None | Some(JsonValue::Null) => Ok(None),
+        Some(JsonValue::Bool(b)) => Ok(Some(*b)),
+        _ => Err(inv_arg("invalid boolean field")),
+    }
+}
+
+#[inline(never)]
+fn j_strict_opt_str<'a>(val: &'a JsonValue, k: &str) -> Result<Option<&'a str>> {
+    match val.get(k) {
+        None | Some(JsonValue::Null) => Ok(None),
+        Some(JsonValue::String(s)) => Ok(Some(s.as_str())),
+        _ => Err(inv_arg("invalid string field")),
+    }
+}
+
+#[inline(never)]
+fn parse_rehydrate_mode(mode: &str) -> Result<EdgeRehydrateMode> {
+    let trimmed = mode.trim();
+    match trimmed {
+        "exact_llm" | "exact_llm_view" | "exact" => Ok(EdgeRehydrateMode::ExactLlmView),
+        "full_lossless" | "lossless" | "full" => Ok(EdgeRehydrateMode::FullLossless),
+        _ => {
+            if let Some(rest) = trimmed.strip_prefix("at_turn:") {
+                let n = rest
+                    .trim()
+                    .parse::<usize>()
+                    .map_err(|_| inv_arg("invalid at_turn index"))?;
+                Ok(EdgeRehydrateMode::AtTurn(n))
+            } else {
+                Err(inv_arg("unsupported rehydration mode"))
+            }
+        }
+    }
+}
+
+#[inline(never)]
+fn parse_frame_modality(s: &str, camera_id: u8) -> Result<FrameModality> {
+    let lower = s.trim().to_ascii_lowercase();
+    if let Some(rest) = lower
+        .strip_prefix("camera:")
+        .or_else(|| lower.strip_prefix("camera_"))
+        .or_else(|| lower.strip_prefix("cam"))
+    {
+        let idx = rest
+            .parse::<u8>()
+            .map_err(|_| inv_arg("invalid camera modality index"))?;
+        return Ok(FrameModality::Camera(idx));
+    }
+    match lower.as_str() {
+        "camera" => Ok(FrameModality::Camera(camera_id)),
+        "lidar" => Ok(FrameModality::Lidar),
+        "can_bus" | "canbus" | "can" => Ok(FrameModality::CanBus),
+        "imu" => Ok(FrameModality::Imu),
+        "audio" => Ok(FrameModality::Audio),
+        "planner_action" | "planner" => Ok(FrameModality::PlannerAction),
+        "shadow_policy_output" | "shadow_policy" | "shadow" => {
+            Ok(FrameModality::ShadowPolicyOutput)
+        }
+        "voice_turn" | "voice" => Ok(FrameModality::VoiceTurn),
+        _ => Err(inv_arg("unsupported frame modality")),
+    }
+}
+
+#[inline(never)]
+fn parse_trigger_rule_json(val: &JsonValue) -> Result<TriggerRule> {
+    let rule_id = j_req_s(val, "rule_id")?;
+    let cond_val = val
+        .get("condition")
+        .ok_or_else(|| inv_arg("trigger rule missing 'condition'"))?;
+    let condition = parse_trigger_condition_json(cond_val, 1)?;
+    let priority = j_strict_opt_u8(val, "priority")?.unwrap_or(2);
+    Ok(TriggerRule {
+        rule_id,
+        condition,
+        priority,
+        pre_trigger_ms: j_strict_opt_i64(val, "pre_trigger_ms")?.unwrap_or(5_000),
+        post_trigger_ms: j_strict_opt_i64(val, "post_trigger_ms")?.unwrap_or(2_000),
+        cooldown_ms: j_strict_opt_i64(val, "cooldown_ms")?.unwrap_or(1_000),
+        max_clips_per_hour: j_strict_opt_u32(val, "max_clips_per_hour")?.unwrap_or(60),
+    })
+}
+
+#[inline(never)]
+fn norm_key_buf(s: &str, buf: &mut [u8; 32]) -> usize {
+    let mut n = 0usize;
+    for b in s.bytes() {
+        if b == b'_' || b == b'-' || b == b' ' {
+            continue;
+        }
+        if n >= buf.len() {
+            return 0;
+        }
+        buf[n] = b.to_ascii_lowercase();
+        n += 1;
+    }
+    n
+}
+
+#[inline(never)]
+fn lookup_norm_key(raw: &str, table: &[(&[u8], u8)]) -> Option<u8> {
+    let mut buf = [0u8; 32];
+    let n = norm_key_buf(raw, &mut buf);
+    let key = &buf[..n];
+    for &(pat, id) in table {
+        if key == pat {
+            return Some(id);
+        }
+    }
+    None
+}
+
+#[inline(never)]
+fn parse_trigger_condition_json(val: &JsonValue, depth: usize) -> Result<TriggerCondition> {
+    if depth > MAX_TRIGGER_CONDITION_DEPTH {
+        return Err(inv_arg("trigger condition nesting depth exceeds limit"));
+    }
+    let kind_raw = j_str_opt(val, "type")
+        .or_else(|| j_str_opt(val, "kind"))
+        .ok_or_else(|| inv_arg("trigger condition missing 'type'"))?;
+    const COND_KEYS: &[(&[u8], u8)] = &[
+        (b"humansteeringoverride", 1),
+        (b"humanbrakeoverride", 2),
+        (b"shadowpolicydivergence", 3),
+        (b"timetocollisionbelow", 4),
+        (b"ttcbelow", 4),
+        (b"voicebargeinburst", 5),
+        (b"metricthreshold", 6),
+        (b"and", 7),
+        (b"compoundand", 7),
+        (b"or", 8),
+        (b"compoundor", 8),
+    ];
+    match lookup_norm_key(kind_raw, COND_KEYS) {
+        Some(1) => Ok(TriggerCondition::HumanSteeringOverride {
+            min_torque_nm: j_req_f64(val, "min_torque_nm")?,
+        }),
+        Some(2) => Ok(TriggerCondition::HumanBrakeOverride {
+            min_decel_mps2: j_req_f64(val, "min_decel_mps2")?,
+        }),
+        Some(3) => Ok(TriggerCondition::ShadowPolicyDivergence {
+            min_l2: j_req_f64(val, "min_l2")?,
+            consecutive_frames: j_strict_opt_u32(val, "consecutive_frames")?.unwrap_or(1),
+        }),
+        Some(4) => Ok(TriggerCondition::TimeToCollisionBelow {
+            max_ttc_s: j_req_f64(val, "max_ttc_s")?,
+            min_ego_speed_mps: j_strict_opt_f64(val, "min_ego_speed_mps")?.unwrap_or(0.0),
+        }),
+        Some(5) => Ok(TriggerCondition::VoiceBargeInBurst {
+            count_in_window: j_strict_opt_u32(val, "count_in_window")?
+                .ok_or_else(|| inv_arg("count_in_window"))?,
+            window_ms: j_strict_opt_i64(val, "window_ms")?
+                .ok_or_else(|| inv_arg("window_ms"))?,
+        }),
+        Some(6) => {
+            const OP_KEYS: &[(&[u8], u8)] = &[
+                (b"gt", 1), (b">", 1),
+                (b"ge", 2), (b"gte", 2), (b">=", 2),
+                (b"lt", 3), (b"<", 3),
+                (b"le", 4), (b"lte", 4), (b"<=", 4),
+                (b"eq", 5), (b"==", 5),
+                (b"ne", 6), (b"!=", 6),
+            ];
+            let metric = j_req_s(val, "metric")?;
+            let op = match lookup_norm_key(j_str_req(val, "op")?, OP_KEYS) {
+                Some(1) => ThresholdOp::Gt,
+                Some(2) => ThresholdOp::Ge,
+                Some(3) => ThresholdOp::Lt,
+                Some(4) => ThresholdOp::Le,
+                Some(5) => ThresholdOp::Eq,
+                Some(6) => ThresholdOp::Ne,
+                _ => return Err(inv_arg("unsupported threshold op")),
+            };
+            Ok(TriggerCondition::MetricThreshold {
+                metric,
+                op,
+                value: j_req_f64(val, "value")?,
+            })
+        }
+        Some(id @ (7 | 8)) => {
+            let arr = val
+                .get("conditions")
+                .or_else(|| val.get("children"))
+                .and_then(JsonValue::as_array)
+                .ok_or_else(|| inv_arg("conditions"))?;
+            let mut kids = Vec::with_capacity(arr.len());
+            for child in arr {
+                kids.push(parse_trigger_condition_json(child, depth + 1)?);
+            }
+            if id == 8 {
+                Ok(TriggerCondition::CompoundOr(kids))
+            } else {
+                Ok(TriggerCondition::CompoundAnd(kids))
+            }
+        }
+        _ => Err(inv_arg("unsupported trigger condition type")),
+    }
+}
+
+#[inline(never)]
+fn policy_summary_to_json(s: &PolicyDeploymentSummary) -> JsonValue {
+    let mut m = BTreeMap::new();
+    j_bool(&mut m, "ok", true);
+    j_str(&mut m, "policy_id", &s.policy_id);
+    m.insert(
+        "previous_version".into(),
+        match s.previous_version {
+            Some(v) => JsonValue::Int(v as i64),
+            None => JsonValue::Null,
+        },
+    );
+    j_int(&mut m, "new_version", s.new_version as i64);
+    j_str(&mut m, "policy_hash", &hex_encode(&s.policy_hash));
+    j_int(&mut m, "rule_count", s.rule_count as i64);
+    JsonValue::Object(m)
+}
+
+#[inline(never)]
+fn trigger_event_to_json(ev: &TriggerEvent) -> JsonValue {
+    let mut m = BTreeMap::new();
+    j_str(&mut m, "rule_id", &ev.rule_id);
+    j_str(&mut m, "policy_id", &ev.policy_id);
+    j_ints(
+        &mut m,
+        &[
+            ("policy_version", ev.policy_version as i64),
+            ("priority", ev.priority as i64),
+            ("triggered_at_ms", ev.triggered_at_ms),
+            ("pre_trigger_ms", ev.pre_trigger_ms),
+            ("post_trigger_ms", ev.post_trigger_ms),
+        ],
+    );
+    j_bool(&mut m, "merged_into_active_clip", ev.merged_into_active_clip);
+    JsonValue::Object(m)
+}
+
+#[inline(never)]
+pub(crate) fn frozen_clips_batch_to_json(clips: &[FrozenClip]) -> JsonValue {
+    let total_sealed_bytes: usize = clips.iter().map(FrozenClip::sealed_len).sum();
+    let mut m = BTreeMap::new();
+    j_int(&mut m, "clip_count", clips.len() as i64);
+    j_int(&mut m, "total_sealed_bytes", total_sealed_bytes as i64);
+    m.insert(
+        "clips".into(),
+        JsonValue::Array(clips.iter().map(frozen_clip_to_json).collect()),
+    );
+    JsonValue::Object(m)
+}
+
+#[inline(never)]
+fn frozen_clip_to_json(clip: &FrozenClip) -> JsonValue {
+    let mut m = BTreeMap::new();
+    let cid = clip.clip_id_hex();
+    let tdfr_b64 = base64_encode(&clip.sealed_bytes);
+    j_strs(
+        &mut m,
+        &[
+            ("clip_id", &cid),
+            ("fleet_id", &clip.fleet_id),
+            ("vehicle_or_node_id", &clip.vehicle_or_node_id),
+            ("policy_id", &clip.policy_id),
+            ("primary_rule_id", &clip.primary_rule_id),
+            ("tdfr_b64", &tdfr_b64),
+        ],
+    );
+    m.insert("trigger_rule_ids".into(), j_str_arr(&clip.trigger_rule_ids));
+    j_ints(
+        &mut m,
+        &[
+            ("policy_version", clip.policy_version as i64),
+            ("priority", clip.priority as i64),
+            ("triggered_at_ms", clip.triggered_at_ms),
+            ("window_start_ms", clip.window_start_ms),
+            ("window_end_ms", clip.window_end_ms),
+            ("frame_count", clip.frame_count as i64),
+            ("raw_payload_bytes", clip.raw_payload_bytes as i64),
+            ("sealed_bytes_len", clip.sealed_len() as i64),
+        ],
+    );
+    j_bool(&mut m, "encrypted", clip.encrypted);
+    j_bool(&mut m, "compressed", clip.compressed);
+    JsonValue::Object(m)
+}
+
+#[inline(never)]
+fn sort_sync_merkle_nodes(list: &mut [([u8; 32], &MerkleNode)]) {
+    heapsort_by(list, |a, b| a.1.depth.cmp(&b.1.depth).then_with(|| a.0.cmp(&b.0)));
+}
+
+#[inline]
+fn heapsort_ord<T: Ord>(s: &mut [T]) {
+    heapsort_by(s, Ord::cmp);
+}
+
+/// Ultra-compact `O(N log N)` worst-case in-place heapsort (single non-generic core avoids
+/// per-type monomorphization bloat in WASM).
+#[inline]
+pub(crate) fn heapsort_by<T>(s: &mut [T], mut cmp: impl FnMut(&T, &T) -> std::cmp::Ordering) {
+    heapsort_core(s.len(), &mut |a, b, do_swap| {
+        if do_swap {
+            s.swap(a, b);
+            false
+        } else {
+            cmp(&s[a], &s[b]).is_lt()
+        }
+    });
+}
+
+#[inline(never)]
+fn heapsort_core(n: usize, op: &mut dyn FnMut(usize, usize, bool) -> bool) {
+    if n <= 1 {
+        return;
+    }
+    let mut start = n / 2;
+    let mut end = n;
+    let mut building = true;
+    loop {
+        let mut root = if building {
+            if start == 0 {
+                building = false;
+                continue;
+            }
+            start -= 1;
+            start
+        } else {
+            if end <= 1 {
+                break;
+            }
+            end -= 1;
+            op(0, end, true);
+            0
+        };
+        loop {
+            let child = (root << 1) + 1;
+            if child >= end {
+                break;
+            }
+            let mut swap = root;
+            if op(swap, child, false) {
+                swap = child;
+            }
+            if child + 1 < end && op(swap, child + 1, false) {
+                swap = child + 1;
+            }
+            if swap == root {
+                break;
+            }
+            op(root, swap, true);
+            root = swap;
+        }
+    }
+}
+
+#[inline]
+fn hash_len_str(h: &mut Blake3Hasher, s: &str) {
+    h.update(&(s.len() as u32).to_le_bytes());
+    h.update(s.as_bytes());
+}
+
+#[inline]
+fn hash_opt_str(h: &mut Blake3Hasher, s: Option<&str>) {
+    if let Some(v) = s {
+        h.update(&[1u8]);
+        hash_len_str(h, v);
+    } else {
+        h.update(&[0u8]);
+    }
+}
+
+#[inline]
+fn hash_opt_hash(h: &mut Blake3Hasher, v: Option<[u8; 32]>) {
+    if let Some(b) = v {
+        h.update(&[1u8]);
+        h.update(&b);
+    } else {
+        h.update(&[0u8]);
+    }
+}
+
+#[inline]
+fn canon_f64_bits(v: f64) -> u64 {
+    if v == 0.0 { 0u64 } else { v.to_bits() }
+}
+
+#[inline]
+fn canon_f32_bits(v: f32) -> u32 {
+    if v == 0.0 { 0u32 } else { v.to_bits() }
+}
+
+#[inline]
+fn is_prolly_boundary(key: &str, level: u8) -> bool {
+    let h = blake3::hash(key.as_bytes());
+    let off = ((level as usize) * 2) % 30;
+    u16::from_le_bytes([h[off], h[off + 1]]) < PROLLY_BOUNDARY_THRESHOLD
+}
+
+#[inline(never)]
+fn hash_prolly_leaf(entries: &[ProllyLeafEntry]) -> [u8; 32] {
+    let mut h = Blake3Hasher::new();
+    h.update(b"TEDG-PROLLY-LEAF\0");
+    h.update(&(entries.len() as u32).to_le_bytes());
+    for e in entries {
+        hash_len_str(&mut h, &e.key);
+        h.update(&e.version_hash);
+    }
+    h.finalize()
+}
+
+#[inline(never)]
+fn hash_prolly_internal(level: u8, children: &[ProllyNodeRef]) -> [u8; 32] {
+    let mut h = Blake3Hasher::new();
+    h.update(b"TEDG-PROLLY-NODE\0");
+    h.update(&[level]);
+    h.update(&(children.len() as u32).to_le_bytes());
+    for c in children {
+        hash_len_str(&mut h, &c.max_key);
+        h.update(&c.subtree_hash);
+        h.update(&c.item_count.to_le_bytes());
+    }
+    h.finalize()
+}
+
+fn prolly_key_wire_len(key: &str) -> usize {
+    if (key.starts_with("chunk:") && key.len() == 70)
+        || (key.starts_with("node:") && key.len() == 69)
+    {
+        33 // 1-byte namespace tag + 32-byte raw BLAKE3 hash
+    } else {
+        3 + key.len() // 1-byte tag + u16 len + UTF-8 id
+    }
+}
+
+impl ProllyNodeRef {
+    pub fn wire_bytes(&self) -> usize {
+        32 + 4 + prolly_key_wire_len(&self.max_key)
+    }
+
+    #[inline(never)]
+    pub fn to_json(&self) -> JsonValue {
+        let mut m = BTreeMap::new();
+        j_str(&mut m, "max_key", &self.max_key);
+        j_str(&mut m, "subtree_hash", &hex_encode(&self.subtree_hash));
+        j_int(&mut m, "item_count", self.item_count as i64);
+        JsonValue::Object(m)
+    }
+}
+
+impl ProllySyncSummary {
+    pub fn wire_bytes(&self) -> usize {
+        37 + self.children.iter().map(ProllyNodeRef::wire_bytes).sum::<usize>()
+    }
+
+    #[inline(never)]
+    pub fn to_json(&self) -> JsonValue {
+        let mut m = BTreeMap::new();
+        j_str(&mut m, "root_hash", &hex_encode(&self.root_hash));
+        j_int(&mut m, "height", self.height as i64);
+        j_int(&mut m, "total_items", self.total_items as i64);
+        m.insert(
+            "children".into(),
+            JsonValue::Array(self.children.iter().map(ProllyNodeRef::to_json).collect()),
+        );
+        JsonValue::Object(m)
+    }
+}
+
+impl ProllyLeafEntry {
+    pub fn wire_bytes(&self) -> usize {
+        if (self.key.starts_with("chunk:") && self.key.len() == 70)
+            || (self.key.starts_with("node:") && self.key.len() == 69)
+        {
+            33 // version_hash == key_hash
+        } else {
+            prolly_key_wire_len(&self.key) + 32
+        }
+    }
+}
+
+impl ProllyNodeDetail {
+    /// Full binary wire size including `max_key` and `item_count` metadata on internal refs.
+    pub fn wire_bytes(&self) -> usize {
+        match self {
+            Self::Internal { children, .. } => {
+                35 + children.iter().map(ProllyNodeRef::wire_bytes).sum::<usize>()
+            }
+            Self::Leaf { entries, .. } => {
+                34 + entries.iter().map(ProllyLeafEntry::wire_bytes).sum::<usize>()
+            }
+        }
+    }
+
+    /// Wire size during hash-only internal reconciliation rounds (`32 B` child hashes for internal
+    /// nodes, full `(key, version_hash)` entries at leaves).
+    fn reconcile_wire_bytes(&self) -> usize {
+        match self {
+            Self::Internal { children, .. } => 35 + children.len() * 32,
+            Self::Leaf { entries, .. } => {
+                34 + entries.iter().map(ProllyLeafEntry::wire_bytes).sum::<usize>()
+            }
+        }
+    }
+
+    #[inline(never)]
+    pub fn to_json(&self) -> JsonValue {
+        let mut m = BTreeMap::new();
+        match self {
+            Self::Internal {
+                hash,
+                level,
+                children,
+            } => {
+                j_str(&mut m, "hash", &hex_encode(hash));
+                j_str(&mut m, "kind", "internal");
+                j_int(&mut m, "level", *level as i64);
+                m.insert(
+                    "children".into(),
+                    JsonValue::Array(children.iter().map(ProllyNodeRef::to_json).collect()),
+                );
+            }
+            Self::Leaf { hash, entries } => {
+                j_str(&mut m, "hash", &hex_encode(hash));
+                j_str(&mut m, "kind", "leaf");
+                j_int(&mut m, "level", 0);
+                m.insert(
+                    "entries".into(),
+                    JsonValue::Array(
+                        entries
+                            .iter()
+                            .map(|e| {
+                                let mut o = BTreeMap::new();
+                                j_str(&mut o, "key", &e.key);
+                                j_str(&mut o, "version_hash", &hex_encode(&e.version_hash));
+                                JsonValue::Object(o)
+                            })
+                            .collect(),
+                    ),
+                );
+            }
+        }
+        JsonValue::Object(m)
+    }
+}
+
+impl ProllySyncTree {
+    fn get_node(&self, hash: &[u8; 32]) -> Option<&ProllyStoredNode> {
+        self.nodes
+            .binary_search_by_key(hash, |(h, _)| *h)
+            .ok()
+            .map(|idx| &self.nodes[idx].1)
+    }
+
+    /// Build a deterministic content-defined Prolly-Tree from `(key, version_hash)` entries.
+    /// Entries are sorted by `key` and deduplicated (keeping first) so the resulting tree is
+    /// 100% history-independent.
+    #[inline(never)]
+    pub fn from_entries(entries: Vec<(String, [u8; 32])>) -> Self {
+        let mut order: Vec<usize> = (0..entries.len()).collect();
+        heapsort_by(&mut order, |&ia, &ib| {
+            entries[ia].0.cmp(&entries[ib].0).then_with(|| ia.cmp(&ib))
+        });
+        order.dedup_by(|a, b| entries[*a].0 == entries[*b].0);
+        if order.is_empty() {
+            return Self {
+                root_hash: blake3::hash(b"TEDG-PROLLY-EMPTY\0"),
+                height: 0,
+                total_items: 0,
+                top_children: Vec::new(),
+                nodes: Vec::new(),
+            };
+        }
+
+        let total_items = order.len().min(u32::MAX as usize) as u32;
+        let mut nodes: Vec<([u8; 32], ProllyStoredNode)> = Vec::new();
+
+        // Level 0: content-defined leaf nodes (min=4, max=64, boundary p=1/16)
+        let mut cur_refs: Vec<ProllyNodeRef> = Vec::new();
+        let mut cur_leaf: Vec<ProllyLeafEntry> = Vec::with_capacity(PROLLY_MAX_ENTRIES);
+        let push_leaf = |leaf: Vec<ProllyLeafEntry>,
+                         nodes: &mut Vec<([u8; 32], ProllyStoredNode)>,
+                         refs: &mut Vec<ProllyNodeRef>| {
+            let hash = hash_prolly_leaf(&leaf);
+            let max_key = leaf.last().unwrap().key.clone();
+            let item_count = leaf.len() as u32;
+            nodes.push((hash, ProllyStoredNode::Leaf { entries: leaf }));
+            refs.push(ProllyNodeRef {
+                max_key,
+                subtree_hash: hash,
+                item_count,
+            });
+        };
+        for idx in order {
+            let (ref key_ref, version_hash) = entries[idx];
+            let key = key_ref.clone();
+            let split_hit = cur_leaf.len() + 1 >= PROLLY_MAX_ENTRIES
+                || (cur_leaf.len() + 1 >= PROLLY_MIN_ENTRIES && is_prolly_boundary(&key, 0));
+            cur_leaf.push(ProllyLeafEntry { key, version_hash });
+            if split_hit {
+                let finished = std::mem::replace(&mut cur_leaf, Vec::with_capacity(PROLLY_MAX_ENTRIES));
+                push_leaf(finished, &mut nodes, &mut cur_refs);
+            }
+        }
+        if !cur_leaf.is_empty() {
+            push_leaf(cur_leaf, &mut nodes, &mut cur_refs);
+        }
+
+        // Internal levels 1..H until a single root remains
+        let mut level = 0u8;
+        let push_internal = |lvl: u8,
+                             children: Vec<ProllyNodeRef>,
+                             nodes: &mut Vec<([u8; 32], ProllyStoredNode)>,
+                             refs: &mut Vec<ProllyNodeRef>| {
+            let hash = hash_prolly_internal(lvl, &children);
+            let max_key = children.last().unwrap().max_key.clone();
+            let item_count = children
+                .iter()
+                .map(|c| c.item_count)
+                .fold(0u32, u32::saturating_add);
+            nodes.push((hash, ProllyStoredNode::Internal { level: lvl, children }));
+            refs.push(ProllyNodeRef {
+                max_key,
+                subtree_hash: hash,
+                item_count,
+            });
+        };
+        while cur_refs.len() > 1 {
+            level = level.saturating_add(1);
+            let mut next_refs: Vec<ProllyNodeRef> = Vec::new();
+            let mut cur_children: Vec<ProllyNodeRef> = Vec::with_capacity(PROLLY_MAX_ENTRIES);
+            for r in cur_refs {
+                let split_hit = cur_children.len() + 1 >= PROLLY_MAX_ENTRIES
+                    || (cur_children.len() + 1 >= PROLLY_MIN_ENTRIES
+                        && is_prolly_boundary(&r.max_key, level));
+                cur_children.push(r);
+                if split_hit {
+                    let finished = std::mem::replace(
+                        &mut cur_children,
+                        Vec::with_capacity(PROLLY_MAX_ENTRIES),
+                    );
+                    push_internal(level, finished, &mut nodes, &mut next_refs);
+                }
+            }
+            if !cur_children.is_empty() {
+                push_internal(level, cur_children, &mut nodes, &mut next_refs);
+            }
+            cur_refs = next_refs;
+        }
+
+        heapsort_by(&mut nodes, |a, b| a.0.cmp(&b.0));
+        nodes.dedup_by(|a, b| a.0 == b.0);
+
+        let root_ref = cur_refs.pop().unwrap();
+        let root_hash = root_ref.subtree_hash;
+        let height = level.saturating_add(1);
+        let top_children = match nodes
+            .binary_search_by_key(&root_hash, |(h, _)| *h)
+            .ok()
+            .map(|i| &nodes[i].1)
+        {
+            Some(ProllyStoredNode::Internal { children, .. }) => children.clone(),
+            _ => vec![root_ref],
+        };
+
+        Self {
+            root_hash,
+            height,
+            total_items,
+            top_children,
+            nodes,
+        }
+    }
+
+    pub fn root_hash(&self) -> [u8; 32] {
+        self.root_hash
+    }
+
+    pub fn height(&self) -> u8 {
+        self.height
+    }
+
+    pub fn total_items(&self) -> u32 {
+        self.total_items
+    }
+
+    pub fn node_count(&self) -> usize {
+        self.nodes.len()
+    }
+
+    pub fn summary(&self) -> ProllySyncSummary {
+        ProllySyncSummary {
+            root_hash: self.root_hash,
+            height: self.height,
+            total_items: self.total_items,
+            children: self.top_children.clone(),
+        }
+    }
+
+    /// Return bounded node details for requested hashes (deduplicated & capped against DoS).
+    #[inline(never)]
+    pub fn children_for_hashes(&self, parent_hashes: &[[u8; 32]]) -> Vec<ProllyNodeDetail> {
+        let mut seen: HashSet<[u8; 32]> =
+            HashSet::with_capacity(parent_hashes.len().min(MAX_PROLLY_REQUEST_HASHES));
+        let mut out = Vec::new();
+        let mut total_items_returned = 0usize;
+
+        for &h in parent_hashes {
+            if seen.len() >= MAX_PROLLY_REQUEST_HASHES {
+                break;
+            }
+            if !seen.insert(h) {
+                continue;
+            }
+            let Some(node) = self.get_node(&h) else {
+                continue;
+            };
+            let item_len = match node {
+                ProllyStoredNode::Internal { children, .. } => children.len(),
+                ProllyStoredNode::Leaf { entries } => entries.len(),
+            };
+            if total_items_returned + item_len > MAX_PROLLY_RESPONSE_ITEMS {
+                break;
+            }
+            total_items_returned += item_len;
+            match node {
+                ProllyStoredNode::Internal { level, children } => {
+                    out.push(ProllyNodeDetail::Internal {
+                        hash: h,
+                        level: *level,
+                        children: children.clone(),
+                    });
+                }
+                ProllyStoredNode::Leaf { entries } => {
+                    out.push(ProllyNodeDetail::Leaf {
+                        hash: h,
+                        entries: entries.clone(),
+                    });
+                }
+            }
+        }
+        out
+    }
+
+    #[inline(never)]
+    fn expand_internal_local(&self, hashes: &[[u8; 32]]) -> Vec<[u8; 32]> {
+        let mut out = Vec::new();
+        for h in hashes {
+            if let Some(ProllyStoredNode::Internal { children, .. }) = self.get_node(h) {
+                for c in children {
+                    out.push(c.subtree_hash);
+                }
+            }
+        }
+        out
+    }
+
+    #[inline(never)]
+    fn collect_all_keys(&self) -> Vec<String> {
+        if self.total_items == 0 {
+            return Vec::new();
+        }
+        let mut frontier = vec![self.root_hash];
+        let mut lvl = self.height - 1;
+        while lvl > 0 {
+            frontier = self.expand_internal_local(&frontier);
+            lvl -= 1;
+        }
+        let mut keys = Vec::with_capacity(self.total_items as usize);
+        for h in frontier {
+            if let Some(ProllyStoredNode::Leaf { entries }) = self.get_node(&h) {
+                for e in entries {
+                    keys.push(e.key.clone());
+                }
+            }
+        }
+        keys
+    }
+}
+
+/// Multi-round `O(d log N)` Prolly-Tree set reconciliation between `local` and `remote`.
+/// Returns exact `missing_on_remote` keys, `missing_on_local` keys, protocol round count,
+/// and exact canonical wire bytes exchanged across all rounds.
+#[inline(never)]
+pub fn prolly_reconcile_diff(
+    local: &ProllySyncTree,
+    remote: &ProllySyncTree,
+) -> ProllyDiffStats {
+    let remote_summary = remote.summary();
+    let mut handshake_bytes = remote_summary.wire_bytes();
+    let mut rounds = 1usize;
+
+    if local.root_hash == remote_summary.root_hash {
+        return ProllyDiffStats {
+            missing_on_remote: Vec::new(),
+            missing_on_local: Vec::new(),
+            rounds,
+            handshake_bytes_exchanged: handshake_bytes,
+        };
+    }
+
+    if remote_summary.total_items == 0 {
+        return ProllyDiffStats {
+            missing_on_remote: local.collect_all_keys(),
+            missing_on_local: Vec::new(),
+            rounds,
+            handshake_bytes_exchanged: handshake_bytes,
+        };
+    }
+
+    let fetch_remote = |hashes: &[[u8; 32]],
+                        rounds: &mut usize,
+                        bytes: &mut usize|
+     -> Vec<ProllyNodeDetail> {
+        let mut all_details = Vec::new();
+        for batch in hashes.chunks(MAX_PROLLY_REQUEST_HASHES) {
+            *rounds += 1;
+            *bytes += batch.len() * 32;
+            let details = remote.children_for_hashes(batch);
+            for d in &details {
+                *bytes += d.reconcile_wire_bytes();
+            }
+            all_details.extend(details);
+        }
+        all_details
+    };
+
+    let (mut r_level, mut r_frontier): (u8, Vec<[u8; 32]>) = if remote_summary.height <= 1 {
+        (0, vec![remote_summary.root_hash])
+    } else {
+        (
+            remote_summary.height - 2,
+            remote_summary
+                .children
+                .iter()
+                .map(|c| c.subtree_hash)
+                .collect(),
+        )
+    };
+
+    let (mut l_level, mut l_frontier): (u8, Vec<[u8; 32]>) = if local.total_items == 0 {
+        (0, Vec::new())
+    } else {
+        let mut lv = local.height - 1;
+        let mut fr = vec![local.root_hash];
+        while lv > r_level {
+            fr = local.expand_internal_local(&fr);
+            lv -= 1;
+        }
+        (lv, fr)
+    };
+
+    loop {
+        if r_level > l_level {
+            let details = fetch_remote(&r_frontier, &mut rounds, &mut handshake_bytes);
+            let mut next_r = Vec::new();
+            for d in details {
+                if let ProllyNodeDetail::Internal { children, .. } = d {
+                    for c in children {
+                        next_r.push(c.subtree_hash);
+                    }
+                }
+            }
+            r_frontier = next_r;
+            r_level -= 1;
+            continue;
+        }
+
+        // Exact subtree hash cancellation at matching level `l_level == r_level`
+        let r_set: HashSet<[u8; 32]> = r_frontier.iter().copied().collect();
+        let l_set: HashSet<[u8; 32]> = l_frontier.iter().copied().collect();
+        l_frontier.retain(|h| !r_set.contains(h));
+        r_frontier.retain(|h| !l_set.contains(h));
+
+        if l_level == 0 {
+            break;
+        }
+
+        l_frontier = local.expand_internal_local(&l_frontier);
+        if !r_frontier.is_empty() {
+            let details = fetch_remote(&r_frontier, &mut rounds, &mut handshake_bytes);
+            let mut next_r = Vec::new();
+            for d in details {
+                if let ProllyNodeDetail::Internal { children, .. } = d {
+                    for c in children {
+                        next_r.push(c.subtree_hash);
+                    }
+                }
+            }
+            r_frontier = next_r;
+        }
+        l_level -= 1;
+        r_level -= 1;
+    }
+
+    let mut local_map: BTreeMap<String, [u8; 32]> = BTreeMap::new();
+    for h in &l_frontier {
+        if let Some(ProllyStoredNode::Leaf { entries }) = local.get_node(h) {
+            for e in entries {
+                local_map.insert(e.key.clone(), e.version_hash);
+            }
+        }
+    }
+
+    let mut remote_map: BTreeMap<String, [u8; 32]> = BTreeMap::new();
+    if !r_frontier.is_empty() {
+        let details = fetch_remote(&r_frontier, &mut rounds, &mut handshake_bytes);
+        for d in details {
+            if let ProllyNodeDetail::Leaf { entries, .. } = d {
+                for e in entries {
+                    remote_map.insert(e.key, e.version_hash);
+                }
+            }
+        }
+    }
+
+    let mut missing_on_remote = Vec::new();
+    for (k, v) in &local_map {
+        if remote_map.get(k) != Some(v) {
+            missing_on_remote.push(k.clone());
+        }
+    }
+
+    let mut missing_on_local = Vec::new();
+    for (k, v) in &remote_map {
+        if local_map.get(k) != Some(v) {
+            missing_on_local.push(k.clone());
+        }
+    }
+
+    ProllyDiffStats {
+        missing_on_remote,
+        missing_on_local,
+        rounds,
+        handshake_bytes_exchanged: handshake_bytes,
+    }
+}
+
+#[inline(never)]
+fn compute_merkle_node_hash(parent: Option<[u8; 32]>, role: &str, content: &[u8]) -> [u8; 32] {
+    let mut h = Blake3Hasher::new();
+    h.update(b"TEDG-NODE\0");
+    if let Some(p) = parent {
+        h.update(&[1u8]);
+        h.update(&p);
+    } else {
+        h.update(&[0u8]);
+    }
+    h.update(&(role.len() as u32).to_le_bytes());
+    h.update(role.as_bytes());
+    h.update(&(content.len() as u32).to_le_bytes());
+    h.update(content);
+    h.finalize()
+}
+
+// ── WAL & Sync JSON / Binary Serialization Helpers ───────────────────────────────────────────────
+
+#[cfg(not(target_arch = "wasm32"))]
+fn read_snapshot_file_bounded(path: &Path) -> Result<Vec<u8>> {
+    let file = fs::File::open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(inv_arg(".tedge path must be a regular file"));
+    }
+    let max_bytes = (MAX_EDGE_SNAPSHOT_BYTES as u64) + 1024;
+    if meta.len() > max_bytes {
+        return Err(DbError::PayloadTooLarge(format!(
+            ".tedge file {} bytes exceeds safety cap",
+            meta.len()
+        )));
+    }
+    let mut bytes = Vec::with_capacity((meta.len() as usize).min(1024 * 1024));
+    file.take(max_bytes + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > max_bytes {
+        return Err(DbError::PayloadTooLarge(format!(
+            ".tedge file exceeded safety cap {max_bytes} bytes during read"
+        )));
+    }
+    Ok(bytes)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn read_file_bounded(path: &Path, max_bytes: usize) -> Result<Vec<u8>> {
+    let file = fs::File::open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(inv_arg("WAL path must be a regular file"));
+    }
+    if meta.len() > max_bytes as u64 {
+        return Err(too_large("WAL file exceeds safety cap"));
+    }
+    let mut bytes = Vec::with_capacity((meta.len() as usize).min(1024 * 1024));
+    file.take(max_bytes as u64 + 1).read_to_end(&mut bytes)?;
+    if bytes.len() > max_bytes {
+        return Err(too_large("WAL file exceeded safety cap during read"));
+    }
+    Ok(bytes)
+}
+
+fn write_f32_slice(out: &mut Vec<u8>, vals: &[f32]) {
+    v_enc(vals.len() as u64, out);
+    for &v in vals {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+}
+
+fn read_f32_slice(data: &[u8], pos: &mut usize) -> Result<Vec<f32>> {
+    let len = read_count(data, pos)?;
+    let bytes_needed = len
+        .checked_mul(4)
+        .ok_or_else(|| corrupt("f32 slice length overflow"))?;
+    if bytes_needed > MAX_EDGE_WAL_FRAME_BYTES || pos.checked_add(bytes_needed).is_none_or(|e| e > data.len()) {
+        return Err(corrupt("unexpected EOF reading f32 slice"));
+    }
+    let mut out = Vec::with_capacity(len.min(MAX_INITIAL_CAPACITY));
+    for _ in 0..len {
+        out.push(read_f32(data, pos)?);
+    }
+    Ok(out)
+}
+
+fn encode_span_meta_wal(out: &mut Vec<u8>, meta: &EdgeSpanMeta) {
+    write_opt_str(out, meta.parent_span_id.as_deref());
+    write_opt_str(out, meta.name.as_deref());
+    write_opt_str(out, meta.kind.as_deref());
+    write_opt_str(out, meta.model.as_deref());
+    write_opt_str(out, meta.tool_name.as_deref());
+    write_opt_str(out, meta.tool_args.as_deref());
+    write_opt_str(out, meta.tool_result.as_deref());
+    write_opt_str(out, meta.status.as_deref());
+    write_opt_str(out, meta.error_message.as_deref());
+    out.extend_from_slice(&meta.latency_ms.to_le_bytes());
+    v_enc(meta.input_tokens, out);
+    v_enc(meta.output_tokens, out);
+    out.extend_from_slice(&meta.cost_usd.to_le_bytes());
+    write_opt_str(out, meta.output_text.as_deref());
+    if meta.attrs.is_empty() {
+        out.push(0u8);
+    } else {
+        out.push(1u8);
+        write_str(out, &JsonValue::Object(meta.attrs.clone()).to_canonical_string());
+    }
+}
+
+fn decode_span_meta_wal(data: &[u8], pos: &mut usize) -> Result<EdgeSpanMeta> {
+    let parent_span_id = read_opt_str(data, pos)?;
+    let name = read_opt_str(data, pos)?;
+    let kind = read_opt_str(data, pos)?;
+    let model = read_opt_str(data, pos)?;
+    let tool_name = read_opt_str(data, pos)?;
+    let tool_args = read_opt_str(data, pos)?;
+    let tool_result = read_opt_str(data, pos)?;
+    let status = read_opt_str(data, pos)?;
+    let error_message = read_opt_str(data, pos)?;
+    let latency_ms = read_f64(data, pos)?;
+    let input_tokens = v_dec(data, pos)?;
+    let output_tokens = v_dec(data, pos)?;
+    let cost_usd = read_f64(data, pos)?;
+    let output_text = read_opt_str(data, pos)?;
+    let attrs = if read_u8(data, pos)? != 0 {
+        let s = read_str(data, pos)?;
+        match json::parse(&s)? {
+            JsonValue::Object(m) => m,
+            _ => BTreeMap::new(),
+        }
+    } else {
+        BTreeMap::new()
+    };
+    Ok(EdgeSpanMeta {
+        span_id: None,
+        parent_span_id,
+        name,
+        kind,
+        model,
+        tool_name,
+        tool_args,
+        tool_result,
+        status,
+        error_message,
+        timestamp_ms: 0,
+        latency_ms,
+        input_tokens,
+        output_tokens,
+        cost_usd,
+        output_text,
+        attrs,
+    })
+}
+
+#[inline(never)]
+fn encode_wal_span_payload(
+    span_id: &str,
+    trace_id: &str,
+    ts: u64,
+    meta: &EdgeSpanMeta,
+    msg_tail: WalMessageTail<'_>,
+    prompt_head_hash: Option<[u8; 32]>,
+) -> Vec<u8> {
+    let mut p = Vec::with_capacity(256);
+    write_str(&mut p, span_id);
+    write_str(&mut p, trace_id);
+    v_enc(ts, &mut p);
+    encode_span_meta_wal(&mut p, meta);
+    if let Some((prefix_head, tail)) = msg_tail {
+        p.push(1u8);
+        write_opt_hash(&mut p, prefix_head);
+        v_enc(tail.len() as u64, &mut p);
+        for (r, c) in tail {
+            write_str(&mut p, r);
+            write_str(&mut p, c);
+        }
+    } else {
+        p.push(0u8);
+        write_opt_hash(&mut p, prompt_head_hash);
+    }
+    p
+}
+
+#[inline(never)]
+fn j_str_or_null(m: &mut BTreeMap<String, JsonValue>, k: &str, v: Option<&str>) {
+    m.insert(
+        k.to_string(),
+        v.map_or(JsonValue::Null, |s| JsonValue::String(s.to_string())),
+    );
+}
+
+#[inline(never)]
+fn j_opt_f64(v: &JsonValue, k: &str) -> f64 {
+    v.get(k).and_then(JsonValue::as_f64).unwrap_or(0.0)
+}
+
+#[inline(never)]
+pub(crate) fn j_strs(m: &mut BTreeMap<String, JsonValue>, pairs: &[(&str, &str)]) {
+    for &(k, v) in pairs {
+        m.insert(k.to_string(), JsonValue::String(v.to_string()));
+    }
+}
+
+#[inline(never)]
+pub(crate) fn j_str(m: &mut BTreeMap<String, JsonValue>, k: &str, v: &str) {
+    m.insert(k.to_string(), JsonValue::String(v.to_string()));
+}
+
+#[inline(never)]
+pub(crate) fn j_opt_str(m: &mut BTreeMap<String, JsonValue>, k: &str, v: &Option<String>) {
+    if let Some(s) = v {
+        m.insert(k.to_string(), JsonValue::String(s.clone()));
+    }
+}
+
+#[inline(never)]
+pub(crate) fn j_int(m: &mut BTreeMap<String, JsonValue>, k: &str, v: i64) {
+    m.insert(k.to_string(), JsonValue::Int(v));
+}
+
+#[inline(never)]
+pub(crate) fn j_ints(m: &mut BTreeMap<String, JsonValue>, pairs: &[(&str, i64)]) {
+    for &(k, v) in pairs {
+        j_int(m, k, v);
+    }
+}
+
+#[inline(never)]
+pub(crate) fn j_f64(m: &mut BTreeMap<String, JsonValue>, k: &str, v: f64) {
+    m.insert(k.to_string(), JsonValue::Float(v));
+}
+
+#[inline(never)]
+pub(crate) fn j_bool(m: &mut BTreeMap<String, JsonValue>, k: &str, v: bool) {
+    m.insert(k.to_string(), JsonValue::Bool(v));
+}
+
+#[inline(never)]
+pub(crate) fn j_str_arr(items: &[String]) -> JsonValue {
+    JsonValue::Array(items.iter().cloned().map(JsonValue::String).collect())
+}
+
+#[inline(never)]
+pub(crate) fn j_str_opt<'a>(v: &'a JsonValue, k: &str) -> Option<&'a str> {
+    v.get(k).and_then(JsonValue::as_str)
+}
+
+#[inline(never)]
+pub(crate) fn j_str_req<'a>(v: &'a JsonValue, k: &str) -> Result<&'a str> {
+    j_str_opt(v, k).ok_or_else(|| inv_arg(k))
+}
+
+#[inline(never)]
+pub(crate) fn j_opt_s(v: &JsonValue, k: &str) -> Option<String> {
+    j_str_opt(v, k).map(String::from)
+}
+
+#[inline(never)]
+pub(crate) fn j_req_s(v: &JsonValue, k: &str) -> Result<String> {
+    j_str_req(v, k).map(String::from)
+}
+
+#[inline(never)]
+pub(crate) fn j_u64(v: &JsonValue, k: &str) -> u64 {
+    v.get(k).and_then(JsonValue::as_u64).unwrap_or(0)
+}
+
+impl EdgeWalStats {
+    #[inline(never)]
+    pub fn to_json(&self) -> JsonValue {
+        let mut m = BTreeMap::new();
+        j_bool(&mut m, "enabled", self.enabled);
+        j_bool(&mut m, "persistent_file", self.persistent_file);
+        j_bool(&mut m, "sync_on_append", self.sync_on_append);
+        j_bool(&mut m, "needs_checkpoint", self.needs_checkpoint);
+        j_ints(
+            &mut m,
+            &[
+                ("wal_seq", self.wal_seq as i64),
+                ("frames_since_checkpoint", self.frames_since_checkpoint as i64),
+                ("bytes_since_checkpoint", self.bytes_since_checkpoint as i64),
+                (
+                    "checkpoint_threshold_bytes",
+                    self.checkpoint_threshold_bytes as i64,
+                ),
+                ("total_checkpoints", self.total_checkpoints as i64),
+                ("recovered_frames", self.recovered_frames as i64),
+                ("truncated_tail_bytes", self.truncated_tail_bytes as i64),
+            ],
+        );
+        j_opt_str(&mut m, "last_error", &self.last_error);
+        JsonValue::Object(m)
+    }
+}
+
+impl EdgeWalReplayReport {
+    #[inline(never)]
+    pub fn to_json(&self) -> JsonValue {
+        let mut m = BTreeMap::new();
+        j_ints(
+            &mut m,
+            &[
+                ("frames_replayed", self.frames_replayed as i64),
+                ("valid_bytes", self.valid_bytes as i64),
+                ("truncated_tail_bytes", self.truncated_tail_bytes as i64),
+                ("last_seq", self.last_seq as i64),
+            ],
+        );
+        JsonValue::Object(m)
+    }
+}
+
+impl EdgeCheckpointReport {
+    #[inline(never)]
+    pub fn to_json(&self) -> JsonValue {
+        let mut m = BTreeMap::new();
+        j_bool(&mut m, "ok", true);
+        j_ints(
+            &mut m,
+            &[
+                ("snapshot_bytes", self.snapshot_bytes as i64),
+                ("wal_bytes_cleared", self.wal_bytes_cleared as i64),
+                ("wal_frames_cleared", self.wal_frames_cleared as i64),
+                ("total_checkpoints", self.total_checkpoints as i64),
+            ],
+        );
+        JsonValue::Object(m)
+    }
+}
+
+impl EdgeSyncManifest {
+    #[inline(never)]
+    pub fn to_json(&self) -> JsonValue {
+        let mut m = BTreeMap::new();
+        m.insert("chunk_hashes".into(), j_str_arr(&self.chunk_hashes));
+        m.insert("merkle_heads".into(), j_str_arr(&self.merkle_heads));
+        m.insert("span_ids".into(), j_str_arr(&self.span_ids));
+        m.insert("memory_ids".into(), j_str_arr(&self.memory_ids));
+        j_int(&mut m, "sync_seq", self.sync_seq as i64);
+        JsonValue::Object(m)
+    }
+}
+
+impl EdgeSyncDelta {
+    #[inline(never)]
+    pub fn to_json(&self) -> JsonValue {
+        let mut m = BTreeMap::new();
+        j_int(&mut m, "sync_seq", self.sync_seq as i64);
+        j_int(&mut m, "from_span_count", self.from_span_count as i64);
+        let mut chunks = Vec::with_capacity(self.chunks.len());
+        for c in &self.chunks {
+            let mut o = BTreeMap::new();
+            j_str(&mut o, "hash", &c.hash);
+            j_int(&mut o, "raw_len", c.raw_len as i64);
+            j_str(&mut o, "lz4_b64", &base64_encode(&c.lz4_bytes));
+            chunks.push(JsonValue::Object(o));
+        }
+        m.insert("chunks".into(), JsonValue::Array(chunks));
+        let mut blobs = Vec::with_capacity(self.blobs.len());
+        for b in &self.blobs {
+            let mut o = BTreeMap::new();
+            j_str(&mut o, "hash", &b.hash);
+            j_int(&mut o, "raw_len", b.raw_len as i64);
+            o.insert("chunk_hashes".into(), j_str_arr(&b.chunk_hashes));
+            blobs.push(JsonValue::Object(o));
+        }
+        m.insert("blobs".into(), JsonValue::Array(blobs));
+        let mut nodes = Vec::with_capacity(self.merkle_nodes.len());
+        for n in &self.merkle_nodes {
+            let mut o = BTreeMap::new();
+            j_str(&mut o, "hash", &n.hash);
+            j_opt_str(&mut o, "parent", &n.parent);
+            j_str(&mut o, "role", &n.role);
+            j_str(&mut o, "content_blob", &n.content_blob);
+            j_ints(
+                &mut o,
+                &[
+                    ("depth", n.depth as i64),
+                    ("raw_len", n.raw_len as i64),
+                    ("token_est", n.token_est as i64),
+                ],
+            );
+            nodes.push(JsonValue::Object(o));
+        }
+        m.insert("merkle_nodes".into(), JsonValue::Array(nodes));
+        let mut spans = Vec::with_capacity(self.spans.len());
+        for s in &self.spans {
+            let mut o = BTreeMap::new();
+            j_str(&mut o, "span_id", &s.span_id);
+            j_str(&mut o, "trace_id", &s.trace_id);
+            j_opt_str(&mut o, "parent_span_id", &s.parent_span_id);
+            j_str(&mut o, "name", &s.name);
+            j_str(&mut o, "kind", &s.kind);
+            j_opt_str(&mut o, "model", &s.model);
+            j_opt_str(&mut o, "tool_name", &s.tool_name);
+            j_opt_str(&mut o, "tool_args_blob", &s.tool_args_blob);
+            j_opt_str(&mut o, "tool_result_blob", &s.tool_result_blob);
+            j_str(&mut o, "status", &s.status);
+            j_opt_str(&mut o, "error_blob", &s.error_blob);
+            j_ints(
+                &mut o,
+                &[
+                    ("timestamp_ms", s.timestamp_ms as i64),
+                    ("input_tokens", s.input_tokens as i64),
+                    ("output_tokens", s.output_tokens as i64),
+                ],
+            );
+            j_f64(&mut o, "latency_ms", s.latency_ms);
+            j_f64(&mut o, "cost_usd", s.cost_usd);
+            j_opt_str(&mut o, "prompt_head_hash", &s.prompt_head_hash);
+            j_opt_str(&mut o, "output_blob", &s.output_blob);
+            j_opt_str(&mut o, "attrs_blob", &s.attrs_blob);
+            spans.push(JsonValue::Object(o));
+        }
+        m.insert("spans".into(), JsonValue::Array(spans));
+        let mut mems = Vec::with_capacity(self.memories.len());
+        for mem in &self.memories {
+            let mut o = BTreeMap::new();
+            j_str(&mut o, "id", &mem.id);
+            j_str(&mut o, "user_id", &mem.user_id);
+            j_str(&mut o, "content_blob", &mem.content_blob);
+            j_opt_str(&mut o, "content", &mem.content_override);
+            if let Some(ref emb) = mem.embedding {
+                let mut ev = Vec::with_capacity(emb.len());
+                for &v in emb {
+                    ev.push(JsonValue::Float(v as f64));
+                }
+                o.insert("embedding".into(), JsonValue::Array(ev));
+            }
+            j_int(&mut o, "valid_from_ms", mem.valid_from_ms as i64);
+            if let Some(vu) = mem.valid_until_ms {
+                j_int(&mut o, "valid_until_ms", vu as i64);
+            }
+            j_int(&mut o, "ingested_at_ms", mem.ingested_at_ms as i64);
+            j_f64(&mut o, "importance", mem.importance as f64);
+            mems.push(JsonValue::Object(o));
+        }
+        m.insert("memories".into(), JsonValue::Array(mems));
+        let mut edges = Vec::with_capacity(self.memory_edges.len());
+        for e in &self.memory_edges {
+            let mut o = BTreeMap::new();
+            j_str(&mut o, "from_id", &e.from_id);
+            j_str(&mut o, "relation", &e.relation);
+            j_str(&mut o, "to_id", &e.to_id);
+            edges.push(JsonValue::Object(o));
+        }
+        m.insert("memory_edges".into(), JsonValue::Array(edges));
+        JsonValue::Object(m)
+    }
+
+    #[inline(never)]
+    pub fn from_json(val: &JsonValue) -> Result<Self> {
+        if val.as_object().is_none() {
+            return Err(inv_arg("sync delta must be a JSON object"));
+        }
+        let sync_seq = j_u64(val, "sync_seq");
+        let from_span_count = j_u64(val, "from_span_count") as usize;
+
+        let mut chunks = Vec::new();
+        if let Some(arr) = j_bounded_arr(val, "chunks")? {
+            for item in arr {
+                let hash = j_req_s(item, "hash")?;
+                let (raw_len, lz4_bytes) = if let Some(b64) = j_opt_s(item, "lz4_b64") {
+                    let rl_u64 = item
+                        .get("raw_len")
+                        .and_then(JsonValue::as_u64)
+                        .ok_or_else(|| inv_arg("missing 'raw_len'"))?;
+                    let raw_len = u32::try_from(rl_u64)
+                        .map_err(|_| too_large("chunk raw_len exceeds u32"))?;
+                    if raw_len > MAX_STORED_CHUNK_RAW_BYTES {
+                        return Err(too_large("chunk raw_len exceeds cap"));
+                    }
+                    if b64.len() > (MAX_STORED_CHUNK_RAW_BYTES as usize) * 2 {
+                        return Err(too_large("chunk lz4_b64 exceeds cap"));
+                    }
+                    (raw_len, base64_decode(&b64)?)
+                } else if let Some(b64) = j_opt_s(item, "data_b64") {
+                    if b64.len() > ((MAX_STORED_CHUNK_RAW_BYTES as usize) * 4) / 3 + 64 {
+                        return Err(too_large("chunk data_b64 exceeds cap"));
+                    }
+                    let raw = base64_decode(&b64)?;
+                    let raw_len = u32::try_from(raw.len())
+                        .map_err(|_| too_large("chunk raw_len exceeds u32"))?;
+                    if raw_len > MAX_STORED_CHUNK_RAW_BYTES {
+                        return Err(too_large("chunk raw_len exceeds cap"));
+                    }
+                    (raw_len, lz4::compress(&raw))
+                } else {
+                    return Err(inv_arg("missing chunk payload"));
+                };
+                chunks.push(EdgeSyncChunk { hash, raw_len, lz4_bytes });
+            }
+        }
+
+        let mut blobs = Vec::new();
+        if let Some(arr) = j_bounded_arr(val, "blobs")? {
+            for item in arr {
+                let hash = j_req_s(item, "hash")?;
+                let raw_len = j_u64(item, "raw_len");
+                if raw_len > MAX_EDGE_SNAPSHOT_BYTES as u64 {
+                    return Err(too_large("sync blob exceeds snapshot cap"));
+                }
+                let mut chunk_hashes = Vec::new();
+                if let Some(a) = j_bounded_arr(item, "chunk_hashes")? {
+                    chunk_hashes.reserve(a.len().min(MAX_INITIAL_CAPACITY));
+                    for x in a {
+                        let s = x.as_str().ok_or_else(|| {
+                            inv_arg("chunk_hashes entries must be strings")
+                        })?;
+                        chunk_hashes.push(s.to_string());
+                    }
+                }
+                blobs.push(EdgeSyncBlob { hash, raw_len, chunk_hashes });
+            }
+        }
+
+        let mut merkle_nodes = Vec::new();
+        if let Some(arr) = j_bounded_arr(val, "merkle_nodes")? {
+            for item in arr {
+                let depth = u32::try_from(j_u64(item, "depth").max(1))
+                    .map_err(|_| inv_arg("merkle node depth exceeds u32"))?;
+                let raw_len = u32::try_from(j_u64(item, "raw_len"))
+                    .map_err(|_| too_large("merkle node raw_len exceeds u32"))?;
+                let token_est = u32::try_from(j_u64(item, "token_est"))
+                    .map_err(|_| inv_arg("merkle node token_est exceeds u32"))?;
+                merkle_nodes.push(EdgeSyncMerkleNode {
+                    hash: j_req_s(item, "hash")?,
+                    parent: j_opt_s(item, "parent"),
+                    depth,
+                    role: j_opt_s(item, "role").unwrap_or_else(|| "user".into()),
+                    content_blob: j_req_s(item, "content_blob")?,
+                    raw_len,
+                    token_est,
+                });
+            }
+        }
+
+        let mut spans = Vec::new();
+        if let Some(arr) = j_bounded_arr(val, "spans")? {
+            for item in arr {
+                spans.push(EdgeSyncSpan {
+                    span_id: j_req_s(item, "span_id")?,
+                    trace_id: j_opt_s(item, "trace_id").unwrap_or_default(),
+                    parent_span_id: j_opt_s(item, "parent_span_id"),
+                    name: j_opt_s(item, "name").unwrap_or_else(|| "span".into()),
+                    kind: j_opt_s(item, "kind").unwrap_or_else(|| "llm".into()),
+                    model: j_opt_s(item, "model"),
+                    tool_name: j_opt_s(item, "tool_name"),
+                    tool_args_blob: j_opt_s(item, "tool_args_blob"),
+                    tool_result_blob: j_opt_s(item, "tool_result_blob"),
+                    status: j_opt_s(item, "status").unwrap_or_else(|| "ok".into()),
+                    error_blob: j_opt_s(item, "error_blob"),
+                    timestamp_ms: j_u64(item, "timestamp_ms"),
+                    latency_ms: item.get("latency_ms").and_then(JsonValue::as_f64).unwrap_or(0.0),
+                    input_tokens: j_u64(item, "input_tokens"),
+                    output_tokens: j_u64(item, "output_tokens"),
+                    cost_usd: item.get("cost_usd").and_then(JsonValue::as_f64).unwrap_or(0.0),
+                    prompt_head_hash: j_opt_s(item, "prompt_head_hash"),
+                    output_blob: j_opt_s(item, "output_blob"),
+                    attrs_blob: j_opt_s(item, "attrs_blob"),
+                });
+            }
+        }
+
+        let mut memories = Vec::new();
+        if let Some(arr) = j_bounded_arr(val, "memories")? {
+            for item in arr {
+                let embedding = if let Some(a) = j_bounded_arr(item, "embedding")? {
+                    let mut v = Vec::with_capacity(a.len().min(MAX_INITIAL_CAPACITY));
+                    for el in a {
+                        let f = el.as_f64().ok_or_else(|| {
+                            inv_arg("embedding element must be numeric")
+                        })?;
+                        v.push(f as f32);
+                    }
+                    Some(v)
+                } else {
+                    None
+                };
+                memories.push(EdgeSyncMemory {
+                    id: j_req_s(item, "id")?,
+                    user_id: j_opt_s(item, "user_id").unwrap_or_else(|| "default".into()),
+                    content_blob: j_opt_s(item, "content_blob").unwrap_or_default(),
+                    content_override: j_opt_s(item, "content"),
+                    embedding,
+                    valid_from_ms: j_u64(item, "valid_from_ms"),
+                    valid_until_ms: item.get("valid_until_ms").and_then(JsonValue::as_u64),
+                    ingested_at_ms: j_u64(item, "ingested_at_ms"),
+                    importance: item.get("importance").and_then(JsonValue::as_f64).unwrap_or(0.5) as f32,
+                });
+            }
+        }
+
+        let mut memory_edges = Vec::new();
+        if let Some(arr) = j_bounded_arr(val, "memory_edges")? {
+            for item in arr {
+                if let (Some(from_id), Some(relation), Some(to_id)) = (
+                    j_opt_s(item, "from_id"),
+                    j_opt_s(item, "relation"),
+                    j_opt_s(item, "to_id"),
+                ) {
+                    memory_edges.push(EdgeMemoryEdge { from_id, relation, to_id });
+                }
+            }
+        }
+
+        Ok(Self {
+            sync_seq,
+            from_span_count,
+            chunks,
+            blobs,
+            merkle_nodes,
+            spans,
+            memories,
+            memory_edges,
+        })
+    }
+}
+
+#[inline(never)]
+fn j_bounded_arr<'a>(val: &'a JsonValue, k: &str) -> Result<Option<&'a [JsonValue]>> {
+    let Some(arr) = val.get(k).and_then(JsonValue::as_array) else {
+        return Ok(None);
+    };
+    if arr.len() > MAX_SYNC_DELTA_ITEMS {
+        return Err(too_large("sync delta item count exceeds safety cap"));
+    }
+    Ok(Some(arr))
+}
+
+impl EdgeSyncApplyResult {
+    #[inline(never)]
+    pub fn to_json(&self) -> JsonValue {
+        let mut m = BTreeMap::new();
+        j_bool(&mut m, "ok", true);
+        j_ints(
+            &mut m,
+            &[
+                ("chunks_inserted", self.chunks_inserted as i64),
+                ("chunks_deduped", self.chunks_deduped as i64),
+                ("merkle_nodes_inserted", self.merkle_nodes_inserted as i64),
+                ("spans_inserted", self.spans_inserted as i64),
+                ("spans_skipped", self.spans_skipped as i64),
+                ("memories_inserted", self.memories_inserted as i64),
+                ("memories_updated", self.memories_updated as i64),
+                ("edges_inserted", self.edges_inserted as i64),
+            ],
+        );
+        JsonValue::Object(m)
+    }
+}
+
+// ── Shared JSON & Validation Helpers ─────────────────────────────────────────────────────────────
+
+#[inline(never)]
+pub(crate) fn parse_span_from_json(val: &JsonValue) -> Result<EdgeSpan> {
+    let obj = val
+        .as_object()
+        .ok_or_else(|| inv_arg("span must be a JSON object"))?;
+    let mut span = EdgeSpan::default();
+    if let Some(s) = j_opt_s(val, "span_id") {
+        span.span_id = s;
+    }
+    if let Some(s) = j_opt_s(val, "trace_id") {
+        span.trace_id = s;
+    }
+    span.parent_span_id = j_opt_s(val, "parent_span_id");
+    if let Some(s) = j_opt_s(val, "name") {
+        span.name = s;
+    }
+    if let Some(s) = j_opt_s(val, "kind") {
+        span.kind = s;
+    }
+    span.model = j_opt_s(val, "model");
+    span.tool_name = j_opt_s(val, "tool_name");
+    span.tool_args = j_opt_s(val, "tool_args");
+    span.tool_result = j_opt_s(val, "tool_result");
+    if let Some(s) = j_opt_s(val, "status") {
+        span.status = s;
+    }
+    span.error_message = j_opt_s(val, "error_message");
+    span.timestamp_ms = j_u64(val, "timestamp_ms");
+    span.latency_ms = j_opt_f64(val, "latency_ms");
+    span.input_tokens = j_u64(val, "input_tokens");
+    span.output_tokens = j_u64(val, "output_tokens");
+    span.cost_usd = j_opt_f64(val, "cost_usd");
+    span.output_text = j_opt_s(val, "output_text");
+    if let Some(arr) = obj.get("messages").and_then(JsonValue::as_array) {
+        let mut msgs = Vec::with_capacity(arr.len());
+        for item in arr {
+            if item.as_object().is_some() {
+                msgs.push((
+                    j_opt_s(item, "role").unwrap_or_else(|| "user".into()),
+                    j_opt_s(item, "content").unwrap_or_default(),
+                ));
+            } else if let Some(pair) = item.as_array()
+                && pair.len() == 2
+            {
+                msgs.push((
+                    pair[0].as_str().unwrap_or("user").to_string(),
+                    pair[1].as_str().unwrap_or("").to_string(),
+                ));
+            }
+        }
+        if !msgs.is_empty() {
+            span.messages = Some(msgs);
+        }
+    }
+    if let Some(attrs) = obj.get("attrs").and_then(JsonValue::as_object) {
+        span.attrs = attrs.clone();
+    }
+    Ok(span)
+}
+
+fn validate_vector(vec: &[f32]) -> Result<()> {
+    if vec.is_empty() {
+        return Err(inv_arg("vector must not be empty"));
+    }
+    if vec.iter().any(|x| !x.is_finite()) {
+        return Err(inv_arg("vector contains NaN or infinite values"));
+    }
+    Ok(())
+}
+
+pub(crate) fn parse_hash32(hex: &str) -> Result<[u8; 32]> {
+    let raw = hex_decode(hex.trim())?;
+    if raw.len() != 32 {
+        return Err(inv_arg("expected 64-char hex hash"));
+    }
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&raw);
+    Ok(out)
+}
+
+// ── Binary Codec Primitives ──────────────────────────────────────────────────────────────────────
+
+#[inline(never)]
+fn v_enc(v: u64, out: &mut Vec<u8>) {
+    varint::encode_u64(v, out);
+}
+
+#[inline(never)]
+fn v_dec(data: &[u8], pos: &mut usize) -> Result<u64> {
+    varint::decode_u64(data, pos)
+}
+
+#[inline(never)]
+pub(crate) fn corrupt(msg: &str) -> DbError {
+    DbError::Corruption(msg.to_string())
+}
+
+#[inline(never)]
+pub(crate) fn too_large(msg: &str) -> DbError {
+    DbError::PayloadTooLarge(msg.to_string())
+}
+
+#[inline(never)]
+fn write_str(out: &mut Vec<u8>, s: &str) {
+    v_enc(s.len() as u64, out);
+    out.extend_from_slice(s.as_bytes());
+}
+
+#[inline(never)]
+fn write_opt_str(out: &mut Vec<u8>, s: Option<&str>) {
+    if let Some(v) = s {
+        out.push(1u8);
+        write_str(out, v);
+    } else {
+        out.push(0u8);
+    }
+}
+
+#[inline(never)]
+fn write_bytes(out: &mut Vec<u8>, b: &[u8]) {
+    v_enc(b.len() as u64, out);
+    out.extend_from_slice(b);
+}
+
+#[inline(never)]
+fn write_opt_hash(out: &mut Vec<u8>, h: Option<[u8; 32]>) {
+    if let Some(v) = h {
+        out.push(1u8);
+        out.extend_from_slice(&v);
+    } else {
+        out.push(0u8);
+    }
+}
+
+#[inline(never)]
+fn write_opt_u32(out: &mut Vec<u8>, v: Option<u32>) {
+    if let Some(x) = v {
+        out.push(1u8);
+        v_enc(x as u64, out);
+    } else {
+        out.push(0u8);
+    }
+}
+
+#[inline(never)]
+fn read_u8(data: &[u8], pos: &mut usize) -> Result<u8> {
+    if *pos >= data.len() {
+        return Err(corrupt("unexpected EOF reading u8"));
+    }
+    let b = data[*pos];
+    *pos += 1;
+    Ok(b)
+}
+
+#[inline(never)]
+fn read_exact_slice<'a>(data: &'a [u8], pos: &mut usize, n: usize) -> Result<&'a [u8]> {
+    let end = pos
+        .checked_add(n)
+        .ok_or_else(|| corrupt("offset overflow"))?;
+    if end > data.len() {
+        return Err(corrupt("unexpected EOF"));
+    }
+    let s = &data[*pos..end];
+    *pos = end;
+    Ok(s)
+}
+
+#[inline(never)]
+fn read_u64_le(data: &[u8], pos: &mut usize) -> Result<u64> {
+    let s = read_exact_slice(data, pos, 8)?;
+    Ok(u64::from_le_bytes(s.try_into().unwrap()))
+}
+
+#[inline(never)]
+fn read_f32(data: &[u8], pos: &mut usize) -> Result<f32> {
+    let s = read_exact_slice(data, pos, 4)?;
+    Ok(f32::from_le_bytes(s.try_into().unwrap()))
+}
+
+#[inline(never)]
+fn read_f64(data: &[u8], pos: &mut usize) -> Result<f64> {
+    let s = read_exact_slice(data, pos, 8)?;
+    Ok(f64::from_le_bytes(s.try_into().unwrap()))
+}
+
+#[inline(never)]
+fn read_count(data: &[u8], pos: &mut usize) -> Result<usize> {
+    let c_u64 = v_dec(data, pos)?;
+    if c_u64 > MAX_SECTION_ITEMS as u64 {
+        return Err(corrupt("section count exceeds safety limit"));
+    }
+    usize::try_from(c_u64).map_err(|_| corrupt("section count exceeds usize"))
+}
+
+#[inline(never)]
+fn read_bytes(data: &[u8], pos: &mut usize) -> Result<Vec<u8>> {
+    let len_u64 = v_dec(data, pos)?;
+    let len = usize::try_from(len_u64).map_err(|_| corrupt("byte length exceeds usize"))?;
+    Ok(read_exact_slice(data, pos, len)?.to_vec())
+}
+
+#[inline(never)]
+fn read_str(data: &[u8], pos: &mut usize) -> Result<String> {
+    let bytes = read_bytes(data, pos)?;
+    String::from_utf8(bytes).map_err(|_| corrupt("invalid UTF-8 string in snapshot"))
+}
+
+#[inline(never)]
+fn read_opt_str(data: &[u8], pos: &mut usize) -> Result<Option<String>> {
+    if read_u8(data, pos)? != 0 {
+        Ok(Some(read_str(data, pos)?))
+    } else {
+        Ok(None)
+    }
+}
+
+#[inline(never)]
+fn read_hash(data: &[u8], pos: &mut usize) -> Result<[u8; 32]> {
+    let s = read_exact_slice(data, pos, 32)?;
+    let mut h = [0u8; 32];
+    h.copy_from_slice(s);
+    Ok(h)
+}
+
+#[inline(never)]
+fn read_opt_hash(data: &[u8], pos: &mut usize) -> Result<Option<[u8; 32]>> {
+    if read_u8(data, pos)? != 0 {
+        Ok(Some(read_hash(data, pos)?))
+    } else {
+        Ok(None)
+    }
+}
+
+#[inline(never)]
+fn read_opt_u32(data: &[u8], pos: &mut usize) -> Result<Option<u32>> {
+    if read_u8(data, pos)? != 0 {
+        Ok(Some(v_dec(data, pos)? as u32))
+    } else {
+        Ok(None)
+    }
+}
+
+// ── Lightweight Embedded SQL Parser & Executor ───────────────────────────────────────────────────
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SqlAgg {
+    Count,
+    Sum,
+    Avg,
+    Min,
+    Max,
+}
+
+#[derive(Debug, Clone)]
+struct SqlSelectItem {
+    expr: String,
+    agg: Option<SqlAgg>,
+    alias: Option<String>,
+    raw_label: String,
+}
+
+impl SqlSelectItem {
+    fn output_name(&self) -> String {
+        self.alias
+            .clone()
+            .unwrap_or_else(|| self.raw_label.clone())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SqlCmpOp {
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    Like,
+    IsNull,
+    IsNotNull,
+}
+
+#[derive(Debug, Clone)]
+struct SqlPred {
+    col: String,
+    op: SqlCmpOp,
+    val: JsonValue,
+}
+
+#[derive(Debug, Clone)]
+struct ParsedSql {
+    select_star: bool,
+    select_items: Vec<SqlSelectItem>,
+    table: String,
+    where_clauses: Vec<SqlPred>,
+    group_by: Vec<String>,
+    order_by: Option<(String, bool)>,
+    limit: Option<usize>,
+}
+
+fn default_table_columns(table: &str) -> Vec<String> {
+    let cols: &[&str] = match table.to_ascii_lowercase().as_str() {
+        "spans" => &[
+            "span_id",
+            "trace_id",
+            "name",
+            "kind",
+            "model",
+            "tool_name",
+            "status",
+            "timestamp_ms",
+            "latency_ms",
+            "input_tokens",
+            "output_tokens",
+            "cost_usd",
+            "prompt_head_hash",
+            "output_text",
+        ],
+        "memories" => &[
+            "id",
+            "user_id",
+            "content",
+            "valid_from_ms",
+            "valid_until_ms",
+            "importance",
+            "active",
+        ],
+        "vectors" => &["id", "namespace", "dim", "norm", "text"],
+        "sensors" => &[
+            "episode_id",
+            "timestamp_ms",
+            "modality",
+            "dim",
+            "mean",
+            "min_val",
+            "max_val",
+        ],
+        "kv_cache" => &[
+            "total_conversations",
+            "total_merkle_nodes",
+            "total_logical_bytes",
+            "total_physical_bytes",
+            "compression_dedup_ratio",
+            "total_turns_ingested",
+            "reused_prefix_turns",
+            "kv_cache_reuse_ratio",
+            "cache_bust_cliffs",
+        ],
+        "agent_loops" => &["trace_id", "step_signature", "repeat_count", "start_index"],
+        "dedup_stats" => &[
+            "logical_bytes_total",
+            "stored_bytes_total",
+            "dedup_ratio",
+            "unique_chunks",
+            "total_chunk_refs",
+            "unique_strings",
+            "total_string_refs",
+            "unique_vectors",
+            "total_vector_refs",
+            "frames_stored",
+            "sensor_frames_stored",
+        ],
+        _ => &[],
+    };
+    let mut out = Vec::with_capacity(cols.len());
+    for &c in cols {
+        out.push(c.to_string());
+    }
+    out
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum SqlTok {
+    Ident(String),
+    Str(String),
+    Num(String),
+    Sym(String),
+}
+
+fn tokenize_sql(sql: &str) -> Result<Vec<SqlTok>> {
+    let mut toks = Vec::new();
+    let chars: Vec<char> = sql.chars().collect();
+    let mut i = 0usize;
+    while i < chars.len() {
+        let c = chars[i];
+        if c.is_ascii_whitespace() || c == ';' {
+            i += 1;
+            continue;
+        }
+        if c == '\'' {
+            i += 1;
+            let mut s = String::new();
+            let mut closed = false;
+            while i < chars.len() {
+                if chars[i] == '\'' {
+                    if i + 1 < chars.len() && chars[i + 1] == '\'' {
+                        s.push('\'');
+                        i += 2;
+                    } else {
+                        closed = true;
+                        i += 1;
+                        break;
+                    }
+                } else {
+                    s.push(chars[i]);
+                    i += 1;
+                }
+            }
+            if !closed {
+                return Err(qparse("unterminated string literal in SQL"));
+            }
+            toks.push(SqlTok::Str(s));
+            continue;
+        }
+        if c.is_ascii_digit()
+            || (c == '-' && i + 1 < chars.len() && chars[i + 1].is_ascii_digit())
+        {
+            let start = i;
+            i += 1;
+            while i < chars.len() && (chars[i].is_ascii_digit() || chars[i] == '.') {
+                i += 1;
+            }
+            let num: String = chars[start..i].iter().collect();
+            toks.push(SqlTok::Num(num));
+            continue;
+        }
+        if c.is_ascii_alphabetic() || c == '_' {
+            let start = i;
+            i += 1;
+            while i < chars.len()
+                && (chars[i].is_ascii_alphanumeric() || chars[i] == '_' || chars[i] == '.')
+            {
+                i += 1;
+            }
+            let ident: String = chars[start..i].iter().collect();
+            toks.push(SqlTok::Ident(ident));
+            continue;
+        }
+        if i + 1 < chars.len() {
+            let two: String = [c, chars[i + 1]].iter().collect();
+            if matches!(two.as_str(), "!=" | "<>" | "<=" | ">=") {
+                toks.push(SqlTok::Sym(two));
+                i += 2;
+                continue;
+            }
+        }
+        if matches!(c, '*' | ',' | '(' | ')' | '=' | '<' | '>') {
+            toks.push(SqlTok::Sym(c.to_string()));
+            i += 1;
+            continue;
+        }
+        return Err(qparse("unexpected character in SQL"));
+    }
+    Ok(toks)
+}
+
+fn is_kw(tok: Option<&SqlTok>, kw: &str) -> bool {
+    matches!(tok, Some(SqlTok::Ident(s)) if s.eq_ignore_ascii_case(kw))
+}
+
+fn parse_edge_sql(sql: &str) -> Result<ParsedSql> {
+    let toks = tokenize_sql(sql)?;
+    let mut p = 0usize;
+    if !is_kw(toks.get(p), "SELECT") {
+        return Err(qparse("SQL query must start with SELECT"));
+    }
+    p += 1;
+
+    let mut select_star = false;
+    let mut select_items = Vec::new();
+    if matches!(toks.get(p), Some(SqlTok::Sym(s)) if s == "*") {
+        select_star = true;
+        p += 1;
+    } else {
+        loop {
+            let ident = match toks.get(p) {
+                Some(SqlTok::Ident(s)) => {
+                    p += 1;
+                    s.clone()
+                }
+                _ => {
+                    return Err(qparse("expected column or aggregate in SELECT list"))
+                }
+            };
+            let (expr, agg, raw_label) =
+                if matches!(toks.get(p), Some(SqlTok::Sym(s)) if s == "(") {
+                    p += 1;
+                    let agg_fn = match ident.to_ascii_uppercase().as_str() {
+                        "COUNT" => SqlAgg::Count,
+                        "SUM" => SqlAgg::Sum,
+                        "AVG" => SqlAgg::Avg,
+                        "MIN" => SqlAgg::Min,
+                        "MAX" => SqlAgg::Max,
+                        _ => return Err(qparse("unsupported aggregate function")),
+                    };
+                    let arg = match toks.get(p) {
+                        Some(SqlTok::Sym(s)) if s == "*" => {
+                            p += 1;
+                            "*".to_string()
+                        }
+                        Some(SqlTok::Ident(c)) => {
+                            p += 1;
+                            c.clone()
+                        }
+                        _ => {
+                            return Err(qparse("expected '*' or column name inside aggregate"))
+                        }
+                    };
+                    if !matches!(toks.get(p), Some(SqlTok::Sym(s)) if s == ")") {
+                        return Err(qparse("expected ')' after aggregate argument"));
+                    }
+                    p += 1;
+                    let mut lbl = ident.to_ascii_uppercase();
+                    lbl.push('(');
+                    lbl.push_str(&arg);
+                    lbl.push(')');
+                    (arg, Some(agg_fn), lbl)
+                } else {
+                    (ident.clone(), None, ident)
+                };
+
+            let alias = if is_kw(toks.get(p), "AS") {
+                p += 1;
+                match toks.get(p) {
+                    Some(SqlTok::Ident(a)) => {
+                        p += 1;
+                        Some(a.clone())
+                    }
+                    _ => return Err(qparse("expected alias after AS")),
+                }
+            } else {
+                None
+            };
+
+            select_items.push(SqlSelectItem {
+                expr,
+                agg,
+                alias,
+                raw_label,
+            });
+            if matches!(toks.get(p), Some(SqlTok::Sym(s)) if s == ",") {
+                p += 1;
+            } else {
+                break;
+            }
+        }
+    }
+
+    if !is_kw(toks.get(p), "FROM") {
+        return Err(qparse("expected FROM clause"));
+    }
+    p += 1;
+    let table = match toks.get(p) {
+        Some(SqlTok::Ident(t)) => {
+            p += 1;
+            t.clone()
+        }
+        _ => return Err(qparse("expected table name after FROM")),
+    };
+
+    let mut where_clauses = Vec::new();
+    if is_kw(toks.get(p), "WHERE") {
+        p += 1;
+        loop {
+            let col = match toks.get(p) {
+                Some(SqlTok::Ident(c)) => {
+                    p += 1;
+                    c.clone()
+                }
+                _ => {
+                    return Err(qparse("expected column name in WHERE predicate"))
+                }
+            };
+            let (op, val) = if is_kw(toks.get(p), "IS") {
+                p += 1;
+                if is_kw(toks.get(p), "NOT") {
+                    p += 1;
+                    if !is_kw(toks.get(p), "NULL") {
+                        return Err(qparse("expected NULL after IS NOT"));
+                    }
+                    p += 1;
+                    (SqlCmpOp::IsNotNull, JsonValue::Null)
+                } else if is_kw(toks.get(p), "NULL") {
+                    p += 1;
+                    (SqlCmpOp::IsNull, JsonValue::Null)
+                } else {
+                    return Err(qparse("expected NULL or NOT NULL after IS"));
+                }
+            } else {
+                let cmp = if is_kw(toks.get(p), "LIKE") {
+                    p += 1;
+                    SqlCmpOp::Like
+                } else {
+                    match toks.get(p) {
+                        Some(SqlTok::Sym(s)) => {
+                            p += 1;
+                            match s.as_str() {
+                                "=" => SqlCmpOp::Eq,
+                                "!=" | "<>" => SqlCmpOp::Ne,
+                                "<" => SqlCmpOp::Lt,
+                                "<=" => SqlCmpOp::Le,
+                                ">" => SqlCmpOp::Gt,
+                                ">=" => SqlCmpOp::Ge,
+                                _ => return Err(qparse("unsupported comparison operator")),
+                            }
+                        }
+                        _ => {
+                            return Err(qparse("expected comparison operator in WHERE"))
+                        }
+                    }
+                };
+                let lit = match toks.get(p) {
+                    Some(SqlTok::Str(s)) => {
+                        p += 1;
+                        JsonValue::String(s.clone())
+                    }
+                    Some(SqlTok::Num(n)) => {
+                        p += 1;
+                        if n.contains('.') {
+                            JsonValue::Float(
+                                n.parse::<f64>()
+                                    .map_err(|_| qparse("invalid float literal"))?,
+                            )
+                        } else {
+                            JsonValue::Int(
+                                n.parse::<i64>().map_err(|_| qparse("invalid int literal"))?,
+                            )
+                        }
+                    }
+                    Some(SqlTok::Ident(b)) if b.eq_ignore_ascii_case("true") => {
+                        p += 1;
+                        JsonValue::Bool(true)
+                    }
+                    Some(SqlTok::Ident(b)) if b.eq_ignore_ascii_case("false") => {
+                        p += 1;
+                        JsonValue::Bool(false)
+                    }
+                    Some(SqlTok::Ident(b)) if b.eq_ignore_ascii_case("null") => {
+                        p += 1;
+                        JsonValue::Null
+                    }
+                    _ => {
+                        return Err(qparse("expected literal value in WHERE clause"))
+                    }
+                };
+                (cmp, lit)
+            };
+            where_clauses.push(SqlPred { col, op, val });
+            if is_kw(toks.get(p), "AND") {
+                p += 1;
+            } else {
+                break;
+            }
+        }
+    }
+
+    let mut group_by = Vec::new();
+    if is_kw(toks.get(p), "GROUP") {
+        p += 1;
+        if !is_kw(toks.get(p), "BY") {
+            return Err(qparse("expected BY after GROUP"));
+        }
+        p += 1;
+        loop {
+            match toks.get(p) {
+                Some(SqlTok::Ident(c)) => {
+                    p += 1;
+                    group_by.push(c.clone());
+                }
+                _ => return Err(qparse("expected column in GROUP BY")),
+            }
+            if matches!(toks.get(p), Some(SqlTok::Sym(s)) if s == ",") {
+                p += 1;
+            } else {
+                break;
+            }
+        }
+    }
+
+    let mut order_by = None;
+    if is_kw(toks.get(p), "ORDER") {
+        p += 1;
+        if !is_kw(toks.get(p), "BY") {
+            return Err(qparse("expected BY after ORDER"));
+        }
+        p += 1;
+        let col = match toks.get(p) {
+            Some(SqlTok::Ident(c)) => {
+                p += 1;
+                if matches!(toks.get(p), Some(SqlTok::Sym(s)) if s == "(") {
+                    p += 1;
+                    let arg = match toks.get(p) {
+                        Some(SqlTok::Sym(s)) if s == "*" => {
+                            p += 1;
+                            "*".to_string()
+                        }
+                        Some(SqlTok::Ident(a)) => {
+                            p += 1;
+                            a.clone()
+                        }
+                        _ => {
+                            return Err(qparse("expected aggregate arg in ORDER BY"))
+                        }
+                    };
+                    if !matches!(toks.get(p), Some(SqlTok::Sym(s)) if s == ")") {
+                        return Err(qparse("expected ')' in ORDER BY"));
+                    }
+                    p += 1;
+                    let mut lbl = c.to_ascii_uppercase();
+                    lbl.push('(');
+                    lbl.push_str(&arg);
+                    lbl.push(')');
+                    lbl
+                } else {
+                    c.clone()
+                }
+            }
+            _ => return Err(qparse("expected column in ORDER BY")),
+        };
+        let desc = if is_kw(toks.get(p), "DESC") {
+            p += 1;
+            true
+        } else {
+            if is_kw(toks.get(p), "ASC") {
+                p += 1;
+            }
+            false
+        };
+        order_by = Some((col, desc));
+    }
+
+    let mut limit = None;
+    if is_kw(toks.get(p), "LIMIT") {
+        p += 1;
+        match toks.get(p) {
+            Some(SqlTok::Num(n)) => {
+                p += 1;
+                limit = Some(
+                    n.parse::<usize>()
+                        .map_err(|_| qparse("invalid LIMIT"))?,
+                );
+            }
+            _ => return Err(qparse("expected integer after LIMIT")),
+        }
+    }
+
+    if p < toks.len() {
+        return Err(qparse("unexpected trailing SQL token"));
+    }
+
+    Ok(ParsedSql {
+        select_star,
+        select_items,
+        table,
+        where_clauses,
+        group_by,
+        order_by,
+        limit,
+    })
+}
+
+fn eval_sql_pred(row: &BTreeMap<String, JsonValue>, pred: &SqlPred) -> bool {
+    let val = row.get(&pred.col).unwrap_or(&JsonValue::Null);
+    match pred.op {
+        SqlCmpOp::IsNull => matches!(val, JsonValue::Null),
+        SqlCmpOp::IsNotNull => !matches!(val, JsonValue::Null),
+        SqlCmpOp::Like => {
+            let (Some(hay), Some(pat)) = (val.as_str(), pred.val.as_str()) else {
+                return false;
+            };
+            sql_like_match(hay, pat)
+        }
+        SqlCmpOp::Eq => cmp_json_values(val, &pred.val) == std::cmp::Ordering::Equal,
+        SqlCmpOp::Ne => cmp_json_values(val, &pred.val) != std::cmp::Ordering::Equal,
+        SqlCmpOp::Lt => {
+            !matches!(val, JsonValue::Null)
+                && cmp_json_values(val, &pred.val) == std::cmp::Ordering::Less
+        }
+        SqlCmpOp::Le => {
+            !matches!(val, JsonValue::Null)
+                && cmp_json_values(val, &pred.val) != std::cmp::Ordering::Greater
+        }
+        SqlCmpOp::Gt => {
+            !matches!(val, JsonValue::Null)
+                && cmp_json_values(val, &pred.val) == std::cmp::Ordering::Greater
+        }
+        SqlCmpOp::Ge => {
+            !matches!(val, JsonValue::Null)
+                && cmp_json_values(val, &pred.val) != std::cmp::Ordering::Less
+        }
+    }
+}
+
+fn sql_like_match(text: &str, pattern: &str) -> bool {
+    let t: Vec<char> = text.to_ascii_lowercase().chars().collect();
+    let p: Vec<char> = pattern.to_ascii_lowercase().chars().collect();
+    let (mut ti, mut pi) = (0usize, 0usize);
+    let (mut star_pi, mut star_ti) = (None, 0usize);
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == '_' || p[pi] == t[ti]) {
+            ti += 1;
+            pi += 1;
+        } else if pi < p.len() && p[pi] == '%' {
+            star_pi = Some(pi);
+            star_ti = ti;
+            pi += 1;
+        } else if let Some(sp) = star_pi {
+            pi = sp + 1;
+            star_ti += 1;
+            ti = star_ti;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '%' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+fn cmp_json_values(a: &JsonValue, b: &JsonValue) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    match (a, b) {
+        (JsonValue::Null, JsonValue::Null) => Ordering::Equal,
+        (JsonValue::Null, _) => Ordering::Less,
+        (_, JsonValue::Null) => Ordering::Greater,
+        (JsonValue::Bool(x), JsonValue::Bool(y)) => x.cmp(y),
+        (JsonValue::Int(x), JsonValue::Int(y)) => x.cmp(y),
+        (JsonValue::Float(x), JsonValue::Float(y)) => x.total_cmp(y),
+        (JsonValue::Int(x), JsonValue::Float(y)) => (*x as f64).total_cmp(y),
+        (JsonValue::Float(x), JsonValue::Int(y)) => x.total_cmp(&(*y as f64)),
+        (JsonValue::String(x), JsonValue::String(y)) => x.cmp(y),
+        _ => a.to_canonical_string().cmp(&b.to_canonical_string()),
+    }
+}
+
+fn eval_select_agg(
+    filtered: &[BTreeMap<String, JsonValue>],
+    idxs: &[usize],
+    item: &SqlSelectItem,
+) -> JsonValue {
+    match item.agg {
+        None => idxs
+            .first()
+            .and_then(|&i| filtered[i].get(&item.expr))
+            .cloned()
+            .unwrap_or(JsonValue::Null),
+        Some(SqlAgg::Count) => {
+            if item.expr == "*" {
+                JsonValue::Int(idxs.len() as i64)
+            } else {
+                let c = idxs
+                    .iter()
+                    .filter(|&&i| !matches!(filtered[i].get(&item.expr), None | Some(JsonValue::Null)))
+                    .count();
+                JsonValue::Int(c as i64)
+            }
+        }
+        Some(SqlAgg::Sum) => {
+            let mut sum = 0.0f64;
+            let mut has_val = false;
+            for &i in idxs {
+                if let Some(v) = filtered[i].get(&item.expr).and_then(JsonValue::as_f64) {
+                    sum += v;
+                    has_val = true;
+                }
+            }
+            if has_val {
+                JsonValue::Float(sum)
+            } else {
+                JsonValue::Null
+            }
+        }
+        Some(SqlAgg::Avg) => {
+            let mut sum = 0.0f64;
+            let mut cnt = 0u64;
+            for &i in idxs {
+                if let Some(v) = filtered[i].get(&item.expr).and_then(JsonValue::as_f64) {
+                    sum += v;
+                    cnt += 1;
+                }
+            }
+            if cnt > 0 {
+                JsonValue::Float(sum / cnt as f64)
+            } else {
+                JsonValue::Null
+            }
+        }
+        Some(SqlAgg::Min) => idxs
+            .iter()
+            .filter_map(|&i| filtered[i].get(&item.expr))
+            .filter(|v| !matches!(v, JsonValue::Null))
+            .min_by(|a, b| cmp_json_values(a, b))
+            .cloned()
+            .unwrap_or(JsonValue::Null),
+        Some(SqlAgg::Max) => idxs
+            .iter()
+            .filter_map(|&i| filtered[i].get(&item.expr))
+            .filter(|v| !matches!(v, JsonValue::Null))
+            .max_by(|a, b| cmp_json_values(a, b))
+            .cloned()
+            .unwrap_or(JsonValue::Null),
+    }
+}
+
+// ── Unit Tests ───────────────────────────────────────────────────────────────────────────────────
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_merkle_prefix_dedup_and_kv_cache_cliff() {
+        let mut db = TrajectEdgeDb::new();
+        let system_prompt = "You are an embedded autonomous robotics & coding assistant. ".repeat(20);
+        let mut convo = vec![("system".to_string(), system_prompt)];
+        let mut last_head = String::new();
+
+        for turn in 1..=50 {
+            convo.push((
+                "user".to_string(),
+                format!("Turn {turn}: analyze telemetry window #{turn} and check joint limits."),
+            ));
+            convo.push((
+                "assistant".to_string(),
+                format!("Turn {turn} analysis complete: torque nominal across all 6 actuators."),
+            ));
+            let res = db.ingest_messages(
+                "trace-local-1",
+                &convo,
+                EdgeSpanMeta {
+                    model: Some("llama-3.2-3b-q4".into()),
+                    latency_ms: 45.0,
+                    input_tokens: (turn * 120) as u64,
+                    output_tokens: 40,
+                    ..Default::default()
+                },
+            );
+            last_head = res.head_hash;
+            if turn > 1 {
+                assert!(res.kv_cache_reuse_ratio > 0.5);
+            }
+        }
+
+        // Lossless conversation reconstruction in O(turns)
+        let reconstructed = db.reconstruct_conversation(&last_head).unwrap();
+        assert_eq!(reconstructed, convo);
+
+        // 50-turn growing conversation must achieve > 10x dedup+compression ratio!
+        let kv = db.kv_cache_stats();
+        assert_eq!(kv.total_conversations, 50);
+        assert_eq!(kv.total_merkle_nodes, convo.len());
+        assert!(
+            kv.compression_dedup_ratio > 10.0,
+            "expected >10x ratio, got {:.2}x",
+            kv.compression_dedup_ratio
+        );
+        assert!(kv.kv_cache_reuse_ratio > 0.90);
+        assert!(kv.cache_bust_cliffs.is_empty());
+
+        // Mutate the system prompt (turn 0) -> triggers KV-cache bust cliff!
+        let mut busted = convo.clone();
+        busted[0].1 = "MUTATED SYSTEM PROMPT WITH TIMESTAMP 12345".to_string();
+        let cliff_res = db.ingest_messages("trace-local-1", &busted, EdgeSpanMeta::default());
+        assert_eq!(cliff_res.kv_cache_reuse_ratio, 0.0);
+        assert_eq!(db.kv_cache_stats().cache_bust_cliffs.len(), 1);
+    }
+
+    #[test]
+    fn test_universal_dedup_fastcdc_blobs_and_tool_outputs() {
+        let mut db = TrajectEdgeDb::new();
+        // Build a 64 KiB pseudo-random document with realistic structure
+        let mut doc = Vec::with_capacity(65_536);
+        let mut st = 0x1234_5678_9ABC_DEF0u64;
+        for i in 0..1024 {
+            st = st.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            let line = format!("REC-{i:04}: sensor_hash={st:016x} payload=telemetry_block\n");
+            doc.extend_from_slice(line.as_bytes());
+        }
+        let h1 = db.put_blob(&doc);
+        assert_eq!(db.get_blob(&h1).unwrap(), doc);
+
+        // Prepend 73 bytes (shifts every single byte offset!) -> FastCDC MUST still dedup >80% of chunks!
+        let mut shifted = b"INSERTED_HEADER_THAT_SHIFTS_ALL_OFFSETS_BY_73_BYTES_FOR_FASTCDC_TEST!!!\n".to_vec();
+        shifted.extend_from_slice(&doc);
+        let h2 = db.put_blob(&shifted);
+        assert_ne!(h1, h2);
+        assert_eq!(db.get_blob(&h2).unwrap(), shifted);
+
+        let d = db.dedup_stats();
+        assert!(
+            d.total_chunk_refs > d.unique_chunks as u64,
+            "FastCDC must reuse shifted chunks: refs={} unique={}",
+            d.total_chunk_refs,
+            d.unique_chunks
+        );
+
+        // Also ingest same document as tool_result across 20 spans -> zero extra chunk bytes!
+        let doc_str = String::from_utf8(doc.clone()).unwrap();
+        let chunks_before = db.dedup_stats().unique_chunks;
+        for i in 0..20 {
+            db.ingest_span(EdgeSpan {
+                trace_id: "tr-tools".into(),
+                name: "read_manual".into(),
+                kind: "tool".into(),
+                tool_name: Some("fs_read".into()),
+                tool_args: Some(r#"{"path":"/etc/robot.cfg"}"#.into()),
+                tool_result: Some(doc_str.clone()),
+                output_text: Some(format!("read {i} ok")),
+                ..Default::default()
+            })
+            .unwrap();
+        }
+        let d_after = db.dedup_stats();
+        assert!(d_after.unique_chunks <= chunks_before + 22);
+        assert!(
+            d_after.dedup_ratio > 10.0,
+            "expected >10x universal dedup ratio across repeated tool outputs, got {:.2}x",
+            d_after.dedup_ratio
+        );
+    }
+
+    #[test]
+    fn test_temporal_frame_delta_deduplication() {
+        let mut db = TrajectEdgeDb::new();
+        // Simulated 64x64 RGBA8 screen capture (16,384 bytes) with smooth gradient
+        let mut frame0 = vec![0u8; 64 * 64 * 4];
+        for (i, b) in frame0.iter_mut().enumerate() {
+            *b = ((i * 31 + 17) % 251) as u8;
+        }
+        let mut prev_hash = db
+            .put_frame(&frame0, None, 64, 64, "rgba8")
+            .unwrap();
+        assert_eq!(db.get_frame(&prev_hash).unwrap(), frame0);
+
+        // 25 subsequent frames where only a tiny cursor/HUD region (256 bytes = 1.5%) changes!
+        let mut cur = frame0.clone();
+        let mut hashes = vec![prev_hash.clone()];
+        for step in 1..=25u8 {
+            for px in 0..256 {
+                cur[1000 + px] = cur[1000 + px].wrapping_add(step);
+            }
+            let h = db
+                .put_frame(&cur, Some(&prev_hash), 64, 64, "rgba8")
+                .unwrap();
+            assert_eq!(db.get_frame(&h).unwrap(), cur);
+            prev_hash = h.clone();
+            hashes.push(h);
+        }
+
+        // Verify frame0 and final frame both reconstruct bit-for-bit losslessly
+        assert_eq!(db.get_frame(&hashes[0]).unwrap(), frame0);
+        assert_eq!(db.get_frame(hashes.last().unwrap()).unwrap(), cur);
+
+        let d = db.dedup_stats();
+        let frame_ratio = d.frame_logical_bytes as f64 / d.frame_stored_bytes.max(1) as f64;
+        assert!(
+            frame_ratio > 10.0,
+            "expected >10x temporal frame-delta compression, got {:.2}x (logical={}, stored={})",
+            frame_ratio,
+            d.frame_logical_bytes,
+            d.frame_stored_bytes
+        );
+    }
+
+    #[test]
+    fn test_vector_dedup_sq8_and_hybrid_rrf_search() {
+        let mut db = TrajectEdgeDb::new();
+        let emb_a: Vec<f32> = (0..64).map(|i| if i < 32 { 1.0 } else { -0.2 }).collect();
+        let emb_b: Vec<f32> = (0..64).map(|i| if i >= 32 { 1.0 } else { -0.2 }).collect();
+
+        // Insert duplicate embeddings across multiple docs -> VectorPool deduplicates them!
+        db.upsert_vector(
+            "doc-battery",
+            "manual",
+            &emb_a,
+            Some("Lithium battery voltage thermal shutdown procedure"),
+            BTreeMap::new(),
+        )
+        .unwrap();
+        db.upsert_vector(
+            "doc-battery-copy",
+            "manual",
+            &emb_a,
+            Some("Backup battery power management"),
+            BTreeMap::new(),
+        )
+        .unwrap();
+        db.upsert_vector(
+            "doc-lidar",
+            "manual",
+            &emb_b,
+            Some("LiDAR point cloud calibration matrix"),
+            BTreeMap::new(),
+        )
+        .unwrap();
+
+        let d = db.dedup_stats();
+        assert_eq!(d.unique_vectors, 2);
+        assert_eq!(d.total_vector_refs, 3);
+        assert!(d.vector_logical_bytes > d.vector_stored_bytes * 3);
+
+        // Vector search (SQ8 + sign sketch)
+        let vhits = db.search_vectors(&emb_a, Some("manual"), 2);
+        assert_eq!(vhits.len(), 2);
+        assert!(vhits[0].score > 0.99);
+
+        // NaN query must never panic
+        assert!(db.search_vectors(&[f32::NAN; 64], None, 5).is_empty());
+
+        // Hybrid RRF fuses BM25 ("thermal shutdown") + vector (`emb_a`) -> `doc-battery` wins decisively!
+        let hhits = db.hybrid_search("thermal shutdown battery", Some(&emb_a), Some("manual"), 3);
+        assert_eq!(hhits[0].id, "doc-battery");
+    }
+
+    #[test]
+    fn test_bitemporal_memory_and_graph_recall() {
+        let mut db = TrajectEdgeDb::new();
+        db.remember(
+            "m1",
+            "u1",
+            "User lives in Austin Texas",
+            Some(vec![1.0, 0.0, 0.0, 0.0]),
+            1000,
+            0.8,
+        )
+        .unwrap();
+        db.invalidate_memory("m1", 2000);
+        db.remember(
+            "m2",
+            "u1",
+            "User moved to Tokyo Japan",
+            Some(vec![0.9, 0.4, 0.0, 0.0]),
+            2000,
+            0.95,
+        )
+        .unwrap();
+        db.remember(
+            "m3",
+            "u1",
+            "User prefers dark mode and Rust",
+            Some(vec![0.0, 0.0, 1.0, 0.0]),
+            1500,
+            0.9,
+        )
+        .unwrap();
+        db.add_memory_edge("m2", "supersedes", "m1");
+        db.add_memory_edge("m2", "same_user_pref", "m3");
+
+        // As of t=1500: m1 is valid, m2 is NOT yet valid!
+        let past = db.recall_memory("u1", "lives Austin Tokyo", None, Some(1500), 5);
+        assert_eq!(past.len(), 1);
+        assert_eq!(past[0].id, "m1");
+
+        // Current (as_of=None): m1 is invalidated, m2 is returned with 1-hop neighbor m3!
+        let current = db.recall_memory(
+            "u1",
+            "Tokyo",
+            Some(&[0.9, 0.4, 0.0, 0.0]),
+            None,
+            5,
+        );
+        assert_eq!(current[0].id, "m2");
+        assert!(current[0].neighbors.iter().any(|n| n.target_id == "m3" && n.relation == "same_user_pref"));
+    }
+
+    #[test]
+    fn test_trajectory_match_loop_detector_and_robotics_sensor_ring() {
+        let mut db = TrajectEdgeDb::new();
+        for i in 0..5 {
+            db.ingest_span(EdgeSpan {
+                trace_id: "tr-stuck".into(),
+                name: "web_search".into(),
+                kind: "tool".into(),
+                tool_name: Some("search_api".into()),
+                status: if i == 4 { "error".into() } else { "ok".into() },
+                timestamp_ms: 100 + i as u64,
+                ..Default::default()
+            })
+            .unwrap();
+        }
+        db.ingest_span(EdgeSpan {
+            trace_id: "tr-good".into(),
+            name: "plan".into(),
+            kind: "llm".into(),
+            timestamp_ms: 10,
+            ..Default::default()
+        })
+        .unwrap();
+        db.ingest_span(EdgeSpan {
+            trace_id: "tr-good".into(),
+            name: "exec".into(),
+            kind: "tool".into(),
+            tool_name: Some("motor_move".into()),
+            timestamp_ms: 20,
+            ..Default::default()
+        })
+        .unwrap();
+
+        assert_eq!(
+            db.match_trajectory("llm -> tool:motor_move"),
+            vec!["tr-good".to_string()]
+        );
+        let loops = db.detect_agent_loops(3);
+        assert_eq!(loops.len(), 1);
+        assert_eq!(loops[0].trace_id, "tr-stuck");
+        assert_eq!(loops[0].repeat_count, 5);
+
+        // Robotics sensor ring with smooth telemetry + eviction wraparound
+        db.set_max_sensor_frames(100);
+        let mut expected = Vec::new();
+        for step in 0..120u64 {
+            // 16 channels where 15 channels stay steady and 1 channel drifts smoothly!
+            let mut vals = vec![9.81f32; 16];
+            vals[0] = 1.0 + (step as f32) * 0.001;
+            expected.push((step + 1, vals.clone()));
+            db.ingest_sensor_frame("ep-drone-1", step + 1, "imu_16ch", vals);
+        }
+        let decoded = db
+            .get_sensor_frames(Some("ep-drone-1"), Some("imu_16ch"))
+            .unwrap();
+        assert_eq!(decoded.len(), 100);
+        // Bit-exact lossless check after ring wraparound eviction!
+        for (got, (exp_ts, exp_vals)) in decoded.iter().zip(expected[20..].iter()) {
+            assert_eq!(got.timestamp_ms, *exp_ts);
+            for (&a, &b) in got.values.iter().zip(exp_vals.iter()) {
+                assert_eq!(a.to_bits(), b.to_bits());
+            }
+        }
+        let d = db.dedup_stats();
+        let sensor_ratio = d.sensor_logical_bytes as f64 / d.sensor_stored_bytes.max(1) as f64;
+        assert!(
+            sensor_ratio > 4.0,
+            "expected >4x lossless sensor XOR+RLE ratio, got {:.2}x",
+            sensor_ratio
+        );
+    }
+
+    #[test]
+    fn test_embedded_sql_and_tedge_snapshot_security() {
+        let mut db = TrajectEdgeDb::new();
+        for i in 0..10 {
+            db.ingest_span(EdgeSpan {
+                trace_id: format!("tr-{}", i % 3),
+                name: "generate".into(),
+                kind: "llm".into(),
+                model: Some(if i % 2 == 0 { "gemma-3-4b" } else { "qwen-3-8b" }.into()),
+                status: if i == 9 { "error".into() } else { "ok".into() },
+                latency_ms: (i as f64 + 1.0) * 10.0,
+                cost_usd: 0.002,
+                timestamp_ms: 1000 + i as u64,
+                ..Default::default()
+            })
+            .unwrap();
+        }
+
+        // GROUP BY + aggregates + ORDER BY + LIMIT
+        let qr = db
+            .query_sql(
+                "SELECT model, COUNT(*) AS cnt, AVG(latency_ms) AS avg_lat \
+                 FROM spans WHERE status = 'ok' GROUP BY model ORDER BY cnt DESC LIMIT 2",
+            )
+            .unwrap();
+        assert_eq!(qr.columns, vec!["model", "cnt", "avg_lat"]);
+        assert_eq!(qr.rows.len(), 2);
+        assert_eq!(qr.rows[0][0], JsonValue::String("gemma-3-4b".into()));
+        assert_eq!(qr.rows[0][1], JsonValue::Int(5));
+
+        // dedup_stats virtual table
+        let dr = db.query_sql("SELECT dedup_ratio, unique_strings FROM dedup_stats").unwrap();
+        assert_eq!(dr.rows.len(), 1);
+
+        // Snapshot roundtrip
+        let snap = db.to_bytes().unwrap();
+        assert_eq!(&snap[0..4], &EDGE_MAGIC);
+        let restored = TrajectEdgeDb::from_bytes(&snap).unwrap();
+        assert_eq!(restored.stats().spans, 10);
+        let qr2 = restored
+            .query_sql("SELECT COUNT(*) FROM spans WHERE status = 'error'")
+            .unwrap();
+        assert_eq!(qr2.rows[0][0], JsonValue::Int(1));
+
+        // Bit-flip corruption MUST be caught by CRC32C BEFORE decompression
+        let mut corrupted = snap.clone();
+        let last = corrupted.len() - 1;
+        corrupted[last] ^= 0x01;
+        let err = TrajectEdgeDb::from_bytes(&corrupted).unwrap_err();
+        assert_eq!(err.error_code(), "ERR_CORRUPTION");
+
+        // Zip-bomb header rejection (> 256 MiB raw_len)
+        let mut bomb = snap.clone();
+        let huge = (MAX_EDGE_SNAPSHOT_BYTES as u32) + 1;
+        bomb[6..10].copy_from_slice(&huge.to_le_bytes());
+        let err2 = TrajectEdgeDb::from_bytes(&bomb).unwrap_err();
+        assert_eq!(err2.error_code(), "ERR_PAYLOAD_TOO_LARGE");
+
+        // NDJSON roundtrip sync
+        let ndjson = db.export_spans_ndjson();
+        let mut synced = TrajectEdgeDb::new();
+        let imported = synced.import_spans_ndjson(&ndjson).unwrap();
+        assert_eq!(imported, 10);
+    }
+
+    #[test]
+    fn test_universal_dedup_all_six_categories_and_snapshot_persistence() {
+        let mut db = TrajectEdgeDb::new();
+
+        // 1. Prompt Merkle-DAG dedup
+        let sys = "Edge universal deduplication system prompt. ".repeat(15);
+        let mut convo = vec![("system".to_string(), sys)];
+        let mut head = String::new();
+        for t in 1..=15 {
+            convo.push(("user".into(), format!("question {t}")));
+            convo.push(("assistant".into(), format!("answer {t}")));
+            head = db
+                .ingest_messages(
+                    "tr-uni",
+                    &convo,
+                    EdgeSpanMeta {
+                        model: Some("edge-3b".into()),
+                        ..Default::default()
+                    },
+                )
+                .head_hash;
+        }
+
+        // 2. FastCDC shifted documents & repeated tool outputs
+        let mut big_doc = Vec::new();
+        let mut rng = 0xCAFE_BABEu64;
+        for i in 0..512 {
+            rng = rng.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            big_doc.extend_from_slice(format!("entry-{i:04}:{rng:016x}\n").as_bytes());
+        }
+        let h_doc1 = db.put_blob(&big_doc);
+        let mut shifted_doc = b"PREPEND_42_BYTES_SHIFTING_EVERY_OFFSET!!\n".to_vec();
+        shifted_doc.extend_from_slice(&big_doc);
+        let h_doc2 = db.put_blob(&shifted_doc);
+
+        // 3. Temporal XOR-delta frames
+        let mut frame = vec![0x5Au8; 8192];
+        let mut fh = db.put_frame(&frame, None, 64, 32, "rgba8").unwrap();
+        for s in 1..=12u8 {
+            frame[500 + (s as usize)] ^= s;
+            fh = db.put_frame(&frame, Some(&fh), 64, 32, "rgba8").unwrap();
+        }
+
+        // 4. Global string interning + 5. Identical vector dedup across vectors & memories
+        let shared_emb: Vec<f32> = (0..64).map(|i| ((i as f32) - 32.0) / 32.0).collect();
+        for i in 0..320 {
+            let mut v = shared_emb.clone();
+            if i >= 10 {
+                v[i % 64] = -v[i % 64];
+            }
+            let mut meta = BTreeMap::new();
+            meta.insert("source".into(), JsonValue::String("on_device_rag".into()));
+            db.upsert_vector(
+                &format!("v-{i}"),
+                "rag",
+                &v,
+                Some("shared edge rag document"),
+                meta,
+            )
+            .unwrap();
+        }
+        db.remember(
+            "mem-shared",
+            "user-edge",
+            "shared edge rag document",
+            Some(shared_emb.clone()),
+            500,
+            0.9,
+        )
+        .unwrap();
+
+        // 6. Smooth robotics sensors
+        let mut last_sensor = vec![0.0f32; 16];
+        for step in 0..40u64 {
+            let mut s = vec![1.25f32; 16];
+            s[2] = 0.5 + (step as f32) * 0.01;
+            last_sensor = s.clone();
+            db.ingest_sensor_frame("ep-uni", step + 1, "joint_pos", s);
+        }
+
+        let d = db.dedup_stats();
+        assert!(d.total_chunk_refs > d.unique_chunks as u64);
+        assert!(d.total_string_refs > d.unique_strings as u64 * 10);
+        assert!(d.total_vector_refs > d.unique_vectors as u64);
+        assert!(d.frame_logical_bytes > d.frame_stored_bytes * 5);
+        assert!(d.sensor_logical_bytes > d.sensor_stored_bytes * 4);
+        assert!(d.dedup_ratio > 3.0);
+
+        // High-cardinality (>256) cosine search exercises 1-bit Hamming prefilter + rerank
+        let hits = db.search_vectors(&shared_emb, Some("rag"), 5);
+        assert_eq!(hits.len(), 5);
+        assert!(hits[0].score > 0.99);
+
+        // Full snapshot roundtrip (and atomic save_file/open_file on non-wasm32)
+        #[cfg(not(target_arch = "wasm32"))]
+        let restored = {
+            let tmp = std::env::temp_dir().join(format!(
+                "trajectdb_edge_test_{}.tedge",
+                std::process::id()
+            ));
+            let written = db.save_file(&tmp).unwrap();
+            assert!(written > 14);
+            let loaded = TrajectEdgeDb::open_file(&tmp).unwrap();
+            let _ = fs::remove_file(&tmp);
+            loaded
+        };
+        #[cfg(target_arch = "wasm32")]
+        let restored = TrajectEdgeDb::from_bytes(&db.to_bytes().unwrap()).unwrap();
+
+        assert_eq!(restored.reconstruct_conversation(&head).unwrap(), convo);
+        assert_eq!(restored.get_blob(&h_doc1).unwrap(), big_doc);
+        assert_eq!(restored.get_blob(&h_doc2).unwrap(), shifted_doc);
+        assert_eq!(restored.get_frame(&fh).unwrap(), frame);
+        let sensors = restored
+            .get_sensor_frames(Some("ep-uni"), Some("joint_pos"))
+            .unwrap();
+        assert_eq!(sensors.len(), 40);
+        for (&a, &b) in sensors.last().unwrap().values.iter().zip(last_sensor.iter()) {
+            assert_eq!(a.to_bits(), b.to_bits());
+        }
+        assert_eq!(
+            restored.recall_memory("user-edge", "edge rag", None, None, 3)[0].id,
+            "mem-shared"
+        );
+    }
+
+    #[test]
+    fn test_sensor_ring_eviction_never_orphans_delta_frames() {
+        // Capacity 1: every new frame on the same stream evicts its own prior frame!
+        let mut db = TrajectEdgeDb::new();
+        db.set_max_sensor_frames(1);
+        db.ingest_sensor_frame("ep-1", 1, "imu", vec![1.0, 2.0, 3.0]);
+        db.ingest_sensor_frame("ep-1", 2, "imu", vec![1.0, 2.01, 3.0]);
+        let frames = db.get_sensor_frames(Some("ep-1"), Some("imu")).unwrap();
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0].values, vec![1.0, 2.01, 3.0]);
+        let snap = db.to_bytes().unwrap();
+        let restored = TrajectEdgeDb::from_bytes(&snap).unwrap();
+        assert_eq!(
+            restored.get_sensor_frames(Some("ep-1"), Some("imu")).unwrap()[0].values,
+            vec![1.0, 2.01, 3.0]
+        );
+
+        // Capacity 3: 1 frame of stream A + 2 frames of stream B + 2nd frame of stream A
+        // evicts stream A's sole keyframe before encoding stream A's new frame!
+        let mut db2 = TrajectEdgeDb::new();
+        db2.set_max_sensor_frames(3);
+        db2.ingest_sensor_frame("ep-a", 1, "imu", vec![0.1, 0.2]);
+        db2.ingest_sensor_frame("ep-b", 2, "imu", vec![9.0, 8.0]);
+        db2.ingest_sensor_frame("ep-b", 3, "imu", vec![9.0, 8.1]);
+        db2.ingest_sensor_frame("ep-a", 4, "imu", vec![0.1, 0.25]);
+        let fa = db2.get_sensor_frames(Some("ep-a"), Some("imu")).unwrap();
+        assert_eq!(fa.len(), 1);
+        assert_eq!(fa[0].values, vec![0.1, 0.25]);
+        let snap2 = db2.to_bytes().unwrap();
+        let restored2 = TrajectEdgeDb::from_bytes(&snap2).unwrap();
+        assert_eq!(
+            restored2.get_sensor_frames(Some("ep-a"), Some("imu")).unwrap()[0].values,
+            vec![0.1, 0.25]
+        );
+    }
+
+    #[test]
+    fn test_snapshot_parser_rejects_overflows_and_zip_bombs() {
+        // 1. read_bytes with u64::MAX length must return Err, never wrap/panic!
+        let mut crafted = Vec::new();
+        v_enc(u64::MAX, &mut crafted);
+        let mut pos = 0usize;
+        assert!(read_bytes(&crafted, &mut pos).is_err());
+
+        // 2. decode_sensor_values keyframe with dim overflow must return Err, never OOM!
+        assert!(decode_sensor_values(true, usize::MAX / 2, &[], None).is_err());
+
+        // 3. decode_sensor_values delta with run == 0 or wrapping run must return Err!
+        let mut rle_zero = vec![0u8];
+        v_enc(0, &mut rle_zero);
+        assert!(decode_sensor_values(false, 4, &rle_zero, Some(&[1.0; 4])).is_err());
+
+        let mut rle_wrap = vec![0u8];
+        v_enc(1, &mut rle_wrap);
+        rle_wrap.push(0u8);
+        v_enc(u64::MAX, &mut rle_wrap);
+        assert!(decode_sensor_values(false, 4, &rle_wrap, Some(&[1.0; 4])).is_err());
+
+        // 4. Uncompressed snapshot with mismatched declared raw_len rejected cleanly!
+        let mut hdr = Vec::new();
+        hdr.extend_from_slice(&EDGE_MAGIC);
+        hdr.push(EDGE_VERSION);
+        hdr.push(0); // uncompressed
+        hdr.extend_from_slice(&1000u32.to_le_bytes());
+        let body = b"short";
+        hdr.extend_from_slice(&crc32c(body).to_le_bytes());
+        hdr.extend_from_slice(body);
+        assert!(TrajectEdgeDb::from_bytes(&hdr).is_err());
+    }
+
+    #[test]
+    fn test_wal_in_memory_roundtrip_and_torn_tail_recovery() {
+        let mut src = TrajectEdgeDb::new();
+        src.enable_wal(true);
+
+        // Exercise ALL 9 WAL-logged mutation types
+        let mut convo = vec![
+            ("system".to_string(), "You are an offline drone copilot.".repeat(8)),
+            ("user".to_string(), "Check battery voltage and motor temperatures.".to_string()),
+        ];
+        let r1 = src.ingest_messages(
+            "tr-wal",
+            &convo,
+            EdgeSpanMeta {
+                span_id: Some("sp-msg-1".into()),
+                model: Some("phi-4-mini".into()),
+                latency_ms: 19.5,
+                timestamp_ms: 1000,
+                ..Default::default()
+            },
+        );
+        convo.push(("assistant".to_string(), "Battery 94%, motors nominal.".to_string()));
+        convo.push(("user".to_string(), "Initiate autonomous hover.".to_string()));
+        let r2 = src.ingest_messages(
+            "tr-wal",
+            &convo,
+            EdgeSpanMeta {
+                span_id: Some("sp-msg-2".into()),
+                model: Some("phi-4-mini".into()),
+                latency_ms: 14.2,
+                timestamp_ms: 2000,
+                ..Default::default()
+            },
+        );
+        src.ingest_span(EdgeSpan {
+            span_id: "sp-tool-1".into(),
+            trace_id: "tr-wal".into(),
+            name: "read_imu".into(),
+            kind: "tool".into(),
+            tool_name: Some("imu_poll".into()),
+            tool_result: Some("pitch=0.01,roll=-0.02".into()),
+            timestamp_ms: 2100,
+            ..Default::default()
+        })
+        .unwrap();
+        let blob_h = src.put_blob(b"calibration-table-v1-exact-bytes");
+        let _blob_dup = src.put_blob(b"calibration-table-v1-exact-bytes");
+
+        let mut frame0 = vec![0x33u8; 2048];
+        let fh0 = src.put_frame(&frame0, None, 32, 16, "rgba8").unwrap();
+        frame0[100] ^= 0xFF;
+        let fh1 = src.put_frame(&frame0, Some(&fh0), 32, 16, "rgba8").unwrap();
+
+        src.upsert_vector(
+            "vec-1",
+            "docs",
+            &[1.0, 0.25, -0.5, 0.75],
+            Some("autonomous hover safety checklist"),
+            BTreeMap::new(),
+        )
+        .unwrap();
+        src.remember("m1", "pilot", "Home pad is at 37.77,-122.41", None, 1000, 0.9)
+            .unwrap();
+        src.remember("m2", "pilot", "Wind gust warning 18kt", None, 1500, 0.8)
+            .unwrap();
+        src.invalidate_memory("m1", 2500);
+        src.add_memory_edge("m2", "relates_to", "m1");
+        src.ingest_sensor_frame("ep-1", 3000, "imu", vec![0.1, 0.2, 9.81, 0.0]);
+
+        let wal_bytes = src.export_wal_bytes();
+        assert!(wal_bytes.starts_with(&EDGE_WAL_MAGIC));
+        assert_eq!(wal_bytes[4], EDGE_WAL_VERSION);
+        let ws = src.wal_stats();
+        assert!(ws.enabled);
+        assert_eq!(ws.frames_since_checkpoint, 13);
+
+        // 1. Clean in-memory WAL replay reproduces exact state
+        let mut dst = TrajectEdgeDb::new();
+        let rep = dst.apply_wal_bytes(&wal_bytes).unwrap();
+        assert_eq!(rep.frames_replayed, 13);
+        assert_eq!(rep.truncated_tail_bytes, 0);
+        assert_eq!(rep.valid_bytes, wal_bytes.len());
+        assert_eq!(dst.reconstruct_conversation(&r1.head_hash).unwrap().len(), 2);
+        assert_eq!(dst.reconstruct_conversation(&r2.head_hash).unwrap(), convo);
+        assert_eq!(dst.get_blob(&blob_h).unwrap(), b"calibration-table-v1-exact-bytes");
+        assert_eq!(dst.get_frame(&fh1).unwrap(), frame0);
+        assert_eq!(dst.search_vectors(&[1.0, 0.25, -0.5, 0.75], Some("docs"), 1)[0].id, "vec-1");
+        assert_eq!(dst.recall_memory("pilot", "wind", None, None, 5).len(), 1);
+        assert_eq!(dst.recall_memory("pilot", "home", None, Some(1500), 5)[0].id, "m1");
+        assert_eq!(
+            dst.get_sensor_frames(Some("ep-1"), Some("imu")).unwrap()[0].values,
+            vec![0.1, 0.2, 9.81, 0.0]
+        );
+
+        // 2. Torn-tail crash recovery: append a half-written frame + random trailing garbage!
+        let mut torn = wal_bytes.clone();
+        torn.extend_from_slice(&EDGE_WAL_FRAME_MAGIC);
+        torn.extend_from_slice(&99u64.to_le_bytes());
+        torn.push(WAL_OP_PUT_BLOB);
+        torn.extend_from_slice(&500u32.to_le_bytes()); // declares 500 bytes, only 6 follow!
+        torn.extend_from_slice(&0xDEADBEEFu32.to_le_bytes());
+        torn.extend_from_slice(b"halfwr");
+
+        let mut recovered = TrajectEdgeDb::new();
+        let rep_torn = recovered.apply_wal_bytes(&torn).unwrap();
+        assert_eq!(rep_torn.frames_replayed, 13);
+        assert_eq!(rep_torn.valid_bytes, wal_bytes.len());
+        assert_eq!(rep_torn.truncated_tail_bytes, torn.len() - wal_bytes.len());
+        assert_eq!(recovered.stats().spans, 3);
+
+        // 3. Bit-flip corruption in trailing frame payload -> stops cleanly BEFORE corrupt frame!
+        let mut bitflip = wal_bytes.clone();
+        let last_idx = bitflip.len() - 1;
+        bitflip[last_idx] ^= 0x80;
+        let mut recovered2 = TrajectEdgeDb::new();
+        let rep_flip = recovered2.apply_wal_bytes(&bitflip).unwrap();
+        assert_eq!(rep_flip.frames_replayed, 12); // first 12 committed frames 100% preserved!
+        assert!(rep_flip.truncated_tail_bytes > 0);
+        assert_eq!(recovered2.stats().spans, 3);
+        assert!(recovered2.get_sensor_frames(Some("ep-1"), None).unwrap().is_empty());
+
+        // 4. Checkpoint clears in-memory WAL buffer cleanly
+        let ck = src.checkpoint().unwrap();
+        assert!(ck.snapshot_bytes > 14);
+        assert_eq!(ck.wal_frames_cleared, 13);
+        assert_eq!(ck.total_checkpoints, 1);
+        assert!(src.export_wal_bytes().is_empty());
+        assert_eq!(src.wal_stats().frames_since_checkpoint, 0);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn test_persistent_wal_file_crash_recovery_and_auto_checkpoint() {
+        let dir = std::env::temp_dir().join(format!(
+            "trajectdb_edge_wal_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let db_path = dir.join("robot.tedge");
+        let wal_path = TrajectEdgeDb::wal_path_for(&db_path);
+
+        // Phase 1: open persistent, append 5 turns WITHOUT checkpointing (simulate hard crash!)
+        let mut convo = vec![("system".to_string(), "Persistent robotics WAL test.".to_string())];
+        let last_head;
+        {
+            let mut db = TrajectEdgeDb::open_persistent(&db_path).unwrap();
+            db.set_wal_sync(true);
+            let mut h = String::new();
+            for t in 1..=5 {
+                convo.push(("user".into(), format!("turn {t} command")));
+                h = db
+                    .ingest_messages("tr-persist", &convo, EdgeSpanMeta::default())
+                    .head_hash;
+            }
+            last_head = h;
+            assert!(fs::metadata(&wal_path).unwrap().len() > 21);
+        }
+
+        // Simulate power-loss torn tail by appending 11 garbage bytes directly to `.tedge.wal`
+        {
+            let mut f = fs::OpenOptions::new().append(true).open(&wal_path).unwrap();
+            f.write_all(b"TDWF\x01\x02\x03junk").unwrap();
+            f.sync_all().unwrap();
+        }
+        let corrupted_wal_len = fs::metadata(&wal_path).unwrap().len();
+
+        // Phase 2: Reopen -> MUST recover all 5 committed frames AND truncate torn tail on disk!
+        {
+            let mut reopened = TrajectEdgeDb::open_persistent(&db_path).unwrap();
+            let ws = reopened.wal_stats();
+            assert_eq!(ws.recovered_frames, 5);
+            assert_eq!(ws.truncated_tail_bytes, 11);
+            assert_eq!(
+                fs::metadata(&wal_path).unwrap().len(),
+                corrupted_wal_len - 11
+            );
+            assert_eq!(reopened.stats().spans, 5);
+            assert_eq!(reopened.reconstruct_conversation(&last_head).unwrap(), convo);
+
+            // Checkpoint compacts into `.tedge` and truncates `.tedge.wal` to 0 bytes!
+            let ck = reopened.checkpoint().unwrap();
+            assert!(ck.snapshot_bytes > 14);
+            assert_eq!(ck.wal_frames_cleared, 5);
+            assert_eq!(fs::metadata(&wal_path).unwrap().len(), 0);
+
+            // Auto-checkpoint when threshold is exceeded (tiny 256-byte threshold with high-entropy payload)
+            reopened.set_wal_checkpoint_threshold(256);
+            let mut entropy = Vec::with_capacity(1024);
+            let mut rng = 0xDEAD_BEEF_CAFE_BABEu64;
+            for _ in 0..1024 {
+                rng = rng.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                entropy.push((rng >> 56) as u8);
+            }
+            reopened.put_blob(&entropy);
+            assert!(reopened.wal_stats().total_checkpoints >= 2);
+            assert_eq!(fs::metadata(&wal_path).unwrap().len(), 0);
+        }
+
+        // Phase 3: Clean reopen from compacted `.tedge` verifies everything survived
+        {
+            let final_db = TrajectEdgeDb::open_persistent(&db_path).unwrap();
+            assert_eq!(final_db.stats().spans, 5);
+            assert_eq!(final_db.stats().blobs, convo.len() + 1);
+            assert_eq!(final_db.reconstruct_conversation(&last_head).unwrap(), convo);
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_merkle_delta_sync_bandwidth_savings_lww_and_tamper_rejection() {
+        let mut edge = TrajectEdgeDb::new();
+        let mut remote = TrajectEdgeDb::new();
+
+        let sys = "You are a deeply contextual edge coding & telemetry assistant with a large system specification. ".repeat(25);
+        let mut convo = vec![("system".to_string(), sys)];
+        let mut last_head = String::new();
+        for t in 1..=25 {
+            convo.push(("user".into(), format!("Turn {t}: inspect module #{t} and run diagnostics.")));
+            convo.push(("assistant".into(), format!("Turn {t}: diagnostics green, latency nominal.")));
+            last_head = edge
+                .ingest_messages(
+                    "tr-sync",
+                    &convo,
+                    EdgeSpanMeta {
+                        model: Some("edge-4b".into()),
+                        timestamp_ms: t as u64 * 1000,
+                        ..Default::default()
+                    },
+                )
+                .head_hash;
+        }
+        edge.remember("mem-1", "alice", "Alice prefers Rust", None, 1000, 0.8)
+            .unwrap();
+        edge.remember("mem-2", "alice", "Alice works on robotics", None, 1100, 0.9)
+            .unwrap();
+        edge.add_memory_edge("mem-1", "paired_with", "mem-2");
+
+        // Initial full sync (edge -> remote)
+        let r_manifest_0 = remote.sync_manifest();
+        let known_0: HashSet<String> = r_manifest_0.chunk_hashes.into_iter().collect();
+        let delta_0 = edge.build_sync_delta(&known_0, 0);
+        let apply_0 = remote.apply_sync_delta(&delta_0).unwrap();
+        assert_eq!(apply_0.spans_inserted, 25);
+        assert_eq!(apply_0.memories_inserted, 2);
+        assert_eq!(apply_0.edges_inserted, 1);
+        assert_eq!(remote.reconstruct_conversation(&last_head).unwrap(), convo);
+
+        // Re-applying same delta is 100% idempotent
+        let apply_dup = remote.apply_sync_delta(&delta_0).unwrap();
+        assert_eq!(apply_dup.spans_inserted, 0);
+        assert_eq!(apply_dup.spans_skipped, 25);
+        assert_eq!(apply_dup.chunks_inserted, 0);
+
+        // Incremental sync after 1 more turn (turn 26) + memory LWW invalidation!
+        convo.push(("user".into(), "Turn 26: final pre-flight checklist.".into()));
+        convo.push(("assistant".into(), "Turn 26: all systems ready for launch.".into()));
+        let head_26 = edge
+            .ingest_messages(
+                "tr-sync",
+                &convo,
+                EdgeSpanMeta {
+                    model: Some("edge-4b".into()),
+                    timestamp_ms: 26_000,
+                    ..Default::default()
+                },
+            )
+            .head_hash;
+        edge.invalidate_memory("mem-1", 26_000);
+
+        let r_manifest_1 = remote.sync_manifest();
+        let known_1: HashSet<String> = r_manifest_1.chunk_hashes.into_iter().collect();
+        let delta_1 = edge.build_sync_delta(&known_1, 25);
+        let delta_json_bytes = delta_1.to_json().to_canonical_string().len();
+        let full_ndjson_bytes = edge.export_spans_ndjson().len();
+        let reduction = 1.0 - (delta_json_bytes as f64 / full_ndjson_bytes as f64);
+        assert!(
+            reduction > 0.90,
+            "expected >90% bandwidth reduction on incremental Merkle sync, got {:.2}% (delta={} B vs ndjson={} B)",
+            reduction * 100.0,
+            delta_json_bytes,
+            full_ndjson_bytes
+        );
+        assert_eq!(delta_1.chunks.len(), 2); // ONLY the 2 brand-new turn chunks!
+        assert_eq!(delta_1.spans.len(), 1);
+
+        // Roundtrip delta through JSON (exact wire path!) and apply to remote
+        let wire_json = delta_1.to_json();
+        let parsed_delta = EdgeSyncDelta::from_json(&wire_json).unwrap();
+        let apply_1 = remote.apply_sync_delta(&parsed_delta).unwrap();
+        assert_eq!(apply_1.chunks_inserted, 2);
+        assert_eq!(apply_1.spans_inserted, 1);
+        assert_eq!(apply_1.memories_updated, 1);
+        assert_eq!(remote.reconstruct_conversation(&head_26).unwrap(), convo);
+        // LWW invalidation propagated: mem-1 is no longer active!
+        assert_eq!(remote.recall_memory("alice", "Rust", None, None, 5).len(), 0);
+        assert_eq!(remote.recall_memory("alice", "Rust", None, Some(1500), 5).len(), 1);
+
+        // Tamper rejection: corrupt a single chunk's payload -> MUST reject with ERR_CORRUPTION and ZERO mutation!
+        let mut tampered = parsed_delta.clone();
+        tampered.chunks[0].lz4_bytes = lz4::compress(&vec![b'X'; tampered.chunks[0].raw_len as usize]);
+        let mut victim = TrajectEdgeDb::new();
+        let err = victim.apply_sync_delta(&tampered).unwrap_err();
+        assert_eq!(err.error_code(), "ERR_CORRUPTION");
+        assert_eq!(victim.stats().spans, 0);
+        assert_eq!(victim.stats().blobs, 0);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn test_checkpoint_crash_between_rename_and_wal_truncate_is_idempotent() {
+        let dir = std::env::temp_dir().join(format!(
+            "trajectdb_edge_ckpt_crash_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let db_path = dir.join("crash.tedge");
+        let wal_path = TrajectEdgeDb::wal_path_for(&db_path);
+
+        let before_stats;
+        let before_dedup;
+        let before_kv;
+        let pre_truncate_wal;
+        {
+            let mut db = TrajectEdgeDb::open_persistent(&db_path).unwrap();
+            let convo = vec![
+                ("system".to_string(), "Crash recovery system prompt.".to_string()),
+                ("user".to_string(), "Record telemetry and sensor data.".to_string()),
+            ];
+            db.ingest_messages(
+                "tr-crash",
+                &convo,
+                EdgeSpanMeta {
+                    span_id: Some("sp-crash-1".into()),
+                    timestamp_ms: 1000,
+                    ..Default::default()
+                },
+            );
+            db.ingest_span(EdgeSpan {
+                span_id: "sp-crash-2".into(),
+                trace_id: "tr-crash".into(),
+                name: "tool.step".into(),
+                kind: "tool".into(),
+                timestamp_ms: 1100,
+                ..Default::default()
+            })
+            .unwrap();
+            let _ = db.put_blob(b"repeated-blob-refcount-check");
+            let _ = db.put_blob(b"repeated-blob-refcount-check");
+            let frame = vec![0x42u8; 512];
+            let _ = db.put_frame(&frame, None, 16, 8, "rgba8").unwrap();
+            let _ = db.put_frame(&frame, None, 16, 8, "rgba8").unwrap();
+            db.ingest_sensor_frame("ep-crash", 1000, "imu", vec![0.1, 0.2, 9.8]);
+            db.ingest_sensor_frame("ep-crash", 1010, "imu", vec![0.1, 0.25, 9.8]);
+
+            before_stats = db.stats();
+            before_dedup = db.dedup_stats();
+            before_kv = db.kv_cache_stats();
+
+            // Capture `.tedge.wal` bytes right before checkpoint truncates it
+            pre_truncate_wal = fs::read(&wal_path).unwrap();
+            assert!(pre_truncate_wal.len() > 21);
+
+            // Checkpoint atomically writes `.tedge` with `checkpoint_wal_seq` and truncates WAL
+            let ck = db.checkpoint().unwrap();
+            assert_eq!(ck.wal_frames_cleared, 8);
+            assert_eq!(fs::metadata(&wal_path).unwrap().len(), 0);
+        }
+
+        // Simulate power loss AFTER `.tedge` rename and BEFORE `.tedge.wal` truncate!
+        fs::write(&wal_path, &pre_truncate_wal).unwrap();
+
+        // Reopen MUST skip all frames `<= checkpoint_wal_seq` -> ZERO duplicated spans/sensors/refcounts!
+        {
+            let mut reopened = TrajectEdgeDb::open_persistent(&db_path).unwrap();
+            assert_eq!(reopened.wal_stats().recovered_frames, 0);
+            assert_eq!(reopened.stats().spans, before_stats.spans);
+            assert_eq!(reopened.stats().sensor_frames, before_stats.sensor_frames);
+            assert_eq!(reopened.stats().blobs, before_stats.blobs);
+            assert_eq!(reopened.stats().frames, before_stats.frames);
+            assert_eq!(reopened.dedup_stats().total_chunk_refs, before_dedup.total_chunk_refs);
+            assert_eq!(reopened.dedup_stats().total_string_refs, before_dedup.total_string_refs);
+            assert_eq!(reopened.dedup_stats().frame_logical_bytes, before_dedup.frame_logical_bytes);
+            assert_eq!(reopened.kv_cache_stats().total_conversations, before_kv.total_conversations);
+            assert_eq!(reopened.kv_cache_stats().total_turns_ingested, before_kv.total_turns_ingested);
+            assert_eq!(fs::metadata(&wal_path).unwrap().len(), 0);
+
+            // Writes AFTER reopen MUST receive seq > checkpoint_wal_seq and survive uncheckpointed crash!
+            reopened
+                .ingest_span(EdgeSpan {
+                    span_id: "sp-after-reopen".into(),
+                    trace_id: "tr-crash".into(),
+                    name: "post_ckpt".into(),
+                    timestamp_ms: 2000,
+                    ..Default::default()
+                })
+                .unwrap();
+            reopened.ingest_sensor_frame("ep-crash", 2000, "imu", vec![0.2, 0.3, 9.8]);
+        }
+
+        let final_db = TrajectEdgeDb::open_persistent(&db_path).unwrap();
+        assert_eq!(final_db.wal_stats().recovered_frames, 2);
+        assert_eq!(final_db.stats().spans, before_stats.spans + 1);
+        assert_eq!(final_db.stats().sensor_frames, before_stats.sensor_frames + 1);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_in_memory_wal_retention_v1_compat_and_span_dedup() {
+        // 1. In-memory WAL retention (OPFS/WASM workflow): applying prior WAL + new writes keeps ALL frames
+        let mut s1 = TrajectEdgeDb::new();
+        s1.enable_wal(true);
+        s1.ingest_span(EdgeSpan {
+            span_id: "sp-opfs-1".into(),
+            trace_id: "tr-opfs".into(),
+            name: "step1".into(),
+            timestamp_ms: 100,
+            ..Default::default()
+        })
+        .unwrap();
+        s1.ingest_span(EdgeSpan {
+            span_id: "sp-opfs-2".into(),
+            trace_id: "tr-opfs".into(),
+            name: "step2".into(),
+            timestamp_ms: 200,
+            ..Default::default()
+        })
+        .unwrap();
+        let wal_session1 = s1.export_wal_bytes();
+
+        // Session 2: open fresh, replay session 1 WAL, enable WAL, write step3, export combined WAL
+        let mut s2 = TrajectEdgeDb::new();
+        let rep = s2.apply_wal_bytes(&wal_session1).unwrap();
+        assert_eq!(rep.frames_replayed, 2);
+        s2.enable_wal(true);
+        s2.ingest_span(EdgeSpan {
+            span_id: "sp-opfs-3".into(),
+            trace_id: "tr-opfs".into(),
+            name: "step3".into(),
+            timestamp_ms: 300,
+            ..Default::default()
+        })
+        .unwrap();
+        let wal_combined = s2.export_wal_bytes();
+        // Single TEDW\x01 header at start and ALL 3 frames preserved!
+        assert!(wal_combined.starts_with(&EDGE_WAL_MAGIC));
+        assert_eq!(wal_combined[4], EDGE_WAL_VERSION);
+        assert_eq!(s2.wal_stats().frames_since_checkpoint, 3);
+
+        // Session 3 replays combined WAL -> recovers ALL 3 spans!
+        let mut s3 = TrajectEdgeDb::new();
+        let rep3 = s3.apply_wal_bytes(&wal_combined).unwrap();
+        assert_eq!(rep3.frames_replayed, 3);
+        assert_eq!(s3.stats().spans, 3);
+
+        // 2. Duplicate span_id guard in WAL replay (even when checkpoint_wal_seq == 0)
+        let spans_before = s3.stats().spans;
+        let _ = s3.apply_wal_bytes(&wal_session1).unwrap();
+        assert_eq!(s3.stats().spans, spans_before);
+
+        // 3. Backward compatibility with v1 `.tedge` snapshots (`version == 1`, no trailing watermark)
+        let v2_bytes = s1.to_bytes().unwrap();
+        let v2_raw_len =
+            u32::from_le_bytes([v2_bytes[6], v2_bytes[7], v2_bytes[8], v2_bytes[9]]) as usize;
+        let v2_raw = lz4::decompress_bounded(&v2_bytes[14..], v2_raw_len).unwrap();
+        // Strip the trailing 1-byte varint `checkpoint_wal_seq` (wal_seq=2 -> 1 byte) to synthesize a v1 payload
+        let v1_raw = &v2_raw[..v2_raw.len() - 1];
+        let v1_comp = lz4::compress(v1_raw);
+        let mut v1_snap = Vec::with_capacity(14 + v1_comp.len());
+        v1_snap.extend_from_slice(&EDGE_MAGIC);
+        v1_snap.push(1u8); // version 1!
+        v1_snap.push(EDGE_FLAG_LZ4);
+        v1_snap.extend_from_slice(&(v1_raw.len() as u32).to_le_bytes());
+        v1_snap.extend_from_slice(&crc32c(&v1_comp).to_le_bytes());
+        v1_snap.extend_from_slice(&v1_comp);
+
+        let loaded_v1 = TrajectEdgeDb::from_bytes(&v1_snap).unwrap();
+        assert_eq!(loaded_v1.checkpoint_wal_seq, 0);
+        assert_eq!(loaded_v1.stats().spans, 2);
+    }
+
+    #[test]
+    fn test_apply_sync_delta_atomic_validation_rejects_forged_hashes_cycles_and_dedups_spans() {
+        let mut src = TrajectEdgeDb::new();
+        let convo = vec![
+            ("system".to_string(), "Verified Merkle prompt root.".to_string()),
+            ("user".to_string(), "Check atomic sync delta validation.".to_string()),
+        ];
+        src.ingest_messages(
+            "tr-atomic",
+            &convo,
+            EdgeSpanMeta {
+                span_id: Some("sp-valid-1".into()),
+                timestamp_ms: 1000,
+                ..Default::default()
+            },
+        );
+        src.remember("m-valid", "alice", "Valid memory", Some(vec![1.0, 0.0]), 1000, 0.8)
+            .unwrap();
+        let valid_delta = src.build_sync_delta(&HashSet::new(), 0);
+
+        // 1. Forged blob hash -> MUST reject with ERR_CORRUPTION and ZERO state mutation!
+        let mut forged_blob = valid_delta.clone();
+        forged_blob.blobs[0].hash = hex_encode(&blake3::hash(b"completely-different-forged-blob"));
+        let mut v1 = TrajectEdgeDb::new();
+        let err = v1.apply_sync_delta(&forged_blob).unwrap_err();
+        assert_eq!(err.error_code(), "ERR_CORRUPTION");
+        assert_eq!(v1.stats().spans, 0);
+        assert_eq!(v1.stats().blobs, 0);
+        assert_eq!(v1.stats().merkle_nodes, 0);
+        assert_eq!(v1.dedup_stats().unique_chunks, 0);
+
+        // 2. Forged Merkle node hash -> MUST reject with ERR_CORRUPTION and ZERO state mutation!
+        let mut forged_node = valid_delta.clone();
+        forged_node.merkle_nodes[0].hash = hex_encode(&blake3::hash(b"forged-merkle-node"));
+        // Update child parent to point to forged root so it passes parent-existence and hits hash check!
+        if forged_node.merkle_nodes.len() > 1 {
+            forged_node.merkle_nodes[1].parent = Some(forged_node.merkle_nodes[0].hash.clone());
+        }
+        let mut v2 = TrajectEdgeDb::new();
+        let err2 = v2.apply_sync_delta(&forged_node).unwrap_err();
+        assert_eq!(err2.error_code(), "ERR_CORRUPTION");
+        assert_eq!(v2.stats().spans, 0);
+        assert_eq!(v2.stats().merkle_nodes, 0);
+        assert_eq!(v2.dedup_stats().unique_chunks, 0);
+
+        // 3. Cyclic Merkle nodes (2-node cycle A -> B -> A AND self-cycle A -> A) -> MUST reject with ZERO mutation!
+        let mut cyclic = valid_delta.clone();
+        assert!(cyclic.merkle_nodes.len() >= 2);
+        let h0 = cyclic.merkle_nodes[0].hash.clone();
+        let h1 = cyclic.merkle_nodes[1].hash.clone();
+        cyclic.merkle_nodes[0].parent = Some(h1);
+        cyclic.merkle_nodes[1].parent = Some(h0);
+        let mut v3 = TrajectEdgeDb::new();
+        let err3 = v3.apply_sync_delta(&cyclic).unwrap_err();
+        assert_eq!(err3.error_code(), "ERR_CORRUPTION");
+        assert!(err3.to_string().contains("cycle"), "unexpected err: {err3}");
+        assert_eq!(v3.stats().spans, 0);
+        assert_eq!(v3.stats().merkle_nodes, 0);
+        assert_eq!(v3.dedup_stats().unique_chunks, 0);
+
+        let mut self_cyclic = valid_delta.clone();
+        let root_h = self_cyclic.merkle_nodes[0].hash.clone();
+        self_cyclic.merkle_nodes[0].parent = Some(root_h);
+        let mut v3b = TrajectEdgeDb::new();
+        let err3b = v3b.apply_sync_delta(&self_cyclic).unwrap_err();
+        assert_eq!(err3b.error_code(), "ERR_CORRUPTION");
+        assert!(err3b.to_string().contains("cycle"));
+        assert_eq!(v3b.dedup_stats().unique_chunks, 0);
+
+        // 4. Late failure (NaN memory embedding) -> 2-phase atomic rollback leaves ZERO chunks/spans!
+        let mut bad_vec = valid_delta.clone();
+        bad_vec.memories[0].embedding = Some(vec![f32::NAN, 1.0]);
+        let mut v4 = TrajectEdgeDb::new();
+        let err4 = v4.apply_sync_delta(&bad_vec).unwrap_err();
+        assert_eq!(err4.error_code(), "ERR_INVALID_ARGUMENT");
+        assert_eq!(v4.stats().spans, 0);
+        assert_eq!(v4.stats().memories, 0);
+        assert_eq!(v4.dedup_stats().unique_chunks, 0);
+
+        // 5. Duplicate `span_id` within ONE delta -> deduplicated cleanly!
+        let mut dup_span_delta = valid_delta.clone();
+        let dup_copy = dup_span_delta.spans[0].clone();
+        dup_span_delta.spans.push(dup_copy);
+        let mut v5 = TrajectEdgeDb::new();
+        let apply_dup = v5.apply_sync_delta(&dup_span_delta).unwrap();
+        assert_eq!(apply_dup.spans_inserted, 1);
+        assert_eq!(apply_dup.spans_skipped, 1);
+        assert_eq!(v5.stats().spans, 1);
+
+        // 6. `EdgeSyncDelta::from_json` enforces `MAX_STORED_CHUNK_RAW_BYTES` & `u32::try_from` BEFORE decoding!
+        let mut bad_chunk_obj = BTreeMap::new();
+        bad_chunk_obj.insert("hash".into(), JsonValue::String(hex_encode(&[0u8; 32])));
+        bad_chunk_obj.insert("lz4_b64".into(), JsonValue::String("AAAA".into()));
+        bad_chunk_obj.insert(
+            "raw_len".into(),
+            JsonValue::Int((MAX_STORED_CHUNK_RAW_BYTES as i64) + 1),
+        );
+        let mut delta_obj = BTreeMap::new();
+        delta_obj.insert(
+            "chunks".into(),
+            JsonValue::Array(vec![JsonValue::Object(bad_chunk_obj)]),
+        );
+        let err_cap = EdgeSyncDelta::from_json(&JsonValue::Object(delta_obj)).unwrap_err();
+        assert_eq!(err_cap.error_code(), "ERR_PAYLOAD_TOO_LARGE");
+
+        let mut u32_overflow_obj = BTreeMap::new();
+        u32_overflow_obj.insert("hash".into(), JsonValue::String(hex_encode(&[0u8; 32])));
+        u32_overflow_obj.insert("lz4_b64".into(), JsonValue::String("AAAA".into()));
+        u32_overflow_obj.insert("raw_len".into(), JsonValue::Int((u32::MAX as i64) + 1));
+        let mut delta_obj2 = BTreeMap::new();
+        delta_obj2.insert(
+            "chunks".into(),
+            JsonValue::Array(vec![JsonValue::Object(u32_overflow_obj)]),
+        );
+        let err_u32 = EdgeSyncDelta::from_json(&JsonValue::Object(delta_obj2)).unwrap_err();
+        assert_eq!(err_u32.error_code(), "ERR_PAYLOAD_TOO_LARGE");
+    }
+
+    #[test]
+    fn test_wal_crc_verified_replay_error_never_truncates_and_io_error_surfaces() {
+        // 1. Build a valid WAL frame followed by a CRC32C-VERIFIED frame with unknown op_tag = 99
+        let mut src = TrajectEdgeDb::new();
+        src.enable_wal(true);
+        src.ingest_span(EdgeSpan {
+            span_id: "sp-ok".into(),
+            trace_id: "tr-p16".into(),
+            name: "ok".into(),
+            timestamp_ms: 100,
+            ..Default::default()
+        })
+        .unwrap();
+        let mut wal_with_bad_verified_frame = src.export_wal_bytes();
+
+        let bad_payload = b"corrupt-inner-op-payload";
+        let mut hdr = [0u8; EDGE_WAL_FRAME_HEADER_BYTES];
+        hdr[0..4].copy_from_slice(&EDGE_WAL_FRAME_MAGIC);
+        hdr[4..12].copy_from_slice(&2u64.to_le_bytes());
+        hdr[12] = 99u8; // unknown op_tag, but VALID magic, bounds, and CRC32C!
+        hdr[13..17].copy_from_slice(&(bad_payload.len() as u32).to_le_bytes());
+        let crc = crc32c_append(crc32c(&hdr[4..17]), bad_payload);
+        hdr[17..21].copy_from_slice(&crc.to_le_bytes());
+        wal_with_bad_verified_frame.extend_from_slice(&hdr);
+        wal_with_bad_verified_frame.extend_from_slice(bad_payload);
+
+        // In-memory `apply_wal_bytes` MUST return Err (NOT classify as torn tail)!
+        let mut dst = TrajectEdgeDb::new();
+        let err = dst.apply_wal_bytes(&wal_with_bad_verified_frame).unwrap_err();
+        assert_eq!(err.error_code(), "ERR_CORRUPTION");
+        assert_eq!(dst.wal_stats().truncated_tail_bytes, 0);
+
+        // On native: `open_persistent` MUST return Err and NEVER truncate `.tedge.wal` on disk!
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let dir = std::env::temp_dir().join(format!(
+                "trajectdb_edge_p16_{}_{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0)
+            ));
+            let db_path = dir.join("p16.tedge");
+            let wal_path = TrajectEdgeDb::wal_path_for(&db_path);
+            {
+                let _db = TrajectEdgeDb::open_persistent(&db_path).unwrap();
+            }
+            fs::write(&wal_path, &wal_with_bad_verified_frame).unwrap();
+            let orig_len = fs::metadata(&wal_path).unwrap().len();
+
+            let open_err = TrajectEdgeDb::open_persistent(&db_path).unwrap_err();
+            assert_eq!(open_err.error_code(), "ERR_CORRUPTION");
+            assert_eq!(
+                fs::metadata(&wal_path).unwrap().len(),
+                orig_len,
+                "CRC-verified failed frame MUST NOT cause .tedge.wal truncation!"
+            );
+            let _ = fs::remove_dir_all(&dir);
+        }
+
+        // 2. `append_wal_frame` failure surfaces cleanly on BOTH fallible APIs and infallible APIs!
+        let mut err_db = TrajectEdgeDb::new();
+        err_db.enable_wal(true);
+        assert!(err_db.wal_stats().last_error.is_none());
+
+        // Trigger deterministic WAL append failure via sequence overflow
+        err_db.wal_seq = u64::MAX;
+        let _ = err_db.put_blob(b"blob-triggers-wal-error");
+        let last_err = err_db.wal_stats().last_error;
+        assert!(
+            last_err.as_deref().is_some_and(|s| s.contains("overflow")),
+            "infallible put_blob must surface WAL error in wal_stats().last_error, got {last_err:?}"
+        );
+        assert!(err_db.wal_stats().to_json().get("last_error").is_some());
+
+        // Fallible API propagates Err directly!
+        let span_err = err_db.ingest_span(EdgeSpan {
+            span_id: "sp-err".into(),
+            trace_id: "tr-err".into(),
+            name: "err".into(),
+            ..Default::default()
+        });
+        assert!(span_err.is_err());
+
+        // Successful checkpoint clears `last_error`
+        err_db.wal_seq = 10;
+        err_db.checkpoint().unwrap();
+        assert!(err_db.wal_stats().last_error.is_none());
+    }
+
+    #[test]
+    fn test_prolly_tree_determinism_locality_5000_diff_and_dos_bounds() {
+        // 1. History-independent determinism: forward, reverse, and shuffled order produce identical tree
+        let mut entries_fwd: Vec<(String, [u8; 32])> = (0..5_000u32)
+            .map(|i| {
+                let k = format!("span:sp_{i:06}");
+                let v = blake3::hash(format!("val-{i}").as_bytes());
+                (k, v)
+            })
+            .collect();
+        let mut entries_rev = entries_fwd.clone();
+        entries_rev.reverse();
+        let mut entries_shuf = entries_fwd.clone();
+        // Deterministic Fisher-Yates shuffle
+        let mut rng = 0x1234_5678_9ABC_DEF0u64;
+        for i in (1..entries_shuf.len()).rev() {
+            rng = rng.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            let j = (rng as usize) % (i + 1);
+            entries_shuf.swap(i, j);
+        }
+
+        let t_fwd = ProllySyncTree::from_entries(entries_fwd.clone());
+        let t_rev = ProllySyncTree::from_entries(entries_rev);
+        let t_shuf = ProllySyncTree::from_entries(entries_shuf);
+        assert_eq!(t_fwd.root_hash(), t_rev.root_hash());
+        assert_eq!(t_fwd.root_hash(), t_shuf.root_hash());
+        assert_eq!(t_fwd.height(), t_shuf.height());
+        assert_eq!(t_fwd.total_items(), 5_000);
+        assert!(
+            t_fwd.height() <= 5,
+            "Prolly-Tree depth must be O(log_16 N) <= 5, got {}",
+            t_fwd.height()
+        );
+        assert!(
+            t_fwd.summary().wire_bytes() < 1024,
+            "Root summary must stay compact (< 1 KiB), got {} B",
+            t_fwd.summary().wire_bytes()
+        );
+
+        // 2. O(1) zero-diff root match
+        let zero_diff = prolly_reconcile_diff(&t_fwd, &t_shuf);
+        assert!(zero_diff.missing_on_remote.is_empty());
+        assert!(zero_diff.missing_on_local.is_empty());
+        assert_eq!(zero_diff.rounds, 1);
+        assert!(zero_diff.handshake_bytes_exchanged < 1024);
+
+        // 3. O(log N) single-key mutation locality
+        let mut plus_one = entries_fwd.clone();
+        plus_one.push((
+            "span:sp_002500_inserted".into(),
+            blake3::hash(b"single-new-entry"),
+        ));
+        let t_plus_one = ProllySyncTree::from_entries(plus_one);
+        let base_hashes: HashSet<[u8; 32]> = t_fwd.nodes.iter().map(|(h, _)| *h).collect();
+        let touched = t_plus_one
+            .nodes
+            .iter()
+            .filter(|(h, _)| !base_hashes.contains(h))
+            .count();
+        assert!(
+            touched <= (t_plus_one.height() as usize) * 3,
+            "Single-key insert must touch only O(log N) nodes, touched {touched} of {} (height={})",
+            t_plus_one.node_count(),
+            t_plus_one.height()
+        );
+
+        // 4. Exact bidirectional diff on 5,000 shared + 15 local-only + 10 remote-only + 5 updated
+        let mut local_entries = entries_fwd.clone();
+        let mut remote_entries = entries_fwd.clone();
+        let mut expected_missing_remote = Vec::new();
+        let mut expected_missing_local = Vec::new();
+
+        for i in 0..15u32 {
+            let k = format!("span:local_only_{i:03}");
+            local_entries.push((k.clone(), blake3::hash(k.as_bytes())));
+            expected_missing_remote.push(k);
+        }
+        for i in 0..10u32 {
+            let k = format!("span:remote_only_{i:03}");
+            remote_entries.push((k.clone(), blake3::hash(k.as_bytes())));
+            expected_missing_local.push(k);
+        }
+        for idx in [10usize, 777, 2048, 3333, 4990] {
+            let k = local_entries[idx].0.clone();
+            local_entries[idx].1 = blake3::hash(format!("updated-local-{idx}").as_bytes());
+            expected_missing_remote.push(k.clone());
+            expected_missing_local.push(k);
+        }
+        expected_missing_remote.sort();
+        expected_missing_local.sort();
+
+        let t_local = ProllySyncTree::from_entries(local_entries);
+        let t_remote = ProllySyncTree::from_entries(remote_entries);
+        let diff = TrajectEdgeDb::prolly_reconcile_diff(&t_local, &t_remote);
+        assert_eq!(diff.missing_on_remote, expected_missing_remote);
+        assert_eq!(diff.missing_on_local, expected_missing_local);
+        assert!(diff.rounds <= 6, "expected <= 6 rounds, got {}", diff.rounds);
+
+        // 5. Empty & height-mismatch edge cases
+        let t_empty = ProllySyncTree::from_entries(Vec::new());
+        let d_ee = prolly_reconcile_diff(&t_empty, &t_empty);
+        assert_eq!(d_ee.rounds, 1);
+        assert!(d_ee.missing_on_remote.is_empty() && d_ee.missing_on_local.is_empty());
+
+        let t_tiny = ProllySyncTree::from_entries(entries_fwd.drain(..3).collect());
+        assert_eq!(t_tiny.height(), 1);
+        let d_height = prolly_reconcile_diff(&t_fwd, &t_tiny);
+        assert_eq!(d_height.missing_on_remote.len(), 4_997);
+        assert!(d_height.missing_on_local.is_empty());
+        let d_rev_h = prolly_reconcile_diff(&t_tiny, &t_fwd);
+        assert!(d_rev_h.missing_on_remote.is_empty());
+        assert_eq!(d_rev_h.missing_on_local.len(), 4_997);
+
+        // 6. DoS / tampered request bounds on `children_for_hashes`
+        let mut huge_req: Vec<[u8; 32]> = t_fwd.nodes.iter().map(|(h, _)| *h).collect();
+        // Ensure > MAX_PROLLY_REQUEST_HASHES unique + duplicates + forged hashes
+        while huge_req.len() < 400 {
+            huge_req.push(blake3::hash(format!("forged-{}", huge_req.len()).as_bytes()));
+        }
+        let dup_hash = t_fwd.nodes[0].0;
+        for _ in 0..100 {
+            huge_req.push(dup_hash);
+        }
+        let details = t_fwd.children_for_hashes(&huge_req);
+        assert!(details.len() <= MAX_PROLLY_REQUEST_HASHES);
+        let total_items_out: usize = details
+            .iter()
+            .map(|d| match d {
+                ProllyNodeDetail::Internal { children, .. } => children.len(),
+                ProllyNodeDetail::Leaf { entries, .. } => entries.len(),
+            })
+            .sum();
+        assert!(total_items_out <= MAX_PROLLY_RESPONSE_ITEMS);
+
+        // Purely forged hashes return empty vec cleanly
+        let forged = [blake3::hash(b"does-not-exist-1"), blake3::hash(b"does-not-exist-2")];
+        assert!(t_fwd.children_for_hashes(&forged).is_empty());
+    }
+
+    #[test]
+    fn test_prolly_sync_end_to_end_all_namespaces_and_lww_convergence() {
+        let mut edge_a = TrajectEdgeDb::new();
+        let mut edge_b = TrajectEdgeDb::new();
+
+        // Shared base with multi-chunk (> 8 KiB) FastCDC blob, Merkle conversation, and LWW memory
+        let big_sys = "Prolly sync shared system policy block for FastCDC verification. ".repeat(180);
+        let mut convo = vec![("system".to_string(), big_sys)];
+        for t in 1..=20 {
+            convo.push((
+                if t % 2 == 1 { "user" } else { "assistant" }.into(),
+                format!("Shared turn #{t}: deterministic offline edge telemetry pass {t}."),
+            ));
+            let _ = edge_a.ingest_messages(
+                "tr-prolly",
+                &convo,
+                EdgeSpanMeta {
+                    span_id: Some(format!("sp-{t:03}")),
+                    model: Some("phi-4-mini".into()),
+                    timestamp_ms: 1_000 + t as u64,
+                    latency_ms: 20.0,
+                    ..Default::default()
+                },
+            );
+        }
+        edge_a
+            .remember(
+                "mem-shared",
+                "alice",
+                "Alice deploys on Raspberry Pi 5",
+                Some(vec![0.5, -0.3, 0.8, 0.1, 0.2, -0.4, 0.7, 0.9]),
+                1_000,
+                0.8,
+            )
+            .unwrap();
+
+        // Initial sync A -> B using ONLY Prolly-Tree reconciliation + `build_sync_delta_for_keys`
+        let init_diff =
+            TrajectEdgeDb::prolly_reconcile_diff(&edge_a.prolly_sync_tree(), &edge_b.prolly_sync_tree());
+        assert!(!init_diff.missing_on_remote.is_empty());
+        assert!(init_diff.missing_on_local.is_empty());
+        let init_delta = edge_a.build_sync_delta_for_keys(&init_diff.missing_on_remote);
+        let init_apply = edge_b.apply_sync_delta(&init_delta).unwrap();
+        assert_eq!(init_apply.spans_inserted, 20);
+        assert_eq!(init_apply.memories_inserted, 1);
+        assert_eq!(
+            edge_a.prolly_sync_summary().root_hash,
+            edge_b.prolly_sync_summary().root_hash,
+            "Replicas must converge to identical Prolly root hash after initial sync"
+        );
+
+        // Now diverge BOTH sides:
+        // - Edge A adds 3 new turns + invalidates `mem-shared` + adds a new memory + graph edge
+        // - Edge B adds a newer span on a separate trace + updates `mem-b-only`
+        for t in 21..=23 {
+            convo.push((
+                if t % 2 == 1 { "user" } else { "assistant" }.into(),
+                format!("Edge-A incremental turn #{t}"),
+            ));
+            let _ = edge_a.ingest_messages(
+                "tr-prolly",
+                &convo,
+                EdgeSpanMeta {
+                    span_id: Some(format!("sp-{t:03}")),
+                    model: Some("phi-4-mini".into()),
+                    timestamp_ms: 2_000 + t as u64,
+                    latency_ms: 19.0,
+                    ..Default::default()
+                },
+            );
+        }
+        assert!(edge_a.invalidate_memory("mem-shared", 3_000));
+        edge_a
+            .remember("mem-a-new", "alice", "Alice upgraded to Jetson Orin", None, 3_000, 0.95)
+            .unwrap();
+        edge_a.add_memory_edge("mem-a-new", "supersedes", "mem-shared");
+
+        edge_b
+            .ingest_span(EdgeSpan {
+                span_id: "sp-b-1".into(),
+                trace_id: "tr-edge-b".into(),
+                name: "local.sensor".into(),
+                output_text: Some("Edge-B autonomous telemetry event".into()),
+                timestamp_ms: 3_500,
+                ..Default::default()
+            })
+            .unwrap();
+        edge_b
+            .remember("mem-b-only", "bob", "Bob prefers local WASM mode", None, 3_500, 0.9)
+            .unwrap();
+
+        // Bidirectional Prolly reconciliation!
+        let bidi = TrajectEdgeDb::prolly_reconcile_diff(
+            &edge_a.prolly_sync_tree(),
+            &edge_b.prolly_sync_tree(),
+        );
+        assert!(bidi.missing_on_remote.contains(&"mem:mem-shared".to_string()));
+        assert!(bidi.missing_on_remote.contains(&"mem:mem-a-new".to_string()));
+        assert!(bidi.missing_on_remote.contains(&"span:sp-023".to_string()));
+        assert!(bidi.missing_on_local.contains(&"span:sp-b-1".to_string()));
+        assert!(bidi.missing_on_local.contains(&"mem:mem-b-only".to_string()));
+
+        // Apply A -> B and B -> A deltas built ONLY for exact Prolly-diffed keys!
+        let delta_a_to_b = edge_a.build_sync_delta_for_keys(&bidi.missing_on_remote);
+        let delta_b_to_a = edge_b.build_sync_delta_for_keys(&bidi.missing_on_local);
+        assert_eq!(delta_a_to_b.spans.len(), 3);
+        assert_eq!(delta_b_to_a.spans.len(), 1);
+
+        let app_b = edge_b.apply_sync_delta(&delta_a_to_b).unwrap();
+        let app_a = edge_a.apply_sync_delta(&delta_b_to_a).unwrap();
+        assert_eq!(app_b.spans_inserted, 3);
+        assert_eq!(app_b.memories_updated, 1); // invalidated `mem-shared` converged via LWW!
+        assert_eq!(app_b.memories_inserted, 1);
+        assert_eq!(app_b.edges_inserted, 1);
+        assert_eq!(app_a.spans_inserted, 1);
+        assert_eq!(app_a.memories_inserted, 1);
+
+        // Both peers now match bit-for-bit with O(1) 1-round Prolly root match!
+        let final_diff = TrajectEdgeDb::prolly_reconcile_diff(
+            &edge_a.prolly_sync_tree(),
+            &edge_b.prolly_sync_tree(),
+        );
+        assert_eq!(final_diff.rounds, 1);
+        assert!(final_diff.missing_on_remote.is_empty());
+        assert!(final_diff.missing_on_local.is_empty());
+        assert_eq!(
+            edge_a.prolly_sync_summary().root_hash,
+            edge_b.prolly_sync_summary().root_hash
+        );
+
+        // Malformed keys in `build_sync_delta_for_keys` never panic
+        let empty_malformed = edge_a.build_sync_delta_for_keys(&[
+            "chunk:not-hex".into(),
+            "node:1234".into(),
+            "unknown:abc".into(),
+        ]);
+        assert!(empty_malformed.chunks.is_empty() && empty_malformed.spans.is_empty());
+    }
+
+    #[test]
+    fn test_fwht_4bit_rabitq_orthogonality_recall_and_snapshot_compat() {
+        // 1. Verify exact orthogonality (norm & inner-product preservation) for power-of-2 & non-power-of-2 dims
+        let mut rng = 0xD1B5_4A32_D192_ED03u64;
+        let mut rand_f32 = || -> f32 {
+            rng = rng
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (((rng >> 40) as f32) / ((1u32 << 24) as f32)) * 2.0 - 1.0
+        };
+
+        for dim in [17usize, 128, 384] {
+            let x: Vec<f32> = (0..dim).map(|_| rand_f32()).collect();
+            let y: Vec<f32> = (0..dim).map(|_| rand_f32()).collect();
+            let orig_dot: f32 = x.iter().zip(&y).map(|(a, b)| a * b).sum();
+            let orig_norm: f32 = x.iter().map(|a| a * a).sum::<f32>().sqrt();
+            let mut rx = x.clone();
+            let mut ry = y.clone();
+            fwht_rotate_edge(&mut rx);
+            fwht_rotate_edge(&mut ry);
+            let rot_dot: f32 = rx.iter().zip(&ry).map(|(a, b)| a * b).sum();
+            let rot_norm: f32 = rx.iter().map(|a| a * a).sum::<f32>().sqrt();
+            assert!(
+                (orig_norm - rot_norm).abs() < 1e-3,
+                "dim={dim}: norm mismatch {orig_norm} vs {rot_norm}"
+            );
+            assert!(
+                (orig_dot - rot_dot).abs() < 1e-3,
+                "dim={dim}: dot mismatch {orig_dot} vs {rot_dot}"
+            );
+        }
+
+        // 2. Recall@10 >= 0.97 on 1,500 x 128d clustered embeddings + 8x compression vs f32
+        const N: usize = 1_500;
+        const D: usize = 128;
+        const CLUSTERS: usize = 20;
+        let centers: Vec<Vec<f32>> = (0..CLUSTERS)
+            .map(|_| (0..D).map(|_| rand_f32()).collect())
+            .collect();
+
+        let mut db = TrajectEdgeDb::new();
+        let mut raw_vecs: Vec<(String, Vec<f32>, f32)> = Vec::with_capacity(N);
+        for i in 0..N {
+            let c = &centers[i % CLUSTERS];
+            let v: Vec<f32> = (0..D).map(|j| c[j] + 0.35 * rand_f32()).collect();
+            let norm = v.iter().map(|&x| (x as f64) * (x as f64)).sum::<f64>().sqrt() as f32;
+            let id = format!("v_{i:04}");
+            db.upsert_vector(&id, "kb", &v, None, BTreeMap::new()).unwrap();
+            raw_vecs.push((id, v, norm));
+        }
+
+        // 4-bit RaBitQ code bytes == N * (D / 2) == 8x smaller than f32 (N * D * 4)
+        assert_eq!(db.rabitq4_code_bytes(), N * (D / 2));
+
+        let mut queries: Vec<Vec<f32>> = Vec::with_capacity(25);
+        for q in 0..25 {
+            let c = &centers[q % CLUSTERS];
+            queries.push((0..D).map(|j| c[j] + 0.35 * rand_f32()).collect());
+        }
+
+        let measure_recall = |target_db: &TrajectEdgeDb| -> (f64, f64) {
+            let mut sum_r4 = 0.0f64;
+            let mut sum_auto = 0.0f64;
+            for q in &queries {
+                let qn = q.iter().map(|&x| (x as f64) * (x as f64)).sum::<f64>().sqrt() as f32;
+                let mut exact: Vec<(f64, &str)> = raw_vecs
+                    .iter()
+                    .map(|(id, v, vn)| {
+                        (score_f32_slices(v, *vn, q, qn, EdgeDistanceMetric::Cosine), id.as_str())
+                    })
+                    .collect();
+                exact.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(b.1)));
+                let truth: HashSet<&str> = exact[..10].iter().map(|(_, id)| *id).collect();
+
+                let h_r4 = target_db.search_vectors_rabitq4(q, Some("kb"), 10);
+                let h_auto = target_db.search_vectors(q, Some("kb"), 10);
+                sum_r4 += h_r4.iter().filter(|h| truth.contains(h.id.as_str())).count() as f64 / 10.0;
+                sum_auto +=
+                    h_auto.iter().filter(|h| truth.contains(h.id.as_str())).count() as f64 / 10.0;
+            }
+            (sum_r4 / queries.len() as f64, sum_auto / queries.len() as f64)
+        };
+
+        let (rec_r4, rec_auto) = measure_recall(&db);
+        assert!(rec_r4 >= 0.97, "RaBitQ4 Recall@10 {rec_r4:.4} < 0.97");
+        assert!(rec_auto >= 0.97, "Auto RaBitQ4 Recall@10 {rec_auto:.4} < 0.97");
+
+        // 3. Verify Dot and L2 metrics with RaBitQ4 also return exact top-1
+        let probe = &raw_vecs[42].1;
+        let dot_hits = db.search_vectors_rabitq4_with_metric(probe, Some("kb"), 5, EdgeDistanceMetric::Dot);
+        let l2_hits = db.search_vectors_rabitq4_with_metric(probe, Some("kb"), 5, EdgeDistanceMetric::L2);
+        assert!(!dot_hits.is_empty());
+        assert_eq!(l2_hits[0].id, "v_0042");
+
+        // 4. Verify `.tedge` v2 binary snapshot reload deterministically rebuilds `rabitq4` codes!
+        let snap = db.to_bytes().unwrap();
+        let restored = TrajectEdgeDb::from_bytes(&snap).unwrap();
+        assert_eq!(restored.rabitq4_code_bytes(), N * (D / 2));
+        let (rec_r4_reloaded, _) = measure_recall(&restored);
+        assert!(
+            rec_r4_reloaded >= 0.97,
+            "Reloaded RaBitQ4 Recall@10 {rec_r4_reloaded:.4} < 0.97"
+        );
+
+        // 5. Zero vector, odd dimension, and NaN query edge cases
+        let mut edge_db = TrajectEdgeDb::new();
+        edge_db.upsert_vector("z", "t", &[0.0; 17], None, BTreeMap::new()).unwrap();
+        edge_db.upsert_vector("a", "t", &[1.0; 17], None, BTreeMap::new()).unwrap();
+        let odd_hits = edge_db.search_vectors_rabitq4(&[1.0; 17], Some("t"), 2);
+        assert_eq!(odd_hits.len(), 2);
+        assert_eq!(odd_hits[0].id, "a");
+        assert!(edge_db.search_vectors_rabitq4(&[f32::NAN; 17], Some("t"), 2).is_empty());
+    }
+
+    fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
+        !needle.is_empty() && haystack.windows(needle.len()).any(|w| w == needle)
+    }
+
+    #[test]
+    fn test_encrypted_tede_snapshot_roundtrip_forensic_zero_plaintext_and_fail_closed() {
+        let key = [0x37u8; 32];
+        let wrong_key = [0x99u8; 32];
+
+        let mut db = TrajectEdgeDb::new();
+        assert!(!db.is_encrypted());
+        db.set_encryption_key(key);
+        assert!(db.is_encrypted());
+
+        // Redacted Debug must never leak raw key bytes
+        let dbg_str = format!("{db:?}");
+        assert!(dbg_str.contains("REDACTED"));
+        assert!(!dbg_str.contains("55, 55, 55, 55"));
+
+        let secret_prompt = "CANARY_PROMPT_TOP_SECRET_LAUNCH_CODE_88421";
+        let secret_memory = "CANARY_MEMORY_PRIVATE_HEALTH_RECORD_99310";
+        let secret_vector_text = "CANARY_VECTOR_CONFIDENTIAL_CONTRACT_77219";
+        let secret_blob = "CANARY_BLOB_PROPRIETARY_WEIGHTS_66108";
+
+        let res = db.ingest_messages(
+            "trace-enc-1",
+            &[
+                ("system".into(), "You are a confidential edge assistant.".into()),
+                ("user".into(), secret_prompt.into()),
+            ],
+            EdgeSpanMeta {
+                span_id: Some("sp-enc-1".into()),
+                model: Some("local-enc-7b".into()),
+                ..Default::default()
+            },
+        );
+        db.remember(
+            "mem-enc-1",
+            "alice",
+            secret_memory,
+            Some(vec![1.0, 0.25, 0.5, 0.0]),
+            1000,
+            0.95,
+        )
+        .unwrap();
+        db.upsert_vector(
+            "vec-enc-1",
+            "vault",
+            &[0.9, 0.1, 0.4, 0.2],
+            Some(secret_vector_text),
+            BTreeMap::new(),
+        )
+        .unwrap();
+        let blob_hash = db.put_blob(secret_blob.as_bytes());
+
+        // Automatic TEDE v1 emission via to_bytes() and to_snapshot_bytes()
+        let sealed1 = db.to_bytes().unwrap();
+        let sealed2 = db.to_snapshot_bytes().unwrap();
+        assert_eq!(&sealed1[0..4], &EDGE_ENCRYPTED_MAGIC);
+        assert_eq!(u16::from_le_bytes([sealed1[4], sealed1[5]]), 1);
+        assert_eq!(u16::from_le_bytes([sealed1[6], sealed1[7]]), 0);
+        // Distinct 192-bit nonces and ciphertexts on every export (IND-CPA)
+        assert_ne!(&sealed1[8..32], &sealed2[8..32]);
+        assert_ne!(&sealed1[32..], &sealed2[32..]);
+
+        // Forensic zero-plaintext check: zero secret canaries or TEDG inner magic in sealed bytes
+        for canary in [
+            secret_prompt.as_bytes(),
+            secret_memory.as_bytes(),
+            secret_vector_text.as_bytes(),
+            secret_blob.as_bytes(),
+            b"alice",
+            b"trace-enc-1",
+            &key[..],
+        ] {
+            assert!(
+                !contains_subslice(&sealed1, canary),
+                "encrypted TEDE snapshot leaked plaintext canary!"
+            );
+        }
+
+        // Opening without key -> FAIL CLOSED with PermissionDenied
+        match TrajectEdgeDb::from_bytes(&sealed1) {
+            Err(DbError::PermissionDenied(msg)) => {
+                assert!(msg.contains("encrypted .tedge snapshot requires encryption key"));
+            }
+            other => panic!("expected PermissionDenied without key, got {other:?}"),
+        }
+
+        // Opening with wrong key -> FAIL CLOSED
+        assert!(TrajectEdgeDb::from_snapshot_bytes_with_key(&sealed1, Some(wrong_key)).is_err());
+
+        // 1-bit flip in header/version/flags/nonce/ciphertext/tag -> ALL FAIL CLOSED
+        for flip_idx in [0usize, 4, 6, 8, 20, 31, 32, sealed1.len() / 2, sealed1.len() - 1] {
+            let mut tampered = sealed1.clone();
+            tampered[flip_idx] ^= 0x01;
+            assert!(
+                TrajectEdgeDb::from_snapshot_bytes_with_key(&tampered, Some(key)).is_err(),
+                "1-bit flip at offset {flip_idx} was not rejected!"
+            );
+        }
+
+        // Opening with right key restores 100% of turns, memories, vectors, and blobs
+        let restored = TrajectEdgeDb::from_snapshot_bytes_with_key(&sealed1, Some(key)).unwrap();
+        assert!(restored.is_encrypted());
+        let msgs = restored.reconstruct_conversation(&res.head_hash).unwrap();
+        assert_eq!(msgs[1].1, secret_prompt);
+        let mems = restored.recall_memory("alice", secret_memory, None, Some(2000), 5);
+        assert_eq!(mems.len(), 1);
+        assert_eq!(mems[0].content, secret_memory);
+        let vhits = restored.search_vectors(&[0.9, 0.1, 0.4, 0.2], Some("vault"), 3);
+        assert_eq!(vhits[0].id, "vec-enc-1");
+        assert_eq!(vhits[0].text.as_deref(), Some(secret_vector_text));
+        assert_eq!(restored.get_blob(&blob_hash).unwrap(), secret_blob.as_bytes());
+
+        // Plaintext downgrade blocked when key is supplied; plaintext backward compat works with None
+        let mut plain_db = TrajectEdgeDb::new();
+        plain_db.put_blob(b"public data");
+        let plain_snap = plain_db.to_bytes().unwrap();
+        assert_eq!(&plain_snap[0..4], &EDGE_MAGIC);
+        assert!(matches!(
+            TrajectEdgeDb::from_snapshot_bytes_with_key(&plain_snap, Some(key)),
+            Err(DbError::PermissionDenied(_))
+        ));
+        assert!(TrajectEdgeDb::from_bytes(&plain_snap).is_ok());
+
+        // clear_encryption_key turns off encryption cleanly
+        let mut cleared = restored;
+        cleared.clear_encryption_key();
+        assert!(!cleared.is_encrypted());
+        assert_eq!(&cleared.to_bytes().unwrap()[0..4], &EDGE_MAGIC);
+    }
+
+    #[test]
+    fn test_passphrase_kdf_validation_and_roundtrip() {
+        let mut db = TrajectEdgeDb::new();
+        assert!(db.set_encryption_passphrase("", b"12345678").is_err());
+        assert!(db.set_encryption_passphrase("secret-pass", b"short").is_err());
+
+        let salt = b"edge-device-salt-01";
+        db.set_encryption_passphrase("correct-horse-battery-staple", salt)
+            .unwrap();
+        assert!(db.is_encrypted());
+        db.remember("m-pass", "u1", "CANARY_PASSPHRASE_SECRET", None, 100, 0.9)
+            .unwrap();
+        let sealed = db.to_bytes().unwrap();
+        assert_eq!(&sealed[0..4], &EDGE_ENCRYPTED_MAGIC);
+        assert!(!contains_subslice(&sealed, b"CANARY_PASSPHRASE_SECRET"));
+
+        let derived = xchacha20::derive_edge_key_from_passphrase(
+            b"correct-horse-battery-staple",
+            salt,
+            xchacha20::DEFAULT_KDF_ROUNDS,
+        );
+        let opened = TrajectEdgeDb::from_snapshot_bytes_with_key(&sealed, Some(derived)).unwrap();
+        let hits = opened.recall_memory("u1", "CANARY_PASSPHRASE_SECRET", None, Some(200), 3);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].content, "CANARY_PASSPHRASE_SECRET");
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn test_encrypted_wal_tewe_disk_forensic_torn_tail_tamper_and_key_rotation() {
+        let key1 = [0x11u8; 32];
+        let key2 = [0x22u8; 32];
+        let wrong_key = [0x33u8; 32];
+
+        let dir = std::env::temp_dir().join(format!(
+            "trajectdb_edge_enc_wal_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let snap_path = dir.join("vault.tedge");
+        let wal_path = dir.join("vault.tedge.wal");
+
+        let canary_turn = "CANARY_WAL_TURN_XCHACHA_CONFIDENTIAL_55123";
+        let canary_mem = "CANARY_WAL_MEM_SECRET_BIO_44098";
+        let canary_vec = "CANARY_WAL_VEC_DOC_PRIVATE_33876";
+
+        // 1. Open encrypted persistent DB with WAL, write 3 mutations without checkpointing
+        let head_hash = {
+            let mut db =
+                TrajectEdgeDb::open_with_wal_encrypted(&snap_path, &wal_path, key1).unwrap();
+            db.set_wal_checkpoint_threshold(0);
+            let r = db.ingest_messages(
+                "tr-wal-enc",
+                &[
+                    ("system".into(), "Confidential system prompt".into()),
+                    ("user".into(), canary_turn.into()),
+                ],
+                EdgeSpanMeta {
+                    span_id: Some("sp-wal-enc-1".into()),
+                    ..Default::default()
+                },
+            );
+            db.remember("m-wal-enc-1", "bob", canary_mem, None, 500, 0.9)
+                .unwrap();
+            db.upsert_vector(
+                "v-wal-enc-1",
+                "sec",
+                &[0.5, 0.5, 0.5, 0.5],
+                Some(canary_vec),
+                BTreeMap::new(),
+            )
+            .unwrap();
+            db.sync_wal().unwrap();
+            r.head_hash
+        };
+
+        // 2. Forensic disk walk: BOTH .tedge AND .tedge.wal must contain ZERO plaintext canaries!
+        let snap_bytes = fs::read(&snap_path).unwrap();
+        let wal_bytes = fs::read(&wal_path).unwrap();
+        assert_eq!(&snap_bytes[0..4], &EDGE_ENCRYPTED_MAGIC);
+        assert_eq!(&wal_bytes[0..4], &EDGE_WAL_MAGIC);
+        assert_eq!(&wal_bytes[5..9], &EDGE_WAL_ENC_FRAME_MAGIC);
+        for canary in [
+            canary_turn.as_bytes(),
+            canary_mem.as_bytes(),
+            canary_vec.as_bytes(),
+            b"Confidential system prompt",
+            b"tr-wal-enc",
+            b"sp-wal-enc-1",
+            b"TDWF",
+        ] {
+            assert!(
+                !contains_subslice(&snap_bytes, canary),
+                ".tedge file leaked plaintext canary!"
+            );
+            assert!(
+                !contains_subslice(&wal_bytes, canary),
+                ".tedge.wal file leaked plaintext canary!"
+            );
+        }
+
+        // 3. Plaintext open / wrong key / unencrypted WAL replay -> ALL FAIL CLOSED
+        assert!(matches!(
+            TrajectEdgeDb::open_file(&snap_path),
+            Err(DbError::PermissionDenied(_))
+        ));
+        assert!(TrajectEdgeDb::open_with_wal_encrypted(&snap_path, &wal_path, wrong_key).is_err());
+
+        let mut plain_probe = TrajectEdgeDb::new();
+        assert!(matches!(
+            plain_probe.apply_wal_bytes(&wal_bytes),
+            Err(DbError::PermissionDenied(_))
+        ));
+
+        let mut wrong_probe = TrajectEdgeDb::new();
+        wrong_probe.set_encryption_key(wrong_key);
+        assert!(wrong_probe.apply_wal_bytes(&wal_bytes).is_err());
+
+        // 4. 1-bit flip anywhere in encrypted TEWE frame (magic, version, seq, nonce, ct, tag) -> FAIL CLOSED!
+        for flip_offset in [5usize, 9, 13, 21, 45, 49, 60, wal_bytes.len() - 1] {
+            let mut bad_wal = wal_bytes.clone();
+            bad_wal[flip_offset] ^= 0x01;
+            let mut probe = TrajectEdgeDb::new();
+            probe.set_encryption_key(key1);
+            assert!(
+                probe.apply_wal_bytes(&bad_wal).is_err(),
+                "1-bit flip in TEWE WAL at offset {flip_offset} must fail closed, not silently truncate!"
+            );
+        }
+
+        // 5. True EOF torn tail on TEWE WAL (appending a truncated 4th TEWE frame) -> heals cleanly!
+        let mut torn_wal = wal_bytes.clone();
+        // Append first 30 bytes of a real TEWE frame (< 44B header) -> true EOF torn tail
+        torn_wal.extend_from_slice(&wal_bytes[5..35]);
+        let mut torn_probe = TrajectEdgeDb::new();
+        torn_probe.set_encryption_key(key1);
+        let rep1 = torn_probe.apply_wal_bytes(&torn_wal).unwrap();
+        assert_eq!(rep1.frames_replayed, 3);
+        assert_eq!(rep1.truncated_tail_bytes, 30);
+
+        // Also test torn tail inside TEWE ciphertext body (frame_end > file_len)
+        let mut torn_body = wal_bytes.clone();
+        let first_ct_len = u32::from_le_bytes(wal_bytes[45..49].try_into().unwrap()) as usize;
+        let first_frame_len = EDGE_WAL_ENC_FRAME_HEADER_BYTES + first_ct_len;
+        let partial_len = EDGE_WAL_ENC_FRAME_HEADER_BYTES + 10;
+        assert!(partial_len < first_frame_len);
+        torn_body.extend_from_slice(&wal_bytes[5..5 + partial_len]);
+        let mut torn_probe2 = TrajectEdgeDb::new();
+        torn_probe2.set_encryption_key(key1);
+        let rep2 = torn_probe2.apply_wal_bytes(&torn_body).unwrap();
+        assert_eq!(rep2.frames_replayed, 3);
+        assert_eq!(rep2.truncated_tail_bytes, partial_len);
+
+        // 6. Reopen with right key, verify 100% WAL recovery, checkpoint, and rotate key1 -> key2!
+        {
+            let mut db =
+                TrajectEdgeDb::open_with_wal_encrypted(&snap_path, &wal_path, key1).unwrap();
+            assert_eq!(db.wal_stats().recovered_frames, 3);
+            assert_eq!(
+                db.reconstruct_conversation(&head_hash).unwrap()[1].1,
+                canary_turn
+            );
+            assert_eq!(
+                db.recall_memory("bob", canary_mem, None, Some(600), 3)[0].content,
+                canary_mem
+            );
+            assert_eq!(
+                db.search_vectors(&[0.5, 0.5, 0.5, 0.5], Some("sec"), 2)[0]
+                    .text
+                    .as_deref(),
+                Some(canary_vec)
+            );
+
+            // Rotate key1 -> key2: atomically rewrites TEDE snapshot & truncates WAL!
+            db.rotate_encryption_key(key2).unwrap();
+            assert_eq!(fs::metadata(&wal_path).unwrap().len(), 0);
+            // Append post-rotation encrypted WAL frame under key2
+            db.remember("m-wal-enc-2", "bob", "CANARY_POST_ROTATION_KEY2", None, 700, 0.8)
+                .unwrap();
+            db.sync_wal().unwrap();
+        }
+
+        // Old key1 MUST fail closed on rotated DB; new key2 restores everything including post-rotation WAL!
+        assert!(TrajectEdgeDb::open_with_wal_encrypted(&snap_path, &wal_path, key1).is_err());
+        let final_db =
+            TrajectEdgeDb::open_with_wal_encrypted(&snap_path, &wal_path, key2).unwrap();
+        assert_eq!(
+            final_db.reconstruct_conversation(&head_hash).unwrap()[1].1,
+            canary_turn
+        );
+        assert_eq!(
+            final_db
+                .recall_memory("bob", "CANARY_POST_ROTATION_KEY2", None, Some(800), 3)
+                .len(),
+            1
+        );
+        assert_eq!(final_db.stats().memories, 2);
+
+        // Forensic check after rotation
+        let rotated_snap = fs::read(&snap_path).unwrap();
+        let rotated_wal = fs::read(&wal_path).unwrap();
+        assert!(!contains_subslice(&rotated_snap, canary_turn.as_bytes()));
+        assert!(!contains_subslice(&rotated_wal, b"CANARY_POST_ROTATION_KEY2"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

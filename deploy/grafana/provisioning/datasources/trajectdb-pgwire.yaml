@@ -1,0 +1,44 @@
+# Grafana Datasource Provisioning for TrajectDB Enterprise (v0.7)
+# Drop into /etc/grafana/provisioning/datasources/ to auto-connect Grafana to
+# TrajectDB's PostgreSQL Wire Protocol v3.0 (:5432, TLS 1.3 + SCRAM-SHA-256)
+# and Prometheus /metrics endpoint (:8081).
+apiVersion: 1
+
+datasources:
+  - name: TrajectDB PGwire
+    uid: trajectdb-pgwire
+    type: postgres
+    access: proxy
+    isDefault: true
+    editable: true
+    url: ${TRAJECTDB_PGWIRE_ADDR:-trajectdb-shard-0.trajectdb-shards.trajectdb.svc.cluster.local:5432}
+    user: ${TRAJECTDB_PG_USER:-analyst}
+    database: ${TRAJECTDB_PG_DATABASE:-trajectdb}
+    jsonData:
+      database: ${TRAJECTDB_PG_DATABASE:-trajectdb}
+      # TrajectDB enforces TLS 1.3 + RFC 7677 SCRAM-SHA-256 on non-loopback PGwire binds.
+      # Use "verify-full" with tlsCACert in production, or "disable" for local loopback dev.
+      sslmode: ${TRAJECTDB_PG_SSLMODE:-require}
+      tlsAuth: false
+      tlsAuthWithCACert: ${TRAJECTDB_PG_TLS_WITH_CA:-false}
+      tlsSkipVerify: false
+      postgresVersion: 1500
+      timescaledb: false
+      maxOpenConns: 32
+      maxIdleConns: 8
+      connMaxLifetime: 14400
+    secureJsonData:
+      # API key / SCRAM-SHA-256 role credential (never stored in plaintext)
+      password: ${TRAJECTDB_PG_PASSWORD}
+      tlsCACert: ${TRAJECTDB_PG_CA_CERT:-}
+
+  - name: TrajectDB Prometheus
+    uid: trajectdb-prometheus
+    type: prometheus
+    access: proxy
+    isDefault: false
+    editable: true
+    url: ${TRAJECTDB_PROMETHEUS_URL:-http://prometheus-operated.monitoring.svc.cluster.local:9090}
+    jsonData:
+      httpMethod: POST
+      timeInterval: 15s

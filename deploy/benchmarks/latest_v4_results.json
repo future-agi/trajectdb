@@ -1,0 +1,80 @@
+{
+  "platform": "Darwin arm64",
+  "cpus": 18,
+  "suite_1_2_500k": {
+    "spans": 1000000,
+    "ingest_sec": 9.950667124940082,
+    "spans_per_sec": 100495.77454898748,
+    "mb_per_sec": 42.80641024607967,
+    "gc_batches": 700,
+    "gc_writers": 2000,
+    "flush_sec": 0.18943291704636067,
+    "seg_disk_mb": 51.44531536102295,
+    "bytes_per_span": 53.944323,
+    "json_compression_x": 8.279710916012423,
+    "peak_rss_mb": 610.40625,
+    "queries": {
+      "Q1_meta_count_minmax": {
+        "cold_ms": 6.616832921281457,
+        "warm_p50_ms": 0.5934999790042639,
+        "warm_p99_ms": 0.6709580775350332,
+        "rows_per_sec": 1684920025.907559
+      },
+      "Q2_simd_sum_avg": {
+        "cold_ms": 3.1910829711705446,
+        "warm_p50_ms": 0.7091669831424952,
+        "warm_p99_ms": 0.8020420791581273,
+        "rows_per_sec": 1410105128.6521425
+      },
+      "Q3_dict_groupby_model": {
+        "cold_ms": 2.0749999675899744,
+        "warm_p50_ms": 1.7688340740278363,
+        "warm_p99_ms": 1.9721250282600522,
+        "rows_per_sec": 565344152.2204999
+      },
+      "Q4_simd_num_filter": {
+        "cold_ms": 0.8085001027211547,
+        "warm_p50_ms": 0.8067499147728086,
+        "warm_p99_ms": 0.8678340818732977,
+        "rows_per_sec": 1239541500.641637
+      },
+      "Q5_dict_simd_eq_groupby": {
+        "cold_ms": 1.47537502925843,
+        "warm_p50_ms": 0.8354589808732271,
+        "warm_p99_ms": 0.8716249139979482,
+        "rows_per_sec": 1196946855.4336367
+      }
+    },
+    "trace_tree_p50_ms": 10.935832979157567,
+    "trace_tree_p99_ms": 14.404457993805408,
+    "iceberg_100k_sec": 0.3184262920403853,
+    "iceberg_100k_mb": 0.5207223892211914,
+    "grpc_health_ms": 2.539707929827273
+  },
+  "suite_3_merkle_100k": {
+    "spans": 100000,
+    "ingest_sec": 19.627362334053032,
+    "raw_mb": 875.939130783081,
+    "gzip_mb": 9.587078094482422,
+    "tdb_storage_mb": 41.16178894042969,
+    "total_disk_mb": 66.93490505218506,
+    "vs_raw_x": 21.28039507832764,
+    "vs_gzip_x": 0.23291208524384271,
+    "merkle_dedup_pct": 2498.654245507714,
+    "peak_rss_mb": 250.15625
+  },
+  "suite_4_multitenant_100k_keys": {
+    "customers": 1000,
+    "unique_global_keys": 100000,
+    "spans": 100000,
+    "ingest_sec": 9.503520417027175,
+    "flush_sec": 0.3248948749387637,
+    "segments": 101,
+    "seg_mb": 22.744694709777832,
+    "bloom_prune_pct": 99.00990099009901,
+    "custom_attr_p50_ms": 0.5040830001235008,
+    "custom_attr_p99_ms": 5.647249985486269,
+    "tenant_groupby_p50_ms": 0.34425000194460154,
+    "peak_rss_mb": 718.234375
+  }
+}

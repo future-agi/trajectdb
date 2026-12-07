@@ -1,0 +1,249 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "trajectdb.fullname" . }}-coordinator
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "trajectdb.commonLabels" . | nindent 4 }}
+spec:
+  replicas: {{ .Values.coordinator.replicas }}
+  selector:
+    matchLabels:
+      app: {{ include "trajectdb.fullname" . }}-coordinator
+  template:
+    metadata:
+      labels:
+        {{- include "trajectdb.commonLabels" . | nindent 8 }}
+        app: {{ include "trajectdb.fullname" . }}-coordinator
+    spec:
+      serviceAccountName: {{ include "trajectdb.serviceAccountName" . }}
+      terminationGracePeriodSeconds: 60
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: topology.kubernetes.io/zone
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app: {{ include "trajectdb.fullname" . }}-coordinator
+      containers:
+        - name: coordinator
+          image: {{ include "trajectdb.image" . | quote }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          envFrom:
+            - configMapRef:
+                name: {{ include "trajectdb.fullname" . }}-config
+          {{- if .Values.multiRaft.enabled }}
+          {{- $full := include "trajectdb.fullname" . }}
+          {{- $ns := .Release.Namespace }}
+          {{- $scheme := include "trajectdb.shardScheme" . }}
+          {{- $mrPort := int .Values.multiRaft.port }}
+          {{- $rps := int (max 1 (int .Values.multiRaft.replicasPerShard)) }}
+          {{- $total := int .Values.shards.replicas }}
+          {{- $numShards := int (div (add $total (sub $rps 1)) $rps) }}
+          {{- $shardSpecs := list }}
+          {{- range $s := until $numShards }}
+          {{- $start := int (mul $s $rps) }}
+          {{- $end := int (min (add $start $rps) $total) }}
+          {{- $reps := list }}
+          {{- range $i := untilStep $start $end 1 }}
+          {{- $host := printf "%s-shard-%d.%s-shards.%s.svc.cluster.local" $full $i $full $ns }}
+          {{- $reps = append $reps (printf "%d@%s://%s:4318|%s:%d" (add $i 1) $scheme $host $host $mrPort) }}
+          {{- end }}
+          {{- $shardSpecs = append $shardSpecs (printf "%d=%s" $s (join "+" $reps)) }}
+          {{- end }}
+          env:
+            - name: TRAJECTDB_MULTI_RAFT_SHARDS
+              value: {{ join "," $shardSpecs | quote }}
+            {{- if .Values.tls.enabled }}
+            - name: TRAJECTDB_MULTI_RAFT_SNI
+              value: {{ printf "%s-shards.%s.svc.cluster.local" $full $ns | quote }}
+            {{- end }}
+          {{- end }}
+          args:
+            - coordinator
+            - --bind
+            - 0.0.0.0:4318
+            - --health-bind
+            - 0.0.0.0:8081
+            - --workers
+            - {{ .Values.coordinator.workers | quote }}
+            {{- if .Values.tls.enabled }}
+            - --tls-cert
+            - /etc/trajectdb/public-tls/tls.crt
+            - --tls-key
+            - /etc/trajectdb/public-tls/tls.key
+            {{- if .Values.tls.clientAuth.enabled }}
+            - --tls-client-ca
+            - /etc/trajectdb/public-client-ca/ca.crt
+            {{- end }}
+            - --shard-ca
+            - /etc/trajectdb/mesh-tls/ca.crt
+            - --shard-client-cert
+            - /etc/trajectdb/mesh-tls/tls.crt
+            - --shard-client-key
+            - /etc/trajectdb/mesh-tls/tls.key
+            {{- if .Values.raft.enabled }}
+            - --raft-ca
+            - /etc/trajectdb/raft-tls/ca.crt
+            - --raft-client-cert
+            - /etc/trajectdb/raft-tls/tls.crt
+            - --raft-client-key
+            - /etc/trajectdb/raft-tls/tls.key
+            {{- end }}
+            {{- end }}
+            {{- if .Values.auth.enabled }}
+            - --api-keys-file
+            - /etc/trajectdb/auth/api-keys
+            {{- end }}
+            {{- if .Values.raft.enabled }}
+            - --raft-endpoints
+            - {{ include "trajectdb.raftHttpEndpoints" . | quote }}
+            {{- end }}
+            - --drain-secs
+            - {{ .Values.engine.drainSecs | quote }}
+          ports:
+            - name: https
+              containerPort: 4318
+            - name: health
+              containerPort: 8081
+          resources:
+            {{- toYaml .Values.coordinator.resources | nindent 12 }}
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: 8081
+            initialDelaySeconds: 2
+            periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 8081
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          lifecycle:
+            preStop:
+              exec:
+                command: ["/bin/sleep", "10"]
+          volumeMounts:
+            {{- if .Values.tls.enabled }}
+            - name: public-tls
+              mountPath: /etc/trajectdb/public-tls
+              readOnly: true
+            {{- if .Values.tls.clientAuth.enabled }}
+            - name: public-client-ca
+              mountPath: /etc/trajectdb/public-client-ca
+              readOnly: true
+            {{- end }}
+            - name: mesh-tls
+              mountPath: /etc/trajectdb/mesh-tls
+              readOnly: true
+            {{- if .Values.raft.enabled }}
+            - name: raft-tls
+              mountPath: /etc/trajectdb/raft-tls
+              readOnly: true
+            {{- end }}
+            {{- end }}
+            {{- if .Values.auth.enabled }}
+            - name: auth
+              mountPath: /etc/trajectdb/auth
+              readOnly: true
+            {{- end }}
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        {{- if .Values.tls.enabled }}
+        - name: public-tls
+          secret:
+            secretName: {{ .Values.tls.existingSecret }}
+        {{- if .Values.tls.clientAuth.enabled }}
+        - name: public-client-ca
+          secret:
+            secretName: {{ .Values.tls.clientAuth.caSecret }}
+        {{- end }}
+        - name: mesh-tls
+          secret:
+            secretName: {{ .Values.meshTls.existingSecret }}
+        {{- if .Values.raft.enabled }}
+        - name: raft-tls
+          secret:
+            secretName: {{ .Values.raft.tls.clientSecret }}
+        {{- end }}
+        {{- end }}
+        {{- if .Values.auth.enabled }}
+        - name: auth
+          secret:
+            secretName: {{ .Values.auth.existingSecret }}
+        {{- end }}
+        - name: tmp
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "trajectdb.fullname" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "trajectdb.commonLabels" . | nindent 4 }}
+    app: {{ include "trajectdb.fullname" . }}-coordinator
+spec:
+  type: {{ .Values.coordinator.serviceType }}
+  selector:
+    app: {{ include "trajectdb.fullname" . }}-coordinator
+  ports:
+    - name: https-otlp
+      port: 4318
+      targetPort: 4318
+    - name: health
+      port: 8081
+      targetPort: 8081
+{{- if .Values.coordinator.hpa.enabled }}
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: {{ include "trajectdb.fullname" . }}-coordinator-hpa
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "trajectdb.commonLabels" . | nindent 4 }}
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: {{ include "trajectdb.fullname" . }}-coordinator
+  minReplicas: {{ .Values.coordinator.hpa.minReplicas }}
+  maxReplicas: {{ .Values.coordinator.hpa.maxReplicas }}
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: {{ .Values.coordinator.hpa.targetCPUUtilizationPercentage }}
+{{- end }}
+{{- if .Values.podDisruptionBudget.enabled }}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ include "trajectdb.fullname" . }}-coordinator-pdb
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "trajectdb.commonLabels" . | nindent 4 }}
+spec:
+  minAvailable: {{ .Values.coordinator.minAvailable }}
+  selector:
+    matchLabels:
+      app: {{ include "trajectdb.fullname" . }}-coordinator
+{{- end }}

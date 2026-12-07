@@ -1,0 +1,280 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>TrajectDB — AI Agent Telemetry &amp; Eval Observatory</title>
+<style>
+  :root {
+    --bg: #0b0f17; --panel: #121826; --panel2: #182032; --border: #24304a;
+    --text: #e6edf7; --muted: #8b9bb8; --accent: #38bdf8; --ok: #22c55e;
+    --err: #ef4444; --warn: #f59e0b; --purple: #a78bfa;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: ui-sans-serif, system-ui, -apple-system, sans-serif; background: var(--bg); color: var(--text); }
+  header { display: flex; align-items: center; justify-content: space-between; padding: 14px 24px; background: var(--panel); border-bottom: 1px solid var(--border); }
+  header h1 { margin: 0; font-size: 18px; letter-spacing: 0.4px; }
+  header h1 span { color: var(--accent); }
+  .badge { font-size: 12px; padding: 4px 10px; border-radius: 999px; background: var(--panel2); border: 1px solid var(--border); color: var(--muted); }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(175px, 1fr)); gap: 12px; padding: 18px 24px; }
+  .card { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 14px; }
+  .card .label { font-size: 11px; text-transform: uppercase; color: var(--muted); letter-spacing: 0.6px; }
+  .card .val { font-size: 22px; font-weight: 700; margin-top: 6px; color: var(--text); }
+  .card .sub { font-size: 12px; color: var(--accent); margin-top: 4px; }
+  .tabs { display: flex; gap: 8px; padding: 0 24px; border-bottom: 1px solid var(--border); }
+  .tab { background: none; border: none; color: var(--muted); padding: 10px 16px; cursor: pointer; font-size: 14px; border-bottom: 2px solid transparent; }
+  .tab.active { color: var(--accent); border-bottom-color: var(--accent); font-weight: 600; }
+  .content { padding: 20px 24px; }
+  .hidden { display: none; }
+  textarea, input { width: 100%; background: var(--panel2); color: var(--text); border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 13px; }
+  button.primary { background: var(--accent); color: #04131c; border: none; border-radius: 8px; padding: 9px 16px; font-weight: 700; cursor: pointer; }
+  button.secondary { background: var(--panel2); color: var(--text); border: 1px solid var(--border); border-radius: 8px; padding: 7px 12px; cursor: pointer; font-size: 12px; }
+  .row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; margin-top: 10px; }
+  table { width: 100%; border-collapse: collapse; margin-top: 14px; font-size: 13px; }
+  th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--border); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+  th { color: var(--muted); background: var(--panel2); font-size: 11px; text-transform: uppercase; }
+  tr:hover td { background: rgba(56, 189, 248, 0.06); }
+  .ok { color: var(--ok); } .err { color: var(--err); } .warn { color: var(--warn); }
+  pre { background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 14px; overflow-x: auto; font-size: 12px; line-height: 1.5; }
+  .pill { display: inline-block; padding: 2px 7px; border-radius: 5px; font-size: 11px; background: var(--panel2); border: 1px solid var(--border); }
+</style>
+</head>
+<body>
+<header>
+  <h1><span>TrajectDB</span> &middot; AI Agent Telemetry &amp; Eval Observatory</h1>
+  <div class="row" style="margin:0">
+    <span class="badge" id="engineBadge">Zero-Dependency Rust · Sharded · RL · Memory · Robotics</span>
+    <button class="secondary" onclick="refreshAll()">Refresh</button>
+    <button class="secondary" onclick="compactDb()">Compact</button>
+  </div>
+</header>
+
+<div class="grid" id="statsGrid"></div>
+
+<div class="tabs">
+  <button class="tab active" onclick="showTab('console', this)">SQL / ATQL Console</button>
+  <button class="tab" onclick="showTab('traces', this)">Trace Waterfall &amp; Cache</button>
+  <button class="tab" onclick="showTab('diff', this)">Experiment Diff</button>
+  <button class="tab" onclick="showTab('clusters', this)">Failure Clusters &amp; Hybrid Search</button>
+  <button class="tab" onclick="showTab('connect', this)">Quick Connect (Zero-SDK / Cloud)</button>
+</div>
+
+<div id="tab-console" class="content">
+  <div class="row" style="margin:0 0 10px 0">
+    <input id="acInput" placeholder="Live Autocomplete: type a table, column, shredded attribute, or fuzzy search term (e.g. project, model, claude)..." oninput="runAutocomplete()" style="flex:1" />
+    <button class="secondary" onclick="setQ('SELECT attr_key, value_type, non_null_rows, min_num, max_num FROM attribute_catalog ORDER BY non_null_rows DESC')">Attribute Catalog</button>
+    <button class="secondary" onclick="setQ('DESCRIBE observations')">Describe Columns</button>
+  </div>
+  <div id="acBar" class="row" style="margin:0 0 10px 0;gap:6px"></div>
+  <textarea id="sqlInput" rows="4">SELECT trace_id, agent_name, experiment_id, span_count, duration_ms, cost_usd, error_count, anomalies FROM traces ORDER BY cost_usd DESC LIMIT 25</textarea>
+  <div class="row">
+    <button class="primary" onclick="runQuery()">Run Query</button>
+    <button class="secondary" onclick="setQ(&quot;SELECT model, COUNT(*) AS calls, SUM(cost_usd) AS total_cost, P95(duration_ms) AS p95_ms FROM spans WHERE kind = 'LLM' GROUP BY model ORDER BY total_cost DESC&quot;)">Cost by Model</button>
+    <button class="secondary" onclick="setQ(&quot;SELECT user_id, conversation_count, trace_count, total_cost_usd, pass_rate FROM users ORDER BY total_cost_usd DESC&quot;)">Users (4-Level)</button>
+    <button class="secondary" onclick="setQ(&quot;SELECT conversation_id, user_id, trace_count, span_count, cost_usd, avg_score FROM conversations ORDER BY cost_usd DESC LIMIT 25&quot;)">Conversations</button>
+    <button class="secondary" onclick="setQ(&quot;SHOW LINEAGE&quot;)">RL Lineage</button>
+    <button class="secondary" onclick="setQ(&quot;MINE DPO PAIRS MIN_MARGIN 0.3&quot;)">Mine DPO</button>
+    <button class="secondary" onclick="setQ(&quot;MINE GRPO GROUPS MIN_STD 0.05&quot;)">Mine GRPO</button>
+    <button class="secondary" onclick="setQ(&quot;SELECT memory_id, tier, user_id, active, confidence, content FROM memories LIMIT 25&quot;)">Memories</button>
+    <button class="secondary" onclick="setQ(&quot;SELECT frame_id, embodiment_id, episode_id, step_index, vla_latency_ms, safety_interlock FROM sensor_frames LIMIT 25&quot;)">Robotics Frames</button>
+    <button class="secondary" onclick="setQ(&quot;SELECT asset_id, modality, mime_type, byte_len, transcript, storage_tier FROM media_assets LIMIT 25&quot;)">Media Assets</button>
+    <button class="secondary" onclick="setQ(&quot;SELECT action_id, action_type, x, y, target_selector, app_name, before_media_id, after_media_id FROM computer_actions LIMIT 25&quot;)">Computer Use</button>
+    <button class="secondary" onclick="setQ(&quot;SHOW TIERS&quot;)">Storage Tiers</button>
+    <button class="secondary" onclick="setQ(&quot;SHOW TABLES&quot;)">Show Tables</button>
+    <button class="secondary" onclick="setQ(&quot;SHOW QUERIES LIMIT 20&quot;)">Query Log</button>
+    <button class="secondary" onclick="setQ(&quot;SELECT trace_id, turns, total_tokens, reusable_tokens, reuse_pct, cache_busts FROM prompt_cache_stats ORDER BY cache_busts DESC&quot;)">Prompt Cache</button>
+    <button class="secondary" onclick="setQ(&quot;SELECT trace_id, agent_name, error_count, anomalies FROM traces WHERE TRAJECTORY 'TOOL(bash, ERROR) >> TOOL(bash){>=2}'&quot;)">Bash Loops</button>
+    <button class="secondary" onclick="setQ(&quot;VERIFY INTEGRITY&quot;)">Verify Integrity</button>
+    <button class="secondary" onclick="setQ(&quot;STATS&quot;)">Engine Stats</button>
+  </div>
+  <div id="queryMeta" style="margin-top:10px;color:var(--muted);font-size:12px;"></div>
+  <div id="queryResult"></div>
+</div>
+
+<div id="tab-traces" class="content hidden">
+  <div class="row">
+    <input id="traceIdInput" placeholder="Enter trace_id (click any trace_id in Console or paste hex)" style="flex:1" />
+    <button class="primary" onclick="inspectTrace()">Inspect Tree + Cache</button>
+    <input id="replayStepInput" type="number" value="2" style="width:90px" />
+    <button class="secondary" onclick="createReplay()">Create Replay Plan</button>
+  </div>
+  <div id="traceView" style="margin-top:14px"></div>
+</div>
+
+<div id="tab-diff" class="content hidden">
+  <div class="row">
+    <input id="expA" placeholder="Experiment A (e.g. exp_v1_baseline)" value="exp_v1_baseline" style="flex:1" />
+    <input id="expB" placeholder="Experiment B (e.g. exp_v2_candidate)" value="exp_v2_candidate" style="flex:1" />
+    <input id="diffMetric" placeholder="Metric" value="correctness" style="width:180px" />
+    <button class="primary" onclick="runDiff()">Compare Experiments</button>
+  </div>
+  <div id="diffView" style="margin-top:14px"></div>
+</div>
+
+<div id="tab-clusters" class="content hidden">
+  <div class="row">
+    <input id="hybridQuery" placeholder="Hybrid BM25 + HNSW search (e.g. rate limit 429 timeout)" style="flex:1" />
+    <button class="primary" onclick="runHybrid()">Hybrid Search</button>
+    <button class="secondary" onclick="runClusters()">Run Failure Clustering (k=3)</button>
+  </div>
+  <div id="clusterView" style="margin-top:14px"></div>
+</div>
+
+<script>
+function showTab(name, btn) {
+  document.querySelectorAll('.content').forEach(el => el.classList.add('hidden'));
+  document.querySelectorAll('.tab').forEach(el => el.classList.remove('active'));
+  document.getElementById('tab-' + name).classList.remove('hidden');
+  btn.classList.add('active');
+}
+function setQ(q) { document.getElementById('sqlInput').value = q; runQuery(); }
+
+async function loadStats() {
+  const r = await fetch('/api/v1/stats');
+  const s = await r.json();
+  const cards = [
+    ['Traces / Spans', `${s.total_traces} / ${s.total_spans}`, `${s.columnar_segments} .tseg segs`],
+    ['Merkle-DAG Dedup', `${(s.merkle_dedup_savings_ratio||1).toFixed(2)}x`, `${s.merkle_unique_chunks} chunks (${s.merkle_dedup_message_refs} deduped)`],
+    ['Eval LSM Overlay', `${s.eval_scores_count} scores`, `${s.experiments_count} exps · ${s.datasets_count} datasets`],
+    ['BM25 + HNSW', `${s.fulltext_terms} terms`, `${s.vector_nodes} HNSW vectors`],
+    ['WAL Watermark', `LSN ${s.last_lsn}`, `flushed=${s.flushed_lsn} · PII=${s.pii_redactions_total}`],
+  ];
+  document.getElementById('statsGrid').innerHTML = cards.map(([l,v,sub]) =>
+    `<div class="card"><div class="label">${l}</div><div class="val">${v}</div><div class="sub">${sub}</div></div>`
+  ).join('');
+}
+
+async function runQuery() {
+  const q = document.getElementById('sqlInput').value;
+  const r = await fetch('/api/v1/query', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({query: q}) });
+  const d = await r.json();
+  if (d.error) {
+    document.getElementById('queryMeta').innerHTML = `<span class="err">Error: ${d.error}</span>`;
+    document.getElementById('queryResult').innerHTML = '';
+    return;
+  }
+  document.getElementById('queryMeta').textContent = `${d.row_count} rows in ${(d.elapsed_ms||0).toFixed(2)} ms · segments scanned=${d.segments_scanned}, pruned=${d.segments_pruned}`;
+  if (d.text) {
+    document.getElementById('queryResult').innerHTML = `<pre>${escapeHtml(d.text)}</pre>`;
+    return;
+  }
+  const cols = d.columns || [];
+  let html = '<table><thead><tr>' + cols.map(c => `<th>${escapeHtml(c)}</th>`).join('') + '</tr></thead><tbody>';
+  for (const row of (d.rows || [])) {
+    html += '<tr>' + cols.map(c => {
+      const v = row[c];
+      let str = v === null || v === undefined ? 'NULL' : (typeof v === 'number' && !Number.isInteger(v) ? v.toFixed(4) : String(v));
+      if (c === 'trace_id' && str.length >= 16) {
+        return `<td><a href="#" style="color:var(--accent)" onclick="jumpTrace('${escapeHtml(str)}');return false;">${escapeHtml(str.slice(0,16))}...</a></td>`;
+      }
+      const cls = c === 'status' ? (str === 'ERROR' ? 'err' : 'ok') : '';
+      return `<td class="${cls}">${escapeHtml(str)}</td>`;
+    }).join('') + '</tr>';
+  }
+  html += '</tbody></table>';
+  document.getElementById('queryResult').innerHTML = html;
+}
+
+function jumpTrace(tid) {
+  document.getElementById('traceIdInput').value = tid;
+  showTab('traces', document.querySelectorAll('.tab')[1]);
+  inspectTrace();
+}
+
+async function inspectTrace() {
+  const tid = document.getElementById('traceIdInput').value.trim();
+  if (!tid) return;
+  const [tr, ca] = await Promise.all([
+    fetch(`/api/v1/traces/${tid}/tree`).then(r => r.json()),
+    fetch(`/api/v1/traces/${tid}/cache`).then(r => r.json()),
+  ]);
+  document.getElementById('traceView').innerHTML =
+    `<h3>Execution Tree &amp; Critical Path</h3><pre>${escapeHtml(JSON.stringify(tr, null, 2))}</pre>` +
+    `<h3>Merkle-DAG Prompt-Cache Reuse &amp; Invalidation Analysis</h3><pre>${escapeHtml(JSON.stringify(ca, null, 2))}</pre>`;
+}
+
+async function createReplay() {
+  const tid = document.getElementById('traceIdInput').value.trim();
+  const step = document.getElementById('replayStepInput').value || 1;
+  if (!tid) return;
+  const r = await fetch(`/api/v1/replay/${tid}/${step}`, { method: 'POST' }).then(r => r.json());
+  document.getElementById('traceView').innerHTML = `<h3>Forkable Replay Plan (Step ${step})</h3><pre>${escapeHtml(JSON.stringify(r, null, 2))}</pre>`;
+}
+
+async function runDiff() {
+  const exp_a = document.getElementById('expA').value.trim();
+  const exp_b = document.getElementById('expB').value.trim();
+  const metric = document.getElementById('diffMetric').value.trim() || 'correctness';
+  const r = await fetch('/api/v1/experiments/diff', {
+    method: 'POST', headers: {'Content-Type':'application/json'},
+    body: JSON.stringify({exp_a, exp_b, metric})
+  }).then(r => r.json());
+  document.getElementById('diffView').innerHTML = `<pre>${escapeHtml(JSON.stringify(r, null, 2))}</pre>`;
+}
+
+async function runHybrid() {
+  const query = document.getElementById('hybridQuery').value.trim();
+  const r = await fetch('/api/v1/search/hybrid', {
+    method: 'POST', headers: {'Content-Type':'application/json'},
+    body: JSON.stringify({query, limit: 15})
+  }).then(r => r.json());
+  document.getElementById('clusterView').innerHTML = `<h3>Hybrid BM25 + HNSW RRF Results</h3><pre>${escapeHtml(JSON.stringify(r, null, 2))}</pre>`;
+}
+
+async function runClusters() {
+  const r = await fetch('/api/v1/failures/cluster', {
+    method: 'POST', headers: {'Content-Type':'application/json'},
+    body: JSON.stringify({k: 3})
+  }).then(r => r.json());
+  document.getElementById('clusterView').innerHTML = `<h3>Semantic Failure Clusters (k-means++ over HNSW/Sketch Embeddings)</h3><pre>${escapeHtml(JSON.stringify(r, null, 2))}</pre>`;
+}
+
+async function compactDb() {
+  await fetch('/api/v1/admin/compact', { method: 'POST' });
+  refreshAll();
+}
+
+function escapeHtml(s) {
+  return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+}
+
+function insertToken(tok) {
+  const el = document.getElementById('sqlInput');
+  el.value = (el.value.trimEnd() + ' ' + tok).trim();
+  el.focus();
+}
+
+async function runAutocomplete() {
+  const q = document.getElementById('acInput').value.trim();
+  const r = await fetch(`/api/v1/autocomplete?prefix=${encodeURIComponent(q)}&limit=8`).then(x => x.json()).catch(() => null);
+  if (!r) return;
+  const chips = [];
+  for (const t of (r.tables || []).slice(0, 4)) chips.push(`<span class="pill" style="cursor:pointer" onclick="insertToken('${escapeHtml(t)}')">table: <b>${escapeHtml(t)}</b></span>`);
+  for (const c of (r.columns || []).slice(0, 5)) chips.push(`<span class="pill" style="cursor:pointer" onclick="insertToken('${escapeHtml(c.name)}')">col: <b>${escapeHtml(c.name)}</b> <span style="color:var(--muted)">${escapeHtml(c.type)}</span></span>`);
+  for (const a of (r.attributes || []).slice(0, 5)) chips.push(`<span class="pill" style="cursor:pointer;border-color:var(--purple)" onclick="insertToken(&quot;attributes-&gt;'${escapeHtml(a.key)}'&quot;)">attr: <b>${escapeHtml(a.key)}</b> (${a.non_null_rows})</span>`);
+  for (const tm of (r.terms || []).slice(0, 4)) chips.push(`<span class="pill" style="cursor:pointer;border-color:var(--accent)" onclick="setQ(&quot;SELECT trace_id, name, model FROM spans WHERE TEXT_SEARCH('${escapeHtml(tm.term)}') LIMIT 25&quot;)">term: <b>${escapeHtml(tm.term)}</b> (${tm.doc_freq})</span>`);
+  document.getElementById('acBar').innerHTML = chips.join('');
+}
+
+async function refreshAll() { await loadStats(); await runQuery(); await runAutocomplete(); }
+refreshAll();
+</script>
+<div id="tab-connect" class="content hidden">
+  <h3>Direct Connection Snippets (Zero-SDK, PostgreSQL, ClickHouse, OTLP &amp; MCP)</h3>
+  <pre># 1. OpenTelemetry (Zero-SDK OTLP/HTTP JSON or Binary Protobuf)
+export OTEL_EXPORTER_OTLP_ENDPOINT="http://127.0.0.1:4318"
+
+# 2. PostgreSQL Wire (psql / DBeaver / Grafana / Metabase / psycopg)
+psql "host=127.0.0.1 port=5432 dbname=trajectdb user=admin"
+
+# 3. ClickHouse HTTP Drop-In (FutureAGI / Langfuse / clickhouse-connect)
+curl "http://127.0.0.1:4318/?query=SELECT+project_id,COUNT(*),AVG(cost_usd)+FROM+observations+GROUP+BY+project_id"
+
+# 4. Live Column, Attribute &amp; Fuzzy Term Autocomplete
+curl "http://127.0.0.1:4318/api/v1/autocomplete?prefix=pro&amp;table=spans&amp;column=model"
+
+# 5. Native MCP Server (Claude Code / Cursor / Windsurf)
+# Streamable HTTP Endpoint: POST http://127.0.0.1:4318/mcp</pre>
+</div>
+</body>
+</html>
