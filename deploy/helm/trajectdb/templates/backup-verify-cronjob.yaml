@@ -1,0 +1,130 @@
+{{- if .Values.backupVerify.enabled }}
+{{- $pvc := required "backupVerify.sharedBackupClaimName is required when backupVerify.enabled is true (ReadWriteMany PVC shared at /scratch between shards and backup-verify pods)" .Values.backupVerify.sharedBackupClaimName -}}
+{{- $full := include "trajectdb.fullname" . -}}
+{{- $ns := .Release.Namespace -}}
+{{- $scheme := include "trajectdb.shardScheme" . -}}
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: {{ $full }}-backup-verify
+  namespace: {{ $ns }}
+  labels:
+    {{- include "trajectdb.commonLabels" . | nindent 4 }}
+    app.kubernetes.io/component: backup-verify
+spec:
+  schedule: {{ .Values.backupVerify.schedule | quote }}
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    metadata:
+      labels:
+        {{- include "trajectdb.commonLabels" . | nindent 8 }}
+        app: {{ $full }}-backup-verify
+    spec:
+      activeDeadlineSeconds: {{ .Values.backupVerify.activeDeadlineSeconds | default 3600 }}
+      backoffLimit: 1
+      template:
+        metadata:
+          labels:
+            {{- include "trajectdb.commonLabels" . | nindent 12 }}
+            app: {{ $full }}-backup-verify
+        spec:
+          serviceAccountName: {{ include "trajectdb.serviceAccountName" . }}
+          restartPolicy: OnFailure
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 10001
+            runAsGroup: 10001
+            fsGroup: 10001
+            seccompProfile:
+              type: RuntimeDefault
+          containers:
+            - name: backup-verify
+              image: {{ include "trajectdb.image" . | quote }}
+              imagePullPolicy: {{ .Values.image.pullPolicy }}
+              securityContext:
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities:
+                  drop: ["ALL"]
+              envFrom:
+                - configMapRef:
+                    name: {{ $full }}-config
+                {{- if and (not .Values.objectStore.useIrsa) .Values.objectStore.credentialsSecret }}
+                - secretRef:
+                    name: {{ .Values.objectStore.credentialsSecret }}
+                {{- end }}
+              env:
+                - name: BACKUP_TIMEOUT_SECS
+                  value: {{ .Values.backupVerify.timeoutSecs | default 600 | quote }}
+                - name: VERIFY_SHARD_REPLICAS
+                  value: {{ ternary (int .Values.shards.replicas) 1 .Values.backupVerify.verifyAllShards | quote }}
+              command:
+                - /bin/sh
+                - -eu
+                - -c
+                - |
+                  RUN_TS="$(date -u +%Y%m%dT%H%M%SZ)"
+                  SHARD_IDX=0
+                  VERIFIED=0
+                  while [ "${SHARD_IDX}" -lt "${VERIFY_SHARD_REPLICAS}" ]; do
+                    SHARD_HOST="{{ $full }}-shard-${SHARD_IDX}.{{ $full }}-shards.{{ $ns }}.svc.cluster.local"
+                    SHARD_URL="{{ $scheme }}://${SHARD_HOST}:4318"
+                    BACKUP_DIR="/scratch/pitr-${RUN_TS}-shard-${SHARD_IDX}"
+                    rm -rf "${BACKUP_DIR}"
+                    mkdir -p "${BACKUP_DIR}"
+                    echo "[backup-verify] Starting PITR backup for shard ${SHARD_IDX} (${SHARD_URL}) -> ${BACKUP_DIR}"
+                    /usr/local/bin/trajectdb backup \
+                      --url "${SHARD_URL}" \
+                      --out "${BACKUP_DIR}" \
+                      {{- if .Values.tls.enabled }}
+                      --ca-cert /etc/trajectdb/mesh-tls/ca.crt \
+                      --client-cert /etc/trajectdb/mesh-tls/tls.crt \
+                      --client-key /etc/trajectdb/mesh-tls/tls.key \
+                      {{- end }}
+                      {{- if .Values.auth.enabled }}
+                      --api-key-file /etc/trajectdb/auth/api-keys \
+                      {{- end }}
+                      --timeout-secs "${BACKUP_TIMEOUT_SECS}"
+                    echo "[backup-verify] Verifying BLAKE3-256 integrity for shard ${SHARD_IDX} (${BACKUP_DIR})"
+                    /usr/local/bin/trajectdb verify-backup --backup "${BACKUP_DIR}"
+                    rm -rf "${BACKUP_DIR}"
+                    VERIFIED=$((VERIFIED + 1))
+                    SHARD_IDX=$((SHARD_IDX + 1))
+                  done
+                  echo "[backup-verify] SUCCESS: verified ${VERIFIED} shard PITR backup(s) at ${RUN_TS} (object_store=${TRAJECTDB_OBJECT_STORE:-local})"
+              resources:
+                {{- toYaml .Values.backupVerify.resources | nindent 16 }}
+              volumeMounts:
+                - name: scratch
+                  mountPath: /scratch
+                - name: tmp
+                  mountPath: /tmp
+                {{- if .Values.tls.enabled }}
+                - name: mesh-tls
+                  mountPath: /etc/trajectdb/mesh-tls
+                  readOnly: true
+                {{- end }}
+                {{- if .Values.auth.enabled }}
+                - name: auth
+                  mountPath: /etc/trajectdb/auth
+                  readOnly: true
+                {{- end }}
+          volumes:
+            - name: scratch
+              persistentVolumeClaim:
+                claimName: {{ $pvc | quote }}
+            - name: tmp
+              emptyDir: {}
+            {{- if .Values.tls.enabled }}
+            - name: mesh-tls
+              secret:
+                secretName: {{ .Values.meshTls.existingSecret }}
+            {{- end }}
+            {{- if .Values.auth.enabled }}
+            - name: auth
+              secret:
+                secretName: {{ .Values.auth.existingSecret }}
+            {{- end }}
+{{- end }}

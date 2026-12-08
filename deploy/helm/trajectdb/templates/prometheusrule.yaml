@@ -1,0 +1,189 @@
+{{- if .Values.monitoring.prometheusRule.enabled }}
+{{- $full := include "trajectdb.fullname" . -}}
+{{- $ns := .Release.Namespace -}}
+{{- $t := .Values.monitoring.prometheusRule.thresholds -}}
+{{- $runbook := trimSuffix "/" .Values.monitoring.prometheusRule.runbookBaseUrl -}}
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: {{ $full }}-alerts
+  namespace: {{ $ns }}
+  labels:
+    {{- include "trajectdb.commonLabels" . | nindent 4 }}
+    app.kubernetes.io/component: monitoring
+    {{- with .Values.monitoring.prometheusRule.additionalLabels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+spec:
+  groups:
+    - name: trajectdb.consensus.and.durability
+      rules:
+        - alert: TrajectDbRaftQuorumDegraded
+          expr: >-
+            count(trajectdb_component_ready{role="raft",namespace="{{ $ns }}"}) > 0
+            and
+            sum(trajectdb_component_ready{role="raft",namespace="{{ $ns }}"}) < 2
+          for: 1m
+          labels:
+            severity: critical
+            component: raft
+          annotations:
+            summary: "TrajectDB Raft control-plane quorum degraded in {{ $ns }}"
+            description: "Fewer than 2 ready TrajectDB Raft peers in {{ $ns }} for >1m; control-plane quorum is degraded or lost."
+            runbook_url: "{{ $runbook }}/raft-quorum-degraded"
+
+        - alert: TrajectDbComponentNotReady
+          expr: >-
+            trajectdb_component_ready{namespace="{{ $ns }}"} == 0
+          for: 2m
+          labels:
+            severity: critical
+            component: availability
+          annotations:
+            summary: "TrajectDB component {{ "{{ $labels.role }}" }} is not ready on {{ "{{ $labels.pod }}" }}"
+            description: "Pod {{ "{{ $labels.pod }}" }} (role={{ "{{ $labels.role }}" }}) has reported trajectdb_component_ready == 0 for >2m."
+            runbook_url: "{{ $runbook }}/component-not-ready"
+
+        - alert: TrajectDbWalOrFlushErrors
+          expr: >-
+            increase(trajectdb_wal_errors_total{namespace="{{ $ns }}"}[5m]) > 0
+            or
+            increase(trajectdb_flush_errors_total{namespace="{{ $ns }}"}[5m]) > 0
+          for: 1m
+          labels:
+            severity: critical
+            component: storage-wal
+          annotations:
+            summary: "TrajectDB WAL or columnar flush errors detected on {{ "{{ $labels.pod }}" }}"
+            description: "Non-zero WAL/flush errors in the last 5m on {{ "{{ $labels.pod }}" }}; durability may be impacted."
+            runbook_url: "{{ $runbook }}/wal-flush-errors"
+
+        - alert: TrajectDbObjectStoreErrors
+          expr: >-
+            increase(trajectdb_s3_errors_total{namespace="{{ $ns }}"}[5m]) > 0
+          for: 2m
+          labels:
+            severity: critical
+            component: object-store
+          annotations:
+            summary: "TrajectDB object-store (S3/GCS) errors detected on {{ "{{ $labels.pod }}" }}"
+            description: "Non-zero trajectdb_s3_errors_total increase in the last 5m on {{ "{{ $labels.pod }}" }}; verify credentials, IAM/IRSA, and endpoint reachability."
+            runbook_url: "{{ $runbook }}/object-store-errors"
+
+        - alert: TrajectDbBitRotCorruptionDetected
+          expr: >-
+            sum by (pod) (trajectdb_scrub_corrupted_objects{namespace="{{ $ns }}"}) > 0
+          for: 0m
+          labels:
+            severity: critical
+            component: storage-integrity
+          annotations:
+            summary: "CRITICAL: BLAKE3/CRC32C bit-rot corruption detected on {{ "{{ $labels.pod }}" }}"
+            description: "Background scrubber detected {{ "{{ $value }}" }} corrupted object(s); restore from verified PITR backup or healthy peer."
+            runbook_url: "{{ $runbook }}/bit-rot-recovery"
+
+    - name: trajectdb.sharding.cache.and.queries
+      rules:
+        - alert: TrajectDbShardSkewHigh
+          expr: >-
+            (
+              avg(trajectdb_spans_total{namespace="{{ $ns }}"}) > 0
+              and
+              (
+                max(trajectdb_spans_total{namespace="{{ $ns }}"})
+                / avg(trajectdb_spans_total{namespace="{{ $ns }}"})
+              ) > {{ $t.shardSkewRatio }}
+            )
+            or
+            (
+              avg(trajectdb_columnar_disk_bytes{namespace="{{ $ns }}"}) > 0
+              and
+              (
+                max(trajectdb_columnar_disk_bytes{namespace="{{ $ns }}"})
+                / avg(trajectdb_columnar_disk_bytes{namespace="{{ $ns }}"})
+              ) > {{ $t.shardSkewRatio }}
+            )
+          for: 10m
+          labels:
+            severity: warning
+            component: rebalancer
+          annotations:
+            summary: "TrajectDB hot-shard skew exceeded {{ $t.shardSkewRatio }}x in {{ $ns }}"
+            description: 'Max/mean shard skew ratio is {{ "{{ $value | printf \"%.2f\" }}" }}x (threshold {{ $t.shardSkewRatio }}x); trigger or inspect autonomous online shard split.'
+            runbook_url: "{{ $runbook }}/shard-skew-rebalance"
+
+        - alert: TrajectDbColumnCacheHitRatioLow
+          expr: >-
+            (
+              (
+                sum by (pod) (rate(trajectdb_column_cache_hits_total{namespace="{{ $ns }}"}[5m]))
+                + sum by (pod) (rate(trajectdb_column_cache_misses_total{namespace="{{ $ns }}"}[5m]))
+              ) > 0
+            )
+            and
+            (
+              sum by (pod) (rate(trajectdb_column_cache_hits_total{namespace="{{ $ns }}"}[5m]))
+              / (
+                  sum by (pod) (rate(trajectdb_column_cache_hits_total{namespace="{{ $ns }}"}[5m]))
+                  + sum by (pod) (rate(trajectdb_column_cache_misses_total{namespace="{{ $ns }}"}[5m]))
+                )
+            ) < {{ $t.columnCacheMinHitRatio }}
+          for: 10m
+          labels:
+            severity: warning
+            component: cache
+          annotations:
+            summary: "Columnar block cache hit ratio dropped below {{ $t.columnCacheMinHitRatio }} on {{ "{{ $labels.pod }}" }}"
+            description: "Cache hit ratio is {{ "{{ $value | humanizePercentage }}" }}; consider increasing blockCacheMb or memory limits."
+            runbook_url: "{{ $runbook }}/cache-hit-ratio"
+
+        - alert: TrajectDbQueryGovernorRejections
+          expr: >-
+            sum by (pod) (increase(trajectdb_query_governor_rejected_total{namespace="{{ $ns }}"}[5m])) > 0
+          for: 5m
+          labels:
+            severity: warning
+            component: query-governor
+          annotations:
+            summary: "TrajectDB query concurrency governor rejected queries on {{ "{{ $labels.pod }}" }}"
+            description: "{{ "{{ $value }}" }} SQL queries timed out waiting for concurrency permits in the last 5m on {{ "{{ $labels.pod }}" }}."
+            runbook_url: "{{ $runbook }}/query-governor-rejections"
+
+        - alert: TrajectDbShardEndpointsEjected
+          expr: >-
+            sum(trajectdb_coordinator_ejected_endpoints{namespace="{{ $ns }}"}) > 0
+          for: 1m
+          labels:
+            severity: critical
+            component: coordinator
+          annotations:
+            summary: "Coordinator circuit breaker ejected {{ "{{ $value }}" }} unhealthy shard endpoint(s)"
+            description: "One or more shard endpoints failed health probes and were ejected from active routing."
+            runbook_url: "{{ $runbook }}/shard-endpoint-ejected"
+
+        - alert: TrajectDbRebalancerSplitsAborted
+          expr: >-
+            increase(trajectdb_rebalancer_splits_aborted_total{namespace="{{ $ns }}"}[15m]) > 0
+          for: 1m
+          labels:
+            severity: warning
+            component: rebalancer
+          annotations:
+            summary: "TrajectDB online shard split aborted in {{ $ns }}"
+            description: "One or more autonomous online shard splits aborted and rolled back in the last 15m; inspect rebalancer journal and shard health."
+            runbook_url: "{{ $runbook }}/rebalancer-split-aborted"
+
+    - name: trajectdb.pitr.and.jobs
+      rules:
+        - alert: TrajectDbBackupVerifyJobFailed
+          expr: >-
+            max(kube_job_status_failed{namespace="{{ $ns }}",job_name=~"{{ $full }}-backup-verify-.*"}) > 0
+          for: 5m
+          labels:
+            severity: critical
+            component: backup-pitr
+          annotations:
+            summary: "TrajectDB PITR backup-verify CronJob failed in {{ $ns }}"
+            description: "Job {{ "{{ $labels.job_name }}" }} failed to execute `trajectdb backup` + `trajectdb verify-backup`; PITR recoverability requires immediate inspection."
+            runbook_url: "{{ $runbook }}/backup-verify-failed"
+{{- end }}

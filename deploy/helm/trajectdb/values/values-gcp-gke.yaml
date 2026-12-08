@@ -1,0 +1,46 @@
+# GCP GKE Production Overlay (GCS S3-Interop API + pd-ssd + Prometheus)
+# Create HMAC credentials for your GCS service account into Secret `trajectdb-gcs-hmac`
+# (keys: AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY).
+# Usage:
+#   helm upgrade --install trajectdb ./deploy/helm/trajectdb \
+#     -n trajectdb --create-namespace \
+#     -f ./deploy/helm/trajectdb/values/values-gcp-gke.yaml \
+#     --set objectStore.uri=s3://YOUR-GCS-BUCKET
+
+serviceAccount:
+  create: true
+  annotations:
+    iam.gke.io/gcp-service-account: "trajectdb@YOUR-GCP-PROJECT.iam.gserviceaccount.com"
+
+objectStore:
+  primary: true
+  uri: "s3://trajectdb-prod-gcs"
+  endpoint: "https://storage.googleapis.com"
+  region: "auto"
+  useIrsa: false
+  credentialsSecret: "trajectdb-gcs-hmac"
+
+shards:
+  replicas: 6
+  storageClassName: "premium-rwo"
+  storageSize: "200Gi"
+  minAvailable: 4
+
+coordinator:
+  replicas: 3
+  hpa:
+    enabled: true
+    minReplicas: 3
+    maxReplicas: 30
+
+compactor:
+  enabled: true
+  replicas: 2
+
+raft:
+  enabled: true
+  replicas: 3
+  storageClassName: "premium-rwo"
+
+serviceMonitor:
+  enabled: true

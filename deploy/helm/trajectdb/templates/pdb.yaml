@@ -1,0 +1,88 @@
+{{- if and .Values.pdb.enabled (not .Values.podDisruptionBudget.enabled) }}
+{{- $full := include "trajectdb.fullname" . -}}
+{{- $hasShardMax := and (not (kindIs "invalid" .Values.pdb.shards.maxUnavailable)) (ne (toString .Values.pdb.shards.maxUnavailable) "") -}}
+{{- $hasShardMin := and (not (kindIs "invalid" .Values.pdb.shards.minAvailable)) (ne (toString .Values.pdb.shards.minAvailable) "") -}}
+{{- if and $hasShardMax $hasShardMin -}}
+{{- fail "pdb.shards cannot set both minAvailable and maxUnavailable (Kubernetes forbids setting both)" -}}
+{{- end -}}
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ $full }}-shard-pdb
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "trajectdb.commonLabels" . | nindent 4 }}
+    app.kubernetes.io/component: shard
+spec:
+  {{- if $hasShardMax }}
+  maxUnavailable: {{ .Values.pdb.shards.maxUnavailable }}
+  {{- else if $hasShardMin }}
+  minAvailable: {{ .Values.pdb.shards.minAvailable }}
+  {{- else }}
+  minAvailable: {{ .Values.shards.minAvailable }}
+  {{- end }}
+  {{- if .Values.pdb.shards.unhealthyPodEvictionPolicy }}
+  unhealthyPodEvictionPolicy: {{ .Values.pdb.shards.unhealthyPodEvictionPolicy }}
+  {{- end }}
+  selector:
+    matchLabels:
+      app: {{ $full }}-shard
+{{- $hasCoordMax := and (not (kindIs "invalid" .Values.pdb.coordinator.maxUnavailable)) (ne (toString .Values.pdb.coordinator.maxUnavailable) "") }}
+{{- $hasCoordMin := and (not (kindIs "invalid" .Values.pdb.coordinator.minAvailable)) (ne (toString .Values.pdb.coordinator.minAvailable) "") }}
+{{- if and $hasCoordMax $hasCoordMin }}
+{{- fail "pdb.coordinator cannot set both minAvailable and maxUnavailable (Kubernetes forbids setting both)" }}
+{{- end }}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ $full }}-coordinator-pdb
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "trajectdb.commonLabels" . | nindent 4 }}
+    app.kubernetes.io/component: coordinator
+spec:
+  {{- if $hasCoordMax }}
+  maxUnavailable: {{ .Values.pdb.coordinator.maxUnavailable }}
+  {{- else if $hasCoordMin }}
+  minAvailable: {{ .Values.pdb.coordinator.minAvailable }}
+  {{- else }}
+  minAvailable: {{ .Values.coordinator.minAvailable }}
+  {{- end }}
+  {{- if .Values.pdb.coordinator.unhealthyPodEvictionPolicy }}
+  unhealthyPodEvictionPolicy: {{ .Values.pdb.coordinator.unhealthyPodEvictionPolicy }}
+  {{- end }}
+  selector:
+    matchLabels:
+      app: {{ $full }}-coordinator
+{{- if .Values.raft.enabled }}
+{{- $hasRaftMax := and (not (kindIs "invalid" .Values.pdb.raft.maxUnavailable)) (ne (toString .Values.pdb.raft.maxUnavailable) "") }}
+{{- $hasRaftMin := and (not (kindIs "invalid" .Values.pdb.raft.minAvailable)) (ne (toString .Values.pdb.raft.minAvailable) "") }}
+{{- if and $hasRaftMax $hasRaftMin }}
+{{- fail "pdb.raft cannot set both minAvailable and maxUnavailable (Kubernetes forbids setting both)" }}
+{{- end }}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ $full }}-raft-pdb
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "trajectdb.commonLabels" . | nindent 4 }}
+    app.kubernetes.io/component: raft
+spec:
+  {{- if $hasRaftMax }}
+  maxUnavailable: {{ .Values.pdb.raft.maxUnavailable }}
+  {{- else if $hasRaftMin }}
+  minAvailable: {{ .Values.pdb.raft.minAvailable }}
+  {{- else }}
+  minAvailable: {{ .Values.raft.minAvailable }}
+  {{- end }}
+  {{- if .Values.pdb.raft.unhealthyPodEvictionPolicy }}
+  unhealthyPodEvictionPolicy: {{ .Values.pdb.raft.unhealthyPodEvictionPolicy }}
+  {{- end }}
+  selector:
+    matchLabels:
+      app: {{ $full }}-raft
+{{- end }}
+{{- end }}

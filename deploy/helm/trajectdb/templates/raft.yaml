@@ -1,0 +1,175 @@
+{{- if .Values.raft.enabled }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "trajectdb.fullname" . }}-raft
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "trajectdb.commonLabels" . | nindent 4 }}
+    app: {{ include "trajectdb.fullname" . }}-raft
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  selector:
+    app: {{ include "trajectdb.fullname" . }}-raft
+  ports:
+    - name: raft-mtls
+      port: 7000
+      targetPort: 7000
+    - name: raft-topology
+      port: 7001
+      targetPort: 7001
+    - name: health
+      port: 8081
+      targetPort: 8081
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: {{ include "trajectdb.fullname" . }}-raft
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "trajectdb.commonLabels" . | nindent 4 }}
+spec:
+  serviceName: {{ include "trajectdb.fullname" . }}-raft
+  replicas: {{ .Values.raft.replicas }}
+  podManagementPolicy: Parallel
+  selector:
+    matchLabels:
+      app: {{ include "trajectdb.fullname" . }}-raft
+  template:
+    metadata:
+      labels:
+        {{- include "trajectdb.commonLabels" . | nindent 8 }}
+        app: {{ include "trajectdb.fullname" . }}-raft
+    spec:
+      serviceAccountName: {{ include "trajectdb.serviceAccountName" . }}
+      terminationGracePeriodSeconds: 30
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                labelSelector:
+                  matchLabels:
+                    app: {{ include "trajectdb.fullname" . }}-raft
+                topologyKey: kubernetes.io/hostname
+      containers:
+        - name: raft
+          image: {{ include "trajectdb.image" . | quote }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          envFrom:
+            - configMapRef:
+                name: {{ include "trajectdb.fullname" . }}-config
+          env:
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+          args:
+            - raft
+            - --bind
+            - 0.0.0.0:7000
+            - --topology-bind
+            - 0.0.0.0:7001
+            - --health-bind
+            - 0.0.0.0:8081
+            - --data
+            - /raft-data
+            {{- if .Values.tls.enabled }}
+            {{- $certFile := ternary "$(POD_NAME).crt" "tls.crt" .Values.raft.tls.perPodCerts }}
+            {{- $keyFile := ternary "$(POD_NAME).key" "tls.key" .Values.raft.tls.perPodCerts }}
+            - --tls-cert
+            - /etc/trajectdb/raft-tls/{{ $certFile }}
+            - --tls-key
+            - /etc/trajectdb/raft-tls/{{ $keyFile }}
+            - --tls-client-ca
+            - /etc/trajectdb/raft-tls/ca.crt
+            - --peer-ca
+            - /etc/trajectdb/raft-tls/ca.crt
+            - --peer-client-cert
+            - /etc/trajectdb/raft-tls/{{ $certFile }}
+            - --peer-client-key
+            - /etc/trajectdb/raft-tls/{{ $keyFile }}
+            {{- if .Values.raft.tls.verifyPeerIdentity }}
+            - --verify-peer-identity
+            {{- end }}
+            {{- end }}
+          ports:
+            - name: raft-mtls
+              containerPort: 7000
+            - name: raft-topology
+              containerPort: 7001
+            - name: health
+              containerPort: 8081
+          resources:
+            {{- toYaml .Values.raft.resources | nindent 12 }}
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: 8081
+            initialDelaySeconds: 3
+            periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 8081
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          volumeMounts:
+            - name: raft-data
+              mountPath: /raft-data
+            {{- if .Values.tls.enabled }}
+            - name: raft-tls
+              mountPath: /etc/trajectdb/raft-tls
+              readOnly: true
+            {{- end }}
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        {{- if .Values.tls.enabled }}
+        - name: raft-tls
+          secret:
+            secretName: {{ .Values.raft.tls.existingSecret }}
+        {{- end }}
+        - name: tmp
+          emptyDir: {}
+  volumeClaimTemplates:
+    - metadata:
+        name: raft-data
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        {{- if .Values.raft.storageClassName }}
+        storageClassName: {{ .Values.raft.storageClassName }}
+        {{- end }}
+        resources:
+          requests:
+            storage: {{ .Values.raft.storageSize }}
+{{- if .Values.podDisruptionBudget.enabled }}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ include "trajectdb.fullname" . }}-raft-pdb
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "trajectdb.commonLabels" . | nindent 4 }}
+spec:
+  minAvailable: {{ .Values.raft.minAvailable }}
+  selector:
+    matchLabels:
+      app: {{ include "trajectdb.fullname" . }}-raft
+{{- end }}
+{{- end }}

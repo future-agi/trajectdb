@@ -1,0 +1,1652 @@
+//! End-to-End Integration Suite for TrajectDB v1.11.0 Track 6:
+//! **Zero-ETL External Iceberg v2 & Parquet Lakehouse Federation**.
+//!
+//! Coverage:
+//! 1. Hive-partitioned multi-file Parquet lake (`dt=2026-12-01..05` x `region=us|eu`, 20 columns,
+//!    multiple row groups per file, all common Arrow types + nullable nulls): verifies partition
+//!    pruning BEFORE footer reads (`files_pruned_by_partition > 0`), row-group min/max pruning
+//!    (`row_groups_pruned > 0`), 2-column `ProjectionMask::roots` I/O reduction, S3/GCS glob
+//!    object-store federation, and 100% exact parity against unpruned full scans.
+//! 2. External Apache Iceberg Format v2 tables with BOTH Position Delete Files (`content = 1`)
+//!    AND Equality Delete Files (`content = 2`, `PARQUET:field_id`, strict `<` sequence ordering),
+//!    multiple snapshots, and named branches & tags (`refs`): verifies `Latest`, `SnapshotId`,
+//!    `RefName`, `AsOfTimestampMs`, row-group pruning with exact global position delete offsets,
+//!    projected scans excluding equality key columns, and S3 `ObjectStore` lazy byte-range reads.
+//! 3. Live Federated Hybrid Join: joins real hot `TrajectDb` `spans` & `eval_scores` against
+//!    external Parquet and Iceberg v2 lakehouse tables (`INNER` and `LEFT` joins with automatic
+//!    semi-join predicate pushdown & projection), proving 100% exact join parity with zero ETL copy.
+//! 4. Security & Anti-DoS Hardening: path traversal (`..`, `%2e%2e`, NUL), leaf & directory
+//!    symlink escapes outside `allowed_local_roots`, SSRF/metadata IPs & invalid buckets,
+//!    `max_rows_per_scan` / `max_files_per_scan` / `max_scan_bytes` caps, cross-tenant catalog
+//!    isolation, and KMS TDE zero-plaintext + CRC32C + `0600` + downgrade protection on `TEXT01`.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+
+use arrow_array::builder::{
+    BinaryBuilder, BooleanBuilder, Date32Builder, Date64Builder, Decimal128Builder,
+    Float32Builder, Float64Builder, Int16Builder, Int32Builder, Int64Builder, Int8Builder,
+    LargeStringBuilder, StringBuilder, TimestampMicrosecondBuilder, UInt16Builder, UInt32Builder,
+    UInt64Builder, UInt8Builder,
+};
+use arrow_array::{ArrayRef, RecordBatch};
+use arrow_schema::{DataType, Field, Schema, TimeUnit};
+use parquet::arrow::{ArrowWriter, PARQUET_FIELD_ID_META_KEY};
+use parquet::basic::{Compression, ZstdLevel};
+use parquet::file::properties::{EnabledStatistics, WriterProperties, WriterVersion};
+
+use trajectdb::codec::base64::base64_encode;
+use trajectdb::codec::json::{self, JsonValue};
+use trajectdb::crypto::aead::KeyRing;
+use trajectdb::engine::{DbConfig, TrajectDb};
+use trajectdb::error::DbError;
+use trajectdb::model::eval::{EvalScore, ScoreSource};
+use trajectdb::model::ids::{now_unix_nanos, SpanId, TraceId};
+use trajectdb::model::span::{Span, SpanKind, SpanStatus};
+use trajectdb::storage::external_lake::{
+    ExternalAccessPolicy, ExternalIcebergScanner, ExternalParquetScanner, ExternalPredicate,
+    ExternalScanOptions, ExternalTableCatalog, ExternalTableFormat, ExternalTimeTravel,
+    FederatedExternalSource, FederatedJoinSpec, FederatedJoinType, FederatedLakeExecutor,
+    EXTERNAL_CATALOG_MAGIC,
+};
+use trajectdb::storage::iceberg::{
+    append_iceberg_v2_data_local, append_iceberg_v2_data_object_store, export_iceberg_v2_local,
+    export_iceberg_v2_object_store, write_iceberg_v2_equality_deletes_local,
+    write_iceberg_v2_equality_deletes_object_store, write_iceberg_v2_position_deletes_local,
+    write_iceberg_v2_position_deletes_object_store, IcebergPositionDelete,
+};
+use trajectdb::storage::object_store::{InMemoryObjectStore, LocalFsObjectStore, ObjectStore};
+
+static TEST_SEQ: AtomicU64 = AtomicU64::new(1);
+
+struct TempDirGuard(PathBuf);
+
+impl TempDirGuard {
+    fn new(prefix: &str) -> Self {
+        let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "trajectdb_v111_t6_{prefix}_{}_{}_{}",
+            std::process::id(),
+            seq,
+            now_unix_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn writer_props_small_rgs(max_rg_rows: usize) -> WriterProperties {
+    WriterProperties::builder()
+        .set_writer_version(WriterVersion::PARQUET_2_0)
+        .set_compression(Compression::ZSTD(ZstdLevel::try_new(1).unwrap()))
+        .set_statistics_enabled(EnabledStatistics::Page)
+        .set_max_row_group_row_count(Some(max_rg_rows))
+        .build()
+}
+
+/// Write a 20-column rich-Arrow-type Parquet file with multiple distinct row groups (`rg_count`
+/// row groups x `rows_per_rg` rows) whose `id` and `score_f64` ranges are strictly disjoint across
+/// row groups so Parquet min/max statistics can prune aggressively.
+fn write_20col_multi_rg_parquet(
+    base_id: i64,
+    rg_count: usize,
+    rows_per_rg: usize,
+    dt_tag: &str,
+    region_tag: &str,
+) -> Vec<u8> {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("seq_i32", DataType::Int32, false),
+        Field::new("small_i16", DataType::Int16, false),
+        Field::new("tiny_i8", DataType::Int8, false),
+        Field::new("u8_col", DataType::UInt8, false),
+        Field::new("u16_col", DataType::UInt16, false),
+        Field::new("u32_col", DataType::UInt32, false),
+        Field::new("u64_col", DataType::UInt64, false),
+        Field::new("score_f64", DataType::Float64, false),
+        Field::new("ratio_f32", DataType::Float32, false),
+        Field::new("passed", DataType::Boolean, false),
+        Field::new("trace_id", DataType::Utf8, false),
+        Field::new("notes", DataType::LargeUtf8, true),
+        Field::new("payload_bin", DataType::Binary, true),
+        Field::new("ts_us", DataType::Timestamp(TimeUnit::Microsecond, None), false),
+        Field::new("day_d32", DataType::Date32, false),
+        Field::new("day_d64", DataType::Date64, false),
+        Field::new("amount_dec", DataType::Decimal128(12, 2), true),
+        Field::new("category", DataType::Utf8, true),
+        Field::new("wide_blob", DataType::Utf8, false),
+    ]));
+
+    let mut out = Vec::new();
+    let props = writer_props_small_rgs(rows_per_rg);
+    let mut writer = ArrowWriter::try_new(&mut out, Arc::clone(&schema), Some(props)).unwrap();
+
+    for rg in 0..rg_count {
+        let mut id_b = Int64Builder::with_capacity(rows_per_rg);
+        let mut i32_b = Int32Builder::with_capacity(rows_per_rg);
+        let mut i16_b = Int16Builder::with_capacity(rows_per_rg);
+        let mut i8_b = Int8Builder::with_capacity(rows_per_rg);
+        let mut u8_b = UInt8Builder::with_capacity(rows_per_rg);
+        let mut u16_b = UInt16Builder::with_capacity(rows_per_rg);
+        let mut u32_b = UInt32Builder::with_capacity(rows_per_rg);
+        let mut u64_b = UInt64Builder::with_capacity(rows_per_rg);
+        let mut f64_b = Float64Builder::with_capacity(rows_per_rg);
+        let mut f32_b = Float32Builder::with_capacity(rows_per_rg);
+        let mut bool_b = BooleanBuilder::with_capacity(rows_per_rg);
+        let mut trace_b = StringBuilder::new();
+        let mut notes_b = LargeStringBuilder::new();
+        let mut bin_b = BinaryBuilder::new();
+        let mut ts_b = TimestampMicrosecondBuilder::with_capacity(rows_per_rg);
+        let mut d32_b = Date32Builder::with_capacity(rows_per_rg);
+        let mut d64_b = Date64Builder::with_capacity(rows_per_rg);
+        let mut dec_b = Decimal128Builder::with_capacity(rows_per_rg)
+            .with_data_type(DataType::Decimal128(12, 2));
+        let mut cat_b = StringBuilder::new();
+        let mut wide_b = StringBuilder::new();
+
+        for i in 0..rows_per_rg {
+            let local_row = (rg * rows_per_rg + i) as i64;
+            let id = base_id + local_row;
+            id_b.append_value(id);
+            i32_b.append_value(-(id as i32));
+            i16_b.append_value((local_row % 1000) as i16);
+            i8_b.append_value(((local_row % 100) - 50) as i8);
+            u8_b.append_value((local_row % 250) as u8);
+            u16_b.append_value((local_row % 60_000) as u16);
+            u32_b.append_value(3_000_000_000u32 + (local_row as u32));
+            u64_b.append_value(if local_row == 0 {
+                u64::MAX
+            } else {
+                10_000_000_000u64 + local_row as u64
+            });
+            // Disjoint score bands per RG: RG0=[0..10), RG1=[100..110), RG2=[200..210), ...
+            let score = (rg as f64) * 100.0 + (i as f64) * 0.05;
+            f64_b.append_value(score);
+            f32_b.append_value((rg as f32) + 0.25);
+            bool_b.append_value(local_row % 2 == 0);
+            trace_b.append_value(format!("tr-{dt_tag}-{region_tag}-{id:06}"));
+            if local_row % 5 == 0 {
+                notes_b.append_null();
+                bin_b.append_null();
+                dec_b.append_null();
+                cat_b.append_null();
+            } else {
+                notes_b.append_value(format!("note-{id}"));
+                bin_b.append_value([0xde, 0xad, (id & 0xff) as u8, 0xef]);
+                dec_b.append_value(id as i128 * 100 + 45);
+                cat_b.append_value(format!("cat_{rg}"));
+            }
+            ts_b.append_value(1_765_000_000_000_000 + id * 1_000);
+            d32_b.append_value(20_420 + (rg as i32));
+            d64_b.append_value(1_765_000_000_000 + id * 1_000);
+            wide_b.append_value(format!("wide_payload_{id:08}_{}", "X".repeat(160)));
+        }
+
+        let cols: Vec<ArrayRef> = vec![
+            Arc::new(id_b.finish()),
+            Arc::new(i32_b.finish()),
+            Arc::new(i16_b.finish()),
+            Arc::new(i8_b.finish()),
+            Arc::new(u8_b.finish()),
+            Arc::new(u16_b.finish()),
+            Arc::new(u32_b.finish()),
+            Arc::new(u64_b.finish()),
+            Arc::new(f64_b.finish()),
+            Arc::new(f32_b.finish()),
+            Arc::new(bool_b.finish()),
+            Arc::new(trace_b.finish()),
+            Arc::new(notes_b.finish()),
+            Arc::new(bin_b.finish()),
+            Arc::new(ts_b.finish()),
+            Arc::new(d32_b.finish()),
+            Arc::new(d64_b.finish()),
+            Arc::new(dec_b.finish()),
+            Arc::new(cat_b.finish()),
+            Arc::new(wide_b.finish()),
+        ];
+        let batch = RecordBatch::try_new(Arc::clone(&schema), cols).unwrap();
+        writer.write(&batch).unwrap();
+        writer.flush().unwrap();
+    }
+    writer.close().unwrap();
+    out
+}
+
+// =============================================================================
+// TEST 1: Hive-Partitioned Multi-File Parquet Lake — Pruning, Projection & Parity
+// =============================================================================
+
+#[test]
+fn test_hive_partitioned_multi_file_parquet_pruning_projection_and_parity() {
+    let tmp = TempDirGuard::new("hive_parquet");
+    let lake_dir = tmp.path().join("events");
+    let s3_store: Arc<dyn ObjectStore> = Arc::new(InMemoryObjectStore::new());
+    let gcs_store: Arc<dyn ObjectStore> = Arc::new(InMemoryObjectStore::new());
+
+    let dates = [
+        "2026-12-01",
+        "2026-12-02",
+        "2026-12-03",
+        "2026-12-04",
+        "2026-12-05",
+    ];
+    let regions = ["us", "eu"];
+    let rg_count = 5usize;
+    let rows_per_rg = 120usize;
+    let rows_per_file = (rg_count * rows_per_rg) as i64; // 600 rows/file -> 6,000 rows total
+
+    let mut file_ordinal = 0i64;
+    for dt in &dates {
+        for region in &regions {
+            let base_id = file_ordinal * 10_000;
+            let pq_bytes = write_20col_multi_rg_parquet(base_id, rg_count, rows_per_rg, dt, region);
+
+            let part_dir = lake_dir
+                .join(format!("dt={dt}"))
+                .join(format!("region={region}"));
+            fs::create_dir_all(&part_dir).unwrap();
+            fs::write(part_dir.join("part-000.parquet"), &pq_bytes).unwrap();
+
+            let obj_key = format!("events/dt={dt}/region={region}/part-000.parquet");
+            s3_store.put(&obj_key, &pq_bytes).unwrap();
+            gcs_store.put(&obj_key, &pq_bytes).unwrap();
+            file_ordinal += 1;
+        }
+    }
+
+    let policy = ExternalAccessPolicy::with_local_root(tmp.path())
+        .mount_s3_bucket("lake", Arc::clone(&s3_store))
+        .mount_gs_bucket("gcs-lake", Arc::clone(&gcs_store));
+    let scanner = ExternalParquetScanner::new(policy);
+
+    // 1. Full unpruned scan (golden oracle!)
+    let full = scanner
+        .scan(
+            &format!("file://{}", lake_dir.display()),
+            &ExternalScanOptions::full(),
+        )
+        .unwrap();
+    assert_eq!(full.rows.len(), (10 * rows_per_file) as usize);
+    assert_eq!(
+        full.columns.len(),
+        22,
+        "20 physical + 2 virtual Hive columns (dt, region)"
+    );
+    assert_eq!(full.stats.files_scanned, 10);
+    assert_eq!(full.stats.files_pruned_by_partition, 0);
+    assert_eq!(full.stats.row_groups_total, 50);
+    assert_eq!(full.stats.row_groups_pruned, 0);
+
+    // Verify rich Arrow type conversions on sample rows (id=0 has u64::MAX and NULLs, id=1 has Decimal128/Binary/LargeUtf8).
+    let col_idx = |name: &str| -> usize { full.columns.iter().position(|c| c == name).unwrap() };
+    let r0 = full
+        .rows
+        .iter()
+        .find(|r| r[col_idx("id")] == JsonValue::Int(0))
+        .unwrap();
+    assert_eq!(
+        r0[col_idx("u64_col")],
+        JsonValue::String(u64::MAX.to_string())
+    );
+    assert_eq!(r0[col_idx("notes")], JsonValue::Null);
+    assert_eq!(r0[col_idx("amount_dec")], JsonValue::Null);
+    assert_eq!(r0[col_idx("category")], JsonValue::Null);
+    assert_eq!(r0[col_idx("passed")], JsonValue::Bool(true));
+    assert_eq!(r0[col_idx("dt")], JsonValue::String("2026-12-01".into()));
+    assert_eq!(r0[col_idx("region")], JsonValue::String("us".into()));
+
+    let r1 = full
+        .rows
+        .iter()
+        .find(|r| r[col_idx("id")] == JsonValue::Int(1))
+        .unwrap();
+    assert_eq!(r1[col_idx("notes")], JsonValue::String("note-1".into()));
+    assert_eq!(
+        r1[col_idx("payload_bin")],
+        JsonValue::String(base64_encode(&[0xde, 0xad, 1, 0xef]))
+    );
+    assert_eq!(r1[col_idx("amount_dec")], JsonValue::String("1.45".into()));
+    assert_eq!(r1[col_idx("u32_col")], JsonValue::Int(3_000_000_001));
+    assert_eq!(r1[col_idx("tiny_i8")], JsonValue::Int(-49));
+
+    // 2. Partition-pruned + Row-Group-pruned + 2-column projected scan!
+    // Target: dt IN ('2026-12-02', '2026-12-03') AND region = 'eu' AND score_f64 BETWEEN 200.0 AND 205.0
+    // (matches ONLY 2 of 10 files -> 8 pruned by partition, and ONLY RG 2 of 5 -> 8 of 10 RGs pruned!)
+    let pred = ExternalPredicate::And(vec![
+        ExternalPredicate::In(
+            "dt".into(),
+            vec![
+                JsonValue::String("2026-12-02".into()),
+                JsonValue::String("2026-12-03".into()),
+            ],
+        ),
+        ExternalPredicate::Eq("region".into(), JsonValue::String("eu".into())),
+        ExternalPredicate::Between(
+            "score_f64".into(),
+            JsonValue::Float(200.0),
+            JsonValue::Float(205.0),
+        ),
+    ]);
+
+    let proj_2col = ExternalScanOptions::full()
+        .with_projection(["trace_id", "score_f64"])
+        .with_predicate(pred);
+    let pruned = scanner
+        .scan(&format!("file://{}", lake_dir.display()), &proj_2col)
+        .unwrap();
+
+    assert_eq!(pruned.columns, vec!["trace_id", "score_f64"]);
+    assert_eq!(
+        pruned.stats.files_pruned_by_partition, 8,
+        "8 of 10 Hive partition files MUST be pruned before reading footers!"
+    );
+    assert_eq!(pruned.stats.files_scanned, 2);
+    assert_eq!(pruned.stats.row_groups_total, 10);
+    assert_eq!(
+        pruned.stats.row_groups_pruned, 8,
+        "8 of 10 row groups in the 2 surviving files MUST be pruned by min/max stats!"
+    );
+    assert!(
+        pruned.stats.bytes_read * 10 < full.stats.bytes_read,
+        "projected + pruned bytes_read ({}) must be >10x smaller than full scan ({})",
+        pruned.stats.bytes_read,
+        full.stats.bytes_read
+    );
+
+    // 100% exact parity against filtering the full unpruned oracle!
+    let expected_2col: Vec<Vec<JsonValue>> = full
+        .rows
+        .iter()
+        .filter(|r| {
+            let dt = r[col_idx("dt")].as_str().unwrap();
+            let reg = r[col_idx("region")].as_str().unwrap();
+            let score = r[col_idx("score_f64")].as_f64().unwrap();
+            (dt == "2026-12-02" || dt == "2026-12-03")
+                && reg == "eu"
+                && (200.0..=205.0).contains(&score)
+        })
+        .map(|r| {
+            vec![
+                r[col_idx("trace_id")].clone(),
+                r[col_idx("score_f64")].clone(),
+            ]
+        })
+        .collect();
+    assert!(!expected_2col.is_empty());
+    assert_eq!(
+        pruned.rows, expected_2col,
+        "100% exact parity against unpruned full scan"
+    );
+
+    // 3. Test Or / Gt / Ge / Lt / Le predicates + S3 & GCS glob prefix scanning!
+    let or_pred = ExternalPredicate::And(vec![
+        ExternalPredicate::Or(vec![
+            ExternalPredicate::Lt("score_f64".into(), JsonValue::Float(1.0)),
+            ExternalPredicate::Ge("score_f64".into(), JsonValue::Float(404.0)),
+        ]),
+        ExternalPredicate::Gt("dt".into(), JsonValue::String("2026-12-01".into())),
+        ExternalPredicate::Le("dt".into(), JsonValue::String("2026-12-04".into())),
+    ]);
+    let s3_glob_res = scanner
+        .scan(
+            "s3://lake/events/dt=2026-12-*/*/*.parquet",
+            &ExternalScanOptions::full()
+                .with_projection(["trace_id", "dt", "score_f64"])
+                .with_predicate(or_pred.clone()),
+        )
+        .unwrap();
+    let gcs_glob_res = scanner
+        .scan(
+            "gs://gcs-lake/events/dt=2026-12-*/*/*.parquet",
+            &ExternalScanOptions::full()
+                .with_projection(["trace_id", "dt", "score_f64"])
+                .with_predicate(or_pred),
+        )
+        .unwrap();
+    assert_eq!(s3_glob_res.rows, gcs_glob_res.rows);
+    assert_eq!(s3_glob_res.stats.files_pruned_by_partition, 4); // 12-01 (2) and 12-05 (2)
+    assert!(s3_glob_res.stats.row_groups_pruned > 0);
+
+    let expected_or: Vec<Vec<JsonValue>> = full
+        .rows
+        .iter()
+        .filter(|r| {
+            let dt = r[col_idx("dt")].as_str().unwrap();
+            let score = r[col_idx("score_f64")].as_f64().unwrap();
+            dt > "2026-12-01" && dt <= "2026-12-04" && (score < 1.0 || score >= 404.0)
+        })
+        .map(|r| {
+            vec![
+                r[col_idx("trace_id")].clone(),
+                r[col_idx("dt")].clone(),
+                r[col_idx("score_f64")].clone(),
+            ]
+        })
+        .collect();
+    assert_eq!(s3_glob_res.rows, expected_or);
+}
+
+// =============================================================================
+// TEST 2: External Iceberg v2 — Position Deletes, Equality Deletes, Time-Travel & Refs
+// =============================================================================
+
+/// Build a multi-row-group Parquet file with explicit Iceberg `PARQUET:field_id` metadata
+/// (`id=1`, `trace_id=2`, `score=3`, `tier=4`) so Iceberg v2 field-ID mapping and row-group
+/// min/max pruning are exercised together with Position & Equality Deletes!
+fn write_iceberg_multi_rg_data_file(path: &Path, ids: &[i64], rg_rows: usize) {
+    let f = |fid: i32, name: &str, dt: DataType, nullable: bool| -> Field {
+        let mut meta = HashMap::new();
+        meta.insert(PARQUET_FIELD_ID_META_KEY.to_string(), fid.to_string());
+        Field::new(name, dt, nullable).with_metadata(meta)
+    };
+    let schema = Arc::new(Schema::new(vec![
+        f(1, "id", DataType::Int64, false),
+        f(2, "trace_id", DataType::Utf8, false),
+        f(3, "score", DataType::Float64, false),
+        f(4, "tier", DataType::Utf8, false),
+    ]));
+    let mut out = Vec::new();
+    let props = writer_props_small_rgs(rg_rows);
+    let mut writer = ArrowWriter::try_new(&mut out, Arc::clone(&schema), Some(props)).unwrap();
+    for chunk in ids.chunks(rg_rows) {
+        let mut id_b = Int64Builder::with_capacity(chunk.len());
+        let mut tr_b = StringBuilder::new();
+        let mut sc_b = Float64Builder::with_capacity(chunk.len());
+        let mut ti_b = StringBuilder::new();
+        for &id in chunk {
+            id_b.append_value(id);
+            tr_b.append_value(format!("tr-{id:04}"));
+            sc_b.append_value((id as f64) * 0.5);
+            ti_b.append_value(if id % 2 == 0 { "gold" } else { "silver" });
+        }
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(id_b.finish()),
+                Arc::new(tr_b.finish()),
+                Arc::new(sc_b.finish()),
+                Arc::new(ti_b.finish()),
+            ],
+        )
+        .unwrap();
+        writer.write(&batch).unwrap();
+        writer.flush().unwrap();
+    }
+    writer.close().unwrap();
+    fs::write(path, out).unwrap();
+}
+
+#[test]
+fn test_external_iceberg_v2_deletes_time_travel_branches_and_pruning() {
+    let tmp = TempDirGuard::new("iceberg_v2");
+    let table_dir = tmp.path().join("evals_iceberg");
+
+    let cols = vec![
+        "id".to_string(),
+        "trace_id".to_string(),
+        "score".to_string(),
+        "tier".to_string(),
+    ];
+
+    // Snapshot 1 (seq = 1): 300 rows (id = 0..300)
+    let snap1_rows: Vec<Vec<JsonValue>> = (0..300i64)
+        .map(|id| {
+            vec![
+                JsonValue::Int(id),
+                JsonValue::String(format!("tr-{id:04}")),
+                JsonValue::Float((id as f64) * 0.5),
+                JsonValue::String(if id % 2 == 0 { "gold" } else { "silver" }.into()),
+            ]
+        })
+        .collect();
+    let rep1 = export_iceberg_v2_local(&table_dir, "evals", &cols, &snap1_rows).unwrap();
+
+    // Replace Snapshot 1's Parquet data file with an identical-content 3-row-group (100 rows/RG)
+    // Parquet file carrying explicit `PARQUET:field_id` metadata so row-group pruning across
+    // position deletes is rigorously tested!
+    let ids_0_300: Vec<i64> = (0..300).collect();
+    write_iceberg_multi_rg_data_file(Path::new(&rep1.data_file_path), &ids_0_300, 100);
+
+    // Snapshot 2 (seq = 2): Position Delete File (`content = 1`) deleting pos 5 (RG0),
+    // pos 110 & 111 (RG1), and pos 250 (RG2)!
+    let pos_del_rep = write_iceberg_v2_position_deletes_local(
+        &table_dir,
+        &[
+            IcebergPositionDelete::new(&rep1.data_file_path, 5),
+            IcebergPositionDelete::new(&rep1.data_file_path, 110),
+            IcebergPositionDelete::new(&rep1.data_file_path, 111),
+            IcebergPositionDelete::new(&rep1.data_file_path, 250),
+        ],
+    )
+    .unwrap();
+
+    // Snapshot 3 (seq = 3): Equality Delete File (`content = 2`, `PARQUET:field_id`) deleting
+    // `trace_id` in {"tr-0020", "tr-0150", "tr-0280"}!
+    let eq_del_rep = write_iceberg_v2_equality_deletes_local(
+        &table_dir,
+        &["trace_id".to_string()],
+        &[
+            vec![JsonValue::String("tr-0020".into())],
+            vec![JsonValue::String("tr-0150".into())],
+            vec![JsonValue::String("tr-0280".into())],
+        ],
+    )
+    .unwrap();
+
+    // Snapshot 4 (seq = 4 > eq_delete_seq = 3): Append new rows including a RE-INSERTED
+    // `trace_id = "tr-0150"` (id = 301) + id = 302 — verifying strict `<` sequence ordering
+    // (`data_seq = 4` MUST NOT be deleted by `eq_delete_seq = 3`)!
+    let snap4_append = vec![
+        vec![
+            JsonValue::Int(301),
+            JsonValue::String("tr-0150".into()),
+            JsonValue::Float(999.0),
+            JsonValue::String("platinum".into()),
+        ],
+        vec![
+            JsonValue::Int(302),
+            JsonValue::String("tr-0302".into()),
+            JsonValue::Float(1000.0),
+            JsonValue::String("platinum".into()),
+        ],
+    ];
+    let rep4 = append_iceberg_v2_data_local(&table_dir, "evals", &cols, &snap4_append).unwrap();
+
+    // Inject deterministic distinct timestamps (`T1..T4`) and named branch/tag `refs` into the
+    // latest `v4.metadata.json` so `RefName` and `AsOfTimestampMs` time-travel are deterministic!
+    let t1 = 1_765_000_100_000i64;
+    let t2 = 1_765_000_200_000i64;
+    let t3 = 1_765_000_300_000i64;
+    let t4 = 1_765_000_400_000i64;
+    let ts_by_snap = [
+        (rep1.snapshot_id, t1),
+        (pos_del_rep.snapshot_id, t2),
+        (eq_del_rep.snapshot_id, t3),
+        (rep4.snapshot_id, t4),
+    ];
+
+    let meta_raw = fs::read_to_string(&rep4.metadata_path).unwrap();
+    let JsonValue::Object(mut meta_obj) = json::parse(&meta_raw).unwrap() else {
+        panic!("metadata root must be JSON object");
+    };
+    if let Some(JsonValue::Array(snaps)) = meta_obj.get_mut("snapshots") {
+        for s in snaps.iter_mut() {
+            if let JsonValue::Object(sm) = s
+                && let Some(sid) = sm.get("snapshot-id").and_then(|v| v.as_i64())
+                && let Some((_, ts)) = ts_by_snap.iter().find(|(id, _)| *id == sid)
+            {
+                sm.insert("timestamp-ms".into(), JsonValue::Int(*ts));
+            }
+        }
+    }
+    let mut new_snap_log = Vec::new();
+    for (sid, ts) in ts_by_snap {
+        let mut entry = BTreeMap::new();
+        entry.insert("timestamp-ms".into(), JsonValue::Int(ts));
+        entry.insert("snapshot-id".into(), JsonValue::Int(sid));
+        new_snap_log.push(JsonValue::Object(entry));
+    }
+    meta_obj.insert("snapshot-log".into(), JsonValue::Array(new_snap_log));
+
+    let mut refs = meta_obj
+        .get("refs")
+        .and_then(|v| v.as_object())
+        .cloned()
+        .unwrap_or_default();
+    let make_ref = |sid: i64, rtype: &str| {
+        let mut m = BTreeMap::new();
+        m.insert("snapshot-id".into(), JsonValue::Int(sid));
+        m.insert("type".into(), JsonValue::String(rtype.into()));
+        JsonValue::Object(m)
+    };
+    refs.insert("release-v1".into(), make_ref(rep1.snapshot_id, "tag"));
+    refs.insert(
+        "exp/after-pos-del".into(),
+        make_ref(pos_del_rep.snapshot_id, "branch"),
+    );
+    refs.insert("after-eq-del".into(), make_ref(eq_del_rep.snapshot_id, "tag"));
+    meta_obj.insert("refs".into(), JsonValue::Object(refs));
+    fs::write(
+        &rep4.metadata_path,
+        JsonValue::Object(meta_obj).to_canonical_string(),
+    )
+    .unwrap();
+
+    let policy = ExternalAccessPolicy::with_local_root(tmp.path());
+    let scanner = ExternalIcebergScanner::new(policy);
+    let loc = format!("file://{}", table_dir.display());
+
+    // A. Latest (Snapshot 4): 300 - 4 pos deletes - 3 eq deletes + 2 seq4 appends = 295 rows!
+    let latest = scanner
+        .scan(&loc, &ExternalTimeTravel::Latest, &ExternalScanOptions::full())
+        .unwrap();
+    assert_eq!(latest.rows.len(), 295);
+    assert_eq!(latest.stats.delete_files_applied, 2);
+    assert_eq!(latest.stats.rows_deleted, 7);
+    let latest_ids: HashSet<i64> = latest.rows.iter().map(|r| r[0].as_i64().unwrap()).collect();
+    for deleted in [5, 20, 110, 111, 150, 250, 280] {
+        assert!(
+            !latest_ids.contains(&deleted),
+            "row {deleted} must be deleted in Latest"
+        );
+    }
+    assert!(
+        latest_ids.contains(&301),
+        "re-inserted tr-0150 at seq=4 (> eq_delete_seq=3) MUST survive!"
+    );
+    assert!(latest_ids.contains(&302));
+
+    // B. Explicit metadata.json path works too!
+    let via_explicit_meta = scanner
+        .scan(
+            &format!("file://{}", rep4.metadata_path),
+            &ExternalTimeTravel::Latest,
+            &ExternalScanOptions::full(),
+        )
+        .unwrap();
+    assert_eq!(via_explicit_meta.rows, latest.rows);
+
+    // C. SnapshotId time-travel!
+    let at_s1 = scanner
+        .scan(
+            &loc,
+            &ExternalTimeTravel::SnapshotId(rep1.snapshot_id),
+            &ExternalScanOptions::full(),
+        )
+        .unwrap();
+    assert_eq!(at_s1.rows.len(), 300);
+
+    let at_s2 = scanner
+        .scan(
+            &loc,
+            &ExternalTimeTravel::SnapshotId(pos_del_rep.snapshot_id),
+            &ExternalScanOptions::full(),
+        )
+        .unwrap();
+    assert_eq!(at_s2.rows.len(), 296);
+
+    let at_s3 = scanner
+        .scan(
+            &loc,
+            &ExternalTimeTravel::SnapshotId(eq_del_rep.snapshot_id),
+            &ExternalScanOptions::full(),
+        )
+        .unwrap();
+    assert_eq!(at_s3.rows.len(), 293);
+
+    // D. RefName (tags & branches) time-travel!
+    let tag_v1 = scanner
+        .scan(
+            &loc,
+            &ExternalTimeTravel::RefName("release-v1".into()),
+            &ExternalScanOptions::full(),
+        )
+        .unwrap();
+    assert_eq!(tag_v1.rows, at_s1.rows);
+
+    let branch_pos = scanner
+        .scan(
+            &loc,
+            &ExternalTimeTravel::RefName("exp/after-pos-del".into()),
+            &ExternalScanOptions::full(),
+        )
+        .unwrap();
+    assert_eq!(branch_pos.rows, at_s2.rows);
+
+    let tag_eq = scanner
+        .scan(
+            &loc,
+            &ExternalTimeTravel::RefName("after-eq-del".into()),
+            &ExternalScanOptions::full(),
+        )
+        .unwrap();
+    assert_eq!(tag_eq.rows, at_s3.rows);
+
+    // E. AsOfTimestampMs time-travel!
+    let ts_1 = scanner
+        .scan(
+            &loc,
+            &ExternalTimeTravel::AsOfTimestampMs(t1),
+            &ExternalScanOptions::full(),
+        )
+        .unwrap();
+    assert_eq!(ts_1.rows.len(), 300);
+    let ts_2 = scanner
+        .scan(
+            &loc,
+            &ExternalTimeTravel::AsOfTimestampMs(t2 + 50_000),
+            &ExternalScanOptions::full(),
+        )
+        .unwrap();
+    assert_eq!(ts_2.rows.len(), 296);
+    let ts_3 = scanner
+        .scan(
+            &loc,
+            &ExternalTimeTravel::AsOfTimestampMs(t3),
+            &ExternalScanOptions::full(),
+        )
+        .unwrap();
+    assert_eq!(ts_3.rows.len(), 293);
+    let ts_4 = scanner
+        .scan(
+            &loc,
+            &ExternalTimeTravel::AsOfTimestampMs(t4 + 999_999),
+            &ExternalScanOptions::full(),
+        )
+        .unwrap();
+    assert_eq!(ts_4.rows.len(), 295);
+
+    // F. CRITICAL: Row-group min/max pruning + Position Delete global file_pos accuracy +
+    //    Column projection EXCLUDING the equality delete key column (`trace_id`)!
+    let pruned_proj = scanner
+        .scan(
+            &loc,
+            &ExternalTimeTravel::Latest,
+            &ExternalScanOptions::full()
+                .with_projection(["id", "score"])
+                .with_predicate(ExternalPredicate::Between(
+                    "id".into(),
+                    JsonValue::Int(100),
+                    JsonValue::Int(199),
+                )),
+        )
+        .unwrap();
+    assert_eq!(pruned_proj.columns, vec!["id", "score"]);
+    assert!(
+        pruned_proj.stats.row_groups_pruned >= 3,
+        "expected >=3 row groups pruned (RG0, RG2, and seq4 file), got {}",
+        pruned_proj.stats.row_groups_pruned
+    );
+    assert_eq!(
+        pruned_proj.rows.len(),
+        97,
+        "100 rows in RG1 - 2 pos deletes (110,111) - 1 eq delete (150) = 97"
+    );
+    let expected_rg1: Vec<Vec<JsonValue>> = latest
+        .rows
+        .iter()
+        .filter(|r| {
+            let id = r[0].as_i64().unwrap();
+            (100..=199).contains(&id)
+        })
+        .map(|r| vec![r[0].clone(), r[2].clone()])
+        .collect();
+    assert_eq!(pruned_proj.rows, expected_rg1);
+
+    // G. Remote ObjectStore (`s3://`) Iceberg v2 table with BOTH Position + Equality Deletes!
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemoryObjectStore::new());
+    let s3_rows: Vec<Vec<JsonValue>> = (1..=20i64)
+        .map(|id| {
+            vec![
+                JsonValue::Int(id),
+                JsonValue::String(format!("s3-tr-{id:02}")),
+                JsonValue::Float((id as f64) * 1.5),
+            ]
+        })
+        .collect();
+    let s3_cols = vec!["id".into(), "trace_id".into(), "score".into()];
+    let s3_rep1 =
+        export_iceberg_v2_object_store(&store, "lakehouse", "remote_evals", &s3_cols, &s3_rows)
+            .unwrap();
+    write_iceberg_v2_position_deletes_object_store(
+        &store,
+        "lakehouse",
+        "remote_evals",
+        &[IcebergPositionDelete::new(&s3_rep1.data_file_path, 0)], // deletes id=1
+    )
+    .unwrap();
+    write_iceberg_v2_equality_deletes_object_store(
+        &store,
+        "lakehouse",
+        "remote_evals",
+        &["trace_id".into()],
+        &[vec![JsonValue::String("s3-tr-05".into())]], // deletes id=5
+    )
+    .unwrap();
+    append_iceberg_v2_data_object_store(
+        &store,
+        "lakehouse",
+        "remote_evals",
+        &s3_cols,
+        &[vec![
+            JsonValue::Int(21),
+            JsonValue::String("s3-tr-05".into()), // re-inserted after eq delete -> must survive!
+            JsonValue::Float(99.0),
+        ]],
+    )
+    .unwrap();
+
+    let s3_policy = ExternalAccessPolicy::fail_closed().with_default_object_store(store);
+    let s3_scanner = ExternalIcebergScanner::new(s3_policy);
+    let s3_res = s3_scanner
+        .scan_latest(&s3_rep1.table_location, &ExternalScanOptions::full())
+        .unwrap();
+    assert_eq!(
+        s3_res.rows.len(),
+        19,
+        "20 - 1 pos del - 1 eq del + 1 post-delete append = 19"
+    );
+    let s3_ids: HashSet<i64> = s3_res.rows.iter().map(|r| r[0].as_i64().unwrap()).collect();
+    assert!(!s3_ids.contains(&1));
+    assert!(!s3_ids.contains(&5));
+    assert!(s3_ids.contains(&21));
+}
+
+// =============================================================================
+// TEST 3: Live Federated Join — Hot TrajectDb Spans/Scores x External Parquet & Iceberg v2
+// =============================================================================
+
+#[test]
+fn test_live_federated_join_hot_trajectdb_spans_with_external_lake() {
+    let tmp = TempDirGuard::new("fed_join");
+    let db_dir = tmp.path().join("hot_db");
+    let lake_root = tmp.path().join("external_lake");
+    let pq_dir = lake_root.join("customer_tiers");
+    let iceberg_dir = lake_root.join("eval_benchmarks_iceberg");
+    let cat_dir = tmp.path().join("ext_catalog");
+    fs::create_dir_all(&pq_dir).unwrap();
+
+    // 1. Open a REAL TrajectDb and ingest live hot agent spans + eval scores!
+    let db = TrajectDb::open(DbConfig::new(&db_dir)).unwrap();
+    let now_ns = now_unix_nanos();
+    let mut trace_hexes = Vec::new();
+    for i in 0..8usize {
+        let tid = TraceId::new_random();
+        let sid = SpanId::new_random();
+        let trace_hex = tid.to_hex();
+        trace_hexes.push(trace_hex.clone());
+
+        let start_ns = now_ns + (i as u64) * 1_000_000;
+        let span = Span {
+            trace_id: tid,
+            span_id: sid,
+            name: format!("agent_step_{i}"),
+            kind: SpanKind::Llm,
+            start_ns,
+            end_ns: start_ns + 25_000_000,
+            status: SpanStatus::Ok,
+            model: if i % 2 == 0 {
+                "claude-4-sonnet".into()
+            } else {
+                "gpt-5.4".into()
+            },
+            user_id: format!("cust_{:03}", i + 1), // cust_001 .. cust_008
+            cost_usd: 0.01 * ((i + 1) as f64),
+            ..Span::default()
+        };
+        db.ingest_span(span).unwrap();
+
+        let score = EvalScore {
+            score_id: SpanId::new_random().to_hex(),
+            trace_id: tid,
+            span_id: Some(sid),
+            name: "accuracy".into(),
+            value_num: Some(0.75 + 0.02 * (i as f64)),
+            value_bool: None,
+            value_cat: None,
+            source: ScoreSource::LlmJudge,
+            evaluator_version: "v1".into(),
+            rationale: format!("eval_{i}"),
+            experiment_id: "exp_v111".into(),
+            dataset_item_id: format!("item_{i}"),
+            created_ns: start_ns,
+            version_ns: start_ns,
+        };
+        db.put_score(score).unwrap();
+    }
+
+    // Query live hot spans from TrajectDb (NO lake data ever ingested into TrajectDb!).
+    let hot_spans = db
+        .query("SELECT trace_id, user_id, model, cost_usd FROM spans")
+        .unwrap();
+    assert_eq!(hot_spans.rows.len(), 8);
+
+    // 2. Build an external multi-row-group Parquet customer lake (1,000 customers across 5 RGs,
+    //    where cust_001..cust_006 exist and cust_007..cust_008 do NOT exist -> tests LEFT vs INNER,
+    //    plus cust_002 has TWO rows -> tests 1-to-many join expansion!).
+    {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("customer_id", DataType::Utf8, false),
+            Field::new("plan_tier", DataType::Utf8, false),
+            Field::new("arr_usd", DataType::Int64, false),
+            Field::new("region", DataType::Utf8, false),
+            Field::new("secret_unprojected_blob", DataType::Utf8, false),
+        ]));
+        let mut all_cust_rows: Vec<(String, String, i64, String)> = Vec::new();
+        for c in 1..=6 {
+            all_cust_rows.push((
+                format!("cust_{c:03}"),
+                if c <= 3 { "enterprise" } else { "pro" }.into(),
+                c * 50_000,
+                if c % 2 == 0 { "eu" } else { "us" }.into(),
+            ));
+            if c == 2 {
+                // Second contract row for cust_002 (1-to-many join verification!)
+                all_cust_rows.push((
+                    "cust_002".into(),
+                    "enterprise_addon".into(),
+                    25_000,
+                    "eu".into(),
+                ));
+            }
+        }
+        // Add 993 extra cold lake customers across subsequent row groups (cust_010 .. cust_1002)
+        // so semi-join pushdown prunes their row groups!
+        for c in 10..=1002 {
+            all_cust_rows.push((
+                format!("cust_{c:04}"),
+                "cold_archive".into(),
+                1_000,
+                "ap".into(),
+            ));
+        }
+
+        let mut pq_out = Vec::new();
+        let props = writer_props_small_rgs(200);
+        let mut writer =
+            ArrowWriter::try_new(&mut pq_out, Arc::clone(&schema), Some(props)).unwrap();
+        for chunk in all_cust_rows.chunks(200) {
+            let mut cid_b = StringBuilder::new();
+            let mut tier_b = StringBuilder::new();
+            let mut arr_b = Int64Builder::with_capacity(chunk.len());
+            let mut reg_b = StringBuilder::new();
+            let mut blob_b = StringBuilder::new();
+            for (cid, tier, arr, reg) in chunk {
+                cid_b.append_value(cid);
+                tier_b.append_value(tier);
+                arr_b.append_value(*arr);
+                reg_b.append_value(reg);
+                blob_b.append_value("B".repeat(128));
+            }
+            let batch = RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(cid_b.finish()),
+                    Arc::new(tier_b.finish()),
+                    Arc::new(arr_b.finish()),
+                    Arc::new(reg_b.finish()),
+                    Arc::new(blob_b.finish()),
+                ],
+            )
+            .unwrap();
+            writer.write(&batch).unwrap();
+            writer.flush().unwrap();
+        }
+        writer.close().unwrap();
+        fs::write(pq_dir.join("customers.parquet"), pq_out).unwrap();
+    }
+
+    // 3. Build an external Iceberg v2 ground-truth lake table keyed by `trace_id` (matching
+    //    traces 0..6, with trace 2 position-deleted and trace 4 equality-deleted!).
+    let ice_cols = vec![
+        "trace_id".to_string(),
+        "ground_truth_label".to_string(),
+        "human_score".to_string(),
+    ];
+    let ice_rows: Vec<Vec<JsonValue>> = (0..6)
+        .map(|i| {
+            vec![
+                JsonValue::String(trace_hexes[i].clone()),
+                JsonValue::String(format!("label_{i}")),
+                JsonValue::Float(0.90 + (i as f64) * 0.01),
+            ]
+        })
+        .collect();
+    let ice_rep =
+        export_iceberg_v2_local(&iceberg_dir, "ground_truth", &ice_cols, &ice_rows).unwrap();
+    write_iceberg_v2_position_deletes_local(
+        &iceberg_dir,
+        &[IcebergPositionDelete::new(&ice_rep.data_file_path, 2)], // deletes trace 2
+    )
+    .unwrap();
+    write_iceberg_v2_equality_deletes_local(
+        &iceberg_dir,
+        &["trace_id".into()],
+        &[vec![JsonValue::String(trace_hexes[4].clone())]], // deletes trace 4
+    )
+    .unwrap();
+
+    // 4. Register BOTH external tables in KMS-encrypted `ExternalTableCatalog`!
+    let kr = KeyRing::new(1, [0x7Au8; 32]);
+    let policy = ExternalAccessPolicy::with_local_root(&lake_root);
+    let catalog = Arc::new(ExternalTableCatalog::open(&cat_dir, Some(kr)).unwrap());
+    catalog
+        .create_from_ddl(
+            "acme",
+            &format!(
+                "CREATE EXTERNAL TABLE ext_customers FORMAT PARQUET LOCATION 'file://{}'",
+                pq_dir.join("customers.parquet").display()
+            ),
+            &policy,
+        )
+        .unwrap();
+    catalog
+        .create_from_ddl(
+            "acme",
+            &format!(
+                "CREATE EXTERNAL TABLE ext_ground_truth FORMAT ICEBERG LOCATION 'file://{}'",
+                iceberg_dir.display()
+            ),
+            &policy,
+        )
+        .unwrap();
+
+    let executor = FederatedLakeExecutor::new(policy).with_catalog(Arc::clone(&catalog));
+
+    // 5. INNER JOIN hot `spans` x external Parquet `ext_customers` (with semi-join pushdown + projection)!
+    let inner_spec = FederatedJoinSpec {
+        source: FederatedExternalSource::CatalogTable {
+            caller_tenant: "acme".into(),
+            is_admin: false,
+            table_name: "ext_customers".into(),
+            time_travel: ExternalTimeTravel::Latest,
+        },
+        join_type: FederatedJoinType::Inner,
+        hot_join_column: "user_id".into(),
+        external_join_column: "customer_id".into(),
+        external_projection: Some(vec!["plan_tier".into(), "arr_usd".into()]),
+        external_predicate: None,
+        external_alias: Some("cust".into()),
+        enable_semi_join_pushdown: true,
+        max_output_rows: None,
+    };
+    let inner_res = executor
+        .federated_join_query_result(&hot_spans, &inner_spec)
+        .unwrap();
+    assert_eq!(
+        inner_res.columns,
+        vec![
+            "trace_id",
+            "user_id",
+            "model",
+            "cost_usd",
+            "plan_tier",
+            "arr_usd"
+        ]
+    );
+    // 6 matched hot rows (cust_001..cust_006), with cust_002 expanding to 2 rows => 7 output rows!
+    assert_eq!(inner_res.matched_hot_rows, 6);
+    assert_eq!(inner_res.unmatched_hot_rows, 2);
+    assert_eq!(inner_res.rows.len(), 7);
+    assert!(
+        inner_res.external_scan_stats.row_groups_pruned >= 3,
+        "semi-join pushdown MUST prune non-matching cold customer row groups (pruned={})",
+        inner_res.external_scan_stats.row_groups_pruned
+    );
+
+    // 6. LEFT JOIN hot `spans` x external Parquet `ext_customers`!
+    let mut left_spec = inner_spec.clone();
+    left_spec.join_type = FederatedJoinType::Left;
+    let left_res = executor
+        .federated_join_query_result(&hot_spans, &left_spec)
+        .unwrap();
+    // 7 matched rows + 2 NULL-padded unmatched hot rows (cust_007, cust_008) => 9 output rows!
+    assert_eq!(left_res.rows.len(), 9);
+    assert_eq!(left_res.matched_hot_rows, 6);
+    assert_eq!(left_res.unmatched_hot_rows, 2);
+    let null_padded_count = left_res
+        .rows
+        .iter()
+        .filter(|r| r[4] == JsonValue::Null && r[5] == JsonValue::Null)
+        .count();
+    assert_eq!(null_padded_count, 2);
+
+    // 7. LEFT JOIN hot `spans` x external Iceberg v2 `ext_ground_truth` (with active
+    //    Position + Equality Deletes)!
+    let ice_left_spec = FederatedJoinSpec {
+        source: FederatedExternalSource::CatalogTable {
+            caller_tenant: "acme".into(),
+            is_admin: false,
+            table_name: "ext_ground_truth".into(),
+            time_travel: ExternalTimeTravel::Latest,
+        },
+        join_type: FederatedJoinType::Left,
+        hot_join_column: "trace_id".into(),
+        external_join_column: "trace_id".into(),
+        external_projection: Some(vec!["ground_truth_label".into(), "human_score".into()]),
+        external_predicate: None,
+        external_alias: Some("gt".into()),
+        enable_semi_join_pushdown: true,
+        max_output_rows: None,
+    };
+    let ice_join = executor
+        .federated_join_query_result(&hot_spans, &ice_left_spec)
+        .unwrap();
+    // Traces 0, 1, 3, 5 survive Iceberg deletes (4 matched); traces 2 (pos-del), 4 (eq-del), 6, 7 are unmatched!
+    assert_eq!(ice_join.rows.len(), 8);
+    assert_eq!(ice_join.matched_hot_rows, 4);
+    assert_eq!(ice_join.unmatched_hot_rows, 4);
+    assert_eq!(ice_join.external_scan_stats.delete_files_applied, 2);
+
+    // Verify exact label for every trace_id!
+    let label_by_trace: HashMap<String, JsonValue> = ice_join
+        .rows
+        .iter()
+        .map(|r| (r[0].as_str().unwrap().to_string(), r[4].clone()))
+        .collect();
+    assert_eq!(
+        label_by_trace[&trace_hexes[0]],
+        JsonValue::String("label_0".into())
+    );
+    assert_eq!(
+        label_by_trace[&trace_hexes[1]],
+        JsonValue::String("label_1".into())
+    );
+    assert_eq!(
+        label_by_trace[&trace_hexes[2]],
+        JsonValue::Null,
+        "trace 2 position-deleted in Iceberg v2"
+    );
+    assert_eq!(
+        label_by_trace[&trace_hexes[3]],
+        JsonValue::String("label_3".into())
+    );
+    assert_eq!(
+        label_by_trace[&trace_hexes[4]],
+        JsonValue::Null,
+        "trace 4 equality-deleted in Iceberg v2"
+    );
+    assert_eq!(
+        label_by_trace[&trace_hexes[5]],
+        JsonValue::String("label_5".into())
+    );
+    assert_eq!(label_by_trace[&trace_hexes[6]], JsonValue::Null);
+    assert_eq!(label_by_trace[&trace_hexes[7]], JsonValue::Null);
+
+    // 8. Also join live hot `scores` table against Iceberg v2 `ext_ground_truth` (INNER join)!
+    let hot_scores = db
+        .query("SELECT trace_id, name, value_num FROM scores")
+        .unwrap();
+    assert_eq!(hot_scores.rows.len(), 8);
+    let mut ice_inner_scores = ice_left_spec.clone();
+    ice_inner_scores.join_type = FederatedJoinType::Inner;
+    let scores_join = executor
+        .federated_join_query_result(&hot_scores, &ice_inner_scores)
+        .unwrap();
+    assert_eq!(
+        scores_join.rows.len(),
+        4,
+        "INNER join on live scores x Iceberg v2 must yield exact 4 surviving traces"
+    );
+
+    // Verify TrajectDb itself still contains zero external lake tables/copies!
+    let hot_check = db.query("SELECT COUNT(*) FROM spans").unwrap();
+    assert_eq!(hot_check.rows[0][0], JsonValue::Int(8));
+}
+
+// =============================================================================
+// TEST 4: Security, Symlink Escape, SSRF, Anti-DoS Caps, Tenant Isolation & KMS TDE TEXT01
+// =============================================================================
+
+#[test]
+fn test_security_sandbox_dos_caps_tenant_isolation_and_kms_tde_text01() {
+    let tmp = TempDirGuard::new("security_tde");
+    let sandbox = tmp.path().join("sandbox");
+    let outside = tmp.path().join("outside");
+    let cat_dir = tmp.path().join("catalog");
+    fs::create_dir_all(&sandbox).unwrap();
+    fs::create_dir_all(&outside).unwrap();
+
+    // Create legitimate Parquet inside sandbox AND secret Parquet outside sandbox.
+    let valid_pq = write_20col_multi_rg_parquet(0, 3, 50, "2026-12-07", "us");
+    let good_file = sandbox.join("good.parquet");
+    let secret_file = outside.join("secret.parquet");
+    fs::write(&good_file, &valid_pq).unwrap();
+    fs::write(&secret_file, &valid_pq).unwrap();
+
+    let policy = ExternalAccessPolicy::with_local_root(&sandbox);
+    let scanner = ExternalParquetScanner::new(policy.clone());
+
+    // 1. Path traversal, NUL byte, percent-encoded traversal, and SSRF rejections!
+    let bad_uris = [
+        "../../etc/passwd",
+        &format!("file://{}/../outside/secret.parquet", sandbox.display()),
+        &format!("file://{}", secret_file.display()),
+        "file://169.254.169.254/etc/passwd",
+        "file://evil.example/etc/passwd",
+        "file:/etc/passwd",
+        "http://169.254.169.254/latest/meta-data/",
+        "https://evil.com/steal.parquet",
+        "gopher://127.0.0.1:6379/_INFO",
+        "s3://169.254.169.254/bucket/file.parquet",
+        "s3://localhost/file.parquet",
+        "s3://metadata.google.internal/computeMetadata/v1/",
+        "s3://my-lake/../../etc/passwd",
+        "s3://my-lake/%2e%2e/secret.parquet",
+        "s3://my-lake/bad\0null.parquet",
+        &format!("file://{}/good\0.parquet", sandbox.display()),
+    ];
+    for uri in bad_uris {
+        assert!(
+            policy.resolve_location(uri).is_err(),
+            "security resolver MUST reject unsafe URI: {uri}"
+        );
+    }
+
+    // 2. Symlink escapes (both leaf symlink AND intermediate directory symlink)!
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let leaf_escape = sandbox.join("escape_leaf.parquet");
+        symlink(&secret_file, &leaf_escape).unwrap();
+        assert!(
+            scanner
+                .scan(
+                    &format!("file://{}", leaf_escape.display()),
+                    &ExternalScanOptions::full()
+                )
+                .is_err(),
+            "leaf symlink escape outside allowed_local_roots MUST fail closed!"
+        );
+
+        let dir_escape = sandbox.join("escape_dir");
+        symlink(&outside, &dir_escape).unwrap();
+        assert!(
+            scanner
+                .scan(
+                    &format!("file://{}/secret.parquet", dir_escape.display()),
+                    &ExternalScanOptions::full()
+                )
+                .is_err(),
+            "intermediate directory symlink escape MUST fail closed!"
+        );
+        // Even scanning the sandbox root directory must fail closed when a symlink is present!
+        assert!(
+            scanner
+                .scan(
+                    &format!("file://{}", sandbox.display()),
+                    &ExternalScanOptions::full()
+                )
+                .is_err(),
+            "directory walk MUST refuse symlink inside sandbox!"
+        );
+        let _ = fs::remove_file(&leaf_escape);
+        let _ = fs::remove_file(&dir_escape);
+    }
+
+    // 3. Anti-DoS caps (`max_rows_per_scan`, `max_files_per_scan`, `max_scan_bytes`)!
+    // `good.parquet` has 150 rows.
+    let cap_rows_scanner =
+        ExternalParquetScanner::new(policy.clone().with_max_rows_per_scan(50));
+    let err_rows = cap_rows_scanner
+        .scan(
+            &format!("file://{}", good_file.display()),
+            &ExternalScanOptions::full(),
+        )
+        .unwrap_err();
+    assert!(
+        matches!(err_rows, DbError::PayloadTooLarge(_)),
+        "max_rows_per_scan violation must return PayloadTooLarge, got {err_rows:?}"
+    );
+
+    let cap_bytes_scanner = ExternalParquetScanner::new(policy.clone().with_max_scan_bytes(128));
+    let err_bytes = cap_bytes_scanner
+        .scan(
+            &format!("file://{}", good_file.display()),
+            &ExternalScanOptions::full(),
+        )
+        .unwrap_err();
+    assert!(
+        matches!(err_bytes, DbError::PayloadTooLarge(_)),
+        "max_scan_bytes violation must return PayloadTooLarge, got {err_bytes:?}"
+    );
+
+    let multi_dir = sandbox.join("many_files");
+    fs::create_dir_all(&multi_dir).unwrap();
+    for i in 0..4 {
+        fs::write(multi_dir.join(format!("part-{i}.parquet")), &valid_pq).unwrap();
+    }
+    let cap_files_scanner =
+        ExternalParquetScanner::new(policy.clone().with_max_files_per_scan(2));
+    let err_files = cap_files_scanner
+        .scan(
+            &format!("file://{}", multi_dir.display()),
+            &ExternalScanOptions::full(),
+        )
+        .unwrap_err();
+    assert!(
+        matches!(err_files, DbError::PayloadTooLarge(_)),
+        "max_files_per_scan violation must return PayloadTooLarge, got {err_files:?}"
+    );
+
+    // 4. KMS TDE Encrypted `TEXT01` Catalog — Zero Plaintext, 0600 Perms, CRC32C, Downgrade & Tenant Isolation!
+    let key_ring = KeyRing::new(1, [0xA5u8; 32]);
+    let catalog = Arc::new(ExternalTableCatalog::open(&cat_dir, Some(key_ring.clone())).unwrap());
+
+    let s3_policy = ExternalAccessPolicy::with_local_root(&sandbox);
+    catalog
+        .register_table(
+            "tenant_alpha",
+            "ultra_secret_lake_table",
+            ExternalTableFormat::Parquet,
+            &format!("file://{}", good_file.display()),
+            &s3_policy,
+            BTreeMap::new(),
+        )
+        .unwrap();
+
+    // Cross-tenant isolation checks!
+    let err_get = catalog
+        .get_table("tenant_beta", false, "tenant_alpha", "ultra_secret_lake_table")
+        .unwrap_err();
+    assert!(matches!(err_get, DbError::PermissionDenied(_)));
+
+    let err_resolve = catalog
+        .resolve_table("tenant_beta", false, "ultra_secret_lake_table")
+        .unwrap_err();
+    assert!(matches!(err_resolve, DbError::PermissionDenied(_)));
+
+    let err_drop = catalog
+        .drop_table("tenant_beta", false, "tenant_alpha", "ultra_secret_lake_table")
+        .unwrap_err();
+    assert!(matches!(err_drop, DbError::PermissionDenied(_)));
+
+    assert!(
+        catalog.list_tables("tenant_beta", false).unwrap().is_empty(),
+        "tenant_beta must see 0 tables from tenant_alpha"
+    );
+    assert_eq!(
+        catalog.list_tables("tenant_alpha", false).unwrap().len(),
+        1
+    );
+
+    // FederatedLakeExecutor also enforces cross-tenant catalog denial!
+    let exec = FederatedLakeExecutor::new(s3_policy.clone()).with_catalog(Arc::clone(&catalog));
+    let err_scan = exec
+        .scan_catalog_table(
+            "tenant_beta",
+            false,
+            "ultra_secret_lake_table",
+            &ExternalTimeTravel::Latest,
+            &ExternalScanOptions::full(),
+        )
+        .unwrap_err();
+    assert!(matches!(err_scan, DbError::PermissionDenied(_)));
+
+    // Inspect raw `TEXT01` file on disk: magic, 0600 perms, ZERO plaintext!
+    let cat_path = catalog.catalog_path().to_path_buf();
+    let raw_bytes = fs::read(&cat_path).unwrap();
+    assert_eq!(
+        &raw_bytes[0..6],
+        EXTERNAL_CATALOG_MAGIC,
+        "catalog must start with TEXT01 magic"
+    );
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(&cat_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(
+            mode, 0o600,
+            "TEXT01 catalog file must have strict 0600 permissions"
+        );
+    }
+
+    let raw_lossy = String::from_utf8_lossy(&raw_bytes);
+    for forbidden in [
+        "ultra_secret_lake_table",
+        "tenant_alpha",
+        "good.parquet",
+        "sandbox",
+    ] {
+        assert!(
+            !raw_lossy.contains(forbidden),
+            "KMS TDE TEXT01 catalog leaked plaintext substring '{forbidden}' on disk!"
+        );
+    }
+
+    // Reopen with valid KeyRing succeeds!
+    drop(exec);
+    drop(catalog);
+    let reopened = ExternalTableCatalog::open(&cat_dir, Some(key_ring.clone())).unwrap();
+    let entry = reopened
+        .resolve_table("tenant_alpha", false, "ultra_secret_lake_table")
+        .unwrap();
+    assert_eq!(entry.name, "ultra_secret_lake_table");
+    assert_eq!(entry.tenant_id, "tenant_alpha");
+
+    // Reopen with NO KeyRing fails closed with PermissionDenied!
+    let err_no_key = ExternalTableCatalog::open(&cat_dir, None).err().unwrap();
+    assert!(matches!(err_no_key, DbError::PermissionDenied(_)));
+
+    // Reopen with WRONG KeyRing fails closed!
+    let wrong_kr = KeyRing::new(1, [0x11u8; 32]);
+    assert!(ExternalTableCatalog::open(&cat_dir, Some(wrong_kr)).is_err());
+
+    // Tamper 1 bit -> fails closed with CRC32C Corruption!
+    let mut tampered = raw_bytes.clone();
+    let mid = tampered.len() / 2;
+    tampered[mid] ^= 0x01;
+    let tampered_path = tmp.path().join("tampered.text01");
+    fs::write(&tampered_path, &tampered).unwrap();
+    let err_crc = ExternalTableCatalog::open(&tampered_path, Some(key_ring.clone()))
+        .err()
+        .unwrap();
+    assert!(matches!(err_crc, DbError::Corruption(_)));
+
+    // Downgrade attack: plaintext TEXT01 catalog MUST be rejected when KeyRing is configured!
+    let plain_dir = tmp.path().join("plain_cat");
+    let plain_cat = ExternalTableCatalog::open(&plain_dir, None).unwrap();
+    plain_cat
+        .register_table(
+            "tenant_alpha",
+            "plain_tbl",
+            ExternalTableFormat::Parquet,
+            &format!("file://{}", good_file.display()),
+            &s3_policy,
+            BTreeMap::new(),
+        )
+        .unwrap();
+    drop(plain_cat);
+    let err_downgrade = ExternalTableCatalog::open(&plain_dir, Some(key_ring))
+        .err()
+        .unwrap();
+    assert!(
+        matches!(err_downgrade, DbError::Corruption(_)),
+        "plaintext TEXT01 downgrade MUST be rejected when KeyRing is configured, got {err_downgrade:?}"
+    );
+}
+
+// =============================================================================
+// TEST 5: LocalFsObjectStore Mount, Zero-Match Pruning, Partition-Only Proj & Null/UInt/String Stats
+// =============================================================================
+
+#[test]
+fn test_local_fs_mount_null_stats_zero_match_and_partition_only_proj() {
+    let tmp = TempDirGuard::new("localfs_mount_edge");
+    let obj_root = tmp.path().join("mock_s3_disk");
+    let local_store: Arc<dyn ObjectStore> = Arc::new(LocalFsObjectStore::new(&obj_root).unwrap());
+
+    for (idx, dt) in ["2026-12-01", "2026-12-02", "2026-12-03"].iter().enumerate() {
+        let pq = write_20col_multi_rg_parquet((idx as i64) * 10_000, 4, 50, dt, "eu");
+        local_store
+            .put(&format!("warehouse/dt={dt}/region=eu/part-0.parquet"), &pq)
+            .unwrap();
+    }
+
+    let policy = ExternalAccessPolicy::fail_closed()
+        .mount_s3_bucket("disk-lake", Arc::clone(&local_store))
+        .with_allowed_buckets(["disk-lake"]);
+    let scanner = ExternalParquetScanner::new(policy.clone());
+
+    // 1. LocalFsObjectStore S3 mount + UInt32 & String min/max row-group pruning!
+    let full = scanner
+        .scan("s3://disk-lake/warehouse", &ExternalScanOptions::full())
+        .unwrap();
+    assert_eq!(full.rows.len(), 600);
+    let col_idx = |name: &str| full.columns.iter().position(|c| c == name).unwrap();
+
+    // Predicate on String (`trace_id`) + `IsNotNull("category")` + `Ne`!
+    let pred = ExternalPredicate::And(vec![
+        ExternalPredicate::Eq("dt".into(), JsonValue::String("2026-12-02".into())),
+        ExternalPredicate::Between(
+            "trace_id".into(),
+            JsonValue::String("tr-2026-12-02-eu-010100".into()),
+            JsonValue::String("tr-2026-12-02-eu-010149".into()),
+        ),
+        ExternalPredicate::IsNotNull("category".into()),
+    ]);
+    let res = scanner
+        .scan(
+            "s3://disk-lake/warehouse",
+            &ExternalScanOptions::full()
+                .with_projection(["id", "trace_id", "category"])
+                .with_predicate(pred),
+        )
+        .unwrap();
+    assert_eq!(res.stats.files_pruned_by_partition, 2);
+    assert_eq!(
+        res.stats.row_groups_pruned, 3,
+        "String trace_id min/max stats must prune 3 of 4 row groups!"
+    );
+    let expected: Vec<Vec<JsonValue>> = full
+        .rows
+        .iter()
+        .filter(|r| {
+            r[col_idx("dt")].as_str() == Some("2026-12-02")
+                && (10100..=10149).contains(&r[col_idx("id")].as_i64().unwrap())
+                && r[col_idx("category")] != JsonValue::Null
+        })
+        .map(|r| {
+            vec![
+                r[col_idx("id")].clone(),
+                r[col_idx("trace_id")].clone(),
+                r[col_idx("category")].clone(),
+            ]
+        })
+        .collect();
+    assert_eq!(res.rows, expected);
+
+    // 2. Partition-only projection (`["dt", "region"]`) -> zero physical column chunks decoded!
+    let part_only = scanner
+        .scan(
+            "s3://disk-lake/warehouse",
+            &ExternalScanOptions::full().with_projection(["dt", "region"]),
+        )
+        .unwrap();
+    assert_eq!(part_only.columns, vec!["dt", "region"]);
+    assert_eq!(part_only.rows.len(), 600);
+
+    // 3. Zero-match partition pruning (0 files opened!) & zero-match row-group stats pruning!
+    let zero_part = scanner
+        .scan(
+            "s3://disk-lake/warehouse",
+            &ExternalScanOptions::full()
+                .with_predicate(ExternalPredicate::Eq("dt".into(), JsonValue::String("2099-01-01".into()))),
+        )
+        .unwrap();
+    assert_eq!(zero_part.rows.len(), 0);
+    assert_eq!(zero_part.stats.files_pruned_by_partition, 3);
+    assert_eq!(zero_part.stats.files_scanned, 0);
+    assert_eq!(zero_part.stats.bytes_read, 0);
+
+    let zero_stats = scanner
+        .scan(
+            "s3://disk-lake/warehouse",
+            &ExternalScanOptions::full()
+                .with_predicate(ExternalPredicate::Gt("id".into(), JsonValue::Int(999_999_999))),
+        )
+        .unwrap();
+    assert_eq!(zero_stats.rows.len(), 0);
+    assert_eq!(zero_stats.stats.files_pruned_by_stats, 3);
+    assert_eq!(zero_stats.stats.row_groups_pruned, 12);
+    assert_eq!(zero_stats.columns.len(), 22);
+
+    // 4. Disallowed bucket rejected by `allowed_buckets`!
+    let err_bucket = scanner
+        .scan("s3://other-bucket/warehouse", &ExternalScanOptions::full())
+        .unwrap_err();
+    assert!(matches!(err_bucket, DbError::PermissionDenied(_)));
+
+    // 5. Empty hot rows on FederatedLakeExecutor performs ZERO external I/O!
+    let exec = FederatedLakeExecutor::new(policy);
+    let empty_join = exec
+        .federated_join_with_hot_rows(
+            &["id".to_string()],
+            &[],
+            &FederatedJoinSpec::left_parquet("s3://disk-lake/warehouse", "id", "id")
+                .with_projection(["trace_id"]),
+        )
+        .unwrap();
+    assert!(empty_join.rows.is_empty());
+    assert_eq!(empty_join.external_scan_stats.files_scanned, 0);
+    assert_eq!(empty_join.external_scan_stats.bytes_read, 0);
+}
+
+// =============================================================================
+// TEST 6: Adversarial Iceberg Manifest Escape & Federated Join Output Cap
+// =============================================================================
+
+#[test]
+fn test_adversarial_iceberg_manifest_escape_and_join_caps() {
+    let tmp = TempDirGuard::new("iceberg_escape");
+    let sandbox = tmp.path().join("sandbox");
+    let tbl_a = sandbox.join("tenant_a_tbl");
+    let tbl_b = sandbox.join("tenant_b_secret");
+    fs::create_dir_all(&sandbox).unwrap();
+
+    let cols = vec!["k".to_string(), "v".to_string()];
+    let rows_a = vec![vec![JsonValue::String("a".into()), JsonValue::Int(1)]];
+    let rows_b = vec![vec![JsonValue::String("secret".into()), JsonValue::Int(999)]];
+    let rep_a = export_iceberg_v2_local(&tbl_a, "tbl_a", &cols, &rows_a).unwrap();
+    let rep_b = export_iceberg_v2_local(&tbl_b, "tbl_b", &cols, &rows_b).unwrap();
+
+    // Tamper tenant_a's v1.metadata.json so its `manifest-list` points across to tenant_b's manifest-list!
+    let meta_raw = fs::read_to_string(&rep_a.metadata_path).unwrap();
+    let tampered_meta = meta_raw.replace(
+        &format!("file://{}", rep_a.manifest_list_path),
+        &format!("file://{}", rep_b.manifest_list_path),
+    );
+    assert_ne!(meta_raw, tampered_meta);
+    fs::write(&rep_a.metadata_path, tampered_meta).unwrap();
+
+    // Even though BOTH tbl_a and tbl_b are inside `sandbox`, `ExternalIcebergScanner` pins
+    // every manifest/data artifact strictly inside `tbl_a` -> cross-table manifest escape MUST fail!
+    let policy = ExternalAccessPolicy::with_local_root(&sandbox);
+    let ice_scanner = ExternalIcebergScanner::new(policy.clone());
+    let err = ice_scanner
+        .scan_latest(&format!("file://{}", tbl_a.display()), &ExternalScanOptions::full())
+        .unwrap_err();
+    assert!(
+        matches!(err, DbError::PermissionDenied(_)),
+        "cross-table Iceberg manifest escape MUST fail closed with PermissionDenied, got {err:?}"
+    );
+
+    // Federated join Cartesian explosion DoS cap (`max_output_rows`)!
+    let dup_pq = sandbox.join("dup.parquet");
+    let dup_bytes = write_20col_multi_rg_parquet(0, 1, 20, "2026-12-07", "us");
+    fs::write(&dup_pq, dup_bytes).unwrap();
+    let hot_rows: Vec<Vec<JsonValue>> = (0..10)
+        .map(|_| vec![JsonValue::Bool(true)])
+        .collect();
+    let exec = FederatedLakeExecutor::new(policy);
+    let err_cap = exec
+        .federated_join_with_hot_rows(
+            &["flag".to_string()],
+            &hot_rows,
+            &FederatedJoinSpec::inner_parquet(
+                format!("file://{}", dup_pq.display()),
+                "flag",
+                "passed",
+            )
+            .with_max_output_rows(15),
+        )
+        .unwrap_err();
+    assert!(
+        matches!(err_cap, DbError::PayloadTooLarge(_)),
+        "federated join exceeding max_output_rows must fail closed with PayloadTooLarge, got {err_cap:?}"
+    );
+}

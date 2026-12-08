@@ -1,0 +1,578 @@
+//! Hot / Warm / Cold / Sequential Tape (`.ttape`) Storage Tiering & Retention TTL Engine.
+//!
+//! Inspired by ClickHouse Storage Policies (`TTL ... TO VOLUME 'cold' / TO DISK 's3' / DELETE`)
+//! and WORM cold-tape archival systems (Glacier Deep Archive / LTO sequential containers).
+
+use std::collections::BTreeMap;
+use std::fs::{self, File};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+use crate::codec::json::{self, JsonValue};
+use crate::codec::{lz4, varint};
+use crate::crypto::blake3;
+use crate::crypto::crc32c::crc32c;
+use crate::error::{DbError, Result};
+use crate::model::ids::{now_unix_nanos, Hash256};
+
+const TTAPE_MAGIC: &[u8; 4] = b"TTAP";
+const TTAPE_VERSION: u32 = 1;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StorageTier {
+    Hot,
+    Warm,
+    Cold,
+    ArchiveTape,
+    Expired,
+}
+
+impl StorageTier {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            StorageTier::Hot => "HOT",
+            StorageTier::Warm => "WARM",
+            StorageTier::Cold => "COLD",
+            StorageTier::ArchiveTape => "ARCHIVE_TAPE",
+            StorageTier::Expired => "EXPIRED",
+        }
+    }
+
+    pub fn from_str_loose(s: &str) -> Self {
+        match s.trim().to_ascii_uppercase().as_str() {
+            "HOT" => StorageTier::Hot,
+            "WARM" => StorageTier::Warm,
+            "COLD" => StorageTier::Cold,
+            "ARCHIVE_TAPE" | "TAPE" | "GLACIER" => StorageTier::ArchiveTape,
+            "EXPIRED" => StorageTier::Expired,
+            _ => StorageTier::Hot,
+        }
+    }
+}
+
+/// Configurable data retention & automated Hot -> Warm -> Cold -> Tape -> Expire lifecycle policy.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RetentionPolicy {
+    pub policy_id: String,
+    pub warm_after_secs: Option<u64>,
+    pub cold_after_secs: Option<u64>,
+    pub tape_after_secs: Option<u64>,
+    pub expire_after_secs: Option<u64>,
+    pub keep_eval_scores_forever: bool,
+    pub created_ns: u64,
+}
+
+impl Default for RetentionPolicy {
+    fn default() -> Self {
+        Self {
+            policy_id: "default_retention".into(),
+            warm_after_secs: Some(7 * 86_400),        // 7 days -> Warm
+            cold_after_secs: Some(30 * 86_400),       // 30 days -> Cold Object Store
+            tape_after_secs: Some(180 * 86_400),      // 180 days -> Sequential .ttape Archive
+            expire_after_secs: Some(365 * 86_400),    // 365 days -> TTL Expiration
+            keep_eval_scores_forever: true,
+            created_ns: now_unix_nanos(),
+        }
+    }
+}
+
+impl RetentionPolicy {
+    pub fn evaluate_tier(&self, age_secs: u64) -> StorageTier {
+        if let Some(exp) = self.expire_after_secs
+            && age_secs >= exp {
+                return StorageTier::Expired;
+            }
+        if let Some(tape) = self.tape_after_secs
+            && age_secs >= tape {
+                return StorageTier::ArchiveTape;
+            }
+        if let Some(cold) = self.cold_after_secs
+            && age_secs >= cold {
+                return StorageTier::Cold;
+            }
+        if let Some(warm) = self.warm_after_secs
+            && age_secs >= warm {
+                return StorageTier::Warm;
+            }
+        StorageTier::Hot
+    }
+
+    pub fn to_json(&self) -> JsonValue {
+        let mut m = BTreeMap::new();
+        m.insert("policy_id".into(), JsonValue::String(self.policy_id.clone()));
+        if let Some(v) = self.warm_after_secs {
+            m.insert("warm_after_secs".into(), JsonValue::Int(v as i64));
+        }
+        if let Some(v) = self.cold_after_secs {
+            m.insert("cold_after_secs".into(), JsonValue::Int(v as i64));
+        }
+        if let Some(v) = self.tape_after_secs {
+            m.insert("tape_after_secs".into(), JsonValue::Int(v as i64));
+        }
+        if let Some(v) = self.expire_after_secs {
+            m.insert("expire_after_secs".into(), JsonValue::Int(v as i64));
+        }
+        m.insert(
+            "keep_eval_scores_forever".into(),
+            JsonValue::Bool(self.keep_eval_scores_forever),
+        );
+        m.insert("created_ns".into(), JsonValue::Int(self.created_ns as i64));
+        JsonValue::Object(m)
+    }
+
+    pub fn from_json(v: &JsonValue) -> Result<Self> {
+        Ok(Self {
+            policy_id: v
+                .get("policy_id")
+                .and_then(|x| x.as_str())
+                .unwrap_or("default_retention")
+                .to_string(),
+            warm_after_secs: v.get("warm_after_secs").and_then(|x| x.as_u64()),
+            cold_after_secs: v.get("cold_after_secs").and_then(|x| x.as_u64()),
+            tape_after_secs: v.get("tape_after_secs").and_then(|x| x.as_u64()),
+            expire_after_secs: v.get("expire_after_secs").and_then(|x| x.as_u64()),
+            keep_eval_scores_forever: v
+                .get("keep_eval_scores_forever")
+                .and_then(|x| x.as_bool())
+                .unwrap_or(true),
+            created_ns: v
+                .get("created_ns")
+                .and_then(|x| x.as_u64())
+                .unwrap_or_else(now_unix_nanos),
+        })
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct SegmentTierRecord {
+    pub segment_id: u64,
+    pub file_name: String,
+    pub tier: StorageTier,
+    pub min_start_ns: u64,
+    pub max_start_ns: u64,
+    pub size_bytes: u64,
+    pub row_count: u32,
+    pub cold_key: Option<String>,
+    pub tape_path: Option<String>,
+    pub updated_ns: u64,
+}
+
+impl SegmentTierRecord {
+    pub fn to_json(&self) -> JsonValue {
+        let mut m = BTreeMap::new();
+        m.insert("segment_id".into(), JsonValue::Int(self.segment_id as i64));
+        m.insert("file_name".into(), JsonValue::String(self.file_name.clone()));
+        m.insert("tier".into(), JsonValue::String(self.tier.as_str().into()));
+        m.insert("min_start_ns".into(), JsonValue::Int(self.min_start_ns as i64));
+        m.insert("max_start_ns".into(), JsonValue::Int(self.max_start_ns as i64));
+        m.insert("size_bytes".into(), JsonValue::Int(self.size_bytes as i64));
+        m.insert("row_count".into(), JsonValue::Int(self.row_count as i64));
+        if let Some(ref k) = self.cold_key {
+            m.insert("cold_key".into(), JsonValue::String(k.clone()));
+        }
+        if let Some(ref tp) = self.tape_path {
+            m.insert("tape_path".into(), JsonValue::String(tp.clone()));
+        }
+        m.insert("updated_ns".into(), JsonValue::Int(self.updated_ns as i64));
+        JsonValue::Object(m)
+    }
+
+    pub fn from_json(v: &JsonValue) -> Result<Self> {
+        Ok(Self {
+            segment_id: v.get("segment_id").and_then(|x| x.as_u64()).unwrap_or(0),
+            file_name: v
+                .get("file_name")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .to_string(),
+            tier: StorageTier::from_str_loose(
+                v.get("tier").and_then(|x| x.as_str()).unwrap_or("HOT"),
+            ),
+            min_start_ns: v.get("min_start_ns").and_then(|x| x.as_u64()).unwrap_or(0),
+            max_start_ns: v.get("max_start_ns").and_then(|x| x.as_u64()).unwrap_or(0),
+            size_bytes: v.get("size_bytes").and_then(|x| x.as_u64()).unwrap_or(0),
+            row_count: v.get("row_count").and_then(|x| x.as_u64()).unwrap_or(0) as u32,
+            cold_key: v
+                .get("cold_key")
+                .and_then(|x| x.as_str())
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string()),
+            tape_path: v
+                .get("tape_path")
+                .and_then(|x| x.as_str())
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string()),
+            updated_ns: v.get("updated_ns").and_then(|x| x.as_u64()).unwrap_or(0),
+        })
+    }
+}
+
+/// Persistent `TIER_MANIFEST` manager tracking Hot/Warm/Cold/Tape placement of segments.
+pub struct TierManager {
+    manifest_path: PathBuf,
+    pub policy: RetentionPolicy,
+    pub records: BTreeMap<u64, SegmentTierRecord>,
+}
+
+impl TierManager {
+    pub fn open(data_dir: impl AsRef<Path>) -> Result<Self> {
+        let dir = data_dir.as_ref();
+        fs::create_dir_all(dir)?;
+        let manifest_path = dir.join("TIER_MANIFEST.json");
+        let mut policy = RetentionPolicy::default();
+        let mut records = BTreeMap::new();
+
+        if manifest_path.exists() {
+            let txt = fs::read_to_string(&manifest_path)?;
+            let v = json::parse(&txt).map_err(|e| {
+                DbError::Corruption(format!(
+                    "corrupt TIER_MANIFEST.json (refusing silent reset to default policy): {e}"
+                ))
+            })?;
+            if let Some(p) = v.get("policy") {
+                policy = RetentionPolicy::from_json(p)?;
+            }
+            if let Some(arr) = v.get("records").and_then(|x| x.as_array()) {
+                for item in arr {
+                    let rec = SegmentTierRecord::from_json(item)?;
+                    records.insert(rec.segment_id, rec);
+                }
+            }
+        }
+
+        Ok(Self {
+            manifest_path,
+            policy,
+            records,
+        })
+    }
+
+    pub fn save(&self) -> Result<()> {
+        let mut root = BTreeMap::new();
+        root.insert("policy".into(), self.policy.to_json());
+        root.insert(
+            "records".into(),
+            JsonValue::Array(self.records.values().map(|r| r.to_json()).collect()),
+        );
+        let bytes = JsonValue::Object(root).to_canonical_string().into_bytes();
+        let tmp = self.manifest_path.with_extension("json.tmp");
+        {
+            let mut f = File::create(&tmp)?;
+            f.write_all(&bytes)?;
+            f.sync_data()?;
+        }
+        fs::rename(&tmp, &self.manifest_path)?;
+        if let Some(parent) = self.manifest_path.parent() {
+            File::open(parent)?.sync_all()?;
+        }
+        Ok(())
+    }
+
+    pub fn register_hot_segment(
+        &mut self,
+        segment_id: u64,
+        file_name: String,
+        min_start_ns: u64,
+        max_start_ns: u64,
+        size_bytes: u64,
+        row_count: u32,
+    ) {
+        self.records.entry(segment_id).or_insert(SegmentTierRecord {
+            segment_id,
+            file_name,
+            tier: StorageTier::Hot,
+            min_start_ns,
+            max_start_ns,
+            size_bytes,
+            row_count,
+            cold_key: None,
+            tape_path: None,
+            updated_ns: now_unix_nanos(),
+        });
+    }
+}
+
+/// Summary report returned after writing, verifying, or restoring a `.ttape` sequential archive.
+#[derive(Debug, Clone)]
+pub struct TapeArchiveReport {
+    pub tape_path: String,
+    pub entries_count: usize,
+    pub total_raw_bytes: u64,
+    pub total_tape_bytes: u64,
+    pub blake3_verified: usize,
+    pub healthy: bool,
+    pub entry_names: Vec<String>,
+}
+
+impl TapeArchiveReport {
+    pub fn to_json(&self) -> JsonValue {
+        let mut m = BTreeMap::new();
+        m.insert("tape_path".into(), JsonValue::String(self.tape_path.clone()));
+        m.insert("entries_count".into(), JsonValue::Int(self.entries_count as i64));
+        m.insert(
+            "total_raw_bytes".into(),
+            JsonValue::Int(self.total_raw_bytes as i64),
+        );
+        m.insert(
+            "total_tape_bytes".into(),
+            JsonValue::Int(self.total_tape_bytes as i64),
+        );
+        m.insert(
+            "compression_ratio".into(),
+            JsonValue::Float(self.total_raw_bytes as f64 / self.total_tape_bytes.max(1) as f64),
+        );
+        m.insert(
+            "blake3_verified".into(),
+            JsonValue::Int(self.blake3_verified as i64),
+        );
+        m.insert("healthy".into(), JsonValue::Bool(self.healthy));
+        m.insert(
+            "entries".into(),
+            JsonValue::Array(
+                self.entry_names
+                    .iter()
+                    .map(|n| JsonValue::String(n.clone()))
+                    .collect(),
+            ),
+        );
+        JsonValue::Object(m)
+    }
+}
+
+/// Write a WORM sequential `.ttape` cold-archive container from `(relative_path, raw_bytes)` entries.
+/// Format:
+///   [Magic "TTAP" 4B][Version u32][EntryCount u64]
+///   For each entry:
+///     [PathLen varint][Path UTF-8][BLAKE3 32B][RawLen u64][CompLen u32][LZ4 Payload][EntryCRC32C u32]
+///   [FullTapeCRC32C u32][Magic "TTAP" 4B]
+pub fn write_tape_archive(
+    tape_path: impl AsRef<Path>,
+    entries: &[(String, Vec<u8>)],
+) -> Result<TapeArchiveReport> {
+    let path = tape_path.as_ref();
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+
+    let mut buf = Vec::new();
+    buf.extend_from_slice(TTAPE_MAGIC);
+    buf.extend_from_slice(&TTAPE_VERSION.to_le_bytes());
+    buf.extend_from_slice(&(entries.len() as u64).to_le_bytes());
+
+    let mut total_raw = 0u64;
+    let mut names = Vec::with_capacity(entries.len());
+
+    for (rel_path, raw) in entries {
+        total_raw += raw.len() as u64;
+        names.push(rel_path.clone());
+
+        let digest = blake3::hash(raw);
+        let comp = lz4::compress(raw);
+
+        let entry_start = buf.len();
+        varint::encode_u64(rel_path.len() as u64, &mut buf);
+        buf.extend_from_slice(rel_path.as_bytes());
+        buf.extend_from_slice(&digest);
+        buf.extend_from_slice(&(raw.len() as u64).to_le_bytes());
+        buf.extend_from_slice(&(comp.len() as u32).to_le_bytes());
+        buf.extend_from_slice(&comp);
+        let entry_crc = crc32c(&buf[entry_start..]);
+        buf.extend_from_slice(&entry_crc.to_le_bytes());
+    }
+
+    let full_crc = crc32c(&buf);
+    buf.extend_from_slice(&full_crc.to_le_bytes());
+    buf.extend_from_slice(TTAPE_MAGIC);
+
+    let tmp = path.with_extension("ttape.tmp");
+    {
+        let mut f = File::create(&tmp)?;
+        f.write_all(&buf)?;
+        f.sync_data()?;
+    }
+    fs::rename(&tmp, path)?;
+    if let Some(parent) = path.parent()
+        && let Ok(df) = File::open(parent)
+    {
+        df.sync_all()?;
+    }
+
+    Ok(TapeArchiveReport {
+        tape_path: path.to_string_lossy().into_owned(),
+        entries_count: entries.len(),
+        total_raw_bytes: total_raw,
+        total_tape_bytes: buf.len() as u64,
+        blake3_verified: entries.len(),
+        healthy: true,
+        entry_names: names,
+    })
+}
+
+pub type TapeEntries = Vec<(String, Vec<u8>)>;
+
+/// Read, verify every entry's CRC32C + BLAKE3-256 hash, and return decoded `(rel_path, raw_bytes)`.
+pub fn read_and_verify_tape_archive(
+    tape_path: impl AsRef<Path>,
+) -> Result<(TapeArchiveReport, TapeEntries)> {
+    let path = tape_path.as_ref();
+    let data = fs::read(path)?;
+    if data.len() < 24 || &data[0..4] != TTAPE_MAGIC || &data[data.len() - 4..] != TTAPE_MAGIC {
+        return Err(DbError::Corruption("invalid .ttape magic header/footer".into()));
+    }
+    let ver = u32::from_le_bytes(data[4..8].try_into().unwrap());
+    if ver != TTAPE_VERSION {
+        return Err(DbError::Corruption(format!("unsupported .ttape version {ver}")));
+    }
+    let stored_full_crc =
+        u32::from_le_bytes(data[data.len() - 8..data.len() - 4].try_into().unwrap());
+    let payload_end = data.len() - 8;
+    if crc32c(&data[..payload_end]) != stored_full_crc {
+        return Err(DbError::Corruption("full-tape CRC32C mismatch in .ttape".into()));
+    }
+
+    let entry_count = u64::from_le_bytes(data[8..16].try_into().unwrap()) as usize;
+    if entry_count > 1_000_000 {
+        return Err(DbError::Corruption("excessive .ttape entry count".into()));
+    }
+    let mut pos = 16usize;
+    let mut out = Vec::with_capacity(entry_count.min(4096));
+    let mut total_raw = 0u64;
+    let mut names = Vec::with_capacity(entry_count.min(4096));
+
+    for _ in 0..entry_count {
+        let entry_start = pos;
+        let plen = varint::decode_u64(&data[..payload_end], &mut pos)? as usize;
+        let p_end = pos
+            .checked_add(plen)
+            .ok_or_else(|| DbError::Corruption("tape path overflow".into()))?;
+        if p_end + 32 + 8 + 4 > payload_end {
+            return Err(DbError::Corruption("truncated .ttape entry header".into()));
+        }
+        let rel_path = String::from_utf8(data[pos..p_end].to_vec())
+            .map_err(|e| DbError::Corruption(e.to_string()))?;
+        pos = p_end;
+
+        let mut expected_hash = [0u8; 32];
+        expected_hash.copy_from_slice(&data[pos..pos + 32]);
+        pos += 32;
+
+        let raw_len = u64::from_le_bytes(data[pos..pos + 8].try_into().unwrap()) as usize;
+        pos += 8;
+        let comp_len = u32::from_le_bytes(data[pos..pos + 4].try_into().unwrap()) as usize;
+        pos += 4;
+
+        let c_end = pos
+            .checked_add(comp_len)
+            .ok_or_else(|| DbError::Corruption("tape comp_len overflow".into()))?;
+        if c_end + 4 > payload_end {
+            return Err(DbError::Corruption("truncated .ttape payload".into()));
+        }
+        let stored_entry_crc = u32::from_le_bytes(data[c_end..c_end + 4].try_into().unwrap());
+        if crc32c(&data[entry_start..c_end]) != stored_entry_crc {
+            return Err(DbError::Corruption(format!(
+                "per-entry CRC32C mismatch in .ttape for '{rel_path}'"
+            )));
+        }
+
+        let raw = lz4::decompress(&data[pos..c_end])?;
+        if raw.len() != raw_len {
+            return Err(DbError::Corruption(format!(
+                "raw length mismatch in .ttape for '{rel_path}'"
+            )));
+        }
+        let actual_hash = blake3::hash(&raw);
+        if actual_hash != expected_hash {
+            return Err(DbError::Corruption(format!(
+                "BLAKE3 hash mismatch in .ttape for '{rel_path}' (expected {}, got {})",
+                Hash256(expected_hash).to_hex(),
+                Hash256(actual_hash).to_hex()
+            )));
+        }
+        pos = c_end + 4;
+        total_raw += raw.len() as u64;
+        names.push(rel_path.clone());
+        out.push((rel_path, raw));
+    }
+
+    let report = TapeArchiveReport {
+        tape_path: path.to_string_lossy().into_owned(),
+        entries_count: out.len(),
+        total_raw_bytes: total_raw,
+        total_tape_bytes: data.len() as u64,
+        blake3_verified: out.len(),
+        healthy: true,
+        entry_names: names,
+    };
+    Ok((report, out))
+}
+
+/// Restore every verified entry from a `.ttape` archive back into `dst_dir` (preventing path traversal).
+pub fn restore_tape_archive(
+    tape_path: impl AsRef<Path>,
+    dst_dir: impl AsRef<Path>,
+) -> Result<TapeArchiveReport> {
+    let (report, entries) = read_and_verify_tape_archive(tape_path)?;
+    let base = dst_dir.as_ref();
+    fs::create_dir_all(base)?;
+    for (rel, raw) in entries {
+        if rel.contains("..") || rel.starts_with('/') || rel.starts_with('\\') {
+            return Err(DbError::Corruption(format!(
+                "unsafe path '{rel}' in .ttape archive"
+            )));
+        }
+        let full = base.join(&rel);
+        if let Some(p) = full.parent() {
+            fs::create_dir_all(p)?;
+        }
+        let tmp = full.with_extension("restore.tmp");
+        {
+            let mut f = File::create(&tmp)?;
+            f.write_all(&raw)?;
+            f.sync_data()?;
+        }
+        fs::rename(&tmp, &full)?;
+        if let Some(p) = full.parent() {
+            File::open(p)?.sync_all()?;
+        }
+    }
+    Ok(report)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::ids::SpanId;
+
+    #[test]
+    fn test_ttape_write_verify_tamper_and_restore() {
+        let dir = std::env::temp_dir().join(format!(
+            "trajectdb_tape_test_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let tape = dir.join("cold_2026.ttape");
+        let entries = vec![
+            ("segments/seg_00000001.tseg".into(), vec![42u8; 8192]),
+            ("chunks/pack_00000001.pak".into(), b"hello multimodal cold archive".repeat(200)),
+        ];
+        let rep = write_tape_archive(&tape, &entries).unwrap();
+        assert_eq!(rep.entries_count, 2);
+        assert!(rep.total_tape_bytes < rep.total_raw_bytes);
+
+        let restore_dir = dir.join("restored");
+        let r2 = restore_tape_archive(&tape, &restore_dir).unwrap();
+        assert_eq!(r2.blake3_verified, 2);
+        assert_eq!(
+            fs::read(restore_dir.join("segments/seg_00000001.tseg")).unwrap(),
+            vec![42u8; 8192]
+        );
+
+        // Corrupt 1 bit on tape -> MUST detect!
+        let mut bytes = fs::read(&tape).unwrap();
+        let mid = bytes.len() / 2;
+        bytes[mid] ^= 0x01;
+        fs::write(&tape, bytes).unwrap();
+        assert!(read_and_verify_tape_archive(&tape).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

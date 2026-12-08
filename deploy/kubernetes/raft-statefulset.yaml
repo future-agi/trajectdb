@@ -1,0 +1,164 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: trajectdb-raft
+  namespace: trajectdb
+  labels:
+    app: trajectdb-raft
+spec:
+  clusterIP: None
+  # Headless peer discovery requires DNS records for Raft bootstrap peers
+  publishNotReadyAddresses: true
+  selector:
+    app: trajectdb-raft
+  ports:
+    - name: raft-mtls
+      port: 7000
+      targetPort: 7000
+    - name: raft-topology
+      port: 7001
+      targetPort: 7001
+    - name: health
+      port: 8081
+      targetPort: 8081
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: trajectdb-raft
+  namespace: trajectdb
+spec:
+  serviceName: trajectdb-raft
+  replicas: 3
+  podManagementPolicy: Parallel
+  selector:
+    matchLabels:
+      app: trajectdb-raft
+  template:
+    metadata:
+      labels:
+        app: trajectdb-raft
+    spec:
+      serviceAccountName: trajectdb-sa
+      terminationGracePeriodSeconds: 30
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      affinity:
+        podAntiAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - labelSelector:
+                matchLabels:
+                  app: trajectdb-raft
+              topologyKey: kubernetes.io/hostname
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: topology.kubernetes.io/zone
+          whenUnsatisfiable: DoNotSchedule
+          labelSelector:
+            matchLabels:
+              app: trajectdb-raft
+      containers:
+        - name: raft
+          image: ghcr.io/future-agi/trajectdb:0.3.0
+          imagePullPolicy: IfNotPresent
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          envFrom:
+            - configMapRef:
+                name: trajectdb-config
+          env:
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+          args:
+            - raft
+            - --bind
+            - 0.0.0.0:7000
+            - --topology-bind
+            - 0.0.0.0:7001
+            - --health-bind
+            - 0.0.0.0:8081
+            - --data
+            - /raft-data
+            - --tls-cert
+            - /etc/trajectdb/raft-tls/$(POD_NAME).crt
+            - --tls-key
+            - /etc/trajectdb/raft-tls/$(POD_NAME).key
+            - --tls-client-ca
+            - /etc/trajectdb/raft-tls/ca.crt
+            - --peer-ca
+            - /etc/trajectdb/raft-tls/ca.crt
+            - --peer-client-cert
+            - /etc/trajectdb/raft-tls/$(POD_NAME).crt
+            - --peer-client-key
+            - /etc/trajectdb/raft-tls/$(POD_NAME).key
+            - --verify-peer-identity
+          ports:
+            - name: raft-mtls
+              containerPort: 7000
+            - name: raft-topology
+              containerPort: 7001
+            - name: health
+              containerPort: 8081
+          resources:
+            requests:
+              cpu: "500m"
+              memory: "512Mi"
+            limits:
+              cpu: "500m"
+              memory: "512Mi"
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: 8081
+            initialDelaySeconds: 3
+            periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 8081
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          volumeMounts:
+            - name: raft-data
+              mountPath: /raft-data
+            - name: raft-tls
+              mountPath: /etc/trajectdb/raft-tls
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: raft-tls
+          secret:
+            secretName: trajectdb-raft-tls
+        - name: tmp
+          emptyDir: {}
+  volumeClaimTemplates:
+    - metadata:
+        name: raft-data
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        storageClassName: fast-nvme
+        resources:
+          requests:
+            storage: 10Gi
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: trajectdb-raft-pdb
+  namespace: trajectdb
+spec:
+  minAvailable: 2
+  selector:
+    matchLabels:
+      app: trajectdb-raft

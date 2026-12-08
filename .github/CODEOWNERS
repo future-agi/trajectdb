@@ -1,0 +1,11 @@
+# Default code owners for TrajectDB
+* @nik13
+
+# Security, Cryptography, RBAC/RLS & Raft Control Plane
+/src/crypto/ @nik13
+/src/security/ @nik13
+/src/cluster/raft*.rs @nik13
+/deploy/ @nik13
+/.github/ @nik13
+/SECURITY.md @nik13
+/deny.toml @nik13

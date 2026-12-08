@@ -1,0 +1,18 @@
+# Grafana Dashboard Auto-Provisioning for TrajectDB Enterprise (v0.7)
+# Mount deploy/grafana/trajectdb-overview-dashboard.json into
+# /var/lib/grafana/dashboards/trajectdb/ (or override via TRAJECTDB_DASHBOARD_PATH).
+apiVersion: 1
+
+providers:
+  - name: TrajectDB Enterprise Dashboards
+    orgId: 1
+    folder: TrajectDB
+    folderUid: trajectdb-observability
+    type: file
+    disableDeletion: false
+    editable: true
+    updateIntervalSeconds: 30
+    allowUiUpdates: true
+    options:
+      path: ${TRAJECTDB_DASHBOARD_PATH:-/var/lib/grafana/dashboards/trajectdb}
+      foldersFromFilesStructure: false

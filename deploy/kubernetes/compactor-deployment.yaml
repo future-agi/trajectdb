@@ -1,0 +1,159 @@
+# Stateless S3 Compactor Service (exposes internal port 8081 for Prometheus ServiceMonitor scraping)
+apiVersion: v1
+kind: Service
+metadata:
+  name: trajectdb-compactor
+  namespace: trajectdb
+  labels:
+    app: trajectdb-compactor
+spec:
+  clusterIP: None
+  selector:
+    app: trajectdb-compactor
+  ports:
+    - name: health
+      port: 8081
+      targetPort: 8081
+---
+# Stateless S3 Compactor Deployment (safe concurrent CAS compaction + deferred GC + manifest pruning)
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: trajectdb-compactor
+  namespace: trajectdb
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: trajectdb-compactor
+  template:
+    metadata:
+      labels:
+        app: trajectdb-compactor
+    spec:
+      serviceAccountName: trajectdb-sa
+      terminationGracePeriodSeconds: 60
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: compactor
+          image: ghcr.io/future-agi/trajectdb:0.3.0
+          imagePullPolicy: IfNotPresent
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          envFrom:
+            - configMapRef:
+                name: trajectdb-config
+            - secretRef:
+                name: trajectdb-s3-creds
+          env:
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+          args:
+            - compactor
+            - --worker-id
+            - $(POD_NAME)
+            - --scratch-dir
+            - /scratch
+            - --kms-key-file
+            - /etc/trajectdb/kms/kms-keys
+            - --health-bind
+            - 0.0.0.0:8081
+          ports:
+            - name: health
+              containerPort: 8081
+          resources:
+            requests:
+              cpu: "2"
+              memory: "4Gi"
+            limits:
+              cpu: "2"
+              memory: "4Gi"
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: 8081
+            initialDelaySeconds: 3
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 8081
+            initialDelaySeconds: 5
+            periodSeconds: 15
+          volumeMounts:
+            - name: kms
+              mountPath: /etc/trajectdb/kms
+              readOnly: true
+            - name: scratch
+              mountPath: /scratch
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: kms
+          secret:
+            secretName: trajectdb-kms
+        - name: scratch
+          emptyDir:
+            sizeLimit: 20Gi
+        - name: tmp
+          emptyDir: {}
+---
+# Hourly backup GC CronJob for deferred retired-segment cleanup & manifest pruning
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: trajectdb-gc
+  namespace: trajectdb
+spec:
+  schedule: "15 * * * *"
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      template:
+        metadata:
+          labels:
+            app: trajectdb-gc
+        spec:
+          serviceAccountName: trajectdb-sa
+          restartPolicy: OnFailure
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 10001
+            runAsGroup: 10001
+            fsGroup: 10001
+            seccompProfile:
+              type: RuntimeDefault
+          containers:
+            - name: gc
+              image: ghcr.io/future-agi/trajectdb:0.3.0
+              securityContext:
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities:
+                  drop: ["ALL"]
+              envFrom:
+                - configMapRef:
+                    name: trajectdb-config
+                - secretRef:
+                    name: trajectdb-s3-creds
+              args:
+                - gc
+              volumeMounts:
+                - name: tmp
+                  mountPath: /tmp
+          volumes:
+            - name: tmp
+              emptyDir: {}

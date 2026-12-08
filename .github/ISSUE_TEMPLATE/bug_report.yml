@@ -1,0 +1,26 @@
+name: Bug Report
+description: Report a bug, crash, or unexpected query/storage behavior in TrajectDB
+labels: ["bug"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: Clear summary of the issue and expected vs actual behavior.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Minimal Reproduction
+      description: SQL/ATQL query, HTTP/OTLP payload, or CLI flags to reproduce.
+      render: bash
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: TrajectDB Version & Environment
+      placeholder: "trajectdb 0.3.0 / Linux x86_64 / EKS S3-primary"
+    validations:
+      required: true

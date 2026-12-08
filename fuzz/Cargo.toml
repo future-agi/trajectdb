@@ -1,0 +1,92 @@
+[package]
+name = "trajectdb-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+# Standalone fuzz workspace — completely isolated from the root crate so
+# `cargo test --locked` and `cargo-deny` in the repository root never touch it.
+[workspace]
+
+[dependencies]
+libfuzzer-sys = "0.4"
+
+[dependencies.trajectdb]
+path = ".."
+
+# ── Core Track 7 Structured Attack-Surface Fuzz Targets (8) ─────────────────
+
+[[bin]]
+name = "fuzz_sql_parser"
+path = "fuzz_targets/fuzz_sql_parser.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_clickhouse_tcp"
+path = "fuzz_targets/fuzz_clickhouse_tcp.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_pgwire"
+path = "fuzz_targets/fuzz_pgwire.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_tseg_ctseg"
+path = "fuzz_targets/fuzz_tseg_ctseg.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_kmip_ttlv"
+path = "fuzz_targets/fuzz_kmip_ttlv.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_video_gop"
+path = "fuzz_targets/fuzz_video_gop.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_tee_attestation"
+path = "fuzz_targets/fuzz_tee_attestation.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_pq_proofs_wire"
+path = "fuzz_targets/fuzz_pq_proofs_wire.rs"
+test = false
+doc = false
+bench = false
+
+# ── Additional Legacy Wire/Ingest Fuzz Targets (2) ──────────────────────────
+
+[[bin]]
+name = "fuzz_otlp_ingest"
+path = "fuzz_targets/fuzz_otlp_ingest.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_json_and_proto"
+path = "fuzz_targets/fuzz_json_and_proto.rs"
+test = false
+doc = false
+bench = false
