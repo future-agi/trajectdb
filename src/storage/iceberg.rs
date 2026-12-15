@@ -10,12 +10,12 @@
 //! Enables zero-ETL reads from **BigQuery BigLake, Snowflake, Databricks, Apache Spark, Trino,
 //! DuckDB, PyIceberg, and Ray Data** at petabyte/zettabyte scale.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicI64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 use arrow_array::builder::{BooleanBuilder, Float64Builder, Int64Builder, StringBuilder};
 use arrow_array::{ArrayRef, RecordBatch};
@@ -3145,6 +3145,610 @@ fn publish_local(path: &Path, bytes: &[u8], replace: bool) -> Result<()> {
     }
 }
 
+
+const SEEN_FP_MAGIC: &[u8; 4] = b"TDBF";
+
+fn canonical_row_fingerprint(columns: &[String], row: &[JsonValue]) -> [u8; 16] {
+    let mut h = blake3::Blake3Hasher::new();
+    h.update(b"tdb-iceberg-refresh-row-v1\0");
+    h.update(&(columns.len() as u64).to_le_bytes());
+    for (idx, val) in row.iter().enumerate() {
+        let col = columns.get(idx).map(String::as_str).unwrap_or("");
+        h.update(&(col.len() as u64).to_le_bytes());
+        h.update(col.as_bytes());
+        let encoded = val.to_canonical_string();
+        h.update(&(encoded.len() as u64).to_le_bytes());
+        h.update(encoded.as_bytes());
+    }
+    let full = h.finalize();
+    let mut out = [0u8; 16];
+    out.copy_from_slice(&full[..16]);
+    out
+}
+
+fn fp_to_hex(fp: &[u8; 16]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut s = String::with_capacity(32);
+    for &b in fp {
+        s.push(HEX[(b >> 4) as usize] as char);
+        s.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    s
+}
+
+fn fp_from_hex(s: &str) -> Option<[u8; 16]> {
+    let bytes = s.trim().as_bytes();
+    if bytes.len() != 32 {
+        return None;
+    }
+    let mut out = [0u8; 16];
+    for i in 0..16 {
+        let hi = (bytes[i * 2] as char).to_digit(16)? as u8;
+        let lo = (bytes[i * 2 + 1] as char).to_digit(16)? as u8;
+        out[i] = (hi << 4) | lo;
+    }
+    Some(out)
+}
+
+/// Persisted scheduled Apache Iceberg v2 export configuration & incremental watermark.
+#[derive(Debug, Clone)]
+pub struct IcebergRefreshSchedule {
+    pub schedule_id: String,
+    pub table_name: String,
+    pub target: String,
+    pub use_object_store: bool,
+    pub query: String,
+    pub interval_secs: u64,
+    pub incremental: bool,
+    pub role: Option<String>,
+    pub enabled: bool,
+    pub created_ns: u64,
+    pub last_run_ns: Option<u64>,
+    pub next_run_ns: u64,
+    pub last_snapshot_id: Option<i64>,
+    pub last_sequence_number: Option<i64>,
+    pub last_rows_exported: usize,
+    pub total_rows_exported: u64,
+    pub runs_total: u64,
+    pub last_error: Option<String>,
+    /// Highest WAL LSN known committed as of the last successful incremental refresh tick.
+    pub watermark_lsn: u64,
+    last_data_gen: Option<u64>,
+    seen_fingerprints: HashSet<[u8; 16]>,
+}
+
+impl IcebergRefreshSchedule {
+    pub fn new(
+        schedule_id: impl Into<String>,
+        table_name: impl Into<String>,
+        target: impl Into<String>,
+        use_object_store: bool,
+        query: impl Into<String>,
+        interval_secs: u64,
+    ) -> Result<Self> {
+        let schedule_id = schedule_id.into().trim().to_string();
+        if schedule_id.is_empty()
+            || schedule_id.len() > 128
+            || schedule_id
+                .chars()
+                .any(|c| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.')))
+        {
+            return Err(DbError::InvalidArgument(
+                "schedule_id must be 1..=128 chars of [A-Za-z0-9._-]".into(),
+            ));
+        }
+        let table_name = table_name.into().trim().to_string();
+        if table_name.is_empty() {
+            return Err(DbError::InvalidArgument("table_name must not be empty".into()));
+        }
+        let target = target.into().trim().to_string();
+        if target.is_empty() {
+            return Err(DbError::InvalidArgument(
+                "Iceberg schedule target path/prefix must not be empty".into(),
+            ));
+        }
+        let query = query.into().trim().to_string();
+        if query.is_empty() {
+            return Err(DbError::InvalidArgument("query must not be empty".into()));
+        }
+        if interval_secs == 0 {
+            return Err(DbError::InvalidArgument(
+                "interval_secs must be >= 1".into(),
+            ));
+        }
+        let now = now_unix_nanos();
+        Ok(Self {
+            schedule_id,
+            table_name,
+            target,
+            use_object_store,
+            query,
+            interval_secs,
+            incremental: true,
+            role: None,
+            enabled: true,
+            created_ns: now,
+            last_run_ns: None,
+            next_run_ns: now.saturating_add(interval_secs.saturating_mul(1_000_000_000)),
+            last_snapshot_id: None,
+            last_sequence_number: None,
+            last_rows_exported: 0,
+            total_rows_exported: 0,
+            runs_total: 0,
+            last_error: None,
+            watermark_lsn: 0,
+            last_data_gen: None,
+            seen_fingerprints: HashSet::new(),
+        })
+    }
+
+    pub fn record_fingerprints(&mut self, fps: Vec<[u8; 16]>) {
+        for fp in fps {
+            self.seen_fingerprints.insert(fp);
+        }
+    }
+
+    pub fn to_json(&self) -> JsonValue {
+        let mut m = BTreeMap::new();
+        m.insert("schedule_id".into(), JsonValue::String(self.schedule_id.clone()));
+        m.insert("table_name".into(), JsonValue::String(self.table_name.clone()));
+        m.insert("target".into(), JsonValue::String(self.target.clone()));
+        m.insert("use_object_store".into(), JsonValue::Bool(self.use_object_store));
+        m.insert("query".into(), JsonValue::String(self.query.clone()));
+        m.insert("interval_secs".into(), JsonValue::Int(self.interval_secs as i64));
+        m.insert("incremental".into(), JsonValue::Bool(self.incremental));
+        if let Some(ref r) = self.role {
+            m.insert("role".into(), JsonValue::String(r.clone()));
+        }
+        m.insert("enabled".into(), JsonValue::Bool(self.enabled));
+        m.insert("created_ns".into(), JsonValue::Int(self.created_ns as i64));
+        if let Some(v) = self.last_run_ns {
+            m.insert("last_run_ns".into(), JsonValue::Int(v as i64));
+        }
+        m.insert("next_run_ns".into(), JsonValue::Int(self.next_run_ns as i64));
+        if let Some(v) = self.last_snapshot_id {
+            m.insert("last_snapshot_id".into(), JsonValue::Int(v));
+        }
+        if let Some(v) = self.last_sequence_number {
+            m.insert("last_sequence_number".into(), JsonValue::Int(v));
+        }
+        m.insert("last_rows_exported".into(), JsonValue::Int(self.last_rows_exported as i64));
+        m.insert("total_rows_exported".into(), JsonValue::Int(self.total_rows_exported as i64));
+        m.insert("runs_total".into(), JsonValue::Int(self.runs_total as i64));
+        m.insert("watermark_lsn".into(), JsonValue::Int(self.watermark_lsn.min(i64::MAX as u64) as i64));
+        m.insert("tracked_rows".into(), JsonValue::Int(self.seen_fingerprints.len() as i64));
+        if let Some(ref err) = self.last_error {
+            m.insert("last_error".into(), JsonValue::String(err.clone()));
+        }
+        JsonValue::Object(m)
+    }
+
+    fn to_persisted_json(&self) -> JsonValue {
+        // Seen row fingerprints are persisted without eviction caps in the binary sidecar
+        // (`seen_sidecar_path_for`) rather than truncated inside JSON.
+        self.to_json()
+    }
+
+    fn from_persisted_json(val: &JsonValue) -> Result<Self> {
+        let schedule_id = val
+            .get("schedule_id")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| DbError::Corruption("iceberg schedule missing schedule_id".into()))?;
+        let table_name = val
+            .get("table_name")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| DbError::Corruption("iceberg schedule missing table_name".into()))?;
+        let target = val
+            .get("target")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| DbError::Corruption("iceberg schedule missing target".into()))?;
+        let use_object_store = val
+            .get("use_object_store")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let query = val
+            .get("query")
+            .and_then(|v| v.as_str())
+            .unwrap_or("SELECT * FROM spans");
+        let interval_secs = val
+            .get("interval_secs")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(3600)
+            .max(1);
+        let mut sched = Self::new(
+            schedule_id,
+            table_name,
+            target,
+            use_object_store,
+            query,
+            interval_secs,
+        )?;
+        sched.incremental = val
+            .get("incremental")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
+        sched.role = val
+            .get("role")
+            .and_then(|v| v.as_str())
+            .map(ToString::to_string);
+        sched.enabled = val.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true);
+        if let Some(v) = val.get("created_ns").and_then(|v| v.as_u64()) {
+            sched.created_ns = v;
+        }
+        sched.last_run_ns = val.get("last_run_ns").and_then(|v| v.as_u64());
+        if let Some(v) = val.get("next_run_ns").and_then(|v| v.as_u64()) {
+            sched.next_run_ns = v;
+        }
+        sched.last_snapshot_id = val.get("last_snapshot_id").and_then(|v| v.as_i64());
+        sched.last_sequence_number = val.get("last_sequence_number").and_then(|v| v.as_i64());
+        sched.last_rows_exported = val
+            .get("last_rows_exported")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0) as usize;
+        sched.total_rows_exported = val
+            .get("total_rows_exported")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        sched.runs_total = val.get("runs_total").and_then(|v| v.as_u64()).unwrap_or(0);
+        sched.watermark_lsn = val.get("watermark_lsn").and_then(|v| v.as_u64()).unwrap_or(0);
+        sched.last_error = val
+            .get("last_error")
+            .and_then(|v| v.as_str())
+            .map(ToString::to_string);
+        if let Some(arr) = val.get("seen_fingerprints").and_then(|v| v.as_array()) {
+            let fps: Vec<[u8; 16]> = arr
+                .iter()
+                .filter_map(|item| item.as_str().and_then(fp_from_hex))
+                .collect();
+            sched.record_fingerprints(fps);
+        }
+        Ok(sched)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct IcebergTickBatch {
+    pub rows: Vec<Vec<JsonValue>>,
+    pub fingerprints: Vec<[u8; 16]>,
+}
+
+/// Manages scheduled Apache Iceberg v2 refreshes with incremental watermark deduplication.
+pub struct IcebergRefreshScheduler {
+    schedules: RwLock<BTreeMap<String, IcebergRefreshSchedule>>,
+    state_path: Option<PathBuf>,
+}
+
+impl IcebergRefreshScheduler {
+    pub fn in_memory() -> Self {
+        Self {
+            schedules: RwLock::new(BTreeMap::new()),
+            state_path: None,
+        }
+    }
+
+    pub fn open(storage_root: impl AsRef<Path>) -> Result<Self> {
+        let path = storage_root.as_ref().join("iceberg_schedules.json");
+        let mut map = BTreeMap::new();
+        if path.exists() {
+            let bytes = fs::read(&path)?;
+            if !bytes.is_empty() {
+                let s = String::from_utf8(bytes).map_err(|e| DbError::Corruption(e.to_string()))?;
+                let val = json::parse(&s)?;
+                if let Some(arr) = val.get("schedules").and_then(|v| v.as_array()) {
+                    for item in arr {
+                        let mut sched = IcebergRefreshSchedule::from_persisted_json(item)?;
+                        let sidecar = Self::seen_sidecar_path_for(&path, &sched.schedule_id);
+                        Self::load_seen_sidecar(&sidecar, &mut sched)?;
+                        map.insert(sched.schedule_id.clone(), sched);
+                    }
+                }
+            }
+        }
+        Ok(Self {
+            schedules: RwLock::new(map),
+            state_path: Some(path),
+        })
+    }
+
+    fn seen_sidecar_path_for(state_path: &Path, schedule_id: &str) -> PathBuf {
+        let mut h = blake3::Blake3Hasher::new();
+        h.update(b"tdb-iceberg-seen-path-v1\0");
+        h.update(schedule_id.as_bytes());
+        let dig = h.finalize();
+        let mut short = [0u8; 16];
+        short.copy_from_slice(&dig[..16]);
+        state_path
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join(format!("iceberg_seen_{}.bin", fp_to_hex(&short)))
+    }
+
+    fn load_seen_sidecar(path: &Path, sched: &mut IcebergRefreshSchedule) -> Result<()> {
+        if !path.exists() {
+            return Ok(());
+        }
+        let bytes = fs::read(path)?;
+        if bytes.len() < SEEN_FP_MAGIC.len() || &bytes[..SEEN_FP_MAGIC.len()] != SEEN_FP_MAGIC {
+            return Ok(());
+        }
+        for &fp in bytes[SEEN_FP_MAGIC.len()..].as_chunks::<16>().0 {
+            sched.seen_fingerprints.insert(fp);
+        }
+        Ok(())
+    }
+
+    fn append_seen_sidecar(&self, schedule_id: &str, all_fps: &HashSet<[u8; 16]>, new_fps: &[[u8; 16]]) -> Result<()> {
+        let Some(ref state_path) = self.state_path else {
+            return Ok(());
+        };
+        if new_fps.is_empty() && all_fps.is_empty() {
+            return Ok(());
+        }
+        let path = Self::seen_sidecar_path_for(state_path, schedule_id);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let need_full_rewrite = if path.exists() {
+            let meta_len = fs::metadata(&path).map(|m| m.len()).unwrap_or(0) as usize;
+            meta_len < SEEN_FP_MAGIC.len() || !(meta_len - SEEN_FP_MAGIC.len()).is_multiple_of(16)
+        } else {
+            true
+        };
+        if need_full_rewrite {
+            let mut buf = Vec::with_capacity(SEEN_FP_MAGIC.len() + all_fps.len() * 16);
+            buf.extend_from_slice(SEEN_FP_MAGIC);
+            for fp in all_fps {
+                buf.extend_from_slice(fp);
+            }
+            let tmp = path.with_extension(format!("bin.{}.tmp", SpanId::new_random().to_hex()));
+            {
+                let mut f = fs::File::create(&tmp)?;
+                f.write_all(&buf)?;
+                f.sync_data()?;
+            }
+            fs::rename(&tmp, &path)?;
+        } else if !new_fps.is_empty() {
+            let mut buf = Vec::with_capacity(new_fps.len() * 16);
+            for fp in new_fps {
+                buf.extend_from_slice(fp);
+            }
+            let mut f = fs::OpenOptions::new().append(true).open(&path)?;
+            f.write_all(&buf)?;
+            f.sync_data()?;
+        }
+        Ok(())
+    }
+
+    fn persist_locked(&self, map: &BTreeMap<String, IcebergRefreshSchedule>) -> Result<()> {
+        let Some(ref path) = self.state_path else {
+            return Ok(());
+        };
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let mut root = BTreeMap::new();
+        root.insert("version".into(), JsonValue::Int(1));
+        root.insert(
+            "schedules".into(),
+            JsonValue::Array(map.values().map(|s| s.to_persisted_json()).collect()),
+        );
+        let payload = JsonValue::Object(root).to_canonical_string();
+        let tmp = path.with_extension(format!("json.{}.tmp", SpanId::new_random().to_hex()));
+        {
+            let mut f = fs::File::create(&tmp)?;
+            f.write_all(payload.as_bytes())?;
+            f.sync_data()?;
+        }
+        fs::rename(&tmp, path)?;
+        if let Some(parent) = path.parent()
+            && let Ok(dir) = fs::File::open(parent)
+        {
+            let _ = dir.sync_all();
+        }
+        Ok(())
+    }
+
+    pub fn upsert(&self, mut schedule: IcebergRefreshSchedule) -> Result<IcebergRefreshSchedule> {
+        let mut g = self
+            .schedules
+            .write()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        if let Some(prev) = g.get(&schedule.schedule_id) {
+            schedule.seen_fingerprints = prev.seen_fingerprints.clone();
+            schedule.watermark_lsn = prev.watermark_lsn;
+            schedule.last_data_gen = prev.last_data_gen;
+            schedule.created_ns = prev.created_ns;
+            if schedule.last_run_ns.is_none() {
+                schedule.last_run_ns = prev.last_run_ns;
+            }
+            if schedule.last_snapshot_id.is_none() {
+                schedule.last_snapshot_id = prev.last_snapshot_id;
+            }
+            if schedule.last_sequence_number.is_none() {
+                schedule.last_sequence_number = prev.last_sequence_number;
+            }
+            if schedule.total_rows_exported == 0 {
+                schedule.total_rows_exported = prev.total_rows_exported;
+            }
+            if schedule.runs_total == 0 {
+                schedule.runs_total = prev.runs_total;
+            }
+        }
+        let out = schedule.clone();
+        g.insert(schedule.schedule_id.clone(), schedule);
+        self.persist_locked(&g)?;
+        Ok(out)
+    }
+
+    pub fn remove(&self, schedule_id: &str) -> Result<bool> {
+        let mut g = self
+            .schedules
+            .write()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        let removed = g.remove(schedule_id.trim()).is_some();
+        if removed {
+            if let Some(ref state_path) = self.state_path {
+                let _ = fs::remove_file(Self::seen_sidecar_path_for(state_path, schedule_id.trim()));
+            }
+            self.persist_locked(&g)?;
+        }
+        Ok(removed)
+    }
+
+    pub fn list(&self) -> Vec<IcebergRefreshSchedule> {
+        self.schedules
+            .read()
+            .map(|g| g.values().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    pub fn get(&self, schedule_id: &str) -> Option<IcebergRefreshSchedule> {
+        self.schedules
+            .read()
+            .ok()
+            .and_then(|g| g.get(schedule_id.trim()).cloned())
+    }
+
+    pub fn has_schedules(&self) -> bool {
+        self.schedules.read().map(|g| !g.is_empty()).unwrap_or(false)
+    }
+
+    pub fn due_schedule_ids(&self, now_ns: u64) -> Vec<String> {
+        self.schedules
+            .read()
+            .map(|g| {
+                g.values()
+                    .filter(|s| s.enabled && s.next_run_ns <= now_ns)
+                    .map(|s| s.schedule_id.clone())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    pub fn filter_rows_for_tick(
+        &self,
+        schedule_id: &str,
+        columns: &[String],
+        rows: Vec<Vec<JsonValue>>,
+    ) -> Result<IcebergTickBatch> {
+        let g = self
+            .schedules
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        let sched = g.get(schedule_id).ok_or_else(|| {
+            DbError::NotFound(format!("Iceberg refresh schedule {schedule_id} not found"))
+        })?;
+        if !sched.incremental {
+            let fps: Vec<[u8; 16]> = rows
+                .iter()
+                .map(|r| canonical_row_fingerprint(columns, r))
+                .collect();
+            return Ok(IcebergTickBatch { rows, fingerprints: fps });
+        }
+        let mut new_rows = Vec::new();
+        let mut new_fps = Vec::new();
+        for row in rows {
+            let fp = canonical_row_fingerprint(columns, &row);
+            if !sched.seen_fingerprints.contains(&fp) {
+                new_fps.push(fp);
+                new_rows.push(row);
+            }
+        }
+        Ok(IcebergTickBatch { rows: new_rows, fingerprints: new_fps })
+    }
+
+    pub fn skip_unchanged_tick(
+        &self,
+        sched: &IcebergRefreshSchedule,
+        wal_lsn: u64,
+        data_gen: u64,
+    ) -> bool {
+        if !sched.incremental || sched.runs_total == 0 {
+            return false;
+        }
+        sched.last_data_gen == Some(data_gen) && wal_lsn <= sched.watermark_lsn
+    }
+
+    pub fn finish_tick_success(
+        &self,
+        schedule_id: &str,
+        exported_count: usize,
+        report: Option<&IcebergSnapshotReport>,
+        new_fps: Vec<[u8; 16]>,
+        now_ns: u64,
+    ) -> Result<IcebergRefreshSchedule> {
+        self.finish_tick_success_with_watermarks(
+            schedule_id,
+            exported_count,
+            report,
+            new_fps,
+            0,
+            None,
+            now_ns,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn finish_tick_success_with_watermarks(
+        &self,
+        schedule_id: &str,
+        exported_count: usize,
+        report: Option<&IcebergSnapshotReport>,
+        new_fps: Vec<[u8; 16]>,
+        watermark_lsn: u64,
+        data_gen: Option<u64>,
+        now_ns: u64,
+    ) -> Result<IcebergRefreshSchedule> {
+        let mut g = self
+            .schedules
+            .write()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        let sched = g.get_mut(schedule_id).ok_or_else(|| {
+            DbError::NotFound(format!("Iceberg refresh schedule {schedule_id} not found"))
+        })?;
+        let added_fps: Vec<[u8; 16]> = new_fps
+            .into_iter()
+            .filter(|fp| sched.seen_fingerprints.insert(*fp))
+            .collect();
+        if !added_fps.is_empty() {
+            self.append_seen_sidecar(&sched.schedule_id, &sched.seen_fingerprints, &added_fps)?;
+        }
+        sched.watermark_lsn = sched.watermark_lsn.max(watermark_lsn);
+        if let Some(dg) = data_gen {
+            sched.last_data_gen = Some(dg);
+        }
+        sched.last_run_ns = Some(now_ns);
+        sched.next_run_ns = now_ns.saturating_add(sched.interval_secs.saturating_mul(1_000_000_000));
+        sched.last_rows_exported = exported_count;
+        sched.total_rows_exported = sched.total_rows_exported.saturating_add(exported_count as u64);
+        sched.runs_total = sched.runs_total.saturating_add(1);
+        sched.last_error = None;
+        if let Some(rep) = report {
+            sched.last_snapshot_id = Some(rep.snapshot_id);
+            sched.last_sequence_number = Some(rep.sequence_number);
+        }
+        let out = sched.clone();
+        self.persist_locked(&g)?;
+        Ok(out)
+    }
+
+    pub fn finish_tick_error(&self, schedule_id: &str, err_msg: String, now_ns: u64) -> Result<()> {
+        let mut g = self
+            .schedules
+            .write()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        if let Some(sched) = g.get_mut(schedule_id) {
+            sched.last_run_ns = Some(now_ns);
+            sched.next_run_ns =
+                now_ns.saturating_add(sched.interval_secs.saturating_mul(1_000_000_000));
+            sched.runs_total = sched.runs_total.saturating_add(1);
+            sched.last_error = Some(err_msg);
+            self.persist_locked(&g)?;
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3210,4 +3814,66 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn test_iceberg_refresh_scheduler_incremental_watermarks_and_persistence() {
+        let dir = std::env::temp_dir().join(format!(
+            "iceberg_refresh_sched_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let sched = IcebergRefreshSchedule::new(
+            "hourly-spans",
+            "spans",
+            dir.join("lake").to_string_lossy().as_ref(),
+            false,
+            "SELECT trace_id, model FROM spans",
+            3600,
+        )
+        .unwrap();
+        let scheduler = IcebergRefreshScheduler::open(&dir).unwrap();
+        scheduler.upsert(sched).unwrap();
+
+        let cols = vec!["trace_id".into(), "model".into()];
+        let r1 = vec![JsonValue::String("t1".into()), JsonValue::String("gpt-5".into())];
+        let r2 = vec![JsonValue::String("t2".into()), JsonValue::String("claude-4".into())];
+
+        let batch1 = scheduler
+            .filter_rows_for_tick("hourly-spans", &cols, vec![r1.clone()])
+            .unwrap();
+        assert_eq!(batch1.rows.len(), 1);
+        let rep1 = export_iceberg_v2_local(dir.join("lake"), "spans", &cols, &batch1.rows).unwrap();
+        scheduler
+            .finish_tick_success("hourly-spans", batch1.rows.len(), Some(&rep1), batch1.fingerprints, 100)
+            .unwrap();
+
+        let batch_empty = scheduler
+            .filter_rows_for_tick("hourly-spans", &cols, vec![r1.clone()])
+            .unwrap();
+        assert!(batch_empty.rows.is_empty());
+
+        let batch2 = scheduler
+            .filter_rows_for_tick("hourly-spans", &cols, vec![r1.clone(), r2.clone()])
+            .unwrap();
+        assert_eq!(batch2.rows, vec![r2.clone()]);
+        let rep2 = export_iceberg_v2_local(dir.join("lake"), "spans", &cols, &batch2.rows).unwrap();
+        assert_eq!(rep2.sequence_number, 2);
+        scheduler
+            .finish_tick_success("hourly-spans", batch2.rows.len(), Some(&rep2), batch2.fingerprints, 200)
+            .unwrap();
+
+        let reopened = IcebergRefreshScheduler::open(&dir).unwrap();
+        let got = reopened.get("hourly-spans").unwrap();
+        assert_eq!(got.last_sequence_number, Some(2));
+        assert_eq!(got.total_rows_exported, 2);
+        let batch3 = reopened
+            .filter_rows_for_tick("hourly-spans", &cols, vec![r1, r2])
+            .unwrap();
+        assert!(batch3.rows.is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
 }

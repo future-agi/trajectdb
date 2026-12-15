@@ -66,6 +66,14 @@
     <button class="secondary" onclick="setQ('DESCRIBE observations')">Describe Columns</button>
   </div>
   <div id="acBar" class="row" style="margin:0 0 10px 0;gap:6px"></div>
+  <div id="savedSearchRow" class="row" style="margin:0 0 10px 0;gap:6px;flex-wrap:wrap;align-items:center">
+    <input id="savedSearchName" placeholder="Saved search name..." style="min-width:190px" />
+    <button id="saveSearchBtn" class="secondary" type="button">Save Search</button>
+    <select id="savedSearchSelect" aria-label="Saved Searches" style="min-width:210px;background:#0f1628;color:var(--text);border:1px solid var(--border);border-radius:6px;padding:6px 10px"></select>
+    <button id="openSearchBtn" class="secondary" type="button">Open Saved</button>
+    <button id="deleteSearchBtn" class="secondary" type="button">Delete</button>
+    <span style="color:var(--muted);font-size:11px">Saved searches persist browser-locally per origin (not shared across users/devices).</span>
+  </div>
   <textarea id="sqlInput" rows="4">SELECT trace_id, agent_name, experiment_id, span_count, duration_ms, cost_usd, error_count, anomalies FROM traces ORDER BY cost_usd DESC LIMIT 25</textarea>
   <div class="row">
     <button class="primary" onclick="runQuery()">Run Query</button>
@@ -341,6 +349,92 @@ async function runAutocomplete() {
   for (const tm of (r.terms || []).slice(0, 4)) chips.push(`<span class="pill" style="cursor:pointer;border-color:var(--accent)" data-ac-query="${escapeHtml(`SELECT trace_id, name, model FROM spans WHERE SEARCH_TEXT(${sqlSingleQuote(tm.term)}) LIMIT 25`)}">term: <b>${escapeHtml(tm.term)}</b> (${escapeHtml(tm.doc_freq)})</span>`);
   document.getElementById('acBar').innerHTML = chips.join('');
 }
+
+const SAVED_SEARCHES_KEY = "tdb_ui_saved_searches";
+const MAX_SAVED_SEARCHES = 60;
+
+function readSavedSearches() {
+  try {
+    const raw = localStorage.getItem(SAVED_SEARCHES_KEY);
+    const parsed = raw ? JSON.parse(raw) : [];
+    return Array.isArray(parsed) ? parsed.filter(x => x && typeof x.name === "string" && typeof x.query === "string") : [];
+  } catch (_) {
+    return [];
+  }
+}
+
+function writeSavedSearches(items) {
+  try {
+    localStorage.setItem(SAVED_SEARCHES_KEY, JSON.stringify(items.slice(0, MAX_SAVED_SEARCHES)));
+  } catch (_) {}
+}
+
+function renderSavedSearches(selectedName = "") {
+  const sel = document.getElementById("savedSearchSelect");
+  if (!sel) return;
+  const items = readSavedSearches();
+  sel.innerHTML = "";
+  const placeholder = document.createElement("option");
+  placeholder.value = "";
+  placeholder.textContent = items.length ? "Saved searches (" + items.length + ")" : "No saved searches yet";
+  sel.appendChild(placeholder);
+  for (const item of items) {
+    const opt = document.createElement("option");
+    opt.value = item.name;
+    opt.textContent = item.filter ? item.name + " [filter: " + item.filter + "]" : item.name;
+    if (selectedName && item.name === selectedName) opt.selected = true;
+    sel.appendChild(opt);
+  }
+}
+
+function saveCurrentSearch() {
+  const nameEl = document.getElementById("savedSearchName");
+  const name = (nameEl && nameEl.value ? nameEl.value : "").trim();
+  const sqlEl = document.getElementById("sqlInput");
+  const acEl = document.getElementById("acInput");
+  const query = (sqlEl && sqlEl.value ? sqlEl.value : "").trim();
+  const filter = (acEl && acEl.value ? acEl.value : "").trim();
+  if (!name || !query) {
+    document.getElementById("queryMeta").innerHTML = '<span class="err">Enter both a saved search name and a query.</span>';
+    return;
+  }
+  const existing = readSavedSearches().filter(x => x.name !== name);
+  existing.unshift({ name, query, filter, savedAt: new Date().toISOString() });
+  writeSavedSearches(existing);
+  renderSavedSearches(name);
+  document.getElementById("queryMeta").textContent = 'Saved search "' + name + '" locally in browser storage.';
+}
+
+function openSelectedSearch(nameOverride = null) {
+  const sel = document.getElementById("savedSearchSelect");
+  const targetName = nameOverride !== null ? nameOverride : (sel && sel.value ? sel.value : "");
+  if (!targetName) return;
+  const entry = readSavedSearches().find(x => x.name === targetName);
+  if (!entry) return;
+  document.getElementById("sqlInput").value = entry.query;
+  document.getElementById("acInput").value = entry.filter || "";
+  const nameEl = document.getElementById("savedSearchName");
+  if (nameEl) nameEl.value = entry.name;
+  runAutocomplete();
+  runQuery();
+}
+
+function deleteSelectedSearch() {
+  const sel = document.getElementById("savedSearchSelect");
+  const targetName = sel && sel.value ? sel.value : "";
+  if (!targetName) return;
+  const next = readSavedSearches().filter(x => x.name !== targetName);
+  writeSavedSearches(next);
+  renderSavedSearches();
+}
+
+document.getElementById("saveSearchBtn")?.addEventListener("click", saveCurrentSearch);
+document.getElementById("openSearchBtn")?.addEventListener("click", () => openSelectedSearch());
+document.getElementById("deleteSearchBtn")?.addEventListener("click", deleteSelectedSearch);
+document.getElementById("savedSearchSelect")?.addEventListener("change", (e) => {
+  if (e.target.value) openSelectedSearch(e.target.value);
+});
+renderSavedSearches();
 
 async function refreshAll() {
   await loadStats();

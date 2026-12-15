@@ -635,7 +635,9 @@ pub fn handle_request_with_principal(
                         | "/api/v1/streaming/rollups"
                         | "/api/v1/lake/external-tables"
                 ) || (req.path.starts_with("/api/v1/streaming/rollups/")
-                    && req.path.ends_with("/query"))))
+                    && req.path.ends_with("/query"))
+                  || (req.path.starts_with("/api/v1/branches/")
+                    && (req.path.ends_with("/spans") || req.path.contains("/traces/")))))
             || req.path == "/v1/config"
             || req.path == "/v1/namespaces"
             || req.path.starts_with("/v1/namespaces/")
@@ -679,6 +681,7 @@ pub fn handle_request_with_principal(
                 || req.path == "/api/v1/compaction/record"
                 || req.path == "/api/v1/branches"
                 || req.path == "/api/v1/branches/merge"
+                || (req.path.starts_with("/api/v1/branches/") && req.path.ends_with("/spans"))
                 || req.path == "/api/v1/streaming/rollups"
                 || req.path.starts_with("/api/v1/iceberg/v1/namespaces/")))
             || (req.method == "DELETE"
@@ -754,6 +757,8 @@ pub fn handle_request_with_principal(
                 | "/api/v1/compaction/record"
                 | "/api/v1/branches"
                 | "/api/v1/branches/merge"
+                | "/api/v1/iceberg/schedules"
+                | "/api/v1/admin/retention/policy"
                 | "/api/v1/alerts"
                 | "/api/v1/streaming/rollups"
                 | "/api/v1/streaming/sources"
@@ -765,6 +770,7 @@ pub fn handle_request_with_principal(
                 let np = req.path.trim_end_matches('/');
                 np.starts_with("/api/v1/dictionaries/") && np.ends_with("/rows")
             }
+            || (req.path.starts_with("/api/v1/branches/") && req.path.ends_with("/spans"))
             || (req.path.starts_with("/api/v1/iceberg/v1/namespaces/")
                 && req.path.ends_with("/refs")));
     let idemp_composite = if is_mutating_post
@@ -860,6 +866,8 @@ fn is_read_only_rejected_rest_route(req: &HttpRequest) -> bool {
             | "/api/v1/branches"
             | "/api/v1/branches/merge"
             | "/api/v1/branches/drop"
+            | "/api/v1/iceberg/schedules"
+            | "/api/v1/admin/retention/policy"
             | "/api/v1/alerts"
             | "/api/v1/alerts/drop"
             | "/api/v1/streaming/rollups"
@@ -883,6 +891,7 @@ fn is_read_only_rejected_rest_route(req: &HttpRequest) -> bool {
             | "/v1/namespaces"
     ) || p.starts_with("/api/v1/media/tracks")
         || (p.starts_with("/api/v1/dictionaries/") && p.ends_with("/rows"))
+        || (p.starts_with("/api/v1/branches/") && p.ends_with("/spans"))
         || p.starts_with("/v1/namespaces/")
         || p.starts_with("/api/v1/iceberg/v1/namespaces/")
 }
@@ -986,6 +995,8 @@ fn dispatch_http_route(
             m.insert("iceberg_v2_export".into(), JsonValue::Bool(true));
             HttpResponse::json(200, JsonValue::Object(m).to_canonical_string())
         }
+        ("GET", "/api/v1/iceberg/schedules") => handle_list_iceberg_schedules(db, principal),
+        ("POST", "/api/v1/iceberg/schedules") => handle_upsert_iceberg_schedule(db, req, principal),
         ("POST", "/api/v1/iceberg/export") => {
             if !is_admin {
                 return HttpResponse::error_json(403, "forbidden: admin role required for Iceberg export");
@@ -1173,7 +1184,7 @@ fn dispatch_http_route(
             if !is_admin {
                 return HttpResponse::error_json(403, "forbidden: admin role required");
             }
-            handle_ingest_spans_impl(db, req, principal, true, true)
+            handle_ingest_spans_impl(db, req, principal, true, true, None)
         }
         // Internal Distributed Arrow IPC Shuffle Streaming endpoint (`table_scan`, `entity_accumulators`, `trace_entity_lookup`)
         ("POST", "/api/v1/internal/shuffle") => {
@@ -1296,6 +1307,8 @@ fn dispatch_http_route(
             ),
             Err(e) => HttpResponse::error_json(500, &e.to_string()),
         },
+        ("GET", "/api/v1/admin/retention/policy") => handle_get_retention_policy(db, principal),
+        ("POST", "/api/v1/admin/retention/policy") => handle_set_retention_policy(db, req, principal),
         ("POST", "/api/v1/admin/retention") => match db.apply_retention(None, None, None) {
             Ok(res) => HttpResponse::json(200, res.to_canonical_string()),
             Err(e) => HttpResponse::error_json(500, &e.to_string()),
@@ -1502,6 +1515,28 @@ fn handle_dynamic_routes(
         trimmed.split('/').collect()
     };
 
+    // POST /api/v1/branches/{id}/spans
+    if req.method == "POST" && segs.len() == 5 && segs[0] == "api" && segs[1] == "v1" && segs[2] == "branches" && segs[4] == "spans" {
+        let name = url_decode_path_segment(segs[3]);
+        return handle_ingest_spans_to_branch(db, req, principal, &name);
+    }
+    // GET /api/v1/branches/{id}/spans
+    if req.method == "GET" && segs.len() == 5 && segs[0] == "api" && segs[1] == "v1" && segs[2] == "branches" && segs[4] == "spans" {
+        let name = url_decode_path_segment(segs[3]);
+        return handle_list_branch_spans(db, req, &name, None, principal);
+    }
+    // GET /api/v1/branches/{id}/traces/{id}
+    if req.method == "GET" && segs.len() == 6 && segs[0] == "api" && segs[1] == "v1" && segs[2] == "branches" && segs[4] == "traces" {
+        let name = url_decode_path_segment(segs[3]);
+        let trace_id = url_decode_path_segment(segs[5]);
+        return handle_list_branch_spans(db, req, &name, Some(&trace_id), principal);
+    }
+    // DELETE /api/v1/iceberg/schedules/{id}
+    if req.method == "DELETE" && segs.len() == 5 && segs[0] == "api" && segs[1] == "v1" && segs[2] == "iceberg" && segs[3] == "schedules" {
+        let id = url_decode_path_segment(segs[4]);
+        return handle_delete_iceberg_schedule(db, &id, principal);
+    }
+
     // DELETE /api/v1/branches/<name> (supports slash branch names like `exp/grpo-v4` and percent-encoded names)
     if req.method == "DELETE" && req.path.starts_with("/api/v1/branches/") {
         let raw_name = req.path["/api/v1/branches/".len()..].trim_end_matches('/');
@@ -1682,7 +1717,20 @@ fn handle_dynamic_routes(
         if tid.is_zero() {
             return HttpResponse::error_json(400, "invalid trace_id");
         }
-        return match db.get_trace_spans_hydrated(&tid) {
+        let branch_opt = resolve_request_branch_opt(req, None);
+        let spans_res = if let Some(ref br) = branch_opt
+            && br != crate::storage::branching::MAIN_BRANCH
+        {
+            let req_tenant = parse_query_param(&req.query, "tenant")
+                .or_else(|| parse_query_param(&req.query, "tenant_id"));
+            match resolve_v190_tenant_required(db, principal, req_tenant.as_deref()) {
+                Ok(t) => db.get_trace_spans_hydrated_on_branch(&tid, br, &t),
+                Err(e) => Err(e),
+            }
+        } else {
+            db.get_trace_spans_hydrated(&tid)
+        };
+        return match spans_res {
             Ok(spans) if spans.is_empty() => {
                 HttpResponse::error_json(404, &format!("trace '{}' not found", raw_id))
             }
@@ -1711,17 +1759,40 @@ fn handle_dynamic_routes(
         if tid.is_zero() {
             return HttpResponse::error_json(400, "invalid trace_id");
         }
+        let branch_opt = resolve_request_branch_opt(req, None);
+        let non_main_branch = branch_opt
+            .as_deref()
+            .filter(|&b| b != crate::storage::branching::MAIN_BRANCH);
+        let branch_tenant = if non_main_branch.is_some() {
+            let req_tenant = parse_query_param(&req.query, "tenant")
+                .or_else(|| parse_query_param(&req.query, "tenant_id"));
+            match resolve_v190_tenant_required(db, principal, req_tenant.as_deref()) {
+                Ok(t) => Some(t),
+                Err(e) => return db_err_to_http_resp(e),
+            }
+        } else {
+            None
+        };
         return match segs[4] {
-            "tree" => match db.get_trace_tree(&tid) {
-                Ok(t) => {
-                    // TRA-384: written without a nested `JsonValue`, whose serializer and drop
-                    // recurse per level and would overflow this worker's stack on a deep chain.
-                    let display_tid = t.roots.first().map(|root| root.span.display_trace_id());
-                    HttpResponse::json(200, t.to_canonical_json(display_tid.as_deref()))
+            "tree" => {
+                let tree_res = match (non_main_branch, branch_tenant.as_deref()) {
+                    (Some(br), Some(t)) => db.get_trace_tree_on_branch(&tid, br, t),
+                    _ => db.get_trace_tree(&tid),
+                };
+                match tree_res {
+                    Ok(t) => {
+                        // TRA-384: written without a nested `JsonValue`, whose serializer and drop
+                        // recurse per level and would overflow this worker's stack on a deep chain.
+                        let display_tid = t.roots.first().map(|root| root.span.display_trace_id());
+                        HttpResponse::json(200, t.to_canonical_json(display_tid.as_deref()))
+                    }
+                    Err(e) => db_err_json_resp(&e),
                 }
-                Err(e) => db_err_json_resp(&e),
-            },
-            "spans" => match db.get_trace_spans_hydrated(&tid) {
+            }
+            "spans" => match match (non_main_branch, branch_tenant.as_deref()) {
+                (Some(br), Some(t)) => db.get_trace_spans_hydrated_on_branch(&tid, br, t),
+                _ => db.get_trace_spans_hydrated(&tid),
+            } {
                 Ok(spans) if spans.is_empty() => {
                     HttpResponse::error_json(404, &format!("trace '{}' not found", raw_id))
                 }
@@ -1912,6 +1983,38 @@ fn handle_dynamic_routes(
         let Ok(step) = segs[4].parse::<u32>() else {
             return HttpResponse::error_json(400, "invalid step");
         };
+        let branch_opt = resolve_request_branch_opt(req, None);
+        if let Some(ref br) = branch_opt
+            && br != crate::storage::branching::MAIN_BRANCH
+        {
+            let req_tenant = parse_query_param(&req.query, "tenant")
+                .or_else(|| parse_query_param(&req.query, "tenant_id"));
+            let eff_tenant = match resolve_v190_tenant_required(db, principal, req_tenant.as_deref()) {
+                Ok(t) => t,
+                Err(e) => return db_err_to_http_resp(e),
+            };
+            return match db.create_replay_plan_on_branch(&tid, step, br, &eff_tenant) {
+                Ok(plan) => {
+                    let mut jv = plan.to_json();
+                    if let JsonValue::Object(ref mut m) = jv {
+                        m.insert("branch".into(), JsonValue::String(br.clone()));
+                        if let Ok(meta) = db.branches.get_branch(br, &eff_tenant) {
+                            let bid = meta
+                                .to_json()
+                                .get("branch_id")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .to_string();
+                            if !bid.is_empty() {
+                                m.insert("branch_id".into(), JsonValue::String(bid));
+                            }
+                        }
+                    }
+                    HttpResponse::json(200, jv.to_canonical_string())
+                }
+                Err(e) => HttpResponse::error_json(e.http_status(), &e.to_string()),
+            };
+        }
         return match db.create_replay_plan(&tid, step) {
             Ok(plan) => HttpResponse::json(200, plan.to_json().to_canonical_string()),
             Err(e) => HttpResponse::error_json(404, &e.to_string()),
@@ -3358,7 +3461,30 @@ fn handle_otlp_traces(
         return HttpResponse::error_json(403, &msg);
     }
     let count = spans.len();
-    match db.ingest_spans(spans) {
+    let branch_opt = resolve_request_branch_opt(req, None);
+    let write_res = if let Some(ref br) = branch_opt
+        && br != crate::storage::branching::MAIN_BRANCH
+    {
+        if !principal.can_write {
+            return HttpResponse::error_json(403, "forbidden: role lacks write privileges");
+        }
+        let req_tenant = parse_query_param(&req.query, "tenant")
+            .or_else(|| parse_query_param(&req.query, "tenant_id"));
+        match resolve_v190_tenant_required(db, principal, req_tenant.as_deref()) {
+            Ok(eff_tenant) => {
+                let role_opt = if principal.is_superuser {
+                    None
+                } else {
+                    principal.resolved_role.as_deref()
+                };
+                db.write_spans_to_branch_as_role(br, &eff_tenant, spans, role_opt)
+            }
+            Err(e) => Err(e),
+        }
+    } else {
+        db.ingest_spans(spans)
+    };
+    match write_res {
         Ok(_) if is_protobuf => HttpResponse::otlp_protobuf_success(0, ""),
         Ok(_) => HttpResponse::json(
             200,
@@ -3411,7 +3537,16 @@ fn handle_ingest_spans(
 ) -> HttpResponse {
     let dedup = parse_query_param(&req.query, "dedup_span_id")
         .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
-    handle_ingest_spans_impl(db, req, principal, dedup, false)
+    handle_ingest_spans_impl(db, req, principal, dedup, false, None)
+}
+
+fn handle_ingest_spans_to_branch(
+    db: &TrajectDb,
+    req: &HttpRequest,
+    principal: &AuthenticatedPrincipal,
+    branch_name: &str,
+) -> HttpResponse {
+    handle_ingest_spans_impl(db, req, principal, true, false, Some(branch_name))
 }
 
 fn is_native_span_field_or_alias(name_low: &str) -> bool {
@@ -3803,6 +3938,7 @@ fn handle_ingest_spans_impl(
     principal: &AuthenticatedPrincipal,
     dedup_span_id: bool,
     preserve_internal_rls_scope: bool,
+    branch_override: Option<&str>,
 ) -> HttpResponse {
     if let Err(e) = db.check_span_write_rbac(principal.resolved_role.as_deref()) {
         return match e {
@@ -3909,7 +4045,28 @@ fn handle_ingest_spans_impl(
     } else {
         principal.resolved_role.as_deref()
     };
-    let ingest_res = if dedup_span_id {
+    let resolved_branch = if preserve_internal_rls_scope {
+        None
+    } else {
+        branch_override
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .or_else(|| resolve_request_branch_opt(req, Some(&val)))
+            .filter(|b| b != crate::storage::branching::MAIN_BRANCH)
+    };
+    let mut branch_tenant_out: Option<String> = None;
+    let ingest_res = if let Some(ref br) = resolved_branch {
+        let body_tenant = json_opt_tenant(&val).ok().flatten();
+        let q_tenant = parse_query_param(&req.query, "tenant")
+            .or_else(|| parse_query_param(&req.query, "tenant_id"));
+        match resolve_v190_tenant_required(db, principal, body_tenant.as_deref().or(q_tenant.as_deref())) {
+            Ok(t) => {
+                branch_tenant_out = Some(t.clone());
+                db.write_spans_to_branch_as_role(br, &t, spans, effective_role)
+            }
+            Err(e) => Err(e),
+        }
+    } else if dedup_span_id {
         if preserve_internal_rls_scope {
             // Authenticated admin `/api/v1/internal/shard/import` carries server-stamped
             // `__trajectdb_rls_scope` from the source shard (`TRA-13`); preserve it intact!
@@ -3928,6 +4085,12 @@ fn handle_ingest_spans_impl(
         Ok(ids) => {
             let mut m = BTreeMap::new();
             m.insert("ingested".into(), JsonValue::Int(ids.len() as i64));
+            if let Some(ref br) = resolved_branch {
+                m.insert("branch".into(), JsonValue::String(br.clone()));
+            }
+            if let Some(ref t) = branch_tenant_out {
+                m.insert("tenant_id".into(), JsonValue::String(t.clone()));
+            }
             m.insert(
                 "ids".into(),
                 JsonValue::Array(
@@ -4695,15 +4858,17 @@ fn handle_query(
     let Ok(s) = std::str::from_utf8(&req.body) else {
         return HttpResponse::error_json(400, "invalid utf8");
     };
-    let mut sql = match json::parse(s) {
-        Ok(v) => v
+    let parsed_json_opt = json::parse(s).ok();
+    let mut sql = match parsed_json_opt {
+        Some(ref v) => v
             .get("query")
             .or_else(|| v.get("sql"))
             .and_then(|x| x.as_str())
             .unwrap_or("")
             .to_string(),
-        Err(_) => s.trim().to_string(),
+        None => s.trim().to_string(),
     };
+    let branch_opt = resolve_request_branch_opt(req, parsed_json_opt.as_ref());
     if sql.is_empty() {
         return HttpResponse::error_json(400, "missing 'query' field");
     }
@@ -4759,6 +4924,7 @@ fn handle_query(
         exclude_migrated,
         clickhouse_dialect,
         read_only,
+        branch_opt.as_deref(),
     ))
 }
 
@@ -4816,6 +4982,7 @@ fn handle_query_get(
     // HTTP `GET /api/v1/query` is always strictly read-only (`TRA-52`): browsers omit `Origin`
     // on no-cors GETs, so mutating SQL must use `POST`.
     let read_only = true;
+    let branch_opt = resolve_request_branch_opt(req, None);
     execute_audited_http_query_with_filter(
         db,
         &sql,
@@ -4825,6 +4992,7 @@ fn handle_query_get(
         exclude_migrated,
         clickhouse_dialect,
         read_only,
+        branch_opt.as_deref(),
     )
 }
 
@@ -5129,6 +5297,7 @@ fn execute_audited_http_query_with_filter(
     exclude_migrated: Option<std::sync::Arc<crate::query::executor::RebalanceExcludeFilter>>,
     clickhouse_dialect: bool,
     read_only_request: bool,
+    branch: Option<&str>,
 ) -> HttpResponse {
     let Some(_permit) =
         global_query_governor().acquire_for_sql_timeout(sql, DEFAULT_QUERY_GOVERNOR_WAIT_TIMEOUT)
@@ -5140,14 +5309,18 @@ fn execute_audited_http_query_with_filter(
     } else {
         crate::query::lexer::SqlDialect::Standard
     };
-    let query_res = if read_only_request {
-        db.execute_sql_with_database_role_dialect_filter_and_read_only(
+    let eff_branch = branch
+        .map(str::trim)
+        .filter(|b| !b.is_empty() && *b != crate::storage::branching::MAIN_BRANCH);
+    let query_res = if read_only_request || eff_branch.is_some() {
+        db.execute_sql_with_database_role_dialect_filter_ro_and_branch(
             sql,
             active_db,
             principal,
             dialect,
             exclude_migrated,
-            true,
+            read_only_request,
+            eff_branch,
         )
     } else if clickhouse_dialect {
         db.execute_sql_with_database_role_clickhouse_and_rebalance_filter(
@@ -10381,16 +10554,18 @@ pub(crate) fn mcp_tools_manifest_json() -> JsonValue {
         ),
         make_tool(
             "manage_branch",
-            "Manage zero-copy copy-on-write data branches (action: create | list | diff | merge | drop) with strict RBAC and tenant isolation.",
+            "Manage zero-copy copy-on-write data branches (action: create | list | diff | merge | drop | write_spans | spans) with strict RBAC and tenant isolation.",
             &[
-                ("action", "string", "Action to execute: create | list | diff | merge | drop"),
-                ("name", "string", "Branch name (required for create/drop)"),
+                ("action", "string", "Action to execute: create | list | diff | merge | drop | write_spans | spans"),
+                ("name", "string", "Branch name (required for create/drop/write_spans/spans)"),
                 ("parent", "string", "Optional parent branch name for create"),
                 ("description", "string", "Optional description for create"),
                 ("base", "string", "Base branch name for diff"),
                 ("target", "string", "Target branch name for diff/merge"),
                 ("source", "string", "Source branch name for merge"),
                 ("policy", "string", "Conflict policy for merge: fail | source_wins | target_wins"),
+                ("spans", "array", "Array of span objects for action='write_spans'"),
+                ("trace_id", "string", "Optional trace_id filter for action='spans'"),
                 ("if_exists", "boolean", "Optional ignore-missing flag for drop"),
                 ("tenant_id", "string", "Optional tenant scope (enforced fail-closed against caller RLS)"),
             ],
@@ -10573,7 +10748,10 @@ fn is_mcp_tool_call_mutating(tool: &str, args: &JsonValue) -> bool {
         }
         "manage_geo_residency" => matches!(action.as_deref(), Some("set" | "delete" | "drop")),
         "manage_branch" => {
-            matches!(action.as_deref(), Some("create" | "merge" | "drop" | "delete"))
+            matches!(
+                action.as_deref(),
+                Some("create" | "merge" | "drop" | "delete" | "write_spans")
+            )
         }
         "manage_continuous_alert" => matches!(action.as_deref(), Some("create" | "drop" | "delete")),
         "manage_rollup_view" => matches!(action.as_deref(), Some("create" | "drop" | "delete")),
@@ -14497,7 +14675,18 @@ fn exec_compaction_rehydrate_json(
     let req_tenant = json_opt_tenant(val)?;
     let eff_tenant = resolve_v190_tenant_required(db, principal, req_tenant.as_deref())?;
     let mode = parse_rehydrate_mode_json(val)?;
-    let rep = db.rehydrate_trajectory(trace_id, &eff_tenant, mode)?;
+    let branch = val
+        .get("branch")
+        .or_else(|| val.get("branch_name"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let rep = match branch {
+        Some(br) if br != crate::storage::branching::MAIN_BRANCH => {
+            db.rehydrate_trajectory_on_branch(trace_id, br, &eff_tenant, mode)?
+        }
+        _ => db.rehydrate_trajectory(trace_id, &eff_tenant, mode)?,
+    };
     Ok(rep.to_json())
 }
 
@@ -15046,6 +15235,68 @@ fn exec_manage_branch_json(
         }
         "diff" => exec_diff_branches_json(db, args, principal),
         "merge" => exec_merge_branch_json(db, args, principal),
+        "write_spans" => {
+            if !principal_can_write_globally(db, principal) {
+                return Err(crate::error::DbError::PermissionDenied(
+                    "forbidden: role lacks write privileges to write branch spans".into(),
+                ));
+            }
+            let branch = json_req_str(args, &["branch", "name", "branch_name"], "branch")?;
+            let req_tenant = json_opt_tenant(args)?;
+            let eff_tenant = resolve_v190_tenant_required(db, principal, req_tenant.as_deref())?;
+            let mut spans = Vec::new();
+            if let Some(arr) = args.get("spans").and_then(|v| v.as_array()) {
+                for item in arr {
+                    let mut item_clean = item.clone();
+                    strip_spoofed_internal_raw_id_attrs(&mut item_clean);
+                    let mut s = Span::from_json(&item_clean)?;
+                    apply_span_builtin_extensions(db, &item_clean, &mut s);
+                    spans.push(s);
+                }
+            } else if let Some(single) = args.get("span") {
+                let mut item_clean = single.clone();
+                strip_spoofed_internal_raw_id_attrs(&mut item_clean);
+                let mut s = Span::from_json(&item_clean)?;
+                apply_span_builtin_extensions(db, &item_clean, &mut s);
+                spans.push(s);
+            } else {
+                return Err(crate::error::DbError::InvalidArgument(
+                    "write_spans requires 'spans' array or 'span' object".into(),
+                ));
+            }
+            check_span_write_rls_scope(db, principal, &mut spans)
+                .map_err(crate::error::DbError::PermissionDenied)?;
+            let role_opt = if principal.is_superuser {
+                None
+            } else {
+                principal.resolved_role.as_deref()
+            };
+            let ids = db.write_spans_to_branch_as_role(branch, &eff_tenant, spans, role_opt)?;
+            let mut m = BTreeMap::new();
+            m.insert("ingested".into(), JsonValue::Int(ids.len() as i64));
+            m.insert("branch".into(), JsonValue::String(branch.to_string()));
+            m.insert("tenant_id".into(), JsonValue::String(eff_tenant));
+            Ok(JsonValue::Object(m))
+        }
+        "spans" => {
+            let branch = json_req_str(args, &["branch", "name", "branch_name"], "branch")?;
+            let req_tenant = json_opt_tenant(args)?;
+            let eff_tenant = resolve_v190_tenant_required(db, principal, req_tenant.as_deref())?;
+            let trace_opt = match args.get("trace_id").and_then(|v| v.as_str()) {
+                Some(raw) if !raw.trim().is_empty() => Some(TraceId::parse_flexible(raw)?),
+                _ => None,
+            };
+            let spans = db.list_branch_spans(branch, &eff_tenant, trace_opt.as_ref())?;
+            let mut m = BTreeMap::new();
+            m.insert("branch".into(), JsonValue::String(branch.to_string()));
+            m.insert("tenant_id".into(), JsonValue::String(eff_tenant));
+            m.insert("count".into(), JsonValue::Int(spans.len() as i64));
+            m.insert(
+                "spans".into(),
+                JsonValue::Array(spans.iter().map(|s| s.to_json()).collect()),
+            );
+            Ok(JsonValue::Object(m))
+        }
         "drop" | "delete" => {
             let name = json_req_str(args, &["name", "branch", "branch_name"], "name")?;
             let req_tenant = json_opt_tenant(args)?;
@@ -15053,9 +15304,257 @@ fn exec_manage_branch_json(
             exec_drop_branch_json(db, name, req_tenant.as_deref(), if_exists, principal)
         }
         other => Err(crate::error::DbError::InvalidArgument(format!(
-            "unsupported manage_branch action '{other}' (expected create, list, diff, merge, or drop)"
+            "unsupported manage_branch action '{other}' (expected create, list, diff, merge, write_spans, spans, or drop)"
         ))),
     }
+}
+
+fn resolve_request_branch_opt(req: &HttpRequest, body_val: Option<&JsonValue>) -> Option<String> {
+    parse_query_param(&req.query, "branch")
+        .or_else(|| req.headers.get("x-trajectdb-branch").cloned())
+        .or_else(|| {
+            body_val
+                .and_then(|v| v.get("branch").or_else(|| v.get("branch_name")))
+                .and_then(|b| b.as_str())
+                .map(ToString::to_string)
+        })
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn handle_list_branch_spans(
+    db: &TrajectDb,
+    req: &HttpRequest,
+    branch: &str,
+    trace_param: Option<&str>,
+    principal: &AuthenticatedPrincipal,
+) -> HttpResponse {
+    let req_tenant = parse_query_param(&req.query, "tenant")
+        .or_else(|| parse_query_param(&req.query, "tenant_id"));
+    let eff_tenant = match resolve_v190_tenant_required(db, principal, req_tenant.as_deref()) {
+        Ok(t) => t,
+        Err(e) => return db_err_to_http_resp(e),
+    };
+    let trace_raw = trace_param
+        .map(ToString::to_string)
+        .or_else(|| parse_query_param(&req.query, "trace_id"));
+    let trace_id = match trace_raw.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => {
+            let (tid, _) = TraceId::parse_lossless(raw);
+            if tid.is_zero() {
+                return HttpResponse::error_json(400, "invalid trace_id");
+            }
+            Some(tid)
+        }
+        None => None,
+    };
+    match db.list_branch_spans(branch, &eff_tenant, trace_id.as_ref()) {
+        Ok(spans) => {
+            let mut m = BTreeMap::new();
+            m.insert("branch".into(), JsonValue::String(branch.to_string()));
+            m.insert("tenant_id".into(), JsonValue::String(eff_tenant));
+            if let Some(tid) = trace_id {
+                m.insert("trace_id".into(), JsonValue::String(tid.to_hex()));
+            }
+            m.insert("span_count".into(), JsonValue::Int(spans.len() as i64));
+            m.insert(
+                "spans".into(),
+                JsonValue::Array(spans.iter().map(|s| s.to_json()).collect()),
+            );
+            HttpResponse::json(200, JsonValue::Object(m).to_canonical_string())
+        }
+        Err(e) => db_err_to_http_resp(e),
+    }
+}
+
+fn handle_list_iceberg_schedules(
+    db: &TrajectDb,
+    principal: &AuthenticatedPrincipal,
+) -> HttpResponse {
+    if !principal.is_admin {
+        return HttpResponse::error_json(403, "forbidden: admin role required for Iceberg schedules");
+    }
+    let list = db.list_iceberg_refresh_schedules();
+    let mut m = BTreeMap::new();
+    m.insert("count".into(), JsonValue::Int(list.len() as i64));
+    m.insert(
+        "schedules".into(),
+        JsonValue::Array(list.iter().map(|s| s.to_json()).collect()),
+    );
+    HttpResponse::json(200, JsonValue::Object(m).to_canonical_string())
+}
+
+fn handle_upsert_iceberg_schedule(
+    db: &TrajectDb,
+    req: &HttpRequest,
+    principal: &AuthenticatedPrincipal,
+) -> HttpResponse {
+    if !principal.is_admin {
+        return HttpResponse::error_json(403, "forbidden: admin role required for Iceberg schedules");
+    }
+    let val = match parse_http_json_object_or_empty(req) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let schedule_id = val
+        .get("schedule_id")
+        .or_else(|| val.get("id"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("default")
+        .to_string();
+    let action = val
+        .get("action")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_ascii_lowercase());
+    let has_target = val
+        .get("target")
+        .or_else(|| val.get("path"))
+        .or_else(|| val.get("prefix"))
+        .and_then(|v| v.as_str())
+        .is_some_and(|s| !s.trim().is_empty());
+    if matches!(action.as_deref(), Some("run" | "trigger"))
+        || (!has_target && val.get("run_now").and_then(|v| v.as_bool()) == Some(true))
+    {
+        return match db.run_iceberg_refresh_schedule_now(&schedule_id) {
+            Ok(rep) => HttpResponse::json(200, rep.to_json().to_canonical_string()),
+            Err(e) => db_err_to_http_resp(e),
+        };
+    }
+
+    let table_name = val
+        .get("table_name")
+        .and_then(|v| v.as_str())
+        .unwrap_or("spans");
+    let use_s3 = val
+        .get("use_object_store")
+        .or_else(|| val.get("object_store"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let raw_target = val
+        .get("target")
+        .or_else(|| val.get("path"))
+        .or_else(|| val.get("prefix"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    if raw_target.trim().is_empty() {
+        return HttpResponse::error_json(400, "missing 'target' or 'path' for Iceberg schedule");
+    }
+    let validated_target = if use_s3 {
+        if raw_target.contains('\0')
+            || raw_target.contains("..")
+            || raw_target.bytes().any(|b| b < 0x20 || b == 0x7f)
+        {
+            return HttpResponse::error_json(
+                400,
+                "invalid Iceberg export prefix: '..' traversal and control characters are forbidden",
+            );
+        }
+        raw_target.trim().to_string()
+    } else {
+        match validate_local_export_path(db, raw_target, "exports") {
+            Ok(p) => p,
+            Err(msg) => return HttpResponse::error_json(400, &msg),
+        }
+    };
+    let sql = val
+        .get("query")
+        .or_else(|| val.get("sql"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("SELECT * FROM spans");
+    let interval_secs = val
+        .get("interval_secs")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(3600);
+    let mut sched = match crate::storage::iceberg::IcebergRefreshSchedule::new(
+        &schedule_id,
+        table_name,
+        validated_target,
+        use_s3,
+        sql,
+        interval_secs,
+    ) {
+        Ok(s) => s,
+        Err(e) => return db_err_to_http_resp(e),
+    };
+    if let Some(inc) = val.get("incremental").and_then(|v| v.as_bool()) {
+        sched.incremental = inc;
+    }
+    if let Some(en) = val.get("enabled").and_then(|v| v.as_bool()) {
+        sched.enabled = en;
+    }
+    if let Some(ref role) = principal.resolved_role
+        && !principal.is_superuser
+    {
+        sched.role = Some(role.clone());
+    }
+    let saved = match db.add_iceberg_refresh_schedule(sched) {
+        Ok(s) => s,
+        Err(e) => return db_err_to_http_resp(e),
+    };
+    if val.get("run_now").and_then(|v| v.as_bool()) == Some(true) {
+        return match db.run_iceberg_refresh_schedule_now(&saved.schedule_id) {
+            Ok(ran) => HttpResponse::json(201, ran.to_json().to_canonical_string()),
+            Err(e) => db_err_to_http_resp(e),
+        };
+    }
+    HttpResponse::json(201, saved.to_json().to_canonical_string())
+}
+
+fn handle_delete_iceberg_schedule(
+    db: &TrajectDb,
+    schedule_id: &str,
+    principal: &AuthenticatedPrincipal,
+) -> HttpResponse {
+    if !principal.is_admin {
+        return HttpResponse::error_json(403, "forbidden: admin role required for Iceberg schedules");
+    }
+    match db.remove_iceberg_refresh_schedule(schedule_id) {
+        Ok(true) => {
+            let mut m = BTreeMap::new();
+            m.insert("schedule_id".into(), JsonValue::String(schedule_id.to_string()));
+            m.insert("deleted".into(), JsonValue::Bool(true));
+            HttpResponse::json(200, JsonValue::Object(m).to_canonical_string())
+        }
+        Ok(false) => HttpResponse::error_json(404, &format!("schedule '{schedule_id}' not found")),
+        Err(e) => db_err_to_http_resp(e),
+    }
+}
+
+fn handle_get_retention_policy(
+    db: &TrajectDb,
+    principal: &AuthenticatedPrincipal,
+) -> HttpResponse {
+    if !principal.is_admin {
+        return HttpResponse::error_json(403, "forbidden: admin role required for retention policy");
+    }
+    match db.get_retention_policy() {
+        Ok(pol) => HttpResponse::json(200, pol.to_json().to_canonical_string()),
+        Err(e) => db_err_to_http_resp(e),
+    }
+}
+
+fn handle_set_retention_policy(
+    db: &TrajectDb,
+    req: &HttpRequest,
+    principal: &AuthenticatedPrincipal,
+) -> HttpResponse {
+    if !principal.is_admin {
+        return HttpResponse::error_json(403, "forbidden: admin role required for retention policy");
+    }
+    let val = match parse_http_json_object_or_empty(req) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let policy = match crate::storage::tiering::RetentionPolicy::from_json(&val) {
+        Ok(pol) => pol,
+        Err(e) => return db_err_to_http_resp(e),
+    };
+    if let Err(e) = db.set_retention_policy(policy.clone()) {
+        return db_err_to_http_resp(e);
+    }
+    HttpResponse::json(200, policy.to_json().to_canonical_string())
 }
 
 // ── 4. Streaming Continuous Alerts & SSE Stream REST + MCP Core ──────────────────────────────────

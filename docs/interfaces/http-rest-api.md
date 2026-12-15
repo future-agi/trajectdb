@@ -273,6 +273,8 @@ This [generated index](https://github.com/future-agi/trajectdb/blob/main/scripts
 | `POST` | `/api/v1/admin/migrations/rollback` | Admin |
 | `GET` | `/api/v1/admin/queries` | Admin |
 | `POST` | `/api/v1/admin/retention` | Admin |
+| `GET` | `/api/v1/admin/retention/policy` | Admin |
+| `POST` | `/api/v1/admin/retention/policy` | Admin |
 | `GET` | `/api/v1/admin/scrub` | Admin |
 | `POST` | `/api/v1/admin/scrub` | Admin |
 | `GET` | `/api/v1/admin/tiers` | Admin |
@@ -304,6 +306,9 @@ This [generated index](https://github.com/future-agi/trajectdb/blob/main/scripts
 | `POST` | `/api/v1/branches/diff` | Read |
 | `POST` | `/api/v1/branches/drop` | Admin |
 | `POST` | `/api/v1/branches/merge` | Write |
+| `GET` | `/api/v1/branches/{id}/spans` | Read |
+| `POST` | `/api/v1/branches/{id}/spans` | Write |
+| `GET` | `/api/v1/branches/{id}/traces/{id}` | Read |
 | `DELETE` | `/api/v1/branches/{name}` | Admin |
 | `POST` | `/api/v1/cluster` | Read |
 | `GET` | `/api/v1/cluster/geo/policies` | Superuser |
@@ -328,6 +333,9 @@ This [generated index](https://github.com/future-agi/trajectdb/blob/main/scripts
 | `POST` | `/api/v1/flight/query` | Read |
 | `POST` | `/api/v1/flight/rl` | Admin |
 | `POST` | `/api/v1/iceberg/export` | Admin |
+| `GET` | `/api/v1/iceberg/schedules` | Admin |
+| `POST` | `/api/v1/iceberg/schedules` | Admin |
+| `DELETE` | `/api/v1/iceberg/schedules/{id}` | Admin |
 | `DELETE` | `/api/v1/iceberg/v1/namespaces/{namespace}/tables/{table}/refs` | Write |
 | `POST` | `/api/v1/iceberg/v1/namespaces/{namespace}/tables/{table}/refs` | Write |
 | `DELETE` | `/api/v1/iceberg/v1/namespaces/{namespace}/tables/{table}/refs/{name}` | Write |
@@ -783,7 +791,7 @@ The names and required arguments come from `tools/list`. The [MCP catalogue](../
 | `mine_scenarios` | Read | Read | — |
 | `prove_trace` | Read | Read | `trace_id` |
 | `prove_erasure` | Read | Superuser | `key_name` |
-| `manage_branch` | Read/write | Read list/diff, Write create/merge, Admin drop | `action` |
+| `manage_branch` | Read/write | Read list/diff/spans, Write create/write_spans/merge, Admin drop | `action` |
 | `manage_continuous_alert` | Read/write | Read list/history, Admin create/drop, Superuser for global changes | `action` |
 | `get_attestation_public_key` | Read | Read | — |
 | `slice_video` | Read | Read | `track_or_rig`, `start_ns`, `end_ns` |

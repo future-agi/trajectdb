@@ -199,6 +199,41 @@ pub fn span_overlay_key(trace_id: &str, span_id: &str) -> String {
     format!("{}::{}", span_key_part(trace_id), span_key_part(span_id))
 }
 
+fn unescape_span_key_part(part: &str) -> String {
+    if !part.contains('%') {
+        return part.to_string();
+    }
+    let bytes = part.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            match &bytes[i + 1..i + 3] {
+                b"3A" | b"3a" => {
+                    out.push(b':');
+                    i += 3;
+                    continue;
+                }
+                b"25" => {
+                    out.push(b'%');
+                    i += 3;
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Decode a `span_overlay_key` back into `(trace_id, span_id)`.
+pub fn decode_span_overlay_key(key: &str) -> Option<(String, String)> {
+    let (tp, sp) = key.split_once("::")?;
+    Some((unescape_span_key_part(tp), unescape_span_key_part(sp)))
+}
+
 pub fn span_overlay_key_for(span: &SpanRecord) -> String {
     span_overlay_key(&span.display_trace_id(), &span.display_span_id())
 }
@@ -1481,6 +1516,16 @@ pub struct MergeConflict {
     pub kind: ConflictKind,
     pub key: String,
     pub resolution: String,
+}
+
+/// Atomic merge result including the newly applied deltas for live main materialization.
+#[derive(Debug, Clone)]
+pub struct BranchMergeApplied {
+    pub report: MergeReport,
+    pub upserted_spans: Vec<SpanRecord>,
+    pub tombstoned_span_keys: Vec<String>,
+    pub upserted_evals: Vec<EvalRecord>,
+    pub appended_table_rows: BTreeMap<String, Vec<BTreeMap<String, JsonValue>>>,
 }
 
 /// Summary report returned after an atomic `merge_branch` commit.
@@ -3039,6 +3084,52 @@ impl BranchCatalog {
 
     /// Compute the exact structural + statistical diff between `base_branch` and `target_branch`
     /// within `tenant_id` in `O(|base_overlay| + |target_overlay|)` time.
+    /// Collect the exact set of `TraceId`s touched by overlays/tombstones of `base_branch`
+    /// and `target_branch` (plus whether any legacy v1 bare span-ID tombstone requires a full
+    /// tenant scan).
+    pub fn diff_touched_trace_ids(
+        &self,
+        base_branch: &str,
+        target_branch: &str,
+        tenant_id: &str,
+    ) -> Result<(HashSet<TraceId>, bool)> {
+        validate_branch_name(base_branch)?;
+        validate_branch_name(target_branch)?;
+        validate_tenant_id(tenant_id)?;
+
+        let g = self
+            .inner
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        let default_main = BranchMeta::new_main(tenant_id);
+        let base_meta = g.get_branch_ref(base_branch, tenant_id)?.unwrap_or(&default_main);
+        let target_meta = g
+            .get_branch_ref(target_branch, tenant_id)?
+            .unwrap_or(&default_main);
+
+        let mut trace_ids = HashSet::new();
+        let mut needs_full_scan = false;
+        for meta in [base_meta, target_meta] {
+            for sp in meta.overlay_spans.values() {
+                trace_ids.insert(sp.trace_id);
+            }
+            for ev in meta.overlay_evals.values() {
+                trace_ids.insert(ev.trace_id);
+            }
+            for tomb in &meta.tombstone_span_ids {
+                if let Some((tid_str, _)) = decode_span_overlay_key(tomb) {
+                    let (tid, _) = TraceId::parse_lossless(&tid_str);
+                    if !tid.is_zero() {
+                        trace_ids.insert(tid);
+                    }
+                } else {
+                    needs_full_scan = true;
+                }
+            }
+        }
+        Ok((trace_ids, needs_full_scan))
+    }
+
     pub fn diff_branches(
         &self,
         base_branch: &str,
@@ -3204,6 +3295,19 @@ impl BranchCatalog {
         tenant_id: &str,
         policy: MergeConflictPolicy,
     ) -> Result<MergeReport> {
+        self.merge_branch_with_applied(source, target, tenant_id, policy)
+            .map(|applied| applied.report)
+    }
+
+    /// Atomically 3-way merge `source` into `target` and return both [`MergeReport`] and the
+    /// delta payload applied by this commit (for materializing merges onto live `main`).
+    pub fn merge_branch_with_applied(
+        &self,
+        source: &str,
+        target: &str,
+        tenant_id: &str,
+        policy: MergeConflictPolicy,
+    ) -> Result<BranchMergeApplied> {
         validate_branch_name(source)?;
         validate_branch_name(target)?;
         validate_tenant_id(tenant_id)?;
@@ -3405,6 +3509,11 @@ impl BranchCatalog {
         let tombstones_merged = staged_span_tombstones.len();
         let evals_merged = staged_eval_upserts.len();
 
+        let applied_spans: Vec<SpanRecord> = staged_span_upserts.iter().map(|(_, sp)| sp.clone()).collect();
+        let applied_tombstones: Vec<String> = staged_span_tombstones.clone();
+        let applied_evals: Vec<EvalRecord> = staged_eval_upserts.iter().map(|(_, ev)| ev.clone()).collect();
+        let applied_table_rows: BTreeMap<String, Vec<BTreeMap<String, JsonValue>>> = staged_table_rows.clone();
+
         let mut new_target = dst_meta;
         // Preserve the last known origin from a catalog written before
         // merge_sources existed, before the next merge replaces its receipt.
@@ -3515,19 +3624,25 @@ impl BranchCatalog {
         }
 
         let conflicts_detected = conflicts.len();
-        Ok(MergeReport {
-            source_branch: source.to_string(),
-            target_branch: target.to_string(),
-            tenant_id: tenant_id.to_string(),
-            policy,
-            merge_seq,
-            spans_merged,
-            tombstones_merged,
-            evals_merged,
-            table_rows_merged,
-            conflicts_detected,
-            conflicts_resolved: conflicts_detected,
-            conflicts,
+        Ok(BranchMergeApplied {
+            report: MergeReport {
+                source_branch: source.to_string(),
+                target_branch: target.to_string(),
+                tenant_id: tenant_id.to_string(),
+                policy,
+                merge_seq,
+                spans_merged,
+                tombstones_merged,
+                evals_merged,
+                table_rows_merged,
+                conflicts_detected,
+                conflicts_resolved: conflicts_detected,
+                conflicts,
+            },
+            upserted_spans: applied_spans,
+            tombstoned_span_keys: applied_tombstones,
+            upserted_evals: applied_evals,
+            appended_table_rows: applied_table_rows,
         })
     }
 

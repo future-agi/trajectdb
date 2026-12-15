@@ -185,4 +185,4 @@ Stop Studio and run the installer from the checkout.
 ./studio/install.sh --uninstall
 ```
 
-This leaves saved profiles, unencrypted tokens and SQL in browser storage. Follow the [separate deletion steps](studio-troubleshooting.md#remove-saved-data) to purge them.
+Named saved searches in both TrajectDB Studio (up to 60 saved queries in the SQL Workbench) and the embedded server UI console (`GET /` via `localStorage` key `tdb_ui_saved_searches`, storing the query and search filter) are **browser-local per origin** and are not shared across users or devices. Uninstalling Studio leaves saved profiles, unencrypted tokens and browser-local saved SQL in storage. Follow the [separate deletion steps](studio-troubleshooting.md#remove-saved-data) to purge them.

@@ -475,7 +475,8 @@ fn tier_two_segments_cold(
         tape_after_secs: None,
         expire_after_secs: None,
         keep_eval_scores_forever: true,
-        created_ns: BASE_NS,
+        rules: Vec::new(),
+            created_ns: BASE_NS,
     })
     .unwrap();
     let ret = db
@@ -930,6 +931,7 @@ fn test_th13530_pending_only_lww_delete_survives_compaction_cold_attach_and_reco
             tape_after_secs: None,
             expire_after_secs: None,
             keep_eval_scores_forever: true,
+            rules: Vec::new(),
             created_ns: BASE_NS,
         })
         .unwrap();
@@ -1081,6 +1083,7 @@ fn test_th13530_unflushed_pending_only_lww_delete_survives_crash_wal_replay() {
             tape_after_secs: None,
             expire_after_secs: None,
             keep_eval_scores_forever: true,
+            rules: Vec::new(),
             created_ns: BASE_NS,
         })
         .unwrap();
@@ -1248,6 +1251,7 @@ fn test_th13529_31_40_failed_cold_purge_in_ingest_spans_lww_switches_dedup_on_du
             tape_after_secs: None,
             expire_after_secs: None,
             keep_eval_scores_forever: true,
+            rules: Vec::new(),
             created_ns: BASE_NS,
         })
         .unwrap();
@@ -1535,6 +1539,7 @@ fn test_th13530_cow_branch_pinned_compaction_retains_tombstones_while_cold_pendi
             tape_after_secs: None,
             expire_after_secs: None,
             keep_eval_scores_forever: true,
+            rules: Vec::new(),
             created_ns: BASE_NS,
         })
         .unwrap();

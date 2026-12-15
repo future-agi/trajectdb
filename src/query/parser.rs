@@ -546,6 +546,24 @@ impl Parser<'_> {
         ))
     }
 
+    fn parse_optional_branch_clause(&mut self) -> Result<(Option<crate::storage::iceberg_catalog::IcebergReadTarget>, Option<String>)> {
+        if self.peek_kw("AS") && self.peek_kw_at(1, "OF") && self.peek_kw_at(2, "BRANCH") {
+            self.advance(); // AS
+            self.advance(); // OF
+            self.advance(); // BRANCH
+            let b = self.expect_str_or_ident()?;
+            crate::storage::branching::validate_branch_name(&b)?;
+            return Ok((None, Some(b)));
+        }
+        if self.peek_kw("BRANCH") && matches!(self.peek_at(1), Token::StringLit(_) | Token::Ident(_)) {
+            self.advance(); // BRANCH
+            let b = self.expect_str_or_ident()?;
+            crate::storage::branching::validate_branch_name(&b)?;
+            return Ok((None, Some(b)));
+        }
+        Ok((self.parse_optional_time_travel()?, None))
+    }
+
     fn expect_bounded_usize(&mut self, label: &str, min: usize, max: usize) -> Result<usize> {
         let neg = if matches!(self.peek(), Token::Minus) {
             self.advance();
@@ -979,6 +997,12 @@ impl Parser<'_> {
         if self.eat_kw("INSERT") {
             self.expect_kw("INTO")?;
             let (database, table) = self.parse_db_and_table_ident()?;
+            let mut branch: Option<String> = None;
+            if self.eat_kw("BRANCH") {
+                let b = self.expect_str_or_ident()?;
+                crate::storage::branching::validate_branch_name(&b)?;
+                branch = Some(b);
+            }
             let mut columns = Vec::new();
             if matches!(self.peek(), Token::LParen) {
                 self.advance();
@@ -1019,11 +1043,17 @@ impl Parser<'_> {
                     break;
                 }
             }
+            if branch.is_none() && self.eat_kw("BRANCH") {
+                let b = self.expect_str_or_ident()?;
+                crate::storage::branching::validate_branch_name(&b)?;
+                branch = Some(b);
+            }
             return Ok(Statement::InsertInto {
                 database,
                 table,
                 columns,
                 values,
+                branch,
             });
         }
         if self.eat_kw("UPDATE") {
@@ -2787,23 +2817,31 @@ impl Parser<'_> {
             from_alias,
             from_column_aliases,
             time_travel,
+            branch,
         ) = if has_from {
             let (tbl, raw) = self.parse_table_ref_with_raw()?;
             let mut is_final = self.eat_kw("FINAL");
-            let mut time_travel = self.parse_optional_time_travel()?;
+            let (mut time_travel, mut branch) = self.parse_optional_branch_clause()?;
             let alias = self.parse_optional_alias()?;
             let col_aliases = if alias.is_some() {
                 self.parse_optional_column_aliases()?
             } else {
                 Vec::new()
             };
-            if time_travel.is_none() {
-                time_travel = self.parse_optional_time_travel()?;
+            if time_travel.is_none() && branch.is_none() {
+                let (tt, br) = self.parse_optional_branch_clause()?;
+                time_travel = tt;
+                branch = br;
+            } else if branch.is_none() && self.peek_kw("BRANCH") && matches!(self.peek_at(1), Token::StringLit(_) | Token::Ident(_)) {
+                self.advance();
+                let b = self.expect_str_or_ident()?;
+                crate::storage::branching::validate_branch_name(&b)?;
+                branch = Some(b);
             }
             if self.eat_kw("FINAL") {
                 is_final = true;
             }
-            (tbl, raw, is_final, alias, col_aliases, time_travel)
+            (tbl, raw, is_final, alias, col_aliases, time_travel, branch)
         } else {
             (
                 TableRef::MaterializedView("__dual__".into()),
@@ -2811,6 +2849,7 @@ impl Parser<'_> {
                 false,
                 None,
                 Vec::new(),
+                None,
                 None,
             )
         };
@@ -3176,6 +3215,7 @@ impl Parser<'_> {
             from_alias,
             from_column_aliases,
             time_travel,
+            branch,
             joins,
             array_joins,
             sample,
@@ -3430,6 +3470,7 @@ impl Parser<'_> {
                         from_alias: None,
                         from_column_aliases: Vec::new(),
                         time_travel: None,
+                        branch: None,
                         joins: Vec::new(),
                         array_joins: Vec::new(),
                         sample: None,
@@ -3537,6 +3578,9 @@ impl Parser<'_> {
                 || self.peek_kw_at(1, "ANTI")
                 || self.peek_kw_at(1, "ASOF"))
         {
+            return Ok(None);
+        }
+        if self.peek_kw("BRANCH") && matches!(self.peek_at(1), Token::StringLit(_) | Token::Ident(_)) {
             return Ok(None);
         }
         if let Token::Ident(s) = self.peek()
@@ -3794,6 +3838,7 @@ impl Parser<'_> {
                                 from_alias: None,
                                 from_column_aliases: Vec::new(),
                                 time_travel: None,
+                                branch: None,
                                 joins: Vec::new(),
                                 array_joins: Vec::new(),
                                 sample: None,

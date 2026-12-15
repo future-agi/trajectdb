@@ -1,0 +1,993 @@
+//! End-to-End Integration Tests for branch writes, scheduled Iceberg refresh, trace retention rules, and `/ui` saved searches:
+//! - Writing replayed/alternate turns onto CoW data branches (HTTP, SQL INSERT ... BRANCH,
+//!   MCP `manage_branch`), `SELECT ... FROM spans BRANCH`, diff, main isolation, and merge.
+//! - Scheduled incremental Iceberg v2 lakehouse refresh, selector/rule-based longer
+//!   retention for flagged traces (including mixed segments), and `/ui` browser-local saved searches.
+
+use std::collections::{BTreeMap, HashMap};
+use std::fs;
+use std::path::PathBuf;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use trajectdb::codec::json::{self, JsonValue};
+use trajectdb::engine::{DbConfig, TrajectDb};
+use trajectdb::model::ids::{now_unix_nanos, SpanId, TraceId};
+use trajectdb::model::span::{ChatMessage, Span, SpanKind, SpanStatus};
+use trajectdb::server::http::HttpRequest;
+use trajectdb::server::routes::handle_request;
+use trajectdb::storage::branching::MergeConflictPolicy;
+use trajectdb::storage::iceberg::IcebergRefreshSchedule;
+use trajectdb::storage::iceberg_catalog::read_iceberg_table_to_rows;
+use trajectdb::storage::tiering::{RetentionPolicy, RetentionRule};
+
+fn tmp_dir(label: &str) -> PathBuf {
+    std::env::temp_dir().join(format!(
+        "tdb_e2e_{label}_{}_{}",
+        std::process::id(),
+        SpanId::new_random().to_hex()
+    ))
+}
+
+fn http_req(
+    method: &str,
+    path: &str,
+    query: &str,
+    headers: Vec<(&str, &str)>,
+    body: &str,
+) -> HttpRequest {
+    let mut h = HashMap::new();
+    for (k, v) in headers {
+        h.insert(k.to_ascii_lowercase(), v.to_string());
+    }
+    HttpRequest {
+        method: method.to_string(),
+        path: path.to_string(),
+        query: query.to_string(),
+        headers: h,
+        body: body.as_bytes().to_vec(),
+    }
+}
+
+fn parse_body(resp: &trajectdb::server::http::HttpResponse) -> JsonValue {
+    let s = std::str::from_utf8(&resp.body).unwrap();
+    json::parse(s).unwrap_or_else(|e| panic!("invalid JSON body ({e}): {s}"))
+}
+
+#[test]
+fn test_replay_checkpoint_branch_writes_diff_and_merge_e2e() {
+    let dir = tmp_dir("br_branch_replay");
+    let _ = fs::remove_dir_all(&dir);
+    let mut cfg = DbConfig::new(&dir);
+    cfg.api_keys = vec!["admin-secret-br1".into()];
+    let db = TrajectDb::open(cfg).unwrap();
+    db.query("CREATE ROLE writer WRITE API_KEY 'writer-secret-br1'").unwrap();
+    db.query("GRANT ALL ON spans TO writer").unwrap();
+    db.query("CREATE ROLE reader API_KEY 'reader-secret-br1'").unwrap();
+    db.query("GRANT SELECT ON spans TO reader").unwrap();
+    let admin_hdr = ("authorization", "Bearer admin-secret-br1");
+    let writer_hdr = ("authorization", "Bearer writer-secret-br1");
+    let reader_hdr = ("authorization", "Bearer reader-secret-br1");
+
+    // 1. Ingest a 5-step fixture trace onto main.
+    let tid = TraceId([0xaa; 16]);
+    let tid_hex = tid.to_hex();
+    let sids: Vec<SpanId> = (1u8..=5).map(|i| SpanId([i; 8])).collect();
+    let base_ns = 1_700_100_000_000_000_000u64;
+    let spans = vec![
+        Span {
+            trace_id: tid,
+            span_id: sids[0],
+            name: "step_1_system".into(),
+            kind: SpanKind::Agent,
+            model: "claude-4-sonnet".into(),
+            step_index: 1,
+            start_ns: base_ns + 1_000,
+            end_ns: base_ns + 2_000,
+            status: SpanStatus::Ok,
+            input_messages: vec![
+                ChatMessage::new("system", "You are a debugger."),
+                ChatMessage::new("user", "Inspect failure"),
+            ],
+            output_text: "plan step 1".into(),
+            cost_usd: 0.002,
+            ..Span::default()
+        },
+        Span {
+            trace_id: tid,
+            span_id: sids[1],
+            parent_span_id: Some(sids[0]),
+            name: "step_2_tool".into(),
+            kind: SpanKind::Tool,
+            tool_name: "read_logs".into(),
+            tool_args: "{\"file\":\"app.log\"}".into(),
+            tool_result: "ERROR timeout line 42".into(),
+            step_index: 2,
+            start_ns: base_ns + 3_000,
+            end_ns: base_ns + 4_000,
+            status: SpanStatus::Ok,
+            ..Span::default()
+        },
+        Span {
+            trace_id: tid,
+            span_id: sids[2],
+            parent_span_id: Some(sids[1]),
+            name: "step_3_think".into(),
+            kind: SpanKind::Llm,
+            model: "claude-4-sonnet".into(),
+            step_index: 3,
+            start_ns: base_ns + 5_000,
+            end_ns: base_ns + 6_000,
+            status: SpanStatus::Ok,
+            input_messages: vec![
+                ChatMessage::new("system", "You are a debugger."),
+                ChatMessage::new("user", "Inspect failure"),
+                ChatMessage::new("assistant", "Tool output shows timeout at line 42."),
+            ],
+            output_text: "checkpoint step 3".into(),
+            cost_usd: 0.003,
+            ..Span::default()
+        },
+        Span {
+            trace_id: tid,
+            span_id: sids[3],
+            parent_span_id: Some(sids[2]),
+            name: "step_4_patch".into(),
+            kind: SpanKind::Llm,
+            model: "claude-4-sonnet".into(),
+            step_index: 4,
+            start_ns: base_ns + 7_000,
+            end_ns: base_ns + 8_000,
+            status: SpanStatus::Ok,
+            output_text: "original step 4".into(),
+            cost_usd: 0.010,
+            ..Span::default()
+        },
+        Span {
+            trace_id: tid,
+            span_id: sids[4],
+            parent_span_id: Some(sids[3]),
+            name: "step_5_verify".into(),
+            kind: SpanKind::Llm,
+            model: "claude-4-sonnet".into(),
+            step_index: 5,
+            start_ns: base_ns + 9_000,
+            end_ns: base_ns + 10_000,
+            status: SpanStatus::Ok,
+            output_text: "original step 5".into(),
+            cost_usd: 0.005,
+            ..Span::default()
+        },
+    ];
+    db.ingest_spans(spans).unwrap();
+    db.flush().unwrap();
+
+    // 2. Replay checkpoint at step 3 over HTTP.
+    let replay_resp = handle_request(
+        &db,
+        &http_req("POST", &format!("/api/v1/replay/{tid_hex}/3"), "", vec![admin_hdr], ""),
+    );
+    assert_eq!(replay_resp.status, 200);
+    let replay_json = parse_body(&replay_resp);
+    let cp = replay_json.get("checkpoint").unwrap();
+    assert_eq!(cp.get("trace_id").and_then(|v| v.as_str()), Some(tid_hex.as_str()));
+    assert_eq!(cp.get("step_index").and_then(|v| v.as_i64()), Some(3));
+    let fork_tid = replay_json
+        .get("suggested_fork_trace_id")
+        .and_then(|v| v.as_str())
+        .unwrap()
+        .to_string();
+    assert_ne!(fork_tid, tid_hex);
+
+    // 3. Create branch `alt` off `main`.
+    let cr = handle_request(
+        &db,
+        &http_req("POST", "/api/v1/branches", "", vec![writer_hdr], r#"{"name":"alt","parent":"main"}"#),
+    );
+    assert_eq!(cr.status, 201);
+    let cr_json = parse_body(&cr);
+    let branch_id = cr_json.get("branch_id").and_then(|v| v.as_str()).unwrap();
+    assert!(!branch_id.is_empty());
+
+    // Reader cannot write spans to branch `alt` (403) and read-only header cannot write (403).
+    let ro_rej = handle_request(
+        &db,
+        &http_req(
+            "POST",
+            "/api/v1/branches/alt/spans",
+            "",
+            vec![reader_hdr],
+            &format!(r#"{{"trace_id":"{tid_hex}","span_id":"{}","name":"denied","step_index":4}}"#, sids[3].to_hex()),
+        ),
+    );
+    assert_eq!(ro_rej.status, 403);
+    let ro_hdr_rej = handle_request(
+        &db,
+        &http_req(
+            "POST",
+            "/api/v1/spans",
+            "branch=alt",
+            vec![writer_hdr, ("x-trajectdb-read-only", "1")],
+            &format!(r#"{{"trace_id":"{tid_hex}","span_id":"{}","name":"denied","step_index":4}}"#, sids[3].to_hex()),
+        ),
+    );
+    assert_eq!(ro_hdr_rej.status, 403);
+
+    // 4a. Write alternate step 4 onto branch `alt` via POST /api/v1/branches/alt/spans (replaces sids[3]).
+    let alt_step4_body = format!(
+        r#"{{"spans":[{{"trace_id":"{tid_hex}","span_id":"{}","parent_span_id":"{}","name":"step_4_patch","kind":"LLM","model":"gpt-5.4","step_index":4,"start_ns":{},"end_ns":{},"status":"OK","output_text":"alternate step 4 branch","cost_usd":0.004,"forked_from_trace":"{tid_hex}","forked_from_step":3,"input_messages":[{{"role":"system","content":"You are a debugger."}},{{"role":"user","content":"Inspect failure"}},{{"role":"assistant","content":"Applied alternate timeout fix."}}]}}]}}"#,
+        sids[3].to_hex(),
+        sids[2].to_hex(),
+        base_ns + 7_000,
+        base_ns + 8_000,
+    );
+    let w_alt = handle_request(
+        &db,
+        &http_req("POST", "/api/v1/branches/alt/spans", "", vec![writer_hdr], &alt_step4_body),
+    );
+    assert_eq!(w_alt.status, 201, "branch write failed: {}", String::from_utf8_lossy(&w_alt.body));
+    let w_alt_json = parse_body(&w_alt);
+    assert_eq!(w_alt_json.get("ingested").and_then(|v| v.as_i64()), Some(1));
+    assert_eq!(w_alt_json.get("branch").and_then(|v| v.as_str()), Some("alt"));
+
+    // 4b. Write an additional turn onto branch `alt` via SQL `INSERT INTO spans BRANCH 'alt'`.
+    let sql_ins = format!(
+        "INSERT INTO spans BRANCH 'alt' (trace_id, span_id, name, kind, model, output_text, step_index, status) VALUES ('{tid_hex}', '0606060606060606', 'step_4b_alt_check', 'LLM', 'gpt-5.4', 'branch sql insert turn', 4, 'OK')"
+    );
+    let q_ins = handle_request(
+        &db,
+        &http_req(
+            "POST",
+            "/api/v1/query",
+            "",
+            vec![writer_hdr],
+            &JsonValue::Object(BTreeMap::from([("query".into(), JsonValue::String(sql_ins))])).to_canonical_string(),
+        ),
+    );
+    assert_eq!(q_ins.status, 200, "SQL INSERT BRANCH failed: {}", String::from_utf8_lossy(&q_ins.body));
+
+    // 5. Main MUST remain unchanged (both via REST and SQL, with and without query cache!).
+    let main_traces = handle_request(
+        &db,
+        &http_req("GET", &format!("/api/v1/traces/{tid_hex}/spans"), "", vec![admin_hdr], ""),
+    );
+    assert_eq!(main_traces.status, 200);
+    let main_traces_val = parse_body(&main_traces);
+    let main_spans_arr = main_traces_val.as_array().unwrap();
+    assert_eq!(main_spans_arr.len(), 5);
+    assert!(main_spans_arr.iter().any(|s| s.get("output_text").and_then(|v| v.as_str()) == Some("original step 4")));
+    assert!(!main_spans_arr.iter().any(|s| s.get("output_text").and_then(|v| v.as_str()) == Some("alternate step 4 branch")));
+
+    // Warm main query cache intentionally, then verify SELECT ... BRANCH 'alt' never hits main cached result.
+    let main_sql_q = r#"{"query":"SELECT span_id, output_text FROM spans ORDER BY start_ns"}"#;
+    let q_main_1 = handle_request(&db, &http_req("POST", "/api/v1/query", "", vec![admin_hdr], main_sql_q));
+    assert_eq!(q_main_1.status, 200);
+    let q_main_body = String::from_utf8_lossy(&q_main_1.body);
+    assert!(q_main_body.contains("original step 4"));
+    assert!(!q_main_body.contains("alternate step 4 branch"));
+
+    let q_alt_sql = handle_request(
+        &db,
+        &http_req(
+            "POST",
+            "/api/v1/query",
+            "",
+            vec![admin_hdr],
+            r#"{"query":"SELECT span_id, output_text FROM spans BRANCH 'alt' ORDER BY start_ns"}"#,
+        ),
+    );
+    assert_eq!(q_alt_sql.status, 200, "SELECT BRANCH failed: {}", String::from_utf8_lossy(&q_alt_sql.body));
+    let q_alt_body = String::from_utf8_lossy(&q_alt_sql.body);
+    assert!(q_alt_body.contains("alternate step 4 branch"), "got: {q_alt_body}");
+    assert!(q_alt_body.contains("branch sql insert turn"), "got: {q_alt_body}");
+    assert!(!q_alt_body.contains("original step 4"), "main step 4 leaked into alt: {q_alt_body}");
+
+    // Also verify GET /api/v1/branches/alt/traces/<tid> & MCP manage_branch write_spans/spans!
+    let get_br_tr = handle_request(
+        &db,
+        &http_req("GET", &format!("/api/v1/branches/alt/traces/{tid_hex}"), "", vec![reader_hdr], ""),
+    );
+    assert_eq!(get_br_tr.status, 200);
+    let get_br_s = String::from_utf8_lossy(&get_br_tr.body);
+    assert!(get_br_s.contains("alternate step 4 branch"), "got: {get_br_s}");
+
+    let mcp_write = handle_request(
+        &db,
+        &http_req(
+            "POST",
+            "/mcp",
+            "",
+            vec![writer_hdr],
+            &format!(
+                r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"manage_branch","arguments":{{"action":"write_spans","branch":"alt","spans":[{{"trace_id":"{tid_hex}","span_id":"0707070707070707","name":"mcp_branch_turn","kind":"LLM","step_index":5,"start_ns":{},"end_ns":{},"status":"OK","output_text":"mcp alt turn"}}]}}}}}}"#,
+                base_ns + 11_000,
+                base_ns + 12_000,
+            ),
+        ),
+    );
+    assert_eq!(mcp_write.status, 200);
+    let mcp_write_body = String::from_utf8_lossy(&mcp_write.body);
+    assert!(mcp_write_body.contains("ingested") && !mcp_write_body.contains(r#""isError":true"#), "MCP write_spans error: {mcp_write_body}");
+
+    let mcp_read = handle_request(
+        &db,
+        &http_req(
+            "POST",
+            "/mcp",
+            "",
+            vec![reader_hdr],
+            &format!(
+                r#"{{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{{"name":"manage_branch","arguments":{{"action":"spans","branch":"alt","trace_id":"{tid_hex}"}}}}}}"#
+            ),
+        ),
+    );
+    assert_eq!(mcp_read.status, 200);
+    let mcp_read_body = String::from_utf8_lossy(&mcp_read.body);
+    assert!(mcp_read_body.contains("mcp alt turn"), "MCP branch spans missing turn: {mcp_read_body}");
+
+    // Also verify branch rehydration cleanly reconstructs alternate prompt!
+    let rehyd = handle_request(
+        &db,
+        &http_req(
+            "POST",
+            "/api/v1/compaction/rehydrate",
+            "",
+            vec![reader_hdr],
+            &format!(r#"{{"trace_id":"{tid_hex}","branch":"alt"}}"#),
+        ),
+    );
+    assert_eq!(rehyd.status, 200, "branch rehydrate failed: {}", String::from_utf8_lossy(&rehyd.body));
+    let rehyd_s = String::from_utf8_lossy(&rehyd.body);
+    assert!(rehyd_s.contains("Applied alternate timeout fix"), "got: {rehyd_s}");
+
+    // 6. Diff main vs alt shows modified + added span!
+    let diff_resp = handle_request(
+        &db,
+        &http_req("POST", "/api/v1/branches/diff", "", vec![reader_hdr], r#"{"base":"main","target":"alt"}"#),
+    );
+    assert_eq!(diff_resp.status, 200);
+    let diff_json = parse_body(&diff_resp);
+    let modified_cnt = diff_json.get("modified_spans").and_then(|v| v.as_i64()).unwrap();
+    let added_cnt = diff_json.get("added_spans").and_then(|v| v.as_i64()).unwrap();
+    assert!(modified_cnt >= 1, "expected modified span in diff: {diff_json:?}");
+    assert!(added_cnt >= 2, "expected added spans in diff: {diff_json:?}");
+
+    // 7. Merge `alt` into `main`, then verify `main` now serves the merged alternate turns!
+    let merge_resp = handle_request(
+        &db,
+        &http_req(
+            "POST",
+            "/api/v1/branches/merge",
+            "",
+            vec![writer_hdr],
+            r#"{"source":"alt","target":"main","policy":"source_wins"}"#,
+        ),
+    );
+    assert_eq!(merge_resp.status, 200, "merge failed: {}", String::from_utf8_lossy(&merge_resp.body));
+    let m_json = parse_body(&merge_resp);
+    assert_eq!(m_json.get("spans_merged").and_then(|v| v.as_i64()), Some(3));
+
+    let post_merge_main = handle_request(
+        &db,
+        &http_req("POST", "/api/v1/query", "", vec![admin_hdr], main_sql_q),
+    );
+    assert_eq!(post_merge_main.status, 200);
+    let pm_s = String::from_utf8_lossy(&post_merge_main.body);
+    assert!(pm_s.contains("alternate step 4 branch"), "merged span missing on main: {pm_s}");
+    assert!(pm_s.contains("branch sql insert turn"), "merged sql span missing on main: {pm_s}");
+    assert!(!pm_s.contains("original step 4"), "stale step 4 still visible on main: {pm_s}");
+
+    drop(db);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_scheduled_iceberg_refresh_creates_incremental_snapshots() {
+    let dir = tmp_dir("lake_iceberg_sched");
+    let _ = fs::remove_dir_all(&dir);
+    let lake_dir = dir.join("exports").join("scheduled_lake");
+
+    let cfg = DbConfig::new(&dir).with_iceberg_refresh(
+        1,
+        lake_dir.to_string_lossy().as_ref(),
+        "spans",
+        "SELECT trace_id, span_id, model, cost_usd FROM spans ORDER BY start_ns",
+        false,
+    );
+    let db = TrajectDb::open(cfg).unwrap();
+
+    // Ingest Span 1 and wait for automatic background scheduled refresh Snapshot 1.
+    let tid1 = TraceId([0x11; 16]);
+    db.ingest_spans(vec![Span {
+        trace_id: tid1,
+        span_id: SpanId([0x01; 8]),
+        name: "turn_1".into(),
+        model: "claude-4-sonnet".into(),
+        start_ns: 1_700_000_001_000_000_000,
+        end_ns: 1_700_000_002_000_000_000,
+        cost_usd: 0.011,
+        ..Span::default()
+    }])
+    .unwrap();
+
+    let deadline1 = Instant::now() + Duration::from_secs(8);
+    loop {
+        if let Some(s) = db
+            .list_iceberg_refresh_schedules()
+            .into_iter()
+            .find(|s| s.schedule_id == "default-iceberg-refresh")
+            && s.last_sequence_number == Some(1)
+        {
+            break;
+        }
+        assert!(Instant::now() < deadline1, "timed out waiting for Iceberg Snapshot 1");
+        thread::sleep(Duration::from_millis(100));
+    }
+
+    let meta_s1 = fs::read_to_string(lake_dir.join("metadata").join("v1.metadata.json")).unwrap();
+    let table_loc = json::parse(&meta_s1)
+        .unwrap()
+        .get("location")
+        .and_then(|v| v.as_str())
+        .unwrap()
+        .to_string();
+    let (_, rows_s1) = read_iceberg_table_to_rows(&table_loc, &lake_dir, None, None).unwrap();
+    assert_eq!(rows_s1.len(), 1);
+
+    // Ingest Span 2; next scheduled tick appends ONLY Span 2 as Snapshot 2.
+    let tid2 = TraceId([0x22; 16]);
+    db.ingest_spans(vec![Span {
+        trace_id: tid2,
+        span_id: SpanId([0x02; 8]),
+        name: "turn_2".into(),
+        model: "gpt-5.4".into(),
+        start_ns: 1_700_000_003_000_000_000,
+        end_ns: 1_700_000_004_000_000_000,
+        cost_usd: 0.022,
+        ..Span::default()
+    }])
+    .unwrap();
+
+    let deadline2 = Instant::now() + Duration::from_secs(8);
+    loop {
+        if let Some(s) = db
+            .list_iceberg_refresh_schedules()
+            .into_iter()
+            .find(|s| s.schedule_id == "default-iceberg-refresh")
+            && s.last_sequence_number == Some(2)
+        {
+            break;
+        }
+        assert!(Instant::now() < deadline2, "timed out waiting for Iceberg Snapshot 2");
+        thread::sleep(Duration::from_millis(100));
+    }
+
+    let (_, rows_s2) = read_iceberg_table_to_rows(&table_loc, &lake_dir, None, None).unwrap();
+    assert_eq!(rows_s2.len(), 2, "Snapshot 2 should preserve Snapshot 1 row and append Span 2");
+
+    // Verify HTTP GET/POST/DELETE schedule management as admin too.
+    let list_r = handle_request(&db, &http_req("GET", "/api/v1/iceberg/schedules", "", vec![], ""));
+    assert_eq!(list_r.status, 200);
+    assert_eq!(parse_body(&list_r).get("count").and_then(|v| v.as_i64()), Some(1));
+
+    let post_r = handle_request(
+        &db,
+        &http_req(
+            "POST",
+            "/api/v1/iceberg/schedules",
+            "",
+            vec![],
+            r#"{"schedule_id":"manual-check","target":"manual_lake","table_name":"spans","interval_secs":3600,"run_now":true}"#,
+        ),
+    );
+    assert_eq!(post_r.status, 201, "POST schedule failed: {}", String::from_utf8_lossy(&post_r.body));
+    let del_r = handle_request(&db, &http_req("DELETE", "/api/v1/iceberg/schedules/manual-check", "", vec![], ""));
+    assert_eq!(del_r.status, 200);
+
+    drop(db);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_rule_based_retention_preserves_flagged_traces_beyond_base_ttl() {
+    let dir = tmp_dir("lake_retention_rules");
+    let _ = fs::remove_dir_all(&dir);
+    let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+
+    // Configure rule-based policy over HTTP: base expires after 60s, flagged traces kept 365 days!
+    let pol_body = r#"{
+        "policy_id": "flagged_1yr",
+        "warm_after_secs": 30,
+        "expire_after_secs": 60,
+        "keep_eval_scores_forever": true,
+        "rules": [
+            {
+                "rule_id": "keep-flagged-1yr",
+                "match_field": "flagged",
+                "match_value": "true",
+                "warm_after_secs": 30,
+                "expire_after_secs": 31536000
+            }
+        ]
+    }"#;
+    let set_r = handle_request(&db, &http_req("POST", "/api/v1/admin/retention/policy", "", vec![], pol_body));
+    assert_eq!(set_r.status, 200, "set policy failed: {}", String::from_utf8_lossy(&set_r.body));
+    let get_r = handle_request(&db, &http_req("GET", "/api/v1/admin/retention/policy", "", vec![], ""));
+    assert_eq!(get_r.status, 200);
+    let got_pol = parse_body(&get_r);
+    assert_eq!(got_pol.get("rules").and_then(|v| v.as_array()).map(|a| a.len()), Some(1));
+
+    // Confirm RetentionPolicy round-trip and ingest both a flagged and an unflagged trace 5 min ago into ONE segment.
+    let now = now_unix_nanos();
+    let old_ns = now.saturating_sub(300 * 1_000_000_000);
+    let flagged_tid = TraceId([0xf1; 16]);
+    let unflagged_tid = TraceId([0x0e; 16]);
+    let mut flagged_attrs = BTreeMap::new();
+    flagged_attrs.insert("flagged".into(), JsonValue::Bool(true));
+
+    db.ingest_spans(vec![
+        Span {
+            trace_id: flagged_tid,
+            span_id: SpanId([0xf1; 8]),
+            name: "important_flagged".into(),
+            start_ns: old_ns,
+            end_ns: old_ns + 1_000,
+            attributes: flagged_attrs,
+            ..Span::default()
+        },
+        Span {
+            trace_id: unflagged_tid,
+            span_id: SpanId([0x0e; 8]),
+            name: "routine_ephemeral".into(),
+            start_ns: old_ns,
+            end_ns: old_ns + 1_000,
+            ..Span::default()
+        },
+    ])
+    .unwrap();
+    db.flush().unwrap();
+
+    // Verify policy directly matches RetentionRule helper cleanly as well.
+    let loaded_pol: RetentionPolicy = RetentionPolicy::from_json(&got_pol).unwrap();
+    assert_eq!(loaded_pol.rules, vec![RetentionRule {
+        rule_id: "keep-flagged-1yr".into(),
+        match_field: "flagged".into(),
+        match_value: Some("true".into()),
+        warm_after_secs: Some(30),
+        cold_after_secs: None,
+        tape_after_secs: None,
+        expire_after_secs: Some(31_536_000),
+        never_expire: false,
+    }]);
+
+    // Apply retention at `now` (age = 300s >= base 60s, but < rule 31536000s!).
+    let res = db.apply_retention(None, None, Some(now)).unwrap();
+    assert_eq!(res.get("expired_spans").and_then(|v| v.as_i64()), Some(1), "res={res:?}");
+    assert_eq!(res.get("protected_spans").and_then(|v| v.as_i64()), Some(1), "res={res:?}");
+
+    assert!(db.get_trace_spans(&unflagged_tid).unwrap().is_empty(), "unflagged span should have expired");
+    let kept = db.get_trace_spans(&flagged_tid).unwrap();
+    assert_eq!(kept.len(), 1, "flagged span must survive base TTL under retention rule");
+    assert_eq!(kept[0].name, "important_flagged");
+
+    drop(db);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_web_ui_contains_browser_local_saved_searches_without_xss() {
+    let dir = tmp_dir("lake_ui");
+    let _ = fs::remove_dir_all(&dir);
+    let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+    let resp = handle_request(&db, &http_req("GET", "/", "", vec![], ""));
+    assert_eq!(resp.status, 200);
+    let html = String::from_utf8(resp.body).unwrap();
+    assert!(html.contains("tdb_ui_saved_searches"));
+    assert!(html.contains("saveSearchBtn"));
+    assert!(html.contains("openSearchBtn"));
+    assert!(html.contains("savedSearchSelect"));
+    assert!(html.contains("browser-locally per origin"));
+    let script_start = html.find("<script>").expect("expected <script> tag in web UI HTML") + "<script>".len();
+    let script_end = html[script_start..]
+        .find("</script>")
+        .map(|off| script_start + off)
+        .expect("expected closing </script> tag in web UI HTML");
+    let js_path = dir.join("web_ui_script_check.js");
+    fs::write(&js_path, &html[script_start..script_end]).unwrap();
+    if std::process::Command::new("node")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success())
+    {
+        let out = std::process::Command::new("node")
+            .arg("--check")
+            .arg(&js_path)
+            .output()
+            .expect("run node --check");
+        assert!(
+            out.status.success(),
+            "embedded web UI script failed node --check: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    drop(db);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+
+#[test]
+fn test_default_branch_diffs_project_scoped_spans_when_single_tenant() {
+    let dir = tmp_dir("br_project_diff");
+    let _ = fs::remove_dir_all(&dir);
+    let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+    let tid = TraceId([0x5a; 16]);
+    let sid = SpanId([0x04; 8]);
+    let mut attrs = BTreeMap::new();
+    attrs.insert("project_id".into(), JsonValue::String("acme_prod".into()));
+    db.ingest_spans(vec![Span {
+        trace_id: tid,
+        span_id: sid,
+        name: "step_4".into(),
+        output_text: "original step 4".into(),
+        attributes: attrs.clone(),
+        ..Span::default()
+    }])
+    .unwrap();
+
+    let br_resp = handle_request(
+        &db,
+        &http_req(
+            "POST",
+            "/api/v1/branches",
+            "",
+            vec![("content-type", "application/json")],
+            r#"{"name":"alt","parent":"main"}"#,
+        ),
+    );
+    assert!(br_resp.status == 200 || br_resp.status == 201, "br={}", br_resp.status);
+
+    let wr_resp = handle_request(
+        &db,
+        &http_req(
+            "POST",
+            "/api/v1/branches/alt/spans",
+            "",
+            vec![("content-type", "application/json")],
+            &format!(
+                r#"{{"spans":[{{"trace_id":"{}","span_id":"{}","project_id":"acme_prod","name":"step_4","output_text":"alt step 4"}}]}}"#,
+                tid.to_hex(),
+                sid.to_hex(),
+            ),
+        ),
+    );
+    assert!(wr_resp.status == 200 || wr_resp.status == 201, "status={}", wr_resp.status);
+
+    let diff_resp = handle_request(
+        &db,
+        &http_req(
+            "POST",
+            "/api/v1/branches/diff",
+            "",
+            vec![("content-type", "application/json")],
+            r#"{"base":"main","target":"alt"}"#,
+        ),
+    );
+    assert_eq!(diff_resp.status, 200);
+    let diff = parse_body(&diff_resp);
+    assert_eq!(diff.get("modified_spans").and_then(|v| v.as_i64()), Some(1), "diff={diff:?}");
+    assert_eq!(diff.get("added_spans").and_then(|v| v.as_i64()), Some(0), "diff={diff:?}");
+
+    // When an RLS policy enables multi-tenant isolation, the "default" branch tenant
+    // must NOT treat another project's spans as part of its baseline!
+    db.query("CREATE ROLE acme_reader API_KEY 'acme-key-1'").unwrap();
+    db.query("CREATE POLICY acme_only ON spans FOR acme_reader USING (tenant_id = 'acme_prod')").unwrap();
+    let multi_diff = db.diff_branches("main", "alt", "default").unwrap();
+    assert_eq!(multi_diff.modified_spans.len(), 0);
+    assert_eq!(multi_diff.added_spans.len(), 1);
+    drop(db);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+
+#[test]
+fn test_rule_based_retention_preserves_entire_five_span_trace_across_segments() {
+    let dir = tmp_dir("lake_retention_whole_trace");
+    let _ = fs::remove_dir_all(&dir);
+    let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+
+    let pol_body = r#"{
+        "policy_id": "flagged_trace_1yr",
+        "warm_after_secs": 30,
+        "expire_after_secs": 60,
+        "keep_eval_scores_forever": true,
+        "rules": [
+            {
+                "rule_id": "keep-flagged-1yr",
+                "match_field": "flagged",
+                "match_value": "true",
+                "warm_after_secs": 30,
+                "expire_after_secs": 31536000
+            }
+        ]
+    }"#;
+    let set_r = handle_request(
+        &db,
+        &http_req("POST", "/api/v1/admin/retention/policy", "", vec![], pol_body),
+    );
+    assert_eq!(set_r.status, 200, "set policy failed: {}", String::from_utf8_lossy(&set_r.body));
+
+    let now = now_unix_nanos();
+    let old_ns = now.saturating_sub(300 * 1_000_000_000);
+    let flagged_tid = TraceId([0xf5; 16]);
+    let unflagged_tid = TraceId([0x0a; 16]);
+    let root_sid = SpanId([0x10; 8]);
+    let mut root_attrs = BTreeMap::new();
+    root_attrs.insert("flagged".into(), JsonValue::Bool(true));
+
+    // Segment 1: flagged root span + 1 unflagged control span.
+    db.ingest_spans(vec![
+        Span {
+            trace_id: flagged_tid,
+            span_id: root_sid,
+            name: "flagged_root".into(),
+            start_ns: old_ns,
+            end_ns: old_ns + 1_000,
+            attributes: root_attrs,
+            ..Span::default()
+        },
+        Span {
+            trace_id: unflagged_tid,
+            span_id: SpanId([0xa1; 8]),
+            name: "control_1".into(),
+            start_ns: old_ns,
+            end_ns: old_ns + 1_000,
+            ..Span::default()
+        },
+    ])
+    .unwrap();
+    db.flush().unwrap();
+
+    // Segment 2: 4 unflagged child spans of `flagged_tid` + 1 unflagged control span.
+    let mut seg2_spans = Vec::new();
+    for i in 1u8..=4 {
+        seg2_spans.push(Span {
+            trace_id: flagged_tid,
+            span_id: SpanId([0x10 + i; 8]),
+            parent_span_id: Some(root_sid),
+            name: format!("child_{i}"),
+            start_ns: old_ns + u64::from(i) * 2_000,
+            end_ns: old_ns + u64::from(i) * 2_000 + 1_000,
+            ..Span::default()
+        });
+    }
+    seg2_spans.push(Span {
+        trace_id: unflagged_tid,
+        span_id: SpanId([0xa2; 8]),
+        parent_span_id: Some(SpanId([0xa1; 8])),
+        name: "control_2".into(),
+        start_ns: old_ns + 10_000,
+        end_ns: old_ns + 11_000,
+        ..Span::default()
+    });
+    db.ingest_spans(seg2_spans).unwrap();
+    db.flush().unwrap();
+
+    let res = db.apply_retention(None, None, Some(now)).unwrap();
+    assert_eq!(res.get("expired_spans").and_then(|v| v.as_i64()), Some(2), "res={res:?}");
+    assert_eq!(res.get("protected_spans").and_then(|v| v.as_i64()), Some(5), "res={res:?}");
+
+    assert!(
+        db.get_trace_spans(&unflagged_tid).unwrap().is_empty(),
+        "unflagged control trace must expire"
+    );
+    let kept = db.get_trace_spans(&flagged_tid).unwrap();
+    assert_eq!(
+        kept.len(),
+        5,
+        "all 5 spans (root + 4 unflagged siblings in segment 2) must survive trace-level retention"
+    );
+
+    drop(db);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_rls_merge_delete_tombstone_removes_scoped_span_on_main_without_affecting_other_tenant() {
+    let dir = tmp_dir("br_rls_merge_del");
+    let _ = fs::remove_dir_all(&dir);
+    let mut cfg = DbConfig::new(&dir);
+    cfg.api_keys = vec!["admin-rls-m1".into()];
+    let db = TrajectDb::open(cfg).unwrap();
+
+    db.query("CREATE ROLE acme_writer WRITE API_KEY 'acme-w-key'").unwrap();
+    db.query("GRANT ALL ON spans TO acme_writer").unwrap();
+    db.query("CREATE POLICY acme_w_pol ON spans FOR acme_writer USING (tenant_id = 'acme_prod')").unwrap();
+    db.query("CREATE ROLE acme_reader API_KEY 'acme-r-key'").unwrap();
+    db.query("GRANT SELECT ON spans TO acme_reader").unwrap();
+    db.query("CREATE POLICY acme_r_pol ON spans FOR acme_reader USING (tenant_id = 'acme_prod')").unwrap();
+
+    db.query("CREATE ROLE other_writer WRITE API_KEY 'other-w-key'").unwrap();
+    db.query("GRANT ALL ON spans TO other_writer").unwrap();
+    db.query("CREATE POLICY other_w_pol ON spans FOR other_writer USING (tenant_id = 'other_prod')").unwrap();
+    db.query("CREATE ROLE other_reader API_KEY 'other-r-key'").unwrap();
+    db.query("GRANT SELECT ON spans TO other_reader").unwrap();
+    db.query("CREATE POLICY other_r_pol ON spans FOR other_reader USING (tenant_id = 'other_prod')").unwrap();
+
+    let tid = TraceId([0x7b; 16]);
+    let sid = SpanId([0x42; 8]);
+    let base_ns = 1_700_200_000_000_000_000u64;
+
+    let mut acme_attrs = BTreeMap::new();
+    acme_attrs.insert("tenant_id".into(), JsonValue::String("acme_prod".into()));
+    let mut other_attrs = BTreeMap::new();
+    other_attrs.insert("tenant_id".into(), JsonValue::String("other_prod".into()));
+
+    db.write_spans_to_branch_as_role(
+        "main",
+        "acme_prod",
+        vec![Span {
+            trace_id: tid,
+            span_id: sid,
+            name: "acme_span_to_delete".into(),
+            start_ns: base_ns,
+            end_ns: base_ns + 1_000,
+            attributes: acme_attrs,
+            ..Span::default()
+        }],
+        Some("acme_writer"),
+    )
+    .unwrap();
+    db.write_spans_to_branch_as_role(
+        "main",
+        "other_prod",
+        vec![Span {
+            trace_id: tid,
+            span_id: sid,
+            name: "other_tenant_survives".into(),
+            start_ns: base_ns + 2_000,
+            end_ns: base_ns + 3_000,
+            attributes: other_attrs,
+            ..Span::default()
+        }],
+        Some("other_writer"),
+    )
+    .unwrap();
+    db.flush().unwrap();
+
+    // Fork branch for acme_prod, delete the span on the branch, and merge into main.
+    db.create_branch("rls_del_branch", Some("main"), "acme_prod", "rls delete test")
+        .unwrap();
+    db.branches
+        .delete_span_in_branch_for_trace("rls_del_branch", "acme_prod", &tid.to_hex(), &sid.to_hex())
+        .unwrap();
+    let rep = db
+        .merge_branch("rls_del_branch", "main", "acme_prod", MergeConflictPolicy::SourceWins)
+        .unwrap();
+    assert_eq!(rep.tombstones_merged, 1, "expected tombstone merge count, got {rep:?}");
+
+    let acme_res = db
+        .query_as_role("SELECT span_id, name FROM spans", Some("acme_reader"))
+        .unwrap();
+    assert!(
+        acme_res.rows.is_empty(),
+        "acme_reader must see 0 spans after RLS merge-delete, got {:?}",
+        acme_res.rows
+    );
+    let other_res = db
+        .query_as_role("SELECT span_id, name FROM spans", Some("other_reader"))
+        .unwrap();
+    assert_eq!(
+        other_res.rows.len(),
+        1,
+        "other_prod span with same (trace_id, span_id) must survive acme_prod merge-delete"
+    );
+
+    // Flush and reopen to verify LWW tombstone persistence on disk.
+    db.flush().unwrap();
+    drop(db);
+    let mut cfg2 = DbConfig::new(&dir);
+    cfg2.api_keys = vec!["admin-rls-m1".into()];
+    let db2 = TrajectDb::open(cfg2).unwrap();
+    let acme_after_reopen = db2
+        .query_as_role("SELECT span_id, name FROM spans", Some("acme_reader"))
+        .unwrap();
+    assert!(
+        acme_after_reopen.rows.is_empty(),
+        "deleted RLS span must stay deleted across reopen: {:?}",
+        acme_after_reopen.rows
+    );
+    let other_after_reopen = db2
+        .query_as_role("SELECT span_id, name FROM spans", Some("other_reader"))
+        .unwrap();
+    assert_eq!(other_after_reopen.rows.len(), 1);
+
+    drop(db2);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_scheduled_iceberg_refresh_exceeding_50k_rows_across_restart_no_reappend() {
+    let dir = tmp_dir("lake_iceberg_50k");
+    let _ = fs::remove_dir_all(&dir);
+    let lake_dir = dir.join("exports").join("lake_50k");
+
+    let mut sched = IcebergRefreshSchedule::new(
+        "over-50k-sched",
+        "spans",
+        lake_dir.to_string_lossy().as_ref(),
+        false,
+        "SELECT trace_id, span_id, name FROM spans",
+        3600,
+    )
+    .unwrap();
+    sched.incremental = true;
+
+    let total_initial = 50_050usize;
+    let base_ns = 1_700_300_000_000_000_000u64;
+    let make_span = |idx: usize| -> Span {
+        let mut tid_bytes = [0u8; 16];
+        tid_bytes[..8].copy_from_slice(&(idx as u64).to_be_bytes());
+        let mut sid_bytes = [0u8; 8];
+        sid_bytes.copy_from_slice(&((idx as u64) + 1).to_be_bytes());
+        Span {
+            trace_id: TraceId(tid_bytes),
+            span_id: SpanId(sid_bytes),
+            name: format!("span_{idx}"),
+            start_ns: base_ns + (idx as u64) * 1_000,
+            end_ns: base_ns + (idx as u64) * 1_000 + 500,
+            ..Span::default()
+        }
+    };
+
+    {
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        db.add_iceberg_refresh_schedule(sched).unwrap();
+        for chunk_start in (0..total_initial).step_by(10_010) {
+            let chunk_end = (chunk_start + 10_010).min(total_initial);
+            let batch: Vec<Span> = (chunk_start..chunk_end).map(&make_span).collect();
+            db.ingest_spans(batch).unwrap();
+        }
+        db.flush().unwrap();
+
+        let s1 = db.run_iceberg_refresh_schedule_now("over-50k-sched").unwrap();
+        assert_eq!(s1.last_rows_exported, total_initial);
+        assert_eq!(s1.total_rows_exported, total_initial as u64);
+        assert_eq!(s1.runs_total, 1);
+    }
+
+    // Reopen DB from disk: fingerprint sidecar + WAL watermark must prevent re-appending any of the 50,050 rows.
+    {
+        let db2 = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        let s2 = db2.run_iceberg_refresh_schedule_now("over-50k-sched").unwrap();
+        assert_eq!(
+            s2.last_rows_exported, 0,
+            "unchanged tick after restart must export 0 duplicate rows"
+        );
+        assert_eq!(s2.total_rows_exported, total_initial as u64);
+
+        // Now ingest 10 new spans after reopen; only those 10 must be appended.
+        let extra_batch: Vec<Span> = (total_initial..total_initial + 10).map(&make_span).collect();
+        db2.ingest_spans(extra_batch).unwrap();
+        db2.flush().unwrap();
+
+        let s3 = db2.run_iceberg_refresh_schedule_now("over-50k-sched").unwrap();
+        assert_eq!(s3.last_rows_exported, 10, "only the 10 new spans must export");
+        assert_eq!(s3.total_rows_exported, (total_initial + 10) as u64);
+
+        let meta_s1 = fs::read_to_string(lake_dir.join("metadata").join("v1.metadata.json")).unwrap();
+        let table_loc = json::parse(&meta_s1)
+            .unwrap()
+            .get("location")
+            .and_then(|v| v.as_str())
+            .unwrap()
+            .to_string();
+        let (_, all_rows) = read_iceberg_table_to_rows(&table_loc, &lake_dir, None, None).unwrap();
+        assert_eq!(
+            all_rows.len(),
+            total_initial + 10,
+            "lake table must contain exactly 50,060 unique rows across restart"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}

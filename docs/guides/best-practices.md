@@ -127,7 +127,30 @@ Keep highly selective predicates on explicit columns. Measure pruning and latenc
 
 ### Retention Policies & Restore Testing
 
-For segment lifecycle rules, configure a [`RetentionPolicy`](https://github.com/future-agi/trajectdb/blob/main/src/storage/tiering.rs) using the Rust method [`TrajectDb::set_retention_policy`](https://github.com/future-agi/trajectdb/blob/main/src/engine.rs). Inspect tier placement with `GET /api/v1/admin/tiers`. The [`POST /api/v1/admin/retention` route](https://github.com/future-agi/trajectdb/blob/main/src/server/routes.rs) triggers a retention pass using the existing policy. It cannot set policy thresholds. A pass can expire data. Check the configured rules and test restoration before triggering it.
+For segment lifecycle rules, configure a [`RetentionPolicy`](https://github.com/future-agi/trajectdb/blob/main/src/storage/tiering.rs) either via [`POST /api/v1/admin/retention/policy`](../interfaces/http-rest-api.md) (`GET /api/v1/admin/retention/policy` to inspect) or the Rust method [`TrajectDb::set_retention_policy`](https://github.com/future-agi/trajectdb/blob/main/src/engine.rs). Add selector-based `rules` (for example matching `"match_field": "flagged", "match_value": "true"`, or matching a span tag via `"match_field": "tag"`) to grant matching traces longer retention (`expire_after_secs` or `never_expire: true`): during `POST /api/v1/admin/retention`, TrajectDB evaluates mixed segments row by row, expires unprotected spans, and rewrites protected spans cleanly into surviving segments. Inspect tier placement with `GET /api/v1/admin/tiers`, and test restoration before triggering a retention pass.
+
+<!-- illustrative -->
+```json
+{
+  "policy_id": "prod_flagged_1yr",
+  "warm_after_secs": 604800,
+  "expire_after_secs": 2592000,
+  "keep_eval_scores_forever": true,
+  "rules": [
+    {
+      "rule_id": "keep-flagged-1yr",
+      "match_field": "flagged",
+      "match_value": "true",
+      "warm_after_secs": 604800,
+      "expire_after_secs": 31536000
+    }
+  ]
+}
+```
+
+### Scheduled Iceberg v2 lakehouse refresh
+
+To continuously sync incremental snapshots to Apache Iceberg v2 (rather than one-shot `/api/v1/iceberg/export`), start `trajectdb serve` with `--iceberg-refresh-interval-secs` and `--iceberg-refresh-target` (plus optional `--iceberg-refresh-table`, `--iceberg-refresh-query`, `--iceberg-refresh-object-store`) or manage schedules over HTTP with `GET /api/v1/iceberg/schedules`, `POST /api/v1/iceberg/schedules`, and `DELETE /api/v1/iceberg/schedules/{id}`. Each scheduled tick filters out already-exported rows using persisted watermarks so only newly arrived spans append a new Iceberg v2 manifest and snapshot.
 
 Custom-table TTL has a separate lifecycle. [Explicit compaction](../reference/table-engines.md) can delete matching rows. Test matching and nonmatching rows on both sides of the expiry boundary.
 

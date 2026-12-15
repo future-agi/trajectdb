@@ -102,6 +102,11 @@ The following [constructor expressions](https://github.com/future-agi/trajectdb/
 | `geo_default_deny_unregistered` | `false` |
 | `read_only` | `false` |
 | `manifest_poll_interval_ms` | `500` |
+| `iceberg_refresh_interval_secs` | `None` |
+| `iceberg_refresh_target` | `None` |
+| `iceberg_refresh_table` | `"spans".to_string()` |
+| `iceberg_refresh_query` | `"SELECT * FROM spans".to_string()` |
+| `iceberg_refresh_object_store` | `false` |
 
 ## `serve` {#serve}
 
@@ -136,6 +141,11 @@ The following [constructor expressions](https://github.com/future-agi/trajectdb/
 | `--help` | switch | — | Off |
 | `--http-max-connections` | value | `TRAJECTDB_HTTP_MAX_CONNECTIONS` | RAM / 64 KiB, clamped to 4,096–65,536, at most 3/4 of the open-file limit (RAM is host memory, or a quarter of a lower cgroup memory limit) |
 | `--http-max-queue` | value | `TRAJECTDB_HTTP_MAX_QUEUE` | RAM / 128 KiB, clamped to 4,096–32,768 (RAM is host memory, or a quarter of a lower cgroup memory limit) |
+| `--iceberg-refresh-interval-secs` | value | `TRAJECTDB_ICEBERG_REFRESH_INTERVAL_SECS` | Unset (scheduled refresh off) |
+| `--iceberg-refresh-object-store` | switch | `TRAJECTDB_ICEBERG_REFRESH_OBJECT_STORE` | false |
+| `--iceberg-refresh-query` | value | `TRAJECTDB_ICEBERG_REFRESH_QUERY` | SELECT * FROM spans |
+| `--iceberg-refresh-table` | value | `TRAJECTDB_ICEBERG_REFRESH_TABLE` | spans |
+| `--iceberg-refresh-target` | value | `TRAJECTDB_ICEBERG_REFRESH_TARGET` | Unset |
 | `--kms-ca-cert` | value | `TRAJECTDB_KMS_CA_CERT` | Unset |
 | `--kms-cache-ttl-secs` | value | `TRAJECTDB_KMS_CACHE_TTL_SECS` | 300 s |
 | `--kms-client-cert` | value | `TRAJECTDB_KMS_CLIENT_CERT` | Unset |
