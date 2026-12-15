@@ -266,12 +266,12 @@ LIMIT 20;
 
 -- O(1) Incremental Streaming Rollup View (DDSketch P50/P95/P99 + HLL++ distinct traces)
 CREATE ROLLUP VIEW hourly_model_stats
-  GROUP BY model, bucket_ms(60000)
-  AGGREGATES COUNT(*), SUM(cost_usd), DDSKETCH(duration_ms), HLL(trace_id);
+  BUCKET 1h GROUP BY model
+  METRICS COUNT(*), SUM(cost_usd), DDSKETCH(duration_ms), HLL(trace_id);
 SELECT * FROM rollup('hourly_model_stats');
 
 -- Fail-closed EU Geo-Residency & Offline Post-Quantum Cryptographic Compliance Proof
-SET GEO RESIDENCY POLICY FOR 'eu_enterprise' REGIONS ('eu-west-1', 'eu-central-1') STRICT;
+SET GEO RESIDENCY POLICY 'eu_enterprise' REGION 'eu-west-1' ALLOWED 'eu-central-1' MODE STRICT;
 VERIFY COMPLIANCE;
 ```
 

@@ -119,14 +119,117 @@ def examples(page, work, env):
     return count
 
 
+
+BANNED_DDL_PATTERNS = (
+    ("bucket_ms(", re.compile(r"\bbucket_ms\s*\(")),
+    ("AGGREGATES", re.compile(r"\bAGGREGATES\s+(?:COUNT|SUM|MIN|MAX|AVG|DDSKETCH|HLL)\b", re.I)),
+    ("SET GEO RESIDENCY POLICY FOR", re.compile(r"\bSET\s+GEO\s+RESIDENCY\s+POLICY\s+FOR\b", re.I)),
+    ("DROP GEO RESIDENCY POLICY FOR", re.compile(r"\bDROP\s+GEO\s+RESIDENCY\s+POLICY\s+FOR\b", re.I)),
+    ("REGIONS (...)", re.compile(r"\bREGIONS\s*\(", re.I)),
+)
+
+
+def check_banned_ddl_syntax():
+    targets = [ROOT / "README.md", *sorted(DOCS.rglob("*.md"))]
+    for path in targets:
+        text = path.read_text()
+        for label, pattern in BANNED_DDL_PATTERNS:
+            m = pattern.search(text)
+            if m:
+                line = text.count("\n", 0, m.start()) + 1
+                raise ValueError(f"{path.relative_to(ROOT)}:{line}: unsupported DDL syntax {label!r}")
+
+
+def post_json(url, route, data):
+    body = subprocess.check_output([
+        "curl", "-q", "--noproxy", "*", "--silent", "--show-error",
+        "--max-time", "20", "--header", "Content-Type: application/json",
+        "--data-binary", "@-", "--write-out", "\n%{http_code}", url + route,
+    ], input=json.dumps(data), text=True)
+    payload, status = body.rsplit("\n", 1)
+    return int(status), json.loads(payload)
+
+
+def check_readme_rollup_and_residency(binary):
+    readme = (ROOT / "README.md").read_text()
+    blocks = list(re.finditer(
+        r"^<!-- (test|illustrative) -->\n```sql\n(.*?)^```$", readme, re.M | re.S
+    ))
+    assert blocks, "README.md missing illustrative SQL block"
+    sql_block = blocks[0].group(2)
+    stmts = [s.strip() for s in re.split(r"(?m)(?<=;)[ \t]*\n", sql_block) if s.strip()]
+    rollup_create = next(s for s in stmts if "CREATE ROLLUP VIEW hourly_model_stats" in s)
+    rollup_select = next(s for s in stmts if "FROM rollup('hourly_model_stats')" in s)
+    geo_set = next(s for s in stmts if "SET GEO RESIDENCY POLICY 'eu_enterprise'" in s)
+    verify_sql = next(s for s in stmts if "VERIFY COMPLIANCE" in s)
+    traj_sql = next(s for s in stmts if "WHERE s.TRAJECTORY" in s)
+
+    with tempfile.TemporaryDirectory() as tmp:
+        work = Path(tmp)
+        # Pass 1: execute README statements verbatim, ingest sample spans, verify rollup & residency state
+        with serve(binary, work) as env:
+            url = env["TDB_URL"]
+            for sql in (rollup_create, rollup_select, geo_set, verify_sql, traj_sql):
+                query(url, sql)
+
+            ingest_status, ingest_res = post_json(url, "/api/v1/spans/batch", {
+                "spans": [
+                    {"trace_id": "t-ddl-1", "span_id": "s-1", "project_id": "default", "name": "call1", "kind": "LLM", "model": "gpt-4o", "duration_ms": 100.0, "cost_usd": 0.01},
+                    {"trace_id": "t-ddl-2", "span_id": "s-2", "project_id": "default", "name": "call2", "kind": "LLM", "model": "gpt-4o", "duration_ms": 300.0, "cost_usd": 0.03},
+                ]
+            })
+            if ingest_status not in (200, 201):
+                raise ValueError(f"ingest failed: HTTP {ingest_status} {ingest_res}")
+
+            for label, check_fn in (
+                ("rollup columns", lambda: _assert_readme_state(url)),
+            ):
+                check_fn()
+
+        # Pass 2: restart server on same data directory to verify persistence across restart
+        with serve(binary, work) as env:
+            url = env["TDB_URL"]
+            span_count = query(url, "SELECT count(*) AS c FROM spans;")["rows"][0]["c"]
+            if span_count != 2:
+                raise ValueError(f"expected 2 persisted spans after restart, got {span_count}")
+            _assert_readme_state(url)
+            query(url, "DROP GEO RESIDENCY POLICY 'eu_enterprise';")
+            policies_after_drop = query(url, "SHOW GEO RESIDENCY POLICIES;")["rows"]
+            if any(r.get("tenant_id") == "eu_enterprise" for r in policies_after_drop):
+                raise ValueError(f"eu_enterprise policy still present after DROP: {policies_after_drop}")
+            query(url, "DROP ROLLUP VIEW hourly_model_stats;")
+    print("README.md rollup/geo-residency DDL + ingest + restart persistence: PASSED")
+
+
+def _assert_readme_state(url):
+    rollup_res = query(url, "SELECT * FROM rollup('hourly_model_stats');")
+    required_cols = {"model", "count", "sum_cost_usd", "quantiles_duration_ms_p50", "quantiles_duration_ms_p95", "uniq_trace_id"}
+    missing_cols = required_cols - set(rollup_res["columns"])
+    if missing_cols:
+        raise ValueError(f"rollup missing expected metric columns: {sorted(missing_cols)}")
+    rows = [r for r in rollup_res["rows"] if r.get("model") == "gpt-4o"]
+    if len(rows) != 1 or rows[0]["count"] != 2 or abs(float(rows[0]["sum_cost_usd"]) - 0.04) > 1e-6 or rows[0]["uniq_trace_id"] != 2:
+        raise ValueError(f"unexpected rollup metrics: {rollup_res['rows']}")
+    views = query(url, "SHOW ROLLUP VIEWS;")["rows"]
+    if not any(v.get("name") == "hourly_model_stats" for v in views):
+        raise ValueError(f"hourly_model_stats missing from SHOW ROLLUP VIEWS: {views}")
+    policies = query(url, "SHOW GEO RESIDENCY POLICIES;")["rows"]
+    eu = [p for p in policies if p.get("tenant_id") == "eu_enterprise"]
+    if not eu or eu[0].get("home_region") != "eu-west-1" or "eu-central-1" not in str(eu[0].get("authorized_regions", "")) or "strict" not in str(eu[0].get("mode", "")).lower():
+        raise ValueError(f"unexpected SHOW GEO RESIDENCY POLICIES: {policies}")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", required=True, type=Path)
     args = parser.parse_args()
     generate_sql_reference.generate()
+    check_banned_ddl_syntax()
+    binary = args.binary.resolve(strict=True)
+    check_readme_rollup_and_residency(binary)
     with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp)
-        with serve(args.binary.resolve(strict=True), work) as env:
+        with serve(binary, work) as env:
             tables = generate_sql_reference.systems()
             for name, columns in tables.items():
                 result = query(env["TDB_URL"], f"SELECT * FROM system.{name} LIMIT 0")
