@@ -208,6 +208,7 @@ jobs:
         run: cd sdk/go && go test -v ./...
       - name: Documentation Snippet & Reference Checks
         run: |
+          python3 -m unittest discover -s scripts -p 'test_check_docs_snippets.py' -v
           python3 scripts/check_docs_snippets.py --binary target/release/trajectdb
           python3 scripts/generate_cli_docs.py --check --binary target/release/trajectdb
           python3 scripts/check_sql_reference.py --binary target/release/trajectdb

@@ -16,10 +16,39 @@ PAGES = (
     "docs/getting-started/authentication.md",
 )
 
+# Statements that an illustrative block may show only if a test block on the same page runs
+# the same statement, so a showcase can never drift to grammar the parser rejects.
+CHECKED_STATEMENTS = ("CREATE ROLLUP VIEW", "SET GEO RESIDENCY POLICY")
+
+
+def normalize(sql):
+    return " ".join(sql.split()).rstrip(";").strip()
+
+
+def checked(statements):
+    return [s for s in statements if normalize(s).upper().startswith(CHECKED_STATEMENTS)]
+
+
+def executed_statements(block):
+    """SQL passed to `trajectdb query` in a shell test, one per quoted argument."""
+    joined = re.sub(r"\\\n\s*", " ", block)
+    return [normalize(sql) for sql in re.findall(r'trajectdb query\b[^"\n]*"([^"]*)"', joined)]
+
+
+def check_illustrative(page, shown, executed):
+    for start, sql in shown:
+        if normalize(sql) not in executed:
+            raise ValueError(
+                f"{page}:{start}: illustrative statement is not run by any test block on this "
+                f"page: {normalize(sql)}"
+            )
+
 
 def commands(page):
     lines = page.read_text(encoding="utf-8").splitlines()
     scripts = []
+    shown = []
+    executed = set()
     cursor = 0
     while cursor < len(lines):
         match = re.fullmatch(r"(`{3,}|~{3,})(.*)", lines[cursor].strip())
@@ -36,14 +65,20 @@ def commands(page):
         block = "\n".join(lines[start:cursor])
         cursor += 1
         if marker == "<!-- illustrative -->":
+            if language.strip() == "sql":
+                # Drop SQL line comments, then split statements at semicolons.
+                code = re.sub(r"(?m)--.*$", "", block)
+                shown.extend((start, sql) for sql in checked(code.split(";")))
             continue
         if marker != "<!-- test -->":
             raise ValueError(f"{page}:{start}: expected <!-- test --> or <!-- illustrative -->")
         if language.strip() not in {"sh", "bash", "shell"} or not block.strip():
             raise ValueError(f"{page}:{start}: expected a nonempty shell test")
         scripts.append(f"# {page}:{start}\n{block}\n")
+        executed.update(executed_statements(block))
     if not scripts:
         raise ValueError(f"{page}: no executable examples")
+    check_illustrative(page, shown, executed)
     return scripts
 
 
