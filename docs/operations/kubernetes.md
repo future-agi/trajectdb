@@ -43,6 +43,7 @@ For the examples, both release and namespace are `trajectdb`. In the DNS rules, 
 | `kms.existingSecret` → `trajectdb-kms` | `kms-keys` in [KeyRing format](key-management.md). Preserve the original keys for existing volumes and backups. |
 | `objectStore.credentialsSecret` → `trajectdb-s3-creds` | With static S3 credentials supply `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` and, for temporary credentials, `AWS_SESSION_TOKEN`. |
 | `objectStore.caSecret` → unset | Optional. `ca.crt` with the PEM CA that signed a private object-store endpoint, see [MinIO or Ceph](#cloud-overlays). |
+| `objectStore.publishIntervalMs` → `1000` | Timed publication flush interval in ms under `objectStore.primary=true` (`0` disables; each flush rotates a WAL archive segment, see [retention and restore](backup-restore-pitr.md#point-in-time-recovery-limits)). |
 
 Issue all new leaves **before** adding pods. The default (`meshTls.perPodCerts=true`, `meshTls.csi.enabled=false`) mounts a shared Secret containing the set of peer key files within each StatefulSet, paired with dedicated role Secrets for coordinator, reader and backup-verify pods. Per-pod file selection does not isolate private keys from other pods mounting that Secret; for stricter isolation, enable `meshTls.csi.enabled=true` with `cert-manager-csi-driver` (or another cluster certificate CSI integration). When both `tls.enabled=true` and `multiRaft.enabled=true` are set, Helm fails template rendering if `meshTls.perPodCerts=false` or if any role Secret is empty or matches `meshTls.existingSecret`.
 

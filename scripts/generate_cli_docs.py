@@ -64,7 +64,7 @@ DEFAULTS = {
     "wal-fsync-every": "1 (sync each append or group)", "scrub-interval-secs": "3,600 s",
     "manifest-poll-ms": "500 ms", "nvme-cache-mb": "4,096 MiB if enabled",
     "nvme-cache-max-mb": "Alias of --nvme-cache-mb", "object-store-prefix": "trajectdb",
-    "object-store-publish-interval-ms": "0 (off)",
+    "object-store-publish-interval-ms": "1,000 ms (0 disables)",
     "multi-raft-heartbeat-ms": "40 ms", "multi-raft-election-timeout-ms": "300 ms",
     "max-fanin-mb": "64 MiB", "shard-connect-timeout-ms": "1,500 ms",
     "pg-port": "5432", "pg-tls-mode": "prefer", "pg-db": "postgres", "pg-user": "postgres", "compat-columns": "peerdb",

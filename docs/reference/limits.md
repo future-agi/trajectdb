@@ -41,7 +41,7 @@ These defaults apply to this checkout. Each layer checks its own budget. A trans
 | WAL archive size | 512 MiB | Byte pressure also prunes history. | [storage/wal.rs:837](https://github.com/future-agi/trajectdb/blob/main/src/storage/wal.rs#L837) |
 | pg-mirror without spill | 64 MiB | Buffered transaction exceeding the budget fails. | [streaming/pg_cdc.rs:394](https://github.com/future-agi/trajectdb/blob/main/src/streaming/pg_cdc.rs#L394) |
 | pg-mirror buffer | 250,000 operations | Spill if enabled, otherwise fail. | [streaming/pg_cdc.rs:395](https://github.com/future-agi/trajectdb/blob/main/src/streaming/pg_cdc.rs#L395) |
-| pg-mirror CLI spill threshold | 32 MiB | Begin disk spill. Set --tx-spill-threshold-mb 0 to disable. | [bin/trajectdb.rs:10591](https://github.com/future-agi/trajectdb/blob/main/src/bin/trajectdb.rs#L10591) |
+| pg-mirror CLI spill threshold | 32 MiB | Begin disk spill. Set --tx-spill-threshold-mb 0 to disable. | [bin/trajectdb.rs:10601](https://github.com/future-agi/trajectdb/blob/main/src/bin/trajectdb.rs#L10601) |
 | pg-mirror transaction spill | 4,096 MiB | Stop the transaction before exceeding the disk ceiling. | [streaming/pg_cdc.rs:410](https://github.com/future-agi/trajectdb/blob/main/src/streaming/pg_cdc.rs#L410) |
 | pg-mirror COPY row | 64 MiB | A snapshot or backfill row over the limit stops the mirror with an error naming the table. Hex-encoded bytea counts about twice its size. | [streaming/pg_cdc.rs:89](https://github.com/future-agi/trajectdb/blob/main/src/streaming/pg_cdc.rs#L89) |
 

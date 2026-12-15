@@ -15,6 +15,27 @@ data:
   TRAJECTDB_RATE_LIMIT_RPS: {{ .Values.engine.rateLimitRps | quote }}
   TRAJECTDB_OBJECT_STORE: {{ .Values.objectStore.uri | quote }}
   TRAJECTDB_OBJECT_STORE_PRIMARY: {{ .Values.objectStore.primary | quote }}
+  {{- /* Decimals in values.yaml decode as float64 (scientific notation from 1e6 up under quote);
+         format integer milliseconds explicitly so 0, 1000, and large values reach the binary verbatim. */}}
+  {{- $rawPublish := index .Values.objectStore "publishIntervalMs" }}
+  {{- if or (not (hasKey .Values.objectStore "publishIntervalMs")) (kindIs "invalid" $rawPublish) }}
+  TRAJECTDB_OBJECT_STORE_PUBLISH_INTERVAL_MS: "1000"
+  {{- else if or (kindIs "int64" $rawPublish) (kindIs "float64" $rawPublish) (kindIs "string" $rawPublish) }}
+  {{- $n := int64 $rawPublish }}
+  {{- $valid := eq (toString $rawPublish) (toString $n) }}
+  {{- if kindIs "float64" $rawPublish }}
+  {{- $valid = eq $rawPublish (float64 $n) }}
+  {{- end }}
+  {{- if kindIs "string" $rawPublish }}
+  {{- $valid = and (ne (trim $rawPublish) "") (eq (trim $rawPublish) (toString $n)) }}
+  {{- end }}
+  {{- if or (lt $n 0) (not $valid) }}
+  {{- fail "objectStore.publishIntervalMs must be a non-negative integer (milliseconds, 0 disables)" }}
+  {{- end }}
+  TRAJECTDB_OBJECT_STORE_PUBLISH_INTERVAL_MS: {{ $n | quote }}
+  {{- else }}
+  {{- fail "objectStore.publishIntervalMs must be a non-negative integer (milliseconds, 0 disables)" }}
+  {{- end }}
   TRAJECTDB_OBJECT_STORE_PREFIXES: {{ include "trajectdb.shardPrefixes" . | quote }}
   {{- if .Values.readers.enabled }}
   TRAJECTDB_READER_PREFIXES: {{ include "trajectdb.readerPrefixes" . | quote }}

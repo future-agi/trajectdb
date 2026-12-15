@@ -328,6 +328,7 @@ helm upgrade --install trajectdb ./deploy/helm/trajectdb \
 | `auth.existingSecret` (`trajectdb-auth`) | API keys file | RBAC authentication |
 | `kms.existingSecret` (`trajectdb-kms`) | AES-256-GCM `KeyRing` JSON | At-rest envelope encryption |
 | `objectStore.caSecret` (unset) | Optional `ca.crt` for a private object-store CA, mounted where pods read the bucket | Object-store TLS trust |
+| `objectStore.publishIntervalMs` (`1000`) | Timed publication interval in ms (`0` disables; sets `TRAJECTDB_OBJECT_STORE_PUBLISH_INTERVAL_MS`) | Quiet writers reach readers within ~1 s; each flush rotates WAL archive |
 
 Verify your values strictly before rollout:
 
