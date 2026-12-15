@@ -183,6 +183,12 @@ jobs:
                   assert res["rows"], res
           print("PY_SOURCE_INSTALL_OK")
           ')
+      - name: C-ABI header parity, C99 compile & native cdylib smoke test
+        run: python3 scripts/check_native_c_abi.py --link-lib "$PWD/target/release"
+      - name: Python native library resolution & embedded crash recovery tests
+        run: |
+          /tmp/tdb-py-venv/bin/python sdk/python/test_native_library_resolution.py -v
+          TRAJECTDB_LIB="$PWD/target/release/libtrajectdb.so" /tmp/tdb-py-venv/bin/python -m unittest discover -s sdk/python -p 'test_embedded_*.py' -v
       - name: Python SDK E2E
         run: /tmp/tdb-py-venv/bin/python sdk/python/test_sdk_e2e.py
       - name: TrajectDB Studio Security & Read-Only E2E

@@ -3,13 +3,17 @@ SHELL := /bin/bash
 CARGO ?= cargo
 BIN := ./target/release/trajectdb
 
-.PHONY: help quickstart dev build test clippy bench chaos docker helm-lint helm-aws helm-gcp helm-azure helm-local clean
+.PHONY: help quickstart dev build build-lib test clippy bench chaos docker helm-lint helm-aws helm-gcp helm-azure helm-local clean
 
 help: ## Show available targets
 	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*?## "}; {printf "  \033[36m%-14s\033[0m %s\n", $$1, $$2}'
 
-build: ## Build optimized release binary (target/release/trajectdb)
+build: ## Build optimized release binary and native library (target/release/trajectdb + libtrajectdb.*)
 	$(CARGO) build --locked --release
+
+build-lib: ## Build native C-ABI cdylib & staticlib and verify include/trajectdb.h C99/FFI parity
+	$(CARGO) build --locked --release --lib
+	python3 scripts/check_native_c_abi.py --link-lib ./target/release
 
 quickstart: build ## Launch 1-command local demo with sample AI data & Web UI (:4318/ui + PGwire :5432)
 	$(BIN) quickstart
