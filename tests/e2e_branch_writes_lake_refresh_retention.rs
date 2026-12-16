@@ -4,7 +4,7 @@
 //! - Scheduled incremental Iceberg v2 lakehouse refresh, selector/rule-based longer
 //!   retention for flagged traces (including mixed segments), and `/ui` browser-local saved searches.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::PathBuf;
 use std::thread;
@@ -1556,6 +1556,289 @@ fn test_iceberg_upsert_query_change_resets_watermark_and_cache() {
     assert_eq!(updated.tracked_rows, 0);
     let t2 = db.run_iceberg_refresh_schedule_now("upsert-sched").unwrap();
     assert_eq!(t2.last_rows_exported, 2);
+
+    drop(db);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+
+#[test]
+fn test_iceberg_plain_refresh_unflushed_rows_not_reexported_after_next_flush() {
+    let dir = tmp_dir("iceberg_unflushed_next_flush");
+    let _ = fs::remove_dir_all(&dir);
+    let lake_dir = dir.join("exports").join("lake_unflushed");
+
+    let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+    let mk = |idx: u64| {
+        let mut tid = [0u8; 16];
+        tid[0..8].copy_from_slice(&idx.to_be_bytes());
+        let sid = (idx + 1).to_be_bytes();
+        Span {
+            trace_id: TraceId(tid),
+            span_id: SpanId(sid),
+            name: format!("unf_{idx}"),
+            start_ns: 1_700_500_000_000_000_000 + idx,
+            end_ns: 1_700_500_000_000_001_000 + idx,
+            ..Span::default()
+        }
+    };
+
+    db.ingest_spans((1..=10).map(&mk).collect()).unwrap();
+    db.flush().unwrap();
+    db.ingest_spans((11..=12).map(&mk).collect()).unwrap();
+
+    let mut sched = IcebergRefreshSchedule::new(
+        "unflushed-plain",
+        "spans",
+        lake_dir.to_string_lossy().as_ref(),
+        false,
+        "SELECT trace_id, span_id, name FROM spans",
+        3600,
+    )
+    .unwrap();
+    sched.incremental = true;
+    db.add_iceberg_refresh_schedule(sched).unwrap();
+
+    let t1 = db.run_iceberg_refresh_schedule_now("unflushed-plain").unwrap();
+    assert_eq!(t1.last_rows_exported, 12);
+    assert_eq!(t1.tracked_rows, 12);
+
+    db.ingest_spans((13..=15).map(&mk).collect()).unwrap();
+    db.flush().unwrap();
+
+    let t2 = db.run_iceberg_refresh_schedule_now("unflushed-plain").unwrap();
+    assert_eq!(t2.last_rows_exported, 3);
+    assert_eq!(t2.total_rows_exported, 15);
+    assert_eq!(t2.tracked_rows, 0);
+
+    let meta_path = lake_dir.join("metadata").join("v2.metadata.json");
+    let table_loc = json::parse(&fs::read_to_string(&meta_path).unwrap())
+        .unwrap()
+        .get("location")
+        .and_then(|v| v.as_str())
+        .unwrap()
+        .to_string();
+    let (_, all_rows) = read_iceberg_table_to_rows(&table_loc, &lake_dir, None, None).unwrap();
+    assert_eq!(all_rows.len(), 15);
+
+    drop(db);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_iceberg_plain_refresh_steady_ingest_with_unflushed_and_concurrent_writers() {
+    let dir = tmp_dir("iceberg_steady_concurrent");
+    let _ = fs::remove_dir_all(&dir);
+    let lake_dir = dir.join("exports").join("lake_steady");
+
+    let mut cfg = DbConfig::new(&dir);
+    cfg.span_memtable_flush_rows = 10_000_000;
+    cfg.span_memtable_flush_bytes = usize::MAX;
+    let db = TrajectDb::open(cfg).unwrap();
+    let mk = |idx: u64| {
+        let mut tid = [0u8; 16];
+        tid[0..8].copy_from_slice(&idx.to_be_bytes());
+        let sid = (idx + 1).to_be_bytes();
+        Span {
+            trace_id: TraceId(tid),
+            span_id: SpanId(sid),
+            name: format!("steady_{idx}"),
+            start_ns: 1_700_510_000_000_000_000 + idx,
+            end_ns: 1_700_510_000_000_001_000 + idx,
+            ..Span::default()
+        }
+    };
+
+    let mut sched = IcebergRefreshSchedule::new(
+        "steady-plain",
+        "spans",
+        lake_dir.to_string_lossy().as_ref(),
+        false,
+        "SELECT * FROM spans",
+        3600,
+    )
+    .unwrap();
+    sched.incremental = true;
+    db.add_iceberg_refresh_schedule(sched).unwrap();
+
+    for round in 0..9u64 {
+        let base = round * 10_001;
+        db.ingest_spans((base..base + 10_000).map(&mk).collect())
+            .unwrap();
+        db.flush().unwrap();
+        db.ingest_spans(vec![mk(base + 10_000)]).unwrap();
+        let st = db.run_iceberg_refresh_schedule_now("steady-plain").unwrap();
+        assert_eq!(st.last_rows_exported, 10_001, "round {round}");
+        assert_eq!(st.tracked_rows, 10_001, "round {round} tracked_rows bounded");
+    }
+
+    let final_st = db
+        .list_iceberg_refresh_schedules()
+        .into_iter()
+        .find(|s| s.schedule_id == "steady-plain")
+        .unwrap();
+    assert_eq!(final_st.total_rows_exported, 90_009);
+    assert!(final_st.last_error.is_none());
+
+    let meta_path = lake_dir.join("metadata").join("v9.metadata.json");
+    let table_loc = json::parse(&fs::read_to_string(&meta_path).unwrap())
+        .unwrap()
+        .get("location")
+        .and_then(|v| v.as_str())
+        .unwrap()
+        .to_string();
+    let (_, all_rows) = read_iceberg_table_to_rows(&table_loc, &lake_dir, None, None).unwrap();
+    assert_eq!(all_rows.len(), 90_009);
+    let unique_sids: HashSet<String> = all_rows
+        .iter()
+        .filter_map(|r| r.get("span_id").and_then(|v| v.as_str()).map(ToString::to_string))
+        .collect();
+    assert_eq!(unique_sids.len(), 90_009);
+    drop(db);
+
+    // Concurrent background ingest thread with auto-flush running alongside repeated schedule ticks.
+    let dir2 = tmp_dir("iceberg_concurrent_thread");
+    let _ = fs::remove_dir_all(&dir2);
+    let lake2 = dir2.join("exports").join("lake_conc");
+    let mut cfg2 = DbConfig::new(&dir2);
+    cfg2.span_memtable_flush_rows = 1_024;
+    let db2 = TrajectDb::open(cfg2).unwrap();
+    let mut sched2 = IcebergRefreshSchedule::new(
+        "conc-plain",
+        "spans",
+        lake2.to_string_lossy().as_ref(),
+        false,
+        "SELECT * FROM spans",
+        3600,
+    )
+    .unwrap();
+    sched2.incremental = true;
+    db2.add_iceberg_refresh_schedule(sched2).unwrap();
+
+    let writer_done = std::sync::atomic::AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            for batch in 0..100u64 {
+                let start = batch * 150;
+                db2.ingest_spans((start..start + 150).map(&mk).collect())
+                    .unwrap();
+                thread::sleep(Duration::from_millis(1));
+            }
+            writer_done.store(true, std::sync::atomic::Ordering::Release);
+        });
+        while !writer_done.load(std::sync::atomic::Ordering::Acquire) {
+            let st = db2.run_iceberg_refresh_schedule_now("conc-plain").unwrap();
+            assert!(st.last_error.is_none());
+            thread::sleep(Duration::from_millis(2));
+        }
+    });
+    let settled = db2.run_iceberg_refresh_schedule_now("conc-plain").unwrap();
+    assert_eq!(settled.total_rows_exported, 15_000);
+    assert!(settled.last_error.is_none());
+
+    let ver_hint = fs::read_to_string(lake2.join("metadata").join("version-hint.text")).unwrap();
+    let ver = ver_hint.trim();
+    let meta2 = lake2.join("metadata").join(format!("v{ver}.metadata.json"));
+    let loc2 = json::parse(&fs::read_to_string(&meta2).unwrap())
+        .unwrap()
+        .get("location")
+        .and_then(|v| v.as_str())
+        .unwrap()
+        .to_string();
+    let (_, rows2) = read_iceberg_table_to_rows(&loc2, &lake2, None, None).unwrap();
+    assert_eq!(rows2.len(), 15_000);
+    let unique_sids2: HashSet<String> = rows2
+        .iter()
+        .filter_map(|r| r.get("span_id").and_then(|v| v.as_str()).map(ToString::to_string))
+        .collect();
+    assert_eq!(unique_sids2.len(), 15_000);
+
+    drop(db2);
+    let _ = fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&dir2);
+}
+
+#[test]
+fn test_iceberg_concurrent_schedule_runs_do_not_duplicate_or_conflict() {
+    let dir = tmp_dir("iceberg_concurrent_runs");
+    let _ = fs::remove_dir_all(&dir);
+    let lake_dir = dir.join("exports").join("lake_race");
+
+    let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+    let mk = |idx: u64| {
+        let mut tid = [0u8; 16];
+        tid[0..8].copy_from_slice(&idx.to_be_bytes());
+        let sid = (idx + 1).to_be_bytes();
+        Span {
+            trace_id: TraceId(tid),
+            span_id: SpanId(sid),
+            name: format!("race_{idx}"),
+            start_ns: 1_700_520_000_000_000_000 + idx,
+            end_ns: 1_700_520_000_000_001_000 + idx,
+            ..Span::default()
+        }
+    };
+
+    let mut sched = IcebergRefreshSchedule::new(
+        "race-sched",
+        "spans",
+        lake_dir.to_string_lossy().as_ref(),
+        false,
+        "SELECT * FROM spans",
+        3600,
+    )
+    .unwrap();
+    sched.incremental = true;
+    db.add_iceberg_refresh_schedule(sched).unwrap();
+
+    for round in 0..5u64 {
+        let base = round * 20_000;
+        db.ingest_spans((base..base + 20_000).map(&mk).collect())
+            .unwrap();
+        let barrier = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            let h1 = scope.spawn(|| {
+                barrier.wait();
+                db.run_iceberg_refresh_schedule_now("race-sched").unwrap()
+            });
+            let h2 = scope.spawn(|| {
+                barrier.wait();
+                db.run_iceberg_refresh_schedule_now("race-sched").unwrap()
+            });
+            let r1 = h1.join().unwrap();
+            let r2 = h2.join().unwrap();
+            assert_eq!(
+                r1.last_rows_exported + r2.last_rows_exported,
+                20_000,
+                "round {round}: concurrent runs must export exactly once"
+            );
+        });
+    }
+
+    let stored = db
+        .list_iceberg_refresh_schedules()
+        .into_iter()
+        .find(|s| s.schedule_id == "race-sched")
+        .unwrap();
+    assert_eq!(stored.total_rows_exported, 100_000);
+    assert!(stored.last_error.is_none());
+
+    let ver_hint = fs::read_to_string(lake_dir.join("metadata").join("version-hint.text")).unwrap();
+    let ver = ver_hint.trim();
+    let meta_path = lake_dir.join("metadata").join(format!("v{ver}.metadata.json"));
+    let table_loc = json::parse(&fs::read_to_string(&meta_path).unwrap())
+        .unwrap()
+        .get("location")
+        .and_then(|v| v.as_str())
+        .unwrap()
+        .to_string();
+    let (_, all_rows) = read_iceberg_table_to_rows(&table_loc, &lake_dir, None, None).unwrap();
+    assert_eq!(all_rows.len(), 100_000);
+    let unique_sids: HashSet<String> = all_rows
+        .iter()
+        .filter_map(|r| r.get("span_id").and_then(|v| v.as_str()).map(ToString::to_string))
+        .collect();
+    assert_eq!(unique_sids.len(), 100_000);
 
     drop(db);
     let _ = fs::remove_dir_all(&dir);

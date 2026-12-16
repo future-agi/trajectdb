@@ -25270,7 +25270,17 @@ impl TrajectDb {
         schedule_id: &str,
     ) -> Result<IcebergRefreshSchedule> {
         self.ensure_writable()?;
-        let sched = self.iceberg_scheduler.get(schedule_id).ok_or_else(|| {
+        let sid = schedule_id.trim();
+        if self.iceberg_scheduler.get(sid).is_none() {
+            return Err(DbError::NotFound(format!(
+                "Iceberg refresh schedule {schedule_id} not found"
+            )));
+        }
+        let run_mutex = self.iceberg_scheduler.schedule_run_mutex(sid);
+        let _run_guard = run_mutex
+            .lock()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        let sched = self.iceberg_scheduler.get(sid).ok_or_else(|| {
             DbError::NotFound(format!("Iceberg refresh schedule {schedule_id} not found"))
         })?;
         self.execute_iceberg_refresh_schedule(&sched)
@@ -25289,6 +25299,10 @@ impl TrajectDb {
     fn run_due_iceberg_refresh_ticks(&self) {
         let due_ids = self.iceberg_scheduler.due_schedule_ids(now_unix_nanos());
         for sid in due_ids {
+            let run_mutex = self.iceberg_scheduler.schedule_run_mutex(&sid);
+            let Ok(_run_guard) = run_mutex.try_lock() else {
+                continue;
+            };
             if let Some(sched) = self.iceberg_scheduler.get(&sid) {
                 let _ = self.execute_iceberg_refresh_schedule(&sched);
             }
@@ -25314,13 +25328,28 @@ impl TrajectDb {
 
     fn safe_prune_lsn_for_columnar(db: &DbInner, candidate: u64) -> Option<u64> {
         let lww_active = db.lww_read_dedup_needed.load(Ordering::Acquire);
-        let memtable_empty = db.span_memtable.is_empty() && db.flushing_span_memtable.is_empty();
         let all_segs_have_lsn = db.columnar.segments.iter().all(|s| s.zonemap.max_lsn > 0);
-        if lww_active || !memtable_empty || !all_segs_have_lsn {
+        if lww_active || !all_segs_have_lsn {
             return None;
         }
-        // Fixed-point check: never prune past any segment whose [min_lsn, max_lsn] straddles `acc`.
         let mut acc = candidate;
+        // Clamp below any unflushed or in-flight-flushing memtable span LSNs so concurrent writes
+        // or steady ingest never stall watermark pruning of already-flushed columnar segments.
+        if !db.span_memtable.active_is_empty() {
+            let (active_min, _) = db.span_memtable.active_lsn_bounds();
+            if active_min == 0 || active_min == u64::MAX {
+                return None;
+            }
+            acc = acc.min(active_min.saturating_sub(1));
+        }
+        if !db.flushing_span_memtable.is_empty() {
+            let (flush_min, _) = db.flushing_span_memtable.lsn_bounds();
+            if flush_min == 0 || flush_min == u64::MAX {
+                return None;
+            }
+            acc = acc.min(flush_min.saturating_sub(1));
+        }
+        // Fixed-point check: never prune past any segment whose [min_lsn, max_lsn] straddles `acc`.
         loop {
             let mut next = acc;
             for seg in &db.columnar.segments {
@@ -25366,20 +25395,35 @@ impl TrajectDb {
         sched: &IcebergRefreshSchedule,
     ) -> Result<IcebergRefreshSchedule> {
         let now = now_unix_nanos();
-        let (pre_lsn, pre_gen, prune_candidate_lsn) = {
+        // Acquire `memtable_flush_gate.write()` briefly in global hierarchy order
+        // (`memtable_flush_gate -> self.inner`) so every WAL batch at or below `pre_lsn` has
+        // already finished Phase 3 memtable insertion before we inspect bounds or query.
+        let is_plain_spans = Self::is_plain_incremental_spans_select(&sched.query);
+        let min_lsn_ex = (sched.incremental && sched.watermark_lsn > 0 && is_plain_spans)
+            .then_some(sched.watermark_lsn);
+        let (pre_lsn, pre_gen, prune_candidate_lsn, pre_old_safe_prune_opt) = {
+            let _flush_gate = self
+                .memtable_flush_gate
+                .write()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
             let db = self
                 .inner
                 .read()
                 .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
             let pre_lsn = db.wal.last_lsn();
             let prune_candidate_lsn = Self::safe_prune_lsn_for_columnar(&db, pre_lsn);
+            let pre_old_safe = if is_plain_spans && min_lsn_ex.is_some() {
+                Self::safe_prune_lsn_for_columnar(&db, pre_lsn.min(sched.watermark_lsn))
+            } else {
+                None
+            };
             (
                 pre_lsn,
                 db.data_generation.load(Ordering::Relaxed),
                 prune_candidate_lsn,
+                pre_old_safe,
             )
         };
-        let is_plain_spans = Self::is_plain_incremental_spans_select(&sched.query);
         let prune_lsn = if is_plain_spans {
             prune_candidate_lsn
         } else {
@@ -25398,20 +25442,27 @@ impl TrajectDb {
                 && is_plain_spans
                 && pre_lsn <= sched.watermark_lsn)
         {
-            return self.iceberg_scheduler.finish_tick_success_with_watermarks(
-                &sched.schedule_id,
-                0,
-                None,
-                Vec::new(),
-                pre_lsn,
-                pre_lsn,
-                prune_lsn,
-                Some(pre_gen),
-                now,
-            );
+            return self
+                .iceberg_scheduler
+                .finish_tick_success_with_watermarks(
+                    &sched.schedule_id,
+                    0,
+                    None,
+                    Vec::new(),
+                    pre_lsn,
+                    pre_lsn,
+                    prune_lsn,
+                    Some(pre_gen),
+                    now,
+                )
+                .inspect_err(|e| {
+                    let _ = self.iceberg_scheduler.finish_tick_error(
+                        &sched.schedule_id,
+                        e.to_string(),
+                        now,
+                    );
+                });
         }
-        let min_lsn_ex = (sched.incremental && sched.watermark_lsn > 0 && is_plain_spans)
-            .then_some(sched.watermark_lsn);
         let res = match self.query_as_role_incremental_spans(
             &sched.query,
             sched.role.as_deref(),
@@ -25427,43 +25478,58 @@ impl TrajectDb {
                 return Err(e);
             }
         };
-        let (post_lsn, post_gen, post_prune_lsn) = self
+        let (post_lsn, post_gen, final_prune_lsn, old_safe_prune_opt) = self
             .inner
             .read()
             .map(|db| {
                 let p_lsn = db.wal.last_lsn().max(pre_lsn);
                 let p_gen = db.data_generation.load(Ordering::Relaxed);
                 let prune_after = if is_plain_spans {
-                    prune_lsn.and_then(|c| Self::safe_prune_lsn_for_columnar(&db, c))
+                    Self::safe_prune_lsn_for_columnar(&db, pre_lsn)
                 } else {
                     None
                 };
-                (p_lsn, p_gen, prune_after)
+                let post_old_safe = if is_plain_spans && min_lsn_ex.is_some() {
+                    Self::safe_prune_lsn_for_columnar(&db, pre_lsn.min(sched.watermark_lsn))
+                } else {
+                    None
+                };
+                let old_safe = pre_old_safe_prune_opt.and_then(|a| post_old_safe.map(|b| a.min(b)));
+                (p_lsn, p_gen, prune_after, old_safe)
             })
-            .unwrap_or((pre_lsn, pre_gen, None));
-        let final_prune_lsn = if post_gen == pre_gen {
-            post_prune_lsn
+            .unwrap_or((pre_lsn, pre_gen, None, None));
+        // Prune previously cached fingerprints ONLY at the straddle-checked value for
+        // `min(pre_lsn, sched.watermark_lsn)` so segments straddling `sched.watermark_lsn` still
+        // deduplicate older rows that `min_lsn_exclusive` re-scans.
+        if let Some(old_safe_prune) = old_safe_prune_opt.filter(|&p| p > 0)
+            && let Err(e) = self
+                .iceberg_scheduler
+                .prune_flushed_up_to(&sched.schedule_id, old_safe_prune)
+        {
+            let _ = self.iceberg_scheduler.finish_tick_error(
+                &sched.schedule_id,
+                e.to_string(),
+                now,
+            );
+            return Err(e);
+        }
+        let immediate_prune_only = sched.incremental
+            && is_plain_spans
+            && final_prune_lsn.is_some_and(|p| p >= post_lsn && post_lsn <= pre_lsn);
+        let prune_before_commit_lsn = if sched.incremental && is_plain_spans {
+            final_prune_lsn.filter(|&p| post_lsn > p)
         } else {
             None
         };
-        // Before capacity-checking a plain flushed tick, drop any previously cached fingerprints
-        // already superseded by the persisted pre-tick watermark and non-straddling segments.
-        if let Some(old_safe_prune) = final_prune_lsn.map(|p| p.min(sched.watermark_lsn))
-            && min_lsn_ex.is_some()
-            && old_safe_prune > 0
-        {
-            let _ = self
-                .iceberg_scheduler
-                .prune_flushed_up_to(&sched.schedule_id, old_safe_prune);
-        }
-        let immediate_prune_only = sched.incremental
-            && final_prune_lsn.is_some_and(|p| p >= post_lsn && post_lsn <= pre_lsn);
-        let tick_batch = match self.iceberg_scheduler.filter_rows_for_tick_with_policy(
-            &sched.schedule_id,
-            &res.columns,
-            res.rows,
-            immediate_prune_only,
-        ) {
+        let tick_batch = match self
+            .iceberg_scheduler
+            .filter_rows_for_tick_with_prune_cap(
+                &sched.schedule_id,
+                &res.columns,
+                res.rows,
+                immediate_prune_only,
+                prune_before_commit_lsn,
+            ) {
             Ok(v) => v,
             Err(e) => {
                 let _ = self.iceberg_scheduler.finish_tick_error(
@@ -25479,17 +25545,26 @@ impl TrajectDb {
         // Tag new fingerprints with `post_lsn` (strictly `> pre_lsn` if concurrent writes arrived
         // before the query snapshot) so pruning `<= pre_lsn` retains concurrently ingested rows.
         if rows_to_export.is_empty() {
-            return self.iceberg_scheduler.finish_tick_success_with_watermarks(
-                &sched.schedule_id,
-                0,
-                None,
-                Vec::new(),
-                pre_lsn,
-                post_lsn,
-                final_prune_lsn,
-                Some(post_gen),
-                now,
-            );
+            return self
+                .iceberg_scheduler
+                .finish_tick_success_with_watermarks(
+                    &sched.schedule_id,
+                    0,
+                    None,
+                    Vec::new(),
+                    pre_lsn,
+                    post_lsn,
+                    final_prune_lsn,
+                    Some(post_gen),
+                    now,
+                )
+                .inspect_err(|e| {
+                    let _ = self.iceberg_scheduler.finish_tick_error(
+                        &sched.schedule_id,
+                        e.to_string(),
+                        now,
+                    );
+                });
         }
         let report_res: Result<IcebergSnapshotReport> = if sched.use_object_store {
             let store = {
@@ -25520,17 +25595,26 @@ impl TrajectDb {
             )
         };
         match report_res {
-            Ok(rep) => self.iceberg_scheduler.finish_tick_success_with_watermarks(
-                &sched.schedule_id,
-                rows_to_export.len(),
-                Some(&rep),
-                new_fps,
-                pre_lsn,
-                post_lsn,
-                final_prune_lsn,
-                Some(post_gen),
-                now,
-            ),
+            Ok(rep) => self
+                .iceberg_scheduler
+                .finish_tick_success_with_watermarks(
+                    &sched.schedule_id,
+                    rows_to_export.len(),
+                    Some(&rep),
+                    new_fps,
+                    pre_lsn,
+                    post_lsn,
+                    final_prune_lsn,
+                    Some(post_gen),
+                    now,
+                )
+                .inspect_err(|e| {
+                    let _ = self.iceberg_scheduler.finish_tick_error(
+                        &sched.schedule_id,
+                        e.to_string(),
+                        now,
+                    );
+                }),
             Err(e) => {
                 let _ = self.iceberg_scheduler.finish_tick_error(
                     &sched.schedule_id,

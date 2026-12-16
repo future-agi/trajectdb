@@ -15,7 +15,7 @@ use std::fs;
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicI64, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 
 use arrow_array::builder::{BooleanBuilder, Float64Builder, Int64Builder, StringBuilder};
 use arrow_array::{ArrayRef, RecordBatch};
@@ -3420,6 +3420,52 @@ struct SeenFingerprintCache {
 }
 
 impl SeenFingerprintCache {
+    fn surviving_len_if_pruned(&self, prune_at_or_below_lsn: u64) -> usize {
+        if prune_at_or_below_lsn == 0 {
+            return self.set.len();
+        }
+        self.order
+            .iter()
+            .filter(|(lsn, _)| *lsn > prune_at_or_below_lsn)
+            .count()
+    }
+
+    fn collect_pending_unique(&self, fps: &[ [u8; 16] ]) -> Vec<[u8; 16]> {
+        let mut pending: Vec<[u8; 16]> = Vec::new();
+        let mut pending_set: HashSet<[u8; 16]> = HashSet::new();
+        for &fp in fps {
+            if self.set.contains(&fp) || !pending_set.insert(fp) {
+                continue;
+            }
+            pending.push(fp);
+        }
+        pending
+    }
+
+    fn check_capacity_with_prune(
+        &self,
+        lsn: u64,
+        fps: &[[u8; 16]],
+        prune_at_or_below_lsn: Option<u64>,
+    ) -> Result<()> {
+        let prune_cap = prune_at_or_below_lsn
+            .filter(|&p| p > 0 && lsn > p)
+            .unwrap_or(0);
+        let surviving = if prune_cap > 0 {
+            self.surviving_len_if_pruned(prune_cap)
+        } else {
+            self.set.len()
+        };
+        let pending = self.collect_pending_unique(fps);
+        let projected = surviving.saturating_add(pending.len());
+        if projected > ICEBERG_SEEN_CACHE_CAP {
+            return Err(DbError::ResourceExhausted(format!(
+                "Iceberg refresh seen-fingerprint cache limit ({ICEBERG_SEEN_CACHE_CAP}) exceeded ({projected} entries); narrow the query or use a plain FROM spans incremental query"
+            )));
+        }
+        Ok(())
+    }
+
     fn try_insert_batch(&mut self, lsn: u64, fps: Vec<[u8; 16]>) -> Result<Vec<[u8; 16]>> {
         let mut pending: Vec<[u8; 16]> = Vec::new();
         let mut pending_set: HashSet<[u8; 16]> = HashSet::new();
@@ -3432,7 +3478,7 @@ impl SeenFingerprintCache {
         let projected = self.set.len().saturating_add(pending.len());
         if projected > ICEBERG_SEEN_CACHE_CAP {
             return Err(DbError::ResourceExhausted(format!(
-                "Iceberg refresh seen-fingerprint cache limit ({ICEBERG_SEEN_CACHE_CAP}) exceeded ({projected} entries); flush plain FROM spans data or switch schedule to non-incremental mode"
+                "Iceberg refresh seen-fingerprint cache limit ({ICEBERG_SEEN_CACHE_CAP}) exceeded ({projected} entries); narrow the query or use a plain FROM spans incremental query"
             )));
         }
         for &fp in &pending {
@@ -3480,6 +3526,7 @@ impl SeenFingerprintCache {
 pub struct IcebergRefreshScheduler {
     schedules: RwLock<BTreeMap<String, IcebergRefreshSchedule>>,
     seen: RwLock<BTreeMap<String, SeenFingerprintCache>>,
+    run_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     state_path: Option<PathBuf>,
 }
 
@@ -3488,6 +3535,7 @@ impl IcebergRefreshScheduler {
         Self {
             schedules: RwLock::new(BTreeMap::new()),
             seen: RwLock::new(BTreeMap::new()),
+            run_locks: Mutex::new(HashMap::new()),
             state_path: None,
         }
     }
@@ -3518,6 +3566,7 @@ impl IcebergRefreshScheduler {
         Ok(Self {
             schedules: RwLock::new(map),
             seen: RwLock::new(seen_map),
+            run_locks: Mutex::new(HashMap::new()),
             state_path: Some(path),
         })
     }
@@ -3704,6 +3753,11 @@ impl IcebergRefreshScheduler {
             if let Ok(mut seen_g) = self.seen.write() {
                 seen_g.remove(sid);
             }
+            if let Ok(mut locks) = self.run_locks.lock()
+                && locks.get(sid).is_some_and(|m| m.try_lock().is_ok())
+            {
+                locks.remove(sid);
+            }
             if let Some(ref state_path) = self.state_path {
                 let _ = fs::remove_file(Self::seen_sidecar_path_for(state_path, sid));
             }
@@ -3731,6 +3785,17 @@ impl IcebergRefreshScheduler {
             .read()
             .ok()
             .and_then(|g| g.get(schedule_id.trim()).cloned())
+    }
+
+    pub fn schedule_run_mutex(&self, schedule_id: &str) -> Arc<Mutex<()>> {
+        let mut locks = match self.run_locks.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        locks
+            .entry(schedule_id.trim().to_string())
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone()
     }
 
     pub fn has_schedules(&self) -> bool {
@@ -3802,6 +3867,23 @@ impl IcebergRefreshScheduler {
         rows: Vec<Vec<JsonValue>>,
         skip_cache_when_immediately_pruned: bool,
     ) -> Result<IcebergTickBatch> {
+        self.filter_rows_for_tick_with_prune_cap(
+            schedule_id,
+            columns,
+            rows,
+            skip_cache_when_immediately_pruned,
+            None,
+        )
+    }
+
+    pub fn filter_rows_for_tick_with_prune_cap(
+        &self,
+        schedule_id: &str,
+        columns: &[String],
+        rows: Vec<Vec<JsonValue>>,
+        skip_cache_when_immediately_pruned: bool,
+        prune_before_commit_lsn: Option<u64>,
+    ) -> Result<IcebergTickBatch> {
         let incremental = {
             let g = self
                 .schedules
@@ -3838,11 +3920,14 @@ impl IcebergRefreshScheduler {
             }
         }
         if !skip_cache_when_immediately_pruned {
-            let existing = cache.map_or(0, |c| c.set.len());
+            let existing = cache.map_or(0, |c| match prune_before_commit_lsn {
+                Some(cap) if cap > 0 => c.surviving_len_if_pruned(cap),
+                _ => c.set.len(),
+            });
             let projected = existing.saturating_add(batch_unique.len());
             if projected > ICEBERG_SEEN_CACHE_CAP {
                 return Err(DbError::ResourceExhausted(format!(
-                    "Iceberg refresh seen-fingerprint cache limit ({ICEBERG_SEEN_CACHE_CAP}) exceeded ({projected} entries); flush plain FROM spans data or switch schedule to non-incremental mode"
+                    "Iceberg refresh seen-fingerprint cache limit ({ICEBERG_SEEN_CACHE_CAP}) exceeded ({projected} entries); narrow the query or use a plain FROM spans incremental query"
                 )));
             }
         }
@@ -3902,22 +3987,26 @@ impl IcebergRefreshScheduler {
             .schedules
             .write()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-        let sched = g.get_mut(schedule_id).ok_or_else(|| {
-            DbError::NotFound(format!("Iceberg refresh schedule {schedule_id} not found"))
-        })?;
-        sched.watermark_lsn = sched.watermark_lsn.max(watermark_lsn);
+        let Some(prev_sched) = g.get(schedule_id).cloned() else {
+            return Err(DbError::NotFound(format!(
+                "Iceberg refresh schedule {schedule_id} not found"
+            )));
+        };
         let mut seen_g = self
             .seen
             .write()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
         let cache = seen_g.entry(schedule_id.to_string()).or_default();
+        if prev_sched.incremental {
+            cache.check_capacity_with_prune(fp_tag_lsn, &new_fps, prune_at_or_below_lsn)?;
+        }
         let pruned_before = prune_at_or_below_lsn
             .filter(|&lsn| lsn > 0)
             .is_some_and(|lsn| {
                 let cap = if fp_tag_lsn > lsn { lsn } else { 0 };
                 cap > 0 && cache.prune_at_or_below_lsn(cap)
             });
-        let added_fps = if sched.incremental {
+        let added_fps = if prev_sched.incremental {
             cache.try_insert_batch(fp_tag_lsn, new_fps)?
         } else {
             Vec::new()
@@ -3927,25 +4016,35 @@ impl IcebergRefreshScheduler {
             .is_some_and(|lsn| cache.prune_at_or_below_lsn(lsn));
         let pruned = pruned_before || pruned_after;
         if !added_fps.is_empty() || pruned {
-            self.persist_seen_sidecar(&sched.schedule_id, cache, &added_fps, pruned)?;
+            self.persist_seen_sidecar(&prev_sched.schedule_id, cache, &added_fps, pruned)?;
         }
-        sched.tracked_rows = cache.set.len();
+        let tracked_rows = cache.set.len();
+        drop(seen_g);
+        let mut next_sched = prev_sched.clone();
+        next_sched.watermark_lsn = next_sched.watermark_lsn.max(watermark_lsn);
+        next_sched.tracked_rows = tracked_rows;
         if let Some(dg) = data_gen {
-            sched.last_data_gen = Some(dg);
+            next_sched.last_data_gen = Some(dg);
         }
-        sched.last_run_ns = Some(now_ns);
-        sched.next_run_ns = now_ns.saturating_add(sched.interval_secs.saturating_mul(1_000_000_000));
-        sched.last_rows_exported = exported_count;
-        sched.total_rows_exported = sched.total_rows_exported.saturating_add(exported_count as u64);
-        sched.runs_total = sched.runs_total.saturating_add(1);
-        sched.last_error = None;
+        next_sched.last_run_ns = Some(now_ns);
+        next_sched.next_run_ns =
+            now_ns.saturating_add(next_sched.interval_secs.saturating_mul(1_000_000_000));
+        next_sched.last_rows_exported = exported_count;
+        next_sched.total_rows_exported = next_sched
+            .total_rows_exported
+            .saturating_add(exported_count as u64);
+        next_sched.runs_total = next_sched.runs_total.saturating_add(1);
+        next_sched.last_error = None;
         if let Some(rep) = report {
-            sched.last_snapshot_id = Some(rep.snapshot_id);
-            sched.last_sequence_number = Some(rep.sequence_number);
+            next_sched.last_snapshot_id = Some(rep.snapshot_id);
+            next_sched.last_sequence_number = Some(rep.sequence_number);
         }
-        let out = sched.clone();
-        self.persist_locked(&g)?;
-        Ok(out)
+        g.insert(schedule_id.to_string(), next_sched.clone());
+        if let Err(e) = self.persist_locked(&g) {
+            g.insert(schedule_id.to_string(), prev_sched);
+            return Err(e);
+        }
+        Ok(next_sched)
     }
 
     pub fn finish_tick_error(&self, schedule_id: &str, err_msg: String, now_ns: u64) -> Result<()> {
