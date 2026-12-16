@@ -991,3 +991,326 @@ fn test_scheduled_iceberg_refresh_exceeding_50k_rows_across_restart_no_reappend(
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+
+#[test]
+fn test_branch_read_enforces_multi_policy_rls_and_denied_role() {
+    let dir = tmp_dir("br_multi_rls");
+    let _ = fs::remove_dir_all(&dir);
+    let mut cfg = DbConfig::new(&dir);
+    cfg.api_keys = vec!["admin-br-rls".into()];
+    let db = TrajectDb::open(cfg).unwrap();
+
+    db.query("CREATE ROLE reader_u1 API_KEY 'r-u1-key'").unwrap();
+    db.query("GRANT SELECT ON spans TO reader_u1").unwrap();
+    db.query("CREATE POLICY r_u1_t ON spans FOR reader_u1 USING (tenant_id = 'acme_prod')")
+        .unwrap();
+    db.query("CREATE POLICY r_u1_u ON spans FOR reader_u1 USING (user_id = 'u1')")
+        .unwrap();
+
+    db.query("CREATE ROLE reader_u1_no_spans API_KEY 'r-nospans-key'").unwrap();
+    db.query("GRANT SELECT ON eval_results TO reader_u1_no_spans").unwrap();
+    db.query(
+        "CREATE POLICY r_ns_t ON eval_results FOR reader_u1_no_spans USING (tenant_id = 'acme_prod')",
+    )
+    .unwrap();
+
+    let mk = |tid_val: u8, sid_val: u8, tenant: &str, uid: &str, name: &str| -> Span {
+        let mut attrs = BTreeMap::new();
+        attrs.insert("tenant_id".into(), JsonValue::String(tenant.into()));
+        Span {
+            trace_id: TraceId([tid_val; 16]),
+            span_id: SpanId([sid_val; 8]),
+            user_id: uid.into(),
+            name: name.into(),
+            start_ns: 1_700_400_000_000_000_000,
+            end_ns: 1_700_400_000_001_000_000,
+            attributes: attrs,
+            ..Span::default()
+        }
+    };
+
+    // Write u1 and u2 spans onto main (both inside tenant acme_prod), plus a different tenant span.
+    let main_u1 = mk(0xA1, 1, "acme_prod", "u1", "main_u1");
+    let main_u2 = mk(0xA1, 2, "acme_prod", "u2", "main_u2");
+    let other_u1 = mk(0xA2, 3, "other_prod", "u1", "other_u1");
+    let main_u2_only = mk(0xA3, 4, "acme_prod", "u2", "main_u2_only");
+    db.ingest_spans(vec![main_u1, main_u2, other_u1, main_u2_only])
+        .unwrap();
+
+    db.create_branch("feat_rls", Some("main"), "acme_prod", "branch rls read test")
+        .unwrap();
+    let br_u1 = mk(0xA1, 5, "acme_prod", "u1", "branch_u1");
+    let br_u2 = mk(0xA1, 6, "acme_prod", "u2", "branch_u2");
+    db.write_spans_to_branch("feat_rls", "acme_prod", vec![br_u1, br_u2])
+        .unwrap();
+
+    // HTTP GET /api/v1/branches/{id}/spans must filter both base & overlay by tenant_id AND user_id.
+    let r_feat = handle_request(
+        &db,
+        &http_req(
+            "GET",
+            "/api/v1/branches/feat_rls/spans",
+            "",
+            vec![("authorization", "Bearer r-u1-key")],
+            "",
+        ),
+    );
+    assert_eq!(r_feat.status, 200, "{}", String::from_utf8_lossy(&r_feat.body));
+    let b_feat = parse_body(&r_feat);
+    let names_feat: Vec<&str> = b_feat
+        .get("spans")
+        .and_then(|v| v.as_array())
+        .unwrap()
+        .iter()
+        .filter_map(|s| s.get("name").and_then(|v| v.as_str()))
+        .collect();
+    assert_eq!(names_feat, vec!["main_u1", "branch_u1"]);
+
+    // HTTP GET /api/v1/branches/main/spans must enforce full RLS too.
+    let r_main = handle_request(
+        &db,
+        &http_req(
+            "GET",
+            "/api/v1/branches/main/spans",
+            "",
+            vec![("authorization", "Bearer r-u1-key")],
+            "",
+        ),
+    );
+    assert_eq!(r_main.status, 200);
+    let b_main = parse_body(&r_main);
+    let names_main: Vec<&str> = b_main
+        .get("spans")
+        .and_then(|v| v.as_array())
+        .unwrap()
+        .iter()
+        .filter_map(|s| s.get("name").and_then(|v| v.as_str()))
+        .collect();
+    assert_eq!(names_main, vec!["main_u1"]);
+
+    // HTTP GET /api/v1/branches/feat_rls/traces/{tid} on a u2-only trace yields 0 visible spans.
+    let tid_u2_only = TraceId([0xA3; 16]).to_hex();
+    let r_tr = handle_request(
+        &db,
+        &http_req(
+            "GET",
+            &format!("/api/v1/branches/feat_rls/traces/{tid_u2_only}"),
+            "",
+            vec![("authorization", "Bearer r-u1-key")],
+            "",
+        ),
+    );
+    assert_eq!(r_tr.status, 200);
+    assert_eq!(parse_body(&r_tr).get("span_count").and_then(|v| v.as_i64()), Some(0));
+
+    // Role without SELECT on spans must fail closed on branch reads.
+    let r_denied = handle_request(
+        &db,
+        &http_req(
+            "GET",
+            "/api/v1/branches/feat_rls/spans",
+            "",
+            vec![("authorization", "Bearer r-nospans-key")],
+            "",
+        ),
+    );
+    assert_eq!(r_denied.status, 403);
+
+    drop(db);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_merge_branch_default_tenant_delete_preserves_other_tenant_under_rls() {
+    let dir = tmp_dir("br_default_rls_del");
+    let _ = fs::remove_dir_all(&dir);
+    let mut cfg = DbConfig::new(&dir);
+    cfg.api_keys = vec!["admin-def-rls".into()];
+    let db = TrajectDb::open(cfg).unwrap();
+
+    db.query("CREATE ROLE other_writer WRITE API_KEY 'ow-key'").unwrap();
+    db.query("GRANT ALL ON spans TO other_writer").unwrap();
+    db.query("CREATE POLICY ow_pol ON spans FOR other_writer USING (tenant_id = 'other_prod')")
+        .unwrap();
+    db.query("CREATE ROLE other_reader API_KEY 'or-key'").unwrap();
+    db.query("GRANT SELECT ON spans TO other_reader").unwrap();
+    db.query("CREATE POLICY or_pol ON spans FOR other_reader USING (tenant_id = 'other_prod')")
+        .unwrap();
+
+    let shared_tid = TraceId([0xB7; 16]);
+    let shared_sid = SpanId([0x17; 8]);
+    let mut other_attrs = BTreeMap::new();
+    other_attrs.insert("tenant_id".into(), JsonValue::String("other_prod".into()));
+    let other_sp = Span {
+        trace_id: shared_tid,
+        span_id: shared_sid,
+        name: "other_keep".into(),
+        start_ns: 1_700_410_000_000_000_000,
+        end_ns: 1_700_410_000_001_000_000,
+        attributes: other_attrs,
+        ..Span::default()
+    };
+    db.ingest_spans_lww_as_role(vec![other_sp], Some("other_writer"))
+        .unwrap();
+
+    // Also ingest a default-tenant span using the exact same (trace_id, span_id).
+    let default_sp = Span {
+        trace_id: shared_tid,
+        span_id: shared_sid,
+        name: "default_drop".into(),
+        start_ns: 1_700_410_000_000_000_000,
+        end_ns: 1_700_410_000_001_000_000,
+        ..Span::default()
+    };
+    db.ingest_spans(vec![default_sp]).unwrap();
+
+    db.create_branch("def_del_branch", Some("main"), "default", "default tenant rls merge delete test")
+        .unwrap();
+    db.branches
+        .delete_span_in_branch_for_trace(
+            "def_del_branch",
+            "default",
+            &shared_tid.to_hex(),
+            &shared_sid.to_hex(),
+        )
+        .unwrap();
+    let rep = db
+        .merge_branch(
+            "def_del_branch",
+            "main",
+            "default",
+            MergeConflictPolicy::SourceWins,
+        )
+        .unwrap();
+    assert_eq!(rep.tombstones_merged, 1);
+
+    let other_res = db
+        .query_as_role("SELECT name FROM spans", Some("other_reader"))
+        .unwrap();
+    assert_eq!(other_res.rows.len(), 1);
+    assert_eq!(other_res.rows[0][0].as_str(), Some("other_keep"));
+
+    // Verify default_drop was deleted while other_keep remains across flush & reopen.
+    let all_main = db
+        .query("SELECT COUNT(*) FROM spans WHERE name = 'default_drop'")
+        .unwrap();
+    assert_eq!(all_main.rows[0][0].as_i64(), Some(0));
+
+    db.flush().unwrap();
+    drop(db);
+    let mut cfg2 = DbConfig::new(&dir);
+    cfg2.api_keys = vec!["admin-def-rls".into()];
+    let db2 = TrajectDb::open(cfg2).unwrap();
+    let other_after = db2
+        .query_as_role("SELECT name FROM spans", Some("other_reader"))
+        .unwrap();
+    assert_eq!(other_after.rows.len(), 1);
+    assert_eq!(other_after.rows[0][0].as_str(), Some("other_keep"));
+
+    drop(db2);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_iceberg_scheduler_seen_cache_cap_eviction_and_watermark_pruning() {
+    use trajectdb::storage::iceberg::{IcebergRefreshScheduler, ICEBERG_SEEN_CACHE_CAP};
+
+    let dir = tmp_dir("iceberg_cap_prune");
+    let _ = fs::remove_dir_all(&dir);
+
+    // 1. Direct scheduler FIFO cap & bounded sidecar file size.
+    let cap_dir = dir.join("cap_only");
+    fs::create_dir_all(&cap_dir).unwrap();
+    let scheduler = IcebergRefreshScheduler::open(&cap_dir).unwrap();
+    let s_cap = IcebergRefreshSchedule::new(
+        "cap-sched",
+        "spans",
+        cap_dir.join("out").to_string_lossy().as_ref(),
+        false,
+        "SELECT * FROM spans",
+        60,
+    )
+    .unwrap();
+    scheduler.upsert(s_cap).unwrap();
+
+    let total_fps = ICEBERG_SEEN_CACHE_CAP + 25;
+    let fps: Vec<[u8; 16]> = (0..total_fps)
+        .map(|i| {
+            let mut b = [0u8; 16];
+            b[..8].copy_from_slice(&(i as u64).to_le_bytes());
+            b
+        })
+        .collect();
+    let saved = scheduler
+        .finish_tick_success("cap-sched", total_fps, None, fps.clone(), 100)
+        .unwrap();
+    assert_eq!(saved.tracked_rows, ICEBERG_SEEN_CACHE_CAP);
+
+    let sidecar = fs::read_dir(&cap_dir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .find(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("iceberg_seen_") && n.ends_with(".bin"))
+        })
+        .expect("expected iceberg_seen sidecar file");
+    let sidecar_len = fs::metadata(&sidecar).unwrap().len() as usize;
+    assert_eq!(sidecar_len, 4 + ICEBERG_SEEN_CACHE_CAP * 16);
+    drop(scheduler);
+
+    // Reopen scheduler and verify tracked_rows stays capped at ICEBERG_SEEN_CACHE_CAP.
+    let reopened = IcebergRefreshScheduler::open(&cap_dir).unwrap();
+    let listed = reopened.list();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].tracked_rows, ICEBERG_SEEN_CACHE_CAP);
+    drop(reopened);
+
+    // 2. End-to-end DB watermark pruning on plain `FROM spans` incremental schedule.
+    let db_dir = dir.join("db_prune");
+    let lake_dir = dir.join("lake_prune");
+    let db = TrajectDb::open(DbConfig::new(&db_dir)).unwrap();
+    let mut sched = IcebergRefreshSchedule::new(
+        "prune-sched",
+        "spans",
+        lake_dir.to_string_lossy().as_ref(),
+        false,
+        "SELECT trace_id, span_id, name FROM spans",
+        3600,
+    )
+    .unwrap();
+    sched.incremental = true;
+    db.add_iceberg_refresh_schedule(sched).unwrap();
+
+    let mk = |idx: u8| Span {
+        trace_id: TraceId([idx; 16]),
+        span_id: SpanId([idx; 8]),
+        name: format!("prune_{idx}"),
+        start_ns: 1_700_420_000_000_000_000 + u64::from(idx),
+        end_ns: 1_700_420_000_000_001_000 + u64::from(idx),
+        ..Span::default()
+    };
+    db.ingest_spans((1..=10).map(mk).collect()).unwrap();
+
+    // Pre-flush: spans are in memtable, so fingerprints must be tracked.
+    let t1 = db.run_iceberg_refresh_schedule_now("prune-sched").unwrap();
+    assert_eq!(t1.last_rows_exported, 10);
+    assert_eq!(t1.tracked_rows, 10);
+
+    // Flush spans to columnar segments with LSNs <= watermark_lsn, then tick again:
+    // flushed fingerprints at or below watermark_lsn must be pruned without losing dedup.
+    db.flush().unwrap();
+    let t2 = db.run_iceberg_refresh_schedule_now("prune-sched").unwrap();
+    assert_eq!(t2.last_rows_exported, 0);
+    assert_eq!(t2.tracked_rows, 0, "flushed fingerprints below watermark must be pruned");
+
+    db.ingest_spans((11..=13).map(mk).collect()).unwrap();
+    let t3 = db.run_iceberg_refresh_schedule_now("prune-sched").unwrap();
+    assert_eq!(t3.last_rows_exported, 3);
+    assert_eq!(t3.total_rows_exported, 13);
+
+    drop(db);
+    let _ = fs::remove_dir_all(&dir);
+}

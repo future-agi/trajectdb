@@ -3082,8 +3082,6 @@ impl BranchCatalog {
     // Time-Travel & Branch Diff (`DIFF BRANCH base..target`)
     // =========================================================================
 
-    /// Compute the exact structural + statistical diff between `base_branch` and `target_branch`
-    /// within `tenant_id` in `O(|base_overlay| + |target_overlay|)` time.
     /// Collect the exact set of `TraceId`s touched by overlays/tombstones of `base_branch`
     /// and `target_branch` (plus whether any legacy v1 bare span-ID tombstone requires a full
     /// tenant scan).
@@ -3130,6 +3128,8 @@ impl BranchCatalog {
         Ok((trace_ids, needs_full_scan))
     }
 
+    /// Compute the exact structural + statistical diff between `base_branch` and `target_branch`
+    /// within `tenant_id` against live base state.
     pub fn diff_branches(
         &self,
         base_branch: &str,

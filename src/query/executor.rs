@@ -2736,6 +2736,13 @@ fn check_table_and_rls(
     Ok(pols)
 }
 
+pub(crate) fn span_satisfies_rls_policies(span: &Span, policies: &[RlsPolicy]) -> bool {
+    if policies.is_empty() {
+        return true;
+    }
+    row_satisfies_rls(&span_to_row(span), policies)
+}
+
 fn row_satisfies_rls(row: &BTreeMap<String, JsonValue>, policies: &[RlsPolicy]) -> bool {
     policies.iter().all(|pol| {
         row.get(&pol.filter_column)
@@ -27725,8 +27732,22 @@ fn execute_select_leaf_inner(
                 },
             );
 
+        if let Some(min_lsn_ex) = qctx.min_lsn_exclusive
+            && !is_lww_now
+            && !stmt_uses_bm25
+            && all_hints.fulltext_queries.is_empty()
+            && all_hints.vector_queries.is_empty()
+            && all_hints.trajectory_patterns.is_empty()
+            && non_main_branch.is_none()
+        {
+            matching_segs.retain(|seg| !(seg.zonemap.max_lsn > 0 && seg.zonemap.max_lsn <= min_lsn_ex));
+            plan.segments_scanned = matching_segs.len();
+            plan.segments_pruned = plan.segments_total.saturating_sub(matching_segs.len());
+        }
+
         // 0. AUTOMATIC TRANSPARENT MATERIALIZED VIEW QUERY REWRITE (< 0.5 ms rollups, ~2 ns bypass when no MVs!):
-        if !is_lww_now
+        if qctx.min_lsn_exclusive.is_none()
+            && !is_lww_now
             && all_hints.trajectory_patterns.is_empty()
             && all_hints.fulltext_queries.is_empty()
             && all_hints.vector_queries.is_empty()
@@ -28503,6 +28524,9 @@ fn execute_select_leaf_inner(
                         if let Some(min_lsn_ex) = qctx.min_lsn_exclusive
                             && !eff_lww_bloom_hit
                             && !stmt_uses_bm25
+                            && all_hints.fulltext_queries.is_empty()
+                            && all_hints.vector_queries.is_empty()
+                            && all_hints.trajectory_patterns.is_empty()
                             && non_main_branch.is_none()
                             && seg.zonemap.max_lsn > 0
                             && seg.zonemap.max_lsn <= min_lsn_ex
@@ -44196,7 +44220,27 @@ fn bm25_target_key(e: &Expr) -> String {
     unwrap_bm25_col_key(e).unwrap_or_else(|| format!("__expr:{e:?}"))
 }
 
-fn stmt_has_bm25_call(stmt: &SelectStmt) -> bool {
+pub(crate) fn stmt_uses_special_scan_predicates(stmt: &SelectStmt) -> bool {
+    if stmt_has_bm25_call(stmt)
+        || stmt_has_hybrid_order(stmt)
+        || !rank_fusion::calls(stmt).is_empty()
+    {
+        return true;
+    }
+    if let Some(ref w) = stmt.where_clause {
+        let mut hints = PushdownHints::default();
+        collect_all_index_predicates(w, &mut hints);
+        if !hints.fulltext_queries.is_empty()
+            || !hints.vector_queries.is_empty()
+            || !hints.trajectory_patterns.is_empty()
+        {
+            return true;
+        }
+    }
+    false
+}
+
+pub(crate) fn stmt_has_bm25_call(stmt: &SelectStmt) -> bool {
     let mut calls = Vec::new();
     for p in &stmt.projections {
         if let SelectItem::Expr { expr, .. } = p {

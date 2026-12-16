@@ -1723,12 +1723,26 @@ fn handle_dynamic_routes(
         {
             let req_tenant = parse_query_param(&req.query, "tenant")
                 .or_else(|| parse_query_param(&req.query, "tenant_id"));
+            let (role_opt, extra_rls) = principal_read_rls_args(principal);
             match resolve_v190_tenant_required(db, principal, req_tenant.as_deref()) {
-                Ok(t) => db.get_trace_spans_hydrated_on_branch(&tid, br, &t),
+                Ok(t) => db.get_trace_spans_hydrated_on_branch_for_role(
+                    &tid, br, &t, role_opt, &extra_rls,
+                ),
                 Err(e) => Err(e),
             }
         } else {
-            db.get_trace_spans_hydrated(&tid)
+            let (role_opt, extra_rls) = principal_read_rls_args(principal);
+            if role_opt.is_some() || !extra_rls.is_empty() {
+                db.get_trace_spans_hydrated_on_branch_for_role(
+                    &tid,
+                    crate::storage::branching::MAIN_BRANCH,
+                    crate::storage::branching::DEFAULT_TENANT_ID,
+                    role_opt,
+                    &extra_rls,
+                )
+            } else {
+                db.get_trace_spans_hydrated(&tid)
+            }
         };
         return match spans_res {
             Ok(spans) if spans.is_empty() => {
@@ -1773,10 +1787,22 @@ fn handle_dynamic_routes(
         } else {
             None
         };
+        let (role_opt, extra_rls) = principal_read_rls_args(principal);
         return match segs[4] {
             "tree" => {
                 let tree_res = match (non_main_branch, branch_tenant.as_deref()) {
-                    (Some(br), Some(t)) => db.get_trace_tree_on_branch(&tid, br, t),
+                    (Some(br), Some(t)) => db.get_trace_tree_on_branch_for_role(
+                        &tid, br, t, role_opt, &extra_rls,
+                    ),
+                    _ if role_opt.is_some() || !extra_rls.is_empty() => {
+                        db.get_trace_tree_on_branch_for_role(
+                            &tid,
+                            crate::storage::branching::MAIN_BRANCH,
+                            crate::storage::branching::DEFAULT_TENANT_ID,
+                            role_opt,
+                            &extra_rls,
+                        )
+                    }
                     _ => db.get_trace_tree(&tid),
                 };
                 match tree_res {
@@ -1790,7 +1816,18 @@ fn handle_dynamic_routes(
                 }
             }
             "spans" => match match (non_main_branch, branch_tenant.as_deref()) {
-                (Some(br), Some(t)) => db.get_trace_spans_hydrated_on_branch(&tid, br, t),
+                (Some(br), Some(t)) => db.get_trace_spans_hydrated_on_branch_for_role(
+                    &tid, br, t, role_opt, &extra_rls,
+                ),
+                _ if role_opt.is_some() || !extra_rls.is_empty() => {
+                    db.get_trace_spans_hydrated_on_branch_for_role(
+                        &tid,
+                        crate::storage::branching::MAIN_BRANCH,
+                        crate::storage::branching::DEFAULT_TENANT_ID,
+                        role_opt,
+                        &extra_rls,
+                    )
+                }
                 _ => db.get_trace_spans_hydrated(&tid),
             } {
                 Ok(spans) if spans.is_empty() => {
@@ -1993,7 +2030,15 @@ fn handle_dynamic_routes(
                 Ok(t) => t,
                 Err(e) => return db_err_to_http_resp(e),
             };
-            return match db.create_replay_plan_on_branch(&tid, step, br, &eff_tenant) {
+            let (role_opt, extra_rls) = principal_read_rls_args(principal);
+            return match db.create_replay_plan_on_branch_for_role(
+                &tid,
+                step,
+                br,
+                &eff_tenant,
+                role_opt,
+                &extra_rls,
+            ) {
                 Ok(plan) => {
                     let mut jv = plan.to_json();
                     if let JsonValue::Object(ref mut m) = jv {
@@ -13644,6 +13689,29 @@ const MAX_EDGE_SYNC_TOTAL_CHUNK_BYTES: usize = 32 * 1024 * 1024;
 const MAX_EDGE_SYNC_SPANS: usize = 10_000;
 const MAX_EDGE_SYNC_MEMORIES: usize = 4_096;
 
+fn principal_read_rls_args(
+    principal: &AuthenticatedPrincipal,
+) -> (Option<&str>, Vec<crate::RlsPolicy>) {
+    if principal.is_superuser {
+        return (None, Vec::new());
+    }
+    let role_name = principal.resolved_role.as_deref();
+    let role_label = role_name.unwrap_or(principal.actor.as_str()).to_string();
+    let extra = extract_principal_rls_predicates(principal)
+        .into_iter()
+        .enumerate()
+        .map(|(i, (col, val))| crate::RlsPolicy {
+            policy_name: format!("__principal_rls_{i}"),
+            table_name: "spans".to_string(),
+            role_name: role_label.clone(),
+            filter_column: col,
+            filter_value: val,
+            created_ns: 0,
+        })
+        .collect();
+    (role_name, extra)
+}
+
 fn extract_principal_rls_predicates(principal: &AuthenticatedPrincipal) -> Vec<(String, String)> {
     let mut preds = Vec::new();
     for raw in &principal.tenant_scopes {
@@ -14683,7 +14751,12 @@ fn exec_compaction_rehydrate_json(
         .filter(|s| !s.is_empty());
     let rep = match branch {
         Some(br) if br != crate::storage::branching::MAIN_BRANCH => {
-            db.rehydrate_trajectory_on_branch(trace_id, br, &eff_tenant, mode)?
+            {
+            let (role_opt, extra_rls) = principal_read_rls_args(principal);
+            db.rehydrate_trajectory_on_branch_for_role(
+                trace_id, br, &eff_tenant, mode, role_opt, &extra_rls,
+            )?
+        }
         }
         _ => db.rehydrate_trajectory(trace_id, &eff_tenant, mode)?,
     };
@@ -15286,7 +15359,14 @@ fn exec_manage_branch_json(
                 Some(raw) if !raw.trim().is_empty() => Some(TraceId::parse_flexible(raw)?),
                 _ => None,
             };
-            let spans = db.list_branch_spans(branch, &eff_tenant, trace_opt.as_ref())?;
+            let (role_opt, extra_rls) = principal_read_rls_args(principal);
+            let spans = db.list_branch_spans_for_role(
+                branch,
+                &eff_tenant,
+                trace_opt.as_ref(),
+                role_opt,
+                &extra_rls,
+            )?;
             let mut m = BTreeMap::new();
             m.insert("branch".into(), JsonValue::String(branch.to_string()));
             m.insert("tenant_id".into(), JsonValue::String(eff_tenant));
@@ -15348,7 +15428,8 @@ fn handle_list_branch_spans(
         }
         None => None,
     };
-    match db.list_branch_spans(branch, &eff_tenant, trace_id.as_ref()) {
+    let (role_opt, extra_rls) = principal_read_rls_args(principal);
+    match db.list_branch_spans_for_role(branch, &eff_tenant, trace_id.as_ref(), role_opt, &extra_rls) {
         Ok(spans) => {
             let mut m = BTreeMap::new();
             m.insert("branch".into(), JsonValue::String(branch.to_string()));

@@ -2774,9 +2774,6 @@ pub struct TrajectDb {
     storage_root: PathBuf,
     mv_watermark_path: PathBuf,
     bg_flush_state: Arc<(Mutex<BgFlushState>, std::sync::Condvar)>,
-    /// Continuous online background tenant-partitioned compactor (declared strictly BEFORE
-    /// `_data_dir_lock` so dropping the last `TrajectDb` handle cleanly stops the background
-    /// thread BEFORE releasing `.trajectdb.lock`!).
     /// Persisted Apache Iceberg v2 scheduled lakehouse refresh manager (`<storage_root>/iceberg_schedules.json`).
     iceberg_scheduler: Arc<IcebergRefreshScheduler>,
     /// Wakeup signal `(stop, Condvar)` for the background Iceberg refresh scheduler thread.
@@ -2784,6 +2781,9 @@ pub struct TrajectDb {
     /// Background scheduled Iceberg v2 refresh handle (strictly BEFORE `_data_dir_lock` so the
     /// worker thread exits cleanly and drops its non-locking clone BEFORE releasing `.trajectdb.lock`!).
     _iceberg_refresh_worker: Option<Arc<IcebergRefreshWorkerHandle>>,
+    /// Continuous online background tenant-partitioned compactor (declared strictly BEFORE
+    /// `_data_dir_lock` so dropping the last `TrajectDb` handle cleanly stops the background
+    /// thread BEFORE releasing `.trajectdb.lock`!).
     auto_tenant_compactor: Option<Arc<AutoTenantCompactorHandle>>,
     /// Declared strictly BEFORE `_data_dir_lock` so dropping the final `TrajectDb` handle drains
     /// any in-flight background flush thread BEFORE releasing `.trajectdb.lock`!
@@ -25242,12 +25242,7 @@ impl TrajectDb {
     }
 
     fn next_iceberg_refresh_deadline_ns(&self) -> Option<u64> {
-        self.iceberg_scheduler
-            .list()
-            .into_iter()
-            .filter(|s| s.enabled)
-            .map(|s| s.next_run_ns)
-            .min()
+        self.iceberg_scheduler.next_deadline_ns()
     }
 
     fn run_due_iceberg_refresh_ticks(&self) {
@@ -25264,11 +25259,14 @@ impl TrajectDb {
             return false;
         };
         matches!(sel.from, crate::query::ast::TableRef::Spans)
+            && sel.branch.is_none()
+            && sel.time_travel.is_none()
             && sel.joins.is_empty()
             && sel.group_by.is_empty()
             && sel.having.is_none()
             && !sel.distinct
             && sel.ctes.is_empty()
+            && !crate::query::executor::stmt_uses_special_scan_predicates(&sel)
             && !sel.projections.iter().any(|p| match p {
                 crate::query::ast::SelectItem::Expr { expr, .. } => {
                     crate::query::executor::expr_contains_agg(expr)
@@ -25282,20 +25280,37 @@ impl TrajectDb {
         sched: &IcebergRefreshSchedule,
     ) -> Result<IcebergRefreshSchedule> {
         let now = now_unix_nanos();
-        let (pre_lsn, pre_gen) = {
+        let (pre_lsn, pre_gen, prune_candidate_lsn) = {
             let db = self
                 .inner
                 .read()
                 .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            let lww_active = db.lww_read_dedup_needed.load(Ordering::Acquire);
+            let memtable_empty =
+                db.span_memtable.is_empty() && db.flushing_span_memtable.is_empty();
+            let all_segs_have_lsn = db.columnar.segments.iter().all(|s| s.zonemap.max_lsn > 0);
+            let pre_lsn = db.wal.last_lsn();
+            let prune_candidate_lsn = if !lww_active && memtable_empty && all_segs_have_lsn {
+                Some(pre_lsn)
+            } else {
+                None
+            };
             (
-                db.wal.last_lsn(),
+                pre_lsn,
                 db.data_generation.load(Ordering::Relaxed),
+                prune_candidate_lsn,
             )
         };
         let is_plain_spans = Self::is_plain_incremental_spans_select(&sched.query);
+        let prune_lsn = if is_plain_spans {
+            prune_candidate_lsn
+        } else {
+            None
+        };
         // Fast-path: if nothing changed since the previous successful tick, or this is a plain
         // `FROM spans` incremental query and WAL LSN has not advanced since `watermark_lsn`
-        // (including cleanly across restart), skip re-running the full query.
+        // (including cleanly across restart), skip re-running the full query while still pruning
+        // any previously cached fingerprints whose segments are now flushed at or below `prune_lsn`.
         if self.iceberg_scheduler.skip_unchanged_tick(sched, pre_lsn, pre_gen)
             || (sched.incremental
                 && sched.runs_total > 0
@@ -25309,6 +25324,8 @@ impl TrajectDb {
                 None,
                 Vec::new(),
                 pre_lsn,
+                pre_lsn,
+                prune_lsn,
                 Some(pre_gen),
                 now,
             );
@@ -25328,6 +25345,11 @@ impl TrajectDb {
                 return Err(e);
             }
         };
+        let post_lsn = self
+            .inner
+            .read()
+            .map(|db| db.wal.last_lsn().max(pre_lsn))
+            .unwrap_or(pre_lsn);
         let tick_batch = match self.iceberg_scheduler.filter_rows_for_tick(
             &sched.schedule_id,
             &res.columns,
@@ -25343,6 +25365,8 @@ impl TrajectDb {
         };
         let rows_to_export = tick_batch.rows;
         let new_fps = tick_batch.fingerprints;
+        // Tag new fingerprints with `post_lsn` (strictly `> pre_lsn` if concurrent writes arrived
+        // before the query snapshot) so pruning `<= pre_lsn` retains concurrently ingested rows.
         if rows_to_export.is_empty() {
             return self.iceberg_scheduler.finish_tick_success_with_watermarks(
                 &sched.schedule_id,
@@ -25350,6 +25374,8 @@ impl TrajectDb {
                 None,
                 Vec::new(),
                 pre_lsn,
+                post_lsn,
+                prune_lsn,
                 Some(pre_gen),
                 now,
             );
@@ -25389,6 +25415,8 @@ impl TrajectDb {
                 Some(&rep),
                 new_fps,
                 pre_lsn,
+                post_lsn,
+                prune_lsn,
                 Some(pre_gen),
                 now,
             ),
@@ -32331,6 +32359,41 @@ impl TrajectDb {
         Ok(Some(tenant_id))
     }
 
+    fn resolve_span_read_rls_policies(
+        &self,
+        role: Option<&str>,
+        extra_rls: &[RlsPolicy],
+    ) -> Result<Vec<RlsPolicy>> {
+        let mut policies = Vec::with_capacity(extra_rls.len());
+        if let Some(role_name) = role {
+            let role_info = self.lookup_cached_role_by_name(role_name)?.ok_or_else(|| {
+                DbError::PermissionDenied(format!("permission denied: unknown role '{role_name}'"))
+            })?;
+            if !role_info.is_superuser {
+                if !role_info.grants.allows_table("spans") {
+                    return Err(DbError::PermissionDenied(format!(
+                        "permission denied for role '{}' on table 'spans'",
+                        role_info.role_name
+                    )));
+                }
+                policies.extend(
+                    role_info
+                        .rls_policies
+                        .iter()
+                        .filter(|p| {
+                            matches!(
+                                p.table_name.as_str(),
+                                "*" | "spans" | "observations" | "tracer_observation_span"
+                            )
+                        })
+                        .cloned(),
+                );
+            }
+        }
+        policies.extend(extra_rls.iter().cloned());
+        Ok(policies)
+    }
+
     /// Read live + branch-overlay spans for `branch` (optionally filtered to a single `trace_id`).
     pub fn list_branch_spans(
         &self,
@@ -32338,8 +32401,21 @@ impl TrajectDb {
         tenant_id: &str,
         trace_id: Option<&TraceId>,
     ) -> Result<Vec<Span>> {
+        self.list_branch_spans_for_role(branch, tenant_id, trace_id, None, &[])
+    }
+
+    /// Read live + branch-overlay spans for `branch`, enforcing the caller's full RBAC + RLS policies.
+    pub fn list_branch_spans_for_role(
+        &self,
+        branch: &str,
+        tenant_id: &str,
+        trace_id: Option<&TraceId>,
+        role: Option<&str>,
+        extra_rls: &[RlsPolicy],
+    ) -> Result<Vec<Span>> {
+        let read_policies = self.resolve_span_read_rls_policies(role, extra_rls)?;
         let base_tenant_filter = self.branch_base_tenant_filter(tenant_id)?;
-        let base_spans = match trace_id {
+        let mut base_spans = match trace_id {
             Some(tid) => {
                 let mut ts = self.get_trace_spans_hydrated(tid)?;
                 if let Some(target_t) = base_tenant_filter {
@@ -32350,6 +32426,11 @@ impl TrajectDb {
             None => self.collect_live_spans_for_tenant_hydrated(base_tenant_filter, None)?,
         };
         if branch.trim() == MAIN_BRANCH {
+            if !read_policies.is_empty() {
+                base_spans.retain(|sp| {
+                    crate::query::executor::span_satisfies_rls_policies(sp, &read_policies)
+                });
+            }
             return Ok(base_spans);
         }
         let view = self
@@ -32370,6 +32451,11 @@ impl TrajectDb {
         for sp in &mut out {
             let _ = hydrate_span_with_handle(sp, &merkle_handle)?;
         }
+        if !read_policies.is_empty() {
+            out.retain(|sp| {
+                crate::query::executor::span_satisfies_rls_policies(sp, &read_policies)
+            });
+        }
         out.sort_by_key(|a| (a.start_ns, a.step_index));
         Ok(out)
     }
@@ -32380,10 +32466,28 @@ impl TrajectDb {
         branch: &str,
         tenant_id: &str,
     ) -> Result<Vec<Span>> {
+        self.get_trace_spans_on_branch_for_role(trace_id, branch, tenant_id, None, &[])
+    }
+
+    pub fn get_trace_spans_on_branch_for_role(
+        &self,
+        trace_id: &TraceId,
+        branch: &str,
+        tenant_id: &str,
+        role: Option<&str>,
+        extra_rls: &[RlsPolicy],
+    ) -> Result<Vec<Span>> {
         if branch.trim() == MAIN_BRANCH {
-            return self.get_trace_spans(trace_id);
+            let read_policies = self.resolve_span_read_rls_policies(role, extra_rls)?;
+            let mut spans = self.get_trace_spans(trace_id)?;
+            if !read_policies.is_empty() {
+                spans.retain(|sp| {
+                    crate::query::executor::span_satisfies_rls_policies(sp, &read_policies)
+                });
+            }
+            return Ok(spans);
         }
-        self.list_branch_spans(branch, tenant_id, Some(trace_id))
+        self.list_branch_spans_for_role(branch, tenant_id, Some(trace_id), role, extra_rls)
     }
 
     pub fn get_trace_spans_hydrated_on_branch(
@@ -32392,10 +32496,28 @@ impl TrajectDb {
         branch: &str,
         tenant_id: &str,
     ) -> Result<Vec<Span>> {
+        self.get_trace_spans_hydrated_on_branch_for_role(trace_id, branch, tenant_id, None, &[])
+    }
+
+    pub fn get_trace_spans_hydrated_on_branch_for_role(
+        &self,
+        trace_id: &TraceId,
+        branch: &str,
+        tenant_id: &str,
+        role: Option<&str>,
+        extra_rls: &[RlsPolicy],
+    ) -> Result<Vec<Span>> {
         if branch.trim() == MAIN_BRANCH {
-            return self.get_trace_spans_hydrated(trace_id);
+            let read_policies = self.resolve_span_read_rls_policies(role, extra_rls)?;
+            let mut spans = self.get_trace_spans_hydrated(trace_id)?;
+            if !read_policies.is_empty() {
+                spans.retain(|sp| {
+                    crate::query::executor::span_satisfies_rls_policies(sp, &read_policies)
+                });
+            }
+            return Ok(spans);
         }
-        self.list_branch_spans(branch, tenant_id, Some(trace_id))
+        self.list_branch_spans_for_role(branch, tenant_id, Some(trace_id), role, extra_rls)
     }
 
     pub fn get_trace_tree_on_branch(
@@ -32404,7 +32526,20 @@ impl TrajectDb {
         branch: &str,
         tenant_id: &str,
     ) -> Result<TraceTree> {
-        let spans = self.get_trace_spans_hydrated_on_branch(trace_id, branch, tenant_id)?;
+        self.get_trace_tree_on_branch_for_role(trace_id, branch, tenant_id, None, &[])
+    }
+
+    pub fn get_trace_tree_on_branch_for_role(
+        &self,
+        trace_id: &TraceId,
+        branch: &str,
+        tenant_id: &str,
+        role: Option<&str>,
+        extra_rls: &[RlsPolicy],
+    ) -> Result<TraceTree> {
+        let spans = self.get_trace_spans_hydrated_on_branch_for_role(
+            trace_id, branch, tenant_id, role, extra_rls,
+        )?;
         if spans.is_empty() {
             return Err(DbError::NotFound(format!("trace {}", trace_id.to_hex())));
         }
@@ -32418,11 +32553,22 @@ impl TrajectDb {
         tenant_id: &str,
         mode: RehydrateMode,
     ) -> Result<RehydratedTrajectory> {
-        if branch.trim() == MAIN_BRANCH {
-            return self.rehydrate_trajectory(trace_id, tenant_id, mode);
-        }
+        self.rehydrate_trajectory_on_branch_for_role(trace_id, branch, tenant_id, mode, None, &[])
+    }
+
+    pub fn rehydrate_trajectory_on_branch_for_role(
+        &self,
+        trace_id: &str,
+        branch: &str,
+        tenant_id: &str,
+        mode: RehydrateMode,
+        role: Option<&str>,
+        extra_rls: &[RlsPolicy],
+    ) -> Result<RehydratedTrajectory> {
         let tid = TraceId::parse_flexible(trace_id)?;
-        let mut spans = self.get_trace_spans_hydrated_on_branch(&tid, branch, tenant_id)?;
+        let mut spans = self.get_trace_spans_hydrated_on_branch_for_role(
+            &tid, branch, tenant_id, role, extra_rls,
+        )?;
         if spans.is_empty() {
             return Err(DbError::NotFound(format!(
                 "trace {trace_id} not found on branch {branch}"
@@ -32448,11 +32594,24 @@ impl TrajectDb {
         branch: &str,
         tenant_id: &str,
     ) -> Result<ReplayPlan> {
-        if branch.trim() == MAIN_BRANCH {
-            return self.create_replay_plan(trace_id, target_step);
+        self.create_replay_plan_on_branch_for_role(trace_id, target_step, branch, tenant_id, None, &[])
+    }
+
+    pub fn create_replay_plan_on_branch_for_role(
+        &self,
+        trace_id: &TraceId,
+        target_step: u32,
+        branch: &str,
+        tenant_id: &str,
+        role: Option<&str>,
+        extra_rls: &[RlsPolicy],
+    ) -> Result<ReplayPlan> {
+        if branch.trim() != MAIN_BRANCH {
+            let _ = self.branches.get_branch(branch, tenant_id)?;
         }
-        let _ = self.branches.get_branch(branch, tenant_id)?;
-        let spans = self.get_trace_spans_hydrated_on_branch(trace_id, branch, tenant_id)?;
+        let spans = self.get_trace_spans_hydrated_on_branch_for_role(
+            trace_id, branch, tenant_id, role, extra_rls,
+        )?;
         let mut db = self
             .inner
             .write()
@@ -32582,6 +32741,7 @@ impl TrajectDb {
                 existing_versions.insert(key, next_ver);
                 lww_spans.push(sp);
             }
+            let base_tenant_filter = self.branch_base_tenant_filter(tenant_id)?;
             for tkey in applied.tombstoned_span_keys {
                 if let Some((tid_str, sid_str)) = decode_span_overlay_key(&tkey) {
                     let (tid, raw_tid) = TraceId::parse_lossless(&tid_str);
@@ -32590,6 +32750,8 @@ impl TrajectDb {
                         // Preserve server-stamped RLS scope (`__trajectdb_rls_scope`) and
                         // tenant metadata from matching live spans on `main` so `lww_key()`
                         // targets the exact tenant/RLS-scoped span instead of defaulting to "".
+                        // Under active RLS, `"default"` must match ONLY `"default"` spans, never
+                        // another tenant's spans with the same `(trace_id, span_id)`.
                         let matched_live: Vec<&Span> = existing_spans_by_tid
                             .get(&tid)
                             .map(|spans| {
@@ -32600,9 +32762,11 @@ impl TrajectDb {
                                             && existing.span_id == sid
                                             && existing.raw_span_id().map(str::to_string) == raw_sid
                                             && existing.raw_trace_id().map(str::to_string) == raw_tid
-                                            && (tenant_id == "default"
-                                                || existing.routing_tenant().as_ref() == tenant_id
-                                                || existing.lww_tenant_scope() == tenant_id)
+                                            && base_tenant_filter.is_none_or(|target_t| {
+                                                span_tenant_id(existing) == target_t
+                                                    || existing.routing_tenant().as_ref() == target_t
+                                                    || existing.lww_tenant_scope() == target_t
+                                            })
                                     })
                                     .collect()
                             })
@@ -37254,9 +37418,6 @@ pub(crate) fn is_pure_select_stmt(stmt: &crate::query::ast::Statement) -> bool {
     }
 }
 
-/// AST-based check returning `true` whenever `stmt` (recursively across `Select`, CTEs,
-/// subqueries, JOINs, `SetOp`s, and expression subqueries) uses `AS OF` time-travel OR references
-/// any registered external Parquet/Iceberg table (`[T2I-4]` / `[RT5-#13]`).
 fn select_uses_branch(sel: &crate::query::ast::SelectStmt) -> bool {
     if sel.branch.is_some() {
         return true;
@@ -37291,6 +37452,9 @@ fn stmt_uses_branch(stmt: &crate::query::ast::Statement) -> bool {
     }
 }
 
+/// AST-based check returning `true` whenever `stmt` (recursively across `Select`, CTEs,
+/// subqueries, JOINs, `SetOp`s, and expression subqueries) uses `AS OF` time-travel OR references
+/// any registered external Parquet/Iceberg table (`[T2I-4]` / `[RT5-#13]`).
 pub(crate) fn stmt_uses_time_travel_or_external_table(
     stmt: &crate::query::ast::Statement,
     external_tables: &ExternalTableRegistry,

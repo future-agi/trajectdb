@@ -3190,6 +3190,12 @@ fn fp_from_hex(s: &str) -> Option<[u8; 16]> {
     Some(out)
 }
 
+/// Maximum deduplication fingerprints cached in RAM and on disk per Iceberg refresh schedule.
+/// At 16 B/entry on disk (`iceberg_seen_*.bin`) and ~64 B/entry in RAM (`HashSet` + `VecDeque`),
+/// this caps per-schedule overhead at ~1 MiB on disk and ~4 MiB in RAM. Plain `FROM spans`
+/// schedules also prune flushed entries at or below `watermark_lsn`.
+pub const ICEBERG_SEEN_CACHE_CAP: usize = 65_536;
+
 /// Persisted scheduled Apache Iceberg v2 export configuration & incremental watermark.
 #[derive(Debug, Clone)]
 pub struct IcebergRefreshSchedule {
@@ -3213,8 +3219,9 @@ pub struct IcebergRefreshSchedule {
     pub last_error: Option<String>,
     /// Highest WAL LSN known committed as of the last successful incremental refresh tick.
     pub watermark_lsn: u64,
+    /// Number of active row fingerprints currently retained in the bounded deduplication cache.
+    pub tracked_rows: usize,
     last_data_gen: Option<u64>,
-    seen_fingerprints: HashSet<[u8; 16]>,
 }
 
 impl IcebergRefreshSchedule {
@@ -3277,15 +3284,9 @@ impl IcebergRefreshSchedule {
             runs_total: 0,
             last_error: None,
             watermark_lsn: 0,
+            tracked_rows: 0,
             last_data_gen: None,
-            seen_fingerprints: HashSet::new(),
         })
-    }
-
-    pub fn record_fingerprints(&mut self, fps: Vec<[u8; 16]>) {
-        for fp in fps {
-            self.seen_fingerprints.insert(fp);
-        }
     }
 
     pub fn to_json(&self) -> JsonValue {
@@ -3316,7 +3317,7 @@ impl IcebergRefreshSchedule {
         m.insert("total_rows_exported".into(), JsonValue::Int(self.total_rows_exported as i64));
         m.insert("runs_total".into(), JsonValue::Int(self.runs_total as i64));
         m.insert("watermark_lsn".into(), JsonValue::Int(self.watermark_lsn.min(i64::MAX as u64) as i64));
-        m.insert("tracked_rows".into(), JsonValue::Int(self.seen_fingerprints.len() as i64));
+        m.insert("tracked_rows".into(), JsonValue::Int(self.tracked_rows as i64));
         if let Some(ref err) = self.last_error {
             m.insert("last_error".into(), JsonValue::String(err.clone()));
         }
@@ -3324,12 +3325,11 @@ impl IcebergRefreshSchedule {
     }
 
     fn to_persisted_json(&self) -> JsonValue {
-        // Seen row fingerprints are persisted without eviction caps in the binary sidecar
-        // (`seen_sidecar_path_for`) rather than truncated inside JSON.
+        // Seen row fingerprints are stored separately under the bounded sidecar cache.
         self.to_json()
     }
 
-    fn from_persisted_json(val: &JsonValue) -> Result<Self> {
+    fn from_persisted_json(val: &JsonValue) -> Result<(Self, Vec<[u8; 16]>)> {
         let schedule_id = val
             .get("schedule_id")
             .and_then(|v| v.as_str())
@@ -3395,14 +3395,14 @@ impl IcebergRefreshSchedule {
             .get("last_error")
             .and_then(|v| v.as_str())
             .map(ToString::to_string);
-        if let Some(arr) = val.get("seen_fingerprints").and_then(|v| v.as_array()) {
-            let fps: Vec<[u8; 16]> = arr
-                .iter()
+        let legacy_fps = if let Some(arr) = val.get("seen_fingerprints").and_then(|v| v.as_array()) {
+            arr.iter()
                 .filter_map(|item| item.as_str().and_then(fp_from_hex))
-                .collect();
-            sched.record_fingerprints(fps);
-        }
-        Ok(sched)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        Ok((sched, legacy_fps))
     }
 }
 
@@ -3412,9 +3412,56 @@ pub struct IcebergTickBatch {
     pub fingerprints: Vec<[u8; 16]>,
 }
 
+#[derive(Default)]
+struct SeenFingerprintCache {
+    set: HashSet<[u8; 16]>,
+    order: std::collections::VecDeque<(u64, [u8; 16])>,
+}
+
+impl SeenFingerprintCache {
+    fn insert_batch(&mut self, lsn: u64, fps: Vec<[u8; 16]>) -> (Vec<[u8; 16]>, bool) {
+        let mut added = Vec::new();
+        let mut evicted = false;
+        for fp in fps {
+            if self.set.contains(&fp) {
+                continue;
+            }
+            while self.set.len() >= ICEBERG_SEEN_CACHE_CAP {
+                if let Some((_, oldest)) = self.order.pop_front() {
+                    self.set.remove(&oldest);
+                    evicted = true;
+                } else {
+                    break;
+                }
+            }
+            self.set.insert(fp);
+            self.order.push_back((lsn, fp));
+            added.push(fp);
+        }
+        (added, evicted)
+    }
+
+    fn prune_at_or_below_lsn(&mut self, max_lsn: u64) -> bool {
+        let before = self.order.len();
+        if before == 0 {
+            return false;
+        }
+        self.order.retain(|(lsn, fp)| {
+            if *lsn <= max_lsn {
+                self.set.remove(fp);
+                false
+            } else {
+                true
+            }
+        });
+        self.order.len() != before
+    }
+}
+
 /// Manages scheduled Apache Iceberg v2 refreshes with incremental watermark deduplication.
 pub struct IcebergRefreshScheduler {
     schedules: RwLock<BTreeMap<String, IcebergRefreshSchedule>>,
+    seen: RwLock<BTreeMap<String, SeenFingerprintCache>>,
     state_path: Option<PathBuf>,
 }
 
@@ -3422,6 +3469,7 @@ impl IcebergRefreshScheduler {
     pub fn in_memory() -> Self {
         Self {
             schedules: RwLock::new(BTreeMap::new()),
+            seen: RwLock::new(BTreeMap::new()),
             state_path: None,
         }
     }
@@ -3429,6 +3477,7 @@ impl IcebergRefreshScheduler {
     pub fn open(storage_root: impl AsRef<Path>) -> Result<Self> {
         let path = storage_root.as_ref().join("iceberg_schedules.json");
         let mut map = BTreeMap::new();
+        let mut seen_map = BTreeMap::new();
         if path.exists() {
             let bytes = fs::read(&path)?;
             if !bytes.is_empty() {
@@ -3436,9 +3485,13 @@ impl IcebergRefreshScheduler {
                 let val = json::parse(&s)?;
                 if let Some(arr) = val.get("schedules").and_then(|v| v.as_array()) {
                     for item in arr {
-                        let mut sched = IcebergRefreshSchedule::from_persisted_json(item)?;
+                        let (mut sched, legacy_fps) = IcebergRefreshSchedule::from_persisted_json(item)?;
+                        let mut cache = SeenFingerprintCache::default();
+                        cache.insert_batch(sched.watermark_lsn, legacy_fps);
                         let sidecar = Self::seen_sidecar_path_for(&path, &sched.schedule_id);
-                        Self::load_seen_sidecar(&sidecar, &mut sched)?;
+                        Self::load_seen_sidecar(&sidecar, sched.watermark_lsn, &mut cache)?;
+                        sched.tracked_rows = cache.set.len();
+                        seen_map.insert(sched.schedule_id.clone(), cache);
                         map.insert(sched.schedule_id.clone(), sched);
                     }
                 }
@@ -3446,6 +3499,7 @@ impl IcebergRefreshScheduler {
         }
         Ok(Self {
             schedules: RwLock::new(map),
+            seen: RwLock::new(seen_map),
             state_path: Some(path),
         })
     }
@@ -3463,7 +3517,11 @@ impl IcebergRefreshScheduler {
             .join(format!("iceberg_seen_{}.bin", fp_to_hex(&short)))
     }
 
-    fn load_seen_sidecar(path: &Path, sched: &mut IcebergRefreshSchedule) -> Result<()> {
+    fn load_seen_sidecar(
+        path: &Path,
+        watermark_lsn: u64,
+        cache: &mut SeenFingerprintCache,
+    ) -> Result<()> {
         if !path.exists() {
             return Ok(());
         }
@@ -3471,33 +3529,52 @@ impl IcebergRefreshScheduler {
         if bytes.len() < SEEN_FP_MAGIC.len() || &bytes[..SEEN_FP_MAGIC.len()] != SEEN_FP_MAGIC {
             return Ok(());
         }
-        for &fp in bytes[SEEN_FP_MAGIC.len()..].as_chunks::<16>().0 {
-            sched.seen_fingerprints.insert(fp);
-        }
+        let payload = &bytes[SEEN_FP_MAGIC.len()..];
+        let total = payload.len() / 16;
+        let skip = total.saturating_sub(ICEBERG_SEEN_CACHE_CAP);
+        let tail = &payload[skip * 16..];
+        let fps: Vec<[u8; 16]> = tail.as_chunks::<16>().0.to_vec();
+        cache.insert_batch(watermark_lsn, fps);
         Ok(())
     }
 
-    fn append_seen_sidecar(&self, schedule_id: &str, all_fps: &HashSet<[u8; 16]>, new_fps: &[[u8; 16]]) -> Result<()> {
+    fn persist_seen_sidecar(
+        &self,
+        schedule_id: &str,
+        cache: &SeenFingerprintCache,
+        new_fps: &[[u8; 16]],
+        force_rewrite: bool,
+    ) -> Result<()> {
         let Some(ref state_path) = self.state_path else {
             return Ok(());
         };
-        if new_fps.is_empty() && all_fps.is_empty() {
+        let path = Self::seen_sidecar_path_for(state_path, schedule_id);
+        if cache.set.is_empty() && force_rewrite {
+            if path.exists() {
+                let _ = fs::remove_file(&path);
+            }
             return Ok(());
         }
-        let path = Self::seen_sidecar_path_for(state_path, schedule_id);
+        if !force_rewrite && new_fps.is_empty() {
+            return Ok(());
+        }
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
-        let need_full_rewrite = if path.exists() {
+        let need_full_rewrite = if force_rewrite {
+            true
+        } else if path.exists() {
             let meta_len = fs::metadata(&path).map(|m| m.len()).unwrap_or(0) as usize;
-            meta_len < SEEN_FP_MAGIC.len() || !(meta_len - SEEN_FP_MAGIC.len()).is_multiple_of(16)
+            meta_len < SEEN_FP_MAGIC.len()
+                || !(meta_len - SEEN_FP_MAGIC.len()).is_multiple_of(16)
+                || ((meta_len - SEEN_FP_MAGIC.len()) / 16).saturating_add(new_fps.len()) > ICEBERG_SEEN_CACHE_CAP
         } else {
             true
         };
         if need_full_rewrite {
-            let mut buf = Vec::with_capacity(SEEN_FP_MAGIC.len() + all_fps.len() * 16);
+            let mut buf = Vec::with_capacity(SEEN_FP_MAGIC.len() + cache.order.len() * 16);
             buf.extend_from_slice(SEEN_FP_MAGIC);
-            for fp in all_fps {
+            for (_, fp) in &cache.order {
                 buf.extend_from_slice(fp);
             }
             let tmp = path.with_extension(format!("bin.{}.tmp", SpanId::new_random().to_hex()));
@@ -3554,7 +3631,7 @@ impl IcebergRefreshScheduler {
             .write()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
         if let Some(prev) = g.get(&schedule.schedule_id) {
-            schedule.seen_fingerprints = prev.seen_fingerprints.clone();
+            schedule.tracked_rows = prev.tracked_rows;
             schedule.watermark_lsn = prev.watermark_lsn;
             schedule.last_data_gen = prev.last_data_gen;
             schedule.created_ns = prev.created_ns;
@@ -3585,14 +3662,25 @@ impl IcebergRefreshScheduler {
             .schedules
             .write()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-        let removed = g.remove(schedule_id.trim()).is_some();
+        let sid = schedule_id.trim();
+        let removed = g.remove(sid).is_some();
         if removed {
+            if let Ok(mut seen_g) = self.seen.write() {
+                seen_g.remove(sid);
+            }
             if let Some(ref state_path) = self.state_path {
-                let _ = fs::remove_file(Self::seen_sidecar_path_for(state_path, schedule_id.trim()));
+                let _ = fs::remove_file(Self::seen_sidecar_path_for(state_path, sid));
             }
             self.persist_locked(&g)?;
         }
         Ok(removed)
+    }
+
+    pub fn next_deadline_ns(&self) -> Option<u64> {
+        self.schedules
+            .read()
+            .ok()
+            .and_then(|g| g.values().filter(|s| s.enabled).map(|s| s.next_run_ns).min())
     }
 
     pub fn list(&self) -> Vec<IcebergRefreshSchedule> {
@@ -3631,25 +3719,33 @@ impl IcebergRefreshScheduler {
         columns: &[String],
         rows: Vec<Vec<JsonValue>>,
     ) -> Result<IcebergTickBatch> {
-        let g = self
-            .schedules
-            .read()
-            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-        let sched = g.get(schedule_id).ok_or_else(|| {
-            DbError::NotFound(format!("Iceberg refresh schedule {schedule_id} not found"))
-        })?;
-        if !sched.incremental {
+        let incremental = {
+            let g = self
+                .schedules
+                .read()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            let sched = g.get(schedule_id).ok_or_else(|| {
+                DbError::NotFound(format!("Iceberg refresh schedule {schedule_id} not found"))
+            })?;
+            sched.incremental
+        };
+        if !incremental {
             let fps: Vec<[u8; 16]> = rows
                 .iter()
                 .map(|r| canonical_row_fingerprint(columns, r))
                 .collect();
             return Ok(IcebergTickBatch { rows, fingerprints: fps });
         }
+        let seen_g = self
+            .seen
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        let cache = seen_g.get(schedule_id);
         let mut new_rows = Vec::new();
         let mut new_fps = Vec::new();
         for row in rows {
             let fp = canonical_row_fingerprint(columns, &row);
-            if !sched.seen_fingerprints.contains(&fp) {
+            if cache.is_none_or(|c| !c.set.contains(&fp)) {
                 new_fps.push(fp);
                 new_rows.push(row);
             }
@@ -3683,6 +3779,8 @@ impl IcebergRefreshScheduler {
             report,
             new_fps,
             0,
+            0,
+            None,
             None,
             now_ns,
         )
@@ -3696,6 +3794,8 @@ impl IcebergRefreshScheduler {
         report: Option<&IcebergSnapshotReport>,
         new_fps: Vec<[u8; 16]>,
         watermark_lsn: u64,
+        fp_tag_lsn: u64,
+        prune_at_or_below_lsn: Option<u64>,
         data_gen: Option<u64>,
         now_ns: u64,
     ) -> Result<IcebergRefreshSchedule> {
@@ -3706,14 +3806,24 @@ impl IcebergRefreshScheduler {
         let sched = g.get_mut(schedule_id).ok_or_else(|| {
             DbError::NotFound(format!("Iceberg refresh schedule {schedule_id} not found"))
         })?;
-        let added_fps: Vec<[u8; 16]> = new_fps
-            .into_iter()
-            .filter(|fp| sched.seen_fingerprints.insert(*fp))
-            .collect();
-        if !added_fps.is_empty() {
-            self.append_seen_sidecar(&sched.schedule_id, &sched.seen_fingerprints, &added_fps)?;
-        }
         sched.watermark_lsn = sched.watermark_lsn.max(watermark_lsn);
+        let mut seen_g = self
+            .seen
+            .write()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        let cache = seen_g.entry(schedule_id.to_string()).or_default();
+        let (added_fps, evicted) = if sched.incremental {
+            cache.insert_batch(fp_tag_lsn, new_fps)
+        } else {
+            (Vec::new(), false)
+        };
+        let pruned = prune_at_or_below_lsn
+            .filter(|&lsn| lsn > 0)
+            .is_some_and(|lsn| cache.prune_at_or_below_lsn(lsn));
+        if !added_fps.is_empty() || evicted || pruned {
+            self.persist_seen_sidecar(&sched.schedule_id, cache, &added_fps, evicted || pruned)?;
+        }
+        sched.tracked_rows = cache.set.len();
         if let Some(dg) = data_gen {
             sched.last_data_gen = Some(dg);
         }
