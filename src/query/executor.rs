@@ -323,6 +323,12 @@ pub struct QueryExecutionContext {
     pub branch: Option<String>,
     /// Optional LSN floor for incremental Iceberg refresh (skip segments with `max_lsn <= wm`).
     pub min_lsn_exclusive: Option<u64>,
+    /// Optional LSN ceiling for incremental Iceberg refresh (keep segments with `max_lsn <= cutoff`).
+    pub max_lsn_inclusive: Option<u64>,
+    /// When `true` and LWW read dedup is inactive, skip reading active/flushing memtables.
+    pub skip_memtable: bool,
+    /// Optional atomic flag set to `true` when execution falls back to full LWW deduplication scan.
+    pub lww_scan_used: Option<Arc<AtomicBool>>,
     /// Per-query cache of evaluated lazy live SQL `VIEW`s (e.g., TPC-H Q15 `revenue0` evaluated once
     /// across both outer join and scalar `MAX(...)` subquery within the same query!).
     pub live_view_cache: Arc<std::sync::Mutex<HashMap<String, Arc<QueryResult>>>>,
@@ -442,6 +448,9 @@ impl QueryExecutionContext {
             read_only_request: false,
             branch: None,
             min_lsn_exclusive: None,
+            max_lsn_inclusive: None,
+            skip_memtable: false,
+            lww_scan_used: None,
             live_view_cache: Arc::new(std::sync::Mutex::new(HashMap::new())),
             exec_stats: Arc::new(QueryExecStats::default()),
         }
@@ -484,6 +493,24 @@ impl QueryExecutionContext {
     /// Skip flushed segments whose `max_lsn` is at or below `lsn` when safe (`!lww_active`).
     pub fn with_min_lsn_exclusive(mut self, lsn: Option<u64>) -> Self {
         self.min_lsn_exclusive = lsn;
+        self
+    }
+
+    /// Keep only flushed segments whose `max_lsn` is at or below `lsn` when safe (`!lww_active`).
+    pub fn with_max_lsn_inclusive(mut self, lsn: Option<u64>) -> Self {
+        self.max_lsn_inclusive = lsn;
+        self
+    }
+
+    /// Skip reading memtable spans when safe (`!lww_active`).
+    pub fn with_skip_memtable(mut self, skip: bool) -> Self {
+        self.skip_memtable = skip;
+        self
+    }
+
+    /// Record whether execution used a full LWW-reconciled scan (bypassing LSN window filters).
+    pub fn with_lww_scan_used(mut self, flag: Arc<AtomicBool>) -> Self {
+        self.lww_scan_used = Some(flag);
         self
     }
 
@@ -27681,11 +27708,15 @@ fn execute_select_leaf_inner(
         // carry LWW attributes, then load `lww_read_dedup_needed` with Acquire ordering so any
         // concurrent `commit_span_batch` that already pushed an LWW span into the memtable is
         // guaranteed to be observed as `lww_read_dedup_needed == true` (closes TOCTOU race).
-        let (memtable_snap, snap_has_lww) = g.span_memtable.snapshot_all_with_lww_flag();
-        let eff_memtable_has_lww = memtable_has_lww_flag || snap_has_lww;
         let eff_lww_read_dedup = g
             .lww_read_dedup_needed
             .load(std::sync::atomic::Ordering::Acquire);
+        let (mut memtable_snap, snap_has_lww) = if qctx.skip_memtable && !eff_lww_read_dedup {
+            (Vec::new(), false)
+        } else {
+            g.span_memtable.snapshot_all_with_lww_flag()
+        };
+        let eff_memtable_has_lww = memtable_has_lww_flag || snap_has_lww;
         let eff_lww_bloom_hit =
             eff_lww_read_dedup && (eff_memtable_has_lww || segs_may_have_lww);
         // This list replaces `matching_segs` when LWW is active, so it keeps every segment for
@@ -27732,21 +27763,37 @@ fn execute_select_leaf_inner(
                 },
             );
 
-        if let Some(min_lsn_ex) = qctx.min_lsn_exclusive
-            && !is_lww_now
-            && !stmt_uses_bm25
+        if is_lww_now {
+            if let Some(ref flag) = qctx.lww_scan_used {
+                flag.store(true, AtomicOrdering::Release);
+            }
+        } else if !stmt_uses_bm25
             && all_hints.fulltext_queries.is_empty()
             && all_hints.vector_queries.is_empty()
             && all_hints.trajectory_patterns.is_empty()
             && non_main_branch.is_none()
         {
-            matching_segs.retain(|seg| !(seg.zonemap.max_lsn > 0 && seg.zonemap.max_lsn <= min_lsn_ex));
-            plan.segments_scanned = matching_segs.len();
-            plan.segments_pruned = plan.segments_total.saturating_sub(matching_segs.len());
+            if qctx.skip_memtable {
+                memtable_snap.clear();
+            }
+            if let Some(min_lsn_ex) = qctx.min_lsn_exclusive {
+                matching_segs
+                    .retain(|seg| !(seg.zonemap.max_lsn > 0 && seg.zonemap.max_lsn <= min_lsn_ex));
+            }
+            if let Some(max_lsn_inc) = qctx.max_lsn_inclusive {
+                matching_segs
+                    .retain(|seg| seg.zonemap.max_lsn > 0 && seg.zonemap.max_lsn <= max_lsn_inc);
+            }
+            if qctx.min_lsn_exclusive.is_some() || qctx.max_lsn_inclusive.is_some() {
+                plan.segments_scanned = matching_segs.len();
+                plan.segments_pruned = plan.segments_total.saturating_sub(matching_segs.len());
+            }
         }
 
         // 0. AUTOMATIC TRANSPARENT MATERIALIZED VIEW QUERY REWRITE (< 0.5 ms rollups, ~2 ns bypass when no MVs!):
         if qctx.min_lsn_exclusive.is_none()
+            && qctx.max_lsn_inclusive.is_none()
+            && !qctx.skip_memtable
             && !is_lww_now
             && all_hints.trajectory_patterns.is_empty()
             && all_hints.fulltext_queries.is_empty()
@@ -28477,11 +28524,16 @@ fn execute_select_leaf_inner(
             } else {
                 let g = guard_opt.take().unwrap();
                 merkle_handle_opt = Some(g.merkle.read_handle());
-                let (memtable_snap, snap_has_lww) = g.span_memtable.snapshot_all_with_lww_flag();
-                let eff_memtable_has_lww = memtable_has_lww_flag || snap_has_lww;
                 let eff_lww_read_dedup = g
                     .lww_read_dedup_needed
                     .load(std::sync::atomic::Ordering::Acquire);
+                let (mut memtable_snap, snap_has_lww) =
+                    if qctx.skip_memtable && !eff_lww_read_dedup {
+                        (Vec::new(), false)
+                    } else {
+                        g.span_memtable.snapshot_all_with_lww_flag()
+                    };
+                let eff_memtable_has_lww = memtable_has_lww_flag || snap_has_lww;
                 let eff_lww_bloom_hit =
                     eff_lww_read_dedup && (eff_memtable_has_lww || segs_may_have_lww);
 
@@ -28608,11 +28660,38 @@ fn execute_select_leaf_inner(
 
                 let lww_active =
                     eff_lww_bloom_hit && confirm_lww_active(&lww_candidate_segs, &memtable_snap);
+                if lww_active {
+                    if let Some(ref flag) = qctx.lww_scan_used {
+                        flag.store(true, AtomicOrdering::Release);
+                    }
+                    matching_segs = lww_candidate_segs;
+                } else if !stmt_uses_bm25
+                    && all_hints.fulltext_queries.is_empty()
+                    && all_hints.vector_queries.is_empty()
+                    && all_hints.trajectory_patterns.is_empty()
+                    && non_main_branch.is_none()
+                {
+                    if qctx.skip_memtable {
+                        memtable_snap.clear();
+                    }
+                    if let Some(min_lsn_ex) = qctx.min_lsn_exclusive {
+                        matching_segs.retain(|seg| {
+                            !(seg.zonemap.max_lsn > 0 && seg.zonemap.max_lsn <= min_lsn_ex)
+                        });
+                    }
+                    if let Some(max_lsn_inc) = qctx.max_lsn_inclusive {
+                        matching_segs.retain(|seg| {
+                            seg.zonemap.max_lsn > 0 && seg.zonemap.max_lsn <= max_lsn_inc
+                        });
+                    }
+                    if qctx.min_lsn_exclusive.is_some() || qctx.max_lsn_inclusive.is_some() {
+                        plan.segments_scanned = matching_segs.len();
+                        plan.segments_pruned =
+                            plan.segments_total.saturating_sub(matching_segs.len());
+                    }
+                }
                 let raw_id_active =
                     raw_id_bloom_hit && confirm_raw_id_active(&matching_segs, &memtable_snap);
-                if lww_active {
-                    matching_segs = lww_candidate_segs;
-                }
                 (
                     matching_segs,
                     memtable_snap,

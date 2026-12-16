@@ -1601,7 +1601,7 @@ fn test_iceberg_plain_refresh_unflushed_rows_not_reexported_after_next_flush() {
 
     let t1 = db.run_iceberg_refresh_schedule_now("unflushed-plain").unwrap();
     assert_eq!(t1.last_rows_exported, 12);
-    assert_eq!(t1.tracked_rows, 12);
+    assert_eq!(t1.tracked_rows, 2);
 
     db.ingest_spans((13..=15).map(&mk).collect()).unwrap();
     db.flush().unwrap();
@@ -1669,7 +1669,7 @@ fn test_iceberg_plain_refresh_steady_ingest_with_unflushed_and_concurrent_writer
         db.ingest_spans(vec![mk(base + 10_000)]).unwrap();
         let st = db.run_iceberg_refresh_schedule_now("steady-plain").unwrap();
         assert_eq!(st.last_rows_exported, 10_001, "round {round}");
-        assert_eq!(st.tracked_rows, 10_001, "round {round} tracked_rows bounded");
+        assert_eq!(st.tracked_rows, 1, "round {round} tracked_rows bounded");
     }
 
     let final_st = db
@@ -1839,6 +1839,274 @@ fn test_iceberg_concurrent_schedule_runs_do_not_duplicate_or_conflict() {
         .filter_map(|r| r.get("span_id").and_then(|v| v.as_str()).map(ToString::to_string))
         .collect();
     assert_eq!(unique_sids.len(), 100_000);
+
+    drop(db);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+
+#[test]
+fn test_iceberg_plain_refresh_over_cap_backlog_with_nonempty_memtable() {
+    use trajectdb::storage::iceberg::ICEBERG_SEEN_CACHE_CAP;
+
+    let dir = tmp_dir("iceberg_over_cap_nonempty_mem");
+    let _ = fs::remove_dir_all(&dir);
+    let lake_dir = dir.join("exports").join("lake_over_cap");
+
+    let mut cfg = DbConfig::new(&dir);
+    cfg.span_memtable_flush_rows = 10_000_000;
+    cfg.span_memtable_flush_bytes = usize::MAX;
+    let db = TrajectDb::open(cfg).unwrap();
+
+    let mk = |idx: u64| {
+        let mut tid = [0u8; 16];
+        tid[0..8].copy_from_slice(&idx.to_be_bytes());
+        let sid = (idx + 1).to_be_bytes();
+        Span {
+            trace_id: TraceId(tid),
+            span_id: SpanId(sid),
+            name: format!("backlog_{idx}"),
+            start_ns: 1_700_530_000_000_000_000 + idx,
+            end_ns: 1_700_530_000_000_001_000 + idx,
+            ..Span::default()
+        }
+    };
+
+    let mut sched = IcebergRefreshSchedule::new(
+        "backlog-plain",
+        "spans",
+        lake_dir.to_string_lossy().as_ref(),
+        false,
+        "SELECT * FROM spans",
+        3600,
+    )
+    .unwrap();
+    sched.incremental = true;
+    db.add_iceberg_refresh_schedule(sched).unwrap();
+
+    // Initial flushed backlog strictly larger than ICEBERG_SEEN_CACHE_CAP (65,536),
+    // while keeping 1 unflushed span in the memtable on every tick.
+    let initial_flushed = (ICEBERG_SEEN_CACHE_CAP as u64) + 4_464; // 70,000
+    for start in (0..initial_flushed).step_by(20_000) {
+        let end = (start + 20_000).min(initial_flushed);
+        db.ingest_spans((start..end).map(&mk).collect()).unwrap();
+    }
+    db.flush().unwrap();
+    db.ingest_spans(vec![mk(initial_flushed)]).unwrap();
+
+    let t0 = db.run_iceberg_refresh_schedule_now("backlog-plain").unwrap();
+    assert_eq!(t0.last_rows_exported, (initial_flushed + 1) as usize);
+    assert_eq!(t0.tracked_rows, 1);
+    assert!(t0.last_error.is_none());
+
+    let mut next_idx = initial_flushed + 1;
+    for round in 0..5u64 {
+        db.ingest_spans((next_idx..next_idx + 10_000).map(&mk).collect())
+            .unwrap();
+        next_idx += 10_000;
+        db.flush().unwrap();
+        db.ingest_spans(vec![mk(next_idx)]).unwrap();
+        next_idx += 1;
+
+        let st = db.run_iceberg_refresh_schedule_now("backlog-plain").unwrap();
+        assert_eq!(st.last_rows_exported, 10_001, "round {round}");
+        assert_eq!(st.tracked_rows, 1, "round {round} tracked_rows");
+        assert!(st.last_error.is_none(), "round {round} last_error");
+    }
+
+    db.flush().unwrap();
+    let settled = db.run_iceberg_refresh_schedule_now("backlog-plain").unwrap();
+    assert_eq!(settled.last_rows_exported, 0);
+    assert_eq!(settled.tracked_rows, 0);
+    assert_eq!(settled.total_rows_exported, next_idx);
+
+    let ver_hint = fs::read_to_string(lake_dir.join("metadata").join("version-hint.text")).unwrap();
+    let ver = ver_hint.trim();
+    let meta_path = lake_dir.join("metadata").join(format!("v{ver}.metadata.json"));
+    let table_loc = json::parse(&fs::read_to_string(&meta_path).unwrap())
+        .unwrap()
+        .get("location")
+        .and_then(|v| v.as_str())
+        .unwrap()
+        .to_string();
+    let (_, all_rows) = read_iceberg_table_to_rows(&table_loc, &lake_dir, None, None).unwrap();
+    assert_eq!(all_rows.len(), next_idx as usize);
+    let unique_sids: HashSet<String> = all_rows
+        .iter()
+        .filter_map(|r| r.get("span_id").and_then(|v| v.as_str()).map(ToString::to_string))
+        .collect();
+    assert_eq!(unique_sids.len(), next_idx as usize);
+
+    drop(db);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_iceberg_plain_refresh_writer_flusher_compactor_race_zero_duplicates() {
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::Arc;
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    let dir = tmp_dir("iceberg_flush_compact_race");
+    let _ = fs::remove_dir_all(&dir);
+    let lake_dir = dir.join("exports").join("lake_race_compact");
+
+    let mut cfg = DbConfig::new(&dir);
+    cfg.span_memtable_flush_rows = 512;
+    let db = Arc::new(TrajectDb::open(cfg).unwrap());
+
+    let mk = |idx: u64| {
+        let mut tid = [0u8; 16];
+        tid[0..8].copy_from_slice(&idx.to_be_bytes());
+        let sid = (idx + 1).to_be_bytes();
+        Span {
+            trace_id: TraceId(tid),
+            span_id: SpanId(sid),
+            name: format!("race_fc_{idx}"),
+            start_ns: 1_700_540_000_000_000_000 + idx,
+            end_ns: 1_700_540_000_000_001_000 + idx,
+            ..Span::default()
+        }
+    };
+
+    let mut sched = IcebergRefreshSchedule::new(
+        "race-fc-sched",
+        "spans",
+        lake_dir.to_string_lossy().as_ref(),
+        false,
+        "SELECT * FROM spans",
+        3600,
+    )
+    .unwrap();
+    sched.incremental = true;
+    db.add_iceberg_refresh_schedule(sched).unwrap();
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let next_id = Arc::new(AtomicU64::new(0));
+    let committed_total = Arc::new(AtomicU64::new(0));
+    let flushes_done = Arc::new(AtomicU64::new(0));
+    let compactions_done = Arc::new(AtomicU64::new(0));
+    let ticks_exported = Arc::new(AtomicU64::new(0));
+    let deadline = Instant::now() + Duration::from_secs(4);
+
+    thread::scope(|scope| {
+        for w in 0..4u64 {
+            let db_w = Arc::clone(&db);
+            let stop_w = Arc::clone(&stop);
+            let next_w = Arc::clone(&next_id);
+            let committed_w = Arc::clone(&committed_total);
+            scope.spawn(move || {
+                let mut iter = 0u64;
+                while !stop_w.load(Ordering::Relaxed) && Instant::now() < deadline {
+                    let count = 1 + ((w + iter) % 32);
+                    let base = next_w.fetch_add(count, Ordering::Relaxed);
+                    let batch: Vec<Span> = (base..base + count).map(&mk).collect();
+                    db_w.ingest_spans(batch).unwrap();
+                    committed_w.fetch_add(count, Ordering::Relaxed);
+                    iter += 1;
+                    thread::sleep(Duration::from_millis(1 + (iter % 3)));
+                }
+            });
+        }
+
+        let db_f = Arc::clone(&db);
+        let stop_f = Arc::clone(&stop);
+        let flushes_f = Arc::clone(&flushes_done);
+        scope.spawn(move || {
+            let mut iter = 0u64;
+            while !stop_f.load(Ordering::Relaxed) && Instant::now() < deadline {
+                if db_f.flush().is_ok() {
+                    flushes_f.fetch_add(1, Ordering::Relaxed);
+                }
+                iter += 1;
+                thread::sleep(Duration::from_millis(1 + (iter % 5)));
+            }
+        });
+
+        let db_c = Arc::clone(&db);
+        let stop_c = Arc::clone(&stop);
+        let compacts_c = Arc::clone(&compactions_done);
+        scope.spawn(move || {
+            while !stop_c.load(Ordering::Relaxed) && Instant::now() < deadline {
+                if let Ok((segs, _)) = db_c.compact()
+                    && segs > 0
+                {
+                    compacts_c.fetch_add(1, Ordering::Relaxed);
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+        });
+
+        for _ in 0..2 {
+            let db_t = Arc::clone(&db);
+            let stop_t = Arc::clone(&stop);
+            let ticks_t = Arc::clone(&ticks_exported);
+            scope.spawn(move || {
+                while !stop_t.load(Ordering::Relaxed) && Instant::now() < deadline {
+                    let st = db_t.run_iceberg_refresh_schedule_now("race-fc-sched").unwrap();
+                    if st.last_rows_exported > 0 {
+                        ticks_t.fetch_add(1, Ordering::Relaxed);
+                    }
+                    thread::sleep(Duration::from_millis(5));
+                }
+            });
+        }
+
+        while Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(50));
+        }
+        stop.store(true, Ordering::Release);
+    });
+
+    db.flush().unwrap();
+    for _ in 0..3 {
+        db.run_iceberg_refresh_schedule_now("race-fc-sched").unwrap();
+    }
+
+    let expected = committed_total.load(Ordering::Acquire) as usize;
+    assert!(expected > 500, "expected substantial ingested spans, got {expected}");
+    assert!(
+        flushes_done.load(Ordering::Acquire) > 5,
+        "expected concurrent flushes during race test"
+    );
+    assert!(
+        compactions_done.load(Ordering::Acquire) > 0,
+        "expected concurrent compactions to merge segments during race test"
+    );
+    assert!(
+        ticks_exported.load(Ordering::Acquire) > 5,
+        "expected multiple exporting refresh ticks during race test"
+    );
+
+    let stored = db
+        .list_iceberg_refresh_schedules()
+        .into_iter()
+        .find(|s| s.schedule_id == "race-fc-sched")
+        .unwrap();
+    assert_eq!(stored.total_rows_exported, expected as u64);
+    assert!(stored.last_error.is_none());
+
+    let ver_hint = fs::read_to_string(lake_dir.join("metadata").join("version-hint.text")).unwrap();
+    let ver = ver_hint.trim();
+    let meta_path = lake_dir.join("metadata").join(format!("v{ver}.metadata.json"));
+    let table_loc = json::parse(&fs::read_to_string(&meta_path).unwrap())
+        .unwrap()
+        .get("location")
+        .and_then(|v| v.as_str())
+        .unwrap()
+        .to_string();
+    let (_, all_rows) = read_iceberg_table_to_rows(&table_loc, &lake_dir, None, None).unwrap();
+    assert_eq!(
+        all_rows.len(),
+        expected,
+        "lake row count must match committed spans with zero duplicates or losses"
+    );
+    let unique_sids: HashSet<String> = all_rows
+        .iter()
+        .filter_map(|r| r.get("span_id").and_then(|v| v.as_str()).map(ToString::to_string))
+        .collect();
+    assert_eq!(unique_sids.len(), expected, "zero duplicate span_ids in lake");
 
     drop(db);
     let _ = fs::remove_dir_all(&dir);

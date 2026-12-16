@@ -14,7 +14,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use arrow_array::builder::{BooleanBuilder, Float64Builder, Int64Builder, StringBuilder};
@@ -3522,11 +3522,25 @@ impl SeenFingerprintCache {
     }
 }
 
+/// RAII guard unregistering active in-flight tick watermark barriers on completion or early exit.
+pub(crate) struct PendingIcebergBarrierGuard<'a> {
+    scheduler: &'a IcebergRefreshScheduler,
+    tokens: Vec<u64>,
+}
+
+impl Drop for PendingIcebergBarrierGuard<'_> {
+    fn drop(&mut self) {
+        self.scheduler.unregister_pending_barriers(&self.tokens);
+    }
+}
+
 /// Manages scheduled Apache Iceberg v2 refreshes with incremental watermark deduplication.
 pub struct IcebergRefreshScheduler {
     schedules: RwLock<BTreeMap<String, IcebergRefreshSchedule>>,
     seen: RwLock<BTreeMap<String, SeenFingerprintCache>>,
     run_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    pending_barriers: Mutex<HashMap<u64, u64>>,
+    next_barrier_token: AtomicU64,
     state_path: Option<PathBuf>,
 }
 
@@ -3536,6 +3550,8 @@ impl IcebergRefreshScheduler {
             schedules: RwLock::new(BTreeMap::new()),
             seen: RwLock::new(BTreeMap::new()),
             run_locks: Mutex::new(HashMap::new()),
+            pending_barriers: Mutex::new(HashMap::new()),
+            next_barrier_token: AtomicU64::new(1),
             state_path: None,
         }
     }
@@ -3567,6 +3583,8 @@ impl IcebergRefreshScheduler {
             schedules: RwLock::new(map),
             seen: RwLock::new(seen_map),
             run_locks: Mutex::new(HashMap::new()),
+            pending_barriers: Mutex::new(HashMap::new()),
+            next_barrier_token: AtomicU64::new(1),
             state_path: Some(path),
         })
     }
@@ -3754,7 +3772,9 @@ impl IcebergRefreshScheduler {
                 seen_g.remove(sid);
             }
             if let Ok(mut locks) = self.run_locks.lock()
-                && locks.get(sid).is_some_and(|m| m.try_lock().is_ok())
+                && locks
+                    .get(sid)
+                    .is_some_and(|m| Arc::strong_count(m) == 1 && m.try_lock().is_ok())
             {
                 locks.remove(sid);
             }
@@ -3812,6 +3832,43 @@ impl IcebergRefreshScheduler {
                     .collect()
             })
             .unwrap_or_default()
+    }
+
+    pub(crate) fn register_pending_barriers(&self, lsns: &[u64]) -> PendingIcebergBarrierGuard<'_> {
+        let mut tokens = Vec::with_capacity(lsns.len());
+        let mut guard = match self.pending_barriers.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        for &lsn in lsns {
+            if lsn > 0 {
+                let tok = self.next_barrier_token.fetch_add(1, Ordering::Relaxed);
+                guard.insert(tok, lsn);
+                tokens.push(tok);
+            }
+        }
+        PendingIcebergBarrierGuard {
+            scheduler: self,
+            tokens,
+        }
+    }
+
+    fn unregister_pending_barriers(&self, tokens: &[u64]) {
+        let mut guard = match self.pending_barriers.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        for tok in tokens {
+            guard.remove(tok);
+        }
+    }
+
+    pub(crate) fn pending_barrier_lsns(&self) -> Vec<u64> {
+        let guard = match self.pending_barriers.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        guard.values().copied().filter(|&lsn| lsn > 0).collect()
     }
 
     pub fn watermark_queries(&self) -> Vec<(String, u64)> {
@@ -3884,6 +3941,25 @@ impl IcebergRefreshScheduler {
         skip_cache_when_immediately_pruned: bool,
         prune_before_commit_lsn: Option<u64>,
     ) -> Result<IcebergTickBatch> {
+        self.filter_rows_for_tick_with_prunable_prefix_and_cap(
+            schedule_id,
+            columns,
+            rows,
+            skip_cache_when_immediately_pruned,
+            prune_before_commit_lsn,
+            0,
+        )
+    }
+
+    pub fn filter_rows_for_tick_with_prunable_prefix_and_cap(
+        &self,
+        schedule_id: &str,
+        columns: &[String],
+        rows: Vec<Vec<JsonValue>>,
+        skip_cache_when_immediately_pruned: bool,
+        prune_before_commit_lsn: Option<u64>,
+        prunable_prefix_rows: usize,
+    ) -> Result<IcebergTickBatch> {
         let incremental = {
             let g = self
                 .schedules
@@ -3909,11 +3985,13 @@ impl IcebergRefreshScheduler {
         let mut new_rows = Vec::new();
         let mut new_fps = Vec::new();
         let mut batch_unique: HashSet<[u8; 16]> = HashSet::new();
-        for row in rows {
+        for (idx, row) in rows.into_iter().enumerate() {
             let fp = canonical_row_fingerprint(columns, &row);
             if cache.is_none_or(|c| !c.set.contains(&fp)) {
-                batch_unique.insert(fp);
-                if !skip_cache_when_immediately_pruned {
+                let pruned_this_tick =
+                    skip_cache_when_immediately_pruned || idx < prunable_prefix_rows;
+                if !pruned_this_tick {
+                    batch_unique.insert(fp);
                     new_fps.push(fp);
                 }
                 new_rows.push(row);

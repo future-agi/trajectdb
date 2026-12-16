@@ -141,6 +141,30 @@ impl ColumnarStore {
 }
 
 impl HotMergePlan {
+    pub(crate) fn has_barrier_conflict(&self, watermark_barriers: &[u64]) -> bool {
+        if watermark_barriers.is_empty() {
+            return false;
+        }
+        self.batches.iter().any(|batch| {
+            let Some(&first_idx) = batch.first() else {
+                return false;
+            };
+            let first = segment_watermark_bucket(
+                self.segments[first_idx].zonemap.min_lsn,
+                self.segments[first_idx].zonemap.max_lsn,
+                watermark_barriers,
+            );
+            first.is_none()
+                || batch.iter().any(|&idx| {
+                    segment_watermark_bucket(
+                        self.segments[idx].zonemap.min_lsn,
+                        self.segments[idx].zonemap.max_lsn,
+                        watermark_barriers,
+                    ) != first
+                })
+        })
+    }
+
     pub fn build(&self) -> Result<HotMergeOutput> {
         let mut output = HotMergeOutput {
             inputs: self

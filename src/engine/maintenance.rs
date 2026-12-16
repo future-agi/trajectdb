@@ -52,13 +52,17 @@ impl TrajectDb {
                 return Ok(0);
             }
             let pins = self.branches.pinned_segment_refcounts();
-            let full_still_valid = pins.is_empty()
+            let current_barriers = self.active_iceberg_watermark_barriers();
+            let barriers_conflict = plan.has_barrier_conflict(&current_barriers);
+            let full_still_valid = current_barriers.is_empty()
+                && pins.is_empty()
                 && output.inputs.len() == db.columnar.segments.len()
                 && !db.columnar.has_pending_cold()
                 && db.span_memtable.is_empty()
                 && db.flushing_span_memtable.is_empty()
                 && generation == db.data_generation.load(Ordering::Acquire);
-            if !output.inputs_current(&db.columnar, |id| pins.contains_key(&id))
+            if barriers_conflict
+                || !output.inputs_current(&db.columnar, |id| pins.contains_key(&id))
                 || (report.fully_reconciled && !full_still_valid)
             {
                 // This candidate may have dropped a winning tombstone. A
