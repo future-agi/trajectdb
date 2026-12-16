@@ -1,0 +1,485 @@
+{
+  "schema_version": "200x_report_v1",
+  "generated_at_utc": "2026-12-05T04:47:00Z",
+  "hardware_spec": "32 vCPUs (n2d-standard-32), 128 GiB RAM, Local SSD + Standard Object Storage",
+  "dataset_meta": {
+    "total_spans": 10341400,
+    "scores_count": 2000000,
+    "shards": 8,
+    "seed": 20261203,
+    "compact_payloads": false,
+    "span_files": [
+      "spans_part_000.jsonl.zst",
+      "spans_part_001.jsonl.zst",
+      "spans_part_002.jsonl.zst",
+      "spans_part_003.jsonl.zst",
+      "spans_part_004.jsonl.zst",
+      "spans_part_005.jsonl.zst",
+      "spans_part_006.jsonl.zst",
+      "spans_part_007.jsonl.zst",
+      "spans_part_008.jsonl.zst",
+      "spans_part_009.jsonl.zst",
+      "spans_part_010.jsonl.zst",
+      "spans_part_011.jsonl.zst",
+      "spans_part_012.jsonl.zst",
+      "spans_part_013.jsonl.zst",
+      "spans_part_014.jsonl.zst",
+      "spans_part_015.jsonl.zst",
+      "spans_part_016.jsonl.zst",
+      "spans_part_017.jsonl.zst",
+      "spans_part_018.jsonl.zst",
+      "spans_part_019.jsonl.zst",
+      "spans_part_020.jsonl.zst",
+      "spans_part_021.jsonl.zst",
+      "spans_part_022.jsonl.zst",
+      "spans_part_023.jsonl.zst",
+      "spans_part_024.jsonl.zst",
+      "spans_part_025.jsonl.zst",
+      "spans_part_026.jsonl.zst",
+      "spans_part_027.jsonl.zst",
+      "spans_part_028.jsonl.zst",
+      "spans_part_029.jsonl.zst",
+      "spans_part_030.jsonl.zst",
+      "spans_part_031.jsonl.zst"
+    ],
+    "scores_file": "scores.jsonl.zst",
+    "spans_raw_bytes": 345140602742,
+    "spans_compressed_bytes": 56515330440,
+    "scores_raw_bytes": 838407168,
+    "scores_compressed_bytes": 135325412,
+    "total_raw_bytes": 345979009910,
+    "total_compressed_bytes": 56650655852,
+    "avg_span_raw_bytes": 33374.6,
+    "zstd_ratio": 6.11,
+    "min_start_time": "2026-11-01 00:00:01.007851",
+    "max_end_time": "2026-11-30 23:55:00.948154",
+    "generation_elapsed_secs": 93.697,
+    "spans_per_sec": 110370.5,
+    "peak_worker_rss_mib": 40.5,
+    "hierarchy_counts": {
+      "orgs": 16,
+      "workspaces": 48,
+      "customers": 64,
+      "projects": 100
+    },
+    "monster_trace_count": 20
+  },
+  "targets": {},
+  "pairwise_parity": {},
+  "tco": {
+    "pricing_model": {
+      "gcs_standard_usd_per_gb_mo": 0.02,
+      "ssd_pd_usd_per_gb_mo": 0.17,
+      "compute_vcpu_usd_mo": 30.84,
+      "compute_ram_gib_usd_mo": 4.13
+    },
+    "measured_storage": {
+      "traject_hot": {
+        "target": "traject_hot",
+        "label": "TrajectDB Hot SSD (8-Shard)",
+        "raw_gb": 345.98,
+        "stored_gb": 34.711,
+        "local_ssd_gb": 34.711,
+        "gcs_gb": 0.0,
+        "compression_ratio": 9.97,
+        "peak_rss_gib": 0.0,
+        "measured_storage_cost_usd_mo": 5.9,
+        "boot_time_secs": null,
+        "ingest_elapsed_secs": null
+      },
+      "ch_hot": {
+        "target": "ch_hot",
+        "label": "ClickHouse Hot SSD",
+        "raw_gb": 345.98,
+        "stored_gb": 46.042,
+        "local_ssd_gb": 46.042,
+        "gcs_gb": 0.0,
+        "compression_ratio": 7.51,
+        "peak_rss_gib": 0.0,
+        "measured_storage_cost_usd_mo": 7.83,
+        "boot_time_secs": null,
+        "ingest_elapsed_secs": null
+      },
+      "traject_cold": {
+        "target": "traject_cold",
+        "label": "TrajectDB Cold GCS (Stateless)",
+        "raw_gb": 345.98,
+        "stored_gb": 30.03,
+        "local_ssd_gb": 0.0,
+        "gcs_gb": 30.03,
+        "compression_ratio": 11.52,
+        "peak_rss_gib": 0.0,
+        "measured_storage_cost_usd_mo": 0.6,
+        "boot_time_secs": null,
+        "ingest_elapsed_secs": null
+      },
+      "ch_cold": {
+        "target": "ch_cold",
+        "label": "ClickHouse Cold GCS",
+        "raw_gb": 345.98,
+        "stored_gb": 114.063,
+        "local_ssd_gb": 0.0,
+        "gcs_gb": 114.063,
+        "compression_ratio": 3.03,
+        "peak_rss_gib": 0.0,
+        "measured_storage_cost_usd_mo": 2.28,
+        "boot_time_secs": null,
+        "ingest_elapsed_secs": null
+      }
+    },
+    "tco_projections": [
+      {
+        "tier": "10.34M Spans (Measured 200x)",
+        "mode": "Measured",
+        "raw_gb": 345.98,
+        "spans": 10341400,
+        "engines": {
+          "traject_hot": {
+            "stored_gb": 34.7,
+            "ssd_gb": 34.7,
+            "gcs_gb": 0.0,
+            "storage_cost_usd_mo": 5.9,
+            "est_vcpus": 16,
+            "est_ram_gib": 64,
+            "compute_cost_usd_mo": 757.92,
+            "total_tco_usd_mo": 763.81
+          },
+          "ch_hot": {
+            "stored_gb": 46.07,
+            "ssd_gb": 46.07,
+            "gcs_gb": 0.0,
+            "storage_cost_usd_mo": 7.83,
+            "est_vcpus": 16,
+            "est_ram_gib": 64,
+            "compute_cost_usd_mo": 757.92,
+            "total_tco_usd_mo": 765.75
+          },
+          "traject_cold": {
+            "stored_gb": 30.03,
+            "ssd_gb": 0.0,
+            "gcs_gb": 30.03,
+            "storage_cost_usd_mo": 0.6,
+            "est_vcpus": 8,
+            "est_ram_gib": 16,
+            "compute_cost_usd_mo": 312.85,
+            "total_tco_usd_mo": 313.45
+          },
+          "ch_cold": {
+            "stored_gb": 114.18,
+            "ssd_gb": 0.0,
+            "gcs_gb": 114.18,
+            "storage_cost_usd_mo": 2.28,
+            "est_vcpus": 16,
+            "est_ram_gib": 64,
+            "compute_cost_usd_mo": 757.92,
+            "total_tco_usd_mo": 760.2
+          }
+        }
+      },
+      {
+        "tier": "200M Spans (~4 TB Raw)",
+        "mode": "Linearly Projected",
+        "raw_gb": 4000.0,
+        "spans": 200000000,
+        "engines": {
+          "traject_hot": {
+            "stored_gb": 401.2,
+            "ssd_gb": 401.2,
+            "gcs_gb": 0.0,
+            "storage_cost_usd_mo": 68.2,
+            "est_vcpus": 16,
+            "est_ram_gib": 64,
+            "compute_cost_usd_mo": 757.92,
+            "total_tco_usd_mo": 826.12
+          },
+          "ch_hot": {
+            "stored_gb": 532.62,
+            "ssd_gb": 532.62,
+            "gcs_gb": 0.0,
+            "storage_cost_usd_mo": 90.55,
+            "est_vcpus": 32,
+            "est_ram_gib": 128,
+            "compute_cost_usd_mo": 1515.83,
+            "total_tco_usd_mo": 1606.38
+          },
+          "traject_cold": {
+            "stored_gb": 347.22,
+            "ssd_gb": 0.0,
+            "gcs_gb": 347.22,
+            "storage_cost_usd_mo": 6.94,
+            "est_vcpus": 8,
+            "est_ram_gib": 16,
+            "compute_cost_usd_mo": 312.85,
+            "total_tco_usd_mo": 319.79
+          },
+          "ch_cold": {
+            "stored_gb": 1320.13,
+            "ssd_gb": 0.0,
+            "gcs_gb": 1320.13,
+            "storage_cost_usd_mo": 26.4,
+            "est_vcpus": 64,
+            "est_ram_gib": 256,
+            "compute_cost_usd_mo": 3031.66,
+            "total_tco_usd_mo": 3058.06
+          }
+        }
+      },
+      {
+        "tier": "1B Spans (~20 TB Raw)",
+        "mode": "Linearly Projected",
+        "raw_gb": 20000.0,
+        "spans": 1000000000,
+        "engines": {
+          "traject_hot": {
+            "stored_gb": 2006.02,
+            "ssd_gb": 2006.02,
+            "gcs_gb": 0.0,
+            "storage_cost_usd_mo": 341.02,
+            "est_vcpus": 48,
+            "est_ram_gib": 192,
+            "compute_cost_usd_mo": 2273.75,
+            "total_tco_usd_mo": 2614.77
+          },
+          "ch_hot": {
+            "stored_gb": 2663.12,
+            "ssd_gb": 2663.12,
+            "gcs_gb": 0.0,
+            "storage_cost_usd_mo": 452.73,
+            "est_vcpus": 128,
+            "est_ram_gib": 512,
+            "compute_cost_usd_mo": 6063.32,
+            "total_tco_usd_mo": 6516.05
+          },
+          "traject_cold": {
+            "stored_gb": 1736.11,
+            "ssd_gb": 0.0,
+            "gcs_gb": 1736.11,
+            "storage_cost_usd_mo": 34.72,
+            "est_vcpus": 24,
+            "est_ram_gib": 48,
+            "compute_cost_usd_mo": 938.55,
+            "total_tco_usd_mo": 973.27
+          },
+          "ch_cold": {
+            "stored_gb": 6600.66,
+            "ssd_gb": 0.0,
+            "gcs_gb": 6600.66,
+            "storage_cost_usd_mo": 132.01,
+            "est_vcpus": 304,
+            "est_ram_gib": 1216,
+            "compute_cost_usd_mo": 14400.39,
+            "total_tco_usd_mo": 14532.4
+          }
+        }
+      },
+      {
+        "tier": "10 TB Raw (~360M Spans)",
+        "mode": "Linearly Projected",
+        "raw_gb": 10000.0,
+        "spans": 298902525,
+        "engines": {
+          "traject_hot": {
+            "stored_gb": 1003.01,
+            "ssd_gb": 1003.01,
+            "gcs_gb": 0.0,
+            "storage_cost_usd_mo": 170.51,
+            "est_vcpus": 24,
+            "est_ram_gib": 96,
+            "compute_cost_usd_mo": 1136.87,
+            "total_tco_usd_mo": 1307.38
+          },
+          "ch_hot": {
+            "stored_gb": 1331.56,
+            "ssd_gb": 1331.56,
+            "gcs_gb": 0.0,
+            "storage_cost_usd_mo": 226.36,
+            "est_vcpus": 64,
+            "est_ram_gib": 256,
+            "compute_cost_usd_mo": 3031.66,
+            "total_tco_usd_mo": 3258.03
+          },
+          "traject_cold": {
+            "stored_gb": 868.06,
+            "ssd_gb": 0.0,
+            "gcs_gb": 868.06,
+            "storage_cost_usd_mo": 17.36,
+            "est_vcpus": 16,
+            "est_ram_gib": 32,
+            "compute_cost_usd_mo": 625.7,
+            "total_tco_usd_mo": 643.06
+          },
+          "ch_cold": {
+            "stored_gb": 3300.33,
+            "ssd_gb": 0.0,
+            "gcs_gb": 3300.33,
+            "storage_cost_usd_mo": 66.01,
+            "est_vcpus": 160,
+            "est_ram_gib": 640,
+            "compute_cost_usd_mo": 7579.15,
+            "total_tco_usd_mo": 7645.16
+          }
+        }
+      },
+      {
+        "tier": "100 TB Raw (~3.6B Spans)",
+        "mode": "Linearly Projected",
+        "raw_gb": 100000.0,
+        "spans": 2989025259,
+        "engines": {
+          "traject_hot": {
+            "stored_gb": 10030.09,
+            "ssd_gb": 10030.09,
+            "gcs_gb": 0.0,
+            "storage_cost_usd_mo": 1705.12,
+            "est_vcpus": 208,
+            "est_ram_gib": 832,
+            "compute_cost_usd_mo": 9852.9,
+            "total_tco_usd_mo": 11558.01
+          },
+          "ch_hot": {
+            "stored_gb": 13315.58,
+            "ssd_gb": 13315.58,
+            "gcs_gb": 0.0,
+            "storage_cost_usd_mo": 2263.65,
+            "est_vcpus": 624,
+            "est_ram_gib": 2496,
+            "compute_cost_usd_mo": 29558.69,
+            "total_tco_usd_mo": 31822.34
+          },
+          "traject_cold": {
+            "stored_gb": 8680.56,
+            "ssd_gb": 0.0,
+            "gcs_gb": 8680.56,
+            "storage_cost_usd_mo": 173.61,
+            "est_vcpus": 120,
+            "est_ram_gib": 240,
+            "compute_cost_usd_mo": 4692.73,
+            "total_tco_usd_mo": 4866.34
+          },
+          "ch_cold": {
+            "stored_gb": 33003.3,
+            "ssd_gb": 0.0,
+            "gcs_gb": 33003.3,
+            "storage_cost_usd_mo": 660.07,
+            "est_vcpus": 1520,
+            "est_ram_gib": 6080,
+            "compute_cost_usd_mo": 72001.94,
+            "total_tco_usd_mo": 72662.01
+          }
+        }
+      },
+      {
+        "tier": "1 PB Raw (~36B Spans)",
+        "mode": "Linearly Projected",
+        "raw_gb": 1000000.0,
+        "spans": 29890252598,
+        "engines": {
+          "traject_hot": {
+            "stored_gb": 100300.9,
+            "ssd_gb": 100300.9,
+            "gcs_gb": 0.0,
+            "storage_cost_usd_mo": 17051.15,
+            "est_vcpus": 2008,
+            "est_ram_gib": 8032,
+            "compute_cost_usd_mo": 95118.36,
+            "total_tco_usd_mo": 112169.51
+          },
+          "ch_hot": {
+            "stored_gb": 133155.79,
+            "ssd_gb": 133155.79,
+            "gcs_gb": 0.0,
+            "storage_cost_usd_mo": 22636.48,
+            "est_vcpus": 6096,
+            "est_ram_gib": 24384,
+            "compute_cost_usd_mo": 288765.69,
+            "total_tco_usd_mo": 311402.18
+          },
+          "traject_cold": {
+            "stored_gb": 86805.56,
+            "ssd_gb": 0.0,
+            "gcs_gb": 86805.56,
+            "storage_cost_usd_mo": 1736.11,
+            "est_vcpus": 1160,
+            "est_ram_gib": 2320,
+            "compute_cost_usd_mo": 45363.08,
+            "total_tco_usd_mo": 47099.19
+          },
+          "ch_cold": {
+            "stored_gb": 330033.0,
+            "ssd_gb": 0.0,
+            "gcs_gb": 330033.0,
+            "storage_cost_usd_mo": 6600.66,
+            "est_vcpus": 15088,
+            "est_ram_gib": 60352,
+            "compute_cost_usd_mo": 714714.03,
+            "total_tco_usd_mo": 721314.69
+          }
+        }
+      }
+    ],
+    "linear_scaling_curve": [
+      {
+        "scale": "1x (Baseline)",
+        "status": "Measured",
+        "spans": 51707,
+        "raw_gb": 10.95,
+        "shards": 1,
+        "traject_stored_gb": 0.46,
+        "traject_ratio": 23.8,
+        "notes": "Single-node real-workload reference snapshot"
+      },
+      {
+        "scale": "20x (Distributed)",
+        "status": "Measured",
+        "spans": 1000000,
+        "raw_gb": 173.7,
+        "shards": 4,
+        "traject_stored_gb": 7.6,
+        "traject_ratio": 22.9,
+        "notes": "4-shard distributed cluster + GCS publish"
+      },
+      {
+        "scale": "200x (This Run)",
+        "status": "Measured",
+        "spans": 10341400,
+        "raw_gb": 345.98,
+        "shards": 8,
+        "traject_stored_gb": 34.711,
+        "traject_ratio": 9.97,
+        "traject_hot_p50_ms": null,
+        "traject_cold_p50_ms": null,
+        "notes": "8-shard Multi-Agent + 20 Monster Traces (250k spans/trace) vs ClickHouse Hot & Cold"
+      },
+      {
+        "scale": "10 TB Raw",
+        "status": "Linearly Projected",
+        "spans": 298902525,
+        "raw_gb": 10000.0,
+        "shards": 232,
+        "traject_stored_gb": 1003.0,
+        "traject_ratio": 9.97,
+        "notes": "Derived linearly from measured 200x ratio (9.97x) & per-shard footprint"
+      },
+      {
+        "scale": "100 TB Raw",
+        "status": "Linearly Projected",
+        "spans": 2989025259,
+        "raw_gb": 100000.0,
+        "shards": 2313,
+        "traject_stored_gb": 10030.1,
+        "traject_ratio": 9.97,
+        "notes": "Derived linearly from measured 200x ratio (9.97x) & per-shard footprint"
+      },
+      {
+        "scale": "1 PB Raw",
+        "status": "Linearly Projected",
+        "spans": 29890252598,
+        "raw_gb": 1000000.0,
+        "shards": 23123,
+        "traject_stored_gb": 100300.9,
+        "traject_ratio": 9.97,
+        "notes": "Derived linearly from measured 200x ratio (9.97x) & per-shard footprint"
+      }
+    ]
+  }
+}

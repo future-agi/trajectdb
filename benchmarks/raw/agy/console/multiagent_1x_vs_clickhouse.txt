@@ -1,0 +1,31 @@
+--- steps/10535/output.txt lines 1-30 ---
+Created At: 2026-12-02T20:17:49+05:30
+Completed At: 2026-12-02T20:17:59+05:30
+Command exited with code 0.
+
+Command output:
+# TrajectDB vs ClickHouse — Real Production Data Comparison (2026-12-02T14:46:40Z)
+
+## Replicated Real Production Slice (`2026-12-01` Windows 1 & 3, Read-Only Replica Snapshot)
+- **Real production spans loaded:** `51,707` spans (`10,215.45 MiB` raw JSONEachRow)
+- **Companion real tables loaded:** `{"traces": 23623, "trace_sessions": 25000, "end_users": 25000, "tracer_eval_logger": 50000, "model_hub_cell": 48796, "usage_apicalllog": 50000}`
+- **Ingest rate:** TrajectDB `711.0 spans/s` (`wal_fsync_every=1`) vs Sandbox ClickHouse `798.4 spans/s`
+
+## Storage & Compression Showdown (Exact Same Real Production Spans)
+| Engine | On-Disk Size (`spans`) | Ratio vs Raw JSON | Breakdown |
+|---|---:|---:|---|
+| **Sandbox ClickHouse** | `808.28 MiB` | `12.64x` | `system.parts` active `default.spans` |
+| **TrajectDB 1.0.3** | `467.78 MiB` | `21.84x` | `.tseg=46.28 MiB`, `.tidx=86.24 MiB`, `merkle=335.26 MiB`, `ctseg=453.51 MiB`, `wal=182.72 MiB`, `total=1146.78 MiB` |
+
+## Head-to-Head Query Latency (Native ClickHouse TCP LZ4, Cold Run-1 & 3-Run P50)
+| Query | TDB Cold (ms) | TDB P50 (ms) | CH Cold (ms) | CH P50 (ms) | TDB Rows | CH Rows | Status |
+|---|---:|---:|---:|---:|---:|---:|---|
+| `Q1_total_spans_and_traces` | `27.326` | `6.347` | `12.803` | `7.716` | `1` | `1` | OK |
+| `Q2_project_rollup` | `5.289` | `2.242` | `9.413` | `6.676` | `10` | `10` | OK |
+| `Q3_model_cost_top15` | `8.386` | `3.994` | `10.883` | `8.782` | `15` | `15` | OK |
+| `Q4_status_error_rate` | `4.685` | `2.734` | `9.288` | `7.37` | `8` | `9` | OK |
+| `Q5_hourly_rollup` | `6.848` | `2.311` | `8.398` | `7.593` | `12` | `12` | OK |
+| `Q6_span_list_page50` | `6.18` | `4.313` | `8.185` | `7.08` | `50` | `50` | OK |
+| `Q7_trace_detail_uuid` | `11.981` | `2.833` | `9.198` | `5.901` | `20` | `20` | OK |
+| `Q8_global_fulltext_search` | `18.228` | `2.851` | `151.953` | `100.854` | `50` | `50` | OK |
+| `Q9_global_fulltext_error` | `20.978` | `2.55` | `57.685` | `58.728` | `50` | `50` | OK |

@@ -1,0 +1,63 @@
+=== uname -a ===
+Linux <host> 7.0.0-1021-gcp #23~24.04.1-Ubuntu SMP PREEMPT Wed Dec  2 18:13:16 UTC 2026 aarch64 aarch64 aarch64 GNU/Linux
+=== lscpu ===
+Architecture:                            aarch64
+CPU op-mode(s):                          64-bit
+Byte Order:                              Little Endian
+CPU(s):                                  16
+On-line CPU(s) list:                     0-15
+Vendor ID:                               ARM
+Model name:                              Neoverse-V2
+Model:                                   1
+Thread(s) per core:                      1
+Core(s) per socket:                      16
+Socket(s):                               1
+Stepping:                                r0p1
+BogoMIPS:                                2000.00
+Flags:                                   fp asimd evtstrm aes pmull sha1 sha2 crc32 atomics fphp asimdhp cpuid asimdrdm jscvt fcma lrcpc dcpop sha3 sm3 sm4 asimddp sha512 sve asimdfhm dit uscat ilrcpc flagm sb paca pacg dcpodp sve2 sveaes svepmull svebitperm svesha3 svesm4 flagm2 frint svei8mm svebf16 i8mm bf16 dgh rng bti
+L1d cache:                               1 MiB (16 instances)
+L1i cache:                               1 MiB (16 instances)
+L2 cache:                                32 MiB (16 instances)
+L3 cache:                                80 MiB (1 instance)
+NUMA node(s):                            1
+NUMA node0 CPU(s):                       0-15
+Vulnerability Gather data sampling:      Not affected
+Vulnerability Ghostwrite:                Not affected
+Vulnerability Indirect target selection: Not affected
+Vulnerability Itlb multihit:             Not affected
+Vulnerability L1tf:                      Not affected
+Vulnerability Mds:                       Not affected
+Vulnerability Meltdown:                  Not affected
+Vulnerability Mmio stale data:           Not affected
+Vulnerability Old microcode:             Not affected
+Vulnerability Reg file data sampling:    Not affected
+Vulnerability Retbleed:                  Not affected
+Vulnerability Spec rstack overflow:      Not affected
+Vulnerability Spec store bypass:         Mitigation; Speculative Store Bypass disabled via prctl
+Vulnerability Spectre v1:                Mitigation; __user pointer sanitization
+Vulnerability Spectre v2:                Mitigation; CSV2, BHB
+Vulnerability Srbds:                     Not affected
+Vulnerability Tsa:                       Not affected
+Vulnerability Tsx async abort:           Not affected
+Vulnerability Vmscape:                   Not affected
+=== free -h ===
+               total        used        free      shared  buff/cache   available
+Mem:            62Gi       1.3Gi        59Gi       1.0Mi       1.9Gi        61Gi
+Swap:             0B          0B          0B
+=== df -h ===
+Filesystem       Size  Used Avail Use% Mounted on
+/dev/root        242G  3.6G  238G   2% /
+tmpfs             32G     0   32G   0% /dev/shm
+tmpfs             13G  1.1M   13G   1% /run
+tmpfs            5.0M     0  5.0M   0% /run/lock
+efivarfs         256K   15K  242K   6% /sys/firmware/efi/efivars
+/dev/nvme0n1p16  891M   97M  732M  12% /boot
+/dev/nvme0n1p15   98M  6.4M   92M   7% /boot/efi
+tmpfs            6.3G   12K  6.3G   1% /run/user/1006
+=== rustc --version ===
+rustc 1.100.1 (20ddd0171 2026-11-25)
+cargo 1.100.1 (3acc79c0c 2026-11-05)
+=== duckdb version ===
+2.0.1
+=== git commit ===
+branch=feat/tpch-sf10-22q-king commit=7c3968a

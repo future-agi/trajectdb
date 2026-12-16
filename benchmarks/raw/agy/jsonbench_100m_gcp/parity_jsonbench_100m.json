@@ -1,0 +1,114 @@
+{
+  "rows_tdb": 99999968,
+  "rows_duckdb_shred": 99999968,
+  "rows_duckdb_json": 99999968,
+  "tdb_query_cache_hits": 0,
+  "peak_rss_mib": {
+    "tdb_load_mib": 9280.66,
+    "tdb_query_mib": 3456.94,
+    "duckdb_shred_load_mib": 28780.63,
+    "duckdb_shred_query_mib": 23838.05,
+    "duckdb_json_load_mib": 30022.1,
+    "duckdb_json_query_mib": 32420.61
+  },
+  "vs_duckdb_shred": {
+    "label": "TrajectDB vs DuckDB 2.0.1 Shredded (STRUCT)",
+    "matched": 5,
+    "checked": 5,
+    "all_exact": true,
+    "queries": {
+      "Q1": {
+        "status": "EXACT_MATCH",
+        "row_count": 18,
+        "sample_row0": [
+          "app.bsky.feed.like",
+          44994712
+        ]
+      },
+      "Q2": {
+        "status": "EXACT_MATCH",
+        "row_count": 16,
+        "sample_row0": [
+          "app.bsky.feed.like",
+          44526587,
+          2576215
+        ]
+      },
+      "Q3": {
+        "status": "EXACT_MATCH",
+        "row_count": 57,
+        "sample_row0": [
+          "app.bsky.feed.like",
+          0,
+          2641357
+        ]
+      },
+      "Q4": {
+        "status": "EXACT_MATCH",
+        "row_count": 3,
+        "sample_row0": [
+          "did:plc:yj3sjq3blzpynh27cumnp5ks",
+          1732206349000167000
+        ]
+      },
+      "Q5": {
+        "status": "EXACT_MATCH",
+        "row_count": 3,
+        "sample_row0": [
+          "did:plc:fcnbisw7xl6lmtcnvioocffz",
+          66454001
+        ]
+      }
+    }
+  },
+  "vs_duckdb_json": {
+    "label": "TrajectDB vs DuckDB 2.0.1 Native (data JSON)",
+    "matched": 5,
+    "checked": 5,
+    "all_exact": true,
+    "queries": {
+      "Q1": {
+        "status": "EXACT_MATCH",
+        "row_count": 18,
+        "sample_row0": [
+          "app.bsky.feed.like",
+          44994712
+        ]
+      },
+      "Q2": {
+        "status": "EXACT_MATCH",
+        "row_count": 16,
+        "sample_row0": [
+          "app.bsky.feed.like",
+          44526587,
+          2576215
+        ]
+      },
+      "Q3": {
+        "status": "EXACT_MATCH",
+        "row_count": 57,
+        "sample_row0": [
+          "app.bsky.feed.like",
+          0,
+          2641357
+        ]
+      },
+      "Q4": {
+        "status": "EXACT_MATCH",
+        "row_count": 3,
+        "sample_row0": [
+          "did:plc:yj3sjq3blzpynh27cumnp5ks",
+          1732206349000167000
+        ]
+      },
+      "Q5": {
+        "status": "EXACT_MATCH",
+        "row_count": 3,
+        "sample_row0": [
+          "did:plc:fcnbisw7xl6lmtcnvioocffz",
+          66454001
+        ]
+      }
+    }
+  }
+}

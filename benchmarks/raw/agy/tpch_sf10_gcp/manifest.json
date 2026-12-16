@@ -1,0 +1,102 @@
+{
+  "sf": 10.0,
+  "duckdb_version": "2.0.1",
+  "gen_secs": 16.535,
+  "export_secs": 10.129,
+  "total_rows": 86586082,
+  "total_parquet_bytes": 2353169362,
+  "tables": {
+    "region": {
+      "rows": 5,
+      "shards": 1,
+      "bytes": 1009,
+      "files": [
+        "region_0.parquet"
+      ],
+      "export_secs": 0.002
+    },
+    "nation": {
+      "rows": 25,
+      "shards": 1,
+      "bytes": 2022,
+      "files": [
+        "nation_0.parquet"
+      ],
+      "export_secs": 0.002
+    },
+    "supplier": {
+      "rows": 100000,
+      "shards": 1,
+      "bytes": 5110155,
+      "files": [
+        "supplier_0.parquet"
+      ],
+      "export_secs": 0.09
+    },
+    "customer": {
+      "rows": 1500000,
+      "shards": 1,
+      "bytes": 79836490,
+      "files": [
+        "customer_0.parquet"
+      ],
+      "export_secs": 0.201
+    },
+    "part": {
+      "rows": 2000000,
+      "shards": 1,
+      "bytes": 41138575,
+      "files": [
+        "part_0.parquet"
+      ],
+      "export_secs": 0.233
+    },
+    "partsupp": {
+      "rows": 8000000,
+      "shards": 3,
+      "bytes": 281744999,
+      "files": [
+        "data_0.parquet",
+        "data_1.parquet",
+        "data_2.parquet"
+      ],
+      "export_secs": 2.047
+    },
+    "orders": {
+      "rows": 15000000,
+      "shards": 4,
+      "bytes": 384769447,
+      "files": [
+        "data_0.parquet",
+        "data_1.parquet",
+        "data_2.parquet",
+        "data_3.parquet"
+      ],
+      "export_secs": 2.579
+    },
+    "lineitem": {
+      "rows": 59986052,
+      "shards": 16,
+      "bytes": 1560566665,
+      "files": [
+        "data_0.parquet",
+        "data_1.parquet",
+        "data_10.parquet",
+        "data_11.parquet",
+        "data_12.parquet",
+        "data_13.parquet",
+        "data_14.parquet",
+        "data_15.parquet",
+        "data_2.parquet",
+        "data_3.parquet",
+        "data_4.parquet",
+        "data_5.parquet",
+        "data_6.parquet",
+        "data_7.parquet",
+        "data_8.parquet",
+        "data_9.parquet"
+      ],
+      "export_secs": 4.97
+    }
+  }
+}

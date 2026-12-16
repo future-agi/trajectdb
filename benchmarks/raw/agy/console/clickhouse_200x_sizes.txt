@@ -1,0 +1,31 @@
+--- steps/11105/output.txt lines 1-30 ---
+Created At: 2026-12-03T09:08:51+05:30
+Completed At: 2026-12-03T09:08:58+05:30
+Command exited with code 0.
+
+Command output:
+[gen_200x] Starting generation: total_spans=10,341,400, scores=2,000,000, workers=32, zstd_backend=python-zstandard, zstd_level=1, source_templates=256, compact=False
+[gen_200x] Domain allocation: {'mega_elephant': 2500000, 'coding_agents': 2000000, 'robotics_embodied': 2500000, 'voice_multimodal': 1341400, 'monster_traces': 2000000}
+[gen_200x] Spans complete in 79.46s (130,144 spans/s, raw=345.14 GB, zst=52.63 GiB, peak_worker_rss=40.5 MiB)
+[gen_200x] Scores complete in 14.23s (2,000,000 rows, raw=838.4 MB, zst=129.1 MiB)
+[gen_200x] Wrote /opt/bench/data_200x/ground_truth_200x.json in 93.70s total (total_raw=345.98 GB, total_zst=52.76 GiB).
+=== CH LOAD ===
+[ch_setup] Connected to ClickHouse 26.12.1.1499 at http://127.0.0.1:8123
+[ch_setup] Loading 32 file(s) into bench_200x.spans_hot (workers=8, client_decompress=False)...
+[ch_setup] Running OPTIMIZE TABLE bench_200x.spans_hot FINAL...
+[ch_setup] bench_200x.spans_hot: rows=10,341,400, ingest=180.99s (57,138 rows/s), optimize=352.57s, bytes_on_disk=42.826 GiB, parts=62, disks=['default']
+[ch_setup] Loading 1 file(s) into bench_200x.scores_hot (workers=1, client_decompress=False)...
+[ch_setup] Running OPTIMIZE TABLE bench_200x.scores_hot FINAL...
+[ch_setup] bench_200x.scores_hot: rows=2,000,000, ingest=3.10s (646,006 rows/s), optimize=2.09s, bytes_on_disk=0.052 GiB, parts=1, disks=['default']
+[ch_setup] Loading 32 file(s) into bench_200x.spans_cold_gcs (workers=8, client_decompress=False)...
+[ch_setup] Running OPTIMIZE TABLE bench_200x.spans_cold_gcs FINAL...
+[ch_setup] bench_200x.spans_cold_gcs: rows=10,341,400, ingest=176.19s (58,695 rows/s), optimize=686.43s, bytes_on_disk=42.786 GiB, parts=33, disks=['gcs_cold_disk']
+[ch_setup] Loading 1 file(s) into bench_200x.scores_cold_gcs (workers=1, client_decompress=False)...
+[ch_setup] Running OPTIMIZE TABLE bench_200x.scores_cold_gcs FINAL...
+[ch_setup] bench_200x.scores_cold_gcs: rows=2,000,000, ingest=3.45s (579,442 rows/s), optimize=3.50s, bytes_on_disk=0.052 GiB, parts=1, disks=['gcs_cold_disk']
+[ch_setup] Measured GCS cold bytes: 106.228 GiB
+[ch_setup] Wrote load stats to /opt/bench/data_200x/clickhouse_load_stats.json
+=== CH HOT ===
+  [ch_hot] A4 (4-Level Tenant: Mega-Elephant High-Cost Anth) | cold=   46.07ms | warm=   34.57ms | parity=PASS (cnt=94606/94606, tokens=740707402/740707402)
+  [ch_hot] A5 (Rare 0.002% Fulltext Needle #1 (Robotics Eme) | cold=39372.41ms | warm=  150.88ms | parity=PASS (cnt=200/200)
+  [ch_hot] A6 (Rare 0.002% Fulltext Needle #2 (Coding Segfa) | cold=14076.85ms | warm=  227.68ms | parity=PASS (cnt=200/200)

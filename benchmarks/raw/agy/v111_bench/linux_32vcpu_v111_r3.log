@@ -1,0 +1,579 @@
+=== STARTING 32-vCPU VM ===
+Starting instance(s) <host>...
+.........................done.
+Updated [https://compute.googleapis.com/compute/v1/projects/<project>/zones/us-central1-a/instances/<host>].
+Instance internal IP is <internal-ip>
+=== UPLOADING TARBALL ===
+=== RUNNING 32-vCPU E2E + RELEASE BENCHMARKS ===
+=== HOST INFO ===
+Linux <host> 7.0.0-1018-gcp #20~24.04.1-Ubuntu SMP PREEMPT Fri Nov 13 17:31:51 UTC 2026 x86_64 x86_64 x86_64 GNU/Linux
+CPU(s):                                  32
+On-line CPU(s) list:                     0-31
+Model name:                              AMD EPYC 7B13
+Flags:                                   fpu vme de pse tsc msr pae mce cx8 apic sep mtrr pge mca cmov pat pse36 clflush mmx fxsr sse sse2 ht syscall nx mmxext fxsr_opt pdpe1gb rdtscp lm constant_tsc rep_good nopl xtopology nonstop_tsc cpuid extd_apicid tsc_known_freq pni pclmulqdq ssse3 fma cx16 pcid sse4_1 sse4_2 x2apic movbe popcnt aes xsave avx f16c rdrand hypervisor lahf_lm cmp_legacy cr8_legacy abm sse4a misalignsse 3dnowprefetch osvw topoext ssbd ibrs ibpb stibp vmmcall fsgsbase tsc_adjust bmi1 avx2 smep bmi2 erms invpcid rdseed adx smap clflushopt clwb sha_ni xsaveopt xsavec xgetbv1 clzero xsaveerptr arat umip vaes vpclmulqdq rdpid fsrm
+NUMA node(s):                            1
+NUMA node0 CPU(s):                       0-31
+rustc 1.100.1 (20ddd0171 2026-11-25)
+=== 1. LINUX 14 v1.11.0 + RED-TEAM + QUERY_BUILDERS E2E SUITES ===
+   Compiling cfg-if v1.0.5
+   Compiling libc v0.2.191
+   Compiling version_check v0.9.5
+   Compiling typenum v1.20.1
+   Compiling autocfg v1.5.1
+   Compiling shlex v2.0.1
+   Compiling libm v0.2.16
+   Compiling find-msvc-tools v0.1.16
+   Compiling proc-macro2 v1.0.107
+   Compiling quote v1.0.47
+   Compiling unicode-ident v1.0.27
+   Compiling zerocopy v0.8.66
+   Compiling subtle v2.6.1
+   Compiling getrandom v0.4.3
+   Compiling bytes v1.12.2
+   Compiling once_cell v1.21.4
+   Compiling pkg-config v0.3.34
+   Compiling iana-time-zone v0.1.65
+   Compiling arrow-schema v60.2.0
+   Compiling semver v1.0.28
+   Compiling hashbrown v0.17.2
+   Compiling cpufeatures v0.2.17
+   Compiling zeroize v1.9.2
+   Compiling untrusted v0.9.0
+   Compiling zstd-safe v8.4.0
+   Compiling bitflags v2.13.2
+   Compiling snap v1.1.2
+   Compiling opaque-debug v0.3.1
+   Compiling rustls v0.23.46
+   Compiling zlib-rs v0.6.9
+   Compiling twox-hash v2.1.5
+   Compiling base64 v0.23.1
+   Compiling seq-macro v0.3.6
+   Compiling num-conv v0.2.2
+   Compiling powerfmt v0.2.1
+   Compiling deranged v0.5.9
+   Compiling time-core v0.1.9
+   Compiling rustls-pki-types v1.16.0
+   Compiling base64 v0.22.1
+   Compiling rustc_version v0.4.1
+   Compiling generic-array v0.14.7
+   Compiling ahash v0.8.15
+   Compiling num-traits v0.2.19
+   Compiling flatbuffers v25.12.19
+   Compiling pem v3.0.6
+   Compiling inout v0.1.4
+   Compiling block-buffer v0.10.4
+   Compiling syn v2.0.119
+   Compiling time v0.3.55
+   Compiling jobserver v0.1.35
+   Compiling getrandom v0.2.17
+   Compiling rand_core v0.6.4
+   Compiling cc v1.12.0
+   Compiling crypto-common v0.1.7
+   Compiling yasna v0.5.2
+   Compiling cipher v0.4.4
+   Compiling digest v0.10.7
+   Compiling universal-hash v0.5.1
+   Compiling aead v0.5.2
+   Compiling polyval v0.6.2
+   Compiling hmac v0.12.1
+   Compiling sha2 v0.10.9
+   Compiling aes v0.8.4
+   Compiling ctr v0.9.2
+   Compiling ghash v0.5.1
+   Compiling hkdf v0.12.4
+   Compiling num-integer v0.1.47
+   Compiling num-complex v0.4.6
+   Compiling chrono v0.4.45
+   Compiling num-bigint v0.5.1
+   Compiling aes-gcm v0.10.3
+   Compiling ring v0.17.14
+   Compiling zstd-sys v2.2.0+zstd.1.6.0
+   Compiling zerocopy-derive v0.8.66
+   Compiling flate2 v1.1.11
+   Compiling zstd v0.14.5
+   Compiling rustls-webpki v0.103.17
+   Compiling rcgen v0.13.2
+   Compiling half v2.7.1
+   Compiling arrow-buffer v60.2.0
+   Compiling arrow-data v60.2.0
+   Compiling arrow-array v60.2.0
+   Compiling arrow-cmp v60.2.0
+   Compiling arrow-select v60.2.0
+   Compiling arrow-ipc v60.2.0
+   Compiling parquet v60.2.0
+   Compiling trajectdb v1.11.0 (/tmp/tdb_v111)
+    Finished `test` profile [unoptimized] target(s) in 1m 30s
+
+running 6 tests
+test test_unknown_functions_still_hard_error_and_alter_table_edge_cases ... ok
+test test_real_prod_jsoneachrow_aliases_hourly_groupby_and_dotfile_migrations ... ok
+     Running tests/e2e_v10_real_futureagi_query_builders.rs (target/debug/build/trajectdb/2c679020956e78d2/out/e2e_v10_real_futureagi_query_builders-2c679020956e78d2)
+test test_o1_lww_secondary_index_tombstone_and_bounded_fastcdc_indexing ... ok
+test test_ci_embedded_schema_runs_all_core_builders_cleanly ... ok
+test test_all_16_real_futureagi_query_builders_end_to_end ... ok
+test test_byte_capped_memtable_auto_flush_wal_prune_and_variable_row_groups ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 13.46s
+
+
+running 4 tests
+     Running tests/e2e_v111_dist_shuffle_spill.rs (target/debug/build/trajectdb/ba8207cb0ed00d2f/out/e2e_v111_dist_shuffle_spill-ba8207cb0ed00d2f)
+test test_2_external_merge_sort_100k_rows_512kib_multikey_nulls_limit_offset_kms ... ok
+test test_1_external_spill_group_by_200k_rows_50k_groups_512kib_kms_exact ... ok
+test test_4_distributed_8_shard_spill_aggregator_100k_groups_1mib_and_tamper ... ok
+test test_3_cost_based_broadcast_vs_repartitioned_grace_join_8_tcp_shards ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 57.71s
+
+     Running tests/e2e_v111_external_lake_federation.rs (target/debug/build/trajectdb/03feb6a9489423f5/out/e2e_v111_external_lake_federation-03feb6a9489423f5)
+
+running 6 tests
+test test_security_sandbox_dos_caps_tenant_isolation_and_kms_tde_text01 ... ok
+test test_adversarial_iceberg_manifest_escape_and_join_caps ... ok
+test test_live_federated_join_hot_trajectdb_spans_with_external_lake ... ok
+test test_external_iceberg_v2_deletes_time_travel_branches_and_pruning ... ok
+test test_local_fs_mount_null_stats_zero_match_and_partition_only_proj ... ok
+test test_hive_partitioned_multi_file_parquet_pruning_projection_and_parity ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.37s
+
+     Running tests/e2e_v111_geo_wan_replication.rs (target/debug/build/trajectdb/a537016064339b00/out/e2e_v111_geo_wan_replication-a537016064339b00)
+
+running 6 tests
+test test_security_tamper_frame_bomb_downgrade_and_tde_fail_closed ... ok
+test test_pq_mtls_wan_tcp_replication_and_lz4_codec ... ok
+test test_strict_eu_us_residency_fencing_and_kms_tde_persistence ... ok
+test test_live_two_region_active_active_tcp_wan_replication_and_convergence ... ok
+test test_background_async_replicator_tombstones_and_grouped_federated_merge ... ok
+test test_federated_geo_read_router_local_pinned_global_merge_timeout_and_rls ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.90s
+
+     Running tests/e2e_v111_http_mcp_sdk_integration.rs (target/debug/build/trajectdb/adbf7892f297cef2/out/e2e_v111_http_mcp_sdk_integration-adbf7892f297cef2)
+
+running 5 tests
+test test_v111_sdk_05_live_python_and_typescript_all_methods ... ok
+test test_v111_http_03_external_lakehouse_parquet_iceberg_sandbox_and_rbac ... ok
+test test_v111_http_02_rollups_streaming_cdc_geo_residency_and_rbac ... ok
+test test_v111_mcp_04_all_five_tools_and_rbac ... ok
+test test_v111_http_01_compliance_report_offline_pq_rbac_and_cli ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.53s
+
+     Running tests/e2e_v111_kafka_nats_mv_cdc.rs (target/debug/build/trajectdb/9a3ec568514c27e4/out/e2e_v111_kafka_nats_mv_cdc-9a3ec568514c27e4)
+
+running 10 tests
+test test_existing_event_bus_and_trigger_def_preserved ... ok
+test test_kafka_record_batch_v2_messageset_v1_crc_frame_cap_and_ssrf ... ok
+test test_nats_auth_rejection_and_injection_defense ... ok
+test test_incremental_mv_where_filters_timeseries_and_concurrent_ingest ... ok
+test test_cdc_sink_webhook_hmac_retry_dlq_replay_ssrf_and_kms_redaction ... ok
+test test_kafka_sasl_rejection_zstd_batch_and_otlp_payload_decoder ... ok
+test test_cdc_sink_live_kafka_produce_and_nats_publish ... ok
+test test_incremental_rollup_50k_spans_exact_parity_isolation_cap_and_kms_recovery ... ok
+test test_kafka_live_wire_consume_commit_crash_resume_zero_dups_zero_gaps ... ok
+test test_nats_jetstream_live_publish_pull_ack_nak_and_checkpoint ... ok
+
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.21s
+
+     Running tests/e2e_v111_post_compliance_fuzz.rs (target/debug/build/trajectdb/1913c8d964e188fe/out/e2e_v111_post_compliance_fuzz-1913c8d964e188fe)
+
+running 10 tests
+test test_07_fuzz_surface_5_kmip_ttlv ... ok
+test test_04_fuzz_surface_2_clickhouse_tcp ... ok
+test test_08_fuzz_surface_6_video_gop_fmp4 ... ok
+test test_01_post_all_11_crypto_engines_kat_timing_and_fail_closed ... ok
+test test_03_fuzz_surface_1_sql_atql_parser ... ok
+test test_02_signed_compliance_evidence_bundle_offline_verify_tamper_and_zero_secrets ... ok
+test test_06_fuzz_surface_4_tseg_ctseg_codecs ... ok
+test test_05_fuzz_surface_3_pgwire ... ok
+test test_10_fuzz_surface_8_pq_proofs_wire ... ok
+test test_09_fuzz_surface_7_tee_attestation ... ok
+
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.68s
+
+
+running 11 tests
+     Running tests/e2e_v111_redteam_fix_compliance_wave2.rs (target/debug/build/trajectdb/981161a50aa0fbf5/out/e2e_v111_redteam_fix_compliance_wave2-981161a50aa0fbf5)
+test test_rt2_p0_2_coordinator_cli_kms_flags_and_spill_tde ... ok
+test test_rt5_p1_3_cdc_sensitive_webhook_headers_auto_promoted_and_redacted ... ok
+test test_rt5_p1_5_stateless_s3_lww_feeds_incremental_rollups ... ok
+test test_rt5_p1_6_path_traversal_and_python_ts_sdk_segment_validation ... ok
+test test_rt5_p1_4_federated_join_predicate_non_leakage ... ok
+test test_rt5_p1_2_reencrypt_v111_catalogs_preserves_geo_audit_chain_and_external_tables ... ok
+test test_rt5_p0_4_geo_residency_universal_write_paths_case_int_oidc_and_default_deny ... ok
+test test_rt5_p0_1_external_lake_superuser_only_and_can_admin_confinement ... ok
+test test_rt5_p0_5_and_p1_1_compliance_audit_tamper_pq_tls_node_json_and_cli_forged_rejection ... ok
+test test_rt5_p0_2_streaming_cdc_geo_superuser_only_and_empty_tenant_drop_refusal ... ok
+test test_rt5_p0_3_external_lake_fail_closed_scope_allowed_tables_and_listing ... ok
+
+test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.38s
+
+
+running 26 tests
+test test_rt4_p0_4_canonical_tenant_case_whitespace_and_empty_fail_closed ... ok
+test test_rt4_p0_8_intermediate_directory_symlink_openat_rejected ... ok
+     Running tests/e2e_v111_redteam_fix_geo_lake.rs (target/debug/build/trajectdb/7def562dbf0ed26b/out/e2e_v111_redteam_fix_geo_lake-7def562dbf0ed26b)
+test test_rt4_p0_5_hmac_downgrade_and_ack_peer_seq_verification ... ok
+test test_rt4_p0_7_cross_bucket_prefix_isolation_and_iceberg_meta_hijack ... ok
+test test_rt4_p1_6_merge_regional_results_reordered_columns ... ok
+test test_rt4_p1_8_exact_i64_f64_eval_and_nan_safe_float_rg_stats ... ok
+test test_rt4_p1_10_partition_pruned_parquet_preserves_schema_and_left_join_padding ... ok
+test test_rt4_p0_9_kleene_3vl_not_with_nulls_and_evolved_missing_col ... ok
+test test_rt4_p0_10_nested_struct_and_list_not_misclassified_as_null ... ok
+test test_rt4_p0_14_numeric_bool_hive_partitions_and_iceberg_non_identity_transforms ... ok
+test test_rt4_p0_13_policy_tenant_enforcement_and_empty_hot_rows_acl ... ok
+test test_rt4_p0_11_iceberg_v2_eq_delete_partition_scope_nan_inf_and_missing_col ... ok
+test test_rt4_p1_9_uncompressed_chunk_cap_batch_mem_hint_cap_and_listing_cap ... ok
+test test_rt5_p1_2_external_catalog_reencrypt_with_keyring ... ok
+test test_rt4_p0_2_self_region_replication_blocked ... ok
+test test_rt4_p0_6_hlc_future_drift_origin_region_vc_and_i64_bounds ... ok
+test test_rt4_p0_1_dual_tenant_span_and_inbound_mismatch_rejected ... ok
+test test_rt4_p1_2_batch_seq_zero_and_i64_overflow_rejected ... ok
+test test_rt4_p1_4_atomic_batch_staging_and_durable_monotonic_version_across_restart ... ok
+test test_rt4_p1_7_multibyte_utf8_uri_no_panic ... ok
+test test_rt5_p1_2_geo_registry_reencrypt_with_keyring ... ok
+test test_rt4_p1_3_audit_cap_eviction_and_persist_before_swap ... ok
+test test_rt4_p1_1_chunked_bounded_frame_read_and_overall_deadline ... ok
+test test_rt4_p0_3_federated_router_dml_ddl_role_and_rls_enforcement ... ok
+test test_rt4_p0_12_real_http_s3_and_gcs_small_files_head_size_and_get_bounded ... ok
+test test_rt4_p1_5_revalidate_queued_batch_after_policy_change_and_byte_cap ... ok
+
+test result: ok. 26 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.21s
+
+
+running 11 tests
+test rt1_p0_3_shrd01_float64_nan_neq_not_pruned ... ok
+test rt1_p1_1_catalog_v3_duplicate_super_block_id_and_oversized_segment_count_rejected ... ok
+test rt1_p1_4_shrd01_duplicate_shredded_column_keys_rejected ... ok
+     Running tests/e2e_v111_redteam_fix_moat.rs (target/debug/build/trajectdb/0389e1111eb7dd2b/out/e2e_v111_redteam_fix_moat-0389e1111eb7dd2b)
+test rt1_p0_1_shrd01_tde_plaintext_downgrade_rejected ... ok
+test rt1_p0_2_catalog_v3_tde_plaintext_downgrade_rejected ... ok
+test rt1_p1_5_catalog_v3_leaf_exact_trace_filter_ordering_validated ... ok
+test rt1_p1_2_fdbp_dict_amplification_and_trailing_bytes_rejected ... ok
+test rt1_p1_3_decode_string_at_indices_unsorted_and_oob_no_panic_no_drop ... ok
+test rt1_p1_7_morsel_scratch_zeroing_and_oob_guards ... ok
+test rt1_p1_6_catalog_v3_pre_serialization_size_guards ... ok
+test rt1_p0_4_shrd01_multi_column_heap_zip_bomb_rejected ... ok
+
+test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.70s
+
+     Running tests/e2e_v111_redteam_fix_shuffle_split_helm.rs (target/debug/build/trajectdb/ac6038ae651ec02d/out/e2e_v111_redteam_fix_shuffle_split_helm-ac6038ae651ec02d)
+
+running 11 tests
+test test_rt2_p0_5_http_shard_split_transport_smuggling_tls_ipv6_and_bounded_response ... ok
+test test_rt2_p0_6_broadcast_join_validation_schema_remap_and_cumulative_limits ... ok
+test test_rt2_p1_2_bounded_from_rows_grace_union_schema_streaming_and_0700_spill ... ok
+test test_rt2_helm_p0_7_p1_5_p1_6_p1_7_all_hardening_invariants ... ok
+test test_rt2_p1_3_shuffle_shard_server_concurrency_auth_and_tcp_post_hardening ... ok
+test test_rt2_p1_1_skewed_count_distinct_chunking_and_neumaier_inf ... ok
+test test_rt2_p0_1_shard_split_preserves_eval_scores_and_rejects_prune_scores_true ... ok
+test test_rt2_p0_2_coordinator_live_shuffle_kms_spill_budget_no_double_spill_and_0700 ... ok
+test test_rt2_p0_3_strict_weak_order_no_sort_panic_and_exact_mixed_int_float_count_distinct ... ok
+test test_rt2_p1_4_nonblocking_cutover_http_5xx_failover_snapshot_release_and_coord_cooldown ... ok
+test test_rt2_p0_4_shard_split_overlap_inflight_atomic_journal_and_unpruned_dedup ... ok
+
+test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.44s
+
+     Running tests/e2e_v111_redteam_fix_streaming_cdc.rs (target/debug/build/trajectdb/d511856e5f368534/out/e2e_v111_redteam_fix_streaming_cdc-d511856e5f368534)
+
+running 21 tests
+test test_rt3_p0_4_incremental_mv_inverted_time_range_no_panic ... ok
+test test_rt3_p0_5_replay_dlq_preserves_all_tenants_on_error ... ok
+test test_rt3_p1_11_stream_source_cross_tenant_hijack_and_checkpoint_purge ... ok
+test test_rt3_p1_1_kafka_v2_record_cursor_rewind_blocked ... ok
+test test_rt3_p1_5_ipv6_ssrf_complete_blocklist ... ok
+test test_rt3_p1_7_mv_attribute_prefix_preserves_original_case ... ok
+test test_rt3_p1_6_mv_acceleration_skips_overflow_and_exact_avg_only ... ok
+test test_rt3_p1_3_nats_tls_required_fail_closed_before_connect ... ok
+test test_rt3_p0_3_cdc_sink_id_and_delivery_id_header_injection_blocked ... ok
+test test_rt5_p1_5_ingest_batch_global_preserves_tenant_and_org_dims ... ok
+test test_rt3_p1_4_webhook_rfc9110_headers_reserved_and_prewrite_validation ... ok
+test test_rt5_p1_3_webhook_url_query_redaction_and_has_secrets ... ok
+test test_rt3_p0_6_cdc_cross_tenant_sink_hijack_and_dlq_exfiltration_blocked ... ok
+test test_rt3_p0_1_tde_downgrade_bypass_blocked ... ok
+test test_rt3_p1_8_mv_caps_dim_truncation_snapshot_integrity_and_active_groups ... ok
+test test_rt3_p0_2_kafka_multi_batch_zstd_zip_bomb_oom_blocked ... ok
+test test_rt3_p1_2_nats_jetstream_ident_publish_subject_and_ascii_split ... ok
+test test_rt3_p0_7_nats_full_batch_decode_ingest_guard_and_out_of_order_seqs ... ok
+test test_rt3_p0_7_kafka_atomic_ingest_and_staged_checkpoint_rollback ... ok
+test test_rt3_p1_10_kafka_acks_validation_and_acks_zero_no_hang ... ok
+test test_rt3_p1_9_nats_deadlines_control_cap_unrecognized_and_webhook_slowloris ... ok
+
+test result: ok. 21 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.67s
+
+     Running tests/e2e_v111_shard_split_rebalance.rs (target/debug/build/trajectdb/e64eba3566218805/out/e2e_v111_shard_split_rebalance-e64eba3566218805)
+
+running 6 tests
+test test_skew_detector_accuracy_min_bytes_capacity_and_cooldown ... ok
+test test_helm_templates_and_grafana_cluster_ops_dashboard ... ok
+test test_kms_trbl01_journal_crash_recovery_resume_and_rollback ... ok
+test test_live_http_shard_split_end_to_end ... ok
+test test_fault_injection_abort_rollback_and_retry ... ok
+test test_live_concurrent_zero_downtime_shard_split_in_process ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.91s
+
+
+running 5 tests
+     Running tests/e2e_v111_speed_compression_scale_moat.rs (target/debug/build/trajectdb/a073b3e3153ccfad/out/e2e_v111_speed_compression_scale_moat-a073b3e3153ccfad)
+test test_1_bp128_and_delta_bp128_exhaustive_parity_direct_exec_and_fuzz ... ok
+test test_3_subcolumnar_attr_store_lossless_kms_tde_zonemaps_and_predicate_parity ... ok
+test test_5_catalog_v3_100k_segments_10b_spans_tde_ram_and_pruning ... ok
+test test_2_zdf3_trained_dict_and_freq_sorted_dict_bp128_compression_and_random_access ... ok
+test test_4_ctseg_parallel_morsel_direct_dict_groupby_tde_and_late_materialization ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.86s
+
+
+running 5 tests
+test test_v111_e2e_04_geo_residency_policy_fail_closed_ingest_and_restart ... ok
+test test_v111_e2e_01_verify_compliance_sql_offline_pq_zero_secrets_rbac ... ok
+     Running tests/e2e_v111_sql_engine_coordinator_integration.rs (target/debug/build/trajectdb/a9e26ee9d7d40643/out/e2e_v111_sql_engine_coordinator_integration-a9e26ee9d7d40643)
+test test_v111_e2e_02_external_parquet_iceberg_federated_join_and_sandbox ... ok
+test test_v111_e2e_05_streaming_admin_sql_and_coordinator_spill_skew_integration ... ok
+test test_v111_e2e_03_incremental_rollup_mv_1000_spans_parity_and_restart ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.54s
+
+=== 2. BUILD RELEASE BINARY & 4 v1.11.0 BENCHMARKS ===
+   Compiling cfg-if v1.0.5
+   Compiling libc v0.2.191
+   Compiling version_check v0.9.5
+   Compiling typenum v1.20.1
+   Compiling autocfg v1.5.1
+   Compiling proc-macro2 v1.0.107
+   Compiling shlex v2.0.1
+   Compiling libm v0.2.16
+   Compiling find-msvc-tools v0.1.16
+   Compiling unicode-ident v1.0.27
+   Compiling quote v1.0.47
+   Compiling zerocopy v0.8.66
+   Compiling subtle v2.6.1
+   Compiling getrandom v0.4.3
+   Compiling bytes v1.12.2
+   Compiling once_cell v1.21.4
+   Compiling pkg-config v0.3.34
+   Compiling iana-time-zone v0.1.65
+   Compiling arrow-schema v60.2.0
+   Compiling semver v1.0.28
+   Compiling cpufeatures v0.2.17
+   Compiling hashbrown v0.17.2
+   Compiling zeroize v1.9.2
+   Compiling untrusted v0.9.0
+   Compiling zstd-safe v8.4.0
+   Compiling snap v1.1.2
+   Compiling opaque-debug v0.3.1
+   Compiling bitflags v2.13.2
+   Compiling zlib-rs v0.6.9
+   Compiling rustls v0.23.46
+   Compiling base64 v0.23.1
+   Compiling seq-macro v0.3.6
+   Compiling twox-hash v2.1.5
+   Compiling num-conv v0.2.2
+   Compiling powerfmt v0.2.1
+   Compiling deranged v0.5.9
+   Compiling time-core v0.1.9
+   Compiling base64 v0.22.1
+   Compiling rustls-pki-types v1.16.0
+   Compiling generic-array v0.14.7
+   Compiling ahash v0.8.15
+   Compiling rustc_version v0.4.1
+   Compiling num-traits v0.2.19
+   Compiling flatbuffers v25.12.19
+   Compiling pem v3.0.6
+   Compiling syn v2.0.119
+   Compiling inout v0.1.4
+   Compiling block-buffer v0.10.4
+   Compiling jobserver v0.1.35
+   Compiling getrandom v0.2.17
+   Compiling rand_core v0.6.4
+   Compiling time v0.3.55
+   Compiling cc v1.12.0
+   Compiling crypto-common v0.1.7
+   Compiling cipher v0.4.4
+   Compiling digest v0.10.7
+   Compiling universal-hash v0.5.1
+   Compiling aead v0.5.2
+   Compiling polyval v0.6.2
+   Compiling hmac v0.12.1
+   Compiling sha2 v0.10.9
+   Compiling ghash v0.5.1
+   Compiling ctr v0.9.2
+   Compiling aes v0.8.4
+   Compiling hkdf v0.12.4
+   Compiling num-integer v0.1.47
+   Compiling chrono v0.4.45
+   Compiling num-complex v0.4.6
+   Compiling num-bigint v0.5.1
+   Compiling aes-gcm v0.10.3
+   Compiling yasna v0.5.2
+   Compiling ring v0.17.14
+   Compiling zstd-sys v2.2.0+zstd.1.6.0
+   Compiling flate2 v1.1.11
+   Compiling zerocopy-derive v0.8.66
+   Compiling rustls-webpki v0.103.17
+   Compiling rcgen v0.13.2
+   Compiling half v2.7.1
+   Compiling arrow-buffer v60.2.0
+   Compiling arrow-data v60.2.0
+   Compiling arrow-array v60.2.0
+   Compiling zstd v0.14.5
+   Compiling arrow-cmp v60.2.0
+   Compiling arrow-select v60.2.0
+   Compiling arrow-ipc v60.2.0
+   Compiling parquet v60.2.0
+   Compiling trajectdb v1.11.0 (/tmp/tdb_v111)
+    Finished `release` profile [optimized] target(s) in 13m 09s
+=== 3A. BENCH: bench_v111_moat_vs_clickhouse_duckdb ===
+TrajectDB v1.11.0 Track 1 — Real Speed, Compression & Scale Moat Benchmark
+
+=== 1. SIMD BP128 & Delta-BP128 (ISA: avx2) ===
+  1M Timestamps (8.00 MB raw): Delta-BP128 = 946.07 KB (8.26x) vs Legacy Delta+LZ4 = 2098.04 KB (3.72x) vs Raw+Zstd = 3070.40 KB (2.54x)
+  SIMD Decode Throughput: FOR-BP128 = 7.00 GB/s | Delta-BP128 = 4.43 GB/s
+  5% Range Filter+Agg (1M rows): Direct Bp128Col = 139.7 us (skipped 7811/7813 blocks) vs Dense = 2747.3 us (19.67x faster)
+
+=== 2. ZDF3 Trained Zstd Dictionary & SubcolumnarAttrStore (SHRD01) ===
+  32K URLs (7.07 MB raw): ZDF3 = 648.6 KB (11.16x, trained dict=8 KB) vs Plain Tiled Zstd = 1289.1 KB (49.7% smaller!) vs Tiled LZ4 = 1854.8 KB (2.86x smaller!)
+  50K JSON Attrs (6.52 MB raw): SHRD01 = 254.2 KB (26.26x) vs JSONL+Zstd = 716.9 KB (9.31x)
+  Attr Predicate (`llm.latency_ms >= 1950`, 2267 hits): SHRD01 = 62.4 us vs JSON Parse = 33555.0 us (538.1x faster!)
+
+=== 3. Parallel Morsel + Direct Dict-ID GROUP BY (1,000,000 Rows) ===
+  MorselTileGroupBy (1M rows, 2000 dict groups, 16 tiles): Parallel Direct-Dict = 7.59 ms vs Baseline String-Hash = 27.83 ms (3.67x faster!)
+  On-Disk .ctseg 1M Rows (16 segments, filtered GROUP BY): Parallel Morsel Columnar = 15.27 ms vs Row Scan Baseline = 961.65 ms (63.0x faster!)
+
+=== 4. CatalogV3 100,000-Segment (10B-Span) Hierarchical Cold Catalog ===
+  100,000 Segments (10.0B Spans, 98 Super-Blocks): build = 67.3 ms | cold mount = 0.18 ms | root RAM = 127.1 KiB (<256 KiB!)
+  2-Level Lazy Prune: cold = 0.286 ms | warm LRU = 2.6 us | pruned = 99999/100000 (99.9990%) | total RAM = 0.51 MiB (<32 MiB!)
+=== 3B. BENCH: bench_v111_dist_shuffle_spill ===
+==============================================================================
+  TrajectDB v1.11.0 Track 2 — Distributed Broadcast/Shuffle & NVMe Spill Bench
+==============================================================================
+
+[1/4] 8-Shard Real TCP/Arrow IPC: BroadcastJoin vs RepartitionedGraceShuffleJoin
+      Dataset: spans = 200000 rows across 8 shards, eval_configs = 250 rows (~2% selectivity)
+      BroadcastJoin (CBO) :   14.92 ms | net =   0.71 MiB | pruned = 195840 | out = 4000 rows
+      RepartitionedJoin   :  155.12 ms | net =  26.17 MiB | out = 4000 rows
+      --> Network Savings : 97.28% reduction | Latency Speedup: 10.40x
+
+[2/4] 8-Shard Large x Large RepartitionedGraceShuffleJoin (2 MiB cap, KMS TDE)
+      Completed in 248.25 ms (563951 input rows/sec) | out = 193333 rows | spilled = 2.57 MiB (32 parts) | RSS = 152.8 MiB
+
+[3/4] 1,000,000-Row / 250,000-Group KMS-Encrypted NVMe ExternalSpillGroupBy (8 MiB cap)
+      Elapsed : 2.19 s | Throughput: 456054 rows/sec | Groups: 250000
+      Spill   : 51 runs | 29.88 MiB KMS-encrypted NVMe | Tracked Peak RAM: 8.00 MiB | OS Peak RSS: 152.7 MiB (before: 152.7 MiB)
+
+[4/4] 1,000,000-Row KMS-Encrypted NVMe ExternalMergeSort (8 MiB cap) + Top-K
+      Top-K (LIMIT 100 OFFSET 50) :   33.62 ms (29745121 rows/sec) | spilled_runs = 0 | Tracked Peak RAM: 0.02 MiB
+      Full 1M ExternalMergeSort   : 0.91 s (1099359 rows/sec) | 14 runs | 17.26 MiB KMS-encrypted NVMe
+      Tracked Peak RAM: 8.00 MiB | OS Peak RSS: 152.7 MiB (before: 152.7 MiB)
+
+==============================================================================
+  ALL VERIFICATION GATES PASSED (0 OOM, 0 DROPPED ROWS, 0 LEAKED SPILL FILES)
+==============================================================================
+=== 3C. BENCH: bench_v111_streaming_mv_cdc ===
+=========================================================================
+ TrajectDB v1.11.0 Track 3 Benchmark: Incremental Rollup MV & Kafka v2 Wire
+=========================================================================
+
+[1] IncrementalRollupEngine Ingest (250000 spans, 8 metrics incl. DDSketch + 2x HLL++):
+    Elapsed: 150.71 ms | Throughput: 1658846 spans/sec (1.66 M spans/sec)
+
+[2] Analytical Rollup Query Latency (tenant_0, 24 groups, P50/P95/P99 + HLL++):
+    O(1) IncrementalRollupEngine:    644.5 us/query
+    Raw Full Scan (250k spans):    64256.6 us/query  (checksum=0)
+    Speedup:                          99.7x faster!
+
+[3] KMS-Encrypted TIMV01 Snapshot Persistence (AES-256-GCM + CRC32C, 0600):
+    Snapshot Size: 1795.7 KiB | Save: 22.06 ms | Crash Recovery Load: 11.30 ms
+
+[4] Pure-Rust Kafka RecordBatch v2 (Hardware CRC32C, 250000 records, 155.1 MiB wire):
+    Encode + CRC32C:    5244622 records/sec |  3254.3 MiB/sec
+    Decode + CRC32C:    3317590 records/sec |  2058.6 MiB/sec
+=========================================================================
+=== 3D. BENCH: bench_v111_external_lake_federation ===
+=============================================================================
+ TrajectDB v1.11.0 Track 6 — Zero-ETL External Lakehouse Federation Benchmark
+ Dataset: 500000 rows x 20 columns (Zstd Parquet v2 + Apache Iceberg v2)
+=============================================================================
+
+[Setup] Generated 10-partition Parquet lake (500000 rows, 20 cols, 19.79 MiB on disk) in 0.79s
+
+--- 1. Partitioned Parquet Lake (500,000 rows x 20 columns) ---
+  Full 20-col scan         :   831.44 ms |       601367 rows/s | bytes_read=19.67 MiB | files=10/10 rgs_pruned=0
+  2-col projected scan     :    79.52 ms |      6287379 rows/s | bytes_read=2.82 MiB | speedup=10.46x
+  Pruned + 2-col proj scan :     1.26 ms |    398003614 eff rows/s (3980036 emit rows/s) | bytes_read=0.052 MiB | part_pruned=9/10 rg_pruned=9/10 | speedup=661.8x
+
+[Setup] Generated 500k-row Iceberg v2 table (50 RGs + 1,000 pos deletes + 1,000 eq deletes) in 0.89s
+
+--- 2. Apache Iceberg v2 Lake (500,000 rows x 20 cols + Pos & Eq Deletes) ---
+  Full 20-col Iceberg scan :   825.46 ms |       605723 rows/s | bytes_read=20.16 MiB | deleted=2000 | rgs_pruned=0
+  Pruned + 2-col proj scan :    10.44 ms |     47875386 eff rows/s (953678 emit rows/s) | bytes_read=0.218 MiB | deleted=40 | rgs_pruned=49/50 | speedup=79.0x
+
+[PARITY] ALL 500k Parquet & Iceberg v2 pruning, projection, and delete assertions PASSED!
+=== 4A. LIVE CLICKBENCH 1M (v1.11.0) ===
+[clickbench] Generating 1,000,000 deterministic ClickBench rows -> /tmp/trajectdb_clickbench_oorpcppa/hits.ndjson ...
+[clickbench] Generated 396.69 MB raw NDJSON in 5.62s
+
+=== ClickBench Storage & Ingest Summary ===
+  trajectdb   : stored=  18.25 MB (21.73x vs raw)  ingest=  2.34s (426,803 rows/s)
+
+=== ClickBench 20-Query Head-to-Head (ms) ===
+ID   | TDB_cold TDB_warm
+------------------------
+Q00  |     0.79     0.42
+Q01  |     6.73     0.38
+Q02  |     8.04     0.48
+Q03  |     8.10     0.39
+Q04  |     7.17     0.42
+Q05  |     3.89     0.35
+Q06  |     3.90     0.42
+Q07  |     6.73     0.42
+Q08  |    13.40     0.44
+Q09  |    14.81     0.51
+Q10  |     8.94     0.43
+Q11  |     4.69     0.44
+Q12  |    10.35     0.45
+Q13  |     8.85     0.42
+Q14  |    11.17     0.53
+Q15  |    13.00     0.58
+Q16  |     8.64     0.40
+Q17  |    11.41     0.44
+Q18  |     9.83     0.44
+Q19  |    13.68     0.60
+
+=== ClickBench Aggregates ===
+{
+  "trajectdb": {
+    "stored_bytes": 18252357,
+    "compression_ratio": 21.73,
+    "ingest_secs": 2.343,
+    "cold_p50_ms": 8.75,
+    "cold_mean_ms": 8.71,
+    "warm_p50_ms": 0.43,
+    "warm_mean_ms": 0.45
+  }
+}
+=== 4B. LIVE TPC-H SF 1.0 (v1.11.0) ===
+[tpch] Generated sf=1.0: orders=150,000, lineitem=599,998, customer=15,000, part=20,000
+
+=== TPC-H 8-Query Multi-Table Join & Aggregation Results (ms) ===
+ID   | TDB_cold TDB_warm
+------------------------
+Q01  |    12.38     0.50
+Q03  |    18.60     0.52
+Q05  |    18.36     0.54
+Q06  |     8.07     0.61
+Q10  |    17.99     0.54
+Q12  |    14.57     0.56
+Q14  |    18.87     0.60
+Q19  |    14.92     0.58
+=== 5. CLEANUP REMOTE SCRATCH ===
+LINUX_32VCPU_V111_ALL_PASSED
+VM_CLEAN_100_PERCENT
+=== DONE ===
+=== STOPPING VM ===
+Stopping instance(s) <host>...
+.............................................................................................................................................................................................................................................................done.
+Updated [https://compute.googleapis.com/compute/v1/projects/<project>/zones/us-central1-a/instances/<host>].
+TERMINATED

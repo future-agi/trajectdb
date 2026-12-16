@@ -1,0 +1,45 @@
+================================================================================
+ TrajectDB Edge (.tedge + .tedge.wal) vs SQLite (WAL) — Head-to-Head Benchmark
+ Workload: 50-turn chat | 200 RAG docs | 1000x128d vectors | 5000x16ch sensors
+================================================================================
+Metric                             |     TrajectDB Edge |        SQLite 3.45.1
+-----------------------------------+--------------------+---------------------
+On-disk DB size (compacted)        |           458.3 KiB |         3204.0 KiB (7.0x)
+Per-turn WAL commit (avg)          |            39.2 us |              52.6 us
+Per-turn WAL commit (p95)          |            65.3 us |              76.9 us
+Incremental sync (turn 50)         |          1748 B |         337937 B (NDJSON)
+Merkle delta bandwidth savings     |             99.5% |  N/A (full row sync)
+Vector top-10 search (1000x128d)   |           181.7 us |           16883.9 us
+Hybrid BM25+Vector RRF search      |           316.2 us |  N/A (no native RRF)
+SQL GROUP BY (spans)               |           190.4 us |             125.6 us
+--------------------------------------------------------------------------------
+Universal 6-modality dedup ratio: 6.68x (logical 2342.5 KiB -> stored 350.5 KiB)
+Checkpoint compacted WAL 1438.6 KiB -> .tedge 458.3 KiB (6270 frames cleared)
+Verification: vec_top1=v_0 | hybrid_hits=10 | sql_groups=2
+================================================================================
+ Prolly-Tree O(d log N) Sync Benchmark (10,000 shared turns / 30032 keys + 10 new turns)
+================================================================================
+  Prolly root summary (height 4):          559 B (< 1 KiB)
+  Prolly handshake (4 rounds):           50228 B (49.1 KiB) in 77.4 ms
+  Full EdgeSyncManifest v1 (O(N)):      1471618 B (1437.1 KiB) -> Prolly saves 96.59%!
+  Full NDJSON export:                  56603909 B (54.0 MiB) -> Prolly saves 99.911%!
+  Verified Prolly delta payload:           9743 B (30 missing keys -> 10 spans applied; post-sync rounds=1)
+================================================================================
+ On-Device FWHT 4-Bit RaBitQ Vector Benchmark (2000 x 128d, 30 queries)
+================================================================================
+  4-bit RaBitQ code memory:              128000 B (125.0 KiB) vs f32 1024000 B (8.0x smaller)
+  Recall@10 vs exact f32 brute-force:    98.00% (target >= 97.00%)
+  Avg query latency (top-10):           292.5 us (RaBitQ4) vs    297.6 us (exact f32) [1.02x]
+================================================================================
+ Edge Encryption Benchmark: Plaintext (TEDG/TDWF) vs. XChaCha20-Poly1305 (TEDE/TEWE)
+ Snapshot workload: 10000 turns | WAL workload: 2000 frames | Raw AEAD: 20x1 MiB
+================================================================================
+Metric                             |   Plaintext (TEDG) |     XChaCha20-Poly1305
+-----------------------------------+--------------------+-----------------------
+10k-turn snapshot size             |        2323079 B |     2323128 B (+49 B)
+10k-turn snapshot save             |   10.50 ms (211.0 MB/s) |   19.61 ms (113.0 MB/s)
+10k-turn snapshot load             |   38.07 ms ( 58.2 MB/s) |   54.68 ms ( 40.5 MB/s)
+WAL append (2k frames, disk)       |     5.2 us (192706/s) |    12.3 us ( 81318/s)
+--------------------------------------------------------------------------------
+  Raw pure-Rust XChaCha20-Poly1305:  encrypt =  305.5 MB/s | decrypt =  306.8 MB/s
+  Forensic disk verification:        0 plaintext canaries in .tedge (TEDE) & .tedge.wal (TEWE)

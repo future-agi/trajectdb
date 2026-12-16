@@ -1,0 +1,20 @@
+--- tasks/task-19072.log lines 92-110 ---
+Rust Clippy, Unit, DST & E2E Tests	Full Test Suite (Unit + DST + Fuzz + E2E)	2026-12-07T21:14:27.9463813Z test test_10_fuzz_surface_8_pq_proofs_wire ... ok
+Rust Clippy, Unit, DST & E2E Tests	Full Test Suite (Unit + DST + Fuzz + E2E)	2026-12-07T21:14:27.9464501Z 
+Rust Clippy, Unit, DST & E2E Tests	Full Test Suite (Unit + DST + Fuzz + E2E)	2026-12-07T21:14:27.9464727Z failures:
+Rust Clippy, Unit, DST & E2E Tests	Full Test Suite (Unit + DST + Fuzz + E2E)	2026-12-07T21:14:27.9464936Z 
+Rust Clippy, Unit, DST & E2E Tests	Full Test Suite (Unit + DST + Fuzz + E2E)	2026-12-07T21:14:27.9465249Z ---- test_01_post_all_11_crypto_engines_kat_timing_and_fail_closed stdout ----
+Rust Clippy, Unit, DST & E2E Tests	Full Test Suite (Unit + DST + Fuzz + E2E)	2026-12-07T21:14:27.9465871Z [POST] 11/11 primitives passed in 130727 us (130.73 ms), digest=0f3215f9f8c2efd1
+Rust Clippy, Unit, DST & E2E Tests	Full Test Suite (Unit + DST + Fuzz + E2E)	2026-12-07T21:14:27.9466407Z   - ml_kem_768                 (NIST FIPS 203                         ):  31284 us,  8 KAT checks
+Rust Clippy, Unit, DST & E2E Tests	Full Test Suite (Unit + DST + Fuzz + E2E)	2026-12-07T21:14:27.9466938Z   - ml_dsa_65                  (NIST FIPS 204                         ): 100343 us,  7 KAT checks
+Rust Clippy, Unit, DST & E2E Tests	Full Test Suite (Unit + DST + Fuzz + E2E)	2026-12-07T21:14:27.9467459Z   - ed25519                    (RFC 8032                              ):   7588 us,  6 KAT checks
+Rust Clippy, Unit, DST & E2E Tests	Full Test Suite (Unit + DST + Fuzz + E2E)	2026-12-07T21:14:27.9467968Z   - x25519                     (RFC 7748                              ):  18166 us,  8 KAT checks
+Rust Clippy, Unit, DST & E2E Tests	Full Test Suite (Unit + DST + Fuzz + E2E)	2026-12-07T21:14:27.9468513Z   - xchacha20_poly1305         (RFC 8439 / draft-irtf-cfrg-xchacha    ):    118 us,  9 KAT checks
+Rust Clippy, Unit, DST & E2E Tests	Full Test Suite (Unit + DST + Fuzz + E2E)	2026-12-07T21:14:27.9469075Z   - aes_256_gcm                (NIST SP 800-38D                       ):     88 us,  7 KAT checks
+Rust Clippy, Unit, DST & E2E Tests	Full Test Suite (Unit + DST + Fuzz + E2E)	2026-12-07T21:14:27.9469786Z   - fips202_sha3_shake         (NIST FIPS 202                         ):    126 us,  8 KAT checks
+Rust Clippy, Unit, DST & E2E Tests	Full Test Suite (Unit + DST + Fuzz + E2E)	2026-12-07T21:14:27.9470972Z   - fips180_4_sha512           (NIST FIPS 180-4                       ):     54 us,  4 KAT checks
+Rust Clippy, Unit, DST & E2E Tests	Full Test Suite (Unit + DST + Fuzz + E2E)	2026-12-07T21:14:27.9471557Z   - ecdsa_p256_p384            (RFC 6979 / FIPS 186-5 (P-256 & P-384) ): 119026 us,  7 KAT checks
+Rust Clippy, Unit, DST & E2E Tests	Full Test Suite (Unit + DST + Fuzz + E2E)	2026-12-07T21:14:27.9472113Z   - blake3                     (BLAKE3                                ):  11081 us, 12 KAT checks
+Rust Clippy, Unit, DST & E2E Tests	Full Test Suite (Unit + DST + Fuzz + E2E)	2026-12-07T21:14:27.9472865Z   - tae3_all_6_cipher_suites   (TrajectDB TAE3 Suites 1-6             ):  88296 us, 48 KAT checks
+Rust Clippy, Unit, DST & E2E Tests	Full Test Suite (Unit + DST + Fuzz + E2E)	2026-12-07T21:14:27.9473278Z 
+Rust Clippy, Unit, DST & E2E Tests	Full Test Suite (Unit + DST + Fuzz + E2E)	2026-12-07T21:14:27.9473739Z thread 'test_01_post_all_11_crypto_engines_kat_timing_and_fail_closed' (18333) panicked at tests/e2e_v111_post_compliance_fuzz.rs:345:5:

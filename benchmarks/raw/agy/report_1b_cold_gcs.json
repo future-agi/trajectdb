@@ -1,0 +1,143 @@
+{
+  "total_spans": 1000000000,
+  "total_segments": 4000,
+  "cold_gcs_tseg_bytes": 58813262340,
+  "bytes_per_span": 58.81,
+  "build_elapsed_secs": 553.3,
+  "build_spans_per_sec": 1807325.6,
+  "parity_passed": 8,
+  "parity_total": 8,
+  "queries": [
+    {
+      "id": "B1_global_1b_count_cost",
+      "sql": "SELECT count() AS spans, sum(input_tokens) AS in_tok, sum(output_tokens) AS out_tok, sum(cost_usd) AS total_cost FROM spans",
+      "parity_ok": true,
+      "cold_ms": 8057.7,
+      "warm_ms": 5.02,
+      "shards_queried": 8,
+      "segments_scanned": 4000,
+      "segments_pruned": 0,
+      "row_count": 1,
+      "sample_row": {
+        "in_tok": 574999999550.0,
+        "out_tok": 147500002055.0,
+        "spans": 1000000000,
+        "total_cost": 1475000.0468499998
+      }
+    },
+    {
+      "id": "B2_global_1b_by_model",
+      "sql": "SELECT model, count() AS spans, sum(cost_usd) AS cost, countIf(status = 'ERROR') AS errs FROM spans GROUP BY model ORDER BY spans DESC",
+      "parity_ok": true,
+      "cold_ms": 4213.02,
+      "warm_ms": 5.01,
+      "shards_queried": 8,
+      "segments_scanned": 4000,
+      "segments_pruned": 0,
+      "row_count": 6,
+      "sample_row": {
+        "cost": 120833.43014999515,
+        "errs": 6666663,
+        "model": "claude-opus-4",
+        "spans": 166666697
+      }
+    },
+    {
+      "id": "B3_single_project_1_of_1000",
+      "sql": "SELECT count() AS spans, sum(cost_usd) AS cost FROM spans WHERE attributes.project_id = 'proj_0042'",
+      "parity_ok": true,
+      "cold_ms": 44.62,
+      "warm_ms": 5.03,
+      "shards_queried": 8,
+      "segments_scanned": 4,
+      "segments_pruned": 3996,
+      "row_count": 1,
+      "sample_row": {
+        "cost": 1474.9952000000164,
+        "spans": 1000000
+      }
+    },
+    {
+      "id": "B4_single_org_1_of_200",
+      "sql": "SELECT count() AS spans, countIf(status = 'ERROR') AS errs, sum(cost_usd) AS cost FROM spans WHERE attributes.org_id = 'org_008'",
+      "parity_ok": true,
+      "cold_ms": 66.95,
+      "warm_ms": 4.73,
+      "shards_queried": 8,
+      "segments_scanned": 24,
+      "segments_pruned": 3976,
+      "row_count": 1,
+      "sample_row": {
+        "cost": 8850.002400000089,
+        "errs": 240000,
+        "spans": 6000000
+      }
+    },
+    {
+      "id": "B5_single_workspace_1_of_500",
+      "sql": "SELECT count() AS spans, sum(cost_usd) AS cost FROM spans WHERE attributes.workspace_id = 'ws_021'",
+      "parity_ok": true,
+      "cold_ms": 6.7,
+      "warm_ms": 4.93,
+      "shards_queried": 8,
+      "segments_scanned": 8,
+      "segments_pruned": 3992,
+      "row_count": 1,
+      "sample_row": {
+        "cost": 2949.9952000000294,
+        "spans": 2000000
+      }
+    },
+    {
+      "id": "B6_mega_elephant_1m_span_trace",
+      "sql": "SELECT count() AS spans, countIf(status = 'ERROR') AS errs, sum(cost_usd) AS cost FROM spans WHERE trace_id = 'e1efa470000000000000000000000001'",
+      "parity_ok": true,
+      "cold_ms": 90.8,
+      "warm_ms": 4.7,
+      "shards_queried": 1,
+      "segments_scanned": 8,
+      "segments_pruned": 499,
+      "row_count": 1,
+      "sample_row": {
+        "cost": 1474.9952000000164,
+        "errs": 40000,
+        "spans": 1000000
+      }
+    },
+    {
+      "id": "B7_needle_in_1_billion_spans",
+      "sql": "SELECT span_id, name, status, model, cost_usd FROM spans WHERE trace_id = 'feedfacecafebabe0000000000000042' ORDER BY start_ns ASC",
+      "parity_ok": true,
+      "cold_ms": 5441.4,
+      "warm_ms": 4.77,
+      "shards_queried": 1,
+      "segments_scanned": 9,
+      "segments_pruned": 498,
+      "row_count": 42,
+      "sample_row": {
+        "cost_usd": 0.0025,
+        "model": "claude-opus-4",
+        "name": "needle_agent_step",
+        "span_id": "f9f43872815c00c7",
+        "status": "OK"
+      }
+    },
+    {
+      "id": "B8_global_1b_agent_archetypes_p95",
+      "sql": "SELECT agent_name, count() AS spans, P50(latency_ms) AS p50, P95(latency_ms) AS p95 FROM spans GROUP BY agent_name ORDER BY spans DESC",
+      "parity_ok": true,
+      "cold_ms": 6451.69,
+      "warm_ms": 5.11,
+      "shards_queried": 8,
+      "segments_scanned": 4000,
+      "segments_pruned": 0,
+      "row_count": 4,
+      "sample_row": {
+        "agent_name": "coding_agent",
+        "p50": 620.275878065827,
+        "p95": 1153.0720547568596,
+        "spans": 250500000
+      }
+    }
+  ]
+}

@@ -1,0 +1,1079 @@
+{
+  "schema_version": "200x_report_v1",
+  "generated_at_utc": "2026-12-05T05:50:40Z",
+  "hardware_spec": "32 vCPUs (n2d-standard-32), 128 GiB RAM, Local SSD + Standard Object Storage",
+  "dataset_meta": {
+    "total_spans": 10341400,
+    "scores_count": 2000000,
+    "shards": 8,
+    "seed": 20261203,
+    "compact_payloads": false,
+    "span_files": [
+      "spans_part_000.jsonl.zst",
+      "spans_part_001.jsonl.zst",
+      "spans_part_002.jsonl.zst",
+      "spans_part_003.jsonl.zst",
+      "spans_part_004.jsonl.zst",
+      "spans_part_005.jsonl.zst",
+      "spans_part_006.jsonl.zst",
+      "spans_part_007.jsonl.zst",
+      "spans_part_008.jsonl.zst",
+      "spans_part_009.jsonl.zst",
+      "spans_part_010.jsonl.zst",
+      "spans_part_011.jsonl.zst",
+      "spans_part_012.jsonl.zst",
+      "spans_part_013.jsonl.zst",
+      "spans_part_014.jsonl.zst",
+      "spans_part_015.jsonl.zst",
+      "spans_part_016.jsonl.zst",
+      "spans_part_017.jsonl.zst",
+      "spans_part_018.jsonl.zst",
+      "spans_part_019.jsonl.zst",
+      "spans_part_020.jsonl.zst",
+      "spans_part_021.jsonl.zst",
+      "spans_part_022.jsonl.zst",
+      "spans_part_023.jsonl.zst",
+      "spans_part_024.jsonl.zst",
+      "spans_part_025.jsonl.zst",
+      "spans_part_026.jsonl.zst",
+      "spans_part_027.jsonl.zst",
+      "spans_part_028.jsonl.zst",
+      "spans_part_029.jsonl.zst",
+      "spans_part_030.jsonl.zst",
+      "spans_part_031.jsonl.zst"
+    ],
+    "scores_file": "scores.jsonl.zst",
+    "spans_raw_bytes": 345140602742,
+    "spans_compressed_bytes": 56515330440,
+    "scores_raw_bytes": 838407168,
+    "scores_compressed_bytes": 135325412,
+    "total_raw_bytes": 345979009910,
+    "total_compressed_bytes": 56650655852,
+    "avg_span_raw_bytes": 33374.6,
+    "zstd_ratio": 6.11,
+    "min_start_time": "2026-11-01 00:00:01.007851",
+    "max_end_time": "2026-11-30 23:55:00.948154",
+    "generation_elapsed_secs": 93.697,
+    "spans_per_sec": 110370.5,
+    "peak_worker_rss_mib": 40.5,
+    "hierarchy_counts": {
+      "orgs": 16,
+      "workspaces": 48,
+      "customers": 64,
+      "projects": 100
+    },
+    "monster_trace_count": 20
+  },
+  "targets": {
+    "traject_cold": {
+      "target": "traject_cold",
+      "label": "TrajectDB Cold GCS (Stateless)",
+      "measured_at_utc": "2026-12-05T05:50:40Z",
+      "caches_dropped": [],
+      "parity_passed": 24,
+      "parity_failed": 0,
+      "parity_total": 24,
+      "summary_latency": {
+        "cold_p50_ms": 20.06,
+        "cold_p95_ms": 136.74,
+        "cold_mean_ms": 36.79,
+        "warm_p50_ms": 0.24,
+        "warm_p95_ms": 0.33,
+        "warm_mean_ms": 0.28
+      },
+      "peak_rss_mib": 0.0,
+      "telemetry": {
+        "nodes_sampled": 0,
+        "total_rss_mib": 0.0,
+        "per_node_rss_mib": {},
+        "gcs_range_gets": 0,
+        "gcs_bytes_read": 0
+      },
+      "queries": {
+        "A1": {
+          "id": "A1",
+          "category": "Cat A: 4-Level Tenant & Minute Attrs",
+          "name": "4-Level Tenant: Coding Rust Failing Tests",
+          "cold_ms": 46.87,
+          "warm_median_ms": 0.24,
+          "warm_runs_ms": [
+            0.35,
+            0.24,
+            0.24
+          ],
+          "row_count": 1,
+          "parity_ok": true,
+          "parity_note": "cnt=37131/37131, cost=747.7661/747.7661",
+          "error": null,
+          "meta": {
+            "server_elapsed_ms": 37.344407000000004,
+            "segments_scanned": 10,
+            "segments_pruned": 90,
+            "shards_queried": 8
+          }
+        },
+        "A2": {
+          "id": "A2",
+          "category": "Cat A: 4-Level Tenant & Minute Attrs",
+          "name": "4-Level Tenant: Robotics Safety Stop & Torque > 85 Nm",
+          "cold_ms": 32.11,
+          "warm_median_ms": 0.24,
+          "warm_runs_ms": [
+            0.35,
+            0.24,
+            0.23
+          ],
+          "row_count": 1,
+          "parity_ok": true,
+          "parity_note": "cnt=73732/73732, avg_torque=97.76/97.76",
+          "error": null,
+          "meta": {
+            "server_elapsed_ms": 31.709086999999997,
+            "segments_scanned": 10,
+            "segments_pruned": 90,
+            "shards_queried": 8
+          }
+        },
+        "A3": {
+          "id": "A3",
+          "category": "Cat A: 4-Level Tenant & Minute Attrs",
+          "name": "4-Level Tenant: Voice Barge-In & TTFA > 500ms",
+          "cold_ms": 7.95,
+          "warm_median_ms": 0.21,
+          "warm_runs_ms": [
+            0.28,
+            0.21,
+            0.2
+          ],
+          "row_count": 1,
+          "parity_ok": true,
+          "parity_note": "cnt=51456/51456, avg_ttfa=750.22/750.22",
+          "error": null,
+          "meta": {
+            "server_elapsed_ms": 7.6587499999999995,
+            "segments_scanned": 8,
+            "segments_pruned": 92,
+            "shards_queried": 8
+          }
+        },
+        "A4": {
+          "id": "A4",
+          "category": "Cat A: 4-Level Tenant & Minute Attrs",
+          "name": "4-Level Tenant: Mega-Elephant High-Cost Anthropic LLM",
+          "cold_ms": 15.5,
+          "warm_median_ms": 0.23,
+          "warm_runs_ms": [
+            0.33,
+            0.23,
+            0.22
+          ],
+          "row_count": 1,
+          "parity_ok": true,
+          "parity_note": "cnt=94606/94606, tokens=740707402/740707402",
+          "error": null,
+          "meta": {
+            "server_elapsed_ms": 15.044188,
+            "segments_scanned": 9,
+            "segments_pruned": 91,
+            "shards_queried": 8
+          }
+        },
+        "A5": {
+          "id": "A5",
+          "category": "Cat A: 4-Level Tenant & Minute Attrs",
+          "name": "Rare 0.002% Fulltext Needle #1 (Robotics Emergency)",
+          "cold_ms": 12.39,
+          "warm_median_ms": 0.23,
+          "warm_runs_ms": [
+            0.25,
+            0.19,
+            0.23
+          ],
+          "row_count": 1,
+          "parity_ok": true,
+          "parity_note": "cnt=200/200",
+          "error": null,
+          "meta": {
+            "server_elapsed_ms": 12.092329000000001,
+            "segments_scanned": 51,
+            "segments_pruned": 49,
+            "shards_queried": 8
+          }
+        },
+        "A6": {
+          "id": "A6",
+          "category": "Cat A: 4-Level Tenant & Minute Attrs",
+          "name": "Rare 0.002% Fulltext Needle #2 (Coding Segfault)",
+          "cold_ms": 11.15,
+          "warm_median_ms": 0.22,
+          "warm_runs_ms": [
+            0.22,
+            0.21,
+            0.28
+          ],
+          "row_count": 1,
+          "parity_ok": true,
+          "parity_note": "cnt=200/200",
+          "error": null,
+          "meta": {
+            "server_elapsed_ms": 10.889939,
+            "segments_scanned": 50,
+            "segments_pruned": 50,
+            "shards_queried": 8
+          }
+        },
+        "A7": {
+          "id": "A7",
+          "category": "Cat A: 4-Level Tenant & Minute Attrs",
+          "name": "Rare 0.002% Attribute Value Search (ANY_ATTR_CONTAINS)",
+          "cold_ms": 9.16,
+          "warm_median_ms": 0.19,
+          "warm_runs_ms": [
+            0.24,
+            0.19,
+            0.19
+          ],
+          "row_count": 1,
+          "parity_ok": true,
+          "parity_note": "cnt=200/200",
+          "error": null,
+          "meta": {
+            "server_elapsed_ms": 8.776769,
+            "segments_scanned": 52,
+            "segments_pruned": 48,
+            "shards_queried": 8
+          }
+        },
+        "A8": {
+          "id": "A8",
+          "category": "Cat A: 4-Level Tenant & Minute Attrs",
+          "name": "Cross-Org/Workspace/Customer Zero-Leak Isolation Gate",
+          "cold_ms": 8.66,
+          "warm_median_ms": 0.21,
+          "warm_runs_ms": [
+            0.27,
+            0.21,
+            0.19
+          ],
+          "row_count": 1,
+          "parity_ok": true,
+          "parity_note": "cnt=0/0",
+          "error": null,
+          "meta": {
+            "server_elapsed_ms": 8.281149999999998,
+            "segments_scanned": 11,
+            "segments_pruned": 89,
+            "shards_queried": 8
+          }
+        },
+        "B1": {
+          "id": "B1",
+          "category": "Cat B: Monster Traces (250k Spans/Trace)",
+          "name": "250k-Span Ultra-Monster Full KPI + P50/P95/P99 Rollup",
+          "cold_ms": 49.82,
+          "warm_median_ms": 0.24,
+          "warm_runs_ms": [
+            0.29,
+            0.24,
+            0.23
+          ],
+          "row_count": 1,
+          "parity_ok": true,
+          "parity_note": "cnt=250000/250000, errs=8308/8308, p95=1720.2/1728.0",
+          "error": null,
+          "meta": {
+            "server_elapsed_ms": 49.500946,
+            "segments_scanned": 2,
+            "segments_pruned": 14,
+            "shards_queried": 1
+          }
+        },
+        "B2": {
+          "id": "B2",
+          "category": "Cat B: Monster Traces (250k Spans/Trace)",
+          "name": "250k-Span Ultra-Monster GROUP BY observation_type",
+          "cold_ms": 15.26,
+          "warm_median_ms": 0.23,
+          "warm_runs_ms": [
+            0.28,
+            0.23,
+            0.23
+          ],
+          "row_count": 8,
+          "parity_ok": true,
+          "parity_note": "groups=8/8 exact",
+          "error": null,
+          "meta": {
+            "server_elapsed_ms": 14.970028999999998,
+            "segments_scanned": 2,
+            "segments_pruned": 14,
+            "shards_queried": 1
+          }
+        },
+        "B3": {
+          "id": "B3",
+          "category": "Cat B: Monster Traces (250k Spans/Trace)",
+          "name": "250k-Span Ultra-Monster Parent-Child Agent Graph Self-JOIN",
+          "cold_ms": 51.52,
+          "warm_median_ms": 0.33,
+          "warm_runs_ms": [
+            0.42,
+            0.33,
+            0.33
+          ],
+          "row_count": 64,
+          "parity_ok": true,
+          "parity_note": "total_edges=249999/249999, pairs=64 exact",
+          "error": null,
+          "meta": {
+            "server_elapsed_ms": 50.999876,
+            "segments_scanned": 2,
+            "segments_pruned": 14,
+            "shards_queried": 1
+          }
+        },
+        "B4": {
+          "id": "B4",
+          "category": "Cat B: Monster Traces (250k Spans/Trace)",
+          "name": "250k-Span Ultra-Monster Top-50 Slowest Spans",
+          "cold_ms": 103.16,
+          "warm_median_ms": 0.28,
+          "warm_runs_ms": [
+            0.35,
+            0.26,
+            0.28
+          ],
+          "row_count": 50,
+          "parity_ok": true,
+          "parity_note": "top50 exact (max=49943ms)",
+          "error": null,
+          "meta": {
+            "server_elapsed_ms": 102.64963200000001,
+            "segments_scanned": 2,
+            "segments_pruned": 14,
+            "shards_queried": 1
+          }
+        },
+        "B5": {
+          "id": "B5",
+          "category": "Cat B: Monster Traces (250k Spans/Trace)",
+          "name": "250k-Span Ultra-Monster Minute Needle Attribute",
+          "cold_ms": 2.79,
+          "warm_median_ms": 0.19,
+          "warm_runs_ms": [
+            0.22,
+            0.19,
+            0.17
+          ],
+          "row_count": 1,
+          "parity_ok": true,
+          "parity_note": "cnt=20/20, cost=0.2666/0.2666",
+          "error": null,
+          "meta": {
+            "server_elapsed_ms": 2.54448,
+            "segments_scanned": 2,
+            "segments_pruned": 14,
+            "shards_queried": 1
+          }
+        },
+        "B6": {
+          "id": "B6",
+          "category": "Cat B: Monster Traces (250k Spans/Trace)",
+          "name": "TRAJECTORY Pattern Match across 20 Monster Traces (Native vs Multi-CTE)",
+          "cold_ms": 147.52,
+          "warm_median_ms": 0.27,
+          "warm_runs_ms": [
+            0.29,
+            0.27,
+            0.21
+          ],
+          "row_count": 12,
+          "parity_ok": true,
+          "parity_note": "matched_traces=12/12, spans=1325000/1325000",
+          "error": null,
+          "meta": {
+            "server_elapsed_ms": 147.148549,
+            "segments_scanned": 44,
+            "segments_pruned": 56,
+            "shards_queried": 8
+          }
+        },
+        "B7": {
+          "id": "B7",
+          "category": "Cat B: Monster Traces (250k Spans/Trace)",
+          "name": "Cross-Monster-Trace Leaderboard (All 20 Traces / 2M Spans)",
+          "cold_ms": 28.86,
+          "warm_median_ms": 0.3,
+          "warm_runs_ms": [
+            0.35,
+            0.3,
+            0.25
+          ],
+          "row_count": 20,
+          "parity_ok": true,
+          "parity_note": "all 20 monster traces exact",
+          "error": null,
+          "meta": {
+            "server_elapsed_ms": 28.372287999999998,
+            "segments_scanned": 44,
+            "segments_pruned": 56,
+            "shards_queried": 8
+          }
+        },
+        "B8": {
+          "id": "B8",
+          "category": "Cat B: Monster Traces (250k Spans/Trace)",
+          "name": "250k-Span Ultra-Monster #2 (Robotics) Safety & Torque by Model",
+          "cold_ms": 63.71,
+          "warm_median_ms": 0.24,
+          "warm_runs_ms": [
+            0.29,
+            0.24,
+            0.22
+          ],
+          "row_count": 4,
+          "parity_ok": true,
+          "parity_note": "models=4 exact",
+          "error": null,
+          "meta": {
+            "server_elapsed_ms": 63.328506000000004,
+            "segments_scanned": 1,
+            "segments_pruned": 12,
+            "shards_queried": 1
+          }
+        },
+        "C1": {
+          "id": "C1",
+          "category": "Cat C: Multi-Domain Fleet & Eval Scores",
+          "name": "Coding Fleet: Failure Rates by (code.repo, code.lang)",
+          "cold_ms": 24.62,
+          "warm_median_ms": 0.26,
+          "warm_runs_ms": [
+            0.29,
+            0.25,
+            0.26
+          ],
+          "row_count": 24,
+          "parity_ok": true,
+          "parity_note": "groups=24 exact",
+          "error": null,
+          "meta": {
+            "server_elapsed_ms": 24.219008,
+            "segments_scanned": 61,
+            "segments_pruned": 39,
+            "shards_queried": 8
+          }
+        },
+        "C2": {
+          "id": "C2",
+          "category": "Cat C: Multi-Domain Fleet & Eval Scores",
+          "name": "Robotics Fleet: Safety, Torque, Battery & LiDAR by (fleet_id, model)",
+          "cold_ms": 52.82,
+          "warm_median_ms": 0.3,
+          "warm_runs_ms": [
+            0.34,
+            0.28,
+            0.3
+          ],
+          "row_count": 16,
+          "parity_ok": true,
+          "parity_note": "groups=16 exact",
+          "error": null,
+          "meta": {
+            "server_elapsed_ms": 52.381896,
+            "segments_scanned": 59,
+            "segments_pruned": 41,
+            "shards_queried": 8
+          }
+        },
+        "C3": {
+          "id": "C3",
+          "category": "Cat C: Multi-Domain Fleet & Eval Scores",
+          "name": "Voice Fleet: TTFA P95, WER & Barge-In by (audio.codec, deploy.region)",
+          "cold_ms": 25.69,
+          "warm_median_ms": 0.25,
+          "warm_runs_ms": [
+            0.3,
+            0.24,
+            0.25
+          ],
+          "row_count": 16,
+          "parity_ok": true,
+          "parity_note": "groups=16 exact",
+          "error": null,
+          "meta": {
+            "server_elapsed_ms": 25.245809,
+            "segments_scanned": 49,
+            "segments_pruned": 51,
+            "shards_queried": 8
+          }
+        },
+        "C4": {
+          "id": "C4",
+          "category": "Cat C: Multi-Domain Fleet & Eval Scores",
+          "name": "Mega-Elephant: Hourly Dashboard Timeseries",
+          "cold_ms": 142.67,
+          "warm_median_ms": 1.09,
+          "warm_runs_ms": [
+            1.3,
+            1.09,
+            1.0
+          ],
+          "row_count": 720,
+          "parity_ok": true,
+          "parity_note": "hours=720, spans=1021780 exact",
+          "error": null,
+          "meta": {
+            "server_elapsed_ms": 140.52448,
+            "segments_scanned": 9,
+            "segments_pruned": 91,
+            "shards_queried": 8
+          }
+        },
+        "C5": {
+          "id": "C5",
+          "category": "Cat C: Multi-Domain Fleet & Eval Scores",
+          "name": "Eval Scores Point Lookup on 250k-Span Ultra-Monster Trace",
+          "cold_ms": 6.83,
+          "warm_median_ms": 0.22,
+          "warm_runs_ms": [
+            0.22,
+            0.22,
+            0.2
+          ],
+          "row_count": 8,
+          "parity_ok": true,
+          "parity_note": "eval_names=8 exact",
+          "error": null,
+          "meta": {
+            "server_elapsed_ms": 6.5796090000000005,
+            "segments_scanned": 0,
+            "segments_pruned": 16,
+            "shards_queried": 1
+          }
+        },
+        "C6": {
+          "id": "C6",
+          "category": "Cat C: Multi-Domain Fleet & Eval Scores",
+          "name": "Eval Scores Fleet Pass-Rate by Eval Name (2M Scores)",
+          "cold_ms": 1.3,
+          "warm_median_ms": 0.22,
+          "warm_runs_ms": [
+            0.22,
+            0.23,
+            0.17
+          ],
+          "row_count": 8,
+          "parity_ok": true,
+          "parity_note": "eval_names=8 exact",
+          "error": null,
+          "meta": {
+            "server_elapsed_ms": 1.06221,
+            "segments_scanned": 0,
+            "segments_pruned": 100,
+            "shards_queried": 8
+          }
+        },
+        "C7": {
+          "id": "C7",
+          "category": "Cat C: Multi-Domain Fleet & Eval Scores",
+          "name": "Users Top-50 Rollup on Mega-Elephant Customer",
+          "cold_ms": 9.6,
+          "warm_median_ms": 0.28,
+          "warm_runs_ms": [
+            0.29,
+            0.27,
+            0.28
+          ],
+          "row_count": 50,
+          "parity_ok": true,
+          "parity_note": "top50 users exact",
+          "error": null,
+          "meta": {
+            "server_elapsed_ms": 9.222968999999999,
+            "segments_scanned": 9,
+            "segments_pruned": 91,
+            "shards_queried": 8
+          }
+        },
+        "C8": {
+          "id": "C8",
+          "category": "Cat C: Multi-Domain Fleet & Eval Scores",
+          "name": "Sessions Top-50 Rollup on Mega-Elephant Customer",
+          "cold_ms": 12.93,
+          "warm_median_ms": 0.27,
+          "warm_runs_ms": [
+            0.3,
+            0.27,
+            0.23
+          ],
+          "row_count": 50,
+          "parity_ok": true,
+          "parity_note": "top50 sessions exact",
+          "error": null,
+          "meta": {
+            "server_elapsed_ms": 12.350049,
+            "segments_scanned": 9,
+            "segments_pruned": 91,
+            "shards_queried": 8
+          }
+        }
+      },
+      "cat_d_stress": {
+        "concurrency": 32,
+        "total_queries": 2000,
+        "ok_queries": 2000,
+        "error_queries": 0,
+        "error_rate_pct": 0.0,
+        "elapsed_secs": 0.633,
+        "qps": 3161.84,
+        "p50_ms": 7.1,
+        "p95_ms": 20.98,
+        "p99_ms": 28.51,
+        "max_ms": 52.36,
+        "peak_rss_mib": 0.0,
+        "oom_count": 0,
+        "error_samples": [],
+        "checks": {
+          "D1_sustained_qps": {
+            "value": 3161.84,
+            "unit": "qps",
+            "pass": true
+          },
+          "D2_tail_latency_ms": {
+            "p50": 7.1,
+            "p95": 20.98,
+            "p99": 28.51,
+            "pass": true
+          },
+          "D3_error_rate_pct": {
+            "value": 0.0,
+            "pass": true
+          },
+          "D4_peak_rss_mib_zero_oom": {
+            "value": 0.0,
+            "ooms": 0,
+            "pass": true
+          }
+        }
+      }
+    }
+  },
+  "pairwise_parity": {},
+  "tco": {
+    "pricing_model": {
+      "gcs_standard_usd_per_gb_mo": 0.02,
+      "ssd_pd_usd_per_gb_mo": 0.17,
+      "compute_vcpu_usd_mo": 30.84,
+      "compute_ram_gib_usd_mo": 4.13
+    },
+    "measured_storage": {
+      "traject_hot": {
+        "target": "traject_hot",
+        "label": "TrajectDB Hot SSD (8-Shard)",
+        "raw_gb": 345.98,
+        "stored_gb": 32.147,
+        "local_ssd_gb": 32.147,
+        "gcs_gb": 0.0,
+        "compression_ratio": 10.76,
+        "peak_rss_gib": 0.0,
+        "measured_storage_cost_usd_mo": 5.46,
+        "boot_time_secs": null,
+        "ingest_elapsed_secs": null
+      },
+      "ch_hot": {
+        "target": "ch_hot",
+        "label": "ClickHouse Hot SSD",
+        "raw_gb": 345.98,
+        "stored_gb": 46.042,
+        "local_ssd_gb": 46.042,
+        "gcs_gb": 0.0,
+        "compression_ratio": 7.51,
+        "peak_rss_gib": 0.0,
+        "measured_storage_cost_usd_mo": 7.83,
+        "boot_time_secs": null,
+        "ingest_elapsed_secs": null
+      },
+      "traject_cold": {
+        "target": "traject_cold",
+        "label": "TrajectDB Cold GCS (Stateless)",
+        "raw_gb": 345.98,
+        "stored_gb": 27.314,
+        "local_ssd_gb": 0.0,
+        "gcs_gb": 27.314,
+        "compression_ratio": 12.67,
+        "peak_rss_gib": 0.0,
+        "measured_storage_cost_usd_mo": 0.55,
+        "boot_time_secs": null,
+        "ingest_elapsed_secs": null
+      },
+      "ch_cold": {
+        "target": "ch_cold",
+        "label": "ClickHouse Cold GCS",
+        "raw_gb": 345.98,
+        "stored_gb": 114.063,
+        "local_ssd_gb": 0.0,
+        "gcs_gb": 114.063,
+        "compression_ratio": 3.03,
+        "peak_rss_gib": 0.0,
+        "measured_storage_cost_usd_mo": 2.28,
+        "boot_time_secs": null,
+        "ingest_elapsed_secs": null
+      }
+    },
+    "tco_projections": [
+      {
+        "tier": "10.34M Spans (Measured 200x)",
+        "mode": "Measured",
+        "raw_gb": 345.98,
+        "spans": 10341400,
+        "engines": {
+          "traject_hot": {
+            "stored_gb": 32.15,
+            "ssd_gb": 32.15,
+            "gcs_gb": 0.0,
+            "storage_cost_usd_mo": 5.47,
+            "est_vcpus": 16,
+            "est_ram_gib": 64,
+            "compute_cost_usd_mo": 757.92,
+            "total_tco_usd_mo": 763.38
+          },
+          "ch_hot": {
+            "stored_gb": 46.07,
+            "ssd_gb": 46.07,
+            "gcs_gb": 0.0,
+            "storage_cost_usd_mo": 7.83,
+            "est_vcpus": 16,
+            "est_ram_gib": 64,
+            "compute_cost_usd_mo": 757.92,
+            "total_tco_usd_mo": 765.75
+          },
+          "traject_cold": {
+            "stored_gb": 27.31,
+            "ssd_gb": 0.0,
+            "gcs_gb": 27.31,
+            "storage_cost_usd_mo": 0.55,
+            "est_vcpus": 8,
+            "est_ram_gib": 16,
+            "compute_cost_usd_mo": 312.85,
+            "total_tco_usd_mo": 313.39
+          },
+          "ch_cold": {
+            "stored_gb": 114.18,
+            "ssd_gb": 0.0,
+            "gcs_gb": 114.18,
+            "storage_cost_usd_mo": 2.28,
+            "est_vcpus": 16,
+            "est_ram_gib": 64,
+            "compute_cost_usd_mo": 757.92,
+            "total_tco_usd_mo": 760.2
+          }
+        }
+      },
+      {
+        "tier": "200M Spans (~4 TB Raw)",
+        "mode": "Linearly Projected",
+        "raw_gb": 4000.0,
+        "spans": 200000000,
+        "engines": {
+          "traject_hot": {
+            "stored_gb": 371.75,
+            "ssd_gb": 371.75,
+            "gcs_gb": 0.0,
+            "storage_cost_usd_mo": 63.2,
+            "est_vcpus": 16,
+            "est_ram_gib": 64,
+            "compute_cost_usd_mo": 757.92,
+            "total_tco_usd_mo": 821.11
+          },
+          "ch_hot": {
+            "stored_gb": 532.62,
+            "ssd_gb": 532.62,
+            "gcs_gb": 0.0,
+            "storage_cost_usd_mo": 90.55,
+            "est_vcpus": 32,
+            "est_ram_gib": 128,
+            "compute_cost_usd_mo": 1515.83,
+            "total_tco_usd_mo": 1606.38
+          },
+          "traject_cold": {
+            "stored_gb": 315.71,
+            "ssd_gb": 0.0,
+            "gcs_gb": 315.71,
+            "storage_cost_usd_mo": 6.31,
+            "est_vcpus": 8,
+            "est_ram_gib": 16,
+            "compute_cost_usd_mo": 312.85,
+            "total_tco_usd_mo": 319.16
+          },
+          "ch_cold": {
+            "stored_gb": 1320.13,
+            "ssd_gb": 0.0,
+            "gcs_gb": 1320.13,
+            "storage_cost_usd_mo": 26.4,
+            "est_vcpus": 64,
+            "est_ram_gib": 256,
+            "compute_cost_usd_mo": 3031.66,
+            "total_tco_usd_mo": 3058.06
+          }
+        }
+      },
+      {
+        "tier": "1B Spans (~20 TB Raw)",
+        "mode": "Linearly Projected",
+        "raw_gb": 20000.0,
+        "spans": 1000000000,
+        "engines": {
+          "traject_hot": {
+            "stored_gb": 1858.74,
+            "ssd_gb": 1858.74,
+            "gcs_gb": 0.0,
+            "storage_cost_usd_mo": 315.99,
+            "est_vcpus": 40,
+            "est_ram_gib": 160,
+            "compute_cost_usd_mo": 1894.79,
+            "total_tco_usd_mo": 2210.77
+          },
+          "ch_hot": {
+            "stored_gb": 2663.12,
+            "ssd_gb": 2663.12,
+            "gcs_gb": 0.0,
+            "storage_cost_usd_mo": 452.73,
+            "est_vcpus": 128,
+            "est_ram_gib": 512,
+            "compute_cost_usd_mo": 6063.32,
+            "total_tco_usd_mo": 6516.05
+          },
+          "traject_cold": {
+            "stored_gb": 1578.53,
+            "ssd_gb": 0.0,
+            "gcs_gb": 1578.53,
+            "storage_cost_usd_mo": 31.57,
+            "est_vcpus": 24,
+            "est_ram_gib": 48,
+            "compute_cost_usd_mo": 938.55,
+            "total_tco_usd_mo": 970.12
+          },
+          "ch_cold": {
+            "stored_gb": 6600.66,
+            "ssd_gb": 0.0,
+            "gcs_gb": 6600.66,
+            "storage_cost_usd_mo": 132.01,
+            "est_vcpus": 304,
+            "est_ram_gib": 1216,
+            "compute_cost_usd_mo": 14400.39,
+            "total_tco_usd_mo": 14532.4
+          }
+        }
+      },
+      {
+        "tier": "10 TB Raw (~360M Spans)",
+        "mode": "Linearly Projected",
+        "raw_gb": 10000.0,
+        "spans": 298902525,
+        "engines": {
+          "traject_hot": {
+            "stored_gb": 929.37,
+            "ssd_gb": 929.37,
+            "gcs_gb": 0.0,
+            "storage_cost_usd_mo": 157.99,
+            "est_vcpus": 24,
+            "est_ram_gib": 96,
+            "compute_cost_usd_mo": 1136.87,
+            "total_tco_usd_mo": 1294.87
+          },
+          "ch_hot": {
+            "stored_gb": 1331.56,
+            "ssd_gb": 1331.56,
+            "gcs_gb": 0.0,
+            "storage_cost_usd_mo": 226.36,
+            "est_vcpus": 64,
+            "est_ram_gib": 256,
+            "compute_cost_usd_mo": 3031.66,
+            "total_tco_usd_mo": 3258.03
+          },
+          "traject_cold": {
+            "stored_gb": 789.27,
+            "ssd_gb": 0.0,
+            "gcs_gb": 789.27,
+            "storage_cost_usd_mo": 15.79,
+            "est_vcpus": 16,
+            "est_ram_gib": 32,
+            "compute_cost_usd_mo": 625.7,
+            "total_tco_usd_mo": 641.48
+          },
+          "ch_cold": {
+            "stored_gb": 3300.33,
+            "ssd_gb": 0.0,
+            "gcs_gb": 3300.33,
+            "storage_cost_usd_mo": 66.01,
+            "est_vcpus": 160,
+            "est_ram_gib": 640,
+            "compute_cost_usd_mo": 7579.15,
+            "total_tco_usd_mo": 7645.16
+          }
+        }
+      },
+      {
+        "tier": "100 TB Raw (~3.6B Spans)",
+        "mode": "Linearly Projected",
+        "raw_gb": 100000.0,
+        "spans": 2989025259,
+        "engines": {
+          "traject_hot": {
+            "stored_gb": 9293.68,
+            "ssd_gb": 9293.68,
+            "gcs_gb": 0.0,
+            "storage_cost_usd_mo": 1579.93,
+            "est_vcpus": 192,
+            "est_ram_gib": 768,
+            "compute_cost_usd_mo": 9094.98,
+            "total_tco_usd_mo": 10674.91
+          },
+          "ch_hot": {
+            "stored_gb": 13315.58,
+            "ssd_gb": 13315.58,
+            "gcs_gb": 0.0,
+            "storage_cost_usd_mo": 2263.65,
+            "est_vcpus": 624,
+            "est_ram_gib": 2496,
+            "compute_cost_usd_mo": 29558.69,
+            "total_tco_usd_mo": 31822.34
+          },
+          "traject_cold": {
+            "stored_gb": 7892.66,
+            "ssd_gb": 0.0,
+            "gcs_gb": 7892.66,
+            "storage_cost_usd_mo": 157.85,
+            "est_vcpus": 112,
+            "est_ram_gib": 224,
+            "compute_cost_usd_mo": 4379.88,
+            "total_tco_usd_mo": 4537.74
+          },
+          "ch_cold": {
+            "stored_gb": 33003.3,
+            "ssd_gb": 0.0,
+            "gcs_gb": 33003.3,
+            "storage_cost_usd_mo": 660.07,
+            "est_vcpus": 1520,
+            "est_ram_gib": 6080,
+            "compute_cost_usd_mo": 72001.94,
+            "total_tco_usd_mo": 72662.01
+          }
+        }
+      },
+      {
+        "tier": "1 PB Raw (~36B Spans)",
+        "mode": "Linearly Projected",
+        "raw_gb": 1000000.0,
+        "spans": 29890252598,
+        "engines": {
+          "traject_hot": {
+            "stored_gb": 92936.8,
+            "ssd_gb": 92936.8,
+            "gcs_gb": 0.0,
+            "storage_cost_usd_mo": 15799.26,
+            "est_vcpus": 1864,
+            "est_ram_gib": 7456,
+            "compute_cost_usd_mo": 88297.12,
+            "total_tco_usd_mo": 104096.38
+          },
+          "ch_hot": {
+            "stored_gb": 133155.79,
+            "ssd_gb": 133155.79,
+            "gcs_gb": 0.0,
+            "storage_cost_usd_mo": 22636.48,
+            "est_vcpus": 6096,
+            "est_ram_gib": 24384,
+            "compute_cost_usd_mo": 288765.69,
+            "total_tco_usd_mo": 311402.18
+          },
+          "traject_cold": {
+            "stored_gb": 78926.6,
+            "ssd_gb": 0.0,
+            "gcs_gb": 78926.6,
+            "storage_cost_usd_mo": 1578.53,
+            "est_vcpus": 1056,
+            "est_ram_gib": 2112,
+            "compute_cost_usd_mo": 41296.04,
+            "total_tco_usd_mo": 42874.57
+          },
+          "ch_cold": {
+            "stored_gb": 330033.0,
+            "ssd_gb": 0.0,
+            "gcs_gb": 330033.0,
+            "storage_cost_usd_mo": 6600.66,
+            "est_vcpus": 15088,
+            "est_ram_gib": 60352,
+            "compute_cost_usd_mo": 714714.03,
+            "total_tco_usd_mo": 721314.69
+          }
+        }
+      }
+    ],
+    "linear_scaling_curve": [
+      {
+        "scale": "1x (Baseline)",
+        "status": "Measured",
+        "spans": 51707,
+        "raw_gb": 10.95,
+        "shards": 1,
+        "traject_stored_gb": 0.46,
+        "traject_ratio": 23.8,
+        "notes": "Single-node real-workload reference snapshot"
+      },
+      {
+        "scale": "20x (Distributed)",
+        "status": "Measured",
+        "spans": 1000000,
+        "raw_gb": 173.7,
+        "shards": 4,
+        "traject_stored_gb": 7.6,
+        "traject_ratio": 22.9,
+        "notes": "4-shard distributed cluster + GCS publish"
+      },
+      {
+        "scale": "200x (This Run)",
+        "status": "Measured",
+        "spans": 10341400,
+        "raw_gb": 345.98,
+        "shards": 8,
+        "traject_stored_gb": 32.147,
+        "traject_ratio": 10.76,
+        "traject_hot_p50_ms": null,
+        "traject_cold_p50_ms": 0.24,
+        "notes": "8-shard Multi-Agent + 20 Monster Traces (250k spans/trace) vs ClickHouse Hot & Cold"
+      },
+      {
+        "scale": "10 TB Raw",
+        "status": "Linearly Projected",
+        "spans": 298902525,
+        "raw_gb": 10000.0,
+        "shards": 232,
+        "traject_stored_gb": 929.4,
+        "traject_ratio": 10.76,
+        "notes": "Derived linearly from measured 200x ratio (10.76x) & per-shard footprint"
+      },
+      {
+        "scale": "100 TB Raw",
+        "status": "Linearly Projected",
+        "spans": 2989025259,
+        "raw_gb": 100000.0,
+        "shards": 2313,
+        "traject_stored_gb": 9293.7,
+        "traject_ratio": 10.76,
+        "notes": "Derived linearly from measured 200x ratio (10.76x) & per-shard footprint"
+      },
+      {
+        "scale": "1 PB Raw",
+        "status": "Linearly Projected",
+        "spans": 29890252598,
+        "raw_gb": 1000000.0,
+        "shards": 23123,
+        "traject_stored_gb": 92936.8,
+        "traject_ratio": 10.76,
+        "notes": "Derived linearly from measured 200x ratio (10.76x) & per-shard footprint"
+      }
+    ]
+  }
+}

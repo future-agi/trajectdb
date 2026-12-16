@@ -1,0 +1,22 @@
+--- tasks/task-19362.log lines 20-40 ---
++ "flate2",
+  "getrandom 0.2.17",
+  "hkdf",
+  "parquet",
+=== Building Edge WASM ===
+   Compiling trajectdb v1.12.0 (<local-repo-dir>)
+    Finished `edge` profile [optimized] target(s) in 5.66s
+WASM_RAW_BYTES=595604 (581.6 KiB)
+WASM_GZIP_BYTES=218488 (213.4 KiB)
+dc7a2fc85431248aee1d4830b5cdba95e90bcf76b4492cc7eea09ee20b7da658  sdk/wasm/trajectdb.wasm
+dc7a2fc85431248aee1d4830b5cdba95e90bcf76b4492cc7eea09ee20b7da658  docs/playground/trajectdb.wasm
+=== TrajectDB WASM Playground E2E Verification ===
+[PASS] 0. WASM binary budget: raw=595604 B (581.6 KiB <= 620 KiB), gzip=219886 B (214.7 KiB <= 215 KiB), version=1.12.0-edge
+[PASS] 1. Merkle prefix dedup & KV-cache cliff: 20-turn dedup=19.10x, KV reuse=90.9%, cliff detected on sp_021_cliff (0% reuse)
+[PASS] 2. Universal 6-modality dedup: overall=20.65x (232125 B -> 11239 B), chunks=57/91, vecs=7/11, frames=12 (51.3x), sensors=40 (1.9x)
+[PASS] 3. Embedded SQL: GROUP BY model (3 groups, 21 spans), WHERE status='error' (2 rows), sensors (2 modalities), active memories (2)
+[PASS] 4. Hybrid RRF & Bi-Temporal Memory: top_hybrid=doc_merkle_kv (0.0328), top_vec=doc_robotics_imu, recall(t=1500)=[mem_runtime_old,mem_sync_rule], recall(t=2800)=[mem_runtime_new,mem_sync_rule] (2 graph edges)
+[PASS] 5. .tedge.wal crash recovery & EDGE_VERSION=2 checkpoint: replayed=5/5 frames, healed=17 B torn tail, 0 lost spans, stale replay after checkpoint=0 frames / 0 duplicates
+[PASS] 6. BLAKE3 Merkle delta sync: delta=4827 B vs full NDJSON=66620 B (92.75% bandwidth saved > 90%), chunks_inserted=5, exact convergence=22 spans & identical Merkle heads
+[PASS] 7. Prolly-Tree O(d log N) reconciliation: items=3012, height=4, summary=383 B, handshake=47713 B vs manifest=147548 B (67.7% smaller, 4 rounds), exact root convergence (incl. duplicate span_id, post-sync rounds=1)
+[PASS] 8. On-Device FWHT 4-Bit RaBitQ (600x128d): Recall@10=99.2% (reloaded=99.2% >= 97%), avg=0.42 ms/query in WASM

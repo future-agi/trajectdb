@@ -1,0 +1,18 @@
+================================================================================
+ TrajectDB Edge (.tedge + .tedge.wal) vs SQLite (WAL) — Head-to-Head Benchmark
+ Workload: 50-turn chat | 200 RAG docs | 1000x128d vectors | 5000x16ch sensors
+================================================================================
+Metric                             |     TrajectDB Edge |        SQLite 3.45.1
+-----------------------------------+--------------------+---------------------
+On-disk DB size (compacted)        |           458.3 KiB |         3204.0 KiB (7.0x)
+Per-turn WAL commit (avg)          |            30.6 us |              53.7 us
+Per-turn WAL commit (p95)          |            48.4 us |              71.0 us
+Incremental sync (turn 50)         |          1748 B |         337937 B (NDJSON)
+Merkle delta bandwidth savings     |             99.5% |  N/A (full row sync)
+Vector top-10 search (1000x128d)   |           171.7 us |           16921.7 us
+Hybrid BM25+Vector RRF search      |           271.3 us |  N/A (no native RRF)
+SQL GROUP BY (spans)               |           200.1 us |             151.5 us
+--------------------------------------------------------------------------------
+Universal 6-modality dedup ratio: 6.68x (logical 2342.5 KiB -> stored 350.5 KiB)
+Checkpoint compacted WAL 1438.6 KiB -> .tedge 458.3 KiB (6270 frames cleared)
+Verification: vec_top1=v_0 | hybrid_hits=10 | sql_groups=2

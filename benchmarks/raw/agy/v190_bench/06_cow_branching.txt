@@ -1,0 +1,30 @@
+==========================================================================
+ TrajectDB v1.9.0 Track 6 — Zero-Copy CoW Data Branching Benchmark
+ Dataset: 1000 immutable segments (100000000 spans metadata)
+==========================================================================
+
+[1] Zero-Copy `create_branch` (500 forks x 1000 segments / 100M spans):
+    P50 latency      : 22.13 µs
+    P95 latency      : 27.50 µs
+    P99 latency      : 38.18 µs  (target: < 1000 µs)
+    Max latency      : 63.21 µs
+    Segment bytes cp : 0 B  (0 B immutable data copied!)
+    KMS TAE3 flush   : 41.58 ms (520 branches, 2184.4 KiB encrypted catalog.json)
+
+[2] 100 Concurrent Branch Forks (10 threads x 10 forks, 1,000 segs each):
+    Total wall time  : 4.22 ms (23701 forks/sec)
+    Per-fork P50     : 32.05 µs
+    Per-fork P99     : 2905.95 µs
+    Verified refcnt  : 100 active pins on every segment 1..=1000
+    Drop all 100     : 2.26 ms (exact 1000/1000 segments GC-unpinned on last drop)
+
+[3] `diff_branches` Over 50000 Relabeled Eval Scores:
+    P50 latency      : 47.83 ms (min 43.32 ms, 1045310 evals/sec)
+    Metric delta     : accuracy 0.8100 -> 0.8900 (+0.0800), shared_segs=1000
+
+[4] Atomic `merge_branch` Latency:
+    50,000 evals clean merge    : 223.02 ms (224194 evals/sec)
+    1,000-span conflict abort   : 2.46 ms (FailOnConflict, 0 partial mutations)
+    1,000-span SourceWins merge : 3.00 ms (1,000 conflicts resolved atomically)
+
+ALL BENCHMARK ASSERTIONS PASSED!

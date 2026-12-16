@@ -1,0 +1,285 @@
+External IP address was not found; defaulting to using IAP tunneling.
+=== 1. Linux Release Build (trajectdb + bench_v112_sql_hotpath) ===
+   Compiling cfg-if v1.0.5
+   Compiling libc v0.2.191
+   Compiling version_check v0.9.5
+   Compiling typenum v1.20.1
+   Compiling shlex v2.0.1
+   Compiling find-msvc-tools v0.1.16
+   Compiling autocfg v1.5.1
+   Compiling libm v0.2.16
+   Compiling proc-macro2 v1.0.107
+   Compiling unicode-ident v1.0.27
+   Compiling quote v1.0.47
+   Compiling zerocopy v0.8.66
+   Compiling subtle v2.6.1
+   Compiling getrandom v0.4.3
+   Compiling bytes v1.12.2
+   Compiling pkg-config v0.3.34
+   Compiling once_cell v1.21.4
+   Compiling iana-time-zone v0.1.65
+   Compiling arrow-schema v60.2.0
+   Compiling semver v1.0.28
+   Compiling hashbrown v0.17.2
+   Compiling cpufeatures v0.2.17
+   Compiling zeroize v1.9.2
+   Compiling untrusted v0.9.0
+   Compiling zstd-safe v8.4.0
+   Compiling bitflags v2.13.2
+   Compiling opaque-debug v0.3.1
+   Compiling snap v1.1.2
+   Compiling zlib-rs v0.6.9
+   Compiling rustls v0.23.46
+   Compiling seq-macro v0.3.6
+   Compiling num-conv v0.2.2
+   Compiling powerfmt v0.2.1
+   Compiling twox-hash v2.1.5
+   Compiling deranged v0.5.9
+   Compiling base64 v0.23.1
+   Compiling rustls-pki-types v1.16.0
+   Compiling time-core v0.1.9
+   Compiling rustc_version v0.4.1
+   Compiling base64 v0.22.1
+   Compiling generic-array v0.14.7
+   Compiling ahash v0.8.15
+   Compiling num-traits v0.2.19
+   Compiling flatbuffers v25.12.19
+   Compiling pem v3.0.6
+   Compiling block-buffer v0.10.4
+   Compiling inout v0.1.4
+   Compiling syn v2.0.119
+   Compiling time v0.3.55
+   Compiling jobserver v0.1.35
+   Compiling getrandom v0.2.17
+   Compiling rand_core v0.6.4
+   Compiling cc v1.12.0
+   Compiling crypto-common v0.1.7
+   Compiling universal-hash v0.5.1
+   Compiling digest v0.10.7
+   Compiling cipher v0.4.4
+   Compiling aead v0.5.2
+   Compiling polyval v0.6.2
+   Compiling hmac v0.12.1
+   Compiling sha2 v0.10.9
+   Compiling ghash v0.5.1
+   Compiling ctr v0.9.2
+   Compiling aes v0.8.4
+   Compiling yasna v0.5.2
+   Compiling hkdf v0.12.4
+   Compiling num-integer v0.1.47
+   Compiling chrono v0.4.45
+   Compiling num-complex v0.4.6
+   Compiling aes-gcm v0.10.3
+   Compiling num-bigint v0.5.1
+   Compiling ring v0.17.14
+   Compiling zstd-sys v2.2.0+zstd.1.6.0
+   Compiling flate2 v1.1.11
+   Compiling zerocopy-derive v0.8.66
+   Compiling half v2.7.1
+   Compiling arrow-buffer v60.2.0
+   Compiling rustls-webpki v0.103.17
+   Compiling rcgen v0.13.2
+   Compiling arrow-data v60.2.0
+   Compiling arrow-array v60.2.0
+   Compiling zstd v0.14.5
+   Compiling arrow-cmp v60.2.0
+   Compiling arrow-select v60.2.0
+   Compiling arrow-ipc v60.2.0
+   Compiling parquet v60.2.0
+   Compiling trajectdb v1.12.0 (/tmp/tdb_v112)
+    Finished `release` profile [optimized] target(s) in 13m 53s
+=== 2. bench_v112_sql_hotpath (1,000,000 rows) ===
+=== TrajectDB v1.12.0 `.ctseg` SQL Hot-Path Benchmark (1000000 rows) ===
+Ingest:  1632.4 ms (612580 rows/s) | Raw NDJSON: 235.25 MiB
+Compact: 965.4 ms (segs=1, rows 1000000 -> 1000000) | .ctseg on disk: 12.59 MiB (18.68x vs NDJSON)
+TPC-H Q06 (FDBP sorted prune + late mat): cold=5.39 ms | warm=2.23 ms | hits=Int(17929) rev=Float(17729589.2525)
+TPC-H Q01 (6 aggs, 6 groups):            cold=10.27 ms | warm=11.76 ms
+O(1) Fast Paths: MIN/MAX/COUNT=4.0 us ([Int(1000000), Int(1), Int(250000)]) | COUNT(DISTINCT l_shipdate)=172.7 us ([Int(2352)])
+Streaming Join Probe (streamed=true): 11.35 ms | matched=35715 rows
+CLOCK-LRU Block Cache: hits=36, misses=32, used=1.29 MiB, entries=3
+=== 3. ClickBench 1M (TrajectDB v1.12.0) ===
+[clickbench] Generating 1,000,000 deterministic ClickBench rows -> /tmp/trajectdb_clickbench_j0z_87yu/hits.ndjson ...
+[clickbench] Generated 396.69 MB raw NDJSON in 5.58s
+
+=== ClickBench Storage & Ingest Summary ===
+  trajectdb   : stored=  24.15 MB (16.43x vs raw)  ingest=  4.65s (215,100 rows/s)
+
+=== ClickBench 20-Query Head-to-Head (ms) ===
+ID   | TDB_cold TDB_warm
+------------------------
+Q00  |     0.73     0.41
+Q01  |     2.02     0.40
+Q02  |     5.02     0.41
+Q03  |     2.16     0.48
+Q04  |     1.84     0.44
+Q05  |     2.68     0.43
+Q06  |     0.42     0.38
+Q07  |     3.00     0.44
+Q08  |    18.68     0.43
+Q09  |    29.28     0.47
+Q10  |    17.04     0.45
+Q11  |     6.82     0.43
+Q12  |    17.92     0.41
+Q13  |    11.83     0.46
+Q14  |     2.82     0.40
+Q15  |    16.82     0.46
+Q16  |     7.68     0.46
+Q17  |     8.40     0.46
+Q18  |     7.16     0.47
+Q19  |    26.17     0.58
+
+=== ClickBench Aggregates ===
+{
+  "trajectdb": {
+    "stored_bytes": 24149847,
+    "compression_ratio": 16.43,
+    "ingest_secs": 4.649,
+    "cold_p50_ms": 6.99,
+    "cold_mean_ms": 9.42,
+    "warm_p50_ms": 0.44,
+    "warm_mean_ms": 0.44
+  }
+}
+[clickbench] Wrote report to /tmp/tdb_v112/clickbench_v112_final.json
+=== 4. TPC-H SF 1.0 (TrajectDB v1.12.0) ===
+[tpch] Generated sf=1.0: orders=150,000, lineitem=599,998, customer=15,000, part=20,000
+
+=== TPC-H 8-Query Multi-Table Join & Aggregation Results (ms) ===
+ID   | TDB_cold TDB_warm
+------------------------
+Q01  |     9.62     0.57
+Q03  |    11.28     0.57
+Q05  |     6.76     0.53
+Q06  |     2.99     0.43
+Q10  |    11.38     0.52
+Q12  |    11.00     0.57
+Q14  |     5.51     0.46
+Q19  |     5.66     0.52
+[tpch] Wrote report to /tmp/tdb_v112/tpch_v112_final.json
+=== 5. Linux DST + Track 1 Smoke ===
+   Compiling cfg-if v1.0.5
+   Compiling libc v0.2.191
+   Compiling version_check v0.9.5
+   Compiling typenum v1.20.1
+   Compiling shlex v2.0.1
+   Compiling find-msvc-tools v0.1.16
+   Compiling autocfg v1.5.1
+   Compiling libm v0.2.16
+   Compiling proc-macro2 v1.0.107
+   Compiling quote v1.0.47
+   Compiling unicode-ident v1.0.27
+   Compiling zerocopy v0.8.66
+   Compiling subtle v2.6.1
+   Compiling getrandom v0.4.3
+   Compiling bytes v1.12.2
+   Compiling once_cell v1.21.4
+   Compiling pkg-config v0.3.34
+   Compiling iana-time-zone v0.1.65
+   Compiling arrow-schema v60.2.0
+   Compiling semver v1.0.28
+   Compiling cpufeatures v0.2.17
+   Compiling hashbrown v0.17.2
+   Compiling zstd-safe v8.4.0
+   Compiling zeroize v1.9.2
+   Compiling untrusted v0.9.0
+   Compiling bitflags v2.13.2
+   Compiling snap v1.1.2
+   Compiling opaque-debug v0.3.1
+   Compiling rustls v0.23.46
+   Compiling zlib-rs v0.6.9
+   Compiling seq-macro v0.3.6
+   Compiling twox-hash v2.1.5
+   Compiling base64 v0.23.1
+   Compiling num-conv v0.2.2
+   Compiling powerfmt v0.2.1
+   Compiling deranged v0.5.9
+   Compiling time-core v0.1.9
+   Compiling base64 v0.22.1
+   Compiling rustls-pki-types v1.16.0
+   Compiling rustc_version v0.4.1
+   Compiling generic-array v0.14.7
+   Compiling ahash v0.8.15
+   Compiling num-traits v0.2.19
+   Compiling pem v3.0.6
+   Compiling flatbuffers v25.12.19
+   Compiling syn v2.0.119
+   Compiling time v0.3.55
+   Compiling jobserver v0.1.35
+   Compiling block-buffer v0.10.4
+   Compiling inout v0.1.4
+   Compiling getrandom v0.2.17
+   Compiling rand_core v0.6.4
+   Compiling cc v1.12.0
+   Compiling crypto-common v0.1.7
+   Compiling universal-hash v0.5.1
+   Compiling digest v0.10.7
+   Compiling cipher v0.4.4
+   Compiling aead v0.5.2
+   Compiling polyval v0.6.2
+   Compiling hmac v0.12.1
+   Compiling sha2 v0.10.9
+   Compiling ctr v0.9.2
+   Compiling aes v0.8.4
+   Compiling ghash v0.5.1
+   Compiling num-integer v0.1.47
+   Compiling num-complex v0.4.6
+   Compiling chrono v0.4.45
+   Compiling hkdf v0.12.4
+   Compiling yasna v0.5.2
+   Compiling num-bigint v0.5.1
+   Compiling aes-gcm v0.10.3
+   Compiling ring v0.17.14
+   Compiling zstd-sys v2.2.0+zstd.1.6.0
+   Compiling zerocopy-derive v0.8.66
+   Compiling flate2 v1.1.11
+   Compiling rustls-webpki v0.103.17
+   Compiling rcgen v0.13.2
+   Compiling zstd v0.14.5
+   Compiling half v2.7.1
+   Compiling arrow-buffer v60.2.0
+   Compiling arrow-data v60.2.0
+   Compiling arrow-array v60.2.0
+   Compiling arrow-cmp v60.2.0
+   Compiling arrow-select v60.2.0
+   Compiling arrow-ipc v60.2.0
+   Compiling parquet v60.2.0
+   Compiling trajectdb v1.12.0 (/tmp/tdb_v112)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 2m 03s
+     Running tests/dst_fault_injection.rs (target/debug/build/trajectdb/f18e5336175ff229/out/dst_fault_injection-f18e5336175ff229)
+
+running 3 tests
+test test_dst_crash_at_every_write_and_gdpr_no_resurrection ... ok
+test test_dst_s3_primary_cas_races_transient_errors_and_bitrot ... ok
+test test_dst_raft_120_seeds_partitions_drops_reordering_snapshots ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 11.20s
+
+     Running tests/e2e_v112_redteam_fix_track1.rs (target/debug/build/trajectdb/c8cfe2b7b055d539/out/e2e_v112_redteam_fix_track1-c8cfe2b7b055d539)
+
+running 9 tests
+test test_rt1_p0_4_ctseg_unbounded_dir_and_offset_overflow_rejected ... ok
+test test_rt1_p1_2_zdf3_uncapped_tile_rows_oom_and_crc_propagation ... ok
+test test_rt1_p0_5_remote_prefix_confinement_tde_enforcement_and_sniff_error ... ok
+test test_rt1_p0_6_crypto_shredded_named_key_count_col_no_o1_bypass ... ok
+test test_rt1_p1_5_scan_segment_tiles_for_join_prevalidates_before_streaming_seg0 ... ok
+test test_rt1_p1_1_p1_4_rt2_p0_5_cache_invalidation_offlock_and_two_phase_monotonic_refresh ... ok
+test test_rt1_p1_3_single_segment_mergetree_optimize_final_reclaims_dropped_cols ... ok
+test test_rt1_p0_3_and_rt2_p0_3_remote_publish_collision_drop_recreate_tde_and_manifest_nonce ... ok
+test test_rt1_p0_1_malformed_fdbp_empty_dict_and_lying_bp128_zonemap ... ok
+
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.10s
+
+
+running 7 tests
+     Running tests/e2e_v112_sql_hotpath_moat.rs (target/debug/build/trajectdb/ddbe3c5b6e6f5ade/out/e2e_v112_sql_hotpath_moat-ddbe3c5b6e6f5ade)
+test test_05_scoped_worker_pool_panic_reentrancy_and_concurrency ... ok
+test test_01_bp128_view_alp_raw_decoded_u64_and_compressed_str_morsel_parity ... ok
+test test_04_two_phase_late_mat_o1_fast_paths_and_vectorized_128_agg_kernels ... ok
+test test_03_mergetree_order_by_sort_on_compact_and_fdbp_tile_pruning ... ok
+test test_06_clock_lru_block_cache_tde_safety_eviction_and_invalidation ... ok
+test test_07_streaming_join_probe_and_remote_object_store_lazy_range_get_fagi_p01 ... ok
+test test_02_ctseg_tags_9_to_13_legacy_compat_tde_named_key_and_crypto_shred ... ok
+
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.73s
+
+=== Final 32-vCPU Linux Benchmarks Complete ===

@@ -1,8 +1,13 @@
-//! TRA-24: the brand-asset generator must not publish the retracted ClickHouse cold figures.
+//! TRA-24: the brand-asset generator must not hard-code the ClickHouse cold figures.
 //!
-//! The published 114.06 GB ClickHouse cold size, its raw-bucket 3.03x ratio and the 4.18x
-//! cold ratio built on it were retracted. The generator needs Pillow, so this check reads the
-//! script source instead of running it.
+//! The 114.06 GB ClickHouse cold size and its 3.03x ratio are backed by raw reports under
+//! benchmarks/raw/agy/: scale_200x_vs_clickhouse/report_200x.json (114.061 GB),
+//! v130_bench/r4_v4/report_200x.json and v140_bench/final/report_200x_v140_merged.json
+//! (114.063 GB). The 4.18x cold ratio is computed from the 27.31 GB TrajectDB and 114.06 GB
+//! ClickHouse cold sizes in the last two reports; no report records it. In the v1.4.0 run the
+//! ClickHouse sizes are constant byte overrides (v140_bench/run_v140_bench.sh). This test checks
+//! that the generator source does not contain these figures. The generator needs Pillow, so
+//! this check reads the script source instead of running it.
 
 use std::path::PathBuf;
 use std::process::Command;
@@ -12,7 +17,7 @@ const SCRIPT: &str = include_str!("../scripts/generate_brand_assets.py");
 #[test]
 fn brand_assets_do_not_rebuild_the_retracted_clickhouse_cold_figures() {
     for retracted in [
-        // `--bench-json` fallback that rebuilt about 4.18x from the retracted 3.03x ratio.
+        // `--bench-json` fallback that rebuilt about 4.18x from a hard-coded 3.03x ratio.
         "or 3.03",
         // Default callout that rendered as "1.00x Smaller cold GCS footprint".
         "\"cold_size_ratio\": 1.0",
@@ -23,8 +28,8 @@ fn brand_assets_do_not_rebuild_the_retracted_clickhouse_cold_figures() {
         "114.06",
         "4.18×",
         "4.18x",
-        // Architecture diagram: the 3.0x low end is the retracted ClickHouse cold ratio, and the
-        // 4x low end of the cost multiple is the retracted 4.18x cold ratio.
+        // Architecture diagram: the 3.0x low end is the hard-coded ClickHouse cold ratio, and the
+        // 4x low end of the cost multiple is the hard-coded 4.18x cold ratio.
         "3.0×–7.5×",
         "4–14× higher TCO",
         // Default proof line: cached TrajectDB cold QPS over uncached ClickHouse cold QPS.

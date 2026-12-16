@@ -1,0 +1,36 @@
+=== TrajectDB v1.7.0 Factorized Homomorphic Merkle-DAG Query Algebra Benchmark ===
+Config: trajectories=50000, turns=40, trees=250, gpu_replicas=8
+Corpus: 2000000 logical turns (1225.46 MB) -> 57500 unique Merkle nodes (19.13 MB) | 34.8x node compression, 64.1x byte compression
+Build:  FactorizedMerkleDag=131.6 ms | Flat Materialized Corpus=756.8 ms
+
+Operator                           |   Flat (ms) | DAG 1T (ms) | DAG MT (ms) |  Speedup (1T/MT) | Exact Parity      
+------------------------------------------------------------------------------------------------------------------
+1a. Multi-Pattern Semiring (6x)    |     6935.55 |      102.74 |       15.38 |    67.5x / 451.1x | 100% (3864 hits)
+1b. PII & Secrets Semiring (6x)    |     4677.89 |       75.08 |       12.35 |    62.3x / 378.7x | 100% (4120 hits)
+2. Full-History Exact BM25         |     3179.36 |       49.30 |        8.55 |    64.5x / 371.9x | max d=0.0e0
+3. Causal Failure-Fork Discovery   |     2757.20 |        3.44 |        3.44 |   801.0x / 801.0x | 5/5 forks exact
+4. Counterfactual KV & GPU Router  |     2526.79 |       94.05 |       94.05 |    26.9x /  26.9x | 100% exact tokens
+
+PII/Secret Semiring Breakdown:
+  - api_key     :   1364 affected trajectories from  12 unique root-cause nodes
+  - email       :   2000 affected trajectories from  10 unique root-cause nodes
+  - ssn         :    260 affected trajectories from   5 unique root-cause nodes
+  - credit_card :    336 affected trajectories from   7 unique root-cause nodes
+  - jwt         :    130 affected trajectories from   5 unique root-cause nodes
+  - private_key :     78 affected trajectories from   3 unique root-cause nodes
+
+Top Causal Failure-Fork Findings (Zero LLM calls):
+  #1: depth=11 fail=85.4% (parent=25.0%, lift=+60.4%, RR=3.42x) chi2=123.0 MI=0.421b wasted=$1.84 hash=edb972298e61.. preview="[tree=007 branch=3 turn=10] tool_exec=legacy_billing_sql_v1_timeout deadlock_retry_exhausted"
+  #2: depth=11 fail=89.6% (parent=28.5%, lift=+61.1%, RR=3.14x) chi2=115.6 MI=0.409b wasted=$1.93 hash=cf27fc51ab3c.. preview="[tree=148 branch=3 turn=10] tool_exec=legacy_billing_sql_v1_timeout deadlock_retry_exhausted"
+  #3: depth=11 fail=75.0% (parent=21.0%, lift=+54.0%, RR=3.57x) chi2=111.0 MI=0.364b wasted=$1.62 hash=f20da3b89b01.. preview="[tree=101 branch=3 turn=10] tool_exec=legacy_billing_sql_v1_timeout deadlock_retry_exhausted"
+  #4: depth=11 fail=81.2% (parent=25.0%, lift=+56.2%, RR=3.25x) chi2=106.6 MI=0.359b wasted=$1.75 hash=3f030d75a769.. preview="[tree=195 branch=3 turn=10] tool_exec=legacy_billing_sql_v1_timeout deadlock_retry_exhausted"
+  #5: depth=11 fail=79.2% (parent=25.0%, lift=+54.2%, RR=3.17x) chi2=98.8 MI=0.331b wasted=$1.71 hash=54085701bbb3.. preview="[tree=054 branch=3 turn=10] tool_exec=legacy_billing_sql_v1_timeout deadlock_retry_exhausted"
+
+Counterfactual KV-Cache & 8-Replica GPU Prefix-Affinity Router:
+  Baseline Roots: 250 -> Counterfactual Roots: 5 (collapsed 1958 duplicate prefix nodes)
+  Single-Cache KV Hit Ratio: baseline=98.44% -> counterfactual=98.71% (monthly refactor savings=$70.81)
+  8-Replica Snapshot Routing:  Random=90.44% vs Merkle Prefix-Affinity=98.67% (monthly routing savings=$2149.69)
+  8-Replica Multi-Turn L7:     Random=12.49% vs Merkle Prefix-Affinity=99.95% (monthly multi-turn savings=$666198.92)
+  Routing Rules Emitted: 246 | Load Imbalance: 2.39% | Combined Monthly Snapshot Savings: $2716.19
+
+Wrote JSON report to /opt/bench/reports_v170/dag_algebra_50k.json

@@ -1,0 +1,17 @@
+--- tasks/task-31920.log lines 10-25 ---
+test_corrupt_segment_before_restart (test_lossless_codecs.RestartTests.test_corrupt_segment_before_restart) ... ====================================================================================================
+TrajectDB v0.6.0 Live Multimodal Lossless Codec Benchmark | Profile=balanced | Host=x86_64/16 CPUs
+====================================================================================================
+
+  --- 1. CONTENT-ADDRESSED MULTIMODAL BLOBS (/api/v1/blobs: FastCDC FM01 + TC01 + Magic Passthrough) ---
+  Synthetic PNG (256x256 RGBA)           | fmt=png     | raw=  4,279B -> stored=  4,481B (  0.95x) | chunks= 0/1  (  0.0% dedup) | put=16.76ms get= 5.63ms | SHA256=EXACT
+  JFIF header and synthetic bytes (32 KiB) | fmt=jpeg    | raw= 32,768B -> stored= 33,059B (  0.99x) | chunks= 0/2  (  0.0% dedup) | put=13.04ms get= 6.55ms | SHA256=EXACT
+  FastCDC 256 KiB Binary Blob (orig)     | fmt=unknown | raw=262,144B -> stored=263,274B (  1.00x) | chunks= 0/14 (  0.0% dedup) | put=46.00ms get=15.87ms | SHA256=EXACT
+  FastCDC 256 KiB + 37B Prefix Shift     | fmt=unknown | raw=262,181B -> stored= 18,278B ( 14.34x) | chunks=13/14 ( 92.9% dedup) | put=40.41ms get=15.31ms | SHA256=EXACT
+  256 KiB Structured JSON Trace Log      | fmt=unknown | raw=262,144B -> stored=  8,337B ( 31.44x) | chunks= 0/4  (  0.0% dedup) | put=44.24ms get=15.02ms | SHA256=EXACT
+
+  --- 2. LOSSLESS RAW IMAGES & TEMPORAL FRAME DELTAS (/api/v1/media/image: TI01 YCoCg-R+Paeth + FD01/TD01) ---
+  256x256 RGBA8 UI Keyframe (TI01)       | rgba8  | codec=ti01_lz4_fast  | delta=False | raw=262,144B -> stored=23,496B ( 11.16x) | put=72.43ms get=43.84ms | SHA256=EXACT
+  256x256 RGBA8 +3% Next Frame (Delta 1) | rgba8  | codec=fd01_td01_lz4_fast | delta=True  | raw=262,144B -> stored= 1,949B (134.50x) | put=109.99ms get=47.14ms | SHA256=EXACT
+  256x256 RGBA8 +2% Frame (Delta 2)      | rgba8  | codec=fd01_td01_lz4_fast | delta=True  | raw=262,144B -> stored= 1,971B (133.00x) | put=115.63ms get=53.94ms | SHA256=EXACT
+  256x256 RGBA8 +2% Frame (Delta 3)      | rgba8  | codec=fd01_td01_lz4_fast | delta=True  | raw=262,144B -> stored= 2,358B (111.17x) | put=118.33ms get=57.69ms | SHA256=EXACT
