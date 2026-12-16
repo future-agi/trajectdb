@@ -182,7 +182,7 @@ The following [constructor expressions](https://github.com/future-agi/trajectdb/
 | `--object-store-dir` | value | `TRAJECTDB_OBJECT_STORE_DIR` | Unset |
 | `--object-store-prefix` | value | `TRAJECTDB_OBJECT_STORE_PREFIX` | trajectdb |
 | `--object-store-primary` | switch | `TRAJECTDB_OBJECT_STORE_PRIMARY` | Off |
-| `--object-store-publish-interval-ms` | value | `TRAJECTDB_OBJECT_STORE_PUBLISH_INTERVAL_MS` | 0 (off) |
+| `--object-store-publish-interval-ms` | value | `TRAJECTDB_OBJECT_STORE_PUBLISH_INTERVAL_MS` | 1,000 ms (0 disables) |
 | `--oidc-admin-roles` | value | `TRAJECTDB_OIDC_ADMIN_ROLES` | Unset |
 | `--oidc-allow-loopback-jwks` | switch | `TRAJECTDB_OIDC_ALLOW_LOOPBACK_JWKS` | Off |
 | `--oidc-allowed-algs` | value | `TRAJECTDB_OIDC_ALLOWED_ALGS` | Unset |

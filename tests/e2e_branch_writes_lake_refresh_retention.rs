@@ -1219,7 +1219,7 @@ fn test_iceberg_scheduler_seen_cache_cap_eviction_and_watermark_pruning() {
     let dir = tmp_dir("iceberg_cap_prune");
     let _ = fs::remove_dir_all(&dir);
 
-    // 1. Direct scheduler FIFO cap & bounded sidecar file size.
+    // 1. Direct scheduler cap: exact cap persists cleanly, and exceeding cap fails closed (zero FIFO eviction).
     let cap_dir = dir.join("cap_only");
     fs::create_dir_all(&cap_dir).unwrap();
     let scheduler = IcebergRefreshScheduler::open(&cap_dir).unwrap();
@@ -1234,8 +1234,7 @@ fn test_iceberg_scheduler_seen_cache_cap_eviction_and_watermark_pruning() {
     .unwrap();
     scheduler.upsert(s_cap).unwrap();
 
-    let total_fps = ICEBERG_SEEN_CACHE_CAP + 25;
-    let fps: Vec<[u8; 16]> = (0..total_fps)
+    let fps: Vec<[u8; 16]> = (0..=ICEBERG_SEEN_CACHE_CAP)
         .map(|i| {
             let mut b = [0u8; 16];
             b[..8].copy_from_slice(&(i as u64).to_le_bytes());
@@ -1243,9 +1242,26 @@ fn test_iceberg_scheduler_seen_cache_cap_eviction_and_watermark_pruning() {
         })
         .collect();
     let saved = scheduler
-        .finish_tick_success("cap-sched", total_fps, None, fps.clone(), 100)
+        .finish_tick_success(
+            "cap-sched",
+            ICEBERG_SEEN_CACHE_CAP,
+            None,
+            fps[..ICEBERG_SEEN_CACHE_CAP].to_vec(),
+            100,
+        )
         .unwrap();
     assert_eq!(saved.tracked_rows, ICEBERG_SEEN_CACHE_CAP);
+
+    let over =
+        scheduler.finish_tick_success("cap-sched", 1, None, vec![fps[ICEBERG_SEEN_CACHE_CAP]], 200);
+    assert!(
+        matches!(over, Err(trajectdb::DbError::ResourceExhausted(_))),
+        "exceeding ICEBERG_SEEN_CACHE_CAP must fail closed instead of FIFO-evicting: {over:?}"
+    );
+    assert_eq!(
+        scheduler.get("cap-sched").unwrap().tracked_rows,
+        ICEBERG_SEEN_CACHE_CAP
+    );
 
     let sidecar = fs::read_dir(&cap_dir)
         .unwrap()
@@ -1310,6 +1326,236 @@ fn test_iceberg_scheduler_seen_cache_cap_eviction_and_watermark_pruning() {
     let t3 = db.run_iceberg_refresh_schedule_now("prune-sched").unwrap();
     assert_eq!(t3.last_rows_exported, 3);
     assert_eq!(t3.total_rows_exported, 13);
+
+    drop(db);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_iceberg_plain_refresh_after_compact_does_not_reexport() {
+    let dir = tmp_dir("iceberg_compact_barrier");
+    let _ = fs::remove_dir_all(&dir);
+    let lake_dir = dir.join("exports").join("lake_compact");
+
+    let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+    let mut sched = IcebergRefreshSchedule::new(
+        "compact-sched",
+        "spans",
+        lake_dir.to_string_lossy().as_ref(),
+        false,
+        "SELECT trace_id, span_id, name FROM spans",
+        3600,
+    )
+    .unwrap();
+    sched.incremental = true;
+    db.add_iceberg_refresh_schedule(sched).unwrap();
+
+    let mk = |idx: u8| Span {
+        trace_id: TraceId([idx; 16]),
+        span_id: SpanId([idx; 8]),
+        name: format!("compact_span_{idx}"),
+        start_ns: 1_700_430_000_000_000_000 + u64::from(idx),
+        end_ns: 1_700_430_000_000_001_000 + u64::from(idx),
+        ..Span::default()
+    };
+
+    // 1. Ingest 10 spans, flush, and run tick -> 10 exported, 0 cached.
+    db.ingest_spans((1..=10).map(mk).collect()).unwrap();
+    db.flush().unwrap();
+    let t1 = db
+        .run_iceberg_refresh_schedule_now("compact-sched")
+        .unwrap();
+    assert_eq!(t1.last_rows_exported, 10);
+    assert_eq!(t1.tracked_rows, 0);
+
+    // 2. Ingest 3 more spans, flush, and compact -> exported 3 only (total 13), never re-exporting the 10!
+    db.ingest_spans((11..=13).map(mk).collect()).unwrap();
+    db.flush().unwrap();
+    let _ = db.compact().unwrap();
+    let t2 = db
+        .run_iceberg_refresh_schedule_now("compact-sched")
+        .unwrap();
+    assert_eq!(
+        t2.last_rows_exported, 3,
+        "compaction between ticks must not cause already-exported segments to be rescanned"
+    );
+    assert_eq!(t2.total_rows_exported, 13);
+
+    // 3. Running vacuum + another tick must export 0 rows.
+    let _ = db.vacuum().unwrap();
+    let t3 = db
+        .run_iceberg_refresh_schedule_now("compact-sched")
+        .unwrap();
+    assert_eq!(t3.last_rows_exported, 0);
+    assert_eq!(t3.total_rows_exported, 13);
+
+    let meta_path = lake_dir.join("metadata").join("v1.metadata.json");
+    let table_loc = json::parse(&fs::read_to_string(&meta_path).unwrap())
+        .unwrap()
+        .get("location")
+        .and_then(|v| v.as_str())
+        .unwrap()
+        .to_string();
+    let (_, all_rows) = read_iceberg_table_to_rows(&table_loc, &lake_dir, None, None).unwrap();
+    assert_eq!(
+        all_rows.len(),
+        13,
+        "lake table must contain exactly 13 unique rows"
+    );
+
+    drop(db);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_iceberg_nonplain_refresh_over_cap_fails_closed_without_reexport() {
+    use trajectdb::storage::iceberg::ICEBERG_SEEN_CACHE_CAP;
+
+    let dir = tmp_dir("iceberg_nonplain_cap");
+    let _ = fs::remove_dir_all(&dir);
+    let lake_exact = dir.join("exports").join("lake_nonplain_exact");
+    let lake_over = dir.join("exports").join("lake_nonplain_over");
+
+    let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+    let mk = |idx: usize| -> Span {
+        let mut tid = [0u8; 16];
+        tid[..8].copy_from_slice(&(idx as u64 + 1).to_be_bytes());
+        let mut sid = [0u8; 8];
+        sid.copy_from_slice(&(idx as u64 + 1).to_be_bytes());
+        Span {
+            trace_id: TraceId(tid),
+            span_id: SpanId(sid),
+            name: format!("distinct_span_{idx}"),
+            start_ns: 1_700_440_000_000_000_000 + (idx as u64),
+            end_ns: 1_700_440_000_000_001_000 + (idx as u64),
+            ..Span::default()
+        }
+    };
+
+    // Ingest ICEBERG_SEEN_CACHE_CAP spans and run a DISTINCT incremental schedule at exact cap.
+    for start in (0..ICEBERG_SEEN_CACHE_CAP).step_by(16_384) {
+        let end = (start + 16_384).min(ICEBERG_SEEN_CACHE_CAP);
+        db.ingest_spans((start..end).map(&mk).collect()).unwrap();
+    }
+    db.flush().unwrap();
+
+    let mut exact_sched = IcebergRefreshSchedule::new(
+        "nonplain-exact",
+        "spans",
+        lake_exact.to_string_lossy().as_ref(),
+        false,
+        "SELECT DISTINCT trace_id, span_id, name FROM spans",
+        3600,
+    )
+    .unwrap();
+    exact_sched.incremental = true;
+    db.add_iceberg_refresh_schedule(exact_sched).unwrap();
+
+    let s1 = db
+        .run_iceberg_refresh_schedule_now("nonplain-exact")
+        .unwrap();
+    assert_eq!(s1.last_rows_exported, ICEBERG_SEEN_CACHE_CAP);
+    assert_eq!(s1.tracked_rows, ICEBERG_SEEN_CACHE_CAP);
+
+    // Ingest 1 more span (exceeding ICEBERG_SEEN_CACHE_CAP): next tick must fail closed cleanly,
+    // never FIFO-evicting and re-exporting cached rows!
+    db.ingest_spans(vec![mk(ICEBERG_SEEN_CACHE_CAP)]).unwrap();
+    db.flush().unwrap();
+    let s2 = db.run_iceberg_refresh_schedule_now("nonplain-exact");
+    assert!(
+        matches!(s2, Err(trajectdb::DbError::ResourceExhausted(_))),
+        "non-plain incremental tick over cap must fail closed: {s2:?}"
+    );
+    let stored = db
+        .list_iceberg_refresh_schedules()
+        .into_iter()
+        .find(|s| s.schedule_id == "nonplain-exact")
+        .unwrap();
+    assert_eq!(stored.total_rows_exported, ICEBERG_SEEN_CACHE_CAP as u64);
+    assert!(stored.last_error.is_some());
+
+    let meta_path = lake_exact.join("metadata").join("v1.metadata.json");
+    let table_loc = json::parse(&fs::read_to_string(&meta_path).unwrap())
+        .unwrap()
+        .get("location")
+        .and_then(|v| v.as_str())
+        .unwrap()
+        .to_string();
+    let (_, all_rows) = read_iceberg_table_to_rows(&table_loc, &lake_exact, None, None).unwrap();
+    assert_eq!(all_rows.len(), ICEBERG_SEEN_CACHE_CAP);
+
+    // A brand-new non-plain schedule over > cap rows must fail closed on tick 1 with 0 exports.
+    let mut over_sched = IcebergRefreshSchedule::new(
+        "nonplain-over",
+        "spans",
+        lake_over.to_string_lossy().as_ref(),
+        false,
+        "SELECT DISTINCT trace_id, span_id, name FROM spans",
+        3600,
+    )
+    .unwrap();
+    over_sched.incremental = true;
+    db.add_iceberg_refresh_schedule(over_sched).unwrap();
+    let over_res = db.run_iceberg_refresh_schedule_now("nonplain-over");
+    assert!(matches!(
+        over_res,
+        Err(trajectdb::DbError::ResourceExhausted(_))
+    ));
+    assert!(!lake_over.join("metadata").join("v1.metadata.json").exists());
+
+    drop(db);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_iceberg_upsert_query_change_resets_watermark_and_cache() {
+    let dir = tmp_dir("iceberg_upsert_reset");
+    let _ = fs::remove_dir_all(&dir);
+    let lake_dir = dir.join("exports").join("lake_upsert");
+
+    let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+    let mk = |idx: u8| Span {
+        trace_id: TraceId([idx; 16]),
+        span_id: SpanId([idx; 8]),
+        name: format!("upsert_{idx}"),
+        start_ns: 1_700_450_000_000_000_000 + u64::from(idx),
+        end_ns: 1_700_450_000_000_001_000 + u64::from(idx),
+        ..Span::default()
+    };
+    db.ingest_spans((1..=4).map(mk).collect()).unwrap();
+
+    let mut s1 = IcebergRefreshSchedule::new(
+        "upsert-sched",
+        "spans",
+        lake_dir.to_string_lossy().as_ref(),
+        false,
+        "SELECT trace_id, span_id FROM spans",
+        3600,
+    )
+    .unwrap();
+    s1.incremental = true;
+    db.add_iceberg_refresh_schedule(s1).unwrap();
+    let t1 = db.run_iceberg_refresh_schedule_now("upsert-sched").unwrap();
+    assert_eq!(t1.last_rows_exported, 4);
+    assert!(t1.watermark_lsn > 0);
+    assert_eq!(t1.tracked_rows, 4);
+
+    // Updating query must clear stale watermark and seen fingerprints so filtered matching spans re-export cleanly.
+    let mut s2 = IcebergRefreshSchedule::new(
+        "upsert-sched",
+        "spans",
+        lake_dir.to_string_lossy().as_ref(),
+        false,
+        "SELECT trace_id, span_id FROM spans WHERE name = 'upsert_1' OR name = 'upsert_2'",
+        3600,
+    )
+    .unwrap();
+    s2.incremental = true;
+    let updated = db.add_iceberg_refresh_schedule(s2).unwrap();
+    assert_eq!(updated.watermark_lsn, 0);
+    assert_eq!(updated.tracked_rows, 0);
+    let t2 = db.run_iceberg_refresh_schedule_now("upsert-sched").unwrap();
+    assert_eq!(t2.last_rows_exported, 2);
 
     drop(db);
     let _ = fs::remove_dir_all(&dir);

@@ -1320,6 +1320,19 @@ fn is_loopback_endpoint_url(url: &str) -> bool {
     is_loopback_bind(authority)
 }
 
+const DEFAULT_OBJECT_STORE_PUBLISH_INTERVAL_MS: u64 = 1_000;
+
+fn parse_object_store_publish_interval_ms(raw: Option<&str>) -> Result<u64> {
+    match raw {
+        Some(raw) => raw.trim().parse::<u64>().map_err(|_| {
+            DbError::InvalidArgument(format!(
+                "invalid --object-store-publish-interval-ms '{raw}' (expected milliseconds, 0 disables)"
+            ))
+        }),
+        None => Ok(DEFAULT_OBJECT_STORE_PUBLISH_INTERVAL_MS),
+    }
+}
+
 /// Parse `--multi-raft-shards` / `TRAJECTDB_MULTI_RAFT_SHARDS` specification:
 /// `0=1@http://s0a:4318|127.0.0.1:7100+2@http://s0b:4318|127.0.0.1:7101,1=...`
 fn parse_multi_raft_shards_spec(spec: &str) -> Result<HashMap<u32, Vec<ShardReplicaEndpoint>>> {
@@ -1457,7 +1470,7 @@ fn print_serve_usage() {
            --gcs-ca-cert PEM                    Optional custom root CA PEM for GCS HTTPS (env: TRAJECTDB_GCS_CA_CERT)\n\
            --object-store-dir DIR               Local filesystem object store directory (env: TRAJECTDB_OBJECT_STORE_DIR)\n\
            --object-store-primary               Object-store-first manifest boot & CAS flush\n\
-           --object-store-publish-interval-ms MS  With --object-store-primary, flush pending spans and scores for readers every MS ms; each publishing flush archives a WAL segment (default: 0 = off, env: TRAJECTDB_OBJECT_STORE_PUBLISH_INTERVAL_MS)\n\
+           --object-store-publish-interval-ms MS  With --object-store-primary, flush pending spans and scores for readers every MS ms; each publishing flush archives a WAL segment (default: 1000, 0 = off, env: TRAJECTDB_OBJECT_STORE_PUBLISH_INTERVAL_MS)\n\
            --block-cache-mb N                   RAM LRU block cache budget in MiB for remote reads (env: TRAJECTDB_BLOCK_CACHE_MB)\n\
            --nvme-cache-dir DIR                 Local NVMe disk block cache directory for remote object reads (env: TRAJECTDB_NVME_CACHE_DIR)\n\
            --nvme-cache-mb N                    Local NVMe disk cache capacity in MiB (default: 4096, alias: --nvme-cache-max-mb, env: TRAJECTDB_NVME_CACHE_MB)\n\
@@ -3617,20 +3630,17 @@ fn cmd_serve(args: &[String]) -> Result<()> {
         None
     };
     let s3_primary_active = cfg.object_store_primary;
-    // With --object-store-primary, readers only see what a flush has published. An operator can
-    // flush pending writes on an interval so a quiet writer does not wait for a size-triggered
-    // flush. Off by default: every publishing flush also rotates a WAL segment into the archive.
-    let publish_interval_ms: u64 = match parsed.val_or_env(
-        "--object-store-publish-interval-ms",
-        "TRAJECTDB_OBJECT_STORE_PUBLISH_INTERVAL_MS",
-    ) {
-        Some(raw) => raw.trim().parse::<u64>().map_err(|_| {
-            DbError::InvalidArgument(format!(
-                "invalid --object-store-publish-interval-ms '{raw}' (expected milliseconds, 0 disables)"
-            ))
-        })?,
-        None => 0,
-    };
+    // With --object-store-primary, readers only see what a flush has published. Timed
+    // publication is on by default (1000 ms) so quiet writers reach read replicas without a
+    // manual flush; pass 0 to disable. Each publishing flush rotates a WAL segment into the archive.
+    let publish_interval_ms = parse_object_store_publish_interval_ms(
+        parsed
+            .val_or_env(
+                "--object-store-publish-interval-ms",
+                "TRAJECTDB_OBJECT_STORE_PUBLISH_INTERVAL_MS",
+            )
+            .as_deref(),
+    )?;
 
     // Install SIGTERM/SIGINT handlers BEFORE `TrajectDb::open` so shutdown during WAL replay is caught cleanly!
     install_signal_handlers();
@@ -11094,6 +11104,19 @@ mod tests {
         assert!(help("raft", &["--id", "1"]).is_none());
         assert!(help("serve", &["--help"]).is_none());
         assert!(help("demo", &["--help"]).is_none());
+    }
+
+    #[test]
+    fn test_object_store_publish_interval_ms_defaults_on_and_allows_disable() {
+        assert_eq!(parse_object_store_publish_interval_ms(None).unwrap(), 1_000);
+        assert_eq!(parse_object_store_publish_interval_ms(Some("0")).unwrap(), 0);
+        assert_eq!(parse_object_store_publish_interval_ms(Some(" 250 ")).unwrap(), 250);
+
+        for bad in ["", " ", "-1", "25ms", "1.5"] {
+            let err = parse_object_store_publish_interval_ms(Some(bad))
+                .expect_err("malformed publish interval must fail");
+            assert!(matches!(err, DbError::InvalidArgument(_)), "{bad}: {err:?}");
+        }
     }
 
     #[test]

@@ -3193,7 +3193,8 @@ fn fp_from_hex(s: &str) -> Option<[u8; 16]> {
 /// Maximum deduplication fingerprints cached in RAM and on disk per Iceberg refresh schedule.
 /// At 16 B/entry on disk (`iceberg_seen_*.bin`) and ~64 B/entry in RAM (`HashSet` + `VecDeque`),
 /// this caps per-schedule overhead at ~1 MiB on disk and ~4 MiB in RAM. Plain `FROM spans`
-/// schedules also prune flushed entries at or below `watermark_lsn`.
+/// schedules prune flushed entries at or below `watermark_lsn`; unprunable incremental ticks fail
+/// closed (`ResourceExhausted`) before export rather than silently evicting and re-exporting rows.
 pub const ICEBERG_SEEN_CACHE_CAP: usize = 65_536;
 
 /// Persisted scheduled Apache Iceberg v2 export configuration & incremental watermark.
@@ -3419,26 +3420,43 @@ struct SeenFingerprintCache {
 }
 
 impl SeenFingerprintCache {
-    fn insert_batch(&mut self, lsn: u64, fps: Vec<[u8; 16]>) -> (Vec<[u8; 16]>, bool) {
-        let mut added = Vec::new();
-        let mut evicted = false;
+    fn try_insert_batch(&mut self, lsn: u64, fps: Vec<[u8; 16]>) -> Result<Vec<[u8; 16]>> {
+        let mut pending: Vec<[u8; 16]> = Vec::new();
+        let mut pending_set: HashSet<[u8; 16]> = HashSet::new();
+        for fp in fps {
+            if self.set.contains(&fp) || !pending_set.insert(fp) {
+                continue;
+            }
+            pending.push(fp);
+        }
+        let projected = self.set.len().saturating_add(pending.len());
+        if projected > ICEBERG_SEEN_CACHE_CAP {
+            return Err(DbError::ResourceExhausted(format!(
+                "Iceberg refresh seen-fingerprint cache limit ({ICEBERG_SEEN_CACHE_CAP}) exceeded ({projected} entries); flush plain FROM spans data or switch schedule to non-incremental mode"
+            )));
+        }
+        for &fp in &pending {
+            self.set.insert(fp);
+            self.order.push_back((lsn, fp));
+        }
+        Ok(pending)
+    }
+
+    fn insert_truncated_for_load(&mut self, lsn: u64, fps: Vec<[u8; 16]>) {
         for fp in fps {
             if self.set.contains(&fp) {
                 continue;
             }
-            while self.set.len() >= ICEBERG_SEEN_CACHE_CAP {
+            if self.set.len() >= ICEBERG_SEEN_CACHE_CAP {
                 if let Some((_, oldest)) = self.order.pop_front() {
                     self.set.remove(&oldest);
-                    evicted = true;
                 } else {
                     break;
                 }
             }
             self.set.insert(fp);
             self.order.push_back((lsn, fp));
-            added.push(fp);
         }
-        (added, evicted)
     }
 
     fn prune_at_or_below_lsn(&mut self, max_lsn: u64) -> bool {
@@ -3487,7 +3505,7 @@ impl IcebergRefreshScheduler {
                     for item in arr {
                         let (mut sched, legacy_fps) = IcebergRefreshSchedule::from_persisted_json(item)?;
                         let mut cache = SeenFingerprintCache::default();
-                        cache.insert_batch(sched.watermark_lsn, legacy_fps);
+                        cache.insert_truncated_for_load(sched.watermark_lsn, legacy_fps);
                         let sidecar = Self::seen_sidecar_path_for(&path, &sched.schedule_id);
                         Self::load_seen_sidecar(&sidecar, sched.watermark_lsn, &mut cache)?;
                         sched.tracked_rows = cache.set.len();
@@ -3534,7 +3552,7 @@ impl IcebergRefreshScheduler {
         let skip = total.saturating_sub(ICEBERG_SEEN_CACHE_CAP);
         let tail = &payload[skip * 16..];
         let fps: Vec<[u8; 16]> = tail.as_chunks::<16>().0.to_vec();
-        cache.insert_batch(watermark_lsn, fps);
+        cache.insert_truncated_for_load(watermark_lsn, fps);
         Ok(())
     }
 
@@ -3630,10 +3648,18 @@ impl IcebergRefreshScheduler {
             .schedules
             .write()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        let mut clear_seen = false;
         if let Some(prev) = g.get(&schedule.schedule_id) {
-            schedule.tracked_rows = prev.tracked_rows;
-            schedule.watermark_lsn = prev.watermark_lsn;
-            schedule.last_data_gen = prev.last_data_gen;
+            if prev.query != schedule.query || prev.incremental != schedule.incremental {
+                clear_seen = true;
+                schedule.tracked_rows = 0;
+                schedule.watermark_lsn = 0;
+                schedule.last_data_gen = None;
+            } else {
+                schedule.tracked_rows = prev.tracked_rows;
+                schedule.watermark_lsn = prev.watermark_lsn;
+                schedule.last_data_gen = prev.last_data_gen;
+            }
             schedule.created_ns = prev.created_ns;
             if schedule.last_run_ns.is_none() {
                 schedule.last_run_ns = prev.last_run_ns;
@@ -3651,9 +3677,19 @@ impl IcebergRefreshScheduler {
                 schedule.runs_total = prev.runs_total;
             }
         }
+        let sid = schedule.schedule_id.clone();
         let out = schedule.clone();
-        g.insert(schedule.schedule_id.clone(), schedule);
+        g.insert(sid.clone(), schedule);
         self.persist_locked(&g)?;
+        drop(g);
+        if clear_seen {
+            if let Ok(mut seen_g) = self.seen.write() {
+                seen_g.remove(&sid);
+            }
+            if let Some(ref state_path) = self.state_path {
+                let _ = fs::remove_file(Self::seen_sidecar_path_for(state_path, &sid));
+            }
+        }
         Ok(out)
     }
 
@@ -3713,11 +3749,58 @@ impl IcebergRefreshScheduler {
             .unwrap_or_default()
     }
 
+    pub fn watermark_queries(&self) -> Vec<(String, u64)> {
+        self.schedules
+            .read()
+            .map(|g| {
+                g.values()
+                    .filter(|s| s.incremental && s.watermark_lsn > 0)
+                    .map(|s| (s.query.clone(), s.watermark_lsn))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    pub fn prune_flushed_up_to(&self, schedule_id: &str, max_lsn: u64) -> Result<()> {
+        if max_lsn == 0 {
+            return Ok(());
+        }
+        let mut g = self
+            .schedules
+            .write()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        let Some(sched) = g.get_mut(schedule_id) else {
+            return Ok(());
+        };
+        let mut seen_g = self
+            .seen
+            .write()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        if let Some(cache) = seen_g.get_mut(schedule_id)
+            && cache.prune_at_or_below_lsn(max_lsn)
+        {
+            self.persist_seen_sidecar(&sched.schedule_id, cache, &[], true)?;
+            sched.tracked_rows = cache.set.len();
+            self.persist_locked(&g)?;
+        }
+        Ok(())
+    }
+
     pub fn filter_rows_for_tick(
         &self,
         schedule_id: &str,
         columns: &[String],
         rows: Vec<Vec<JsonValue>>,
+    ) -> Result<IcebergTickBatch> {
+        self.filter_rows_for_tick_with_policy(schedule_id, columns, rows, false)
+    }
+
+    pub fn filter_rows_for_tick_with_policy(
+        &self,
+        schedule_id: &str,
+        columns: &[String],
+        rows: Vec<Vec<JsonValue>>,
+        skip_cache_when_immediately_pruned: bool,
     ) -> Result<IcebergTickBatch> {
         let incremental = {
             let g = self
@@ -3743,14 +3826,30 @@ impl IcebergRefreshScheduler {
         let cache = seen_g.get(schedule_id);
         let mut new_rows = Vec::new();
         let mut new_fps = Vec::new();
+        let mut batch_unique: HashSet<[u8; 16]> = HashSet::new();
         for row in rows {
             let fp = canonical_row_fingerprint(columns, &row);
             if cache.is_none_or(|c| !c.set.contains(&fp)) {
-                new_fps.push(fp);
+                batch_unique.insert(fp);
+                if !skip_cache_when_immediately_pruned {
+                    new_fps.push(fp);
+                }
                 new_rows.push(row);
             }
         }
-        Ok(IcebergTickBatch { rows: new_rows, fingerprints: new_fps })
+        if !skip_cache_when_immediately_pruned {
+            let existing = cache.map_or(0, |c| c.set.len());
+            let projected = existing.saturating_add(batch_unique.len());
+            if projected > ICEBERG_SEEN_CACHE_CAP {
+                return Err(DbError::ResourceExhausted(format!(
+                    "Iceberg refresh seen-fingerprint cache limit ({ICEBERG_SEEN_CACHE_CAP}) exceeded ({projected} entries); flush plain FROM spans data or switch schedule to non-incremental mode"
+                )));
+            }
+        }
+        Ok(IcebergTickBatch {
+            rows: new_rows,
+            fingerprints: new_fps,
+        })
     }
 
     pub fn skip_unchanged_tick(
@@ -3812,16 +3911,23 @@ impl IcebergRefreshScheduler {
             .write()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
         let cache = seen_g.entry(schedule_id.to_string()).or_default();
-        let (added_fps, evicted) = if sched.incremental {
-            cache.insert_batch(fp_tag_lsn, new_fps)
+        let pruned_before = prune_at_or_below_lsn
+            .filter(|&lsn| lsn > 0)
+            .is_some_and(|lsn| {
+                let cap = if fp_tag_lsn > lsn { lsn } else { 0 };
+                cap > 0 && cache.prune_at_or_below_lsn(cap)
+            });
+        let added_fps = if sched.incremental {
+            cache.try_insert_batch(fp_tag_lsn, new_fps)?
         } else {
-            (Vec::new(), false)
+            Vec::new()
         };
-        let pruned = prune_at_or_below_lsn
+        let pruned_after = prune_at_or_below_lsn
             .filter(|&lsn| lsn > 0)
             .is_some_and(|lsn| cache.prune_at_or_below_lsn(lsn));
-        if !added_fps.is_empty() || evicted || pruned {
-            self.persist_seen_sidecar(&sched.schedule_id, cache, &added_fps, evicted || pruned)?;
+        let pruned = pruned_before || pruned_after;
+        if !added_fps.is_empty() || pruned {
+            self.persist_seen_sidecar(&sched.schedule_id, cache, &added_fps, pruned)?;
         }
         sched.tracked_rows = cache.set.len();
         if let Some(dg) = data_gen {

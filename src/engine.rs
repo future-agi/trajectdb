@@ -111,8 +111,8 @@ use crate::storage::iceberg::{
     IcebergRefreshSchedule, IcebergRefreshScheduler, IcebergSnapshotReport,
 };
 use crate::storage::compactor::{
-    build_tenant_repack_offlock, compact_local_tenant_partitioned_unpinned,
-    select_mixed_segments_for_cycle_with_pin_check, AutoCompactionPassResult,
+    build_tenant_repack_offlock, compact_local_tenant_partitioned_unpinned_with_barriers,
+    select_mixed_segments_for_cycle_with_pin_check_and_barriers, AutoCompactionPassResult,
     AutoTenantCompactorConfig, AutoTenantCompactorHandle, AutoTenantCompactorStatsSnapshot,
     RaftCheckpoint,
 };
@@ -4908,174 +4908,209 @@ impl TrajectDb {
             let weak_branches = Arc::downgrade(&branches);
             let weak_publish = Arc::downgrade(&s3_publish_lock);
             let weak_tde = Arc::downgrade(&tde_transition_lock);
+            let weak_iceberg = Arc::downgrade(&iceberg_scheduler);
             let pass_cfg = auto_comp_cfg.clone();
-            let handle = AutoTenantCompactorHandle::spawn_with_callback(auto_comp_cfg, move || {
-                let t0 = Instant::now();
-                let (
-                    Some(inner_strong),
-                    Some(paused_strong),
-                    Some(branches_strong),
-                    Some(publish_lock),
-                    Some(tde_lock),
-                ) = (
-                    weak_inner.upgrade(),
-                    weak_paused.upgrade(),
-                    weak_branches.upgrade(),
-                    weak_publish.upgrade(),
-                    weak_tde.upgrade(),
-                )
-                else {
-                    return Ok(AutoCompactionPassResult::default());
-                };
-                if paused_strong.load(Ordering::Acquire) {
-                    return Ok(AutoCompactionPassResult::default());
-                }
-                let (snapshot, has_pending_cold, seg_dir, kr, merkle_handle) = {
-                    let guard = inner_strong
-                        .read()
-                        .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-                    (
-                        guard.columnar.snapshot_segments(),
-                        guard.columnar.has_pending_cold(),
-                        guard.columnar.dir().to_path_buf(),
-                        guard.columnar.key_ring_clone(),
-                        guard.merkle.read_handle(),
+            let handle =
+                AutoTenantCompactorHandle::spawn_with_callback(auto_comp_cfg, move || {
+                    let t0 = Instant::now();
+                    let (
+                        Some(inner_strong),
+                        Some(paused_strong),
+                        Some(branches_strong),
+                        Some(publish_lock),
+                        Some(tde_lock),
+                    ) = (
+                        weak_inner.upgrade(),
+                        weak_paused.upgrade(),
+                        weak_branches.upgrade(),
+                        weak_publish.upgrade(),
+                        weak_tde.upgrade(),
                     )
-                };
-                // Off-lock background compaction NEVER holds `lock_for_lww_clear_decision` and
-                // MUST ALWAYS retain winning LWW tombstones (`[T0-2]`).
-                let _ = has_pending_cold;
-                let total_segs = usize::MAX;
-                let selected = select_mixed_segments_for_cycle_with_pin_check(
-                    &snapshot,
-                    &pass_cfg,
-                    |sid| branches_strong.is_segment_pinned(sid),
-                );
-                let mixed_detected = selected.len();
-                let mut segments_repacked = 0usize;
-                let mut output_segments_created = 0usize;
-                let mut tenant_pure_segments_created = 0usize;
-                let mut rows_repacked = 0usize;
-
-                if !selected.is_empty()
-                    && let Some(plan) = build_tenant_repack_offlock(
-                        &selected,
-                        total_segs,
-                        &seg_dir,
-                        &pass_cfg,
-                        kr,
-                        Some(&merkle_handle),
-                        || {
-                            let mut guard = inner_strong
-                                .write()
-                                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-                            Ok(guard.columnar.reserve_offlock_flush_slot())
-                        },
-                    )?
-                {
-                    let in_cnt = plan.replaced_segments.len();
-                    let out_cnt = plan.new_segments.len();
-                    let pure_cnt = plan.tenant_pure_segments_created;
-                    let repacked = plan.rows_repacked;
-                    let replaced_ids: Vec<u64> =
-                        plan.replaced_segments.iter().map(|(id, _)| *id).collect();
-                    let new_tier_metas: Vec<(u64, String, u64, u64, u64, u32)> = plan
-                        .new_segments
-                        .iter()
-                        .map(|seg| {
-                            let fname = seg
-                                .path
-                                .file_name()
-                                .and_then(|n| n.to_str())
-                                .unwrap_or("segment.tseg")
-                                .to_string();
-                            (
-                                seg.zonemap.segment_id,
-                                fname,
-                                seg.zonemap.min_start_ns,
-                                seg.zonemap.max_start_ns,
-                                seg.file_size_bytes,
-                                seg.zonemap.row_count,
-                            )
-                        })
-                        .collect();
-                    let mut guard = inner_strong
-                        .write()
-                        .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                    else {
+                        return Ok(AutoCompactionPassResult::default());
+                    };
                     if paused_strong.load(Ordering::Acquire) {
-                        plan.cleanup_files();
-                    } else if plan.commit_to_columnar_store_with_pin_check(
-                        &mut guard.columnar,
-                        |sid| branches_strong.is_segment_pinned(sid),
-                    )? {
-                        // Carry `.tivf` coverage over to the repacked outputs (`TRA-79`). Lock
-                        // order matches the other callers: `inner.write()` -> `indexes.write()`.
-                        let new_ids: Vec<u64> =
-                            new_tier_metas.iter().map(|meta| meta.0).collect();
-                        propagate_ivf_coverage_across_compaction(&guard, &replaced_ids, &new_ids);
-                        for old_id in replaced_ids {
-                            guard.tier_manager.records.remove(&old_id);
-                        }
-                        for (sid, fname, min_ns, max_ns, size_bytes, row_count) in new_tier_metas {
-                            guard.tier_manager.register_hot_segment(
-                                sid, fname, min_ns, max_ns, size_bytes, row_count,
-                            );
-                        }
-                        let _ = guard.tier_manager.save();
-                        segments_repacked = in_cnt;
-                        output_segments_created = out_cnt;
-                        tenant_pure_segments_created = pure_cnt;
-                        rows_repacked = repacked;
-                        guard.data_generation.fetch_add(1, Ordering::Relaxed);
+                        return Ok(AutoCompactionPassResult::default());
                     }
-                }
-
-                let mut score_ssts_upgraded = 0usize;
-                if pass_cfg.auto_upgrade_scores_scol && !paused_strong.load(Ordering::Acquire) {
-                    // Same TDE epoch and publication ordering as merge_eval_ssts.
-                    // Do not force a memtable flush just because a timer elapsed.
-                    let _tde = tde_lock
-                        .read()
-                        .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-                    let proposal = {
+                    let (snapshot, has_pending_cold, seg_dir, kr, merkle_handle) = {
                         let guard = inner_strong
                             .read()
                             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-                        guard.eval_lsm.plan_compaction(true)
+                        (
+                            guard.columnar.snapshot_segments(),
+                            guard.columnar.has_pending_cold(),
+                            guard.columnar.dir().to_path_buf(),
+                            guard.columnar.key_ring_clone(),
+                            guard.merkle.read_handle(),
+                        )
                     };
-                    if let Some(mut plan) = proposal {
-                        #[cfg(test)]
-                        maintenance::pause_auto_eval(instance_id);
-                        let built = plan.build();
-                        let _publish = publish_lock
-                            .lock()
-                            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                    // Off-lock background compaction NEVER holds `lock_for_lww_clear_decision` and
+                    // MUST ALWAYS retain winning LWW tombstones (`[T0-2]`).
+                    let _ = has_pending_cold;
+                    let barriers = weak_iceberg
+                        .upgrade()
+                        .map(|s| TrajectDb::iceberg_watermark_barriers_for(&s))
+                        .unwrap_or_default();
+                    let total_segs = usize::MAX;
+                    let selected = select_mixed_segments_for_cycle_with_pin_check_and_barriers(
+                        &snapshot,
+                        &pass_cfg,
+                        |sid| branches_strong.is_segment_pinned(sid),
+                        &barriers,
+                    );
+                    let mixed_detected = selected.len();
+                    let mut segments_repacked = 0usize;
+                    let mut output_segments_created = 0usize;
+                    let mut tenant_pure_segments_created = 0usize;
+                    let mut rows_repacked = 0usize;
+
+                    if !selected.is_empty()
+                        && let Some(plan) = build_tenant_repack_offlock(
+                            &selected,
+                            total_segs,
+                            &seg_dir,
+                            &pass_cfg,
+                            kr,
+                            Some(&merkle_handle),
+                            || {
+                                let mut guard = inner_strong
+                                    .write()
+                                    .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                                Ok(guard.columnar.reserve_offlock_flush_slot())
+                            },
+                        )?
+                    {
+                        let in_cnt = plan.replaced_segments.len();
+                        let out_cnt = plan.new_segments.len();
+                        let pure_cnt = plan.tenant_pure_segments_created;
+                        let repacked = plan.rows_repacked;
+                        let replaced_ids: Vec<u64> =
+                            plan.replaced_segments.iter().map(|(id, _)| *id).collect();
+                        let new_tier_metas: Vec<(u64, String, u64, u64, u64, u32)> = plan
+                            .new_segments
+                            .iter()
+                            .map(|seg| {
+                                let fname = seg
+                                    .path
+                                    .file_name()
+                                    .and_then(|n| n.to_str())
+                                    .unwrap_or("segment.tseg")
+                                    .to_string();
+                                (
+                                    seg.zonemap.segment_id,
+                                    fname,
+                                    seg.zonemap.min_start_ns,
+                                    seg.zonemap.max_start_ns,
+                                    seg.file_size_bytes,
+                                    seg.zonemap.row_count,
+                                )
+                            })
+                            .collect();
                         let mut guard = inner_strong
                             .write()
                             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-                        // A concurrent publication can retire inputs during build.
-                        // Ignore stale work and let the next timer retry.
-                        if !paused_strong.load(Ordering::Acquire) && plan.current(&guard.eval_lsm) {
-                            built?;
-                            score_ssts_upgraded = plan.commit(&mut guard.eval_lsm)?;
-                            if score_ssts_upgraded > 0 {
-                                guard.data_generation.fetch_add(1, Ordering::Release);
+                        let current_barriers = weak_iceberg
+                            .upgrade()
+                            .map(|s| TrajectDb::iceberg_watermark_barriers_for(&s))
+                            .unwrap_or_default();
+                        let barriers_conflict = !current_barriers.is_empty() && {
+                            let first = crate::storage::columnar_seg::segment_watermark_bucket(
+                                selected[0].zonemap.min_lsn,
+                                selected[0].zonemap.max_lsn,
+                                &current_barriers,
+                            );
+                            first.is_none()
+                                || selected.iter().any(|s| {
+                                    crate::storage::columnar_seg::segment_watermark_bucket(
+                                        s.zonemap.min_lsn,
+                                        s.zonemap.max_lsn,
+                                        &current_barriers,
+                                    ) != first
+                                })
+                        };
+                        if paused_strong.load(Ordering::Acquire) || barriers_conflict {
+                            plan.cleanup_files();
+                        } else if plan
+                            .commit_to_columnar_store_with_pin_check(&mut guard.columnar, |sid| {
+                                branches_strong.is_segment_pinned(sid)
+                            })?
+                        {
+                            // Carry `.tivf` coverage over to the repacked outputs (`TRA-79`). Lock
+                            // order matches the other callers: `inner.write()` -> `indexes.write()`.
+                            let new_ids: Vec<u64> =
+                                new_tier_metas.iter().map(|meta| meta.0).collect();
+                            propagate_ivf_coverage_across_compaction(
+                                &guard,
+                                &replaced_ids,
+                                &new_ids,
+                            );
+                            for old_id in replaced_ids {
+                                guard.tier_manager.records.remove(&old_id);
+                            }
+                            for (sid, fname, min_ns, max_ns, size_bytes, row_count) in
+                                new_tier_metas
+                            {
+                                guard.tier_manager.register_hot_segment(
+                                    sid, fname, min_ns, max_ns, size_bytes, row_count,
+                                );
+                            }
+                            let _ = guard.tier_manager.save();
+                            segments_repacked = in_cnt;
+                            output_segments_created = out_cnt;
+                            tenant_pure_segments_created = pure_cnt;
+                            rows_repacked = repacked;
+                            guard.data_generation.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+
+                    let mut score_ssts_upgraded = 0usize;
+                    if pass_cfg.auto_upgrade_scores_scol && !paused_strong.load(Ordering::Acquire) {
+                        // Same TDE epoch and publication ordering as merge_eval_ssts.
+                        // Do not force a memtable flush just because a timer elapsed.
+                        let _tde = tde_lock
+                            .read()
+                            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                        let proposal = {
+                            let guard = inner_strong
+                                .read()
+                                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                            guard.eval_lsm.plan_compaction(true)
+                        };
+                        if let Some(mut plan) = proposal {
+                            #[cfg(test)]
+                            maintenance::pause_auto_eval(instance_id);
+                            let built = plan.build();
+                            let _publish = publish_lock
+                                .lock()
+                                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                            let mut guard = inner_strong
+                                .write()
+                                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                            // A concurrent publication can retire inputs during build.
+                            // Ignore stale work and let the next timer retry.
+                            if !paused_strong.load(Ordering::Acquire)
+                                && plan.current(&guard.eval_lsm)
+                            {
+                                built?;
+                                score_ssts_upgraded = plan.commit(&mut guard.eval_lsm)?;
+                                if score_ssts_upgraded > 0 {
+                                    guard.data_generation.fetch_add(1, Ordering::Release);
+                                }
                             }
                         }
                     }
-                }
 
-                Ok(AutoCompactionPassResult {
-                    mixed_segments_detected: mixed_detected,
-                    segments_repacked,
-                    output_segments_created,
-                    tenant_pure_segments_created,
-                    rows_repacked,
-                    score_ssts_upgraded,
-                    did_work: segments_repacked > 0 || score_ssts_upgraded > 0,
-                    duration_ms: t0.elapsed().as_millis() as u64,
-                })
-            })?;
+                    Ok(AutoCompactionPassResult {
+                        mixed_segments_detected: mixed_detected,
+                        segments_repacked,
+                        output_segments_created,
+                        tenant_pure_segments_created,
+                        rows_repacked,
+                        score_ssts_upgraded,
+                        did_work: segments_repacked > 0 || score_ssts_upgraded > 0,
+                        duration_ms: t0.elapsed().as_millis() as u64,
+                    })
+                })?;
             Some(Arc::new(handle))
         } else {
             None
@@ -22889,19 +22924,21 @@ impl TrajectDb {
             .iter()
             .map(|s| s.zonemap.segment_id)
             .collect();
+        let barriers = self.active_iceberg_watermark_barriers();
         let no_pinned_before = self.branches.pinned_segment_refcounts().is_empty();
         let (segs_compacted, fully_reconciled) = if no_pinned_before {
             let report = db
                 .columnar
-                .compact_tenant_partitioned_with_report(target_rows)?;
+                .compact_tenant_partitioned_with_report_and_barriers(target_rows, &barriers)?;
             (report.compacted, report.fully_reconciled)
         } else {
             let merkle_handle = db.merkle.read_handle();
-            let compacted = compact_local_tenant_partitioned_unpinned(
+            let compacted = compact_local_tenant_partitioned_unpinned_with_barriers(
                 &mut db.columnar,
                 Some(&merkle_handle),
                 target_rows,
                 |seg_id| self.branches.is_segment_pinned(seg_id),
+                &barriers,
             )?;
             (compacted, false)
         };
@@ -22988,9 +23025,13 @@ impl TrajectDb {
             .iter()
             .map(|s| s.zonemap.segment_id)
             .collect();
+        let barriers = self.active_iceberg_watermark_barriers();
         let report = db
             .columnar
-            .compact_tenant_partitioned_with_report(LWW_FULL_RECONCILE_TARGET_ROWS)?;
+            .compact_tenant_partitioned_with_report_and_barriers(
+                LWW_FULL_RECONCILE_TARGET_ROWS,
+                &barriers,
+            )?;
         if report.compacted > 0 {
             // Carry `.tivf` coverage over to the rewritten segments (`TRA-79`), under the same
             // flush gate + `inner.write()` -> `indexes.write()` order as `compact_tenant_partitioned`.
@@ -25254,8 +25295,53 @@ impl TrajectDb {
         }
     }
 
-    fn is_plain_incremental_spans_select(sql: &str) -> bool {
-        let Ok(crate::query::ast::Statement::Select(sel)) = crate::query::parser::parse_query(sql) else {
+    fn iceberg_watermark_barriers_for(scheduler: &IcebergRefreshScheduler) -> Vec<u64> {
+        let mut barriers: Vec<u64> = scheduler
+            .watermark_queries()
+            .into_iter()
+            .filter_map(|(q, w)| {
+                (w > 0 && Self::is_plain_incremental_spans_select(&q)).then_some(w)
+            })
+            .collect();
+        barriers.sort_unstable();
+        barriers.dedup();
+        barriers
+    }
+
+    pub(crate) fn active_iceberg_watermark_barriers(&self) -> Vec<u64> {
+        Self::iceberg_watermark_barriers_for(&self.iceberg_scheduler)
+    }
+
+    fn safe_prune_lsn_for_columnar(db: &DbInner, candidate: u64) -> Option<u64> {
+        let lww_active = db.lww_read_dedup_needed.load(Ordering::Acquire);
+        let memtable_empty = db.span_memtable.is_empty() && db.flushing_span_memtable.is_empty();
+        let all_segs_have_lsn = db.columnar.segments.iter().all(|s| s.zonemap.max_lsn > 0);
+        if lww_active || !memtable_empty || !all_segs_have_lsn {
+            return None;
+        }
+        // Fixed-point check: never prune past any segment whose [min_lsn, max_lsn] straddles `acc`.
+        let mut acc = candidate;
+        loop {
+            let mut next = acc;
+            for seg in &db.columnar.segments {
+                if seg.zonemap.max_lsn > acc
+                    && seg.zonemap.min_lsn > 0
+                    && seg.zonemap.min_lsn <= acc
+                {
+                    next = next.min(seg.zonemap.min_lsn.saturating_sub(1));
+                }
+            }
+            if next == acc {
+                break;
+            }
+            acc = next;
+        }
+        Some(acc)
+    }
+
+    pub(crate) fn is_plain_incremental_spans_select(sql: &str) -> bool {
+        let Ok(crate::query::ast::Statement::Select(sel)) = crate::query::parser::parse_query(sql)
+        else {
             return false;
         };
         matches!(sel.from, crate::query::ast::TableRef::Spans)
@@ -25285,16 +25371,8 @@ impl TrajectDb {
                 .inner
                 .read()
                 .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-            let lww_active = db.lww_read_dedup_needed.load(Ordering::Acquire);
-            let memtable_empty =
-                db.span_memtable.is_empty() && db.flushing_span_memtable.is_empty();
-            let all_segs_have_lsn = db.columnar.segments.iter().all(|s| s.zonemap.max_lsn > 0);
             let pre_lsn = db.wal.last_lsn();
-            let prune_candidate_lsn = if !lww_active && memtable_empty && all_segs_have_lsn {
-                Some(pre_lsn)
-            } else {
-                None
-            };
+            let prune_candidate_lsn = Self::safe_prune_lsn_for_columnar(&db, pre_lsn);
             (
                 pre_lsn,
                 db.data_generation.load(Ordering::Relaxed),
@@ -25311,7 +25389,9 @@ impl TrajectDb {
         // `FROM spans` incremental query and WAL LSN has not advanced since `watermark_lsn`
         // (including cleanly across restart), skip re-running the full query while still pruning
         // any previously cached fingerprints whose segments are now flushed at or below `prune_lsn`.
-        if self.iceberg_scheduler.skip_unchanged_tick(sched, pre_lsn, pre_gen)
+        if self
+            .iceberg_scheduler
+            .skip_unchanged_tick(sched, pre_lsn, pre_gen)
             || (sched.incremental
                 && sched.runs_total > 0
                 && sched.watermark_lsn > 0
@@ -25339,27 +25419,58 @@ impl TrajectDb {
         ) {
             Ok(r) => r,
             Err(e) => {
-                let _ = self
-                    .iceberg_scheduler
-                    .finish_tick_error(&sched.schedule_id, e.to_string(), now);
+                let _ = self.iceberg_scheduler.finish_tick_error(
+                    &sched.schedule_id,
+                    e.to_string(),
+                    now,
+                );
                 return Err(e);
             }
         };
-        let post_lsn = self
+        let (post_lsn, post_gen, post_prune_lsn) = self
             .inner
             .read()
-            .map(|db| db.wal.last_lsn().max(pre_lsn))
-            .unwrap_or(pre_lsn);
-        let tick_batch = match self.iceberg_scheduler.filter_rows_for_tick(
+            .map(|db| {
+                let p_lsn = db.wal.last_lsn().max(pre_lsn);
+                let p_gen = db.data_generation.load(Ordering::Relaxed);
+                let prune_after = if is_plain_spans {
+                    prune_lsn.and_then(|c| Self::safe_prune_lsn_for_columnar(&db, c))
+                } else {
+                    None
+                };
+                (p_lsn, p_gen, prune_after)
+            })
+            .unwrap_or((pre_lsn, pre_gen, None));
+        let final_prune_lsn = if post_gen == pre_gen {
+            post_prune_lsn
+        } else {
+            None
+        };
+        // Before capacity-checking a plain flushed tick, drop any previously cached fingerprints
+        // already superseded by the persisted pre-tick watermark and non-straddling segments.
+        if let Some(old_safe_prune) = final_prune_lsn.map(|p| p.min(sched.watermark_lsn))
+            && min_lsn_ex.is_some()
+            && old_safe_prune > 0
+        {
+            let _ = self
+                .iceberg_scheduler
+                .prune_flushed_up_to(&sched.schedule_id, old_safe_prune);
+        }
+        let immediate_prune_only = sched.incremental
+            && final_prune_lsn.is_some_and(|p| p >= post_lsn && post_lsn <= pre_lsn);
+        let tick_batch = match self.iceberg_scheduler.filter_rows_for_tick_with_policy(
             &sched.schedule_id,
             &res.columns,
             res.rows,
+            immediate_prune_only,
         ) {
             Ok(v) => v,
             Err(e) => {
-                let _ = self
-                    .iceberg_scheduler
-                    .finish_tick_error(&sched.schedule_id, e.to_string(), now);
+                let _ = self.iceberg_scheduler.finish_tick_error(
+                    &sched.schedule_id,
+                    e.to_string(),
+                    now,
+                );
                 return Err(e);
             }
         };
@@ -25375,8 +25486,8 @@ impl TrajectDb {
                 Vec::new(),
                 pre_lsn,
                 post_lsn,
-                prune_lsn,
-                Some(pre_gen),
+                final_prune_lsn,
+                Some(post_gen),
                 now,
             );
         }
@@ -25416,14 +25527,16 @@ impl TrajectDb {
                 new_fps,
                 pre_lsn,
                 post_lsn,
-                prune_lsn,
-                Some(pre_gen),
+                final_prune_lsn,
+                Some(post_gen),
                 now,
             ),
             Err(e) => {
-                let _ = self
-                    .iceberg_scheduler
-                    .finish_tick_error(&sched.schedule_id, e.to_string(), now);
+                let _ = self.iceberg_scheduler.finish_tick_error(
+                    &sched.schedule_id,
+                    e.to_string(),
+                    now,
+                );
                 Err(e)
             }
         }

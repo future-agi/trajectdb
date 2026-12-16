@@ -14,6 +14,9 @@ serviceAccount:
 
 objectStore:
   primary: true
+  # Timed object-store publication interval in ms when objectStore.primary=true (default: 1000, 0 disables).
+  # Each publishing flush rotates a WAL segment into wal_archive/; see docs/operations/backup-restore-pitr.md.
+  publishIntervalMs: 1000
   # Set to your own bucket, for example `--set objectStore.uri=s3://BUCKET` or `gs://BUCKET`.
   # The placeholder below is not a valid bucket name.
   uri: "s3://<your-bucket>"

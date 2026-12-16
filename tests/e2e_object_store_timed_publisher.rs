@@ -1,4 +1,4 @@
-//! Timed object-store publication (`serve --object-store-publish-interval-ms`, off by default).
+//! Timed object-store publication (`serve --object-store-publish-interval-ms`, 1,000 ms by default; 0 disables).
 //!
 //! With `--object-store-primary`, readers only see what a flush has published. A quiet writer
 //! may never reach the size-triggered flush threshold, so without a timer its spans stay
@@ -217,4 +217,147 @@ fn publisher_tracks_pending_writes_and_stops_promptly() {
         "publisher took {:?} to stop",
         stop_requested.elapsed()
     );
+}
+
+#[cfg(unix)]
+struct ChildGuard(Option<std::process::Child>);
+
+#[cfg(unix)]
+impl ChildGuard {
+    fn new(child: std::process::Child) -> Self {
+        Self(Some(child))
+    }
+
+    fn take(&mut self) -> std::process::Child {
+        self.0.take().expect("child already consumed")
+    }
+}
+
+#[cfg(unix)]
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        if let Some(mut c) = self.0.take() {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn serve_starts_default_publisher_without_publish_interval_flag() {
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+    use std::process::{Command, Stdio};
+    use trajectdb::storage::object_store::{LocalFsObjectStore, ObjectStore};
+
+    let data_dir = TempDir::new("serve_data");
+    let obj_dir = TempDir::new("serve_obj");
+    let reader_dir = TempDir::new("serve_reader");
+    let prefix = "timed-publish-default/shard-0";
+
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .expect("bind ephemeral port")
+        .local_addr()
+        .expect("local addr")
+        .port();
+    let bind_addr = format!("127.0.0.1:{port}");
+
+    let mut child = ChildGuard::new(
+        Command::new(env!("CARGO_BIN_EXE_trajectdb"))
+            .env_remove("TRAJECTDB_OBJECT_STORE_PUBLISH_INTERVAL_MS")
+            .args([
+                "serve",
+                "--data",
+                data_dir.path().to_str().unwrap(),
+                "--bind",
+                &bind_addr,
+                "--object-store-dir",
+                obj_dir.path().to_str().unwrap(),
+                "--object-store-primary",
+                "--object-store-prefix",
+                prefix,
+                "--drain-secs",
+                "0",
+            ])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn trajectdb serve"),
+    );
+
+    let ready_deadline = Instant::now() + Duration::from_secs(15);
+    let mut ready = false;
+    while Instant::now() < ready_deadline {
+        if let Ok(mut stream) = TcpStream::connect(&bind_addr) {
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+            let req = format!("GET /readyz HTTP/1.1\r\nHost: {bind_addr}\r\nConnection: close\r\n\r\n");
+            if stream.write_all(req.as_bytes()).is_ok() {
+                let mut resp = String::new();
+                let _ = stream.read_to_string(&mut resp);
+                if resp.starts_with("HTTP/1.1 200") || resp.starts_with("HTTP/1.0 200") {
+                    ready = true;
+                    break;
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(ready, "trajectdb serve never became ready on {bind_addr}");
+
+    let payload = format!(
+        "{{\"spans\":[{{\"trace_id\":\"{:032x}\",\"span_id\":\"{:016x}\",\"name\":\"default-serve-quiet-1\"}},{{\"trace_id\":\"{:032x}\",\"span_id\":\"{:016x}\",\"name\":\"default-serve-quiet-2\"}}]}}",
+        101u64, 101u64, 102u64, 102u64
+    );
+    let mut post = TcpStream::connect(&bind_addr).expect("connect ingest");
+    post.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let req = format!(
+        "POST /api/v1/spans HTTP/1.1\r\nHost: {bind_addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        payload.len(),
+        payload
+    );
+    post.write_all(req.as_bytes()).expect("write ingest request");
+    let mut post_resp = String::new();
+    post.read_to_string(&mut post_resp).expect("read ingest response");
+    assert!(
+        post_resp.starts_with("HTTP/1.1 200") || post_resp.starts_with("HTTP/1.1 201"),
+        "ingest failed: {post_resp}"
+    );
+    drop(post);
+
+    let store: Arc<dyn ObjectStore> =
+        Arc::new(LocalFsObjectStore::new(obj_dir.path()).expect("open local fs store"));
+    let deadline = Instant::now() + Duration::from_secs(12);
+    let mut observed = 0i64;
+    while Instant::now() < deadline {
+        if store
+            .list(prefix)
+            .map(|keys| keys.iter().any(|k| k.contains("CURRENT") || k.ends_with(".tseg")))
+            .unwrap_or(false)
+        {
+            let mut r_cfg = DbConfig::new(reader_dir.path())
+                .with_read_only(true)
+                .with_manifest_poll_interval_ms(50);
+            r_cfg.cold_store = Some(store.clone());
+            r_cfg.object_store_prefix = prefix.to_string();
+            if let Ok(reader) = TrajectDb::open(r_cfg) {
+                observed = span_count(&reader);
+                if observed >= 2 {
+                    break;
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+
+    let child = child.take();
+    unsafe {
+        unsafe extern "C" {
+            fn kill(pid: i32, sig: i32) -> i32;
+        }
+        let _ = kill(child.id() as i32, 15);
+    }
+    let out = child.wait_with_output().expect("wait child");
+    assert!(out.status.success(), "serve exit failed: {} stderr={}", out.status, String::from_utf8_lossy(&out.stderr));
+    assert_eq!(observed, 2, "reader must observe both quiet spans without --object-store-publish-interval-ms (saw {observed})");
 }

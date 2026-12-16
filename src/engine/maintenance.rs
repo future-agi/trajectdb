@@ -19,10 +19,15 @@ impl TrajectDb {
                     return Ok(0);
                 }
                 let pins = self.branches.pinned_segment_refcounts();
-                allow_reconcile &= db.span_memtable.is_empty() && pins.is_empty();
-                let plan = db
-                    .columnar
-                    .plan_hot_merge(true, allow_reconcile, |id| pins.contains_key(&id))?;
+                let barriers = self.active_iceberg_watermark_barriers();
+                allow_reconcile &=
+                    barriers.is_empty() && db.span_memtable.is_empty() && pins.is_empty();
+                let plan = db.columnar.plan_hot_merge_with_barriers(
+                    true,
+                    allow_reconcile,
+                    |id| pins.contains_key(&id),
+                    &barriers,
+                )?;
                 (plan, db.data_generation.load(Ordering::Acquire))
             };
             let report = plan.report;
