@@ -40,6 +40,7 @@ fn run_python_check(script: &str, args: &[&str]) {
 
 #[test]
 fn sql_reference_examples_run_in_ci() {
+    run_python_check("scripts/test_check_sql_reference.py", &[]);
     run_python_check(
         "scripts/check_sql_reference.py",
         &["--binary", env!("CARGO_BIN_EXE_trajectdb")],
