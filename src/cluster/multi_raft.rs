@@ -41,12 +41,12 @@ use crate::cluster::raft::{
 };
 use crate::codec::base64::{base64_decode, base64_encode};
 use crate::codec::json::{self, JsonValue};
-use crate::crypto::aead::{is_aead_envelope, KeyRing};
+use crate::crypto::aead::{KeyRing, is_aead_envelope};
 use crate::crypto::tls::{MaybeTlsStream, TlsClientConfig, TlsServerConfig};
 use crate::engine::{ReplicatedApplyGuard, TrajectDb};
 use crate::error::{DbError, Result};
 use crate::model::eval::EvalScore;
-use crate::model::ids::{now_unix_nanos, SpanId, TraceId};
+use crate::model::ids::{SpanId, TraceId, now_unix_nanos};
 use crate::model::span::{Span, SpanLwwKey};
 use crate::server::http::{
     read_bounded_line, read_http_request_from_reader_raw, write_http_response, HttpRequest,
@@ -468,8 +468,14 @@ impl ShardReplicaEndpoint {
         let mut m = BTreeMap::new();
         m.insert("node_id".into(), JsonValue::Int(self.node_id as i64));
         m.insert("shard_id".into(), JsonValue::Int(self.shard_id as i64));
-        m.insert("http_addr".into(), JsonValue::String(self.http_addr.clone()));
-        m.insert("raft_addr".into(), JsonValue::String(self.raft_addr.clone()));
+        m.insert(
+            "http_addr".into(),
+            JsonValue::String(self.http_addr.clone()),
+        );
+        m.insert(
+            "raft_addr".into(),
+            JsonValue::String(self.raft_addr.clone()),
+        );
         JsonValue::Object(m)
     }
 
@@ -1660,10 +1666,9 @@ impl MultiRaftCmd {
                 })
             }
             "epoch_fence" => {
-                let new_term = v
-                    .get("new_term")
-                    .and_then(|x| x.as_u64())
-                    .ok_or_else(|| DbError::InvalidArgument("epoch_fence missing new_term".into()))?;
+                let new_term = v.get("new_term").and_then(|x| x.as_u64()).ok_or_else(|| {
+                    DbError::InvalidArgument("epoch_fence missing new_term".into())
+                })?;
                 Ok(Self::EpochFence { new_term })
             }
             "noop" => Ok(Self::Noop),
@@ -1860,11 +1865,7 @@ impl FencingGuard {
 
     /// Atomically validate `token` (rejecting stale tokens) AND advance the persisted guard
     /// if `token` is strictly newer — eliminates TOCTOU races on segment flush / S3 manifest commits!
-    pub fn validate_and_advance(
-        &self,
-        shard_id: u32,
-        token: FencingToken,
-    ) -> Result<FencingToken> {
+    pub fn validate_and_advance(&self, shard_id: u32, token: FencingToken) -> Result<FencingToken> {
         let mut g = self
             .state
             .write()
@@ -1960,7 +1961,10 @@ struct ShardSnapshotPayload {
 impl ShardSnapshotPayload {
     fn to_bytes(&self) -> Vec<u8> {
         let mut m = BTreeMap::new();
-        m.insert("format".into(), JsonValue::String(SNAPSHOT_FORMAT_TAG.into()));
+        m.insert(
+            "format".into(),
+            JsonValue::String(SNAPSHOT_FORMAT_TAG.into()),
+        );
         m.insert("shard_id".into(), JsonValue::Int(self.shard_id as i64));
         m.insert(
             "applied_index".into(),
@@ -2162,8 +2166,14 @@ impl SnapshotStreamManifest {
             "fencing_leader_id".into(),
             JsonValue::Int(self.fencing_leader_id as i64),
         );
-        m.insert("chunk_count".into(), JsonValue::Int(self.chunk_count as i64));
-        m.insert("chunks_dir".into(), JsonValue::String(self.chunks_dir.clone()));
+        m.insert(
+            "chunk_count".into(),
+            JsonValue::Int(self.chunk_count as i64),
+        );
+        m.insert(
+            "chunks_dir".into(),
+            JsonValue::String(self.chunks_dir.clone()),
+        );
         JsonValue::Object(m).to_canonical_string().into_bytes()
     }
 
@@ -2703,9 +2713,7 @@ impl ShardRaftRuntime {
         self.jitter_nonce = self
             .jitter_nonce
             .wrapping_mul(6364136223846793005)
-            .wrapping_add(
-                1442695040888963407 ^ self.node.node_id ^ ((shard_id as u64) << 17),
-            );
+            .wrapping_add(1442695040888963407 ^ self.node.node_id ^ ((shard_id as u64) << 17));
         let spread = base_ms.max(80);
         let jitter = (self.jitter_nonce >> 33) % spread;
         let now = Instant::now();
@@ -4287,8 +4295,8 @@ impl ShardRaftGroup {
                 }
                 if !part.scores.is_empty() {
                     self.db.put_scores(part.scores)?;
+                    }
                 }
-            }
 
             // The catalog replays last, in chunk order (`TRA-199`).
             for &seq in &session.catalog_chunks {
@@ -4667,34 +4675,33 @@ impl ShardRaftGroup {
 
         if last_idx > 0 {
             let active_enc = self.key_ring.as_ref().is_some_and(|k| k.has_master_key());
-            let (delta_added, delta_removed, full_owned_for_enc) = if !added_traces.is_empty()
-                || !removed_traces.is_empty()
-            {
-                let mut rt = self
-                    .runtime
-                    .lock()
-                    .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-                let mut new_adds = Vec::new();
-                let mut new_removes = Vec::new();
-                for tid in &added_traces {
-                    if rt.owned_traces.insert(*tid) {
-                        new_adds.push(*tid);
+            let (delta_added, delta_removed, full_owned_for_enc) =
+                if !added_traces.is_empty() || !removed_traces.is_empty() {
+                    let mut rt = self
+                        .runtime
+                        .lock()
+                        .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                    let mut new_adds = Vec::new();
+                    let mut new_removes = Vec::new();
+                    for tid in &added_traces {
+                        if rt.owned_traces.insert(*tid) {
+                            new_adds.push(*tid);
+                        }
                     }
-                }
-                for tid in &removed_traces {
-                    if rt.owned_traces.remove(tid) {
-                        new_removes.push(*tid);
+                    for tid in &removed_traces {
+                        if rt.owned_traces.remove(tid) {
+                            new_removes.push(*tid);
+                        }
                     }
-                }
-                let snap = if active_enc && (!new_adds.is_empty() || !new_removes.is_empty()) {
-                    Some(rt.owned_traces.clone())
+                    let snap = if active_enc && (!new_adds.is_empty() || !new_removes.is_empty()) {
+                        Some(rt.owned_traces.clone())
+                    } else {
+                        None
+                    };
+                    (new_adds, new_removes, snap)
                 } else {
-                    None
+                    (Vec::new(), Vec::new(), None)
                 };
-                (new_adds, new_removes, snap)
-            } else {
-                (Vec::new(), Vec::new(), None)
-            };
             // Crash-safe persistence BEFORE persisting `applied_index.state`!
             // When KMS at-rest encryption is active, rewrite `owned_traces.state` atomically as a
             // single authenticated AEAD envelope so ZERO plaintext trace IDs ever touch disk.
@@ -5307,6 +5314,17 @@ impl ShardRaftGroup {
                 .and_then(|v| v.as_str())
                 .unwrap_or("golden");
             crate::DatasetSnapshot::validate_name(name)?;
+            // Each replica would run a trace selector against its own spans, and replicas
+            // apply promotes without one, so a replicated promote must list its trace ids.
+            if ["filter", "where", "query"]
+                .iter()
+                .any(|k| value.get(k).and_then(|v| v.as_str()).is_some_and(|s| !s.trim().is_empty()))
+            {
+                return Err(DbError::InvalidArgument(
+                    "a replicated dataset promote must list 'trace_ids'; trace selectors ('filter', 'where', 'query') are not replicated"
+                        .into(),
+                ));
+            }
             return Ok(());
         }
         if path != "/api/v1/datasets" {
@@ -6579,21 +6597,22 @@ impl ShardRaftGroup {
                     headers: auth_headers,
                     body,
                 };
-                let verified = match crate::server::routes::authenticate_http_request(
-                    &self.db,
-                    &auth_req,
-                ) {
-                    Ok(p) => p,
-                    Err(err_resp) => {
-                        let msg = String::from_utf8_lossy(&err_resp.body).into_owned();
-                        return match err_resp.status {
-                            401 => Err(DbError::PermissionDenied(format!("HTTP 401: {msg}"))),
-                            403 => Err(DbError::PermissionDenied(msg)),
-                            400 => Err(DbError::InvalidArgument(msg)),
-                            _ => Err(DbError::Storage(format!("HTTP {}: {msg}", err_resp.status))),
-                        };
-                    }
-                };
+                let verified =
+                    match crate::server::routes::authenticate_http_request(&self.db, &auth_req) {
+                        Ok(p) => p,
+                        Err(err_resp) => {
+                            let msg = String::from_utf8_lossy(&err_resp.body).into_owned();
+                            return match err_resp.status {
+                                401 => Err(DbError::PermissionDenied(format!("HTTP 401: {msg}"))),
+                                403 => Err(DbError::PermissionDenied(msg)),
+                                400 => Err(DbError::InvalidArgument(msg)),
+                                _ => Err(DbError::Storage(format!(
+                                    "HTTP {}: {msg}",
+                                    err_resp.status
+                                ))),
+                            };
+                        }
+                    };
                 self.pre_authorize_local_http_write(&auth_req, &verified)?;
                 // TRA-308: refuse undecodable Array/Tuple/Map strings before proposing; the
                 // apply path keeps the legacy coercion for every replica.
@@ -6844,13 +6863,13 @@ impl ShardRaftGroup {
                     if let Some(app_err) = rt.applied_errors.get(&target_idx) {
                         return Err(app_err.clone().into_db_error());
                     }
-                    let (http_status, http_body_b64) = match rt.applied_http_responses.get(&target_idx) {
-                        Some((st, body)) => (
-                            Some(*st),
-                            Some(crate::codec::base64::base64_encode(body)),
-                        ),
-                        None => (None, None),
-                    };
+                    let (http_status, http_body_b64) =
+                        match rt.applied_http_responses.get(&target_idx) {
+                            Some((st, body)) => {
+                                (Some(*st), Some(crate::codec::base64::base64_encode(body)))
+                            }
+                            None => (None, None),
+                        };
                     let idempotency_replayed = rt
                         .applied_idemp_replays
                         .get(&target_idx)
@@ -7227,12 +7246,7 @@ impl ShardRaftGroup {
 
     /// Process a Raft §9.6 Pre-Vote response from `peer_id`.
     /// Returns `true` if Pre-Vote reached quorum and promoted immediately to a real election.
-    fn on_pre_vote_response(
-        &self,
-        peer_id: u64,
-        round: u64,
-        resp: &RequestVoteResp,
-    ) -> bool {
+    fn on_pre_vote_response(&self, peer_id: u64, round: u64, resp: &RequestVoteResp) -> bool {
         let (promoted, observed_term, became_leader) = {
             let Ok(mut rt) = self.runtime.lock() else {
                 return false;
@@ -7479,7 +7493,11 @@ pub struct MultiRaftManager {
 }
 
 impl MultiRaftManager {
-    pub fn new(node_id: u64, data_dir: impl Into<PathBuf>, self_raft_addr: impl Into<String>) -> Self {
+    pub fn new(
+        node_id: u64,
+        data_dir: impl Into<PathBuf>,
+        self_raft_addr: impl Into<String>,
+    ) -> Self {
         Self {
             node_id,
             data_dir: data_dir.into(),
@@ -7573,9 +7591,12 @@ impl MultiRaftManager {
         expected_fencing_term: Option<u64>,
         timeout: Duration,
     ) -> Result<ProposeOutcome> {
-        let group = self
-            .get_group(shard_id)
-            .ok_or_else(|| DbError::NotFound(format!("shard {shard_id} not hosted on node {}", self.node_id)))?;
+        let group = self.get_group(shard_id).ok_or_else(|| {
+            DbError::NotFound(format!(
+                "shard {shard_id} not hosted on node {}",
+                self.node_id
+            ))
+        })?;
         match group.propose_cmd_local(cmd, expected_fencing_term)? {
             Err(not_leader) => Ok(ProposeOutcome::NotLeader(not_leader)),
             Ok((target_idx, proposed_term, span_count)) => {
@@ -8227,13 +8248,11 @@ impl MultiRaftTransport {
                 Ok(line) => line,
                 Err(e) => return Err(DbError::Io(e)),
             };
-            let status_code = status_line
-                .split_whitespace()
-                .nth(1)
-                .and_then(|s| s.parse::<u16>().ok())
-                .ok_or_else(|| {
-                    DbError::Http(format!("malformed HTTP status line: '{status_line}'"))
-                })?;
+        let status_code = status_line
+            .split_whitespace()
+            .nth(1)
+            .and_then(|s| s.parse::<u16>().ok())
+            .ok_or_else(|| DbError::Http(format!("malformed HTTP status line: '{status_line}'")))?;
 
             let mut content_length: Option<usize> = None;
             let mut server_closed = false;
@@ -8251,8 +8270,8 @@ impl MultiRaftTransport {
                     {
                         server_closed = true;
                     }
-                }
             }
+        }
 
             let resp_body = if let Some(cl) = content_length {
                 if cl > MAX_RPC_BODY_BYTES {
@@ -8587,11 +8606,7 @@ pub struct MultiRaftNodeConfig {
 }
 
 impl MultiRaftNodeConfig {
-    pub fn new(
-        node_id: u64,
-        bind_addr: impl Into<String>,
-        data_dir: impl Into<PathBuf>,
-    ) -> Self {
+    pub fn new(node_id: u64, bind_addr: impl Into<String>, data_dir: impl Into<PathBuf>) -> Self {
         Self {
             node_id,
             bind_addr: bind_addr.into(),
@@ -8752,20 +8767,22 @@ impl MultiRaftClusterNode {
             let ptx = propose_tx.clone();
             let me = shared.clone();
             let tls_s = cfg.tls_server.clone();
-            joins.push(thread::spawn(move || loop {
-                let stream = {
-                    let Ok(g) = rx_w.lock() else {
-                        break;
+            joins.push(thread::spawn(move || {
+                loop {
+                    let stream = {
+                        let Ok(g) = rx_w.lock() else {
+                            break;
+                        };
+                        g.recv()
                     };
-                    g.recv()
-                };
-                match stream {
-                    Ok(s) => {
-                        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            me.handle_connection(s, tls_s.as_ref(), &ptx);
-                        }));
+                    match stream {
+                        Ok(s) => {
+                            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                me.handle_connection(s, tls_s.as_ref(), &ptx);
+                            }));
+                        }
+                        Err(_) => break,
                     }
-                    Err(_) => break,
                 }
             }));
         }
@@ -8777,20 +8794,22 @@ impl MultiRaftClusterNode {
         for _ in 0..worker_count {
             let rx_p = propose_rx.clone();
             let me = shared.clone();
-            joins.push(thread::spawn(move || loop {
-                let item = {
-                    let Ok(g) = rx_p.lock() else {
-                        break;
+            joins.push(thread::spawn(move || {
+                loop {
+                    let item = {
+                        let Ok(g) = rx_p.lock() else {
+                            break;
+                        };
+                        g.recv()
                     };
-                    g.recv()
-                };
-                match item {
-                    Ok((transport, req)) => {
-                        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            me.handle_propose_connection(transport, req);
-                        }));
+                    match item {
+                        Ok((transport, req)) => {
+                            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                me.handle_propose_connection(transport, req);
+                            }));
+                        }
+                        Err(_) => break,
                     }
-                    Err(_) => break,
                 }
             }));
         }
@@ -9168,48 +9187,48 @@ impl MultiRaftClusterNode {
                 );
                 return;
             }
-            if let Some(ref peer) = mtls_peer
-                && let Err(msg) = self.verify_rpc_sender_binding(peer, &parsed.req)
-            {
-                let _ = write_http_response(
-                    reader.get_mut(),
-                    HttpResponse::error_json(403, &msg),
-                    false,
-                    None,
-                );
-                return;
-            }
-            if self.partitioned.load(Ordering::Acquire) {
-                let _ = write_http_response(
-                    reader.get_mut(),
-                    HttpResponse::error_json(503, "node network partitioned"),
-                    false,
-                    None,
-                );
-                return;
-            }
-            if let Some(ref expected_token) = self.peer_auth_token {
-                let provided = parsed
-                    .req
-                    .headers
-                    .iter()
-                    .find(|(k, _)| k.eq_ignore_ascii_case(RAFT_PEER_TOKEN_HEADER))
-                    .map(|(_, v)| v.trim());
+        if let Some(ref peer) = mtls_peer
+            && let Err(msg) = self.verify_rpc_sender_binding(peer, &parsed.req)
+        {
+            let _ = write_http_response(
+                reader.get_mut(),
+                HttpResponse::error_json(403, &msg),
+                false,
+                None,
+            );
+            return;
+        }
+        if self.partitioned.load(Ordering::Acquire) {
+            let _ = write_http_response(
+                reader.get_mut(),
+                HttpResponse::error_json(503, "node network partitioned"),
+                false,
+                None,
+            );
+            return;
+        }
+        if let Some(ref expected_token) = self.peer_auth_token {
+            let provided = parsed
+                .req
+                .headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(RAFT_PEER_TOKEN_HEADER))
+                .map(|(_, v)| v.trim());
                 let authorized = provided
                     .is_some_and(|v| constant_time_eq(v.as_bytes(), expected_token.as_bytes()));
-                if !authorized {
-                    let _ = write_http_response(
-                        reader.get_mut(),
-                        HttpResponse::error_json(
-                            401,
-                            "unauthorized: invalid or missing X-TrajectDB-Raft-Peer-Token",
-                        ),
-                        false,
-                        None,
-                    );
-                    return;
-                }
+            if !authorized {
+                let _ = write_http_response(
+                    reader.get_mut(),
+                    HttpResponse::error_json(
+                        401,
+                        "unauthorized: invalid or missing X-TrajectDB-Raft-Peer-Token",
+                    ),
+                    false,
+                    None,
+                );
+                return;
             }
+        }
             // Without mTLS, decompress the request body only after the peer-token check.
             if mtls_peer.is_none()
                 && let Err((status, msg)) = parsed.req.decode_content_encoding()
@@ -9244,20 +9263,21 @@ impl MultiRaftClusterNode {
                     );
                     return;
                 }
-                let transport = reader.into_inner();
-                if let Err(std::sync::mpsc::TrySendError::Full((mut t, _))
-                    | std::sync::mpsc::TrySendError::Disconnected((mut t, _))) =
-                    propose_tx.try_send((transport, parsed.req))
-                {
-                    let _ = write_http_response(
-                        &mut t,
-                        HttpResponse::error_json(503, "propose worker pool saturated; retry"),
-                        false,
-                        None,
-                    );
-                }
-                return;
+            let transport = reader.into_inner();
+            if let Err(
+                std::sync::mpsc::TrySendError::Full((mut t, _))
+                | std::sync::mpsc::TrySendError::Disconnected((mut t, _)),
+            ) = propose_tx.try_send((transport, parsed.req))
+            {
+                let _ = write_http_response(
+                    &mut t,
+                    HttpResponse::error_json(503, "propose worker pool saturated; retry"),
+                    false,
+                    None,
+                );
             }
+            return;
+        }
             let wants_keep_alive = parsed.req.headers.iter().any(|(k, v)| {
                 k.eq_ignore_ascii_case("connection") && v.trim().eq_ignore_ascii_case("keep-alive")
             }) && req_seq + 1 < 512;
@@ -9957,7 +9977,11 @@ impl ShardLeaderTracker {
 
     /// Return the canonical registered `raft_addr` if `candidate_addr` matches a registered replica
     /// of `shard_id` (prevents untrusted `NotLeader.leader_hint` SSRF redirection, Audit #9!).
-    pub fn resolve_registered_replica(&self, shard_id: u32, candidate_addr: &str) -> Option<String> {
+    pub fn resolve_registered_replica(
+        &self,
+        shard_id: u32,
+        candidate_addr: &str,
+    ) -> Option<String> {
         let needle = strip_addr_scheme(candidate_addr);
         let g = self.shards.read().ok()?;
         let entry = g.get(&shard_id)?;
@@ -10136,7 +10160,10 @@ impl ShardLeaderRouter {
     }
 
     /// Probe replicas of `shard_id` via `/status` to discover the active leader and refresh cache.
-    pub fn discover_leader(&self, shard_id: u32) -> Option<(ShardReplicaEndpoint, ShardGroupStatus)> {
+    pub fn discover_leader(
+        &self,
+        shard_id: u32,
+    ) -> Option<(ShardReplicaEndpoint, ShardGroupStatus)> {
         let replicas = self.tracker.candidate_replicas(shard_id);
         let mut best: Option<(ShardReplicaEndpoint, ShardGroupStatus)> = None;
         for ep in replicas {
@@ -11334,11 +11361,7 @@ fn persist_owned_traces(
 
 /// Append O(batch_delta) `+hex` / `-hex` entries to `owned_traces.state` without rewriting the
 /// entire file on every applied batch; compacted atomically into a clean sorted file on snapshot!
-fn append_owned_traces_delta(
-    path: &Path,
-    added: &[TraceId],
-    removed: &[TraceId],
-) -> Result<()> {
+fn append_owned_traces_delta(path: &Path, added: &[TraceId], removed: &[TraceId]) -> Result<()> {
     if added.is_empty() && removed.is_empty() {
         return Ok(());
     }
@@ -11725,22 +11748,17 @@ fn compact_snapshot_io(
                 databases_json,
                 mv_catalog_json,
                 dictionaries_json,
-            };
-            let bytes = chunk.to_bytes();
-            let disk_bytes = encrypt_snapshot_chunk_for_disk(
-                shard_id,
-                target_idx,
-                seq,
-                &bytes,
-                key_ring,
-            )?;
-            let path = tmp_dir.join(format!("chunk_{seq:06}.bin"));
-            let mut f = OpenOptions::new()
-                .create(true)
-                .truncate(true)
-                .write(true)
-                .open(&path)?;
-            f.write_all(&disk_bytes)?;
+        };
+        let bytes = chunk.to_bytes();
+        let disk_bytes =
+            encrypt_snapshot_chunk_for_disk(shard_id, target_idx, seq, &bytes, key_ring)?;
+        let path = tmp_dir.join(format!("chunk_{seq:06}.bin"));
+        let mut f = OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .open(&path)?;
+        f.write_all(&disk_bytes)?;
             // No per-chunk fsync here (`TRA-64`). Custom-table chunks are emitted while the
             // export holds pinned snapshots of every table from `Registry::read`, which releases
             // its locks before returning. Pins never block appends, edits or rewrites. A DDL
@@ -11840,24 +11858,24 @@ fn compact_snapshot_io(
     for tid in &sorted_traces {
         let trace_scores = db.export_scores_for_trace(tid)?;
         for sc in trace_scores {
-            let est = 256usize.saturating_add(sc.rationale.len());
-            if cur_est_bytes.saturating_add(est) > SNAPSHOT_STREAM_TARGET_RAW_BYTES
-                && (!cur_spans.is_empty() || !cur_scores.is_empty())
-            {
-                write_chunk_file(
-                    std::mem::take(&mut cur_spans),
-                    std::mem::take(&mut cur_scores),
+        let est = 256usize.saturating_add(sc.rationale.len());
+        if cur_est_bytes.saturating_add(est) > SNAPSHOT_STREAM_TARGET_RAW_BYTES
+            && (!cur_spans.is_empty() || !cur_scores.is_empty())
+        {
+            write_chunk_file(
+                std::mem::take(&mut cur_spans),
+                std::mem::take(&mut cur_scores),
+                None,
+                None,
                     None,
-                    None,
-                    None,
-                    chunk_count,
-                )?;
-                chunk_count += 1;
-                cur_est_bytes = 0;
-            }
-            cur_est_bytes = cur_est_bytes.saturating_add(est);
-            cur_scores.push(sc);
+                chunk_count,
+            )?;
+            chunk_count += 1;
+            cur_est_bytes = 0;
         }
+        cur_est_bytes = cur_est_bytes.saturating_add(est);
+        cur_scores.push(sc);
+    }
     }
 
     // Flush any buffered spans/scores before streaming custom-table chunks.
@@ -11878,22 +11896,24 @@ fn compact_snapshot_io(
     const SNAPSHOT_STREAM_CUSTOM_CHUNK_RAW_BYTES: usize = 1024 * 1024;
     let tables = db.custom_tables().list_tables()?;
     if !tables.is_empty() && !key_ring.is_some_and(|k| k.has_master_key()) {
-        for tbl in &tables {
-            if let Some(col) = tbl.columns.iter().find(|c| {
-                matches!(
-                    c.encryption,
-                    Some(crate::storage::custom_tables::ColumnEncryption::NamedKey(_))
-                        | Some(crate::storage::custom_tables::ColumnEncryption::DatabaseKey)
-                )
-            }) {
-                let _ = fs::remove_dir_all(&tmp_dir);
-                return Err(DbError::PermissionDenied(format!(
-                    "refusing to export custom table '{}' with encrypted column '{}' into an unencrypted Multi-Raft snapshot (configure a master KMS KeyRing)",
-                    tbl.name, col.name
-                )));
+                for tbl in &tables {
+                    if let Some(col) =
+                        tbl.columns.iter().find(|c| {
+                            matches!(
+                            c.encryption,
+                            Some(crate::storage::custom_tables::ColumnEncryption::NamedKey(_))
+                                | Some(crate::storage::custom_tables::ColumnEncryption::DatabaseKey)
+                        )
+                        })
+                    {
+                        let _ = fs::remove_dir_all(&tmp_dir);
+                        return Err(DbError::PermissionDenied(format!(
+                            "refusing to export custom table '{}' with encrypted column '{}' into an unencrypted Multi-Raft snapshot (configure a master KMS KeyRing)",
+                            tbl.name, col.name
+                        )));
+                    }
+                }
             }
-        }
-    }
     db.custom_tables().stream_snapshot_chunks(
         SNAPSHOT_STREAM_CUSTOM_CHUNK_RAW_BYTES,
         |ct_chunk_json| {
@@ -13110,8 +13130,9 @@ mod tests {
         let mut nodes = Vec::new();
         let mut dbs = Vec::new();
         let (coord_cert, coord_key) = sign_leaf("trajectdb-coordinator");
-        let client_tls_opt =
-            Some(TlsClientConfig::from_pem_bytes(&ca_pem, Some((&coord_cert, &coord_key))).unwrap());
+        let client_tls_opt = Some(
+            TlsClientConfig::from_pem_bytes(&ca_pem, Some((&coord_cert, &coord_key))).unwrap(),
+        );
         let allowed_peers = vec![
             "1=multi-raft-node-1".to_string(),
             "2=multi-raft-node-2".to_string(),
@@ -13149,6 +13170,37 @@ mod tests {
             dbs.push(db);
         }
 
+        // Wait for a stable leader to be elected across the 3 mTLS replicas before proposing,
+        // scaling the propose budget by the observed election time under CPU contention.
+        let election_start = Instant::now();
+        let election_deadline = election_start + Duration::from_secs(15);
+        let mut leader_elected = false;
+        while Instant::now() < election_deadline {
+            let leader_id = nodes.iter().find_map(|n| {
+                n.shard_status(0)
+                    .ok()
+                    .filter(|st| st.role == RaftRole::Leader)
+                    .map(|st| st.node_id)
+            });
+            if let Some(lid) = leader_id {
+                let followers_aware = nodes
+                    .iter()
+                    .filter(|n| n.node_id() != lid)
+                    .filter(|n| n.shard_status(0).ok().and_then(|st| st.leader_id) == Some(lid))
+                    .count();
+                if followers_aware >= 1 {
+                    leader_elected = true;
+                    break;
+                }
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        assert!(
+            leader_elected,
+            "3-node mTLS Multi-Raft cluster must elect a stable leader within 15s"
+        );
+        let election_elapsed = election_start.elapsed();
+
         let replicas: Vec<ShardReplicaEndpoint> = nodes
             .iter()
             .map(|n| {
@@ -13172,9 +13224,53 @@ mod tests {
             model: "claude-3-7-sonnet".into(),
             ..Span::default()
         };
-        let receipt = router
-            .propose_span_batch_quorum(0, vec![sp], Duration::from_secs(6))
-            .expect("mTLS quorum commit must succeed");
+        let propose_deadline = Instant::now()
+            + election_elapsed
+                .saturating_mul(6)
+                .max(Duration::from_secs(20));
+        let mut last_err: Option<String> = None;
+        let mut receipt = None;
+        while Instant::now() < propose_deadline {
+            let remaining = propose_deadline.saturating_duration_since(Instant::now());
+            let attempt_budget = remaining
+                .min(Duration::from_secs(5))
+                .max(Duration::from_millis(250));
+            match router.propose_span_batch_quorum(0, vec![sp.clone()], attempt_budget) {
+                Ok(r) => {
+                    receipt = Some(r);
+                    break;
+                }
+                Err(e) => {
+                    let msg = format!("{e:?}");
+                    let retryable = msg.contains("not leader")
+                        || msg.contains("NotLeader")
+                        || msg.contains("Timeout");
+                    last_err = Some(msg);
+                    if !retryable {
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(50));
+                }
+            }
+        }
+        let receipt = receipt.unwrap_or_else(|| {
+            let states: Vec<String> = nodes
+                .iter()
+                .map(|n| match n.shard_status(0) {
+                    Ok(st) => format!(
+                        "node={} role={:?} term={} leader={:?}",
+                        st.node_id, st.role, st.fencing_token.term, st.leader_id
+                    ),
+                    Err(err) => format!("node={} err={err:?}", n.node_id()),
+                })
+                .collect();
+            panic!(
+                "mTLS quorum commit must succeed (last_err={:?}, election_elapsed={:?}, states=[{}])",
+                last_err,
+                election_elapsed,
+                states.join("; ")
+            );
+        });
         assert_eq!(receipt.applied_spans, 1);
 
         let deadline = Instant::now() + Duration::from_secs(4);

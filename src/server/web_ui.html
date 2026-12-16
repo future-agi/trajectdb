@@ -37,6 +37,64 @@
   .ok { color: var(--ok); } .err { color: var(--err); } .warn { color: var(--warn); }
   pre { background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 14px; overflow-x: auto; font-size: 12px; line-height: 1.5; }
   .pill { display: inline-block; padding: 2px 7px; border-radius: 5px; font-size: 11px; background: var(--panel2); border: 1px solid var(--border); }
+  .wf-summary { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 12px; }
+  .wf-kpi { background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 8px 12px; min-width: 110px; }
+  .wf-kpi .k { font-size: 10px; text-transform: uppercase; color: var(--muted); letter-spacing: 0.5px; }
+  .wf-kpi .v { font-size: 14px; font-weight: 700; margin-top: 2px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+  .wf-toolbar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; justify-content: space-between; margin-bottom: 10px; padding: 8px 10px; background: var(--panel); border: 1px solid var(--border); border-radius: 8px; }
+  .wf-btn-group { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+  .wf-btn { background: var(--panel2); color: var(--muted); border: 1px solid var(--border); border-radius: 6px; padding: 5px 10px; cursor: pointer; font-size: 12px; }
+  .wf-btn.active { background: rgba(56, 189, 248, 0.16); color: var(--accent); border-color: var(--accent); font-weight: 600; }
+  .wf-btn:hover { color: var(--text); border-color: var(--accent); }
+  .wf-layout { display: grid; grid-template-columns: minmax(0, 1.55fr) minmax(300px, 0.95fr); gap: 12px; align-items: start; }
+  @media (max-width: 1080px) { .wf-layout { grid-template-columns: 1fr; } }
+  .wf-panel { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; overflow: hidden; min-width: 0; }
+  .wf-header { display: grid; grid-template-columns: minmax(220px, 1.15fr) minmax(180px, 1fr) 86px; gap: 8px; padding: 8px 12px; background: var(--panel2); border-bottom: 1px solid var(--border); font-size: 11px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.4px; align-items: center; }
+  .wf-axis { display: flex; justify-content: space-between; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 10px; }
+  .wf-rows { max-height: 540px; overflow-y: auto; }
+  .wf-row { display: grid; grid-template-columns: minmax(220px, 1.15fr) minmax(180px, 1fr) 86px; gap: 8px; padding: 6px 12px; border-bottom: 1px solid rgba(36, 48, 74, 0.55); align-items: center; cursor: pointer; font-size: 12px; }
+  .wf-row:hover { background: rgba(56, 189, 248, 0.08); }
+  .wf-row.selected { background: rgba(56, 189, 248, 0.14); box-shadow: inset 3px 0 0 var(--accent); }
+  .wf-row.crit { background: rgba(245, 158, 11, 0.06); }
+  .wf-row.crit.selected { background: rgba(56, 189, 248, 0.16); }
+  .wf-row.tree-only { grid-template-columns: minmax(0, 1fr) 110px; }
+  .wf-tree-cell { display: flex; align-items: center; gap: 6px; min-width: 0; overflow: hidden; }
+  .wf-toggle { width: 18px; height: 18px; flex: 0 0 18px; display: inline-flex; align-items: center; justify-content: center; background: transparent; border: 1px solid transparent; border-radius: 4px; color: var(--muted); cursor: pointer; font-size: 11px; padding: 0; }
+  .wf-toggle:hover { border-color: var(--border); color: var(--text); background: var(--panel2); }
+  .wf-toggle.leaf { visibility: hidden; pointer-events: none; }
+  .wf-kind { flex: 0 0 auto; font-size: 10px; font-weight: 700; padding: 1px 6px; border-radius: 4px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; letter-spacing: 0.3px; }
+  .wf-kind-AGENT { background: rgba(56, 189, 248, 0.18); color: #7dd3fc; border: 1px solid rgba(56, 189, 248, 0.35); }
+  .wf-kind-LLM { background: rgba(167, 139, 250, 0.18); color: #c4b5fd; border: 1px solid rgba(167, 139, 250, 0.35); }
+  .wf-kind-TOOL { background: rgba(34, 197, 94, 0.18); color: #86efac; border: 1px solid rgba(34, 197, 94, 0.35); }
+  .wf-kind-RETRIEVAL { background: rgba(245, 158, 11, 0.18); color: #fcd34d; border: 1px solid rgba(245, 158, 11, 0.35); }
+  .wf-kind-OTHER { background: rgba(148, 163, 184, 0.16); color: #cbd5e1; border: 1px solid rgba(148, 163, 184, 0.3); }
+  .wf-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+  .wf-crit-badge { flex: 0 0 auto; font-size: 10px; color: var(--warn); font-weight: 700; }
+  .wf-err-badge { flex: 0 0 auto; font-size: 10px; color: var(--err); font-weight: 700; }
+  .wf-bar-track { position: relative; height: 18px; background: rgba(24, 32, 50, 0.9); border-radius: 4px; overflow: hidden; border: 1px solid rgba(36, 48, 74, 0.7); }
+  .wf-bar { position: absolute; top: 2px; bottom: 2px; border-radius: 3px; min-width: 3px; background: var(--accent); opacity: 0.85; }
+  .wf-bar.kind-LLM { background: var(--purple); }
+  .wf-bar.kind-TOOL { background: var(--ok); }
+  .wf-bar.kind-RETRIEVAL { background: #14b8a6; }
+  .wf-bar.err { background: var(--err); }
+  .wf-bar.crit { box-shadow: 0 0 0 1.5px var(--warn); opacity: 1; }
+  .wf-dur { text-align: right; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; color: var(--muted); white-space: nowrap; }
+  .wf-inspector { padding: 12px 14px; max-height: 580px; overflow-y: auto; }
+  .wf-inspector h4 { margin: 0 0 6px 0; font-size: 14px; word-break: break-word; }
+  .wf-meta-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; margin: 10px 0; }
+  .wf-meta-item { background: var(--panel2); border: 1px solid var(--border); border-radius: 6px; padding: 6px 8px; min-width: 0; }
+  .wf-meta-item .k { font-size: 10px; text-transform: uppercase; color: var(--muted); }
+  .wf-meta-item .v { font-size: 12px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; margin-top: 2px; overflow-wrap: anywhere; }
+  details.wf-section { border: 1px solid var(--border); border-radius: 8px; margin-top: 10px; background: var(--panel2); overflow: hidden; }
+  details.wf-section summary { padding: 8px 10px; cursor: pointer; font-size: 12px; font-weight: 600; color: var(--text); user-select: none; list-style: none; display: flex; justify-content: space-between; align-items: center; }
+  details.wf-section summary::after { content: "+"; color: var(--muted); font-family: ui-monospace, monospace; }
+  details.wf-section[open] summary::after { content: "−"; }
+  details.wf-section .wf-sec-body { padding: 8px 10px; border-top: 1px solid var(--border); background: var(--panel); }
+  .wf-kv { width: 100%; border-collapse: collapse; margin: 0; font-size: 11px; table-layout: fixed; }
+  .wf-kv td { padding: 4px 6px; border-bottom: 1px solid rgba(36, 48, 74, 0.5); vertical-align: top; overflow-wrap: anywhere; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+  .wf-kv td:first-child { width: 38%; color: var(--muted); }
+  .wf-json-box { max-height: 460px; overflow: auto; white-space: pre-wrap; word-break: break-word; margin: 0; }
+  .wf-anomaly { display: inline-flex; align-items: center; gap: 6px; padding: 4px 9px; border-radius: 6px; font-size: 11px; background: rgba(245, 158, 11, 0.14); border: 1px solid rgba(245, 158, 11, 0.4); color: #fcd34d; }
 </style>
 </head>
 <body>
@@ -195,6 +253,328 @@ function jumpTrace(tid) {
   inspectTrace();
 }
 
+const traceUiState = {
+  tree: null,
+  cache: null,
+  mode: 'waterfall',
+  scale: 'duration',
+  criticalOnly: false,
+  collapsed: new Set(),
+  selectedSpanId: null,
+};
+
+function fmtMs(ms) {
+  const n = Number(ms || 0);
+  if (n >= 1000) return (n / 1000).toFixed(2) + ' s';
+  if (n >= 10) return n.toFixed(1) + ' ms';
+  return n.toFixed(2) + ' ms';
+}
+
+function fmtUsd(v) {
+  const n = Number(v || 0);
+  if (n === 0) return '$0.0000';
+  if (n < 0.0001) return '$' + n.toExponential(2);
+  return '$' + n.toFixed(4);
+}
+
+function spanLabel(span) {
+  if (!span) return 'unknown';
+  if (span.name) return span.name;
+  if (span.tool_name) return span.tool_name;
+  if (span.model) return span.model;
+  if (span.operation_name) return span.operation_name;
+  return span.span_id || 'span';
+}
+
+function kindClass(kind) {
+  const k = String(kind || 'OTHER').toUpperCase();
+  return ['AGENT', 'LLM', 'TOOL', 'RETRIEVAL'].includes(k) ? k : 'OTHER';
+}
+
+function flattenTreeNodes(roots) {
+  const flat = [];
+  let minStartNs = Infinity;
+  let maxEndNs = 0;
+  // Walk with an explicit stack (pre-order) so a long parent chain cannot overflow the call stack.
+  const stack = [];
+  const rootList = roots || [];
+  for (let i = rootList.length - 1; i >= 0; i--) stack.push([rootList[i], 0, null]);
+  while (stack.length) {
+    const [node, depth, parentId] = stack.pop();
+    if (!node || !node.span) continue;
+    const sp = node.span;
+    const sid = sp.span_id || `node-${flat.length}`;
+    const startNs = Number(sp.start_ns || 0);
+    const endNs = Number(sp.end_ns || startNs);
+    if (startNs > 0 && startNs < minStartNs) minStartNs = startNs;
+    if (endNs > maxEndNs) maxEndNs = endNs;
+    const children = Array.isArray(node.children) ? node.children : [];
+    flat.push({
+      id: sid,
+      parentId,
+      depth: typeof node.depth === 'number' ? node.depth : depth,
+      onCriticalPath: Boolean(node.on_critical_path),
+      materializedPath: node.materialized_path || '',
+      hasChildren: children.length > 0,
+      childCount: children.length,
+      span: sp,
+    });
+    for (let i = children.length - 1; i >= 0; i--) stack.push([children[i], depth + 1, sid]);
+  }
+  if (!Number.isFinite(minStartNs)) minStartNs = 0;
+  return { flat, minStartNs, maxEndNs };
+}
+
+function visibleFlatNodes(flat) {
+  const byId = new Map(flat.map(n => [n.id, n]));
+  return flat.filter(n => {
+    if (traceUiState.criticalOnly && !n.onCriticalPath) return false;
+    let pid = n.parentId;
+    while (pid) {
+      if (traceUiState.collapsed.has(pid)) return false;
+      const parent = byId.get(pid);
+      pid = parent ? parent.parentId : null;
+    }
+    return true;
+  });
+}
+
+function setTraceMode(mode) { traceUiState.mode = mode; renderTraceView(); }
+function setTraceScale(scale) { traceUiState.scale = scale; renderTraceView(); }
+function toggleCriticalOnly() { traceUiState.criticalOnly = !traceUiState.criticalOnly; renderTraceView(); }
+function selectTraceSpan(id) { traceUiState.selectedSpanId = id; renderTraceView(); }
+function toggleTraceNode(id, ev) {
+  if (ev) ev.stopPropagation();
+  if (traceUiState.collapsed.has(id)) traceUiState.collapsed.delete(id);
+  else traceUiState.collapsed.add(id);
+  renderTraceView();
+}
+function expandAllTraceNodes() { traceUiState.collapsed.clear(); renderTraceView(); }
+function collapseAllTraceNodes() {
+  const { flat } = flattenTreeNodes((traceUiState.tree && traceUiState.tree.roots) || []);
+  traceUiState.collapsed = new Set(flat.filter(n => n.hasChildren && n.depth >= 0).map(n => n.id));
+  renderTraceView();
+}
+
+function renderSpanInspector(node, minStartNs) {
+  if (!node) return '<div class="wf-inspector"><div style="color:var(--muted)">Select a span to inspect details and attributes.</div></div>';
+  const sp = node.span;
+  const kc = kindClass(sp.kind);
+  const startOffsetMs = minStartNs > 0 && sp.start_ns ? (Number(sp.start_ns) - minStartNs) / 1e6 : 0;
+  const totalTokens = Number(sp.input_tokens || 0) + Number(sp.output_tokens || 0);
+  const attrs = sp.attributes && typeof sp.attributes === 'object' ? Object.entries(sp.attributes) : [];
+  const ioEntries = [];
+  for (const key of ['tool_name', 'tool_args', 'tool_result', 'input', 'output', 'status_message', 'finish_reason', 'messages']) {
+    const val = sp[key];
+    if (val !== undefined && val !== null && val !== '' && !(Array.isArray(val) && val.length === 0)) {
+      ioEntries.push([key, typeof val === 'string' ? val : JSON.stringify(val, null, 2)]);
+    }
+  }
+  const attrRows = attrs.length
+    ? '<table class="wf-kv">' + attrs.map(([k, v]) => {
+        const txt = typeof v === 'string' ? v : JSON.stringify(v);
+        return `<tr><td>${escapeHtml(k)}</td><td>${escapeHtml(txt)}</td></tr>`;
+      }).join('') + '</table>'
+    : '<div style="color:var(--muted);font-size:12px">No span attributes recorded.</div>';
+  const ioHtml = ioEntries.length
+    ? `<details class="wf-section"><summary>Inputs, Outputs &amp; Messages (${ioEntries.length})</summary><div class="wf-sec-body"><table class="wf-kv">` +
+      ioEntries.map(([k, v]) => `<tr><td>${escapeHtml(k)}</td><td><pre class="wf-json-box" style="max-height:180px;padding:6px">${escapeHtml(v)}</pre></td></tr>`).join('') +
+      '</table></div></details>'
+    : '';
+  return `<div class="wf-inspector">
+    <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;margin-bottom:6px">
+      <span class="wf-kind wf-kind-${kc}">${escapeHtml(sp.kind || 'SPAN')}</span>
+      <span class="pill ${sp.status === 'ERROR' ? 'err' : 'ok'}">${escapeHtml(sp.status || 'OK')}</span>
+      ${node.onCriticalPath ? '<span class="pill" style="border-color:var(--warn);color:var(--warn)">★ Critical Path</span>' : ''}
+    </div>
+    <h4>${escapeHtml(spanLabel(sp))}</h4>
+    <div style="font-size:11px;color:var(--muted);font-family:ui-monospace,monospace;word-break:break-all">span_id: ${escapeHtml(sp.span_id || '')}${sp.parent_span_id ? ' · parent: ' + escapeHtml(sp.parent_span_id) : ' · root'}</div>
+    <div class="wf-meta-grid">
+      <div class="wf-meta-item"><div class="k">Duration</div><div class="v">${fmtMs(sp.duration_ms)}</div></div>
+      <div class="wf-meta-item"><div class="k">Start Offset</div><div class="v">+${fmtMs(startOffsetMs)}</div></div>
+      <div class="wf-meta-item"><div class="k">Tokens (In / Out)</div><div class="v">${Number(sp.input_tokens || 0)} / ${Number(sp.output_tokens || 0)} (${totalTokens})</div></div>
+      <div class="wf-meta-item"><div class="k">Cost / Cache Read</div><div class="v">${fmtUsd(sp.cost_usd)} · ${Number(sp.cache_read_tokens || 0)}</div></div>
+      ${sp.model ? `<div class="wf-meta-item"><div class="k">Model</div><div class="v">${escapeHtml(sp.model)}</div></div>` : ''}
+      ${sp.provider ? `<div class="wf-meta-item"><div class="k">Provider</div><div class="v">${escapeHtml(sp.provider)}</div></div>` : ''}
+    </div>
+    <details class="wf-section" open>
+      <summary>Span Attributes (${attrs.length})</summary>
+      <div class="wf-sec-body">${attrRows}</div>
+    </details>
+    ${ioHtml}
+    <details class="wf-section">
+      <summary>Raw Span JSON</summary>
+      <div class="wf-sec-body"><pre class="wf-json-box">${escapeHtml(JSON.stringify(sp, null, 2))}</pre></div>
+    </details>
+  </div>`;
+}
+
+function renderCachePanel(ca) {
+  if (!ca || ca.error) {
+    return `<div class="card"><div class="err">${escapeHtml((ca && ca.error) || 'Prompt cache analysis unavailable.')}</div></div>`;
+  }
+  const steps = Array.isArray(ca.steps) ? ca.steps : [];
+  const reusePct = ((Number(ca.overall_prefix_reuse_rate || 0)) * 100).toFixed(1) + '%';
+  const rows = steps.length
+    ? '<table><thead><tr><th>Step</th><th>Span</th><th>Messages</th><th>Shared Prefix</th><th>Hit Rate</th><th>Cache Bust</th></tr></thead><tbody>' +
+      steps.map(st => `<tr>
+        <td>${escapeHtml(st.step_index)}</td>
+        <td>${escapeHtml(String(st.span_id || '').slice(0, 12))}</td>
+        <td>${escapeHtml(st.total_messages)}</td>
+        <td>${escapeHtml(st.shared_prefix_messages)}</td>
+        <td>${(Number(st.cache_hit_rate || 0) * 100).toFixed(1)}%</td>
+        <td class="${st.cache_busted ? 'err' : 'ok'}">${st.cache_busted ? escapeHtml(st.bust_reason || 'BUSTED') : 'OK'}</td>
+      </tr>`).join('') + '</tbody></table>'
+    : '<div style="color:var(--muted);font-size:12px;margin-top:8px">No multi-turn prompt cache steps recorded for this trace.</div>';
+  return `<div class="wf-panel" style="padding:14px">
+    <div class="wf-summary" style="margin-bottom:8px">
+      <div class="wf-kpi"><div class="k">Turns Analyzed</div><div class="v">${Number(ca.turns_analyzed || 0)}</div></div>
+      <div class="wf-kpi"><div class="k">Prompt Tokens</div><div class="v">${Number(ca.total_prompt_tokens || 0)}</div></div>
+      <div class="wf-kpi"><div class="k">Reusable Prefix</div><div class="v">${Number(ca.reusable_prefix_tokens || 0)}</div></div>
+      <div class="wf-kpi"><div class="k">Reuse Rate</div><div class="v">${reusePct}</div></div>
+      <div class="wf-kpi"><div class="k">Cache Busts</div><div class="v ${Number(ca.cache_bust_count || 0) > 0 ? 'err' : 'ok'}">${Number(ca.cache_bust_count || 0)}</div></div>
+    </div>
+    ${rows}
+  </div>`;
+}
+
+function renderTraceView() {
+  const container = document.getElementById('traceView');
+  const tr = traceUiState.tree;
+  const ca = traceUiState.cache;
+  if (!tr) { container.innerHTML = ''; return; }
+  if (tr.error) {
+    container.innerHTML = `<div class="card"><span class="err">Trace error: ${escapeHtml(tr.error)}</span></div>`;
+    return;
+  }
+  const { flat, minStartNs, maxEndNs } = flattenTreeNodes(tr.roots || []);
+  if (!traceUiState.selectedSpanId || !flat.some(n => n.id === traceUiState.selectedSpanId)) {
+    traceUiState.selectedSpanId = flat.length ? flat[0].id : null;
+  }
+  const selectedNode = flat.find(n => n.id === traceUiState.selectedSpanId) || null;
+  const visible = visibleFlatNodes(flat);
+  const totalNs = Math.max(maxEndNs - minStartNs, Number(tr.total_duration_ms || 0) * 1e6, 1);
+  const totalMs = totalNs / 1e6;
+  const maxTokens = Math.max(1, ...flat.map(n => Number(n.span.input_tokens || 0) + Number(n.span.output_tokens || 0)));
+  const maxCost = Math.max(1e-9, ...flat.map(n => Number(n.span.cost_usd || 0)));
+  const anomalies = Array.isArray(tr.anomalies) ? tr.anomalies : [];
+
+  let html = `<div class="wf-summary">
+    <div class="wf-kpi"><div class="k">Spans / Depth</div><div class="v">${Number(tr.span_count || flat.length)} / ${Number(tr.max_depth || 0)}</div></div>
+    <div class="wf-kpi"><div class="k">Total Duration</div><div class="v">${fmtMs(tr.total_duration_ms)}</div></div>
+    <div class="wf-kpi"><div class="k">Critical Path</div><div class="v" style="color:var(--warn)">${fmtMs(tr.critical_path_ms)}</div></div>
+    <div class="wf-kpi"><div class="k">Total Cost</div><div class="v">${fmtUsd(tr.total_cost_usd)}</div></div>
+    <div class="wf-kpi"><div class="k">Tokens (In / Out)</div><div class="v">${Number(tr.total_input_tokens || 0)} / ${Number(tr.total_output_tokens || 0)}</div></div>
+    <div class="wf-kpi"><div class="k">Errors</div><div class="v ${Number(tr.error_count || 0) > 0 ? 'err' : 'ok'}">${Number(tr.error_count || 0)}</div></div>
+  </div>`;
+
+  if (anomalies.length) {
+    html += '<div class="row" style="margin:0 0 10px 0">' + anomalies.map(a =>
+      `<span class="wf-anomaly">⚠ ${escapeHtml(a.kind || 'ANOMALY')}: ${escapeHtml(a.message || '')}</span>`
+    ).join('') + '</div>';
+  }
+
+  html += `<div class="wf-toolbar">
+    <div class="wf-btn-group">
+      <button class="wf-btn ${traceUiState.mode === 'waterfall' ? 'active' : ''}" onclick="setTraceMode('waterfall')">Waterfall</button>
+      <button class="wf-btn ${traceUiState.mode === 'tree' ? 'active' : ''}" onclick="setTraceMode('tree')">Tree</button>
+      <button class="wf-btn ${traceUiState.mode === 'cache' ? 'active' : ''}" onclick="setTraceMode('cache')">Prompt Cache</button>
+      <button class="wf-btn ${traceUiState.mode === 'json' ? 'active' : ''}" onclick="setTraceMode('json')">Raw JSON</button>
+    </div>
+    <div class="wf-btn-group">
+      ${traceUiState.mode === 'waterfall' ? `
+        <button class="wf-btn ${traceUiState.scale === 'duration' ? 'active' : ''}" onclick="setTraceScale('duration')">Scale: Duration</button>
+        <button class="wf-btn ${traceUiState.scale === 'tokens' ? 'active' : ''}" onclick="setTraceScale('tokens')">Tokens</button>
+        <button class="wf-btn ${traceUiState.scale === 'cost' ? 'active' : ''}" onclick="setTraceScale('cost')">Cost</button>
+      ` : ''}
+      ${(traceUiState.mode === 'waterfall' || traceUiState.mode === 'tree') ? `
+        <button class="wf-btn ${traceUiState.criticalOnly ? 'active' : ''}" onclick="toggleCriticalOnly()">★ Critical Path</button>
+        <button class="wf-btn" onclick="expandAllTraceNodes()">Expand All</button>
+        <button class="wf-btn" onclick="collapseAllTraceNodes()">Collapse All</button>
+      ` : ''}
+    </div>
+  </div>`;
+
+  if (traceUiState.mode === 'json') {
+    html += `<div class="wf-panel" style="padding:12px">
+      <h4 style="margin:0 0 8px 0">Execution Tree JSON</h4>
+      <pre class="wf-json-box">${escapeHtml(traceTreeText(tr))}</pre>
+      <h4 style="margin:14px 0 8px 0">Prompt Cache JSON</h4>
+      <pre class="wf-json-box">${escapeHtml(JSON.stringify(ca, null, 2))}</pre>
+    </div>`;
+    container.innerHTML = html;
+    return;
+  }
+
+  if (traceUiState.mode === 'cache') {
+    html += renderCachePanel(ca);
+    container.innerHTML = html;
+    return;
+  }
+
+  const isTreeOnly = traceUiState.mode === 'tree';
+  const rowsHtml = visible.length ? visible.map(n => {
+    const sp = n.span;
+    const kc = kindClass(sp.kind);
+    const isCollapsed = traceUiState.collapsed.has(n.id);
+    const isSel = n.id === traceUiState.selectedSpanId;
+    const indentPx = Math.min(n.depth, 10) * 16;
+    const toggleBtn = `<button class="wf-toggle ${n.hasChildren ? '' : 'leaf'}" data-wf-toggle="${escapeHtml(n.id)}" title="${isCollapsed ? 'Expand' : 'Collapse'}">${isCollapsed ? '▸' : '▾'}</button>`;
+    const errBadge = sp.status === 'ERROR' ? '<span class="wf-err-badge">ERR</span>' : '';
+    const critBadge = n.onCriticalPath ? '<span class="wf-crit-badge" title="On Critical Path">★</span>' : '';
+    let metricCell = '';
+    let rightLabel = fmtMs(sp.duration_ms);
+    if (!isTreeOnly) {
+      let leftPct = 0;
+      let widthPct = 2;
+      if (traceUiState.scale === 'duration') {
+        const startNs = Number(sp.start_ns || minStartNs);
+        const durNs = Math.max(Number(sp.end_ns || startNs) - startNs, Number(sp.duration_ms || 0) * 1e6);
+        leftPct = Math.max(0, Math.min(98, ((startNs - minStartNs) / totalNs) * 100));
+        widthPct = Math.max(1.2, Math.min(100 - leftPct, (durNs / totalNs) * 100));
+        rightLabel = fmtMs(sp.duration_ms);
+      } else if (traceUiState.scale === 'tokens') {
+        const tok = Number(sp.input_tokens || 0) + Number(sp.output_tokens || 0);
+        widthPct = Math.max(tok > 0 ? 2 : 0.8, (tok / maxTokens) * 100);
+        rightLabel = tok + ' tok';
+      } else {
+        const cost = Number(sp.cost_usd || 0);
+        widthPct = Math.max(cost > 0 ? 2 : 0.8, (cost / maxCost) * 100);
+        rightLabel = fmtUsd(cost);
+      }
+      const barCls = `wf-bar kind-${kc}${sp.status === 'ERROR' ? ' err' : ''}${n.onCriticalPath ? ' crit' : ''}`;
+      metricCell = `<div class="wf-bar-track"><div class="${barCls}" style="left:${leftPct.toFixed(2)}%;width:${widthPct.toFixed(2)}%"></div></div>`;
+    }
+    return `<div class="wf-row${isTreeOnly ? ' tree-only' : ''}${isSel ? ' selected' : ''}${n.onCriticalPath ? ' crit' : ''}" data-wf-select="${escapeHtml(n.id)}">
+      <div class="wf-tree-cell" style="padding-left:${indentPx}px">
+        ${toggleBtn}
+        <span class="wf-kind wf-kind-${kc}">${escapeHtml(sp.kind || 'SPAN')}</span>
+        <span class="wf-name" title="${escapeHtml(spanLabel(sp))}">${escapeHtml(spanLabel(sp))}</span>
+        ${critBadge}${errBadge}
+      </div>
+      ${metricCell}
+      <div class="wf-dur">${escapeHtml(rightLabel)}</div>
+    </div>`;
+  }).join('') : '<div style="padding:16px;color:var(--muted);font-size:13px">No spans match the active filter.</div>';
+
+  const headerHtml = isTreeOnly
+    ? '<div class="wf-header" style="grid-template-columns:minmax(0,1fr) 110px"><div>Span Tree</div><div style="text-align:right">Duration</div></div>'
+    : `<div class="wf-header">
+        <div>Span Tree (${visible.length}/${flat.length})</div>
+        <div class="wf-axis">${traceUiState.scale === 'duration'
+          ? `<span>0 ms</span><span>${fmtMs(totalMs * 0.25)}</span><span>${fmtMs(totalMs * 0.5)}</span><span>${fmtMs(totalMs * 0.75)}</span><span>${fmtMs(totalMs)}</span>`
+          : `<span>0</span><span>${traceUiState.scale === 'tokens' ? maxTokens + ' tok' : fmtUsd(maxCost)}</span>`}</div>
+        <div style="text-align:right">${traceUiState.scale === 'duration' ? 'Duration' : (traceUiState.scale === 'tokens' ? 'Tokens' : 'Cost')}</div>
+      </div>`;
+
+  html += `<div class="wf-layout">
+    <div class="wf-panel">${headerHtml}<div class="wf-rows">${rowsHtml}</div></div>
+    <div class="wf-panel">${renderSpanInspector(selectedNode, minStartNs)}</div>
+  </div>`;
+
+  container.innerHTML = html;
+}
+
 async function inspectTrace() {
   const tid = document.getElementById('traceIdInput').value.trim();
   if (!tid) return;
@@ -205,9 +585,12 @@ async function inspectTrace() {
       fetch(`/api/v1/traces/${enc}/tree`).then(r => r.json()),
       fetch(`/api/v1/traces/${enc}/cache`).then(r => r.json()),
     ]);
-    view.innerHTML =
-      `<h3>Execution Tree &amp; Critical Path</h3><pre>${escapeHtml(traceTreeText(tr))}</pre>` +
-      `<h3>Merkle-DAG Prompt-Cache Reuse &amp; Invalidation Analysis</h3><pre>${escapeHtml(JSON.stringify(ca, null, 2))}</pre>`;
+    traceUiState.tree = tr;
+    traceUiState.cache = ca;
+    traceUiState.collapsed = new Set();
+    traceUiState.selectedSpanId = null;
+    traceUiState.mode = 'waterfall';
+    renderTraceView();
   } catch (e) {
     view.innerHTML = `<span class="err">Trace view failed: ${escapeHtml(e && e.message ? e.message : e)}</span>`;
   }
@@ -313,6 +696,16 @@ function insertToken(tok) {
   el.focus();
 }
 
+// Trace waterfall rows and toggles carry span ids in data attributes (never inline handlers).
+document.getElementById('traceView').addEventListener('click', (e) => {
+  const tog = e.target.closest('[data-wf-toggle]');
+  if (tog) {
+    toggleTraceNode(tog.dataset.wfToggle, e);
+    return;
+  }
+  const row = e.target.closest('[data-wf-select]');
+  if (row) selectTraceSpan(row.dataset.wfSelect);
+});
 document.getElementById('queryResult').addEventListener('click', (e) => {
   const link = e.target.closest('a.trace-jump');
   if (!link) return;

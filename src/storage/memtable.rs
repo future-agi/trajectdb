@@ -21,11 +21,11 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 
 use crate::codec::json::JsonValue;
-use crate::engine::{span_is_deleted, span_lww_version, ATTR_CDC_JSON_PREFIX, ATTR_CDC_STR_PREFIX};
+use crate::engine::{ATTR_CDC_JSON_PREFIX, ATTR_CDC_STR_PREFIX, span_is_deleted, span_lww_version};
 use crate::model::ids::{SpanId, TraceId};
 use crate::model::span::{
-    lww_winner_replaces, Span, SpanLwwKey, ATTR_RAW_PARENT_SPAN_ID, ATTR_RAW_SPAN_ID,
-    ATTR_RAW_TRACE_ID,
+    ATTR_RAW_PARENT_SPAN_ID, ATTR_RAW_SPAN_ID, ATTR_RAW_TRACE_ID, Span, SpanLwwKey,
+    lww_winner_replaces,
 };
 
 /// Default number of lock-striped partitions (power of two).
@@ -50,10 +50,7 @@ pub fn stripe_index_for_trace(trace_id: &TraceId, stripe_mask: usize) -> usize {
 /// Inspect a span's attributes for LWW versioning, lossless raw IDs, and CDC-offloaded attribute keys.
 #[inline]
 fn scan_span_meta(sp: &Span) -> (bool, bool, Vec<String>) {
-    let has_lww = sp.attributes.contains_key("_version")
-        || sp.attributes.contains_key("_peerdb_version")
-        || sp.attributes.contains_key("is_deleted")
-        || sp.attributes.contains_key("_peerdb_is_deleted");
+    let has_lww = sp.has_lww_attrs();
     let has_raw = sp.attributes.contains_key(ATTR_RAW_SPAN_ID)
         || sp.attributes.contains_key(ATTR_RAW_TRACE_ID)
         || sp.attributes.contains_key(ATTR_RAW_PARENT_SPAN_ID);
@@ -538,12 +535,7 @@ impl StripedSpanMemTable {
     /// Append a pre-partitioned batch into ONLY its touched stripes in strictly ascending
     /// stripe-ID order (`0 < 1 < ... < N-1`), enabling parallel lock-striped ingestion across
     /// concurrent writer threads without global lock contention.
-    pub fn insert_prepared_batch(
-        &self,
-        batch: PreparedStripedBatch,
-        min_lsn: u64,
-        max_lsn: u64,
-    ) {
+    pub fn insert_prepared_batch(&self, batch: PreparedStripedBatch, min_lsn: u64, max_lsn: u64) {
         self.insert_prepared_batch_with_epoch(batch, min_lsn, max_lsn, None);
     }
 
@@ -1130,9 +1122,16 @@ impl StripedSpanMemTable {
             }
             let key = sp.lww_key();
             match winners.get(&key) {
-                Some(&(ex_ver, ex_del, ex_rank, _)) => {
+                Some(&(ex_ver, ex_del, ex_rank, ref ex_sp)) => {
                     if lww_winner_replaces(ex_ver, ex_del, ex_rank, ver, del, rank) {
-                        winners.insert(key, (ver, del, rank, sp));
+                        let merged = if !del && !ex_del {
+                            let mut sp_owned = (*sp).clone();
+                            sp_owned.merge_partial_from(ex_sp);
+                            Arc::new(sp_owned)
+                        } else {
+                            sp
+                        };
+                        winners.insert(key, (ver, del, rank, merged));
                     }
                 }
                 None => {
@@ -1368,9 +1367,10 @@ impl StripedSpanMemTable {
                     need_flag_recompute = true;
                 }
                 self.inner.total_rows.fetch_sub(delta, Ordering::Release);
-                self.inner
-                    .total_bytes
-                    .fetch_sub(bytes_before.saturating_sub(sg.approx_bytes), Ordering::Release);
+                self.inner.total_bytes.fetch_sub(
+                    bytes_before.saturating_sub(sg.approx_bytes),
+                    Ordering::Release,
+                );
             }
         }
         let _ = bytes_removed;

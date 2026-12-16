@@ -4109,6 +4109,7 @@ fn cmd_reader(args: &[String]) -> Result<()> {
             "--oidc-allow-loopback-jwks",
             "--run-crypto-post",
             "--object-store-primary",
+            "--stateless-s3",
             "--disable-query-cache",
         ],
     )?;
@@ -4271,6 +4272,7 @@ fn cmd_reader(args: &[String]) -> Result<()> {
         None
     };
     let run_crypto_post = parsed.bool_or_env("--run-crypto-post", "TRAJECTDB_RUN_CRYPTO_POST");
+    let explicit_stateless_s3 = parsed.bool_or_env("--stateless-s3", "TRAJECTDB_STATELESS_S3");
     let disable_query_cache =
         parsed.bool_or_env("--disable-query-cache", "TRAJECTDB_DISABLE_QUERY_CACHE");
     let allow_loopback_jwks = oidc_allow_loopback_jwks(&parsed);
@@ -4324,9 +4326,47 @@ fn cmd_reader(args: &[String]) -> Result<()> {
         } else {
             format!("{node_id}-shard-{shard_idx}")
         };
-        cfg.cold_store = Some(Arc::clone(&store));
-        cfg.object_store_primary = true;
-        cfg.object_store_prefix = shard_prefix.clone();
+        let use_stateless_s3 = if explicit_stateless_s3 {
+            true
+        } else {
+            let classic_cat = trajectdb::storage::compactor::ManifestCatalog::new(
+                Arc::clone(&store),
+                shard_prefix,
+            )
+            .with_key_ring(keyring.clone());
+            let has_classic = classic_cat.load_latest().ok().flatten().is_some();
+            if has_classic {
+                false
+            } else {
+                let clean_p = shard_prefix.trim_matches('/');
+                let current_key = if clean_p.is_empty() {
+                    "stateless_manifests/CURRENT".to_string()
+                } else {
+                    format!("{clean_p}/stateless_manifests/CURRENT")
+                };
+                let v1_key = trajectdb::storage::stateless_ingest::stateless_manifest_key(
+                    shard_prefix,
+                    1,
+                );
+                store.exists(&current_key).unwrap_or(false)
+                    || store.exists(&v1_key).unwrap_or(false)
+            }
+        };
+        if use_stateless_s3 {
+            let s3_cfg = trajectdb::storage::stateless_ingest::StatelessS3Config::new(
+                shard_prefix.clone(),
+                shard_scratch.join("stateless_cache"),
+            )
+            .with_manifest_poll_ttl_ms(manifest_poll_ms);
+            cfg.cold_store = Some(Arc::clone(&store));
+            cfg.object_store_primary = false;
+            cfg.object_store_prefix = shard_prefix.clone();
+            cfg = cfg.with_stateless_s3(Arc::clone(&store), s3_cfg);
+        } else {
+            cfg.cold_store = Some(Arc::clone(&store));
+            cfg.object_store_primary = true;
+            cfg.object_store_prefix = shard_prefix.clone();
+        }
         cfg.pq_tls_enabled = tls.is_some();
         cfg.key_ring = keyring.clone();
         cfg.oidc_config = oidc_cfg.clone();

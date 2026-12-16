@@ -9,11 +9,11 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use crate::codec::columnar::{
-    decode_f64_column, decode_f64_column_compressed, decode_i64_column, decode_i64_column_as_u8,
-    decode_string_column, decode_string_column_dict, decode_u64_column, decode_u64_column_rle,
+    DecodedF64Col, DecodedStringCol, DecodedU64Col, decode_f64_column,
+    decode_f64_column_compressed, decode_i64_column, decode_i64_column_as_u8, decode_string_column,
+    decode_string_column_dict, decode_u64_column, decode_u64_column_rle,
     encode_f64_column_with_profile, encode_i64_column_with_profile, encode_string_column_fast_fsst,
-    encode_string_column_with_profile, encode_u64_column_fast, DecodedF64Col, DecodedStringCol,
-    DecodedU64Col,
+    encode_string_column_with_profile, encode_u64_column_fast,
 };
 use crate::codec::compress::CompressionProfile;
 use crate::codec::lz4;
@@ -29,11 +29,11 @@ use crate::storage::attr_store::{
     DecodedAttrColumn, ShreddedAttrBlock, DEFAULT_MAX_DYNAMIC_PATHS,
 };
 use crate::storage::bloom::BloomFilter;
-use crate::storage::deletion_vec::{tdv_path_for_segment, DeletionVector};
+use crate::storage::deletion_vec::{DeletionVector, tdv_path_for_segment};
 use crate::storage::disk_index::LazySegmentCatalog;
 use crate::storage::fst_index::{
-    intersect_sorted_u32, tidx_key_for_segment_key, tidx_path_for_segment, FstQueryScope,
-    SegmentFstIndex,
+    FstQueryScope, SegmentFstIndex, intersect_sorted_u32, tidx_key_for_segment_key,
+    tidx_path_for_segment,
 };
 use crate::storage::object_store::ObjectStore;
 
@@ -194,12 +194,16 @@ impl RowGroupMeta {
         let mut pos = 0usize;
         let count = varint::decode_u64(data, &mut pos)? as usize;
         if count > 65_536 {
-            return Err(DbError::Corruption("excessive row group count in .tseg".into()));
+            return Err(DbError::Corruption(
+                "excessive row group count in .tseg".into(),
+            ));
         }
         let mut out = Vec::with_capacity(count);
         for _ in 0..count {
             if pos + 92 > data.len() {
-                return Err(DbError::Corruption("truncated rg_dir entry in .tseg".into()));
+                return Err(DbError::Corruption(
+                    "truncated rg_dir entry in .tseg".into(),
+                ));
             }
             let rg_idx = u32::from_le_bytes(data[pos..pos + 4].try_into().unwrap());
             let start_row = u32::from_le_bytes(data[pos + 4..pos + 8].try_into().unwrap());
@@ -1387,7 +1391,9 @@ impl ColumnarSegment {
         spans_in: &[Span],
         key_ring: Option<KeyRing>,
     ) -> Result<Self> {
-        Self::write_with_keyring_and_merkle(dir, segment_id, min_lsn, max_lsn, spans_in, key_ring, None)
+        Self::write_with_keyring_and_merkle(
+            dir, segment_id, min_lsn, max_lsn, spans_in, key_ring, None,
+        )
     }
 
     /// Write a `.tseg` file with optional `MerkleDagStore` access so Merkle-offloaded unparsed
@@ -1559,7 +1565,9 @@ impl ColumnarSegment {
         profile: CompressionProfile,
     ) -> Result<Self> {
         if spans_in.is_empty() {
-            return Err(DbError::InvalidArgument("cannot write empty segment".into()));
+            return Err(DbError::InvalidArgument(
+                "cannot write empty segment".into(),
+            ));
         }
         // Sort physically by 4-level tenant hierarchy
         // `(project_id, org_id, workspace_id, customer_id, trace_id, start_ns, span_id)`:
@@ -1568,12 +1576,7 @@ impl ColumnarSegment {
         // - Makes `project_id`, `org_id`, `workspace_id`, `customer_id` 99.99% RLE (`DictStrRle`)
         //   and clusters multi-tenant traces contiguously in granules & row groups!
         fn tenant_tuple(s: &Span) -> (&str, &str, &str, &str) {
-            let get = |k: &str| {
-                s.attributes
-                    .get(k)
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-            };
+            let get = |k: &str| s.attributes.get(k).and_then(|v| v.as_str()).unwrap_or("");
             let proj = get("project_id");
             let org = get("org_id");
             let ws = get("workspace_id");
@@ -2291,9 +2294,18 @@ impl ColumnarSegment {
                 encode_i64_column_with_profile(&col_statuses, profile),
             ),
             ("col_start_ns".into(), encode_u64_column_fast(&col_start_ns)),
-            ("col_duration_ns".into(), encode_u64_column_fast(&col_duration_ns)),
-            ("col_input_tokens".into(), encode_u64_column_fast(&col_input_tokens)),
-            ("col_output_tokens".into(), encode_u64_column_fast(&col_output_tokens)),
+            (
+                "col_duration_ns".into(),
+                encode_u64_column_fast(&col_duration_ns),
+            ),
+            (
+                "col_input_tokens".into(),
+                encode_u64_column_fast(&col_input_tokens),
+            ),
+            (
+                "col_output_tokens".into(),
+                encode_u64_column_fast(&col_output_tokens),
+            ),
             (
                 "col_cache_read_tokens".into(),
                 encode_u64_column_fast(&col_cache_read_tokens),
@@ -2302,7 +2314,10 @@ impl ColumnarSegment {
                 "col_cost_usd".into(),
                 encode_f64_column_with_profile(&col_cost_usd, profile),
             ),
-            ("col_step_index".into(), encode_u64_column_fast(&col_step_indices)),
+            (
+                "col_step_index".into(),
+                encode_u64_column_fast(&col_step_indices),
+            ),
             ("shredded_attrs".into(), shredded_encoded),
             (
                 "rg_dir".into(),
@@ -2490,7 +2505,9 @@ impl ColumnarSegment {
         let mut pos = 0;
         let count = varint::decode_u64(fslice, &mut pos)? as usize;
         if count > 8192 {
-            return Err(DbError::Corruption("excessive section count in .tseg".into()));
+            return Err(DbError::Corruption(
+                "excessive section count in .tseg".into(),
+            ));
         }
         let mut section_offsets = BTreeMap::new();
         for _ in 0..count {
@@ -2499,7 +2516,9 @@ impl ColumnarSegment {
                 .checked_add(nlen)
                 .ok_or_else(|| DbError::Corruption("section name length overflow".into()))?;
             if name_end > fslice.len() {
-                return Err(DbError::Corruption("truncated section name in .tseg".into()));
+                return Err(DbError::Corruption(
+                    "truncated section name in .tseg".into(),
+                ));
             }
             let name = String::from_utf8(fslice[pos..name_end].to_vec())
                 .map_err(|e| DbError::Corruption(e.to_string()))?;
@@ -2896,7 +2915,9 @@ impl ColumnarSegment {
         key_ring: Option<KeyRing>,
     ) -> Result<Self> {
         if file_size_bytes < 28 {
-            return Err(DbError::Corruption("remote .tseg shorter than 28 bytes".into()));
+            return Err(DbError::Corruption(
+                "remote .tseg shorter than 28 bytes".into(),
+            ));
         }
         let tail = store.get_range(&remote_key, file_size_bytes - 20, file_size_bytes - 1)?;
         if tail.len() != 20 || &tail[16..20] != SEG_MAGIC {
@@ -3892,7 +3913,10 @@ impl ColumnarSegment {
     }
 
     /// Read ONLY requested shredded attribute subcolumns without decoding full span JSON!
-    pub fn read_shredded_attributes(&self, keys: &[String]) -> Result<HashMap<String, DecodedAttrColumn>> {
+    pub fn read_shredded_attributes(
+        &self,
+        keys: &[String],
+    ) -> Result<HashMap<String, DecodedAttrColumn>> {
         if keys.is_empty() || self.zonemap.unique_attr_keys == 0 {
             return Ok(HashMap::new());
         }
@@ -3969,7 +3993,11 @@ impl ColumnarSegment {
             (ColMask::START_NS, "col_start_ns", CoreColKind::U64),
             (ColMask::DURATION_NS, "col_duration_ns", CoreColKind::U64),
             (ColMask::INPUT_TOKENS, "col_input_tokens", CoreColKind::U64),
-            (ColMask::OUTPUT_TOKENS, "col_output_tokens", CoreColKind::U64),
+            (
+                ColMask::OUTPUT_TOKENS,
+                "col_output_tokens",
+                CoreColKind::U64,
+            ),
             (
                 ColMask::CACHE_READ_TOKENS,
                 "col_cache_read_tokens",
@@ -4362,8 +4390,9 @@ impl ColumnarSegment {
                         && len > 0
                     {
                         miss_secs.push((sec_name, len));
-                        miss_ranges
-                            .push(crate::storage::object_store::ByteRange::new(off, len as u64));
+                        miss_ranges.push(crate::storage::object_store::ByteRange::new(
+                            off, len as u64,
+                        ));
                     }
                 }
                 if miss_ranges.len() >= 2 {
@@ -4569,55 +4598,53 @@ impl ColumnarSegment {
                 use crate::storage::object_store::ByteRange;
                 let dir_ck = ColCacheKey::core(fp, SA02_DIR_CACHE_BIT);
                 let mut initial_prefix: Option<Vec<u8>> = None;
-                let dir_opt: Option<Arc<Sa02RemoteDir>> =
-                    if let Some(ref pre) = self.sa02_dir {
-                        Some(Arc::clone(pre))
-                    } else if let Some(CachedCol::Sa02Dir(d)) = pool.get(&dir_ck) {
-                        Some(d)
-                    } else {
-                        let first_len = (128 * 1024u64).min(sec_len as u64);
-                        if let Ok(mut pfx) = rstore.get_range(&rkey, sec_off, sec_off + first_len - 1)
-                        {
-                            let parsed = match ShreddedAttrBlock::parse_sa02_remote_dir_from_prefix(
-                                &pfx,
-                                sec_len as u64,
-                            ) {
-                                Ok(Sa02DirParseResult::Parsed(d)) => Some(d),
-                                Ok(Sa02DirParseResult::NeedMore(want))
-                                    if (want as u64) <= (sec_len as u64) && want > pfx.len() =>
-                                {
-                                    if let Ok(extra) = rstore.get_range(
-                                        &rkey,
-                                        sec_off + (pfx.len() as u64),
-                                        sec_off + (want as u64) - 1,
+                let dir_opt: Option<Arc<Sa02RemoteDir>> = if let Some(ref pre) = self.sa02_dir {
+                    Some(Arc::clone(pre))
+                } else if let Some(CachedCol::Sa02Dir(d)) = pool.get(&dir_ck) {
+                    Some(d)
+                } else {
+                    let first_len = (128 * 1024u64).min(sec_len as u64);
+                    if let Ok(mut pfx) = rstore.get_range(&rkey, sec_off, sec_off + first_len - 1) {
+                        let parsed = match ShreddedAttrBlock::parse_sa02_remote_dir_from_prefix(
+                            &pfx,
+                            sec_len as u64,
+                        ) {
+                            Ok(Sa02DirParseResult::Parsed(d)) => Some(d),
+                            Ok(Sa02DirParseResult::NeedMore(want))
+                                if (want as u64) <= (sec_len as u64) && want > pfx.len() =>
+                            {
+                                if let Ok(extra) = rstore.get_range(
+                                    &rkey,
+                                    sec_off + (pfx.len() as u64),
+                                    sec_off + (want as u64) - 1,
+                                ) {
+                                    pfx.extend_from_slice(&extra);
+                                    match ShreddedAttrBlock::parse_sa02_remote_dir_from_prefix(
+                                        &pfx,
+                                        sec_len as u64,
                                     ) {
-                                        pfx.extend_from_slice(&extra);
-                                        match ShreddedAttrBlock::parse_sa02_remote_dir_from_prefix(
-                                            &pfx,
-                                            sec_len as u64,
-                                        ) {
-                                            Ok(Sa02DirParseResult::Parsed(d)) => Some(d),
-                                            _ => None,
-                                        }
-                                    } else {
-                                        None
+                                        Ok(Sa02DirParseResult::Parsed(d)) => Some(d),
+                                        _ => None,
                                     }
+                                } else {
+                                    None
                                 }
-                                _ => None,
-                            };
-                            if let Some(d) = parsed {
-                                let arc = Arc::new(d);
-                                let est = arc.approx_heap_bytes();
-                                pool.insert(dir_ck, CachedCol::Sa02Dir(arc.clone()), est);
-                                initial_prefix = Some(pfx);
-                                Some(arc)
-                            } else {
-                                None
                             }
+                            _ => None,
+                        };
+                        if let Some(d) = parsed {
+                            let arc = Arc::new(d);
+                            let est = arc.approx_heap_bytes();
+                            pool.insert(dir_ck, CachedCol::Sa02Dir(arc.clone()), est);
+                            initial_prefix = Some(pfx);
+                            Some(arc)
                         } else {
                             None
                         }
-                    };
+                    } else {
+                        None
+                    }
+                };
 
                 if let Some(dir) = dir_opt {
                     let mut ranges: Vec<ByteRange> = Vec::with_capacity(missing.len());
@@ -4794,11 +4821,7 @@ impl ColumnarSegment {
                                     } else {
                                         let dec = Arc::new(col);
                                         let est = dec.approx_heap_bytes();
-                                        pool.insert(
-                                            ck,
-                                            CachedCol::ShreddedAttr(dec.clone()),
-                                            est,
-                                        );
+                                        pool.insert(ck, CachedCol::ShreddedAttr(dec.clone()), est);
                                         out.insert(k.clone(), dec);
                                     }
                                 }
@@ -5030,14 +5053,14 @@ impl ColumnarSegment {
                         return ShreddedAttrBlock::read_catalog_from_bytes(&prefix);
                     }
                 } else {
-                    let prefix_len = 65_536u64.min(len as u64);
-                    if let Ok(prefix) = rstore.get_range(&rkey, off, off + prefix_len - 1)
-                        && let Ok(cat) = ShreddedAttrBlock::read_catalog_from_bytes(&prefix)
-                    {
-                        return Ok(cat);
-                    }
+                let prefix_len = 65_536u64.min(len as u64);
+                if let Ok(prefix) = rstore.get_range(&rkey, off, off + prefix_len - 1)
+                    && let Ok(cat) = ShreddedAttrBlock::read_catalog_from_bytes(&prefix)
+                {
+                    return Ok(cat);
                 }
             }
+        }
         }
         ShreddedAttrBlock::read_catalog_from_bytes(&self.read_section_cow("shredded_attrs")?)
     }
@@ -5432,9 +5455,9 @@ impl ColumnarSegment {
                         break;
                     }
                     let slen = varint::decode_u64(&raw, &mut rpos)? as usize;
-                    let row_end = rpos
-                        .checked_add(slen)
-                        .ok_or_else(|| DbError::Corruption("span row length overflow in .tseg rg".into()))?;
+                    let row_end = rpos.checked_add(slen).ok_or_else(|| {
+                        DbError::Corruption("span row length overflow in .tseg rg".into())
+                    })?;
                     if row_end > raw.len() {
                         return Err(DbError::Corruption("truncated span row in .tseg rg".into()));
                     }
@@ -5563,7 +5586,12 @@ impl ColumnarSegment {
                 }
                 let local_start = start_row.saturating_sub(rg_base);
                 let local_end = end.saturating_sub(rg_base).min(rg.row_count as usize);
-                out.extend(self.read_row_group_slice(rg.rg_idx, rg_base, local_start, local_end)?);
+                out.extend(self.read_row_group_slice(
+                    rg.rg_idx,
+                    rg_base,
+                    local_start,
+                    local_end,
+                )?);
             }
             return Ok(out);
         }
@@ -5614,9 +5642,9 @@ impl ColumnarSegment {
         let mut out = Vec::with_capacity((end - local_start).min(65_536));
         for row_idx in 0..end {
             let slen = varint::decode_u64(&raw, &mut rpos)? as usize;
-            let row_end = rpos
-                .checked_add(slen)
-                .ok_or_else(|| DbError::Corruption("span row length overflow in .tseg rg".into()))?;
+            let row_end = rpos.checked_add(slen).ok_or_else(|| {
+                DbError::Corruption("span row length overflow in .tseg rg".into())
+            })?;
             if row_end > raw.len() {
                 return Err(DbError::Corruption("truncated span row in .tseg rg".into()));
             }
@@ -5678,7 +5706,9 @@ impl ColumnarSegment {
         let mut pos = 0usize;
         let entries = varint::decode_u64(&idx_raw, &mut pos)? as usize;
         if entries > crate::codec::columnar::MAX_COL_ROWS {
-            return Err(DbError::Corruption("trace_index entries exceeds cap".into()));
+            return Err(DbError::Corruption(
+                "trace_index entries exceeds cap".into(),
+            ));
         }
         let mut out = Vec::with_capacity(entries.min(65_536));
         let mut prev_tid: Option<[u8; 16]> = None;
@@ -5772,9 +5802,9 @@ impl ColumnarSegment {
             let mut out = Vec::with_capacity(count.min(65_536));
             for row_idx in 0..total {
                 let slen = varint::decode_u64(&raw, &mut rpos)? as usize;
-                let row_end = rpos
-                    .checked_add(slen)
-                    .ok_or_else(|| DbError::Corruption("span row length overflow in .tseg".into()))?;
+                let row_end = rpos.checked_add(slen).ok_or_else(|| {
+                    DbError::Corruption("span row length overflow in .tseg".into())
+                })?;
                 if row_end > raw.len() {
                     return Err(DbError::Corruption("truncated span row in .tseg".into()));
                 }
@@ -5848,7 +5878,11 @@ fn segment_to_catalog_input(
     }
     let trace_ids: Vec<String> = seg
         .read_trace_index_cached()
-        .map(|idx| idx.iter().map(|(raw, _, _)| TraceId(*raw).to_hex()).collect())
+        .map(|idx| {
+            idx.iter()
+                .map(|(raw, _, _)| TraceId(*raw).to_hex())
+                .collect()
+        })
         .unwrap_or_default();
     crate::storage::catalog_v3::SegmentCatalogInput {
         segment_id: seg.zonemap.segment_id,
@@ -6081,10 +6115,7 @@ impl ColumnarStore {
         Self::open_with_keyring(dir, KeyRing::from_optional_key(encryption_key))
     }
 
-    pub fn open_with_keyring(
-        dir: impl AsRef<Path>,
-        key_ring: Option<KeyRing>,
-    ) -> Result<Self> {
+    pub fn open_with_keyring(dir: impl AsRef<Path>, key_ring: Option<KeyRing>) -> Result<Self> {
         Self::open_with_lazy_catalog(
             dir,
             key_ring,
@@ -7622,7 +7653,10 @@ impl ColumnarStore {
                 let object_key = catalog.segment_key(seg.zonemap.segment_id);
                 let local_tidx = seg.tidx_path();
                 let (tidx_local_path, tidx_remote_key) = if local_tidx.exists() {
-                    (Some(local_tidx), Some(tidx_key_for_segment_key(&object_key)))
+                    (
+                        Some(local_tidx),
+                        Some(tidx_key_for_segment_key(&object_key)),
+                    )
                 } else {
                     (None, None)
                 };
@@ -7958,7 +7992,12 @@ impl ColumnarStore {
         Ok(arc)
     }
 
-    pub fn flush_spans(&mut self, spans: &[Span], min_lsn: u64, max_lsn: u64) -> Result<&ColumnarSegment> {
+    pub fn flush_spans(
+        &mut self,
+        spans: &[Span],
+        min_lsn: u64,
+        max_lsn: u64,
+    ) -> Result<&ColumnarSegment> {
         self.flush_spans_with_merkle(spans, min_lsn, max_lsn, None)
     }
 
@@ -8343,10 +8382,16 @@ impl ColumnarStore {
                             match merged.get_mut(&k) {
                                 Some((ev, edel, erank, esp)) => {
                                     if lww_winner_replaces(*ev, *edel, *erank, v, del, rank) {
+                                        let mut sp = sp;
+                                        if !del && !*edel {
+                                            sp.merge_partial_from(esp);
+                                        }
                                         *ev = v;
                                         *edel = del;
                                         *erank = rank;
                                         *esp = sp;
+                                    } else if !*edel && !del {
+                                        esp.merge_partial_from(&sp);
                                     }
                                 }
                                 None => {
@@ -9110,9 +9155,8 @@ impl ColumnarStore {
                                 if let (Some(tk), Some(fi)) = (tidx_rkey, seg_mut.fst_index.as_ref())
                                 {
                                     fi.set_remote_fallback(tk.clone(), store.clone());
-                                    seg_mut.fst_index = Some(Arc::new(
-                                        fi.with_remote_backing(tk, store.clone()),
-                                    ));
+                                    seg_mut.fst_index =
+                                        Some(Arc::new(fi.with_remote_backing(tk, store.clone())));
                                 } else {
                                     seg_mut.fst_index = None;
                                 }
@@ -9201,7 +9245,11 @@ impl ColumnarStore {
         self.remove_segment_by_id_ex(segment_id, false)
     }
 
-    pub fn remove_segment_by_id_ex(&mut self, segment_id: u64, delete_remote: bool) -> Result<bool> {
+    pub fn remove_segment_by_id_ex(
+        &mut self,
+        segment_id: u64,
+        delete_remote: bool,
+    ) -> Result<bool> {
         if let Some(idx) = self
             .segments
             .iter()
@@ -9763,7 +9811,9 @@ fn maybe_decrypt_section(
         })?;
         let seg_id = known_seg_id
             .or_else(|| infer_seg_id_from_path(path))
-            .ok_or_else(|| DbError::Corruption("cannot determine segment_id for AEAD AAD".into()))?;
+            .ok_or_else(|| {
+                DbError::Corruption("cannot determine segment_id for AEAD AAD".into())
+            })?;
         let aad = format!("tseg:{seg_id}:{name}");
         kr.decrypt(aad.as_bytes(), raw)
     } else if key_ring.is_some() {
@@ -9835,7 +9885,9 @@ fn read_string_set(data: &[u8], pos: &mut usize) -> Result<BTreeSet<String>> {
     let len = usize::try_from(len_u64)
         .map_err(|_| DbError::Corruption("string set length overflow".into()))?;
     if len > data.len().saturating_sub(*pos) {
-        return Err(DbError::Corruption("truncated string set in zonemap".into()));
+        return Err(DbError::Corruption(
+            "truncated string set in zonemap".into(),
+        ));
     }
     let mut set = BTreeSet::new();
     for _ in 0..len {
@@ -10222,7 +10274,11 @@ mod tests {
         let tids: Vec<TraceId> = (0..16).map(|_| TraceId::new_random()).collect();
         let mut spans = Vec::with_capacity(n);
         for i in 0..n {
-            let mut sp = mk_span(tids[i % tids.len()], i as u64, Some(JsonValue::String(format!("proj_{}", i / 8192))));
+            let mut sp = mk_span(
+                tids[i % tids.len()],
+                i as u64,
+                Some(JsonValue::String(format!("proj_{}", i / 8192))),
+            );
             sp.cost_usd = (i % 100) as f64 * 0.0025;
             sp.input_tokens = (i as u64) * 3;
             sp.output_tokens = (i as u64) * 2;

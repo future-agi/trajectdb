@@ -302,7 +302,10 @@ impl std::fmt::Debug for DbConfig {
             .field("node_id", &self.node_id)
             .field("wal_sync_mode", &self.wal_sync_mode)
             .field("compression_profile", &self.compression_profile)
-            .field("has_encryption_key", &(self.encryption_key.is_some() || self.key_ring.is_some()))
+            .field(
+                "has_encryption_key",
+                &(self.encryption_key.is_some() || self.key_ring.is_some()),
+            )
             .field("has_cold_store", &self.cold_store.is_some())
             .field("auth_required", &self.auth_required)
             .field("has_stateless_s3", &self.stateless_s3.is_some())
@@ -310,7 +313,10 @@ impl std::fmt::Debug for DbConfig {
             .field("has_kms_provider", &self.kms_provider.is_some())
             .field("audit_log_path", &self.audit_log_path)
             .field("region_id", &self.region_id)
-            .field("has_external_access_policy", &self.external_access_policy.is_some())
+            .field(
+                "has_external_access_policy",
+                &self.external_access_policy.is_some(),
+            )
             .field("run_crypto_post_on_open", &self.run_crypto_post_on_open)
             .field("pq_tls_enabled", &self.pq_tls_enabled)
             .field(
@@ -606,38 +612,134 @@ pub struct DbStats {
 impl DbStats {
     pub fn to_json(&self) -> JsonValue {
         let mut m = BTreeMap::new();
-        m.insert("total_spans".into(), JsonValue::Int(self.total_spans as i64));
-        m.insert("memtable_spans".into(), JsonValue::Int(self.memtable_spans as i64));
-        m.insert("columnar_segments".into(), JsonValue::Int(self.columnar_segments as i64));
-        m.insert("columnar_disk_bytes".into(), JsonValue::Int(self.columnar_disk_bytes as i64));
-        m.insert("total_traces".into(), JsonValue::Int(self.total_traces as i64));
-        m.insert("unique_users".into(), JsonValue::Int(self.unique_users as i64));
-        m.insert("unique_conversations".into(), JsonValue::Int(self.unique_conversations as i64));
-        m.insert("shredded_attr_keys_max".into(), JsonValue::Int(self.shredded_attr_keys_max as i64));
-        m.insert("eval_scores_count".into(), JsonValue::Int(self.eval_scores_count as i64));
-        m.insert("eval_lsm_ssts".into(), JsonValue::Int(self.eval_lsm_ssts as i64));
-        m.insert("datasets_count".into(), JsonValue::Int(self.datasets_count as i64));
-        m.insert("experiments_count".into(), JsonValue::Int(self.experiments_count as i64));
-        m.insert("checkpoints_count".into(), JsonValue::Int(self.checkpoints_count as i64));
-        m.insert("rl_generations_count".into(), JsonValue::Int(self.rl_generations_count as i64));
-        m.insert("rl_signals_count".into(), JsonValue::Int(self.rl_signals_count as i64));
-        m.insert("memories_count".into(), JsonValue::Int(self.memories_count as i64));
-        m.insert("sensor_frames_count".into(), JsonValue::Int(self.sensor_frames_count as i64));
-        m.insert("plans_count".into(), JsonValue::Int(self.plans_count as i64));
-        m.insert("media_assets_count".into(), JsonValue::Int(self.media_assets_count as i64));
-        m.insert("computer_actions_count".into(), JsonValue::Int(self.computer_actions_count as i64));
-        m.insert("voice_sessions_count".into(), JsonValue::Int(self.voice_sessions_count as i64));
-        m.insert("voice_turns_count".into(), JsonValue::Int(self.voice_turns_count as i64));
-        m.insert("media_tracks_count".into(), JsonValue::Int(self.media_tracks_count as i64));
-        m.insert("media_track_chunks_count".into(), JsonValue::Int(self.media_track_chunks_count as i64));
-        m.insert("materialized_views_count".into(), JsonValue::Int(self.materialized_views_count as i64));
-        m.insert("cold_segments_count".into(), JsonValue::Int(self.cold_segments_count as i64));
-        m.insert("tape_segments_count".into(), JsonValue::Int(self.tape_segments_count as i64));
-        m.insert("query_cache_hits".into(), JsonValue::Int(self.query_cache_hits as i64));
-        m.insert("fulltext_docs".into(), JsonValue::Int(self.fulltext_docs as i64));
-        m.insert("fulltext_terms".into(), JsonValue::Int(self.fulltext_terms as i64));
-        m.insert("vector_nodes".into(), JsonValue::Int(self.vector_nodes as i64));
-        m.insert("vector_raw_bytes".into(), JsonValue::Int(self.vector_raw_bytes as i64));
+        m.insert(
+            "total_spans".into(),
+            JsonValue::Int(self.total_spans as i64),
+        );
+        m.insert(
+            "memtable_spans".into(),
+            JsonValue::Int(self.memtable_spans as i64),
+        );
+        m.insert(
+            "columnar_segments".into(),
+            JsonValue::Int(self.columnar_segments as i64),
+        );
+        m.insert(
+            "columnar_disk_bytes".into(),
+            JsonValue::Int(self.columnar_disk_bytes as i64),
+        );
+        m.insert(
+            "total_traces".into(),
+            JsonValue::Int(self.total_traces as i64),
+        );
+        m.insert(
+            "unique_users".into(),
+            JsonValue::Int(self.unique_users as i64),
+        );
+        m.insert(
+            "unique_conversations".into(),
+            JsonValue::Int(self.unique_conversations as i64),
+        );
+        m.insert(
+            "shredded_attr_keys_max".into(),
+            JsonValue::Int(self.shredded_attr_keys_max as i64),
+        );
+        m.insert(
+            "eval_scores_count".into(),
+            JsonValue::Int(self.eval_scores_count as i64),
+        );
+        m.insert(
+            "eval_lsm_ssts".into(),
+            JsonValue::Int(self.eval_lsm_ssts as i64),
+        );
+        m.insert(
+            "datasets_count".into(),
+            JsonValue::Int(self.datasets_count as i64),
+        );
+        m.insert(
+            "experiments_count".into(),
+            JsonValue::Int(self.experiments_count as i64),
+        );
+        m.insert(
+            "checkpoints_count".into(),
+            JsonValue::Int(self.checkpoints_count as i64),
+        );
+        m.insert(
+            "rl_generations_count".into(),
+            JsonValue::Int(self.rl_generations_count as i64),
+        );
+        m.insert(
+            "rl_signals_count".into(),
+            JsonValue::Int(self.rl_signals_count as i64),
+        );
+        m.insert(
+            "memories_count".into(),
+            JsonValue::Int(self.memories_count as i64),
+        );
+        m.insert(
+            "sensor_frames_count".into(),
+            JsonValue::Int(self.sensor_frames_count as i64),
+        );
+        m.insert(
+            "plans_count".into(),
+            JsonValue::Int(self.plans_count as i64),
+        );
+        m.insert(
+            "media_assets_count".into(),
+            JsonValue::Int(self.media_assets_count as i64),
+        );
+        m.insert(
+            "computer_actions_count".into(),
+            JsonValue::Int(self.computer_actions_count as i64),
+        );
+        m.insert(
+            "voice_sessions_count".into(),
+            JsonValue::Int(self.voice_sessions_count as i64),
+        );
+        m.insert(
+            "voice_turns_count".into(),
+            JsonValue::Int(self.voice_turns_count as i64),
+        );
+        m.insert(
+            "media_tracks_count".into(),
+            JsonValue::Int(self.media_tracks_count as i64),
+        );
+        m.insert(
+            "media_track_chunks_count".into(),
+            JsonValue::Int(self.media_track_chunks_count as i64),
+        );
+        m.insert(
+            "materialized_views_count".into(),
+            JsonValue::Int(self.materialized_views_count as i64),
+        );
+        m.insert(
+            "cold_segments_count".into(),
+            JsonValue::Int(self.cold_segments_count as i64),
+        );
+        m.insert(
+            "tape_segments_count".into(),
+            JsonValue::Int(self.tape_segments_count as i64),
+        );
+        m.insert(
+            "query_cache_hits".into(),
+            JsonValue::Int(self.query_cache_hits as i64),
+        );
+        m.insert(
+            "fulltext_docs".into(),
+            JsonValue::Int(self.fulltext_docs as i64),
+        );
+        m.insert(
+            "fulltext_terms".into(),
+            JsonValue::Int(self.fulltext_terms as i64),
+        );
+        m.insert(
+            "vector_nodes".into(),
+            JsonValue::Int(self.vector_nodes as i64),
+        );
+        m.insert(
+            "vector_raw_bytes".into(),
+            JsonValue::Int(self.vector_raw_bytes as i64),
+        );
         m.insert(
             "vector_compressed_bytes".into(),
             JsonValue::Int(self.vector_compressed_bytes as i64),
@@ -655,15 +757,42 @@ impl DbStats {
                     .collect(),
             ),
         );
-        m.insert("merkle_unique_chunks".into(), JsonValue::Int(self.merkle.unique_chunks as i64));
-        m.insert("merkle_unique_dag_nodes".into(), JsonValue::Int(self.merkle.unique_dag_nodes as i64));
-        m.insert("merkle_logical_bytes".into(), JsonValue::Int(self.merkle.total_logical_bytes as i64));
-        m.insert("merkle_physical_bytes".into(), JsonValue::Int(self.merkle.total_physical_bytes as i64));
-        m.insert("merkle_dedup_savings_ratio".into(), JsonValue::Float(self.merkle.dedup_savings_ratio()));
-        m.insert("merkle_dedup_ratio".into(), JsonValue::Float(self.merkle.dedup_savings_ratio()));
-        m.insert("merkle_message_refs".into(), JsonValue::Int(self.merkle.total_message_refs as i64));
-        m.insert("merkle_dedup_message_refs".into(), JsonValue::Int(self.merkle.deduplicated_message_refs as i64));
-        m.insert("pii_redactions_total".into(), JsonValue::Int(self.pii_redactions_total as i64));
+        m.insert(
+            "merkle_unique_chunks".into(),
+            JsonValue::Int(self.merkle.unique_chunks as i64),
+        );
+        m.insert(
+            "merkle_unique_dag_nodes".into(),
+            JsonValue::Int(self.merkle.unique_dag_nodes as i64),
+        );
+        m.insert(
+            "merkle_logical_bytes".into(),
+            JsonValue::Int(self.merkle.total_logical_bytes as i64),
+        );
+        m.insert(
+            "merkle_physical_bytes".into(),
+            JsonValue::Int(self.merkle.total_physical_bytes as i64),
+        );
+        m.insert(
+            "merkle_dedup_savings_ratio".into(),
+            JsonValue::Float(self.merkle.dedup_savings_ratio()),
+        );
+        m.insert(
+            "merkle_dedup_ratio".into(),
+            JsonValue::Float(self.merkle.dedup_savings_ratio()),
+        );
+        m.insert(
+            "merkle_message_refs".into(),
+            JsonValue::Int(self.merkle.total_message_refs as i64),
+        );
+        m.insert(
+            "merkle_dedup_message_refs".into(),
+            JsonValue::Int(self.merkle.deduplicated_message_refs as i64),
+        );
+        m.insert(
+            "pii_redactions_total".into(),
+            JsonValue::Int(self.pii_redactions_total as i64),
+        );
         m.insert("last_lsn".into(), JsonValue::Int(self.last_lsn as i64));
         m.insert("flushed_lsn".into(), JsonValue::Int(self.flushed_lsn as i64));
         m.insert(
@@ -1459,8 +1588,10 @@ struct GroupCommitAck {
     fallback_spans: Option<Vec<Span>>,
 }
 
-type GroupCommitDone =
-    Arc<(Mutex<Option<std::result::Result<GroupCommitAck, String>>>, std::sync::Condvar)>;
+type GroupCommitDone = Arc<(
+    Mutex<Option<std::result::Result<GroupCommitAck, String>>>,
+    std::sync::Condvar,
+)>;
 
 /// Prepared batch submitted by a concurrent ingest thread after 100% lock-free CPU prep
 /// (PII redaction, pricing estimation, secondary-index feature extraction, and parallel
@@ -1997,9 +2128,7 @@ impl BuiltinColumnExtension {
         let name = v
             .get("name")
             .and_then(|x| x.as_str())
-            .ok_or_else(|| {
-                DbError::Corruption("builtin column extension missing 'name'".into())
-            })?
+            .ok_or_else(|| DbError::Corruption("builtin column extension missing 'name'".into()))?
             .to_string();
         let attr_key = v
             .get("attr_key")
@@ -2485,6 +2614,178 @@ pub struct StreamPollSummary {
     pub errors: Vec<(String, String)>,
 }
 
+/// Bounded maximum number of 32-byte Merkle layer hashes cached across all tenants (~64 MiB).
+const MAX_CACHED_PROOF_LAYER_HASHES: usize = 2_000_000;
+
+type CachedProofLayers = (u64, Arc<Vec<Vec<[u8; 32]>>>, Arc<HashMap<String, usize>>);
+
+struct TenantProofState {
+    /// Per-tenant generation; bumped ONLY when THIS tenant's spans change.
+    generation: u64,
+    /// True once `leaves` reflects all live spans for this tenant (or DB started empty).
+    hydrated: bool,
+    /// Set on destructive/bulk mutations (delete/purge/shred/restore) so next proof re-hydrates.
+    needs_full_rescan: bool,
+    /// Sorted per-trace leaf entries + precomputed 32-byte leaf hashes.
+    leaves: BTreeMap<String, (TraceLeafEntry, [u8; 32])>,
+    /// Multi-span or updated traces needing O(trace_spans) refresh via `load_trace_spans_inner`.
+    dirty_traces: HashMap<String, TraceId>,
+    /// Generation-scoped built Merkle hash layers + trace_id -> leaf_index lookup.
+    cached_layers: Option<CachedProofLayers>,
+}
+
+impl TenantProofState {
+    fn new(hydrated: bool) -> Self {
+        Self {
+            generation: 0,
+            hydrated,
+            needs_full_rescan: false,
+            leaves: BTreeMap::new(),
+            dirty_traces: HashMap::new(),
+            cached_layers: None,
+        }
+    }
+
+    fn cached_hash_count(&self) -> usize {
+        self.cached_layers
+            .as_ref()
+            .map_or(0, |(_, layers, _)| layers.iter().map(Vec::len).sum())
+    }
+}
+
+struct ProofIndex {
+    started_empty: bool,
+    tenants: HashMap<String, TenantProofState>,
+    total_cached_hashes: usize,
+}
+
+impl ProofIndex {
+    fn new(started_empty: bool) -> Self {
+        Self {
+            started_empty,
+            tenants: HashMap::new(),
+            total_cached_hashes: 0,
+        }
+    }
+
+    fn invalidate_all(&mut self) {
+        self.started_empty = false;
+        self.total_cached_hashes = 0;
+        for st in self.tenants.values_mut() {
+            st.generation = st.generation.wrapping_add(1);
+            st.needs_full_rescan = true;
+            st.dirty_traces.clear();
+            st.cached_layers = None;
+        }
+    }
+
+    fn evict_layers_to_budget(&mut self, incoming: usize, keep_tenant: &str) {
+        if self.total_cached_hashes + incoming <= MAX_CACHED_PROOF_LAYER_HASHES {
+            return;
+        }
+        for (tid, st) in self.tenants.iter_mut() {
+            if tid == keep_tenant {
+                continue;
+            }
+            let c = st.cached_hash_count();
+            if c > 0 {
+                st.cached_layers = None;
+                self.total_cached_hashes = self.total_cached_hashes.saturating_sub(c);
+                if self.total_cached_hashes + incoming <= MAX_CACHED_PROOF_LAYER_HASHES {
+                    break;
+                }
+            }
+        }
+    }
+}
+
+/// Deterministic BLAKE3 content commitment for one trace's spans (identical to `tdb-trace-content-v2`).
+fn compute_trace_leaf_entry_from_refs(
+    tid_str: String,
+    tenant_id: &str,
+    t_spans: &mut [&Span],
+) -> TraceLeafEntry {
+    t_spans.sort_by_key(|s| (s.start_ns, s.span_id.0));
+    let mut hasher = Blake3Hasher::new();
+    hasher.update(b"tdb-trace-content-v2\0");
+    hasher.update(&(t_spans.len() as u64).to_le_bytes());
+    let mut sealed_at_ns = 0u64;
+    let update_str = |h: &mut Blake3Hasher, s: &str| {
+        h.update(&(s.len() as u64).to_le_bytes());
+        h.update(s.as_bytes());
+    };
+    let update_opt_hash = |h: &mut Blake3Hasher, opt: Option<Hash256>| {
+        if let Some(v) = opt {
+            h.update(&[1u8]);
+            h.update(&v.0);
+        } else {
+            h.update(&[0u8]);
+        }
+    };
+    for sp in t_spans.iter() {
+        sealed_at_ns = sealed_at_ns.max(sp.end_ns.max(sp.start_ns));
+        hasher.update(&sp.span_id.0);
+        hasher.update(&sp.start_ns.to_le_bytes());
+        hasher.update(&sp.end_ns.to_le_bytes());
+        update_str(&mut hasher, &sp.name);
+        update_str(&mut hasher, &sp.operation_name);
+        hasher.update(&[sp.kind as u8]);
+        hasher.update(&[sp.status as u8]);
+        update_str(&mut hasher, &sp.status_message);
+        update_str(&mut hasher, &sp.finish_reason);
+        hasher.update(&sp.input_tokens.to_le_bytes());
+        hasher.update(&sp.output_tokens.to_le_bytes());
+        hasher.update(&sp.cache_read_tokens.to_le_bytes());
+        hasher.update(&sp.cache_write_tokens.to_le_bytes());
+        hasher.update(&sp.reasoning_tokens.to_le_bytes());
+        let norm_cost = if sp.cost_usd == 0.0 { 0.0 } else { sp.cost_usd };
+        hasher.update(&norm_cost.to_bits().to_le_bytes());
+        hasher.update(&sp.step_index.to_le_bytes());
+        update_str(&mut hasher, &sp.provider);
+        update_str(&mut hasher, &sp.model);
+        update_str(&mut hasher, &sp.user_id);
+        update_str(&mut hasher, &sp.agent_name);
+        update_str(&mut hasher, &sp.tool_name);
+        update_str(&mut hasher, &sp.mcp_method);
+        update_str(&mut hasher, &sp.mcp_resource_uri);
+        // Commit content-addressed blob refs AND inline output/tool payloads
+        let effective_dag_head = sp
+            .context_dag_head
+            .or_else(|| crate::storage::merkle_dag::DagNode::inline_head(&sp.input_messages));
+        update_opt_hash(&mut hasher, effective_dag_head);
+        update_opt_hash(&mut hasher, sp.output_blob_ref);
+        update_opt_hash(&mut hasher, sp.tool_args_ref);
+        update_opt_hash(&mut hasher, sp.tool_result_ref);
+        update_str(&mut hasher, &sp.output_text);
+        update_str(&mut hasher, &sp.tool_args);
+        update_str(&mut hasher, &sp.tool_result);
+        hasher.update(&(sp.attributes.len() as u64).to_le_bytes());
+        for (ak, av) in &sp.attributes {
+            update_str(&mut hasher, ak);
+            let canon = av.to_canonical_string();
+            update_str(&mut hasher, &canon);
+        }
+        hasher.update(&(sp.events.len() as u64).to_le_bytes());
+        for ev in &sp.events {
+            hasher.update(&ev.timestamp_ns.to_le_bytes());
+            update_str(&mut hasher, &ev.name);
+            hasher.update(&(ev.attributes.len() as u64).to_le_bytes());
+            for (ek, ev_val) in &ev.attributes {
+                update_str(&mut hasher, ek);
+                let canon = ev_val.to_canonical_string();
+                update_str(&mut hasher, &canon);
+            }
+        }
+    }
+    TraceLeafEntry {
+        trace_id: tid_str,
+        tenant_id: tenant_id.to_string(),
+        span_count: t_spans.len() as u64,
+        content_hash: hasher.finalize(),
+        sealed_at_ns,
+    }
+}
+
 /// Optional hook invoked by `slice_media_track_raw_capped` right after decoding its first chunk
 /// (used by concurrency tests to verify `DbInner`'s read lock has already been released).
 static MEDIA_SLICE_FIRST_CHUNK_HOOK: Mutex<Option<Arc<dyn Fn() + Send + Sync>>> = Mutex::new(None);
@@ -2617,6 +2918,8 @@ pub struct TrajectDb {
     /// Persistent 32-byte server attestation key for `PROVE TRACE` / `PROVE ERASURE` / `VERIFY PROOF`.
     /// Wrapped in [`ZeroizingKey`] so raw key material is volatile-zeroized on Drop (RT1-P1-2).
     proof_attestation_key: Arc<RwLock<Option<ZeroizingKey>>>,
+    /// Generation-scoped cache of built per-tenant `TraceMerkleTree`s for O(log N) `PROVE TRACE`.
+    proof_tree_cache: Arc<RwLock<ProofIndex>>,
     /// Persistent Hybrid Post-Quantum (`ML-DSA-65 + Ed25519`) cluster attestation signing keypair
     /// stored atomically (`0600`) in `<data_dir>/kms/attestation_pq.key` (AEAD-encrypted under TDE).
     attestation_pq_key: Arc<RwLock<Option<HybridPqSigningKey>>>,
@@ -2982,14 +3285,10 @@ impl TrajectDb {
             &storage_root,
             key_ring.as_ref(),
         )?));
-        let mut initial_training_stores = load_training_per_stores(
-            &storage_root,
-            key_ring.as_ref(),
-        )?;
-        let initial_rl_signal_tenants = load_rl_signal_tenants_file(
-            &storage_root,
-            key_ring.as_ref(),
-        )?;
+        let mut initial_training_stores =
+            load_training_per_stores(&storage_root, key_ring.as_ref())?;
+        let initial_rl_signal_tenants =
+            load_rl_signal_tenants_file(&storage_root, key_ring.as_ref())?;
         let iceberg_dir = storage_root.join("iceberg_catalog");
         let warehouse_uri = crate::storage::iceberg::local_file_uri(&iceberg_dir);
         let iceberg_catalog = Arc::new(IcebergRestCatalog::open(&iceberg_dir, warehouse_uri)?);
@@ -3072,9 +3371,10 @@ impl TrajectDb {
                 .unwrap_or_else(ExternalAccessPolicy::fail_closed),
         ));
         let ext_lake_path = storage_root.join("external_tables.text01");
-        let external_lake_catalog = Arc::new(RwLock::new(Arc::new(
-            ExternalTableCatalog::open(&ext_lake_path, key_ring.clone())?,
-        )));
+        let external_lake_catalog = Arc::new(RwLock::new(Arc::new(ExternalTableCatalog::open(
+            &ext_lake_path,
+            key_ring.clone(),
+        )?)));
 
         let migrations = Arc::new(MigrationStore::open(&storage_root)?);
         let builtin_extensions =
@@ -3255,10 +3555,9 @@ impl TrajectDb {
                     // a later segment; if any mounted segment may hold LWW rows, persist
                     // `lww_unreconciled` (and drop stale `lww_reconciled`) before returning Err so
                     // a subsequent detached open never skips LWW dedup.
-                    let mounted_any = columnar
-                        .segments
-                        .iter()
-                        .any(|s| !segs_before_open_attach.contains(&(s.zonemap.segment_id, s.path.clone())));
+                    let mounted_any = columnar.segments.iter().any(|s| {
+                        !segs_before_open_attach.contains(&(s.zonemap.segment_id, s.path.clone()))
+                    });
                     if mounted_any && !read_only && store_may_hold_lww_rows(&columnar) {
                         persist_lww_unreconciled_marker(
                             &lww_unreconciled_path,
@@ -3307,9 +3606,14 @@ impl TrajectDb {
                 }
             }
         }
-        let custom_tables = if read_only
-            && let Some(ref cs) = effective_cold_store
+        if initial_manifest_epoch == 0
+            && let Some(ref s3_eng) = stateless_s3
+            && let Ok(Some(m)) = s3_eng.refresh_manifest()
         {
+            initial_manifest_epoch = m.version;
+            initial_manifest_created_ns = m.created_ns;
+        }
+        let custom_tables = if read_only && let Some(ref cs) = effective_cold_store {
             let clean_prefix = config.object_store_prefix.trim_matches('/');
             let latest_ct_key = if clean_prefix.is_empty() {
                 "custom_tables/_latest".to_string()
@@ -3405,14 +3709,14 @@ impl TrajectDb {
                         need_full_rebuild = true;
                         FullTextIndex::new()
                     } else {
-                        // Persisted `.tidx` does not record whether historical spans exceeded
-                        // `MAX_SECONDARY_FIELD_BYTES` or carried multiple `input_messages`; require
-                        // exact fallback unless empty or freshly rebuilt losslessly (`TRA-11`).
-                        if ft.doc_count() > 0 {
-                            fulltext_complete = false;
-                        }
-                        ft
+                    // Persisted `.tidx` does not record whether historical spans exceeded
+                    // `MAX_SECONDARY_FIELD_BYTES` or carried multiple `input_messages`; require
+                    // exact fallback unless empty or freshly rebuilt losslessly (`TRA-11`).
+                    if ft.doc_count() > 0 {
+                        fulltext_complete = false;
                     }
+                    ft
+                }
                 }
                 Err(err) => {
                     let is_env = fs::read(&tidx_path)
@@ -3557,9 +3861,9 @@ impl TrajectDb {
         if !read_only && !wal_entries.is_empty() {
             let wal_max_lsn = wal.last_lsn();
             if wal_max_lsn < columnar.flushed_lsn
-                && let Some(reused) = wal_entries.iter().find(|e| {
-                    is_lsn_gated_record(e.record_type) && e.lsn <= columnar.flushed_lsn
-                })
+                && let Some(reused) = wal_entries
+                    .iter()
+                    .find(|e| is_lsn_gated_record(e.record_type) && e.lsn <= columnar.flushed_lsn)
             {
                 return Err(DbError::Corruption(format!(
                     "WAL LSN reuse detected: non-empty local WAL (last_lsn={wal_max_lsn}) contains {:?} record at lsn={} <= flushed_lsn={} that would be silently skipped during replay",
@@ -3894,25 +4198,26 @@ impl TrajectDb {
             match entry.record_type {
                 WalRecordType::Span => {
                     if entry.lsn > flushed_lsn
-                        && let Ok(sp) = Span::decode_bin(&entry.payload) {
-                            let sp_has_lww = span_has_lww_attr_keys(&sp);
-                            if !lww_read_dedup_init
-                                && (span_is_deleted(&sp)
-                                    || segments_may_hold_lww_at_open
-                                    || (sp_has_lww
-                                        && (!columnar.segments.is_empty()
-                                            || columnar.has_pending_cold())))
-                            {
-                                lww_read_dedup_init = true;
-                                // Persist: once these rows are flushed, a later open must still
-                                // see dedup on even though the WAL entries are gone. This also
-                                // drops a stale `lww_reconciled`, as `set_lww_dedup_needed_durable`
-                                // does.
-                                persist_lww_unreconciled_marker(
-                                    &lww_unreconciled_path,
-                                    &lww_reconciled_path,
-                                );
-                            }
+                        && let Ok(mut sp) = Span::decode_bin(&entry.payload)
+                    {
+                        let sp_has_lww = span_has_lww_attr_keys(&sp);
+                        if !lww_read_dedup_init
+                            && (span_is_deleted(&sp)
+                                || segments_may_hold_lww_at_open
+                                || (sp_has_lww
+                                    && (!columnar.segments.is_empty()
+                                        || columnar.has_pending_cold())))
+                        {
+                            lww_read_dedup_init = true;
+                            // Persist: once these rows are flushed, a later open must still
+                            // see dedup on even though the WAL entries are gone. This also
+                            // drops a stale `lww_reconciled`, as `set_lww_dedup_needed_durable`
+                            // does.
+                            persist_lww_unreconciled_marker(
+                                &lww_unreconciled_path,
+                                &lww_reconciled_path,
+                            );
+                        }
                             // Replay tombstones too (TRA-275): a WAL tombstone above the MV
                             // watermark may never have reached the MV (crash, or an error return
                             // after the WAL write). The MV keys retraction on its seen-span record
@@ -3924,43 +4229,51 @@ impl TrajectDb {
                             if has_rollups_at_open && entry.lsn > rollup_replay_floor {
                                 rollup_replay_spans.push(sp.clone());
                             }
-                            let span_complete = index_span_into_secondary(
-                                &sp,
-                                &merkle,
-                                &mut fulltext,
-                                &mut vector,
-                                config.auto_sketch_embeddings,
-                            );
-                            if !span_complete {
-                                fulltext_complete = false;
-                            }
-                            memtable_min_lsn = memtable_min_lsn.min(entry.lsn);
-                            memtable_max_lsn = memtable_max_lsn.max(entry.lsn);
-                            memtable_approx_bytes = memtable_approx_bytes.saturating_add(entry.payload.len());
-                            if !sp.span_id.is_zero() {
-                                let key = sp.lww_key();
-                                if let Some(&existing_idx) = replay_span_pos.get(&key) {
-                                    let existing = &span_memtable[existing_idx];
-                                    let new_ver = span_lww_version(&sp);
-                                    let old_ver = span_lww_version(existing);
-                                    let new_del = span_is_deleted(&sp);
-                                    let old_del = span_is_deleted(existing);
-                                    if new_ver > old_ver
-                                        || (new_ver == old_ver && (new_del || !old_del))
-                                    {
-                                        replay_span_lsn.insert((sp.trace_id, sp.span_id), entry.lsn);
-                                        span_memtable[existing_idx] = Arc::new(sp);
+                        let span_complete = index_span_into_secondary(
+                            &sp,
+                            &merkle,
+                            &mut fulltext,
+                            &mut vector,
+                            config.auto_sketch_embeddings,
+                        );
+                        if !span_complete {
+                            fulltext_complete = false;
+                        }
+                        memtable_min_lsn = memtable_min_lsn.min(entry.lsn);
+                        memtable_max_lsn = memtable_max_lsn.max(entry.lsn);
+                        memtable_approx_bytes =
+                            memtable_approx_bytes.saturating_add(entry.payload.len());
+                        if !sp.span_id.is_zero() {
+                            let key = sp.lww_key();
+                            if let Some(&existing_idx) = replay_span_pos.get(&key) {
+                                let existing = &span_memtable[existing_idx];
+                                let new_ver = span_lww_version(&sp);
+                                let old_ver = span_lww_version(existing);
+                                let new_del = span_is_deleted(&sp);
+                                let old_del = span_is_deleted(existing);
+                                if new_ver > old_ver
+                                    || (new_ver == old_ver && (new_del || !old_del))
+                                {
+                                    if !new_del && !old_del {
+                                        sp.merge_partial_from(existing);
                                     }
-                                } else {
-                                    let idx = span_memtable.len();
-                                    replay_span_lsn.insert((sp.trace_id, sp.span_id), entry.lsn);
-                                    span_memtable.push(Arc::new(sp));
-                                    replay_span_pos.insert(key, idx);
+                                        replay_span_lsn.insert((sp.trace_id, sp.span_id), entry.lsn);
+                                    span_memtable[existing_idx] = Arc::new(sp);
+                                } else if !new_del && !old_del {
+                                    let mut merged = (**existing).clone();
+                                    merged.merge_partial_from(&sp);
+                                    span_memtable[existing_idx] = Arc::new(merged);
                                 }
                             } else {
+                                let idx = span_memtable.len();
+                                    replay_span_lsn.insert((sp.trace_id, sp.span_id), entry.lsn);
                                 span_memtable.push(Arc::new(sp));
+                                replay_span_pos.insert(key, idx);
                             }
-                            indexes_dirty = true;
+                        } else {
+                            span_memtable.push(Arc::new(sp));
+                        }
+                        indexes_dirty = true;
                         } else if has_rollups_at_open
                             && entry.lsn > rollup_replay_floor
                             && let Ok(sp) = Span::decode_bin(&entry.payload)
@@ -4076,14 +4389,14 @@ impl TrajectDb {
                             }
                             true
                         });
-                        replay_span_pos.clear();
-                        for (idx, s) in span_memtable.iter().enumerate() {
-                            if !s.span_id.is_zero() {
-                                replay_span_pos.insert(s.lww_key(), idx);
+                            replay_span_pos.clear();
+                            for (idx, s) in span_memtable.iter().enumerate() {
+                                if !s.span_id.is_zero() {
+                                    replay_span_pos.insert(s.lww_key(), idx);
+                                }
                             }
+                            gdpr_replayed = true;
                         }
-                        gdpr_replayed = true;
-                    }
                     purge.replay(&mut eval_lsm, PurgeTarget::User(uid))?;
                 }
                 WalRecordType::GdprPurgeTrace => {
@@ -4106,26 +4419,26 @@ impl TrajectDb {
                             Some((&media_puts, entry.lsn)),
                             None,
                         )?;
-                        if entry.lsn > flushed_lsn {
-                            replayed_ivf_excluded_traces.insert(tid);
-                            span_memtable.retain(|s| s.trace_id != tid);
-                            replay_span_pos.clear();
-                            for (idx, s) in span_memtable.iter().enumerate() {
-                                if !s.span_id.is_zero() {
-                                    replay_span_pos.insert(s.lww_key(), idx);
+                            if entry.lsn > flushed_lsn {
+                                replayed_ivf_excluded_traces.insert(tid);
+                                span_memtable.retain(|s| s.trace_id != tid);
+                                replay_span_pos.clear();
+                                for (idx, s) in span_memtable.iter().enumerate() {
+                                    if !s.span_id.is_zero() {
+                                        replay_span_pos.insert(s.lww_key(), idx);
+                                    }
                                 }
+                                columnar.purge_trace_during_replay_at_lsn(tid, entry.lsn)?;
+                                gdpr_replayed = true;
                             }
-                            columnar.purge_trace_during_replay_at_lsn(tid, entry.lsn)?;
-                            gdpr_replayed = true;
-                        }
                         let purged_scores = purge.replay(&mut eval_lsm, PurgeTarget::Trace(tid))?;
                         // Close the crash window between the purge WAL record and the live
                         // score-MV retraction, gated like `EvalDelete` replay (`TRA-310`).
                         if has_mvs_at_open && entry.lsn > mv_watermark_lsn {
                             mv_replay_score_deletes.extend(purged_scores);
+                            }
                         }
                     }
-                }
                 WalRecordType::RebalancePruneAux => {
                     if entry.payload.len() == 24 {
                         let ver = u64::from_le_bytes(entry.payload[0..8].try_into().unwrap());
@@ -4686,6 +4999,9 @@ impl TrajectDb {
         ));
         let tde_transition_lock = Arc::new(RwLock::new(()));
 
+        let proof_started_empty = span_memtable.is_empty()
+            && columnar.segments.is_empty()
+            && !columnar.has_pending_cold();
         let striped_memtable = StripedSpanMemTable::new();
         striped_memtable.insert_arcs(
             span_memtable,
@@ -4811,85 +5127,85 @@ impl TrajectDb {
                     weak_tde.upgrade(),
                 )
                 else {
-                    return Ok(AutoCompactionPassResult::default());
-                };
-                if paused_strong.load(Ordering::Acquire) {
-                    return Ok(AutoCompactionPassResult::default());
-                }
-                let (snapshot, has_pending_cold, seg_dir, kr, merkle_handle) = {
-                    let guard = inner_strong
-                        .read()
-                        .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-                    (
-                        guard.columnar.snapshot_segments(),
-                        guard.columnar.has_pending_cold(),
-                        guard.columnar.dir().to_path_buf(),
-                        guard.columnar.key_ring_clone(),
-                        guard.merkle.read_handle(),
-                    )
-                };
-                // Off-lock background compaction NEVER holds `lock_for_lww_clear_decision` and
-                // MUST ALWAYS retain winning LWW tombstones (`[T0-2]`).
-                let _ = has_pending_cold;
-                let total_segs = usize::MAX;
-                let selected = select_mixed_segments_for_cycle_with_pin_check(
-                    &snapshot,
-                    &pass_cfg,
-                    |sid| branches_strong.is_segment_pinned(sid),
-                );
-                let mixed_detected = selected.len();
-                let mut segments_repacked = 0usize;
-                let mut output_segments_created = 0usize;
-                let mut tenant_pure_segments_created = 0usize;
-                let mut rows_repacked = 0usize;
-
-                if !selected.is_empty()
-                    && let Some(plan) = build_tenant_repack_offlock(
-                        &selected,
-                        total_segs,
-                        &seg_dir,
-                        &pass_cfg,
-                        kr,
-                        Some(&merkle_handle),
-                        || {
-                            let mut guard = inner_strong
-                                .write()
-                                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-                            Ok(guard.columnar.reserve_offlock_flush_slot())
-                        },
-                    )?
-                {
-                    let in_cnt = plan.replaced_segments.len();
-                    let out_cnt = plan.new_segments.len();
-                    let pure_cnt = plan.tenant_pure_segments_created;
-                    let repacked = plan.rows_repacked;
-                    let replaced_ids: Vec<u64> =
-                        plan.replaced_segments.iter().map(|(id, _)| *id).collect();
-                    let new_tier_metas: Vec<(u64, String, u64, u64, u64, u32)> = plan
-                        .new_segments
-                        .iter()
-                        .map(|seg| {
-                            let fname = seg
-                                .path
-                                .file_name()
-                                .and_then(|n| n.to_str())
-                                .unwrap_or("segment.tseg")
-                                .to_string();
-                            (
-                                seg.zonemap.segment_id,
-                                fname,
-                                seg.zonemap.min_start_ns,
-                                seg.zonemap.max_start_ns,
-                                seg.file_size_bytes,
-                                seg.zonemap.row_count,
-                            )
-                        })
-                        .collect();
-                    let mut guard = inner_strong
-                        .write()
-                        .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                        return Ok(AutoCompactionPassResult::default());
+                    };
                     if paused_strong.load(Ordering::Acquire) {
-                        plan.cleanup_files();
+                        return Ok(AutoCompactionPassResult::default());
+                    }
+                    let (snapshot, has_pending_cold, seg_dir, kr, merkle_handle) = {
+                        let guard = inner_strong
+                            .read()
+                            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                        (
+                            guard.columnar.snapshot_segments(),
+                            guard.columnar.has_pending_cold(),
+                            guard.columnar.dir().to_path_buf(),
+                            guard.columnar.key_ring_clone(),
+                            guard.merkle.read_handle(),
+                        )
+                    };
+                    // Off-lock background compaction NEVER holds `lock_for_lww_clear_decision` and
+                    // MUST ALWAYS retain winning LWW tombstones (`[T0-2]`).
+                    let _ = has_pending_cold;
+                    let total_segs = usize::MAX;
+                    let selected = select_mixed_segments_for_cycle_with_pin_check(
+                        &snapshot,
+                        &pass_cfg,
+                        |sid| branches_strong.is_segment_pinned(sid),
+                    );
+                    let mixed_detected = selected.len();
+                    let mut segments_repacked = 0usize;
+                    let mut output_segments_created = 0usize;
+                    let mut tenant_pure_segments_created = 0usize;
+                    let mut rows_repacked = 0usize;
+
+                    if !selected.is_empty()
+                        && let Some(plan) = build_tenant_repack_offlock(
+                            &selected,
+                            total_segs,
+                            &seg_dir,
+                            &pass_cfg,
+                            kr,
+                            Some(&merkle_handle),
+                            || {
+                                let mut guard = inner_strong
+                                    .write()
+                                    .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                                Ok(guard.columnar.reserve_offlock_flush_slot())
+                            },
+                        )?
+                    {
+                        let in_cnt = plan.replaced_segments.len();
+                        let out_cnt = plan.new_segments.len();
+                        let pure_cnt = plan.tenant_pure_segments_created;
+                        let repacked = plan.rows_repacked;
+                        let replaced_ids: Vec<u64> =
+                            plan.replaced_segments.iter().map(|(id, _)| *id).collect();
+                        let new_tier_metas: Vec<(u64, String, u64, u64, u64, u32)> = plan
+                            .new_segments
+                            .iter()
+                            .map(|seg| {
+                                let fname = seg
+                                    .path
+                                    .file_name()
+                                    .and_then(|n| n.to_str())
+                                    .unwrap_or("segment.tseg")
+                                    .to_string();
+                                (
+                                    seg.zonemap.segment_id,
+                                    fname,
+                                    seg.zonemap.min_start_ns,
+                                    seg.zonemap.max_start_ns,
+                                    seg.file_size_bytes,
+                                    seg.zonemap.row_count,
+                                )
+                            })
+                            .collect();
+                        let mut guard = inner_strong
+                            .write()
+                            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                        if paused_strong.load(Ordering::Acquire) {
+                            plan.cleanup_files();
                     } else if plan.commit_to_columnar_store_with_pin_check(
                         &mut guard.columnar,
                         |sid| branches_strong.is_segment_pinned(sid),
@@ -4899,22 +5215,24 @@ impl TrajectDb {
                         let new_ids: Vec<u64> =
                             new_tier_metas.iter().map(|meta| meta.0).collect();
                         propagate_ivf_coverage_across_compaction(&guard, &replaced_ids, &new_ids);
-                        for old_id in replaced_ids {
-                            guard.tier_manager.records.remove(&old_id);
+                            for old_id in replaced_ids {
+                                guard.tier_manager.records.remove(&old_id);
+                            }
+                            for (sid, fname, min_ns, max_ns, size_bytes, row_count) in
+                                new_tier_metas
+                            {
+                                guard.tier_manager.register_hot_segment(
+                                    sid, fname, min_ns, max_ns, size_bytes, row_count,
+                                );
+                            }
+                            let _ = guard.tier_manager.save();
+                            segments_repacked = in_cnt;
+                            output_segments_created = out_cnt;
+                            tenant_pure_segments_created = pure_cnt;
+                            rows_repacked = repacked;
+                            guard.data_generation.fetch_add(1, Ordering::Relaxed);
                         }
-                        for (sid, fname, min_ns, max_ns, size_bytes, row_count) in new_tier_metas {
-                            guard.tier_manager.register_hot_segment(
-                                sid, fname, min_ns, max_ns, size_bytes, row_count,
-                            );
-                        }
-                        let _ = guard.tier_manager.save();
-                        segments_repacked = in_cnt;
-                        output_segments_created = out_cnt;
-                        tenant_pure_segments_created = pure_cnt;
-                        rows_repacked = repacked;
-                        guard.data_generation.fetch_add(1, Ordering::Relaxed);
                     }
-                }
 
                 let mut score_ssts_upgraded = 0usize;
                 if pass_cfg.auto_upgrade_scores_scol && !paused_strong.load(Ordering::Acquire) {
@@ -4947,9 +5265,9 @@ impl TrajectDb {
                             if score_ssts_upgraded > 0 {
                                 guard.data_generation.fetch_add(1, Ordering::Release);
                             }
+                            }
                         }
                     }
-                }
 
                 Ok(AutoCompactionPassResult {
                     mixed_segments_detected: mixed_detected,
@@ -5003,6 +5321,7 @@ impl TrajectDb {
             shredded_keys,
             test_fault_mode: Arc::new(std::sync::atomic::AtomicU8::new(0)),
             proof_attestation_key,
+            proof_tree_cache: Arc::new(RwLock::new(ProofIndex::new(proof_started_empty))),
             attestation_pq_key,
             tee_attestation_bundle,
             video_gop_stores,
@@ -5684,7 +6003,10 @@ impl TrajectDb {
             "version".into(),
             JsonValue::String(env!("CARGO_PKG_VERSION").to_string()),
         );
-        root.insert("uptime_secs".into(), JsonValue::Int(self.uptime_secs() as i64));
+        root.insert(
+            "uptime_secs".into(),
+            JsonValue::Int(self.uptime_secs() as i64),
+        );
         root.insert(
             "data_dir".into(),
             JsonValue::String(self.storage_root.display().to_string()),
@@ -5761,7 +6083,10 @@ impl TrajectDb {
             "materialized_views_count".into(),
             JsonValue::Int(mv_count as i64),
         );
-        tables_obj.insert("dictionaries_count".into(), JsonValue::Int(dict_count as i64));
+        tables_obj.insert(
+            "dictionaries_count".into(),
+            JsonValue::Int(dict_count as i64),
+        );
         root.insert("tables".into(), JsonValue::Object(tables_obj));
 
         let span_parts = self.list_span_parts();
@@ -5828,10 +6153,7 @@ impl TrajectDb {
         let mut checks_obj = BTreeMap::new();
         checks_obj.insert("all_passed".into(), JsonValue::Bool(all_passed));
         checks_obj.insert("spans".into(), spans_check_json);
-        checks_obj.insert(
-            "custom_tables".into(),
-            JsonValue::Object(custom_checks_obj),
-        );
+        checks_obj.insert("custom_tables".into(), JsonValue::Object(custom_checks_obj));
         root.insert("checks".into(), JsonValue::Object(checks_obj));
 
         // Applied migrations summary
@@ -6154,33 +6476,34 @@ impl TrajectDb {
                 "cannot rename column to core built-in column name '{new_trimmed}' on table '{canonical}'"
             )));
         }
-        let persisted_bytes = {
-            let mut guard = self
-                .builtin_extensions
-                .write()
-                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-            let cols = guard.entry(canonical.to_string()).or_default();
-            let Some(pos) = cols
-                .iter()
-                .position(|existing| existing.name.eq_ignore_ascii_case(old_trimmed))
-            else {
-                if if_exists {
-                    return Ok(());
+        let persisted_bytes =
+            {
+                let mut guard = self
+                    .builtin_extensions
+                    .write()
+                    .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                let cols = guard.entry(canonical.to_string()).or_default();
+                let Some(pos) = cols
+                    .iter()
+                    .position(|existing| existing.name.eq_ignore_ascii_case(old_trimmed))
+                else {
+                    if if_exists {
+                        return Ok(());
+                    }
+                    return Err(DbError::NotFound(format!(
+                        "extension column '{old_trimmed}' not found on table '{canonical}'"
+                    )));
+                };
+                if cols.iter().enumerate().any(|(i, existing)| {
+                    i != pos && existing.name.eq_ignore_ascii_case(new_trimmed)
+                }) {
+                    return Err(DbError::InvalidArgument(format!(
+                        "extension column '{new_trimmed}' already exists on table '{canonical}'"
+                    )));
                 }
-                return Err(DbError::NotFound(format!(
-                    "extension column '{old_trimmed}' not found on table '{canonical}'"
-                )));
+                cols[pos].name = new_trimmed.to_string();
+                persist_builtin_schema_extensions(&self.storage_root, &guard)?
             };
-            if cols.iter().enumerate().any(|(i, existing)| {
-                i != pos && existing.name.eq_ignore_ascii_case(new_trimmed)
-            }) {
-                return Err(DbError::InvalidArgument(format!(
-                    "extension column '{new_trimmed}' already exists on table '{canonical}'"
-                )));
-            }
-            cols[pos].name = new_trimmed.to_string();
-            persist_builtin_schema_extensions(&self.storage_root, &guard)?
-        };
         self.sync_stateless_builtin_extensions_bytes(&persisted_bytes)?;
         self.sync_stateless_catalog_state()?;
         Ok(())
@@ -6441,7 +6764,10 @@ impl TrajectDb {
                 .inner
                 .read()
                 .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-            (db.eval_lsm.all_roles_with_origin()?, db.eval_lsm.all_policies()?)
+            (
+                db.eval_lsm.all_roles_with_origin()?,
+                db.eval_lsm.all_policies()?,
+            )
         };
         let mut obj = BTreeMap::new();
         obj.insert(
@@ -6462,7 +6788,9 @@ impl TrajectDb {
             JsonValue::Array(
                 policies
                     .iter()
-                    .map(|p| JsonValue::String(crate::codec::base64::base64_encode(&p.encode_bin())))
+                    .map(|p| {
+                        JsonValue::String(crate::codec::base64::base64_encode(&p.encode_bin()))
+                    })
                     .collect(),
             ),
         );
@@ -6487,7 +6815,9 @@ impl TrajectDb {
             JsonValue::Array(
                 scores
                     .iter()
-                    .map(|s| JsonValue::String(crate::codec::base64::base64_encode(&s.encode_bin())))
+                    .map(|s| {
+                        JsonValue::String(crate::codec::base64::base64_encode(&s.encode_bin()))
+                    })
                     .collect(),
             ),
         );
@@ -6536,7 +6866,9 @@ impl TrajectDb {
             JsonValue::Array(
                 legacy_mvs
                     .into_iter()
-                    .map(|v| JsonValue::String(crate::codec::base64::base64_encode(&v.encode_bin())))
+                    .map(|v| {
+                        JsonValue::String(crate::codec::base64::base64_encode(&v.encode_bin()))
+                    })
                     .collect(),
             ),
         );
@@ -6808,8 +7140,8 @@ impl TrajectDb {
                     }
                     if key == name || supplied.is_none() {
                         supplied = Some((key, value, stored));
+                        }
                     }
-                }
                 if let Some((key, value, stored)) = supplied {
                     if key != name || stored.as_ref() != value {
                         changes.push((idx, name, stored.into_owned()));
@@ -6827,8 +7159,8 @@ impl TrajectDb {
                 let raw = JsonValue::String(allowed[0].text.to_owned());
                 let stamp = ty.checked(&raw, allowed).ok_or_else(denied)?.into_owned();
                 stamps.push((name, stamp));
+                }
             }
-        }
         // Pass 2: apply staged conversions and stamps only after every row passes.
         for (idx, name, value) in changes {
             let row = &mut rows[idx];
@@ -6940,16 +7272,14 @@ impl TrajectDb {
     }
 
     /// Commit or abort an in-flight `Idempotency-Key` reservation (caches 2xx responses, clears on transient 5xx!).
-    pub fn finish_idempotency(
-        &self,
-        composite_key: &str,
-        response: Option<CachedIdempResponse>,
-    ) {
+    pub fn finish_idempotency(&self, composite_key: &str, response: Option<CachedIdempResponse>) {
         if let Ok(mut st) = self.idempotency.lock() {
             match response {
                 Some(resp) => {
-                    st.entries
-                        .insert(composite_key.to_string(), IdempEntry::Done(resp, Instant::now()));
+                    st.entries.insert(
+                        composite_key.to_string(),
+                        IdempEntry::Done(resp, Instant::now()),
+                    );
                 }
                 None => {
                     st.entries.remove(composite_key);
@@ -7115,6 +7445,7 @@ impl TrajectDb {
                 drop(db);
                 if state_changed {
                     self.mv_catalog.invalidate_span_coverage();
+                    self.invalidate_proof_index_all();
                 }
                 return Err(e);
             }
@@ -7134,6 +7465,10 @@ impl TrajectDb {
         db.merkle.invalidate_visibility();
         if mounted > 0 && !state_changed {
             db.data_generation.fetch_add(1, Ordering::Relaxed);
+        }
+        if mounted > 0 || state_changed {
+            // Mounted cold segments add spans the incremental `PROVE TRACE` index has not seen.
+            self.invalidate_proof_index_all();
         }
         if self.mv_catalog.span_rebuild_pending() {
             self.finish_span_view_rebuild(&db)?;
@@ -7327,52 +7662,52 @@ impl TrajectDb {
                     .inspect_err(|_| {
                         db.wal_errors_total.fetch_add(1, Ordering::Relaxed);
                     })?;
-            } else {
-                db.wal.set_key_ring(Some(ring.clone()));
+        } else {
+            db.wal.set_key_ring(Some(ring.clone()));
+        }
+        self.reencrypt_kms_metadata_files(&kms_guard, &ring, !had_master_tde)?;
+        {
+            let vgop = self
+                .video_gop_stores
+                .read()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            if !vgop.is_empty() || storage_root.join("video_gop").exists() {
+                reencrypt_video_gop_stores(&storage_root, Some(&ring), &vgop, !had_master_tde)?;
             }
-            self.reencrypt_kms_metadata_files(&kms_guard, &ring, !had_master_tde)?;
+        }
+        {
+            let s4d = self
+                .spatial_4d_stores
+                .read()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            if !s4d.is_empty() || storage_root.join("spatial_4d").exists() {
+                reencrypt_spatial_4d_stores(&storage_root, Some(&ring), &s4d)?;
+            }
+        }
+        {
+            let trn = self
+                .training_stores
+                .read()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            if !trn.is_empty() || storage_root.join("training_per").exists() {
+                reencrypt_training_per_stores(&storage_root, Some(&ring), &trn)?;
+            }
+        }
+        {
+            let rlt = self
+                .rl_signal_tenants
+                .read()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            if !rlt.is_empty()
+                || storage_root
+                    .join("training_per")
+                    .join(RL_SIGNAL_TENANTS_FILE)
+                    .exists()
             {
-                let vgop = self
-                    .video_gop_stores
-                    .read()
-                    .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-                if !vgop.is_empty() || storage_root.join("video_gop").exists() {
-                    reencrypt_video_gop_stores(&storage_root, Some(&ring), &vgop, !had_master_tde)?;
-                }
+                persist_rl_signal_tenants_file(&storage_root, Some(&ring), true, &rlt)?;
             }
-            {
-                let s4d = self
-                    .spatial_4d_stores
-                    .read()
-                    .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-                if !s4d.is_empty() || storage_root.join("spatial_4d").exists() {
-                    reencrypt_spatial_4d_stores(&storage_root, Some(&ring), &s4d)?;
-                }
-            }
-            {
-                let trn = self
-                    .training_stores
-                    .read()
-                    .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-                if !trn.is_empty() || storage_root.join("training_per").exists() {
-                    reencrypt_training_per_stores(&storage_root, Some(&ring), &trn)?;
-                }
-            }
-            {
-                let rlt = self
-                    .rl_signal_tenants
-                    .read()
-                    .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-                if !rlt.is_empty()
-                    || storage_root
-                        .join("training_per")
-                        .join(RL_SIGNAL_TENANTS_FILE)
-                        .exists()
-                {
-                    persist_rl_signal_tenants_file(&storage_root, Some(&ring), true, &rlt)?;
-                }
-            }
-            Ok(())
+        }
+        Ok(())
         })();
         if let Err(e) = transition_res {
             // Keep the plaintext cold-segment objects a re-encrypt replaced: a backup taken
@@ -7941,6 +8276,26 @@ impl TrajectDb {
             .manifest_refresh_lock
             .lock()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        if let Some(ref s3_eng) = self.stateless_s3 {
+            let prev_ver = self.reader_manifest_epoch.load(Ordering::Acquire);
+            let refreshed = s3_eng.refresh_manifest().inspect_err(|_| {
+                self.reader_refresh_errors_total
+                    .fetch_add(1, Ordering::Relaxed);
+            })?;
+            if let Some(m) = refreshed {
+                self.reader_manifest_epoch
+                    .store(m.version, Ordering::Release);
+                self.reader_manifest_created_ns
+                    .store(m.created_ns, Ordering::Release);
+                if m.version > prev_ver {
+                    self.bump_data_generation();
+                    // The new manifest can add or drop spans the incremental proof index saw.
+                    self.invalidate_proof_index_all();
+                    return Ok(true);
+                }
+            }
+            return Ok(false);
+        }
         let (
             store,
             prefix,
@@ -8242,6 +8597,8 @@ impl TrajectDb {
             if let Ok(mut qc) = db.query_cache.lock() {
                 qc.clear();
             }
+            // The new manifest can add or drop spans the incremental proof index saw.
+            self.invalidate_proof_index_all();
             Ok(true)
         })();
 
@@ -8483,7 +8840,10 @@ impl TrajectDb {
                 .inner
                 .read()
                 .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-            (inner.eval_lsm.all_scores()?, inner.eval_lsm.all_rl_signals()?)
+            (
+                inner.eval_lsm.all_scores()?,
+                inner.eval_lsm.all_rl_signals()?,
+            )
         };
         let scan_filter = SpanScanFilter {
             rls_policies: if span_pols.is_empty() {
@@ -9015,9 +9375,11 @@ impl TrajectDb {
                                 for (_, leaf) in &mut json_paths[before_len..] {
                                     if leaf.len() > MAX_SECONDARY_JSON_LEAF_BYTES {
                                         ft_truncated = true;
-                                        let end =
-                                            truncate_utf8_prefix(leaf, MAX_SECONDARY_JSON_LEAF_BYTES)
-                                                .len();
+                                        let end = truncate_utf8_prefix(
+                                            leaf,
+                                            MAX_SECONDARY_JSON_LEAF_BYTES,
+                                        )
+                                        .len();
                                         leaf.truncate(end);
                                     }
                                     span_jp_bytes = span_jp_bytes.saturating_add(leaf.len());
@@ -9154,10 +9516,8 @@ impl TrajectDb {
                     );
                 }
                 if !sp.tool_args.is_empty() && !sp.attributes.contains_key("tool_args") {
-                    sp.attributes.insert(
-                        "tool_args".into(),
-                        JsonValue::String(sp.tool_args.clone()),
-                    );
+                    sp.attributes
+                        .insert("tool_args".into(), JsonValue::String(sp.tool_args.clone()));
                 }
                 if !sp.tool_result.is_empty() && !sp.attributes.contains_key("tool_result") {
                     sp.attributes.insert(
@@ -9349,13 +9709,8 @@ impl TrajectDb {
             }
         };
 
-        let req_has_lww_attrs = !already_lww_reconciled
-            && prepared_spans.iter().any(|sp| {
-                sp.attributes.contains_key("_version")
-                    || sp.attributes.contains_key("_peerdb_version")
-                    || sp.attributes.contains_key("is_deleted")
-                    || sp.attributes.contains_key("_peerdb_is_deleted")
-            });
+        let req_has_lww_attrs =
+            !already_lww_reconciled && prepared_spans.iter().any(Span::has_lww_attrs);
 
         // Capture `(tenant_id, context_dag_head)` ownership pairs on the fast `pre_merkle` path
         // BEFORE `prepared_spans` is moved into `local_prepared_batch` (RT4-P0-1).
@@ -9366,6 +9721,30 @@ impl TrajectDb {
                     .map(|h| (span_tenant_id(sp).into_owned(), h))
             })
             .collect();
+
+        // Precompute incremental per-tenant `PROVE TRACE` leaf entries OFF-LOCK on this writer's
+        // core so `PROVE TRACE` stays O(trace_spans) + O(leaf_hashes) even after writes.
+        let proof_leaf_updates: Vec<(String, String, TraceId, TraceLeafEntry, [u8; 32])> = {
+            type TenantTraceKey<'a> = (Cow<'a, str>, String);
+            let mut by_tenant_trace: HashMap<TenantTraceKey<'_>, (TraceId, Vec<&Span>)> =
+                HashMap::new();
+            for sp in &prepared_spans {
+                let tenant = span_tenant_id(sp);
+                let disp = sp.display_trace_id().into_owned();
+                by_tenant_trace
+                    .entry((tenant, disp))
+                    .or_insert_with(|| (sp.trace_id, Vec::new()))
+                    .1
+                    .push(sp);
+            }
+            let mut updates = Vec::with_capacity(by_tenant_trace.len());
+            for ((tenant, disp), (tid, mut refs)) in by_tenant_trace {
+                let entry = compute_trace_leaf_entry_from_refs(disp.clone(), &tenant, &mut refs);
+                let lh = entry.leaf_hash();
+                updates.push((tenant.into_owned(), disp, tid, entry, lh));
+            }
+            updates
+        };
 
         // Pre-partition spans into `StripedSpanMemTable` buckets completely OFF-LOCK on this
         // writer's own core whenever solid-block prep succeeded and no span CDC triggers are active!
@@ -9579,6 +9958,10 @@ impl TrajectDb {
             );
         } else {
             self.data_generation.fetch_add(1, Ordering::SeqCst);
+        }
+
+        if !proof_leaf_updates.is_empty() {
+            self.record_proof_leaf_updates(proof_leaf_updates);
         }
 
         if !dag_owner_pairs.is_empty() {
@@ -9848,10 +10231,9 @@ impl TrajectDb {
                                         .status
                                         .as_str()
                                         .eq_ignore_ascii_case(&trig.expected_value),
-                                    "kind" => sp
-                                        .kind
-                                        .as_str()
-                                        .eq_ignore_ascii_case(&trig.expected_value),
+                                    "kind" => {
+                                        sp.kind.as_str().eq_ignore_ascii_case(&trig.expected_value)
+                                    }
                                     "model" => sp.model == trig.expected_value,
                                     "tool_name" => sp.tool_name == trig.expected_value,
                                     "user_id" => sp.user_id == trig.expected_value,
@@ -10158,7 +10540,8 @@ impl TrajectDb {
                                         .checkpoint_and_prune(target_lsn)
                                         .inspect_err(|_| {
                                             db.wal_errors_total.fetch_add(1, Ordering::Relaxed);
-                                        })?;
+                                        },
+                                    )?;
                                 }
                             }
                             db.data_generation.fetch_add(1, Ordering::Release);
@@ -11371,7 +11754,11 @@ impl TrajectDb {
         Ok(mine_grpo_groups(&views, min_std))
     }
 
-    pub fn mine_clean_sft_traces(&self, min_reward: f64, reject_anomalies: bool) -> Result<Vec<TraceId>> {
+    pub fn mine_clean_sft_traces(
+        &self,
+        min_reward: f64,
+        reject_anomalies: bool,
+    ) -> Result<Vec<TraceId>> {
         let spans = self.scan_spans_bounded(&SpanScanFilter::default())?;
         let db = self
             .inner
@@ -11857,7 +12244,13 @@ impl TrajectDb {
             .read()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
         let all = db.eval_lsm.all_memories()?;
-        Ok(recall_memories(&all, query, user_id, as_of_ns, limit.min(1000)))
+        Ok(recall_memories(
+            &all,
+            query,
+            user_id,
+            as_of_ns,
+            limit.min(1000),
+        ))
     }
 
     // ---- Embodied Robotics & Hierarchical Plans API ----
@@ -11964,8 +12357,12 @@ impl TrajectDb {
             }
             db.indexer.sync_barrier();
             if let Ok(mut idx) = db.indexes.write() {
-                idx.fulltext
-                    .append_to_document(asset.trace_id, sid, &[search_txt.as_str()], &jpaths);
+                idx.fulltext.append_to_document(
+                    asset.trace_id,
+                    sid,
+                    &[search_txt.as_str()],
+                    &jpaths,
+                );
                 if db.config.auto_sketch_embeddings {
                     let emb = embed_text_sketch(&search_txt, idx.vector.dim());
                     idx.vector.insert(asset.trace_id, sid, &emb);
@@ -12099,8 +12496,12 @@ impl TrajectDb {
             }
             db.indexer.sync_barrier();
             if let Ok(mut idx) = db.indexes.write() {
-                idx.fulltext
-                    .append_to_document(action.trace_id, sid, &[search_txt.as_str()], &jpaths);
+                idx.fulltext.append_to_document(
+                    action.trace_id,
+                    sid,
+                    &[search_txt.as_str()],
+                    &jpaths,
+                );
                 if db.config.auto_sketch_embeddings {
                     let emb = embed_text_sketch(&search_txt, idx.vector.dim());
                     idx.vector.insert(action.trace_id, sid, &emb);
@@ -12198,8 +12599,12 @@ impl TrajectDb {
                 for (k, v) in turn.attributes.iter().take(32) {
                     v.flatten_paths(k, &mut jpaths);
                 }
-                idx.fulltext
-                    .append_to_document(turn.trace_id, sid, &[search_txt.as_str()], &jpaths);
+                idx.fulltext.append_to_document(
+                    turn.trace_id,
+                    sid,
+                    &[search_txt.as_str()],
+                    &jpaths,
+                );
                 idx.dirty = true;
             }
             if let Some(ref emb) = turn.embedding {
@@ -12232,10 +12637,8 @@ impl TrajectDb {
                         _ => false,
                     };
                     if matched {
-                        db.event_bus.publish(
-                            &trig.notify_channel,
-                            turn.to_json().to_canonical_string(),
-                        );
+                        db.event_bus
+                            .publish(&trig.notify_channel, turn.to_json().to_canonical_string());
                     }
                 }
             }
@@ -12601,26 +13004,26 @@ impl TrajectDb {
                     "chunk",
                     &format!("{track_id}:{chunk_index}"),
                 );
-                if !clean_transcript.is_empty() {
-                    idx.fulltext.append_to_document(
-                        track.trace_id,
-                        sid,
-                        &[clean_transcript.as_str()],
-                        &[],
-                    );
-                    idx.dirty = true;
-                }
-                if let Some(emb) = embedding {
-                    if emb.len() == idx.vector.dim() {
-                        idx.vector.insert(track.trace_id, sid, emb);
-                        idx.dirty = true;
-                    }
-                } else if db.config.auto_sketch_embeddings && !clean_transcript.is_empty() {
-                    let emb = embed_text_sketch(&clean_transcript, idx.vector.dim());
-                    idx.vector.insert(track.trace_id, sid, &emb);
-                    idx.dirty = true;
-                }
+            if !clean_transcript.is_empty() {
+                idx.fulltext.append_to_document(
+                    track.trace_id,
+                    sid,
+                    &[clean_transcript.as_str()],
+                    &[],
+                );
+                idx.dirty = true;
             }
+            if let Some(emb) = embedding {
+                if emb.len() == idx.vector.dim() {
+                    idx.vector.insert(track.trace_id, sid, emb);
+                    idx.dirty = true;
+                }
+            } else if db.config.auto_sketch_embeddings && !clean_transcript.is_empty() {
+                let emb = embed_text_sketch(&clean_transcript, idx.vector.dim());
+                idx.vector.insert(track.trace_id, sid, &emb);
+                idx.dirty = true;
+            }
+        }
         }
 
         db.data_generation.fetch_add(1, Ordering::Relaxed);
@@ -13271,6 +13674,7 @@ impl TrajectDb {
 
     /// Restore verified `.tseg` segments and `.pak` chunks from a `.ttape` archive back into live hot storage!
     pub fn restore_from_tape(&self, tape_path: impl AsRef<Path>) -> Result<TapeArchiveReport> {
+        self.invalidate_proof_index_all();
         self.ensure_writable()?;
         if self.is_stateless_s3() {
             return Err(DbError::InvalidArgument(
@@ -13889,6 +14293,7 @@ impl TrajectDb {
         if expired > 0 {
             // Retention expires raw rows, not the longer-lived aggregates.
             self.mv_catalog.invalidate_span_coverage();
+            self.invalidate_proof_index_all();
         }
         drop(db);
         retention_rebuild_res?;
@@ -13907,18 +14312,31 @@ impl TrajectDb {
             }
         }
 
+        let custom_ttl_expired = self.custom_tables.enforce_ttl_all(now as i64)?;
+        if custom_ttl_expired > 0 {
+            self.bump_data_generation();
+        }
+
         let mut m = BTreeMap::new();
         m.insert("policy_id".into(), JsonValue::String(policy.policy_id));
         m.insert("moved_warm".into(), JsonValue::Int(moved_warm as i64));
         m.insert("moved_cold".into(), JsonValue::Int(moved_cold as i64));
         m.insert("moved_tape".into(), JsonValue::Int(moved_tape as i64));
         m.insert("expired".into(), JsonValue::Int(expired as i64));
+        m.insert(
+            "custom_tables_ttl_expired".into(),
+            JsonValue::Int(custom_ttl_expired as i64),
+        );
         Ok(JsonValue::Object(m))
     }
 
     // ---- Postgres & ClickHouse Operational Features (Views, Backup, GDPR Purge, Vacuum, Auth) ----
 
-    pub fn create_materialized_view(&self, name: &str, query_sql: &str) -> Result<MaterializedView> {
+    pub fn create_materialized_view(
+        &self,
+        name: &str,
+        query_sql: &str,
+    ) -> Result<MaterializedView> {
         self.create_materialized_view_as_role(name, query_sql, None)
     }
 
@@ -14182,7 +14600,10 @@ impl TrajectDb {
         let r = db.eval_lsm.get_role(rname)?.ok_or_else(|| {
             DbError::InvalidArgument(format!("permission denied: unknown role '{rname}'"))
         })?;
-        Ok((r.is_superuser || r.can_admin, Some(r.role_name.to_ascii_lowercase())))
+        Ok((
+            r.is_superuser || r.can_admin,
+            Some(r.role_name.to_ascii_lowercase()),
+        ))
     }
 
     pub fn list_materialized_views(&self) -> Result<Vec<MaterializedView>> {
@@ -14605,6 +15026,7 @@ impl TrajectDb {
         )?;
         lsm_deleted += self.purge_payloads(&mut db, MerklePurgeTarget::User(user_id), ver)?;
         let mem_removed = db.span_memtable.retain_active(|s| !target.matches(s));
+        self.invalidate_proof_index_all();
         let (segs_rewritten, seg_removed) =
             soft_delete_user_segments_inner(&mut db, plan, |sid| {
                 self.branches.is_segment_pinned(sid)
@@ -14769,11 +15191,7 @@ impl TrajectDb {
                 Some(wc) => {
                     let mut tmp = (*sp).clone();
                     let _ = hydrate_span_with_handle(&mut tmp, &merkle_handle);
-                    crate::query::executor::eval_where_on_span_with_ctx_checked(
-                        wc,
-                        &tmp,
-                        eval_ctx,
-                    )?
+                    crate::query::executor::eval_where_on_span_with_ctx_checked(wc, &tmp, eval_ctx)?
                 }
             };
             if matched {
@@ -14877,9 +15295,9 @@ impl TrajectDb {
                                 for i in 0..n {
                                     if !seg.is_row_deleted(i) {
                                         plan.ids.insert(pack_ivf_id(tids[i], sids[i]));
-                                    }
-                                }
                             }
+                        }
+                    }
                             if self.branches.is_segment_pinned(sid) {
                                 let live_row_ids = (0..n)
                                     .filter(|&i| !seg.is_row_deleted(i))
@@ -14963,21 +15381,21 @@ impl TrajectDb {
             };
             let local_res: Result<()> = (|| {
                 for (seg_id, rows, drop_all) in plan.local_actions {
-                    if drop_all && !self.branches.is_segment_pinned(seg_id) {
-                        let live = db
-                            .columnar
-                            .segments
-                            .iter()
-                            .find(|s| s.zonemap.segment_id == seg_id)
-                            .map_or(0, |s| s.live_row_count() as usize);
-                        db.columnar.remove_segment_by_id(seg_id)?;
-                        db.tier_manager.records.remove(&seg_id);
-                        total_deleted += live;
-                    } else {
-                        let newly = db.columnar.soft_delete_rows_in_segment(seg_id, &rows)?;
-                        total_deleted += newly as usize;
-                    }
+                if drop_all && !self.branches.is_segment_pinned(seg_id) {
+                    let live = db
+                        .columnar
+                        .segments
+                        .iter()
+                        .find(|s| s.zonemap.segment_id == seg_id)
+                        .map_or(0, |s| s.live_row_count() as usize);
+                    db.columnar.remove_segment_by_id(seg_id)?;
+                    db.tier_manager.records.remove(&seg_id);
+                    total_deleted += live;
+                } else {
+                    let newly = db.columnar.soft_delete_rows_in_segment(seg_id, &rows)?;
+                    total_deleted += newly as usize;
                 }
+            }
                 Ok(())
             })();
             if let Err(e) = local_res {
@@ -15001,6 +15419,7 @@ impl TrajectDb {
             );
             db.data_generation.fetch_add(1, Ordering::Relaxed);
         }
+        self.invalidate_proof_index_all();
         self.clear_rebalance_export_snapshots();
         self.complete_span_erasure(&db, removed, retry)?;
         rebuild_res?;
@@ -15051,10 +15470,10 @@ impl TrajectDb {
         let mem_removed = db
             .span_memtable
             .retain_active_for_traces(&target_set, |s| !target_set.contains(&s.trace_id));
-        let (_, seg_removed) =
-            soft_delete_traces_segments_inner(&mut db, &target_set, |sid| {
-                self.branches.is_segment_pinned(sid)
-            })?;
+        self.invalidate_proof_index_all();
+        let (_, seg_removed) = soft_delete_traces_segments_inner(&mut db, &target_set, |sid| {
+            self.branches.is_segment_pinned(sid)
+        })?;
         let mut rebuild_res = Ok(());
         if mem_removed + seg_removed > 0 {
             rebuild_res = rebuild_secondary_indexes_inner_with_ivf_exclusions(
@@ -15289,6 +15708,7 @@ impl TrajectDb {
         let mem_removed = db
             .span_memtable
             .retain_active_for_traces(&tset, |s| s.trace_id != *trace_id);
+        self.invalidate_proof_index_all();
         let (segs_rewritten, seg_removed) =
             soft_delete_traces_segments_inner(&mut db, &tset, |sid| {
                 self.branches.is_segment_pinned(sid)
@@ -15306,11 +15726,8 @@ impl TrajectDb {
         };
         lsm_deleted += db.eval_lsm.apply_purge(keys)?;
 
-        let rebuild_res = rebuild_secondary_indexes_inner_with_ivf_exclusions(
-            &mut db,
-            &HashSet::new(),
-            &tset,
-        );
+        let rebuild_res =
+            rebuild_secondary_indexes_inner_with_ivf_exclusions(&mut db, &HashSet::new(), &tset);
         db.data_generation.fetch_add(1, Ordering::Relaxed);
         self.clear_rebalance_export_snapshots();
         let seg_removed = seg_removed + remote_removed;
@@ -15602,7 +16019,10 @@ impl TrajectDb {
     pub fn pg_scram_credentials(
         &self,
         username: Option<&str>,
-    ) -> (Option<(crate::security::ScramVerifier, String)>, Vec<String>) {
+    ) -> (
+        Option<(crate::security::ScramVerifier, String)>,
+        Vec<String>,
+    ) {
         let Ok(db) = self.inner.read() else {
             return (None, Vec::new());
         };
@@ -15947,7 +16367,10 @@ impl TrajectDb {
             enum CacheAuthDecision {
                 MatchedRole(AuthenticatedPrincipal),
                 MatchedStaticAdmin,
-                Denied { actor: &'static str, reason: &'static str },
+                Denied {
+                    actor: &'static str,
+                    reason: &'static str,
+                },
                 OpenAnonymous,
             }
 
@@ -15992,7 +16415,9 @@ impl TrajectDb {
                     }
                     CacheAuthDecision::OpenAnonymous
                 })
-                .map_err(|e| HttpAuthFailure::Unavailable(format!("auth store unavailable: {e}")))?;
+                .map_err(|e| {
+                    HttpAuthFailure::Unavailable(format!("auth store unavailable: {e}"))
+                })?;
 
             match decision {
                 CacheAuthDecision::MatchedRole(principal) => Ok(principal),
@@ -16488,10 +16913,9 @@ impl TrajectDb {
             .inner
             .write()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-        let tx = db
-            .active_txs
-            .get_mut(session_id)
-            .ok_or_else(|| DbError::InvalidArgument("no active transaction for SAVEPOINT".into()))?;
+        let tx = db.active_txs.get_mut(session_id).ok_or_else(|| {
+            DbError::InvalidArgument("no active transaction for SAVEPOINT".into())
+        })?;
         tx.savepoint(name);
         Ok(())
     }
@@ -16505,10 +16929,9 @@ impl TrajectDb {
             .inner
             .write()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-        let tx = db
-            .active_txs
-            .get_mut(session_id)
-            .ok_or_else(|| DbError::InvalidArgument("no active transaction for RELEASE SAVEPOINT".into()))?;
+        let tx = db.active_txs.get_mut(session_id).ok_or_else(|| {
+            DbError::InvalidArgument("no active transaction for RELEASE SAVEPOINT".into())
+        })?;
         tx.release_savepoint(name)
     }
 
@@ -16628,7 +17051,12 @@ impl TrajectDb {
         self.create_table_in(DEFAULT_TX_SESSION, name, columns)
     }
 
-    pub fn create_table_in(&self, session_id: &str, name: &str, columns: Vec<ColumnDef>) -> Result<()> {
+    pub fn create_table_in(
+        &self,
+        session_id: &str,
+        name: &str,
+        columns: Vec<ColumnDef>,
+    ) -> Result<()> {
         self.ensure_writable()?;
         let mut db = self
             .inner
@@ -16665,7 +17093,12 @@ impl TrajectDb {
         self.alter_table_add_column_in(DEFAULT_TX_SESSION, name, col)
     }
 
-    pub fn alter_table_add_column_in(&self, session_id: &str, name: &str, col: ColumnDef) -> Result<()> {
+    pub fn alter_table_add_column_in(
+        &self,
+        session_id: &str,
+        name: &str,
+        col: ColumnDef,
+    ) -> Result<()> {
         self.ensure_writable()?;
         let mut db = self
             .inner
@@ -17385,11 +17818,7 @@ impl TrajectDb {
     /// Execute a SQL/ATQL query on a stateless per-request session (`HTTP` / transaction-less
     /// `Arrow Flight`). Never shares [`DEFAULT_TX_SESSION`] and refuses `BEGIN`/`COMMIT`/`ROLLBACK`/
     /// `SAVEPOINT` with `SQLSTATE 0A000`.
-    pub fn query_stateless_as_role(
-        &self,
-        sql: &str,
-        role: Option<&str>,
-    ) -> Result<QueryResult> {
+    pub fn query_stateless_as_role(&self, sql: &str, role: Option<&str>) -> Result<QueryResult> {
         self.query_stateless_as_role_with_cache(sql, role, true)
     }
 
@@ -17511,10 +17940,9 @@ impl TrajectDb {
                 .read()
                 .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
             let key = Self::prepared_stmt_key(role, name);
-            db.prepared_stmts
-                .get(&key)
-                .cloned()
-                .ok_or_else(|| DbError::NotFound(format!("prepared statement '{name}' not found")))?
+            db.prepared_stmts.get(&key).cloned().ok_or_else(|| {
+                DbError::NotFound(format!("prepared statement '{name}' not found"))
+            })?
         };
         let bound_sql = bind_prepared_params(&template, params)?;
         let _audit_guard = audit::PreparedAuditGuard::enter(name);
@@ -17771,6 +18199,11 @@ impl TrajectDb {
             db.columnar.ensure_tape_purges_ready()?;
         }
         let prev_replicated_lsn = db.last_replicated_lsn;
+        // Replicated records add, update and remove spans outside the local ingest path that
+        // maintains the incremental `PROVE TRACE` index, so the next proof rebuilds it.
+        if entries.iter().any(|e| e.lsn > prev_replicated_lsn) {
+            self.invalidate_proof_index_all();
+        }
         // A rebuild left pending by an earlier failed batch may cover an erasure
         // this process never applied, so it must not advance `span_views.lsn`.
         let span_views_settled = !self.mv_catalog.span_rebuild_pending();
@@ -17820,70 +18253,71 @@ impl TrajectDb {
                                     pii_redacted = true;
                                 }
                             }
-                            sp.context_dag_head = None;
-                            sp.context_depth = 0;
-                            sp.output_blob_ref = None;
-                            sp.tool_args_ref = None;
-                            sp.tool_result_ref = None;
-                            let mut merkle_touched = false;
-                            if !sp.input_messages.is_empty() {
-                                let (head, depth) =
-                                    db.merkle.intern_messages(&sp.input_messages)?;
-                                sp.context_dag_head = head;
-                                sp.context_depth = depth;
-                                merkle_touched = true;
-                            }
-                            if !sp.output_text.is_empty() {
-                                sp.output_blob_ref =
-                                    Some(db.merkle.intern_blob(sp.output_text.as_bytes())?);
-                                merkle_touched = true;
-                            }
-                            if !sp.tool_args.is_empty() {
-                                sp.tool_args_ref =
-                                    Some(db.merkle.intern_blob(sp.tool_args.as_bytes())?);
-                                merkle_touched = true;
-                            }
-                            if !sp.tool_result.is_empty() {
-                                sp.tool_result_ref =
-                                    Some(db.merkle.intern_blob(sp.tool_result.as_bytes())?);
-                                merkle_touched = true;
-                            }
-                            for (ak, av) in sp.attributes.iter_mut() {
-                                if inline_identity_attr(ak) {
-                                    continue;
+                                sp.context_dag_head = None;
+                                sp.context_depth = 0;
+                                sp.output_blob_ref = None;
+                                sp.tool_args_ref = None;
+                                sp.tool_result_ref = None;
+                                let mut merkle_touched = false;
+                                if !sp.input_messages.is_empty() {
+                                    let (head, depth) =
+                                        db.merkle.intern_messages(&sp.input_messages)?;
+                                    sp.context_dag_head = head;
+                                    sp.context_depth = depth;
+                                    merkle_touched = true;
                                 }
-                                match av {
-                                    JsonValue::String(s)
-                                        if s.len() >= ATTR_INTERN_MIN_BYTES
-                                            && !s.starts_with(ATTR_CDC_STR_PREFIX)
-                                            && !s.starts_with(ATTR_CDC_JSON_PREFIX) =>
-                                    {
-                                        let info =
-                                            db.merkle.put_blob_fastcdc_large(s.as_bytes())?;
-                                        *av = JsonValue::String(format!(
-                                            "{ATTR_CDC_STR_PREFIX}{}",
-                                            info.blob_hash.to_hex()
-                                        ));
-                                        merkle_touched = true;
+                                if !sp.output_text.is_empty() {
+                                    sp.output_blob_ref =
+                                        Some(db.merkle.intern_blob(sp.output_text.as_bytes())?);
+                                    merkle_touched = true;
+                                }
+                                if !sp.tool_args.is_empty() {
+                                    sp.tool_args_ref =
+                                        Some(db.merkle.intern_blob(sp.tool_args.as_bytes())?);
+                                    merkle_touched = true;
+                                }
+                                if !sp.tool_result.is_empty() {
+                                    sp.tool_result_ref =
+                                        Some(db.merkle.intern_blob(sp.tool_result.as_bytes())?);
+                                    merkle_touched = true;
+                                }
+                                for (ak, av) in sp.attributes.iter_mut() {
+                                if inline_identity_attr(ak) {
+                                        continue;
                                     }
-                                    JsonValue::Object(_) | JsonValue::Array(_) => {
-                                        let raw = av.to_canonical_string();
-                                        if raw.len() >= ATTR_INTERN_MIN_BYTES {
+                                    match av {
+                                        JsonValue::String(s)
+                                            if s.len() >= ATTR_INTERN_MIN_BYTES
+                                                && !s.starts_with(ATTR_CDC_STR_PREFIX)
+                                                && !s.starts_with(ATTR_CDC_JSON_PREFIX) =>
+                                        {
                                             let info =
-                                                db.merkle.put_blob_fastcdc_large(raw.as_bytes())?;
+                                                db.merkle.put_blob_fastcdc_large(s.as_bytes())?;
                                             *av = JsonValue::String(format!(
-                                                "{ATTR_CDC_JSON_PREFIX}{}",
+                                                "{ATTR_CDC_STR_PREFIX}{}",
                                                 info.blob_hash.to_hex()
                                             ));
                                             merkle_touched = true;
                                         }
+                                        JsonValue::Object(_) | JsonValue::Array(_) => {
+                                            let raw = av.to_canonical_string();
+                                            if raw.len() >= ATTR_INTERN_MIN_BYTES {
+                                                let info = db
+                                                    .merkle
+                                                    .put_blob_fastcdc_large(raw.as_bytes())?;
+                                                *av = JsonValue::String(format!(
+                                                    "{ATTR_CDC_JSON_PREFIX}{}",
+                                                    info.blob_hash.to_hex()
+                                                ));
+                                                merkle_touched = true;
+                                            }
+                                        }
+                                        _ => {}
                                     }
-                                    _ => {}
                                 }
-                            }
-                            if merkle_touched {
-                                db.merkle.flush_local_batch(true)?;
-                            }
+                                if merkle_touched {
+                                    db.merkle.flush_local_batch(true)?;
+                                }
                             if !pii_redacted
                                 && let Some(encoded) = jv.get(REPLICATED_SPAN_ROW)
                             {
@@ -18617,9 +19051,9 @@ impl TrajectDb {
                         let entry = entry?;
                         if entry.file_type()?.is_file() {
                             fs::copy(entry.path(), dst_sub.join(entry.file_name()))?;
-                        }
-                    }
                 }
+            }
+        }
             }
             if pitr_base_lsn.is_some() {
                 let base_root = src.join("pitr_base");
@@ -18790,7 +19224,10 @@ impl TrajectDb {
                     meta.insert(ATTR_RAW_SPAN_ID.into(), JsonValue::String(raw.to_owned()));
                 }
                 if !first.agent_name.is_empty() {
-                    meta.insert("agent_name".into(), JsonValue::String(first.agent_name.clone()));
+                    meta.insert(
+                        "agent_name".into(),
+                        JsonValue::String(first.agent_name.clone()),
+                    );
                 }
                 if !first.model.is_empty() {
                     meta.insert("model".into(), JsonValue::String(first.model.clone()));
@@ -19604,12 +20041,18 @@ impl TrajectDb {
                             .map(|spans| {
                                 spans.iter().any(|sp| {
                                     sp.span_id == h.span_id
-                                        && ["project_id", "org_id", "workspace_id", "customer_id", "tenant_id"]
-                                            .iter()
-                                            .any(|key| {
-                                                sp.attributes.get(*key).and_then(|v| v.as_str())
-                                                    == Some(want_t)
-                                            })
+                                        && [
+                                            "project_id",
+                                            "org_id",
+                                            "workspace_id",
+                                            "customer_id",
+                                            "tenant_id",
+                                        ]
+                                        .iter()
+                                        .any(|key| {
+                                            sp.attributes.get(*key).and_then(|v| v.as_str())
+                                                == Some(want_t)
+                                        })
                                 })
                             })
                             .unwrap_or(false);
@@ -20359,7 +20802,11 @@ impl TrajectDb {
                     }
                 }
             }
-            (pols, db.columnar.segments.clone(), db.snapshot_all_memtable())
+            (
+                pols,
+                db.columnar.segments.clone(),
+                db.snapshot_all_memtable(),
+            )
         };
 
         let col_low = clean_key.to_ascii_lowercase();
@@ -20990,7 +21437,13 @@ impl TrajectDb {
         let now = explicit_timestamp_ns.unwrap_or_else(now_unix_nanos);
         let score_id = explicit_score_id
             .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| format!("ann_{}_{}", trace_id.to_hex(), SpanId::new_random().to_hex()));
+            .unwrap_or_else(|| {
+                format!(
+                    "ann_{}_{}",
+                    trace_id.to_hex(),
+                    SpanId::new_random().to_hex()
+                )
+            });
         let ev = EvalScore {
             score_id,
             trace_id,
@@ -21651,17 +22104,17 @@ impl TrajectDb {
                                     .chars()
                                     .take(256)
                                     .collect(),
-                                elapsed_ms: out.elapsed_ms,
-                                row_count: out.rows.len(),
-                                segments_scanned: 0,
-                                segments_pruned: out.segments_pruned,
-                                fast_path: true,
-                                cache_hit: true,
-                            });
-                        }
-                        return Ok(out);
-                    }
+                        elapsed_ms: out.elapsed_ms,
+                        row_count: out.rows.len(),
+                        segments_scanned: 0,
+                        segments_pruned: out.segments_pruned,
+                        fast_path: true,
+                        cache_hit: true,
+                    });
                 }
+                return Ok(out);
+            }
+        }
 
                 let cancel_flag = cancel.unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
                 let mut qctx = QueryExecutionContext::new(
@@ -21749,34 +22202,34 @@ impl TrajectDb {
                     )));
                 }
 
-                if let Ok(db) = self.inner.read() {
-                    if let Some(ck) = cache_key
-                        && cache_cap > 0
-                        && self.span_memtable.in_flight_inserts() == 0
-                        && db.data_generation.load(Ordering::SeqCst) == gen_now
-                        && let Ok(mut cache) = db.query_cache.lock()
-                    {
-                        if cache.len() >= cache_cap {
-                            cache.clear();
-                        }
-                        cache.insert(ck, (gen_now, res.clone()));
-                    }
-                    if let Ok(mut log) = db.query_log.lock() {
-                        if log.len() >= 256 {
-                            log.pop_front();
-                        }
-                        log.push_back(QueryLogEntry {
-                            timestamp_ns: now_unix_nanos(),
-                            sql: logged_sql,
-                            elapsed_ms,
-                            row_count: res.rows.len(),
-                            segments_scanned: res.segments_scanned,
-                            segments_pruned: res.segments_pruned,
-                            fast_path: res.segments_scanned > 0,
-                            cache_hit: false,
-                        });
-                    }
+        if let Ok(db) = self.inner.read() {
+            if let Some(ck) = cache_key
+                && cache_cap > 0
+                && self.span_memtable.in_flight_inserts() == 0
+                && db.data_generation.load(Ordering::SeqCst) == gen_now
+                && let Ok(mut cache) = db.query_cache.lock()
+            {
+                if cache.len() >= cache_cap {
+                    cache.clear();
                 }
+                cache.insert(ck, (gen_now, res.clone()));
+            }
+            if let Ok(mut log) = db.query_log.lock() {
+                if log.len() >= 256 {
+                    log.pop_front();
+                }
+                log.push_back(QueryLogEntry {
+                    timestamp_ns: now_unix_nanos(),
+                    sql: logged_sql,
+                    elapsed_ms,
+                    row_count: res.rows.len(),
+                    segments_scanned: res.segments_scanned,
+                    segments_pruned: res.segments_pruned,
+                    fast_path: res.segments_scanned > 0,
+                    cache_hit: false,
+                });
+            }
+        }
 
                 Ok(res)
             },
@@ -21872,10 +22325,9 @@ impl TrajectDb {
             }
             let catalog = crate::storage::compactor::ManifestCatalog::new(store.clone(), &prefix);
             match catalog.load_latest() {
-                Ok(Some(manifest)) => {
-                    match manifest.all_segments(store.as_ref()) {
-                        Ok(segs) => {
-                            for entry in segs {
+                Ok(Some(manifest)) => match manifest.all_segments(store.as_ref()) {
+                    Ok(segs) => {
+                        for entry in segs {
                                 if is_cancelled() {
                                     return Ok(None);
                                 }
@@ -21894,15 +22346,13 @@ impl TrajectDb {
                                         entry.object_key
                                     ));
                                 }
-                            }
-                        }
-                        Err(e) => {
-                            rep.corruptions_found.push(format!(
-                                "remote manifest partition list '{prefix}': {e}"
-                            ));
                         }
                     }
-                }
+                    Err(e) => {
+                        rep.corruptions_found
+                            .push(format!("remote manifest partition list '{prefix}': {e}"));
+                    }
+                },
                 Ok(None) => {}
                 Err(e) => {
                     rep.corruptions_found
@@ -22101,19 +22551,17 @@ impl TrajectDb {
                         return Err(e);
                     }
                 };
-                let columnar_plan = match db
-                    .columnar
-                    .prepare_offlock_publish(store.clone(), &prefix)
-                {
-                    Ok(p) => p,
-                    Err(e) => {
-                        if let Some(mb) = merkle_batch {
-                            db.merkle.restore_failed_remote_batch(mb);
+                let columnar_plan =
+                    match db.columnar.prepare_offlock_publish(store.clone(), &prefix) {
+                        Ok(p) => p,
+                        Err(e) => {
+                            if let Some(mb) = merkle_batch {
+                                db.merkle.restore_failed_remote_batch(mb);
+                            }
+                            db.flush_errors_total.fetch_add(1, Ordering::Relaxed);
+                            return Err(e);
                         }
-                        db.flush_errors_total.fetch_add(1, Ordering::Relaxed);
-                        return Err(e);
-                    }
-                };
+                    };
                 let local_sst_uploads = collect_local_eval_sst_uploads(&db.config.data_dir);
                 Some(OffLockUploadCtx {
                     store,
@@ -22186,24 +22634,21 @@ impl TrajectDb {
         };
 
         // 2b. Upload local Eval LSM `.tsst` files completely off-lock!
-        let uploaded_ssts = match upload_eval_ssts_offlock(
-            &ctx.store,
-            &ctx.prefix,
-            &ctx.local_sst_uploads,
-        ) {
-            Ok(v) => v,
-            Err(e) => {
-                ctx.columnar_plan.cleanup_materialized();
-                if let Ok(mut db) = self.inner.write() {
-                    if let Some(um) = uploaded_merkle {
-                        db.merkle.record_uploaded_remote_batch(um);
+        let uploaded_ssts =
+            match upload_eval_ssts_offlock(&ctx.store, &ctx.prefix, &ctx.local_sst_uploads) {
+                Ok(v) => v,
+                Err(e) => {
+                    ctx.columnar_plan.cleanup_materialized();
+                    if let Ok(mut db) = self.inner.write() {
+                        if let Some(um) = uploaded_merkle {
+                            db.merkle.record_uploaded_remote_batch(um);
+                        }
+                        db.s3_errors_total.fetch_add(1, Ordering::Relaxed);
+                        db.flush_errors_total.fetch_add(1, Ordering::Relaxed);
                     }
-                    db.s3_errors_total.fetch_add(1, Ordering::Relaxed);
-                    db.flush_errors_total.fetch_add(1, Ordering::Relaxed);
+                    return Err(e);
                 }
-                return Err(e);
-            }
-        };
+            };
         let sst_entries: Vec<crate::storage::compactor::ManifestEvalSstEntry> =
             uploaded_ssts.iter().map(|(e, _)| e.clone()).collect();
 
@@ -22886,17 +23331,17 @@ impl TrajectDb {
             let mut total_spans = 0usize;
             let mut max_shredded = 0u32;
 
-            for seg in &db.columnar.segments {
-                max_shredded = max_shredded.max(seg.zonemap.shredded_attr_keys);
-                if seg.live_row_count() == 0 {
+        for seg in &db.columnar.segments {
+            max_shredded = max_shredded.max(seg.zonemap.shredded_attr_keys);
+            if seg.live_row_count() == 0 {
+                continue;
+            }
+            let proj = seg.read_analytical_projection()?;
+            let has_del = seg.deleted_row_count() > 0;
+            for (i, tid) in proj.trace_ids.into_iter().enumerate() {
+                if has_del && seg.is_row_deleted(i) {
                     continue;
                 }
-                let proj = seg.read_analytical_projection()?;
-                let has_del = seg.deleted_row_count() > 0;
-                for (i, tid) in proj.trace_ids.into_iter().enumerate() {
-                    if has_del && seg.is_row_deleted(i) {
-                        continue;
-                    }
                     if ex.should_exclude_trace_key(&tid.to_hex()) {
                         continue;
                     }
@@ -22920,27 +23365,27 @@ impl TrajectDb {
                         });
                     if let Some(c) = conv {
                         unique_convs.insert(c.to_string());
-                    }
                 }
             }
-            for s in db.snapshot_all_memtable() {
+        }
+        for s in db.snapshot_all_memtable() {
                 if ex.should_exclude_trace_key(&s.trace_id.to_hex()) {
-                    continue;
-                }
-                total_spans += 1;
-                unique_traces.insert(s.trace_id);
-                if !s.user_id.is_empty() {
-                    unique_users.insert(s.user_id.clone());
-                }
-                let c = if !s.conversation_id.is_empty() {
-                    &s.conversation_id
-                } else {
-                    &s.session_id
-                };
-                if !c.is_empty() {
-                    unique_convs.insert(c.clone());
-                }
+                continue;
             }
+            total_spans += 1;
+            unique_traces.insert(s.trace_id);
+            if !s.user_id.is_empty() {
+                unique_users.insert(s.user_id.clone());
+            }
+            let c = if !s.conversation_id.is_empty() {
+                &s.conversation_id
+            } else {
+                &s.session_id
+            };
+            if !c.is_empty() {
+                unique_convs.insert(c.clone());
+            }
+        }
 
             return Ok(DbStats {
                 total_spans,
@@ -23631,10 +24076,22 @@ impl TrajectDb {
                 let incoming_wins =
                     ver > prev_ver || (ver == prev_ver && (del || !prev_del));
                 if incoming_wins {
-                    batch_order[prev_slot] = None;
+                    let prev_sp = batch_order[prev_slot].take();
+                    let mut winning = sp;
+                    if !del
+                        && !prev_del
+                        && let Some(ref older) = prev_sp
+                    {
+                        winning.merge_partial_from(older);
+                    }
                     let slot = batch_order.len();
-                    batch_order.push(Some(sp));
+                    batch_order.push(Some(winning));
                     batch_winners.insert(key, (ver, del, slot));
+                } else if !del
+                    && !prev_del
+                    && let Some(ref mut cur_win) = batch_order[prev_slot]
+                {
+                    cur_win.merge_partial_from(&sp);
                 }
             } else {
                 let slot = batch_order.len();
@@ -23723,10 +24180,8 @@ impl TrajectDb {
                         );
                     }
                     if !sp.tool_args.is_empty() && !sp.attributes.contains_key("tool_args") {
-                        sp.attributes.insert(
-                            "tool_args".into(),
-                            JsonValue::String(sp.tool_args.clone()),
-                        );
+                        sp.attributes
+                            .insert("tool_args".into(), JsonValue::String(sp.tool_args.clone()));
                     }
                     if !sp.tool_result.is_empty() && !sp.attributes.contains_key("tool_result") {
                         sp.attributes.insert(
@@ -23810,6 +24265,7 @@ impl TrajectDb {
             in_memtable: bool,
             local_seg_rows: Vec<(u64, u32)>,
             cold_seg_ids: HashSet<u64>,
+            latest_live_span: Option<Span>,
         }
 
         // Fast `(TraceId, SpanId)` index for Bloom & columnar projected-ID pre-filtering.
@@ -23860,35 +24316,45 @@ impl TrajectDb {
                             in_memtable: false,
                             local_seg_rows: Vec::new(),
                             cold_seg_ids: HashSet::new(),
+                            latest_live_span: None,
                         },
                     );
                 }
             }
             let matched_mem_spans = db.span_memtable.active_matching_id_pairs(&batch_id_pairs);
             for sp in &matched_mem_spans {
-                let Some(key) = existing_span_lww_key_for_writer(
-                    sp,
-                    write_rls_policies,
-                    &writer_rls_scope,
-                ) else {
+                let Some(key) =
+                    existing_span_lww_key_for_writer(sp, write_rls_policies, &writer_rls_scope)
+                else {
                     continue;
                 };
                 if batch_winners.contains_key(&key) {
                     let e_ver = span_lww_version(sp);
                     let e_del = span_is_deleted(sp);
-                    let entry = existing_state.entry(key).or_insert_with(|| ExistingSpanState {
-                        max_ver: 0,
-                        is_tombstoned_only: e_del,
-                        in_memtable: false,
-                        local_seg_rows: Vec::new(),
-                        cold_seg_ids: HashSet::new(),
-                    });
+                    let entry = existing_state
+                        .entry(key)
+                        .or_insert_with(|| ExistingSpanState {
+                            max_ver: 0,
+                            is_tombstoned_only: e_del,
+                            in_memtable: false,
+                            local_seg_rows: Vec::new(),
+                            cold_seg_ids: HashSet::new(),
+                            latest_live_span: None,
+                        });
                     entry.in_memtable = true;
                     if e_ver > entry.max_ver {
                         entry.max_ver = e_ver;
                         entry.is_tombstoned_only = e_del;
+                        entry.latest_live_span = if e_del { None } else { Some((**sp).clone()) };
                     } else if e_ver == entry.max_ver && !e_del {
                         entry.is_tombstoned_only = false;
+                        if let Some(ref mut prev_live) = entry.latest_live_span {
+                            let mut merged = (**sp).clone();
+                            merged.merge_partial_from(prev_live);
+                            *prev_live = merged;
+                        } else {
+                            entry.latest_live_span = Some((**sp).clone());
+                        }
                     }
                 }
             }
@@ -23950,11 +24416,9 @@ impl TrajectDb {
             let seg_id = seg.zonemap.segment_id;
             let is_cold = seg.is_cold_remote();
             for (row_idx, sp) in paired {
-                let Some(key) = existing_span_lww_key_for_writer(
-                    &sp,
-                    write_rls_policies,
-                    &writer_rls_scope,
-                ) else {
+                let Some(key) =
+                    existing_span_lww_key_for_writer(&sp, write_rls_policies, &writer_rls_scope)
+                else {
                     continue;
                 };
                 if !batch_winners.contains_key(&key) {
@@ -23962,23 +24426,59 @@ impl TrajectDb {
                 }
                 let e_ver = span_lww_version(&sp);
                 let e_del = span_is_deleted(&sp);
-                let entry = existing_state.entry(key).or_insert_with(|| ExistingSpanState {
-                    max_ver: 0,
-                    is_tombstoned_only: e_del,
-                    in_memtable: false,
-                    local_seg_rows: Vec::new(),
-                    cold_seg_ids: HashSet::new(),
-                });
+                let entry = existing_state
+                    .entry(key)
+                    .or_insert_with(|| ExistingSpanState {
+                        max_ver: 0,
+                        is_tombstoned_only: e_del,
+                        in_memtable: false,
+                        local_seg_rows: Vec::new(),
+                        cold_seg_ids: HashSet::new(),
+                        latest_live_span: None,
+                    });
                 if e_ver > entry.max_ver {
                     entry.max_ver = e_ver;
                     entry.is_tombstoned_only = e_del;
+                    entry.latest_live_span = if e_del { None } else { Some(sp.clone()) };
                 } else if e_ver == entry.max_ver && !e_del {
                     entry.is_tombstoned_only = false;
+                    if let Some(ref mut prev_live) = entry.latest_live_span {
+                        // Segment rows are older than memtable rows, so backfill omitted fields
+                        prev_live.merge_partial_from(&sp);
+                    } else {
+                        entry.latest_live_span = Some(sp.clone());
+                    }
+                } else if !e_del && let Some(ref mut prev_live) = entry.latest_live_span {
+                    prev_live.merge_partial_from(&sp);
                 }
                 if is_cold {
                     entry.cold_seg_ids.insert(seg_id);
                 } else {
                     entry.local_seg_rows.push((seg_id, row_idx));
+                }
+            }
+        }
+
+        // Stored spans keep large attribute values as FastCDC blob pointers. Resolve them before a
+        // partial update copies those fields, because ingest refuses pointer values in a span.
+        if existing_state.values().any(|ex| {
+            ex.latest_live_span
+                .as_ref()
+                .is_some_and(|sp| sp.attributes.values().any(attr_contains_forged_cdc_prefix))
+        }) {
+            let merkle = self
+                .inner
+                .read()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?
+                .merkle
+                .read_handle();
+            for ex in existing_state.values_mut() {
+                if let Some(ref mut sp) = ex.latest_live_span {
+                    for v in sp.attributes.values_mut() {
+                        if attr_contains_forged_cdc_prefix(v) {
+                            hydrate_attr_value(v, &merkle)?;
+                        }
+                    }
                 }
             }
         }
@@ -24044,7 +24544,13 @@ impl TrajectDb {
                         }
                     } else if in_ver > ex.max_ver {
                         // Strictly newer live update (or resurrection over an older tombstone).
-                        live_to_insert.push(sp);
+                        let mut merged_sp = sp;
+                        if !ex.is_tombstoned_only
+                            && let Some(ref older) = ex.latest_live_span
+                        {
+                            merged_sp.merge_partial_from(older);
+                        }
+                        live_to_insert.push(merged_sp);
                         live_updates_to_prune.insert(key.clone(), in_ver);
                         if ex.in_memtable {
                             memtable_live_update_keys.insert(key.clone(), in_ver);
@@ -24103,6 +24609,7 @@ impl TrajectDb {
             // tombstones either before its snapshot or in its catch-up queue, never in
             // between (TRA-281).
             let _cut = self.mv_catalog.source_write(&MvSourceTable::Spans)?;
+            self.invalidate_proof_index_all();
             let (_flush_write_guard, mut db) = self.quiesce_bg_flush_and_lock_write()?;
 
             let mut removed_any = false;
@@ -24121,13 +24628,9 @@ impl TrajectDb {
                     .active_matching_id_pairs(&tomb_pairs)
                     .iter()
                     .any(|sp| {
-                        existing_span_lww_key_for_writer(
-                            sp,
-                            write_rls_policies,
-                            &writer_rls_scope,
-                        )
-                        .and_then(|k| memtable_tombstone_keys.get(&k))
-                        .is_some_and(|&del_ver| span_lww_version(sp) <= del_ver)
+                        existing_span_lww_key_for_writer(sp, write_rls_policies, &writer_rls_scope)
+                            .and_then(|k| memtable_tombstone_keys.get(&k))
+                            .is_some_and(|&del_ver| span_lww_version(sp) <= del_ver)
                     })
             } else {
                 false
@@ -24525,12 +25028,12 @@ impl TrajectDb {
                     for (idx, (tomb_sp, enc)) in
                         tomb_spans.into_iter().zip(encoded_tombs).enumerate()
                     {
-                        db.span_memtable
-                            .insert_one(tomb_sp, min_tomb_lsn + idx as u64, enc.len());
-                    }
-                    set_lww_dedup_needed_durable(&db);
-                    removed_any = true;
+                    db.span_memtable
+                        .insert_one(tomb_sp, min_tomb_lsn + idx as u64, enc.len());
                 }
+                set_lww_dedup_needed_durable(&db);
+                removed_any = true;
+            }
             }
 
             // Update bounded in-memory LWW tombstone watermark table strictly AFTER memtable
@@ -24948,8 +25451,8 @@ fn prepare_spans_merkle_inline(
     use crate::codec::media::fastcdc_split;
     use crate::crypto::blake3::Blake3Hasher;
     use crate::storage::merkle_dag::{
-        build_precompressed_solid_block, DagNode, PreparedMerkleBatch, FASTCDC_MANIFEST_MAGIC,
-        SOLID_BLOCK_MAX_RATIO_TARGET_BYTES, SOLID_BLOCK_TARGET_BYTES,
+        DagNode, FASTCDC_MANIFEST_MAGIC, PreparedMerkleBatch, SOLID_BLOCK_MAX_RATIO_TARGET_BYTES,
+        SOLID_BLOCK_TARGET_BYTES, build_precompressed_solid_block,
     };
 
     const FASTCDC_LARGE_MIN_CHUNK: usize = 16_384;
@@ -25262,8 +25765,12 @@ fn flush_local_data(
                     buckets[bidx].push((**sp).clone());
                 }
                 let merkle_ref = &db.merkle;
-                db.columnar
-                    .flush_span_buckets_with_merkle(&buckets, min_lsn, max_lsn, Some(merkle_ref))?
+                db.columnar.flush_span_buckets_with_merkle(
+                    &buckets,
+                    min_lsn,
+                    max_lsn,
+                    Some(merkle_ref),
+                )?
             };
 
         for seg in flushed_segs {
@@ -25436,10 +25943,7 @@ fn save_secondary_fulltext_index(
     Ok(())
 }
 
-fn load_secondary_fulltext_index(
-    path: &Path,
-    key_ring: Option<&KeyRing>,
-) -> Result<FullTextIndex> {
+fn load_secondary_fulltext_index(path: &Path, key_ring: Option<&KeyRing>) -> Result<FullTextIndex> {
     let raw = fs::read(path)?;
     let is_env = crate::crypto::aead::is_aead_envelope(&raw);
     let active_kr = key_ring.filter(|kr| kr.has_master_key());
@@ -26032,11 +26536,7 @@ fn extract_score_write_scope_value(sc: &EvalScore, col_low: &str) -> Option<Stri
     }
 }
 
-fn stamp_score_write_scope_value(
-    sc: &mut EvalScore,
-    col_low: &str,
-    expected: &str,
-) -> Result<()> {
+fn stamp_score_write_scope_value(sc: &mut EvalScore, col_low: &str, expected: &str) -> Result<()> {
     match col_low {
         "experiment_id" => {
             if sc.experiment_id.is_empty() {
@@ -26154,11 +26654,7 @@ fn extract_score_rationale_meta_value(
     json_obj_lookup_scope_value(obj, raw_col, col_low)
 }
 
-fn extract_json_score_scope_value(
-    row: &JsonValue,
-    raw_col: &str,
-    col_low: &str,
-) -> Option<String> {
+fn extract_json_score_scope_value(row: &JsonValue, raw_col: &str, col_low: &str) -> Option<String> {
     let obj = row.as_object()?;
     if let Some(v) = json_obj_lookup_scope_value(obj, raw_col, col_low) {
         return Some(v);
@@ -26610,8 +27106,8 @@ fn user_score_links(
                 ..Default::default()
             };
             db.eval_lsm.for_each_score_filtered(&filter, &mut collect)?;
+            }
         }
-    }
     if pending.is_empty() {
         return Ok(keys);
     }
@@ -26718,10 +27214,7 @@ fn ivf_exclusions_path(data_dir: &Path) -> PathBuf {
 
 const IVF_EXCLUSIONS_AAD: &[u8] = b"trajectdb:ivf_exclusions:v1";
 
-fn load_ivf_exclusions(
-    data_dir: &Path,
-    key_ring: Option<&KeyRing>,
-) -> Result<IvfExclusionJournal> {
+fn load_ivf_exclusions(data_dir: &Path, key_ring: Option<&KeyRing>) -> Result<IvfExclusionJournal> {
     let path = ivf_exclusions_path(data_dir);
     if !path.exists() {
         return Ok(IvfExclusionJournal::default());
@@ -26749,9 +27242,7 @@ fn load_ivf_exclusions(
         ));
     }
     if &raw[0..6] != IVF_EXCLUSIONS_MAGIC {
-        return Err(DbError::Corruption(
-            "ivf_exclusions.bin bad magic".into(),
-        ));
+        return Err(DbError::Corruption("ivf_exclusions.bin bad magic".into()));
     }
     let payload_end = raw.len() - 4;
     let stored_crc = u32::from_le_bytes(raw[payload_end..].try_into().unwrap());
@@ -27613,12 +28104,12 @@ fn collect_stateless_bundle_files(
                 }
             } else {
                 let bytes = fs::read(&path)?;
-                out.insert(
-                    key,
-                    JsonValue::String(crate::codec::base64::base64_encode(&bytes)),
-                );
-            }
+            out.insert(
+                key,
+                JsonValue::String(crate::codec::base64::base64_encode(&bytes)),
+            );
         }
+    }
     }
     Ok(())
 }
@@ -27878,16 +28369,16 @@ fn restore_stateless_catalog_bundle(
             {
                 continue;
             }
-            let Some(b64) = b64_val.as_str() else {
-                continue;
-            };
-            let raw = crate::codec::base64::base64_decode(b64)?;
-            let dest = storage_root.join(rel);
-            if let Some(parent) = dest.parent() {
-                fs::create_dir_all(parent)?;
-            }
-            fs::write(&dest, raw)?;
+        let Some(b64) = b64_val.as_str() else {
+            continue;
+        };
+        let raw = crate::codec::base64::base64_decode(b64)?;
+        let dest = storage_root.join(rel);
+        if let Some(parent) = dest.parent() {
+            fs::create_dir_all(parent)?;
         }
+        fs::write(&dest, raw)?;
+    }
     }
     if let Some(ssts) = parsed.get("seen_sst_files").and_then(|v| v.as_array()) {
         let mv_states_dir = storage_root.join("mv_states");
@@ -28032,12 +28523,21 @@ pub(crate) fn load_trace_spans_inner(db: &DbInner, trace_id: &TraceId) -> Result
         let key = sp.lww_key();
         let in_ver = span_lww_version(&sp);
         let in_del = span_is_deleted(&sp);
-        match map.get(&key) {
-            Some(&(ex_ver, ex_del, ex_rank, _)) => {
+        match map.get_mut(&key) {
+            Some((ex_ver, ex_del, ex_rank, ex_sp)) => {
                 if crate::model::span::lww_winner_replaces(
-                    ex_ver, ex_del, ex_rank, in_ver, in_del, rank,
+                    *ex_ver, *ex_del, *ex_rank, in_ver, in_del, rank,
                 ) {
-                    map.insert(key, (in_ver, in_del, rank, sp));
+                    let mut merged = sp;
+                    if !in_del && !*ex_del {
+                        merged.merge_partial_from(ex_sp);
+                    }
+                    *ex_ver = in_ver;
+                    *ex_del = in_del;
+                    *ex_rank = rank;
+                    *ex_sp = merged;
+                } else if !in_del && !*ex_del {
+                    ex_sp.merge_partial_from(&sp);
                 }
             }
             None => {
@@ -28376,15 +28876,15 @@ impl TrajectDb {
                         continue;
                     }
                     retained.reserve(512 + sp.output_text.len())?;
-                    map.insert(sp.lww_key(), sp);
-                    if let Some(lim) = filter.limit
-                        && map.len() >= lim
-                    {
-                        return Ok(false);
+                        map.insert(sp.lww_key(), sp);
+                        if let Some(lim) = filter.limit
+                            && map.len() >= lim
+                        {
+                            return Ok(false);
+                        }
                     }
-                }
-                Ok(true)
-            })?;
+                    Ok(true)
+                })?;
             if !cont {
                 break 'segs;
             }
@@ -28910,7 +29410,10 @@ impl ShreddedKeyRecord {
             m.insert("pending".into(), JsonValue::Bool(true));
         }
         m.insert("key_name".into(), JsonValue::String(self.key_name.clone()));
-        m.insert("key_version".into(), JsonValue::Int(self.key_version as i64));
+        m.insert(
+            "key_version".into(),
+            JsonValue::Int(self.key_version as i64),
+        );
         m.insert(
             "cipher_suite".into(),
             JsonValue::String(self.cipher_suite.clone()),
@@ -29468,10 +29971,7 @@ fn unseal_or_plain_bytes(
 fn encode_video_track_record(tenant_id: &str, track: &StoredVideoTrack) -> Result<Vec<u8>> {
     let mut meta = BTreeMap::new();
     meta.insert("tenant_id".into(), JsonValue::String(tenant_id.to_string()));
-    meta.insert(
-        "track_id".into(),
-        JsonValue::String(track.track_id.clone()),
-    );
+    meta.insert("track_id".into(), JsonValue::String(track.track_id.clone()));
     meta.insert(
         "camera_name".into(),
         JsonValue::String(track.camera_name.clone()),
@@ -29489,8 +29989,9 @@ fn encode_video_track_record(tenant_id: &str, track: &StoredVideoTrack) -> Resul
         .map_err(|_| DbError::PayloadTooLarge("TVGT01 metadata exceeds u32::MAX bytes".into()))?;
     let idx_len = u32::try_from(idx_bytes.len())
         .map_err(|_| DbError::PayloadTooLarge("TVGT01 index exceeds u32::MAX bytes".into()))?;
-    let raw_len = u32::try_from(track.raw_bytes.len())
-        .map_err(|_| DbError::PayloadTooLarge("TVGT01 media payload exceeds u32::MAX bytes".into()))?;
+    let raw_len = u32::try_from(track.raw_bytes.len()).map_err(|_| {
+        DbError::PayloadTooLarge("TVGT01 media payload exceeds u32::MAX bytes".into())
+    })?;
 
     let mut buf = Vec::with_capacity(
         VIDEO_GOP_MAGIC.len() + 12 + meta_bytes.len() + idx_bytes.len() + track.raw_bytes.len() + 4,
@@ -29509,13 +30010,17 @@ fn encode_video_track_record(tenant_id: &str, track: &StoredVideoTrack) -> Resul
 
 fn decode_video_track_record(bytes: &[u8]) -> Result<(String, StoredVideoTrack)> {
     if bytes.len() < VIDEO_GOP_MAGIC.len() + 12 + 4 || &bytes[..6] != VIDEO_GOP_MAGIC {
-        return Err(DbError::Corruption("invalid TVGT01 video track file".into()));
+        return Err(DbError::Corruption(
+            "invalid TVGT01 video track file".into(),
+        ));
     }
     let payload_len = bytes.len() - 4;
     let expected_crc = u32::from_le_bytes(bytes[payload_len..].try_into().unwrap());
     let actual_crc = crate::crypto::crc32c::crc32c(&bytes[..payload_len]);
     if expected_crc != actual_crc {
-        return Err(DbError::Corruption("TVGT01 video track CRC32C mismatch".into()));
+        return Err(DbError::Corruption(
+            "TVGT01 video track CRC32C mismatch".into(),
+        ));
     }
     let mut pos = 6usize;
     let read_block = |p: &mut usize, cap: usize| -> Result<&[u8]> {
@@ -29531,7 +30036,9 @@ fn decode_video_track_record(bytes: &[u8]) -> Result<(String, StoredVideoTrack)>
             .checked_add(len)
             .ok_or_else(|| DbError::Corruption("TVGT01 block length overflow".into()))?;
         if len > cap || data_end > payload_len {
-            return Err(DbError::Corruption("truncated or oversized TVGT01 block".into()));
+            return Err(DbError::Corruption(
+                "truncated or oversized TVGT01 block".into(),
+            ));
         }
         let slice = &bytes[*p..data_end];
         *p = data_end;
@@ -29747,8 +30254,9 @@ fn encode_spatial_4d_file(tenant_id: &str, index: &Spatial4DIndex) -> Result<Vec
     let idx_bytes = index.encode_bin()?;
     let t_len = u32::try_from(t_bytes.len())
         .map_err(|_| DbError::PayloadTooLarge("TS4D01 tenant_id exceeds u32::MAX bytes".into()))?;
-    let idx_len = u32::try_from(idx_bytes.len())
-        .map_err(|_| DbError::PayloadTooLarge("TS4D01 index payload exceeds u32::MAX bytes".into()))?;
+    let idx_len = u32::try_from(idx_bytes.len()).map_err(|_| {
+        DbError::PayloadTooLarge("TS4D01 index payload exceeds u32::MAX bytes".into())
+    })?;
     let cap = SPATIAL_4D_MAGIC
         .len()
         .checked_add(8)
@@ -29775,7 +30283,9 @@ fn decode_spatial_4d_file(bytes: &[u8]) -> Result<(String, Spatial4DIndex)> {
     let expected_crc = u32::from_le_bytes(bytes[payload_len..].try_into().unwrap());
     let actual_crc = crate::crypto::crc32c::crc32c(&bytes[..payload_len]);
     if expected_crc != actual_crc {
-        return Err(DbError::Corruption("TS4D01 spatial 4D CRC32C mismatch".into()));
+        return Err(DbError::Corruption(
+            "TS4D01 spatial 4D CRC32C mismatch".into(),
+        ));
     }
     let mut pos = 6usize;
     let t_len_end = pos
@@ -29804,7 +30314,9 @@ fn decode_spatial_4d_file(bytes: &[u8]) -> Result<(String, Spatial4DIndex)> {
         .checked_add(idx_len)
         .ok_or_else(|| DbError::Corruption("TS4D01 index payload length overflow".into()))?;
     if idx_end != payload_len {
-        return Err(DbError::Corruption("invalid TS4D01 index payload length".into()));
+        return Err(DbError::Corruption(
+            "invalid TS4D01 index payload length".into(),
+        ));
     }
     let index = Spatial4DIndex::decode_bin(&bytes[pos..idx_end])?;
     Ok((tenant_id, index))
@@ -30099,18 +30611,45 @@ fn iceberg_status_to_result(status: u16, body: JsonValue) -> Result<JsonValue> {
 
 fn video_clip_to_json(clip: &SlicedClip, format_label: &str, include_b64: bool) -> JsonValue {
     let mut m = BTreeMap::new();
-    m.insert("camera_name".into(), JsonValue::String(clip.camera_name.clone()));
-    m.insert("codec".into(), JsonValue::String(clip.codec.as_str().into()));
+    m.insert(
+        "camera_name".into(),
+        JsonValue::String(clip.camera_name.clone()),
+    );
+    m.insert(
+        "codec".into(),
+        JsonValue::String(clip.codec.as_str().into()),
+    );
     m.insert("format".into(), JsonValue::String(format_label.into()));
     m.insert("width".into(), JsonValue::Int(clip.width as i64));
     m.insert("height".into(), JsonValue::Int(clip.height as i64));
-    m.insert("frame_count".into(), JsonValue::Int(clip.frame_count as i64));
-    m.insert("keyframe_count".into(), JsonValue::Int(clip.keyframe_count as i64));
-    m.insert("keyframe_pts_ns".into(), JsonValue::Int(clip.actual_start_pts_ns));
-    m.insert("actual_start_pts_ns".into(), JsonValue::Int(clip.actual_start_pts_ns));
-    m.insert("actual_end_pts_ns".into(), JsonValue::Int(clip.actual_end_pts_ns));
-    m.insert("first_gop_id".into(), JsonValue::Int(clip.first_gop_id as i64));
-    m.insert("last_gop_id".into(), JsonValue::Int(clip.last_gop_id as i64));
+    m.insert(
+        "frame_count".into(),
+        JsonValue::Int(clip.frame_count as i64),
+    );
+    m.insert(
+        "keyframe_count".into(),
+        JsonValue::Int(clip.keyframe_count as i64),
+    );
+    m.insert(
+        "keyframe_pts_ns".into(),
+        JsonValue::Int(clip.actual_start_pts_ns),
+    );
+    m.insert(
+        "actual_start_pts_ns".into(),
+        JsonValue::Int(clip.actual_start_pts_ns),
+    );
+    m.insert(
+        "actual_end_pts_ns".into(),
+        JsonValue::Int(clip.actual_end_pts_ns),
+    );
+    m.insert(
+        "first_gop_id".into(),
+        JsonValue::Int(clip.first_gop_id as i64),
+    );
+    m.insert(
+        "last_gop_id".into(),
+        JsonValue::Int(clip.last_gop_id as i64),
+    );
     m.insert("byte_len".into(), JsonValue::Int(clip.bytes.len() as i64));
     if include_b64 {
         m.insert(
@@ -30340,12 +30879,8 @@ impl TrajectDb {
         }
         ensure_attestation_keygen_allowed()?;
         let mut raw_key = crate::crypto::aead::generate_random_key()?;
-        let persist_res = persist_proof_attestation_key_file(
-            &self.storage_root,
-            kr.as_ref(),
-            tde_req,
-            &raw_key,
-        );
+        let persist_res =
+            persist_proof_attestation_key_file(&self.storage_root, kr.as_ref(), tde_req, &raw_key);
         let zk = ZeroizingKey::new(raw_key);
         let ret = ZeroizingKey::new(raw_key);
         crate::crypto::aead::zeroize_bytes(&mut raw_key);
@@ -30397,9 +30932,15 @@ impl TrajectDb {
         let ed_hex = crate::codec::base64::hex_encode(vk.ed25519_pk().as_bytes());
         let ml_hex = crate::codec::base64::hex_encode(vk.mldsa65_pk().as_bytes());
         let mut m = BTreeMap::new();
-        m.insert("version".into(), JsonValue::String(HYBRID_PQ_PK_VERSION.into()));
+        m.insert(
+            "version".into(),
+            JsonValue::String(HYBRID_PQ_PK_VERSION.into()),
+        );
         m.insert("key_id".into(), JsonValue::String(vk.key_id()));
-        m.insert("algorithm".into(), JsonValue::String("ML-DSA-65+Ed25519".into()));
+        m.insert(
+            "algorithm".into(),
+            JsonValue::String("ML-DSA-65+Ed25519".into()),
+        );
         // Canonical fields compatible with `HybridPqVerifyingKey::from_json_value`
         m.insert("ed25519_pk".into(), JsonValue::String(ed_hex.clone()));
         m.insert("mldsa65_pk".into(), JsonValue::String(ml_hex.clone()));
@@ -30584,9 +31125,15 @@ impl TrajectDb {
             match map.get_mut(&key) {
                 Some((ev, edel, esp)) => {
                     if ver > *ev || (ver == *ev && (del || !*edel)) {
+                        let mut merged = sp;
+                        if !del && !*edel {
+                            merged.merge_partial_from(esp);
+                        }
                         *ev = ver;
                         *edel = del;
-                        *esp = sp;
+                        *esp = merged;
+                    } else if !del && !*edel {
+                        esp.merge_partial_from(&sp);
                     }
                 }
                 None => {
@@ -31015,7 +31562,23 @@ impl TrajectDb {
             }
         }
         let target_parsed = TraceId::parse_flexible(trace_trimmed).ok();
-        let spans = self.collect_live_spans_for_tenant_with_ctx(None, qctx)?;
+        let indexed_tid = target_parsed.unwrap_or_else(|| TraceId::parse_lossless(trace_trimmed).0);
+        let spans = if self.stateless_s3.is_none() {
+            let indexed_spans = {
+                let db = self
+                    .inner
+                    .read()
+                    .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                load_trace_spans_inner(&db, &indexed_tid)?
+            };
+            if !indexed_spans.is_empty() || target_parsed.is_some() {
+                indexed_spans
+            } else {
+                self.collect_live_spans_for_tenant_with_ctx(None, qctx)?
+            }
+        } else {
+            self.collect_live_spans_for_tenant_with_ctx(None, qctx)?
+        };
         let mut matched_tenants: std::collections::BTreeSet<String> =
             std::collections::BTreeSet::new();
         for sp in &spans {
@@ -31062,6 +31625,35 @@ impl TrajectDb {
         }
     }
 
+    fn invalidate_proof_index_all(&self) {
+        if let Ok(mut idx) = self.proof_tree_cache.write() {
+            idx.invalidate_all();
+        }
+    }
+
+    fn record_proof_leaf_updates(
+        &self,
+        updates: Vec<(String, String, TraceId, TraceLeafEntry, [u8; 32])>,
+    ) {
+        if let Ok(mut idx) = self.proof_tree_cache.write() {
+            let started_empty = idx.started_empty;
+            for (tenant, disp, tid, entry, leaf_hash) in updates {
+                let st = idx
+                    .tenants
+                    .entry(tenant)
+                    .or_insert_with(|| TenantProofState::new(started_empty));
+                st.generation = st.generation.wrapping_add(1);
+                if st.hydrated && !st.needs_full_rescan {
+                    if !st.leaves.contains_key(&disp) && !st.dirty_traces.contains_key(&disp) {
+                        st.leaves.insert(disp, (entry, leaf_hash));
+                    } else {
+                        st.dirty_traces.insert(disp, tid);
+                    }
+                }
+            }
+        }
+    }
+
     /// Build a signed binary BLAKE3 Merkle inclusion proof (`PROVE TRACE`) over `tenant_id`'s
     /// sealed traces using the server's persistent attestation key with strict tenant isolation.
     pub fn prove_trace(&self, trace_id: &str, tenant_id: &str) -> Result<TraceInclusionProof> {
@@ -31091,122 +31683,314 @@ impl TrajectDb {
         }
 
         let target_parsed = TraceId::parse_flexible(trace_trimmed).ok();
-        let spans = self.collect_live_spans_for_tenant_with_ctx(Some(tenant_trimmed), qctx)?;
-        if spans.is_empty() {
-            return Err(DbError::NotFound(format!(
+        let not_found_err = || {
+            DbError::NotFound(format!(
                 "trace '{trace_trimmed}' not found for tenant '{tenant_trimmed}' (pass PROVE TRACE '{trace_trimmed}' TENANT '<tenant_id>' or omit TENANT to resolve automatically within your authorized scope)"
-            )));
-        }
-
-        let mut grouped: BTreeMap<String, Vec<Span>> = BTreeMap::new();
-        let mut matched_key: Option<String> = None;
-        for sp in spans {
-            let disp = sp.display_trace_id().into_owned();
-            let hex = sp.trace_id.to_hex();
-            if disp == trace_trimmed
-                || hex == trace_trimmed
-                || target_parsed.is_some_and(|tid| sp.trace_id == tid)
-            {
-                matched_key = Some(disp.clone());
-            }
-            grouped.entry(disp).or_default().push(sp);
-        }
-
-        let Some(target_key) = matched_key else {
-            return Err(DbError::NotFound(format!(
-                "trace '{trace_trimmed}' not found for tenant '{tenant_trimmed}' (pass PROVE TRACE '{trace_trimmed}' TENANT '<tenant_id>' or omit TENANT to resolve automatically within your authorized scope)"
-            )));
+            ))
         };
 
-        let mut entries: Vec<TraceLeafEntry> = Vec::with_capacity(grouped.len());
-        for (tid_str, mut t_spans) in grouped {
-            t_spans.sort_by_key(|s| (s.start_ns, s.span_id.0));
-            let mut hasher = Blake3Hasher::new();
-            hasher.update(b"tdb-trace-content-v2\0");
-            hasher.update(&(t_spans.len() as u64).to_le_bytes());
-            let mut sealed_at_ns = 0u64;
-            let update_str = |h: &mut Blake3Hasher, s: &str| {
-                h.update(&(s.len() as u64).to_le_bytes());
-                h.update(s.as_bytes());
-            };
-            let update_opt_hash = |h: &mut Blake3Hasher, opt: Option<Hash256>| {
-                if let Some(v) = opt {
-                    h.update(&[1u8]);
-                    h.update(&v.0);
-                } else {
-                    h.update(&[0u8]);
+        // Stateless S3 reader fallback (no local ingest stream).
+        if self.stateless_s3.is_some() {
+            let spans = self.collect_live_spans_for_tenant_with_ctx(Some(tenant_trimmed), qctx)?;
+            if spans.is_empty() {
+                return Err(not_found_err());
+            }
+            let mut grouped: BTreeMap<String, Vec<Span>> = BTreeMap::new();
+            let mut matched_key: Option<String> = None;
+            for sp in spans {
+                let disp = sp.display_trace_id().into_owned();
+                let hex = sp.trace_id.to_hex();
+                if disp == trace_trimmed
+                    || hex == trace_trimmed
+                    || target_parsed.is_some_and(|tid| sp.trace_id == tid)
+                {
+                    matched_key = Some(disp.clone());
                 }
+                grouped.entry(disp).or_default().push(sp);
+            }
+            let Some(target_key) = matched_key else {
+                return Err(not_found_err());
             };
-            for sp in &t_spans {
-                sealed_at_ns = sealed_at_ns.max(sp.end_ns.max(sp.start_ns));
-                hasher.update(&sp.span_id.0);
-                hasher.update(&sp.start_ns.to_le_bytes());
-                hasher.update(&sp.end_ns.to_le_bytes());
-                update_str(&mut hasher, &sp.name);
-                update_str(&mut hasher, &sp.operation_name);
-                hasher.update(&[sp.kind as u8]);
-                hasher.update(&[sp.status as u8]);
-                update_str(&mut hasher, &sp.status_message);
-                update_str(&mut hasher, &sp.finish_reason);
-                hasher.update(&sp.input_tokens.to_le_bytes());
-                hasher.update(&sp.output_tokens.to_le_bytes());
-                hasher.update(&sp.cache_read_tokens.to_le_bytes());
-                hasher.update(&sp.cache_write_tokens.to_le_bytes());
-                hasher.update(&sp.reasoning_tokens.to_le_bytes());
-                let norm_cost = if sp.cost_usd == 0.0 { 0.0 } else { sp.cost_usd };
-                hasher.update(&norm_cost.to_bits().to_le_bytes());
-                hasher.update(&sp.step_index.to_le_bytes());
-                update_str(&mut hasher, &sp.provider);
-                update_str(&mut hasher, &sp.model);
-                update_str(&mut hasher, &sp.user_id);
-                update_str(&mut hasher, &sp.agent_name);
-                update_str(&mut hasher, &sp.tool_name);
-                update_str(&mut hasher, &sp.mcp_method);
-                update_str(&mut hasher, &sp.mcp_resource_uri);
-                // Commit content-addressed blob refs AND inline output/tool payloads
-                let effective_dag_head = sp.context_dag_head.or_else(|| {
-                    crate::storage::merkle_dag::DagNode::inline_head(&sp.input_messages)
-                });
-                update_opt_hash(&mut hasher, effective_dag_head);
-                update_opt_hash(&mut hasher, sp.output_blob_ref);
-                update_opt_hash(&mut hasher, sp.tool_args_ref);
-                update_opt_hash(&mut hasher, sp.tool_result_ref);
-                update_str(&mut hasher, &sp.output_text);
-                update_str(&mut hasher, &sp.tool_args);
-                update_str(&mut hasher, &sp.tool_result);
-                // Deterministic BLAKE3 commitment over sorted span attributes (BTreeMap)
-                hasher.update(&(sp.attributes.len() as u64).to_le_bytes());
-                for (ak, av) in &sp.attributes {
-                    update_str(&mut hasher, ak);
-                    let canon = av.to_canonical_string();
-                    update_str(&mut hasher, &canon);
-                }
-                // Deterministic commitment over span events
-                hasher.update(&(sp.events.len() as u64).to_le_bytes());
-                for ev in &sp.events {
-                    hasher.update(&ev.timestamp_ns.to_le_bytes());
-                    update_str(&mut hasher, &ev.name);
-                    hasher.update(&(ev.attributes.len() as u64).to_le_bytes());
-                    for (ek, ev_val) in &ev.attributes {
-                        update_str(&mut hasher, ek);
-                        let canon = ev_val.to_canonical_string();
-                        update_str(&mut hasher, &canon);
+            let mut entries: Vec<TraceLeafEntry> = Vec::with_capacity(grouped.len());
+            for (tid_str, t_spans) in grouped {
+                let mut refs: Vec<&Span> = t_spans.iter().collect();
+                entries.push(compute_trace_leaf_entry_from_refs(
+                    tid_str,
+                    tenant_trimmed,
+                    &mut refs,
+                ));
+            }
+            let tree = TraceMerkleTree::build(&entries)?;
+            let att_key = self.ensure_proof_attestation_key()?;
+            let pq_sk = self.ensure_attestation_pq_key()?;
+            let mut proof =
+                tree.prove_by_trace_id(&target_key, tenant_trimmed, att_key.as_bytes())?;
+            proof.attach_hybrid_signature(&pq_sk)?;
+            proof.attestation_mac = compute_inclusion_attestation_mac(&proof, att_key.as_bytes());
+            return Ok(proof);
+        }
+
+        // Fast-fail via trace index if trace_id is parseable and absent from this tenant.
+        let mut candidate_keys: Vec<String> = vec![trace_trimmed.to_string()];
+        if let Some(tid) = target_parsed {
+            let hex = tid.to_hex();
+            if hex != trace_trimmed {
+                candidate_keys.push(hex);
+            }
+            let mut found_in_tenant = false;
+            {
+                let db = self
+                    .inner
+                    .read()
+                    .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                for sp in load_trace_spans_inner(&db, &tid)? {
+                    if span_tenant_id(&sp) == tenant_trimmed {
+                        found_in_tenant = true;
+                        let disp = sp.display_trace_id().into_owned();
+                        if !candidate_keys.contains(&disp) {
+                            candidate_keys.push(disp);
+                        }
                     }
                 }
             }
-            entries.push(TraceLeafEntry {
-                trace_id: tid_str,
-                tenant_id: tenant_trimmed.to_string(),
-                span_count: t_spans.len() as u64,
-                content_hash: hasher.finalize(),
-                sealed_at_ns,
-            });
+            if !found_in_tenant {
+                return Err(not_found_err());
+            }
+        } else {
+            let indexed_tid = TraceId::parse_lossless(trace_trimmed).0;
+            if let Ok(db) = self.inner.read()
+                && let Ok(t_spans) = load_trace_spans_inner(&db, &indexed_tid)
+            {
+                for sp in t_spans {
+                    if span_tenant_id(&sp) == tenant_trimmed {
+                        let disp = sp.display_trace_id().into_owned();
+                        if !candidate_keys.contains(&disp) {
+                            candidate_keys.push(disp);
+                        }
+                    }
+                }
+            }
         }
 
-        let tree = TraceMerkleTree::build(&entries)?;
+        // Step 1: Check incremental per-tenant proof index state (O(1) on cache hit, O(dirty) on
+        // multi-span update, O(stored_rows) ONLY on first cold hydration after restart/delete).
+        let (needs_hydrate, pre_gen, dirty_to_resolve, fast_hit) = {
+            let idx = self
+                .proof_tree_cache
+                .read()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            match idx.tenants.get(tenant_trimmed) {
+                Some(st) if st.hydrated && !st.needs_full_rescan => {
+                    if st.dirty_traces.is_empty()
+                        && let Some((c_gen, layers, k2i)) = &st.cached_layers
+                        && *c_gen == st.generation
+                    {
+                        let mut hit = None;
+                        for key in &candidate_keys {
+                            if let Some(&leaf_idx) = k2i.get(key)
+                                && let Some((entry, _)) = st.leaves.get(key)
+                            {
+                                hit = Some((Arc::clone(layers), leaf_idx, entry.clone()));
+                                break;
+                            }
+                        }
+                        if let Some(h) = hit {
+                            (false, st.generation, Vec::new(), Some(h))
+                        } else {
+                            (false, st.generation, Vec::new(), None)
+                        }
+                    } else {
+                        let dirty: Vec<(String, TraceId)> = st
+                            .dirty_traces
+                            .iter()
+                            .map(|(k, v)| (k.clone(), *v))
+                            .collect();
+                        (false, st.generation, dirty, None)
+                    }
+                }
+                Some(st) => (true, st.generation, Vec::new(), None),
+                None => (!idx.started_empty, 0, Vec::new(), None),
+            }
+        };
+
+        if let Some((layers, leaf_idx, entry)) = fast_hit {
+            let att_key = self.ensure_proof_attestation_key()?;
+            let pq_sk = self.ensure_attestation_pq_key()?;
+            let mut proof =
+                TraceMerkleTree::prove_from_layers(&layers, leaf_idx, &entry, att_key.as_bytes())?;
+            proof.attach_hybrid_signature(&pq_sk)?;
+            proof.attestation_mac = compute_inclusion_attestation_mac(&proof, att_key.as_bytes());
+            return Ok(proof);
+        }
+
+        // Step 2: Hydrate once from storage if DB was opened with existing segments or invalidated
+        // by a destructive mutation (delete/purge/shred/restore).
+        if needs_hydrate {
+            let spans = self.collect_live_spans_for_tenant_with_ctx(Some(tenant_trimmed), qctx)?;
+            let mut grouped: BTreeMap<String, Vec<Span>> = BTreeMap::new();
+            for sp in spans {
+                let disp = sp.display_trace_id().into_owned();
+                grouped.entry(disp).or_default().push(sp);
+            }
+            let mut fresh_leaves: BTreeMap<String, (TraceLeafEntry, [u8; 32])> = BTreeMap::new();
+            for (tid_str, t_spans) in grouped {
+                let mut refs: Vec<&Span> = t_spans.iter().collect();
+                let entry =
+                    compute_trace_leaf_entry_from_refs(tid_str.clone(), tenant_trimmed, &mut refs);
+                let lh = entry.leaf_hash();
+                fresh_leaves.insert(tid_str, (entry, lh));
+            }
+            let mut idx = self
+                .proof_tree_cache
+                .write()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            let st = idx
+                .tenants
+                .entry(tenant_trimmed.to_string())
+                .or_insert_with(|| TenantProofState::new(false));
+            if st.generation == pre_gen {
+                let old_c = st.cached_hash_count();
+                st.leaves = fresh_leaves;
+                st.dirty_traces.clear();
+                st.cached_layers = None;
+                st.hydrated = true;
+                st.needs_full_rescan = false;
+                idx.total_cached_hashes = idx.total_cached_hashes.saturating_sub(old_c);
+            } else {
+                // Concurrent write arrived during hydration; prove directly from our consistent
+                // hydrated snapshot without clobbering newer updates.
+                drop(idx);
+                let mut leaf_hashes = Vec::with_capacity(fresh_leaves.len());
+                let mut found: Option<(usize, TraceLeafEntry)> = None;
+                for (i, (k, (entry, lh))) in fresh_leaves.iter().enumerate() {
+                    leaf_hashes.push(*lh);
+                    if found.is_none() && candidate_keys.iter().any(|ck| ck == k) {
+                        found = Some((i, entry.clone()));
+                    }
+                }
+                let Some((leaf_idx, entry)) = found else {
+                    return Err(not_found_err());
+                };
+                let layers = TraceMerkleTree::build_hash_layers(leaf_hashes)?;
+                let att_key = self.ensure_proof_attestation_key()?;
+                let pq_sk = self.ensure_attestation_pq_key()?;
+                let mut proof = TraceMerkleTree::prove_from_layers(
+                    &layers,
+                    leaf_idx,
+                    &entry,
+                    att_key.as_bytes(),
+                )?;
+                proof.attach_hybrid_signature(&pq_sk)?;
+                proof.attestation_mac =
+                    compute_inclusion_attestation_mac(&proof, att_key.as_bytes());
+                return Ok(proof);
+            }
+        } else if !dirty_to_resolve.is_empty() {
+            // Step 2b: Resolve ONLY the dirty multi-span traces via O(trace_spans) index lookup!
+            let mut resolved = Vec::with_capacity(dirty_to_resolve.len());
+            {
+                let db = self
+                    .inner
+                    .read()
+                    .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                for (disp, tid) in &dirty_to_resolve {
+                    let t_spans: Vec<Span> = load_trace_spans_inner(&db, tid)?
+                        .into_iter()
+                        .filter(|sp| {
+                            span_tenant_id(sp) == tenant_trimmed
+                                && sp.display_trace_id().as_ref() == disp.as_str()
+                        })
+                        .collect();
+                    if t_spans.is_empty() {
+                        resolved.push((disp.clone(), None));
+                    } else {
+                        let mut refs: Vec<&Span> = t_spans.iter().collect();
+                        let entry = compute_trace_leaf_entry_from_refs(
+                            disp.clone(),
+                            tenant_trimmed,
+                            &mut refs,
+                        );
+                        let lh = entry.leaf_hash();
+                        resolved.push((disp.clone(), Some((entry, lh))));
+                    }
+                }
+            }
+            let mut idx = self
+                .proof_tree_cache
+                .write()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            if let Some(st) = idx.tenants.get_mut(tenant_trimmed) {
+                for (disp, opt_val) in resolved {
+                    match opt_val {
+                        Some(v) => {
+                            st.leaves.insert(disp.clone(), v);
+                        }
+                        None => {
+                            st.leaves.remove(&disp);
+                        }
+                    }
+                    if st.generation == pre_gen {
+                        st.dirty_traces.remove(&disp);
+                    }
+                }
+            }
+        }
+
+        // Step 3: Snapshot precomputed 32-byte leaf hashes under brief read lock (zero String
+        // clones for non-target traces!), build Merkle hash layers off-lock, and cache within
+        // `MAX_CACHED_PROOF_LAYER_HASHES` budget.
+        let (snap_gen, leaf_hashes, key_to_index, leaf_idx, target_entry) = {
+            let idx = self
+                .proof_tree_cache
+                .read()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            let Some(st) = idx.tenants.get(tenant_trimmed) else {
+                return Err(not_found_err());
+            };
+            if st.leaves.is_empty() {
+                return Err(not_found_err());
+            }
+            let mut hashes = Vec::with_capacity(st.leaves.len());
+            let mut k2i = HashMap::with_capacity(st.leaves.len());
+            let mut found: Option<(usize, TraceLeafEntry)> = None;
+            for (i, (k, (entry, lh))) in st.leaves.iter().enumerate() {
+                hashes.push(*lh);
+                k2i.insert(k.clone(), i);
+                if found.is_none() && candidate_keys.iter().any(|ck| ck == k) {
+                    found = Some((i, entry.clone()));
+                }
+            }
+            let Some((li, te)) = found else {
+                return Err(not_found_err());
+            };
+            (st.generation, hashes, k2i, li, te)
+        };
+
+        let layers = Arc::new(TraceMerkleTree::build_hash_layers(leaf_hashes)?);
+        let layer_hash_count: usize = layers.iter().map(Vec::len).sum();
+        if layer_hash_count <= MAX_CACHED_PROOF_LAYER_HASHES
+            && let Ok(mut idx) = self.proof_tree_cache.write()
+        {
+            idx.evict_layers_to_budget(layer_hash_count, tenant_trimmed);
+            if let Some(st) = idx.tenants.get_mut(tenant_trimmed)
+                && st.generation == snap_gen
+                && st.dirty_traces.is_empty()
+            {
+                let old_c = st.cached_hash_count();
+                st.cached_layers = Some((snap_gen, Arc::clone(&layers), Arc::new(key_to_index)));
+                idx.total_cached_hashes =
+                    idx.total_cached_hashes.saturating_sub(old_c) + layer_hash_count;
+            }
+        }
+
         let att_key = self.ensure_proof_attestation_key()?;
         let pq_sk = self.ensure_attestation_pq_key()?;
-        let mut proof = tree.prove_by_trace_id(&target_key, tenant_trimmed, att_key.as_bytes())?;
+        let mut proof = TraceMerkleTree::prove_from_layers(
+            &layers,
+            leaf_idx,
+            &target_entry,
+            att_key.as_bytes(),
+        )?;
         // Attach Hybrid PQ signature FIRST so `signer_public_key_id` is populated BEFORE the
         // symmetric attestation MAC is computed/bound (`[RT1-P0-1]`).
         proof.attach_hybrid_signature(&pq_sk)?;
@@ -31407,10 +32191,7 @@ impl TrajectDb {
                     JsonValue::String("crypto_erasure".into()),
                 );
                 m.insert("valid".into(), JsonValue::Bool(valid));
-                m.insert(
-                    "receipt_signature_valid".into(),
-                    JsonValue::Bool(sig_valid),
-                );
+                m.insert("receipt_signature_valid".into(), JsonValue::Bool(sig_valid));
                 m.insert("pq_signature_valid".into(), JsonValue::Bool(pq_valid));
                 m.insert(
                     "signer_public_key_id".into(),
@@ -32334,32 +33115,32 @@ impl TrajectDb {
                     }
                 }
             } else {
-                    let mut text = String::new();
-                    for sp in &trace_spans {
-                        if !sp.output_text.is_empty() {
-                            text.push_str(&sp.output_text);
-                            text.push(' ');
-                        } else if let Some(bref) = sp.output_blob_ref
-                            && let Ok(bytes) = merkle_handle.read_blob(bref)
-                            && let Ok(s) = std::str::from_utf8(&bytes)
-                        {
-                            text.push_str(s);
-                            text.push(' ');
-                        }
+                let mut text = String::new();
+                for sp in &trace_spans {
+                    if !sp.output_text.is_empty() {
+                        text.push_str(&sp.output_text);
+                        text.push(' ');
+                    } else if let Some(bref) = sp.output_blob_ref
+                        && let Ok(bytes) = merkle_handle.read_blob(bref)
+                        && let Ok(s) = std::str::from_utf8(&bytes)
+                    {
+                        text.push_str(s);
+                        text.push(' ');
                     }
-                    let toks: Vec<i64> = if !text.is_empty() {
-                        text.bytes().take(512).map(i64::from).collect()
-                    } else {
-                        let tok_cnt = trace_spans
-                            .iter()
-                            .map(|s| (s.input_tokens + s.output_tokens) as usize)
-                            .sum::<usize>()
-                            .clamp(4, 64);
-                        (1..=tok_cnt as i64).collect()
-                    };
-                    let mask = vec![1u8; toks.len()];
-                    (toks, mask)
+                }
+                let toks: Vec<i64> = if !text.is_empty() {
+                    text.bytes().take(512).map(i64::from).collect()
+                } else {
+                    let tok_cnt = trace_spans
+                        .iter()
+                        .map(|s| (s.input_tokens + s.output_tokens) as usize)
+                        .sum::<usize>()
+                        .clamp(4, 64);
+                    (1..=tok_cnt as i64).collect()
                 };
+                let mask = vec![1u8; toks.len()];
+                (toks, mask)
+            };
             if token_ids.is_empty() {
                 token_ids.push(1);
                 attention_mask.push(1);
@@ -32445,8 +33226,10 @@ impl TrajectDb {
         let slot_payload_bytes = max_batch_bytes.div_ceil(4096) * 4096;
         let slot_count = (batches.len() + 1).max(4).next_power_of_two();
 
-        let mut producer =
-            ShmTensorProducer::create(ring_path, ShmRingConfig::new(slot_count, slot_payload_bytes))?;
+        let mut producer = ShmTensorProducer::create(
+            ring_path,
+            ShmRingConfig::new(slot_count, slot_payload_bytes),
+        )?;
         let mut total_bytes_written = 0u64;
         for batch in &batches {
             producer.push_rlvr_batch(batch, std::time::Duration::from_secs(5))?;
@@ -32784,7 +33567,10 @@ impl TrajectDb {
         out.insert("height".into(), JsonValue::Int(height as i64));
         out.insert("gop_count".into(), JsonValue::Int(gop_count as i64));
         out.insert("frame_count".into(), JsonValue::Int(frame_count as i64));
-        out.insert("raw_bytes_len".into(), JsonValue::Int(raw_bytes.len() as i64));
+        out.insert(
+            "raw_bytes_len".into(),
+            JsonValue::Int(raw_bytes.len() as i64),
+        );
         out.insert("first_keyframe_pts_ns".into(), JsonValue::Int(first_kf_ns));
         out.insert("end_pts_ns".into(), JsonValue::Int(end_pts_ns));
         Ok(JsonValue::Object(out))
@@ -32921,11 +33707,17 @@ impl TrajectDb {
                 "camera_name".into(),
                 JsonValue::String(clip.camera_name.clone()),
             );
-            out.insert("codec".into(), JsonValue::String(clip.codec.as_str().into()));
+            out.insert(
+                "codec".into(),
+                JsonValue::String(clip.codec.as_str().into()),
+            );
             out.insert("format".into(), JsonValue::String(format_label.into()));
             out.insert("width".into(), JsonValue::Int(clip.width as i64));
             out.insert("height".into(), JsonValue::Int(clip.height as i64));
-            out.insert("frame_count".into(), JsonValue::Int(clip.frame_count as i64));
+            out.insert(
+                "frame_count".into(),
+                JsonValue::Int(clip.frame_count as i64),
+            );
             out.insert(
                 "keyframe_count".into(),
                 JsonValue::Int(clip.keyframe_count as i64),
@@ -33039,7 +33831,13 @@ impl TrajectDb {
             } else {
                 Spatial4DIndex::build_auto_fit(entries, batch_all_wgs84)?
             };
-            persist_spatial_4d_file(&self.storage_root, kr.as_ref(), tde_req, &tenant, &candidate)?;
+            persist_spatial_4d_file(
+                &self.storage_root,
+                kr.as_ref(),
+                tde_req,
+                &tenant,
+                &candidate,
+            )?;
             stores.insert(tenant, candidate);
         }
         Ok(inserted)
@@ -33634,7 +34432,9 @@ pub(crate) fn hydrate_attr_value(
         let h = Hash256::from_hex(hex)?;
         let bytes = merkle
             .get_blob_fastcdc(&h, 64 * 1024 * 1024)?
-            .ok_or_else(|| DbError::NotFound(format!("missing FastCDC JSON attribute blob {hex}")))?;
+            .ok_or_else(|| {
+                DbError::NotFound(format!("missing FastCDC JSON attribute blob {hex}"))
+            })?;
         let n = bytes.len();
         let text = String::from_utf8_lossy(&bytes);
         *v = crate::codec::json::parse(&text)?;
@@ -33760,9 +34560,19 @@ fn index_span_with_handle(
     }
 
     push_capped(&mut chunks, &mut text_budget, &sp.name, &mut ft_complete);
-    push_capped(&mut chunks, &mut text_budget, &sp.tool_name, &mut ft_complete);
+    push_capped(
+        &mut chunks,
+        &mut text_budget,
+        &sp.tool_name,
+        &mut ft_complete,
+    );
     push_capped(&mut chunks, &mut text_budget, &sp.model, &mut ft_complete);
-    push_capped(&mut chunks, &mut text_budget, &sp.agent_name, &mut ft_complete);
+    push_capped(
+        &mut chunks,
+        &mut text_budget,
+        &sp.agent_name,
+        &mut ft_complete,
+    );
     push_capped(&mut chunks, &mut text_budget, &sp.user_id, &mut ft_complete);
     push_capped(
         &mut chunks,
@@ -34032,7 +34842,14 @@ fn save_rollup_view_index(
     root.insert("version".into(), JsonValue::Int(1));
     root.insert("views".into(), JsonValue::Array(arr));
     let raw = JsonValue::Object(root).to_canonical_string().into_bytes();
-    save_sealed_envelope(path, ROLLUP_INDEX_MAGIC, ROLLUP_INDEX_AAD, &raw, keyring, false)
+    save_sealed_envelope(
+        path,
+        ROLLUP_INDEX_MAGIC,
+        ROLLUP_INDEX_AAD,
+        &raw,
+        keyring,
+        false,
+    )
 }
 
 fn external_table_entry_to_json(entry: &ExternalTableEntry) -> JsonValue {
@@ -34042,7 +34859,10 @@ fn external_table_entry_to_json(entry: &ExternalTableEntry) -> JsonValue {
     }
     let mut m = BTreeMap::new();
     m.insert("name".into(), JsonValue::String(entry.name.clone()));
-    m.insert("tenant_id".into(), JsonValue::String(entry.tenant_id.clone()));
+    m.insert(
+        "tenant_id".into(),
+        JsonValue::String(entry.tenant_id.clone()),
+    );
     m.insert(
         "format".into(),
         JsonValue::String(entry.format.as_str().into()),
@@ -34563,7 +35383,10 @@ impl TrajectDb {
                 _ => BTreeMap::new(),
             };
             if let Ok(st) = self.rollup_engine.view_stats(&def.name, &def.tenant_id) {
-                m.insert("bucket_count".into(), JsonValue::Int(st.bucket_count as i64));
+                m.insert(
+                    "bucket_count".into(),
+                    JsonValue::Int(st.bucket_count as i64),
+                );
                 m.insert(
                     "active_groups".into(),
                     JsonValue::Int(st.active_groups as i64),
@@ -34746,40 +35569,40 @@ impl TrajectDb {
                 let alias = spec.alias();
                 let mv = r.metrics.get(alias);
                 match spec {
-                    crate::streaming::incremental_mv::RollupMetricSpec::QuantileDDSketch { .. } => {
-                        match mv {
-                            Some(val @ RollupMetricValue::Quantiles { values, .. }) => {
-                                row.push(val.to_json());
-                                row.push(
-                                    values
-                                        .get("p50")
-                                        .copied()
-                                        .map(JsonValue::Float)
-                                        .unwrap_or(JsonValue::Null),
-                                );
-                                row.push(
-                                    values
-                                        .get("p95")
-                                        .copied()
-                                        .map(JsonValue::Float)
-                                        .unwrap_or(JsonValue::Null),
-                                );
-                                row.push(
-                                    values
-                                        .get("p99")
-                                        .copied()
-                                        .map(JsonValue::Float)
-                                        .unwrap_or(JsonValue::Null),
-                                );
-                            }
-                            _ => {
-                                row.push(JsonValue::Null);
-                                row.push(JsonValue::Null);
-                                row.push(JsonValue::Null);
-                                row.push(JsonValue::Null);
-                            }
+                    crate::streaming::incremental_mv::RollupMetricSpec::QuantileDDSketch {
+                        ..
+                    } => match mv {
+                        Some(val @ RollupMetricValue::Quantiles { values, .. }) => {
+                            row.push(val.to_json());
+                            row.push(
+                                values
+                                    .get("p50")
+                                    .copied()
+                                    .map(JsonValue::Float)
+                                    .unwrap_or(JsonValue::Null),
+                            );
+                            row.push(
+                                values
+                                    .get("p95")
+                                    .copied()
+                                    .map(JsonValue::Float)
+                                    .unwrap_or(JsonValue::Null),
+                            );
+                            row.push(
+                                values
+                                    .get("p99")
+                                    .copied()
+                                    .map(JsonValue::Float)
+                                    .unwrap_or(JsonValue::Null),
+                            );
                         }
-                    }
+                        _ => {
+                            row.push(JsonValue::Null);
+                            row.push(JsonValue::Null);
+                            row.push(JsonValue::Null);
+                            row.push(JsonValue::Null);
+                        }
+                    },
                     _ => {
                         let cell = match mv {
                             Some(RollupMetricValue::Count(c)) => JsonValue::Int(*c as i64),
@@ -35057,10 +35880,7 @@ impl TrajectDb {
     /// Continuously polls all registered enabled sources, durably ingests batches (WAL-fsynced
     /// with deterministic `SpanId` deduplication), commits broker offsets/acks strictly after
     /// durable ingest, and exits cleanly when `shutdown` is set.
-    pub fn spawn_stream_consumers(
-        &self,
-        shutdown: Arc<AtomicBool>,
-    ) -> std::thread::JoinHandle<()> {
+    pub fn spawn_stream_consumers(&self, shutdown: Arc<AtomicBool>) -> std::thread::JoinHandle<()> {
         let db = self.clone();
         std::thread::Builder::new()
             .name("trajectdb-stream-consumers".into())
@@ -35083,14 +35903,14 @@ impl TrajectDb {
                                 backoff
                             } else {
                                 backoff = 150;
-                                if summary.spans_ingested > 0 {
-                                    20
-                                } else if summary.sources_polled > 0 {
-                                    150
-                                } else {
-                                    500
-                                }
+                            if summary.spans_ingested > 0 {
+                                20
+                            } else if summary.sources_polled > 0 {
+                                150
+                            } else {
+                                500
                             }
+                        }
                         }
                         Err(e) => {
                             if last_err_log.elapsed() >= std::time::Duration::from_secs(10) {

@@ -14,6 +14,8 @@ mod custom_table_recovery_fail_closed;
 mod e2e_backup_tape_and_query_regressions;
 #[path = "e2e_object_store_timed_publisher.rs"]
 mod e2e_object_store_timed_publisher;
+#[path = "e2e_span_merge_ttl_flight_prove_and_replica_sync.rs"]
+mod e2e_span_merge_ttl_flight_prove_and_replica_sync;
 #[path = "e2e_tra09_custom_table_ttl.rs"]
 mod e2e_tra09_custom_table_ttl;
 #[path = "e2e_tra125_fsync_power_loss.rs"]

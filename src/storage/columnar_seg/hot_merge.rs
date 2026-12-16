@@ -176,9 +176,19 @@ impl HotMergePlan {
                             v.insert((ver, del, rank, sp));
                         }
                         std::collections::hash_map::Entry::Occupied(mut o) => {
-                            let (cur_ver, cur_del, cur_rank, _) = o.get();
+                            let (cur_ver, cur_del, cur_rank, cur_sp) = o.get_mut();
                             if lww_winner_replaces(*cur_ver, *cur_del, *cur_rank, ver, del, rank) {
-                                o.insert((ver, del, rank, sp));
+                                // A newer partial update keeps the fields it leaves unset.
+                                let mut sp = sp;
+                                if !del && !*cur_del {
+                                    sp.merge_partial_from(cur_sp);
+                                }
+                                *cur_ver = ver;
+                                *cur_del = del;
+                                *cur_rank = rank;
+                                *cur_sp = sp;
+                            } else if !*cur_del && !del {
+                                cur_sp.merge_partial_from(&sp);
                             }
                         }
                     }

@@ -303,6 +303,7 @@ The following [constructor expressions](https://github.com/future-agi/trajectdb/
 | `--s3-region` | value | `TRAJECTDB_S3_REGION` | Unset |
 | `--s3-secret-key-env` | value | — | Variable name `AWS_SECRET_ACCESS_KEY` |
 | `--s3-session-token-env` | value | — | Variable name `AWS_SESSION_TOKEN` |
+| `--stateless-s3` | switch | `TRAJECTDB_STATELESS_S3` | Off |
 | `--sync-interval-secs` | value | `TRAJECTDB_SYNC_INTERVAL_SECS` | Unset |
 | `--tls-cert` | value | `TRAJECTDB_TLS_CERT` | Unset |
 | `--tls-client-ca` | value | `TRAJECTDB_TLS_CLIENT_CA` | Unset |

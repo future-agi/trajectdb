@@ -20,6 +20,7 @@ impl TrajectDb {
     /// retirement, including one where the active slot has already gone.
     /// Pre-shred backups and independently held inputs remain outside scope.
     pub fn shred_named_encryption_key(&self, name: &str) -> Result<bool> {
+        self.invalidate_proof_index_all();
         self.ensure_writable()?;
         self.require_audit_intent(None, "kms.shred_key")?;
         let guard = self
