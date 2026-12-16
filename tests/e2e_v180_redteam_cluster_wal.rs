@@ -1942,7 +1942,8 @@ fn delete_user_resolves_cold_score_links_before_rewriting_segments() {
         tape_after_secs: None,
         expire_after_secs: None,
         keep_eval_scores_forever: true,
-        created_ns: now,
+        rules: Vec::new(),
+            created_ns: now,
     }).unwrap();
     let report = db.apply_retention(None, None, Some(now + 7_200_000_000_000)).unwrap();
     assert_eq!(report.get("moved_cold").and_then(JsonValue::as_i64), Some(2));

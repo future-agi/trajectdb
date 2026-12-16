@@ -10,6 +10,8 @@ mod concurrency_stress;
 #[cfg(unix)]
 #[path = "e2e_http_scale_admission.rs"]
 mod e2e_http_scale_admission;
+#[path = "e2e_branch_writes_lake_refresh_retention.rs"]
+mod e2e_branch_writes_lake_refresh_retention;
 #[path = "e2e_tra04_stream_consumers.rs"]
 mod e2e_tra04_stream_consumers;
 #[path = "e2e_tra111_health_listener_concurrency.rs"]

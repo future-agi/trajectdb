@@ -78,6 +78,8 @@ def privilege(method, path):
         return "Read" if method == "GET" else "Write"
     if method == "DELETE":
         return "Write" if path.startswith(("/api/v1/traces/", "/api/v1/streaming/rollups/")) else "Admin"
+    if path in ("/api/v1/branches/{id}/spans", "/api/v1/branches/{id}/traces/{id}"):
+        return "Write" if method == "POST" else "Read"
     if method == "POST":
         if path in WRITE_PATHS or path.startswith(("/api/v1/media/tracks/", "/api/v1/dictionaries/")):
             return "Write"
@@ -115,7 +117,7 @@ TOOLS.update({
     "trajectdb_mine_rl": ("Read", "Admin"),
     "trajectdb_store_memory": ("Write", "Write"),
     "prove_erasure": ("Read", "Superuser"),
-    "manage_branch": ("Read/write", "Read list/diff, Write create/merge, Admin drop"),
+    "manage_branch": ("Read/write", "Read list/diff/spans, Write create/write_spans/merge, Admin drop"),
     "manage_continuous_alert": ("Read/write", "Read list/history, Admin create/drop, Superuser for global changes"),
     "update_training_priorities": ("Write", "Write"),
     "verify_compliance": ("Read", "Superuser"),

@@ -4825,6 +4825,7 @@ fn try_route_sql_insert(
         table,
         columns,
         values,
+        ..
     }) = crate::query::parser::parse_query_with_dialect(sql_text, sql_dialect)
     else {
         return None;
@@ -5243,6 +5244,7 @@ fn extract_fwd_headers(req: &HttpRequest) -> Vec<(String, String)> {
         "x-trajectdb-read-preference",
         "x-trajectdb-read-only",
         "x-trajectdb-sql-dialect",
+        "x-trajectdb-branch",
     ] {
         if let Some(v) = req.headers.get(k) {
             if k == "x-clickhouse-key" || k == "x-api-key" || k == "authorization" {
@@ -5707,6 +5709,7 @@ fn dispatch_coordinator(state: &CoordinatorState, req: &HttpRequest) -> HttpResp
         | ("POST", "/api/v1/admin/scrub")
         | ("POST", "/api/v1/admin/vacuum")
         | ("POST", "/api/v1/admin/retention")
+        | ("POST", "/api/v1/admin/retention/policy")
         | ("POST", "/api/v1/security/kms/rotate") => broadcast_write_all_shards(state, req, &fwd_hdrs),
         ("POST", "/api/v1/security/oidc") => broadcast_oidc_settings(state, req, &fwd_hdrs),
         ("POST", "/api/v1/datasets/promote") => {
@@ -5745,6 +5748,7 @@ fn dispatch_coordinator(state: &CoordinatorState, req: &HttpRequest) -> HttpResp
         | ("GET", "/api/v1/system/capabilities")
         | ("GET", "/api/v1/admin/scrub")
         | ("GET", "/api/v1/admin/tiers")
+        | ("GET", "/api/v1/admin/retention/policy")
         | ("GET", "/api/v1/admin/queries")
         | ("GET", "/api/v1/audit/logs")
         | ("GET", "/api/v1/audit/verify")
@@ -6063,6 +6067,33 @@ fn dispatch_coordinator(state: &CoordinatorState, req: &HttpRequest) -> HttpResp
                     &fwd_hdrs,
                 );
             }
+            if req.method == "POST"
+                && segs.len() == 5
+                && segs[0] == "api"
+                && segs[1] == "v1"
+                && segs[2] == "branches"
+                && segs[4] == "spans"
+            {
+                return route_span_write(state, req, &fwd_hdrs);
+            }
+            if req.method == "GET"
+                && segs.len() == 6
+                && segs[0] == "api"
+                && segs[1] == "v1"
+                && segs[2] == "branches"
+                && segs[4] == "traces"
+            {
+                let decoded_tid = crate::server::routes::url_decode_path_segment(segs[5]);
+                let key = canonical_shard_key(&decoded_tid);
+                return forward_to_key_shard(
+                    state,
+                    &key,
+                    "GET",
+                    &full_target_path(req),
+                    &req.body,
+                    &fwd_hdrs,
+                );
+            }
             if segs.len() >= 3
                 && segs[0] == "api"
                 && segs[1] == "v1"
@@ -6168,6 +6199,52 @@ fn scatter_gather_json_array_list(
 
 /// Parallel multi-shard span batch router with per-shard deterministic `Idempotency-Key`
 /// and structured partial-failure reporting!
+fn extract_span_branch_target(req: &HttpRequest, body_val: Option<&JsonValue>) -> Option<String> {
+    let trimmed = req.path.trim_matches('/');
+    let segs: Vec<&str> = if trimmed.is_empty() {
+        Vec::new()
+    } else {
+        trimmed.split('/').collect()
+    };
+    let from_path = if segs.len() == 5
+        && segs[0] == "api"
+        && segs[1] == "v1"
+        && segs[2] == "branches"
+        && segs[4] == "spans"
+    {
+        Some(crate::server::routes::url_decode_path_segment(segs[3]))
+    } else {
+        None
+    };
+    from_path
+        .or_else(|| parse_query_param(&req.query, "branch"))
+        .or_else(|| req.headers.get("x-trajectdb-branch").cloned())
+        .or_else(|| {
+            body_val
+                .and_then(|v| v.get("branch").or_else(|| v.get("branch_name")))
+                .and_then(|b| b.as_str())
+                .map(ToString::to_string)
+        })
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty() && s != crate::storage::branching::MAIN_BRANCH)
+}
+
+fn with_optional_branch_header(
+    fwd_hdrs: &[(String, String)],
+    branch: Option<&str>,
+) -> Vec<(String, String)> {
+    let Some(br) = branch else {
+        return fwd_hdrs.to_vec();
+    };
+    let mut out: Vec<(String, String)> = fwd_hdrs
+        .iter()
+        .filter(|(k, _)| !k.eq_ignore_ascii_case("x-trajectdb-branch"))
+        .cloned()
+        .collect();
+    out.push(("x-trajectdb-branch".into(), br.to_string()));
+    out
+}
+
 fn route_span_write(
     state: &CoordinatorState,
     req: &HttpRequest,
@@ -6180,6 +6257,8 @@ fn route_span_write(
         return HttpResponse::error_json(400, "invalid JSON");
     };
 
+    let branch_target = extract_span_branch_target(req, Some(&val));
+    let span_fwd_hdrs = with_optional_branch_header(fwd_hdrs, branch_target.as_deref());
     let mut spans: Vec<JsonValue> = if let Some(arr) = val.as_array() {
         arr.to_vec()
     } else if let Some(arr) = val.get("spans").and_then(|v| v.as_array()) {
@@ -6211,7 +6290,8 @@ fn route_span_write(
         }
         spans = parsed_spans.iter().map(|sp| sp.to_internal_json()).collect();
     }
-    let allow_direct_multiraft = state.can_use_direct_multiraft_write(req, span_caller_role.as_deref());
+    let allow_direct_multiraft = branch_target.is_none()
+        && state.can_use_direct_multiraft_write(req, span_caller_role.as_deref());
 
     let (_write_guard, ring, dual_write_target) = match state.enter_write_snapshot() {
         Ok(s) => s,
@@ -6274,6 +6354,7 @@ fn route_span_write(
         .map(|(sid, (eps, is_dual, batch))| (sid, eps, is_dual, batch))
         .collect();
 
+    let span_fwd_hdrs_ref = span_fwd_hdrs.as_slice();
     type ShardWriteOutcome = (u32, bool, usize, Result<(u16, Vec<u8>)>);
     let outcomes: Vec<ShardWriteOutcome> = thread::scope(|scope| {
         let handles: Vec<_> = shard_jobs
@@ -6337,7 +6418,7 @@ fn route_span_write(
                         let payload = JsonValue::Array(batch.clone())
                             .to_canonical_string()
                             .into_bytes();
-                        let sh_hdrs = derive_shard_headers(fwd_hdrs, sid);
+                        let sh_hdrs = derive_shard_headers(span_fwd_hdrs_ref, sid);
                         let path = if is_dual {
                             "/api/v1/spans/batch?dedup_span_id=1"
                         } else {
@@ -6352,7 +6433,7 @@ fn route_span_write(
                     let payload = JsonValue::Array(batch.clone())
                         .to_canonical_string()
                         .into_bytes();
-                    let sh_hdrs = derive_shard_headers(fwd_hdrs, sid);
+                    let sh_hdrs = derive_shard_headers(span_fwd_hdrs_ref, sid);
                     let path = if is_dual {
                         "/api/v1/spans/batch?dedup_span_id=1"
                     } else {
@@ -15869,8 +15950,11 @@ fn route_otlp_write(
     {
         return HttpResponse::error_json(code, &msg);
     }
-    let allow_direct_multiraft =
-        state.can_use_direct_multiraft_write(req, otlp_caller_role.as_deref());
+    let otlp_branch_target = extract_span_branch_target(req, None);
+    let otlp_fwd_hdrs = with_optional_branch_header(fwd_hdrs, otlp_branch_target.as_deref());
+    let otlp_fwd_hdrs_ref = otlp_fwd_hdrs.as_slice();
+    let allow_direct_multiraft = otlp_branch_target.is_none()
+        && state.can_use_direct_multiraft_write(req, otlp_caller_role.as_deref());
 
     let (_write_guard, ring, dual_write_target) = match state.enter_write_snapshot() {
         Ok(s) => s,
@@ -15953,7 +16037,7 @@ fn route_otlp_write(
                             JsonValue::Array(batch.iter().map(|s| s.to_json()).collect())
                                 .to_canonical_string()
                                 .into_bytes();
-                        let sh_hdrs = derive_shard_headers(fwd_hdrs, sid);
+                        let sh_hdrs = derive_shard_headers(otlp_fwd_hdrs_ref, sid);
                         let path = if is_dual {
                             "/api/v1/spans/batch?dedup_span_id=1"
                         } else {
@@ -15967,7 +16051,7 @@ fn route_otlp_write(
                     let payload = JsonValue::Array(batch.iter().map(|s| s.to_json()).collect())
                         .to_canonical_string()
                         .into_bytes();
-                    let sh_hdrs = derive_shard_headers(fwd_hdrs, sid);
+                    let sh_hdrs = derive_shard_headers(otlp_fwd_hdrs_ref, sid);
                     let path = if is_dual {
                         "/api/v1/spans/batch?dedup_span_id=1"
                     } else {

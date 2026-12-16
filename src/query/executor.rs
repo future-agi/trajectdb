@@ -319,6 +319,16 @@ pub struct QueryExecutionContext {
     /// When `true`, reject all non-read-only SQL statements (including `EXPLAIN ANALYZE <write>`)
     /// with `DbError::PermissionDenied` (`TRA-74`).
     pub read_only_request: bool,
+    /// Optional TrajectDB CoW data branch name (`?branch=` / `X-TrajectDB-Branch`).
+    pub branch: Option<String>,
+    /// Optional LSN floor for incremental Iceberg refresh (skip segments with `max_lsn <= wm`).
+    pub min_lsn_exclusive: Option<u64>,
+    /// Optional LSN ceiling for incremental Iceberg refresh (keep segments with `max_lsn <= cutoff`).
+    pub max_lsn_inclusive: Option<u64>,
+    /// When `true` and LWW read dedup is inactive, skip reading active/flushing memtables.
+    pub skip_memtable: bool,
+    /// Optional atomic flag set to `true` when execution falls back to full LWW deduplication scan.
+    pub lww_scan_used: Option<Arc<AtomicBool>>,
     /// Per-query cache of evaluated lazy live SQL `VIEW`s (e.g., TPC-H Q15 `revenue0` evaluated once
     /// across both outer join and scalar `MAX(...)` subquery within the same query!).
     pub live_view_cache: Arc<std::sync::Mutex<HashMap<String, Arc<QueryResult>>>>,
@@ -436,6 +446,11 @@ impl QueryExecutionContext {
             clickhouse_dialect: false,
             exclude_migrated_ring: None,
             read_only_request: false,
+            branch: None,
+            min_lsn_exclusive: None,
+            max_lsn_inclusive: None,
+            skip_memtable: false,
+            lww_scan_used: None,
             live_view_cache: Arc::new(std::sync::Mutex::new(HashMap::new())),
             exec_stats: Arc::new(QueryExecStats::default()),
         }
@@ -463,6 +478,39 @@ impl QueryExecutionContext {
     /// Enforce read-only SQL execution (`is_read_only_stmt`) for this request (`TRA-74`).
     pub fn with_read_only(mut self, read_only: bool) -> Self {
         self.read_only_request = read_only;
+        self
+    }
+
+    /// Scope `spans`/`traces`/`scores` reads to CoW branch `branch`.
+    pub fn with_branch(mut self, branch: impl Into<String>) -> Self {
+        let trimmed = branch.into();
+        if !trimmed.trim().is_empty() {
+            self.branch = Some(trimmed);
+        }
+        self
+    }
+
+    /// Skip flushed segments whose `max_lsn` is at or below `lsn` when safe (`!lww_active`).
+    pub fn with_min_lsn_exclusive(mut self, lsn: Option<u64>) -> Self {
+        self.min_lsn_exclusive = lsn;
+        self
+    }
+
+    /// Keep only flushed segments whose `max_lsn` is at or below `lsn` when safe (`!lww_active`).
+    pub fn with_max_lsn_inclusive(mut self, lsn: Option<u64>) -> Self {
+        self.max_lsn_inclusive = lsn;
+        self
+    }
+
+    /// Skip reading memtable spans when safe (`!lww_active`).
+    pub fn with_skip_memtable(mut self, skip: bool) -> Self {
+        self.skip_memtable = skip;
+        self
+    }
+
+    /// Record whether execution used a full LWW-reconciled scan (bypassing LSN window filters).
+    pub fn with_lww_scan_used(mut self, flag: Arc<AtomicBool>) -> Self {
+        self.lww_scan_used = Some(flag);
         self
     }
 
@@ -2713,6 +2761,13 @@ fn check_table_and_rls(
         }
     }
     Ok(pols)
+}
+
+pub(crate) fn span_satisfies_rls_policies(span: &Span, policies: &[RlsPolicy]) -> bool {
+    if policies.is_empty() {
+        return true;
+    }
+    row_satisfies_rls(&span_to_row(span), policies)
 }
 
 fn row_satisfies_rls(row: &BTreeMap<String, JsonValue>, policies: &[RlsPolicy]) -> bool {
@@ -5365,6 +5420,7 @@ pub(crate) fn execute_statement_inner(
             table,
             columns,
             values,
+            branch,
         } => {
             let database = database.as_deref().unwrap_or(active_db);
             let caller = resolve_caller_identity(db, active_role)?;
@@ -5415,6 +5471,63 @@ pub(crate) fn execute_statement_inner(
             if !database.eq_ignore_ascii_case("default") {
                 ensure_custom_table_available_for_sql(db, &table, "INSERT")?;
                 return Err(DbError::NotFound(format!("table '{database}.{table}' not found")));
+            }
+            if table.eq_ignore_ascii_case("spans")
+                || table.eq_ignore_ascii_case("observations")
+                || table.eq_ignore_ascii_case("tracer_observation_span")
+            {
+                let eff_branch = branch.as_deref().or(qctx.branch.as_deref());
+                let eff_tenant = resolve_merkle_tenant_scope(db, None, active_role)?
+                    .unwrap_or_else(|| crate::storage::branching::DEFAULT_TENANT_ID.to_string());
+                let target_cols: Vec<String> = if columns.is_empty() {
+                    vec![
+                        "trace_id".into(),
+                        "span_id".into(),
+                        "name".into(),
+                        "kind".into(),
+                        "model".into(),
+                        "output_text".into(),
+                        "step_index".into(),
+                        "status".into(),
+                    ]
+                } else {
+                    columns.clone()
+                };
+                let mut spans = Vec::with_capacity(values.len());
+                for tuple in values {
+                    if tuple.len() > target_cols.len() {
+                        return Err(DbError::InvalidArgument(format!(
+                            "INSERT INTO {table}: row has {} values for {} columns",
+                            tuple.len(),
+                            target_cols.len()
+                        )));
+                    }
+                    let mut obj = BTreeMap::new();
+                    for (col, expr) in target_cols.iter().zip(tuple.iter()) {
+                        let val = eval_expr(expr, &empty_row, &empty_ctx);
+                        obj.insert(col.clone(), val);
+                    }
+                    if let Some(err) = empty_ctx.take_eval_error() {
+                        return Err(err);
+                    }
+                    let span = crate::model::span::Span::from_json(&JsonValue::Object(obj))?;
+                    spans.push(span);
+                }
+                let written = if let Some(br) = eff_branch
+                    && br != crate::storage::branching::MAIN_BRANCH
+                {
+                    db.write_spans_to_branch_as_role(br, &eff_tenant, spans, active_role)?
+                        .len()
+                } else {
+                    db.ingest_spans_dedup_as_role(spans, active_role)?.len()
+                };
+                db.bump_data_generation();
+                return Ok(ok_status_res("INSERT", written as i64, start));
+            }
+            if branch.is_some() {
+                return Err(DbError::InvalidArgument(format!(
+                    "INSERT INTO ... BRANCH is currently supported on 'spans' (got '{table}')"
+                )));
             }
             if let Some(dict_def) = db
                 .dictionaries()
@@ -9325,6 +9438,7 @@ pub(crate) fn execute_statement_inner(
                 from_alias: None,
                 from_column_aliases: Vec::new(),
                 time_travel: None,
+            branch: None,
                 joins: Vec::new(),
                 array_joins: Vec::new(),
                 sample: None,
@@ -9423,6 +9537,7 @@ pub(crate) fn execute_statement_inner(
                 from_alias: None,
                 from_column_aliases: Vec::new(),
                 time_travel: None,
+            branch: None,
                 joins: Vec::new(),
                 array_joins: Vec::new(),
                 sample: None,
@@ -9558,6 +9673,7 @@ pub(crate) fn execute_statement_inner(
                 from_alias: None,
                 from_column_aliases: Vec::new(),
                 time_travel: None,
+            branch: None,
                 joins: Vec::new(),
                 array_joins: Vec::new(),
                 sample: None,
@@ -9694,6 +9810,7 @@ pub(crate) fn execute_statement_inner(
                 from_alias: None,
                 from_column_aliases: Vec::new(),
                 time_travel: None,
+            branch: None,
                 joins: Vec::new(),
                 array_joins: Vec::new(),
                 sample: None,
@@ -9891,6 +10008,7 @@ pub(crate) fn execute_statement_inner(
                 from_alias: None,
                 from_column_aliases: Vec::new(),
                 time_travel: None,
+            branch: None,
                 joins: Vec::new(),
                 array_joins: Vec::new(),
                 sample: None,
@@ -9933,7 +10051,15 @@ pub(crate) fn execute_statement_inner(
             from_step,
         } => {
             let tid = TraceId::parse_flexible(&trace_id)?;
-            let plan = db.create_replay_plan(&tid, from_step)?;
+            let plan = if let Some(ref br) = qctx.branch
+                && br != crate::storage::branching::MAIN_BRANCH
+            {
+                let tenant = resolve_merkle_tenant_scope(db, None, active_role)?
+                    .unwrap_or_else(|| crate::storage::branching::DEFAULT_TENANT_ID.to_string());
+                db.create_replay_plan_on_branch(&tid, from_step, br, &tenant)?
+            } else {
+                db.create_replay_plan(&tid, from_step)?
+            };
             let txt = format!(
                 "Created Replay Checkpoint {} for trace {} at step {}\nReconstructed {} messages from Merkle-DAG | {} prior cassettes | {} remaining playback cassettes\nSuggested fork trace_id: {}",
                 plan.checkpoint.checkpoint_id,
@@ -19574,6 +19700,7 @@ fn try_merge_derived_from_subquery(stmt: &mut SelectStmt) -> bool {
         || stmt.final_modifier
         || stmt.sample.is_some()
         || stmt.time_travel.is_some()
+        || stmt.branch.is_some()
         || !stmt.ctes.is_empty()
         || stmt
             .projections
@@ -19812,6 +19939,7 @@ fn try_merge_derived_from_subquery(stmt: &mut SelectStmt) -> bool {
     stmt.from_alias = inner.from_alias;
     stmt.final_modifier = inner.final_modifier;
     stmt.time_travel = inner.time_travel;
+    if stmt.branch.is_none() { stmt.branch = inner.branch; }
     stmt.joins = inner.joins;
     true
 }
@@ -24482,6 +24610,7 @@ fn try_execute_having_total_sum_fusion(
         || stmt.from_column_aliases != sub_norm.from_column_aliases
         || stmt.final_modifier != sub_norm.final_modifier
         || stmt.time_travel != sub_norm.time_travel
+        || stmt.branch != sub_norm.branch
         || stmt.sample != sub_norm.sample
         || stmt.joins.len() != sub_norm.joins.len()
         || stmt.where_clause != sub_norm.where_clause
@@ -27265,6 +27394,17 @@ fn execute_select_leaf_inner(
     // Extension columns that core-column prefilters (`VecPred`, `.tidx` FST plan) must not
     // answer for; their predicates stay in the per-row check on `span_to_row_with_exts`.
     let no_prefilter_ext_cols = prefilter_unsafe_span_ext_cols(&span_extensions);
+    let non_main_branch: Option<String> = stmt
+        .branch
+        .as_deref()
+        .or(qctx.branch.as_deref())
+        .filter(|&b| b != crate::storage::branching::MAIN_BRANCH)
+        .map(str::to_string);
+    if let Some(ref br_name) = non_main_branch {
+        let br_tenant = resolve_merkle_tenant_scope(db, None, active_role)?
+            .unwrap_or_else(|| crate::storage::branching::DEFAULT_TENANT_ID.to_string());
+        let _ = db.branches.get_branch(br_name, &br_tenant)?;
+    }
     let is_stateless_s3 = db.is_stateless_s3();
     let has_special_proj = stmt.projections.iter().any(|p| match p {
         SelectItem::Expr { expr, .. } => match expr {
@@ -27275,6 +27415,7 @@ fn execute_select_leaf_inner(
         _ => false,
     });
     let use_span_fast_path = raw_fast
+        && non_main_branch.is_none()
         && !has_rrf
         && qctx.exclude_migrated_ring.is_none()
         && !is_stateless_s3
@@ -27567,11 +27708,15 @@ fn execute_select_leaf_inner(
         // carry LWW attributes, then load `lww_read_dedup_needed` with Acquire ordering so any
         // concurrent `commit_span_batch` that already pushed an LWW span into the memtable is
         // guaranteed to be observed as `lww_read_dedup_needed == true` (closes TOCTOU race).
-        let (memtable_snap, snap_has_lww) = g.span_memtable.snapshot_all_with_lww_flag();
-        let eff_memtable_has_lww = memtable_has_lww_flag || snap_has_lww;
         let eff_lww_read_dedup = g
             .lww_read_dedup_needed
             .load(std::sync::atomic::Ordering::Acquire);
+        let (mut memtable_snap, snap_has_lww) = if qctx.skip_memtable && !eff_lww_read_dedup {
+            (Vec::new(), false)
+        } else {
+            g.span_memtable.snapshot_all_with_lww_flag()
+        };
+        let eff_memtable_has_lww = memtable_has_lww_flag || snap_has_lww;
         let eff_lww_bloom_hit =
             eff_lww_read_dedup && (eff_memtable_has_lww || segs_may_have_lww);
         // This list replaces `matching_segs` when LWW is active, so it keeps every segment for
@@ -27618,8 +27763,38 @@ fn execute_select_leaf_inner(
                 },
             );
 
+        if is_lww_now {
+            if let Some(ref flag) = qctx.lww_scan_used {
+                flag.store(true, AtomicOrdering::Release);
+            }
+        } else if !stmt_uses_bm25
+            && all_hints.fulltext_queries.is_empty()
+            && all_hints.vector_queries.is_empty()
+            && all_hints.trajectory_patterns.is_empty()
+            && non_main_branch.is_none()
+        {
+            if qctx.skip_memtable {
+                memtable_snap.clear();
+            }
+            if let Some(min_lsn_ex) = qctx.min_lsn_exclusive {
+                matching_segs
+                    .retain(|seg| !(seg.zonemap.max_lsn > 0 && seg.zonemap.max_lsn <= min_lsn_ex));
+            }
+            if let Some(max_lsn_inc) = qctx.max_lsn_inclusive {
+                matching_segs
+                    .retain(|seg| seg.zonemap.max_lsn > 0 && seg.zonemap.max_lsn <= max_lsn_inc);
+            }
+            if qctx.min_lsn_exclusive.is_some() || qctx.max_lsn_inclusive.is_some() {
+                plan.segments_scanned = matching_segs.len();
+                plan.segments_pruned = plan.segments_total.saturating_sub(matching_segs.len());
+            }
+        }
+
         // 0. AUTOMATIC TRANSPARENT MATERIALIZED VIEW QUERY REWRITE (< 0.5 ms rollups, ~2 ns bypass when no MVs!):
-        if !is_lww_now
+        if qctx.min_lsn_exclusive.is_none()
+            && qctx.max_lsn_inclusive.is_none()
+            && !qctx.skip_memtable
+            && !is_lww_now
             && all_hints.trajectory_patterns.is_empty()
             && all_hints.fulltext_queries.is_empty()
             && all_hints.vector_queries.is_empty()
@@ -28183,6 +28358,7 @@ fn execute_select_leaf_inner(
             // Only collapse the SQL pipeline when every operation before
             // LIMIT can be evaluated independently for a single live span.
             if is_span_table
+                && non_main_branch.is_none()
                 && memtable_snap.is_empty()
                 && stmt.limit.is_some()
                 && stmt.limit_by.is_none()
@@ -28348,11 +28524,16 @@ fn execute_select_leaf_inner(
             } else {
                 let g = guard_opt.take().unwrap();
                 merkle_handle_opt = Some(g.merkle.read_handle());
-                let (memtable_snap, snap_has_lww) = g.span_memtable.snapshot_all_with_lww_flag();
-                let eff_memtable_has_lww = memtable_has_lww_flag || snap_has_lww;
                 let eff_lww_read_dedup = g
                     .lww_read_dedup_needed
                     .load(std::sync::atomic::Ordering::Acquire);
+                let (mut memtable_snap, snap_has_lww) =
+                    if qctx.skip_memtable && !eff_lww_read_dedup {
+                        (Vec::new(), false)
+                    } else {
+                        g.span_memtable.snapshot_all_with_lww_flag()
+                    };
+                let eff_memtable_has_lww = memtable_has_lww_flag || snap_has_lww;
                 let eff_lww_bloom_hit =
                     eff_lww_read_dedup && (eff_memtable_has_lww || segs_may_have_lww);
 
@@ -28360,10 +28541,11 @@ fn execute_select_leaf_inner(
                 // Rolls up directly from ProjectedColumns + targeted ShreddedAttrBlock (ZERO Span::decode_bin!),
                 // supporting `TRAJECTORY '...'` pushdown & lossless raw UUID `trace_id`, and skipping
                 // `eval_lsm.all_scores()` completely whenever the query doesn't reference eval scores!
-                let entity_fast_eligible = matches!(
-                    stmt.from,
-                    TableRef::Traces | TableRef::Users | TableRef::Conversations
-                ) && qctx.exclude_migrated_ring.is_none()
+                let entity_fast_eligible = non_main_branch.is_none()
+                    && matches!(
+                        stmt.from,
+                        TableRef::Traces | TableRef::Users | TableRef::Conversations
+                    ) && qctx.exclude_migrated_ring.is_none()
                     && stmt.joins.is_empty()
                     && stmt.sample.is_none()
                     && !stmt_has_window(&stmt)
@@ -28391,7 +28573,19 @@ fn execute_select_leaf_inner(
                     let mut kept = Vec::with_capacity(g.columnar.segments.len());
                     for seg in &g.columnar.segments {
                         seg.verify_legacy_crc()?;
-                        let keep = if stmt_uses_bm25 {
+                        if let Some(min_lsn_ex) = qctx.min_lsn_exclusive
+                            && !eff_lww_bloom_hit
+                            && !stmt_uses_bm25
+                            && all_hints.fulltext_queries.is_empty()
+                            && all_hints.vector_queries.is_empty()
+                            && all_hints.trajectory_patterns.is_empty()
+                            && non_main_branch.is_none()
+                            && seg.zonemap.max_lsn > 0
+                            && seg.zonemap.max_lsn <= min_lsn_ex
+                        {
+                            continue;
+                        }
+                        let keep = if stmt_uses_bm25 || non_main_branch.is_some() {
                             true
                         } else if preserve_mixed_tenant_segs {
                             plan.hints
@@ -28466,11 +28660,38 @@ fn execute_select_leaf_inner(
 
                 let lww_active =
                     eff_lww_bloom_hit && confirm_lww_active(&lww_candidate_segs, &memtable_snap);
+                if lww_active {
+                    if let Some(ref flag) = qctx.lww_scan_used {
+                        flag.store(true, AtomicOrdering::Release);
+                    }
+                    matching_segs = lww_candidate_segs;
+                } else if !stmt_uses_bm25
+                    && all_hints.fulltext_queries.is_empty()
+                    && all_hints.vector_queries.is_empty()
+                    && all_hints.trajectory_patterns.is_empty()
+                    && non_main_branch.is_none()
+                {
+                    if qctx.skip_memtable {
+                        memtable_snap.clear();
+                    }
+                    if let Some(min_lsn_ex) = qctx.min_lsn_exclusive {
+                        matching_segs.retain(|seg| {
+                            !(seg.zonemap.max_lsn > 0 && seg.zonemap.max_lsn <= min_lsn_ex)
+                        });
+                    }
+                    if let Some(max_lsn_inc) = qctx.max_lsn_inclusive {
+                        matching_segs.retain(|seg| {
+                            seg.zonemap.max_lsn > 0 && seg.zonemap.max_lsn <= max_lsn_inc
+                        });
+                    }
+                    if qctx.min_lsn_exclusive.is_some() || qctx.max_lsn_inclusive.is_some() {
+                        plan.segments_scanned = matching_segs.len();
+                        plan.segments_pruned =
+                            plan.segments_total.saturating_sub(matching_segs.len());
+                    }
+                }
                 let raw_id_active =
                     raw_id_bloom_hit && confirm_raw_id_active(&matching_segs, &memtable_snap);
-                if lww_active {
-                    matching_segs = lww_candidate_segs;
-                }
                 (
                     matching_segs,
                     memtable_snap,
@@ -28573,7 +28794,8 @@ fn execute_select_leaf_inner(
             });
         // These scans filter rows before ARRAY JOIN expansion, FROM column renaming or outer
         // correlation are applied, so they only serve a plain span source.
-        let can_stream_spans = matches!(stmt.from, TableRef::Spans)
+        let can_stream_spans = non_main_branch.is_none()
+            && matches!(stmt.from, TableRef::Spans)
             && stmt.array_joins.is_empty()
             && stmt.from_column_aliases.is_empty()
             && !ctx.has_correlated_subqueries;
@@ -29910,7 +30132,8 @@ fn execute_select_leaf_inner(
             }
             matched_rows.sort_by_key(|(ts, _)| *ts);
             streamed_span_rows = Some(matched_rows.into_iter().map(|(_, r)| r).collect());
-        } else if matches!(stmt.from, TableRef::Spans)
+        } else if non_main_branch.is_none()
+            && matches!(stmt.from, TableRef::Spans)
             && ranking.is_none()
             && qctx.exclude_migrated_ring.is_none()
             && !lww_active
@@ -29936,7 +30159,8 @@ fn execute_select_leaf_inner(
             )?
         {
             return Ok(res);
-        } else if matches!(stmt.from, TableRef::Spans)
+        } else if non_main_branch.is_none()
+            && matches!(stmt.from, TableRef::Spans)
             && ranking.is_none()
             && qctx.exclude_migrated_ring.is_none()
             && !lww_active
@@ -29963,7 +30187,7 @@ fn execute_select_leaf_inner(
             // `trace_id IN`, `start_time`, `attributes.<k>`, etc.) BEFORE `Span::decode_bin` whenever
             // `!lww_active && is_span_table && !stmt_uses_bm25` so 0..50 matching spans NEVER decode all 221k spans!
             let mut fb_filter_attrs: Vec<String> = Vec::new();
-            let fb_where_owned: Option<Expr> = if is_span_table && !lww_active && !stmt_uses_bm25 {
+            let fb_where_owned: Option<Expr> = if non_main_branch.is_none() && is_span_table && !lww_active && !stmt_uses_bm25 {
                 if stmt.joins.is_empty() {
                     stmt.where_clause.clone()
                 } else if stmt
@@ -29994,7 +30218,8 @@ fn execute_select_leaf_inner(
             // mixed payload/subquery WHERE clauses (because every top-level AND conjunct must hold).
             // They are evaluated on `span_to_row_with_exts`, the row the full WHERE sees later, so
             // a conjunct on a `spans` extension column reads its value or DEFAULT (`TRA-323`).
-            let pre_where_core: Option<Expr> = if !lww_active
+            let pre_where_core: Option<Expr> = if non_main_branch.is_none()
+                && !lww_active
                 && is_span_table
                 && stmt.joins.is_empty()
                 && stmt.array_joins.is_empty()
@@ -30097,6 +30322,22 @@ fn execute_select_leaf_inner(
                 .filter(|sp| !span_is_lww_deleted(sp))
                 .collect();
             loaded_spans.sort_by_key(|a| a.start_ns);
+        }
+    }
+
+    if let Some(ref br_name) = non_main_branch {
+        let br_tenant = resolve_merkle_tenant_scope(db, None, active_role)?
+            .unwrap_or_else(|| crate::storage::branching::DEFAULT_TENANT_ID.to_string());
+        let view = db.branches.resolve_branch_view(
+            br_name,
+            &br_tenant,
+            &loaded_spans,
+            preloaded_scores.as_deref().unwrap_or(&[]),
+        )?;
+        loaded_spans = view.spans;
+        loaded_spans.sort_by_key(|a| (a.start_ns, a.step_index));
+        if preloaded_scores.is_some() {
+            preloaded_scores = Some(view.evals);
         }
     }
 
@@ -30541,6 +30782,7 @@ fn execute_select_leaf_inner(
                     );
                 // Zero-RowMap fast aggregation path over `EvalLsmStore::aggregate_scores_filtered`!
                 if !score_stat_empty
+                    && non_main_branch.is_none()
                     && qctx.exclude_migrated_ring.is_none()
                     && all_where_pushed
                     && stmt.joins.is_empty()
@@ -30574,6 +30816,7 @@ fn execute_select_leaf_inner(
                     });
                 let mut eff_filter = score_filter;
                 if all_where_pushed
+                    && non_main_branch.is_none()
                     && stmt.joins.is_empty()
                     && stmt.array_joins.is_empty()
                     && rls_policies.is_empty()
@@ -30597,6 +30840,12 @@ fn execute_select_leaf_inner(
                 } else {
                     guard.eval_lsm.query_scores_filtered(&eff_filter)?
                 };
+                if let Some(ref br_name) = non_main_branch {
+                    let br_tenant = resolve_merkle_tenant_scope(db, None, active_role)?
+                        .unwrap_or_else(|| crate::storage::branching::DEFAULT_TENANT_ID.to_string());
+                    let view = db.branches.resolve_branch_view(br_name, &br_tenant, &[], &scores)?;
+                    scores = view.evals;
+                }
                 if let Some(ref ex) = qctx.exclude_migrated_ring {
                     scores.retain(|s| !ex.should_exclude_trace_id(&s.trace_id));
                 }
@@ -32208,6 +32457,7 @@ fn execute_select_leaf_inner(
                     && !stmt.joins[0].any_strictness
                     && stmt.joins[0].using_cols.is_empty()
                     && stmt.time_travel.is_none()
+                    && stmt.branch.is_none()
                     && stmt.joins[0].time_travel.is_none()
                     && stmt.array_joins.is_empty()
                     && stmt.group_by.is_empty()
@@ -34153,6 +34403,7 @@ fn execute_select_leaf_inner(
             from_alias: None,
             from_column_aliases: jc.column_aliases.clone(),
             time_travel: jc.time_travel.clone(),
+            branch: None,
             joins: Vec::new(),
             array_joins: Vec::new(),
             sample: None,
@@ -44048,7 +44299,27 @@ fn bm25_target_key(e: &Expr) -> String {
     unwrap_bm25_col_key(e).unwrap_or_else(|| format!("__expr:{e:?}"))
 }
 
-fn stmt_has_bm25_call(stmt: &SelectStmt) -> bool {
+pub(crate) fn stmt_uses_special_scan_predicates(stmt: &SelectStmt) -> bool {
+    if stmt_has_bm25_call(stmt)
+        || stmt_has_hybrid_order(stmt)
+        || !rank_fusion::calls(stmt).is_empty()
+    {
+        return true;
+    }
+    if let Some(ref w) = stmt.where_clause {
+        let mut hints = PushdownHints::default();
+        collect_all_index_predicates(w, &mut hints);
+        if !hints.fulltext_queries.is_empty()
+            || !hints.vector_queries.is_empty()
+            || !hints.trajectory_patterns.is_empty()
+        {
+            return true;
+        }
+    }
+    false
+}
+
+pub(crate) fn stmt_has_bm25_call(stmt: &SelectStmt) -> bool {
     let mut calls = Vec::new();
     for p in &stmt.projections {
         if let SelectItem::Expr { expr, .. } = p {
@@ -44767,7 +45038,7 @@ fn sql_like(text: &str, pattern: &str) -> bool {
     sql_like_cs(&text.to_lowercase(), &pattern.to_lowercase())
 }
 
-fn expr_contains_agg(expr: &Expr) -> bool {
+pub(crate) fn expr_contains_agg(expr: &Expr) -> bool {
     match expr {
         Expr::CountDistinct(_) => true,
         Expr::Function { name, args } => {
@@ -62930,6 +63201,7 @@ fn try_execute_ctseg_distinct_join_count(
     if !matches!(jc.kind, JoinKind::Inner)
         || jc.any_strictness
         || stmt.time_travel.is_some()
+        || stmt.branch.is_some()
         || jc.time_travel.is_some()
     {
         return Ok(None);
@@ -93146,6 +93418,7 @@ pub fn extract_shuffle_table_rows_with_exclude(
         from_alias: None,
         from_column_aliases: Vec::new(),
         time_travel: None,
+            branch: None,
         joins: Vec::new(),
         array_joins: Vec::new(),
         sample: None,
@@ -98196,6 +98469,8 @@ fn try_execute_cbo_hybrid_search(
     if db.stateless_s3().is_some()
         || stmt.from_alias.is_some()
         || stmt.time_travel.is_some()
+        || stmt.branch.is_some()
+        || qctx.branch.is_some()
         || !stmt.joins.is_empty()
         || !stmt.array_joins.is_empty()
         || stmt.sample.is_some()

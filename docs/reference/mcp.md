@@ -48,7 +48,7 @@ The [generator](https://github.com/future-agi/trajectdb/blob/main/scripts/genera
 | `mine_scenarios` | Read | Read | `disengagement`, `hard_brake_g`, `limit`, `match_mode`, `post_window_ms`, `pre_window_ms`, `steering_torque_spike`, `tenant_id`, `ttc_below`, `voice_barge_in_latency_above_ms` |
 | `prove_trace` | Read | Read | `tenant_id`, `trace_id*` |
 | `prove_erasure` | Read | Superuser | `key_name*` |
-| `manage_branch` | Read/write | Read list/diff, Write create/merge, Admin drop | `action*`, `base`, `description`, `if_exists`, `name`, `parent`, `policy`, `source`, `target`, `tenant_id` |
+| `manage_branch` | Read/write | Read list/diff/spans, Write create/write_spans/merge, Admin drop | `action*`, `base`, `description`, `if_exists`, `name`, `parent`, `policy`, `source`, `spans`, `target`, `tenant_id`, `trace_id` |
 | `manage_continuous_alert` | Read/write | Read list/history, Admin create/drop, Superuser for global changes | `action*`, `condition`, `cooldown_ms`, `if_exists`, `if_not_exists`, `limit`, `metric`, `name`, `severity`, `since_seq`, `tenant_id`, `threshold`, `webhook_url` |
 | `get_attestation_public_key` | Read | Read | — |
 | `slice_video` | Read | Read | `end_ns*`, `format`, `start_ns*`, `tenant_id`, `track_or_rig*` |
