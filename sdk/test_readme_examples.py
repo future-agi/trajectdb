@@ -18,9 +18,15 @@ SDK = Path(__file__).resolve().parent
 
 def example(client, language):
     source = (SDK / client / "README.md").read_text()
-    blocks = re.findall(rf"^```{language}\n(.*?)^```$", source, re.MULTILINE | re.DOTALL)
+    blocks = re.findall(
+        rf"^<!-- test -->\n```{language}\n(.*?)^```$",
+        source,
+        re.MULTILINE | re.DOTALL,
+    )
     if len(blocks) != 1:
-        raise ValueError(f"expected one {language} example in {client}/README.md")
+        raise ValueError(
+            f"expected one <!-- test --> {language} example in {client}/README.md"
+        )
     return blocks[0]
 
 
