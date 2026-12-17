@@ -15,13 +15,16 @@ The release workflow attaches these files. `<tag>` is the release tag, for examp
 | Asset | Contents |
 | --- | --- |
 | `trajectdb-<tag>-<platform>.tar.gz` | Full `trajectdb` binary for `linux-amd64`, `linux-arm64` or `darwin-arm64` |
+| `trajectdb-<tag>-windows-amd64.zip` | Full `trajectdb.exe` binary for `windows-amd64` (x86_64, MSVC) |
 | `trajectdb-edge-<tag>-<platform>.tar.gz` | Compact `trajectdb-edge` CLI for the same three platforms |
+| `trajectdb-edge-<tag>-windows-amd64.zip` | Compact `trajectdb-edge.exe` CLI for `windows-amd64` |
 | `trajectdb-wasm-<tag>.tar.gz` and `trajectdb.wasm` | WebAssembly package and the bare module. See the [browser playground](../playground.md) |
 | `server.py` and `index.html` | Studio files for that tag |
 | `*.sha256` and `SHA256SUMS.txt` | One checksum file per asset and a combined list |
 
 The workflow attests build provenance for the archives, the WebAssembly files
-and the container image.
+and the container image. Releases built before Windows support have no
+`windows-amd64` archives; check the asset list of the tag you install.
 
 From a trusted checkout, `./scripts/install.sh` downloads the archive for your
 platform and `SHA256SUMS.txt` from
@@ -39,12 +42,23 @@ export TRAJECTDB_VERSION=v1.12.0
 export PATH="$HOME/.local/bin:$PATH"
 ```
 
+On Windows, `scripts/install.ps1` downloads `trajectdb-<tag>-windows-amd64.zip`
+and its `.sha256` file from the same location, checks the archive with
+`Get-FileHash` and installs `trajectdb.exe` to
+`%LOCALAPPDATA%\Programs\trajectdb`. It reads the same `TRAJECTDB_VERSION`,
+`TRAJECTDB_REPO` and `TRAJECTDB_DOWNLOAD_BASE_URL` variables and prints the
+command that adds the install directory to `PATH`. See
+[Windows (PowerShell)](installation.md#windows-powershell).
+
 For an offline host or a mirror, first copy the release files into one
 directory: the `trajectdb-<tag>-<platform>.tar.gz` archive for your platform
 and `SHA256SUMS.txt`, plus `server.py` and `index.html` if you install Studio.
 Then set `TRAJECTDB_DOWNLOAD_BASE_URL` to that directory as a `file://`
 URL. The installer still checks the archive against the downloaded
-`SHA256SUMS.txt`.
+`SHA256SUMS.txt`. For `install.ps1`, copy
+`trajectdb-<tag>-windows-amd64.zip` and
+`trajectdb-<tag>-windows-amd64.zip.sha256` instead; it checks the archive
+against that `.sha256` file.
 
 <!-- illustrative -->
 ```bash

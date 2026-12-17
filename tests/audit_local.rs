@@ -397,3 +397,242 @@ fn http_named_key_creation_waits_for_the_ledger() {
     );
     assert_verify_endpoint_valid(&db);
 }
+
+/// `POST /api/v1/admin/migrations/record` and `/rollback` with the audit sink broken: each is
+/// refused before any statement runs, so the refused record creates no table and records nothing,
+/// and the refused rollback keeps the table and the record. With a healthy sink the same requests
+/// succeed, each after one `mutation.intent` record, and the chain verifies.
+#[test]
+fn http_migration_record_and_rollback_wait_for_the_ledger() {
+    const RECORD: &str = "/api/v1/admin/migrations/record";
+    const ROLLBACK: &str = "/api/v1/admin/migrations/rollback";
+    let root = Temp::new();
+    let mut config = DbConfig::new(root.0.join("db"));
+    config.api_keys = vec![SINK_ADMIN_KEY.into()];
+    let db = TrajectDb::open(config).unwrap();
+    let has_table = || {
+        db.custom_tables()
+            .list_tables()
+            .unwrap()
+            .iter()
+            .any(|t| t.name.ends_with("mig_probe"))
+    };
+    let recorded = || db.migrations().get_applied("0001").unwrap().is_some();
+    let record = r#"{"version":"0001","name":"probe","statements":["CREATE TABLE mig_probe (id Int64) ENGINE = MergeTree ORDER BY id"]}"#;
+    let rollback = r#"{"version":"0001","inverse_sqls":["DROP TABLE mig_probe"]}"#;
+    let saved = root.0.join("ledger.keep");
+
+    let path = break_sink(&db, &saved);
+    let (status, reply) = admin_request(&db, "POST", RECORD, record);
+    assert_refused_by_sink(status, &reply, &format!("POST {RECORD} {record}"));
+    restore_sink(&path, &saved);
+    assert!(!has_table(), "refused migration must not create the table");
+    assert!(!recorded(), "refused migration must not be recorded");
+
+    let (status, reply) = admin_request(&db, "POST", RECORD, record);
+    assert!(
+        (200..300).contains(&status),
+        "POST {RECORD} with a healthy sink: HTTP {status} {reply}"
+    );
+    assert!(has_table());
+    assert!(recorded());
+
+    let path = break_sink(&db, &saved);
+    let (status, reply) = admin_request(&db, "POST", ROLLBACK, rollback);
+    assert_refused_by_sink(status, &reply, &format!("POST {ROLLBACK} {rollback}"));
+    restore_sink(&path, &saved);
+    assert!(has_table(), "refused rollback must not run its inverse statements");
+    assert!(recorded(), "refused rollback must keep the migration record");
+
+    let (status, reply) = admin_request(&db, "POST", ROLLBACK, rollback);
+    assert!(
+        (200..300).contains(&status),
+        "POST {ROLLBACK} with a healthy sink: HTTP {status} {reply}"
+    );
+    assert!(!has_table());
+    assert!(!recorded());
+
+    let intents = db
+        .audit_logger()
+        .query_logs(10_000, Some("mutation.intent"))
+        .unwrap();
+    for resource in ["migration.record:0001", "migration.rollback:0001"] {
+        assert!(
+            intents
+                .iter()
+                .any(|e| e.resource == resource && e.outcome == "requested"),
+            "missing mutation.intent for {resource}: {intents:?}"
+        );
+    }
+    assert_verify_endpoint_valid(&db);
+}
+
+/// With PII redaction on, the SQL previews in the audit ledger, `query_log` and `SHOW PROCESSES`
+/// are filtered before the 256-character cut, including addresses inside `LIKE` and `ILIKE`
+/// wildcards and Luhn-valid timestamps. Execution, cache hits and returned values keep the
+/// original statement. The same statements with redaction off are the positive control.
+#[test]
+fn sql_audit_redacts_literals_before_truncation_without_changing_queries() {
+    let root = Temp::new();
+    for enabled in [false, true] {
+        let mut cfg = DbConfig::new(root.0.join(if enabled { "filtered" } else { "plain" }));
+        cfg.enable_pii_redaction = enabled;
+        cfg.enable_query_cache = true;
+        let db = TrajectDb::open(cfg).unwrap();
+        let sql = "SELECT 'alice.smith@example.com' AS address, '123-45-6789' AS marker";
+        for _ in 0..2 {
+            let result = db.query(sql).unwrap();
+            assert_eq!(result.rows[0][0].as_str(), Some("alice.smith@example.com"));
+            assert_eq!(result.rows[0][1].as_str(), Some("123-45-6789"));
+        }
+        // The second run is served from the cache, keyed by the original statement.
+        let cache = db.query("SELECT sql, cache_hit FROM query_log").unwrap();
+        let cached: Vec<_> = cache
+            .rows
+            .iter()
+            .filter(|row| row[0].as_str().unwrap().contains(" AS address"))
+            .map(|row| row[1].as_bool().unwrap())
+            .collect();
+        assert_eq!(cached, [false, true]);
+        db.query("CREATE TABLE events (msg String) ENGINE=MergeTree ORDER BY msg")
+            .unwrap();
+        db.query("INSERT INTO events VALUES ('alice.smith@example.com')")
+            .unwrap();
+        assert!(
+            db.query("SELECT '123-45-6789' FROM missing_audit_fixture")
+                .is_err()
+        );
+        for op in ["LIKE", "ILIKE"] {
+            let query =
+                format!("SELECT count() FROM events WHERE msg {op} '%alice.smith@example.com%'");
+            let result = db.query(&query).unwrap();
+            assert_eq!(result.rows[0][0].as_u64(), Some(1), "{query}");
+        }
+        // SHOW PROCESSES includes its own live statement, without a timing race.
+        let processes = db
+            .query("SHOW PROCESSES -- LIKE '%alice.smith@example.com%'")
+            .unwrap();
+        let current = processes
+            .rows
+            .iter()
+            .find_map(|row| row[2].as_str().filter(|v| v.starts_with("SHOW PROCESSES")))
+            .expect("active query");
+        assert_eq!(current.contains("alice.smith"), !enabled, "{current}");
+        // A Luhn-valid nanosecond timestamp is returned as written.
+        let stamp = db.query("SELECT 1765555200000000002 AS stamp").unwrap();
+        assert_eq!(stamp.rows[0][0].as_u64(), Some(1765555200000000002));
+        // The email crosses the audit preview boundary.
+        db.query(&format!(
+            "SELECT '{} alice.smith@example.com' AS txt",
+            "x".repeat(235)
+        ))
+        .unwrap();
+        let events = db.audit_logger().query_logs(50, Some("sql.query")).unwrap();
+        let selects: Vec<_> = events
+            .iter()
+            .filter(|e| e.resource.contains(" AS address"))
+            .collect();
+        assert_eq!(selects.len(), 2);
+        for op in ["LIKE", "ILIKE"] {
+            let row = events
+                .iter()
+                .find(|e| e.resource.contains(&format!("WHERE msg {op} ")))
+                .unwrap_or_else(|| panic!("missing {op} audit record: {events:?}"));
+            assert_eq!(row.resource.contains("%[REDACTED_EMAIL]%"), enabled, "{}", row.resource);
+        }
+        let stamp = events
+            .iter()
+            .find(|e| e.resource.ends_with(" AS stamp"))
+            .expect("audit timestamp SELECT");
+        assert_eq!(stamp.resource.contains("[REDACTED_CARD]"), enabled, "{}", stamp.resource);
+        let failed = events
+            .iter()
+            .find(|e| e.outcome == "error")
+            .expect("audit failed SQL");
+        let intents = db
+            .audit_logger()
+            .query_logs(50, Some("mutation.intent"))
+            .unwrap();
+        let insert = intents
+            .iter()
+            .find(|e| e.resource.contains("INSERT INTO events"))
+            .expect("audit INSERT intent");
+        for read in selects {
+            assert_eq!(read.outcome, "allow");
+            assert_eq!(read.resource.contains("[REDACTED_SSN]"), enabled);
+            assert_eq!(read.resource.contains("[REDACTED_EMAIL]"), enabled);
+        }
+        assert_eq!(failed.resource.contains("[REDACTED_SSN]"), enabled);
+        assert_eq!(insert.resource.contains("[REDACTED_EMAIL]"), enabled);
+        let on_disk = fs::read_to_string(db.audit_logger().path()).unwrap();
+        let log = db
+            .query("SELECT sql FROM query_log")
+            .unwrap()
+            .to_json()
+            .to_canonical_string();
+        for raw in ["alice.smith", "123-45-6789"] {
+            assert_eq!(on_disk.contains(raw), !enabled, "audit ledger, {raw}");
+            assert_eq!(log.contains(raw), !enabled, "query_log, {raw}");
+        }
+        assert!(db.audit_logger().verify_chain().unwrap().valid);
+    }
+}
+
+/// ClickHouse HTTP and native inserts in PII mode: the audit records name the table and format,
+/// leave out the row data, and the rows are stored as sent.
+#[test]
+fn clickhouse_insert_previews_include_the_table_and_exclude_row_data_in_pii_mode() {
+    use trajectdb::codec::json;
+    use trajectdb::server::clickhouse_tcp::{ClickHouseTcpHandler, LocalDbClickHouseHandler};
+    use trajectdb::server::http::HttpRequest;
+    use trajectdb::server::routes::handle_request;
+    let root = Temp::new();
+    let mut cfg = DbConfig::new(root.0.join("pii"));
+    cfg.enable_pii_redaction = true;
+    let db = TrajectDb::open(cfg).unwrap();
+    db.query("CREATE TABLE events (msg String) ENGINE=MergeTree ORDER BY msg")
+        .unwrap();
+    let data = r#"{"msg":"user@example.com"}"#;
+    let response = handle_request(
+        &db,
+        &HttpRequest {
+            method: "POST".into(),
+            path: "/".into(),
+            query: String::new(),
+            headers: Default::default(),
+            body: format!("INSERT INTO events FORMAT JSONEachRow\n{data}\n").into_bytes(),
+        },
+    );
+    assert_eq!(response.status, 200, "{response:?}");
+    let handler = LocalDbClickHouseHandler::new(db.clone());
+    let principal = db.authenticate_http_bearer(None).unwrap();
+    assert_eq!(
+        handler
+            .execute_insert("events", vec![json::parse(data).unwrap()], &principal)
+            .unwrap(),
+        1
+    );
+    let rows = db.query("SELECT msg FROM events").unwrap().rows;
+    assert_eq!(rows.len(), 2);
+    assert!(
+        rows.iter()
+            .all(|r| r[0].as_str() == Some("user@example.com"))
+    );
+    for action in ["sql.query", "mutation.intent"] {
+        let events = db.audit_logger().query_logs(20, Some(action)).unwrap();
+        for format in ["Native", "JSONEachRow"] {
+            assert!(
+                events.iter().any(|e| e
+                    .resource
+                    .eq_ignore_ascii_case(&format!("INSERT INTO events FORMAT {format}"))),
+                "{action} {format}: {events:?}"
+            );
+        }
+        assert!(
+            events
+                .iter()
+                .all(|e| !e.resource.contains("user@example.com")),
+            "{action}: {events:?}"
+        );
+    }
+}

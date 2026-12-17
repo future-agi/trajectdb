@@ -368,7 +368,7 @@ impl<const VSIZE: usize> DiskHashIndex<VSIZE> {
             }
         }
         if wrote_any {
-            let _ = File::open(&self.dir).and_then(|d| d.sync_all());
+            let _ = crate::storage::kernel_io::sync_dir(&self.dir);
         }
         Ok(())
     }
@@ -474,7 +474,7 @@ impl<const VSIZE: usize> DiskHashIndex<VSIZE> {
             return Ok(false);
         }
         self.compact_partition_locked(partition, &mut part)?;
-        let _ = File::open(&self.dir).and_then(|d| d.sync_all());
+        let _ = crate::storage::kernel_io::sync_dir(&self.dir);
         Ok(true)
     }
 
@@ -1637,7 +1637,7 @@ impl LazySegmentCatalog {
             let _ = fs::remove_file(&tmp_path);
             return Err(e.into());
         }
-        let _ = File::open(&self.dir).and_then(|d| d.sync_all());
+        let _ = crate::storage::kernel_io::sync_dir(&self.dir);
 
         let mut reopened = OpenOptions::new()
             .read(true)

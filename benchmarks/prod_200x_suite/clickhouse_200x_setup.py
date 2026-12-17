@@ -305,6 +305,7 @@ def collect_table_storage_stats(client: ClickHouseHttpAdmin, database: str, tabl
         "parts_count": int(r.get("parts_count") or 0),
         "total_rows": int(r.get("total_rows") or 0),
         "bytes_on_disk": on_disk,
+        "source": "system.parts.bytes_on_disk WHERE active = 1",
         "all_parts_bytes_on_disk": int(r.get("all_parts_bytes_on_disk") or 0),
         "data_compressed_bytes": int(r.get("active_data_compressed_bytes") or 0),
         "data_uncompressed_bytes": uncomp,
@@ -454,7 +455,10 @@ def main() -> int:
         "--gcs-cold-uri",
         type=str,
         default=None,
-        help="Optional GCS URI (e.g. gs://<bucket>/<prefix>) to measure exact GCS bytes after cold load",
+        help=(
+            "Optional GCS URI (e.g. gs://<bucket>/<prefix>) for a whole-prefix du after cold load. Diagnostic only: "
+            "it includes inactive parts and unrelated objects, and the benchmark report never reads it"
+        ),
     )
     parser.add_argument("--workers", type=int, default=8, help="Parallel HTTP INSERT workers (default: 8)")
     parser.add_argument("--recreate", action="store_true", help="Drop and recreate target tables before loading")
@@ -567,8 +571,12 @@ def main() -> int:
             )
         gcs_bytes = measure_gcs_uri_bytes(args.gcs_cold_uri)
         if gcs_bytes is not None:
-            summary["cold_gcs_measured_bytes"] = gcs_bytes
-            print(f"[ch_setup] Measured GCS cold bytes: {gcs_bytes / (1024**3):.3f} GiB", flush=True)
+            # Not the ClickHouse cold size: that is the active-parts `bytes_on_disk` of the cold tables.
+            summary["diagnostic_prefix_du_bytes"] = gcs_bytes
+            print(
+                f"[ch_setup] Diagnostic whole-prefix bytes (excluded from the report): {gcs_bytes / (1024**3):.3f} GiB",
+                flush=True,
+            )
 
     out_stats = args.out_stats or (args.data_dir / "clickhouse_load_stats.json")
     out_stats.parent.mkdir(parents=True, exist_ok=True)

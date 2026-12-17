@@ -18,8 +18,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::cluster::raft::{
-    AppendEntriesReq, AppendEntriesResp, InstallSnapshotReq, InstallSnapshotResp, RaftLogEntry,
-    RaftNode, RaftRole, RaftStateSnapshot, RequestVoteReq, RequestVoteResp,
+    encode_lossless_u64_json, AppendEntriesReq, AppendEntriesResp, InstallSnapshotReq,
+    InstallSnapshotResp, RaftLogEntry, RaftNode, RaftRole, RaftStateSnapshot, RequestVoteReq,
+    RequestVoteResp,
 };
 use crate::cluster::sharding::ConsistentHashRing;
 use crate::codec::json::{self, JsonValue};
@@ -281,6 +282,16 @@ impl ClusterCatalogStateMachine {
             }
         }
         ring
+    }
+
+    /// The control-plane `/propose` reply: `ok` and the committed catalog `epoch`, written as a
+    /// JSON integer through `i64::MAX` and as a decimal string above it, so it never turns
+    /// negative (`TRA-65`).
+    pub fn proposal_json(epoch: u64) -> JsonValue {
+        JsonValue::Object(BTreeMap::from([
+            ("ok".to_string(), JsonValue::Bool(true)),
+            ("epoch".to_string(), encode_lossless_u64_json(epoch)),
+        ]))
     }
 
     pub fn to_snapshot_bytes(&self) -> Vec<u8> {

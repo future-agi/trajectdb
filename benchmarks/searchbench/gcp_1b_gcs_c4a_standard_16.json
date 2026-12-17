@@ -26,20 +26,20 @@
   "object_store_uri": "gs://<gcs-bucket>/searchbench_1b",
   "parity_verification": {
     "breakdown": {
-      "bm25_top100_21": "21/21 returned exact 100 rows (Q33-Q53); unit test test_bmw_bm25_top_k_exact_parity_to_1e_9 passed",
-      "count_fuzzy_3": "3/3 EXACT_MATCH (Q22=19,520,292, Q23=19,520,916, Q24=19,520,322)",
-      "count_non_fuzzy_28": "28/28 EXACT_MATCH (Q01-Q12, Q14-Q21, Q25-Q32; 0 rows off out of 1B)",
-      "group_by_14": "14/14 EXACT_MATCH (Q54-Q67; every key & exact count incl. 30/30 minute buckets & 2-key Q67)",
-      "proximity_1": "Q13=50,654,023 satisfies Q11 (27,865,454) <= Q13 <= Q03 (50,655,104)",
-      "recent_ordered_8": "8/8 EXACT_MATCH (Q68-Q75; exact 100/100 rows & exact top-5 nanosecond timestamps)",
-      "recent_unordered_8": "8/8 EXACT_MATCH (Q76-Q83; exact 100/100 rows)",
-      "self_join_9": "9/9 EXACT_MATCH (Q84-Q92; exact count(DISTINCT a.TraceId) on 1B rows)"
+      "bm25_top100_21": "21/21 returned 100 rows each (Q33-Q53); status NO_ORACLE, no oracle compared the rows; unit test test_bmw_bm25_top_k_exact_parity_to_1e_9 (1,500-document corpus) passed",
+      "count_fuzzy_3": "3/3 recorded at run time as equal to DuckDB 2.0.1 counts that are not committed; status NO_ORACLE (Q22=19,520,292, Q23=19,520,916, Q24=19,520,322)",
+      "count_non_fuzzy_28": "28/28 recorded at run time as equal to DuckDB 2.0.1 counts that are not committed; status NO_ORACLE (Q01-Q12, Q14-Q21, Q25-Q32)",
+      "group_by_14": "14/14 recorded at run time as matching DuckDB 2.0.1 keys and counts that are not committed; status NO_ORACLE (Q54-Q67, incl. 30/30 minute buckets & 2-key Q67)",
+      "proximity_1": "Q13=50,654,023 satisfies Q11 (27,865,454) <= Q13 <= Q03 (50,655,104); bound check only, status NO_ORACLE",
+      "recent_ordered_8": "8/8 recorded at run time as matching DuckDB 2.0.1 on row count (100/100) and top-5 nanosecond timestamps; DuckDB output not committed, status NO_ORACLE (Q68-Q75)",
+      "recent_unordered_8": "8/8 recorded at run time as matching DuckDB 2.0.1 on row count only (100/100); DuckDB output not committed, status NO_ORACLE (Q76-Q83)",
+      "self_join_9": "9/9 recorded at run time as equal to DuckDB 2.0.1 count(DISTINCT a.TraceId) values that are not committed; status NO_ORACLE (Q84-Q92)"
     },
     "duckdb_supported_exact_match": 70,
     "duckdb_supported_mismatches": 0,
     "duckdb_supported_verified": 70,
     "evidence_status": "No 1B oracle status exists: every per-query status in this file is NO_ORACLE (bench-gcs ran without --oracle), and neither the DuckDB 1B output nor a 1B oracle file is committed. The counts in this block were recorded at run time and cannot be re-checked from this repository. Q13 and Q33-Q53 (22 queries) were checked only by row count, the Q11 <= Q13 <= Q03 bound and a 1,500-document unit test.",
-    "oracle": "DuckDB 2.0.1 directly against upstream 1,000,000,000-row otel_logs part_000.parquet (macros.sql + queries.sql)",
+    "oracle": "None committed; every per-query status is NO_ORACLE. A DuckDB 2.0.1 comparison (macros.sql + queries.sql) on the upstream 1,000,000,000-row otel_logs part_000.parquet was recorded at run time for the 70 DuckDB-supported queries, but that DuckDB output is not committed, so the comparison cannot be re-checked from this repository.",
     "row_count_exact": true
   },
   "prefix": "searchbench_1b",

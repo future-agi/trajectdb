@@ -43,6 +43,10 @@ pub const MAX_BP128_ROWS: usize = 33_554_432;
 const HEADER_LEN: usize = 14; // magic(4) + ver(1) + flags(1) + len(4) + num_blocks(4)
 const FOOTER_LEN: usize = 4; // crc32c(4)
 const DELTA_MONO_BIT: u8 = 0x80;
+/// Byte length of the stream header that precedes the first block's header.
+pub const BP128_STREAM_HEADER_BYTES: usize = HEADER_LEN;
+/// Byte length of the stream footer (CRC32C over all preceding stream bytes).
+pub const BP128_STREAM_FOOTER_BYTES: usize = FOOTER_LEN;
 
 /// Report the active hardware SIMD ISA selected at runtime for `BP128`: `"avx2"`, `"neon"`, or `"scalar"`.
 #[inline]

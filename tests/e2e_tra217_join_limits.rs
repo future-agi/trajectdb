@@ -61,144 +61,291 @@ fn make_int_rows(n: usize, key_mod: i64) -> (Vec<String>, Vec<BTreeMap<String, J
     (cols, rows)
 }
 
+type Table = (Vec<String>, Vec<BTreeMap<String, JsonValue>>);
+
 fn build_tables(l_n: usize, r_n: usize, key_mod: i64) -> ShuffleTableMap {
+    tables_of(make_int_rows(l_n, key_mod), make_int_rows(r_n, key_mod))
+}
+
+fn tables_of(l: Table, r: Table) -> ShuffleTableMap {
     let mut tables: ShuffleTableMap = HashMap::new();
-    tables.insert("l".into(), make_int_rows(l_n, key_mod));
-    tables.insert("r".into(), make_int_rows(r_n, key_mod));
+    tables.insert("l".into(), l);
+    tables.insert("r".into(), r);
     tables
 }
 
-fn assert_all_three_limits(sql: &str, tables: &ShuffleTableMap, label: &str) {
-    let stmt = parse_select(sql);
+fn int_col(t: &Table, c: &str) -> Vec<i64> {
+    t.1.iter()
+        .map(|r| r[c].as_i64().expect("int column"))
+        .collect()
+}
 
-    // (a) Cancel flag already set
+fn str_col(t: &Table, c: &str) -> Vec<String> {
+    t.1.iter()
+        .map(|r| r[c].as_str().expect("string column").to_string())
+        .collect()
+}
+
+fn key_counts<K: std::hash::Hash + Eq + Clone>(keys: &[K]) -> HashMap<K, usize> {
+    let mut m = HashMap::new();
+    for k in keys {
+        *m.entry(k.clone()).or_insert(0usize) += 1;
+    }
+    m
+}
+
+/// Number of (left, right) pairs with equal keys.
+fn equi_pairs<K: std::hash::Hash + Eq + Clone>(l: &[K], r: &[K]) -> usize {
+    let rc = key_counts(r);
+    l.iter().map(|k| rc.get(k).copied().unwrap_or(0)).sum()
+}
+
+/// Rows of `a` whose key does not occur in `b`.
+fn unmatched<K: std::hash::Hash + Eq + Clone>(a: &[K], b: &[K]) -> usize {
+    let bc = key_counts(b);
+    a.iter().filter(|k| !bc.contains_key(*k)).count()
+}
+
+/// One `execute_join` case. `rows` is the exact output of an unlimited run (from a test-side
+/// oracle); `work` is the left rows or pairs the join walks, at least 10,000.
+struct JoinCase<'a> {
+    label: &'a str,
+    sql: &'a str,
+    tables: &'a ShuffleTableMap,
+    strategy: &'a str,
+    rows: usize,
+    work: usize,
+}
+
+fn assert_join_case(c: &JoinCase<'_>) {
+    assert!(
+        c.work >= 10_000,
+        "{}: a case must walk at least 10,000 left rows or pairs",
+        c.label
+    );
+    let stmt = parse_select(c.sql);
+
+    // Unlimited run: the exact rows, the strategy taken, and the interval checks the join made
+    // past its entry check. Every in-loop check reads the same cancel flag and deadline as the
+    // entry check, at least once per 1,024 rows or pairs walked.
+    let qctx = QueryExecutionContext::new(None, 1 << 30, None);
+    let res =
+        execute_select_over_table_rows_with_ctx(stmt.clone(), c.tables, Instant::now(), Some(&qctx))
+            .unwrap_or_else(|e| panic!("{}: unlimited run failed: {e}", c.label));
+    assert_eq!(res.rows.len(), c.rows, "{}: output rows", c.label);
+    assert_eq!(
+        qctx.exec_stats.join_strategies(),
+        vec![c.strategy],
+        "{}: join strategy",
+        c.label
+    );
+    let checks = qctx.exec_stats.join_checks();
+    let min_checks = 1 + (c.work / 1024) as u64;
+    assert!(
+        checks >= min_checks,
+        "{}: execute_join made {checks} checks; walking {} rows or pairs needs at least {min_checks}",
+        c.label,
+        c.work
+    );
+
+    // (a) Cancel flag already set: the entry check stops the join before any strategy runs.
     let cancel = Arc::new(AtomicBool::new(true));
     let qctx_cancel = QueryExecutionContext::new(None, 256 * 1024 * 1024, Some(cancel));
     let err = execute_select_over_table_rows_with_ctx(
         stmt.clone(),
-        tables,
+        c.tables,
         Instant::now(),
         Some(&qctx_cancel),
     )
-    .expect_err(&format!("{label}: expected cancel error"));
+    .expect_err(&format!("{}: expected cancel error", c.label));
     assert!(
         err.to_string().contains("query cancelled by client request"),
-        "{label}: unexpected cancel error: {err}"
+        "{}: unexpected cancel error: {err}",
+        c.label
     );
+    assert!(qctx_cancel.exec_stats.join_strategies().is_empty());
 
-    // (b) Deadline already passed
+    // (b) Deadline already passed: also stopped by the entry check.
     let qctx_dl = QueryExecutionContext::new(Some(0), 256 * 1024 * 1024, None);
     std::thread::sleep(Duration::from_millis(2));
     let err = execute_select_over_table_rows_with_ctx(
         stmt.clone(),
-        tables,
+        c.tables,
         Instant::now(),
         Some(&qctx_dl),
     )
-    .expect_err(&format!("{label}: expected deadline error"));
+    .expect_err(&format!("{}: expected deadline error", c.label));
     assert!(
         err.to_string().contains("deadline during execution"),
-        "{label}: unexpected deadline error: {err}"
+        "{}: unexpected deadline error: {err}",
+        c.label
     );
+    assert!(qctx_dl.exec_stats.join_strategies().is_empty());
 
-    // (c) Memory budget well below output size
+    // (c) Memory budget well below the output size: fails inside the chosen strategy.
     let qctx_mem = QueryExecutionContext::new(None, 4 * 1024, None);
     let err = execute_select_over_table_rows_with_ctx(
         stmt,
-        tables,
+        c.tables,
         Instant::now(),
         Some(&qctx_mem),
     )
-    .expect_err(&format!("{label}: expected memory budget error"));
+    .expect_err(&format!("{}: expected memory budget error", c.label));
     assert!(
         err.to_string().contains("exceeded max_query_memory_bytes budget"),
-        "{label}: unexpected memory budget error: {err}"
+        "{}: unexpected memory budget error: {err}",
+        c.label
+    );
+    assert_eq!(
+        qctx_mem.exec_stats.join_strategies(),
+        vec![c.strategy],
+        "{}: the budget error must come from inside the join",
+        c.label
     );
 }
 
 #[test]
 fn test_tra217_execute_join_all_strategies_honor_limits() {
-    // 1. Nested loop (range join)
-    let nl_tables = build_tables(200, 100, 50);
-    assert_all_three_limits(
-        "SELECT l.id, r.id FROM l JOIN r ON l.v < r.v",
-        &nl_tables,
-        "nested_loop",
-    );
+    // 1. Nested loop (range join): 200 x 100 = 20,000 pairs tried.
+    let (l, r) = (make_int_rows(200, 50), make_int_rows(100, 50));
+    let (lv, rv) = (int_col(&l, "v"), int_col(&r, "v"));
+    let range_rows: usize = lv.iter().map(|a| rv.iter().filter(|&b| a < b).count()).sum();
+    let nl_tables = tables_of(l, r);
+    assert_join_case(&JoinCase {
+        label: "nested_loop",
+        sql: "SELECT l.id, r.id FROM l JOIN r ON l.v < r.v",
+        tables: &nl_tables,
+        strategy: "nested_loop",
+        rows: range_rows,
+        work: 200 * 100,
+    });
 
-    // 2. CROSS JOIN
-    assert_all_three_limits(
-        "SELECT l.id, r.id FROM l CROSS JOIN r",
-        &nl_tables,
-        "cross_join",
-    );
+    // 2. CROSS JOIN: 20,000 pairs.
+    assert_join_case(&JoinCase {
+        label: "cross_join",
+        sql: "SELECT l.id, r.id FROM l CROSS JOIN r",
+        tables: &nl_tables,
+        strategy: "nested_loop",
+        rows: 200 * 100,
+        work: 200 * 100,
+    });
 
-    // 3. Morsel hash join (left >= 4096, right >= 1024, no residual)
-    let morsel_tables = build_tables(4_200, 1_100, 1_000);
-    assert_all_three_limits(
-        "SELECT l.id, r.id FROM l INNER JOIN r ON l.id = r.id",
-        &morsel_tables,
-        "morsel_hash",
+    // 3. Morsel hash join: Inner, left >= 4,096 rows, right >= 1,024 rows, no residual.
+    //    10,000 x 1,100 rows over 1,000 keys: 11,000 pairs.
+    let morsel_tables = build_tables(10_000, 1_100, 1_000);
+    let morsel_pairs = equi_pairs(
+        &int_col(&morsel_tables["l"], "id"),
+        &int_col(&morsel_tables["r"], "id"),
     );
+    assert_join_case(&JoinCase {
+        label: "morsel_hash",
+        sql: "SELECT l.id, r.id FROM l INNER JOIN r ON l.id = r.id",
+        tables: &morsel_tables,
+        strategy: "morsel_hash",
+        rows: morsel_pairs,
+        work: morsel_pairs,
+    });
 
-    // 4. Single-int-key hash join (RIGHT JOIN on Int64)
-    let small_tables = build_tables(2_000, 2_000, 1_000);
-    assert_all_three_limits(
-        "SELECT l.id, r.id FROM l RIGHT JOIN r ON l.id = r.id",
-        &small_tables,
-        "single_int_hash_right",
-    );
+    // 4. Single-int-key hash join: RIGHT JOIN on Int64, 20,000 pairs plus 200 unmatched right
+    //    rows (keys 200..219 exist only on the right).
+    let (l, r) = (make_int_rows(2_000, 200), make_int_rows(2_200, 220));
+    let (lk, rk) = (int_col(&l, "id"), int_col(&r, "id"));
+    let right_pairs = equi_pairs(&lk, &rk);
+    let right_tables = tables_of(l, r);
+    assert_join_case(&JoinCase {
+        label: "single_int_hash_right",
+        sql: "SELECT l.id, r.id FROM l RIGHT JOIN r ON l.id = r.id",
+        tables: &right_tables,
+        strategy: "int_hash",
+        rows: right_pairs + unmatched(&rk, &lk),
+        work: right_pairs,
+    });
 
-    // 5. General hash join (String key + cross-side residual)
-    assert_all_three_limits(
-        "SELECT l.k, r.v FROM l INNER JOIN r ON l.k = r.k AND l.v <= r.v",
-        &small_tables,
-        "general_hash_residual",
-    );
+    // 5. General hash join: String key plus a cross-side residual, 20,000 key pairs tried.
+    let (l, r) = (make_int_rows(2_000, 200), make_int_rows(2_000, 200));
+    let mut r_vals: HashMap<String, Vec<i64>> = HashMap::new();
+    for (k, v) in str_col(&r, "k").into_iter().zip(int_col(&r, "v")) {
+        r_vals.entry(k).or_default().push(v);
+    }
+    let general_rows: usize = str_col(&l, "k")
+        .iter()
+        .zip(int_col(&l, "v"))
+        .map(|(k, lv)| r_vals.get(k).map_or(0, |vs| vs.iter().filter(|&&rv| lv <= rv).count()))
+        .sum();
+    let general_pairs = equi_pairs(&str_col(&l, "k"), &str_col(&r, "k"));
+    let general_tables = tables_of(l, r);
+    assert_join_case(&JoinCase {
+        label: "general_hash_residual",
+        sql: "SELECT l.k, r.v FROM l INNER JOIN r ON l.k = r.k AND l.v <= r.v",
+        tables: &general_tables,
+        strategy: "general_hash",
+        rows: general_rows,
+        work: general_pairs,
+    });
 
-    // 6. LEFT SEMI and LEFT ANTI
-    assert_all_three_limits(
-        "SELECT l.id FROM l LEFT SEMI JOIN r ON l.k = r.k",
-        &small_tables,
-        "left_semi",
-    );
-    let anti_tables = {
-        let mut t = HashMap::new();
-        t.insert("l".into(), make_int_rows(2_000, 2_000));
-        let mut r_rows = Vec::new();
-        for i in 0..100 {
-            let mut m = BTreeMap::new();
-            m.insert("id".into(), JsonValue::Int(i + 50_000));
-            m.insert("k".into(), JsonValue::String(format!("other{i}")));
-            m.insert("v".into(), JsonValue::Int(i));
-            m.insert("ts".into(), JsonValue::Int(i));
-            r_rows.push(m);
-        }
-        t.insert(
-            "r".into(),
-            (vec!["id".into(), "k".into(), "v".into(), "ts".into()], r_rows),
-        );
-        t
-    };
-    assert_all_three_limits(
-        "SELECT l.id FROM l LEFT ANTI JOIN r ON l.k = r.k",
-        &anti_tables,
-        "left_anti",
-    );
+    // 6-8. LEFT SEMI, LEFT ANTI and FULL OUTER on a String key: 10,000 left rows, half of them
+    //      matched once, plus 100 right rows that match nothing.
+    let l = make_int_rows(10_000, 2_000);
+    let mut r = make_int_rows(1_000, 1_000);
+    for i in 0..100 {
+        let mut m = BTreeMap::new();
+        m.insert("id".into(), JsonValue::Int(i + 50_000));
+        m.insert("k".into(), JsonValue::String(format!("other{i}")));
+        m.insert("v".into(), JsonValue::Int(i));
+        m.insert("ts".into(), JsonValue::Int(i));
+        r.1.push(m);
+    }
+    let (lk, rk) = (str_col(&l, "k"), str_col(&r, "k"));
+    let left_unmatched = unmatched(&lk, &rk);
+    let outer_rows = equi_pairs(&lk, &rk) + left_unmatched + unmatched(&rk, &lk);
+    let outer_tables = tables_of(l, r);
+    assert_join_case(&JoinCase {
+        label: "left_semi",
+        sql: "SELECT l.id FROM l LEFT SEMI JOIN r ON l.k = r.k",
+        tables: &outer_tables,
+        strategy: "general_hash",
+        rows: lk.len() - left_unmatched,
+        work: lk.len(),
+    });
+    assert_join_case(&JoinCase {
+        label: "left_anti",
+        sql: "SELECT l.id FROM l LEFT ANTI JOIN r ON l.k = r.k",
+        tables: &outer_tables,
+        strategy: "general_hash",
+        rows: left_unmatched,
+        work: lk.len(),
+    });
+    assert_join_case(&JoinCase {
+        label: "full_outer",
+        sql: "SELECT l.k, r.k FROM l FULL OUTER JOIN r ON l.k = r.k",
+        tables: &outer_tables,
+        strategy: "general_hash",
+        rows: outer_rows,
+        work: lk.len(),
+    });
 
-    // 7. ASOF JOIN
-    assert_all_three_limits(
-        "SELECT l.k, r.ts FROM l ASOF JOIN r ON l.k = r.k AND l.ts >= r.ts",
-        &small_tables,
-        "asof_join",
-    );
-
-    // 8. FULL OUTER JOIN with unmatched right rows
-    assert_all_three_limits(
-        "SELECT l.k, r.k FROM l FULL OUTER JOIN r ON l.k = r.k",
-        &anti_tables,
-        "full_outer",
-    );
+    // 9. ASOF JOIN: 10,000 left rows; a left row matches when its key has a right row with
+    //    ts <= its own ts.
+    let (l, r) = (make_int_rows(10_000, 200), make_int_rows(2_000, 200));
+    let mut first_ts: HashMap<String, i64> = HashMap::new();
+    for (k, ts) in str_col(&r, "k").into_iter().zip(int_col(&r, "ts")) {
+        let e = first_ts.entry(k).or_insert(ts);
+        *e = (*e).min(ts);
+    }
+    let asof_rows = str_col(&l, "k")
+        .iter()
+        .zip(int_col(&l, "ts"))
+        .filter(|(k, ts)| first_ts.get(*k).is_some_and(|&m| m <= *ts))
+        .count();
+    let asof_tables = tables_of(l, r);
+    assert_join_case(&JoinCase {
+        label: "asof_join",
+        sql: "SELECT l.k, r.ts FROM l ASOF JOIN r ON l.k = r.k AND l.ts >= r.ts",
+        tables: &asof_tables,
+        strategy: "asof",
+        rows: asof_rows,
+        work: 10_000,
+    });
 }
 
 #[test]
@@ -319,11 +466,26 @@ fn test_tra217_e2e_deadline_kill_and_memory_budget() {
         "range join took too long before aborting: {elapsed:?}"
     );
 
-    // 2. Positive control: small join succeeds under both limits
+    // 2. Positive controls: small range, equi and ASOF joins succeed under both limits with
+    //    exactly the expected rows.
     let ok = db
         .query("SELECT COUNT(*) FROM (SELECT * FROM lhs LIMIT 10) l JOIN (SELECT * FROM rhs LIMIT 5) r ON l.ts >= r.start_ts AND l.ts < r.end_ts")
         .expect("small range join must succeed");
     assert_eq!(ok.rows, vec![vec![JsonValue::Int(50)]]);
+    // lhs ids 0..50 (grp = id % 20, ts = id) against rhs ids 0..5 (grp = id, start_ts = 0): each
+    // lhs row with grp < 5 matches exactly one rhs row, the one whose id is its grp.
+    let small_expected: Vec<Vec<JsonValue>> = (0..50i64)
+        .filter(|id| id % 20 < 5)
+        .map(|id| vec![JsonValue::Int(id), JsonValue::Int(id % 20)])
+        .collect();
+    let eq = db
+        .query("SELECT l.id, r.id FROM (SELECT * FROM lhs WHERE id < 50) l JOIN (SELECT * FROM rhs WHERE id < 5) r ON l.grp = r.grp ORDER BY l.id")
+        .expect("small equi-join must succeed");
+    assert_eq!(eq.rows, small_expected, "small equi-join rows");
+    let asof = db
+        .query("SELECT l.id, r.id FROM (SELECT * FROM lhs WHERE id < 50) l ASOF JOIN (SELECT * FROM rhs WHERE id < 5) r ON l.grp = r.grp AND l.ts >= r.start_ts ORDER BY l.id")
+        .expect("small ASOF join must succeed");
+    assert_eq!(asof.rows, small_expected, "small ASOF join rows");
 
     // 3. Memory budget enforcement on fan-out equi-join
     let dir_mem = TempDirGuard::new("mem");
@@ -361,8 +523,29 @@ fn test_tra217_e2e_deadline_kill_and_memory_budget() {
             .contains("exceeded max_query_memory_bytes budget"),
         "expected memory budget error, got: {mem_err}"
     );
+    // Control: ARRAY JOIN already checks the context per row and charges every expanded row, so
+    // a 100,000-element array on 1,000 rows stops at the 2 MiB budget well inside 3 s.
+    let t_aj = Instant::now();
+    let aj_err = db_mem
+        .query("SELECT count() FROM a ARRAY JOIN range(100000) AS x")
+        .expect_err("large ARRAY JOIN must stop at the memory budget");
+    let aj_elapsed = t_aj.elapsed();
+    assert!(
+        aj_err
+            .to_string()
+            .contains("exceeded max_query_memory_bytes budget"),
+        "expected memory budget error from ARRAY JOIN, got: {aj_err}"
+    );
+    assert!(
+        aj_elapsed < Duration::from_secs(3),
+        "ARRAY JOIN took {aj_elapsed:?} to stop"
+    );
 
-    // 4. KILL QUERY cancellation on range join with no deadline
+    // 4. KILL QUERY cancellation on a range join with no deadline. No pair matches, so the join
+    //    tries 4,000 x 1,000 pairs without charging any output row and only the KILL can stop
+    //    it. An all-match join is charged about 400 B per output row, so under this 256 MiB
+    //    budget its budget error could end it before the KILL; whether that caused the earlier
+    //    hosted failure of this test is not known.
     let dir_kill = TempDirGuard::new("kill");
     let mut cfg_kill = DbConfig::new(dir_kill.path());
     cfg_kill.max_query_ms = None;
@@ -374,7 +557,7 @@ fn test_tra217_e2e_deadline_kill_and_memory_budget() {
     db_kill
         .query("CREATE TABLE rhs (id Int64, start_ts Int64, end_ts Int64) ENGINE = MergeTree ORDER BY id")
         .unwrap();
-    for chunk in 0..10 {
+    for chunk in 0..20 {
         let mut v = Vec::with_capacity(200);
         for i in 0..200 {
             let id = chunk * 200 + i;
@@ -384,11 +567,12 @@ fn test_tra217_e2e_deadline_kill_and_memory_budget() {
             .query(&format!("INSERT INTO lhs VALUES {}", v.join(",")))
             .unwrap();
     }
+    // Every window [1,000,000, 1,000,001) lies above all lhs ts values (0..4,000).
     for chunk in 0..5 {
         let mut v = Vec::with_capacity(200);
         for i in 0..200 {
             let id = chunk * 200 + i;
-            v.push(format!("({id}, 0, 100000)"));
+            v.push(format!("({id}, 1000000, 1000001)"));
         }
         db_kill
             .query(&format!("INSERT INTO rhs VALUES {}", v.join(",")))
@@ -409,7 +593,7 @@ fn test_tra217_e2e_deadline_kill_and_memory_budget() {
         std::thread::sleep(Duration::from_millis(5));
     }
 
-    let mut killed = false;
+    let mut killed: Option<(String, Instant)> = None;
     let kill_deadline = Instant::now() + Duration::from_secs(5);
     while Instant::now() < kill_deadline {
         let pl = db_kill.query("SHOW PROCESSLIST").unwrap();
@@ -418,25 +602,52 @@ fn test_tra217_e2e_deadline_kill_and_memory_budget() {
                 (row.first(), row.get(2))
                 && qsql.contains("lhs l JOIN rhs r")
             {
+                let kill_at = Instant::now();
                 db_kill.query(&format!("KILL QUERY '{qid}'")).unwrap();
-                killed = true;
+                killed = Some((qid.clone(), kill_at));
                 break;
             }
         }
-        if killed {
+        if killed.is_some() {
             break;
         }
         std::thread::sleep(Duration::from_millis(10));
     }
-    assert!(killed, "failed to find running range join in SHOW PROCESSLIST");
+    let (qid, kill_at) = killed.expect("failed to find running range join in SHOW PROCESSLIST");
 
+    // The client gets the cancellation error within 2 s of the KILL.
     let kill_res = handle.join().expect("join worker panicked");
+    let returned_after = kill_at.elapsed();
     let kill_err = kill_res.expect_err("range join must abort after KILL QUERY");
     assert!(
         kill_err
             .to_string()
             .contains("query cancelled by client request"),
         "expected cancellation error after KILL QUERY, got: {kill_err}"
+    );
+    assert!(
+        returned_after < Duration::from_secs(2),
+        "range join returned {returned_after:?} after KILL QUERY"
+    );
+
+    // The id leaves SHOW PROCESSLIST within 2 s of the KILL.
+    let gone = loop {
+        let pl = db_kill.query("SHOW PROCESSLIST").unwrap();
+        if !pl
+            .rows
+            .iter()
+            .any(|row| matches!(row.first(), Some(JsonValue::String(id)) if *id == qid))
+        {
+            break true;
+        }
+        if kill_at.elapsed() >= Duration::from_secs(2) {
+            break false;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    assert!(
+        gone,
+        "query {qid} still listed in SHOW PROCESSLIST 2 s after KILL QUERY"
     );
 }
 

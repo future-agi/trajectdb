@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""TrajectDB SearchBench ("The Hippodrome") 92-Query Harness & Exact Oracle Verifier.
+"""TrajectDB SearchBench ("The Hippodrome") 92-Query Harness & Oracle Checks.
 
 Ingests otel_logs_1m/part_000.parquet into TrajectDB using the exact ClickHouse otel_logs
-15-column DDL + text index spec, executes all 92 queries (Q01-Q92), checks exact parity
-against oracle_1m.json, and writes a detailed JSON report.
+15-column DDL + text index spec, executes all 92 queries (Q01-Q92), checks the available results
+against oracle_1m.json, and writes a detailed JSON report. Every attempt is checked, the first
+mismatch is kept, and the run exits 1 when any query fails in oracle mode.
 """
 from __future__ import annotations
 
@@ -279,8 +280,9 @@ def ingest_parquet(
         "ResourceAttributes", "ScopeSchemaUrl", "ScopeName", "ScopeVersion",
         "ScopeAttributes", "LogAttributes",
     ]
-    for rg in range(pf.num_row_groups):
-        tbl = pf.read_row_group(rg, columns=cols)
+    # Avoid expanding an entire 614,400-row group of nested maps into Python
+    # containers before the first INSERT. Keep at most one Arrow batch per request.
+    for tbl in pf.iter_batches(batch_size=batch_size, columns=cols, use_threads=False):
         n = tbl.num_rows
         if max_rows is not None and ingested + n > max_rows:
             n = max_rows - ingested
@@ -291,40 +293,38 @@ def ingest_parquet(
         ts_ns = tbl["Timestamp"].cast("int64").to_pylist()
         col_data = {c: tbl[c].to_pylist() for c in cols[1:]}
 
-        for start in range(0, n, batch_size):
-            end = min(start + batch_size, n)
-            lines = []
-            for i in range(start, end):
-                obj = {
-                    "Timestamp": ns_to_iso(ts_ns[i]),
-                    "TraceId": col_data["TraceId"][i] or "",
-                    "SpanId": col_data["SpanId"][i] or "",
-                    "TraceFlags": int(col_data["TraceFlags"][i] or 0),
-                    "SeverityText": col_data["SeverityText"][i] or "",
-                    "SeverityNumber": int(col_data["SeverityNumber"][i] or 0),
-                    "ServiceName": col_data["ServiceName"][i] or "",
-                    "Body": col_data["Body"][i] or "",
-                    "ResourceSchemaUrl": col_data["ResourceSchemaUrl"][i] or "",
-                    "ResourceAttributes": map_list_to_dict(col_data["ResourceAttributes"][i]),
-                    "ScopeSchemaUrl": col_data["ScopeSchemaUrl"][i] or "",
-                    "ScopeName": col_data["ScopeName"][i] or "",
-                    "ScopeVersion": col_data["ScopeVersion"][i] or "",
-                    "ScopeAttributes": map_list_to_dict(col_data["ScopeAttributes"][i]),
-                    "LogAttributes": map_list_to_dict(col_data["LogAttributes"][i]),
-                }
-                lines.append(json.dumps(obj, separators=(",", ":")))
-            payload = ("\n".join(lines) + "\n").encode("utf-8")
-            code, resp = http_sql(
-                base_url,
-                "INSERT INTO otel_logs FORMAT JSONEachRow",
-                payload,
-                timeout=120.0,
-            )
-            if code != 200:
-                raise RuntimeError(f"INSERT batch failed (HTTP {code}): {resp[:400]}")
-            ingested += (end - start)
-            if ingested % 100_000 == 0 or (max_rows and ingested == max_rows):
-                print(f"  ingested {ingested:,} rows ({time.perf_counter() - t0:.1f}s)...", flush=True)
+        lines = []
+        for i in range(n):
+            obj = {
+                "Timestamp": ns_to_iso(ts_ns[i]),
+                "TraceId": col_data["TraceId"][i] or "",
+                "SpanId": col_data["SpanId"][i] or "",
+                "TraceFlags": int(col_data["TraceFlags"][i] or 0),
+                "SeverityText": col_data["SeverityText"][i] or "",
+                "SeverityNumber": int(col_data["SeverityNumber"][i] or 0),
+                "ServiceName": col_data["ServiceName"][i] or "",
+                "Body": col_data["Body"][i] or "",
+                "ResourceSchemaUrl": col_data["ResourceSchemaUrl"][i] or "",
+                "ResourceAttributes": map_list_to_dict(col_data["ResourceAttributes"][i]),
+                "ScopeSchemaUrl": col_data["ScopeSchemaUrl"][i] or "",
+                "ScopeName": col_data["ScopeName"][i] or "",
+                "ScopeVersion": col_data["ScopeVersion"][i] or "",
+                "ScopeAttributes": map_list_to_dict(col_data["ScopeAttributes"][i]),
+                "LogAttributes": map_list_to_dict(col_data["LogAttributes"][i]),
+            }
+            lines.append(json.dumps(obj, separators=(",", ":")))
+        payload = ("\n".join(lines) + "\n").encode("utf-8")
+        code, resp = http_sql(
+            base_url,
+            "INSERT INTO otel_logs FORMAT JSONEachRow",
+            payload,
+            timeout=120.0,
+        )
+        if code != 200:
+            raise RuntimeError(f"INSERT batch failed (HTTP {code}): {resp[:400]}")
+        ingested += n
+        if ingested % 100_000 == 0 or (max_rows and ingested == max_rows):
+            print(f"  ingested {ingested:,} rows ({time.perf_counter() - t0:.1f}s)...", flush=True)
         if max_rows is not None and ingested >= max_rows:
             break
 
@@ -404,7 +404,16 @@ def verify_against_oracle(qid: str, task: str, rows: list[list[Any]], oracle_ent
     if task in ("count", "join"):
         if not rows or not rows[0]:
             return "MISMATCH", f"empty result, expected {oracle_entry.get('count')}"
-        got = int(rows[0][0])
+        # A full answer is exactly one integer cell. Extra rows or columns, floats and
+        # booleans are not truncated into a match. Quoted 64-bit integers are accepted.
+        if len(rows) != 1 or not isinstance(rows[0], list) or len(rows[0]) != 1:
+            return "MISMATCH", f"expected one scalar row, got {len(rows)} row(s)"
+        cell = rows[0][0]
+        if isinstance(cell, bool) or not (
+            isinstance(cell, int) or (isinstance(cell, str) and re.fullmatch(r"-?\d+", cell))
+        ):
+            return "MISMATCH", f"non-integer count {cell!r}"
+        got = int(cell)
         exp = int(oracle_entry["count"])
         if got == exp:
             return "EXACT_MATCH", f"count={got}"
@@ -461,10 +470,16 @@ def verify_against_oracle(qid: str, task: str, rows: list[list[Any]], oracle_ent
                     )
                 idx = j
         return "EXACT_MATCH", f"groups={len(rows)}"
-    # top_k/recent oracles hold at most the first 5 rows (top_k: timestamp + service; recent:
-    # timestamps, services, last timestamp) and the unordered `LIMIT` recent queries (Q76-Q83) hold only
-    # a row count. Those checks cannot prove the full result, so they never report EXACT_MATCH:
-    #   TOP5_MATCH    = row count + every row-level value the oracle stores matched
+    # top_k/recent oracles hold at most the first 5 rows, and the unordered `LIMIT` recent queries
+    # (Q76-Q83) hold only a row count. What is compared:
+    #   top_k  : row count, then the timestamp (nanoseconds) and service of the first 5 rows, plus a
+    #            non-empty third column (Body). The oracle also stores each top-5 row's row_id and
+    #            BM25 score, but the queries select only (Timestamp, ServiceName, Body), so row_id
+    #            and BM25 are not compared. Rows after the fifth are not in the oracle.
+    #   recent : row count, then whichever the oracle stores of the first 5 timestamps (microsecond
+    #            precision), the first 5 services and the last timestamp. Middle rows are not compared.
+    # Those checks cannot prove the full result, so they never report EXACT_MATCH:
+    #   TOP5_MATCH    = row count + the compared top-5 (and last-row) values matched
     #   ROWCOUNT_ONLY = oracle stores no row-level values; only the row count matched
     # Any difference in what IS compared is still MISMATCH.
     if task == "top_k":
@@ -491,7 +506,8 @@ def verify_against_oracle(qid: str, task: str, rows: list[list[Any]], oracle_ent
                 )
         return (
             "TOP5_MATCH",
-            f"rows={len(rows)},top{len(top5)}=timestamp+service (later rows, row ids and BM25 not in oracle)",
+            f"rows={len(rows)},top{len(top5)}=timestamp+service (rows after {len(top5)} not in oracle; "
+            "oracle row_id/bm25 not compared, the query does not return them)",
         )
     if task == "recent":
         exp_rows = int(oracle_entry["rows"])
@@ -615,7 +631,7 @@ def run_oracle_self_test(oracle_path: Path) -> None:
 
 def main():
     ap = argparse.ArgumentParser(
-        description="TrajectDB SearchBench 92-Query Harness & Exact Oracle Verifier"
+        description="TrajectDB SearchBench 92-Query Harness & Oracle Checks"
     )
     ap.add_argument("--binary", type=Path, default=DEFAULT_BIN)
     ap.add_argument("--parquet", type=Path, default=DEFAULT_PARQUET)
@@ -658,7 +674,12 @@ def main():
     disable_query_cache = bool(args.disable_query_cache or args.cold_restart or cold_every == "try")
 
     queries = parse_queries_sql(args.queries)
-    oracle = None if args.no_oracle else (json.load(args.oracle.open()) if args.oracle.exists() and args.max_rows is None else None)
+    oracle = None
+    if not args.no_oracle and args.max_rows is None and args.oracle.exists():
+        oracle = json.loads(args.oracle.read_bytes())
+
+    if oracle is not None and any(oracle["queries"].get(q["id"]) is None for q in queries):
+        ap.error("oracle is missing requested queries")
 
     fresh = not (args.reuse_data and args.data_dir.exists())
     if fresh:
@@ -712,6 +733,10 @@ def main():
         cnt_sql = f"/* sb_rowcount_{nonce} */ SELECT count() FROM otel_logs FORMAT JSONCompact" if disable_query_cache else "SELECT count() FROM otel_logs FORMAT JSONCompact"
         code, resp = http_sql(srv.base_url, cnt_sql)
         row_count_check = json.loads(resp)["data"][0][0] if code == 200 else f"ERR {code}: {resp[:120]}"
+        if oracle is not None and str(row_count_check) != str(oracle["row_count"]):
+            raise RuntimeError(
+                f"table row count {row_count_check!r} does not match the oracle dataset ({oracle['row_count']} rows)"
+            )
         stored_bytes = dir_size_bytes(args.data_dir)
         layout = inspect_table_layout(args.data_dir)
         print(
@@ -771,6 +796,15 @@ def main():
                             parsed = json.loads(body)
                             rows_data = parsed.get("data", [])
                             timings.append(dt_ms)
+                            # Check every attempt outside the timed interval. A later successful
+                            # attempt or round must never replace an earlier mismatch.
+                            o_ent = oracle["queries"].get(qid) if oracle else None
+                            try:
+                                status_kind, detail = verify_against_oracle(qid, task, rows_data, o_ent)
+                            except (ValueError, TypeError, KeyError, IndexError, OverflowError):
+                                status_kind, detail = "MISMATCH", "invalid result or oracle fields"
+                            if status_kind == "MISMATCH":
+                                break
                         else:
                             raw_err = body.strip()[:300]
                             if "parse" in raw_err.lower() or "syntax" in raw_err.lower() or "expected" in raw_err.lower() or "unexpected" in raw_err.lower():
@@ -782,10 +816,6 @@ def main():
                         status_kind = "TIMEOUT"
                         raw_err = str(e)[:200]
                         break
-
-                if not status_kind and rows_data is not None:
-                    o_ent = oracle["queries"].get(qid) if oracle else None
-                    status_kind, detail = verify_against_oracle(qid, task, rows_data, o_ent)
 
                 per_q_rounds[qid].append(timings)
                 # Keep the latest round's metadata (or first failure if any round failed)
@@ -802,7 +832,14 @@ def main():
                         "returned_rows": len(rows_data) if rows_data is not None else None,
                         "sample_row": rows_data[0] if rows_data else None,
                     }
-                    if rows_data is not None and task == "group_by" and len(rows_data) <= 200:
+                    if rows_data and oracle is not None and task in ("recent", "top_k"):
+                        # Persist only timestamp/service samples. Bodies stay out of the report.
+                        sample = [row[:2] for row in rows_data[:5] if isinstance(row, list)]
+                        meta_entry["sample_row"] = sample[0] if sample else None
+                        meta_entry["top5_rows"] = sample
+                        if task == "recent" and isinstance(rows_data[-1], list) and rows_data[-1]:
+                            meta_entry["last_timestamp"] = rows_data[-1][0]
+                    elif rows_data is not None and task == "group_by" and len(rows_data) <= 200:
                         meta_entry["group_rows"] = rows_data
                     elif rows_data is not None and task in ("recent", "top_k"):
                         meta_entry["top5_rows"] = rows_data[:5]
@@ -915,6 +952,10 @@ def main():
             f"hot={report['geomean_ms']['all_92_hot']} ms",
             flush=True,
         )
+        if oracle is not None and any(
+            summary[key] for key in ("MISMATCH", "PARSE_ERROR", "EXEC_ERROR", "TIMEOUT")
+        ):
+            raise SystemExit(1)
     finally:
         if srv is not None:
             srv.close()

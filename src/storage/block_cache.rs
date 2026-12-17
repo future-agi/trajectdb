@@ -308,6 +308,12 @@ impl ObjectStore for CachedObjectStore {
         self.cache.invalidate_object(key.trim_start_matches('/'));
         self.inner.invalidate_cached(key);
     }
+
+    fn retain_cached_objects(&self, live: &std::collections::HashSet<String>) {
+        // The block cache lives in RAM and starts empty on every open; forward to the
+        // persistent layers underneath.
+        self.inner.retain_cached_objects(live);
+    }
 }
 
 #[cfg(test)]

@@ -4,7 +4,8 @@
 //! 2. Without a KeyRing, `PROVE TRACE` + `create_backup` leave no plaintext attestation key under
 //!    `<data_dir>` or inside backups (and legacy plaintext `kms/attestation.key` is skipped by backups).
 //!    Backups also skip a legacy plaintext `TPQK01` `attestation_pq.key` left by a pre-fix build
-//!    by content.
+//!    by content. A TDE upgrade (`rotate_encryption_key`) with both legacy files still on disk
+//!    deletes the plaintext HMAC key file and seals the PQ key file in place.
 //! 3. 10,000-vector C2SP/CCTV ML-KEM-768 KAT runs as a normal unit test (`src/crypto/mlkem768.rs`).
 //! 4. PGwire has zero ignored `getrandom::getrandom` calls (RNG failure test lives in `pgwire.rs`).
 //! 5. RSA 2047-bit moduli (256 bytes with top byte `0x7F`) are rejected by verify, sign, JWK, and GCP paths.
@@ -155,8 +156,12 @@ fn tra157_2_no_keyring_prove_trace_and_backup_never_store_plaintext_attestation_
             f.display()
         );
     }
+    assert_no_file_contains(&backup_dir, b"TPQK01", "plaintext PQ signing-key header");
 
     drop(db);
+    // By content as well as by name (checked after close so no writer races the walk): no file
+    // under <data_dir> carries the plaintext `TPQK01` PQ signing-key header a pre-fix build wrote.
+    assert_no_file_contains(&data_dir, b"TPQK01", "plaintext PQ signing-key header");
     let _ = fs::remove_dir_all(&data_dir);
     let _ = fs::remove_dir_all(&backup_dir);
 }
@@ -263,6 +268,87 @@ fn tra157_2_legacy_plaintext_attestation_keys_stay_out_of_backups() {
     let _ = fs::remove_dir_all(&data_dir);
     let _ = fs::remove_dir_all(&backup_dir);
     let _ = fs::remove_dir_all(&backup_dir2);
+}
+
+/// Legacy plaintext key files left on disk through the TDE upgrade (nothing removed by hand):
+/// `rotate_encryption_key` must delete `kms/attestation.key`, replace `kms/attestation_pq.key`
+/// with its sealed copy, and leave no file under `<data_dir>` holding either key's bytes.
+#[test]
+fn tra157_2_tde_upgrade_seals_legacy_key_files_left_on_disk() {
+    let data_dir = temp_dir("legacy-att-upgrade");
+    let kms = data_dir.join("kms");
+    fs::create_dir_all(&kms).unwrap();
+
+    let hmac_key: Vec<u8> = (0..32u8).map(|i| 0x5D ^ i.wrapping_mul(23)).collect();
+    let ed_seed: [u8; 32] = std::array::from_fn(|i| 0x91 ^ (i as u8).wrapping_mul(17));
+    let ml_seed: [u8; 32] = std::array::from_fn(|i| 0x3C ^ (i as u8).wrapping_mul(37));
+    let pq_secret = HybridPqSigningKey::from_seeds(ed_seed, ml_seed).to_bytes();
+    let mut legacy_pq_file = b"TPQK01".to_vec();
+    legacy_pq_file.extend_from_slice(&pq_secret);
+    fs::write(kms.join("attestation.key"), &hmac_key).unwrap();
+    fs::write(kms.join("attestation_pq.key"), &legacy_pq_file).unwrap();
+
+    let db = TrajectDb::open(DbConfig::new(&data_dir)).unwrap();
+    let tid = TraceId::new_random();
+    let now = now_unix_nanos();
+    db.ingest_spans(vec![Span {
+        trace_id: tid,
+        span_id: SpanId::new_random(),
+        kind: SpanKind::Llm,
+        name: "legacy-upgrade-target".into(),
+        start_ns: now,
+        end_ns: now + 100,
+        status: SpanStatus::Ok,
+        ..Span::default()
+    }])
+    .unwrap();
+    db.flush().unwrap();
+    let proof_json = db
+        .prove_trace(&tid.to_hex(), "default")
+        .unwrap()
+        .to_json_value()
+        .to_canonical_string();
+    let ver = db.verify_proof_json(&proof_json).unwrap();
+    assert_eq!(ver.get("valid").and_then(|v| v.as_bool()), Some(true));
+
+    // Without a KeyRing, open only reads the legacy files; both are still on disk unchanged.
+    assert_eq!(fs::read(kms.join("attestation.key")).unwrap(), hmac_key);
+    assert_eq!(fs::read(kms.join("attestation_pq.key")).unwrap(), legacy_pq_file);
+
+    let master = [0x4Eu8; 32];
+    db.rotate_encryption_key(1, master).unwrap();
+    assert!(kms.join("attestation.tae2").exists());
+    assert!(
+        !kms.join("attestation.key").exists(),
+        "the TDE upgrade must delete the plaintext kms/attestation.key"
+    );
+    assert!(
+        is_aead_envelope(&fs::read(kms.join("attestation_pq.key")).unwrap()),
+        "the TDE upgrade must replace the plaintext kms/attestation_pq.key with a sealed copy"
+    );
+    // Close first so no background writer races the directory walk.
+    drop(db);
+    assert_no_file_contains(&data_dir, &hmac_key, "legacy HMAC attestation key");
+    assert_no_file_contains(&data_dir, &ed_seed, "legacy PQ signing key (Ed25519 seed)");
+    assert_no_file_contains(
+        &data_dir,
+        &pq_secret[32..96],
+        "legacy PQ signing key (ML-DSA-65 part)",
+    );
+    assert_no_file_contains(&data_dir, b"TPQK01", "plaintext PQ signing-key header");
+
+    let mut cfg = DbConfig::new(&data_dir);
+    cfg.key_ring = Some(KeyRing::new(1, master));
+    let reopened = TrajectDb::open(cfg).unwrap();
+    let ver = reopened.verify_proof_json(&proof_json).unwrap();
+    assert_eq!(
+        ver.get("valid").and_then(|v| v.as_bool()),
+        Some(true),
+        "a receipt signed with the legacy keys must verify after the in-place TDE upgrade"
+    );
+    drop(reopened);
+
+    let _ = fs::remove_dir_all(&data_dir);
 }
 
 #[test]

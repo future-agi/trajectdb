@@ -413,3 +413,189 @@ fn tra134_durable_restore_intent_resumes_on_open_and_retry() {
         }));
     }
 }
+
+#[test]
+fn tra242_catalog_deltas_survive_backup_and_new_ddl_after_restore() {
+    for tde in [false, true] {
+        for checkpoint in [false, true] {
+            eprintln!("checking catalog backup tde={tde} checkpoint={checkpoint}");
+            check_catalog_backup(tde, checkpoint);
+        }
+    }
+}
+
+fn check_catalog_backup(tde: bool, checkpoint: bool) {
+    use trajectdb::{codec::json, crypto::aead::is_aead_envelope, storage::backup::create_backup};
+
+    let root = Temp::new();
+    let data = root.0.join("db");
+    let backup = root.0.join("backup");
+    let restored = root.0.join("restored");
+    let open = |path: &Path| {
+        let mut cfg = DbConfig::new(path);
+        if tde {
+            cfg.key_ring = Some(KeyRing::new(1, [67; 32]));
+        }
+        TrajectDb::open(cfg).unwrap()
+    };
+    let db = open(&data);
+    let create_view = |db: &TrajectDb, name: &str| {
+        db.query(&format!("CREATE MATERIALIZED VIEW {name} ENGINE = AggregatingMergeTree() ORDER BY model AS SELECT model,countState() AS n FROM spans GROUP BY model")).unwrap();
+    };
+    for name in ["base_t", "old_t", "dropped_t"] {
+        db.query(&format!(
+            "CREATE TABLE {name} (id UInt64) ENGINE = MergeTree ORDER BY id"
+        ))
+        .unwrap();
+    }
+    db.query("INSERT INTO old_t VALUES (7)").unwrap();
+    db.query("RENAME TABLE old_t TO kept_t").unwrap();
+    db.query("ALTER TABLE kept_t ADD COLUMN note String")
+        .unwrap();
+    db.query("DROP TABLE dropped_t").unwrap();
+    for name in ["base_v", "kept_v", "dropped_v"] {
+        create_view(&db, name);
+    }
+    db.query("DROP MATERIALIZED VIEW dropped_v").unwrap();
+    let event = || Span {
+        model: "demo".into(),
+        ..span()
+    };
+    db.ingest_spans(vec![event()]).unwrap();
+    let tables = db.custom_tables().list_tables().unwrap();
+    let views = db.mv_catalog().list_mvs().unwrap();
+    // (delta directory, checkpoint file, checkpoint AAD, list key, names in the checkpoint)
+    let catalogs = [
+        (
+            "custom_tables",
+            "custom_tables/catalog.json",
+            b"ct:catalog:v1".as_slice(),
+            "tables",
+            ["base_t", "kept_t"],
+        ),
+        (
+            "mv_states",
+            "mv_catalog.json",
+            b"trajectdb:mv:catalog".as_slice(),
+            "views",
+            ["base_v", "kept_v"],
+        ),
+    ];
+    let deltas = |path: &Path| {
+        let mut files = std::collections::BTreeMap::new();
+        for entry in fs::read_dir(path).unwrap() {
+            let file = entry.unwrap().path();
+            if file.extension().is_some_and(|ext| ext == "ddl") {
+                let bytes = fs::read(&file).unwrap();
+                assert_eq!(is_aead_envelope(&bytes), tde);
+                files.insert(
+                    file.file_name().unwrap().to_str().unwrap().to_owned(),
+                    bytes,
+                );
+            }
+        }
+        files
+    };
+    // Delta records are named `<kind>-<seq:020>-<digest>.ddl`.
+    let latest = |files: &std::collections::BTreeMap<String, Vec<u8>>| {
+        files
+            .keys()
+            .map(|name| name.split('-').nth(1).unwrap().parse::<u64>().unwrap())
+            .max()
+            .unwrap()
+    };
+    let source = catalogs.map(|(dir, ..)| deltas(&data.join(dir)));
+    assert!(source.iter().all(|files| !files.is_empty()));
+    if checkpoint {
+        // `backup_to` flushes the view catalog for readers that predate the
+        // delta records and checkpoints the table catalog under its snapshot
+        // lock. Both logs are reclaimed once their checkpoints cover them.
+        db.backup_to(&backup).unwrap();
+    } else {
+        // Capture the genuine pre-checkpoint representation on a stopped
+        // database. Every pending record is required for a correct restore.
+        drop(db);
+        create_backup(&data, &backup).unwrap();
+    }
+    TrajectDb::verify_backup(&backup).unwrap();
+    for ((dir, catalog, aad, kind, expected), records) in catalogs.iter().zip(&source) {
+        let files = deltas(&backup.join(dir));
+        let bytes = fs::read(backup.join(catalog)).unwrap();
+        assert_eq!(is_aead_envelope(&bytes), tde);
+        if checkpoint {
+            assert!(
+                files.is_empty(),
+                "covered {kind} records were not reclaimed"
+            );
+            let plain = if tde {
+                KeyRing::new(1, [67; 32]).decrypt(aad, &bytes).unwrap()
+            } else {
+                bytes
+            };
+            let doc = json::parse(std::str::from_utf8(&plain).unwrap()).unwrap();
+            assert_eq!(
+                doc.get("catalog_seq").unwrap().as_u64(),
+                Some(latest(records))
+            );
+            let names = doc
+                .get(kind)
+                .unwrap()
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|row| row.get("name").unwrap().as_str().unwrap())
+                .collect::<Vec<_>>();
+            assert_eq!(names, *expected);
+        } else {
+            assert!(!files.is_empty());
+            assert_eq!(&files, records, "missing or changed {kind} records");
+            assert_eq!(bytes, fs::read(data.join(catalog)).unwrap());
+        }
+    }
+    TrajectDb::restore_from_backup(&backup, &restored).unwrap();
+    let restored_db = open(&restored);
+    assert_eq!(restored_db.custom_tables().list_tables().unwrap(), tables);
+    assert_eq!(restored_db.mv_catalog().list_mvs().unwrap(), views);
+    assert_eq!(
+        restored_db.query("SELECT id FROM kept_t").unwrap().rows[0][0].as_u64(),
+        Some(7)
+    );
+    assert!(
+        restored_db
+            .custom_tables()
+            .describe_table("kept_t")
+            .unwrap()
+            .columns
+            .iter()
+            .any(|c| c.name == "note")
+    );
+    let view_count = |db: &TrajectDb, name: &str| {
+        let rows = db.mv_catalog().query_mv_rows(name).unwrap();
+        assert_eq!(rows.len(), 1, "{name}");
+        rows[0].values["n"].as_u64().unwrap()
+    };
+    assert_eq!(view_count(&restored_db, "kept_v"), 1);
+    restored_db.query("RENAME TABLE kept_t TO final_t").unwrap();
+    create_view(&restored_db, "later_v");
+    // New DDL after restore continues each sequence past the restored records.
+    for ((dir, ..), previous) in catalogs.iter().zip(&source) {
+        assert!(latest(&deltas(&restored.join(dir))) > latest(previous));
+    }
+    restored_db.ingest_spans(vec![event()]).unwrap();
+    drop(restored_db);
+    let reopened = open(&restored);
+    assert_eq!(count(&reopened, "final_t"), 1);
+    assert_eq!(view_count(&reopened, "kept_v"), 2);
+    assert_eq!(view_count(&reopened, "later_v"), 1);
+    assert!(reopened.custom_tables().describe_table("kept_t").is_err());
+    assert!(reopened.custom_tables().describe_table("old_t").is_err());
+    assert!(
+        reopened
+            .custom_tables()
+            .describe_table("dropped_t")
+            .is_err()
+    );
+    assert_eq!(reopened.mv_catalog().list_mvs().unwrap().len(), 3);
+    assert!(reopened.mv_catalog().get_mv("later_v").unwrap().is_some());
+    assert!(reopened.mv_catalog().get_mv("dropped_v").unwrap().is_none());
+}

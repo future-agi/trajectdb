@@ -222,6 +222,10 @@ pub fn cmp_sort_keys(a: &[JsonValue], b: &[JsonValue], specs: &[SpillSortSpec]) 
 pub struct SpillDir {
     path: PathBuf,
     created: bool,
+    // Stateless pods can share a cache directory. Hold a kernel lease on this
+    // scan's directory so an opener can tell it apart from a crashed scan.
+    #[cfg(unix)]
+    _lease: Option<File>,
     key_ring: Option<KeyRing>,
 }
 
@@ -247,6 +251,8 @@ impl SpillDir {
         Self {
             path,
             created: false,
+            #[cfg(unix)]
+            _lease: None,
             key_ring: None,
         }
     }
@@ -289,12 +295,50 @@ impl SpillDir {
         removed
     }
 
+    /// A stateless cache directory has no exclusive database lock and can be shared. Remove only
+    /// `q_<pid>_<seq>_<ts>` scan directories whose creator no longer holds its lease. Encrypted
+    /// `SecureSpillDir` names never match. An empty cache path is skipped, as for segment files.
+    #[cfg(unix)]
+    pub(crate) fn sweep_inactive_dirs(cache: &Path) {
+        if cache.as_os_str().is_empty() {
+            return;
+        }
+        let Ok(entries) = fs::read_dir(cache.join(".spill")) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                continue;
+            }
+            let name = entry.file_name();
+            let Some(suffix) = name.to_str().and_then(|s| s.strip_prefix("q_")) else {
+                continue;
+            };
+            if suffix.split('_').count() != 3 || !suffix.split('_').all(|v| v.parse::<u64>().is_ok()) {
+                continue;
+            }
+            let path = entry.path();
+            // A creator may still be between mkdir and flock. A nonempty scan
+            // directory has already taken its lease at least once.
+            if fs::read_dir(&path).is_ok_and(|mut files| files.next().is_some())
+                && let Ok(dir) = File::open(&path)
+                && crate::storage::backup::try_flock_exclusive(&dir).is_ok()
+            {
+                let _ = fs::remove_dir_all(&path);
+            }
+        }
+    }
+
     pub fn ensure_created(&mut self) -> Result<&Path> {
         if !self.created {
             fs::create_dir_all(&self.path)?;
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
+                // Lease the directory before any spill file exists in it.
+                let dir = File::open(&self.path)?;
+                crate::storage::backup::try_flock_exclusive(&dir)?;
+                self._lease = Some(dir);
                 if let Some(parent) = self.path.parent() {
                     let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
                 }
@@ -419,7 +463,7 @@ pub(crate) fn estimate_json_bytes(v: &JsonValue) -> usize {
     }
 }
 
-fn write_spill_frame<W: Write>(
+pub(crate) fn write_spill_frame<W: Write>(
     w: &mut W,
     raw_payload: &[u8],
     key_ring: Option<&KeyRing>,
@@ -453,7 +497,7 @@ fn write_spill_frame<W: Write>(
     Ok(12 + stored.len() as u64)
 }
 
-fn read_spill_frame<R: Read>(
+pub(crate) fn read_spill_frame<R: Read>(
     r: &mut R,
     key_ring: Option<&KeyRing>,
     aad: &[u8],

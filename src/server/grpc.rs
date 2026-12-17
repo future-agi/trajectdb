@@ -8369,7 +8369,7 @@ fn execute_rl_rollout_forest_flight(
     };
     let mut spans = db.scan_spans_bounded(&scan_filter)?;
     if db.is_stateless_s3() {
-        merkle_handle.index_inline_prompts(&mut spans);
+        merkle_handle.index_inline_prompts(&mut spans, query.hydrate_top_k > 0);
     }
 
     // 3. Build MerkleRolloutForest with ZERO payload chunk reads (unless hydrate_top_k > 0)
@@ -12306,6 +12306,7 @@ mod tests {
             (DbError::QueryParse("syntax".into()), 3),
             (DbError::PermissionDenied("write denied".into()), 7),
             (DbError::PayloadTooLarge("oversized".into()), 8),
+            (DbError::Conflict("write conflict".into()), 10),
             (DbError::Corruption("bad checksum".into()), 13),
             (DbError::Codec("encoding failed".into()), 13),
             (DbError::QueryExec("role lookup failed".into()), 13),

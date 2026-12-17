@@ -208,7 +208,11 @@ fn tra276_rejects_unsupported_clauses_qualifiers_and_functions_at_create() {
         .expect("query base spans");
     assert_eq!(mv_ok.rows.len(), base_ok.rows.len());
     assert_eq!(mv_ok.rows.len(), 2);
-    for (mr, br) in mv_ok.rows.iter().zip(base_ok.rows.iter()) {
+    // Hour buckets: spans 1-2 fall in the 10:00 hour, span 3 (10:00 + 3700 s) in the 11:00 hour.
+    let expected_h = [base_ns as i64, (base_ns + 3_600_000_000_000) as i64];
+    for ((mr, br), want_h) in mv_ok.rows.iter().zip(base_ok.rows.iter()).zip(expected_h) {
+        assert_eq!(mr[0].as_i64(), Some(want_h), "MV hour bucket, got {:?}", mv_ok.rows);
+        assert_eq!(br[0].as_i64(), Some(want_h), "base hour bucket, got {:?}", base_ok.rows);
         assert_eq!(mr[1], br[1]);
         assert_eq!(mr[2], br[2]);
     }
@@ -221,4 +225,167 @@ fn tra276_rejects_unsupported_clauses_qualifiers_and_functions_at_create() {
     assert_eq!(mv_team.rows[0][1], JsonValue::Int(1));
     assert_eq!(mv_team.rows[1][0], JsonValue::String("search".into()));
     assert_eq!(mv_team.rows[1][1], JsonValue::Int(2));
+}
+
+/// Group keys and aggregate arguments that pass the function-name check but that the per-row
+/// view evaluator cannot compute used to put every row into one NULL group. CREATE must now
+/// refuse them and create nothing; computable keys must still match the base SELECT.
+#[test]
+fn tra276_rejects_group_keys_and_aggregate_args_the_view_cannot_compute() {
+    let dir = TempDirGuard::new("tdb_tra276_eval");
+    let db = TrajectDb::open(DbConfig::new(&dir.0)).expect("open db");
+
+    let rejected = [
+        (
+            "mv_isnull",
+            "SELECT isNull(model) AS b, countState() AS c FROM spans GROUP BY b",
+            "isnull",
+        ),
+        (
+            "mv_cmp",
+            "SELECT cost_usd > 1 AS b, countState() AS c FROM spans GROUP BY b",
+            "cost_usd > 1",
+        ),
+        (
+            "mv_cast",
+            "SELECT CAST(status AS String) AS b, countState() AS c FROM spans GROUP BY b",
+            "cast",
+        ),
+        (
+            "mv_ornull",
+            "SELECT toInt64OrNull(model) AS b, countState() AS c FROM spans GROUP BY b",
+            "toint64ornull",
+        ),
+        (
+            "mv_nested_attr",
+            "SELECT coalesce(attributes['team'], 'none') AS b, countState() AS c FROM spans GROUP BY b",
+            "attributes",
+        ),
+        (
+            "mv_if_and",
+            "SELECT if(cost_usd > 1 AND model = 'gpt-4o', 'a', 'b') AS b, countState() AS c \
+             FROM spans GROUP BY b",
+            " and ",
+        ),
+        (
+            "mv_if_str_cmp",
+            "SELECT if(model > 'm', 'a', 'b') AS b, countState() AS c FROM spans GROUP BY b",
+            "numeric literal",
+        ),
+        (
+            "mv_if_col_cmp",
+            "SELECT if(input_tokens > output_tokens, 'a', 'b') AS b, countState() AS c \
+             FROM spans GROUP BY b",
+            "numeric literal",
+        ),
+        (
+            "mv_gb_isnull",
+            "SELECT countState() AS c FROM spans GROUP BY isNull(model)",
+            "isnull",
+        ),
+        (
+            "mv_agg_isnotnull",
+            "SELECT model, sumState(isNotNull(model)) AS c FROM spans GROUP BY model",
+            "isnotnull",
+        ),
+        (
+            "mv_agg_mod",
+            "SELECT model, sumState(cost_usd % 2) AS c FROM spans GROUP BY model",
+            "%",
+        ),
+        (
+            "mv_gb_foreign_q",
+            "SELECT team, countState() AS c FROM spans GROUP BY x.team",
+            "qualifier 'x'",
+        ),
+    ];
+    for (name, body, needle) in rejected {
+        let sql = format!("CREATE MATERIALIZED VIEW {name} TO {name}_t AS {body}");
+        let err = db
+            .query(&sql)
+            .expect_err(&format!("{name}: CREATE must fail for: {body}"));
+        assert!(
+            err.to_string().to_ascii_lowercase().contains(needle),
+            "{name}: error should name `{needle}`, got: {err}"
+        );
+        assert!(
+            db.mv_catalog().get_mv(name).unwrap().is_none(),
+            "{name}: a refused view must not be created"
+        );
+    }
+
+    // Positive control: an `if` on one comparison and `+ - * /` arithmetic are computed per row.
+    db.query(
+        "CREATE MATERIALIZED VIEW mv_if TO mv_if_t \
+         AS SELECT if(cost_usd > 1, 'big', 'small') AS b, countState() AS c, \
+         sumState(cost_usd * 2) AS s FROM spans GROUP BY b",
+    )
+    .expect("computable if() key and arithmetic argument must create");
+    // Positive control: a constant-array ARRAY JOIN counts every span once per array value.
+    db.query(
+        "CREATE MATERIALIZED VIEW mv_aj_const TO mv_aj_const_t \
+         AS SELECT k, countState() AS c FROM spans ARRAY JOIN ['a', 'b'] AS k GROUP BY k",
+    )
+    .expect("constant ARRAY JOIN MV must create");
+
+    let base_ns = 1_765_533_600_000_000_000u64; // 2025-12-12 10:00:00 UTC
+    let mut spans = vec![
+        make_span(11, "gpt-4o", "search", base_ns + 60_000_000_000),
+        make_span(12, "gpt-4o", "search", base_ns + 120_000_000_000),
+        make_span(13, "claude", "infra", base_ns + 180_000_000_000),
+    ];
+    for (span, cost) in spans.iter_mut().zip([2.5, 0.5, 3.0]) {
+        span.cost_usd = cost;
+    }
+    db.ingest_spans(spans).expect("ingest spans");
+
+    let mv_if = db
+        .query("SELECT b, countMerge(c), sumMerge(s) FROM mv_if_t GROUP BY b ORDER BY b")
+        .expect("query mv_if_t");
+    let base_if = db
+        .query(
+            "SELECT if(cost_usd > 1, 'big', 'small') AS b, count(), sum(cost_usd * 2) \
+             FROM spans GROUP BY b ORDER BY b",
+        )
+        .expect("query base if()");
+    assert_eq!(mv_if.rows.len(), 2, "got {:?}", mv_if.rows);
+    assert_eq!(mv_if.rows.len(), base_if.rows.len(), "base {:?}", base_if.rows);
+    assert_eq!(mv_if.rows[0][0], JsonValue::String("big".into()));
+    assert_eq!(mv_if.rows[0][1], JsonValue::Int(2));
+    assert_eq!(mv_if.rows[1][0], JsonValue::String("small".into()));
+    assert_eq!(mv_if.rows[1][1], JsonValue::Int(1));
+    for (mr, br) in mv_if.rows.iter().zip(base_if.rows.iter()) {
+        assert_eq!(mr[0], br[0]);
+        assert_eq!(mr[1], br[1]);
+        let (ms, bs) = (mr[2].as_f64().expect("MV sum"), br[2].as_f64().expect("base sum"));
+        assert!((ms - bs).abs() < 1e-9, "sum mismatch: MV {ms} vs base {bs}");
+    }
+    assert!((mv_if.rows[0][2].as_f64().unwrap() - 11.0).abs() < 1e-9);
+    assert!((mv_if.rows[1][2].as_f64().unwrap() - 1.0).abs() < 1e-9);
+
+    let span_count = db
+        .query("SELECT count() FROM spans")
+        .expect("count spans")
+        .rows[0][0]
+        .as_i64();
+    assert_eq!(span_count, Some(3));
+    let mv_aj = db
+        .query("SELECT k, countMerge(c) FROM mv_aj_const_t GROUP BY k ORDER BY k")
+        .expect("query mv_aj_const_t");
+    assert_eq!(
+        mv_aj.rows,
+        vec![
+            vec![JsonValue::String("a".into()), JsonValue::Int(3)],
+            vec![JsonValue::String("b".into()), JsonValue::Int(3)],
+        ],
+        "each span counts once per constant ARRAY JOIN value"
+    );
+    // The view must also match its own body run as a plain SELECT over the base table.
+    let base_aj = db
+        .query("SELECT k, count() FROM spans ARRAY JOIN ['a', 'b'] AS k GROUP BY k ORDER BY k")
+        .expect("query base constant ARRAY JOIN");
+    assert_eq!(
+        mv_aj.rows, base_aj.rows,
+        "constant ARRAY JOIN view must equal its base SELECT"
+    );
 }

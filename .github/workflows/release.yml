@@ -19,11 +19,16 @@ jobs:
   ci-gate:
     name: Release Quality Gate (Clippy, Full Tests & Edge Tests)
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    # Same test step as ci.yml (full nextest suite with live PostgreSQL), plus the
+    # edge-feature lib tests.
+    timeout-minutes: 150
+    permissions:
+      contents: read
     env:
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_PROFILE_TEST_DEBUG: "0"
       CARGO_INCREMENTAL: "0"
+      RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
     steps:
       - name: Free runner disk space
         run: |
@@ -34,8 +39,33 @@ jobs:
         with:
           components: clippy, rustfmt
       - uses: Swatinem/rust-cache@v2
-      - name: Install PostgreSQL client (for live psql TLS tests)
-        run: sudo apt-get update && sudo apt-get install -y postgresql-client
+      - name: Add swap for the test build
+        # Same as ci.yml: the runner (about 7.7 GiB RAM) runs out of memory compiling the
+        # crate in test mode without extra swap.
+        run: |
+          sudo swapoff -a || true
+          sudo fallocate -l 8G /mnt/tdb-swapfile
+          sudo chmod 600 /mnt/tdb-swapfile
+          sudo mkswap /mnt/tdb-swapfile
+          sudo swapon /mnt/tdb-swapfile
+          free -h
+          df -h /
+      - name: Install PostgreSQL 17 server & client and lld linker
+        # Same as ci.yml: the live CDC tests start their own PostgreSQL with initdb and
+        # pg_ctl, so the release gate needs the server, not only the client.
+        run: |
+          sudo apt-get update && sudo apt-get install -y postgresql-common
+          sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
+          sudo apt-get install -y postgresql-17 postgresql-client-17 lld
+          sudo systemctl stop postgresql || true
+          PG_BIN=/usr/lib/postgresql/17/bin
+          echo "$PG_BIN" >> "$GITHUB_PATH"
+          echo "PG_BIN_DIR=$PG_BIN" >> "$GITHUB_ENV"
+          "$PG_BIN/postgres" --version
+          "$PG_BIN/initdb" --version
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
       - uses: astral-sh/setup-uv@v7
       - name: Pre-warm clickhouse-driver + lz4 + clickhouse-cityhash
         run: uv run --with clickhouse-driver --with lz4 --with clickhouse-cityhash python3 -c "import clickhouse_driver, lz4, clickhouse_cityhash"
@@ -44,14 +74,21 @@ jobs:
       - name: Clippy (-D warnings)
         run: cargo clippy --locked --all-targets -- -D warnings
       - name: Full Test Suite (Unit + DST + Fuzz + E2E)
-        run: cargo test --locked --all-targets
+        # Same command and environment as ci.yml, so a release passes exactly what CI passes.
+        env:
+          TDB_REQUIRE_LIVE_PG: "1"
+          CARGO_BUILD_JOBS: "2"
+        run: cargo nextest run --locked --all-targets --no-fail-fast
+      - name: Rust Doctests
+        run: cargo test --locked --doc
       - name: Edge Feature Test Suite
         run: cargo test --locked --lib --no-default-features --features edge
 
   build-binaries:
     name: Release Binaries (${{ matrix.target }})
     needs: [ci-gate]
-    timeout-minutes: 60
+    # A cold release build took about 31 minutes on CI's runner, plus a release-mode test build.
+    timeout-minutes: 120
     env:
       CARGO_PROFILE_RELEASE_DEBUG: "0"
       CARGO_INCREMENTAL: "0"
@@ -62,17 +99,28 @@ jobs:
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
             platform: linux-amd64
+            archive_ext: tar.gz
           - os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
             platform: linux-arm64
+            archive_ext: tar.gz
           - os: macos-latest
             target: aarch64-apple-darwin
             platform: darwin-arm64
+            archive_ext: tar.gz
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            platform: windows-amd64
+            archive_ext: zip
     runs-on: ${{ matrix.os }}
     steps:
       - name: Free runner disk space
         if: runner.os == 'Linux'
         run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc
+      - name: Allow long paths in git
+        # Some committed benchmark result files have paths longer than 260 characters.
+        if: runner.os == 'Windows'
+        run: git config --system core.longpaths true
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -83,6 +131,12 @@ jobs:
       - name: Build full trajectdb release binary
         run: cargo build --locked --release --target ${{ matrix.target }} --bin trajectdb
       - name: Security, durability & CLI regression gate
+        # Not run on Windows: tests/e2e_perf_compliance_sdk_regressions.rs starts `bash` on
+        # scripts/build_edge_targets.sh, imports the TypeScript SDK through a symlink it creates
+        # only on Unix, and runs python3 checks, so the filtered set does not run there. The
+        # Windows leg still builds, runs --version and ships both binaries, and ci.yml runs
+        # Windows clippy, unit tests and a serve smoke test on pushes and pull requests to main.
+        if: runner.os != 'Windows'
         run: |
           cargo test --test suite_security --locked --release --target ${{ matrix.target }} -- e2e_security_durability_cli:: e2e_perf_compliance_sdk_regressions::
       - name: Build compact trajectdb-edge CLI (--profile edge)
@@ -101,36 +155,61 @@ jobs:
             fi
           }
 
-          FULL_ARCHIVE="trajectdb-${{ github.ref_name }}-${{ matrix.platform }}.tar.gz"
-          EDGE_ARCHIVE="trajectdb-edge-${{ github.ref_name }}-${{ matrix.platform }}.tar.gz"
+          FULL_ARCHIVE="trajectdb-${{ github.ref_name }}-${{ matrix.platform }}.${{ matrix.archive_ext }}"
+          EDGE_ARCHIVE="trajectdb-edge-${{ github.ref_name }}-${{ matrix.platform }}.${{ matrix.archive_ext }}"
+          EXE=""
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            EXE=".exe"
+          fi
 
           mkdir -p dist-full dist-edge
-          cp "target/${{ matrix.target }}/release/trajectdb" dist-full/trajectdb
-          cp "target/${{ matrix.target }}/edge/trajectdb-edge" dist-edge/trajectdb-edge
+          cp "target/${{ matrix.target }}/release/trajectdb${EXE}" "dist-full/trajectdb${EXE}"
+          cp "target/${{ matrix.target }}/edge/trajectdb-edge${EXE}" "dist-edge/trajectdb-edge${EXE}"
 
-          ./dist-full/trajectdb --version
-          ./dist-edge/trajectdb-edge --version
+          "./dist-full/trajectdb${EXE}" --version
+          "./dist-edge/trajectdb-edge${EXE}" --version
 
-          tar -czf "$FULL_ARCHIVE" -C dist-full trajectdb
-          tar -czf "$EDGE_ARCHIVE" -C dist-edge trajectdb-edge
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            # Git Bash has no zip command; 7-Zip is on the Windows runner PATH. Each zip holds
+            # the bare .exe at its root, as each tar.gz holds the bare binary.
+            (cd dist-full && 7z a -tzip "../${FULL_ARCHIVE}" "trajectdb${EXE}")
+            (cd dist-edge && 7z a -tzip "../${EDGE_ARCHIVE}" "trajectdb-edge${EXE}")
+            # Git Bash sha256sum may print '*' before the name (binary mode). Write the same
+            # "<hash>  <name>" line as the other platforms, with LF. github-release checks
+            # every line again with `sha256sum -c SHA256SUMS.txt` on Linux.
+            for archive in "$FULL_ARCHIVE" "$EDGE_ARCHIVE"; do
+              hash="$(sha256sum "$archive" | cut -d' ' -f1)"
+              case "$hash" in
+                *[!0-9a-f]*|"") echo "ERROR: unexpected sha256sum output for $archive: $hash" >&2; exit 1 ;;
+              esac
+              if [ "${#hash}" -ne 64 ]; then
+                echo "ERROR: unexpected sha256 length for $archive: $hash" >&2
+                exit 1
+              fi
+              printf '%s  %s\n' "$hash" "$archive" > "${archive}.sha256"
+            done
+          else
+            tar -czf "$FULL_ARCHIVE" -C dist-full trajectdb
+            tar -czf "$EDGE_ARCHIVE" -C dist-edge trajectdb-edge
 
-          sha256_file "$FULL_ARCHIVE" > "${FULL_ARCHIVE}.sha256"
-          sha256_file "$EDGE_ARCHIVE" > "${EDGE_ARCHIVE}.sha256"
+            sha256_file "$FULL_ARCHIVE" > "${FULL_ARCHIVE}.sha256"
+            sha256_file "$EDGE_ARCHIVE" > "${EDGE_ARCHIVE}.sha256"
+          fi
           ls -lh "$FULL_ARCHIVE" "$EDGE_ARCHIVE"
       - name: Attest SLSA build provenance
         uses: actions/attest-build-provenance@v4
         with:
           subject-path: |
-            trajectdb-${{ github.ref_name }}-${{ matrix.platform }}.tar.gz
-            trajectdb-edge-${{ github.ref_name }}-${{ matrix.platform }}.tar.gz
+            trajectdb-${{ github.ref_name }}-${{ matrix.platform }}.${{ matrix.archive_ext }}
+            trajectdb-edge-${{ github.ref_name }}-${{ matrix.platform }}.${{ matrix.archive_ext }}
       - uses: actions/upload-artifact@v7
         with:
           name: release-${{ matrix.target }}
           path: |
-            trajectdb-${{ github.ref_name }}-${{ matrix.platform }}.tar.gz
-            trajectdb-${{ github.ref_name }}-${{ matrix.platform }}.tar.gz.sha256
-            trajectdb-edge-${{ github.ref_name }}-${{ matrix.platform }}.tar.gz
-            trajectdb-edge-${{ github.ref_name }}-${{ matrix.platform }}.tar.gz.sha256
+            trajectdb-${{ github.ref_name }}-${{ matrix.platform }}.${{ matrix.archive_ext }}
+            trajectdb-${{ github.ref_name }}-${{ matrix.platform }}.${{ matrix.archive_ext }}.sha256
+            trajectdb-edge-${{ github.ref_name }}-${{ matrix.platform }}.${{ matrix.archive_ext }}
+            trajectdb-edge-${{ github.ref_name }}-${{ matrix.platform }}.${{ matrix.archive_ext }}.sha256
 
   build-edge-wasm:
     name: Edge WebAssembly (wasm32-unknown-unknown)

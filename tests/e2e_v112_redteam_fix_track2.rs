@@ -1192,6 +1192,225 @@ fn cold_reader_routes_logical_groups_not_pod_ordinals() {
     let _ = fs::remove_dir_all(dir);
 }
 
+/// TRA-196: a reader reply the coordinator discards (here one whose `X-TrajectDB-Served-Shard`
+/// names another shard) must give its bytes back to the shared fan-in budget before the writer
+/// fallback. The two discarded replies together fill the 1 MiB cap but for 8 bytes, so if their
+/// bytes stayed reserved the writer replies would push the query over the cap and it would fail
+/// with 413 instead of falling back.
+#[test]
+fn discarded_reader_replies_release_fanin_bytes_before_writer_fallback() {
+    // The coordinator's minimum fan-in cap, which is also the per-reply cap.
+    const FANIN_CAP: usize = 1024 * 1024;
+    const DISCARDED_REPLY_BYTES: usize = (FANIN_CAP - 8) / 2;
+
+    let dir = unique_temp_dir("fanin_release");
+    let db0 = TrajectDb::open(DbConfig::new(dir.join("s0"))).unwrap();
+    let db1 = TrajectDb::open(DbConfig::new(dir.join("s1"))).unwrap();
+    let mut expected = Vec::new();
+    for (idx, db) in [&db0, &db1].into_iter().enumerate() {
+        let (tid, sid) = (TraceId::new_random(), SpanId::new_random());
+        expected.push((tid.to_hex(), sid.to_hex()));
+        db.ingest_spans(vec![make_span(tid, sid, "gpt-4o", idx as u64)]).unwrap();
+    }
+    expected.sort();
+    let srv0 = spawn_server_with_config(db0.clone(), HttpServerConfig::new("127.0.0.1:0")).unwrap();
+    let srv1 = spawn_server_with_config(db1.clone(), HttpServerConfig::new("127.0.0.1:0")).unwrap();
+    let mut ring = ConsistentHashRing::new(16);
+    ring.add_shard(0, vec![format!("http://{}", srv0.addr)]);
+    ring.add_shard(1, vec![format!("http://{}", srv1.addr)]);
+
+    let reader_queries = Arc::new(AtomicUsize::new(0));
+    let reader_queries_c = reader_queries.clone();
+    let mock_reader = MockHttpServer::spawn(move |_method, path, _hdrs, _body| {
+        if path == "/readyz" {
+            return (200, vec![], r#"{"ready":true}"#.into());
+        }
+        reader_queries_c.fetch_add(1, Ordering::Relaxed);
+        (
+            200,
+            vec![("X-TrajectDB-Served-Shard".into(), "9".into())],
+            "x".repeat(DISCARDED_REPLY_BYTES),
+        )
+    });
+
+    let mut cfg = CoordinatorConfig::new("127.0.0.1:0")
+        .with_read_routing_policy(ReadRoutingPolicy::PreferReaders)
+        .with_reader_pool(vec![format!("http://{}", mock_reader.addr)]);
+    cfg.max_fanin_bytes = FANIN_CAP;
+    let coord = spawn_coordinator_with_config(ring, cfg).unwrap();
+    let (code, body) = http_req(
+        &coord.addr,
+        "POST",
+        "/api/v1/query",
+        &[("Content-Type", "application/json")],
+        r#"{"query":"SELECT trace_id, span_id FROM spans"}"#,
+    );
+    assert_eq!(
+        code, 200,
+        "discarded reader replies must not count against the fan-in cap: {body}"
+    );
+    let result = json::parse(&body).unwrap();
+    let mut pairs: Vec<_> = result
+        .get("rows")
+        .unwrap()
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| {
+            (
+                row.get("trace_id").unwrap().as_str().unwrap().to_owned(),
+                row.get("span_id").unwrap().as_str().unwrap().to_owned(),
+            )
+        })
+        .collect();
+    pairs.sort();
+    assert_eq!(pairs, expected);
+    assert!(
+        reader_queries.load(Ordering::Relaxed) >= 2,
+        "each shard must try the reader before falling back"
+    );
+    assert_eq!(coord.state().reader_routed_queries.load(Ordering::Relaxed), 0);
+    assert_eq!(coord.state().reader_fallback_queries.load(Ordering::Relaxed), 2);
+
+    coord.stop();
+    mock_reader.stop();
+    srv0.stop();
+    srv1.stop();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// TRA-196: a reader that fails in the middle of its body must give back the fan-in bytes the
+/// coordinator reserved for that body. The mock reader declares a `Content-Length` just under
+/// half the 1 MiB cap, sends 16 bytes and closes. If the two partial reservations stayed
+/// charged, the writer replies would push the query over the cap and it would fail with 413
+/// instead of falling back.
+#[test]
+fn reader_failing_mid_body_releases_fanin_bytes_before_writer_fallback() {
+    // The coordinator's minimum fan-in cap, which is also the per-reply cap.
+    const FANIN_CAP: usize = 1024 * 1024;
+    const DECLARED_REPLY_BYTES: usize = (FANIN_CAP - 8) / 2;
+
+    let dir = unique_temp_dir("fanin_mid_body");
+    let db0 = TrajectDb::open(DbConfig::new(dir.join("s0"))).unwrap();
+    let db1 = TrajectDb::open(DbConfig::new(dir.join("s1"))).unwrap();
+    let mut expected = Vec::new();
+    for (idx, db) in [&db0, &db1].into_iter().enumerate() {
+        let (tid, sid) = (TraceId::new_random(), SpanId::new_random());
+        expected.push((tid.to_hex(), sid.to_hex()));
+        db.ingest_spans(vec![make_span(tid, sid, "gpt-4o", idx as u64)]).unwrap();
+    }
+    expected.sort();
+    let srv0 = spawn_server_with_config(db0.clone(), HttpServerConfig::new("127.0.0.1:0")).unwrap();
+    let srv1 = spawn_server_with_config(db1.clone(), HttpServerConfig::new("127.0.0.1:0")).unwrap();
+    let mut ring = ConsistentHashRing::new(16);
+    ring.add_shard(0, vec![format!("http://{}", srv0.addr)]);
+    ring.add_shard(1, vec![format!("http://{}", srv1.addr)]);
+
+    // A raw reader: `MockHttpServer` always sends a complete body.
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind truncating reader");
+    let reader_addr = listener.local_addr().unwrap().to_string();
+    listener.set_nonblocking(true).unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let reader_queries = Arc::new(AtomicUsize::new(0));
+    let (stop_c, reader_queries_c) = (stop.clone(), reader_queries.clone());
+    let reader = thread::spawn(move || {
+        while !stop_c.load(Ordering::Acquire) {
+            let mut stream = match listener.accept() {
+                Ok((stream, _)) => stream,
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(5));
+                    continue;
+                }
+                Err(_) => break,
+            };
+            let _ = stream.set_nonblocking(false);
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+            // Read the whole request first, so closing the socket sends FIN, not RST.
+            let mut request = BufReader::new(stream.try_clone().unwrap());
+            let mut request_line = String::new();
+            if request.read_line(&mut request_line).unwrap_or(0) == 0 {
+                continue;
+            }
+            let mut content_length = 0usize;
+            loop {
+                let mut line = String::new();
+                if request.read_line(&mut line).unwrap_or(0) == 0 || line.trim().is_empty() {
+                    break;
+                }
+                if let Some((k, v)) = line.split_once(':')
+                    && k.trim().eq_ignore_ascii_case("content-length")
+                {
+                    content_length = v.trim().parse().unwrap_or(0);
+                }
+            }
+            let mut body = vec![0u8; content_length];
+            let _ = request.read_exact(&mut body);
+            let reply = if request_line.contains("/readyz") {
+                let ready = r#"{"ready":true}"#;
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{ready}",
+                    ready.len()
+                )
+            } else {
+                reader_queries_c.fetch_add(1, Ordering::Relaxed);
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {DECLARED_REPLY_BYTES}\r\nConnection: close\r\n\r\n{}",
+                    "x".repeat(16)
+                )
+            };
+            let _ = stream.write_all(reply.as_bytes());
+            let _ = stream.flush();
+            let _ = stream.shutdown(std::net::Shutdown::Both);
+        }
+    });
+
+    let mut cfg = CoordinatorConfig::new("127.0.0.1:0")
+        .with_read_routing_policy(ReadRoutingPolicy::PreferReaders)
+        .with_reader_pool(vec![format!("http://{reader_addr}")]);
+    cfg.max_fanin_bytes = FANIN_CAP;
+    let coord = spawn_coordinator_with_config(ring, cfg).unwrap();
+    let (code, body) = http_req(
+        &coord.addr,
+        "POST",
+        "/api/v1/query",
+        &[("Content-Type", "application/json")],
+        r#"{"query":"SELECT trace_id, span_id FROM spans"}"#,
+    );
+    assert_eq!(
+        code, 200,
+        "a reader body that failed part way must not count against the fan-in cap: {body}"
+    );
+    let result = json::parse(&body).unwrap();
+    let mut pairs: Vec<_> = result
+        .get("rows")
+        .unwrap()
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| {
+            (
+                row.get("trace_id").unwrap().as_str().unwrap().to_owned(),
+                row.get("span_id").unwrap().as_str().unwrap().to_owned(),
+            )
+        })
+        .collect();
+    pairs.sort();
+    assert_eq!(pairs, expected);
+    assert!(
+        reader_queries.load(Ordering::Relaxed) >= 2,
+        "each shard must try the reader before falling back"
+    );
+    assert_eq!(coord.state().reader_routed_queries.load(Ordering::Relaxed), 0);
+    assert_eq!(coord.state().reader_fallback_queries.load(Ordering::Relaxed), 2);
+
+    coord.stop();
+    stop.store(true, Ordering::Release);
+    let _ = reader.join();
+    srv0.stop();
+    srv1.stop();
+    let _ = fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn rt2_p0_2_p0_6_p1_15_reader_target_shard_trace_header_and_policy_guards() {
     let dir = unique_temp_dir("coord_readers_p0");

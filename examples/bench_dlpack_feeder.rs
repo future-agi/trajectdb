@@ -1,6 +1,11 @@
 //! Reproducible Release Benchmark for TrajectDB v1.9.0 Track 4:
 //! Zero-Copy `ShmTensorRing` + `DLPack v1.0` vs Apache Arrow IPC Copy vs Parquet Copy vs JSON/NDJSON ETL.
 //!
+//! Each pipeline performs one complete round trip per batch on a single calling thread.
+//! Ring creation/open and fixture generation precede timing. Ring transfers use the default
+//! CRC32C setting. All pipelines also digest the decoded tensor payloads after each batch.
+//! Throughput is reported in decimal GB/s (10^9 bytes per second).
+//!
 //! Workloads:
 //! 1. **100,000 RLVR Rollouts × 256 Tokens** (`token_ids: [B, 256] i64`, `attention_mask: [B, 256] u8`,
 //!    `rewards: [B] f32`, `advantages: [B] f32`, `prompt_group_ids: [B] u64`, GRPO advantage normalized).
@@ -14,7 +19,6 @@ use std::env;
 use std::fmt::Write as FmtWrite;
 use std::fs;
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use arrow_array::array::{BinaryArray, UInt64Array};
@@ -146,7 +150,7 @@ impl PipelineMetrics {
     }
 
     fn gb_per_sec(&self) -> f64 {
-        (self.raw_bytes as f64) / (1024.0 * 1024.0 * 1024.0) / self.elapsed_secs
+        (self.raw_bytes as f64) / 1_000_000_000.0 / self.elapsed_secs
     }
 }
 
@@ -280,12 +284,10 @@ fn generate_vla_batches(count: usize, batch_size: usize) -> (Vec<PackedVlaBatch>
 }
 
 fn bench_rlvr_shm_dlpack(
-    batches: Arc<Vec<PackedRlvrBatch>>,
+    batches: &[PackedRlvrBatch],
     items: usize,
     raw_bytes: u64,
     ring_path: &PathBuf,
-    enable_crc32c: bool,
-    label: &'static str,
 ) -> PipelineMetrics {
     let max_slot_payload = batches
         .iter()
@@ -301,29 +303,23 @@ fn bench_rlvr_shm_dlpack(
         .unwrap_or(65_536);
 
     const RING_SLOTS: usize = 8;
-    let mut cfg = ShmRingConfig::new(RING_SLOTS, max_slot_payload);
-    cfg.enable_crc32c = enable_crc32c;
+    let cfg = ShmRingConfig::new(RING_SLOTS, max_slot_payload);
+    assert!(cfg.enable_crc32c, "default ring configuration changed");
     let mut prod = ShmTensorProducer::create(ring_path, cfg).unwrap();
     let mut cons = ShmTensorConsumer::open(ring_path).unwrap();
     let base = cons.base_addr();
     let end = base + cons.mapping_len();
 
-    // Pre-fault APFS/OS mmap pages with one ring cycle (steady-state training loop warmup).
-    if let Some(first) = batches.first() {
-        for _ in 0..RING_SLOTS {
-            prod.push_rlvr_batch(first, Duration::from_secs(10)).unwrap();
-            let b = cons.pop_batch(Duration::from_secs(10)).unwrap().unwrap();
-            drop(b);
-        }
-    }
-
-    let t0 = Instant::now();
     let mut latencies = Vec::with_capacity(batches.len());
     let mut parity_crc = 0u32;
-    for b in batches.iter() {
+    let t0 = Instant::now();
+    for input in batches {
         let bt = Instant::now();
-        prod.push_rlvr_batch(b, Duration::from_secs(30)).unwrap();
-        let batch = cons.pop_batch(Duration::from_secs(30)).unwrap().unwrap();
+        prod.push_rlvr_batch(input, Duration::from_secs(30)).unwrap();
+        let batch = cons
+            .pop_batch(Duration::from_secs(30))
+            .unwrap()
+            .expect("pushed batch");
         let t_tok = batch.get("token_ids").unwrap();
         let t_mask = batch.get("attention_mask").unwrap();
         let t_rew = batch.get("rewards").unwrap();
@@ -342,11 +338,18 @@ fn bench_rlvr_shm_dlpack(
         drop(batch);
         latencies.push(bt.elapsed().as_secs_f64() * 1e6);
     }
-    prod.close();
     let elapsed = t0.elapsed();
+    prod.close();
     let _ = fs::remove_file(ring_path);
 
-    PipelineMetrics::from_latencies(label, elapsed, items, raw_bytes, latencies, parity_crc)
+    PipelineMetrics::from_latencies(
+        "ShmTensorRing + DLPack (CRC32C on)",
+        elapsed,
+        items,
+        raw_bytes,
+        latencies,
+        parity_crc,
+    )
 }
 
 fn bench_rlvr_arrow_ipc(
@@ -557,12 +560,10 @@ fn bench_rlvr_ndjson_etl(
 }
 
 fn bench_vla_shm_dlpack(
-    batches: Arc<Vec<PackedVlaBatch>>,
+    batches: &[PackedVlaBatch],
     items: usize,
     raw_bytes: u64,
     ring_path: &PathBuf,
-    enable_crc32c: bool,
-    label: &'static str,
 ) -> PipelineMetrics {
     let max_slot_payload = batches
         .iter()
@@ -577,30 +578,23 @@ fn bench_vla_shm_dlpack(
         .unwrap_or(1024 * 1024);
 
     const RING_SLOTS: usize = 8;
-    let mut cfg = ShmRingConfig::new(RING_SLOTS, max_slot_payload);
-    cfg.enable_crc32c = enable_crc32c;
+    let cfg = ShmRingConfig::new(RING_SLOTS, max_slot_payload);
+    assert!(cfg.enable_crc32c, "default ring configuration changed");
     let mut prod = ShmTensorProducer::create(ring_path, cfg).unwrap();
     let mut cons = ShmTensorConsumer::open(ring_path).unwrap();
     let base = cons.base_addr();
     let end = base + cons.mapping_len();
 
-    // Pre-fault APFS/OS mmap pages with one ring cycle (steady-state training loop warmup).
-    if let Some(first) = batches.first() {
-        for _ in 0..RING_SLOTS {
-            prod.push_multimodal_batch(first, Duration::from_secs(10))
-                .unwrap();
-            let b = cons.pop_batch(Duration::from_secs(10)).unwrap().unwrap();
-            drop(b);
-        }
-    }
-
-    let t0 = Instant::now();
     let mut latencies = Vec::with_capacity(batches.len());
     let mut parity_crc = 0u32;
-    for b in batches.iter() {
+    let t0 = Instant::now();
+    for input in batches {
         let bt = Instant::now();
-        prod.push_multimodal_batch(b, Duration::from_secs(30)).unwrap();
-        let batch = cons.pop_batch(Duration::from_secs(30)).unwrap().unwrap();
+        prod.push_multimodal_batch(input, Duration::from_secs(30)).unwrap();
+        let batch = cons
+            .pop_batch(Duration::from_secs(30))
+            .unwrap()
+            .expect("pushed batch");
         let cam = batch.get("camera_rgb").unwrap();
         let lidar = batch.get("lidar_xyz").unwrap();
         let proprio = batch.get("proprio_state").unwrap();
@@ -617,11 +611,18 @@ fn bench_vla_shm_dlpack(
         drop(batch);
         latencies.push(bt.elapsed().as_secs_f64() * 1e6);
     }
-    prod.close();
     let elapsed = t0.elapsed();
+    prod.close();
     let _ = fs::remove_file(ring_path);
 
-    PipelineMetrics::from_latencies(label, elapsed, items, raw_bytes, latencies, parity_crc)
+    PipelineMetrics::from_latencies(
+        "ShmTensorRing + DLPack (CRC32C on)",
+        elapsed,
+        items,
+        raw_bytes,
+        latencies,
+        parity_crc,
+    )
 }
 
 fn bench_vla_arrow_ipc(
@@ -834,9 +835,9 @@ fn bench_vla_ndjson_etl(
     )
 }
 
-fn print_table(title: &str, item_label: &str, results: &[PipelineMetrics]) {
+fn print_table(title: &str, item_label: &str, results: &[PipelineMetrics; 4]) {
     println!("\n==========================================================================================================");
-    println!("  {title}");
+    println!("  {title} — 1 thread per pipeline, ring CRC32C on");
     println!("==========================================================================================================");
     println!(
         "{:<40} | {:>10} | {:>12} | {:>8} | {:>10} | {:>10} | {:>10}",
@@ -846,10 +847,11 @@ fn print_table(title: &str, item_label: &str, results: &[PipelineMetrics]) {
         "GB/s",
         "avg us/b",
         "p99 us/b",
-        "CRC32C"
+        "digest"
     );
     println!("{}", "-".repeat(114));
-    let expected_crc = results[0].parity_crc;
+    let [dlpack, arrow, parquet, ndjson] = results;
+    let expected_crc = dlpack.parity_crc;
     for m in results {
         assert_eq!(
             m.parity_crc, expected_crc,
@@ -867,18 +869,14 @@ fn print_table(title: &str, item_label: &str, results: &[PipelineMetrics]) {
             m.parity_crc
         );
     }
-    let dlpack = &results[0];
-    let arrow = &results[2];
-    let parquet = &results[3];
-    let ndjson = &results[4];
     println!("{}", "-".repeat(114));
     println!(
-        "  100% Bit-Exact Parity: PASS (all {} pipelines digest = 0x{expected_crc:08x}) | p50 DLPack (CRC on, 1T) = {:.1} us/batch",
+        "  Decoded payload digest matches (all {} pipelines CRC32C = 0x{expected_crc:08x}) | p50 DLPack = {:.1} us/batch",
         results.len(),
         dlpack.p50_us
     );
     println!(
-        "  Zero-Copy ShmTensorRing + DLPack (CRC on, 1T) Speedup: {:.2}x vs Arrow IPC | {:.2}x vs Parquet/Arrow | {:.2}x vs JSON/NDJSON",
+        "  DLPack throughput ratio (ring CRC32C on, 1 thread per pipeline): {:.2}x vs Arrow IPC | {:.2}x vs Parquet/Arrow | {:.2}x vs JSON/NDJSON",
         dlpack.gb_per_sec() / arrow.gb_per_sec(),
         dlpack.gb_per_sec() / parquet.gb_per_sec(),
         dlpack.gb_per_sec() / ndjson.gb_per_sec(),
@@ -900,76 +898,44 @@ fn main() {
     // ── Workload 1: 100,000 RLVR Rollouts ──
     let (rlvr_batches, rlvr_bytes) =
         generate_rlvr_batches(params.rlvr_count, params.rlvr_seq_len, params.rlvr_batch);
-    let rlvr_arc = Arc::new(rlvr_batches);
     let rlvr_ring = std::env::temp_dir().join(format!(
         "trajectdb_bench_rlvr_{}.shm",
         std::process::id()
     ));
 
-    let r_dlpack_crc = bench_rlvr_shm_dlpack(
-        Arc::clone(&rlvr_arc),
-        params.rlvr_count,
-        rlvr_bytes,
-        &rlvr_ring,
-        true,
-        "ShmTensorRing + DLPack (CRC on, 1T)",
-    );
-    let r_dlpack_raw = bench_rlvr_shm_dlpack(
-        Arc::clone(&rlvr_arc),
-        params.rlvr_count,
-        rlvr_bytes,
-        &rlvr_ring,
-        false,
-        "ShmTensorRing + DLPack (CRC off, 1T)",
-    );
-    let r_arrow = bench_rlvr_arrow_ipc(&rlvr_arc, params.rlvr_count, rlvr_bytes);
-    let r_parquet = bench_rlvr_parquet_copy(&rlvr_arc, params.rlvr_count, rlvr_bytes);
-    let r_json = bench_rlvr_ndjson_etl(&rlvr_arc, params.rlvr_count, rlvr_bytes);
+    let r_dlpack = bench_rlvr_shm_dlpack(&rlvr_batches, params.rlvr_count, rlvr_bytes, &rlvr_ring);
+    let r_arrow = bench_rlvr_arrow_ipc(&rlvr_batches, params.rlvr_count, rlvr_bytes);
+    let r_parquet = bench_rlvr_parquet_copy(&rlvr_batches, params.rlvr_count, rlvr_bytes);
+    let r_json = bench_rlvr_ndjson_etl(&rlvr_batches, params.rlvr_count, rlvr_bytes);
     print_table(
         &format!(
-            "RLVR Rollouts ({} rollouts x {} tokens, {:.1} MB raw tensors, 1-thread)",
+            "RLVR Rollouts ({} rollouts x {} tokens, {:.1} MiB raw tensors)",
             params.rlvr_count,
             params.rlvr_seq_len,
             (rlvr_bytes as f64) / (1024.0 * 1024.0)
         ),
         "rollouts",
-        &[r_dlpack_crc, r_dlpack_raw, r_arrow, r_parquet, r_json],
+        &[r_dlpack, r_arrow, r_parquet, r_json],
     );
 
     // ── Workload 2: 10,000 VLA Robotics Frames ──
     let (vla_batches, vla_bytes) = generate_vla_batches(params.vla_count, params.vla_batch);
-    let vla_arc = Arc::new(vla_batches);
     let vla_ring = std::env::temp_dir().join(format!(
         "trajectdb_bench_vla_{}.shm",
         std::process::id()
     ));
 
-    let v_dlpack_crc = bench_vla_shm_dlpack(
-        Arc::clone(&vla_arc),
-        params.vla_count,
-        vla_bytes,
-        &vla_ring,
-        true,
-        "ShmTensorRing + DLPack (CRC on, 1T)",
-    );
-    let v_dlpack_raw = bench_vla_shm_dlpack(
-        Arc::clone(&vla_arc),
-        params.vla_count,
-        vla_bytes,
-        &vla_ring,
-        false,
-        "ShmTensorRing + DLPack (CRC off, 1T)",
-    );
-    let v_arrow = bench_vla_arrow_ipc(&vla_arc, params.vla_count, vla_bytes);
-    let v_parquet = bench_vla_parquet_copy(&vla_arc, params.vla_count, vla_bytes);
-    let v_json = bench_vla_ndjson_etl(&vla_arc, params.vla_count, vla_bytes);
+    let v_dlpack = bench_vla_shm_dlpack(&vla_batches, params.vla_count, vla_bytes, &vla_ring);
+    let v_arrow = bench_vla_arrow_ipc(&vla_batches, params.vla_count, vla_bytes);
+    let v_parquet = bench_vla_parquet_copy(&vla_batches, params.vla_count, vla_bytes);
+    let v_json = bench_vla_ndjson_etl(&vla_batches, params.vla_count, vla_bytes);
     print_table(
         &format!(
-            "VLA / AV Robotics Frames ({} multimodal frames, {:.1} MB raw tensors, 1-thread)",
+            "VLA / AV Robotics Frames ({} multimodal frames, {:.1} MiB raw tensors)",
             params.vla_count,
             (vla_bytes as f64) / (1024.0 * 1024.0)
         ),
         "frames",
-        &[v_dlpack_crc, v_dlpack_raw, v_arrow, v_parquet, v_json],
+        &[v_dlpack, v_arrow, v_parquet, v_json],
     );
 }

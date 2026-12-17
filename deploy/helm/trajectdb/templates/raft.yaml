@@ -142,7 +142,7 @@ spec:
         {{- if .Values.tls.enabled }}
         - name: raft-tls
           secret:
-            secretName: {{ .Values.raft.tls.existingSecret }}
+            secretName: {{ required "raft.tls.existingSecret is required" .Values.raft.tls.existingSecret }}
         {{- end }}
         - name: tmp
           emptyDir: {}

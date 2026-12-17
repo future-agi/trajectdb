@@ -13,7 +13,7 @@ to distributed TrajectDB on GCS:
   - phase3-shadow  : Configures `TRAJECTDB_SHADOW` dual-write/shadow-read and runs
                      a live parity diff monitor enforcing the 0-diff gate (24-48h).
   - phase4-cutover : Progressive tenant ramp (`TRAJECTDB_PRIMARY` 5% -> 25% -> 100%
-                     -> `TRAJECTDB_ONLY`) with instant single-command rollback!
+                     -> `TRAJECTDB_ONLY`) with a guarded return to ClickHouse.
 
 SECURITY INVARIANTS:
   - DRY-RUN by default on every mutating or production-touching phase.
@@ -997,9 +997,44 @@ STAGE_CONFIGS: dict[str, dict[str, Any]] = {
         "tenant_ramp_pct": 0,
         "dual_write_enabled": True,
         "clickhouse_fallback_enabled": True,
-        "description": "INSTANT ROLLBACK: Routes 100% of reads back to ClickHouse immediately (<30s RTO) while preserving TrajectDB dual-write.",
+        "description": "Restore ClickHouse reads and dual-write. Any gap in ClickHouse data requires a separate backfill.",
     },
 }
+
+
+def _check_rollback_history(out_dir: Path, allow_post_trajectdb_only: bool) -> None:
+    """Refuse rollback after an executed (or unreadable) trajectdb-only record."""
+    prior_only_path = out_dir / "phase4_cutover_trajectdb-only.json"
+    try:
+        prior_plan = json.loads(prior_only_path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return
+    except (OSError, ValueError) as exc:
+        raise SystemExit(
+            f"[phase4-cutover:rollback] Cannot read cutover history {prior_only_path}: {exc}"
+        ) from exc
+    # An unreadable or unknown record is not evidence of a dry run, so it blocks rollback.
+    if not isinstance(prior_plan, dict) or prior_plan.get("mode") not in ("DRY_RUN", "EXECUTE"):
+        raise SystemExit(
+            f"[phase4-cutover:rollback] Invalid cutover history in {prior_only_path}. "
+            "Check the previous plan before rollback."
+        )
+    if prior_plan["mode"] == "DRY_RUN":
+        return
+
+    # EXECUTE plans are written before kubectl runs, so an interrupted apply also counts.
+    print(
+        "[phase4-cutover:rollback] WARNING: Executed trajectdb-only stage disabled ClickHouse dual-write "
+        "(TRAJECTDB_DUAL_WRITE_ENABLED=false); ClickHouse has missed writes since that stage. "
+        "Backfill and verify parity before rollback.",
+        file=sys.stderr,
+        flush=True,
+    )
+    if not allow_post_trajectdb_only:
+        raise SystemExit(
+            "[phase4-cutover:rollback] REFUSED: pass --allow-post-trajectdb-only-rollback to confirm "
+            "rollback after an executed trajectdb-only cutover."
+        )
 
 
 def cmd_phase4_cutover(args: argparse.Namespace) -> int:
@@ -1007,8 +1042,15 @@ def cmd_phase4_cutover(args: argparse.Namespace) -> int:
     cfg = STAGE_CONFIGS[stage]
     qtypes = list(ALL_QUERY_TYPES)
     qtypes_csv = ",".join(qtypes)
+    allow_post_trajectdb_only = bool(getattr(args, "allow_post_trajectdb_only_rollback", False))
 
-    # Pre-flight Coordinator readiness check before promoting traffic (skipped on rollback!)
+    if stage == "rollback":
+        _check_rollback_history(args.out_dir, allow_post_trajectdb_only)
+    elif allow_post_trajectdb_only:
+        raise SystemExit("[phase4-cutover] --allow-post-trajectdb-only-rollback applies only to --stage rollback.")
+
+    # Pre-flight Coordinator readiness check before promoting traffic. Rollback skips it,
+    # because a rollback may be needed precisely when the coordinator is unavailable.
     coord_ready = None
     if stage != "rollback" and args.coord_http_url:
         try:
@@ -1027,24 +1069,6 @@ def cmd_phase4_cutover(args: argparse.Namespace) -> int:
             coord_ready = False
 
     if stage == "rollback":
-        prior_only_path = args.out_dir / "phase4_cutover_trajectdb-only.json"
-        if prior_only_path.exists():
-            try:
-                prior_plan = json.loads(prior_only_path.read_text(encoding="utf-8"))
-            except (OSError, json.JSONDecodeError):
-                prior_plan = {}
-            if prior_plan.get("mode") == "EXECUTE":
-                print(
-                    "[phase4-cutover:rollback] WARNING: Executed trajectdb-only stage disabled ClickHouse dual-write "
-                    "(TRAJECTDB_DUAL_WRITE_ENABLED=false); ClickHouse has missed writes since that stage.",
-                    file=sys.stderr,
-                    flush=True,
-                )
-                if not getattr(args, "allow_post_trajectdb_only_rollback", False):
-                    raise SystemExit(
-                        "[phase4-cutover:rollback] REFUSED: pass --allow-post-trajectdb-only-rollback to confirm "
-                        "rollback after an executed trajectdb-only cutover."
-                    )
         env_patch = {
             "QUERY_TYPES_TRAJECTDB_SHADOW": "",
             "QUERY_TYPES_TRAJECTDB_PRIMARY": "",
@@ -1089,9 +1113,14 @@ def cmd_phase4_cutover(args: argparse.Namespace) -> int:
         "env_patch": env_patch,
         "kubectl_command": kubectl_cmd,
     }
+    if stage == "rollback":
+        plan["allow_post_trajectdb_only_rollback"] = allow_post_trajectdb_only
 
     args.out_dir.mkdir(parents=True, exist_ok=True)
-    plan_path = args.out_dir / f"phase4_cutover_{stage}.json"
+    # A preview gets its own file so it never replaces the EXECUTE record that
+    # _check_rollback_history reads.
+    suffix = "json" if args.execute else "dry-run.json"
+    plan_path = args.out_dir / f"phase4_cutover_{stage}.{suffix}"
     plan_path.write_text(json.dumps(plan, indent=2) + "\n", encoding="utf-8")
 
     if not args.execute:
@@ -1191,12 +1220,17 @@ def build_parser() -> argparse.ArgumentParser:
     p3.set_defaults(func=cmd_phase3_shadow)
 
     # Phase 4
-    p4 = sub.add_parser("phase4-cutover", help="Progressive tenant ramp (5pct->25pct->100pct->trajectdb-only) or rollback")
+    # No abbreviations: a prefix such as --allow must not stand in for the rollback override.
+    p4 = sub.add_parser(
+        "phase4-cutover",
+        allow_abbrev=False,
+        help="Progressive tenant ramp (5pct->25pct->100pct->trajectdb-only) or rollback",
+    )
     p4.add_argument(
         "--stage",
         required=True,
         choices=("5pct", "25pct", "100pct", "trajectdb-only", "rollback"),
-        help="Target cutover stage or instant rollback",
+        help="Target cutover stage or guarded rollback",
     )
     p4.add_argument("--coord-http-url", default="http://trajectdb-coordinator.trajectdb.svc.cluster.local:4318")
     p4.add_argument("--k8s-namespace", default="trajectdb-prod")
@@ -1209,7 +1243,10 @@ def build_parser() -> argparse.ArgumentParser:
     p4.add_argument(
         "--allow-post-trajectdb-only-rollback",
         action="store_true",
-        help="Confirm rollback even after an executed trajectdb-only cutover disabled ClickHouse dual-write",
+        help=(
+            "Confirm rollback even after an executed trajectdb-only cutover disabled ClickHouse dual-write "
+            "(--stage rollback only; it does not backfill ClickHouse)"
+        ),
     )
     p4.add_argument("--execute", action="store_true", help="Apply kubectl env patch (default: DRY-RUN)")
     p4.set_defaults(func=cmd_phase4_cutover)

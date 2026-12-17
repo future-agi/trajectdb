@@ -14,7 +14,7 @@
 //! - Any CRC32C mismatch, magic/hash mismatch, or AEAD decryption failure deletes the corrupt
 //!   entry and transparently returns a cache miss (`Ok(None)`) — NEVER returning corrupted bytes.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -579,6 +579,39 @@ impl NvmeDiskCache {
         Ok(count)
     }
 
+    /// Invalidate every tracked cached byte range whose object key is not in `live`, advancing
+    /// the generation fence of each dropped object like [`Self::invalidate_object`]. Entries
+    /// reloaded from disk by [`Self::open`] are covered, so a restarted stateless reader can drop
+    /// segments retired while it was down (`TRA-203`). Returns the number of entries removed.
+    pub fn retain_objects(&self, live: &HashSet<String>) -> Result<usize> {
+        let keep: HashSet<[u8; 32]> = live.iter().map(|k| object_key_hash(k.as_str())).collect();
+        let mut g = self
+            .index
+            .lock()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        let doomed: Vec<[u8; 32]> = g
+            .by_object
+            .keys()
+            .filter(|h| !keep.contains(*h))
+            .copied()
+            .collect();
+        let mut count = 0usize;
+        for obj_hash in doomed {
+            let gen_slot = g.object_gen.entry(obj_hash).or_insert(0);
+            *gen_slot = gen_slot.wrapping_add(1);
+            let stems = g.by_object.remove(&obj_hash).unwrap_or_default();
+            for stem in stems {
+                if let Some(removed) = g.entries.remove(&stem) {
+                    g.current_bytes = g.current_bytes.saturating_sub(removed.disk_bytes);
+                    let _ = fs::remove_file(path_for_stem(&self.dir, &stem));
+                    count += 1;
+                }
+            }
+        }
+        self.bytes_cached.store(g.current_bytes, Ordering::Relaxed);
+        Ok(count)
+    }
+
     /// Purge every cached entry from disk and memory.
     pub fn clear(&self) -> Result<usize> {
         let mut g = self
@@ -845,6 +878,11 @@ impl ObjectStore for CachingObjectStore {
     fn invalidate_cached(&self, key: &str) {
         let _ = self.cache.invalidate_object(key);
         self.inner.invalidate_cached(key);
+    }
+
+    fn retain_cached_objects(&self, live: &HashSet<String>) {
+        let _ = self.cache.retain_objects(live);
+        self.inner.retain_cached_objects(live);
     }
 }
 

@@ -475,9 +475,7 @@ fn write_atomic_0600_staged(
         let _ = fs::remove_file(&tmp);
         return Err(DbError::Io(e));
     }
-    if let Ok(dir_file) = File::open(parent) {
-        let _ = dir_file.sync_all();
-    }
+    let _ = crate::storage::kernel_io::sync_dir(parent);
     Ok(())
 }
 
@@ -798,6 +796,8 @@ struct EventBusState {
     head_seq: u64,
     evicted_through: u64,
     persisted_ceiling: u64,
+    /// The last `open:<ceiling>` write failed and no later write has succeeded yet.
+    ceiling_write_failing: bool,
     events: VecDeque<StreamEvent>,
 }
 
@@ -827,6 +827,7 @@ impl EventBus {
                 head_seq: initial_seq,
                 evicted_through: initial_seq,
                 persisted_ceiling: initial_seq,
+                ceiling_write_failing: false,
                 events: VecDeque::with_capacity(capacity.min(4096)),
             }),
             capacity: capacity.max(64),
@@ -846,6 +847,12 @@ impl EventBus {
 
     pub fn head_seq(&self) -> u64 {
         self.inner.lock().unwrap().head_seq
+    }
+
+    /// `true` while the durable `open:<ceiling>` reservation cannot be written. Ids issued in
+    /// that state are above the last durable ceiling and can be issued again after a crash.
+    pub fn hwm_persist_failing(&self) -> bool {
+        self.inner.lock().unwrap().ceiling_write_failing
     }
 
     /// Atomically persist the exact clean-shutdown high-water mark so clean restarts continue
@@ -869,8 +876,23 @@ impl EventBus {
             && next_seq > guard.persisted_ceiling
         {
             let new_ceiling = next_seq.saturating_add(EVENT_BUS_HWM_STRIDE - 1);
-            if write_atomic_0600(path, format!("open:{new_ceiling}\n").as_bytes()).is_ok() {
-                guard.persisted_ceiling = new_ceiling;
+            match write_atomic_0600(path, format!("open:{new_ceiling}\n").as_bytes()) {
+                Ok(()) => {
+                    guard.persisted_ceiling = new_ceiling;
+                    guard.ceiling_write_failing = false;
+                }
+                Err(e) => {
+                    // The event is still published. Every later publish retries the write, so
+                    // report only the first failure of each failing streak.
+                    if !guard.ceiling_write_failing {
+                        guard.ceiling_write_failing = true;
+                        eprintln!(
+                            "trajectdb: cannot persist CDC sequence ceiling '{}': {e}; CDC ids above {} are not durable and can be issued again after a crash",
+                            path.display(),
+                            guard.persisted_ceiling
+                        );
+                    }
+                }
             }
         }
         guard.head_seq = next_seq;
@@ -906,6 +928,20 @@ impl EventBus {
         since_seq: u64,
         limit: usize,
     ) -> std::result::Result<Vec<StreamEvent>, StreamCursorError> {
+        self.poll_checked_with_head(channel, since_seq, limit)
+            .map(|(events, _)| events)
+    }
+
+    /// [`Self::poll_checked`] that also returns `head_seq` read under the same lock as the page.
+    /// When the page holds fewer events than the clamped limit, every event with an id at or
+    /// below that head that matches `channel` is in the page, so a consumer can move its cursor
+    /// to the head without skipping an event published while the response was being built.
+    pub fn poll_checked_with_head(
+        &self,
+        channel: Option<&str>,
+        since_seq: u64,
+        limit: usize,
+    ) -> std::result::Result<(Vec<StreamEvent>, u64), StreamCursorError> {
         let guard = self.inner.lock().unwrap();
         if since_seq > guard.head_seq {
             return Err(StreamCursorError::StaleReset {
@@ -927,14 +963,15 @@ impl EventBus {
                 dropped_count: guard.evicted_through.saturating_sub(since_seq),
             });
         }
-        Ok(guard
+        let events: Vec<StreamEvent> = guard
             .events
             .iter()
             .filter(|e| e.seq_id > since_seq)
             .filter(|e| channel.is_none_or(|ch| ch == "*" || e.channel == ch))
             .take(limit.clamp(1, 1000))
             .cloned()
-            .collect())
+            .collect();
+        Ok((events, guard.head_seq))
     }
 
     pub fn poll(&self, channel: Option<&str>, since_seq: u64, limit: usize) -> Vec<StreamEvent> {

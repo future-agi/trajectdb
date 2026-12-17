@@ -1,0 +1,61 @@
+
+=== TrajectDB Official TPC-H 22-Query Benchmark ===
+  total_rows=86,586,082 (lineitem=59,986,052) | segments=149 | open=259.85ms | disk=2.01 GiB (2158.24 MB) (ctseg=2.01 GiB (2158.23 MB), pgm=2.23 KiB)
+  queries=22 | tries=3 | block_cache=16384 MiB | cache_clear=per_query | drop_os_caches=true | query_cache=OFF
+
+Query |  Cold(ms) |  Run1(ms) |  Run2(ms) | HotMin(ms) |   Rows | Status | Sample
+--------------------------------------------------------------------------------------------------------
+Q01   |    572.43 |     32.38 |     38.45 |      32.38 |      4 | OK     | ['A', 'F', 377518399.0000, 566065727797.2499, ...(+6 cols)]
+Q02   |     76.73 |     16.30 |     15.39 |      15.39 |    100 | OK     | [9994.3700, 'Supplier#000030084', 'GERMANY', 380077, ...(+4 cols)]
+Q03   |    901.65 |     19.00 |     16.21 |      16.21 |     10 | OK     | [4791171, 440715.2185, '1995-02-23', 0]
+Q04   |    649.66 |     10.27 |     10.31 |      10.27 |      5 | OK     | ['1-URGENT', 105214]
+Q05   |   1189.34 |     28.31 |     26.47 |      26.47 |      5 | OK     | ['INDIA', 536862587.9995]
+Q06   |    463.29 |      2.57 |      2.48 |       2.48 |      1 | OK     | [1230113636.0101]
+Q07   |   1196.62 |     46.79 |     50.67 |      46.79 |      4 | OK     | ['FRANCE', 'GERMANY', 1995, 521960141.7003]
+Q08   |   1454.64 |     33.37 |     31.31 |      31.31 |      2 | OK     | [1995, 0.0388]
+Q09   |   1558.58 |    123.17 |    134.52 |     123.17 |    175 | OK     | ['ALGERIA', 1998, 271504046.5508]
+Q10   |    981.56 |     49.46 |     44.29 |      44.29 |     20 | OK     | [1237537, 'Customer#001237537', 884989.6657, 7840.1700, ...(+4 cols)]
+Q11   |     42.40 |     19.66 |     19.55 |      19.55 |      0 | OK     | []
+Q12   |    731.43 |     26.74 |     26.78 |      26.74 |      2 | OK     | ['MAIL', 62071.0000, 93045.0000]
+Q13   |    455.84 |     99.13 |     94.62 |      94.62 |     46 | OK     | [0, 500021]
+Q14   |    735.97 |     11.45 |     10.80 |      10.80 |      1 | OK     | [16.6476]
+Q15   |    727.76 |     22.49 |     22.41 |      22.41 |      1 | OK     | [69998, 'Supplier#000069998', ',ZT4VX2ygq9dLsG298SbYY...', '16-386-278-9829', ...(+1 cols)]
+Q16   |     80.15 |     58.56 |     58.40 |      58.40 |  27840 | OK     | ['Brand#44', 'STANDARD PLATED TIN', 9, 120]
+Q17   |    779.28 |     12.04 |     12.05 |      12.04 |      1 | OK     | [3295493.5129]
+Q18   |    715.02 |     66.95 |     69.34 |      66.95 |    100 | OK     | ['Customer#001287812', 1287812, 42290181, '1997-11-26', ...(+2 cols)]
+Q19   |    933.86 |     16.01 |     15.91 |      15.91 |      1 | OK     | [30104438.0911]
+Q20   |    767.61 |     15.04 |     15.17 |      15.04 |   1804 | OK     | ['Supplier#000000020', 'iybAE,RmTymrZVYaFZva2S...']
+Q21   |    940.24 |     44.33 |     44.48 |      44.33 |    100 | OK     | ['Supplier#000062538', 24]
+Q22   |    120.94 |     30.21 |     30.21 |      30.21 |      7 | OK     | ['13', 9025, 67592468.2800]
+--------------------------------------------------------------------------------------------------------
+=== TPC-H Summary ===
+  Queries Passed : 22/22 (errors: 0)
+  Cold Sum       : 16075.02 ms (16.075 s) | Geomean: 534.63 ms
+  Hot Min Sum    : 765.77 ms (0.766 s) | Geomean: 25.37 ms
+  Storage Size   : 2.01 GiB (2158.24 MB) total (ctseg=2.01 GiB (2158.23 MB), pgm=2.23 KiB, segments=149)
+  Block Cache    : hits=16075 misses=11654 used=80.12 MiB (84.01 MB) entries=113
+  Query Cache    : query_cache_hits=0 (verified == 0)
+  JSON Report    : /data/tdb_sf10_copart_report.json
+	Command being timed: "/data/trajectdb/target/release/examples/tpch_bench --skip-load --data-dir /data/tdb_sf10_copart --block-cache-mb 16384 --max-query-memory-mb 32768 --tries 3 --clear-cache-per-query --drop-os-caches --timeout-ms 180000 --out-json /data/tdb_sf10_copart_report.json"
+	User time (seconds): 27.79
+	System time (seconds): 3.25
+	Percent of CPU this job got: 165%
+	Elapsed (wall clock) time (h:mm:ss or m:ss): 0:18.76
+	Average shared text size (kbytes): 0
+	Average unshared data size (kbytes): 0
+	Average stack size (kbytes): 0
+	Average total size (kbytes): 0
+	Maximum resident set size (kbytes): 1498208
+	Average resident set size (kbytes): 0
+	Major (requiring I/O) page faults: 365
+	Minor (reclaiming a frame) page faults: 1066705
+	Voluntary context switches: 51371
+	Involuntary context switches: 344
+	Swaps: 0
+	File system inputs: 17538848
+	File system outputs: 49808
+	Socket messages sent: 0
+	Socket messages received: 0
+	Signals delivered: 0
+	Page size (bytes): 4096
+	Exit status: 0

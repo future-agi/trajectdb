@@ -213,6 +213,85 @@ fn stateless_s3_sync_explicit_flush_state_put_failure_increments_s3_errors_total
     );
 }
 
+fn s3_errors(db: &TrajectDb) -> u64 {
+    parse_metric(&db.prometheus_metrics().unwrap(), "trajectdb_s3_errors_total")
+}
+
+fn user_span(idx: u64, user: &str) -> Span {
+    Span {
+        user_id: user.to_string(),
+        ..make_span(idx)
+    }
+}
+
+/// DELETE/erasure and segment compaction rewrite segments through `commit_replacement`, not the
+/// span-flush path. A failed replacement upload or manifest CAS commit there must reach
+/// `trajectdb_s3_errors_total` too.
+#[test]
+fn stateless_s3_delete_and_compaction_write_failures_increment_s3_errors_total() {
+    let tmp = DirGuard::new("replace_err");
+    let store = Arc::new(FaultyObjectStore::new());
+    let dyn_store: Arc<dyn ObjectStore> = store.clone();
+    let cfg =
+        StatelessS3Config::new("tra346-replace", tmp.0.join("db")).with_manifest_poll_ttl_ms(0);
+    let db = TrajectDb::open_stateless_s3(dyn_store, cfg, None).unwrap();
+
+    // alice and bob share one segment, so deleting alice rewrites it with bob as the survivor.
+    // carol's segment gives compaction a second input.
+    db.ingest_spans(vec![user_span(0, "alice"), user_span(1, "bob")]).unwrap();
+    db.ingest_spans(vec![user_span(2, "carol")]).unwrap();
+    assert_eq!(s3_errors(&db), 0, "positive control: healthy ingest counts no S3 error");
+
+    // 1. DELETE whose manifest CAS commit fails. The replacement segment PUT succeeds and no
+    //    state object is written on this path, so only the rewrite itself can count.
+    let before_delete = s3_errors(&db);
+    store.fail_cas.store(true, Ordering::Release);
+    assert!(db.query("DELETE FROM spans WHERE user_id = 'alice'").is_err());
+    store.fail_cas.store(false, Ordering::Release);
+    let after_delete = s3_errors(&db);
+    assert!(
+        after_delete > before_delete,
+        "a DELETE whose manifest CAS failed must increment s3_errors_total ({before_delete} -> {after_delete})"
+    );
+
+    // 2. Compaction whose output segment PUT fails.
+    store.fail_put.store(true, Ordering::Release);
+    assert!(db.compact_stateless_if_needed(2).is_err());
+    store.fail_put.store(false, Ordering::Release);
+    let after_compact_put = s3_errors(&db);
+    assert!(
+        after_compact_put > after_delete,
+        "a compaction whose segment PUT failed must increment s3_errors_total ({after_delete} -> {after_compact_put})"
+    );
+
+    // 3. Compaction whose manifest CAS commit fails.
+    store.fail_cas.store(true, Ordering::Release);
+    assert!(db.compact_stateless_if_needed(2).is_err());
+    store.fail_cas.store(false, Ordering::Release);
+    let after_compact_cas = s3_errors(&db);
+    assert!(
+        after_compact_cas > after_compact_put,
+        "a compaction whose manifest CAS failed must increment s3_errors_total ({after_compact_put} -> {after_compact_cas})"
+    );
+
+    // 4. Positive controls: with the store healthy, the same DELETE and a compaction both commit
+    //    and add no S3 error.
+    let res = db.query("DELETE FROM spans WHERE user_id = 'alice'").unwrap();
+    assert_eq!(
+        res.rows[0][1].as_i64(),
+        Some(1),
+        "DELETE must remove alice's row once the store recovers"
+    );
+    db.compact_stateless_if_needed(2).unwrap();
+    assert_eq!(
+        s3_errors(&db),
+        after_compact_cas,
+        "successful DELETE and compaction must not increment s3_errors_total"
+    );
+    let remaining = db.query("SELECT count() FROM spans").unwrap();
+    assert_eq!(remaining.rows[0][0].as_i64(), Some(2), "bob and carol survive the DELETE");
+}
+
 #[test]
 fn stateless_s3_async_flush_and_http_metrics_report_s3_errors() {
     // 4a. Async explicit flush failure

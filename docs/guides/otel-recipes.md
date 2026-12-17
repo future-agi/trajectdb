@@ -74,7 +74,7 @@ Use [bounded retries](https://opentelemetry.io/docs/collector/resiliency/) for t
 
 ## Limits
 
-HTTP rejects the whole batch when tenant policy fails. A successful gRPC response can report `partial_success` with rejected spans. If every span fails validation, expect a non-OK status. Avoid replaying the accepted subset.
+HTTP rejects the whole batch when tenant policy fails. A successful gRPC response, or a `200` OTLP/HTTP response from a coordinator whose shards partly failed, can report partial success with rejected spans. If every span fails validation, expect a non-OK status. Avoid replaying the accepted subset.
 
 ## Not supported
 

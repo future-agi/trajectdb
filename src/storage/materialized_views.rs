@@ -1,11 +1,13 @@
 //! Incremental ClickHouse `AggregatingMergeTree` Materialized Views (`CREATE MATERIALIZED VIEW ... TO <target>`).
 //!
 //! Hardened for production scale & multi-tenancy:
-//! - **O(batch) Incremental WAL Persistence (P0 #13):** Appends compact CRC32C-verified
-//!   delta frames to `<data_dir>/mv_states/<mv_name>.wal` touching ONLY groups modified
-//!   by the current batch (never re-serializing all historical groups per batch!), and
-//!   checkpoints atomic `<mv_name>.bin` snapshots every `checkpoint_every` (default 64)
-//!   batches or on `flush()`.
+//! - **Incremental WAL Persistence (P0 #13):** Appends compact CRC32C-verified delta
+//!   frames to `<data_dir>/mv_states/<mv_name>.wal` touching only the groups modified by
+//!   the current batch, and checkpoints atomic `<mv_name>.bin` snapshots of every group
+//!   every `checkpoint_every` (default 64) batches, when 65,536 seen-span identities are
+//!   buffered, or on `flush()`. Each checkpoint writes the buffered identities as a new
+//!   immutable seen run; runs merge in powers of eight, so each identity is rewritten
+//!   `O(log N)` times, and a few checkpoints merge most of the history.
 //! - **Nested ClickHouse Expression Evaluation (`eval_mv_expr`, P0 #13):** Evaluates
 //!   `toInt64(...)`, `toFloat64(...)`, `toUInt64(...)`, `toString(...)`, `coalesce(...)`,
 //!   `ifNull(...)`, `if(cond, then, else)`, `toStartOfMinute`/`Hour`/`Day`,
@@ -2314,7 +2316,7 @@ impl SeenSpanRecord {
     }
 }
 
-fn encode_span_lww_key(span: &Span) -> Vec<u8> {
+pub(crate) fn encode_span_lww_key(span: &Span) -> Vec<u8> {
     let lk = span.lww_key();
     let t = lk.tenant_scope.as_bytes();
     let r = lk.raw_span_id.as_deref().unwrap_or("").as_bytes();
@@ -2830,9 +2832,7 @@ impl SeenSstHandle {
         out_file.sync_all()?;
         drop(out_file);
         fs::rename(&tmp_path, &final_path)?;
-        if let Ok(dir_f) = fs::File::open(states_dir) {
-            let _ = dir_f.sync_all();
-        }
+        let _ = crate::storage::kernel_io::sync_dir(states_dir);
         Ok(Self {
             mv_name: mv_name.to_string(),
             path: final_path,
@@ -2891,7 +2891,51 @@ struct SeenSpanStore {
     runs: Vec<Arc<SeenSstHandle>>,
 }
 
+/// Encode identity records in the base64 `[count][key len][key][record]...` layout that
+/// `LoadedMv::apply_seen_records` reads (WAL deltas and exported `seen_chunks`).
+fn encode_seen_chunk(records: &[(Vec<u8>, SeenSpanRecord)]) -> JsonValue {
+    let mut seen = Vec::with_capacity(4 + records.len() * 64);
+    seen.extend_from_slice(&(records.len() as u32).to_le_bytes());
+    for (key, record) in records {
+        seen.extend_from_slice(&(key.len() as u32).to_le_bytes());
+        seen.extend_from_slice(key);
+        record.encode_bin(&mut seen);
+    }
+    JsonValue::String(base64_encode(&seen))
+}
+
 impl SeenSpanStore {
+    /// Every identity record as base64 chunks of at most one SST block: immutable runs
+    /// oldest first, then the in-memory map. Applying the chunks in order keeps the newest
+    /// record of each key, including tombstones and filtered-out watermarks.
+    fn export_chunks(&self, kr: Option<&KeyRing>) -> Result<JsonValue> {
+        let mut chunks = Vec::new();
+        let mut batch = Vec::with_capacity(SEEN_SST_BLOCK_ENTRIES);
+        let mut push = |key: Vec<u8>, record: SeenSpanRecord| {
+            batch.push((key, record));
+            if batch.len() >= SEEN_SST_BLOCK_ENTRIES {
+                chunks.push(encode_seen_chunk(&batch));
+                batch.clear();
+            }
+        };
+        for run in &self.runs {
+            let mut iter = SeenSstIter::new(run, kr)?;
+            while let Some((key, record)) = iter.next_entry()? {
+                push(key, record);
+            }
+        }
+        // Sorted, so the same store always exports the same bytes.
+        let mut mem: Vec<_> = self.mem.iter().collect();
+        mem.sort_unstable_by(|a, b| a.0.cmp(b.0));
+        for (key, record) in mem {
+            push(key.clone(), record.clone());
+        }
+        if !batch.is_empty() {
+            chunks.push(encode_seen_chunk(&batch));
+        }
+        Ok(JsonValue::Array(chunks))
+    }
+
     #[inline]
     fn mem_len(&self) -> usize {
         self.mem.len()
@@ -3035,7 +3079,39 @@ struct LoadedMv {
     uncond_count_idx: Option<usize>,
     /// Exact O(1) running sum of the unconditional `COUNT` state across all groups (`TRA-288`).
     total_count_rows: u64,
+    /// Output name of this MV's `Column("project_id")` group key, if it has one (`TRA-288`).
+    project_key: Option<String>,
+    /// Exact count of live groups (unconditional `COUNT` state not 0) whose `project_key` value
+    /// is `""`. Derived from the groups at every change and never persisted, so the transparent
+    /// rewrite can refuse such an MV before copying any group (`TRA-288`).
+    empty_project_live_groups: u64,
     upgrade_snapshot: bool,
+}
+
+/// Whether `entry` is a live group (unconditional `COUNT` state not 0) whose `key` group value
+/// is `""`. Mirrors the `project_id` guard in `mv_rewrite`, which treats such a group as an
+/// absent/NULL `project_id` conflated with the empty string (`TRA-288`).
+fn is_live_empty_key_group(
+    entry: &MvGroupEntry,
+    cnt_idx: Option<usize>,
+    key: Option<&str>,
+) -> bool {
+    let (Some(ci), Some(key)) = (cnt_idx, key) else {
+        return false;
+    };
+    let live = entry
+        .states
+        .get(ci)
+        .is_none_or(|st| !matches!(st, AggregateState::Count(c) if c.finalize() == 0));
+    live && matches!(entry.group_keys.get(key), Some(JsonValue::String(s)) if s.is_empty())
+}
+
+fn adjust_live_group_count(counter: &mut u64, was: bool, now: bool) {
+    if now && !was {
+        *counter = counter.saturating_add(1);
+    } else if was && !now {
+        *counter = counter.saturating_sub(1);
+    }
 }
 
 impl LoadedMv {
@@ -3045,6 +3121,13 @@ impl LoadedMv {
                 && a.condition.is_none()
                 && matches!(a.expr.trim(), "" | "*" | "1")
         });
+        let project_key = def
+            .group_by_keys
+            .iter()
+            .find(|gk| {
+                matches!(gk, MvGroupKey::Column(c) if c.trim().eq_ignore_ascii_case("project_id"))
+            })
+            .map(|gk| gk.output_name().to_string());
         Self {
             generation: NEXT_MV_GENERATION.fetch_add(1, AtomicOrdering::Relaxed),
             def,
@@ -3062,12 +3145,23 @@ impl LoadedMv {
             legacy_span_checkpoint: false,
             uncond_count_idx,
             total_count_rows: 0,
+            project_key,
+            empty_project_live_groups: 0,
             upgrade_snapshot: false,
         }
     }
 
     fn unconditional_count_agg_idx(&self) -> Option<usize> {
         self.uncond_count_idx
+    }
+
+    /// This span view lost part of its persisted groups or identity history on open, so a
+    /// later update could no longer retract an earlier value. Refuse direct reads and
+    /// ingest until a rebuild, and let a writable open checkpoint that durably.
+    fn mark_state_incomplete(&mut self) {
+        self.coverage_valid = false;
+        self.state_corrupt = true;
+        self.upgrade_snapshot = true;
     }
 
     fn is_raft_step_applied(&self, shard_id: u32, raft_index: u64, step: u32) -> bool {
@@ -3094,7 +3188,17 @@ impl LoadedMv {
             .or_insert(raft_index);
     }
 
+    /// Recompute both O(1) group summaries from the groups: `total_count_rows` and
+    /// `empty_project_live_groups` (`TRA-288`).
     fn recompute_total_count_rows(&mut self) {
+        let cnt_idx_opt = self.uncond_count_idx;
+        let project_key = self.project_key.as_deref();
+        let empty_live = self
+            .groups
+            .values()
+            .filter(|entry| is_live_empty_key_group(entry, cnt_idx_opt, project_key))
+            .count();
+        self.empty_project_live_groups = empty_live as u64;
         let Some(cnt_idx) = self.uncond_count_idx else {
             self.total_count_rows = 0;
             return;
@@ -3119,7 +3223,9 @@ impl LoadedMv {
         self.has_retraction = true;
         let mut should_remove = false;
         let cnt_idx = self.unconditional_count_agg_idx();
+        let project_key = self.project_key.as_deref();
         if let Some(entry) = self.groups.get_mut(&prev.group_key) {
+            let was_empty_live = is_live_empty_key_group(entry, cnt_idx, project_key);
             for (idx, (state, contrib)) in entry
                 .states
                 .iter_mut()
@@ -3147,6 +3253,13 @@ impl LoadedMv {
             {
                 should_remove = true;
             }
+            // A group whose COUNT reached 0 is not live (and is removed below).
+            let now_empty_live = is_live_empty_key_group(entry, cnt_idx, project_key);
+            adjust_live_group_count(
+                &mut self.empty_project_live_groups,
+                was_empty_live,
+                now_empty_live,
+            );
             touched_groups.insert(prev.group_key.clone());
         }
         if should_remove {
@@ -3420,6 +3533,7 @@ impl LoadedMv {
         if let Some(undo) = undo {
             undo.entry(canon_key.clone()).or_insert_with(|| self.groups.get(&canon_key).cloned());
         }
+        let project_key = self.project_key.as_deref();
         let entry = self.groups.entry(canon_key.clone()).or_insert_with(|| MvGroupEntry {
             group_keys,
             states: self
@@ -3429,6 +3543,7 @@ impl LoadedMv {
                 .map(|a| a.func.initial_state())
                 .collect(),
         });
+        let was_empty_live = is_live_empty_key_group(entry, self.uncond_count_idx, project_key);
 
         let mut contribs = Vec::with_capacity(self.def.aggregates.len());
         for (idx, (spec, state)) in self
@@ -3450,6 +3565,12 @@ impl LoadedMv {
             }
             contribs.push(c);
         }
+        let now_empty_live = is_live_empty_key_group(entry, self.uncond_count_idx, project_key);
+        adjust_live_group_count(
+            &mut self.empty_project_live_groups,
+            was_empty_live,
+            now_empty_live,
+        );
         Some((canon_key, contribs))
     }
 
@@ -3523,17 +3644,7 @@ impl LoadedMv {
         if !touched_seen.is_empty() {
             // TMVW v1 promises a JSON object. Older readers consume the exact
             // same group and removal records and skip this optional LWW index.
-            let mut seen = Vec::with_capacity(4 + touched_seen.len() * 64);
-            seen.extend_from_slice(&(touched_seen.len() as u32).to_le_bytes());
-            for (key, record) in touched_seen {
-                seen.extend_from_slice(&(key.len() as u32).to_le_bytes());
-                seen.extend_from_slice(key);
-                record.encode_bin(&mut seen);
-            }
-            root.insert(
-                "seen_records".into(),
-                JsonValue::String(base64_encode(&seen)),
-            );
+            root.insert("seen_records".into(), encode_seen_chunk(touched_seen));
         }
         JsonValue::Object(root).to_canonical_string().into_bytes()
     }
@@ -3605,6 +3716,7 @@ impl LoadedMv {
 
     fn apply_wal_groups_json(&mut self, parsed: &JsonValue) -> Result<()> {
         let cnt_idx = self.uncond_count_idx;
+        let project_key = self.project_key.clone();
         if let Some(arr) = parsed.get("groups").and_then(|x| x.as_array()) {
             for item in arr {
                 let (key, entry) = MvGroupEntry::from_json(item, self.def.aggregates.len())?;
@@ -3614,9 +3726,18 @@ impl LoadedMv {
                         _ => None,
                     })
                     .unwrap_or(0);
-                let old_cnt = self
-                    .groups
-                    .insert(key, entry)
+                let now_empty_live =
+                    is_live_empty_key_group(&entry, cnt_idx, project_key.as_deref());
+                let prev = self.groups.insert(key, entry);
+                let was_empty_live = prev
+                    .as_ref()
+                    .is_some_and(|p| is_live_empty_key_group(p, cnt_idx, project_key.as_deref()));
+                adjust_live_group_count(
+                    &mut self.empty_project_live_groups,
+                    was_empty_live,
+                    now_empty_live,
+                );
+                let old_cnt = prev
                     .and_then(|prev| {
                         cnt_idx.and_then(|ci| match prev.states.get(ci) {
                             Some(AggregateState::Count(cs)) => Some(cs.finalize()),
@@ -3632,9 +3753,14 @@ impl LoadedMv {
         }
         if let Some(arr) = parsed.get("removed_groups").and_then(|x| x.as_array()) {
             for item in arr {
-                if let Some(k) = item.as_str()
-                    && let Some(prev) = self.groups.remove(k)
-                    && let Some(ci) = cnt_idx
+                let Some(prev) = item.as_str().and_then(|k| self.groups.remove(k)) else {
+                    continue;
+                };
+                if is_live_empty_key_group(&prev, cnt_idx, project_key.as_deref()) {
+                    self.empty_project_live_groups =
+                        self.empty_project_live_groups.saturating_sub(1);
+                }
+                if let Some(ci) = cnt_idx
                     && let Some(AggregateState::Count(cs)) = prev.states.get(ci)
                 {
                     self.total_count_rows = self.total_count_rows.saturating_sub(cs.finalize());
@@ -4021,12 +4147,19 @@ pub struct MaterializedViewCatalog {
     // Separate from rewrite eligibility: direct reads can serve partial views, but
     // never a pre-erasure snapshot while a rebuild is outstanding.
     span_rebuild_pending: AtomicBool,
+    /// Error code of the last failed span view rebuild in this process, for `doctor`.
+    span_rebuild_error: std::sync::Mutex<Option<&'static str>>,
+    /// A rebuild in this process completed an erasure it could not prove was applied
+    /// to the base rows, and no later settled rebuild has recorded a newer position.
+    span_erasure_unsettled: AtomicBool,
     /// Cached sorted list of `Arc<MaterializedViewDef>` for unfiltered `spans`-sourced MVs with
     /// an unconditional `COUNT(*)`, rebuilt only on MV DDL/open/import (`TRA-288`).
     span_rewrite_defs_cache: RwLock<Arc<Vec<Arc<MaterializedViewDef>>>>,
     /// Serializes MV disk persistence (`.seen.*.sst`, `.bin`, `.wal`) and hot backup snapshots
     /// before taking `mvs`. Normal ingest and flush release the catalog write lock
-    /// during SST I/O; an erasure holds it through replacement to exclude DDL.
+    /// during SST I/O. An erasure rebuild also releases it while it scans and writes:
+    /// the erasure marker fences span-view reads, and io_lock excludes DDL and
+    /// competing span writers until every replacement is swapped in.
     io_lock: std::sync::Mutex<()>,
     // Score writers use disjoint files. DDL, flush, and backup lock both in this order.
     score_io: std::sync::Mutex<()>,
@@ -4099,6 +4232,15 @@ impl MaterializedViewCatalog {
             let mut quarantined_on_open = false;
             let state_path = states_dir.join(format!("{}.bin", loaded.def.name));
             let wal_path = states_dir.join(format!("{}.wal", loaded.def.name));
+            if loaded.def.source_table == MvSourceTable::Spans
+                && !state_path.try_exists()?
+                && wal_path.try_exists()?
+            {
+                // Every writer creates the checkpoint before the log, so a span view log
+                // without one (for example after an interrupted quarantine) lacks earlier
+                // groups and identity history. A view with neither file is simply empty.
+                loaded.mark_state_incomplete();
+            }
             if state_path.exists() {
                 match load_mv_state_file(&state_path, &mut loaded, active_kr) {
                     MvLoadOutcome::Loaded(()) => {
@@ -4168,6 +4310,9 @@ impl MaterializedViewCatalog {
                             &state_path,
                             &format!("MV '{}' snapshot: {err}", loaded.def.name),
                         );
+                        if loaded.def.source_table == MvSourceTable::Spans {
+                            loaded.mark_state_incomplete();
+                        }
                     }
                 }
             }
@@ -4196,6 +4341,9 @@ impl MaterializedViewCatalog {
                             &wal_path,
                             &format!("MV '{}' WAL: {err}", loaded.def.name),
                         );
+                        if loaded.def.source_table == MvSourceTable::Spans {
+                            loaded.mark_state_incomplete();
+                        }
                     }
                 }
             }
@@ -4240,6 +4388,8 @@ impl MaterializedViewCatalog {
             span_mv_count: AtomicUsize::new(init_span_count),
             span_coverage_valid: AtomicBool::new(init_span_cov),
             span_rebuild_pending: AtomicBool::new(false),
+            span_rebuild_error: std::sync::Mutex::new(None),
+            span_erasure_unsettled: AtomicBool::new(false),
             span_rewrite_defs_cache: RwLock::new(Arc::new(init_rewrite_defs)),
             io_lock: std::sync::Mutex::new(()),
             score_io: std::sync::Mutex::new(()),
@@ -4297,16 +4447,31 @@ impl MaterializedViewCatalog {
     /// Execute `f` while holding `io_lock` + `mvs.read()` so hot backups never observe a split
     /// `.bin` / `.seen.<seq>.sst` pair mid-spill (`TRA-53`).
     pub fn with_consistent_snapshot_lock<T, F: FnOnce() -> Result<T>>(&self, f: F) -> Result<T> {
+        self.with_view_snapshot(|_| f())
+    }
+
+    /// Like [`Self::with_consistent_snapshot_lock`], also passing a predicate that reports
+    /// whether a view name is a registered `spans` view, classified under the same lock as
+    /// the files being snapshotted.
+    pub(crate) fn with_view_snapshot<T>(
+        &self,
+        f: impl FnOnce(&dyn Fn(&str) -> bool) -> Result<T>,
+    ) -> Result<T> {
         let _io_guard = self
             .io_lock
             .lock()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
         let _scores = self.score_io.lock().map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-        let _read_guard = self
+        let guard = self
             .mvs
             .read()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-        f()
+        f(&|name: &str| {
+            guard
+                .views
+                .get(name)
+                .is_some_and(|mv| mv.def.source_table == MvSourceTable::Spans)
+        })
     }
 
     /// Live-rotate or attach the KMS `KeyRing` used to encrypt future MV catalog, state & WAL writes.
@@ -4345,7 +4510,33 @@ impl MaterializedViewCatalog {
     }
 
     pub(crate) fn set_span_rebuild_pending(&self, pending: bool) {
+        if !pending {
+            self.set_span_rebuild_error(None);
+        }
         self.span_rebuild_pending.store(pending, AtomicOrdering::Release);
+    }
+
+    pub(crate) fn set_span_rebuild_error(&self, code: Option<&'static str>) {
+        if let Ok(mut current) = self.span_rebuild_error.lock() {
+            *current = code;
+        }
+    }
+
+    /// Error code of the last failed span view rebuild in this process, cleared on success.
+    pub(crate) fn span_rebuild_error(&self) -> Option<&'static str> {
+        *self.span_rebuild_error.lock().ok()?
+    }
+
+    /// Record whether the last successful local span view rebuild could claim that every
+    /// erasure so far is reflected in the base rows.
+    pub(crate) fn note_span_rebuild_settled(&self, settled: bool) {
+        self.span_erasure_unsettled.store(!settled, AtomicOrdering::Release);
+    }
+
+    /// Whether an erasure completed by an unsettled rebuild may still be missing from the
+    /// base rows in this process. A no-op erasure must not acknowledge it.
+    pub(crate) fn span_erasure_unsettled(&self) -> bool {
+        self.span_erasure_unsettled.load(AtomicOrdering::Acquire)
     }
 
     pub(crate) fn span_rebuild_pending(&self) -> bool {
@@ -4361,28 +4552,43 @@ impl MaterializedViewCatalog {
 
     /// Replace, rather than merge, both the groups and the LWW history. The engine
     /// fences ingestion and records durable rebuild intent before erasing spans.
+    /// `scan` also receives a predicate reporting whether any span view, including
+    /// its RLS scope, reads a given attribute key.
+    /// Only io_lock spans the scan and the checkpoint writes. The registry is read
+    /// once to snapshot definitions and is write-locked per view only to swap in its
+    /// durable replacement, so other views stay readable meanwhile (`TRA-278`).
     pub(crate) fn rebuild_span_views(
         &self,
         kr: Option<&KeyRing>,
-        scan: impl FnOnce(&mut dyn FnMut(&[Span]) -> Result<()>) -> Result<()>,
+        scan: impl FnOnce(&mut dyn FnMut(&[Span]) -> Result<()>, &dyn Fn(&str) -> bool) -> Result<()>,
     ) -> Result<()> {
         let _io_guard = self
             .io_lock
             .lock()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-        let mut guard = self
+        let guard = self
             .mvs
-            .write()
+            .read()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
         let mut replacements = Vec::new();
-        for (name, mv) in guard.views.iter_mut() {
+        for mv in guard.views.values() {
             if mv.def.source_table == MvSourceTable::Spans {
                 let mut fresh = LoadedMv::new(mv.def.clone());
                 fresh.wal_seq = mv.wal_seq.max(mv.seen_store.sst_seq()).saturating_add(1);
                 fresh.coverage_valid = false;
-                replacements.push((name, mv, fresh));
+                replacements.push(fresh);
             }
         }
+        drop(guard);
+        // Classify attribute keys against a copy of the replaced definitions, taken
+        // under the same registry read as the replacements, so the predicate never
+        // consults the registry during the scan.
+        let defs: Vec<MaterializedViewDef> =
+            replacements.iter().map(|fresh| fresh.def.clone()).collect();
+        let needs_attr = |key: &str| {
+            let key = key.to_ascii_lowercase();
+            Self::span_defs_reference_any_key(defs.iter(), &[key.as_str()], true)
+        };
         let spill = |fresh: &mut LoadedMv| -> Result<()> {
             if fresh.seen_store.mem_len() > 0 {
                 let seq = fresh.wal_seq.max(fresh.seen_store.sst_seq().saturating_add(1));
@@ -4398,7 +4604,7 @@ impl MaterializedViewCatalog {
         let mut groups = HashSet::new();
         let mut seen = Vec::new();
         scan(&mut |batch| {
-            for (_, _, fresh) in &mut replacements {
+            for fresh in &mut replacements {
                 // The scan emits each LWW winner once, including tombstone
                 // watermarks. No lookups against earlier spills are necessary.
                 for span in batch {
@@ -4411,16 +4617,23 @@ impl MaterializedViewCatalog {
                 }
             }
             Ok(())
-        })?;
-        for (name, mv, mut fresh) in replacements {
+        }, &needs_attr)?;
+        for mut fresh in replacements {
             spill(&mut fresh)?;
             fresh.seen_store.mem = HashMap::new();
             fresh.checkpoint_wal_seq = fresh.wal_seq;
             let bytes = fresh.encode_state_with_runs(&fresh.seen_store.runs);
-            self.write_mv_state_file_with_kr(name, &bytes, kr)?;
-            self.reset_wal(name)?;
-            cleanup_mv_seen_sst_files(&self.states_dir, name, &fresh.seen_store.runs)?;
-            *mv = fresh;
+            let name = fresh.def.name.clone();
+            self.write_mv_state_file_with_kr(&name, &bytes, kr)?;
+            self.reset_wal(&name)?;
+            let keep = fresh.seen_store.runs.clone();
+            // DDL and span writers wait on io_lock, so the entry is still registered.
+            // Swap before cleanup so the registry never names a removed run.
+            {
+                let mut guard = self.mvs.write().map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                *guard.views.get_mut(&name).expect("registered span MV") = fresh;
+            }
+            cleanup_mv_seen_sst_files(&self.states_dir, &name, &keep)?;
         }
         self.span_coverage_valid.store(false, AtomicOrdering::Release);
         Ok(())
@@ -4557,6 +4770,31 @@ impl MaterializedViewCatalog {
         is_admin: bool,
         requires_no_retraction: bool,
     ) -> Result<Option<(MvRewriteCandidate, Vec<MvRow>)>> {
+        self.query_span_rewrite_candidate_and_rows_gated(
+            mv_name,
+            expected_live_span_count,
+            caller_tenant,
+            is_admin,
+            requires_no_retraction,
+            false,
+        )
+    }
+
+    /// Same as [`Self::query_span_rewrite_candidate_and_rows_checked`], but when
+    /// `query_refs_project_key` is set (the query groups or filters on this MV's
+    /// `Column("project_id")` key) an MV with a live group whose `project_id` is `""` is also
+    /// rejected under the same lock BEFORE any group is copied, whenever that group would survive
+    /// the caller's tenant filter below. The transparent rewrite refuses such an MV anyway, since
+    /// `""` conflates an absent/NULL `project_id` with the empty string (`TRA-288`).
+    pub fn query_span_rewrite_candidate_and_rows_gated(
+        &self,
+        mv_name: &str,
+        expected_live_span_count: u64,
+        caller_tenant: Option<&str>,
+        is_admin: bool,
+        requires_no_retraction: bool,
+        query_refs_project_key: bool,
+    ) -> Result<Option<(MvRewriteCandidate, Vec<MvRow>)>> {
         if !self.has_spans_mvs() {
             return Ok(None);
         }
@@ -4589,6 +4827,24 @@ impl MaterializedViewCatalog {
             return Ok(None);
         }
         if requires_no_retraction && mv.has_retraction {
+            return Ok(None);
+        }
+        // An empty-`project_id` group survives the tenant filter below when no filter runs
+        // (admin or no caller tenant), or when the MV is tenant-scoped (the check above already
+        // matched the scope to the caller) and has no `tenant_id`/`org_id` group key, so the
+        // filter falls through to that scope. Other callers keep the exact check on the copied
+        // rows in `mv_rewrite`.
+        if query_refs_project_key
+            && mv.empty_project_live_groups > 0
+            && (is_admin
+                || caller_tenant.is_none()
+                || (mv.def.tenant_scope.is_some()
+                    && !mv
+                        .def
+                        .group_by_keys
+                        .iter()
+                        .any(|gk| matches!(gk.output_name(), "tenant_id" | "org_id"))))
+        {
             return Ok(None);
         }
         let mut rows = mv.query_rows();
@@ -4920,9 +5176,41 @@ impl MaterializedViewCatalog {
     }
 
     fn spans_mvs_reference_any_key(&self, keys: &[&str]) -> bool {
+        let Ok(guard) = self.mvs.read() else {
+            return true;
+        };
+        let names = guard.by_source.get(&MvSourceTable::Spans).into_iter().flatten();
+        Self::span_defs_reference_any_key(names.map(|name| &guard.views[name].def), keys, false)
+    }
+
+    /// Whether any span view, including its RLS scope, reads attribute `key`. Callers use this
+    /// to hydrate or keep raw values that Merkle offload would replace with a pointer.
+    /// Never call it while holding the registry write lock.
+    pub(crate) fn spans_mvs_read_attribute(&self, key: &str) -> bool {
+        let Ok(guard) = self.mvs.read() else {
+            return true;
+        };
+        let key = key.to_ascii_lowercase();
+        let names = guard.by_source.get(&MvSourceTable::Spans).into_iter().flatten();
+        Self::span_defs_reference_any_key(
+            names.map(|name| &guard.views[name].def),
+            &[key.as_str()],
+            true,
+        )
+    }
+
+    /// `keys` must be lowercase. With `include_scope`, RLS filter columns count too.
+    fn span_defs_reference_any_key<'a>(
+        defs: impl Iterator<Item = &'a MaterializedViewDef>,
+        keys: &[&str],
+        include_scope: bool,
+    ) -> bool {
         fn expr_mentions_key(s: &str, keys: &[&str]) -> bool {
             let low = s.to_ascii_lowercase();
             for k in keys {
+                if k.is_empty() {
+                    continue;
+                }
                 let mut start = 0usize;
                 while let Some(pos) = low[start..].find(k) {
                     let abs = start + pos;
@@ -4936,7 +5224,9 @@ impl MaterializedViewCatalog {
                     if before_ok && after_ok {
                         return true;
                     }
-                    start = abs + 1;
+                    // `k` starts at `abs`, so stepping by its first char stays on a char
+                    // boundary and stops at `len`.
+                    start = abs + k.chars().next().map_or(1, char::len_utf8);
                 }
             }
             false
@@ -4957,12 +5247,14 @@ impl MaterializedViewCatalog {
                 MvFilter::Not(inner) => filter_mentions_key(inner, keys),
             }
         }
-        let Ok(guard) = self.mvs.read() else {
-            return true;
-        };
-        for name in guard.by_source.get(&MvSourceTable::Spans).into_iter().flatten() {
-            let mv = &guard.views[name];
-            for gk in &mv.def.group_by_keys {
+        for def in defs {
+            if def.source_table != MvSourceTable::Spans {
+                continue;
+            }
+            if include_scope && def.rls_filters.iter().any(|(col, _)| expr_mentions_key(col, keys)) {
+                return true;
+            }
+            for gk in &def.group_by_keys {
                 let needs = match gk {
                     MvGroupKey::Column(c) => expr_mentions_key(c, keys),
                     MvGroupKey::TimeBucket { column, .. } => expr_mentions_key(column, keys),
@@ -4973,7 +5265,7 @@ impl MaterializedViewCatalog {
                     return true;
                 }
             }
-            for agg in &mv.def.aggregates {
+            for agg in &def.aggregates {
                 if expr_mentions_key(&agg.expr, keys) {
                     return true;
                 }
@@ -4989,7 +5281,7 @@ impl MaterializedViewCatalog {
                     return true;
                 }
             }
-            if let Some(ref wf) = mv.def.where_filter
+            if let Some(ref wf) = def.where_filter
                 && filter_mentions_key(wf, keys)
             {
                 return true;
@@ -5070,7 +5362,14 @@ impl MaterializedViewCatalog {
         let lookup = {
             let guard = self.mvs.read().map_err(|e| DbError::LockPoisoned(e.to_string()))?;
             let mv = &guard.views[name];
-            if !populate && mv.state_corrupt {
+            if mv.state_corrupt {
+                if populate {
+                    // Groups that lost identity history would count a backfilled span
+                    // twice. CREATE OR REPLACE ... POPULATE builds a fresh view instead.
+                    return Err(DbError::InvalidArgument(format!(
+                        "materialized view '{name}' has corrupted or incomplete state and cannot be backfilled in place; rebuild with CREATE OR REPLACE MATERIALIZED VIEW ... POPULATE"
+                    )));
+                }
                 return Ok(0);
             }
             mv.seen_store
@@ -5221,8 +5520,9 @@ impl MaterializedViewCatalog {
         Ok(matched)
     }
 
-    /// O(batch) real-time incremental update of all `scores`-sourced MVs with
-    /// idempotent LWW dedup/retraction and O(batch) `.wal` delta persistence (`TRA-310`).
+    /// Real-time incremental update of all `scores`-sourced MVs with idempotent LWW
+    /// dedup/retraction (`TRA-310`). WAL deltas carry touched groups; periodic checkpoints
+    /// serialize all groups and spill pending identities into immutable runs, as for spans.
     pub fn on_scores_ingested(&self, scores: &[EvalScore]) -> Result<usize> {
         if scores.is_empty() || !self.has_scores_mvs() {
             return Ok(0);
@@ -5577,10 +5877,14 @@ impl MaterializedViewCatalog {
         }
         // A pre-DDL-log reader sees only the catalog checkpoint. Include newly created/dropped
         // views when explicitly flushing, without rewriting mv_catalog.json if nothing changed.
+        // While span recovery is pending, a stateless bundle publishes this checkpoint next to
+        // the previously published span view state, so keep new definitions in the durable
+        // DDL log until recovery completes.
         let guard = self.mvs.read().map_err(|e| DbError::LockPoisoned(e.to_string()))?;
         let catalog_path = self.data_dir.join("mv_catalog.json");
-        if self.catalog_log.has_pending()
-            || (!guard.views.is_empty() && !catalog_path.try_exists()?)
+        if !self.span_rebuild_pending()
+            && (self.catalog_log.has_pending()
+                || (!guard.views.is_empty() && !catalog_path.try_exists()?))
         {
             self.persist_catalog_locked(&guard.views)?;
         }
@@ -5660,29 +5964,56 @@ impl MaterializedViewCatalog {
         merge_states(states)
     }
 
-    /// Export all MV definitions and group states as JSON bytes for stateless S3 persistence.
+    /// Export all MV definitions and group states as JSON bytes (Multi-Raft snapshots).
+    ///
+    /// Each `spans` view also carries its span identity history (`seen_chunks`) from its
+    /// immutable runs and memory, and each `scores` view its per-score LWW history in the
+    /// same form, so an imported view can still retract a value counted before the
+    /// transfer (`TRA-310`). Export and import memory grows with that history.
     pub fn export_state_bytes(&self) -> Result<Vec<u8>> {
-        let guard = self
-            .mvs
-            .read()
-            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        let kr = self.active_master_key_ring();
+        // Pin the immutable runs for the whole export without holding the registry across
+        // file reads. Same lock order as flush and backup.
+        let _io = self.io_lock.lock().map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        let _scores = self.score_io.lock().map_err(|e| DbError::LockPoisoned(e.to_string()))?;
         self.ensure_span_views_ready()?;
-        let mut names: Vec<&String> = guard.views.keys().collect();
-        names.sort();
-        let mut arr = Vec::with_capacity(names.len());
-        for name in names {
-            let mv = &guard.views[name];
-            let mut obj = BTreeMap::new();
-            obj.insert("def".into(), mv.def.to_json());
-            obj.insert("has_retraction".into(), JsonValue::Bool(mv.has_retraction));
-            obj.insert("coverage_valid".into(), JsonValue::Bool(mv.coverage_valid));
-            if mv.state_corrupt {
-                obj.insert("state_corrupt".into(), JsonValue::Bool(true));
+        let mut entries = Vec::new();
+        {
+            let guard = self
+                .mvs
+                .read()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            let mut names: Vec<&String> = guard.views.keys().collect();
+            names.sort();
+            for name in names {
+                let mv = &guard.views[name];
+                let mut obj: BTreeMap<String, JsonValue> = BTreeMap::new();
+                obj.insert("def".into(), mv.def.to_json());
+                obj.insert("has_retraction".into(), JsonValue::Bool(mv.has_retraction));
+                obj.insert("coverage_valid".into(), JsonValue::Bool(mv.coverage_valid));
+                if mv.state_corrupt {
+                    obj.insert("state_corrupt".into(), JsonValue::Bool(true));
+                }
+                obj.insert(
+                    "groups".into(),
+                    JsonValue::Array(mv.groups.iter().map(|(k, e)| e.to_json(k)).collect()),
+                );
+                let has_history = matches!(
+                    mv.def.source_table,
+                    MvSourceTable::Spans | MvSourceTable::Scores
+                );
+                let store = has_history.then(|| SeenSpanStore {
+                    mem: mv.seen_store.mem.clone(),
+                    runs: mv.seen_store.runs.clone(),
+                });
+                entries.push((obj, store));
             }
-            obj.insert(
-                "groups".into(),
-                JsonValue::Array(mv.groups.iter().map(|(k, e)| e.to_json(k)).collect()),
-            );
+        }
+        let mut arr = Vec::with_capacity(entries.len());
+        for (mut obj, store) in entries {
+            if let Some(store) = store {
+                obj.insert("seen_chunks".into(), store.export_chunks(kr.as_ref())?);
+            }
             arr.push(JsonValue::Object(obj));
         }
         let mut root = BTreeMap::new();
@@ -5692,6 +6023,13 @@ impl MaterializedViewCatalog {
     }
 
     /// Hydrate MVs from bytes produced by [`Self::export_state_bytes`].
+    ///
+    /// A `spans` or `scores` view restores its identity history from `seen_chunks` as a new
+    /// seen run. A bundle from an older exporter has none. A score view from such a bundle
+    /// imports its groups as before, without per-score history. A span view with groups
+    /// from such a bundle still imports, but refuses direct reads and ingest until
+    /// `CREATE OR REPLACE MATERIALIZED VIEW ... POPULATE` rebuilds it, because a later
+    /// update could not retract the value it replaces.
     pub fn import_state_bytes(&self, bytes: &[u8]) -> Result<()> {
         let text = std::str::from_utf8(bytes).map_err(|e| DbError::Corruption(e.to_string()))?;
         let parsed = json::parse(text)?;
@@ -5720,16 +6058,72 @@ impl MaterializedViewCatalog {
                     }
                 }
                 loaded.recompute_total_count_rows();
+                let is_spans = loaded.def.source_table == MvSourceTable::Spans;
+                if is_spans || loaded.def.source_table == MvSourceTable::Scores {
+                    let kind = if is_spans { "span" } else { "score" };
+                    match item.get("seen_chunks") {
+                        Some(JsonValue::Array(chunks)) => {
+                            for chunk in chunks {
+                                let encoded = chunk.as_str().ok_or_else(|| {
+                                    DbError::Corruption(format!(
+                                        "MV '{}' has an invalid {kind} identity chunk",
+                                        loaded.def.name
+                                    ))
+                                })?;
+                                loaded.apply_seen_records(&base64_decode(encoded)?)?;
+                            }
+                        }
+                        Some(_) => {
+                            return Err(DbError::Corruption(format!(
+                                "MV '{}' has invalid {kind} version history",
+                                loaded.def.name
+                            )));
+                        }
+                        // Older exporters sent score views without their per-score history.
+                        // Such a view imports its groups as before (`TRA-310`).
+                        None if loaded.groups.is_empty() || !is_spans => {}
+                        None => {
+                            // An older exporter sent the groups without their identity
+                            // history. Keep the bundle importable, but never let a later
+                            // update count a span twice.
+                            loaded.coverage_valid = false;
+                            loaded.state_corrupt = true;
+                        }
+                    }
+                }
                 fresh.insert(loaded.def.name.clone(), loaded);
             }
         }
         let _io = self.io_lock.lock().map_err(|e| DbError::LockPoisoned(e.to_string()))?;
         let _scores = self.score_io.lock().map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        let kr = self.active_master_key_ring();
+        let old: HashMap<String, u64> = {
+            let guard = self
+                .mvs
+                .read()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            guard
+                .views
+                .iter()
+                .map(|(name, mv)| (name.clone(), mv.wal_seq.max(mv.seen_store.sst_seq())))
+                .collect()
+        };
+        // Write every imported checkpoint, its seen run included, before replacing the
+        // registry. Old runs stay on disk until no registered view references them.
+        for (name, mv) in &mut fresh {
+            // Never reuse a sequence referenced by an existing checkpoint.
+            mv.wal_seq = old.get(name).copied().unwrap_or(0).saturating_add(1);
+            mv.checkpoint_wal_seq = mv.wal_seq;
+            mv.seen_store
+                .spill(&self.states_dir, name, mv.wal_seq, kr.as_ref())?;
+            self.write_mv_state_file_with_kr(name, &mv.encode_state_bin(), kr.as_ref())?;
+            self.reset_wal(name)?;
+        }
+        self.persist_catalog_locked(&fresh)?;
         let mut guard = self
             .mvs
             .write()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-        let old_names: Vec<String> = guard.views.keys().cloned().collect();
         *guard = MvRegistry::from_views(fresh);
         self.dirty_wals.lock().map_err(|e| DbError::LockPoisoned(e.to_string()))?.clear();
         let has_any_span = guard
@@ -5744,14 +6138,12 @@ impl MaterializedViewCatalog {
         self.span_coverage_valid
             .store(span_cov, AtomicOrdering::Release);
         self.update_source_counts(&guard);
-        self.persist_catalog_locked(&guard.views)?;
-        for old in old_names {
-            let _ = cleanup_mv_seen_sst_files(&self.states_dir, &old, &[]);
+        // Best effort, as on open: keep exactly the runs the new checkpoints reference.
+        for name in old.keys().filter(|name| !guard.views.contains_key(*name)) {
+            let _ = cleanup_mv_seen_sst_files(&self.states_dir, name, &[]);
         }
         for (name, mv) in guard.views.iter() {
-            let _ = cleanup_mv_seen_sst_files(&self.states_dir, name, &[]);
-            self.write_mv_state_file(name, &mv.encode_state_bin())?;
-            self.reset_wal(name)?;
+            let _ = cleanup_mv_seen_sst_files(&self.states_dir, name, &mv.seen_store.runs);
         }
         Ok(())
     }
@@ -6459,7 +6851,7 @@ impl RowAccessor for ScoreAccessor<'_> {
             "value_cat" | "output_str" => sc.value_cat.clone().map(JsonValue::String),
             "source" => Some(JsonValue::String(sc.source.as_str().to_string())),
             "evaluator_version" => Some(JsonValue::String(sc.evaluator_version.clone())),
-            "rationale" => Some(JsonValue::String(sc.rationale.clone())),
+            "rationale" => Some(JsonValue::String(sc.display_rationale())),
             "experiment_id" => Some(JsonValue::String(sc.experiment_id.clone())),
             "dataset_item_id" => Some(JsonValue::String(sc.dataset_item_id.clone())),
             "created_at" | "created_ns" | "start_time" => {
@@ -6828,6 +7220,23 @@ pub fn parse_interval_secs(raw: &str) -> Option<u64> {
         TimeBucketGranularity::IntervalSecs(s) => Some(s),
         _ => None,
     }
+}
+
+/// `true` when `eval_mv_expr` reads `name` as a lookup of the column or span attribute named
+/// exactly `name`, not as a literal, a function call or `+`/`-`/`*`/`/` arithmetic. CREATE
+/// MATERIALIZED VIEW refuses other names in group keys and aggregate arguments (TRA-276).
+pub fn mv_expr_is_column_lookup(name: &str) -> bool {
+    !name.is_empty()
+        && strip_outer_parens(name) == name
+        && !name.starts_with('\'')
+        && !name.contains('`')
+        && !["null", "true", "false"]
+            .iter()
+            .any(|kw| name.eq_ignore_ascii_case(kw))
+        && name.parse::<i64>().is_err()
+        && !name.parse::<f64>().is_ok_and(f64::is_finite)
+        && split_func_call(name).is_none()
+        && split_top_level_arith(name).is_none()
 }
 
 fn strip_outer_parens(mut s: &str) -> &str {
@@ -7254,6 +7663,35 @@ mod tests {
     }
 
     #[test]
+    fn span_view_attribute_matches_can_overlap_and_include_scope() {
+        let def = MaterializedViewDef::new(
+            "overlap",
+            MvSourceTable::Spans,
+            None,
+            vec![MvGroupKey::Column("xa.a.a".into())],
+            None,
+            vec![MvAggregateSpec::new("cnt", MvAggregateFunc::Count, "*")],
+        );
+        let mentions = |key: &str, scope: bool| {
+            MaterializedViewCatalog::span_defs_reference_any_key(std::iter::once(&def), &[key], scope)
+        };
+        // A rejected match at a non-boundary must not hide an overlapping one.
+        assert!(mentions("a.a", false));
+        assert!(!mentions("a.a.a", false));
+        let mut scoped = def.clone();
+        scoped.rls_filters = vec![("project_id".into(), "acme".into())];
+        let scope = |include: bool| {
+            MaterializedViewCatalog::span_defs_reference_any_key(
+                std::iter::once(&scoped),
+                &["project_id"],
+                include,
+            )
+        };
+        assert!(scope(true));
+        assert!(!scope(false));
+    }
+
+    #[test]
     fn tra278_reads_and_score_writes_continue_during_checkpoint() {
         use std::{sync::mpsc, thread, time::Duration};
         let dir = std::env::temp_dir().join(format!("tra278_lock_{}", SpanId::new_random().to_hex()));
@@ -7298,6 +7736,56 @@ mod tests {
         for name in ["span_mv", "score_mv"] {
             assert_eq!(cat.query_mv_rows(name).unwrap()[0].values["cnt"].as_u64(), Some(1));
         }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn tra278_erasure_rebuild_releases_registry_during_scan() {
+        use std::{sync::mpsc, thread, time::Duration};
+        let dir = std::env::temp_dir().join(format!("tra278_rebuild_{}", SpanId::new_random().to_hex()));
+        let cat = MaterializedViewCatalog::open(&dir).unwrap().with_checkpoint_every(1);
+        for (name, source, field) in [
+            ("span_mv", MvSourceTable::Spans, "project_id"),
+            ("score_mv", MvSourceTable::Scores, "name"),
+        ] {
+            cat.create_mv(MaterializedViewDef::new(
+                name, source, None, vec![MvGroupKey::Column(field.into())], None,
+                vec![MvAggregateSpec::new("cnt", MvAggregateFunc::Count, "*")],
+            ), false).unwrap();
+        }
+        let erased = mk_lww_span(TraceId([1; 16]), SpanId([1; 8]), "gone", 1., 1, false);
+        let kept = mk_lww_span(TraceId([2; 16]), SpanId([2; 8]), "kept", 1., 1, false);
+        assert_eq!(cat.on_spans_ingested(&[erased, kept.clone()]).unwrap(), 2);
+        let score = EvalScore::from_json(&json::parse(
+            r#"{"trace_id":"4bf92f3577b34da6a3ce929d0e0e4736","score_id":"s","name":"ok","value":1}"#
+        ).unwrap()).unwrap();
+        // The engine sets the marker before erasing, which fences span-view reads.
+        cat.set_span_rebuild_pending(true);
+        let (done, result) = mpsc::channel();
+        thread::scope(|scope| {
+            let cat = &cat;
+            let mut during = None;
+            cat.rebuild_span_views(None, |update, _| {
+                // Score views stay readable and writable while the span scan runs.
+                scope.spawn(move || {
+                    let fenced = cat.query_mv_rows("span_mv").is_err();
+                    let rows = cat.query_mv_rows("score_mv").unwrap().len();
+                    let scored = cat.on_scores_ingested(&[score]).unwrap();
+                    done.send((fenced, rows, scored)).unwrap();
+                });
+                during = Some(result.recv_timeout(Duration::from_secs(5)));
+                update(&[kept])
+            }).unwrap();
+            assert_eq!(during.unwrap().unwrap(), (true, 0, 1));
+        });
+        cat.set_span_rebuild_pending(false);
+        drop(cat);
+        let cat = MaterializedViewCatalog::open(&dir).unwrap();
+        let rows = cat.query_mv_rows("span_mv").unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].group_keys["project_id"], JsonValue::String("kept".into()));
+        assert_eq!(rows[0].values["cnt"].as_u64(), Some(1));
+        assert_eq!(cat.query_mv_rows("score_mv").unwrap()[0].values["cnt"].as_u64(), Some(1));
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -7793,6 +8281,10 @@ mod tests {
                 !loaded.coverage_valid,
                 "TRA-53: legacy MV with >=200,000 inline seen entries MUST invalidate coverage_valid!"
             );
+            assert!(
+                loaded.state_corrupt,
+                "TRA-53: legacy MV with >=200,000 inline seen entries MUST refuse direct reads"
+            );
         }
 
         // 2. Missing or corrupt plaintext `.seen.*.sst` MUST quarantine & invalidate on open
@@ -7824,6 +8316,11 @@ mod tests {
         assert!(
             !cat2.is_span_coverage_valid(),
             "quarantined MV must have span_coverage_valid = false"
+        );
+        assert!(
+            cat2.query_mv_rows("mv_up")
+                .is_err_and(|e| e.to_string().contains("corrupted or incomplete state")),
+            "MV quarantined on open must refuse direct reads"
         );
 
         // 3. Corrupt plaintext SST block during ingest MUST quarantine & invalidate coverage
@@ -7883,8 +8380,120 @@ mod tests {
                 !cat_re.is_span_coverage_valid(),
                 "corrupt plaintext SST quarantine during ingest must invalidate coverage_valid"
             );
+            assert!(
+                cat_re
+                    .query_mv_rows("mv_up2")
+                    .is_err_and(|e| e.to_string().contains("corrupted or incomplete state")),
+                "MV quarantined during ingest must refuse direct reads"
+            );
         }
         let _ = fs::remove_dir_all(&dir2);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Inline `seen` records as pre-SST builds wrote them, keyed `k{first}..k{first + n - 1}`.
+    fn legacy_seen_obj(first: u32, n: u32) -> BTreeMap<String, JsonValue> {
+        (first..first + n)
+            .map(|i| {
+                let mut rec = BTreeMap::new();
+                rec.insert("g".into(), JsonValue::String("p".into()));
+                rec.insert("v".into(), JsonValue::Int(1));
+                rec.insert("d".into(), JsonValue::Bool(false));
+                rec.insert("n".into(), JsonValue::Array(Vec::new()));
+                (format!("k{i}"), JsonValue::Object(rec))
+            })
+            .collect()
+    }
+
+    /// A pre-SST v3 `.bin` checkpoint (no `seen_sst_seq`) whose inline `seen` map holds `n_seen`.
+    fn legacy_seen_state_bin(mv: &str, wal_seq: u64, n_seen: u32) -> Vec<u8> {
+        let mut root = BTreeMap::new();
+        root.insert("mv".into(), JsonValue::String(mv.into()));
+        root.insert("checkpoint_wal_seq".into(), JsonValue::Int(wal_seq as i64));
+        root.insert("coverage_valid".into(), JsonValue::Bool(true));
+        root.insert("groups".into(), JsonValue::Array(Vec::new()));
+        root.insert("seen".into(), JsonValue::Object(legacy_seen_obj(0, n_seen)));
+        let payload = JsonValue::Object(root).to_canonical_string().into_bytes();
+        let mut bin = Vec::with_capacity(28 + payload.len());
+        bin.extend_from_slice(MV_STATE_MAGIC);
+        bin.extend_from_slice(&MV_STATE_VERSION_V3.to_le_bytes());
+        bin.extend_from_slice(&wal_seq.to_le_bytes());
+        bin.extend_from_slice(&(payload.len() as u64).to_le_bytes());
+        bin.extend_from_slice(&crc32c(&payload).to_le_bytes());
+        bin.extend_from_slice(&payload);
+        bin
+    }
+
+    /// TRA-53: a pre-SST MV could pass the old 200,000-key cap in its WAL tail rather than in
+    /// its `.bin` checkpoint. Opening the catalog replays the tail, so the MV must come up
+    /// invalid and refuse direct reads, and stay refused after the next open. The same
+    /// checkpoint with an empty WAL stays readable.
+    #[test]
+    fn test_tra53_legacy_wal_tail_reaching_200k_refuses_direct_reads_on_open() {
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_tra53_legacy_wal_tail_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        {
+            let cat = MaterializedViewCatalog::open(&dir).unwrap();
+            cat.create_mv(
+                MaterializedViewDef::new(
+                    "mv_tail",
+                    MvSourceTable::Spans,
+                    None,
+                    vec![MvGroupKey::Column("project_id".into())],
+                    None,
+                    vec![MvAggregateSpec::new("cnt", MvAggregateFunc::Count, "1")],
+                ),
+                false,
+            )
+            .unwrap();
+            cat.flush().unwrap();
+        }
+        let states = dir.join("mv_states");
+        let bin_path = states.join("mv_tail.bin");
+        let wal_path = states.join("mv_tail.wal");
+        let refused = |cat: &MaterializedViewCatalog| {
+            cat.query_mv_rows("mv_tail")
+                .is_err_and(|e| e.to_string().contains("corrupted or incomplete state"))
+        };
+
+        // Control: a legacy checkpoint below the cap with an empty WAL stays readable.
+        fs::write(&bin_path, legacy_seen_state_bin("mv_tail", 1, 150_000)).unwrap();
+        init_mv_wal_file(&wal_path).unwrap();
+        {
+            let cat = MaterializedViewCatalog::open(&dir).unwrap();
+            assert!(cat.is_span_coverage_valid());
+            assert!(
+                cat.query_mv_rows("mv_tail").is_ok(),
+                "a legacy MV below the 200k cap must stay readable"
+            );
+        }
+
+        // The same checkpoint plus one legacy JSON WAL frame that brings the inline seen map to
+        // 200,000 keys. Like every pre-SST frame, it carries coverage_valid = true.
+        fs::write(&bin_path, legacy_seen_state_bin("mv_tail", 1, 150_000)).unwrap();
+        init_mv_wal_file(&wal_path).unwrap();
+        let mut frame = BTreeMap::new();
+        frame.insert("groups".into(), JsonValue::Array(Vec::new()));
+        frame.insert("coverage_valid".into(), JsonValue::Bool(true));
+        frame.insert("seen".into(), JsonValue::Object(legacy_seen_obj(150_000, 50_000)));
+        let payload = JsonValue::Object(frame).to_canonical_string().into_bytes();
+        append_mv_wal_frame_opts(&wal_path, 1, &payload, true).unwrap();
+        let cat = MaterializedViewCatalog::open(&dir).unwrap();
+        assert!(
+            !cat.is_span_coverage_valid(),
+            "TRA-53: a legacy WAL tail reaching 200,000 seen keys must invalidate coverage"
+        );
+        assert!(
+            refused(&cat),
+            "TRA-53: a legacy WAL tail reaching 200,000 seen keys must refuse direct reads"
+        );
+        drop(cat);
+        let cat = MaterializedViewCatalog::open(&dir).unwrap();
+        assert!(refused(&cat), "the refusal must survive the next open");
+        drop(cat);
         let _ = fs::remove_dir_all(&dir);
     }
 }

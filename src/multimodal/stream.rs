@@ -18,7 +18,7 @@ pub enum ChunkEncoding {
     RawLz4 = 0,
     /// Lossless PCM16 Delta-ZigZag + Byte-Plane + LZ4 with 20ms Silence-DTX collapsing.
     Pcm16DeltaDtx = 1,
-    /// Entire audio chunk is below silence threshold (0 payload bytes stored; comfort noise/zero synth on decode).
+    /// Decodes to zeros with no stored payload. Lossless for digital silence only.
     SilenceDtx = 2,
     /// Video/screen pixel frame XOR'd against `keyframe_hash` then LZ4-compressed (lossless!).
     FrameXorDelta = 3,
@@ -64,6 +64,15 @@ pub struct PcmAnalysis {
 /// Analyze raw signed 16-bit little-endian PCM audio in pure Rust (zero dependencies).
 /// Extracts RMS dBFS, peak dBFS, clipping count, ZCR, adaptive SNR dB, and 20ms energy VAD segments.
 pub fn analyze_pcm16(pcm_le: &[u8], sample_rate_hz: u32, channels: u16) -> PcmAnalysis {
+    analyze_pcm16_with_peak(pcm_le, sample_rate_hz, channels).0
+}
+
+/// Return the exact peak magnitude alongside the VAD metrics so storage need not rescan the PCM.
+pub(crate) fn analyze_pcm16_with_peak(
+    pcm_le: &[u8],
+    sample_rate_hz: u32,
+    channels: u16,
+) -> (PcmAnalysis, i32) {
     let sr = sample_rate_hz.max(1) as usize;
     let ch = channels.max(1) as usize;
     let total_samples = pcm_le.len() / 2;
@@ -71,7 +80,7 @@ pub fn analyze_pcm16(pcm_le: &[u8], sample_rate_hz: u32, channels: u16) -> PcmAn
     let duration_ms = ((total_frames as u64) * 1000) / (sr as u64);
 
     if total_samples == 0 {
-        return PcmAnalysis {
+        let analysis = PcmAnalysis {
             sample_count: 0,
             duration_ms: 0,
             rms_dbfs: -96.0,
@@ -84,6 +93,7 @@ pub fn analyze_pcm16(pcm_le: &[u8], sample_rate_hz: u32, channels: u16) -> PcmAn
             longest_silence_ms: 0,
             speech_segments_ms: Vec::new(),
         };
+        return (analysis, 0);
     }
 
     let mut sum_sq = 0.0f64;
@@ -205,7 +215,7 @@ pub fn analyze_pcm16(pcm_le: &[u8], sample_rate_hz: u32, channels: u16) -> PcmAn
         0.0
     };
 
-    PcmAnalysis {
+    let analysis = PcmAnalysis {
         sample_count: total_samples,
         duration_ms,
         rms_dbfs,
@@ -217,17 +227,18 @@ pub fn analyze_pcm16(pcm_le: &[u8], sample_rate_hz: u32, channels: u16) -> PcmAn
         is_silence: voiced_frames == 0 && peak_dbfs <= SILENCE_DBFS,
         longest_silence_ms: (max_silence_frames as u64) * 20,
         speech_segments_ms,
-    }
+    };
+    (analysis, peak)
 }
 
 /// Pure-Rust PCM16 Voice Audio Codec (`PCM16_DELTA_DTX`):
-/// 1. Splits audio into 20ms frames; frames whose max amplitude <= `silence_amp_threshold`
-///    (default `160` ≈ -46 dBFS, or `0` for strict bit-exact lossless) are collapsed into a 1-byte
-///    silence run-length token (DTX — Discontinuous Transmission) so dead air takes ~0 bytes!
-/// 2. Active speech frames are delta-encoded (`d[i] = x[i] - x[i-1]`), ZigZag mapped to `u16`,
+/// 1. Collapses 20ms frames whose peak magnitude is at most `silence_amp_threshold` into
+///    runs of zeros (DTX). Media tracks use `0` for bit-exact reconstruction. Positive
+///    thresholds are lossy. Negative thresholds disable DTX.
+/// 2. Other frames are delta-encoded (`d[i] = x[i] - x[i-1]`), ZigZag mapped to `u16`,
 ///    byte-plane separated (high bytes together, low bytes together), and LZ4 compressed.
 ///
-/// Format: `[magic: b"TPD1"][sample_count: u32 LE][frame_samples: u32 LE][lz4_compressed_stream]`
+/// Format: `[magic: b"TPD1"][sample_count: u32 LE][raw_stream_len: u32 LE][lz4_compressed_stream]`
 pub fn encode_pcm16_delta_dtx(
     pcm_le: &[u8],
     sample_rate_hz: u32,
@@ -474,6 +485,7 @@ pub struct MediaChunkRef {
     pub raw_bytes: u64,
     pub stored_bytes: u64,
     pub is_keyframe: bool,
+    /// Voice activity classification. Quiet nonzero PCM can also set this flag.
     pub is_silence: bool,
     pub rms_dbfs: Option<f64>,
     pub speech_ratio: Option<f64>,

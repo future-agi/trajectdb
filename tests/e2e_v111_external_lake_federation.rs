@@ -1233,6 +1233,8 @@ fn test_security_sandbox_dos_caps_tenant_isolation_and_kms_tde_text01() {
     fs::write(&secret_file, &valid_pq).unwrap();
 
     let policy = ExternalAccessPolicy::with_local_root(&sandbox);
+    // Only the Unix-only symlink checks below use this scanner.
+    #[cfg(unix)]
     let scanner = ExternalParquetScanner::new(policy.clone());
 
     // 1. Path traversal, NUL byte, percent-encoded traversal, and SSRF rejections!

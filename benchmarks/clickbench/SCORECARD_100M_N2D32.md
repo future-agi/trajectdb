@@ -1,7 +1,7 @@
 # ClickBench 100M Verified Same-VM Scorecard (GCP `n2d-standard-32`)
 
 - **Artifact:** [`gcp_100m_n2d_standard_32.json`](gcp_100m_n2d_standard_32.json)
-- **Hardware:** GCP `n2d-standard-32` (32 vCPU AMD EPYC 7B13, 125 GiB RAM, Local SSD)
+- **Hardware:** GCP `n2d-standard-32` (32 vCPU AMD EPYC 7B13, 125 GiB RAM, Local SSD). Not recorded in this artifact, which has no hardware field and names `n2d-standard-32` only in its file name; the only committed hardware record for these `n2d-standard-32` runs is `hardware_spec` in [`gcp_1m_hot_n2d_standard_32.json`](../prod_200x_suite/gcp_1m_hot_n2d_standard_32.json)
 - **Dataset:** Official ClickBench 100M (`99,997,497` rows across 100 Parquet partitions)
 - **Comparator:** Same-VM DuckDB `2.0.1` (`18.10 GiB` `.duckdb`, `79.76 s` load) vs TrajectDB (`10.03 GiB`, 100 `.ctseg` segments; `load_secs: null` — TrajectDB load time was not captured in this `--skip-load` query sweep)
 - **Cache policy:** SQL query cache `OFF` (`query_cache_hits = 0`); Linux OS page caches dropped (`echo 3 > /proc/sys/vm/drop_caches`) before every cold trial (`tries = 3`)

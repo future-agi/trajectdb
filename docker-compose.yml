@@ -2,11 +2,14 @@
 # - MinIO S3-compatible object store (petabyte S3-primary backend)
 # - 3 mTLS Storage Shards (private internal network — NOT published on host!)
 # - 1 Stateless S3 Compactor daemon
-# - 1 mTLS Distributed Coordinator (the ONLY published entrypoint on 4318)
+# - 1 mTLS Distributed Coordinator (the ONLY published entrypoint, on host loopback 127.0.0.1:4318)
 #
-# Quick setup: place PEM certs & secrets under ./deploy/local-secrets/
-# (ca.crt, server.crt, server.key, client.crt, client.key, api-keys, kms-keys)
-# before running `docker compose up --build`.
+# From the repository root, once per new set of data volumes:
+#   ./scripts/generate_compose_secrets.sh
+#   docker compose --env-file deploy/local-secrets/compose.env up --build
+# The generator writes ca.crt, server.crt, server.key, client.crt, client.key, api-keys and
+# kms-keys under ./deploy/local-secrets/. Reuse the original secrets when restarting.
+# Details in docs/operations/production-deployment.md (Local Compose).
 services:
   minio:
     image: minio/minio:RELEASE.2025-02-07T23-21-09Z
@@ -228,7 +231,7 @@ services:
     networks:
       - trajectdb-internal
     ports:
-      - "4318:4318"
+      - "127.0.0.1:4318:4318"
     read_only: true
     tmpfs:
       - /tmp

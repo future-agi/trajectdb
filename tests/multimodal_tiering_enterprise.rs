@@ -332,7 +332,21 @@ fn vacuum_reclaims_media_bytes_but_preserves_shared_assets() {
     verify_media_reclaim(true);
 }
 
+// After a local reclaim, the integrity scrub and the signed compliance report
+// must both verify the new Merkle generation.
+fn verify_reclaimed_generation(db: &TrajectDb) {
+    let report = db.verify_integrity().unwrap();
+    assert!(report.is_healthy(), "{report:?}");
+    assert!(report.chunks_blake3_verified > 0, "{report:?}");
+    let bundle = db.verify_compliance().unwrap();
+    let key = db.attestation_verifying_key().unwrap();
+    trajectdb::security::compliance::verify_compliance_bundle_strict(&bundle, &key).unwrap();
+}
+
 fn verify_media_reclaim(fast: bool) {
+    use trajectdb::model::span::ChatMessage;
+    use trajectdb::query::compaction::RehydrateMode;
+
     let dir = std::env::temp_dir().join(format!("media_reclaim_{}", SpanId::new_random()));
     let mut cfg = DbConfig::new(&dir);
     if fast {
@@ -351,7 +365,20 @@ fn verify_media_reclaim(fast: bool) {
     let get = |addr: &str, hash: Hash256| {
         http_req_auth(addr, "GET", &format!("/api/v1/media/{hash}"), &[], None)
     };
+    // Bob's span is the span-text positive control, checked in the same run as the canary scan.
+    let bob_trace = TraceId::new_random();
+    db.ingest_span(Span {
+        trace_id: bob_trace,
+        span_id: SpanId::new_random(),
+        user_id: "bob".into(),
+        input_messages: vec![ChatMessage::new("user", "bob question"), ChatMessage::new("user", "bob follow-up")],
+        output_text: "bob output".into(),
+        ..Span::default()
+    })
+    .unwrap();
     db.flush().unwrap();
+    let bob_head = db.get_trace_spans(&bob_trace).unwrap()[0].context_dag_head.unwrap();
+    db.record_compaction_trace_head(&bob_trace.to_hex(), "default", bob_head.0).unwrap();
     assert_eq!(get(&srv.addr, deleted), (200, alice.clone()));
     assert!(db.media_acl().has_entry(&deleted.to_hex()));
     assert!(contains_canary(&dir, &alice));
@@ -366,13 +393,23 @@ fn verify_media_reclaim(fast: bool) {
         fs::write(dir.join("chunks").join(name), b"interrupted write").unwrap();
     }
     fs::create_dir(dir.join("chunks/merkle_idx.restore_bak.42")).unwrap();
-    db.query("VACUUM").unwrap();
+    let vacuum = db.query("VACUUM").unwrap();
+    assert_eq!(vacuum.rows[0][3].as_str(), Some("reclaimed_local"));
     assert!(!dir.join("chunks/purge.pending").exists());
+    verify_reclaimed_generation(&db);
     let verify = |db: &TrajectDb, addr: &str| {
         assert_eq!(get(addr, deleted).0, 404);
         assert!(db.read_multimodal_blob(deleted).is_err());
         assert_eq!(get(addr, kept), (200, bob.clone()));
         assert_eq!(get(addr, shared), (200, b"shared".to_vec()));
+        let bob_span = db.get_trace_spans_hydrated(&bob_trace).unwrap().remove(0);
+        assert_eq!(bob_span.output_text, "bob output");
+        assert_eq!(bob_span.input_messages.len(), 2);
+        let turns = db
+            .rehydrate_trajectory(&bob_trace.to_hex(), "default", RehydrateMode::FullLossless)
+            .unwrap()
+            .turns;
+        assert_eq!(turns.len(), 2, "bob's recorded head must still rehydrate after alice's erasure");
     };
     verify(&db, &srv.addr);
     srv.stop();
@@ -426,6 +463,13 @@ fn purge_reclaims_interned_spans_and_recorded_heads_across_restart() {
     let srv = spawn_server(db.clone(), "127.0.0.1:0", 2).unwrap();
     let blob = |addr: &str| http_req_auth(addr, "GET", &format!("/api/v1/blobs/{attr}?raw=1"), &[], None);
     assert_eq!(blob(&srv.addr), (200, "alice".repeat(4096).into_bytes()));
+    // Before the erasure the image route reaches the stored output bytes. They are not an
+    // image, so it answers with an error, but not 404: the 404 checked after the erasure comes
+    // from the erasure mask, not from a missing payload.
+    assert_ne!(
+        http_req_auth(&srv.addr, "GET", &format!("/api/v1/media/image/{output}"), &[], None).0,
+        404
+    );
     for tid in [alice, bob, purged] {
         let head = db.get_trace_spans(&tid).unwrap()[0].context_dag_head.unwrap();
         db.record_compaction_trace_head(&tid.to_hex(), "default", head.0).unwrap();
@@ -456,8 +500,12 @@ fn purge_reclaims_interned_spans_and_recorded_heads_across_restart() {
         assert_eq!(kept.output_text, "bob output");
         assert_eq!(kept.input_messages.len(), 2);
         assert_eq!(kept.attributes["detail"], JsonValue::String("bob".repeat(4096)));
+        let bob_turns = db.rehydrate_trajectory(&bob.to_hex(), "default", RehydrateMode::FullLossless).unwrap().turns;
+        assert_eq!(bob_turns.len(), 2, "bob's recorded head must still rehydrate after the erasures");
         assert_eq!(db.get_blob_fastcdc(&pinned, 65536).unwrap().unwrap(), "third".repeat(4096).as_bytes());
         assert_eq!(db.get_raw_image_lossless(&image, 1024).unwrap().unwrap().pixels, pixels);
+        // Positive control for the image route: a stored image is still served to the same admin.
+        assert_eq!(http_req_auth(addr, "GET", &format!("/api/v1/media/image/{image}"), &[], None).0, 200);
         assert_eq!(http_req_auth(addr, "GET", &format!("/api/v1/media/image/{output}"), &[], None).0, 404);
         assert!(db.reconstruct_messages(head).is_err());
     };
@@ -465,7 +513,9 @@ fn purge_reclaims_interned_spans_and_recorded_heads_across_restart() {
     srv.stop();
     drop(db);
     let db = TrajectDb::open(cfg.clone()).unwrap();
-    db.query("VACUUM").unwrap();
+    let vacuum = db.query("VACUUM").unwrap();
+    assert_eq!(vacuum.rows[0][3].as_str(), Some("reclaimed_local"));
+    verify_reclaimed_generation(&db);
     drop(db);
     {
         let store = MerkleDagStore::open(dir.join("chunks")).unwrap();
@@ -1068,6 +1118,7 @@ fn test_multimodal_computer_use_cold_tape_and_enterprise_sql() {
         tape_after_secs: None,
         expire_after_secs: None,
         keep_eval_scores_forever: true,
+        rules: Vec::new(),
         created_ns: now_unix_nanos(),
     })
     .unwrap();

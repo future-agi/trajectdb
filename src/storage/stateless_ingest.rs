@@ -1658,6 +1658,27 @@ pub(crate) fn span_memory_bytes(s: &Span) -> usize {
             .sum::<usize>()
 }
 
+/// Local stand-in path for a segment that lives only in the object store.
+///
+/// Nothing is ever written there. Its file name `seg_{segment_id}.tseg` carries the decimal
+/// segment ID that the section AAD (`tseg:{segment_id}:...`) is bound to. The path is
+/// relative, so it resolves against the process's current directory (the directory part is
+/// `s3-remote:` on Unix), and nothing stops that directory from existing: section reads try the
+/// local path before the object store, and the `<path>.tdv` deletion-vector sidecar is loaded
+/// when present, so files placed there are read in place of the object-store bytes. Windows
+/// rejects a `:` in a path component with os error 123 instead of reporting the file as
+/// missing, so the Windows spelling has no `:`. Every other target keeps the original string.
+fn remote_segment_placeholder(segment_id: u64) -> PathBuf {
+    #[cfg(not(windows))]
+    {
+        PathBuf::from(format!("s3-remote://seg_{segment_id}.tseg"))
+    }
+    #[cfg(windows)]
+    {
+        PathBuf::from(format!("s3-remote/seg_{segment_id}.tseg"))
+    }
+}
+
 fn generate_unique_segment_id() -> u64 {
     let mut buf = [0u8; 8];
     let raw = if getrandom::getrandom(&mut buf).is_ok() {
@@ -2928,8 +2949,7 @@ impl StatelessS3Ingestor {
         let mut input_rows = 0usize;
         let mut next_rank = 0usize;
         for seg_meta in candidates {
-            let placeholder =
-                PathBuf::from(format!("s3-remote://seg_{}.tseg", seg_meta.segment_id));
+            let placeholder = remote_segment_placeholder(seg_meta.segment_id);
             let remote_seg = ColumnarSegment::open_remote_with_keyring(
                 placeholder,
                 seg_meta.object_key.clone(),
@@ -2974,12 +2994,19 @@ impl StatelessS3Ingestor {
         output_spans: &[Span],
         required_base_version: Option<u64>,
     ) -> Result<Option<(u64, Option<StatelessManifestSegment>)>> {
+        // Compaction and DELETE/erasure rewrites count a failed segment upload or manifest CAS
+        // commit in `s3_errors_total`, as span flushes do in `flush_batch_inner` (`TRA-346`).
+        // A clean conflict abort (`Ok(None)`) is not an error and is not counted.
         let (new_seg_opt, uploaded_bytes, cas_started) =
             if output_spans.is_empty() {
                 (None, 0u64, None)
             } else {
-                let (seg_entry, _, up_bytes, started) =
-                    self.core.encode_and_upload_segment(output_spans)?;
+                let (seg_entry, _, up_bytes, started) = self
+                    .core
+                    .encode_and_upload_segment(output_spans)
+                    .inspect_err(|_| {
+                        self.core.s3_errors_total.fetch_add(1, Ordering::Relaxed);
+                    })?;
                 (Some(seg_entry), up_bytes, Some(started))
             };
         let cas_res = self.core.commit_manifest_change_cas(
@@ -2989,7 +3016,10 @@ impl StatelessS3Ingestor {
             required_base_version,
             cas_started,
         );
-        let Some((manifest_version, _)) = cas_res? else {
+        let Some((manifest_version, _)) = cas_res.inspect_err(|_| {
+            self.core.s3_errors_total.fetch_add(1, Ordering::Relaxed);
+        })?
+        else {
             // Cleanly aborted due to concurrent compaction or concurrent flush while dropping
             // tombstones: confirmed NOT committed -> safe to delete newly uploaded orphan object!
             if let Some(ref orphan) = new_seg_opt {
@@ -3429,8 +3459,37 @@ impl Drop for CachedFileLease {
     }
 }
 
+/// Delete the segment cache files an earlier process left at the top level of `cache_dir`
+/// (`TRA-203`). A new cache starts with an empty index, so `retain_live` could never evict such a
+/// file and an erasure after a restart would leave its bytes on local disk. Only this cache's own
+/// regular files are removed: `seg_<id>_<digest>.tseg`, `seg_<id>_ephemeral_*.tseg`, and their
+/// `.stage.*` / `.tmp.*` staging files. Subdirectories (such as the ingestor's
+/// `.stateless_flush_scratch`) are left alone. An empty path is skipped and a missing directory
+/// is not created. A process still running on the same directory loses its cached files: it
+/// fetches them again on its next read, and a read opening one of them at that moment fails.
+fn sweep_leftover_cache_files(cache_dir: &Path) {
+    if cache_dir.as_os_str().is_empty() {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(cache_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let file_name = entry.file_name();
+        let Some(name) = file_name.to_str() else {
+            continue;
+        };
+        let cache_file = name.starts_with("seg_")
+            && (name.ends_with(".tseg") || name.contains(".stage.") || name.contains(".tmp."));
+        if cache_file && entry.file_type().is_ok_and(|t| t.is_file()) {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
 impl ClockDiskCache {
     fn new(cache_dir: PathBuf, max_bytes: usize) -> Result<Self> {
+        sweep_leftover_cache_files(&cache_dir);
         Ok(Self {
             cache_dir,
             max_bytes,
@@ -4109,6 +4168,11 @@ impl ObjectStore for RamRangeCacheStore {
         self.invalidate_key(key);
         self.inner.invalidate_cached(key);
     }
+
+    fn retain_cached_objects(&self, live: &HashSet<String>) {
+        // RAM ranges start empty on every open; forward to the persistent layers underneath.
+        self.inner.retain_cached_objects(live);
+    }
 }
 
 fn intersect_sorted_u32(a: &[u32], b: &[u32]) -> Vec<u32> {
@@ -4229,6 +4293,11 @@ impl StatelessS3Reader {
     /// local disk (`local_cache_dir`) cache, and any NVMe or block cache wrapping the object
     /// store. Runs after a delete commits (the writer refreshes) and on every reader refresh that
     /// installs a new manifest version. The backing objects stay until grace-period orphan GC.
+    ///
+    /// The first install has no previous manifest, and an NVMe cache reloads its entries from
+    /// disk on open, so it also drops every persistent-cache entry whose object the installed
+    /// manifest does not reference, including ranges of other objects that share the NVMe cache;
+    /// those are fetched again on demand.
     fn evict_retired_segments(
         &self,
         prev: Option<&ResolvedManifestState>,
@@ -4250,6 +4319,10 @@ impl StatelessS3Reader {
             .iter()
             .flat_map(segment_keys)
             .collect();
+        if prev.is_none() {
+            // Segments retired while this process was down are in no previous manifest.
+            self.ram_store.retain_cached_objects(&live);
+        }
         let mut retired: HashSet<String> = prev
             .map(|p| {
                 p.manifest
@@ -4365,7 +4438,7 @@ impl StatelessS3Reader {
         // Placeholder filename carries decimal `segment_id` so `ColumnarSegment`'s AEAD AAD
         // (`tseg:{segment_id}:zonemap`) matches during cold remote header/zonemap decryption
         // while never touching local disk!
-        let placeholder = PathBuf::from(format!("s3-remote://seg_{}.tseg", seg_meta.segment_id));
+        let placeholder = remote_segment_placeholder(seg_meta.segment_id);
         let seg = Arc::new(ColumnarSegment::open_remote_with_keyring(
             placeholder,
             seg_meta.object_key.clone(),
@@ -4881,8 +4954,7 @@ impl StatelessS3Reader {
             // Tier-2 pruning: for Bloom filters on uncached segments, inspect footer + zonemap via
             // range GETs before downloading the full segment into the CLOCK-LRU cache!
             if filter.needs_bloom_check() && !self.cache.contains(&seg_meta.object_key) {
-                let placeholder =
-                    PathBuf::from(format!("s3-remote://seg_{}.tseg", seg_meta.segment_id));
+                let placeholder = remote_segment_placeholder(seg_meta.segment_id);
                 let remote_seg = ColumnarSegment::open_remote_with_keyring(
                     placeholder,
                     seg_meta.object_key.clone(),
@@ -4996,6 +5068,27 @@ pub struct StatelessEngineStats {
     pub gc_orphans_deleted_total: u64,
 }
 
+/// Retain only the LWW key, timing and delete watermark of an erased winning
+/// tombstone (`TRA-204`). Raw trace and parent IDs do not participate in the
+/// key. A server-stamped scope takes precedence over bare tenant metadata.
+fn erased_tombstone(span: &Span) -> Span {
+    use crate::model::ids::{ATTR_RAW_PARENT_SPAN_ID, ATTR_RAW_TRACE_ID};
+
+    let mut watermark = span.compact_tombstone_copy();
+    watermark.parent_span_id = None;
+    watermark.attributes.remove(ATTR_RAW_TRACE_ID);
+    watermark.attributes.remove(ATTR_RAW_PARENT_SPAN_ID);
+    if span.rls_tenant_scope().is_some() {
+        for column in ["project_id", "tenant_id", "org_id", "workspace_id"] {
+            watermark.attributes.remove(column);
+        }
+    }
+    // compact_tombstone_copy stores a signed integer. Keep higher unsigned
+    // versions losslessly via the decimal form understood by lww_version().
+    watermark.attributes.insert("_version".into(), u64_to_json(span.lww_version()));
+    watermark
+}
+
 /// A leader keeps its own slice borrowed until the upload. Only concurrent
 /// followers are copied into the pending group, bounded by the batch settings.
 struct SyncGroup {
@@ -5019,6 +5112,20 @@ impl PendingSyncLeader<'_> {
 impl Drop for PendingSyncLeader<'_> {
     fn drop(&mut self) {
         drop(self.detach());
+    }
+}
+
+/// The error a sync group follower receives when the shared commit fails (the leader gets the
+/// original). `ResourceExhausted`, `Timeout`, `Corruption` and `Codec` keep their class, so a
+/// corruption or codec failure answers OTLP/gRPC 13 to every caller in the group, as it does to
+/// the leader (`TRA-185`). Every other class becomes `Storage`.
+fn sync_follower_error(error: &DbError) -> DbError {
+    match error {
+        DbError::ResourceExhausted(e) => DbError::ResourceExhausted(e.clone()),
+        DbError::Timeout(e) => DbError::Timeout(e.clone()),
+        DbError::Corruption(e) => DbError::Corruption(e.clone()),
+        DbError::Codec(e) => DbError::Codec(e.clone()),
+        other => DbError::Storage(other.to_string()),
     }
 }
 
@@ -5054,6 +5161,10 @@ impl StatelessS3ServerEngine {
         config: StatelessS3Config,
         key_ring: Option<Arc<KeyRing>>,
     ) -> Result<Self> {
+        // Winner scans spill under the shared cache directory. Retire only the
+        // scan directories an abandoned process left behind.
+        #[cfg(unix)]
+        crate::query::spill::SpillDir::sweep_inactive_dirs(&config.local_cache_dir);
         let ingestor = StatelessS3Ingestor::new(Arc::clone(&store), config.clone())
             .with_key_ring(key_ring.clone());
         let reader = StatelessS3Reader::new(Arc::clone(&store), config.clone())?
@@ -5168,9 +5279,7 @@ impl StatelessS3ServerEngine {
                     own.spans_accepted = accepted;
                     Ok(own)
                 }
-                Err(DbError::ResourceExhausted(e)) => Err(DbError::ResourceExhausted(e.clone())),
-                Err(DbError::Timeout(e)) => Err(DbError::Timeout(e.clone())),
-                Err(error) => Err(DbError::Storage(error.to_string())),
+                Err(error) => Err(sync_follower_error(error)),
             };
             let _ = tx.send(reply);
         }
@@ -5377,46 +5486,28 @@ impl StatelessS3ServerEngine {
     }
 
     // Resolve the same winners as read_all_spans_remote without retaining the
-    // payloads. Only sparse losing-row masks survive across hash partitions.
+    // payloads. Decode each segment once for winner planning, regardless of the
+    // partition count; large scans spill keys and row positions, not spans.
     fn superseded_rows(&self, segments: &[StatelessSegmentMeta]) -> Result<Vec<RoaringBitmap32>> {
-        use std::hash::{BuildHasher, RandomState};
-
-        const PARTITION_ROWS: u64 = 512 * 1024;
         let rows = segments.iter().fold(0u64, |n, s| n.saturating_add(s.row_count));
-        let partitions = rows.div_ceil(PARTITION_ROWS).max(1);
-        let hash = RandomState::new();
-        let mut losers = vec![RoaringBitmap32::new(); segments.len()];
-        for part in 0..partitions {
-            let mut winners: HashMap<SpanLwwKey, (u64, bool, usize, u32)> = HashMap::new();
-            for (i, seg) in segments.iter().enumerate() {
-                for (row, sp) in self.read_spans(seg, None)?.into_iter().enumerate() {
-                    let key = sp.lww_key();
-                    if partitions > 1 && hash.hash_one(&key) % partitions != part {
-                        continue;
-                    }
-                    let next = (sp.lww_version(), sp.is_lww_deleted(), i, row as u32);
-                    if let Some(prev) = winners.get_mut(&key) {
-                        // Scanning in commit order: incoming rank always wins a tie.
-                        let (_, _, seg_idx, row_idx) = if lww_winner_replaces(
-                            prev.0, prev.1, 0, next.0, next.1, 1,
-                        ) {
-                            std::mem::replace(prev, next)
-                        } else {
-                            next
-                        };
-                        losers[seg_idx].insert(row_idx);
-                    } else {
-                        if winners.len() >= 2 * PARTITION_ROWS as usize {
-                            return Err(DbError::ResourceExhausted(
-                                "stateless LWW partition exceeded key budget".into(),
-                            ));
-                        }
-                        winners.insert(key, next);
-                    }
-                }
+        let spill_root = if self.config.local_cache_dir.as_os_str().is_empty() {
+            std::env::temp_dir()
+        } else {
+            self.config.local_cache_dir.clone()
+        };
+        let kr = self.key_ring.as_deref().filter(|kr| kr.has_master_key());
+        let mut masks = crate::storage::span_winners::SpanWinnerMasks::new(
+            &spill_root,
+            kr,
+            segments.len(),
+            rows,
+        )?;
+        for (i, seg) in segments.iter().enumerate() {
+            for (row, sp) in self.read_spans(seg, None)?.iter().enumerate() {
+                masks.add(i, row, sp)?;
             }
         }
-        Ok(losers)
+        masks.finish()
     }
 
     pub(crate) fn visit_span_winners(
@@ -5440,24 +5531,47 @@ impl StatelessS3ServerEngine {
         Ok(())
     }
 
-    // Rewrite one immutable input at a time. The CAS checks that the input is
-    // still live, but concurrent append-only commits do not invalidate the plan.
-    fn replace_filtered_segment(
+    // Rewrite one immutable input with surviving rows, or retire a batch of
+    // inputs that keep no rows, in one Full commit. The CAS checks that every
+    // input is still live, but concurrent append-only commits do not invalidate
+    // the plan. A replacement keeps the rank of its input.
+    fn commit_filtered_segments(
         &self,
-        seg: &StatelessSegmentMeta,
+        retired: &[StatelessSegmentMeta],
         spans: &[Span],
     ) -> Result<Option<StatelessSegmentMeta>> {
-        let result = self
-            .ingestor
-            .commit_replacement(std::slice::from_ref(seg), spans, None);
+        let result = self.ingestor.commit_replacement(retired, spans, None);
         self.reader.invalidate_poll_ttl();
         result?.map(|(_, replacement)| replacement).ok_or_else(|| {
             DbError::Storage("stateless delete input was concurrently replaced; retry".into())
         })
     }
 
+    /// Ordinary deletion predicates run only on live rows. In particular a
+    /// superseded row cannot select its same-key successor for a SQL DELETE.
+    pub(crate) fn delete_live_spans_matching(
+        &self,
+        matches: impl FnMut(&mut Span) -> Result<bool>,
+        before_commit: impl FnOnce() -> Result<()>,
+    ) -> Result<usize> {
+        self.rewrite_matching_spans(false, matches, before_commit)
+    }
+
+    /// User erasure must also visit hidden rows (superseded revisions and
+    /// tombstones) so the caller can collect inline compaction heads before
+    /// the first manifest mutation (`TRA-203`). A matching winning tombstone
+    /// keeps only its payload-free watermark (`TRA-204`).
     pub(crate) fn delete_spans_matching(
         &self,
+        matches: impl FnMut(&mut Span) -> Result<bool>,
+        before_commit: impl FnOnce() -> Result<()>,
+    ) -> Result<usize> {
+        self.rewrite_matching_spans(true, matches, before_commit)
+    }
+
+    fn rewrite_matching_spans(
+        &self,
+        include_hidden: bool,
         mut matches: impl FnMut(&mut Span) -> Result<bool>,
         before_commit: impl FnOnce() -> Result<()>,
     ) -> Result<usize> {
@@ -5469,18 +5583,31 @@ impl StatelessS3ServerEngine {
         let losers = self.superseded_rows(&segments)?;
         let mut selected = vec![RoaringBitmap32::new(); segments.len()];
         let mut removed = 0;
+        let mut matched = false;
         for (i, seg) in segments.iter().enumerate() {
             for (row, mut span) in self.read_spans(seg, None)?.into_iter().enumerate() {
-                if !losers[i].contains(row as u32) && !span.is_lww_deleted() && matches(&mut span)? {
-                    selected[i].insert(row as u32);
-                    removed += 1;
+                let loser = losers[i].contains(row as u32);
+                let tombstone = span.is_lww_deleted();
+                if !include_hidden && (loser || tombstone) {
+                    continue;
+                }
+                if matches(&mut span)? {
+                    matched = true;
+                    // The first rewrite pass drops losers. Only remap actual
+                    // winners by key or a matching loser could delete a survivor.
+                    if !loser {
+                        selected[i].insert(row as u32);
+                        removed += usize::from(!tombstone);
+                    }
                 }
             }
         }
-        if removed == 0 {
+        if !matched {
             return Ok(0);
         }
         before_commit()?;
+        // Inputs left with no rows are retired together, one commit per pass.
+        let mut retired: Vec<StatelessSegmentMeta> = Vec::new();
         // Retire superseded versions before deleting any winners. Even a crash
         // between commits must not expose an older copy in another segment.
         for (i, skip) in losers.into_iter().enumerate() {
@@ -5498,7 +5625,13 @@ impl StatelessS3ServerEngine {
                 row += 1;
                 keep
             });
-            let replacement = self.replace_filtered_segment(&segments[i], &spans)?;
+            if spans.is_empty() {
+                // Only superseded rows, so no selected winner needs remapping.
+                retired.push(segments[i].clone());
+                continue;
+            }
+            let replacement =
+                self.commit_filtered_segments(std::slice::from_ref(&segments[i]), &spans)?;
             if !keys.is_empty() {
                 // Segment encoding sorts rows; remap the already evaluated
                 // predicate rather than evaluating it again after a mutation.
@@ -5516,18 +5649,36 @@ impl StatelessS3ServerEngine {
                 }
             }
         }
+        // Still before deleting any winner.
+        if !retired.is_empty() {
+            let _ = self.commit_filtered_segments(&retired, &[])?;
+            retired.clear();
+        }
         for (seg, delete) in segments.iter().zip(selected) {
             if delete.is_empty() {
                 continue;
             }
             let mut spans = self.read_spans(seg, None)?;
             let mut row = 0;
-            spans.retain(|_| {
-                let keep = !delete.contains(row);
+            spans.retain_mut(|span| {
+                let erase = delete.contains(row);
                 row += 1;
-                keep
+                if erase && span.is_lww_deleted() {
+                    // Retain the winning watermark until ordinary compaction
+                    // can retire it. Removing it here would allow stale resends.
+                    *span = erased_tombstone(span);
+                    return true;
+                }
+                !erase
             });
-            let _ = self.replace_filtered_segment(seg, &spans)?;
+            if spans.is_empty() {
+                retired.push(seg.clone());
+            } else {
+                let _ = self.commit_filtered_segments(std::slice::from_ref(seg), &spans)?;
+            }
+        }
+        if !retired.is_empty() {
+            let _ = self.commit_filtered_segments(&retired, &[])?;
         }
         // Refresh at once so this writer serves the new manifest and evicts the retired segments
         // from its RAM, disk, NVMe and block caches (`TRA-203`). The delete has already
@@ -5806,6 +5957,156 @@ impl StatelessS3ServerEngine {
 mod tests {
     use super::*;
     use crate::storage::object_store::InMemoryObjectStore;
+
+    /// Sync group followers get the leader's class for corruption and codec failures, so
+    /// OTLP/gRPC answers 13 to the whole group (`TRA-185`). Other classes become `Storage`.
+    #[test]
+    fn tra185_sync_followers_keep_corruption_and_codec_classes() {
+        let cases = [
+            (DbError::Corruption("bad manifest".into()), "ERR_CORRUPTION"),
+            (DbError::Codec("bad block".into()), "ERR_CODEC"),
+            (DbError::ResourceExhausted("buffer full".into()), "ERR_RESOURCE_EXHAUSTED"),
+            (DbError::Timeout("commit".into()), "ERR_TIMEOUT"),
+            (DbError::Storage("PUT failed".into()), "ERR_STORAGE"),
+            (DbError::Io(std::io::ErrorKind::ConnectionReset.into()), "ERR_STORAGE"),
+            (DbError::Http("upstream unavailable".into()), "ERR_STORAGE"),
+            (DbError::LockPoisoned("writer".into()), "ERR_STORAGE"),
+            (DbError::NotFound("segment".into()), "ERR_STORAGE"),
+            (DbError::InvalidArgument("bad span".into()), "ERR_STORAGE"),
+        ];
+        for (err, code) in cases {
+            assert_eq!(sync_follower_error(&err).error_code(), code, "{err}");
+        }
+        assert_eq!(
+            sync_follower_error(&DbError::Corruption("bad manifest".into())).to_string(),
+            "Data corruption: bad manifest"
+        );
+    }
+
+    /// Segment PUTs for the group-commit test below: the first blocks until the test releases
+    /// it (or 30 s pass), and every later one fails with `Corruption`. Everything else goes to
+    /// the in-memory store.
+    struct GatedSegmentStore {
+        inner: InMemoryObjectStore,
+        segment_puts: AtomicU64,
+        entered: Mutex<std::sync::mpsc::Sender<()>>,
+        release: Mutex<std::sync::mpsc::Receiver<()>>,
+    }
+
+    impl ObjectStore for GatedSegmentStore {
+        fn put(&self, key: &str, data: &[u8]) -> Result<()> {
+            if key.ends_with(".tseg") {
+                if self.segment_puts.fetch_add(1, Ordering::SeqCst) > 0 {
+                    return Err(DbError::Corruption("injected segment PUT failure".into()));
+                }
+                let _ = self.entered.lock().unwrap_or_else(|e| e.into_inner()).send(());
+                let _ = self
+                    .release
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .recv_timeout(Duration::from_secs(30));
+            }
+            self.inner.put(key, data)
+        }
+        fn put_if_none_match(&self, key: &str, data: &[u8]) -> Result<bool> {
+            self.inner.put_if_none_match(key, data)
+        }
+        fn get(&self, key: &str) -> Result<Vec<u8>> {
+            self.inner.get(key)
+        }
+        fn head_size(&self, key: &str) -> Result<Option<u64>> {
+            self.inner.head_size(key)
+        }
+        fn last_modified_secs(&self, key: &str) -> Result<Option<u64>> {
+            self.inner.last_modified_secs(key)
+        }
+        fn get_bounded(&self, key: &str, max_bytes: u64) -> Result<Vec<u8>> {
+            self.inner.get_bounded(key, max_bytes)
+        }
+        fn get_range(&self, key: &str, start: u64, end_inclusive: u64) -> Result<Vec<u8>> {
+            self.inner.get_range(key, start, end_inclusive)
+        }
+        fn exists(&self, key: &str) -> Result<bool> {
+            self.inner.exists(key)
+        }
+        fn delete(&self, key: &str) -> Result<()> {
+            self.inner.delete(key)
+        }
+        fn list(&self, prefix: &str) -> Result<Vec<String>> {
+            self.inner.list(prefix)
+        }
+    }
+
+    /// `TRA-185`: the follower reply path of a sync group commit. The first caller's commit
+    /// blocks inside the store while two more callers form the next group, a leader and one
+    /// follower. That group's shared commit fails with `Corruption`, and both of its callers,
+    /// the follower included, must answer `ERR_CORRUPTION` (OTLP/gRPC 13), not a retryable
+    /// storage error.
+    #[test]
+    fn tra185_sync_group_follower_gets_the_shared_corruption() {
+        fn wait_until(what: &str, mut ready: impl FnMut() -> bool) {
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while !ready() {
+                assert!(Instant::now() < deadline, "timed out waiting for {what}");
+                thread::sleep(Duration::from_millis(1));
+            }
+        }
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let store = Arc::new(GatedSegmentStore {
+            inner: InMemoryObjectStore::new(),
+            segment_puts: AtomicU64::new(0),
+            entered: Mutex::new(entered_tx),
+            release: Mutex::new(release_rx),
+        });
+        let cache_dir = std::env::temp_dir()
+            .join(format!("tdb-185-group-{}", SpanId::new_random().to_hex()));
+        let engine = StatelessS3ServerEngine::new(
+            store.clone(),
+            StatelessS3Config::new("tra185", &cache_dir),
+            None,
+        )
+        .unwrap();
+        let ts = 1_760_000_000_000_000_000u64;
+        // Rows queued behind the leader of the pending group: `None` while no group is pending.
+        let queued_followers = || {
+            engine
+                .sync_group
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .map(|group| group.replies.len())
+        };
+        let (first, leader, follower) = thread::scope(|s| {
+            let first = s.spawn(|| engine.ingest_sync(vec![make_span(ts, "first")]));
+            // The first caller has detached its own group and holds the writer.
+            entered_rx
+                .recv_timeout(Duration::from_secs(30))
+                .expect("the first commit must reach the store");
+            let leader = s.spawn(|| engine.ingest_sync(vec![make_span(ts + 1, "leader")]));
+            wait_until("the next group's leader", || queued_followers() == Some(0));
+            let follower = s.spawn(|| engine.ingest_sync(vec![make_span(ts + 2, "follower")]));
+            wait_until("the follower to join the group", || queued_followers() == Some(1));
+            release_tx.send(()).unwrap();
+            (
+                first.join().unwrap(),
+                leader.join().unwrap(),
+                follower.join().unwrap(),
+            )
+        });
+        assert_eq!(first.expect("the first commit must succeed").spans_accepted, 1);
+        for (who, result) in [("leader", leader), ("follower", follower)] {
+            let err = result.expect_err("the shared commit must fail");
+            assert_eq!(err.error_code(), "ERR_CORRUPTION", "{who}: {err}");
+            assert!(err.to_string().contains("injected segment PUT failure"), "{who}: {err}");
+        }
+        assert_eq!(
+            store.segment_puts.load(Ordering::SeqCst),
+            2,
+            "the leader and the follower must share one commit"
+        );
+        let _ = fs::remove_dir_all(&cache_dir);
+    }
 
     fn make_span(ts: u64, model: &str) -> Span {
         Span {

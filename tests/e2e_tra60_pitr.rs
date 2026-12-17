@@ -1,0 +1,795 @@
+//! TRA-60: exact main-WAL point-in-time recovery and replay of logged span deletions.
+//!
+//! Covers the continuous WAL prefix that full replay requires (and the `pitr_base` fallback
+//! for later targets once the archive prunes), target safety and staged publication, key
+//! preflight, and the span DELETE selectors that local execution, startup replay, followers
+//! and PITR share.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use trajectdb::codec::json::JsonValue;
+use trajectdb::crypto::aead::{KeyRing, is_aead_envelope};
+use trajectdb::crypto::blake3::hash;
+use trajectdb::model::ids::{SpanId, TraceId};
+use trajectdb::model::span::{ChatMessage, Span};
+use trajectdb::storage::ivf_vector::{IvfBuildConfig, IvfVectorItem};
+use trajectdb::storage::object_store::LocalFsObjectStore;
+use trajectdb::storage::wal::{
+    SyncMode, WalRecordType, WriteAheadLog, list_wal_segments,
+    read_available_wal_history_up_to_with_keyring, read_wal_history_up_to,
+};
+use trajectdb::{DbConfig, QueryResult, Result, RetentionPolicy, TrajectDb};
+
+fn test_dir() -> PathBuf {
+    std::env::temp_dir().join(format!("trajectdb_pitr_{}", SpanId::new_random().to_hex()))
+}
+
+// Each SQL fixture owns one temporary tree. Its WAL source and staged
+// destinations are siblings, outside the server's default backups directory.
+fn pitr_config(root: &Path, data: &Path) -> DbConfig {
+    let mut cfg = DbConfig::new(data);
+    cfg.copy_allowed_dir = Some(root.to_path_buf());
+    cfg
+}
+
+fn span(name: &str, user: &str) -> Span {
+    Span {
+        trace_id: TraceId::new_random(),
+        span_id: SpanId::new_random(),
+        name: name.into(),
+        user_id: user.into(),
+        start_ns: 1_780_400_000_000_000_000,
+        end_ns: 1_780_400_000_000_001_000,
+        ..Span::default()
+    }
+}
+
+fn restore(db: &TrajectDb, src: &Path, dst: &Path, lsn: u64) -> Result<QueryResult> {
+    db.query(&format!(
+        "RESTORE PITR '{}' TO '{}' LSN {lsn}",
+        src.display(),
+        dst.display()
+    ))
+}
+
+fn names(db: &TrajectDb) -> Result<Vec<String>> {
+    let mut names: Vec<_> = db
+        .query("SELECT name FROM spans")?
+        .rows
+        .iter()
+        .map(|row| row[0].as_str().expect("span name").to_owned())
+        .collect();
+    names.sort();
+    Ok(names)
+}
+
+const ARCHIVE_CAP: &str = "TRAJECTDB_WAL_ARCHIVE_MAX_SEGMENTS";
+
+// The archive caps are process-wide, so isolate them from concurrent tests in a child
+// process. A stale --exact filter also exits successfully, so require the child to report a
+// passing test. The suite harness prefixes each test name with this module's path.
+fn run_with_archive_cap(test: &str, cap: &str) -> Result<()> {
+    let name = match module_path!().split_once("::") {
+        Some((_, module)) => format!("{module}::{test}"),
+        None => test.to_owned(),
+    };
+    let output = std::process::Command::new(std::env::current_exe()?)
+        .env(ARCHIVE_CAP, cap)
+        .env_remove("TRAJECTDB_WAL_ARCHIVE_MAX_BYTES")
+        .args(["--exact", name.as_str(), "--color", "never"])
+        .output()?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.contains("1 passed"),
+        "child test {name}: {stdout}\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Ok(())
+}
+
+#[test]
+fn sql_pitr_preserves_exact_prefix_across_fifty_flushes() -> Result<()> {
+    if !std::env::var(ARCHIVE_CAP).is_ok_and(|value| value == "4096") {
+        return run_with_archive_cap("sql_pitr_preserves_exact_prefix_across_fifty_flushes", "4096");
+    }
+    let root = test_dir();
+    let src = root.join("source");
+    let db = TrajectDb::open(pitr_config(&root, &src))?;
+    let mut targets = Vec::new();
+    for cycle in 1..=50 {
+        db.ingest_span(span(&format!("cycle-{cycle:02}"), "u1"))?;
+        db.query("FLUSH")?;
+        if matches!(cycle, 10 | 25 | 40) {
+            targets.push((cycle, db.wal_last_lsn()));
+        }
+    }
+    assert_eq!(names(&db)?.len(), 50);
+    for (cycle, lsn) in targets {
+        let dst = root.join(format!("at-{cycle}"));
+        restore(&db, &src, &dst, lsn)?;
+        let expected: Vec<_> = (1..=cycle).map(|n| format!("cycle-{n:02}")).collect();
+        assert_eq!(names(&TrajectDb::open_path(dst)?)?, expected);
+    }
+    drop(db);
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+/// Once the archive prunes, a target before the latest `pitr_base` needs the pruned prefix,
+/// while a later target starts from the base. Putting the original segment back (not
+/// clearing the marker) makes full replay possible again.
+#[test]
+fn sql_pitr_small_cap_needs_the_pruned_prefix_before_the_base() -> Result<()> {
+    if !std::env::var(ARCHIVE_CAP).is_ok_and(|value| value == "16") {
+        return run_with_archive_cap(
+            "sql_pitr_small_cap_needs_the_pruned_prefix_before_the_base",
+            "16",
+        );
+    }
+    let root = test_dir();
+    let src = root.join("source");
+    let dst = root.join("restored");
+    let db = TrajectDb::open(pitr_config(&root, &src))?;
+    for cycle in 1..=16 {
+        db.ingest_span(span(&format!("cycle-{cycle:02}"), "u1"))?;
+        db.query("FLUSH")?;
+    }
+    let before = db.wal_last_lsn();
+    restore(&db, &src, &root.join("at-cap"), before)?;
+    let archive = src.join("wal_archive");
+    let first = archive.join("wal_00000001.log");
+    let saved = root.join("saved");
+    fs::copy(&first, &saved)?;
+    db.ingest_span(span("cycle-17", "u1"))?;
+    db.query("FLUSH")?;
+    let after = db.wal_last_lsn();
+    let expected = names(&db)?;
+    drop(db);
+
+    assert_eq!(expected.len(), 17);
+    assert_eq!(list_wal_segments(&archive)?.len(), 16);
+    assert!(!first.exists());
+    assert!(archive.join("ARCHIVE_PRUNED_LSN").exists());
+    // The pruning flush took the base after the 16th flush and no later than its own marker.
+    let base: u64 = fs::read_to_string(src.join("pitr_base").join("base.lsn"))?
+        .trim()
+        .parse()
+        .expect("pitr_base/base.lsn holds an LSN");
+    assert!(before < base && base <= after, "base {base} outside ({before}, {after}]");
+
+    let admin = TrajectDb::open(pitr_config(&root, &root.join("admin")))?;
+    let err = restore(&admin, &src, &dst, before).unwrap_err();
+    assert!(err.to_string().contains("expected LSN 1,"), "{err}");
+    assert!(!dst.exists());
+    let from_base = root.join("from-base");
+    restore(&admin, &src, &from_base, after)?;
+    assert_eq!(names(&TrajectDb::open_path(from_base)?)?, expected);
+    // The marker remains, but the offline source now has the full prefix again.
+    fs::rename(saved, first)?;
+    restore(&admin, &src, &dst, before)?;
+    assert_eq!(names(&TrajectDb::open_path(dst)?)?, expected[..16].to_vec());
+    drop(admin);
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+#[test]
+fn wal_range_reads_return_lsn_order_when_segment_ids_disagree() -> Result<()> {
+    let root = test_dir();
+    let (mut wal, _, _) = WriteAheadLog::open(root.join("wal"), 1024 * 1024, SyncMode::Always)?;
+    let first = wal.append(WalRecordType::Span, b"first")?;
+    wal.checkpoint_and_prune(first)?;
+    let last = wal.append(WalRecordType::Span, b"last")?;
+    drop(wal);
+    let archive = root.join("wal_archive");
+    fs::rename(
+        archive.join("wal_00000001.log"),
+        archive.join("wal_00000003.log"),
+    )?;
+    let entries = read_wal_history_up_to(&root, last)?;
+    assert_eq!(entries.len(), 2);
+    assert_eq!([entries[0].lsn, entries[1].lsn], [first, last]);
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+#[test]
+fn sql_pitr_refuses_nonempty_target_and_requires_unbroken_history() -> Result<()> {
+    let root = test_dir();
+    let src = root.join("source");
+    let dst = root.join("existing");
+    assert!(read_wal_history_up_to(&src, u64::MAX)?.is_empty());
+    let db = TrajectDb::open(pitr_config(&root, &src))?;
+    db.ingest_span(span("kept", "u1"))?;
+    db.query("FLUSH")?;
+    let lsn = db.wal_last_lsn();
+    db.ingest_span(span("tail", "u2"))?;
+    let tail = db.wal_last_lsn();
+    let archive = src.join("wal_archive");
+    let first = archive.join("wal_00000001.log");
+    let saved = root.join("saved");
+    fs::rename(&first, &saved)?;
+    fs::write(archive.join("ARCHIVE_PRUNED_LSN"), "1\n")?;
+    fs::create_dir(&dst)?;
+    let keep = dst.join("keep");
+    fs::write(&keep, b"untouched\x00\xff")?;
+    let before = hash(&fs::read(&keep)?);
+    assert!(restore(&db, &src, &dst, lsn).is_err());
+    assert_eq!(hash(&fs::read(&keep)?), before);
+    assert_eq!(fs::read_dir(&dst)?.count(), 1);
+
+    let fresh = root.join("fresh");
+    // The complete-history reader refuses the marker. Explicit inspection still returns the
+    // surviving tail; it is not a PITR base.
+    let err = read_wal_history_up_to(&src, u64::MAX).unwrap_err();
+    assert!(err.to_string().contains("pruned"), "{err}");
+    assert!(read_available_wal_history_up_to_with_keyring(&src, lsn, None)?.is_empty());
+    let retained = read_available_wal_history_up_to_with_keyring(&src, u64::MAX, None)?;
+    assert_eq!(retained.len(), 1);
+    assert_eq!(retained[0].lsn, tail);
+    assert!(restore(&db, &src, &fresh, tail).is_err());
+    assert!(restore(&db, &src, &fresh, lsn).is_err());
+    assert!(!fresh.exists());
+    // Reinstating the missing prefix, not removing the marker, makes PITR safe.
+    fs::rename(saved, first)?;
+    assert!(restore(&db, &src, &dst, lsn).is_err());
+    assert_eq!(hash(&fs::read(keep)?), before);
+    assert!(restore(&db, &src, &fresh, tail + 1).is_err());
+    assert!(!fresh.exists());
+    restore(&db, &src, &fresh, lsn)?;
+    assert_eq!(names(&TrajectDb::open_path(fresh)?)?, ["kept"]);
+    drop(db);
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+#[test]
+fn sql_pitr_brackets_span_delete_and_reports_mergetree_exclusion() -> Result<()> {
+    let root = test_dir();
+    let src = root.join("source");
+    let db = TrajectDb::open(pitr_config(&root, &src))?;
+    db.query("CREATE TABLE t (id UInt64) ENGINE = MergeTree ORDER BY id")?;
+    db.query("INSERT INTO t VALUES (1)")?;
+    assert_eq!(db.query("SELECT id FROM t")?.rows.len(), 1);
+    db.ingest_spans(vec![span("removed", "u1"), span("kept", "u2")])?;
+    db.query("FLUSH")?;
+    let before = db.wal_last_lsn();
+    db.query("DELETE FROM spans WHERE user_id = 'u1'")?;
+    db.ingest_span(span("later", "u3"))?;
+    let after = db.wal_last_lsn();
+    for (lsn, expected, u1) in [
+        (before, ["kept", "removed"], 1),
+        (after, ["kept", "later"], 0),
+    ] {
+        let dst = root.join(format!("at-{lsn}"));
+        let report = restore(&db, &src, &dst, lsn)?;
+        let restored = TrajectDb::open_path(dst)?;
+        assert_eq!(names(&restored)?, expected);
+        let count = restored.query("SELECT count(*) FROM spans WHERE user_id = 'u1'")?;
+        assert_eq!(count.rows[0][0].as_i64(), Some(u1));
+        if lsn == after {
+            assert!(report.columns.iter().any(|c| c == "excluded"));
+            assert_eq!(
+                report.rows[0][4].as_str(),
+                Some("custom tables (MergeTree)")
+            );
+        }
+    }
+    drop(db);
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+#[test]
+fn sql_pitr_never_publishes_partial_replay() -> Result<()> {
+    let root = test_dir();
+    let db = TrajectDb::open(pitr_config(&root, &root.join("admin")))?;
+    let src = root.join("source");
+    let dst = root.join("restored");
+    let (mut wal, _, _) = WriteAheadLog::open(src.join("wal"), 1024 * 1024, SyncMode::Always)?;
+    let good = wal.append(WalRecordType::Span, &span("valid", "u1").encode_bin())?;
+    // The frame and CRC are valid, but the record cannot be applied.
+    let bad = wal.append(WalRecordType::Span, b"invalid span")?;
+    drop(wal);
+    assert!(restore(&db, &src, &dst, bad).is_err());
+    assert!(!dst.exists());
+    assert_eq!(fs::read_dir(&root)?.count(), 2, "staging directory leaked");
+    restore(&db, &src, &dst, good)?;
+    assert_eq!(names(&TrajectDb::open_path(dst)?)?, ["valid"]);
+    drop(db);
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+#[test]
+fn encrypted_pitr_preflights_keys_before_publishing() -> Result<()> {
+    let root = test_dir();
+    let src = root.join("source");
+    let dst = root.join("restored");
+    let mut cfg = pitr_config(&root, &src);
+    cfg.encryption_key = Some([7; 32]);
+    let db = TrajectDb::open(cfg)?;
+    db.ingest_span(span("encrypted", "u1"))?;
+    db.query("FLUSH")?;
+    let lsn = db.wal_last_lsn();
+    let wrong = KeyRing::new(1, [8; 32]);
+    assert!(TrajectDb::restore_point_in_time_with_keyring(&src, &dst, lsn, Some(wrong)).is_err());
+    assert!(!dst.exists());
+    fs::create_dir(&dst)?;
+    restore(&db, &src, &dst, lsn)?;
+    let mut cfg = DbConfig::new(&dst);
+    cfg.encryption_key = Some([7; 32]);
+    assert_eq!(names(&TrajectDb::open(cfg)?)?, ["encrypted"]);
+
+    // A TDE server must not silently retry without its key ring. An explicit
+    // plaintext restore remains available for plaintext sources.
+    let plain = root.join("plain");
+    let plain_dst = root.join("plain-restored");
+    let source = TrajectDb::open_path(&plain)?;
+    source.ingest_span(span("plaintext", "u2"))?;
+    let target = source.wal_last_lsn();
+    assert!(restore(&db, &plain, &plain_dst, target).is_err());
+    assert!(!plain_dst.exists());
+    TrajectDb::restore_pitr(&plain, &plain_dst, target)?;
+    assert_eq!(names(&TrajectDb::open_path(plain_dst)?)?, ["plaintext"]);
+    drop(source);
+    drop(db);
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+#[test]
+fn bulk_predicate_delete_ships_bounded_frames_in_lsn_order() -> Result<()> {
+    let root = test_dir();
+    let leader = TrajectDb::open_path(root.join("leader"))?;
+    let follower = TrajectDb::open_path(root.join("follower"))?;
+    let old = span("old", "u1");
+    let mut rows: Vec<_> = (1u64..=8193)
+        .map(|i| Span {
+            span_id: SpanId(i.to_be_bytes()),
+            ..old.clone()
+        })
+        .collect();
+    let mut recent = span("recent", "u1");
+    recent.start_ns += 10_000;
+    recent.end_ns += 10_000;
+    let cutoff = recent.start_ns;
+    rows.push(recent);
+    // Seed identical segments without an individual follower fsync per span.
+    leader.ingest_spans(rows.clone())?;
+    follower.ingest_spans(rows)?;
+    leader.flush()?;
+    follower.flush()?;
+    let before = leader.wal_last_lsn();
+    leader.query(&format!("DELETE FROM spans WHERE start_ns < {cutoff}"))?;
+    assert_eq!(names(&leader)?, ["recent"]);
+    let frames = leader.wal_entries_since(before, 100)?;
+    assert_eq!(frames.len(), 2);
+    assert_eq!(frames[0].payload.len(), 1 + 8192 * 56);
+    assert_eq!(frames[1].payload.len(), 1 + 56);
+    assert_eq!(frames[1].lsn, frames[0].lsn + 1);
+
+    // Exercise the byte budget independently of the record-count limit without
+    // ingesting another 150k rows. The next page must start at the omitted LSN.
+    let (mut wal, _, _) =
+        WriteAheadLog::open(root.join("pages/wal"), 1024 * 1024, SyncMode::EveryN(100))?;
+    for _ in 0..19 {
+        wal.append(frames[0].record_type, &frames[0].payload)?;
+    }
+    wal.sync()?;
+    let page = wal.read_entries_since(0, 100)?;
+    assert_eq!(page.len(), 18);
+    let next = wal.read_entries_since(page[17].lsn, 100)?;
+    assert_eq!(next.len(), 1);
+    assert_eq!(next[0].lsn, 19);
+    drop(wal);
+
+    let first = leader.wal_entries_since(before, 1)?;
+    assert_eq!(follower.apply_replicated_wal_entries(first)?, 1);
+    assert_eq!(names(&follower)?, ["old", "recent"]);
+    // Retry the first page together with the final record.
+    assert_eq!(follower.apply_replicated_wal_entries(frames)?, 1);
+    assert_eq!(names(&follower)?, ["recent"]);
+    drop(follower);
+    drop(leader);
+    assert_eq!(
+        names(&TrajectDb::open_path(root.join("follower"))?)?,
+        ["recent"]
+    );
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+#[test]
+fn hydrated_follower_retains_row_identity_for_predicate_delete() -> Result<()> {
+    let root = test_dir();
+    let dst = root.join("follower");
+    let leader = TrajectDb::open_path(root.join("leader"))?;
+    let follower = TrajectDb::open_path(&dst)?;
+    let mut rich = span("remove", "u1");
+    rich.input_messages = vec![ChatMessage::new("user", "question")];
+    rich.output_text = "answer".into();
+    rich.attributes
+        .insert("large".into(), JsonValue::String("x".repeat(8192)));
+    // Internal JSON ingest trims some identifiers; they must not be rewritten.
+    rich.session_id = "  session  ".into();
+    let tid = rich.trace_id;
+    leader.ingest_spans(vec![rich, span("keep", "u1")])?;
+    leader.flush()?;
+    let before = leader.wal_last_lsn();
+    follower.apply_replicated_wal_entries(leader.wal_entries_since(0, 100)?)?;
+    follower.flush()?;
+    let hydrated = follower.get_trace_spans_hydrated(&tid)?;
+    assert_eq!(hydrated.len(), 1);
+    assert_eq!(hydrated[0].input_messages[0].content, "question");
+    assert_eq!(hydrated[0].output_text, "answer");
+    assert_eq!(
+        hydrated[0].attributes["large"],
+        JsonValue::String("x".repeat(8192))
+    );
+    assert_eq!(hydrated[0].session_id, "  session  ");
+    leader.query("DELETE FROM spans WHERE name = 'remove'")?;
+    assert_eq!(names(&leader)?, ["keep"]);
+    follower.apply_replicated_wal_entries(leader.wal_entries_since(before, 100)?)?;
+    assert_eq!(names(&follower)?, ["keep"]);
+    drop(follower);
+    assert_eq!(names(&TrajectDb::open_path(dst)?)?, ["keep"]);
+    drop(leader);
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+#[test]
+fn detached_cold_delete_requires_store_at_recovery() -> Result<()> {
+    let root = test_dir();
+    let dir = root.join("data");
+    let store = Arc::new(LocalFsObjectStore::new(root.join("cold"))?);
+    let mut cfg = DbConfig::new(&dir);
+    cfg.cold_store = Some(store.clone());
+    let db = TrajectDb::open(cfg)?;
+    let rows = vec![span("victim", "u1"), span("survivor", "u2")];
+    let start = rows[0].start_ns;
+    db.ingest_spans(rows.clone())?;
+    db.flush()?;
+    db.set_retention_policy(RetentionPolicy {
+        policy_id: "cold".into(),
+        warm_after_secs: Some(60),
+        cold_after_secs: Some(3600),
+        tape_after_secs: None,
+        expire_after_secs: None,
+        keep_eval_scores_forever: true,
+        rules: Vec::new(),
+        created_ns: start,
+    })?;
+    let moved = db.apply_retention(None, None, Some(start + 7_200_000_000_000))?;
+    assert_eq!(moved.get("moved_cold").and_then(JsonValue::as_i64), Some(1));
+    drop(db);
+
+    // Simulate a crash just after WAL sync but before the cold manifest swap.
+    let leader = TrajectDb::open_path(root.join("leader"))?;
+    leader.ingest_spans(rows)?;
+    leader.flush()?;
+    let before = leader.wal_last_lsn();
+    leader.query("DELETE FROM spans WHERE name = 'victim'")?;
+    let deletes = leader.wal_entries_since(before, 100)?;
+    assert_eq!(deletes.len(), 1);
+    let (mut wal, _, _) = WriteAheadLog::open(dir.join("wal"), 1024 * 1024, SyncMode::Always)?;
+    wal.append(deletes[0].record_type, &deletes[0].payload)?;
+    drop(wal);
+    drop(leader);
+    assert!(TrajectDb::open_path(&dir).is_err());
+    let mut cfg = DbConfig::new(&dir);
+    cfg.cold_store = Some(store);
+    let recovered = TrajectDb::open(cfg)?;
+    assert_eq!(names(&recovered)?, ["survivor"]);
+    recovered.query("DELETE FROM spans")?;
+    assert!(names(&recovered)?.is_empty());
+    drop(recovered);
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+#[test]
+fn predicate_and_trace_deletes_replay_in_order_on_restart_and_follower() -> Result<()> {
+    let root = test_dir();
+    let src = root.join("source");
+    let db = TrajectDb::open(pitr_config(&root, &src))?;
+    let follower = TrajectDb::open_path(root.join("follower"))?;
+    let reinserted = span("again", "u1");
+    let tid = reinserted.trace_id.to_hex();
+    db.ingest_spans(vec![
+        span("remove", "u2"),
+        span("keep", "u2"),
+        reinserted.clone(),
+    ])?;
+    db.query("FLUSH")?;
+    let initial = db.wal_last_lsn();
+    follower.apply_replicated_wal_entries(db.wal_entries_since(0, 100)?)?;
+    follower.flush()?;
+    db.query("DELETE FROM spans WHERE name = 'remove' AND user_id = 'u2'")?;
+    db.query(&format!(
+        "ALTER TABLE spans DELETE WHERE trace_id = '{tid}'"
+    ))?;
+    db.ingest_span(reinserted)?;
+    let end = db.wal_last_lsn();
+    let expected = ["again", "keep"];
+    assert_eq!(names(&db)?, expected);
+    follower.apply_replicated_wal_entries(db.wal_entries_since(initial, 100)?)?;
+    assert_eq!(names(&follower)?, expected);
+
+    // Rebuild only the active log, simulating a crash before any segment/TDV writes.
+    let recovery = root.join("recovery");
+    let (mut wal, _, _) = WriteAheadLog::open(recovery.join("wal"), 1024 * 1024, SyncMode::Always)?;
+    for entry in read_wal_history_up_to(&src, end)? {
+        wal.append(entry.record_type, &entry.payload)?;
+    }
+    drop(wal);
+    assert_eq!(names(&TrajectDb::open_path(recovery)?)?, expected);
+    db.query("DELETE FROM spans")?;
+    let empty = root.join("empty");
+    restore(&db, &src, &empty, db.wal_last_lsn())?;
+    assert!(names(&TrajectDb::open_path(empty)?)?.is_empty());
+    drop(follower);
+    drop(db);
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+#[test]
+fn reused_low_lsn_span_delete_fails_closed_at_open() -> Result<()> {
+    let root = test_dir();
+    let segments = root.join("segments");
+    let wal_dir = root.join("wal");
+    fs::create_dir_all(&segments)?;
+    // Segments already cover LSN 500, as after losing the newer WAL.
+    fs::write(segments.join("MANIFEST"), "flushed_lsn=500\nnext_seg=3\n")?;
+    for floor in [0, 500] {
+        let _ = fs::remove_dir_all(&wal_dir);
+        let (mut wal, _, _) = WriteAheadLog::open(&wal_dir, 1024 * 1024, SyncMode::Always)?;
+        wal.fast_forward_lsn(floor);
+        assert_eq!(wal.append(WalRecordType::SpanDelete, &[0])?, floor + 1);
+        drop(wal);
+        match TrajectDb::open_path(&root) {
+            // Replay skips records at or below the watermark, so this delete would be lost.
+            Err(err) if floor == 0 => {
+                let msg = err.to_string();
+                assert!(msg.contains("WAL LSN reuse detected"), "{msg}");
+                assert!(msg.contains("SpanDelete"), "{msg}");
+            }
+            // Control: the same record above the watermark replays normally.
+            Ok(db) if floor == 500 => assert!(names(&db)?.is_empty()),
+            Ok(_) => panic!("a reused-LSN span DELETE must fail closed"),
+            Err(err) => return Err(err),
+        }
+    }
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+#[test]
+fn encrypted_span_delete_keeps_ivf_exclusions_sealed() -> Result<()> {
+    let root = test_dir();
+    let ring = || KeyRing::new(1, [0x5A; 32]);
+    let open = |name: &str| {
+        let mut cfg = DbConfig::new(root.join(name));
+        cfg.key_ring = Some(ring());
+        TrajectDb::open(cfg)
+    };
+    let mut rows = vec![span("victim", "u1")];
+    rows.extend((0..17).map(|_| span("keep", "u1")));
+    let items: Vec<_> = rows
+        .iter()
+        .zip(0u8..)
+        .map(|(sp, i)| IvfVectorItem {
+            trace_id: sp.trace_id,
+            span_id: sp.span_id,
+            tenant_id: String::new(),
+            vector: vec![1.0, f32::from(i), 0.0, 0.0],
+        })
+        .collect();
+    let ivf = IvfBuildConfig {
+        dim: 4,
+        nlist: 4,
+        ..IvfBuildConfig::default()
+    };
+    let leader = open("leader")?;
+    leader.ingest_spans(rows)?;
+    leader.flush()?;
+    leader.build_ivf_vector_index(&items, &ivf)?;
+    let seeded = leader.wal_entries_since(0, 100)?;
+    // Replicated rows keep their stored bytes, so the row digests match.
+    let replica = |name: &str| -> Result<TrajectDb> {
+        let db = open(name)?;
+        db.apply_replicated_wal_entries(seeded.clone())?;
+        db.flush()?;
+        db.build_ivf_vector_index(&items, &ivf)?;
+        Ok(db)
+    };
+    let follower = replica("follower")?;
+    let recovered = replica("recovered")?;
+    for db in [&follower, &recovered] {
+        assert!(names(db)?.iter().any(|name| name == "victim"));
+    }
+    drop(recovered);
+
+    let before = leader.wal_last_lsn();
+    leader.query("DELETE FROM spans WHERE name = 'victim'")?;
+    let deletes = leader.wal_entries_since(before, 100)?;
+    assert_eq!(deletes.len(), 1);
+    assert_eq!(follower.apply_replicated_wal_entries(deletes.clone())?, 1);
+    // Crash after the WAL sync but before any segment change: startup replays the record.
+    let (mut wal, _, _) = WriteAheadLog::open_with_keyring(
+        root.join("recovered").join("wal"),
+        1024 * 1024,
+        SyncMode::Always,
+        Some(ring()),
+    )?;
+    wal.append(deletes[0].record_type, &deletes[0].payload)?;
+    drop(wal);
+
+    let expected = ["keep"; 17];
+    for db in [leader, follower] {
+        assert_eq!(names(&db)?, expected);
+    }
+    // Live DELETE, follower apply and startup replay all write the exclusion
+    // journal. Under a master key a plaintext journal is rejected on reopen.
+    for name in ["leader", "follower", "recovered"] {
+        assert_eq!(names(&open(name)?)?, expected);
+        let journal = fs::read(root.join(name).join("ivf_exclusions.bin"))?;
+        assert!(
+            is_aead_envelope(&journal),
+            "{name}: plaintext IVF exclusion journal"
+        );
+    }
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+#[test]
+fn pitr_ignores_later_corruption_but_requires_the_requested_lsn() -> Result<()> {
+    use std::io::Write;
+    let root = test_dir();
+    let src = root.join("source");
+    let dst = root.join("restored");
+    let mut db = WriteAheadLog::open(src.join("wal"), 1024 * 1024, SyncMode::Always)?.0;
+    let first = db.append(WalRecordType::Span, &span("first", "a").encode_bin())?;
+    db.fast_forward_lsn(first + 1);
+    let third = db.append(WalRecordType::Span, &span("third", "b").encode_bin())?;
+    drop(db);
+    let err = TrajectDb::restore_pitr(&src, &dst, third).unwrap_err();
+    assert!(err.to_string().contains("expected LSN 2, found 3"), "{err}");
+    assert!(!dst.exists());
+    let wal = src.join("wal/wal_00000001.log");
+    fs::OpenOptions::new()
+        .append(true)
+        .open(&wal)?
+        .write_all(b"torn")?;
+    let before = hash(&fs::read(&wal)?);
+    assert_eq!(TrajectDb::restore_pitr(&src, &dst, first)?, 1);
+    assert_eq!(hash(&fs::read(&wal)?), before);
+    assert_eq!(names(&TrajectDb::open_path(&dst)?)?, ["first"]);
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+#[test]
+fn legacy_packed_ids_and_numeric_column_only_delete_replay() -> Result<()> {
+    use trajectdb::storage::wal::WalEntry;
+    let root = test_dir();
+    let dst = root.join("restored");
+    let leader = TrajectDb::open_path(root.join("source"))?;
+    let follower = TrajectDb::open_path(root.join("follower"))?;
+    let mut old = span("old", "other");
+    old.trace_id = TraceId([3; 16]); // First byte collides with the row tag.
+    let mut retained = span("retained", "");
+    retained
+        .attributes
+        .insert("user.id".into(), JsonValue::Int(42));
+    let padded = "u".repeat(23);
+    leader.ingest_spans(vec![
+        old.clone(),
+        span("decimal", "42"),
+        retained,
+        span("long", &padded),
+    ])?;
+    leader.flush()?;
+    leader.query("DELETE FROM spans WHERE user_id='42'")?;
+    leader.query(&format!("DELETE FROM spans WHERE user_id='{padded}'"))?;
+    let entries = leader.wal_entries_since(0, 100)?;
+    follower.apply_replicated_wal_entries(entries)?;
+    assert_eq!(names(&follower)?, ["old", "retained"]);
+    let mut ids = old.trace_id.0.to_vec();
+    ids.extend_from_slice(&old.span_id.0);
+    follower.apply_replicated_wal_entries(vec![WalEntry {
+        lsn: leader.wal_last_lsn() + 1,
+        record_type: WalRecordType::SpanDelete,
+        payload: ids,
+    }])?;
+    assert_eq!(names(&follower)?, ["retained"]);
+    let end = follower.wal_last_lsn();
+    TrajectDb::restore_pitr(root.join("follower"), &dst, end)?;
+    assert_eq!(names(&TrajectDb::open_path(dst)?)?, ["retained"]);
+    drop(leader);
+    drop(follower);
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+#[test]
+fn predicate_delete_preserves_same_ids_in_another_tenant() -> Result<()> {
+    let root = test_dir();
+    let src = root.join("source");
+    let leader = TrajectDb::open(pitr_config(&root, &src))?;
+    let follower = TrajectDb::open_path(root.join("follower"))?;
+    let mut a = span("victim", "one");
+    a.input_messages = vec![ChatMessage::new("user", "private")];
+    let mut b = a.clone();
+    a.attributes
+        .insert("project_id".into(), JsonValue::String("project-a".into()));
+    b.attributes
+        .insert("project_id".into(), JsonValue::String("project-b".into()));
+    b.name = "kept".into();
+    b.input_messages = vec![ChatMessage::new("user", "surviving")];
+    leader.ingest_spans(vec![a, b])?;
+    leader.flush()?;
+    assert_eq!(names(&leader)?, ["kept", "victim"]);
+    follower.apply_replicated_wal_entries(leader.wal_entries_since(0, 100)?)?;
+    follower.flush()?;
+    let before = leader.wal_last_lsn();
+    leader.query("DELETE FROM spans WHERE name = 'victim'")?;
+    follower.apply_replicated_wal_entries(leader.wal_entries_since(before, 100)?)?;
+    assert_eq!(names(&leader)?, ["kept"]);
+    assert_eq!(names(&follower)?, ["kept"]);
+    drop(follower);
+    assert_eq!(
+        names(&TrajectDb::open_path(root.join("follower"))?)?,
+        ["kept"]
+    );
+    let dst = root.join("after");
+    restore(&leader, &src, &dst, leader.wal_last_lsn())?;
+    assert_eq!(names(&TrajectDb::open_path(dst)?)?, ["kept"]);
+    drop(leader);
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+#[test]
+fn pitr_does_not_publish_missing_erased_payloads() -> Result<()> {
+    let root = test_dir();
+    let src = root.join("source");
+    let db = TrajectDb::open(pitr_config(&root, &src))?;
+    let mut private = span("private", "alice");
+    private.output_text = "erased output".into();
+    db.ingest_spans(vec![private, span("public", "bob")])?;
+    db.flush()?;
+    let before = db.wal_last_lsn();
+    db.delete_user_data("alice")?;
+    db.vacuum()?;
+    let dst = root.join("restored");
+    assert!(restore(&db, &src, &dst, before).is_err());
+    assert!(!dst.exists());
+    restore(&db, &src, &dst, db.wal_last_lsn())?;
+    assert_eq!(names(&TrajectDb::open_path(dst)?)?, ["public"]);
+    drop(db);
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+/// The shipped server follows the same rules over HTTP: the default copy root rejects a
+/// sibling target, PITR on either side of a span DELETE restores the exact rows, and a
+/// nonempty destination or a target beyond the WAL fails without writing.
+#[test]
+fn http_pitr_brackets_delete_and_refuses_unsafe_targets() {
+    let output = std::process::Command::new("python3")
+        .args(["tests/support/pitr_exact.py", env!("CARGO_BIN_EXE_trajectdb")])
+        .output()
+        .expect("run the HTTP PITR fixture");
+    assert!(
+        output.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}

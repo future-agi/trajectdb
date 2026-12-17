@@ -1,14 +1,18 @@
 use std::{
     collections::HashSet,
     fs,
+    io::{Read, Write},
+    net::TcpStream,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
+    time::Duration,
 };
 use trajectdb::{
     DbConfig, Result, Span, SpanId, TraceId, TrajectDb,
     codec::json::JsonValue as J,
+    server::http::spawn_server,
     storage::{
         object_store::{InMemoryObjectStore, ObjectStore},
         stateless_ingest::StatelessS3Config,
@@ -170,6 +174,215 @@ fn prove_trace_scans_obey_the_statement_cancel_flag() {
             assert!((3..=4).contains(&touched), "{sql} touched {touched} segments");
         });
     }
+}
+
+/// SQL `MINE SCENARIOS` collects scenario-annotated spans from the whole bucket on a stateless
+/// server, with and without TENANT. That scan must run under the statement's own context, so
+/// KILL QUERY (the cancel flag) stops it part way instead of after every segment is fetched.
+#[test]
+fn mine_scenarios_scan_obeys_the_statement_cancel_flag() {
+    for tenant_clause in ["", " TENANT 'default'"] {
+        run(3, 20, 128, |db, store| {
+            let sql = format!("MINE SCENARIOS DISENGAGEMENT{tenant_clause}");
+            let e = db
+                .query_with_cancel(&sql, None, "mine-cancel", Some(store.cancel.clone()))
+                .unwrap_err();
+            assert!(e.to_string().contains("cancel"), "{sql}: {e}");
+            let touched = store.seen.lock().unwrap().len();
+            eprintln!("{sql}: cancel on third segment touched {touched} segments");
+            assert!((3..=4).contains(&touched), "{sql} touched {touched} segments");
+        });
+    }
+}
+
+/// `MINE DPO`, `MINE GRPO`, `ANALYZE KV_CACHE` and `DETECT AGENT_LOOPS` read the whole bucket
+/// through the shared bounded span scan on a stateless server. That scan must run under the
+/// statement's own context, so KILL QUERY (the cancel flag) stops it part way instead of after
+/// every segment is fetched.
+#[test]
+fn whole_bucket_analytics_scans_obey_the_statement_cancel_flag() {
+    for sql in [
+        "MINE DPO PAIRS",
+        "MINE GRPO GROUPS",
+        "ANALYZE KV_CACHE",
+        "DETECT AGENT_LOOPS",
+    ] {
+        run(3, 20, 128, |db, store| {
+            let e = db
+                .query_with_cancel(sql, None, "scan-cancel", Some(store.cancel.clone()))
+                .unwrap_err();
+            assert!(e.to_string().contains("cancel"), "{sql}: {e}");
+            let touched = store.seen.lock().unwrap().len();
+            eprintln!("{sql}: cancel on third segment touched {touched} segments");
+            assert!((3..=4).contains(&touched), "{sql} touched {touched} segments");
+        });
+    }
+}
+
+fn names(db: &TrajectDb, sql: &str) -> Vec<String> {
+    db.query(sql)
+        .unwrap_or_else(|e| panic!("{sql}: {e}"))
+        .rows
+        .into_iter()
+        .map(|r| r[0].as_str().unwrap().to_owned())
+        .collect()
+}
+
+/// Names of `live` rows (`(start_ns, name, model)`, sorted by start_ns) passing the filter.
+fn expected(live: &[(u64, String, String)], model: Option<&str>, min_start: u64, desc: bool) -> Vec<String> {
+    let mut out: Vec<String> = live
+        .iter()
+        .filter(|row| row.0 >= min_start && model.is_none_or(|m| m == row.2))
+        .map(|row| row.1.clone())
+        .collect();
+    if desc {
+        out.reverse();
+    }
+    out
+}
+
+/// `POST /?query=INSERT INTO spans FORMAT JSONEachRow`, the ClickHouse HTTP insert route.
+fn clickhouse_http_insert_spans(addr: &str, rows: &[String]) {
+    let mut body = rows.join("\n");
+    body.push('\n');
+    let mut s = TcpStream::connect(addr).expect("connect http");
+    s.set_read_timeout(Some(Duration::from_secs(15)))
+        .expect("set read timeout");
+    let req = format!(
+        "POST /?query=INSERT%20INTO%20spans%20FORMAT%20JSONEachRow HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    s.write_all(req.as_bytes()).expect("write request");
+    let mut raw = Vec::new();
+    s.read_to_end(&mut raw).expect("read response");
+    let text = String::from_utf8_lossy(&raw);
+    let status = text
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|c| c.parse::<u16>().ok())
+        .unwrap_or(0);
+    assert_eq!(status, 200, "ClickHouse HTTP INSERT failed: {text}");
+}
+
+/// Multi-span traces, each contiguous in its own segment, with LWW rivals in a later segment.
+/// The update (higher `_version`, new name, start_ns moved out of the window) and the delete are
+/// sent as ClickHouse HTTP `INSERT INTO spans FORMAT JSONEachRow` rows to a stateless server and
+/// to a non-stateless server. Every query must return the expected rows on both, with and
+/// without the time window. SEARCH_TEXT and trace_id lookups are positive controls.
+#[test]
+fn multi_span_lww_rivals_and_search_text_match_a_local_server() {
+    let local_dir = std::env::temp_dir().join(SpanId::new_random().to_hex());
+    let local = TrajectDb::open(DbConfig::new(&local_dir)).unwrap();
+    run(0, 0, 0, |db, _| {
+        // 4 segments x 4 traces x 3 spans.
+        let mut all: Vec<Span> = Vec::new();
+        for b in 0..4u64 {
+            let mut batch = Vec::new();
+            for k in 0..4u64 {
+                let trace_id = TraceId::new_random();
+                for j in 0..3u64 {
+                    let g = (b * 4 + k) * 3 + j;
+                    batch.push(Span {
+                        trace_id,
+                        span_id: SpanId::new_random(),
+                        name: format!("b{b}t{k}s{j}"),
+                        model: if j < 2 { "gpt-4o" } else { "other" }.into(),
+                        start_ns: 1_000 + 10 * g,
+                        end_ns: 1_005 + 10 * g,
+                        output_text: if j == 1 { "needle" } else { "hay" }.into(),
+                        ..Default::default()
+                    });
+                }
+            }
+            db.ingest_spans(batch.clone()).unwrap();
+            local.ingest_spans(batch.clone()).unwrap();
+            all.extend(batch);
+        }
+        assert_eq!(db.stateless_s3().unwrap().list_active_segments().unwrap().len(), 4);
+
+        // Trace 2 of segment 1: spans b1t2s0, b1t2s1, b1t2s2.
+        let target: Vec<Span> = all
+            .iter()
+            .filter(|sp| sp.name.starts_with("b1t2"))
+            .cloned()
+            .collect();
+        assert_eq!(target.len(), 3);
+        let trace_sql = format!(
+            "SELECT name FROM spans WHERE trace_id = '{}' ORDER BY start_ns",
+            target[0].trace_id.to_hex()
+        );
+        let needle_sql = "SELECT name FROM spans WHERE SEARCH_TEXT('needle') ORDER BY start_ns";
+        let needles: Vec<String> = all
+            .iter()
+            .filter(|sp| sp.output_text == "needle")
+            .map(|sp| sp.name.clone())
+            .collect();
+        assert_eq!(needles.len(), 16);
+        for (label, server) in [("stateless", db), ("local", &local)] {
+            assert_eq!(names(server, needle_sql), needles, "{label}: SEARCH_TEXT");
+            assert_eq!(
+                names(server, &trace_sql),
+                ["b1t2s0", "b1t2s1", "b1t2s2"],
+                "{label}: trace_id before LWW"
+            );
+        }
+
+        // Re-insert b1t2s1 with a higher `_version` and a new name, and b1t2s2 as a tombstone,
+        // both with a start_ns below the `start_ns >= 100` window, over ClickHouse HTTP.
+        let tid = target[0].trace_id.to_hex();
+        let lww_rows = [
+            format!(
+                r#"{{"trace_id":"{tid}","span_id":"{}","name":"moved","model":"gpt-4o","start_ns":1,"end_ns":2,"output_text":"needle","_version":2}}"#,
+                target[1].span_id.to_hex()
+            ),
+            format!(
+                r#"{{"trace_id":"{tid}","span_id":"{}","name":"b1t2s2","model":"other","start_ns":2,"end_ns":3,"_version":2,"is_deleted":1}}"#,
+                target[2].span_id.to_hex()
+            ),
+        ];
+        let stateless_srv = spawn_server(db.clone(), "127.0.0.1:0", 2).unwrap();
+        let local_srv = spawn_server(local.clone(), "127.0.0.1:0", 2).unwrap();
+        for srv in [&stateless_srv, &local_srv] {
+            clickhouse_http_insert_spans(&srv.addr, &lww_rows);
+        }
+        stateless_srv.stop();
+        local_srv.stop();
+        assert_eq!(db.stateless_s3().unwrap().list_active_segments().unwrap().len(), 5);
+
+        let mut live: Vec<(u64, String, String)> = all
+            .iter()
+            .filter(|sp| sp.span_id != target[1].span_id && sp.span_id != target[2].span_id)
+            .map(|sp| (sp.start_ns, sp.name.clone(), sp.model.clone()))
+            .collect();
+        live.push((1, "moved".into(), "gpt-4o".into()));
+        live.sort_by_key(|row| row.0);
+        let mut first_five = expected(&live, None, 0, false);
+        first_five.truncate(5);
+        let checks = [
+            (
+                "SELECT name FROM spans WHERE model = 'gpt-4o' ORDER BY start_ns DESC LIMIT 50",
+                expected(&live, Some("gpt-4o"), 0, true),
+            ),
+            (
+                "SELECT name FROM spans WHERE model = 'gpt-4o' AND start_ns >= 100 ORDER BY start_ns DESC LIMIT 50",
+                expected(&live, Some("gpt-4o"), 100, true),
+            ),
+            (
+                "SELECT name FROM spans WHERE model = 'other' ORDER BY start_ns LIMIT 50",
+                expected(&live, Some("other"), 0, false),
+            ),
+            ("SELECT name FROM spans ORDER BY start_ns LIMIT 5", first_five),
+            (trace_sql.as_str(), vec!["moved".to_string(), "b1t2s0".to_string()]),
+        ];
+        for (sql, want) in &checks {
+            assert!(!want.iter().any(|n| n == "b1t2s1" || n == "b1t2s2"), "{sql}");
+            assert_eq!(&names(db, sql), want, "stateless: {sql}");
+            assert_eq!(&names(&local, sql), want, "local: {sql}");
+        }
+    });
+    drop(local);
+    let _ = fs::remove_dir_all(local_dir);
 }
 
 #[test]

@@ -962,6 +962,66 @@ fn test_ome1689_python_embedded_lib_discovery_and_typescript_sdk_dist() {
         };
         let fake_repo_lib = fake_repo.join("target/release").join(lib_name);
         fs::write(&fake_repo_lib, b"stub").unwrap();
+
+        // TRA-158: plant a native library in the consumer's working directory and in its
+        // Cargo-style target dirs. An installed module must never resolve any of them; cases 0-3
+        // all run from this directory.
+        for dir in [
+            fake_cwd.clone(),
+            fake_cwd.join("target/release"),
+            fake_cwd.join("target/edge"),
+            fake_cwd.join("target/debug"),
+        ] {
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join(lib_name), b"cwd").unwrap();
+        }
+        let canon_cwd = fs::canonicalize(&fake_cwd).unwrap();
+
+        // Case 0: only the module is installed (no bundled library, no build metadata) and
+        // TRAJECTDB_LIB_PATH is unset. The loader must either raise, or return a library from
+        // outside the working directory (a system dir, or next to a `trajectdb` binary on PATH).
+        // `cargo test` exports the dynamic-linker path with this crate's target dirs, where the
+        // real cdylib can sit ahead of the system dirs; the snippet drops those variables after
+        // python has started, so a cwd entry placed anywhere in the search is still reached.
+        let check0 = Command::new("python3")
+            .args([
+                "-c",
+                r#"import os
+for key in ("LD_LIBRARY_PATH", "DYLD_LIBRARY_PATH", "DYLD_FALLBACK_LIBRARY_PATH"):
+    os.environ.pop(key, None)
+import trajectdb
+try:
+    print(trajectdb._find_native_library())
+except trajectdb.TrajectEmbeddedError as exc:
+    print("NOT_FOUND", exc)"#,
+            ])
+            .env("PYTHONPATH", &fake_site)
+            .env_remove("TRAJECTDB_LIB_PATH")
+            .current_dir(&fake_cwd)
+            .output()
+            .unwrap();
+        assert!(
+            check0.status.success(),
+            "python discovery test 0 failed: {}",
+            String::from_utf8_lossy(&check0.stderr)
+        );
+        let stdout0 = String::from_utf8_lossy(&check0.stdout);
+        let out0 = stdout0.trim();
+        if let Some(reason) = out0.strip_prefix("NOT_FOUND") {
+            assert!(
+                reason.contains("TRAJECTDB_LIB_PATH"),
+                "not-found error must point at TRAJECTDB_LIB_PATH, got: {out0}"
+            );
+        } else {
+            let found0 = fs::canonicalize(out0)
+                .unwrap_or_else(|e| panic!("loader returned a missing path {out0:?}: {e}"));
+            assert!(
+                !found0.starts_with(&canon_cwd),
+                "loader resolved a library from the working directory: {}",
+                found0.display()
+            );
+        }
+
         fs::write(
             fake_site.join("_trajectdb_build_meta.py"),
             format!(
@@ -989,6 +1049,11 @@ fn test_ome1689_python_embedded_lib_discovery_and_typescript_sdk_dist() {
             String::from_utf8_lossy(&check1.stderr)
         );
         let found1 = PathBuf::from(String::from_utf8_lossy(&check1.stdout).trim());
+        assert!(
+            !fs::canonicalize(&found1).unwrap().starts_with(&canon_cwd),
+            "loader resolved a library from the working directory: {}",
+            found1.display()
+        );
         assert_eq!(
             fs::canonicalize(&found1).unwrap(),
             fs::canonicalize(&fake_repo_lib).unwrap(),

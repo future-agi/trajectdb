@@ -215,7 +215,10 @@ fn tra342_invalid_target_never_partially_replaces_roles() {
                 [(Some("prepared"), 5), (Some("PREPARED"), 6)],
                 "duplicate CLI role 'prepared'",
             ),
-            ([(Some("prepared"), 5), (Some("independent"), 6)], "role"),
+            (
+                [(Some("prepared"), 5), (Some("independent"), 6)],
+                "CLI role 'independent' conflicts with a separately managed role",
+            ),
         ] {
             let error = reconcile(&db, &bad).expect_err("invalid target");
             assert!(error.to_string().contains(expected), "{error}");

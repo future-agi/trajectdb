@@ -82,8 +82,24 @@ Speedup values `> 1.00x` mean **TrajectDB Co-Part (`P=64`) is faster** than Duck
 # 1. Build the zero-new-crate native runner in release mode
 cargo build --locked --release --example tpch_bench
 
-# 2. Generate official SF10 Parquet via DuckDB tpch extension (dbgen sf=10)
-python3 -c "import duckdb; c=duckdb.connect(); c.execute('INSTALL tpch; LOAD tpch; CALL dbgen(sf=10)'); ..."
+# 2. Generate SF10 with the DuckDB tpch extension (dbgen sf=10) and write one Parquet file per
+#    table, <dir>/<table>.parquet: tpch_bench and check_tpch_parity.py read either that layout or
+#    <dir>/<table>/*.parquet. The exact export command used for the measured run was not
+#    recorded, so this is a reconstruction, not a record of that run.
+mkdir -p /data/tpch_sf10_parquet
+python3 - /data/tpch_sf10_parquet <<'PY'
+import sys
+
+import duckdb
+
+out = sys.argv[1]
+con = duckdb.connect()
+con.execute("INSTALL tpch")
+con.execute("LOAD tpch")
+con.execute("CALL dbgen(sf=10)")
+for table in ("region", "nation", "supplier", "customer", "part", "partsupp", "orders", "lineitem"):
+    con.execute(f"COPY {table} TO '{out}/{table}.parquet' (FORMAT PARQUET)")
+PY
 
 # 3. Cold-cache co-partitioned parallel load (86.6M rows -> 2.01 GiB .ctseg)
 sudo sync && echo 3 | sudo tee /proc/sys/vm/drop_caches
@@ -99,4 +115,14 @@ sudo ./target/release/examples/tpch_bench \
   --block-cache-mb 16384 --max-query-memory-mb 32768 \
   --tries 3 --clear-cache-per-query --drop-os-caches \
   --out-json /data/tdb_sf10_copart_report.json
+
+# 5. Full-result parity against DuckDB and same-VM DuckDB timings (needs the duckdb Python module).
+#    Exits 1 if any query fails parity, and 2 if a requested OS cache drop fails.
+sudo python3 benchmarks/tpch/check_tpch_parity.py \
+  --tdb-json /data/tdb_sf10_copart_report.json \
+  --parquet-dir /data/tpch_sf10_parquet \
+  --bench-duckdb --tries 3 --drop-os-caches \
+  --out-json /data/tdb_sf10_copart_parity.json
 ```
+
+The current runner substitutes Q11 `FRACTION = 0.0001 / SF`, so a rerun returns Q11 rows (`8,685` at SF10 in the [`n2d-standard-32` artifact](gcp_sf10_n2d_standard_32.json)) instead of the empty Q11 result recorded in this scorecard.

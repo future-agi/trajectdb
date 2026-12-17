@@ -568,3 +568,111 @@ fn tra78_version_lsn_aware_remark_and_remote_only_journal() {
         );
     }
 }
+
+/// Part B above removes the journal after the LWW `.tdv` prune, so the reopen re-mark matches
+/// Y v1 only through its deleted row. A crash after Phase 5a commits Y v2 to the WAL, and
+/// before the journal and `.tdv` writes, leaves Y v1 live in its segment with nothing journaled.
+/// Append ingest of Y v2 leaves the same on-disk state (v2 in the WAL, v1 live in the segment,
+/// no journal), so only the re-mark's live-older-version check can drop Y's old vector.
+#[test]
+fn tra78_reopen_remark_excludes_live_older_version_without_journal_or_tdv() {
+    let dir = TempDirGuard::new("remark_live_older");
+    let y_tid = TraceId::new_random();
+    let y_sid = SpanId::new_random();
+    let old_vec = vec![0.0, 1.0, 0.0, 0.0];
+    let other_tid = TraceId::new_random();
+    let other_sid = SpanId::new_random();
+    let other_vec = vec![1.0, 0.0, 0.0, 0.0];
+
+    {
+        let db = TrajectDb::open(DbConfig::new(&dir.0)).unwrap();
+        db.ingest_spans_lww(vec![
+            mk_lww_span(y_tid, y_sid, "y_v1", 1, None, 1_000),
+            mk_lww_span(other_tid, other_sid, "other_v1", 1, None, 1_100),
+        ])
+        .unwrap();
+        db.flush().unwrap();
+
+        let items = vec![
+            IvfVectorItem {
+                trace_id: y_tid,
+                span_id: y_sid,
+                tenant_id: String::new(),
+                vector: old_vec.clone(),
+            },
+            IvfVectorItem {
+                trace_id: other_tid,
+                span_id: other_sid,
+                tenant_id: String::new(),
+                vector: other_vec.clone(),
+            },
+        ];
+        let cfg = IvfBuildConfig {
+            dim: 4,
+            nlist: 2,
+            ..IvfBuildConfig::default()
+        };
+        db.build_ivf_vector_index(&items, &cfg).unwrap();
+
+        // Y v2 through the append path: no LWW reconcile, no `.tdv` prune of Y v1, no journal.
+        db.ingest_spans(vec![mk_lww_span(y_tid, y_sid, "y_v2", 2, None, 2_000)])
+            .unwrap();
+        assert!(
+            !dir.0.join("ivf_exclusions.bin").exists(),
+            "append ingest must not journal Y; the reopen re-mark is the only path under test"
+        );
+        // Drop without a flush, so Y v2 is replayed from the WAL on reopen.
+    }
+
+    let db2 = TrajectDb::open(DbConfig::new(&dir.0)).unwrap();
+    let (hits, _) = db2.search_vector_ivf(&old_vec, 10, 2, None).unwrap();
+    assert!(
+        !hits.iter().any(|h| h.span_id == y_sid),
+        "TRA-78: Y v1 is live in its segment and Y v2 was replayed, but Y's old vector resurrected: {hits:?}"
+    );
+    assert_eq!(
+        db2.ivf_vector_summary().unwrap().unwrap().total_vectors,
+        1,
+        "only Y's superseded vector may be compacted out of .tivf"
+    );
+    let (ho, _) = db2.search_vector_ivf(&other_vec, 10, 2, None).unwrap();
+    assert!(
+        ho.iter().any(|h| h.span_id == other_sid),
+        "the untouched vector must stay searchable after reopen: {ho:?}"
+    );
+}
+
+/// A database opened with only a vault-only `KeyRing` (named column keys, no whole-DB master
+/// key) has no plaintext fallback for spans. The WAL and `.tseg` writers seal under the
+/// configured ring, so span ingest fails closed with "active KMS key missing or locked", and
+/// nothing is written in plaintext, the IVF exclusion journal included. Whether a vault-only
+/// database ring should store spans in plaintext instead is an open owner decision on TRA-78
+/// (it must not fail open when a KMS rotation later gives the shared ring a master key), so
+/// this test pins the fail-closed behaviour until then.
+#[test]
+fn tra78_vault_only_key_ring_span_ingest_fails_closed() {
+    let tmp = TempDirGuard::new("tra78_vault_only");
+    let dir = tmp.0.clone();
+    let mut cfg = DbConfig::new(&dir);
+    cfg.key_ring = Some(KeyRing::new_named_vault_only());
+    let db = TrajectDb::open(cfg).unwrap();
+
+    let err = db
+        .ingest_spans_lww(vec![mk_lww_span(
+            TraceId::new_random(),
+            SpanId::new_random(),
+            "vx_v1",
+            1,
+            None,
+            1_000,
+        )])
+        .expect_err("span ingest under a vault-only database key ring must fail closed");
+    assert!(
+        err.to_string().contains("active KMS key missing or locked"),
+        "unexpected error under a vault-only key ring: {err}"
+    );
+    assert!(
+        !dir.join("ivf_exclusions.bin").exists(),
+        "no exclusion journal may be written when the ingest was refused"
+    );
+}

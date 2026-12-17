@@ -96,6 +96,10 @@ fn main() {
         print_usage();
         return;
     }
+    if let Some(usage) = generic_command_help(&args[1], &args[2..]) {
+        let _ = writeln_stdout_pipe_safe(&usage);
+        return;
+    }
 
     let res = match args[1].as_str() {
         "-V" | "--version" | "version" => {
@@ -153,12 +157,64 @@ fn main() {
 }
 
 fn print_usage() {
-    let _ = writeln_stdout_pipe_safe(&format!(
+    let _ = writeln_stdout_pipe_safe(&usage_text());
+}
+
+/// Commands whose own parsers have no `-h`/`--help` handling, mapped to their `usage_text` entry.
+const GENERIC_HELP_COMMANDS: &[(&str, &str)] = &[
+    ("raft", "raft"),
+    ("compactor", "compactor"),
+    ("gc", "gc"),
+    ("healthcheck", "healthcheck"),
+    ("flush", "flush"),
+    ("ingest", "ingest"),
+    ("quickstart", "quickstart"),
+    ("stats", "stats"),
+    ("pack", "pack"),
+    ("unpack", "unpack"),
+    ("scrub", "scrub"),
+    ("verify", "scrub"),
+];
+
+/// Usage for `trajectdb <command> -h|--help` on commands without their own help handling, so the
+/// request never reaches a parser that would reject it or start a daemon, probe or write.
+fn generic_command_help(command: &str, rest: &[String]) -> Option<String> {
+    let (_, entry) = GENERIC_HELP_COMMANDS.iter().find(|(name, _)| *name == command)?;
+    if !rest.iter().any(|a| a == "-h" || a == "--help") {
+        return None;
+    }
+    command_usage(entry)
+}
+
+/// The `usage_text` block for `command`: its `trajectdb <command>` line plus continuation lines.
+fn command_usage(command: &str) -> Option<String> {
+    let text = usage_text();
+    let mut block: Vec<String> = Vec::new();
+    for line in text.lines() {
+        let mut words = line.split_whitespace();
+        let starts_entry = words.next() == Some("trajectdb");
+        if !block.is_empty() {
+            if starts_entry {
+                break;
+            }
+            block.push(format!("    {line}"));
+        } else if starts_entry && words.next() == Some(command) {
+            block.push(format!("  {line}"));
+        }
+    }
+    if block.is_empty() {
+        return None;
+    }
+    Some(format!("USAGE:\n{}", block.join("\n")))
+}
+
+fn usage_text() -> String {
+    format!(
         "TrajectDB v{} — Specialized Petabyte-Scale AI Agent Telemetry, Voice, Robotics & RL Database\n\n\
          USAGE:\n\
            trajectdb --version\n\
            trajectdb serve       [--data DIR] [--node-id ID] [--bind ADDR] [--health-bind ADDR]\n\
-                                 [--pg-bind ADDR] [--pg-max-conns N] [--workers N]\n\
+                                 [--pg-bind ADDR] [--pg-max-conns N] [--workers N] [--http-max-queue N] [--http-max-connections N]\n\
                                  [--tls-cert PEM --tls-key PEM [--tls-client-ca PEM]]\n\
                                  [--api-keys-file PATH] [--kms-key-file PATH | --kms-key-env VAR]\n\
                                  [--kms-provider local|vault|aws|gcp --kms-key-id ID [--kms-endpoint URL]]\n\
@@ -174,7 +230,7 @@ fn print_usage() {
                                  [--rate-limit-rps N] [--drain-secs N] [--pii-redact] [--allow-insecure-bind]\n\
            trajectdb reader      --object-store URI [--object-store-prefix P] [--bind ADDR] [--health-bind ADDR]\n\
                                  [--nvme-cache-dir DIR] [--nvme-cache-mb N | --nvme-cache-max-mb N | --nvme-cache-gb N] [--block-cache-mb N]\n\
-                                 [--manifest-poll-ms N | --sync-interval-secs N] [--workers N]\n\
+                                 [--manifest-poll-ms N | --sync-interval-secs N] [--workers N] [--http-max-queue N] [--http-max-connections N]\n\
                                  [--clickhouse-tcp-port PORT] [--pg-bind ADDR] [--pg-max-conns N]\n\
                                  [--tls-cert PEM --tls-key PEM [--tls-client-ca PEM]]\n\
                                  [--api-keys-file PATH] [--kms-key-file PATH | --kms-key-env VAR]\n\
@@ -235,9 +291,11 @@ fn print_usage() {
                                  1-command local demo server + Web UI (/ui) + PGwire + sample AI data\n\
            trajectdb bench       [--traces N] [--turns M] Run storage, 2000-attr & query benchmarks\n\
            trajectdb stats       [--data DIR]            Print storage, Merkle-DAG & index stats\n\
+           trajectdb pack        <SRC_DATA_DIR> <OUT_FILE.tdb>  Archive a stopped directory into a .tdb file\n\
+           trajectdb unpack      <IN_FILE.tdb> <DST_DATA_DIR>   Expand a .tdb file into a separate directory\n\
            trajectdb scrub       [--data DIR]            Deep CRC32C + BLAKE3 bit-rot integrity scrub",
         env!("CARGO_PKG_VERSION")
-    ));
+    )
 }
 
 // ── Strict CLI Argument Parser (Rejects Unknown Flags + Supports TRAJECTDB_* Env Vars) ───────────
@@ -391,6 +449,8 @@ fn parse_cors_allow_origins(parsed: &ParsedArgs) -> Result<Vec<String>> {
 
 /// Only the process that reads the data may grant access. Do not inherit
 /// cold-store credentials or settings as authorization to query external data.
+/// The S3 and GCS CA files are the one shared input: they only choose which HTTPS
+/// endpoints a mount trusts and grant no access.
 fn lake_policy(parsed: &ParsedArgs) -> Result<ExternalAccessPolicy> {
     fn settings(flags: Vec<String>, var: &str) -> Vec<String> {
         if !flags.is_empty() {
@@ -411,6 +471,8 @@ fn lake_policy(parsed: &ParsedArgs) -> Result<ExternalAccessPolicy> {
         }
         policy = policy.allow_local_root(fs::canonicalize(root)?);
     }
+    let s3_ca = parsed.val_or_env("--s3-ca-cert", "TRAJECTDB_S3_CA_CERT");
+    let gcs_ca = parsed.val_or_env("--gcs-ca-cert", "TRAJECTDB_GCS_CA_CERT");
     for mount in settings(parsed.vals("--lake-mount"), "TRAJECTDB_LAKE_MOUNTS") {
         // `mount_cli_spec` keeps only host and port from an S3 (s3://, s3a://, s3n://) mount's
         // http(s) endpoint, so a path there is refused instead of silently dropped; only gs://
@@ -436,7 +498,12 @@ fn lake_policy(parsed: &ParsedArgs) -> Result<ExternalAccessPolicy> {
                 }
             }
         }
-        policy = policy.mount_cli_spec(&mount)?;
+        let ca = if mount.trim_start().to_ascii_lowercase().starts_with("gs://") {
+            gcs_ca.as_deref()
+        } else {
+            s3_ca.as_deref()
+        };
+        policy = policy.mount_cli_spec_with_ca(&mount, ca.map(Path::new))?;
     }
     Ok(policy)
 }
@@ -823,6 +890,15 @@ fn load_wan_hmac_secret(parsed: &ParsedArgs) -> Result<Option<String>> {
     if parsed.val("--wan-hmac-secret-file").is_some() && parsed.val("--wan-hmac-secret").is_some() {
         return Err(DbError::InvalidArgument(
             "specify only one of --wan-hmac-secret-file or --wan-hmac-secret".into(),
+        ));
+    }
+    // The secret file is read first below, so an environment secret file would
+    // otherwise silently replace an explicit --wan-hmac-secret flag.
+    if parsed.val("--wan-hmac-secret").is_some()
+        && env::var("TRAJECTDB_WAN_HMAC_SECRET_FILE").is_ok_and(|s| !s.trim().is_empty())
+    {
+        return Err(DbError::InvalidArgument(
+            "specify only one of --wan-hmac-secret or TRAJECTDB_WAN_HMAC_SECRET_FILE; unset the environment variable to use the flag".into(),
         ));
     }
     if let Some(path) =
@@ -1244,6 +1320,19 @@ fn is_loopback_endpoint_url(url: &str) -> bool {
     is_loopback_bind(authority)
 }
 
+const DEFAULT_OBJECT_STORE_PUBLISH_INTERVAL_MS: u64 = 1_000;
+
+fn parse_object_store_publish_interval_ms(raw: Option<&str>) -> Result<u64> {
+    match raw {
+        Some(raw) => raw.trim().parse::<u64>().map_err(|_| {
+            DbError::InvalidArgument(format!(
+                "invalid --object-store-publish-interval-ms '{raw}' (expected milliseconds, 0 disables)"
+            ))
+        }),
+        None => Ok(DEFAULT_OBJECT_STORE_PUBLISH_INTERVAL_MS),
+    }
+}
+
 /// Parse `--multi-raft-shards` / `TRAJECTDB_MULTI_RAFT_SHARDS` specification:
 /// `0=1@http://s0a:4318|127.0.0.1:7100+2@http://s0b:4318|127.0.0.1:7101,1=...`
 fn parse_multi_raft_shards_spec(spec: &str) -> Result<HashMap<u32, Vec<ShardReplicaEndpoint>>> {
@@ -1369,9 +1458,9 @@ fn print_serve_usage() {
            --pg-bind HOST:PORT                  PostgreSQL Wire Protocol v3.0 bind address\n\
            --grpc-bind HOST:PORT                Native HTTP/2 gRPC OTLP/Flight bind address\n\
            --clickhouse-tcp-port PORT           ClickHouse Native TCP protocol port, 0=disabled (env: TRAJECTDB_CLICKHOUSE_TCP_PORT)\n\
-           --workers N                          HTTP/gRPC worker pool size (env: TRAJECTDB_WORKERS)\n\
+           --workers N                          HTTP/gRPC worker pool size (env: TRAJECTDB_WORKERS)\n--http-max-queue N                   Ready HTTP requests queued for workers before 503; default RAM/128 KiB clamped to 4096..32768 (env: TRAJECTDB_HTTP_MAX_QUEUE)\n--http-max-connections N             Open HTTP connections (new + idle keep-alive) before 503; default RAM/64 KiB clamped to 4096..65536, at most 3/4 of the open-file limit (env: TRAJECTDB_HTTP_MAX_CONNECTIONS)\n\
            --wal-fsync-every N                  WAL fsync cadence: 1=always (default), 0=buffered, N=every N (env: TRAJECTDB_WAL_FSYNC_EVERY)\n\
-           --stateless-s3                       Enable zero-local-WAL stateless S3-direct micro-segment mode (env: TRAJECTDB_STATELESS_S3)\n\
+           --stateless-s3                       Write spans to object-store micro-segments; the WAL and evaluation store use a fresh per-process scratch directory, so memories, sensor frames, plans and voice turns are lost on restart (env: TRAJECTDB_STATELESS_S3)\n\
            --stateless-s3-durability sync|async Stateless S3 durability mode (default: sync, env: TRAJECTDB_STATELESS_DURABILITY)\n\
            --stateless-s3-max-cas-retries N     CAS attempt limit (default: 32, env: TRAJECTDB_STATELESS_MAX_CAS_RETRIES)\n\
            --stateless-s3-snapshot-every N      Full manifest snapshot cadence (default: 64, env: TRAJECTDB_STATELESS_SNAPSHOT_EVERY)\n\
@@ -1381,6 +1470,7 @@ fn print_serve_usage() {
            --gcs-ca-cert PEM                    Optional custom root CA PEM for GCS HTTPS (env: TRAJECTDB_GCS_CA_CERT)\n\
            --object-store-dir DIR               Local filesystem object store directory (env: TRAJECTDB_OBJECT_STORE_DIR)\n\
            --object-store-primary               Object-store-first manifest boot & CAS flush\n\
+           --object-store-publish-interval-ms MS  With --object-store-primary, flush pending spans and scores for readers every MS ms; each publishing flush archives a WAL segment (default: 1000, 0 = off, env: TRAJECTDB_OBJECT_STORE_PUBLISH_INTERVAL_MS)\n\
            --block-cache-mb N                   RAM LRU block cache budget in MiB for remote reads (env: TRAJECTDB_BLOCK_CACHE_MB)\n\
            --nvme-cache-dir DIR                 Local NVMe disk block cache directory for remote object reads (env: TRAJECTDB_NVME_CACHE_DIR)\n\
            --nvme-cache-mb N                    Local NVMe disk cache capacity in MiB (default: 4096, alias: --nvme-cache-max-mb, env: TRAJECTDB_NVME_CACHE_MB)\n\
@@ -1388,7 +1478,6 @@ fn print_serve_usage() {
            --auto-tenant-compaction             Enable online background tenant-partitioned compaction & 0xB4 SCOL upgrade (env: TRAJECTDB_AUTO_TENANT_COMPACTION)\n\
            --allow-private-stream-brokers       Allow Kafka/NATS stream sources on RFC1918/loopback brokers at runtime (non-persisted; link-local/cloud metadata endpoints remain permanently blocked; env: TRAJECTDB_ALLOW_PRIVATE_STREAM_BROKERS)\n\
            --object-store-prefix PREFIX         Object store prefix (env: TRAJECTDB_OBJECT_STORE_PREFIX)\n\
-           --object-store-prefixes P0,P1,...    Comma-separated per-shard prefixes to mount concurrently (env: TRAJECTDB_OBJECT_STORE_PREFIXES)\n\
            --multi-raft-shard-id U32            Multi-Raft data shard ID hosted on this node (env: TRAJECTDB_MULTI_RAFT_SHARD_ID)\n\
            --multi-raft-node-id U64             Multi-Raft replica node ID >= 1 (env: TRAJECTDB_MULTI_RAFT_NODE_ID)\n\
            --multi-raft-bind HOST:PORT          Multi-Raft multiplexed TCP/mTLS bind address (env: TRAJECTDB_MULTI_RAFT_BIND)\n\
@@ -1408,19 +1497,24 @@ fn print_serve_usage() {
            --oidc-jwks-uri URL                  Live OIDC JWKS URI with TTL & unknown-kid auto-refresh (env: TRAJECTDB_OIDC_JWKS_URI)\n\
            --region-id REGION                   Local geographic cloud/datacenter region ID (env: TRAJECTDB_REGION_ID)\n\
            --wan-bind HOST:PORT                 Cross-region WAN replication TWAN01 TCP/mTLS bind (requires --region-id; non-loopback requires HMAC or dedicated WAN mTLS via --wan-tls-client-ca; env: TRAJECTDB_WAN_BIND)\n\
-           --wan-peers SPEC                     Comma-separated WAN peers: REGION=HOST:PORT,... (env: TRAJECTDB_WAN_PEERS)\n\
+           --wan-peers SPEC                     Comma-separated WAN peers: REGION=HOST:PORT,... (requires --wan-bind and --region-id; env: TRAJECTDB_WAN_PEERS)\n\
            --wan-hmac-secret-file PATH          File containing shared HMAC-SHA256 secret for TWAN01 frames (preferred over --wan-hmac-secret; env: TRAJECTDB_WAN_HMAC_SECRET_FILE)\n\
            --wan-hmac-secret SECRET             Shared HMAC-SHA256 secret for TWAN01 frames (env: TRAJECTDB_WAN_HMAC_SECRET; prefer --wan-hmac-secret-file or env to avoid argv exposure)\n\
-           --wan-tls-client-ca PEM              Dedicated client CA PEM for WAN peer mTLS (separate from HTTP --tls-client-ca; binds peer cert SAN to source_region; env: TRAJECTDB_WAN_TLS_CLIENT_CA)\n\
-           --wan-tls-cert PEM                   Optional dedicated TLS certificate PEM for WAN replication (defaults to --tls-cert; env: TRAJECTDB_WAN_TLS_CERT)\n\
+           --wan-tls-client-ca PEM              Dedicated client CA PEM for WAN peer mTLS (separate from HTTP --tls-client-ca). Each inbound frame's source_region must match a SAN on the peer client cert: DNS <region> or wan.<region>, or the --wan-allowed-peers entry (env: TRAJECTDB_WAN_TLS_CLIENT_CA)\n\
+           --wan-tls-cert PEM                   Optional dedicated TLS certificate PEM for WAN replication (defaults to --tls-cert). When --wan-tls-client-ca or --tls-client-ca is set, outbound WAN connections present it as the client cert, so it must carry the SAN peers expect for this region (env: TRAJECTDB_WAN_TLS_CERT)\n\
            --wan-tls-key PEM                    Optional dedicated TLS private key PEM for WAN replication (defaults to --tls-key; env: TRAJECTDB_WAN_TLS_KEY)\n\
-           --wan-allowed-peers SPEC             Comma-separated REGION=SAN allowlist binding each WAN source_region to an exact client cert SAN (env: TRAJECTDB_WAN_ALLOWED_PEERS)\n\
-           --wan-tls-server-name NAME           Optional TLS SNI for outbound WAN mTLS connections (env: TRAJECTDB_WAN_TLS_SERVER_NAME)\n\
+           --wan-allowed-peers SPEC             Comma-separated REGION=SAN allowlist binding each WAN source_region to an exact client cert SAN. Replaces the default <region>/wan.<region> rule; frames from regions not listed are refused (use with --wan-tls-client-ca; env: TRAJECTDB_WAN_ALLOWED_PEERS)\n\
+           --wan-tls-server-name NAME           Optional TLS SNI for outbound WAN mTLS connections (default: localhost; env: TRAJECTDB_WAN_TLS_SERVER_NAME)\n\
            --wan-poll-ms N                      Background WAN replicator poll interval in ms (default: 100, env: TRAJECTDB_WAN_POLL_MS)\n\
-           --copy-allowed-dir DIR               Server root for backup/tape/PITR (default: <data_dir>/backups) and COPY/Iceberg (default: <data_dir>/exports). Overrides TRAJECTDB_COPY_ALLOWED_DIR on this start.\n\
+           --copy-allowed-dir DIR               Server root for backup/tape/PITR (default: <data_dir>/backups), COPY/Iceberg (default: <data_dir>/exports) and DLPack rings (default: <data_dir>/dlpack; e.g. /dev/shm for shared-memory rings). Overrides TRAJECTDB_COPY_ALLOWED_DIR on this start.\n\
            --cors-allow-origin ORIGIN           Explicit CORS allowlist origin(s) (repeatable or comma-separated, '*' forbidden; env: TRAJECTDB_CORS_ALLOW_ORIGINS)\n\
            --run-crypto-post                    Run FIPS 140-3 style 11-engine Crypto POST on startup (env: TRAJECTDB_RUN_CRYPTO_POST)\n\
            --disable-query-cache                Disable the SQL query result cache (env: TRAJECTDB_DISABLE_QUERY_CACHE)\n\
+           --iceberg-refresh-interval-secs N    Scheduled Iceberg v2 incremental refresh interval in seconds (env: TRAJECTDB_ICEBERG_REFRESH_INTERVAL_SECS)\n\
+           --iceberg-refresh-target DIR|PREFIX  Local export directory (under --copy-allowed-dir / <data_dir>/exports) or ObjectStore prefix for scheduled Iceberg refresh (env: TRAJECTDB_ICEBERG_REFRESH_TARGET)\n\
+           --iceberg-refresh-table NAME         Iceberg table name for scheduled refresh (default: spans; env: TRAJECTDB_ICEBERG_REFRESH_TABLE)\n\
+           --iceberg-refresh-query SQL          Read-only SELECT query for scheduled Iceberg refresh (default: SELECT * FROM spans; env: TRAJECTDB_ICEBERG_REFRESH_QUERY)\n\
+           --iceberg-refresh-object-store       Export scheduled Iceberg refresh snapshots to the attached ObjectStore instead of local disk (env: TRAJECTDB_ICEBERG_REFRESH_OBJECT_STORE)\n\
            --cors-allowed-origins CSV           Comma-separated explicit cross-origin browser origins (env: TRAJECTDB_CORS_ALLOWED_ORIGINS)\n\
            --allowed-hosts CSV                  Comma-separated extra allowed Host headers (env: TRAJECTDB_ALLOWED_HOSTS)\n\
            --drain-secs N                       Graceful shutdown drain period in seconds\n\
@@ -1444,7 +1538,7 @@ fn print_reader_usage() {
            --pg-bind HOST:PORT                  PostgreSQL Wire Protocol v3.0 bind address (env: TRAJECTDB_PG_BIND)\n\
            --pg-max-conns N                     Maximum concurrent PGwire sessions (env: TRAJECTDB_PG_MAX_CONNS)\n\
            --pg-require-password                Always require PGwire password challenge (env: TRAJECTDB_PG_REQUIRE_PASSWORD)\n\
-           --workers N                          HTTP query worker pool size (env: TRAJECTDB_WORKERS)\n\
+           --workers N                          HTTP query worker pool size (env: TRAJECTDB_WORKERS)\n--http-max-queue N                   Ready HTTP requests queued for workers before 503; default RAM/128 KiB clamped to 4096..32768 (env: TRAJECTDB_HTTP_MAX_QUEUE)\n--http-max-connections N             Open HTTP connections (new + idle keep-alive) before 503; default RAM/64 KiB clamped to 4096..65536, at most 3/4 of the open-file limit (env: TRAJECTDB_HTTP_MAX_CONNECTIONS)\n\
            --object-store URI                   Object store URI (gs://bucket/prefix, s3://bucket/prefix, or file:///path) (env: TRAJECTDB_OBJECT_STORE)\n\
            --object-store-dir DIR               Local filesystem object store directory (env: TRAJECTDB_OBJECT_STORE_DIR)\n\
            --object-store-prefix PREFIX         Object store prefix (env: TRAJECTDB_OBJECT_STORE_PREFIX)\n\
@@ -1525,6 +1619,9 @@ fn print_coordinator_usage() {
            --raft-endpoints URLS                Control-plane Raft /topology URLs (env: TRAJECTDB_RAFT_ENDPOINTS)\n\
            --raft-id N --raft-bind ADDR         Embedded Raft control-plane node ID & bind address\n\
            --raft-peers SPEC --raft-dir DIR     Embedded Raft peers & persistence directory\n\
+           --auto-split-target URL              Empty standalone spare shard for opt-in span splitting (requires explicit --state-dir, env: TRAJECTDB_AUTO_SPLIT_TARGET)\n\
+           --auto-split-max-spans N             Span count per shard that triggers the split (default: 50000000, env: TRAJECTDB_AUTO_SPLIT_MAX_SPANS)\n\
+           --auto-split-rate N                  Limit split backfill to N spans/s (default: unthrottled, env: TRAJECTDB_AUTO_SPLIT_RATE)\n\
            --state-dir DIR                      Persistent directory for standalone rebalance state (env: TRAJECTDB_STATE_DIR)\n\
            --coordinator-memory-limit-mb N      Coordinator shuffle/spill RAM budget in MiB (default: 256, env: TRAJECTDB_COORDINATOR_MEMORY_LIMIT_MB)\n\
            --broadcast-join-threshold-mb N      Max relation size in MiB eligible for BroadcastJoin (default: 16, env: TRAJECTDB_BROADCAST_JOIN_THRESHOLD_MB)\n\
@@ -2046,6 +2143,17 @@ impl ClickHouseTcpHandler for OidcAwareClickHouseHandler {
 
     fn column_types_hint(&self, res: &QueryResult, sql_hint: Option<&str>) -> Vec<String> {
         self.inner.column_types_hint(res, sql_hint)
+    }
+
+    fn column_types_hint_in_database(
+        &self,
+        res: &QueryResult,
+        sql_hint: Option<&str>,
+        principal: &AuthenticatedPrincipal,
+        database: &str,
+    ) -> Vec<String> {
+        self.inner
+            .column_types_hint_in_database(res, sql_hint, principal, database)
     }
 
     fn describe_insert_target(
@@ -2828,7 +2936,7 @@ fn cmd_serve(args: &[String]) -> Result<()> {
             "--grpc-bind",
             "--clickhouse-tcp-port",
             "--pg-max-conns",
-            "--workers",
+            "--workers", "--http-max-queue", "--http-max-connections",
             "--tls-cert",
             "--tls-key",
             "--tls-client-ca",
@@ -2860,6 +2968,7 @@ fn cmd_serve(args: &[String]) -> Result<()> {
             "--object-store",
             "--object-store-dir",
             "--object-store-prefix",
+            "--object-store-publish-interval-ms",
             "--stateless-s3-durability",
             "--stateless-s3-max-cas-retries",
             "--stateless-s3-snapshot-every",
@@ -2918,6 +3027,10 @@ fn cmd_serve(args: &[String]) -> Result<()> {
             "--wan-tls-server-name",
             "--wan-poll-ms",
             "--copy-allowed-dir",
+            "--iceberg-refresh-interval-secs",
+            "--iceberg-refresh-target",
+            "--iceberg-refresh-table",
+            "--iceberg-refresh-query",
         ],
         &[
             "--pii-redact",
@@ -2930,6 +3043,7 @@ fn cmd_serve(args: &[String]) -> Result<()> {
             "--oidc-allow-loopback-jwks",
             "--allow-private-stream-brokers",
             "--disable-query-cache",
+            "--iceberg-refresh-object-store",
         ],
     )?;
     if !parsed.positionals.is_empty() {
@@ -3268,6 +3382,13 @@ fn cmd_serve(args: &[String]) -> Result<()> {
             "--wan-bind / --wan-peers require --region-id (or TRAJECTDB_REGION_ID)".into(),
         ));
     }
+    // The WAN mesh, and with it every peer sender, starts only under `--wan-bind`. Refuse peers
+    // without it instead of accepting them and replicating nothing (`TRA-85`).
+    if !wan_peer_specs.is_empty() && wan_bind.is_none() {
+        return Err(DbError::InvalidArgument(
+            "--wan-peers requires --wan-bind (or TRAJECTDB_WAN_BIND); without it no WAN replication starts and the peers would be ignored".into(),
+        ));
+    }
 
     let wal_fsync_every: u64 =
         match parsed.val_or_env("--wal-fsync-every", "TRAJECTDB_WAL_FSYNC_EVERY") {
@@ -3391,6 +3512,50 @@ fn cmd_serve(args: &[String]) -> Result<()> {
     if parsed.bool_or_env("--disable-query-cache", "TRAJECTDB_DISABLE_QUERY_CACHE") {
         cfg.enable_query_cache = false;
     }
+    if let Some(secs_raw) = parsed.val_or_env(
+        "--iceberg-refresh-interval-secs",
+        "TRAJECTDB_ICEBERG_REFRESH_INTERVAL_SECS",
+    ) {
+        let secs = secs_raw.trim().parse::<u64>().ok().filter(|&s| s > 0).ok_or_else(|| {
+            DbError::InvalidArgument(format!(
+                "invalid --iceberg-refresh-interval-secs '{secs_raw}' (expected positive integer)"
+            ))
+        })?;
+        cfg.iceberg_refresh_interval_secs = Some(secs);
+    }
+    if let Some(target_raw) = parsed.val_or_env(
+        "--iceberg-refresh-target",
+        "TRAJECTDB_ICEBERG_REFRESH_TARGET",
+    ) {
+        let trimmed = target_raw.trim();
+        if !trimmed.is_empty() {
+            cfg.iceberg_refresh_target = Some(trimmed.to_string());
+        }
+    }
+    if let Some(table_raw) = parsed.val_or_env(
+        "--iceberg-refresh-table",
+        "TRAJECTDB_ICEBERG_REFRESH_TABLE",
+    ) {
+        let trimmed = table_raw.trim();
+        if !trimmed.is_empty() {
+            cfg.iceberg_refresh_table = trimmed.to_string();
+        }
+    }
+    if let Some(query_raw) = parsed.val_or_env(
+        "--iceberg-refresh-query",
+        "TRAJECTDB_ICEBERG_REFRESH_QUERY",
+    ) {
+        let trimmed = query_raw.trim();
+        if !trimmed.is_empty() {
+            cfg.iceberg_refresh_query = trimmed.to_string();
+        }
+    }
+    if parsed.bool_or_env(
+        "--iceberg-refresh-object-store",
+        "TRAJECTDB_ICEBERG_REFRESH_OBJECT_STORE",
+    ) {
+        cfg.iceberg_refresh_object_store = true;
+    }
 
     let object_store_opt = build_object_store(&parsed)?;
     let stateless_s3_cfg = if stateless_s3 {
@@ -3465,6 +3630,17 @@ fn cmd_serve(args: &[String]) -> Result<()> {
         None
     };
     let s3_primary_active = cfg.object_store_primary;
+    // With --object-store-primary, readers only see what a flush has published. Timed
+    // publication is on by default (1000 ms) so quiet writers reach read replicas without a
+    // manual flush; pass 0 to disable. Each publishing flush rotates a WAL segment into the archive.
+    let publish_interval_ms = parse_object_store_publish_interval_ms(
+        parsed
+            .val_or_env(
+                "--object-store-publish-interval-ms",
+                "TRAJECTDB_OBJECT_STORE_PUBLISH_INTERVAL_MS",
+            )
+            .as_deref(),
+    )?;
 
     // Install SIGTERM/SIGINT handlers BEFORE `TrajectDb::open` so shutdown during WAL replay is caught cleanly!
     install_signal_handlers();
@@ -3534,7 +3710,7 @@ fn cmd_serve(args: &[String]) -> Result<()> {
         None
     };
 
-    let mut http_cfg = HttpServerConfig::new(&bind);
+    let mut http_cfg = http_admission_overrides(&parsed, HttpServerConfig::new(&bind))?;
     http_cfg.health_bind_addr = if early_health.is_some() {
         None
     } else {
@@ -3788,6 +3964,15 @@ fn cmd_serve(args: &[String]) -> Result<()> {
         })
     });
 
+    // Timed publication for object-store readers. It stops when draining starts; the final
+    // shutdown flush below publishes anything written after that.
+    let object_store_publisher = (s3_primary_active && publish_interval_ms > 0).then(|| {
+        db.spawn_object_store_publisher(
+            Duration::from_millis(publish_interval_ms),
+            scrub_shutdown.clone(),
+        )
+    });
+
     // Background transient-audit-I/O recovery timer: if an audit append fails transiently
     // (e.g. ENOSPC/EMFILE), `/readyz` returns 503 and K8s stops routing traffic to the pod.
     // Probing periodically in the background verifies the committed prefix and clears the
@@ -3865,17 +4050,31 @@ fn cmd_serve(args: &[String]) -> Result<()> {
     if let Some(handle) = stateless_maintenance {
         let _ = handle.join();
     }
+    if let Some(handle) = object_store_publisher {
+        let _ = handle.join();
+    }
     if let Some(sh) = stream_consumer_handle {
         let _ = sh.join();
     }
     let _ = audit_recovery_handle.join();
     eprintln!("[trajectdb] flushing memtable, Merkle-DAG, Eval LSM, WAL fsync & S3 sync...");
-    db.flush()?;
-    if let Err(e) = db.audit_logger().flush_checkpoint() {
-        eprintln!("[trajectdb] warning: audit shutdown checkpoint failed: {e}");
-    }
+    flush_then_checkpoint_audit(|| db.flush(), db.audit_logger())?;
     eprintln!("[trajectdb] shutdown complete.");
     Ok(())
+}
+
+/// Run the shutdown storage flush, then anchor buffered audit records. The audit checkpoint runs
+/// even when the flush fails, so a flush error cannot leave the buffered read tail outside the
+/// checkpoint. The flush result is returned after the checkpoint attempt.
+fn flush_then_checkpoint_audit(
+    flush: impl FnOnce() -> Result<()>,
+    audit: &trajectdb::security::AuditLogger,
+) -> Result<()> {
+    let flushed = flush();
+    if let Err(e) = audit.flush_checkpoint() {
+        eprintln!("[trajectdb] warning: audit shutdown checkpoint failed: {e}");
+    }
+    flushed
 }
 
 fn cmd_reader(args: &[String]) -> Result<()> {
@@ -3896,7 +4095,7 @@ fn cmd_reader(args: &[String]) -> Result<()> {
             "--pg-bind",
             "--pg-max-conns",
             "--clickhouse-tcp-port",
-            "--workers",
+            "--workers", "--http-max-queue", "--http-max-connections",
             "--object-store",
             "--object-store-dir",
             "--object-store-prefix",
@@ -4308,7 +4507,7 @@ fn cmd_reader(args: &[String]) -> Result<()> {
     let mounted_shard_count = groups.len();
     let groups = Arc::new(groups);
 
-    let mut http_cfg = HttpServerConfig::new(&bind);
+    let mut http_cfg = http_admission_overrides(&parsed, HttpServerConfig::new(&bind))?;
     http_cfg.health_bind_addr = None;
     http_cfg.workers = workers;
     http_cfg.tls = tls.clone();
@@ -4451,6 +4650,9 @@ fn cmd_coordinator(args: &[String]) -> Result<()> {
             "--readers-headless-dns",
             "--read-routing-policy",
             "--coordinator-replicas",
+            "--auto-split-target",
+            "--auto-split-max-spans",
+            "--auto-split-rate",
             "--broadcast-dimension-tables",
             "--health-probe-interval-ms",
             "--workers",
@@ -4592,9 +4794,9 @@ fn cmd_coordinator(args: &[String]) -> Result<()> {
         .or_else(|| parsed.val_or_env("--raft-dir", "TRAJECTDB_RAFT_DIR"))
         .map(PathBuf::from);
     let oidc_cfg = if let Some(dir) = &explicit_state_dir {
-        TrajectDb::coordinator_oidc_settings(dir, startup_oidc, coordinator_ring.as_ref())?
+        TrajectDb::coordinator_oidc_settings(dir, startup_oidc.clone(), coordinator_ring.as_ref())?
     } else {
-        startup_oidc
+        startup_oidc.clone()
     };
     let oidc_verifier: Option<Arc<OidcVerifier>> = oidc_cfg.map(|oc| {
         let has_uri = oc
@@ -4808,6 +5010,29 @@ fn cmd_coordinator(args: &[String]) -> Result<()> {
     cfg.control_plane = raft_node.clone();
     cfg.raft_http_endpoints = raft_endpoints;
     cfg.oidc_enabled = oidc_verifier.is_some();
+    // TRA-341: a POST through this coordinator also updates the verifier used by its own
+    // ClickHouse TCP and PGwire listeners, saved under the explicit state directory that
+    // `coordinator_oidc_settings` reads at the next start.
+    if let Some(verifier) = &oidc_verifier {
+        let verifier = Arc::clone(verifier);
+        let directory = explicit_state_dir.clone();
+        let ring = coordinator_ring.clone();
+        let startup = startup_oidc;
+        cfg.oidc_settings_apply = Some(Arc::new(move |next: Option<OidcConfig>| {
+            if directory.is_none() {
+                eprintln!(
+                    "[trajectdb-coord] warning: OIDC settings applied in memory only; pass --state-dir / TRAJECTDB_STATE_DIR (or --raft-dir) to keep them across a restart"
+                );
+            }
+            TrajectDb::apply_coordinator_oidc_settings(
+                directory.as_deref(),
+                &verifier,
+                startup.as_ref(),
+                next,
+                ring.as_ref(),
+            )
+        }));
+    }
     cfg.state_dir_is_temp_fallback = explicit_state_dir.is_none()
         && cfg.control_plane.is_none()
         && cfg.raft_http_endpoints.is_empty();
@@ -4821,22 +5046,22 @@ fn cmd_coordinator(args: &[String]) -> Result<()> {
                 "1" | "true" | "yes" | "on"
             )
         });
-    cfg.state_dir = explicit_state_dir.or_else(|| {
-        if cfg.control_plane.is_none() && cfg.raft_http_endpoints.is_empty() {
-            let safe_bind: String = bind
-                .chars()
-                .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '.' { c } else { '_' })
-                .collect();
-            let fallback = env::temp_dir().join(format!("trajectdb-coord-state-{safe_bind}"));
-            eprintln!(
-                "[trajectdb-coord] note: --state-dir / TRAJECTDB_STATE_DIR not set in standalone mode; persisting rebalance state to {} (pass an explicit persistent --state-dir in production)",
-                fallback.display()
-            );
-            Some(fallback)
-        } else {
-            None
-        }
-    });
+    // An explicit --state-dir / TRAJECTDB_STATE_DIR (or --raft-dir) is used as given, and a
+    // coordinator with a Raft control plane (--raft-id / --raft-endpoints) recovers rebalance
+    // state from the Raft catalog, so neither gets an implicit directory. A standalone one keeps
+    // its journal under the OS temp dir, scoped by the bind address AND a hash of the seed ring
+    // (--shards / --multi-raft-shards), so an independent cluster that later reuses this port
+    // starts with its own journal instead of recovering this cluster's cut-over ring (TRA-66).
+    // A legacy journal in the bind-only directory is reused only when its sources match.
+    cfg.state_dir = explicit_state_dir;
+    if cfg.state_dir_is_temp_fallback {
+        let fallback = trajectdb::cluster::coordinator::standalone_migration_dir(&bind, &ring)?;
+        eprintln!(
+            "[trajectdb-coord] note: --state-dir / TRAJECTDB_STATE_DIR not set in standalone mode; persisting rebalance state to {} (pass an explicit persistent --state-dir in production)",
+            fallback.display()
+        );
+        cfg.state_dir = Some(fallback);
+    }
     if let Some(mr_map) = multi_raft_shards {
         let mr_sni = parsed
             .val_or_env("--multi-raft-sni", "TRAJECTDB_MULTI_RAFT_SNI")
@@ -5024,6 +5249,33 @@ fn cmd_coordinator(args: &[String]) -> Result<()> {
         cfg = cfg.with_spill_key_ring(spill_kr);
     }
     let spill_tde_enabled = cfg.spill_key_ring.is_some();
+    // TRA-27: opt-in automatic span split onto one empty spare shard. Its journal is recovered
+    // here, before any listener binds, so the coordinator never serves a ring it has moved past.
+    let spare = parsed.val_or_env("--auto-split-target", "TRAJECTDB_AUTO_SPLIT_TARGET");
+    if spare.is_some() && parsed.val_or_env("--state-dir", "TRAJECTDB_STATE_DIR").is_none() {
+        return Err(DbError::InvalidArgument(
+            "--auto-split-target requires an explicit --state-dir".into(),
+        ));
+    }
+    let positive = |flag: &str, variable: &str| -> Result<Option<u64>> {
+        parsed.val_or_env(flag, variable)
+            .map(|raw| {
+                raw.trim()
+                    .parse::<u64>()
+                    .ok()
+                    .filter(|n| *n > 0)
+                    .ok_or_else(|| {
+                        DbError::InvalidArgument(format!("{flag} requires a positive integer"))
+                    })
+            })
+            .transpose()
+    };
+    let (cfg, ring) = cfg.configure_automatic_split(
+        ring,
+        spare.as_deref(),
+        positive("--auto-split-max-spans", "TRAJECTDB_AUTO_SPLIT_MAX_SPANS")?,
+        positive("--auto-split-rate", "TRAJECTDB_AUTO_SPLIT_RATE")?,
+    )?;
 
     install_signal_handlers();
     let count = ring.shard_count();
@@ -5256,8 +5508,10 @@ fn cmd_raft(args: &[String]) -> Result<()> {
         };
         match n_prop_shared.propose_and_wait(&cmd, Duration::from_secs(10)) {
             Ok(_) => {
-                let ep = n_prop_shared.catalog_epoch();
-                (200, format!(r#"{{"ok":true,"epoch":{ep}}}"#))
+                let reply = trajectdb::cluster::raft_net::ClusterCatalogStateMachine::proposal_json(
+                    n_prop_shared.catalog_epoch(),
+                );
+                (200, reply.to_canonical_string())
             }
             Err(e) => (503, format!(r#"{{"error":"{e}"}}"#)),
         }
@@ -5291,10 +5545,7 @@ fn cmd_raft(args: &[String]) -> Result<()> {
             Arc::new(move || {
                 if n_ready.has_fresh_quorum() {
                     let st = n_ready.status().map_err(|e| e.to_string())?;
-                    Ok(format!(
-                        r#"{{"node_id":{},"term":{},"commit_index":{}}}"#,
-                        st.node_id, st.current_term, st.commit_index
-                    ))
+                    Ok(st.health_json().to_canonical_string())
                 } else {
                     Err("raft node has no fresh quorum lease".into())
                 }
@@ -6515,6 +6766,9 @@ struct PartialMigration {
 struct MigrationView {
     plan: trajectdb::storage::migrations::MigrationPlan,
     partial: Vec<PartialMigration>,
+    /// Drifted versions mapped to the shards / replicas whose recorded checksum differs from the
+    /// file. Empty for a single node.
+    drifted_on: BTreeMap<String, Vec<String>>,
     /// Files to (re-)send: pending versions plus versions that some shard lacks, in file order.
     to_apply: Vec<trajectdb::storage::migrations::DiscoveredMigration>,
     /// Set when the coordinator reports divergence that is not explained by `partial` / `drifted`.
@@ -6527,6 +6781,7 @@ impl MigrationView {
         Self {
             plan,
             partial: Vec::new(),
+            drifted_on: BTreeMap::new(),
             to_apply,
             cluster_issue: None,
         }
@@ -6538,6 +6793,43 @@ impl MigrationView {
             .map(|p| format!("{} (missing on {})", p.version, p.missing_on.join(", ")))
             .collect::<Vec<_>>()
             .join("; ")
+    }
+
+    /// `version`, plus the shards / replicas it drifted on when a coordinator reported them.
+    fn drift_target(&self, version: &str) -> String {
+        match self.drifted_on.get(version) {
+            Some(labels) if !labels.is_empty() => {
+                format!("{version} (drifted on {})", labels.join(", "))
+            }
+            _ => version.to_string(),
+        }
+    }
+
+    /// `missing_on` / `drifted_on` for `--json` output: version -> shard / replica labels.
+    fn targets_json(&self) -> [(&'static str, JsonValue); 2] {
+        fn labels_json(labels: &[String]) -> JsonValue {
+            JsonValue::Array(labels.iter().cloned().map(JsonValue::String).collect())
+        }
+        [
+            (
+                "missing_on",
+                JsonValue::Object(
+                    self.partial
+                        .iter()
+                        .map(|p| (p.version.clone(), labels_json(&p.missing_on)))
+                        .collect(),
+                ),
+            ),
+            (
+                "drifted_on",
+                JsonValue::Object(
+                    self.drifted_on
+                        .iter()
+                        .map(|(version, labels)| (version.clone(), labels_json(labels)))
+                        .collect(),
+                ),
+            ),
+        ]
     }
 
     /// Err when the cluster's histories disagree with each other (used by plan / validate).
@@ -6579,6 +6871,51 @@ fn partial_migrations_to_json(partial: &[PartialMigration]) -> JsonValue {
     )
 }
 
+/// Parse one `GET /api/v1/admin/migrations` history. A payload without a `migrations` array, or
+/// whose `count` disagrees with it, is an error so a truncated history never reads as empty.
+fn parse_migration_history(
+    payload: &JsonValue,
+) -> Result<Vec<trajectdb::storage::migrations::MigrationRecord>> {
+    let rows = payload
+        .get("migrations")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| {
+            DbError::Corruption("migration history response has no 'migrations' array".into())
+        })?;
+    if let Some(count) = payload.get("count").and_then(|v| v.as_u64())
+        && count != rows.len() as u64
+    {
+        return Err(DbError::Corruption(format!(
+            "migration history response reports count {count} but lists {} record(s)",
+            rows.len()
+        )));
+    }
+    rows.iter()
+        .map(trajectdb::storage::migrations::MigrationRecord::from_json)
+        .collect()
+}
+
+/// The history one coordinator entry (a shard, or one replica of it) returned. An entry that
+/// is not `ok` or carries no payload is an error: an unread replica must never count as converged.
+fn coordinator_entry_history(
+    entry: &JsonValue,
+    label: &str,
+) -> Result<Vec<trajectdb::storage::migrations::MigrationRecord>> {
+    match entry.get("payload") {
+        Some(payload) if entry.get("ok").and_then(|v| v.as_bool()) == Some(true) => {
+            parse_migration_history(payload)
+                .map_err(|e| DbError::Corruption(format!("{label}: {e}")))
+        }
+        _ => Err(DbError::Corruption(format!(
+            "migration history unavailable from {label}: {}",
+            entry
+                .get("error")
+                .and_then(|v| v.as_str())
+                .unwrap_or("no history returned")
+        ))),
+    }
+}
+
 fn fetch_remote_migrations(base_url: &str, http: &CliHttpOpts) -> Result<RemoteMigrations> {
     let (status, body) = http.request(base_url, "/api/v1/admin/migrations", "GET", &[])?;
     if !(200..300).contains(&status) {
@@ -6587,39 +6924,73 @@ fn fetch_remote_migrations(base_url: &str, http: &CliHttpOpts) -> Result<RemoteM
         )));
     }
     let parsed = json::parse(&body)?;
-    let parse_records = |v: &JsonValue| -> Result<Vec<trajectdb::storage::migrations::MigrationRecord>> {
-        let mut records = Vec::new();
-        if let Some(arr) = v.get("migrations").and_then(|v| v.as_array()) {
-            for item in arr {
-                records.push(trajectdb::storage::migrations::MigrationRecord::from_json(
-                    item,
-                )?);
-            }
-        }
-        Ok(records)
-    };
-    let records = parse_records(&parsed)?;
+    let records = parse_migration_history(&parsed)?;
     let mut sources = Vec::new();
-    if let Some(shards) = parsed.get("per_shard").and_then(|v| v.as_array()) {
+    if let Some(per_shard) = parsed.get("per_shard") {
+        let shards = per_shard
+            .as_array()
+            .filter(|a| !a.is_empty())
+            .ok_or_else(|| {
+                DbError::Corruption("coordinator migration response lists no shards".into())
+            })?;
+        let mut seen = HashSet::new();
         for shard in shards {
-            let sid = shard.get("shard_id").and_then(|v| v.as_i64()).unwrap_or(-1);
-            if let Some(replicas) = shard.get("replicas").and_then(|v| v.as_array()) {
-                for rep in replicas {
-                    if let Some(payload) = rep.get("payload") {
+            let sid = shard
+                .get("shard_id")
+                .and_then(|v| v.as_u64())
+                .ok_or_else(|| {
+                    DbError::Corruption(
+                        "coordinator migration response has a shard without shard_id".into(),
+                    )
+                })?;
+            if !seen.insert(sid) {
+                return Err(DbError::Corruption(format!(
+                    "coordinator migration response lists shard {sid} twice"
+                )));
+            }
+            match shard.get("replicas") {
+                // Replica indices follow the coordinator's endpoint order for the shard.
+                Some(replicas) => {
+                    let replicas = replicas
+                        .as_array()
+                        .filter(|a| !a.is_empty())
+                        .ok_or_else(|| {
+                            DbError::Corruption(format!(
+                                "coordinator migration response has no replicas for shard {sid}"
+                            ))
+                        })?;
+                    for (idx, rep) in replicas.iter().enumerate() {
                         let ep = rep.get("endpoint").and_then(|v| v.as_str()).unwrap_or("?");
-                        sources.push(RemoteMigrationSource {
-                            label: format!("shard {sid} ({ep})"),
-                            records: parse_records(payload)?,
-                        });
+                        let label = format!("shard {sid} replica {idx} ({ep})");
+                        let records = coordinator_entry_history(rep, &label)?;
+                        sources.push(RemoteMigrationSource { label, records });
                     }
                 }
-            } else if let Some(payload) = shard.get("payload") {
-                sources.push(RemoteMigrationSource {
-                    label: format!("shard {sid}"),
-                    records: parse_records(payload)?,
-                });
+                // A single-endpoint shard (or an older coordinator) reports on the shard entry.
+                None => {
+                    let label = format!("shard {sid}");
+                    let records = coordinator_entry_history(shard, &label)?;
+                    sources.push(RemoteMigrationSource { label, records });
+                }
             }
         }
+        // Older coordinators omit `replicas_checked`; compare whichever counts are reported.
+        for (key, returned) in [
+            ("shards_checked", shards.len()),
+            ("replicas_checked", sources.len()),
+        ] {
+            if let Some(reported) = parsed.get(key).and_then(|v| v.as_u64())
+                && reported != returned as u64
+            {
+                return Err(DbError::Corruption(format!(
+                    "incomplete coordinator migration response: {key} is {reported} but {returned} histories were returned"
+                )));
+            }
+        }
+    } else if parsed.get("drift_detected").is_some() || parsed.get("shards_checked").is_some() {
+        return Err(DbError::Corruption(
+            "coordinator migration response has no per-shard histories".into(),
+        ));
     }
     let drift_detected = parsed
         .get("drift_detected")
@@ -6679,25 +7050,36 @@ fn plan_against_remote(dir: &Path, remote: RemoteMigrations) -> Result<Migration
     applied.extend(merged.into_values());
     let mut plan = plan_against_records(dir, applied)?;
     // Any source whose checksum differs from the file is drift, even if the first one matched.
+    // Record every such shard / replica so operators know which nodes to inspect.
     let discovered = trajectdb::storage::migrations::discover_migrations(dir)?;
+    let mut drifted_on: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for mig in &discovered {
-        if plan.drifted.iter().any(|d| d.version == mig.version) {
+        let conflicts: Vec<_> = remote
+            .sources
+            .iter()
+            .filter_map(|src| {
+                src.records
+                    .iter()
+                    .find(|r| r.version == mig.version && r.checksum != mig.checksum)
+                    .map(|rec| (src.label.clone(), rec))
+            })
+            .collect();
+        let Some((_, first)) = conflicts.first() else {
             continue;
+        };
+        if !plan.drifted.iter().any(|d| d.version == mig.version) {
+            plan.drifted
+                .push(trajectdb::storage::migrations::MigrationDrift {
+                    version: mig.version.clone(),
+                    name: mig.name.clone(),
+                    expected_checksum: first.checksum.clone(),
+                    actual_checksum: mig.checksum.clone(),
+                });
         }
-        for src in &remote.sources {
-            if let Some(rec) = src.records.iter().find(|r| r.version == mig.version)
-                && rec.checksum != mig.checksum
-            {
-                plan.drifted
-                    .push(trajectdb::storage::migrations::MigrationDrift {
-                        version: mig.version.clone(),
-                        name: mig.name.clone(),
-                        expected_checksum: rec.checksum.clone(),
-                        actual_checksum: mig.checksum.clone(),
-                    });
-                break;
-            }
-        }
+        drifted_on.insert(
+            mig.version.clone(),
+            conflicts.into_iter().map(|(label, _)| label).collect(),
+        );
     }
     let mut partial = Vec::new();
     for rec in &plan.applied {
@@ -6741,9 +7123,58 @@ fn plan_against_remote(dir: &Path, remote: RemoteMigrations) -> Result<Migration
     Ok(MigrationView {
         plan,
         partial,
+        drifted_on,
         to_apply,
         cluster_issue,
     })
+}
+
+/// How long `migrate up` waits for every replica behind a coordinator to record a migration.
+const MIGRATION_DELIVERY_WAIT: Duration = Duration::from_secs(5);
+
+/// A coordinator's 2xx means each shard committed the migration (a Multi-Raft quorum), not that
+/// every replica has applied it. Before the next, possibly dependent, migration is sent, poll the
+/// coordinator's per-replica histories until every shard / replica records `version` with
+/// `checksum`. A timeout is an error, and the migration is never sent again from here.
+fn verify_migration_delivery(
+    url: &str,
+    http: &CliHttpOpts,
+    version: &str,
+    checksum: &str,
+) -> Result<()> {
+    let deadline = Instant::now() + MIGRATION_DELIVERY_WAIT;
+    loop {
+        let remote = fetch_remote_migrations(url, http)?;
+        if remote.sources.is_empty() {
+            return Err(DbError::Corruption(
+                "coordinator migration response no longer lists per-shard histories".into(),
+            ));
+        }
+        let mut missing = Vec::new();
+        for src in &remote.sources {
+            match src.records.iter().find(|r| r.version == version) {
+                None => missing.push(src.label.as_str()),
+                Some(r) if r.checksum != checksum => {
+                    return Err(DbError::Corruption(format!(
+                        "migration {version} was recorded with a different checksum on {}",
+                        src.label
+                    )));
+                }
+                Some(_) => {}
+            }
+        }
+        if missing.is_empty() {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            return Err(DbError::Storage(format!(
+                "migration {version} was committed but is still missing on {}; inspect those \
+                 replicas and rerun `trajectdb migrate up` after they recover",
+                missing.join(", ")
+            )));
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
 }
 
 fn load_migration_view(
@@ -6849,6 +7280,9 @@ fn cmd_migrate(args: &[String]) -> Result<()> {
                 if !view.partial.is_empty() {
                     m.insert("partial".into(), partial_migrations_to_json(&view.partial));
                 }
+                for (key, value) in view.targets_json() {
+                    m.insert(key.into(), value);
+                }
                 println!("{}", JsonValue::Object(m).to_canonical_string());
             } else {
                 println!(
@@ -6876,7 +7310,7 @@ fn cmd_migrate(args: &[String]) -> Result<()> {
                     for d in &plan.drifted {
                         println!(
                             "  [DRIFT]   {} expected={}.. actual={}..",
-                            d.version,
+                            view.drift_target(&d.version),
                             short_checksum(&d.expected_checksum, 12),
                             short_checksum(&d.actual_checksum, 12)
                         );
@@ -6905,11 +7339,20 @@ fn cmd_migrate(args: &[String]) -> Result<()> {
             }
             view.ensure_cluster_consistent()?;
             if !plan.drifted.is_empty() || !plan.missing.is_empty() {
-                return Err(DbError::Corruption(format!(
+                let mut msg = format!(
                     "migration plan detected drift ({} drifted, {} missing)",
                     plan.drifted.len(),
                     plan.missing.len()
-                )));
+                );
+                if !view.drifted_on.is_empty() {
+                    let targets: Vec<String> = plan
+                        .drifted
+                        .iter()
+                        .map(|d| view.drift_target(&d.version))
+                        .collect();
+                    msg.push_str(&format!(": {}", targets.join("; ")));
+                }
+                return Err(DbError::Corruption(msg));
             }
             Ok(())
         }
@@ -6941,6 +7384,9 @@ fn cmd_migrate(args: &[String]) -> Result<()> {
                 if !view.partial.is_empty() {
                     m.insert("partial".into(), partial_migrations_to_json(&view.partial));
                 }
+                for (key, value) in view.targets_json() {
+                    m.insert(key.into(), value);
+                }
                 println!("{}", JsonValue::Object(m).to_canonical_string());
             } else {
                 let drifted_set: HashSet<&str> =
@@ -6955,7 +7401,10 @@ fn cmd_migrate(args: &[String]) -> Result<()> {
                 let mut rows = Vec::new();
                 for r in &plan.applied {
                     let st = if drifted_set.contains(r.version.as_str()) {
-                        "DRIFTED".to_string()
+                        match view.drifted_on.get(&r.version) {
+                            Some(labels) => format!("DRIFTED (on {})", labels.join(", ")),
+                            None => "DRIFTED".to_string(),
+                        }
                     } else if missing_set.contains(r.version.as_str()) {
                         "MISSING".to_string()
                     } else if let Some(p) = partial_map.get(r.version.as_str()) {
@@ -6991,6 +7440,13 @@ fn cmd_migrate(args: &[String]) -> Result<()> {
                     "checksum".to_string(),
                 ];
                 print!("{}", render_ascii_table(&cols, &rows));
+                // Table cells are truncated, so list every shard / replica in full as well.
+                for p in &view.partial {
+                    println!("{} missing on {}", p.version, p.missing_on.join(", "));
+                }
+                for (version, labels) in &view.drifted_on {
+                    println!("{version} checksum drift on {}", labels.join(", "));
+                }
                 if let Some(ref issue) = view.cluster_issue {
                     eprintln!("WARNING: {issue}");
                 }
@@ -7009,7 +7465,7 @@ fn cmd_migrate(args: &[String]) -> Result<()> {
                         .map(|d| {
                             format!(
                                 "{}: expected {} != actual {}",
-                                d.version,
+                                view.drift_target(&d.version),
                                 short_checksum(&d.expected_checksum, 16),
                                 short_checksum(&d.actual_checksum, 16)
                             )
@@ -7040,7 +7496,10 @@ fn cmd_migrate(args: &[String]) -> Result<()> {
         }
         "up" => {
             if let Some(ref url) = url_opt {
-                let view = plan_against_remote(&dir, fetch_remote_migrations(url, &http)?)?;
+                let remote = fetch_remote_migrations(url, &http)?;
+                // Only a coordinator reports per-shard / per-replica histories to verify against.
+                let coordinator = !remote.sources.is_empty();
+                let view = plan_against_remote(&dir, remote)?;
                 let plan = &view.plan;
                 if !plan.drifted.is_empty() {
                     return Err(DbError::Corruption(format!(
@@ -7048,7 +7507,7 @@ fn cmd_migrate(args: &[String]) -> Result<()> {
                         plan.drifted.len(),
                         plan.drifted
                             .iter()
-                            .map(|d| d.version.as_str())
+                            .map(|d| view.drift_target(&d.version))
                             .collect::<Vec<_>>()
                             .join(", ")
                     )));
@@ -7107,6 +7566,9 @@ fn cmd_migrate(args: &[String]) -> Result<()> {
                             "migration '{}' failed with HTTP {status}: {resp_body}",
                             mig.version
                         )));
+                    }
+                    if coordinator {
+                        verify_migration_delivery(url, &http, &mig.version, &mig.checksum)?;
                     }
                     applied_count += 1;
                     println!(
@@ -7210,6 +7672,7 @@ fn cmd_backup(args: &[String]) -> Result<()> {
         if let Ok(parsed_resp) = json::parse(&resp)
             && let Some(bdir) = parsed_resp.get("backup_dir").and_then(|v| v.as_str())
         {
+            println!("backup_dir={bdir}");
             println!(
                 "Note: backup written on the server at '{bdir}' (not in the current working directory). Verify with: trajectdb verify-backup --backup {bdir}"
             );
@@ -9855,8 +10318,10 @@ fn cmd_embedded_session(args: &[String]) -> Result<()> {
                         }
                     },
                     "CLOSE" => {
-                        let _ = write_res(seq, "OK");
+                        // Release the lock before replying so a reopen right after
+                        // `close()` returns never sees "already locked".
                         drop(bundle);
+                        let _ = write_res(seq, "OK");
                         std::process::exit(0);
                     }
                     other => {
@@ -9956,10 +10421,11 @@ fn print_pg_mirror_usage() {
            --max-slot-lag-hard-abort-mb N  WAL lag ceiling in MiB. Stops the mirror, leaving WAL retained by the slot (env TRAJECTDB_PG_MAX_SLOT_LAG_HARD_ABORT_MB)\n\
            --metrics-bind ADDR          Optional HTTP bind for /metrics, /readyz, /health, /healthz, /status\n\
            --allow-private-endpoints    Allow RFC1918/loopback PG & TrajectDB endpoints (VPC/local dev)\n\
+           --rebootstrap NEW_SLOT       Reset mirror targets with a new, unused slot, leaving --slot untouched (use a fresh checkpoint)\n\
            --allow-rebootstrap-on-missing-checkpoint  Explicitly drop an existing slot, truncate mirrored tables, and re-snapshot if checkpoint is missing\n\
            --pgoutput-proto-version N   pgoutput protocol version 1|2|3|4 (default: 1; env TRAJECTDB_PG_PGOUTPUT_PROTO_VERSION)\n\
-           --pgoutput-streaming         Enable pgoutput v2+ streaming large transactions (env TRAJECTDB_PG_PGOUTPUT_STREAMING)\n\
-           --pgoutput-two-phase         Enable pgoutput v3+ two-phase commit (2PC) decoding (env TRAJECTDB_PG_PGOUTPUT_TWO_PHASE)\n\
+           --pgoutput-streaming         Stream large transactions, raising pgoutput to at least v2 (env TRAJECTDB_PG_PGOUTPUT_STREAMING)\n\
+           --pgoutput-two-phase         Decode two-phase commit, raising pgoutput to at least v3 (env TRAJECTDB_PG_PGOUTPUT_TWO_PHASE)\n\
            --publish-via-partition-root Publish partitioned tables via partition root (env TRAJECTDB_PG_PUBLISH_VIA_PARTITION_ROOT)\n\
            --snapshot-parallelism N     Parallel CTID EXPORT_SNAPSHOT worker count (default: 1; env TRAJECTDB_PG_SNAPSHOT_PARALLELISM)\n\
            --error-policy MODE          Row poison-pill policy: fail-closed|dead-letter (default: fail-closed; env TRAJECTDB_PG_ERROR_POLICY)\n\
@@ -9997,6 +10463,7 @@ fn cmd_pg_mirror(args: &[String]) -> Result<()> {
             "--pg-ca-cert",
             "--pg-tls-server-name",
             "--slot",
+            "--rebootstrap",
             "--publication",
             "--tables",
             "--target-url",
@@ -10071,6 +10538,16 @@ fn cmd_pg_mirror(args: &[String]) -> Result<()> {
         .ok_or_else(|| {
             DbError::InvalidArgument("pg-mirror requires --slot NAME (or TRAJECTDB_PG_SLOT)".into())
         })?;
+    // `--rebootstrap NEW_SLOT` mirrors through an unused replacement slot and leaves `--slot`
+    // in PostgreSQL. The default checkpoint path and object-store key follow the new slot.
+    let replacement = parsed.val("--rebootstrap");
+    if replacement.as_deref() == Some(slot.as_str()) {
+        return Err(DbError::InvalidArgument(
+            "--rebootstrap requires a different, unused slot than --slot".into(),
+        ));
+    }
+    let replacing = replacement.is_some();
+    let slot = replacement.unwrap_or(slot);
     let publication = parsed
         .val_or_env("--publication", "TRAJECTDB_PG_PUBLICATION")
         .ok_or_else(|| {
@@ -10239,6 +10716,7 @@ fn cmd_pg_mirror(args: &[String]) -> Result<()> {
     if parsed.bool_or_env("--pgoutput-messages", "TRAJECTDB_PG_PGOUTPUT_MESSAGES") {
         cfg.pgoutput_messages = true;
     }
+    cfg.rebootstrap = replacing;
     cfg.allow_rebootstrap_on_missing_checkpoint = parsed.bool_or_env(
         "--allow-rebootstrap-on-missing-checkpoint",
         "TRAJECTDB_PG_ALLOW_REBOOTSTRAP_ON_MISSING_CHECKPOINT",
@@ -10553,9 +11031,93 @@ fn cmd_pg_mirror(args: &[String]) -> Result<()> {
     run_res
 }
 
+/// Apply `--http-max-queue` / `--http-max-connections` (shared by `serve` and `reader`). The HTTP
+/// server derives an unset limit from host RAM and the open-file limit.
+fn http_admission_overrides(parsed: &ParsedArgs, mut cfg: HttpServerConfig) -> Result<HttpServerConfig> {
+    let positive = |flag: &str, raw: String| -> Result<usize> {
+        raw.trim().parse::<usize>().ok().filter(|&v| v > 0).ok_or_else(|| {
+            DbError::InvalidArgument(format!("invalid {flag} '{raw}' (expected a positive integer)"))
+        })
+    };
+    if let Some(raw) = parsed.val_or_env("--http-max-queue", "TRAJECTDB_HTTP_MAX_QUEUE") {
+        cfg.max_queue_depth = Some(positive("--http-max-queue", raw)?);
+    }
+    if let Some(raw) = parsed.val_or_env("--http-max-connections", "TRAJECTDB_HTTP_MAX_CONNECTIONS") {
+        cfg.max_connections = Some(positive("--http-max-connections", raw)?);
+    }
+    Ok(cfg)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// TRA-394 A-9: `serve` and `reader` pass these flags through `http_admission_overrides`
+    /// with `?`, so a malformed or zero value stops startup with InvalidArgument instead of
+    /// falling back to the derived default.
+    #[test]
+    fn http_admission_flags_reject_malformed_values() {
+        let flags = ["--http-max-queue", "--http-max-connections"];
+        for flag in flags {
+            for bad in ["2k", "0", "-1", "1.5"] {
+                let args = [flag.to_string(), bad.to_string()];
+                let parsed = ParsedArgs::parse(&args, &flags, &[]).unwrap();
+                let Err(err) =
+                    http_admission_overrides(&parsed, HttpServerConfig::new("127.0.0.1:0"))
+                else {
+                    panic!("{flag} {bad}: a malformed admission flag must be refused");
+                };
+                assert!(matches!(err, DbError::InvalidArgument(_)), "{flag} {bad}: {err:?}");
+                let expected = format!("invalid {flag} '{bad}' (expected a positive integer)");
+                assert!(err.to_string().contains(&expected), "{flag} {bad}: {err}");
+            }
+        }
+        let args: Vec<String> = ["--http-max-queue", "512", "--http-max-connections", "2048"]
+            .iter()
+            .map(|a| (*a).to_string())
+            .collect();
+        let parsed = ParsedArgs::parse(&args, &flags, &[]).unwrap();
+        let cfg = http_admission_overrides(&parsed, HttpServerConfig::new("127.0.0.1:0")).unwrap();
+        assert_eq!((cfg.max_queue_depth, cfg.max_connections), (Some(512), Some(2048)));
+    }
+
+    #[test]
+    fn generic_help_prints_only_the_requested_command_block() {
+        let help = |cmd: &str, args: &[&str]| {
+            let args: Vec<String> = args.iter().map(|a| (*a).to_string()).collect();
+            generic_command_help(cmd, &args)
+        };
+        for &(name, _) in GENERIC_HELP_COMMANDS {
+            for flag in ["-h", "--help"] {
+                let text = help(name, &[flag]).unwrap_or_else(|| panic!("{name} {flag}"));
+                assert!(text.starts_with("USAGE:\n"), "{name}: {text}");
+                assert_eq!(text.matches("trajectdb ").count(), 1, "{name}: {text}");
+            }
+        }
+        let raft = help("raft", &["--id", "1", "--help"]).unwrap();
+        assert!(raft.contains("trajectdb raft") && raft.contains("--peer-ca PEM"));
+        assert!(!raft.contains("trajectdb compactor"));
+        let verify = help("verify", &["--help"]).unwrap();
+        assert!(verify.contains("trajectdb scrub"));
+        assert!(help("unpack", &["-h"]).unwrap().contains("<IN_FILE.tdb> <DST_DATA_DIR>"));
+        // No help flag, or a command with its own help handling, falls through to the command.
+        assert!(help("raft", &["--id", "1"]).is_none());
+        assert!(help("serve", &["--help"]).is_none());
+        assert!(help("demo", &["--help"]).is_none());
+    }
+
+    #[test]
+    fn test_object_store_publish_interval_ms_defaults_on_and_allows_disable() {
+        assert_eq!(parse_object_store_publish_interval_ms(None).unwrap(), 1_000);
+        assert_eq!(parse_object_store_publish_interval_ms(Some("0")).unwrap(), 0);
+        assert_eq!(parse_object_store_publish_interval_ms(Some(" 250 ")).unwrap(), 250);
+
+        for bad in ["", " ", "-1", "25ms", "1.5"] {
+            let err = parse_object_store_publish_interval_ms(Some(bad))
+                .expect_err("malformed publish interval must fail");
+            assert!(matches!(err, DbError::InvalidArgument(_)), "{bad}: {err:?}");
+        }
+    }
 
     #[test]
     fn test_parse_multi_raft_shards_spec_valid() {
@@ -11473,6 +12035,54 @@ mod tests {
             .expect_err("unexpected unsigned top-level field must be rejected");
         assert!(format!("{err_extra}").contains("forged_claim"));
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// TRA-72: `serve` shutdown must anchor buffered read outcomes even when the storage flush
+    /// fails, and must still report that flush error.
+    #[test]
+    fn tra72_shutdown_audit_checkpoint_runs_when_storage_flush_fails() {
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_cli_shutdown_ckpt_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let path = dir.join("audit").join("siem_audit.jsonl");
+        let anchor = dir.join(".siem_audit_anchor.json");
+        let anchored_entries = || {
+            let raw = fs::read_to_string(&anchor).unwrap();
+            json::parse(raw.trim())
+                .unwrap()
+                .get("total_entries")
+                .and_then(|v| v.as_i64())
+                .unwrap()
+        };
+        let logger = trajectdb::security::AuditLogger::open(&path, true).unwrap();
+        for i in 0..3 {
+            logger
+                .log_event_buffered("tester", "analyst", "acme", "sql.query", format!("SELECT {i}"), "allow")
+                .unwrap();
+        }
+        assert_eq!(
+            anchored_entries(),
+            0,
+            "buffered read outcomes must not move the checkpoint on their own"
+        );
+
+        let result = flush_then_checkpoint_audit(
+            || Err(DbError::Storage("injected shutdown flush failure".into())),
+            &logger,
+        );
+        assert!(
+            matches!(result, Err(DbError::Storage(ref m)) if m.contains("injected shutdown flush failure")),
+            "the flush error must still be returned, got {result:?}"
+        );
+        assert_eq!(
+            anchored_entries(),
+            3,
+            "the shutdown checkpoint must cover the buffered records even when the flush fails"
+        );
+
+        drop(logger);
         let _ = fs::remove_dir_all(&dir);
     }
 

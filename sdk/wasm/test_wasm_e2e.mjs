@@ -22,6 +22,8 @@
  *  10. Encrypted `.tedge` (`TEDE` v1) & `.tedge.wal` (`TEWE` v1) XChaCha20-Poly1305 in WASM
  *  11. Context-Compaction Ledger Rehydration (exact_llm / full_lossless / at_turn), Dropped-Entity Forensics & Prolly Sync
  *  12. Encrypted Shadow-Mode Flight-Data-Recorder Trigger, Pre/Post Clip Capture & Priority LTE Upload Queue
+ *  13. OPFS snapshot + WAL save/reopen against an in-memory `navigator.storage` stub (checks the SDK's
+ *      calls and recovery order, not browser durability)
  */
 
 import assert from "node:assert/strict";
@@ -106,7 +108,7 @@ function testMemoryWriteClock(runtime) {
   const a = runtime.open();
   const b = runtime.open();
   const restored = runtime.open();
-  const delta = (from, to) => from.buildSyncDelta(to.syncManifest().chunk_hashes, 0);
+  const delta = (from, to) => from.buildSyncDelta(to.syncManifest());
   const valid = 1700000000000;
   try {
     a.enableWal(true);
@@ -122,7 +124,9 @@ function testMemoryWriteClock(runtime) {
       assert.ok(correction.memories[0].ingested_at_ms > version);
       version = correction.memories[0].ingested_at_ms;
       assert.equal(b.applySyncDelta(correction).memories_updated, 1);
-      assert.equal(a.applySyncDelta(delta(b, a)).memories_updated, 0);
+      const reverse = delta(b, a);
+      assert.equal(reverse.memories.length, 0, "an applied correction is absent from the reverse page");
+      assert.equal(a.applySyncDelta(reverse).memories_updated, 0);
       assert.equal(b.applySyncDelta(original).memories_updated, 0);
       for (const db of [a, b]) {
         const hit = db.recall("r1")[0];
@@ -153,20 +157,230 @@ function testMemoryWriteClock(runtime) {
   }
 }
 
+// In-memory stand-in for the OPFS calls the SDK makes. A missing file throws NotFoundError,
+// getFileHandle(name, { create: true }) creates an empty file, and a writable stream stages its
+// bytes and replaces the file only on close(), so an aborted or unclosed stream leaves the
+// committed bytes as they were. It models the API shape only, not browser durability.
+function createOpfsStub() {
+  const files = new Map();
+  const counters = { writablesOpened: 0, aborts: 0 };
+  let nextWriteError = null;
+  const notFound = (name) => new DOMException(`file not found: ${name}`, "NotFoundError");
+  const copyBytes = (data) => {
+    if (data instanceof ArrayBuffer) return new Uint8Array(data.slice(0));
+    if (ArrayBuffer.isView(data)) {
+      return new Uint8Array(new Uint8Array(data.buffer, data.byteOffset, data.byteLength));
+    }
+    throw new TypeError("OPFS stub accepts only binary writes");
+  };
+  const fileHandle = (name) => ({
+    kind: "file",
+    name,
+    async getFile() {
+      const committed = files.get(name);
+      if (committed === undefined) throw notFound(name);
+      const snapshot = new Uint8Array(committed);
+      return { size: snapshot.length, arrayBuffer: async () => snapshot.buffer };
+    },
+    async createWritable() {
+      counters.writablesOpened += 1;
+      let staged = new Uint8Array(0);
+      let state = "open";
+      return {
+        async write(data) {
+          if (state !== "open") throw new TypeError("writable stream is not open");
+          if (nextWriteError !== null) {
+            const err = nextWriteError;
+            nextWriteError = null;
+            throw err;
+          }
+          const chunk = copyBytes(data);
+          const grown = new Uint8Array(staged.length + chunk.length);
+          grown.set(staged, 0);
+          grown.set(chunk, staged.length);
+          staged = grown;
+        },
+        async close() {
+          if (state !== "open") throw new TypeError("writable stream is not open");
+          state = "closed";
+          files.set(name, staged);
+        },
+        async abort() {
+          state = "aborted";
+          counters.aborts += 1;
+        },
+      };
+    },
+  });
+  const root = {
+    kind: "directory",
+    name: "",
+    async getFileHandle(name, { create = false } = {}) {
+      if (!files.has(name)) {
+        if (!create) throw notFound(name);
+        files.set(name, new Uint8Array(0));
+      }
+      return fileHandle(name);
+    },
+  };
+  return {
+    files,
+    counters,
+    failNextWrite(err) {
+      nextWriteError = err;
+    },
+    navigator: { storage: { getDirectory: async () => root } },
+  };
+}
+
+// OPFS persistence through the stub. Every open passes null options. Page lifecycle listeners
+// are recorded through stubbed globalThis.addEventListener/removeEventListener, so a background
+// pagehide writer would register here and the pagehide checks below would see its write.
+async function testOpfsPersistence(runtime) {
+  const opfs = createOpfsStub();
+  const file = "e2e-opfs.tedge";
+  const walFile = `${file}.wal`;
+  const listeners = [];
+  const savedGlobals = new Map();
+  for (const key of ["navigator", "addEventListener", "removeEventListener"]) {
+    savedGlobals.set(key, Object.getOwnPropertyDescriptor(globalThis, key));
+  }
+  const setGlobal = (key, value) =>
+    Object.defineProperty(globalThis, key, { value, configurable: true, writable: true });
+  const committed = (name) => {
+    const bytes = opfs.files.get(name);
+    assert.ok(bytes !== undefined, `OPFS file ${name} must exist`);
+    return new Uint8Array(bytes);
+  };
+  const reopen = () => runtime.openFromOpfsWithWal(file, null);
+  let ts = 1710000600000;
+  const ingest = (db, id) => {
+    ts += 1000;
+    db.ingestSpan({ span_id: id, trace_id: "tr_opfs", name: "opfs.turn", output_text: `OPFS ${id}`, timestamp_ms: ts });
+  };
+  const spanIds = (db) => db.querySql("SELECT span_id FROM spans").rows.map((r) => r[0]).sort();
+  const firePageHide = async () => {
+    for (const { type, listener } of listeners.slice()) {
+      if (type === "pagehide" && typeof listener === "function") {
+        listener({ type: "pagehide", persisted: false });
+      }
+    }
+    // A write a listener started would finish within the stub's microtasks, before this timer.
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  };
+
+  try {
+    setGlobal("navigator", opfs.navigator);
+    setGlobal("addEventListener", (type, listener) => {
+      listeners.push({ type: String(type), listener });
+    });
+    setGlobal("removeEventListener", (type, listener) => {
+      const i = listeners.findIndex((l) => l.type === String(type) && l.listener === listener);
+      if (i >= 0) listeners.splice(i, 1);
+    });
+
+    // Session 1, fresh origin: no snapshot and no WAL file. Save the WAL, checkpoint, then the
+    // page is hidden and torn down before saveToOpfs runs.
+    const s1 = await reopen();
+    assert.equal(s1.stats().spans, 0, "a missing snapshot must open an empty database");
+    ingest(s1, "opfs_a");
+    ingest(s1, "opfs_b");
+    assert.ok((await s1.saveWalToOpfs(file)) > 5, "saveWalToOpfs must write both WAL frames");
+    const walAB = committed(walFile);
+    assert.equal(new TextDecoder().decode(walAB.subarray(0, 4)), "TEDW", "saved WAL magic must be TEDW");
+    assert.equal(s1.checkpoint().wal_frames_cleared, 2);
+    const openedBeforePageHide = opfs.counters.writablesOpened;
+    await firePageHide();
+    assert.equal(opfs.counters.writablesOpened, openedBeforePageHide, "pagehide must not start an OPFS write");
+    assert.deepEqual(committed(walFile), walAB, "pagehide must not overwrite the saved WAL with the cleared buffer");
+    assert.equal(s1.close(), undefined, "close() must stay synchronous and return nothing");
+    assert.equal(opfs.files.has(file), false, "session 1 saved no snapshot");
+
+    // Session 2: no snapshot, so the saved WAL alone restores both spans. Save a snapshot after
+    // a checkpoint, then tear down before saveWalToOpfs, leaving the old WAL beside it.
+    const s2 = await reopen();
+    assert.deepEqual(spanIds(s2), ["opfs_a", "opfs_b"], "the saved WAL must restore both spans");
+    assert.equal(s2.walStats().frames_since_checkpoint, 2, "both saved WAL frames must replay");
+    assert.equal(s2.checkpoint().wal_frames_cleared, 2);
+    assert.ok((await s2.saveToOpfs(file)) > 0, "saveToOpfs must write the snapshot");
+    assert.deepEqual(committed(walFile), walAB, "the WAL beside the new snapshot is now stale");
+    s2.close();
+
+    // Session 3: snapshot plus stale WAL. Its frames are at or below the snapshot watermark.
+    const s3 = await reopen();
+    assert.deepEqual(spanIds(s3), ["opfs_a", "opfs_b"], "a stale WAL must not lose or duplicate spans");
+    assert.equal(s3.stats().spans, 2, "a stale WAL must not duplicate spans");
+    assert.equal(s3.walStats().frames_since_checkpoint, 0, "stale WAL frames must be skipped");
+    ingest(s3, "opfs_c");
+    assert.ok((await s3.saveWalToOpfs(file)) > 5, "saveWalToOpfs must write the new frame");
+    s3.close();
+
+    // Session 4: the WAL written after the snapshot replays. Then the documented order
+    // (checkpoint, snapshot, remaining WAL) and a failed WAL write followed by a retry.
+    const s4 = await reopen();
+    assert.deepEqual(spanIds(s4), ["opfs_a", "opfs_b", "opfs_c"], "the incremental WAL must replay");
+    assert.equal(s4.walStats().frames_since_checkpoint, 1);
+    ingest(s4, "opfs_d");
+    assert.equal(s4.checkpoint().wal_frames_cleared, 2);
+    assert.ok((await s4.saveToOpfs(file)) > 0, "saveToOpfs must write the snapshot");
+    assert.equal(await s4.saveWalToOpfs(file), 0, "the WAL is empty right after a checkpoint");
+    assert.equal(committed(walFile).length, 0);
+    ingest(s4, "opfs_e");
+    const abortsBefore = opfs.counters.aborts;
+    opfs.failNextWrite(new DOMException("quota exceeded", "QuotaExceededError"));
+    await assert.rejects(
+      s4.saveWalToOpfs(file),
+      (err) => err.name === "QuotaExceededError",
+      "a failed OPFS write must reject to the caller"
+    );
+    assert.equal(opfs.counters.aborts, abortsBefore + 1, "a failed OPFS write must abort its stream");
+    assert.equal(committed(walFile).length, 0, "a failed OPFS write must leave the committed WAL unchanged");
+    assert.ok((await s4.saveWalToOpfs(file)) > 5, "a retry after the error must save the pending frame");
+    assert.equal(s4.close(), undefined, "close() must stay synchronous and return nothing");
+
+    // Session 5: snapshot through opfs_d plus the retried WAL frame.
+    const s5 = await reopen();
+    assert.deepEqual(spanIds(s5), ["opfs_a", "opfs_b", "opfs_c", "opfs_d", "opfs_e"]);
+    assert.equal(s5.stats().spans, 5, "reopen must restore every saved span exactly once");
+    assert.equal(s5.walStats().frames_since_checkpoint, 1);
+    s5.close();
+
+    // An existing 0-byte snapshot, as left by a crash after getFileHandle({ create: true }).
+    const emptyFile = "e2e-opfs-empty.tedge";
+    opfs.files.set(emptyFile, new Uint8Array(0));
+    const empty = await runtime.openFromOpfsWithWal(emptyFile, null);
+    assert.equal(empty.stats().spans, 0, "a 0-byte snapshot must open an empty database");
+    empty.close();
+  } finally {
+    for (const [key, desc] of savedGlobals) {
+      if (desc) {
+        Object.defineProperty(globalThis, key, desc);
+      } else {
+        delete globalThis[key];
+      }
+    }
+  }
+}
+
 async function main() {
   const results = [];
   const tStart = performance.now();
 
   // ── 0. Load WASM_PATH (see header) & enforce size budget ──
+  // Log the selected file and both sizes before either limit is enforced, so a
+  // rejected input, or one chosen by TRAJECTDB_WASM_PATH over the argument, shows in the log.
+  console.log(`WASM input ${WASM_PATH}`);
   const wasmBytes = new Uint8Array(await readFile(WASM_PATH));
   const gzipBytes = gzipSync(wasmBytes, { level: 9 });
+  const measured = `raw=${wasmBytes.byteLength} B, gzip=${gzipBytes.byteLength} B`;
+  console.log(`WASM size ${measured}`);
   assert.ok(
     wasmBytes.byteLength > 0 && wasmBytes.byteLength <= MAX_RAW_BYTES,
-    `WASM raw size ${wasmBytes.byteLength} B must be <= ${MAX_RAW_BYTES} B (600 KiB)`
+    `WASM raw size ${wasmBytes.byteLength} B must be <= ${MAX_RAW_BYTES} B (600 KiB); measured ${measured}`
   );
   assert.ok(
     gzipBytes.byteLength > 0 && gzipBytes.byteLength <= MAX_GZIP_BYTES,
-    `WASM gzip size ${gzipBytes.byteLength} B must be <= ${MAX_GZIP_BYTES} B (215 KiB)`
+    `WASM gzip size ${gzipBytes.byteLength} B must be <= ${MAX_GZIP_BYTES} B (215 KiB); measured ${measured}`
   );
 
   const runtime = await TrajectEdgeWasm.init(wasmBytes);
@@ -920,7 +1134,7 @@ async function main() {
         encPeer.close();
       }
 
-      // Passphrase KDF API in WASM (100,000 rounds salted BLAKE3)
+      // Passphrase KDF API in WASM (PBKDF2-HMAC-SHA256, 600,000 iterations, 16-byte salt)
       restoredEnc.setEncryptionPassphrase("wasm-correct-horse-battery", "wasm-salt-16byte");
       assert.equal(restoredEnc.isEncrypted(), true);
       const passSnap = restoredEnc.exportSnapshot();
@@ -1453,6 +1667,14 @@ async function main() {
       }
     }
   }
+
+  // 13. OPFS snapshot + WAL save/reopen against an in-memory navigator.storage stub
+  await testOpfsPersistence(runtime);
+  results.push(
+    "[PASS] 13. OPFS stub save/reopen: openFromOpfsWithWal(name, null) on missing, saved and 0-byte snapshots, " +
+    "WAL-only recovery after checkpoint + pagehide, stale WAL skipped, incremental WAL replayed, " +
+    "failed write rejected with committed file unchanged, synchronous close()"
+  );
 
   const totalMs = (performance.now() - tStart).toFixed(1);
   console.log("=== TrajectDB WASM Playground E2E Verification ===");

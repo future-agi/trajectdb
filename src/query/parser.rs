@@ -9,6 +9,7 @@ use crate::storage::relations::ColumnDef;
 
 const MAX_PARSE_DEPTH: usize = 64;
 const MAX_BINARY_CHAIN_DEPTH: usize = 128;
+const MAX_BOOLEAN_TERMS: usize = 128;
 
 pub fn parse_query(sql: &str) -> Result<Statement> {
     parse_query_with_dialect(sql, SqlDialect::Standard)
@@ -446,6 +447,16 @@ impl Parser<'_> {
         }
     }
 
+    /// [`Self::expect_f64`] for a value after `=`, which also accepts a PGwire-bound `(-n)`.
+    fn expect_f64_bound(&mut self) -> Result<f64> {
+        let paren = self.eat_open_paren_of_bound_numeric();
+        let v = self.expect_f64()?;
+        if paren {
+            self.advance();
+        }
+        Ok(v)
+    }
+
     fn expect_u64(&mut self, label: &str) -> Result<u64> {
         if matches!(self.peek(), Token::Minus) {
             return Err(DbError::InvalidArgument(format!(
@@ -533,6 +544,24 @@ impl Parser<'_> {
         Err(DbError::QueryParse(
             "expected SNAPSHOT, VERSION, or TIMESTAMP after AS OF".into(),
         ))
+    }
+
+    fn parse_optional_branch_clause(&mut self) -> Result<(Option<crate::storage::iceberg_catalog::IcebergReadTarget>, Option<String>)> {
+        if self.peek_kw("AS") && self.peek_kw_at(1, "OF") && self.peek_kw_at(2, "BRANCH") {
+            self.advance(); // AS
+            self.advance(); // OF
+            self.advance(); // BRANCH
+            let b = self.expect_str_or_ident()?;
+            crate::storage::branching::validate_branch_name(&b)?;
+            return Ok((None, Some(b)));
+        }
+        if self.peek_kw("BRANCH") && matches!(self.peek_at(1), Token::StringLit(_) | Token::Ident(_)) {
+            self.advance(); // BRANCH
+            let b = self.expect_str_or_ident()?;
+            crate::storage::branching::validate_branch_name(&b)?;
+            return Ok((None, Some(b)));
+        }
+        Ok((self.parse_optional_time_travel()?, None))
     }
 
     fn expect_bounded_usize(&mut self, label: &str, min: usize, max: usize) -> Result<usize> {
@@ -968,6 +997,12 @@ impl Parser<'_> {
         if self.eat_kw("INSERT") {
             self.expect_kw("INTO")?;
             let (database, table) = self.parse_db_and_table_ident()?;
+            let mut branch: Option<String> = None;
+            if self.eat_kw("BRANCH") {
+                let b = self.expect_str_or_ident()?;
+                crate::storage::branching::validate_branch_name(&b)?;
+                branch = Some(b);
+            }
             let mut columns = Vec::new();
             if matches!(self.peek(), Token::LParen) {
                 self.advance();
@@ -1008,11 +1043,17 @@ impl Parser<'_> {
                     break;
                 }
             }
+            if branch.is_none() && self.eat_kw("BRANCH") {
+                let b = self.expect_str_or_ident()?;
+                crate::storage::branching::validate_branch_name(&b)?;
+                branch = Some(b);
+            }
             return Ok(Statement::InsertInto {
                 database,
                 table,
                 columns,
                 values,
+                branch,
             });
         }
         if self.eat_kw("UPDATE") {
@@ -1236,6 +1277,7 @@ impl Parser<'_> {
                 self.advance();
                 if !matches!(self.peek(), Token::RParen) {
                     loop {
+                        let paren = self.eat_open_paren_of_bound_numeric();
                         let p = match self.advance() {
                             Token::StringLit(s) => s,
                             Token::IntLit(i) => i.to_string(),
@@ -1247,6 +1289,9 @@ impl Parser<'_> {
                                 )))
                             }
                         };
+                        if paren {
+                            self.advance();
+                        }
                         params.push(p);
                         if matches!(self.peek(), Token::Comma) {
                             self.advance();
@@ -2772,23 +2817,31 @@ impl Parser<'_> {
             from_alias,
             from_column_aliases,
             time_travel,
+            branch,
         ) = if has_from {
             let (tbl, raw) = self.parse_table_ref_with_raw()?;
             let mut is_final = self.eat_kw("FINAL");
-            let mut time_travel = self.parse_optional_time_travel()?;
+            let (mut time_travel, mut branch) = self.parse_optional_branch_clause()?;
             let alias = self.parse_optional_alias()?;
             let col_aliases = if alias.is_some() {
                 self.parse_optional_column_aliases()?
             } else {
                 Vec::new()
             };
-            if time_travel.is_none() {
-                time_travel = self.parse_optional_time_travel()?;
+            if time_travel.is_none() && branch.is_none() {
+                let (tt, br) = self.parse_optional_branch_clause()?;
+                time_travel = tt;
+                branch = br;
+            } else if branch.is_none() && self.peek_kw("BRANCH") && matches!(self.peek_at(1), Token::StringLit(_) | Token::Ident(_)) {
+                self.advance();
+                let b = self.expect_str_or_ident()?;
+                crate::storage::branching::validate_branch_name(&b)?;
+                branch = Some(b);
             }
             if self.eat_kw("FINAL") {
                 is_final = true;
             }
-            (tbl, raw, is_final, alias, col_aliases, time_travel)
+            (tbl, raw, is_final, alias, col_aliases, time_travel, branch)
         } else {
             (
                 TableRef::MaterializedView("__dual__".into()),
@@ -2796,6 +2849,7 @@ impl Parser<'_> {
                 false,
                 None,
                 Vec::new(),
+                None,
                 None,
             )
         };
@@ -3161,6 +3215,7 @@ impl Parser<'_> {
             from_alias,
             from_column_aliases,
             time_travel,
+            branch,
             joins,
             array_joins,
             sample,
@@ -3415,6 +3470,7 @@ impl Parser<'_> {
                         from_alias: None,
                         from_column_aliases: Vec::new(),
                         time_travel: None,
+                        branch: None,
                         joins: Vec::new(),
                         array_joins: Vec::new(),
                         sample: None,
@@ -3452,6 +3508,7 @@ impl Parser<'_> {
             if !matches!(self.advance(), Token::Eq) {
                 return Err(DbError::QueryParse("expected '=' in SETTINGS clause".into()));
             }
+            let paren = self.eat_open_paren_of_bound_numeric();
             let neg = if matches!(self.peek(), Token::Minus) {
                 self.advance();
                 true
@@ -3483,6 +3540,9 @@ impl Parser<'_> {
                     )))
                 }
             };
+            if paren {
+                self.advance();
+            }
             out.push((key, val));
             if matches!(self.peek(), Token::Comma) && matches!(self.peek_at(2), Token::Eq) {
                 self.advance();
@@ -3518,6 +3578,9 @@ impl Parser<'_> {
                 || self.peek_kw_at(1, "ANTI")
                 || self.peek_kw_at(1, "ASOF"))
         {
+            return Ok(None);
+        }
+        if self.peek_kw("BRANCH") && matches!(self.peek_at(1), Token::StringLit(_) | Token::Ident(_)) {
             return Ok(None);
         }
         if let Token::Ident(s) = self.peek()
@@ -3775,6 +3838,7 @@ impl Parser<'_> {
                                 from_alias: None,
                                 from_column_aliases: Vec::new(),
                                 time_travel: None,
+                                branch: None,
                                 joins: Vec::new(),
                                 array_joins: Vec::new(),
                                 sample: None,
@@ -4252,6 +4316,72 @@ impl Parser<'_> {
             }
         }
         Ok(out)
+    }
+
+    /// Target type of `expr::type` and `CAST(expr AS type)`. Besides what
+    /// [`Self::parse_clickhouse_type`] reads, accept the PostgreSQL names spelled with several
+    /// words, which drivers send as bind casts (SQLAlchemy's asyncpg dialect writes
+    /// `$1::timestamp with time zone`, `TRA-225`): `double precision`, `character varying[(n)]`
+    /// and `timestamp|time [(p)] with|without time zone`, the names PGwire Describe also reads
+    /// whole. Each comes back in a spelling that `CustomColType::parse_ch_type` reads, so the
+    /// cast also evaluates; `time` stays unsupported there, as it is in its one-word form. DDL
+    /// column types do not use this.
+    fn parse_cast_target_type(&mut self) -> Result<String> {
+        let ty = self.parse_clickhouse_type()?;
+        let upper = ty.to_ascii_uppercase();
+        let base = upper.split('(').next().unwrap_or("").trim_end().to_string();
+        let precision = upper
+            .strip_prefix(base.as_str())
+            .filter(|rest| rest.starts_with('('))
+            .map(str::to_string);
+        match base.as_str() {
+            "DOUBLE" if precision.is_none() && self.peek_kw("PRECISION") => {
+                self.advance();
+                Ok("DOUBLE PRECISION".into())
+            }
+            "CHARACTER" if precision.is_none() && self.peek_kw("VARYING") => {
+                self.advance();
+                if matches!(self.peek(), Token::LParen) {
+                    self.advance();
+                    let n = match self.advance() {
+                        Token::IntLit(n) if n > 0 => n,
+                        other => {
+                            return Err(DbError::QueryParse(format!(
+                                "expected a positive length in CHARACTER VARYING(n), found {other:?}"
+                            )));
+                        }
+                    };
+                    if !matches!(self.advance(), Token::RParen) {
+                        return Err(DbError::QueryParse(
+                            "expected ')' after CHARACTER VARYING length".into(),
+                        ));
+                    }
+                    Ok(format!("VARCHAR({n})"))
+                } else {
+                    Ok("CHARACTER VARYING".into())
+                }
+            }
+            "TIMESTAMP" | "TIME"
+                if (self.peek_kw("WITH") || self.peek_kw("WITHOUT"))
+                    && self.peek_kw_at(1, "TIME")
+                    && self.peek_kw_at(2, "ZONE") =>
+            {
+                let with_zone = self.peek_kw("WITH");
+                self.advance();
+                self.advance();
+                self.advance();
+                let zone = if with_zone { "WITH TIME ZONE" } else { "WITHOUT TIME ZONE" };
+                Ok(match (base.as_str(), precision) {
+                    // `parse_ch_type` reads `TIMESTAMP(p)` and `DateTime64(p)`, not a precision
+                    // followed by a zone clause; both map to the same DateTime64(p) column type.
+                    ("TIMESTAMP", Some(p)) if with_zone => format!("DATETIME64{p}"),
+                    ("TIMESTAMP", Some(p)) => format!("TIMESTAMP{p}"),
+                    (_, Some(p)) => format!("{base}{p} {zone}"),
+                    (_, None) => format!("{base} {zone}"),
+                })
+            }
+            _ => Ok(ty),
+        }
     }
 
     /// Skip a balanced parenthesized block `(...)`.
@@ -6125,10 +6255,10 @@ impl Parser<'_> {
                                 project_id = Some(self.expect_str_or_ident()?);
                             }
                             "gamma" => {
-                                gamma = Some(self.expect_f64()?);
+                                gamma = Some(self.expect_f64_bound()?);
                             }
                             "gae_lambda" | "lambda" => {
-                                gae_lambda = Some(self.expect_f64()?);
+                                gae_lambda = Some(self.expect_f64_bound()?);
                             }
                             "method" => {
                                 method = Some(self.expect_str_or_ident()?);
@@ -6229,45 +6359,44 @@ impl Parser<'_> {
     }
 
     fn parse_or(&mut self) -> Result<Expr> {
-        let mut left = self.parse_and()?;
-        let mut chain_len = 0usize;
-        while self.eat_kw("OR") {
-            chain_len += 1;
-            if self.depth + chain_len > MAX_BINARY_CHAIN_DEPTH {
-                return Err(DbError::QueryParse(format!(
-                    "query expression nesting depth exceeded (max {MAX_BINARY_CHAIN_DEPTH})"
-                )));
-            }
-            self.bump_expr_node()?;
-            let right = self.parse_and()?;
-            left = Expr::Binary {
-                left: Box::new(left),
-                op: BinOp::Or,
-                right: Box::new(right),
-            };
-        }
-        Ok(left)
+        self.parse_boolean_chain("OR", BinOp::Or, Self::parse_and)
     }
 
     fn parse_and(&mut self) -> Result<Expr> {
-        let mut left = self.parse_not()?;
-        let mut chain_len = 0usize;
-        while self.eat_kw("AND") {
-            chain_len += 1;
-            if self.depth + chain_len > MAX_BINARY_CHAIN_DEPTH {
+        self.parse_boolean_chain("AND", BinOp::And, Self::parse_not)
+    }
+
+    /// Parse one flat run of `AND` or `OR` operands into a balanced tree.
+    ///
+    /// The run adds logarithmic tree depth, so its width is bounded separately
+    /// from parser recursion. Every operator is still charged to the AST node
+    /// budget. Only `parse_expr` reaches this, one depth level in, so the
+    /// former depth-plus-chain check never accepted more than 128 operands.
+    fn parse_boolean_chain(
+        &mut self,
+        keyword: &str,
+        op: BinOp,
+        operand: fn(&mut Self) -> Result<Expr>,
+    ) -> Result<Expr> {
+        let first = operand(self)?;
+        if !self.eat_kw(keyword) {
+            return Ok(first);
+        }
+        let mut terms = vec![first];
+        loop {
+            if terms.len() >= MAX_BOOLEAN_TERMS {
                 return Err(DbError::QueryParse(format!(
-                    "query expression nesting depth exceeded (max {MAX_BINARY_CHAIN_DEPTH})"
+                    "too many {keyword} operands (max {MAX_BOOLEAN_TERMS})"
                 )));
             }
             self.bump_expr_node()?;
-            let right = self.parse_not()?;
-            left = Expr::Binary {
-                left: Box::new(left),
-                op: BinOp::And,
-                right: Box::new(right),
-            };
+            terms.push(operand(self)?);
+            if !self.eat_kw(keyword) {
+                break;
+            }
         }
-        Ok(left)
+        combine_predicates(op, terms)
+            .ok_or_else(|| DbError::QueryParse(format!("empty {keyword} expression")))
     }
 
     fn parse_not(&mut self) -> Result<Expr> {
@@ -6795,7 +6924,7 @@ impl Parser<'_> {
                 }
             } else if matches!(self.peek(), Token::DoubleColon) {
                 self.advance(); // ::
-                let target_type = self.parse_clickhouse_type()?.to_ascii_uppercase();
+                let target_type = self.parse_cast_target_type()?.to_ascii_uppercase();
                 self.bump_expr_node()?;
                 expr = Expr::Cast {
                     expr: Box::new(expr),
@@ -6942,7 +7071,7 @@ impl Parser<'_> {
                     self.advance();
                     let inner = self.parse_expr()?;
                     let target_type = if self.eat_kw("AS") {
-                        self.parse_clickhouse_type()?.to_ascii_uppercase()
+                        self.parse_cast_target_type()?.to_ascii_uppercase()
                     } else if matches!(self.peek(), Token::Comma) {
                         self.advance();
                         match self.peek().clone() {
@@ -6950,7 +7079,7 @@ impl Parser<'_> {
                                 self.advance();
                                 s.trim().to_ascii_uppercase()
                             }
-                            _ => self.parse_clickhouse_type()?.to_ascii_uppercase(),
+                            _ => self.parse_cast_target_type()?.to_ascii_uppercase(),
                         }
                     } else {
                         return Err(DbError::QueryParse(
@@ -8272,6 +8401,48 @@ pub(crate) fn parse_order_by_item_str(raw: &str) -> Result<OrderByItem> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tra225_multi_word_cast_types_parse_and_evaluate() {
+        use crate::codec::json::JsonValue;
+        use crate::query::executor::eval_cast_value;
+        let ts = JsonValue::String("2023-11-14T00:00:00Z".into());
+        let ts_ns = JsonValue::Int(1_699_920_000_000_000_000);
+        for (sql, want, input, evaluated) in [
+            ("SELECT x::timestamp with time zone FROM t", "TIMESTAMP WITH TIME ZONE", &ts, Some(&ts_ns)),
+            ("SELECT x::TIMESTAMP WITHOUT TIME ZONE FROM t", "TIMESTAMP WITHOUT TIME ZONE", &ts, Some(&ts_ns)),
+            ("SELECT CAST(x AS timestamp(3) with time zone) FROM t", "DATETIME64(3)", &ts, Some(&ts_ns)),
+            ("SELECT CAST(x AS timestamp(3) without time zone) FROM t", "TIMESTAMP(3)", &ts, Some(&ts_ns)),
+            ("SELECT x::double precision FROM t", "DOUBLE PRECISION", &JsonValue::String("0.5".into()), Some(&JsonValue::Float(0.5))),
+            ("SELECT x::character varying FROM t", "CHARACTER VARYING", &JsonValue::Int(7), Some(&JsonValue::String("7".into()))),
+            ("SELECT CAST(x AS character varying(16)) FROM t", "VARCHAR(16)", &JsonValue::Int(7), Some(&JsonValue::String("7".into()))),
+            // `time` has no column type, in either spelling: it parses, and the cast reports it.
+            ("SELECT x::time with time zone FROM t", "TIME WITH TIME ZONE", &ts, None),
+            ("SELECT x::Int64 FROM t", "INT64", &JsonValue::String("7".into()), Some(&JsonValue::Int(7))),
+        ] {
+            let Statement::Select(sel) = parse_query(sql).unwrap() else {
+                panic!("expected Select: {sql}");
+            };
+            let Some(SelectItem::Expr { expr: Expr::Cast { target_type, .. }, .. }) =
+                sel.projections.first()
+            else {
+                panic!("expected a cast projection: {sql}");
+            };
+            assert_eq!(target_type, want, "{sql}");
+            let got = eval_cast_value(input.clone(), target_type);
+            match evaluated {
+                Some(v) => assert_eq!(got.ok().as_ref(), Some(v), "{sql}"),
+                None => assert!(got.is_err(), "{sql}"),
+            }
+        }
+        // A `WITH` that does not start `WITH TIME ZONE` is not part of the type.
+        let Statement::Select(sel) =
+            parse_query("SELECT count() FROM t GROUP BY x::timestamp WITH ROLLUP").unwrap()
+        else {
+            panic!("expected Select");
+        };
+        assert!(sel.with_rollup);
+    }
 
     #[test]
     fn parse_comma_joins_and_mixed_explicit_joins() {

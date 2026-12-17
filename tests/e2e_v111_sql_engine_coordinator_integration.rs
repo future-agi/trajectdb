@@ -854,6 +854,23 @@ fn test_v111_e2e_04_geo_residency_policy_fail_closed_ingest_and_restart() {
         "geo residency policy must persist and fail closed after restart"
     );
 
+    // 6. `MODE` overrides the clause defaults: `REPLICAS` alone replicates and a policy without
+    //    `REPLICAS` pins, so each statement returns its expected mode only if `MODE` is applied.
+    for (sql, mode) in [
+        (
+            "SET GEO RESIDENCY POLICY 'mode-strict' REGION 'eu-west-1' REPLICAS 'us-east-1' MODE STRICT",
+            "StrictPinned",
+        ),
+        (
+            "SET GEO RESIDENCY POLICY 'mode-active' REGION 'eu-west-1' ALLOWED 'eu-central-1' MODE ACTIVE_ACTIVE",
+            "ActiveActiveReplicated",
+        ),
+    ] {
+        let set = db2.query(sql).unwrap();
+        assert_eq!(set.columns[2], "mode", "{sql}");
+        assert_eq!(set.rows[0][2], JsonValue::String(mode.into()), "{sql}");
+    }
+
     drop(db2);
     let _ = fs::remove_dir_all(&dir);
 }

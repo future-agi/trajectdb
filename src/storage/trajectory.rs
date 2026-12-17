@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use crate::codec::json::JsonValue;
+use crate::codec::json::{write_escaped_str, JsonValue};
 use crate::model::ids::{SpanId, TraceId};
 use crate::model::span::{Span, SpanKind, SpanStatus};
 
@@ -328,6 +328,51 @@ impl TraceTree {
     }
 
     pub fn to_json(&self) -> JsonValue {
+        let mut m = self.summary_json_fields();
+        m.insert(
+            "roots".into(),
+            JsonValue::Array(self.roots.iter().map(node_to_json).collect()),
+        );
+        JsonValue::Object(m)
+    }
+
+    /// The same bytes as `to_json().to_canonical_string()`, written without building the nested
+    /// `JsonValue` tree. Serializing and dropping that tree recurse once per nesting level, so a
+    /// 50,000-deep parent chain would overflow an HTTP worker's stack (TRA-384). `trace_id`
+    /// replaces the top-level `trace_id` value when given.
+    pub fn to_canonical_json(&self, trace_id: Option<&str>) -> String {
+        let mut m = self.summary_json_fields();
+        if let Some(tid) = trace_id {
+            m.insert("trace_id".into(), JsonValue::String(tid.to_string()));
+        }
+        // Placeholder that keeps `roots` at its sorted key position.
+        m.insert("roots".into(), JsonValue::Null);
+        let mut out = String::from("{");
+        for (i, (k, v)) in m.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            write_escaped_str(k, &mut out);
+            out.push(':');
+            if k == "roots" {
+                out.push('[');
+                for (j, root) in self.roots.iter().enumerate() {
+                    if j > 0 {
+                        out.push(',');
+                    }
+                    write_node_json_iterative(root, &mut out);
+                }
+                out.push(']');
+            } else {
+                v.write_compact(&mut out);
+            }
+        }
+        out.push('}');
+        out
+    }
+
+    /// Every top-level field of [`Self::to_json`] except `roots`.
+    fn summary_json_fields(&self) -> BTreeMap<String, JsonValue> {
         let mut m = BTreeMap::new();
         m.insert("trace_id".into(), JsonValue::String(self.trace_id.to_hex()));
         m.insert("span_count".into(), JsonValue::Int(self.span_count as i64));
@@ -339,10 +384,6 @@ impl TraceTree {
         m.insert("total_output_tokens".into(), JsonValue::Int(self.total_output_tokens as i64));
         m.insert("total_cache_read_tokens".into(), JsonValue::Int(self.total_cache_read_tokens as i64));
         m.insert("error_count".into(), JsonValue::Int(self.error_count as i64));
-        m.insert(
-            "roots".into(),
-            JsonValue::Array(self.roots.iter().map(node_to_json).collect()),
-        );
         m.insert(
             "anomalies".into(),
             JsonValue::Array(
@@ -361,7 +402,7 @@ impl TraceTree {
                     .collect(),
             ),
         );
-        JsonValue::Object(m)
+        m
     }
 }
 
@@ -449,17 +490,7 @@ fn node_to_json(root: &TreeNode) -> JsonValue {
         let (node, parent_opt) = order[i];
         let mut ch = std::mem::take(&mut children_json[i]);
         ch.reverse();
-        let mut m = BTreeMap::new();
-        m.insert("span".into(), node.span.to_json());
-        m.insert("depth".into(), JsonValue::Int(node.depth as i64));
-        m.insert(
-            "materialized_path".into(),
-            JsonValue::String(node.materialized_path.clone()),
-        );
-        m.insert(
-            "on_critical_path".into(),
-            JsonValue::Bool(node.on_critical_path),
-        );
+        let mut m = node_json_fields(node);
         m.insert("children".into(), JsonValue::Array(ch));
         let val = JsonValue::Object(m);
         if let Some(p_idx) = parent_opt {
@@ -469,6 +500,76 @@ fn node_to_json(root: &TreeNode) -> JsonValue {
         }
     }
     JsonValue::Null
+}
+
+/// Every field of a [`node_to_json`] object except `children`.
+fn node_json_fields(node: &TreeNode) -> BTreeMap<String, JsonValue> {
+    let mut m = BTreeMap::new();
+    m.insert("span".into(), node.span.to_json());
+    m.insert("depth".into(), JsonValue::Int(node.depth as i64));
+    m.insert(
+        "materialized_path".into(),
+        JsonValue::String(node.materialized_path.clone()),
+    );
+    m.insert(
+        "on_critical_path".into(),
+        JsonValue::Bool(node.on_critical_path),
+    );
+    m
+}
+
+/// Canonical text of one [`node_to_json`] object with its `children` value left out: the text
+/// up to `"children":` and the text after the value. Keys keep `BTreeMap` order.
+fn node_json_parts(node: &TreeNode) -> (String, String) {
+    let mut m = node_json_fields(node);
+    m.insert("children".into(), JsonValue::Null);
+    let mut before = String::from("{");
+    let mut after = String::new();
+    let mut past_children = false;
+    for (i, (k, v)) in m.iter().enumerate() {
+        let out = if past_children { &mut after } else { &mut before };
+        if i > 0 {
+            out.push(',');
+        }
+        write_escaped_str(k, out);
+        out.push(':');
+        if k == "children" {
+            past_children = true;
+        } else {
+            v.write_compact(out);
+        }
+    }
+    after.push('}');
+    (before, after)
+}
+
+/// Write `node_to_json(root).to_canonical_string()` with an explicit stack, so the call depth
+/// stays constant however deep the parent chain is.
+fn write_node_json_iterative(root: &TreeNode, out: &mut String) {
+    // Per open node: its text after the `children` value, the children still to write, and
+    // whether the next child is the first one.
+    let mut stack: Vec<(String, std::slice::Iter<'_, TreeNode>, bool)> = Vec::new();
+    let (before, after) = node_json_parts(root);
+    out.push_str(&before);
+    out.push('[');
+    stack.push((after, root.children.iter(), true));
+    while let Some((_, children, first)) = stack.last_mut() {
+        if let Some(child) = children.next() {
+            if !*first {
+                out.push(',');
+            }
+            *first = false;
+            let (before, after) = node_json_parts(child);
+            out.push_str(&before);
+            out.push('[');
+            stack.push((after, child.children.iter(), true));
+        } else {
+            out.push(']');
+            if let Some((after, _, _)) = stack.pop() {
+                out.push_str(&after);
+            }
+        }
+    }
 }
 
 /// Detect agent-specific behavioral pathologies automatically.
@@ -1284,6 +1385,13 @@ mod tests {
             "materialized_path must stay bounded on 50k chain"
         );
 
+        // TRA-384: the `/tree` response body is written iteratively, without building (and later
+        // dropping) a 100,000-level nested `JsonValue`.
+        let body = tree.to_canonical_json(None);
+        assert!(body.starts_with('{') && body.ends_with('}'));
+        assert_eq!(body.matches("\"children\":[").count(), DEPTH);
+        drop(body);
+
         // Iterative Clone & Drop must also be stack-safe!
         let cloned = tree.clone();
         assert_eq!(cloned.span_count, DEPTH);
@@ -1322,5 +1430,54 @@ mod tests {
         assert!(btree.render_ascii().contains("*LLM"));
         let j = btree.to_json();
         assert_eq!(j.get("span_count").and_then(|v| v.as_i64()), Some(5));
+    }
+
+    #[test]
+    fn test_trace_tree_canonical_json_matches_to_json_bytes() {
+        // TRA-384: the iterative writer used by `GET /api/v1/traces/<id>/tree` must produce the
+        // same bytes as `to_json().to_canonical_string()`.
+        let tid = TraceId::new_random();
+        let mk = |id: u64, parent: Option<u64>, start: u64, dur: u64, name: &str| Span {
+            trace_id: tid,
+            span_id: SpanId(id.to_be_bytes()),
+            parent_span_id: parent.map(|p| SpanId(p.to_be_bytes())),
+            step_index: id as u32,
+            start_ns: start,
+            end_ns: start + dur,
+            kind: SpanKind::Tool,
+            tool_name: "search".into(),
+            name: name.into(),
+            status: if id == 3 { SpanStatus::Error } else { SpanStatus::Ok },
+            ..Default::default()
+        };
+        let spans = vec![
+            mk(1, None, 0, 500, "root \"quoted\" \\ name"),
+            mk(2, Some(1), 10, 200, "left"),
+            mk(3, Some(2), 20, 300, "left-leaf"),
+            mk(4, Some(1), 30, 100, "right"),
+            mk(5, Some(4), 40, 800, "right-leaf"),
+            mk(6, None, 50, 10, "second root"),
+        ];
+        let tree = TraceTree::build(tid, spans);
+        assert_eq!(tree.roots.len(), 2);
+        assert_eq!(
+            tree.to_canonical_json(None),
+            tree.to_json().to_canonical_string()
+        );
+
+        let mut jv = tree.to_json();
+        if let JsonValue::Object(map) = &mut jv {
+            map.insert("trace_id".into(), JsonValue::String("display-id".into()));
+        }
+        assert_eq!(
+            tree.to_canonical_json(Some("display-id")),
+            jv.to_canonical_string()
+        );
+
+        let empty = TraceTree::build(tid, Vec::new());
+        assert_eq!(
+            empty.to_canonical_json(None),
+            empty.to_json().to_canonical_string()
+        );
     }
 }

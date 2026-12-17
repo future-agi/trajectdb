@@ -115,9 +115,9 @@ It runs **only when an operator issues it directly on a node**. Opening a node, 
 - **Disk:** free space of about the size of the hot `segments/*.tseg` data, because the new segments are written before the old ones are unlinked. Do not use it to recover a node that is out of disk; use `OPTIMIZE TABLE spans` (without `FINAL`) for that.
 - **Memory:** each project group is merged in memory, so peak RAM grows with the row count of the largest single project, not with a fixed batch size.
 
-**Time estimate (approximate, not measured):** the pass decodes and re-encodes every live hot row and builds new `.tidx` sidecars. As a rough planning ballpark (typically 30,000 to 60,000 rows/s on modern NVMe, or ~15 to 35 seconds per million rows depending on payload size and compression profile), time a run on a staging copy of your data directory before scheduling production nodes.
+**Time estimate:** the pass decodes and re-encodes every live hot row and builds new `.tidx` sidecars. No committed benchmark measures its throughput. Time a run on a staging copy of your data directory before scheduling production nodes.
 
-Set the client's (and any proxy's) request timeout above that estimate. If the client gives up early, the pass still runs to completion on the node.
+Set the client's (and any proxy's) request timeout above the duration of that staging run. If the client gives up early, the pass still runs to completion on the node.
 
 **If the segment pass fails** (for example the disk fills up while the new segments are written), it stops, removes the new segments it already wrote, leaves read-time dedup on (`lww_unreconciled` stays) and returns the error to the client. Nothing retries it automatically. Fix the cause, then issue the statement again.
 
@@ -152,20 +152,62 @@ rm -f /var/lib/trajectdb/lww_reconciled
 
 ### HTTP Admin & CLI Compaction Endpoints
 
-For CLI requests set `TRAJECTDB_API_KEY` via the secret manager or use `--api-key-file`. For curl, set `ADMIN_HEADERS` to a protected file containing an Authorization bearer header. Set `SHARD_URL` to the storage node's HTTPS base URL. The examples assume a trusted CA. Supply the mesh CA and client identity for Helm.
-
 <!-- illustrative -->
 ```bash
-trajectdb compact --url "${SHARD_URL:?}"
+# Trigger live flush + compaction over HTTP (admin role required when auth enabled)
+curl -sS -X POST https://trajectdb:4318/api/v1/admin/flush \
+  -H "Authorization: Bearer ${TRAJECTDB_API_KEY}"
+
+curl -sS -X POST https://trajectdb:4318/api/v1/admin/compact \
+  -H "Authorization: Bearer ${TRAJECTDB_API_KEY}"
+
+curl -sS -X POST https://trajectdb:4318/api/v1/admin/vacuum \
+  -H "Authorization: Bearer ${TRAJECTDB_API_KEY}"
+
+# Online CLI compaction (entire node or a single table)
+trajectdb compact --url https://trajectdb:4318 --api-key "${TRAJECTDB_API_KEY}"
+trajectdb compact --url https://trajectdb:4318 --table trace_sessions --api-key "${TRAJECTDB_API_KEY}"
+
+# Offline CLI compaction on a stopped local NVMe data directory
+trajectdb compact --data /var/lib/trajectdb
+
+# Tenant-partitioned compaction (packs heavy tenants into pure segments with 8,192-row GranuleMark pruning)
+trajectdb compact --data /var/lib/trajectdb --tenant-partition --target-rows 250000 --workers 4
+
+# Standalone eval-score SST compaction (upgrades L1 .tsst files to 0xB4 SCOL columnar layout with dashed-UUID support)
+trajectdb compact --data /var/lib/trajectdb --table scores
 ```
 
-Authenticated storage-node admin endpoints include `POST /api/v1/admin/flush`, `POST /api/v1/admin/compact` and `POST /api/v1/admin/vacuum`. Schedule maintenance on individual storage nodes. Allow time and capacity for a merge before starting the next.
+For CLI requests you can also set `TRAJECTDB_API_KEY` via the secret manager or use `--api-key-file` instead of a literal `--api-key`. The offline commands open the directory without a KeyRing, so use them on stopped, unencrypted directories. Allow time and capacity for a merge before starting the next node.
 
-### Background compaction and storage caching
+### Online Background `AutoTenantCompactor`, Persistent NVMe Cache Ring & Shard Growth
+
+TrajectDB supports **zero-downtime background tenant-partitioned compaction** and a **restart-resilient local NVMe object-store cache**:
 
 - **Online `AutoTenantCompactor` (`--auto-tenant-compaction` / `TRAJECTDB_AUTO_TENANT_COMPACTION=1`):** Runs continuously in a low-priority background worker completely off the write/read mutexes, detecting fragmented multi-tenant `.tseg` segments and non-`0xB4 SCOL` eval SSTs, repacking them off-lock with global cross-group LWW reconciliation, validating `.tdv` deletion vectors optimistically before atomic `MANIFEST` swap, and shutting down cleanly via `Weak` references before releasing `.trajectdb.lock`.
 - **Persistent NVMe Disk Cache + Consistent-Hash Cache Ring (`--nvme-cache-dir /var/cache/trajectdb --nvme-cache-mb 8192`):** Stores immutable object-store byte ranges in `TNC1` CRC32C-checksummed (and optionally KMS AEAD encrypted) files managed by S3-FIFO eviction and atomic rename. Because the cache survives full stateless pod restarts and OS page-cache drops (`drop_caches`), stateless object-store clusters achieve Hot-SSD-class latency (`20.1 ms` Cold P50 / `3,161.8 QPS` on `10.34M` spans with only `540 MiB` cached and `0` local `.tseg` files), paired with BLAKE3 rendezvous-hashing (`CacheRingRouter`) and adaptive P95 hedged Range-GETs (`HedgeTracker`).
-- **Shard growth.** Review [the scale-out procedure](kubernetes.md#scale-out-without-changing-the-live-ring) before changing any placement. The optional `backupVerify` CronJob deletes each verified backup. Maintain a separate [retention job](backup-restore-pitr.md#kubernetes).
+- **Shard growth (`SkewDetector` + `ShardSplitController`).** The rebalancer module provides per-shard span/disk/QPS skew detection and an epoch-fenced split controller with BLAKE3 digest verification and a KMS-encrypted `TRBL01` journal. By default the server never splits a shard by itself; the optional span-only split below is the one exception. Shard moves otherwise use the manual coordinator rebalance described in [shard scale-out](scale-out.md). Review [the scale-out procedure](kubernetes.md#scale-out-without-changing-the-live-ring) before changing any placement. The Helm chart in `deploy/helm/trajectdb/` ships `PodDisruptionBudget`, `HorizontalPodAutoscaler` and `PrometheusRule` manifests and an optional verify-only backup drill (`backupVerify`) `CronJob`. The drill takes a backup, verifies it and deletes it, so it keeps no backup. Maintain a separate [retention job](backup-restore-pitr.md#kubernetes).
+- **Optional span shard split.** A standalone span-only cluster can let the coordinator add one empty spare shard by itself, as described below.
+
+#### Redistribute spans onto an empty spare {#redistribute-spans-onto-an-empty-spare}
+
+By default the coordinator starts a migration only when an operator calls `POST /api/v1/cluster/rebalance` (see [scale-out](scale-out.md#rebalance)). For a standalone span-only cluster, provision a separate empty shard as the spare. Start the coordinator with an explicit, dedicated state directory and the spare URL.
+
+<!-- illustrative -->
+```bash
+trajectdb coordinator --bind 127.0.0.1:8080 \
+  --shards 0=http://127.0.0.1:8100,1=http://127.0.0.1:8101,2=http://127.0.0.1:8102 \
+  --state-dir ./split-state --auto-split-target http://127.0.0.1:8103 \
+  --auto-split-max-spans 50000000
+```
+
+At each health probe interval the coordinator reads span counts and columnar disk bytes from every shard's `/api/v1/stats`. `SkewDetector` applies its size, ratio and cooldown thresholds. `--auto-split-max-spans` replaces the span capacity threshold. The first recommendation adds the spare to the ring with the next ID after the highest existing ID. The split controller copies the spans that move, verifies BLAKE3 digests, switches the ring and prunes the source copies. The coordinator adds one spare per configuration and stops evaluating once the spare is in the ring. `POST /api/v1/cluster/rebalance` shares the migration lock and accepts only this spare with pruning enabled; any other request returns 409. Use `GET /api/v1/cluster/rebalance/status` for progress and `GET /api/v1/cluster/topology` to verify the resulting ring.
+
+Run one coordinator and one writer per shard, without readers, Raft, Multi-Raft or other direct writers. The coordinator refuses to start otherwise. Use a fresh spare and a dedicated state directory without manual rebalance state; `active_migration.json` or `retained_exclusions.json` in it also refuse startup. The controller migrates spans only. A shard that reports scores or materialized views blocks the split. Avoid custom tables in this mode. Route all operations through the coordinator.
+
+While a split runs, `/readyz` and HTTP data requests return 503, data requests with `Retry-After: 1`. ClickHouse TCP and PGwire statements fail with a retryable error. Probes, `GET /api/v1/cluster/topology`, `POST /api/v1/cluster/rebalance` and `GET /api/v1/cluster/rebalance/status` stay available. Plan capacity for this pause.
+
+Restart with the same seed shards, spare and state directory. The coordinator recovers the `shard-split.trbl` journal (`TRBL01`) before it binds any listener. If a shard is unreachable during recovery, the coordinator starts with traffic paused and retries at each probe interval. Keep this directory across restarts. A start with that directory but without `--auto-split-target`, or with different seed shards or spare, is refused. Configuring a KMS key also encrypts the journal. The optional `--auto-split-rate` caps copied spans per second. The environment equivalents are `TRAJECTDB_AUTO_SPLIT_TARGET`, `TRAJECTDB_AUTO_SPLIT_MAX_SPANS` and `TRAJECTDB_AUTO_SPLIT_RATE`. Authenticated deployments need a coordinator admin key, from `--api-keys-file` or `TRAJECTDB_API_KEYS`, that every shard accepts. Use HTTPS and the shard TLS flags for remote endpoints.
 
 ### Inspecting Active Parts (`system.parts`)
 
@@ -180,7 +222,7 @@ SELECT
     ROUND(SUM(bytes_on_disk) / 1048576.0, 2) AS disk_mib,
     MAX(schema_version) AS latest_schema_ver
 FROM system.parts
-WHERE active = 1
+WHERE active = true
 GROUP BY table
 ORDER BY active_parts DESC;
 ```
@@ -204,11 +246,19 @@ A delete is not constant-time. `DELETE FROM spans`, `ALTER TABLE spans DELETE WH
 ### `.tdv` Lifecycle & Reclamation Rules
 
 1. **Atomic Sidecar Persistence:** `.tdv` files are written via temp file + `sync_data()` + atomic `rename()`, guarded by a trailing `CRC32C` checksum and a hard `560 MiB` (`MAX_TDV_FILE_BYTES`) zip-bomb cap.
-2. **Fully deleted segments:** A delete can retire an unpinned segment without rewriting it. Existing readers delay unlink of its `.tseg`, `.tidx` and `.tdv`; a branch pin can keep the segment in place with a deletion vector.
-3. **Physical reclamation:** The following operations rewrite partially deleted local segments using only live rows:
+2. **100%-Deleted Segment Retirement:** If a delete or GDPR purge marks every row in an unpinned `.tseg` segment as deleted, TrajectDB retires the segment with zero rewrite overhead. Existing readers delay unlink of its `.tseg`, `.tidx` and `.tdv`; a branch pin can keep the segment in place with a deletion vector.
+3. **Physical Reclamation:** Partial `.tdv` tombstones are physically stripped and rewritten into compact live-only `.tseg` segments during:
    - `VACUUM` and `OPTIMIZE TABLE spans [FINAL]` / `db.compact()`
-   - `APPLY RETENTION` before moving eligible segments to Cold S3 or tape. It skips pinned tape candidates.
+   - Pre-offload Phase 0 of `APPLY RETENTION`, before moving eligible segments to Cold S3 or a `.ttape` archive, so GDPR/TTL-deleted rows do not resurrect in cold object storage. It skips pinned tape candidates.
    - `ARCHIVE TO TAPE` reclaims selected segments locally, even without `OFFLOAD`. Partially deleted segments get new IDs; segments outside `BEFORE` are not rewritten. If a selected segment still has deletions (for example, a branch pins it), the command fails before writing the tape. See [tape restore and erasure history](backup-restore-pitr.md#5-sequential-worm-ttape-cold-archives).
+
+Local Merkle reclamation in `VACUUM` keeps every base frame needed to decode a surviving image, including chains of deltas. An erased frame kept only as such a base stays unreadable. Older packs can contain deltas in compressed blocks. Vacuum may need to decompress those blocks to check references even when it copies the block unchanged.
+
+Independent uploads are tracked in `chunks/standalone.refs`. After an interrupted append, a writer validates earlier records and truncates a short final record or a final record with a failed checksum. A read-only open ignores the same tail without changing the file. A damaged last pin is indistinguishable from an interrupted append. If you suspect media damage, verify the latest independent uploads against a backup before vacuuming. An invalid earlier record or a damaged purge journal stops open.
+
+Segment reclamation alone does not remove content-addressed bytes. After a user or trace purge, run plain [`VACUUM`](../sql/statements-maintenance.md) with merges running and check `merkle_reclaim` before creating a new backup or tape archive. A paused or deferred sweep leaves local payloads on disk. Existing archives and shared remote Merkle packs need separate retention procedures.
+
+Media grants use a `media_acl.json` checkpoint and an append-only `media_acl.grants.<epoch>` journal. Keep both together; older binaries cannot replay the journal. Uploads sync a grant delta outside the database write lock. Revocation checkpoints the remaining grants and switches to a fresh journal. The map grows with each distinct asset grant and directly granted hash; direct grants have no parent row for a purge to remove. Replay checkpoint tombstones in the Eval LSM are retained through compaction indefinitely, so an older WAL record cannot bring a checkpoint back.
 
 ---
 
@@ -231,13 +281,14 @@ Via the CLI:
 <!-- illustrative -->
 ```bash
 trajectdb check-table \
-  --url "${SHARD_URL:?}" \
-  --table trace_sessions
+  --url https://trajectdb:4318 \
+  --table trace_sessions \
+  --api-key "${TRAJECTDB_API_KEY}"
 ```
 
 ### Deep Storage Integrity Scrubber (`scrubber.rs`)
 
-Use `POST /api/v1/admin/scrub` on a live node to use its existing keys. The offline `trajectdb scrub` command opens a directory exclusively without a KeyRing. Use it only for a stopped, unencrypted directory. Checks depend on the storage mode and include the following artifacts.
+`scrub_directory_with_keyring` (invoked via `VERIFY INTEGRITY`, `POST /api/v1/admin/scrub`, `trajectdb scrub`, or the background scrubber daemon) verifies **every** on-disk and S3-primary artifact, decrypting with the active rotatable KMS `KeyRing` when encryption is enabled. A live node uses its existing keys; pass `--kms-key-file` or `--kms-key-env` to the offline `trajectdb scrub` command for an encrypted, stopped directory. Checks depend on the storage mode and include the following artifacts.
 
 | Storage Artifact | Verification Performed |
 | :--- | :--- |
@@ -248,21 +299,33 @@ Use `POST /api/v1/admin/scrub` on a live node to use its existing keys. The offl
 | `indexes/fulltext.tidx`, `indexes/vectors.thnsw` | Full index deserialization and checksum verification |
 | Remote S3-Primary Segments | Lock-free manifest resolution + remote `.tseg` footer verification |
 
-**`.tseg` checks during queries.** The segment writer stores a CRC32C for each section in a `section_crcs` directory, which carries its own checksum. Opening such a segment checks its zonemap against that directory, and reading a whole section checks its CRC32C before decrypting or decoding it. Segments written before `section_crcs` existed carry only the whole-file CRC32C in the trailer. TrajectDB checks that CRC on the first data read from such a segment after each open, by streaming the whole file; for a cold segment this downloads the whole object. A mismatch fails that read, and every later data read of the segment, with a `Corruption` error. Until that first data read, the decoded zonemap of an older unencrypted segment is not verified. Zonemap pruning and answers computed from the zonemap alone can use it, so a damaged zonemap that still decodes can skip the segment's rows, or give a wrong zonemap-only answer, without an error. Encrypted segments are also authenticated by AES-256-GCM as each section is decrypted, including the zonemap at open. After upgrading a data directory that holds older unencrypted segments, run `CHECK TABLE spans` or `POST /api/v1/admin/scrub` once; both run the whole-file check on local segment files. An older cold-tier object gets its whole-file check on its first data read. Segments that compaction rewrites are written with `section_crcs`.
+**`.tseg` checks during queries.** The segment writer stores a CRC32C for each section in a `section_crcs` directory, which carries its own checksum. Opening such a segment checks its zonemap against that directory, and reading a whole section checks its CRC32C before decrypting or decoding it. Segments written before `section_crcs` existed carry only the whole-file CRC32C in the trailer. TrajectDB checks that CRC on the first data read from such a segment after each open, by streaming the whole file; for a cold segment this downloads the whole object. A mismatch fails that read, and every later data read of the segment, with a `Corruption` error. Until that first data read, the decoded zonemap of an older unencrypted segment is not verified. Span `SELECT` scans, zonemap-only `COUNT`/`MIN`/`MAX` answers, SQL vector and hybrid top-k queries, trace lookups by ID, attribute autocomplete and the tenant checks on score and annotation writes run the whole-file check before they use that zonemap. Other zonemap uses, including `DELETE USER`, span deletes and their replay, statements applied from a Multi-Raft log and stateless S3 reads, can still use it, so a damaged zonemap that still decodes can skip the segment's rows there without an error. Encrypted segments are also authenticated by AES-256-GCM as each section is decrypted, including the zonemap at open. After upgrading a data directory that holds older unencrypted segments, run `CHECK TABLE spans` or `POST /api/v1/admin/scrub` once; both run the whole-file check on local segment files. An older cold-tier object gets its whole-file check on its first data read. Segments that compaction rewrites are written with `section_crcs`.
+
+**Scrubs and Merkle reclaim.** A local integrity check flushes first, then holds the current Merkle generation through the local file scan and the encrypted index checks. This covers `VERIFY INTEGRITY`, `POST /api/v1/admin/scrub`, the background scrubber and the integrity check inside `VERIFY COMPLIANCE`. The guard is released before the S3-primary and stateless S3 remote checks. `VACUUM` can prepare a Merkle repack during a scan. If it cannot publish after bounded retries, it leaves the purge journal in place and reports `merkle_reclaim = deferred_busy`. Run `VACUUM` again after the scrub finishes. `RESTORE FROM TAPE` waits for running local scans before it replaces pack files.
 
 ### Configuring the Background Scrubber
 
-Set `--scrub-interval-secs` or `TRAJECTDB_SCRUB_INTERVAL_SECS` to a positive interval. See [Helm defaults](https://github.com/future-agi/trajectdb/blob/main/deploy/helm/trajectdb/values.yaml) and route `trajectdb_scrub_corrupted_objects` alerts to [incident response](troubleshooting.md#43-crc32c-blake3-corruption-detected).
+Enable continuous background scrubbing on every storage node via `--scrub-interval-secs` (`TRAJECTDB_SCRUB_INTERVAL_SECS`, default `3600` in the CLI and in [Helm values](https://github.com/future-agi/trajectdb/blob/main/deploy/helm/trajectdb/values.yaml); minimum enforced floor `5s`; `0` disables it):
+
+<!-- illustrative -->
+```bash
+trajectdb serve \
+  --data /var/lib/trajectdb \
+  --scrub-interval-secs 3600 \
+  ...
+```
+
+Every completed scrub updates the Prometheus gauge `trajectdb_scrub_corrupted_objects`. If any bit-rot is detected, the scrubber logs `[trajectdb-scrubber] CRITICAL` to stderr and sets `trajectdb_scrub_corrupted_objects > 0` to fire PagerDuty alerts immediately (see [Monitoring & Alerts](monitoring-and-alerts.md) and [Troubleshooting](troubleshooting.md#43-crc32c-blake3-corruption-detected)).
 
 On-demand scrub via CLI or HTTP:
 
 <!-- illustrative -->
 ```bash
 # Online node-wide scrub
-curl -sS -X POST "${SHARD_URL:?}"/api/v1/admin/scrub \
-  -H "@${ADMIN_HEADERS:?}" | jq .
+curl -sS -X POST https://trajectdb:4318/api/v1/admin/scrub \
+  -H "Authorization: Bearer ${TRAJECTDB_API_KEY}" | jq .
 
-# Separate offline alternative for a stopped, unencrypted directory
+# Offline scrub against a local data directory
 trajectdb scrub --data /var/lib/trajectdb
 ```
 
@@ -277,8 +340,8 @@ In object-store-primary (`--object-store-primary`) or stateless S3 (`--stateless
 <!-- illustrative -->
 ```bash
 trajectdb compactor \
-  --object-store "${BUCKET_URI:?}" \
-  --object-store-prefix cluster-v3/trajectdb-shard-0 \
+  --object-store s3://trajectdb-petabyte-prod \
+  --object-store-prefix cluster-v3/shard-0 \
   --worker-id compactor-0 \
   --scratch-dir /var/tmp/trajectdb-compactor \
   --kms-key-file /etc/trajectdb/kms/kms-keys \
@@ -297,7 +360,7 @@ Every manifest commit (`{prefix}/manifests/v{epoch:016}.json` or `{prefix}/state
 2. **Stateless Orphan Segment GC (`stateless_ingest.rs`):** `gc_orphan_segments` enforces a strict **snapshot-after-list barrier**:
    - Lists all keys under `<prefix>/stateless_segments/` first and records `now_secs`.
    - Reads the latest resolved manifest **and every manifest in the active `last_full_version..=latest_version` delta chain** *after* listing, guaranteeing concurrent commits landing during the list call are protected.
-   - Reads store `last_modified_secs` (S3 `Last-Modified` via `HEAD`, GCS `updated` metadata, local FS `mtime`) and falls back to embedded UTC key timestamps, allowing legacy un-timestamped orphans to be reclaimed safely after expiry. Enforces a non-zero minimum grace period (`MIN_STATELESS_GC_GRACE_SECS = 60`, default `3600s`, unified via Helm `engine.gcGraceSecs` / `TRAJECTDB_GC_GRACE_SECS` / `--gc-grace-secs`, with optional override `TRAJECTDB_STATELESS_GC_GRACE_SECS`), and deletes an unreferenced `.tseg`/`.tidx` **only if** its age is `>= effective_grace_secs`. A failed `HEAD`/`stat` skips that object for the pass instead of falling back to the key timestamp. Writers check object existence and commit age (under a fixed 30 s commit deadline, half the 60 s grace floor) both before and immediately after CAS commit; if a stalled CAS exceeds the deadline or its segment was reclaimed, the writer commits a compensating Full snapshot retiring that segment (for a compaction, the snapshot also restores the retired inputs) and returns an error without ACKing. Before each CAS attempt of that rollback, the writer re-checks that every restored input still exists and writes nothing if one is gone. A GC that deletes an input during the rollback's final manifest PUT is not covered. Keep NTP synchronized across pods and configure the same `gcGraceSecs` on all writer and VACUUM pods.
+   - Reads store `last_modified_secs` (S3 `Last-Modified` via `HEAD`, GCS `updated` metadata, local FS `mtime`) and falls back to embedded UTC key timestamps, allowing legacy un-timestamped orphans to be reclaimed safely after expiry. Enforces a non-zero minimum grace period (`MIN_STATELESS_GC_GRACE_SECS = 60`, default `3600s`, unified via Helm `engine.gcGraceSecs` / `TRAJECTDB_GC_GRACE_SECS` / `--gc-grace-secs`, with optional override `TRAJECTDB_STATELESS_GC_GRACE_SECS`), and deletes an unreferenced `.tseg`/`.tidx` **only if** its age is `>= effective_grace_secs`. A failed `HEAD`/`stat` skips that object for the pass instead of falling back to the key timestamp. Writers check object existence and commit age (under a fixed 30 s commit deadline, half the 60 s grace floor) both before and immediately after CAS commit; if a stalled CAS exceeds the deadline, its segment was reclaimed, or the post-commit existence check itself errors, the writer commits a compensating Full snapshot retiring that segment and returns an error without ACKing. For a compaction, that snapshot also restores the retired inputs, except in two cases where the writer writes nothing and only returns the error: while the committed compaction output (its `.tseg` and `.tidx`) still exists, the compaction stays committed and its inputs stay retired; and when the output is gone and a retired input is gone too, nothing is restored. Before each CAS attempt of that rollback, the writer re-checks that every restored input still exists and writes nothing if one is gone. Two windows are not covered: a GC that deletes an input during the rollback's final manifest PUT, and a GC pass on another pod that read the manifest before a late compaction commit landed. That pass treats the compaction output as an orphan. If the output was already older than that pod's grace period (at least 60 s) when the pass started, the pass can delete the output after the writer has decided to keep the commit; the inputs are already retired, so those rows are lost. Keep NTP synchronized across pods and configure the same `gcGraceSecs` on all writer and VACUUM pods.
 
 ### Automated Hot / Warm / Cold / `.ttape` Storage Tiering (`tiering.rs`)
 
@@ -316,12 +379,20 @@ Inspect and trigger tiering policies via HTTP:
 <!-- illustrative -->
 ```bash
 # View current segment tier placement (Hot / Warm / Cold / ArchiveTape)
-curl -sS "${SHARD_URL:?}"/api/v1/admin/tiers \
-  -H "@${ADMIN_HEADERS:?}" | jq .
+curl -sS https://trajectdb:4318/api/v1/admin/tiers \
+  -H "Authorization: Bearer ${TRAJECTDB_API_KEY}" | jq .
+
+# Inspect or update rule-based retention policy (supports per-trace `rules` such as flagged=true)
+curl -sS https://trajectdb:4318/api/v1/admin/retention/policy \
+  -H "Authorization: Bearer ${TRAJECTDB_API_KEY}" | jq .
 
 # Evaluate retention policy and execute tier transitions / TTL expiration
-curl -sS -X POST "${SHARD_URL:?}"/api/v1/admin/retention \
-  -H "@${ADMIN_HEADERS:?}" | jq .
+curl -sS -X POST https://trajectdb:4318/api/v1/admin/retention \
+  -H "Authorization: Bearer ${TRAJECTDB_API_KEY}" | jq .
+
+# Register or inspect scheduled incremental Apache Iceberg v2 lakehouse refreshes
+curl -sS https://trajectdb:4318/api/v1/iceberg/schedules \
+  -H "Authorization: Bearer ${TRAJECTDB_API_KEY}" | jq .
 ```
 
 !!! warning "Corrupt `TIER_MANIFEST.json` Fails Closed"
@@ -331,13 +402,16 @@ curl -sS -X POST "${SHARD_URL:?}"/api/v1/admin/retention \
 
 ## 6. Materialized View WAL Checkpointing & Catch-Up
 
-Incremental `AggregatingMergeTree` Materialized Views (`CREATE MATERIALIZED VIEW ... TO <target>`) persist state in `O(batch)` time rather than rewriting all historical groups on every ingest:
+Incremental `AggregatingMergeTree` Materialized Views (`CREATE MATERIALIZED VIEW ... TO <target>`) write only the groups a batch touches on most ingests. A periodic checkpoint rewrites every group of the view and writes the span identities buffered since the previous checkpoint; its cost is described below:
 
 - **Incremental Delta WAL:** Each ingested batch appends a compact CRC32C-verified delta frame (`TMVW` magic) to `<data_dir>/mv_states/<mv_name>.wal` touching only modified aggregate groups.
 - **Periodic Atomic Checkpoints:** Every `DEFAULT_MV_CHECKPOINT_EVERY = 64` batches (or on `flush()` / `OPTIMIZE TABLE` / `BACKUP TO`), TrajectDB writes a full atomic `<mv_name>.bin` (`TMVS` magic) snapshot via temp file + `fsync` + `rename` and truncates the `.wal`.
 - **Crash Catch-Up:** On restart, `MvCatalog` loads `<mv_name>.bin` and deterministically replays any trailing CRC32C-valid frames from `<mv_name>.wal`, truncating torn tails safely.
-- **Idempotent LWW Retraction:** Each MV tracks every seen `SpanLwwKey` version in a hot in-memory buffer (`SEEN_MEM_SPILL_THRESHOLD = 65,536`) backed by a sorted, Bloom-indexed, CRC32C-verified on-disk SST (`<mv_name>.seen.<seq>.sst`) with zero silent eviction, so duplicate retries never double-count and higher-version updates or tombstones retract prior reversible aggregate contributions regardless of key count (a writable open rebuilds span views from surviving spans for invalidated legacy span checkpoints, including those at the old 200k eviction cap).
+- **Idempotent LWW Retraction:** Each MV tracks every seen `SpanLwwKey` version in a hot in-memory buffer (`SEEN_MEM_SPILL_THRESHOLD = 65,536`; reaching it forces a checkpoint) backed by a list of immutable, sorted, Bloom-indexed, CRC32C-verified on-disk runs (one `<mv_name>.seen.<seq>.sst` file per run) with zero silent eviction, so duplicate retries never double-count and higher-version updates or tombstones retract prior reversible aggregate contributions regardless of key count (a writable open rebuilds span views from surviving spans for invalidated legacy span checkpoints, including those at the old 200k eviction cap).
+- **Lost Seen History:** A span view can lose part of its persisted state: a missing or corrupt plaintext seen run, a corrupt plaintext `<mv_name>.bin` checkpoint, a plaintext `<mv_name>.wal` with a bad header or a frame that fails to apply (a torn tail is still truncated), or a `.wal` without its checkpoint. It can then no longer retract a value it counted, so it refuses direct queries on its name and its `TO` target, skips further span ingest, and refuses an in-place `populate_mv_from_spans` backfill until `CREATE OR REPLACE MATERIALIZED VIEW ... POPULATE` rebuilds it from the surviving source rows. The refusal is persisted and survives a reopen. Encrypted file failures still stop the open. Ordinary coverage invalidation after retention still only disables query rewriting and keeps the direct historical aggregate.
+- **Seen History Transfer:** `MaterializedViewCatalog::export_state_bytes`, which Multi-Raft snapshots use, also exports each span view's identity history (`seen_chunks`) from its seen runs and memory, and each score view's per-score last-write-wins history in the same form, and `import_state_bytes` writes it back as a seen run, so a transferred view still retracts values counted before the transfer, including a re-graded or deleted score. Export and import memory grows with that history, roughly 70 to 200 bytes per identity depending on its tenant, group key and aggregates. A Multi-Raft snapshot carries the whole view catalog in one chunk, and a follower refuses a chunk above 96 MiB uncompressed, which span views together reach at roughly half a million to a million identities; score view identities count toward the same chunk. A bundle from an older exporter has no identity history: a span view with groups from such a bundle imports, then refuses direct reads and ingest until the same rebuild. A score view from such a bundle imports its groups as before, without that history, so a later re-grade or delete of a score counted before the transfer is not retracted from it until `CREATE OR REPLACE MATERIALIZED VIEW ... POPULATE` rebuilds it.
 - **Seen-Identity Checkpoint Cost:** Each checkpoint writes the identities buffered since the previous one as a new sorted run. Seven runs of one level merge with the new delta into one run of the next level, so each identity is rewritten `O(log N)` times over the view's life. The first run is kept as is, except that enabling encryption at rest rewrites every run once. A checkpoint whose number is one more than a power of eight (the 9th, 65th, 513th, and so on) merges every other run, so its cost grows with the view's whole seen-span history: with 1,000-span batches, at about 576k, 4.16M and 32.8M spans. That merge runs inside the span ingest that triggers it, while it holds the view I/O lock and the shared memtable flush gate, so other span ingest and memtable flushes on the node wait until it finishes.
+- **Seen-Identity Memory:** Each run keeps its Bloom filter (10 bits per identity) and its block index (the first and last key of every 256-identity block) in RAM, so a view's resident seen-store memory grows with its whole seen-span history, about 1.25 bytes per identity plus the index keys.
 - **Bounded Sketch Memory:** `UniqState` stores exact sets up to `UNIQ_EXACT_CAP = 4,096` before spilling to a 1024-register (~1 KiB) HyperLogLog sketch; `QuantileState` caps centroids at `256` (~4 KiB per group).
 
 <!-- illustrative -->
@@ -394,15 +468,15 @@ ORDER BY name;
 
 <!-- illustrative -->
 ```bash
-# Run against a live storage node
-trajectdb doctor --url "${SHARD_URL:?}"
+# Run against a live node or Coordinator
+trajectdb doctor --url https://trajectdb:4318 --api-key "${TRAJECTDB_API_KEY}"
 
-# Separate offline alternative for a stopped, unencrypted directory
+# Run offline against a stopped, unencrypted local data directory
 trajectdb doctor --data-dir /var/lib/trajectdb
 
 # Equivalent Admin HTTP endpoint
-curl -sS "${SHARD_URL:?}"/api/v1/admin/doctor \
-  -H "@${ADMIN_HEADERS:?}" | jq .
+curl -sS https://trajectdb:4318/api/v1/admin/doctor \
+  -H "Authorization: Bearer ${TRAJECTDB_API_KEY}" | jq .
 ```
 
 ---
@@ -417,13 +491,63 @@ Use the following baseline schedule for production NVMe and hybrid S3 clusters (
 | **Hourly (:15)** | `15 * * * *` | `trajectdb gc` (Helm `compactor.gcCronSchedule`) | Delete retired/orphaned S3 segments older than `gcGraceSecs` (3600s) |
 | **Hourly (:30)** | `30 * * * *` | Built-in `--scrub-interval-secs 3600` | Continuous CRC32C + BLAKE3 bit-rot detection (`trajectdb_scrub_corrupted_objects`) |
 | **Every 6 hours** | `0 */6 * * *` | `trajectdb compact --url ...` | Keep `.tseg` / `.ctseg` part counts bounded and reclaim `.tdv` deletions |
-| **Daily (02:00 UTC)** | `0 2 * * *` | `trajectdb backup` + `verify-backup` | Add a separate off-site copy and restore check (see [Backup, Restore & PITR](backup-restore-pitr.md)) |
+| **Daily (02:00 UTC)** | `0 2 * * *` | `trajectdb backup` + `verify-backup` | Automated BLAKE3-verified snapshot; add a separate off-site copy and restore check (see [Backup, Restore & PITR](backup-restore-pitr.md)) |
 | **Daily (03:00 UTC)** | `0 3 * * *` | `POST /api/v1/admin/retention` | Evaluate Hot -> Warm -> Cold -> `.ttape` -> Expire tier transitions |
+| **Hourly (:45) or built-in `--iceberg-refresh-interval-secs`** | `45 * * * *` | `POST /api/v1/iceberg/schedules` | Incrementally append newly arrived spans as Apache Iceberg v2 snapshots |
 | **Weekly (Sun 04:00 UTC)** | `0 4 * * 0` | `trajectdb check-table` across all tables + `VACUUM` | Full part-by-part CRC32C audit and secondary index compaction |
 
-### Kubernetes maintenance jobs
+### Example Kubernetes Maintenance CronJob
 
-For storage checks, target each storage pod through the mesh using a dedicated client Secret. Mount a CA, client certificate, key and restricted admin credential, and allow the Job through NetworkPolicy. Use [the backup drill](backup-restore-pitr.md#kubernetes) as a reference for shared mounts and repeatable verification. Keep the retention Job separate.
+<!-- illustrative -->
+```yaml
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: trajectdb-nightly-maintenance
+  namespace: trajectdb
+spec:
+  schedule: "0 3 * * *"
+  concurrencyPolicy: Forbid
+  jobTemplate:
+    spec:
+      backoffLimit: 1
+      activeDeadlineSeconds: 1800
+      template:
+        spec:
+          restartPolicy: Never
+          containers:
+            - name: maintenance
+              image: ghcr.io/future-agi/trajectdb:latest
+              env:
+                - name: TRAJECTDB_URL
+                  value: "https://trajectdb-coordinator.trajectdb.svc.cluster.local:4318"
+                - name: TRAJECTDB_API_KEY
+                  valueFrom:
+                    secretKeyRef:
+                      name: trajectdb-auth
+                      key: admin-api-key
+                - name: SSL_CERT_FILE
+                  value: "/etc/trajectdb/public-tls/ca.crt"
+              command: ["/bin/sh", "-eu", "-c"]
+              args:
+                - |
+                  # The CLI reads TRAJECTDB_API_KEY from the Secret-backed environment above.
+                  trajectdb doctor --url "${TRAJECTDB_URL}"
+                  trajectdb compact --url "${TRAJECTDB_URL}"
+                  # Run check-table against each storage node, not the Coordinator (see below).
+              volumeMounts:
+                - name: public-tls
+                  mountPath: /etc/trajectdb/public-tls
+                  readOnly: true
+          volumes:
+            - name: public-tls
+              secret:
+                secretName: trajectdb-public-tls
+```
+
+For per-node storage checks such as `trajectdb check-table --table spans`, target each storage pod through the mesh using a dedicated client Secret. Mount a CA, client certificate, key and restricted admin credential, and allow the Job through NetworkPolicy. The nightly Job above leaves `check-table` out because a Coordinator with more than one shard answers `CHECK TABLE` with HTTP 400: it is not one of the statements the Coordinator broadcasts, and scatter-gather accepts only read-only queries. Use [the backup drill](backup-restore-pitr.md#kubernetes) as a reference for shared mounts and repeatable verification. Keep the retention Job separate.
+
+---
 
 ## Related Documentation
 

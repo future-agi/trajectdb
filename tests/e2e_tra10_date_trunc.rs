@@ -12,7 +12,7 @@
 //! the pre-fix baseline.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use trajectdb::engine::{DbConfig, TrajectDb};
@@ -35,6 +35,36 @@ fn temp_dir(prefix: &str) -> PathBuf {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     dir
+}
+
+/// Flush every custom-table memtable to `.ctseg` and check that each named table now has at
+/// least `min_segments` segment files. In local mode `TrajectDb::flush` flushes spans, the
+/// eval LSM and indexes but never custom-table memtables, so a "flushed" custom-table phase
+/// must call `custom_tables().flush_all()` to read `.ctseg` at all.
+fn flush_custom_tables_to_ctseg(
+    db: &TrajectDb,
+    data_dir: &Path,
+    tables: &[&str],
+    min_segments: usize,
+) {
+    db.custom_tables().flush_all().unwrap();
+    for table in tables {
+        let segs = std::fs::read_dir(data_dir.join("custom_tables").join(table))
+            .map(|rd| {
+                rd.filter_map(|e| e.ok())
+                    .filter(|e| {
+                        e.file_name()
+                            .to_str()
+                            .is_some_and(|n| n.starts_with("seg_") && n.ends_with(".ctseg"))
+                    })
+                    .count()
+            })
+            .unwrap_or(0);
+        assert!(
+            segs >= min_segments,
+            "custom table {table} must have >= {min_segments} .ctseg segment(s) after flush_all, found {segs}"
+        );
+    }
 }
 
 const DAY_NS: i64 = 86_400_000_000_000;
@@ -407,7 +437,9 @@ fn tra10_custom_tables_int64_and_datetime64_9_all_10_units_and_bogus_errors() {
             db.query(&format!("INSERT INTO ct_i64 VALUES {vals}")).unwrap();
             db.query(&format!("INSERT INTO ct_dt64 VALUES {vals}")).unwrap();
         }
-        db.flush().unwrap(); // phase 0 -> 1 flushed segment; phase 1 -> 2 flushed segments, empty memtable
+        db.flush().unwrap();
+        // phase 0 -> 1 flushed segment; phase 1 -> 2 flushed segments, empty memtable
+        flush_custom_tables_to_ctseg(&db, &g.0, &["ct_i64", "ct_dt64"], phase + 1);
     }
 
     let proj_cols: String = UNITS
@@ -594,6 +626,7 @@ fn tra10_near_epoch_dt64_lowcard_microsecond_band_and_runtime_units() {
     for flushed in [false, true] {
         if flushed {
             db.flush().unwrap();
+            flush_custom_tables_to_ctseg(&db, &g.0, &["ct_us"], 1);
         }
         let grp = db
             .query("SELECT toHour(ts) AS h, count(*) FROM ct_us GROUP BY h")
@@ -631,7 +664,9 @@ fn tra10_near_epoch_dt64_lowcard_microsecond_band_and_runtime_units() {
         ))
         .unwrap();
     }
-    db.flush().unwrap(); // 1 flushed segment, empty memtable
+    db.flush().unwrap();
+    // 1 flushed segment, empty memtable
+    flush_custom_tables_to_ctseg(&db, &g.0, &["ct_ne_dt", "ct_ne_lc"], 1);
 
     let check_near_epoch = |db: &TrajectDb, expected_per_val: i64, phase: &str| {
         for tbl in ["ct_ne_dt", "ct_ne_lc"] {
@@ -699,6 +734,7 @@ fn tra10_near_epoch_dt64_lowcard_microsecond_band_and_runtime_units() {
         .unwrap();
     }
     db.flush().unwrap();
+    flush_custom_tables_to_ctseg(&db, &g.0, &["ct_ne_dt", "ct_ne_lc"], 2);
     check_near_epoch(&db, 2, "2-seg");
 
     // 3. Runtime-unit bogus DATE_TRUNC errors (column-driven unit, bypassing plan-time literal check):
@@ -842,6 +878,7 @@ fn tra10_date_column_group_by_date_trunc_month_unflushed_and_flushed() {
     for (phase, flush_first) in [("unflushed", false), ("flushed", true)] {
         if flush_first {
             db.flush().unwrap();
+            flush_custom_tables_to_ctseg(&db, &g.0, &["ev_date", "ev_date_yb"], 1);
         }
 
         // 1. The ticket's check: 12 first-of-month keys, 12 rows each (3 days x 4 copies).

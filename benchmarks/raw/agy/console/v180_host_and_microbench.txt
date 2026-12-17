@@ -1,0 +1,172 @@
+--- tasks/task-17960.log lines 1-15 ---
+[feat/v1.9.0-frontier-physical-ai-pq-dlpack-cow 0cd2d38] fix(clippy): resolve Linux Rust 1.100.1 needless_range_loop in mlkem768 test
+ 1 file changed, 4 insertions(+), 4 deletions(-)
+                                                                               Starting instance(s) <host>...                                                                               Starting instance(s) <host>...⠛                                                                               Starting instance(s) <host>...⠹                                                                               Starting instance(s) <host>...⠼                                                                               Starting instance(s) <host>...⠶                                                                               Starting instance(s) <host>...⠧                                                                               Starting instance(s) <host>...⠏                                                                               Starting instance(s) <host>...⠛                                                                               Starting instance(s) <host>...⠹                                                                               Starting instance(s) <host>...⠼                                                                               Starting instance(s) <host>...⠶                                                                               Starting instance(s) <host>...⠧                                                                               Starting instance(s) <host>...⠏                                                                               Starting instance(s) <host>...⠛                                                                               Starting instance(s) <host>...⠹                                                                               Starting instance(s) <host>...⠼                                                                               Starting instance(s) <host>...⠶                                                                               Starting instance(s) <host>...⠧                                                                               Starting instance(s) <host>...⠏                                                                               Starting instance(s) <host>...⠛                                                                               Starting instance(s) <host>...⠹                                                                               Starting instance(s) <host>...⠼                                                                               Starting instance(s) <host>...⠶                                                                               Starting instance(s) <host>...⠧                                                                               Starting instance(s) <host>...⠏                                                                               Starting instance(s) <host>...⠛                                                                               Starting instance(s) <host>...⠹                                                                               Starting instance(s) <host>...⠼                                                                               Starting instance(s) <host>...⠶                                                                               Starting instance(s) <host>...⠧                                                                               Starting instance(s) <host>...⠏                                                                               Starting instance(s) <host>...⠛                                                                               Starting instance(s) <host>...⠹                                                                               Starting instance(s) <host>...⠼                                                                               Starting instance(s) <host>...⠶                                                                               Starting instance(s) <host>...⠧                                                                               Starting instance(s) <host>...done.
+Updated [https://compute.googleapis.com/compute/v1/projects/<project>/zones/us-central1-a/instances/<host>].
+Instance internal IP is <ip>
+=== [1/4] Wait for SSH & upload source archive ===
+src.tar.gz                                      0%    0     0.0KB/s   --:-- ETAsrc.tar.gz                                      0%    0     0.0KB/s   --:-- ETAsrc.tar.gz                                      4%  255KB 254.0KB/s   00:22 ETAsrc.tar.gz                                    100% 6075KB   2.1MB/s   00:02    
+=== [2/4] Running Linux x86_64 Clippy, v1.9.0 Test Suites & 32-vCPU Benchmarks ===
+=== HOST INFO ===
+Linux <host> 7.0.0-1018-gcp #20~24.04.1-Ubuntu SMP PREEMPT Fri Nov 13 17:31:51 UTC 2026 x86_64 x86_64 x86_64 GNU/Linux
+CPU(s):                                  32
+Model name:                              AMD EPYC 7B13
+Thread(s) per core:                      2
+Core(s) per socket:                      16
+Socket(s):                               1
+--- tasks/task-17960.log lines 612-766 ---
+   Compiling zstd v0.14.5
+   Compiling arrow-cmp v60.2.0
+   Compiling arrow-select v60.2.0
+   Compiling arrow-ipc v60.2.0
+   Compiling parquet v60.2.0
+   Compiling trajectdb v1.8.0 (/tmp/trajectdb_v190_bench/src_repo)
+    Finished `release` profile [optimized] target(s) in 11m 45s
+=== BENCH 1: CONTEXT-COMPACTION DAG (10k TRACES / 400k TURNS) ===
+================================================================================
+TrajectDB v1.9.0 Track 1 — Native AI Agent Context-Compaction Engine Benchmark
+Scale: 10000 trajectories | 400000 logical turns | 30000 compaction edges (3/trace)
+================================================================================
+[Setup] Built 10,000 traces (400,000 turns, 30,000 CompactionEdges) in 749.6 ms (unique_chunks=1472)
+[Rehydrate ExactLlmView] 2000 traces (10000 turns) in 46.37 ms | 43131 traces/s | 215655 turns/s | p50=22.4 us, p95=27.5 us, p99=33.1 us
+[Rehydrate FullLossless] 2000 traces (80000 turns) in 191.84 ms | 10426 traces/s | 417023 turns/s | p50=90.4 us, p95=101.0 us, p99=104.8 us
+[Rehydrate AtTurn(20)  ] 2000 traces (20000 turns) in 65.09 ms | 30725 traces/s | 307253 turns/s | p50=31.5 us, p95=37.0 us, p99=42.4 us
+[Forensics] 500 traces (1500 compaction edges) in 162.83 ms | 3071 traces/s | p50=339.7 us, p95=356.8 us, p99=369.6 us
+--------------------------------------------------------------------------------
+[Fleet Causality (10,000 traces / 400,000 turns / 30,000 edges)]
+  DAG-Memoized O(|V|) : 147.38 ms (67850 traces/s | 2.71M turns/s)
+  Naive Per-Trace Scan: 3268.99 ms (3059 traces/s)
+  Speedup             : 22.18x (100% EXACT parity across all 17 findings)
+  DAG Memoization     : 1248 unique chunks extracted vs 380000 turn refs (29904 edge recall cache hits)
+  Top Causal Drivers  :
+    - compression:aggressive                 chi2=  5052.0 | MI=0.3446 bits | fail=80.0% (lift=+54.0%, RR=10.00x)
+    - dropped_entity_kind:error_code         chi2=  5052.0 | MI=0.3446 bits | fail=80.0% (lift=+54.0%, RR=10.00x)
+    - dropped_entity_kind:file_path          chi2=  5052.0 | MI=0.3446 bits | fail=80.0% (lift=+54.0%, RR=10.00x)
+    - dropped_entity_kind:identifier         chi2=  5052.0 | MI=0.3446 bits | fail=80.0% (lift=+54.0%, RR=10.00x)
+    - dropped_entity_kind:numeric_constant   chi2=  5052.0 | MI=0.3446 bits | fail=80.0% (lift=+54.0%, RR=10.00x)
+================================================================================
+=== BENCH 2: TESLA ROBOTICS PC01 LIDAR + TA01 AUDIO + MCAP + MINE SCENARIOS ===
+=============================================================================
+ TrajectDB v1.9.0 Track 2 Benchmark — Robotics LiDAR, Voice Audio, MCAP, Mining
+=============================================================================
+
+[1] PC01 3D LiDAR Codec (100 sweeps x 131,072 pts = 13,107,200 points)
+  Bit-Exact IEEE-754 Mode : raw=237.5 MB -> compressed=23.2 MB (10.25x lossless, SHA-256 verified)
+    Encode: 205.1 MB/s (11.32 M pts/s) | Decode: 252.5 MB/s (13.93 M pts/s)
+  Quantized-1mm Morton-Z  : raw=23.8 MB -> compressed=2.3 MB (10.12x, <0.5mm error)
+    Encode: 184.3 MB/s (10.17 M pts/s) | Decode: 291.7 MB/s (16.10 M pts/s)
+  O(1) Header Spatial Prune: 18.9 ns/sweep (52.9 M sweeps/s, hits=1000000)
+
+[2] TA01 FLAC-Class Lossless Audio Codec (60s speech streams)
+  16 kHz Mono PCM16   : 1.83 MB -> 0.98 MB (1.86x) | Enc 890xRT (27.2 MB/s) | Dec 2867xRT (87.5 MB/s)
+  48 kHz Mono PCM16   : 5.49 MB -> 2.80 MB (1.96x) | Enc 296xRT (27.1 MB/s) | Dec 999xRT (91.5 MB/s)
+  48 kHz Stereo PCM16 : 10.99 MB -> 3.81 MB (2.88x) | Enc 82xRT (14.9 MB/s) | Dec 562xRT (103.0 MB/s)
+  VoiceStreamAnalyzer (3,000 x 20ms frames): 35.06 us/frame (<1ms target!) | mean F0=137.0 Hz | MOS=4.27
+
+[3] MCAP v0 Ingest + 8-Cam/LiDAR/CAN/1kHz-IMU Hardware-Clock ASOF Sync (10s episode)
+  MCAP None : 13980 msgs (6.93 MB raw -> 7.34 MB file) | Write 20.2 ms (342.8 MB/s) | Read 17.7 ms (390.8 MB/s)
+  MCAP Lz4 : 13980 msgs (6.93 MB raw -> 0.23 MB file) | Write 10.5 ms (660.6 MB/s) | Read 8.8 ms (785.3 MB/s)
+  MCAP Zstd : 13980 msgs (6.93 MB raw -> 0.09 MB file) | Write 11.6 ms (595.7 MB/s) | Read 9.1 ms (762.9 MB/s)
+  ASOF Sync (11 streams -> /cam/cam_0): 360 complete/360 master frames in 1.84 ms (7.6M msgs/s)
+
+[4] MINE SCENARIOS (1,000 episodes x 100 frames = 100,000 multimodal frames)
+  Single-thread: 2.07 ms | Parallel: 3.51 ms | Exact Parity: 100% (160 clips from 800 eps, 40 spatial-pruned)
+  Exporters    : Arrow IPC=36 KB | LeRobot v3 eps=160 | WebDataset TAR=761 KB (5.67 ms total)
+=============================================================================
+=== BENCH 3: POST-QUANTUM FIPS 203 ML-KEM-768 + X25519 + TAE3 SUITE 6 + PROOFS ===
+
+TrajectDB v1.9.0 Track 3 — Post-Quantum Hybrid Crypto & Verifiable Proofs Benchmark
+Detected CPU threads: 32
+
+==========================================================================================
+1. Pure-Rust NIST FIPS 203 ML-KEM-768 Primitive Latency & Throughput (32 threads)
+==========================================================================================
+  C2SP/CCTV 10,000-vector FIPS 203 ML-KEM-768 KAT: VERIFIED (8a518cc63da366322a8e7a818c7a0d63483cb3528d34a4cf42f35d5ad73f22fc) in 1363.1 ms
+
+Operation                            1T Latency      1T ops/sec         MT ops/sec
+----------------------------------------------------------------------------------
+ML-KEM-768 KeyGen (raw)                41.03 us           24375             472699
+ML-KEM-768 Encaps (raw ek)             40.96 us           24417             464214
+ML-KEM-768 Decaps (raw dk)             48.64 us           20561             393329
+ML-KEM-768 Encaps (cached A_hat)       22.23 us           44985             872843
+ML-KEM-768 Decaps (cached A_hat)       32.69 us           30592             587261
+
+==========================================================================================
+2. Pure-Rust RFC 7748 X25519 Montgomery Ladder Latency & Throughput (32 threads)
+==========================================================================================
+Operation                            1T Latency      1T ops/sec         MT ops/sec
+----------------------------------------------------------------------------------
+X25519 KeyGen (basepoint mul)          50.69 us           19726             338988
+X25519 Diffie-Hellman (ladder)         49.89 us           20045             343377
+
+==========================================================================================
+3. TAE3 Suite 6 PQ_HYBRID_MLKEM768_XCHACHA20 Block Throughput (32 threads)
+==========================================================================================
+Suite / Path                      Block  1T Enc MB/s  1T Dec MB/s  MT Enc GB/s  MT Dec GB/s
+------------------------------------------------------------------------------------------
+PQ_HYBRID_MLKEM768_XCHACHA20     64 KiB        180.0        221.2         2.85         4.00
+XCHACHA20_POLY1305 (baseline)    64 KiB        282.8        323.5         5.18         5.81
+PQ_HYBRID_MLKEM768_XCHACHA20      1 MiB        300.3        309.2         5.52         5.55
+XCHACHA20_POLY1305 (baseline)     1 MiB        270.8        323.1         5.78         5.87
+  Envelope overhead: Suite 6 = 1,173 B (37B TAE3 hdr + 1,088B ML-KEM-768 ct + 32B X25519 epk + 16B Poly1305 tag)
+
+==========================================================================================
+4. Verifiable Merkle Inclusion Proofs (100,000 Traces) & Crypto-Erasure Receipts
+==========================================================================================
+  TraceMerkleTree::build (100,000 leaves):  96.12 ms (1040375 leaves/sec)
+  PROVE TRACE (17 siblings, 100k tree):     5.41 us/proof (184737 proofs/sec)
+  VERIFY PROOF (inclusion + hybrid MAC):    12.09 us/verify (82719 verifies/sec)
+  PROVE ERASURE (GDPR receipt issue):       2.32 us/receipt
+  VERIFY PROOF (GDPR receipt + audit tip):  2.26 us/verify
+
+=== BENCH 4: ZERO-COPY PYTORCH/JAX DLPACK v1.0 TRAINING FEEDER ===
+TrajectDB v1.9.0 Track 4 — Zero-Copy DLPack v1.0 Training Feeder Benchmark
+  RLVR workload: 100000 rollouts x 256 tokens (batch_size=256)
+  VLA  workload: 10000 robotics frames [24x24x3 RGB + 256x3 LiDAR + 32 proprio + 16x7 action] (batch_size=64)
+
+==========================================================================================================
+  RLVR Rollouts (100000 rollouts x 256 tokens, 221.2 MB raw tensors)
+==========================================================================================================
+Pipeline                                 |  batches/s |   rollouts/s |     GB/s |   avg us/b |   p99 us/b |     CRC32C
+------------------------------------------------------------------------------------------------------------------
+Zero-Copy ShmTensorRing + DLPack v1.0    |     9713.6 |      2484300 |     5.37 |       88.8 |      113.4 | 0xfe1288b9
+Zero-Copy ShmTensorRing + DLPack (CRC)   |     6081.9 |      1555473 |     3.36 |      163.8 |      190.3 | 0xfe1288b9
+Apache Arrow IPC Copy ETL                |     4331.2 |      1107732 |     2.39 |      230.2 |      284.5 | 0xfe1288b9
+Parquet / Arrow Copy ETL                 |     2419.4 |       618777 |     1.34 |      406.1 |      460.1 | 0xfe1288b9
+JSON / NDJSON ETL (serialize + parse)    |      163.4 |        41800 |     0.09 |     6118.2 |     6298.2 | 0xfe1288b9
+------------------------------------------------------------------------------------------------------------------
+  100% Bit-Exact Parity: PASS (all 5 pipelines CRC32C = 0xfe1288b9) | p50 DLPack = 88.0 us/batch
+  Zero-Copy ShmTensorRing + DLPack Speedup: 2.24x vs Arrow IPC | 4.01x vs Parquet/Arrow | 59.43x vs JSON/NDJSON
+
+==========================================================================================================
+  VLA / FSD Robotics Frames (10000 multimodal frames, 51.3 MB raw tensors)
+==========================================================================================================
+Pipeline                                 |  batches/s |     frames/s |     GB/s |   avg us/b |   p99 us/b |     CRC32C
+------------------------------------------------------------------------------------------------------------------
+Zero-Copy ShmTensorRing + DLPack v1.0    |    20306.8 |      1293425 |     6.48 |       48.7 |       66.0 | 0x3c665aaf
+Zero-Copy ShmTensorRing + DLPack (CRC)   |    11379.2 |       724789 |     3.63 |       87.5 |      108.6 | 0x3c665aaf
+Apache Arrow IPC Copy ETL                |     6634.5 |       422581 |     2.12 |      150.0 |      210.2 | 0x3c665aaf
+Parquet / Arrow Copy ETL                 |     3656.5 |       232901 |     1.17 |      267.6 |      338.4 | 0x3c665aaf
+JSON / NDJSON ETL (serialize + parse)    |       86.9 |         5536 |     0.03 |    11506.1 |    11659.4 | 0x3c665aaf
+------------------------------------------------------------------------------------------------------------------
+  100% Bit-Exact Parity: PASS (all 5 pipelines CRC32C = 0x3c665aaf) | p50 DLPack = 47.1 us/batch
+  Zero-Copy ShmTensorRing + DLPack Speedup: 3.06x vs Arrow IPC | 5.55x vs Parquet/Arrow | 233.66x vs JSON/NDJSON
+=== BENCH 5: TESLA SHADOW-MODE EDGE FLIGHT-DATA-RECORDER ===
+==========================================================================================
+TrajectDB v1.9.0 Track 5 — Edge Flight-Data-Recorder & Fleet Shadow-Mode Trigger Benchmark
+Stream: 8-Cam (30Hz x 8) + LiDAR (10Hz) + CAN (100Hz) + IMU (1kHz) + Shadow Policy (10Hz)
+==========================================================================================
+
+[1] Steady-State Ring Ingest + Inline Fleet Trigger Evaluation (100000 frames)
+    Elapsed:           14.20 ms (0.14 us/frame)
+    Ingest throughput: 7040583 frames/s (5605.7 MiB/s raw sensor stream)
+    Ring RAM ceiling:  64.00 MiB peak / 64.00 MiB cap (evicted 25627 byte, 0 duration)
+
+[2] Live Shadow-Mode & Safety Trigger Stream (100000 frames + XChaCha20-Poly1305 Sealing)
+    End-to-end time:   76.89 ms (1300509 frames/s, 0.77 us/frame)
+    Triggers fired:    4 (merged: 1) -> 3 encrypted TDFR v1 clips frozen
+    Continuous stream: 79.62 MiB raw  ->  Uploaded encrypted clips: 3.47 MiB sealed
+    Bandwidth savings: 95.64% saved (22.9x reduction vs continuous cloud upload!)
+    Priority upload:   LTE P0 batch = 1 clips (0.92 MiB), Wi-Fi remaining = 2 clips (2.56 MiB)
+
+[3] Clip Freeze + XChaCha20-Poly1305 Encryption & Decryption Throughput (clip = 4111 frames, 3.27 MiB raw)

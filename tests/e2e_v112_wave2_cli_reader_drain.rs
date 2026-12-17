@@ -15,19 +15,35 @@
 //! 3. Live ClickHouse HTTP `?database=analytics` & `X-ClickHouse-Database: analytics` -> `SELECT currentDatabase()`
 //!    and DB-scoped `CREATE TABLE` / `system.tables` end-to-end through the real `trajectdb` binary!
 
-use std::collections::{BTreeMap, HashMap};
 use std::fs;
-use std::io::{BufReader, BufWriter, Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::Command;
+
+use trajectdb::model::ids::SpanId;
+
+// Tests 2 and 3 are Unix-only (`#[cfg(unix)]` below), so the helpers and imports that only they
+// use are too. Test 1 runs on every target.
+#[cfg(unix)]
+use std::collections::{BTreeMap, HashMap};
+#[cfg(unix)]
+use std::io::{BufReader, BufWriter, Read, Write};
+#[cfg(unix)]
+use std::net::{SocketAddr, TcpListener, TcpStream};
+#[cfg(unix)]
+use std::process::{Child, Stdio};
+#[cfg(unix)]
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+#[cfg(unix)]
 use std::sync::{Arc, Mutex};
+#[cfg(unix)]
 use std::thread;
+#[cfg(unix)]
 use std::time::{Duration, Instant};
 
+#[cfg(unix)]
 use trajectdb::codec::json::{self, JsonValue};
-use trajectdb::model::ids::{SpanId, TraceId};
+#[cfg(unix)]
+use trajectdb::model::ids::TraceId;
 
 const TRAJECTDB_BIN: &str = env!("CARGO_BIN_EXE_trajectdb");
 
@@ -68,11 +84,13 @@ impl Drop for TempDirGuard {
     }
 }
 
+#[cfg(unix)]
 struct ChildGuard {
     name: &'static str,
     child: Option<Child>,
 }
 
+#[cfg(unix)]
 impl ChildGuard {
     fn spawn(name: &'static str, mut cmd: Command) -> Self {
         let child = cmd
@@ -152,6 +170,7 @@ impl ChildGuard {
     }
 }
 
+#[cfg(unix)]
 impl Drop for ChildGuard {
     fn drop(&mut self) {
         if let Some(mut c) = self.child.take() {
@@ -161,17 +180,20 @@ impl Drop for ChildGuard {
     }
 }
 
+#[cfg(unix)]
 fn free_port() -> u16 {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
     listener.local_addr().expect("local_addr").port()
 }
 
+#[cfg(unix)]
 struct HttpResp {
     status: u16,
     headers: HashMap<String, String>,
     body: String,
 }
 
+#[cfg(unix)]
 fn try_http_req(
     addr: &str,
     method: &str,
@@ -234,6 +256,7 @@ fn try_http_req(
     })
 }
 
+#[cfg(unix)]
 fn decode_chunked_body(mut data: &[u8]) -> Result<Vec<u8>, String> {
     let mut out = Vec::new();
     while let Some(pos) = data.windows(2).position(|w| w == b"\r\n") {
@@ -256,6 +279,7 @@ fn decode_chunked_body(mut data: &[u8]) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
+#[cfg(unix)]
 fn http_req(
     addr: &str,
     method: &str,
@@ -267,6 +291,7 @@ fn http_req(
         .unwrap_or_else(|e| panic!("HTTP {method} {addr}{path} failed: {e}"))
 }
 
+#[cfg(unix)]
 fn wait_until<F>(timeout: Duration, desc: &str, mut cond: F)
 where
     F: FnMut() -> bool,
@@ -281,6 +306,7 @@ where
     panic!("timed out after {:?} waiting for: {desc}", timeout);
 }
 
+#[cfg(unix)]
 fn parse_prom_counter(metrics_text: &str, metric_name: &str) -> u64 {
     for line in metrics_text.lines() {
         let t = line.trim();
@@ -297,6 +323,7 @@ fn parse_prom_counter(metrics_text: &str, metric_name: &str) -> u64 {
     0
 }
 
+#[cfg(unix)]
 fn query_single_i64(addr: &str, sql: &str, headers: &[(&str, &str)]) -> Result<i64, String> {
     let mut payload = BTreeMap::new();
     payload.insert("query".into(), JsonValue::String(sql.to_string()));
@@ -335,6 +362,7 @@ fn query_single_i64(addr: &str, sql: &str, headers: &[(&str, &str)]) -> Result<i
     }
 }
 
+#[cfg(unix)]
 fn collect_files_with_ext(root: &Path, exts: &[&str], out: &mut Vec<PathBuf>) {
     let Ok(entries) = fs::read_dir(root) else {
         return;
@@ -353,6 +381,7 @@ fn collect_files_with_ext(root: &Path, exts: &[&str], out: &mut Vec<PathBuf>) {
 
 // ── Minimal Pure-Rust ClickHouse Native TCP Client Helper ────────────────────────────────────────
 
+#[cfg(unix)]
 fn write_varint<W: Write>(w: &mut W, mut v: u64) -> std::io::Result<()> {
     loop {
         let mut b = (v & 0x7F) as u8;
@@ -367,6 +396,7 @@ fn write_varint<W: Write>(w: &mut W, mut v: u64) -> std::io::Result<()> {
     }
 }
 
+#[cfg(unix)]
 fn read_varint<R: Read>(r: &mut R) -> std::io::Result<u64> {
     let mut out = 0u64;
     let mut shift = 0u32;
@@ -381,11 +411,13 @@ fn read_varint<R: Read>(r: &mut R) -> std::io::Result<u64> {
     }
 }
 
+#[cfg(unix)]
 fn write_ch_str<W: Write>(w: &mut W, s: &str) -> std::io::Result<()> {
     write_varint(w, s.len() as u64)?;
     w.write_all(s.as_bytes())
 }
 
+#[cfg(unix)]
 fn read_ch_str<R: Read>(r: &mut R) -> std::io::Result<String> {
     let len = read_varint(r)? as usize;
     let mut buf = vec![0u8; len];
@@ -393,6 +425,7 @@ fn read_ch_str<R: Read>(r: &mut R) -> std::io::Result<String> {
     Ok(String::from_utf8_lossy(&buf).to_string())
 }
 
+#[cfg(unix)]
 fn ch_tcp_select_rows(addr: SocketAddr, sql: &str) -> Result<Vec<Vec<String>>, (i32, String)> {
     let stream = TcpStream::connect_timeout(&addr, Duration::from_secs(5))
         .map_err(|e| (-1, format!("connect failed: {e}")))?;
@@ -540,6 +573,7 @@ fn ch_tcp_select_rows(addr: SocketAddr, sql: &str) -> Result<Vec<Vec<String>>, (
     Ok(all_rows)
 }
 
+#[cfg(unix)]
 fn read_ch_exception<R: Read>(r: &mut R) -> (i32, String) {
     let mut cbuf = [0u8; 4];
     r.read_exact(&mut cbuf).unwrap();
@@ -555,6 +589,7 @@ fn read_ch_exception<R: Read>(r: &mut R) -> (i32, String) {
     (code, msg)
 }
 
+#[cfg(unix)]
 fn read_ch_block_rows<R: Read>(r: &mut R, rev: u64) -> Vec<Vec<String>> {
     if rev >= 50264 {
         let _tbl = read_ch_str(r).unwrap();
@@ -604,6 +639,7 @@ fn read_ch_block_rows<R: Read>(r: &mut R, rev: u64) -> Vec<Vec<String>> {
     rows
 }
 
+#[cfg(unix)]
 fn decode_ch_col_strings<R: Read>(r: &mut R, ty: &str, n_rows: usize) -> Vec<String> {
     if let Some(inner) = ty.strip_prefix("Nullable(").and_then(|s| s.strip_suffix(')')) {
         let mut nulls = vec![0u8; n_rows];
@@ -672,6 +708,7 @@ fn decode_ch_col_strings<R: Read>(r: &mut R, ty: &str, n_rows: usize) -> Vec<Str
 
 // ── Minimal Pure-Rust PGwire v3.0 SimpleQuery Client Helper ──────────────────────────────────────
 
+#[cfg(unix)]
 fn pgwire_simple_query(addr: SocketAddr, sql: &str) -> Vec<Vec<String>> {
     let mut s = TcpStream::connect_timeout(&addr, Duration::from_secs(5)).expect("pg connect");
     s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();

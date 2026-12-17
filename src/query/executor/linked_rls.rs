@@ -2,7 +2,7 @@
 //! foreign spans too; a tenant predicate is only a pruning hint for discovery.
 
 use super::*;
-use crate::storage::stateless_ingest::StatelessSegmentMeta;
+use crate::storage::stateless_ingest::{StatelessSegmentMeta, span_memory_bytes};
 
 // Reserve room for hash table slack and control bytes as well as owned strings.
 fn key_bytes(key: &SpanLwwKey) -> usize {
@@ -230,6 +230,10 @@ impl<'a> Snapshot<'a> {
             // Confirmation may read a shredded-attribute directory. Do not do
             // even that I/O for a segment excluded by the trace Bloom filter.
             if matches!(scope, Scope::Traces(_)) {
+                // TRA-80: a legacy trace Bloom is trusted only after its file CRC.
+                for seg in &local {
+                    seg.verify_legacy_crc_before_prune()?;
+                }
                 local.retain(|seg| scope.segment(seg, policies));
             }
             lww = confirm_lww_active(&local, &mem);
@@ -274,15 +278,18 @@ impl<'a> Snapshot<'a> {
             if !scope.segment(seg, self.policies) {
                 return Ok(());
             }
-            let mut batch = |rows: Vec<Span>| -> Result<bool> {
-                self.qctx.check()?;
-                for mut sp in rows {
-                    if scope.accepts(&sp) {
-                        if self.db.is_stateless_s3() {
-                            crate::engine::restore_stateless_inline_payloads(&mut sp);
-                        }
-                        accept(order, &sp)?;
+            // Decode one row at a time with the streaming reader. The compressed
+            // frame, its decompressed size and each decoded span count against the
+            // query budget while in use and are released on every exit.
+            let mut row = |_: usize, mut sp: Span| -> Result<bool> {
+                if scope.accepts(&sp) {
+                    let mut payload = QueryScratch::new(self.qctx);
+                    if self.db.is_stateless_s3() {
+                        let before = span_memory_bytes(&sp);
+                        crate::engine::restore_stateless_inline_payloads(&mut sp);
+                        payload.reserve(span_memory_bytes(&sp).saturating_sub(before))?;
                     }
+                    accept(order, &sp)?;
                 }
                 Ok(true)
             };
@@ -307,12 +314,15 @@ impl<'a> Snapshot<'a> {
                     let end = start.checked_add(count)
                         .filter(|&n| n <= seg.zonemap.row_count)
                         .ok_or_else(|| DbError::Corruption("invalid trace index range".into()))?;
-                    // A single trace can itself span many remote row groups. Bound
-                    // scratch space and check cancellation between range reads.
-                    for lo in (start as usize..end as usize).step_by(1024) {
-                        self.qctx.check()?;
-                        batch(seg.read_span_range(lo, lo.saturating_add(1024).min(end as usize))?)?;
-                    }
+                    // A single trace can itself span many remote row groups. The
+                    // reader charges one group at a time and checks cancellation
+                    // between groups and rows.
+                    seg.visit_query_rows(
+                        self.qctx,
+                        (None, None),
+                        Some(start as usize..end as usize),
+                        &mut row,
+                    )?;
                 }
                 scanned += usize::from(matched);
             } else if let Scope::Traces(ids) = scope
@@ -327,9 +337,11 @@ impl<'a> Snapshot<'a> {
                     return Ok(());
                 }
                 let groups = seg.read_row_group_dir()?;
-                self.qctx.reserve_memory(groups.len())?;
+                let mut flags_scratch = QueryScratch::new(self.qctx);
+                flags_scratch.reserve(groups.len())?;
                 let mut needed = vec![false; groups.len()];
                 for &(_, start, count) in ranges {
+                    self.qctx.check()?;
                     let end = start.checked_add(count)
                         .filter(|&n| n <= seg.zonemap.row_count)
                         .ok_or_else(|| DbError::Corruption("invalid trace index range".into()))?;
@@ -342,29 +354,35 @@ impl<'a> Snapshot<'a> {
                     }
                 }
                 scanned += 1;
-                for (g, read) in groups.iter().zip(needed) {
-                    if read {
-                        self.qctx.check()?;
-                        batch(seg.read_row_group(g.rg_idx)?)?;
-                    }
-                }
-                self.qctx.release_memory(groups.len());
+                // The reader calls the predicate once per directory entry, in order.
+                let mut flags = needed.into_iter();
+                seg.visit_query_rows_matching(
+                    self.qctx,
+                    (None, None),
+                    None,
+                    |_| flags.next().unwrap_or(true),
+                    row,
+                )?;
             } else {
                 scanned += 1;
-                seg.for_each_row_group_filtered(
+                seg.visit_query_rows_matching(
+                    self.qctx,
+                    (None, None),
+                    None,
                     |rg| match scope {
                         Scope::Traces(ids) if ids.len() <= 4096 => ids.iter().any(|id| {
                             *id >= rg.min_trace_id && *id <= rg.max_trace_id
                         }),
                         _ => true,
                     },
-                    batch,
+                    row,
                 )?;
             }
             Ok(())
         };
         if let Some(engine) = self.db.stateless_s3() {
             let mut seen = HashSet::new();
+            let mut metadata = QueryScratch::new(self.qctx);
             for (i, meta) in self.remote.iter().enumerate() {
                 self.qctx.check()?;
                 // A complete source needs no Bloom probes on recheck. Still mark
@@ -372,7 +390,14 @@ impl<'a> Snapshot<'a> {
                 let complete = skip(i as u64);
                 if !complete {
                     match scope {
-                        Scope::Traces(ids) if !meta.may_contain_any_trace(ids.iter()) => continue,
+                        Scope::Traces(ids) => {
+                            // Probing decodes the manifest's inline Bloom filter.
+                            let mut probe = QueryScratch::new(self.qctx);
+                            probe.reserve(meta.trace_bloom_b64.as_ref().map_or(0, String::len))?;
+                            if !meta.may_contain_any_trace(ids.iter()) {
+                                continue;
+                            }
+                        }
                         Scope::Experiments(ids) if !meta.experiments.is_empty()
                             && !meta.experiments.iter().any(|id| ids.contains(id.as_str())) => continue,
                         _ => {}
@@ -381,18 +406,20 @@ impl<'a> Snapshot<'a> {
                 if !seen.insert(meta.object_key.as_str()) {
                     continue;
                 }
-                self.qctx.reserve_memory(48)?;
+                metadata.reserve(48)?;
                 if !complete {
                     let seg = engine.reader().open_remote_segment(meta)?;
                     self.qctx.check()?;
                     segment(seg.as_ref(), i as u64)?;
                 }
             }
-            self.qctx.release_memory(48 * seen.len());
         } else {
             for seg in &self.local {
                 self.qctx.check()?;
                 if !skip(seg.zonemap.segment_id) {
+                    // TRA-80: the trace and tenant Bloom prunes in `segment` trust a legacy
+                    // segment only after its whole-file CRC.
+                    seg.verify_legacy_crc_before_prune()?;
                     segment(seg.as_ref(), seg.zonemap.segment_id)?;
                 }
             }
@@ -438,7 +465,8 @@ impl<'a> Snapshot<'a> {
             return Ok(0);
         }
         let mut winners = HashMap::<SpanLwwKey, ((u64, bool, u64), Option<T>)>::new();
-        let mut charged = 0;
+        // Released on every exit, including a budget or cancellation error.
+        let mut scratch = QueryScratch::new(self.qctx);
         let scanned = self.visit(Scope::Traces(ids), |order, sp| {
             let (rank, live) = self.rank(order, sp);
             let value = || live.then(|| project(sp));
@@ -450,19 +478,20 @@ impl<'a> Snapshot<'a> {
                 }
                 std::collections::hash_map::Entry::Vacant(e) => {
                     let bytes = key_bytes(e.key()) + 64 + 2 * std::mem::size_of::<Option<T>>();
-                    self.qctx.reserve_memory(bytes)?;
-                    charged += bytes;
+                    scratch.reserve(bytes)?;
                     e.insert((rank, value()));
                 }
             }
             Ok(())
         })?;
-        for (_, value) in winners.into_values() {
+        for (i, (_, value)) in winners.into_values().enumerate() {
+            if i.is_multiple_of(1024) {
+                self.qctx.check()?;
+            }
             if let Some(value) = value {
                 emit(value)?;
             }
         }
-        self.qctx.release_memory(charged);
         Ok(scanned)
     }
 
@@ -658,20 +687,25 @@ pub(super) fn retain_visible(
     }
     // Borrow the requested keys from the source. None means unseen; false for a
     // trace is sticky, whereas an exact span or experiment needs one visible hit.
+    // The scratch reservation is released on every exit, including errors.
+    let mut scratch = QueryScratch::new(qctx);
     let mut links = HashMap::new();
     let mut states = Vec::<Option<bool>>::new();
     let mut traces = HashSet::new();
     let mut experiments = HashSet::new();
     let mut need_span = false;
-    for row in rows.iter() {
+    for (i, row) in rows.iter().enumerate() {
+        if i.is_multiple_of(1024) {
+            qctx.check()?;
+        }
         let Some((id, sid)) = link(row, column) else { continue };
         if let std::collections::hash_map::Entry::Vacant(e) = links.entry((id.as_bytes(), sid.as_bytes())) {
-            qctx.reserve_memory(96)?;
+            scratch.reserve(96)?;
             e.insert(states.len());
             states.push(None);
             need_span |= !sid.is_empty();
             if column == "experiment_id" {
-                qctx.reserve_memory(48)?;
+                scratch.reserve(48)?;
                 experiments.insert(id);
             } else {
                 let tid = if id.len() == 32 && !id.starts_with('+')
@@ -681,7 +715,10 @@ pub(super) fn retain_visible(
                 } else {
                     TraceId::parse_flexible(id)?
                 };
-                add_trace(&mut traces, tid, qctx)?;
+                if !traces.contains(&tid) {
+                    scratch.reserve(48)?;
+                    traces.insert(tid);
+                }
             }
         }
     }
@@ -743,19 +780,20 @@ pub(super) fn retain_visible(
     plan.segments_total = snapshot.total;
     plan.segments_scanned = scanned;
     plan.segments_pruned = plan.segments_total.saturating_sub(scanned);
-    qctx.reserve_memory(rows.len())?;
+    scratch.reserve(rows.len())?;
     let mut keep = Vec::with_capacity(rows.len());
-    for row in rows.iter() {
+    for (n, row) in rows.iter().enumerate() {
+        if n.is_multiple_of(1024) {
+            qctx.check()?;
+        }
         keep.push(link(row, column).is_some_and(|(id, sid)| {
             lookup(id.as_bytes(), sid.as_bytes()).is_some_and(|i| states[i] == Some(true))
         }));
     }
-    let bytes = rows.len() + 96 * links.len() + 48 * (traces.len() + experiments.len());
     drop(links);
     drop(experiments);
     let mut keep = keep.into_iter();
     rows.retain(|_| keep.next().unwrap_or(false));
-    qctx.release_memory(bytes);
     Ok(())
 }
 

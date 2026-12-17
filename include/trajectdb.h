@@ -37,6 +37,10 @@ void trajectdb_free_string(char *ptr);
  * - `"*.tdb"`      -> portable bundle limited to 16 GiB uncompressed, including paths and entry headers
  * - any directory  -> full multi-segment native TrajectDB directory
  *
+ * A native .tdb handle owns its bundle until close or process exit. On reopen,
+ * the library recovers a single fully unpacked native workspace.
+ * Multiple workspaces or an unverified legacy workspace produce an error
+ * naming the retained paths. Preserve them and the bundle for inspection.
  * Returns NULL on failure (check `trajectdb_last_error()`).
  */
 TrajectDbHandle *trajectdb_open(const char *path);

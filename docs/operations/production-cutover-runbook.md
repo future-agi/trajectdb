@@ -103,7 +103,7 @@ Keep a persistent `--out-dir` for this deployment across all stages. The CLI can
 
 Once dual-write stops, ClickHouse misses new writes. Switching reads back would hide those records. Freeze or capture new writes, restore ClickHouse write access, backfill the gap and verify parity up to a common cutoff before changing routing. Restarting dual-write alone does not repair the gap.
 
-The CLI checks `phase4_cutover_trajectdb-only.json` before planning or executing rollback. An `EXECUTE` record blocks both by default, including an interrupted attempt, because the plan precedes the Kubernetes update. A preview writes a separate `.dry-run.json` file. Legacy `DRY_RUN` records do not block rollback.
+The CLI checks `phase4_cutover_trajectdb-only.json` before planning or executing rollback. An `EXECUTE` record blocks both by default, including an interrupted attempt, because the plan precedes the Kubernetes update. A preview writes `phase4_cutover_<stage>.dry-run.json` instead, so it never replaces an `EXECUTE` record. Legacy `DRY_RUN` records do not block rollback. A record the CLI cannot read, or one without a `DRY_RUN` or `EXECUTE` mode, blocks rollback even with `--allow-post-trajectdb-only-rollback`. Inspect and repair it first. The CLI accepts that flag only with `--stage rollback`, rejects abbreviations of it and records it in the rollback plan.
 
 ## Rollback
 
@@ -115,7 +115,7 @@ After the rollback window, confirm that restored backups are queryable and that 
 
 ## Limits
 
-A cutoff is an event-time filter, not a cross-database snapshot. The [benchmark cutover helper](https://github.com/future-agi/trajectdb/blob/main/benchmarks/prod_10k_suite/cutover_pipeline.py) patches the application Deployment named by `--k8s-deployment`; its default is a placeholder. Its routing and environment settings are application-specific. Preserve the original persistent `--out-dir`. After Phase 4 reaches `trajectdb-only`, ClickHouse misses new writes. Backfill and verify that interval before routing reads back. Rollback requires `--allow-stale-clickhouse` after that stage. The flag records acknowledgement of the risk and does not repair missing data.
+A cutoff is an event-time filter, not a cross-database snapshot. The [benchmark cutover helper](https://github.com/future-agi/trajectdb/blob/main/benchmarks/prod_10k_suite/cutover_pipeline.py) patches the application Deployment named by `--k8s-deployment`; its default is a placeholder. Its routing and environment settings are application-specific. Preserve the original persistent `--out-dir`. After Phase 4 reaches `trajectdb-only`, ClickHouse misses new writes. Backfill and verify that interval before routing reads back. After an executed `trajectdb-only` stage, rollback requires `--allow-post-trajectdb-only-rollback`. The flag only overrides the refusal. It does not repair missing data.
 
 ## Not supported
 

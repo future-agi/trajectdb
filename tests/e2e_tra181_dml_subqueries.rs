@@ -878,3 +878,193 @@ fn tra181_nested_unqualified_derived_observations_service_name_oracle_and_defaul
         "denied table must return permission denied for both real and fake cols: real={e_real}, fake={e_fake}"
     );
 }
+
+#[test]
+fn tra181_json_path_and_attributes_outer_refs_fail_closed() {
+    let tmp = TempDirGuard::new("tra181_json_attr");
+    let db = TrajectDb::open(DbConfig::new(&tmp.0)).unwrap();
+
+    // 1. `ev.meta->'x'` (a JSON path on the DML target) inside a derived table is an outer
+    //    reference: it must be rejected as correlated, not run as an empty NOT IN set.
+    db.query("CREATE TABLE ev (k Int64, meta String) ENGINE = MergeTree ORDER BY k")
+        .unwrap();
+    db.query("INSERT INTO ev VALUES (1, 'm1'), (2, 'm2')").unwrap();
+    db.query("CREATE TABLE a (k2 Int64) ENGINE = MergeTree ORDER BY k2")
+        .unwrap();
+    db.query("INSERT INTO a VALUES (1)").unwrap();
+    let e_json = db
+        .query("DELETE FROM ev WHERE k NOT IN (SELECT kk FROM (SELECT k2 AS kk FROM a WHERE a.k2 = ev.meta->'x') d)")
+        .expect_err("JSON path on the DML target inside a derived table must be rejected as correlated");
+    assert!(
+        e_json.to_string().to_ascii_lowercase().contains("correlated"),
+        "unexpected derived-table JSON path error: {e_json}"
+    );
+    assert_eq!(col_ints(&db, "SELECT k FROM ev ORDER BY k"), vec![1, 2]);
+
+    // 2. `attributes.tag` in a subquery over a table with no `attributes` column can only reach
+    //    the outer span row: it must be rejected as correlated and delete no span.
+    let mut sp_gone = mk_span("u1", "attr_gone", 1_000);
+    sp_gone
+        .attributes
+        .insert("tag".into(), JsonValue::String("gone".into()));
+    let mut sp_gone2 = mk_span("u2", "attr_gone2", 2_000);
+    sp_gone2
+        .attributes
+        .insert("tag".into(), JsonValue::String("gone2".into()));
+    let mut sp_keep = mk_span("u3", "attr_keep", 3_000);
+    sp_keep
+        .attributes
+        .insert("tag".into(), JsonValue::String("keep".into()));
+    let keep_tid = sp_keep.trace_id.to_hex();
+    db.ingest_spans(vec![sp_gone, sp_gone2, sp_keep]).unwrap();
+    db.flush().unwrap();
+    db.query("CREATE TABLE lbl (trace_id String, tag String) ENGINE = MergeTree ORDER BY trace_id")
+        .unwrap();
+    db.query(&format!("INSERT INTO lbl VALUES ('{keep_tid}', 'keep')"))
+        .unwrap();
+    let e_attr = db
+        .query("DELETE FROM spans WHERE trace_id NOT IN (SELECT trace_id FROM lbl WHERE lbl.tag = attributes.tag)")
+        .expect_err("attributes.<key> with no in-scope attributes column must be rejected as correlated");
+    assert!(
+        e_attr.to_string().to_ascii_lowercase().contains("correlated"),
+        "unexpected attributes error: {e_attr}"
+    );
+    assert_eq!(
+        col_strings(&db, "SELECT name FROM spans ORDER BY name"),
+        vec!["attr_gone", "attr_gone2", "attr_keep"],
+        "a rejected DELETE must leave every span"
+    );
+
+    // 3. Positive controls: `attributes.<key>` and `attributes->'key'` against `FROM spans` bind
+    //    to the subquery's own span row, so these stay uncorrelated and run.
+    db.query("DELETE FROM spans WHERE trace_id IN (SELECT trace_id FROM spans WHERE attributes.tag = 'gone')")
+        .unwrap();
+    assert_eq!(
+        col_strings(&db, "SELECT name FROM spans ORDER BY name"),
+        vec!["attr_gone2", "attr_keep"]
+    );
+    db.query("DELETE FROM spans WHERE trace_id IN (SELECT trace_id FROM spans WHERE attributes->'tag' = 'gone2')")
+        .unwrap();
+    assert_eq!(
+        col_strings(&db, "SELECT name FROM spans ORDER BY name"),
+        vec!["attr_keep"]
+    );
+}
+
+/// Trace rows carry the merged span `attributes`, so a subquery over `traces` that reads
+/// `attributes->'k'` or `attributes.k` reads its own trace row. It is uncorrelated and must run
+/// for a custom-table target and for `spans`, not be rejected as correlated.
+#[test]
+fn tra181_traces_subquery_reading_attributes_is_not_rejected() {
+    let tmp = TempDirGuard::new("tra181_traces_attr");
+    let db = TrajectDb::open(DbConfig::new(&tmp.0)).unwrap();
+    let mut gone = mk_span("u1", "trace_attr_gone", 1_000);
+    gone.attributes
+        .insert("tag".into(), JsonValue::String("gone".into()));
+    let mut keep = mk_span("u2", "trace_attr_keep", 2_000);
+    keep.attributes
+        .insert("tag".into(), JsonValue::String("keep".into()));
+    let gone_tid = gone.trace_id.to_hex();
+    let keep_tid = keep.trace_id.to_hex();
+    db.ingest_spans(vec![gone, keep]).unwrap();
+    db.flush().unwrap();
+    db.query("CREATE TABLE lbl_tr (trace_id String, note String) ENGINE = MergeTree ORDER BY trace_id")
+        .unwrap();
+    db.query(&format!(
+        "INSERT INTO lbl_tr VALUES ('{gone_tid}', 'g'), ('{keep_tid}', 'k')"
+    ))
+    .unwrap();
+
+    // 1. `attributes->'tag'` over traces, custom-table target (which has no `attributes`).
+    db.query("DELETE FROM lbl_tr WHERE trace_id IN (SELECT trace_id FROM traces WHERE attributes->'tag' = 'gone')")
+        .unwrap_or_else(|e| panic!("traces subquery reading attributes->'tag' must run: {e}"));
+    assert_eq!(col_strings(&db, "SELECT note FROM lbl_tr ORDER BY note"), vec!["k"]);
+
+    // 2. `attributes.tag` over traces: not rejected, and it deletes exactly the rows whose trace
+    //    the same traces filter selects.
+    let count = |sql: &str| {
+        db.query(sql)
+            .unwrap_or_else(|e| panic!("SQL failed: {sql}: {e}"))
+            .rows[0][0]
+            .as_i64()
+            .unwrap_or_else(|| panic!("expected a count from {sql}"))
+    };
+    let selected = count("SELECT count() FROM traces WHERE attributes.tag = 'keep'");
+    let res = db
+        .query("DELETE FROM lbl_tr WHERE trace_id IN (SELECT trace_id FROM traces WHERE attributes.tag = 'keep')")
+        .unwrap_or_else(|e| panic!("traces subquery reading attributes.tag must run: {e}"));
+    assert_eq!(
+        res.rows[0][1].as_i64(),
+        Some(selected),
+        "affected rows must match the traces filter"
+    );
+    assert_eq!(count("SELECT count() FROM lbl_tr"), 1 - selected);
+
+    // 3. `attributes->'tag'` over traces with `spans` as the target.
+    db.query("DELETE FROM spans WHERE trace_id IN (SELECT trace_id FROM traces WHERE attributes->'tag' = 'gone')")
+        .unwrap_or_else(|e| panic!("traces subquery reading attributes->'tag' must run for spans: {e}"));
+    assert_eq!(
+        col_strings(&db, "SELECT name FROM spans ORDER BY name"),
+        vec!["trace_attr_keep"]
+    );
+}
+
+/// The live P0 shape: a self-referencing `DELETE FROM spans ... NOT IN (SELECT trace_id FROM
+/// spans WHERE user_id = 'u1')` deletes only the non-`u1` spans, memtable-only and flushed, in
+/// both the `NOT IN` and `NOT (... IN ...)` forms, and the deletion survives a reopen.
+#[test]
+fn tra181_self_referencing_spans_not_in_memtable_flushed_and_reopen() {
+    let forms = [
+        "DELETE FROM spans WHERE trace_id NOT IN (SELECT trace_id FROM spans WHERE user_id = 'u1')",
+        "DELETE FROM spans WHERE NOT (trace_id IN (SELECT trace_id FROM spans WHERE user_id = 'u1'))",
+    ];
+    let users = ["u0", "u1", "u2"];
+    let total = 30usize;
+    let kept = (0..total).filter(|i| i % 3 == 1).count();
+    for sql in forms {
+        for flushed in [false, true] {
+            let tmp = TempDirGuard::new("tra181_p0_self_ref");
+            {
+                let db = TrajectDb::open(DbConfig::new(&tmp.0)).unwrap();
+                let spans: Vec<Span> = (0..total)
+                    .map(|i| mk_span(users[i % 3], &format!("p0_{i}"), 1_000 + 10 * i as u64))
+                    .collect();
+                db.ingest_spans(spans).unwrap();
+                if flushed {
+                    db.flush().unwrap();
+                }
+                let select_cnt = db
+                    .query("SELECT trace_id FROM spans WHERE trace_id NOT IN (SELECT trace_id FROM spans WHERE user_id = 'u1')")
+                    .unwrap()
+                    .rows
+                    .len();
+                assert_eq!(select_cnt, total - kept, "SELECT parity (flushed={flushed})");
+                let res = db
+                    .query(sql)
+                    .unwrap_or_else(|e| panic!("{sql} failed (flushed={flushed}): {e}"));
+                assert_eq!(
+                    res.rows[0][1],
+                    JsonValue::Int(select_cnt as i64),
+                    "affected count must equal the same SELECT count: {sql} (flushed={flushed})"
+                );
+                let left = col_strings(&db, "SELECT user_id FROM spans");
+                assert_eq!(left.len(), kept, "{sql} (flushed={flushed}) must keep every u1 span");
+                assert!(
+                    left.iter().all(|u| u == "u1"),
+                    "{sql} (flushed={flushed}) left non-u1 spans: {left:?}"
+                );
+            }
+            let db = TrajectDb::open(DbConfig::new(&tmp.0)).unwrap();
+            let left = col_strings(&db, "SELECT user_id FROM spans");
+            assert_eq!(
+                left.len(),
+                kept,
+                "{sql} (flushed={flushed}): deletion must hold after reopen"
+            );
+            assert!(
+                left.iter().all(|u| u == "u1"),
+                "{sql} (flushed={flushed}): non-u1 spans came back after reopen: {left:?}"
+            );
+        }
+    }
+}

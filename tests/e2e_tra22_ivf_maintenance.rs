@@ -98,6 +98,74 @@ fn make_test_keyring() -> KeyRing {
     KeyRing::new(1, [0xA5u8; 32])
 }
 
+/// The build-before-install hook is process-global. Tests that install it hold this lock so
+/// they cannot replace each other's hook when the suite runs them on parallel threads.
+static IVF_BUILD_HOOK_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Local-disk object store whose writes or reads can be switched to fail.
+mod toggle_store {
+    use std::path::Path;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use trajectdb::error::{DbError, Result as DbResult};
+    use trajectdb::storage::object_store::{LocalFsObjectStore, ObjectStore};
+
+    pub struct ToggleColdStore {
+        inner: LocalFsObjectStore,
+        pub fail_put: AtomicBool,
+        pub fail_get: AtomicBool,
+    }
+
+    impl ToggleColdStore {
+        pub fn new(dir: &Path) -> Self {
+            Self {
+                inner: LocalFsObjectStore::new(dir).unwrap(),
+                fail_put: AtomicBool::new(false),
+                fail_get: AtomicBool::new(false),
+            }
+        }
+    }
+
+    impl ObjectStore for ToggleColdStore {
+        fn put(&self, key: &str, data: &[u8]) -> DbResult<()> {
+            if self.fail_put.load(Ordering::SeqCst) {
+                return Err(DbError::Storage("injected cold PUT failure".into()));
+            }
+            self.inner.put(key, data)
+        }
+        fn put_if_none_match(&self, key: &str, data: &[u8]) -> DbResult<bool> {
+            if self.fail_put.load(Ordering::SeqCst) {
+                return Err(DbError::Storage("injected cold PUT failure".into()));
+            }
+            self.inner.put_if_none_match(key, data)
+        }
+        fn get(&self, key: &str) -> DbResult<Vec<u8>> {
+            if self.fail_get.load(Ordering::SeqCst) {
+                return Err(DbError::Storage("injected cold GET failure".into()));
+            }
+            self.inner.get(key)
+        }
+        fn head_size(&self, key: &str) -> DbResult<Option<u64>> {
+            self.inner.head_size(key)
+        }
+        fn get_range(&self, key: &str, start: u64, end_inclusive: u64) -> DbResult<Vec<u8>> {
+            if self.fail_get.load(Ordering::SeqCst) {
+                return Err(DbError::Storage("injected cold GET range failure".into()));
+            }
+            self.inner.get_range(key, start, end_inclusive)
+        }
+        fn exists(&self, key: &str) -> DbResult<bool> {
+            self.inner.exists(key)
+        }
+        fn delete(&self, key: &str) -> DbResult<()> {
+            self.inner.delete(key)
+        }
+        fn list(&self, prefix: &str) -> DbResult<Vec<String>> {
+            self.inner.list(prefix)
+        }
+    }
+}
+
 #[test]
 fn tra22_crash_probe_restored_tivf_after_gdpr_whole_segment_and_sql_delete_vacuum() {
     let dim = 16;
@@ -986,6 +1054,9 @@ fn tra22_delete_between_unlocked_build_and_install_is_not_resurrected() {
             set_ivf_build_before_install_hook(None);
         }
     }
+    let _hook_lock = IVF_BUILD_HOOK_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
 
     let dim = 16;
     let victim_vec = unit_vec(dim, 0);
@@ -1239,4 +1310,298 @@ fn tra22_retention_expiry_writes_ivf_journal_and_excludes_expired_spans() {
     assert!(h_keep.iter().any(|h| h.span_id == keep_sid));
     let (h_adm, _) = db2.search_vector_ivf(&admin_vec, 10, 0, None).unwrap();
     assert!(h_adm.iter().any(|h| h.span_id == admin_sid));
+}
+
+/// A SQL DELETE journals its exclusions, then fails on the cold PUT before it removes any row,
+/// while `build_ivf_vector_index` is between its unlocked build and the install. The rollback
+/// must cover the build capture as well as the journal file. Otherwise the install masks the
+/// still-live vector and journals it as pending, and the next rebuild compacts it out.
+#[test]
+fn tra22_failed_delete_during_unlocked_build_keeps_live_vector() {
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use trajectdb::engine::set_ivf_build_before_install_hook;
+    use trajectdb::storage::object_store::ObjectStore;
+
+    struct HookGuard;
+    impl Drop for HookGuard {
+        fn drop(&mut self) {
+            set_ivf_build_before_install_hook(None);
+        }
+    }
+    let _hook_lock = IVF_BUILD_HOOK_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+
+    let dim = 16;
+    let victim_vec = unit_vec(dim, 0);
+    let keep_vec = unit_vec(dim, 1);
+    for prebuilt in [true, false] {
+        let dir = TempDirGuard::new(if prebuilt {
+            "failed_del_build_replace"
+        } else {
+            "failed_del_build_first"
+        });
+        let data_dir = dir.0.join("db");
+        fs::create_dir_all(&data_dir).unwrap();
+        let store = Arc::new(toggle_store::ToggleColdStore::new(&dir.0.join("obj")));
+        let dyn_store: Arc<dyn ObjectStore> = store.clone();
+        let mut cfg = DbConfig::new(&data_dir);
+        cfg.cold_store = Some(dyn_store);
+        cfg.object_store_primary = true;
+        cfg.object_store_prefix = "tra22_failed_del_build".into();
+        let db = Arc::new(TrajectDb::open(cfg).unwrap());
+
+        let victim_sid = SpanId::new_random();
+        let keep_sid = SpanId::new_random();
+        let t_victim = TraceId::new_random();
+        let t_keep = TraceId::new_random();
+        db.ingest_spans(vec![
+            make_span(t_victim, victim_sid, "u1", "cold_victim", victim_vec.clone(), 0),
+            make_span(t_keep, keep_sid, "u2", "cold_survivor", keep_vec.clone(), 0),
+        ])
+        .unwrap();
+        db.flush().unwrap();
+        let items = vec![
+            IvfVectorItem {
+                trace_id: t_victim,
+                span_id: victim_sid,
+                tenant_id: String::new(),
+                vector: victim_vec.clone(),
+            },
+            IvfVectorItem {
+                trace_id: t_keep,
+                span_id: keep_sid,
+                tenant_id: String::new(),
+                vector: keep_vec.clone(),
+            },
+        ];
+        let cfg_ivf = ivf_cfg(dim, IvfQuantBits::Bits1, None);
+        if prebuilt {
+            db.build_ivf_vector_index(&items, &cfg_ivf).unwrap();
+        }
+
+        // Fire once, and only for this data dir: run a DELETE whose cold PUT fails after its
+        // exclusion was journaled, between the unlocked build and the install.
+        let delete_err: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let hook_err = Arc::clone(&delete_err);
+        let fired = Arc::new(AtomicBool::new(false));
+        let hook_fired = Arc::clone(&fired);
+        let hook_db = Arc::downgrade(&db);
+        let hook_store = Arc::clone(&store);
+        let hook_dir = data_dir.clone();
+        let guard = HookGuard;
+        set_ivf_build_before_install_hook(Some(Arc::new(move |d: &Path| {
+            if d != hook_dir.as_path() || hook_fired.swap(true, Ordering::SeqCst) {
+                return;
+            }
+            if let Some(db) = hook_db.upgrade() {
+                hook_store.fail_put.store(true, Ordering::SeqCst);
+                let res = db.query("DELETE FROM spans WHERE name = 'cold_victim'");
+                hook_store.fail_put.store(false, Ordering::SeqCst);
+                let msg = match res {
+                    Ok(_) => "DELETE succeeded".to_string(),
+                    Err(e) => e.to_string(),
+                };
+                *hook_err.lock().unwrap_or_else(|e| e.into_inner()) = Some(msg);
+            }
+        })));
+        db.build_ivf_vector_index(&items, &cfg_ivf).unwrap();
+        drop(guard);
+        assert!(
+            fired.load(Ordering::SeqCst),
+            "prebuilt={prebuilt}: the DELETE must run inside the build window"
+        );
+        let msg = delete_err
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+            .unwrap_or_default();
+        assert!(
+            msg.contains("injected cold PUT failure"),
+            "prebuilt={prebuilt}: the DELETE must fail on the injected cold PUT, got: {msg}"
+        );
+
+        // The failed DELETE removed nothing, so nothing may be excluded.
+        assert_eq!(
+            db.query("SELECT count() FROM spans WHERE name = 'cold_victim'")
+                .unwrap()
+                .rows,
+            vec![vec![JsonValue::Int(1)]],
+            "prebuilt={prebuilt}: the failed DELETE must not remove the row"
+        );
+        assert!(
+            !data_dir.join("ivf_exclusions.bin").exists(),
+            "TRA-22 (prebuilt={prebuilt}): the install journaled the live vector of a DELETE that removed nothing"
+        );
+        let check = |when: &str| {
+            let summary = db
+                .ivf_vector_summary()
+                .unwrap()
+                .unwrap_or_else(|| panic!("prebuilt={prebuilt} ({when}): index must stay attached"));
+            assert_eq!(
+                summary.total_vectors, 2,
+                "prebuilt={prebuilt} ({when}): both live vectors must stay in the index"
+            );
+            let (hits, _) = db.search_vector_ivf(&victim_vec, 10, 0, None).unwrap();
+            assert!(
+                hits.iter().any(|h| h.span_id == victim_sid),
+                "TRA-22 (prebuilt={prebuilt}, {when}): live vector of a failed DELETE was excluded"
+            );
+            let (hits, _) = db.search_vector_ivf(&keep_vec, 10, 0, None).unwrap();
+            assert!(
+                hits.iter().any(|h| h.span_id == keep_sid),
+                "prebuilt={prebuilt} ({when}): surviving vector lost"
+            );
+        };
+        check("after install");
+        // A rebuild compacts every pending journal entry out of the `.tivf`.
+        db.rebuild_secondary_indexes().unwrap();
+        check("after rebuild");
+    }
+}
+
+/// A follower applying a replicated `GdprPurgeUser` reads every segment the purge may touch
+/// before it journals or deletes anything. When a segment cannot be read, the apply must fail,
+/// purge no row and journal no exclusion. A retry after the fault clears completes the purge.
+#[test]
+fn tra22_follower_gdpr_purge_user_read_failure_purges_nothing_and_journals_nothing() {
+    use std::sync::atomic::Ordering;
+    use trajectdb::storage::object_store::ObjectStore;
+    use trajectdb::storage::wal::{WalEntry, WalRecordType};
+
+    let dir = TempDirGuard::new("follower_gdpr_read_fault");
+    let data_dir = dir.0.join("db");
+    fs::create_dir_all(&data_dir).unwrap();
+    let store = Arc::new(toggle_store::ToggleColdStore::new(&dir.0.join("obj")));
+    let open = || {
+        let dyn_store: Arc<dyn ObjectStore> = store.clone();
+        let mut cfg = DbConfig::new(&data_dir);
+        cfg.cold_store = Some(dyn_store);
+        TrajectDb::open(cfg).unwrap()
+    };
+    let count = |db: &TrajectDb, user: &str| -> i64 {
+        db.query(&format!("SELECT count() FROM spans WHERE user_id = '{user}'"))
+            .unwrap()
+            .rows[0][0]
+            .as_i64()
+            .unwrap()
+    };
+
+    let dim = 16;
+    let victim_vec = unit_vec(dim, 0);
+    let keep_vec = unit_vec(dim, 1);
+    let admin_vec = unit_vec(dim, 2);
+    let victim_sids: HashSet<SpanId> = (0..2).map(|_| SpanId::new_random()).collect();
+    let keep_sid = SpanId::new_random();
+    let admin_sid = SpanId::new_random();
+    {
+        let db = open();
+        let t_victim = TraceId::new_random();
+        let t_keep = TraceId::new_random();
+        let mut spans = Vec::new();
+        let mut items = Vec::new();
+        for (i, sid) in victim_sids.iter().enumerate() {
+            spans.push(make_span(
+                t_victim,
+                *sid,
+                "u_victim",
+                &format!("victim_{i}"),
+                victim_vec.clone(),
+                i as u64,
+            ));
+            items.push(IvfVectorItem {
+                trace_id: t_victim,
+                span_id: *sid,
+                tenant_id: String::new(),
+                vector: victim_vec.clone(),
+            });
+        }
+        spans.push(make_span(t_keep, keep_sid, "u_keep", "keep", keep_vec.clone(), 5));
+        items.push(IvfVectorItem {
+            trace_id: t_keep,
+            span_id: keep_sid,
+            tenant_id: String::new(),
+            vector: keep_vec.clone(),
+        });
+        items.push(IvfVectorItem {
+            trace_id: TraceId::new_random(),
+            span_id: admin_sid,
+            tenant_id: String::new(),
+            vector: admin_vec.clone(),
+        });
+        db.ingest_spans(spans).unwrap();
+        db.flush().unwrap();
+        db.build_ivf_vector_index(&items, &ivf_cfg(dim, IvfQuantBits::Bits1, None))
+            .unwrap();
+        db.set_retention_policy(RetentionPolicy {
+            policy_id: "to_cold".into(),
+            warm_after_secs: Some(60),
+            cold_after_secs: Some(120),
+            tape_after_secs: None,
+            expire_after_secs: None,
+            ..RetentionPolicy::default()
+        })
+        .unwrap();
+        let ret = db
+            .apply_retention(
+                None,
+                None,
+                Some(1_700_000_000_000_000_000u64 + 600 * 1_000_000_000),
+            )
+            .unwrap();
+        assert_eq!(
+            ret.get("moved_cold").and_then(|v| v.as_i64()),
+            Some(1),
+            "the segment must be tiered to the cold store, got: {ret:?}"
+        );
+    }
+
+    // Reopen so the cold segment is read only through the object store.
+    let db = open();
+    let journal_path = data_dir.join("ivf_exclusions.bin");
+    assert!(!journal_path.exists(), "a fresh build leaves no exclusion journal");
+    let purge_ver = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos() as u64;
+    let mut payload = b"V2\0".to_vec();
+    payload.extend_from_slice(&purge_ver.to_le_bytes());
+    payload.extend_from_slice(b"u_victim");
+    let purge = WalEntry {
+        lsn: 50_000,
+        record_type: WalRecordType::GdprPurgeUser,
+        payload,
+    };
+
+    store.fail_get.store(true, Ordering::SeqCst);
+    let res = db.apply_replicated_wal_entries(vec![purge.clone()]);
+    store.fail_get.store(false, Ordering::SeqCst);
+    let err = res.expect_err("an unreadable segment must fail the replicated GdprPurgeUser apply");
+    assert!(err.to_string().contains("injected cold GET"), "{err}");
+    assert!(
+        !journal_path.exists(),
+        "TRA-22: a failed apply journaled a partial exclusion set"
+    );
+    assert_eq!(count(&db, "u_victim"), 2, "a failed apply must purge no row");
+    assert_eq!(count(&db, "u_keep"), 1);
+    let (hits, _) = db.search_vector_ivf(&victim_vec, 10, 0, None).unwrap();
+    assert!(
+        hits.iter().any(|h| victim_sids.contains(&h.span_id)),
+        "the rows are still live, so the failed apply must not exclude their vectors"
+    );
+
+    // Retry once the store reads again: the purge completes and excludes the vectors.
+    db.apply_replicated_wal_entries(vec![purge]).unwrap();
+    assert_eq!(count(&db, "u_victim"), 0, "the retried purge must remove the rows");
+    assert_eq!(count(&db, "u_keep"), 1, "the purge must keep other users' rows");
+    let (hits, _) = db.search_vector_ivf(&victim_vec, 10, 0, None).unwrap();
+    assert!(
+        hits.iter().all(|h| !victim_sids.contains(&h.span_id)),
+        "TRA-22: purged span vectors still served after the retried apply"
+    );
+    let (hits, _) = db.search_vector_ivf(&keep_vec, 10, 0, None).unwrap();
+    assert!(hits.iter().any(|h| h.span_id == keep_sid));
+    let (hits, _) = db.search_vector_ivf(&admin_vec, 10, 0, None).unwrap();
+    assert!(hits.iter().any(|h| h.span_id == admin_sid));
 }

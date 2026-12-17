@@ -102,10 +102,10 @@ uv run --with clickhouse-driver \
 | **Gate A — ClickHouse Migrations & CLI Ops** | `trajectdb migrate` (`plan`, `up`, `status`, `validate`), `doctor`, `system.*` | Applies every ClickHouse migration in `--migrations-dir` (else `TRAJECTDB_SANDBOX_MIGRATIONS_DIR`, else the built-in representative suite) with 0 errors; confirms idempotent second `migrate up`; verifies `migrate validate` passes (and detects drift); inspects `system.tables`, `system.columns`, `system.migrations`, `SHOW CREATE TABLE`, `OPTIMIZE TABLE`, `CHECK TABLE`, and `trajectdb doctor` |
 | **Gate B — Python `clickhouse-driver` TCP `:9000` & Schema Evolution** | Native TCP uncompressed + LZ4, online `ALTER TABLE` | Inserts and queries across `spans`, `traces`, `trace_sessions`, `spans_per_session`, `trajectory_items`, and `trace_dict`; executes live `ALTER TABLE` (`ADD`, `RENAME`, `MODIFY`, `UPDATE`, `DROP COLUMN`) on both custom tables and built-in `spans` over Native TCP `:9000` |
 | **Gate C — 3-Shard Multi-Raft + Coordinator + `SIGKILL` Failover** | Multi-Raft consensus (**Raft §9.6 Pre-Vote** + **§4.2.3 Leader Lease**), Coordinator HTTP & TCP `:9000` | Boots a 3-shard Multi-Raft cluster + Coordinator; writes spans and broadcasts DDL (`ALTER TABLE`); kills the current Multi-Raft leader with `SIGKILL` after its 30-span pre-kill batch is acknowledged (no write is in flight at the kill), then writes 25 more spans while it is down; restarts the shard and asserts **0 lost committed spans**, clean snapshot catch-up without disruptive term inflation, and 100% schema consistency |
-| **Gate D — 2-Pod Zero-Disk Stateless S3 Mode** | `--stateless-s3 --stateless-s3-durability sync` | Boots Writer Pod A + Reader Pod B sharing only `--object-store-dir`; verifies **zero `.wal` or `.tseg` files** exist on local disk; verifies cross-pod `SEARCH_TEXT`, deletes, and catalog/schema sync |
+| **Gate D — 2-Pod Stateless S3 Mode** | `--stateless-s3 --stateless-s3-durability sync` | Boots Writer Pod A + Reader Pod B sharing only `--object-store-dir`; verifies that no `.wal` or `.tseg` files appear in either pod's `--data-dir` (a stateless pod keeps its WAL and evaluation store in a per-process scratch directory under the system temp directory, which this gate does not inspect; see [stateless durability](../architecture/durability.md#records)); verifies cross-pod `SEARCH_TEXT`, deletes, and catalog/schema sync |
 | **Gate E — Unified Atomic BLAKE3 Backup & Restore** | `trajectdb backup` -> `verify-backup` -> `restore` | Backs up a populated node (spans, scores, `.ctseg` evolved custom tables, MVs, dictionaries, `spans` extensions, `system.migrations`), verifies every BLAKE3 digest, restores into a clean directory, boots, and asserts 100% row and schema equality |
 | **Gate F — 60s Concurrent Stress & RSS Stability Soak** | Parallel HTTP + TCP writers, SQL + `SEARCH_TEXT` readers, `OPTIMIZE` + `CHECK` | Drives sustained mixed read/write/DDL/maintenance load; records throughput and P50/P99 latency; enforces **0 errors** and bounded RSS growth (`<= --max-rss-growth-mb`) |
-| **Gate G — Live Query-Builder Parity (`:9000`)** | Native TCP `:9000` (uncompressed & LZ4) across 10 representative observability domains | Applies migrations, ingests spans, scores, voice sessions/turns, `trace_sessions`, and `trajectory_items`, and executes live `clickhouse-driver` queries covering 10 representative query-builder domains: **spans**, **traces**, **sessions** (`trace_sessions FINAL` + `spans_per_session` MV `*Merge`), **users**, **dashboards** (`quantile(0.95)` + cost rollups), **evals**, **voice calls** (`voice_sessions` + `voice_turns`), **agent graphs**, **property catalog** (`system.columns` + `attribute_catalog`), and **trajectory hydration** (`trajectory_items FINAL`) |
+| **Gate G — Live Production Query-Builder Parity (`:9000`)** | Native TCP `:9000` (uncompressed & LZ4) across all 10 production observability domains | Applies migrations, ingests spans, scores, voice sessions/turns, `trace_sessions`, and `trajectory_items`, and executes live `clickhouse-driver` queries covering all 10 production query-builder domains: **spans**, **traces**, **sessions** (`trace_sessions FINAL` + `spans_per_session` MV `*Merge`), **users**, **dashboards** (`quantile(0.95)` + cost rollups), **evals**, **voice calls** (`voice_sessions` + `voice_turns`), **agent graphs**, **property catalog** (`system.columns` + `attribute_catalog`), and **trajectory hydration** (`trajectory_items FINAL`) |
 
 ---
 
@@ -149,7 +149,30 @@ kubectl -n trajectdb-sandbox create configmap trajectdb-sandbox-harness \
   --from-file=run_full_sandbox_validation.py=deploy/sandbox/run_full_sandbox_validation.py \
   --dry-run=client -o yaml | kubectl apply -f -
 
-# 5. Provision sandbox-only Secrets and IAM bindings first. See the inventory below.
+# 5. Provision ephemeral sandbox-only credentials (never copy production secrets!)
+#    TLS, mesh and Raft Secrets and IAM bindings: follow the Helm Secret inventory below.
+SANDBOX_ADMIN_KEY="tdb_sandbox_$(openssl rand -hex 16)"
+SANDBOX_KMS_KEY="$(openssl rand -hex 32)"
+
+kubectl -n trajectdb-sandbox create secret generic trajectdb-sandbox-auth \
+  --from-literal=api-keys="admin:${SANDBOX_ADMIN_KEY}" \
+  --from-literal=admin-api-key="${SANDBOX_ADMIN_KEY}" \
+  --dry-run=client -o yaml | kubectl apply -f -
+
+kubectl -n trajectdb-sandbox create secret generic trajectdb-sandbox-kms \
+  --from-literal=kms-keys="${SANDBOX_KMS_KEY}" \
+  --dry-run=client -o yaml | kubectl apply -f -
+
+kubectl -n trajectdb-sandbox create secret generic trajectdb-sandbox-s3-creds \
+  --from-literal=AWS_ACCESS_KEY_ID="sandbox-access-key" \
+  --from-literal=AWS_SECRET_ACCESS_KEY="sandbox-secret-key" \
+  --dry-run=client -o yaml | kubectl apply -f -
+
+kubectl -n trajectdb-sandbox create secret generic clickhouse-sandbox-creds \
+  --from-literal=ro-password="test" \
+  --from-literal=loader-password="$(openssl rand -hex 16)" \
+  --dry-run=client -o yaml | kubectl apply -f -
+
 # 6. Deploy TrajectDB Multi-Raft cluster into `trajectdb-sandbox`
 helm upgrade --install trajectdb-sandbox deploy/helm/trajectdb \
   -n trajectdb-sandbox \
@@ -163,7 +186,7 @@ kubectl -n trajectdb-sandbox rollout status deployment/trajectdb-sandbox-coordin
 Before installation follow the [Helm Secret inventory](kubernetes.md#secret-inventory) with the sandbox release and namespace. Use the exact names in the sandbox overlay and any inherited defaults for coordinator and reader Secrets. Provide the sandbox `admin-api-key` entry for Jobs in addition to `api-keys`. Generate a new bare hex `kms-keys` value with `openssl rand -hex 32` for fresh sandbox storage. Set `objectStore.uri` in `deploy/k8s-sandbox/trajectdb-values-sandbox.yaml` to a sandbox bucket you own. Configure actual sandbox bucket access and separate ClickHouse credentials through your secret manager.
 
 !!! warning "Local development only"
-    For an isolated `kind` trial see [local Kubernetes](kubernetes.md#local-kubernetes) (`values-local-dev.yaml` disables TLS and authentication, so enable TLS + auth or pass `--allow-insecure-bind` in a local dev override; never publish ports). Disabling TLS on the staging overlay alone will not produce this setup.
+    For an isolated `kind` trial see [local Kubernetes](kubernetes.md#local-kubernetes). `values-local-dev.yaml` disables TLS and authentication and sets the dev-only `allowInsecureBind: true`, so the chart itself passes `--allow-insecure-bind` to the shard and coordinator pods; never publish ports. Disabling TLS on the staging overlay alone will not produce this setup: the chart renders `--allow-insecure-bind` only when `tls.enabled=false` and `allowInsecureBind=true`.
 
 ---
 
@@ -173,6 +196,7 @@ Before installation follow the [Helm Secret inventory](kubernetes.md#secret-inve
 
 ### Running Backfill & Shadow-Diff
 
+<!-- illustrative -->
 ```bash
 # 1. Resumable backfill from clickhouse-sandbox -> trajectdb-sandbox
 python3 deploy/migration/clickhouse_to_trajectdb.py \
@@ -188,7 +212,7 @@ python3 deploy/migration/clickhouse_to_trajectdb.py \
   --checkpoint-db /tmp/sandbox-backfill.sqlite \
   --resume
 
-# 2. Compare row counts and token/cost sums, then spot-check the 50 oldest spans.
+# 2. Paired shadow-diff parity verification (row counts, token/cost sums, point lookups of the 50 oldest spans)
 python3 deploy/migration/clickhouse_to_trajectdb.py \
   --ch-url http://127.0.0.1:18123 \
   --ch-database sandbox \
@@ -214,9 +238,9 @@ python3 deploy/migration/clickhouse_to_trajectdb.py \
 | `--workers N` | `4` | Parallel partition backfill workers |
 | `--checkpoint-db PATH` | `./trajectdb_migration_checkpoint.sqlite` | SQLite WAL checkpoint file enabling safe resume after crashes |
 | `--resume` | `false` | Skip partitions/batches already marked complete in `--checkpoint-db` |
-| `--shadow-diff` | `false` | Compare aggregates and sampled spans. Exit `0` when those checks match or `2` for observed drift. |
-| `--sample-size N` | `20` | Check the N oldest spans by span ID, trace ID, model, status, input tokens, output tokens and cost. |
-| `--float-tolerance F` | `1e-4` | Relative/absolute tolerance for costs. Scores are compared by row count only. |
+| `--shadow-diff` | `false` | Execute paired parity suite (aggregates and sampled spans) and output structured JSON report. Exit `0` when those checks match or `2` for observed drift. |
+| `--sample-size N` | `20` | Number of span point lookups compared field-by-field during `--shadow-diff`: the N oldest spans, checked by span ID, trace ID, model, status, input tokens, output tokens and cost. |
+| `--float-tolerance F` | `1e-4` | Relative/absolute tolerance for floating-point cost comparisons. Scores are compared by row count only. |
 | `--cutoff-ts T` | Unbounded | Filter ClickHouse source queries and the `--shadow-diff` TrajectDB queries (`spans.start_time`, `scores.created_at`) through UTC timestamp `T`, inclusive. |
 | `--overlap-secs N` | `0` | Extend the upper bound by N seconds for backfill and for both sides of `--shadow-diff`. |
 | `--cutoff-ts-col COLUMN` | Table default | Override the ClickHouse source timestamp column when the source table differs from defaults. Custom tables keep source column names, so their TrajectDB comparison uses the same column. TrajectDB `spans` and `scores` always use `start_time` and `created_at`. |
@@ -227,6 +251,7 @@ python3 deploy/migration/clickhouse_to_trajectdb.py \
 
 Trigger an on-demand run or watch the scheduled 15-minute `CronJob` in `trajectdb-sandbox`:
 
+<!-- illustrative -->
 ```bash
 kubectl -n trajectdb-sandbox create job \
   --from=cronjob/trajectdb-sandbox-shadow-diff shadow-diff-manual-1
@@ -243,6 +268,57 @@ Each run emits five Prometheus gauges (written to `/tmp/shadow-diff.prom` and op
 
 ---
 
-## Cutover
+## 5. Phased Production Cutover & Rollback Runbook
 
-Use the [cutover guide](production-cutover-runbook.md) before switching readers.
+Never perform a "big bang" cutover directly from ClickHouse to TrajectDB. Follow this five-phase zero-downtime rollout gated by objective SLO metrics, together with the detailed [cutover guide](production-cutover-runbook.md) before switching readers:
+
+<!-- illustrative -->
+```mermaid
+flowchart LR
+    P0["Phase 0: Sandbox\nAll 7 Gates (A-G) PASS +\n0 Shadow-Diff Mismatches"] --> P1["Phase 1: Dual-Write\nProd Apps Write ClickHouse +\nTrajectDB (Async/Shadow)"]
+    P1 --> P2["Phase 2: Backfill & Parity\nclickhouse_to_trajectdb.py --resume\n+ 72h Continuous --shadow-diff"]
+    P2 --> P3["Phase 3: Read Canary\n5% -> 25% -> 50% -> 100%\nDashboard & API Reads"]
+    P3 --> P4["Phase 4: Primary Cutover\nTrajectDB = Primary Writer\nClickHouse = Warm Standby (7d)"]
+    P3 -. "SLO regression" .-> RB["Confirm dual-write parity,\nthen route reads to ClickHouse"]
+    P4 -. "Critical incident" .-> REC["Backfill missed writes and verify\nClickHouse parity before rollback"]
+```
+
+### Phase-by-Phase Execution Checklist
+
+1. **Phase 0 — Sandbox Sign-Off:**
+   - Run `run_full_sandbox_validation.py` against all production `.sql` migrations — all 7 gates (`A..G`) must pass with `0` errors.
+   - Deploy `deploy/k8s-sandbox/` with an anonymized snapshot copy and observe 24 hours of green `trajectdb_sandbox_shadow_diff_pass == 1`.
+2. **Phase 1 — Production Schema Apply & Dual-Write:**
+   - Provision the production TrajectDB cluster (see [Production Deployment](production-deployment.md)) and apply all migrations via `trajectdb migrate up`.
+   - Enable dual-write in your ingestion gateway/collector (writing to both ClickHouse and TrajectDB with `Idempotency-Key` headers). Monitor `trajectdb_ingests_total`, `trajectdb_wal_errors_total == 0`, and `trajectdb_s3_errors_total == 0`.
+3. **Phase 2 — Historical Backfill & 72-Hour Continuous Shadow-Diff:**
+   - Run `clickhouse_to_trajectdb.py --resume` across historical partitions (setting `--max-bytes-per-query` and `--max-execution-time` to keep production ClickHouse CPU unaffected).
+   - Run `--shadow-diff` continuously for **72 hours**. Require **0 mismatches** across row counts, token/cost aggregates, and sampled point lookups.
+4. **Phase 3 — Progressive Read Canary (`5% -> 25% -> 50% -> 100%`):**
+   - Route `5%` of read traffic (ClickHouse Native TCP `:9000`, HTTP, and Grafana PGwire `:5432`) to TrajectDB.
+   - Advance to `25%`, `50%`, and `100%` only when P99 query latency, error rate (`0%` 5xx), and RSS stay within SLO thresholds (see [Monitoring & Alerts](monitoring-and-alerts.md)).
+5. **Phase 4 — Primary Write Cutover & Warm Standby:**
+   - Promote TrajectDB to primary write target and disable ClickHouse writes once `100%` of reads have served cleanly for 48+ hours.
+   - Keep ClickHouse read-only in warm standby for 7 days, take a verified BLAKE3 backup of TrajectDB, and then decommission ClickHouse.
+
+### Rollback Triggers & Procedure
+
+Immediately revert the read/write routing feature flag back to ClickHouse if **any** of the following triggers fire during Phases 1–3:
+
+- `trajectdb_scrub_corrupted_objects > 0`
+- `trajectdb_sandbox_shadow_diff_mismatches_total > 0`
+- Sustained `5xx` error rate `> 0.5%` for 5 minutes or query P99 exceeding 2x ClickHouse baseline for 10 minutes
+- `trajectdb_coordinator_ejected_endpoints > 0` or Multi-Raft quorum degradation
+
+During Phases 1–3, confirm ClickHouse has received the latest writes before switching reads back. The target recovery time is under 30 seconds.
+
+After Phase 4 disables dual-write, ClickHouse misses subsequent writes. Backfill the gap and verify parity before restoring ClickHouse routing. Keep the original cutover `--out-dir` so the CLI can detect `trajectdb-only` execution. Rollback then requires `--allow-post-trajectdb-only-rollback`. See the [cutover guide](production-cutover-runbook.md#phase-4-rollback-history) for the recovery procedure.
+
+---
+
+## Related Documentation
+
+- [Schema Migrations](schema-migrations.md) — Applying and validating ClickHouse migration directories with `trajectdb migrate`
+- [Monitoring & Alerts](monitoring-and-alerts.md) — Prometheus alerting rules for cutover SLOs and shadow-diff mismatches
+- [ClickHouse Migration Guide](../MIGRATION_CLICKHOUSE.md) — Data type mapping and client driver cutover recipes
+- [Deploy on Any Cloud](../DEPLOY_ANY_CLOUD.md) — Cloud infrastructure templates for AWS, GCP, and Azure

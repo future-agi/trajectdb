@@ -4,6 +4,8 @@
 //! - Flushed spans `name` (vectorized columnar path with trigram/FST)
 //! - Flushed spans `attributes->'k'`
 //! - Cluster coordinator `FROM (SELECT name FROM spans)` derived-table path vs single node.
+//! - Unflushed and flushed rows (rows and `count(*)`), escape letters under `ILIKE`, non-ASCII
+//!   escapes, two-shard coordinator direct, derived and `HAVING` queries.
 
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -56,7 +58,7 @@ fn query_strings(db: &TrajectDb, sql: &str) -> Vec<String> {
     out
 }
 
-fn post_coord_query(addr: &str, sql: &str) -> Vec<String> {
+fn post_coord_rows(addr: &str, sql: &str) -> Vec<JsonValue> {
     let mut obj = std::collections::BTreeMap::new();
     obj.insert("sql".into(), JsonValue::String(sql.into()));
     let body = JsonValue::Object(obj).to_canonical_string();
@@ -72,10 +74,14 @@ fn post_coord_query(addr: &str, sql: &str) -> Vec<String> {
     let body_part = resp.split("\r\n\r\n").nth(1).unwrap_or("");
     let jv = json::parse(body_part)
         .unwrap_or_else(|e| panic!("invalid JSON from coord for `{sql}`: {e} ({resp})"));
-    let mut out: Vec<String> = jv
-        .get("rows")
+    jv.get("rows")
         .and_then(|v| v.as_array())
         .unwrap_or_else(|| panic!("missing rows for `{sql}`: {body_part}"))
+        .to_vec()
+}
+
+fn post_coord_query(addr: &str, sql: &str) -> Vec<String> {
+    let mut out: Vec<String> = post_coord_rows(addr, sql)
         .iter()
         .map(|r| {
             r.as_object()
@@ -226,4 +232,178 @@ fn tra118_like_escape_and_coordinator_single_node_parity() {
 
     drop(coord);
     shard_srv.stop();
+}
+
+/// Fixture values, already in byte order: `%` < `\` and `_` < `x`.
+const TRA118_VALUES: [&str; 4] = ["100%", r"100\x", "a_b", "axb"];
+
+/// `(operator, pattern and optional ESCAPE, indexes of the matching TRA118_VALUES)`.
+const TRA118_CHECKS: [(&str, &[usize]); 10] = [
+    ("LIKE 'a#_b' ESCAPE '#'", &[2]),
+    ("LIKE '100#%' ESCAPE '#'", &[0]),
+    ("NOT LIKE 'a#_b' ESCAPE '#'", &[0, 1, 3]),
+    ("NOT LIKE '100#%' ESCAPE '#'", &[1, 2, 3]),
+    // The escape is found before ILIKE folds the pattern's letter case.
+    ("ILIKE 'AX_B' ESCAPE 'X'", &[2]),
+    ("NOT ILIKE 'A#_B' ESCAPE '#'", &[0, 1, 3]),
+    ("LIKE '100#%%' ESCAPE '#'", &[0]),
+    // A non-ASCII escape character.
+    ("LIKE 'aé_b' ESCAPE 'é'", &[2]),
+    // Standard SQL: without ESCAPE a backslash is an ordinary character.
+    (r"LIKE '100\%'", &[1]),
+    (r"LIKE '100\%' ESCAPE '\'", &[0]),
+];
+
+fn tra118_expected(ids: &[usize]) -> Vec<String> {
+    ids.iter().map(|&i| TRA118_VALUES[i].to_string()).collect()
+}
+
+/// Insert the chosen fixtures into a `samples` custom table and as spans (`name` and
+/// `attributes['k']`).
+fn tra118_seed(db: &TrajectDb, ids: &[usize]) {
+    db.query("CREATE TABLE samples (s String) ENGINE = MergeTree ORDER BY s")
+        .unwrap();
+    for &i in ids {
+        let value = TRA118_VALUES[i];
+        db.query(&format!("INSERT INTO samples VALUES ('{value}')"))
+            .unwrap();
+        let mut sp = Span {
+            trace_id: TraceId::new_random(),
+            span_id: SpanId::new_random(),
+            name: value.into(),
+            start_ns: 1_700_000_000_000_000_000 + (i as u64) * 1_000_000,
+            end_ns: 1_700_000_000_001_000_000 + (i as u64) * 1_000_000,
+            ..Default::default()
+        };
+        sp.attributes
+            .insert("k".into(), JsonValue::String(value.into()));
+        db.ingest_span(sp).unwrap();
+    }
+}
+
+/// SQL truth value of a result cell (`NULL` is `None`).
+fn tra118_truth(sql: &str, cell: &JsonValue) -> Option<bool> {
+    match cell {
+        JsonValue::Bool(b) => Some(*b),
+        JsonValue::Int(i) => Some(*i != 0),
+        JsonValue::Null => None,
+        other => panic!("`{sql}`: expected a boolean cell, got {other:?}"),
+    }
+}
+
+#[test]
+fn tra118_escaped_patterns_before_and_after_flush() {
+    let g = DirGuard(temp_dir("flush"));
+    let db = TrajectDb::open(DbConfig::new(&g.0)).unwrap();
+    tra118_seed(&db, &[0, 1, 2, 3]);
+
+    for flushed in [false, true] {
+        if flushed {
+            db.custom_tables().flush_table("samples").unwrap();
+            db.flush().unwrap();
+        }
+        for (pattern, ids) in TRA118_CHECKS {
+            for (table, key, filter) in [
+                ("samples", "s", "s"),
+                ("spans", "name", "name"),
+                ("spans", "name", "attributes->'k'"),
+            ] {
+                let sql = format!("SELECT {key} FROM {table} WHERE {filter} {pattern}");
+                assert_eq!(
+                    query_strings(&db, &sql),
+                    tra118_expected(ids),
+                    "`{sql}` (flushed={flushed})"
+                );
+                let count = format!("SELECT count(*) FROM {table} WHERE {filter} {pattern}");
+                let rows = db
+                    .query(&count)
+                    .unwrap_or_else(|e| panic!("SQL `{count}` failed: {e}"))
+                    .rows;
+                assert_eq!(
+                    rows[0][0].as_i64(),
+                    Some(ids.len() as i64),
+                    "`{count}` (flushed={flushed})"
+                );
+            }
+        }
+    }
+
+    // Scalar forms: a doubled escape is one literal escape character, an empty ESCAPE disables
+    // escaping, and a NULL operand gives NULL.
+    let sql = "SELECT 'a#b' LIKE 'a##b' ESCAPE '#', 'axB' ILIKE 'a_b' ESCAPE '', \
+               NULL NOT LIKE 'a#_b' ESCAPE '#', 'a_b' ILIKE 'AX_B' ESCAPE 'X'";
+    let rows = db
+        .query(sql)
+        .unwrap_or_else(|e| panic!("SQL `{sql}` failed: {e}"))
+        .rows;
+    let truth: Vec<Option<bool>> = rows[0].iter().map(|c| tra118_truth(sql, c)).collect();
+    assert_eq!(truth, vec![Some(true), Some(true), None, Some(true)], "{sql}");
+
+    // A multi-character escape string is an error.
+    assert!(
+        db.query("SELECT 'a' LIKE 'a' ESCAPE 'ab'").is_err(),
+        "multi-char ESCAPE must return an error"
+    );
+}
+
+#[test]
+fn tra118_two_shard_coordinator_direct_derived_and_having() {
+    let g = DirGuard(temp_dir("two_shard"));
+    let mut ring = ConsistentHashRing::new(64);
+    let mut servers = Vec::new();
+    for sid in 0..2usize {
+        let db = TrajectDb::open(DbConfig::new(g.0.join(sid.to_string()))).unwrap();
+        // Shard 0 holds `100%` and `a_b`; shard 1 holds `100\x` and `axb`.
+        tra118_seed(&db, &[sid, sid + 2]);
+        db.custom_tables().flush_table("samples").unwrap();
+        db.flush().unwrap();
+        let srv = spawn_server_with_config(db, HttpServerConfig::new("127.0.0.1:0")).unwrap();
+        ring.add_shard(sid as u32, vec![format!("http://{}", srv.addr)]);
+        servers.push(srv);
+    }
+    let coord_addr = format!("127.0.0.1:{}", free_port());
+    let coord = spawn_coordinator(ring, &coord_addr).unwrap();
+
+    for (pattern, ids) in TRA118_CHECKS {
+        for (src, col, filter) in [
+            ("spans", "name", "name"),
+            ("(SELECT name FROM spans)", "name", "name"),
+            ("(SELECT name, attributes FROM spans)", "name", "attributes->'k'"),
+            ("(SELECT s FROM samples)", "s", "s"),
+        ] {
+            let sql = format!("SELECT {col} FROM {src} WHERE {filter} {pattern}");
+            assert_eq!(
+                post_coord_query(&coord_addr, &sql),
+                tra118_expected(ids),
+                "coordinator `{sql}`"
+            );
+        }
+    }
+
+    // `HAVING` over a group key is evaluated on the coordinator after the shard merge.
+    let having_checks: [(&str, &[usize]); 2] = [
+        ("LIKE 'a#_b' ESCAPE '#'", &[2]),
+        ("NOT ILIKE 'A#_B' ESCAPE '#'", &[0, 1, 3]),
+    ];
+    for (pattern, ids) in having_checks {
+        let sql =
+            format!("SELECT name, count(*) AS c FROM spans GROUP BY name HAVING name {pattern}");
+        let mut names: Vec<String> = post_coord_rows(&coord_addr, &sql)
+            .iter()
+            .map(|r| {
+                r.get("name")
+                    .or_else(|| r.as_array().and_then(|a| a.first()))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_else(|| panic!("coordinator `{sql}`: no name in {r:?}"))
+                    .to_string()
+            })
+            .collect();
+        names.sort();
+        assert_eq!(names, tra118_expected(ids), "coordinator `{sql}`");
+    }
+
+    coord.stop();
+    for srv in servers {
+        srv.stop();
+    }
 }

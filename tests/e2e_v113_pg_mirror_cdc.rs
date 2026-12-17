@@ -19,6 +19,8 @@
 //!    - Security boundaries: SSRF rejection, SQL identifier injection rejection, `max_tx_buffer_ops` cap,
 //!      oversized wire frame rejection, and `SecretString` Debug redaction.
 
+use super::postgres_fixture;
+
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{Read, Write};
@@ -101,6 +103,7 @@ fn http_get(addr: &str, path: &str) -> (u16, String) {
 // ============================================================================
 
 struct LivePostgresGuard {
+    pg_ctl: PathBuf,
     pgdata: PathBuf,
     port: u16,
     user: String,
@@ -180,6 +183,7 @@ impl LivePostgresGuard {
             user,
             password,
             psql_bin: psql,
+            pg_ctl: postgres.with_file_name("pg_ctl"),
             child: Some(child),
         };
 
@@ -234,8 +238,7 @@ impl LivePostgresGuard {
 impl Drop for LivePostgresGuard {
     fn drop(&mut self) {
         if let Some(mut child) = self.child.take() {
-            let _ = child.kill();
-            let _ = child.wait();
+            postgres_fixture::stop(&mut child, &self.pg_ctl, &self.pgdata);
         }
         let _ = fs::remove_dir_all(&self.pgdata);
     }
@@ -593,6 +596,7 @@ fn test_01_live_postgres17_snapshot_wal_toast_pk_change_schema_evo_crash_resume_
     worker2.join().unwrap().unwrap();
     http_srv.stop();
     drop(db);
+    drop(pg);
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -1316,6 +1320,7 @@ fn test_03_live_pg17_redteam_regressions_toast_pk_change_same_tx_numeric_generat
         worker.join().unwrap().unwrap();
     }
 
+    drop(pg);
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -2073,6 +2078,7 @@ fn test_05_live_pg17_replica_identity_full_mixed_case_http_utc_options_and_reado
     metrics_handle.join().unwrap();
     http_srv.stop();
     drop(db);
+    drop(pg);
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -2592,6 +2598,34 @@ fn test_07_tra31_missing_checkpoint_fail_closed_and_rebootstrap() {
         );
     }
 
+    // A checkpoint for the correct slot but another publication is equally invalid. The mirror
+    // must reject it before creating a publication or touching the slot.
+    {
+        let db = Arc::new(TrajectDb::open(DbConfig::new(&tdb_dir)).unwrap());
+        let mut cfg = make_cfg("slot_tra31", ck_a.clone());
+        cfg.publication_name = "other_publication".into();
+        cfg.auto_create_publication = true;
+        let runner = PgMirrorRunner::new(cfg, Arc::new(LocalTrajectDbSink::new(db))).unwrap();
+        let err = runner
+            .run_single_session(&AtomicBool::new(true))
+            .unwrap_err();
+        assert!(matches!(err, DbError::InvalidArgument(_)), "{err}");
+        assert!(err.to_string().contains("other_publication"), "{err}");
+        assert_eq!(
+            pg.exec_sql("SELECT count(*) FROM pg_publication WHERE pubname = 'other_publication';")
+                .trim(),
+            "0",
+            "TRA-31: a mismatched checkpoint must be rejected before any publication is created"
+        );
+        assert_eq!(
+            pg.exec_sql(
+                "SELECT restart_lsn::text FROM pg_replication_slots WHERE slot_name = 'slot_tra31';"
+            ),
+            orig_restart_lsn,
+            "TRA-31: original slot restart_lsn must remain untouched!"
+        );
+    }
+
     // 5. With explicit `--allow-rebootstrap-on-missing-checkpoint` on the shipped `pg-mirror` binary:
     //    MUST drop slot, truncate ALL 3 target tables, re-snapshot, and match PG (7 rows each, ids 1..=3 absent).
     let metrics_port = free_tcp_port();
@@ -2664,6 +2698,7 @@ fn test_07_tra31_missing_checkpoint_fail_closed_and_rebootstrap() {
         );
     }
 
+    drop(pg);
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -3002,6 +3037,7 @@ fn test_08_tra93_mid_snapshot_reset_interrupted_at_every_step() {
         assert_clean_parity(&db, &runner, label);
     }
 
+    drop(pg);
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -3112,6 +3148,243 @@ fn test_08_tra31_rebootstrap_over_http_sink_within_idempotency_ttl() {
     );
 
     http_srv.stop();
+    drop(pg);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn live_pg_missing_checkpoint_preserves_slots_and_rebootstrap_clears_all_targets() {
+    let dir = temp_dir("missing_checkpoint");
+    let Some(pg) = LivePostgresGuard::try_spawn(&dir) else {
+        if std::env::var("TDB_REQUIRE_LIVE_PG").as_deref() == Ok("1") {
+            let _ = fs::remove_dir_all(&dir);
+            panic!("TDB_REQUIRE_LIVE_PG=1 set but local postgres/initdb binaries not found");
+        }
+        eprintln!("SKIPPING live_pg_missing_checkpoint: local postgres/initdb not found");
+        let _ = fs::remove_dir_all(&dir);
+        return;
+    };
+    pg.exec_sql(
+        "CREATE TABLE boot_a (id BIGINT PRIMARY KEY); \
+         CREATE TABLE boot_b (id BIGINT PRIMARY KEY); \
+         CREATE TABLE boot_c (id BIGINT PRIMARY KEY); \
+         INSERT INTO boot_a VALUES (1), (2), (3); \
+         INSERT INTO boot_b SELECT * FROM boot_a; \
+         INSERT INTO boot_c SELECT * FROM boot_a; \
+         CREATE PUBLICATION boot_pub FOR TABLE boot_a, boot_b, boot_c;",
+    );
+    let db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("data"))).expect("open mirror"));
+    let sink = Arc::new(LocalTrajectDbSink::new(Arc::clone(&db)));
+    let run_session = |slot: &str, path: &Path, replacement: bool| {
+        let mut cfg = PgMirrorConfig::new(
+            "127.0.0.1",
+            pg.port,
+            "postgres",
+            &pg.user,
+            &pg.password,
+            slot,
+            "boot_pub",
+            path,
+        );
+        cfg.pg_tls_mode = PgTlsMode::Disable;
+        cfg.network_policy = NetworkEndpointPolicy {
+            allow_private_endpoints_for_test: true,
+        };
+        cfg.target_table_prefix = Some("dst_".into());
+        cfg.flush_interval = Duration::from_millis(30);
+        cfg.status_interval = Duration::from_millis(80);
+        cfg.socket_timeout = Duration::from_secs(5);
+        cfg.rebootstrap = replacement;
+        let runner = PgMirrorRunner::new(cfg, sink.clone()).expect("construct runner");
+        let metrics = runner.metrics();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        // Fatal checkpoint/slot errors return `Err` at once; a graceful stop returns `Ok`.
+        let worker = thread::spawn(move || runner.run_until_shutdown(stop_bg));
+        // A session that wrongly accepts a missing or foreign checkpoint reaches streaming
+        // (ready) instead of returning an error.
+        wait_until(Duration::from_secs(15), "session ready or failed", || {
+            worker.is_finished() || metrics.ready.load(Ordering::Acquire)
+        });
+        stop.store(true, Ordering::Release);
+        worker.join().expect("join session")
+    };
+    let slot_state = |slot: &str| {
+        let state = pg.exec_sql(&format!(
+            "SELECT restart_lsn, confirmed_flush_lsn FROM pg_replication_slots WHERE slot_name = '{slot}'"
+        ));
+        assert!(!state.trim().is_empty(), "slot {slot} disappeared");
+        state
+    };
+    let tables = ["boot_a", "boot_b", "boot_c"];
+    let mirror_ids = |table: &str| {
+        db.query(&format!(
+            "SELECT id FROM dst_{table} FINAL WHERE _peerdb_is_deleted = 0 ORDER BY id"
+        ))
+        .expect("read mirror")
+        .rows
+    };
+
+    // Positive control: a truly fresh slot and path must still bootstrap normally.
+    let original = dir.join("a.pgcd");
+    run_session("boot_slot", &original, false).expect("initial snapshot");
+    let initial = tables.map(mirror_ids);
+    for rows in &initial {
+        assert_eq!(rows.len(), 3);
+    }
+    pg.exec_sql(
+        "DELETE FROM boot_a WHERE id <= 1; DELETE FROM boot_b WHERE id <= 2; DELETE FROM boot_c;",
+    );
+    pg.exec_sql("SELECT pg_create_logical_replication_slot('external_slot', 'pgoutput')");
+    let old_state = slot_state("boot_slot");
+    let missing = dir.join("b.pgcd");
+    // The last case is `--rebootstrap` onto a slot that already exists: it is not unused, so
+    // it must fail closed too, without truncating any destination.
+    for (slot, replacement) in [
+        ("boot_slot", false),
+        ("external_slot", false),
+        ("external_slot", true),
+    ] {
+        let before = slot_state(slot);
+        let err =
+            run_session(slot, &missing, replacement).expect_err("no checkpoint must fail closed");
+        assert!(matches!(err, DbError::InvalidArgument(_)), "{err}");
+        let message = err.to_string();
+        assert!(
+            message.contains(slot) && message.contains(&missing.display().to_string()),
+            "{message}"
+        );
+        assert_eq!(
+            message.contains("--rebootstrap needs an unused replication slot"),
+            replacement,
+            "{message}"
+        );
+        assert_eq!(slot_state(slot), before);
+        assert!(!missing.exists());
+        assert_eq!(tables.map(mirror_ids), initial);
+    }
+
+    let external_state = slot_state("external_slot");
+    run_session("external_slot", &original, false)
+        .expect_err("checkpoint A belongs to another slot");
+    assert_eq!(slot_state("external_slot"), external_state);
+
+    // Re-bootstrap through the shipped `--rebootstrap NEW_SLOT` flag and the HTTP sink.
+    let server = spawn_server(db.as_ref().clone(), "127.0.0.1:0", 2).expect("HTTP sink");
+    let addr = format!("127.0.0.1:{}", free_tcp_port());
+    let mut child = Command::new(env!("CARGO_BIN_EXE_trajectdb"))
+        .env_clear()
+        .env("TRAJECTDB_PG_PASSWORD", &pg.password)
+        .args([
+            "pg-mirror",
+            "--pg-host",
+            "127.0.0.1",
+            "--pg-port",
+            &pg.port.to_string(),
+            "--pg-db",
+            "postgres",
+            "--pg-user",
+            &pg.user,
+            "--pg-tls-mode",
+            "disable",
+            "--allow-private-endpoints",
+            "--publication",
+            "boot_pub",
+            "--slot",
+            "boot_slot",
+            "--rebootstrap",
+            "replacement_slot",
+            "--target-prefix",
+            "dst_",
+            "--target-url",
+            &format!("http://{}", server.addr),
+            "--metrics-bind",
+            &addr,
+            "--checkpoint",
+        ])
+        .arg(&missing)
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("start re-bootstrap");
+    let start = Instant::now();
+    let mut ready = false;
+    while start.elapsed() < Duration::from_secs(15)
+        && child.try_wait().expect("poll mirror").is_none()
+    {
+        if TcpStream::connect(&addr).is_ok() && http_get(&addr, "/readyz").0 == 200 {
+            ready = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    let _ = child.kill();
+    let output = child.wait_with_output().expect("reap mirror");
+    server.stop();
+    let log = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        ready && log.contains("WARN") && log.contains("replacement_slot"),
+        "{log}"
+    );
+    // The original slot is left in place, still pinned at its pre-rebootstrap position.
+    assert_eq!(slot_state("boot_slot"), old_state);
+    let ck = PgMirrorCheckpoint::load(&missing, None, None)
+        .expect("load B")
+        .expect("checkpoint B");
+    assert!(ck.snapshot_complete);
+    assert_eq!(ck.slot_name, "replacement_slot");
+    for (table, first_id) in tables.into_iter().zip([2, 3, 4]) {
+        let count = pg.exec_sql(&format!("SELECT count(*) FROM {table}"));
+        let live = sink
+            .count_live_rows(&format!("dst_{table}"), "_peerdb_is_deleted")
+            .expect("live count");
+        assert_eq!(live.to_string(), count.trim(), "{table}");
+        let expected: Vec<_> = (first_id..=3).map(|id| vec![JsonValue::Int(id)]).collect();
+        assert_eq!(mirror_ids(table), expected, "deleted IDs still live in {table}");
+    }
+    drop(pg);
+    drop(sink);
+    drop(db);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn tra31_rebootstrap_rejects_the_current_slot_before_connecting() {
+    let dir = temp_dir("tra31_rebootstrap_same_slot");
+    let data = dir.join("data");
+    let checkpoint = dir.join("ck.pgcd");
+    let output = Command::new(env!("CARGO_BIN_EXE_trajectdb"))
+        .env_clear()
+        .args([
+            "pg-mirror",
+            "--pg-host",
+            "127.0.0.1",
+            "--pg-port",
+            &free_tcp_port().to_string(),
+            "--pg-tls-mode",
+            "disable",
+            "--allow-private-endpoints",
+            "--publication",
+            "boot_pub",
+            "--slot",
+            "boot_slot",
+            "--rebootstrap",
+            "boot_slot",
+            "--data",
+        ])
+        .arg(&data)
+        .arg("--checkpoint")
+        .arg(&checkpoint)
+        .output()
+        .expect("run pg-mirror");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("--rebootstrap requires a different, unused slot"),
+        "{stderr}"
+    );
+    assert!(!data.exists(), "the sink must not be opened: {stderr}");
+    assert!(!checkpoint.exists(), "no checkpoint may be written: {stderr}");
     let _ = fs::remove_dir_all(&dir);
 }
 

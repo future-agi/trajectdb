@@ -428,9 +428,17 @@ fn tra09_probes_dict_unknown_fn_qualified_col_and_year_overflow() {
     assert_eq!(cnt, 1, "valid 1000 YEAR TTL must saturate safely and keep row at now");
 }
 
+/// Plain `VACUUM` and `SYSTEM COMPACT` try every custom table, keep going after a table
+/// fails, keep the work already done, and then return one error naming the failed tables
+/// (docs/sql/statements-maintenance.md). Tables are visited in name order (`list_tables`
+/// sorts by name), so `aa_healthy` is compacted before the broken `leg_ttl` and `zz_healthy`
+/// after it.
 #[test]
 fn tra09_plain_vacuum_and_system_compact_report_invalid_stored_ttl() {
     let g = DirGuard(temp_dir("legacy_ttl_vacuum"));
+    let expired_ts = now_secs() - 10 * 86_400;
+    let fresh_ts = now_secs();
+    let healthy_tables = ["aa_healthy", "zz_healthy"];
     {
         let db = TrajectDb::open(DbConfig::new(&g.0)).unwrap();
         db.query(
@@ -440,6 +448,18 @@ fn tra09_plain_vacuum_and_system_compact_report_invalid_stored_ttl() {
         .unwrap();
         db.query(&format!("INSERT INTO leg_ttl VALUES (1, {})", now_secs() - 10 * 86_400))
             .unwrap();
+        // Healthy tables use a different TTL text, so the catalog patch below leaves them valid.
+        for healthy in healthy_tables {
+            db.query(&format!(
+                "CREATE TABLE {healthy} (id Int64, ts Int64) ENGINE = MergeTree ORDER BY id \
+                 TTL ts + INTERVAL 1 DAY DELETE"
+            ))
+            .unwrap();
+            db.query(&format!(
+                "INSERT INTO {healthy} VALUES (1, {expired_ts}), (2, {fresh_ts})"
+            ))
+            .unwrap();
+        }
     }
     // Simulate a legacy catalog.json containing an unsupported TO VOLUME TTL
     let cat_path = g.0.join("custom_tables").join("catalog.json");
@@ -452,6 +472,21 @@ fn tra09_plain_vacuum_and_system_compact_report_invalid_stored_ttl() {
     std::fs::write(&cat_path, patched).unwrap();
 
     let db = TrajectDb::open(DbConfig::new(&g.0)).unwrap();
+    let ids_of = |table: &str| -> Vec<i64> {
+        db.query(&format!("SELECT id FROM {table} ORDER BY id"))
+            .unwrap()
+            .rows
+            .into_iter()
+            .map(|r| r[0].as_i64().unwrap())
+            .collect()
+    };
+    for healthy in healthy_tables {
+        assert_eq!(
+            ids_of(healthy),
+            vec![1, 2],
+            "{healthy} must still hold its expired row before VACUUM"
+        );
+    }
     let vac_err = db
         .query("VACUUM")
         .expect_err("plain VACUUM must report invalid stored TTL instead of swallowing it");
@@ -459,6 +494,25 @@ fn tra09_plain_vacuum_and_system_compact_report_invalid_stored_ttl() {
         vac_err.to_string().contains("leg_ttl") && vac_err.to_string().contains("TTL"),
         "expected VACUUM error naming leg_ttl and TTL, got: {vac_err}"
     );
+    let vac_msg = vac_err.to_string();
+    assert!(
+        vac_msg.contains("VACUUM failed to compact custom table(s)"),
+        "expected the VACUUM multi-table failure summary, got: {vac_msg}"
+    );
+    for healthy in healthy_tables {
+        assert!(
+            !vac_msg.contains(healthy),
+            "VACUUM error must name only the failed table, not {healthy}: {vac_msg}"
+        );
+        assert_eq!(
+            ids_of(healthy),
+            vec![2],
+            "VACUUM must still compact {healthy} (drop its expired row) when leg_ttl fails"
+        );
+        // A fresh expired row, so SYSTEM COMPACT has work to do on this table too.
+        db.query(&format!("INSERT INTO {healthy} VALUES (3, {expired_ts})"))
+            .unwrap();
+    }
     let sys_err = db
         .query("SYSTEM COMPACT")
         .expect_err("plain SYSTEM COMPACT must report invalid stored TTL instead of swallowing it");
@@ -466,6 +520,22 @@ fn tra09_plain_vacuum_and_system_compact_report_invalid_stored_ttl() {
         sys_err.to_string().contains("leg_ttl") && sys_err.to_string().contains("TTL"),
         "expected SYSTEM COMPACT error naming leg_ttl and TTL, got: {sys_err}"
     );
+    let sys_msg = sys_err.to_string();
+    assert!(
+        sys_msg.contains("SYSTEM COMPACT failed to compact custom table(s)"),
+        "expected the SYSTEM COMPACT multi-table failure summary, got: {sys_msg}"
+    );
+    for healthy in healthy_tables {
+        assert!(
+            !sys_msg.contains(healthy),
+            "SYSTEM COMPACT error must name only the failed table, not {healthy}: {sys_msg}"
+        );
+        assert_eq!(
+            ids_of(healthy),
+            vec![2],
+            "SYSTEM COMPACT must still compact {healthy} (drop its expired row) when leg_ttl fails"
+        );
+    }
     // Row must remain intact!
     let cnt = db.query("SELECT COUNT(*) FROM leg_ttl").unwrap().rows[0][0]
         .as_i64()
@@ -579,5 +649,51 @@ fn tra09_to_date_uses_utc_midnight_for_create_and_alter() {
         let rows = db.query(&format!("SELECT id FROM {name} ORDER BY id")).unwrap().rows;
         assert_eq!(rows.len(), 1, "{name}: {rows:?}");
         assert_eq!(rows[0][0].as_i64(), Some(2));
+    }
+}
+
+/// A TTL on a `Date` or `Date32` column whose stored value is an integer day number (days
+/// since 1970-01-01) must read that value as days. Of rows at today-5 and today+1 under
+/// `d + INTERVAL 1 DAY DELETE`, only today+1 may remain. If the day number were read as epoch
+/// seconds, both rows would land in January 1970 and both would be deleted.
+/// `Date` runs via CREATE TABLE + OPTIMIZE TABLE, `Date32` via ALTER ... MODIFY TTL + VACUUM TABLE.
+#[test]
+fn tra09_date_and_date32_integer_day_ttl_deletes_only_expired_rows() {
+    let g = DirGuard(temp_dir("date_days"));
+    let db = TrajectDb::open(DbConfig::new(&g.0)).unwrap();
+    let today = now_secs().div_euclid(86_400);
+    let (expired_day, future_day) = (today - 5, today + 1);
+
+    db.query(
+        "CREATE TABLE ttl_date (id Int64, d Date) ENGINE = MergeTree ORDER BY id \
+         TTL d + INTERVAL 1 DAY DELETE",
+    )
+    .unwrap();
+    db.query("CREATE TABLE ttl_date32 (id Int64, d Date32) ENGINE = MergeTree ORDER BY id")
+        .unwrap();
+    db.query("ALTER TABLE ttl_date32 MODIFY TTL d + INTERVAL 1 DAY DELETE")
+        .unwrap();
+
+    for (table, action) in [
+        ("ttl_date", "OPTIMIZE TABLE ttl_date FINAL"),
+        ("ttl_date32", "VACUUM TABLE ttl_date32"),
+    ] {
+        db.query(&format!(
+            "INSERT INTO {table} VALUES (1, {expired_day}), (2, {future_day})"
+        ))
+        .unwrap();
+        db.query(action).unwrap();
+        let ids: Vec<i64> = db
+            .query(&format!("SELECT id FROM {table} ORDER BY id"))
+            .unwrap()
+            .rows
+            .into_iter()
+            .map(|r| r[0].as_i64().unwrap())
+            .collect();
+        assert_eq!(
+            ids,
+            vec![2],
+            "{table}: integer-day TTL must delete the today-5 row and keep the today+1 row ({action})"
+        );
     }
 }

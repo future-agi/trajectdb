@@ -127,6 +127,67 @@ fn send_on_stream(
     read_http_response(reader)
 }
 
+/// Open `n` connections that never send a request. On the coordinator listener, which queues new
+/// connections for a worker directly, each one holds a worker in the request-line read for up to
+/// the 10 s header deadline.
+fn pin_workers_with_silent_connections(addr: &str, n: usize) -> Vec<TcpStream> {
+    (0..n)
+        .map(|_| TcpStream::connect(addr).expect("connect silent client"))
+        .collect()
+}
+
+/// Open `n` connections that send a request line but never finish the headers. The single-node
+/// listener parks a socket that has sent nothing in its readiness reactor (no worker held), so a
+/// worker is only taken once request bytes arrive; each of these then holds one in the header
+/// read for up to the 10 s header deadline.
+fn pin_workers_with_partial_requests(addr: &str, n: usize) -> Vec<TcpStream> {
+    (0..n)
+        .map(|_| {
+            let mut s = TcpStream::connect(addr).expect("connect partial-request client");
+            s.write_all(b"GET /health HTTP/1.1\r\n")
+                .expect("write partial request");
+            s
+        })
+        .collect()
+}
+
+/// Wait on a new connection while every worker is pinned. The probe sends `first_bytes` and never
+/// completes a request: an unfinished request line on the single-node listener (so its reactor
+/// queues the socket for a worker), nothing on the coordinator. The server discards bytes it
+/// already received before answering, so its close carries no TCP reset racing the response. The
+/// 8 s read timeout is below the 10 s header deadline that would otherwise free a worker.
+fn await_queued_connection_response(addr: &str, first_bytes: &[u8]) -> (RawResp, Duration) {
+    let mut stream = TcpStream::connect(addr).expect("connect queued client");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(8)))
+        .unwrap();
+    let t0 = Instant::now();
+    if !first_bytes.is_empty() {
+        stream.write_all(first_bytes).expect("write probe bytes");
+    }
+    let mut reader = BufReader::new(stream);
+    let resp = read_http_response(&mut reader);
+    (resp, t0.elapsed())
+}
+
+fn assert_admission_timeout_503(resp: &RawResp, waited: Duration) {
+    assert_eq!(
+        resp.status, 503,
+        "a connection that cannot get a worker must get 503, got {}: {}",
+        resp.status, resp.body
+    );
+    assert_eq!(resp.retry_after_hdr.as_deref(), Some("1"), "missing Retry-After: {}", resp.body);
+    assert!(
+        resp.body.contains("admission queue timeout"),
+        "503 must come from the admission deadline, not a full queue: {}",
+        resp.body
+    );
+    assert!(
+        waited >= Duration::from_millis(1500) && waited < Duration::from_secs(6),
+        "admission timeout 503 should arrive after about 2 s, got {waited:?}"
+    );
+}
+
 fn open_keepalive(addr: &str, path: &str) -> BufReader<TcpStream> {
     let stream = TcpStream::connect(addr).expect("connect");
     stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
@@ -439,6 +500,75 @@ fn test_tra216_fast_lane_saturation_and_small_worker_pool_do_not_starve_ingest()
     );
 
     srv.stop();
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Queued connections, single node: with every worker held, a new connection whose request bytes
+/// have arrived gets 503 + `Retry-After: 1` after the 2 s admission deadline instead of waiting
+/// silently in the queue.
+#[test]
+fn test_tra216_single_node_queued_connection_gets_503_after_admission_timeout() {
+    let dir = temp_dir("admission_timeout");
+    let db = TrajectDb::open(DbConfig::new(&dir)).expect("open db");
+    let mut cfg = HttpServerConfig::new("127.0.0.1:0");
+    cfg.workers = 2; // clamp minimum
+    let srv = spawn_server_with_config(db.clone(), cfg).expect("spawn server");
+
+    let pins = pin_workers_with_partial_requests(&srv.addr, 2);
+    thread::sleep(Duration::from_millis(300));
+    let (resp, waited) = await_queued_connection_response(&srv.addr, b"GET");
+    assert_admission_timeout_503(&resp, waited);
+
+    // Control: once the held connections close, a new connection is served at once.
+    drop(pins);
+    let t0 = Instant::now();
+    let mut c = BufReader::new(TcpStream::connect(&srv.addr).unwrap());
+    c.get_mut()
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let ok = send_on_stream(&mut c, "GET", "/health", &srv.addr, None, true);
+    assert_eq!(ok.status, 200, "control request failed: {}", ok.body);
+    assert!(t0.elapsed() < Duration::from_secs(2), "control took {:?}", t0.elapsed());
+
+    srv.stop();
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Queued connections, coordinator listener: the same 2 s admission deadline applies.
+#[test]
+fn test_tra216_coordinator_queued_connection_gets_503_after_admission_timeout() {
+    let dir = temp_dir("coord_admission_timeout");
+    let db = TrajectDb::open(DbConfig::new(&dir)).expect("open shard db");
+    let mut scfg = HttpServerConfig::new("127.0.0.1:0");
+    scfg.workers = 8;
+    let shard = spawn_server_with_config(db.clone(), scfg).expect("spawn shard");
+
+    let mut ring = ConsistentHashRing::new(64);
+    ring.add_shard(0, vec![format!("http://{}", shard.addr)]);
+    let mut ccfg = CoordinatorConfig::new("127.0.0.1:0");
+    ccfg.workers = 4; // clamp minimum
+    let coord = spawn_coordinator_with_config(ring, ccfg).expect("spawn coordinator");
+
+    let pins = pin_workers_with_silent_connections(&coord.addr, 4);
+    thread::sleep(Duration::from_millis(300));
+    let (resp, waited) = await_queued_connection_response(&coord.addr, b"");
+    assert_admission_timeout_503(&resp, waited);
+
+    // Control: once the held connections close, a new connection is served at once.
+    drop(pins);
+    let t0 = Instant::now();
+    let mut c = BufReader::new(TcpStream::connect(&coord.addr).unwrap());
+    c.get_mut()
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let ok = send_on_stream(&mut c, "GET", "/health", &coord.addr, None, true);
+    assert_eq!(ok.status, 200, "control request failed: {}", ok.body);
+    assert!(t0.elapsed() < Duration::from_secs(2), "control took {:?}", t0.elapsed());
+
+    coord.stop();
+    shard.stop();
     drop(db);
     let _ = std::fs::remove_dir_all(&dir);
 }

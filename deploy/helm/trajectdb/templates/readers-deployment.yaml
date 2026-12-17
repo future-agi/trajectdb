@@ -185,6 +185,9 @@ spec:
               exec:
                 command: ["/bin/sleep", "5"]
           volumeMounts:
+            {{- if .Values.objectStore.caSecret }}
+            {{- include "trajectdb.objectStoreCaMount" . | nindent 12 }}
+            {{- end }}
             - name: nvme-cache
               mountPath: /var/cache/trajectdb
             {{- if .Values.tls.enabled }}
@@ -205,23 +208,26 @@ spec:
             - name: tmp
               mountPath: /tmp
       volumes:
+        {{- if .Values.objectStore.caSecret }}
+        {{- include "trajectdb.objectStoreCaVolume" . | nindent 8 }}
+        {{- end }}
         - name: nvme-cache
           emptyDir:
             sizeLimit: {{ .Values.readers.nvmeCache.sizeLimit | default "50Gi" }}
         {{- if .Values.tls.enabled }}
         - name: mesh-tls
           secret:
-            secretName: {{ .Values.meshTls.readersSecret | default .Values.meshTls.existingSecret }}
+            secretName: {{ required "meshTls.readersSecret or meshTls.existingSecret is required" (.Values.meshTls.readersSecret | default .Values.meshTls.existingSecret) }}
         {{- end }}
         {{- if .Values.auth.enabled }}
         - name: auth
           secret:
-            secretName: {{ .Values.auth.existingSecret }}
+            secretName: {{ required "auth.existingSecret is required" .Values.auth.existingSecret }}
         {{- end }}
         {{- if .Values.kms.enabled }}
         - name: kms
           secret:
-            secretName: {{ .Values.kms.existingSecret }}
+            secretName: {{ required "kms.existingSecret is required" .Values.kms.existingSecret }}
         {{- end }}
         - name: tmp
           emptyDir: {}

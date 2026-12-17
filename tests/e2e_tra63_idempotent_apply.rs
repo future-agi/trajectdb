@@ -5,7 +5,8 @@
 //!   (c) MV WAL feed error after durable custom-table insert followed by retry,
 //!   (d) replay of the original command set,
 //!   (e) replay of a replicated HTTP insert introduced with TRA-15,
-//!   (f) MV feed error after a durable replicated HTTP insert followed by retry.
+//!   (f) MV feed error after a durable replicated HTTP insert followed by retry,
+//!   (g) rewind + reopen replay of `IngestScoreBatch` entries into a `scores`-sourced MV.
 //!
 //! Cases (a) through (d) use commands available on the pre-fix baseline. The HTTP case
 //! uses the wire representation so the file also compiles against that older API.
@@ -251,6 +252,18 @@ fn test_tra63_b_mid_batch_io_error_retry_no_duplicate_rows() {
         err.is_err(),
         "expected mid-batch IO error on t2, got: {err:?}"
     );
+    // The failed pass must persist the entry that succeeded before the error (ins1) and stop
+    // at the failing one, so the retry starts at t2's entry instead of re-running ins1. Without
+    // this the test could pass on t's per-table replay cursor alone.
+    assert_eq!(
+        group.last_applied_index(),
+        ins1_idx,
+        "TRA-63(b): after the failed pass, last_applied must be exactly ins1_idx={ins1_idx}"
+    );
+    assert!(
+        db.is_multi_raft_apply_halted(),
+        "TRA-63(b): the non-deterministic error on t2 must halt apply"
+    );
 
     // Clear the transient IO fault and retry apply_committed()
     fs::remove_dir(&t2_wal).unwrap();
@@ -261,6 +274,10 @@ fn test_tra63_b_mid_batch_io_error_retry_no_duplicate_rows() {
         group.last_applied_index() > ins1_idx,
         "must have applied past ins1_idx={ins1_idx}, got {}",
         group.last_applied_index()
+    );
+    assert!(
+        !db.is_multi_raft_apply_halted(),
+        "TRA-63(b): a successful retry must clear the apply halt"
     );
 
     let t_count = query_single_u64(&db, "SELECT count() FROM t");
@@ -477,10 +494,10 @@ fn test_tra63_e_replay_replicated_http_insert_is_idempotent() {
     fs::remove_dir_all(dir).unwrap();
 }
 
-/// (c) on the replicated ClickHouse HTTP insert path (`POST /` carried by `ApplyLocalHttpWrite`):
-/// an MV feed error after the rows are durable must halt apply on that replica instead of being
-/// recorded as a client error and skipped. The retry must skip the durable insert and feed the MV
-/// target exactly once.
+/// (f) Case (c) on the replicated ClickHouse HTTP insert path (`POST /` carried by
+/// `ApplyLocalHttpWrite`): an MV feed error after the rows are durable must halt apply on that
+/// replica instead of being recorded as a client error and skipped. The retry must skip the
+/// durable insert and feed the MV target exactly once.
 #[test]
 fn test_tra63_f_http_insert_mv_feed_error_halts_then_feeds_mv_once() {
     let dir = make_temp_dir("http_mv_feed_err");
@@ -551,6 +568,115 @@ fn test_tra63_f_http_insert_mv_feed_error_halts_then_feeds_mv_once() {
     assert_eq!(
         mv_count, 10,
         "TRA-63(f): HTTP insert MV feed error + retry must feed the MV exactly once (got {mv_count})"
+    );
+
+    drop(group);
+    drop(db);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+fn make_score(trace: TraceId, score_id: &str, value: f64, version_ns: u64) -> EvalScore {
+    let score_json = trajectdb::codec::json::parse(&format!(
+        r#"{{"score_id":"{score_id}","trace_id":"{}","name":"accuracy","value_num":{value},"version_ns":{version_ns}}}"#,
+        trace.to_hex()
+    ))
+    .unwrap();
+    EvalScore::from_json(&score_json).unwrap()
+}
+
+/// (g) `IngestScoreBatch` replay into a `scores`-sourced MV. Score MV feeds carry no Raft replay
+/// cursor; exactly-once rests on the MV's per-key LWW record (a re-delivered score at an equal
+/// version retracts its earlier contribution before re-adding it, and a lower version is
+/// ignored). Rewinding `applied_index.state` over two score batches, the second of which
+/// re-grades one score at a higher version, then reopening and replaying both entries must
+/// leave `scores` and the MV target unchanged.
+#[test]
+fn test_tra63_g_score_batch_replay_into_scores_mv_is_idempotent() {
+    let dir = make_temp_dir("score_mv_replay");
+    let db_dir = dir.join("db");
+    let raft_dir = dir.join("raft");
+
+    let trace = TraceId::new_random();
+    let first_batch = [
+        make_score(trace, "tra63-g-1", 0.9, 1),
+        make_score(trace, "tra63-g-2", 0.8, 1),
+        make_score(trace, "tra63-g-3", 0.7, 1),
+    ];
+    let regrade = [make_score(trace, "tra63-g-1", 0.1, 2)];
+
+    let first_idx;
+    let regrade_idx;
+    {
+        let (db, group) = open_single_node(&db_dir, &raft_dir);
+        let _ = group.trigger_election().expect("elect leader");
+
+        let (idx, term, _) = group
+            .propose_cmd_local(
+                MultiRaftCmd::execute_ddl(
+                    0,
+                    "CREATE MATERIALIZED VIEW mv_sc TO mv_sc_target AS SELECT name, countState() AS c FROM scores GROUP BY name"
+                        .to_string(),
+                    None,
+                ),
+                None,
+            )
+            .unwrap()
+            .unwrap();
+        group
+            .wait_for_commit(idx, term, 1, Duration::from_secs(5))
+            .unwrap();
+
+        let (idx, term, _) = group
+            .propose_cmd_local(MultiRaftCmd::from_scores(0, &first_batch), None)
+            .unwrap()
+            .unwrap();
+        group
+            .wait_for_commit(idx, term, first_batch.len(), Duration::from_secs(5))
+            .unwrap();
+        first_idx = idx;
+
+        let (idx, term, _) = group
+            .propose_cmd_local(MultiRaftCmd::from_scores(0, &regrade), None)
+            .unwrap()
+            .unwrap();
+        group
+            .wait_for_commit(idx, term, regrade.len(), Duration::from_secs(5))
+            .unwrap();
+        regrade_idx = idx;
+
+        // Positive control before the rewind: 3 score keys, the re-grade replaced one of them.
+        assert_eq!(query_single_u64(&db, "SELECT count() FROM scores"), 3);
+        assert_eq!(
+            query_single_u64(&db, "SELECT countMerge(c) FROM mv_sc_target"),
+            3
+        );
+    }
+
+    // Simulate kill -9 before `applied_index.state` covered either score batch.
+    let applied_state = raft_dir
+        .join("multi_raft")
+        .join("shard_0")
+        .join("applied_index.state");
+    fs::write(&applied_state, format!("applied_index={}\n", first_idx - 1)).unwrap();
+
+    let (db, group) = open_single_node(&db_dir, &raft_dir);
+    let _ = group.trigger_election().expect("re-elect leader");
+    group.apply_committed().expect("replay score batches");
+    assert!(
+        group.last_applied_index() >= regrade_idx,
+        "must have re-applied through regrade_idx={regrade_idx}, got {}",
+        group.last_applied_index()
+    );
+
+    let scores_count = query_single_u64(&db, "SELECT count() FROM scores");
+    let mv_count = query_single_u64(&db, "SELECT countMerge(c) FROM mv_sc_target");
+    assert_eq!(
+        scores_count, 3,
+        "TRA-63(g): replaying IngestScoreBatch duplicated scores (got {scores_count})"
+    );
+    assert_eq!(
+        mv_count, 3,
+        "TRA-63(g): replaying IngestScoreBatch fed the scores MV again (got {mv_count})"
     );
 
     drop(group);

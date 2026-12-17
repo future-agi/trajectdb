@@ -7,10 +7,13 @@
 //! 2. Large (>= 10,000-row) ClickHouse HTTP `JSONEachRow` columnar fast-path inserts under Raft
 //!    (the first apply is proven to take the direct `.ctseg` path via `table_disk_stats`, and
 //!    replay must keep exact row count `N` and the single segment).
-//! 3. `ALTER TABLE ... CLEAR COLUMN` plus sibling mutations (`UPDATE` increment, `DELETE`,
-//!    `TRUNCATE`) followed by later writes under Raft replay (replaying the earlier mutation must
-//!    preserve later writes and never double-apply).
-//! 4. Materialized views created mid-replay-window (both `POPULATE` and empty) must record their
+//! 3. `ALTER TABLE ... CLEAR COLUMN` plus sibling mutations (`UPDATE` increment, `DELETE`)
+//!    followed by later writes under Raft replay (replaying the earlier mutation must preserve
+//!    later writes and never double-apply).
+//! 4. `TRUNCATE TABLE` at index N followed by an INSERT at N+1, replayed from N after a rewind and
+//!    reopen (replaying the TRUNCATE must not wipe the rows written at N+1, and the INSERT must
+//!    not add them twice).
+//! 5. Materialized views created mid-replay-window (both `POPULATE` and empty) must record their
 //!    creation cursor so replaying earlier base-table inserts never double-counts into them, while
 //!    subsequent inserts apply normally.
 
@@ -519,6 +522,74 @@ fn test_clear_column_and_mutation_replay_preserves_later_writes() {
         "replaying DELETE WHERE id = 99 must NOT delete a row inserted later"
     );
     assert_eq!(query_single_u64(&db, "SELECT count() FROM ledger"), 3);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// Crash window `[TRUNCATE t @ N, INSERT t @ N+1]`: `applied_index.state` still says N-1 while
+/// both entries are durable. On replay the TRUNCATE at N must be skipped by the table's replay
+/// cursor (it already ran, and re-running it would wipe the rows written at N+1), and the INSERT
+/// at N+1 must be skipped too, so the table holds exactly the post-TRUNCATE rows.
+#[test]
+fn test_truncate_then_insert_replay_keeps_later_rows() {
+    let dir = make_temp_dir("truncate_window");
+    let db_dir = dir.join("db");
+    let raft_dir = dir.join("raft");
+
+    let trunc_idx;
+    let after_idx;
+    {
+        let (db, group) = open_single_node(&db_dir, &raft_dir);
+        let _ = group.trigger_election().expect("elect leader");
+
+        propose_and_wait(
+            &group,
+            MultiRaftCmd::execute_ddl(
+                0,
+                "CREATE TABLE trunc_t (id UInt64, grp String) ENGINE = MergeTree ORDER BY id".into(),
+                None,
+            ),
+        );
+        propose_and_wait(
+            &group,
+            MultiRaftCmd::execute_ddl(
+                0,
+                "INSERT INTO trunc_t (id, grp) VALUES (1, 'old'), (2, 'old'), (3, 'old')".into(),
+                None,
+            ),
+        );
+        trunc_idx = propose_and_wait(
+            &group,
+            MultiRaftCmd::execute_ddl(0, "TRUNCATE TABLE trunc_t".into(), None),
+        );
+        after_idx = propose_and_wait(
+            &group,
+            MultiRaftCmd::insert_custom_rows(
+                0,
+                "trunc_t".into(),
+                r#"[{"id":10,"grp":"new"},{"id":11,"grp":"new"}]"#.into(),
+                None,
+            ),
+        );
+        assert!(after_idx > trunc_idx, "the INSERT must follow the TRUNCATE in the log");
+
+        assert_eq!(query_single_u64(&db, "SELECT count() FROM trunc_t"), 2);
+        assert_eq!(query_single_u64(&db, "SELECT sum(id) FROM trunc_t"), 21);
+    }
+
+    // Rewind to just before the TRUNCATE, reopen, and replay [TRUNCATE @ N, INSERT @ N+1].
+    let (db, _group) = rewind_and_replay(&db_dir, &raft_dir, trunc_idx - 1, after_idx);
+    assert_eq!(
+        query_single_u64(&db, "SELECT count() FROM trunc_t"),
+        2,
+        "replaying TRUNCATE @ N must not wipe the rows inserted at N+1, and the INSERT must not \
+         add them twice"
+    );
+    assert_eq!(
+        query_single_u64(&db, "SELECT sum(id) FROM trunc_t"),
+        21,
+        "after replay the table must hold exactly ids 10 and 11 (no pre-TRUNCATE row may return)"
+    );
 
     let _ = fs::remove_dir_all(&dir);
 }

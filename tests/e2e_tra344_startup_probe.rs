@@ -325,9 +325,18 @@ fn bin_serve_and_reader_empty_prefix_positive_controls() {
 const GCS_BUCKET: &str = "tra344-bucket";
 const GCS_TOKEN: &str = "tra344-token";
 /// Delay added to every ranged GCS read once seeding is done. Each segment open makes at least
-/// three dependent ranged reads and the mount opens 16 segments at a time, so 80 segments take
-/// about 5 waves x 4 reads x 0.5 s = 10 s.
+/// four dependent ranged reads (trailer, footer, zonemap block, then the `.tidx` header, which
+/// the stub delays even when no `.tidx` exists; non-contiguous metadata sections add more), and
+/// one prefix opens at most 16 segments at a time.
 const SLOW_RANGE_MS: u64 = 500;
+/// Minimum delayed ranged reads per segment open (see `SLOW_RANGE_MS`).
+const DELAYED_READS_PER_OPEN: usize = 4;
+/// Segments seeded per prefix. 80 opens x 4 reads x 0.5 s spread over 16 workers cannot finish
+/// in under 10 s, the mount length the acceptance check asks for.
+const SLOW_MOUNT_SEGMENTS: usize = 80;
+/// `/healthz` must answer within 2 s of spawn and the mount needs at least 10 s, so `/readyz`
+/// cannot turn 200 sooner than 8 s after `/healthz` first answers.
+const MIN_SLOW_MOUNT_WINDOW: Duration = Duration::from_secs(8);
 
 type StubObjects = BTreeMap<String, (u64, Vec<u8>)>;
 type StubRequest = (String, String, HashMap<String, String>, Vec<u8>);
@@ -757,7 +766,7 @@ fn bin_serve_slow_gcs_mount_answers_healthz_while_readyz_waits() {
     let bin = env!("CARGO_BIN_EXE_trajectdb");
     let tmp = DirGuard::new("bin_slow_serve");
     let gcs = SlowGcsStub::start();
-    let seg_count = 80usize;
+    let seg_count = SLOW_MOUNT_SEGMENTS;
     seed_gcs_prefix(&gcs.store(), &tmp.path().join("seed"), "slow-shard", "tra344-slow", seg_count);
     gcs.state.range_delay_ms.store(SLOW_RANGE_MS, Ordering::Release);
 
@@ -814,13 +823,13 @@ fn bin_serve_slow_gcs_mount_answers_healthz_while_readyz_waits() {
     // 2. /readyz turns 200 only after the slow mount, and the count covers every segment.
     let (ready_at, _) = wait_readyz(&mut child.0, &health, t0, &log_path, "serve");
     assert!(
-        gcs.delayed_range_gets() >= seg_count,
+        gcs.delayed_range_gets() >= DELAYED_READS_PER_OPEN * seg_count,
         "serve mounted without the slow ranged reads ({} delayed GETs for {seg_count} segments)",
         gcs.delayed_range_gets()
     );
     assert!(
-        ready_at.saturating_sub(healthy_at) >= Duration::from_millis(2 * SLOW_RANGE_MS),
-        "serve: the mount was not slow (healthz at {healthy_at:?}, ready at {ready_at:?})"
+        ready_at.saturating_sub(healthy_at) >= MIN_SLOW_MOUNT_WINDOW,
+        "serve: the mount was shorter than the 10 s the check needs (healthz at {healthy_at:?}, ready at {ready_at:?})"
     );
     let (h_after, _) = http_get(&health, "/healthz").unwrap();
     assert_eq!(h_after, 200);
@@ -847,7 +856,7 @@ fn bin_reader_slow_gcs_mount_of_three_prefixes_answers_healthz_while_readyz_wait
     let tmp = DirGuard::new("bin_slow_reader");
     let gcs = SlowGcsStub::start();
     let store = gcs.store();
-    let per_prefix = 48usize;
+    let per_prefix = SLOW_MOUNT_SEGMENTS;
     let prefixes = ["slow-p0", "slow-p1", "slow-p2"];
     for (i, prefix) in prefixes.iter().enumerate() {
         seed_gcs_prefix(
@@ -910,14 +919,16 @@ fn bin_reader_slow_gcs_mount_of_three_prefixes_answers_healthz_while_readyz_wait
         "reader: all three prefixes must be mounted: {ready_body}"
     );
     assert!(
-        gcs.delayed_range_gets() >= prefixes.len() * per_prefix,
+        gcs.delayed_range_gets() >= DELAYED_READS_PER_OPEN * prefixes.len() * per_prefix,
         "reader mounted without the slow ranged reads ({} delayed GETs for {} segments)",
         gcs.delayed_range_gets(),
         prefixes.len() * per_prefix
     );
+    // Each prefix has its own 16-worker pool and the prefixes open in parallel. Readiness waits
+    // for every prefix, and each one needs at least 10 s.
     assert!(
-        ready_at.saturating_sub(healthy_at) >= Duration::from_millis(2 * SLOW_RANGE_MS),
-        "reader: the mount was not slow (healthz at {healthy_at:?}, ready at {ready_at:?})"
+        ready_at.saturating_sub(healthy_at) >= MIN_SLOW_MOUNT_WINDOW,
+        "reader: the mount was shorter than the 10 s the check needs (healthz at {healthy_at:?}, ready at {ready_at:?})"
     );
     let (h_after, _) = http_get(&health, "/healthz").unwrap();
     assert_eq!(h_after, 200);

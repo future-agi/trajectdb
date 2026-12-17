@@ -1451,7 +1451,10 @@
       $('res-main').innerHTML = `<div class="empty-state">No rows to chart.</div>`;
       return;
     }
-    const numCols = cols.map((c, i) => ({ c, i })).filter(({ i }) => rows.some((r) => typeof r[i] === 'number' || typeof r[i] === 'bigint'));
+    // Only finite numbers and BigInts (lossless Int64/UInt64 cells) are plotted. A NULL, NaN, Infinity
+    // or non-numeric Y value leaves its row out of the chart instead of drawing it as 0 (TRA-356).
+    const plottable = (v) => typeof v === 'bigint' || Number.isFinite(v);
+    const numCols = cols.map((c, i) => ({ c, i })).filter(({ i }) => rows.some((r) => plottable(r[i])));
     if (!numCols.length) {
       $('res-main').innerHTML = `<div class="empty-state">No numeric columns found in this result set for charting.</div>`;
       return;
@@ -1465,7 +1468,7 @@
     $('res-main').dataset.chartXName = cols[xIdx];
     $('res-main').dataset.chartYName = cols[yIdx];
     const sample = rows.slice(0, 40);
-    const vals = sample.map((r) => Number(r[yIdx]) || 0);
+    const vals = sample.map((r) => r[yIdx]).filter(plottable).map(Number);
     const maxV = Math.max(...vals.map(Math.abs), 1e-9);
     const W = 760, H = 300, padL = 62, padB = 56, padT = 18, padR = 16;
     const plotW = W - padL - padR, plotH = H - padT - padB;
@@ -1473,11 +1476,12 @@
 
     let bars = '';
     sample.forEach((r, i) => {
-      const v = Number(r[yIdx]) || 0;
-      const h = Math.max(2, (Math.abs(v) / maxV) * plotH);
+      const v = r[yIdx];
+      if (!plottable(v)) return;
+      const h = Math.max(2, (Math.abs(Number(v)) / maxV) * plotH);
       const x = padL + i * (plotW / sample.length) + 2;
       const y = padT + (plotH - h);
-      const lbl = String(r[xIdx] ?? i).slice(0, 12);
+      const lbl = String(r[xIdx] ?? 'NULL').slice(0, 12);
       bars += `<rect x="${x.toFixed(1)}" y="${y.toFixed(1)}" width="${barW.toFixed(1)}" height="${h.toFixed(1)}" rx="3" fill="url(#tdbGrad)"><title>${esc(lbl)}: ${esc(v)}</title></rect>`;
       if (sample.length <= 20 || i % Math.ceil(sample.length / 15) === 0) {
         bars += `<text x="${(x + barW / 2).toFixed(1)}" y="${H - padB + 14}" font-size="10" fill="var(--text-muted)" text-anchor="end" transform="rotate(-30 ${(x + barW / 2).toFixed(1)} ${H - padB + 14})">${esc(lbl)}</text>`;
@@ -1814,15 +1818,16 @@
     if (!tbl) return toast('Select a target table first', 'warn');
     const targetProf = Object.assign({}, activeProfile());
     const targetDb = state.activeDb || 'default';
+    let rows = [];
+    let done = 0;
     try {
-      const rows = parseImportRows($('imp-text').value);
+      rows = parseImportRows($('imp-text').value);
       if (!rows.length) return toast('No rows found to import', 'warn');
       const tableCols = await ensureColumns(tbl);
       const typeByCol = new Map((tableCols || []).map((c) => [c.name, c.type]));
       const cols = Object.keys(rows[0]);
       const sqlLit = (v, colName) => sqlLitForType(v, typeByCol.get(colName) || '');
       const chunkSz = 250;
-      let done = 0;
       for (let i = 0; i < rows.length; i += chunkSz) {
         if (i > 0) {
           const curProf = activeProfile();
@@ -1849,8 +1854,10 @@
       toast(`Imported ${fmtNum(done)} rows into ${tbl} on ${targetProf.name} (db=${targetDb})`, 'ok');
       await refreshCatalog();
     } catch (e) {
-      $('imp-status').textContent = 'Import error: ' + e.message;
-      toast('Import failed: ' + e.message, 'err');
+      const reason = String(e && e.message || e).replace(/[.\s]+$/, '');
+      const wrote = `Wrote ${fmtNum(done)} / ${fmtNum(rows.length)} rows into ${tbl} on ${targetProf.name} (db=${targetDb}) before the error.`;
+      $('imp-status').textContent = `Import error: ${reason}. ${wrote}`;
+      toast(`Import failed: ${reason}. ${wrote}`, 'err');
     }
   };
 

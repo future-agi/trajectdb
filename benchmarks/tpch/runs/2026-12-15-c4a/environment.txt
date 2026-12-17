@@ -1,0 +1,13 @@
+date=2026-12-15T08:07:01Z
+Linux <host> 7.0.0-1021-gcp #23~24.04.1-Ubuntu SMP PREEMPT Wed Dec  2 18:13:16 UTC 2026 aarch64 aarch64 aarch64 GNU/Linux
+CPU(s):                                  16
+Vendor ID:                               ARM
+Model name:                              Neoverse-V2
+               total        used        free      shared  buff/cache   available
+Mem:              62           4          51           0           7          58
+NAME    MODEL         SIZE
+loop0                61.9M
+loop1                 187M
+loop2                27.9M
+nvme0n1 nvme_card-pd  250G
+/dev/nvme0n1p1 ext4   rw,relatime,discard,errors=remount-ro,commit=30

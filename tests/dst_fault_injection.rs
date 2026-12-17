@@ -7,9 +7,11 @@
 //! 2. REAL transient S3 503 errors + ambiguous post-commit `put_if_none_match` lost-response faults
 //!    (proving `commit_nonce` recovery never deletes live committed segments!), seed-ordered sequential
 //!    compactor invocations under ambiguous CAS, deferred grace-period GC, and fail-closed bit-rot detection!
-//! 3. Randomized WAL torn-tail garbage appends + decoded `.tseg` `col_user`, every LZ4-decoded `.tseg`
-//!    row section (`rg_N` / legacy `rows`, soft-deleted rows included), WAL, `wal_archive/`, and audit
-//!    verification of GDPR non-resurrection!
+//! 3. Randomized WAL torn-tail appends (raw garbage, a full header with a torn body, and a complete
+//!    final frame with a bad CRC, drawn from a fault PRNG separate from the workload PRNG) + decoded
+//!    `.tseg` `col_user`, every LZ4-decoded `.tseg` row section (`rg_N` / legacy `rows`,
+//!    soft-deleted rows included), WAL, `wal_archive/`, and audit verification of GDPR
+//!    non-resurrection!
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, OpenOptions};
@@ -667,7 +669,9 @@ fn test_dst_s3_primary_cas_races_transient_errors_and_bitrot() {
         }
         drop(writer);
 
-        // Keep ambiguous lost-response CAS active during concurrent compactor race (disable transient PUT so both race CAS!)
+        // Two compactors share a store that loses the response of every CAS commit
+        // (`ambiguous_cas_every_n = 1`) and injects no transient PUT faults. They run one after the
+        // other below, in a seed-chosen order; nothing here runs them concurrently.
         let comp_store = Arc::new(FaultyObjectStore::new(mem.clone(), 0, 1));
         let c1 = Arc::new(
             StatelessCompactor::new(
@@ -778,9 +782,13 @@ fn test_dst_crash_at_every_write_and_gdpr_no_resurrection() {
     let mut total_torn_tail_injections: usize = 0;
     let mut total_injected_junk_bytes: u64 = 0;
     let mut total_repaired_tail_bytes: u64 = 0;
+    let mut total_archive_segments: usize = 0;
+    let mut total_archive_exempt: usize = 0;
 
     for seed in 1..=25u64 {
         let mut rng = SimRng::new(seed * 9973 + 42);
+        // Keep workload choices independent of how many random fault bytes are drawn.
+        let mut faults = SimRng::new(seed * 7919 + 17);
         let dir = base.join(format!("seed_{seed}"));
         let mut alive_spans: HashMap<SpanId, String> = HashMap::new();
         let mut purged_users: HashSet<String> = HashSet::new();
@@ -805,19 +813,38 @@ fn test_dst_crash_at_every_write_and_gdpr_no_resurrection() {
                 Some(alive_spans.len() as i64),
                 "DST seed {seed} cycle {cycle}: span count mismatch after restart"
             );
-            if !purged_users.is_empty() {
+            // The per-user row counts must equal the live spans this run tracks. A result with no
+            // readable `(user_id, count)` row cannot pass while any live span exists, and a row
+            // whose `user_id` is not a string leaves its spans out of the map, so it fails too.
+            // With no live span, `COUNT(*) = 0` above already rules out a resurrection.
+            if !purged_users.is_empty() || !alive_spans.is_empty() {
                 let uq = db
                     .query("SELECT user_id, COUNT(*) FROM spans GROUP BY user_id")
                     .unwrap();
-                let seen_users: HashSet<String> = uq
+                let seen_counts: HashMap<String, i64> = uq
                     .rows
                     .iter()
-                    .filter_map(|r| r.first().and_then(|v| v.as_str()).map(str::to_string))
+                    .filter_map(|r| {
+                        let user = r.first().and_then(|v| v.as_str())?;
+                        let count = r.get(1).and_then(|v| v.as_i64())?;
+                        Some((user.to_string(), count))
+                    })
                     .collect();
                 for pu in &purged_users {
                     assert!(
-                        !seen_users.contains(pu),
+                        !seen_counts.contains_key(pu),
                         "DST seed {seed} cycle {cycle}: GDPR RESURRECTION of user {pu}!"
+                    );
+                }
+                if !alive_spans.is_empty() {
+                    let mut expected_counts: HashMap<String, i64> = HashMap::new();
+                    for uid in alive_spans.values() {
+                        *expected_counts.entry(uid.clone()).or_insert(0) += 1;
+                    }
+                    assert_eq!(
+                        seen_counts, expected_counts,
+                        "DST seed {seed} cycle {cycle}: per-user span counts after restart \
+                         differ from the live spans"
                     );
                 }
             }
@@ -862,8 +889,10 @@ fn test_dst_crash_at_every_write_and_gdpr_no_resurrection() {
             }
             drop(db);
 
-            // Inject randomized torn-tail garbage bytes onto active WAL segment using the engine's
-            // `list_wal_segments` (`wal_<u64>.log`, written as `wal_{id:08}.log`) helper.
+            // Inject a randomized torn tail onto the active WAL segment found with the engine's
+            // `list_wal_segments` (`wal_<u64>.log`, written as `wal_{id:08}.log`) helper: raw
+            // garbage on cycle 0, a full frame header with a torn body on cycle 1, and a complete
+            // final frame with a bad CRC on cycle 2.
             let wal_dir = dir.join("wal");
             let wals = trajectdb::storage::wal::list_wal_segments(&wal_dir).unwrap();
             let (_, last_wal) = wals.last().unwrap_or_else(|| {
@@ -875,8 +904,24 @@ fn test_dst_crash_at_every_write_and_gdpr_no_resurrection() {
             {
                 use std::io::Write;
                 let mut f = OpenOptions::new().append(true).open(last_wal).unwrap();
-                let junk_len = 1 + (rng.gen_range(19) as usize);
-                let junk: Vec<u8> = (0..junk_len).map(|_| rng.next_u64() as u8).collect();
+                let bytes = 1 + faults.gen_range(19) as usize;
+                let mut junk: Vec<u8> = (0..bytes).map(|_| faults.next_u64() as u8).collect();
+                if cycle > 0 {
+                    // Exercise both a full header with a torn body and a complete
+                    // final frame with a bad CRC, in addition to raw garbage.
+                    let mut body = (1 + faults.gen_range(10_000)).to_le_bytes().to_vec();
+                    body.push(trajectdb::storage::wal::WalRecordType::Span as u8);
+                    body.append(&mut junk);
+                    junk.extend_from_slice(&(body.len() as u32).to_le_bytes());
+                    junk.extend_from_slice(
+                        &(!trajectdb::crypto::crc32c::crc32c(&body)).to_le_bytes(),
+                    );
+                    if cycle == 1 {
+                        body.truncate(1 + faults.gen_range((body.len() - 1) as u64) as usize);
+                    }
+                    junk.extend_from_slice(&body);
+                }
+                let junk_len = junk.len();
                 f.write_all(&junk).unwrap();
                 f.sync_data().unwrap();
                 pending_junk_len = junk_len as u64;
@@ -899,8 +944,9 @@ fn test_dst_crash_at_every_write_and_gdpr_no_resurrection() {
 
         // Verify every on-disk file recursively (decoded `.tseg` `col_user` incl. soft-deleted
         // rows, a byte scan of every LZ4-decoded `.tseg` row section incl. soft-deleted rows,
-        // decoded `wal/wal_*.log` excluding `GdprPurgeUser`, and raw bytes of other files),
-        // with a positive control asserting every live user_id is actually found.
+        // decoded `wal/wal_*.log` and `wal_archive/wal_*.log` excluding `GdprPurgeUser`, and raw
+        // bytes of other files), with positive controls: every live user_id must be found, and at
+        // least one must be found by the WAL decoder itself (in `wal/` or `wal_archive/`).
         // Run this BEFORE executing the verification `WHERE user_id = '{pu}'` SQL queries below,
         // which legitimately anchor their own SQL text into `audit/siem_audit.jsonl`.
         let live_users: Vec<String> = alive_spans
@@ -911,10 +957,12 @@ fn test_dst_crash_at_every_write_and_gdpr_no_resurrection() {
             .collect();
         let mut all_targets: Vec<&str> = purged_users.iter().map(String::as_str).collect();
         all_targets.extend(live_users.iter().map(String::as_str));
-        let scan_hits = scan_storage_for_user_ids(&dir, &all_targets);
+        let scan = scan_storage_for_user_ids(&dir, &all_targets);
+        total_archive_segments += scan.archive_segments;
+        total_archive_exempt += scan.archive_exempt.len();
 
         for pu in &purged_users {
-            if let Some(locs) = scan_hits.get(pu.as_str()) {
+            if let Some(locs) = scan.hits.get(pu.as_str()) {
                 panic!(
                     "DST seed {seed}: purged user '{pu}' leaked on disk at {locs:?}!"
                 );
@@ -922,9 +970,27 @@ fn test_dst_crash_at_every_write_and_gdpr_no_resurrection() {
         }
         for lu in &live_users {
             assert!(
-                scan_hits.contains_key(lu.as_str()),
+                scan.hits.contains_key(lu.as_str()),
                 "DST seed {seed}: positive control failed — scanner could not find live user '{lu}' in {}",
                 dir.display()
+            );
+        }
+        // Every ingested span was appended to the WAL as a Span record. Segments leave `wal/` only
+        // through `WriteAheadLog::checkpoint_and_prune`, which copies them to `wal_archive/`
+        // first, and this run stays far below the archive retention caps. So if no live user has
+        // a WAL hit, the WAL decoder saw nothing; the `.tseg` hits above cannot stand in for it.
+        if !live_users.is_empty() {
+            assert!(
+                live_users.iter().any(|lu| {
+                    scan.hits.get(lu.as_str()).is_some_and(|locs| {
+                        locs.iter()
+                            .any(|l| l.starts_with("wal:") || l.starts_with("wal_archive:"))
+                    })
+                }),
+                "DST seed {seed}: WAL positive control failed — no live user was found in \
+                 wal/ or wal_archive/ under {}: {:?}",
+                dir.display(),
+                scan.hits
             );
         }
 
@@ -944,6 +1010,9 @@ fn test_dst_crash_at_every_write_and_gdpr_no_resurrection() {
         );
     }
 
+    eprintln!(
+        "DST repairs: {total_torn_tail_injections} injections, {total_injected_junk_bytes} bytes written, {total_repaired_tail_bytes} bytes repaired"
+    );
     assert!(
         total_torn_tail_injections >= 75,
         "DST must actually inject torn-tail WAL bytes on every cycle of every seed (got {total_torn_tail_injections})"
@@ -951,6 +1020,22 @@ fn test_dst_crash_at_every_write_and_gdpr_no_resurrection() {
     assert_eq!(
         total_repaired_tail_bytes, total_injected_junk_bytes,
         "WAL recovery must truncate every injected torn-tail byte across all 75 cycles"
+    );
+    // Run-wide, not per seed: whether a seed archives anything depends on its PRNG draws. A
+    // purged user's pre-purge Span records cannot stay in `wal/` (the leak check above reports
+    // them), and segments leave `wal/` only by being archived, so every seed whose victim had
+    // spans before the purge contributes an exemption. Require that at least one seed did, so the
+    // `wal_archive/` branch and its purge-LSN exemption actually run here. The self-test
+    // `test_dst_gdpr_scanner_self_test_wal_archive_exemption_stops_at_purge_lsn` shows the
+    // exemption stops at the purge LSN.
+    assert!(
+        total_archive_segments > 0,
+        "DST must decode at least one wal_archive/wal_*.log segment across all seeds"
+    );
+    assert!(
+        total_archive_exempt > 0,
+        "DST must exempt at least one archived pre-purge record by its retained GdprPurgeUser \
+         LSN across all seeds"
     );
 
     let _ = fs::remove_dir_all(&base);
@@ -969,15 +1054,25 @@ fn collect_files_recursive(dir: &std::path::Path, out: &mut Vec<std::path::PathB
     }
 }
 
-fn scan_storage_for_user_ids(
-    root: &std::path::Path,
-    targets: &[&str],
-) -> std::collections::BTreeMap<String, Vec<String>> {
+/// What [`scan_storage_for_user_ids`] found under one data dir.
+#[derive(Default)]
+struct GdprScan {
+    /// Target id -> every place it was found: `tseg:`, `tseg-rows:`, `wal:`, `wal_archive:`,
+    /// `audit:` or `raw:`, then the file (plus `:lsn=N` for WAL records, `:line=N` for audit).
+    hits: BTreeMap<String, Vec<String>>,
+    /// `wal_archive/` records that contain a target id but are not reported, because their LSN is
+    /// below a retained `GdprPurgeUser` record for that id (`<target>:<file>:lsn=N`).
+    archive_exempt: Vec<String>,
+    /// Number of `wal_archive/wal_*.log` segments decoded.
+    archive_segments: usize,
+}
+
+fn scan_storage_for_user_ids(root: &std::path::Path, targets: &[&str]) -> GdprScan {
     use trajectdb::storage::columnar_seg::ColumnarSegment;
     use trajectdb::storage::wal::{WalRecordType, read_wal_segment_entries};
 
-    let mut hits: std::collections::BTreeMap<String, Vec<String>> =
-        std::collections::BTreeMap::new();
+    let mut scan = GdprScan::default();
+    let hits = &mut scan.hits;
     let mut files = Vec::new();
     collect_files_recursive(root, &mut files);
     files.sort();
@@ -1054,23 +1149,29 @@ fn scan_storage_for_user_ids(
             let entries = read_wal_segment_entries(&path)
                 .unwrap_or_else(|e| panic!("read WAL {}: {e}", path.display()));
             let is_archive = parent_name == "wal_archive";
+            if is_archive {
+                scan.archive_segments += 1;
+            }
             for entry in entries {
                 if entry.record_type == WalRecordType::GdprPurgeUser {
                     continue;
                 }
                 for &t in targets {
-                    if is_archive && purge_lsns.get(t).is_some_and(|&pl| entry.lsn < pl) {
+                    let needle = t.as_bytes();
+                    if needle.is_empty()
+                        || !entry.payload.windows(needle.len()).any(|w| w == needle)
+                    {
                         continue;
                     }
-                    let needle = t.as_bytes();
-                    if !needle.is_empty()
-                        && entry.payload.windows(needle.len()).any(|w| w == needle)
-                    {
-                        let tag = if is_archive { "wal_archive" } else { "wal" };
-                        hits.entry(t.to_string())
-                            .or_default()
-                            .push(format!("{tag}:{}:lsn={}", path.display(), entry.lsn));
+                    let loc = format!("{}:lsn={}", path.display(), entry.lsn);
+                    if is_archive && purge_lsns.get(t).is_some_and(|&pl| entry.lsn < pl) {
+                        scan.archive_exempt.push(format!("{t}:{loc}"));
+                        continue;
                     }
+                    let tag = if is_archive { "wal_archive" } else { "wal" };
+                    hits.entry(t.to_string())
+                        .or_default()
+                        .push(format!("{tag}:{loc}"));
                 }
             }
         } else if fname == "siem_audit.jsonl" {
@@ -1103,7 +1204,7 @@ fn scan_storage_for_user_ids(
             }
         }
     }
-    hits
+    scan
 }
 
 #[test]
@@ -1120,7 +1221,7 @@ fn test_dst_gdpr_scanner_self_test_catches_dict_and_wal_plants() {
     ));
     let _ = fs::remove_dir_all(&base);
 
-    // (a) Plant a purged id as a non-first entry of the `col_user` dictionary in a `.tseg` file.
+    // (a) Plant a purged id as the second entry of the `col_user` dictionary in a `.tseg` file.
     let seg_root = base.join("seg_plant");
     {
         let mut cfg = DbConfig::new(&seg_root);
@@ -1133,6 +1234,13 @@ fn test_dst_gdpr_scanner_self_test_catches_dict_and_wal_plants() {
             user_id: "aaa_first_dict_user".to_string(),
             ..Default::default()
         };
+        let s1b = Span {
+            trace_id: TraceId([1u8; 16]),
+            span_id: SpanId([3u8; 8]),
+            name: "first_span_again".to_string(),
+            user_id: "aaa_first_dict_user".to_string(),
+            ..Default::default()
+        };
         let s2 = Span {
             trace_id: TraceId([2u8; 16]),
             span_id: SpanId([2u8; 8]),
@@ -1140,11 +1248,46 @@ fn test_dst_gdpr_scanner_self_test_catches_dict_and_wal_plants() {
             user_id: "zzz_planted_purged_user".to_string(),
             ..Default::default()
         };
-        db.ingest_spans(vec![s1, s2]).unwrap();
+        db.ingest_spans(vec![s1, s1b, s2]).unwrap();
         db.flush().unwrap();
     }
-    let seg_hits = scan_storage_for_user_ids(&seg_root, &["zzz_planted_purged_user"]);
-    let seg_locs = seg_hits
+    // Pin the plant's dictionary position. In the default `Balanced` profile a column with at most
+    // 256 distinct values is dictionary-coded, and the dictionary is ordered by descending
+    // frequency (`encode_string_column_with_profile` and `build_freq_sorted_dict` in
+    // `src/codec/columnar.rs`). `raw_user_ids()` decodes exactly the
+    // values the dictionary was built from, so two `aaa_first_dict_user` rows and one plant put
+    // the plant at dictionary index 1, whatever the row order.
+    {
+        use trajectdb::storage::columnar_seg::ColumnarSegment;
+        let mut seg_files = Vec::new();
+        collect_files_recursive(&seg_root, &mut seg_files);
+        seg_files.retain(|p| p.extension().and_then(|e| e.to_str()) == Some("tseg"));
+        let planted: Vec<Vec<String>> = seg_files
+            .iter()
+            .map(|p| {
+                ColumnarSegment::open(p)
+                    .and_then(|seg| seg.raw_user_ids())
+                    .unwrap_or_else(|e| panic!("decode col_user {}: {e}", p.display()))
+            })
+            .filter(|users| users.iter().any(|u| u == "zzz_planted_purged_user"))
+            .collect();
+        assert_eq!(
+            planted.len(),
+            1,
+            "expected exactly one .tseg holding the plant under {}, got {planted:?}",
+            seg_root.display()
+        );
+        let users = &planted[0];
+        let count = |name: &str| users.iter().filter(|u| u.as_str() == name).count();
+        assert_eq!(
+            (users.len(), count("aaa_first_dict_user"), count("zzz_planted_purged_user")),
+            (3, 2, 1),
+            "col_user must hold two first-user rows and one plant, got {users:?}"
+        );
+    }
+    let seg_scan = scan_storage_for_user_ids(&seg_root, &["zzz_planted_purged_user"]);
+    let seg_locs = seg_scan
+        .hits
         .get("zzz_planted_purged_user")
         .expect("scanner must catch non-first dictionary entry in .tseg");
     assert!(
@@ -1171,7 +1314,8 @@ fn test_dst_gdpr_scanner_self_test_catches_dict_and_wal_plants() {
     let wal_hits = scan_storage_for_user_ids(
         &wal_root,
         &["wal_planted_purged_user", "audit_only_gdpr_purge_user_exempt"],
-    );
+    )
+    .hits;
     let wal_locs = wal_hits
         .get("wal_planted_purged_user")
         .expect("scanner must catch user id planted in wal/wal_00000001.log");
@@ -1225,7 +1369,7 @@ fn test_dst_gdpr_scanner_self_test_catches_dict_and_wal_plants() {
             );
         }
     }
-    let rg_hits = scan_storage_for_user_ids(&rg_root, &["rg_only_planted_purged_user"]);
+    let rg_hits = scan_storage_for_user_ids(&rg_root, &["rg_only_planted_purged_user"]).hits;
     let rg_locs = rg_hits
         .get("rg_only_planted_purged_user")
         .expect("scanner must catch an id stored only in a .tseg row section");
@@ -1237,9 +1381,171 @@ fn test_dst_gdpr_scanner_self_test_catches_dict_and_wal_plants() {
     let _ = fs::remove_dir_all(&base);
 }
 
+/// The `wal_archive/` exemption must stop at the purge LSN: an archived record is skipped only
+/// when its LSN is below a retained `GdprPurgeUser` record naming the same id. Records at or above
+/// that LSN, archived records of an id with no purge record, and `wal/` records below the purge
+/// LSN must all be reported.
 #[test]
-fn test_dst_same_seed_trace_hashes_match() {
-    fn run_seeded_trace_hash(seed: u64) -> u64 {
+fn test_dst_gdpr_scanner_self_test_wal_archive_exemption_stops_at_purge_lsn() {
+    use trajectdb::storage::wal::{SyncMode as WalSync, WalRecordType, WriteAheadLog};
+
+    let root = std::env::temp_dir().join(format!(
+        "tdb_gdpr_scanner_archive_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = fs::remove_dir_all(&root);
+
+    // `wal/`: a Span record naming `wal_below_purged_user`, then the purge record. Each log opened
+    // here starts at LSN 1, so the purge lands at LSN 2.
+    let (wal_below_lsn, purge_lsn) = {
+        let (mut wal, _, _) =
+            WriteAheadLog::open(root.join("wal"), 64 * 1024 * 1024, WalSync::Always).unwrap();
+        let below = wal
+            .append(WalRecordType::Span, b"span:wal_below_purged_user")
+            .unwrap();
+        let purge = wal
+            .append(
+                WalRecordType::GdprPurgeUser,
+                b"purge:arch_below_purged_user,arch_at_purged_user,arch_above_purged_user,\
+                  wal_below_purged_user",
+            )
+            .unwrap();
+        (below, purge)
+    };
+    assert_eq!((wal_below_lsn, purge_lsn), (1, 2));
+
+    // `wal_archive/`: records below (LSN 1), at (LSN 2) and above (LSN 3) the purge LSN, plus one
+    // for an id no purge record names (LSN 4).
+    let archive_plants = [
+        ("arch_below_purged_user", &b"span:arch_below_purged_user"[..]),
+        ("arch_at_purged_user", &b"span:arch_at_purged_user"[..]),
+        ("arch_above_purged_user", &b"span:arch_above_purged_user"[..]),
+        ("arch_unpurged_user", &b"span:arch_unpurged_user"[..]),
+    ];
+    let mut archive_lsns: BTreeMap<&str, u64> = BTreeMap::new();
+    {
+        let (mut wal, _, _) =
+            WriteAheadLog::open(root.join("wal_archive"), 64 * 1024 * 1024, WalSync::Always)
+                .unwrap();
+        for (id, payload) in archive_plants {
+            archive_lsns.insert(id, wal.append(WalRecordType::Span, payload).unwrap());
+        }
+    }
+    assert_eq!(
+        [
+            archive_lsns["arch_below_purged_user"],
+            archive_lsns["arch_at_purged_user"],
+            archive_lsns["arch_above_purged_user"],
+            archive_lsns["arch_unpurged_user"],
+        ],
+        [1, purge_lsn, 3, 4],
+        "archived records must sit below, at and above the purge LSN"
+    );
+
+    let mut targets: Vec<&str> = archive_plants.iter().map(|(id, _)| *id).collect();
+    targets.push("wal_below_purged_user");
+    let scan = scan_storage_for_user_ids(&root, &targets);
+    let active = root.join("wal").join("wal_00000001.log");
+    let archived = root.join("wal_archive").join("wal_00000001.log");
+
+    assert_eq!(scan.archive_segments, 1, "one archived segment was planted");
+    assert_eq!(
+        scan.archive_exempt,
+        vec![format!("arch_below_purged_user:{}:lsn=1", archived.display())],
+        "only the archived record below the purge LSN may be exempt; hits: {:?}",
+        scan.hits
+    );
+    assert!(
+        !scan.hits.contains_key("arch_below_purged_user"),
+        "archived record below the purge LSN must be exempt, got {:?}",
+        scan.hits
+    );
+    for id in [
+        "arch_at_purged_user",
+        "arch_above_purged_user",
+        "arch_unpurged_user",
+    ] {
+        assert_eq!(
+            scan.hits.get(id).cloned(),
+            Some(vec![format!(
+                "wal_archive:{}:lsn={}",
+                archived.display(),
+                archive_lsns[id]
+            )]),
+            "archived record for {id} must be reported"
+        );
+    }
+    assert_eq!(
+        scan.hits.get("wal_below_purged_user").cloned(),
+        Some(vec![format!(
+            "wal:{}:lsn={wal_below_lsn}",
+            active.display()
+        )]),
+        "the exemption covers wal_archive/ only; a wal/ record below the purge LSN is a leak"
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// Only audit lines for the purge event itself (`"action":"gdpr.delete"`) are exempt. Any other
+/// line that names a purged id is reported, even when the id starts with `gdpr_` as every DST
+/// user id does.
+#[test]
+fn test_dst_gdpr_scanner_self_test_reports_purged_id_outside_gdpr_delete_audit_lines() {
+    let root = std::env::temp_dir().join(format!(
+        "tdb_gdpr_scanner_audit_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = fs::remove_dir_all(&root);
+    let audit_dir = root.join("audit");
+    fs::create_dir_all(&audit_dir).unwrap();
+    let audit_log = audit_dir.join("siem_audit.jsonl");
+    fs::write(
+        &audit_log,
+        concat!(
+            r#"{"action":"gdpr.delete","resource":"gdpr_user_audit_plant","outcome":"success"}"#,
+            "\n",
+            r#"{"action":"query","resource":"spans","details":"user_id = 'gdpr_user_audit_plant'"}"#,
+            "\n",
+            r#"{"action":"gdpr.delete","resource":"gdpr_user_audit_erased_only","outcome":"success"}"#,
+            "\n",
+        ),
+    )
+    .unwrap();
+
+    let scan = scan_storage_for_user_ids(
+        &root,
+        &["gdpr_user_audit_plant", "gdpr_user_audit_erased_only"],
+    );
+    assert_eq!(
+        scan.hits.get("gdpr_user_audit_plant").cloned(),
+        Some(vec![format!("audit:{}:line=2", audit_log.display())]),
+        "the non-purge audit line naming the id must be reported, and only that line"
+    );
+    assert!(
+        !scan.hits.contains_key("gdpr_user_audit_erased_only"),
+        "an id named only by gdpr.delete audit lines must not be reported, got {:?}",
+        scan.hits
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// Checks only that `SimRng` is a pure function of its seed: the same seed yields the same
+/// sequence of trace ids, span ids, timestamps, token counts and order draws. It runs no DST loop
+/// and hashes no engine state, so it does not show that a whole DST run is reproducible (the
+/// compactor still takes timestamps and nonces from wall-clock time and the OS RNG).
+#[test]
+fn test_simrng_same_seed_draw_sequence_hashes_match() {
+    fn simrng_draw_sequence_hash(seed: u64) -> u64 {
         let mut rng = SimRng::new(seed ^ 0x5EED_CAFE_BABE_1234);
         let mut h: u64 = 0xcbf2_9ce4_8422_2325;
         let mix = |acc: &mut u64, bytes: &[u8]| {
@@ -1263,9 +1569,9 @@ fn test_dst_same_seed_trace_hashes_match() {
         h
     }
 
-    let h1 = run_seeded_trace_hash(42);
-    let h2 = run_seeded_trace_hash(42);
-    let h3 = run_seeded_trace_hash(43);
-    assert_eq!(h1, h2, "identical DST seeds must produce identical trace hashes");
-    assert_ne!(h1, h3, "distinct DST seeds must produce distinct trace hashes");
+    let h1 = simrng_draw_sequence_hash(42);
+    let h2 = simrng_draw_sequence_hash(42);
+    let h3 = simrng_draw_sequence_hash(43);
+    assert_eq!(h1, h2, "the same SimRng seed must produce the same draw-sequence hash");
+    assert_ne!(h1, h3, "different SimRng seeds must produce different draw-sequence hashes");
 }

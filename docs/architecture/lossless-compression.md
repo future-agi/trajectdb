@@ -1,11 +1,13 @@
-# Compression profiles and file formats
+# Universal Bit-Exact Lossless Compression Engine
 
-TrajectDB compresses telemetry, strings, vectors, point clouds, images, and blobs using adaptive lossless codecs (`TC01`, `TV01`, `TI01`, `FD01`/`TD01`, `FM01`, `ZDF3`, `FDBP`, `PC01`).
+TrajectDB embeds a **bit-exact lossless compression engine** covering every modality an AI lab or agent platform stores: **tabular telemetry**, **high-cardinality strings**, **IEEE-754 vector embeddings & robotics tensors**, **point clouds**, **raw RGB/RGBA/Depth16 images**, **sequential camera/UI video frames**, and **multimodal binary blobs**. It uses adaptive lossless codecs (`TC01`, `TV01`, `TI01`, `FD01`/`TD01`, `FM01`, `ZDF3`, `FDBP`, `PC01`).
 
-> **Native build dependencies (`full` feature):**
-> 1. **Bit-exact codecs with bounded decoding:** Every `TC01` frame validates `orig_len <= max_decompressed` before allocation and verifies CRC32C checksums on decode.
-> 2. **Native C dependencies:** The default `full` build links C `libzstd` through `zstd` and `zstd-sys` (used by `Balanced`, `MaxRatio`, `ZDF3`/`FDBP` string blocks, `PC01` point clouds, and solid Merkle blocks), and its TLS provider links native code through `ring`. The separate `edge` feature build (`--no-default-features --features edge`) omits `zstd-sys` and `ring`.
-> 3. **Backwards compatibility:** Legacy `.tseg` (`\x00ALP1`, Gorilla, Mode 0/1/2 strings) and `.thnsw` blocks continue decoding alongside newer tags. A `.tseg` written before the per-section `section_crcs` directory has only a whole-file CRC32C. It is checked on the first data read from that segment after each open, not during the open itself, and its zonemap is used for pruning before that check.
+> **Core Guarantees Across Every Codec:**
+> 1. **100% Bit-Exact Lossless:** `decode(encode(x)) == x` down to the exact bit — including IEEE-754 `-0.0`, subnormals, and distinct `NaN` bit payloads (`f32::to_bits()` / `f64::to_bits()`), and exact SHA-256 / byte equality on images and blobs.
+> 2. **Zip-Bomb & Corruption Proof:** Every `TC01` frame validates `orig_len <= max_decompressed` **before allocation** and verifies hardware-accelerated **CRC32C** checksums on decode.
+> 3. **100% Backwards-Compatible:** Legacy `.tseg` (`\x00ALP1`, Gorilla, Mode 0/1/2 strings) and `.thnsw` blocks continue decoding seamlessly alongside newer magic tags. A `.tseg` written before the per-section `section_crcs` directory has only a whole-file CRC32C. It is checked on the first data read from that segment after each open, not during the open itself. Span `SELECT` scans, zonemap-only `COUNT`/`MIN`/`MAX` answers, SQL vector and hybrid top-k queries, trace lookups by ID, attribute autocomplete and the tenant checks on score and annotation writes run that check before they use the segment's zonemap. Other zonemap uses can still act on an unverified zonemap, including `DELETE USER`, span deletes and their replay, statements applied from a Multi-Raft log, and stateless S3 reads.
+>
+> **Native build dependencies (`full` feature):** The default `full` build links C `libzstd` through `zstd` and `zstd-sys` (used by `Balanced`, `MaxRatio`, `ZDF3`/`FDBP` string blocks, `PC01` point clouds, and solid Merkle blocks), and its TLS provider links native code through `ring`. The separate `edge` feature build (`--no-default-features --features edge`) omits `zstd-sys` and `ring`.
 
 ---
 
@@ -44,8 +46,8 @@ export TRAJECTDB_COMPRESSION_PROFILE=max_ratio
 | Profile (`CLI / Env`) | Candidate Codecs Evaluated | Throughput vs. Ratio | Recommended Storage Tier |
 | :--- | :--- | :--- | :--- |
 | **`Fast`** (`fast`) | `Raw`, `Rle`, `Lz4Fast` | Multi-GB/s encode & decode; minimal ingest CPU overhead | **Hot NVMe** (high-throughput real-time ingest buffers, short-TTL traces) |
-| **`Balanced`** (`balanced`) *(default)* | `Raw`, `Rle`, `Lz4Fast`, conditional `Zstd` (level 3 via `zstd-sys` / `libzstd`) | Lossless ratios with bounded compaction and read latency | **Warm NVMe + S3 Express One Zone / S3 Standard** (`.tseg` & active embeddings) |
-| **`MaxRatio`** (`max_ratio`) | `Raw`, `Rle`, `Lz4Fast`, conditional `Zstd` (level 6 via `zstd-sys` / `libzstd`), `Lz4Hc`, `Rans`, `LzRans`, `DeltaRans`, and `BwtMtfRleRans` (for blocks `<= 256 KiB`) | Higher compression density for archival segments | **Cold S3 Standard / S3 Glacier / `.ttape` WORM** |
+| **`Balanced`** (`balanced`) *(default)* | `Raw`, `Rle`, `Lz4Fast`, conditional `Zstd` (level 3 via `zstd-sys` / `libzstd`) (plus `ALP`/`Chimp128`/`FSST`/`ByteStreamSplit`, and `Lz4Hc`/`LzRans` on column blocks; see section 3) | Zstd-class lossless ratios with crisp compaction & read latency | **Warm NVMe + S3 Express One Zone / S3 Standard** (production analytical `.tseg` & active embeddings) |
+| **`MaxRatio`** (`max_ratio`) | `Raw`, `Rle`, `Lz4Fast`, conditional `Zstd` (level 6 via `zstd-sys` / `libzstd`), `Lz4Hc`, `Rans`, `LzRans`, `DeltaRans`, and `BwtMtfRleRans` (for blocks `<= 256 KiB`) | bzip2/Zstd-high lossless density for maximum S3/Glacier savings | **Cold S3 Standard / S3 Glacier / `.ttape` WORM** (long-term compliance, RL archives, cold robotics episodes) |
 
 Every adaptive block writes a compact 13-byte self-describing **`TC01`** header:
 
@@ -81,7 +83,7 @@ TrajectDB automatically picks the strictly smallest bit-exact representation per
 - **Strings (`model`, `name`, `user_id`, shredded attributes):**
   - **Frequency-Sorted Dictionary + `BP128` (`\x00FDBP`) & BtrBlocks Adaptive Dict + RLE (SIGMOD 2023):** Assigns the smallest bit-widths to the hottest dictionary values (ideal for skewed LLM models, tool names, and agent roles), executes **direct dict-ID `GROUP BY`** without string materialization, and pairs with **Umbra 4-byte inline prefix fast-reject** (`umbra_prefix_u32`) and Dict-Once `LIKE`/`ILIKE`/`IN` evaluation.
   - **Trained Zstd Dictionary Tile Blocks (`\x00ZDF3`):** Trains compact column-local Zstd dictionaries over repetitive high-cardinality JSON/URL/prompt tiles with random-access per-tile seeks and CRC32C verification.
-  - **Span attribute subcolumns (`SA02`).** The segment writer in `src/storage/columnar_seg.rs` builds a `ShreddedAttrBlock` with skip indexes using `src/storage/attr_store.rs`. The standalone library microbenchmark in `examples/bench_v111_moat_vs_clickhouse_duckdb.rs` uses a different in-memory store (`src/storage/attr_shred.rs`) that server ingest and query do not use.
+  - **Automatic Subcolumnar JSON Attribute Shredding (`SA02`, `src/storage/attr_store.rs`):** Promotes hot JSON attribute keys into typed, zone-mapped, compressed subcolumns (`i64`, `f64`, `bool`, `String`) with a compressed overflow tail for rare keys, so `attributes['key']` predicates on hot keys skip JSON parsing. The segment writer in `src/storage/columnar_seg.rs` builds this `ShreddedAttrBlock` with skip indexes. The standalone library microbenchmark in `examples/bench_v111_moat_vs_clickhouse_duckdb.rs` uses a different in-memory store (`src/storage/attr_shred.rs`) that server ingest and query do not use.
   - **FSST — Fast Static Symbol Table (VLDB 2020 + DaMoN '26 `FsstPatternDfa`, `src/codec/fsst.rs`):** Trains up to 255 variable-length symbols (1–8 bytes) in 3 fast passes over a sample of strings, using escape code `0xFF` + literal byte for arbitrary UTF-8/binary losslessness (`\x00FSST`). FSST blocks stay **compressed directly in RAM** (`DecodedStringCol::Fsst` & `DecodedAttrColRepr::FsstStr`, `2×–4×` smaller RAM) and execute `=`, `!=`, `IN`, `NOT IN`, provably sound boundary-safe `STARTSWITH`, `FsstPatternDfa` `LIKE`/`ILIKE`, and compressed-domain `GROUP BY` without eagerly decompressing rows.
   - **Direct RLE Execution (`\x00U64R`, `DecodedU64Col::Rle`, `DictRle` / `DictStrRle`):** Preserves integer (`\x00U64R` and constant blocks) and categorical string runs directly in RAM, executing `WHERE` filters via `set_bitmask_range` and masked/unmasked `COUNT`/`SUM`/`MIN`/`MAX` via `popcnt_bitmask_range` in `O(runs)`.
   - **Adaptive `ZDF2` Seekable Dictionary Merkle Frames & Zero-Decompression `MerkleRolloutForest` (`src/storage/merkle_dag.rs`, `src/rl/mod.rs`):** Replaces monolithic `8–16 MiB` solid-block decompression with independently seekable `64–512 KiB` frames backed by a zero-training raw-content prefix dictionary (`<= 1 MiB`) or trained Zstd dictionaries (`8–112 KiB`), complete with per-meta & per-frame CRC32C, per-frame KMS AEAD (`TAE2`), compressed-domain Cold ObjectStore RAM caching, **DAG-memoized fleet subtree search**, and **zero-decompression `MerkleRolloutForest` Bellman credit assignment** directly over shared multi-turn prompt prefixes.
@@ -116,7 +118,7 @@ Computer-use agents (browser/desktop screenshots) and embodied robotics fleets (
 
 1. **Reversible Color Transform (`YCoCg-R`):** For `Rgb8` and `Rgba8`, applies the bit-exact integer lifting transform (`Co = R - B`, `t = B + (Co >> 1)`, `Cg = G - t`, `Y = t + (Cg >> 1)`) to decorrelate RGB channels into luminance and chrominance with **zero rounding error**.
 2. **Adaptive Per-Row PNG Spatial Predictors:** Evaluates all five scanline filters (`None`, `Sub`, `Up`, `Average`, `Paeth`) independently per row and selects the predictor minimizing the Sum of Absolute Differences (SAD).
-3. **Adaptive Entropy Stage:** Passes the decorrelated residual planes into `compress_adaptive(profile)`, which keeps the smallest candidate for the store's compression profile (section 2: `Raw`, `Rle`, `Lz4Fast` and `Zstd` level 3 under the default `Balanced`; `MaxRatio` uses `Zstd` level 6 and adds `Lz4Hc`, `Rans`, `LzRans`, `DeltaRans` and `BwtMtfRleRans`), achieving PNG-beating lossless ratios on UI screenshots, RGB camera frames, and `Gray16` depth maps.
+3. **Adaptive Entropy Stage:** Passes the decorrelated residual planes into `compress_adaptive(profile)`, which keeps the smallest candidate for the store's compression profile (section 2: `Raw`, `Rle`, `Lz4Fast` and `Zstd` level 3 under the default `Balanced`; `MaxRatio` uses `Zstd` level 6 and adds `Lz4Hc`, `Rans`, `LzRans`, `DeltaRans` and `BwtMtfRleRans`), for lossless UI screenshots, RGB camera frames, and `Gray16` depth maps. The result is not always smaller than PNG: in the section 7A run, the `Balanced` UI keyframe (`23,496 B`) is larger than a filter-None, zlib level 6 PNG of the same pixels (`4,279 B`).
 
 ### Lossless Temporal Frame-Delta Coding (`FD01` / `TD01`, Max Chain Depth `32`)
 
@@ -169,9 +171,9 @@ curl -s http://127.0.0.1:4318/api/v1/stats | jq '{
 
 ### A. Live End-to-End HTTP Server Benchmark (`deploy/benchmarks/bench_lossless_codecs.py`, `profile=balanced`)
 
-The synthetic inputs in `deploy/benchmarks/bench_lossless_codecs.py` produced the following results on a local Darwin arm64 debug server with `--compression-profile balanced`. The run is recorded in `deploy/benchmarks/codec_benchmark_results.json`, including the server binary's SHA-256 digest. Each upload response reports its own stored byte count. A blob can reuse chunks from earlier uploads. The 37-byte shift reused 13 of 14 chunks.
+Measured live over HTTP with the synthetic inputs in `deploy/benchmarks/bench_lossless_codecs.py`, against a local Darwin arm64 server (build profile not recorded in the artifact) started with `--compression-profile balanced`, with **SHA-256 bit-exact round-trip verification** before and after a full server restart (`5/5` blobs + `7/7` images, including a 4-hop `FD01`/`TD01` delta chain). Blob rows were uploaded through `POST /api/v1/blobs` and image rows through `POST /api/v1/media/image`. The run is recorded in `deploy/benchmarks/codec_benchmark_results.json`, including the server binary's SHA-256 digest and per-request PUT / GET latencies. Each upload response reports its own stored byte count. A blob can reuse chunks from earlier uploads: the 37-byte prefix shift reused 13 of 14 chunks (`92.9%` dedup).
 
-| Synthetic input | Blob format or image codec | Raw bytes | Stored bytes | Raw / stored |
+| Endpoint & Workload (`profile=balanced`, SHA-256 verified) | Format / Codec | Raw Bytes | Stored Bytes | Measured Ratio |
 | :--- | :--- | ---: | ---: | ---: |
 | Synthetic PNG (256x256 RGBA) | `png` | `4,279 B` | `4,481 B` | `0.95×` |
 | JFIF header and synthetic bytes (32 KiB) | `jpeg` | `32,768 B` | `33,059 B` | `0.99×` |
@@ -185,8 +187,26 @@ The synthetic inputs in `deploy/benchmarks/bench_lossless_codecs.py` produced th
 | 256x256 RGBA8 +2% Frame (Delta 4) | `fd01_td01_lz4_fast` | `262,144 B` | `1,468 B` | `178.57×` |
 | 256x256 RGB8 Camera Frame (TI01) | `ti01_zstd` | `196,608 B` | `3,425 B` | `57.40×` |
 | 256x256 Gray16 Depth Map (TI01) | `ti01_zstd` | `131,072 B` | `2,273 B` | `57.66×` |
+| 256 × 128-dim `f32` vectors (`.thnsw` v3, `/api/v1/stats` after flush) | `THN3` + `TV01` | `131,072 B` | `113,354 B` | `1.16×` |
 
-The script checked SHA-256 digests for all 5 blobs and 7 images before and after restarting the server. The post-restart `VERIFY INTEGRITY` check reported `healthy = true` and `corruptions = 0`.
+Per-request chunk, dedup and latency detail from the same artifact. The artifact does not record the server build profile, so treat the PUT / GET latencies as indicative only.
+
+| Workload | Chunks | Deduped Chunks | `is_delta` | PUT | GET |
+| :--- | ---: | ---: | :---: | ---: | ---: |
+| Synthetic PNG (256x256 RGBA), magic `Raw` bypass | `1` | `0` | — | `39.15 ms` | `19.89 ms` |
+| JFIF header and synthetic bytes (32 KiB), magic `Raw` bypass | `2` | `0` | — | `23.80 ms` | `11.15 ms` |
+| FastCDC 256 KiB Binary Blob (orig), `FM01` | `14` | `0` | — | `40.79 ms` | `23.02 ms` |
+| FastCDC 256 KiB + 37B Prefix Shift, `FM01` | `14` | `13` (`92.9%`) | — | `42.15 ms` | `14.13 ms` |
+| 256 KiB Structured JSON Trace Log, `FM01` + `TC01` | `4` | `0` | — | `42.17 ms` | `15.24 ms` |
+| 256x256 RGBA8 UI Keyframe (TI01) | — | — | `false` | `67.44 ms` | `34.54 ms` |
+| 256x256 RGBA8 +3% Next Frame (Delta 1) | — | — | `true` | `93.38 ms` | `34.11 ms` |
+| 256x256 RGBA8 +2% Frame (Delta 2) | — | — | `true` | `103.42 ms` | `34.86 ms` |
+| 256x256 RGBA8 +2% Frame (Delta 3) | — | — | `true` | `87.05 ms` | `37.74 ms` |
+| 256x256 RGBA8 +2% Frame (Delta 4) | — | — | `true` | `90.93 ms` | `40.93 ms` |
+| 256x256 RGB8 Camera Frame (TI01) | — | — | `false` | `55.10 ms` | `26.44 ms` |
+| 256x256 Gray16 Depth Map (TI01) | — | — | `false` | `52.76 ms` | `17.81 ms` |
+
+The script checked SHA-256 digests for all 5 blobs and 7 images before and after restarting the server. The post-restart `VERIFY INTEGRITY` check reported `healthy = true, corruptions = 0, chunks_blake3 = 34, segments = 1` in **`193.08 ms`**.
 
 For 256 vectors of 128 `f32` elements, `/api/v1/stats` reported `131,072 B` raw and `113,354 B` compressed (`1.16×`) after flush. The HTTP benchmark measures only vector size counters. The Rust test `test_1_exact_f32_lossless_vectors_thnsw_restart` in `tests/e2e_v06_lossless_codecs.rs` compares vector values bit by bit after restart.
 
@@ -198,7 +218,7 @@ For 256 vectors of 128 `f32` elements, `/api/v1/stats` reported `131,072 B` raw 
 
 ### C. Micro-Benchmark Unit-Test Suite (`cargo test --lib -- codec::`)
 
-Every ratio below is verified **100% bit-exact lossless** (`decode(encode(x)) == x`, exact `f32::to_bits()`/`f64::to_bits()`, exact pixel/byte equality) in the codec unit & E2E integration test suites:
+Every workload below is verified **100% bit-exact lossless** (`decode(encode(x)) == x`, exact `f32::to_bits()`/`f64::to_bits()`, exact pixel/byte equality) in the codec unit & E2E integration test suites. The byte counts and ratios are from a recorded run, not exact test assertions: the tests assert lower bounds instead, such as `>3×` on the RGBA screenshot, `>4×` on the `Gray16` depth map, `>10×` on the 3%-changed frame and `>80%` FastCDC byte reuse (`src/codec/media.rs`). The two `TI01` rows that name `LzRans` were recorded with an earlier codec set; the current `Balanced` profile does not try `LzRans` for `TI01` (section 2), so current ratios on those images differ (compare section 7A).
 
 | Workload | Raw Size | Baseline | TrajectDB Lossless Codec | Measured Ratio |
 | :--- | :---: | :--- | :--- | :---: |
@@ -206,7 +226,9 @@ Every ratio below is verified **100% bit-exact lossless** (`decode(encode(x)) ==
 | **High-cardinality telemetry URLs** (500 rows) | `62,500 B` | — | `FSST` (`FS01`, `O(1)` random access): **`12,984 B`** (`4.81×`) / `columnar_auto` (`LZR1`): **`1,189 B`** | **`4.81×` / `52.57×`** |
 | **1536-dim normalized `f32` Gaussian embedding** | `6,144 B` | Raw `LZ4`: `6,149 B` (`1.00×`) | `TV01` (`bit_shuffle+lz_rans`, exact `to_bits()`): **`5,425 B`** | **`1.13×`** |
 | **Smooth robotics `f64` kinematics** (1,024 pts) | `8,192 B` | `Gorilla`: `7,665 B` (`1.07×`) | `Chimp128`: **`6,827 B`** (`1.20×`) / `columnar_auto`: **`6,691 B`** | **`1.20×` / `1.22×`** |
+| **256×256 RGBA UI screenshot** | `262,144 B` | — | `TI01` (`YCoCg-R` + PNG adaptive + `LzRans`): **`576 B`** | **`455.11×`** |
 | **256×256 3%-changed sequential frame** | `262,144 B` | — | `TD01` Temporal Frame-Delta: **`79 B`** | **`3,318.28×`** |
+| **256×256 `Gray16` depth map** | `131,072 B` | — | `TI01` (PNG adaptive + `LzRans`): **`1,188 B`** | **`110.33×`** |
 | **FastCDC blob** (128 KiB random + 37 B prefix insert) | `131,072 B` | — | Shift-invariant content-defined chunking (`FM01`) | **`95.8%` byte dedup** |
 
 ---
@@ -220,7 +242,7 @@ For mobile devices (iOS / Android), Raspberry Pi, robotics controllers, and WebA
 3. **Camera / Screen Frames (Temporal XOR-Delta + LZ4):** `put_frame` / `get_frame` stores XOR residuals against prior keyframes (`MAX_FRAME_DELTA_CHAIN = 64`), achieving `>10×` compression on low-change frame streams with bit-exact reconstruction.
 4. **Global String Interning (`StringPool`):** Assigns compact `u32` IDs to every repeated model name, tool name, trace ID, status, namespace, and episode ID.
 5. **Embeddings (BLAKE3 Content-Addressed SQ8 + 1-Bit Sign Sketch):** Deduplicates identical embeddings across vectors and memories, compresses `f32` `4×` via SQ8, and accelerates cosine/dot/L2 search via 1-bit Hamming prefilter + BM25 RRF fusion.
-6. **Robotics Sensor Rings (Lossless Temporal Float-XOR + Zero-Run RLE):** The ring keeps the newest frames that fit both the frame limit (100,000 by default) and 67,108,864 finite f32 samples across all streams. It promotes surviving deltas to keyframes during eviction. Opening an older snapshot trims excess frames from the front and reports the count in `stats().sensor_frames_trimmed_on_load`. A checkpoint saves only the retained frames.
+6. **Robotics Sensor Rings (Lossless Temporal Float-XOR + Zero-Run RLE):** Bounded ring buffer (`DEFAULT_MAX_SENSOR_FRAMES = 100_000`) preserving bit-exact `f32::to_bits()` readings with periodic keyframes (`>4×` lossless on a smooth 16-channel test stream, asserted by `test_trajectory_match_loop_detector_and_robotics_sensor_ring` in `src/edge.rs`). The ring keeps the newest frames that fit both the frame limit (100,000 by default) and 67,108,864 finite f32 samples across all streams. It promotes surviving deltas to keyframes during eviction. Opening an older snapshot trims excess frames from the front and reports the count in `stats().sensor_frames_trimmed_on_load`. A checkpoint saves only the retained frames.
 
 ---
 
@@ -230,6 +252,6 @@ For mobile devices (iOS / Android), Raspberry Pi, robotics controllers, and WebA
 | :--- | :--- | :--- |
 | **Real-time High-TPS Ingest (Hot NVMe, 100k+ spans/s)** | `Fast` | Sub-millisecond flush latency, multi-GB/s LZ4 decode, lowest ingest CPU. |
 | **Production Analytical Clusters (Warm NVMe + S3 Express)** | `Balanced` *(default)* | Optimal sweet spot: ALP + Chimp128 + FSST + Byte-Stream Split + `LzRans` deliver 8×–40× reduction on real telemetry & trajectories with fast SIMD queries. |
-| **Long-Term Retention / RL Training Archives (Cold S3 / Glacier / `.ttape`)** | `MaxRatio` | Engages `DeltaRans` and `BwtMtfRleRans` via `trajectdb bulk-convert --compression-profile max_ratio` or `trajectdb serve --compression-profile max_ratio` (`trajectdb compactor` does not accept `--compression-profile`). |
+| **Long-Term Retention / RL Training Archives (Cold S3 / Glacier / `.ttape`)** | `MaxRatio` | Engages `DeltaRans` and `BwtMtfRleRans` via `trajectdb bulk-convert --compression-profile max_ratio` or `trajectdb serve --compression-profile max_ratio`, paid once at conversion or write time to cut long-term S3 storage bills (`trajectdb compactor` does not accept `--compression-profile`). |
 
-> **Operational Tip:** Use `Fast` or `Balanced` on latency-sensitive write shards, and use `MaxRatio` on archival `trajectdb bulk-convert` jobs (or dedicated archival `trajectdb serve --compression-profile max_ratio` instances) when maximum archival density is prioritized over write CPU.
+> **Operational Tip:** Pair `Fast` or `Balanced` on latency-sensitive write shards with `MaxRatio` on archival `trajectdb bulk-convert` jobs (or dedicated archival `trajectdb serve --compression-profile max_ratio` instances) so write paths stay low-latency while archival segments converge to maximum density.

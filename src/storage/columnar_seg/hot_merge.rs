@@ -39,42 +39,59 @@ impl ColumnarStore {
         allow_reconcile: bool,
         pinned: impl Fn(u64) -> bool,
     ) -> Result<HotMergePlan> {
+        self.plan_hot_merge_with_barriers(reclaim_deletes, allow_reconcile, pinned, &[])
+    }
+
+    pub(crate) fn plan_hot_merge_with_barriers(
+        &mut self,
+        reclaim_deletes: bool,
+        allow_reconcile: bool,
+        pinned: impl Fn(u64) -> bool,
+        watermark_barriers: &[u64],
+    ) -> Result<HotMergePlan> {
         const MAX_SPANS_PER_COMPACTION_BATCH: usize = 262_144;
         const MAX_DISK_BYTES_PER_COMPACTED_SEG: u64 = 96 * 1024 * 1024;
-        let small_hot_indices: Vec<usize> = self
-            .segments
-            .iter()
-            .enumerate()
-            .filter(|(_, s)| {
-                !s.is_cold_remote()
-                    && !pinned(s.zonemap.segment_id)
-                    && (s.zonemap.row_count as usize) < MAX_SPANS_PER_COMPACTED_SEG
-                    && s.file_size_bytes < MAX_DISK_BYTES_PER_COMPACTED_SEG
-            })
-            .map(|(idx, _)| idx)
-            .collect();
-        // Partition small hot segments into bounded batches (each batch <= 256k spans AND <= 96 MiB disk!)
-        let mut batches: Vec<Vec<usize>> = Vec::new();
-        let mut curr_batch: Vec<usize> = Vec::new();
-        let mut curr_rows = 0usize;
-        let mut curr_bytes = 0u64;
-        for idx in small_hot_indices {
-            let rc = self.segments[idx].zonemap.row_count as usize;
-            let sz = self.segments[idx].file_size_bytes;
-            if !curr_batch.is_empty()
-                && (curr_rows + rc > MAX_SPANS_PER_COMPACTION_BATCH
-                    || curr_bytes.saturating_add(sz) > MAX_DISK_BYTES_PER_COMPACTED_SEG)
+        let mut by_bucket: std::collections::BTreeMap<usize, Vec<usize>> =
+            std::collections::BTreeMap::new();
+        for (idx, s) in self.segments.iter().enumerate() {
+            if !s.is_cold_remote()
+                && !pinned(s.zonemap.segment_id)
+                && (s.zonemap.row_count as usize) < MAX_SPANS_PER_COMPACTED_SEG
+                && s.file_size_bytes < MAX_DISK_BYTES_PER_COMPACTED_SEG
+                && let Some(bucket) = segment_watermark_bucket(
+                    s.zonemap.min_lsn,
+                    s.zonemap.max_lsn,
+                    watermark_barriers,
+                )
             {
-                batches.push(std::mem::take(&mut curr_batch));
-                curr_rows = 0;
-                curr_bytes = 0;
+                by_bucket.entry(bucket).or_default().push(idx);
             }
-            curr_batch.push(idx);
-            curr_rows += rc;
-            curr_bytes = curr_bytes.saturating_add(sz);
         }
-        if !curr_batch.is_empty() {
-            batches.push(curr_batch);
+        // Partition small hot segments within each watermark bucket into bounded batches
+        // (each batch <= 256k spans AND <= 96 MiB disk), never mixing across active watermarks.
+        let mut batches: Vec<Vec<usize>> = Vec::new();
+        for (_, small_hot_indices) in by_bucket {
+            let mut curr_batch: Vec<usize> = Vec::new();
+            let mut curr_rows = 0usize;
+            let mut curr_bytes = 0u64;
+            for idx in small_hot_indices {
+                let rc = self.segments[idx].zonemap.row_count as usize;
+                let sz = self.segments[idx].file_size_bytes;
+                if !curr_batch.is_empty()
+                    && (curr_rows + rc > MAX_SPANS_PER_COMPACTION_BATCH
+                        || curr_bytes.saturating_add(sz) > MAX_DISK_BYTES_PER_COMPACTED_SEG)
+                {
+                    batches.push(std::mem::take(&mut curr_batch));
+                    curr_rows = 0;
+                    curr_bytes = 0;
+                }
+                curr_batch.push(idx);
+                curr_rows += rc;
+                curr_bytes = curr_bytes.saturating_add(sz);
+            }
+            if !curr_batch.is_empty() {
+                batches.push(curr_batch);
+            }
         }
         // Only compact batches with >= 2 segments
         let active_batches: Vec<Vec<usize>> =
@@ -124,6 +141,30 @@ impl ColumnarStore {
 }
 
 impl HotMergePlan {
+    pub(crate) fn has_barrier_conflict(&self, watermark_barriers: &[u64]) -> bool {
+        if watermark_barriers.is_empty() {
+            return false;
+        }
+        self.batches.iter().any(|batch| {
+            let Some(&first_idx) = batch.first() else {
+                return false;
+            };
+            let first = segment_watermark_bucket(
+                self.segments[first_idx].zonemap.min_lsn,
+                self.segments[first_idx].zonemap.max_lsn,
+                watermark_barriers,
+            );
+            first.is_none()
+                || batch.iter().any(|&idx| {
+                    segment_watermark_bucket(
+                        self.segments[idx].zonemap.min_lsn,
+                        self.segments[idx].zonemap.max_lsn,
+                        watermark_barriers,
+                    ) != first
+                })
+        })
+    }
+
     pub fn build(&self) -> Result<HotMergeOutput> {
         let mut output = HotMergeOutput {
             inputs: self

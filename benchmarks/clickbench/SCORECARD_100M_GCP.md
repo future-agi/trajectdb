@@ -4,7 +4,7 @@ Full official **43-query ClickBench** (`Q00`–`Q42`) live benchmark over all **
 
 - **Machine-readable artifact:** [`gcp_100m_c4a_standard_16.json`](gcp_100m_c4a_standard_16.json)
 - **Reproducible runner:** [`examples/clickbench_100m.rs`](../../examples/clickbench_100m.rs)
-- **Result parity:** **Unverified in V4 artifact (`parity: "UNVERIFIED"` on all 43 queries)** — V4 measured execution speed without running a DuckDB result comparator in the same sweep (`0` errors, `0` timeouts). A deterministic DuckDB result-parity comparator (`EXACT`, `TIE_BREAK_MATCH` with full boundary-pool non-metric verification, `UNORDERED_LIMIT_MATCH` with duplicate rejection, `MISMATCH`) is implemented in [`examples/clickbench_100m.rs`](../../examples/clickbench_100m.rs) (`--verify-duckdb-parquet`); regenerate the artifact on a benchmark VM to record verified per-query parity verdicts.
+- **V4 result parity remains unverified.** All 43 archived query verdicts say `UNVERIFIED`. The original run compared execution times only (`0` errors, `0` timeouts). The runner now supports same-run result checks against DuckDB (`--verify-duckdb-parquet`), which record `EXACT`, `TIE_BREAK_MATCH`, `UNORDERED_LIMIT_MATCH` or `MISMATCH` per query. The synthetic regression fixture in [`test_parity.py`](test_parity.py) does not establish parity on the official dataset.
 - **Query cache:** Strictly **OFF** (`enable_query_cache = false`, `query_cache_hits == 0` asserted before & after sweep)
 - **Cold protocol:** `sync && echo 3 > /proc/sys/vm/drop_caches` + full internal cache clear (`--clear-cache-per-query` / fresh DuckDB connection) **before Try 0 of every query**, followed by 2 consecutive warm tries (`hot_min = min(Try 1, Try 2)`).
 
@@ -106,8 +106,8 @@ Speedup values `> 1.00x` mean **TrajectDB V4 is faster** than DuckDB 2.0.1 on th
 | Q40 | 113.29 | 43.88 | 0.39x | 10.42 | 3.13 | 0.30x | **2.28x** | UNVERIFIED |
 | Q41 | 76.48 | 42.84 | 0.56x | 11.66 | 3.00 | 0.26x | **1.02x** | UNVERIFIED |
 | Q42 | 55.77 | 52.35 | 0.94x | 4.80 | 3.48 | 0.73x | **1.01x** | UNVERIFIED |
-| **SUM** | **43427.75** | 67950.48 | **1.56x** | **4205.75** | 9626.86 | **2.29x** | — | Unverified (0/43) |
-| **GEOMEAN** | **394.07** | 589.06 | **1.49x** | **32.14** | 49.82 | **1.55x** | — | — |
+| **SUM** | **43427.75** | 67950.48 | **1.56x** | **4205.75** | 9626.86 | **2.29x** | **1.85x** | Unverified (0/43) |
+| **GEOMEAN** | **394.07** | 589.06 | **1.49x** | **32.14** | 49.82 | **1.55x** | **1.24x** | — |
 
 ---
 
@@ -124,7 +124,15 @@ TrajectDB V4 wins **36/43 Cold** and **34/43 Hot** queries (including every heav
 
 ---
 
-## 5. Reproducing This Benchmark
+## 5. Reproducing this benchmark
+
+The archived V4 table combines historical timings from two engines. Regenerate its rows with `python3 benchmarks/clickbench/generate_scorecard.py` and check the entire table with `python3 benchmarks/clickbench/generate_scorecard.py --check`. The check also requires the parity summary to agree with the per-query verdicts. The new native report records TrajectDB timings and DuckDB comparison results. Its simpler table can be rendered separately using `--json /data/tdb_100m_report.json`.
+
+The comparator checks each distinct complete result across trials. It compares integer pairs exactly and allows absolute or relative floating-point error up to 1e-6. Different rows tied at a LIMIT or OFFSET boundary must belong to the complete DuckDB tie group with correct multiplicities. Q17 verifies each unordered group and its count. Q24 verifies hidden EventTime ties. Subsets cannot establish full-suite parity.
+
+To exercise the comparator against Python DuckDB on two small synthetic Parquet parts, build the example and run [`test_parity.py`](test_parity.py): `cargo build --locked --example clickbench_100m`, then `uv run --no-project --with duckdb==2.0.1 python3 benchmarks/clickbench/test_parity.py -v`. Its archived-table tests need only `python3` and run in CI.
+
+Run this protocol on a dedicated Linux benchmark host with Python DuckDB 2.0.1 available to the runner. The page-cache reset affects the whole host.
 
 ```bash
 # 1. Download all 100 official ClickBench Parquet partitions (~13.73 GiB)
@@ -149,5 +157,6 @@ sudo ./target/release/examples/clickbench_100m \
   --skip-load --data-dir /data/tdb_hits_100m \
   --block-cache-mb 16384 --max-query-memory-mb 32768 \
   --tries 3 --clear-cache-per-query --drop-os-caches \
+  --verify-duckdb-parquet /data/hits_parquet \
   --out-json /data/tdb_100m_report.json
 ```

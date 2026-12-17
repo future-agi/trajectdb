@@ -12,6 +12,8 @@ mod crash_recovery;
 mod custom_table_recovery_fail_closed;
 #[path = "e2e_backup_tape_and_query_regressions.rs"]
 mod e2e_backup_tape_and_query_regressions;
+#[path = "e2e_object_store_timed_publisher.rs"]
+mod e2e_object_store_timed_publisher;
 #[path = "e2e_tra09_custom_table_ttl.rs"]
 mod e2e_tra09_custom_table_ttl;
 #[path = "e2e_tra125_fsync_power_loss.rs"]
@@ -24,6 +26,12 @@ mod e2e_tra17_wal_lsn_fast_forward;
 mod e2e_tra19_restore_from_tape;
 #[path = "e2e_tra201_score_lww_version_export.rs"]
 mod e2e_tra201_score_lww_version_export;
+#[path = "e2e_tra203_hidden_revisions.rs"]
+mod e2e_tra203_hidden_revisions;
+#[path = "e2e_tra204_archive_backup.rs"]
+mod e2e_tra204_archive_backup;
+#[path = "e2e_tra204_reclaim_dependencies.rs"]
+mod e2e_tra204_reclaim_dependencies;
 #[path = "e2e_tra20_stateless_gc_grace.rs"]
 mod e2e_tra20_stateless_gc_grace;
 #[path = "e2e_tra20_vacuum_gc_old_repro.rs"]
@@ -57,6 +65,10 @@ mod e2e_tra275_lww_tombstone_mv_retraction;
 mod e2e_tra279_rollup_retention_and_checkpointing;
 #[path = "e2e_tra282_rollup_and_alerts_lww.rs"]
 mod e2e_tra282_rollup_and_alerts_lww;
+// Asserts the lock is free as soon as CLOSE replies; Unix releases flock on close.
+#[cfg(unix)]
+#[path = "e2e_tra293_embedded_session.rs"]
+mod e2e_tra293_embedded_session;
 #[path = "e2e_tra310_score_mv_lww.rs"]
 mod e2e_tra310_score_mv_lww;
 #[path = "e2e_tra329_grpo_checkpoint_isolation.rs"]
@@ -79,12 +91,18 @@ mod e2e_tra374_compactor_daemon_health;
 mod e2e_tra374_compactor_stall_and_prefix_faults;
 #[path = "e2e_tra372_s3_endpoint_region_guard.rs"]
 mod e2e_tra372_s3_endpoint_region_guard;
+#[path = "e2e_tra381_custom_table_compact_continues.rs"]
+mod e2e_tra381_custom_table_compact_continues;
 #[path = "e2e_tra37_columnar_ingest_crash.rs"]
 mod e2e_tra37_columnar_ingest_crash;
 #[path = "e2e_tra38_compactor_tombstone_no_resurrection.rs"]
 mod e2e_tra38_compactor_tombstone_no_resurrection;
+#[path = "e2e_tra60_pitr.rs"]
+mod e2e_tra60_pitr;
 #[path = "e2e_tra60_restore_pitr.rs"]
 mod e2e_tra60_restore_pitr;
+#[path = "e2e_tra60_span_delete_wal.rs"]
+mod e2e_tra60_span_delete_wal;
 #[path = "e2e_tra64_streaming_custom_table_snapshot.rs"]
 mod e2e_tra64_streaming_custom_table_snapshot;
 #[path = "e2e_tra75_sync_autoflush_bg_race.rs"]
@@ -138,6 +156,8 @@ mod e2e_v123_research_frontier_and_chaos_soak;
 mod e2e_v160_vectorized_ctseg;
 #[path = "e2e_v170_pipelined_ctseg_joins.rs"]
 mod e2e_v170_pipelined_ctseg_joins;
+#[path = "e2e_join_kernel_parity.rs"]
+mod e2e_join_kernel_parity;
 #[path = "e2e_v181_lww_compaction_flag.rs"]
 mod e2e_v181_lww_compaction_flag;
 #[path = "e2e_v181_lww_full_reconcile_operator_only.rs"]
@@ -154,6 +174,8 @@ mod frontier_v3_holistic_e2e;
 mod manifest_wal_recovery;
 #[path = "multimodal_tiering_enterprise.rs"]
 mod multimodal_tiering_enterprise;
+#[path = "tra136_shadow_diff_cutoff_engine.rs"]
+mod tra136_shadow_diff_cutoff_engine;
 #[path = "tra281.rs"]
 mod tra281;
 #[path = "tra317_sync_multimodal_track_clock.rs"]
@@ -162,3 +184,5 @@ mod tra317_sync_multimodal_track_clock;
 mod tra326;
 #[path = "tra359_media_slice_cap_and_lock.rs"]
 mod tra359_media_slice_cap_and_lock;
+#[path = "tra53_replay.rs"]
+mod tra53_replay;

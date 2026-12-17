@@ -23,7 +23,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
@@ -1124,16 +1124,10 @@ impl MigrationRecord {
             "migration_id".into(),
             JsonValue::String(self.migration_id.clone()),
         );
-        m.insert(
-            "rebalance_epoch".into(),
-            JsonValue::Int(self.rebalance_epoch as i64),
-        );
-        m.insert(
-            "ring_epoch_before".into(),
-            JsonValue::Int(self.ring_epoch_before as i64),
-        );
+        m.insert("rebalance_epoch".into(), epoch_json(self.rebalance_epoch));
+        m.insert("ring_epoch_before".into(), epoch_json(self.ring_epoch_before));
         if let Some(after) = self.ring_epoch_after {
-            m.insert("ring_epoch_after".into(), JsonValue::Int(after as i64));
+            m.insert("ring_epoch_after".into(), epoch_json(after));
         }
         m.insert(
             "source_shard_ids".into(),
@@ -1361,11 +1355,8 @@ pub struct JournalSnapshot {
 impl JournalSnapshot {
     pub fn to_json(&self) -> JsonValue {
         let mut m = BTreeMap::new();
-        m.insert(
-            "rebalance_epoch".into(),
-            JsonValue::Int(self.rebalance_epoch as i64),
-        );
-        m.insert("ring_epoch".into(), JsonValue::Int(self.ring_epoch as i64));
+        m.insert("rebalance_epoch".into(), epoch_json(self.rebalance_epoch));
+        m.insert("ring_epoch".into(), epoch_json(self.ring_epoch));
         m.insert("active_ring".into(), self.active_ring.to_json());
         m.insert(
             "records".into(),
@@ -1396,6 +1387,16 @@ impl JournalSnapshot {
             active_ring,
             records,
         })
+    }
+}
+
+/// Epochs are `u64`. Values above `i64::MAX` are written as exact decimal strings so a reload
+/// keeps them instead of a wrapped negative integer (`TRA-65`). Smaller values keep the JSON
+/// integer form, and the `as_u64` readers accept both.
+fn epoch_json(epoch: u64) -> JsonValue {
+    match i64::try_from(epoch) {
+        Ok(small) => JsonValue::Int(small),
+        Err(_) => JsonValue::String(epoch.to_string()),
     }
 }
 
@@ -1615,9 +1616,7 @@ fn atomic_write_0600(path: &Path, bytes: &[u8]) -> Result<()> {
         use std::os::unix::fs::PermissionsExt;
         let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
     }
-    if let Ok(dir_file) = File::open(parent) {
-        let _ = dir_file.sync_all();
-    }
+    let _ = crate::storage::kernel_io::sync_dir(parent);
     Ok(())
 }
 
@@ -1984,8 +1983,11 @@ fn matches_sql_keyword_at(bytes: &[u8], pos: usize, kw: &[u8]) -> bool {
         .all(|(a, b)| a.to_ascii_uppercase() == *b)
 }
 
-/// Inject a `trace_id NOT IN (...)` predicate into a single-table `SELECT ... FROM spans|traces|eval_scores`
-/// query so scatter-gather reads against unpruned source shards NEVER double-count migrated traces.
+/// Inject a `trace_id NOT IN (...)` predicate into a single-table `SELECT ... FROM spans|traces`
+/// query (no joins) so a scatter-gather read of an unpruned source shard skips migrated traces.
+/// Returns `None` for any other statement shape (other tables, joins, non-`SELECT`) or when no
+/// trace id passes the format check; the caller then sends the query unchanged, so that query can
+/// still count a migrated trace on both the source and the new shard.
 fn inject_exclude_trace_ids_sql(sql: &str, tids: &[String]) -> Option<String> {
     if tids.is_empty() {
         return None;
@@ -2210,7 +2212,7 @@ impl HttpShardSplitTransport {
         self
     }
 
-    fn request_any_endpoint(
+    pub(crate) fn request_any_endpoint(
         &self,
         endpoints: &[String],
         method: &str,
@@ -2842,11 +2844,8 @@ impl MigrationReport {
         if let RebalancePhase::Aborted(ref reason) = self.phase {
             m.insert("error".into(), JsonValue::String(reason.clone()));
         }
-        m.insert(
-            "rebalance_epoch".into(),
-            JsonValue::Int(self.rebalance_epoch as i64),
-        );
-        m.insert("ring_epoch".into(), JsonValue::Int(self.ring_epoch as i64));
+        m.insert("rebalance_epoch".into(), epoch_json(self.rebalance_epoch));
+        m.insert("ring_epoch".into(), epoch_json(self.ring_epoch));
         m.insert("new_shard_id".into(), JsonValue::Int(self.new_shard_id as i64));
         m.insert(
             "spans_migrated".into(),
@@ -2907,7 +2906,8 @@ impl Drop for EpochWriteGuard<'_> {
 /// Manages:
 /// - Hot-shard skew evaluation & cooldown via [`SkewDetector`]
 /// - Linearizable epoch-fenced live write routing & synchronous dual-writes
-/// - Linearizable epoch-fenced scatter-gather & trace read routing (zero double-counts!)
+/// - Epoch-fenced scatter-gather & trace read routing that excludes unpruned migrated traces on
+///   source shards where the query shape allows it (see `route_scatter_query`)
 /// - Chunked, rate-limited, BLAKE3-checksummed resumable backfill
 /// - Fail-closed order-independent BLAKE3 verification before atomic cutover
 /// - Post-cutover idempotent source pruning
@@ -2934,6 +2934,15 @@ pub struct ShardSplitController<T: ShardSplitTransport> {
     splits_aborted_total: AtomicU64,
     records: RwLock<Vec<MigrationRecord>>,
     skew_detector: Mutex<SkewDetector>,
+}
+
+/// A migration takes one route epoch on entry and one more at cutover or rollback, and one ring
+/// epoch at cutover. Reserve them before publishing dual-write state (`TRA-65`).
+fn check_migration_epochs(route: u64, ring: u64) -> Result<()> {
+    if route.checked_add(2).is_none() || ring.checked_add(1).is_none() {
+        return Err(DbError::Storage("migration route or ring epoch exhausted".into()));
+    }
+    Ok(())
 }
 
 impl<T: ShardSplitTransport> ShardSplitController<T> {
@@ -3316,10 +3325,13 @@ impl<T: ShardSplitTransport> ShardSplitController<T> {
             .get_trace_spans(owner.shard_id, &owner.endpoints, trace_id)
     }
 
-    /// Epoch-fenced linearizable scatter-gather SQL query across all shards in the active ring.
+    /// Epoch-fenced scatter-gather SQL query across all shards in the active ring.
     ///
-    /// Automatically excludes/deduplicates migrating keys from any unpruned source shard if a
-    /// committed split's post-cutover prune is still pending or failed.
+    /// While a committed split's post-cutover prune is pending or failed, each unpruned source
+    /// shard gets the query with a `trace_id NOT IN (...)` filter for its migrated traces when
+    /// `inject_exclude_trace_ids_sql` can rewrite it (single-table `spans`/`traces` SELECT), and
+    /// result rows that project a `trace_id` column are filtered the same way. Any other query is
+    /// sent to that shard unchanged.
     pub fn route_scatter_query(&self, sql: &str) -> Result<Vec<(u32, QueryResult)>> {
         let (shards, unpruned_by_source) = {
             let _ep = self
@@ -3371,10 +3383,12 @@ impl<T: ShardSplitTransport> ShardSplitController<T> {
         Ok(results)
     }
 
-    /// Epoch-fenced linearizable exact cluster `SELECT COUNT(*) FROM spans` across all active shards.
+    /// Epoch-fenced cluster `SELECT COUNT(*) FROM spans` across all active shards.
     ///
-    /// Excludes any unpruned migrating traces still residing on source shards after cutover so
-    /// scatter counts NEVER double-count even if post-cutover pruning is pending or failed.
+    /// Goes through `route_scatter_query`, which adds a `trace_id NOT IN (...)` filter
+    /// for the unpruned migrated traces still on each source shard, so a trace that was copied to
+    /// the new shard and not yet pruned from its source is counted once while post-cutover
+    /// pruning is pending or has failed.
     pub fn route_scatter_count_spans(&self) -> Result<u64> {
         let per_shard = self.route_scatter_query("SELECT COUNT(*) AS cnt FROM spans")?;
         let mut total = 0u64;
@@ -3488,8 +3502,13 @@ impl<T: ShardSplitTransport> ShardSplitController<T> {
             let mut target_ring = source_ring.clone();
             target_ring.add_shard(new_shard_id, new_endpoints.clone());
 
-            let next_rebal_epoch = self.rebalance_epoch.load(Ordering::Acquire) + 1;
+            let next_rebal_epoch = self
+                .rebalance_epoch
+                .load(Ordering::Acquire)
+                .checked_add(1)
+                .ok_or_else(|| DbError::Storage("rebalance epoch exhausted".into()))?;
             let ring_epoch_before = self.ring_epoch.load(Ordering::Acquire);
+            check_migration_epochs(*ep_w, ring_epoch_before)?;
             let now = now_unix_nanos();
 
             let mut checkpoints = BTreeMap::new();
@@ -3635,6 +3654,7 @@ impl<T: ShardSplitTransport> ShardSplitController<T> {
                 .read()
                 .map_err(|e| DbError::LockPoisoned(e.to_string()))?
                 .clone();
+            check_migration_epochs(*ep_w, self.ring_epoch.load(Ordering::Acquire))?;
             rec.dual_write_active = true;
             rec.updated_ns = now_unix_nanos();
             let next_records = self.persist_candidate_snapshot(
@@ -3994,8 +4014,9 @@ impl<T: ShardSplitTransport> ShardSplitController<T> {
 
         // Phase 4: COMMITTED — Hold `route_epoch.write()` ONLY for final brief quiescence,
         // durable `Committed` journal persist, and O(1) atomic ring flip! Post-cutover source
-        // pruning executes OUTSIDE `route_epoch.write()` while unpruned-source read exclusion
-        // guarantees linearizable zero-double-count reads.
+        // pruning executes OUTSIDE `route_epoch.write()`; until it finishes, `route_scatter_query`
+        // excludes the unpruned migrated traces on source shards for the query shapes
+        // `inject_exclude_trace_ids_sql` can rewrite.
         type VerifyOutcome = std::result::Result<
             (PartitionDigest, PartitionDigest),
             (String, Option<PartitionDigest>, Option<PartitionDigest>),
@@ -4149,7 +4170,9 @@ impl<T: ShardSplitTransport> ShardSplitController<T> {
                 // If prune fails, `rec` remains durably `Committed` with `prune_completed = false`:
                 // `in_flight_record()` blocks any new split until `resume_in_flight()` finishes
                 // pruning, and `route_scatter_query` / `route_scatter_count_spans` exclude
-                // unpruned migrated traces on source shards so reads never double-count!
+                // unpruned migrated traces on source shards for single-table `spans`/`traces`
+                // SELECTs (other query shapes are sent unchanged; see
+                // `inject_exclude_trace_ids_sql`).
                 if self.config.prune_source {
                     match self.execute_source_prune_with_retries(&rec) {
                         Ok(pruned) => {
@@ -4731,5 +4754,58 @@ mod tests {
         assert!(j.load().is_err());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// TRA-65: journal and record epochs keep their exact value across a save and reload,
+    /// including values above `i64::MAX` that a JSON integer cannot hold.
+    #[test]
+    fn tra65_journal_epochs_survive_reload() {
+        let dir = std::env::temp_dir().join(format!(
+            "trajectdb_trbl01_epochs_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let path = dir.join("rebalancer_journal.trbl");
+        let mut ring = ConsistentHashRing::new(128);
+        ring.add_shard(0, vec!["http://127.0.0.1:4318".into()]);
+        let mut record = MigrationRecord::from_json(&JsonValue::Object(BTreeMap::from([
+            ("migration_id".into(), JsonValue::String("sample".into())),
+            ("new_shard_id".into(), JsonValue::Int(2)),
+            ("source_ring".into(), ring.to_json()),
+            ("target_ring".into(), ring.to_json()),
+        ])))
+        .expect("minimal migration record");
+        for epoch in [0, 1, i64::MAX as u64, (i64::MAX as u64) + 1, u64::MAX] {
+            record.rebalance_epoch = epoch;
+            record.ring_epoch_before = epoch;
+            record.ring_epoch_after = Some(epoch);
+            let snapshot = JournalSnapshot {
+                rebalance_epoch: epoch,
+                ring_epoch: epoch,
+                active_ring: ring.clone(),
+                records: vec![record.clone()],
+            };
+            RebalanceJournal::open(&path, None)
+                .save(&snapshot)
+                .expect("save TRBL01 journal");
+            let restored = RebalanceJournal::open(&path, None)
+                .load()
+                .expect("load TRBL01 journal")
+                .expect("some snapshot");
+            assert_eq!(restored.rebalance_epoch, epoch);
+            assert_eq!(restored.ring_epoch, epoch);
+            assert_eq!(restored.records[0].rebalance_epoch, epoch);
+            assert_eq!(restored.records[0].ring_epoch_before, epoch);
+            assert_eq!(restored.records[0].ring_epoch_after, Some(epoch));
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// TRA-65: a migration reserves its route and ring epochs before it starts.
+    #[test]
+    fn tra65_migration_reserves_route_and_ring_epochs() {
+        assert!(check_migration_epochs(0, 0).is_ok());
+        assert!(check_migration_epochs(u64::MAX - 2, u64::MAX - 1).is_ok());
+        assert!(check_migration_epochs(u64::MAX - 1, 0).is_err());
+        assert!(check_migration_epochs(0, u64::MAX).is_err());
     }
 }

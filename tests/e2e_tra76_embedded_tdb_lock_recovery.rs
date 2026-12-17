@@ -14,11 +14,12 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use trajectdb::ffi::{
     trajectdb_close, trajectdb_free_string, trajectdb_ingest_spans_json, trajectdb_last_error,
-    trajectdb_open, trajectdb_query_json,
+    trajectdb_open, trajectdb_query_json, trajectdb_save,
 };
 
 unsafe extern "C" {
     fn kill(pid: i32, sig: i32) -> i32;
+    fn geteuid() -> u32;
 }
 
 const SIGKILL: i32 = 9;
@@ -91,6 +92,17 @@ fn count_work_dirs(parent: &Path, stem: &str) -> usize {
         .count()
 }
 
+/// Publish a bundle holding one span through a normal open, ingest and close.
+/// Returns the bundle bytes so callers can check that an open leaves them unchanged.
+fn save_one_span_bundle(tdb_path: &Path) -> Vec<u8> {
+    let c_path = CString::new(tdb_path.to_str().unwrap()).unwrap();
+    let h = unsafe { trajectdb_open(c_path.as_ptr()) };
+    assert!(!h.is_null(), "seed open failed: {}", last_err_string());
+    ingest_one_span(h, 1);
+    assert_eq!(unsafe { trajectdb_close(h) }, 0, "seed close failed: {}", last_err_string());
+    fs::read(tdb_path).unwrap()
+}
+
 /// Child entry point invoked via `std::env::current_exe()` when `TRA76_CHILD_MODE` is set.
 #[test]
 fn tra76_child_helper() {
@@ -106,6 +118,27 @@ fn tra76_child_helper() {
             assert!(!h.is_null(), "child open failed: {}", last_err_string());
             ingest_one_span(h, 1);
             println!("INGESTED:1");
+            let _ = std::io::Write::flush(&mut std::io::stdout());
+            unsafe {
+                kill(std::process::id() as i32, SIGKILL);
+            }
+            loop {
+                std::thread::sleep(std::time::Duration::from_secs(1));
+            }
+        }
+        "ingest_save_and_sigkill" => {
+            let h = unsafe { trajectdb_open(c_path.as_ptr()) };
+            assert!(!h.is_null(), "child open failed: {}", last_err_string());
+            ingest_one_span(h, 1);
+            // save() packs the workspace into the bundle and keeps the workspace,
+            // so the kill below leaves the state of a kill between pack and retire.
+            assert_eq!(
+                unsafe { trajectdb_save(h) },
+                0,
+                "child save failed: {}",
+                last_err_string()
+            );
+            println!("SAVED:1");
             let _ = std::io::Write::flush(&mut std::io::stdout());
             unsafe {
                 kill(std::process::id() as i32, SIGKILL);
@@ -344,6 +377,14 @@ fn tra76_c_repeated_sigkill_loop_preserves_every_acknowledged_span() {
 fn tra76_non_contention_io_error_is_not_misreported_as_already_locked() {
     use std::os::unix::fs::PermissionsExt;
 
+    // Root bypasses directory permission bits, so this EACCES cannot be produced.
+    // tra76_lock_sidecar_directory_error_is_not_misreported_as_already_locked
+    // checks a non-contention error for every user, including root.
+    if unsafe { geteuid() } == 0 {
+        eprintln!("TRA-76: skipping the EACCES check because the test runs as root");
+        return;
+    }
+
     let dir = unique_dir("ioerr");
     let tdb_path = dir.join("ro.tdb");
     fs::set_permissions(&dir, fs::Permissions::from_mode(0o500)).unwrap();
@@ -383,6 +424,210 @@ fn tra76_multiple_orphans_are_named_and_retained() {
         assert!(path.is_dir());
     }
     fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn tra76_single_legacy_orphan_blocks_open_and_keeps_bundle_and_dir() {
+    let dir = unique_dir("legacy");
+    let tdb_path = dir.join("run.tdb");
+    let saved = save_one_span_bundle(&tdb_path);
+    // Older native writers unpacked straight into `.work.<pid>.<seq>`, so such a
+    // directory can hold a partial unpack as well as unsaved writes.
+    let legacy = dir.join(".run.tdb.work.123.0");
+    fs::create_dir(&legacy).unwrap();
+    fs::write(legacy.join("junk"), b"partial unpack or unsaved writes").unwrap();
+
+    let c_path = CString::new(tdb_path.to_str().unwrap()).unwrap();
+    for attempt in 0..2 {
+        let h = unsafe { trajectdb_open(c_path.as_ptr()) };
+        let err = last_err_string();
+        assert!(
+            h.is_null(),
+            "attempt {attempt}: a legacy workspace must never be packed or discarded implicitly"
+        );
+        assert!(err.contains("unverified .tdb workspace"), "attempt {attempt}: {err}");
+        assert!(
+            err.contains(legacy.to_str().unwrap()),
+            "attempt {attempt}: the error must name the directory: {err}"
+        );
+        assert_eq!(
+            fs::read(&tdb_path).unwrap(),
+            saved,
+            "attempt {attempt}: the bundle must stay byte-identical"
+        );
+        assert_eq!(
+            fs::read(legacy.join("junk")).unwrap(),
+            b"partial unpack or unsaved writes",
+            "attempt {attempt}: the legacy workspace must be kept as is"
+        );
+    }
+
+    // After the operator moves it out of the recovery namespace, the saved bundle opens.
+    let moved = dir.join("inspect-legacy-workspace");
+    fs::rename(&legacy, &moved).unwrap();
+    // An empty legacy workspace beside an existing bundle has nothing to recover.
+    let empty = dir.join(".run.tdb.work.456.0");
+    fs::create_dir(&empty).unwrap();
+    let h = unsafe { trajectdb_open(c_path.as_ptr()) };
+    assert!(!h.is_null(), "reopen failed: {}", last_err_string());
+    assert!(
+        fs::symlink_metadata(&empty).is_err(),
+        "an empty legacy workspace beside the bundle must be removed"
+    );
+    assert_eq!(query_span_count(h), 1, "the saved span must survive");
+    assert_eq!(unsafe { trajectdb_close(h) }, 0, "close failed: {}", last_err_string());
+    assert!(moved.join("junk").is_file(), "the moved workspace must be left alone");
+    assert_eq!(count_work_dirs(&dir, "run"), 0);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn tra76_stale_private_staging_dirs_are_removed_and_bundle_is_kept() {
+    let dir = unique_dir("staging");
+    let tdb_path = dir.join("stg.tdb");
+    let saved = save_one_span_bundle(&tdb_path);
+    // The disk state of a kill during an unpack (or during retire's recursive
+    // delete): a private staging directory with a partial tree.
+    let staging = dir.join(".stg.tdb.tmp.session-v1.0123456789abcdef");
+    fs::create_dir_all(staging.join("segments")).unwrap();
+    fs::write(staging.join("segments").join("partial.tseg"), b"truncated").unwrap();
+    // This release never creates a staging name without a 16-hex-digit id.
+    let foreign = dir.join(".stg.tdb.tmp.session-v1.not-a-hex-id");
+    fs::create_dir(&foreign).unwrap();
+
+    let c_path = CString::new(tdb_path.to_str().unwrap()).unwrap();
+    let h = unsafe { trajectdb_open(c_path.as_ptr()) };
+    assert!(
+        !h.is_null(),
+        "a stale staging directory must not block open: {}",
+        last_err_string()
+    );
+    assert!(
+        fs::symlink_metadata(&staging).is_err(),
+        "the stale staging directory must be removed"
+    );
+    assert!(foreign.is_dir(), "a directory with a foreign name must be left alone");
+    assert_eq!(
+        fs::read(&tdb_path).unwrap(),
+        saved,
+        "opening must not repack the bundle"
+    );
+    assert_eq!(query_span_count(h), 1, "the saved span must survive");
+    assert_eq!(unsafe { trajectdb_close(h) }, 0, "close failed: {}", last_err_string());
+    assert_eq!(count_work_dirs(&dir, "stg"), 0);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn tra76_sigkill_after_pack_before_retire_recovers_exact_count() {
+    let dir = unique_dir("packed");
+    let tdb_path = dir.join("p.tdb");
+    let exe = std::env::current_exe().unwrap();
+
+    let exact = match module_path!().split_once("::") {
+        Some((_, mod_path)) => format!("{mod_path}::tra76_child_helper"),
+        None => "tra76_child_helper".to_string(),
+    };
+    let mut child = Command::new(&exe)
+        .args(["--exact", &exact, "--nocapture"])
+        .env("TRA76_CHILD_MODE", "ingest_save_and_sigkill")
+        .env("TRA76_TDB_PATH", &tdb_path)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .expect("spawn child");
+
+    let reader = BufReader::new(child.stdout.take().unwrap());
+    let mut saw_saved = false;
+    for line in reader.lines().map_while(Result::ok) {
+        if line.trim() == "SAVED:1" {
+            saw_saved = true;
+        }
+    }
+    let status = child.wait().unwrap();
+    assert!(saw_saved, "child must have reported SAVED:1 before SIGKILL");
+    assert_eq!(status.signal(), Some(SIGKILL));
+    assert!(tdb_path.is_file(), "save must publish the bundle before the kill");
+    assert_eq!(
+        count_work_dirs(&dir, "p"),
+        1,
+        "the killed child's packed workspace must still be on disk"
+    );
+
+    let c_path = CString::new(tdb_path.to_str().unwrap()).unwrap();
+    let h = unsafe { trajectdb_open(c_path.as_ptr()) };
+    assert!(
+        !h.is_null(),
+        "TRA-76: reopen after a kill between pack and retire failed: {}",
+        last_err_string()
+    );
+    assert_eq!(
+        query_span_count(h),
+        1,
+        "TRA-76: recovering an already packed workspace must neither lose nor duplicate rows"
+    );
+    assert_eq!(unsafe { trajectdb_close(h) }, 0, "close failed: {}", last_err_string());
+    assert_eq!(
+        count_work_dirs(&dir, "p"),
+        0,
+        "TRA-76: no workspace may remain after close"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn tra76_symlinked_lock_sidecar_is_refused_without_creating_the_target() {
+    let dir = unique_dir("symlink");
+    let tdb_path = dir.join("sym.tdb");
+    let target = dir.join("symlink-target");
+    std::os::unix::fs::symlink(&target, dir.join(".sym.tdb.lock")).unwrap();
+
+    let c_path = CString::new(tdb_path.to_str().unwrap()).unwrap();
+    let h = unsafe { trajectdb_open(c_path.as_ptr()) };
+    let err = last_err_string();
+    assert!(h.is_null(), "TRA-76: a symlinked lock sidecar must be refused");
+    assert!(
+        !err.contains("already locked"),
+        "TRA-76: a symlinked sidecar is not lock contention, got: {err}"
+    );
+    assert!(
+        fs::symlink_metadata(&target).is_err(),
+        "TRA-76: opening must not create a file at the symlink target"
+    );
+    assert!(
+        fs::symlink_metadata(&tdb_path).is_err(),
+        "TRA-76: a refused open must not create the bundle"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn tra76_lock_sidecar_directory_error_is_not_misreported_as_already_locked() {
+    let dir = unique_dir("sidecar_dir");
+    let tdb_path = dir.join("dirlock.tdb");
+    // Opening a directory for writing fails with EISDIR, even for root.
+    let sidecar = dir.join(".dirlock.tdb.lock");
+    fs::create_dir(&sidecar).unwrap();
+
+    let c_path = CString::new(tdb_path.to_str().unwrap()).unwrap();
+    let h = unsafe { trajectdb_open(c_path.as_ptr()) };
+    let err = last_err_string();
+    assert!(h.is_null(), "TRA-76: open must fail when the sidecar path is a directory");
+    assert!(
+        !err.contains("already locked"),
+        "TRA-76: a non-contention error must not be misreported as 'already locked', got: {err}"
+    );
+    assert!(
+        err.starts_with("I/O error"),
+        "TRA-76: the I/O error must be returned as is, got: {err}"
+    );
+    assert!(sidecar.is_dir(), "TRA-76: the sidecar path must be left in place");
+
+    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]

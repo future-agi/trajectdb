@@ -568,6 +568,199 @@ fn test_tra64_keyed_tables_snapshot_streams_in_bounded_chunks_and_replicates_all
     let _ = fs::remove_dir_all(&dir);
 }
 
+/// Decode one plaintext Snapshot v2 chunk file (`TRZST\x01` + raw length + Zstd JSON).
+fn decode_snapshot_chunk_file(path: &std::path::Path) -> JsonValue {
+    let bytes = fs::read(path).expect("read chunk file");
+    assert!(
+        bytes.starts_with(b"TRZST\x01") && bytes.len() >= 10,
+        "unexpected snapshot chunk framing in {}",
+        path.display()
+    );
+    let raw_len = u32::from_le_bytes(bytes[6..10].try_into().unwrap()) as usize;
+    let raw = zstd::bulk::decompress(&bytes[10..], raw_len).expect("zstd chunk");
+    trajectdb::codec::json::parse(std::str::from_utf8(&raw).expect("utf8 chunk"))
+        .expect("chunk JSON")
+}
+
+/// TRA-64: the MV catalog, the dictionaries and the extensions-plus-databases catalog each go in
+/// their own snapshot chunk instead of one combined trailing chunk, and a wiped follower restores
+/// the MV state from its chunk. Each part is still one whole chunk, so this does not cover a part
+/// above the 96 MiB raw chunk cap.
+#[test]
+fn test_tra64_catalog_parts_use_separate_chunks_and_restore_mv_state_on_wiped_follower() {
+    let dir = make_temp_dir("catalog_parts");
+    let mut nodes = Vec::new();
+    for node_id in 1..=3u64 {
+        let mut cfg =
+            MultiRaftNodeConfig::new(node_id, "127.0.0.1:0", dir.join(format!("node_{node_id}")));
+        cfg.heartbeat_ms = 35;
+        cfg.election_timeout_ms = 260;
+        nodes.push(MultiRaftClusterNode::spawn(cfg).expect("spawn node"));
+    }
+    let mut dbs = Vec::new();
+    for node in &nodes {
+        let peers = peer_map_for(&nodes, node.node_id());
+        let db = Arc::new(
+            TrajectDb::open(DbConfig::new(
+                dir.join(format!("db_n{}_s0", node.node_id())),
+            ))
+            .expect("open db"),
+        );
+        node.add_shard(0, peers, db.clone(), None)
+            .expect("add shard 0");
+        dbs.push(db);
+    }
+
+    let (leader_idx, _) = wait_for_shard_leader(&nodes, 0, Duration::from_secs(6));
+    let leader_node_id = nodes[leader_idx].node_id();
+    let follower_idx = (0..3).find(|&i| i != leader_idx).unwrap();
+    let follower_node_id = nodes[follower_idx].node_id();
+    let leader_group = nodes[leader_idx].shard_group(0).expect("leader group");
+
+    // Stop the follower first so the table, the MV and its state reach it only by snapshot.
+    let follower_addr = nodes[follower_idx].addr().to_string();
+    nodes[follower_idx].stop();
+
+    for sql in [
+        "CREATE TABLE t_mv64 (id UInt64, grp String) ENGINE = MergeTree ORDER BY id",
+        "CREATE MATERIALIZED VIEW mv_t64 ENGINE = AggregatingMergeTree() AS SELECT grp, countState() AS c FROM t_mv64 GROUP BY grp",
+    ] {
+        let (idx, term, _) = leader_group
+            .propose_cmd_local(MultiRaftCmd::execute_ddl(0, sql.to_string(), None), None)
+            .unwrap()
+            .unwrap();
+        leader_group
+            .wait_for_commit(idx, term, 1, Duration::from_secs(5))
+            .unwrap();
+    }
+    let rows: Vec<String> = (1..=10)
+        .map(|id| format!("{{\"id\":{id},\"grp\":\"g\"}}"))
+        .collect();
+    let rows_json = format!("[{}]", rows.join(","));
+    let (idx, term, _) = leader_group
+        .propose_cmd_local(
+            MultiRaftCmd::insert_custom_rows(0, "t_mv64".to_string(), rows_json, None),
+            None,
+        )
+        .unwrap()
+        .unwrap();
+    leader_group
+        .wait_for_commit(idx, term, 10, Duration::from_secs(5))
+        .unwrap();
+    assert_eq!(query_single_u64(&dbs[leader_idx], "SELECT countMerge(c) FROM mv_t64"), 10);
+
+    let snap_idx = leader_group
+        .force_compact_snapshot()
+        .expect("force_compact_snapshot");
+    let snap_root = dir
+        .join(format!("node_{leader_node_id}"))
+        .join("multi_raft")
+        .join("shard_0")
+        .join("snapshot_stream_v2");
+    // Check every published snapshot directory on its own.
+    let catalog_keys = ["databases_state", "mv_catalog_state", "dictionaries_state"];
+    let mut snapshot_dirs = 0usize;
+    for entry in fs::read_dir(&snap_root).expect("read snapshot_stream_v2 dir") {
+        let snap_dir = entry.unwrap().path();
+        if !snap_dir.is_dir() {
+            continue;
+        }
+        let mut chunk_files: Vec<PathBuf> = fs::read_dir(&snap_dir)
+            .unwrap()
+            .map(|f| f.unwrap().path())
+            .filter(|fp| {
+                fp.file_name()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|s| s.starts_with("chunk_") && s.ends_with(".bin"))
+            })
+            .collect();
+        if chunk_files.is_empty() {
+            continue;
+        }
+        chunk_files.sort();
+        snapshot_dirs += 1;
+        let mut chunks_with_key = [0usize; 3];
+        for path in &chunk_files {
+            let chunk = decode_snapshot_chunk_file(path);
+            let present: Vec<usize> = (0..catalog_keys.len())
+                .filter(|&k| chunk.get(catalog_keys[k]).is_some())
+                .collect();
+            assert!(
+                present.len() <= 1,
+                "TRA-64: catalog parts {:?} share chunk {}",
+                present.iter().map(|&k| catalog_keys[k]).collect::<Vec<_>>(),
+                path.display()
+            );
+            for k in present {
+                chunks_with_key[k] += 1;
+            }
+        }
+        assert_eq!(
+            chunks_with_key,
+            [1, 1, 1],
+            "TRA-64: each catalog part ({catalog_keys:?}) must appear in exactly one of the {} chunks in {}",
+            chunk_files.len(),
+            snap_dir.display()
+        );
+    }
+    assert!(snapshot_dirs >= 1, "no snapshot chunk files under {}", snap_root.display());
+
+    // Wipe the follower and restart it on the same address: it must install the snapshot.
+    let wiped_node_dir = dir.join(format!("node_{follower_node_id}"));
+    let wiped_db_dir = dir.join(format!("db_n{follower_node_id}_s0"));
+    drop(dbs.remove(follower_idx));
+    let _ = fs::remove_dir_all(&wiped_node_dir);
+    let _ = fs::remove_dir_all(&wiped_db_dir);
+
+    let mut f_cfg = MultiRaftNodeConfig::new(follower_node_id, &follower_addr, &wiped_node_dir);
+    f_cfg.heartbeat_ms = 35;
+    f_cfg.election_timeout_ms = 260;
+    let restarted_follower = MultiRaftClusterNode::spawn(f_cfg).expect("respawn follower");
+    let f_db = Arc::new(TrajectDb::open(DbConfig::new(&wiped_db_dir)).expect("reopen follower db"));
+    let f_peers: HashMap<u64, String> = nodes
+        .iter()
+        .enumerate()
+        .filter(|&(i, _)| i != follower_idx)
+        .map(|(_, n)| (n.node_id(), n.addr().to_string()))
+        .collect();
+    restarted_follower
+        .add_shard(0, f_peers, f_db.clone(), None)
+        .expect("re-attach shard 0");
+
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let st = restarted_follower.shard_status(0).unwrap();
+        if st.last_applied >= snap_idx {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "wiped follower did not catch up to snap_idx={snap_idx} (last_applied={})",
+            st.last_applied
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    assert_eq!(
+        query_single_u64(&f_db, "SELECT count() FROM t_mv64"),
+        10,
+        "wiped follower custom-table rows must match the leader"
+    );
+    assert_eq!(
+        query_single_u64(&f_db, "SELECT countMerge(c) FROM mv_t64"),
+        10,
+        "wiped follower MV state must come from the snapshot's MV catalog chunk, counted once"
+    );
+
+    restarted_follower.stop();
+    for (i, n) in nodes.iter().enumerate() {
+        if i != follower_idx {
+            n.stop();
+        }
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
 /// TRA-64: the keyed-table snapshot export must not hold the engine lock while the caller handles
 /// a chunk (on the leader, while the chunk file is written). Before the fix the whole export ran
 /// under `inner.read()`, so a writer that needs `inner.write()` (here `put_memory`) stalled until
@@ -627,5 +820,149 @@ fn test_tra64_keyed_export_releases_engine_lock_while_emitting_chunks() {
             "TRA-64 violation: a writer needing the engine write lock did not finish while keyed chunk {i} was being handled"
         );
     }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// TRA-199, TRA-15: a streamed snapshot replaces the custom-table catalog and makes its spans
+/// visible only when the exact last chunk arrives. A reset header or span in an unfinished
+/// stream, a chunk that claims to close the stream early and a last chunk that does not close it
+/// all leave the local tables, the spans and the Raft snapshot alone.
+#[test]
+fn test_tra199_interrupted_stream_never_installs_a_partial_catalog() {
+    use trajectdb::cluster::multi_raft::{ShardRaftConfig, ShardRaftGroup};
+    use trajectdb::cluster::raft::InstallSnapshotReq;
+
+    let dir = make_temp_dir("tra199_interrupted");
+    let db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("db"))).expect("open db"));
+    db.query("CREATE TABLE keep_me (id UInt64) ENGINE = MergeTree ORDER BY id")
+        .expect("create keep_me");
+    db.query("INSERT INTO keep_me VALUES (42)")
+        .expect("insert keep_me");
+    let group = ShardRaftGroup::open(ShardRaftConfig::new(
+        0,
+        2,
+        "127.0.0.1:0",
+        HashMap::new(),
+        dir.join("raft"),
+        db.clone(),
+    ))
+    .expect("open group");
+
+    // Two-chunk stream as a current leader writes it: in-chunk `total_chunks` is 0, so the
+    // envelope count applies. Chunk 0 carries one span and the reset header of a leader with
+    // no tables left.
+    let span_json = Span {
+        trace_id: TraceId::new_random(),
+        span_id: SpanId::new_random(),
+        name: "incoming".into(),
+        ..Default::default()
+    }
+    .to_internal_json()
+    .to_canonical_string();
+    let chunk = |seq: usize| {
+        let batch = if seq == 0 { span_json.as_str() } else { "" };
+        let catalog = if seq == 0 {
+            r#","custom_tables_chunk":"{\"v\":2,\"reset\":true,\"schemas\":[]}""#
+        } else {
+            ""
+        };
+        InstallSnapshotReq {
+            term: 1,
+            leader_id: 1,
+            last_included_index: 9,
+            last_included_term: 1,
+            data: format!(
+                r#"{{"format":"trajectdb_multi_raft_snap_stream_chunk_v2","snapshot_format_version":2,"shard_id":0,"chunk_seq":{seq},"total_chunks":0,"applied_index":9,"spans":[{batch}]{catalog}}}"#
+            )
+            .into_bytes(),
+        }
+    };
+    let send = |seq: usize, done: bool| {
+        group
+            .handle_install_snapshot_chunk(&chunk(seq), seq, 2, done)
+            .expect("install snapshot chunk")
+            .success
+    };
+    let assert_intact = |stage: &str| {
+        assert_eq!(
+            query_single_u64(&db, "SELECT id FROM keep_me"),
+            42,
+            "keep_me lost after {stage}"
+        );
+        assert_eq!(
+            query_single_u64(&db, "SELECT count() FROM spans"),
+            0,
+            "a staged span became visible after {stage}"
+        );
+        assert_eq!(
+            group.status().expect("status").snapshot_index,
+            0,
+            "snapshot installed after {stage}"
+        );
+    };
+
+    assert!(send(0, false), "chunk 0 of 2 must be accepted");
+    assert_intact("staging the reset header");
+
+    assert!(!send(0, true), "chunk 0 of 2 marked done must be refused");
+    assert_intact("an early done flag");
+
+    assert!(send(0, false), "a restarted chunk 0 must be accepted");
+    assert!(!send(1, false), "the last chunk without done must be refused");
+    assert_intact("a last chunk without done");
+    assert!(
+        !send(1, true),
+        "the refusal must drop the session, so chunk 1 cannot continue it"
+    );
+    assert_intact("an orphan last chunk");
+
+    assert!(send(0, false), "chunk 0 of a complete stream must be accepted");
+    assert!(send(1, true), "a complete stream must install");
+    assert!(
+        db.custom_tables().describe_table("keep_me").is_err(),
+        "the complete stream's reset header must drop keep_me"
+    );
+    assert_eq!(
+        query_single_u64(&db, "SELECT count() FROM spans"),
+        1,
+        "the complete stream must install its span"
+    );
+    assert_eq!(group.status().expect("status").snapshot_index, 9);
+
+    drop(group);
+    drop(db);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// TRA-199: a custom-table reset chunk must carry its `schemas` array. A reset without one is
+/// refused and keeps the local tables; an explicit empty array still drops every table.
+#[test]
+fn test_tra199_reset_chunk_without_schemas_keeps_local_tables() {
+    let dir = make_temp_dir("tra199_reset_schemas");
+    let db = TrajectDb::open(DbConfig::new(dir.join("db"))).expect("open db");
+    db.query("CREATE TABLE keep_me (id UInt64) ENGINE = MergeTree ORDER BY id")
+        .expect("create keep_me");
+    db.query("INSERT INTO keep_me VALUES (42)")
+        .expect("insert keep_me");
+
+    let err = db
+        .custom_tables()
+        .import_snapshot_chunk_bytes(br#"{"v":2,"reset":true}"#)
+        .expect_err("a reset chunk without schemas must be refused");
+    assert!(
+        err.to_string().contains("missing schemas array"),
+        "unexpected error: {err}"
+    );
+    assert_eq!(query_single_u64(&db, "SELECT id FROM keep_me"), 42);
+
+    db.custom_tables()
+        .import_snapshot_chunk_bytes(br#"{"v":2,"reset":true,"schemas":[]}"#)
+        .expect("an explicit empty reset installs");
+    assert!(
+        db.custom_tables().describe_table("keep_me").is_err(),
+        "an explicit empty reset must drop keep_me"
+    );
+
+    drop(db);
     let _ = fs::remove_dir_all(&dir);
 }

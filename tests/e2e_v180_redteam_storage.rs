@@ -50,7 +50,7 @@ use trajectdb::model::eval::{EvalScore, ScoreSource};
 use trajectdb::model::ids::{SpanId, TraceId};
 use trajectdb::model::span::{ChatMessage, Span, SpanKind, SpanStatus};
 use trajectdb::storage::attr_store::ShreddedAttrBlock;
-use trajectdb::storage::bundle::{pack_dir_to_tdb, unpack_tdb_to_dir, TDB1_HEADER_BYTES, TDB1_MAGIC, TDB1_VERSION};
+use trajectdb::storage::bundle::{unpack_tdb_to_dir, TDB1_HEADER_BYTES, TDB1_MAGIC, TDB1_VERSION};
 use trajectdb::storage::columnar_seg::{ColumnarSegment, ColumnarStore, SegmentZoneMap};
 use trajectdb::storage::compactor::{
     build_tenant_repack_offlock, select_mixed_segments_for_cycle, AutoTenantCompactorConfig,
@@ -235,6 +235,7 @@ fn test_04_zip_bomb_zstd_bounded_tc01_tdb_and_symlink_reject() {
     #[cfg(unix)]
     {
         use std::os::unix::fs::symlink;
+        use trajectdb::storage::bundle::pack_dir_to_tdb;
         let src = dir.join("src_clean");
         fs::create_dir_all(src.join("sub")).unwrap();
         fs::write(src.join("sub/file.txt"), b"ARCHIVE-DATA").unwrap();

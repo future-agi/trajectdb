@@ -476,6 +476,31 @@ fn test_01_three_shard_arrow_shuffle_joins_and_entity_rollups() {
     assert_eq!(mrows.len(), 6);
     assert_eq!(cell(&mrows[0], 1, &mcols).as_str(), Some("prefers concise rust patches"));
 
+    // A Go/TypeScript client uses the same QueryResponse for DDL/DML and reads, so the
+    // coordinator's write acknowledgements are object rows keyed by column name too.
+    for (sql, status, count) in [
+        ("CREATE TABLE ack_test (id Int64) ENGINE = MergeTree ORDER BY id", "OK (3/3 shards)", None),
+        ("INSERT INTO ack_test (id) VALUES (42)", "INSERT", Some(1)),
+    ] {
+        let (code, doc) = coord_query(&coord.addr, sql);
+        assert_eq!(code, 200, "{doc:?}");
+        let (cols, rows) = extract_cols_rows(&doc);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(cell(&rows[0], 0, &cols).as_str(), Some(status));
+        assert_eq!(rows[0].get("affected_rows").and_then(JsonValue::as_i64), count);
+    }
+    // ClickHouse CSVWithNames output (header included) does not depend on a derived table.
+    let grouped = "SELECT model, count(*) AS n FROM spans GROUP BY model ORDER BY model";
+    let derived = "SELECT model, n FROM (SELECT model, count(*) AS n FROM spans GROUP BY model) WHERE n > 0 ORDER BY model";
+    let csv = |sql: &str| {
+        let query = format!("{sql} FORMAT CSVWithNames");
+        let (code, body) = http_call(&coord.addr, "POST", "/", Some(query.as_bytes()));
+        assert_eq!(code, 200);
+        String::from_utf8(body).unwrap()
+    };
+    assert_eq!(csv(grouped), csv(derived));
+    assert!(csv(derived).starts_with("model,n\n"));
+
     // 1f. Verify `/api/v1/flight/query` streams valid Arrow IPC for cross-shard JOIN too!
     let flight_req =
         br#"{"query":"SELECT s.trace_id, s.model, sc.score FROM spans s JOIN scores sc ON s.trace_id = sc.trace_id"}"#;

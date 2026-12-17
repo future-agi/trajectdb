@@ -83,6 +83,38 @@ fn verify(db: &TrajectDb) {
     assert_eq!(names, ["five", "four", "new", "six", "winner"]);
 }
 
+// VACUUM swaps in the full-text index it rebuilt. That index must hold the
+// span ingested during the hold and must not hold the span deleted during it.
+fn verify_rebuilt_fulltext(db: &TrajectDb) {
+    let inner = db.inner.read().unwrap();
+    let indexes = inner.indexes.read().unwrap();
+    assert_eq!(
+        indexes.fulltext.matching_docs("new"),
+        [(TraceId(7u128.to_be_bytes()), SpanId(7u64.to_be_bytes()))]
+    );
+    assert!(indexes.fulltext.matching_docs("victim").is_empty());
+}
+
+// In-process HTTP/1.1 client: one request, `Connection: close`, no external tool.
+fn http_post(addr: &str, path: &str) -> (u16, String) {
+    let mut conn = std::net::TcpStream::connect(addr).unwrap();
+    conn.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+    let request = format!(
+        "POST {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+    );
+    std::io::Write::write_all(&mut conn, request.as_bytes()).unwrap();
+    let mut raw = String::new();
+    std::io::Read::read_to_string(&mut conn, &mut raw).unwrap();
+    let (head, body) = raw.split_once("\r\n\r\n").unwrap_or((raw.as_str(), ""));
+    let status = head
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|code| code.parse().ok())
+        .unwrap_or(0);
+    (status, body.to_owned())
+}
+
 fn paused_pass(action: &'static str, phase: &'static str) {
     let (dir, db) = seed();
     let (entered, release) = hook(&db, phase);
@@ -99,24 +131,10 @@ fn paused_pass(action: &'static str, phase: &'static str) {
         }
         "http" => {
             let srv = crate::server::http::spawn_server(a, "127.0.0.1:0", 4).unwrap();
-            let url = format!("http://{}/api/v1/admin/compact", srv.addr);
-            let reply = std::process::Command::new("curl")
-                .args([
-                    "--noproxy",
-                    "*",
-                    "--max-time",
-                    "30",
-                    "-fsS",
-                    "-X",
-                    "POST",
-                    &url,
-                ])
-                .output()
-                .unwrap();
+            let (status, body) = http_post(&srv.addr, "/api/v1/admin/compact");
             srv.stop();
-            assert!(reply.status.success(), "{reply:?}");
-            let parsed =
-                crate::codec::json::parse(std::str::from_utf8(&reply.stdout).unwrap()).unwrap();
+            assert_eq!(status, 200, "{body}");
+            let parsed = crate::codec::json::parse(&body).unwrap();
             assert!(parsed.get("segments_compacted").unwrap().as_i64().unwrap() > 0);
         }
         _ => unreachable!(),
@@ -139,6 +157,9 @@ fn paused_pass(action: &'static str, phase: &'static str) {
     worker.join().unwrap();
     completed.expect("foreground ingest, reads and .tdv delete must finish before release");
     assert!(dir.join("lww_unreconciled").exists());
+    if action == "vacuum" {
+        verify_rebuilt_fulltext(&db);
+    }
     verify(&db);
     db.flush().unwrap();
     drop(db);
@@ -197,19 +218,26 @@ fn tra285_vacuum_reclaim_scan_allows_concurrent_changes() {
         b.ingest_spans(vec![span(2, 1, "during")]).unwrap();
         b.query("SELECT 1").unwrap();
         assert_eq!(count(&b), 2);
+        // VACUUM flushed span 1 into a segment before the reclaim captured it.
+        b.query("DELETE FROM spans WHERE span_id = '0000000000000001'")
+            .unwrap();
+        assert_eq!(count(&b), 1);
         done.send(()).unwrap();
     });
     let completed = wait.recv_timeout(Duration::from_secs(5));
     release.send(()).unwrap();
     foreground.join().unwrap();
     let report = worker.join().unwrap();
-    completed.expect("ingest and reads must finish while the reclaim scan is held");
+    completed.expect("ingest, reads and DELETE must finish while the reclaim scan is held");
     assert_eq!(
         report.get("merkle_reclaim").and_then(JsonValue::as_str),
         Some("reclaimed_local")
     );
     let check = |db: &TrajectDb| {
-        assert_eq!(count(db), 2);
+        assert_eq!(count(db), 1);
+        let rows = db.query("SELECT name FROM spans").unwrap().rows;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0][0].as_str(), Some("during"));
         assert_eq!(db.get_media_blob(shared).unwrap(), b"alice and bob");
         assert!(db.get_media_blob(erased).is_err());
     };
@@ -255,10 +283,8 @@ fn tra285_pins_and_partial_tombstones() {
     fs::remove_dir_all(dir).unwrap();
 }
 
-#[test]
-fn tra285_eval_snapshot_retries_new_flush() {
-    let (dir, db) = seed();
-    let score = |id: u64| EvalScore {
+fn score(id: u64) -> EvalScore {
+    EvalScore {
         score_id: format!("s{id}"),
         trace_id: TraceId((id as u128).to_be_bytes()),
         span_id: None,
@@ -273,7 +299,49 @@ fn tra285_eval_snapshot_retries_new_flush() {
         dataset_item_id: String::new(),
         created_ns: id,
         version_ns: id,
-    };
+    }
+}
+
+fn score_count(db: &TrajectDb) -> usize {
+    db.inner
+        .read()
+        .unwrap()
+        .eval_lsm
+        .all_scores()
+        .unwrap()
+        .len()
+}
+
+// Hold every attempt of a routine pass at `phase` and change its inputs with
+// `conflict(attempt)` before releasing it. The pass must give up with an error.
+fn hold_every_attempt(
+    db: &TrajectDb,
+    phase: &'static str,
+    conflict: impl Fn(usize),
+) -> DbError {
+    let mut held = Some(hook(db, phase));
+    let a = db.clone();
+    let worker = std::thread::spawn(move || a.compact());
+    for attempt in 0..MAX_ATTEMPTS {
+        let (entered, release) = held.take().unwrap();
+        entered.recv_timeout(Duration::from_secs(10)).unwrap();
+        conflict(attempt);
+        // Arm the next attempt before this one resumes. The last attempt
+        // leaves no hook behind, so later passes on this store do not wait.
+        if attempt + 1 < MAX_ATTEMPTS {
+            held = Some(hook(db, phase));
+        }
+        release.send(()).unwrap();
+    }
+    worker
+        .join()
+        .unwrap()
+        .expect_err("a pass whose inputs change on every attempt must give up")
+}
+
+#[test]
+fn tra285_eval_snapshot_retries_new_flush() {
+    let (dir, db) = seed();
     for id in 1..=2 {
         db.put_score(score(id)).unwrap();
         db.flush().unwrap();
@@ -308,6 +376,83 @@ fn tra285_eval_snapshot_retries_new_flush() {
             .len(),
         3
     );
+    drop(db);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+// A `.tdv` delete during every hot merge attempt replaces an input. compact()
+// must give up after MAX_ATTEMPTS without publishing a merge, keep every
+// delete, discard the staged outputs and leave the store usable.
+#[test]
+fn tra285_hot_merge_retry_exhaustion_errors_and_keeps_deletes() {
+    let (dir, db) = seed();
+    // Spans 3, 4, 5 and 6 sit in the first, second and third input segments.
+    let err = hold_every_attempt(&db, "merge", |attempt| {
+        let id = 3 + attempt as u64;
+        db.query(&format!("DELETE FROM spans WHERE span_id = '{id:016x}'"))
+            .unwrap();
+    });
+    assert!(
+        err.to_string().contains("compaction inputs kept changing"),
+        "{err}"
+    );
+    assert_eq!(db.inner.read().unwrap().columnar.segments.len(), 3);
+    assert_eq!(count(&db), 1);
+    let segments = dir.join("segments");
+    let live: HashSet<String> = fs::read_to_string(segments.join("MANIFEST"))
+        .unwrap()
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix("seg="))
+        .map(str::to_owned)
+        .collect();
+    for entry in fs::read_dir(&segments).unwrap() {
+        let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+        assert!(
+            !name.ends_with(".tseg") || live.contains(&name),
+            "staged output {name} outlived the aborted merge"
+        );
+    }
+    // Nothing waits any more, so the next routine pass publishes.
+    assert!(db.compact().unwrap().0 > 0);
+    assert_eq!(count(&db), 1);
+    drop(db);
+    let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+    assert_eq!(count(&db), 1);
+    let rows = db.query("SELECT name FROM spans").unwrap().rows;
+    assert_eq!(rows[0][0].as_str(), Some("winner"));
+    drop(db);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+// A score write during every eval merge attempt leaves the eval memtable
+// non-empty, and each retry flushes it into a new L0 SST. compact() must give
+// up after MAX_ATTEMPTS without publishing, lose no score and leave the store
+// usable. No flush here passes the 4-table L0 auto-compaction trigger, so
+// every attempt has a plan to hold.
+#[test]
+fn tra285_eval_merge_retry_exhaustion_errors_and_keeps_scores() {
+    let dir = std::env::temp_dir().join(format!("tra285-eval-{}", TraceId::new_random().to_hex()));
+    let mut cfg = DbConfig::new(&dir);
+    cfg.auto_sketch_embeddings = false;
+    let db = TrajectDb::open(cfg.clone()).unwrap();
+    for id in 1..=2 {
+        db.put_score(score(id)).unwrap();
+        db.flush().unwrap();
+    }
+    let err = hold_every_attempt(&db, "eval", |attempt| {
+        db.put_score(score(3 + attempt as u64)).unwrap();
+    });
+    assert!(
+        err.to_string().contains("evaluation SSTs kept changing"),
+        "{err}"
+    );
+    let total = 2 + MAX_ATTEMPTS;
+    assert_eq!(score_count(&db), total);
+    assert!(db.compact().unwrap().1 > 0);
+    assert_eq!(score_count(&db), total);
+    drop(db);
+    let db = TrajectDb::open(cfg).unwrap();
+    assert_eq!(score_count(&db), total);
     drop(db);
     fs::remove_dir_all(dir).unwrap();
 }
@@ -572,4 +717,147 @@ fn online_backup_during_merge_captures_only_catalog_live_segments() {
     for path in [dir, backup, restored] {
         let _ = fs::remove_dir_all(path);
     }
+}
+
+// The read-only latch can be set while VACUUM builds its Merkle repack off-lock (a failed tape
+// restore or TDE transition). The publish re-checks it under the write lock and never swaps
+// `chunks/` for a latched store (`TRA-19`).
+#[test]
+fn tra19_vacuum_reclaim_refuses_publish_after_read_only_latch() {
+    let dir = std::env::temp_dir().join(format!(
+        "tra19-reclaim-latch-{}",
+        TraceId::new_random().to_hex()
+    ));
+    let mut cfg = DbConfig::new(&dir);
+    cfg.auto_sketch_embeddings = false;
+    let db = TrajectDb::open(cfg.clone()).unwrap();
+    let asset = |user: &str| {
+        crate::multimodal::MediaAsset::from_json(
+            &crate::codec::json::parse(&format!(r#"{{"user_id":"{user}"}}"#)).unwrap(),
+        )
+        .unwrap()
+    };
+    let erased = db.put_media_blob(b"alice only", asset("alice")).unwrap().blob_hash;
+    let shared = db.put_media_blob(b"alice and bob", asset("alice")).unwrap().blob_hash;
+    assert_eq!(db.put_media_blob(b"alice and bob", asset("bob")).unwrap().blob_hash, shared);
+    db.ingest_spans(vec![span(1, 1, "before")]).unwrap();
+    db.delete_user_data("alice").unwrap();
+    assert!(dir.join("chunks/purge.pending").exists());
+    let chunk_files = || {
+        let mut files: Vec<(String, Vec<u8>)> = fs::read_dir(dir.join("chunks"))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.is_file())
+            .map(|path| {
+                let name = path.file_name().unwrap().to_string_lossy().into_owned();
+                (name, fs::read(&path).unwrap())
+            })
+            .collect();
+        files.sort();
+        files
+    };
+
+    let (entered, release) = hook(&db, "reclaim");
+    let a = db.clone();
+    let worker = std::thread::spawn(move || a.vacuum());
+    entered.recv_timeout(Duration::from_secs(10)).unwrap();
+    let before = chunk_files();
+    // Stand-in for a latch setter that runs while the repack is built without any lock.
+    db.forced_read_only.store(true, Ordering::Release);
+    release.send(()).unwrap();
+    let err = worker
+        .join()
+        .unwrap()
+        .expect_err("VACUUM must not publish a repack after the read-only latch is set");
+    assert!(err.to_string().contains("read-only"), "{err}");
+    assert_eq!(
+        chunk_files(),
+        before,
+        "the refused publish must leave every chunks/ file in place"
+    );
+    assert!(dir.join("chunks/purge.pending").exists());
+
+    // Positive control: the latch is in memory only. After a reopen the same reclaim publishes.
+    drop(db);
+    let db = TrajectDb::open(cfg).unwrap();
+    assert_eq!(count(&db), 1);
+    assert_eq!(db.get_media_blob(shared).unwrap(), b"alice and bob");
+    let report = db.vacuum().unwrap();
+    assert_eq!(
+        report.get("merkle_reclaim").and_then(JsonValue::as_str),
+        Some("reclaimed_local")
+    );
+    assert_eq!(db.get_media_blob(shared).unwrap(), b"alice and bob");
+    assert!(db.get_media_blob(erased).is_err());
+    drop(db);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+// A local scrub reopens pack files by path and holds the Merkle generation it
+// scans until its encrypted index checks finish. A VACUUM reclaim during that
+// window must neither wait for the scrub nor swap the packs under it: it
+// defers with `deferred_busy` and keeps the purge journal. A retry after the
+// scrub reclaims (`TRA-204`).
+#[test]
+fn local_scrub_keeps_one_merkle_generation_until_rechecks_finish() {
+    let wait = Duration::from_secs(20);
+    let dir = std::env::temp_dir().join(format!("tra204-scrub-{}", TraceId::new_random().to_hex()));
+    let mut cfg = DbConfig::new(&dir);
+    cfg.auto_sketch_embeddings = false;
+    let db = TrajectDb::open(cfg).unwrap();
+    let span = |trace_id, user: &str, output: &str| Span {
+        trace_id,
+        span_id: SpanId::new_random(),
+        user_id: user.into(),
+        output_text: output.into(),
+        ..Span::default()
+    };
+    let kept = TraceId::new_random();
+    db.ingest_spans(vec![
+        span(TraceId::new_random(), "gone", "private"),
+        span(kept, "live", "surviving"),
+    ])
+    .unwrap();
+    db.flush().unwrap();
+    db.delete_user_data("gone").unwrap();
+    assert!(dir.join("chunks/purge.pending").exists());
+
+    // Hold a real scrub after its preflight flush and file scan, before the
+    // encrypted index checks, with the generation guard still held.
+    let (entered, release) = hook(&db, "scrub");
+    let reader = db.clone();
+    let scan = std::thread::spawn(move || reader.verify_integrity());
+    entered.recv_timeout(wait).unwrap();
+    let writer = db.clone();
+    let (sent, result) = mpsc::channel();
+    let sweep = std::thread::spawn(move || {
+        sent.send(writer.reclaim_payloads()).unwrap();
+    });
+    let state = result.recv_timeout(wait);
+    release.send(()).unwrap();
+    sweep.join().unwrap();
+    let report = scan.join().unwrap().unwrap();
+    let state = state.expect("reclaim stalled behind the scrub").unwrap();
+    assert_eq!(state, "deferred_busy", "swapped packs during a scrub");
+    assert!(report.is_healthy(), "{report:?}");
+    assert!(report.chunks_blake3_verified >= 2, "{report:?}");
+    assert!(dir.join("chunks/purge.pending").exists());
+
+    // Positive control: with no scrub running, the same reclaim publishes.
+    let retry = db.vacuum().unwrap();
+    assert_eq!(
+        retry.get("merkle_reclaim").and_then(JsonValue::as_str),
+        Some("reclaimed_local")
+    );
+    assert!(!dir.join("chunks/purge.pending").exists());
+    let current = db.verify_integrity().unwrap();
+    assert!(current.is_healthy(), "{current:?}");
+    assert!(current.chunks_blake3_verified > 0, "{current:?}");
+    assert!(
+        current.chunks_blake3_verified < report.chunks_blake3_verified,
+        "{current:?} {report:?}"
+    );
+    assert_eq!(db.get_trace_spans_hydrated(&kept).unwrap()[0].output_text, "surviving");
+    drop(db);
+    fs::remove_dir_all(dir).unwrap();
 }

@@ -21,7 +21,13 @@
 //!    - 6 concurrent threads hammering one `Arc<TrajectDb>` (custom-table writer, span/vector
 //!      writer, live `compact_table` compactor, analytical SQL reader, BM25+Vector RRF hybrid
 //!      reader, and filtered range reader) asserting zero errors/panics/deadlocks, monotonic row
-//!      visibility, exact final row count & sum, and bounded P99 latency (strict in `--release`; relaxed debug ceilings).
+//!      visibility, exact final row count & sum, and a finite P99 below a per-reader ceiling.
+//!    - CI runs this file only in the debug profile (`suite_platform`). No workflow runs it with
+//!      `--release`: the release-mode test steps cover `e2e_v104` in `suite_query` (ci.yml) and
+//!      `suite_security` (release.yml). The debug ceilings are 40 ms (analytical),
+//!      5,000 ms (hybrid vector/BM25) and 1,000 ms (range/distinct), so in CI an extra 50 ms per
+//!      query fails only the analytical reader. The release ceilings (20 ms, 250 ms and 100 ms)
+//!      are not checked by any CI job. `TRAJECTDB_SOAK_MAX_P99_MS` replaces all three ceilings.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as FmtWrite;

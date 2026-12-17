@@ -12,6 +12,9 @@ pub mod compress;
 #[cfg(feature = "full")]
 pub mod fsst;
 pub mod json;
+// Used only by fsst and the SQL executor, which the full build alone compiles.
+#[cfg(feature = "full")]
+pub(crate) mod like;
 pub mod lz4;
 #[cfg(feature = "full")]
 pub mod media;

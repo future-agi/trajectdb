@@ -470,3 +470,99 @@ fn test_tra365_unclean_crash_hwm_stride_prevents_silent_cursor_overlap() {
         Some(post_e1.seq_id.to_string().as_str())
     );
 }
+
+/// TRA-365 follow-up: the head returned with a page is read under the same lock as the page.
+/// After a page shorter than the limit, a consumer that moves its cursor to that head never
+/// skips an event, even while another thread keeps publishing.
+#[test]
+fn test_tra365_poll_head_is_read_with_the_page() {
+    let bus = EventBus::new(64);
+    for i in 0..3 {
+        bus.publish("busy", format!("b{i}"));
+    }
+    let (page, head) = bus
+        .poll_checked_with_head(Some("quiet"), 0, 100)
+        .expect("no gap");
+    assert!(page.is_empty());
+    assert_eq!(head, 3);
+    for i in 0..5 {
+        bus.publish("busy", format!("c{i}"));
+    }
+    let (page, head) = bus
+        .poll_checked_with_head(Some("busy"), 3, 2)
+        .expect("no gap");
+    assert_eq!(page.iter().map(|e| e.seq_id).collect::<Vec<_>>(), vec![4, 5]);
+    assert_eq!(head, 8, "a full page still reports the bus head");
+    assert!(matches!(
+        bus.poll_checked_with_head(Some("busy"), 9, 2),
+        Err(StreamCursorError::StaleReset { .. })
+    ));
+
+    // A concurrent publisher. The total stays below the ring capacity, so nothing is evicted.
+    const TOTAL: u64 = 1_500;
+    const PAGE: usize = 100;
+    let bus = EventBus::new(4096);
+    std::thread::scope(|s| {
+        let publisher = s.spawn(|| {
+            let mut ids = Vec::new();
+            for i in 0..TOTAL {
+                let ch = if i % 2 == 0 { "a" } else { "b" };
+                let e = bus.publish(ch, format!("e{i}"));
+                if ch == "a" {
+                    ids.push(e.seq_id);
+                }
+            }
+            ids
+        });
+        let mut seen = Vec::new();
+        let mut cursor = 0u64;
+        loop {
+            let finished = publisher.is_finished();
+            let (page, head) = bus
+                .poll_checked_with_head(Some("a"), cursor, PAGE)
+                .expect("no gap or reset while keeping up");
+            let full = page.len() == PAGE;
+            for e in &page {
+                assert!(e.seq_id > cursor, "event {} at or below cursor {cursor}", e.seq_id);
+                seen.push(e.seq_id);
+            }
+            cursor = if full {
+                page.last().map(|e| e.seq_id).unwrap_or(cursor)
+            } else {
+                head
+            };
+            if finished && !full {
+                break;
+            }
+        }
+        let published = publisher.join().unwrap();
+        assert_eq!(published.len() as u64, TOTAL / 2);
+        assert_eq!(seen, published, "every channel 'a' event exactly once, in order");
+    });
+}
+
+/// TRA-365 follow-up: a failed `open:<ceiling>` write is reported instead of being ignored, the
+/// event is still published, and the next successful write clears the state.
+#[test]
+fn test_tra365_ceiling_write_failure_is_reported_and_recovers() {
+    let dir = make_temp_dir("ceiling_fail");
+    let hwm = dir.0.join(".cdc_seq_hwm");
+    // A directory at the mark's path makes every write fail.
+    fs::create_dir_all(&hwm).unwrap();
+    let bus = EventBus::with_persistence(64, 0, Some(hwm.clone()));
+    assert!(!bus.hwm_persist_failing());
+    assert_eq!(bus.publish("a", "p1".into()).seq_id, 1);
+    assert!(bus.hwm_persist_failing(), "a failed ceiling write must be reported");
+    assert_eq!(bus.publish("a", "p2".into()).seq_id, 2);
+    assert!(bus.hwm_persist_failing());
+
+    fs::remove_dir_all(&hwm).unwrap();
+    assert_eq!(bus.publish("a", "p3".into()).seq_id, 3);
+    assert!(
+        !bus.hwm_persist_failing(),
+        "the next successful ceiling write clears the failing state"
+    );
+    let raw = fs::read_to_string(&hwm).unwrap();
+    assert!(raw.starts_with("open:"), "{raw:?}");
+    assert!(read_hwm(&hwm) >= 3, "{raw:?}");
+}

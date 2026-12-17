@@ -30,35 +30,43 @@ path = "tests/suite_edge.rs"
 [[test]]
 name = "suite_storage"
 path = "tests/suite_storage.rs"
+required-features = ["full"]
 
 [[test]]
 name = "suite_query"
 path = "tests/suite_query.rs"
+required-features = ["full"]
 
 [[test]]
 name = "suite_cluster"
 path = "tests/suite_cluster.rs"
+required-features = ["full"]
 
 [[test]]
 name = "suite_security"
 path = "tests/suite_security.rs"
+required-features = ["full"]
 
 [[test]]
 name = "suite_platform"
 path = "tests/suite_platform.rs"
+required-features = ["full"]
 
 # Process-isolated standalone test binaries (custom #[global_allocator] or process-wide CWD mutation).
 [[test]]
 name = "linked_span_rls_scale"
 path = "tests/linked_span_rls_scale.rs"
+required-features = ["full"]
 
 [[test]]
 name = "e2e_tra237_vector_budget"
 path = "tests/e2e_tra237_vector_budget.rs"
+required-features = ["full"]
 
 [[test]]
 name = "e2e_tra337_matches_budget_alloc"
 path = "tests/e2e_tra337_matches_budget_alloc.rs"
+required-features = ["full"]
 
 [[test]]
 name = "e2e_tra42_edge_checkpoint_dir_fsync"
@@ -67,6 +75,137 @@ path = "tests/e2e_tra42_edge_checkpoint_dir_fsync.rs"
 [[test]]
 name = "e2e_tra96_ch_tcp_memory_bound"
 path = "tests/e2e_tra96_ch_tcp_memory_bound.rs"
+required-features = ["full"]
+
+# Examples that use full-engine modules. The edge-only build
+# (`cargo test --no-default-features --features edge`) skips them.
+[[example]]
+name = "bench_1b_spans"
+required-features = ["full"]
+
+[[example]]
+name = "bench_analytics_suite"
+required-features = ["full"]
+
+[[example]]
+name = "bench_ann_1m"
+required-features = ["full"]
+
+[[example]]
+name = "bench_compaction_dag"
+required-features = ["full"]
+
+[[example]]
+name = "bench_cow_branching"
+required-features = ["full"]
+
+[[example]]
+name = "bench_dag_algebra"
+required-features = ["full"]
+
+[[example]]
+name = "bench_dlpack_feeder"
+required-features = ["full"]
+
+[[example]]
+name = "bench_encryption_overhead"
+required-features = ["full"]
+
+[[example]]
+name = "bench_learned_index"
+required-features = ["full"]
+
+[[example]]
+name = "bench_post_quantum"
+required-features = ["full"]
+
+[[example]]
+name = "bench_rlvr_merkle_forest"
+required-features = ["full"]
+
+[[example]]
+name = "bench_robotics_lidar_audio"
+required-features = ["full"]
+
+[[example]]
+name = "bench_streaming_alerts"
+required-features = ["full"]
+
+[[example]]
+name = "bench_streaming_ingest"
+required-features = ["full"]
+
+[[example]]
+name = "bench_v110_flight_iceberg"
+required-features = ["full"]
+
+[[example]]
+name = "bench_v110_mldsa_pq_tls"
+required-features = ["full"]
+
+[[example]]
+name = "bench_v110_per_grpo_stream"
+required-features = ["full"]
+
+[[example]]
+name = "bench_v110_video_spatial_4d"
+required-features = ["full"]
+
+[[example]]
+name = "bench_v111_dist_shuffle_spill"
+required-features = ["full"]
+
+[[example]]
+name = "bench_v111_external_lake_federation"
+required-features = ["full"]
+
+[[example]]
+name = "bench_v111_moat_vs_clickhouse_duckdb"
+required-features = ["full"]
+
+[[example]]
+name = "bench_v111_streaming_mv_cdc"
+required-features = ["full"]
+
+[[example]]
+name = "bench_v112_sql_hotpath"
+required-features = ["full"]
+
+[[example]]
+name = "chaos_soak_72h"
+required-features = ["full"]
+
+[[example]]
+name = "clickbench_100m"
+required-features = ["full"]
+
+[[example]]
+name = "cluster_bench"
+required-features = ["full"]
+
+[[example]]
+name = "concurrent_soak_bench"
+required-features = ["full"]
+
+[[example]]
+name = "jsonbench_100m"
+required-features = ["full"]
+
+[[example]]
+name = "multinode_cluster_bench"
+required-features = ["full"]
+
+[[example]]
+name = "searchbench_1b_gcs"
+required-features = ["full"]
+
+[[example]]
+name = "tpch_bench"
+required-features = ["full"]
+
+[[example]]
+name = "vectordbbench_cohere_1m"
+required-features = ["full"]
 
 [features]
 default = ["full"]

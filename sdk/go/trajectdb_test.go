@@ -5,12 +5,16 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -178,5 +182,116 @@ func TestGoSDKEndToEnd(t *testing.T) {
 	})
 	if err != nil || !strings.Contains(fmt.Sprintf("%v", mcpResp), "Calibrate wrist torque") {
 		t.Fatalf("MCPCall failed: %+v, err=%v", mcpResp, err)
+	}
+}
+
+// TRA-302: after a lost reply the SDK retries with the same Idempotency-Key, and the
+// server replays the first result instead of inserting again.
+func TestQueryRetryAfterLostReplyIsReplayed(t *testing.T) {
+	binPath, err := filepath.Abs(filepath.Join("..", "..", "target", "release", "trajectdb"))
+	if err != nil {
+		t.Fatalf("resolve binary: %v", err)
+	}
+	if _, err := os.Stat(binPath); err != nil {
+		t.Fatalf("release binary missing at %s: %v", binPath, err)
+	}
+	port := getFreePort(t)
+	cmd := exec.Command(binPath, "serve", "--data", t.TempDir(), "--bind", fmt.Sprintf("127.0.0.1:%d", port))
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start trajectdb: %v", err)
+	}
+	defer func() {
+		_ = cmd.Process.Signal(os.Interrupt)
+		_, _ = cmd.Process.Wait()
+	}()
+	upstream := fmt.Sprintf("http://127.0.0.1:%d", port)
+	direct, err := NewClient(ClientConfig{BaseURL: upstream, MaxRetries: 2, Timeout: 10 * time.Second})
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	defer direct.Close()
+	ctx := context.Background()
+	ready := false
+	for range 60 {
+		if _, err := direct.doRaw(ctx, "GET", "/health", nil); err == nil {
+			ready = true
+			break
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	if !ready {
+		t.Fatalf("trajectdb did not become ready on port %d", port)
+	}
+	if _, err := direct.Query(ctx, "CREATE TABLE delivery_log (id UInt64) ENGINE = MergeTree ORDER BY id"); err != nil {
+		t.Fatalf("CREATE TABLE: %v", err)
+	}
+
+	type attempt struct {
+		key      string
+		status   int
+		replayed string
+	}
+	var mu sync.Mutex
+	var seen []attempt
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			panic(http.ErrAbortHandler)
+		}
+		key := r.Header.Get("Idempotency-Key")
+		up, err := http.NewRequest(r.Method, upstream+r.URL.RequestURI(), bytes.NewReader(body))
+		if err != nil {
+			panic(http.ErrAbortHandler)
+		}
+		up.Header.Set("Content-Type", r.Header.Get("Content-Type"))
+		if key != "" {
+			up.Header.Set("Idempotency-Key", key)
+		}
+		resp, err := http.DefaultClient.Do(up)
+		if err != nil {
+			panic(http.ErrAbortHandler)
+		}
+		data, err := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if err != nil {
+			panic(http.ErrAbortHandler)
+		}
+		mu.Lock()
+		seen = append(seen, attempt{key: key, status: resp.StatusCode, replayed: resp.Header.Get("X-Idempotency-Replayed")})
+		first := len(seen) == 1
+		mu.Unlock()
+		if first {
+			// The write committed upstream; drop the reply so the SDK retries.
+			panic(http.ErrAbortHandler)
+		}
+		w.Header().Set("Content-Type", resp.Header.Get("Content-Type"))
+		w.WriteHeader(resp.StatusCode)
+		_, _ = w.Write(data)
+	}))
+	defer proxy.Close()
+
+	retrying, err := NewClient(ClientConfig{BaseURL: proxy.URL, MaxRetries: 1, Timeout: 10 * time.Second})
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	defer retrying.Close()
+	if _, err := retrying.Query(ctx, "INSERT INTO delivery_log VALUES (7)"); err != nil {
+		t.Fatalf("Query through the lost-reply proxy: %v", err)
+	}
+	mu.Lock()
+	got := append([]attempt(nil), seen...)
+	mu.Unlock()
+	if len(got) != 2 || got[0].key == "" || got[0].key != got[1].key {
+		t.Fatalf("want 2 attempts with one Idempotency-Key, got %+v", got)
+	}
+	if got[0].status != 200 || got[0].replayed != "" || got[1].status != 200 || got[1].replayed != "true" {
+		t.Fatalf("want the first write applied and the retry replayed, got %+v", got)
+	}
+	qr, err := direct.Query(ctx, "SELECT count(*) AS n FROM delivery_log WHERE id = 7")
+	if err != nil {
+		t.Fatalf("count: %v", err)
+	}
+	if len(qr.Rows) != 1 || qr.Rows[0]["n"] != float64(1) {
+		t.Fatalf("a lost-reply retry must insert once, got %+v", qr)
 	}
 }

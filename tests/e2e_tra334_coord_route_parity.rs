@@ -140,9 +140,24 @@ fn tra334_static_cluster_route_parity_and_end_to_end() {
         .unwrap_or_else(|| panic!("missing image hash in {resp}"))
         .to_string();
     for c in [&coord1, &coord2] {
-        let (st_r, _, _) =
+        let (st_r, _, bytes_r) =
             http_raw(c, "GET", &format!("/api/v1/media/image/{img_hash}"), &[], &[]);
-        assert_eq!(st_r, 200, "GET media/image on {c}");
+        let img_body = String::from_utf8_lossy(&bytes_r).into_owned();
+        assert_eq!(st_r, 200, "GET media/image on {c}: {img_body}");
+        // The read must return the stored pixels bit-exactly, not just a 200.
+        let img_back = json::parse(&img_body).unwrap();
+        assert_eq!(
+            img_back.get("pixels_b64").and_then(|v| v.as_str()),
+            Some(b64_encode(&[10, 20, 30, 40, 50, 60]).as_str()),
+            "media/image pixels differ on {c}: {img_body}"
+        );
+        assert_eq!(img_back.get("width").and_then(|v| v.as_u64()), Some(2));
+        assert_eq!(img_back.get("height").and_then(|v| v.as_u64()), Some(1));
+        assert_eq!(
+            img_back.get("pixel_format").and_then(|v| v.as_str()),
+            Some("rgb8"),
+            "media/image pixel format on {c}: {img_body}"
+        );
     }
 
     let media_req = format!(
@@ -405,6 +420,87 @@ fn tra334_multiraft_cluster_replicates_new_routes_to_all_replicas() {
     );
     assert!((200..300).contains(&st), "MR POST datasets: {st} {resp}");
 
+    // Acceptance check 7 also covers lossless images and track chunks: each must reach every
+    // replica of the group through the quorum, not one replica.
+    let mr_pixels = [7u8, 8, 9, 10, 11, 12];
+    let img_req = format!(
+        r#"{{"width":2,"height":1,"pixel_format":"rgb8","pixels_b64":"{}"}}"#,
+        b64_encode(&mr_pixels)
+    );
+    let (st, resp) = http_request(&coord_addr, "POST", "/api/v1/media/image", &img_req);
+    assert!((200..300).contains(&st), "MR POST media/image: {st} {resp}");
+    let img_doc = json::parse(&resp).unwrap();
+    let mr_img_hash = img_doc
+        .get("media_hash")
+        .or_else(|| img_doc.get("hash"))
+        .or_else(|| img_doc.get("blake3_hex"))
+        .and_then(|v| v.as_str())
+        .unwrap_or_else(|| panic!("missing image hash in {resp}"))
+        .to_string();
+    let (st, resp) = http_request(
+        &coord_addr,
+        "POST",
+        "/api/v1/media/tracks",
+        r#"{"trace_id":"0123456789abcdef0123456789abcdef","track_id":"trk_mr_tra334","modality":"audio","codec":"pcm16","sample_rate_hz":16000}"#,
+    );
+    assert!((200..300).contains(&st), "MR POST track: {st} {resp}");
+    for (idx, (s, e)) in [(0, 100), (100, 200)].iter().enumerate() {
+        let chunk_req = format!(
+            r#"{{"start_ms":{s},"end_ms":{e},"data_b64":"{}"}}"#,
+            b64_encode(&[idx as u8 + 1; 16])
+        );
+        let (st, resp) = http_request(
+            &coord_addr,
+            "POST",
+            "/api/v1/media/tracks/trk_mr_tra334/chunks",
+            &chunk_req,
+        );
+        assert!((200..300).contains(&st), "MR POST chunk {idx}: {st} {resp}");
+    }
+
+    // The media asset, the dictionary rows and the robotics plan of checks 3, 5 and 6 must
+    // reach every replica too.
+    let media_req = format!(
+        r#"{{"trace_id":"0123456789abcdef0123456789abcdef","modality":"audio","mime_type":"audio/wav","data_base64":"{}"}}"#,
+        b64_encode(b"MR-RIFFWAVE")
+    );
+    let (st, resp) = http_request(&coord_addr, "POST", "/api/v1/media", &media_req);
+    assert!((200..300).contains(&st), "MR POST /api/v1/media: {st} {resp}");
+    let media_doc = json::parse(&resp).unwrap();
+    let mr_media_hash = media_doc
+        .get("blob_hash")
+        .or_else(|| media_doc.get("media_hash"))
+        .or_else(|| media_doc.get("hash"))
+        .or_else(|| media_doc.get("blake3_hex"))
+        .and_then(|v| v.as_str())
+        .unwrap_or_else(|| panic!("missing media hash in {resp}"))
+        .to_string();
+    let (st, resp) = http_request(
+        &coord_addr,
+        "POST",
+        "/api/v1/query",
+        r#"{"query":"CREATE DICTIONARY tra334_mr_dict (key String, value String) PRIMARY KEY key SOURCE(TRAJECTDB()) LAYOUT(HASHED())"}"#,
+    );
+    assert_eq!(st, 200, "MR CREATE DICTIONARY: {resp}");
+    let (st, resp) = http_request(
+        &coord_addr,
+        "POST",
+        "/api/v1/dictionaries/tra334_mr_dict/rows",
+        r#"{"rows":[{"key":"k_alpha","value":"v_alpha"},{"key":"k_beta","value":"v_beta"}]}"#,
+    );
+    assert!((200..300).contains(&st), "MR POST dict rows: {st} {resp}");
+    let (st, resp) = http_request(
+        &coord_addr,
+        "POST",
+        "/api/v1/robotics/plans",
+        r#"{"trace_id":"0123456789abcdef0123456789abcdef","plan_id":"plan_mr_tra334","steps":["pick","place"]}"#,
+    );
+    assert!((200..300).contains(&st), "MR POST /api/v1/robotics/plans: {st} {resp}");
+    let dict_sql = r#"{"query":"SELECT dictGet('tra334_mr_dict', 'value', 'k_alpha') AS a, dictGet('tra334_mr_dict', 'value', 'k_beta') AS b"}"#;
+    let plan_sql = r#"{"query":"SELECT count() AS c FROM plans WHERE plan_id = 'plan_mr_tra334'"}"#;
+    let want_dict = vec![vec!["v_alpha".to_string(), "v_beta".to_string()]];
+    let want_plan = vec![vec!["1".to_string()]];
+
     // Multi-Raft acknowledges once the leader has applied the entry; followers apply it
     // asynchronously (docs/interfaces/http-rest-api.md:531). Poll each replica until both
     // entries are visible. Only 404 (not applied yet) is retried; any other status fails at once.
@@ -429,6 +525,71 @@ fn tra334_multiraft_cluster_replicates_new_routes_to_all_replicas() {
         assert_eq!(bytes_b, b"mr-blob-tra334");
         assert_eq!(st_d, 200, "replica {rep_addr} missing dataset: {body_d}");
         assert!(body_d.contains("mr_ds"), "replica {rep_addr} returned wrong dataset: {body_d}");
+
+        // Image and the track's two chunks: poll until applied (404 or fewer chunks means the
+        // follower has not applied the entry yet), then require exact content.
+        let (st_i, body_i, slice_chunks, body_s) = loop {
+            let (st_i, body_i) =
+                http_request(rep_addr, "GET", &format!("/api/v1/media/image/{mr_img_hash}"), "");
+            let (st_s, body_s) = http_request(
+                rep_addr,
+                "GET",
+                "/api/v1/media/tracks/trk_mr_tra334/slice?start_ms=0&end_ms=500&format=json",
+                "",
+            );
+            let slice_chunks = if st_s == 200 {
+                json::parse(&body_s)
+                    .ok()
+                    .and_then(|v| v.get("chunks").and_then(|c| c.as_array()).map(|a| a.len()))
+                    .unwrap_or(0)
+            } else {
+                0
+            };
+            let pending = st_i == 404 || st_s == 404 || (st_s == 200 && slice_chunks < 2);
+            if !pending || std::time::Instant::now() >= repl_deadline {
+                break (st_i, body_i, slice_chunks, body_s);
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        };
+        assert_eq!(st_i, 200, "replica {rep_addr} missing image: {body_i}");
+        assert_eq!(
+            json::parse(&body_i)
+                .unwrap()
+                .get("pixels_b64")
+                .and_then(|v| v.as_str()),
+            Some(b64_encode(&mr_pixels).as_str()),
+            "replica {rep_addr} image pixels differ: {body_i}"
+        );
+        assert_eq!(
+            slice_chunks, 2,
+            "replica {rep_addr} must hold both chunks of the track: {body_s}"
+        );
+
+        // Media asset bytes, both dictionary rows through dictGet, and the plan: poll until the
+        // follower has applied them, then require exact content.
+        let (st_m, bytes_m, dict_rows, body_q, plan_rows, body_p) = loop {
+            let (st_m, _, bytes_m) =
+                http_raw(rep_addr, "GET", &format!("/api/v1/media/{mr_media_hash}"), &[], &[]);
+            let (st_q, body_q) = http_request(rep_addr, "POST", "/api/v1/query", dict_sql);
+            let dict_rows = if st_q == 200 { query_rows(&body_q) } else { Vec::new() };
+            let (st_p, body_p) = http_request(rep_addr, "POST", "/api/v1/query", plan_sql);
+            let plan_rows = if st_p == 200 { query_rows(&body_p) } else { Vec::new() };
+            let applied = st_m == 200 && dict_rows == want_dict && plan_rows == want_plan;
+            if applied || std::time::Instant::now() >= repl_deadline {
+                break (st_m, bytes_m, dict_rows, body_q, plan_rows, body_p);
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        };
+        assert_eq!(st_m, 200, "replica {rep_addr} missing media asset");
+        assert_eq!(bytes_m, b"MR-RIFFWAVE", "replica {rep_addr} media asset bytes differ");
+        assert_eq!(
+            dict_rows, want_dict,
+            "replica {rep_addr} must hold both dictionary rows: {body_q}"
+        );
+        assert_eq!(
+            plan_rows, want_plan,
+            "replica {rep_addr} must hold the robotics plan: {body_p}"
+        );
     }
 
     let _ = std::fs::remove_dir_all(&dir);
@@ -477,6 +638,41 @@ fn tra334_list_reads_gather_all_shards_and_promote_follows_dataset_name() {
         "the coordinator must list the tracks of every shard"
     );
 
+    // Promote real traces: each trace ID promoted below gets a span through the coordinator
+    // first, so no promotion names a trace that no shard holds.
+    let mut promoted = vec!["0123456789abcdef0123456789abcdef".to_string()];
+    promoted.extend((0..8u64).map(|i| format!("{:032x}", 0x7000 + i)));
+    let span_rows = promoted
+        .iter()
+        .enumerate()
+        .map(|(k, tid)| {
+            format!(
+                r#"{{"trace_id":"{tid}","span_id":"{:016x}","name":"tra334_promote_{k}","kind":"llm"}}"#,
+                0x3340 + k
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    let (st, resp) = http_request(
+        &coord,
+        "POST",
+        "/api/v1/spans/batch",
+        &format!(r#"{{"spans":[{span_rows}]}}"#),
+    );
+    assert!((200..300).contains(&st), "ingest the traces to promote: {st} {resp}");
+    let (st, resp) = http_request(
+        &coord,
+        "POST",
+        "/api/v1/query",
+        r#"{"query":"SELECT count() AS c FROM spans"}"#,
+    );
+    assert_eq!(st, 200, "count the traces to promote: {resp}");
+    assert_eq!(
+        query_rows(&resp),
+        vec![vec![promoted.len().to_string()]],
+        "every trace to promote must be stored before the promotions"
+    );
+
     // Several names so that some are owned by a shard other than the first one.
     for i in 0..8 {
         let name = format!("ds_promote_{i}");
@@ -508,6 +704,176 @@ fn tra334_list_reads_gather_all_shards_and_promote_follows_dataset_name() {
             "{name}: the promoted trace must be in the latest version: {resp}"
         );
     }
+
+    // The shard handler reads only `name` and promotes a body without it into `golden`. A body
+    // that names its target only as `dataset_name` must therefore be routed by `golden` too:
+    // routing it by `dataset_name` would grow a `golden` dataset on whichever shard owns that
+    // alias, and `GET /api/v1/datasets/golden` would miss most versions. Eight aliases make it
+    // near certain that some are owned by the other shard.
+    let mut golden_version = 0u64;
+    for i in 0..8u64 {
+        let alias = format!("ds_alias_{i}");
+        let (st, resp) = http_request(
+            &coord,
+            "POST",
+            "/api/v1/datasets/promote",
+            &format!(
+                r#"{{"dataset_name":"{alias}","trace_ids":["{:032x}"]}}"#,
+                0x7000 + i
+            ),
+        );
+        assert!((200..300).contains(&st), "promote via dataset_name {alias}: {st} {resp}");
+        let (st, resp) = http_request(&coord, "GET", "/api/v1/datasets/golden", "");
+        assert_eq!(st, 200, "GET golden after promoting {alias}: {resp}");
+        let doc = json::parse(&resp).unwrap();
+        let version = doc.get("version").and_then(|v| v.as_u64()).unwrap_or(0);
+        assert_eq!(
+            version,
+            golden_version + 1,
+            "{alias}: every dataset_name-only promotion must extend the one `golden` dataset \
+             the coordinator reads: {resp}"
+        );
+        assert_eq!(
+            doc.get("item_count").and_then(|v| v.as_u64()),
+            Some(i + 1),
+            "{alias}: `golden` must hold every promoted trace: {resp}"
+        );
+        golden_version = version;
+        let (st, resp) = http_request(&coord, "GET", &format!("/api/v1/datasets/{alias}"), "");
+        assert_eq!(
+            st, 404,
+            "{alias}: the shard never creates a dataset named by `dataset_name`: {resp}"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Every `(method, path)` row of the generated route index in
+/// docs/interfaces/http-rest-api.md (between the `routes:start` and `routes:end` markers).
+/// Each `{...}` path parameter becomes `x`, and `/?query=…` becomes a tableless query.
+fn documented_routes() -> Vec<(String, String)> {
+    let doc_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("docs")
+        .join("interfaces")
+        .join("http-rest-api.md");
+    let text = std::fs::read_to_string(&doc_path)
+        .unwrap_or_else(|e| panic!("read {}: {e}", doc_path.display()));
+    let start = text.find("<!-- routes:start -->").expect("routes:start marker");
+    let end = text.find("<!-- routes:end -->").expect("routes:end marker");
+    assert!(start < end, "route index markers out of order");
+    let mut out = Vec::new();
+    for line in text[start..end].lines() {
+        // "| `GET` | `/path` | Access |" splits into ["", "`GET`", "`/path`", "Access", ""].
+        let cells: Vec<&str> = line.split('|').map(str::trim).collect();
+        if cells.len() < 4 {
+            continue;
+        }
+        let (Some(method), Some(path)) = (
+            cells[1].strip_prefix('`').and_then(|s| s.strip_suffix('`')),
+            cells[2].strip_prefix('`').and_then(|s| s.strip_suffix('`')),
+        ) else {
+            continue;
+        };
+        if !path.starts_with('/') {
+            continue;
+        }
+        let mut concrete = String::with_capacity(path.len());
+        let mut in_param = false;
+        for ch in path.chars() {
+            match ch {
+                '{' => {
+                    in_param = true;
+                    concrete.push('x');
+                }
+                '}' => in_param = false,
+                _ if in_param => {}
+                _ => concrete.push(ch),
+            }
+        }
+        if concrete.starts_with("/?query=") {
+            concrete = "/?query=SELECT%201".to_string();
+        }
+        out.push((method.to_string(), concrete));
+    }
+    out
+}
+
+/// TRA-334 acceptance check 8: walk the documented route index (not a hand-kept list) through a
+/// 2-shard coordinator. No documented route may get the generic "coordinator route not found";
+/// the shard-internal routes get their own documented refusal.
+#[test]
+fn tra334_every_documented_route_is_served_or_refused_with_a_reason() {
+    let routes = documented_routes();
+    assert!(
+        routes.len() >= 150,
+        "the route index parse found only {} routes; did the docs table format change?",
+        routes.len()
+    );
+    for (m, p) in [
+        ("GET", "/api/v1/query"),
+        ("POST", "/api/v1/edge/sync"),
+        ("POST", "/api/v1/internal/shard/prune_traces"),
+        ("GET", "/v1/namespaces/x/tables/x"),
+    ] {
+        assert!(
+            routes.iter().any(|(rm, rp)| rm == m && rp == p),
+            "route index parse is missing {m} {p}"
+        );
+    }
+
+    let dir = make_temp_dir("tra334_docs_walk");
+    let (_s0, a0) = spawn_shard(&dir, "s0");
+    let (_s1, a1) = spawn_shard(&dir, "s1");
+    let health = format!("127.0.0.1:{}", free_port());
+    let (_c, coord) = spawn_coord_with_health(&[a0, a1], &health, &[]);
+
+    // These responses stay open as event streams, so a plain request/response client cannot
+    // read them to the end. Each is still routed: GET /api/v1/stream by its own arm, the others
+    // by the alerts, training and replication prefixes.
+    let streaming: [(&str, &str); 5] = [
+        ("GET", "/api/v1/alerts/stream"),
+        ("GET", "/api/v1/replication/wal"),
+        ("GET", "/api/v1/stream"),
+        ("GET", "/api/v1/training/grpo/stream"),
+        ("POST", "/api/v1/training/grpo/stream"),
+    ];
+    let mut checked = 0usize;
+    let mut internal = 0usize;
+    for (method, path) in &routes {
+        if streaming
+            .iter()
+            .any(|(m, p)| *m == method.as_str() && *p == path.as_str())
+        {
+            continue;
+        }
+        let body = if method == "POST" { "{}" } else { "" };
+        let (st, resp) = http_request(&coord, method, path, body);
+        assert!(
+            !resp.contains("coordinator route not found"),
+            "documented route {method} {path} got the generic coordinator 404: {st} {resp}"
+        );
+        if path.starts_with("/api/v1/internal/") {
+            internal += 1;
+            assert_eq!(st, 404, "{method} {path}: {resp}");
+            assert!(
+                resp.contains("is a shard-internal route"),
+                "{method} {path} must be refused with its documented reason: {resp}"
+            );
+        }
+        checked += 1;
+    }
+    assert_eq!(internal, 4, "the four documented internal routes must be exercised");
+    assert_eq!(
+        checked + streaming.len(),
+        routes.len(),
+        "every documented route except the event streams must be sent"
+    );
+
+    // Control: an undocumented path keeps the generic 404.
+    let (st, resp) = http_request(&coord, "GET", "/api/v1/no-such-route", "");
+    assert_eq!(st, 404, "{resp}");
+    assert!(resp.contains("coordinator route not found"), "{resp}");
 
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -14,6 +14,7 @@ use crate::crypto::blake3;
 use crate::crypto::crc32c::crc32c;
 use crate::error::{DbError, Result};
 use crate::model::ids::{now_unix_nanos, Hash256};
+use crate::model::span::Span;
 
 const TTAPE_MAGIC: &[u8; 4] = b"TTAP";
 const TTAPE_VERSION: u32 = 1;
@@ -50,6 +51,185 @@ impl StorageTier {
     }
 }
 
+fn json_value_matches_selector(jv: &JsonValue, expected: &str) -> bool {
+    match jv {
+        JsonValue::String(s) => s.eq_ignore_ascii_case(expected),
+        JsonValue::Bool(b) => {
+            (expected.eq_ignore_ascii_case("true") && *b)
+                || (expected.eq_ignore_ascii_case("false") && !*b)
+                || (expected == "1" && *b)
+                || (expected == "0" && !*b)
+        }
+        JsonValue::Int(i) => i.to_string() == expected,
+        JsonValue::Float(f) => f.to_string() == expected,
+        _ => false,
+    }
+}
+
+/// Selector-based retention override (e.g. retain flagged or error traces longer than default TTL).
+#[derive(Debug, Clone, PartialEq)]
+pub struct RetentionRule {
+    pub rule_id: String,
+    /// Attribute key (with optional `attributes.` prefix) or core field (`status`, `kind`, `name`,
+    /// `model`, `agent_name`, `user_id`, `flagged`).
+    pub match_field: String,
+    /// Expected scalar string/bool/number representation; `None` matches any present non-null value
+    /// (for boolean flags, prefers truthy / present match).
+    pub match_value: Option<String>,
+    pub warm_after_secs: Option<u64>,
+    pub cold_after_secs: Option<u64>,
+    pub tape_after_secs: Option<u64>,
+    pub expire_after_secs: Option<u64>,
+    /// When `true`, matching traces never expire automatically under `apply_retention`.
+    pub never_expire: bool,
+}
+
+impl RetentionRule {
+    pub fn matches_span(&self, span: &Span) -> bool {
+        let field = self.match_field.trim();
+        if field.is_empty() {
+            return false;
+        }
+        let field_lower = field.to_ascii_lowercase();
+        let attr_key = field
+            .strip_prefix("attributes.")
+            .or_else(|| field.strip_prefix("attr."))
+            .unwrap_or(field);
+
+        let check_str = |actual: &str| -> bool {
+            match self.match_value.as_deref() {
+                Some(exp) => actual.eq_ignore_ascii_case(exp),
+                None => !actual.is_empty(),
+            }
+        };
+
+        // Check core fields only when not explicitly prefixed with `attributes.`
+        if !field.starts_with("attributes.") && !field.starts_with("attr.") {
+            match field_lower.as_str() {
+                "status" => return check_str(span.status.as_str()),
+                "kind" => return check_str(span.kind.as_str()),
+                "name" => return check_str(&span.name),
+                "model" => return check_str(&span.model),
+                "agent_name" => return check_str(&span.agent_name),
+                "user_id" => return check_str(&span.user_id),
+                "session_id" => return check_str(&span.session_id),
+                _ => {}
+            }
+        }
+
+        if let Some(av) = span.attributes.get(attr_key).or_else(|| span.attributes.get(field)) {
+            if matches!(av, JsonValue::Null) {
+                return false;
+            }
+            return match self.match_value.as_deref() {
+                Some(exp) => json_value_matches_selector(av, exp),
+                None => !matches!(av, JsonValue::Bool(false)),
+            };
+        }
+        false
+    }
+
+    pub fn evaluate_tier(&self, age_secs: u64) -> StorageTier {
+        if !self.never_expire
+            && let Some(exp) = self.expire_after_secs
+            && age_secs >= exp
+        {
+            return StorageTier::Expired;
+        }
+        if let Some(tape) = self.tape_after_secs
+            && age_secs >= tape
+        {
+            return StorageTier::ArchiveTape;
+        }
+        if let Some(cold) = self.cold_after_secs
+            && age_secs >= cold
+        {
+            return StorageTier::Cold;
+        }
+        if let Some(warm) = self.warm_after_secs
+            && age_secs >= warm
+        {
+            return StorageTier::Warm;
+        }
+        StorageTier::Hot
+    }
+
+    pub fn to_json(&self) -> JsonValue {
+        let mut m = BTreeMap::new();
+        m.insert("rule_id".into(), JsonValue::String(self.rule_id.clone()));
+        m.insert("match_field".into(), JsonValue::String(self.match_field.clone()));
+        if let Some(ref val) = self.match_value {
+            m.insert("match_value".into(), JsonValue::String(val.clone()));
+        }
+        if let Some(v) = self.warm_after_secs {
+            m.insert("warm_after_secs".into(), JsonValue::Int(v as i64));
+        }
+        if let Some(v) = self.cold_after_secs {
+            m.insert("cold_after_secs".into(), JsonValue::Int(v as i64));
+        }
+        if let Some(v) = self.tape_after_secs {
+            m.insert("tape_after_secs".into(), JsonValue::Int(v as i64));
+        }
+        if let Some(v) = self.expire_after_secs {
+            m.insert("expire_after_secs".into(), JsonValue::Int(v as i64));
+        }
+        if self.never_expire {
+            m.insert("never_expire".into(), JsonValue::Bool(true));
+        }
+        JsonValue::Object(m)
+    }
+
+    pub fn from_json(v: &JsonValue) -> Result<Self> {
+        let selector = v.get("selector");
+        let match_field = v
+            .get("match_field")
+            .or_else(|| v.get("field"))
+            .or_else(|| v.get("attribute"))
+            .or_else(|| selector.and_then(|s| s.get("field").or_else(|| s.get("attribute"))))
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if match_field.is_empty() {
+            return Err(crate::error::DbError::InvalidArgument(
+                "retention rule requires non-empty 'match_field' (or 'field')".into(),
+            ));
+        }
+        let val_node = v
+            .get("match_value")
+            .or_else(|| v.get("value"))
+            .or_else(|| selector.and_then(|s| s.get("value")));
+        let match_value = val_node.and_then(|x| match x {
+            JsonValue::String(s) => Some(s.clone()),
+            JsonValue::Bool(b) => Some(b.to_string()),
+            JsonValue::Int(i) => Some(i.to_string()),
+            JsonValue::Float(f) => Some(f.to_string()),
+            JsonValue::Null => None,
+            _ => None,
+        });
+        let rule_id = v
+            .get("rule_id")
+            .or_else(|| v.get("id"))
+            .and_then(|x| x.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .map(ToString::to_string)
+            .unwrap_or_else(|| format!("rule_{match_field}"));
+        Ok(Self {
+            rule_id,
+            match_field,
+            match_value,
+            warm_after_secs: v.get("warm_after_secs").and_then(|x| x.as_u64()),
+            cold_after_secs: v.get("cold_after_secs").and_then(|x| x.as_u64()),
+            tape_after_secs: v.get("tape_after_secs").and_then(|x| x.as_u64()),
+            expire_after_secs: v.get("expire_after_secs").and_then(|x| x.as_u64()),
+            never_expire: v
+                .get("never_expire")
+                .and_then(|x| x.as_bool())
+                .unwrap_or(false),
+        })
+    }
+}
+
 /// Configurable data retention & automated Hot -> Warm -> Cold -> Tape -> Expire lifecycle policy.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RetentionPolicy {
@@ -59,6 +239,7 @@ pub struct RetentionPolicy {
     pub tape_after_secs: Option<u64>,
     pub expire_after_secs: Option<u64>,
     pub keep_eval_scores_forever: bool,
+    pub rules: Vec<RetentionRule>,
     pub created_ns: u64,
 }
 
@@ -71,6 +252,7 @@ impl Default for RetentionPolicy {
             tape_after_secs: Some(180 * 86_400),      // 180 days -> Sequential .ttape Archive
             expire_after_secs: Some(365 * 86_400),    // 365 days -> TTL Expiration
             keep_eval_scores_forever: true,
+            rules: Vec::new(),
             created_ns: now_unix_nanos(),
         }
     }
@@ -97,6 +279,84 @@ impl RetentionPolicy {
         StorageTier::Hot
     }
 
+    /// Evaluate the retention tier given a pre-matched set of rules (for a span or whole trace).
+    pub fn evaluate_tier_for_matched_rules(
+        &self,
+        matching: &[&RetentionRule],
+        age_secs: u64,
+    ) -> StorageTier {
+        let base_tier = self.evaluate_tier(age_secs);
+        if matching.is_empty() {
+            return base_tier;
+        }
+        // Longer retention wins: never-expire > non-expired over expired > furthest retention window.
+        let mut best_tier = base_tier;
+        let mut best_exp: Option<u64> = self.expire_after_secs;
+        let mut has_never = self.expire_after_secs.is_none();
+        for rule in matching {
+            let r_tier = rule.evaluate_tier(age_secs);
+            if rule.never_expire || rule.expire_after_secs.is_none() {
+                if rule.never_expire {
+                    has_never = true;
+                }
+            } else if let Some(rexp) = rule.expire_after_secs {
+                best_exp = Some(best_exp.map_or(rexp, |prev| prev.max(rexp)));
+            }
+            if r_tier != StorageTier::Expired
+                && (best_tier == StorageTier::Expired || (r_tier as u8) < (best_tier as u8))
+            {
+                best_tier = r_tier;
+            }
+        }
+        if has_never {
+            return if best_tier == StorageTier::Expired {
+                StorageTier::Warm
+            } else {
+                best_tier
+            };
+        }
+        if let Some(exp) = best_exp {
+            if age_secs < exp && best_tier == StorageTier::Expired {
+                return StorageTier::Warm;
+            }
+            if age_secs >= exp {
+                return StorageTier::Expired;
+            }
+        }
+        best_tier
+    }
+
+    /// Evaluate the tier for a whole trace: if ANY span matches a rule, that rule protects all spans in the trace.
+    pub fn evaluate_tier_for_trace<'a, I>(&self, trace_spans: I, age_secs: u64) -> StorageTier
+    where
+        I: IntoIterator<Item = &'a Span>,
+    {
+        if self.rules.is_empty() {
+            return self.evaluate_tier(age_secs);
+        }
+        let mut matched_flags = vec![false; self.rules.len()];
+        for span in trace_spans {
+            for (idx, rule) in self.rules.iter().enumerate() {
+                if !matched_flags[idx] && rule.matches_span(span) {
+                    matched_flags[idx] = true;
+                }
+            }
+        }
+        let matching: Vec<&RetentionRule> = self
+            .rules
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, r)| matched_flags[idx].then_some(r))
+            .collect();
+        self.evaluate_tier_for_matched_rules(&matching, age_secs)
+    }
+
+    /// Evaluate the tier for a specific span after applying the longest matching selector rule.
+    pub fn evaluate_tier_for_span(&self, span: &Span, age_secs: u64) -> StorageTier {
+        let matching: Vec<&RetentionRule> = self.rules.iter().filter(|r| r.matches_span(span)).collect();
+        self.evaluate_tier_for_matched_rules(&matching, age_secs)
+    }
+
     pub fn to_json(&self) -> JsonValue {
         let mut m = BTreeMap::new();
         m.insert("policy_id".into(), JsonValue::String(self.policy_id.clone()));
@@ -116,6 +376,12 @@ impl RetentionPolicy {
             "keep_eval_scores_forever".into(),
             JsonValue::Bool(self.keep_eval_scores_forever),
         );
+        if !self.rules.is_empty() {
+            m.insert(
+                "rules".into(),
+                JsonValue::Array(self.rules.iter().map(RetentionRule::to_json).collect()),
+            );
+        }
         m.insert("created_ns".into(), JsonValue::Int(self.created_ns as i64));
         JsonValue::Object(m)
     }
@@ -135,6 +401,12 @@ impl RetentionPolicy {
                 .get("keep_eval_scores_forever")
                 .and_then(|x| x.as_bool())
                 .unwrap_or(true),
+            rules: v
+                .get("rules")
+                .and_then(|x| x.as_array())
+                .map(|arr| arr.iter().map(RetentionRule::from_json).collect::<Result<Vec<_>>>())
+                .transpose()?
+                .unwrap_or_default(),
             created_ns: v
                 .get("created_ns")
                 .and_then(|x| x.as_u64())
@@ -282,7 +554,7 @@ impl TierManager {
         }
         fs::rename(&tmp, &self.manifest_path)?;
         if let Some(parent) = self.manifest_path.parent() {
-            File::open(parent)?.sync_all()?;
+            crate::storage::kernel_io::sync_dir(parent)?;
         }
         Ok(())
     }
@@ -420,7 +692,7 @@ pub(crate) fn write_tape_archive_with_hashes(
     }
     fs::rename(&tmp, path)?;
     if let Some(parent) = path.parent()
-        && let Ok(df) = File::open(parent)
+        && let Ok(df) = crate::storage::kernel_io::DirSync::open(parent)
     {
         df.sync_all()?;
     }
@@ -763,7 +1035,7 @@ pub(crate) fn restore_tape_archive_checked_with_keyring(
             any_chunk_written = true;
         }
         if let Some(p) = full.parent()
-            && let Err(e) = File::open(p).and_then(|d| d.sync_all())
+            && let Err(e) = crate::storage::kernel_io::sync_dir(p)
         {
             return (Err(e.into()), any_chunk_written, files_written);
         }

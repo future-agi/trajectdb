@@ -1,6 +1,6 @@
 # Schema Migrations & Online Evolution
 
-TrajectDB provides a built-in, checksum-verified SQL schema migration engine (`MigrationStore` + `trajectdb migrate`) alongside zero-rewrite online `ALTER TABLE` schema evolution for both custom disk-backed `.ctseg` tables and built-in telemetry tables (`spans`, `scores`). Existing ClickHouse `.sql` migration directories execute directly without rewriting DDL syntax.
+TrajectDB provides a built-in, checksum-verified SQL schema migration engine (`MigrationStore` + `trajectdb migrate`) alongside zero-rewrite online `ALTER TABLE` schema evolution for both custom disk-backed `.ctseg` tables and built-in telemetry tables (`spans`, `scores`). Existing ClickHouse `.sql` migration directories can be replayed, but some statements need rewrites first: `INSERT ... SELECT` and `DROP`, `DETACH` or `ATTACH PARTITION` are not supported, and `SAMPLE BY` and named `CONSTRAINT ... CHECK` or `CONSTRAINT ... UNIQUE` clauses are discarded. Review [Unsupported and ignored SQL](../reference/unsupported-sql.md) before replaying a directory.
 
 > For full DDL syntax and column modifiers, see [DDL Statements](../sql/statements-ddl.md). For CLI flags and global environment variables, see [CLI Reference](../interfaces/cli-reference.md).
 
@@ -30,8 +30,8 @@ flowchart LR
 | **Idempotent Re-Runs** | Already-applied migrations whose BLAKE3 checksum matches are skipped automatically; re-running `trajectdb migrate up` is a safe no-op. |
 | **Fail-Closed Drift Guard** | Modifying a previously applied `.sql` file causes `migrate validate`, `migrate plan`, and `migrate up` to fail before executing any pending migration. |
 | **Atomic Metadata Persistence** | `schema_migrations.json` is written via temporary file + `sync_data()` + atomic `rename()`, preventing partial state on `SIGKILL` or power loss. |
-| **Backup & Restore Inclusion** | Local `schema_migrations.json` and `databases.json` can be included in a storage-root backup. Verify the copy with `trajectdb verify-backup` and separately protect remote state (see [Backup, Restore & PITR](backup-restore-pitr.md)). |
-| **RBAC Enforcement** | Online migrations (`--url`) authenticate via API key or OIDC JWT and require an admin or schema-authorized role; every DDL change is logged in the hash-chained SIEM audit log. |
+| **Backup & Restore Inclusion** | `schema_migrations.json` and `databases.json` are automatically snapshotted and BLAKE3-verified by `BACKUP TO` and `trajectdb backup` (see [Backup, Restore & PITR](backup-restore-pitr.md)). Check the copy with `trajectdb verify-backup`, and in `--stateless-s3` deployments separately protect the remote state. |
+| **RBAC Enforcement** | Online migrations (`--url`) authenticate via API key or OIDC JWT and require an admin or schema-authorized role; every DDL change is logged in the HMAC-SHA256 hash-chained SIEM audit log, which detects edits made without its MAC key (see the [ledger's limits](enterprise-security.md#siem-log-growth-and-archival)). |
 
 ---
 
@@ -58,41 +58,45 @@ flowchart LR
 The `trajectdb migrate` subcommand supports two execution modes:
 
 - **Online mode (`--url`):** Connects to a running TrajectDB node or Coordinator over HTTP(S). Preferred for zero-downtime live clusters, Multi-Raft shards, and `--stateless-s3` deployments.
-- **Offline mode (`--data-dir`):** Use a stopped, unencrypted local directory only. For a live node or encrypted storage use the authenticated online interface.
+- **Offline mode (`--data-dir`):** Opens the local NVMe data directory directly without a running server. Ideal for cold bootstrap, container init-containers, or air-gapped maintenance windows. Use a stopped, unencrypted local directory only; for a live node or encrypted storage use the authenticated online interface.
 
 ### Subcommand Reference
 
 | Subcommand | Purpose | Exit Code on Pending | Exit Code on Drift |
 | :--- | :--- | :---: | :---: |
-| `trajectdb migrate plan` | Print applied, pending, missing and drifted versions before returning the exit code | `0` | Non-zero |
-| `trajectdb migrate up` | Require all applied files and matching checksums before executing pending migrations in order | `0` (after applying) | Non-zero (aborts) |
-| `trajectdb migrate status` | Show applied, pending, drifted and missing versions (including `missing` in `--json`) | `0` | `0` (prints drift) |
+| `trajectdb migrate plan` | Dry-run diff showing applied, pending, missing, and drifted migrations without executing SQL | `0` | Non-zero |
+| `trajectdb migrate up` | Validates that all applied files exist with matching checksums, then executes all pending migrations in order | `0` (after applying) | Non-zero (aborts) |
+| `trajectdb migrate status` | Prints full migration state table (applied count, pending count, drift count, and missing files; `missing` is included in `--json`) | `0` | `0` (prints drift) |
 | `trajectdb migrate validate` | Verifies every applied migration on disk matches its recorded BLAKE3 checksum | `0` | Non-zero |
 
 ### Online Mode Examples (Live Server / Cluster)
 
-Supply the raw `TRAJECTDB_API_KEY` via a secret manager or pass `--api-key-file`. Set `TRAJECTDB_URL` to your HTTPS endpoint and ensure the migrations directory is present.
+Supply the raw `TRAJECTDB_API_KEY` (the key only, without a `role:` prefix) via a secret manager, or pass `--api-key-file` instead of `--api-key`.
 
 <!-- illustrative -->
 ```bash
 # 1. Inspect pending migrations and check for checksum drift (read-only dry run)
 trajectdb migrate plan \
   --dir ./migrations \
-  --url "${TRAJECTDB_URL:?}"
+  --url https://trajectdb.internal:4318 \
+  --api-key "${TRAJECTDB_API_KEY}"
 
 # 2. Apply all pending migrations in lexicographic order
 trajectdb migrate up \
   --dir ./migrations \
-  --url "${TRAJECTDB_URL:?}"
+  --url https://trajectdb.internal:4318 \
+  --api-key "${TRAJECTDB_API_KEY}"
 
 # 3. Verify applied status and checksum integrity
 trajectdb migrate status \
   --dir ./migrations \
-  --url "${TRAJECTDB_URL:?}"
+  --url https://trajectdb.internal:4318 \
+  --api-key "${TRAJECTDB_API_KEY}"
 
 trajectdb migrate validate \
   --dir ./migrations \
-  --url "${TRAJECTDB_URL:?}"
+  --url https://trajectdb.internal:4318 \
+  --api-key "${TRAJECTDB_API_KEY}"
 ```
 
 ### Offline Mode Examples (Init Container / Cold Bootstrap)
@@ -112,16 +116,15 @@ Automation tools can also inspect and record migration state over the authentica
 <!-- illustrative -->
 ```bash
 # List all applied migration records as JSON
-# ADMIN_HEADERS points to a protected file containing the Authorization header.
-curl -fsS "${TRAJECTDB_URL:?}/api/v1/admin/migrations" \
-  -H "@${ADMIN_HEADERS:?}" | jq .
+curl -sS https://trajectdb.internal:4318/api/v1/admin/migrations \
+  -H "Authorization: Bearer ${TRAJECTDB_API_KEY}" | jq .
 ```
 
 ---
 
 ## 4. Inspecting `system.migrations`
 
-TrajectDB exposes all applied migrations through the `system.migrations` virtual system table (queryable over HTTP SQL, ClickHouse Native TCP `:9000`, PGwire `:5432`, and `trajectdb query` / `trajectdb shell`). See [System Tables](../reference/system-tables.md) for all 11 `system.*` tables.
+TrajectDB exposes all applied migrations through the `system.migrations` virtual system table (queryable over HTTP SQL, ClickHouse Native TCP `:9000`, PGwire `:5432`, and `trajectdb query` / `trajectdb shell`). See [System Tables](../reference/system-tables.md) for all `system.*` tables.
 
 ### Schema of `system.migrations`
 
@@ -193,7 +196,7 @@ DRIFT DETECTED:
      Revert the edited file to the exact commit that ran in production, and move the new DDL change into a brand-new numbered migration file (e.g., `029_fix_session_tags_codec.sql`). Re-run `trajectdb migrate validate` (must exit `0`) and then `trajectdb migrate up`.
    - **Case B — Intentional whitespace/formatting normalization after verifying zero semantic diff:**
      Confirm via `SHOW CREATE TABLE <name>` that the live schema already matches the intended state. Never hand-edit `schema_migrations.json` while a server is running; if an emergency reconciliation is required offline:
-     1. Take a [verified recovery point](backup-restore-pitr.md) first. For a live or encrypted node use the online path and preserve any remote object versions.
+     1. Take a verified BLAKE3 backup first (`trajectdb backup --data-dir /var/lib/trajectdb --out /backups/pre-reconcile` on the stopped node). For a live or encrypted node take a [verified recovery point](backup-restore-pitr.md) through the online path and preserve any remote object versions.
      2. Restore the original bytes of the migration file in Git whenever possible (strongly preferred over editing state).
      3. Verify with `trajectdb migrate validate` and `trajectdb doctor`.
 
@@ -262,13 +265,13 @@ ALTER TABLE spans DROP COLUMN IF EXISTS eval_pipeline_version;
 
 ## 7. ClickHouse Migration Directory Compatibility
 
-TrajectDB is engineered to execute real-world production ClickHouse `.sql` migration directories **unchanged**, eliminating manual SQL translation during migration (see [ClickHouse Migration Guide](../MIGRATION_CLICKHOUSE.md)):
+TrajectDB accepts much of the DDL found in production ClickHouse `.sql` migration directories, but a directory does not always run as written. Before replaying one, rewrite `INSERT ... SELECT` backfills (use [JSONEachRow](../sql/statements-dml.md)) and `DROP`, `DETACH` or `ATTACH PARTITION` statements, which are not supported. `SAMPLE BY` and named `CONSTRAINT ... CHECK` or `CONSTRAINT ... UNIQUE` clauses parse but are discarded, so the constraints are neither stored nor enforced. In queries, double-quoted expressions are strings, so use bare names or backticks for columns. See [migration behavior](../sql/statements-ddl.md#migration-behavior), [Unsupported and ignored SQL](../reference/unsupported-sql.md) and the [ClickHouse Migration Guide](../MIGRATION_CLICKHOUSE.md). The following are accepted:
 
 - **`ON CLUSTER` Clauses:** Accepted cleanly on `CREATE TABLE`, `ALTER TABLE`, `DROP TABLE`, `CREATE MATERIALIZED VIEW`, `CREATE DICTIONARY`, and `CREATE DATABASE`.
 - **`Replicated*` Engines:** `ReplicatedMergeTree`, `ReplicatedReplacingMergeTree`, `ReplicatedAggregatingMergeTree`, `ReplicatedSummingMergeTree`, `ReplicatedCollapsingMergeTree`, and `ReplicatedVersionedCollapsingMergeTree` map seamlessly onto TrajectDB's native table engines (see [Table Engines](../reference/table-engines.md)).
 - **Built-In Table `IF NOT EXISTS` Idempotency:** If an existing ClickHouse migration contains `CREATE TABLE IF NOT EXISTS spans (...)` or `CREATE TABLE IF NOT EXISTS scores (...)`, TrajectDB succeeds idempotently **and automatically registers any extra non-core columns as typed `BuiltinColumnExtension`s** (while still rejecting bare `CREATE TABLE spans` without `IF NOT EXISTS` to prevent accidental shadowing).
-- **Full ClickHouse DDL Clauses:** Parses column `DEFAULT`, `MATERIALIZED`, `ALIAS`, `CODEC(...)`, `TTL`, `COMMENT`, inline `INDEX ... TYPE ... GRANULARITY`, inline `PROJECTION ... (SELECT ...)`, `CONSTRAINT`, `PARTITION BY`, `PRIMARY KEY`, `ORDER BY`, `SETTINGS`, `CREATE DICTIONARY ... CLICKHOUSE(...) LAYOUT(...) LIFETIME(...)`, and `CREATE MATERIALIZED VIEW ... TO <target>` with `*State` / `*IfState` combinators.
-- **Database-Qualified Names:** Use `db.table` in migrations to target that database explicitly. Custom table names must be unique across databases, even with `CREATE TABLE IF NOT EXISTS`. A `DROP TABLE IF EXISTS` or `TRUNCATE TABLE IF EXISTS` for a different database leaves the table untouched.
+- **ClickHouse DDL Clauses:** Parses column `DEFAULT`, `MATERIALIZED`, `ALIAS`, `CODEC(...)`, `TTL`, `COMMENT`, inline `INDEX ... TYPE ... GRANULARITY`, inline `PROJECTION ... (SELECT ...)`, `CONSTRAINT`, `PARTITION BY`, `PRIMARY KEY`, `ORDER BY`, `SETTINGS`, `CREATE DICTIONARY ... CLICKHOUSE(...) LAYOUT(...) LIFETIME(...)`, and `CREATE MATERIALIZED VIEW ... TO <target>` with `*State` / `*IfState` combinators. Parsing does not mean a clause takes effect: column `CODEC` and column `TTL` are metadata only on custom tables, and `CHECK` and `UNIQUE` constraints are discarded.
+- **Database-Qualified Names:** Handles `db.table` references across `CREATE DATABASE`, `USE <db>`, `SHOW DATABASES`, and `SELECT`, while preserving `system.*` virtual tables. Use `db.table` in migrations to target that database explicitly. Custom table names must be unique across databases, even with `CREATE TABLE IF NOT EXISTS`. A `DROP TABLE IF EXISTS` or `TRUNCATE TABLE IF EXISTS` for a different database leaves the table untouched.
 
 Verify any migrated table's reconstructed runnable DDL at any time:
 
@@ -282,7 +285,64 @@ SHOW CREATE DICTIONARY trace_dict;
 
 ## 8. CI/CD Pipeline Integration
 
-Validate and plan against staging, then require a [verified pre-migration recovery point](backup-restore-pitr.md) before applying an approved change. Use a runner with the matching binary, a checked-out migration directory and credentials injected as secrets. The production snapshot must be verified **where it is mounted**. A remote `backup --url` writes on the server. Running `verify-backup` on an unrelated CI runner cannot verify those files.
+Integrate `trajectdb migrate` into pull-request validation and production deployment pipelines so every migration is syntax-checked, drift-verified, and snapshotted before execution.
+
+Validate and plan against staging, then require a [verified pre-migration recovery point](backup-restore-pitr.md) before applying an approved change. Use a runner with the matching binary, a checked-out migration directory and credentials injected as secrets.
+
+<!-- illustrative -->
+```yaml
+# .github/workflows/db-migrations.yml
+name: TrajectDB Schema Migrations
+
+on:
+  pull_request:
+    paths: ["migrations/**"]
+  push:
+    branches: ["main"]
+    paths: ["migrations/**"]
+
+jobs:
+  validate-and-plan:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Validate Applied Checksums & Plan Pending Migrations
+        env:
+          TRAJECTDB_API_KEY: ${{ secrets.TRAJECTDB_STAGING_ADMIN_KEY }}
+        run: |
+          trajectdb migrate validate \
+            --dir ./migrations \
+            --url "${{ vars.TRAJECTDB_STAGING_URL }}"
+          trajectdb migrate plan \
+            --dir ./migrations \
+            --url "${{ vars.TRAJECTDB_STAGING_URL }}"
+
+  apply-production:
+    needs: validate-and-plan
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+    environment: production
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Pre-Migration BLAKE3 Backup & Apply
+        env:
+          TRAJECTDB_API_KEY: ${{ secrets.TRAJECTDB_PROD_ADMIN_KEY }}
+        run: |
+          STAMP=$(date -u +%Y%m%dT%H%M%SZ)
+          # Online backups take a plain name and are written on the server
+          # under <data_dir>/backups/<name>; verify them where they are mounted.
+          trajectdb backup \
+            --url "${{ vars.TRAJECTDB_PROD_URL }}" \
+            --out "pre-migrate-${STAMP}"
+
+          trajectdb migrate up \
+            --dir ./migrations \
+            --url "${{ vars.TRAJECTDB_PROD_URL }}"
+
+          trajectdb doctor --url "${{ vars.TRAJECTDB_PROD_URL }}"
+```
+
+The production snapshot must be verified **where it is mounted**. A remote `backup --url` writes on the server. Running `verify-backup` on an unrelated CI runner cannot verify those files.
 
 Review the plan, apply through the coordinator and validate histories afterward. Check each storage node's online diagnostics and application read-back before continuing.
 
@@ -300,12 +360,21 @@ When `trajectdb migrate up --url <pod-or-lb>` executes against a Stateless S3 de
 
 ### Multi-Raft & Coordinator Clusters
 
-When `--url` points to a coordinator, the CLI compares the migration files with the history from every shard and replica reported by that coordinator. Upgrade the coordinator to check all endpoints in a replica set. Older coordinators may report only one history per shard.
+When targeting a **Coordinator** endpoint (`trajectdb migrate up --url https://trajectdb-coordinator:4318`):
 
-- `migrate status --dir ./migrations --url <coordinator>` lists the versions missing from particular replicas. In JSON, `missing_on` and `drifted_on` map versions to shard and replica labels. Replica indices start at zero in configured endpoint order. `missing` lists applied versions whose files are absent from the migration directory.
+1. The Coordinator broadcasts schema-mutating DDL (`CREATE/DROP DATABASE`, `CREATE/ALTER/DROP TABLE`, `CREATE/DROP MATERIALIZED VIEW`, `CREATE/DROP DICTIONARY`) across all configured shard groups.
+2. Within each shard's 3-replica Multi-Raft group, DDL mutations commit through the Raft leader and replicate to quorum followers before returning success.
+3. Run `trajectdb migrate status --url <coordinator>` and `SELECT COUNT(*) FROM system.migrations` after completion to confirm uniform schema version across the cluster.
+
+When `--url` points to a coordinator, the CLI compares the migration files with the history from every shard and replica reported by that coordinator. For a Multi-Raft shard, the coordinator also reads every replica registered with `--multi-raft-shards`, even when `--shards` lists a single read endpoint. Its `GET /api/v1/admin/migrations` response reports `shards_checked` and `replicas_checked`, and the CLI rejects a response whose counts do not match the histories it contains. Upgrade the coordinator to check all endpoints in a replica set. Older coordinators may report only one history per shard.
+
+- `migrate status --dir ./migrations --url <coordinator>` lists the versions missing from particular replicas. In JSON, `missing_on` and `drifted_on` map versions to shard and replica labels such as `shard 0 replica 1 (http://10.0.0.2:4318)`. Replica indices start at zero in configured endpoint order, followed by registered Multi-Raft replicas that the shard spec does not list. A shard read through one endpoint is labelled `shard 1`. `missing` lists applied versions whose files are absent from the migration directory.
 - `migrate plan` and `migrate validate` exit non-zero if histories disagree. Files that are pending everywhere are safe to plan.
+- `status`, `plan`, `validate` and `up` exit non-zero when the coordinator cannot read a replica's history, naming that replica. The coordinator also sets `drift_detected` for that shard, because the replica cannot be shown to match.
 - `migrate up` stops before issuing DDL on a checksum mismatch or missing applied file. For a partially applied version with matching checksums, the coordinator broadcasts the migration again. Nodes that already recorded the same checksum skip it. A node that previously stopped between executing a statement and recording the migration may require manual repair. Use idempotent statements where possible.
-- Multi-Raft acknowledges quorum commits by shard. After a coordinator write, the CLI checks that every reported replica recorded the expected checksum before continuing. If a replica is unreachable or still behind, inspect its status and rerun `up` after it recovers.
+- Each node runs a migration's statements in order, in autocommit mode. When a statement fails, the node rolls back an open explicit transaction, tries to drop every table, view, materialized view and dictionary that this run created, and records nothing. Other statements that completed before the failure stay applied, including `INSERT`, `ALTER`, `UPDATE`, `DELETE` and `DROP`. Rerunning `up` executes the whole migration again on that node, so a backfill such as `INSERT INTO t (id, label) VALUES (1, 'a'), (2, 'b')` inserts its rows a second time. Keep backfills in a separate migration from DDL that can fail, or make them safe to repeat.
+- When any node fails, the coordinator compensates the others. A node that applied the migration and whose only changes were new tables, views, materialized views or dictionaries has those objects dropped and its record removed. A node whose run changed anything else keeps its record. A node that already recorded the version before the run is not rolled back.
+- Multi-Raft acknowledges quorum commits by shard. After a coordinator write, the CLI checks that every reported replica recorded the expected checksum before sending the next migration. It waits up to 5 seconds and never resends the migration on its own. If a replica is unreachable or still behind, inspect its status and rerun `up` after it recovers.
 
 ---
 
@@ -314,5 +383,5 @@ When `--url` points to a coordinator, the CLI compares the migration files with 
 - [DDL Statements](../sql/statements-ddl.md) — Complete `CREATE`, `ALTER`, `DROP`, and `SHOW CREATE` syntax
 - [Maintenance & Compaction](maintenance-and-compaction.md) — Physically reclaiming dropped columns and materializing schema versions with `OPTIMIZE TABLE FINAL`
 - [Backup, Restore & PITR](backup-restore-pitr.md) — Pre-migration atomic BLAKE3 snapshots and WAL Point-in-Time Recovery
-- [Sandbox & Shadow Validation](clickhouse-verification.md) — Testing all migrations in an isolated local or Kubernetes sandbox before production rollout
+- Sandbox & Shadow Validation ([`deploy/sandbox/run_full_sandbox_validation.py`](https://github.com/future-agi/trajectdb/blob/main/deploy/sandbox/run_full_sandbox_validation.py) and [`deploy/k8s-sandbox/`](https://github.com/future-agi/trajectdb/tree/main/deploy/k8s-sandbox)) — Testing all migrations in an isolated local or Kubernetes sandbox before production rollout
 - [Production Deployment](production-deployment.md) — Multi-Raft and Stateless S3 cluster topology configuration

@@ -408,7 +408,9 @@ fn decode_flight_data_stream(flight_msgs: &[Vec<u8>]) -> (SchemaRef, Vec<RecordB
         while let Some((f, w)) = r.read_tag().unwrap() {
             match (f, w) {
                 (2, WireType::LengthDelimited) => data_header = r.read_bytes().unwrap().to_vec(),
-                (4, WireType::LengthDelimited) => data_body = r.read_bytes().unwrap().to_vec(),
+                // Flight.proto defines FlightData.data_body as field 1000; the server's DoGet
+                // writes the body there.
+                (1000, WireType::LengthDelimited) => data_body = r.read_bytes().unwrap().to_vec(),
                 _ => r.skip(w).unwrap(),
             }
         }

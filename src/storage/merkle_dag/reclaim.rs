@@ -34,6 +34,34 @@ fn read_hashes(path: &Path) -> Result<HashSet<Hash256>> {
     decode_hashes(path, &fs::read(path)?)
 }
 
+// Only the standalone pin log is append-only, so only it can end in a torn,
+// uncommitted record. Validate the whole preceding prefix, then drop a short
+// final record or a final record with a failed checksum. Only a writer
+// truncates the file: a read-only opener can race a live append and ignores
+// the same tail. The purge journal (atomic replacement) and tape inventories
+// stay strict.
+fn read_pins(path: &Path, repair: bool) -> Result<HashSet<Hash256>> {
+    if !path.try_exists()? {
+        return Ok(HashSet::new());
+    }
+    let bytes = fs::read(path)?;
+    let (records, remainder) = bytes.as_chunks::<36>();
+    let mut end = bytes.len() - remainder.len();
+    if remainder.is_empty()
+        && let Some(last) = records.last()
+        && crc32c(&last[..32]).to_le_bytes() != last[32..]
+    {
+        end -= 36;
+    }
+    let pins = decode_hashes(path, &bytes[..end])?;
+    if repair && end != bytes.len() {
+        let file = OpenOptions::new().write(true).open(path)?;
+        file.set_len(end as u64)?;
+        file.sync_data()?;
+    }
+    Ok(pins)
+}
+
 fn decode_hashes(path: &Path, bytes: &[u8]) -> Result<HashSet<Hash256>> {
     let mut hashes = HashSet::new();
     let (records, remainder) = bytes.as_chunks::<36>();
@@ -45,9 +73,8 @@ fn decode_hashes(path: &Path, bytes: &[u8]) -> Result<HashSet<Hash256>> {
         h.copy_from_slice(&rec[..32]);
         hashes.insert(Hash256(h));
     }
-    // Only the append-only pin log can have a torn, uncommitted final
-    // record. The purge journal is published by atomic replacement.
-    if !remainder.is_empty() && !path.ends_with(STANDALONE) {
+    // `read_pins` strips the pin log's torn tail before decoding.
+    if !remainder.is_empty() {
         return Err(DbError::Corruption(format!("truncated references in {path:?}")));
     }
     Ok(hashes)
@@ -61,12 +88,12 @@ fn hash_record(h: Hash256) -> [u8; 36] {
 }
 
 impl ReclaimState {
-    pub(super) fn load(dir: &Path) -> Result<Self> {
+    pub(super) fn load(dir: &Path, repair_pins: bool) -> Result<Self> {
         let pending = read_hashes(&dir.join(PENDING))?;
         Ok(Self {
             erased: pending.clone(),
             pending: Arc::new(pending),
-            standalone: read_hashes(&dir.join(STANDALONE))?,
+            standalone: read_pins(&dir.join(STANDALONE), repair_pins)?,
             ..Self::default()
         })
     }
@@ -170,7 +197,7 @@ impl MerkleDagStore {
         }
         f.sync_data()?;
         if len == 0 {
-            File::open(&self.dir)?.sync_all()?;
+            crate::storage::kernel_io::sync_dir(&self.dir)?;
         }
         self.reclaim.new_pins.clear();
         Ok(())
@@ -184,28 +211,72 @@ impl MerkleDagStore {
         self.dir.with_file_name(format!("tape_{sid}.refs"))
     }
 
-    pub(crate) fn save_tape_roots(&self, sid: u64, roots: MerkleRoots) -> Result<()> {
+    fn tape_digest(&self, sid: u64) -> PathBuf {
+        self.dir.with_file_name(format!("tape_{sid}.digest"))
+    }
+
+    pub(crate) fn save_tape_roots(&self, sid: u64, digest: Hash256, roots: MerkleRoots) -> Result<()> {
         let hashes = roots.expand(self)?;
+        // The digest file ties the inventory to the exact segment, so an
+        // inventory moved together with its digest cannot silently unpin the
+        // wrong archived payloads. An inventory moved without it is not
+        // detected. The digest has its own file because earlier builds read
+        // the inventory as a count and records only, and ignore the digest
+        // file. Write the digest first, so a new inventory is never visible
+        // without it.
+        atomic_write_bytes(&self.tape_digest(sid), &digest.0)?;
         let mut bytes = Vec::with_capacity(8 + hashes.len() * 36);
         bytes.extend_from_slice(&(hashes.len() as u64).to_le_bytes());
         bytes.extend(hashes.into_iter().flat_map(hash_record));
         atomic_write_bytes(&self.tape_refs(sid), &bytes)
     }
 
-    pub(crate) fn mark_tape_roots(&self, sid: u64, roots: &mut MerkleRoots) -> Result<bool> {
+    pub(crate) fn mark_tape_roots(
+        &self, sid: u64, digest: &Hash256, roots: &mut MerkleRoots,
+    ) -> Result<bool> {
         let path = self.tape_refs(sid);
         if !path.try_exists()? {
             return Ok(false);
         }
         let bytes = fs::read(&path)?;
-        if bytes.len() < 8 || (bytes.len() - 8) as u64 != u64::from_le_bytes(bytes[..8].try_into().unwrap()).saturating_mul(36) {
+        let sized = |header: usize| {
+            bytes.len() >= header
+                && (bytes.len() - header) as u64
+                    == u64::from_le_bytes(bytes[header - 8..header].try_into().unwrap()).saturating_mul(36)
+        };
+        let mismatch = || {
+            DbError::Corruption(format!("tape roots in {path:?} belong to a different segment"))
+        };
+        // Inventories are 8 + 36n bytes. One that starts with the segment
+        // digest is 40 + 36n, so the length alone tells the layouts apart.
+        let records = if sized(40) {
+            if bytes[..32] != digest.0 {
+                return Err(mismatch());
+            }
+            &bytes[40..]
+        } else if sized(8) {
+            &bytes[8..]
+        } else {
             return Err(DbError::Corruption(format!("invalid tape roots in {path:?}")));
+        };
+        // Inventories written by earlier builds have no digest file and stay
+        // usable without the check.
+        match fs::read(self.tape_digest(sid)) {
+            Ok(stored) if stored != digest.0 => return Err(mismatch()),
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
         }
-        roots.chunks.extend(decode_hashes(&path, &bytes[8..])?);
+        roots.chunks.extend(decode_hashes(&path, records)?);
         Ok(true)
     }
 
     pub(crate) fn release_tape_roots(&self, sid: u64) {
+        // Remove the digest first, so an interrupted release never leaves a digest
+        // without its inventory. An earlier build's restore removes only the inventory,
+        // so a digest can still be left behind after a rollback; the tape recovery docs
+        // say to delete it.
+        let _ = fs::remove_file(self.tape_digest(sid));
         let _ = fs::remove_file(self.tape_refs(sid));
     }
 
@@ -350,7 +421,7 @@ impl MerkleDagStore {
             // prefix without adding a physical pack candidate.
             if !self.dir.join(REPACKED).try_exists()? {
                 File::create(self.dir.join(REPACKED))?.sync_all()?;
-                File::open(&self.dir)?.sync_all()?;
+                crate::storage::kernel_io::sync_dir(&self.dir)?;
             }
             {
                 let mut idx = self.compaction_edges.write()
@@ -401,13 +472,13 @@ impl MerkleDagStore {
             if !dir.try_exists()? {
                 return Err(DbError::Corruption("missing Merkle generation during recovery".into()));
             }
-            File::open(dir.join(".."))?.sync_all()?;
+            crate::storage::kernel_io::sync_dir(dir.join(".."))?;
             for path in [old, work.join("new")] {
                 if path.try_exists()? {
                     fs::remove_dir_all(path)?;
                 }
             }
-            File::open(&work)?.sync_all()?;
+            crate::storage::kernel_io::sync_dir(&work)?;
             fs::remove_file(work.join("repack-v1"))?;
             fs::remove_dir(work)?;
         }
@@ -416,8 +487,13 @@ impl MerkleDagStore {
 
     fn copy_repacked_chunk(&mut self, hash: Hash256, raw: &[u8]) -> Result<()> {
         // Match parallel ingest: large passthrough values must not be staged
-        // into a single solid block beyond its decompression limit.
-        if self.use_solid_blocks() && raw.len() >= self.solid_block_target_bytes() {
+        // into a single solid block beyond its decompression limit. Images
+        // are already encoded: keep keyframes and deltas standalone, like the
+        // original image writer, so later sweeps can see each FD01 base.
+        if raw.starts_with(IMAGE_MAGIC)
+            || raw.starts_with(IMAGE_DELTA_ENVELOPE_MAGIC)
+            || (self.use_solid_blocks() && raw.len() >= self.solid_block_target_bytes())
+        {
             self.write_chunk_raw_passthrough(hash, raw)?;
             return Ok(());
         }
@@ -528,7 +604,7 @@ impl LocalRepack {
         MerkleDagStore::recover_repack(dir)?;
         fs::create_dir(&work)?;
         File::create(work.join("repack-v1"))?.sync_all()?;
-        let work_dir = File::open(&work)?;
+        let work_dir = crate::storage::kernel_io::DirSync::open(&work)?;
         work_dir.sync_all()?;
         fs::create_dir(&dest)?;
         File::create(dest.join(REPACKED))?.sync_all()?;
@@ -536,11 +612,14 @@ impl LocalRepack {
             let src = dir.join(name);
             if src.try_exists()? {
                 fs::copy(src, dest.join(name))?;
-                File::open(dest.join(name))?.sync_all()?;
+                crate::storage::kernel_io::open_file_for_sync(dest.join(name))?.sync_all()?;
             }
         }
         let mut live = roots.expand_with(handle)?;
         live.retain(|h| self.purge_candidate(h));
+        // Erased hashes a live root still reaches are exactly the ones a
+        // visibility scan reports as shared. Only the rest need the journal.
+        let visible = live.clone();
         let mut out = MerkleDagStore::open_with_max_ram_index_entries(
             &dest, handle.key_ring.clone(), self.max_ram,
         )?.with_profile(self.profile);
@@ -589,9 +668,15 @@ impl LocalRepack {
                         deferred.insert(hash);
                         continue;
                     }
-                    // Images use standalone records. Only FM01-sized entries
-                    // can hide independent manifest references in solid blocks.
-                    if mixed || size % 32 == 16 {
+                    // FM01-sized entries can hide independent manifest
+                    // references in solid blocks. Older repacks could also
+                    // put a rescued FD01 delta in a solid block, so check any
+                    // entry long enough for an envelope even when the
+                    // unencrypted block itself is copied unchanged.
+                    if mixed
+                        || size % 32 == 16
+                        || size as usize >= IMAGE_DELTA_ENVELOPE_HEADER_LEN
+                    {
                         let raw = handle.read_blob(hash)?;
                         Self::protect_dependencies(hash, &raw, &mut live)?;
                         if mixed && !out.contains_chunk(&hash)? {
@@ -622,9 +707,22 @@ impl LocalRepack {
                 out.write_chunk_compressed(hash, &raw, compressed)?;
             }
         }
-        for hash in deferred.intersection(&live) {
-            if !out.contains_chunk(hash)? {
-                out.copy_repacked_chunk(*hash, &handle.read_blob(*hash)?)?;
+        // A rescued delta or manifest can make another deferred candidate
+        // live, which in turn needs its own base. Queue each newly live
+        // candidate exactly once, independent of pack order and chain depth.
+        // Every dependency joins `live` so the journal below keeps it hidden.
+        let mut rescue: Vec<Hash256> = deferred.intersection(&live).copied().collect();
+        while let Some(hash) = rescue.pop() {
+            let raw = handle.read_blob(hash)?;
+            let mut deps = HashSet::new();
+            Self::protect_dependencies(hash, &raw, &mut deps)?;
+            for child in deps {
+                if live.insert(child) && deferred.contains(&child) {
+                    rescue.push(child);
+                }
+            }
+            if !out.contains_chunk(&hash)? {
+                out.copy_repacked_chunk(hash, &raw)?;
             }
         }
         out.end_solid_batch()?;
@@ -642,7 +740,21 @@ impl LocalRepack {
         out.commit_prepared_dag_nodes(batch)?;
         out.spill_ram_index_to_disk()?;
         drop(out);
-        File::open(dest)?.sync_all()?;
+        // The purge journal is not copied into the new generation. Rebuild it
+        // from the erased hashes whose bytes stay behind only as a dependency
+        // of a surviving FD01 delta, manifest or DAG node, so they remain
+        // hidden after publication and reopen. A sweep that keeps no such
+        // bytes publishes without a journal.
+        let retained: Vec<u8> = live
+            .iter()
+            .copied()
+            .filter(|h| self.purge_candidate(h) && !visible.contains(h))
+            .flat_map(hash_record)
+            .collect();
+        if !retained.is_empty() {
+            atomic_write_bytes(&dest.join(PENDING), &retained)?;
+        }
+        crate::storage::kernel_io::sync_dir(dest)?;
         Ok(())
     }
 
@@ -735,7 +847,7 @@ impl LocalRepack {
         out.end_solid_batch()?;
         out.commit_prepared_dag_nodes(nodes)?;
         out.spill_ram_index_to_disk()?;
-        File::open(dest)?.sync_all()?;
+        crate::storage::kernel_io::sync_dir(dest)?;
         Ok(())
     }
 
@@ -791,14 +903,17 @@ impl MerkleDagStore {
         let work = dir.with_file_name(".chunks-repack");
         let next = work.join("new");
         let old = work.join("old");
-        let parent = File::open(dir.join(".."))?;
-        let work_dir = File::open(&work)?;
+        let parent = crate::storage::kernel_io::DirSync::open(dir.join(".."))?;
+        let work_dir = crate::storage::kernel_io::DirSync::open(&work)?;
         let cache_bytes = self.index.read()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?.max_solid_cache_bytes;
         drop(plan);
         work_dir.sync_all()?;
         parent.sync_all()?;
+        #[cfg(not(windows))]
         fs::rename(&dir, &old)?;
+        #[cfg(windows)]
+        self.rename_dir_with_handles_closed(&old, read_only)?;
         let publish = (|| -> Result<Self> {
             work_dir.sync_all()?;
             parent.sync_all()?;
@@ -818,6 +933,54 @@ impl MerkleDagStore {
         }
         Self::recover_repack(&dir)?;
         parent.sync_all()?;
+        Ok(())
+    }
+
+    /// Rename this store's directory to `to` with the store's own files closed.
+    ///
+    /// Windows refuses to rename a directory while any file below it is open (os error 5),
+    /// whatever share mode the file was opened with. This store keeps three files in its
+    /// directory open: the active pack, `dag_nodes.log` and `compaction_edges.log`. Their
+    /// contents are already flushed (`catch_up` ran `sync_local_only`), so they are closed by
+    /// replacing each with a read-only handle on the null device. Every write or flush through
+    /// such a handle fails, so nothing can be appended before the store is replaced by the
+    /// reopened generation, or latched read-only if publication fails.
+    ///
+    /// If the rename itself fails, the directory has not moved: the three files are reopened in
+    /// place and the store stays usable, as it does on Unix. If reopening fails as well, the
+    /// store is latched read-only and the rename error is returned.
+    #[cfg(windows)]
+    fn rename_dir_with_handles_closed(&mut self, to: &Path, read_only: &AtomicBool) -> Result<()> {
+        let null = File::open(r"\\.\NUL")?;
+        let (dag_null, compaction_null) = (null.try_clone()?, null.try_clone()?);
+        // Each assignment drops, and so closes, the previous handle.
+        self.active_pack = null;
+        self.dag_log = dag_null;
+        self.compaction_log = compaction_null;
+        let Err(rename_error) = fs::rename(&self.dir, to) else {
+            return Ok(());
+        };
+        if self.reopen_local_files().is_err() {
+            read_only.store(true, Ordering::Release);
+        }
+        Err(rename_error.into())
+    }
+
+    /// Reopen the three append handles that `rename_dir_with_handles_closed` closed, at the
+    /// positions they had: the active pack at `active_pack_len`, both logs in append mode.
+    #[cfg(windows)]
+    fn reopen_local_files(&mut self) -> Result<()> {
+        let mut pack = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(pack_path(&self.dir, self.active_pack_id))?;
+        pack.seek(SeekFrom::Start(self.active_pack_len))?;
+        let log = |name: &str| OpenOptions::new().read(true).append(true).open(self.dir.join(name));
+        let dag_log = log("dag_nodes.log")?;
+        let compaction_log = log("compaction_edges.log")?;
+        self.active_pack = pack;
+        self.dag_log = dag_log;
+        self.compaction_log = compaction_log;
         Ok(())
     }
 }
@@ -893,5 +1056,74 @@ mod tests {
             drop(store);
             fs::remove_dir_all(&root).unwrap();
         }
+    }
+
+    #[test]
+    fn repack_rebuilds_purge_journal_for_retained_delta_base() {
+        let root = std::env::temp_dir().join(format!("repack_journal_{}", SpanId::new_random()));
+        let dir = root.join("chunks");
+        let mut store = MerkleDagStore::open(&dir).unwrap();
+        let mut rng = crate::model::ids::Rng64::from_seed(9347);
+        let mut pixels: Vec<u8> = (0..2048).flat_map(|_| rng.next_u64().to_le_bytes()).collect();
+        let base = store.put_raw_image_lossless(64, 64, PixelFormat::Rgba8, &pixels, None).unwrap();
+        pixels[13] ^= 0xff;
+        let frame = store
+            .put_raw_image_lossless(64, 64, PixelFormat::Rgba8, &pixels, Some(&base.media_hash))
+            .unwrap();
+        assert!(!base.is_delta && frame.is_delta);
+        let shared = store.intern_blob(b"still referenced").unwrap();
+        let swept = store.intern_blob(b"swept").unwrap();
+        let mut deleted = MerkleRoots::default();
+        deleted.chunks.extend([base.media_hash, shared, swept]);
+        store
+            .queue_purge(deleted, &HashSet::new(), HashMap::new(), HashMap::new())
+            .unwrap();
+        let mut live = MerkleRoots::default();
+        live.chunks.extend([frame.media_hash, shared]);
+        let plan = store.prepare_repack(&mut live).unwrap();
+        plan.build(live).unwrap();
+        assert!(store.repack_current(&plan).unwrap());
+        store.publish_repack(plan, &AtomicBool::new(false)).unwrap();
+        let check = |store: &MerkleDagStore| {
+            // The erased base survives only as the FD01 dependency and stays
+            // hidden; an erased hash a live root reaches needs no journal entry.
+            assert!(store.purge_pending());
+            assert!(store.payload_erased(&base.media_hash));
+            assert!(!store.payload_erased(&shared));
+            assert_eq!(store.read_blob(shared).unwrap(), b"still referenced");
+            assert!(store.read_blob(swept).is_err());
+            let image = store
+                .get_raw_image_lossless(&frame.media_hash, MAX_IMAGE_PIXELS)
+                .unwrap()
+                .unwrap();
+            assert_eq!(image.pixels, pixels);
+        };
+        check(&store);
+        drop(store);
+        let mut store = MerkleDagStore::open(&dir).unwrap();
+        check(&store);
+
+        // Once the delta is erased as well, nothing is retained and the
+        // replacement generation has no journal.
+        let mut deleted = MerkleRoots::default();
+        deleted.chunks.insert(frame.media_hash);
+        store
+            .queue_purge(deleted, &HashSet::new(), HashMap::new(), HashMap::new())
+            .unwrap();
+        let mut live = MerkleRoots::default();
+        live.chunks.insert(shared);
+        let plan = store.prepare_repack(&mut live).unwrap();
+        plan.build(live).unwrap();
+        assert!(store.repack_current(&plan).unwrap());
+        store.publish_repack(plan, &AtomicBool::new(false)).unwrap();
+        drop(store);
+        assert!(!dir.join(PENDING).exists());
+        let store = MerkleDagStore::open(dir).unwrap();
+        assert!(!store.purge_pending());
+        assert!(store.read_blob(base.media_hash).is_err());
+        assert!(store.read_blob(frame.media_hash).is_err());
+        assert_eq!(store.read_blob(shared).unwrap(), b"still referenced");
+        drop(store);
+        fs::remove_dir_all(root).unwrap();
     }
 }

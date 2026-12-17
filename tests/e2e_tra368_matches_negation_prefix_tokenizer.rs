@@ -151,7 +151,7 @@ fn test_tra368_negation_and_prefix_tokenized_on_complete_index_and_exact_fallbac
 
 /// Identifier prefixes (`rate_lim*`, `StripeCard*`) match the identifiers the indexer emits,
 /// negated prefixes (`-claud*`, `-gpt-4*`) exclude by prefix, and operands that cannot be applied
-/// (`-`, `*`, `-*`, `-!!`, `!!*`) are rejected with an error, on BOTH the complete in-memory
+/// (`-`, `*`, `-*`, `-!!`, `!!*`, `!!!`) are rejected with an error, on BOTH the complete in-memory
 /// index and the exact fallback, through `MATCHES`, `ORDER BY BM25_SCORE` and `search_fulltext`.
 #[test]
 fn test_tra368_identifier_prefixes_negated_prefixes_and_unappliable_operands() {
@@ -211,7 +211,16 @@ fn test_tra368_identifier_prefixes_negated_prefixes_and_unappliable_operands() {
         // Compound prefix control.
         check_matches("gpt-4*", &[&id_a]);
 
-        for bad in ["-", "timeout -", "timeout *", "-*", "timeout -!!", "timeout !!*"] {
+        for bad in [
+            "-",
+            "timeout -",
+            "timeout *",
+            "-*",
+            "timeout -!!",
+            "timeout !!*",
+            "timeout !!!",
+            "!!!",
+        ] {
             let err = db
                 .query(&format!(
                     "SELECT span_id FROM spans WHERE MATCHES '{bad}' -- {stage}"
@@ -237,6 +246,23 @@ fn test_tra368_identifier_prefixes_negated_prefixes_and_unappliable_operands() {
         assert!(
             ft_err.to_string().contains("search_fulltext query"),
             "[{stage}] search_fulltext('timeout -') must fail with a clear operand error, got: {ft_err}"
+        );
+        // A positive operand with no letters, digits or `_` is rejected too, never dropped.
+        let bm_plain_err = db
+            .query(&format!(
+                "SELECT span_id FROM spans ORDER BY BM25_SCORE('timeout !!!') DESC LIMIT 3 -- {stage}"
+            ))
+            .expect_err("BM25_SCORE with a punctuation-only operand must be rejected");
+        assert!(
+            bm_plain_err.to_string().contains("BM25_SCORE query"),
+            "[{stage}] BM25_SCORE('timeout !!!') must fail with a clear operand error, got: {bm_plain_err}"
+        );
+        let ft_plain_err = db
+            .search_fulltext("timeout !!!", 10)
+            .expect_err("search_fulltext with a punctuation-only operand must be rejected");
+        assert!(
+            ft_plain_err.to_string().contains("search_fulltext query"),
+            "[{stage}] search_fulltext('timeout !!!') must fail with a clear operand error, got: {ft_plain_err}"
         );
     };
 

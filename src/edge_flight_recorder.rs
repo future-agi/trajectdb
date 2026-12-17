@@ -165,7 +165,8 @@ impl EdgeEncryptionKey {
     }
 
     /// Derive a 256-bit key from `(passphrase, salt)` using PBKDF2-HMAC-SHA256
-    /// (`rounds == 0` selects `DEFAULT_KDF_ROUNDS`; lower values are raised to `MIN_KDF_ROUNDS`).
+    /// (`rounds == 0` selects `DEFAULT_KDF_ROUNDS`; lower values are raised to `MIN_KDF_ROUNDS`,
+    /// the 600,000-round OWASP minimum). Rejects an empty passphrase or a salt under 16 bytes.
     pub fn from_passphrase(passphrase: &[u8], salt: &[u8], rounds: u32) -> Result<Self> {
         if passphrase.is_empty() {
             return Err(crate::edge::inv_arg("encryption passphrase must not be empty"));

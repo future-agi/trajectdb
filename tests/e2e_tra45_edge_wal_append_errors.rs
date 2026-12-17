@@ -558,9 +558,18 @@ fn tra45_failed_sync_append_leaves_no_state_and_reopen_holds_only_ok_calls() {
             f.write_all(b"EXTERNAL_ADVANCE").expect("advance WAL");
             f.sync_all().expect("sync external advance");
         }
+        let err = db
+            .apply_sync_delta(&delta)
+            .expect_err("TRA-45: sync apply must fail when its WAL append fails");
         assert!(
-            db.apply_sync_delta(&delta).is_err(),
-            "TRA-45: sync apply must fail when its WAL append fails"
+            matches!(err, trajectdb::error::DbError::InvalidArgument(ref m) if m.contains("WAL length mismatch")),
+            "TRA-45: expected the WAL length-mismatch refusal, got: {err:?}"
+        );
+        // The refused batch wrote nothing, so its rollback must not cut the other writer's bytes.
+        assert_eq!(
+            fs::read(&wal_path).expect("read WAL after the refused apply"),
+            [acknowledged.as_slice(), &b"EXTERNAL_ADVANCE"[..]].concat(),
+            "TRA-45: a refused sync apply must leave the advanced WAL byte-identical"
         );
         let after = db.stats();
         assert_eq!(

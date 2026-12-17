@@ -385,9 +385,7 @@ fn atomic_write_file(path: &Path, bytes: &[u8]) -> Result<()> {
         let _ = fs::remove_file(&tmp);
         return Err(DbError::Io(e));
     }
-    if let Ok(dir_file) = File::open(parent) {
-        let _ = dir_file.sync_all();
-    }
+    let _ = crate::storage::kernel_io::sync_dir(parent);
     Ok(())
 }
 
@@ -421,6 +419,13 @@ fn open_read_nofollow(path: &Path) -> Result<File> {
         if flags != 0 {
             opts.custom_flags(flags);
         }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // FILE_FLAG_OPEN_REPARSE_POINT opens a symlink itself rather than its target, so the
+        // regular-file check below rejects it, as O_NOFOLLOW does on Unix.
+        opts.custom_flags(0x0020_0000);
     }
     let file = opts.open(path).map_err(DbError::Io)?;
     let meta = file.metadata().map_err(DbError::Io)?;
@@ -1108,13 +1113,8 @@ impl IcebergRestCatalog {
 
         let meta_dir = self.table_metadata_dir(namespace, name);
         let default_loc = if self.warehouse_uri.is_empty() {
-            format!(
-                "file://{}",
-                self.catalog_dir
-                    .join("warehouse")
-                    .join(namespace)
-                    .join(name)
-                    .display()
+            crate::storage::iceberg::local_file_uri(
+                &self.catalog_dir.join("warehouse").join(namespace).join(name),
             )
         } else {
             format!(
@@ -1579,9 +1579,11 @@ impl IcebergRestCatalog {
         name: &str,
         existing_metadata_location: &str,
     ) -> PathBuf {
-        let local_candidate = existing_metadata_location
-            .strip_prefix("file://")
-            .unwrap_or(existing_metadata_location);
+        let local_candidate = crate::storage::iceberg::file_uri_local_path(
+            existing_metadata_location
+                .strip_prefix("file://")
+                .unwrap_or(existing_metadata_location),
+        );
         if !existing_metadata_location.contains("://")
             || existing_metadata_location.starts_with("file://")
         {
@@ -2173,6 +2175,19 @@ fn validate_local_external_path(path: &Path, allowed_local_dir: &Path) -> Result
             canon_allowed.display()
         )));
     }
+    // Windows: never touch a network share or device path (opening one can connect to another
+    // host) unless the allowed directory itself is on a share, which is then explicit.
+    #[cfg(windows)]
+    if crate::storage::iceberg::windows_network_or_device_path(path)
+        && !crate::storage::iceberg::windows_network_or_device_path(allowed_local_dir)
+        && !crate::storage::iceberg::windows_network_or_device_path(&canon_allowed)
+    {
+        return Err(DbError::InvalidArgument(format!(
+            "external path '{}' is a network share or device path outside allowed directory '{}'",
+            path.display(),
+            canon_allowed.display()
+        )));
+    }
     let resolved = if path.is_absolute() {
         path.to_path_buf()
     } else {
@@ -2276,7 +2291,8 @@ pub fn validate_external_location(
                         "file:// external location must have an empty host and absolute path: '{trimmed}'"
                     )));
                 }
-                let canon = validate_local_external_path(Path::new(rest), allowed_local_dir)?;
+                let local = crate::storage::iceberg::file_uri_local_path(rest);
+                let canon = validate_local_external_path(Path::new(local), allowed_local_dir)?;
                 return Ok(ExternalLocation::LocalPath(canon));
             }
             _ => {
@@ -4031,6 +4047,8 @@ impl IcebergSource {
     /// - For `Local`: resolves case-insensitive `file://` / `file://localhost`, anchors relative
     ///   paths to `table_root`, collapses duplicate slashes, and canonicalizes symlinked parent
     ///   directories (e.g. `/tmp` vs `/private/tmp`), falling back to lexical normalization.
+    ///   On Windows a network share or device path is only normalized lexically, never opened,
+    ///   unless the table itself is on a share.
     /// - For `Remote`: strips case-insensitive `s3://`, `s3a://`, `s3n://`, `gs://`, anchors
     ///   relative paths to `table_prefix`, collapses duplicate slashes, and compares object keys.
     fn canonical_delete_match_key(&self, uri: &str) -> String {
@@ -4051,6 +4069,7 @@ impl IcebergSource {
                 } else {
                     trimmed
                 };
+                let stripped = crate::storage::iceberg::file_uri_local_path(stripped);
                 let canon_root = fs::canonicalize(table_root)
                     .unwrap_or_else(|_| normalize_lexical_path(table_root));
                 let raw_path = Path::new(stripped);
@@ -4060,6 +4079,17 @@ impl IcebergSource {
                     canon_root.join(raw_path)
                 };
                 let lex = normalize_lexical_path(&joined);
+                // Windows: the path comes from untrusted metadata, and opening a network share or
+                // device path can connect to another host. Such a path is keyed lexically without
+                // touching the filesystem, unless the table itself is on a share (which
+                // `validate_local_external_path` allows); reading such a data file is refused.
+                #[cfg(windows)]
+                if crate::storage::iceberg::windows_network_or_device_path(&lex)
+                    && !crate::storage::iceberg::windows_network_or_device_path(table_root)
+                    && !crate::storage::iceberg::windows_network_or_device_path(&canon_root)
+                {
+                    return lex.to_string_lossy().into_owned();
+                }
                 canonicalize_existing_ancestor(&lex)
                     .to_string_lossy()
                     .into_owned()
@@ -5058,7 +5088,9 @@ mod tests {
     use super::*;
     use crate::codec::arrow_parquet::{encode_zstd_parquet_bytes, write_zstd_parquet_file};
     use crate::codec::varint::encode_i64;
-    use crate::storage::iceberg::{export_iceberg_v2_local, export_iceberg_v2_object_store};
+    use crate::storage::iceberg::{
+        export_iceberg_v2_local, export_iceberg_v2_object_store, local_file_uri,
+    };
     use crate::storage::object_store::InMemoryObjectStore;
     use arrow_array::builder::{
         BinaryBuilder, Date32Builder, Decimal128Builder, Float32Builder, Int16Builder,
@@ -5521,8 +5553,7 @@ mod tests {
         let meta_json = json::parse(&meta_text).unwrap();
 
         // 2. Register exported table live into IcebergRestCatalog
-        let catalog =
-            IcebergRestCatalog::open(&cat_dir, format!("file://{}", dir.display())).unwrap();
+        let catalog = IcebergRestCatalog::open(&cat_dir, local_file_uri(&dir)).unwrap();
         catalog
             .register_exported_table("analytics", "agent_spans", &report, meta_json)
             .unwrap();
@@ -5702,7 +5733,7 @@ mod tests {
         let mut datum = Vec::new();
         encode_i64(1, &mut datum); // status = ADDED
         encode_i64(0, &mut datum); // content = DATA
-        let evil_uri = format!("file://{}", secret_pq.display());
+        let evil_uri = local_file_uri(&secret_pq);
         encode_i64(evil_uri.len() as i64, &mut datum);
         datum.extend_from_slice(evil_uri.as_bytes());
         encode_i64(7, &mut datum);
@@ -5876,7 +5907,7 @@ mod tests {
         for (status, path) in [(0i64, &p1), (1i64, &p2), (2i64, &p_del)] {
             encode_i64(status, &mut raw_records);
             encode_i64(0, &mut raw_records); // content = DATA
-            let uri = format!("file://{}", path.display());
+            let uri = local_file_uri(path);
             write_str(&uri, &mut raw_records);
             write_str("PARQUET", &mut raw_records);
         }
@@ -5901,7 +5932,7 @@ mod tests {
 
         let ml_schema = r#"{"type":"record","name":"manifest_file","fields":[{"name":"manifest_path","type":"string"},{"name":"content","type":"int"}]}"#;
         let mut ml_datum = Vec::new();
-        write_str(&format!("file://{}", mf_path.display()), &mut ml_datum);
+        write_str(&local_file_uri(&mf_path), &mut ml_datum);
         encode_i64(0, &mut ml_datum); // DATA manifest
         let mut ml_ocf = Vec::new();
         ml_ocf.extend_from_slice(b"Obj\x01");
@@ -5920,9 +5951,11 @@ mod tests {
         let ml_path = meta_dir.join("snap-1.avro");
         fs::write(&ml_path, &ml_ocf).unwrap();
 
+        // The URI goes in as an escaped JSON string, so a `\` or `"` in the path stays valid JSON.
+        let ml_uri_json = JsonValue::String(local_file_uri(&ml_path)).to_canonical_string();
         let meta_json = format!(
-            r#"{{"format-version":2,"current-schema-id":0,"schemas":[{{"schema-id":0,"type":"struct","fields":[{{"id":1,"name":"id","required":false,"type":"long"}},{{"id":2,"name":"tag","required":false,"type":"string"}}]}}],"current-snapshot-id":777,"snapshots":[{{"snapshot-id":777,"manifest-list":"file://{}"}}]}}"#,
-            ml_path.display()
+            r#"{{"format-version":2,"current-schema-id":0,"schemas":[{{"schema-id":0,"type":"struct","fields":[{{"id":1,"name":"id","required":false,"type":"long"}},{{"id":2,"name":"tag","required":false,"type":"string"}}]}}],"current-snapshot-id":777,"snapshots":[{{"snapshot-id":777,"manifest-list":{}}}]}}"#,
+            ml_uri_json
         );
         fs::write(meta_dir.join("v1.metadata.json"), meta_json).unwrap();
         fs::write(meta_dir.join("version-hint.text"), "1\n").unwrap();
@@ -5951,8 +5984,8 @@ mod tests {
         // Cross-domain pinning: remote s3:// Iceberg metadata referencing local file:// MUST be rejected!
         let store: Arc<dyn ObjectStore> = Arc::new(InMemoryObjectStore::default());
         let evil_remote_meta = format!(
-            r#"{{"format-version":2,"current-schema-id":0,"schemas":[],"current-snapshot-id":1,"snapshots":[{{"snapshot-id":1,"manifest-list":"file://{}"}}]}}"#,
-            ml_path.display()
+            r#"{{"format-version":2,"current-schema-id":0,"schemas":[],"current-snapshot-id":1,"snapshots":[{{"snapshot-id":1,"manifest-list":{}}}]}}"#,
+            ml_uri_json
         );
         store
             .put("evil_remote/metadata/v1.metadata.json", evil_remote_meta.as_bytes())

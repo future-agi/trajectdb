@@ -119,6 +119,39 @@ fn assert_full_delta_chain_objects_exist(store: &dyn ObjectStore, prefix: &str) 
     }
 }
 
+/// Every segment and tidx key referenced by the latest manifest or anywhere in its
+/// `last_full_version..=latest` chain that does not exist in `store`.
+fn missing_chain_keys(store: &dyn ObjectStore, prefix: &str) -> HashSet<String> {
+    let resolved = load_latest_stateless_manifest_incremental(store, prefix, None, 0)
+        .expect("load latest manifest")
+        .expect("manifest must exist");
+    let mut segs = resolved.manifest.segments.clone();
+    for ver in resolved.last_full_version.max(1)..=resolved.manifest.version {
+        let mkey = stateless_manifest_key(prefix, ver);
+        let raw = store
+            .get(&mkey)
+            .unwrap_or_else(|e| panic!("missing manifest entry v{ver} ({mkey}): {e}"));
+        let entry = StatelessManifestEntry::from_json_bytes(&raw)
+            .unwrap_or_else(|e| panic!("corrupt manifest entry v{ver}: {e}"));
+        segs.extend(match entry.format {
+            ManifestFormat::Full { segments } => segments,
+            ManifestFormat::Delta { added_segments, .. } => added_segments,
+        });
+    }
+    let mut missing = HashSet::new();
+    for seg in segs {
+        if !store.exists(&seg.object_key).unwrap() {
+            missing.insert(seg.object_key);
+        }
+        if let Some(tk) = seg.tidx_object_key
+            && !store.exists(&tk).unwrap()
+        {
+            missing.insert(tk);
+        }
+    }
+    missing
+}
+
 /// `ObjectStore` wrapper that deterministically pauses a chosen manifest CAS `put_if_none_match`
 /// call using two barriers (`reached` -> test runs VACUUM -> `release`).
 struct BlockingCasStore {
@@ -992,9 +1025,13 @@ fn tra20_ambiguous_retry_past_deadline_rolls_back_and_skips_missing_compaction_i
             .join()
             .unwrap()
             .expect_err("compaction past deadline must fail without ACK");
+        // The output still exists, so this takes the output-present skip, not the
+        // missing-input one (covered by `tra20_compaction_rollback_skipped_when_output_and_input_are_gone`).
         assert!(
-            err.to_string().contains("skipped compensating rollback"),
-            "expected rollback skip when retired input was reclaimed, got: {err}"
+            err.to_string().contains("skipped compensating rollback")
+                && err.to_string().contains("committed compaction output")
+                && err.to_string().contains("is still present"),
+            "expected the output-present rollback skip, got: {err}"
         );
         // Manifest MUST still point to live `out_key` and MUST NOT point to deleted `k1`!
         let resolved =
@@ -1237,4 +1274,202 @@ fn tra20_compaction_rollback_rechecks_inputs_inside_cas_loop() {
             .any(|s| s.object_key == k1),
         "aborted rollback must never write a manifest referencing deleted input {k1} (other input {k2})"
     );
+    // The aborted rollback wrote no manifest: the compaction (v3) is still the latest.
+    assert_eq!(resolved.manifest.version, 3, "an aborted rollback must write no manifest");
+    assert!(!backing.exists(&stateless_manifest_key(prefix, 4)).unwrap());
+    // Check the whole chain. Its only dangling reference is the compaction output deleted after
+    // v3 landed: the window documented in maintenance-and-compaction.md that no rollback can
+    // repair once an input is gone too. Nothing else may dangle.
+    let out_key = store
+        .output_to_delete
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("compaction output key");
+    assert_eq!(
+        missing_chain_keys(backing.as_ref(), prefix),
+        HashSet::from([out_key]),
+        "only the deleted compaction output may be missing from the manifest chain"
+    );
+}
+
+/// When the compaction output is gone after its commit landed and a retired input is gone too,
+/// the writer must not restore the missing input and must write no manifest. It returns the
+/// missing-input error without ACK (the branch after the output-present skip).
+#[test]
+fn tra20_compaction_rollback_skipped_when_output_and_input_are_gone() {
+    let dir = TempDirGuard::new("compact_out_inp_gone");
+    let prefix = "tra20/compact_out_inp_gone";
+    let backing: Arc<dyn ObjectStore> = Arc::new(InMemoryObjectStore::new());
+    let reached = Arc::new(Barrier::new(2));
+    let release = Arc::new(Barrier::new(2));
+    let store = Arc::new(BlockingCasStore {
+        inner: Arc::clone(&backing),
+        target_manifest_key: stateless_manifest_key(prefix, 3),
+        armed: AtomicBool::new(true),
+        reached: Arc::clone(&reached),
+        release: Arc::clone(&release),
+        override_mtime: Mutex::new(None),
+    });
+    let eng = Arc::new(
+        StatelessS3ServerEngine::new(
+            store.clone() as Arc<dyn ObjectStore>,
+            StatelessS3Config::new(prefix, dir.0.join("cache"))
+                .with_durability(StatelessDurability::Sync)
+                .with_gc_grace_secs(60)
+                .with_manifest_poll_ttl_ms(0),
+            None,
+        )
+        .unwrap(),
+    );
+    let k1 = eng
+        .ingest_sync(vec![make_span("gone_1", 1)])
+        .unwrap()
+        .segment_key
+        .unwrap();
+    let k2 = eng
+        .ingest_sync(vec![make_span("gone_2", 2)])
+        .unwrap()
+        .segment_key
+        .unwrap();
+
+    let eng_c = Arc::clone(&eng);
+    let t = std::thread::spawn(move || eng_c.compact_segments(2));
+    reached.wait();
+    let out_key = backing
+        .list(&format!("{prefix}/stateless_segments/"))
+        .unwrap()
+        .into_iter()
+        .find(|k| k.ends_with(".tseg") && k != &k1 && k != &k2)
+        .expect("compacted output segment");
+    // Both objects vanish while the compaction manifest CAS (v3) is in flight.
+    backing.delete(&out_key).unwrap();
+    backing.delete(&k1).unwrap();
+    release.wait();
+
+    let err = t
+        .join()
+        .unwrap()
+        .expect_err("a compaction whose output vanished must fail without ACK");
+    let msg = err.to_string();
+    assert!(
+        msg.contains(&format!("stateless segment '{out_key}' no longer exists")),
+        "the post-commit check must report the vanished output, got: {msg}"
+    );
+    assert!(
+        msg.contains("skipped compensating rollback")
+            && msg.contains(&format!("retired input '{k1}' is no longer present")),
+        "expected the missing-input rollback skip, got: {msg}"
+    );
+    assert!(
+        !msg.contains("is still present"),
+        "the output-present skip must not be taken, got: {msg}"
+    );
+    // Nothing was written after the compaction commit, and the gone input was not restored.
+    assert!(!backing.exists(&stateless_manifest_key(prefix, 4)).unwrap());
+    let resolved = load_latest_stateless_manifest_incremental(backing.as_ref(), prefix, None, 0)
+        .unwrap()
+        .unwrap();
+    assert_eq!(resolved.manifest.version, 3);
+    assert!(
+        !resolved.manifest.segments.iter().any(|s| s.object_key == k1),
+        "a skipped rollback must never reference the deleted input {k1}"
+    );
+}
+
+/// A GC pass on another pod that read the manifest before a late compaction commit landed sees
+/// the compaction output as an orphan. While the output is younger than the GC grace (60 s floor)
+/// that pass keeps it, so after the writer skips the rollback the committed output, the whole
+/// manifest chain and every compacted row survive. An output already older than the grace is not
+/// protected; that window is documented in maintenance-and-compaction.md and stays open.
+#[test]
+fn tra20_pre_commit_gc_keeps_young_output_after_rollback_skip() {
+    let dir = TempDirGuard::new("pre_commit_gc");
+    let prefix = "tra20/pre_commit_gc";
+    let backing: Arc<dyn ObjectStore> = Arc::new(InMemoryObjectStore::new());
+    let reached = Arc::new(Barrier::new(2));
+    let release = Arc::new(Barrier::new(2));
+    let store = Arc::new(BlockingCasStore {
+        inner: Arc::clone(&backing),
+        target_manifest_key: stateless_manifest_key(prefix, 3),
+        armed: AtomicBool::new(true),
+        reached: Arc::clone(&reached),
+        release: Arc::clone(&release),
+        override_mtime: Mutex::new(None),
+    });
+    let eng = Arc::new(
+        StatelessS3ServerEngine::new(
+            store.clone() as Arc<dyn ObjectStore>,
+            StatelessS3Config::new(prefix, dir.0.join("cache"))
+                .with_durability(StatelessDurability::Sync)
+                .with_gc_grace_secs(60)
+                .with_manifest_poll_ttl_ms(0),
+            None,
+        )
+        .unwrap(),
+    );
+    let s1 = make_span("young_1", 1);
+    let s2 = make_span("young_2", 2);
+    let (sid1, sid2) = (s1.span_id, s2.span_id);
+    let k1 = eng.ingest_sync(vec![s1]).unwrap().segment_key.unwrap();
+    let k2 = eng.ingest_sync(vec![s2]).unwrap().segment_key.unwrap();
+
+    let eng_c = Arc::clone(&eng);
+    let t = std::thread::spawn(move || eng_c.compact_segments(2));
+    reached.wait();
+    let out_key = backing
+        .list(&format!("{prefix}/stateless_segments/"))
+        .unwrap()
+        .into_iter()
+        .find(|k| k.ends_with(".tseg") && k != &k1 && k != &k2)
+        .expect("compacted output segment");
+    // The commit is about to land late: the output (its `.tseg` and `.tidx` alike) is 35 s old,
+    // past the 30 s commit deadline but inside the 60 s GC grace.
+    let out_stem = out_key
+        .strip_suffix(".tseg")
+        .expect("segment key ends with .tseg")
+        .to_string();
+    *store.override_mtime.lock().unwrap() = Some((out_stem, now_secs().saturating_sub(35)));
+    // Another pod's GC pass runs now, against the manifest from before the commit.
+    let stats = gc_orphan_segments(store.as_ref(), prefix, 60).unwrap();
+    assert_eq!(
+        stats.manifest_version, 2,
+        "the GC pass must have read the pre-commit manifest: {stats:?}"
+    );
+    assert_eq!(
+        stats.orphans_deleted, 0,
+        "an output younger than the grace must survive a pre-commit GC pass: {stats:?}"
+    );
+    release.wait();
+
+    let err = t
+        .join()
+        .unwrap()
+        .expect_err("a late compaction commit must fail without ACK");
+    assert!(
+        err.to_string().contains("committed compaction output")
+            && err.to_string().contains("is still present"),
+        "expected the output-present rollback skip, got: {err}"
+    );
+    let resolved = load_latest_stateless_manifest_incremental(backing.as_ref(), prefix, None, 0)
+        .unwrap()
+        .unwrap();
+    assert_eq!(resolved.manifest.version, 3);
+    assert!(resolved.manifest.segments.iter().any(|s| s.object_key == out_key));
+    assert_full_delta_chain_objects_exist(backing.as_ref(), prefix);
+
+    // A fresh reader sees both compacted rows through the kept output.
+    let reader = StatelessS3ServerEngine::new(
+        Arc::clone(&backing),
+        StatelessS3Config::new(prefix, dir.0.join("cache_r")).with_manifest_poll_ttl_ms(0),
+        None,
+    )
+    .unwrap();
+    let ids: HashSet<SpanId> = reader
+        .read_all_spans(None, None)
+        .unwrap()
+        .into_iter()
+        .map(|s| s.span_id)
+        .collect();
+    assert!(ids.contains(&sid1) && ids.contains(&sid2));
 }

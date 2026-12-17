@@ -9,11 +9,13 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use trajectdb::codec::varint;
+use trajectdb::codec::{lz4, varint};
+use trajectdb::engine::{DbConfig, TrajectDb};
 use trajectdb::error::DbError;
 use trajectdb::model::ids::{SpanId, TraceId};
 use trajectdb::model::span::{Span, SpanKind};
-use trajectdb::storage::columnar_seg::{ColumnarSegment, ColumnarStore};
+use trajectdb::storage::bloom::BloomFilter;
+use trajectdb::storage::columnar_seg::{ColumnarSegment, ColumnarStore, SegmentZoneMap};
 use trajectdb::storage::object_store::{InMemoryObjectStore, ObjectStore};
 
 fn temp_dir(label: &str) -> PathBuf {
@@ -402,5 +404,139 @@ fn legacy_segments_verify_the_whole_file_before_serving_local_and_remote_reads()
         assert_corruption_or_codec(local(&corrupted, false), &format!("legacy pread {name}"));
         assert_corruption_or_codec(remote(&corrupted), &format!("legacy remote {name}"));
     }
+    fs::remove_dir_all(root).unwrap();
+}
+
+/// Replace the zonemap of a legacy segment with an edited copy that still decodes, and keep the
+/// file's original whole-file CRC32C. The copy is appended after the data sections and the footer
+/// points to it, so only that checksum shows the file was changed.
+fn legacy_with_edited_zonemap(legacy: &[u8], edit: impl FnOnce(&mut SegmentZoneMap)) -> Vec<u8> {
+    let mut sections = parse_tseg_sections(legacy);
+    let &(zm_offset, zm_len) = sections.get("zonemap").unwrap();
+    let start = zm_offset as usize;
+    let raw = lz4::decompress(&legacy[start..start + zm_len as usize]).unwrap();
+    let mut zonemap = SegmentZoneMap::decode(&raw).unwrap();
+    edit(&mut zonemap);
+    let section = lz4::compress(&zonemap.encode());
+    let footer_offset = u64::from_le_bytes(
+        legacy[legacy.len() - 20..legacy.len() - 12].try_into().unwrap(),
+    ) as usize;
+    let mut out = legacy[..footer_offset].to_vec();
+    sections.insert("zonemap".into(), (out.len() as u64, section.len() as u32));
+    out.extend_from_slice(&section);
+    let new_footer_offset = out.len();
+    varint::encode_u64(sections.len() as u64, &mut out);
+    for (name, (off, size)) in &sections {
+        varint::encode_u64(name.len() as u64, &mut out);
+        out.extend_from_slice(name.as_bytes());
+        out.extend_from_slice(&off.to_le_bytes());
+        out.extend_from_slice(&size.to_le_bytes());
+    }
+    let footer_len = out.len() - new_footer_offset;
+    out.extend_from_slice(&(new_footer_offset as u64).to_le_bytes());
+    out.extend_from_slice(&(footer_len as u32).to_le_bytes());
+    // The stored whole-file CRC32C and the trailing magic stay as they were.
+    out.extend_from_slice(&legacy[legacy.len() - 8..]);
+    out
+}
+
+fn tseg_files(dir: &std::path::Path) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|p| p.extension().is_some_and(|ext| ext == "tseg"))
+        .collect();
+    out.sort();
+    out
+}
+
+/// A damaged legacy zonemap that still decodes must not answer an aggregate or hide a trace.
+/// The SQL metadata answer and trace lookups by ID check the deferred whole-file CRC32C before
+/// they trust the zonemap, so both fail with the CRC error instead of returning values.
+#[test]
+fn legacy_zonemap_damage_that_still_decodes_fails_aggregates_and_trace_reads() {
+    let root = temp_dir("legacy_zonemap_db");
+    let spans = make_spans(512);
+    let target = spans[7].trace_id;
+    let open = || {
+        let mut cfg = DbConfig::new(&root);
+        cfg.enable_query_cache = false;
+        TrajectDb::open(cfg)
+    };
+    {
+        let db = open().unwrap();
+        db.ingest_spans(spans.clone()).unwrap();
+        db.flush().unwrap();
+    }
+    let seg_dir = root.join("segments");
+    let files = tseg_files(&seg_dir);
+    assert_eq!(files.len(), 1, "expected one flushed segment: {files:?}");
+    let path = files[0].clone();
+    let legacy = legacy_segment(&fs::read(&path).unwrap());
+    assert!(!parse_tseg_sections(&legacy).contains_key("section_crcs"));
+
+    let aggregate = "SELECT COUNT(*), MIN(cost_usd), MAX(cost_usd) FROM spans";
+    let max_cost = spans.iter().map(|s| s.cost_usd).fold(f64::MIN, f64::max);
+
+    // Positive control: the intact legacy segment serves both reads.
+    fs::write(&path, &legacy).unwrap();
+    {
+        let db = open().unwrap();
+        let found = db.get_trace_spans(&target).unwrap();
+        assert_eq!(found.len(), 1, "intact legacy segment must serve the trace");
+        assert_eq!(found[0].trace_id, target);
+        let rows = db.query(aggregate).unwrap().rows;
+        assert!(
+            rows[0][0].as_f64().is_some_and(|n| (n - 512.0).abs() < 0.5),
+            "{rows:?}"
+        );
+        assert!(
+            rows[0][2].as_f64().is_some_and(|v| (v - max_cost).abs() < 1e-12),
+            "{rows:?}"
+        );
+        // Persist any index state the open rebuilt, so the next open reads no segment data.
+        db.flush().unwrap();
+    }
+    assert_eq!(
+        tseg_files(&seg_dir),
+        vec![path.clone()],
+        "the control run must not rewrite the legacy segment"
+    );
+
+    // Damage: an empty trace Bloom and a wrong cost range, re-encoded so the zonemap decodes.
+    let damaged = legacy_with_edited_zonemap(&legacy, |zm| {
+        zm.trace_bloom = BloomFilter::with_capacity(512, 10);
+        zm.min_cost_usd = 900.0;
+        zm.max_cost_usd = 1000.0;
+    });
+    let probe = temp_dir("legacy_zonemap_probe").join("seg_00000001.tseg");
+    fs::write(&probe, &damaged).unwrap();
+    {
+        // The damaged zonemap opens and would hide the trace; only the file CRC catches it.
+        let seg = ColumnarSegment::open_footer_only_with_options(&probe, None, false).unwrap();
+        assert!(!seg.zonemap.may_match_trace(&target));
+        assert_eq!(seg.zonemap.max_cost_usd.to_bits(), 1000.0f64.to_bits());
+        // A trace-Bloom miss must not return "no spans" before the file CRC is checked.
+        assert_corruption_or_codec(
+            seg.read_trace_spans(&target).map(|_| ()),
+            "read_trace_spans on a damaged legacy zonemap",
+        );
+        assert_corruption_or_codec(seg.verify_legacy_crc(), "damaged legacy zonemap");
+    }
+
+    fs::write(&path, &damaged).unwrap();
+    let db = open().unwrap();
+    let crc_error = |res: Result<(), DbError>, what: &str| match res {
+        Err(e) => assert!(e.to_string().contains("CRC32C mismatch"), "{what}: {e}"),
+        Ok(()) => panic!("{what}: answered from a damaged legacy zonemap without an error"),
+    };
+    crc_error(db.query(aggregate).map(|_| ()), "COUNT/MIN/MAX");
+    crc_error(db.get_trace_spans(&target).map(|_| ()), "trace lookup");
+    crc_error(
+        db.get_trace_spans_hydrated(&target).map(|_| ()),
+        "hydrated trace lookup",
+    );
+    drop(db);
+    let _ = fs::remove_dir_all(probe.parent().unwrap());
     fs::remove_dir_all(root).unwrap();
 }

@@ -209,8 +209,12 @@ fn single_scope_catalog_fits_a_compact_key_budget() -> Result<()> {
         if versioned {
             batch[0].attributes.insert("_version".into(), JsonValue::Int(1));
         }
-        db.ingest_spans(batch)?;
-        db.flush()?;
+        // Bound each encoded frame independently of the retained key budget.
+        // Both local and stateless scans charge compressed and decoded bytes.
+        for chunk in batch.chunks(32) {
+            db.ingest_spans(chunk.to_vec())?;
+            db.flush()?;
+        }
         roles(&db)?;
         let cat = db.query_as_role(
             "SELECT non_null_rows FROM attribute_catalog WHERE attr_key = 'llm.model_name'",
@@ -391,6 +395,74 @@ fn stateless_lookup_does_not_open_unrelated_objects() -> Result<()> {
         assert_eq!(result.segments_scanned, 0, "{table}");
     }
     assert!(store.take_reads().is_empty());
+    Ok(())
+}
+
+#[test]
+fn linked_reads_charge_decoding_and_release_query_scratch() -> Result<()> {
+    use trajectdb::query::executor::{QueryExecutionContext, execute_statement_with_ctx};
+    use trajectdb::query::parser::parse_query;
+
+    for remote in [false, true] {
+        let dir = Dir::default();
+        let mut db = TrajectDb::open(DbConfig::new(dir.0.join("db")))?;
+        if remote {
+            let cfg = StatelessS3Config::new("frames", dir.0.join("cache"));
+            db.attach_stateless_s3(Arc::new(StatelessS3ServerEngine::new(
+                Arc::new(InMemoryObjectStore::new()), cfg, None,
+            )?));
+        }
+        let id = TraceId([42; 16]);
+        // A single large attribute may be stored out of line. A group of
+        // small ordinary spans consistently exceeds the decoded-frame budget.
+        let spans = (1..=64)
+            .map(|i| {
+                let mut sp = span(id, i, "acme");
+                sp.name = "unit".repeat(64);
+                sp
+            })
+            .collect();
+        db.ingest_spans(spans)?;
+        db.flush()?;
+        db.put_score(score(id, None, "one"))?;
+        roles(&db)?;
+        let sql = format!("SELECT name FROM scores WHERE trace_id = '{}'", id.to_hex());
+        let ctx = QueryExecutionContext::new(None, 8192, None);
+        let err = execute_statement_with_ctx(&db, parse_query(&sql)?, Some("tenant_reader"), "test", &ctx)
+            .expect_err("a decoded frame larger than the budget should fail");
+        assert!(err.to_string().contains("max_query_memory_bytes"), "remote={remote}: {err}");
+        // Every reservation made by the linked check is released on the error path.
+        assert_eq!(ctx.used_bytes.load(std::sync::atomic::Ordering::Relaxed), 0, "remote={remote}");
+        assert_eq!(db.query_as_role(&sql, Some("tenant_reader"))?.rows.len(), 1, "remote={remote}");
+    }
+    Ok(())
+}
+
+#[test]
+fn cancellation_interrupts_linked_reads_between_remote_objects() -> Result<()> {
+    let dir = Dir::default();
+    let mut db = TrajectDb::open(DbConfig::new(dir.0.join("db")))?;
+    let store = Arc::new(CountingStore::default());
+    let cfg = StatelessS3Config::new("cancel", dir.0.join("cache"));
+    let engine = Arc::new(StatelessS3ServerEngine::new(store.clone(), cfg, None)?);
+    let tid = TraceId([7; 16]);
+    for sid in 1..=4 {
+        engine.ingest_sync(vec![span(tid, sid, "acme")])?;
+    }
+    db.attach_stateless_s3(engine);
+    db.put_score(score(tid, None, "example"))?;
+    roles(&db)?;
+    store.attach_cold_reader(&mut db, &dir)?;
+    store.take_reads();
+    let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    *store.cancel_on_read.lock().expect("cancel hook") = Some(cancel.clone());
+    let sql = "SELECT name FROM scores";
+    let err = db
+        .query_with_cancel(sql, Some("tenant_reader"), "linked", Some(cancel))
+        .expect_err("the first segment read should cancel the query");
+    assert!(err.to_string().contains("cancel"), "{err}");
+    assert_eq!(store.take_reads().len(), 1);
+    assert_eq!(db.query_as_role(sql, Some("tenant_reader"))?.rows.len(), 1);
     Ok(())
 }
 

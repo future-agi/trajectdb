@@ -928,15 +928,40 @@ pub fn try_transparent_mv_rewrite(
             )
         });
 
+        // Guard against `MvGroupKey::Column("project_id")` NULL -> `""` coercion ambiguity:
+        // if this query groups/filters on a `Column("project_id")` key and any live MV row has
+        // `""` (which conflates absent/NULL `project_id` with empty string), fall back safely!
+        // `refs_pk` goes into the atomic check, which refuses such an MV BEFORE its groups are
+        // copied whenever the empty group would survive the caller's tenant filter (`TRA-288`).
+        let coerced_project_key: Option<&str> = def
+            .group_by_keys
+            .iter()
+            .find(|gk| {
+                matches!(gk, MvGroupKey::Column(c) if c.trim().eq_ignore_ascii_case("project_id"))
+            })
+            .map(|gk| gk.output_name());
+        let refs_pk = coerced_project_key.is_some_and(|pk_name| {
+            group_specs.iter().any(|(_, gs)| match gs {
+                QueryGroupSpec::Direct { mv_key_name } => mv_key_name == pk_name,
+                QueryGroupSpec::TimeRollup { .. } => false,
+            }) || where_preds.iter().any(|wp| match wp {
+                MvWherePred::Eq { mv_key_name, .. } | MvWherePred::In { mv_key_name, .. } => {
+                    mv_key_name == pk_name
+                }
+                MvWherePred::TimeRange { .. } => false,
+            })
+        });
+
         // === MATCHED! Atomically re-verify O(1) coverage + snapshot scoped MV rows under ONE lock ===
         let Some((atomic_cand, mv_rows)) = db
             .mv_catalog()
-            .query_span_rewrite_candidate_and_rows_checked(
+            .query_span_rewrite_candidate_and_rows_gated(
                 &def.name,
                 live_span_count,
                 caller_tenant,
                 is_admin,
                 needs_retraction_free,
+                refs_pk,
             )?
         else {
             continue 'cand;
@@ -945,41 +970,23 @@ pub fn try_transparent_mv_rewrite(
             continue 'cand;
         }
 
-        // Guard against `MvGroupKey::Column("project_id")` NULL -> `""` coercion ambiguity:
-        // if this query groups/filters on a `Column("project_id")` key and any live MV row has
-        // `""` (which conflates absent/NULL `project_id` with empty string), fall back safely!
-        let coerced_project_key: Option<&str> = def
-            .group_by_keys
-            .iter()
-            .find(|gk| {
-                matches!(gk, MvGroupKey::Column(c) if c.trim().eq_ignore_ascii_case("project_id"))
+        // Exact check on the copied rows (after the tenant filter) for the callers the atomic
+        // check cannot decide in O(1).
+        if refs_pk
+            && let Some(pk_name) = coerced_project_key
+            && mv_rows.iter().any(|mrow| {
+                let is_live = mrow
+                    .states
+                    .get(uncond_count_alias)
+                    .is_none_or(|st| !matches!(st, AggregateState::Count(c) if c.finalize() == 0));
+                is_live
+                    && matches!(
+                        mrow.group_keys.get(pk_name),
+                        Some(JsonValue::String(s)) if s.is_empty()
+                    )
             })
-            .map(|gk| gk.output_name());
-        if let Some(pk_name) = coerced_project_key {
-            let refs_pk = group_specs.iter().any(|(_, gs)| match gs {
-                QueryGroupSpec::Direct { mv_key_name } => mv_key_name == pk_name,
-                QueryGroupSpec::TimeRollup { .. } => false,
-            }) || where_preds.iter().any(|wp| match wp {
-                MvWherePred::Eq { mv_key_name, .. } | MvWherePred::In { mv_key_name, .. } => {
-                    mv_key_name == pk_name
-                }
-                MvWherePred::TimeRange { .. } => false,
-            });
-            if refs_pk
-                && mv_rows.iter().any(|mrow| {
-                    let is_live = mrow
-                        .states
-                        .get(uncond_count_alias)
-                        .is_none_or(|st| !matches!(st, AggregateState::Count(c) if c.finalize() == 0));
-                    is_live
-                        && matches!(
-                            mrow.group_keys.get(pk_name),
-                            Some(JsonValue::String(s)) if s.is_empty()
-                        )
-                })
-            {
-                continue 'cand;
-            }
+        {
+            continue 'cand;
         }
 
         enum AccSlot {

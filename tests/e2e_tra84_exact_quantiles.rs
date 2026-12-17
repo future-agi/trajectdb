@@ -3,6 +3,10 @@
 //! unbounded local percentiles above 2,048 values per group (including flushed + memtable merge,
 //! two-argument syntax, and `SELECT DISTINCT` row-path parity) instead of degrading to ~1%-error
 //! DDSketch.
+//!
+//! The cross-segment check compares every exact rank and shorthand with `SELECT DISTINCT` and
+//! with a sorted oracle at 3,000 and 50,000 rows, grouped (with a forced spill and a one-row
+//! control group) and ungrouped. Set `TRA84_FULL=1` to add a 1,000,000-row run.
 
 use trajectdb::codec::json::JsonValue;
 use trajectdb::engine::{DbConfig, TrajectDb};
@@ -96,4 +100,173 @@ fn test_tra84_exact_quantiles_and_percentiles_above_2048_rows() {
     assert_eq!(grp.rows[0][3].as_f64().unwrap().to_bits(), 4_951_000_000.0_f64.to_bits());
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+const LEVELS: [f64; 5] = [0.01, 0.5, 0.9, 0.99, 0.999];
+const SHORTHANDS: [(&str, f64); 7] = [
+    ("p25", 25.0),
+    ("p50", 50.0),
+    ("p75", 75.0),
+    ("p90", 90.0),
+    ("p95", 95.0),
+    ("p99", 99.0),
+    ("median", 50.0),
+];
+
+fn check_exact_quantiles_across_segments(n: u64) {
+    // Clean up large generated fixtures even on an assertion failure.
+    struct Fixture(std::path::PathBuf);
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let dir = Fixture(make_temp_dir("distinct"));
+    let mut cfg = DbConfig::new(&dir.0);
+    cfg.enable_query_cache = false;
+    cfg.disable_inmem_secondary_indexes = true;
+    cfg.auto_cost_estimation = false;
+    cfg.auto_sketch_embeddings = false;
+    cfg.span_memtable_flush_rows = 65_536;
+    cfg.max_query_memory_bytes = 2 * 1024 * 1024 * 1024;
+    cfg.max_query_ms = None;
+    cfg.query_spill_threshold_bytes = Some(4096);
+    let db = TrajectDb::open(cfg).unwrap();
+    let sample = |k| {
+        let mut span = make_span(k);
+        span.trace_id = TraceId([1; 16]);
+        span.model = "sample".into();
+        span.end_ns = span.start_ns + k * 1000;
+        span
+    };
+    let batch = if n < 4000 { 1000 } else { 40_000 };
+    for start in (1..n).step_by(batch) {
+        let end = (start + batch as u64).min(n);
+        db.ingest_spans((start..end).map(sample).collect()).unwrap();
+        db.flush().unwrap();
+    }
+    let mut singleton = sample(n + 1);
+    singleton.model = "control".into();
+    singleton.end_ns = singleton.start_ns + 17;
+    db.ingest_spans(vec![sample(n), singleton]).unwrap();
+    let stats = db.stats().unwrap();
+    assert!(stats.columnar_segments >= 2);
+    assert_eq!(stats.memtable_spans, 2);
+    eprintln!(
+        "n={n} segments={} memtable={}",
+        stats.columnar_segments, stats.memtable_spans
+    );
+
+    // Put a hybrid leaf first to expose accidental sharing with an exact leaf.
+    let mut projections = vec![
+        "count(*) AS n".to_owned(),
+        "quantile(0.99)(duration_ns) AS approx".into(),
+    ];
+    for (i, p) in LEVELS.iter().enumerate() {
+        projections.push(format!("quantileExact({p})(duration_ns) AS param_{i}"));
+        projections.push(format!("quantileExact({p}, duration_ns) AS direct_{i}"));
+    }
+    projections.push("quantilesExact(0.01,0.5,0.9,0.99,0.999)(duration_ns) AS qs".into());
+    for (name, _) in SHORTHANDS {
+        projections.push(format!("{name}(duration_ns) AS {name}_value"));
+    }
+    let columns = projections.join(", ");
+
+    // ClickHouse exact ranks select an observed value. Shorthands interpolate.
+    // Compute both from a sorted oracle independent of the selection kernels.
+    let mut sorted: Vec<f64> = (1..=n).rev().map(|k| (k * 1000) as f64).collect();
+    sorted.sort_unstable_by(f64::total_cmp);
+    let exact = LEVELS.map(|p| sorted[((p * n as f64).floor() as usize).min(sorted.len() - 1)]);
+    let interpolated = SHORTHANDS.map(|(_, pct)| {
+        let r = pct / 100. * (sorted.len() - 1) as f64;
+        let f = r - r.floor();
+        let want = sorted[r.floor() as usize] * (1. - f) + sorted[r.ceil() as usize] * f;
+        assert_eq!(
+            want.to_bits(),
+            trajectdb::eval::stats::percentile(&sorted, pct).to_bits()
+        );
+        want
+    });
+    for grouped in [false, true] {
+        let run = |distinct: bool| {
+            // Materialize only the two required columns for the large row oracle.
+            let (prefix, source) = match (distinct, n) {
+                (true, 1_000_000) => (
+                    "WITH samples AS (SELECT duration_ns, model FROM spans) SELECT DISTINCT",
+                    "samples",
+                ),
+                (true, _) => ("SELECT DISTINCT", "spans"),
+                (false, _) => ("SELECT", "spans"),
+            };
+            let sql = if grouped {
+                format!("{prefix} {columns}, model FROM {source} GROUP BY model")
+            } else {
+                format!("{prefix} {columns} FROM {source} WHERE model = 'sample'")
+            };
+            let mut result = db
+                .query(&sql)
+                .unwrap_or_else(|e| panic!("n={n}, {sql}: {e}"));
+            eprintln!(
+                "n={n} grouped={grouped} distinct={distinct} scanned={} rows={} elapsed_ms={:.2}",
+                result.segments_scanned,
+                result.rows.len(),
+                result.elapsed_ms
+            );
+            // The outer query of the CTE form reads materialized rows, not segments.
+            if source == "spans" {
+                assert!(result.segments_scanned >= 2, "{sql}");
+            }
+            assert_eq!(result.rows.len(), if grouped { 2 } else { 1 });
+            if grouped {
+                result
+                    .rows
+                    .sort_by(|a, b| a[20].as_str().cmp(&b[20].as_str()));
+                assert_eq!(result.rows[0][20].as_str(), Some("control"));
+                assert_eq!(result.rows[1][20].as_str(), Some("sample"));
+            }
+            for (index, row) in result.rows.iter_mut().enumerate() {
+                let control = grouped && index == 0;
+                assert_eq!(row[0], JsonValue::Int(if control { 1 } else { n as i64 }));
+                let check = |cell: &JsonValue, expected: f64| {
+                    let want = if control { 17. } else { expected };
+                    assert_eq!(
+                        cell.as_f64().unwrap().to_bits(),
+                        want.to_bits(),
+                        "n={n}, {sql}: {cell:?} vs {want}"
+                    );
+                };
+                let plural = row[12].as_array().unwrap();
+                assert_eq!(plural.len(), LEVELS.len());
+                for (i, value) in exact.iter().enumerate() {
+                    check(&row[2 + 2 * i], *value);
+                    check(&row[3 + 2 * i], *value);
+                    check(&plural[i], *value);
+                }
+                for (cell, expected) in row[13..20].iter().zip(interpolated) {
+                    check(cell, expected);
+                }
+                // The approximate control has different semantics on the two paths.
+                row.remove(1);
+            }
+            result.rows
+        };
+        assert_eq!(run(false), run(true), "n={n} grouped={grouped}");
+    }
+    assert!(dir.0.join(".spill").is_dir(), "grouped spill did not run");
+    assert_eq!(db.stats().unwrap().query_cache_hits, 0);
+}
+
+#[test]
+fn exact_quantiles_and_shorthands_match_distinct_across_segments() {
+    // Set TRA84_FULL=1 to add the one-million-row run. Its SELECT DISTINCT
+    // reference materializes every row.
+    let full = std::env::var_os("TRA84_FULL").is_some();
+    let sizes: &[u64] = if full {
+        &[3000, 50_000, 1_000_000]
+    } else {
+        &[3000, 50_000]
+    };
+    for &n in sizes {
+        check_exact_quantiles_across_segments(n);
+    }
 }

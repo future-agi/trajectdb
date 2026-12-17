@@ -9,10 +9,13 @@ use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
-use std::sync::Arc;
+use std::sync::{Arc, Barrier};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use trajectdb::cluster::coordinator::{
+    CoordinatorConfig, parse_shard_spec, spawn_coordinator_with_config,
+};
 use trajectdb::cluster::multi_raft::{
     MultiRaftClusterNode, MultiRaftNodeConfig, ShardLeaderRouter, ShardReplicaEndpoint,
 };
@@ -949,6 +952,182 @@ fn test_tra197_op_id_receipts_survive_install_snapshot_catchup() {
         );
     }
 
+    for n in &nodes {
+        n.stop();
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// TRA-197: while a keyed direct Multi-Raft custom insert is still being proposed, the
+/// coordinator answers a second request with the same `Idempotency-Key` with 409 and
+/// `Retry-After: 1` instead of proposing the batch a second time.
+///
+/// Every replica delays its next propose by 2 s, longer than the router's first-round attempt
+/// (800 ms cap plus 500 ms of I/O slack). The request that registers the key first therefore
+/// times out on all three replicas before its second round commits, so it stays in flight for
+/// several seconds. Both requests start together; whichever registers second gets the 409.
+#[test]
+fn test_tra197_coordinator_409_retry_after_for_overlapping_same_key_insert() {
+    let dir = make_temp_dir("inflight_409");
+    let mut dbs: Vec<Arc<TrajectDb>> = Vec::new();
+    let mut nodes = Vec::new();
+
+    for i in 1..=3u64 {
+        let mut cfg = MultiRaftNodeConfig::new(i, "127.0.0.1:0", dir.join(format!("mr_{i}")));
+        cfg.heartbeat_ms = 25;
+        cfg.election_timeout_ms = 140;
+        cfg.snapshot_threshold = 4096;
+        nodes.push(MultiRaftClusterNode::spawn(cfg).expect("spawn raft node"));
+    }
+    for (idx, node) in nodes.iter().enumerate() {
+        let nid = (idx + 1) as u64;
+        let db = Arc::new(
+            TrajectDb::open(DbConfig::new(dir.join(format!("db_{nid}")))).expect("open node db"),
+        );
+        dbs.push(db.clone());
+        let peers: HashMap<u64, String> = nodes
+            .iter()
+            .filter(|n| n.node_id() != nid)
+            .map(|n| (n.node_id(), n.addr().to_string()))
+            .collect();
+        node.add_shard(0, peers, db, None).expect("add shard 0");
+    }
+
+    let mut topology: HashMap<u32, Vec<ShardReplicaEndpoint>> = HashMap::new();
+    topology.insert(
+        0,
+        nodes
+            .iter()
+            .map(|n| ShardReplicaEndpoint {
+                node_id: n.node_id(),
+                shard_id: 0,
+                raft_addr: n.addr().to_string(),
+                http_addr: n.addr().to_string(),
+            })
+            .collect(),
+    );
+    let router = Arc::new(ShardLeaderRouter::with_replicas(topology, None, "localhost"));
+
+    wait_until(Duration::from_secs(10), "3-node leader elected", || {
+        nodes.iter().any(|n| {
+            n.shard_status(0)
+                .is_ok_and(|s| s.role == RaftRole::Leader && s.commit_index >= 1)
+        })
+    });
+
+    router
+        .propose_ddl_quorum(
+            0,
+            "CREATE TABLE delivery_log (batch_id UInt64) ENGINE = MergeTree() ORDER BY batch_id"
+                .into(),
+            None,
+            Duration::from_secs(5),
+        )
+        .expect("create delivery_log");
+    let count_sql = |db: &Arc<TrajectDb>, sql: &str| -> Option<i64> {
+        db.query(sql)
+            .ok()
+            .and_then(|r| r.rows.first().and_then(|row| row.first()).and_then(|v| v.as_i64()))
+    };
+    wait_until(Duration::from_secs(10), "all replicas have delivery_log", || {
+        dbs.iter()
+            .all(|db| count_sql(db, "SELECT count() AS cnt FROM delivery_log") == Some(0))
+    });
+
+    let ring = parse_shard_spec(&format!("0=http://{}", nodes[0].addr())).expect("shard ring");
+    let coord = spawn_coordinator_with_config(
+        ring,
+        CoordinatorConfig::new("127.0.0.1:0").with_multi_raft_router(Arc::clone(&router)),
+    )
+    .expect("spawn coordinator");
+    let coord_addr = coord.addr.clone();
+
+    // Armed only now: any propose, including the CREATE TABLE above, consumes the one-shot delay.
+    for n in &nodes {
+        n.set_test_delay_next_propose_ms(2_000);
+    }
+
+    let insert_path = "/?query=INSERT%20INTO%20delivery_log%20FORMAT%20JSONEachRow";
+    let start = Arc::new(Barrier::new(2));
+    let posts: Vec<_> = (0..2)
+        .map(|_| {
+            let addr = coord_addr.clone();
+            let start = Arc::clone(&start);
+            thread::spawn(move || {
+                start.wait();
+                http_request_with_headers(
+                    &addr,
+                    "POST",
+                    insert_path,
+                    &[("Idempotency-Key", "delivery-409")],
+                    Some(br#"{"batch_id":409}"#),
+                )
+            })
+        })
+        .collect();
+    let mut responses: Vec<HttpTestResponse> = posts
+        .into_iter()
+        .map(|h| {
+            h.join()
+                .expect("POST thread panicked")
+                .expect("overlapping keyed POST")
+        })
+        .collect();
+    responses.sort_by_key(|(code, _, _)| *code);
+    let (ok_code, ok_hdrs, ok_body) = &responses[0];
+    let (busy_code, busy_hdrs, busy_body) = &responses[1];
+
+    assert_eq!(
+        *busy_code,
+        409,
+        "the overlapping request with the same key must get 409, got {busy_code}: {}",
+        String::from_utf8_lossy(busy_body)
+    );
+    assert_eq!(header_value(busy_hdrs, "Retry-After"), Some("1"));
+    assert!(
+        String::from_utf8_lossy(busy_body).contains("already in flight"),
+        "409 body: {}",
+        String::from_utf8_lossy(busy_body)
+    );
+    assert_eq!(
+        *ok_code,
+        200,
+        "the request that registered the key first must commit: {}",
+        String::from_utf8_lossy(ok_body)
+    );
+    assert_eq!(String::from_utf8_lossy(ok_body).trim(), "OK 1");
+    assert!(
+        header_value(ok_hdrs, "X-Idempotency-Replayed").is_none(),
+        "the first write of the key is not a replay"
+    );
+
+    // Every delay was consumed by the first request's first round; clear them anyway so the
+    // retry below takes no ambiguous attempt.
+    for n in &nodes {
+        n.set_test_delay_next_propose_ms(0);
+    }
+
+    // The finished request released the key: a retry now replays instead of getting 409.
+    let (c3, h3, b3) = http_request_with_headers(
+        &coord_addr,
+        "POST",
+        insert_path,
+        &[("Idempotency-Key", "delivery-409")],
+        Some(br#"{"batch_id":409}"#),
+    )
+    .expect("retry after completion");
+    assert_eq!(c3, 200, "retry after completion: {}", String::from_utf8_lossy(&b3));
+    assert_eq!(String::from_utf8_lossy(&b3).trim(), "OK 1");
+    assert_eq!(header_value(&h3, "X-Idempotency-Replayed"), Some("true"));
+
+    let batch_sql = "SELECT count() AS cnt FROM delivery_log WHERE batch_id = 409";
+    wait_until(
+        Duration::from_secs(10),
+        "every replica holds batch 409 exactly once",
+        || dbs.iter().all(|db| count_sql(db, batch_sql) == Some(1)),
+    );
+
+    drop(coord);
     for n in &nodes {
         n.stop();
     }

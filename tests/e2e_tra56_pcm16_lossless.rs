@@ -166,6 +166,80 @@ fn tra56_pcm16_48khz_stereo_is_bit_exact() {
 }
 
 #[test]
+fn tra56_quiet_samples_survive_reopen_and_window_clipping() -> trajectdb::Result<()> {
+    let dir = unique_dir("reopen");
+    let db = TrajectDb::open(DbConfig::new(&dir))?;
+    let mut tracks = Vec::new();
+    for (name, sr, ch) in [("mono", 16_000, 1), ("stereo", 48_000, 2)] {
+        db.create_media_track(make_pcm16_track(name, TraceId::new_random(), sr, ch))?;
+        let quiet = make_quiet_input_a(sr, ch);
+        let mixed = make_mixed_input_b(sr, ch);
+        let bytes_per_ms = sr as usize / 1000 * ch as usize * 2;
+        let mut last_bit = vec![0u8; bytes_per_ms * 40];
+        // A one-bit signal in the final channel of the last sample is still audio.
+        let end = last_bit.len();
+        last_bit[end - 2] = 1;
+        let zero = vec![0u8; bytes_per_ms * 20];
+        for (start, end, pcm) in [
+            (0, 1000, &quiet),
+            (1000, 2000, &mixed),
+            (2000, 2040, &last_bit),
+            (2040, 2060, &zero),
+        ] {
+            db.append_media_chunk(name, start, end, pcm, None, None)?;
+        }
+        tracks.push((name, bytes_per_ms, [quiet, mixed, last_bit, zero]));
+    }
+    db.flush()?;
+    drop(db);
+    let db = TrajectDb::open(DbConfig::new(&dir))?;
+    let mut failures = Vec::new();
+    for (name, bytes_per_ms, chunks) in tracks {
+        let (track, raw) = db.slice_media_track_raw(name, 0, 2060)?;
+        assert_eq!(raw.len(), chunks.len());
+        let expected = chunks.concat();
+        let wav = db.slice_media_track_wav(name, 0, 2060)?;
+        let diff = |a: &[u8], b: &[u8]| {
+            a.len().abs_diff(b.len()) + a.iter().zip(b).filter(|(x, y)| x != y).count()
+        };
+        let mismatches: Vec<_> = raw
+            .iter()
+            .zip(&chunks)
+            .map(|((_, data), wanted)| diff(data, wanted))
+            .collect();
+        let full = diff(&wav[44..], &expected);
+        let mut clips = 0;
+        for (start, end) in [(990, 1010), (1490, 1510), (2039, 2041)] {
+            let wav = db.slice_media_track_wav(name, start, end)?;
+            clips += diff(
+                &wav[44..],
+                &expected[start as usize * bytes_per_ms..end as usize * bytes_per_ms],
+            );
+        }
+        println!(
+            "{name} differing bytes per raw chunk {mismatches:?}, full WAV {full}, clipped WAVs {clips}"
+        );
+        assert_eq!(raw[3].0.encoding, ChunkEncoding::SilenceDtx);
+        assert_eq!(raw[3].0.stored_bytes, 0);
+        // Voice activity marks the quiet, last-bit and zero chunks as silence after reopen,
+        // while the track counter only counts the payload-free digital-zero chunk.
+        let vad: Vec<bool> = raw.iter().map(|(chunk, _)| chunk.is_silence).collect();
+        assert_eq!(vad, [true, false, true, true]);
+        assert_eq!(track.silence_chunks, 1);
+        if mismatches.iter().any(|&n| n > 0) || full > 0 || clips > 0 {
+            failures.push(name);
+        }
+    }
+    drop(db);
+    fs::remove_dir_all(dir)?;
+    assert!(
+        failures.is_empty(),
+        "PCM16 mismatches after reopen: {failures:?}"
+    );
+    Ok(())
+}
+
+#[test]
 fn tra56_partial_sample_remains_visible_to_raw_storage() -> trajectdb::Result<()> {
     let dir = unique_dir("partial");
     let db = TrajectDb::open(DbConfig::new(&dir))?;

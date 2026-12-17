@@ -352,6 +352,34 @@ fn numeric_text_subquery_membership_matches_dml() -> Result<()> {
 }
 
 #[test]
+fn numeric_text_subquery_membership_matches_declared_dml_columns() -> Result<()> {
+    with_db(|db| {
+        db.query("CREATE TABLE choices (key String) ENGINE=MergeTree ORDER BY key")?;
+        db.query("INSERT INTO choices VALUES ('500.0')")?;
+        db.query("CREATE TABLE num_choices (n Int64) ENGINE=MergeTree ORDER BY n")?;
+        db.query("INSERT INTO num_choices VALUES (500)")?;
+        db.query("CREATE TABLE typed_events (id Int64, amount Int64, label String, marker String) ENGINE=MergeTree ORDER BY id")?;
+        db.query("INSERT INTO typed_events VALUES (1,500,'500','old'),(2,501,'500.0','old'),(3,7,'501','old')")?;
+        // A declared Int64 column against a String subquery: 500 matches '500.0' numerically.
+        db.query("UPDATE typed_events SET marker='str_hit' WHERE amount IN (SELECT key FROM choices)")?;
+        ints(
+            db,
+            "SELECT id FROM typed_events WHERE marker='str_hit' ORDER BY 1",
+            &[1],
+        )?;
+        // A declared String column against an Int64 subquery: '500' and '500.0' match 500.
+        db.query("UPDATE typed_events SET marker='num_hit' WHERE label IN (SELECT n FROM num_choices)")?;
+        ints(
+            db,
+            "SELECT id FROM typed_events WHERE marker='num_hit' ORDER BY 1",
+            &[1, 2],
+        )?;
+        db.query("DELETE FROM typed_events WHERE amount IN (SELECT key FROM choices)")?;
+        ints(db, "SELECT id FROM typed_events ORDER BY 1", &[2, 3])
+    })
+}
+
+#[test]
 fn wide_int_predicates_bypass_f64_expr_vm() -> Result<()> {
     with_db(|db| {
         db.query("CREATE TABLE wide_values (id Int64, k Int64) ENGINE=MergeTree ORDER BY id")?;

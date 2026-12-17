@@ -79,11 +79,13 @@ jobs:
   ci-gate:
     name: Publish Quality Gate (Clippy & Full Tests)
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    # Same test step as ci.yml (full nextest suite with live PostgreSQL).
+    timeout-minutes: 150
     env:
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_PROFILE_TEST_DEBUG: "0"
       CARGO_INCREMENTAL: "0"
+      RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
     steps:
       - name: Free runner disk space
         run: |
@@ -94,8 +96,33 @@ jobs:
         with:
           components: clippy, rustfmt
       - uses: Swatinem/rust-cache@v2
-      - name: Install PostgreSQL client (for live psql TLS tests)
-        run: sudo apt-get update && sudo apt-get install -y postgresql-client
+      - name: Add swap for the test build
+        # Same as ci.yml: the runner (about 7.7 GiB RAM) runs out of memory compiling the
+        # crate in test mode without extra swap.
+        run: |
+          sudo swapoff -a || true
+          sudo fallocate -l 8G /mnt/tdb-swapfile
+          sudo chmod 600 /mnt/tdb-swapfile
+          sudo mkswap /mnt/tdb-swapfile
+          sudo swapon /mnt/tdb-swapfile
+          free -h
+          df -h /
+      - name: Install PostgreSQL 17 server & client and lld linker
+        # Same as ci.yml: the live CDC tests start their own PostgreSQL with initdb and
+        # pg_ctl, so the publish gate needs the server, not only the client.
+        run: |
+          sudo apt-get update && sudo apt-get install -y postgresql-common
+          sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
+          sudo apt-get install -y postgresql-17 postgresql-client-17 lld
+          sudo systemctl stop postgresql || true
+          PG_BIN=/usr/lib/postgresql/17/bin
+          echo "$PG_BIN" >> "$GITHUB_PATH"
+          echo "PG_BIN_DIR=$PG_BIN" >> "$GITHUB_ENV"
+          "$PG_BIN/postgres" --version
+          "$PG_BIN/initdb" --version
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
       - uses: astral-sh/setup-uv@v7
       - name: Pre-warm clickhouse-driver + lz4 + clickhouse-cityhash
         run: uv run --with clickhouse-driver --with lz4 --with clickhouse-cityhash python3 -c "import clickhouse_driver, lz4, clickhouse_cityhash"
@@ -104,7 +131,13 @@ jobs:
       - name: Clippy (-D warnings)
         run: cargo clippy --locked --all-targets -- -D warnings
       - name: Full Test Suite (Unit + DST + Fuzz + E2E)
-        run: cargo test --locked --all-targets
+        # Same command and environment as ci.yml, so a publish passes exactly what CI passes.
+        env:
+          TDB_REQUIRE_LIVE_PG: "1"
+          CARGO_BUILD_JOBS: "2"
+        run: cargo nextest run --locked --all-targets --no-fail-fast
+      - name: Rust Doctests
+        run: cargo test --locked --doc
 
   publish-private-python:
     name: Private Python SDK (Wheel/SDist + Fail-Closed Private PyPI)

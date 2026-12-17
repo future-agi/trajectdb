@@ -615,7 +615,7 @@ pub fn write_parquet_file(
     if let Some(parent) = dst.parent()
         && !parent.as_os_str().is_empty()
     {
-        File::open(parent)?.sync_all()?;
+        crate::storage::kernel_io::sync_dir(parent)?;
     }
     Ok(ParquetWriteReport {
         path: dst.to_string_lossy().into_owned(),

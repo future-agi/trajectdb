@@ -1,6 +1,6 @@
 # SearchBench 1,000,000,000-Row (1B) Object-Storage Scorecard: TrajectDB (GCP GCS) vs Datadog BYOC, ClickHouse, OpenSearch & DuckDB (`hippo-20261105`, AWS S3)
 
-> **V2 Update Available:** See **[SCORECARD_1B_GCP_V2_INVENTIONS.md](SCORECARD_1B_GCP_V2_INVENTIONS.md)** ([gcp_1b_gcs_v2_inventions_c4a_standard_16.json](gcp_1b_gcs_v2_inventions_c4a_standard_16.json)) for the live 1B GCS follow-up featuring all 4 new architectural inventions + 5 weak-spot fixes (**`120.85 ms` Cold / `75.31 ms` Hot** 57-shared = **`4.26× / 4.57×` faster than Datadog BYOC**, **`11.12× / 12.01×` faster than ClickHouse**, **70/70 Cold sweep vs ClickHouse**, **`6.11×` faster Self-Joins**, and **92/92 bit-for-bit parity**). This document preserves the V1 1B GCS baseline verbatim.
+> **V2 Update Available:** See **[SCORECARD_1B_GCP_V2_INVENTIONS.md](SCORECARD_1B_GCP_V2_INVENTIONS.md)** ([gcp_1b_gcs_v2_inventions_c4a_standard_16.json](gcp_1b_gcs_v2_inventions_c4a_standard_16.json)) for the live 1B GCS follow-up featuring all 4 new architectural inventions + 5 weak-spot fixes (**`120.85 ms` Cold / `75.31 ms` Hot** 57-shared = **`4.26× / 4.57×` faster than Datadog BYOC**, **`11.12× / 12.01×` faster than ClickHouse**, **70/70 Cold sweep vs ClickHouse**, **`6.11×` faster Self-Joins**, and **92/92 results identical to this V1 run**, a self-consistency check: both 1B runs are `NO_ORACLE`, and the external oracle is at 1M only). This document preserves the V1 1B GCS baseline; Section 4 and the Supported column state what was and was not checked.
 
 > **100% Real 1B Object-Storage Measurement (Zero Extrapolation, Zero Data Block Cache, Zero Query Cache):**
 > - **TrajectDB:** Measured live on **`c4a-standard-16` (16 vCPU ARM Neoverse-V2, 64 GiB RAM / 62 GiB usable, `europe-west3`)** against same-region **Google Cloud Storage (`gs://<gcs-bucket>/searchbench_1b`, `STANDARD`, `EUROPE-WEST3`)** over the full **1,000,000,000-row** upstream ClickHouse `otel_logs` Parquet dataset (`64` time-ordered, `(ServiceName, Timestamp)`-sorted `.ctseg` + `.c8.ctidx` segments = **`35.584 GiB`** exact `gcloud storage du -s`).
@@ -26,7 +26,7 @@
 
 | Engine | Layout & Stored Size (B/row) | Load Wall Time | Supported | 57-Shared Cold gm *(+mount)* | 57-Shared Hot gm | All-Supported Cold *(+mount)* / Hot gm | 57-Shared Cold GETs / GiB | 57-Shared Hot GETs / GiB |
 |---|---|---:|---:|---:|---:|---:|---:|---:|
-| **TrajectDB (1B GCS)** | **64 segs · `35.58 GiB`** (`23.60` `.ctseg` + `11.99` `.ctidx`; **`38.21 B/row`**) | `2,646 s` *(equiv 64-seg @ 7 workers; `2,867 s` incl. canary)* | **92/92** (`70/70` DuckDB exact) | **`159.2 ms`** *(604.0 ms)* | **`111.0 ms`** | **`297.5` *(817.3)* `/ 210.3 ms`** *(all 92)* | **`12,662` / `6.14 GiB`** *(+mount: `38,312` / `7.15 GiB`)* | **`12,025` / `6.14 GiB`** |
+| **TrajectDB (1B GCS)** | **64 segs · `35.58 GiB`** (`23.60` `.ctseg` + `11.99` `.ctidx`; **`38.21 B/row`**) | `2,646 s` *(equiv 64-seg @ 7 workers; `2,867 s` incl. canary)* | **92/92** (1B status `NO_ORACLE`; external oracle at 1M only: `70` DuckDB 2.0.1 + `22` Python) | **`159.2 ms`** *(604.0 ms)* | **`111.0 ms`** | **`297.5` *(817.3)* `/ 210.3 ms`** *(all 92)* | **`12,662` / `6.14 GiB`** *(+mount: `38,312` / `7.15 GiB`)* | **`12,025` / `6.14 GiB`** |
 | Datadog BYOC 0.1.36 (`hippo`, S3) | 64 splits · `42.1 GiB` (`45.2 B/row`) | 2,364 s | 77/92 | 515.2 ms | 344.4 ms | 588.3 / 423.0 ms *(77)* | 26,384 / 35.36 GiB | 22,735 / 34.58 GiB |
 | ClickHouse 26.10 (`hippo`, S3) | 61 parts · `58.1 GiB` (`62.4 B/row`) | 1,288 s | 70/92 | 1343.4 ms | 904.1 ms | 1747.9 / 1230.1 ms *(70)* | 64,111 / 47.74 GiB | 53,791 / 47.46 GiB |
 | OpenSearch 3.8 (`hippo`, S3) | 16 shards × 1 seg · `80.0 GiB` (`85.9 B/row`) | 8,847 s | 83/92 | 6089.5 ms | 265.6 ms\* | 6947.8 / 216.0 ms\* *(83)* | 10,596 / 82.78 GiB | 0 / 0.00 GiB |
@@ -40,7 +40,7 @@
 ### 1c. Headline Speedups & Efficiency Multipliers (TrajectDB 1B GCS vs Published 1B S3 Engines)
 
 - **vs Datadog BYOC 0.1.36 (57-shared):** **`3.24×` faster Cold** (`159.2` vs `515.2 ms`), **`3.10×` faster Hot** (`111.0` vs `344.4 ms`; `3.05×` vs `338 ms` README), **`15.5%` smaller storage** (`35.58` vs `42.1 GiB`), **`5.76×` less Cold bytes read** (`6.14` vs `35.36 GiB` query-only; **`4.95×` less** even including 57 full cold mounts = `7.15 GiB`), **`2.08×` fewer Cold query GETs** (`12,662` vs `26,384`).
-- **vs Datadog BYOC 0.1.36 (all 77 Datadog-supported queries):** **`2.64×` faster Cold** (`222.8` vs `588.3 ms`), **`2.74×` faster Hot** (`154.6` vs `423.0 ms`), winning **58/77 Cold** and **55/77 Hot** head-to-head and winning **5/5 query groups** that Datadog supports (plus answering all 9 Self-Join queries, Q22–Q24 fuzzy, Q59 fuzzy group-by, and Q48–Q49 fuzzy BM25 that Datadog cannot run!).
+- **vs Datadog BYOC 0.1.36 (all 77 Datadog-supported queries):** **`2.64×` faster Cold** (`222.8` vs `588.3 ms`), **`2.74×` faster Hot** (`154.6` vs `423.0 ms`), faster on **58/77 Cold** and **55/77 Hot** against this published reference (different hardware and cloud, not a same-VM run) and faster on **5/5 query groups** that Datadog supports (plus answering all 9 Self-Join queries, Q22–Q24 fuzzy, Q59 fuzzy group-by, and Q48–Q49 fuzzy BM25 that Datadog cannot run!).
 - **vs ClickHouse 26.10 (57-shared):** **`8.44×` faster Cold** (`159.2` vs `1343.4 ms`), **`8.15×` faster Hot** (`111.0` vs `904.1 ms`), **`38.8%` smaller storage** (`35.58` vs `58.1 GiB`), **`7.78×` less Cold bytes read** (`6.14` vs `47.74 GiB`), **`5.06×` fewer Cold query GETs** (`12,662` vs `64,111`).
 - **vs OpenSearch 3.8 (57-shared):** **`38.26×` faster Cold** (`159.2` vs `6089.5 ms`), **`2.39×` faster Hot** even against OpenSearch's local-SSD file cache (`111.0` vs `265.6 ms`), **`55.5%` smaller storage** (`35.58` vs `80.0 GiB`), **`13.49×` less Cold bytes read** (`6.14` vs `82.80 GiB`).
 - **vs DuckDB 2.0 (57-shared):** **`48.81×` faster Cold** (`159.2` vs `7768.7 ms`), **`60.23×` faster Hot** (`111.0` vs `6683.3 ms`), **`54.2×` less Cold bytes read** (`6.14` vs `333.0 GiB`), **`31.7×` fewer Cold GETs** (`12,662` vs `401,572`).
@@ -89,24 +89,24 @@
 
 ---
 
-## 4. Exact 1,000,000,000-Row Result Parity Verification (DuckDB 2.0.1 Ground Truth)
+## 4. 1,000,000,000-Row Result Checks (1B Status `NO_ORACLE`; External Oracle at 1M Only)
 
-Every single DuckDB-supported query in the 92-query suite (**70/70 queries**) was independently verified on the exact same **1,000,000,000-row** upstream `part_000.parquet` file using **DuckDB 2.0.1** with upstream `duckdb-parquet/macros.sql` & `duckdb-parquet/queries.sql` (plus exact pigeonhole-prefiltered Damerau-Levenshtein for `Q22–Q24` & `Q59`).
+The committed external oracle for this 92-query suite is at **1M rows**: [oracle_1m.json](oracle_1m.json) holds `70` DuckDB 2.0.1 results and `22` Python exact-oracle results (`Q13`, `Q33–Q53`). The **1,000,000,000-row** results below have no committed oracle.
 
-**Evidence status:** neither the DuckDB 1B output nor a 1B oracle file is committed, and every per-query `status` in [gcp_1b_gcs_c4a_standard_16.json](gcp_1b_gcs_c4a_standard_16.json) is `NO_ORACLE` (the harness ran without `--oracle`). The table below reports the comparison as recorded at the time; it cannot be re-checked from this repository. No independent 1B oracle covered `Q13` or `Q33–Q53`.
+**Evidence status:** neither a DuckDB 1B output nor a 1B oracle file is committed, and every per-query `status` in [gcp_1b_gcs_c4a_standard_16.json](gcp_1b_gcs_c4a_standard_16.json) is `NO_ORACLE` (the harness ran without `--oracle`). The table below lists 1B result values recorded at run time. With no committed 1B oracle they cannot be checked from this repository, so they are not an oracle verification.
 
-| Verification Category | Queries Checked | Result | Exact Proof Details |
+| Verification Category | Queries | 1B Status | Values Recorded at Run Time (no 1B oracle to check them against) |
 |---|---:|---|---|
-| **Total Corpus Rows** | `SELECT count()` | **EXACT_MATCH** | `1,000,000,000 == 1,000,000,000` across 64 GCS segments |
-| **Count — Non-Fuzzy (`Q01–Q12, Q14–Q21, Q25–Q32`)** | **28 / 28** | **100% EXACT_MATCH** | 0 rows off out of 1B (e.g., `Q01=93,638,388`, `Q06=122,221,664`, `Q11=27,865,454`, `Q19=61,454,526`, `Q26=106,522,433`, `Q31=112,760,262`) |
-| **Count — Fuzzy Levenshtein-1/2 (`Q22–Q24`)** | **3 / 3** | **100% EXACT_MATCH** | `Q22=19,520,292`, `Q23=19,520,916`, `Q24=19,520,322` (exact match to DuckDB `damerau_levenshtein`) |
-| **Group-By (`Q54–Q67`)** | **14 / 14** | **100% EXACT_MATCH** | Every group key & exact count matched (incl. all 5 minute-rollups `Q61–Q65` `30/30` buckets & 2-key `Q67` `7/7` buckets) |
-| **Recent ORDERED (`Q68–Q75`)** | **8 / 8** | **100% EXACT_MATCH** | Exact `100/100` rows AND exact `top5_ts_match = True` nanosecond timestamps on all 8 queries |
-| **Recent UNORDERED (`Q76–Q83`)** | **8 / 8** | **100% EXACT_MATCH** | Exact `100/100` rows returned on all 8 queries |
-| **Self-Join `count(DISTINCT a.TraceId)` (`Q84–Q92`)** | **9 / 9** | **100% EXACT_MATCH** | Every distinct TraceId count matched to the exact integer (`Q84=6,857,179`, `Q88=11,746,341`, `Q89=11,199,799`, `Q90=8,690,747`, etc.) |
-| **BM25 Top-100 (`Q33–Q53`)** | **21 / 21** | **100% OK + Unit Parity** | All 21 returned exact `100` rows; `test_bmw_bm25_top_k_exact_parity_to_1e_9` & `test_bmw_multi_tile_lazy_doc_len_fetch` passed |
-| **Proximity (`Q13`)** | **1 / 1** | **Bounds Verified** | `Q13 = 50,654,023` satisfies `Q11 (27,865,454) <= Q13 <= Q03 (50,655,104)` |
-| **TOTAL** | **70/70 DuckDB + 22/22 BM25/Prox** | **`0` Mismatches / `0` Errors** | JSON status is `NO_ORACLE` for all 92; no 1B oracle output is committed, and the 22 BM25/proximity queries were checked only by row count, a 1,500-document unit test or bounds |
+| **Total Corpus Rows** | `SELECT count()` | **NO_ORACLE (1B)** | `1,000,000,000` rows across 64 GCS segments |
+| **Count — Non-Fuzzy (`Q01–Q12, Q14–Q21, Q25–Q32`)** | **28 / 28** | **NO_ORACLE (1B)** | e.g., `Q01=93,638,388`, `Q06=122,221,664`, `Q11=27,865,454`, `Q19=61,454,526`, `Q26=106,522,433`, `Q31=112,760,262` |
+| **Count — Fuzzy Levenshtein-1/2 (`Q22–Q24`)** | **3 / 3** | **NO_ORACLE (1B)** | `Q22=19,520,292`, `Q23=19,520,916`, `Q24=19,520,322` |
+| **Group-By (`Q54–Q67`)** | **14 / 14** | **NO_ORACLE (1B)** | Group keys and counts are in the JSON `group_rows` (e.g., 2-key `Q67` returned `7` groups) |
+| **Recent ORDERED (`Q68–Q75`)** | **8 / 8** | **NO_ORACLE (1B)** | `100` rows each, with nanosecond top-5 timestamps recorded |
+| **Recent UNORDERED (`Q76–Q83`)** | **8 / 8** | **NO_ORACLE (1B)** | `100` rows each |
+| **Self-Join `count(DISTINCT a.TraceId)` (`Q84–Q92`)** | **9 / 9** | **NO_ORACLE (1B)** | e.g., `Q84=6,857,179`, `Q88=11,746,341`, `Q89=11,199,799`, `Q90=8,690,747` |
+| **BM25 Top-100 (`Q33–Q53`)** | **21 / 21** | **NO_ORACLE (1B)** | All 21 returned `100` rows; the unit tests `test_bmw_bm25_top_k_exact_parity_to_1e_9` & `test_bmw_multi_tile_lazy_doc_len_fetch` passed (unit-test corpora of 1,500 and 34,000 documents, not 1B) |
+| **Proximity (`Q13`)** | **1 / 1** | **NO_ORACLE (1B)** | `Q13 = 50,654,023` satisfies the bound `Q11 (27,865,454) <= Q13 <= Q03 (50,655,104)` |
+| **TOTAL** | **92 / 92 executed** | **NO_ORACLE (1B)** | JSON status is `NO_ORACLE` for all 92 and no 1B oracle output is committed. External oracle at 1M only: `70` DuckDB 2.0.1 + `22` Python exact oracle ([oracle_1m.json](oracle_1m.json)) |
 
 ---
 
@@ -115,7 +115,7 @@ Every single DuckDB-supported query in the 92-query suite (**70/70 queries**) wa
 Reporting every slower query and every production bottleneck uncovered during the live 1B GCS run:
 
 ### 5a. Queries Where Datadog BYOC (1B S3) or ClickHouse (1B S3) Beat TrajectDB (1B GCS)
-- **Head-to-head vs Datadog BYOC (`77` shared queries):** TrajectDB won **58/77 Cold** and **55/77 Hot**. Queries where TrajectDB was slower Cold than Datadog BYOC (`19/77`):
+- **Vs the published Datadog BYOC reference (`77` shared queries; AWS `m8gd.4xlarge` + S3, different hardware and cloud):** TrajectDB was faster on **58/77 Cold** and **55/77 Hot**. Queries where TrajectDB was slower Cold than Datadog BYOC (`19/77`):
   1. **`Q52` (`error AND NOT cache` BM25 Top-100):** `4,358.6 ms` cold / `3,572.3 ms` hot vs Datadog `1,125.0 / 988.2 ms` (`3.87×` slower cold) — caused by evaluating the negated `NOT hasToken(Body, 'cache')` filter across 64 segments alongside BM25 scoring (`7,114` `.ctidx` GETs).
   2. **Non-minute Group-By (`Q54–Q57, Q60, Q66, Q67`):** `358–810 ms` vs Datadog `223–408 ms` (`1.17×–2.96×` slower cold, `1.18×–4.08×` slower hot). TrajectDB reads compressed `SeverityText`/`ScopeName` `.ctseg` blocks (`200–370 MiB`) across 64 segments, whereas Datadog reads compact bitpacked fast fields. Conversely, on **minute-rollup Group-By (`Q61–Q65`)**, TrajectDB's `.ctidx` Minute-Run index executes with **`0` `.ctseg` GETs** in **`67–222 ms`**, winning the overall Group-By group **`1.73×` Cold / `1.28×` Hot**.
   3. **High-frequency 4-token Phrase counts (`Q11, Q14, Q15`, plus `Q13` proximity):** `616–1,098 ms` vs Datadog `321–545 ms` (`1.88×–2.44×` slower cold) — reading `424–471 MiB` of Section 5 position streams across 64 segments.

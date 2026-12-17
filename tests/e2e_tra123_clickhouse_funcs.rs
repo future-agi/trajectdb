@@ -63,6 +63,43 @@ fn http_sql(addr: &str, sql: &str) -> (u16, String) {
     (status, body_out)
 }
 
+/// ClickHouse HTTP interface: `POST /` with the SQL as the body. Returns the status and the
+/// response body, de-chunked when the server uses chunked transfer encoding.
+fn ch_http_post(addr: &str, sql: &str) -> (u16, String) {
+    let mut s = TcpStream::connect(addr).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let req = format!(
+        "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sql}",
+        sql.len()
+    );
+    s.write_all(req.as_bytes()).unwrap();
+    let mut raw = String::new();
+    s.read_to_string(&mut raw).unwrap();
+    let (head, body) = raw.split_once("\r\n\r\n").unwrap_or((raw.as_str(), ""));
+    let status = head
+        .split_whitespace()
+        .nth(1)
+        .and_then(|c| c.parse::<u16>().ok())
+        .unwrap_or(0);
+    let chunked = head
+        .lines()
+        .any(|l| l.to_ascii_lowercase().replace(' ', "") == "transfer-encoding:chunked");
+    if !chunked {
+        return (status, body.to_string());
+    }
+    let mut out = String::new();
+    let mut rest = body;
+    while let Some((size_line, tail)) = rest.split_once("\r\n") {
+        let size = usize::from_str_radix(size_line.trim(), 16).unwrap_or(0);
+        if size == 0 {
+            break;
+        }
+        out.push_str(tail.get(..size).unwrap_or(tail));
+        rest = tail.get(size + 2..).unwrap_or("");
+    }
+    (status, out)
+}
+
 /// Send a single SQL query over ClickHouse Native TCP and verify it finishes without a ServerException.
 fn ch_tcp_query_succeeds(addr: std::net::SocketAddr, sql: &str) {
     let mut stream = TcpStream::connect(addr).unwrap();
@@ -302,4 +339,123 @@ fn tra123_date_returning_functions_are_typed_date() {
             res.columns[i]
         );
     }
+}
+
+/// The six repro statements return the ticket's values over the wire: ClickHouse Native TCP
+/// through a real server and `clickhouse_driver` (values and `Date` column types), and
+/// ClickHouse HTTP `POST /` (the default `TabSeparated` text).
+#[test]
+fn tra123_repro_values_over_native_tcp_and_clickhouse_http() {
+    let g = DirGuard(temp_dir("wire_values"));
+    let db = TrajectDb::open(DbConfig::new(&g.0)).unwrap();
+    let http_srv = spawn_server(db.clone(), "127.0.0.1:0", 2).unwrap();
+    let tcp_srv = spawn_clickhouse_tcp_server("127.0.0.1:0", db.clone()).unwrap();
+
+    // HTTP text formats print the three Date cells (toStartOfYear, toStartOfQuarter, dateAdd)
+    // as epoch nanoseconds, as docs/sql/functions-scalar.md states. Printing them as calendar
+    // dates (2024-01-01, 2024-10-01, 2024-11-18) is an open owner decision on TRA-123; these
+    // three expectations change with it. Every other cell is the ClickHouse value.
+    for (sql, expected) in [
+        (
+            "SELECT toYear(d), toMonth(d), toDayOfMonth(d), toDayOfWeek(d), toStartOfYear(d), \
+             toStartOfQuarter(d) FROM (SELECT toDate('2024-11-17') AS d)",
+            "2024\t11\t17\t7\t1704067200000000000\t1727740800000000000",
+        ),
+        ("SELECT round(exp(1), 6)", "2.718282"),
+        ("SELECT round(log(100), 6)", "4.60517"),
+        ("SELECT log2(8)", "3"),
+        ("SELECT dateAdd(day, 1, toDate('2024-11-17'))", "1731888000000000000"),
+        ("SELECT toTypeName(1)", "UInt8"),
+    ] {
+        let (st, body) = ch_http_post(&http_srv.addr, sql);
+        assert_eq!(st, 200, "POST / failed for `{sql}`: {body}");
+        assert_eq!(body.trim_end_matches('\n'), expected, "POST / `{sql}`");
+    }
+
+    let port = tcp_srv.addr().port();
+    let py_script = format!(
+        r#"
+from datetime import date
+from clickhouse_driver import Client
+
+c = Client(host='127.0.0.1', port={port})
+try:
+    rows, cols = c.execute(
+        "SELECT toYear(d), toMonth(d), toDayOfMonth(d), toDayOfWeek(d), toStartOfYear(d), "
+        "toStartOfQuarter(d) FROM (SELECT toDate('2024-11-17') AS d)",
+        with_column_types=True,
+    )
+    assert rows == [(2024, 11, 17, 7, date(2024, 1, 1), date(2024, 10, 1))], repr(rows)
+    assert [t for _, t in cols][4:] == ['Date', 'Date'], repr(cols)
+    rows = c.execute('SELECT round(exp(1), 6)')
+    assert abs(rows[0][0] - 2.718282) < 1e-9, repr(rows)
+    rows = c.execute('SELECT round(log(100), 6)')
+    assert abs(rows[0][0] - 4.60517) < 1e-9, repr(rows)
+    rows = c.execute('SELECT log2(8)')
+    assert rows[0][0] == 3, repr(rows)
+    rows, cols = c.execute("SELECT dateAdd(day, 1, toDate('2024-11-17'))", with_column_types=True)
+    assert rows == [(date(2024, 11, 18),)], repr(rows)
+    assert cols[0][1] == 'Date', repr(cols)
+    rows = c.execute('SELECT toTypeName(1)')
+    assert rows == [('UInt8',)], repr(rows)
+finally:
+    c.disconnect()
+print('TRA123_TCP_VALUES_OK')
+"#
+    );
+    let has_uv = std::process::Command::new("uv")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success());
+    let output = if has_uv {
+        std::process::Command::new("uv")
+            .args(["run", "--with", "clickhouse-driver", "python3", "-c", &py_script])
+            .output()
+            .expect("failed to invoke uv python3 with clickhouse-driver")
+    } else {
+        std::process::Command::new("python3")
+            .args(["-c", &py_script])
+            .output()
+            .expect("failed to invoke python3 with clickhouse-driver (driver must be installed)")
+    };
+    tcp_srv.stop();
+    http_srv.stop();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success() && stdout.contains("TRA123_TCP_VALUES_OK"),
+        "TRA-123 Native TCP values failed\nstatus={:?}\nstdout:\n{stdout}\nstderr:\n{stderr}",
+        output.status
+    );
+}
+
+/// `toTypeName` on a span column names the type Native TCP and HTTP declare for that column:
+/// `UInt64` for `total_tokens` and `duration_ns`, `DateTime64(9)` for `start_time`/`end_time`.
+#[test]
+fn tra123_totypename_on_span_columns_matches_wire_types() {
+    let g = DirGuard(temp_dir("span_types"));
+    let db = TrajectDb::open(DbConfig::new(&g.0)).unwrap();
+    db.ingest_span(trajectdb::Span {
+        trace_id: trajectdb::TraceId::new_random(),
+        span_id: trajectdb::SpanId::new_random(),
+        name: "llm".into(),
+        start_ns: 1_700_000_000_000_000_000,
+        end_ns: 1_700_000_000_000_500_000,
+        ..trajectdb::Span::default()
+    })
+    .unwrap();
+    let cols = ["total_tokens", "duration_ns", "start_time", "end_time", "start_ns", "cost_usd"];
+    let named: Vec<String> = cols.iter().map(|c| format!("toTypeName({c})")).collect();
+    let names_sql = format!("SELECT {} FROM spans", named.join(", "));
+    let names = db.query(&names_sql).unwrap();
+    assert_eq!(names.rows.len(), 1, "{names_sql}");
+    let got: Vec<&str> = names.rows[0].iter().map(|v| v.as_str().unwrap_or("?")).collect();
+    assert_eq!(
+        got,
+        ["UInt64", "UInt64", "DateTime64(9)", "DateTime64(9)", "Int64", "Float64"],
+        "{names_sql}"
+    );
+    let wire_sql = format!("SELECT {} FROM spans", cols.join(", "));
+    let wire = db.query(&wire_sql).unwrap();
+    assert_eq!(wire.clickhouse_column_types(Some(wire_sql.as_str())), got, "{wire_sql}");
 }

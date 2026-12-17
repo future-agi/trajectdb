@@ -19,10 +19,15 @@ impl TrajectDb {
                     return Ok(0);
                 }
                 let pins = self.branches.pinned_segment_refcounts();
-                allow_reconcile &= db.span_memtable.is_empty() && pins.is_empty();
-                let plan = db
-                    .columnar
-                    .plan_hot_merge(true, allow_reconcile, |id| pins.contains_key(&id))?;
+                let barriers = self.active_iceberg_watermark_barriers();
+                allow_reconcile &=
+                    barriers.is_empty() && db.span_memtable.is_empty() && pins.is_empty();
+                let plan = db.columnar.plan_hot_merge_with_barriers(
+                    true,
+                    allow_reconcile,
+                    |id| pins.contains_key(&id),
+                    &barriers,
+                )?;
                 (plan, db.data_generation.load(Ordering::Acquire))
             };
             let report = plan.report;
@@ -47,13 +52,17 @@ impl TrajectDb {
                 return Ok(0);
             }
             let pins = self.branches.pinned_segment_refcounts();
-            let full_still_valid = pins.is_empty()
+            let current_barriers = self.active_iceberg_watermark_barriers();
+            let barriers_conflict = plan.has_barrier_conflict(&current_barriers);
+            let full_still_valid = current_barriers.is_empty()
+                && pins.is_empty()
                 && output.inputs.len() == db.columnar.segments.len()
                 && !db.columnar.has_pending_cold()
                 && db.span_memtable.is_empty()
                 && db.flushing_span_memtable.is_empty()
                 && generation == db.data_generation.load(Ordering::Acquire);
-            if !output.inputs_current(&db.columnar, |id| pins.contains_key(&id))
+            if barriers_conflict
+                || !output.inputs_current(&db.columnar, |id| pins.contains_key(&id))
                 || (report.fully_reconciled && !full_still_valid)
             {
                 // This candidate may have dropped a winning tombstone. A
@@ -333,7 +342,7 @@ impl TrajectDb {
             for file in ["fulltext.tidx", "vectors.thnsw", "watermark.lsn"] {
                 fs::rename(stage.0.join(file), dir.join(file))?;
             }
-            fs::File::open(dir)?.sync_all()?;
+            crate::storage::kernel_io::sync_dir(dir)?;
             indexes.dirty = false;
             drop(indexes);
             drop(db);
@@ -349,7 +358,8 @@ impl TrajectDb {
 
 #[cfg(test)]
 impl TrajectDb {
-    // Also the barrier for the Merkle reclaim scan in `merkle_purge`.
+    // Also the barrier for the Merkle reclaim scan in `merkle_purge` and for
+    // the local integrity scrub in `verify_integrity_cancellable`.
     pub(super) fn pause_maintenance(&self, phase: &'static str) {
         tests::pause(self.instance_id, phase);
     }

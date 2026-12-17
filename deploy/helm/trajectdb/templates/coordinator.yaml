@@ -238,30 +238,30 @@ spec:
         {{- if .Values.tls.enabled }}
         - name: public-tls
           secret:
-            secretName: {{ .Values.tls.existingSecret }}
+            secretName: {{ required "tls.existingSecret is required" .Values.tls.existingSecret }}
         {{- if .Values.tls.clientAuth.enabled }}
         - name: public-client-ca
           secret:
-            secretName: {{ .Values.tls.clientAuth.caSecret }}
+            secretName: {{ required "tls.clientAuth.caSecret is required" .Values.tls.clientAuth.caSecret }}
         {{- end }}
         - name: mesh-tls
           secret:
-            secretName: {{ .Values.meshTls.coordinatorSecret | default .Values.meshTls.existingSecret }}
+            secretName: {{ required "meshTls.coordinatorSecret or meshTls.existingSecret is required" (.Values.meshTls.coordinatorSecret | default .Values.meshTls.existingSecret) }}
         {{- if .Values.raft.enabled }}
         - name: raft-tls
           secret:
-            secretName: {{ .Values.raft.tls.clientSecret }}
+            secretName: {{ required "raft.tls.clientSecret is required" .Values.raft.tls.clientSecret }}
         {{- end }}
         {{- end }}
         {{- if .Values.auth.enabled }}
         - name: auth
           secret:
-            secretName: {{ .Values.auth.existingSecret }}
+            secretName: {{ required "auth.existingSecret is required" .Values.auth.existingSecret }}
         {{- end }}
         {{- if .Values.kms.enabled }}
         - name: kms
           secret:
-            secretName: {{ .Values.kms.existingSecret }}
+            secretName: {{ required "kms.existingSecret is required" .Values.kms.existingSecret }}
         {{- end }}
         - name: tmp
           emptyDir: {}
@@ -297,6 +297,22 @@ spec:
       port: {{ .Values.pgwire.port | default 5432 }}
       targetPort: {{ .Values.pgwire.port | default 5432 }}
     {{- end }}
+---
+# Plaintext probes and /metrics stay on an internal ClusterIP Service, whatever
+# coordinator.serviceType publishes. The ServiceMonitor scrapes its `health` port.
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "trajectdb.fullname" . }}-health
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "trajectdb.commonLabels" . | nindent 4 }}
+    app: {{ include "trajectdb.fullname" . }}-coordinator
+spec:
+  type: ClusterIP
+  selector:
+    app: {{ include "trajectdb.fullname" . }}-coordinator
+  ports:
     - name: health
       port: 8081
       targetPort: 8081

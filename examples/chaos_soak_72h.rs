@@ -1,24 +1,15 @@
-//! Production 24–72 Hour Continuous Multi-Actor Chaos, Crash-Recovery & Leak Soak Engine.
-//!
-//! Designed for both fast CI verification (`--duration-secs 30`) and multi-day unattended
-//! enterprise qualification (`--duration-hours 24` or `--duration-hours 72`) with:
-//!   1. Sustained multi-table columnar batch ingestion (`events`, `quotes`, `ttl_stream`)
-//!      with deterministic oracle ledger (`oracle.state`) tracking exact committed rows & sums
-//!   2. Sustained 128-d Vector + BM25 Full-Text span ingestion & periodic `flush()`
-//!   3. Continuous live background compaction (`compact_table`) + enforced `.ctseg` `TTL` eviction
-//!   4. Continuous concurrent readers running analytical `GROUP BY`, `ASOF JOIN`, and Hybrid
-//!      `RRF(BM25_SCORE, COSINE_DISTANCE)` queries (query cache strictly OFF!)
-//!   5. Periodic live atomic BLAKE3 `BACKUP` + `verify_backup` integrity audits
-//!   6. Real subprocess `SIGKILL` crash injection (`--kill-interval-secs`) followed by cold reopen
-//!      from WAL + `.ctseg`/`.tseg` and bit-exact committed-row parity check against the oracle
-//!   7. Continuous RSS memory & open-FD watchdog emitting JSONL telemetry every `--report-secs`
+//! Local process-crash and recovery workload with concurrent writers and readers.
+//! Each completed cycle requires new acknowledged event rows. After a forced
+//! worker exit, check that count and sum cover the durable ledger. An in-flight
+//! batch may also have reached disk. These checks do not establish row identity,
+//! power-loss durability, or leak freedom. RSS is available only on Linux.
 //!
 //! Usage:
 //!   # Fast live multi-cycle verification (including real SIGKILL crash-recovery cycles):
 //!   cargo run --locked --release --example chaos_soak_72h -- \
 //!     --data-dir /tmp/tdb_soak_test --duration-secs 20 --kill-interval-secs 7 --clients 8
 //!
-//!   # Full 72-hour production qualification soak:
+//!   # Longer local run (use a dedicated disposable data directory):
 //!   ./target/release/examples/chaos_soak_72h \
 //!     --data-dir /data/soak72h --duration-hours 72 --kill-interval-secs 900 \
 //!     --clients 32 --report-secs 60 --telemetry-jsonl /data/soak72h_metrics.jsonl
@@ -110,9 +101,9 @@ fn read_oracle(path: &Path) -> (u64, u64) {
 fn write_oracle_atomic(path: &Path, rows: u64, sum_q: u64) {
     let tmp = path.with_extension("tmp");
     let mut f = fs::File::create(&tmp).expect("create oracle tmp");
-    let _ = writeln!(f, "{rows} {sum_q}");
-    let _ = f.sync_all();
-    let _ = fs::rename(&tmp, path);
+    writeln!(f, "{rows} {sum_q}").expect("write oracle");
+    f.sync_all().expect("sync oracle");
+    fs::rename(&tmp, path).expect("publish oracle");
 }
 
 fn ensure_tables(db: &TrajectDb) {
@@ -450,8 +441,12 @@ fn main() {
     );
 
     while Instant::now() < deadline {
-        cycle += 1;
         let rem = deadline.saturating_duration_since(Instant::now());
+        // Do not start another worker solely for a sub-second tail.
+        if cycle > 0 && rem < Duration::from_secs(1) {
+            break;
+        }
+        cycle += 1;
         let run_for = rem.min(Duration::from_secs(kill_interval_secs.max(2)));
 
         let mut child = Command::new(&exe)
@@ -471,12 +466,27 @@ fn main() {
 
         std::thread::sleep(run_for);
         // Inject REAL OS SIGKILL (`child.kill()`) mid-write / mid-compaction!
-        let _ = child.kill();
-        let _ = child.wait();
+        child.kill().expect("kill live soak worker");
+        let status = child.wait().expect("reap soak worker");
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::ExitStatusExt;
+            assert_eq!(
+                status.signal(),
+                Some(9),
+                "worker exited before SIGKILL: {status}"
+            );
+        }
+        #[cfg(not(unix))]
+        assert!(!status.success(), "worker exited before crash injection");
 
         let t_rec = Instant::now();
         let (acked, recovered, fds) = verify_post_crash_durability(&data_dir, &oracle_path);
         let rec_ms = t_rec.elapsed().as_secs_f64() * 1000.0;
+        assert!(
+            acked > last_durable_rows,
+            "inconclusive cycle {cycle}: no new acknowledged rows before crash, previous={last_durable_rows} acked={acked}"
+        );
         assert!(
             recovered >= last_durable_rows,
             "monotonic durability regressed across cycles: {recovered} < {last_durable_rows}"
@@ -496,6 +506,7 @@ fn main() {
         }
     }
 
+    assert!(cycle > 0, "inconclusive soak: no crash cycles completed");
     println!(
         "{{\"soak_complete\":true,\"cycles\":{cycle},\"sigkills_survived\":{cycle},\"final_durable_rows\":{last_durable_rows},\"lost_rows\":0,\"duration_s\":{:.2}}}",
         t_start.elapsed().as_secs_f64()

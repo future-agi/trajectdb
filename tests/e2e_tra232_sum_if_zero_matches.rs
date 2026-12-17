@@ -120,7 +120,9 @@ fn test_tra232_sum_if_vs_sum_or_null_if_all_local_paths() {
     let none = db.query("SELECT sum(x) FROM q WHERE x > 100").unwrap();
     assert_eq!(none.rows[0][0], JsonValue::Null, "plain sum over zero rows stays NULL");
 
-    // 2. General spill path (forced via with_spill on custom table GROUP BY)
+    // 2a. Spill configured on the 2-row `q`. `with_spill` raises the threshold to at least
+    //     4 KiB and `execute_aggregation` only spills when rows x 128 >= threshold, so this
+    //     query stays below the gate and runs the in-memory path (2b forces the spill path).
     let spill_dir = dir.0.join("spill");
     std::fs::create_dir_all(&spill_dir).unwrap();
     let qctx_spill = QueryExecutionContext::new(None, 16 * 1024 * 1024, None)
@@ -141,6 +143,57 @@ fn test_tra232_sum_if_vs_sum_or_null_if_all_local_paths() {
         assert_eq!(row[1].as_f64(), Some(0.0), "spill sumIf");
         assert_eq!(row[2], JsonValue::Null, "spill sumOrNullIf");
         assert_eq!(row[3], JsonValue::Null, "spill sumIfOrNull");
+    }
+
+    // 2b. General spill path, forced. `qs` has 64 rows in 64 groups (64 x 128 = 8 KiB, above
+    //     the 4 KiB floor), and 64 groups of 7 leaves exceed the 4 KiB hash-aggregator budget,
+    //     so the run must flush partitions to disk and finalize through
+    //     `GeneralSpillLeaf::SumIf`. Every leaf here has a spill rewrite; `sumKahanIf` has none
+    //     and would send the query back to the in-memory path, so it stays out of this query.
+    const SPILL_GROUPS: usize = 64;
+    db.query("CREATE TABLE qs (g String, x Float64, ok UInt8) ENGINE = MergeTree ORDER BY g")
+        .unwrap();
+    let forced_values: Vec<String> = (0..SPILL_GROUPS)
+        .map(|i| format!("('g_{i:02}', {}, 1)", i + 1))
+        .collect();
+    db.query(&format!("INSERT INTO qs VALUES {}", forced_values.join(", ")))
+        .unwrap();
+    let forced_dir = dir.0.join("spill_forced");
+    std::fs::create_dir_all(&forced_dir).unwrap();
+    let qctx_forced = QueryExecutionContext::new(None, 16 * 1024 * 1024, None)
+        .with_spill(forced_dir.clone(), 1);
+    let forced = execute_statement_with_ctx(
+        &db,
+        parse_query(
+            "SELECT g, sumIf(x, ok = 0), sumOrNullIf(x, ok = 0), sumIfOrNull(x, ok = 0), \
+                    sum_if(x, ok = 0), sumIf(x, ok = 1), sumOrNullIf(x, ok = 1), countIf(ok = 0) \
+             FROM qs GROUP BY g ORDER BY g ASC",
+        )
+        .unwrap(),
+        None,
+        "",
+        &qctx_forced,
+    )
+    .unwrap();
+    assert!(
+        qctx_forced.exec_stats.agg_spill_flushes() > 0,
+        "the sumIf GROUP BY must itself run the general spill aggregation and flush to disk"
+    );
+    assert!(
+        forced_dir.join(".spill").exists(),
+        "spill root directory must be created during the spill run"
+    );
+    assert_eq!(forced.rows.len(), SPILL_GROUPS);
+    for (i, row) in forced.rows.iter().enumerate() {
+        let x = (i + 1) as f64;
+        assert_eq!(row[0], JsonValue::String(format!("g_{i:02}")), "spill group order");
+        assert_eq!(row[1].as_f64(), Some(0.0), "spill sumIf (g_{i:02})");
+        assert_eq!(row[2], JsonValue::Null, "spill sumOrNullIf (g_{i:02})");
+        assert_eq!(row[3], JsonValue::Null, "spill sumIfOrNull (g_{i:02})");
+        assert_eq!(row[4].as_f64(), Some(0.0), "spill sum_if (g_{i:02})");
+        assert_eq!(row[5].as_f64(), Some(x), "spill sumIf(x, ok = 1) (g_{i:02})");
+        assert_eq!(row[6].as_f64(), Some(x), "spill sumOrNullIf(x, ok = 1) (g_{i:02})");
+        assert_eq!(row[7], JsonValue::Int(0), "spill countIf(ok = 0) (g_{i:02})");
     }
 
     // 3. Vectorized spans fast path (flushed + memtable)

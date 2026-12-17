@@ -7,7 +7,7 @@ use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -95,6 +95,9 @@ struct CopyMockStats {
     create_slot_received: AtomicUsize,
     /// Number of `ROLLBACK` queries received (on any connection, at any time).
     rollback_received: AtomicUsize,
+    /// Rows written by each `COPY ...` statement, one entry per COPY connection, pushed when that
+    /// COPY stops streaming (budget reached, write error after a close/cancel, or `stop`).
+    rows_per_copy: Mutex<Vec<u64>>,
 }
 
 fn spawn_copy_budget_mock(
@@ -284,6 +287,7 @@ fn spawn_copy_budget_mock_ext(
                                 }
                                 // Check non-blocking for any premature frontend 'Q' while in COPY OUT!
                                 let mut peek_buf = [0u8; 1];
+                                let mut copy_rows = 0u64;
                                 for i in 1..=budget_rows {
                                     if broken || stop_c.load(Ordering::Acquire) {
                                         broken = true;
@@ -305,6 +309,10 @@ fn spawn_copy_budget_mock_ext(
                                         break;
                                     }
                                     stats_c.rows_written.fetch_add(1, Ordering::Relaxed);
+                                    copy_rows += 1;
+                                }
+                                if let Ok(mut per_copy) = stats_c.rows_per_copy.lock() {
+                                    per_copy.push(copy_rows);
                                 }
                                 if !broken {
                                     let _ = s.write_all(&pg_msg(b'c', &[]));
@@ -618,10 +626,16 @@ fn test_tra253_sink_error_serial_and_backfill_and_64mib_cap_and_parallel_abort()
         let _ = fs::remove_dir_all(&dir);
     }
 
-    // 4. Parallel path (`snapshot_parallelism = 4`) sink error
+    // 4. Parallel path (`snapshot_parallelism = 4`, acceptance check 5). The sink fails exactly
+    //    once (its 2nd call), so only one worker hits the sink error; the other three are stopped
+    //    only by the shared abort flag. Every worker must then cancel/close its OWN COPY before its
+    //    range is fully written, and the session must report the sink error, not a worker's
+    //    generic "shutdown requested" error.
     {
         let dir = temp_dir("parallel_abort");
-        let budget = 100_000u64;
+        // 200k rows (~41 MiB) per COPY connection: far more than loopback socket buffers hold, so a
+        // connection the mirror stops reading can never reach its budget.
+        let budget = 200_000u64;
         let stats = Arc::new(CopyMockStats::default());
         let stop = Arc::new(AtomicBool::new(false));
         let (port, srv) = spawn_copy_budget_mock(budget, false, Some(200), Arc::clone(&stats), Arc::clone(&stop));
@@ -632,14 +646,49 @@ fn test_tra253_sink_error_serial_and_backfill_and_64mib_cap_and_parallel_abort()
             fail_on_call: 2,
         });
         let runner = PgMirrorRunner::new(make_cfg(port, &dir, 4), sink).unwrap();
-        let _ = runner.run_single_session(&AtomicBool::new(false));
+        let err = runner
+            .run_single_session(&AtomicBool::new(false))
+            .expect_err("a parallel worker's sink error must fail the snapshot session");
+        // Wait for all four CancelRequests before `stop`: the mock accept loop exits on `stop`
+        // and would otherwise race the new cancel connections.
+        let waited = Instant::now();
+        while stats.cancel_requests_received.load(Ordering::Acquire) < 4
+            && waited.elapsed() < Duration::from_secs(5)
+        {
+            thread::sleep(Duration::from_millis(5));
+        }
         stop.store(true, Ordering::Release);
         srv.join().unwrap();
+        assert!(
+            matches!(err, DbError::Http(ref m) if m.contains("simulated sink outage")),
+            "parallel snapshot must fail with the worker's sink error (the root cause), got {err:?}"
+        );
+        assert_eq!(
+            stats.copy_statements.load(Ordering::Acquire),
+            4,
+            "snapshot_parallelism = 4 over 200 pages must run 4 ctid-range COPYs, with no serial fallback"
+        );
+        let per_copy = stats.rows_per_copy.lock().unwrap().clone();
+        assert_eq!(
+            per_copy.len(),
+            4,
+            "expected one row count per COPY connection, got {per_copy:?}"
+        );
+        for (i, rows) in per_copy.iter().enumerate() {
+            assert!(
+                *rows < budget,
+                "parallel abort: COPY connection {i} streamed its whole range ({rows} of {budget} rows) instead of being cancelled/closed; rows per COPY: {per_copy:?}"
+            );
+        }
         let written = stats.rows_written.load(Ordering::Acquire);
         assert!(
-            written < budget * 3,
-            "parallel abort: other workers drained their ranges ({written} >= {})",
-            budget * 3
+            written < 300_000,
+            "parallel abort: other workers drained their ranges ({written} >= 300000)"
+        );
+        assert!(
+            stats.cancel_requests_received.load(Ordering::Acquire) >= 4,
+            "every parallel worker must send a CancelRequest for its own COPY, got {}",
+            stats.cancel_requests_received.load(Ordering::Acquire)
         );
         assert_eq!(stats.q_during_copy_out.load(Ordering::Acquire), 0);
         let _ = fs::remove_dir_all(&dir);

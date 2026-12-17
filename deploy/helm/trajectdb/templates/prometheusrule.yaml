@@ -18,19 +18,21 @@ spec:
   groups:
     - name: trajectdb.consensus.and.durability
       rules:
+        {{- if .Values.raft.enabled }}
+        {{- $quorum := add 1 (div (int .Values.raft.replicas) 2) }}
+        # Majority of raft.replicas. Each raft pod counts once; a pod without a series counts as not ready.
         - alert: TrajectDbRaftQuorumDegraded
           expr: >-
-            count(trajectdb_component_ready{role="raft",namespace="{{ $ns }}"}) > 0
-            and
-            sum(trajectdb_component_ready{role="raft",namespace="{{ $ns }}"}) < 2
+            (sum(max by (pod) (trajectdb_component_ready{role="raft",namespace="{{ $ns }}",pod=~"{{ $full }}-raft-[0-9]+"})) or vector(0)) < {{ $quorum }}
           for: 1m
           labels:
             severity: critical
             component: raft
           annotations:
-            summary: "TrajectDB Raft control-plane quorum degraded in {{ $ns }}"
-            description: "Fewer than 2 ready TrajectDB Raft peers in {{ $ns }} for >1m; control-plane quorum is degraded or lost."
-            runbook_url: "{{ $runbook }}/raft-quorum-degraded"
+            summary: "TrajectDB Raft readiness below quorum in {{ $ns }}"
+            description: "Fewer than {{ $quorum }} ready TrajectDB Raft peers reported in {{ $ns }} for >1m. Check peer health and scrape coverage."
+            runbook_url: "{{ $runbook }}/raft-quorum-degraded/"
+        {{- end }}
 
         - alert: TrajectDbComponentNotReady
           expr: >-
@@ -42,7 +44,7 @@ spec:
           annotations:
             summary: "TrajectDB component {{ "{{ $labels.role }}" }} is not ready on {{ "{{ $labels.pod }}" }}"
             description: "Pod {{ "{{ $labels.pod }}" }} (role={{ "{{ $labels.role }}" }}) has reported trajectdb_component_ready == 0 for >2m."
-            runbook_url: "{{ $runbook }}/component-not-ready"
+            runbook_url: "{{ $runbook }}/component-not-ready/"
 
         - alert: TrajectDbWalOrFlushErrors
           expr: >-
@@ -56,7 +58,7 @@ spec:
           annotations:
             summary: "TrajectDB WAL or columnar flush errors detected on {{ "{{ $labels.pod }}" }}"
             description: "Non-zero WAL/flush errors in the last 5m on {{ "{{ $labels.pod }}" }}; durability may be impacted."
-            runbook_url: "{{ $runbook }}/wal-flush-errors"
+            runbook_url: "{{ $runbook }}/wal-flush-errors/"
 
         - alert: TrajectDbObjectStoreErrors
           expr: >-
@@ -68,7 +70,7 @@ spec:
           annotations:
             summary: "TrajectDB object-store (S3/GCS) errors detected on {{ "{{ $labels.pod }}" }}"
             description: "Non-zero trajectdb_s3_errors_total increase in the last 5m on {{ "{{ $labels.pod }}" }}; verify credentials, IAM/IRSA, and endpoint reachability."
-            runbook_url: "{{ $runbook }}/object-store-errors"
+            runbook_url: "{{ $runbook }}/object-store-errors/"
 
         - alert: TrajectDbCompactorCycleErrors
           expr: >-
@@ -80,7 +82,7 @@ spec:
           annotations:
             summary: "TrajectDB compactor cycle errors on {{ "{{ $labels.pod }}" }} (prefix {{ "{{ $labels.prefix }}" }})"
             description: "Compactor daemon reported {{ "{{ $labels.step }}" }} errors in the last 5m; check object-store access and compactor logs."
-            runbook_url: "{{ $runbook }}/compactor-errors"
+            runbook_url: "{{ $runbook }}/compactor-errors/"
 
         - alert: TrajectDbCompactorStalled
           expr: >-
@@ -94,7 +96,7 @@ spec:
           annotations:
             summary: "TrajectDB compactor finished no error-free cycle on {{ "{{ $labels.pod }}" }} (prefix {{ "{{ $labels.prefix }}" }})"
             description: "No error-free compactor cycle for more than {{ $t.compactorStallSecs | default 900 }}s since the worker started or last succeeded; the worker may be stuck inside an object-store call or failing every cycle."
-            runbook_url: "{{ $runbook }}/compactor-errors"
+            runbook_url: "{{ $runbook }}/compactor-errors/"
 
         - alert: TrajectDbBitRotCorruptionDetected
           expr: >-
@@ -105,8 +107,8 @@ spec:
             component: storage-integrity
           annotations:
             summary: "CRITICAL: BLAKE3/CRC32C bit-rot corruption detected on {{ "{{ $labels.pod }}" }}"
-            description: "Background scrubber detected {{ "{{ $value }}" }} corrupted object(s); restore from verified PITR backup or healthy peer."
-            runbook_url: "{{ $runbook }}/bit-rot-recovery"
+            description: "Background scrubber detected {{ "{{ $value }}" }} corrupted object(s); restore from a verified recovery point or healthy peer."
+            runbook_url: "{{ $runbook }}/bit-rot-recovery/"
 
     - name: trajectdb.sharding.cache.and.queries
       rules:
@@ -136,7 +138,7 @@ spec:
           annotations:
             summary: "TrajectDB hot-shard skew exceeded {{ $t.shardSkewRatio }}x in {{ $ns }}"
             description: 'Max/mean shard skew ratio is {{ "{{ $value | printf \"%.2f\" }}" }}x (threshold {{ $t.shardSkewRatio }}x); inspect shard balance or trigger a manual POST /api/v1/cluster/rebalance.'
-            runbook_url: "{{ $runbook }}/shard-skew-rebalance"
+            runbook_url: "{{ $runbook }}/shard-skew-rebalance/"
 
         - alert: TrajectDbColumnCacheHitRatioLow
           expr: >-
@@ -161,7 +163,7 @@ spec:
           annotations:
             summary: "Columnar block cache hit ratio dropped below {{ $t.columnCacheMinHitRatio }} on {{ "{{ $labels.pod }}" }}"
             description: "Cache hit ratio is {{ "{{ $value | humanizePercentage }}" }}; consider increasing blockCacheMb or memory limits."
-            runbook_url: "{{ $runbook }}/cache-hit-ratio"
+            runbook_url: "{{ $runbook }}/cache-hit-ratio/"
 
         - alert: TrajectDbQueryGovernorRejections
           expr: >-
@@ -173,7 +175,7 @@ spec:
           annotations:
             summary: "TrajectDB query concurrency governor rejected queries on {{ "{{ $labels.pod }}" }}"
             description: "{{ "{{ $value }}" }} SQL queries timed out waiting for concurrency permits in the last 5m on {{ "{{ $labels.pod }}" }}."
-            runbook_url: "{{ $runbook }}/query-governor-rejections"
+            runbook_url: "{{ $runbook }}/query-governor-rejections/"
 
         - alert: TrajectDbShardEndpointsEjected
           expr: >-
@@ -185,7 +187,7 @@ spec:
           annotations:
             summary: "Coordinator circuit breaker ejected {{ "{{ $value }}" }} unhealthy shard endpoint(s)"
             description: "One or more shard endpoints failed health probes and were ejected from active routing."
-            runbook_url: "{{ $runbook }}/shard-endpoint-ejected"
+            runbook_url: "{{ $runbook }}/shard-endpoint-ejected/"
 
         - alert: TrajectDbRebalancerSplitsAborted
           expr: >-
@@ -195,9 +197,9 @@ spec:
             severity: warning
             component: rebalancer
           annotations:
-            summary: "TrajectDB online shard split aborted in {{ $ns }}"
-            description: "One or more library-driven online shard splits aborted and rolled back in the last 15m; inspect rebalancer journal and shard health."
-            runbook_url: "{{ $runbook }}/rebalancer-split-aborted"
+            summary: "TrajectDB manual shard rebalance aborted in {{ $ns }}"
+            description: "One or more manual POST /api/v1/cluster/rebalance migrations failed before cutover or were aborted by an operator (POST /api/v1/cluster/rebalance/abort) in the last 15m; preserve the coordinator's active_migration.json and inspect shard health."
+            runbook_url: "{{ $runbook }}/rebalancer-split-aborted/"
 
     - name: trajectdb.pitr.and.jobs
       rules:
@@ -209,9 +211,9 @@ spec:
             severity: critical
             component: backup-pitr
           annotations:
-            summary: "TrajectDB PITR backup-verify CronJob failed in {{ $ns }}"
-            description: "Job {{ "{{ $labels.job_name }}" }} failed to execute `trajectdb backup` + `trajectdb verify-backup`; PITR recoverability requires immediate inspection."
-            runbook_url: "{{ $runbook }}/backup-verify-failed"
+            summary: "TrajectDB backup verification drill failed in {{ $ns }}"
+            description: "Job {{ "{{ $labels.job_name }}" }} failed to execute `trajectdb backup` + `trajectdb verify-backup`. The drill keeps no backup; check retained backups separately."
+            runbook_url: "{{ $runbook }}/backup-verify-failed/"
 
         - alert: TrajectDbPgMirrorNotReady
           expr: >-
@@ -225,7 +227,7 @@ spec:
           annotations:
             summary: "TrajectDB PostgreSQL CDC mirror is not streaming (slot {{ "{{ $labels.slot }}" }})"
             description: "PostgreSQL logical replication mirror for slot {{ "{{ $labels.slot }}" }} has been disconnected or stalled for >2m."
-            runbook_url: "{{ $runbook }}/pg-mirror-not-ready"
+            runbook_url: "{{ $runbook }}/pg-mirror-not-ready/"
 
         - alert: TrajectDbPgMirrorWalLagHigh
           expr: >-
@@ -237,5 +239,5 @@ spec:
           annotations:
             summary: "TrajectDB PostgreSQL CDC slot WAL lag exceeded safety threshold (slot {{ "{{ $labels.slot }}" }})"
             description: "Replication slot {{ "{{ $labels.slot }}" }} lag exceeded max_slot_lag_bytes for >5m; inspect TrajectDB sink health to prevent PostgreSQL WAL disk bloat."
-            runbook_url: "{{ $runbook }}/pg-mirror-wal-lag"
+            runbook_url: "{{ $runbook }}/pg-mirror-wal-lag/"
 {{- end }}

@@ -35,7 +35,7 @@ pub(super) struct SpanDeletePlan<'a> {
     pub(super) frames: Vec<Vec<u8>>,
     pub(super) current: Vec<u8>,
     pub(super) local_actions: Vec<(u64, Vec<u32>, bool)>,
-    pub(super) prev_journal_snap: Option<Option<IvfExclusionJournal>>,
+    pub(super) prev_journal_snap: Option<IvfExclusionSnapshot>,
 }
 
 impl SpanDeletePlan<'_> {
@@ -70,7 +70,8 @@ impl SpanDeletePlan<'_> {
             wal.sync()?;
         }
         let kr = config.resolved_key_ring();
-        self.prev_journal_snap = Some(snapshot_ivf_exclusions(&config.data_dir, kr.as_ref())?);
+        self.prev_journal_snap =
+            Some(snapshot_ivf_exclusions(&config.data_dir, self.ids, kr.as_ref())?);
         record_ivf_exclusions_durable(&config.data_dir, self.ids, &HashSet::new(), kr.as_ref())
     }
 }

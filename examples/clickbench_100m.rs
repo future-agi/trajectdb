@@ -1782,12 +1782,15 @@ fn cells_equal(a: &JsonValue, b: &JsonValue) -> bool {
         (JsonValue::Int(x), JsonValue::Int(y)) => x == y,
         _ => {
             if let (Some(fa), Some(fb)) = (json_as_f64(a), json_as_f64(b)) {
-                if fa.is_nan() && fb.is_nan() {
-                    return true;
+                // Infinities match only themselves; NaN matches NaN. Finite values may differ
+                // by 1e-6 absolute (|x| <= 1) or 1e-6 relative, the same bound the DuckDB
+                // boundary pool uses for float cells.
+                if !fa.is_finite() || !fb.is_finite() {
+                    return fa == fb || (fa.is_nan() && fb.is_nan());
                 }
                 let diff = (fa - fb).abs();
                 let scale = fa.abs().max(fb.abs());
-                diff <= 1e-6 || (scale > 0.0 && (diff / scale) <= 1e-4)
+                diff <= 1e-6 * scale.max(1.0)
             } else {
                 a.to_canonical_string() == b.to_canonical_string()
             }
@@ -1931,7 +1934,8 @@ fn is_valid_submultiset(subset: &[Vec<JsonValue>], pool: &[Vec<JsonValue>]) -> b
 /// Deterministic ClickBench result-set comparator against DuckDB reference rows.
 ///
 /// Rules:
-///   1. `EXACT`: identical row count & cell-for-cell equality in row order.
+///   1. `EXACT`: same row count, order and cells. Floating-point comparisons
+///      use 1e-6 absolute or relative tolerance. Integer pairs compare exactly.
 ///   2. `TIE_BREAK_MATCH`: for queries with `ORDER BY <metric> [LIMIT k] [OFFSET o]` lacking a
 ///      total secondary tie-breaker:
 ///      - Row counts match and ordered sort-metric values match element-for-element.
@@ -3402,6 +3406,14 @@ fn write_json_report(path: &Path, ctx: &ReportContext<'_>) -> Result<()> {
             p_unverified,
         )),
     );
+    if ctx.cli.verify_duckdb_parquet.is_some() {
+        parity_obj.insert(
+            "comparison_scope".into(),
+            JsonValue::String(
+                "all distinct trial results, float tolerance 1e-6 absolute or relative".into(),
+            ),
+        );
+    }
     parity_obj.insert("full_suite".into(), JsonValue::Bool(full_suite));
     parity_obj.insert(
         "all_checked".into(),
@@ -3629,7 +3641,9 @@ fn run_query_phase(cli: &CliConfig, load_summary: Option<&LoadSummary>) -> Resul
 
         let mut runs_ms: Vec<f64> = Vec::with_capacity(cli.tries);
         let mut row_count: usize = 0;
-        let mut full_rows: Vec<Vec<JsonValue>> = Vec::new();
+        // Verify every distinct complete result outside the timed loop. A cold result that
+        // matches DuckDB says nothing about the warm trials, so each distinct one is compared.
+        let mut result_sets: Vec<Vec<Vec<JsonValue>>> = Vec::new();
         let mut result_cols: Vec<String> = Vec::new();
         let mut sample_rows: Vec<Vec<JsonValue>> = Vec::new();
         let mut err_msg: Option<String> = None;
@@ -3641,12 +3655,15 @@ fn run_query_phase(cli: &CliConfig, load_summary: Option<&LoadSummary>) -> Resul
                     let ms = t0.elapsed().as_secs_f64() * 1_000.0;
                     runs_ms.push(ms);
                     row_count = res.rows.len();
-                    if sample_rows.is_empty() {
+                    if runs_ms.len() == 1 {
                         sample_rows = res.rows.iter().take(3).cloned().collect();
-                        if cli.verify_duckdb_parquet.is_some() {
-                            result_cols = res.columns;
-                            full_rows = res.rows;
-                        }
+                        result_cols = res.columns;
+                    } else if res.columns != result_cols {
+                        err_msg = Some("query columns changed between trials".into());
+                        break;
+                    }
+                    if cli.verify_duckdb_parquet.is_some() && !result_sets.contains(&res.rows) {
+                        result_sets.push(res.rows);
                     }
                 }
                 Err(e) => {
@@ -3672,24 +3689,44 @@ fn run_query_phase(cli: &CliConfig, load_summary: Option<&LoadSummary>) -> Resul
                     let col_count = cols_for_spec
                         .len()
                         .max(duck_out.rows.first().map_or(0, Vec::len));
-                    classify_clickbench_parity(
-                        q_idx,
-                        cols_for_spec,
-                        &full_rows,
-                        &duck_out.rows,
-                        |rows| verify_q17_rows_against_duckdb(duck_pq, rows),
-                        |boundary_row, metric_cols, cand_rows| {
-                            fetch_duckdb_boundary_pool(
-                                duck_pq,
-                                sql,
-                                col_count,
-                                boundary_row,
-                                metric_cols,
-                                cand_rows,
-                            )
-                        },
-                        |rows| verify_q24_rows_against_duckdb(duck_pq, rows),
-                    )
+                    // The first failing trial result decides the verdict. Otherwise any non-EXACT
+                    // pass is reported, so EXACT means every distinct result was exact.
+                    let mut overall = if result_sets.is_empty() {
+                        (
+                            ParityVerdict::Error,
+                            Some("no complete TrajectDB result to compare".to_string()),
+                        )
+                    } else {
+                        (ParityVerdict::Exact, None)
+                    };
+                    for trial_rows in &result_sets {
+                        let verdict = classify_clickbench_parity(
+                            q_idx,
+                            cols_for_spec,
+                            trial_rows,
+                            &duck_out.rows,
+                            |rows| verify_q17_rows_against_duckdb(duck_pq, rows),
+                            |boundary_row, metric_cols, cand_rows| {
+                                fetch_duckdb_boundary_pool(
+                                    duck_pq,
+                                    sql,
+                                    col_count,
+                                    boundary_row,
+                                    metric_cols,
+                                    cand_rows,
+                                )
+                            },
+                            |rows| verify_q24_rows_against_duckdb(duck_pq, rows),
+                        );
+                        if !verdict.0.is_pass() {
+                            overall = verdict;
+                            break;
+                        }
+                        if verdict.0 != ParityVerdict::Exact {
+                            overall = verdict;
+                        }
+                    }
+                    overall
                 }
                 Err(e) => (ParityVerdict::Error, Some(e.to_string())),
             }
@@ -3981,6 +4018,155 @@ mod tests {
     #[test]
     fn tra3_clickbench_parity_self_test() {
         run_parity_self_test().expect("clickbench parity self-test must pass");
+    }
+
+    #[test]
+    fn tra3_cells_equal_allows_one_part_per_million_and_rejects_infinities() {
+        // 1e-6 absolute up to magnitude 1, then 1e-6 relative.
+        assert!(cells_equal(&JsonValue::Float(0.5), &JsonValue::Float(0.500_000_5)));
+        assert!(cells_equal(&JsonValue::Float(1_000_000.0), &JsonValue::Float(1_000_000.5)));
+        assert!(!cells_equal(&JsonValue::Float(1.0), &JsonValue::Float(1.000_05)));
+        assert!(!cells_equal(&JsonValue::Float(1_000_000.0), &JsonValue::Float(1_000_002.0)));
+        // Integer pairs compare exactly; an integer and a float use the float rule.
+        assert!(!cells_equal(
+            &JsonValue::Int(9_007_199_254_740_993),
+            &JsonValue::Int(9_007_199_254_740_992)
+        ));
+        assert!(cells_equal(&JsonValue::Int(3), &JsonValue::Float(3.0)));
+        // Infinities match only themselves; NaN matches NaN.
+        assert!(!cells_equal(&JsonValue::Float(f64::INFINITY), &JsonValue::Float(1.0)));
+        assert!(!cells_equal(
+            &JsonValue::Float(f64::INFINITY),
+            &JsonValue::Float(f64::NEG_INFINITY)
+        ));
+        assert!(cells_equal(&JsonValue::Float(f64::INFINITY), &JsonValue::Float(f64::INFINITY)));
+        assert!(cells_equal(&JsonValue::Float(f64::NAN), &JsonValue::Float(f64::NAN)));
+        assert!(!cells_equal(&JsonValue::Float(f64::NAN), &JsonValue::Float(1.0)));
+    }
+
+    /// Writes 12 rows that all tie on `SearchEngineID` and `EventTime`, each with its own
+    /// `(UserID, SearchPhrase)`, so every `LIMIT 10` query below cuts inside one tie group.
+    fn write_all_tied_hits_parquet(path: &Path) {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("UserID", DataType::Int64, false),
+            Field::new("SearchPhrase", DataType::Utf8, false),
+            Field::new("SearchEngineID", DataType::Int64, false),
+            Field::new("EventTime", DataType::Int64, false),
+            Field::new("URL", DataType::Utf8, false),
+        ]));
+        let phrases: Vec<String> = (0..12).map(|i| format!("p{i}")).collect();
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int64Array::from((0..12).collect::<Vec<i64>>())),
+                Arc::new(StringArray::from(phrases)),
+                Arc::new(Int64Array::from(vec![1_i64; 12])),
+                Arc::new(Int64Array::from(vec![1_373_846_400_i64; 12])),
+                Arc::new(StringArray::from(vec!["google"; 12])),
+            ],
+        )
+        .unwrap();
+        let file = File::create(path).unwrap();
+        let mut writer = ArrowWriter::try_new(file, schema, None).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+    }
+
+    #[test]
+    fn tra3_real_duckdb_alternative_tie_slices_and_unordered_limit() {
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let has_duckdb = std::process::Command::new("python3")
+            .args(["-c", "import duckdb"])
+            .status()
+            .is_ok_and(|s| s.success());
+        if !has_duckdb {
+            assert!(
+                std::env::var("TDB_REQUIRE_DUCKDB").as_deref() != Ok("1"),
+                "TDB_REQUIRE_DUCKDB=1 set but python3 duckdb module is missing"
+            );
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!(
+            "tra3_tied_pq_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let _cleanup = Cleanup(dir.clone());
+        write_all_tied_hits_parquet(&dir.join("hits_0.parquet"));
+
+        // Either engine may return any 10 of the 12 tied rows. Build an alternative legal slice
+        // from DuckDB's own boundary pool, so TIE_BREAK_MATCH is exercised against real DuckDB
+        // even when both engines happen to choose the same rows. Q14 ties on a COUNT(*) column,
+        // Q23 on the TIMESTAMP column of SELECT *.
+        for (qid, metric_col) in [(14_usize, 2_usize), (23, 3)] {
+            let sql = CLICKBENCH_QUERIES[qid];
+            let duck = run_duckdb_query_rows(&dir, sql).unwrap();
+            assert_eq!(duck.rows.len(), 10, "Q{qid:02} rows");
+            let width = duck.columns.len();
+            let pool =
+                fetch_duckdb_boundary_pool(&dir, sql, width, &duck.rows[0], &[metric_col], &[])
+                    .unwrap();
+            assert_eq!(pool.len(), 12, "Q{qid:02} boundary pool");
+            let check = |rows: &[Vec<JsonValue>]| {
+                classify_clickbench_parity(
+                    qid,
+                    &duck.columns,
+                    rows,
+                    &duck.rows,
+                    |_| unreachable!("Q{qid:02} has no Q17 check"),
+                    |row, cols, candidates| {
+                        fetch_duckdb_boundary_pool(&dir, sql, width, row, cols, candidates)
+                    },
+                    |_| unreachable!("Q{qid:02} has no Q24 check"),
+                )
+                .0
+            };
+            let mut alternative = duck.rows.clone();
+            alternative[0] = pool
+                .iter()
+                .find(|row| !duck.rows.contains(row))
+                .unwrap()
+                .clone();
+            assert_eq!(
+                check(&alternative),
+                ParityVerdict::TieBreakMatch,
+                "Q{qid:02} alternative tied slice"
+            );
+            // A repeated tied row exceeds its multiplicity in DuckDB's pool.
+            alternative[1] = alternative[0].clone();
+            assert_eq!(
+                check(&alternative),
+                ParityVerdict::Mismatch,
+                "Q{qid:02} repeated tied row"
+            );
+        }
+
+        // Q17 has no ORDER BY: every group must exist in DuckDB with the same count.
+        let mut groups = run_duckdb_query_rows(&dir, CLICKBENCH_QUERIES[17])
+            .unwrap()
+            .rows;
+        assert!(verify_q17_rows_against_duckdb(&dir, &groups).unwrap());
+        groups[0][2] = JsonValue::Int(9);
+        assert!(!verify_q17_rows_against_duckdb(&dir, &groups).unwrap());
+
+        // Q24 orders by an EventTime it does not project, so any order of tied phrases is valid.
+        let mut phrases = run_duckdb_query_rows(&dir, CLICKBENCH_QUERIES[24])
+            .unwrap()
+            .rows;
+        phrases.reverse();
+        assert!(verify_q24_rows_against_duckdb(&dir, &phrases).unwrap());
+        phrases[0][0] = JsonValue::String("not present".into());
+        assert!(!verify_q24_rows_against_duckdb(&dir, &phrases).unwrap());
     }
 
     #[test]

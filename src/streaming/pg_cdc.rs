@@ -293,7 +293,8 @@ pub struct PgMirrorConfig {
     /// `public.events_2026_01` into unified TrajectDB table `events`). Several overridden sources
     /// may share one destination only with identical columns and keys, and their key values must
     /// never overlap (the destination has no per-source column). A `TRUNCATE` of one source of a
-    /// shared destination tombstones only rows absent from every sibling source, and any re-copy
+    /// shared destination tombstones only rows absent from every sibling source (rows that the
+    /// same transaction upserted before the `TRUNCATE` are not removed), and any re-copy
     /// of a source that already wrote to a shared destination fails closed (`TRA-6`/`TRA-154`).
     pub table_route_overrides: BTreeMap<String, String>,
     /// Number of concurrent `EXPORT_SNAPSHOT` `CTID`-range `COPY` workers (default `1`).
@@ -321,9 +322,21 @@ pub struct PgMirrorConfig {
     /// mirrored target tables when no durable `PGCD01` checkpoint file is found (default: `false`,
     /// fail-closed so a missing checkpoint never drops a live or externally created slot).
     pub allow_rebootstrap_on_missing_checkpoint: bool,
+    /// `slot_name` is an unused replacement slot (`pg-mirror --rebootstrap NEW_SLOT`): when no
+    /// `PGCD01` checkpoint exists, create the slot first, then truncate every resolved destination
+    /// and re-snapshot. A slot that already exists without a checkpoint still fails closed, and
+    /// the previous slot is never touched (default: `false`).
+    pub rebootstrap: bool,
     /// Optional KMS KeyRing used to encrypt `checkpoint_path` at rest.
     pub key_ring: Option<Arc<KeyRing>>,
-    /// Optional Object Store mirror for durable remote checkpoint recovery.
+    /// Optional Object Store mirror of the checkpoint, as `(store, object key)`. The runner's
+    /// checkpoint saves write the local file first and then PUT it here (non-forced saves at most
+    /// once every 2 s). [`PgMirrorRunner::new`] reads it only when the local file is missing, and
+    /// then writes it to `checkpoint_path`. [`PgMirrorRunner::verify_parity_deep`] and
+    /// [`PgMirrorRunner::heal_table_drift`] also read it when they reload the checkpoint (the
+    /// catch-up wait in `verify_parity_deep` at most every 250 ms) and never write the local file
+    /// from it. A GET error other than not-found, or an object that fails size, integrity or
+    /// decryption checks, makes them return that error.
     pub checkpoint_object_store: Option<(Arc<dyn ObjectStore>, String)>,
 }
 
@@ -401,6 +414,7 @@ impl PgMirrorConfig {
             error_policy: PgCdcErrorPolicy::FailClosed,
             checkpoint_path: checkpoint_path.into(),
             allow_rebootstrap_on_missing_checkpoint: false,
+            rebootstrap: false,
             key_ring: None,
             checkpoint_object_store: None,
         }
@@ -513,6 +527,11 @@ impl PgMirrorConfig {
         if let PgCdcErrorPolicy::DeadLetter { ref table_name } = self.error_policy {
             validate_pg_ident(table_name, "dlq_table")?;
         }
+        if self.rebootstrap && self.allow_rebootstrap_on_missing_checkpoint {
+            return Err(DbError::InvalidArgument(
+                "--rebootstrap (unused replacement slot) and --allow-rebootstrap-on-missing-checkpoint (drop the existing slot) are conflicting rebootstrap modes; pass only one".into(),
+            ));
+        }
         Ok(())
     }
 
@@ -565,6 +584,8 @@ pub struct PgMirrorMetrics {
     pub streamed_tx_committed_total: AtomicU64,
     pub streamed_tx_aborted_total: AtomicU64,
     pub two_phase_prepared_total: AtomicU64,
+    /// Subset of `two_phase_prepared_total` received as pgoutput `StreamPrepare` messages.
+    pub stream_prepared_total: AtomicU64,
     pub two_phase_committed_total: AtomicU64,
     pub two_phase_rolled_back_total: AtomicU64,
     pub tx_spills_total: AtomicU64,
@@ -695,6 +716,7 @@ impl PgMirrorMetrics {
         let stx_c = self.streamed_tx_committed_total.load(Ordering::Relaxed);
         let stx_a = self.streamed_tx_aborted_total.load(Ordering::Relaxed);
         let tp_p = self.two_phase_prepared_total.load(Ordering::Relaxed);
+        let stream_prepared = self.stream_prepared_total.load(Ordering::Relaxed);
         let tp_c = self.two_phase_committed_total.load(Ordering::Relaxed);
         let tp_r = self.two_phase_rolled_back_total.load(Ordering::Relaxed);
         let spills = self.tx_spills_total.load(Ordering::Relaxed);
@@ -774,6 +796,9 @@ impl PgMirrorMetrics {
                 "# HELP trajectdb_pg_mirror_two_phase_prepared_total pgoutput v3+ 2PC transactions prepared\n",
                 "# TYPE trajectdb_pg_mirror_two_phase_prepared_total counter\n",
                 "trajectdb_pg_mirror_two_phase_prepared_total{{slot=\"{slot}\"}} {tp_p}\n",
+                "# HELP trajectdb_pg_mirror_stream_prepared_total Prepared transactions received via pgoutput StreamPrepare\n",
+                "# TYPE trajectdb_pg_mirror_stream_prepared_total counter\n",
+                "trajectdb_pg_mirror_stream_prepared_total{{slot=\"{slot}\"}} {stream_prepared}\n",
                 "# HELP trajectdb_pg_mirror_two_phase_committed_total pgoutput v3+ 2PC transactions committed\n",
                 "# TYPE trajectdb_pg_mirror_two_phase_committed_total counter\n",
                 "trajectdb_pg_mirror_two_phase_committed_total{{slot=\"{slot}\"}} {tp_c}\n",
@@ -822,6 +847,7 @@ impl PgMirrorMetrics {
             stx_c = stx_c,
             stx_a = stx_a,
             tp_p = tp_p,
+            stream_prepared = stream_prepared,
             tp_c = tp_c,
             tp_r = tp_r,
             spills = spills,
@@ -921,6 +947,10 @@ impl PgMirrorMetrics {
         m.insert(
             "two_phase_prepared_total".into(),
             JsonValue::Int(self.two_phase_prepared_total.load(Ordering::Relaxed) as i64),
+        );
+        m.insert(
+            "stream_prepared_total".into(),
+            JsonValue::Int(self.stream_prepared_total.load(Ordering::Relaxed) as i64),
         );
         m.insert(
             "two_phase_committed_total".into(),
@@ -1272,14 +1302,11 @@ fn pbkdf2_hmac_sha256(password: &[u8], salt: &[u8], iterations: u32) -> Result<[
 
 fn generate_scram_nonce() -> Result<String> {
     let mut raw = [0u8; 18];
-    let mut f = std::fs::File::open("/dev/urandom").map_err(|e| {
+    // The OS CSPRNG through `getrandom`, as the rest of the crate uses (`/dev/urandom` does not
+    // exist on Windows).
+    getrandom::getrandom(&mut raw).map_err(|e| {
         DbError::PermissionDenied(format!(
-            "OS CSPRNG (/dev/urandom) unavailable for SCRAM-SHA-256 nonce generation: {e}"
-        ))
-    })?;
-    f.read_exact(&mut raw).map_err(|e| {
-        DbError::PermissionDenied(format!(
-            "OS CSPRNG (/dev/urandom) read failed for SCRAM-SHA-256 nonce generation: {e}"
+            "OS CSPRNG (getrandom) failed for SCRAM-SHA-256 nonce generation: {e}"
         ))
     })?;
     Ok(b64_encode(&raw))
@@ -3318,6 +3345,11 @@ fn is_binary_coercible_pg_type_change(
     false
 }
 
+/// Prefix of the `PgMirrorCheckpoint::pub_membership_ids` token kept for a source pruned on a
+/// warm restart while another tracked source shared its destination; the rest of the token is
+/// that destination table (`TRA-6`).
+const PG_PRUNED_SHARED_TARGET_PREFIX: &str = "__pruned_shared__:";
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PgMirrorCheckpoint {
     pub slot_name: String,
@@ -3339,7 +3371,10 @@ pub struct PgMirrorCheckpoint {
     /// Per-table MVCC visibility snapshots for late-added tables backfilled after initial bootstrap.
     pub backfill_snapshots: BTreeMap<String, PgBackfillSnapshot>,
     /// Per-table PostgreSQL publication membership tokens (`pub_oid:rel_oid:entry_oid`) keyed by
-    /// `"schema.table"`, used to detect table removal + re-addition (`TRA-248`).
+    /// `"schema.table"`, used to detect table removal + re-addition (`TRA-248`). A source pruned
+    /// from `tables` on a warm restart while it shared its destination with another tracked source
+    /// keeps a `__pruned_shared__:<target_table>` token here instead, so a later re-copy into that
+    /// destination fails closed (`TRA-6`).
     pub pub_membership_ids: BTreeMap<String, String>,
     /// Per-table column DDL identity state (`type_mods`, `attnums`, `retired_columns`).
     pub table_column_ddl: BTreeMap<String, PgTableColumnDdlState>,
@@ -3585,6 +3620,35 @@ impl PgMirrorCheckpoint {
         }
         Ok(None)
     }
+
+    /// Fetch and verify only the Object Store copy of the checkpoint. Never reads or writes the
+    /// local file. Returns `Ok(None)` when the object does not exist; any other GET, size,
+    /// integrity, or decryption error is returned to the caller.
+    fn load_remote_only(
+        key_ring: Option<&KeyRing>,
+        remote: &(Arc<dyn ObjectStore>, String),
+    ) -> Result<Option<Self>> {
+        let (store, key) = remote;
+        let raw = match store.get(key) {
+            Ok(raw) => raw,
+            Err(DbError::NotFound(_)) => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        if raw.len() > MAX_STREAMING_STATE_FILE_BYTES {
+            return Err(DbError::PayloadTooLarge(format!(
+                "remote checkpoint object '{key}' ({} bytes) exceeds max allowed {} bytes",
+                raw.len(),
+                MAX_STREAMING_STATE_FILE_BYTES
+            )));
+        }
+        let payload = crate::streaming::decode_sealed_envelope(
+            &raw,
+            PG_CDC_CHECKPOINT_MAGIC,
+            PG_CDC_CHECKPOINT_AAD,
+            key_ring,
+        )?;
+        Ok(Some(Self::from_json_bytes(&payload)?))
+    }
 }
 
 // ============================================================================
@@ -3624,6 +3688,42 @@ pub trait PgCdcSink: Send + Sync {
             "this PgCdcSink implementation does not support deep row-level parity scans".into(),
         ))
     }
+}
+
+/// Parse the `COUNT(*)` cell of a local [`LocalTrajectDbSink`] `count_live_rows` query
+/// (`TRA-154`): a missing, non-integer or negative cell is an error, never a silent `0`.
+fn local_live_row_count_from_cell(target_table: &str, cell: Option<&JsonValue>) -> Result<u64> {
+    let cell = cell.ok_or_else(|| {
+        DbError::Storage(format!(
+            "local count_live_rows for '{target_table}' returned no count cell"
+        ))
+    })?;
+    let cnt_i64 = cell.as_i64().ok_or_else(|| {
+        DbError::Storage(format!(
+            "local count_live_rows for '{target_table}' returned non-integer cell: {cell:?}"
+        ))
+    })?;
+    if cnt_i64 < 0 {
+        return Err(DbError::Storage(format!(
+            "local count_live_rows for '{target_table}' returned negative count: {cnt_i64}"
+        )));
+    }
+    Ok(cnt_i64 as u64)
+}
+
+/// Parse the PostgreSQL `COUNT(*)` text cell read by [`PgMirrorRunner::verify_parity`]
+/// (`TRA-154`): a missing or unparseable count is an error, never a silent `0`.
+fn parse_pg_count_cell(schema: &str, pg_table: &str, raw: Option<&str>) -> Result<u64> {
+    let raw_cnt = raw.ok_or_else(|| {
+        DbError::Storage(format!(
+            "PostgreSQL COUNT(*) for '{schema}.{pg_table}' returned no value"
+        ))
+    })?;
+    raw_cnt.trim().parse::<u64>().map_err(|e| {
+        DbError::Storage(format!(
+            "PostgreSQL COUNT(*) for '{schema}.{pg_table}' returned unparseable count '{raw_cnt}': {e}"
+        ))
+    })
 }
 
 /// Direct zero-hop sink writing into a local/embedded [`TrajectDb`] instance.
@@ -3680,26 +3780,7 @@ impl PgCdcSink for LocalTrajectDbSink {
             "SELECT COUNT(*) AS cnt FROM `{target_table}` FINAL WHERE `{is_deleted_col}` = 0"
         );
         let res = self.db.query(&sql)?;
-        let cell = res
-            .rows
-            .first()
-            .and_then(|r| r.first())
-            .ok_or_else(|| {
-                DbError::Storage(format!(
-                    "local count_live_rows for '{target_table}' returned no count cell"
-                ))
-            })?;
-        let cnt_i64 = cell.as_i64().ok_or_else(|| {
-            DbError::Storage(format!(
-                "local count_live_rows for '{target_table}' returned non-integer cell: {cell:?}"
-            ))
-        })?;
-        if cnt_i64 < 0 {
-            return Err(DbError::Storage(format!(
-                "local count_live_rows for '{target_table}' returned negative count: {cnt_i64}"
-            )));
-        }
-        Ok(cnt_i64 as u64)
+        local_live_row_count_from_cell(target_table, res.rows.first().and_then(|r| r.first()))
     }
 
     fn fetch_live_rows_for_parity(
@@ -4851,11 +4932,16 @@ impl InFlightTx {
             }
         }
         all_entries.sort_by_key(|(_, e)| e.frame_idx);
-        for ((tbl, pk), entry) in all_entries {
-            if self.aborted_subxids.contains(&entry.subxid) {
+        for (key, entry) in all_entries {
+            // A dirty key lost the versions between its RAM stack and its top, so its aborted
+            // entries are kept: the disk walk must see that it skipped an aborted (newer) version
+            // and fall back to the exact full scan instead of returning an older one (`TRA-34`).
+            if self.aborted_subxids.contains(&entry.subxid)
+                && !self.spill_dirty_keys.contains(&key)
+            {
                 continue;
             }
-            if !disk_idx.insert(&tbl, &pk, entry)? {
+            if !disk_idx.insert(&key.0, &key.1, entry)? {
                 self.mark_spill_index_overflowed();
                 return Ok(());
             }
@@ -5592,6 +5678,12 @@ impl InFlightTx {
                         saw_aborted = true;
                         continue;
                     }
+                    if is_dirty_key && saw_aborted {
+                        // A dirty key's chain lacks the versions dropped from its full RAM stack,
+                        // so after skipping an aborted (newer) version this surviving node may be
+                        // older than a dropped one: only the full scan below is exact (`TRA-34`).
+                        break;
+                    }
                     if last_trunc_off.is_some_and(|t_off| t_off > entry.offset)
                         || entry.is_delete
                     {
@@ -5981,6 +6073,12 @@ pub struct PgMirrorRunner {
     last_remote_checkpoint_put: Mutex<Option<Instant>>,
     /// Tracks columns dropped online via `ALTER TABLE ... DROP COLUMN` (`"schema.table" -> {col -> old_oid}`).
     dropped_columns: Mutex<HashMap<String, HashMap<String, u32>>>,
+    /// Columns a `Relation` message reset by an `attnum` change in this runner, with the live
+    /// attnum recorded for them (`"schema.table" -> {col -> attnum}`). The live `pg_attribute`
+    /// lookup can be ahead of the decoded WAL, so the `DROP` of the old column can still follow
+    /// in the stream while that recorded attnum is live under the same name; that `DROP` is
+    /// applied, not refused as a live attnum (`TRA-252`).
+    attnum_resets_ahead: Mutex<HashMap<String, HashMap<String, i16>>>,
     /// Per-table column DDL identity (`atttypmod`, `attnum`) captured during `introspect_and_create_table`.
     introspected_ddl_cache: Mutex<BTreeMap<String, PgTableColumnDdlState>>,
     /// Tracks whether the DLQ table has already been created lazily.
@@ -6054,6 +6152,13 @@ impl PgMirrorRunner {
     }
 }
 
+/// Minimum gap between two non-forced remote checkpoint PUTs (GCS allows about one write per
+/// second to one object). Forced saves ignore it.
+const MIN_REMOTE_CHECKPOINT_INTERVAL: Duration = Duration::from_secs(2);
+
+/// Minimum gap between two Object Store checkpoint GETs inside the deep-parity catch-up wait.
+const REMOTE_CHECKPOINT_RELOAD_POLL_INTERVAL: Duration = Duration::from_millis(250);
+
 impl PgMirrorRunner {
     #[allow(clippy::too_many_arguments)]
     pub fn new(cfg: PgMirrorConfig, sink: Arc<dyn PgCdcSink>) -> Result<Self> {
@@ -6087,6 +6192,7 @@ impl PgMirrorRunner {
             checkpoint: Mutex::new(loaded),
             last_remote_checkpoint_put: Mutex::new(None),
             dropped_columns: Mutex::new(HashMap::new()),
+            attnum_resets_ahead: Mutex::new(HashMap::new()),
             introspected_ddl_cache: Mutex::new(BTreeMap::new()),
             dlq_initialized: AtomicBool::new(false),
             pg_catalog_available: AtomicBool::new(false),
@@ -6121,47 +6227,72 @@ impl PgMirrorRunner {
         Ok(ck.clone())
     }
 
-    /// Reload the local atomic `PGCD01` checkpoint file from disk so non-streaming one-shot
-    /// runners (`--verify-parity-deep`, `--heal-drift`) observe live progress persisted by
-    /// another worker process without clobbering a newer in-process checkpoint.
+    /// Re-read the stored checkpoint so non-streaming one-shot runners (`--verify-parity-deep`,
+    /// `--heal-drift`) see progress that a separate worker saved after this runner was built.
+    ///
+    /// Reads the local `PGCD01` file at `checkpoint_path` and, when `checkpoint_object_store` is
+    /// configured, the Object Store copy as well. It never writes either copy. A stored copy
+    /// replaces the in-memory checkpoint only when its `confirmed_flush_lsn` is higher (or equal
+    /// with more tracked tables), so a newer in-process checkpoint is never rolled back. A worker
+    /// on another host that persists only through the object store becomes visible after its next
+    /// remote PUT; its non-forced saves PUT at most once per `MIN_REMOTE_CHECKPOINT_INTERVAL`.
     fn reload_checkpoint_from_disk(&self) -> Result<PgMirrorCheckpoint> {
-        let disk_opt = PgMirrorCheckpoint::load(
+        self.reload_stored_checkpoint(true)
+    }
+
+    /// `reload_checkpoint_from_disk` with the Object Store GET made optional, so the catch-up
+    /// poll loop in `verify_parity_deep` can re-read the local file on every poll and the remote
+    /// copy less often.
+    fn reload_stored_checkpoint(&self, include_remote: bool) -> Result<PgMirrorCheckpoint> {
+        let local_opt = PgMirrorCheckpoint::load(
             &self.cfg.checkpoint_path,
             self.cfg.key_ring.as_deref(),
             None,
         )?;
+        let remote_opt = match self.cfg.checkpoint_object_store.as_ref() {
+            Some(remote) if include_remote => {
+                PgMirrorCheckpoint::load_remote_only(self.cfg.key_ring.as_deref(), remote)?
+            }
+            _ => None,
+        };
         let mut ck = self
             .checkpoint
             .lock()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-        if let Some(disk_ck) = disk_opt {
-            if (!disk_ck.slot_name.is_empty() && disk_ck.slot_name != self.cfg.slot_name)
-                || (!disk_ck.publication_name.is_empty()
-                    && disk_ck.publication_name != self.cfg.publication_name)
+        for (stored_opt, from_remote) in [(local_opt, false), (remote_opt, true)] {
+            let Some(stored_ck) = stored_opt else {
+                continue;
+            };
+            if (!stored_ck.slot_name.is_empty() && stored_ck.slot_name != self.cfg.slot_name)
+                || (!stored_ck.publication_name.is_empty()
+                    && stored_ck.publication_name != self.cfg.publication_name)
             {
+                let source = match (from_remote, self.cfg.checkpoint_object_store.as_ref()) {
+                    (true, Some((_, key))) => format!("checkpoint object '{key}'"),
+                    _ => format!("checkpoint '{}'", self.cfg.checkpoint_path.display()),
+                };
                 return Err(DbError::InvalidArgument(format!(
-                    "checkpoint '{}' is bound to slot '{}' and publication '{}', but mirror requested slot '{}' and publication '{}'",
-                    self.cfg.checkpoint_path.display(),
-                    disk_ck.slot_name,
-                    disk_ck.publication_name,
+                    "{source} is bound to slot '{}' and publication '{}', but mirror requested slot '{}' and publication '{}'",
+                    stored_ck.slot_name,
+                    stored_ck.publication_name,
                     self.cfg.slot_name,
                     self.cfg.publication_name
                 )));
             }
-            if disk_ck.confirmed_flush_lsn > ck.confirmed_flush_lsn
-                || (disk_ck.confirmed_flush_lsn == ck.confirmed_flush_lsn
-                    && disk_ck.tables.len() > ck.tables.len())
+            if stored_ck.confirmed_flush_lsn > ck.confirmed_flush_lsn
+                || (stored_ck.confirmed_flush_lsn == ck.confirmed_flush_lsn
+                    && stored_ck.tables.len() > ck.tables.len())
             {
                 self.metrics
                     .confirmed_flush_lsn
-                    .store(disk_ck.confirmed_flush_lsn, Ordering::Release);
+                    .store(stored_ck.confirmed_flush_lsn, Ordering::Release);
                 self.metrics
                     .snapshot_complete
-                    .store(disk_ck.snapshot_complete, Ordering::Release);
+                    .store(stored_ck.snapshot_complete, Ordering::Release);
                 self.metrics
                     .tx_committed_total
-                    .store(disk_ck.tx_committed_total, Ordering::Relaxed);
-                *ck = disk_ck;
+                    .store(stored_ck.tx_committed_total, Ordering::Relaxed);
+                *ck = stored_ck;
             }
         }
         if (!ck.slot_name.is_empty() && ck.slot_name != self.cfg.slot_name)
@@ -6211,7 +6342,6 @@ impl PgMirrorRunner {
         //    graceful shutdown) OR >= 2 seconds elapsed since last remote PUT (respects GCS's
         //    1-write/sec per-object rate limit).
         if let Some((ref store, ref key)) = self.cfg.checkpoint_object_store {
-            const MIN_REMOTE_CHECKPOINT_INTERVAL: Duration = Duration::from_secs(2);
             let should_put = if force_remote {
                 true
             } else {
@@ -6388,12 +6518,23 @@ impl PgMirrorRunner {
             {
                 sql_conn.terminate();
                 repl_conn.terminate();
+                if self.cfg.rebootstrap {
+                    return Err(DbError::InvalidArgument(format!(
+                        "--rebootstrap needs an unused replication slot, but PostgreSQL replication slot '{}' already exists and no PGCD01 checkpoint was found at '{}'; refusing to touch the slot or truncate mirrored tables (choose another unused NEW_SLOT, or restore this slot's checkpoint)",
+                        self.cfg.slot_name,
+                        self.cfg.checkpoint_path.display()
+                    )));
+                }
                 return Err(DbError::InvalidArgument(format!(
                     "PostgreSQL replication slot '{}' already exists, but no PGCD01 checkpoint was found at '{}'; refusing to drop an unowned or live slot (restore the checkpoint or pass --allow-rebootstrap-on-missing-checkpoint to drop the slot, truncate mirrored tables, and re-snapshot)",
                     self.cfg.slot_name,
                     self.cfg.checkpoint_path.display()
                 )));
             }
+            // `--rebootstrap NEW_SLOT` with no checkpoint and no such slot yet: reset every resolved
+            // destination, but only after the CREATE below succeeds and the checkpoint records the
+            // new slot. Decided before any save below marks the checkpoint as owned.
+            let fresh_replacement = self.cfg.rebootstrap && !has_owned_checkpoint && !slot_exists;
             // Decide reset from persisted checkpoint (`!ck.tables.is_empty()`) OR stale slot
             // (`slot_exists`) — never skip target truncation if the slot was already dropped
             // before an earlier crash or failed TRUNCATE (`TRA-93`).
@@ -6477,6 +6618,39 @@ impl PgMirrorRunner {
                 .confirmed_flush_lsn
                 .store(consistent_lsn, Ordering::Release);
             self.save_checkpoint_opts(&ck, true)?;
+            if fresh_replacement {
+                // The replacement slot now exists and the saved checkpoint owns it, so a failed
+                // or interrupted TRUNCATE here is redone by the mid-snapshot reset above
+                // (`slot_exists`) on the next attempt. A refused or concurrent CREATE returned
+                // before any destination was touched.
+                let mut targets: BTreeSet<String> = table_specs
+                    .iter()
+                    .map(|(schema, pg_table)| self.cfg.destination_table_name(schema, pg_table))
+                    .collect();
+                targets.extend(ck.tables.values().map(|meta| meta.target_table.clone()));
+                for target_table in &targets {
+                    validate_pg_ident(target_table, "target_table")?;
+                }
+                eprintln!(
+                    "[WARN] pg-mirror: --rebootstrap created replacement slot '{}' (no checkpoint at '{}'); truncating {} mirror target table(s) and re-snapshotting; the previous slot is not touched",
+                    self.cfg.slot_name,
+                    self.cfg.checkpoint_path.display(),
+                    targets.len()
+                );
+                for target_table in &targets {
+                    match self
+                        .sink
+                        .execute_ddl(&format!("TRUNCATE TABLE IF EXISTS `{target_table}`"))
+                    {
+                        Ok(()) | Err(DbError::NotFound(_)) => {}
+                        Err(e) => {
+                            sql_conn.terminate();
+                            repl_conn.terminate();
+                            return Err(e);
+                        }
+                    }
+                }
+            }
 
             let pre_snap_membership = self.fetch_publication_membership(&mut sql_conn)?;
             self.with_copy_lag_sampler(consistent_lsn, shutdown, |eff_shutdown| {
@@ -6522,6 +6696,9 @@ impl PgMirrorRunner {
             //    Any table removed from `--tables` or dropped from the publication is pruned from
             //    `ck.tables` (and persisted immediately) so a subsequent re-add triggers a full
             //    truncate-and-recopy reconciliation instead of silently missing gap changes (`TRA-248`).
+            //    A pruned source whose destination another tracked source shares cannot be
+            //    truncated on re-add, so it keeps a `PG_PRUNED_SHARED_TARGET_PREFIX` token naming
+            //    that destination and its re-copy fails closed (`TRA-6`).
             // 2. Backfill ANY active table that is newly added, re-added (membership token changed),
             //    or whose prior backfill was interrupted (`snapshot_completed == false`) (`TRA-6`).
             let active_keys: BTreeSet<String> = table_specs
@@ -6541,10 +6718,36 @@ impl PgMirrorRunner {
                 })
                 .cloned()
                 .collect();
+            // Decided from the pre-prune entries so sources pruned together are all marked.
+            let pruned_shared_targets: BTreeMap<String, String> = stale_keys
+                .iter()
+                .filter_map(|k| {
+                    let target = ck.tables.get(k)?.target_table.clone();
+                    let shared = ck
+                        .tables
+                        .iter()
+                        .any(|(other, m)| other != k && m.target_table == target);
+                    if shared {
+                        Some((k.clone(), target))
+                    } else {
+                        None
+                    }
+                })
+                .collect();
             for stale_k in stale_keys {
                 ck.tables.remove(&stale_k);
                 ck.backfill_snapshots.remove(&stale_k);
-                ck.pub_membership_ids.remove(&stale_k);
+                match pruned_shared_targets.get(&stale_k) {
+                    Some(target) => {
+                        ck.pub_membership_ids.insert(
+                            stale_k.clone(),
+                            format!("{PG_PRUNED_SHARED_TARGET_PREFIX}{target}"),
+                        );
+                    }
+                    None => {
+                        ck.pub_membership_ids.remove(&stale_k);
+                    }
+                }
                 ck.table_column_ddl.remove(&stale_k);
                 membership_pruned_or_updated = true;
             }
@@ -7167,13 +7370,15 @@ impl PgMirrorRunner {
 
     /// Fail closed before re-copying `key` into a shared destination it already wrote to (`TRA-6`).
     ///
-    /// A prior checkpoint entry for `key` routed to `target_table` means an earlier backfill attempt
-    /// (interrupted, so `snapshot_completed == false`) or an earlier publication membership window
-    /// may have left this source's rows in the target. A non-shared target is truncated before the
-    /// re-copy, but a target shared with another explicitly routed source has no per-source
-    /// discriminator: truncating it would delete the sibling's live rows, and skipping the truncate
-    /// would leave rows deleted or re-keyed in PostgreSQL since then live under `FINAL`. Returns a
-    /// non-retryable `InvalidArgument` naming the table, the sibling and the target instead.
+    /// A prior checkpoint entry for `key` routed to `target_table`, or the pruned-source token a
+    /// warm restart left in `pub_membership_ids` when it removed such an entry, means an earlier
+    /// backfill attempt (interrupted, so `snapshot_completed == false`) or an earlier publication
+    /// or `--tables` membership window may have left this source's rows in the target. A
+    /// non-shared target is truncated before the re-copy, but a target shared with another
+    /// explicitly routed source has no per-source discriminator: truncating it would delete the
+    /// sibling's live rows, and skipping the truncate would leave rows deleted or re-keyed in
+    /// PostgreSQL since then live under `FINAL`. Returns a non-retryable `InvalidArgument` naming
+    /// the table, the sibling and the target instead.
     fn refuse_shared_target_rebackfill(
         &self,
         ck: &PgMirrorCheckpoint,
@@ -7183,7 +7388,12 @@ impl PgMirrorRunner {
         let wrote_target_before = ck
             .tables
             .get(key)
-            .is_some_and(|prev| prev.target_table == target_table);
+            .is_some_and(|prev| prev.target_table == target_table)
+            || ck
+                .pub_membership_ids
+                .get(key)
+                .and_then(|tok| tok.strip_prefix(PG_PRUNED_SHARED_TARGET_PREFIX))
+                == Some(target_table);
         if !wrote_target_before {
             return Ok(());
         }
@@ -7193,7 +7403,7 @@ impl PgMirrorRunner {
                 && self.allows_shared_destination(k.as_str(), key)
         }) {
             return Err(DbError::InvalidArgument(format!(
-                "cannot re-copy PostgreSQL table '{key}' into shared TrajectDB destination '{target_table}' (also routed from '{sibling}'): rows '{key}' wrote in an earlier interrupted backfill or publication membership window cannot be cleared without deleting '{sibling}' rows, and keeping them could leave rows deleted in PostgreSQL live; rebuild the mirror with a new slot, a fresh checkpoint and a clean destination, or remove the checkpoint and restart with --allow-rebootstrap-on-missing-checkpoint"
+                "cannot re-copy PostgreSQL table '{key}' into shared TrajectDB destination '{target_table}' (also routed from '{sibling}'): rows '{key}' wrote in an earlier interrupted backfill or publication or --tables membership window cannot be cleared without deleting '{sibling}' rows, and keeping them could leave rows deleted in PostgreSQL live; rebuild the mirror with a new slot, a fresh checkpoint and a clean destination, or remove the checkpoint and restart with --allow-rebootstrap-on-missing-checkpoint"
             )));
         }
         Ok(())
@@ -7678,12 +7888,16 @@ impl PgMirrorRunner {
                                                 total_copied_ref.fetch_add(n, Ordering::Relaxed);
                                             }
                                             Err(e) => {
-                                                abort_ref.store(true, Ordering::Release);
+                                                // Record the error BEFORE raising the abort flag:
+                                                // workers stopped by the flag fail with a generic
+                                                // "shutdown requested" error, and must never be the
+                                                // one the session reports instead of the root cause.
                                                 if let Ok(mut g) = first_err_ref.lock()
                                                     && g.is_none()
                                                 {
                                                     *g = Some(e);
                                                 }
+                                                abort_ref.store(true, Ordering::Release);
                                             }
                                         }
                                     });
@@ -7831,13 +8045,23 @@ impl PgMirrorRunner {
         // the fail-closed refusal above)!
         ck.tables.insert(key.clone(), meta.clone());
         ck.backfill_snapshots.remove(&key);
+        // The new entry records where this source writes, superseding any pruned-source token the
+        // refusal above let through (one naming another destination, or a now unshared one).
+        if ck
+            .pub_membership_ids
+            .get(&key)
+            .is_some_and(|tok| tok.starts_with(PG_PRUNED_SHARED_TARGET_PREFIX))
+        {
+            ck.pub_membership_ids.remove(&key);
+        }
         self.save_checkpoint_opts(ck, true)?;
 
         // Clear any partial/stale rows left by an interrupted prior backfill or removal window
         // so rows deleted or re-keyed between attempts never remain live under FINAL. A shared
         // target is never truncated here (that would delete sibling sources' rows): reaching this
-        // point with `shared_target` means this source had no prior checkpoint entry routed to
-        // it, because `refuse_shared_target_rebackfill` already refused every re-copy that did.
+        // point with `shared_target` means this source had no prior checkpoint entry or
+        // pruned-source token routed to it, because `refuse_shared_target_rebackfill` already
+        // refused every re-copy that did.
         if !shared_target {
             validate_pg_ident(&meta.target_table, "target_table")?;
             match self
@@ -7847,6 +8071,10 @@ impl PgMirrorRunner {
                 Ok(()) | Err(DbError::NotFound(_)) => {}
                 Err(e) => return Err(e),
             }
+            // The destination is empty now, so no pruned source's rows remain in it.
+            ck.pub_membership_ids.retain(|_, tok| {
+                tok.strip_prefix(PG_PRUNED_SHARED_TARGET_PREFIX) != Some(meta.target_table.as_str())
+            });
         }
 
         let ver_col = self.cfg.compat_columns.version_col();
@@ -8270,6 +8498,9 @@ impl PgMirrorRunner {
                             prep.gid = Some(gid.clone());
                             prepared_txs.insert(gid, prep);
                             self.metrics
+                                .stream_prepared_total
+                                .fetch_add(1, Ordering::Relaxed);
+                            self.metrics
                                 .two_phase_prepared_total
                                 .fetch_add(1, Ordering::Relaxed);
                         }
@@ -8350,7 +8581,7 @@ impl PgMirrorRunner {
                                 let hold = min_prepare_hold(&prepared_txs);
                                 let ack_lsn = safe_ack_lsn(ck.confirmed_flush_lsn, hold, last_acked_lsn);
                                 last_acked_lsn = last_acked_lsn.max(ack_lsn);
-                                let (backfilled, renamed, effective_rel) = self
+                                let (backfilled, renamed, effective_rel, cleared) = self
                                     .ensure_relation_schema_with_shutdown(
                                         &rel,
                                         ck,
@@ -8387,6 +8618,20 @@ impl PgMirrorRunner {
                                     }
                                     for tx in prepared_txs.values_mut() {
                                         rename_buffered_op_columns(&mut tx.ops, &target_tbl, &renamed);
+                                    }
+                                }
+                                if !cleared.is_empty() {
+                                    // TRA-252: in-RAM ops buffered before this Relation (same-transaction
+                                    // DML before a DROP COLUMN or a DROP + re-ADD) still carry the value
+                                    // the column held before the DROP. PostgreSQL no longer has it, so
+                                    // strip it; the column then reads NULL, as in PostgreSQL.
+                                    toast_cache.invalidate_table(&target_tbl);
+                                    strip_buffered_op_columns(&mut cur_tx.ops, &target_tbl, &cleared);
+                                    for tx in streaming_txs.values_mut() {
+                                        strip_buffered_op_columns(&mut tx.ops, &target_tbl, &cleared);
+                                    }
+                                    for tx in prepared_txs.values_mut() {
+                                        strip_buffered_op_columns(&mut tx.ops, &target_tbl, &cleared);
                                     }
                                 }
                             }
@@ -10024,9 +10269,12 @@ impl PgMirrorRunner {
         sql_conn.terminate();
         let sibling_pks = sibling_pks_res?;
 
-        // Stamp tombstones at `version - 1` so pre-TRUNCATE rows (ver <= version - 1) are beaten
-        // (including on equal version via `is_deleted = 1 > 0`), while any post-TRUNCATE INSERT
-        // inside the SAME transaction (ver == version) strictly outranks the tombstone.
+        // Stamp tombstones at `version - 1` so rows from earlier transactions (ver <= version - 1)
+        // are beaten (including on equal version via `is_deleted = 1 > 0`), while any post-TRUNCATE
+        // INSERT inside the SAME transaction (ver == version) strictly outranks the tombstone.
+        // Known gap (`TRA-154`): rows this transaction upserted BEFORE the TRUNCATE also carry
+        // `version` and were flushed by the caller first, so they outrank these tombstones and
+        // stay live.
         let tomb_ver = if version > 0 { version - 1 } else { 0 };
         let max_chunk_rows = self.cfg.snapshot_batch_rows.max(1);
         let mut tomb_chunk: Vec<CustomRow> = Vec::new();
@@ -10146,17 +10394,20 @@ impl PgMirrorRunner {
         Ok(())
     }
 
-    /// Returns `Ok((backfilled, renamed_columns, effective_relation))`: `backfilled == true` when
-    /// a full table backfill or re-snapshot ran (so callers invalidate stale `ToastRowCache`
-    /// entries and drop the in-flight ops the copy covers), `renamed_columns` lists
-    /// `(old_col, new_col)` pairs for in-place `RENAME COLUMN` updates, and `effective_relation`
+    /// Returns `Ok((backfilled, renamed_columns, effective_relation, cleared_columns))`:
+    /// `backfilled == true` when a full table backfill or re-snapshot ran (so callers invalidate
+    /// stale `ToastRowCache` entries and drop the in-flight ops the copy covers), `renamed_columns`
+    /// lists `(old_col, new_col)` pairs for in-place `RENAME COLUMN` updates, `effective_relation`
     /// carries any historical pre-rename column names rewritten to their current target names
-    /// during crash/replay.
+    /// during crash/replay, and `cleared_columns` lists the columns dropped on the target by this
+    /// call (`DROP COLUMN`, or a `DROP` + re-`ADD` that resets the column empty), whose pre-DROP
+    /// values the caller strips from in-RAM buffered ops (`TRA-252`).
     ///
     /// `inflight_spill_holds_target` must be `true` when any in-flight (uncommitted, streamed or
     /// prepared) transaction may hold spilled ops for this relation's target table: those rows
-    /// carry pre-rename column names and cannot be rewritten, so a verified rename fails closed
-    /// before any target DDL runs (`TRA-94`). In-RAM buffered ops are rewritten by the caller.
+    /// carry pre-rename column names or pre-DROP column values and cannot be rewritten, so a
+    /// verified rename (`TRA-94`), a `DROP COLUMN` or a `DROP` + re-`ADD` (`TRA-252`) fails closed
+    /// before that change's target DDL runs. In-RAM buffered ops are rewritten by the caller.
     #[allow(clippy::type_complexity)]
     fn ensure_relation_schema_with_shutdown(
         &self,
@@ -10165,7 +10416,7 @@ impl PgMirrorRunner {
         shutdown: &AtomicBool,
         mut repl_keepalive: Option<(&mut PgWireClient, u64)>,
         inflight_spill_holds_target: bool,
-    ) -> Result<(bool, Vec<(String, String)>, PgRelation)> {
+    ) -> Result<(bool, Vec<(String, String)>, PgRelation, Vec<String>)> {
         validate_pg_ident(&rel.namespace, "schema")?;
         validate_pg_ident(&rel.name, "table")?;
         let key = format!("{}.{}", rel.namespace, rel.name);
@@ -10279,7 +10530,7 @@ impl PgMirrorRunner {
                 .map(|_| ());
             sql_conn.terminate();
             if shutdown.load(Ordering::Acquire) {
-                return Ok((false, Vec::new(), rel.clone()));
+                return Ok((false, Vec::new(), rel.clone(), Vec::new()));
             }
             backfill_res?;
         }
@@ -10361,6 +10612,7 @@ impl PgMirrorRunner {
                 .collect();
             let mut evolved = false;
             let mut renamed_columns: Vec<(String, String)> = Vec::new();
+            let mut cleared_columns: Vec<String> = Vec::new();
 
             // 0a. Detect RENAME COLUMN (`ALTER TABLE ... RENAME COLUMN old TO new`) via matching `attnum`.
             //     The whole rename plan is validated BEFORE any target DDL runs, and a rename that
@@ -10476,6 +10728,12 @@ impl PgMirrorRunner {
                         && prev_an != cur_an
                     {
                         validate_pg_ident(&col.name, "column")?;
+                        if inflight_spill_holds_target {
+                            return Err(DbError::InvalidArgument(format!(
+                                "DROP + re-ADD of column '{key}.{}' (attnum {prev_an} -> {cur_an}) arrived while an in-flight PostgreSQL transaction has already spilled rows for TrajectDB table '{target_table}' to disk; spilled rows still carry the column's pre-DROP values and cannot be rewritten, so the column was NOT reset on the target. Re-bootstrap the mirror (remove the PGCD01 checkpoint and restart with --allow-rebootstrap-on-missing-checkpoint)",
+                                col.name
+                            )));
+                        }
                         let drop_sql = format!(
                             "ALTER TABLE `{target_table}` DROP COLUMN IF EXISTS `{}`",
                             col.name
@@ -10494,9 +10752,14 @@ impl PgMirrorRunner {
                             slot.2 = true;
                         }
                         ddl_state.attnums.insert(col.name.clone(), cur_an);
+                        if let Ok(mut ra) = self.attnum_resets_ahead.lock() {
+                            let entry = ra.entry(key.clone()).or_default();
+                            entry.insert(col.name.clone(), cur_an);
+                        }
                         ddl_state.type_mods.insert(col.name.clone(), col.type_mod);
                         ddl_state.retired_columns.remove(&col.name);
                         ddl_state.rename_aliases.remove(&col.name);
+                        cleared_columns.push(col.name.clone());
                         self.metrics
                             .schema_evolutions_total
                             .fetch_add(1, Ordering::Relaxed);
@@ -10507,7 +10770,8 @@ impl PgMirrorRunner {
 
             // 1. Detect dropped columns (`ALTER TABLE ... DROP COLUMN`) and drop them on the target
             //    so pre-drop values can never be resurrected by a later re-ADD. Never drop a column
-            //    whose tracked `attnum` is still live in PostgreSQL `pg_attribute`.
+            //    whose tracked `attnum` is still live in PostgreSQL `pg_attribute`, unless step 0
+            //    of an earlier `Relation` recorded that attnum for this same name.
             let dropped: Vec<(String, u32)> = existing
                 .columns
                 .iter()
@@ -10517,20 +10781,43 @@ impl PgMirrorRunner {
             if !dropped.is_empty() {
                 if let Some(ref live_an) = live_attnums {
                     for (cname, _) in &dropped {
-                        if let Some(&old_an) = ddl_state.attnums.get(cname)
-                            && live_an.values().any(|&an| an == old_an)
-                        {
+                        let Some(&old_an) = ddl_state.attnums.get(cname) else {
+                            continue;
+                        };
+                        // Step 0 of an earlier `Relation` reset this column from a live catalog
+                        // that was already past its re-ADD, so the attnum it recorded is live
+                        // under the same name. This `Relation` is the DROP of the old column that
+                        // the stream still carried (`TRA-252`), not a replay of a live column.
+                        let reset_an = self
+                            .attnum_resets_ahead
+                            .lock()
+                            .ok()
+                            .and_then(|ra| ra.get(&key).and_then(|m| m.get(cname).copied()));
+                        if reset_an == Some(old_an) && live_an.get(cname) == Some(&old_an) {
+                            continue;
+                        }
+                        if live_an.values().any(|&an| an == old_an) {
                             return Err(DbError::InvalidArgument(format!(
                                 "refusing to DROP column '{key}.{cname}': PostgreSQL attnum {old_an} is still live in pg_attribute (possible historical WAL replay or concurrent rename); manual migration or re-bootstrap is required"
                             )));
                         }
                     }
                 }
+                if inflight_spill_holds_target {
+                    // The destination keeps undeclared keys, and a later re-ADD of the name
+                    // promotes them, so spilled pre-DROP values must never be applied after the
+                    // DROP (`TRA-252`).
+                    let names: Vec<&str> = dropped.iter().map(|(c, _)| c.as_str()).collect();
+                    return Err(DbError::InvalidArgument(format!(
+                        "DROP COLUMN {names:?} on '{key}' arrived while an in-flight PostgreSQL transaction has already spilled rows for TrajectDB table '{target_table}' to disk; spilled rows still carry the dropped column values and cannot be rewritten, so the column(s) were NOT dropped on the target. Re-bootstrap the mirror (remove the PGCD01 checkpoint and restart with --allow-rebootstrap-on-missing-checkpoint)"
+                    )));
+                }
                 for (cname, old_oid) in &dropped {
                     validate_pg_ident(cname, "column")?;
                     let drop_sql =
                         format!("ALTER TABLE `{target_table}` DROP COLUMN IF EXISTS `{cname}`");
                     self.sink.execute_ddl(&drop_sql)?;
+                    cleared_columns.push(cname.clone());
                     ddl_state.retired_columns.insert(cname.clone(), *old_oid);
                     ddl_state.type_mods.remove(cname);
                     ddl_state.attnums.remove(cname);
@@ -10542,6 +10829,14 @@ impl PgMirrorRunner {
                     let entry = dg.entry(key.clone()).or_default();
                     for (cname, old_oid) in &dropped {
                         entry.insert(cname.clone(), *old_oid);
+                    }
+                }
+                // The DROP a step 0 reset was waiting for has now been applied.
+                if let Ok(mut ra) = self.attnum_resets_ahead.lock()
+                    && let Some(entry) = ra.get_mut(&key)
+                {
+                    for (cname, _) in &dropped {
+                        entry.remove(cname);
                     }
                 }
                 existing
@@ -10607,11 +10902,18 @@ impl PgMirrorRunner {
                             .and_then(|mut dg| dg.get_mut(&key).and_then(|m| m.remove(&col.name)))
                             .is_some();
                     if was_retired {
+                        if inflight_spill_holds_target {
+                            return Err(DbError::InvalidArgument(format!(
+                                "re-ADD of dropped column '{key}.{}' arrived while an in-flight PostgreSQL transaction has already spilled rows for TrajectDB table '{target_table}' to disk; spilled rows may still carry the column's pre-DROP values and cannot be rewritten, so the column was NOT re-added on the target. Re-bootstrap the mirror (remove the PGCD01 checkpoint and restart with --allow-rebootstrap-on-missing-checkpoint)",
+                                col.name
+                            )));
+                        }
                         let drop_sql = format!(
                             "ALTER TABLE `{target_table}` DROP COLUMN IF EXISTS `{}`",
                             col.name
                         );
                         self.sink.execute_ddl(&drop_sql)?;
+                        cleared_columns.push(col.name.clone());
                     }
                     let tdb_ty = pg_oid_to_trajectdb_type(col.type_oid, true);
                     let alter_sql = format!(
@@ -10666,7 +10968,7 @@ impl PgMirrorRunner {
                 })();
                 sql_conn.terminate();
                 if shutdown.load(Ordering::Acquire) {
-                    return Ok((false, renamed_columns, effective_rel));
+                    return Ok((false, renamed_columns, effective_rel, cleared_columns));
                 }
                 let _resnap_copied = resnap_res.map_err(|e| {
                     DbError::InvalidArgument(format!(
@@ -10739,7 +11041,7 @@ impl PgMirrorRunner {
             if evolved {
                 self.save_checkpoint_opts(ck, true)?;
             }
-            return Ok((needs_backfill, renamed_columns, effective_rel));
+            return Ok((needs_backfill, renamed_columns, effective_rel, cleared_columns));
         }
 
         // Unreachable when backfill above succeeded cleanly; fail closed rather than creating an empty table.
@@ -10999,17 +11301,8 @@ impl PgMirrorRunner {
                 .first()
                 .and_then(|r| r.rows.first())
                 .and_then(|row| row.first())
-                .and_then(|v| v.as_deref())
-                .ok_or_else(|| {
-                    DbError::Storage(format!(
-                        "PostgreSQL COUNT(*) for '{schema}.{pg_table}' returned no value"
-                    ))
-                })?;
-            let pg_cnt: u64 = raw_cnt.trim().parse().map_err(|e| {
-                DbError::Storage(format!(
-                    "PostgreSQL COUNT(*) for '{schema}.{pg_table}' returned unparseable count '{raw_cnt}': {e}"
-                ))
-            })?;
+                .and_then(|v| v.as_deref());
+            let pg_cnt = parse_pg_count_cell(&schema, &pg_table, raw_cnt)?;
             let target = self.cfg.destination_table_name(&schema, &pg_table);
             *target_pg_totals.entry(target.clone()).or_insert(0) += pg_cnt;
             *target_sources_count.entry(target.clone()).or_insert(0) += 1;
@@ -11246,22 +11539,37 @@ impl PgMirrorRunner {
         }
 
         // 2. Wait until `confirmed_flush_lsn >= pg_read_lsn` before scanning TrajectDB so the
-        //    mirror reflects at least the PG snapshot horizon. Reload the on-disk checkpoint
-        //    each poll so one-shot runners observe live progress from an active worker process;
-        //    bounded so a stopped worker does not block indefinitely.
+        //    mirror reflects at least the PG snapshot horizon. Every 10 ms poll re-reads the
+        //    local checkpoint file, and the Object Store copy (when configured) at most once per
+        //    `REMOTE_CHECKPOINT_RELOAD_POLL_INTERVAL`, so a one-shot runner sees progress that a
+        //    separate worker saves to either copy. The wait stops after 5 s, or once the
+        //    checkpoint has not advanced for 500 ms (`MIN_REMOTE_CHECKPOINT_INTERVAL` + 500 ms
+        //    when an object store is configured, since a worker on another host updates the
+        //    remote copy at most that often), so a stopped worker does not block verification.
         if pg_read_lsn > 0 {
+            let stall_limit = if self.cfg.checkpoint_object_store.is_some() {
+                MIN_REMOTE_CHECKPOINT_INTERVAL + Duration::from_millis(500)
+            } else {
+                Duration::from_millis(500)
+            };
             let wait_start = Instant::now();
             ck = self.reload_checkpoint_from_disk()?;
+            let mut last_remote_reload = Instant::now();
             let mut last_seen_lsn = ck.confirmed_flush_lsn;
             let mut last_progress = Instant::now();
             while ck.confirmed_flush_lsn < pg_read_lsn {
                 if wait_start.elapsed() >= Duration::from_secs(5)
-                    || last_progress.elapsed() >= Duration::from_millis(500)
+                    || last_progress.elapsed() >= stall_limit
                 {
                     break;
                 }
                 std::thread::sleep(Duration::from_millis(10));
-                ck = self.reload_checkpoint_from_disk()?;
+                let include_remote =
+                    last_remote_reload.elapsed() >= REMOTE_CHECKPOINT_RELOAD_POLL_INTERVAL;
+                if include_remote {
+                    last_remote_reload = Instant::now();
+                }
+                ck = self.reload_stored_checkpoint(include_remote)?;
                 if ck.confirmed_flush_lsn > last_seen_lsn {
                     last_seen_lsn = ck.confirmed_flush_lsn;
                     last_progress = Instant::now();
@@ -11738,6 +12046,43 @@ fn rename_buffered_op_columns(
             .collect();
         for (k, v) in moved {
             row.insert(k, v);
+        }
+    }
+}
+
+/// Remove `columns` from the rows of in-RAM buffered `Upsert`/`Delete` ops for `target_table`
+/// after the target dropped them, or dropped and re-added them empty (`TRA-252`). Those ops were
+/// decoded under the previous `Relation` message and still carry the value the column held
+/// before the `DROP COLUMN`, which PostgreSQL no longer has. Applied unchanged, a re-added
+/// column would read that stale value instead of `NULL`, and a dropped column would keep it as
+/// an undeclared key that a later re-`ADD` of the name promotes.
+fn strip_buffered_op_columns(
+    ops: &mut [(u32, BufferedTxOp)],
+    target_table: &str,
+    columns: &[String],
+) {
+    if columns.is_empty() {
+        return;
+    }
+    for (_, op) in ops.iter_mut() {
+        let (t, row) = match op {
+            BufferedTxOp::Upsert {
+                target_table: t,
+                row,
+                ..
+            }
+            | BufferedTxOp::Delete {
+                target_table: t,
+                row,
+                ..
+            } => (t, row),
+            BufferedTxOp::Truncate { .. } => continue,
+        };
+        if t.as_str() != target_table {
+            continue;
+        }
+        for col in columns {
+            row.remove(col.as_str());
         }
     }
 }
@@ -12381,9 +12726,23 @@ mod tests {
         m.toast_hydrations_total.store(7, Ordering::Relaxed);
         m.pk_changes_total.store(2, Ordering::Relaxed);
         m.keepalives_sent_total.store(11, Ordering::Relaxed);
+        m.two_phase_prepared_total.store(5, Ordering::Relaxed);
+        m.stream_prepared_total.store(4, Ordering::Relaxed);
 
         let parsed = json::parse(&m.to_status_json("slot_q", "pub_q")).unwrap();
         assert_eq!(parsed.get("truncates_total").and_then(|v| v.as_i64()), Some(3));
+        assert_eq!(
+            parsed.get("stream_prepared_total").and_then(|v| v.as_i64()),
+            Some(4)
+        );
+        assert_eq!(
+            parsed.get("two_phase_prepared_total").and_then(|v| v.as_i64()),
+            Some(5)
+        );
+        let prom = m.render_prometheus("slot_q");
+        assert!(prom.contains("# TYPE trajectdb_pg_mirror_stream_prepared_total counter\n"));
+        assert!(prom.contains("trajectdb_pg_mirror_stream_prepared_total{slot=\"slot_q\"} 4\n"));
+        assert!(prom.contains("trajectdb_pg_mirror_two_phase_prepared_total{slot=\"slot_q\"} 5\n"));
         assert_eq!(
             parsed.get("toast_hydrations_total").and_then(|v| v.as_i64()),
             Some(7)
@@ -12634,6 +12993,121 @@ mod tests {
 
         // Forced save propagates error so critical transitions don't silently skip remote sync
         assert!(runner.save_checkpoint_opts(&ck, true).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_tra29_reload_checkpoint_reads_object_store_copy_without_writing_local_file() {
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_pg_cdc_ckpt_reload_remote_{}_{}",
+            std::process::id(),
+            now_unix_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store: Arc<dyn ObjectStore> =
+            Arc::new(crate::storage::object_store::InMemoryObjectStore::new());
+        let remote_key = "pg/slot_reload.pgcd".to_string();
+        let db = Arc::new(TrajectDb::open(crate::engine::DbConfig::new(dir.join("db"))).unwrap());
+        let sink: Arc<dyn PgCdcSink> = Arc::new(LocalTrajectDbSink::new(db));
+        let mut cfg = PgMirrorConfig::new(
+            "127.0.0.1",
+            5432,
+            "postgres",
+            "u",
+            "p",
+            "slot_reload",
+            "pub_reload",
+            dir.join("ck.pgcd"),
+        );
+        cfg.checkpoint_object_store = Some((Arc::clone(&store), remote_key.clone()));
+        let remote = cfg.checkpoint_object_store.clone().unwrap();
+
+        // This host's local checkpoint is at 0x100 and the remote object does not exist yet.
+        let local = PgMirrorCheckpoint {
+            slot_name: "slot_reload".into(),
+            publication_name: "pub_reload".into(),
+            confirmed_flush_lsn: 0x100,
+            ..PgMirrorCheckpoint::default()
+        };
+        local.save(&cfg.checkpoint_path, None, None).unwrap();
+        let runner = PgMirrorRunner::new(cfg.clone(), sink).unwrap();
+
+        // 1. No remote object: the reload keeps the local checkpoint.
+        assert_eq!(
+            runner.reload_checkpoint_from_disk().unwrap().confirmed_flush_lsn,
+            0x100
+        );
+
+        // 2. A worker on another host saves 0x900 only through the object store (its local file
+        //    lives on that host). The reload must adopt it and must not rewrite this host's file.
+        let other_host_path = dir.join("other_host.pgcd");
+        let newer = PgMirrorCheckpoint {
+            confirmed_flush_lsn: 0x900,
+            ..local.clone()
+        };
+        newer.save(&other_host_path, None, Some(&remote)).unwrap();
+        assert_eq!(
+            runner.reload_checkpoint_from_disk().unwrap().confirmed_flush_lsn,
+            0x900,
+            "reload must see progress a worker on another host saved through the object store"
+        );
+        assert_eq!(
+            runner.metrics().confirmed_flush_lsn.load(Ordering::Acquire),
+            0x900
+        );
+        let local_after = PgMirrorCheckpoint::load(&cfg.checkpoint_path, None, None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            local_after.confirmed_flush_lsn, 0x100,
+            "reload must never write the local checkpoint file"
+        );
+
+        // 3. Skipping the remote GET, the older local file does not roll the checkpoint back.
+        assert_eq!(
+            runner.reload_stored_checkpoint(false).unwrap().confirmed_flush_lsn,
+            0x900
+        );
+
+        // 4. An older remote copy does not roll the checkpoint back either.
+        let older = PgMirrorCheckpoint {
+            confirmed_flush_lsn: 0x200,
+            ..local.clone()
+        };
+        older.save(&other_host_path, None, Some(&remote)).unwrap();
+        assert_eq!(
+            runner.reload_checkpoint_from_disk().unwrap().confirmed_flush_lsn,
+            0x900
+        );
+
+        // 5. A remote copy bound to another slot fails closed.
+        let foreign = PgMirrorCheckpoint {
+            slot_name: "other_slot".into(),
+            confirmed_flush_lsn: 0xA00,
+            ..local.clone()
+        };
+        foreign.save(&other_host_path, None, Some(&remote)).unwrap();
+        let err = runner.reload_checkpoint_from_disk().unwrap_err();
+        assert!(
+            matches!(err, DbError::InvalidArgument(_))
+                && err
+                    .to_string()
+                    .contains("checkpoint object 'pg/slot_reload.pgcd' is bound to slot 'other_slot'"),
+            "expected InvalidArgument for a remote checkpoint bound to another slot, got {err:?}"
+        );
+
+        // 6. A corrupt remote copy fails closed.
+        store.put(&remote_key, b"not a checkpoint").unwrap();
+        let err = runner.reload_checkpoint_from_disk().unwrap_err();
+        assert!(
+            matches!(err, DbError::Corruption(_)),
+            "expected Corruption for an unreadable remote checkpoint, got {err:?}"
+        );
+        assert_eq!(
+            runner.checkpoint_snapshot().unwrap().confirmed_flush_lsn,
+            0x900
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -13102,6 +13576,33 @@ mod tests {
     }
 
     #[test]
+    fn test_tra31_replacement_slot_rebootstrap_rejects_conflicting_mode() {
+        let mut cfg = PgMirrorConfig::new(
+            "127.0.0.1",
+            5432,
+            "postgres",
+            "u",
+            "p",
+            "slot_replacement",
+            "pub_alpha",
+            "unused_tra31_replacement.pgcd",
+        );
+        assert!(!cfg.rebootstrap, "replacement-slot mode must be off by default");
+        cfg.rebootstrap = true;
+        cfg.validate().unwrap();
+        // Dropping the existing slot and preserving it are mutually exclusive.
+        cfg.allow_rebootstrap_on_missing_checkpoint = true;
+        let err = cfg.validate().unwrap_err();
+        assert!(matches!(err, DbError::InvalidArgument(_)), "got: {err}");
+        assert!(err.to_string().contains("--rebootstrap"), "got: {err}");
+        assert!(
+            err.to_string()
+                .contains("--allow-rebootstrap-on-missing-checkpoint"),
+            "got: {err}"
+        );
+    }
+
+    #[test]
     fn test_tra32_spill_ceiling_enforced_prewrite_with_cleanup() {
         let dir = std::env::temp_dir().join(format!(
             "tra32_spill_cap_{}_{}",
@@ -13326,6 +13827,199 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// `TRA-252`: DML buffered in the same transaction BEFORE a `DROP COLUMN` (and a later re-`ADD`
+    /// of the same name) must not bring the dropped value back, and a spilled in-flight
+    /// transaction that may hold such values must fail closed before the target is touched.
+    #[test]
+    fn test_tra252_unit_drop_readd_clears_buffered_ops_and_spill_fails_closed() {
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_tra252_unit_clear_{}_{}",
+            std::process::id(),
+            now_unix_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Arc::new(TrajectDb::open(crate::engine::DbConfig::new(dir.join("db"))).unwrap());
+        let sink: Arc<dyn PgCdcSink> = Arc::new(LocalTrajectDbSink::new(Arc::clone(&db)));
+        let dead_port = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+        let mut cfg = PgMirrorConfig::new(
+            "127.0.0.1",
+            dead_port,
+            "postgres",
+            "u",
+            "p",
+            "slot_252_clear",
+            "pub_252_clear",
+            dir.join("ck.pgcd"),
+        );
+        cfg.network_policy = NetworkEndpointPolicy {
+            allow_private_endpoints_for_test: true,
+        };
+        let runner = PgMirrorRunner::new(cfg, Arc::clone(&sink)).unwrap();
+
+        sink.execute_ddl(
+            "CREATE TABLE IF NOT EXISTS `s` (\
+             `id` Int64, `status` Nullable(String), `_peerdb_version` Int64\
+             ) ENGINE = ReplacingMergeTree(_peerdb_version) ORDER BY (`id`)",
+        )
+        .unwrap();
+        let seed: Vec<CustomRow> = (1..=3)
+            .map(|id| {
+                let mut r = BTreeMap::new();
+                r.insert("id".into(), JsonValue::Int(id));
+                r.insert("status".into(), JsonValue::String("old".into()));
+                r.insert("_peerdb_version".into(), JsonValue::Int(1));
+                r
+            })
+            .collect();
+        sink.insert_rows("s", seed, "seed-s-clear").unwrap();
+        let count_status = |v: &str| -> i64 {
+            db.query(&format!("SELECT COUNT(*) FROM `s` FINAL WHERE `status` = '{v}'"))
+                .unwrap()
+                .rows[0][0]
+                .as_i64()
+                .unwrap()
+        };
+
+        let mut ck = PgMirrorCheckpoint {
+            slot_name: "slot_252_clear".into(),
+            publication_name: "pub_252_clear".into(),
+            snapshot_complete: true,
+            ..PgMirrorCheckpoint::default()
+        };
+        ck.tables.insert(
+            "public.s".into(),
+            PgMirroredTableMeta {
+                schema: "public".into(),
+                pg_table: "s".into(),
+                target_table: "s".into(),
+                pk_columns: vec!["id".into()],
+                columns: vec![("id".into(), 23, false), ("status".into(), 25, true)],
+                snapshot_completed: true,
+                snapshot_rows: 3,
+            },
+        );
+        let id_col = PgRelationColumn {
+            is_key: true,
+            name: "id".into(),
+            type_oid: 23,
+            type_mod: -1,
+        };
+        let rel_dropped = PgRelation {
+            rel_id: 1003,
+            namespace: "public".into(),
+            name: "s".into(),
+            replica_identity: b'd',
+            columns: vec![id_col.clone()],
+        };
+        let rel_readded = PgRelation {
+            rel_id: 1003,
+            namespace: "public".into(),
+            name: "s".into(),
+            replica_identity: b'd',
+            columns: vec![
+                id_col,
+                PgRelationColumn {
+                    is_key: false,
+                    name: "status".into(),
+                    type_oid: 25,
+                    type_mod: -1,
+                },
+            ],
+        };
+        // `UPDATE s SET status = 'x' WHERE id = 2` decoded under the pre-DROP Relation, plus an op
+        // for another table that must be left alone.
+        let make_upsert = |tbl: &str, id: i64, status: &str| -> BufferedTxOp {
+            let mut row = BTreeMap::new();
+            row.insert("id".into(), JsonValue::Int(id));
+            row.insert("status".into(), JsonValue::String(status.into()));
+            BufferedTxOp::Upsert {
+                target_table: tbl.to_string(),
+                pk_values: vec![("id".into(), JsonValue::Int(id))],
+                row,
+                is_insert: false,
+            }
+        };
+        let mut ops: Vec<(u32, BufferedTxOp)> =
+            vec![(9, make_upsert("s", 2, "x")), (9, make_upsert("other", 2, "keep"))];
+        let shutdown = AtomicBool::new(false);
+
+        // DROP while a spilled in-flight transaction may hold rows for `s`: fail closed, naming the
+        // table and column, before the target or the checkpoint changes.
+        let err = runner
+            .ensure_relation_schema_with_shutdown(&rel_dropped, &mut ck, &shutdown, None, true)
+            .expect_err("DROP COLUMN with spilled rows for the target must fail closed");
+        let msg = err.to_string();
+        assert!(
+            matches!(err, DbError::InvalidArgument(_)) && msg.contains("public.s") && msg.contains("status"),
+            "error must name table and column: {msg}"
+        );
+        assert!(
+            ck.tables["public.s"].columns.iter().any(|(c, _, _)| c == "status"),
+            "a refused DROP must not change the checkpoint"
+        );
+        assert_eq!(count_status("old"), 3, "a refused DROP must not touch the target");
+
+        // DROP without spilled rows: the target column is dropped and reported as cleared.
+        let (_bf, renamed, _rel, cleared) = runner
+            .ensure_relation_schema_with_shutdown(&rel_dropped, &mut ck, &shutdown, None, false)
+            .unwrap();
+        assert!(renamed.is_empty());
+        assert_eq!(cleared, vec!["status".to_string()]);
+        strip_buffered_op_columns(&mut ops, "s", &cleared);
+        match &ops[0].1 {
+            BufferedTxOp::Upsert { row, .. } => {
+                assert!(!row.contains_key("status"), "pre-DROP value must be stripped: {row:?}");
+                assert_eq!(row.get("id"), Some(&JsonValue::Int(2)));
+            }
+            other => panic!("unexpected op {other:?}"),
+        }
+        match &ops[1].1 {
+            BufferedTxOp::Upsert { row, .. } => {
+                assert_eq!(row.get("status"), Some(&JsonValue::String("keep".into())));
+            }
+            other => panic!("unexpected op {other:?}"),
+        }
+
+        // Re-ADD of the retired name while a spilled transaction may hold rows for `s`: fail closed.
+        let err = runner
+            .ensure_relation_schema_with_shutdown(&rel_readded, &mut ck, &shutdown, None, true)
+            .expect_err("re-ADD with spilled rows for the target must fail closed");
+        let msg = err.to_string();
+        assert!(
+            matches!(err, DbError::InvalidArgument(_)) && msg.contains("public.s") && msg.contains("status"),
+            "error must name table and column: {msg}"
+        );
+        assert!(
+            !ck.tables["public.s"].columns.iter().any(|(c, _, _)| c == "status"),
+            "a refused re-ADD must not change the checkpoint"
+        );
+
+        // Re-ADD without spilled rows: the column comes back empty and is reported as cleared.
+        let (_bf, _renamed, _rel, cleared) = runner
+            .ensure_relation_schema_with_shutdown(&rel_readded, &mut ck, &shutdown, None, false)
+            .unwrap();
+        assert_eq!(cleared, vec!["status".to_string()]);
+
+        // Commit applies the stripped op: id=2 reads NULL, as in PostgreSQL, never 'x' or 'old'.
+        let BufferedTxOp::Upsert { row, .. } = &ops[0].1 else {
+            panic!("unexpected op {:?}", ops[0].1);
+        };
+        let mut applied = row.clone();
+        applied.insert("_peerdb_version".into(), JsonValue::Int(2));
+        sink.insert_rows("s", vec![applied], "commit-s-clear").unwrap();
+        assert_eq!(count_status("x"), 0, "stripped pre-DROP value must not reach the target");
+        assert_eq!(count_status("old"), 0, "re-added column must not resurrect 'old'");
+        let id2 = db
+            .query("SELECT `status` FROM `s` FINAL WHERE `id` = 2")
+            .unwrap();
+        assert_eq!(id2.rows.len(), 1);
+        assert_eq!(id2.rows[0][0], JsonValue::Null);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn test_tra94_unit_rename_rejected_without_pg_and_null_toast_fails_closed() {
         let dir = std::env::temp_dir().join(format!(
@@ -13529,6 +14223,80 @@ mod tests {
         assert!(!redacted.contains("s3cr3t"));
         assert!(!redacted.contains("other_secret"));
         assert!(redacted.contains("***"));
+    }
+
+    /// TRA-251 acceptance check 4 (positive controls for the slot-state gate): a healthy slot
+    /// (`reserved`, `extended`, or no `wal_status` column before PG 13) passes with no alert;
+    /// `unreserved` passes but raises the lag alert; a dropped slot keeps the existing
+    /// "no longer exists" fatal Corruption.
+    #[test]
+    fn test_tra251_slot_state_gate_positive_controls() {
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_tra251_slot_gate_{}_{}",
+            std::process::id(),
+            now_unix_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Arc::new(TrajectDb::open(crate::engine::DbConfig::new(dir.join("db"))).unwrap());
+        let sink: Arc<dyn PgCdcSink> = Arc::new(LocalTrajectDbSink::new(Arc::clone(&db)));
+        let cfg = PgMirrorConfig::new(
+            "127.0.0.1",
+            5432,
+            "postgres",
+            "u",
+            "p",
+            "slot_gate_251",
+            "pub_gate_251",
+            dir.join("ck.pgcd"),
+        );
+        let runner = PgMirrorRunner::new(cfg, sink).unwrap();
+        let lsn = 0x16B_3748u64;
+
+        for wal_status in [Some("reserved"), Some("extended"), None] {
+            let healthy = PgSlotStatus {
+                exists: true,
+                wal_status: wal_status.map(str::to_string),
+                ..PgSlotStatus::default()
+            };
+            if let Err(e) = runner.validate_slot_usable_for_streaming(&healthy, lsn) {
+                panic!("healthy slot (wal_status={wal_status:?}) must pass the gate, got {e:?}");
+            }
+            assert!(
+                !runner.metrics.lag_alert_active.load(Ordering::Acquire),
+                "healthy slot (wal_status={wal_status:?}) must not raise the lag alert"
+            );
+        }
+
+        let unreserved = PgSlotStatus {
+            exists: true,
+            wal_status: Some("unreserved".to_string()),
+            ..PgSlotStatus::default()
+        };
+        if let Err(e) = runner.validate_slot_usable_for_streaming(&unreserved, lsn) {
+            panic!("wal_status=unreserved can still recover and must not stop the mirror, got {e:?}");
+        }
+        assert!(
+            runner.metrics.lag_alert_active.load(Ordering::Acquire),
+            "wal_status=unreserved must raise the lag alert"
+        );
+
+        let missing = PgSlotStatus::default();
+        let err = runner
+            .validate_slot_usable_for_streaming(&missing, lsn)
+            .expect_err("a dropped slot after snapshot_complete must fail closed");
+        assert!(
+            matches!(err, DbError::Corruption(_)),
+            "dropped slot must be Corruption, got {err:?}"
+        );
+        let msg = err.to_string();
+        assert!(
+            msg.contains("'slot_gate_251' no longer exists")
+                && msg.contains("confirmed_flush_lsn=0/16B3748")
+                && msg.contains("re-bootstrap"),
+            "dropped-slot error must name the slot, the LSN and re-bootstrap, got: {msg}"
+        );
+        assert!(is_fatal_cdc_error(&err), "dropped-slot error must be fatal");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -13875,6 +14643,154 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// `TRA-34`: a key written from more than `MAX_SPILL_PK_PREV_DEPTH + 1` distinct savepoint
+    /// subxids is marked dirty and loses the versions between its RAM stack and its top. When
+    /// its newest version is aborted (before or after promotion to the on-disk index), the lookup
+    /// must take the exact full scan (with its per-frame keepalive hook) instead of returning an
+    /// older surviving version.
+    #[test]
+    fn test_tra34_dirty_key_aborted_top_falls_back_to_exact_full_scan() {
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_tra34_dirty_{}_{}",
+            std::process::id(),
+            now_unix_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut cfg = PgMirrorConfig::new(
+            "127.0.0.1",
+            5432,
+            "postgres",
+            "u",
+            "p",
+            "slot_tra34_dirty",
+            "pub_tra34_dirty",
+            dir.join("ck.pgcd"),
+        );
+        cfg.tx_spill_threshold_bytes = Some(1);
+        let metrics = PgMirrorMetrics::default();
+        let upsert = |id: i64, body: &str| -> BufferedTxOp {
+            let mut row = BTreeMap::new();
+            row.insert("id".into(), JsonValue::Int(id));
+            row.insert("big".into(), JsonValue::String(body.to_string()));
+            BufferedTxOp::Upsert {
+                target_table: "docs".into(),
+                pk_values: vec![("id".into(), JsonValue::Int(id))],
+                row,
+                is_insert: false,
+            }
+        };
+        let pk7 = [("id".to_string(), JsonValue::Int(7))];
+        let dirty_key = ("docs".to_string(), pk_canonical_key(&pk7));
+        // id=7 written from subxids 1001..=1018 (bodies v01..v18): the RAM stack keeps v01..v16,
+        // v17 is dropped from the index (only the spill file holds it) and the key is dirty.
+        let write_18 = |tx: &mut InFlightTx| {
+            for n in 1..=18u32 {
+                tx.push_op(1000 + n, upsert(7, &format!("v{n:02}")), &cfg, &metrics)
+                    .unwrap();
+            }
+            assert!(tx.is_spilled());
+            assert!(tx.spill_dirty_keys.contains(&dirty_key));
+        };
+        // Three more keys with `spill_pk_index_limit = 3` promote the index to disk.
+        let promote = |tx: &mut InFlightTx| {
+            for id in 101..=103i64 {
+                tx.push_op(1000, upsert(id, &format!("other_{id}")), &cfg, &metrics)
+                    .unwrap();
+            }
+            assert!(tx.spill_disk_index.is_some(), "index must be promoted to disk");
+            assert!(tx.spill_pk_index.is_empty());
+            assert!(!tx.spill_index_overflowed);
+            assert!(
+                tx.spill_dirty_keys.contains(&dirty_key),
+                "the dirty mark must survive promotion"
+            );
+        };
+        let lookup_body = |tx: &mut InFlightTx, scanned: &mut u64| -> String {
+            let row = tx
+                .find_latest_op_for_toast("docs", &pk7, None, |_| {
+                    *scanned += 1;
+                    Ok(())
+                })
+                .unwrap()
+                .expect("key must exist in TX")
+                .expect("key must be an upsert");
+            match row.get("big") {
+                Some(JsonValue::String(s)) => s.clone(),
+                other => panic!("unexpected body {other:?}"),
+            }
+        };
+
+        // A. Newest version aborted AFTER promotion: the disk walk skips aborted v18 and must not
+        //    return v16; it falls back to the full scan, which finds v17.
+        let mut tx_a = InFlightTx::new_active(1000);
+        tx_a.spill_pk_index_limit = 3;
+        write_18(&mut tx_a);
+        promote(&mut tx_a);
+        tx_a.abort_subxid(1018);
+        let mut scanned_a = 0u64;
+        assert_eq!(lookup_body(&mut tx_a, &mut scanned_a), "v17");
+        assert_eq!(tx_a.spill_full_scans, 1);
+        // 21 frames, minus the aborted v18 frame, which the scan skips before the hook.
+        assert_eq!(scanned_a, 20);
+        // An error from the per-frame keepalive hook aborts the scan (fail closed, no stale row).
+        let hook_err = tx_a
+            .find_latest_op_for_toast("docs", &pk7, None, |_| {
+                Err(DbError::Storage("standby keepalive failed".into()))
+            })
+            .expect_err("a keepalive hook error must propagate out of the full scan");
+        assert!(
+            matches!(hook_err, DbError::Storage(ref m) if m.contains("keepalive")),
+            "unexpected error: {hook_err:?}"
+        );
+        assert_eq!(tx_a.spill_full_scans, 2);
+        drop(tx_a);
+
+        // B. Newest version aborted BEFORE promotion: promotion keeps the dirty key's aborted
+        //    entry so the walk still sees the abort and takes the full scan.
+        let mut tx_b = InFlightTx::new_active(1000);
+        tx_b.spill_pk_index_limit = 3;
+        write_18(&mut tx_b);
+        tx_b.abort_subxid(1018);
+        promote(&mut tx_b);
+        let mut scanned_b = 0u64;
+        assert_eq!(lookup_body(&mut tx_b, &mut scanned_b), "v17");
+        assert_eq!(tx_b.spill_full_scans, 1);
+        assert_eq!(scanned_b, 20);
+        drop(tx_b);
+
+        // C. No promotion: the in-RAM lookup of a dirty key with an aborted top scans in full.
+        let mut tx_c = InFlightTx::new_active(1000);
+        write_18(&mut tx_c);
+        tx_c.abort_subxid(1018);
+        assert!(tx_c.spill_disk_index.is_none());
+        let mut scanned_c = 0u64;
+        assert_eq!(lookup_body(&mut tx_c, &mut scanned_c), "v17");
+        assert_eq!(tx_c.spill_full_scans, 1);
+        assert_eq!(scanned_c, 17);
+        drop(tx_c);
+
+        // D. A dirty key whose newest version is live stays an O(1) indexed read after promotion;
+        //    once a post-promotion write and v18 are both aborted, the full scan finds v17.
+        let mut tx_d = InFlightTx::new_active(1000);
+        tx_d.spill_pk_index_limit = 3;
+        write_18(&mut tx_d);
+        promote(&mut tx_d);
+        let mut scanned_d = 0u64;
+        assert_eq!(lookup_body(&mut tx_d, &mut scanned_d), "v18");
+        assert_eq!(tx_d.spill_full_scans, 0);
+        assert_eq!(scanned_d, 0);
+        tx_d.push_op(1019, upsert(7, "v19"), &cfg, &metrics).unwrap();
+        tx_d.abort_subxid(1019);
+        tx_d.abort_subxid(1018);
+        assert_eq!(lookup_body(&mut tx_d, &mut scanned_d), "v17");
+        assert_eq!(tx_d.spill_full_scans, 1);
+        // 22 frames, minus the aborted v18 and v19 frames.
+        assert_eq!(scanned_d, 20);
+        drop(tx_d);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn test_tra373_lag_fallback_without_fresh_reading_keeps_measured_backlog() {
         const MIB: u64 = 1024 * 1024;
@@ -14146,6 +15062,80 @@ mod tests {
     }
 
     #[test]
+    fn test_tra154_count_cells_fail_closed_on_non_integer_and_unparseable_counts() {
+        // 1. Local sink `COUNT(*)` cell, as parsed by `LocalTrajectDbSink::count_live_rows`.
+        assert_eq!(
+            local_live_row_count_from_cell("t", Some(&JsonValue::Int(7))).unwrap(),
+            7
+        );
+        for bad in [
+            JsonValue::String("not-a-count".into()),
+            JsonValue::Float(1.5),
+            JsonValue::Bool(true),
+            JsonValue::Null,
+        ] {
+            let err = local_live_row_count_from_cell("t", Some(&bad))
+                .expect_err("a non-integer local COUNT(*) cell must return Err, never 0");
+            assert!(err.to_string().contains("non-integer cell"), "{err}");
+        }
+        let err = local_live_row_count_from_cell("t", Some(&JsonValue::Int(-1)))
+            .expect_err("a negative local COUNT(*) cell must return Err");
+        assert!(err.to_string().contains("negative count"), "{err}");
+        let err = local_live_row_count_from_cell("t", None)
+            .expect_err("a missing local COUNT(*) cell must return Err");
+        assert!(err.to_string().contains("no count cell"), "{err}");
+
+        // 2. PostgreSQL `COUNT(*)` text cell, as parsed by `PgMirrorRunner::verify_parity`.
+        assert_eq!(
+            parse_pg_count_cell("public", "t", Some(" 42 ")).unwrap(),
+            42
+        );
+        for bad in ["", "abc", "-1", "1.5", "12abc"] {
+            let err = parse_pg_count_cell("public", "t", Some(bad))
+                .expect_err("an unparseable PostgreSQL COUNT(*) must return Err, never 0");
+            assert!(err.to_string().contains("unparseable count"), "{err}");
+            assert!(err.to_string().contains("public.t"), "{err}");
+        }
+        let err = parse_pg_count_cell("public", "t", None)
+            .expect_err("a missing PostgreSQL COUNT(*) value must return Err");
+        assert!(err.to_string().contains("returned no value"), "{err}");
+
+        // 3. The local sink still counts live rows of a real mirror table through the helper.
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_pg_cdc_cnt_ok_{}_{}",
+            std::process::id(),
+            now_unix_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Arc::new(TrajectDb::open(crate::engine::DbConfig::new(dir.join("db"))).unwrap());
+        let sink = LocalTrajectDbSink::new(db);
+        let compat = PgCdcCompatColumns::PeerDb;
+        let cnt_cols: [(String, u32, bool); 2] =
+            [("id".to_string(), 20, false), ("v".to_string(), 25, true)];
+        let cnt_pks: [String; 1] = ["id".to_string()];
+        let ddl = build_create_mirror_table_ddl("cnt_ok", &cnt_cols, &cnt_pks, compat).unwrap();
+        sink.execute_ddl(&ddl).unwrap();
+        let rows: Vec<CustomRow> = [(1i64, 0i64), (2, 0), (3, 1)]
+            .into_iter()
+            .map(|(id, del)| {
+                let mut r: CustomRow = BTreeMap::new();
+                r.insert("id".into(), JsonValue::Int(id));
+                r.insert("v".into(), JsonValue::String(format!("v{id}")));
+                r.insert(compat.version_col().to_string(), JsonValue::Int(10));
+                r.insert(compat.is_deleted_col().to_string(), JsonValue::Int(del));
+                r
+            })
+            .collect();
+        sink.insert_rows("cnt_ok", rows, "seed-cnt-ok").unwrap();
+        assert_eq!(
+            sink.count_live_rows("cnt_ok", compat.is_deleted_col()).unwrap(),
+            2,
+            "the deleted row must not be counted"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn test_rename_alias_replay_and_shared_destination_retype_guard() {
         let dir = std::env::temp_dir().join(format!(
             "tdb_pg_cdc_rename_alias_{}_{}",
@@ -14241,10 +15231,11 @@ mod tests {
             ],
         };
         let shutdown = AtomicBool::new(false);
-        let (_bf, renamed, eff_rel) = runner
+        let (_bf, renamed, eff_rel, cleared) = runner
             .ensure_relation_schema_with_shutdown(&pre_rename_rel, &mut ck, &shutdown, None, false)
             .expect("replayed pre-rename Relation must translate via rename_aliases without dropping b");
         assert!(renamed.is_empty());
+        assert!(cleared.is_empty(), "a replayed pre-rename Relation must not clear any column");
         assert_eq!(eff_rel.columns[1].name, "b");
         let val = db
             .query("SELECT b FROM `r_alias` FINAL WHERE id = 1")

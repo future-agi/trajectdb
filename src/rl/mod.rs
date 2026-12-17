@@ -69,6 +69,11 @@ pub struct TraceRlView {
     /// rollout forest so multi-turn rollouts are scored at their final turn(s) rather than
     /// collapsed onto `first_dag_head`.
     pub leaf_dag_heads: Vec<Hash256>,
+    /// Set when the Merkle-DAG walk that resolves `leaf_dag_heads` failed for this trace (for
+    /// example a cycle or an unreadable DAG node). `leaf_dag_heads` is then empty, and
+    /// [`forest_io::compute_rollout_forest_from_views`] returns this error for the trace instead
+    /// of scoring it at `first_dag_head`, the same as the spans path.
+    pub leaf_dag_heads_error: Option<String>,
     /// `true` if any span's `context_dag_head` could not be reconstructed from the Merkle store.
     /// Contamination gates treat such traces as fail-closed (excluded/flagged).
     pub prompt_unreadable: bool,
@@ -328,8 +333,13 @@ pub fn build_rl_views(
                 .or_else(|| DagNode::inline_head(&s.input_messages))
         });
         let sps_refs: Vec<&Span> = sps.iter().collect();
-        let leaf_dag_heads = resolve_trace_forest_heads(&sps_refs, &merkle_handle)
-            .unwrap_or_else(|_| first_dag_head.into_iter().collect());
+        // A failed DAG walk is recorded, not papered over with `first_dag_head`: the rollout
+        // forest views path then fails for this trace like the spans path does (`TRA-331`).
+        let (leaf_dag_heads, leaf_dag_heads_error) =
+            match resolve_trace_forest_heads(&sps_refs, &merkle_handle) {
+                Ok(heads) => (heads, None),
+                Err(e) => (Vec::new(), Some(e.to_string())),
+            };
         let mut prompt_unreadable = false;
         let full_prompt_text = if let Some(s) = prompt
             && !s.input_messages.is_empty()
@@ -566,6 +576,7 @@ pub fn build_rl_views(
             error_count: tree.error_count,
             first_dag_head,
             leaf_dag_heads,
+            leaf_dag_heads_error,
             prompt_unreadable,
             output_preview: output_full,
             full_prompt_text,

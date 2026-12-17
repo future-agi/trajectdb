@@ -725,6 +725,175 @@ fn test_tra252_live_pg_buffered_update_before_retype_not_reverted() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+/// `TRA-252`: back-to-back `DROP COLUMN` + `ADD COLUMN` of the same name inside ONE transaction,
+/// with a change before the DROP and one after the ADD. The change before the DROP is decoded under
+/// the old Relation and buffered with the old value; the post-DDL Relation resets the column
+/// (attnum change), and that buffered value must not be applied over the empty column at commit.
+///
+/// Ignored while TRA-252 stays open: when PostgreSQL sends a Relation before the first change of
+/// the transaction (after a reconnect or relcache invalidation), the reset happens before the
+/// change is buffered and the pre-DROP value survives. That limit is documented in the
+/// PostgreSQL CDC guide and needs the truncate-and-recopy design. CI hit this race on one run.
+#[test]
+#[ignore = "TRA-252 open: an early Relation before a same-transaction DROP + re-ADD keeps the pre-DROP value (documented limit)"]
+fn test_tra252_live_pg_same_tx_change_before_back_to_back_drop_readd() {
+    let dir = temp_dir("same_tx_b2b");
+    let Some(pg) = LivePostgresGuard::try_spawn(&dir) else {
+        eprintln!(
+            "SKIPPING test_tra252_live_pg_same_tx_change_before_back_to_back_drop_readd: local postgres unavailable"
+        );
+        let _ = fs::remove_dir_all(&dir);
+        return;
+    };
+    pg.exec_sql(
+        r#"
+        CREATE TABLE s_tx_b2b(id int PRIMARY KEY, status text, note text);
+        INSERT INTO s_tx_b2b SELECT g, 'old', '' FROM generate_series(1, 20) g;
+        CREATE PUBLICATION p_tra252_e FOR TABLE s_tx_b2b;
+        "#,
+    );
+    let (db, shutdown, handle) = start_retype_mirror(
+        &pg,
+        &dir,
+        "slot_tra252_e",
+        "p_tra252_e",
+        "s_tx_b2b",
+        Duration::from_millis(50),
+    );
+
+    pg.exec_sql(
+        "BEGIN; \
+         UPDATE s_tx_b2b SET status = 'x' WHERE id = 5; \
+         ALTER TABLE s_tx_b2b DROP COLUMN status; \
+         ALTER TABLE s_tx_b2b ADD COLUMN status text; \
+         UPDATE s_tx_b2b SET note = 'post' WHERE id = 1; \
+         COMMIT;",
+    );
+    // A later transaction proves the DDL transaction's commit was applied.
+    pg.exec_sql("INSERT INTO s_tx_b2b (id, note) VALUES (21, 'after');");
+    wait_until(Duration::from_secs(30), "post-DDL commit applied", || {
+        handle.is_finished()
+            || query_i64(&db, "SELECT COUNT(*) FROM `s_tx_b2b` FINAL WHERE `id` = 21") == 1
+    });
+    assert!(
+        !handle.is_finished(),
+        "mirror stopped unexpectedly during same-transaction DROP + ADD"
+    );
+    assert_eq!(
+        pg.exec_sql("SELECT count(*) FROM s_tx_b2b WHERE status IS NOT NULL").trim(),
+        "0",
+        "PostgreSQL itself has status NULL on every row"
+    );
+    assert_eq!(
+        query_i64(&db, "SELECT COUNT(*) FROM `s_tx_b2b` FINAL WHERE `status` = 'x'"),
+        0,
+        "a change buffered before the DROP must not bring 'x' back after the re-ADD"
+    );
+    assert_eq!(
+        query_i64(&db, "SELECT COUNT(*) FROM `s_tx_b2b` FINAL WHERE `status` = 'old'"),
+        0,
+        "the re-added column must not resurrect 'old'"
+    );
+    assert_eq!(
+        query_i64(&db, "SELECT COUNT(*) FROM `s_tx_b2b` FINAL WHERE `id` = 5"),
+        1,
+        "row 5 itself must still be present"
+    );
+    assert_eq!(
+        query_i64(&db, "SELECT COUNT(*) FROM `s_tx_b2b` FINAL WHERE `note` = 'post'"),
+        1,
+        "the change after the ADD must be present"
+    );
+
+    shutdown.store(true, Ordering::Release);
+    handle.join().unwrap().unwrap();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// `TRA-252`: `DROP COLUMN`, a change, then `ADD COLUMN` of the same name inside ONE transaction,
+/// with a change before the DROP and one after the ADD. The DROP Relation drops the target column
+/// and the re-ADD Relation re-adds the retired name empty; the value buffered before the DROP must
+/// not reach the re-added column at commit.
+#[test]
+fn test_tra252_live_pg_same_tx_change_before_drop_change_readd() {
+    let dir = temp_dir("same_tx_drop_mid_readd");
+    let Some(pg) = LivePostgresGuard::try_spawn(&dir) else {
+        eprintln!(
+            "SKIPPING test_tra252_live_pg_same_tx_change_before_drop_change_readd: local postgres unavailable"
+        );
+        let _ = fs::remove_dir_all(&dir);
+        return;
+    };
+    pg.exec_sql(
+        r#"
+        CREATE TABLE s_tx_mid(id int PRIMARY KEY, status text, note text);
+        INSERT INTO s_tx_mid SELECT g, 'old', '' FROM generate_series(1, 20) g;
+        CREATE PUBLICATION p_tra252_f FOR TABLE s_tx_mid;
+        "#,
+    );
+    let (db, shutdown, handle) = start_retype_mirror(
+        &pg,
+        &dir,
+        "slot_tra252_f",
+        "p_tra252_f",
+        "s_tx_mid",
+        Duration::from_millis(50),
+    );
+
+    pg.exec_sql(
+        "BEGIN; \
+         UPDATE s_tx_mid SET status = 'y' WHERE id = 6; \
+         ALTER TABLE s_tx_mid DROP COLUMN status; \
+         UPDATE s_tx_mid SET note = 'mid' WHERE id = 2; \
+         ALTER TABLE s_tx_mid ADD COLUMN status text; \
+         UPDATE s_tx_mid SET status = 'fresh' WHERE id = 3; \
+         COMMIT;",
+    );
+    pg.exec_sql("INSERT INTO s_tx_mid (id, note) VALUES (21, 'after');");
+    wait_until(Duration::from_secs(30), "post-DDL commit applied", || {
+        handle.is_finished()
+            || query_i64(&db, "SELECT COUNT(*) FROM `s_tx_mid` FINAL WHERE `id` = 21") == 1
+    });
+    assert!(
+        !handle.is_finished(),
+        "mirror stopped unexpectedly during same-transaction DROP, change, ADD"
+    );
+    assert_eq!(
+        pg.exec_sql("SELECT count(*) FROM s_tx_mid WHERE status IS NOT NULL").trim(),
+        "1",
+        "PostgreSQL itself has a status only on row 3"
+    );
+    assert_eq!(
+        query_i64(&db, "SELECT COUNT(*) FROM `s_tx_mid` FINAL WHERE `status` = 'y'"),
+        0,
+        "a change buffered before the DROP must not bring 'y' back after the re-ADD"
+    );
+    assert_eq!(
+        query_i64(&db, "SELECT COUNT(*) FROM `s_tx_mid` FINAL WHERE `status` = 'old'"),
+        0,
+        "the re-added column must not resurrect 'old'"
+    );
+    assert_eq!(
+        query_i64(&db, "SELECT COUNT(*) FROM `s_tx_mid` FINAL WHERE `status` = 'fresh'"),
+        1,
+        "the change after the ADD must be present"
+    );
+    assert_eq!(
+        query_i64(&db, "SELECT COUNT(*) FROM `s_tx_mid` FINAL WHERE `note` = 'mid'"),
+        1,
+        "the change between the DROP and the ADD must be present"
+    );
+    assert_eq!(
+        query_i64(&db, "SELECT COUNT(*) FROM `s_tx_mid` FINAL WHERE `id` = 6"),
+        1,
+        "row 6 itself must still be present"
+    );
+
+    shutdown.store(true, Ordering::Release);
+    handle.join().unwrap().unwrap();
+    let _ = fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn test_live_pg_retype_using_and_drop_readd_buffered_batch_race() {
     let dir = temp_dir("buffered_batch_race");

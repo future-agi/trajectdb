@@ -1,0 +1,140 @@
+--- B=1 SQ8 (TIV1) ---
+==================================================================================
+TrajectDB .tivf Multi-Tenant ANN Vector Benchmark
+==================================================================================
+Config: vectors=1000000 | dim=384 | nlist=1024 | tenants=100 | queries=200 | top_k=10 | threads=32 | simd=avx2 | rabitq_bits=1 | exact_rerank=false | cache=256 MiB
+Generated 1000000 unit-normalized 384d vectors (64 clusters, 100 tenants) + 200 queries in 1.29s
+Exact SIMD brute-force ground truth computed in 3.91s (1T P50=78.05 ms, P95=82.57 ms, 1T QPS=12.9, 32T QPS=145.4)
+
+Build & Footprint Summary:
+  Build Time:          5.29 s (189004 vectors/sec)
+  Raw f32 Vectors:     1464.84 MiB
+  .tivf Disk File:     457.58 MiB (3.20x ratio vs raw f32; Stage-1 RaBitQ = 82.20 MiB, 17.8x compression)
+  Index Resident RAM:  1.555 MiB (942.2x RAM reduction vs raw f32)
+
+Mode                             Recall@K  1T P50 ms  1T P95 ms     1T QPS      MT QPS    Leaks
+-----------------------------------------------------------------------------------------------
+Exact Brute-Force (SIMD)           1.0000     78.046     82.566       12.9       145.4        0
+.tivf Unfiltered (np=8)            0.8675      2.065      6.941      376.1      6223.7        0
+  stages: s0=0.044ms s1_rq=1.106ms s1.5_sq8=1.507ms (7.8c) s2_tv01=0.000ms (0.0c, 0.0% pruned, 3845.3KB/q)
+.tivf ACORN Tenant (np=8)          0.8995      1.437      2.825      723.3      6107.5        0
+  stages: s0=0.034ms s1_rq=0.263ms s1.5_sq8=1.083ms (7.8c) s2_tv01=0.000ms (0.0c, 0.0% pruned, 3530.8KB/q)
+.tivf Unfiltered (np=16)           0.9170      2.324      3.518      440.9      5943.6        0
+  stages: s0=0.039ms s1_rq=0.982ms s1.5_sq8=1.246ms (11.1c) s2_tv01=0.000ms (0.0c, 0.0% pruned, 4083.5KB/q)
+.tivf ACORN Tenant (np=16)         0.9690      1.677      2.610      630.0      5477.2        0
+  stages: s0=0.039ms s1_rq=0.317ms s1.5_sq8=1.228ms (11.1c) s2_tv01=0.000ms (0.0c, 0.0% pruned, 4058.9KB/q)
+.tivf Unfiltered (np=32)           0.9205      2.966      4.243      344.4      4679.0        0
+  stages: s0=0.035ms s1_rq=1.629ms s1.5_sq8=1.237ms (11.6c) s2_tv01=0.000ms (0.0c, 0.0% pruned, 4122.1KB/q)
+.tivf ACORN Tenant (np=32)         0.9720      1.824      2.677      590.2      5309.1        0
+  stages: s0=0.034ms s1_rq=0.428ms s1.5_sq8=1.230ms (11.6c) s2_tv01=0.000ms (0.0c, 0.0% pruned, 4097.8KB/q)
+.tivf Unfiltered (np=64)           0.9205      4.410      5.790      225.7      3489.0        0
+  stages: s0=0.036ms s1_rq=3.164ms s1.5_sq8=1.227ms (11.6c) s2_tv01=0.000ms (0.0c, 0.0% pruned, 4076.9KB/q)
+.tivf ACORN Tenant (np=64)         0.9720      2.087      2.990      512.4      4387.5        0
+  stages: s0=0.036ms s1_rq=0.684ms s1.5_sq8=1.229ms (11.6c) s2_tv01=0.000ms (0.0c, 0.0% pruned, 4124.1KB/q)
+
+Working-Set RAM (index + active block cache): 233.27 MiB (6.28x reduction vs raw f32)
+--- B=2 zero-rerank (TIV2 AVX2) ---
+==================================================================================
+TrajectDB .tivf Multi-Tenant ANN Vector Benchmark
+==================================================================================
+Config: vectors=1000000 | dim=384 | nlist=1024 | tenants=100 | queries=200 | top_k=10 | threads=32 | simd=avx2 | rabitq_bits=2 | exact_rerank=false | cache=256 MiB
+Generated 1000000 unit-normalized 384d vectors (64 clusters, 100 tenants) + 200 queries in 1.28s
+Exact SIMD brute-force ground truth computed in 3.40s (1T P50=73.10 ms, P95=77.75 ms, 1T QPS=13.6, 32T QPS=198.3)
+
+Build & Footprint Summary:
+  Build Time:          6.07 s (164659 vectors/sec)
+  Raw f32 Vectors:     1464.84 MiB
+  .tivf Disk File:     145.83 MiB (10.05x ratio vs raw f32; Stage-1 RaBitQ = 144.27 MiB, 10.2x compression)
+  Index Resident RAM:  1.555 MiB (942.2x RAM reduction vs raw f32)
+
+Mode                             Recall@K  1T P50 ms  1T P95 ms     1T QPS      MT QPS    Leaks
+-----------------------------------------------------------------------------------------------
+Exact Brute-Force (SIMD)           1.0000     73.105     77.751       13.6       198.3        0
+.tivf Unfiltered (np=8)            0.5785      0.311      5.733      679.9     24381.4        0
+  stages: s0=0.038ms s1_rq=1.431ms s1.5_sq8=0.000ms (0.0c) s2_tv01=0.000ms (0.0c, 0.0% pruned, 540.5KB/q)
+.tivf ACORN Tenant (np=8)          0.6335      0.233      0.289     4253.3     25698.9        0
+  stages: s0=0.036ms s1_rq=0.197ms s1.5_sq8=0.000ms (0.0c) s2_tv01=0.000ms (0.0c, 0.0% pruned, 0.0KB/q)
+.tivf Unfiltered (np=16)           0.5915      0.316      0.581     2714.9     22781.5        0
+  stages: s0=0.035ms s1_rq=0.332ms s1.5_sq8=0.000ms (0.0c) s2_tv01=0.000ms (0.0c, 0.0% pruned, 27.6KB/q)
+.tivf ACORN Tenant (np=16)         0.6665      0.255      0.311     3846.4     22370.6        0
+  stages: s0=0.034ms s1_rq=0.223ms s1.5_sq8=0.000ms (0.0c) s2_tv01=0.000ms (0.0c, 0.0% pruned, 0.0KB/q)
+.tivf Unfiltered (np=32)           0.5920      0.483      0.640     2038.1     14262.0        0
+  stages: s0=0.035ms s1_rq=0.453ms s1.5_sq8=0.000ms (0.0c) s2_tv01=0.000ms (0.0c, 0.0% pruned, 3.3KB/q)
+.tivf ACORN Tenant (np=32)         0.6695      0.290      0.379     3380.8     20400.4        0
+  stages: s0=0.036ms s1_rq=0.257ms s1.5_sq8=0.000ms (0.0c) s2_tv01=0.000ms (0.0c, 0.0% pruned, 0.0KB/q)
+.tivf Unfiltered (np=64)           0.5920      0.868      1.093     1124.9      8942.1        0
+  stages: s0=0.037ms s1_rq=0.851ms s1.5_sq8=0.000ms (0.0c) s2_tv01=0.000ms (0.0c, 0.0% pruned, 6.6KB/q)
+.tivf ACORN Tenant (np=64)         0.6695      0.324      0.456     2940.7     19189.1        0
+  stages: s0=0.035ms s1_rq=0.303ms s1.5_sq8=0.000ms (0.0c) s2_tv01=0.000ms (0.0c, 0.0% pruned, 0.0KB/q)
+
+Working-Set RAM (index + active block cache): 168.88 MiB (8.67x reduction vs raw f32)
+--- B=4 zero-rerank (TIV2 AVX2) ---
+==================================================================================
+TrajectDB .tivf Multi-Tenant ANN Vector Benchmark
+==================================================================================
+Config: vectors=1000000 | dim=384 | nlist=1024 | tenants=100 | queries=200 | top_k=10 | threads=32 | simd=avx2 | rabitq_bits=4 | exact_rerank=false | cache=256 MiB
+Generated 1000000 unit-normalized 384d vectors (64 clusters, 100 tenants) + 200 queries in 1.32s
+Exact SIMD brute-force ground truth computed in 3.50s (1T P50=74.02 ms, P95=76.81 ms, 1T QPS=13.5, 32T QPS=184.9)
+
+Build & Footprint Summary:
+  Build Time:          6.55 s (152700 vectors/sec)
+  Raw f32 Vectors:     1464.84 MiB
+  .tivf Disk File:     250.45 MiB (5.85x ratio vs raw f32; Stage-1 RaBitQ = 248.89 MiB, 5.9x compression)
+  Index Resident RAM:  1.555 MiB (942.2x RAM reduction vs raw f32)
+
+Mode                             Recall@K  1T P50 ms  1T P95 ms     1T QPS      MT QPS    Leaks
+-----------------------------------------------------------------------------------------------
+Exact Brute-Force (SIMD)           1.0000     74.020     76.807       13.5       184.9        0
+.tivf Unfiltered (np=8)            0.8295      0.727      9.711      359.2      8817.1        0
+  stages: s0=0.064ms s1_rq=2.717ms s1.5_sq8=0.000ms (0.0c) s2_tv01=0.000ms (0.0c, 0.0% pruned, 1082.8KB/q)
+.tivf ACORN Tenant (np=8)          0.8315      0.603      3.215     1020.3     11829.0        0
+  stages: s0=0.039ms s1_rq=0.939ms s1.5_sq8=0.000ms (0.0c) s2_tv01=0.000ms (0.0c, 0.0% pruned, 435.1KB/q)
+.tivf Unfiltered (np=16)           0.8565      1.089      4.399      641.7      7075.0        0
+  stages: s0=0.036ms s1_rq=1.520ms s1.5_sq8=0.000ms (0.0c) s2_tv01=0.000ms (0.0c, 0.0% pruned, 683.2KB/q)
+.tivf ACORN Tenant (np=16)         0.8795      0.913      3.814      752.6      7718.9        0
+  stages: s0=0.037ms s1_rq=1.289ms s1.5_sq8=0.000ms (0.0c) s2_tv01=0.000ms (0.0c, 0.0% pruned, 664.1KB/q)
+.tivf Unfiltered (np=32)           0.8590      1.950      5.953      410.0      4238.3        0
+  stages: s0=0.038ms s1_rq=2.399ms s1.5_sq8=0.000ms (0.0c) s2_tv01=0.000ms (0.0c, 0.0% pruned, 1087.4KB/q)
+.tivf ACORN Tenant (np=32)         0.8825      1.493      5.438      510.2      5831.8        0
+  stages: s0=0.045ms s1_rq=1.912ms s1.5_sq8=0.000ms (0.0c) s2_tv01=0.000ms (0.0c, 0.0% pruned, 982.7KB/q)
+.tivf Unfiltered (np=64)           0.8590      4.575      9.705      206.9      2458.2        0
+  stages: s0=0.076ms s1_rq=4.756ms s1.5_sq8=0.000ms (0.0c) s2_tv01=0.000ms (0.0c, 0.0% pruned, 2073.5KB/q)
+.tivf ACORN Tenant (np=64)         0.8825      3.939      8.829      233.5      3800.4        0
+  stages: s0=0.068ms s1_rq=4.210ms s1.5_sq8=0.000ms (0.0c) s2_tv01=0.000ms (0.0c, 0.0% pruned, 2269.8KB/q)
+
+Working-Set RAM (index + active block cache): 245.23 MiB (5.97x reduction vs raw f32)
+--- B=4 + sparse TV01 rerank (TIV2 AVX2) ---
+==================================================================================
+TrajectDB .tivf Multi-Tenant ANN Vector Benchmark
+==================================================================================
+Config: vectors=1000000 | dim=384 | nlist=1024 | tenants=100 | queries=200 | top_k=10 | threads=32 | simd=avx2 | rabitq_bits=4 | exact_rerank=true | cache=256 MiB
+Generated 1000000 unit-normalized 384d vectors (64 clusters, 100 tenants) + 200 queries in 1.34s
+Exact SIMD brute-force ground truth computed in 3.82s (1T P50=73.77 ms, P95=77.91 ms, 1T QPS=13.5, 32T QPS=143.6)
+
+Build & Footprint Summary:
+  Build Time:          9.65 s (103638 vectors/sec)
+  Raw f32 Vectors:     1464.84 MiB
+  .tivf Disk File:     1715.31 MiB (0.85x ratio vs raw f32; Stage-1 RaBitQ = 248.89 MiB, 5.9x compression)
+  Index Resident RAM:  1.555 MiB (942.2x RAM reduction vs raw f32)
+
+Mode                             Recall@K  1T P50 ms  1T P95 ms     1T QPS      MT QPS    Leaks
+-----------------------------------------------------------------------------------------------
+Exact Brute-Force (SIMD)           1.0000     73.768     77.912       13.5       143.6        0
+.tivf Unfiltered (np=8)            0.9295      5.419     14.876      141.6      1493.9        0
+  stages: s0=0.071ms s1_rq=2.583ms s1.5_sq8=0.000ms (0.0c) s2_tv01=4.405ms (6.1c, 0.0% pruned, 20350.3KB/q)
+.tivf ACORN Tenant (np=8)          0.9170      5.172     10.834      172.4      1615.3        0
+  stages: s0=0.056ms s1_rq=1.330ms s1.5_sq8=0.000ms (0.0c) s2_tv01=4.412ms (6.1c, 0.0% pruned, 20102.2KB/q)
+.tivf Unfiltered (np=16)           0.9945      5.736     11.907      155.9      1491.1        0
+  stages: s0=0.061ms s1_rq=1.766ms s1.5_sq8=0.000ms (0.0c) s2_tv01=4.584ms (6.9c, 0.0% pruned, 21076.7KB/q)
+.tivf ACORN Tenant (np=16)         0.9955      5.422     10.846      159.6      1398.3        0
+  stages: s0=0.043ms s1_rq=1.630ms s1.5_sq8=0.000ms (0.0c) s2_tv01=4.590ms (7.0c, 0.0% pruned, 21469.4KB/q)
+.tivf Unfiltered (np=32)           0.9980      6.594     12.969      135.3      1251.5        0
+  stages: s0=0.088ms s1_rq=2.661ms s1.5_sq8=0.000ms (0.0c) s2_tv01=4.640ms (7.0c, 0.0% pruned, 21488.9KB/q)
+.tivf ACORN Tenant (np=32)         0.9995      6.063     11.958      148.6      1324.7        0
+  stages: s0=0.064ms s1_rq=2.001ms s1.5_sq8=0.000ms (0.0c) s2_tv01=4.662ms (7.1c, 0.0% pruned, 21660.2KB/q)
+.tivf Unfiltered (np=64)           0.9980      9.234     17.671      101.7       965.2        0
+  stages: s0=0.106ms s1_rq=5.035ms s1.5_sq8=0.000ms (0.0c) s2_tv01=4.687ms (7.0c, 0.0% pruned, 22498.9KB/q)
+.tivf ACORN Tenant (np=64)         0.9995      8.344     15.333      109.6      1178.7        0
+  stages: s0=0.082ms s1_rq=4.327ms s1.5_sq8=0.000ms (0.0c) s2_tv01=4.713ms (7.1c, 0.0% pruned, 22880.1KB/q)
+
+Working-Set RAM (index + active block cache): 246.02 MiB (5.95x reduction vs raw f32)

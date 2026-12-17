@@ -347,7 +347,7 @@ pub fn write_zstd_parquet_file(
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
-        File::open(parent)?.sync_all()?;
+        crate::storage::kernel_io::sync_dir(parent)?;
     }
 
     Ok(ParquetWriteReport {

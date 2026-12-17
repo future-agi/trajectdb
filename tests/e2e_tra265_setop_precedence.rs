@@ -38,6 +38,30 @@ impl Drop for TempDirGuard {
 }
 
 fn http_query_vals(addr: &str, sql: &str) -> Vec<i64> {
+    http_query_first_cells(addr, sql)
+        .iter()
+        .map(|v| {
+            v.as_i64()
+                .unwrap_or_else(|| panic!("non-integer cell {v:?} for `{sql}`"))
+        })
+        .collect()
+}
+
+/// First-column cells as booleans. A boolean cell may come back as JSON `true`/`false` or as a
+/// ClickHouse-style `1`/`0`; anything else fails the test.
+fn http_query_truths(addr: &str, sql: &str) -> Vec<bool> {
+    http_query_first_cells(addr, sql)
+        .iter()
+        .map(|v| match v {
+            JsonValue::Bool(b) => *b,
+            JsonValue::Int(0) => false,
+            JsonValue::Int(1) => true,
+            other => panic!("non-boolean cell {other:?} for `{sql}`"),
+        })
+        .collect()
+}
+
+fn http_query_first_cells(addr: &str, sql: &str) -> Vec<JsonValue> {
     let body = format!(
         r#"{{"sql":{}}}"#,
         JsonValue::String(sql.to_string()).to_canonical_string()
@@ -64,8 +88,8 @@ fn http_query_vals(addr: &str, sql: &str) -> Vec<i64> {
     let rows = parsed.get("rows").and_then(|v| v.as_array()).expect("rows");
     rows.iter()
         .map(|r| match r {
-            JsonValue::Object(m) => m.values().next().and_then(|v| v.as_i64()).unwrap(),
-            JsonValue::Array(a) => a[0].as_i64().unwrap(),
+            JsonValue::Object(m) => m.values().next().cloned().expect("empty row object"),
+            JsonValue::Array(a) => a.first().cloned().expect("empty row array"),
             other => panic!("unexpected row {other:?}"),
         })
         .collect()
@@ -112,6 +136,23 @@ fn run_single_node_setop_checks() {
         .query("SELECT 1 IN (SELECT 1 AS x UNION SELECT 2 INTERSECT SELECT 3)")
         .unwrap();
     assert_eq!(r.rows, vec![vec![JsonValue::Bool(true)]]);
+
+    // EXISTS subquery form: {1} UNION ({2} INTERSECT {3}) = {1} is not empty, so EXISTS is
+    // true. A left-to-right fold, ({1} UNION {2}) INTERSECT {3} = {}, would make it false.
+    let r = db
+        .query("SELECT EXISTS (SELECT 1 AS x UNION SELECT 2 INTERSECT SELECT 3)")
+        .unwrap();
+    assert_eq!(r.rows, vec![vec![JsonValue::Bool(true)]]);
+    // {1} EXCEPT ({1} INTERSECT {2}) = {1}; left to right, ({1} EXCEPT {1}) INTERSECT {2} = {}.
+    let r = db
+        .query("SELECT EXISTS (SELECT 1 AS x EXCEPT SELECT 1 INTERSECT SELECT 2)")
+        .unwrap();
+    assert_eq!(r.rows, vec![vec![JsonValue::Bool(true)]]);
+    // Control: an empty chain gives false in either order.
+    let r = db
+        .query("SELECT EXISTS (SELECT 1 AS x INTERSECT SELECT 2)")
+        .unwrap();
+    assert_eq!(r.rows, vec![vec![JsonValue::Bool(false)]]);
 
     // 2. EXCEPT vs INTERSECT
     let r = db
@@ -168,6 +209,7 @@ fn test_tra265_coordinator_routes_only_tableless_ctes_to_one_shard() {
     for sql in [
         "WITH c AS (SELECT 1 AS x UNION SELECT 2 INTERSECT SELECT 3) SELECT x FROM c",
         "WITH a AS (SELECT 1 AS x), b AS (SELECT x + 1 AS y FROM a) SELECT y FROM b",
+        "SELECT EXISTS (SELECT 1 AS x UNION SELECT 2 INTERSECT SELECT 3)",
     ] {
         assert_eq!(
             validate_coordinator_multi_shard_sql(sql),
@@ -184,6 +226,7 @@ fn test_tra265_coordinator_routes_only_tableless_ctes_to_one_shard() {
         "WITH c AS (SELECT 1 AS x UNION SELECT 1 FROM spans) SELECT x FROM c",
         "WITH c AS (SELECT 1 AS x) SELECT x FROM (SELECT x FROM c UNION SELECT 1 FROM spans) t",
         "WITH spans AS (SELECT 1 AS x) SELECT x FROM spans",
+        "SELECT EXISTS (SELECT 1 AS x UNION SELECT 1 FROM spans)",
     ] {
         assert_ne!(
             validate_coordinator_multi_shard_sql(sql),
@@ -254,6 +297,19 @@ fn test_tra265_intersect_precedence_two_shard_coordinator() {
             "WITH c AS (SELECT 1 AS x UNION SELECT 2 INTERSECT SELECT 3) SELECT x FROM c"
         ),
         vec![1]
+    );
+    // EXISTS form of check 1: the query reads no table, so one shard answers it and applies
+    // the subquery's set-operation precedence; left to right it would be false.
+    assert_eq!(
+        http_query_truths(
+            &addr,
+            "SELECT EXISTS (SELECT 1 AS x UNION SELECT 2 INTERSECT SELECT 3)"
+        ),
+        vec![true]
+    );
+    assert_eq!(
+        http_query_truths(&addr, "SELECT EXISTS (SELECT 1 AS x INTERSECT SELECT 2)"),
+        vec![false]
     );
 
     drop(coord);

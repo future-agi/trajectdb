@@ -1,6 +1,9 @@
 //! TRA-120: `POST /api/v1/media/tracks` must reject client-supplied `chunks`,
 //! `last_keyframe_hash`, and `last_keyframe_dhash` (on both create and owner
 //! re-POST) so another tenant cannot probe or extract foreign video frames.
+//! An owner re-POST only updates metadata: the chunk list, keyframe state and
+//! counters that appends maintain survive, also across concurrent appends and
+//! a restart.
 
 use std::collections::HashSet;
 use std::io::{Read, Write};
@@ -274,15 +277,41 @@ fn tra120_clean_track_append_never_reveals_cross_tenant_dedup() {
     assert_eq!(b_repeat.deduplicated, Some(true), "own-track repeat: {b_repeat:?}");
     assert_eq!(b_repeat.stored_bytes, Some(0));
 
-    // Acceptance 4: owner re-POST of vB resets its keyframe base; F_A must again look fresh.
+    // Acceptance 4: an owner re-POST only updates metadata. vB keeps the keyframe that B's own
+    // appends selected, so another F_A repeats B's own frame and reveals nothing about A.
     create_track(&addr, "key-b", video_b);
     let b_after_repost = append_chunk(&addr, "key-b", "vB", 66, &frame_a);
     assert_eq!(
         b_after_repost.deduplicated,
-        Some(false),
-        "after owner re-POST, B's append of F_A must not reveal dedup: {b_after_repost:?}"
+        Some(true),
+        "after owner re-POST, vB keeps its own keyframe: {b_after_repost:?}"
     );
-    assert_eq!(b_after_repost.stored_bytes, a_first.stored_bytes);
+    assert_eq!(b_after_repost.stored_bytes, Some(0));
+    // A clean B track that never stored F_A must still look fresh after an owner re-POST.
+    let video_b_fresh = r#"{"track_id":"vB_fresh","modality":"VIDEO","codec":"rgb24","width":64,"height":64,"attributes":{"project_id":"tenant_b"}}"#;
+    create_track(&addr, "key-b", video_b_fresh);
+    create_track(&addr, "key-b", video_b_fresh);
+    let b_fresh = append_chunk(&addr, "key-b", "vB_fresh", 0, &frame_a);
+    assert_eq!(
+        b_fresh.deduplicated,
+        Some(false),
+        "after owner re-POST of a clean track, B's append of F_A must not reveal dedup: {b_fresh:?}"
+    );
+    assert_eq!(b_fresh.stored_bytes, a_first.stored_bytes);
+    // The stored header counts the global dedup; a non-admin re-POST reply must not show it.
+    assert_eq!(db.get_media_track_meta("vB_fresh").unwrap().dedup_chunks, 1);
+    let (st, b) = http(&addr, "POST", "/api/v1/media/tracks", "key-b", video_b_fresh);
+    assert_eq!(st, 201, "re-POST vB_fresh: {b}");
+    let reply = json::parse(&b).unwrap();
+    for field in ["dedup_chunks", "stored_bytes_total", "raw_bytes_total", "total_duration_ms"] {
+        assert_eq!(
+            reply.get(field).and_then(|v| v.as_i64()),
+            Some(0),
+            "non-admin re-POST reply field {field}: {b}"
+        );
+    }
+    assert!(reply.get("last_keyframe_hash").is_none(), "keyframe in reply: {b}");
+    assert!(reply.get("last_keyframe_dhash").is_none(), "keyframe dhash in reply: {b}");
 
     // --- PCM16 audio path ---
     create_track(
@@ -347,5 +376,198 @@ fn tra120_clean_track_append_never_reveals_cross_tenant_dedup() {
     assert_eq!(admin.stored_bytes, Some(0));
 
     srv.stop();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+const SCREEN_TRACK_A: &str = r#"{"track_id":"screen","modality":"SCREEN","codec":"rgb24","width":64,"height":64,"attributes":{"project_id":"tenant_a"}}"#;
+
+/// A 64x64 RGB24 test frame (12,288 bytes).
+fn screen_frame() -> Vec<u8> {
+    (0..12_288).map(|i| (i % 256) as u8).collect()
+}
+
+/// A metadata re-POST merges into the stored header. The chunks, keyframe state and counters
+/// kept by appends survive, and fields the request does not name keep their stored values.
+/// Client counter values never replace the server's counters, on update or on create.
+#[test]
+fn tra120_metadata_repost_keeps_appended_state() {
+    let dir = temp_dir("metadata_merge");
+    let mut cfg = DbConfig::new(&dir);
+    cfg.api_keys = vec![ADMIN_KEY.into()];
+    let db = TrajectDb::open(cfg).unwrap();
+    add_tenant_role(&db, "tenant_a", "key-a", "tenant_a");
+
+    let srv = spawn_server_with_config(db.clone(), HttpServerConfig::new("127.0.0.1:0")).unwrap();
+    let addr = srv.addr.clone();
+
+    create_track(&addr, "key-a", SCREEN_TRACK_A);
+    let frame = screen_frame();
+    let first = append_chunk(&addr, "key-a", "screen", 0, &frame);
+    let repeat = append_chunk(&addr, "key-a", "screen", 33, &frame);
+    assert_eq!(repeat.deduplicated, Some(true), "own-track repeat: {repeat:?}");
+    let before = db.get_media_track_meta("screen").unwrap();
+    assert_eq!(before.last_keyframe_hash.map(|h| h.to_hex()), first.blob_hash);
+    assert_eq!(before.dedup_chunks, 1);
+    assert_eq!(before.raw_bytes_total, 2 * frame.len() as u64);
+
+    create_track(&addr, "key-a", r#"{"track_id":"screen","track_name":"demo"}"#);
+    let mut expected = before;
+    expected.track_name = "demo".into();
+    assert_eq!(db.get_media_track_meta("screen").unwrap(), expected);
+    assert_eq!(db.get_media_track("screen").unwrap().chunks.len(), 2);
+
+    // Counters are server-managed. Made-up values, an empty chunk list and null keyframe
+    // fields in an update leave the stored header unchanged.
+    create_track(
+        &addr,
+        "key-a",
+        r#"{"track_id":"screen","total_duration_ms":5,"raw_bytes_total":1,"stored_bytes_total":1,"compression_ratio":9.0,"dedup_chunks":40,"silence_chunks":41,"delta_chunks":42,"chunks":[],"last_keyframe_hash":null,"last_keyframe_dhash":null}"#,
+    );
+    assert_eq!(db.get_media_track_meta("screen").unwrap(), expected);
+    assert_eq!(db.get_media_track("screen").unwrap().chunks.len(), 2);
+
+    // A new track starts from zero whatever counters the request carries.
+    create_track(
+        &addr,
+        "key-a",
+        r#"{"track_id":"fresh","modality":"SCREEN","codec":"rgb24","width":64,"height":64,"total_duration_ms":5,"raw_bytes_total":1,"stored_bytes_total":1,"dedup_chunks":40,"silence_chunks":41,"delta_chunks":42,"attributes":{"project_id":"tenant_a"}}"#,
+    );
+    let fresh = db.get_media_track_meta("fresh").unwrap();
+    assert_eq!(
+        (
+            fresh.total_duration_ms,
+            fresh.raw_bytes_total,
+            fresh.stored_bytes_total,
+            fresh.dedup_chunks,
+            fresh.silence_chunks,
+            fresh.delta_chunks,
+        ),
+        (0, 0, 0, 0, 0, 0)
+    );
+    assert!(fresh.last_keyframe_hash.is_none());
+
+    // Appends continue from the kept keyframe and counters.
+    let third = append_chunk(&addr, "key-a", "screen", 66, &frame);
+    assert_eq!(third.deduplicated, Some(true), "keyframe kept across re-POST: {third:?}");
+    let after = db.get_media_track_meta("screen").unwrap();
+    assert_eq!(after.track_name, "demo");
+    assert_eq!(after.dedup_chunks, 2);
+    assert_eq!(after.raw_bytes_total, 3 * frame.len() as u64);
+    assert_eq!(after.total_duration_ms, 99);
+    assert_eq!(db.get_media_track("screen").unwrap().chunks.len(), 3);
+
+    srv.stop();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Metadata edits that race with a recording neither drop an append's counters nor reset
+/// the keyframe the next append compares against.
+#[test]
+fn tra120_metadata_edits_preserve_concurrent_appends() {
+    let dir = temp_dir("metadata_concurrent");
+    let mut cfg = DbConfig::new(&dir);
+    cfg.api_keys = vec![ADMIN_KEY.into()];
+    let db = TrajectDb::open(cfg).unwrap();
+    add_tenant_role(&db, "tenant_a", "key-a", "tenant_a");
+
+    let srv = spawn_server_with_config(db.clone(), HttpServerConfig::new("127.0.0.1:0")).unwrap();
+    let addr = srv.addr.clone();
+
+    create_track(&addr, "key-a", SCREEN_TRACK_A);
+    let frame = screen_frame();
+    let first = append_chunk(&addr, "key-a", "screen", 0, &frame);
+    std::thread::scope(|s| {
+        let recording = s.spawn(|| {
+            for index in 1..13u64 {
+                let reply = append_chunk(&addr, "key-a", "screen", index * 33, &frame);
+                assert_eq!(reply.deduplicated, Some(true), "append {index}: {reply:?}");
+            }
+        });
+        for index in 0..12 {
+            create_track(
+                &addr,
+                "key-a",
+                &format!(r#"{{"track_id":"screen","track_name":"demo-{index}"}}"#),
+            );
+        }
+        recording.join().unwrap();
+    });
+
+    let track = db.get_media_track("screen").unwrap();
+    assert_eq!(track.track_name, "demo-11");
+    assert_eq!(
+        track.chunks.iter().map(|c| c.chunk_index).collect::<Vec<_>>(),
+        (0..13u32).collect::<Vec<_>>()
+    );
+    assert_eq!(track.last_keyframe_hash.map(|h| h.to_hex()), first.blob_hash);
+    assert_eq!(track.dedup_chunks, 12);
+    assert_eq!(track.raw_bytes_total, 13 * frame.len() as u64);
+    assert_eq!(track.total_duration_ms, 13 * 33);
+    assert_eq!(
+        track.attributes.get("project_id").and_then(|v| v.as_str()),
+        Some("tenant_a")
+    );
+
+    srv.stop();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Re-POSTing the full metadata or a single field keeps the recorded frames, keyframe and
+/// counters. They survive a restart, and the next changed frame still encodes as an XOR delta
+/// against the kept keyframe.
+#[test]
+fn tra120_repost_keeps_recorded_frames_and_counters_after_restart() {
+    let dir = temp_dir("metadata_restart");
+    let open = || {
+        let mut cfg = DbConfig::new(&dir);
+        cfg.api_keys = vec![ADMIN_KEY.into()];
+        TrajectDb::open(cfg).unwrap()
+    };
+    let metadata = r#"{"track_id":"screen","trace_id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","start_ns":1730000000000000000,"modality":"SCREEN","codec":"rgb24","width":64,"height":64}"#;
+    let frame = screen_frame();
+
+    let db = open();
+    let srv = spawn_server_with_config(db.clone(), HttpServerConfig::new("127.0.0.1:0")).unwrap();
+    create_track(&srv.addr, ADMIN_KEY, metadata);
+    let first = append_chunk(&srv.addr, ADMIN_KEY, "screen", 0, &frame);
+    let duplicate = append_chunk(&srv.addr, ADMIN_KEY, "screen", 33, &frame);
+    assert_eq!(duplicate.deduplicated, Some(true), "own keyframe repeat: {duplicate:?}");
+    assert_eq!(duplicate.blob_hash, first.blob_hash);
+    let snapshot = db.get_media_track("screen").unwrap();
+    assert_eq!(snapshot.chunks.len(), 2);
+    assert_eq!(snapshot.raw_bytes_total, 2 * frame.len() as u64);
+    assert_eq!(snapshot.dedup_chunks, 1);
+    assert_eq!(snapshot.last_keyframe_hash.map(|h| h.to_hex()), first.blob_hash);
+
+    create_track(&srv.addr, ADMIN_KEY, metadata);
+    assert_eq!(db.get_media_track("screen").unwrap(), snapshot, "full metadata re-POST");
+    create_track(&srv.addr, ADMIN_KEY, r#"{"track_id":"screen","track_name":"demo"}"#);
+    let mut current = snapshot;
+    current.track_name = "demo".into();
+    assert_eq!(db.get_media_track("screen").unwrap(), current, "track_name re-POST");
+    srv.stop();
+    drop(db);
+
+    let db = open();
+    let srv = spawn_server_with_config(db.clone(), HttpServerConfig::new("127.0.0.1:0")).unwrap();
+    assert_eq!(db.get_media_track("screen").unwrap(), current, "after restart");
+    let mut changed = frame.clone();
+    *changed.last_mut().unwrap() = b'X';
+    append_chunk(&srv.addr, ADMIN_KEY, "screen", 66, &changed);
+    let updated = db.get_media_track("screen").unwrap();
+    let third = &updated.chunks[2];
+    assert_eq!(third.chunk_index, 2);
+    assert_eq!(third.encoding.as_str(), "FRAME_XOR_DELTA");
+    assert_eq!(third.keyframe_hash.map(|h| h.to_hex()), first.blob_hash);
+    let (_, clips) = db.slice_media_track_raw("screen", 0, 99).unwrap();
+    let clips: Vec<Vec<u8>> = clips.into_iter().map(|(_, bytes)| bytes).collect();
+    assert_eq!(clips, vec![frame.clone(), frame, changed]);
+    assert_eq!(updated.total_duration_ms, 99);
+    assert_eq!(updated.raw_bytes_total, 3 * 12_288);
+    assert_eq!(updated.dedup_chunks, 1);
+    assert_eq!(updated.delta_chunks, 1);
+
+    srv.stop();
+    drop(db);
     let _ = std::fs::remove_dir_all(&dir);
 }

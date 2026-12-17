@@ -17,7 +17,7 @@ Read from the writer when an application must see a just-acknowledged local span
 For versioned spans, [`SpanLwwKey`](https://github.com/future-agi/trajectdb/blob/main/src/model/span.rs) combines a tenant scope, trace ID, span ID and any stored noncanonical span identifier. Keep identifiers and scope stable on retry. Do not rely on a client-supplied attribute as authorization. The tenant scope comes from one of two places:
 
 - **Stamped rows.** When the writer's role has row-level security (RLS) policies on spans, the [server](https://github.com/future-agi/trajectdb/blob/main/src/engine.rs) stamps the policy columns and values into the reserved `__trajectdb_rls_scope` attribute, sorted by column, for example `user_id=A`. The key uses that stamp alone. Within one stamp, `project_id` is not part of the key, so the same trace and span IDs sent with different `project_id` values share one key.
-- **Unstamped rows.** Writes by a superuser or by a role without span policies are not stamped, and rows stored before the stamp existed have none. Their scope is the first non-empty `project_id`, `tenant_id`, `org_id` or `workspace_id` attribute, or empty if there is none.
+- **Unstamped rows.** Writes by a superuser or by a role without span policies are not stamped, and rows stored before the stamp existed have none. Their scope is the first non-empty `project_id`, `tenant_id`, `org_id` or `workspace_id` attribute, or empty if there is none. An integer value uses its decimal spelling, so `42` and `"42"` are the same scope. See [normalized tenant metadata](../getting-started/concepts.md#span-identity).
 
 These rules have the following effects:
 

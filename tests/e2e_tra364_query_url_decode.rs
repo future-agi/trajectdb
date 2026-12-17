@@ -61,6 +61,39 @@ fn http_call(addr: &str, method: &str, path: &str, body: &[u8]) -> (u16, String)
     (status, String::from_utf8_lossy(&raw[split + 4..]).to_string())
 }
 
+/// The only cell of a one-row, one-column `/api/v1/query` JSON result.
+fn single_query_value(body: &str) -> json::JsonValue {
+    let v = json::parse(body).unwrap_or_else(|e| panic!("query body is not JSON ({e}): {body}"));
+    let rows = v
+        .get("rows")
+        .and_then(|r| r.as_array())
+        .unwrap_or_else(|| panic!("query body has no rows array: {body}"));
+    assert_eq!(rows.len(), 1, "expected exactly one row: {body}");
+    let cells: Vec<&json::JsonValue> = match &rows[0] {
+        json::JsonValue::Object(m) => m.values().collect(),
+        json::JsonValue::Array(a) => a.iter().collect(),
+        other => panic!("unexpected row shape {other:?}: {body}"),
+    };
+    assert_eq!(cells.len(), 1, "expected exactly one column: {body}");
+    cells[0].clone()
+}
+
+/// The `annotator` of every annotation in a `GET /api/v1/annotations` body.
+fn annotators(body: &str) -> Vec<String> {
+    json::parse(body)
+        .unwrap_or_else(|e| panic!("annotations body is not JSON ({e}): {body}"))
+        .as_array()
+        .unwrap_or_else(|| panic!("annotations body is not an array: {body}"))
+        .iter()
+        .map(|a| {
+            a.get("annotator")
+                .and_then(|v| v.as_str())
+                .unwrap_or_else(|| panic!("annotation without annotator: {body}"))
+                .to_string()
+        })
+        .collect()
+}
+
 fn seed_repro_data(addr: &str) {
     let (st, _) = http_call(
         addr,
@@ -104,10 +137,11 @@ fn assert_checks_1_to_4(addr: &str) {
     assert_eq!(st, 200);
     assert_eq!(json::parse(&b).unwrap().as_array().unwrap().len(), 0, "double-decode: {b}");
 
-    // 2. Non-hex & hex trace_id
+    // 2. Non-hex & hex trace_id: each returns exactly its own annotation (bob's run:42 row,
+    // alice's hex-trace row), not just some row.
     let (st, b) = http_call(addr, "GET", "/api/v1/annotations?trace_id=run%3A42", b"");
     assert_eq!(st, 200);
-    assert_eq!(json::parse(&b).unwrap().as_array().unwrap().len(), 1, "run%3A42: {b}");
+    assert_eq!(annotators(&b), vec!["bob@acme.com".to_string()], "run%3A42: {b}");
 
     let (st, b) = http_call(
         addr,
@@ -116,7 +150,7 @@ fn assert_checks_1_to_4(addr: &str) {
         b"",
     );
     assert_eq!(st, 200);
-    assert_eq!(json::parse(&b).unwrap().as_array().unwrap().len(), 1);
+    assert_eq!(annotators(&b), vec!["alice@acme.com".to_string()], "hex trace_id: {b}");
 
     // 3. attributes/values
     let (st, b) = http_call(addr, "GET", "/api/v1/attributes/values?key=user_id&prefix=bob%40", b"");
@@ -201,16 +235,27 @@ fn test_single_node_and_coordinator_query_url_decoding() {
     assert!(st == 200 || st == 201, "voice POST st={st}");
     let (st, b) = http_call(&addr, "GET", "/api/v1/voice/turns?session_id=sess%3A1", b"");
     assert_eq!(st, 200);
-    assert!(!json::parse(&b).unwrap().as_array().unwrap().is_empty(), "voice: {b}");
+    let turns = json::parse(&b).unwrap();
+    let turns = turns.as_array().unwrap();
+    assert_eq!(turns.len(), 1, "voice: {b}");
+    assert_eq!(
+        turns[0].get("session_id").and_then(|v| v.as_str()),
+        Some("sess:1"),
+        "voice: {b}"
+    );
 
-    // 7. Regression controls
+    // 7. Regression controls: parse the result and check the single value, not a substring.
     let (st, b) = http_call(&addr, "GET", "/api/v1/query?query=SELECT%201", b"");
-    assert_eq!(st, 200);
-    assert!(b.contains("1"), "b={b}");
+    assert_eq!(st, 200, "b={b}");
+    assert_eq!(single_query_value(&b), json::JsonValue::Int(1), "SELECT%201: {b}");
 
     let (st, b) = http_call(&addr, "GET", "/api/v1/query?query=SELECT%20%27%2541%27", b"");
-    assert_eq!(st, 200);
-    assert!(b.contains("%41"), "single-decode %41: {b}");
+    assert_eq!(st, 200, "b={b}");
+    assert_eq!(
+        single_query_value(&b),
+        json::JsonValue::String("%41".into()),
+        "single-decode %41: {b}"
+    );
 
     let (st, b) = http_call(
         &addr,

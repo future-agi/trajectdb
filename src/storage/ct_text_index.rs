@@ -8338,16 +8338,11 @@ fn save_atomic_bytes(path: &Path, data: &[u8]) -> Result<()> {
         let _ = fs::remove_file(&tmp_path);
         return Err(err);
     }
-    #[cfg(unix)]
-    {
-        let dir_path = match path.parent() {
-            Some(p) if !p.as_os_str().is_empty() => p,
-            _ => Path::new("."),
-        };
-        if let Ok(dir) = File::open(dir_path) {
-            let _ = dir.sync_all();
-        }
-    }
+    let dir_path = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let _ = crate::storage::kernel_io::sync_dir(dir_path);
     Ok(())
 }
 

@@ -58,7 +58,13 @@ fn test_tra36_native_tcp_declared_types_match_zero_row_and_decode_python_types()
             c_null_i32 Nullable(Int32), \
             c_arr Array(Int32), \
             c_map Map(String, Int32), \
-            c_tup Tuple(String, Int32)\
+            c_tup Tuple(String, Int32), \
+            c_json JSON, \
+            c_dyn Dynamic, \
+            c_var Variant(String, Int64), \
+            c_agg AggregateFunction(sum, UInt64), \
+            c_sagg SimpleAggregateFunction(sum, UInt64), \
+            c_vec Vector(2)\
         ) ENGINE = MergeTree() ORDER BY c_i32",
     )
     .unwrap();
@@ -106,6 +112,17 @@ fn test_tra36_native_tcp_declared_types_match_zero_row_and_decode_python_types()
         "c_tup".into(),
         JsonValue::Array(vec![JsonValue::String("tup_s".into()), JsonValue::Int(77)]),
     );
+    let mut json_v = BTreeMap::new();
+    json_v.insert("k".into(), JsonValue::Int(1));
+    row.insert("c_json".into(), JsonValue::Object(json_v));
+    row.insert("c_dyn".into(), JsonValue::String("dyn_val".into()));
+    row.insert("c_var".into(), JsonValue::String("var_s".into()));
+    row.insert("c_agg".into(), JsonValue::String("agg_state".into()));
+    row.insert("c_sagg".into(), JsonValue::Int(42));
+    row.insert(
+        "c_vec".into(),
+        JsonValue::Array(vec![JsonValue::Float(0.5), JsonValue::Float(0.25)]),
+    );
     db.custom_tables().insert_rows("all_types", vec![row]).unwrap();
 
     let tcp = spawn_clickhouse_tcp_server("127.0.0.1:0", db.clone()).unwrap();
@@ -113,7 +130,7 @@ fn test_tra36_native_tcp_declared_types_match_zero_row_and_decode_python_types()
 
     let py_script = format!(
         r#"
-import datetime, decimal, ipaddress, uuid
+import datetime, decimal, ipaddress, json, uuid
 from clickhouse_driver import Client
 
 c = Client(host='127.0.0.1', port={tcp_port})
@@ -155,6 +172,15 @@ try:
         ('c_arr', 'Array(Int32)'),
         ('c_map', 'Map(String, Int32)'),
         ('c_tup', 'Tuple(String, Int32)'),
+        # Wire forms documented in docs/reference/data-types.md: JSON, Dynamic, Variant and
+        # AggregateFunction states go out as String, SimpleAggregateFunction as its value
+        # type, Vector as Array(Float32).
+        ('c_json', 'String'),
+        ('c_dyn', 'String'),
+        ('c_var', 'String'),
+        ('c_agg', 'String'),
+        ('c_sagg', 'UInt64'),
+        ('c_vec', 'Array(Float32)'),
     ]
 
     assert types_full == types_empty, f'non-empty types != 0-row types:\n  full={{types_full}}\n  empty={{types_empty}}'
@@ -165,8 +191,13 @@ try:
     assert row['c_i16'] == -300
     assert row['c_i32'] == 42
     assert row['c_i64'] == 100000000000
+    assert row['c_i128'] == 1234567890123456789012345, f"bad c_i128: {{row['c_i128']!r}}"
     assert row['c_u8'] == 7
+    assert row['c_u16'] == 300, f"bad c_u16: {{row['c_u16']!r}}"
     assert row['c_u32'] == 42000
+    assert row['c_u64'] == 9000000000000, f"bad c_u64: {{row['c_u64']!r}}"
+    assert row['c_u128'] == 9876543210987654321098765, f"bad c_u128: {{row['c_u128']!r}}"
+    assert row['c_fstr'] == 'abcd1234', f"bad c_fstr: {{row['c_fstr']!r}}"
     assert abs(row['c_f32'] - 1.5) < 1e-6
     assert abs(row['c_f64'] - 2.25) < 1e-12
     assert row['c_bool'] is True
@@ -186,6 +217,12 @@ try:
     assert row['c_arr'] == [1, 2, 3]
     assert row['c_map'] == {{'k1': 10, 'k2': 20}}
     assert row['c_tup'] == ('tup_s', 77)
+    assert json.loads(row['c_json']) == {{'k': 1}}, f"bad c_json: {{row['c_json']!r}}"
+    assert row['c_dyn'] == 'dyn_val', f"bad c_dyn: {{row['c_dyn']!r}}"
+    assert row['c_var'] == 'var_s', f"bad c_var: {{row['c_var']!r}}"
+    assert row['c_agg'] == 'agg_state', f"bad c_agg: {{row['c_agg']!r}}"
+    assert row['c_sagg'] == 42, f"bad c_sagg: {{row['c_sagg']!r}}"
+    assert row['c_vec'] == [0.5, 0.25], f"bad c_vec: {{row['c_vec']!r}}"
 finally:
     c.disconnect()
 print('TRA36_TCP_ALL_TYPES_OK')
@@ -782,4 +819,154 @@ fn test_tra36_coordinator_tcp_types_follow_declared_source_columns() {
     shard_srv.stop();
     drop(shard_db);
     let _ = fs::remove_dir_all(&dir);
+}
+
+/// The coordinator :9000 handler reads declared types with the caller's forwarded key and the
+/// session database (`TRA-36`). The shard requires an API key and the table exists only in a
+/// non-default database, so a DESCRIBE sent without either fails and the types would fall back
+/// to row inference (`Int64`, or a name guess on 0 rows).
+#[test]
+fn test_tra36_coordinator_tcp_types_use_forwarded_key_and_session_database() {
+    use trajectdb::cluster::coordinator::{
+        spawn_coordinator_with_config, CoordinatorClickHouseHandler, CoordinatorConfig,
+    };
+    use trajectdb::cluster::sharding::ConsistentHashRing;
+    use trajectdb::server::clickhouse_tcp::{
+        spawn_clickhouse_tcp_server_with_handler, ClickHouseTcpConfig, ClickHouseTcpHandler,
+    };
+    use trajectdb::server::http::spawn_server;
+
+    const KEY: &str = "tra36-shard-key";
+    let dir = temp_dir("coord_keyed_db");
+    let mut cfg = DbConfig::new(dir.join("shard0"));
+    cfg.api_keys = vec![KEY.into()];
+    let shard_db = TrajectDb::open(cfg).unwrap();
+    shard_db.query("CREATE DATABASE tra36db").unwrap();
+    shard_db
+        .query(
+            "CREATE TABLE tra36db.wide (c_i32 Int32, c_u8 UInt8, c_f64 Float64, c_str String) \
+             ENGINE = MergeTree ORDER BY c_i32",
+        )
+        .unwrap();
+    shard_db
+        .query("INSERT INTO tra36db.wide VALUES (1, 200, 0.5, 'a'), (2, 100, 2.5, 'b')")
+        .unwrap();
+    let shard_srv = spawn_server(shard_db.clone(), "127.0.0.1:0", 4).unwrap();
+    let mut ring = ConsistentHashRing::new(128);
+    ring.add_shard(0, vec![format!("http://{}", shard_srv.addr)]);
+    let coord = spawn_coordinator_with_config(ring, CoordinatorConfig::new("127.0.0.1:0")).unwrap();
+    let handler = CoordinatorClickHouseHandler::new(coord.state().clone());
+    // The coordinator has no keys of its own; it forwards the caller's key to the shards.
+    let principal = handler.authenticate(Some(KEY)).expect("forwarded key");
+
+    let declared = |c: &str| match c {
+        "c_i32" => "Int32",
+        "c_u8" => "UInt8",
+        "c_f64" => "Float64",
+        "c_str" => "String",
+        other => panic!("unexpected column {other}"),
+    };
+    // An empty expectation means each column's declared type, by output name.
+    let cases: [(&str, &[&str]); 3] = [
+        ("SELECT c_i32 AS zz, c_u8 FROM wide", &["Int32", "UInt8"]),
+        ("SELECT * FROM wide", &[]),
+        ("SELECT sum(c_u8) AS c_i32 FROM wide", &["UInt64"]),
+    ];
+    for (sql, expected) in cases {
+        let empty_sql = format!("{sql} WHERE 1 = 0");
+        let full = handler
+            .execute_query_in_database(sql, &principal, "tra36-session", "tra36db")
+            .unwrap_or_else(|e| panic!("{sql}: {e}"));
+        let empty = handler
+            .execute_query_in_database(&empty_sql, &principal, "tra36-session", "tra36db")
+            .unwrap_or_else(|e| panic!("{empty_sql}: {e}"));
+        assert!(!full.rows.is_empty(), "{sql} returned no rows");
+        assert_eq!(empty.columns, full.columns, "{sql}");
+        let expected: Vec<String> = if expected.is_empty() {
+            assert_eq!(full.columns.len(), 4, "{sql}: {:?}", full.columns);
+            full.columns.iter().map(|c| declared(c.as_str()).to_string()).collect()
+        } else {
+            expected.iter().map(|t| t.to_string()).collect()
+        };
+        assert_eq!(
+            handler.column_types_hint_in_database(&full, Some(sql), &principal, "tra36db"),
+            expected,
+            "{sql}"
+        );
+        assert_eq!(
+            handler.column_types_hint_in_database(
+                &empty,
+                Some(empty_sql.as_str()),
+                &principal,
+                "tra36db"
+            ),
+            expected,
+            "{empty_sql}"
+        );
+    }
+
+    // The same through a real coordinator :9000 listener and `clickhouse_driver`: the session
+    // database comes from the client Hello and the key from its password, so this covers the
+    // server's call into the handler, not only the handler.
+    let tcp = spawn_clickhouse_tcp_server_with_handler(
+        std::sync::Arc::new(CoordinatorClickHouseHandler::new(coord.state().clone())),
+        ClickHouseTcpConfig::new("127.0.0.1:0"),
+    )
+    .unwrap();
+    let tcp_port = tcp.addr().port();
+    let py_script = format!(
+        r#"
+from clickhouse_driver import Client
+
+c = Client(host='127.0.0.1', port={tcp_port}, database='tra36db', password='{KEY}')
+try:
+    cases = [
+        ('SELECT c_i32 AS zz, c_u8 FROM wide', [('zz', 'Int32'), ('c_u8', 'UInt8')]),
+        ('SELECT * FROM wide', [('c_i32', 'Int32'), ('c_u8', 'UInt8'), ('c_f64', 'Float64'), ('c_str', 'String')]),
+    ]
+    for sql, types in cases:
+        rows, cols = c.execute(sql, with_column_types=True)
+        empty, empty_cols = c.execute(sql + ' WHERE 1 = 0', with_column_types=True)
+        assert sorted(cols) == sorted(types), (sql, cols)
+        assert empty_cols == cols, (sql, cols, empty_cols)
+        assert empty == [], (sql, empty)
+        assert len(rows) == 2, (sql, rows)
+    assert sorted(c.execute('SELECT c_i32 AS zz, c_u8 FROM wide')) == [(1, 200), (2, 100)]
+    rows, cols = c.execute('SELECT sum(c_u8) AS c_i32 FROM wide', with_column_types=True)
+    assert cols == [('c_i32', 'UInt64')], cols
+    assert rows == [(300,)], rows
+finally:
+    c.disconnect()
+print('TRA36_COORD_TCP_OK')
+"#
+    );
+    let has_uv = Command::new("uv")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success());
+    let output = if has_uv {
+        Command::new("uv")
+            .args(["run", "--with", "clickhouse-driver", "python3", "-c", &py_script])
+            .output()
+            .expect("failed to invoke uv python3 with clickhouse-driver")
+    } else {
+        Command::new("python3")
+            .args(["-c", &py_script])
+            .output()
+            .expect("failed to invoke python3 with clickhouse-driver (driver must be installed)")
+    };
+    tcp.stop();
+
+    coord.stop();
+    shard_srv.stop();
+    drop(shard_db);
+    let _ = fs::remove_dir_all(&dir);
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success() && stdout.contains("TRA36_COORD_TCP_OK"),
+        "TRA-36 coordinator :9000 types failed\nstatus={:?}\nstdout:\n{stdout}\nstderr:\n{stderr}",
+        output.status
+    );
 }

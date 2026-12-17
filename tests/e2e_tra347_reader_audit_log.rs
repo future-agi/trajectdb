@@ -270,6 +270,87 @@ fn multi_prefix_reader_shared_audit_log_preserves_single_chain() {
     assert!(err.contains("locked"), "stderr: {err}");
 }
 
+/// Acceptance check 2, sequential half: 100 SELECTs alternating between the two shards of one
+/// reader, one after another, form one unbroken chain in the shared `--audit-log-path` file.
+#[test]
+fn multi_prefix_reader_shared_audit_log_chains_100_sequential_alternating_selects() {
+    let bin = env!("CARGO_BIN_EXE_trajectdb");
+    let tmp = DirGuard::new("sequential_100");
+    let store_dir = tmp.path().join("store");
+    seed_prefix(&store_dir, &tmp.path().join("s0"), "p0");
+    seed_prefix(&store_dir, &tmp.path().join("s1"), "p1");
+
+    let audit_path = tmp.path().join("audit").join("reader.jsonl");
+    let reader_data = tmp.path().join("reader-data");
+    let addr = format!("127.0.0.1:{}", free_port());
+    let haddr = format!("127.0.0.1:{}", free_port());
+
+    let _child = ChildGuard(
+        Command::new(bin)
+            .args([
+                "reader",
+                "--object-store-dir",
+                store_dir.to_str().unwrap(),
+                "--object-store-prefixes",
+                "p0,p1",
+                "--data",
+                reader_data.to_str().unwrap(),
+                "--audit-log-path",
+                audit_path.to_str().unwrap(),
+                "--bind",
+                &addr,
+                "--health-bind",
+                &haddr,
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    wait_ready(&haddr);
+
+    for i in 0..100usize {
+        let shard = i % 2;
+        let sql = Some(r#"{"query":"SELECT 1"}"#);
+        let (c, b) = http_req(&addr, "POST", "/api/v1/query", Some(shard), sql).unwrap();
+        assert_eq!(c, 200, "query {i} on shard {shard}: {b}");
+    }
+
+    for s in [0, 1] {
+        let (vc, vb) = http_req(&addr, "GET", "/api/v1/audit/verify", Some(s), None).unwrap();
+        assert_eq!(vc, 200, "verify on shard {s}: {vb}");
+        let j = json::parse(&vb).unwrap();
+        assert_eq!(j.get("valid").and_then(|v| v.as_bool()), Some(true), "shard {s}: {vb}");
+        assert_eq!(j.get("total_entries").and_then(|v| v.as_u64()), Some(100), "shard {s}: {vb}");
+    }
+
+    let (lc, lb) = http_req(&addr, "GET", "/api/v1/audit/logs?limit=200", Some(1), None).unwrap();
+    assert_eq!(lc, 200, "logs: {lb}");
+    let lj = json::parse(&lb).unwrap();
+    let mut entries = lj.get("entries").and_then(|v| v.as_array()).unwrap().to_vec();
+    entries.sort_by_key(|e| e.get("seq").and_then(|v| v.as_u64()).unwrap_or(0));
+    let seqs: Vec<u64> = entries
+        .iter()
+        .map(|e| e.get("seq").and_then(|v| v.as_u64()).unwrap())
+        .collect();
+    assert_eq!(seqs, (1..=100).collect::<Vec<u64>>(), "seqs must run 1..=100 with no repeats");
+    for pair in entries.windows(2) {
+        let prev_entry_hash = pair[0].get("entry_hash").and_then(|v| v.as_str());
+        assert!(
+            prev_entry_hash.is_some_and(|h| !h.is_empty()),
+            "seq {:?} has no entry_hash",
+            pair[0].get("seq")
+        );
+        assert_eq!(
+            pair[1].get("prev_hash").and_then(|v| v.as_str()),
+            prev_entry_hash,
+            "seq {:?} must chain from seq {:?}",
+            pair[1].get("seq"),
+            pair[0].get("seq")
+        );
+    }
+}
+
 #[test]
 fn reader_default_audit_log_persists_across_restarts() {
     let bin = env!("CARGO_BIN_EXE_trajectdb");

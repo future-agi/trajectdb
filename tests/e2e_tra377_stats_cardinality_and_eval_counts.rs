@@ -2,9 +2,12 @@
 //! Verifies that `/metrics`, `GET /api/v1/stats` (WITHOUT any rebalance header), and SQL `STATS`
 //! stay accurate above 16 span segments, across cold remote segments, and above 8 Eval LSM SSTs
 //! (including 524,289 distinct scores + memory + dataset), plus positive controls and cold reopen.
+//! Also checks the Eval inventory count when a compaction or publish unlinks a snapshotted
+//! `.tsst` before the off-lock count reads it, over published (remote-only) SSTs above 8, and
+//! after deletes and re-grades with a warm cache above 8 SSTs.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use trajectdb::codec::json::{self, JsonValue};
@@ -13,6 +16,7 @@ use trajectdb::model::eval::{EvalScore, ScoreSource};
 use trajectdb::model::ids::{SpanId, TraceId};
 use trajectdb::server::http::HttpRequest;
 use trajectdb::server::routes::handle_request;
+use trajectdb::storage::eval_lsm::{EvalInventoryCounts, EvalLsmStore};
 use trajectdb::storage::object_store::{LocalFsObjectStore, ObjectStore};
 use trajectdb::storage::tiering::RetentionPolicy;
 use trajectdb::storage::wal::SyncMode;
@@ -418,5 +422,164 @@ fn test_03_eval_counts_above_8_ssts_and_positive_control() {
     assert_eq!(rm.get("trajectdb_memories_total"), Some(&1.0));
 
     drop(reopened);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Write `n` new scores and flush them into one new local L0 `.tsst`.
+fn flush_l0_scores(store: &mut EvalLsmStore, next: &mut usize, n: usize, base_ns: u64) {
+    for _ in 0..n {
+        store
+            .put_score(&build_score(*next, base_ns))
+            .expect("put score");
+        *next += 1;
+    }
+    assert!(
+        store.flush().expect("flush Eval memtable"),
+        "flush must write an L0 .tsst"
+    );
+}
+
+/// Upload every local `.tsst` and mark it published, which unlinks the local file.
+fn publish_local_ssts(store: &mut EvalLsmStore, remote: &Arc<dyn ObjectStore>) -> usize {
+    let uploaded = store
+        .upload_local_ssts_to_object_store(remote, "tra377")
+        .expect("upload local Eval SSTs");
+    store
+        .mark_ssts_published(&uploaded, Arc::clone(remote))
+        .expect("publish Eval SSTs");
+    uploaded.len()
+}
+
+fn local_tsst_files(dir: &Path) -> usize {
+    std::fs::read_dir(dir)
+        .expect("read Eval dir")
+        .filter_map(|e| e.ok())
+        .filter(|e| e.path().extension().is_some_and(|x| x == "tsst"))
+        .count()
+}
+
+/// Full recount over every SST and the memtable, bypassing the cache.
+fn full_eval_recount(store: &EvalLsmStore) -> EvalInventoryCounts {
+    store
+        .snapshot_for_inventory_counts()
+        .compute_and_cache()
+        .expect("full Eval inventory recount")
+}
+
+/// What `stats()` publishes: the cached counts when current, else a full recount.
+fn published_eval_counts(store: &EvalLsmStore) -> EvalInventoryCounts {
+    store
+        .cached_inventory_counts()
+        .unwrap_or_else(|| full_eval_recount(store))
+}
+
+#[test]
+fn test_04_eval_counts_survive_compaction_and_publish_above_8_ssts() {
+    let dir = make_temp_dir("eval_unlink_race");
+    let eval_dir = dir.join("eval");
+    let remote: Arc<dyn ObjectStore> =
+        Arc::new(LocalFsObjectStore::new(dir.join("s3")).expect("remote store"));
+    let mut store = EvalLsmStore::open(&eval_dir, 1 << 20).expect("open Eval store");
+    let base_ns = 1_700_000_000_000_000_000u64;
+    let mut next = 0usize;
+
+    // Nine published (remote-only) SSTs. Auto-compaction counts local L0 files only.
+    for _ in 0..3 {
+        for _ in 0..3 {
+            flush_l0_scores(&mut store, &mut next, 20, base_ns);
+        }
+        assert_eq!(publish_local_ssts(&mut store, &remote), 3);
+    }
+    assert_eq!(store.sst_count(), 9);
+    assert_eq!(local_tsst_files(&eval_dir), 0);
+
+    // Three more local L0 files: 12 SSTs holding 240 scores.
+    for _ in 0..3 {
+        flush_l0_scores(&mut store, &mut next, 20, base_ns);
+    }
+    assert_eq!(store.sst_count(), 12);
+    assert_eq!(local_tsst_files(&eval_dir), 3);
+
+    // A scrape takes its snapshot under the lock. A compaction then unlinks the three L0
+    // files before the off-lock count reads them.
+    let snap = store.snapshot_for_inventory_counts();
+    assert_eq!(store.compact().expect("compact local L0"), 3);
+    assert_eq!(
+        local_tsst_files(&eval_dir),
+        1,
+        "compaction must unlink the retired L0 files"
+    );
+    let counts = snap
+        .compute_and_cache()
+        .expect("a compaction that unlinks snapshotted SSTs must not fail the count");
+    assert_eq!(counts.scores, 240);
+
+    // The same race with a publish, which unlinks the local L1 file.
+    assert_eq!(store.sst_count(), 10);
+    let snap = store.snapshot_for_inventory_counts();
+    assert_eq!(publish_local_ssts(&mut store, &remote), 1);
+    assert_eq!(local_tsst_files(&eval_dir), 0);
+    let counts = snap
+        .compute_and_cache()
+        .expect("a publish that unlinks a snapshotted SST must not fail the count");
+    assert_eq!(counts.scores, 240);
+
+    // Ten remote-only SSTs: a full recount reads every block through the object store.
+    assert_eq!(store.sst_count(), 10);
+    let counts = full_eval_recount(&store);
+    assert_eq!(counts.scores, 240);
+    assert_eq!(
+        store.cached_inventory_counts(),
+        Some(counts),
+        "a current recount must warm the cache"
+    );
+
+    // Warm cache above 8 SSTs: a delete or re-grade of a key that lives in an SST clears
+    // the cache, and the next scrape recounts.
+    let victim = build_score(5, base_ns);
+    store
+        .delete_score(&victim.lsm_key(), base_ns + 1_000_000_000)
+        .expect("delete SST-resident score");
+    assert!(
+        store.cached_inventory_counts().is_none(),
+        "deleting an SST-resident key must clear the cache"
+    );
+    assert_eq!(published_eval_counts(&store).scores, 239);
+
+    let mut regrade = build_score(6, base_ns);
+    regrade.version_ns = base_ns + 2_000_000_000;
+    regrade.value_num = Some(0.25);
+    store
+        .put_score(&regrade)
+        .expect("re-grade SST-resident score");
+    assert!(
+        store.cached_inventory_counts().is_none(),
+        "re-grading an SST-resident key must clear the cache"
+    );
+    assert_eq!(published_eval_counts(&store).scores, 239);
+    assert_eq!(
+        store.cached_inventory_counts().map(|c| c.scores),
+        Some(239)
+    );
+
+    // A key above every SST's key range updates the warm cache in place.
+    let fresh = build_score(1000, base_ns);
+    store.put_score(&fresh).expect("put new score");
+    assert_eq!(
+        store.cached_inventory_counts().map(|c| c.scores),
+        Some(240)
+    );
+    assert_eq!(full_eval_recount(&store).scores, 240);
+    store
+        .delete_score(&fresh.lsm_key(), base_ns + 3_000_000_000)
+        .expect("delete new score");
+    assert_eq!(
+        store.cached_inventory_counts().map(|c| c.scores),
+        Some(239)
+    );
+    assert_eq!(published_eval_counts(&store), full_eval_recount(&store));
+    assert_eq!(full_eval_recount(&store).scores, 239);
+
+    drop(store);
     let _ = std::fs::remove_dir_all(&dir);
 }

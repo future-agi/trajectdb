@@ -1,0 +1,311 @@
+name: Publish Private Packages (GHCR, Docker Hub, Private PyPI, GitHub NPM)
+
+# STRICTLY PRIVATE PUBLISHING WORKFLOW
+# - Container images push to private GHCR (`ghcr.io/<repo>`) and optionally a private Docker Hub repo.
+# - Python wheels/sdists push ONLY to a configured private registry (hard fail-closed guard blocks pypi.org).
+# - TypeScript SDK publishes privately to GitHub Packages NPM (`https://npm.pkg.github.com`, access=restricted).
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Build and validate all packages without pushing to remote registries"
+        required: true
+        type: boolean
+        default: true
+      version:
+        description: "Optional version tag override (e.g. v1.0.4); defaults to ref tag or sdk version"
+        required: false
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publish-private-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  resolve-meta:
+    name: Resolve Release Metadata
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+      repo_lower: ${{ steps.meta.outputs.repo_lower }}
+      should_push: ${{ steps.meta.outputs.should_push }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Compute version, lowercase repo, and push gate
+        id: meta
+        env:
+          INPUT_DRY_RUN: ${{ inputs.dry_run }}
+          INPUT_VERSION: ${{ inputs.version }}
+          REF_NAME: ${{ github.ref_name }}
+          EVENT_NAME: ${{ github.event_name }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+        run: |
+          python3 - <<'PY'
+          import os, re, pathlib, tomllib
+
+          event = os.environ["EVENT_NAME"]
+          dry_run = (event == "workflow_dispatch" and os.environ.get("INPUT_DRY_RUN", "true").lower() == "true")
+          raw_ver = os.environ.get("INPUT_VERSION", "").strip()
+          if not raw_ver:
+              if event == "push" and os.environ["REF_NAME"].startswith("v"):
+                  raw_ver = os.environ["REF_NAME"]
+              else:
+                  pyproj = tomllib.loads(pathlib.Path("sdk/python/pyproject.toml").read_text(encoding="utf-8"))
+                  raw_ver = "v" + pyproj["project"]["version"]
+          tag = raw_ver if raw_ver.startswith("v") else f"v{raw_ver}"
+          version = tag.lstrip("v")
+          if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+([\-+][A-Za-z0-9._-]+)?", version):
+              raise SystemExit(f"Invalid semantic version: {version!r}")
+
+          repo_lower = os.environ["GITHUB_REPOSITORY"].lower()
+          should_push = "false" if dry_run else "true"
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"tag={tag}\n")
+              out.write(f"version={version}\n")
+              out.write(f"repo_lower={repo_lower}\n")
+              out.write(f"should_push={should_push}\n")
+          print(f"Resolved tag={tag} version={version} repo={repo_lower} should_push={should_push}")
+          PY
+
+  publish-private-container:
+    name: Private Multi-Arch Container (GHCR + Optional Private Docker Hub)
+    needs: [resolve-meta]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: docker/setup-qemu-action@v4
+      - uses: docker/setup-buildx-action@v4
+
+      - name: Log in to GitHub Container Registry (private/internal)
+        if: needs.resolve-meta.outputs.should_push == 'true'
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Check optional Private Docker Hub credentials
+        id: dockerhub_check
+        env:
+          DH_USER: ${{ secrets.DOCKERHUB_USERNAME }}
+          DH_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+          DH_REPO_VAR: ${{ vars.DOCKERHUB_REPO }}
+        run: |
+          if [ -n "$DH_USER" ] && [ -n "$DH_TOKEN" ]; then
+            DH_REPO="${DH_REPO_VAR:-${DH_USER}/trajectdb}"
+            DH_REPO="$(echo "$DH_REPO" | tr '[:upper:]' '[:lower:]')"
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+            echo "repo=$DH_REPO" >> "$GITHUB_OUTPUT"
+            echo "Private Docker Hub push ENABLED for repo: $DH_REPO"
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            echo "repo=" >> "$GITHUB_OUTPUT"
+            echo "Docker Hub secrets not set — pushing to private GHCR only."
+          fi
+
+      - name: Log in to Private Docker Hub (conditional)
+        if: needs.resolve-meta.outputs.should_push == 'true' && steps.dockerhub_check.outputs.enabled == 'true'
+        uses: docker/login-action@v4
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Assemble OCI tags
+        id: tags
+        env:
+          REPO_LOWER: ${{ needs.resolve-meta.outputs.repo_lower }}
+          TAG: ${{ needs.resolve-meta.outputs.tag }}
+          DH_ENABLED: ${{ steps.dockerhub_check.outputs.enabled }}
+          DH_REPO: ${{ steps.dockerhub_check.outputs.repo }}
+        run: |
+          {
+            echo "list<<EOF"
+            echo "ghcr.io/${REPO_LOWER}:${TAG}"
+            echo "ghcr.io/${REPO_LOWER}:latest"
+            if [ "$DH_ENABLED" = "true" ]; then
+              echo "${DH_REPO}:${TAG}"
+              echo "${DH_REPO}:latest"
+            fi
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Build & push multi-arch OCI container (SBOM + SLSA provenance)
+        id: build_push
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: ${{ needs.resolve-meta.outputs.should_push == 'true' }}
+          sbom: true
+          provenance: mode=max
+          tags: ${{ steps.tags.outputs.list }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+          labels: |
+            org.opencontainers.image.title=TrajectDB
+            org.opencontainers.image.vendor=Future AGI
+            org.opencontainers.image.version=${{ needs.resolve-meta.outputs.version }}
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+
+      - name: Attest private GHCR container digest
+        if: needs.resolve-meta.outputs.should_push == 'true'
+        uses: actions/attest-build-provenance@v4
+        with:
+          subject-name: ghcr.io/${{ needs.resolve-meta.outputs.repo_lower }}
+          subject-digest: ${{ steps.build_push.outputs.digest }}
+          push-to-registry: true
+
+  publish-private-python:
+    name: Private Python SDK (Wheel/SDist + Fail-Closed Private PyPI)
+    needs: [resolve-meta]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Install build & twine
+        run: python3 -m pip install --upgrade pip build twine
+
+      - name: Build Python SDK wheel & sdist + twine metadata check
+        working-directory: sdk/python
+        run: |
+          rm -rf dist build *.egg-info
+          python3 -m build
+          twine check dist/*
+          ls -lh dist/
+
+      - name: Upload Python SDK dist artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: trajectdb-python-sdk-${{ needs.resolve-meta.outputs.version }}
+          path: sdk/python/dist/*
+          retention-days: 30
+
+      - name: Attach Python wheel/sdist to GitHub Release (tag pushes only)
+        if: needs.resolve-meta.outputs.should_push == 'true' && startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.resolve-meta.outputs.tag }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" sdk/python/dist/* --clobber
+          else
+            echo "GitHub Release $TAG not yet created; wheel/sdist preserved as workflow artifact."
+          fi
+
+      - name: Publish to Private Python Registry (FAIL-CLOSED against public PyPI)
+        if: needs.resolve-meta.outputs.should_push == 'true'
+        working-directory: sdk/python
+        env:
+          PRIVATE_PYPI_URL: ${{ secrets.PRIVATE_PYPI_URL }}
+          PRIVATE_PYPI_TOKEN: ${{ secrets.PRIVATE_PYPI_TOKEN }}
+          PRIVATE_PYPI_USERNAME: ${{ vars.PRIVATE_PYPI_USERNAME }}
+        run: |
+          if [ -z "$PRIVATE_PYPI_URL" ] || [ -z "$PRIVATE_PYPI_TOKEN" ]; then
+            echo "PRIVATE_PYPI_URL / PRIVATE_PYPI_TOKEN not configured — skipping private PyPI upload."
+            echo "Artifacts remain available via workflow artifacts and GitHub Release."
+            exit 0
+          fi
+
+          # HARD FAIL-CLOSED SAFETY GUARD: NEVER ALLOW PUBLIC PYPI OR TEST.PYPI!
+          python3 - <<'PY'
+          import os
+          from urllib.parse import urlparse
+
+          raw_url = os.environ["PRIVATE_PYPI_URL"].strip()
+          parsed = urlparse(raw_url)
+          host = (parsed.hostname or "").lower()
+          scheme = (parsed.scheme or "").lower()
+          if scheme != "https" or not host:
+              raise SystemExit(f"BLOCKED: PRIVATE_PYPI_URL must be a valid https:// URL, got {raw_url!r}")
+
+          blocked_hosts = {
+              "pypi.org",
+              "upload.pypi.org",
+              "test.pypi.org",
+              "files.pythonhosted.org",
+              "pypi.python.org",
+          }
+          if host in blocked_hosts or host.endswith(".pypi.org") or host.endswith(".pythonhosted.org"):
+              raise SystemExit(
+                  f"SECURITY BLOCK: Refusing to publish private package to public PyPI host '{host}'!"
+              )
+          print(f"Private PyPI host safety guard PASSED: {host}")
+          PY
+
+          TWINE_USER="${PRIVATE_PYPI_USERNAME:-__token__}"
+          twine upload \
+            --non-interactive \
+            --repository-url "$PRIVATE_PYPI_URL" \
+            --username "$TWINE_USER" \
+            --password "$PRIVATE_PYPI_TOKEN" \
+            dist/*
+
+  publish-private-npm:
+    name: Private NPM SDK (@future-agi/trajectdb -> GitHub Packages)
+    needs: [resolve-meta]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+          registry-url: "https://npm.pkg.github.com"
+          scope: "@future-agi"
+
+      - name: Fail-closed private NPM registry & scope guard
+        working-directory: sdk/typescript
+        run: |
+          node - <<'JS'
+          const fs = require("node:fs");
+          const pkg = JSON.parse(fs.readFileSync("package.json", "utf8"));
+          if (pkg.name !== "@future-agi/trajectdb") {
+            throw new Error(`Expected scoped package @future-agi/trajectdb, got ${pkg.name}`);
+          }
+          const reg = pkg.publishConfig?.registry;
+          const access = pkg.publishConfig?.access;
+          if (reg !== "https://npm.pkg.github.com") {
+            throw new Error(`SECURITY BLOCK: publishConfig.registry must be https://npm.pkg.github.com, got ${reg}`);
+          }
+          if (access !== "restricted") {
+            throw new Error(`SECURITY BLOCK: publishConfig.access must be 'restricted', got ${access}`);
+          }
+          console.log(`Verified private NPM config: ${pkg.name}@${pkg.version} -> ${reg} (${access})`);
+          JS
+
+      - name: Compile TypeScript declarations & verify tarball
+        working-directory: sdk/typescript
+        run: |
+          npm install --no-save typescript@5.8.2 @types/node@22
+          npx tsc --project tsconfig.json
+          ls -lh dist/
+          npm pack --dry-run
+
+      - name: Publish @future-agi/trajectdb to Private GitHub Packages NPM
+        if: needs.resolve-meta.outputs.should_push == 'true'
+        working-directory: sdk/typescript
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          npm publish --registry https://npm.pkg.github.com --access restricted

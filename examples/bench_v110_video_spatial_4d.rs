@@ -8,10 +8,11 @@
 //! 1. 8-camera synthetic rig (mixed `H.264` High 1080p, `H.265` 5MP 2896x1876, `H.264`
 //!    1280x960 repeaters/pillars/cabin, and `AV1` 1080p rear) — 30 seconds @ 30 fps = 7,200 frames
 //!    with realistic NAL/OBU payload sizes (~28 MiB raw). Measures per-codec & aggregate GOP
-//!    keyframe indexing (`frames/sec` & `MB/sec`) + 200 synchronized 8-camera zero-transcode
+//!    keyframe indexing (`frames/sec` & `MB/sec`) + 100 synchronized 8-camera zero-transcode
 //!    `fMP4` clip slices (P50/P95/P99 `us`), validating EVERY output clip with
 //!    `parse_and_validate_mp4_boxes` (exact FourCC, dimensions, keyframe start, frame count, and
-//!    `<= 1 GOP` inter-camera keyframe alignment bound).
+//!    `<= 1 GOP` inter-camera keyframe alignment bound). The slice timer covers only the
+//!    `slice_all_fmp4` call; the MP4 checks run after it.
 //! 2. 100,000-entry 4D Morton `BIGMIN` `Spatial4DIndex`:
 //!    - 100,000 WGS-84 fleet ego-pose records across 3 metropolitan hubs over 24 hours:
 //!      radius-time query P50/P99 `us`, exact pruning ratio %, speedup vs brute-force linear
@@ -602,7 +603,7 @@ fn bench_8cam_video_gop_and_fmp4() {
         rig_bin.len()
     );
 
-    // 1B. Benchmark Zero-Transcode Synchronized 8-Camera fMP4 Slicing (200 random 3-second clips)
+    // 1B. Benchmark Zero-Transcode Synchronized 8-Camera fMP4 Slicing (100 random 3-second clips)
     let stream_refs: BTreeMap<String, &[u8]> = owned_streams
         .iter()
         .map(|(k, v)| (k.clone(), v.as_slice()))
@@ -653,6 +654,8 @@ fn bench_8cam_video_gop_and_fmp4() {
         }
     }
 
+    let expected_clips = slice_iters * specs.len();
+    assert_eq!(total_clips_validated, expected_clips);
     let (mean_us, p50_us, p95_us, p99_us) = summarize(slice_us);
     let avg_bundle_mb = (total_mp4_bytes as f64 / slice_iters as f64) / (1024.0 * 1024.0);
     let mux_mbs = avg_bundle_mb / (mean_us / 1e6);
@@ -663,7 +666,7 @@ fn bench_8cam_video_gop_and_fmp4() {
         "    Mean: {mean_us:>7.1} us | P50: {p50_us:>7.1} us | P95: {p95_us:>7.1} us | P99: {p99_us:>7.1} us"
     );
     println!(
-        "    Avg 8-cam fMP4 bundle: {avg_bundle_mb:.2} MiB -> {mux_mbs:.1} MiB/s | Validated {total_clips_validated}/{total_clips_validated} fMP4 boxes via parse_and_validate_mp4_boxes\n"
+        "    Avg 8-cam fMP4 bundle: {avg_bundle_mb:.2} MiB -> {mux_mbs:.1} MiB/s | Validated {total_clips_validated}/{expected_clips} fMP4 clips via parse_and_validate_mp4_boxes\n"
     );
 }
 

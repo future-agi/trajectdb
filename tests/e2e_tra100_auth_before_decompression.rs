@@ -10,6 +10,8 @@ use std::time::Duration;
 
 use flate2::write::GzEncoder;
 use flate2::Compression;
+use trajectdb::cluster::coordinator::{spawn_coordinator_with_config, CoordinatorConfig};
+use trajectdb::cluster::sharding::ConsistentHashRing;
 use trajectdb::server::http::{
     http_body_decompression_call_count, spawn_server_with_config, HttpServerConfig,
     MAX_DECOMPRESSED_HTTP_BODY_BYTES,
@@ -259,4 +261,75 @@ fn test_tra100_public_gets_drop_bodies_undecoded_and_only_get_probes_skip_limite
     srv_rl.stop();
     drop(db);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The coordinator also checks credentials before it decodes a body. With API keys it answers a
+/// missing or wrong key with 401 and never decodes the body. With OIDC and no API keys it cannot
+/// verify a token itself (the shards do), but it answers a request that carries no credential at
+/// all with 401 before decoding, and drops the body of an anonymous public UI GET undecoded. An
+/// empty ring is enough: every refusal here happens before any shard is contacted.
+#[test]
+fn test_tra100_coordinator_checks_credentials_before_decompression() {
+    let bomb = gzip_zero_bomb_over_limit();
+    let notgzip: &[u8] = b"notgzip";
+
+    let keyed = spawn_coordinator_with_config(
+        ConsistentHashRing::new(16),
+        CoordinatorConfig::new("127.0.0.1:0").with_api_keys(&["sk-tra100-coord".to_string()]),
+    )
+    .expect("spawn API-key coordinator");
+    for path in ["/api/v1/query", "/health", "/"] {
+        for key in [None, Some("sk-tra100-wrong")] {
+            for (label, body) in [("bomb", &bomb[..]), ("notgzip", notgzip)] {
+                let (st, text) = send_post_gzip(&keyed.addr, path, key, body);
+                assert_eq!(
+                    st, 401,
+                    "API-key coordinator, key {key:?}, {label} body on POST {path} must be 401: {text}"
+                );
+            }
+        }
+    }
+    let (st_413, text_413) =
+        send_post_gzip(&keyed.addr, "/api/v1/query", Some("sk-tra100-coord"), &bomb);
+    assert_eq!(st_413, 413, "a valid key's bomb must still be decoded and refused: {text_413}");
+    keyed.stop();
+
+    let mut oidc_cfg = CoordinatorConfig::new("127.0.0.1:0");
+    oidc_cfg.oidc_enabled = true;
+    let oidc = spawn_coordinator_with_config(ConsistentHashRing::new(16), oidc_cfg)
+        .expect("spawn OIDC coordinator");
+    for path in ["/api/v1/query", "/health", "/"] {
+        for (label, body) in [("bomb", &bomb[..]), ("notgzip", notgzip)] {
+            let (st, text) = send_post_gzip(&oidc.addr, path, None, body);
+            assert_eq!(
+                st, 401,
+                "OIDC coordinator, no credential, {label} body on POST {path} must be 401: {text}"
+            );
+        }
+    }
+    // A request that carries a token passes this gate: only a shard can verify a JWT, so the
+    // coordinator decodes the body first and refuses the corrupt gzip with 400.
+    let (st_tok, text_tok) = send_post_gzip(
+        &oidc.addr,
+        "/api/v1/query",
+        Some("header.payload.signature"),
+        notgzip,
+    );
+    assert_eq!(st_tok, 400, "a request with a token is decoded by the coordinator: {text_tok}");
+    // Anonymous public UI GETs are still forwarded, with their body dropped undecoded.
+    for path in ["/ui", "/index.html"] {
+        let (baseline, base_text) = send_req(&oidc.addr, "GET", path, None, None, b"");
+        assert!(
+            ![0, 400, 401, 413].contains(&baseline),
+            "baseline anonymous GET {path} on the OIDC coordinator returned {baseline}: {base_text}"
+        );
+        for (label, body) in [("notgzip", notgzip), ("bomb", &bomb[..])] {
+            let (st, text) = send_req(&oidc.addr, "GET", path, None, Some("gzip"), body);
+            assert_eq!(
+                st, baseline,
+                "anonymous GET {path} with a {label} gzip body must be served undecoded: {text}"
+            );
+        }
+    }
+    oidc.stop();
 }

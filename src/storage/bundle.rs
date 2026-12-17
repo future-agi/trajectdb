@@ -91,14 +91,26 @@ impl LockedBundle {
             use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
             #[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd"))]
             const O_NOFOLLOW: i32 = 0x0100;
+            // Linux arm, aarch64 and powerpc define O_NOFOLLOW as 0o100000. On
+            // powerpc 0o400000 is O_DIRECT, so it must not take the generic value.
             #[cfg(all(
                 target_os = "linux",
-                any(target_arch = "aarch64", target_arch = "arm")
+                any(
+                    target_arch = "aarch64",
+                    target_arch = "arm",
+                    target_arch = "powerpc",
+                    target_arch = "powerpc64"
+                )
             ))]
             const O_NOFOLLOW: i32 = 0o100000;
             #[cfg(all(
                 target_os = "linux",
-                not(any(target_arch = "aarch64", target_arch = "arm"))
+                not(any(
+                    target_arch = "aarch64",
+                    target_arch = "arm",
+                    target_arch = "powerpc",
+                    target_arch = "powerpc64"
+                ))
             ))]
             const O_NOFOLLOW: i32 = 0o400000;
             #[cfg(not(any(
@@ -149,12 +161,17 @@ impl LockedBundle {
         }
         #[cfg(windows)]
         {
+            use std::os::windows::fs::OpenOptionsExt;
             use std::os::windows::io::AsRawHandle;
 
             const ERROR_SHARING_VIOLATION: i32 = 32;
             const ERROR_LOCK_VIOLATION: i32 = 33;
             const LOCKFILE_FAIL_IMMEDIATELY: u32 = 0x0000_0001;
             const LOCKFILE_EXCLUSIVE_LOCK: u32 = 0x0000_0002;
+            // Open a symlink at the lock path itself instead of its target (the Unix branch
+            // uses O_NOFOLLOW), so a planted link cannot make this open create or lock another
+            // file.
+            const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
 
             #[repr(C)]
             struct Overlapped {
@@ -184,6 +201,7 @@ impl LockedBundle {
                 .write(true)
                 .create(true)
                 .truncate(false)
+                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
                 .open(&lock_path)
                 .map_err(|e| {
                     if e.raw_os_error() == Some(ERROR_SHARING_VIOLATION) {
@@ -192,6 +210,13 @@ impl LockedBundle {
                         DbError::from(e)
                     }
                 })?;
+            // Same check as the Unix branch: the lock must be a regular file, not a symlink.
+            if !file.metadata()?.is_file() {
+                return Err(DbError::Storage(format!(
+                    "wrong lock file for .tdb target '{}'",
+                    target.display()
+                )));
+            }
 
             let mut overlapped = Overlapped {
                 internal: 0,
@@ -508,11 +533,8 @@ pub fn unpack_tdb_to_dir(tdb_path: impl AsRef<Path>, dst_dir: impl AsRef<Path>) 
 }
 
 fn sync_bundle_dir(path: &Path) -> Result<()> {
-    // std::fs::File cannot open directories for syncing on Windows.
-    #[cfg(unix)]
-    File::open(path)?.sync_all()?;
-    #[cfg(not(unix))]
-    let _ = path;
+    // A no-op on Windows; see `kernel_io::sync_dir`.
+    crate::storage::kernel_io::sync_dir(path)?;
     Ok(())
 }
 

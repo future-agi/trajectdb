@@ -1,0 +1,52 @@
+--- tasks/task-25995.log lines 435-485 ---
+  * Post Run actions/setup-node@v7
+  * Post Run actions/setup-python@v7
+  * Post Run Swatinem/rust-cache@v2
+  * Post Run actions/checkout@v7
+✓ Supply-Chain Security (cargo-audit & cargo-deny) in 4m3s (ID 150408709245)
+  ✓ Set up job
+  ✓ Run actions/checkout@v7
+  ✓ Run dtolnay/rust-toolchain@stable
+  ✓ Run rustsec/audit-check@v2
+  ✓ Run taiki-e/install-action@v2
+  ✓ Run cargo-deny (advisories, licenses, bans, sources)
+  ✓ Post Run actions/checkout@v7
+  ✓ Complete job
+* Rust Clippy, Unit, DST & E2E Tests (ID 150408709285)
+  ✓ Set up job
+  ✓ Free runner disk space
+  ✓ Run actions/checkout@v7
+  ✓ Run dtolnay/rust-toolchain@stable
+  ✓ Run Swatinem/rust-cache@v2
+  ✓ Install PostgreSQL client (for live psql TLS tests)
+  ✓ Setup uv (for live Python clickhouse-driver TCP tests)
+  ✓ Pre-warm clickhouse-driver + lz4 + clickhouse-cityhash
+  ✓ Clippy (-D warnings)
+  * Full Test Suite (Unit + DST + Fuzz + E2E)
+  * Release Build
+  * Post Setup uv (for live Python clickhouse-driver TCP tests)
+  * Post Run Swatinem/rust-cache@v2
+  * Post Run actions/checkout@v7
+* Docker Build, Helm Lint & Kubernetes Manifest Validation (ID 150408709345)
+  ✓ Set up job
+  ✓ Run actions/checkout@v7
+  ✓ Run azure/setup-helm@v5
+  ✓ Lint Helm Chart (--strict)
+  ✓ Run docker/setup-buildx-action@v4
+  * Validate Docker image build
+  * Validate Kubernetes YAML syntax
+  * Post Validate Docker image build
+  * Post Run docker/setup-buildx-action@v4
+  * Post Run actions/checkout@v7
+
+ANNOTATIONS
+! Node.js 20 is deprecated. The following actions target Node.js 20 but are being forced to run on Node.js 24: rustsec/audit-check@v2. For more information see: https://github.blog/changelog/2025-09-19-deprecation-of-node-20-on-github-actions-runners/
+Supply-Chain Security (cargo-audit & cargo-deny): .github#2
+
+! 3 warnings found!
+Supply-Chain Security (cargo-audit & cargo-deny): .github#637
+
+Refreshing run status every 3 seconds. Press Ctrl+C to quit.
+
+* dev CI future-agi/trajectdb#64 · 48905889676
+Triggered via pull_request about 4 minutes ago

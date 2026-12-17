@@ -781,8 +781,8 @@ fn run_tra15_auth_mode_suite(mode: &str) {
         other => panic!("unexpected mode {other}"),
     }
 
-    let mut shard_procs: Vec<ChildGuard> = Vec::new();
-    for idx in 0..3usize {
+    // Also used to restart a replica after a SIGKILL, with the same data directory and ports.
+    let spawn_replica = |idx: usize| -> ChildGuard {
         let node_id = (idx + 1) as u64;
         let data_dir = dir.join(format!("node_{node_id}"));
         let mut cmd = Command::new(bin);
@@ -828,8 +828,9 @@ fn run_tra15_auth_mode_suite(mode: &str) {
         }
         cmd.args(&extra_serve_args);
         cmd.stdout(Stdio::null()).stderr(Stdio::null());
-        shard_procs.push(ChildGuard::new(cmd.spawn().expect("spawn serve")));
-    }
+        ChildGuard::new(cmd.spawn().expect("spawn serve"))
+    };
+    let mut shard_procs: Vec<ChildGuard> = (0..3usize).map(&spawn_replica).collect();
 
     let mut coord_cmd = Command::new(bin);
     coord_cmd.args([
@@ -988,6 +989,28 @@ fn run_tra15_auth_mode_suite(mode: &str) {
             "/api/v1/media/tracks",
             format!(r#"{{"trace_id":"{sample_tid}","user_id":"user_mem_1","modality":"AUDIO","mime_type":"audio/wav"}}"#),
         ),
+        // Bodies that name their row only through `id`: the coordinator must promote it into
+        // the field each parser reads, or every replica picks its own random id.
+        (
+            "/api/v1/robotics/frames",
+            format!(r#"{{"id":"frm_only_id_1","trace_id":"{sample_tid}","embodiment_id":"arm_0","episode_id":"ep_1"}}"#),
+        ),
+        (
+            "/api/v1/rl/signals",
+            format!(r#"{{"id":"rl_only_id_1","trace_id":"{sample_tid}","reward":1.0,"advantage":0.5}}"#),
+        ),
+        (
+            "/api/v1/computer-use",
+            format!(r#"{{"id":"act_only_id_1","trace_id":"{sample_tid}","action_type":"click","x":10,"y":20}}"#),
+        ),
+        (
+            "/api/v1/voice/sessions",
+            format!(r#"{{"id":"vs_only_id_1","trace_id":"{sample_tid}","user_id":"user_mem_1"}}"#),
+        ),
+        (
+            "/api/v1/voice/turns",
+            format!(r#"{{"id":"vt_only_id_1","trace_id":"{sample_tid}","session_id":"vs_1","speaker":"user","transcript":"hello again"}}"#),
+        ),
     ];
     for (ep, payload) in &extra_keyed {
         let ci_pre = max_raft_commit_index(&raft_addrs, 0);
@@ -1119,31 +1142,47 @@ fn run_tra15_auth_mode_suite(mode: &str) {
             4,
             "[{mode}] replica {i} memories count"
         );
+        // One row with a coordinator-stamped id and one sent with only `id`, per table.
         assert_eq!(
             sql_query_count(addr, &admin_hdrs, "SELECT count() FROM sensor_frames").unwrap(),
-            1,
+            2,
             "[{mode}] replica {i} sensor_frames count"
         );
         assert_eq!(
             sql_query_count(addr, &admin_hdrs, "SELECT count() FROM rl_signals").unwrap(),
-            1,
+            2,
             "[{mode}] replica {i} rl_signals count"
         );
         assert_eq!(
             sql_query_count(addr, &admin_hdrs, "SELECT count() FROM computer_actions").unwrap(),
-            1,
+            2,
             "[{mode}] replica {i} computer_actions count"
         );
         assert_eq!(
             sql_query_count(addr, &admin_hdrs, "SELECT count() FROM voice_sessions").unwrap(),
-            1,
+            2,
             "[{mode}] replica {i} voice_sessions count"
         );
         assert_eq!(
             sql_query_count(addr, &admin_hdrs, "SELECT count() FROM voice_turns").unwrap(),
-            1,
+            2,
             "[{mode}] replica {i} voice_turns count"
         );
+        // The id sent as `id` is the stored id on every replica, not a per-replica random one.
+        for (table, id_col, id) in [
+            ("sensor_frames", "frame_id", "frm_only_id_1"),
+            ("rl_signals", "signal_id", "rl_only_id_1"),
+            ("computer_actions", "action_id", "act_only_id_1"),
+            ("voice_sessions", "session_id", "vs_only_id_1"),
+            ("voice_turns", "turn_id", "vt_only_id_1"),
+        ] {
+            let sql = format!("SELECT count() FROM {table} WHERE {id_col} = '{id}'");
+            assert_eq!(
+                sql_query_count(addr, &admin_hdrs, &sql).unwrap(),
+                1,
+                "[{mode}] replica {i} must store the id-only {table} row under {id_col} = {id}"
+            );
+        }
         assert_eq!(
             sql_query_count(addr, &admin_hdrs, "SELECT count() FROM media_assets").unwrap(),
             1,
@@ -1170,27 +1209,46 @@ fn run_tra15_auth_mode_suite(mode: &str) {
         v.get("rows").cloned().unwrap_or(JsonValue::Null).to_canonical_string()
     };
     let media_r0 = fetch_rows_canonical(&http_addrs[0], "SELECT asset_id, timestamp_ns FROM media_assets");
-    let mem_r0 = fetch_rows_canonical(
-        &http_addrs[0],
-        "SELECT memory_id, recorded_ns FROM memories WHERE memory_id = 'mem_only_id_1'",
-    );
-    assert!(
-        mem_r0.contains("mem_only_id_1"),
-        "[{mode}] expected mem_only_id_1 on replica 0, got {mem_r0}"
-    );
+    // `recorded_ns` is not a column of the `memories` table, so read it (with `valid_from_ns`)
+    // from the stored record that recall returns on each replica.
+    let fetch_mem_times = |addr: &str| -> (i64, i64) {
+        let (st, resp) = http_req(
+            addr,
+            "POST",
+            "/api/v1/memories/recall",
+            &admin_hdrs,
+            Some(br#"{"query":"only id deterministic","user_id":"user_mem_1","limit":50}"#),
+        )
+        .expect("memories recall");
+        assert_eq!(st, 200, "[{mode}] memory recall failed on {addr}: {resp}");
+        let hits: Vec<JsonValue> = json::parse(&resp)
+            .ok()
+            .and_then(|v| v.as_array().map(<[JsonValue]>::to_vec))
+            .unwrap_or_default();
+        let mem = hits
+            .iter()
+            .filter_map(|h| h.get("memory"))
+            .find(|m| m.get("memory_id").and_then(|x| x.as_str()) == Some("mem_only_id_1"))
+            .unwrap_or_else(|| panic!("[{mode}] mem_only_id_1 missing from recall on {addr}: {resp}"));
+        let ns = |key: &str| {
+            mem.get(key)
+                .and_then(|x| x.as_i64())
+                .filter(|n| *n > 0)
+                .unwrap_or_else(|| panic!("[{mode}] {key} missing on {addr}: {resp}"))
+        };
+        (ns("recorded_ns"), ns("valid_from_ns"))
+    };
+    let mem_r0 = fetch_mem_times(&http_addrs[0]);
     for (i, addr) in http_addrs.iter().enumerate().skip(1) {
         let media_ri = fetch_rows_canonical(addr, "SELECT asset_id, timestamp_ns FROM media_assets");
         assert_eq!(
             media_ri, media_r0,
             "[{mode}] replica {i} media_assets diverged from replica 0! r0={media_r0} r{i}={media_ri}"
         );
-        let mem_ri = fetch_rows_canonical(
-            addr,
-            "SELECT memory_id, recorded_ns FROM memories WHERE memory_id = 'mem_only_id_1'",
-        );
+        let mem_ri = fetch_mem_times(addr);
         assert_eq!(
             mem_ri, mem_r0,
-            "[{mode}] replica {i} memories(id-only) diverged from replica 0! r0={mem_r0} r{i}={mem_ri}"
+            "[{mode}] replica {i} memory (id-only) recorded_ns/valid_from_ns diverged from replica 0"
         );
     }
 
@@ -1258,7 +1316,45 @@ fn run_tra15_auth_mode_suite(mode: &str) {
         10
     );
 
-    // 6. Write 1 more OTLP span with a fresh unique trace_id/span_id via coordinator and IMMEDIATELY
+    // 6a. Write 1 more OTLP span and IMMEDIATELY SIGKILL a FOLLOWER right after the ACK. The
+    //     coordinator must still return every acknowledged row. Never pick replica 0, which also
+    //     owns the PG / gRPC / ClickHouse TCP ports. Then restart the follower and let it catch up,
+    //     so the leader kill below still leaves a quorum of two.
+    let follower_otlp = br#"{"resourceSpans":[{"resource":{"attributes":[{"key":"service.name","value":{"stringValue":"tra15-test"}}]},"scopeSpans":[{"spans":[{"traceId":"a00000000000000000000000000000fe","spanId":"b0000000000000fe","name":"right_before_follower_sigkill","startTimeUnixNano":"1760000000098000000","endTimeUnixNano":"1760000000098500000","attributes":[{"key":"user.id","value":{"stringValue":"u_otlp_follower_sigkill"}}]}]}]}]}"#;
+    let (st_fol, resp_fol) = http_req(
+        &coord_addr,
+        "POST",
+        "/v1/traces",
+        &caller_hdrs,
+        Some(follower_otlp),
+    )
+    .expect("extra OTLP before follower SIGKILL");
+    assert_eq!(st_fol, 200, "[{mode}] pre-follower-SIGKILL OTLP failed: {resp_fol}");
+    let ci_fol = max_raft_commit_index(&raft_addrs, 0);
+    let leader_before = raft_addrs
+        .iter()
+        .position(|a| raft_commit_index(a, 0).is_some_and(|(r, _, _)| r.eq_ignore_ascii_case("LEADER")));
+    let follower_idx = if leader_before == Some(1) { 2 } else { 1 };
+    shard_procs[follower_idx].kill_now();
+    wait_until(
+        Duration::from_secs(10),
+        &format!("[{mode}] coordinator sees all 11 spans after immediate follower SIGKILL"),
+        || {
+            sql_query_count(&coord_addr, &admin_hdrs, "SELECT count() FROM spans")
+                .is_ok_and(|c| c == 11)
+        },
+    );
+    shard_procs[follower_idx] = spawn_replica(follower_idx);
+    wait_until(
+        Duration::from_secs(30),
+        &format!("[{mode}] restarted follower {follower_idx} applies up to {ci_fol}"),
+        || {
+            raft_commit_index(&raft_addrs[follower_idx], 0)
+                .is_some_and(|(_, ci, ai)| ci >= ci_fol && ai >= ci_fol)
+        },
+    );
+
+    // 6b. Write 1 more OTLP span with a fresh unique trace_id/span_id via coordinator and IMMEDIATELY
     //    SIGKILL the current leader right after ACK (WITHOUT waiting for followers first!), verifying zero data loss!
     let extra_otlp = br#"{"resourceSpans":[{"resource":{"attributes":[{"key":"service.name","value":{"stringValue":"tra15-test"}}]},"scopeSpans":[{"spans":[{"traceId":"a00000000000000000000000000000ff","spanId":"b0000000000000ff","name":"right_before_sigkill","startTimeUnixNano":"1760000000099000000","endTimeUnixNano":"1760000000099500000","attributes":[{"key":"user.id","value":{"stringValue":"u_otlp_sigkill"}}]}]}]}]}"#;
     let (st_extra, resp_extra) = http_req(
@@ -1289,13 +1385,13 @@ fn run_tra15_auth_mode_suite(mode: &str) {
         },
     );
 
-    // Every acknowledged row (including the span ACKed right before SIGKILL!) MUST remain readable!
+    // Every acknowledged row (including the spans ACKed right before each SIGKILL!) MUST remain readable!
     wait_until(
         Duration::from_secs(10),
-        &format!("[{mode}] coordinator sees all 11 spans after immediate leader SIGKILL"),
+        &format!("[{mode}] coordinator sees all 12 spans after immediate leader SIGKILL"),
         || {
             sql_query_count(&coord_addr, &admin_hdrs, "SELECT count() FROM spans")
-                .is_ok_and(|c| c == 11)
+                .is_ok_and(|c| c == 12)
         },
     );
     assert_eq!(
@@ -1410,6 +1506,28 @@ fn test_02_tra15_replica_pgwire_and_ch_tcp_reject_direct_writes() {
             "expected PG write guard error for `{pg_write}`, got {err_txt:?}"
         );
     }
+    // Writes the PG keyword list does not name are refused by the parser allow-list, before the
+    // engine runs them (the replica guard's own message, not an engine error).
+    let tape = dir.join("tra15_pg_guard.ttape");
+    let backup = dir.join("tra15_pg_guard_backup");
+    for pg_write in [
+        "SHRED ENCRYPTION KEY IF EXISTS k_tra15_pg".to_string(),
+        format!("ARCHIVE TO TAPE '{}'", tape.display()),
+        format!("RESTORE FROM TAPE '{}'", tape.display()),
+        format!("BACKUP TO '{}'", backup.display()),
+    ] {
+        let err_txt = pg_simple_query_expect_error(
+            &format!("127.0.0.1:{pg_port}"),
+            "postgres",
+            &pg_write,
+        );
+        assert!(
+            err_txt.contains("multi-raft"),
+            "expected the PG Multi-Raft replica guard to refuse `{pg_write}`, got {err_txt:?}"
+        );
+    }
+    assert!(!tape.exists(), "PG ARCHIVE TO TAPE must not run on a Multi-Raft replica");
+    assert!(!backup.exists(), "PG BACKUP TO must not run on a Multi-Raft replica");
 
     // /mcp `trajectdb_query_sql` mutating SQL MUST fail closed with 503 while read-only SELECT succeeds!
     let mcp_ro = br#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"trajectdb_query_sql","arguments":{"sql":"SELECT 1"}}}"#;
@@ -1449,6 +1567,54 @@ fn test_02_tra15_replica_pgwire_and_ch_tcp_reject_direct_writes() {
         st_mcp_wr_q, 503,
         "MCP trajectdb_query_sql (query arg) INSERT MUST be rejected with 503 on replica, got {st_mcp_wr_q}: {body_mcp_wr_q}"
     );
+    // Both keys: the handler runs `query`, so the guard must classify `query`, not `sql`.
+    let mcp_two_keys = br#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"trajectdb_query_sql","arguments":{"sql":"SELECT 1","query":"CREATE TABLE mcp_two_keys (x Int64) ENGINE=MergeTree ORDER BY x"}}}"#;
+    let (st_mcp_2k, body_mcp_2k) = http_req(
+        &http_addr,
+        "POST",
+        "/mcp",
+        &[("Content-Type", "application/json")],
+        Some(mcp_two_keys),
+    )
+    .expect("mcp two keys");
+    assert_eq!(
+        st_mcp_2k, 503,
+        "MCP trajectdb_query_sql with a read in `sql` and a write in `query` MUST be rejected with 503 on replica, got {st_mcp_2k}: {body_mcp_2k}"
+    );
+
+    // ClickHouse HTTP: the handler joins `?query=` with the body, and strips a trailing
+    // `FORMAT <fmt>` before it runs the SQL. The guard must see the same text.
+    let (st_ch_split, body_ch_split) = http_req(
+        &http_addr,
+        "POST",
+        "/?query=%2F*x*%2F",
+        &[("Content-Type", "text/plain")],
+        Some(b"CREATE TABLE ch_split_illegal (x Int64) ENGINE=MergeTree ORDER BY x"),
+    )
+    .expect("ch http query+body split");
+    assert_eq!(
+        st_ch_split, 503,
+        "ClickHouse HTTP write split across ?query= and the body MUST be rejected with 503 on replica, got {st_ch_split}: {body_ch_split}"
+    );
+    let ch_backup = dir.join("tra15_ch_guard_backup");
+    for ch_body in [
+        "SHRED ENCRYPTION KEY IF EXISTS k_tra15_ch FORMAT JSON".to_string(),
+        format!("BACKUP TO '{}' FORMAT JSON", ch_backup.display()),
+    ] {
+        let (st_ch_fmt, body_ch_fmt) = http_req(
+            &http_addr,
+            "POST",
+            "/",
+            &[("Content-Type", "text/plain")],
+            Some(ch_body.as_bytes()),
+        )
+        .expect("ch http trailing FORMAT");
+        assert_eq!(
+            st_ch_fmt, 503,
+            "ClickHouse HTTP `{ch_body}` MUST be rejected with 503 on replica, got {st_ch_fmt}: {body_ch_fmt}"
+        );
+    }
+    assert!(!ch_backup.exists(), "ClickHouse HTTP BACKUP TO must not run on a Multi-Raft replica");
 
     // gRPC OTLP direct write MUST fail closed with UNAVAILABLE (14)!
     grpc_otlp_export_expect_rejected(&format!("127.0.0.1:{grpc_port}"), None);
@@ -2204,8 +2370,32 @@ fn test_07_tra15_partial_migration_rollback_across_two_shards() {
     let ci1 = max_raft_commit_index(&s1_raft, 1);
     wait_all_replicas_applied(&s1_raft, 1, ci1);
 
-    // Run migration that succeeds on shard 0 (`t_rb_ok` + `t_conflict`) and fails on shard 1!
-    let mig_body = br#"{"version":"20261213_rb","name":"rb_test","statements":["CREATE TABLE t_rb_ok (k Int64) ENGINE=MergeTree ORDER BY k","CREATE TABLE t_conflict (k Int64) ENGINE=MergeTree ORDER BY k"]}"#;
+    // TRA-404: pre-create and populate `t_keep` ONLY on shard 0. The migration names it with
+    // `CREATE TABLE IF NOT EXISTS`, so shard 0's rollback must leave the table and its row alone.
+    let s0_leader_raft = s0_raft
+        .iter()
+        .find(|a| raft_commit_index(a, 0).is_some_and(|(r, _, _)| r.eq_ignore_ascii_case("LEADER")))
+        .unwrap();
+    for (what, prop) in [
+        (
+            "precreate t_keep on shard 0",
+            &br#"{"cmd":{"op":"execute_ddl","sql":"CREATE TABLE t_keep (k Int64) ENGINE=MergeTree ORDER BY k","caller_role":null},"timeout_ms":5000}"#[..],
+        ),
+        (
+            "populate t_keep on shard 0",
+            &br#"{"cmd":{"op":"insert_custom_rows","table":"t_keep","rows_json":"[{\"k\":7}]","caller_role":null},"timeout_ms":5000}"#[..],
+        ),
+    ] {
+        let (st, resp) =
+            http_req(s0_leader_raft, "POST", "/raft/group/0/propose", &[], Some(prop)).expect(what);
+        assert_eq!(st, 200, "{what} failed: {resp}");
+    }
+    let ci0_pre = max_raft_commit_index(&s0_raft, 0);
+    wait_all_replicas_applied(&s0_raft, 0, ci0_pre);
+
+    // Run migration that succeeds on shard 0 (`t_keep` no-op + `t_rb_ok` + `t_conflict`) and
+    // fails on shard 1!
+    let mig_body = br#"{"version":"20261213_rb","name":"rb_test","statements":["CREATE TABLE IF NOT EXISTS t_keep (k Int64) ENGINE=MergeTree ORDER BY k","CREATE TABLE t_rb_ok (k Int64) ENGINE=MergeTree ORDER BY k","CREATE TABLE t_conflict (k Int64) ENGINE=MergeTree ORDER BY k"]}"#;
     let (st_mig, resp_mig) = http_req(
         &coord_addr,
         "POST",
@@ -2218,12 +2408,12 @@ fn test_07_tra15_partial_migration_rollback_across_two_shards() {
         !(200..300).contains(&st_mig),
         "partial migration failure MUST NOT return 2xx: {st_mig} {resp_mig}"
     );
+    // Shard 1 drops the table it created itself and reports it in `rolled_back_inverses`, so the
+    // coordinator rolls back shard 0 only and leaves shard 1 alone.
     assert!(
         resp_mig.contains("\"rolled_back_shards\":[0]")
-            || resp_mig.contains("\"rolled_back_shards\":[0,1]")
-            || resp_mig.contains("\"rolled_back_shards\": [0]")
-            || resp_mig.contains("\"rolled_back_shards\": [0, 1]"),
-        "expected shard 0 to be rolled back on shard 1 failure, got: {resp_mig}"
+            || resp_mig.contains("\"rolled_back_shards\": [0]"),
+        "expected only shard 0 to be rolled back by the coordinator on shard 1 failure, got: {resp_mig}"
     );
 
     let ci0 = max_raft_commit_index(&s0_raft, 0);
@@ -2234,6 +2424,11 @@ fn test_07_tra15_partial_migration_rollback_across_two_shards() {
             st_q, 200,
             "TRA-15 rolled-back table t_rb_ok MUST NOT exist on shard 0 replica {i}: {body_q}"
         );
+        assert_eq!(
+            sql_query_count(addr, &hdrs, "SELECT count() FROM t_keep"),
+            Ok(1),
+            "TRA-404 pre-existing t_keep and its row MUST survive rollback on shard 0 replica {i}"
+        );
         let (st_m, body_m) = http_req(addr, "GET", "/api/v1/admin/migrations", &hdrs, None).unwrap();
         assert_eq!(st_m, 200);
         assert!(
@@ -2242,9 +2437,10 @@ fn test_07_tra15_partial_migration_rollback_across_two_shards() {
         );
     }
 
-    // TRA-418: shard 1 FAILED on `t_conflict` after creating `t_rb_ok` in autocommit. Shard 1
-    // drops what it created and the coordinator also rolls it back through shard 1's Raft log,
-    // so no replica of shard 1 keeps `t_rb_ok` with no migration record.
+    // TRA-418: shard 1 FAILED on `t_conflict` after creating `t_rb_ok` in autocommit. Every
+    // replica of shard 1 drops what it created while applying the entry, and the coordinator
+    // sends a rollback through shard 1's Raft log only for inverses the shard could not run, so
+    // no replica of shard 1 keeps `t_rb_ok` with no migration record.
     let ci1_after = max_raft_commit_index(&s1_raft, 1);
     wait_all_replicas_applied(&s1_raft, 1, ci1_after);
     for (i, addr) in s1_http.iter().enumerate() {
@@ -2265,6 +2461,287 @@ fn test_07_tra15_partial_migration_rollback_across_two_shards() {
             "TRA-418 failed shard 1 replica {i} MUST hold no record of the failed migration: {body_m}"
         );
     }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// TRA-383: a score the coordinator forwards for the Multi-Raft group to replay as an HTTP body
+/// (an OIDC caller, which does not take the direct quorum propose) must store one `created_ns`
+/// on every replica. A body with no timestamp used to let each voter stamp its own clock.
+#[test]
+fn test_08_tra383_replayed_score_body_has_one_created_ns_on_every_replica() {
+    fn first_cell_text(addr: &str, headers: &[(&str, &str)], sql: &str) -> String {
+        let mut m = BTreeMap::new();
+        m.insert("query".into(), JsonValue::String(sql.into()));
+        let body = JsonValue::Object(m).to_canonical_string();
+        let (st, resp) = http_req(addr, "POST", "/api/v1/query", headers, Some(body.as_bytes()))
+            .unwrap_or_else(|e| panic!("{sql} on {addr}: {e}"));
+        assert_eq!(st, 200, "{sql} on {addr}: {resp}");
+        let val = json::parse(&resp).unwrap_or_else(|e| panic!("bad JSON ({e}): {resp}"));
+        let rows = val
+            .get("rows")
+            .and_then(|v| v.as_array())
+            .unwrap_or_else(|| panic!("missing rows: {resp}"));
+        assert_eq!(rows.len(), 1, "{sql} on {addr} must return exactly one row: {resp}");
+        let cell = match &rows[0] {
+            JsonValue::Array(a) => a.first(),
+            JsonValue::Object(map) => map.values().next(),
+            _ => None,
+        }
+        .unwrap_or_else(|| panic!("missing cell: {resp}"));
+        cell.to_canonical_string()
+    }
+
+    let _guard = CLUSTER_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let bin = env!("CARGO_BIN_EXE_trajectdb");
+    let dir = make_temp_dir("tra383_score_created_ns");
+
+    let http_addrs: Vec<String> = (0..3).map(|_| format!("127.0.0.1:{}", free_port())).collect();
+    let raft_addrs: Vec<String> = (0..3).map(|_| format!("127.0.0.1:{}", free_port())).collect();
+    let coord_addr = format!("127.0.0.1:{}", free_port());
+    let peers_spec = format!("1={},2={},3={}", raft_addrs[0], raft_addrs[1], raft_addrs[2]);
+    let mr_spec = format!(
+        "0=1@http://{}|{}+2@http://{}|{}+3@http://{}|{}",
+        http_addrs[0], raft_addrs[0], http_addrs[1], raft_addrs[1], http_addrs[2], raft_addrs[2]
+    );
+
+    let oidc_secret = "tra383-oidc-hs256-super-secret-32-bytes!";
+    let oidc_issuer = "https://idp.tra383.local";
+    let oidc_aud = "trajectdb-tra383";
+    let oidc_flags = [
+        "--oidc-issuer",
+        oidc_issuer,
+        "--oidc-audience",
+        oidc_aud,
+        "--oidc-hs256-secret",
+        oidc_secret,
+        "--oidc-admin-roles",
+        "platform_admin",
+        "--oidc-write-roles",
+        "writer",
+    ];
+
+    let mut shards = Vec::new();
+    for (i, (http_addr, raft_addr)) in http_addrs.iter().zip(&raft_addrs).enumerate() {
+        let nid = i + 1;
+        let child = Command::new(bin)
+            .args([
+                "serve",
+                "--data",
+                dir.join(format!("s{nid}")).to_str().unwrap(),
+                "--bind",
+                http_addr,
+                "--workers",
+                "4",
+                "--drain-secs",
+                "0",
+                "--scrub-interval-secs",
+                "0",
+                "--multi-raft-shard-id",
+                "0",
+                "--multi-raft-node-id",
+                &nid.to_string(),
+                "--multi-raft-bind",
+                raft_addr,
+                "--multi-raft-peers",
+                &peers_spec,
+                "--multi-raft-heartbeat-ms",
+                "30",
+                "--multi-raft-election-timeout-ms",
+                "180",
+            ])
+            .args(oidc_flags)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn OIDC replica");
+        shards.push(ChildGuard::new(child));
+    }
+    let _coord = ChildGuard::new(
+        Command::new(bin)
+            .args([
+                "coordinator",
+                "--bind",
+                &coord_addr,
+                "--workers",
+                "8",
+                "--drain-secs",
+                "0",
+                "--multi-raft-shards",
+                &mr_spec,
+            ])
+            .args(oidc_flags)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn OIDC coordinator"),
+    );
+
+    wait_until(Duration::from_secs(12), "3 OIDC replicas + coordinator healthy", || {
+        http_addrs
+            .iter()
+            .all(|a| http_req(a, "GET", "/health", &[], None).is_ok_and(|(c, _)| c == 200))
+            && http_req(&coord_addr, "GET", "/health", &[], None).is_ok_and(|(c, _)| c == 200)
+    });
+    wait_until(Duration::from_secs(12), "Multi-Raft leader elected", || {
+        raft_addrs.iter().any(|a| {
+            raft_commit_index(a, 0)
+                .is_some_and(|(r, ci, _)| r.eq_ignore_ascii_case("LEADER") && ci >= 1)
+        })
+    });
+
+    let jwt = build_hs256_jwt(
+        oidc_secret,
+        oidc_issuer,
+        oidc_aud,
+        "alice@tra383.local",
+        &["platform_admin", "writer"],
+    );
+    let auth = format!("Bearer {jwt}");
+    let hdrs = [("Authorization", auth.as_str())];
+
+    // No created_ns, created_at, version_ns or other timestamp: the time comes from a clock.
+    let body = br#"{"trace_id":"00000000000000000000000000003831","name":"tra383_clock","value":0.5}"#;
+    let ci_before = max_raft_commit_index(&raft_addrs, 0);
+    let (st, resp) = http_req(&coord_addr, "POST", "/api/v1/scores", &hdrs, Some(body))
+        .expect("POST /api/v1/scores");
+    assert!(
+        (200..300).contains(&st),
+        "TRA-383 POST /api/v1/scores through the coordinator failed HTTP {st}: {resp}"
+    );
+    let ci_after = max_raft_commit_index(&raft_addrs, 0);
+    assert!(
+        ci_after > ci_before,
+        "the score must commit through the Raft log ({ci_before} -> {ci_after})"
+    );
+    wait_all_replicas_applied(&raft_addrs, 0, ci_after);
+
+    let sql = "SELECT created_ns FROM scores WHERE name = 'tra383_clock'";
+    let created: Vec<String> = http_addrs
+        .iter()
+        .map(|addr| first_cell_text(addr, &hdrs, sql))
+        .collect();
+    assert!(
+        !matches!(created[0].as_str(), "0" | "null" | "\"\"" | "\"0\""),
+        "created_ns must be set: {created:?}"
+    );
+    assert!(
+        created.iter().all(|c| c == &created[0]),
+        "TRA-383: every replica must store the coordinator's created_ns, not its own clock: {created:?}"
+    );
+
+    drop(shards);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// TRA-229: SQL errors reach a PGwire client of a Multi-Raft coordinator with the SQLSTATE of
+/// the error, not the generic 42000: a DDL statement that does not parse (refused by the shard
+/// leader before it is proposed) and a routed INSERT whose VALUES row does not match its column
+/// list both return 42601 over Simple Query.
+#[test]
+fn test_08_tra229_multiraft_coordinator_pgwire_sqlstates() {
+    let _guard = CLUSTER_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let bin = env!("CARGO_BIN_EXE_trajectdb");
+    let dir = make_temp_dir("tra229_mr_coord_pg");
+
+    let http_ports = [free_port(), free_port(), free_port()];
+    let raft_ports = [free_port(), free_port(), free_port()];
+    let coord_port = free_port();
+    let coord_pg_port = free_port();
+    let http_addrs: Vec<String> = http_ports.iter().map(|p| format!("127.0.0.1:{p}")).collect();
+    let raft_addrs: Vec<String> = raft_ports.iter().map(|p| format!("127.0.0.1:{p}")).collect();
+    let coord_addr = format!("127.0.0.1:{coord_port}");
+    let coord_pg_addr = format!("127.0.0.1:{coord_pg_port}");
+
+    let peers_spec = format!("1={},2={},3={}", raft_addrs[0], raft_addrs[1], raft_addrs[2]);
+    let mr_spec = format!(
+        "0=1@http://{}|{}+2@http://{}|{}+3@http://{}|{}",
+        http_addrs[0], raft_addrs[0], http_addrs[1], raft_addrs[1], http_addrs[2], raft_addrs[2]
+    );
+
+    let mut shards = Vec::new();
+    for i in 0..3usize {
+        let nid = i + 1;
+        let child = Command::new(bin)
+            .args([
+                "serve",
+                "--data",
+                dir.join(format!("s{nid}")).to_str().unwrap(),
+                "--bind",
+                &http_addrs[i],
+                "--workers",
+                "4",
+                "--drain-secs",
+                "0",
+                "--scrub-interval-secs",
+                "0",
+                "--multi-raft-shard-id",
+                "0",
+                "--multi-raft-node-id",
+                &nid.to_string(),
+                "--multi-raft-bind",
+                &raft_addrs[i],
+                "--multi-raft-peers",
+                &peers_spec,
+                "--multi-raft-heartbeat-ms",
+                "30",
+                "--multi-raft-election-timeout-ms",
+                "180",
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn open shard");
+        shards.push(ChildGuard::new(child));
+    }
+
+    let coord = Command::new(bin)
+        .args([
+            "coordinator",
+            "--bind",
+            &coord_addr,
+            "--pg-bind",
+            &coord_pg_addr,
+            "--multi-raft-shards",
+            &mr_spec,
+            "--workers",
+            "8",
+            "--drain-secs",
+            "0",
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn coord with PGwire");
+    let _cg = ChildGuard::new(coord);
+
+    for addr in &http_addrs {
+        wait_until(Duration::from_secs(10), "open shard healthy", || {
+            http_req(addr, "GET", "/health", &[], None).is_ok_and(|(c, _)| c == 200)
+        });
+    }
+    wait_until(Duration::from_secs(10), "coord ready + PGwire listening", || {
+        http_req(&coord_addr, "GET", "/readyz", &[], None).is_ok_and(|(c, _)| c == 200)
+            && TcpStream::connect(&coord_pg_addr).is_ok()
+    });
+    wait_until(Duration::from_secs(10), "raft leader elected", || {
+        raft_addrs
+            .iter()
+            .any(|a| raft_commit_index(a, 0).is_some_and(|(r, _, _)| r.eq_ignore_ascii_case("LEADER")))
+    });
+
+    for sql in [
+        "CREATE TABLE !!!",
+        "INSERT INTO t_tra229_cols (id, label) VALUES (1)",
+    ] {
+        let err_txt = pg_simple_query_expect_error(&coord_pg_addr, "postgres", sql);
+        assert!(
+            err_txt.contains("C42601"),
+            "TRA-229 Multi-Raft coordinator PGwire `{sql}` must return SQLSTATE 42601, got {err_txt:?}"
+        );
+    }
+    // Positive control: a read on the same listener still succeeds.
+    pg_simple_query_expect_ok(&coord_pg_addr, "postgres", "SELECT 1");
 
     let _ = fs::remove_dir_all(&dir);
 }

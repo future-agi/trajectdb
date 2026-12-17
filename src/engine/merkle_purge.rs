@@ -109,13 +109,13 @@ impl DbInner {
     // A tape may be offline for the entire lifetime of a purge. Persist the
     // expanded closure before unlinking its segment, including retention offloads.
     pub(super) fn stage_tape_offload(
-        &self, sid: u64, tape_path: &str, now: u64,
+        &self, sid: u64, digest: Hash256, tape_path: &str, now: u64,
     ) -> Result<SegmentTierRecord> {
         let seg = self.columnar.segments.iter().find(|s| s.zonemap.segment_id == sid)
             .ok_or_else(|| DbError::NotFound(format!("missing tape segment {sid}")))?;
         let mut roots = MerkleRoots::default();
         mark_segments(&mut roots, vec![Arc::clone(seg)])?;
-        self.merkle.save_tape_roots(sid, roots)?;
+        self.merkle.save_tape_roots(sid, digest, roots)?;
         Ok(SegmentTierRecord {
             segment_id: sid,
             file_name: seg.path.file_name().unwrap_or_default().to_string_lossy().into_owned(),
@@ -153,8 +153,11 @@ impl DbInner {
         }
         let mut complete = true;
         for sid in offloaded {
-            complete &= self.tier_manager.tape_hashes.contains_key(&sid)
-                && self.merkle.mark_tape_roots(sid, roots)?;
+            // The offload digest identifies the segment its inventory must describe.
+            complete &= match self.tier_manager.tape_hashes.get(&sid) {
+                Some(digest) => self.merkle.mark_tape_roots(sid, digest, roots)?,
+                None => false,
+            };
         }
         Ok(complete)
     }
@@ -447,6 +450,8 @@ impl TrajectDb {
         // In stateless mode the local columnar store never sees the spans.
         // Use the manifest deletion scan itself to associate compaction heads
         // with users, including prefixes and surviving users of a mixed trace.
+        // Unlike SQL DELETE, this scan also visits superseded revisions and
+        // tombstones, so a user present only in hidden rows is still erased.
         let targets = db.merkle.compaction_targets(None)?;
         let mut purge = PayloadPurge::default();
         let count = s3.delete_spans_matching(
@@ -620,6 +625,9 @@ impl TrajectDb {
         let (plan, mut roots, memtable_spans, eval_snap, segments) = {
             let _publish = self.s3_publish_lock.lock().map_err(|e| DbError::LockPoisoned(e.to_string()))?;
             let (_gate, mut db) = self.quiesce_bg_flush_and_lock_write()?;
+            // TRA-19: VACUUM's writability check ran before this lock; every latch setter runs
+            // under it, so re-check before `prepare_repack` syncs through the store's handles.
+            self.ensure_writable()?;
             if !db.merkle.purge_pending() {
                 return Ok("not_needed");
             }
@@ -659,14 +667,36 @@ impl TrajectDb {
         let _drain = WriterDrain(&self.active_ingest_writers);
         for attempt in 0..=10 {
             let publish = self.s3_publish_lock.lock().map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            // Local scrubs read pack files by path, not through a
+            // MerkleReadHandle. Treat them like other readers: bounded retries,
+            // then defer. Never wait for one while holding the publication
+            // lock, the flush gate or the DB lock.
+            let publication = match self.merkle_generation.try_write() {
+                Ok(guard) => Some(guard),
+                Err(std::sync::TryLockError::WouldBlock) => None,
+                Err(std::sync::TryLockError::Poisoned(e)) => {
+                    let err = DbError::LockPoisoned(e.to_string());
+                    // Preserve the lock error even if cleanup must wait for recovery.
+                    let _ = plan.discard();
+                    return Err(err);
+                }
+            };
             let (_gate, mut db) = self.quiesce_bg_flush_and_lock_write()?;
+            // TRA-19: the read-only latch can be set while the repack is built off-lock (failed
+            // tape restore, failed TDE transition). Never swap `chunks/` for a latched store.
+            if let Err(e) = self.ensure_writable() {
+                // Preserve the latch error even if cleanup must wait for recovery.
+                let _ = plan.discard();
+                return Err(e);
+            }
             if self.reclaim_blocker(&db).is_some() || !db.merkle.repack_current(&plan)? {
                 plan.discard()?;
                 return Ok("deferred_changed");
             }
             // An off-lock writer may have already deduplicated against this
             // generation; readers may still use offsets into its pack files.
-            if self.active_ingest_writers.load(Ordering::Acquire) == DRAINING
+            if publication.is_some()
+                && self.active_ingest_writers.load(Ordering::Acquire) == DRAINING
                 && !db.merkle.repack_readers_active()
             {
                 let result = db.merkle.publish_repack(plan, &self.forced_read_only);
@@ -677,6 +707,7 @@ impl TrajectDb {
             }
             drop(db);
             drop(_gate);
+            drop(publication);
             drop(publish);
             if attempt < 10 {
                 std::thread::sleep(std::time::Duration::from_millis(10));

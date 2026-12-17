@@ -261,6 +261,39 @@ fn test_tra331_multiturn_spans_and_views_enter_forest_with_order_independence() 
         compute_rollout_forest_from_views(&views, &merkle.read_handle(), &query).unwrap();
     assert_eq!(vforest.nodes.len(), 3);
     assert_three_node_fork(&vrows);
+    for v in &views {
+        assert!(
+            v.leaf_dag_heads_error.is_none(),
+            "a readable DAG must not record a leaf-head error: {:?}",
+            v.leaf_dag_heads_error
+        );
+        assert_eq!(v.leaf_dag_heads.len(), 1, "one leaf head per linear trace");
+    }
+
+    // A view whose DAG walk failed is not silently scored at `first_dag_head`: the views path
+    // returns the error, like the spans path does (`TRA-331`).
+    let mut broken = views.clone();
+    let broken_tid = broken[0].trace_id;
+    broken[0].leaf_dag_heads.clear();
+    broken[0].leaf_dag_heads_error = Some("cycle detected in Merkle-DAG".to_string());
+    assert!(broken[0].first_dag_head.is_some());
+    let err = compute_rollout_forest_from_views(&broken, &merkle.read_handle(), &query)
+        .expect_err("a failed leaf-head walk must fail the views path");
+    let msg = err.to_string();
+    assert!(
+        msg.contains(&broken_tid.to_hex()) && msg.contains("cycle detected"),
+        "error must name the trace and the walk failure: {msg}"
+    );
+    // Control: the same broken view outside the requested prompt group is not selected, so it
+    // cannot fail the query.
+    let other_group = RolloutForestQuery {
+        prompt_group: Some("another-group".into()),
+        ..query.clone()
+    };
+    let (empty_forest, empty_rows) =
+        compute_rollout_forest_from_views(&broken, &merkle.read_handle(), &other_group).unwrap();
+    assert!(empty_forest.nodes.is_empty());
+    assert!(empty_rows.is_empty());
 
     let _ = fs::remove_dir_all(&dir);
 }

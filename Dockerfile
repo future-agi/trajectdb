@@ -4,6 +4,8 @@ FROM rust:1.100-slim-bookworm AS builder
 WORKDIR /build
 COPY Cargo.toml Cargo.lock ./
 COPY src ./src
+# Cargo.toml names each example (with required-features), so their sources must be present.
+COPY examples ./examples
 RUN cargo build --release --locked --bin trajectdb
 
 FROM debian:bookworm-slim

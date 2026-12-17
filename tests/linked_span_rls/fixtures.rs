@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use trajectdb::TrajectDb;
@@ -88,6 +89,8 @@ pub fn autocomplete(db: &TrajectDb, prefix: &str) -> HttpResponse {
 pub struct CountingStore {
     inner: InMemoryObjectStore,
     reads: Mutex<HashMap<String, usize>>,
+    /// Set this flag on the next segment object read, then disarm.
+    pub cancel_on_read: Mutex<Option<Arc<AtomicBool>>>,
 }
 
 impl CountingStore {
@@ -105,6 +108,9 @@ impl CountingStore {
         if key.ends_with(".tseg") {
             let mut reads = self.reads.lock().expect("segment read counts");
             *reads.entry(key.into()).or_default() += 1;
+            if let Some(cancel) = self.cancel_on_read.lock().expect("cancel hook").take() {
+                cancel.store(true, Ordering::Relaxed);
+            }
         }
     }
 

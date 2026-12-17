@@ -16,7 +16,7 @@
 use std::fs;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -28,7 +28,7 @@ use trajectdb::model::ids::{SpanId, TraceId};
 use trajectdb::model::span::Span;
 use trajectdb::storage::compactor::{ManifestCatalog, StatelessCompactor};
 use trajectdb::storage::object_store::{LocalFsObjectStore, ObjectStore};
-use trajectdb::storage::wal::{SyncMode, WalRecordType, WriteAheadLog};
+use trajectdb::storage::wal::{SyncMode, WalEntry, WalRecordType, WriteAheadLog};
 
 static COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -962,9 +962,94 @@ fn tra17_carry_over_crossing_watermark_with_multiple_pre_loss_segments_is_refuse
     }
 }
 
+/// Reverse case of the multi-segment refusal. A publish lands but its WAL checkpoint is
+/// interrupted, so the old marker stays in the WAL. While the shard is down, a compactor merges
+/// the published segments, so the segment that holds the tail now starts at or below the
+/// checkpoint cutoff. Coverage is proved by span identity, so the shard boots with every span.
+/// The old LSN-range rule (a covering segment must start above the cutoff) refused this store.
+/// (`db.compact()` cannot stand in for the compactor: it flushes first, and that flush writes a
+/// fresh marker, so reopen would never reach the coverage check.)
 #[test]
 fn tra17_compacted_covering_segment_after_interrupted_publish_is_allowed() {
     let g = DirGuard(temp_dir("post_publish_compacted"));
+    let data = g.0.join("db");
+    let store: Arc<dyn ObjectStore> =
+        Arc::new(LocalFsObjectStore::new(g.0.join("objects")).unwrap());
+    let mut cfg = DbConfig::new(&data);
+    cfg.object_store_primary = true;
+    cfg.node_id = "writer".into();
+    cfg.object_store_prefix = "shard-c".into();
+    cfg.cold_store = Some(Arc::clone(&store));
+    {
+        let db = TrajectDb::open(cfg.clone()).unwrap();
+        db.ingest_spans(named_spans("cmp_a", 10)).unwrap();
+        db.flush().unwrap();
+        db.ingest_spans(named_spans("cmp_b", 20)).unwrap();
+        let blocked = data.join("wal/wal_00000003.log");
+        fs::create_dir(&blocked).unwrap();
+        let _ = db
+            .flush()
+            .expect_err("checkpoint rotation should fail while dir blocks wal_00000003.log");
+        fs::remove_dir(&blocked).unwrap();
+        // The shard stops here: any later flush would write a fresh marker.
+    }
+    let (marker_lsn, cutoff, entries) = assert_stale_checkpoint(&data, &g.0.join("wal_probe"));
+    let tail_max = entries
+        .iter()
+        .filter(|e| e.record_type == WalRecordType::Span && e.lsn > marker_lsn)
+        .map(|e| e.lsn)
+        .max()
+        .expect("spans above the stale marker");
+
+    // While the shard is down, a compactor merges both published segments.
+    let scratch = g.0.join("compactor");
+    fs::create_dir_all(&scratch).unwrap();
+    let compactor = StatelessCompactor::new(
+        "compactor-foreign",
+        Arc::clone(&store),
+        "shard-c",
+        &scratch,
+        None,
+    )
+    .unwrap();
+    let report = compactor.compact_once(16, 100_000).unwrap();
+    assert!(report.committed && report.input_segments >= 2, "{report:?}");
+    let manifest = ManifestCatalog::new(Arc::clone(&store), "shard-c")
+        .load_latest()
+        .unwrap()
+        .unwrap();
+    let segments = manifest.all_segments(store.as_ref()).unwrap();
+    assert!(
+        segments
+            .iter()
+            .any(|s| s.min_lsn <= cutoff && s.max_lsn >= tail_max),
+        "the merged segment must start at or below cutoff {cutoff} and hold the tail up to {tail_max}: {segments:?}"
+    );
+    assert!(
+        !segments.iter().any(|s| s.min_lsn > cutoff),
+        "no segment may start above the cutoff, or the LSN-range rule would pass as well: {segments:?}"
+    );
+
+    let db = TrajectDb::open(cfg).expect("a merged covering segment must not block boot");
+    assert_eq!(
+        db.query("SELECT count(*) FROM spans").unwrap().rows[0][0].as_i64(),
+        Some(30)
+    );
+    assert_eq!(
+        db.query("SELECT count(*) FROM spans WHERE name LIKE 'cmp_b_%'")
+            .unwrap()
+            .rows[0][0]
+            .as_i64(),
+        Some(20)
+    );
+}
+
+/// A span erased after it was written and before an interrupted publish is absent from the
+/// published segment on purpose. The later prune record in the same WAL accounts for it, so the
+/// shard boots instead of refusing a consistent store, and the erased trace stays erased.
+#[test]
+fn tra17_span_erased_before_interrupted_publish_boots() {
+    let g = DirGuard(temp_dir("erased_before_publish"));
     let data = g.0.join("db");
     let mut cfg = DbConfig::new(&data);
     cfg.object_store_primary = true;
@@ -972,38 +1057,166 @@ fn tra17_compacted_covering_segment_after_interrupted_publish_is_allowed() {
     cfg.cold_store = Some(Arc::new(LocalFsObjectStore::new(g.0.join("objects")).unwrap()));
     {
         let db = TrajectDb::open(cfg.clone()).unwrap();
-        let tid = TraceId::new_random();
-        let b1: Vec<Span> = (0..10)
-            .map(|i| Span {
-                trace_id: tid,
-                span_id: SpanId::new_random(),
-                name: format!("cmp_a_{i}"),
-                ..Span::default()
-            })
-            .collect();
-        db.ingest_spans(b1).unwrap();
+        db.ingest_spans(named_spans("first", 10)).unwrap();
         db.flush().unwrap();
-        let b2: Vec<Span> = (0..20)
-            .map(|i| Span {
-                trace_id: tid,
-                span_id: SpanId::new_random(),
-                name: format!("cmp_b_{i}"),
-                ..Span::default()
-            })
-            .collect();
-        db.ingest_spans(b2).unwrap();
+        // Erased spans first and kept spans after them, so the published segment (and the local
+        // flushed watermark) reaches past every erased span.
+        let erased = named_spans("erased", 5);
+        let erased_trace = erased[0].trace_id;
+        db.ingest_spans(erased).unwrap();
+        db.ingest_spans(named_spans("kept", 20)).unwrap();
+        db.purge_trace_spans_only(&erased_trace).unwrap();
         let blocked = data.join("wal/wal_00000003.log");
         fs::create_dir(&blocked).unwrap();
-        let _ = db.flush().expect_err("checkpoint rotation should fail while dir blocks wal_00000003.log");
+        let err = db.flush().expect_err("the checkpoint must reach the failed rotation");
+        let msg = err.to_string().to_ascii_lowercase();
+        assert!(
+            msg.contains("already exists") || msg.contains("is a directory"),
+            "{err}"
+        );
         fs::remove_dir(&blocked).unwrap();
-        // Compact the two published segments so the merged segment starts at min_lsn <= cutoff!
-        db.compact().unwrap();
     }
-    let db = TrajectDb::open(cfg).unwrap();
+    // Precondition: the erased spans sit inside the range the coverage check reads, and the
+    // prune record follows them.
+    let (marker_lsn, _, entries) = assert_stale_checkpoint(&data, &g.0.join("wal_probe"));
+    let flushed = local_manifest_flushed_lsn(&data);
+    let erased_lsns: Vec<u64> = entries
+        .iter()
+        .filter(|e| {
+            e.record_type == WalRecordType::Span
+                && e.lsn > marker_lsn
+                && e.lsn <= flushed
+                && Span::decode_bin(&e.payload).is_ok_and(|s| s.name.starts_with("erased_"))
+        })
+        .map(|e| e.lsn)
+        .collect();
     assert_eq!(
-        db.query("SELECT count(*) FROM spans").unwrap().rows[0][0].as_i64(),
-        Some(30)
+        erased_lsns.len(),
+        5,
+        "all erased spans must lie between marker {marker_lsn} and flushed_lsn {flushed}"
     );
+    assert!(
+        entries.iter().any(|e| e.record_type == WalRecordType::RebalancePruneSpans
+            && erased_lsns.iter().all(|&lsn| e.lsn > lsn)),
+        "the prune record must follow the erased spans"
+    );
+
+    let db = TrajectDb::open(cfg)
+        .expect("a span erased before the interrupted publish must not block boot");
+    let count = |sql: &str| db.query(sql).unwrap().rows[0][0].as_i64();
+    assert_eq!(count("SELECT count(*) FROM spans"), Some(30));
+    assert_eq!(count("SELECT count(*) FROM spans WHERE name LIKE 'kept_%'"), Some(20));
+    assert_eq!(count("SELECT count(*) FROM spans WHERE name LIKE 'erased_%'"), Some(0));
+}
+
+/// The erase rule exempts a span only on an exact match. A later prune of an unrelated trace
+/// leaves a legacy LSN-reuse tail refused, and a tail whose spans were all erased is refused as
+/// well, because no surviving span proves coverage.
+#[test]
+fn tra17_erase_records_do_not_hide_lsn_reuse() {
+    for erase_own_trace in [false, true] {
+        let g = DirGuard(temp_dir("erase_reuse"));
+        let data = g.0.join("db");
+        let mut cfg = DbConfig::new(&data);
+        cfg.object_store_primary = true;
+        cfg.node_id = "same-writer".into();
+        cfg.cold_store = Some(Arc::new(LocalFsObjectStore::new(g.0.join("objects")).unwrap()));
+        {
+            let db = TrajectDb::open(cfg.clone()).unwrap();
+            db.ingest_spans(named_spans("pre_loss_a", 50)).unwrap();
+            db.flush().unwrap();
+            db.ingest_spans(named_spans("pre_loss_b", 50)).unwrap();
+            db.flush().unwrap();
+        }
+        fs::rename(data.join("wal"), g.0.join("initial-wal")).unwrap();
+        let (mut wal, _, _) =
+            WriteAheadLog::open(data.join("wal"), 65536, SyncMode::Always).unwrap();
+        let tid_post = TraceId::new_random();
+        for i in 1..=150u64 {
+            if i == 51 {
+                wal.checkpoint_and_prune(50).unwrap();
+            }
+            let sp = Span {
+                trace_id: tid_post,
+                span_id: SpanId::new_random(),
+                name: format!("post_loss_{i}"),
+                ..Span::default()
+            };
+            wal.append(WalRecordType::Span, &sp.encode_bin()).unwrap();
+        }
+        let pruned = if erase_own_trace {
+            tid_post
+        } else {
+            TraceId::new_random()
+        };
+        wal.append(WalRecordType::RebalancePruneSpans, &pruned.0)
+            .unwrap();
+        drop(wal);
+        match TrajectDb::open(cfg) {
+            Ok(_) => panic!(
+                "a reused tail must stay refused when the later prune erases {}",
+                if erase_own_trace { "every reused span" } else { "an unrelated trace" }
+            ),
+            Err(err) => assert!(err.to_string().contains("WAL LSN reuse detected"), "{err}"),
+        }
+    }
+}
+
+/// Entries of the shard's WAL, read from a copy of `wal/` so the inspection cannot rewrite the
+/// files the next open replays.
+fn read_wal_copy(data: &Path, scratch: &Path) -> Vec<WalEntry> {
+    fs::create_dir_all(scratch).unwrap();
+    for entry in fs::read_dir(data.join("wal")).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_file() {
+            fs::copy(&path, scratch.join(path.file_name().unwrap())).unwrap();
+        }
+    }
+    let (wal, entries, _) = WriteAheadLog::open(scratch, 65536, SyncMode::Always).unwrap();
+    drop(wal);
+    entries
+}
+
+/// `flushed_lsn` from the shard's local segment `MANIFEST`.
+fn local_manifest_flushed_lsn(data: &Path) -> u64 {
+    fs::read_to_string(data.join("segments/MANIFEST"))
+        .unwrap()
+        .lines()
+        .find_map(|line| line.strip_prefix("flushed_lsn="))
+        .and_then(|value| value.trim().parse().ok())
+        .expect("flushed_lsn in the local segment MANIFEST")
+}
+
+/// Assert that an interrupted checkpoint left its marker below the local flushed watermark with
+/// spans in between, so the next open must prove coverage of that range by span identity.
+/// Returns the marker LSN, its checkpoint cutoff and the WAL entries.
+fn assert_stale_checkpoint(data: &Path, scratch: &Path) -> (u64, u64, Vec<WalEntry>) {
+    let entries = read_wal_copy(data, scratch);
+    let flushed = local_manifest_flushed_lsn(data);
+    let marker = entries
+        .iter()
+        .rev()
+        .find(|e| e.record_type == WalRecordType::FlushMarker)
+        .expect("checkpoint marker in the WAL");
+    let marker_lsn = marker.lsn;
+    let cutoff = u64::from_le_bytes(
+        marker
+            .payload
+            .as_slice()
+            .try_into()
+            .expect("8-byte checkpoint cutoff"),
+    );
+    assert!(
+        marker_lsn < flushed,
+        "checkpoint marker {marker_lsn} must be stale (local flushed_lsn {flushed})"
+    );
+    assert!(
+        entries.iter().any(|e| e.record_type == WalRecordType::Span
+            && e.lsn > marker_lsn
+            && e.lsn <= flushed),
+        "spans must sit between marker {marker_lsn} and local flushed_lsn {flushed}"
+    );
+    (marker_lsn, cutoff, entries)
 }
 
 fn named_spans(prefix: &str, n: u64) -> Vec<Span> {

@@ -14,6 +14,8 @@ mod e2e_tra08_hybrid_route_proof;
 mod e2e_tra10_date_trunc;
 #[path = "e2e_tra118_like_escape_parity.rs"]
 mod e2e_tra118_like_escape_parity;
+#[path = "e2e_tra11_237_query_qualification.rs"]
+mod e2e_tra11_237_query_qualification;
 #[path = "e2e_tra11_bm25_exactness.rs"]
 mod e2e_tra11_bm25_exactness;
 #[path = "e2e_tra123_clickhouse_funcs.rs"]
@@ -147,14 +149,24 @@ mod e2e_v180_sql_mcp_sdk_algebra_analytics;
 mod e2e_v190_sql_engine_integration;
 #[path = "eval_purge_versions.rs"]
 mod eval_purge_versions;
+#[path = "exact_rank_selection.rs"]
+mod exact_rank_selection;
+#[path = "flat_boolean_filters.rs"]
+mod flat_boolean_filters;
 #[path = "postgres_clickhouse_sql.rs"]
 mod postgres_clickhouse_sql;
 #[path = "query_atql.rs"]
 mod query_atql;
+#[path = "residual_join_filters.rs"]
+mod residual_join_filters;
 #[path = "similar_to_filtered.rs"]
 mod similar_to_filtered;
 #[path = "span_ingest_validation.rs"]
 mod span_ingest_validation;
+#[path = "statement_function_validation.rs"]
+mod statement_function_validation;
+#[path = "tra195_create_retry.rs"]
+mod tra195_create_retry;
 #[path = "tra287_mv_ingest.rs"]
 mod tra287_mv_ingest;
 #[path = "tra287_mv_work_stats.rs"]

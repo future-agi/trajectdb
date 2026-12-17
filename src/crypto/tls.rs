@@ -485,6 +485,17 @@ impl TlsClientConfig {
                 .add(c)
                 .map_err(|e| DbError::InvalidArgument(format!("invalid root CA cert: {e}")))?;
         }
+        Self::from_roots_with_provider(roots, client_auth, provider)
+    }
+
+    /// The TLS 1.3-only builder behind [`Self::from_pem_bytes_with_provider`], taking roots that
+    /// are already loaded. The Windows certificate store path uses it too, so every platform
+    /// builds the same config from its roots.
+    fn from_roots_with_provider(
+        roots: RootCertStore,
+        client_auth: Option<(&[u8], &[u8])>,
+        provider: Arc<CryptoProvider>,
+    ) -> Result<Self> {
         let builder = ClientConfig::builder_with_provider(provider)
             .with_protocol_versions(&[&TLS13])
             .map_err(|e| DbError::InvalidArgument(format!("TLS 1.3 protocol error: {e}")))?
@@ -535,30 +546,41 @@ impl TlsClientConfig {
 
     /// Build a TLS 1.2+1.3 client config from PEM files (or host OS CA bundle) strictly for
     /// outbound connections to external PostgreSQL servers/proxies that may negotiate TLS 1.2.
+    /// On Windows, with no CA file, the roots come from the Windows certificate store instead.
     pub fn from_pem_files_tls12_plus(root_ca_path: Option<&Path>) -> Result<Self> {
         ensure_tls_provider();
         let ca_bytes = if let Some(p) = root_ca_path {
             std::fs::read(p)?
         } else {
-            let mut found = None;
-            for candidate in [
-                "/etc/ssl/certs/ca-certificates.crt",
-                "/etc/ssl/cert.pem",
-                "/etc/pki/tls/certs/ca-bundle.crt",
-                "/opt/homebrew/etc/ca-certificates/cert.pem",
-            ] {
-                if let Ok(b) = std::fs::read(candidate)
-                    && !b.is_empty()
-                {
-                    found = Some(b);
-                    break;
-                }
+            // Windows has no CA bundle file, and the Unix paths below would resolve against the
+            // root of the current drive, where any local user may be able to create them. Use
+            // the Windows certificate store and never read those paths.
+            #[cfg(windows)]
+            {
+                return Self::from_windows_root_store_tls12_plus();
             }
-            found.ok_or_else(|| {
-                DbError::InvalidArgument(
-                    "no system root CA bundle found; pass --pg-ca-cert explicitly".into(),
-                )
-            })?
+            #[cfg(not(windows))]
+            {
+                let mut found = None;
+                for candidate in [
+                    "/etc/ssl/certs/ca-certificates.crt",
+                    "/etc/ssl/cert.pem",
+                    "/etc/pki/tls/certs/ca-bundle.crt",
+                    "/opt/homebrew/etc/ca-certificates/cert.pem",
+                ] {
+                    if let Ok(b) = std::fs::read(candidate)
+                        && !b.is_empty()
+                    {
+                        found = Some(b);
+                        break;
+                    }
+                }
+                found.ok_or_else(|| {
+                    DbError::InvalidArgument(
+                        "no system root CA bundle found; pass --pg-ca-cert explicitly".into(),
+                    )
+                })?
+            }
         };
         let mut roots = RootCertStore::empty();
         for c in parse_certs_pem(&ca_bytes)? {
@@ -578,8 +600,11 @@ impl TlsClientConfig {
     }
 
     /// Build a TLS 1.3-only client config from PEM files on disk.
-    /// If `root_ca_path` is `None`, loads the host OS CA bundle (`/etc/ssl/certs/ca-certificates.crt`,
-    /// `/etc/ssl/cert.pem`, or `/etc/pki/tls/certs/ca-bundle.crt`).
+    /// If `root_ca_path` is `None`, loads the first non-empty host OS CA bundle of
+    /// `/etc/ssl/certs/ca-certificates.crt`, `/etc/ssl/cert.pem`,
+    /// `/etc/pki/tls/certs/ca-bundle.crt` or `/opt/homebrew/etc/ca-certificates/cert.pem`. On
+    /// Windows it trusts the roots in the Windows certificate store instead and never reads those
+    /// paths.
     pub fn from_pem_files(
         root_ca_path: Option<&Path>,
         client_cert_path: Option<&Path>,
@@ -588,26 +613,36 @@ impl TlsClientConfig {
         let ca_bytes = if let Some(p) = root_ca_path {
             std::fs::read(p)?
         } else {
-            let mut found = None;
-            for candidate in [
-                "/etc/ssl/certs/ca-certificates.crt",
-                "/etc/ssl/cert.pem",
-                "/etc/pki/tls/certs/ca-bundle.crt",
-                "/opt/homebrew/etc/ca-certificates/cert.pem",
-            ] {
-                if let Ok(b) = std::fs::read(candidate)
-                    && !b.is_empty()
-                {
-                    found = Some(b);
-                    break;
-                }
+            // Windows has no CA bundle file, and the Unix paths below would resolve against the
+            // root of the current drive, where any local user may be able to create them. Use
+            // the Windows certificate store and never read those paths.
+            #[cfg(windows)]
+            {
+                return Self::from_windows_root_store(client_cert_path, client_key_path);
             }
-            found.ok_or_else(|| {
-                DbError::InvalidArgument(
-                    "no system root CA bundle found; pass --ca-cert / --s3-ca-cert explicitly"
-                        .into(),
-                )
-            })?
+            #[cfg(not(windows))]
+            {
+                let mut found = None;
+                for candidate in [
+                    "/etc/ssl/certs/ca-certificates.crt",
+                    "/etc/ssl/cert.pem",
+                    "/etc/pki/tls/certs/ca-bundle.crt",
+                    "/opt/homebrew/etc/ca-certificates/cert.pem",
+                ] {
+                    if let Ok(b) = std::fs::read(candidate)
+                        && !b.is_empty()
+                    {
+                        found = Some(b);
+                        break;
+                    }
+                }
+                found.ok_or_else(|| {
+                    DbError::InvalidArgument(
+                        "no system root CA bundle found; pass --ca-cert / --s3-ca-cert explicitly"
+                            .into(),
+                    )
+                })?
+            }
         };
         let mut cli_pair = match (client_cert_path, client_key_path) {
             (Some(cp), Some(kp)) => Some((std::fs::read(cp)?, std::fs::read(kp)?)),
@@ -704,6 +739,340 @@ impl TlsClientConfig {
         let stream = TcpStream::connect_timeout(&sock_addr, rem)
             .map_err(|e| DbError::Http(format!("TCP connect to '{addr}' failed: {e}")))?;
         self.connect_with_deadline(server_name, stream, deadline)
+    }
+}
+
+/// Windows forms of the "no CA file" branches above. They trust the roots in the Windows
+/// certificate store and otherwise build the same configs as the PEM paths.
+#[cfg(windows)]
+impl TlsClientConfig {
+    /// [`Self::from_pem_files`] with no CA file: TLS 1.3 only, with the same optional client
+    /// certificate and key for mTLS, which must be given together.
+    fn from_windows_root_store(
+        client_cert_path: Option<&Path>,
+        client_key_path: Option<&Path>,
+    ) -> Result<Self> {
+        let roots = windows_roots::load_root_cert_store(
+            "no system root CA bundle found; pass --ca-cert / --s3-ca-cert explicitly",
+        )?;
+        let mut cli_pair = match (client_cert_path, client_key_path) {
+            (Some(cp), Some(kp)) => Some((std::fs::read(cp)?, std::fs::read(kp)?)),
+            (None, None) => None,
+            _ => {
+                return Err(DbError::InvalidArgument(
+                    "both client cert and client key paths must be provided for mTLS".into(),
+                ));
+            }
+        };
+        let res = {
+            let cli_ref = cli_pair
+                .as_ref()
+                .map(|(c, k)| (c.as_slice(), k.as_slice()));
+            ensure_tls_provider();
+            Self::from_roots_with_provider(roots, cli_ref, Arc::new(pq_hybrid_crypto_provider()))
+        };
+        if let Some((_, ref mut key_bytes)) = cli_pair {
+            zeroize_bytes(key_bytes);
+        }
+        res
+    }
+
+    /// [`Self::from_pem_files_tls12_plus`] with no CA file.
+    fn from_windows_root_store_tls12_plus() -> Result<Self> {
+        let roots = windows_roots::load_root_cert_store(
+            "no system root CA bundle found; pass --pg-ca-cert explicitly",
+        )?;
+        let cfg = ClientConfig::builder_with_provider(Arc::new(pq_hybrid_crypto_provider()))
+            .with_protocol_versions(&[&TLS13, &TLS12])
+            .map_err(|e| DbError::InvalidArgument(format!("TLS 1.2/1.3 protocol error: {e}")))?
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        Ok(Self {
+            inner: Arc::new(cfg),
+            has_client_auth: false,
+        })
+    }
+}
+
+/// Root certificates from the Windows certificate store, used when no CA file is given.
+///
+/// The `crypt32` functions this needs are declared here directly, so no extra crate is
+/// required.
+#[cfg(windows)]
+mod windows_roots {
+    use std::collections::HashSet;
+    use std::ffi::{CStr, c_char, c_void};
+    use std::io::Write as _;
+    use std::sync::Once;
+
+    use rustls::RootCertStore;
+    use rustls::pki_types::CertificateDer;
+
+    use crate::error::{DbError, Result};
+
+    /// The Win32 `CERT_CONTEXT` structure. It is only read through pointers that `crypt32`
+    /// returns, never created here.
+    #[repr(C)]
+    struct CertContext {
+        cert_encoding_type: u32,
+        cert_encoded: *const u8,
+        cert_encoded_len: u32,
+        cert_info: *mut c_void,
+        cert_store: *mut c_void,
+    }
+
+    /// The Win32 `CERT_ENHKEY_USAGE` structure: the purposes a certificate may be used for,
+    /// as a list of object identifier strings. `CertGetEnhancedKeyUsage` fills it in.
+    #[repr(C)]
+    struct CertEnhkeyUsage {
+        count: u32,
+        ids: *const *const c_char,
+    }
+
+    #[link(name = "crypt32")]
+    unsafe extern "system" {
+        fn CertOpenSystemStoreW(h_prov: usize, subsystem_protocol: *const u16) -> *mut c_void;
+        fn CertEnumCertificatesInStore(
+            cert_store: *mut c_void,
+            prev_cert_context: *const CertContext,
+        ) -> *const CertContext;
+        fn CertCloseStore(cert_store: *mut c_void, flags: u32) -> i32;
+        fn CertVerifyTimeValidity(time_to_verify: *const c_void, cert_info: *const c_void) -> i32;
+        fn CertGetEnhancedKeyUsage(
+            cert_context: *const CertContext,
+            flags: u32,
+            usage: *mut CertEnhkeyUsage,
+            usage_len: *mut u32,
+        ) -> i32;
+        #[cfg(test)]
+        fn CertCreateCertificateContext(
+            cert_encoding_type: u32,
+            cert_encoded: *const u8,
+            cert_encoded_len: u32,
+        ) -> *const CertContext;
+        #[cfg(test)]
+        fn CertAddEnhancedKeyUsageIdentifier(
+            cert_context: *const CertContext,
+            usage_identifier: *const c_char,
+        ) -> i32;
+        #[cfg(test)]
+        fn CertFreeCertificateContext(cert_context: *const CertContext) -> i32;
+    }
+
+    /// The object identifier of TLS server authentication.
+    const SERVER_AUTH_OID: &CStr = c"1.3.6.1.5.5.7.3.1";
+    /// `CRYPT_E_NOT_FOUND` as `GetLastError` reports it. After `CertGetEnhancedKeyUsage` lists
+    /// no purpose it means "every purpose"; after `CertEnumCertificatesInStore` returns null it
+    /// means the end of the store.
+    const CRYPT_E_NOT_FOUND: i32 = 0x8009_2004_u32 as i32;
+    /// `ERROR_NO_MORE_FILES`, which also marks the end of the store for some kinds of store.
+    const ERROR_NO_MORE_FILES: i32 = 18;
+
+    static SKIPPED_NOTICE: Once = Once::new();
+
+    /// The certificates read from the Windows `ROOT` store.
+    pub(super) struct StoreRoots {
+        /// The DER encoding of each root that Windows trusts for TLS server authentication now.
+        pub(super) ders: Vec<Vec<u8>>,
+        /// How many roots were left out because they are outside their validity period, are
+        /// not allowed for TLS server authentication, or are in the `Disallowed` store.
+        pub(super) filtered: usize,
+    }
+
+    /// Reads the store that `CertOpenSystemStoreW(0, "ROOT")` opens: the current user's view of
+    /// the trusted root certificates, which also contains the local machine's trusted roots.
+    /// A root is kept only when Windows would accept it for TLS server authentication now: the
+    /// current time is within its validity period, the purposes Windows records for it allow
+    /// server authentication, and the same certificate is not in the `Disallowed` store.
+    pub(super) fn system_root_ders() -> std::io::Result<StoreRoots> {
+        let (disallowed, _) = read_store("Disallowed", false)?;
+        let disallowed: HashSet<Vec<u8>> = disallowed.into_iter().collect();
+        let (mut ders, mut filtered) = read_store("ROOT", true)?;
+        let before = ders.len();
+        ders.retain(|der| !disallowed.contains(der));
+        filtered += before - ders.len();
+        Ok(StoreRoots { ders, filtered })
+    }
+
+    /// Copies the DER encoding of the certificates in the current user's view of the system
+    /// store `name`. When `server_auth_only` is set, a certificate is copied only when
+    /// [`usable_for_server_auth`] accepts it, and the second value counts the ones left out.
+    /// A failure to open the store, or to read it to the end, is an error, never a partial list.
+    fn read_store(name: &str, server_auth_only: bool) -> std::io::Result<(Vec<Vec<u8>>, usize)> {
+        let with_store_name = |e: std::io::Error| {
+            std::io::Error::new(e.kind(), format!("the Windows {name} certificate store: {e}"))
+        };
+        let store_name: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+        // SAFETY: `store_name` is a NUL-terminated UTF-16 string that outlives the call, and a
+        // zero provider handle selects the default provider.
+        let store = unsafe { CertOpenSystemStoreW(0, store_name.as_ptr()) };
+        if store.is_null() {
+            return Err(with_store_name(std::io::Error::last_os_error()));
+        }
+        let mut ders = Vec::new();
+        let mut left_out = 0usize;
+        let mut ctx: *const CertContext = std::ptr::null();
+        // Each call frees the context passed to it, and the last call, which returns null, frees
+        // the final one. So the loop body never leaves through `return`, `?` or `break` while a
+        // context is live: it only moves on with `continue`, and only a null result ends it.
+        let end = loop {
+            // SAFETY: `store` is open, and `ctx` is null or the context returned by the
+            // previous call. That context is freed by this call and not used afterwards.
+            ctx = unsafe { CertEnumCertificatesInStore(store, ctx) };
+            if ctx.is_null() {
+                // Null means either the end of the store or a failure, and only the error code
+                // tells which. Read it now, before any other call can change it.
+                break std::io::Error::last_os_error();
+            }
+            // SAFETY: `ctx` is the live context returned just above.
+            if server_auth_only && !unsafe { usable_for_server_auth(ctx) } {
+                left_out += 1;
+                continue;
+            }
+            // SAFETY: `ctx` is the live context returned just above. Its encoded bytes stay
+            // valid until it is passed to the next call, and they are copied out before that.
+            let der = unsafe {
+                let c = &*ctx;
+                let len = c.cert_encoded_len as usize;
+                if c.cert_encoded.is_null() || len == 0 {
+                    None
+                } else {
+                    Some(std::slice::from_raw_parts(c.cert_encoded, len).to_vec())
+                }
+            };
+            if let Some(der) = der {
+                ders.push(der);
+            }
+        };
+        // SAFETY: `store` was opened above and is closed exactly once. The enumeration returned
+        // null, so no certificate context from it is still held.
+        unsafe { CertCloseStore(store, 0) };
+        match end.raw_os_error() {
+            Some(CRYPT_E_NOT_FOUND | ERROR_NO_MORE_FILES) => Ok((ders, left_out)),
+            _ => Err(with_store_name(end)),
+        }
+    }
+
+    /// Whether Windows allows the certificate `ctx` to anchor TLS server certificates now. The
+    /// current time must be within its validity period, and its purposes must include server
+    /// authentication or be unrestricted. Those purposes combine the certificate's own
+    /// extended key usage with any purposes set on it in the store, which is how Windows
+    /// usually withdraws a root from server authentication without deleting it. A failure to
+    /// read any of this counts as "not allowed".
+    ///
+    /// # Safety
+    ///
+    /// `ctx` must point to a live certificate context returned by `crypt32`.
+    unsafe fn usable_for_server_auth(ctx: *const CertContext) -> bool {
+        // SAFETY: the caller guarantees `ctx` is live, and a null time means the current time.
+        let validity = unsafe { CertVerifyTimeValidity(std::ptr::null(), (*ctx).cert_info) };
+        if validity != 0 {
+            return false;
+        }
+        let mut len = 0u32;
+        // SAFETY: `ctx` is live, and a null buffer asks only for the size, written to `len`.
+        if unsafe { CertGetEnhancedKeyUsage(ctx, 0, std::ptr::null_mut(), &mut len) } == 0 {
+            return false;
+        }
+        let len_bytes = len as usize;
+        if len_bytes < std::mem::size_of::<CertEnhkeyUsage>() {
+            return false;
+        }
+        // A buffer of `usize` keeps the structure and the pointers inside it aligned.
+        let mut buf = vec![0usize; len_bytes.div_ceil(std::mem::size_of::<usize>())];
+        let usage = buf.as_mut_ptr().cast::<CertEnhkeyUsage>();
+        // SAFETY: `ctx` is live, and `usage` points to at least `len` writable, aligned bytes.
+        let ok = unsafe { CertGetEnhancedKeyUsage(ctx, 0, usage, &mut len) };
+        // Read the error code at once: when no purpose is listed, it tells "every purpose"
+        // from "no purpose".
+        let last_error = std::io::Error::last_os_error().raw_os_error();
+        if ok == 0 {
+            return false;
+        }
+        // SAFETY: the call succeeded, so `usage` holds a filled-in structure. Its identifier
+        // pointers point to NUL-terminated strings inside `buf`, which is still alive.
+        unsafe {
+            let usage = &*usage;
+            if usage.count == 0 {
+                // No purpose listed: every purpose when the error code is CRYPT_E_NOT_FOUND,
+                // and no purpose at all when it is zero or anything else.
+                return last_error == Some(CRYPT_E_NOT_FOUND);
+            }
+            (0..usage.count as usize).any(|i| {
+                let id = *usage.ids.add(i);
+                !id.is_null() && CStr::from_ptr(id) == SERVER_AUTH_OID
+            })
+        }
+    }
+
+    /// Test only: runs [`usable_for_server_auth`] on a certificate context made from `der`,
+    /// after adding each of `store_purposes` to the purposes recorded on that context, the
+    /// same record Windows keeps for a root whose purposes are restricted in the store.
+    #[cfg(test)]
+    pub(super) fn der_usable_for_server_auth(der: &[u8], store_purposes: &[&CStr]) -> bool {
+        const X509_ASN_ENCODING: u32 = 1;
+        let der_len = u32::try_from(der.len()).expect("test certificate length fits in a u32");
+        // SAFETY: `der` is a live slice of `der_len` bytes, and crypt32 copies it.
+        let ctx =
+            unsafe { CertCreateCertificateContext(X509_ASN_ENCODING, der.as_ptr(), der_len) };
+        assert!(
+            !ctx.is_null(),
+            "crypt32 rejected the test certificate: {}",
+            std::io::Error::last_os_error()
+        );
+        let mut purposes_recorded = true;
+        for oid in store_purposes {
+            // SAFETY: `ctx` is live, and `oid` is a NUL-terminated string.
+            purposes_recorded &=
+                unsafe { CertAddEnhancedKeyUsageIdentifier(ctx, oid.as_ptr()) } != 0;
+        }
+        // SAFETY: `ctx` is live until it is freed just below.
+        let usable = unsafe { usable_for_server_auth(ctx) };
+        // SAFETY: `ctx` came from `CertCreateCertificateContext` and is freed exactly once.
+        unsafe { CertFreeCertificateContext(ctx) };
+        assert!(purposes_recorded, "could not record a purpose on the test certificate");
+        usable
+    }
+
+    /// Adds every DER certificate that the trust-anchor parser accepts and returns how many
+    /// it rejected. One bad certificate never stops the others from loading.
+    pub(super) fn add_der_roots(roots: &mut RootCertStore, ders: Vec<Vec<u8>>) -> usize {
+        let mut skipped = 0usize;
+        for der in ders {
+            if roots.add(CertificateDer::from(der)).is_err() {
+                skipped += 1;
+            }
+        }
+        skipped
+    }
+
+    /// Loads the Windows root store into a [`RootCertStore`]. `missing` is the caller's
+    /// "no system root CA bundle found" message, returned when the `ROOT` or `Disallowed`
+    /// store cannot be opened or read, or when no usable root is left.
+    pub(super) fn load_root_cert_store(missing: &str) -> Result<RootCertStore> {
+        let StoreRoots { ders, filtered } = system_root_ders()
+            .map_err(|e| DbError::InvalidArgument(format!("{missing} (cannot read {e})")))?;
+        let mut roots = RootCertStore::empty();
+        let unparsable = add_der_roots(&mut roots, ders);
+        if unparsable > 0 {
+            // Some callers build a config per connection, so report this once per process.
+            // Roots left out by the Windows checks are normal on most machines, so they alone
+            // print nothing. The write ignores errors: a panic here would poison the `Once`
+            // and make every later call panic too.
+            SKIPPED_NOTICE.call_once(|| {
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "trajectdb: skipped {unparsable} certificate(s) in the Windows ROOT certificate store that cannot be used as TLS trust anchors; {} root(s) loaded; {filtered} more left out because Windows does not trust them for TLS server authentication now (expired, not yet valid, restricted to other purposes, or in the Disallowed store)",
+                    roots.len()
+                );
+            });
+        }
+        if roots.is_empty() {
+            return Err(DbError::InvalidArgument(format!(
+                "{missing} (the Windows ROOT certificate store has no usable root certificate; {filtered} left out because Windows does not trust them for TLS server authentication now)"
+            )));
+        }
+        Ok(roots)
     }
 }
 
@@ -1187,5 +1556,191 @@ mod tests {
             .complete_hybrid_component(peer_pk.as_bytes())
             .unwrap();
         assert_eq!(client_classical_ss.secret_bytes(), expected_ss.as_bytes());
+    }
+
+    fn unit_temp_dir(tag: &str) -> std::path::PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "trajectdb-tls-{tag}-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn test_ca() -> (rcgen::Certificate, rcgen::KeyPair) {
+        let mut params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+        params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        params
+            .distinguished_name
+            .push(rcgen::DnType::CommonName, "TLS unit test CA");
+        let key = rcgen::KeyPair::generate().unwrap();
+        let cert = params.self_signed(&key).unwrap();
+        (cert, key)
+    }
+
+    /// An explicit CA file is used as given on every platform: a PEM CA file builds both client
+    /// configs, and a missing file or a file with no certificate is an error, never a fallback
+    /// to the system roots.
+    #[test]
+    fn test_explicit_ca_file_is_used_as_given() {
+        let dir = unit_temp_dir("explicit-ca");
+        let (ca_cert, _ca_key) = test_ca();
+        let ca_path = dir.join("ca.pem");
+        let no_cert_path = dir.join("no-cert.pem");
+        let missing_path = dir.join("missing.pem");
+        std::fs::write(&ca_path, ca_cert.pem()).unwrap();
+        std::fs::write(&no_cert_path, b"not a certificate\n").unwrap();
+
+        let tls13 = TlsClientConfig::from_pem_files(Some(ca_path.as_path()), None, None)
+            .expect("TLS 1.3 client config from an explicit CA file");
+        assert!(!tls13.is_mtls());
+        let tls12 = TlsClientConfig::from_pem_files_tls12_plus(Some(ca_path.as_path()))
+            .expect("TLS 1.2+ client config from an explicit CA file");
+        assert!(!tls12.is_mtls());
+
+        for path in [&missing_path, &no_cert_path] {
+            let err13 = TlsClientConfig::from_pem_files(Some(path.as_path()), None, None)
+                .expect_err("a bad explicit CA file must be rejected");
+            let err12 = TlsClientConfig::from_pem_files_tls12_plus(Some(path.as_path()))
+                .expect_err("a bad explicit CA file must be rejected");
+            for err in [err13, err12] {
+                assert!(
+                    !err.to_string().contains("no system root CA bundle"),
+                    "an explicit CA file must not fall back to the system roots: {err}"
+                );
+            }
+        }
+        assert!(matches!(
+            TlsClientConfig::from_pem_files(Some(missing_path.as_path()), None, None),
+            Err(DbError::Io(_))
+        ));
+        let no_cert_msg = TlsClientConfig::from_pem_files(Some(no_cert_path.as_path()), None, None)
+            .expect_err("a CA file with no certificate must be rejected")
+            .to_string();
+        assert!(no_cert_msg.contains("contains no certificates"), "{no_cert_msg}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// With no CA file, Windows trusts the roots in its certificate store: the store yields at
+    /// least one usable root, both client configs build, and the mTLS pair is still honoured
+    /// and still required as a pair.
+    #[cfg(windows)]
+    #[test]
+    fn test_windows_store_roots_build_client_configs_without_ca_file() {
+        let store = windows_roots::system_root_ders()
+            .expect("read the Windows ROOT and Disallowed certificate stores");
+        assert!(
+            !store.ders.is_empty(),
+            "the Windows ROOT certificate store returned no certificate trusted for TLS server authentication"
+        );
+        let roots = windows_roots::load_root_cert_store("no system root CA bundle found")
+            .expect("at least one usable root in the Windows ROOT certificate store");
+        assert!(!roots.is_empty());
+
+        let tls13 = TlsClientConfig::from_pem_files(None, None, None)
+            .expect("TLS 1.3 client config from the Windows certificate store");
+        assert!(!tls13.is_mtls());
+        let tls12 = TlsClientConfig::from_pem_files_tls12_plus(None)
+            .expect("TLS 1.2+ client config from the Windows certificate store");
+        assert!(!tls12.is_mtls());
+
+        let dir = unit_temp_dir("windows-store-mtls");
+        let (ca_cert, ca_key) = test_ca();
+        let leaf_params = rcgen::CertificateParams::new(vec!["localhost".to_string()]).unwrap();
+        let leaf_key = rcgen::KeyPair::generate().unwrap();
+        let leaf = leaf_params.signed_by(&leaf_key, &ca_cert, &ca_key).unwrap();
+        let cert_path = dir.join("client.pem");
+        let key_path = dir.join("client.key");
+        std::fs::write(&cert_path, leaf.pem()).unwrap();
+        std::fs::write(&key_path, leaf_key.serialize_pem()).unwrap();
+
+        let mtls = TlsClientConfig::from_pem_files(
+            None,
+            Some(cert_path.as_path()),
+            Some(key_path.as_path()),
+        )
+        .expect("mTLS client config with roots from the Windows certificate store");
+        assert!(mtls.is_mtls());
+        let err = TlsClientConfig::from_pem_files(None, Some(cert_path.as_path()), None)
+            .expect_err("a client cert without its key must be rejected");
+        assert!(
+            err.to_string()
+                .contains("both client cert and client key paths"),
+            "{err}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A certificate the trust-anchor parser rejects is skipped and counted, and the others
+    /// still load.
+    #[cfg(windows)]
+    #[test]
+    fn test_windows_store_skips_unparsable_certificates() {
+        let (ca_cert, _ca_key) = test_ca();
+        let mut roots = RootCertStore::empty();
+        let skipped = windows_roots::add_der_roots(
+            &mut roots,
+            vec![b"not a certificate".to_vec(), ca_cert.der().to_vec()],
+        );
+        assert_eq!(skipped, 1);
+        assert_eq!(roots.len(), 1);
+    }
+
+    /// The store filter keeps a root only when Windows allows it for TLS server authentication
+    /// now. A root with no purpose restriction, or with server authentication among its
+    /// purposes, is kept. A code-signing-only root is left out, whether the restriction is in
+    /// the certificate or recorded on it in the store, and so are expired and not yet valid
+    /// roots.
+    #[cfg(windows)]
+    #[test]
+    fn test_windows_store_filter_keeps_only_current_server_auth_roots() {
+        use rcgen::ExtendedKeyUsagePurpose::{CodeSigning, ServerAuth};
+        const CODE_SIGNING_OID: &std::ffi::CStr = c"1.3.6.1.5.5.7.3.3";
+        let root = |purposes: Vec<rcgen::ExtendedKeyUsagePurpose>, years: Option<(i32, i32)>| {
+            let mut params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+            params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+            params
+                .distinguished_name
+                .push(rcgen::DnType::CommonName, "TLS unit test CA");
+            params.extended_key_usages = purposes;
+            if let Some((from, to)) = years {
+                params.not_before = rcgen::date_time_ymd(from, 1, 1);
+                params.not_after = rcgen::date_time_ymd(to, 1, 1);
+            }
+            let key = rcgen::KeyPair::generate().unwrap();
+            params.self_signed(&key).unwrap().der().to_vec()
+        };
+
+        assert!(
+            windows_roots::der_usable_for_server_auth(&root(vec![], None), &[]),
+            "a root with no purpose restriction must be kept"
+        );
+        assert!(
+            windows_roots::der_usable_for_server_auth(
+                &root(vec![CodeSigning, ServerAuth], None),
+                &[]
+            ),
+            "a root allowed for server authentication must be kept"
+        );
+        assert!(
+            !windows_roots::der_usable_for_server_auth(&root(vec![CodeSigning], None), &[]),
+            "a root whose certificate allows only code signing must be left out"
+        );
+        assert!(
+            !windows_roots::der_usable_for_server_auth(&root(vec![], None), &[CODE_SIGNING_OID]),
+            "a root restricted to code signing in the store must be left out"
+        );
+        assert!(
+            !windows_roots::der_usable_for_server_auth(&root(vec![], Some((2000, 2001))), &[]),
+            "an expired root must be left out"
+        );
+        assert!(
+            !windows_roots::der_usable_for_server_auth(&root(vec![], Some((4000, 4096))), &[]),
+            "a root that is not yet valid must be left out"
+        );
     }
 }

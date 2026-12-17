@@ -3585,8 +3585,10 @@ impl TrajectEdgeDb {
     }
 
     /// Add a directed semantic knowledge-graph edge between two memories/entities.
-    pub fn add_memory_edge(&mut self, from_id: &str, relation: &str, to_id: &str) {
-        let _ = self.add_memory_edge_checked(from_id, relation, to_id);
+    /// Returns `Ok(false)` when the edge already exists. A refused store budget or a failed
+    /// WAL append returns `Err` and leaves no edge behind (TRA-45).
+    pub fn add_memory_edge(&mut self, from_id: &str, relation: &str, to_id: &str) -> Result<bool> {
+        self.add_memory_edge_checked(from_id, relation, to_id)
     }
 
     pub fn add_memory_edge_checked(
@@ -7004,7 +7006,9 @@ impl TrajectEdgeDb {
                 relation,
                 to_id,
             } => {
-                self.add_memory_edge(&from_id, &relation, &to_id);
+                // Replay neither charges the store budget nor appends, so this cannot fail
+                // here; propagate anyway rather than discard a result.
+                let _ = self.add_memory_edge(&from_id, &relation, &to_id)?;
                 Ok(())
             }
             StagedWalOp::IngestSensorFrame {
@@ -12437,8 +12441,8 @@ mod tests {
             0.9,
         )
         .unwrap();
-        db.add_memory_edge("m2", "supersedes", "m1");
-        db.add_memory_edge("m2", "same_user_pref", "m3");
+        db.add_memory_edge("m2", "supersedes", "m1").unwrap();
+        db.add_memory_edge("m2", "same_user_pref", "m3").unwrap();
 
         // As of t=1500: m1 is valid, m2 is NOT yet valid!
         let past = db.recall_memory("u1", "lives Austin Tokyo", None, Some(1500), 5);
@@ -12857,7 +12861,7 @@ mod tests {
         src.remember("m2", "pilot", "Wind gust warning 18kt", None, 1500, 0.8)
             .unwrap();
         src.invalidate_memory("m1", 2500).unwrap();
-        src.add_memory_edge("m2", "relates_to", "m1");
+        src.add_memory_edge("m2", "relates_to", "m1").unwrap();
         src.ingest_sensor_frame("ep-1", 3000, "imu", vec![0.1, 0.2, 9.81, 0.0]).unwrap();
 
         let wal_bytes = src.export_wal_bytes();
@@ -13065,7 +13069,7 @@ mod tests {
             .unwrap();
         edge.remember("mem-2", "alice", "Alice works on robotics", None, 1100, 0.9)
             .unwrap();
-        edge.add_memory_edge("mem-1", "paired_with", "mem-2");
+        edge.add_memory_edge("mem-1", "paired_with", "mem-2").unwrap();
 
         // Initial full sync (edge -> remote)
         let r_manifest_0 = remote.sync_manifest();
@@ -14037,7 +14041,7 @@ mod tests {
         edge_a
             .remember("mem-a-new", "alice", "Alice upgraded to Jetson Orin", None, 3_000, 0.95)
             .unwrap();
-        edge_a.add_memory_edge("mem-a-new", "supersedes", "mem-shared");
+        edge_a.add_memory_edge("mem-a-new", "supersedes", "mem-shared").unwrap();
 
         edge_b
             .ingest_span(EdgeSpan {
@@ -14565,18 +14569,19 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
 
-        for (fault_name, fault) in [
-            ("short_write", WalFault::ShortWrite(7)),
-            ("eio", WalFault::WriteEio),
-            ("sync_data_error", WalFault::SyncDataError),
-        ] {
+        // Every fault runs against a plaintext WAL and an encrypted (TEWE) WAL.
+        for (key, fault_name, fault) in [None, Some([0x45u8; 32])].into_iter().flat_map(|key| {
+            [
+                ("short_write", WalFault::ShortWrite(7)),
+                ("eio", WalFault::WriteEio),
+                ("sync_data_error", WalFault::SyncDataError),
+            ]
+            .map(|(name, fault)| (key, name, fault))
+        }) {
+            let fault_name = format!("{}_{fault_name}", if key.is_some() { "enc" } else { "plain" });
             let db_path = dir.join(format!("fault_{fault_name}.tedge"));
-            let mut db = TrajectEdgeDb::open_persistent_with_options(
-                &db_path,
-                true, // wal_sync = true so SyncDataError triggers
-                DEFAULT_WAL_CHECKPOINT_THRESHOLD_BYTES,
-            )
-            .unwrap();
+            // wal_sync = true so SyncDataError triggers
+            let mut db = open_tra45_peer(&db_path, key, true).unwrap();
 
             // Seed one memory that we will try to invalidate under fault, plus one baseline blob.
             db.remember("m-seed", "alice", "seed-memory", None, 100, 0.9)
@@ -14657,7 +14662,7 @@ mod tests {
             drop(db);
 
             // Reopen MUST succeed with EVERY Ok call present and ZERO Err calls present!
-            let reopened = TrajectEdgeDb::open_persistent(&db_path)
+            let reopened = open_tra45_peer(&db_path, key, false)
                 .unwrap_or_else(|e| panic!("{fault_name}: reopen failed after faults: {e}"));
             assert_eq!(
                 reopened.get_blob(&ok_blob_before).unwrap().as_slice(),
@@ -14694,6 +14699,214 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    // Plaintext persistent handle for `None`, encrypted (TEDE snapshot + TEWE WAL) for a key.
+    fn open_tra45_peer(path: &Path, key: Option<[u8; 32]>, wal_sync: bool) -> Result<TrajectEdgeDb> {
+        match key {
+            Some(k) => TrajectEdgeDb::open_with_wal_encrypted_options(
+                path,
+                TrajectEdgeDb::wal_path_for(path),
+                k,
+                wal_sync,
+                DEFAULT_WAL_CHECKPOINT_THRESHOLD_BYTES,
+            ),
+            None => TrajectEdgeDb::open_persistent_with_options(
+                path,
+                wal_sync,
+                DEFAULT_WAL_CHECKPOINT_THRESHOLD_BYTES,
+            ),
+        }
+    }
+
+    // TRA-45: the public add_memory_edge reports a failed append instead of discarding it,
+    // and the failed call stores no edge.
+    #[test]
+    fn test_tra45_add_memory_edge_returns_wal_error_and_stores_nothing() {
+        let dir = std::env::temp_dir().join(format!(
+            "traject_edge_tra45_edge_err_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("edges.tedge");
+
+        let mut db = TrajectEdgeDb::open_persistent(&db_path).unwrap();
+        set_next_wal_fault(Some(WalFault::WriteEio));
+        let err = db.add_memory_edge("m2", "supersedes", "m1").unwrap_err();
+        assert!(err.to_string().contains("injected"), "add_memory_edge must return the WAL error, got {err}");
+        assert_eq!(db.stats().memory_edges, 0, "a failed add_memory_edge must store no edge");
+
+        assert!(db.add_memory_edge("m2", "supersedes", "m1").unwrap());
+        assert!(!db.add_memory_edge("m2", "supersedes", "m1").unwrap(), "an existing edge is not added again");
+        drop(db);
+
+        let reopened = TrajectEdgeDb::open_persistent(&db_path).unwrap();
+        assert_eq!(reopened.stats().memory_edges, 1);
+        drop(reopened);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // TRA-45: rollback of a multi-frame sync batch, in plaintext and encrypted WALs.
+    // 1. A short write on the second frame, with wal_sync on: the rollback cuts every byte the
+    //    batch wrote, so the WAL is byte-identical to before the call and the handle stays usable.
+    // 2. Another writer appends right behind the first frame: the second frame trips the length
+    //    fence, and the rollback cannot tell whose bytes follow, so it poisons the handle instead
+    //    of cutting them. A poisoned handle refuses every later append.
+    #[test]
+    fn test_tra45_sync_batch_rollback_cuts_exact_bytes_or_poisons() {
+        let dir = std::env::temp_dir().join(format!(
+            "traject_edge_tra45_batch_rollback_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // One memory, one Merkle node and one span: three frames.
+        let mut src = TrajectEdgeDb::new();
+        src.ingest_messages(
+            "t-batch",
+            &[("user".to_string(), "batch rollback turn".to_string())],
+            EdgeSpanMeta::default(),
+        )
+        .unwrap();
+        src.remember("m-batch", "alice", "batch rollback memory", None, 100, 0.9)
+            .unwrap();
+        let delta = src.build_sync_delta(&HashSet::new(), 0);
+        assert_eq!(
+            (delta.memories.len(), delta.merkle_nodes.len(), delta.spans.len()),
+            (1, 1, 1)
+        );
+
+        for key in [None, Some([0x45u8; 32])] {
+            let mode = if key.is_some() { "enc" } else { "plain" };
+
+            // 1. Short write on frame 2, wal_sync on.
+            let db_path = dir.join(format!("cut_{mode}.tedge"));
+            let wal_path = TrajectEdgeDb::wal_path_for(&db_path);
+            let mut dst = open_tra45_peer(&db_path, key, true).unwrap();
+            dst.remember("m-local", "bob", "acknowledged before the batch", None, 50, 0.5)
+                .unwrap();
+            let wal_before = fs::read(&wal_path).unwrap();
+            set_wal_fault_after_writes(1, Some(WalFault::ShortWrite(7)));
+            let err = dst.apply_sync_delta(&delta).unwrap_err();
+            assert!(err.to_string().contains("injected"), "{mode}: {err}");
+            assert_eq!(
+                fs::read(&wal_path).unwrap(),
+                wal_before,
+                "{mode}: the WAL must be byte-identical to before the failed batch"
+            );
+            assert!(
+                !dst.native_wal.as_ref().unwrap().wal_poisoned,
+                "{mode}: a completed cut must not poison the handle"
+            );
+            let s = dst.stats();
+            assert_eq!((s.spans, s.memories, s.merkle_nodes), (0, 1, 0), "{mode}");
+            dst.remember("m-after", "bob", "acknowledged after the batch", None, 60, 0.5)
+                .unwrap();
+            drop(dst);
+            let s = open_tra45_peer(&db_path, key, false).unwrap().stats();
+            assert_eq!(
+                (s.spans, s.memories, s.merkle_nodes),
+                (0, 2, 0),
+                "{mode}: only the acknowledged writes may replay"
+            );
+
+            // 2. A foreign append behind frame 1, then the length fence on frame 2.
+            let db_path = dir.join(format!("poison_{mode}.tedge"));
+            let wal_path = TrajectEdgeDb::wal_path_for(&db_path);
+            let mut dst = open_tra45_peer(&db_path, key, true).unwrap();
+            dst.remember("m-local", "bob", "acknowledged before the batch", None, 50, 0.5)
+                .unwrap();
+            let wal_before = fs::read(&wal_path).unwrap();
+            set_next_wal_fault(Some(WalFault::ForeignAppend));
+            let err = dst.apply_sync_delta(&delta).unwrap_err();
+            assert!(
+                matches!(err, DbError::InvalidArgument(ref m) if m.contains("WAL length mismatch")),
+                "{mode}: expected the length fence, got {err:?}"
+            );
+            assert!(
+                dst.native_wal.as_ref().unwrap().wal_poisoned,
+                "{mode}: a batch that cannot be cut back must poison the handle"
+            );
+            let wal_after = fs::read(&wal_path).unwrap();
+            assert!(
+                wal_after.len() > wal_before.len()
+                    && wal_after.starts_with(&wal_before)
+                    && wal_after.ends_with(FOREIGN_WAL_BYTES),
+                "{mode}: the rollback must not cut bytes another writer appended"
+            );
+            let s = dst.stats();
+            assert_eq!(
+                (s.spans, s.memories, s.merkle_nodes),
+                (0, 1, 0),
+                "{mode}: a failed batch must not change memory"
+            );
+            let refused = dst
+                .remember("m-refused", "bob", "refused while poisoned", None, 70, 0.5)
+                .unwrap_err();
+            assert!(refused.to_string().contains("poisoned"), "{mode}: {refused}");
+            assert_eq!(dst.stats().memories, 1, "{mode}");
+            assert_eq!(fs::read(&wal_path).unwrap(), wal_after, "{mode}: poisoned handle appended");
+            drop(dst);
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // TRA-45: a frame whose write fails and whose cut-back also fails poisons the handle. Later
+    // appends are refused, so no acknowledged frame can follow the failed bytes, until a
+    // checkpoint installs a snapshot and resets the WAL.
+    #[test]
+    fn test_tra45_failed_frame_cut_poisons_handle_until_checkpoint() {
+        let dir = std::env::temp_dir().join(format!(
+            "traject_edge_tra45_frame_poison_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        for key in [None, Some([0x46u8; 32])] {
+            let mode = if key.is_some() { "enc" } else { "plain" };
+            let db_path = dir.join(format!("frame_poison_{mode}.tedge"));
+            let mut db = open_tra45_peer(&db_path, key, true).unwrap();
+            let kept = db.put_blob(b"acknowledged before the fault").unwrap();
+            let wal_path = db.native_wal.as_ref().unwrap().wal.path.clone();
+            let wal_before = fs::read(&wal_path).unwrap();
+
+            // A read-only descriptor fails the write and then the set_len that would cut it back.
+            let read_only = fs::File::open(&wal_path).unwrap();
+            let writable =
+                std::mem::replace(&mut db.native_wal.as_mut().unwrap().file, read_only);
+            assert!(db.put_blob(b"failed on a read-only WAL").is_err(), "{mode}");
+            db.native_wal.as_mut().unwrap().file = writable;
+            assert!(
+                db.native_wal.as_ref().unwrap().wal_poisoned,
+                "{mode}: a failed cut must poison the handle"
+            );
+
+            let refused = db.put_blob(b"refused while poisoned").unwrap_err();
+            assert!(refused.to_string().contains("poisoned"), "{mode}: {refused}");
+            assert_eq!(fs::read(&wal_path).unwrap(), wal_before, "{mode}: poisoned handle appended");
+            assert!(db.get_blob(&hex_encode(&blake3::hash(b"failed on a read-only WAL"))).is_err());
+            assert!(db.get_blob(&hex_encode(&blake3::hash(b"refused while poisoned"))).is_err());
+
+            db.checkpoint().unwrap();
+            assert!(
+                !db.native_wal.as_ref().unwrap().wal_poisoned,
+                "{mode}: a checkpoint must clear the poison"
+            );
+            let after = db.put_blob(b"acknowledged after the checkpoint").unwrap();
+            drop(db);
+
+            let reopened = open_tra45_peer(&db_path, key, false).unwrap();
+            assert_eq!(reopened.get_blob(&kept).unwrap(), b"acknowledged before the fault");
+            assert_eq!(reopened.get_blob(&after).unwrap(), b"acknowledged after the checkpoint");
+            assert!(reopened.get_blob(&hex_encode(&blake3::hash(b"failed on a read-only WAL"))).is_err());
+            assert!(reopened.get_blob(&hex_encode(&blake3::hash(b"refused while poisoned"))).is_err());
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn test_apply_sync_delta_atomic_on_wal_fault_and_oversize_span() {
         let dir = std::env::temp_dir().join(format!(
@@ -14720,10 +14933,15 @@ mod tests {
         let db_path = dir.join("dst.tedge");
         let mut dst = TrajectEdgeDb::open_persistent(&db_path).unwrap();
 
-        // Inject WriteEio on the second WAL frame (after the first memory frame succeeds)
-        // to prove BOTH first-frame rollback and zero in-memory mutation!
+        // Inject WriteEio on the first WAL frame of the batch to prove first-frame rollback and
+        // zero in-memory mutation. A fault on a later frame, after earlier frames of the batch
+        // reached the file, is covered by
+        // test_apply_sync_delta_fault_on_a_later_frame_cuts_the_whole_batch.
+        let wal_path = TrajectEdgeDb::wal_path_for(&db_path);
+        let wal_len_before = fs::metadata(&wal_path).unwrap().len();
         set_next_wal_fault(Some(WalFault::WriteEio));
         let err = dst.apply_sync_delta(&delta).unwrap_err();
+        assert_eq!(fs::metadata(&wal_path).unwrap().len(), wal_len_before);
         assert!(err.to_string().contains("injected"), "expected injected fault, got {err}");
         assert_eq!(dst.stats().spans, 0, "failed delta must not leave spans in memory");
         assert_eq!(dst.stats().merkle_nodes, 0, "failed delta must not leave Merkle nodes");
@@ -14740,6 +14958,9 @@ mod tests {
 
         let reopened = TrajectEdgeDb::open_persistent(&db_path).expect("reopen after failed sync delta");
         assert_eq!(reopened.stats().spans, 1);
+        // Nothing of the failed delta replays.
+        assert_eq!(reopened.stats().memories, 0);
+        assert_eq!(reopened.stats().memory_edges, 0);
         assert_eq!(
             reopened.reconstruct_conversation(&res.head_hash).unwrap(),
             followup_turns
@@ -14760,7 +14981,13 @@ mod tests {
         let huge_delta = src_huge.build_sync_delta(&HashSet::new(), 0);
         let huge_path = dir.join("dst_huge.tedge");
         let mut dst_huge = TrajectEdgeDb::open_persistent(&huge_path).unwrap();
-        assert!(dst_huge.apply_sync_delta(&huge_delta).is_err());
+        // The span is one page item; only its WAL frame, which carries the text, is oversize.
+        assert!(!huge_delta.has_more, "the 33 MiB span must fit one sync page");
+        let huge_err = dst_huge.apply_sync_delta(&huge_delta).unwrap_err();
+        assert!(
+            matches!(huge_err, DbError::PayloadTooLarge(ref m) if m == "WAL frame exceeds max"),
+            "a 33 MiB span frame must be refused by the WAL frame cap, got {huge_err:?}"
+        );
         assert_eq!(dst_huge.stats().spans, 0);
         assert_eq!(dst_huge.stats().merkle_nodes, 0);
         let ok_res = dst_huge
@@ -14774,6 +15001,124 @@ mod tests {
             reopened_huge.reconstruct_conversation(&ok_res.head_hash).unwrap(),
             followup_turns
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // TRA-255: a WAL fault on a later frame of a sync batch, after earlier frames of the same
+    // batch reached the file, must cut the file back to its length before the batch and restore
+    // the WAL counters, with memory unchanged, so nothing of the batch replays on reopen. Covers
+    // an empty WAL (the cut removes the file header too) and a WAL that already holds a frame.
+    #[test]
+    fn test_apply_sync_delta_fault_on_a_later_frame_cuts_the_whole_batch() {
+        let dir = std::env::temp_dir().join(format!(
+            "traject_edge_sync_delta_nth_frame_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let mut src = TrajectEdgeDb::new();
+        let turns = vec![
+            ("user".to_string(), "nth-frame-turn".to_string()),
+            ("assistant".to_string(), "nth-frame-reply".to_string()),
+        ];
+        src.ingest_messages("t-nth", &turns, EdgeSpanMeta::default())
+            .unwrap();
+        src.remember("m-nth-1", "alice", "first synced memory", None, 100, 0.9)
+            .unwrap();
+        src.remember("m-nth-2", "alice", "second synced memory", None, 110, 0.8)
+            .unwrap();
+        src.add_memory_edge_checked("m-nth-1", "relates_to", "m-nth-2")
+            .unwrap();
+        let delta = src.build_sync_delta(&HashSet::new(), 0);
+
+        // The batch's frame count, read from a WAL-enabled in-memory control.
+        let mut control = TrajectEdgeDb::new();
+        control.enable_wal(true);
+        control.set_wal_checkpoint_threshold(0);
+        control.apply_sync_delta(&delta).unwrap();
+        let synced = control.stats();
+        let batch_frames = usize::try_from(control.wal_stats().wal_seq).unwrap();
+        assert!(batch_frames >= 3, "sync batch logs {batch_frames} frames");
+
+        for (fault_name, fault) in [
+            ("short_write", WalFault::ShortWrite(7)),
+            ("eio", WalFault::WriteEio),
+            ("sync_data_error", WalFault::SyncDataError),
+        ] {
+            for logged_first in [false, true] {
+                let local = usize::from(logged_first);
+                for written in 1..batch_frames {
+                    let tag = format!("{fault_name}/logged_first={logged_first}/written={written}");
+                    let db_path = dir.join(format!("{fault_name}_{local}_{written}.tedge"));
+                    let wal_path = TrajectEdgeDb::wal_path_for(&db_path);
+                    let mut dst = TrajectEdgeDb::open_persistent(&db_path).unwrap();
+                    if logged_first {
+                        dst.remember("m-local", "bob", "logged before the batch", None, 50, 0.5)
+                            .unwrap();
+                    }
+                    let wal_len = fs::metadata(&wal_path).unwrap().len();
+                    let before = dst.wal_stats();
+                    assert_eq!(wal_len, before.bytes_since_checkpoint, "{tag}");
+
+                    // `written` frames of the batch reach the file, then the next write fails.
+                    set_wal_fault_after_writes(written, Some(fault));
+                    let err = dst.apply_sync_delta(&delta).unwrap_err();
+                    assert!(err.to_string().contains("injected"), "{tag}: {err}");
+                    assert_eq!(
+                        fs::metadata(&wal_path).unwrap().len(),
+                        wal_len,
+                        "{tag}: WAL not cut back to its length before the batch"
+                    );
+                    let after = dst.wal_stats();
+                    assert_eq!(
+                        (after.wal_seq, after.frames_since_checkpoint, after.bytes_since_checkpoint),
+                        (before.wal_seq, before.frames_since_checkpoint, before.bytes_since_checkpoint),
+                        "{tag}: WAL counters not restored"
+                    );
+                    let s = dst.stats();
+                    assert_eq!(
+                        (s.spans, s.memories, s.memory_edges, s.merkle_nodes),
+                        (0, local, 0, 0),
+                        "{tag}: a failed batch must not change memory"
+                    );
+                    // The handle is not poisoned and appends where the batch started.
+                    dst.remember("m-after", "bob", "logged after the failed batch", None, 60, 0.5)
+                        .unwrap_or_else(|e| panic!("{tag}: write after the failed batch: {e}"));
+                    drop(dst);
+
+                    let mut reopened = TrajectEdgeDb::open_persistent(&db_path)
+                        .unwrap_or_else(|e| panic!("{tag}: reopen after the failed batch: {e}"));
+                    let s = reopened.stats();
+                    assert_eq!(
+                        (s.spans, s.memories, s.memory_edges, s.merkle_nodes),
+                        (0, local + 1, 0, 0),
+                        "{tag}: frames of the failed batch replayed"
+                    );
+                    assert_eq!(
+                        reopened.wal_stats().recovered_frames,
+                        before.frames_since_checkpoint + 1,
+                        "{tag}"
+                    );
+
+                    // The same page applies in full afterwards and survives a reopen.
+                    reopened.apply_sync_delta(&delta).unwrap();
+                    drop(reopened);
+                    let s = TrajectEdgeDb::open_persistent(&db_path).unwrap().stats();
+                    assert_eq!(
+                        (s.spans, s.memories, s.memory_edges, s.merkle_nodes),
+                        (
+                            synced.spans,
+                            synced.memories + local + 1,
+                            synced.memory_edges,
+                            synced.merkle_nodes
+                        ),
+                        "{tag}: the retried page did not replay in full"
+                    );
+                }
+            }
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -14801,6 +15146,16 @@ fn wal_write_and_sync(f: &mut fs::File, buf: &[u8], wal_sync: bool) -> std::io::
                 f.write_all(buf)?;
                 return Err(std::io::Error::other("injected WAL sync_data error"));
             }
+            WalFault::ForeignAppend => {
+                // This write succeeds; another writer then appends behind it before the
+                // handle's next frame.
+                f.write_all(buf)?;
+                f.write_all(FOREIGN_WAL_BYTES)?;
+                if wal_sync {
+                    f.sync_data()?;
+                }
+                return Ok(());
+            }
         }
     }
     f.write_all(buf)?;
@@ -14816,19 +15171,44 @@ enum WalFault {
     ShortWrite(usize),
     WriteEio,
     SyncDataError,
+    /// The write succeeds, then `FOREIGN_WAL_BYTES` land behind it as if from another writer.
+    ForeignAppend,
 }
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+const FOREIGN_WAL_BYTES: &[u8] = b"FOREIGN";
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 std::thread_local! {
     static NEXT_WAL_FAULT: std::cell::Cell<Option<WalFault>> = const { std::cell::Cell::new(None) };
+    // WAL writes that still succeed before the armed fault fires.
+    static WAL_FAULT_SKIP_WRITES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+/// Arm `fault` for the next WAL write.
 #[cfg(all(test, not(target_arch = "wasm32")))]
 fn set_next_wal_fault(fault: Option<WalFault>) {
+    set_wal_fault_after_writes(0, fault);
+}
+
+/// Arm `fault` for WAL write number `writes + 1`; the `writes` before it succeed. This lets a
+/// test fail a later frame of a multi-frame batch after earlier frames reached the file (TRA-255).
+#[cfg(all(test, not(target_arch = "wasm32")))]
+fn set_wal_fault_after_writes(writes: usize, fault: Option<WalFault>) {
+    WAL_FAULT_SKIP_WRITES.with(|c| c.set(writes));
     NEXT_WAL_FAULT.with(|c| c.set(fault));
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 fn take_next_wal_fault() -> Option<WalFault> {
-    NEXT_WAL_FAULT.with(std::cell::Cell::take)
+    NEXT_WAL_FAULT.with(|armed| {
+        let fault = armed.get()?;
+        let skip = WAL_FAULT_SKIP_WRITES.with(std::cell::Cell::get);
+        if skip > 0 {
+            WAL_FAULT_SKIP_WRITES.with(|c| c.set(skip - 1));
+            return None;
+        }
+        armed.set(None);
+        Some(fault)
+    })
 }

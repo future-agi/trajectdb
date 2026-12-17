@@ -1,0 +1,239 @@
+{
+  "rows": 1000000,
+  "raw_bytes": 396688165,
+  "parity_failures": 0,
+  "summary": {
+    "trajectdb": {
+      "stored_bytes": 18250826,
+      "compression_ratio": 21.74,
+      "ingest_secs": 2.287,
+      "cold_p50_ms": 8.44,
+      "cold_mean_ms": 8.51,
+      "warm_p50_ms": 0.47,
+      "warm_mean_ms": 0.46
+    },
+    "duckdb": {
+      "stored_bytes": 24391680,
+      "compression_ratio": 16.26,
+      "ingest_secs": 1.388,
+      "cold_p50_ms": 8.66,
+      "cold_mean_ms": 9.6,
+      "warm_p50_ms": 5.25,
+      "warm_mean_ms": 6.33
+    }
+  },
+  "engines": {
+    "trajectdb": {
+      "ingest_secs": 2.287,
+      "stored_bytes": 18250826,
+      "queries": {
+        "Q00": {
+          "desc": "Global row count",
+          "cold_ms": 0.85,
+          "warm_median_ms": 0.48
+        },
+        "Q01": {
+          "desc": "Filtered count (AdvEngineID <> 0)",
+          "cold_ms": 6.37,
+          "warm_median_ms": 0.38
+        },
+        "Q02": {
+          "desc": "Global SUM / COUNT / AVG",
+          "cold_ms": 7.89,
+          "warm_median_ms": 0.53
+        },
+        "Q03": {
+          "desc": "AVG(UserID)",
+          "cold_ms": 7.74,
+          "warm_median_ms": 0.43
+        },
+        "Q04": {
+          "desc": "COUNT(DISTINCT UserID)",
+          "cold_ms": 7.51,
+          "warm_median_ms": 0.39
+        },
+        "Q05": {
+          "desc": "COUNT(DISTINCT SearchPhrase)",
+          "cold_ms": 4.46,
+          "warm_median_ms": 0.38
+        },
+        "Q06": {
+          "desc": "MIN / MAX EventDate",
+          "cold_ms": 4.6,
+          "warm_median_ms": 0.48
+        },
+        "Q07": {
+          "desc": "GROUP BY AdvEngineID ORDER BY cnt DESC",
+          "cold_ms": 6.91,
+          "warm_median_ms": 0.46
+        },
+        "Q08": {
+          "desc": "Top-10 RegionID by distinct users",
+          "cold_ms": 12.95,
+          "warm_median_ms": 0.44
+        },
+        "Q09": {
+          "desc": "Top-10 RegionID multi-agg rollup",
+          "cold_ms": 14.65,
+          "warm_median_ms": 0.51
+        },
+        "Q10": {
+          "desc": "Top-10 MobilePhoneModel distinct users",
+          "cold_ms": 9.0,
+          "warm_median_ms": 0.51
+        },
+        "Q11": {
+          "desc": "Top-10 SearchPhrase non-empty",
+          "cold_ms": 4.82,
+          "warm_median_ms": 0.44
+        },
+        "Q12": {
+          "desc": "Top-10 SearchPhrase distinct users",
+          "cold_ms": 10.94,
+          "warm_median_ms": 0.4
+        },
+        "Q13": {
+          "desc": "Top-10 (SearchEngineID, SearchPhrase)",
+          "cold_ms": 8.99,
+          "warm_median_ms": 0.47
+        },
+        "Q14": {
+          "desc": "Top-10 UserID by hits",
+          "cold_ms": 11.01,
+          "warm_median_ms": 0.57
+        },
+        "Q15": {
+          "desc": "Top-10 (UserID, SearchPhrase) non-empty",
+          "cold_ms": 11.74,
+          "warm_median_ms": 0.5
+        },
+        "Q16": {
+          "desc": "LIKE '%google%' filter count",
+          "cold_ms": 7.43,
+          "warm_median_ms": 0.42
+        },
+        "Q17": {
+          "desc": "Top-10 SearchPhrase where Title LIKE '%Google%'",
+          "cold_ms": 9.2,
+          "warm_median_ms": 0.47
+        },
+        "Q18": {
+          "desc": "Top-10 CounterID + AVG(ResolutionWidth) where IsRefresh=0",
+          "cold_ms": 10.61,
+          "warm_median_ms": 0.51
+        },
+        "Q19": {
+          "desc": "Top-10 (OS, UserAgent) by hits & distinct users",
+          "cold_ms": 12.56,
+          "warm_median_ms": 0.52
+        }
+      }
+    },
+    "duckdb": {
+      "ingest_secs": 1.388,
+      "stored_bytes": 24391680,
+      "queries": {
+        "Q00": {
+          "desc": "Global row count",
+          "cold_ms": 8.06,
+          "warm_median_ms": 0.45
+        },
+        "Q01": {
+          "desc": "Filtered count (AdvEngineID <> 0)",
+          "cold_ms": 7.81,
+          "warm_median_ms": 1.06
+        },
+        "Q02": {
+          "desc": "Global SUM / COUNT / AVG",
+          "cold_ms": 8.48,
+          "warm_median_ms": 1.17
+        },
+        "Q03": {
+          "desc": "AVG(UserID)",
+          "cold_ms": 0.99,
+          "warm_median_ms": 0.88
+        },
+        "Q04": {
+          "desc": "COUNT(DISTINCT UserID)",
+          "cold_ms": 15.6,
+          "warm_median_ms": 5.28
+        },
+        "Q05": {
+          "desc": "COUNT(DISTINCT SearchPhrase)",
+          "cold_ms": 4.39,
+          "warm_median_ms": 1.97
+        },
+        "Q06": {
+          "desc": "MIN / MAX EventDate",
+          "cold_ms": 3.75,
+          "warm_median_ms": 0.54
+        },
+        "Q07": {
+          "desc": "GROUP BY AdvEngineID ORDER BY cnt DESC",
+          "cold_ms": 7.62,
+          "warm_median_ms": 1.45
+        },
+        "Q08": {
+          "desc": "Top-10 RegionID by distinct users",
+          "cold_ms": 11.37,
+          "warm_median_ms": 9.25
+        },
+        "Q09": {
+          "desc": "Top-10 RegionID multi-agg rollup",
+          "cold_ms": 24.31,
+          "warm_median_ms": 16.31
+        },
+        "Q10": {
+          "desc": "Top-10 MobilePhoneModel distinct users",
+          "cold_ms": 11.26,
+          "warm_median_ms": 11.32
+        },
+        "Q11": {
+          "desc": "Top-10 SearchPhrase non-empty",
+          "cold_ms": 3.17,
+          "warm_median_ms": 2.84
+        },
+        "Q12": {
+          "desc": "Top-10 SearchPhrase distinct users",
+          "cold_ms": 14.28,
+          "warm_median_ms": 12.57
+        },
+        "Q13": {
+          "desc": "Top-10 (SearchEngineID, SearchPhrase)",
+          "cold_ms": 8.83,
+          "warm_median_ms": 5.21
+        },
+        "Q14": {
+          "desc": "Top-10 UserID by hits",
+          "cold_ms": 8.28,
+          "warm_median_ms": 6.46
+        },
+        "Q15": {
+          "desc": "Top-10 (UserID, SearchPhrase) non-empty",
+          "cold_ms": 12.45,
+          "warm_median_ms": 12.49
+        },
+        "Q16": {
+          "desc": "LIKE '%google%' filter count",
+          "cold_ms": 12.07,
+          "warm_median_ms": 11.44
+        },
+        "Q17": {
+          "desc": "Top-10 SearchPhrase where Title LIKE '%Google%'",
+          "cold_ms": 11.46,
+          "warm_median_ms": 12.12
+        },
+        "Q18": {
+          "desc": "Top-10 CounterID + AVG(ResolutionWidth) where IsRefresh=0",
+          "cold_ms": 5.35,
+          "warm_median_ms": 2.97
+        },
+        "Q19": {
+          "desc": "Top-10 (OS, UserAgent) by hits & distinct users",
+          "cold_ms": 12.39,
+          "warm_median_ms": 10.87
+        }
+      }
+    }
+  }
+}

@@ -1392,7 +1392,7 @@ impl DeletionVector {
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
         {
-            let _ = File::open(parent).and_then(|d| d.sync_all());
+            let _ = crate::storage::kernel_io::sync_dir(parent);
         }
         Ok(())
     }

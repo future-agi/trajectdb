@@ -1282,7 +1282,8 @@ fn test_04_four_shard_skew_proof_cluster_and_full_query_parity() {
         assert_eq!(dr[6], gr[6]); // countIf
     }
 
-    // Q4: `uniq()` + `COUNT(DISTINCT ...)` via HLL++ merge across 4 shards
+    // Q4: `uniq()` via HLL++ merge + `COUNT(DISTINCT ...)` via exact distinct-set merge across
+    // 4 shards (`TRA-151`)
     let q4 = format!(
         "SELECT project_id, count() AS spans, uniq(trace_id) AS approx_traces, COUNT(DISTINCT user_id) AS approx_users \
          FROM spans WHERE project_id IN ('{proj_elephant}', '{proj_large_1}') GROUP BY project_id ORDER BY spans DESC"
@@ -1298,10 +1299,13 @@ fn test_04_four_shard_skew_proof_cluster_and_full_query_parity() {
             approx_eq(dr[2].as_f64().unwrap(), gr[2].as_f64().unwrap(), 0.05, 5.0),
             "HLL trace_id mismatch: dist={dr:?}, gt={gr:?}"
         );
-        assert!(
-            approx_eq(dr[3].as_f64().unwrap(), gr[3].as_f64().unwrap(), 0.05, 3.0),
-            "HLL user_id mismatch: dist={dr:?}, gt={gr:?}"
+        // COUNT(DISTINCT) merges exact distinct sets, so it must equal the ground truth exactly.
+        assert_eq!(
+            dr[3].as_i64(),
+            gr[3].as_i64(),
+            "COUNT(DISTINCT user_id) must be exact: dist={dr:?}, gt={gr:?}"
         );
+        assert!(dr[3].as_i64().is_some(), "COUNT(DISTINCT user_id) must be an integer: {dr:?}");
     }
 
     // Q5: `P50`/`P95`/`P99` + `quantilesExact(0.5, 0.95)` via DDSketch merge across 4 shards!

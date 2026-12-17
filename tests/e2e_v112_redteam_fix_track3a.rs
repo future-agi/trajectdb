@@ -2074,3 +2074,46 @@ fn tra129_and_no_chain_transaction_end_keeps_default_read_only_enforced() {
     drop(db);
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn tra129_engine_begin_under_default_read_only_opens_read_only_transaction() {
+    let dir = temp_dir("tra129_explain_begin");
+    let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+    db.set_api_key(vec!["local_admin".into()]).unwrap();
+    db.create_role(RoleDef {
+        role_name: "writer".into(),
+        is_superuser: false,
+        can_write: true,
+        can_admin: false,
+        allowed_tables: HashSet::from(["*".into()]),
+        api_key: Some("local_writer".into()),
+        created_ns: now_unix_nanos(),
+    }).unwrap();
+    let mut cfg = PgWireConfig::new("127.0.0.1:0");
+    cfg.auth_mode = PgAuthMode::Cleartext;
+    let pg = spawn_pgwire_server_with_config(db.clone(), cfg).unwrap();
+    for extended in [false, true] {
+        let run = |s: &mut TcpStream, sql: &str| {
+            if extended {
+                pg_ext_query(s, sql, &[], &[], &[], &[])
+            } else {
+                pg_simple(s, sql)
+            }
+        };
+        let (mut w, _) = pg_connect(&pg.addr, "writer", Some("local_writer"));
+        assert_eq!(run(&mut w, "SET default_transaction_read_only = on").command_tag, "SET");
+        // PGwire does not treat this as BEGIN; the engine opens the transaction. It must still
+        // be read-only under the session default, so the next message cannot write.
+        let r = run(&mut w, "EXPLAIN ANALYZE BEGIN");
+        assert_eq!(r.error_code, None, "EXPLAIN ANALYZE BEGIN {:?}", r.error_msg);
+        assert_eq!(r.ready_status, b'T');
+        let r = run(&mut w, "CREATE TABLE t2 (id INTEGER)");
+        assert_eq!(r.error_code.as_deref(), Some("25006"), "{:?}", r.error_msg);
+        assert_eq!(r.ready_status, b'E');
+        assert_eq!(run(&mut w, "COMMIT").ready_status, b'I');
+        assert_eq!(run(&mut w, "SELECT * FROM t2").error_code.as_deref(), Some("42P01"));
+    }
+    pg.stop();
+    drop(db);
+    let _ = std::fs::remove_dir_all(dir);
+}

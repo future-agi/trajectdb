@@ -1315,6 +1315,7 @@ fn tra22_ivf_maintenance_preserves_admin_vectors_and_scales_above_50k() {
     // --- Acceptance Check (b): 60,000 spans (above old 50k cap!), 10 owned by "u2" ---
     // Verify BOTH live `delete_user_data("u2")` AND reopen without flush (`gdpr_replayed` path)!
     let dir_60k = g.0.join("scale_60k");
+    let pre_delete_tivf_60k = g.0.join("scale_60k_pre_delete.tivf");
     let mut u2_ids: HashSet<SpanId> = HashSet::new();
     let u2_probe_vec = vec![99.0f32, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0];
     {
@@ -1378,6 +1379,12 @@ fn tra22_ivf_maintenance_preserves_admin_vectors_and_scales_above_50k() {
         ivf_cfg.kmeans_iters = 4;
         let built = db.build_ivf_vector_index(&items, &ivf_cfg).unwrap();
         assert_eq!(built.total_vectors, 60_000);
+        // Keep the pre-delete index for the restored-`.tivf` reopen leg below.
+        fs::copy(
+            dir_60k.join("indexes").join("vectors.tivf"),
+            &pre_delete_tivf_60k,
+        )
+        .unwrap();
 
         // Live delete_user_data("u2") -> MUST keep 59,990 vectors (NEVER drop .tivf above 50k!)
         db.delete_user_data("u2").unwrap();
@@ -1389,6 +1396,38 @@ fn tra22_ivf_maintenance_preserves_admin_vectors_and_scales_above_50k() {
         let (hits, _) = db.search_vector_ivf(&u2_probe_vec, 10, 0, None).unwrap();
         assert!(hits.iter().all(|h| !u2_ids.contains(&h.span_id)));
         // Drop WITHOUT flush so reopen executes the `gdpr_replayed` path!
+    }
+
+    // (b) with the pre-delete `vectors.tivf` restored before the reopen, on a copy of the
+    // dropped data dir (the legs below keep using `dir_60k` unchanged). The live delete already
+    // compacted the u2 vectors out of `dir_60k`, so only the restored file can tell whether the
+    // reopen itself removes them. Above the old 50,000 cap it must neither delete the index nor
+    // serve a u2 vector.
+    {
+        let restored_dir = g.0.join("scale_60k_restored_tivf");
+        copy_dir_recursive(&dir_60k, &restored_dir);
+        fs::copy(
+            &pre_delete_tivf_60k,
+            restored_dir.join("indexes").join("vectors.tivf"),
+        )
+        .unwrap();
+        let mut cfg = DbConfig::new(&restored_dir);
+        cfg.vector_dim = 8;
+        cfg.auto_sketch_embeddings = false;
+        let db = TrajectDb::open(cfg).unwrap();
+        let after_restore = db
+            .ivf_vector_summary()
+            .unwrap()
+            .expect("TRA-22 (60k restored .tivf reopen): vectors.tivf MUST NOT be deleted!");
+        assert_eq!(
+            after_restore.total_vectors, 59_990,
+            "TRA-22 (60k restored .tivf reopen): the reopen must compact the u2 vectors out"
+        );
+        let (hits, _) = db.search_vector_ivf(&u2_probe_vec, 10, 0, None).unwrap();
+        assert!(
+            hits.iter().all(|h| !u2_ids.contains(&h.span_id)),
+            "TRA-22 (60k restored .tivf reopen): deleted u2 vector served from the restored index"
+        );
     }
 
     {

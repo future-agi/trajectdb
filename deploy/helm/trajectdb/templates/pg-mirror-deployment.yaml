@@ -198,13 +198,24 @@ spec:
             - {{ .Values.pgMirror.maxTxSpillMb | default 4096 | quote }}
             - "--max-slot-lag-mb"
             - {{ .Values.pgMirror.maxSlotLagMb | default 4096 | quote }}
-            {{- if .Values.pgMirror.maxSlotLagHardAbortMb }}
-            - "--max-slot-lag-hard-abort-mb"
-            - {{ .Values.pgMirror.maxSlotLagHardAbortMb | quote }}
+            {{- /* A values file decodes whole numbers as float64, which `quote` prints in
+                   exponent form from 1e6 up. Emit decimal strings for the CLI, keep an explicit
+                   zero distinct from unset, and omit null, empty and false. */}}
+            {{- $controls := dict "maxSlotLagHardAbortMb" "--max-slot-lag-hard-abort-mb" "heartbeatIntervalSecs" "--heartbeat-interval-secs" }}
+            {{- range $name, $flag := $controls }}
+            {{- $value := index $.Values.pgMirror $name }}
+            {{- if or $value (kindIs "int64" $value) (kindIs "float64" $value) }}
+            {{- $n := int64 $value }}
+            {{- $valid := eq (toString $value) (toString $n) }}
+            {{- if kindIs "float64" $value }}
+            {{- $valid = eq $value (float64 $n) }}
             {{- end }}
-            {{- if .Values.pgMirror.heartbeatIntervalSecs }}
-            - "--heartbeat-interval-secs"
-            - {{ .Values.pgMirror.heartbeatIntervalSecs | quote }}
+            {{- if or (lt $n 0) (not $valid) }}
+            {{- fail (printf "pgMirror.%s must be a non-negative integer" $name) }}
+            {{- end }}
+            - {{ $flag | quote }}
+            - {{ $n | quote }}
+            {{- end }}
             {{- end }}
             {{- if .Values.pgMirror.statusIntervalSecs }}
             - "--status-interval-secs"
@@ -232,6 +243,9 @@ spec:
           resources:
             {{- toYaml .Values.pgMirror.resources | nindent 12 }}
           volumeMounts:
+            {{- if .Values.objectStore.caSecret }}
+            {{- include "trajectdb.objectStoreCaMount" . | nindent 12 }}
+            {{- end }}
             - name: runtime
               mountPath: /var/run/trajectdb
             - name: tmp
@@ -257,6 +271,9 @@ spec:
               readOnly: true
             {{- end }}
       volumes:
+        {{- if .Values.objectStore.caSecret }}
+        {{- include "trajectdb.objectStoreCaVolume" . | nindent 8 }}
+        {{- end }}
         - name: runtime
           emptyDir: {}
         - name: tmp
@@ -279,6 +296,6 @@ spec:
         {{- if .Values.kms.enabled }}
         - name: kms
           secret:
-            secretName: {{ .Values.kms.existingSecret }}
+            secretName: {{ required "kms.existingSecret is required" .Values.kms.existingSecret }}
         {{- end }}
 {{- end }}

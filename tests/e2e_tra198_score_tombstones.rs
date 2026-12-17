@@ -507,17 +507,19 @@ fn assert_all_replicas_score_state(
                     .all(|r| query_score_values(r, sid, auth_hdr) == Some(vec![]))
             },
         );
+        // Acceptance 1 and 2: every tombstoned id, not only quality-42, must reach each
+        // replica's WAL as an EvalDelete at the tombstone's `_version` (11). `contains`, not an
+        // exact count: a legacy key can add a second EvalDelete at the same version.
+        wait_until(
+            Duration::from_secs(5),
+            &format!("every replica logged EvalDelete v11 for {sid}"),
+            || {
+                replicas.iter().all(|r| {
+                    eval_delete_versions(r, sid, auth_hdr).is_some_and(|v| v.contains(&11))
+                })
+            },
+        );
     }
-    // `contains`, not an exact count: a legacy key can add a second EvalDelete at the same version.
-    wait_until(
-        Duration::from_secs(5),
-        "every replica logged EvalDelete v11 for quality-42",
-        || {
-            replicas.iter().all(|r| {
-                eval_delete_versions(r, "quality-42", auth_hdr).is_some_and(|v| v.contains(&11))
-            })
-        },
-    );
     wait_until(Duration::from_secs(5), "live-zero is 0.55 on all replicas", || {
         replicas
             .iter()

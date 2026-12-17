@@ -35,8 +35,7 @@ impl Location {
         match self {
             Self::Local(path) => {
                 write_atomic_0600(path, bytes)?;
-                #[cfg(unix)]
-                fs::File::open(path.parent().unwrap_or(Path::new(".")))?.sync_all()?;
+                crate::storage::kernel_io::sync_dir(path.parent().unwrap_or(Path::new(".")))?;
                 Ok(())
             }
             Self::Object(store, key) => store.put(key, bytes),
@@ -186,6 +185,29 @@ impl TrajectDb {
             .transpose()?
             .flatten();
         Ok(saved.or(startup))
+    }
+
+    /// Apply settings that every shard accepted through a coordinator to the coordinator's
+    /// own verifier. `None` restores `startup`. With a state directory the record that
+    /// [`Self::coordinator_oidc_settings`] reads is saved first, under the verifier's write
+    /// lock, so a failed save leaves the previous settings in force. Pass the same `ring`
+    /// to both functions. Without a directory the change lasts until the process exits.
+    pub fn apply_coordinator_oidc_settings(
+        directory: Option<&Path>,
+        verifier: &OidcVerifier,
+        startup: Option<&OidcConfig>,
+        cfg: Option<OidcConfig>,
+        ring: Option<&KeyRing>,
+    ) -> Result<()> {
+        let next = cfg.clone().or_else(|| startup.cloned());
+        let Some(directory) = directory else {
+            return verifier.replace_after_save(next, || Ok(()));
+        };
+        let settings = Settings {
+            location: Location::Local(directory.join(FILE)),
+            saved: false,
+        };
+        verifier.replace_after_save(next, || settings.save(cfg.as_ref(), ring))
     }
 
     pub(crate) fn oidc_settings_summary(&self) -> Result<BTreeMap<String, JsonValue>> {

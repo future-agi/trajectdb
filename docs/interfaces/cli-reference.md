@@ -4,6 +4,10 @@
 
 This page describes the development build. Check `trajectdb --version` and `trajectdb --help` on the installed binary. A package with a matching version string can have a different command set. The Unix-only `embedded-open` and `embedded-pack` actions are internal SDK helpers. The [dispatcher](https://github.com/future-agi/trajectdb/blob/main/src/bin/trajectdb.rs) also accepts `help` and `version`. Follow each command link for the parser’s flag table.
 
+The `trajectdb` single binary serves every runtime role — standalone storage node, stateless read-only replica (`reader`), distributed query coordinator, Raft control-plane peer, stateless S3 compactor, PostgreSQL logical CDC mirror (`pg-mirror`), object-store garbage collector — as well as all operational, schema-migration, backup/restore, health diagnostic, and interactive SQL/ATQL commands.
+
+Every daemon flag enforces strict parsing (unknown flags fail fast with exit code `1`), and most support environment-variable overrides (`TRAJECTDB_*`) for clean Kubernetes, Docker, and systemd deployments.
+
 ## Commands {#commands}
 
 | Command | Alias | Purpose |
@@ -39,15 +43,79 @@ This page describes the development build. Check `trajectdb --version` and `traj
 | [`unpack`](../reference/configuration.md#unpack) | — | Expand a .tdb file into a separate directory. |
 | [`scrub`](../reference/configuration.md#scrub) | `verify` | Check local storage integrity. |
 
+## Command Tree {#command-tree}
+
+<!-- illustrative -->
+```text
+trajectdb
+├── --version | -V | version              Print binary version
+├── --help | -h | help                    Print top-level usage summary
+│
+├── Server & Cluster Daemons
+│   ├── serve                             Run a TrajectDB storage node (HTTP/OTLP, ClickHouse TCP, PGwire, gRPC, Multi-Raft)
+│   ├── reader                            Run a stateless read-only replica tailing CatalogV3 & remote .ctseg manifests from S3/GCS
+│   ├── coordinator                       Run a stateless distributed scatter-gather, read/write split & DDL broadcast coordinator
+│   ├── raft                              Run a Raft control-plane consensus & /topology catalog node
+│   ├── compactor                         Run a stateless object-store background compactor daemon (or --once)
+│   ├── pg-mirror                         Run native PostgreSQL logical replication (pgoutput) CDC mirror
+│   └── gc                                Run deferred object-store garbage collection & manifest pruning (KMS-aware)
+│
+├── Schema Migrations & Backup / Restore
+│   ├── migrate
+│   │   ├── plan                          Preview pending SQL migrations and verify checksums (dry run)
+│   │   ├── up                            Apply pending SQL migrations in deterministic order
+│   │   ├── status                        List applied and pending migrations with statement counts and BLAKE3 checksums
+│   │   └── validate                      Verify all applied migrations match files on disk (fails non-zero on drift)
+│   ├── backup                            Create a unified atomic BLAKE3-verified snapshot (local or remote)
+│   ├── verify-backup                     Recursively verify every file's BLAKE3 checksum in a backup directory
+│   └── restore                           Atomically verify and restore a backup snapshot into a target data directory
+│
+├── Querying, Ingestion & Diagnostics
+│   ├── query                             Execute a single SQL/ATQL statement (local --data-dir or remote --url)
+│   ├── shell | repl                      Interactive SQL/ATQL REPL (local --data-dir or remote --url)
+│   ├── ingest                            Bulk-ingest JSONL spans or OTLP JSON files into a local data directory
+│   ├── doctor                            Run comprehensive health, storage, migration, auth & integrity diagnostics
+│   ├── check-table                       Run CRC32C/BLAKE3 part integrity verification on a table
+│   ├── compact                           Flush and compact columnar .tseg / .ctseg segments & eval SSTs
+│   ├── scrub | verify                    Deep CRC32C + BLAKE3 bit-rot integrity scrub of a local data directory
+│   ├── stats                             Print engine, Merkle-DAG deduplication, and index statistics
+│   ├── healthcheck                       Native HTTP/HTTPS/mTLS liveness/readiness probe (no curl/bash needed)
+│   └── flush                             Trigger remote HTTP/HTTPS/mTLS admin memtable & WAL flush
+│
+└── Local Evaluation & Benchmarking
+    ├── quickstart                        1-command local demo server + Web Console (/ui) + PGwire + seeded AI traces
+    ├── demo                              Seed a realistic multi-agent, RL, memory & robotics dataset and run queries
+    └── bench                             Run ingest, Merkle-DAG dedup, 2,000-attr shredded, search & recovery benchmarks
+```
+
+The [command table](#commands) also lists `audit-upgrade`, `verify-compliance`, `bulk-convert`, `rebuild-fst`, `pack` and `unpack`.
+
+## Global Conventions, Argument Parsing & Exit Codes {#conventions}
+
+### Argument Syntax & Precedence
+
+1. **Flag forms:** Both `--flag value` and `--flag=value` are accepted. Boolean flags accept `--flag` or `--flag=true|1|yes`.
+2. **Unknown flag rejection:** Passing an unrecognized `--flag` or `-x` flag terminates immediately with exit code `1` to prevent silent misconfiguration in production manifests.
+3. **Precedence order:** Explicit CLI flag > `TRAJECTDB_*` environment variable > cloud/Kubernetes fallback (`POD_NAME`, `HOSTNAME`, `AWS_*`, `VAULT_*`) > compiled default.
+4. **Fail-closed network security:** `serve`, `reader` and `coordinator` refuse to bind any non-loopback interface (anything other than `127.0.0.1`, `localhost`, or `::1`) unless **both** TLS (`--tls-cert` + `--tls-key`) **and** authentication (`--api-keys-file` / `TRAJECTDB_API_KEYS` or OIDC) are configured. Pass `--allow-insecure-bind` strictly for isolated local development.
+5. **Graceful POSIX shutdown:** Server daemons (`serve`, `reader`, `coordinator`) trap `SIGINT` (2) and `SIGTERM` (15), flip `/readyz` and gRPC `Health/Check` to unhealthy/draining, wait `--drain-secs`, close protocol listeners, join worker threads, and flush the memtable, WAL, Merkle-DAG, Eval LSM, and S3 manifests before exiting `0`. (`raft`, `compactor` and `trajectdb pg-mirror` also trap `SIGINT`/`SIGTERM` for their own clean stop, a flush-and-checkpoint shutdown in the case of `pg-mirror`, but do **not** accept `--drain-secs`.)
+
+### Standard Exit Codes
+
+| Exit Code | Meaning | Typical Causes |
+| :--- | :--- | :--- |
+| `0` | Success | Command completed cleanly, healthcheck returned HTTP `2xx`, validation passed, or daemon received `SIGTERM`/`SIGINT` and drained cleanly. |
+| `1` | Error / Failure | Unknown or malformed CLI flag, missing required option, fail-closed TLS/auth violation, SQL syntax or execution error, migration checksum drift (`migrate validate`), backup checksum mismatch (`verify-backup`), corrupted table part (`check-table`), or non-`2xx` HTTP response (`healthcheck` / `flush`). Local `scrub` prints its report and can still return `0`. |
+
 ## Start a node {#serve}
 
 Follow the [quickstart](../getting-started/quickstart.md) for a loopback server. For remote traffic, configure [TLS and authentication](../getting-started/authentication.md). `serve` defaults to a 30 s query deadline, 256 MiB per query and a 64 MiB block cache. The deadline includes parsing and lock waits. A committed write can still return success after the deadline. See [configuration](../reference/configuration.md#embedded) for units and embedded settings. Both `compactor` and `gc` process stateless manifests and run grace-period orphan cleanup on the selected prefixes.
 
 ## Reader {#reader}
 
-A reader needs an object store and the physical writer prefixes (`--object-store-prefixes` or `TRAJECTDB_OBJECT_STORE_PREFIXES` as a comma-separated list in shard order, or `--object-store-prefix` for a single shard).
+A reader needs an object store and the writer prefixes to mount: `--object-store-prefixes` or `TRAJECTDB_OBJECT_STORE_PREFIXES` (the flag wins), or `--object-store-prefix` for a single shard. A plain comma-separated list `P0,P1,...` numbers shards by list position. For [Multi-Raft shards](../operations/production-deployment.md#multi-raft-reader-rollout-and-recovery), give each prefix its logical shard ID as `ID=PREFIX,...` and repeat the ID for every replica prefix, as in `--object-store-prefixes 0=pod-0,0=pod-1,1=pod-2,1=pod-3`. If any entry starts with a numeric `ID=`, every entry must use that form and no prefix may repeat. For `X-TrajectDB-Target-Shard: ID` the reader serves the replica whose published Raft checkpoint names that shard, highest applied index first, and returns 404 if it does not mount the ID or no replica has published a checkpoint for it. In either form, a prefix that a Multi-Raft writer has tagged serves only its own group ID. With `multiRaft.enabled`, the Helm chart renders the `ID=PREFIX` form, grouping each `multiRaft.replicasPerShard` consecutive pods under one ID.
 
-See the [reader flag table](../reference/configuration.md#reader). Set `--nvme-cache-dir` to a writable local cache and `--nvme-cache-mb 16384` for a 16 GiB budget. An explicit block cache budget is divided across mounted shards. `--manifest-poll-ms` controls polling frequency. Cold reads can lag until a writer flushes and the reader refreshes.
+See the [reader flag table](../reference/configuration.md#reader). Set `--nvme-cache-dir` to a writable local cache and `--nvme-cache-mb 16384` for a 16 GiB budget. An explicit block cache budget is divided across physical mounts, one per listed prefix. `--manifest-poll-ms` controls polling frequency. Cold reads can lag until a writer flushes and the reader refreshes.
 
 For `serve` and `reader`, choose a durable `--audit-log-path` or retain the default ledger under `--data`. The [archival procedure](../operations/enterprise-security.md#siem-log-growth-and-archival) covers retention, checkpoints and verification. The CLI has no automatic audit rotation command.
 
@@ -70,19 +138,75 @@ The public key verifies the evidence signature. Neither `--fetch-attestation-key
 | `:stats` | Display storage statistics. |
 | `\q`, `:q`, `:quit`, `exit`, `quit` | End the session. |
 
+<!-- illustrative -->
+```bash
+# Offline query against a local data directory
+trajectdb query --data ./trajectdb_data "SELECT model, COUNT(*), SUM(cost_usd) FROM spans GROUP BY model"
+
+# Online query against a live server with output formatting or SQL file input
+trajectdb query --url http://127.0.0.1:4318 --api-key-file "$API_KEY_FILE" --format json \
+  "SELECT table, count() AS parts, sum(rows) AS rows FROM system.parts GROUP BY table"
+
+trajectdb query --url http://127.0.0.1:4318 --format csv -f reports/daily_cost.sql
+```
+
+| Flag | Type | Default | Environment Variable | Description |
+| :--- | :--- | :--- | :--- | :--- |
+| `--data`, `--data-dir` | Path | `./trajectdb_data` | `TRAJECTDB_DATA_DIR` | Local data directory (offline mode). |
+| `--url` | URL | — | `TRAJECTDB_URL` | Live TrajectDB HTTP/HTTPS URL (online mode). |
+| `--api-key` | String | — | `TRAJECTDB_API_KEY` | API key sent as `Authorization: Bearer` in `--url` mode. `--api-key-file` reads it from a protected file and keeps it out of process arguments. |
+| `--format` | Enum | `table` | — | Output format: `table`, `json`, `tsv`, `csv`. |
+| `-f`, `--file` | Path | — | — | Read SQL statements from a file instead of a positional argument. |
+
+`shell` (alias `repl`) opens an interactive SQL/ATQL terminal against a local directory (`--data`) or a live server (`--url`).
+
+<!-- illustrative -->
+```bash
+# Local embedded REPL
+trajectdb shell --data ./trajectdb_data
+
+# Remote server REPL
+trajectdb shell --url http://127.0.0.1:4318 --api-key-file "$API_KEY_FILE"
+```
+
 ## PostgreSQL mirror {#pg-mirror}
 
-The v1.12.0 release tag predates [pg-mirror](../guides/postgresql-cdc.md). Check `trajectdb pg-mirror --help` on your build for `--heartbeat-interval-secs`, `--max-slot-lag-hard-abort-mb` and `--allow-rebootstrap-on-missing-checkpoint`. Logical heartbeat emission, hard lag abort and missing-checkpoint rebootstrap are off by default.
+[pg-mirror](../guides/postgresql-cdc.md) is part of the 1.12.0 release. A package built before it was added can report the same version, so check `trajectdb pg-mirror --help` on your build for `--heartbeat-interval-secs`, `--max-slot-lag-hard-abort-mb` and `--allow-rebootstrap-on-missing-checkpoint`. Logical heartbeat emission, hard lag abort and missing-checkpoint rebootstrap are off by default.
 
-PostgreSQL 15–17 is the tested source range. The defaults are `pgoutput` v1 and one snapshot worker. Protocols 2–4 and parallel initial snapshots are optional. Keyless `REPLICA IDENTITY FULL` tables are unsupported. `DROP COLUMN` retires the column name in the checkpoint and older destination data can still contain it.
+PostgreSQL 15–17 is the targeted source range. The defaults are `pgoutput` v1 and one snapshot worker. Protocols 2–4 and parallel initial snapshots are optional. Keyless `REPLICA IDENTITY FULL` tables are unsupported. `DROP COLUMN` drops the destination column and records the name as retired in the checkpoint. Adding that name back drops and re-adds the destination column empty.
 
-To [rebuild the mirror](../guides/postgresql-cdc.md#rebuild-with-a-replacement-slot) while preserving the original slot as a fallback, stop the existing consumer and start `pg-mirror` with an unused `--slot NEW_SLOT`, a fresh `--checkpoint` path and a clean destination (new `--data`, `--target-prefix` or `--target-database`), then drop the old slot in PostgreSQL only after verification. When `--slot` exists without a checkpoint, `pg-mirror` fails closed by default; `--allow-rebootstrap-on-missing-checkpoint` (`TRAJECTDB_PG_ALLOW_REBOOTSTRAP_ON_MISSING_CHECKPOINT`) explicitly truncates mirrored destination tables, drops and recreates the existing slot, and runs a fresh snapshot.
+To [rebuild the mirror](../guides/postgresql-cdc.md#rebuild-with-a-replacement-slot) while preserving the original slot as a fallback, stop the existing consumer and start `pg-mirror` with an unused `--slot NEW_SLOT`, a fresh `--checkpoint` path and a clean destination (new `--data`, `--target-prefix` or `--target-database`), then drop the old slot in PostgreSQL only after verification. When `--slot` exists without a checkpoint, `pg-mirror` fails closed by default; `--allow-rebootstrap-on-missing-checkpoint` (`TRAJECTDB_PG_ALLOW_REBOOTSTRAP_ON_MISSING_CHECKPOINT`) explicitly truncates mirrored destination tables, drops and recreates the existing slot, and runs a fresh snapshot. To rebuild into the same destination without dropping the old slot, keep `--slot OLD_SLOT`, add `--rebootstrap NEW_SLOT` (command line only) and use a fresh `--checkpoint` path (the default path follows `NEW_SLOT`): `pg-mirror` creates the unused slot first, then truncates the resolved mirrored destination tables and runs a fresh snapshot. The old slot stays in PostgreSQL and keeps retaining WAL until you drop it. A `NEW_SLOT` that already exists without a checkpoint fails closed, and `--rebootstrap` cannot be combined with `--allow-rebootstrap-on-missing-checkpoint`. Resume with `--slot NEW_SLOT` and the new checkpoint.
 
 `pg-mirror` accepts a static key ring for encrypted checkpoints. External key providers are unavailable on this command. `--flush-interval-ms` has a 10 ms minimum. `--status-interval-secs` has a one-second minimum.
 
 Use `--metrics-bind` for the separate HTTP monitor serving `/metrics`, `/readyz`, `/health`, `/healthz` and `/status`. The alias `--health-bind` applies only when neither the metrics flag nor its environment setting supplies an address. Keep this listener private.
 
 Choose a separate checkpoint per slot. Checkpoint encryption is optional and periodic remote backups can lag the local checkpoint. Restarting an incomplete late-table backfill truncates that destination. When the destination is shared with another `--table-route-override` source, the restart stops the mirror with an error naming the table instead, and the destination must be rebuilt. Exceeding a [transaction limit](../reference/limits.md) with no remaining spill capacity stops the mirror. A snapshot or late-table backfill row over the 64 MiB [COPY row limit](../reference/limits.md) also stops the mirror with an error naming the table. The slot continues to retain WAL. Check lag, resolve the error and verify destination data before switching readers.
+
+`pg-mirror` streams PostgreSQL OLTP tables into TrajectDB `ReplacingMergeTree` `.ctseg` tables using a built-in Rust PostgreSQL v3.0 wire & `pgoutput` logical replication client (TLS via `rustls`/`ring` in the default `full` binary) — keeping PostgreSQL as OLTP source of truth while eliminating standalone PeerDB, Debezium, Temporal, or Kafka Connect containers.
+
+**Production durability guarantees:**
+
+- **Atomic Point-in-Time Snapshot + Zero-Gap WAL Handoff:** Creates the logical replication slot with `EXPORT_SNAPSHOT`, copies tables inside a `REPEATABLE READ READ ONLY` transaction pinned via `SET TRANSACTION SNAPSHOT` (serially by default; `--snapshot-parallelism` adds CTID-range workers pinned to the same snapshot), and resumes `START_REPLICATION` from the exact `consistent_point` LSN. If a process crashes mid-snapshot (the checkpoint records an incomplete snapshot), restart drops the stale slot, truncates partially snapshotted targets, and re-snapshots under one fresh `EXPORT_SNAPSHOT`.
+- **Two-Phase Flush-Before-ACK:** Never sends `StandbyStatusUpdate(flush_lsn)` to PostgreSQL until rows are durably acknowledged by TrajectDB AND the atomic `0600` `PGCD01` checkpoint (optionally encrypted at rest when `--kms-key-file` / `--kms-key-env` is set) has fsynced. With `--object-store`, a throttled remote copy of the checkpoint is written after the local fsync and can lag it. Intra-transaction duplicate PK ops are coalesced per segment and stamped with unshifted `commit_end_lsn` (valid up to `8.0` Exabytes of WAL).
+- **TOAST, PK Changes, Schema Evolution & Security:** Hydrates `'u'` unchanged TOAST columns (including same-TX and PK-changing updates, failing closed instead of clobbering to `NULL`), emits tombstones on PK mutation, propagates `ADD COLUMN`, `DROP COLUMN` and non-key `RENAME COLUMN` live, preserves `NUMERIC` losslessly as exact decimal strings, enforces `SCRAM-SHA-256` server-signature verification, TLS 1.2+ STARTTLS, SSRF checks, and exposes `/metrics`, `/readyz`, `/health`, `/healthz`, and `/status` on `--metrics-bind`.
+
+**Supported vs. unsupported matrix and operational caveats:**
+
+- **Primary Keys & Replica Identity:** Requires a `PRIMARY KEY` or unique `REPLICA IDENTITY USING INDEX` on every mirrored table. An explicit replica identity index sets the mirror key when a table also has a primary key. Keyless tables, `REPLICA IDENTITY FULL` without a PK, and TOASTed primary-key columns are **unsupported**.
+- **Schema Evolution:** Online `ADD COLUMN`, `DROP COLUMN` and non-key `RENAME COLUMN` are applied automatically. `ADD COLUMN` does not backfill historical `DEFAULT` values. `DROP COLUMN` drops the destination column and retires the name in the checkpoint; adding a retired name back, or a back-to-back drop and re-add of the same name, re-creates the destination column empty. `varchar` to `text` or to a longer `varchar` is recorded without touching the destination. Any other type or type-modifier change that keeps the destination type, such as `int4` to `int8` or a `numeric` precision or scale change, truncates the destination table and copies it again from a fresh snapshot; on a destination shared through `--table-route-override` it stops the mirror instead. A changed key or a change to a different destination type stops replication, as do the other cases in [Limits](../guides/postgresql-cdc.md#limits). `DROP TABLE`, `RENAME TABLE` and primary-key DDL changes are **not** automated and require manual migration or a [rebuild](../guides/postgresql-cdc.md#rebuild-with-a-replacement-slot). Tables added to the publication later are [backfilled automatically](../guides/postgresql-cdc.md#late-tables).
+- **Logical Replication Protocol:** Uses `pgoutput` v1 by default. `--pgoutput-proto-version` selects 2–4, and `--pgoutput-streaming` (v2+) and `--pgoutput-two-phase` (v3+) are optional. Uncommitted transactions are buffered in memory and spill to disk above `--tx-spill-threshold-mb`, up to `--max-tx-spill-mb`. With spill disabled (`--tx-spill-threshold-mb 0`), `--max-tx-buffer-mb` / `--max-tx-buffer-ops` are hard caps.
+- **Initial Snapshot:** Initial `COPY ... TO STDOUT` runs serially over a single PostgreSQL connection inside one `REPEATABLE READ` snapshot transaction unless `--snapshot-parallelism` is raised — monitor PostgreSQL `xmin` horizon and WAL retention when bootstrapping large tables.
+- **Exact PostgreSQL → TrajectDB Type Mapping:**
+  - `BOOL` → `Bool`
+  - `INT2` / `INT4` / `INT8` / `OID` → `Int64`
+  - `FLOAT4` / `FLOAT8` → `Float64`
+  - `NUMERIC`, `UUID`, `DATE` / `TIMESTAMP` / `TIMESTAMPTZ`, `JSON` / `JSONB`, `BYTEA`, text/enums/domains, and PostgreSQL arrays → `String` (wrapped in `Nullable(...)` when nullable). **Note:** PostgreSQL arrays are stored verbatim as raw PostgreSQL `{...}` array literals, **not** converted to JSON arrays.
+- **PostgreSQL TLS & Auth Caveats:** `require`, `verify-ca`, and `verify-full` (and `prefer` when it upgrades to TLS) all enforce strict WebPKI CA + hostname verification (`verify-full`) via `rustls`; pass `--pg-ca-cert` for AWS RDS, GCP Cloud SQL, or self-signed CAs. PostgreSQL client-cert mTLS is **not** supported.
+- **Reserved Table Names & Identifiers:** Built-in TrajectDB table names (`spans`, `traces`, `scores`, `annotations`, `users`, `conversations`, `experiments`, `attribute_catalog`, `observations`, `tracer_observation_span`, among others) require `--target-prefix` (e.g., `--target-prefix pg_`). Identifiers must match ASCII `[a-zA-Z_][a-zA-Z0-9_]{0,62}` (slot names `[a-z0-9_]{1,63}`).
+- **KMS Scope:** Static KMS keyrings (`--kms-key-file` / `--kms-key-env`) are optional and off by default; external Vault/AWS/GCP KMS providers are not yet wired into `pg-mirror`.
+- **Partitioned Tables:** Require a PostgreSQL 13+ publication created `WITH (publish_via_partition_root = true)`. Pre-create it, or pass `--publish-via-partition-root` with `--auto-create-publication`.
+- **`--verify-parity` Scope:** Non-atomic, row-count-only point-in-time check; best run on quiesced or low-churn tables.
 
 ## Local and remote maintenance {#maintenance}
 
@@ -91,6 +215,75 @@ Use `--data-dir` for a stopped local directory and `--url` for a remote server w
 The local `scrub` command checks local files only. For stateless objects, use online `VERIFY INTEGRITY` or the node's admin scrub endpoint. Set `--scrub-interval-secs 0` to disable background checks.
 
 For an encrypted remote catalog, supply `gc` with the matching `--kms-key-file` or `--kms-key-env`. The [catalog reader](https://github.com/future-agi/trajectdb/blob/main/src/storage/compactor.rs) needs those keys to read `CATV3` roots before pruning `CATL3` leaves. Keep a verified backup and review [maintenance](../operations/maintenance-and-compaction.md) before running garbage collection.
+
+### `trajectdb migrate {plan | up | status | validate}`
+
+Manages deterministic, BLAKE3-checksummed SQL schema migrations from a directory of `.sql` files (fully compatible with existing ClickHouse migration directories). Works in **offline mode** (`--data-dir`) or **online mode** (`--url` against a running node or coordinator). See [Schema Migrations](../operations/schema-migrations.md) for full lifecycle rules.
+
+<!-- illustrative -->
+```bash
+trajectdb migrate <plan|up|status|validate> \
+  --dir <migrations_dir> \
+  [--url <http-url> | --data-dir <dir>] \
+  [--api-key <key>]
+```
+
+| Subcommand | Behavior | Exit Code on Issue |
+| :--- | :--- | :--- |
+| `migrate plan` | Discovers `.sql` files in `--dir`, compares against applied `schema_migrations.json` / `system.migrations`, verifies checksums of applied migrations, and prints pending files without executing DDL. | `1` on checksum drift, a missing applied file, shard or replica histories that differ, a replica whose history cannot be read, or an unreadable directory. |
+| `migrate up` | Verifies existing applied checksums, splits each pending `.sql` file into statements, executes them in deterministic lexical order, records each migration's BLAKE3 checksum + timestamp, and syncs to Stateless S3 if enabled. Through a coordinator, waits until every shard and replica records each migration before sending the next. Idempotent when re-run. | `1` on checksum drift, a missing applied file, any failed DDL statement, or a replica that has not recorded the migration. |
+| `migrate status` | Displays a formatted table of every migration (version/stem, status `APPLIED` / `PENDING` / `DRIFTED` / `MISSING` / `PARTIAL`, statement count, execution time, BLAKE3 checksum prefix). `--json` also reports applied timestamps and the `missing_on` / `drifted_on` replica maps. | `1` on connection/storage error, including a replica whose history cannot be read. |
+| `migrate validate` | Verifies that every previously applied migration still exists in `--dir` with an identical BLAKE3 checksum. Ideal as a CI/CD deployment gate. | `1` immediately if any applied migration file was modified or removed, or the cluster histories differ. |
+
+| Flag | Type | Default | Environment Variable | Description |
+| :--- | :--- | :--- | :--- | :--- |
+| `--dir` | Path | Required | — | Directory containing ordered `.sql` migration files (e.g., `001_init.sql`, `002_spans.sql`). |
+| `--url` | URL | — | `TRAJECTDB_URL` | Online target TrajectDB HTTP/HTTPS base URL (mutually exclusive with `--data-dir`). |
+| `--data-dir`, `--data` | Path | `./trajectdb_data` | `TRAJECTDB_DATA_DIR` | Offline local data directory (used when `--url` is omitted). |
+| `--api-key` | String | — | `TRAJECTDB_API_KEY` | Admin API key for online `--url` execution. `--api-key-file` reads it from a protected file instead. |
+
+### `trajectdb backup`, `verify-backup`, and `restore`
+
+Unified atomic BLAKE3 backup and restore covering `spans` (`.tseg`, `.tidx`, `.tdv`, WAL), Merkle-DAG `chunks/`, HNSW `.thnsw`, `eval_lsm`, RBAC/KMS `envelopes.json`, `custom_tables/*/*.ctseg`, `mv_catalog.json`, `mv_states/`, `dictionaries/`, `builtin_schema_extensions.json`, `schema_migrations.json`, and `databases.json`. See [Backup, Restore & PITR](../operations/backup-restore-pitr.md).
+
+<!-- illustrative -->
+```bash
+# Create an atomic BLAKE3-checksummed backup (offline, or on a live server under <data_dir>/backups/)
+trajectdb backup --data-dir /var/lib/trajectdb --out /backups/snap-2026-06-01
+trajectdb backup --url https://db.internal:4318 --out snap-2026-06-01 --api-key-file "$ADMIN_KEY_FILE"
+
+# Recursively verify every file's BLAKE3 hash against the backup manifest
+trajectdb verify-backup --backup /backups/snap-2026-06-01
+
+# Verify then atomically restore into a clean (or existing) target data directory
+trajectdb restore --backup /backups/snap-2026-06-01 --data-dir /var/lib/trajectdb-restored
+```
+
+| Subcommand | Required Flags | Optional Flags | Notes |
+| :--- | :--- | :--- | :--- |
+| `backup` | `--out <dst>` and (`--data-dir <src>` or `--url <http-url>`) | `--api-key <key>`, `--api-key-file <path>` | Flushes memtables, custom tables, and MV states before snapshotting and writing the BLAKE3 manifest. With `--url`, `--out` must be a plain name; the server writes it under `<data_dir>/backups/` (or its `--copy-allowed-dir`). |
+| `verify-backup` | `--backup <dir>` | — | Re-hashes every file listed in the manifest and fails with exit code `1` on any missing, resized, or bit-flipped file. |
+| `restore` | `--backup <src> --data-dir <dst>` | — | Performs full pre-mutation BLAKE3 verification before modifying `<dst>` (a stopped data directory), writes atomically, and removes stale files/directories from `<dst>`. |
+
+### `trajectdb doctor`
+
+Runs a comprehensive diagnostic health check against a live server (`GET /api/v1/admin/doctor`) or a local data directory (`--data-dir`), reporting binary version, storage stats, table & part counts, `CHECK TABLE` pass/fail across `spans` and every custom table, applied migration count, auth/KMS configuration status, and disk usage. Exits `1` if any integrity check fails.
+
+<!-- illustrative -->
+```bash
+trajectdb doctor --url https://db.internal:4318 --api-key-file "$ADMIN_KEY_FILE"
+trajectdb doctor --data-dir /var/lib/trajectdb
+```
+
+### `trajectdb compact`, `check-table`, `scrub`, `stats`, and `ingest`
+
+| Command | Usage | Description |
+| :--- | :--- | :--- |
+| `compact` | `trajectdb compact [--data DIR] [--table NAME] [--tenant-partition] [--target-rows N] [--workers W]` or `trajectdb compact --url URL [--table NAME] [--api-key KEY]` | Flushes memtables and compacts local `.tseg`/`.ctseg` segments and eval `.tsst` files (`OPTIMIZE TABLE`). Pass `--tenant-partition` (with optional `--target-rows` / `--workers`) for tenant-pure segment packing with 8,192-row `GranuleMark` pruning, or `--table scores` to upgrade L1 score SSTs to `0xB4 SCOL` columnar layout. |
+| `check-table` | `trajectdb check-table --url URL --table NAME [--api-key KEY]` or `trajectdb check-table --data-dir DIR --table NAME` | Runs `CHECK TABLE <name>` to validate CRC32C/BLAKE3 checksums on every part and exits non-zero if any part fails. |
+| `scrub` (alias `verify`) | `trajectdb scrub [--data DIR]` | Opens the local directory and executes a deep CRC32C + BLAKE3 bit-rot integrity scrub (`VERIFY INTEGRITY`). |
+| `stats` | `trajectdb stats [--data DIR]` | Prints storage footprint, row counts, Merkle-DAG deduplication ratio, and index stats. |
+| `ingest` | `trajectdb ingest [--data DIR] --file PATH` | Bulk-ingests an OTLP JSON export (auto-detected via `resourceSpans`) or newline-delimited JSONL spans file into a local directory and flushes. |
 
 ## Shutdown and Kubernetes probes {#shutdown}
 
@@ -108,6 +301,23 @@ trajectdb flush --url "$SHARD_URL/api/v1/admin/flush" --ca-cert "$CA_FILE" \
 ```
 
 A flush does not replace an off-node backup. See [production deployment](../operations/production-deployment.md) and the [security model](../operations/security-model.md).
+
+### `trajectdb healthcheck` & `trajectdb flush`
+
+Purpose-built standalone-binary HTTP/HTTPS/mTLS utilities designed for minimal container images where `curl`, `wget`, and `bash` are absent.
+
+| Command | Flags | Defaults | Environment Variables |
+| :--- | :--- | :--- | :--- |
+| `healthcheck` | `--url`, `--ca-cert`, `--client-cert`, `--client-key`, `--timeout-secs` | `--url http://127.0.0.1:8081/healthz`, `--timeout-secs 3` | `TRAJECTDB_HEALTH_URL` |
+| `flush` | `--url`, `--ca-cert`, `--client-cert`, `--client-key`, `--api-key-file`, `--timeout-secs` | `--url http://127.0.0.1:4318/api/v1/admin/flush`, `--timeout-secs 30` | `TRAJECTDB_FLUSH_URL`, `TRAJECTDB_API_KEYS_FILE`, `TRAJECTDB_API_KEY` |
+
+> When `--api-key-file` is passed to `flush`, TrajectDB automatically selects the first `admin`/`superuser`/`root` key (or falls back to the first key in the file) and sends it as `Authorization: Bearer <key>`.
+
+## `trajectdb quickstart`, `demo`, and `bench` {#local-evaluation}
+
+- **`trajectdb quickstart [--data DIR] [--bind ADDR] [--pg-bind ADDR] [--no-seed]`**: Loopback-only 1-command local server (defaults: `./trajectdb_quickstart`, `127.0.0.1:4318`, `127.0.0.1:5432`) that seeds an empty database with realistic multi-turn LLM/MCP traces, 35+ typed shredded attributes, eval scores, and a cognitive memory, then serves the Web Console (`/ui`), OTLP, ClickHouse HTTP, MCP, and PGwire. Respects `TRAJECTDB_NO_SEED=1`.
+- **`trajectdb demo [--data DIR] [--allow-existing]`**: Seeds 40 multi-turn coding agent traces across two experiments, RL signals, policy lineage, bi-temporal cognitive memories, robotics frames, and plan graphs into an empty directory (pass `--allow-existing` for a non-empty one), then runs and prints 14 analytical, ATQL, statistical diff, cache analysis, DPO mining, and integrity queries.
+- **`trajectdb bench [--traces N] [--turns M]`**: Runs an ephemeral benchmark (defaults: `--traces 200`, `--turns 20`) measuring hot-path WAL+DAG ingest throughput, Merkle-DAG deduplication ratio, Eval LSM upsert speed, vectorized SQL GROUP BY, 2,000-attribute shredded columnar query speed, BM25 + HNSW search, BLAKE3 scrub, and cold reopen recovery.
 
 ## Native Edge ownership {#edge}
 
@@ -136,6 +346,143 @@ An Edge file has a **256 MiB uncompressed snapshot limit** and **32 MiB WAL reco
 Applying a peer sync page writes one WAL record for each Merkle node it adds, including nodes whose spans arrive on a later page, so a later turn that extends a synced conversation still replays after a crash. Readers from before this record type refuse such a WAL instead of skipping it. Before downgrading, open the file with the current binary and run a checkpoint.
 
 The native C and C++ open calls use a 4 MiB initial checkpoint interval when the threshold argument is zero. With automatic checkpoints enabled, the interval grows to at least one quarter of the estimated snapshot size once the estimate reaches 4 MiB. A zero interval set later via `configure_wal` disables automatic checkpoints. Use `wal_sync` or flush the WAL to request disk sync. Acknowledgment with buffered writes alone does not guarantee power-loss durability.
+
+## Production CLI Recipes {#recipes}
+
+### 1. Hardened Single-Node Production Server (All Protocols + TLS + RBAC + S3)
+
+<!-- illustrative -->
+```bash
+export AWS_ACCESS_KEY_ID="..."
+export AWS_SECRET_ACCESS_KEY="..."
+
+trajectdb serve \
+  --data /var/lib/trajectdb \
+  --node-id trajectdb-prod-0 \
+  --bind 0.0.0.0:4318 \
+  --health-bind 0.0.0.0:8081 \
+  --clickhouse-tcp-port 9440 \
+  --pg-bind 0.0.0.0:5432 \
+  --grpc-bind 0.0.0.0:4317 \
+  --workers 32 \
+  --tls-cert /etc/trajectdb/tls/server.crt \
+  --tls-key /etc/trajectdb/tls/server.key \
+  --api-keys-file /etc/trajectdb/secrets/api_keys.txt \
+  --audit-log-path /var/log/trajectdb/audit.jsonl \
+  --object-store s3://my-org-telemetry/prod \
+  --s3-region us-east-1 \
+  --block-cache-mb 4096 \
+  --max-query-ms 30000 \
+  --max-query-memory-mb 2048 \
+  --rate-limit-rps 5000 \
+  --drain-secs 15
+```
+
+### 2. Stateless S3 Node (No Persistent Volume) + Separate Compactor
+
+<!-- illustrative -->
+```bash
+# Stateless ingest/query pod (auto-scales horizontally)
+trajectdb serve \
+  --bind 0.0.0.0:4318 \
+  --health-bind 0.0.0.0:8081 \
+  --clickhouse-tcp-port 9440 \
+  --tls-cert /etc/tls/tls.crt --tls-key /etc/tls/tls.key \
+  --api-keys-file /etc/secrets/api_keys.txt \
+  --stateless-s3 \
+  --stateless-s3-durability sync \
+  --stateless-s3-snapshot-every 64 \
+  --object-store s3://my-org-telemetry/stateless-prod
+
+# Background stateless compactor worker
+trajectdb compactor \
+  --object-store s3://my-org-telemetry/stateless-prod \
+  --interval-secs 30 \
+  --gc-grace-secs 3600 \
+  --keep-manifests 32 \
+  --health-bind 0.0.0.0:8081
+```
+
+The stateless pod still uses local scratch space for its temporary WAL and evaluation store. See [durability](../architecture/durability.md).
+
+### 3. CI/CD Schema Migration & Disaster Recovery Pipeline
+
+<!-- illustrative -->
+```bash
+# 1. Fail CI if an already-applied migration file was mutated
+trajectdb migrate validate --dir ./migrations --url https://db.internal:4318 --api-key-file "$ADMIN_KEY_FILE"
+
+# 2. Preview pending DDL changes
+trajectdb migrate plan --dir ./migrations --url https://db.internal:4318 --api-key-file "$ADMIN_KEY_FILE"
+
+# 3. Apply pending migrations idempotently
+trajectdb migrate up --dir ./migrations --url https://db.internal:4318 --api-key-file "$ADMIN_KEY_FILE"
+
+# 4. Take an atomic BLAKE3 snapshot on the server, verify it there, and run doctor diagnostics
+trajectdb backup --url https://db.internal:4318 --out pre-release --api-key-file "$ADMIN_KEY_FILE"
+trajectdb verify-backup --backup /var/lib/trajectdb/backups/pre-release  # on the server, using the printed backup_dir
+trajectdb doctor --url https://db.internal:4318 --api-key-file "$ADMIN_KEY_FILE"
+```
+
+### 4. Kubernetes Distroless Probes & `preStop` Hook
+
+<!-- illustrative -->
+```yaml
+livenessProbe:
+  exec:
+    command: ["trajectdb", "healthcheck", "--url", "http://127.0.0.1:8081/healthz"]
+readinessProbe:
+  exec:
+    command: ["trajectdb", "healthcheck", "--url", "http://127.0.0.1:8081/readyz"]
+lifecycle:
+  preStop:
+    exec:
+      command:
+        - trajectdb
+        - flush
+        - --url
+        - https://127.0.0.1:4318/api/v1/admin/flush
+        - --ca-cert
+        - /etc/tls/ca.crt
+        - --api-key-file
+        - /etc/secrets/api_keys.txt
+```
+
+### 5. Compliance Verification & Geo/Spill CLI Flags
+
+<!-- illustrative -->
+```bash
+# Run offline verification of a Post-Quantum signed ComplianceEvidenceBundle (11-engine POST + ML-DSA-65 + Ed25519)
+trajectdb verify-compliance --bundle ./compliance_bundle.json --public-key ./attestation_pk.json
+
+# Start a shard with startup fail-closed 11-engine Crypto POST and regional geo-residency identity
+trajectdb serve --data ./data --region-id eu-west-1 --run-crypto-post
+
+# Start a loopback coordinator with a bounded spill budget (KMS-encrypted when a keyring is set) and cost-based broadcast join threshold
+trajectdb coordinator --bind 127.0.0.1:4318 --shards http://shard0:4318,http://shard1:4318 \
+  --coordinator-memory-limit-mb 256 --broadcast-join-threshold-mb 32
+```
+
+### 6. TrajectDB Edge CLI (`trajectdb-edge`, Zero Dependencies, `.tedge.wal` & Merkle Sync)
+
+Build the ultra-compact edge binary (Browser WASM, plus native CLI & Swift 6 / Android JNI / C++20 / ROS 2 SDKs) for mobile, Raspberry Pi, robotics, and local-AI apps with crash-safe `.tedge.wal` micro-WAL durability (`EDGE_VERSION=2`), XChaCha20-Poly1305 encryption, and bidirectional BLAKE3 Prolly-Tree delta sync (`POST /api/v1/edge/sync`):
+
+<!-- illustrative -->
+```bash
+# Build minimal zero-dependency CLI + C-ABI / WASM libraries (or use scripts/build_edge_targets.sh)
+cargo build --locked --profile edge --no-default-features --features edge --lib --bin trajectdb-edge
+cargo build --locked --profile edge --target wasm32-unknown-unknown --no-default-features --features edge --lib
+
+# Edge CLI subcommands (atomic `.tedge` snapshots + append-only `.tedge.wal` micro-WAL)
+trajectdb-edge open --wal ./agent.tedge
+trajectdb-edge ingest-ndjson --wal ./agent.tedge ./spans.ndjson
+trajectdb-edge checkpoint ./agent.tedge
+trajectdb-edge query ./agent.tedge "SELECT model, COUNT(*), AVG(latency_ms) FROM spans GROUP BY model"
+trajectdb-edge sync-manifest ./agent.tedge
+trajectdb-edge export-ndjson ./agent.tedge ./sync_spans.ndjson
+trajectdb-edge stats ./agent.tedge
+trajectdb-edge benchmark 50 1000 128
+```
 
 ## Limits
 

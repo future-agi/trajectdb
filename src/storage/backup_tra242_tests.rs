@@ -3,7 +3,8 @@
 //! span ingest, a score write, a custom-table `INSERT` and a custom-table `SELECT` all
 //! return. The copy holds no engine, custom-table or materialized-view lock. Ordering is
 //! asserted against the manifest; the timeouts only turn a regression into a failure
-//! instead of a hang.
+//! instead of a hang. A copy that fails after capture publishes no manifest, removes
+//! its `.backup-pins-*` directory, and leaves a retry into a fresh directory working.
 use super::*;
 use crate::model::eval::EvalScore;
 use crate::model::ids::{SpanId, TraceId};
@@ -24,6 +25,15 @@ fn span() -> Span {
         name: "tra242".into(),
         ..Span::default()
     }
+}
+
+/// Online-backup pin directories present in the data directory.
+fn pin_dirs(data: &Path) -> usize {
+    fs::read_dir(data)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .filter(|name| name.to_string_lossy().starts_with(".backup-pins-"))
+        .count()
 }
 
 #[test]
@@ -108,6 +118,63 @@ fn tra242_writes_and_reads_return_while_the_online_copy_is_in_progress() {
     assert_eq!(count(&db, "SELECT count() FROM spans"), Some(3));
     assert_eq!(count(&db, "SELECT count() FROM scores"), Some(1));
     drop(copy);
+    drop(db);
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn tra242_failed_copy_releases_pins() {
+    let root =
+        std::env::temp_dir().join(format!("tra242-failed-{}", SpanId::new_random().to_hex()));
+    let data = root.join("db");
+    let backup = root.join("backup");
+    let db = TrajectDb::open_path(&data).unwrap();
+    db.ingest_spans(vec![span(), span()]).unwrap();
+    db.flush().unwrap();
+    db.query("CREATE TABLE t (id Int64) ENGINE = MergeTree ORDER BY id")
+        .unwrap();
+    db.query("INSERT INTO t VALUES (1)").unwrap();
+    db.custom_tables().flush_table("t").unwrap();
+    // No catalog lists the data root, so this part is captured and pinned. It
+    // sorts after every store directory and is the last file the copy publishes.
+    fs::write(data.join("zzz.tseg"), b"final part").unwrap();
+    assert_eq!(pin_dirs(&data), 0);
+
+    // The hook runs after the first file is published: capture has succeeded and
+    // the snapshot is pinned. A directory at the last file's destination makes
+    // publishing that file fail.
+    let blocker = backup.join("zzz.tseg");
+    let (pinned_tx, pinned) = mpsc::channel();
+    let (hook_data, hook_blocker) = (data.clone(), blocker.clone());
+    COPY_PAUSE.set(Some(Box::new(move || {
+        pinned_tx.send(pin_dirs(&hook_data)).unwrap();
+        fs::create_dir(&hook_blocker).unwrap();
+    })));
+    let err = db
+        .backup_to(&backup)
+        .expect_err("publishing the last file over a directory must fail the copy");
+    assert!(matches!(&err, DbError::Io(_)), "{err}");
+    assert_eq!(
+        pinned.try_recv(),
+        Ok(1),
+        "the copy must run from one pin directory"
+    );
+    assert!(blocker.is_dir(), "the failure must come from the blocked file");
+    assert!(!backup.join("zzz.tseg.restore.tmp").exists());
+
+    // Nothing is published and the pins are released.
+    assert!(!backup.join("BACKUP_MANIFEST.json").exists());
+    assert!(!backup.join("BACKUP_MANIFEST.json.tmp").exists());
+    assert!(verify_backup(&backup).is_err());
+    assert_eq!(pin_dirs(&data), 0, "a failed copy must remove its pins");
+
+    // A retry into a fresh directory captures the same files and verifies.
+    let retry = root.join("retry");
+    let report = db.backup_to(&retry).unwrap();
+    assert!(report.files_copied > 0);
+    assert!(retry.join("zzz.tseg").is_file());
+    verify_backup(&retry).unwrap();
+    assert_eq!(pin_dirs(&data), 0);
     drop(db);
     let _ = fs::remove_dir_all(root);
 }

@@ -4,7 +4,7 @@
 >
 > [Archived scorecard and hardware](https://github.com/future-agi/trajectdb/blob/main/benchmarks/ann/SCORECARD_COHERE_1M_GCP.md) · [Report dates and source revisions](results-summary.md)
 >
-> TrajectDB and LanceDB ran embedded. Qdrant ran on the same host via gRPC. Vector measurements used a warmed index. The separate SQL run checked that the result cache had no hits.
+> The scorecard reports TrajectDB only. The index measurements call the embedded Rust index in process with a warmed cache. The separate SQL run checked that the result cache had no hits.
 
 ## Interpret the result
 
@@ -19,7 +19,7 @@ From the repository root, inspect the input, output and cache options before all
 python3 benchmarks/ann/run_ann_bench.py --help
 ```
 
-The [Cohere runner](https://github.com/future-agi/trajectdb/blob/main/examples/vectordbbench_cohere_1m.rs) covers TrajectDB. The archived external harnesses are missing. The local ANN harness is a separate workload.
+The [Cohere runner](https://github.com/future-agi/trajectdb/blob/main/examples/vectordbbench_cohere_1m.rs) covers TrajectDB. The repository has no harness for other engines on this dataset, so the scorecard makes no cross-engine comparison. The local ANN harness is a separate workload.
 
 ## Limits
 
@@ -27,4 +27,4 @@ The report does not pin every implementation or environment detail. Retain raw t
 
 ## Not supported
 
-The historical comparison does not predict latency on other hardware.
+The historical measurement does not predict latency on other hardware.

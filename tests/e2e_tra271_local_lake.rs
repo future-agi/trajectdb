@@ -1,10 +1,11 @@
 //! Exercise the shipped SQL clients, REST and MCP using a temporary local lake and a
-//! loopback S3-compatible endpoint.
+//! loopback S3-compatible endpoint, over plain HTTP and over HTTPS.
+use rcgen::{BasicConstraints, CertificateParams, IsCa, KeyPair};
 use std::{
     fs,
     io::{Read, Write},
     net::TcpListener,
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::{Child, Command, Output, Stdio},
     sync::{
         Arc,
@@ -14,12 +15,15 @@ use std::{
     time::{Duration, Instant},
 };
 use trajectdb::{
-    SpanId,
+    MaybeTlsStream, SpanId, TlsServerConfig,
     codec::{
         arrow_parquet::write_zstd_parquet_file,
         json::{self, JsonValue},
     },
-    storage::iceberg::export_iceberg_v2_local,
+    storage::{
+        external_lake::{ExternalAccessPolicy, ExternalScheme},
+        iceberg::export_iceberg_v2_local,
+    },
 };
 
 struct Fixture(PathBuf);
@@ -409,9 +413,51 @@ fn local_query_and_shell_flags_override_environment() {
     rejected(missing, "existing directory");
 }
 
+/// With a root configured, `..` cannot climb out of it through the binary, whether the
+/// path is absolute, relative or behind a bucket alias. The target is a readable copy of
+/// the same file, so only the traversal check can refuse it.
+#[test]
+fn dot_dot_traversal_out_of_a_lake_root_is_refused() {
+    let f = Fixture::new();
+    fs::copy(f.0.join("lake/evals.parquet"), f.0.join("outside.parquet")).unwrap();
+    let lake = f.0.join("lake");
+    for path in [
+        format!("{}/../outside.parquet", lake.display()),
+        format!("{}/../lake/evals.parquet", lake.display()),
+        "../outside.parquet".to_string(),
+        "./../outside.parquet".to_string(),
+    ] {
+        let sql = format!("SELECT count(*) FROM parquet('{path}')");
+        rejected(f.query(&sql, true), "cannot contain '..' traversal");
+    }
+    let alias = f
+        .cli("query")
+        .env(
+            "TRAJECTDB_LAKE_MOUNTS",
+            format!("s3://eval-bucket=file://{}", lake.display()),
+        )
+        .args([
+            "--format",
+            "json",
+            "SELECT count(*) FROM parquet('s3://eval-bucket/../outside.parquet')",
+        ])
+        .output()
+        .unwrap();
+    rejected(alias, "cannot contain '..' traversal");
+    // The same root still serves the file inside it.
+    check_three(f.query(
+        &format!(
+            "SELECT count(*) FROM parquet('{}')",
+            lake.join("evals.parquet").display()
+        ),
+        true,
+    ));
+}
+
 /// Loopback path-style S3 endpoint holding one object in one bucket. It serves HEAD,
 /// ranged and full GET and ListObjectsV2, and counts object reads so a test can prove
-/// the scan went through the mounted object store rather than a local alias.
+/// the scan went through the mounted object store rather than a local alias. With a
+/// server TLS config it serves HTTPS instead of plain HTTP.
 struct MockS3 {
     addr: String,
     reads: Arc<AtomicUsize>,
@@ -421,6 +467,28 @@ struct MockS3 {
 
 impl MockS3 {
     fn start(bucket: &'static str, key: &'static str, object: Vec<u8>) -> Self {
+        Self::serve(bucket, key, object, None)
+    }
+
+    fn start_tls(
+        bucket: &'static str,
+        key: &'static str,
+        object: Vec<u8>,
+        tls: TlsServerConfig,
+    ) -> Self {
+        Self::serve(bucket, key, object, Some(tls))
+    }
+
+    fn port(&self) -> &str {
+        self.addr.rsplit_once(':').unwrap().1
+    }
+
+    fn serve(
+        bucket: &'static str,
+        key: &'static str,
+        object: Vec<u8>,
+        tls: Option<TlsServerConfig>,
+    ) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap().to_string();
         listener.set_nonblocking(true).unwrap();
@@ -429,22 +497,37 @@ impl MockS3 {
         let (reads_bg, stop_bg) = (Arc::clone(&reads), Arc::clone(&stop));
         let worker = thread::spawn(move || {
             while !stop_bg.load(Ordering::Acquire) {
-                let mut conn = match listener.accept() {
-                    Ok((conn, _)) => conn,
+                let tcp = match listener.accept() {
+                    Ok((tcp, _)) => tcp,
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                         thread::sleep(Duration::from_millis(5));
                         continue;
                     }
                     Err(_) => break,
                 };
-                let _ = conn.set_nonblocking(false);
+                let _ = tcp.set_nonblocking(false);
+                let mut conn = match &tls {
+                    // A client that does not trust the certificate aborts the handshake.
+                    Some(tls) => match tls.accept(tcp) {
+                        Ok(conn) => conn,
+                        Err(_) => continue,
+                    },
+                    None => MaybeTlsStream::Plain(tcp),
+                };
                 let _ = conn.set_read_timeout(Some(Duration::from_secs(2)));
-                let mut buf = vec![0u8; 16 * 1024];
-                let n = conn.read(&mut buf).unwrap_or(0);
-                if n == 0 {
+                // Read the whole request head, which TLS can deliver over several reads.
+                let mut head = Vec::new();
+                let mut buf = [0u8; 4096];
+                while !head.windows(4).any(|w| w == b"\r\n\r\n") && head.len() < 64 * 1024 {
+                    match conn.read(&mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => head.extend_from_slice(&buf[..n]),
+                    }
+                }
+                if head.is_empty() {
                     continue;
                 }
-                let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+                let req = String::from_utf8_lossy(&head).into_owned();
                 let mut request_line = req.lines().next().unwrap_or("").split_whitespace();
                 let method = request_line.next().unwrap_or("").to_string();
                 let target = request_line.next().unwrap_or("/").to_string();
@@ -620,4 +703,139 @@ fn remote_s3_mount_reads_through_the_object_store_path() {
         .output()
         .unwrap();
     rejected(dup, "duplicate lake mount");
+}
+
+/// A throwaway CA and a `localhost` server certificate signed by it. The CA is written
+/// to disk so a mount can be told to trust it.
+struct TestCa {
+    ca_path: PathBuf,
+    server: TlsServerConfig,
+}
+
+impl TestCa {
+    fn new(dir: &Path) -> Self {
+        let mut ca_params = CertificateParams::new(Vec::<String>::new()).unwrap();
+        ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        let ca_key = KeyPair::generate().unwrap();
+        let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+        let server_key = KeyPair::generate().unwrap();
+        let server_cert = CertificateParams::new(vec!["localhost".to_string()])
+            .unwrap()
+            .signed_by(&server_key, &ca_cert, &ca_key)
+            .unwrap();
+        let ca_path = dir.join("lake-ca.pem");
+        fs::write(&ca_path, ca_cert.pem()).unwrap();
+        let server = TlsServerConfig::from_pem_bytes(
+            server_cert.pem().as_bytes(),
+            server_key.serialize_pem().as_bytes(),
+            None,
+        )
+        .unwrap();
+        Self { ca_path, server }
+    }
+}
+
+/// An HTTPS S3 mount from the binary reads over TLS when `TRAJECTDB_S3_CA_CERT` names the
+/// endpoint's CA. Before mounts built a TLS client, every HTTPS request was refused.
+/// Without that CA the endpoint is not trusted and nothing is read.
+#[test]
+fn https_s3_mount_reads_over_tls_with_the_configured_ca() {
+    let f = Fixture::new();
+    let TestCa { ca_path, server } = TestCa::new(&f.0);
+    let object = fs::read(f.0.join("lake/evals.parquet")).unwrap();
+    let s3 = MockS3::start_tls("eval-bucket", "evals.parquet", object, server);
+    let mount = format!("s3://eval-bucket=https://localhost:{}", s3.port());
+    let sql = "SELECT count(*) FROM parquet('s3://eval-bucket/evals.parquet')";
+    let query = |trust: Option<&Path>| {
+        let mut cmd = f.cli("query");
+        cmd.env("AWS_ACCESS_KEY_ID", "test")
+            .env("AWS_SECRET_ACCESS_KEY", "secret");
+        if let Some(pem) = trust {
+            cmd.env("TRAJECTDB_S3_CA_CERT", pem);
+        }
+        cmd.arg("--lake-mount")
+            .arg(&mount)
+            .args(["--format", "json", sql])
+            .output()
+            .unwrap()
+    };
+    let untrusted = query(None);
+    assert!(
+        !untrusted.status.success(),
+        "an endpoint signed by an untrusted CA must not be read: {}",
+        String::from_utf8_lossy(&untrusted.stdout)
+    );
+    assert_eq!(s3.reads.load(Ordering::Relaxed), 0);
+    check_three(query(Some(ca_path.as_path())));
+    assert!(
+        s3.reads.load(Ordering::Relaxed) > 0,
+        "the scan must read the object from the HTTPS endpoint"
+    );
+}
+
+/// Each documented `--lake-mount` form parses into a mount for that bucket only, and
+/// malformed forms are refused. An HTTPS mount reads through the TLS client it builds.
+#[test]
+fn lake_mount_specs_parse_and_https_mounts_read() {
+    let f = Fixture::new();
+    let TestCa { ca_path, server } = TestCa::new(&f.0);
+    let ca = Some(ca_path.as_path());
+    let mount = |spec: &str| ExternalAccessPolicy::fail_closed().mount_cli_spec_with_ca(spec, ca);
+    for (spec, scheme) in [
+        (
+            "s3://eval-bucket=https://localhost:9443?region=eu-west-1",
+            ExternalScheme::S3,
+        ),
+        ("s3a://eval-bucket=http://127.0.0.1:9000", ExternalScheme::S3),
+        ("gs://eval-bucket=https://localhost:9443", ExternalScheme::Gs),
+        ("gs://eval-bucket=http://127.0.0.1:9000", ExternalScheme::Gs),
+    ] {
+        let policy = mount(spec).unwrap_or_else(|e| panic!("{spec}: {e:?}"));
+        assert!(
+            policy.resolve_object_store(scheme, "eval-bucket").is_ok(),
+            "{spec}"
+        );
+        assert!(
+            policy.resolve_object_store(scheme, "other-bucket").is_err(),
+            "{spec}"
+        );
+    }
+    for spec in [
+        "eval-bucket",
+        "ftp://eval-bucket",
+        "s3://eval-bucket=ftp://127.0.0.1:1",
+        "s3://eval-bucket=https://",
+        "s3://eval-bucket=https://localhost:not-a-port",
+        "s3://eval-bucket=file://relative/dir",
+        "gs://eval-bucket=ftp://127.0.0.1:1",
+        "s3://169.254.169.254",
+    ] {
+        assert!(mount(spec).is_err(), "{spec} must be refused");
+    }
+    let twice = mount("s3://eval-bucket=http://127.0.0.1:9000")
+        .unwrap()
+        .mount_cli_spec_with_ca("s3://eval-bucket=https://localhost:9443", ca);
+    assert!(twice.is_err(), "a bucket can be mounted once");
+    // A CA file that cannot be read fails the HTTPS mount; it does not fall back.
+    let missing = f.0.join("missing-ca.pem");
+    assert!(
+        ExternalAccessPolicy::fail_closed()
+            .mount_cli_spec_with_ca(
+                "s3://eval-bucket=https://localhost:9443",
+                Some(missing.as_path())
+            )
+            .is_err()
+    );
+
+    let object = fs::read(f.0.join("lake/evals.parquet")).unwrap();
+    let s3 = MockS3::start_tls("eval-bucket", "evals.parquet", object.clone(), server);
+    let store = mount(&format!("s3://eval-bucket=https://localhost:{}", s3.port()))
+        .unwrap()
+        .resolve_object_store(ExternalScheme::S3, "eval-bucket")
+        .unwrap()
+        .store;
+    let read = trajectdb::storage::object_store::ObjectStore::get(&*store, "evals.parquet")
+        .unwrap_or_else(|e| panic!("HTTPS read through the mount: {e:?}"));
+    assert_eq!(read, object);
+    assert!(s3.reads.load(Ordering::Relaxed) > 0);
 }

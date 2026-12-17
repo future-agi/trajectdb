@@ -16,6 +16,8 @@ pub use voice::{
     VoiceTurn, WordTimestamp,
 };
 
+pub(crate) use stream::analyze_pcm16_with_peak;
+
 use std::collections::BTreeMap;
 
 use crate::codec::json::{self, JsonValue};

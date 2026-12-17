@@ -315,7 +315,7 @@ class TrajectEdge private constructor(
         }
     }
 
-    /** Derive a 256-bit key via 100,000 rounds of salted BLAKE3 KDF (`salt.size >= 8`). */
+    /** Derive a 256-bit key via PBKDF2-HMAC-SHA256 with 600,000 iterations (`salt.size >= 16`). */
     fun setEncryptionPassphrase(passphrase: String, salt: ByteArray) {
         val rc = nativeSetEncryptionPassphrase(requireHandle(), passphrase, salt)
         if (rc != 0) {

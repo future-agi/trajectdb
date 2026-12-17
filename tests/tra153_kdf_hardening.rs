@@ -6,8 +6,9 @@
 //! 3. `AppleKeychainKmsProvider::new_portable` and `new_portable_persisted` use
 //!    `PBKDF2-HMAC-SHA256 >= 600,000` rounds with random 16-byte salts, persist KDF metadata
 //!    (`TAKC2`), reject cross-install unwrap, and upgrade legacy pre-fix persisted files on open.
-//! 4. Edge `set_encryption_passphrase` and `traject_edge_set_encryption_passphrase` use
-//!    `PBKDF2-HMAC-SHA256` (`DEFAULT_KDF_ROUNDS >= 600,000`, `MIN_KDF_SALT_LEN >= 16`).
+//! 4. Edge `set_encryption_passphrase`, `traject_edge_set_encryption_passphrase` and the
+//!    flight-recorder `EdgeEncryptionKey::from_passphrase` use `PBKDF2-HMAC-SHA256` with at least
+//!    600,000 rounds (lower requests are raised to it) and `MIN_KDF_SALT_LEN >= 16`.
 //! 5. Legacy pre-fix `kms/envelopes.json` (fixed-salt HKDF, no `"kdf"` metadata) and legacy
 //!    `FROM SECRET` named keys still open and decrypt cleanly across restarts.
 
@@ -35,6 +36,7 @@ use trajectdb::crypto::xchacha20::{
     derive_edge_key_from_passphrase_legacy_blake3,
 };
 use trajectdb::edge::TrajectEdgeDb;
+use trajectdb::edge_flight_recorder::EdgeEncryptionKey;
 use trajectdb::engine::{DbConfig, TrajectDb};
 use trajectdb::model::ids::now_unix_nanos;
 use trajectdb::query::executor::NAMED_KEY_SECRET_KDF_ITERATIONS;
@@ -311,11 +313,28 @@ fn tra153_all_paths_enforce_minimum_kdf_parameters_and_edge_uses_pbkdf2() {
         assert!(MIN_KDF_SALT_LEN >= 16);
     }
 
-    // Edge derive_edge_key_from_passphrase must match standard RFC 2898 PBKDF2-HMAC-SHA256.
+    // Edge derive_edge_key_from_passphrase must match standard RFC 2898 PBKDF2-HMAC-SHA256 at
+    // the 600,000-round minimum. A caller cannot ask for fewer rounds: the old 1,000-round floor
+    // and a request one round short of the minimum both derive the minimum-round key.
     let salt16 = b"0123456789abcdef";
-    let k_edge = derive_edge_key_from_passphrase(b"edge-secret", salt16, 4096);
-    let k_std = pbkdf2_hmac_sha256(b"edge-secret", salt16, 4096);
-    assert_eq!(k_edge, k_std);
+    let k_std = pbkdf2_hmac_sha256(b"edge-secret", salt16, PBKDF2_SHA256_MIN_ITERATIONS);
+    assert_eq!(derive_edge_key_from_passphrase(b"edge-secret", salt16, 0), k_std);
+    for weak_rounds in [1_000, PBKDF2_SHA256_MIN_ITERATIONS - 1] {
+        assert_eq!(
+            derive_edge_key_from_passphrase(b"edge-secret", salt16, weak_rounds),
+            k_std,
+            "edge passphrase KDF must raise {weak_rounds} rounds to the 600,000-round minimum"
+        );
+    }
+
+    // Flight-recorder clip keys: EdgeEncryptionKey::from_passphrase applies the same minimum.
+    let clip_key = EdgeEncryptionKey::from_passphrase(b"edge-secret", salt16, 1_000).unwrap();
+    assert_eq!(
+        clip_key,
+        EdgeEncryptionKey::from_bytes(k_std),
+        "EdgeEncryptionKey::from_passphrase must not derive with fewer than 600,000 rounds"
+    );
+    assert!(EdgeEncryptionKey::from_passphrase(b"edge-secret", b"8bytes!!", 0).is_err());
 
     // Edge set_encryption_passphrase rejects < 16-byte salts (e.g. 8-byte salt) and accepts >= 16 bytes.
     let mut edb = TrajectEdgeDb::new();
@@ -327,6 +346,21 @@ fn tra153_all_paths_enforce_minimum_kdf_parameters_and_edge_uses_pbkdf2() {
     edb.set_encryption_passphrase("strong-passphrase", salt16)
         .expect("edge set_encryption_passphrase must succeed with 16-byte salt");
     assert!(edb.is_encrypted());
+
+    // The key set_encryption_passphrase activates (also reached through the C ABI
+    // traject_edge_set_encryption_passphrase and the JNI wrapper) is the 600,000-round
+    // PBKDF2 key: the saved file opens with it and not with a 4,096-round key.
+    let dir = temp_dir("edge-min-rounds");
+    let path = dir.join("passphrase.tedge");
+    edb.save_snapshot(&path).unwrap();
+    let set_key = pbkdf2_hmac_sha256(b"strong-passphrase", salt16, PBKDF2_SHA256_MIN_ITERATIONS);
+    let reopened = TrajectEdgeDb::open_encrypted(&path, set_key)
+        .expect("set_encryption_passphrase must derive with 600,000 PBKDF2 rounds");
+    assert!(reopened.is_encrypted());
+    let weak_key = pbkdf2_hmac_sha256(b"strong-passphrase", salt16, 4_096);
+    assert!(TrajectEdgeDb::open_encrypted(&path, weak_key).is_err());
+    drop(reopened);
+    let _ = fs::remove_dir_all(&dir);
 }
 
 /// Documented migration path for edge files encrypted with a passphrase by a build that used
@@ -343,8 +377,21 @@ fn tra153_legacy_blake3_edge_passphrase_file_reopens_and_rekeys_to_pbkdf2() {
     old.save_snapshot(&path).unwrap();
     drop(old);
 
-    let pbkdf2_same_inputs = derive_edge_key_from_passphrase(b"old-pass", legacy_salt, 4096);
+    let pbkdf2_same_inputs =
+        derive_edge_key_from_passphrase(b"old-pass", legacy_salt, DEFAULT_KDF_ROUNDS);
     assert!(TrajectEdgeDb::open_encrypted(&path, pbkdf2_same_inputs).is_err());
+
+    // The legacy helper keeps the old 1,000-round floor, not the new 600,000-round PBKDF2
+    // minimum, so a file sealed with an explicit low round count still re-derives.
+    let legacy_1k = derive_edge_key_from_passphrase_legacy_blake3(b"old-pass", legacy_salt, 1_000);
+    assert_eq!(
+        derive_edge_key_from_passphrase_legacy_blake3(b"old-pass", legacy_salt, 1),
+        legacy_1k
+    );
+    assert_ne!(
+        derive_edge_key_from_passphrase_legacy_blake3(b"old-pass", legacy_salt, 2_000),
+        legacy_1k
+    );
 
     let mut reopened = TrajectEdgeDb::open_encrypted(&path, legacy_key)
         .expect("legacy BLAKE3-derived key must still open pre-fix edge data");

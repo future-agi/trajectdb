@@ -339,9 +339,9 @@ fn pgwire_catalog_simple_query_smoke() {
     ];
     for (sql, expect_rows) in bi_queries {
         let (ok, rows) = pg_simple_query(&mut stream, sql);
-        assert!(ok, "BI PGwire introspection query failed: {sql}");
+        assert!(ok, "PGwire catalog smoke query failed: {sql}");
         if expect_rows {
-            assert!(rows >= 1, "BI PGwire query returned 0 rows: {sql}");
+            assert!(rows >= 1, "PGwire catalog smoke query returned 0 rows: {sql}");
         }
     }
     drop(stream);

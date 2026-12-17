@@ -1,4 +1,4 @@
-//! `TRA-13` standalone E2E tests (using ONLY shipped binaries and APIs present on the pre-fix baseline):
+//! `TRA-13` standalone E2E tests (shipped binaries and public library APIs):
 //! 1. Single-node 33,000+ spans with `project_id='P'` + same-tenant live v1 (no `project_id`) AND
 //!    live tombstone v2 (`project_id='P'`) both flushed to separate on-disk segments BEFORE
 //!    `OPTIMIZE TABLE spans FINAL` -> count == 0 before AND after `OPTIMIZE TABLE spans FINAL`.
@@ -11,7 +11,11 @@
 //!    snapshot install AND subsequent `tb` higher-version tombstones.
 //! 5. Live shard rebalance -> migrating traces containing same-id `ta` + `tb` spans onto a new
 //!    shard preserves RLS stamps on the target shard so neither row collapses and subsequent `tb`
-//!    tombstones cannot delete `ta`'s row.
+//!    tombstones cannot delete `ta`'s row, while they do delete `tb`'s own migrated rows.
+//!
+//! Each scenario runs with `user_id` RLS policies (a top-level span field). The in-process
+//! scenarios (1, 3, 4) also run with `org_id` and `tenant_id` policies, and the spawned-binary
+//! scenarios (2, 5) also run with `org_id` policies (`org_id` / `tenant_id` are span attributes).
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
@@ -145,12 +149,16 @@ fn wait_until<F: FnMut() -> bool>(timeout: Duration, desc: &str, mut f: F) {
     panic!("timed out waiting for {desc}");
 }
 
+/// Build a span whose RLS policy column `scope_col` holds `scope_val`. `user_id` is a top-level
+/// span field; a top-level `org_id` / `tenant_id` is promoted into `attributes` by
+/// `Span::from_json`.
 #[allow(clippy::too_many_arguments)]
-fn make_span_with_user(
+fn make_span_scoped(
     tid_hex: &str,
     sid_hex: &str,
     name: &str,
-    user_id: &str,
+    scope_col: &str,
+    scope_val: &str,
     ns: u64,
     proj: Option<&str>,
     ver: Option<i64>,
@@ -170,7 +178,7 @@ fn make_span_with_user(
     obj.insert("trace_id".into(), JsonValue::String(tid_hex.into()));
     obj.insert("span_id".into(), JsonValue::String(sid_hex.into()));
     obj.insert("name".into(), JsonValue::String(name.into()));
-    obj.insert("user_id".into(), JsonValue::String(user_id.into()));
+    obj.insert(scope_col.into(), JsonValue::String(scope_val.into()));
     obj.insert("start_ns".into(), JsonValue::Int(ns as i64));
     obj.insert("end_ns".into(), JsonValue::Int((ns + 500) as i64));
     obj.insert("attributes".into(), JsonValue::Object(attrs));
@@ -179,12 +187,28 @@ fn make_span_with_user(
 
 #[test]
 fn test_tra13_optimize_final_33k_same_tenant_mixed_project_id_no_resurrection() {
-    let dir = make_temp_dir("tra13_opt_final_33k");
+    optimize_final_33k_case("user_id");
+}
+
+#[test]
+fn test_tra13_optimize_final_33k_same_tenant_mixed_project_id_no_resurrection_org_id_policy() {
+    optimize_final_33k_case("org_id");
+}
+
+#[test]
+fn test_tra13_optimize_final_33k_same_tenant_mixed_project_id_no_resurrection_tenant_id_policy() {
+    optimize_final_33k_case("tenant_id");
+}
+
+fn optimize_final_33k_case(col: &str) {
+    let dir = make_temp_dir(&format!("tra13_opt_final_33k_{col}"));
     let db = TrajectDb::open(DbConfig::new(&dir)).expect("open db");
     db.query("CREATE ROLE ta").unwrap();
     db.query("GRANT WRITE ON spans TO ta").unwrap();
-    db.query("CREATE POLICY ta_pol ON spans FOR ta USING (user_id = 'A')")
-        .unwrap();
+    db.query(&format!(
+        "CREATE POLICY ta_pol ON spans FOR ta USING ({col} = 'A')"
+    ))
+    .unwrap();
 
     // Ingest 33,000 `ta` spans with project_id='P' via `ingest_spans_as_role` (present on the
     // pre-fix baseline; appends without eager LWW deletion) so compaction splits across >32,768 rows
@@ -194,10 +218,11 @@ fn test_tra13_optimize_final_33k_same_tenant_mixed_project_id_no_resurrection() 
     for i in 0..33_000u64 {
         let tid_hex = format!("{:032x}", 0xD000_0000_0000_0000u128 + (i as u128) + 1);
         let sid_hex = format!("{:016x}", 0x1000_0000u64 + i + 1);
-        batch.push(make_span_with_user(
+        batch.push(make_span_scoped(
             &tid_hex,
             &sid_hex,
             &format!("bg_{i}"),
+            col,
             "A",
             base_ns + i * 1000,
             Some("P"),
@@ -218,10 +243,11 @@ fn test_tra13_optimize_final_33k_same_tenant_mixed_project_id_no_resurrection() 
     // project_id='P' into a separate segment — neither is eagerly deleted before OPTIMIZE FINAL.
     let target_tid = format!("{:032x}", 0xEEEE_0000_0000_0001u128);
     let target_sid = format!("{:016x}", 0xEEEE_0000_0000_0001u64);
-    let v1 = make_span_with_user(
+    let v1 = make_span_scoped(
         &target_tid,
         &target_sid,
         "target_should_stay_deleted",
+        col,
         "A",
         base_ns + 99_000_000,
         None,
@@ -231,10 +257,11 @@ fn test_tra13_optimize_final_33k_same_tenant_mixed_project_id_no_resurrection() 
     db.ingest_spans_as_role(vec![v1], Some("ta")).unwrap();
     db.flush().unwrap();
 
-    let v2 = make_span_with_user(
+    let v2 = make_span_scoped(
         &target_tid,
         &target_sid,
         "target_tombstone",
+        col,
         "A",
         base_ns + 99_001_000,
         Some("P"),
@@ -265,7 +292,7 @@ fn test_tra13_optimize_final_33k_same_tenant_mixed_project_id_no_resurrection() 
     assert_eq!(
         before.rows[0][0],
         JsonValue::Int(0),
-        "same-tenant v2 tombstone (project_id='P') MUST shadow v1 (no project_id) before OPTIMIZE FINAL"
+        "({col} policy) same-tenant v2 tombstone (project_id='P') MUST shadow v1 (no project_id) before OPTIMIZE FINAL"
     );
 
     db.query("OPTIMIZE TABLE spans FINAL").unwrap();
@@ -276,21 +303,30 @@ fn test_tra13_optimize_final_33k_same_tenant_mixed_project_id_no_resurrection() 
     assert_eq!(
         after.rows[0][0],
         JsonValue::Int(0),
-        "deleted target row MUST NOT resurrect after OPTIMIZE TABLE spans FINAL"
+        "({col} policy) deleted target row MUST NOT resurrect after OPTIMIZE TABLE spans FINAL"
     );
     let live_total = db.query("SELECT count() FROM spans").unwrap();
     assert_eq!(
         live_total.rows[0][0],
         JsonValue::Int(33_000),
-        "all 33,000 live background spans MUST survive OPTIMIZE TABLE spans FINAL"
+        "({col} policy) all 33,000 live background spans MUST survive OPTIMIZE TABLE spans FINAL"
     );
     let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn test_tra13_coordinator_multiraft_cross_tenant_lww_isolation_all_replicas() {
+    coordinator_multiraft_case("user_id");
+}
+
+#[test]
+fn test_tra13_coordinator_multiraft_cross_tenant_lww_isolation_all_replicas_org_id_policy() {
+    coordinator_multiraft_case("org_id");
+}
+
+fn coordinator_multiraft_case(col: &str) {
     let bin = env!("CARGO_BIN_EXE_trajectdb");
-    let dir = make_temp_dir("tra13_mr_rls");
+    let dir = make_temp_dir(&format!("tra13_mr_rls_{col}"));
 
     let http_ports = [free_port(), free_port(), free_port()];
     let raft_ports = [free_port(), free_port(), free_port()];
@@ -310,8 +346,8 @@ fn test_tra13_coordinator_multiraft_cross_tenant_lww_isolation_all_replicas() {
         format!(
             r#"[
   {{"role":"admin","api_key":"{admin_key}","is_admin":true,"can_write":true}},
-  {{"role":"ta","api_key":"{ta_key}","is_admin":false,"can_write":true,"tenant_scopes":{{"user_id":["A"]}}}},
-  {{"role":"tb","api_key":"{tb_key}","is_admin":false,"can_write":true,"tenant_scopes":{{"user_id":["B"]}}}}
+  {{"role":"ta","api_key":"{ta_key}","is_admin":false,"can_write":true,"tenant_scopes":{{"{col}":["A"]}}}},
+  {{"role":"tb","api_key":"{tb_key}","is_admin":false,"can_write":true,"tenant_scopes":{{"{col}":["B"]}}}}
 ]"#
         ),
     )
@@ -407,11 +443,11 @@ fn test_tra13_coordinator_multiraft_cross_tenant_lww_isolation_all_replicas() {
     let tb_auth = format!("Bearer {tb_key}");
 
     for pol_sql in [
-        "CREATE POLICY ta_pol ON spans FOR ta USING (user_id = 'A')",
-        "CREATE POLICY tb_pol ON spans FOR tb USING (user_id = 'B')",
+        format!("CREATE POLICY ta_pol ON spans FOR ta USING ({col} = 'A')"),
+        format!("CREATE POLICY tb_pol ON spans FOR tb USING ({col} = 'B')"),
     ] {
         let mut m = BTreeMap::new();
-        m.insert("query".into(), JsonValue::String(pol_sql.into()));
+        m.insert("query".into(), JsonValue::String(pol_sql));
         let (st, resp) = http_req(
             &coord_addr,
             "POST",
@@ -428,7 +464,7 @@ fn test_tra13_coordinator_multiraft_cross_tenant_lww_isolation_all_replicas() {
     let t0 = 1_760_000_000_000_000_000u64;
 
     let span_a = format!(
-        r#"[{{"trace_id":"{tid}","span_id":"{sid}","name":"a_secret_row","user_id":"A","start_ns":{t0},"end_ns":{},"attributes":{{"_version":1}}}}]"#,
+        r#"[{{"trace_id":"{tid}","span_id":"{sid}","name":"a_secret_row","{col}":"A","start_ns":{t0},"end_ns":{},"attributes":{{"_version":1}}}}]"#,
         t0 + 1000
     );
     let (st_a, resp_a) = http_req(
@@ -442,7 +478,7 @@ fn test_tra13_coordinator_multiraft_cross_tenant_lww_isolation_all_replicas() {
     assert!(st_a == 200 || st_a == 201, "tenant A ingest failed ({st_a}): {resp_a}");
 
     let tomb_b = format!(
-        r#"[{{"trace_id":"{tid}","span_id":"{sid}","name":"b_attack_tomb","user_id":"B","start_ns":{},"end_ns":{},"attributes":{{"_version":99,"is_deleted":true}}}}]"#,
+        r#"[{{"trace_id":"{tid}","span_id":"{sid}","name":"b_attack_tomb","{col}":"B","start_ns":{},"end_ns":{},"attributes":{{"_version":99,"is_deleted":true}}}}]"#,
         t0 + 2000,
         t0 + 3000
     );
@@ -457,7 +493,7 @@ fn test_tra13_coordinator_multiraft_cross_tenant_lww_isolation_all_replicas() {
     assert!(st_b == 200 || st_b == 201, "tenant B own-scoped tombstone failed ({st_b}): {resp_b}");
 
     let spoof_b = format!(
-        r#"[{{"trace_id":"{tid}","span_id":"{sid}","name":"b_spoof","user_id":"A","start_ns":{},"end_ns":{},"attributes":{{"_version":100,"is_deleted":true}}}}]"#,
+        r#"[{{"trace_id":"{tid}","span_id":"{sid}","name":"b_spoof","{col}":"A","start_ns":{},"end_ns":{},"attributes":{{"_version":100,"is_deleted":true}}}}]"#,
         t0 + 4000,
         t0 + 5000
     );
@@ -469,7 +505,7 @@ fn test_tra13_coordinator_multiraft_cross_tenant_lww_isolation_all_replicas() {
         spoof_b.as_bytes(),
     )
     .expect("spoof B");
-    assert_eq!(st_spoof, 403, "tenant B spoofing user_id='A' MUST be rejected with 403");
+    assert_eq!(st_spoof, 403, "tenant B spoofing {col}='A' MUST be rejected with 403");
 
     wait_until(Duration::from_secs(5), "all 3 replicas hold A's row intact", || {
         http_addrs.iter().all(|addr| {
@@ -480,7 +516,7 @@ fn test_tra13_coordinator_multiraft_cross_tenant_lww_isolation_all_replicas() {
     for (idx, addr) in http_addrs.iter().enumerate() {
         let cnt = sql_count(addr, &ta_auth, "SELECT count() FROM spans WHERE name = 'a_secret_row'")
             .expect("query replica");
-        assert_eq!(cnt, 1, "replica {idx} lost tenant A's row after tenant B's tombstone!");
+        assert_eq!(cnt, 1, "({col} policy) replica {idx} lost tenant A's row after tenant B's tombstone!");
     }
 
     let _ = fs::remove_dir_all(&dir);
@@ -488,8 +524,26 @@ fn test_tra13_coordinator_multiraft_cross_tenant_lww_isolation_all_replicas() {
 
 #[test]
 fn test_tra13_stateless_compactor_preserves_rls_stamped_rows_with_and_without_version() {
+    stateless_compactor_case("user_id");
+}
+
+#[test]
+fn test_tra13_stateless_compactor_preserves_rls_stamped_rows_org_id_policy() {
+    stateless_compactor_case("org_id");
+}
+
+#[test]
+fn test_tra13_stateless_compactor_preserves_rls_stamped_rows_tenant_id_policy() {
+    stateless_compactor_case("tenant_id");
+}
+
+fn stateless_compactor_case(col: &str) {
     for with_version in [true, false] {
-        let label = if with_version { "lww" } else { "no_lww" };
+        let label = if with_version {
+            format!("{col}_lww")
+        } else {
+            format!("{col}_no_lww")
+        };
         let dir = make_temp_dir(&format!("tra13_stateless_{label}"));
         let obj_dir = dir.join("obj");
         let scratch_dir = dir.join("scratch");
@@ -506,31 +560,37 @@ fn test_tra13_stateless_compactor_preserves_rls_stamped_rows_with_and_without_ve
         db.query("GRANT SELECT, WRITE ON spans TO ta").unwrap();
         db.query("CREATE ROLE tb").unwrap();
         db.query("GRANT SELECT, WRITE ON spans TO tb").unwrap();
-        db.query("CREATE POLICY ta_pol ON spans FOR ta USING (user_id = 'A')")
-            .unwrap();
-        db.query("CREATE POLICY tb_pol ON spans FOR tb USING (user_id = 'B')")
-            .unwrap();
+        db.query(&format!(
+            "CREATE POLICY ta_pol ON spans FOR ta USING ({col} = 'A')"
+        ))
+        .unwrap();
+        db.query(&format!(
+            "CREATE POLICY tb_pol ON spans FOR tb USING ({col} = 'B')"
+        ))
+        .unwrap();
 
         let tid = "0000000000000000000000000000cc01";
         let sid = "000000000000cc01";
         let t0 = 1_760_000_000_000_000_000u64;
 
         // Same `(trace_id, span_id)` AND identical `project_id="SHARED"` written by two distinct
-        // `user_id` RLS tenants into two separate object-store segments.
-        let sp_a = make_span_with_user(
+        // `{col}` RLS tenants into two separate object-store segments.
+        let sp_a = make_span_scoped(
             tid,
             sid,
             "ta_live_row",
+            col,
             "A",
             t0,
             Some("SHARED"),
             if with_version { Some(1) } else { None },
             false,
         );
-        let sp_b = make_span_with_user(
+        let sp_b = make_span_scoped(
             tid,
             sid,
             "tb_live_row",
+            col,
             "B",
             t0 + 1000,
             Some("SHARED"),
@@ -588,14 +648,14 @@ fn test_tra13_stateless_compactor_preserves_rls_stamped_rows_with_and_without_ve
         let db2 = TrajectDb::open(cfg2).expect("reopen compacted db");
         // Roles/policies may already be mounted from object-store rbac_state; ensure present idempotently.
         for sql in [
-            "CREATE ROLE ta",
-            "GRANT SELECT ON spans TO ta",
-            "CREATE ROLE tb",
-            "GRANT SELECT ON spans TO tb",
-            "CREATE POLICY ta_pol ON spans FOR ta USING (user_id = 'A')",
-            "CREATE POLICY tb_pol ON spans FOR tb USING (user_id = 'B')",
+            "CREATE ROLE ta".to_string(),
+            "GRANT SELECT ON spans TO ta".to_string(),
+            "CREATE ROLE tb".to_string(),
+            "GRANT SELECT ON spans TO tb".to_string(),
+            format!("CREATE POLICY ta_pol ON spans FOR ta USING ({col} = 'A')"),
+            format!("CREATE POLICY tb_pol ON spans FOR tb USING ({col} = 'B')"),
         ] {
-            let _ = db2.query(sql);
+            let _ = db2.query(&sql);
         }
         let a_after = db2
             .query_as_role("SELECT count() FROM spans WHERE name = 'ta_live_row'", Some("ta"))
@@ -620,7 +680,21 @@ fn test_tra13_stateless_compactor_preserves_rls_stamped_rows_with_and_without_ve
 
 #[test]
 fn test_tra13_multiraft_snapshot_install_preserves_rls_stamp() {
-    let dir = make_temp_dir("tra13_mr_snap");
+    multiraft_snapshot_install_case("user_id");
+}
+
+#[test]
+fn test_tra13_multiraft_snapshot_install_preserves_rls_stamp_org_id_policy() {
+    multiraft_snapshot_install_case("org_id");
+}
+
+#[test]
+fn test_tra13_multiraft_snapshot_install_preserves_rls_stamp_tenant_id_policy() {
+    multiraft_snapshot_install_case("tenant_id");
+}
+
+fn multiraft_snapshot_install_case(col: &str) {
+    let dir = make_temp_dir(&format!("tra13_mr_snap_{col}"));
     let ports = [free_port(), free_port(), free_port()];
     let addrs: Vec<String> = ports.iter().map(|p| format!("127.0.0.1:{p}")).collect();
     let mut peers = HashMap::new();
@@ -634,10 +708,14 @@ fn test_tra13_multiraft_snapshot_install_preserves_rls_stamp() {
         db.query("GRANT SELECT, WRITE ON spans TO ta").unwrap();
         db.query("CREATE ROLE tb").unwrap();
         db.query("GRANT SELECT, WRITE ON spans TO tb").unwrap();
-        db.query("CREATE POLICY ta_pol ON spans FOR ta USING (user_id = 'A')")
-            .unwrap();
-        db.query("CREATE POLICY tb_pol ON spans FOR tb USING (user_id = 'B')")
-            .unwrap();
+        db.query(&format!(
+            "CREATE POLICY ta_pol ON spans FOR ta USING ({col} = 'A')"
+        ))
+        .unwrap();
+        db.query(&format!(
+            "CREATE POLICY tb_pol ON spans FOR tb USING ({col} = 'B')"
+        ))
+        .unwrap();
         db
     };
 
@@ -694,20 +772,22 @@ fn test_tra13_multiraft_snapshot_install_preserves_rls_stamp() {
     let sid = "000000000000dd01";
     let t0 = 1_760_000_000_000_000_000u64;
 
-    let mut sp_a = vec![make_span_with_user(
+    let mut sp_a = vec![make_span_scoped(
         tid,
         sid,
         "a_snap_secret",
+        col,
         "A",
         t0,
         Some("SHARED"),
         Some(1),
         false,
     )];
-    let mut sp_b = vec![make_span_with_user(
+    let mut sp_b = vec![make_span_scoped(
         tid,
         sid,
         "b_snap_row",
+        col,
         "B",
         t0 + 1000,
         Some("SHARED"),
@@ -785,15 +865,16 @@ fn test_tra13_multiraft_snapshot_install_preserves_rls_stamp() {
     assert_eq!(
         a_on_lag.rows[0][0],
         JsonValue::Int(1),
-        "TRA-13 snapshot install dropped or collapsed tenant A's row on lagging follower!"
+        "TRA-13 ({col} policy) snapshot install dropped or collapsed tenant A's row on lagging follower!"
     );
 
     // Now tenant B sends a higher-version tombstone (v99) on the SAME (trace_id, span_id).
     // If snapshot install dropped A's RLS stamp, B's tombstone or LWW key will collide with A!
-    let mut tomb_b = vec![make_span_with_user(
+    let mut tomb_b = vec![make_span_scoped(
         tid,
         sid,
         "b_snap_tomb",
+        col,
         "B",
         t0 + 2000,
         Some("SHARED"),
@@ -819,7 +900,7 @@ fn test_tra13_multiraft_snapshot_install_preserves_rls_stamp() {
     assert_eq!(
         a_after_tomb.rows[0][0],
         JsonValue::Int(1),
-        "TRA-13 lagging follower lost tenant A's row after post-snapshot tenant B tombstone (stamp lost in snapshot)!"
+        "TRA-13 ({col} policy) lagging follower lost tenant A's row after post-snapshot tenant B tombstone (stamp lost in snapshot)!"
     );
 
     for n in nodes.into_iter().flatten() {
@@ -830,8 +911,17 @@ fn test_tra13_multiraft_snapshot_install_preserves_rls_stamp() {
 
 #[test]
 fn test_tra13_live_rebalance_preserves_rls_stamp_on_target_shard() {
+    live_rebalance_case("user_id");
+}
+
+#[test]
+fn test_tra13_live_rebalance_preserves_rls_stamp_on_target_shard_org_id_policy() {
+    live_rebalance_case("org_id");
+}
+
+fn live_rebalance_case(col: &str) {
     let bin = env!("CARGO_BIN_EXE_trajectdb");
-    let dir = make_temp_dir("tra13_rebal_rls");
+    let dir = make_temp_dir(&format!("tra13_rebal_rls_{col}"));
 
     let s0_port = free_port();
     let s1_port = free_port();
@@ -850,8 +940,8 @@ fn test_tra13_live_rebalance_preserves_rls_stamp_on_target_shard() {
         format!(
             r#"[
   {{"role":"admin","api_key":"{admin_key}","is_admin":true,"can_write":true}},
-  {{"role":"ta","api_key":"{ta_key}","is_admin":false,"can_write":true,"tenant_scopes":{{"user_id":["A"]}}}},
-  {{"role":"tb","api_key":"{tb_key}","is_admin":false,"can_write":true,"tenant_scopes":{{"user_id":["B"]}}}}
+  {{"role":"ta","api_key":"{ta_key}","is_admin":false,"can_write":true,"tenant_scopes":{{"{col}":["A"]}}}},
+  {{"role":"tb","api_key":"{tb_key}","is_admin":false,"can_write":true,"tenant_scopes":{{"{col}":["B"]}}}}
 ]"#
         ),
     )
@@ -924,11 +1014,11 @@ fn test_tra13_live_rebalance_preserves_rls_stamp_on_target_shard() {
     // Install RLS policies on BOTH shards s0 and s1
     for addr in [&s0_addr, &s1_addr] {
         for pol_sql in [
-            "CREATE POLICY ta_pol ON spans FOR ta USING (user_id = 'A')",
-            "CREATE POLICY tb_pol ON spans FOR tb USING (user_id = 'B')",
+            format!("CREATE POLICY ta_pol ON spans FOR ta USING ({col} = 'A')"),
+            format!("CREATE POLICY tb_pol ON spans FOR tb USING ({col} = 'B')"),
         ] {
             let mut m = BTreeMap::new();
-            m.insert("query".into(), JsonValue::String(pol_sql.into()));
+            m.insert("query".into(), JsonValue::String(pol_sql));
             let (st, resp) = http_req(
                 addr,
                 "POST",
@@ -949,7 +1039,7 @@ fn test_tra13_live_rebalance_preserves_rls_stamp_on_target_shard() {
         let tid = format!("{:032x}", 0xAB00_0000_0000_0000u128 + (i as u128) + 1);
         let sid = format!("{:016x}", 0xAB00_0000u64 + (i as u64) + 1);
         let span_a = format!(
-            r#"[{{"trace_id":"{tid}","span_id":"{sid}","name":"a_rebal_row","user_id":"A","start_ns":{},"end_ns":{},"attributes":{{"project_id":"SHARED","_version":1}}}}]"#,
+            r#"[{{"trace_id":"{tid}","span_id":"{sid}","name":"a_rebal_row","{col}":"A","start_ns":{},"end_ns":{},"attributes":{{"project_id":"SHARED","_version":1}}}}]"#,
             t0 + (i as u64) * 1000,
             t0 + (i as u64) * 1000 + 500
         );
@@ -964,7 +1054,7 @@ fn test_tra13_live_rebalance_preserves_rls_stamp_on_target_shard() {
         assert!(sa == 200 || sa == 201, "ta ingest failed ({sa}): {ra}");
 
         let span_b = format!(
-            r#"[{{"trace_id":"{tid}","span_id":"{sid}","name":"b_rebal_row","user_id":"B","start_ns":{},"end_ns":{},"attributes":{{"project_id":"SHARED","_version":5}}}}]"#,
+            r#"[{{"trace_id":"{tid}","span_id":"{sid}","name":"b_rebal_row","{col}":"B","start_ns":{},"end_ns":{},"attributes":{{"project_id":"SHARED","_version":5}}}}]"#,
             t0 + (i as u64) * 1000 + 100,
             t0 + (i as u64) * 1000 + 600
         );
@@ -1018,15 +1108,16 @@ fn test_tra13_live_rebalance_preserves_rls_stamp_on_target_shard() {
         "TRA-13 rebalance lost tenant A rows across cluster! got {a_total}/{n_traces}"
     );
 
-    // Seed one live row for tenant B under the first colliding (trace_id, span_id) at v1,
+    // Seed one live row for tenant B under the first colliding (trace_id, span_id) at v10,
     // then have tenant B send higher-version tombstones (v99) for ALL 24 traces; assert BOTH
-    // that tenant B's own row WAS tombstoned (count == 0) AND that tenant A's migrated rows
-    // on s1 remain untouched (proving `__trajectdb_rls_scope` survived rebalance import)!
+    // that tenant B's own rows WERE tombstoned (the seed, and every migrated `b_rebal_row` on
+    // s1) AND that tenant A's migrated rows on s1 remain untouched (proving
+    // `__trajectdb_rls_scope` survived rebalance import)!
     {
         let tid0 = format!("{:032x}", 0xAB00_0000_0000_0000u128 + 1);
         let sid0 = format!("{:016x}", 0xAB00_0000u64 + 1);
         let seed_b = format!(
-            r#"[{{"trace_id":"{tid0}","span_id":"{sid0}","name":"b_rebal_live","user_id":"B","start_ns":{},"end_ns":{},"attributes":{{"project_id":"SHARED","_version":10}}}}]"#,
+            r#"[{{"trace_id":"{tid0}","span_id":"{sid0}","name":"b_rebal_live","{col}":"B","start_ns":{},"end_ns":{},"attributes":{{"project_id":"SHARED","_version":10}}}}]"#,
             t0 + 100,
             t0 + 600
         );
@@ -1051,7 +1142,7 @@ fn test_tra13_live_rebalance_preserves_rls_stamp_on_target_shard() {
         let tid = format!("{:032x}", 0xAB00_0000_0000_0000u128 + (i as u128) + 1);
         let sid = format!("{:016x}", 0xAB00_0000u64 + (i as u64) + 1);
         let tomb_b = format!(
-            r#"[{{"trace_id":"{tid}","span_id":"{sid}","name":"b_rebal_tomb","user_id":"B","start_ns":{},"end_ns":{},"attributes":{{"project_id":"SHARED","_version":99,"is_deleted":true}}}}]"#,
+            r#"[{{"trace_id":"{tid}","span_id":"{sid}","name":"b_rebal_tomb","{col}":"B","start_ns":{},"end_ns":{},"attributes":{{"project_id":"SHARED","_version":99,"is_deleted":true}}}}]"#,
             t0 + (i as u64) * 1000 + 200,
             t0 + (i as u64) * 1000 + 700
         );
@@ -1077,12 +1168,122 @@ fn test_tra13_live_rebalance_preserves_rls_stamp_on_target_shard() {
         "tenant B's v99 tombstone must have actually applied to tenant B's own row"
     );
 
+    // Counting the seed by name alone would also reach 0 if the v99 write had landed as a live
+    // row. The v99 writes MUST have applied as deletes: no live row named `b_rebal_tomb` may be
+    // visible, and every one of tenant B's `b_rebal_row` rows that migrated to the target shard
+    // s1 (b_on_s1 of them before the tombstones) MUST now be gone, as on the whole cluster.
+    for (where_, addr) in [("cluster", &coord_addr), ("target shard s1", &s1_addr)] {
+        let b_tomb_live = sql_count(
+            addr,
+            &tb_auth,
+            "SELECT count() FROM spans WHERE name = 'b_rebal_tomb'",
+        )
+        .expect("query tb tombstone rows");
+        assert_eq!(
+            b_tomb_live, 0,
+            "TRA-13 ({col} policy) tenant B's v99 is_deleted writes are visible as live rows on {where_}: {b_tomb_live}"
+        );
+    }
+    let b_on_s1_after = sql_count(
+        &s1_addr,
+        &tb_auth,
+        "SELECT count() FROM spans WHERE name = 'b_rebal_row'",
+    )
+    .expect("query tb on s1 after tomb");
+    assert_eq!(
+        b_on_s1_after, 0,
+        "TRA-13 ({col} policy) tenant B's v99 tombstones did not delete its migrated rows on target shard s1 ({b_on_s1_after} of {b_on_s1} left)"
+    );
+    let b_total_after = sql_count(
+        &coord_addr,
+        &tb_auth,
+        "SELECT count() FROM spans WHERE name = 'b_rebal_row'",
+    )
+    .expect("query tb total after tomb");
+    assert_eq!(
+        b_total_after, 0,
+        "TRA-13 ({col} policy) tenant B's v99 tombstones left {b_total_after} of its b_rebal_row rows live across the cluster"
+    );
+
     let a_on_s1_after = sql_count(&s1_addr, &ta_auth, "SELECT count() FROM spans WHERE name = 'a_rebal_row'")
         .expect("query ta on s1 after tomb");
     assert_eq!(
         a_on_s1_after, a_on_s1,
-        "TRA-13 target shard s1 lost tenant A's migrated rows after tenant B tombstone!"
+        "TRA-13 ({col} policy) target shard s1 lost tenant A's migrated rows after tenant B tombstone!"
+    );
+    let a_total_after = sql_count(
+        &coord_addr,
+        &ta_auth,
+        "SELECT count() FROM spans WHERE name = 'a_rebal_row'",
+    )
+    .expect("query ta total after tomb");
+    assert_eq!(
+        a_total_after, n_traces as i64,
+        "TRA-13 ({col} policy) tenant B's tombstones removed tenant A rows across the cluster! got {a_total_after}/{n_traces}"
     );
 
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// A `user_id` policy stamps a span that carries no project or tenant attribute. Such a span
+/// routes by its bound `user_id`, so live ingest counts it in a global (`tenant_id == ""`)
+/// rollup view. WAL replay at open must feed the global view the same way, or the span drops
+/// out of the view after a restart without a flush.
+#[test]
+fn test_tra13_user_id_stamped_span_counts_in_global_rollup_live_and_after_wal_replay() {
+    let dir = make_temp_dir("tra13_global_rollup_replay");
+    let global_rollup = |db: &TrajectDb| -> Vec<(String, i64, f64)> {
+        db.query("SELECT model, count, sum_cost_usd FROM rollup('tra13_global')")
+            .expect("query global rollup")
+            .rows
+            .iter()
+            .map(|r| {
+                (
+                    r[0].as_str().unwrap_or("").to_string(),
+                    r[1].as_i64().unwrap_or(0),
+                    r[2].as_f64().unwrap_or(0.0),
+                )
+            })
+            .collect()
+    };
+    let expected = vec![("m1".to_string(), 1, 2.5)];
+    {
+        let db = TrajectDb::open(DbConfig::new(&dir)).expect("open db");
+        db.query("CREATE ROLE ta").unwrap();
+        db.query("GRANT WRITE ON spans TO ta").unwrap();
+        db.query("CREATE POLICY ta_pol ON spans FOR ta USING (user_id = 'A')")
+            .unwrap();
+        db.query(
+            "CREATE ROLLUP VIEW tra13_global BUCKET 60s GROUP BY model METRICS COUNT, SUM(cost_usd)",
+        )
+        .unwrap();
+        let mut span = make_span_scoped(
+            &format!("{:032x}", 0x7A13_0000_0000_0001u128),
+            &format!("{:016x}", 0x7A13_0001u64),
+            "user_bound_rollup",
+            "user_id",
+            "A",
+            1_760_000_000_000_000_000,
+            None,
+            None,
+            false,
+        );
+        span.model = "m1".into();
+        span.cost_usd = 2.5;
+        assert!(
+            span.tenant_scope().is_empty(),
+            "the span must be bound by its user_id only"
+        );
+        db.ingest_spans_as_role(vec![span], Some("ta")).unwrap();
+        assert_eq!(global_rollup(&db), expected, "live ingest must feed the global view");
+        // Dropped with no FLUSH, as after a kill, so the reopen replays the span from the WAL.
+    }
+    let db = TrajectDb::open(DbConfig::new(&dir)).expect("reopen without flush");
+    assert_eq!(
+        global_rollup(&db),
+        expected,
+        "WAL replay must feed the user_id-bound span into the global view"
+    );
+    drop(db);
     let _ = fs::remove_dir_all(&dir);
 }

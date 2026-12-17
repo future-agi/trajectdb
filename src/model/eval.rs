@@ -175,6 +175,23 @@ impl EvalScore {
         )
     }
 
+    /// Unscoped LSM key keyed by the raw span ID (`trace_id:raw_span_id:name:score_id`), or
+    /// `None` when the span ID is canonical or absent (TRA-309).
+    ///
+    /// [`Self::lsm_key`] keys a non-canonical span ID by its raw text, and earlier builds dropped
+    /// the project of a score that carried a plain-text rationale. Such a commented row is stored
+    /// under this key, not under [`Self::legacy_unscoped_lsm_key`], which uses the span hex.
+    pub fn legacy_unscoped_raw_span_lsm_key(&self) -> Option<String> {
+        let raw_span = self.raw_span_id()?;
+        Some(format!(
+            "{}:{}:{}:{}",
+            self.trace_id.to_hex(),
+            raw_span,
+            self.name,
+            self.score_id
+        ))
+    }
+
     /// Numeric interpretation for statistical aggregation (bool maps true->1.0, false->0.0).
     pub fn effective_numeric(&self) -> Option<f64> {
         if let Some(n) = self.value_num {

@@ -40,7 +40,7 @@
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt;
-use std::fs::{self, File};
+use std::fs;
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
@@ -197,9 +197,7 @@ fn atomic_write_file_0600(path: &Path, bytes: &[u8]) -> Result<()> {
         use std::os::unix::fs::PermissionsExt;
         let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
     }
-    if let Ok(dir_file) = File::open(parent) {
-        let _ = dir_file.sync_all();
-    }
+    let _ = crate::storage::kernel_io::sync_dir(parent);
     Ok(())
 }
 
@@ -233,6 +231,13 @@ fn read_file_bounded_nofollow(path: &Path, max_bytes: usize) -> Result<Vec<u8>> 
         if flags != 0 {
             opts.custom_flags(flags);
         }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // FILE_FLAG_OPEN_REPARSE_POINT opens a symlink itself rather than its target, so the
+        // regular-file check below rejects it, as O_NOFOLLOW does on Unix.
+        opts.custom_flags(0x0020_0000);
     }
     let mut file = opts.open(path).map_err(DbError::Io)?;
     let meta = file.metadata().map_err(DbError::Io)?;
@@ -7401,6 +7406,169 @@ mod tests {
         .expect("spoofed region frame must receive NACK");
         let sp_json = json::parse(std::str::from_utf8(&sp_payload).unwrap()).unwrap();
         assert_eq!(sp_json.get("accepted").and_then(|v| v.as_bool()), Some(false));
+
+        drop(mesh);
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// TRA-419: `--wan-allowed-peers REGION=SAN` (`allowed_peer_identities`) replaces the default
+    /// `<region>` / `wan.<region>` SAN rule. A listed region accepts only its exact SAN, and a region
+    /// missing from the allowlist is refused even when the certificate carries the default-rule SANs.
+    #[test]
+    fn test_wan_allowed_peers_allowlist_binds_region_to_exact_san() {
+        let eu = RegionId::new("eu-west-1").unwrap();
+        let us = RegionId::new("us-east-1").unwrap();
+        let ap = RegionId::new("ap-south-1").unwrap();
+
+        let mut ca_params =
+            rcgen::CertificateParams::new(vec!["wan-allowlist-ca".into()]).unwrap();
+        ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        let ca_key = rcgen::KeyPair::generate().unwrap();
+        let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+        let srv_params =
+            rcgen::CertificateParams::new(vec!["localhost".into(), "127.0.0.1".into()]).unwrap();
+        let srv_key = rcgen::KeyPair::generate().unwrap();
+        let srv_cert = srv_params.signed_by(&srv_key, &ca_cert, &ca_key).unwrap();
+        let ca_pem = ca_cert.pem().into_bytes();
+        let strict_mtls = TlsServerConfig::from_pem_bytes(
+            srv_cert.pem().as_bytes(),
+            srv_key.serialize_pem().as_bytes(),
+            Some(&ca_pem),
+        )
+        .unwrap();
+
+        let mut allowlist = BTreeMap::new();
+        allowlist.insert(us.as_str().to_string(), "wan-peer-us.internal".to_string());
+
+        // A non-empty allowlist on a client-CA listener counts as peer authentication by itself.
+        let allowlist_only = WanAuthConfig {
+            hmac_secret: None,
+            require_hmac: false,
+            tls_server: Some(strict_mtls.clone()),
+            tls_client: None,
+            tls_server_name: None,
+            io_timeout: Duration::from_secs(2),
+            verify_peer_region_identity: false,
+            allowed_peer_identities: allowlist.clone(),
+        };
+        assert!(
+            allowlist_only.has_peer_auth(),
+            "dedicated WAN mTLS with an explicit region allowlist must satisfy peer authentication"
+        );
+
+        let dir = std::env::temp_dir().join(format!(
+            "trajectdb_wan_allowlist_test_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let db = Arc::new(TrajectDb::open(crate::DbConfig::new(&dir)).unwrap());
+        // Same shape `serve` builds for `--wan-tls-client-ca` plus `--wan-allowed-peers`.
+        let srv_auth = WanAuthConfig {
+            hmac_secret: None,
+            require_hmac: false,
+            tls_server: Some(strict_mtls),
+            tls_client: None,
+            tls_server_name: None,
+            io_timeout: Duration::from_secs(2),
+            verify_peer_region_identity: true,
+            allowed_peer_identities: allowlist,
+        };
+        let mesh = WanReplicationMesh::start(
+            "127.0.0.1:0",
+            Arc::clone(&db),
+            Arc::new(GeoResidencyRegistry::new()),
+            WanStreamConfig::new(eu.clone()),
+            srv_auth,
+        )
+        .unwrap();
+        let addr = mesh.local_addr().unwrap();
+
+        let frame_from = |source: &RegionId| -> Vec<u8> {
+            let meta = WanFrameMeta {
+                msg_type: WanFrameType::WalBatch,
+                source_region: source.clone(),
+                target_region: eu.clone(),
+                batch_seq: 1,
+                min_lsn: 1,
+                max_lsn: 1,
+                timestamp_ns: 1_760_000_000_000_000_000,
+            };
+            encode_wan_frame(&meta, br#"{"records":[]}"#, WanCompression::None, None)
+                .unwrap()
+                .0
+        };
+        // Every client certificate is signed by the WAN CA, so the handshake succeeds and only the
+        // SAN-to-source_region binding decides.
+        let peer_with_sans = |sans: &[&str]| -> MaybeTlsStream {
+            let params = rcgen::CertificateParams::new(
+                sans.iter().map(|s| s.to_string()).collect::<Vec<String>>(),
+            )
+            .unwrap();
+            let key = rcgen::KeyPair::generate().unwrap();
+            let cert = params.signed_by(&key, &ca_cert, &ca_key).unwrap();
+            let cli = TlsClientConfig::from_pem_bytes(
+                &ca_pem,
+                Some((cert.pem().as_bytes(), key.serialize_pem().as_bytes())),
+            )
+            .unwrap();
+            cli.connect("localhost", TcpStream::connect(addr).unwrap()).unwrap()
+        };
+        let send = |conn: &mut MaybeTlsStream, wire: &[u8]| -> JsonValue {
+            conn.write_all(wire).unwrap();
+            conn.flush().unwrap();
+            let (_hdr, payload) = read_wan_frame_from_conn_with_deadline(
+                conn,
+                None,
+                false,
+                Instant::now() + Duration::from_secs(3),
+            )
+            .expect("WAN listener must answer every frame with an ACK or NACK");
+            json::parse(std::str::from_utf8(&payload).unwrap()).unwrap()
+        };
+        let assert_refused = |ack: &JsonValue, case: &str| {
+            assert_eq!(
+                ack.get("accepted").and_then(|v| v.as_bool()),
+                Some(false),
+                "{case}: {ack:?}"
+            );
+            assert!(
+                ack.get("error")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .contains("does not match claimed source_region"),
+                "{case}: expected the peer identity error, got {ack:?}"
+            );
+        };
+
+        // 1. Mismatched SAN. `us-east-1` satisfies the default rule, but the allowlist pins
+        //    us-east-1 to `wan-peer-us.internal`, so the frame is refused. So is an unrelated SAN.
+        let mut default_rule_peer = peer_with_sans(&["us-east-1", "wan.us-east-1"]);
+        assert_refused(
+            &send(&mut default_rule_peer, &frame_from(&us)),
+            "default-rule SANs for an allowlisted region",
+        );
+        let mut rogue_peer = peer_with_sans(&["analytics-reader.internal"]);
+        assert_refused(&send(&mut rogue_peer, &frame_from(&us)), "unrelated SAN");
+
+        // 2. The exact allowlisted SAN is accepted for its region, and cannot claim another one.
+        let mut listed_peer = peer_with_sans(&["wan-peer-us.internal"]);
+        let ok = send(&mut listed_peer, &frame_from(&us));
+        assert_eq!(
+            ok.get("accepted").and_then(|v| v.as_bool()),
+            Some(true),
+            "exact allowlisted SAN claiming its region must be accepted: {ok:?}"
+        );
+        assert_refused(
+            &send(&mut listed_peer, &frame_from(&ap)),
+            "allowlisted SAN claiming an unlisted region",
+        );
+
+        // 3. A region missing from the allowlist is refused even with the default-rule SANs.
+        let mut unlisted_peer = peer_with_sans(&["ap-south-1", "wan.ap-south-1"]);
+        assert_refused(
+            &send(&mut unlisted_peer, &frame_from(&ap)),
+            "region missing from the allowlist",
+        );
 
         drop(mesh);
         drop(db);

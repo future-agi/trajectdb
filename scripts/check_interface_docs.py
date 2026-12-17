@@ -2,7 +2,10 @@
 
 Run at repo root with a built trajectdb binary, free loopback ports 4318,
 4317, 5432 and 9000, curl, Python 3.10+, Node 22.6+ and Go 1.22+.
-Use --write to regenerate the tables. No SDK package installs required.
+The `test pg` examples run whenever psql is on PATH; --pg fails if psql is
+missing and --no-pg skips them. --pg-only requires psql and runs only the
+`test pg` examples, so it needs neither Node nor Go. Use --write to regenerate
+the tables. No SDK package installs required.
 """
 import argparse
 import json
@@ -48,7 +51,7 @@ def wait_ready(server):
     raise TimeoutError("serve did not become ready")
 
 
-def examples(work, env, pg):
+def examples(work, env, pg, pg_only=False):
     (work / "sdk").symlink_to(ROOT / "sdk", target_is_directory=True)
     # The Node and Go examples are source files. Give them the documented
     # filenames and resolve both SDKs from this checkout, offline.
@@ -66,7 +69,9 @@ def examples(work, env, pg):
             raise AssertionError(f"{name} contains no runnable examples")
         for index, (needs_pg, lang, code) in enumerate(blocks, 1):
             if needs_pg and not pg:
-                print(f"skip {name} example {index} (use --pg with psql)")
+                print(f"skip {name} example {index} (psql not on PATH or --no-pg)")
+                continue
+            if pg_only and not needs_pg:
                 continue
             print(f"run {name} example {index} ({lang})", flush=True)
             if lang in ("typescript", "go"):
@@ -76,6 +81,12 @@ def examples(work, env, pg):
             if '"isError":true' in result.stdout or '"error":' in result.stdout:
                 raise AssertionError(result.stdout[:500])
             count += 1
+    if pg_only:
+        # The checks below need spans and tables written by the other examples.
+        if not count:
+            raise AssertionError("--pg-only found no `test pg` examples")
+        print(f"PASS {count} psql examples")
+        return
     # Verify server-side effects independently of 2xx codes and SDK exit status.
     query = {"query": "SELECT name FROM spans"}
     result = request("/api/v1/query", query, env["TRAJECTDB_API_KEY"])
@@ -103,7 +114,13 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", default="target/debug/trajectdb", type=Path)
     parser.add_argument("--write", action="store_true", help="only regenerate reference tables")
-    parser.add_argument("--pg", action="store_true", help="also run the psql examples")
+    # CI calls this script without --pg, so the psql examples must not depend on that flag.
+    pg = parser.add_mutually_exclusive_group()
+    pg.add_argument("--pg", action="store_true",
+                    help="require psql and run the psql examples (the default when psql is on PATH)")
+    pg.add_argument("--no-pg", action="store_true", help="skip the psql examples")
+    pg.add_argument("--pg-only", action="store_true",
+                    help="require psql and run only the psql examples (no Node.js or Go needed)")
     args = parser.parse_args()
     binary = args.binary.resolve(strict=True)
     # Do not address a pre-existing developer service.
@@ -125,11 +142,13 @@ def main():
             rpc = {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}
             generate(request("/mcp", rpc, writer)["result"]["tools"], args.write)
             if not args.write:
-                if args.pg and not shutil.which("psql"):
-                    raise RuntimeError("--pg requires psql")
+                have_psql = shutil.which("psql") is not None
+                if (args.pg or args.pg_only) and not have_psql:
+                    raise RuntimeError("--pg and --pg-only require psql")
                 examples(work, {**base, "TRAJECTDB_BIN": str(binary), "TRAJECTDB_API_KEY": writer,
                                 "TRAJECTDB_ADMIN_KEY": admin, "PYTHONPATH": str(ROOT / "sdk/python"),
-                                "GOPROXY": "off", "GOTOOLCHAIN": "local"}, args.pg)
+                                "GOPROXY": "off", "GOTOOLCHAIN": "local"},
+                         have_psql and not args.no_pg, args.pg_only)
         finally:
             if server.poll() is None:
                 server.terminate()

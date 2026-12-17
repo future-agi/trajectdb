@@ -54,6 +54,18 @@ fn make_span(idx: u64, ver: i64, cost: f64, model: &str) -> Span {
     }
 }
 
+/// Assert that a direct MV read was refused because the MV state is corrupt or incomplete,
+/// not for an unrelated reason.
+fn assert_refused<T>(res: trajectdb::Result<T>, what: &str) {
+    match res {
+        Ok(_) => panic!("{what}: the read must be refused"),
+        Err(err) => assert!(
+            err.to_string().contains("corrupted or incomplete state"),
+            "{what}: refused for the wrong reason: {err}"
+        ),
+    }
+}
+
 #[test]
 fn tra53_direct_reads_refused_when_invalidated_and_restored_by_replace_populate() {
     let dir = TempDirGuard::new("tdb_tra53_direct_read");
@@ -98,23 +110,42 @@ fn tra53_direct_reads_refused_when_invalidated_and_restored_by_replace_populate(
     assert_eq!(qr_after_del.rows[0][1], JsonValue::Int(1));
     assert_eq!(qr_after_del.rows[0][2], JsonValue::Float(2.5));
 
-    // When span MV state is corrupted/incomplete (e.g. missed ingest or quarantine),
-    // direct reads via query_mv_rows, MV name, and TO target table MUST all be refused!
-    db.mv_catalog().invalidate_span_state_corrupt();
+    // Damage the MV state for real instead of flipping the flag: corrupt the plaintext seen
+    // SST that the DELETE rebuild spilled, then update the span it tracks. The update must
+    // read the damaged block, so ingest quarantines the MV rather than count it twice. Direct
+    // reads via query_mv_rows, the MV name and the TO target table MUST all be refused.
+    db.mv_catalog().flush().expect("checkpoint mv state");
+    let mut corrupted = 0;
+    for entry in fs::read_dir(dir.0.join("mv_states"))
+        .expect("read mv_states")
+        .flatten()
+    {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name.starts_with("mv_cost.seen.") && name.ends_with(".sst") {
+            let mut bytes = fs::read(entry.path()).expect("read seen sst");
+            assert!(bytes.len() > 40);
+            // First key byte of block 0: after the 16-byte header, the entry count and the
+            // key length. The block CRC covers it.
+            bytes[24] ^= 0xFF;
+            fs::write(entry.path(), &bytes).expect("write corrupt seen sst");
+            corrupted += 1;
+        }
+    }
+    assert!(corrupted > 0, "the DELETE rebuild must have spilled a seen SST for mv_cost");
+    db.ingest_spans(vec![make_span(2, 2, 2.5, "gpt-4o")])
+        .expect("a damaged seen SST must quarantine the MV, not fail the ingest");
     assert!(!db.mv_catalog().is_span_coverage_valid());
-    assert!(
-        db.mv_catalog().query_mv_rows("mv_cost").is_err(),
-        "query_mv_rows must refuse corrupted/incomplete MV"
+    assert_refused(
+        db.mv_catalog().query_mv_rows("mv_cost"),
+        "query_mv_rows on the quarantined MV",
     );
-    assert!(
-        db.query("SELECT model, countMerge(c) FROM mv_cost GROUP BY model")
-            .is_err(),
-        "SQL SELECT on corrupted/incomplete MV must be refused"
+    assert_refused(
+        db.query("SELECT model, countMerge(c) FROM mv_cost GROUP BY model"),
+        "SQL SELECT on the quarantined MV",
     );
-    assert!(
-        db.query("SELECT model, countMerge(c) FROM mv_cost_t GROUP BY model")
-            .is_err(),
-        "SQL SELECT on corrupted/incomplete MV target table must be refused"
+    assert_refused(
+        db.query("SELECT model, countMerge(c) FROM mv_cost_t GROUP BY model"),
+        "SQL SELECT on the quarantined MV target table",
     );
 
     // Rebuilding via CREATE OR REPLACE ... POPULATE restores valid coverage and exact counts.
@@ -176,10 +207,9 @@ fn tra53_quarantine_on_open_persists_across_two_reopens_with_unflushed_wal() {
             !db1.mv_catalog().is_span_coverage_valid(),
             "reopen 1 must have coverage_valid=false even with unflushed WAL frames"
         );
-        assert!(
-            db1.query("SELECT model, countMerge(c) FROM mv_spill GROUP BY model")
-                .is_err(),
-            "reopen 1 must refuse direct SELECT on quarantined MV"
+        assert_refused(
+            db1.query("SELECT model, countMerge(c) FROM mv_spill GROUP BY model"),
+            "reopen 1: direct SELECT on the quarantined MV",
         );
     }
 
@@ -190,10 +220,9 @@ fn tra53_quarantine_on_open_persists_across_two_reopens_with_unflushed_wal() {
             !db2.mv_catalog().is_span_coverage_valid(),
             "reopen 2 must STILL have coverage_valid=false (durable invalidation)"
         );
-        assert!(
-            db2.query("SELECT model, countMerge(c) FROM mv_spill_t GROUP BY model")
-                .is_err(),
-            "reopen 2 must STILL refuse direct SELECT on quarantined MV"
+        assert_refused(
+            db2.query("SELECT model, countMerge(c) FROM mv_spill_t GROUP BY model"),
+            "reopen 2: direct SELECT on the quarantined MV target table",
         );
     }
 }
@@ -241,18 +270,18 @@ fn tra53_corrupt_sst_during_ingest_refuses_reads_instead_of_double_counting() {
     let v2 = vec![make_span(0, 2, 1.0, "gpt-4o")];
     cat.on_spans_ingested(&v2).expect("quarantine cleanly");
     assert!(!cat.is_span_coverage_valid());
-    assert!(
-        cat.query_mv_rows(mv_name).is_err(),
-        "direct read must be refused after ingest quarantine instead of returning double-counted rows"
+    assert_refused(
+        cat.query_mv_rows(mv_name),
+        "direct read after ingest quarantine (instead of double-counted rows)",
     );
 
     // Reopen must keep it refused!
     drop(cat);
     let cat2 = MaterializedViewCatalog::open(&dir.0).expect("reopen cat");
     assert!(!cat2.is_span_coverage_valid());
-    assert!(
-        cat2.query_mv_rows(mv_name).is_err(),
-        "reopen after ingest quarantine must still refuse direct read"
+    assert_refused(
+        cat2.query_mv_rows(mv_name),
+        "direct read after reopening the quarantined catalog",
     );
 }
 
@@ -278,8 +307,20 @@ fn tra53_backup_vs_delete_no_deadlock() {
             if stop_del.load(Ordering::Relaxed) {
                 break;
             }
-            let _ = db_del.query(&format!("DELETE FROM spans WHERE start_ns = {}", 1_760_000_000_000_000_000 + i * 1_000));
-            let _ = db_del.ingest_spans(vec![make_span(10_000 + i, 1, 1.0, "gpt-4o")]);
+            let del = db_del
+                .query(&format!(
+                    "DELETE FROM spans WHERE start_ns = {}",
+                    1_760_000_000_000_000_000u64 + i * 1_000
+                ))
+                .expect("DELETE must succeed while backups run");
+            assert_eq!(
+                del.rows[0][1],
+                JsonValue::Int(1),
+                "DELETE {i} must remove exactly one span"
+            );
+            db_del
+                .ingest_spans(vec![make_span(10_000 + i, 1, 1.0, "gpt-4o")])
+                .expect("ingest must succeed while backups run");
         }
     });
 

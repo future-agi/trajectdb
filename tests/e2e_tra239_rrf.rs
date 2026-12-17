@@ -370,3 +370,211 @@ fn streaming_and_generic_rrf_agree_beyond_64_row_cap() {
     drop(db);
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// Both rankers must read the same text for each span:
+/// - s01 has the term in its output text. s02 has it in a string `input` attribute instead, so
+///   both hold one term in two tokens, tie, and the lower id ranks first on the lexical leg.
+/// - s03 has a string `input` attribute and the term only in an input message.
+/// - s04 has the term only in linked media, computer-action and voice text.
+///
+/// The top-k plan (LIMIT, no alias) and the generic ranker must return the same rows and values,
+/// hot and cold.
+#[test]
+fn input_attribute_messages_and_linked_text_rank_alike_on_both_paths() {
+    use std::collections::BTreeMap;
+    use trajectdb::ChatMessage;
+    use trajectdb::codec::json::JsonValue;
+    use trajectdb::model::ids::Hash256;
+    use trajectdb::multimodal::{
+        ComputerAction, ComputerActionType, MediaAsset, MediaModality, VoiceSpeaker, VoiceTurn,
+    };
+
+    const KW_RRF: &str = "RRF(BM25_SCORE('zebrakw'), COSINE_DISTANCE(embedding,[1,0,0,0]))";
+    let n = 12u64;
+    let path = std::env::temp_dir().join(format!("rrf_text_{}", SpanId::new_random().to_hex()));
+    let mut cfg = DbConfig::new(&path);
+    cfg.enable_query_cache = false;
+    cfg.vector_dim = 4;
+    let db = TrajectDb::open(cfg).unwrap();
+    let base_ns = 1_750_000_000_000_000_000u64;
+    let ids = |i: u64| (TraceId((i as u128).to_be_bytes()), SpanId(i.to_be_bytes()));
+    db.ingest_spans(
+        (1..=n)
+            .map(|i| {
+                // Cosine distance to [1,0,0,0] rises with i, so s{i} has vector rank i.
+                let angle = i as f32 * 0.1;
+                let (trace_id, span_id) = ids(i);
+                let mut sp = Span {
+                    trace_id,
+                    span_id,
+                    name: format!("s{i:02}"),
+                    output_text: "ok".to_owned(),
+                    embedding: Some(vec![angle.cos(), angle.sin(), 0., 0.]),
+                    start_ns: base_ns + i,
+                    end_ns: base_ns + 900 + i,
+                    ..Default::default()
+                };
+                match i {
+                    1 => sp.output_text = "zebrakw".to_owned(),
+                    2 => {
+                        sp.output_text = String::new();
+                        sp.attributes
+                            .insert("input".into(), JsonValue::String("zebrakw".into()));
+                    }
+                    3 => {
+                        sp.attributes
+                            .insert("input".into(), JsonValue::String("hello".into()));
+                        sp.input_messages = vec![ChatMessage::new("user", "zebrakw zebrakw")];
+                    }
+                    _ => {}
+                }
+                sp
+            })
+            .collect(),
+    )
+    .unwrap();
+
+    let (l_tid, l_sid) = ids(4);
+    db.put_media_blob(
+        b"fake-png-bytes",
+        MediaAsset {
+            asset_id: "asset_rrf".into(),
+            trace_id: l_tid,
+            span_id: Some(l_sid),
+            user_id: "u1".into(),
+            step_index: 1,
+            timestamp_ns: base_ns + 10,
+            modality: MediaModality::Screenshot,
+            mime_type: "image/png".into(),
+            blob_hash: Hash256::ZERO,
+            byte_len: 0,
+            width: Some(640),
+            height: Some(480),
+            duration_ms: None,
+            sample_rate_hz: None,
+            fps: None,
+            codec: "png".into(),
+            transcript: "zebrakw".into(),
+            caption: "screenshot caption".into(),
+            storage_tier: "HOT".into(),
+            attributes: BTreeMap::new(),
+        },
+    )
+    .unwrap();
+    db.put_computer_action(ComputerAction {
+        action_id: "act_rrf".into(),
+        trace_id: l_tid,
+        span_id: Some(l_sid),
+        user_id: "u1".into(),
+        step_index: 2,
+        timestamp_ns: base_ns + 20,
+        action_type: ComputerActionType::Click,
+        x: Some(10),
+        y: Some(20),
+        end_x: None,
+        end_y: None,
+        button: "left".into(),
+        text_input: "zebrakw".into(),
+        key_combo: String::new(),
+        scroll_dx: 0,
+        scroll_dy: 0,
+        target_selector: "#btn".into(),
+        app_name: "Browser".into(),
+        window_title: "Page".into(),
+        url: "https://example.test".into(),
+        viewport_w: Some(1280),
+        viewport_h: Some(720),
+        before_media_id: None,
+        after_media_id: None,
+        audio_media_id: None,
+        latency_ms: 0.0,
+        succeeded: true,
+        attributes: BTreeMap::new(),
+    })
+    .unwrap();
+    db.put_voice_turn(VoiceTurn {
+        turn_id: "vt_rrf".into(),
+        session_id: "sess_rrf".into(),
+        trace_id: l_tid,
+        span_id: Some(l_sid),
+        user_id: "u1".into(),
+        turn_index: 1,
+        speaker: VoiceSpeaker::User,
+        speech_start_ns: base_ns + 30,
+        speech_end_ns: base_ns + 40,
+        spoken_text: "zebrakw".into(),
+        ..VoiceTurn::default()
+    })
+    .unwrap();
+
+    let rows_of = |sql: &str| db.query(sql).unwrap_or_else(|e| panic!("{sql}: {e}")).rows;
+    for phase in ["hot", "cold"] {
+        if phase == "cold" {
+            db.flush().unwrap();
+        }
+        // Generic BM25: every span holding the term scores, and s01 and s02 tie exactly.
+        let hits =
+            rows_of("SELECT name FROM spans WHERE BM25_SCORE('zebrakw') > 0 ORDER BY name");
+        let hit_names: Vec<&str> = hits.iter().map(|r| r[0].as_str().unwrap()).collect();
+        assert_eq!(hit_names, ["s01", "s02", "s03", "s04"], "{phase}");
+        let pair = rows_of(
+            "SELECT name, BM25_SCORE('zebrakw') AS s FROM spans WHERE name IN ('s01','s02') ORDER BY name",
+        );
+        let (s1, s2) = (pair[0][1].as_f64().unwrap(), pair[1][1].as_f64().unwrap());
+        assert!(
+            s1 > 0.0 && (s1 - s2).abs() < 1e-12,
+            "{phase}: s01 {s1} vs s02 {s2}"
+        );
+
+        // Compare by name, so rows with equal h may come back in either order.
+        let by_name = |rows: &[Vec<JsonValue>]| -> Vec<(String, f64)> {
+            let named: BTreeMap<String, f64> = rows
+                .iter()
+                .map(|r| (r[0].as_str().unwrap().to_owned(), r[1].as_f64().unwrap()))
+                .collect();
+            named.into_iter().collect()
+        };
+        let topk = rows_of(&format!(
+            "SELECT name,{KW_RRF} AS h FROM spans ORDER BY h DESC LIMIT {n}"
+        ));
+        assert_eq!(topk.len(), n as usize, "{phase}: {topk:?}");
+        let topk_named = by_name(&topk);
+        for sql in [
+            format!("SELECT name,{KW_RRF} AS h FROM spans ORDER BY h DESC"),
+            format!("SELECT name,{KW_RRF} AS h FROM spans AS s ORDER BY h DESC, span_id LIMIT {n}"),
+        ] {
+            let generic = by_name(&rows_of(&sql));
+            assert_eq!(generic.len(), topk_named.len(), "{phase} {sql}: {generic:?}");
+            for (g, t) in generic.iter().zip(&topk_named) {
+                assert_eq!(g.0, t.0, "{phase} {sql}: {generic:?} vs {topk_named:?}");
+                assert!((g.1 - t.1).abs() < 1e-9, "{phase} {sql}: {g:?} vs {t:?}");
+            }
+        }
+
+        // s01..s04 each add one lexical term 1/(60 + rank) with ranks 1..=4, s01 above s02.
+        // Every other span has only its vector term 1/(60 + i).
+        let mut lexical: Vec<(u64, u64)> = Vec::new();
+        for row in &topk {
+            let name = row[0].as_str().unwrap();
+            let i: u64 = name[1..].parse().unwrap();
+            let rest = row[1].as_f64().unwrap() - 1. / (60. + i as f64);
+            if i <= 4 {
+                let rank = 1. / rest - 60.;
+                assert!(
+                    (rank - rank.round()).abs() < 1e-6 && (1.0..=4.0).contains(&rank.round()),
+                    "{phase}: {name} lexical rank {rank}"
+                );
+                lexical.push((rank.round() as u64, i));
+            } else {
+                assert!(rest.abs() < 1e-9, "{phase}: {name} has a lexical term {rest}");
+            }
+        }
+        lexical.sort_unstable();
+        let ranks: Vec<u64> = lexical.iter().map(|&(rank, _)| rank).collect();
+        assert_eq!(ranks, [1, 2, 3, 4], "{phase}: {lexical:?}");
+        let position = |i: u64| lexical.iter().position(|&(_, s)| s == i).unwrap();
+        assert!(position(1) < position(2), "{phase}: {lexical:?}");
+    }
+    drop(db);
+    std::fs::remove_dir_all(path).unwrap();
+}

@@ -1817,7 +1817,9 @@ impl ParsedBm25Query {
                 }
                 continue;
             }
+            let mut matched_any_token = false;
             for tok in tokenize(raw_part) {
+                matched_any_token = true;
                 if tok.starts_with("jp:") {
                     has_jp_prefixed_term = true;
                 }
@@ -1826,6 +1828,13 @@ impl ParsedBm25Query {
                 } else {
                     unique_pos_terms.push((tok, 1));
                 }
+            }
+            if !matched_any_token {
+                // A plain word with no letters, digits or `_` (`!!!`) would otherwise vanish, so
+                // `timeout !!!` silently behaved like `timeout`.
+                note_first_operand_error(&mut first_error, || {
+                    format!("operand '{raw_part}' has no letters, digits or '_' to match")
+                });
             }
         }
 

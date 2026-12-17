@@ -1,0 +1,14 @@
+=============================================================================
+ TrajectDB v1.9.0 Track 7 — Streaming Continuous Alerts Benchmark
+ Events: 1000000 | Active Rules: 10 (CUSUM x2, PSI x2, MAD x2, PII, KV, TTC, Thr)
+ Inline Hot-Path Latency Budget: < 50.0 µs (50,000 ns) per event
+=============================================================================
+
+[1] Zero-Rule Global Fast-Path   :     87617470 events/sec | avg   11.4 ns/event | total 11.41 ms
+[2] Zero-Rule Tenant Fast-Path   :     32366065 events/sec | avg   30.9 ns/event | total 30.90 ms
+[3] 1M Inline Single-Event (10R) :       750263 events/sec | avg 1332.9 ns (1.333 µs) | fired=6 suppressed=4386
+    Per-Event Latency (100k smp) : P50=1340 ns (1.34 µs) | P95=1460 ns (1.46 µs) | P99=1520 ns (1.52 µs) | P99.9=10100 ns (10.10 µs)
+[4] 1M Batched (b=256, 10 Rules) :       761613 events/sec | avg 1313.0 ns (1.313 µs) | total 1313.00 ms
+[5] 16-Stripe Parallel (160R tot):      8849564 events/sec | total 112.93 ms | evaluated=999424
+
+PASS: Sub-millisecond streaming alert hot-path (< 50 µs budget) verified!

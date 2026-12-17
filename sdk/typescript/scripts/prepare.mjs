@@ -48,7 +48,7 @@ if (typeof mod.stripTypeScriptTypes === "function") {
 }
 
 if (fs.existsSync(outJs)) {
-  // Prebuilt dist/trajectdb.js already exists; keep working cleanly on Node 18/20 without tsc.
+  // Prebuilt dist/trajectdb.js already exists; keep working cleanly without tsc on Node versions that lack `module.stripTypeScriptTypes` (such as Node 20).
   process.exit(0);
 }
 

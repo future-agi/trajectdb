@@ -4,8 +4,12 @@
 //! - Standard SELECT (`NOT EXISTS`, `NOT IN`, `EXISTS`, `IN`, scalar subquery),
 //! - `spans` hybrid search (`COSINE_DISTANCE`, `BM25_SCORE`, `RRF`) without regressing
 //!   admin RRF rank fusion on correlated `EXISTS`. `COSINE_DISTANCE` and `RRF` orders are
-//!   answered by the vector top-k snapshot route and `BM25_SCORE`-only orders by the cost-based
-//!   hybrid route; `e2e_tra08_hybrid_route_proof.rs` asserts the route of each query,
+//!   answered by the vector top-k snapshot route. A `BM25_SCORE`-only order with a WHERE clause
+//!   is answered by the cost-based hybrid route for an admin caller with no RLS policy, and by
+//!   the generic path when RLS is active (a non-superuser role, or any RLS policy). This file
+//!   does not check routes;
+//!   `e2e_tra08_hybrid_route_proof.rs` asserts the route of the role-side denial and regex
+//!   queries and of the admin `BM25_SCORE` regex query,
 //! - Custom-table BM25 top-k projection evaluation (`>1-row` scalar subquery), and
 //! - Legacy `ALTER TABLE DELETE/UPDATE`.
 //!
@@ -329,9 +333,12 @@ fn tra08_hybrid_search_correlated_subquery_fails_closed_then_succeeds_after_gran
 #[test]
 fn tra08_hybrid_search_runtime_regex_error_reaches_take_eval_error() {
     // A row-dependent invalid regex pattern (`name = '[unclosed'`) across COSINE_DISTANCE,
-    // BM25_SCORE, and RRF orderings (no subquery in WHERE) — every variant must fail closed via
-    // `take_eval_error()` on its hybrid route (vector top-k snapshot for COSINE_DISTANCE/RRF,
-    // cost-based hybrid for BM25_SCORE; routes asserted in `e2e_tra08_hybrid_route_proof.rs`).
+    // BM25_SCORE, and RRF orderings (no subquery in WHERE), run as admin — every variant must
+    // fail closed via `take_eval_error()` on its hybrid route (vector top-k snapshot for
+    // COSINE_DISTANCE/RRF, cost-based hybrid for BM25_SCORE). This test does not read the route
+    // counters; `tra08_route_proof_admin_bm25_regex_error_fails_closed_on_cbo_hybrid_route` in
+    // `e2e_tra08_hybrid_route_proof.rs` asserts the cost-based route for the same BM25_SCORE
+    // query, and the role-side tests there assert the vector top-k route for the other orders.
     let g = DirGuard(temp_dir("hybrid_regex_err"));
     let db = TrajectDb::open(DbConfig::new(&g.0)).unwrap();
 

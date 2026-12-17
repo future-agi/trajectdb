@@ -6,6 +6,10 @@ Reads either:
   - a raw JSON report produced by `examples/clickbench_100m.rs --verify-duckdb-parquet ... --out-json ...`
 
 and renders (or `--check` verifies) the per-query ClickBench markdown table without hand edits.
+
+Both modes first check that the query identifiers are distinct members of Q00-Q42 and that the
+parity summary agrees with the per-query verdicts. `--check` then requires the scorecard to hold
+exactly one copy of the rendered table, row for row.
 """
 
 from __future__ import annotations
@@ -16,6 +20,10 @@ import math
 import sys
 from pathlib import Path
 
+ACCEPTED_VERDICTS = frozenset({"EXACT", "TIE_BREAK_MATCH", "UNORDERED_LIMIT_MATCH"})
+ALL_VERDICTS = ACCEPTED_VERDICTS | {"UNVERIFIED", "MISMATCH", "ERROR"}
+OFFICIAL_QUERY_IDS = frozenset(f"Q{n:02d}" for n in range(43))
+
 
 def geomean(vals: list[float]) -> float:
     return math.exp(sum(math.log(max(v, 0.001)) for v in vals) / len(vals)) if vals else 0.0
@@ -23,6 +31,13 @@ def geomean(vals: list[float]) -> float:
 
 def fmt_ratio(r: float) -> str:
     return f"**{r:.2f}x**" if r >= 1.0 else f"{r:.2f}x"
+
+
+def parity_cell(data: dict, passed: int, total: int) -> str:
+    # Only a verified full-suite report may show a bare pass count; subsets and runs without a
+    # DuckDB comparison stay marked unverified even when every checked query passed.
+    cell = f"{passed}/{total}"
+    return cell if data["summary"]["parity"]["verified"] else f"Unverified ({cell})"
 
 
 def render_table(data: dict) -> str:
@@ -35,7 +50,7 @@ def render_table(data: dict) -> str:
         lines.append("|---|---:|---:|---:|---:|---:|---:|---:|---|")
         t_c_vals, d_c_vals, t_h_vals, d_h_vals = [], [], [], []
         passed = 0
-        has_v3 = any("trajectdb_v3_baseline" in q or "trajectdb_v3" in q for q in queries)
+        v3_hot: list[float] = []
         for q in queries:
             tdb = q["trajectdb_v4"]
             ddb = q.get("duckdb_2_0_1_same_vm") or q["duckdb_2_0_1"]
@@ -47,7 +62,9 @@ def render_table(data: dict) -> str:
             v3h = v3.get("hot_min_ms")
             cr = dc / tc
             hr = dh / th
-            v3_cell = fmt_ratio(v3h / th) if v3h else "—"
+            if v3h is not None:
+                v3_hot.append(v3h)
+            v3_cell = fmt_ratio(v3h / th) if v3h is not None else "—"
             parity = q.get("parity") or "UNVERIFIED"
             if parity in ("EXACT", "TIE_BREAK_MATCH", "UNORDERED_LIMIT_MATCH"):
                 passed += 1
@@ -62,13 +79,16 @@ def render_table(data: dict) -> str:
         th_sum, dh_sum = sum(t_h_vals), sum(d_h_vals)
         tc_gm, dc_gm = geomean(t_c_vals), geomean(d_c_vals)
         th_gm, dh_gm = geomean(t_h_vals), geomean(d_h_vals)
-        parity_sum = f"{passed}/{len(queries)}" if passed == len(queries) else f"Unverified ({passed}/{len(queries)})"
-        v3_sum = "—" if not has_v3 else "—"
+        parity_sum = parity_cell(data, passed, len(queries))
+        # V3 aggregates need a V3 timing for every query; otherwise they compare different sets.
+        complete_v3 = len(v3_hot) == len(queries)
+        v3_sum = fmt_ratio(sum(v3_hot) / th_sum) if complete_v3 else "—"
+        v3_gm = fmt_ratio(geomean(v3_hot) / th_gm) if complete_v3 else "—"
         lines.append(
             f"| **SUM** | **{tc_sum:.2f}** | {dc_sum:.2f} | {fmt_ratio(dc_sum / tc_sum)} | **{th_sum:.2f}** | {dh_sum:.2f} | {fmt_ratio(dh_sum / th_sum)} | {v3_sum} | {parity_sum} |"
         )
         lines.append(
-            f"| **GEOMEAN** | **{tc_gm:.2f}** | {dc_gm:.2f} | {fmt_ratio(dc_gm / tc_gm)} | **{th_gm:.2f}** | {dh_gm:.2f} | {fmt_ratio(dh_gm / th_gm)} | — | — |"
+            f"| **GEOMEAN** | **{tc_gm:.2f}** | {dc_gm:.2f} | {fmt_ratio(dc_gm / tc_gm)} | **{th_gm:.2f}** | {dh_gm:.2f} | {fmt_ratio(dh_gm / th_gm)} | {v3_gm} | — |"
         )
     elif "duckdb_2_0_1_same_vm" in queries[0]:
         lines.append(
@@ -99,7 +119,7 @@ def render_table(data: dict) -> str:
         th_sum, dh_sum = sum(t_h_vals), sum(d_h_vals)
         tc_gm, dc_gm = geomean(t_c_vals), geomean(d_c_vals)
         th_gm, dh_gm = geomean(t_h_vals), geomean(d_h_vals)
-        parity_sum = f"{passed}/{len(queries)}" if passed == len(queries) else f"Unverified ({passed}/{len(queries)})"
+        parity_sum = parity_cell(data, passed, len(queries))
         lines.append(
             f"| **SUM** | **{tc_sum:.2f}** | {dc_sum:.2f} | {fmt_ratio(dc_sum / tc_sum)} | **{th_sum:.2f}** | {dh_sum:.2f} | {fmt_ratio(dh_sum / th_sum)} | — | {parity_sum} |"
         )
@@ -131,56 +151,59 @@ def render_table(data: dict) -> str:
 
 def check_parity_integrity(data: dict, scorecard_path: Path | None) -> None:
     queries = data["queries"]
-    counts: dict[str, int] = {}
+    present = [q["id"] for q in queries]
+    if not present or len(set(present)) != len(present) or not set(present) <= OFFICIAL_QUERY_IDS:
+        raise SystemExit("ERROR: query identifiers must be distinct members of Q00-Q42")
+    counts = dict.fromkeys(sorted(ALL_VERDICTS), 0)
     for q in queries:
-        p = q.get("parity")
-        if p is None:
-            raise SystemExit(f"ERROR: {q['id']} has null parity")
-        counts[p] = counts.get(p, 0) + 1
-    p_sum = data["summary"]["parity"]
-    bd = p_sum["breakdown"]
-    if sum(bd.values()) != p_sum["total"] or p_sum["total"] != len(queries):
-        raise SystemExit(f"ERROR: parity breakdown {bd} does not sum to total {p_sum['total']}")
-    for k, v in counts.items():
-        if bd.get(k, 0) != v:
-            raise SystemExit(f"ERROR: breakdown[{k}]={bd.get(k)} != observed {v}")
-    if p_sum.get("verified") is True and (
-        p_sum["total"] != 43
-        or bd.get("UNVERIFIED", 0) != 0
-        or bd.get("MISMATCH", 0) != 0
-        or bd.get("ERROR", 0) != 0
-    ):
-        raise SystemExit(
-            f"ERROR: parity.verified=true is invalid for total={p_sum['total']} breakdown={bd}"
-        )
-    if scorecard_path is not None:
-        sc = scorecard_path.read_text()
-        if "| None |" in sc or "parity: null" in sc:
-            raise SystemExit(f"ERROR: {scorecard_path} still contains stale None / parity: null")
-        expected_table = render_table(data).strip()
-        if expected_table not in sc:
-            # Find the exact first differing row for clear diagnostics.
-            sc_lines = set(ln.strip() for ln in sc.splitlines())
-            for exp_ln in expected_table.splitlines():
-                if exp_ln.strip() not in sc_lines:
-                    raise SystemExit(
-                        f"ERROR: {scorecard_path} table mismatch; expected row:\n  {exp_ln}"
-                    )
-            raise SystemExit(
-                f"ERROR: {scorecard_path} does not contain the exact rendered table block"
-            )
+        verdict = q.get("parity")
+        if verdict not in counts:
+            raise SystemExit(f"ERROR: {q['id']} has invalid parity {verdict!r}")
+        counts[verdict] += 1
+    summary = data["summary"]["parity"]
+    if summary["breakdown"] != counts or summary["total"] != len(queries):
+        raise SystemExit(f"ERROR: parity breakdown differs from the observed verdicts {counts}")
+    passed = sum(counts[key] for key in ACCEPTED_VERDICTS)
+    failed = counts["MISMATCH"] + counts["ERROR"]
+    # Only a full 43-query run with every verdict accepted may claim verified parity.
+    if (summary["passed"] != passed or summary.get("failed", 0) != failed
+            or summary["unverified"] != counts["UNVERIFIED"]
+            or summary["verified"] is not (passed == len(OFFICIAL_QUERY_IDS))):
+        raise SystemExit("ERROR: parity summary contradicts per-query verdicts")
+    if scorecard_path is None:
+        return
+    if not scorecard_path.is_file():
+        raise SystemExit(f"ERROR: missing scorecard {scorecard_path}")
+    text = scorecard_path.read_text()
+    if "| None |" in text or "parity: null" in text:
+        raise SystemExit(f"ERROR: {scorecard_path} still contains stale None / parity: null")
+    # The whole table must match: header, every query row, SUM and GEOMEAN, and nothing more.
+    lines = text.splitlines()
+    expected = render_table(data).splitlines()
+    if lines.count(expected[0]) != 1:
+        raise SystemExit(f"ERROR: expected one matching table in {scorecard_path}")
+    start = lines.index(expected[0])
+    end = start
+    while end < len(lines) and lines[end].startswith("|"):
+        end += 1
+    if end - start != len(expected):
+        raise SystemExit(f"ERROR: row count differs from {scorecard_path}")
+    for position, (actual, wanted) in enumerate(zip(lines[start:end], expected), start + 1):
+        if actual != wanted:
+            raise SystemExit(f"ERROR: {scorecard_path}:{position} differs from JSON. Expected {wanted}")
 
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="Verify or render ClickBench 100M scorecard tables from JSON.")
     ap.add_argument("--json", type=Path, default=Path("benchmarks/clickbench/gcp_100m_c4a_standard_16.json"))
     ap.add_argument("--scorecard", type=Path, default=Path("benchmarks/clickbench/SCORECARD_100M_GCP.md"))
-    ap.add_argument("--check", action="store_true", help="Verify JSON parity breakdown & full scorecard table match.")
+    ap.add_argument("--check", action="store_true",
+                    help="Verify the parity summary and that the scorecard holds the entire rendered table.")
     args = ap.parse_args()
     data = json.loads(args.json.read_text())
+    check_parity_integrity(data, args.scorecard if args.check else None)
     if args.check:
-        check_parity_integrity(data, args.scorecard if args.scorecard.exists() else None)
-        print(f"OK: {args.json} ({len(data['queries'])} queries) matches {args.scorecard} full table verbatim.")
+        print(f"OK: {args.json} ({len(data['queries'])} queries) matches the entire table in {args.scorecard}.")
         return 0
     sys.stdout.write(render_table(data))
     return 0

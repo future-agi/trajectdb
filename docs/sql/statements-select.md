@@ -2,11 +2,47 @@
 
 `SELECT` retrieves, filters, joins, expands, aggregates, windows, sorts, and formats rows from built-in AI telemetry tables (`spans`, `traces`, `conversations`, `users`, `scores`, `memories`, `sensor_frames`, and more), user-defined `.ctseg` custom tables, incremental Materialized Views, and `system.*` introspection views.
 
-An unrecognized function raises an error. An unknown column, however, can evaluate to `NULL` without an error. In a `WHERE` comparison this can remove all rows. Check the names in `DESCRIBE` or [system.columns](../reference/system-tables.md) when a query unexpectedly returns nothing.
+Every query is validated before execution: calling an unrecognized SQL function fails fast with an explicit error (`unknown SQL function <name>`) rather than silently evaluating to `NULL`. When executed over the ClickHouse HTTP or Native TCP interfaces, `FORMAT JSON` and `FORMAT JSONCompact` infer accurate ClickHouse column types in `meta` — including online extension columns and `JSON`/`Dynamic` columns — even when a query returns zero rows.
 
-## Clause order
+An unknown column, however, can evaluate to `NULL` without an error. In a `WHERE` comparison this can remove all rows. Check the names in `DESCRIBE` or [system.columns](../reference/system-tables.md) when a query unexpectedly returns nothing.
 
-Start with optional `WITH` definitions, then `SELECT`, `FROM`, `SAMPLE`, joins, `PREWHERE`, `WHERE`, `GROUP BY`, `HAVING`, `ORDER BY`, `LIMIT` and `OFFSET` as needed. A query can participate in set operations and use a trailing output `FORMAT` over ClickHouse HTTP. Trailing `SETTINGS` are parsed and ignored.
+---
+
+## Syntax Grammar
+
+<!-- illustrative -->
+```text
+[ EXPLAIN [ ANALYZE | ESTIMATE ] ]
+[ WITH cte_name AS ( <select_stmt> ) [, ...] ]
+SELECT [ DISTINCT ]
+    * [ EXCEPT ( col1 [, ...] ) ]
+  | alias.* [ EXCEPT ( col1 [, ...] ) ]
+  | <expr> [ [ AS ] alias ] [, ...]
+[ FROM <table_ref> [ FINAL ] [ [ AS ] table_alias ] ]
+[ SAMPLE <factor> ]
+[ [ LEFT | INNER ] ARRAY JOIN <expr> [ [ AS ] alias ] [, ...] ]
+[ [ GLOBAL ] [ ANY | ALL | SEMI | ANTI | ASOF ]
+  [ INNER | LEFT [ OUTER ] | RIGHT [ OUTER ] | FULL [ OUTER ] | CROSS ]
+  JOIN <table_ref> [ FINAL ] [ [ AS ] join_alias ] [ ON <join_condition> | USING ( col [, ...] ) ] ] ...
+[ PREWHERE <bool_expr> ]
+[ WHERE <bool_expr> ]
+[ GROUP BY <expr> [, ...] [ WITH ROLLUP ] ]
+[ HAVING <bool_expr> ]
+[ ORDER BY <expr> [ ASC | DESC ] [ NULLS FIRST | NULLS LAST ] [, ...] ]
+[ LIMIT <n> BY <expr> [, ...] ]
+[ LIMIT <count> | LIMIT <offset>, <count> ]
+[ OFFSET <offset> ]
+[ UNION [ ALL | DISTINCT ] | INTERSECT | EXCEPT <select_stmt> ] ...
+[ SETTINGS key = value [, ...] ]
+[ FORMAT <format_name> ]
+```
+
+A trailing output `FORMAT` applies over ClickHouse HTTP. Trailing `SETTINGS` are parsed and ignored (see [`SETTINGS`](#settings)).
+
+!!! note "Parser & Complexity Guards"
+    The SQL parser enforces strict safety limits to protect shared clusters from pathological queries: maximum nesting depth of **64**, maximum expression AST node count of **2,048**, and maximum chained set operations (`UNION`/`INTERSECT`/`EXCEPT`) of **32**.
+
+---
 
 ## Lexical Rules: Identifiers, Strings & Comments
 
@@ -21,7 +57,7 @@ Start with optional `WITH` definitions, then `SELECT`, `FROM`, `SAMPLE`, joins, 
 | **Array literal** | `['a', 'b', 'c']` | Constructs a typed JSON array value; equivalent to `array('a', 'b', 'c')`. |
 | **Tuple literal** | `('prod', 42)` | Constructs a tuple value for composite dictionary keys, keyset comparisons, or `tuple(...)` expressions. |
 | **Type cast (`::` & `CAST`)** | `expr::Type`, `CAST(expr, 'Type')`, `CAST(expr AS Type)` | Supports PostgreSQL/ClickHouse `::` casts (e.g., `['...']::Array(UUID)`) and 2-argument ClickHouse `CAST(NULL, 'Nullable(Float64)')`, unwrapping `Nullable(...)`, `LowCardinality(...)`, `Array(...)`, `Decimal*`, `DateTime*`, `Int*`, and `UInt*`. Type names use the same aliases as table definitions, including `INT2`, `INT4`, `FLOAT4`, `FLOAT8`, `TINYINT`, `SMALLINT` and `NUMERIC(p,s)`. Unknown targets raise a query error. |
-| **Typed JSON dot-path** | `col.path.sub.:Type` | ClickHouse typed JSON path extraction (e.g., `attributes_extra.gen_ai.request.model.:String`, `resource_attrs.service.name.:String`). |
+| **Typed JSON dot-path** | `col.path.sub.:Type` | ClickHouse 25.x typed JSON path extraction (e.g., `attributes_extra.gen_ai.request.model.:String`, `resource_attrs.service.name.:String`). |
 | **Postfix tuple access** | `expr.1`, `expr.2` | **1-based** tuple element extraction on any expression (e.g., `argMax(tuple(x, y), _version).1`, `usage_metrics.2`, `tupleElement(e, 10).1`), while preserving **0-based** JSON dot-path array traversal (`payload.items.0.name`). |
 | **Postfix subscripting** | `expr[index_expr]` | Arbitrary expression indexing on arrays and maps (e.g., `arrayMap(x -> x * 2, arr)[1]`, `arr[tupleElement(g, 2)]`). |
 | **Numeric literals** | `42`, `3.14`, `1e-5`, `2.5E+3` | Signed 64-bit integers and 64-bit IEEE-754 floats (including scientific notation). |
@@ -59,9 +95,12 @@ ORDER BY e.err_spans DESC
 LIMIT 20;
 ```
 
+!!! note "Scope Boundary"
+    Non-recursive CTEs and both uncorrelated and correlated `IN` / `NOT IN` / `EXISTS` / scalar subqueries are supported in `SELECT`. Recursive CTEs (`WITH RECURSIVE`) are not supported; for parent-child trace trees, use [`SHOW TREE` or self-joins on `parent_span_id`](atql-and-ai-queries.md).
+
 ### Correlated subqueries
 
-Use an outer alias in the predicate of a scalar subquery, `[NOT] EXISTS` or `[NOT] IN`. For example, the inner comparison below references `a.n`. Recursive CTEs are unsupported. For trace trees use [SHOW TREE](atql-and-ai-queries.md).
+Use an outer alias in the predicate of a scalar subquery, `[NOT] EXISTS` or `[NOT] IN`. For example, the inner comparison below references `a.n`.
 
 <!-- test -->
 ```sql
@@ -70,7 +109,7 @@ SELECT n FROM (SELECT 1 AS n) a
 WHERE EXISTS (SELECT 1 FROM (SELECT 1 AS k) b WHERE b.k = a.n);
 ```
 
-A correlated mutation can fail with `correlated subqueries are not supported in DELETE/UPDATE/ALTER TABLE DML predicates or assignments`. Precompute keys or use an uncorrelated subquery. See `tests/e2e_tra08_correlated_subquery_errors.rs` and `tests/e2e_tra181_dml_subqueries.rs`.
+A correlated mutation can fail with `correlated subqueries are not supported in DELETE/UPDATE/ALTER TABLE DML predicates or assignments`. Precompute keys or use an uncorrelated subquery.
 
 ---
 
@@ -105,7 +144,7 @@ LIMIT 20;
 | Table Reference Form | Examples | Notes |
 | :--- | :--- | :--- |
 | **Built-in tables & aliases** | `spans`, `observations`, `traces`, `users`, `conversations`, `sessions`, `scores`, `annotations`, `memories`, `sensor_frames`, `attribute_catalog` | See [Built-in Tables](../reference/built-in-tables.md) for full schemas. |
-| **Database-qualified tables** | `default.spans`, `analytics.eval_runs` | The qualifier must match the table's database. Unqualified names use the session or request database, otherwise `default`. |
+| **Database-qualified tables** | `default.spans`, `analytics.eval_runs` | The qualifier must match the table's database. Unqualified names use the session or request database, otherwise `default`. `system.*` is always available. |
 | **System virtual tables** | `system.tables`, `system.columns`, `system.parts`, `system.query_log`, `system.processes`, `system.migrations` | See [System Tables](../reference/system-tables.md). |
 | **User-defined custom tables** | `customer_eval_runs`, `billing_ledger` | Disk-paged `.ctseg` tables created via `CREATE TABLE`. |
 | **Materialized Views** | `mv_hourly_spend`, `mv_target_hourly` | Query incrementally maintained MV state with `*Merge` functions. |
@@ -134,7 +173,7 @@ JOIN spans s ON r.trace_id = s.trace_id;
 
 ### `SAMPLE`
 
-`SAMPLE` takes a numeric fraction, for example `0.1`. It does not take a target row count or a ratio expression. The table declaration `SAMPLE BY` is discarded.
+`SAMPLE <factor>` applies deterministic fractional sampling (e.g., `SAMPLE 0.1` for 10% of rows) before aggregation or projection, ideal for exploratory latency and cost dashboards over very large span windows. It takes a numeric fraction only, not a target row count or a ratio expression. The table declaration `SAMPLE BY` is discarded.
 
 <!-- test -->
 ```sql
@@ -220,6 +259,8 @@ LIMIT 50;
 
 ### `PREWHERE` & `WHERE`
 
+A flat series of `AND` or `OR` conditions accepts up to 128 operands per operator. `AND` binds more tightly than `OR`. The parser preserves operand order and groups adjacent terms into a balanced tree, so 128 comparisons add seven logical levels. The query-wide expression budget and nesting limits still apply to the conditions themselves.
+
 Both `PREWHERE` and `WHERE` filter rows prior to grouping and projection. When both clauses are present, TrajectDB conjoins them (`PREWHERE AND WHERE`) and pushes selective predicates down to `.tseg`/`.ctseg` min/max zone maps, Split-Block Bloom filters, trigram Blooms, and the `.tidx` Unicode FST inverted index.
 
 #### Supported Filter Operators
@@ -285,6 +326,15 @@ ORDER BY spend_usd DESC;
 ### Window Functions (`OVER (...)`)
 
 Window functions compute ranking, lag/lead offsets, and partition-wide or cumulative running aggregates without collapsing rows.
+
+<!-- illustrative -->
+```text
+<window_func>( [args...] ) OVER (
+    [ PARTITION BY col1 [, col2 ...] ]
+    [ ORDER BY col1 [ ASC | DESC ] [, ...] ]
+    [ ROWS BETWEEN <start> AND <end> ]
+)
+```
 
 The default ordered frame ends at the last tied row. Specify `ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING` for a full ordered partition.
 
@@ -369,7 +419,7 @@ WHERE project_id = 'acme_prod';
 
 ### `SETTINGS`
 
-Trailing `SETTINGS` are **parsed and ignored** on SELECT and set-operation queries. Neither timeout nor parallelism changes in the example below. Configure actual server limits such as `--max-query-ms` at startup.
+ClickHouse-compatible trailing `SETTINGS key = value [, ...]` clauses are accepted on `SELECT` and set-operation queries so ClickHouse drivers, migration scripts, and BI tools execute without syntax errors. They are **parsed and ignored**: neither timeout nor parallelism changes in the example below. Configure actual server limits such as `--max-query-ms` at startup.
 
 <!-- test -->
 ```sql
@@ -396,7 +446,7 @@ Over the ClickHouse HTTP interface (`GET /?query=...` or `POST /`), specify the 
 | **`JSONCompactEachRow`**, **`JSONCompactEachRowWithNames`**, **`JSONCompactEachRowWithNamesAndTypes`** | — | `application/x-ndjson` | Positional arrays with optional name and type headers. |
 | **`JSON`** | — | `application/json` | ClickHouse object with typed `meta`, array-of-objects `data`, `rows`, and `statistics` (`elapsed`, `rows_read`, `bytes_read`). |
 | **`JSONCompact`** | — | `application/json` | ClickHouse object with typed `meta`, array-of-arrays `data`, `rows`, and `statistics`. Compact wire footprint. |
-| **`JSONEachRow`** | `NDJSON` | `application/x-ndjson; charset=utf-8` | Newline-delimited JSON objects (the result set is materialized in memory before formatting the HTTP response; see [HTTP REST API limits](../interfaces/http-rest-api.md#limits)). |
+| **`JSONEachRow`** | `NDJSON` | `application/x-ndjson; charset=utf-8` | Streaming newline-delimited JSON objects flushed in 256-row HTTP chunks. The result set is materialized in memory before formatting the HTTP response; see [HTTP REST API limits](../interfaces/http-rest-api.md#limits). |
 | **`CSV`** | — | `text/csv; charset=utf-8` | RFC 4180 CSV without header row. |
 | **`CSVWithNames`** | — | `text/csv; charset=utf-8` | RFC 4180 CSV with column-name header row. |
 | **`Pretty`** | — | `text/plain; charset=utf-8` | Human-readable ASCII box table for terminal inspection. |
@@ -443,7 +493,7 @@ curl -fsSG "${TDB_URL:-http://127.0.0.1:4318}/" \
 
 ### PostgreSQL-Style Prepared Statements (`PREPARE` / `EXECUTE` / `DEALLOCATE`)
 
-Use positional parameters in a prepared statement. Keep a literal space on each side of `AS` when declaring the template.
+For repeated analytical queries over SQL sessions or PGwire (`:5432`), use `PREPARE` with positional `$1`, `$2`, ... placeholders. Keep a literal space on each side of `AS` when declaring the template.
 
 <!-- test -->
 ```sql

@@ -380,7 +380,8 @@ export class TrajectEdgeInstance {
 
   /**
    * Derive a 256-bit XChaCha20-Poly1305 encryption key from `(passphrase, salt)` using
-   * 100,000 rounds of salted iterated BLAKE3 KDF and activate encryption on this database.
+   * PBKDF2-HMAC-SHA256 with 600,000 iterations (salt of at least 16 bytes) and activate
+   * encryption on this database.
    */
   setEncryptionPassphrase(passphrase, salt) {
     const handle = this._requireOpen();

@@ -1,25 +1,27 @@
 # Built-In Tables Reference
 
-Use these tables to query traces, scores and other telemetry. The built-in `spans` and `scores` tables support online schema extensions. Other tables can be derived views or require specific ingest routes.
+TrajectDB ships with purpose-built, deeply indexed built-in tables for LLM/AI agent observability, evaluations, cognitive memory, voice AI, robotics, and schema discovery — **all** freely joinable with any user-defined custom table (`CREATE TABLE ...`) and **extensible online** via `ALTER TABLE spans|scores ADD/RENAME/MODIFY/CLEAR/DROP COLUMN`. Only `spans` and `scores` take schema extensions. Other tables can be derived views or require specific ingest routes.
 
 ---
 
-## Built-In Table Catalog & ClickHouse aliases
+## Built-In Table Catalog & ClickHouse Drop-In Aliases
 
-| Canonical Table | Storage Engine | Aliases | Primary Purpose |
+| Canonical Table | Storage Engine | Built-In Drop-In Aliases | Primary Purpose |
 | :--- | :--- | :--- | :--- |
-| **`spans`** | `NativeColumnar` (`.tseg` + `SA02` + `TIX2` FST + `.tdv`) | `observations`, `tracer_observation_span`, `tracer_observation_span_v2` | Individual LLM, Tool, MCP, Agent, Retriever, Guardrail & Robotics spans |
-| **`traces`** | `NativeRollup` | `tracer_trace` | Trace trees with critical path, depth, anomaly detection & joined eval scores |
-| **`scores`** | `NativeLSM` (`.tsst`) | `eval_results`, `tracer_eval_logger`, `tracer_eval_logger_v2`, `model_hub_score` | Mutable late-arriving evaluation scores & automated grades (LWW) |
-| **`annotations`** | `NativeLSM` (`.tsst`) | Shares LSM overlay with `scores` | Human & automated annotations linked to traces/spans |
-| **`conversations`** | `NativeRollup` | `sessions`, `trace_sessions` | Multi-turn conversation/session cost, token, latency & quality rollups |
-| **`users`** | `NativeRollup` | `end_users` | Per-user spend, conversation count, trace count, pass rate & avg score |
-| **`experiments`** | `NativeLSM` | `dataset_runs` | Registered evaluation experiments, dataset versions & model baselines |
-| **`attribute_catalog`** | `NativeShredded` | `observed_attribute_keys`, `property_definition_catalog` | Live catalog of all shredded `SA02` span attribute keys & min/max stats |
-| **`trajectories`** | `NATIVE_TRAJECTORY` (`DIFF TRAJECTORIES`, Merkle DAG) | Queried via `traces`/`spans` + ATQL trajectory operators | Multi-step prefix-deduplicated agent trajectories & RLVR/DPO rollouts |
-| **`memories`** | `NATIVE_MEMORY` | — | Working, episodic, semantic, procedural, world-model and skill memories |
+| **`spans`** | `NATIVE_COLUMNAR` (`.tseg` + `SA02` + `TIX2` FST + `.tdv`) | `observations`, `tracer_observation_span`, `tracer_observation_span_v2` | Individual LLM, Tool, MCP, Agent, Retriever, Guardrail & Robotics spans |
+| **`traces`** | `NATIVE_ROLLUP` | `tracer_trace` | Trace trees with critical path, depth, anomaly detection & joined eval scores |
+| **`scores`** | `NATIVE_LSM` (`.tsst`) | `eval_results`, `tracer_eval_logger`, `tracer_eval_logger_v2`, `model_hub_score` | Mutable late-arriving evaluation scores & automated grades (LWW) |
+| **`annotations`** | `NATIVE_LSM` (`.tsst`) | Shares LSM overlay with `scores` | Human & automated annotations linked to traces/spans |
+| **`conversations`** | `NATIVE_ROLLUP` | `sessions`, `trace_sessions` | Multi-turn conversation/session cost, token, latency & quality rollups |
+| **`users`** | `NATIVE_ROLLUP` | `end_users` | Per-user spend, conversation count, trace count, pass rate & avg score |
+| **`experiments`** | `NATIVE_LSM` | `dataset_runs` | Registered evaluation experiments, dataset versions & model baselines |
+| **`attribute_catalog`** | `NATIVE_SHREDDED` | `observed_attribute_keys`, `property_definition_catalog` | Live catalog of all shredded `SA02` span attribute keys & min/max stats |
+| **`trajectories`** | — (not a table; derived from `spans`/`traces` via `DIFF TRAJECTORY` and the Merkle DAG) | Queried via `traces`/`spans` + ATQL trajectory operators | Multi-step prefix-deduplicated agent trajectories & RLVR/DPO rollouts |
+| **`memories`** | `NATIVE_LSM` | — | Cognitive agent memory tiers (working, episodic, semantic, procedural, world-model, skill) |
 | **`voice_sessions`** / **`voice_turns`** | `NATIVE_VOICE` | — | LiveKit & WebRTC voice latency waterfalls (`VAD→STT→LLM→TTS→V2V`) & barge-in |
-| **`sensor_frames`** | `NATIVE_ROBOTICS` | — | LeRobot v3 / DROID multi-DoF joint kinematics, VLA latency & reward streams |
+| **`sensor_frames`** | `NATIVE_LSM` | — | LeRobot v3 / DROID multi-DoF joint kinematics, VLA latency & reward streams |
+
+`SHOW TABLES` reports these upper-case kinds. `trajectories` is not a separate table. `system.tables.engine` reports `spans`, `traces`, `scores`, `users`, `conversations`, `experiments` and `attribute_catalog` as `NativeColumnar`, `NativeRollup`, `NativeLSM` and `NativeShredded`.
 
 !!! note "Built-In `CREATE TABLE IF NOT EXISTS` Migration Compatibility"
     Running an existing ClickHouse migration containing `CREATE TABLE IF NOT EXISTS spans (...)` or `CREATE TABLE IF NOT EXISTS scores (...)` succeeds idempotently and automatically registers any non-core extra columns as persisted `BuiltinColumnExtension`s. Running `CREATE TABLE spans (...)` *without* `IF NOT EXISTS` is rejected to protect the built-in table.
@@ -30,9 +32,9 @@ Use these tables to query traces, scores and other telemetry. The built-in `span
 
 The primary columnar telemetry table. Backed by immutable `.tseg` segments, `SA02` typed attribute shredding (supporting 2,000+ distinct attribute keys per tenant with min/max zone maps), `TIX2` Unicode case-folded FST full-text index (`SEARCH_TEXT`), `.tdv` Roaring deletion vectors, and tenant-isolated `SpanLwwKey` LWW deduplication.
 
-### Queryable span fields
+### Core Columns (`DESCRIBE spans`)
 
-Some fields come from attributes and aliases. For example, `prompt_version` appears in the query catalog but is outside the set of protected core names. For a strict list see the generated extension rules below.
+Some fields come from attributes and aliases. For example, `prompt_version` appears in the query catalog but is outside the set of protected core names. For a strict list see the generated [protected extension names](#protected-extension-names) below.
 
 | Column | Type | Description |
 | :--- | :--- | :--- |
@@ -47,7 +49,7 @@ Some fields come from attributes and aliases. For example, `prompt_version` appe
 | `workspace_id` | `String` | Workspace identifier |
 | `environment` | `String` | Deployment environment (e.g. `prod`, `staging`, `eval`) |
 | `prompt_name` | `String` | Prompt template name |
-| `prompt_version` | `String` | Prompt template version from telemetry attributes or an extension |
+| `prompt_version` | `String` | Prompt template version (from telemetry attributes or an extension) |
 | `trace_name` | `String` | Root trace display name |
 | `agent_name` | `String` | Agent identifier (e.g. `coding-agent`, `support-router`) |
 | `name` | `String` | Span operation display name (e.g. `classify_ticket`, `run_pytest`) |
@@ -63,10 +65,10 @@ Some fields come from attributes and aliases. For example, `prompt_version` appe
 | `duration_ns` | `UInt64` | Computed span duration (`end_ns - start_ns`) |
 | `duration_ms` | `Float64` | Computed span duration in milliseconds |
 | `ttft_ms` | `Float64` | Time-to-first-token latency in milliseconds |
-| `input_tokens` | `UInt64` | Total prompt tokens, including cache reads and writes |
+| `input_tokens` | `UInt64` | Input/prompt token count (total prompt tokens, including cache reads and writes) |
 | `output_tokens` | `UInt64` | Output/completion token count |
 | `total_tokens` | `UInt64` | Total tokens (`input_tokens + output_tokens`) |
-| `cost_usd` | `Float64` | Stored span cost in USD, supplied by the caller or [estimated at ingest](../OTLP_COMPATIBILITY.md#span-cost-estimation) |
+| `cost_usd` | `Float64` | Span cost in USD, supplied by the caller or [estimated at ingest](../OTLP_COMPATIBILITY.md#span-cost-estimation) |
 | `attributes` | `Map(String, String)` | Arbitrary key-value attributes (shredded into `SA02`; query via `attributes->'key'`) |
 
 ### Additional Queryable Telemetry Columns on `spans`
@@ -136,11 +138,13 @@ Virtual trace-level rollup reconstructed from `spans` + `scores` with automatic 
 
 ## 3. `scores` & `annotations` {#score-identity}
 
+Backed by the mutable **Eval LSM (`.tsst`)** so late-arriving LLM-as-a-judge grades, RLVR verifiers, and human annotations can be appended or updated hours or days after a trace finishes without rewriting immutable `.tseg` span segments. Tenant-isolated via `EvalScoreLwwKey(tenant_scope, trace_id, span_id, raw_span_id, name, score_id)`.
+
 Under a row policy on `spans` or `*`, trace-level scores require every live span of the trace to be visible. A span-level score requires a visible matching span. Filter by `trace_id` when looking up one trace. If no candidate links remain, the visibility check takes no span snapshot and reports zero segments scanned and pruned.
 
 `LIMIT` applies **after** visibility checks. An unfiltered `SELECT name FROM scores LIMIT 50` can therefore check scores across the entire store, even if the caller sees only a few. The query reserves 96 bytes per distinct `(trace_id, span_id)` link, 48 per distinct trace and one per candidate row, plus winner keys when resolving versions. At one score per trace, about 1.85 million scores alone can exhaust the default 256 MiB `max_query_memory_bytes` budget.
 
-Backed by the mutable **Eval LSM (`.tsst`)** so late-arriving LLM-as-a-judge grades, RLVR verifiers, and human annotations can be appended or updated hours or days after a trace finishes without rewriting immutable `.tseg` span segments. Tenant-isolated via `EvalScoreLwwKey(tenant_scope, trace_id, span_id, raw_span_id, name, score_id)`.
+Span reads during the check use the same budget. While the [linked-table reader](https://github.com/future-agi/trajectdb/blob/main/src/query/executor/linked_rls.rs) decodes a row group, its compressed frame, its decompressed size and each decoded span count against `max_query_memory_bytes`, so one large row group can exceed a small budget even for a single trace. The reader releases each frame and span reservation before moving to the next.
 
 | Column | Type | Description |
 | :--- | :--- | :--- |
@@ -232,17 +236,7 @@ Tracks offline and online evaluation runs comparing prompts, models, and agent v
 
 ## 7. `attribute_catalog`
 
-Local queries without span policies use shredded `SA02` metadata. With span RLS, the catalog computes statistics from visible spans, including local memtable rows. Project and organization policies can skip unrelated segments; a segment containing multiple tenants still requires row checks. Stateless manifests do not include project membership, so discovery checks every active remote segment header. Version resolution can consult trace indexes in other segments for updates or deletions, then replay discovery if a candidate was superseded.
-
-**Tenant catalog memory.** Deduplication counts against `max_query_memory_bytes` (default 256 MiB). For canonical span IDs in one tenant scope on a 64-bit server, the approximate reservations are:
-
-| Read path | Reservation |
-| :--- | :--- |
-| Local, no version resolution | 64 bytes per distinct visible span key |
-| Versioned local or any stateless read under span RLS | 128 bytes per distinct visible candidate key plus 2 bytes per candidate row, including duplicates |
-| Additional check for hidden updates or deletions | 48 bytes per distinct candidate trace when not all sources were fully visible |
-
-Other tenant scopes and noncanonical span IDs use full keys, including their strings. Attribute names, statistics and segment bookkeeping also consume budget. For example, two million distinct versioned candidates on separate traces can exceed 256 MiB when a second check is needed. SQL returns a budget error rather than partial counts. Autocomplete builds the catalog **before** filtering suggestions, so reducing `prefix` matches or `limit` cannot prevent this error. The HTTP endpoint returns 500 for a query budget or execution deadline error; the MCP tool sets `result.isError` to `true`.
+Live metadata catalog of every shredded attribute key observed across `.tseg` `SA02` subcolumns — ideal for powering filter builders and UI autocomplete:
 
 | Column | Type | Description |
 | :--- | :--- | :--- |
@@ -253,13 +247,27 @@ Other tenant scopes and noncanonical span IDs use full keys, including their str
 | `min_num` | `Float64` | Global minimum numeric value (for numeric attributes) |
 | `max_num` | `Float64` | Global maximum numeric value (for numeric attributes) |
 
+Local queries without span policies use shredded `SA02` metadata. With span RLS, the catalog computes statistics from visible spans, including local memtable rows. Project and organization policies can skip unrelated segments; a segment containing multiple tenants still requires row checks. Stateless manifests do not include project membership, so discovery checks every active remote segment header. Version resolution can consult trace indexes in other segments for updates or deletions, then replay discovery if a candidate was superseded.
+
+**Tenant catalog memory.** Deduplication counts against `max_query_memory_bytes` (default 256 MiB). For canonical span IDs in one tenant scope on a 64-bit server, the approximate reservations are:
+
+| Read path | Reservation |
+| :--- | :--- |
+| Local, no version resolution | 64 bytes per distinct visible span key |
+| Versioned local or any stateless read under span RLS | 128 bytes per distinct visible candidate key plus 2 bytes per candidate row, including duplicates |
+| Additional check for hidden updates or deletions | 48 bytes per distinct candidate trace when not all sources were fully visible |
+
+Other tenant scopes and noncanonical span IDs use full keys, including their strings. Attribute names, statistics and segment bookkeeping also consume budget. The row group being decoded also counts while in use: its compressed frame, its decompressed size and the current span. For example, two million distinct versioned candidates on separate traces can exceed 256 MiB when a second check is needed. SQL returns a budget error rather than partial counts. Autocomplete builds the catalog **before** filtering suggestions, so reducing `prefix` matches or `limit` cannot prevent this error. The HTTP endpoint returns 429 for a query budget error and 504 for an execution deadline error; the MCP tool sets `result.isError` to `true`.
+
 ---
 
 ## 8. `trajectories` & `memories`
 
 ### `trajectories` (Multi-Step Agent Rollouts)
 
-TrajectDB models agent trajectories as ordered trace trees linked to content-addressed Merkle-DAG message prefixes (`context_dag_head`, `context_depth`), evaluation outcomes (`scores`), and RLVR reward signals (`rl_signals`). Query trajectories via `spans`/`traces`, compare runs with ATQL `DIFF TRAJECTORIES 'a' VS 'b'`, or export DPO/GRPO datasets. See [ATQL & AI Trajectory Queries](../sql/atql-and-ai-queries.md).
+TrajectDB models agent trajectories as ordered trace trees linked to content-addressed Merkle-DAG message prefixes (`context_dag_head`, `context_depth`), evaluation outcomes (`scores`), and RLVR reward signals (`rl_signals`). Query trajectories via `spans`/`traces`, compare runs with ATQL `DIFF TRAJECTORY '<trace_a>' VS '<trace_b>'`, or export DPO/GRPO datasets. See [ATQL & AI Trajectory Queries](../sql/atql-and-ai-queries.md).
+
+For multipart prompts, the [message parts projection](../OTLP_COMPATIBILITY.md#genai-message-parts) determines the visible text. Non-text parts are part of the hashed message, so they can change `context_dag_head` without changing that text.
 
 ### `memories` (Cognitive Agent Memory)
 
@@ -280,7 +288,7 @@ TrajectDB models agent trajectories as ordered trace trees linked to content-add
 
 ## 9. Online Schema Extensions on `spans` & `scores` (`ALTER TABLE`)
 
-Use `ALTER TABLE` on built-in `spans` and `scores` to register or retire extension columns. The next statements change the schema. Run them only against a temporary server.
+Unlike rigid observability stores where adding a custom first-class column requires re-indexing or migrating to a separate table, TrajectDB supports **zero-rewrite online `ALTER TABLE`** directly on `spans` and `scores` (persisted atomically in `builtin_schema_extensions.json`, replicated via Multi-Raft `ExecuteDdl`, and synced to Stateless S3). The next statements change the schema. Run them only against a temporary server.
 
 <!-- test -->
 ```sql
@@ -309,9 +317,12 @@ ALTER TABLE spans DROP COLUMN IF EXISTS metadata_json;
 DESCRIBE spans;
 ```
 
+!!! info "Core Column Protection"
+    Core built-in columns (`trace_id`, `span_id`, `start_ns`, `cost_usd`, etc.) cannot be dropped or renamed, guaranteeing SDK, OTLP, and rollup compatibility. Extension columns enforce RBAC (WRITE on the target table) and are automatically captured in atomic BLAKE3 `BACKUP`/`RESTORE`.
+
 ### Protected extension names
 
-Generated from `is_core_builtin_column` in `src/engine.rs`. These are the names checked for conflicts when altering extensions. The separate catalog for `system.columns` and `SHOW CREATE TABLE` can omit protected names such as `scores.evaluator_version`.
+Generated from `is_core_builtin_column` in `src/engine.rs`. These are the names checked for conflicts when altering extensions. The separate catalog for `system.columns` and `SHOW CREATE TABLE` can omit protected names such as `scores.evaluator_version`. The query catalog can also contain aliases and attributes outside the extension registry; check a known record when selecting attribute-backed fields.
 
 <!-- generated-sql -->
 
@@ -322,22 +333,11 @@ Generated from `is_core_builtin_column` in `src/engine.rs`. These are the names 
 
 <!-- /generated-sql -->
 
-!!! info "Core Column Protection"
-    Core built-in columns (`trace_id`, `span_id`, `start_ns`, `cost_usd`, etc.) cannot be dropped or renamed, guaranteeing SDK, OTLP, and rollup compatibility. Extension columns require WRITE on the target table and are automatically captured in atomic BLAKE3 `BACKUP`/`RESTORE`.
-
 ---
-
-## Limits
-
-The query catalog can contain aliases and attributes outside the extension registry. Check a known record when selecting attribute-backed fields.
-
-## Not supported
-
-Core fields cannot be renamed or dropped as extensions.
 
 ## Related Documentation
 
-- [Data Types Reference](data-types.md) — SQL and ClickHouse types
+- [Data Types Reference](data-types.md) — All 28+ SQL & ClickHouse types
 - [Table Engines & Storage](table-engines.md) — Custom `.ctseg` tables, MergeTree engines & LWW semantics
 - [System Tables Reference](system-tables.md) — Introspect all built-in and custom tables via `system.*`
 - [OTLP & OpenInference Compatibility](../OTLP_COMPATIBILITY.md) — Automatic `gen_ai.*`, `mcp.*`, and `fi.*` attribute promotion

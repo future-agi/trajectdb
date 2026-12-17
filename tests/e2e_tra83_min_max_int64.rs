@@ -200,3 +200,86 @@ fn test_tra83_min_max_int64_exact_spans_custom_table_and_coordinator() {
     drop(srv1);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn tra83_hourly_integer_extrema_match_masked_and_unmasked_rows() {
+    const HOUR: u64 = 3_600_000_000_000;
+    const BASE: u64 = 1_762_041_600_000_000_000;
+    const ROWS: u64 = 65_537;
+    let dir = make_temp_dir("hourly");
+    let mut config = DbConfig::new(&dir);
+    config.span_memtable_flush_rows = 100_000;
+    config.enable_query_cache = false;
+    let db = TrajectDb::open(config).unwrap();
+
+    // One large segment spans several worker partitions, with an empty hour in the middle.
+    let make_span = |i: u64| {
+        let start = BASE + [0, 1, 3][i as usize % 3] * HOUR + i * 17 + 13;
+        Span {
+            trace_id: TraceId((u128::from(i % 127) + 1).to_be_bytes()),
+            span_id: SpanId((i + 1).to_be_bytes()),
+            name: "step".into(),
+            kind: SpanKind::Llm,
+            model: if i.is_multiple_of(5) { "m1" } else { "m2" }.into(),
+            start_ns: start,
+            end_ns: start + 71 + i % 251,
+            input_tokens: i % 193 + 11,
+            output_tokens: i % 71 + 7,
+            cache_read_tokens: i % 10,
+            step_index: (i % 19) as u32,
+            ..Span::default()
+        }
+    };
+    db.ingest_spans((0..ROWS).map(make_span).collect()).unwrap();
+    db.flush().unwrap();
+    for predicate in ["", "WHERE model = 'm1'"] {
+        let reference = db
+            .query(&format!(
+                "SELECT toStartOfHour(start_ns) AS h, uniq(trace_id)
+             FROM spans {predicate} GROUP BY h ORDER BY h"
+            ))
+            .unwrap();
+        let result = db
+            .query(&format!(
+                "SELECT toStartOfHour(start_ns) AS h, uniq(trace_id), min(start_ns), max(end_ns),
+                    min(duration_ns), max(input_tokens), min(output_tokens), max(total_tokens),
+                    max(cache_read_tokens), min(step_index), count(*)
+             FROM spans {predicate} GROUP BY h ORDER BY h"
+            ))
+            .unwrap();
+        assert_eq!(result.segments_scanned, 1);
+        assert_eq!(result.rows.len(), 3);
+        assert_eq!(reference.rows.len(), 3);
+        for (index, hour) in [0, 1, 3].into_iter().enumerate() {
+            let row = &result.rows[index];
+            assert_eq!(row[..2], reference.rows[index]);
+            let bucket = BASE + hour * HOUR;
+            let spans: Vec<_> = (0..ROWS)
+                .filter(|i| *i % 3 == index as u64 && (predicate.is_empty() || i.is_multiple_of(5)))
+                .map(make_span)
+                .collect();
+            let expected = [
+                spans.iter().map(|s| s.start_ns).min().unwrap(),
+                spans.iter().map(|s| s.end_ns).max().unwrap(),
+                spans.iter().map(Span::duration_ns).min().unwrap(),
+                spans.iter().map(|s| s.input_tokens).max().unwrap(),
+                spans.iter().map(|s| s.output_tokens).min().unwrap(),
+                spans.iter().map(Span::total_tokens).max().unwrap(),
+                spans.iter().map(|s| s.cache_read_tokens).max().unwrap(),
+                spans.iter().map(|s| u64::from(s.step_index)).min().unwrap(),
+                spans.len() as u64,
+            ];
+            assert_eq!(row[0], JsonValue::Int(bucket as i64));
+            assert_eq!(row.len(), 2 + expected.len());
+            for (actual, value) in row[2..].iter().zip(expected) {
+                assert!(
+                    matches!(actual, JsonValue::Int(v) if *v == value as i64),
+                    "{predicate} {bucket}: {actual:?}, expected {value}"
+                );
+            }
+        }
+    }
+    assert_eq!(db.stats().unwrap().query_cache_hits, 0);
+    drop(db);
+    std::fs::remove_dir_all(dir).unwrap();
+}

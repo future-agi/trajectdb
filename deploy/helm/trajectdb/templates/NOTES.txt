@@ -9,10 +9,24 @@ TrajectDB v{{ .Chart.AppVersion }} has been deployed to namespace '{{ .Release.N
    - SQL / ATQL Query:  POST /api/v1/query
    - Native MCP Server: POST /mcp
    - Apache Parquet:    POST /api/v1/export/parquet
-   - Prometheus:        GET  :8081/metrics
+   - Internal metrics:  http://{{ include "trajectdb.fullname" . }}-health.{{ .Release.Namespace }}.svc.cluster.local:8081/metrics
+     (plaintext ClusterIP Service for probes and Prometheus; keep it private)
 
-2. Shard PGwire (psql / psycopg / pg / SQLAlchemy — connects directly to a shard pod, not the coordinator; substitute ordinal `0..N-1` or target the headless service):
-   Host: {{ include "trajectdb.fullname" . }}-shards.{{ .Release.Namespace }}.svc.cluster.local:5432
+2. PostgreSQL wire protocol (psql / psycopg / pg / SQLAlchemy / Grafana):
+{{- if .Values.pgwire.enabled }}
+   Host: {{ include "trajectdb.fullname" . }}.{{ .Release.Namespace }}.svc.cluster.local:{{ .Values.pgwire.port | default 5432 }}
+   This is the coordinator Service. It queries every shard. Do not point clients at the shard pods
+   or the headless shard Service: each shard holds only part of the data, with TLS on it requires a
+   mesh client certificate, and the default NetworkPolicy admits only coordinator pods there.
+{{- else }}
+   Off. Set pgwire.enabled=true to serve it on the coordinator Service at
+   {{ include "trajectdb.fullname" . }}.{{ .Release.Namespace }}.svc.cluster.local:{{ .Values.pgwire.port | default 5432 }}.
+{{- end }}
+{{- if and (not .Values.tls.enabled) .Values.allowInsecureBind }}
+
+   WARNING: allowInsecureBind is on and TLS is off, so pods listen in plaintext on 0.0.0.0.
+   Isolated development clusters only. Keep the Service internal and do not publish ports.
+{{- end }}
 
 3. Verify cluster readiness:
    kubectl -n {{ .Release.Namespace }} get pods,svc,pdb

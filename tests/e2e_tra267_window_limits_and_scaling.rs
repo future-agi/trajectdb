@@ -165,6 +165,77 @@ fn test_tra267_window_linear_scaling() {
     }
 }
 
+/// Acceptance 5 control: the running SUM over an integer expression of the Float column
+/// (`SUM(toInt64(amount))`) uses prefix sums and completes on 200,000 rows under a deadline,
+/// with the exact running total.
+#[test]
+fn test_tra267_int_running_sum_control_completes_on_200k_rows() {
+    const N: usize = 200_000;
+    let tables = make_ev_table(N);
+    // A generous deadline and no memory budget: the control must complete, not race a clock.
+    let qctx = QueryExecutionContext::new(Some(120_000), 0, None);
+    let stmt = parse_select(
+        "SELECT ts, SUM(toInt64(amount)) OVER (ORDER BY ts) AS running FROM ev ORDER BY ts DESC LIMIT 3",
+    );
+    let res = execute_select_over_table_rows_with_ctx(stmt, &tables, Instant::now(), Some(&qctx))
+        .unwrap_or_else(|e| panic!("SUM(toInt64(amount)) OVER (ORDER BY ts) failed on 200k rows: {e}"));
+    // make_ev_table stores amount = i * 0.01 and toInt64 truncates, so build the same prefix sums.
+    let mut prefix = Vec::with_capacity(N + 1);
+    prefix.push(0i64);
+    for i in 1..=N {
+        let last = *prefix.last().unwrap();
+        prefix.push(last + ((i as f64) * 0.01) as i64);
+    }
+    let got: Vec<(f64, f64)> = res
+        .rows
+        .iter()
+        .map(|row| (as_f64(&row[0]), as_f64(&row[1])))
+        .collect();
+    let want: Vec<(f64, f64)> = (N - 2..=N)
+        .rev()
+        .map(|ts| (ts as f64, prefix[ts] as f64))
+        .collect();
+    assert_eq!(got, want, "last three running totals of SUM(toInt64(amount))");
+}
+
+/// Acceptance 5 control: ARRAY JOIN checks the context for every source row and charges every
+/// expanded row, so a 100,000-element array on 1,000 rows stops at the query budget within
+/// 3 s on a server that also has a 1 s deadline. This shows the harness sees enforcement.
+#[test]
+fn test_tra267_array_join_control_stops_at_the_budget() {
+    let dir = TempDirGuard::new("aj_control");
+    let mut cfg = DbConfig::new(dir.path());
+    cfg.max_query_ms = Some(1_000);
+    cfg.max_query_memory_bytes = 2 * 1024 * 1024;
+    let db = TrajectDb::open(cfg).unwrap();
+    db.query("CREATE TABLE ev_aj (ts Int64, amount Float64) ENGINE = MergeTree ORDER BY ts")
+        .unwrap();
+    for chunk in 0..5 {
+        let vals: Vec<String> = (0..200)
+            .map(|i| {
+                let id = chunk * 200 + i + 1;
+                format!("({id}, {})", (id as f64) * 0.01)
+            })
+            .collect();
+        db.query(&format!("INSERT INTO ev_aj VALUES {}", vals.join(",")))
+            .unwrap();
+    }
+    let t0 = Instant::now();
+    let err = db
+        .query("SELECT count() FROM ev_aj ARRAY JOIN range(100000) AS x")
+        .expect_err("a 100,000,000-row ARRAY JOIN must stop at the query budget");
+    let elapsed = t0.elapsed();
+    assert!(
+        err.to_string()
+            .contains("exceeded max_query_memory_bytes budget"),
+        "expected the memory budget error from ARRAY JOIN, got: {err}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(3),
+        "ARRAY JOIN took {elapsed:?} to stop"
+    );
+}
+
 #[test]
 fn test_tra267_exact_values_and_kill_query() {
     let dir = TempDirGuard::new("exact");
@@ -266,7 +337,7 @@ fn test_tra267_exact_values_and_kill_query() {
         std::thread::sleep(Duration::from_millis(5));
     }
 
-    let mut killed = false;
+    let mut killed: Option<(String, Instant)> = None;
     let deadline = Instant::now() + Duration::from_secs(5);
     while Instant::now() < deadline {
         let pl = db.query("SHOW PROCESSLIST").unwrap();
@@ -275,27 +346,52 @@ fn test_tra267_exact_values_and_kill_query() {
                 (row.first(), row.get(2))
                 && qsql.contains("quantileExactWeighted")
             {
+                let kill_at = Instant::now();
                 db.query(&format!("KILL QUERY '{qid}'")).unwrap();
-                killed = true;
+                killed = Some((qid.clone(), kill_at));
                 break;
             }
         }
-        if killed {
+        if killed.is_some() {
             break;
         }
         std::thread::sleep(Duration::from_millis(10));
     }
-    assert!(killed, "failed to find running window query in SHOW PROCESSLIST");
+    let (qid, kill_at) = killed.expect("failed to find running window query in SHOW PROCESSLIST");
 
-    let kill_err = handle
-        .join()
-        .expect("window worker panicked")
-        .expect_err("window query must abort after KILL QUERY");
+    // The client gets the cancellation error within 2 s of the KILL.
+    let kill_res = handle.join().expect("window worker panicked");
+    let returned_after = kill_at.elapsed();
+    let kill_err = kill_res.expect_err("window query must abort after KILL QUERY");
     assert!(
         kill_err
             .to_string()
             .contains("query cancelled by client request"),
         "expected cancellation error after KILL QUERY, got: {kill_err}"
+    );
+    assert!(
+        returned_after < Duration::from_secs(2),
+        "window query returned {returned_after:?} after KILL QUERY"
+    );
+
+    // The id leaves SHOW PROCESSLIST within 2 s of the KILL.
+    let gone = loop {
+        let pl = db.query("SHOW PROCESSLIST").unwrap();
+        if !pl
+            .rows
+            .iter()
+            .any(|row| matches!(row.first(), Some(JsonValue::String(id)) if *id == qid))
+        {
+            break true;
+        }
+        if kill_at.elapsed() >= Duration::from_secs(2) {
+            break false;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    assert!(
+        gone,
+        "query {qid} still listed in SHOW PROCESSLIST 2 s after KILL QUERY"
     );
 }
 

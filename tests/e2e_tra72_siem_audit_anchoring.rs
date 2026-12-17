@@ -9,11 +9,13 @@ use std::net::TcpStream;
 use std::path::PathBuf;
 
 use trajectdb::codec::json::{self, JsonValue};
+use trajectdb::crypto::aead::KeyRing;
 use trajectdb::crypto::blake3::Blake3Hasher;
 use trajectdb::engine::{DbConfig, TrajectDb};
 use trajectdb::model::ids::SpanId;
 use trajectdb::security::enterprise::{AuditEvent, AuditLogger};
 use trajectdb::server::http::{spawn_server_with_config, HttpServerConfig};
+use trajectdb::DbError;
 
 fn temp_dir(label: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
@@ -344,5 +346,250 @@ fn test_tra72_shutdown_checkpoint_anchors_buffered_read_outcomes() {
     drop(reopened);
     drop(logger);
     let _ = fs::remove_dir_all(&stopped);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// Control for case (d): a clean stop and restart with the ledger and checkpoint untouched keeps
+/// `GET /api/v1/audit/verify` at `valid: true`, so case (d)'s `valid: false` comes from the
+/// truncation and not from the restart itself.
+#[test]
+fn test_tra72_case_d_control_http_clean_restart_stays_valid() {
+    let dir = temp_dir("case_d_control");
+    let key = "tra72_admin_key";
+    let verify = |addr: &str| {
+        let (st, body) = http_req(addr, "GET", "/api/v1/audit/verify", &[("X-Api-Key", key)], b"");
+        assert_eq!(st, 200);
+        json::parse(std::str::from_utf8(&body).unwrap()).unwrap()
+    };
+
+    let before_total = {
+        let mut cfg = DbConfig::new(&dir);
+        cfg.api_keys = vec![key.into()];
+        let db = TrajectDb::open(cfg).unwrap();
+        let srv = spawn_server_with_config(db.clone(), HttpServerConfig::new("127.0.0.1:0")).unwrap();
+        for _ in 0..3 {
+            let (st, _) = http_req(
+                &srv.addr,
+                "POST",
+                "/api/v1/query",
+                &[("X-Api-Key", key)],
+                br#"{"query":"SELECT 1"}"#,
+            );
+            assert_eq!(st, 200);
+        }
+        let parsed = verify(&srv.addr);
+        assert_eq!(
+            parsed.get("valid"),
+            Some(&JsonValue::Bool(true)),
+            "positive control before restart must be valid:true, got {parsed:?}"
+        );
+        let total = parsed
+            .get("total_entries")
+            .and_then(|v| v.as_i64())
+            .unwrap_or(0);
+        assert!(total >= 3, "expected >= 3 audit entries, got {total}");
+        drop(srv);
+        total
+    };
+
+    // Restart without touching the ledger (same retry as case (d) while the previous HTTP
+    // threads release their db handle).
+    let db = {
+        let mut last_err = None;
+        let mut opened = None;
+        for _ in 0..100 {
+            let mut cfg = DbConfig::new(&dir);
+            cfg.api_keys = vec![key.into()];
+            match TrajectDb::open(cfg) {
+                Ok(d) => {
+                    opened = Some(d);
+                    break;
+                }
+                Err(e) => {
+                    last_err = Some(e);
+                    std::thread::sleep(std::time::Duration::from_millis(25));
+                }
+            }
+        }
+        opened.unwrap_or_else(|| panic!("reopen TrajectDb failed: {last_err:?}"))
+    };
+    let srv = spawn_server_with_config(db.clone(), HttpServerConfig::new("127.0.0.1:0")).unwrap();
+    let parsed = verify(&srv.addr);
+    assert_eq!(
+        parsed.get("valid"),
+        Some(&JsonValue::Bool(true)),
+        "TRA-72(d) control: a clean restart with an untouched ledger MUST stay valid:true, got {parsed:?}"
+    );
+    assert!(
+        parsed.get("checkpoint_problem").is_none(),
+        "clean restart must not report a checkpoint problem: {parsed:?}"
+    );
+    let after_total = parsed
+        .get("total_entries")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(0);
+    assert!(
+        after_total >= before_total,
+        "restart lost audit entries: {after_total} < {before_total}"
+    );
+    drop(srv);
+    drop(db);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// The checkpoint records the identifier of the key that wrote it, so an edited checkpoint read
+/// with the same key passes the key check and must fail the checkpoint MAC. Lowering the recorded
+/// count without the key is reported as a MAC mismatch, verification fails and appends are
+/// refused. Restoring the original checkpoint is the control.
+#[test]
+fn test_tra72_anchor_mac_mismatch_with_same_key_is_reported() {
+    let dir = temp_dir("anchor_mac_same_key");
+    let path = dir.join("audit").join("siem_audit.jsonl");
+    let anchor = dir.join(".siem_audit_anchor.json");
+    {
+        let logger = AuditLogger::open(&path, true).unwrap();
+        logger.log_event("alice", "admin", "acme", "q1", "/query", "allow").unwrap();
+        logger.log_event("bob", "analyst", "acme", "q2", "/query", "deny").unwrap();
+        logger.log_event("carol", "admin", "acme", "q3", "/query", "allow").unwrap();
+        assert!(logger.verify_chain().unwrap().valid);
+    }
+
+    let original = fs::read_to_string(&anchor).unwrap();
+    let mut forged = json::parse(original.trim()).unwrap();
+    match &mut forged {
+        JsonValue::Object(fields) => {
+            assert_eq!(
+                fields.get("total_entries").and_then(|v| v.as_i64()),
+                Some(3),
+                "unexpected checkpoint: {original}"
+            );
+            assert!(
+                fields.contains_key("key_id") && fields.contains_key("mac"),
+                "checkpoint must carry key_id and mac: {original}"
+            );
+            // Keep key_id and mac; claim one fewer record.
+            fields.insert("total_entries".into(), JsonValue::Int(2));
+        }
+        other => panic!("checkpoint is not a JSON object: {other:?}"),
+    }
+    fs::write(&anchor, format!("{}\n", forged.to_canonical_string())).unwrap();
+    let ledger_before = fs::read(&path).unwrap();
+
+    {
+        let reopened = AuditLogger::open(&path, true).unwrap();
+        assert_eq!(
+            reopened.checkpoint_problem().as_deref(),
+            Some("audit checkpoint MAC mismatch; check the original key source"),
+            "an edited checkpoint under the same key must be reported as a MAC mismatch"
+        );
+        let rep = reopened.verify_chain().unwrap();
+        assert!(!rep.valid, "TRA-72: edited checkpoint MUST fail verify_chain(), got {rep:?}");
+        assert!(
+            reopened
+                .log_event("mallory", "admin", "acme", "q4", "/query", "allow")
+                .is_err(),
+            "appends must be refused while the checkpoint MAC does not verify"
+        );
+    }
+    assert_eq!(
+        fs::read(&path).unwrap(),
+        ledger_before,
+        "a refused append must leave the ledger unchanged"
+    );
+
+    // Control: the original checkpoint verifies under the same key.
+    fs::write(&anchor, &original).unwrap();
+    let restored = AuditLogger::open(&path, true).unwrap();
+    assert_eq!(restored.checkpoint_problem(), None);
+    let rep = restored.verify_chain().unwrap();
+    assert!(
+        rep.valid && rep.total_entries == 3,
+        "restored checkpoint must verify, got {rep:?}"
+    );
+    drop(restored);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// Erasure receipts bind the audit tip recorded at shred time. When the chain verifies but no
+/// longer contains that tip (here the ledger and its checkpoint were deleted together while the
+/// database was stopped, a documented local limit), PROVE ERASURE must refuse and VERIFY PROOF
+/// must report the audit check as failed, although the receipt signature still verifies.
+#[test]
+fn test_tra72_erasure_proof_requires_recorded_tip_in_verified_chain() {
+    let dir = temp_dir("erasure_tip_absent");
+    let open = || {
+        let mut cfg = DbConfig::new(&dir);
+        cfg.key_ring = Some(KeyRing::new(1, [0x42u8; 32]));
+        TrajectDb::open(cfg).unwrap()
+    };
+
+    let db = open();
+    db.create_named_encryption_key("tra72_erase_k", [0x22u8; 32])
+        .unwrap();
+    assert!(db.shred_named_encryption_key("tra72_erase_k").unwrap());
+    let receipt = db.prove_erasure("tra72_erase_k").unwrap();
+    let receipt_json = receipt.to_json_value().to_canonical_string();
+    let before = db.verify_proof_json(&receipt_json).unwrap();
+    assert_eq!(
+        before.get("audit_chain_valid").and_then(|v| v.as_bool()),
+        Some(true),
+        "positive control: {before:?}"
+    );
+    assert_eq!(
+        before.get("valid").and_then(|v| v.as_bool()),
+        Some(true),
+        "positive control: {before:?}"
+    );
+    drop(db);
+
+    // Delete the ledger and its checkpoint together while stopped. The MAC key file stays.
+    fs::remove_file(dir.join("audit").join("siem_audit.jsonl")).unwrap();
+    fs::remove_file(dir.join(".siem_audit_anchor.json")).unwrap();
+
+    let db = open();
+    let chain = db.audit_logger().verify_chain().unwrap();
+    assert!(
+        chain.valid,
+        "precondition: the restarted chain itself verifies, got {chain:?}"
+    );
+    let tip_hex: String = receipt
+        .audit_chain_tip
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    assert!(!db.audit_logger().contains_verified_tip(&tip_hex).unwrap());
+
+    match db.prove_erasure("tra72_erase_k") {
+        Err(DbError::Corruption(msg)) => assert!(
+            msg.contains("refusing to issue erasure proof"),
+            "unexpected refusal: {msg}"
+        ),
+        other => panic!(
+            "TRA-72: PROVE ERASURE MUST refuse when the recorded tip is absent from a valid chain, got {other:?}"
+        ),
+    }
+    let after = db.verify_proof_json(&receipt_json).unwrap();
+    assert_eq!(
+        after.get("receipt_signature_valid").and_then(|v| v.as_bool()),
+        Some(true),
+        "the receipt signature itself is unchanged: {after:?}"
+    );
+    assert_eq!(
+        after.get("key_currently_shredded").and_then(|v| v.as_bool()),
+        Some(true),
+        "the key is still retired: {after:?}"
+    );
+    assert_eq!(
+        after.get("audit_chain_valid").and_then(|v| v.as_bool()),
+        Some(false),
+        "TRA-72: VERIFY PROOF MUST fail the audit check when the recorded tip is absent: {after:?}"
+    );
+    assert_eq!(
+        after.get("valid").and_then(|v| v.as_bool()),
+        Some(false),
+        "TRA-72: VERIFY PROOF MUST report valid:false when the recorded tip is absent: {after:?}"
+    );
+
+    drop(db);
     let _ = fs::remove_dir_all(&dir);
 }

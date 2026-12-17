@@ -1,6 +1,8 @@
 //! Consolidated integration test harness: cluster, Raft, coordinator, DST, and CDC suites.
 
 mod cluster_http_common;
+#[path = "support/postgres.rs"]
+mod postgres_fixture;
 
 #[path = "distributed_cluster.rs"]
 mod distributed_cluster;
@@ -24,22 +26,30 @@ mod e2e_cdc_live_tra92;
 mod e2e_cdc_live_tra94;
 #[path = "e2e_tra100_multiraft_auth_before_decompression.rs"]
 mod e2e_tra100_multiraft_auth_before_decompression;
+#[path = "e2e_tra123_coordinator_clickhouse_funcs.rs"]
+mod e2e_tra123_coordinator_clickhouse_funcs;
 #[path = "e2e_tra14_multiraft_peer_auth.rs"]
 mod e2e_tra14_multiraft_peer_auth;
 #[path = "e2e_tra155_multiraft_wiring_and_transfer.rs"]
 mod e2e_tra155_multiraft_wiring_and_transfer;
+#[path = "e2e_tra15_keyed_snapshot.rs"]
+mod e2e_tra15_keyed_snapshot;
 #[path = "e2e_tra15_multiraft_replication.rs"]
 mod e2e_tra15_multiraft_replication;
 #[path = "e2e_tra202_coord_single_shard_offset.rs"]
 mod e2e_tra202_coord_single_shard_offset;
 #[path = "e2e_tra210_coord_multiline_from.rs"]
 mod e2e_tra210_coord_multiline_from;
+#[path = "e2e_tra211_migration_history.rs"]
+mod e2e_tra211_migration_history;
 #[path = "e2e_tra247_cdc_idempotency_reset.rs"]
 mod e2e_tra247_cdc_idempotency_reset;
 #[path = "e2e_tra248_cdc_readd_table.rs"]
 mod e2e_tra248_cdc_readd_table;
 #[path = "e2e_tra25_coord_cache_counter.rs"]
 mod e2e_tra25_coord_cache_counter;
+#[path = "e2e_tra27_automatic_span_split.rs"]
+mod e2e_tra27_automatic_span_split;
 #[path = "e2e_tra333_coord_consistent_row_shape.rs"]
 mod e2e_tra333_coord_consistent_row_shape;
 #[path = "e2e_tra334_coord_route_parity.rs"]

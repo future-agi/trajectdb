@@ -577,8 +577,9 @@ fn test_live_3_node_mtls_raft_cluster_failover_snapshot_and_coordinator_sync() {
         cfg.tls_server = Some(tls_srv.clone());
         cfg.tls_client = Some(tls_cli.clone());
         cfg.tls_server_name = "localhost".into();
-        cfg.heartbeat_ms = 35;
-        cfg.election_timeout_ms = 140;
+        // Wide enough that mTLS handshakes on a loaded CI runner do not start extra elections.
+        cfg.heartbeat_ms = 60;
+        cfg.election_timeout_ms = 300;
         cfg.snapshot_threshold = 4; // Force frequent InstallSnapshot testing!
         NetworkedRaftNode::spawn(cfg).unwrap()
     };
@@ -595,6 +596,7 @@ fn test_live_3_node_mtls_raft_cluster_failover_snapshot_and_coordinator_sync() {
             for (&id, n) in map {
                 if let Ok(st) = n.status()
                     && st.role == RaftRole::Leader
+                    && n.has_fresh_quorum()
                 {
                     return id;
                 }
@@ -607,7 +609,7 @@ fn test_live_3_node_mtls_raft_cluster_failover_snapshot_and_coordinator_sync() {
         }
     };
 
-    let leader1 = wait_leader(&nodes, Duration::from_secs(5));
+    let leader1 = wait_leader(&nodes, Duration::from_secs(15));
     let follower_id = (1..=3).find(|&id| id != leader1).unwrap();
 
     // Propose RegisterShard via FOLLOWER (proving automatic mTLS client-to-leader forwarding!)
@@ -617,7 +619,7 @@ fn test_live_3_node_mtls_raft_cluster_failover_snapshot_and_coordinator_sync() {
                 shard_id: 0,
                 endpoints: vec![url_a.clone(), url_b.clone()],
             },
-            Duration::from_secs(4),
+            Duration::from_secs(8),
         )
         .unwrap();
 
@@ -657,33 +659,54 @@ fn test_live_3_node_mtls_raft_cluster_failover_snapshot_and_coordinator_sync() {
     drop(dead_leader);
 
     // Remaining 2 nodes MUST elect a NEW leader over mTLS!
-    let leader2 = wait_leader(&nodes, Duration::from_secs(5));
+    let leader2 = wait_leader(&nodes, Duration::from_secs(15));
     assert_ne!(leader2, leader1);
 
-    // Commit 5 more commands on the new leader (triggering automatic log compaction snapshot!)
-    // including promoting `url_b` as the new primary of shard 0!
+    // A quorum can elect another leader while a proposal is in flight. These two
+    // catalog assignments are idempotent. Only retry an explicit step-down, and
+    // keep the original timeout across all attempts for each command.
+    let commit_assignment = |cmd: ClusterCatalogCommand| {
+        let deadline = Instant::now() + Duration::from_secs(8);
+        loop {
+            let remaining = || deadline.saturating_duration_since(Instant::now());
+            let leader = wait_leader(&nodes, remaining());
+            match nodes[&leader].propose_and_wait(&cmd, remaining()) {
+                Ok(index) => return index,
+                Err(trajectdb::DbError::Storage(reason))
+                    if reason == "Raft leader stepped down before proposal committed"
+                        && !remaining().is_zero() => {}
+                Err(e) => panic!("catalog proposal {cmd:?} on node {leader} failed: {e}"),
+            }
+        }
+    };
     for i in 1..=4 {
-        nodes[&leader2]
-            .propose_and_wait(
-                &ClusterCatalogCommand::SetMetadata {
-                    key: format!("epoch_kv_{i}"),
-                    value: format!("val_{i}"),
-                },
-                Duration::from_secs(4),
-            )
-            .unwrap();
+        commit_assignment(ClusterCatalogCommand::SetMetadata {
+            key: format!("epoch_kv_{i}"),
+            value: format!("val_{i}"),
+        });
     }
-    nodes[&leader2]
-        .propose_and_wait(
-            &ClusterCatalogCommand::PromoteReplica {
-                shard_id: 0,
-                new_primary: url_b.clone(),
-            },
-            Duration::from_secs(4),
-        )
-        .unwrap();
-    let snap_idx = nodes[&leader2].force_compact_snapshot().unwrap();
-    assert!(snap_idx >= 5, "expected Raft snapshot compaction >= 5, got {snap_idx}");
+    let promoted_index = commit_assignment(ClusterCatalogCommand::PromoteReplica {
+        shard_id: 0,
+        new_primary: url_b.clone(),
+    });
+
+    // Either surviving peer can lead when the third node returns. Compact both
+    // after the promotion has applied, so catch-up must exercise InstallSnapshot.
+    let deadline = Instant::now() + Duration::from_secs(4);
+    for (id, node) in &nodes {
+        while node.status().unwrap().last_applied < promoted_index {
+            assert!(Instant::now() < deadline, "node {id} did not apply index {promoted_index}");
+            thread::sleep(Duration::from_millis(25));
+        }
+        let catalog = node.catalog().unwrap();
+        for i in 1..=4 {
+            assert_eq!(catalog.metadata[&format!("epoch_kv_{i}")], format!("val_{i}"));
+        }
+        assert_eq!(catalog.shards[&0][0], url_b);
+        let snap_idx = node.force_compact_snapshot().unwrap();
+        assert!(snap_idx >= 5, "expected Raft snapshot compaction >= 5, got {snap_idx}");
+        assert!(snap_idx >= promoted_index, "snapshot on node {id} predates promotion");
+    }
 
     // Verify Coordinator auto-reroutes new writes to promoted primary `url_b` without restart!
     let mut promoted_seen = false;

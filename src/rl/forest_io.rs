@@ -359,7 +359,12 @@ pub fn compute_rollout_forest_from_triples(
 /// Build and score a [`MerkleRolloutForest`] from pre-built [`TraceRlView`] records.
 ///
 /// - Filters by `prompt_group` (if set, matching `view.group_id`).
-/// - Uses ONLY views with finite verified rewards (`has_verified_reward == true`) and `first_dag_head`.
+/// - Uses ONLY views with finite verified rewards (`has_verified_reward == true`).
+/// - Attaches each view's reward at every head in `leaf_dag_heads` (the trace's maximal Merkle-DAG
+///   context heads, see [`super::resolve_trace_forest_heads`]). It falls back to `first_dag_head`
+///   only when `leaf_dag_heads` is empty because no span of the trace carries a `context_dag_head`.
+/// - Returns an error, like the spans path, when a selected view's DAG walk failed
+///   (`leaf_dag_heads_error` is set), instead of scoring that trace at `first_dag_head`.
 /// - Performs ZERO payload chunk reads during forest build (`hydrate_top_k == 0`).
 pub fn compute_rollout_forest_from_views(
     views: &[TraceRlView],
@@ -387,6 +392,12 @@ pub fn compute_rollout_forest_from_views(
         };
         if !reward.is_finite() {
             continue;
+        }
+        if let Some(err) = &v.leaf_dag_heads_error {
+            return Err(DbError::Corruption(format!(
+                "rollout forest: cannot resolve the Merkle-DAG leaf heads of trace {}: {err}",
+                v.trace_id.to_hex()
+            )));
         }
         if !v.leaf_dag_heads.is_empty() {
             for &head in &v.leaf_dag_heads {

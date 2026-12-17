@@ -195,7 +195,6 @@ fn test_tra336_search_text_field_parity_across_paths_rls_and_flush() {
 /// is not a searchable field on the row or streaming paths, so the `.tidx` exact-word shortcut
 /// (LIMIT lists and `count()` after FLUSH) must not match on its key or value words either.
 #[test]
-#[ignore = "TRA-336 open: on dev the pre-flush LIMIT path still matches the RLS scope attribute words (CI: '[pre_flush admin] LIMIT 50 mismatch for scope')"]
 fn test_tra336_rls_scope_attribute_is_not_searchable_on_any_path() {
     let tmp = TempDir::new("rls_scope");
     let db = TrajectDb::open(DbConfig::new(&tmp.0)).unwrap();
@@ -203,7 +202,10 @@ fn test_tra336_rls_scope_attribute_is_not_searchable_on_any_path() {
     db.query("GRANT SELECT, WRITE ON spans TO tw336").unwrap();
     db.query("CREATE POLICY tw336_pol ON spans FOR tw336 USING (user_id = 'uwriter')")
         .unwrap();
-    let sp = make_base_span(31, "scoped", "plain body");
+    // SEARCH_TEXT is a substring search, so no searchable field may contain a negative needle.
+    // (An earlier version named this span "scoped", which matched 'scope' through `name`.)
+    let (name, output) = ("tenant_row", "plain body");
+    let sp = make_base_span(31, name, output);
     let sid = sp.span_id.to_hex();
     db.ingest_spans_as_role(vec![sp], Some("tw336")).unwrap();
 
@@ -215,6 +217,16 @@ fn test_tra336_rls_scope_attribute_is_not_searchable_on_any_path() {
         ("user_id", false),
         ("uwriter", true),
     ];
+    for &(needle, hit) in cases {
+        if !hit {
+            for planted in [name, output, "acme_prod"] {
+                assert!(
+                    !planted.contains(needle),
+                    "test setup: negative needle '{needle}' must not occur in a searchable field ('{planted}')"
+                );
+            }
+        }
+    }
     for phase in ["pre_flush", "post_flush"] {
         for role in [None, Some("tw336")] {
             for &(needle, hit) in cases {
@@ -346,10 +358,30 @@ fn test_tra336_table_driven_all_searchable_fields_limit_and_unbounded() {
     });
     cases.push(("tok_toolcall_fn_uniq", s12));
 
-    let expected: Vec<(&str, String)> = cases
+    let parent = SpanId([0xAB, 0xCD, 0xEF, 0x01, 0x23, 0x45, 0x67, 0x89]);
+    assert_eq!(parent.to_hex(), "abcdef0123456789");
+    let mut s13 = make_base_span(23, "f13", "body");
+    s13.parent_span_id = Some(parent);
+    cases.push(("abcdef0123456789", s13));
+
+    let mut expected: Vec<(&str, String)> = cases
         .iter()
         .map(|(tok, sp)| (*tok, sp.span_id.to_hex()))
         .collect();
+    // Every other message field planted on the tool-call span is searchable on its own.
+    let tool_call_sid = expected
+        .iter()
+        .find(|(tok, _)| *tok == "tok_toolcall_fn_uniq")
+        .map(|(_, sid)| sid.clone())
+        .unwrap();
+    for tok in [
+        "tok_msgname_uniq",
+        "tok_tcid_uniq",
+        "tok_callid_uniq",
+        "tok_toolcall_arg_uniq",
+    ] {
+        expected.push((tok, tool_call_sid.clone()));
+    }
     db.ingest_spans(cases.into_iter().map(|(_, sp)| sp).collect())
         .unwrap();
 

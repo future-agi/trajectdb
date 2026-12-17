@@ -107,6 +107,102 @@ fn otlp_identity_rollups_and_erasure() -> trajectdb::Result<()> {
     Ok(())
 }
 
+/// Ingest one OTLP span that carries `id` under each alias key, encoded as `wire`, and in a
+/// free-text `note` attribute, where card redaction still applies.
+fn ingest_numeric_id(
+    db: &TrajectDb,
+    wire: &str,
+    id: &str,
+    aliases: &[&str],
+) -> trajectdb::Result<TraceId> {
+    let tid = TraceId::new_random();
+    let mut attributes: Vec<String> = aliases
+        .iter()
+        .map(|key| format!(r#"{{"key":"{key}","value":{{"{wire}":"{id}"}}}}"#))
+        .collect();
+    attributes.push(format!(r#"{{"key":"note","value":{{"stringValue":"card {id}"}}}}"#));
+    let body = format!(
+        r#"{{"resourceSpans":[{{"scopeSpans":[{{"spans":[{{
+            "traceId":"{}","spanId":"{}","name":"chat",
+            "startTimeUnixNano":"1760000000000000000","endTimeUnixNano":"1760000000001000000",
+            "attributes":[{}]
+        }}]}}]}}]}}"#,
+        tid.to_hex(),
+        SpanId::new_random().to_hex(),
+        attributes.join(",")
+    );
+    assert_eq!(db.ingest_otlp_json(&body)?, 1);
+    Ok(tid)
+}
+
+/// TRA-421: with span PII redaction on, card detection must not collapse a Luhn-valid numeric
+/// user ID in `user_id` or in the OTLP alias attributes, so `DELETE USER` still finds that user
+/// and only that user.
+#[test]
+fn pii_redaction_keeps_luhn_valid_numeric_user_ids_erasable() -> trajectdb::Result<()> {
+    use trajectdb::engine::DbConfig;
+
+    // Both IDs pass the Luhn check, so card redaction rewrites them in free text.
+    const USER_A: &str = "1765555200000000002";
+    const USER_B: &str = "4111111111111111";
+    const A_ALIASES: &[&str] = &["user.id", "fi.session.id", "call.id"];
+    const B_ALIASES: &[&str] = &["enduser.id"];
+    for flush in [false, true] {
+        for wire in ["stringValue", "intValue"] {
+            let ctx = format!("{wire} flush={flush}");
+            let dir = std::env::temp_dir()
+                .join(format!("otlp_luhn_ids_{}", SpanId::new_random().to_hex()));
+            let mut cfg = DbConfig::new(&dir);
+            cfg.enable_pii_redaction = true;
+            let db = TrajectDb::open(cfg)?;
+            let trace_a = ingest_numeric_id(&db, wire, USER_A, A_ALIASES)?;
+            let trace_b = ingest_numeric_id(&db, wire, USER_B, B_ALIASES)?;
+            if flush {
+                db.flush()?;
+            }
+            for (tid, id, aliases) in [(trace_a, USER_A, A_ALIASES), (trace_b, USER_B, B_ALIASES)] {
+                let spans = db.get_trace_spans(&tid)?;
+                assert_eq!(spans.len(), 1, "{ctx}");
+                let span = &spans[0];
+                // Positive control: redaction is on and these digits are card-shaped.
+                assert_eq!(
+                    span.attributes.get("note").and_then(JsonValue::as_str),
+                    Some("card [REDACTED_CARD]"),
+                    "{ctx}"
+                );
+                assert_eq!(span.user_id, id, "{ctx}");
+                let expected = if wire == "intValue" {
+                    JsonValue::Int(id.parse().expect("numeric ID"))
+                } else {
+                    JsonValue::String(id.to_string())
+                };
+                for &alias in aliases {
+                    assert_eq!(span.attributes.get(alias), Some(&expected), "{alias} {ctx}");
+                }
+            }
+            let spans_a = db.get_trace_spans(&trace_a)?;
+            assert_eq!(spans_a[0].session_id, USER_A, "{ctx}");
+            assert_eq!(spans_a[0].conversation_id, USER_A, "{ctx}");
+
+            // A collapsed ID would make this one erasure match every such user.
+            let collapsed = db.query("DELETE USER '[REDACTED_CARD]'")?;
+            assert_eq!(collapsed.rows[0][1], JsonValue::Int(0), "{ctx}");
+            let erased = db.query(&format!("DELETE USER '{USER_A}'"))?;
+            assert_eq!(erased.rows[0][1], JsonValue::Int(1), "{ctx}");
+            let left = db.query("SELECT user_id FROM spans")?;
+            assert_eq!(left.rows.len(), 1, "{ctx}");
+            assert_eq!(left.rows[0][0].as_str(), Some(USER_B), "{ctx}");
+            let erased = db.query(&format!("DELETE USER '{USER_B}'"))?;
+            assert_eq!(erased.rows[0][1], JsonValue::Int(1), "{ctx}");
+            let count = db.query("SELECT count(*) FROM spans")?;
+            assert_eq!(count.rows[0][0], JsonValue::Int(0), "{ctx}");
+            drop(db);
+            let _ = fs::remove_dir_all(dir);
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn stateless_span_ingest_erases_integer_ids_and_local_memory() -> trajectdb::Result<()> {
     use std::sync::Arc;
@@ -1037,6 +1133,9 @@ fn run_tra59_pii_redaction_suite(stateless_s3: bool, enable_pii_redaction: bool)
         "output_text LIKE '%alice.smith%'",
         "output_text LIKE '%123-45-6789%'",
         "input_text LIKE '%alice.smith%'",
+        "input_text LIKE '%alice.smith@example.com%'",
+        "input_text ILIKE '%alice.smith@example.com%'",
+        "attributes.input LIKE '%alice.smith@example.com%'",
         "input_text LIKE '%123-45-6789%'",
         "status_message LIKE '%alice.smith%'",
         "status_message LIKE '%123-45-6789%'",
@@ -1075,6 +1174,24 @@ fn run_tra59_pii_redaction_suite(stateless_s3: bool, enable_pii_redaction: bool)
             .to_canonical_string();
         assert!(prompt.contains("[REDACTED_EMAIL]"));
         assert!(!prompt.contains("alice.smith@example.com"));
+        // OTLP JSON and protobuf plant `gen_ai.input.messages`; the decoded prompt must carry
+        // the markers, not only lack the raw values (gRPC plants no messages).
+        for (path, tid) in [("otlp_json", tid_oj), ("otlp_proto", tid_op)] {
+            let trace = get_trace_json(&handle.addr, &tid.to_hex());
+            let span = trace
+                .get("spans")
+                .and_then(JsonValue::as_array)
+                .and_then(|spans| spans.first())
+                .unwrap_or_else(|| panic!("{mode}: {path} trace has no span: {trace}"));
+            let prompt = span
+                .get("input_messages")
+                .unwrap_or_else(|| panic!("{mode}: {path} span has no prompt: {span}"))
+                .to_canonical_string();
+            assert!(
+                prompt.contains("[REDACTED_EMAIL]") && prompt.contains("[REDACTED_SSN]"),
+                "{mode}: {path} prompt lacks redaction markers: {prompt}"
+            );
+        }
 
         // (a) SELECT returns NEITHER planted string
         assert!(!sel_json.contains("alice.smith@example.com"), "{mode}: SELECT leaked email: {sel_json}");
@@ -1093,8 +1210,19 @@ fn run_tra59_pii_redaction_suite(stateless_s3: bool, enable_pii_redaction: bool)
                 "{mode}: search '{pred}' must return 0 hits"
             );
         }
-        assert!(db.search_fulltext("alice.smith", 50).unwrap().is_empty());
-        assert!(db.search_fulltext("123-45-6789", 50).unwrap().is_empty());
+        if !stateless_s3 {
+            // Stateless mode builds no local index and `search_fulltext` reads only local
+            // segments and memtables there, so these searches would be empty in that mode
+            // whatever was stored. Only the local mode checks them.
+            assert!(db.search_fulltext("alice.smith", 50).unwrap().is_empty());
+            assert!(db.search_fulltext("123-45-6789", 50).unwrap().is_empty());
+            // In-run control: the local index holds the redacted text, so the empty PII
+            // searches above are not vacuous.
+            assert!(
+                !db.search_fulltext("REDACTED_EMAIL", 50).unwrap().is_empty(),
+                "{mode}: fulltext search must find the redaction marker"
+            );
+        }
 
         // (c) Byte grep of local data dir and S3 prefix finds NEITHER planted string
         if stateless_s3 {
@@ -1156,6 +1284,244 @@ fn test_tra59_pii_redaction_disabled_positive_control_stateless_s3() {
     run_tra59_pii_redaction_suite(true, false);
 }
 
+/// One ingest path for the per-path TRA-59 tests below.
+#[derive(Clone, Copy, Debug)]
+enum Tra59Path {
+    NativeJson,
+    ClickHouseJsonEachRow,
+    ClickHouseJsonEachRowVersioned,
+    OtlpJson,
+    OtlpProtobuf,
+    Dedup,
+    Grpc,
+    KafkaNats,
+}
+
+/// TRA-59 per ingest path: plant the email and the SSN through `path` alone with redaction on,
+/// flush, then check that SELECT returns the one span with only the redaction markers, that the
+/// LIKE searches find nothing, and that a byte grep of the data dir (and of the bucket in
+/// stateless S3 mode) finds no raw value. A path that skips redaction fails its own test.
+fn run_tra59_single_path(path: Tra59Path, stateless_s3: bool) {
+    use std::sync::Arc;
+    use trajectdb::engine::DbConfig;
+    use trajectdb::server::grpc::{spawn_grpc_server, GrpcServerConfig};
+    use trajectdb::storage::object_store::{LocalFsObjectStore, ObjectStore};
+    use trajectdb::storage::stateless_ingest::StatelessS3Config;
+
+    let mode = format!("{path:?}_{}", if stateless_s3 { "stateless_s3" } else { "local" });
+    let base_dir = std::env::temp_dir().join(format!(
+        "trajectdb_tra59_path_{mode}_{}",
+        SpanId::new_random().to_hex()
+    ));
+    let data_dir = base_dir.join("data");
+    let bucket_dir = base_dir.join("s3_bucket");
+    let scratch_dir = base_dir.join("s3_scratch");
+    fs::create_dir_all(&data_dir).unwrap();
+    let mut cfg = DbConfig::new(&data_dir);
+    cfg.enable_pii_redaction = true;
+    if stateless_s3 {
+        fs::create_dir_all(&bucket_dir).unwrap();
+        fs::create_dir_all(&scratch_dir).unwrap();
+        let store: Arc<dyn ObjectStore> = Arc::new(LocalFsObjectStore::new(&bucket_dir).unwrap());
+        let s3_cfg = StatelessS3Config::new("tra59/pii", &scratch_dir).with_manifest_poll_ttl_ms(0);
+        cfg = cfg.with_stateless_s3(store, s3_cfg);
+    }
+    let db = TrajectDb::open(cfg).unwrap();
+    let handle = spawn_server(db.clone(), "127.0.0.1:0", 4).unwrap();
+    let grpc = spawn_grpc_server(db.clone(), GrpcServerConfig::new("127.0.0.1:0")).unwrap();
+    let pii = "alice.smith@example.com SSN 123-45-6789";
+    let tid = TraceId::new_random();
+    let sid = SpanId::new_random();
+    // A native, ClickHouse or Kafka/NATS JSON row; `extra` adds fields after `status_message`.
+    let json_row = |extra: &str| {
+        format!(
+            r#"{{"trace_id":"{}","span_id":"{}","kind":"LLM","input":"in {pii}","output":"out {pii}","status_message":"status {pii}"{extra}}}"#,
+            tid.to_hex(),
+            sid.to_hex()
+        )
+    };
+
+    match path {
+        Tra59Path::NativeJson | Tra59Path::Dedup => {
+            let url = if matches!(path, Tra59Path::Dedup) {
+                "/api/v1/spans?dedup_span_id=1"
+            } else {
+                "/api/v1/spans"
+            };
+            let body = json_row(&format!(
+                r#","attributes":{{"nested":{{"contact":"attr {pii}"}}}},"events":[{{"name":"ev {pii}","timestamp_ns":1700000001000000000,"attributes":{{"detail":"ev attr {pii}"}}}}]"#
+            ));
+            let r = http_post(&handle.addr, url, "application/json", body.as_bytes());
+            assert!(r.contains("201 ") || r.contains("200 "), "{mode}: {r}");
+        }
+        Tra59Path::ClickHouseJsonEachRow | Tra59Path::ClickHouseJsonEachRowVersioned => {
+            let extra = if matches!(path, Tra59Path::ClickHouseJsonEachRowVersioned) {
+                format!(r#","_version":2,"attributes":{{"custom_lww":"lww attr {pii}"}}"#)
+            } else {
+                String::new()
+            };
+            let r = http_post(
+                &handle.addr,
+                "/?query=INSERT%20INTO%20spans%20FORMAT%20JSONEachRow",
+                "application/x-ndjson",
+                json_row(&extra).as_bytes(),
+            );
+            assert!(r.contains("200 OK"), "{mode}: {r}");
+        }
+        Tra59Path::OtlpJson => {
+            let body = format!(
+                r#"{{"resourceSpans":[{{"scopeSpans":[{{"spans":[{{
+                  "traceId":"{}","spanId":"{}","name":"otlp_json_pii",
+                  "startTimeUnixNano":"1700000005000000000","endTimeUnixNano":"1700000005100000000",
+                  "status":{{"code":2,"message":"otlp status {pii}"}},
+                  "attributes":[
+                    {{"key":"input.value","value":{{"stringValue":"oj input {pii}"}}}},
+                    {{"key":"output.value","value":{{"stringValue":"oj output {pii}"}}}}
+                  ],
+                  "events":[{{"timeUnixNano":"1700000005050000000","name":"oj event {pii}",
+                    "attributes":[{{"key":"ev.key","value":{{"stringValue":"oj ev attr {pii}"}}}}]}}]
+                }}]}}]}}]}}"#,
+                base64_encode(&tid.0),
+                base64_encode(&sid.0)
+            );
+            let r = http_post(&handle.addr, "/v1/traces", "application/json", body.as_bytes());
+            assert!(r.contains("200 OK") && r.contains("\"acceptedSpans\":1"), "{mode}: {r}");
+        }
+        Tra59Path::OtlpProtobuf | Tra59Path::Grpc => {
+            let mut sp = ProtoWriter::new();
+            sp.write_bytes(1, &tid.0);
+            sp.write_bytes(2, &sid.0);
+            sp.write_string(5, "proto_pii");
+            sp.write_fixed64(7, 1_700_000_006_000_000_000);
+            sp.write_fixed64(8, 1_700_000_006_100_000_000);
+            sp.write_message(9, &encode_kv_str("input.value", &format!("proto input {pii}")));
+            sp.write_message(9, &encode_kv_str("output.value", &format!("proto output {pii}")));
+            let mut st = ProtoWriter::new();
+            st.write_string(2, &format!("proto status {pii}"));
+            st.write_varint(3, 2);
+            sp.write_message(15, &st.buf);
+            let mut ss = ProtoWriter::new();
+            ss.write_message(2, &sp.buf);
+            let mut rs = ProtoWriter::new();
+            rs.write_message(2, &ss.buf);
+            let mut req = ProtoWriter::new();
+            req.write_message(1, &rs.buf);
+            if matches!(path, Tra59Path::Grpc) {
+                send_otlp_grpc_export(&grpc.addr, &req.buf);
+            } else {
+                let r = http_post(&handle.addr, "/v1/traces", "application/x-protobuf", &req.buf);
+                assert_otlp_protobuf_success(&r);
+            }
+        }
+        Tra59Path::KafkaNats => {
+            let spans = trajectdb::streaming::kafka_nats::decode_stream_payload_to_spans(
+                json_row("").as_bytes(),
+                trajectdb::streaming::kafka_nats::PayloadFormat::TrajectJson,
+                "acme",
+                None,
+            )
+            .unwrap();
+            db.ingest_spans_lww(spans).unwrap();
+        }
+    }
+    db.flush().unwrap();
+
+    let sel = db
+        .query("SELECT input_text, output_text, attributes, events, status_message, name FROM spans")
+        .unwrap();
+    assert_eq!(sel.rows.len(), 1, "{mode}: expected the one planted span");
+    let sel_json = sel.to_json().to_canonical_string();
+    assert!(!sel_json.contains("alice.smith@example.com"), "{mode}: SELECT leaked email: {sel_json}");
+    assert!(!sel_json.contains("123-45-6789"), "{mode}: SELECT leaked SSN: {sel_json}");
+    assert!(
+        sel_json.contains("[REDACTED_EMAIL]") && sel_json.contains("[REDACTED_SSN]"),
+        "{mode}: expected redaction markers in SELECT output: {sel_json}"
+    );
+    for pred in [
+        "input_text LIKE '%alice.smith%'",
+        "input_text LIKE '%123-45-6789%'",
+        "output_text LIKE '%alice.smith%'",
+        "output_text LIKE '%123-45-6789%'",
+        "status_message LIKE '%alice.smith%'",
+        "status_message LIKE '%123-45-6789%'",
+    ] {
+        let q = db.query(&format!("SELECT count() FROM spans WHERE {pred}")).unwrap();
+        assert_eq!(
+            q.rows,
+            vec![vec![JsonValue::Int(0)]],
+            "{mode}: search '{pred}' must return 0 hits"
+        );
+    }
+    if stateless_s3 {
+        assert_dir_has_no_raw_pii(&bucket_dir, &mode, true);
+        assert_dir_has_no_raw_pii(&scratch_dir, &mode, false);
+        assert_dir_has_no_raw_pii(&data_dir, &mode, false);
+    } else {
+        assert_dir_has_no_raw_pii(&data_dir, &mode, true);
+    }
+
+    grpc.stop();
+    handle.stop();
+    drop(db);
+    let _ = fs::remove_dir_all(&base_dir);
+}
+
+#[test]
+fn test_tra59_pii_redaction_path_native_json() {
+    for stateless_s3 in [false, true] {
+        run_tra59_single_path(Tra59Path::NativeJson, stateless_s3);
+    }
+}
+
+#[test]
+fn test_tra59_pii_redaction_path_clickhouse_json_each_row() {
+    for stateless_s3 in [false, true] {
+        run_tra59_single_path(Tra59Path::ClickHouseJsonEachRow, stateless_s3);
+    }
+}
+
+#[test]
+fn test_tra59_pii_redaction_path_clickhouse_json_each_row_with_version() {
+    for stateless_s3 in [false, true] {
+        run_tra59_single_path(Tra59Path::ClickHouseJsonEachRowVersioned, stateless_s3);
+    }
+}
+
+#[test]
+fn test_tra59_pii_redaction_path_otlp_json() {
+    for stateless_s3 in [false, true] {
+        run_tra59_single_path(Tra59Path::OtlpJson, stateless_s3);
+    }
+}
+
+#[test]
+fn test_tra59_pii_redaction_path_otlp_protobuf() {
+    for stateless_s3 in [false, true] {
+        run_tra59_single_path(Tra59Path::OtlpProtobuf, stateless_s3);
+    }
+}
+
+#[test]
+fn test_tra59_pii_redaction_path_dedup() {
+    for stateless_s3 in [false, true] {
+        run_tra59_single_path(Tra59Path::Dedup, stateless_s3);
+    }
+}
+
+#[test]
+fn test_tra59_pii_redaction_path_grpc() {
+    for stateless_s3 in [false, true] {
+        run_tra59_single_path(Tra59Path::Grpc, stateless_s3);
+    }
+}
+
+#[test]
+fn test_tra59_pii_redaction_path_kafka_nats() {
+    for stateless_s3 in [false, true] {
+        run_tra59_single_path(Tra59Path::KafkaNats, stateless_s3);
+    }
+}
+
 #[test]
 fn test_tra59_promoted_fields_version_geo_raft_follower_and_sql_audit() {
     use std::collections::HashMap;
@@ -1179,11 +1545,15 @@ fn test_tra59_promoted_fields_version_geo_raft_follower_and_sql_audit() {
     cfg.enable_pii_redaction = true;
     let db = TrajectDb::open(cfg).unwrap();
     db.set_geo_default_deny_unregistered(true).unwrap();
-    // Use an SSN-shaped tenant ID ("123-45-6789") allowed in eu-west-1 so geo-residency
-    // MUST evaluate BEFORE redaction (otherwise it would see "[REDACTED_SSN]" and deny!).
+    // Use an SSN-shaped tenant ID allowed in eu-west-1 so geo-residency MUST evaluate BEFORE
+    // redaction (otherwise it would see "[REDACTED_SSN]" and deny!). It differs from the SSN
+    // planted in a payload below, so the planted SSN can be grepped across the whole data dir
+    // while the admin policy records this tenant ID in `cluster/geo_residency.tgeo` and the
+    // audit log.
+    let geo_tenant = "234-56-7890";
     db.set_geo_residency_policy(
         GeoResidencyPolicy::strict_pinned(
-            "123-45-6789",
+            geo_tenant,
             RegionId::new("eu-west-1").unwrap(),
             vec![RegionId::new("eu-west-1").unwrap()],
         )
@@ -1219,7 +1589,7 @@ fn test_tra59_promoted_fields_version_geo_raft_follower_and_sql_audit() {
         &server.addr,
         "/api/v1/spans?dedup_span_id=1",
         "application/json",
-        r#"{"trace_id":"4bf92f3577b34da6a3ce929d0e0e4736","span_id":"00f067aa0ba902c1","_version":"1765555200000000001","output":"old_v1","attributes":{"tenant_id":"123-45-6789"}}"#.as_bytes(),
+        format!(r#"{{"trace_id":"4bf92f3577b34da6a3ce929d0e0e4736","span_id":"00f067aa0ba902c1","_version":"1765555200000000001","output":"old_v1","attributes":{{"tenant_id":"{geo_tenant}"}}}}"#).as_bytes(),
     );
     assert!(v1.contains("201 ") || v1.contains("200 "), "v1: {v1}");
 
@@ -1251,11 +1621,11 @@ fn test_tra59_promoted_fields_version_geo_raft_follower_and_sql_audit() {
               "mcp_resource_uri": "uri {email}",
               "output_text": "winner_v2 {email}",
               "tool_args": "ta {email}",
-              "tool_result": "tr {email}",
+              "tool_result": "tr {email} 123-45-6789",
               "experiment_id": "exp {email}",
               "dataset_item_id": "ds {email}",
               "tags": ["tag {email}"],
-              "attributes": {{"tenant_id": "123-45-6789"}}
+              "attributes": {{"tenant_id": "{geo_tenant}"}}
             }}"#
         )
         .as_bytes(),
@@ -1270,7 +1640,8 @@ fn test_tra59_promoted_fields_version_geo_raft_follower_and_sql_audit() {
     assert_eq!(winners[0].lww_version(), 1_765_555_200_000_000_002);
     let win_json = winners[0].to_json().to_canonical_string();
     assert!(!win_json.contains(email), "promoted field leaked email: {win_json}");
-    assert!(!win_json.contains("123-45-6789"), "tenant_id attr leaked SSN: {win_json}");
+    assert!(!win_json.contains("123-45-6789"), "tool_result leaked SSN: {win_json}");
+    assert!(!win_json.contains(geo_tenant), "tenant_id attr leaked SSN-shaped tenant: {win_json}");
 
     // SQL preview PII filtering: run SELECT with email in literal & LIKE wildcard (twice for cache hit)
     let q_body = format!(r#"{{"sql":"SELECT '{email}' AS echoed FROM spans WHERE output_text LIKE '%{email}%' OR output_text LIKE 'winner_v2%'"}}"#);
@@ -1308,15 +1679,19 @@ fn test_tra59_promoted_fields_version_geo_raft_follower_and_sql_audit() {
     assert!(recent.iter().any(|e| e.sql.contains("[REDACTED_EMAIL]")));
     db.flush().unwrap();
     // Entire `db_dir` (including `audit/siem_audit.jsonl`, `wal/`, `segments/`, `chunks/`) must
-    // contain zero raw email; `wal/`, `segments/`, and `chunks/` must also contain zero raw SSN
-    // (`cluster/geo_residency.tgeo` and `audit/siem_audit.jsonl` record the configured admin
-    // geo-residency policy tenant ID `123-45-6789` from `set_geo_residency_policy`).
+    // contain zero raw email and zero raw SSN planted in `tool_result`. `wal/`, `segments/`, and
+    // `chunks/` must also contain zero raw SSN-shaped tenant ID (`cluster/geo_residency.tgeo`
+    // and `audit/siem_audit.jsonl` record the configured admin geo-residency policy tenant ID
+    // from `set_geo_residency_policy`).
     let (all_files, any_email) = dir_contains_subslice(&db_dir, email.as_bytes());
     assert!(all_files > 0 && !any_email, "main_db_with_audit leaked raw email");
+    assert_dir_has_no_raw_pii(&db_dir, "main_db", true);
     for sub in ["wal", "segments", "chunks"] {
         let p = db_dir.join(sub);
         if p.exists() {
             assert_dir_has_no_raw_pii(&p, &format!("main_db/{sub}"), false);
+            let (_, has_tenant) = dir_contains_subslice(&p, geo_tenant.as_bytes());
+            assert!(!has_tenant, "main_db/{sub} leaked the SSN-shaped tenant ID");
         }
     }
     server.stop();
@@ -1429,6 +1804,9 @@ fn check_prompt(db: &TrajectDb, addr: &str, tid: &str, sid: &str, messages: &str
     let trace_id = TraceId::parse_flexible(tid).expect("trace id");
     let replay = db.create_replay_plan(&trace_id, 1).expect("replay");
     assert_eq!(replay.to_json().get("reconstructed_messages"), Some(&expected));
+    if db.is_stateless_s3() {
+        assert!(replay.checkpoint.context_dag_head.is_none());
+    }
     let cache = db.analyze_prompt_cache(&trace_id).expect("prefix analysis");
     assert_eq!(cache.turns_analyzed, 1);
     assert_eq!(cache.steps[0].total_messages as usize, expected.as_array().expect("messages").len());
@@ -1489,7 +1867,10 @@ fn round_trip_prompts(stateless: bool) {
         {"key":"output.value","value":{"stringValue":"In transit"}}]}]}]}]}"#
         .replace("MESSAGES", &JsonValue::String(gen_ai.into()).to_canonical_string());
     post("/v1/traces", &gen_body);
-    check_prompt(&db, addr, "44444444444444444444444444444444", "4444444444444444", gen_ai, "In transit");
+    let check_gen_ai = |db: &TrajectDb, addr: &str| {
+        check_prompt(db, addr, "44444444444444444444444444444444", "4444444444444444", gen_ai, "In transit");
+    };
+    check_gen_ai(&db, addr);
 
     let batch = format!(r#"{{"spans":[
         {{"trace_id":"{TICKET_TRACE}","span_id":"1122334455667788","name":"classify_ticket",
@@ -1501,7 +1882,10 @@ fn round_trip_prompts(stateless: bool) {
     let large = format!(r#"[{{"role":"user","content":"{}"}}]"#, "x".repeat(3072));
     post("/api/v1/spans", &format!(r#"{{"trace_id":"55555555555555555555555555555555",
         "span_id":"5555555555555555","input":{large},"output_text":"Long"}}"#));
-    check_prompt(&db, addr, "55555555555555555555555555555555", "5555555555555555", &large, "Long");
+    let check_large = |db: &TrajectDb, addr: &str| {
+        check_prompt(db, addr, "55555555555555555555555555555555", "5555555555555555", &large, "Long");
+    };
+    check_large(&db, addr);
     check_order_and_ticket(&db, addr);
 
     if stateless {
@@ -1523,10 +1907,15 @@ fn round_trip_prompts(stateless: bool) {
         s3.local_cache_dir = dir.join("cold-reader");
         let db = TrajectDb::open(cfg).expect("reopen on the same store");
         let server = spawn_server(db.clone(), "127.0.0.1:0", 2).expect("restart");
-        check_order_and_ticket(&db, &server.addr);
+        let check_reopened = || {
+            check_order_and_ticket(&db, &server.addr);
+            check_gen_ai(&db, &server.addr);
+            check_large(&db, &server.addr);
+        };
+        check_reopened();
         db.stateless_s3().expect("stateless").compact_segments(2)
             .expect("compaction").expect("merged segments");
-        check_order_and_ticket(&db, &server.addr);
+        check_reopened();
         let tid = TraceId::parse_flexible(TICKET_TRACE).expect("ticket trace");
         let dataset = db.promote_traces_to_dataset("support", &[tid], "").expect("promote");
         let prompt = db.resolve_dataset_item_messages(&dataset.items[0]).expect("dataset prompt");
@@ -1564,6 +1953,12 @@ fn inline_message_row_round_trip_preserves_tool_metadata() {
     assert_eq!(decoded.input_messages, span.input_messages);
     assert!(decoded.attributes.is_empty());
     assert!(Span::decode_bin(&row[..row.len() - 1]).is_err());
+
+    // A recognized suffix with an overflowing role length is a codec error, not an empty prompt.
+    let mut invalid = old_row;
+    invalid.extend_from_slice(b"MSG1\x01");
+    trajectdb::codec::varint::encode_u64(u64::MAX, &mut invalid);
+    assert!(matches!(Span::decode_bin(&invalid), Err(trajectdb::DbError::Codec(_))));
 }
 
 #[test]
@@ -1585,6 +1980,149 @@ fn inline_parts_round_trip_with_a_flat_ancestor() {
 #[test]
 fn stateless_prompt_round_trip() {
     round_trip_prompts(true);
+}
+
+#[test]
+fn buffered_stateless_prompts_feed_proofs_and_branch_analysis() {
+    use std::sync::Arc;
+    use trajectdb::query::kv_telemetry::KvCacheAnalysisConfig;
+    use trajectdb::rl::forest_io::RolloutForestQuery;
+    use trajectdb::storage::object_store::InMemoryObjectStore;
+    use trajectdb::storage::stateless_ingest::{StatelessDurability, StatelessS3Config};
+    use trajectdb::{ChatMessage, DbConfig, RlSignal, SpanStatus};
+
+    let dir = std::env::temp_dir().join(format!("buffered_prompts_{}", SpanId::new_random().to_hex()));
+    let s3 = StatelessS3Config {
+        durability: StatelessDurability::Async,
+        flush_interval_ms: 60_000,
+        manifest_poll_ttl_ms: 0,
+        ..StatelessS3Config::new("prompts", dir.join("scratch"))
+    };
+    let cfg = DbConfig::new(dir.join("data")).with_stateless_s3(Arc::new(InMemoryObjectStore::new()), s3);
+    let db = TrajectDb::open(cfg).expect("open buffered writer");
+    let engine = db.stateless_s3().expect("stateless");
+    let pass = TraceId::new_random();
+    let fail = TraceId::new_random();
+    let branch = |trace_id, status, text: &str| Span {
+        trace_id,
+        span_id: SpanId::new_random(),
+        name: "chat".into(),
+        kind: SpanKind::Llm,
+        start_ns: 1_760_000_000_000_000_000,
+        end_ns: 1_760_000_000_001_000_000,
+        status,
+        input_messages: vec![ChatMessage::new("system", "shared"), ChatMessage::new("user", text)],
+        ..Span::default()
+    };
+    db.ingest_spans(vec![branch(pass, SpanStatus::Ok, "old"), branch(fail, SpanStatus::Error, "fail")])
+        .expect("buffer branches");
+    assert_eq!(engine.ingestor().stats().spans_buffered, 2);
+    db.flush().expect("publish branches");
+
+    // Change only the prompt and LWW version. The proof, timeline and analyses must see the winner.
+    let mut winner = db.get_trace_spans(&pass).expect("read original").remove(0);
+    assert_eq!(winner.input_messages[1].content, "old");
+    assert!(winner.context_dag_head.is_none());
+    let before = db.prove_trace(&pass.to_hex(), "default").expect("original proof");
+    winner.input_messages[1].content = "pass".into();
+    winner.attributes.insert("_version".into(), JsonValue::Int(2));
+    let expected = winner.to_json();
+    db.ingest_spans_dedup(vec![winner]).expect("buffer replacement");
+    assert_eq!(engine.ingestor().stats().spans_buffered, 1);
+    db.flush().expect("publish replacement");
+    let after = db.prove_trace(&pass.to_hex(), "default").expect("updated proof");
+    assert_ne!(before.content_hash, after.content_hash);
+    let timeline = db.get_multimodal_timeline(&pass).expect("timeline");
+    assert_eq!(timeline.len(), 1);
+    assert_eq!(timeline[0].detail.get("input_messages"), expected.get("input_messages"));
+    let window = db.sync_multimodal_window(&pass, None, None).expect("sync window");
+    assert_eq!(window.get("event_count"), Some(&JsonValue::Int(1)));
+
+    // Metadata-only prefix analysis still sees both prompts without retained payloads.
+    let stats = db.query("SELECT turns FROM prompt_cache_stats").expect("cache stats");
+    assert_eq!(stats.rows, vec![vec![JsonValue::Int(1)], vec![JsonValue::Int(1)]]);
+    let unhydrated = db.diff_trajectories_merkle_with_role(&pass.to_hex(), &fail.to_hex(), false, None)
+        .expect("metadata branch diff");
+    assert_eq!(unhydrated.common_prefix_depth, 1);
+    assert!(unhydrated.branch_a_div_preview.is_none());
+    let diff = db.diff_trajectories_merkle_with_role(&pass.to_hex(), &fail.to_hex(), true, None)
+        .expect("branch diff");
+    assert_eq!(diff.common_prefix_depth, 1);
+    assert_eq!(diff.shared_prefix_tokens, unhydrated.shared_prefix_tokens);
+    assert_eq!(diff.branch_a_div_preview.as_deref(), Some("[user] pass"));
+    assert_eq!(diff.branch_b_div_preview.as_deref(), Some("[user] fail"));
+    let metadata = db.diff_trajectories_merkle_with_role(&pass.to_hex(), &fail.to_hex(), false, None)
+        .expect("metadata-only diff");
+    assert_eq!(metadata.lca_hash, diff.lca_hash);
+    assert_eq!(metadata.common_prefix_depth, diff.common_prefix_depth);
+    assert_eq!(metadata.shared_prefix_tokens, diff.shared_prefix_tokens);
+    assert!(metadata.branch_a_div_preview.is_none());
+    assert!(metadata.branch_b_div_preview.is_none());
+    // Inline chunk hits do not increment the store-read counter. Check the
+    // previews separately and compare every other serialized diff field.
+    assert_eq!(metadata.chunk_reads_used, 0);
+    let mut expected_diff = diff.clone();
+    expected_diff.branch_a_div_preview = None;
+    expected_diff.branch_b_div_preview = None;
+    expected_diff.chunk_reads_used = 0;
+    assert_eq!(metadata.to_json(), expected_diff.to_json());
+
+    let prefix = diff.lca_hash.expect("shared system message").to_hex();
+    let clusters = db.diff_failure_clusters_merkle_with_role(None, 1, 1, None).expect("failure diff");
+    assert_eq!(clusters.len(), 1);
+    assert_eq!(clusters[0].lca_hash, prefix);
+    assert_eq!(clusters[0].failing_branch_preview, diff.branch_b_div_preview);
+    let metadata = db.diff_failure_clusters_merkle_with_role(None, 0, 1, None)
+        .expect("metadata-only failure diff");
+    assert_eq!(metadata.len(), 1);
+    assert!(metadata[0].failing_branch_preview.is_none());
+    assert!(metadata[0].passing_branch_preview.is_none());
+    let mut expected_cluster = clusters[0].clone();
+    expected_cluster.failing_branch_preview = None;
+    expected_cluster.passing_branch_preview = None;
+    assert_eq!(metadata[0].to_json(), expected_cluster.to_json());
+
+    let kv = KvCacheAnalysisConfig { hydrate_cliff_samples: true, ..Default::default() };
+    let report = db.analyze_kv_cache_with_role(None, &kv, None).expect("prefix reuse");
+    assert!(report.cached_prefix_tokens > 0);
+    assert_eq!(report.cached_prefix_tokens, diff.shared_prefix_tokens);
+    assert_eq!(report.cliffs.len(), 1);
+    assert_eq!(report.cliffs[0].parent_prefix_hash, prefix);
+    assert!(report.cliffs[0].sample_mutated_preview.is_some());
+    let metadata_cfg = KvCacheAnalysisConfig { hydrate_cliff_samples: false, ..kv };
+    let metadata = db.analyze_kv_cache_with_role(None, &metadata_cfg, None)
+        .expect("metadata-only prefix reuse");
+    assert_eq!(metadata.cliffs.len(), 1);
+    assert!(metadata.cliffs[0].sample_mutated_preview.is_none());
+    let mut expected_report = report.clone();
+    expected_report.cliffs[0].sample_mutated_preview = None;
+    assert_eq!(metadata.to_json(), expected_report.to_json());
+
+    for (trace_id, reward) in [(pass, 1.0), (fail, 0.0)] {
+        db.put_rl_signal(RlSignal { trace_id, outcome_reward: Some(reward), ..Default::default() })
+            .expect("record reward");
+    }
+    let mut metadata_rows = Vec::new();
+    for hydrate_top_k in [0, 3] {
+        let query = RolloutForestQuery { hydrate_top_k, ..Default::default() };
+        let (forest, rows) = db.query_rollout_forest_with_role(&query, None).expect("rollout forest");
+        assert_eq!(forest.rollout_count, 2);
+        let fork = rows.iter().find(|row| row.is_fork_point).expect("shared fork");
+        assert_eq!(fork.node_hash, prefix);
+        assert_eq!(fork.hydrated_step.is_some(), hydrate_top_k > 0);
+        if hydrate_top_k == 0 {
+            assert!(rows.iter().all(|row| row.hydrated_step.is_none()));
+            metadata_rows = rows;
+        } else {
+            let mut normalized = rows;
+            for row in &mut normalized {
+                row.hydrated_step = None;
+            }
+            assert_eq!(metadata_rows, normalized);
+        }
+    }
+    drop(db);
+    let _ = fs::remove_dir_all(dir);
 }
 
 #[test]
@@ -1615,4 +2153,125 @@ fn http_post(addr: &str, path: &str, content_type: &str, body: &[u8]) -> String 
     let mut buf = Vec::new();
     s.read_to_end(&mut buf).unwrap();
     String::from_utf8_lossy(&buf).into_owned()
+}
+
+#[test]
+fn stateless_multipart_redaction_survives_replay_lww_and_compaction() {
+    use std::sync::Arc;
+    use trajectdb::query::compaction::RehydrateMode;
+    use trajectdb::storage::object_store::{InMemoryObjectStore, ObjectStore};
+    use trajectdb::storage::stateless_ingest::StatelessS3Config;
+    use trajectdb::DbConfig;
+
+    let dir = std::env::temp_dir().join(format!("inline_pii_{}", SpanId::new_random().to_hex()));
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemoryObjectStore::new());
+    let open = |name: &str| {
+        let remote = StatelessS3Config::new("private", dir.join(format!("cache-{name}")))
+            .with_manifest_poll_ttl_ms(0);
+        let mut cfg = DbConfig::new(dir.join(name)).with_stateless_s3(store.clone(), remote);
+        cfg.enable_pii_redaction = true;
+        TrajectDb::open(cfg).unwrap()
+    };
+    let db = open("writer");
+    let tid = TraceId::new_random();
+    let sid = SpanId::new_random();
+    let sample = |ver: i64| {
+        let input = json::parse(r#"{"input_messages":[
+            {"role":"system","content":"summary"},
+            {"role":"user","parts":[
+                {"type":"text","content":"user@example.com"},
+                {"type":"tool_call_response","id":"user@example.com","response":"user@example.com"},
+                {"type":"uri","uri":"file:///support"},
+                {"type":"tool_call","id":"user@example.com","name":"lookup","arguments":{"city":"Paris"}}
+            ]}
+        ]}"#).unwrap();
+        let mut span = Span::from_json(&input).unwrap();
+        span.span_id = sid;
+        span.trace_id = tid;
+        span.attributes.insert("_version".into(), JsonValue::Int(ver));
+        span
+    };
+    let check = |db: &TrajectDb, version: u64| {
+        let spans = db.get_trace_spans_hydrated(&tid).unwrap();
+        assert_eq!(spans.len(), 1);
+        let span = &spans[0];
+        assert_eq!(span.lww_version(), version);
+        let message = &span.input_messages[1];
+        assert_eq!(message.content, "[REDACTED_EMAIL][REDACTED_EMAIL]");
+        let json = message.to_json().to_canonical_string();
+        assert!(!json.contains("@example.com"));
+        assert!(json.contains("file:///support"));
+        assert_eq!(message.tool_calls[0].arguments, r#"{"city":"Paris"}"#);
+        let replay = db.create_replay_plan(&tid, 1).unwrap();
+        assert_eq!(replay.to_json().get("reconstructed_messages"), span.to_json().get("input_messages"));
+        let history = db.rehydrate_trajectory(&tid.to_hex(), "default", RehydrateMode::ExactLlmView).unwrap();
+        assert_eq!(history.turns[1].to_chat_message(), *message);
+        let rows = db.query("SELECT input_text FROM spans").unwrap().rows;
+        assert_eq!(rows, vec![vec![JsonValue::String(span.input_text())]]);
+    };
+    db.ingest_spans(vec![sample(1)]).unwrap();
+    check(&db, 1);
+    db.ingest_spans_dedup(vec![sample(2)]).unwrap();
+    check(&db, 2);
+    drop(db);
+    let reader = open("reader");
+    check(&reader, 2);
+    reader.stateless_s3().unwrap().compact_segments(2).unwrap().expect("merge");
+    check(&reader, 2);
+    drop(reader);
+    let fresh = open("fresh");
+    check(&fresh, 2);
+    drop(fresh);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn stateless_proof_binds_inline_prompt_with_identical_versions_and_span_ids() {
+    use std::sync::Arc;
+    use trajectdb::storage::object_store::InMemoryObjectStore;
+    use trajectdb::storage::stateless_ingest::StatelessS3Config;
+    use trajectdb::{ChatMessage, DbConfig};
+
+    let dir = std::env::temp_dir().join(format!("proof_prompt_{}", SpanId::new_random().to_hex()));
+    let remote = StatelessS3Config::new("proofs", dir.join("cache")).with_manifest_poll_ttl_ms(0);
+    let cfg = DbConfig::new(dir.join("data")).with_stateless_s3(Arc::new(InMemoryObjectStore::new()), remote);
+    let db = TrajectDb::open(cfg).unwrap();
+    let sid = SpanId::new_random();
+    let span = |text: &str| Span {
+        trace_id: TraceId::new_random(),
+        span_id: sid,
+        name: "chat".into(),
+        kind: SpanKind::Llm,
+        start_ns: 1_760_000_000_000_000_000,
+        end_ns: 1_760_000_000_001_000_000,
+        attributes: [("_version".into(), JsonValue::Int(2))].into(),
+        input_messages: vec![ChatMessage::new("user", text)],
+        ..Span::default()
+    };
+    // The trace ID distinguishes LWW keys but is outside the trace content digest.
+    let traces = [span("left"), span("right"), span("left")];
+    assert_ne!(traces[0].lww_key(), traces[1].lww_key());
+    let ids = traces.each_ref().map(|s| s.trace_id);
+    db.ingest_spans_dedup(traces.into()).unwrap();
+    db.flush().unwrap();
+    let mut stored = ids.map(|tid| {
+        let mut rows = db.get_trace_spans(&tid).unwrap();
+        assert_eq!(rows.len(), 1);
+        rows.pop().unwrap()
+    });
+    for s in &mut stored {
+        assert_eq!(s.span_id, sid);
+        assert_eq!(s.lww_version(), 2);
+        assert!(s.context_dag_head.is_none());
+        s.trace_id = ids[0];
+    }
+    assert_ne!(stored[0].input_messages, stored[1].input_messages);
+    stored[1].input_messages = stored[0].input_messages.clone();
+    assert_eq!(stored[0].to_json(), stored[1].to_json());
+    assert_eq!(stored[0].to_json(), stored[2].to_json());
+    let hashes = ids.map(|tid| db.prove_trace(&tid.to_hex(), "default").unwrap().content_hash);
+    assert_eq!(hashes[0], hashes[2]);
+    assert_ne!(hashes[0], hashes[1]);
+    drop(db);
+    let _ = fs::remove_dir_all(dir);
 }

@@ -4,7 +4,7 @@
 // `libtrajectdb.a` / `libtrajectdb.dylib` or `TrajectEdgeFFI.xcframework`.
 //
 // Capabilities (full v1.10.0 parity):
-// - XChaCha20-Poly1305 encryption (`TEDE` v1 snapshots & `TEWE` v1 WAL frames) + BLAKE3 KDF
+// - XChaCha20-Poly1305 encryption (`TEDE` v1 snapshots & `TEWE` v1 WAL frames) + PBKDF2-HMAC-SHA256 passphrase KDF
 // - Crash-safe `.tedge` + `.tedge.wal` persistence (`openPersistent`, `openEncrypted`, `flushWal`, `checkpoint`)
 // - Content-defined BLAKE3 Prolly-Tree O(d log N) set reconciliation (`prollyRoot`, `prollyDiff`)
 // - On-device FWHT 4-bit RaBitQ vector search (`vectorAdd`, `vectorSearch`), BM25 & RRF hybrid search
@@ -560,8 +560,8 @@ public final class TrajectEdge: @unchecked Sendable {
         }
     }
 
-    /// Derive a 256-bit XChaCha20-Poly1305 key via 100,000 rounds of salted BLAKE3 KDF
-    /// (`salt.count >= 8`) and activate encryption on this handle.
+    /// Derive a 256-bit XChaCha20-Poly1305 key via PBKDF2-HMAC-SHA256 with 600,000 iterations
+    /// (`salt.count >= 16`) and activate encryption on this handle.
     public func setEncryptionPassphrase(_ passphrase: String, salt: Data) throws {
         var passUtf8 = Array(passphrase.utf8)
         var saltBytes = Array(salt)
@@ -572,8 +572,8 @@ public final class TrajectEdge: @unchecked Sendable {
         guard !passUtf8.isEmpty else {
             throw TrajectEdgeError.invalidArgument("passphrase must not be empty")
         }
-        guard saltBytes.count >= 8 else {
-            throw TrajectEdgeError.invalidArgument("salt must be at least 8 bytes")
+        guard saltBytes.count >= 16 else {
+            throw TrajectEdgeError.invalidArgument("salt must be at least 16 bytes")
         }
         try withHandle { h in
             let rc: Int32 = passUtf8.withUnsafeBufferPointer { pBuf in

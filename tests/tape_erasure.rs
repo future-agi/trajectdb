@@ -3,12 +3,15 @@
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
+use trajectdb::crypto::aead::{envelope_key_id, KeyRing};
 use trajectdb::engine::{DbConfig, TrajectDb};
 use trajectdb::error::Result;
 use trajectdb::model::ids::{SpanId, TraceId};
 use trajectdb::model::span::Span;
-use trajectdb::storage::columnar_seg::ColumnarSegment;
+use trajectdb::storage::columnar_seg::{ColumnarSegment, ColumnarStore};
+use trajectdb::storage::object_store::{LocalFsObjectStore, ObjectStore};
 use trajectdb::storage::tiering::{read_and_verify_tape_archive, write_tape_archive};
 
 struct Fixture {
@@ -145,12 +148,41 @@ fn pinned_deletions_fail_before_writing_tape() -> Result<()> {
     let (_, entries) = read_and_verify_tape_archive(excluded)?;
     assert!(!entries.iter().any(|(name, _)| name.ends_with(".tseg")));
     let tape = f.root.join("pinned.ttape");
-    assert!(db.archive_to_tape(&tape, None, true).is_err());
+    assert!(db.archive_to_tape(&tape, None, true).err().is_some_and(|e| {
+        e.to_string().contains("release any branch pins first")
+    }));
     assert!(!tape.exists());
     db.drop_branch("pin", "default")?;
     db.ingest_spans(f.spans[4..].to_vec())?;
     db.archive_to_tape(&tape, None, false)?;
     f.check_tape(&tape)
+}
+
+#[test]
+fn cold_deletions_fail_without_suggesting_a_branch_pin() -> Result<()> {
+    let f = Fixture::new()?;
+    let cold: Arc<dyn ObjectStore> = Arc::new(LocalFsObjectStore::new(f.root.join("cold"))?);
+    let mut local = ColumnarStore::open(f.root.join("data/segments"))?;
+    let seg = local.flush_spans(&f.spans, 1, 5)?;
+    let id = seg.zonemap.segment_id;
+    let key = "cold/segment.tseg";
+    cold.put(key, &fs::read(&seg.path)?)?;
+    assert!(local.mark_segment_cold(id, key.into(), cold.clone())?);
+    assert_eq!(local.soft_delete_rows_in_segment(id, &[0])?, 1);
+    drop(local);
+
+    let mut cfg = DbConfig::new(f.root.join("data"));
+    cfg.copy_allowed_dir = Some(f.root.clone());
+    cfg.cold_store = Some(cold);
+    let db = TrajectDb::open(cfg)?;
+    let tape = f.root.join("cold.ttape");
+    let Err(err) = db.archive_to_tape(&tape, None, false) else {
+        panic!("a cold segment with deletions must not be archived");
+    };
+    let message = err.to_string();
+    assert!(message.contains("cold remote") && !message.contains("branch"), "{message}");
+    assert!(!tape.exists());
+    Ok(())
 }
 
 #[test]
@@ -266,7 +298,19 @@ fn encrypted_tape_purges_survive_reopen() -> Result<()> {
         frames = rest;
     }
     assert!(frames.is_empty());
+    let path = f.root.join("data/segments/tape_purges.ledger");
+    // A corrupt first length pointing past EOF must not hide the next sealed frame.
+    let mut damaged = ledger.clone();
+    damaged[8..12].copy_from_slice(&512u32.to_le_bytes());
+    fs::write(&path, &damaged)?;
+    assert!(TrajectDb::open(cfg.clone()).is_err());
+    assert_eq!(fs::read(&path)?, damaged);
+    // An interrupted encrypted append is cut back without losing either target.
+    let mut torn = ledger.clone();
+    torn.extend_from_slice(&ledger[8..64]);
+    fs::write(&path, torn)?;
     let db = TrajectDb::open(cfg)?;
+    assert_eq!(fs::metadata(&path)?.len(), ledger.len() as u64);
     db.restore_from_tape(tape)?;
     check_live(&db, &f.spans[3..])
 }
@@ -310,6 +354,39 @@ fn live_purges_append_fixed_size_records_without_raw_ids() -> Result<()> {
     // A torn FINAL frame at EOF (crash mid-append) repairs cleanly to the last valid
     // frame boundary and WAL replay restores the interrupted purge record.
     fs::write(&path, &third[..third.len() - 1])?;
+    let db = f.open()?;
+    db.restore_from_tape(tape)?;
+    check_live(&db, &f.spans[3..4])
+}
+
+// An interrupted append after a committed SQL erasure: a read-only open refuses every such
+// tail and leaves the bytes as found, and a writable open cuts the file back to exactly the
+// committed frames, so the SQL erasure survives without depending on a rebuilt frame.
+#[test]
+fn incomplete_tape_append_preserves_sql_erasures_without_wal_replay() -> Result<()> {
+    let f = Fixture::new()?;
+    let db = f.seed()?;
+    let tape = f.root.join("tail.ttape");
+    db.archive_to_tape(&tape, None, true)?;
+    db.query("DELETE FROM spans WHERE user_id = 'alice'")?;
+    drop(db);
+    let path = f.root.join("data/segments/tape_purges.ledger");
+    let committed = fs::read(&path)?;
+    let frame = &committed[8..];
+    assert!(frame.len() > 8);
+    for tail in [&frame[..3], &frame[..7], &frame[..frame.len() - 1], &[0; 128][..]] {
+        let mut torn = committed.clone();
+        torn.extend_from_slice(tail);
+        fs::write(&path, &torn)?;
+        let cfg = DbConfig::new(f.root.join("data")).with_read_only(true);
+        assert_ledger_refused(TrajectDb::open(cfg), "read-only open of a torn ledger tail");
+        assert_eq!(fs::read(&path)?, torn);
+        drop(f.open()?);
+        assert_eq!(fs::read(&path)?, committed);
+    }
+    let db = f.open()?;
+    db.purge_trace(&f.spans[1].trace_id)?;
+    drop(db);
     let db = f.open()?;
     db.restore_from_tape(tape)?;
     check_live(&db, &f.spans[3..4])
@@ -374,6 +451,17 @@ fn wal_dir_has_span_delete(dir: &Path) -> Result<bool> {
         }
     }
     Ok(false)
+}
+
+/// A refused open must name the tape purge ledger, so an unrelated open failure cannot pass.
+fn assert_ledger_refused(open: Result<TrajectDb>, what: &str) {
+    match open {
+        Ok(_) => panic!("{what}: the open must fail"),
+        Err(e) => assert!(
+            e.to_string().contains("tape purge ledger"),
+            "{what}: the error must name the tape purge ledger, got: {e}"
+        ),
+    }
 }
 
 #[test]
@@ -539,20 +627,22 @@ fn torn_tail_ledger_recovers_span_delete_and_user_purge_while_rejecting_mid_file
     let last_idx = bit_flipped.len() - 1;
     bit_flipped[last_idx] ^= 0x55;
     fs::write(&ledger2, &bit_flipped)?;
-    assert!(
-        f2.open().is_err(),
-        "full-length final frame CRC corruption must fail closed"
-    );
+    assert_ledger_refused(f2.open(), "full-length final frame CRC corruption must fail closed");
+    assert_eq!(fs::read(&ledger2)?, bit_flipped, "a refused open must not modify the ledger");
     // 2b. True crash-truncated partial tail must be refused on read-only open, then recovered on
     //     writable open (even when the WAL record was already archived into wal_archive).
     let torn_tail = &bytes2[..bytes2.len() - 5];
     fs::write(&ledger2, torn_tail)?;
     let ro_cfg = DbConfig::new(f2.root.join("data")).with_read_only(true);
-    assert!(
-        TrajectDb::open(ro_cfg).is_err(),
-        "read-only open must refuse torn tape_purges.ledger without mutating disk"
+    assert_ledger_refused(
+        TrajectDb::open(ro_cfg),
+        "read-only open must refuse torn tape_purges.ledger without mutating disk",
     );
     assert_eq!(fs::read(&ledger2)?, torn_tail);
+    // Precondition: the flush above checkpointed the delete into wal_archive/, so only the
+    // archive backfill, not active-WAL replay, can rebuild the cut frame.
+    assert!(!wal_dir_has_span_delete(&f2.root.join("data/wal"))?, "2b: delete still in active WAL");
+    assert!(wal_dir_has_span_delete(&f2.root.join("data/wal_archive"))?, "2b: delete not archived");
     let db2 = f2.open()?;
     db2.restore_from_tape(&tape2)?;
     check_live(&db2, &[f2.spans[1].clone(), f2.spans[3].clone()])?;
@@ -582,30 +672,32 @@ fn torn_tail_ledger_recovers_span_delete_and_user_purge_while_rejecting_mid_file
     let mut mid_crc = after_trace_sql.clone();
     mid_crc[8 + 12] ^= 0xff;
     fs::write(&ledger_path, &mid_crc)?;
-    assert!(f.open().is_err(), "mid-file CRC corruption must fail closed");
+    assert_ledger_refused(f.open(), "mid-file CRC corruption must fail closed");
 
     let mut mid_len = after_trace_sql.clone();
     mid_len[8..12].copy_from_slice(&u32::MAX.to_le_bytes());
     fs::write(&ledger_path, &mid_len)?;
-    assert!(f.open().is_err(), "mid-file length corruption before valid frame must fail closed");
+    assert_ledger_refused(f.open(), "mid-file length corruption before valid frame must fail closed");
 
     fs::write(&ledger_path, b"BADMAGIC")?;
-    assert!(f.open().is_err(), "invalid header magic must fail closed");
+    assert_ledger_refused(f.open(), "invalid header magic must fail closed");
 
     fs::write(&ledger_path, b"TPUR")?;
-    assert!(f.open().is_err(), "truncated header magic must fail closed");
+    assert_ledger_refused(f.open(), "truncated header magic must fail closed");
 
     Ok(())
 }
 
 // A full-length final frame with a bad CRC or a corrupt length is media damage, not a
-// torn append. Once a flush has moved the purge record into wal_archive, the open must
-// fail and leave the ledger byte-for-byte unchanged, or a later tape restore would bring
-// the erased rows back. An all-zero or truncated tail is repaired instead and backfilled
-// from the archive.
+// torn append. So is a plaintext final frame whose length was raised to another in-range
+// value: every plaintext record has the same length, and a cut would drop the erasure once
+// wal_archive pruned its record. Once a flush has moved the purge record into wal_archive,
+// the open must fail and leave the ledger byte-for-byte unchanged, or a later tape restore
+// would bring the erased rows back. An all-zero or truncated tail is repaired instead and
+// backfilled from the archive.
 #[test]
 fn damaged_final_frame_with_archived_wal_record_fails_closed() -> Result<()> {
-    for damage in ["crc", "length"] {
+    for damage in ["crc", "length", "length_in_range"] {
         let f = Fixture::new()?;
         let db = f.seed()?;
         let tape = f.root.join("archived_wal.ttape");
@@ -628,8 +720,12 @@ fn damaged_final_frame_with_archived_wal_record_fails_closed() -> Result<()> {
         let mut damaged = intact.clone();
         if damage == "crc" {
             damaged[intact.len() - 1] ^= 0x55;
-        } else {
+        } else if damage == "length" {
             damaged[last..last + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+        } else {
+            // Still within the 64 KiB frame limit, so the old rule cut it as a crash tail.
+            let body = u32::from_le_bytes(damaged[last..last + 4].try_into().unwrap());
+            damaged[last..last + 4].copy_from_slice(&(body + 256).to_le_bytes());
         }
         fs::write(&ledger, &damaged)?;
         let err = f
@@ -644,6 +740,224 @@ fn damaged_final_frame_with_archived_wal_record_fails_closed() -> Result<()> {
         let db = f.open()?;
         db.restore_from_tape(&tape)?;
         check_live(&db, &[f.spans[3].clone(), f.spans[4].clone()])?;
+    }
+    Ok(())
+}
+
+/// Key ID of the first sealed record in a tape purge ledger image (8-byte magic, then a
+/// 4-byte length and a 4-byte CRC32C before the envelope).
+fn first_ledger_key_id(ledger: &[u8]) -> Option<u32> {
+    envelope_key_id(ledger.get(16..)?)
+}
+
+// Sealing the tape ledger under the new key is staged before the key is activated, so a
+// failed snapshot write leaves the previous key active and the database writable.
+#[test]
+fn tape_snapshot_write_failure_precedes_key_activation() -> Result<()> {
+    let f = Fixture::new()?;
+    let db = f.open()?;
+    db.delete_user_data("alice")?;
+    let path = f.root.join("data/segments/tape_purges.ledger");
+    let before = fs::read(&path)?;
+    // A directory at the staging path makes the sealed snapshot write fail.
+    let blocker = path.with_extension("ledger.tmp");
+    fs::create_dir(&blocker)?;
+    let key = [0x54; 32];
+    assert!(db.rotate_encryption_key(1, key).is_err());
+    assert!(!db.has_key_ring());
+    assert_eq!(fs::read(&path)?, before);
+    // Not latched read-only: the failure came before any key or store changed.
+    db.flush()?;
+    fs::remove_dir(&blocker)?;
+    db.rotate_encryption_key(1, key)?;
+    assert_eq!(first_ledger_key_id(&fs::read(&path)?), Some(1));
+    drop(db);
+
+    let ring = KeyRing::new(1, key);
+    let mut cfg = DbConfig::new(f.root.join("data"));
+    cfg.key_ring = Some(ring.clone());
+    let db = TrajectDb::open(cfg.clone())?;
+    fs::create_dir(&blocker)?;
+    let next = [0x55; 32];
+    assert!(db.rotate_encryption_key(2, next).is_err());
+    assert_eq!(ring.active_kid()?, 1);
+    assert_eq!(first_ledger_key_id(&fs::read(&path)?), Some(1));
+    db.delete_user_data("bob")?;
+    fs::remove_dir(&blocker)?;
+    db.rotate_encryption_key(2, next)?;
+    assert_eq!(ring.active_kid()?, 2);
+    assert_eq!(first_ledger_key_id(&fs::read(&path)?), Some(2));
+    assert!(!blocker.exists());
+    drop(db);
+    drop(TrajectDb::open(cfg)?);
+    Ok(())
+}
+
+// Once the new key is active, a failed ledger publication cannot be rolled back across stores
+// that were already sealed under it, so the database stops accepting writes until reopened.
+#[test]
+fn failed_snapshot_publication_blocks_writes_after_key_activation() -> Result<()> {
+    let f = Fixture::new()?;
+    let mut cfg = DbConfig::new(f.root.join("data"));
+    let ring = KeyRing::new(1, [0x62; 32]);
+    cfg.key_ring = Some(ring.clone());
+    let db = TrajectDb::open(cfg.clone())?;
+    db.delete_user_data("alice")?;
+    let path = f.root.join("data/segments/tape_purges.ledger");
+    let original = f.root.join("original.ledger");
+    fs::rename(&path, &original)?;
+    // Staging succeeds, but the final rename cannot replace a directory.
+    fs::create_dir(&path)?;
+    assert!(db.rotate_encryption_key(2, [0x63; 32]).is_err());
+    assert_eq!(ring.active_kid()?, 2);
+    assert!(!path.with_extension("ledger.tmp").exists(), "the unpublished snapshot must be removed");
+    fs::remove_dir(&path)?;
+    fs::rename(&original, &path)?;
+    let lsn = db.wal_last_lsn();
+    assert!(db.flush().is_err());
+    assert!(db.delete_user_data("bob").is_err());
+    assert_eq!(db.wal_last_lsn(), lsn);
+    drop(db);
+    let db = TrajectDb::open(cfg)?;
+    db.delete_user_data("bob")?;
+    Ok(())
+}
+
+#[test]
+fn backup_keeps_tape_inventory_without_copying_unpublished_merkle_files() -> Result<()> {
+    let f = Fixture::new()?;
+    let db = f.open()?;
+    let mut bob = f.spans[1].clone();
+    bob.output_text = "shared archive bytes".into();
+    db.ingest_span(bob.clone())?;
+    let tape = f.root.join("offloaded.ttape");
+    db.archive_to_tape(&tape, None, true)?;
+    let sid = db.tier_records()?[0].segment_id;
+    let inventory = format!("tape_{sid}.refs");
+    let digest = format!("tape_{sid}.digest");
+    // A retired repack generation can still hold erased payloads.
+    let retired = f.root.join("data/.chunks-repack/old");
+    fs::create_dir_all(&retired)?;
+    fs::write(retired.join("pack_000001.pak"), b"private retired generation")?;
+    let backup = f.root.join("backup");
+    db.backup_to(&backup)?;
+    assert!(!backup.join(".chunks-repack").exists());
+    assert!(backup.join(&inventory).is_file());
+    // The digest that binds the inventory to its segment travels with it.
+    let bound = fs::read(backup.join(&digest))?;
+    assert_eq!(bound.len(), 32);
+    assert_eq!(bound, fs::read(f.root.join("data").join(&digest))?);
+    let target = f.root.join("restored");
+    TrajectDb::restore_from_backup(&backup, &target)?;
+    assert_eq!(fs::read(target.join(&digest))?, bound);
+    let mut cfg = DbConfig::new(&target);
+    cfg.copy_allowed_dir = Some(f.root.clone());
+    cfg.auto_sketch_embeddings = false;
+    cfg.async_secondary_indexing = false;
+    let copy = TrajectDb::open(cfg)?;
+    // The restored inventory must keep the offloaded payload through a sweep.
+    let mut alice = f.spans[0].clone();
+    alice.output_text.clone_from(&bob.output_text);
+    copy.ingest_span(alice)?;
+    copy.delete_user_data("alice")?;
+    assert_eq!(copy.vacuum()?.get("merkle_reclaim").and_then(|v| v.as_str()), Some("reclaimed_local"));
+    copy.restore_from_tape(&tape)?;
+    assert_eq!(copy.get_trace_spans_hydrated(&bob.trace_id)?[0].output_text, bob.output_text);
+    assert!(!target.join(inventory).exists());
+    assert!(!target.join(digest).exists());
+    Ok(())
+}
+
+#[test]
+fn mismatched_inventory_stops_repack_and_leaves_tape_recoverable() -> Result<()> {
+    let f = Fixture::new()?;
+    let db = f.open()?;
+    let mut bob = f.spans[1].clone();
+    bob.output_text = "shared".into();
+    let mut carol = f.spans[4].clone();
+    carol.output_text = "different".into();
+    db.ingest_span(bob.clone())?;
+    db.flush()?;
+    db.ingest_span(carol.clone())?;
+    db.flush()?;
+    let tape = f.root.join("offline.ttape");
+    db.archive_to_tape(&tape, None, true)?;
+    let data = f.root.join("data");
+    let records = db.tier_records()?;
+    assert_eq!(records.len(), 2);
+    let path = |n: usize, ext: &str| data.join(format!("tape_{}.{ext}", records[n].segment_id));
+    let mut alice = f.spans[0].clone();
+    alice.output_text.clone_from(&bob.output_text);
+    db.ingest_span(alice)?;
+    db.delete_user_data("alice")?;
+    let refused = |db: &TrajectDb| {
+        let err = db.vacuum().unwrap_err();
+        assert!(matches!(err, trajectdb::DbError::Corruption(_)), "{err}");
+        assert!(data.join("chunks/purge.pending").exists());
+    };
+    // Both inventories are well formed, but each is bound to its own segment
+    // by its digest file. Swapping an inventory together with its digest fails.
+    let saved = [fs::read(path(0, "refs"))?, fs::read(path(0, "digest"))?];
+    for ext in ["refs", "digest"] {
+        fs::copy(path(1, ext), path(0, ext))?;
+    }
+    refused(&db);
+    // So does a digest file that names another segment.
+    fs::write(path(0, "refs"), &saved[0])?;
+    refused(&db);
+    fs::write(path(0, "digest"), &saved[1])?;
+    assert_eq!(db.vacuum()?.get("merkle_reclaim").and_then(|v| v.as_str()), Some("reclaimed_local"));
+    db.restore_from_tape(tape)?;
+    drop(db);
+    let db = f.open()?;
+    for sp in [bob, carol] {
+        assert_eq!(db.get_trace_spans_hydrated(&sp.trace_id)?[0].output_text, sp.output_text);
+    }
+    Ok(())
+}
+
+#[test]
+fn unbound_inventory_from_earlier_builds_still_pins_offloaded_payloads() -> Result<()> {
+    // Earlier builds wrote no digest file. Before the digest moved to its own
+    // file, this build stored it at the start of the inventory instead.
+    for inline in [false, true] {
+        let f = Fixture::new()?;
+        let db = f.open()?;
+        let mut bob = f.spans[1].clone();
+        bob.output_text = "shared legacy bytes".into();
+        db.ingest_span(bob.clone())?;
+        let tape = f.root.join("legacy_inventory.ttape");
+        db.archive_to_tape(&tape, None, true)?;
+        let sid = db.tier_records()?[0].segment_id;
+        let inventory = f.root.join(format!("data/tape_{sid}.refs"));
+        let digest = f.root.join(format!("data/tape_{sid}.digest"));
+        // The inventory keeps the record count and hashes that earlier
+        // builds read, so a rollback can still use it.
+        let refs = fs::read(&inventory)?;
+        let count = u64::from_le_bytes(refs[..8].try_into().unwrap());
+        assert!(count > 0);
+        assert_eq!(refs.len() as u64, 8 + 36 * count);
+        let bound = fs::read(&digest)?;
+        assert_eq!(bound.len(), 32);
+        fs::remove_file(&digest)?;
+        let mut alice = f.spans[0].clone();
+        alice.output_text.clone_from(&bob.output_text);
+        db.ingest_span(alice)?;
+        db.delete_user_data("alice")?;
+        if inline {
+            // An inline digest is still checked.
+            let mut other = bound.clone();
+            other[0] ^= 1;
+            fs::write(&inventory, [other, refs.clone()].concat())?;
+            let err = db.vacuum().unwrap_err();
+            assert!(matches!(err, trajectdb::DbError::Corruption(_)), "{err}");
+            fs::write(&inventory, [bound, refs].concat())?;
+        }
+        assert_eq!(db.vacuum()?.get("merkle_reclaim").and_then(|v| v.as_str()), Some("reclaimed_local"));
+        db.restore_from_tape(&tape)?;
+        assert_eq!(db.get_trace_spans_hydrated(&bob.trace_id)?[0].output_text, bob.output_text);
+        assert!(!inventory.exists());
+        assert!(!digest.exists());
     }
     Ok(())
 }

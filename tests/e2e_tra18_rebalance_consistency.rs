@@ -1,9 +1,11 @@
 //! `TRA-18` E2E tests against the shipped `trajectdb` binary (`serve` + `coordinator`).
 //!
-//! Uses only shipped binary CLI flags and APIs present on the pre-fix baseline (passing `TRAJECTDB_STATE_DIR`
-//! via env var for standalone coordinator state persistence so the test compiles and runs on the pre-fix baseline
-//! and fails on the actual double-count / post-cutover abort / delete-resurrection bugs rather than
-//! exiting on an unknown CLI flag).
+//! The coordinator's rebalance state dir is passed through the `TRAJECTDB_STATE_DIR` env var, and
+//! the quiescence-timeout case sends `quiescence_timeout_ms` in the rebalance body. Both were
+//! added by the TRA-18 fix and do not exist on the pre-fix baseline 8391143878dd, so a run of
+//! this file against that baseline is not a like-for-like before/after comparison. The Raft
+//! control-plane cases run one Raft node and one coordinator, so they do not cover sibling
+//! coordinators.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -836,12 +838,17 @@ fn run_tra18_post_cutover_fault_scenario(fault: PostCutoverFault, use_raft: bool
                 r#"[{{"trace_id":"{tid_s0}","span_id":"{:016x}","name":"slow_inflight","user_id":"u_slow"}}]"#,
                 0x9999_0000_0000_0001u64
             );
-            let _ = http_req(
+            let (status, body) = http_req(
                 &ca_w,
                 "POST",
                 "/api/v1/spans/batch",
                 &[],
                 Some(payload.as_bytes()),
+            )
+            .expect("in-flight write response");
+            assert!(
+                (200..300).contains(&status),
+                "in-flight write HTTP {status}: {body}"
             );
         }));
         wait_until(
@@ -874,6 +881,11 @@ fn run_tra18_post_cutover_fault_scenario(fault: PostCutoverFault, use_raft: bool
 
     // Sample after failure while still in PRUNING
     thread::sleep(Duration::from_millis(250));
+    // Join before examining the final sample, including a request still
+    // waiting on a shard when the observation interval ended. Stopping here
+    // also keeps the K post-cutover writes below out of the N-only samples.
+    sampler_stop.store(true, Ordering::Release);
+    sampler.join().expect("coordinator sampler must complete");
     {
         let errs = sampler_errors.lock().unwrap();
         assert!(
@@ -893,15 +905,11 @@ fn run_tra18_post_cutover_fault_scenario(fault: PostCutoverFault, use_raft: bool
         }
     }
 
-    // Stop initial sampler before adding K=10 post-cutover writes (so we check exact N+K after!)
-    sampler_stop.store(true, Ordering::Release);
-    let _ = sampler.join();
-
     // Release slow writer if QuiescenceTimeout (adds +1 span -> expected N + 1 before K)
     let extra_from_slow = if let Some(h) = slow_writer_handle {
         proxy0.release_held_writes.store(true, Ordering::Release);
         proxy0.cfg.lock().unwrap().hold_span_writes = false;
-        let _ = h.join();
+        h.join().expect("slow writer must be acknowledged");
         1i64
     } else {
         0i64
@@ -909,11 +917,12 @@ fn run_tra18_post_cutover_fault_scenario(fault: PostCutoverFault, use_raft: bool
 
     // Write K = 10 post-cutover spans through coordinator (must NEVER disappear across restart!)
     const K: i64 = 10;
+    const POST_CUTOVER_TRACE_BASE: u128 = 0xE000_0000_0000_0001;
     ingest_n_spans(
         &coord_addr,
         K as usize,
         "u_post_cutover",
-        0xE000_0000_0000_0001u128,
+        POST_CUTOVER_TRACE_BASE,
     );
     let expected_total = N + extra_from_slow + K;
     assert_eq!(
@@ -937,6 +946,18 @@ fn run_tra18_post_cutover_fault_scenario(fault: PostCutoverFault, use_raft: bool
             "[{mode}/{label}] count after coordinator restart MUST equal {expected_total}, got {got}"
         );
         thread::sleep(Duration::from_millis(100));
+    }
+
+    // A total alone could hide a lost write offset by a duplicate. Verify
+    // each acknowledged post-cutover trace independently after restart.
+    for i in 0..K as u128 {
+        let tid = format!("{:032x}", POST_CUTOVER_TRACE_BASE + i);
+        let query = format!("SELECT count() FROM spans WHERE trace_id = '{tid}'");
+        assert_eq!(
+            sql_query_count(&coord_addr, &[], &query).unwrap(),
+            1,
+            "[{mode}/{label}] post-cutover trace {tid} after restart"
+        );
     }
 
     // Heal injected faults -> automatic background roll-forward worker MUST finish pruning -> COMMITTED!

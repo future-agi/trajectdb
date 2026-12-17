@@ -12,9 +12,16 @@
 //!   100% cold for every single query), runs all 92 queries from `queries_trajectdb.sql` via the
 //!   real SQL executor (`db.query`), measures mount-time metadata I/O separately from per-query
 //!   execution I/O, and writes `benchmarks/searchbench/v2_cold_object_store_io_1m.json`.
+//!
+//! Set `TRAJECTDB_SEARCHBENCH_REPORT` to write timings and I/O to another path. Set
+//! `TRAJECTDB_SEARCHBENCH_ROWS` to a new JSONL path to capture every result, then run
+//! `python3 benchmarks/searchbench/compare_cold.py <path>` and
+//! `python3 benchmarks/searchbench/compare_fixture.py <path>` for result checks.
+//! Use the public fixture only. The optional JSONL includes log bodies.
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -661,7 +668,10 @@ fn norm_group_part(v: &JsonValue) -> String {
 enum OracleCheck {
     /// Full answer compared: the count/join value, or the group_by key -> count map (and order).
     Exact,
-    /// Row count plus every row-level value the oracle stores (top-5 rows and/or last timestamp).
+    /// Row count plus the compared top-5 values: timestamp and service of the first 5 rows
+    /// (top_k), or whichever of the first 5 timestamps, first 5 services and the last timestamp
+    /// the oracle stores (recent). The oracle's top-5 `row_id` and BM25 values are not compared:
+    /// the queries do not select them.
     Top5,
     /// The oracle stores only a row count (unordered `LIMIT` queries, Q76-Q83); rows not verified.
     RowCountOnly,
@@ -833,7 +843,9 @@ fn verify_row_against_oracle(
                             ));
                         }
                     }
-                    // Rows 6..N, row ids and BM25 scores are not in the oracle: never "exact".
+                    // Rows after the fifth are not in the oracle, and the oracle's top-5 row_id and
+                    // BM25 values are not compared because the query returns only (Timestamp,
+                    // ServiceName, Body): never "exact".
                     OracleCheck::Top5
                 }
                 _ => OracleCheck::RowCountOnly,
@@ -1065,6 +1077,25 @@ fn test_tra70_python_oracle_self_test_passes() {
         stdout.contains("SEARCHBENCH_ORACLE_SELF_TEST_OK"),
         "SearchBench oracle self-test did not report success:\nstdout:\n{stdout}\nstderr:\n{stderr}"
     );
+
+    // TRA-70: regression tests for compare_cold.py (the capture comparator that
+    // compare_fixture.py builds on) and for the per-attempt checks in run_searchbench.py.
+    // Discovery puts its start directory on sys.path, so isolated mode still finds the
+    // sibling modules. The tests need only the standard library and oracle_1m.json; the
+    // Parquet ingest test also uses PyArrow when it is installed and is skipped otherwise.
+    let output = std::process::Command::new("python3")
+        .args(["-I", "-B", "-m", "unittest", "discover", "-v"])
+        .args(["-s", "benchmarks/searchbench", "-p", "test_searchbench_oracle.py"])
+        .current_dir(&manifest_dir)
+        .output()
+        .expect("run python3 -m unittest on benchmarks/searchbench/test_searchbench_oracle.py");
+    assert!(
+        output.status.success(),
+        "SearchBench oracle regression tests failed ({}):\nstdout:\n{}\nstderr:\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
 
 #[test]
@@ -1075,7 +1106,9 @@ fn bench_1m_92_queries_cold_object_store_io() {
     let data_dir = sb_dir.join("data/trajectdb_v2_diet_1m");
     let queries_path = sb_dir.join("queries_trajectdb.sql");
     let oracle_path = sb_dir.join("oracle_1m.json");
-    let out_json_path = sb_dir.join("v2_cold_object_store_io_1m.json");
+    let out_json_path = std::env::var_os("TRAJECTDB_SEARCHBENCH_REPORT")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| sb_dir.join("v2_cold_object_store_io_1m.json"));
 
     assert!(
         data_dir.exists(),
@@ -1087,6 +1120,10 @@ fn bench_1m_92_queries_cold_object_store_io() {
         "missing {} — required for 92/92 parity verification",
         oracle_path.display()
     );
+    // Optional full result capture for compare_cold.py and compare_fixture.py. Serialization
+    // stays outside the mount and query timers. `create_new` never overwrites an earlier capture.
+    let mut result_file = std::env::var_os("TRAJECTDB_SEARCHBENCH_ROWS")
+        .map(|path| fs::File::create_new(path).expect("create fresh result JSONL"));
     let oracle_raw = fs::read_to_string(&oracle_path).expect("read oracle_1m.json");
     let oracle_root = trajectdb::codec::json::parse(&oracle_raw).expect("parse oracle_1m.json");
     let oracle_queries = oracle_root.get("queries").expect("oracle queries map");
@@ -1201,6 +1238,16 @@ fn bench_1m_92_queries_cold_object_store_io() {
             res.rows.len(),
         );
 
+        if let Some(file) = result_file.as_mut() {
+            let rows = res.rows.iter().cloned().map(JsonValue::Array).collect();
+            let record = JsonValue::Object(BTreeMap::from([
+                ("id".to_string(), JsonValue::String(q.id.clone())),
+                ("rows".to_string(), JsonValue::Array(rows)),
+            ]));
+            let line = record.to_canonical_string();
+            writeln!(file, "{line}").expect("write result JSONL");
+        }
+
         records.push(QueryTelemetry {
             id: q.id.clone(),
             task: q.task.clone(),
@@ -1233,7 +1280,8 @@ fn bench_1m_92_queries_cold_object_store_io() {
     assert_eq!(n_exact + n_top5 + n_rowcount_only, records.len());
     println!(
         "Oracle checks (92 queries, all passed): EXACT_MATCH={n_exact} (full answer), \
-         TOP5_MATCH={n_top5} (row count + top-5 rows only), ROWCOUNT_ONLY={n_rowcount_only} (row count only)"
+         TOP5_MATCH={n_top5} (row count + the stored top-5 timestamps/services and last timestamp), \
+         ROWCOUNT_ONLY={n_rowcount_only} (row count only)"
     );
 
     // Hard architectural sanity checks on the real 1M dataset!

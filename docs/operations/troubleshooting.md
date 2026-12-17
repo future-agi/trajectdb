@@ -1,6 +1,8 @@
 # Troubleshooting & Incident Response Playbooks
 
-Capture diagnostics before restarting. The error tables and playbooks cover common cases. For shell examples, supply `TRAJECTDB_API_KEY` privately through the environment for the CLI. For curl, set `ADMIN_HEADERS` to the path of a protected file containing an Authorization bearer header. Substitute your storage-node URL and configure mesh mTLS where required.
+This manual provides a complete reference of every ClickHouse Native TCP (`CH_ERR_*`) and HTTP REST (`DbError`) error code returned by TrajectDB, followed by eight step-by-step incident playbooks for diagnosing and resolving production issues quickly and safely.
+
+Capture diagnostics before restarting. Admin routes (`/api/v1/admin/*`, `/api/v1/audit/*`) need an admin key. When `--api-key` and `--api-key-file` are omitted, the `trajectdb doctor` and `trajectdb query` commands read `TRAJECTDB_API_KEY` from the environment, which keeps the key out of the process list. The examples below set it from `TRAJECTDB_ADMIN_KEY` for a single command, because `doctor` calls an admin route and `system.processes` is admin-only. Substitute your storage-node URL and configure mesh mTLS where required.
 
 > For Prometheus alert thresholds that trigger these playbooks, see [Monitoring & Alerts](monitoring-and-alerts.md). For backup and PITR commands referenced in recovery procedures, see [Backup, Restore & PITR](backup-restore-pitr.md).
 
@@ -30,13 +32,13 @@ flowchart TD
 <!-- illustrative -->
 ```bash
 # Run comprehensive engine + CHECK TABLE + migration diagnostics
-trajectdb doctor --url https://trajectdb.internal:4318
+TRAJECTDB_API_KEY="${TRAJECTDB_ADMIN_KEY}" trajectdb doctor --url https://trajectdb.internal:4318
 
 # Snapshot Prometheus health counters (plaintext probe port)
 curl -sS http://127.0.0.1:8081/metrics | grep -E 'errors|corrupt|ejected|segments|cache_bytes|last_lsn'
 
 # Inspect currently running queries and recent slow queries
-trajectdb query --url https://trajectdb.internal:4318 \
+TRAJECTDB_API_KEY="${TRAJECTDB_ADMIN_KEY}" trajectdb query --url https://trajectdb.internal:4318 \
   "SELECT query_id, elapsed_ms, query FROM system.processes ORDER BY elapsed_ms DESC"
 ```
 
@@ -75,7 +77,7 @@ Endpoints that serialize typed `DbError` responses return structured JSON `{"err
 | `ERR_PERMISSION_DENIED` | `403` | No | `PermissionDenied` | RBAC, RLS, OIDC role allowlist, or tenant `media_acl.json` denied access ([Playbook 4.5](#45-rbac-api-key-oidc-tenant-isolation-403-access_denied)) |
 | `ERR_NOT_FOUND` | `404` | No | `NotFound` | Unknown table, missing `BACKUP_MANIFEST.json`, or nonexistent trace/media hash |
 | `ERR_PAYLOAD_TOO_LARGE` | `413` | No | `PayloadTooLarge` | Request or scatter fan-in exceeded configured byte/row guardrails; split into smaller batches |
-| `ERR_RESOURCE_EXHAUSTED` | `429` | **Yes** | `ResourceExhausted` | `--rate-limit-rps`, `--max-query-memory-mb`, or Stateless S3 async `DEFAULT_MAX_RETRY_BYTES` (32 MiB) backpressure; retry with exponential backoff + jitter. On OTLP/gRPC `Export`, maps to `UNAVAILABLE` (`14`). |
+| `ERR_RESOURCE_EXHAUSTED` | `429` | **Yes** | `ResourceExhausted` | `--rate-limit-rps`, `--max-query-memory-mb`, or Stateless S3 async `DEFAULT_MAX_RETRY_BYTES` (32 MiB) backpressure; retry with exponential backoff + jitter. On OTLP/gRPC `Export`, maps to `UNAVAILABLE` (`14`). With Stateless S3 async durability, a single batch whose estimated span bytes exceed a nonzero `TRAJECTDB_STATELESS_MAX_RETRY_BYTES` returns this error (`14` on OTLP/gRPC `Export`) on every attempt; split the batch instead of retrying it. |
 | `ERR_IO` | `500` (`503` on `/v1/traces`) | No (`Yes` on `/v1/traces`) | `Io` | Local disk full (`ENOSPC`), file descriptor exhaustion (`EMFILE`), or OS permission error ([Playbook 4.2](#42-disk-full-wal-growth-segment-bloat)). On OTLP `POST /v1/traces`, maps to retryable `503` + `Retry-After: 1` (and `UNAVAILABLE` on OTLP/gRPC) before durable commit. |
 | `ERR_CORRUPTION` | `500` | No | `Corruption` | CRC32C/BLAKE3 checksum failure, corrupt `TIER_MANIFEST.json`, or tampered backup ([Playbook 4.3](#43-crc32c-blake3-corruption-detected)) |
 | `ERR_CODEC` | `500` | No | `Codec` | Corrupt compressed block or incompatible encoding; run `CHECK TABLE` and `trajectdb scrub` |
@@ -91,7 +93,7 @@ Endpoints that serialize typed `DbError` responses return structured JSON `{"err
 
 ### 4.1 OOM Kills & High Memory RSS
 
-**Symptoms:** Kubernetes pod restarts with `OOMKilled` (`Exit Code 137`), `TrajectDbHighMemoryRss` alert (`> 85%`), or queries failing with `CH_ERR_MEMORY_LIMIT_EXCEEDED` (`241`) / HTTP `429` `ERR_RESOURCE_EXHAUSTED`.
+**Symptoms:** Kubernetes pod restarts with `OOMKilled` (`Exit Code 137`), container memory above `85%` of its limit (from cAdvisor metrics; the chart ships no memory alert, see [capacity alerts](monitoring-and-alerts.md#capacity-alerts)), or queries failing with `CH_ERR_MEMORY_LIMIT_EXCEEDED` (`241`) / HTTP `429` `ERR_RESOURCE_EXHAUSTED`.
 
 **Diagnostics:**
 1. Inspect column block cache size and active segment count:
@@ -127,7 +129,7 @@ Endpoints that serialize typed `DbError` responses return structured JSON `{"err
 
 ### 4.2 Disk Full, WAL Growth & Segment Bloat
 
-**Symptoms:** `TrajectDbDiskWatermarkCritical` (`< 15%` free), `TrajectDbWalOrFlushErrors`, `ERR_IO` (`No space left on device`), or `TrajectDbSegmentBloatHigh` (`trajectdb_columnar_segments > 500`).
+**Symptoms:** Data volume below `15%` free, `TrajectDbWalOrFlushErrors`, `ERR_IO` (`No space left on device`), or segment bloat (`trajectdb_columnar_segments > 500`). The chart ships no disk-space or segment-count alert, so add those conditions to your own rules (see [capacity alerts](monitoring-and-alerts.md#capacity-alerts)).
 
 **Diagnostics:**
 1. Break down disk usage by subdirectory inside `data_dir`:
@@ -140,7 +142,7 @@ Endpoints that serialize typed `DbError` responses return structured JSON `{"err
    <!-- illustrative -->
    ```sql
    SELECT table, COUNT(*) AS parts, SUM(bytes_on_disk) AS bytes
-   FROM system.parts WHERE active = 1 GROUP BY table ORDER BY bytes DESC;
+   FROM system.parts WHERE active = true GROUP BY table ORDER BY bytes DESC;
    ```
 
 **Immediate Mitigation:**
@@ -156,9 +158,9 @@ Endpoints that serialize typed `DbError` responses return structured JSON `{"err
    <!-- illustrative -->
    ```bash
    curl -sS -X POST https://trajectdb.internal:4318/api/v1/admin/retention \
-     -H "@${ADMIN_HEADERS:?}"
+     -H "Authorization: Bearer ${TRAJECTDB_ADMIN_KEY}"
    ```
-3. If `wal_archive/` is the primary consumer, preserve a verified recovery point and expand capacity. Manual pruning can destroy [PITR history](backup-restore-pitr.md#point-in-time-recovery-limits).
+3. If `wal_archive/` is the primary consumer, take an off-box verified backup (`trajectdb backup` + `verify-backup`) and archive older `wal_archive/` files off-node before pruning segments older than your latest verified backup LSN. Prefer expanding capacity: `RESTORE PITR` replays the complete main WAL from LSN 1, so manual pruning destroys [PITR history](backup-restore-pitr.md#point-in-time-recovery-limits) on that node.
 4. On Kubernetes, expand the StatefulSet PVC if your StorageClass supports `allowVolumeExpansion: true`.
 
 **Permanent Prevention:**
@@ -170,6 +172,8 @@ Endpoints that serialize typed `DbError` responses return structured JSON `{"err
 ### WAL LSN reuse detected during startup
 
 This refusal means replay could skip acknowledged changes because a local write sequence overlaps a flushed watermark. It can follow loss of a shard data directory on older versions. A legacy tail can even start below the watermark and finish above it. Files without a clear checkpoint history may be ambiguous.
+
+In `--object-store-primary` mode, when the WAL still holds records between its last checkpoint marker and the local flushed watermark (for example after a publish whose WAL checkpoint was interrupted), startup accepts them only if every span among them is present, by trace and span ID, in a mounted segment whose LSN range overlaps that interval, or is erased by a later record in the same WAL: a rebalance prune or GDPR purge of its trace, a GDPR purge of its user, or a span `DELETE` that matches it. If no span in that range is left once erased spans are set aside, startup refuses.
 
 1. Stop writes to the affected shard. Preserve the entire local data directory, including active and archived WAL, the segment manifest and the current remote manifest generation, before attempting recovery. Do not wipe the PVC, edit watermarks, or truncate the WAL.
 2. Compare the reported record type, LSN and checkpoint with the segment ranges and the last verified backup. Use an isolated copy for any recovery. Include erasure and rebalance events in the comparison.
@@ -184,7 +188,7 @@ This refusal means replay could skip acknowledged changes because a local write 
    <!-- illustrative -->
    ```bash
    curl -sS -X POST https://trajectdb.internal:4318/api/v1/admin/scrub \
-     -H "@${ADMIN_HEADERS:?}" | jq .
+     -H "Authorization: Bearer ${TRAJECTDB_ADMIN_KEY}" | jq .
    ```
    <!-- illustrative -->
    ```sql
@@ -196,9 +200,9 @@ This refusal means replay could skip acknowledged changes because a local write 
 **Immediate Mitigation:**
 1. **Do NOT run `OPTIMIZE TABLE` or `VACUUM` on a corrupted node** — quarantine the node from read/write traffic first (cordon pod or eject from load balancer).
 2. **In a 3-Replica Multi-Raft Cluster (1 node corrupted):**
-   - Isolate the affected pod and preserve the volume. See [replica recovery](#46-multi-raft-quorum-loss-split-brain-recovery) before replacement.
+   - Stop the affected pod and preserve its PVC (copy corrupted files to forensics storage if desired). Do not wipe the volume: it also holds the member's durable Raft term and vote. Restart the member with its original identity, volume and peer list so Multi-Raft catches it up from the healthy quorum leader by log or snapshot. See [replica recovery](#46-multi-raft-quorum-loss-split-brain-recovery) before replacement.
 3. **In a Single-Node NVMe Deployment:**
-   - Recover to a new directory using a verified [backup or complete main WAL](backup-restore-pitr.md). These are separate recovery paths.
+   - Stop `trajectdb`, verify the latest off-box backup (`trajectdb verify-backup --backup ...`), and restore cleanly into a new directory (`trajectdb restore --backup ... --data-dir /var/lib/trajectdb-restored`). `RESTORE PITR` is a separate path that replays the complete main WAL from LSN 1 into its own target; it does not apply on top of a restored backup (see [Backup, Restore & PITR](backup-restore-pitr.md)).
 4. **If corruption is KMS-related (`encrypted chunk encountered without KMS KeyRing` or `AEAD error`):**
    - Verify `--kms-provider` / `--kms-key-file` and `kms/envelopes.json` match the key ring used to write the data before declaring disk bit-rot!
 
@@ -208,12 +212,12 @@ This refusal means replay could skip acknowledged changes because a local write 
 
 ---
 
-### 4.4 TLS and mTLS certificate or handshake failures {#tls-errors}
+### 4.4 TLS & mTLS Certificate / Handshake Failures {#tls-errors}
 
 **Symptoms:** `CH_ERR_UNEXPECTED_PACKET` (`102`) on ClickHouse TCP `:9000`, `ERR_UPSTREAM_HTTP` (`502`) between Coordinator and Shards, Raft peer rejections, or `SSL: CERTIFICATE_VERIFY_FAILED` / `handshake failure` in client logs.
 
 **Diagnostics:**
-1. Check that Helm has distinct CAs for the following roles.
+1. Remember TrajectDB Helm deployments use **3 isolated TLS CAs**. Helm does not compare CAs: with `tls.enabled` and `multiRaft.enabled` it only rejects a coordinator, reader or backup-verify mesh secret that is empty or reuses the shard mesh secret (`meshTls.existingSecret`). Check that each of the following roles uses a distinct CA:
    - Public Ingress CA (`trajectdb-public-tls`) — clients -> Coordinator (`:4318` and optionally `:5432` and `:9000`. gRPC on `:4317` requires a storage-node listener)
    - Internal Shard-Mesh mTLS CA (`trajectdb-mesh-tls`) — Coordinator <-> Shards
    - Raft Control-Plane mTLS CA (`trajectdb-raft-tls` + `trajectdb-raft-client-tls`) — Raft peers & Coordinator `/topology:7001`
@@ -228,7 +232,7 @@ This refusal means replay could skip acknowledged changes because a local write 
 **Immediate Mitigation:**
 - For Raft `verifyPeerIdentity: true` failures, confirm each pod's leaf cert (`<pod-name>.crt`) contains the exact DNS SAN `<release>-raft-<ordinal>.<release>-raft.<ns>.svc.cluster.local`.
 - Never reuse the Raft peer cert secret as the Coordinator's `clientSecret` (and never cross-sign across the three CAs).
-- Rotate expired certificates and follow [the upgrade procedure](production-deployment.md#rolling-upgrades-and-rollback). The StatefulSet is `statefulset/trajectdb-shard` for release `trajectdb`. Substitute the release prefix throughout.
+- Rotate expired secrets via `cert-manager` or `kubectl create secret tls ...` and perform a rolling restart (`kubectl rollout restart statefulset/trajectdb-shard`) following [the upgrade procedure](production-deployment.md#rolling-upgrades-and-rollback). The StatefulSet is `statefulset/trajectdb-shard` for release `trajectdb`. Substitute the release prefix throughout.
 
 ---
 
@@ -237,21 +241,21 @@ This refusal means replay could skip acknowledged changes because a local write 
 **Symptoms:** HTTP `403` `ERR_PERMISSION_DENIED`, ClickHouse `CH_ERR_ACCESS_DENIED` (`497`), `CH_ERR_AUTHENTICATION_FAILED` (`516`), or tenant queries returning `0` rows unexpectedly.
 
 **Diagnostics:**
-1. Query the hash-chained SIEM audit log (admin key required) to inspect exact `actor`, `role`, `tenant`, `action`, and `deny` reason:
+1. Query the HMAC-SHA256 hash-chained SIEM audit log (admin key required; it detects edits made without its MAC key) to inspect exact `actor`, `role`, `tenant`, `action`, and `deny` reason:
    <!-- illustrative -->
    ```bash
    curl -sS "https://trajectdb.internal:4318/api/v1/audit/logs?limit=50" \
-     -H "@${ADMIN_HEADERS:?}" | jq .
+     -H "Authorization: Bearer ${TRAJECTDB_ADMIN_KEY}" | jq .
    ```
 2. Inspect live OIDC configuration (`GET /api/v1/security/oidc`):
-   - **Empty default allowlists & mandatory tenant scope for non-admins:** Both `admin_roles` and `write_roles` default to **empty**. Tenant-scoped non-admin tokens not listed in `write_roles` are strictly read-only (`oidc_*` role). Any non-admin OIDC token **without** a tenant claim fails closed (`403 Forbidden` on HTTP / ClickHouse `Code: 516` on Coordinator TCP) even if its role is in `write_roles` or shares a name with a local RBAC role.
+   - **Empty default allowlists & mandatory tenant scope for non-admins:** Both `admin_roles` and `write_roles` default to **empty**! Any OIDC role not explicitly listed in `write_roles` or `admin_roles` is fail-closed read-only (`oidc_*` role). Any non-admin OIDC token **without** a tenant claim fails closed (`403 Forbidden` on HTTP / ClickHouse `Code: 516` on Coordinator TCP) even if its role is in `write_roles` or shares a name with a local RBAC role.
    - **Strict RSA key strength:** TrajectDB rejects RSA JWKs shorter than 2048 bits (`MIN_RSA_MODULUS_BYTES = 256`).
-   - **Exact claim names and tenant type:** `role_claim` (default `role`) and `tenant_claim` (default `tenant_id`) have no fallback names. Check that the tenant value is a non-blank string, a signed 64-bit integer, or an array containing one non-blank string. Other values, including `null`, return HTTP `403` even for `admin_roles`. Only an absent tenant claim permits an allowlisted role to act as an unrestricted admin.
-3. A non-loopback data listener requires **both** TLS (`--tls-cert` and `--tls-key`) and authentication (an API keys file or configured OIDC).
+   - **Exact claim names and tenant type:** `role_claim` (default `role`) and `tenant_claim` (default `tenant_id`) have zero silent fallback. Check that the tenant value is a non-blank string, a signed 64-bit integer, or an array containing one non-blank string. Other values, including `null`, return HTTP `403` even for `admin_roles`. Only an absent tenant claim permits an allowlisted role to act as an unrestricted admin.
+3. Verify the non-loopback auth gate (fail-closed): binding to `0.0.0.0` or any other non-loopback data listener requires **both** TLS (`--tls-cert` and `--tls-key`) and authentication (`--api-keys-file` / `TRAJECTDB_API_KEYS` or configured OIDC such as `--oidc-issuer`).
 4. For `403` on media/blob fetches, verify the caller's tenant scope matches `media_acl.json` ownership recorded on ingest.
 
 **Immediate Mitigation:**
-- Update OIDC `write_roles` / `admin_roles` or JWKS live without restart via `POST /api/v1/security/oidc` (see [Enterprise Security](enterprise-security.md)).
+- Update OIDC `write_roles` / `admin_roles` or JWKS via `POST /api/v1/security/oidc`. A storage node applies it at once and saves it, and the saved settings stay ahead of the `--oidc-*` flags after a restart until you POST `{"reset_to_startup":true}`. Stateless readers pick it up only when restarted. A coordinator forwards it to every shard and keeps its own copy only when it was started with OIDC settings, and on disk only with `--state-dir` or `--raft-dir`; send it to every coordinator replica (see [persistence and precedence](enterprise-security.md#live-oidc-configuration)).
 - For ClickHouse Native TCP connections, remember TrajectDB performs **live per-query re-auth**, so revoking or updating an API key or role takes effect on the very next query without dropping connections.
 
 ---
@@ -268,15 +272,19 @@ This refusal means replay could skip acknowledged changes because a local write 
    kubectl -n trajectdb describe pod trajectdb-raft-0 trajectdb-shard-0
    ```
 2. Query the Raft `/topology` endpoint (from an authorized pod with `trajectdb-raft-client-tls`) and Coordinator `/metrics` (`trajectdb_coordinator_ejected_endpoints`).
+3. The separate topology Raft service cannot rebuild lost shard data. Inspect the authenticated Multi-Raft endpoint `GET /raft/group/<shard_id>/status` on each data peer. Record the term, role, `commit_index` and `last_applied`. Preserve logs, PVCs, keys and object versions. Avoid deleting Raft metadata independently of application data.
 
-### Recover a data shard
+**Immediate Mitigation:**
+- **Scenario A — Single Replica Down (2 of 3 Healthy, Quorum Intact):**
+  - Cluster remains available for reads and writes. Investigate why the 1 failed pod crashed (OOM, disk full, node drain), resolve, and let it rejoin via Multi-Raft log or snapshot catch-up.
+  - Isolate the failed member and resolve storage or key errors. Restart a recoverable member with its original identity, data volume and peer list. Compare reads to the leader and verify applied indexes before returning it to service.
+- **Scenario B — 2 of 3 Replicas Down (Quorum Lost):**
+  - Writes pause safely (CP guarantee — zero split-brain!). Do **not** blindly delete PVCs of stopped replicas while the last healthy replica is running.
+  - Restore at least one crashed replica back onto its existing PVC so 2 of 3 nodes form quorum cleanly. Pause client writes and fence disconnected processes first. Verify a single leader and reconcile accepted writes. Do not start a competing group using the same object prefixes.
+- **Scenario C — Permanent Loss of 2+ Replicas (Catastrophic Disk Loss):**
+  - A survivor can lack acknowledged entries. Fetch the latest verified off-box backup for reconciliation, then follow [Reseed after permanent majority loss](#reseed-after-permanent-majority-loss) and verify `trajectdb doctor` + row counts before re-enabling write ingress. An offline `backup`, `doctor` or `scrub` cannot open a live or encrypted directory, and a local backup alone is not a quorum bootstrap command. Use authenticated admin HTTP on a live storage node, preserving the matching object-store state separately.
 
-The separate topology Raft service cannot rebuild lost shard data. Inspect the authenticated Multi-Raft endpoint `GET /raft/group/<shard_id>/status` on each data peer. Record the term, role, `commit_index` and `last_applied`. Preserve logs, PVCs, keys and object versions. Avoid deleting Raft metadata independently of application data.
-
-- **Quorum intact.** Isolate the failed member and resolve storage or key errors. Restart a recoverable member with its original identity, data volume and peer list. Wait for log or snapshot catch-up. Compare reads to the leader and verify applied indexes before returning it to service.
-- **Snapshot catch-up limits.** A member behind the leader's compacted log prefix can catch up only by installing a snapshot. The leader writes spans, scores, custom-table rows and keyed tables as chunks of about 1 to 2 MiB, but a single row or keyed entry larger than that travels in its own chunk, and one final chunk carries the whole materialized-view catalog (with all aggregate state), dictionaries and databases. A follower rejects any chunk above 96 MiB uncompressed, and any request body above 96 MiB, and the leader then resends the same snapshot, so that member's `last_applied` stays below the leader's snapshot index. Keep materialized-view state and individual rows well below that size. Building the snapshot also needs leader memory for the largest keyed-table namespace and the largest custom-table segment, plus the shard's trace IDs; the follower keeps the keys it has seen until the last chunk.
-- **Quorum lost, volumes recoverable.** Pause client writes and fence disconnected processes. Bring back the original majority using intact paired volumes and identities. Verify a single leader and reconcile accepted writes. Do not start a competing group using the same object prefixes.
-- **Permanent majority loss.** A survivor can lack acknowledged entries. Use the procedure below. An offline `backup`, `doctor` or `scrub` cannot open a live or encrypted directory. Use authenticated admin HTTP on a live storage node, preserving the matching object-store state separately.
+**Snapshot catch-up limits:** A member behind the leader's compacted log prefix can catch up only by installing a snapshot. The leader writes spans, scores, custom-table rows and keyed tables as chunks of about 1 to 2 MiB, but a single row or keyed entry larger than that travels in its own chunk, and one final chunk carries the whole materialized-view catalog (with all aggregate state and the identity history of every span and score view), dictionaries and databases. A follower rejects any chunk above 96 MiB uncompressed, and any request body above 96 MiB, and the leader then resends the same snapshot, so that member's `last_applied` stays below the leader's snapshot index. Keep materialized-view state and individual rows well below that size. Building the snapshot also needs leader memory for the largest keyed-table namespace and the largest custom-table segment, plus the shard's trace IDs; the follower keeps the keys it has seen until the last chunk.
 
 ### Reseed after permanent majority loss
 
@@ -297,8 +305,8 @@ The separate topology Raft service cannot rebuild lost shard data. Inspect the a
 
 **Immediate Mitigation & Fixes:**
 - **`403 AccessDenied`:** Verify AWS EKS IRSA (`AWS_WEB_IDENTITY_TOKEN_FILE` + `AWS_ROLE_ARN`) or `trajectdb-s3-creds` secret permissions include `s3:GetObject`, `s3:PutObject`, `s3:DeleteObject`, and `s3:ListBucket` on `<bucket>/<prefix>/*`.
-- **Repeated HTTP 412 on stateless manifest writes.** Sync writers in one pod can share a commit. Pods still compete for the next version on the same prefix. Batch small requests or shard across prefixes. Tune `--stateless-s3-max-cas-retries` or `TRAJECTDB_STATELESS_MAX_CAS_RETRIES` (32 attempts by default). The upload deadline still applies. A writer that loses every attempt to a verified competing nonce tries to remove its own upload. Ambiguous outcomes wait for grace-period cleanup by `trajectdb gc` or `VACUUM`.
-- **HTTP `429` Backpressure in `async` mode:** The incoming batch plus estimated buffered and in-flight span bytes would exceed `TRAJECTDB_STATELESS_MAX_RETRY_BYTES` (default `32 MiB`). Check event payloads such as exception stack traces, tags and embeddings. Split oversized batches or reduce individual spans that exceed the limit on their own. For transient upload delays, check object-store latency and retry with exponential backoff.
+- **Excessive `412` CAS Retries (`DEFAULT_MAX_CAS_RETRIES = 32`):** Too many concurrent writer pods committing tiny 1-row batches simultaneously against the same prefix. Sync writers in one pod can share a commit, but pods still compete for the next version on the same prefix. Batch writes (`>= 500–2000` spans per request), use `--stateless-s3-durability async` with tuned `TRAJECTDB_STATELESS_FLUSH_INTERVAL_MS`, or shard writes across distinct prefixes. Tune `--stateless-s3-max-cas-retries` or `TRAJECTDB_STATELESS_MAX_CAS_RETRIES` (32 attempts by default). The upload deadline still applies. A writer that loses every attempt to a verified competing nonce tries to remove its own upload. Ambiguous outcomes wait for grace-period cleanup by `trajectdb gc` or `VACUUM`.
+- **HTTP `429` Backpressure in `async` mode:** Buffered + in-flight retry RAM reached `DEFAULT_MAX_RETRY_BYTES` (`32 MiB`, override with `TRAJECTDB_STATELESS_MAX_RETRY_BYTES`), usually because S3 PUTs are stalling: the incoming batch plus estimated buffered and in-flight span bytes would exceed the limit. Check event payloads such as exception stack traces, tags and embeddings. Split oversized batches or reduce individual spans that exceed the limit on their own. For transient upload delays, check object-store latency and retry with exponential backoff.
 - **Stale Reader Visibility:** Default `DEFAULT_MANIFEST_POLL_TTL_MS` is `250 ms`. Run `SYSTEM SYNC REPLICA` to force an immediate manifest refresh during debugging.
 
 ---
@@ -342,7 +350,7 @@ The separate topology Raft service cannot rebuild lost shard data. Inspect the a
 
 **Root Causes & Fixes:**
 - **Zero segments pruned (`segments_pruned == 0`):** Add selective time-range predicates (`start_ns` / `timestamp`) or `trace_id` filters so TrajectDB's segment zone maps and inline TraceId Bloom filters skip non-matching segments in `O(1)`.
-- **Full-text scans using `LIKE '%term%'`:** Use `SEARCH_TEXT('term')` for full-span text searches. Eligible terms use the `.tidx` inverted index. For a single field, use `output_text ILIKE '%term%'` or `PHRASE_SEARCH(output_text, 'rate limit exceeded')`.
+- **Full-text scans using `LIKE '%term%'`:** Replace wildcard substring scans with `SEARCH_TEXT('term')` for full-span text searches to hit the FST `.tidx` inverted index instead of decompressing every segment (eligible terms use the index). For a single field, use `output_text ILIKE '%term%'` or `PHRASE_SEARCH(output_text, 'rate limit exceeded')`.
 - **Heavy scans filtering late:** Move highly selective predicates into `PREWHERE` to skip decoding non-matching columns.
 - **Too many small segments:** Check `trajectdb_columnar_segments`; if `> 500`, run `OPTIMIZE TABLE <table>` without `FINAL` (on a cluster, through the Coordinator) to merge them. On `spans`, `FINAL` is not a routine command: it is the operator full LWW reconcile, which blocks the node for the whole pass, needs admin credentials and must be issued directly on one node at a time (see [Read-Time LWW Dedup and the Full Reconcile](maintenance-and-compaction.md#read-time-lww-dedup-and-the-full-reconcile)).
 - **Repeated dashboard rollups scanning raw spans:** Materialize frequent aggregations using an incremental `CREATE MATERIALIZED VIEW ... TO <target>` (see [DDL Statements](../sql/statements-ddl.md)).

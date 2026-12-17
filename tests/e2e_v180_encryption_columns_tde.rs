@@ -114,8 +114,17 @@ struct DirEntryMeta {
     crc_pos: usize,
 }
 
+/// Parse a whole directory that holds entries only (a decrypted Whole-DB TDE directory never
+/// carries a trailer).
 fn parse_plain_ctseg_dir_entries(plain_dir: &[u8]) -> Vec<DirEntryMeta> {
     let dir_end = plain_dir.len();
+    let (out, pos) = parse_plain_ctseg_dir_entries_with_len(plain_dir);
+    assert_eq!(pos, dir_end);
+    out
+}
+
+/// Parse the `count` directory entries and return them with the number of bytes they occupy.
+fn parse_plain_ctseg_dir_entries_with_len(plain_dir: &[u8]) -> (Vec<DirEntryMeta>, usize) {
     let count = u32::from_le_bytes(plain_dir[0..4].try_into().unwrap()) as usize;
     let mut pos = 4usize;
     let mut out = Vec::with_capacity(count);
@@ -161,14 +170,31 @@ fn parse_plain_ctseg_dir_entries(plain_dir: &[u8]) -> Vec<DirEntryMeta> {
             crc_pos,
         });
     }
-    assert_eq!(pos, dir_end);
-    out
+    (out, pos)
+}
+
+/// The plaintext directory bytes after the last entry are either nothing or exactly one
+/// CRC-valid tile-index trailer frame (`ctseg_tile_index = 1` tables):
+/// `b"CTX1" | u16 version | u16 flags | u32 payload_len | payload | u32 crc32c(payload)`.
+fn assert_ctseg_dir_tail(tail: &[u8]) {
+    if tail.is_empty() {
+        return;
+    }
+    assert!(tail.len() >= 16, "{} stray bytes after the .ctseg directory entries", tail.len());
+    assert_eq!(&tail[0..4], b"CTX1", "unexpected bytes after the .ctseg directory entries");
+    let payload_len = u32::from_le_bytes(tail[8..12].try_into().unwrap()) as usize;
+    assert_eq!(tail.len(), 16 + payload_len, "tile-index trailer length");
+    let payload = &tail[12..12 + payload_len];
+    let crc = u32::from_le_bytes(tail[12 + payload_len..].try_into().unwrap());
+    assert_eq!(crc32c(payload), crc, "tile-index trailer CRC32C");
 }
 
 #[allow(dead_code)]
 fn parse_ctseg_dir_positions(data: &[u8]) -> Vec<DirEntryMeta> {
     let dir_len = u32::from_le_bytes(data[56..60].try_into().unwrap()) as usize;
-    let mut entries = parse_plain_ctseg_dir_entries(&data[64..64 + dir_len]);
+    let dir = &data[64..64 + dir_len];
+    let (mut entries, used) = parse_plain_ctseg_dir_entries_with_len(dir);
+    assert_ctseg_dir_tail(&dir[used..]);
     for e in &mut entries {
         e.offset_pos += 64;
         e.comp_len_pos += 64;

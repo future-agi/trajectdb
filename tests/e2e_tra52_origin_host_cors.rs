@@ -601,6 +601,46 @@ fn test_tra52_auth_mode_enforces_origin_and_echoes_only_allowlisted_origins() {
         Some("https://console.example.com")
     );
 
+    // The browser-write rule (docs/interfaces/http-rest-api.md#browser-writes) binds allow-listed
+    // origins too: a CORS-simple `text/plain` POST carrying the allow-listed Origin is refused with
+    // 403 before authentication (it would otherwise be 401 for missing credentials), and the same
+    // request with a non-safelisted `Authorization` header passes the check and runs.
+    let (st, _, body) = raw_http(
+        &addr,
+        "POST",
+        "/api/v1/query",
+        &default_host,
+        &[
+            ("Origin", "https://console.example.com"),
+            ("Content-Type", "text/plain"),
+        ],
+        r#"{"query":"SELECT 43 AS v"}"#,
+    );
+    assert_eq!(
+        st, 403,
+        "allow-listed Origin text/plain POST without a custom header must be 403, got {st}: {body}"
+    );
+    assert!(
+        body.contains("non-simple Content-Type"),
+        "allow-listed Origin text/plain POST must be refused by the browser-write rule: {body}"
+    );
+    let (st, _, body) = raw_http(
+        &addr,
+        "POST",
+        "/api/v1/query",
+        &default_host,
+        &[
+            ("Origin", "https://console.example.com"),
+            ("Authorization", "Bearer secret_key_52"),
+            ("Content-Type", "text/plain"),
+        ],
+        r#"{"query":"SELECT 44 AS v"}"#,
+    );
+    assert_eq!(
+        st, 200,
+        "allow-listed Origin text/plain POST with Authorization must pass: {body}"
+    );
+
     // Explicitly allowed Host (`proxy.internal`) works, while unconfigured Host is still rejected.
     let (st, _, _) = raw_http(
         &addr,

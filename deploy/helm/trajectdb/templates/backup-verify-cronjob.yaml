@@ -78,7 +78,7 @@ spec:
                     # The online CLI accepts a plain backup name. The shard writes it under its configured root.
                     BACKUP_NAME="verify-${RUN_TS}"
                     BACKUP_DIR="/scratch/{{ $full }}-shard-${SHARD_IDX}/${BACKUP_NAME}"
-                    echo "[backup-verify] Starting PITR backup for shard ${SHARD_IDX} (${SHARD_URL}) -> ${BACKUP_DIR}"
+                    echo "[backup-verify] Drill: taking a temporary backup of shard ${SHARD_IDX} (${SHARD_URL}) -> ${BACKUP_DIR}; it is deleted after verification"
                     /usr/local/bin/trajectdb backup \
                       --url "${SHARD_URL}" \
                       --out "${BACKUP_NAME}" \
@@ -94,10 +94,11 @@ spec:
                     echo "[backup-verify] Verifying BLAKE3-256 integrity for shard ${SHARD_IDX} (${BACKUP_DIR})"
                     /usr/local/bin/trajectdb verify-backup --backup "${BACKUP_DIR}"
                     rm -rf "${BACKUP_DIR}"
+                    echo "[backup-verify] Deleted the verified drill backup ${BACKUP_DIR}"
                     VERIFIED=$((VERIFIED + 1))
                     SHARD_IDX=$((SHARD_IDX + 1))
                   done
-                  echo "[backup-verify] SUCCESS: verified ${VERIFIED} shard PITR backup(s) at ${RUN_TS} (object_store=${TRAJECTDB_OBJECT_STORE:-local})"
+                  echo "[backup-verify] SUCCESS: drill verified and then deleted ${VERIFIED} temporary shard backup(s) at ${RUN_TS}; no backup is kept (object_store=${TRAJECTDB_OBJECT_STORE:-local})"
               resources:
                 {{- toYaml .Values.backupVerify.resources | nindent 16 }}
               volumeMounts:
@@ -124,11 +125,11 @@ spec:
             {{- if .Values.tls.enabled }}
             - name: mesh-tls
               secret:
-                secretName: {{ .Values.meshTls.backupVerifySecret | default .Values.meshTls.existingSecret }}
+                secretName: {{ required "meshTls.backupVerifySecret or meshTls.existingSecret is required" (.Values.meshTls.backupVerifySecret | default .Values.meshTls.existingSecret) }}
             {{- end }}
             {{- if .Values.auth.enabled }}
             - name: auth
               secret:
-                secretName: {{ .Values.auth.existingSecret }}
+                secretName: {{ required "auth.existingSecret is required" .Values.auth.existingSecret }}
             {{- end }}
 {{- end }}

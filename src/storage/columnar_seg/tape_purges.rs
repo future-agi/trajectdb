@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufWriter, Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use super::{
     ColMask, ColumnarSegment, ColumnarStore, DecodedStringCol, LegacyUserIndex, SpanIdentity,
@@ -65,6 +65,19 @@ fn user_purge_kind(id: &str) -> u8 {
     if SpanUserMatch::purge(id).legacy.is_some() { INTEGER_USER } else { USER }
 }
 
+/// A synced replacement ledger that readers cannot see yet. Dropping it without
+/// `publish_tape_purges` removes the file, for example when activating the proposed
+/// key fails (a duplicate key ID) or a later rotation step fails before installation.
+pub(crate) struct StagedTapePurges {
+    tmp: PathBuf,
+}
+
+impl Drop for StagedTapePurges {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.tmp);
+    }
+}
+
 #[derive(Default)]
 struct Targets {
     cutoffs: HashMap<[u8; 32], u64>,
@@ -101,9 +114,29 @@ pub(super) struct TapePurges {
     integer_users: Targets,
     traces: Targets,
     repaired_tail: bool,
+    // Set while the file may hold a partial frame (an append whose rollback failed) or
+    // an uncertain snapshot publication. Never append behind either; a writable reopen
+    // repairs the tail. Unlike `repaired_tail`, this is never set by `load`.
+    needs_repair: bool,
 }
 
 impl TapePurges {
+    /// Append one frame. The DB write lock excludes other appenders. If truncating a
+    /// failed append is not durable, refuse later appends rather than burying a partial frame.
+    fn append_frame(&mut self, file: &mut File, frame: &[u8]) -> Result<()> {
+        let previous_len = file.metadata()?.len();
+        if let Err(e) = file.write_all(frame).and_then(|()| file.sync_data()) {
+            if let Err(rollback) = file.set_len(previous_len).and_then(|()| file.sync_data()) {
+                self.needs_repair = true;
+                return Err(DbError::Storage(format!(
+                    "tape purge ledger append failed ({e}) and its rollback failed ({rollback}); reopen the database for writing"
+                )));
+            }
+            return Err(e.into());
+        }
+        Ok(())
+    }
+
     fn targets(&mut self, kind: u8) -> &mut Targets {
         match kind {
             USER => &mut self.users,
@@ -159,6 +192,15 @@ impl TapePurges {
                 )));
             }
             if frame_end_opt.is_none_or(|end| end > raw.len()) {
+                // Without a key ring every frame body is exactly RECORD_LEN bytes (see
+                // write_tape_record), so a final frame that declares any other in-range length
+                // is damage, not a torn append. Fail closed even on a writable open.
+                if key_ring.is_none() && size != RECORD_LEN {
+                    return Err(DbError::Corruption(format!(
+                        "corrupted tape purge ledger frame length at byte {pos} (size={size}, plaintext records are {RECORD_LEN} bytes, file_len={})",
+                        raw.len()
+                    )));
+                }
                 // Valid frame length extending past EOF is a genuine crash-truncated tail.
                 if repair_tail {
                     break;
@@ -331,6 +373,17 @@ impl ColumnarStore {
         self.tape_purges.as_ref().is_some_and(|log| log.repaired_tail)
     }
 
+    /// Refuse a purge, tape restore or key rotation while the ledger may end in a partial
+    /// frame. Callers check this before recording any WAL or index side effects.
+    pub(crate) fn ensure_tape_purges_ready(&self) -> Result<()> {
+        if self.tape_purges.as_ref().is_some_and(|log| log.needs_repair) {
+            return Err(DbError::Storage(
+                "tape purge ledger needs repair; reopen the database for writing".into(),
+            ));
+        }
+        Ok(())
+    }
+
     pub(crate) fn tape_span_delete_backfill_marker_path(&self) -> std::path::PathBuf {
         self.dir.join("tape_purges.span_delete_backfilled")
     }
@@ -349,6 +402,7 @@ impl ColumnarStore {
 
     fn write_tape_record(
         &self,
+        key_ring: Option<&KeyRing>,
         out: &mut impl Write,
         kind: u8,
         digest: &[u8; 32],
@@ -359,7 +413,7 @@ impl ColumnarStore {
         plain[1..33].copy_from_slice(digest);
         plain[33..].copy_from_slice(&lsn.to_le_bytes());
         let encrypted;
-        let body = if let Some(kr) = &self.key_ring {
+        let body = if let Some(kr) = key_ring {
             encrypted = kr.encrypt(AAD, &plain)?;
             encrypted.as_slice()
         } else if self.require_encryption {
@@ -373,25 +427,64 @@ impl ColumnarStore {
         Ok(())
     }
 
-    /// Atomic snapshots are reserved for migration, missing WAL replay records and key rotation.
-    pub(crate) fn persist_tape_purges(&self) -> Result<()> {
-        let Some(log) = &self.tape_purges else {
-            return Ok(());
-        };
+    /// Write and sync a full snapshot of `log` sealed under `key_ring` next to the ledger.
+    fn stage_tape_purges(
+        &self,
+        log: &TapePurges,
+        key_ring: Option<&KeyRing>,
+    ) -> Result<StagedTapePurges> {
         let tmp = self.dir.join(format!("{FILE}.tmp"));
-        {
-            let mut out = BufWriter::new(File::create(&tmp)?);
-            out.write_all(MAGIC)?;
-            for (kind, targets) in [(USER, &log.users), (INTEGER_USER, &log.integer_users), (TRACE, &log.traces)] {
-                for (digest, &lsn) in &targets.cutoffs {
-                    self.write_tape_record(&mut out, kind, digest, lsn)?;
-                }
+        let file = File::create(&tmp)?;
+        // From here on, any error drops `staged` and removes the partial file.
+        let staged = StagedTapePurges { tmp };
+        let mut out = BufWriter::new(file);
+        out.write_all(MAGIC)?;
+        for (kind, targets) in [(USER, &log.users), (INTEGER_USER, &log.integer_users), (TRACE, &log.traces)] {
+            for (digest, &lsn) in &targets.cutoffs {
+                self.write_tape_record(key_ring, &mut out, kind, digest, lsn)?;
             }
-            out.flush()?;
-            out.get_ref().sync_all()?;
         }
-        fs::rename(tmp, self.dir.join(FILE))?;
-        File::open(&self.dir)?.sync_all()?;
+        out.flush()?;
+        out.get_ref().sync_all()?;
+        Ok(staged)
+    }
+
+    /// Key rotation seals the ledger under the proposed key before any live key handle
+    /// changes, so this expensive and fallible write cannot fail after activation. Pass
+    /// an isolated ring: clones of the active ring share its keys. Returns `None` when there
+    /// is no ledger or it holds only the key-independent magic header.
+    pub(crate) fn stage_tape_rotation(&self, ring: &KeyRing) -> Result<Option<StagedTapePurges>> {
+        self.ensure_tape_purges_ready()?;
+        let Some(log) = &self.tape_purges else {
+            return Ok(None);
+        };
+        if log.users.cutoffs.is_empty()
+            && log.integer_users.cutoffs.is_empty()
+            && log.traces.cutoffs.is_empty()
+        {
+            return Ok(None);
+        }
+        self.stage_tape_purges(log, Some(ring)).map(Some)
+    }
+
+    /// Replace the ledger with a staged snapshot. If the rename or directory sync fails,
+    /// the file may be old or new, so later appends are refused until a writable reopen.
+    pub(super) fn publish_tape_purges(&mut self, staged: StagedTapePurges) -> Result<()> {
+        if let Some(log) = &mut self.tape_purges {
+            log.needs_repair = true;
+            fs::rename(&staged.tmp, self.dir.join(FILE))?;
+            crate::storage::kernel_io::sync_dir(&self.dir)?;
+            log.needs_repair = false;
+        }
+        Ok(())
+    }
+
+    /// Atomic snapshots are reserved for migration, missing WAL replay records and key rotation.
+    pub(crate) fn persist_tape_purges(&mut self) -> Result<()> {
+        if let Some(log) = &self.tape_purges {
+            let staged = self.stage_tape_purges(log, self.key_ring.as_ref())?;
+            self.publish_tape_purges(staged)?;
+        }
         Ok(())
     }
 
@@ -401,18 +494,16 @@ impl ColumnarStore {
         if self.tape_purges.is_none() {
             return Ok(());
         }
+        // A local storage fault, not a property of the purge: a replicated apply that
+        // reaches here fails with `DbError::Storage` and halts rather than appending
+        // behind a partial frame.
+        self.ensure_tape_purges_ready()?;
         let digest = hash(id);
-        let mut frame = Vec::with_capacity(8 + RECORD_LEN);
-        self.write_tape_record(&mut frame, kind, &digest, lsn)?;
+        let mut frame = Vec::with_capacity(FRAME_OVERHEAD + RECORD_LEN);
+        self.write_tape_record(self.key_ring.as_ref(), &mut frame, kind, &digest, lsn)?;
         let mut file = OpenOptions::new().append(true).open(self.dir.join(FILE))?;
-        let previous_len = file.metadata()?.len();
-        if let Err(e) = file.write_all(&frame).and_then(|()| file.sync_data()) {
-            // The DB write lock excludes other appenders. Don't strand subsequent
-            // successful purges behind a partial frame after a short write.
-            let _ = file.set_len(previous_len);
-            return Err(e.into());
-        }
         if let Some(log) = &mut self.tape_purges {
+            log.append_frame(&mut file, &frame)?;
             log.targets(kind).note(digest, lsn);
         }
         Ok(())
@@ -428,5 +519,68 @@ impl ColumnarStore {
 
     pub(crate) fn record_tape_trace_purge(&mut self, trace: TraceId, lsn: u64) -> Result<()> {
         self.append_tape_purge(TRACE, &trace.0, lsn)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failed_append_and_rollback_stop_later_purges() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("tape_rollback_{}", TraceId::new_random().to_hex()));
+        let mut store = ColumnarStore::open(&dir)?;
+        assert!(store.init_tape_purges());
+        store.persist_tape_purges()?;
+        store.ensure_tape_purges_ready()?;
+        let path = dir.join(FILE);
+        // A read-only descriptor fails both write_all and set_len, even as root. A fresh
+        // writable descriptor would succeed, so only the latch can stop the next append.
+        let mut file = File::open(&path)?;
+        let log = store.tape_purges.as_mut().expect("initialized ledger");
+        assert!(log.append_frame(&mut file, &[1]).is_err());
+        assert!(store.ensure_tape_purges_ready().is_err());
+        assert!(store.record_tape_user_purge("alice", 1).is_err());
+        assert!(store.record_tape_column_delete("alice", 2).is_err());
+        assert!(store.record_tape_trace_purge(TraceId::new_random(), 3).is_err());
+        let ring = KeyRing::new(1, [0x31; 32]);
+        assert!(store.stage_tape_rotation(&ring).is_err());
+        assert_eq!(fs::read(&path)?, MAGIC.to_vec());
+        assert!(!dir.join(format!("{FILE}.tmp")).exists());
+        drop(file);
+        drop(store);
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn dropped_rotation_snapshot_leaves_the_ledger_unchanged() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("tape_stage_{}", TraceId::new_random().to_hex()));
+        let mut store = ColumnarStore::open(&dir)?;
+        assert!(store.init_tape_purges());
+        store.persist_tape_purges()?;
+        let ring = KeyRing::new(1, [0x32; 32]);
+        // Only the magic header: nothing depends on the key, so nothing is staged.
+        assert!(store.stage_tape_rotation(&ring)?.is_none());
+        store.record_tape_user_purge("alice", 7)?;
+        let path = dir.join(FILE);
+        let before = fs::read(&path)?;
+        let tmp = dir.join(format!("{FILE}.tmp"));
+        let staged = store.stage_tape_rotation(&ring)?.expect("non-empty ledger is staged");
+        assert!(tmp.exists());
+        drop(staged);
+        assert!(!tmp.exists());
+        assert_eq!(fs::read(&path)?, before);
+        // Publishing the staged copy replaces the plaintext record with a sealed one.
+        let staged = store.stage_tape_rotation(&ring)?.expect("non-empty ledger is staged");
+        store.publish_tape_purges(staged)?;
+        assert!(!tmp.exists());
+        let sealed = fs::read(&path)?;
+        assert!(sealed.starts_with(MAGIC));
+        assert!(is_aead_envelope(&sealed[MAGIC.len() + FRAME_OVERHEAD..]));
+        store.ensure_tape_purges_ready()?;
+        drop(store);
+        fs::remove_dir_all(dir)?;
+        Ok(())
     }
 }

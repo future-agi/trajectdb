@@ -321,3 +321,282 @@ fn tra288_retracted_non_retractable_mv_rejected_before_copying_groups() {
             .is_some()
     );
 }
+
+fn make_project_span(idx: u64, ver: i64, deleted: bool, project: Option<&str>) -> Span {
+    let mut span = make_span(idx, ver, deleted, &format!("s-{idx:04}"));
+    if let Some(p) = project {
+        span.attributes
+            .insert("project_id".into(), JsonValue::String(p.into()));
+    }
+    span
+}
+
+fn mv_rewrite_of(extra_json: &Option<JsonValue>) -> Option<JsonValue> {
+    extra_json.as_ref().and_then(|v| v.get("mv_rewrite")).cloned()
+}
+
+/// Probe the atomic check the way a query that groups or filters on `project_id` does (or does
+/// not, with `refs_pk = false`). Returns whether the MV answered, how many rows came back after
+/// the tenant filter, and how many MV groups were copied under the read lock.
+fn probe_project_mv(
+    cat: &MaterializedViewCatalog,
+    mv_name: &str,
+    live: u64,
+    tenant: Option<&str>,
+    is_admin: bool,
+    refs_pk: bool,
+) -> (bool, usize, usize) {
+    let before = cat.work_stats().span_rewrite_rows_copied;
+    let hit = cat
+        .query_span_rewrite_candidate_and_rows_gated(mv_name, live, tenant, is_admin, false, refs_pk)
+        .expect("gated probe");
+    let copied = cat.work_stats().span_rewrite_rows_copied - before;
+    match hit {
+        Some((_, rows)) => (true, rows.len(), copied),
+        None => (false, 0, copied),
+    }
+}
+
+/// One span with no `project_id` creates a live `""` group. A query that groups or filters on
+/// `project_id` cannot use that MV, and must be refused BEFORE any group is copied. The live
+/// `""`-group count is derived from the groups, so it must stay exact across WAL replay, `.bin`
+/// reload, export/import and the tombstone that removes the group.
+#[test]
+fn tra288_empty_project_group_rejected_before_copy_across_reopen_import_and_tombstone() {
+    let dir = TempDirGuard::new("tdb_tra288_empty_project");
+    let mv_name = "per_project";
+    let def = MaterializedViewDef::new(
+        mv_name,
+        MvSourceTable::Spans,
+        None,
+        vec![MvGroupKey::Column("project_id".into())],
+        None,
+        vec![MvAggregateSpec::new("c", MvAggregateFunc::Count, "")],
+    );
+
+    let exported: Vec<u8>;
+    {
+        let cat = MaterializedViewCatalog::open(&dir.0).expect("open cat");
+        cat.create_mv(def, false).expect("create mv");
+        let batch: Vec<Span> = (0..20u64)
+            .map(|i| make_project_span(i, 1, false, Some(&format!("p-{}", i % 4))))
+            .collect();
+        cat.on_spans_ingested(&batch).expect("ingest projects");
+
+        // Positive control: 4 project groups, all copied for a project_id query.
+        assert_eq!(probe_project_mv(&cat, mv_name, 20, None, true, true), (true, 4, 4));
+
+        // One span with no project_id -> a live "" group.
+        cat.on_spans_ingested(&[make_project_span(100, 1, false, None)])
+            .expect("ingest empty project");
+        assert_eq!(
+            probe_project_mv(&cat, mv_name, 21, None, true, true),
+            (false, 0, 0),
+            "admin project_id query must be refused before any group is copied"
+        );
+        assert_eq!(
+            probe_project_mv(&cat, mv_name, 21, None, false, true),
+            (false, 0, 0),
+            "a caller with no tenant sees the \"\" group too"
+        );
+        // Control: a query that does not reference project_id still uses the MV.
+        assert_eq!(probe_project_mv(&cat, mv_name, 21, None, true, false), (true, 5, 5));
+        // A tenant caller on this unscoped MV never sees the "" group, so the MV still answers
+        // with that tenant's rows (the exact check runs on the filtered copy).
+        assert_eq!(
+            probe_project_mv(&cat, mv_name, 21, Some("p-0"), false, true),
+            (true, 1, 5)
+        );
+    }
+
+    // Reopen from WAL replay.
+    {
+        let cat = MaterializedViewCatalog::open(&dir.0).expect("reopen wal");
+        assert_eq!(probe_project_mv(&cat, mv_name, 21, None, true, true), (false, 0, 0));
+        assert_eq!(probe_project_mv(&cat, mv_name, 21, None, true, false), (true, 5, 5));
+        cat.flush().expect("flush checkpoint");
+    }
+
+    // Reopen from the `.bin` checkpoint, export, then tombstone the empty-project span.
+    {
+        let cat = MaterializedViewCatalog::open(&dir.0).expect("reopen bin");
+        assert_eq!(probe_project_mv(&cat, mv_name, 21, None, true, true), (false, 0, 0));
+        exported = cat.export_state_bytes().expect("export");
+
+        cat.on_spans_ingested(&[make_project_span(100, 2, true, None)])
+            .expect("tombstone empty project");
+        assert_eq!(
+            probe_project_mv(&cat, mv_name, 20, None, true, true),
+            (true, 4, 4),
+            "once the \"\" group is gone the MV answers project_id queries again"
+        );
+    }
+
+    // The tombstone's group removal replays from the WAL.
+    {
+        let cat = MaterializedViewCatalog::open(&dir.0).expect("reopen after tombstone");
+        assert_eq!(probe_project_mv(&cat, mv_name, 20, None, true, true), (true, 4, 4));
+    }
+
+    let dir2 = TempDirGuard::new("tdb_tra288_empty_project_import");
+    let cat2 = MaterializedViewCatalog::open(&dir2.0).expect("open cat2");
+    cat2.import_state_bytes(&exported).expect("import");
+    assert_eq!(probe_project_mv(&cat2, mv_name, 21, None, true, true), (false, 0, 0));
+    assert_eq!(probe_project_mv(&cat2, mv_name, 21, None, true, false), (true, 5, 5));
+}
+
+/// Through `db.query`: a query filtering on project_id over an MV with a live `""` project group
+/// falls back without copying any MV group, while a query on another MV key still uses the MV.
+#[test]
+fn tra288_db_query_project_id_on_empty_project_mv_copies_no_groups() {
+    let dir = TempDirGuard::new("tdb_tra288_db_empty_project");
+    let mut cfg = DbConfig::new(&dir.0);
+    cfg.enable_query_cache = false;
+    let db = TrajectDb::open(cfg).expect("open db");
+    db.mv_catalog()
+        .create_mv(
+            MaterializedViewDef::new(
+                "per_project_model",
+                MvSourceTable::Spans,
+                None,
+                vec![
+                    MvGroupKey::Column("project_id".into()),
+                    MvGroupKey::Column("model".into()),
+                ],
+                None,
+                vec![MvAggregateSpec::new("c", MvAggregateFunc::Count, "")],
+            ),
+            false,
+        )
+        .expect("create mv");
+    let spans: Vec<Span> = (1..=40u64)
+        .map(|i| make_project_span(i, 0, false, Some(&format!("p-{}", i % 4))))
+        .collect();
+    db.ingest_spans(spans).expect("ingest 40 spans");
+
+    let copied = || db.mv_catalog().work_stats().span_rewrite_rows_copied;
+    let q_project = "SELECT model, count() AS c FROM spans WHERE project_id = 'p-1' GROUP BY model";
+    let q_model = "SELECT model, count() AS c FROM spans GROUP BY model";
+
+    // Positive control before any empty project: the MV answers and copies its 4 groups.
+    let before = copied();
+    let qr = db.query(q_project).expect("project query");
+    assert_eq!(
+        mv_rewrite_of(&qr.extra_json),
+        Some(JsonValue::String("per_project_model".into()))
+    );
+    assert_eq!(copied() - before, 4);
+    assert_eq!(qr.rows.len(), 1);
+    assert_eq!(qr.rows[0][1].as_i64(), Some(10));
+
+    db.ingest_spans(vec![make_project_span(41, 0, false, None)])
+        .expect("ingest span with no project_id");
+
+    // The MV is still eligible (coverage and totals match) for a query on `model`.
+    let before = copied();
+    let qr_model = db.query(q_model).expect("model query");
+    assert_eq!(
+        mv_rewrite_of(&qr_model.extra_json),
+        Some(JsonValue::String("per_project_model".into()))
+    );
+    assert_eq!(copied() - before, 5);
+    assert_eq!(qr_model.rows.len(), 1);
+    assert_eq!(qr_model.rows[0][1].as_i64(), Some(41));
+
+    // The project_id query falls back and copies no MV group.
+    let before = copied();
+    let qr_after = db.query(q_project).expect("project query after empty project");
+    assert_eq!(mv_rewrite_of(&qr_after.extra_json), None);
+    assert_eq!(
+        copied(),
+        before,
+        "the refused rewrite must not copy any MV group"
+    );
+    assert_eq!(qr_after.rows.len(), 1);
+    assert_eq!(qr_after.rows[0][1].as_i64(), Some(10));
+}
+
+/// Through `db.query`: a MAX query on an MV with a retraction falls back without copying any MV
+/// group, which tests the executor wiring of the retraction flag into the atomic check. The
+/// retraction is fed straight into the MV catalog so the raw spans carry no LWW attributes and
+/// read-time LWW dedup stays off (with it on, the executor never tries the rewrite).
+#[test]
+fn tra288_db_query_max_on_retracted_mv_copies_no_groups() {
+    let dir = TempDirGuard::new("tdb_tra288_db_retracted");
+    let mut cfg = DbConfig::new(&dir.0);
+    cfg.enable_query_cache = false;
+    let db = TrajectDb::open(cfg).expect("open db");
+    let mv_name = "per_session_max";
+    db.mv_catalog()
+        .create_mv(
+            MaterializedViewDef::new(
+                mv_name,
+                MvSourceTable::Spans,
+                None,
+                vec![MvGroupKey::Column("session_id".into())],
+                None,
+                vec![
+                    MvAggregateSpec::new("c", MvAggregateFunc::Count, ""),
+                    MvAggregateSpec::new("max_cost", MvAggregateFunc::Max, "cost"),
+                ],
+            ),
+            false,
+        )
+        .expect("create mv");
+    let spans: Vec<Span> = (1..=30u64)
+        .map(|i| make_span(i, 0, false, &format!("s-{i:04}")))
+        .collect();
+    db.ingest_spans(spans).expect("ingest 30 spans");
+
+    let copied = || db.mv_catalog().work_stats().span_rewrite_rows_copied;
+    let q_max = "SELECT session_id, max(cost) AS mx FROM spans GROUP BY session_id";
+    let q_count = "SELECT session_id, count() AS c FROM spans GROUP BY session_id";
+
+    // Positive control before any retraction: MAX uses the MV and copies its 30 groups.
+    let before = copied();
+    let qr = db.query(q_max).expect("max query");
+    assert_eq!(
+        mv_rewrite_of(&qr.extra_json),
+        Some(JsonValue::String(mv_name.into()))
+    );
+    assert_eq!(copied() - before, 30);
+
+    // Retract one contribution inside the MV only: same span, same session, higher version.
+    // The MV total stays 30, equal to the raw live count.
+    db.mv_catalog()
+        .on_spans_ingested(&[make_span(1, 2, false, "s-0001")])
+        .expect("versioned re-ingest into the MV");
+    let cands = db
+        .mv_catalog()
+        .list_span_rewrite_candidates()
+        .expect("list candidates");
+    let cand = cands
+        .iter()
+        .find(|c| c.def.name == mv_name)
+        .expect("candidate listed");
+    assert!(cand.has_retraction);
+    assert_eq!(cand.total_count_rows, 30);
+
+    // COUNT still uses the retracted MV: LWW dedup is off and the totals match.
+    let before = copied();
+    let qr_count = db.query(q_count).expect("count query");
+    assert_eq!(
+        mv_rewrite_of(&qr_count.extra_json),
+        Some(JsonValue::String(mv_name.into()))
+    );
+    assert_eq!(copied() - before, 30);
+
+    // MAX on the retracted MV falls back and copies no MV group.
+    let before = copied();
+    let qr_max = db.query(q_max).expect("max query after retraction");
+    assert_eq!(mv_rewrite_of(&qr_max.extra_json), None);
+    assert_eq!(
+        copied(),
+        before,
+        "a MAX query on a retracted MV must be refused before any group is copied"
+    );
+    assert_eq!(qr_max.rows.len(), 30);
+    for r in &qr_max.rows {
+        assert_eq!(r[1].as_f64(), Some(1.0));
+    }
+}

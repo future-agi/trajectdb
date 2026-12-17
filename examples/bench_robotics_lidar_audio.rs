@@ -121,7 +121,8 @@ fn main() {
     println!("=============================================================================");
 
     // -------------------------------------------------------------------------
-    // (a) PC01 128-Beam LiDAR Benchmark: 100 sweeps x 131,072 pts = 13.1M pts
+    // (a) PC01 128-Beam LiDAR Benchmark: 4 distinct sweeps replayed 25 times
+    //     (100 encodes x 131,072 pts = 13.1M pts)
     // -------------------------------------------------------------------------
     println!("\n[1] PC01 3D LiDAR Codec (131,072 points per sweep)");
     let num_sweeps = 100usize;

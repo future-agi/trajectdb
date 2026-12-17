@@ -505,7 +505,7 @@ impl Portal {
 
     /// Describe('P') sends this portal's own RowDescription before any DataRow, and the
     /// client decodes the portal with it. When Describe('S') could not predict the executed
-    /// width (`SELECT *` over a JOIN, DESCRIBE, ...), the executed shape replaces the
+    /// width (`SELECT *` over a JOIN, MINE, RECALL, ...), the executed shape replaces the
     /// statement description here. Execute without Describe('P') still refuses a width change.
     fn describe_columns(&mut self, columns: Vec<String>, oids: Vec<PgResultType>) {
         if self.col_types.len() != columns.len() {
@@ -4024,8 +4024,10 @@ fn exec_pg_sql(
     let is_rollback_to = upper.starts_with("ROLLBACK TO ")
         || upper.starts_with("ROLLBACK WORK TO ")
         || upper.starts_with("ROLLBACK TRANSACTION TO ");
-    // Every spelling that ends the transaction, including `AND [NO] CHAIN`, stays in
-    // PGwire so `tx_state` always matches the engine transaction (`TRA-129`).
+    // Every COMMIT/END/ROLLBACK/ABORT spelling, including `AND [NO] CHAIN`, stays in PGwire
+    // so `tx_state` matches the engine transaction (`TRA-129`). A statement that ends or opens
+    // the transaction inside the engine (`EXPLAIN ANALYZE COMMIT`, `EXPLAIN ANALYZE BEGIN`) is
+    // caught by the resync after the engine call and in the message loop.
     let tx_end = if is_rollback_to {
         None
     } else {
@@ -4461,7 +4463,13 @@ fn exec_pg_sql(
     let tx_is_read_only = db.is_tx_read_only_in(ctx.session_id);
     let read_only_request =
         default_read_only && (*tx_state == PgTxState::Idle || !engine_in_tx);
-    if multi_raft_guard && is_pg_write_statement(&upper) {
+    // A Multi-Raft replica's own listener takes reads only. Besides the early keyword list, use
+    // the same parser allow-list as the HTTP and ClickHouse TCP listeners, so a write the list
+    // does not name (`SHRED`, `RESTORE`, `ARCHIVE`, `BACKUP`, `REPLAY`, ...) is refused (`TRA-15`).
+    if multi_raft_guard
+        && (is_pg_write_statement(&upper)
+            || !crate::query::executor::is_read_only_sql_allow_parse_err(trimmed))
+    {
         if *tx_state == PgTxState::InTx {
             *tx_state = PgTxState::Failed;
         }
@@ -5279,7 +5287,7 @@ enum PgLikeTok {
 /// `escape` is the `ESCAPE '<c>'` character (`TRA-118`). `None` means no escape character, so
 /// `\` stays an ordinary character as on every Standard-SQL path. The escape is resolved before
 /// ASCII case folding, so `ILIKE ... ESCAPE 'X'` still works; an escape character at the very end
-/// of the pattern is a literal, as in `executor::compile_like_tokens_escaped`.
+/// of the pattern is a literal, as in the shared `codec::like` matcher.
 fn pg_like_match(val: &str, pat: &str, case_insensitive: bool, escape: Option<char>) -> bool {
     if pat.chars().count() > MAX_PG_LIKE_PATTERN_CHARS
         || val.chars().count() > MAX_PG_LIKE_VALUE_CHARS
@@ -8655,6 +8663,29 @@ fn describe_prepared_statement(
     if up.starts_with("EXPLAIN ") {
         return Some((vec!["QUERY PLAN".into()], vec![OID_TEXT.into()]));
     }
+    if up.starts_with("DESCRIBE ")
+        && let Ok(crate::query::ast::Statement::DescribeTable { table, .. }) =
+            crate::query::parser::parse_query(trimmed)
+    {
+        // Same shape as the executor's DESCRIBE: `name` and `type` text columns, plus an
+        // `encryption` column when the custom table has an encrypted column. Only a role that
+        // can see the table in the wire catalog learns whether it has one; any other caller is
+        // described two columns.
+        let catalog_access = PgCatalogAccess::resolve(db, role);
+        let encrypted = db
+            .custom_tables()
+            .describe_table(&table)
+            .or_else(|_| db.custom_tables().describe_table(&table.to_ascii_lowercase()))
+            .ok()
+            .filter(|schema| catalog_access.can_see_custom_table(schema))
+            .is_some_and(|schema| schema.columns.iter().any(|c| c.encryption.is_some()));
+        let mut cols = vec!["name".to_string(), "type".to_string()];
+        if encrypted {
+            cols.push("encryption".to_string());
+        }
+        let oids: Vec<PgResultType> = vec![OID_TEXT.into(); cols.len()];
+        return Some((cols, oids));
+    }
     let Some(sel_pos) = find_outer_select_offset(trimmed) else {
         return Some((vec!["result".into()], vec![OID_TEXT.into()]));
     };
@@ -9720,6 +9751,59 @@ fn tra129_engine_transaction_mode_tracks_pgwire() {
     run("START TRANSACTION");
     assert!(db.is_tx_read_only_in(sid));
     run("ROLLBACK");
+    // The engine, not PGwire, opens this transaction; it still takes the session default.
+    run("EXPLAIN ANALYZE BEGIN");
+    assert!(db.in_transaction_in(sid));
+    assert!(db.is_tx_read_only_in(sid));
+    run("ROLLBACK");
+    assert!(!db.in_transaction_in(sid));
+    drop(db);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn tra15_multi_raft_replica_pg_guard_uses_parser_allow_list() {
+    let dir = std::env::temp_dir().join(crate::SpanId::new_random().to_hex());
+    let db = TrajectDb::open(crate::DbConfig::new(&dir)).unwrap();
+    db.set_multi_raft_replica_guard(true);
+    let mut settings = HashMap::new();
+    let mut state = PgTxState::Idle;
+    let mut run = |sql: &str| {
+        exec_pg_sql(
+            &db,
+            sql,
+            PgSessionCtx {
+                role: None,
+                session_user: "trajectdb",
+                backend_pid: 1,
+                session_id: "local_pg_tra15_guard",
+                database_name: "trajectdb",
+                described_types: &[],
+            },
+            &mut settings,
+            &mut state,
+            &Arc::new(AtomicBool::new(false)),
+        )
+        .map(|_| ())
+    };
+    let tape = dir.join("guard.ttape");
+    let backup = dir.join("guard_backup");
+    // None of these starts with a word on the PG keyword list; the parser allow-list refuses them.
+    for sql in [
+        "SHRED ENCRYPTION KEY IF EXISTS k_guard".to_string(),
+        format!("ARCHIVE TO TAPE '{}'", tape.display()),
+        format!("RESTORE FROM TAPE '{}'", tape.display()),
+        format!("BACKUP TO '{}'", backup.display()),
+        "/* c */ SHRED ENCRYPTION KEY IF EXISTS k_guard".to_string(),
+    ] {
+        let err = run(sql.as_str()).unwrap_err();
+        assert_eq!(err.0, "25006", "{sql}");
+        assert!(err.1.contains("multi-raft"), "{sql}: {}", err.1);
+    }
+    assert!(!tape.exists());
+    assert!(!backup.exists());
+    run("SELECT 1").unwrap();
+    run("SHOW transaction_read_only").unwrap();
     drop(db);
     let _ = std::fs::remove_dir_all(dir);
 }
@@ -10086,5 +10170,64 @@ fn pgwire_bound_negative_numeric_parses_in_numeric_clauses() {
             assert_eq!(threshold, -5.0);
         }
         other => panic!("expected CreateContinuousAlert, got {other:?}"),
+    }
+}
+
+/// TRA-399: the literal readers outside the three wrapped helpers (EXECUTE params, SETTINGS
+/// values, ROLLOUT_FOREST gamma/lambda) read a bound negative, which Bind now sends as `(-n)`.
+/// Before Bind wrapped negatives, `-5` after `(`, `=` or `,` lexed as one literal and parsed.
+#[test]
+fn pgwire_bound_negative_numeric_parses_in_execute_settings_and_rollout_forest() {
+    use crate::query::ast::{Statement, TableRef};
+    let bind = |raw: &[u8], oid: u32| {
+        let mut rem = MAX_PG_ARRAY_TOTAL_ELEMS;
+        decode_pg_param_to_sql_literal(raw, 0, oid, 0, &mut rem).unwrap()
+    };
+    let parse = |template: &str, lits: &[String]| {
+        let sql = substitute_pg_params(template, lits).unwrap();
+        crate::query::parser::parse_query(&sql)
+            .unwrap_or_else(|e| panic!("bound SQL {sql:?} must parse: {e}"))
+    };
+    let neg_int = bind(b"-5", OID_INT4);
+    assert_eq!(neg_int, "(-5)");
+    let neg_float = bind(b"-0.5", OID_FLOAT8);
+    assert_eq!(neg_float, "(-0.5)");
+
+    // JDBC setInt(-5) into `EXECUTE q(?, ?)`.
+    match parse("EXECUTE q($1, $2)", &[neg_int.clone(), bind(b"7", OID_INT4)]) {
+        Statement::ExecutePrepared { name, params } => {
+            assert_eq!(name, "q");
+            assert_eq!(params, vec!["-5".to_string(), "7".to_string()]);
+        }
+        other => panic!("expected ExecutePrepared, got {other:?}"),
+    }
+
+    match parse(
+        "CREATE TABLE t_bound (id Int64) ENGINE = MergeTree ORDER BY id SETTINGS index_granularity = $1",
+        std::slice::from_ref(&neg_int),
+    ) {
+        Statement::CreateCustomTable { settings, .. } => {
+            assert_eq!(
+                settings,
+                vec![("index_granularity".to_string(), "-5".to_string())]
+            );
+        }
+        other => panic!("expected CreateCustomTable, got {other:?}"),
+    }
+
+    match parse(
+        "SELECT * FROM ROLLOUT_FOREST(gamma = $1, lambda = $2)",
+        &[neg_float, bind(b"-1", OID_INT4)],
+    ) {
+        Statement::Select(sel) => match sel.from {
+            TableRef::RolloutForest {
+                gamma, gae_lambda, ..
+            } => {
+                assert_eq!(gamma, Some(-0.5));
+                assert_eq!(gae_lambda, Some(-1.0));
+            }
+            other => panic!("expected ROLLOUT_FOREST, got {other:?}"),
+        },
+        other => panic!("expected SELECT, got {other:?}"),
     }
 }

@@ -651,6 +651,41 @@ fn tra13_multitenant_span_lww_isolation_across_all_protocols_and_rls_columns() {
         } else {
             *scenario
         };
+
+        // Tenant A MUST still see its EXACT original row (`name='a-secret'`) right after EVERY
+        // single write by tenant B below, and again after `OPTIMIZE TABLE spans FINAL`.
+        let check_a_row = |stage: &str| {
+            let q = format!(
+                r#"{{"sql":"SELECT name FROM spans WHERE span_id = '{sid_hex}'"}}"#
+            );
+            let (st, resp) = send_http(
+                &srv.addr,
+                "POST",
+                "/api/v1/query",
+                &[("Authorization", &auth_a), ("Content-Type", "application/json")],
+                q.as_bytes(),
+            );
+            assert_eq!(st, 200, "TRA-13 ({scenario} {stage}) Tenant A query failed: {resp}");
+            let jv = json::parse(&resp).unwrap();
+            let rows = jv.get("rows").and_then(|v| v.as_array()).unwrap();
+            assert_eq!(
+                rows.len(),
+                1,
+                "TRA-13 ({scenario} {stage}) Tenant A row MUST NOT be deleted or duplicated! resp={resp}"
+            );
+            let got_name = rows[0]
+                .as_array()
+                .and_then(|arr| arr.first())
+                .or_else(|| rows[0].get("name"))
+                .and_then(|v| v.as_str());
+            assert_eq!(
+                got_name,
+                Some("a-secret"),
+                "TRA-13 ({scenario} {stage}) Tenant A row MUST keep original name='a-secret'! resp={resp}"
+            );
+        };
+        check_a_row("after_a_ingest");
+
         for spoof_project_a in [false, true] {
             let attr_frag = if spoof_project_a {
                 format!(
@@ -693,6 +728,7 @@ fn tra13_multitenant_span_lww_isolation_across_all_protocols_and_rls_columns() {
                     st1 == 200 || st1 == 201,
                     "TRA-13 ({scenario} spoof={spoof_project_a} {vlabel}) ch1 failed ({st1}): {r1}"
                 );
+                check_a_row(&format!("spoof={spoof_project_a} {vlabel} after ch1 dedup_span_id"));
                 // Channel 2: ClickHouse HTTP INSERT
                 let (st2, r2) = send_http(
                     &srv.addr,
@@ -705,6 +741,7 @@ fn tra13_multitenant_span_lww_isolation_across_all_protocols_and_rls_columns() {
                     st2 == 200 || st2 == 201,
                     "TRA-13 ({scenario} spoof={spoof_project_a} {vlabel}) ch2 failed ({st2}): {r2}"
                 );
+                check_a_row(&format!("spoof={spoof_project_a} {vlabel} after ch2 ClickHouse HTTP"));
                 // Channel 3: Plain POST /api/v1/spans
                 let (st3, r3) = send_http(
                     &srv.addr,
@@ -717,6 +754,7 @@ fn tra13_multitenant_span_lww_isolation_across_all_protocols_and_rls_columns() {
                     st3 == 200 || st3 == 201,
                     "TRA-13 ({scenario} spoof={spoof_project_a} {vlabel}) ch3 failed ({st3}): {r3}"
                 );
+                check_a_row(&format!("spoof={spoof_project_a} {vlabel} after ch3 plain spans"));
             }
 
             // Channel 4: ClickHouse Native TCP INSERT (tombstone v1, live v5, unversioned)
@@ -745,8 +783,11 @@ fn tra13_multitenant_span_lww_isolation_across_all_protocols_and_rls_columns() {
                 tcp_unver.push(("project_id", "String", "A"));
             }
             ch_tcp_insert_spans_row(&mut tcp_b, rev_b, &tcp_del);
+            check_a_row(&format!("spoof={spoof_project_a} tombstone_v1 after ch4 ClickHouse TCP"));
             ch_tcp_insert_spans_row(&mut tcp_b, rev_b, &tcp_v5);
+            check_a_row(&format!("spoof={spoof_project_a} live_v5 after ch4 ClickHouse TCP"));
             ch_tcp_insert_spans_row(&mut tcp_b, rev_b, &tcp_unver);
+            check_a_row(&format!("spoof={spoof_project_a} unversioned after ch4 ClickHouse TCP"));
 
             // Channel 5: OTLP POST /v1/traces — BOTH tombstone v1 AND live v5 (with optional project_id=A + spoofed stamp)
             let otlp_attr = if spoof_project_a {
@@ -770,6 +811,7 @@ fn tra13_multitenant_span_lww_isolation_across_all_protocols_and_rls_columns() {
                 st5_del == 200 || st5_del == 201,
                 "TRA-13 ({scenario} spoof={spoof_project_a}) ch5 OTLP v1 tombstone failed ({st5_del}): {r5_del}"
             );
+            check_a_row(&format!("spoof={spoof_project_a} tombstone_v1 after ch5 OTLP"));
             let otlp_live_v5 = format!(
                 r#"{{"resourceSpans":[{{"scopeSpans":[{{"spans":[{{"traceId":"{tid_hex}","spanId":"{sid_hex}","name":"b-otlp","startTimeUnixNano":"1700000000000000000","endTimeUnixNano":"1700000000010000000","attributes":[{{"key":"_version","value":{{"intValue":"5"}}}}{otlp_attr}]}}]}}]}}]}}"#
             );
@@ -784,41 +826,29 @@ fn tra13_multitenant_span_lww_isolation_across_all_protocols_and_rls_columns() {
                 st5_v5 == 200 || st5_v5 == 201,
                 "TRA-13 ({scenario} spoof={spoof_project_a}) ch5 OTLP v5 live failed ({st5_v5}): {r5_v5}"
             );
-        }
-
-        // 3. Assert Tenant A STILL sees its EXACT original row (`name='a-secret'`) immediately
-        //    AND again after `OPTIMIZE TABLE spans FINAL`!
-        let check_a_row = |stage: &str| {
-            let q = format!(
-                r#"{{"sql":"SELECT name FROM spans WHERE span_id = '{sid_hex}'"}}"#
+            check_a_row(&format!("spoof={spoof_project_a} live_v5 after ch5 OTLP"));
+            // OTLP unversioned: no `_version` / `is_deleted` attribute at all (the optional spoofed
+            // `project_id` + stamp are the only attributes, so drop `otlp_attr`'s leading comma).
+            let otlp_unver_attrs = otlp_attr.strip_prefix(',').unwrap_or(otlp_attr.as_str());
+            let otlp_unver = format!(
+                r#"{{"resourceSpans":[{{"scopeSpans":[{{"spans":[{{"traceId":"{tid_hex}","spanId":"{sid_hex}","name":"b-otlp-unver","startTimeUnixNano":"1700000000000000000","endTimeUnixNano":"1700000000010000000","attributes":[{otlp_unver_attrs}]}}]}}]}}]}}"#
             );
-            let (st, resp) = send_http(
+            let (st5_unver, r5_unver) = send_http(
                 &srv.addr,
                 "POST",
-                "/api/v1/query",
-                &[("Authorization", &auth_a), ("Content-Type", "application/json")],
-                q.as_bytes(),
+                "/v1/traces",
+                &[("Authorization", &auth_b), ("Content-Type", "application/json")],
+                otlp_unver.as_bytes(),
             );
-            assert_eq!(st, 200, "TRA-13 ({scenario} {stage}) Tenant A query failed: {resp}");
-            let jv = json::parse(&resp).unwrap();
-            let rows = jv.get("rows").and_then(|v| v.as_array()).unwrap();
-            assert_eq!(
-                rows.len(),
-                1,
-                "TRA-13 ({scenario} {stage}) Tenant A row MUST NOT be deleted or duplicated! resp={resp}"
+            assert!(
+                st5_unver == 200 || st5_unver == 201,
+                "TRA-13 ({scenario} spoof={spoof_project_a}) ch5 OTLP unversioned failed ({st5_unver}): {r5_unver}"
             );
-            let got_name = rows[0]
-                .as_array()
-                .and_then(|arr| arr.first())
-                .or_else(|| rows[0].get("name"))
-                .and_then(|v| v.as_str());
-            assert_eq!(
-                got_name,
-                Some("a-secret"),
-                "TRA-13 ({scenario} {stage}) Tenant A row MUST keep original name='a-secret'! resp={resp}"
-            );
-        };
+            check_a_row(&format!("spoof={spoof_project_a} unversioned after ch5 OTLP"));
+        }
 
+        // 3. Tenant A STILL sees its EXACT original row once all writes are done, and again
+        //    after `OPTIMIZE TABLE spans FINAL`.
         check_a_row("before_optimize");
         db.flush().unwrap();
         db.query("OPTIMIZE TABLE spans FINAL").unwrap();

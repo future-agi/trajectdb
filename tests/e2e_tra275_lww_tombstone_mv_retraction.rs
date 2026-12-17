@@ -1,13 +1,19 @@
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::{Read, Write};
+use std::net::TcpStream;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
-use trajectdb::codec::json::JsonValue;
+use trajectdb::RetentionPolicy;
+use trajectdb::codec::json::{self, JsonValue};
 use trajectdb::engine::{DbConfig, TrajectDb};
 use trajectdb::model::ids::{SpanId, TraceId};
 use trajectdb::model::span::{Span, SpanKind, SpanStatus};
-use trajectdb::storage::object_store::{InMemoryObjectStore, ObjectStore};
+use trajectdb::server::clickhouse_tcp::{ClickHouseTcpHandler, LocalDbClickHouseHandler};
+use trajectdb::server::http::spawn_server;
+use trajectdb::storage::object_store::{InMemoryObjectStore, LocalFsObjectStore, ObjectStore};
 use trajectdb::storage::stateless_ingest::StatelessS3Config;
 
 struct TempDirGuard(PathBuf);
@@ -258,6 +264,7 @@ fn tra275_lww_tombstones_retract_span_mv_stateless_s3_across_pods() {
             ])
             .expect("ingest v1 s3");
         assert_eq!(query_mv_count_sum(&pod_a), vec![("gpt-4o".into(), 2, 3.0)]);
+        assert_eq!(query_base_count_sum(&pod_a), vec![("gpt-4o".into(), 2, 3.0)]);
 
         pod_a
             .ingest_spans_lww(vec![make_repro_span("00f067aa0ba902b7", 0.0, 2, true)])
@@ -267,16 +274,393 @@ fn tra275_lww_tombstones_retract_span_mv_stateless_s3_across_pods() {
             vec![("gpt-4o".into(), 1, 2.0)],
             "TRA-275 stateless S3 Pod A must retract b7"
         );
+        assert_eq!(
+            query_base_count_sum(&pod_a),
+            vec![("gpt-4o".into(), 1, 2.0)],
+            "TRA-275 stateless S3 Pod A base table must match the MV after the b7 tombstone"
+        );
     }
 
     // Open brand-new Pod B against the same S3 store and verify MV returns 1 / 2.0!
     {
-        let cfg_b = DbConfig::new(&pod_b_dir.0).with_stateless_s3(Arc::clone(&store), s3_cfg);
+        let cfg_b =
+            DbConfig::new(&pod_b_dir.0).with_stateless_s3(Arc::clone(&store), s3_cfg.clone());
         let pod_b = TrajectDb::open(cfg_b).expect("open pod B");
         assert_eq!(
             query_mv_count_sum(&pod_b),
             vec![("gpt-4o".into(), 1, 2.0)],
             "TRA-275 stateless S3 Pod B must see retracted MV state"
         );
+        assert_eq!(
+            query_base_count_sum(&pod_b),
+            vec![("gpt-4o".into(), 1, 2.0)],
+            "TRA-275 stateless S3 Pod B base table must match the MV"
+        );
+    }
+
+    // 5. Same-pod restart: Pod A reopens its own directory against the same bucket and still
+    // sees the retraction. 4. It then tombstones b8, and the gpt-4o group must disappear.
+    {
+        let cfg_a =
+            DbConfig::new(&pod_a_dir.0).with_stateless_s3(Arc::clone(&store), s3_cfg.clone());
+        let pod_a = TrajectDb::open(cfg_a).expect("reopen pod A");
+        assert_eq!(
+            query_mv_count_sum(&pod_a),
+            vec![("gpt-4o".into(), 1, 2.0)],
+            "TRA-275 stateless S3 Pod A must keep the b7 retraction across its own restart"
+        );
+        assert_eq!(
+            query_base_count_sum(&pod_a),
+            vec![("gpt-4o".into(), 1, 2.0)],
+            "TRA-275 stateless S3 Pod A base table must match the MV across its own restart"
+        );
+        pod_a
+            .ingest_spans_lww(vec![make_repro_span("00f067aa0ba902b8", 0.0, 2, true)])
+            .expect("tombstone b8 s3");
+        assert!(
+            query_mv_count_sum(&pod_a).is_empty(),
+            "TRA-275 stateless S3: the gpt-4o group must disappear when b8 is tombstoned too"
+        );
+        assert!(
+            query_base_count_sum(&pod_a).is_empty(),
+            "TRA-275 stateless S3: the base gpt-4o group must disappear when b8 is tombstoned too"
+        );
+    }
+
+    // Restart Pod A again, then open Pod B on the same bucket: both must see the empty MV.
+    {
+        let cfg_a =
+            DbConfig::new(&pod_a_dir.0).with_stateless_s3(Arc::clone(&store), s3_cfg.clone());
+        let pod_a = TrajectDb::open(cfg_a).expect("reopen pod A again");
+        assert!(
+            query_mv_count_sum(&pod_a).is_empty(),
+            "TRA-275 stateless S3 Pod A must keep the empty MV across a restart"
+        );
+        assert!(
+            query_base_count_sum(&pod_a).is_empty(),
+            "TRA-275 stateless S3 Pod A base table must stay empty across a restart"
+        );
+    }
+    {
+        let cfg_b = DbConfig::new(&pod_b_dir.0).with_stateless_s3(Arc::clone(&store), s3_cfg);
+        let pod_b = TrajectDb::open(cfg_b).expect("reopen pod B");
+        assert!(
+            query_mv_count_sum(&pod_b).is_empty(),
+            "TRA-275 stateless S3 Pod B must see the empty MV written by Pod A"
+        );
+        assert!(
+            query_base_count_sum(&pod_b).is_empty(),
+            "TRA-275 stateless S3 Pod B must see the empty base table written by Pod A"
+        );
+    }
+}
+
+const MV_COST_DDL: &str = "CREATE MATERIALIZED VIEW mv_cost ENGINE = AggregatingMergeTree() \
+                           ORDER BY model AS SELECT model, countState() AS c, \
+                           sumState(cost_usd) AS cost FROM spans GROUP BY model";
+
+/// One JSONEachRow line for the repro spans. A tombstone carries `"is_deleted":1` and no cost,
+/// as a ClickHouse client sends it.
+fn repro_json_row(span_hex: &str, cost: f64, ver: i64, deleted: bool) -> String {
+    let tid = "4bf92f3577b34da6a3ce929d0e0e4736";
+    if deleted {
+        format!(
+            r#"{{"trace_id":"{tid}","span_id":"{span_hex}","name":"llm","model":"gpt-4o","_version":{ver},"is_deleted":1}}"#
+        )
+    } else {
+        format!(
+            r#"{{"trace_id":"{tid}","span_id":"{span_hex}","name":"llm","model":"gpt-4o","cost_usd":{cost:?},"_version":{ver}}}"#
+        )
+    }
+}
+
+/// `POST /?query=INSERT INTO spans FORMAT JSONEachRow` on a single-node server.
+fn clickhouse_http_insert_spans(addr: &str, rows: &[String]) {
+    let mut body = rows.join("\n");
+    body.push('\n');
+    let mut s = TcpStream::connect(addr).expect("connect http");
+    s.set_read_timeout(Some(Duration::from_secs(15)))
+        .expect("set read timeout");
+    let req = format!(
+        "POST /?query=INSERT%20INTO%20spans%20FORMAT%20JSONEachRow HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    s.write_all(req.as_bytes()).expect("write request");
+    let mut raw = Vec::new();
+    s.read_to_end(&mut raw).expect("read response");
+    let text = String::from_utf8_lossy(&raw);
+    let status = text
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|c| c.parse::<u16>().ok())
+        .unwrap_or(0);
+    assert_eq!(status, 200, "ClickHouse HTTP INSERT failed: {text}");
+}
+
+/// Acceptance 3, ClickHouse HTTP: on a fresh DB, a JSONEachRow tombstone row with
+/// `"is_deleted":1` takes the LWW path (the rows carry `_version`) and must retract the MV
+/// exactly as far as the base table drops.
+#[test]
+fn tra275_clickhouse_http_jsoneachrow_tombstone_retracts_span_mv() {
+    let dir = TempDirGuard::new("tdb_tra275_ch_http");
+    let db = TrajectDb::open(DbConfig::new(&dir.0)).expect("open db");
+    db.query(MV_COST_DDL).expect("create mv");
+    let srv = spawn_server(db.clone(), "127.0.0.1:0", 2).expect("spawn server");
+    let addr = srv.addr.to_string();
+
+    clickhouse_http_insert_spans(
+        &addr,
+        &[
+            repro_json_row("00f067aa0ba902b7", 1.0, 1, false),
+            repro_json_row("00f067aa0ba902b8", 2.0, 1, false),
+        ],
+    );
+    assert_eq!(query_mv_count_sum(&db), vec![("gpt-4o".into(), 2, 3.0)]);
+    assert_eq!(query_base_count_sum(&db), vec![("gpt-4o".into(), 2, 3.0)]);
+
+    clickhouse_http_insert_spans(&addr, &[repro_json_row("00f067aa0ba902b7", 0.0, 2, true)]);
+    assert_eq!(
+        query_mv_count_sum(&db),
+        vec![("gpt-4o".into(), 1, 2.0)],
+        "TRA-275: ClickHouse HTTP is_deleted tombstone must retract b7 from the MV"
+    );
+    assert_eq!(query_base_count_sum(&db), vec![("gpt-4o".into(), 1, 2.0)]);
+
+    clickhouse_http_insert_spans(&addr, &[repro_json_row("00f067aa0ba902b8", 0.0, 2, true)]);
+    assert!(
+        query_mv_count_sum(&db).is_empty(),
+        "TRA-275: the gpt-4o group must disappear when b8 is tombstoned over ClickHouse HTTP"
+    );
+    assert!(query_base_count_sum(&db).is_empty());
+
+    drop(srv);
+}
+
+/// Acceptance 3, ClickHouse TCP: the native server hands each decoded INSERT block to
+/// `ClickHouseTcpHandler::execute_insert`. This drives that handler directly on a fresh DB
+/// (the wire codec is not exercised here), so the rows take the same LWW entry point a native
+/// `INSERT INTO spans` does.
+#[test]
+fn tra275_clickhouse_tcp_insert_tombstone_retracts_span_mv() {
+    let dir = TempDirGuard::new("tdb_tra275_ch_tcp");
+    let db = TrajectDb::open(DbConfig::new(&dir.0)).expect("open db");
+    db.query(MV_COST_DDL).expect("create mv");
+    let handler = LocalDbClickHouseHandler::new(db.clone());
+    let principal = db
+        .authenticate_http_bearer(None)
+        .expect("anonymous principal on a DB with no API keys");
+    let rows = |lines: &[String]| -> Vec<JsonValue> {
+        lines
+            .iter()
+            .map(|l| json::parse(l).expect("parse row"))
+            .collect()
+    };
+
+    handler
+        .execute_insert(
+            "spans",
+            rows(&[
+                repro_json_row("00f067aa0ba902b7", 1.0, 1, false),
+                repro_json_row("00f067aa0ba902b8", 2.0, 1, false),
+            ]),
+            &principal,
+        )
+        .expect("native insert v1");
+    assert_eq!(query_mv_count_sum(&db), vec![("gpt-4o".into(), 2, 3.0)]);
+    assert_eq!(query_base_count_sum(&db), vec![("gpt-4o".into(), 2, 3.0)]);
+
+    handler
+        .execute_insert(
+            "spans",
+            rows(&[repro_json_row("00f067aa0ba902b7", 0.0, 2, true)]),
+            &principal,
+        )
+        .expect("native insert tombstone b7");
+    assert_eq!(
+        query_mv_count_sum(&db),
+        vec![("gpt-4o".into(), 1, 2.0)],
+        "TRA-275: ClickHouse native tombstone must retract b7 from the MV"
+    );
+    assert_eq!(query_base_count_sum(&db), vec![("gpt-4o".into(), 1, 2.0)]);
+
+    handler
+        .execute_insert(
+            "spans",
+            rows(&[repro_json_row("00f067aa0ba902b8", 0.0, 2, true)]),
+            &principal,
+        )
+        .expect("native insert tombstone b8");
+    assert!(
+        query_mv_count_sum(&db).is_empty(),
+        "TRA-275: the gpt-4o group must disappear when b8 is tombstoned over ClickHouse TCP"
+    );
+    assert!(query_base_count_sum(&db).is_empty());
+}
+
+/// TRA-275 closure item: the LWW path (`ingest_spans_dedup`, used by `?dedup_span_id=1`)
+/// appends each winning tombstone to the main WAL when span MVs exist. If the MV's own
+/// retraction never reaches disk, open-time replay of that WAL record must retract it.
+/// The MV files are rolled back to their pre-tombstone state to model that crash.
+#[test]
+fn tra275_lww_path_wal_tombstone_missed_by_mv_is_replayed_on_open() {
+    let dir = TempDirGuard::new("tdb_tra275_lww_replay");
+    let bak = TempDirGuard::new("tdb_tra275_lww_replay_bak");
+
+    {
+        let db = TrajectDb::open(DbConfig::new(&dir.0)).expect("open db");
+        db.query(MV_COST_DDL).expect("create mv");
+        db.ingest_spans_dedup(vec![
+            make_repro_span("00f067aa0ba902b7", 1.0, 1, false),
+            make_repro_span("00f067aa0ba902b8", 2.0, 1, false),
+        ])
+        .expect("ingest v1");
+        assert_eq!(query_mv_count_sum(&db), vec![("gpt-4o".into(), 2, 3.0)]);
+        // Make the v1 rows, the MV state and its watermark durable before the tombstone.
+        db.flush().expect("flush");
+    }
+
+    let wm_name = "mv_watermark.lsn";
+    copy_tree(&dir.0.join("mv_states"), &bak.0.join("mv_states"));
+    fs::copy(dir.0.join("mv_catalog.json"), bak.0.join("mv_catalog.json"))
+        .expect("back up mv_catalog.json");
+    let had_wm = dir.0.join(wm_name).exists();
+    if had_wm {
+        fs::copy(dir.0.join(wm_name), bak.0.join(wm_name)).expect("back up mv watermark");
+    }
+
+    {
+        let db = TrajectDb::open(DbConfig::new(&dir.0)).expect("reopen 1");
+        // b7 v1 sits in a flushed segment, so the LWW path deletes it and appends the
+        // tombstone to the WAL for the MV.
+        db.ingest_spans_dedup(vec![make_repro_span("00f067aa0ba902b7", 0.0, 2, true)])
+            .expect("tombstone b7");
+        assert_eq!(query_mv_count_sum(&db), vec![("gpt-4o".into(), 1, 2.0)]);
+        assert_eq!(query_base_count_sum(&db), vec![("gpt-4o".into(), 1, 2.0)]);
+        // No FLUSH: the tombstone stays in the WAL above the MV watermark.
+    }
+
+    // Roll the MV back to its pre-tombstone durable state, as if the process died after the
+    // WAL append and before the MV's retraction was written.
+    fs::remove_dir_all(dir.0.join("mv_states")).expect("remove mv_states");
+    copy_tree(&bak.0.join("mv_states"), &dir.0.join("mv_states"));
+    fs::copy(bak.0.join("mv_catalog.json"), dir.0.join("mv_catalog.json"))
+        .expect("restore mv_catalog.json");
+    if had_wm {
+        fs::copy(bak.0.join(wm_name), dir.0.join(wm_name)).expect("restore mv watermark");
+    }
+
+    {
+        let db = TrajectDb::open(DbConfig::new(&dir.0)).expect("reopen 2");
+        assert_eq!(
+            query_mv_count_sum(&db),
+            vec![("gpt-4o".into(), 1, 2.0)],
+            "TRA-275: open-time replay must apply the LWW-path WAL tombstone the MV missed"
+        );
+        assert_eq!(query_base_count_sum(&db), vec![("gpt-4o".into(), 1, 2.0)]);
+    }
+
+    // Replaying the same tombstone again on the next open changes nothing.
+    {
+        let db = TrajectDb::open(DbConfig::new(&dir.0)).expect("reopen 3");
+        assert_eq!(query_mv_count_sum(&db), vec![("gpt-4o".into(), 1, 2.0)]);
+        assert_eq!(query_base_count_sum(&db), vec![("gpt-4o".into(), 1, 2.0)]);
+    }
+}
+
+/// Acceptance 6: tombstone a key whose only copy sits in a cold segment that is still pending
+/// attach (the store is not configured on this open). The MV must retract it at once, keep the
+/// retraction across a restart, and still match the base table after the cold segment mounts.
+/// While the segment is detached the base table cannot see either span, so only the MV is
+/// checked until the attach.
+#[test]
+fn tra275_tombstone_while_cold_segment_pending_retracts_mv_through_attach() {
+    let dir = TempDirGuard::new("tdb_tra275_pending_cold");
+    let cold = TempDirGuard::new("tdb_tra275_pending_cold_store");
+    let store: Arc<dyn ObjectStore> =
+        Arc::new(LocalFsObjectStore::new(&cold.0).expect("open cold store"));
+    let cfg_with_cold = || {
+        let mut c = DbConfig::new(&dir.0);
+        c.cold_store = Some(Arc::clone(&store));
+        c
+    };
+    let base_ns: u64 = 1_760_000_000_000_000_000;
+
+    // Ingest both spans, flush them into one segment and tier that segment to cold storage.
+    {
+        let db = TrajectDb::open(cfg_with_cold()).expect("open with cold store");
+        db.query(MV_COST_DDL).expect("create mv");
+        db.ingest_spans_dedup(vec![
+            make_repro_span("00f067aa0ba902b7", 1.0, 1, false),
+            make_repro_span("00f067aa0ba902b8", 2.0, 1, false),
+        ])
+        .expect("ingest v1");
+        db.flush().expect("flush");
+        db.set_retention_policy(RetentionPolicy {
+            policy_id: "tra275_cold_1h".into(),
+            warm_after_secs: Some(60),
+            cold_after_secs: Some(3_600),
+            tape_after_secs: None,
+            expire_after_secs: None,
+            keep_eval_scores_forever: true,
+            rules: Vec::new(),
+            created_ns: base_ns,
+        })
+        .expect("set retention policy");
+        let ret = db
+            .apply_retention(None, None, Some(base_ns + 7_200 * 1_000_000_000))
+            .expect("apply retention");
+        assert_eq!(
+            ret.get("moved_cold").and_then(|v| v.as_i64()),
+            Some(1),
+            "the segment must move to cold storage: {ret:?}"
+        );
+        assert_eq!(query_mv_count_sum(&db), vec![("gpt-4o".into(), 2, 3.0)]);
+    }
+
+    // Reopen WITHOUT the cold store: both spans exist only in the pending cold segment.
+    {
+        let db = TrajectDb::open(DbConfig::new(&dir.0)).expect("open detached");
+        assert_eq!(query_mv_count_sum(&db), vec![("gpt-4o".into(), 2, 3.0)]);
+        db.ingest_spans_dedup(vec![make_repro_span("00f067aa0ba902b7", 0.0, 2, true)])
+            .expect("tombstone b7 while cold is pending");
+        assert_eq!(
+            query_mv_count_sum(&db),
+            vec![("gpt-4o".into(), 1, 2.0)],
+            "TRA-275: a tombstone for a pending-cold-only key must retract the MV"
+        );
+    }
+
+    // Restart, still detached: the retraction survives, and a flush keeps the tombstone.
+    {
+        let db = TrajectDb::open(DbConfig::new(&dir.0)).expect("reopen detached");
+        assert_eq!(
+            query_mv_count_sum(&db),
+            vec![("gpt-4o".into(), 1, 2.0)],
+            "TRA-275: the pending-cold retraction must survive a restart"
+        );
+        db.flush().expect("flush while cold is pending");
+    }
+
+    // Attach the cold store: b8 becomes visible, b7 stays deleted, and the MV still matches.
+    {
+        let db = TrajectDb::open(DbConfig::new(&dir.0)).expect("reopen before attach");
+        let mounted = db
+            .attach_cold_object_store(Arc::clone(&store))
+            .expect("attach cold store");
+        assert_eq!(mounted, 1, "the cold segment must mount");
+        assert_eq!(
+            query_mv_count_sum(&db),
+            vec![("gpt-4o".into(), 1, 2.0)],
+            "TRA-275: attaching the cold segment must not bring b7 back into the MV"
+        );
+        assert_eq!(query_base_count_sum(&db), vec![("gpt-4o".into(), 1, 2.0)]);
+    }
+
+    // Open with the cold store configured, so it attaches at open.
+    {
+        let db = TrajectDb::open(cfg_with_cold()).expect("open with cold store again");
+        assert_eq!(query_mv_count_sum(&db), vec![("gpt-4o".into(), 1, 2.0)]);
+        assert_eq!(query_base_count_sum(&db), vec![("gpt-4o".into(), 1, 2.0)]);
     }
 }

@@ -38,20 +38,40 @@ check_wasm_budget() {
     echo "error: WASM artifact not found: $file" >&2
     exit 1
   fi
-  local raw_bytes gz_bytes raw_budget_kb gz_budget_kb
+  local raw_bytes gz_bytes raw_budget_kb gz_budget_kb raw_report gz_report failed=0
   raw_bytes=$(wc -c < "$file" | tr -d ' ')
   gz_bytes=$(gzip -9 -c "$file" | wc -c | tr -d ' ')
   raw_budget_kb=$(awk "BEGIN { printf \"%.0f\", $WASM_MAX_RAW_BYTES / 1024 }")
   gz_budget_kb=$(awk "BEGIN { printf \"%.0f\", $WASM_MAX_GZIP_BYTES / 1024 }")
-  if [[ "$raw_bytes" -gt "$WASM_MAX_RAW_BYTES" ]]; then
-    echo "error: ${label} raw size ${raw_bytes} B exceeds ${raw_budget_kb} KiB (${WASM_MAX_RAW_BYTES} B) budget!" >&2
+  # gzip output is never empty, even for an empty input. Zero bytes means the
+  # compressor did not run, and the gzip limit would otherwise pass unchecked.
+  if [[ ! "$raw_bytes" =~ ^[0-9]+$ || ! "$gz_bytes" =~ ^[1-9][0-9]*$ ]]; then
+    echo "error: ${label} size check produced no measurements (raw='${raw_bytes}', gzip='${gz_bytes}')" >&2
     exit 1
   fi
+  # Measure both sizes before deciding, so a rejection reports raw and gzip together.
+  raw_report="raw=${raw_bytes} B"
+  if [[ "$raw_bytes" -eq 0 ]]; then
+    raw_report+=" is empty"
+    failed=1
+  elif [[ "$raw_bytes" -gt "$WASM_MAX_RAW_BYTES" ]]; then
+    raw_report+=" exceeds ${raw_budget_kb} KiB (${WASM_MAX_RAW_BYTES} B) budget"
+    failed=1
+  else
+    raw_report+=" <= ${raw_budget_kb} KiB"
+  fi
+  gz_report="gzip=${gz_bytes} B"
   if [[ "$gz_bytes" -gt "$WASM_MAX_GZIP_BYTES" ]]; then
-    echo "error: ${label} gzip size ${gz_bytes} B exceeds ${gz_budget_kb} KiB (${WASM_MAX_GZIP_BYTES} B) budget!" >&2
+    gz_report+=" exceeds ${gz_budget_kb} KiB (${WASM_MAX_GZIP_BYTES} B) budget"
+    failed=1
+  else
+    gz_report+=" <= ${gz_budget_kb} KiB"
+  fi
+  if [[ "$failed" -ne 0 ]]; then
+    echo "error: ${label} ${raw_report}, ${gz_report}" >&2
     exit 1
   fi
-  print_size "$label" "$file"
+  echo "  ${label}: ${raw_report}, ${gz_report}"
 }
 
 optimize_wasm_binary() {

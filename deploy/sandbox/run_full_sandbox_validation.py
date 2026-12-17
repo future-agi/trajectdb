@@ -13,7 +13,7 @@ ONLY if EVERY gate passes:
            (uncompressed + LZ4 across spans, traces, trace_sessions,
             spans_per_session, trajectory_items, trace_dict, plus ALTER TABLE)
   Gate C — 3-Replica Multi-Raft + Coordinator (HTTP & TCP :9000) + SIGKILL Failover
-  Gate D — 2-Pod Zero-Disk Stateless S3 Mode (`--stateless-s3 --stateless-s3-durability sync`)
+  Gate D — 2-Pod Stateless S3 Mode (`--stateless-s3 --stateless-s3-durability sync`)
   Gate E — Unified Atomic BLAKE3 `backup` -> `verify-backup` -> `restore`
   Gate F — Sustained 60-Second Concurrent Stress, Maintenance & RSS Stability Soak
   Gate G — Real FutureAGI Production Query Builders Live Verification over Native TCP `:9000`
@@ -1443,7 +1443,9 @@ def run_gate_c(sandbox: SandboxManager, bin_path: Path) -> GateResult:
                 sandbox.stop_proc(p)
 
 
-# ── Gate D: 2-Pod Zero-Disk Stateless S3 Mode ─────────────────────────────────
+# ── Gate D: 2-Pod Stateless S3 Mode ───────────────────────────────────────────
+# Checks each pod's --data-dir only. A stateless pod keeps its WAL and evaluation store in a
+# per-process scratch directory under the system temp directory, which this gate does not inspect.
 
 
 def find_local_wal_or_tseg(root: Path) -> List[str]:
@@ -1557,16 +1559,16 @@ def run_gate_d(sandbox: SandboxManager, bin_path: Path) -> GateResult:
         if st not in (200, 201, 202):
             raise RuntimeError(f"Pod A stateless ingest failed ({st}): {raw}")
 
-        # 2. Verify ZERO .wal / .tseg files on local disk of BOTH pods!
+        # 2. Verify no .wal / .tseg files in the --data-dir of BOTH pods (scratch is not checked).
         leaked_a = find_local_wal_or_tseg(dir_a)
         leaked_b = find_local_wal_or_tseg(dir_b)
         metrics["pod_a_local_wal_tseg_files"] = len(leaked_a)
         metrics["pod_b_local_wal_tseg_files"] = len(leaked_b)
         if leaked_a or leaked_b:
             raise RuntimeError(
-                f"Zero-disk invariant violated! Pod A={leaked_a}, Pod B={leaked_b}"
+                f".wal/.tseg files in a stateless --data-dir! Pod A={leaked_a}, Pod B={leaked_b}"
             )
-        details.append("Verified ZERO .wal and ZERO .tseg files on local disk for both Pod A & Pod B")
+        details.append("Verified no .wal and no .tseg files in the --data-dir of Pod A & Pod B")
 
         # 3. Cross-pod SQL & SEARCH_TEXT on Reader Pod B
         q_b = sql_query(url_b, "SELECT name FROM spans ORDER BY name ASC")
@@ -1609,7 +1611,8 @@ def run_gate_d(sandbox: SandboxManager, bin_path: Path) -> GateResult:
 
         # 5. Cross-pod catalog sync: Pod A creates & evolves a custom table (persisted to S3 stateless_state/),
         #    and a freshly booted stateless replacement Pod C (brand-new empty --data-dir, sharing ONLY
-        #    --object-store-dir) hydrates the full catalog + rows + spans from S3 with ZERO local .wal/.tseg!
+        #    --object-store-dir) hydrates the full catalog + rows + spans from S3 with no .wal/.tseg
+        #    files in its --data-dir.
         sql_query(
             url_a,
             "CREATE TABLE stateless_catalog_sync (id Int64, note String, _version UInt64) "
@@ -1665,25 +1668,25 @@ def run_gate_d(sandbox: SandboxManager, bin_path: Path) -> GateResult:
                 raise RuntimeError(f"Pod C failed to see post-delete spans from S3: {sp_c}")
             leaked_c = find_local_wal_or_tseg(dir_c)
             if leaked_c:
-                raise RuntimeError(f"Pod C zero-disk violation! C={leaked_c}")
+                raise RuntimeError(f".wal/.tseg files in Pod C --data-dir! C={leaked_c}")
             metrics["pod_c_local_wal_tseg_files"] = 0
         finally:
             sandbox.stop_proc(pod_c)
         metrics["cross_pod_catalog_sync_verified"] = True
         details.append("Cross-pod custom table + ALTER TABLE catalog hydrated cleanly on fresh stateless pod over S3")
 
-        # Re-verify zero local .wal / .tseg after all writes, deletes, queries, and catalog sync
+        # Re-verify no .wal / .tseg in each --data-dir after all writes, deletes, queries, and catalog sync
         leaked_a2 = find_local_wal_or_tseg(dir_a)
         leaked_b2 = find_local_wal_or_tseg(dir_b)
         if leaked_a2 or leaked_b2:
-            raise RuntimeError(f"Post-workload zero-disk violation! A={leaked_a2}, B={leaked_b2}")
+            raise RuntimeError(f"Post-workload .wal/.tseg files in a --data-dir! A={leaked_a2}, B={leaked_b2}")
 
         s3_files = sum(len(f) for _, _, f in os.walk(shared_s3))
         metrics["shared_s3_object_count"] = s3_files
 
         return GateResult(
             gate="D",
-            title="2-Pod Zero-Disk Stateless S3 Mode (Sync Durability + SEARCH_TEXT + Deletes + Catalog Sync)",
+            title="2-Pod Stateless S3 Mode (Sync Durability + SEARCH_TEXT + Deletes + Catalog Sync)",
             passed=True,
             duration_secs=round(time.monotonic() - t0, 3),
             metrics=metrics,
@@ -1692,7 +1695,7 @@ def run_gate_d(sandbox: SandboxManager, bin_path: Path) -> GateResult:
     except Exception as e:
         return GateResult(
             gate="D",
-            title="2-Pod Zero-Disk Stateless S3 Mode",
+            title="2-Pod Stateless S3 Mode",
             passed=False,
             duration_secs=round(time.monotonic() - t0, 3),
             metrics=metrics,

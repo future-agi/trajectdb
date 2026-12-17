@@ -1192,97 +1192,14 @@ impl FsstPatternDfa {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum LikeCharAtom {
-    Percent,
-    AnyChar,
-    Literal(char),
-}
+/// Configurable-escape exact SQL `LIKE`/`ILIKE` matcher (used as graceful fallback when
+/// [`FsstPatternDfa::compile`] returns `None`). Shared with row queries and the edge engine.
+pub use crate::codec::like::sql_like_match_with_escape;
 
 /// Exact O(|pattern|)-space reference SQL `LIKE`/`ILIKE` matcher supporting `%`, `_`, `\` escapes,
 /// ASCII case folding (for ASCII patterns), and full Unicode case folding (for non-ASCII patterns).
 pub fn sql_like_match(text: &str, pattern: &str, case_insensitive: bool) -> bool {
     sql_like_match_with_escape(text, pattern, case_insensitive, Some('\\'))
-}
-
-/// Configurable-escape exact SQL `LIKE`/`ILIKE` matcher (used as graceful fallback when
-/// [`FsstPatternDfa::compile`] returns `None`).
-pub fn sql_like_match_with_escape(
-    text: &str,
-    pattern: &str,
-    case_insensitive: bool,
-    escape: Option<char>,
-) -> bool {
-    let ascii_ci = case_insensitive && pattern.is_ascii() && text.is_ascii();
-    let unicode_ci = case_insensitive && !ascii_ci;
-
-    let mut atoms: Vec<LikeCharAtom> = Vec::with_capacity(pattern.len());
-    let mut chars = pattern.chars();
-    while let Some(ch) = chars.next() {
-        if Some(ch) == escape {
-            let lit = chars.next().unwrap_or(ch);
-            if ascii_ci {
-                atoms.push(LikeCharAtom::Literal(lit.to_ascii_lowercase()));
-            } else if unicode_ci {
-                for lc in lit.to_lowercase() {
-                    atoms.push(LikeCharAtom::Literal(lc));
-                }
-            } else {
-                atoms.push(LikeCharAtom::Literal(lit));
-            }
-        } else if ch == '%' {
-            if !matches!(atoms.last(), Some(LikeCharAtom::Percent)) {
-                atoms.push(LikeCharAtom::Percent);
-            }
-        } else if ch == '_' {
-            atoms.push(LikeCharAtom::AnyChar);
-        } else if ascii_ci {
-            atoms.push(LikeCharAtom::Literal(ch.to_ascii_lowercase()));
-        } else if unicode_ci {
-            for lc in ch.to_lowercase() {
-                atoms.push(LikeCharAtom::Literal(lc));
-            }
-        } else {
-            atoms.push(LikeCharAtom::Literal(ch));
-        }
-    }
-
-    let m = atoms.len();
-    let mut prev = vec![false; m + 1];
-    let mut curr = vec![false; m + 1];
-    prev[0] = true;
-    for j in 1..=m {
-        if atoms[j - 1] == LikeCharAtom::Percent {
-            prev[j] = prev[j - 1];
-        }
-    }
-
-    let step_char = |tc: char, prev: &mut [bool], curr: &mut [bool]| {
-        curr[0] = false;
-        for j in 1..=m {
-            curr[j] = match atoms[j - 1] {
-                LikeCharAtom::Percent => prev[j] || curr[j - 1],
-                LikeCharAtom::AnyChar => prev[j - 1],
-                LikeCharAtom::Literal(pc) => prev[j - 1] && tc == pc,
-            };
-        }
-        prev.copy_from_slice(curr);
-    };
-
-    if unicode_ci {
-        for tc in text.to_lowercase().chars() {
-            step_char(tc, &mut prev, &mut curr);
-        }
-    } else if ascii_ci {
-        for tc in text.chars() {
-            step_char(tc.to_ascii_lowercase(), &mut prev, &mut curr);
-        }
-    } else {
-        for tc in text.chars() {
-            step_char(tc, &mut prev, &mut curr);
-        }
-    }
-    prev[m]
 }
 
 #[cfg(test)]

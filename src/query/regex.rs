@@ -1,7 +1,7 @@
-//! Pure-Rust Linear-Time Thompson NFA Regex Engine (Russ Cox / RE2 lineage).
+//! Pure-Rust Thompson NFA regex engine (PikeVM simulation, Russ Cox / RE2 lineage).
 //!
-//! Guarantees strict `O(len(text) * len(states))` worst-case execution time — 100% immune to
-//! catastrophic backtracking (ReDoS) with zero third-party crate dependencies!
+//! It never backtracks, so it has no catastrophic-backtracking (ReDoS) case. One match call is
+//! `O(len * states * slots)`; a loop over all matches is `O(matches * len)` times that factor.
 //!
 //! Supported syntax:
 //! - Literals, `.` (any char), `^` / `\A` (start), `$` / `\z` (end)
@@ -84,6 +84,19 @@ impl CharMatcher {
             }
         }
     }
+
+    /// Return the suffix after the maximal run matched by this atom.
+    fn skip_run<'a>(&self, text: &'a str, ci: bool) -> &'a str {
+        let stop = match self {
+            Self::Any => text.find('\n'),
+            Self::Class {
+                negated: true,
+                ranges,
+            } if !ci && ranges.len() == 1 && ranges[0].0 == ranges[0].1 => text.find(ranges[0].0),
+            _ => text.find(|ch| !self.matches(ch, ci)),
+        };
+        &text[stop.unwrap_or(text.len())..]
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -129,7 +142,7 @@ enum Ast {
     },
 }
 
-/// Compiled linear-time NFA regex.
+/// Compiled Thompson NFA regex with no backtracking. `find_captures_from` documents its cost.
 #[derive(Debug, Clone)]
 pub struct LinearRegex {
     insts: Vec<Inst>,
@@ -189,7 +202,16 @@ impl LinearRegex {
 
     /// Find the leftmost-first match starting at or after byte offset `start_byte` in `text`,
     /// returning capture byte spans `(start, end)` for group 0 (full match) and groups
-    /// `1..=num_captures()` using a linear-time RE2/PikeVM simulation (`TRA-182`).
+    /// `1..=num_captures()` using a PikeVM simulation (`TRA-182`).
+    ///
+    /// Cost of one call: it first collects every character position of `text[start_byte..]`,
+    /// then makes one pass over at most those positions. At each position every NFA state is
+    /// visited at most once, and a capture-slot vector (`2 * (num_captures() + 1)` entries) is
+    /// cloned at each `Split`, so one call is `O(len * states * slots)` with no backtracking.
+    /// Callers that loop over successive matches (`extractAll`, `countMatches`, and
+    /// [`Self::replace_into`] with `replace_all`) call this once per match, and each call
+    /// re-collects the rest of `text`, so a full loop is `O(matches * len)` times the per-call
+    /// factor above, not linear in `len`.
     ///
     /// Preserves exact RE2/ClickHouse semantics:
     /// - Leftmost match start wins; ties broken by greedy (`*`, `+`, `?`, `{m,n}`) vs lazy
@@ -349,6 +371,74 @@ impl LinearRegex {
         }
     }
 
+    /// Try the highest-priority path of an anchored match without allocating PikeVM
+    /// threads. A lower-priority edge is safe only when the first edge cannot consume
+    /// the current character. Any later failure must retry the original NFA, including
+    /// cases where a greedy quantifier needs to give characters back to the suffix.
+    fn preferred_captures(&self, text: &str, caps: &mut [Option<(usize, usize)>]) -> bool {
+        let mut pc = 0;
+        let mut rest = text;
+        // Give up on cycles through empty subexpressions and long epsilon chains.
+        // This probe adds only linear work, regardless of whether the VM must retry.
+        let budget = self
+            .insts
+            .len()
+            .saturating_add(text.len().saturating_mul(4));
+        for _ in 0..budget {
+            pc = match &self.insts[pc] {
+                Inst::Match => {
+                    caps[0] = Some((0, text.len() - rest.len()));
+                    return true;
+                }
+                Inst::AnchorStart(next) if rest.len() == text.len() => *next,
+                Inst::AnchorEnd(next) if rest.is_empty() => *next,
+                Inst::AnchorStart(_) | Inst::AnchorEnd(_) => return false,
+                Inst::Jump(next) => *next,
+                Inst::Save(slot, next) => {
+                    if let Some(span) = caps.get_mut(slot / 2) {
+                        let pos = text.len() - rest.len();
+                        if slot.is_multiple_of(2) {
+                            *span = Some((pos, pos));
+                        } else if let Some((_, end)) = span {
+                            *end = pos;
+                        }
+                    }
+                    *next
+                }
+                Inst::Char(m, next) => {
+                    let Some(ch) = rest.chars().next() else {
+                        return false;
+                    };
+                    if !m.matches(ch, self.case_insensitive) {
+                        return false;
+                    }
+                    rest = &rest[ch.len_utf8()..];
+                    *next
+                }
+                Inst::Split(first, second) => {
+                    if let Inst::Char(m, next) = &self.insts[*first] {
+                        // A single-character greedy loop returns directly to this Split
+                        // (+) or via a Jump (*). No capture is modified inside that loop.
+                        if *next == pc || matches!(self.insts[*next], Inst::Jump(t) if t == pc) {
+                            rest = m.skip_run(rest, self.case_insensitive);
+                            *second
+                        } else if let Some(ch) = rest.chars().next()
+                            && m.matches(ch, self.case_insensitive)
+                        {
+                            rest = &rest[ch.len_utf8()..];
+                            *next
+                        } else {
+                            *second
+                        }
+                    } else {
+                        *first
+                    }
+                }
+            };
+        }
+        false
+    }
+
     /// Expand a `REGEXP_REPLACE` replacement template (`\0`–`\9`, `$0`–`$9`, `${N}`, `\\`, `$$`)
     /// using capture byte spans returned by [`Self::find_captures_from`] (`TRA-67`).
     pub fn expand_replacement(
@@ -432,15 +522,23 @@ impl LinearRegex {
         out: &mut Vec<u8>,
     ) -> bool {
         if !replace_all {
-            let Some(caps) = self.find_captures_from(text, 0) else {
-                return false;
+            let mut preferred = [None; MAX_CAPTURE_GROUPS + 1];
+            let full;
+            let caps = if self.anchored_start && self.preferred_captures(text, &mut preferred) {
+                &preferred[..=self.num_captures]
+            } else {
+                let Some(found) = self.find_captures_from(text, 0) else {
+                    return false;
+                };
+                full = found;
+                full.as_slice()
             };
             let Some((m_start, m_end)) = caps.first().copied().flatten() else {
                 return false;
             };
             out.clear();
             out.extend_from_slice(&text.as_bytes()[..m_start]);
-            Self::expand_replacement(replacement, text, &caps, out);
+            Self::expand_replacement(replacement, text, caps, out);
             out.extend_from_slice(&text.as_bytes()[m_end..]);
             return true;
         }
@@ -1531,6 +1629,85 @@ fn compile_ast(ast: &Ast, insts: &mut Vec<Inst>, steps: &mut usize) -> Result<()
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn anchored_capture_probe_accepts_only_the_priority_match() {
+        for (pattern, text, expected) in [
+            (
+                r"^(https?)://([^/]+)/.*$",
+                "https://café.org/one",
+                Some("café.org"),
+            ),
+            (
+                r"^((?:v[0-9]+)?):([^:]+):.*$",
+                "v4:東京:delta",
+                Some("東京"),
+            ),
+            (r"^([a-z]*)([0-9]+)$", "abc42", Some("42")),
+            (r"^((?:a|ab))(b*)$", "ab", Some("b")),
+            (r"^((?:a|ab))(c*)$", "ab", None),
+            (r"^(.*)/(.*)$", "a/b/c", None),
+            (r"^((a?)*)b$", "aaab", None),
+            (r"^([^/]+)/(.+)$", "missing-delimiter", None),
+        ] {
+            let re = LinearRegex::compile(pattern, false).unwrap();
+            let mut caps = [None; MAX_CAPTURE_GROUPS + 1];
+            let hit = re.preferred_captures(text, &mut caps);
+            assert_eq!(hit, expected.is_some(), "{pattern:?} {text:?}");
+            if let Some(want) = expected {
+                let (a, b) = caps[2].unwrap();
+                assert_eq!(&text[a..b], want);
+                let reference = re.find_captures_from(text, 0).unwrap();
+                assert_eq!(&caps[..reference.len()], reference.as_slice());
+            }
+        }
+    }
+
+    #[test]
+    fn anchored_replacements_preserve_pikevm_capture_priority() {
+        let patterns = [
+            r"^(a|ab)(b*)",
+            r"^(ab|a)(b*)",
+            r"^(a?)(b*)$",
+            r"^(a*?)(a*)$",
+            r"^((?:ab)?)([^/]+)/.*$",
+            r"^((?:a??)*)(.*)$",
+            r"^((a?)*)b$",
+            r"^([^/.]+)(\..*)",
+            r"^([^é]*)(é.*)$",
+            r"^([a-b]{1,3})(.*)$",
+            r"^((?:ab)+?)(b*)",
+            r"^([^/]+)(/.*)",
+            r"^(.*)/(.*)$",
+            r"^()(.*)",
+            r"^(\w+)(\s*)",
+            r"^(\d*)(a*)$",
+            r"^(.*?)(a+)$",
+            r"^(a*)?([a-b]*)$",
+        ];
+        let values = [
+            "", "a", "ab", "abb", "aaab", "aba", "aaa/b.c", "ab/b/baa", "aéβ", "é", "éa", "ab\nb",
+            "a/b\n", "ABC", "12ab", "a ", "AB/a", "ä.b",
+        ];
+        for pattern in patterns {
+            for ci in [true, false] {
+                let re = LinearRegex::compile(pattern, ci).unwrap();
+                for text in values {
+                    let mut expected = Vec::new();
+                    let reference = re.find_captures_from(text, 0);
+                    if let Some(caps) = &reference {
+                        let (_, end) = caps[0].unwrap();
+                        LinearRegex::expand_replacement(r"<$2:$1:$0>", text, caps, &mut expected);
+                        expected.extend_from_slice(&text.as_bytes()[end..]);
+                    }
+                    let mut actual = Vec::new();
+                    let hit = re.replace_into(text, r"<$2:$1:$0>", false, &mut actual);
+                    assert_eq!(hit, reference.is_some(), "{pattern:?} {text:?} {ci}");
+                    assert_eq!(actual, expected, "{pattern:?} {text:?} {ci}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn test_linear_regex_features_and_redos_immunity() {

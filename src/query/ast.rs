@@ -313,6 +313,7 @@ pub enum Statement {
         table: String,
         columns: Vec<String>,
         values: Vec<Vec<Expr>>,
+        branch: Option<String>,
     },
     UpdateTable {
         database: Option<String>,
@@ -853,6 +854,8 @@ pub struct SelectStmt {
     pub from_column_aliases: Vec<String>,
     /// Optional Apache Iceberg v2 time-travel selector (`AS OF SNAPSHOT`, `AS OF VERSION`, `AS OF TIMESTAMP`).
     pub time_travel: Option<IcebergReadTarget>,
+    /// Optional TrajectDB CoW data branch selector (`FROM spans BRANCH '<name>'` / `AS OF BRANCH '<name>'`).
+    pub branch: Option<String>,
     pub joins: Vec<JoinClause>,
     pub array_joins: Vec<ArrayJoinClause>,
     pub sample: Option<f64>,
@@ -1006,7 +1009,7 @@ pub enum BinOp {
 
 /// Join one run of ANDs or ORs without building a left-deep tree. Pair
 /// adjacent operands on each pass, retaining their order for short-circuit
-/// evaluation.
+/// evaluation. The parser and predicate rewrites must agree on this shape.
 pub(crate) fn combine_predicates(op: BinOp, terms: Vec<Expr>) -> Option<Expr> {
     debug_assert!(matches!(op, BinOp::And | BinOp::Or));
     let mut level = std::collections::VecDeque::from(terms);

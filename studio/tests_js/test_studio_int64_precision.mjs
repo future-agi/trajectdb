@@ -60,4 +60,45 @@ assert.equal(typeof strResp.s, 'string');
 assert.equal(strResp.s, '9007199254740993');
 assert.equal(typeof strResp.f, 'number');
 
+// 5. The Ops view prints branch, alert and rollup responses. Their nanosecond timestamps are
+//    above 2^53, so apiFetch returns them as BigInt; plain JSON.stringify throws on BigInt and
+//    the panels would show "Do not know how to serialize a BigInt" instead of their content.
+const escHelper = extractBlock('const esc =', 'const fmtBytes =');
+const opsHelper = extractBlock('async function refreshOps(', "$('btn-refresh-ops').onclick");
+const opsSandbox = {
+  elements: new Map(),
+  fixtures: {
+    '/api/v1/branches':
+      '{"branches":[{"name":"exp-1","created_at_ns":1765700000123456789,"updated_at_ns":1765700000987654321}]}',
+    '/api/v1/alerts': '[{"name":"p99-latency","created_ns":1765700000111111111}]',
+    '/api/v1/streaming/rollups': '{"rollups":[{"name":"hourly","created_ns":1765700000222222222}]}',
+    '/api/v1/lake/external-tables': '{"tables":[]}',
+  },
+};
+vm.runInNewContext(
+  `${jsonHelpers}\n${escHelper}\n` +
+    "const $ = (id) => { if (!elements.has(id)) elements.set(id, { innerHTML: '', textContent: '' }); return elements.get(id); };\n" +
+    "async function apiFetch(p) { if (!(p in fixtures)) throw new Error('unexpected path ' + p); return parseJsonLossless(fixtures[p]); }\n" +
+    "async function runQueryRaw() { throw new Error('no SQL endpoint in this test'); }\n" +
+    `${opsHelper}\nthis.refreshOps = refreshOps;`,
+  opsSandbox,
+);
+await opsSandbox.refreshOps();
+const opsHtml = (id) => {
+  const el = opsSandbox.elements.get(id);
+  assert.ok(el, `refreshOps never wrote #${id}`);
+  return el.innerHTML;
+};
+assert.equal(opsSandbox.elements.get('ops-br-cnt').textContent, '1');
+for (const [id, digits] of [
+  ['ops-branches', '1765700000123456789'],
+  ['ops-branches', '1765700000987654321'],
+  ['ops-cluster', '1765700000111111111'],
+  ['ops-rollups', '1765700000222222222'],
+]) {
+  const html = opsHtml(id);
+  assert.ok(html.includes(digits), `#${id} lost ${digits}: ${html}`);
+  assert.ok(!html.includes('BigInt'), `#${id} shows a BigInt serialisation error: ${html}`);
+}
+
 console.log('test_studio_int64_precision.mjs: PASS');

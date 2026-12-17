@@ -15,9 +15,8 @@ else:
     from generate_cli_docs import command_specs
     from metric_badges import render_test_badge
 
-import markdown
-from mkdocs.config import load_config
-from mkdocs.structure.files import get_files
+# Markdown and MkDocs are imported where they are used, so scripts/test_check_docs_site.py can
+# import the benchmark table checks on a runner that has only the standard library.
 
 REPO = "https://github.com/future-agi/trajectdb/"
 # Match the target itself to cover inline Markdown, link definitions, autolinks
@@ -28,6 +27,10 @@ SLOGANS = re.compile(
     r"\b(alien|lightyears?|undisputed|world.s best|grand slam|undefeated|"
     r"world-first|fastest|unbeatable|crushes|moat|fortune-50|revolutionary)\b"
     r"|(?:^|[\s*(|])#1(?:[\s*)|]|$)", re.I)
+# "Nx faster than ClickHouse" does not say what the ratio measures: a median across queries, one
+# query, or a P95 set by rare needle queries. Pages state that scope and link the artifact instead.
+BARE_MULTIPLIER = re.compile(
+    r"\b\d+(?:\.\d+)?\s*[x×]\s+faster(?:\s+cold(?:\s+p95)?)?\s+than\s+clickhouse\b", re.I)
 HEADING = re.compile(r"^#{1,6} .*\bv?1\.\d+(?:\.\d+)?\b", re.I)
 FENCE = re.compile(r"^\s*(`{3,}|~{3,})")
 TAG = re.compile(r"^<!-- (test(?: pg)?|illustrative) -->$")
@@ -47,6 +50,11 @@ def pages(items):
             yield item
 
 
+def bare_multiplier_errors(where, prose):
+    if BARE_MULTIPLIER.search(prose):
+        yield f"{where}: state what the ClickHouse multiplier measures and link its artifact"
+
+
 @cache
 def line_count(path):
     with path.open("rb") as file:
@@ -56,6 +64,8 @@ def line_count(path):
 def check_configuration_tables(source):
     # A three-cell delimiter under a four-cell header silently becomes prose.
     # Check both rendering and the number of options, including repeated names.
+    import markdown
+
     html = markdown.markdown(source, extensions=["tables", "attr_list", "fenced_code"])
     headers = len(re.findall(r"^\| Flag \|", source, re.M))
     flags = len(re.findall(r"^\| `-[\w-]+` \|", source, re.M))
@@ -113,9 +123,15 @@ def check_page(path, *, links_only=False):
         if links_only:
             continue
         prose = re.sub(r"`[^`]*`|\]\([^)]+\)", "", line)
-        if SLOGANS.search(prose):
+        # The project README keeps the owner's own wording and headings; the style rules
+        # below apply to the documentation pages only. Its links, anchors, examples and
+        # same-VM benchmark rows are still checked.
+        if path != Path("README.md") and SLOGANS.search(prose):
             yield f"{where}: review promotional language"
-        if "benchmarks" not in path.parts and "releases" not in path.parts and HEADING.match(line):
+        if path != Path("README.md"):
+            yield from bare_multiplier_errors(where, prose)
+        if (path != Path("README.md") and "benchmarks" not in path.parts
+                and "releases" not in path.parts and HEADING.match(line)):
             yield f"{where}: move version history to release notes"
         for target in re.findall(r"\]\(([^) ]+)\)", line):
             if path == Path("README.md") and not urlsplit(target).scheme:
@@ -124,6 +140,8 @@ def check_page(path, *, links_only=False):
                 if not dest.exists():
                     yield f"{where}: missing README target {target}"
                 elif link.fragment and dest.is_file():
+                    import markdown
+
                     html = markdown.markdown(dest.read_text(), extensions=["toc", "attr_list", "fenced_code"])
                     if f'id="{link.fragment}"' not in html:
                         yield f"{where}: missing README anchor {target}"
@@ -131,42 +149,80 @@ def check_page(path, *, links_only=False):
         yield f"{path}: unterminated example"
 
 
-def check_same_vm_benchmarks():
-    # README same-VM rows must quote storage and load or ingest figures from their artifacts.
-    def gib_and_load(stats):
-        secs = stats["load_secs"]
-        return [f"{stats['disk_bytes'] / 2**30:.2f} GiB",
-                "load not captured (`null`)" if secs is None else f"{secs:.2f} s load"]
+RESULTS_SUMMARY = Path("docs/benchmarks/results-summary.md")
 
-    def stored_and_ingest(stats):
-        return [f"{stats['stored_gb']} GB (`{stats['compression_ratio']}x`)",
-                f"{stats['ingest_elapsed_secs']:.1f} s ingest"]
+
+def figure_tokens(text):
+    # Number tokens as check_artifact_backed_figures reads them: link targets are ignored and
+    # thousands separators dropped.
+    text = re.sub(r"\]\([^)]*\)", "]", text)
+    return FIGURE.findall(re.sub(r"(?<=\d),(?=\d{3}(?!\d))", "", text))
+
+
+def same_vm_expectations():
+    # Each figure exactly as its artifact records it, in the artifact's own unit. Only thousands
+    # separators are added; nothing is rounded or converted.
+    def sums_bytes_and_load(sums, stats):
+        secs = stats["load_secs"]
+        return [f"{sums['cold_sum_ms']:,} ms / {sums['hot_min_sum_ms']:,} ms cold/hot sum",
+                f"{stats['disk_bytes']:,} bytes",
+                "load not captured (`null`)" if secs is None else f"{secs} s load"]
+
+    # ingest_elapsed_secs times an offline bulk-convert or a bulk INSERT, not an ingest
+    # endpoint, so the README must call it a load time.
+    def p50_stored_and_load(target, stats):
+        latency = target["summary_latency"]
+        return [f"{latency['cold_p50_ms']} ms 1st-run / {latency['warm_p50_ms']} ms warm P50",
+                f"{stats['stored_gb']} GB (`{stats['compression_ratio']}x`)",
+                f"{stats['ingest_elapsed_secs']} s load"]
 
     clickbench = "benchmarks/clickbench/gcp_100m_n2d_standard_32.json"
     tpch = "benchmarks/tpch/gcp_sf10_n2d_standard_32.json"
     multi_agent = "benchmarks/prod_200x_suite/gcp_1m_hot_n2d_standard_32.json"
     data = json.loads(Path(clickbench).read_text())
-    expected = {clickbench: (gib_and_load(data), gib_and_load(data["summary"]["duckdb_2_0_1_same_vm"]))}
+    duckdb = data["summary"]["duckdb_2_0_1_same_vm"]
+    expected = {clickbench: (sums_bytes_and_load(data["summary"], data), sums_bytes_and_load(duckdb, duckdb))}
     summary = json.loads(Path(tpch).read_text())["summary"]
-    expected[tpch] = (gib_and_load(summary["trajectdb"]), gib_and_load(summary["duckdb_2_0_1_same_vm"]))
-    storage = json.loads(Path(multi_agent).read_text())["tco"]["measured_storage"]
-    expected[multi_agent] = (stored_and_ingest(storage["traject_hot"]), stored_and_ingest(storage["ch_hot"]))
-    seen = set()
-    for lineno, line in enumerate(Path("README.md").read_text().splitlines(), 1):
-        cells = line.split("|")
-        if not line.startswith("|") or len(cells) < 7:
-            continue
-        for artifact in BENCH_ARTIFACT.findall(cells[1]):
-            if artifact not in expected:
+    expected[tpch] = tuple(sums_bytes_and_load(summary[side], summary[side])
+                           for side in ("trajectdb", "duckdb_2_0_1_same_vm"))
+    report = json.loads(Path(multi_agent).read_text())
+    storage = report["tco"]["measured_storage"]
+    expected[multi_agent] = tuple(p50_stored_and_load(report["targets"][side], storage[side])
+                                  for side in ("traject_hot", "ch_hot"))
+    return expected
+
+
+def check_same_vm_benchmarks(texts=None):
+    # Same-VM rows must quote latency, storage and load figures exactly as their artifacts
+    # record them. README cells must hold each expected string; a results-summary row must
+    # hold each expected number. `texts` maps a page path to its text (for tests).
+    expected = same_vm_expectations()
+    if texts is None:
+        texts = {page: page.read_text() for page in (Path("README.md"), RESULTS_SUMMARY)}
+    for page, source in texts.items():
+        seen = set()
+        for lineno, line in enumerate(source.splitlines(), 1):
+            cells = line.split("|")
+            if not line.startswith("|") or len(cells) < 7:
                 continue
-            seen.add(artifact)
-            trajectdb, comparator = expected[artifact]
-            for side, cell, strings in (("TrajectDB", cells[5], trajectdb), ("comparator", cells[6], comparator)):
-                for text in strings:
-                    if text not in cell:
-                        yield f"README.md:{lineno}: {artifact} {side} missing '{text}'"
-    for artifact in sorted(expected.keys() - seen):
-        yield f"README.md: no same-VM table row links {artifact}"
+            for artifact in BENCH_ARTIFACT.findall(cells[1]):
+                if artifact not in expected:
+                    continue
+                seen.add(artifact)
+                trajectdb, comparator = expected[artifact]
+                if page != RESULTS_SUMMARY:
+                    for side, cell, strings in (("TrajectDB", cells[5], trajectdb),
+                                                ("comparator", cells[6], comparator)):
+                        for text in strings:
+                            if text not in cell:
+                                yield f"{page}:{lineno}: {artifact} {side} missing '{text}'"
+                    continue
+                row = set(figure_tokens(line))
+                wanted = {figure for text in trajectdb + comparator for figure in figure_tokens(text)}
+                for figure in sorted(wanted - row):
+                    yield f"{page}:{lineno}: {artifact} figure {figure} is not quoted as the artifact records it"
+        for artifact in sorted(expected.keys() - seen):
+            yield f"{page}: no same-VM table row links {artifact}"
 
 
 def check_pg_mirror_flags():
@@ -187,23 +243,43 @@ def check_pg_mirror_flags():
         yield f"docs/guides/postgresql-cdc.md: says pg-mirror has no {flag}, but the parser accepts it"
 
 
-def check_cache_drop_labels():
-    # A table row whose artifact records no cache drop must not label its figures cold.
-    for page in (Path("README.md"), Path("docs/benchmarks/results-summary.md")):
-        for lineno, line in enumerate(page.read_text().splitlines(), 1):
-            if not line.startswith("|"):
+@cache
+def records_no_cache_drop(artifact):
+    # True when the artifact's targets record `caches_dropped` and every list is empty.
+    if not Path(artifact).is_file():
+        return False
+    data = json.loads(Path(artifact).read_text())
+    targets = data.get("targets") if isinstance(data, dict) else None
+    if not isinstance(targets, dict):
+        return False
+    drops = [t["caches_dropped"] for t in targets.values()
+             if isinstance(t, dict) and "caches_dropped" in t]
+    return bool(drops) and all(d == [] for d in drops)
+
+
+def cache_drop_label_errors(page, source):
+    # A table row whose artifact records no cache drop must not label its figures cold, in its
+    # own cells or in the header of its table, and must not answer Yes for a cache drop.
+    header = None
+    for lineno, line in enumerate(source.splitlines(), 1):
+        if not line.startswith("|"):
+            header = None
+            continue
+        if header is None:
+            header = (lineno, line)
+        for artifact in BENCH_ARTIFACT.findall(line):
+            if not records_no_cache_drop(artifact):
                 continue
-            for artifact in BENCH_ARTIFACT.findall(line):
-                if not Path(artifact).is_file():
-                    continue
-                data = json.loads(Path(artifact).read_text())
-                targets = data.get("targets") if isinstance(data, dict) else None
-                if not isinstance(targets, dict):
-                    continue
-                drops = [t["caches_dropped"] for t in targets.values()
-                         if isinstance(t, dict) and "caches_dropped" in t]
-                if drops and all(d == [] for d in drops) and re.search(r"(?i:\bcold\b)|\bYes\b", line):
-                    yield f"{page}:{lineno}: {artifact} records no cache drop; do not label the row cold or Yes"
+            if re.search(r"(?i)\b(?:cold|yes)\b", line):
+                yield f"{page}:{lineno}: {artifact} records no cache drop; do not label the row cold or Yes"
+            if header[0] != lineno and re.search(r"(?i)\bcold\b", header[1]):
+                yield (f"{page}:{header[0]}: {artifact} records no cache drop, but the header of the "
+                       f"table holding it (row {lineno}) labels a column cold")
+
+
+def check_cache_drop_labels():
+    for page in (Path("README.md"), RESULTS_SUMMARY):
+        yield from cache_drop_label_errors(page, page.read_text())
 
 
 # Pages on which every figure must appear as a number token in a linked artifact under
@@ -245,6 +321,9 @@ def check_artifact_backed_figures():
 
 
 def check():
+    from mkdocs.config import load_config
+    from mkdocs.structure.files import get_files
+
     config = load_config(config_file="mkdocs.yml")
     nav = Counter(pages(config.nav))
     expected = {file.src_uri for file in get_files(config).documentation_pages()}

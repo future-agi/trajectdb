@@ -1,0 +1,136 @@
+--- tasks/task-22249.log lines 1-8 ---
+=== Creating <host> (c4a-standard-16) in europe-west3-a ===
+Created [https://www.googleapis.com/compute/v1/projects/<project>/zones/europe-west3-a/instances/<host>].
+WARNING: Some requests generated warnings:
+ - Disk size: '250 GB' is larger than image size: '10 GB'. You might need to resize the root repartition manually if the operating system does not support automatic resizing. See https://cloud.google.com/compute/docs/disks/add-persistent-disk#resize_pd for details.
+
+NAME                ZONE            MACHINE_TYPE     PREEMPTIBLE  INTERNAL_IP  EXTERNAL_IP    STATUS
+<host>  europe-west3-a  c4a-standard-16               <ip>  <ip>  RUNNING
+SSH_OK
+--- tasks/task-22249.log lines 2030-2155 ---
+   Compiling half v2.7.1
+   Compiling arrow-buffer v60.2.0
+   Compiling arrow-data v60.2.0
+   Compiling arrow-array v60.2.0
+   Compiling zstd v0.14.5
+   Compiling arrow-cmp v60.2.0
+   Compiling arrow-select v60.2.0
+   Compiling arrow-ipc v60.2.0
+   Compiling parquet v60.2.0
+   Compiling trajectdb v1.12.0 (/home/<user>/trajectdb)
+    Finished `release` profile [optimized] target(s) in 15m 24s
+=== Generating Official TPC-H SF10 Parquet ===
+dbgen(sf=10) done in 17.02s
+Parquet export done.
+=== 1. TrajectDB Co-Part (P=64) Cold Load ===
+=== TrajectDB TPC-H 8-Table 2-Level Co-Partitioned Parquet Loader ===
+  tables=8 | parquet_files=8 | planned_rows=86,586,082 | workers=16 | compression=balanced
+  co_partition_shards=64 (orders/lineitem max_orderkey=60,000,000 | partsupp=16 shards max_partkey=2,000,000 | 5 dims = 1 sorted seg each)
+  [dim    region  ] seg_id=1    +         5 rows (5 total) | read=0.00s ingest=0.02s | 0.00M rows/s
+  [dim    nation  ] seg_id=1    +        25 rows (30 total) | read=0.00s ingest=0.03s | 0.00M rows/s
+  [dim    supplier] seg_id=1    +   100,000 rows (100,030 total) | read=0.07s ingest=0.15s | 0.42M rows/s
+  [dim    part    ] seg_id=1    + 2,000,000 rows (2,100,030 total) | read=0.80s ingest=0.70s | 1.33M rows/s
+  [dim    customer] seg_id=1    + 1,500,000 rows (3,600,030 total) | read=0.81s ingest=0.95s | 1.95M rows/s
+  [copart partsupp wave  1/1 ] shards  0..16 (16 segs) | + 8,000,000 rows (11,600,030 total) | read=0.79s ingest=1.08s | 3.13M rows/s
+  [copart orders   wave  1/4 ] shards  0..16 (16 segs) | + 3,750,000 rows (15,350,030 total) | read=0.27s ingest=0.59s | 3.36M rows/s
+  [copart orders   wave  2/4 ] shards 16..32 (16 segs) | + 3,750,000 rows (19,100,030 total) | read=0.26s ingest=0.60s | 3.52M rows/s
+  [copart orders   wave  3/4 ] shards 32..48 (16 segs) | + 3,750,000 rows (22,850,030 total) | read=0.27s ingest=0.60s | 3.63M rows/s
+  [copart orders   wave  4/4 ] shards 48..64 (16 segs) | + 3,750,000 rows (26,600,030 total) | read=0.27s ingest=0.59s | 3.72M rows/s
+  [copart lineitem wave  1/4 ] shards  0..16 (16 segs) | +14,996,593 rows (41,596,623 total) | read=1.16s ingest=2.49s | 3.85M rows/s
+  [copart lineitem wave  2/4 ] shards 16..32 (16 segs) | +15,003,202 rows (56,599,825 total) | read=1.12s ingest=2.59s | 3.90M rows/s
+  [copart lineitem wave  3/4 ] shards 32..48 (16 segs) | +14,991,930 rows (71,591,755 total) | read=1.10s ingest=2.46s | 3.96M rows/s
+  [copart lineitem wave  4/4 ] shards 48..64 (16 segs) | +14,994,327 rows (86,586,082 total) | read=1.13s ingest=2.49s | 3.99M rows/s
+  Co-Partition Verification: OK (64 orders + 64 lineitem shards pairwise disjoint on [1..=60,000,000], 16 partsupp shards disjoint on [1..=2,000,000])
+
+=== TPC-H Load Complete ===
+  rows=86,586,082 | segments=149 | co_partition_shards=64 | load_time=21.69s (3.99M rows/s)
+  disk=2.01 GiB (2158.24 MB) | ctseg=2.01 GiB (2158.23 MB) (149 files) | pgm=2.23 KiB
+    region     :            5 rows |   1 segment(s)
+    nation     :           25 rows |   1 segment(s)
+    supplier   :      100,000 rows |   1 segment(s)
+    customer   :    1,500,000 rows |   1 segment(s)
+    part       :    2,000,000 rows |   1 segment(s)
+    partsupp   :    8,000,000 rows |  16 segment(s)
+    orders     :   15,000,000 rows |  64 segment(s)
+    lineitem   :   59,986,052 rows |  64 segment(s)
+  JSON Report    : /data/tdb_sf10_copart_load.json
+=== 2. TrajectDB Co-Part (P=64) Official 22Q Cold+Hot Sweep (3 tries, query_cache=OFF) ===
+
+=== TrajectDB Official TPC-H 22-Query Benchmark ===
+  total_rows=86,586,082 (lineitem=59,986,052) | segments=149 | open=6.90ms | disk=2.01 GiB (2158.24 MB) (ctseg=2.01 GiB (2158.23 MB), pgm=2.23 KiB)
+  queries=22 | tries=3 | block_cache=16384 MiB | cache_clear=per_query | drop_os_caches=true | query_cache=OFF
+
+Query |  Cold(ms) |  Run1(ms) |  Run2(ms) | HotMin(ms) |   Rows | Status | Sample
+--------------------------------------------------------------------------------------------------------
+Q01   |    576.69 |     31.00 |     30.89 |      30.89 |      4 | OK     | ['A', 'F', 377518399.0000, 566065727797.2500, ...(+6 cols)]
+Q02   |     80.30 |     16.51 |     15.65 |      15.65 |    100 | OK     | [9994.3700, 'Supplier#000030084', 'GERMANY', 380077, ...(+4 cols)]
+Q03   |    897.11 |     18.84 |     16.29 |      16.29 |     10 | OK     | [4791171, 440715.2185, '1995-02-23', 0]
+Q04   |    650.90 |     10.27 |     10.22 |      10.22 |      5 | OK     | ['1-URGENT', 105214]
+Q05   |   1189.88 |     27.69 |     25.77 |      25.77 |      5 | OK     | ['INDIA', 536862587.9995]
+Q06   |    463.28 |      2.44 |      2.36 |       2.36 |      1 | OK     | [1230113636.0101]
+Q07   |   1192.20 |     45.45 |     47.29 |      45.45 |      4 | OK     | ['FRANCE', 'GERMANY', 1995, 521960141.7003]
+Q08   |   1455.71 |     32.10 |     30.11 |      30.11 |      2 | OK     | [1995, 0.0388]
+Q09   |   1568.38 |    125.14 |    123.89 |     123.89 |    175 | OK     | ['ALGERIA', 1998, 271504046.5508]
+Q10   |    985.68 |     50.33 |     45.00 |      45.00 |     20 | OK     | [1237537, 'Customer#001237537', 884989.6657, 7840.1700, ...(+4 cols)]
+Q11   |     28.75 |      4.55 |      4.49 |       4.49 |      0 | OK     | []
+Q12   |    752.24 |     26.55 |     26.57 |      26.55 |      2 | OK     | ['MAIL', 62071.0000, 93045.0000]
+Q13   |    456.82 |     92.29 |     92.89 |      92.29 |     46 | OK     | [0, 500021]
+Q14   |    738.03 |     11.50 |     11.04 |      11.04 |      1 | OK     | [16.6476]
+Q15   |    729.64 |     22.24 |     22.12 |      22.12 |      1 | OK     | [69998, 'Supplier#000069998', ',ZT4VX2ygq9dLsG298SbYY...', '16-386-278-9829', ...(+1 cols)]
+Q16   |     65.88 |     43.99 |     43.65 |      43.65 |  27840 | OK     | ['Brand#44', 'STANDARD PLATED TIN', 9, 120]
+Q17   |    779.00 |     11.45 |     11.43 |      11.43 |      1 | OK     | [3295493.5129]
+Q18   |    715.91 |     65.57 |     65.73 |      65.57 |    100 | OK     | ['Customer#001287812', 1287812, 42290181, '1997-11-26', ...(+2 cols)]
+Q19   |    939.19 |     15.24 |     15.15 |      15.15 |      1 | OK     | [30104438.0911]
+Q20   |    773.46 |     14.84 |     14.84 |      14.84 |   1804 | OK     | ['Supplier#000000020', 'iybAE,RmTymrZVYaFZva2S...']
+Q21   |    944.62 |     43.97 |     44.07 |      43.97 |    100 | OK     | ['Supplier#000062538', 24]
+Q22   |    122.36 |     29.95 |     29.93 |      29.93 |      7 | OK     | ['13', 9025, 67592468.2800]
+--------------------------------------------------------------------------------------------------------
+=== TPC-H Summary ===
+  Queries Passed : 22/22 (errors: 0)
+  Cold Sum       : 16106.04 ms (16.106 s) | Geomean: 523.56 ms
+  Hot Min Sum    : 726.66 ms (0.727 s) | Geomean: 23.07 ms
+  Storage Size   : 2.01 GiB (2158.24 MB) total (ctseg=2.01 GiB (2158.23 MB), pgm=2.23 KiB, segments=149)
+  Block Cache    : hits=16078 misses=11654 used=80.12 MiB (84.01 MB) entries=113
+  Query Cache    : query_cache_hits=0 (verified == 0)
+  JSON Report    : /data/tdb_sf10_copart_report.json
+=== 3. DuckDB Head-to-Head Official 22Q Cold+Hot Sweep on identical VM ===
+[DDB Q01] cold=1075.77ms hot=84.47ms rows=4
+[DDB Q02] cold=92.03ms hot=25.10ms rows=100
+[DDB Q03] cold=1153.13ms hot=75.78ms rows=10
+[DDB Q04] cold=824.06ms hot=78.45ms rows=5
+[DDB Q05] cold=1279.75ms hot=78.13ms rows=5
+[DDB Q06] cold=1040.80ms hot=35.38ms rows=1
+[DDB Q07] cold=1458.80ms hot=78.74ms rows=4
+[DDB Q08] cold=1700.34ms hot=84.10ms rows=2
+[DDB Q09] cold=1918.08ms hot=194.11ms rows=175
+[DDB Q10] cold=1320.54ms hot=111.46ms rows=20
+[DDB Q11] cold=74.53ms hot=15.44ms rows=0
+[DDB Q12] cold=1048.65ms hot=66.72ms rows=2
+[DDB Q13] cold=588.93ms hot=181.63ms rows=46
+[DDB Q14] cold=1195.10ms hot=61.24ms rows=1
+[DDB Q15] cold=1146.63ms hot=53.84ms rows=0
+[DDB Q16] cold=69.86ms hot=58.92ms rows=27840
+[DDB Q17] cold=1120.96ms hot=64.14ms rows=1
+[DDB Q18] cold=749.41ms hot=152.61ms rows=100
+[DDB Q19] cold=1667.69ms hot=62.30ms rows=1
+[DDB Q20] cold=1419.06ms hot=70.13ms rows=1804
+[DDB Q21] cold=1201.28ms hot=126.65ms rows=100
+[DDB Q22] cold=113.25ms hot=36.54ms rows=7
+DDB_DONE ver=2.0.1 cold_sum=22258.66ms hot_sum=1795.89ms
+=== 4. 64-Client Live Concurrent Mixed Read/Write/Compaction/BM25+Vector RRF P99 Soak ===
+[soak] seeded 200000 event rows + 4000 128-d spans in 0.89s; launching 64 concurrent readers + 2 writers + live compactor for 20s (query_cache=OFF)...
+{
+  "clients": 64,
+  "duration_s": 20.419,
+  "query_cache": false,
+  "errors": 0,
+  "exact_consistency_verified": true,
+  "final_event_rows": 568000,
+  "ingested_event_rows": 368000,
+  "ingested_spans": 6500,
+  "live_compactions": 34,
+  "total_queries": 18235,
+  "total_qps": 893.0,
+  "all_p50_ms": 28.373,
+  "all_p95_ms": 214.361,
+  "all_p99_ms": 320.281,

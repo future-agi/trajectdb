@@ -46,16 +46,51 @@ fn active_data_dir_locks() -> &'static Mutex<HashSet<PathBuf>> {
     LOCKS.get_or_init(|| Mutex::new(HashSet::new()))
 }
 
-/// Exclusive OS-level (`flock(LOCK_EX | LOCK_NB)`) + in-process data-directory lock guard
-/// backed by `<data_dir>/.trajectdb.lock`.
+/// Exclusive OS-level + in-process data-directory lock guard backed by
+/// `<data_dir>/.trajectdb.lock`. On Unix the OS lock is `flock(LOCK_EX | LOCK_NB)`; on Windows
+/// it is the lock file opened without write or delete sharing, so a second opener fails with
+/// `ERROR_SHARING_VIOLATION`.
 ///
 /// Prevents offline CLI tools (`migrate`, `backup`, `restore`) or duplicate server processes
 /// from mutating a live TrajectDB data directory concurrently. Automatically released on
 /// `Drop` (and instantaneously released by the OS kernel on `SIGKILL`).
 #[derive(Debug)]
 pub struct DataDirLock {
+    /// The open lock file. Unix unlocks it in `Drop`; on Windows the open handle itself is the
+    /// lock, held until this field is dropped, so nothing reads it there.
+    #[cfg_attr(not(unix), allow(dead_code))]
     lock_file: File,
     canonical_lock_path: PathBuf,
+}
+
+/// `FILE_SHARE_READ`: other handles may read the lock file (for the PID line in the error
+/// message) but not write or delete it while this handle is open.
+#[cfg(windows)]
+const FILE_SHARE_READ: u32 = 0x0000_0001;
+#[cfg(windows)]
+const ERROR_SHARING_VIOLATION: i32 = 32;
+
+fn data_dir_locked_in_process_error(dir: &Path, lock_path: &Path) -> DbError {
+    DbError::Storage(format!(
+        "data directory '{}' is already locked by an active TrajectDB handle in this process ({}); use --url against a running server instead of --data-dir",
+        dir.display(),
+        lock_path.display()
+    ))
+}
+
+#[cfg(any(unix, windows))]
+fn data_dir_locked_by_other_process_error(dir: &Path, lock_path: &Path) -> DbError {
+    let holder_info = fs::read_to_string(lock_path)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "another live process".to_string());
+    DbError::Storage(format!(
+        "data directory '{}' is locked by {} ({}); stop the server or use --url instead of --data-dir",
+        dir.display(),
+        holder_info,
+        lock_path.display()
+    ))
 }
 
 impl DataDirLock {
@@ -69,12 +104,33 @@ impl DataDirLock {
     /// Acquire an exclusive non-blocking lock on `<dir>/.trajectdb.lock` when `dir` already exists.
     pub fn acquire_existing_dir(dir: &Path) -> Result<Self> {
         let lock_path = dir.join(DATA_DIR_LOCK_FILE);
-        let mut f = OpenOptions::new()
-            .create(true)
-            .read(true)
-            .write(true)
-            .truncate(false)
-            .open(&lock_path)?;
+        let mut options = OpenOptions::new();
+        options.create(true).read(true).write(true).truncate(false);
+        // Windows: the open itself is the cross-process lock (see `DataDirLock`).
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            options.share_mode(FILE_SHARE_READ);
+        }
+        let opened = options.open(&lock_path);
+        #[cfg(windows)]
+        if let Err(ref e) = opened
+            && e.raw_os_error() == Some(ERROR_SHARING_VIOLATION)
+        {
+            // Another handle holds the lock. Report it the same way the Unix path does:
+            // this process first, else another process.
+            let canon = fs::canonicalize(&lock_path).unwrap_or_else(|_| lock_path.clone());
+            let held_here = active_data_dir_locks()
+                .lock()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?
+                .contains(&canon);
+            return Err(if held_here {
+                data_dir_locked_in_process_error(dir, &lock_path)
+            } else {
+                data_dir_locked_by_other_process_error(dir, &lock_path)
+            });
+        }
+        let mut f = opened?;
         let canon = fs::canonicalize(&lock_path).unwrap_or_else(|_| lock_path.clone());
 
         // 1. In-process duplicate-open guard (also covers non-Unix platforms).
@@ -83,26 +139,12 @@ impl DataDirLock {
                 .lock()
                 .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
             if held.contains(&canon) {
-                return Err(DbError::Storage(format!(
-                    "data directory '{}' is already locked by an active TrajectDB handle in this process ({}); use --url against a running server instead of --data-dir",
-                    dir.display(),
-                    lock_path.display()
-                )));
+                return Err(data_dir_locked_in_process_error(dir, &lock_path));
             }
             // 2. OS-level non-blocking exclusive flock across processes.
             #[cfg(unix)]
             if try_flock_exclusive(&f).is_err() {
-                let holder_info = fs::read_to_string(&lock_path)
-                    .ok()
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or_else(|| "another live process".to_string());
-                return Err(DbError::Storage(format!(
-                    "data directory '{}' is locked by {} ({}); stop the server or use --url instead of --data-dir",
-                    dir.display(),
-                    holder_info,
-                    lock_path.display()
-                )));
+                return Err(data_dir_locked_by_other_process_error(dir, &lock_path));
             }
             held.insert(canon.clone());
         }
@@ -304,7 +346,38 @@ fn should_skip_backup_rel(rel: &str) -> bool {
         // VACUUM's private index staging. A directory removed between read_dir
         // and is_dir() is listed as a file.
         || rel.starts_with("indexes/.vacuum-")
+        || is_atomic_write_staging(fname)
         || fname == ".DS_Store"
+}
+
+/// `<final>.tmp.<pid>.<seq>`: the private file an atomic writer fills and then
+/// renames onto `<final>` (`.tidx` and `.tdv` sidecars, the index watermark,
+/// custom-table `.ctidx`). Segment merges and background flushes write these
+/// outside every lock backup holds, so one listed by capture can be renamed
+/// away before it is pinned. It is never live: the published `<final>` is.
+fn is_atomic_write_staging(fname: &str) -> bool {
+    let mut parts = fname.rsplitn(3, '.');
+    let digits = |s: Option<&str>| {
+        s.is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+    };
+    digits(parts.next())
+        && digits(parts.next())
+        && parts
+            .next()
+            .and_then(|rest| rest.strip_suffix(".tmp"))
+            .is_some_and(|head| !head.is_empty())
+}
+
+/// Name the source path in an I/O error raised while capturing it, so a file that
+/// vanishes mid-capture can be identified. The `Io` variant and its kind are kept.
+fn with_capture_path(err: DbError, path: &Path) -> DbError {
+    match err {
+        DbError::Io(e) => DbError::Io(std::io::Error::new(
+            e.kind(),
+            format!("backup capture of '{}': {e}", path.display()),
+        )),
+        other => other,
+    }
 }
 
 /// Segment and evaluation SST files the published catalog references. A
@@ -629,7 +702,7 @@ fn sync_directory_tree(dir: &Path) -> Result<()> {
             sync_directory_tree(&entry.path())?;
         }
     }
-    File::open(dir)?.sync_all()?;
+    crate::storage::kernel_io::sync_dir(dir)?;
     Ok(())
 }
 
@@ -662,7 +735,7 @@ pub(crate) fn sweep_stale_backup_pins(root: &Path) -> Result<usize> {
         removed += 1;
     }
     if removed > 0 {
-        File::open(root)?.sync_all()?;
+        crate::storage::kernel_io::sync_dir(root)?;
     }
     Ok(removed)
 }
@@ -805,7 +878,7 @@ impl PendingManifest {
         self.file.sync_all()?;
         fs::rename(&self.path, dst.join("BACKUP_MANIFEST.json"))?;
         self.published = true;
-        File::open(dst)?.sync_all()?;
+        crate::storage::kernel_io::sync_dir(dst)?;
         Ok(())
     }
 }
@@ -975,7 +1048,92 @@ fn same_file(a: &Path, b: &Path) -> std::io::Result<bool> {
     Ok(am.dev() == bm.dev() && am.ino() == bm.ino())
 }
 
-#[cfg(not(unix))]
+/// Windows has no inode number in stable `std`: `MetadataExt::volume_serial_number` and
+/// `file_index` are unstable. Read the file IDs with Win32 calls instead, holding both files
+/// open while comparing, so that neither path can be replaced in between. Hard links of one
+/// file share the volume serial number and the file ID. The 128-bit ID from `FileIdInfo` is
+/// compared when both files report it. Only when one does not (for example on FAT or exFAT)
+/// are the 32-bit volume serial number and 64-bit file index from `GetFileInformationByHandle`
+/// compared instead; ReFS does not guarantee that 64-bit index to be unique.
+#[cfg(windows)]
+fn same_file(a: &Path, b: &Path) -> std::io::Result<bool> {
+    let fa = File::open(a)?;
+    let fb = File::open(b)?;
+    if let (Some(id_a), Some(id_b)) =
+        (win_file_id::volume_and_id(&fa), win_file_id::volume_and_id(&fb))
+    {
+        return Ok(id_a == id_b);
+    }
+    Ok(win_file_id::volume_and_index(&fa)? == win_file_id::volume_and_index(&fb)?)
+}
+
+#[cfg(windows)]
+mod win_file_id {
+    use std::ffi::c_void;
+    use std::fs::File;
+    use std::os::windows::io::AsRawHandle;
+
+    /// `FileIdInfo` in `FILE_INFO_BY_HANDLE_CLASS`.
+    const FILE_ID_INFO_CLASS: i32 = 18;
+
+    /// `FILE_ID_INFO`: the 64-bit volume serial number and the 128-bit file ID.
+    #[repr(C)]
+    struct FileIdInfo {
+        volume_serial_number: u64,
+        file_id: [u8; 16],
+    }
+
+    const _: () = assert!(std::mem::size_of::<FileIdInfo>() == 24);
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetFileInformationByHandle(file: *mut c_void, info: *mut u32) -> i32;
+        fn GetFileInformationByHandleEx(
+            file: *mut c_void,
+            class: i32,
+            info: *mut c_void,
+            size: u32,
+        ) -> i32;
+    }
+
+    /// `(VolumeSerialNumber, FileId)` of an open file, or `None` when the file system does not
+    /// report `FILE_ID_INFO` or reports an all-zero file ID.
+    pub(super) fn volume_and_id(file: &File) -> Option<(u64, [u8; 16])> {
+        let mut info = FileIdInfo {
+            volume_serial_number: 0,
+            file_id: [0; 16],
+        };
+        // SAFETY: `file` keeps the handle open for the call, and `info` is a writable
+        // `FILE_ID_INFO` whose exact size is passed as the buffer size.
+        let ok = unsafe {
+            GetFileInformationByHandleEx(
+                file.as_raw_handle(),
+                FILE_ID_INFO_CLASS,
+                (&raw mut info).cast::<c_void>(),
+                std::mem::size_of::<FileIdInfo>() as u32,
+            )
+        };
+        if ok == 0 || info.file_id == [0; 16] {
+            return None;
+        }
+        Some((info.volume_serial_number, info.file_id))
+    }
+
+    /// `(dwVolumeSerialNumber, nFileIndexHigh:nFileIndexLow)` of an open file.
+    pub(super) fn volume_and_index(file: &File) -> std::io::Result<(u32, u64)> {
+        // `BY_HANDLE_FILE_INFORMATION` is 13 DWORDs: the volume serial number is the eighth,
+        // `nFileIndexHigh` and `nFileIndexLow` are the last two.
+        let mut info = [0u32; 13];
+        // SAFETY: `file` keeps the handle open for the call, and `info` is a writable, 4-byte
+        // aligned buffer of the size of `BY_HANDLE_FILE_INFORMATION`.
+        if unsafe { GetFileInformationByHandle(file.as_raw_handle(), info.as_mut_ptr()) } == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok((info[7], (u64::from(info[11]) << 32) | u64::from(info[12])))
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
 fn same_file(_a: &Path, _b: &Path) -> std::io::Result<bool> {
     Ok(false)
 }
@@ -1052,14 +1210,20 @@ pub(crate) fn capture_backup(src: &Path, dst: &Path, online: bool) -> Result<Bac
     let mut captured = Vec::with_capacity(sources.len());
     for (rel, source) in sources {
         let (source, len) = if online && (is_tape(&source) || tape_files.contains(rel.as_str())) {
-            let file = File::open(&source)?;
-            let len = file.metadata()?.len();
+            let file = File::open(&source).map_err(|e| with_capture_path(e.into(), &source))?;
+            let len = file
+                .metadata()
+                .map_err(|e| with_capture_path(e.into(), &source))?
+                .len();
             (CapturedSource::Tape(file), len)
         } else {
-            let len = source.metadata()?.len();
+            let len = source
+                .metadata()
+                .map_err(|e| with_capture_path(e.into(), &source))?
+                .len();
             let path = if let Some(pins) = &pins {
                 let pin = pins.0.join(captured.len().to_string());
-                pin_file(&source, &pin, len)?;
+                pin_file(&source, &pin, len).map_err(|e| with_capture_path(e, &source))?;
                 pin
             } else {
                 source
@@ -1340,7 +1504,7 @@ fn restore_phase(dst: &Path) -> Result<Option<&'static str>> {
 
 fn advance_restore(dst: &Path, current: &str, next: &str) -> Result<()> {
     fs::rename(dst.join(current), dst.join(next))?;
-    File::open(dst)?.sync_all()?;
+    crate::storage::kernel_io::sync_dir(dst)?;
     Ok(())
 }
 
@@ -1361,7 +1525,7 @@ fn cleanup_restore_work(work: &Path) -> Result<()> {
                 fs::remove_dir_all(dir)?;
             }
         }
-        File::open(work)?.sync_all()?;
+        crate::storage::kernel_io::sync_dir(work)?;
     }
     if intent.try_exists()? {
         let bytes = fs::read(&intent)?;
@@ -1391,7 +1555,7 @@ pub(crate) fn recover_restore(dst: &Path, lock: Option<&DataDirLock>) -> Result<
         // files remain. Neither directory contains the authoritative data.
         let work = dst.join(phase);
         cleanup_restore_work(&work)?;
-        File::open(dst)?.sync_all()?;
+        crate::storage::kernel_io::sync_dir(dst)?;
         return Ok(());
     }
 
@@ -1422,8 +1586,8 @@ pub(crate) fn recover_restore(dst: &Path, lock: Option<&DataDirLock>) -> Result<
                 ));
             }
         }
-        File::open(&old)?.sync_all()?;
-        File::open(dst)?.sync_all()?;
+        crate::storage::kernel_io::sync_dir(&old)?;
+        crate::storage::kernel_io::sync_dir(dst)?;
         advance_restore(dst, RESTORE_MOVE, RESTORE_INSTALL)?;
         phase = RESTORE_INSTALL;
     }
@@ -1446,11 +1610,11 @@ pub(crate) fn recover_restore(dst: &Path, lock: Option<&DataDirLock>) -> Result<
             ));
         }
     }
-    File::open(&new)?.sync_all()?;
-    File::open(dst)?.sync_all()?;
+    crate::storage::kernel_io::sync_dir(&new)?;
+    crate::storage::kernel_io::sync_dir(dst)?;
     advance_restore(dst, RESTORE_INSTALL, RESTORE_CLEANUP)?;
     cleanup_restore_work(&dst.join(RESTORE_CLEANUP))?;
-    File::open(dst)?.sync_all()?;
+    crate::storage::kernel_io::sync_dir(dst)?;
     Ok(())
 }
 
@@ -1585,8 +1749,8 @@ fn collect_files_recursive(
     if !cur.exists() {
         return Ok(());
     }
-    for entry in fs::read_dir(cur)? {
-        let entry = entry?;
+    for entry in fs::read_dir(cur).map_err(|e| with_capture_path(e.into(), cur))? {
+        let entry = entry.map_err(|e| with_capture_path(e.into(), cur))?;
         let p: PathBuf = entry.path();
         // The work directory can include a retired generation with erased
         // payloads or an incomplete replacement. Only chunks/ is published.
@@ -1643,6 +1807,35 @@ fn collect_files_recursive(
 mod tests {
     use super::*;
     use crate::model::ids::SpanId;
+
+    /// A second lock on the same directory in this process is refused with the in-process
+    /// message (on Windows the second open fails with `ERROR_SHARING_VIOLATION` first), the PID
+    /// line stays readable while the lock is held, and dropping the lock releases it.
+    #[test]
+    fn data_dir_lock_refuses_a_second_holder_and_keeps_the_pid_readable() {
+        let dir = std::env::temp_dir().join(format!("tdb-dirlock-{}", SpanId::new_random().to_hex()));
+        let lock = DataDirLock::acquire(&dir).unwrap();
+        let err = DataDirLock::acquire(&dir).unwrap_err();
+        assert!(
+            err.to_string().contains("already locked by an active TrajectDB handle in this process"),
+            "{err}"
+        );
+        let pid_line = fs::read_to_string(dir.join(DATA_DIR_LOCK_FILE)).unwrap();
+        assert_eq!(pid_line.trim(), format!("pid={}", std::process::id()));
+        // The open handle is the cross-process lock: no other handle may open it for writing.
+        #[cfg(windows)]
+        {
+            let second = OpenOptions::new().write(true).open(dir.join(DATA_DIR_LOCK_FILE));
+            assert_eq!(
+                second.unwrap_err().raw_os_error(),
+                Some(ERROR_SHARING_VIOLATION)
+            );
+        }
+        drop(lock);
+        let again = DataDirLock::acquire(&dir).unwrap();
+        drop(again);
+        fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn tra244_resume_partial_restore_at_open_or_retry() {
@@ -1817,11 +2010,12 @@ mod tests {
         assert_eq!(fs::read(&fresh_pin).unwrap(), b"immutable payload bytes");
 
         // Even under non-AlreadyExists link error, O_CREAT|O_EXCL refuses to overwrite existing pin.
+        // Check the error kind, not the OS text: Windows reports this as "The file exists."
+        // (os error 80), Unix as "File exists" (EEXIST).
         let err = pin_file(&source, &existing_pin, len).unwrap_err();
         FORCE_HARD_LINK_ERROR.set(None);
         assert!(
-            format!("{err}").contains("File exists")
-                || format!("{err}").contains("already exists"),
+            matches!(&err, DbError::Io(e) if e.kind() == std::io::ErrorKind::AlreadyExists),
             "unexpected error: {err}"
         );
         assert_eq!(fs::read(&existing_pin).unwrap(), b"existing destination");
@@ -1950,6 +2144,85 @@ mod tests {
         capture_backup(&src, &unfiltered, false).unwrap().copy().unwrap();
         assert!(unfiltered.join("segments/seg_00000004.tseg").exists());
         assert!(should_skip_backup_rel("indexes/.vacuum-0123abcd"));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    // A merge build or background flush writes `<final>.tmp.<pid>.<seq>` (the `.tidx`
+    // and `.tdv` sidecar writers, the index watermark) outside every lock backup
+    // holds, then renames it onto `<final>`. LiveFiles does not recognize those names
+    // as segment-family files, so capture used to list one and fail with a bare
+    // NotFound once the rename won. A vanished live file still fails, by name.
+    #[test]
+    fn online_capture_skips_atomic_write_staging_and_names_a_vanished_live_file() {
+        let root = std::env::temp_dir().join(format!("tra424-stage-{}", SpanId::new_random().to_hex()));
+        let src = root.join("db");
+        let write = |rel: &str, bytes: &[u8]| {
+            let path = src.join(rel);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, bytes).unwrap();
+        };
+        write("segments/MANIFEST", b"flushed_lsn=9\nnext_seg=3\nseg=seg_00000001.tseg\n");
+        let live = [
+            "indexes/watermark.lsn",
+            "segments/MANIFEST",
+            "segments/seg_00000001.tidx",
+            "segments/seg_00000001.tseg",
+            "segments/seg_00000001.tseg.tdv",
+        ];
+        let staging = [
+            "indexes/watermark.lsn.tmp.4242.9",
+            "segments/seg_00000001.tseg.tdv.tmp.4242.8",
+            "segments/seg_00000002.tidx.tmp.4242.7",
+        ];
+        for rel in live.iter().chain(&staging) {
+            if !rel.ends_with("MANIFEST") {
+                write(rel, rel.as_bytes());
+            }
+        }
+
+        // Every staging file is renamed away between listing and pinning.
+        VANISH_AFTER_LISTING.with_borrow_mut(|rels| {
+            rels.extend(staging.iter().map(|rel| rel.to_string()));
+        });
+        let backup = root.join("b1");
+        capture_backup(&src, &backup, true).unwrap().copy().unwrap();
+        let mut captured = Vec::new();
+        collect_files_recursive(&backup, &backup, None, &mut captured).unwrap();
+        captured.retain(|rel| rel != "BACKUP_MANIFEST.json");
+        captured.sort();
+        assert_eq!(captured, live);
+        verify_backup(&backup).unwrap();
+
+        // A live sidecar that vanishes fails the capture and the error names it.
+        VANISH_AFTER_LISTING.with_borrow_mut(|rels| rels.push("segments/seg_00000001.tidx".into()));
+        let failed = root.join("b2");
+        let err = capture_backup(&src, &failed, true)
+            .err()
+            .expect("a vanished live file must fail the capture");
+        assert!(
+            matches!(&err, DbError::Io(e) if e.kind() == std::io::ErrorKind::NotFound),
+            "{err}"
+        );
+        assert!(err.to_string().contains("seg_00000001.tidx"), "{err}");
+        assert!(!failed.join("BACKUP_MANIFEST.json").exists());
+
+        // Only the exact `<name>.tmp.<digits>.<digits>` staging shape is skipped.
+        for skipped in [
+            "segments/seg_00000002.tidx.tmp.4242.7",
+            "indexes/watermark.lsn.tmp.1.0",
+            "custom_tables/t/x.ctidx.tmp.77.3",
+        ] {
+            assert!(should_skip_backup_rel(skipped), "{skipped}");
+        }
+        for kept in [
+            "segments/seg_00000002.tidx",
+            "custom_tables/t/a.tmp.b",
+            "custom_tables/t/x.tmp.12",
+            "custom_tables/t/.tmp.1.2",
+            "custom_tables/t/x.tmp.1.2.wal",
+        ] {
+            assert!(!should_skip_backup_rel(kept), "{kept}");
+        }
         fs::remove_dir_all(root).unwrap();
     }
 }

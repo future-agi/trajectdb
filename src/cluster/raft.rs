@@ -55,6 +55,53 @@ fn validate_raft_term_jump(current_term: u64, incoming_term: u64, field: &str) -
     Ok(())
 }
 
+/// Check a term that reaches a node outside the `RaftNode::handle_*` RPC handlers (Multi-Raft
+/// chunked and streamed `InstallSnapshot`, pre-vote / vote / append / snapshot responses, and a
+/// leader-side `EpochFence` proposal) against the same bounds those handlers apply: at most
+/// `MAX_RAFT_TERM`, and at most `MAX_RAFT_TERM_JUMP` above `current_term` (`TRA-65`).
+/// Returns `InvalidArgument` (HTTP 400 on the Raft routes) and never mutates state.
+pub fn validate_peer_raft_term_jump(current_term: u64, incoming_term: u64, field: &str) -> Result<()> {
+    validate_raft_term_jump(current_term, incoming_term, field)
+}
+
+/// Highest Raft log index a node allocates (`i64::MAX`), so every index stays a nonnegative JSON
+/// integer on the wire. At this index there is no room for another write or for a new leader's
+/// current-term barrier (`TRA-65`).
+const MAX_RAFT_LOG_INDEX: u64 = i64::MAX as u64;
+
+/// Encode unsigned metadata (status fields, control-plane and cutover epochs) without sign wrap:
+/// a JSON integer through `i64::MAX` and a decimal string above it (`TRA-65`).
+pub(crate) fn encode_lossless_u64_json(v: u64) -> JsonValue {
+    if v <= i64::MAX as u64 {
+        JsonValue::Int(v as i64)
+    } else {
+        JsonValue::String(v.to_string())
+    }
+}
+
+/// Read unsigned metadata `field` written by [`encode_lossless_u64_json`] or, by an older build,
+/// as a plain JSON integer. A missing or null field is `None`. A negative, fractional or malformed
+/// value is an error instead of a silent zero (`TRA-65`).
+pub(crate) fn optional_lossless_u64(obj: &JsonValue, field: &str) -> Result<Option<u64>> {
+    let invalid = || {
+        DbError::InvalidArgument(format!(
+            "invalid {field}: expected a non-negative integer or a decimal u64 string"
+        ))
+    };
+    match obj.get(field) {
+        None | Some(JsonValue::Null) => Ok(None),
+        Some(JsonValue::Int(i)) => u64::try_from(*i).map(Some).map_err(|_| invalid()),
+        Some(JsonValue::String(s)) => s.parse::<u64>().map(Some).map_err(|_| invalid()),
+        Some(_) => Err(invalid()),
+    }
+}
+
+/// [`optional_lossless_u64`] for a field that must be present.
+pub(crate) fn required_lossless_u64(obj: &JsonValue, field: &str) -> Result<u64> {
+    optional_lossless_u64(obj, field)?
+        .ok_or_else(|| DbError::InvalidArgument(format!("missing {field}")))
+}
+
 #[inline]
 fn raft_log_aad(node_id: u64, shard_id: u32, term: u64, index: u64) -> [u8; 37] {
     let mut aad = [0u8; 37];
@@ -159,6 +206,19 @@ pub struct RaftStateSnapshot {
 }
 
 impl RaftStateSnapshot {
+    /// The control-plane health reply (`node_id`, `term`, `commit_index`). Each value is a JSON
+    /// integer through `i64::MAX` and a decimal string above it, so none turns negative (`TRA-65`).
+    pub fn health_json(&self) -> JsonValue {
+        JsonValue::Object(BTreeMap::from([
+            ("node_id".to_string(), encode_lossless_u64_json(self.node_id)),
+            ("term".to_string(), encode_lossless_u64_json(self.current_term)),
+            (
+                "commit_index".to_string(),
+                encode_lossless_u64_json(self.commit_index),
+            ),
+        ]))
+    }
+
     pub fn to_json(&self) -> JsonValue {
         let mut m = BTreeMap::new();
         m.insert("node_id".into(), JsonValue::Int(self.node_id as i64));
@@ -340,10 +400,19 @@ impl RaftNode {
         }
     }
 
-    /// Trigger election timeout: increment term, vote for self, and produce RequestVote RPC.
-    pub fn start_election(&mut self) -> Result<RequestVoteReq> {
-        let next_term = self
-            .current_term
+    /// Next free log index, or an error once the log has reached `MAX_RAFT_LOG_INDEX`.
+    fn next_log_index(&self) -> Result<u64> {
+        self.last_log_index()
+            .checked_add(1)
+            .filter(|&idx| idx <= MAX_RAFT_LOG_INDEX)
+            .ok_or_else(|| DbError::Storage("Raft log index exhausted".into()))
+    }
+
+    /// The term the next election would use. Fails at `MAX_RAFT_TERM`, and also when the log has
+    /// no index left for the current-term barrier a new leader must append (`TRA-65`).
+    pub(crate) fn next_election_term(&self) -> Result<u64> {
+        self.next_log_index()?;
+        self.current_term
             .checked_add(1)
             .filter(|&t| t <= MAX_RAFT_TERM)
             .ok_or_else(|| {
@@ -351,18 +420,36 @@ impl RaftNode {
                     "Raft term overflow: current_term={} cannot exceed MAX_RAFT_TERM ({MAX_RAFT_TERM})",
                     self.current_term
                 ))
-            })?;
-        self.current_term = next_term;
-        self.role = RaftRole::Candidate;
-        self.voted_for = Some(self.node_id);
+            })
+    }
+
+    /// Abandon a local campaign or leadership and become a Follower without changing this term's
+    /// durable vote (`TRA-65`).
+    pub(crate) fn retire_campaign(&mut self) {
+        self.role = RaftRole::Follower;
         self.leader_id = None;
         self.voters_granted.clear();
-        self.voters_granted.insert(self.node_id);
-        self.persist_meta()?;
+    }
+
+    /// Trigger election timeout: increment term, vote for self, and produce RequestVote RPC.
+    ///
+    /// A node that cannot campaign (term or log range exhausted) or cannot persist its new term
+    /// and vote retires to Follower in its current term instead of staying Leader or Candidate.
+    pub fn start_election(&mut self) -> Result<RequestVoteReq> {
+        let term = self
+            .next_election_term()
+            .inspect_err(|_| self.retire_campaign())?;
+        let self_id = self.node_id;
+        self.persist_meta(term, Some(self_id))
+            .inspect_err(|_| self.retire_campaign())?;
+        self.role = RaftRole::Candidate;
+        self.leader_id = None;
+        self.voters_granted.clear();
+        self.voters_granted.insert(self_id);
 
         // Single-node cluster immediately becomes leader
         if self.voters_granted.len() >= self.quorum() {
-            self.become_leader();
+            self.become_leader()?;
         }
 
         Ok(RequestVoteReq {
@@ -394,8 +481,8 @@ impl RaftNode {
         let can_vote = self.voted_for.is_none() || self.voted_for == Some(req.candidate_id);
 
         if can_vote && log_ok {
-            self.voted_for = Some(req.candidate_id);
-            self.persist_meta()?;
+            let term = self.current_term;
+            self.persist_meta(term, Some(req.candidate_id))?;
             Ok(RequestVoteResp {
                 term: self.current_term,
                 vote_granted: true,
@@ -422,7 +509,7 @@ impl RaftNode {
         if resp.vote_granted {
             self.voters_granted.insert(voter_id);
             if self.voters_granted.len() >= self.quorum() {
-                self.become_leader();
+                self.become_leader()?;
                 return Ok(true);
             }
         }
@@ -430,6 +517,7 @@ impl RaftNode {
     }
 
     /// Propose a new replicated command on the Leader (O(1) append-only log fsync!).
+    /// A leader whose log has no index left retires to Follower (`TRA-65`).
     pub fn propose(&mut self, command: Vec<u8>) -> Result<u64> {
         if self.role != RaftRole::Leader {
             return Err(DbError::Storage(format!(
@@ -437,7 +525,9 @@ impl RaftNode {
                 self.node_id, self.role, self.leader_id
             )));
         }
-        let idx = self.last_log_index() + 1;
+        let idx = self
+            .next_log_index()
+            .inspect_err(|_| self.retire_campaign())?;
         let entry = RaftLogEntry {
             index: idx,
             term: self.current_term,
@@ -646,8 +736,12 @@ impl RaftNode {
         if resp.success {
             let prev = self.match_index.get(&peer_id).copied().unwrap_or(0);
             let new_match = prev.max(sent_last_included);
+            let next = new_match.checked_add(1).ok_or_else(|| {
+                self.retire_campaign();
+                DbError::Storage("Raft match index exhausted".into())
+            })?;
             self.match_index.insert(peer_id, new_match);
-            self.next_index.insert(peer_id, new_match + 1);
+            self.next_index.insert(peer_id, next);
             self.advance_commit_index();
         }
         Ok(())
@@ -775,8 +869,12 @@ impl RaftNode {
         if resp.success {
             let prev = self.match_index.get(&peer_id).copied().unwrap_or(0);
             let new_match = prev.max(resp.match_index);
+            let next = new_match.checked_add(1).ok_or_else(|| {
+                self.retire_campaign();
+                DbError::Storage("Raft match index exhausted".into())
+            })?;
             self.match_index.insert(peer_id, new_match);
-            self.next_index.insert(peer_id, new_match + 1);
+            self.next_index.insert(peer_id, next);
             self.advance_commit_index();
         } else {
             let cur = *self.next_index.get(&peer_id).unwrap_or(&1);
@@ -802,33 +900,34 @@ impl RaftNode {
         out
     }
 
-    fn become_leader(&mut self) {
+    fn become_leader(&mut self) -> Result<()> {
+        let next = self
+            .next_log_index()
+            .inspect_err(|_| self.retire_campaign())?;
         self.role = RaftRole::Leader;
         self.leader_id = Some(self.node_id);
-        let next = self.last_log_index() + 1;
         for &p in &self.peers {
             self.next_index.insert(p, next);
             self.match_index.insert(p, 0);
         }
+        Ok(())
     }
 
     /// Leader check-quorum step-down: demotes a partitioned leader back to Follower in the same term
     /// (preserving `voted_for`!) so it never serves stale reads or accepts futile proposals.
     pub fn step_down_quorum_lost(&mut self) {
         if self.role == RaftRole::Leader {
-            self.role = RaftRole::Follower;
-            self.leader_id = None;
-            self.voters_granted.clear();
+            self.retire_campaign();
         }
     }
 
     /// Observe a strictly higher Raft term from an external fencing barrier or redirect hint.
-    /// Persists the updated term atomically and steps down to Follower; returns `true` if advanced.
+    /// Steps down to Follower, then persists the new term; returns `true` if advanced. If the
+    /// write fails the node stays a Follower in its old term (`TRA-65`).
     pub fn observe_higher_term(&mut self, new_term: u64) -> Result<bool> {
         validate_raft_term(new_term, "observed term")?;
         if new_term > self.current_term {
             self.step_down(new_term)?;
-            self.leader_id = None;
             return Ok(true);
         }
         Ok(false)
@@ -836,19 +935,13 @@ impl RaftNode {
 
     /// Raft Figure 2 §5.1 safety: ONLY clear `voted_for` when advancing to a STRICTLY higher term!
     /// Stepping down from Candidate -> Follower within the SAME term preserves `voted_for` so a
-    /// node can NEVER vote twice in the same term!
+    /// node can NEVER vote twice in the same term! The node retires before the new term is
+    /// written, so a failed write never leaves it leading or campaigning (`TRA-65`).
     fn step_down(&mut self, new_term: u64) -> Result<()> {
         validate_raft_term(new_term, "step_down term")?;
-        let term_advanced = new_term > self.current_term;
-        if term_advanced {
-            self.current_term = new_term;
-            self.voted_for = None;
-            self.leader_id = None;
-        }
-        self.role = RaftRole::Follower;
-        self.voters_granted.clear();
-        if term_advanced {
-            self.persist_meta()?;
+        self.retire_campaign();
+        if new_term > self.current_term {
+            self.persist_meta(new_term, None)?;
         }
         Ok(())
     }
@@ -863,25 +956,31 @@ impl RaftNode {
         }
     }
 
-    fn persist_meta(&self) -> Result<()> {
-        validate_raft_term(self.current_term, "persist_meta current_term")?;
-        let Some(dir) = &self.persist_dir else {
-            return Ok(());
-        };
-        let content = format!(
-            "term={}\nvoted_for={}\n",
-            self.current_term,
-            self.voted_for.map(|v| v.to_string()).unwrap_or_default()
-        );
-        let tmp = dir.join("raft_meta.tmp");
-        let dst = dir.join("raft_meta.state");
-        {
-            let mut f = File::create(&tmp)?;
-            f.write_all(content.as_bytes())?;
-            f.sync_data()?;
+    /// Persist `term` and `voted_for`, and only then adopt them in memory (`TRA-65`). A failure
+    /// before the rename leaves both the file and the in-memory state unchanged. Once the rename
+    /// has happened the new state is adopted even if the directory sync then fails, so memory
+    /// always matches the visible file.
+    fn persist_meta(&mut self, term: u64, voted_for: Option<u64>) -> Result<()> {
+        validate_raft_term(term, "persist_meta current_term")?;
+        if let Some(dir) = &self.persist_dir {
+            let content = format!(
+                "term={term}\nvoted_for={}\n",
+                voted_for.map(|v| v.to_string()).unwrap_or_default()
+            );
+            let tmp = dir.join("raft_meta.tmp");
+            let dst = dir.join("raft_meta.state");
+            {
+                let mut f = File::create(&tmp)?;
+                f.write_all(content.as_bytes())?;
+                f.sync_data()?;
+            }
+            fs::rename(&tmp, &dst)?;
         }
-        fs::rename(&tmp, &dst)?;
-        File::open(dir)?.sync_all()?;
+        self.current_term = term;
+        self.voted_for = voted_for;
+        if let Some(dir) = &self.persist_dir {
+            crate::storage::kernel_io::sync_dir(dir)?;
+        }
         Ok(())
     }
 
@@ -928,7 +1027,7 @@ impl RaftNode {
             return Err(e.into());
         }
         if !existed {
-            File::open(dir)?.sync_all()?;
+            crate::storage::kernel_io::sync_dir(dir)?;
         }
         Ok(())
     }
@@ -953,7 +1052,7 @@ impl RaftNode {
             f.sync_data()?;
         }
         fs::rename(&tmp, &dst)?;
-        File::open(dir)?.sync_all()?;
+        crate::storage::kernel_io::sync_dir(dir)?;
         Ok(())
     }
 
@@ -989,7 +1088,7 @@ impl RaftNode {
             f.sync_data()?;
         }
         fs::rename(&tmp, &dst)?;
-        File::open(dir)?.sync_all()?;
+        crate::storage::kernel_io::sync_dir(dir)?;
         Ok(())
     }
 
@@ -1351,5 +1450,136 @@ mod tests {
         assert_eq!(group.nodes[&1].log[3].command, b"span_4_after_failover");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// TRA-65: a leader at the last term cannot start another election, and a leader at the last
+    /// log index cannot append. Both retire to Follower without moving the term, the vote or
+    /// the log.
+    #[test]
+    fn tra65_exhausted_leader_retires_without_advancing() {
+        let mut node = RaftNode::new(1, vec![], None).unwrap();
+        node.current_term = MAX_RAFT_TERM;
+        node.role = RaftRole::Leader;
+        node.leader_id = Some(1);
+        node.voted_for = Some(1);
+        assert!(node.next_election_term().is_err());
+        assert!(node.start_election().is_err());
+        assert_eq!(node.role, RaftRole::Follower);
+        assert_eq!(node.leader_id, None);
+        assert_eq!(node.voted_for, Some(1));
+        assert_eq!(node.current_term, MAX_RAFT_TERM);
+
+        // The log has no index left for a write or a new leader's barrier.
+        node.current_term = 1;
+        node.snapshot_index = MAX_RAFT_LOG_INDEX;
+        node.role = RaftRole::Leader;
+        node.leader_id = Some(1);
+        assert!(node.propose(vec![]).is_err());
+        assert_eq!(node.role, RaftRole::Follower);
+        assert!(node.log.is_empty());
+        assert!(node.next_election_term().is_err());
+        assert!(node.start_election().is_err());
+        assert_eq!(node.current_term, 1);
+        assert_eq!(node.role, RaftRole::Follower);
+
+        // One index below the limit still leaves room for exactly one entry.
+        node.snapshot_index = MAX_RAFT_LOG_INDEX - 1;
+        assert_eq!(node.next_election_term().unwrap(), 2);
+        node.start_election().unwrap();
+        assert_eq!(node.role, RaftRole::Leader);
+        assert_eq!(node.propose(vec![]).unwrap(), MAX_RAFT_LOG_INDEX);
+        assert!(node.propose(vec![]).is_err());
+        assert_eq!(node.role, RaftRole::Follower);
+        assert_eq!(node.log.len(), 1);
+    }
+
+    /// TRA-65: the term and vote move in memory only after `raft_meta.state` is replaced. A
+    /// failed write leaves the node a Follower in its old term with its old vote, on disk and in
+    /// memory.
+    #[test]
+    fn tra65_failed_meta_write_keeps_term_and_vote() {
+        let dir = std::env::temp_dir().join(format!(
+            "trajectdb_raft_meta_{}",
+            crate::model::ids::SpanId::new_random().to_hex()
+        ));
+        let mut node = RaftNode::new(1, vec![2, 3], Some(dir.clone())).unwrap();
+        node.start_election().unwrap();
+        assert_eq!(node.role, RaftRole::Candidate);
+        let meta = dir.join("raft_meta.state");
+        let saved = fs::read(&meta).unwrap();
+
+        // A directory where the staging file goes makes the next write fail before the rename.
+        let staging = dir.join("raft_meta.tmp");
+        fs::create_dir(&staging).unwrap();
+        assert!(node.observe_higher_term(5).is_err());
+        assert_eq!(node.role, RaftRole::Follower);
+        assert_eq!(node.current_term, 1);
+        assert_eq!(node.voted_for, Some(1));
+        assert!(node.start_election().is_err());
+        assert_eq!(node.role, RaftRole::Follower);
+        assert_eq!(node.current_term, 1);
+        assert_eq!(node.voted_for, Some(1));
+        assert!(node
+            .handle_request_vote(&RequestVoteReq {
+                term: 4,
+                candidate_id: 2,
+                last_log_index: 0,
+                last_log_term: 0,
+            })
+            .is_err());
+        assert_eq!(node.current_term, 1);
+        assert_eq!(node.voted_for, Some(1));
+        assert_eq!(fs::read(&meta).unwrap(), saved);
+
+        fs::remove_dir(&staging).unwrap();
+        assert!(node.observe_higher_term(5).unwrap());
+        assert_eq!((node.current_term, node.voted_for), (5, None));
+        drop(node);
+        let reopened = RaftNode::new(1, vec![2, 3], Some(dir.clone())).unwrap();
+        assert_eq!((reopened.current_term, reopened.voted_for), (5, None));
+        drop(reopened);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// TRA-65: status metadata above `i64::MAX` is written as a decimal string instead of a
+    /// negative integer, and the reader refuses negative, fractional or malformed values.
+    #[test]
+    fn tra65_health_and_epoch_metadata_are_lossless() {
+        for value in [0, 1, i64::MAX as u64, (i64::MAX as u64) + 1, u64::MAX] {
+            let mut node = RaftNode::new(value, vec![], None).unwrap();
+            node.current_term = value;
+            node.commit_index = value;
+            let text = node.snapshot().health_json().to_canonical_string();
+            let health = crate::codec::json::parse(&text).unwrap();
+            for field in ["node_id", "term", "commit_index"] {
+                assert_eq!(required_lossless_u64(&health, field).unwrap(), value);
+            }
+            let reply = crate::cluster::raft_net::ClusterCatalogStateMachine::proposal_json(value)
+                .to_canonical_string();
+            let reply = crate::codec::json::parse(&reply).unwrap();
+            assert_eq!(required_lossless_u64(&reply, "epoch").unwrap(), value);
+            assert_eq!(reply.get("ok").and_then(JsonValue::as_bool), Some(true));
+        }
+        let parse = |s: &str| crate::codec::json::parse(s).unwrap();
+        assert_eq!(optional_lossless_u64(&parse("{}"), "epoch").unwrap(), None);
+        assert_eq!(
+            optional_lossless_u64(&parse(r#"{"epoch":null}"#), "epoch").unwrap(),
+            None
+        );
+        assert_eq!(
+            optional_lossless_u64(&parse(r#"{"epoch":"18446744073709551615"}"#), "epoch")
+                .unwrap(),
+            Some(u64::MAX)
+        );
+        for bad in [
+            r#"{"epoch":-1}"#,
+            r#"{"epoch":1.5}"#,
+            r#"{"epoch":"x"}"#,
+            r#"{"epoch":"18446744073709551616"}"#,
+            r#"{"epoch":true}"#,
+        ] {
+            assert!(optional_lossless_u64(&parse(bad), "epoch").is_err(), "{bad}");
+        }
+        assert!(required_lossless_u64(&parse("{}"), "epoch").is_err());
     }
 }

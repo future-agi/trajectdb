@@ -242,3 +242,55 @@ fn exact_4096_key_span_keeps_value_bloom_and_queries_last_key_after_flush() {
         "4,096-key span must retain its value Bloom filter"
     );
 }
+
+/// TRA-321: one over-budget span flushed into its own segment must not take an attribute
+/// aggregate over the other segments off the columnar fast path. The row path charges at least
+/// 512 B per span against the query budget, so with 1 MiB it fails on 3,000 spans; the fast path
+/// answers the complete segment from its columnar index and only the incomplete one from rows.
+#[test]
+fn wide_span_segment_keeps_attribute_group_by_on_fast_path_under_budget() {
+    let dir = Fixture::new();
+    let mut cfg = DbConfig::new(&dir.0);
+    cfg.enable_query_cache = false;
+    cfg.max_query_memory_bytes = 1024 * 1024;
+    let db = TrajectDb::open(cfg).unwrap();
+    let tenants = ["acme", "globex", "initech"];
+    let normal: Vec<Span> = (0..3_000)
+        .map(|i| {
+            span(BTreeMap::from([(
+                "tenant".to_string(),
+                Str(tenants[i % tenants.len()].into()),
+            )]))
+        })
+        .collect();
+    db.ingest_spans(normal).unwrap();
+    db.flush().unwrap();
+    db.ingest_span(span(flat(5000))).unwrap();
+    db.flush().unwrap();
+
+    let rows = db
+        .query("SELECT attributes->'tenant' AS t, count() AS c FROM spans GROUP BY t")
+        .expect("attribute GROUP BY must stay on the columnar path next to a wide-span segment")
+        .rows;
+    let got: BTreeMap<String, i64> = rows
+        .iter()
+        .map(|r| {
+            let key = match &r[0] {
+                Str(s) => s.clone(),
+                Null => "NULL".to_string(),
+                other => panic!("unexpected group key {other:?}"),
+            };
+            (key, r[1].as_i64().expect("integer count"))
+        })
+        .collect();
+    let expected: BTreeMap<String, i64> = [
+        ("NULL", 1),
+        ("acme", 1_000),
+        ("globex", 1_000),
+        ("initech", 1_000),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.to_string(), v))
+    .collect();
+    assert_eq!(got, expected, "rows: {rows:?}");
+}

@@ -142,6 +142,38 @@ fn tra302_query_and_clickhouse_sql_write_idempotency() {
     assert!(h2.to_ascii_lowercase().contains("x-idempotency-replayed: true"));
     assert_eq!(query_count(&db, 44), 1);
 
+    // The same keyed SQL write with a streamed output format (`?default_format=`) is
+    // buffered, cached and replayed instead of running again.
+    for (batch_id, fmt) in [(45, "JSONEachRow"), (46, "JSONStringsEachRow")] {
+        let path = format!("/?default_format={fmt}");
+        let key = format!("ch-sql-{batch_id}");
+        let sql = format!("INSERT INTO delivery_log VALUES ({batch_id})");
+        let (st1, h1, b1) = http_post(&server.addr, &path, "text/plain", Some(key.as_str()), &sql);
+        assert_eq!(st1, 200, "{fmt}: {b1}");
+        let h1 = h1.to_ascii_lowercase();
+        assert!(!h1.contains("x-idempotency-replayed"), "{fmt}");
+        assert!(!h1.contains("transfer-encoding: chunked"), "{fmt}: keyed write reply must be buffered");
+        let (st2, h2, b2) = http_post(&server.addr, &path, "text/plain", Some(key.as_str()), &sql);
+        assert_eq!(st2, 200, "{fmt}: {b2}");
+        assert!(h2.to_ascii_lowercase().contains("x-idempotency-replayed: true"), "{fmt}");
+        assert_eq!(b1, b2, "{fmt}");
+        assert_eq!(query_count(&db, batch_id), 1, "{fmt}");
+    }
+    // Control: a keyed read-only SELECT in a streamed format is never cached and keeps streaming.
+    for _ in 0..2 {
+        let (st, h, b) = http_post(
+            &server.addr,
+            "/?default_format=JSONEachRow",
+            "text/plain",
+            Some("ch-read-45"),
+            "SELECT count(*) AS n FROM delivery_log WHERE batch_id = 45",
+        );
+        assert_eq!(st, 200, "{b}");
+        let h = h.to_ascii_lowercase();
+        assert!(!h.contains("x-idempotency-replayed"));
+        assert!(h.contains("transfer-encoding: chunked"));
+    }
+
     // Check 2: in-flight reservation returns 409 + Retry-After: 1 and writes nothing;
     // once finished, subsequent retry replays without re-inserting.
     let inflight_composite = "_|POST|/api/v1/query|default|inflight-77";

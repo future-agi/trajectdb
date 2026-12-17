@@ -1,7 +1,7 @@
 site_name: TrajectDB Documentation
 site_description: >-
-  Install and operate TrajectDB, ingest traces and evaluation data, query
-  tables, and check storage, protocol and SQL compatibility.
+  Built for LLM & AI Agent Trajectories, Flexible Like ClickHouse — One Pure-Rust
+  Database for Trajectories, Evals, Embeddings, Robotics & Arbitrary Disk-Backed Tables.
 site_url: https://future-agi.github.io/trajectdb/
 repo_url: https://github.com/future-agi/trajectdb
 repo_name: future-agi/trajectdb
@@ -19,9 +19,6 @@ validation:
 exclude_docs: |
   overrides/
   ops/
-  ZERO_SDK_QUICKSTART.md
-  DEPLOY_ANY_CLOUD.md
-  operations/sandbox-and-shadow-validation.md
 
 theme:
   name: material
@@ -61,15 +58,7 @@ plugins:
   - search
 
   - redirects:
-      redirect_maps:
-        ZERO_SDK_QUICKSTART.md: getting-started/connect.md
-        DEPLOY_ANY_CLOUD.md: operations/production-deployment.md
-        operations/sandbox-and-shadow-validation.md: operations/clickhouse-verification.md
-        ops/production-cutover-runbook.md: operations/production-cutover-runbook.md
-        MEMORY_AND_STORAGE.md: architecture/storage.md
-        SEARCH_AND_INDEXING.md: guides/vector-and-hybrid-search.md
-        MODALITIES_VOICE_ROBOTICS.md: guides/robotics-and-multimodal.md
-        benchmarks/grand-slam-scorecards.md: benchmarks/results-summary.md
+      redirect_maps: {}
   - mike:
       version_selector: false
 
@@ -127,7 +116,7 @@ nav:
       - Studio:
           - Overview: guides/trajectdb-studio.md
           - Security, limits and troubleshooting: guides/studio-troubleshooting.md
-      - Browser playground: playground.md
+      - WASM Playground: playground.md
       - First-run troubleshooting: getting-started/troubleshooting.md
   - Concepts:
       - Data model and identity: getting-started/concepts.md
@@ -140,6 +129,7 @@ nav:
       - Glossary: reference/glossary.md
   - How-to:
       - Ingest: getting-started/sdks-and-ingestion.md
+      - Protocols without an SDK: ZERO_SDK_QUICKSTART.md
       - OTel Collector recipes: guides/otel-recipes.md
       - Query: guides/vector-and-hybrid-search.md
       - Schema migrations: operations/schema-migrations.md
@@ -151,18 +141,22 @@ nav:
           - Tuning after migration: operations/clickhouse-tuning.md
       - Mirror PostgreSQL: guides/postgresql-cdc.md
       - Robotics, voice and multimodal: guides/robotics-and-multimodal.md
-      - Schema design: guides/best-practices.md
+      - Voice, Robotics & Wide-Attribute Modalities: MODALITIES_VOICE_ROBOTICS.md
+      - Production Best Practices: guides/best-practices.md
   - Operations:
       - Production checklist: operations/checklist.md
       - Deploy:
           - Overview: operations/production-deployment.md
           - Bare metal (systemd): operations/systemd.md
+          - Windows: operations/windows.md
+          - Deploy Any Cloud: DEPLOY_ANY_CLOUD.md
       - Kubernetes prerequisites: operations/kubernetes.md
       - Shard scale-out: operations/scale-out.md
       - Security model: operations/security-model.md
       - Security how-to: operations/enterprise-security.md
       - Key management: operations/key-management.md
       - Backup and restore: operations/backup-restore-pitr.md
+      - Sandbox & Shadow Validation: operations/sandbox-and-shadow-validation.md
       - Maintenance and compaction: operations/maintenance-and-compaction.md
       - Monitoring and alerts:
           - Overview: operations/monitoring-and-alerts.md
@@ -224,6 +218,7 @@ nav:
       - Go: sdk/go.md
       - Edge: sdk/edge.md
   - Benchmarks:
+      - 5-Benchmark Scorecards: benchmarks/grand-slam-scorecards.md
       - Methodology: benchmarks/methodology.md
       - Results summary: benchmarks/results-summary.md
       - SearchBench: benchmarks/searchbench.md
@@ -235,6 +230,8 @@ nav:
       - Public datasets: benchmarks/real-world-benchmarks.md
   - Architecture (contributors):
       - Overview: ARCHITECTURE.md
+      - Memory & Storage Engine: MEMORY_AND_STORAGE.md
+      - Search, Indexing & Autocomplete: SEARCH_AND_INDEXING.md
       - Engine internals: architecture/engine-internals.md
       - Research lineage: architecture/research-lineage-1920-2026.md
   - Release notes:

@@ -191,9 +191,12 @@ try {
   page.clearRequests();
   await clickBtn("Refresh");
   await sleep(600);
-  const rerun = page.requests.filter(
-    (r) => r.method === "POST" && /refresh_check/.test(r.body || ""),
-  );
+  const rerunOf = () =>
+    page.requests.filter((r) => r.method === "POST" && /refresh_check/.test(r.body || ""));
+  for (let i = 0; i < 100 && rerunOf().length === 0; i++) await sleep(50);
+  const rerun = rerunOf();
+  // Without this, the header check below passes when Refresh re-ran nothing.
+  assert.ok(rerun.length >= 1, "Refresh must re-run the last explicit SELECT");
   for (const r of rerun) {
     const h = Object.fromEntries(Object.entries(r.headers).map(([k, v]) => [k.toLowerCase(), v]));
     assert.equal(h["x-trajectdb-read-only"], "1", "Refresh re-runs must be read-only");

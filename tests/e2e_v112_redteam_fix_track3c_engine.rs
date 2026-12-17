@@ -1950,7 +1950,12 @@ fn test_rt2_p0_2_and_p1_16_cli_multi_prefix_reader_and_kms_gc() {
         }
         #[cfg(not(unix))]
         let _ = child.kill();
+        // The exit status is only checked on Unix: elsewhere `kill()` ends the reader with no
+        // clean shutdown to verify.
+        #[cfg(unix)]
         let status = child.wait().expect("wait reader");
+        #[cfg(not(unix))]
+        let _ = child.wait().expect("wait reader");
 
         // Single-prefix control: one mount takes the unlabelled metrics path.
         let single_http_addr = format!("127.0.0.1:{}", free_port());

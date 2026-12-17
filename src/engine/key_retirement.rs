@@ -147,8 +147,7 @@ impl TrajectDb {
         persist_shredded_keys_file(&self.storage_root, Some(ring), true, &staged)?;
         // A directory sync failure must stop retirement before removing the
         // active slot. Completed receipts are only published after sync.
-        #[cfg(unix)]
-        fs::File::open(self.storage_root.join("kms"))?.sync_all()?;
+        crate::storage::kernel_io::sync_dir(self.storage_root.join("kms"))?;
         *records = staged;
         Ok(())
     }

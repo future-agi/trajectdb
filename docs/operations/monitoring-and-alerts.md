@@ -34,7 +34,7 @@ flowchart LR
 
 ### 2.1 Storage Node & Engine Metrics (`src/engine.rs`)
 
-Inspect `GET /metrics` for the exact set emitted by your binary.
+Every `trajectdb serve` instance exports the following metrics at `GET /metrics`, among others. Inspect `GET /metrics` for the exact set emitted by your binary.
 
 #### Telemetry, Eval & Multimodal Inventory Gauges
 
@@ -67,7 +67,7 @@ Inspect `GET /metrics` for the exact set emitted by your binary.
 | `trajectdb_ingests_total` | `counter` | Cumulative span ingest operations (`rate(...[5m])` = ingests/sec) |
 | `trajectdb_queries_total` | `counter` | Cumulative SQL/ATQL queries executed (`rate(...[5m])` = QPS) |
 | `trajectdb_query_cache_hits_total` | `counter` | Cumulative query result cache hits |
-| `trajectdb_wal_last_lsn` | `gauge` | Highest durable WAL Log Sequence Number (record for PITR checkpoints) |
+| `trajectdb_wal_last_lsn` | `gauge` | Latest main WAL Log Sequence Number (record for PITR targets). With `--wal-fsync-every` other than `1` it can include records not yet synced. Before relying on PITR, check that the WAL is retained from LSN 1 (or from `pitr_base` after pruning) and that `chunks/` still holds the payloads. |
 | `trajectdb_group_commit_batches_total` | `counter` | Cumulative leader-follower WAL group-commit batches flushed |
 | `trajectdb_group_commit_writers_coalesced_total` | `counter` | Cumulative concurrent writers coalesced into group-commit batches (divide rate by `batches_total` for fan-in ratio) |
 
@@ -77,7 +77,7 @@ Inspect `GET /metrics` for the exact set emitted by your binary.
 | :--- | :--- | :--- |
 | `trajectdb_wal_errors_total` | `counter` | Cumulative WAL write or fsync errors (**must remain `0`**) |
 | `trajectdb_flush_errors_total` | `counter` | Cumulative segment flush errors (**must remain `0`**) |
-| `trajectdb_s3_errors_total` | `counter` | Cumulative S3/object-store PUT/CAS sync errors across primary-flush and stateless-S3 write paths (read/GET errors are not folded into this counter) |
+| `trajectdb_s3_errors_total` | `counter` | Cumulative object-store write errors. An object-store-primary flush counts a failed Merkle pack, eval SST or segment upload, a failed segment manifest commit, and a custom-table manifest commit that still conflicts after 16 attempts; other custom-table publish errors in that flush are not counted. A stateless-S3 shard counts each failed segment write from span ingest and flush, compaction run by the shard, and DELETE/erasure rewrites (a failed local segment encode, segment PUT or manifest CAS commit), and each failed state-object PUT. On both paths, a manifest read or object existence check that fails inside a counted upload or commit attempt counts as that failed attempt. Nothing else is counted: stateless custom-table publishes, state-object and orphan-GC deletes, best-effort manifest hint writes, and read, list and GET errors outside counted attempts stay out of this counter. |
 | `trajectdb_scrub_corrupted_objects` | `gauge` | Corrupted objects detected by last CRC32C/BLAKE3 integrity scrub (**page immediately if `> 0`**) |
 
 #### Kernel I/O & Column Block Cache Metrics
@@ -94,7 +94,7 @@ Inspect `GET /metrics` for the exact set emitted by your binary.
 
 ### 2.2 Coordinator & Distributed Cluster Metrics (`src/cluster/coordinator.rs`)
 
-Every `trajectdb coordinator` instance exports **8 cluster-routing and rebalancing metrics** at `GET /metrics`:
+Every `trajectdb coordinator` instance exports the following cluster-routing and rebalancing metrics at `GET /metrics`, among others:
 
 | Metric Name | Type | Description |
 | :--- | :--- | :--- |
@@ -102,10 +102,13 @@ Every `trajectdb coordinator` instance exports **8 cluster-routing and rebalanci
 | `trajectdb_coordinator_ejected_endpoints` | `gauge` | Shard endpoints currently ejected by the health circuit breaker (**page if `> 0`**) |
 | `trajectdb_coordinator_routed_writes_total` | `counter` | Cumulative write requests routed to owning shard leaders |
 | `trajectdb_coordinator_scatter_queries_total` | `counter` | Cumulative scatter-gather analytical queries fanned out across shards |
+| `trajectdb_coordinator_query_cache_hits_total` | `counter` | Cumulative coordinator query result cache hits |
 | `trajectdb_coordinator_replica_failovers_total` | `counter` | Cumulative automatic read/write failovers to healthy replica endpoints |
 | `trajectdb_coordinator_pooled_reuses_total` | `counter` | Cumulative persistent HTTP/mTLS connection pool reuses to shards |
-| `trajectdb_coordinator_rebalance_active` | `gauge` | `1` while a live shard rebalance (`Preparing`, `Backfilling`, `Verifying`) is in progress, `0` when idle |
+| `trajectdb_coordinator_rebalance_active` | `gauge` | `1` while a live shard rebalance (`Preparing`, `Backfilling`, `Verifying`, `Pruning`) is in progress, `0` when idle |
 | `trajectdb_coordinator_rebalance_spans_migrated_total` | `counter` | Cumulative spans migrated across shards during online rebalancing |
+
+The coordinator also exports `trajectdb_component_ready{role="coordinator"}`, the reader-pool series (`trajectdb_reader_pool_size`, `trajectdb_reader_routed_queries_total`, `trajectdb_reader_fallback_total`), the `trajectdb_query_duration_seconds` histogram and `trajectdb_rebalancer_*` series. Inspect `GET /metrics` for the exact set emitted by your binary.
 
 ### 2.3 Staging Shadow-Diff Metrics (`deploy/k8s-sandbox/shadow-diff-cronjob.yaml`)
 
@@ -125,12 +128,12 @@ When running ClickHouse-to-TrajectDB shadow parity checks, the sandbox `CronJob`
 
 TrajectDB ships a ready-to-import Grafana dashboard at `deploy/grafana/trajectdb-overview-dashboard.json` (refresh `15s`, default window `6h`) backed by two datasources:
 
-- `trajectdb-pgwire` (set `pgwire.enabled=true` and use the coordinator Service, e.g. `trajectdb.trajectdb.svc.cluster.local:5432`, with the analyst role, its credential and a trusted public CA)
+- `trajectdb-pgwire` (PostgreSQL datasource pointed at TrajectDB PGwire `:5432`: set `pgwire.enabled=true` and use the coordinator Service, e.g. `trajectdb.trajectdb.svc.cluster.local:5432`, with the analyst role, its credential and a trusted public CA)
 - `trajectdb-prometheus` (Prometheus datasource scraping `:8081/metrics`)
 
 ### Dashboard Panel Breakdown (16 Built-In Panels + 4 Recommended Production SLO Panels)
 
-The Grafana PostgreSQL datasource expands `$__unixEpochNanoFilter(column)` into inclusive lower and upper bounds in Unix nanoseconds. Span and trace panels use the start time. Score panels use the evaluation creation time. Panel 11 groups range-bound `spans` by `user_id`.
+The Grafana PostgreSQL datasource expands `$__unixEpochNanoFilter(column)` into inclusive lower and upper bounds in Unix nanoseconds. Span and trace panels use the start time. Score panels use the evaluation creation time. Panel 11 groups range-bound `spans` by `user_id`. Panels 17 to 20 are not in the shipped JSON; add them yourself.
 
 | Row | Panel ID | Title | Datasource | Query / Metric Summary |
 | :--- | :---: | :--- | :--- | :--- |
@@ -150,10 +153,16 @@ The Grafana PostgreSQL datasource expands `$__unixEpochNanoFilter(column)` into 
 | **Row 4: Storage & Cluster Health** | `14` | Engine Ingest & Query Throughput | Prometheus | `rate(trajectdb_ingests_total[5m])`, `rate(trajectdb_queries_total[5m])`, `rate(trajectdb_query_cache_hits_total[5m])` |
 | | `15` | Merkle Dedup, Segments & Group Commit | Prometheus | `avg(trajectdb_merkle_dedup_ratio)`, `sum(trajectdb_columnar_segments)`, WAL group-commit fan-in ratio |
 | | `16` | Durability, Scrubber & Circuit Breaker | Prometheus | `trajectdb_scrub_corrupted_objects`, `increase(trajectdb_wal_errors_total[5m]) + flush_errors`, `trajectdb_s3_errors_total`, `trajectdb_coordinator_ejected_endpoints` |
+| **Recommended SLO Extensions** | `17` | Column Cache Hit Ratio (%) | Prometheus | `100 * rate(trajectdb_column_cache_hits_total[5m]) / (rate(trajectdb_column_cache_hits_total[5m]) + rate(trajectdb_column_cache_misses_total[5m]))` |
+| | `18` | Container RSS & Disk Watermark | cAdvisor / K8s | `container_memory_working_set_bytes` summed by pod & `kubelet_volume_stats_available_bytes / kubelet_volume_stats_capacity_bytes` (selectors in [section 4](#capacity-alerts)) |
+| | `19` | Query Engine P99 Latency (ms) | PGwire SQL | `SELECT P99(elapsed_ms) AS query_p99_ms FROM system.query_log` |
+| | `20` | Multi-Raft / Coordinator Failovers | Prometheus | `rate(trajectdb_coordinator_replica_failovers_total[5m])` & `sum(trajectdb_component_ready{role="raft"})` |
 
-## Prometheus alert rules
+---
 
-Install the Prometheus Operator CRDs and set `monitoring.prometheusRule.enabled=true`. Enable `serviceMonitor.enabled` and configure the Operator's selectors to pick up both resources. The [chart template](https://github.com/future-agi/trajectdb/blob/main/deploy/helm/trajectdb/templates/prometheusrule.yaml) owns the alert names, expressions and durations. Set `monitoring.prometheusRule.runbookBaseUrl` if you host the runbooks elsewhere.
+## 4. Production Prometheus Alerting Rules
+
+The Helm chart ships a `PrometheusRule` (for `kube-prometheus-stack`) with durability, availability, compaction, cache, query-governor, sharding, backup and CDC alerts. It has no latency, memory or disk-capacity rule; for memory and disk, see [capacity alerts](#capacity-alerts) and the [additional rules](#additional-rules) below. Install the Prometheus Operator CRDs and set `monitoring.prometheusRule.enabled=true`. Enable `serviceMonitor.enabled` and configure the Operator's selectors to pick up both resources. The [chart template](https://github.com/future-agi/trajectdb/blob/main/deploy/helm/trajectdb/templates/prometheusrule.yaml) owns the alert names, expressions and durations. Set `monitoring.prometheusRule.runbookBaseUrl` if you host the runbooks elsewhere. To run the rules without the Operator, render them and convert the `spec.groups` list into a standalone `alerts.yml`:
 
 <!-- illustrative -->
 ```bash
@@ -162,7 +171,31 @@ helm template trajectdb deploy/helm/trajectdb -n trajectdb \
   --show-only templates/prometheusrule.yaml
 ```
 
-The Raft readiness rule deduplicates series by pod and compares their sum to a majority of the configured peers. `or vector(0)` keeps the rule active when **all targets disappear**. Missing scrapes can look like quorum loss. Confirm discovery and inspect the peers before acting. A readiness count alone cannot establish consensus. The backup alert checks a [temporary integrity drill](backup-restore-pitr.md#kubernetes). Monitor retained copies independently.
+### SLO Threshold Summary
+
+Thresholds in `monitoring.prometheusRule.thresholds` default to `shardSkewRatio: 1.8`, `columnCacheMinHitRatio: 0.70` and `compactorStallSecs: 900`.
+
+| Alert Name | Severity | Threshold | Window (`for`) | Runbook Link |
+| :--- | :---: | :--- | :---: | :--- |
+| `TrajectDbBitRotCorruptionDetected` | `critical` | `trajectdb_scrub_corrupted_objects > 0` | `0m` (immediate) | [Bit-rot recovery](alerts/bit-rot-recovery.md) |
+| `TrajectDbWalOrFlushErrors` | `critical` | `increase(trajectdb_wal_errors_total[5m]) > 0` or `increase(trajectdb_flush_errors_total[5m]) > 0` | `1m` | [WAL or flush errors](alerts/wal-flush-errors.md) |
+| `TrajectDbObjectStoreErrors` | `critical` | `increase(trajectdb_s3_errors_total[5m]) > 0` | `2m` | [Object-store errors](alerts/object-store-errors.md) |
+| `TrajectDbShardEndpointsEjected` | `critical` | `sum(trajectdb_coordinator_ejected_endpoints) > 0` | `1m` | [Shard endpoint ejected](alerts/shard-endpoint-ejected.md) |
+| `TrajectDbRaftQuorumDegraded` | `critical` | Fewer ready Raft pods (`trajectdb_component_ready{role="raft"}`) than a majority of `raft.replicas`, `2` of the default `3`. Rendered only with `raft.enabled=true` | `1m` | [Raft quorum degraded](alerts/raft-quorum-degraded.md) |
+| `TrajectDbComponentNotReady` | `critical` | `trajectdb_component_ready == 0` for any role except `pg_mirror` | `2m` | [Component not ready](alerts/component-not-ready.md) |
+| `TrajectDbBackupVerifyJobFailed` | `critical` | `kube_job_status_failed > 0` for a `<release>-backup-verify-*` Job | `5m` | [Backup verification failed](alerts/backup-verify-failed.md) |
+| `TrajectDbPgMirrorNotReady` | `critical` | Snapshot complete and `trajectdb_pg_mirror_ready == 0` | `2m` | [PostgreSQL mirror not ready](alerts/pg-mirror-not-ready.md) |
+| `TrajectDbPgMirrorWalLagHigh` | `critical` | `trajectdb_pg_mirror_lag_alert_active == 1` | `5m` | [PostgreSQL mirror WAL lag](alerts/pg-mirror-wal-lag.md) |
+| `TrajectDbCompactorCycleErrors` | `warning` | `increase(trajectdb_compactor_cycle_errors_total[5m]) > 0` | `2m` | [Compactor errors](alerts/compactor-errors.md) |
+| `TrajectDbCompactorStalled` | `warning` | No error-free compactor cycle for `compactorStallSecs` since the worker started or last succeeded | `5m` | [Compactor errors](alerts/compactor-errors.md) |
+| `TrajectDbShardSkewHigh` | `warning` | Max/mean shard `trajectdb_spans_total` or `trajectdb_columnar_disk_bytes` above `shardSkewRatio` | `10m` | [Shard skew](alerts/shard-skew-rebalance.md) |
+| `TrajectDbColumnCacheHitRatioLow` | `warning` | Column cache hit ratio below `columnCacheMinHitRatio` while the cache serves reads | `10m` | [Cache hit ratio](alerts/cache-hit-ratio.md) |
+| `TrajectDbQueryGovernorRejections` | `warning` | `increase(trajectdb_query_governor_rejected_total[5m]) > 0` | `5m` | [Query governor rejections](alerts/query-governor-rejections.md) |
+| `TrajectDbRebalancerSplitsAborted` | `warning` | `increase(trajectdb_rebalancer_splits_aborted_total[15m]) > 0` | `1m` | [Rebalancer split aborted](alerts/rebalancer-split-aborted.md) |
+
+The Raft readiness rule is rendered only with `raft.enabled=true`. It takes the highest `trajectdb_component_ready{role="raft"}` value for each `<release>-raft-<i>` pod, so duplicate scrapes count once, sums them and fires when the total is below `floor(raft.replicas / 2) + 1`. A pod without a series counts as not ready, so the rule also fires when **all Raft targets disappear**, while `TrajectDbComponentNotReady` stays silent. Missing scrapes can look like quorum loss. Confirm discovery and inspect the peers before acting. A readiness count alone cannot establish consensus. The backup alert checks a [temporary integrity drill](backup-restore-pitr.md#kubernetes). Monitor retained copies independently.
+
+### Capacity alerts
 
 For additional capacity alerts use pod names, since container names vary by component. For release and namespace `trajectdb`, start with these cAdvisor and kubelet selectors. Replace the release prefix and namespace for other installations. Validate target labels and configure thresholds from measured headroom.
 
@@ -178,7 +211,140 @@ kubelet_volume_stats_available_bytes{namespace="trajectdb",persistentvolumeclaim
 kubelet_volume_stats_capacity_bytes{namespace="trajectdb",persistentvolumeclaim=~"(data-trajectdb-shard|raft-data-trajectdb-raft)-[0-9]+"}
 ```
 
-## Reader query rate
+### Additional rules (not shipped by the chart) {#additional-rules}
+
+Save the following `PrometheusRule` (for `kube-prometheus-stack`) or standalone `alerts.yml` next to the chart's rules to add memory, disk, segment-count, failover, ingest and shadow-diff alerts. The rules use the pod and PVC selectors above for release and namespace `trajectdb`. Each ratio drops series with a zero denominator before dividing, so a container without a memory limit never fires. The thresholds are starting points; tune them from measured headroom. `TrajectDbShadowDiffMismatch` needs the [shadow-diff `CronJob`](https://github.com/future-agi/trajectdb/blob/main/deploy/k8s-sandbox/shadow-diff-cronjob.yaml) to push its gauges to a Pushgateway (`PROMETHEUS_PUSHGATEWAY_URL`) that Prometheus scrapes.
+
+| Alert Name | Severity | Threshold | Window (`for`) | Runbook Link |
+| :--- | :---: | :--- | :---: | :--- |
+| `TrajectDbDiskWatermarkCritical` | `critical` | PVC free space `< 15%` | `5m` | [Disk Playbook](troubleshooting.md#42-disk-full-wal-growth-segment-bloat) |
+| `TrajectDbDiskWatermarkWarning` | `warning` | PVC free space `< 25%` | `10m` | [Disk Playbook](troubleshooting.md#42-disk-full-wal-growth-segment-bloat) |
+| `TrajectDbHighMemoryRss` | `warning` | Pod working-set RSS `> 85%` of limit | `10m` | [OOM Playbook](troubleshooting.md#41-oom-kills-high-memory-rss) |
+| `TrajectDbSegmentBloatHigh` | `warning` | `trajectdb_columnar_segments > 500` | `15m` | [Compaction Guide](maintenance-and-compaction.md#2-compaction-lifecycle-tseg-and-ctseg) |
+| `TrajectDbReplicaFailoverSpike` | `warning` | `increase(replica_failovers_total[5m]) > 5` | `2m` | [Quorum Playbook](troubleshooting.md#46-multi-raft-quorum-loss-split-brain-recovery) |
+| `TrajectDbIngestStalled` | `warning` | `rate(trajectdb_ingests_total[10m]) == 0` (when active) | `10m` | [Troubleshooting](troubleshooting.md) |
+| `TrajectDbShadowDiffMismatch` | `warning` | `trajectdb_sandbox_shadow_diff_mismatches_total > 0` | `0m` | [Sandbox Validation](sandbox-and-shadow-validation.md) |
+
+<!-- illustrative -->
+```yaml
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: trajectdb-production-alerts
+  namespace: monitoring
+  labels:
+    release: kube-prometheus-stack
+spec:
+  groups:
+    - name: trajectdb.cluster_and_quorum
+      interval: 15s
+      rules:
+        - alert: TrajectDbReplicaFailoverSpike
+          expr: sum by (namespace) (increase(trajectdb_coordinator_replica_failovers_total{namespace="trajectdb"}[5m])) > 5
+          for: 2m
+          labels:
+            severity: warning
+          annotations:
+            summary: "Frequent shard replica failovers in {{ $labels.namespace }}"
+            description: "{{ $value }} replica failovers recorded in 5m. Investigate shard pod restarts, mTLS expiry, or network flaps."
+
+    - name: trajectdb.capacity_and_performance
+      interval: 30s
+      rules:
+        - alert: TrajectDbHighMemoryRss
+          expr: >
+            sum by (namespace, pod, container) (container_memory_working_set_bytes{namespace="trajectdb",pod=~"trajectdb-(coordinator|shard|readers|raft|compactor)-.*",container!="",container!="POD"})
+            / sum by (namespace, pod, container) (container_spec_memory_limit_bytes{namespace="trajectdb",pod=~"trajectdb-(coordinator|shard|readers|raft|compactor)-.*",container!="",container!="POD"} > 0)
+            > 0.85
+          for: 10m
+          labels:
+            severity: warning
+          annotations:
+            summary: "TrajectDB pod {{ $labels.pod }} RSS above 85% of container limit"
+            description: "Consider reducing --block-cache-mb or --max-query-memory-mb, or run SYSTEM DROP MARK CACHE."
+
+        - alert: TrajectDbDiskWatermarkWarning
+          expr: >
+            kubelet_volume_stats_available_bytes{namespace="trajectdb",persistentvolumeclaim=~"(data-trajectdb-shard|raft-data-trajectdb-raft)-[0-9]+"}
+            / (kubelet_volume_stats_capacity_bytes{namespace="trajectdb",persistentvolumeclaim=~"(data-trajectdb-shard|raft-data-trajectdb-raft)-[0-9]+"} > 0)
+            < 0.25
+          for: 10m
+          labels:
+            severity: warning
+          annotations:
+            summary: "PVC {{ $labels.persistentvolumeclaim }} free disk below 25%"
+            description: "Run OPTIMIZE TABLE spans (without FINAL) / VACUUM, evaluate retention tiers, or expand PVC capacity."
+
+        - alert: TrajectDbDiskWatermarkCritical
+          expr: >
+            kubelet_volume_stats_available_bytes{namespace="trajectdb",persistentvolumeclaim=~"(data-trajectdb-shard|raft-data-trajectdb-raft)-[0-9]+"}
+            / (kubelet_volume_stats_capacity_bytes{namespace="trajectdb",persistentvolumeclaim=~"(data-trajectdb-shard|raft-data-trajectdb-raft)-[0-9]+"} > 0)
+            < 0.15
+          for: 5m
+          labels:
+            severity: critical
+          annotations:
+            summary: "PVC {{ $labels.persistentvolumeclaim }} free disk below 15%"
+            description: "Immediate action required to prevent WAL write failures. Expand volume or offload cold segments to S3."
+
+        - alert: TrajectDbSegmentBloatHigh
+          expr: max by (namespace, pod) (trajectdb_columnar_segments{namespace="trajectdb"}) > 500
+          for: 15m
+          labels:
+            severity: warning
+          annotations:
+            summary: "High uncompacted segment count ({{ $value }}) on {{ $labels.pod }}"
+            description: "Verify merges are not paused (SYSTEM START MERGES) and check compactor worker health."
+
+        - alert: TrajectDbIngestStalled
+          expr: >
+            sum by (namespace) (rate(trajectdb_ingests_total{namespace="trajectdb"}[10m])) == 0
+            and sum by (namespace) (trajectdb_spans_total{namespace="trajectdb"}) > 0
+          for: 10m
+          labels:
+            severity: warning
+          annotations:
+            summary: "Zero span ingests recorded for 10m in {{ $labels.namespace }}"
+            description: "Verify upstream OTLP/ClickHouse writers, API keys, and rate limits (--rate-limit-rps)."
+
+        - alert: TrajectDbShadowDiffMismatch
+          expr: trajectdb_sandbox_shadow_diff_mismatches_total > 0
+          for: 0m
+          labels:
+            severity: warning
+          annotations:
+            summary: "ClickHouse vs TrajectDB shadow-diff detected {{ $value }} mismatch(es)"
+            description: "Inspect the shadow-diff CronJob logs before proceeding with production cutover."
+```
+
+### Monitoring Query P99 Latency & Materialized View Row Counts via SQL
+
+In addition to Prometheus counters, query `system.query_log`, `system.processes` and `system.tables` from Grafana or a lightweight exporter to track exact query P99 latency and MV row-count growth. `system.tables` has no refresh-time or lag column, so it cannot show how far a materialized view is behind. With authentication enabled, `system.query_log` and `system.processes` require administrative access.
+
+<!-- illustrative -->
+```sql
+-- Query P99 execution latency & cache hit rate over recent queries
+SELECT
+    COUNT(*) AS total_queries,
+    ROUND(P50(elapsed_ms), 2) AS p50_ms,
+    ROUND(P95(elapsed_ms), 2) AS p95_ms,
+    ROUND(P99(elapsed_ms), 2) AS p99_ms,
+    ROUND(100.0 * COUNT_IF(cache_hit = true) / COUNT(*), 2) AS cache_hit_pct
+FROM system.query_log;
+
+-- Check active long-running queries exceeding 10 seconds (`elapsed` is in seconds)
+SELECT query_id, elapsed, query
+FROM system.processes
+WHERE elapsed > 10
+ORDER BY elapsed DESC;
+
+-- List materialized views and rollup targets with their row counts (track growth between polls)
+SELECT name, engine, total_rows
+FROM system.tables
+WHERE engine LIKE '%Materialized%' OR engine = 'AggregatingMergeTree';
+```
+
+### Reader query rate
 
 The engine exports `trajectdb_queries_total`. The optional reader HPA expects a derived Pods metric named `trajectdb_queries_per_second`. Configure the following Prometheus Adapter rule in its Helm values. Check that Prometheus attaches `namespace` and `pod` to reader counters and avoids duplicate scrapes.
 
@@ -199,7 +365,25 @@ rules:
 
 Verify the per-pod rate under load using `custom.metrics.k8s.io` before setting `readers.hpa.customQpsMetric.enabled=true`. Enable readers and the reader HPA as well. Tune `targetAverageValue` to observed capacity.
 
-## Probe semantics
+---
+
+## 5. Kubernetes Health Probes & Prometheus `ServiceMonitor`
+
+### Probe Endpoints
+
+| Endpoint | Port | Auth Required? | Storage-node response | Recommended Probe |
+| :--- | :---: | :---: | :--- | :--- |
+| `GET /healthz` (alias `/health`) | `8081` (`--health-bind`) | No | `200 {"status":"ok"}` | `livenessProbe` and `startupProbe` |
+| `GET /readyz` | `8081` (`--health-bind`) | No | `200 {"status":"ready"}`, or `503` during startup, drain, a halted Multi-Raft apply or a degraded audit ledger | `readinessProbe` |
+| `GET /ping` | `4318` | No | `200 Ok.\n` | ClickHouse HTTP load-balancer health check |
+| `GET /metrics` | `8081` (`--health-bind`) | No | `200 text/plain; version=0.0.4` (`503` until the database is open) | Prometheus `ServiceMonitor` |
+| `grpc.health.v1/Check` | `4317` (`--grpc-bind`, when set) | TLS if enabled | `SERVING` | gRPC / Envoy load-balancer health check |
+
+On the main HTTP port (`:4318`), `/healthz` also answers, with `{"status":"ok","engine":"trajectdb"}`.
+
+The coordinator, Raft and compactor health listeners add a `role` field to these bodies, for example `{"status":"ok","role":"coordinator"}`. The Raft and compactor `/readyz` body also carries an `info` field. Probes check only the status code.
+
+### Probe semantics
 
 [The storage health listener](https://github.com/future-agi/trajectdb/blob/main/src/server/http.rs) serves plaintext HTTP on the chart's internal health port. Scrape the coordinator via `<release>-health:8081`. Keep this port private.
 
@@ -209,11 +393,73 @@ Verify the per-pod rate under load using `custom.metrics.k8s.io` before setting 
 | `GET /readyz` | `200 {"status":"ready"}` | Startup finished, the process is not draining, and the audit ledger accepts appends. Startup, drain, a halted Multi-Raft apply or a degraded audit ledger return 503. |
 | `GET /metrics` | Prometheus text once initialized | Check WAL, flush, object-store and scrub errors. |
 
+The audit ledger becomes degraded when an audit append fails or when opening the ledger finds a problem. While the fault lasts, `/readyz` returns 503 with `not ready: audit ledger degraded: <reason>`, and mutations that must record an audit intent first, such as SQL writes and DDL, RBAC, KMS, GDPR erasure, trace purge, geo-residency and OIDC settings changes, fail with `audit intent unavailable, mutation not started`. An I/O error such as `ENOSPC` or `EMFILE` makes the fault transient, and the reason starts with `transient audit I/O failure`. `serve` retries recovery in the background about every 2 seconds; other commands have no such timer. Each audited append also retries recovery first. A recovery attempt re-reads and verifies the whole committed ledger against its checkpoint, removes any partial record after the committed end and writes a new checkpoint. Once an attempt succeeds, the fault clears and `/readyz` returns 200 without a restart. Other faults are not cleared automatically: a changed ledger length, a checkpoint changed outside the process, a committed record that fails verification, an append failure that is not an I/O error, or a problem found when the ledger was opened.
+
 Coordinator readiness also checks the control-plane lease where applicable and whether a shard has lost all healthy endpoints. After a restart, check errors and perform an end-to-end ingest and query as described in [Runbook A](production-deployment.md#runbook-a-restart-after-a-crash). See [shard probes and shutdown hooks](https://github.com/future-agi/trajectdb/blob/main/deploy/helm/trajectdb/templates/shards.yaml) for actual periods and mounted identities.
 
 A reader that mounts several prefixes labels each mount's engine series on `:8081/metrics` with `shard="<id>"`, the ID that `X-TrajectDB-Target-Shard` uses. When one logical shard has several replica mounts (a repeated `ID=PREFIX` in `--object-store-prefixes`), every replica is exported with an extra `replica="<n>"` label, its position among that shard's mounts, and `trajectdb_reader_replica_selected` marks the replica that serves reads. Process-wide families appear once. A reader with a single mount keeps unlabelled series.
 
+An untargeted `GET /metrics` on the reader's main listener returns the same per-mount series. With `X-TrajectDB-Target-Shard`, the main listener returns only the replica that serves that shard. The untargeted output keeps every mount, including a lagging replica or one whose latest manifest was rejected. The `replica` label counts from zero. Compare `trajectdb_reader_refresh_errors_total` across the `shard` and `replica` labels to find the mount whose manifest refresh fails. Do not add row counts across replicas, because each replica holds the same data.
+
+`trajectdb_reader_mounted_shards` counts configured logical shards, not replica mounts. The reader's `:8081/readyz` body lists `shard_manifest_epochs` in ascending shard ID order. Each value is the manifest epoch of the replica serving that shard, or 0 when no eligible publication is mounted. The probe still returns 200 in that case, so readiness alone does not show that every group is available. On the coordinator, compare `trajectdb_reader_routed_queries_total` and `trajectdb_reader_fallback_total` with [the rollout checks](production-deployment.md#multi-raft-reader-rollout-and-recovery).
+
 The compactor's `/readyz` returns 503 when a prefix's worker exited, failed 3 cycles in a row, or finished no error-free cycle within the stall window. The window defaults to 10 daemon intervals and at least 600 seconds; `TRAJECTDB_COMPACTOR_STALL_SECS` overrides it. Its `/metrics` adds per-prefix error, cycle, consecutive-failure, stall, last-success and start series. See [compactor errors](alerts/compactor-errors.md).
+
+### Production Probe & Graceful Shutdown Configuration (`deploy/helm/trajectdb/templates/shards.yaml`)
+
+Rendered for release and namespace `trajectdb` with `tls.enabled` and `auth.enabled`. The TLS and API-key flags are omitted when those values are off, and per-pod certificate files replace `tls.crt` / `tls.key` when the chart issues per-pod mesh certificates. `shards.startupProbe` overrides the startup probe period and failure threshold.
+
+<!-- illustrative -->
+```yaml
+startupProbe:
+  httpGet:
+    path: /healthz
+    port: 8081
+  periodSeconds: 5
+  failureThreshold: 60
+readinessProbe:
+  httpGet:
+    path: /readyz
+    port: 8081
+  initialDelaySeconds: 3
+  periodSeconds: 5
+livenessProbe:
+  httpGet:
+    path: /healthz
+    port: 8081
+  initialDelaySeconds: 5
+  periodSeconds: 10
+lifecycle:
+  preStop:
+    exec:
+      command:
+        - /bin/sh
+        - -c
+        - >-
+          sleep 5 &&
+          exec /usr/local/bin/trajectdb flush
+          --url https://${POD_NAME}.trajectdb-shards.trajectdb.svc.cluster.local:4318/api/v1/admin/flush
+          --ca-cert /etc/trajectdb/mesh-tls/ca.crt
+          --client-cert /etc/trajectdb/mesh-tls/tls.crt
+          --client-key /etc/trajectdb/mesh-tls/tls.key
+          --api-key-file /etc/trajectdb/auth/api-keys
+          --timeout-secs 45
+```
+
+### Enabling the Helm `ServiceMonitor`
+
+Set `serviceMonitor.enabled: true` in your Helm values so Prometheus Operator automatically discovers every shard and coordinator pod:
+
+<!-- illustrative -->
+```yaml
+serviceMonitor:
+  enabled: true
+  interval: "15s"
+  additionalLabels:
+    release: kube-prometheus-stack
+```
+
+---
 
 ## Related Documentation
 

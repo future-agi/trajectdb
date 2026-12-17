@@ -855,6 +855,74 @@ fn tra19_writer_parked_before_lock_is_refused_after_failed_restore_latches() {
     assert!(db.put_blob_fastcdc(b"payload after reopen").is_ok());
 }
 
+/// A key rotation that passed its unlocked writability check, then waited while a failing restore
+/// replaced chunk files and latched read-only, must be refused once it holds the write lock. It
+/// must not go on to rewrite `chunks/compaction_edges.log` from the stale in-memory index.
+#[test]
+fn tra19_key_rotation_parked_before_lock_is_refused_after_failed_restore_latches() {
+    let g = DirGuard(temp_dir("parked_rotate"));
+    let tape = g.0.join("source.ttape");
+    let mut source = DbConfig::new(g.0.join("source"));
+    source.copy_allowed_dir = Some(g.0.clone());
+    let src = TrajectDb::open(source).unwrap();
+    let hash = src.intern_multimodal_blob(b"archived payload").unwrap();
+    src.archive_to_tape(&tape, None, false).unwrap();
+    drop(src);
+
+    // As in the parked-writer test: nothing is written to the destination before the restore, so
+    // Pass 1 accepts the tape and the restore installs its pack before it latches.
+    let data = g.0.join("destination");
+    let mut cfg = DbConfig::new(&data);
+    cfg.copy_allowed_dir = Some(g.0.clone());
+    let db = TrajectDb::open(cfg.clone()).unwrap();
+    let chunks = data.join("chunks");
+    fs::create_dir_all(chunks.join("merkle_idx")).unwrap();
+    let blocked = chunks.join(format!("merkle_idx.restore_bak.{}", std::process::id()));
+    fs::write(&blocked, b"fixture blocking directory rename").unwrap();
+
+    // Park the rotation after its unlocked check and before it takes any lock.
+    db.set_test_fault_mode(TrajectDb::TEST_FAULT_PARK_MERKLE_WRITER);
+    let rotate_db = db.clone();
+    let rotation = std::thread::spawn(move || rotate_db.rotate_encryption_key(1, [0x5a; 32]));
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while db.test_fault_mode() != TrajectDb::TEST_FAULT_MERKLE_WRITER_PARKED {
+        assert!(
+            Instant::now() < deadline,
+            "key rotation never reached the park point before its locks"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+
+    let restore = db.restore_from_tape(&tape);
+    assert!(restore.is_err(), "restore with a blocked merkle_idx move must fail");
+    assert!(fs::metadata(chunks.join("pack_000001.pak")).unwrap().len() > 0);
+    let chunks_after_restore = snapshot_chunks(&data);
+
+    // Release the rotation. It now takes the write lock after the latch was set.
+    db.set_test_fault_mode(0);
+    let err = rotation
+        .join()
+        .expect("parked rotation thread panicked")
+        .expect_err("a key rotation parked across a failing restore must be refused under the write lock");
+    assert!(
+        err.to_string().contains("read-only"),
+        "parked rotation must fail on the read-only latch, got: {err}"
+    );
+    assert_eq!(
+        snapshot_chunks(&data),
+        chunks_after_restore,
+        "a refused rotation must not rewrite any chunks/ file"
+    );
+
+    // The refused rotation never switched the store to whole-DB TDE: a clean reopen with the
+    // original plaintext config reads the archived payload back and accepts writes.
+    drop(db);
+    fs::remove_file(blocked).unwrap();
+    let db = TrajectDb::open(cfg).unwrap();
+    assert_eq!(db.read_multimodal_blob(hash).unwrap(), b"archived payload");
+    assert!(db.put_blob_fastcdc(b"payload after reopen").is_ok());
+}
+
 #[test]
 fn tra19_kms_rotated_compaction_edges_preserves_live_and_restores_tape() {
     let g = DirGuard(temp_dir("kms_edges"));

@@ -1,16 +1,28 @@
 # SDKs & Ingestion Pipelines
 
-Use the HTTP SDKs for ingestion and SQL. Run examples from a fresh repository checkout with [authentication enabled](quickstart.md#enable-authentication). Set `TRAJECTDB_API_KEY` to an ingestion key. Commands labeled Admin use a **separate** `TRAJECTDB_ADMIN_KEY`. All plaintext examples use loopback.
+TrajectDB ships **zero-dependency** SDKs for **Python**, **TypeScript/Node.js**, and **Go** — plus native wire compatibility for **OpenTelemetry (OTLP)**, **OpenInference**, **ClickHouse HTTP**, **LiveKit voice agents**, **LeRobot v3 robotics**, and **Multimodal Blobs**.
 
-Use TLS for remote connections.
+Every SDK automatically provides:
 
-The [Python](https://github.com/future-agi/trajectdb/blob/main/sdk/python/trajectdb.py), [TypeScript](https://github.com/future-agi/trajectdb/blob/main/sdk/typescript/trajectdb.ts) and [Go](https://github.com/future-agi/trajectdb/blob/main/sdk/go/trajectdb.go) HTTP clients support connection reuse, TLS and retries. [Retry receipts](../interfaces/http-rest-api.md#replay-limits) expire and are local to a process. Reconcile ambiguous writes.
+- Persistent HTTP/1.1 Keep-Alive connection pooling
+- TLS 1.3 custom CA & mTLS client-certificate support
+- `Authorization: Bearer <api_key>` authentication
+- Automatic exponential backoff + jitter retries honoring `Retry-After` on `429`/`502`/`503`/`504`
+- Per-request `Idempotency-Key` headers on mutating `POST` writes (preventing duplicate spans, scores, or annotations on retries)
+
+The [Python](https://github.com/future-agi/trajectdb/blob/main/sdk/python/trajectdb.py), [TypeScript](https://github.com/future-agi/trajectdb/blob/main/sdk/typescript/trajectdb.ts) and [Go](https://github.com/future-agi/trajectdb/blob/main/sdk/go/trajectdb.go) sources implement these features. [Retry receipts](../interfaces/http-rest-api.md#replay-limits) expire and are local to a process. Reconcile ambiguous writes.
+
+Run examples from a fresh repository checkout with [authentication enabled](quickstart.md#enable-authentication). Set `TRAJECTDB_API_KEY` to an ingestion key. Commands labeled Admin use a **separate** `TRAJECTDB_ADMIN_KEY`. All plaintext examples use loopback. Use TLS for remote connections.
 
 ## Flushing
 
 `batch_processor.flush()` drains the Python client's local queue. The SDK server-flush methods send `POST /api/v1/admin/flush`, which requires **Admin** and returns HTTP 403 for ingestion keys. Normal writers can query acknowledged records without issuing a server flush.
 
-## Python SDK
+---
+
+## 1. Python SDK (Python 3.9+, Zero Dependencies) {#python-sdk}
+
+Source: `sdk/python/trajectdb.py` (installable from `sdk/python/` via `pip install -e sdk/python`).
 
 For the source checkout, run `export PYTHONPATH="$PWD/sdk/python"` before the Python examples. Alternatively, install `python3 -m pip install -e sdk/python` in a virtual environment.
 
@@ -85,7 +97,9 @@ with TrajectClient(
 
 ---
 
-## TypeScript SDK
+## 2. TypeScript / Node.js 20+ SDK (Zero Dependencies) {#typescript-sdk}
+
+Source: `sdk/typescript/trajectdb.ts`.
 
 To run the source example, save it as `client.mts` at the repository root and run `node --experimental-strip-types client.mts`. Use [Node.js 22.6 or newer](https://nodejs.org/en/blog/release/v22.6.0) for this command. The [package manifest](https://github.com/future-agi/trajectdb/blob/main/sdk/typescript/package.json) supports older runtimes through the compiled JavaScript in `sdk/typescript/dist/`.
 
@@ -148,7 +162,9 @@ client.close();
 
 ---
 
-## Go SDK
+## 3. Go SDK (Zero Dependencies) {#go-sdk}
+
+Source: `sdk/go/trajectdb.go`.
 
 Use [Go 1.22 or newer](https://github.com/future-agi/trajectdb/blob/main/sdk/go/go.mod). Save the source below as `client.go` at the repository root. In a fresh checkout without a root Go module, run the following commands to resolve the local SDK. Run `go run client.go` after setup.
 
@@ -222,7 +238,9 @@ func main() {
 
 ---
 
-## OpenTelemetry & OpenInference (`gen_ai.*`, `mcp.*`, `fi.*`)
+## 4. OpenTelemetry & OpenInference (`gen_ai.*`, `mcp.*`, `fi.*`)
+
+TrajectDB implements native **OTLP/gRPC** (`:4317`, zero-dependency HTTP/2 + HPACK + Protobuf) and **OTLP/HTTP** (`:4318/v1/traces`, JSON and Protobuf) with automatic semantic promotion.
 
 Enable the gRPC listener explicitly with `--grpc-bind 127.0.0.1:4317` on `trajectdb serve`. HTTP `/v1/traces` is available on the main listener. Install `opentelemetry-sdk` and `opentelemetry-exporter-otlp-proto-grpc` in the Python environment. Use a write key.
 
@@ -264,11 +282,13 @@ with tracer.start_as_current_span("synthesize_answer") as span:
 provider.shutdown()
 ```
 
-See [OTLP Compatibility](../OTLP_COMPATIBILITY.md) for the complete mapping table.
+All `gen_ai.*`, `mcp.*`, `fi.*`, `llm.*`, `tool.*`, `lerobot.*`, and custom customer attributes are automatically promoted or shredded into typed `SA02` subcolumns. See [OTLP Compatibility](../OTLP_COMPATIBILITY.md) for the complete mapping table.
 
 ---
 
-## ClickHouse clients
+## 5. ClickHouse Native TCP (`:9000`), `clickhouse-client` & HTTP (`:4318`) Drop-In Migration {#clickhouse-clients}
+
+Existing pipelines using **`clickhouse_driver`** (Native TCP `:9000` with LZ4+CityHash128 & TLS 1.3), **`clickhouse-client`**, **`clickhouse-connect`**, Vector, FluentBit, or custom HTTP writers can point directly at TrajectDB.
 
 Start `serve` with `--clickhouse-tcp-port 9000` for native clients. Install `clickhouse-driver[lz4]` for this Python example. TCP bulk inserts end the query at `VALUES` or `FORMAT <name>` (for example `FORMAT JSONEachRow` or `FORMAT CSV`) and send the rows as binary blocks; `clickhouse-client` converts an input file to blocks itself.
 
@@ -300,17 +320,41 @@ curl -fsS -H "Authorization: Bearer $TRAJECTDB_API_KEY" \
   --data-binary "SELECT model, count() AS calls FROM spans GROUP BY model"
 ```
 
+The same paths work with the official CLI, the `observations` compatibility alias and ClickHouse-style analytics:
+
+<!-- illustrative -->
+```bash
+# Official ClickHouse CLI against TrajectDB Native TCP (:9000)
+clickhouse-client --host 127.0.0.1 --port 9000 \
+  --query "SELECT database, name, engine FROM system.tables ORDER BY name"
+
+# Stream JSONEachRow over ClickHouse HTTP (:4318) into spans / observations / scores / custom tables
+cat spans_export.ndjson | curl -s \
+  -H 'Authorization: Bearer <api-key>' \
+  "http://127.0.0.1:4318/?query=INSERT%20INTO%20observations%20FORMAT%20JSONEachRow" \
+  --data-binary @-
+
+# Execute ClickHouse-style analytics with JSON / JSONCompact (true typed 0-row meta) / JSONEachRow / CSV / TSV
+curl -s -X POST "http://127.0.0.1:4318/?default_format=JSONEachRow" \
+  -H 'Authorization: Bearer <api-key>' \
+  --data-binary "SELECT toStartOfInterval(start_ns, INTERVAL 1 HOUR) AS hr, model, uniq(user_id) AS dau, countIf(status = 'ERROR') AS errs FROM observations GROUP BY hr, model ORDER BY hr DESC LIMIT 20"
+```
+
 See the [ClickHouse Native TCP Guide](../interfaces/clickhouse-native-tcp.md), [HTTP & REST API Reference](../interfaces/http-rest-api.md), and [ClickHouse Migration Guide](../MIGRATION_CLICKHOUSE.md) for TLS 1.3, incremental MVs, dictionaries, `ReplacingMergeTree` custom tables, and dual-write cutover steps.
 
 ---
 
-## Embedded mode
+## 5b. Zero-Server Embedded Mode ("SQLite / DuckDB for AI Agents" — `.tdb` & `:memory:`) {#embedded-mode}
+
+Run TrajectDB alongside your Python, Node/TypeScript, or C/C++ code with **zero server daemon** using portable BLAKE3-verified Zstd-LDM `.tdb` single files or `:memory:` ephemeral databases.
 
 Python and C/C++ use the native library in-process. Node/TypeScript runs the matching `trajectdb` CLI locally (on `PATH` or set `TRAJECTDB_BIN`). Neither requires a server.
 
 Only one handle can open a `.tdb` file at a time, even for queries. A second open or a standalone `trajectdb pack` to that file fails while the handle is open. `save()` publishes a snapshot without releasing the lock. A successful `close()` packs the final snapshot and releases it. If publishing unsaved Node data fails, the error identifies the retained working directory. The handle keeps its lock so you can fix the underlying error and retry `close()`.
 
-On Linux and macOS the sidecar (for example, `.agent_runs.tdb.lock`) stays in place. Leave this file in place. The OS releases the lock when the last descriptor closes, including on process exit. After a Node crash, only successful saves are guaranteed. The next open recovers a native writer’s orphaned workspace before unpacking the bundle. Windows and older native clients use an exclusive marker file instead, which can remain after a crash. Upgrade the CLI and SDKs together and close older handles before switching versions.
+The lock lives on a sidecar file next to the bundle (for example, `.agent_runs.tdb.lock`), which stays in place. Leave this file in place. On Linux and macOS the handle holds `flock` on it. On Windows the native library holds `LockFileEx` on the same sidecar, and Node on Windows keeps a `trajectdb embedded-session` child process that holds it and releases it and exits on `close()` or when the Node process exits. The OS releases the lock when the last descriptor or handle closes, including on process exit or a crash. After a Node crash, only successful saves are guaranteed. Native and matching Node clients recover a native writer’s fully unpacked workspace on the next open. Preserve any unverified legacy workspace for [separate inspection](embedded.md#choose-a-storage-path). Older native clients, and builds for targets that are neither Unix nor Windows, use an exclusive marker file instead, which can remain after a crash. Upgrade the CLI and SDKs together and close older handles before switching versions.
+
+Workspace recovery follows fixed rules. Before an open unpacks the bundle, it removes this release's private staging directories (`.<stem>.tdb.tmp.session-v1.<16 hex digits>`), which hold incomplete extractions or retired snapshots. If more than one `.<stem>.tdb.work.*` directory exists, the open fails and lists all of them. A single empty one is removed when the bundle exists. A single `.<stem>.tdb.work.ready-v1.<16 hex digits>` workspace is replayed, packed into the bundle and removed. Any other single workspace, such as `.<stem>.tdb.work.<pid>.<seq>` from an older native release, is not recovered: every open fails with `unverified .tdb workspace` and names the directory, because it can hold a partial unpack as well as unsaved writes. The bundle and the directory are left unchanged. Move the directory out of the bundle's folder and inspect it separately, then reopen.
 
 Python embedding uses a native shared library via ctypes. Installing the Python module alone does not provide that library. Build the [library target](https://github.com/future-agi/trajectdb/blob/main/Cargo.toml) and point [the loader](https://github.com/future-agi/trajectdb/blob/main/sdk/python/trajectdb.py) to it. This Linux example assumes the default Cargo target directory. Use `libtrajectdb.dylib` on macOS.
 
@@ -335,7 +379,7 @@ with trajectdb.open("./agent_runs.tdb") as db:
         "SELECT model, COUNT(*) AS n, SUMKAHAN(cost_usd) AS cost "
         "FROM spans WHERE PHRASE_SEARCH(output_text, 'fetchUserProfile') GROUP BY model"
     )
-    # Optional embedded vector index
+    # Optional embedded .tivf RaBitQ vector index with zero-leak ACORN tenant isolation
     db.build_ivf_index([
         {"trace_id": "0" * 31 + "1", "span_id": "0" * 15 + "1", "tenant_id": "acme", "vector": [0.9, 0.1, 0.0, 0.0]}
     ], dim=4)
@@ -361,7 +405,7 @@ For C, C++, Go (cgo), or Rust FFI embedding, link against `libtrajectdb.{so,dyli
 
 ---
 
-## LiveKit Voice Agents (`voice_sessions` & `voice_turns`)
+## 6. LiveKit Voice Agents (`voice_sessions` & `voice_turns`)
 
 Capture full real-time conversational voice waterfalls (`VAD/EOU → STT → LLM TTFT → TTS TTFB → Voice-to-Voice`), barge-in events, unspoken-tail truncation, word timestamps, and WebRTC QoS:
 
@@ -420,7 +464,7 @@ curl -fsS -X POST http://127.0.0.1:4318/api/v1/voice/turns \
 
 ---
 
-## Robotics frames (`sensor_frames` + Columnar `spans`)
+## 7. LeRobot v3 Robotics Frames (`sensor_frames` + Columnar `spans`)
 
 Ingest structured 7-DoF kinematics and VLA action chunks into the native `sensor_frames` table (for `EXPORT LEROBOT`) and/or batch-ingest high-frequency telemetry into columnar `spans`:
 
@@ -451,7 +495,7 @@ curl -fsS -X POST http://127.0.0.1:4318/api/v1/robotics/frames \
   }'
 ```
 
-**Admin only.** Retrieve the LeRobot episode bundle with a separate admin key.
+Export the complete episode in LeRobot v3 / RLDS JSON bundle format. **Admin only:** retrieve the bundle with a separate admin key.
 
 <!-- test -->
 ```bash
@@ -462,13 +506,13 @@ See [Robotics, Voice & Multimodal Agents](../guides/robotics-and-multimodal.md) 
 
 ---
 
-## Multimodal Blobs, Lossless Raw Images & Computer-Use Actions
+## 8. Multimodal Blobs, Lossless Raw Images & Computer-Use Actions
 
-TrajectDB provides **three complementary multimodal APIs** — all RBAC-enforced, using process-local retry receipts, and backed by the BLAKE3 Merkle-DAG + adaptive lossless compression engine (`TRAJECTDB_COMPRESSION_PROFILE=fast|balanced|max_ratio`; `balanced` and `max_ratio` can use C `libzstd` through `zstd-sys`):
+TrajectDB provides **three complementary multimodal APIs** — all RBAC-enforced, `Idempotency-Key`-deduped (process-local retry receipts), and backed by the BLAKE3 Merkle-DAG + adaptive lossless compression engine (`TRAJECTDB_COMPRESSION_PROFILE=fast|balanced|max_ratio`; `balanced` and `max_ratio` can use C `libzstd` through `zstd-sys`):
 
 ### A. FastCDC Deduplicated Blobs (`POST /api/v1/blobs` & `GET /api/v1/blobs/{hash}[?raw=1]`)
 
-Store arbitrary binary files within the [FastCDC upload and read limits](../interfaces/http-rest-api.md#limits). TrajectDB splits files into shift-invariant **`FM01` FastCDC chunks** (`4 KiB`–`64 KiB`), skips pointless re-compression on already-compressed media via magic-byte passthrough, and deduplicates shared chunks across trajectories:
+Store arbitrary binary files (PDFs, PNG/JPEG images, audio clips, LiDAR point clouds, checkpoints up to **32 MiB** decoded upload / **64 MiB** read cap; see [FastCDC upload and read limits](../interfaces/http-rest-api.md#limits)). TrajectDB splits files into shift-invariant **`FM01` FastCDC chunks** (`4 KiB`–`64 KiB`), skips pointless re-compression on already-compressed media via magic-byte passthrough, and deduplicates shared chunks across trajectories:
 
 <!-- test -->
 ```bash
@@ -481,6 +525,23 @@ HASH=$(curl -fsS http://127.0.0.1:4318/api/v1/blobs \
 curl -fsS -H "Authorization: Bearer $TRAJECTDB_API_KEY" \
   "http://127.0.0.1:4318/api/v1/blobs/$HASH?raw=1" -o restored.txt
 cmp document.txt restored.txt
+```
+
+The same flow for a binary document, with an illustrative response:
+
+<!-- illustrative -->
+```bash
+BLOB_B64=$(base64 < document.pdf | tr -d '\n')
+curl -s -X POST http://127.0.0.1:4318/api/v1/blobs \
+  -H "Authorization: Bearer $TRAJECTDB_API_KEY" \
+  -H 'Content-Type: application/json' \
+  -H 'Idempotency-Key: blob-upload-001' \
+  -d "{\"data_b64\": \"${BLOB_B64}\"}"
+# -> {"blob_hash":"...","chunk_count":8,"compression_ratio":1.0,"deduped_chunks":0,"media_format":"pdf","raw_bytes":131072,"stored_bytes":131072}
+
+# Download JSON (default) or raw binary bytes (?raw=1)
+curl -s -H "Authorization: Bearer $TRAJECTDB_API_KEY" \
+  "http://127.0.0.1:4318/api/v1/blobs/<blob_hash>?raw=1" -o restored.pdf
 ```
 
 ### B. Bit-Exact Lossless Raw Images & Temporal Frame Deltas (`POST /api/v1/media/image`)
@@ -497,6 +558,27 @@ HASH=$(curl -fsS http://127.0.0.1:4318/api/v1/media/image \
 curl -fsS -H "Authorization: Bearer $TRAJECTDB_API_KEY" \
   "http://127.0.0.1:4318/api/v1/media/image/$HASH" \
   | python3 -c 'import json,sys; assert json.load(sys.stdin)["pixels_b64"] == "/wAA/w=="'
+```
+
+For a real camera frame or screenshot, upload the raw pixel buffer:
+
+<!-- illustrative -->
+```bash
+PIXELS_B64=$(base64 < frame_256x256.rgba | tr -d '\n')
+curl -s -X POST http://127.0.0.1:4318/api/v1/media/image \
+  -H "Authorization: Bearer $TRAJECTDB_API_KEY" \
+  -H 'Content-Type: application/json' \
+  -H 'Idempotency-Key: img-frame-001' \
+  -d "{
+    \"width\": 256,
+    \"height\": 256,
+    \"pixel_format\": \"rgba8\",
+    \"pixels_b64\": \"${PIXELS_B64}\"
+  }"
+
+# Retrieve bit-exact reconstructed pixels (resolves FD01 delta chains automatically)
+curl -s -H "Authorization: Bearer $TRAJECTDB_API_KEY" \
+  "http://127.0.0.1:4318/api/v1/media/image/<media_hash>"
 ```
 
 Uploading the 256×256 synthetic RGBA8 UI keyframe from `deploy/benchmarks/bench_lossless_codecs.py` against a fresh `balanced` server returns:
@@ -546,7 +628,14 @@ In Python, `client.upload_media(...)` and `client.download_media(blob_hash)` han
 
 ---
 
-## Arrow Flight SQL and HTTP Arrow IPC
+## 9. Apache Arrow Flight SQL (`:4317` gRPC) & HTTP Arrow IPC {#arrow-flight-sql-and-http-arrow-ipc}
+
+TrajectDB's native zero-dependency HTTP/2 gRPC listener (`--grpc-bind :4317`, `src/server/grpc.rs`) implements the standard **Apache Arrow Flight SQL** protocol alongside OTLP/gRPC and `grpc.health.v1.Health/Check`:
+
+- **Standard `google.protobuf.Any`-Wrapped Flight SQL Commands:**
+  - `CommandStatementQuery` (SQL execution returning HMAC-SHA256 role-bound `TFS1` opaque tickets)
+  - `CommandGetCatalogs`, `CommandGetDbSchemas`, `CommandGetTables` (with `LIKE` filtering + optional IPC `table_schema`, fail-closed RBAC table scoping), `CommandGetTableTypes`, and `CommandGetSqlInfo` (spec-compliant `DenseUnion`)
+- **Arrow IPC Streaming:** `DoGet` streams native `FlightData` (`data_header` + `data_body`) RecordBatches readable directly by **PyArrow (`pyarrow.flight`)**, **ADBC Flight SQL drivers**, **DuckDB**, **Polars**, **Spark**, and **JDBC/BI tools**.
 
 Enable gRPC with `--grpc-bind 127.0.0.1:4317` for [Flight SQL](../interfaces/pgwire-and-flight-sql.md). The [server](https://github.com/future-agi/trajectdb/blob/main/src/server/grpc.rs) materializes SQL results. DoGet limits are 500,000 rows and 64 MiB of encoded response data. Partitions slice the result.
 
@@ -564,11 +653,11 @@ with TrajectClient("http://127.0.0.1:4318", api_key=os.environ["TRAJECTDB_API_KE
 
 ---
 
-## BI Tools, PGwire Catalogs & Grafana Provisioning (`deploy/grafana/`)
-
-When writing TrajectDB SQL, use backticks for quoted identifiers. Double quotes may denote strings. Check generated BI queries.
+## 10. BI Tools, PGwire Catalogs & Grafana Provisioning (`deploy/grafana/`)
 
 Connect **Grafana**, **Apache Superset**, **JetBrains DataGrip**, **DBeaver**, or **Tableau** directly to TrajectDB's **PostgreSQL Wire v3.0** endpoint (`--pg-bind 127.0.0.1:5432`) with TLS 1.3 + RFC 7677 `SCRAM-SHA-256` authentication and RBAC-filtered `pg_catalog` / `information_schema` table discovery.
+
+When writing TrajectDB SQL, use backticks for quoted identifiers. Double quotes may denote strings. Check generated BI queries.
 
 Drop TrajectDB's ready-to-use Grafana provisioning files straight into `/etc/grafana/provisioning/`:
 

@@ -38,6 +38,7 @@ function startMockUpstream(name) {
     queries: [], // { path, sql }
     rowCount: 0,
     onInsert: null,
+    holdInsert: null, // promise: the next INSERT is answered only once it resolves
   };
   const srv = http.createServer((req, res) => {
     let body = "";
@@ -65,8 +66,14 @@ function startMockUpstream(name) {
             state.onInsert = null;
             cb(state.inserts.length);
           }
-          res.writeHead(200, { "Content-Type": "application/json" });
-          res.end(JSON.stringify({ columns: [], rows: [], row_count: n }));
+          const reply = () => {
+            res.writeHead(200, { "Content-Type": "application/json" });
+            res.end(JSON.stringify({ columns: [], rows: [], row_count: n }));
+          };
+          const hold = state.holdInsert;
+          state.holdInsert = null;
+          if (hold) hold.then(reply);
+          else reply();
           return;
         }
         if (/system\.databases/i.test(sql)) {
@@ -115,6 +122,7 @@ function startMockUpstream(name) {
           state.queries.length = 0;
           state.rowCount = 0;
           state.onInsert = null;
+          state.holdInsert = null;
         },
         close: () => new Promise((r) => srv.close(r)),
       });
@@ -140,6 +148,10 @@ studioProc.stderr.on("data", (d) => (studioErr += d.toString()));
 
 let browser;
 let failed = false;
+// Check 6 runs a second Studio proxy whose --target is a third upstream C.
+let upC = null;
+let studioProc2 = null;
+let studioHome2 = null;
 try {
   const studioBase = `http://127.0.0.1:${studioPort}`;
   for (let i = 0; i < 100; i++) {
@@ -363,6 +375,80 @@ try {
   assert.ok(upA.state.queries.some((q) => /ping_after_import/.test(q.sql)));
   assert.ok(!upB.state.queries.some((q) => /ping_after_import/.test(q.sql)));
 
+  // Check 6: a batch that fails mid-import still reports rows written, table, server and db.
+  // This proxy's --target is C (neither A nor B), so once A is no longer a saved profile the
+  // proxy answers A's next batch with 403. The page keeps its own profile list, so its
+  // destination check passes and the failure lands in the importer's error path.
+  upA.reset();
+  upB.reset();
+  upC = await startMockUpstream("ServerC");
+  studioHome2 = mkdtempSync(path.join(tmpdir(), "tdb-studio-imp-c-"));
+  const studioPort2 = await freePort();
+  studioProc2 = spawn(
+    "python3",
+    [SERVER_PY, "--host", "127.0.0.1", "--port", String(studioPort2), "--target", upC.url, "--secret", secret],
+    {
+      env: { ...process.env, TRAJECTDB_STUDIO_HOME: studioHome2 },
+      stdio: ["ignore", "ignore", "pipe"],
+    },
+  );
+  studioProc2.stderr.on("data", (d) => (studioErr += d.toString()));
+  const studioBase2 = `http://127.0.0.1:${studioPort2}`;
+  for (let i = 0; i < 100; i++) {
+    try {
+      const r = await fetch(`${studioBase2}/studio-api/info`, { headers: { "X-Studio-Secret": secret } });
+      if (r.ok) break;
+    } catch {}
+    await sleep(50);
+  }
+  const saveProfiles2 = async (profiles) => {
+    const r = await fetch(`${studioBase2}/studio-api/profiles`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Studio-Secret": secret },
+      body: JSON.stringify({ profiles }),
+    });
+    assert.ok(r.ok);
+  };
+  const profA = { id: "prof-a", name: "Server A", url: upA.url, database: "default", authType: "none" };
+  const profB = { id: "prof-b", name: "Server B", url: upB.url, database: "default", authType: "none" };
+  await saveProfiles2([profA, profB]);
+  await page.goto("about:blank");
+  await page.goto(`${studioBase2}/#secret=${secret}`);
+  await page.waitFor("document.querySelectorAll('#server-select option').length === 2", {
+    what: "profiles loaded through the --target C proxy",
+  });
+  await page.eval(`
+    document.getElementById('server-select').value = 'prof-a';
+    document.getElementById('server-select').dispatchEvent(new Event('change'));
+    true
+  `);
+  await page.waitFor("document.getElementById('conn-dot').classList.contains('ok') && document.querySelector('#imp-table option[value=\"lead_import\"]') !== null", { what: "A connected through the --target C proxy" });
+  await page.eval(`
+    document.querySelector('[data-view="designer"]').click();
+    document.getElementById('imp-table').value = 'lead_import';
+    document.getElementById('imp-text').value = ${JSON.stringify(csv10k)};
+    document.getElementById('imp-status').textContent = '';
+    true
+  `);
+  // Hold A's answer to the first batch until A is no longer a saved profile.
+  let releaseFirstBatch;
+  upA.state.holdInsert = new Promise((resolve) => (releaseFirstBatch = resolve));
+  firstBatch = waitFirstBatchOnA();
+  await page.eval(`document.getElementById('btn-run-import').click(); true`);
+  await firstBatch;
+  await saveProfiles2([profB]);
+  releaseFirstBatch();
+  await waitImportSettled();
+  const status6 = await page.eval(`document.getElementById('imp-status').textContent`);
+  assert.equal(upA.state.rowCount, 250, `Check 6: only the first batch reaches A (status=${status6})`);
+  assert.equal(upB.state.rowCount, 0, `Check 6: B must receive 0 rows (status=${status6})`);
+  assert.equal(upC.state.rowCount, 0, `Check 6: C must receive 0 rows (status=${status6})`);
+  assert.ok(
+    /^Import error: /.test(status6) &&
+      /Wrote 250 \/ 10\D?000 rows into lead_import on Server A \(db=default\) before the error\./.test(status6),
+    `Check 6: the error status must name rows written, table, server and db: ${status6}`,
+  );
+
   console.log("studio import target: OK");
 } catch (e) {
   failed = true;
@@ -371,9 +457,12 @@ try {
 } finally {
   if (browser) await browser.close();
   studioProc.kill("SIGKILL");
+  if (studioProc2) studioProc2.kill("SIGKILL");
   await upA.close();
   await upB.close();
+  if (upC) await upC.close();
   await sleep(100);
   rmSync(studioHome, { recursive: true, force: true });
+  if (studioHome2) rmSync(studioHome2, { recursive: true, force: true });
 }
 process.exit(failed ? 1 : 0);

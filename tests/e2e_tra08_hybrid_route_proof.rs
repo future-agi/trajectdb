@@ -4,11 +4,14 @@
 //! before the cost-based hybrid route (`try_execute_cbo_hybrid_search`). The snapshot route takes
 //! `COSINE_DISTANCE(embedding, ..)` and `RRF(BM25_SCORE(..), COSINE_DISTANCE(embedding, ..)) DESC`
 //! orders. A `BM25_SCORE(..) DESC`-only order has no vector column, so the snapshot route declines
-//! it. For a non-admin role with a WHERE clause the cost-based route declines too, because its BM25
-//! statistics must come from the whole RLS-visible corpus, so the generic path answers.
-//! `QueryExecutionContext::exec_stats` counts, per query, which route answered, so every assertion
-//! below names the route that ran and shows that each path fails closed (no rows, an error) instead
-//! of swallowing the error.
+//! it. The cost-based route declines a BM25-only or RRF order when RLS is active (a non-superuser
+//! role, or any RLS policy) and the query has a WHERE clause, because its BM25 statistics must
+//! come from the whole RLS-visible corpus; the generic path then answers. For an admin caller with
+//! no RLS policy, the cost-based route answers the BM25-only query with a WHERE clause used below.
+//! `QueryExecutionContext::exec_stats` counts, per query, which route answered. The role-side
+//! tests below cover the vector top-k route and the generic path; the admin test covers the
+//! cost-based route. Each assertion names the route that ran and shows that the path fails closed
+//! (no rows, an error) instead of swallowing the error.
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -76,11 +79,13 @@ fn run_routed(db: &TrajectDb, sql: &str, role: Option<&str>) -> (Result<QueryRes
 }
 
 const VECTOR_TOPK: (u64, u64) = (1, 0);
+/// The cost-based hybrid route answers (admin BM25-only query with a WHERE, no RLS policy).
+const CBO_HYBRID: (u64, u64) = (0, 1);
 /// Neither hybrid route: the generic executor answers (non-admin BM25-only query with a WHERE).
 const GENERIC: (u64, u64) = (0, 0);
 
 #[test]
-fn tra08_route_proof_correlated_subquery_denial_fails_closed_on_both_hybrid_routes() {
+fn tra08_route_proof_correlated_subquery_denial_fails_closed_on_vector_topk_and_generic_routes() {
     let g = DirGuard(temp_dir("rbac"));
     let db = TrajectDb::open(DbConfig::new(&g.0)).unwrap();
     db.query("CREATE TABLE secret (id Int64) ENGINE = MergeTree() ORDER BY id")
@@ -165,7 +170,7 @@ fn tra08_route_proof_correlated_subquery_denial_fails_closed_on_both_hybrid_rout
 }
 
 #[test]
-fn tra08_route_proof_runtime_regex_error_fails_closed_on_both_hybrid_routes() {
+fn tra08_route_proof_runtime_regex_error_fails_closed_on_vector_topk_and_generic_routes() {
     let g = DirGuard(temp_dir("regex"));
     let db = TrajectDb::open(DbConfig::new(&g.0)).unwrap();
     for i in 0u32..6 {
@@ -224,4 +229,48 @@ fn tra08_route_proof_runtime_regex_error_fails_closed_on_both_hybrid_routes() {
         let ok = ok.unwrap_or_else(|e| panic!("{label}: control query must succeed: {e}"));
         assert_eq!(ok.rows.len(), 1, "{label}: control must match only ok-span-1");
     }
+}
+
+#[test]
+fn tra08_route_proof_admin_bm25_regex_error_fails_closed_on_cbo_hybrid_route() {
+    let g = DirGuard(temp_dir("cbo_regex"));
+    let db = TrajectDb::open(DbConfig::new(&g.0)).unwrap();
+    for i in 0u32..6 {
+        let name = if i == 2 {
+            "[unclosed".to_string()
+        } else {
+            format!("ok-span-{i}")
+        };
+        ingest_span(&db, &name, i, "alpha beta gamma", i as f32 * 0.05);
+    }
+    db.flush().unwrap();
+
+    // Admin caller (no role) and no RLS policy: RLS is not active, so the cost-based route keeps
+    // this BM25-only order with a WHERE clause instead of declining it to the generic path.
+    let order = "ORDER BY BM25_SCORE('alpha') DESC LIMIT 10";
+    // `name` is the regex pattern, so the invalid `[unclosed` row fails at run time while the
+    // cost-based route evaluates the WHERE clause.
+    let sql = format!("SELECT span_id FROM spans WHERE match('abc', name) {order}");
+    let (res, route) = run_routed(&db, &sql, None);
+    assert_eq!(
+        route, CBO_HYBRID,
+        "admin BM25_SCORE: (vector_topk, cbo_hybrid) route counters"
+    );
+    let err = res.expect_err(
+        "admin BM25_SCORE: invalid per-row regex must fail closed on the cost-based hybrid route",
+    );
+    let msg = err.to_ascii_lowercase();
+    assert!(
+        msg.contains("regex") || msg.contains("unclosed") || msg.contains("invalid"),
+        "admin BM25_SCORE: unexpected error: {err}"
+    );
+
+    // Control: excluding the malformed pattern succeeds on the same route.
+    let ok_sql = format!(
+        "SELECT span_id FROM spans WHERE name != '[unclosed' AND match('ok-span-1', name) {order}"
+    );
+    let (ok, ok_route) = run_routed(&db, &ok_sql, None);
+    assert_eq!(ok_route, CBO_HYBRID, "admin BM25_SCORE: control route counters");
+    let ok = ok.unwrap_or_else(|e| panic!("admin BM25_SCORE: control query must succeed: {e}"));
+    assert_eq!(ok.rows.len(), 1, "admin BM25_SCORE: control must match only ok-span-1");
 }

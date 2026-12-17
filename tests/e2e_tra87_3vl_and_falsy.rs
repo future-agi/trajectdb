@@ -4,6 +4,9 @@
 //! - Row path & flushed 300-row MergeTree table
 //! - Projections, `WHERE`, `GROUP BY ... HAVING`
 //! - Cluster coordinator (HTTP `/api/v1/query`, `HAVING`, and derived-table `FROM (SELECT ...)`).
+//!
+//! `OR` shares one evaluator across the same paths: a true Boolean or nonzero numeric flag
+//! dominates `NULL`, including when a two-shard coordinator merges groups itself.
 
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -72,6 +75,23 @@ fn row_val<'a>(row: &'a JsonValue, col: &str, idx: usize) -> &'a JsonValue {
         .and_then(|m| m.get(col))
         .or_else(|| row.as_array().and_then(|a| a.get(idx)))
         .expect("missing column in row")
+}
+
+/// Run `sql` through `addr` and return the named columns of every row.
+fn query_rows(addr: &str, sql: &str, cols: &[&str]) -> Vec<Vec<JsonValue>> {
+    let result = post_query(addr, sql);
+    let rows = result
+        .get("rows")
+        .and_then(|v| v.as_array())
+        .unwrap_or_else(|| panic!("`{sql}` returned no rows: {result}"));
+    rows.iter()
+        .map(|row| {
+            cols.iter()
+                .enumerate()
+                .map(|(idx, col)| row_val(row, col, idx).clone())
+                .collect()
+        })
+        .collect()
 }
 
 #[test]
@@ -174,4 +194,62 @@ fn tra87_3vl_and_falsy_short_circuit_single_node_and_coordinator() {
 
     drop(coord);
     shard_srv.stop();
+}
+
+/// With rows on two shards the coordinator merges the groups and evaluates `AND` / `OR` over the
+/// merged aggregates itself (`eval_having_val_guarded`), and over derived-table rows
+/// (`eval_derived_binop`). A nonzero numeric flag must dominate `NULL` in `OR` there exactly as
+/// it does on a single node, in projections and in `HAVING`.
+#[test]
+fn tra87_two_shard_numeric_flags_dominate_null_in_coordinator_or() {
+    use JsonValue::{Bool, Int, Null};
+    let g = DirGuard(temp_dir("two_shard_or"));
+    let mut ring = ConsistentHashRing::new(64);
+    let mut servers = Vec::new();
+    for (sid, row) in [(0u32, "(1, 0, 0, NULL)"), (1, "(2, 1, 1, 'x')")] {
+        let db = TrajectDb::open(DbConfig::new(g.0.join(format!("shard_{sid}")))).unwrap();
+        db.query("CREATE TABLE b3 (id Int64, f8 UInt8, fi Int64, v Nullable(String)) ENGINE = MergeTree ORDER BY id")
+            .unwrap();
+        db.query(&format!("INSERT INTO b3 VALUES {row}")).unwrap();
+        let server = spawn_server_with_config(db, HttpServerConfig::new("127.0.0.1:0")).unwrap();
+        ring.add_shard(sid, vec![format!("http://{}", server.addr)]);
+        servers.push(server);
+    }
+    let coord = spawn_coordinator(ring, "127.0.0.1:0").unwrap();
+    let addr = coord.addr.clone();
+
+    assert_eq!(
+        query_rows(
+            &addr,
+            "SELECT id, (min(f8) AND NULL) AS flag FROM b3 GROUP BY id ORDER BY id",
+            &["id", "flag"],
+        ),
+        vec![vec![Int(1), Bool(false)], vec![Int(2), Null]]
+    );
+    assert_eq!(
+        query_rows(
+            &addr,
+            "SELECT id, (min(f8) OR NULL) AS a, (NULL OR min(fi)) AS b FROM b3 GROUP BY id ORDER BY id",
+            &["id", "a", "b"],
+        ),
+        vec![vec![Int(1), Null, Null], vec![Int(2), Bool(true), Bool(true)]]
+    );
+    assert_eq!(
+        query_rows(&addr, "SELECT id FROM b3 GROUP BY id HAVING min(f8) OR NULL", &["id"]),
+        vec![vec![Int(2)]]
+    );
+    let derived = query_rows(
+        &addr,
+        "SELECT (f8 OR NULL) AS a, (NULL OR fi) AS b, (0 OR NULL) AS c FROM (SELECT id, f8, fi FROM b3 WHERE id = 2)",
+        &["a", "b", "c"],
+    );
+    assert_eq!(derived.len(), 1, "coord derived OR rows: {derived:?}");
+    assert!(is_truthy_non_null(&derived[0][0]), "coord derived f8 OR NULL={derived:?}");
+    assert!(is_truthy_non_null(&derived[0][1]), "coord derived NULL OR fi={derived:?}");
+    assert_eq!(derived[0][2], Null, "coord derived 0 OR NULL={derived:?}");
+
+    coord.stop();
+    for server in servers {
+        server.stop();
+    }
 }

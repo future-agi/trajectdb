@@ -1,12 +1,14 @@
 # Table Engines & Storage Architecture
 
+TrajectDB combines purpose-built AI telemetry storage (`.tseg` + `SA02` + `TIX2` FST + `.tsst` + `.thnsw`) with a suite of **ClickHouse-compatible MergeTree engines** backed by **disk-paged, CRC32C-verified columnar `.ctseg` V2 segments** (automatic `BP128`/`Delta-BP128`, `ALP`, `FDBP`+Zstd, and `ZDF3` codecs) — providing bounded write memtables (`65,536` rows / `32 MiB` WAL), lazy segment reads, per-column/per-tile min/max zone-map pruning, `ORDER BY` sort-on-compact, zero-rewrite online schema evolution, and Multi-Raft / Stateless S3 replication when the deployment enables it *(note: full-table `UPDATE`/`DELETE` mutations and `ReplacingMergeTree` compaction currently materialize active rows in memory)*.
+
 The MergeTree family writes custom tables to columnar `.ctseg` segments. For a legacy relational table or a built-in telemetry name, see [table kinds](../sql/statements-ddl.md#two-table-kinds). This page describes the custom-table engine, including the effect of table clauses during compaction.
 
 ---
 
 ## Supported Table Engines
 
-| Engine | ClickHouse Syntax | Deduplication / Merge Behavior | Example use |
+| Engine | ClickHouse Syntax | Deduplication / Merge Behavior | Best For |
 | :--- | :--- | :--- | :--- |
 | **`MergeTree`** | `ENGINE = MergeTree()` | Append-only sorted columnar parts; no row collapsing | Application logs, event streams, immutable audit trails, dataset snapshots |
 | **`ReplacingMergeTree`** | `ENGINE = ReplacingMergeTree([ver[, is_deleted]])` | Deterministic Last-Write-Wins (LWW) by `ORDER BY` key + optional `ver` and `is_deleted` tombstone column | Mutable entities, CDC sync (`_peerdb_version`, `_peerdb_is_deleted`), session tables, upserts |
@@ -14,7 +16,7 @@ The MergeTree family writes custom tables to columnar `.ctseg` segments. For a l
 | **`SummingMergeTree`** | `ENGINE = SummingMergeTree([(col1, col2, ...)])` | Sums numeric non-key columns (or explicitly listed columns) sharing identical `ORDER BY` keys during merges / `FINAL` | Token/cost/billing counters, daily/hourly usage rollups |
 | **`CollapsingMergeTree`** | `ENGINE = CollapsingMergeTree(sign_col)` | Cancels pairs of rows with identical `ORDER BY` key and opposite `sign_col` (`+1` / `-1`) | Streaming state updates without explicit version numbers |
 | **`VersionedCollapsingMergeTree`** | `ENGINE = VersionedCollapsingMergeTree(sign_col, version_col)` | Cancels `+1` / `-1` sign pairs sharing identical `(ORDER BY key, version_col)`, tolerant of out-of-order ingestion | Out-of-order streaming state updates & concurrent writers |
-| **`Replicated*MergeTree`** | `ENGINE = ReplicatedReplacingMergeTree('/path', '{replica}', ...)` | Maps to the underlying engine. Configure replication separately | Porting DDL from ClickHouse |
+| **`Replicated*MergeTree`** | `ENGINE = ReplicatedReplacingMergeTree('/path', '{replica}', ...)` | Parsed transparently and mapped to the corresponding engine; the ZooKeeper path and replica arguments are ignored. Durability and replication come from TrajectDB Multi-Raft or Stateless S3 when the deployment configures them, not from the engine name | Drop-in ClickHouse migration compatibility (no ZooKeeper/Keeper required) |
 
 ---
 
@@ -129,7 +131,7 @@ ORDER BY (session_id, agent_name);
 
 ---
 
-## Disk-paged `.ctseg` storage and memory bounds
+## Disk-Paged `.ctseg` V2 Storage Layout & Memory Bounds
 
 Every user-defined custom table persists on disk under `<data_dir>/custom_tables/<table>/` using disk-paged `.ctseg` V2 storage with bounded write memtables (`65,536` rows / `32 MiB` WAL) and lazy segment reads:
 
@@ -143,6 +145,7 @@ Every user-defined custom table persists on disk under `<data_dir>/custom_tables
 ├── active.wal               # CRC32C-verified WAL ('CTWL' v1) for un-flushed memtable rows
 ├── seg_000000000001.ctseg   # Immutable columnar segment ('CTSG' v2: BP128/ALP/FDBP+Zstd/ZDF3 + CRC32C; v1 read-compatible)
 ├── seg_000000000002.ctseg   # Immutable columnar segment ('CTSG' v2: BP128/ALP/FDBP+Zstd/ZDF3 + CRC32C; v1 read-compatible)
+└── ...
 ```
 
 ### Bounded Memtable & Automatic Flush Thresholds
@@ -155,7 +158,7 @@ The [custom table store](https://github.com/future-agi/trajectdb/blob/main/src/s
 | `DEFAULT_AUTO_FLUSH_WAL_FRAMES` | `1,024` frames | Triggers auto-flush even on small-batch streams to keep crash-recovery instant |
 | `DEFAULT_AUTO_FLUSH_WAL_BYTES` | `32 MiB` | Caps un-flushed WAL disk footprint |
 
-### Binary `.ctseg` segment layout
+### Binary `.ctseg` Segment Architecture (`CTSG` v2, v1 Read-Compatible)
 
 <!-- illustrative -->
 ```mermaid
@@ -174,11 +177,11 @@ flowchart LR
   - `WRITE_SEQ_COL_ID` (`u32::MAX - 1`): Stores per-row monotonic `write_seq` for `ReplacingMergeTree` LWW tie-breaking and `CLEAR COLUMN` cutoffs.
   - `EXTRA_COL_ID` (`u32::MAX`): Stores undeclared top-level JSON fields when `SETTINGS allow_extra_columns = 1`, enabling lossless preservation and zero-rewrite promotion via `ALTER TABLE ADD COLUMN`.
 - **Min/Max Zone-Map Pruning (`scan_rows_filtered`):** Before decompressing (or decrypting) a `.ctseg` segment's column blocks or tiles, the query engine evaluates `WHERE` predicates (`=`, `!=`, `<`, `<=`, `>`, `>=`, `BETWEEN`, `IN`) against typed min/max bounds and skips segments/tiles whose ranges cannot satisfy the query.
-- **Fail-Closed Corruption Detection & Recovery:** `CHECK TABLE <table>` verifies CRC32C checksums across every `.ctseg` segment block and `.wal` frame and validates `manifest.json` structure and referenced segment presence (individual custom-table WAL insert frames are capped at `128 MiB`; split larger inserts across multiple batches). On boot, `TrajectDb::open` checks WAL frame CRCs/lengths/opcodes, `catalog.json`, `manifest.json`, directory/segment readability (`EACCES`), and `.ctseg` header/directory CRCs + footer magic (full column-block payload CRCs are checked on read and via `CHECK TABLE`). Genuine torn WAL tails (incomplete trailing frames or all-zero tails with no valid frames following) are logged and truncated; mid-file WAL corruption, decode/opcode/I/O errors, missing manifest segments, and corrupt `catalog.json`/`manifest.json`/`.ctseg` headers fail `TrajectDb::open` closed leaving on-disk files untouched (a single bad table stops open, except corrupt individual `catalog.json` entries which are marked unavailable and blocked from `CREATE TABLE`, `RENAME TABLE`, `CHECK TABLE`, `export_state_bytes`, and `import_state_bytes`). While any custom table on a node is unavailable, that node also refuses to build a Multi-Raft snapshot and refuses to install one, so a snapshot can never omit the table or overwrite its files; repair the catalog entry to resume snapshot compaction and snapshot catch-up on that node.
+- **Fail-Closed Corruption Detection & Recovery:** `CHECK TABLE <table>` verifies CRC32C checksums across every `.ctseg` segment block and `.wal` frame and validates `manifest.json` structure and referenced segment presence (individual custom-table WAL insert frames are capped at `128 MiB`; split larger inserts across multiple batches). On boot, `TrajectDb::open` checks WAL frame CRCs/lengths/opcodes, `catalog.json`, `manifest.json`, directory/segment readability (`EACCES`), and `.ctseg` header/directory CRCs + footer magic (full column-block payload CRCs are checked on read and via `CHECK TABLE`). Genuine torn WAL tails (incomplete trailing frames or all-zero tails with no valid frames following) are logged and truncated; mid-file WAL corruption, decode/opcode/I/O errors, missing manifest segments, and corrupt `catalog.json`/`manifest.json`/`.ctseg` headers fail `TrajectDb::open` closed leaving on-disk files untouched (a single bad table stops open, except corrupt individual `catalog.json` entries which are marked unavailable and blocked from `CREATE TABLE`, `RENAME TABLE` (as source or target), `DROP TABLE` and `TRUNCATE TABLE` (with or without `IF EXISTS`), `CHECK TABLE`, `export_state_bytes`, and `import_state_bytes`). A SQL `SELECT ... FROM <table>` or `INSERT INTO <table> ... VALUES` on an unavailable table fails with the same unavailable-table error, except while the statement is applied from the Multi-Raft log or run as a migration (the startup migrations directory or the admin migrations endpoint, which use the same apply path): there it keeps its not-found error, so replicas apply committed entries unchanged. While any custom table on a node is unavailable, that node also refuses to build a Multi-Raft snapshot and refuses to install one, so a snapshot can never omit the table or overwrite its files. Background snapshot compaction logs each refusal (a given message at most once a minute per shard replica), and that node's Raft log is not compacted and keeps growing; repair the catalog entry to resume snapshot compaction and snapshot catch-up on that node.
 
 ---
 
-## Settings, indexes, projections and retention
+## Table Settings, Indexes, Projections & TTL
 
 ### `SETTINGS`
 
@@ -245,15 +248,17 @@ ALTER TABLE app_events REMOVE TTL;
 
 The example keeps the north row even though both timestamps are old enough to expire. Removing the TTL prevents future expiry under that rule. It does not recover previously deleted rows.
 
+All indexes, projections, codecs, comments, `PARTITION BY`, `PRIMARY KEY`, `ORDER BY`, `TTL`, and `SETTINGS` are persisted in `catalog.json` and reconstructed by `SHOW CREATE TABLE <table>` for ClickHouse migration compatibility (`ORDER BY` actively drives physical sort-on-compact and `ReplacingMergeTree` / `SummingMergeTree` / `CollapsingMergeTree` merge keys; table `TTL` and recognized time `PARTITION BY` expressions also act during compaction, as listed above). TrajectDB has no background TTL timer, so schedule `OPTIMIZE TABLE <table>` for regular retention cleanup on a custom table, or run an explicit `ALTER TABLE <table> DELETE WHERE ...` followed by `OPTIMIZE TABLE <table>`.
+
 ---
 
 ## Multi-Tenant Ownership & RBAC Enforcement
 
-Every custom table, Materialized View, and Dictionary records its creator's `owner_role` and `tenant_scope`:
+Custom tables, incremental materialized views and dictionaries created by a non-admin role record that role as `owner_role`, with an optional `tenant_scope`. Objects created by administrators have neither field set.
 
-- **Admin / Superuser roles:** Full access across all objects.
-- **Tenant-scoped roles:** Can only inspect, alter, truncate, drop, or query custom tables owned by their role/tenant (or explicitly granted via RBAC table allowlists).
-- **Built-in names**. The `traces` exception permits a physical custom table that can shadow the rollup. An `IF NOT EXISTS` declaration for `spans` or `scores` can register extensions. Avoid built-in names and their query aliases when naming custom tables.
+- **Repeated creation** requires the same owner role and tenant scope. A live view stores only the owner role. An administrator cannot use `IF NOT EXISTS` to adopt a role-owned object.
+- **Shared custom tables** accept `IF NOT EXISTS` retries from writers with a table grant, in the original database. The exception covers only unowned custom tables. A grant does not override another role's ownership.
+- **Reserved built-in table names:** `CREATE TABLE` rejects the 10 reserved built-in table names (`spans`, `traces`, `scores`, `annotations`, `users`, `conversations`, `experiments`, `attribute_catalog`, `observations`, `tracer_observation_span`) so user-defined custom tables and MVs cannot shadow built-in telemetry tables, with two exceptions. The `traces` exception permits a physical custom table that can shadow the rollup. An `IF NOT EXISTS` declaration for `spans` or `scores` can register extensions. Additionally, avoid colliding with built-in query aliases (such as `sessions`, `trace_sessions`, `end_users`, `eval_results`, `tracer_observation_span_v2`, `tracer_eval_logger`, `tracer_eval_logger_v2`, `model_hub_score`, `dataset_runs`) unless you intend to target them explicitly or use a prefix (e.g., `--target-prefix` in `trajectdb pg-mirror`).
 
 ---
 

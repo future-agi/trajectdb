@@ -133,13 +133,20 @@ fn camera_budget_enforced_and_reopened_fast() {
     let wal = TrajectEdgeDb::wal_path_for(&p);
     let mut db = TrajectEdgeDb::open_persistent(&p).unwrap();
     db.set_max_store_bytes(8 * 1024 * 1024).unwrap();
+    let opened_checkpoints = db.wal_stats().total_checkpoints;
     let mut accepted = Vec::<(usize, String)>::new();
     let mut refused = 0usize;
+    let mut checkpointed_frames = 0usize;
     for i in 0..16 {
         let bytes = frame(i);
         let before = fs::metadata(&wal).unwrap().len();
+        let checkpoints = db.wal_stats().total_checkpoints;
         match db.put_frame(&bytes, None, 640, 480, "rgba8") {
-            Ok(hash) => accepted.push((i, hash)),
+            Ok(hash) => {
+                // Check 7: frames under the budget are all admitted; refusals come only after.
+                assert_eq!(refused, 0, "frame {i} admitted after a refusal");
+                accepted.push((i, hash));
+            }
             Err(e) => {
                 refused += 1;
                 assert_eq!(db.stats().frames, accepted.len());
@@ -147,13 +154,60 @@ fn camera_budget_enforced_and_reopened_fast() {
                 assert!(e.to_string().contains("store full"), "{e}");
             }
         }
+        // Check 7: an automatic checkpoint truncates the WAL to empty.
+        if db.wal_stats().total_checkpoints > checkpoints {
+            checkpointed_frames += 1;
+            assert_eq!(
+                fs::metadata(&wal).unwrap().len(),
+                0,
+                "WAL not truncated by the checkpoint after frame {i}"
+            );
+        }
     }
     assert!(!accepted.is_empty(), "must admit frames under 8 MiB budget");
     assert!(refused > 0, "must refuse frames once 8 MiB budget is full");
+    // Check 7: the admitted frames (about 1.2 MiB of incompressible WAL each) pass the 4 MiB
+    // default checkpoint interval, so at least one automatic checkpoint ran and succeeded.
+    assert!(
+        db.wal_stats().total_checkpoints > opened_checkpoints,
+        "no automatic checkpoint ran for {} admitted frames",
+        accepted.len()
+    );
+    assert!(checkpointed_frames > 0);
+    assert!(db.wal_stats().last_error.is_none(), "{:?}", db.wal_stats().last_error);
+
+    // Check 3 at the frame cap: after refusals, a disengagement span either lands or leaves
+    // the span count and the WAL unchanged, and the live count equals the count after reopen.
+    let spans_before = db.stats().spans;
+    let wal_before = fs::metadata(&wal).unwrap().len();
+    let disengage = db.ingest_span(EdgeSpan {
+        span_id: "disengage_1".into(),
+        trace_id: "ep".into(),
+        name: "safety.disengagement".into(),
+        kind: "event".into(),
+        status: "error".into(),
+        timestamp_ms: 1,
+        ..Default::default()
+    });
+    assert_eq!(
+        db.stats().spans,
+        spans_before + usize::from(disengage.is_ok()),
+        "{disengage:?}"
+    );
+    if disengage.is_err() {
+        assert_eq!(fs::metadata(&wal).unwrap().len(), wal_before);
+    }
+    let live_spans = db.stats().spans;
     drop(db);
 
     let reopened = TrajectEdgeDb::open_persistent(&p).unwrap();
     assert_eq!(reopened.stats().frames, accepted.len());
+    assert_eq!(reopened.stats().spans, live_spans);
+    assert_eq!(
+        reopened.export_spans_ndjson().contains("\"disengage_1\""),
+        disengage.is_ok(),
+        "the reopened store must hold disengage_1 exactly when its ingest returned Ok"
+    );
     for (i, hash) in accepted {
         assert_eq!(reopened.get_frame(&hash).unwrap(), frame(i));
     }

@@ -2,8 +2,11 @@
 //! - PGwire SCRAM-SHA-256: one deny line per wrong password, one success line per login, and
 //!   exactly one `sql.query` line (real role, allow/deny) per statement, including
 //!   `DELETE FROM spans`, `PURGE TRACE`, `DROP GEO RESIDENCY POLICY`, `DELETE USER` and a
-//!   statement the role may not run. `DELETE USER` names the role in `gdpr.delete`.
-//! - ClickHouse native TCP over a real socket: the same per-statement outcome lines.
+//!   statement the role may not run. `DELETE USER` names the role in `gdpr.delete`, and
+//!   `CREATE ROLE` writes exactly one `rbac.change` line.
+//! - ClickHouse native TCP over a real socket: the same per-statement outcome lines, and exactly
+//!   one `auth.denied` line for a wrong key.
+//! - HTTP `POST /api/v1/query`: exactly one `sql.query` line per repro step-2 statement.
 //! - REST `DELETE /api/v1/traces/<id>` with OIDC JWTs: a `trace.purge` line naming the subject
 //!   for both the denied and the allowed purge.
 
@@ -509,6 +512,23 @@ fn req_http(
     handle_request(db, &req)
 }
 
+/// `POST /api/v1/query` with `{"query": sql}` as `bearer`.
+fn http_query(db: &TrajectDb, bearer: &str, sql: &str) -> HttpResponse {
+    let mut headers = HashMap::new();
+    headers.insert("authorization".into(), format!("Bearer {bearer}"));
+    headers.insert("content-type".into(), "application/json".into());
+    let mut body = BTreeMap::new();
+    body.insert("query".to_string(), JsonValue::String(sql.to_string()));
+    let req = HttpRequest {
+        method: "POST".into(),
+        path: "/api/v1/query".into(),
+        query: String::new(),
+        headers,
+        body: JsonValue::Object(body).to_canonical_string().into_bytes(),
+    };
+    handle_request(db, &req)
+}
+
 // ---------------------------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------------------------
@@ -572,6 +592,22 @@ fn pgwire_scram_logins_and_named_role_statements_write_one_outcome_line_each() {
     let gdpr = audit_rows(&db, "gdpr.delete");
     assert_eq!(gdpr.len(), 1, "{gdpr:?}");
     assert_eq!(gdpr[0].0, "sec206", "DELETE USER over psql must name the role, not \"admin\"");
+
+    // Acceptance 5 control: CREATE ROLE over psql still writes exactly one rbac.change line
+    // (next to its one sql.query line). `open_db` already wrote rbac.change lines, so count
+    // the delta.
+    let rbac_before = audit_rows(&db, "rbac.change").len();
+    let create_role = "CREATE ROLE probe206w";
+    assert_one_sql_line(&db, create_role, create_role, "sec206", "allow", || {
+        pg_query(&mut sec, create_role)
+            .unwrap_or_else(|e| panic!("`{create_role}` over psql failed: {e:?}"))
+    });
+    let rbac = audit_rows(&db, "rbac.change");
+    assert_eq!(
+        rbac[rbac_before..].to_vec(),
+        vec![row("sec206", "create_role:probe206w", "success")],
+        "CREATE ROLE over psql must write exactly one rbac.change line: {rbac:?}"
+    );
 
     // A statement the role may not run writes one deny line naming that role.
     let mut viewer =
@@ -639,6 +675,80 @@ fn clickhouse_native_socket_statements_write_one_outcome_line_each() {
 
     assert!(db.audit_logger().verify_chain().unwrap().valid);
     ch.stop();
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Acceptance 5 control: a wrong key over a real ClickHouse native socket is refused at Hello
+/// with code 516 and writes exactly one `auth.denied` line; the right key still logs in.
+#[test]
+fn clickhouse_native_socket_wrong_key_writes_one_auth_denied_line() {
+    let (dir, db) = open_db("ch_denied");
+    let ch = spawn_clickhouse_tcp_server("127.0.0.1:0", db.clone()).unwrap();
+    let port = ch.addr.port();
+
+    let before = audit_rows(&db, "auth.denied").len();
+    let (code, msg) = ch_tcp_query(port, "wrong-key-206w", "SELECT 1")
+        .expect_err("a wrong ClickHouse password must be refused");
+    assert_eq!(code, 516, "{msg}");
+    let denied = wait_for_rows(&db, "auth.denied", before + 1);
+    assert_eq!(
+        denied[before..].to_vec(),
+        vec![row("unknown", "invalid_credentials", "deny")],
+        "one wrong key over ClickHouse TCP must write exactly one auth.denied line"
+    );
+
+    // Positive control: the right key logs in and runs a query without another deny line.
+    ch_tcp_query(port, SEC_KEY, "SELECT 1")
+        .unwrap_or_else(|e| panic!("SELECT 1 over ClickHouse TCP with the right key failed: {e:?}"));
+    assert_eq!(audit_rows(&db, "auth.denied").len(), before + 1);
+
+    assert!(db.audit_logger().verify_chain().unwrap().valid);
+    ch.stop();
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Acceptance 5 control on HTTP: the repro step-2 statement set sent to `POST /api/v1/query`
+/// writes exactly one `sql.query` line per statement, naming the role, with no duplicate from
+/// the HTTP handler. Purge and geo-policy changes keep their own action lines.
+#[test]
+fn http_query_step2_statements_write_one_sql_query_line_each() {
+    let (dir, db) = open_db("http_step2");
+    let tid = TraceId::new_random();
+    let tid_hex = tid.to_hex();
+    ingest_probe_span(&db, tid);
+
+    let purge_sql = format!("PURGE TRACE '{tid_hex}'");
+    for (sql, prefix) in [
+        ("CREATE TABLE http206w (id Int64) ENGINE = MergeTree ORDER BY id", "CREATE TABLE http206w"),
+        ("INSERT INTO http206w VALUES (3)", "INSERT INTO http206w"),
+        ("DELETE FROM spans WHERE user_id = 'u206w'", "DELETE FROM spans"),
+        (purge_sql.as_str(), "PURGE TRACE"),
+        ("SET GEO RESIDENCY POLICY 'gamma206' REGION 'eu-west-1'", "SET GEO RESIDENCY POLICY"),
+        ("DROP GEO RESIDENCY POLICY 'gamma206'", "DROP GEO RESIDENCY POLICY"),
+        ("DROP TABLE http206w", "DROP TABLE http206w"),
+    ] {
+        let resp = assert_one_sql_line(&db, sql, prefix, "sec206", "allow", || {
+            http_query(&db, SEC_KEY, sql)
+        });
+        assert_eq!(
+            resp.status,
+            200,
+            "`{sql}` over HTTP: {}",
+            String::from_utf8_lossy(&resp.body)
+        );
+    }
+    assert_eq!(audit_rows(&db, "trace.purge"), vec![row("sec206", &tid_hex, "allow")]);
+    assert_eq!(
+        audit_rows(&db, "geo.residency.delete"),
+        vec![row("sec206", "gamma206", "allow")]
+    );
+    let geo_set = audit_rows(&db, "geo.residency.set");
+    assert_eq!(geo_set.len(), 1, "{geo_set:?}");
+    assert_eq!(geo_set[0].0, "sec206", "{geo_set:?}");
+
+    assert!(db.audit_logger().verify_chain().unwrap().valid);
     drop(db);
     let _ = std::fs::remove_dir_all(&dir);
 }

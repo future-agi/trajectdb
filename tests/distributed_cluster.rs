@@ -387,6 +387,145 @@ fn test_plus_trace_id_routes_and_replays_through_four_shard_coordinator() {
     let _ = fs::remove_dir_all(&base_dir);
 }
 
+/// TRA-354 on a single node: a literal '+' in a trace path segment names the '+' trace on every
+/// trace route (GET, /spans, /cache, /tree, DELETE, replay) and is never read as a space.
+#[test]
+fn test_plus_trace_id_single_node_get_spans_cache_delete() {
+    fn get_json(addr: &str, path: &str) -> (u16, JsonValue) {
+        let (st, body) = http_req(addr, "GET", path, &[]);
+        (st, json::parse(&body).unwrap_or(JsonValue::String(body)))
+    }
+    fn str_field(v: &JsonValue, key: &str) -> Option<String> {
+        v.get(key).and_then(|x| x.as_str()).map(String::from)
+    }
+    fn span_names(spans: Option<&JsonValue>) -> Vec<String> {
+        spans
+            .and_then(|s| s.as_array())
+            .map(|arr| arr.iter().filter_map(|s| str_field(s, "name")).collect())
+            .unwrap_or_default()
+    }
+    // (status, trace_id, root span name) of GET <path>/tree.
+    fn tree(addr: &str, path: &str) -> (u16, Option<String>, Option<String>) {
+        let (st, v) = get_json(addr, path);
+        let root = v
+            .get("roots")
+            .and_then(|r| r.as_array())
+            .and_then(|r| r.first())
+            .and_then(|r| r.get("span"))
+            .and_then(|s| str_field(s, "name"));
+        (st, str_field(&v, "trace_id"), root)
+    }
+    fn spawn_with(dir: &std::path::Path, spans: &[&str]) -> trajectdb::server::http::ServerHandle {
+        let db = TrajectDb::open(DbConfig::new(dir)).expect("open db");
+        let h = spawn_server(db, "127.0.0.1:0", 4).expect("spawn http");
+        let batch = format!("[{}]", spans.join(","));
+        let (st, resp) = http_req(&h.addr, "POST", "/api/v1/spans/batch", batch.as_bytes());
+        assert_eq!(st, 201, "batch ingest failed: {resp}");
+        h
+    }
+
+    const PLUS_SPAN: &str =
+        r#"{"trace_id":"checkout+retry-2026","span_id":"1111111111111111","name":"plus-run"}"#;
+    const SPACE_SPAN: &str =
+        r#"{"trace_id":"checkout retry-2026","span_id":"2222222222222222","name":"space-run"}"#;
+    const PLUS: &str = "/api/v1/traces/checkout+retry-2026";
+    let hex_id = "0123456789abcdef0123456789abcdef";
+    let hex_span =
+        format!(r#"{{"trace_id":"{hex_id}","span_id":"4444444444444444","name":"hex-run"}}"#);
+
+    let base_dir = std::env::temp_dir().join(format!(
+        "trajectdb_plus_tid_single_{}",
+        SpanId::new_random().to_hex()
+    ));
+    let _ = fs::remove_dir_all(&base_dir);
+
+    // Both traces of the ticket's repro on one fresh local server.
+    let server = spawn_with(&base_dir.join("both"), &[PLUS_SPAN, SPACE_SPAN, hex_span.as_str()]);
+    let addr = server.addr.clone();
+
+    // Check 1 and 7a: the literal '+' and %2B forms open the '+' trace's tree.
+    for path in [format!("{PLUS}/tree"), "/api/v1/traces/checkout%2Bretry-2026/tree".into()] {
+        let (st, tid, root) = tree(&addr, &path);
+        assert_eq!(st, 200, "{path}");
+        assert_eq!(tid.as_deref(), Some("checkout+retry-2026"), "{path}");
+        assert_eq!(root.as_deref(), Some("plus-run"), "{path}");
+    }
+    // Check 7b and 7c: %20 opens the space trace and a 32-hex trace ID still opens.
+    let (st, tid, root) = tree(&addr, "/api/v1/traces/checkout%20retry-2026/tree");
+    assert_eq!(st, 200);
+    assert_eq!(tid.as_deref(), Some("checkout retry-2026"));
+    assert_eq!(root.as_deref(), Some("space-run"));
+    let (st, _, root) = tree(&addr, &format!("/api/v1/traces/{hex_id}/tree"));
+    assert_eq!(st, 200);
+    assert_eq!(root.as_deref(), Some("hex-run"));
+
+    // Check 2: GET by ID, /spans and /cache resolve the literal '+' to the '+' trace.
+    let (st, v) = get_json(&addr, PLUS);
+    assert_eq!(st, 200, "{v:?}");
+    assert_eq!(str_field(&v, "trace_id").as_deref(), Some("checkout+retry-2026"));
+    assert_eq!(v.get("span_count").and_then(|x| x.as_i64()), Some(1), "{v:?}");
+    assert_eq!(span_names(v.get("spans")), ["plus-run"]);
+    let (st, v) = get_json(&addr, &format!("{PLUS}/spans"));
+    assert_eq!(st, 200, "{v:?}");
+    assert_eq!(span_names(Some(&v)), ["plus-run"]);
+    let spans = v.as_array().expect("/spans returns an array");
+    assert_eq!(str_field(&spans[0], "trace_id").as_deref(), Some("checkout+retry-2026"));
+    let (st, v) = get_json(&addr, &format!("{PLUS}/cache"));
+    assert_eq!(st, 200, "{v:?}");
+    assert!(v.get("turns_analyzed").is_some(), "{v:?}");
+
+    // Check 4: DELETE with a literal '+' purges the '+' trace and leaves the space trace.
+    let (st, body) = http_req(&addr, "DELETE", PLUS, &[]);
+    assert_eq!(st, 200, "DELETE {PLUS}: {body}");
+    let purged = json::parse(&body).unwrap();
+    assert_eq!(purged.get("spans_purged").and_then(|x| x.as_i64()), Some(1), "{body}");
+    let (st, v) = get_json(&addr, PLUS);
+    assert_eq!(st, 404, "the '+' trace must be gone: {v:?}");
+    let (st, v) = get_json(&addr, &format!("{PLUS}/cache"));
+    assert_eq!(st, 404, "the '+' trace must be gone: {v:?}");
+    let (st, v) = get_json(&addr, "/api/v1/traces/checkout%20retry-2026");
+    assert_eq!(st, 200, "{v:?}");
+    assert_eq!(str_field(&v, "trace_id").as_deref(), Some("checkout retry-2026"));
+    assert_eq!(v.get("span_count").and_then(|x| x.as_i64()), Some(1), "{v:?}");
+    assert_eq!(span_names(v.get("spans")), ["space-run"]);
+    drop(server);
+
+    // Check 3: a fresh data dir holding only the '+' trace. Reading '+' as a space would find
+    // no trace and return 404 on every route.
+    let server = spawn_with(&base_dir.join("plus_only"), &[PLUS_SPAN]);
+    let (st, tid, root) = tree(&server.addr, &format!("{PLUS}/tree"));
+    assert_eq!(st, 200);
+    assert_eq!(tid.as_deref(), Some("checkout+retry-2026"));
+    assert_eq!(root.as_deref(), Some("plus-run"));
+    let (st, v) = get_json(&server.addr, PLUS);
+    assert_eq!(st, 200, "{v:?}");
+    assert_eq!(span_names(v.get("spans")), ["plus-run"]);
+    for route in ["spans", "cache"] {
+        let (st, v) = get_json(&server.addr, &format!("{PLUS}/{route}"));
+        assert_eq!(st, 200, "{route}: {v:?}");
+    }
+    // Check 5: replay of the %2B and literal forms checkpoints the same span of the '+' trace.
+    // With no space trace stored, reading '+' as a space would give 404 instead.
+    let replay = |id: &str| -> (u16, Option<String>, Option<String>) {
+        let (st, body) = http_req(&server.addr, "POST", &format!("/api/v1/replay/{id}/1"), &[]);
+        let v = json::parse(&body).unwrap_or(JsonValue::String(body));
+        let cp = v.get("checkpoint");
+        (
+            st,
+            cp.and_then(|c| str_field(c, "trace_id")),
+            cp.and_then(|c| str_field(c, "span_id")),
+        )
+    };
+    let enc = replay("checkout%2Bretry-2026");
+    let lit = replay("checkout+retry-2026");
+    assert_eq!(enc.0, 200, "{enc:?}");
+    assert!(enc.1.is_some() && enc.2.is_some(), "{enc:?}");
+    assert_eq!(lit, enc);
+    drop(server);
+
+    let _ = fs::remove_dir_all(&base_dir);
+}
+
 #[test]
 fn test_live_zero_downtime_online_shard_rebalance() {
     let base_dir = std::env::temp_dir().join(format!(

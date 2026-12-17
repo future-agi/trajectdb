@@ -712,3 +712,129 @@ fn test_live_pg_rename_buffered_batch_race_and_legacy_checkpoint_upgrade() {
     );
     let _ = fs::remove_dir_all(&dir);
 }
+
+/// TRA-94: when the post-rename `Relation` arrives while the same in-flight transaction has
+/// already spilled rows for that table to disk, those rows carry the old column name and cannot be
+/// rewritten. The mirror must stop with the explicit spilled-rows error before the destination
+/// column is renamed, and nothing from that transaction may be applied.
+#[test]
+fn test_tra94_live_pg_rename_refused_when_same_tx_rows_spilled() {
+    let dir = temp_dir("spill_refusal");
+    let Some(pg) = LivePostgresGuard::try_spawn(&dir) else {
+        eprintln!("SKIPPING tra94 (spill_refusal): local postgres unavailable");
+        let _ = fs::remove_dir_all(&dir);
+        return;
+    };
+
+    pg.exec_sql(
+        r#"
+        CREATE TABLE rs_spill(id int PRIMARY KEY, a int, n int);
+        INSERT INTO rs_spill SELECT g, g * 10, 0 FROM generate_series(1, 20) g;
+        CREATE PUBLICATION p_tra94_spill FOR TABLE rs_spill;
+        "#,
+    );
+
+    let db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("tdb"))).unwrap());
+    let sink = Arc::new(LocalTrajectDbSink::new(Arc::clone(&db)));
+    let ck_path = dir.join("slot_tra94_spill.pgcd");
+    let mut cfg = make_mirror_cfg(
+        &pg,
+        "slot_tra94_spill",
+        "p_tra94_spill",
+        &ck_path,
+        &["public.rs_spill"],
+        Duration::from_millis(50),
+    );
+    // Every buffered op of a transaction spills to disk.
+    cfg.tx_spill_threshold_bytes = Some(1);
+
+    let runner = Arc::new(PgMirrorRunner::new(cfg, sink).unwrap());
+    let metrics = runner.metrics();
+    let sd = Arc::new(AtomicBool::new(false));
+    let r = Arc::clone(&runner);
+    let s = Arc::clone(&sd);
+    let h = thread::spawn(move || r.run_until_shutdown(s));
+    wait_until(Duration::from_secs(20), "initial snapshot complete", || {
+        metrics.snapshot_complete.load(Ordering::Acquire)
+    });
+
+    // A pre-rename transaction, so this session has already sent the `(id, a, n)` Relation.
+    let tx0 = metrics.tx_committed_total.load(Ordering::Acquire);
+    pg.exec_sql("UPDATE rs_spill SET n = 0 WHERE id = 1;");
+    wait_until(Duration::from_secs(15), "pre-rename transaction mirrored", || {
+        metrics.tx_committed_total.load(Ordering::Acquire) > tx0
+    });
+    let spills_before = metrics.tx_spills_total.load(Ordering::Acquire);
+
+    // DML before the ALTER spills; the DML after it makes pgoutput send the `(id, b, n)` Relation
+    // inside the same transaction, while the spilled rows are still in flight.
+    pg.exec_sql(
+        "BEGIN; \
+         UPDATE rs_spill SET n = 1 WHERE id <= 5; \
+         ALTER TABLE rs_spill RENAME COLUMN a TO b; \
+         UPDATE rs_spill SET n = 2 WHERE id <= 5; \
+         COMMIT;",
+    );
+
+    wait_until(
+        Duration::from_secs(30),
+        "mirror stops on the rename over spilled rows",
+        || h.is_finished(),
+    );
+    let err = h
+        .join()
+        .unwrap()
+        .expect_err("a rename over spilled rows must stop the mirror with an error");
+    let msg = err.to_string();
+    assert!(msg.contains("RENAME COLUMN"), "unexpected error: {msg}");
+    assert!(msg.contains("public.rs_spill"), "unexpected error: {msg}");
+    assert!(msg.contains("spilled rows"), "unexpected error: {msg}");
+    assert!(msg.contains("NOT renamed"), "unexpected error: {msg}");
+    assert!(
+        metrics.tx_spills_total.load(Ordering::Acquire) > spills_before,
+        "the renaming transaction must have spilled to disk"
+    );
+
+    // The destination column was not renamed and keeps every pre-rename value.
+    let desc = db
+        .query("DESCRIBE TABLE rs_spill")
+        .expect("DESCRIBE rs_spill");
+    let col_names: Vec<String> = desc
+        .rows
+        .iter()
+        .map(|r| r[0].as_str().unwrap_or("").to_string())
+        .collect();
+    assert!(
+        col_names.iter().any(|c| c == "a"),
+        "destination column `a` must still exist: {col_names:?}"
+    );
+    assert!(
+        !col_names.iter().any(|c| c == "b"),
+        "destination must not have a column `b`: {col_names:?}"
+    );
+    let rows = db
+        .query("SELECT `id`, `a`, `n` FROM `rs_spill` FINAL")
+        .unwrap();
+    assert_eq!(rows.rows.len(), 20);
+    for row in &rows.rows {
+        let id = row[0].as_i64().unwrap();
+        assert_eq!(row[1].as_i64(), Some(id * 10), "rs_spill.a mismatch for id={id}");
+        assert_eq!(
+            row[2].as_i64(),
+            Some(0),
+            "no op of the refused transaction may be applied (id={id})"
+        );
+    }
+
+    // The checkpoint still tracks the old column name.
+    let ck = PgMirrorCheckpoint::load(&ck_path, None, None)
+        .unwrap()
+        .expect("checkpoint exists");
+    let meta = ck
+        .tables
+        .get("public.rs_spill")
+        .expect("public.rs_spill tracked in checkpoint");
+    assert!(meta.columns.iter().any(|(c, _, _)| c == "a"));
+    assert!(!meta.columns.iter().any(|(c, _, _)| c == "b"));
+    let _ = fs::remove_dir_all(&dir);
+}

@@ -52,13 +52,16 @@ fn tra210_validator_classifies_from_ast_not_text() {
 
 #[test]
 fn tra210_tableless_subqueries_and_show_variants_route_from_ast() {
-    // A tableless (or system-table) SELECT whose subquery reads a sharded table must never be
-    // answered by shard 0 alone, and it cannot be merged across shards either: refuse it.
+    // A tableless (or system-table) SELECT whose subquery or JOIN reads a sharded table must
+    // never be answered by shard 0 alone, and it cannot be merged across shards either: refuse it.
     for sql in [
         "SELECT (SELECT count() FROM spans)",
         "SELECT 1 WHERE EXISTS (SELECT 1 FROM spans)",
         "SELECT 1 WHERE 1 IN (SELECT 1 FROM spans)",
         "SELECT name FROM system.tables WHERE name IN (SELECT name FROM spans)",
+        "SELECT t.name FROM system.tables t JOIN spans s ON t.name = s.name",
+        "SELECT t.name FROM system.tables t LEFT JOIN (SELECT name FROM spans) s ON t.name = s.name",
+        "SELECT a.dummy FROM system.one a JOIN system.one b ON a.dummy IN (SELECT 0 FROM spans)",
     ] {
         let kind = validate_coordinator_multi_shard_sql(sql);
         assert!(
@@ -69,6 +72,37 @@ fn tra210_tableless_subqueries_and_show_variants_route_from_ast() {
         assert!(
             !err.starts_with("SQL parse error"),
             "`{sql}` must be refused by the planner, not the parser: {err}"
+        );
+        assert!(
+            err.contains("tableless or system-table SELECT"),
+            "`{sql}` must get the node-metadata refusal, got: {err}"
+        );
+    }
+
+    // A `system.*` SELECT with a CTE or set operation that can read a sharded table is never
+    // single-shard metadata either (a top-level UNION parses as a separate set-op statement).
+    for sql in [
+        "WITH c AS (SELECT name FROM spans) SELECT name FROM system.tables",
+        "SELECT name FROM system.tables UNION ALL SELECT name FROM spans",
+        "SELECT a.dummy FROM system.one a JOIN (SELECT dummy FROM system.one UNION ALL SELECT 0 FROM spans) b ON a.dummy = b.dummy",
+    ] {
+        assert_ne!(
+            validate_coordinator_multi_shard_sql(sql),
+            Ok(CoordinatorQueryPlanKind::SingleShardMetadata),
+            "`{sql}` can read a sharded table and must not be single-shard metadata"
+        );
+    }
+
+    // JOINs that read only node-local metadata still go to one shard.
+    for sql in [
+        "SELECT name FROM system.tables",
+        "SELECT a.dummy FROM system.one a JOIN system.one b USING (dummy)",
+        "SELECT a.dummy FROM system.one a JOIN (SELECT dummy FROM system.one) b ON a.dummy = b.dummy",
+    ] {
+        assert_eq!(
+            validate_coordinator_multi_shard_sql(sql),
+            Ok(CoordinatorQueryPlanKind::SingleShardMetadata),
+            "`{sql}` reads only node-local metadata and must stay single-shard"
         );
     }
 
@@ -115,13 +149,22 @@ fn tra210_tableless_subqueries_and_show_variants_route_from_ast() {
     );
 
     // SHOWs that aggregate sharded data cannot be answered by one shard: refused, not truncated.
-    for sql in [
-        "SHOW LINEAGE",
-        "SHOW TIMELINE '0123456789abcdef0123456789abcdef'",
-        "SHOW TRAINING STREAM STATS",
+    // The refusal must be the sharded-SHOW one, not the generic non-SELECT error.
+    for (sql, show) in [
+        ("SHOW LINEAGE", "SHOW LINEAGE"),
+        (
+            "SHOW TIMELINE '0123456789abcdef0123456789abcdef'",
+            "SHOW TIMELINE",
+        ),
+        ("SHOW TRAINING STREAM STATS", "SHOW TRAINING STREAM STATS"),
     ] {
         let kind = validate_coordinator_multi_shard_sql(sql);
         assert!(kind.is_err(), "`{sql}` must be refused on a multi-shard coordinator, got {kind:?}");
+        let err = kind.unwrap_err();
+        assert!(
+            err.starts_with(show) && err.contains("split across shards"),
+            "`{sql}` must be refused as a SHOW over sharded data, got: {err}"
+        );
     }
 }
 
@@ -204,6 +247,33 @@ fn tra210_multiline_from_scatters_to_all_shards_and_cli_file_works() {
     let (st, resp) = http_request(&coord, "POST", "/api/v1/query", r#"{"query":"SHOW TABLES"}"#);
     assert_eq!(st, 200, "SHOW TABLES: {resp}");
     assert_eq!(json_field_u64(&resp, "shards_queried"), Some(1));
+
+    // Replicated-catalog and per-node SHOWs are answered by one shard on the live path, not 400.
+    for sql in ["SHOW ROLLUP VIEWS", "SHOW PROCESSES"] {
+        let body = format!(
+            r#"{{"query":{}}}"#,
+            trajectdb::codec::json::JsonValue::String(sql.into()).to_canonical_string()
+        );
+        let (st, resp) = http_request(&coord, "POST", "/api/v1/query", &body);
+        assert_eq!(st, 200, "{sql} must be answered by one shard: {resp}");
+        assert_eq!(json_field_u64(&resp, "shards_queried"), Some(1), "{sql}: {resp}");
+    }
+
+    // A tableless or system-table SELECT that reads `spans` through a subquery or JOIN, and a
+    // SHOW over sharded trace data, are refused with 400 instead of shard 0's partial answer.
+    for sql in [
+        "SELECT (SELECT count() FROM spans)",
+        "SELECT (SELECT count() FROM spans) AS c",
+        "SELECT t.name FROM system.tables t JOIN spans s ON t.name = s.name",
+        "SHOW LINEAGE",
+    ] {
+        let body = format!(
+            r#"{{"query":{}}}"#,
+            trajectdb::codec::json::JsonValue::String(sql.into()).to_canonical_string()
+        );
+        let (st, resp) = http_request(&coord, "POST", "/api/v1/query", &body);
+        assert_eq!(st, 400, "{sql} must be refused on a two-shard coordinator: {resp}");
+    }
 
     let _ = std::fs::remove_dir_all(&dir);
 }

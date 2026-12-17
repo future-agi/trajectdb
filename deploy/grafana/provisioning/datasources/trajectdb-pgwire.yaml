@@ -1,7 +1,14 @@
-# Grafana Datasource Provisioning for TrajectDB Enterprise (v0.7)
+# Grafana Datasource Provisioning for TrajectDB
 # Drop into /etc/grafana/provisioning/datasources/ to auto-connect Grafana to
 # TrajectDB's PostgreSQL Wire Protocol v3.0 (:5432, TLS 1.3 + SCRAM-SHA-256)
 # and Prometheus /metrics endpoint (:8081).
+#
+# The PGwire default targets the coordinator Service of a Helm release named `trajectdb` in the
+# `trajectdb` namespace (`<release>.<namespace>.svc.cluster.local`). Install the chart with
+# `pgwire.enabled=true` so the coordinator listens on 5432. The coordinator queries every shard.
+# Do not point Grafana at a shard pod or the headless shard Service: a shard holds only part of
+# the data, requires a mesh client certificate when TLS is on, and the chart's default
+# NetworkPolicy admits only coordinator pods to the shard PGwire port.
 apiVersion: 1
 
 datasources:
@@ -11,7 +18,7 @@ datasources:
     access: proxy
     isDefault: true
     editable: true
-    url: ${TRAJECTDB_PGWIRE_ADDR:-trajectdb-shards.trajectdb.svc.cluster.local:5432}
+    url: ${TRAJECTDB_PGWIRE_ADDR:-trajectdb.trajectdb.svc.cluster.local:5432}
     user: ${TRAJECTDB_PG_USER:-analyst}
     database: ${TRAJECTDB_PG_DATABASE:-trajectdb}
     jsonData:

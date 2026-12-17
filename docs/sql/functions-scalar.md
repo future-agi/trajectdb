@@ -1,6 +1,6 @@
 # Scalar Functions Reference
 
-Function names are case-insensitive. An unknown function raises `unknown SQL function`. See the [generated validator index](function-index.md) and [porting guide](../reference/sql-differences.md) for aliases and behavior that differs from other systems.
+TrajectDB validates every SQL function name at query planning time: calling an unrecognized function raises a hard execution error (`unknown SQL function '...'`) rather than silently returning `NULL`. All function names are matched **case-insensitively** (`toStartOfHour` and `TOSTARTOFHOUR` are identical). See the [generated validator index](function-index.md) and [porting guide](../reference/sql-differences.md) for aliases and behavior that differs from other systems.
 
 ---
 
@@ -37,15 +37,23 @@ Function names are case-insensitive. An unknown function raises `unknown SQL fun
 
 ### Pattern Operators (`LIKE` / `ILIKE`)
 
-Use `s [NOT] LIKE pattern` for case-sensitive matching, or `ILIKE` to ignore case. The wildcard `%` matches any sequence of characters and `_` matches one character.
+- `s [NOT] LIKE pattern [ESCAPE 'c']`: Case-sensitive wildcard matching (`%` matches 0+ characters, `_` matches 1 character). Evaluated via dictionary-once optimization on dictionary-encoded columns.
+- `s [NOT] ILIKE pattern [ESCAPE 'c']`: Case-insensitive wildcard matching; literal substrings $\ge 3$ bytes push down automatically into trigram Blooms and `.tidx` FST.
 
-Standard SQL endpoints, including PGwire, treat a backslash literally (`\`), whereas the ClickHouse dialect uses backslash as the LIKE escape after decoding the string literal. A cluster coordinator applies the same dialect rule to the outer query of `SELECT ... FROM (subquery)`. On the edge engine, use `ILIKE` for case-insensitive matching.
+Standard SQL endpoints, including PGwire, treat a backslash literally (`\`), whereas the ClickHouse dialect uses backslash as the LIKE escape after decoding the string literal. A cluster coordinator applies the same dialect rule to the outer query of `SELECT ... FROM (subquery)`.
 
-Add `ESCAPE '<c>'` after the pattern to choose an escape character. `s LIKE '100#%' ESCAPE '#'` matches only the literal `100%`, and `s LIKE 'a#_b' ESCAPE '#'` matches `a_b` but not `axb`. `NOT LIKE`, `ILIKE` and `NOT ILIKE` accept the same clause. The escape string must be empty (no escape character) or a single character; a longer string is an error. PGwire catalog queries (for example `pg_catalog.pg_class` filters) accept the same `ESCAPE` clause, but there a longer escape string matches no rows instead of raising an error. The edge engine does not support `ESCAPE`.
+Add `ESCAPE '<c>'` after the pattern to choose an escape character. The escape makes the next character literal: `s LIKE '100#%' ESCAPE '#'` matches only the literal `100%`, `s LIKE 'a#_b' ESCAPE '#'` matches `a_b` but not `axb`, and `##` matches one `#`. `NOT LIKE`, `ILIKE` and `NOT ILIKE` accept the same clause. The escape is found before `ILIKE` ignores letter case, so `ILIKE 'AX_B' ESCAPE 'X'` matches `a_b`. The escape string must be empty (no escape character) or a single character; a longer string is an error. An explicit escape applies in either dialect, including on a cluster coordinator. PGwire catalog queries (for example `pg_catalog.pg_class` filters) accept the same `ESCAPE` clause, but there a longer escape string matches no rows instead of raising an error.
+
+On the edge engine the only pattern predicate is `column LIKE 'pattern'` in `WHERE`, and that `LIKE` already ignores ASCII letter case and treats a backslash literally. It has no `ILIKE` or `NOT LIKE`, which fail to parse with `expected comparison operator in WHERE`, and no `ESCAPE` clause.
 
 <!-- test -->
 ```sql
 SELECT 'trajectdb' LIKE 'traject%', 'a_b' ILIKE 'A_B';
+```
+
+<!-- test -->
+```sql
+SELECT '100%' LIKE '100#%' ESCAPE '#', 'a_b' ILIKE 'A#_B' ESCAPE '#';
 ```
 
 ### Example
@@ -69,7 +77,7 @@ LIMIT 20;
 
 ## Regular Expression Functions & Operators (ReDoS-Proof NFA)
 
-The regular expression engine uses a Thompson automaton (`src/query/regex.rs`). Invalid or unsupported regex patterns fail closed with an `InvalidArgument` query error across scalar, aggregate/`HAVING`, `arrayExists(..., tokens(...))`, and `DELETE`/`UPDATE` `WHERE` evaluation (rather than silently degrading to `NULL`, `false`, `''`, or unchanged text).
+All regular expressions compile to a pure-Rust **Thompson NFA** (`src/query/regex.rs`) with guaranteed $O(N \cdot M)$ linear-time execution — completely immune to catastrophic backtracking (ReDoS). Invalid regex patterns fail fast with a clear query error: invalid or unsupported patterns fail closed with `InvalidArgument` across scalar, aggregate/`HAVING`, `arrayExists(..., tokens(...))`, and `DELETE`/`UPDATE` `WHERE` evaluation (rather than silently degrading to `NULL`, `false`, `''`, or unchanged text).
 
 **Supported regex subset:** literals, `.`, `^`, `$`, `\A`, `\z`, `|`, `(...)`, `(?:...)`, quantifiers (`*`, `+`, `?`, `{m}`, `{m,}`, `{m,n}`), character classes (`[...]`, `[^...]`, ranges `a-z`), character-class shorthands outside `[...]` (`\d`, `\D`, `\w`, `\W`, `\s`, `\S`), whitespace/hex escapes (`\n`, `\t`, `\r`, `\xHH`, `\x{...}`), and escaped punctuation (e.g. `\.`, `\\`, `\(`, `\$`). **Unsupported escapes** — including word boundaries (`\b`, `\B`), Unicode property classes (`\p{...}`, `\P{...}`), backreferences (`\1`–`\9`), and alphanumeric escapes inside `[...]` other than `\n`/`\t`/`\r`/`\xHH`/`\x{...}` (such as `[\d]`) — are **rejected with an `InvalidArgument` error** rather than matching literal characters.
 
@@ -85,6 +93,8 @@ The regular expression engine uses a Thompson automaton (`src/query/regex.rs`). 
 | **`extractAll`** | `extractAll(str, pattern)` | `Array(String)` | Extracts all non-overlapping matches (first capture group or full match) of `pattern` in `str`. |
 | **`countMatches`** | `countMatches(str, pattern)` | `Int64` | Counts non-overlapping regex matches of `pattern` in `str`. |
 | **`regexp_replace`** / **`replaceRegexpAll`** | `regexp_replace(str, pattern, repl [, flags])` | `String` | Replaces regex matches (`regexp_replace` replaces first unless `'g'` flag; `replaceRegexpAll` replaces all). |
+
+`extractAll` and `countMatches` skip an empty match that starts where the previous match ended, as the Rust `regex` crate's `captures_iter` does. Other empty matches still count. For example, `extractAll('aaa-b', '(a*)')` returns `['aaa', '', '']` and `countMatches('aaa-b', '(a*)')` returns `3`. A statement applied from a replicated log keeps the earlier behaviour, which also counts that empty match, so an entry committed by an earlier build stores the same value on every replica.
 
 !!! tip "Automatic Index Pushdown for Regex"
     The query planner extracts mandatory literal substrings from the regex AST and pushes them down into `.tseg` trigram Blooms and the `.tidx` FST index so non-matching segments are skipped completely before running the NFA.
@@ -135,7 +145,7 @@ TrajectDB queries both JSON strings (`output_text`, `tool_args`, `tool_result`),
 | Syntax | Equivalent Meaning |
 | :--- | :--- |
 | `attributes->'tenant.region'` / `attributes->>'tenant.region'` | Direct-seek lookup into shredded `SA02` typed subcolumn (or `TB64` overflow tail). |
-| `attrs_string['k']`, `attrs_number['k']`, `attrs_bool['k']`, `attributes['k']` | On built-in spans and traces these lookups use `attributes->'k'`. A missing key returns `NULL`. The reported value type is `Nullable(String)`. |
+| `attrs_string['k']`, `attrs_number['k']`, `attrs_bool['k']`, `attributes['k']` | ClickHouse map subscript shorthand normalized to shredded `attributes->'k'` on built-in spans and traces. A missing key returns `NULL`. The reported value type is `Nullable(String)`. |
 | `col->'nested'->'items'->0` | Chained nested JSON object/array traversal. |
 | `payload.items.0.name` | ClickHouse `JSON`/`Dynamic` dot-path navigation with 0-based array indexing on custom tables. |
 | `col.path.sub.:Type` | ClickHouse 25.x typed JSON dot-path extraction with explicit target cast (e.g., `attributes_extra.gen_ai.request.model.:String`, `resource_attrs.service.name.:String`). |
@@ -204,7 +214,9 @@ SELECT 5 / 2 AS quotient, 7 / 0 AS bad, 9223372036854775807 + 1 AS overflow;
 | **`ceil`** | `ceiling` | `ceil(x)` | `Nullable(Float64)` | Smallest integer value $\ge x$. |
 | **`floor`** | — | `floor(x)` | `Nullable(Float64)` | Largest integer value $\le x$. |
 | **`sqrt`** | — | `sqrt(x)` | `Nullable(Float64)` | Square root (`NULL` if $x < 0$). |
-| **`ln`** | — | `ln(x)` | `Nullable(Float64)` | Natural logarithm $\ln(x)$ (`NULL` if $x \le 0$). |
+| **`ln`** | `log` | `ln(x)` | `Nullable(Float64)` | Natural logarithm $\ln(x)$ (`NULL` if $x \le 0$). As in ClickHouse, `log(x)` is the natural logarithm. |
+| **`exp`** | — | `exp(x)` | `Nullable(Float64)` | $e^x$. A non-finite result is `NULL`. |
+| **`log2`** | — | `log2(x)` | `Nullable(Float64)` | Base-2 logarithm (`NULL` if $x \le 0$). |
 | **`log10`** | — | `log10(x)` | `Nullable(Float64)` | Base-10 logarithm (`NULL` if $x \le 0$). |
 | **`pow`** | `power` | `pow(a, b)` | `Nullable(Float64)` | Raises `a` to the power `b` (`NULL` if non-finite). |
 | **`greatest`** | — | `greatest(a, b, ...)` | Same as input | Maximum non-`NULL` argument using total ordering. |
@@ -237,7 +249,7 @@ ORDER BY bucket ASC;
 
 ## Date, Time & Interval Functions
 
-TrajectDB stores core span timestamps (`start_ns`, `end_ns`) and `DateTime64(9)` custom-table columns as **Unix epoch nanoseconds (`Int64`)** (never rescaled). For untyped integers passed to `DATE_TRUNC` and `EXTRACT`, `0 < abs(v) < 1e10` scales as Unix seconds, `1e10 <= abs(v) < 1e13` scales as Unix milliseconds, and `abs(v) >= 1e13` (including near-epoch `±5e15` ns) is treated as raw Unix nanoseconds (use `fromUnixTimestamp64Micro` for explicit microsecond inputs). ISO-8601 strings (`YYYY-MM-DD[T| ]HH:MM:SS[.frac][Z|±HH:MM]`) are also accepted.
+TrajectDB stores core span timestamps (`start_ns`, `end_ns`) and `DateTime64(9)` custom-table columns as **Unix epoch nanoseconds (`Int64`)** (never rescaled). Timestamp parsing and conversion helpers such as `toDateTime` and `toDateTime64` accept epoch seconds/milliseconds/microseconds/nanoseconds as well as ISO-8601 strings (`YYYY-MM-DD[T| ]HH:MM:SS[.frac][Z|±HH:MM]`). For untyped integers passed to `DATE_TRUNC` and `EXTRACT`, `0 < abs(v) < 1e10` scales as Unix seconds, `1e10 <= abs(v) < 1e13` scales as Unix milliseconds, and `abs(v) >= 1e13` (including near-epoch `±5e15` ns) is treated as raw Unix nanoseconds (use `fromUnixTimestamp64Micro` for explicit microsecond inputs). ISO-8601 strings are also accepted.
 
 As in ClickHouse, `toDate`, `toStartOfYear`, `toStartOfQuarter`, and `dateAdd`/`date_add` with a whole-day unit (day, week, month, quarter or year) on a `Date` argument are declared as `Date` result columns, so ClickHouse Native clients (TCP and HTTP `FORMAT Native`) receive calendar dates. `dateAdd` with a smaller unit is declared `DateTime64(9)`. Text formats such as `TabSeparated` and `JSON` print the epoch-nanosecond value listed in the table.
 
@@ -245,7 +257,7 @@ As in ClickHouse, `toDate`, `toStartOfYear`, `toStartOfQuarter`, and `dateAdd`/`
 | :--- | :--- | :--- | :--- | :--- |
 | **`now`** | — | `now()` | `Int64` | Current UTC timestamp in Unix epoch nanoseconds. |
 | **`now64`** | — | `now64([precision])` | `Int64` | Current UTC timestamp in epoch nanoseconds truncated to `precision` fractional digits (`0..=9`, default `9`). |
-| **`INTERVAL`** | — | `INTERVAL <n> <unit>` | `Int64` for fixed durations | Units from nanoseconds through weeks represent fixed durations. With a date or timestamp, an integer number of months, quarters or years shifts the UTC calendar date, clamps to the last valid day of the destination month and preserves the time and nanoseconds. Calendar intervals require a date or timestamp operand. |
+| **`INTERVAL`** | — | `INTERVAL <n> <unit>` | `Int64` for fixed durations | Duration in nanoseconds for fixed units. Units: `nanosecond`/`ns`, `microsecond`/`us`, `millisecond`/`ms`, `second`/`s`, `minute`/`min`, `hour`/`h`, `day`/`d`, `week`/`wk`, `month`, `quarter`, `year`. Units from nanoseconds through weeks represent fixed durations. With a date or timestamp, an integer number of months, quarters or years shifts the UTC calendar date, clamps to the last valid day of the destination month and preserves the time and nanoseconds. Calendar intervals require a date or timestamp operand. A fractional count or multiplier (`INTERVAL 1.5 HOUR`, `1.5 * INTERVAL 1 HOUR`) scales a fixed duration to the nearest nanosecond; on a month, quarter or year interval it returns an error. A NULL count returns NULL. Fixed durations also return NULL for nonnumeric counts. While a replicated or Multi-Raft log entry is applied, a fractional multiplier keeps the earlier whole-number scaling and a NULL or nonnumeric count keeps the earlier one-unit count, so committed statements evaluate as they did when they were committed. Statements run as migrations (the startup migrations directory and the admin migrations endpoint) use the same apply path, so they also keep this earlier scaling and count. |
 | **`toStartOfInterval`** | — | `toStartOfInterval(ts, INTERVAL n UNIT)` | `Nullable(Int64)` | Floors `ts` to an arbitrary interval boundary (exact UTC calendar math for `month`, `quarter` and `year`). Supported inside incremental Materialized Views. |
 | **`toStartOfSecond`** | — | `toStartOfSecond(ts_ns)` | `Nullable(Int64)` | Floors `ts_ns` to whole second. |
 | **`toStartOfMinute`** | — | `toStartOfMinute(ts_ns)` | `Nullable(Int64)` | Floors `ts_ns` to 1-minute boundary. |
@@ -254,11 +266,16 @@ As in ClickHouse, `toDate`, `toStartOfYear`, `toStartOfQuarter`, and `dateAdd`/`
 | **`toStartOfFifteenMinutes`** | — | `toStartOfFifteenMinutes(ts_ns)` | `Nullable(Int64)` | Floors `ts_ns` to 15-minute boundary. |
 | **`toStartOfHour`** | — | `toStartOfHour(ts_ns)` | `Nullable(Int64)` | Floors `ts_ns` to 1-hour boundary. |
 | **`toStartOfDay`** | `toDate` | `toStartOfDay(ts_ns)` | `Nullable(Int64)` | Floors `ts_ns` to UTC midnight. |
-| **`toStartOfWeek`** | — | `toStartOfWeek(ts_ns [, mode])` | `Nullable(Int64)` | Returns midnight UTC on Sunday by default. The mode must be a constant integer from 0 to 9. Even modes start on Sunday and odd modes start on Monday. A time-zone argument raises an error. |
+| **`toStartOfWeek`** | — | `toStartOfWeek(ts_ns [, mode])` | `Nullable(Int64)` | Floors `ts_ns` to start of week. Returns midnight UTC on Sunday by default. The mode must be a constant integer from 0 to 9. Even modes start on Sunday and odd modes start on Monday. A time-zone argument raises an error. |
 | **`toMonday`** | — | `toMonday(ts_ns)` | `Nullable(Int64)` | Floors `ts_ns` to UTC Monday midnight of its ISO week. |
 | **`toLastDayOfWeek`** | — | `toLastDayOfWeek(ts_ns [, mode])` | `Nullable(Int64)` | Returns midnight UTC on Saturday by default. Even modes end on Saturday and odd modes end on Sunday. As with `toStartOfWeek`, modes must be constant integers from 0 to 9 and time-zone arguments raise an error. |
 | **`toIntervalSecond`** / **`toIntervalMinute`** / **`toIntervalHour`** / **`toIntervalDay`** | — | `toIntervalMinute(n)` | `Nullable(Int64)` | Converts scalar count `n` into a nanosecond duration interval (`n * unit_ns`). |
 | **`toStartOfMonth`** | — | `toStartOfMonth(ts_ns)` | `Nullable(Int64)` | Floors `ts_ns` to UTC 1st day of the month (`00:00:00`). |
+| **`toStartOfQuarter`** / **`toStartOfYear`** | — | `toStartOfQuarter(ts)`, `toStartOfYear(ts)` | `Nullable(Int64)` | UTC midnight on the first day of the quarter or year, in epoch nanoseconds. Declared `Date` for a `Date` argument and `DateTime64(9)` otherwise. |
+| **`toYear`** | — | `toYear(ts)` | `Nullable(Int64)` | UTC calendar year. |
+| **`toMonth`** / **`toDayOfMonth`** | — | `toMonth(ts)`, `toDayOfMonth(ts)` | `Nullable(Int64)` | UTC month (`1` to `12`) or day of the month (`1` to `31`). |
+| **`toDayOfWeek`** | — | `toDayOfWeek(ts)` | `Nullable(Int64)` | UTC weekday from Monday `1` to Sunday `7`, the ClickHouse default mode. Other modes are not implemented: a mode argument does not change the result. |
+| **`dateAdd`** | `date_add` | `dateAdd(unit, n, ts)` | `Nullable(Int64)` | Adds `n` units to `ts` in UTC. Write the unit as a keyword (`day`) or a string (`'day'`). It accepts the `INTERVAL` units. Month, quarter and year steps clamp to the last valid day of the destination month. An unknown unit raises an error. Declared `Date` for a whole-day unit on a `Date` argument and `DateTime64(9)` otherwise. |
 | **`toRelativeDayNum`** | — | `toRelativeDayNum(ts_ns)` | `Nullable(Int64)` | Number of days since the Unix epoch (`1970-01-01`). |
 | **`toYYYYMM`** | — | `toYYYYMM(ts_ns)` | `Nullable(Int64)` | Encodes UTC year and month as `YYYYMM` integer (e.g., `202612`). |
 | **`toYYYYMMDD`** | — | `toYYYYMMDD(ts_ns)` | `Nullable(Int64)` | Encodes UTC date as `YYYYMMDD` integer (e.g., `20261202`). |
@@ -272,10 +289,10 @@ As in ClickHouse, `toDate`, `toStartOfYear`, `toStartOfQuarter`, and `dateAdd`/`
 | **`addSeconds`** / **`subtractSeconds`** | — | `addSeconds(ts, n)`, `subtractSeconds(ts, n)` | `Nullable(Int64)` | Adds or subtracts `n` seconds from `ts`. |
 | **`addMilliseconds`** / **`subtractMilliseconds`** | — | `addMilliseconds(ts, n)`, `subtractMilliseconds(ts, n)` | `Nullable(Int64)` | Adds or subtracts `n` milliseconds from `ts`. |
 | **`addMicroseconds`** / **`subtractMicroseconds`** | — | `addMicroseconds(ts, n)`, `subtractMicroseconds(ts, n)` | `Nullable(Int64)` | Adds or subtracts `n` microseconds from `ts`. |
-| **`date_trunc`** | — | `date_trunc(unit, ts_ns)` | `Nullable(Int64)` | Calendar-exact UTC truncation across `'year'`, `'quarter'`, `'month'`, `'week'` (ISO Monday), `'day'`, `'hour'`, `'minute'`, `'second'`, `'millisecond'`, `'microsecond'` (plus plural/short aliases and `'5minute'`/`'10minute'`/`'15minute'`). Unknown units fail closed with `InvalidArgument` (including on 0-row tables). `DateTime64(9)` and `start_ns`/`end_ns`/`created_ns`/`timestamp_ns` are always raw Unix ns; untyped integers scale `0 < abs(v) < 1e10` as Unix seconds, `1e10 <= abs(v) < 1e13` as Unix milliseconds, and `abs(v) >= 1e13` as raw Unix ns (matching `EXTRACT`). |
+| **`date_trunc`** | — | `date_trunc(unit, ts_ns)` | `Nullable(Int64)` | PostgreSQL-style, calendar-exact UTC truncation across `'year'`, `'quarter'`, `'month'`, `'week'` (ISO Monday), `'day'`, `'hour'`, `'minute'`, `'second'`, `'millisecond'`, `'microsecond'` (plus plural/short aliases and `'5minute'`/`'10minute'`/`'15minute'`). Unknown units fail closed with `InvalidArgument` (including on 0-row tables). `DateTime64(9)` and `start_ns`/`end_ns`/`created_ns`/`timestamp_ns` are always raw Unix ns; untyped integers scale `0 < abs(v) < 1e10` as Unix seconds, `1e10 <= abs(v) < 1e13` as Unix milliseconds, and `abs(v) >= 1e13` as raw Unix ns (matching `EXTRACT`). |
 | **`time_bucket`** | — | `time_bucket(bucket_ms, ts_ns)` | `Nullable(Int64)` | Floors `ts_ns` to arbitrary millisecond bucket width (`bucket_ms >= 1`). |
 | **`dateDiff`** | `date_diff` | `dateDiff(unit, start, end)` | `Nullable(Int64)` | Counts UTC unit boundaries crossed from start to end. Reversing the inputs reverses the sign. Week boundaries fall on Monday. Unknown units raise an error. See the unit table below. |
-| **`formatDateTime`** | — | `formatDateTime(ts, fmt)` | `Nullable(String)` | Formats in UTC. `%M` is minutes, unlike the month name in recent ClickHouse releases. Unknown tokens are echoed. |
+| **`formatDateTime`** | — | `formatDateTime(ts, fmt)` | `Nullable(String)` | Formats UTC timestamp `ts` using strftime/ClickHouse format tokens (`%Y`, `%m`, `%d`, `%H`, `%M`, `%S`, `%F`, `%T`, etc.; full list below). `%M` is minutes, unlike the month name in recent ClickHouse releases. Unknown tokens are echoed. |
 | **`toDateTime`** | — | `toDateTime(x)` | `Nullable(Int64)` | Parses epoch number or ISO-8601 string and truncates to second precision (returned as epoch ns). |
 | **`toDateTime64`** | — | `toDateTime64(x [, prec])` | `Nullable(Int64)` | Auto-normalizes s/ms/µs/ns or ISO-8601 string to epoch ns truncated to `prec` (`0..=9`). |
 | **`parseDateTimeBestEffort`** | `parseDateTimeBestEffortOrNull` | `parseDateTimeBestEffort(str)` | `Nullable(Int64)` | Best-effort ISO-8601 / epoch parser (second precision); returns `NULL` on unparseable inputs. |
@@ -328,6 +345,7 @@ ORDER BY bucket_ns DESC;
 
 | Function | Signature | Return Type | Unparseable Input Behavior |
 | :--- | :--- | :--- | :--- |
+| **`toTypeName`** | `toTypeName(expr)` | `String` | Names the ClickHouse type of `expr`, such as `UInt8` for `toTypeName(1)` or the declared type of a column. When the expression does not determine the type, it names the type of the value. `NULL` gives `Nullable(Nothing)`. |
 | **`CAST`** / **`::`** | `CAST(expr AS <type>)`, `CAST(expr, 'Type')`, `expr::Type` | Target type | Supports ANSI SQL and ClickHouse types including `Nullable(...)`, `LowCardinality(...)`, `Array(...)`, `UUID`, `Decimal*`, `DateTime*`, `Int*`, `UInt*`, `Float*`, `Bool`, and `String`. |
 | **`toString`** / **`toUUID`** | `toString(x)`, `toUUID(x)` | `Nullable(String)` | Formats any non-`NULL` value to string. |
 | **`toUUIDOrNull`** / **`toUUIDOrZero`** | `toUUIDOrNull(x)`, `toUUIDOrZero(x)` | `Nullable(String)` / `String` | Validates UUID format; returns `NULL` or nil UUID (`00000000-0000-0000-0000-000000000000`) on invalid input. |
@@ -393,7 +411,7 @@ LIMIT 25;
 
 | Function | Signature | Return Type | Description |
 | :--- | :--- | :--- | :--- |
-| **`cityHash64`** | `cityHash64(arg1 [, arg2 ...])` | `Int64` | Deterministic 63-bit non-negative hash (backed by BLAKE3 with length-prefixed framing) over 1 or more arguments. Its output is incompatible with ClickHouse CityHash64. Preserve the original bucket or hash column during migration. |
+| **`cityHash64`** | `cityHash64(arg1 [, arg2 ...])` | `Int64` | Deterministic 63-bit non-negative hash (backed by BLAKE3 with length-prefixed framing) over 1 or more arguments. Ideal for deterministic A/B bucketing and traffic sampling (`cityHash64(user_id) % 100 < 10`). Its output is incompatible with ClickHouse CityHash64. Preserve the original bucket or hash column during migration. |
 | **`sipHash64`** | `sipHash64(arg1 [, arg2 ...])` | `Int64` | Deterministic pure-Rust **SipHash-2-4** hash over 1 or more arguments (ClickHouse-compatible bucketing/sampling hash). |
 | **`generateUUIDv4`** | `generateUUIDv4()` | `String` | Generates a random RFC 4122 UUIDv4 string (`xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx`). |
 
@@ -421,7 +439,7 @@ Higher-order array functions accept ClickHouse lambda expressions with either a 
 | **`tuple`** | `(a, b, ...)` | `tuple(e1, e2, ...)` | `Tuple` | Constructs a tuple value (used for composite dictionary keys, keyset comparisons, etc.). |
 | **`tupleElement`** | `t.1`, `t.2` | `tupleElement(t, idx [, default])` | Element type | Extracts the **1-based** element `idx` (or named field) from tuple `t`, returning `default` if out of bounds. |
 | **`tupleConcat`** | — | `tupleConcat(t1, t2, ...)` | `Tuple` | Concatenates two or more tuples into a single flat tuple. |
-| **`arrayElement`** | `arr[idx]` | `arrayElement(arr, idx)` | Element type | Uses 1-based positions and negative offsets from the end. Index zero, out-of-range indices and missing map keys return the element type’s default, including `NULL` for nullable elements. A NULL index or collection returns `NULL`. |
+| **`arrayElement`** | `arr[idx]` | `arrayElement(arr, idx)` | Element type | Extracts **1-based** element `idx` (supports negative reverse indexing) from `arr`. Index zero, out-of-range indices and missing map keys return the element type’s default, including `NULL` for nullable elements. A NULL index or collection returns `NULL`. |
 | **`arrayConcat`** | — | `arrayConcat(a1, a2, ...)` | `Array` | Concatenates multiple arrays into one array. |
 | **`arrayDistinct`** | — | `arrayDistinct(arr)` | `Array` | Removes duplicate elements while preserving first-seen order. |
 | **`arrayCompact`** | — | `arrayCompact(arr)` | `Array` | Collapses consecutive duplicate elements. |
@@ -510,8 +528,8 @@ GROUP BY model, tier;
 
 | Function | Aliases | Signature | Return Type | Description |
 | :--- | :--- | :--- | :--- | :--- |
-| **`SEARCH_TEXT`** | `TEXT_SEARCH` | `SEARCH_TEXT(needle)` | `Bool` | Accepts exactly one argument. Searches case-insensitively across span and parent IDs, metadata, tags, event names and attributes, chat roles and content, tool calls, outputs and span attributes. For one field use `output_text ILIKE '%term%'` or `PHRASE_SEARCH(output_text, 'term')`. Supports exact quoted phrase syntax (`SEARCH_TEXT('"rate limit exceeded"')`). Pushes down into the `.tidx` Unicode case-folded FST inverted index, skipping zero-hit segments with zero `.tseg`/Merkle reads. |
-| **`BM25_SCORE`** | `BM25` | `BM25_SCORE([col,] query [, k1, b])` | `Float64` | Okapi BM25 relevance score (`k1=1.2`, `b=0.75` defaults) for ranking search results (`ORDER BY BM25_SCORE(output_text, 'timeout retry') DESC`). `N`, `df` and `avgdl` cover every row the caller can see (after row-level security, before `WHERE` and `LIMIT`). On spans, operator syntax (`-term`, `prefix*`, `path=value`) is applied like `MATCHES` on every query shape when `k1` and `b` are the defaults (omitted, or passed as `1.2` and `0.75`). A call with explicit non-default `k1`/`b` is never answered by a top-k route, and outside those routes operators apply only with the defaults, so combining operators with literal non-default `k1`/`b` is rejected rather than score the operators as plain words. On a multi-shard cluster each shard scores against its own corpus. |
+| **`SEARCH_TEXT`** | `TEXT_SEARCH` | `SEARCH_TEXT(needle)` | `Bool` | Full-row case-insensitive search. Accepts exactly one argument. Searches across span and parent IDs, metadata, tags, event names and attributes, chat roles and content, tool calls, outputs and span attributes. For one field use `output_text ILIKE '%term%'` or `PHRASE_SEARCH(output_text, 'term')`. Supports exact quoted phrase syntax (`SEARCH_TEXT('"rate limit exceeded"')`). Pushes down into the `.tidx` Unicode case-folded FST inverted index, skipping zero-hit segments with zero `.tseg`/Merkle reads. |
+| **`BM25_SCORE`** | `BM25` | `BM25_SCORE([col,] query [, k1, b])` | `Float64` | Okapi BM25 relevance scoring (`k1=1.2`, `b=0.75` defaults) for ranking top-K search results (`ORDER BY BM25_SCORE(output_text, 'timeout retry') DESC`). `N`, `df` and `avgdl` cover every row the caller can see (after row-level security, before `WHERE` and `LIMIT`). On spans, operator syntax (`-term`, `prefix*`, `path=value`) is applied like `MATCHES` on every query shape when `k1` and `b` are the defaults (omitted, or passed as `1.2` and `0.75`). A call with explicit non-default `k1`/`b` is never answered by a top-k route, and outside those routes operators apply only with the defaults, so combining operators with literal non-default `k1`/`b` is rejected rather than score the operators as plain words. On a multi-shard cluster each shard scores against its own corpus. |
 | **`PHRASE_SEARCH`** | — | `PHRASE_SEARCH(col, phrase)` | `Bool` | Exact contiguous Unicode token-sequence phrase matching (handles `camelCase`, `snake_case`, and Unicode case folding; pushes down into `.tidx` on direct span columns). |
 | **`FUZZY_SEARCH`** | — | `FUZZY_SEARCH(col, query [, max_edit_dist])` | `Bool` | Typo-tolerant Damerau-Levenshtein fuzzy search (`max_edit_dist` default `1` or auto `1..=2` by token length, using Unicode char distance). |
 | **`ANY_ATTR_CONTAINS`** | `SEARCH_ALL_ATTRS` | `ANY_ATTR_CONTAINS(needle)` | `Bool` | Case-insensitive substring search across all keys/values inside `attributes`, pruned by `attr_trigram_bloom` and `.tidx`. |

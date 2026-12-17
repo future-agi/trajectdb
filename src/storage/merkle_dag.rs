@@ -1008,7 +1008,9 @@ pub fn prepare_spans_merkle_parallel(
             }
 
             for (ak, av) in sp.attributes.iter_mut() {
-                if ak.starts_with("__tdb_") {
+                // Same inline keys as the inline offload path, so identity, scope and
+                // LWW rank never depend on which path a batch took.
+                if crate::model::span::inline_identity_attr(ak) {
                     continue;
                 }
                 let (raw_bytes, prefix): (Option<Vec<u8>>, &str) = match av {
@@ -3320,11 +3322,13 @@ pub struct MerkleReadHandle {
 }
 
 impl MerkleReadHandle {
-    /// Build real prefix hashes only for DAG operations, after filtering. The heads on
-    /// these spans are resolved by this handle, not by a different pod's local store.
+    /// Build prefix hashes for the spans supplied by this analysis. The caller decides
+    /// which filters run before indexing. This handle resolves the resulting heads.
+    /// Keep canonical message bytes only if the caller will hydrate chunks.
     pub(crate) fn index_inline_prompts<'a>(
         &mut self,
         spans: impl IntoIterator<Item = &'a mut crate::model::span::Span>,
+        retain_chunks: bool,
     ) {
         let mut dag = InlinePromptDag::default();
         for sp in spans {
@@ -3335,7 +3339,9 @@ impl MerkleReadHandle {
             for (i, msg) in sp.input_messages.iter().enumerate() {
                 let (node, bytes) = DagNode::for_message(msg, parent, (i + 1) as u32);
                 parent = Some(node.node_hash);
-                dag.chunks.entry(node.chunk_hash).or_insert(bytes);
+                if retain_chunks {
+                    dag.chunks.entry(node.chunk_hash).or_insert(bytes);
+                }
                 dag.nodes.entry(node.node_hash).or_insert(node);
             }
             sp.context_dag_head = parent;
@@ -6074,6 +6080,18 @@ impl MerkleDagStore {
         key_ring: Option<KeyRing>,
         max_ram_index_entries: usize,
     ) -> Result<Self> {
+        Self::open_with_pin_recovery(dir, key_ring, max_ram_index_entries, true)
+    }
+
+    /// Like [`Self::open_with_max_ram_index_entries`]. With `repair_pins`, a writer truncates a
+    /// torn final record of the standalone pin log after validating every earlier record; a
+    /// read-only opener passes `false` and ignores that tail without changing the file.
+    pub(crate) fn open_with_pin_recovery(
+        dir: impl AsRef<Path>,
+        key_ring: Option<KeyRing>,
+        max_ram_index_entries: usize,
+        repair_pins: bool,
+    ) -> Result<Self> {
         let dir = dir.as_ref().to_path_buf();
         fs::create_dir_all(&dir)?;
 
@@ -6228,7 +6246,7 @@ impl MerkleDagStore {
             .open(&compaction_log_path)?;
 
         Ok(Self {
-            reclaim: reclaim::ReclaimState::load(&dir)?,
+            reclaim: reclaim::ReclaimState::load(&dir, repair_pins)?,
             dir,
             active_pack_id,
             active_pack,
@@ -6869,9 +6887,7 @@ impl MerkleDagStore {
             let _ = fs::remove_file(&tmp_path);
             return Err(e);
         }
-        if let Ok(df) = File::open(&self.dir) {
-            let _ = df.sync_all();
-        }
+        let _ = crate::storage::kernel_io::sync_dir(&self.dir);
         self.compaction_log = OpenOptions::new()
             .create(true)
             .read(true)
@@ -7860,7 +7876,7 @@ impl MerkleDagStore {
                 .read(true)
                 .write(true)
                 .open(p)?;
-            File::open(&self.dir)?.sync_all()?;
+            crate::storage::kernel_io::sync_dir(&self.dir)?;
             self.active_pack_len = 0;
         }
         Ok(())
@@ -8193,7 +8209,7 @@ fn write_pack_idx_from_packfile(dir: &Path, pack_id: u32) -> Result<()> {
         out.sync_data()?;
     }
     fs::rename(&tmp, &dst)?;
-    if let Ok(df) = File::open(dir) {
+    if let Ok(df) = crate::storage::kernel_io::DirSync::open(dir) {
         df.sync_all()?;
     }
     Ok(())
@@ -8956,7 +8972,7 @@ fn write_checkpoint_meta(dir: &Path, cp: &MerkleIndexCheckpoint) -> Result<()> {
         f.sync_data()?;
     }
     fs::rename(&tmp_path, &final_path)?;
-    let _ = File::open(&idx_dir).and_then(|d| d.sync_all());
+    let _ = crate::storage::kernel_io::sync_dir(&idx_dir);
     Ok(())
 }
 
@@ -9217,6 +9233,37 @@ fn load_dag_nodes_from_offset(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inline_prompt_index_retains_only_requested_payloads() {
+        let dir = std::env::temp_dir().join(format!("inline_index_{}", SpanId::new_random().to_hex()));
+        let store = MerkleDagStore::open(&dir).unwrap();
+        let mut handle = store.read_handle();
+        let mut spans = [crate::Span {
+            input_messages: vec![
+                ChatMessage::new("system", "instructions"),
+                ChatMessage::from_json(&json::parse(
+                    r#"{"role":"user","parts":[{"type":"text","content":"hello"},{"type":"uri","uri":"file:///item"}]}"#,
+                ).unwrap()).unwrap(),
+            ],
+            ..Default::default()
+        }];
+        let expected = DagNode::inline_head(&spans[0].input_messages).unwrap();
+        handle.index_inline_prompts(&mut spans, false);
+        let index = handle.inline.as_ref().unwrap();
+        assert_eq!(index.nodes.len(), 2);
+        assert!(index.chunks.is_empty());
+        assert_eq!(spans[0].context_dag_head, Some(expected));
+        handle.index_inline_prompts(&mut spans, true);
+        assert_eq!(handle.inline.as_ref().unwrap().chunks.len(), 2);
+        assert_eq!(handle.reconstruct_messages(expected).unwrap(), spans[0].input_messages);
+        // Rebuilding this local index for metadata must also free any old payloads.
+        handle.index_inline_prompts(&mut spans, false);
+        assert!(handle.inline.as_ref().unwrap().chunks.is_empty());
+        drop(handle);
+        drop(store);
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn test_merkle_dag_prefix_dedup_and_cache_analysis() {

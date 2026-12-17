@@ -94,6 +94,9 @@ spec:
             initialDelaySeconds: 5
             periodSeconds: 15
           volumeMounts:
+            {{- if .Values.objectStore.caSecret }}
+            {{- include "trajectdb.objectStoreCaMount" . | nindent 12 }}
+            {{- end }}
             {{- if .Values.kms.enabled }}
             - name: kms
               mountPath: /etc/trajectdb/kms
@@ -104,10 +107,13 @@ spec:
             - name: tmp
               mountPath: /tmp
       volumes:
+        {{- if .Values.objectStore.caSecret }}
+        {{- include "trajectdb.objectStoreCaVolume" . | nindent 8 }}
+        {{- end }}
         {{- if .Values.kms.enabled }}
         - name: kms
           secret:
-            secretName: {{ .Values.kms.existingSecret }}
+            secretName: {{ required "kms.existingSecret is required" .Values.kms.existingSecret }}
         {{- end }}
         - name: scratch
           emptyDir:
@@ -166,6 +172,9 @@ spec:
                 - /etc/trajectdb/kms/kms-keys
                 {{- end }}
               volumeMounts:
+                {{- if .Values.objectStore.caSecret }}
+                {{- include "trajectdb.objectStoreCaMount" . | nindent 16 }}
+                {{- end }}
                 {{- if .Values.kms.enabled }}
                 - name: kms
                   mountPath: /etc/trajectdb/kms
@@ -174,10 +183,13 @@ spec:
                 - name: tmp
                   mountPath: /tmp
           volumes:
+            {{- if .Values.objectStore.caSecret }}
+            {{- include "trajectdb.objectStoreCaVolume" . | nindent 12 }}
+            {{- end }}
             {{- if .Values.kms.enabled }}
             - name: kms
               secret:
-                secretName: {{ .Values.kms.existingSecret }}
+                secretName: {{ required "kms.existingSecret is required" .Values.kms.existingSecret }}
             {{- end }}
             - name: tmp
               emptyDir: {}

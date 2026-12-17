@@ -1942,7 +1942,8 @@ fn delete_user_resolves_cold_score_links_before_rewriting_segments() {
         tape_after_secs: None,
         expire_after_secs: None,
         keep_eval_scores_forever: true,
-        created_ns: now,
+        rules: Vec::new(),
+            created_ns: now,
     }).unwrap();
     let report = db.apply_retention(None, None, Some(now + 7_200_000_000_000)).unwrap();
     assert_eq!(report.get("moved_cold").and_then(JsonValue::as_i64), Some(2));
@@ -2558,6 +2559,270 @@ fn test_tra199_snapshot_catchup_partial_custom_table_drop_keeps_remaining_table(
             .rows[0][0]
             .as_i64(),
         Some(42)
+    );
+
+    for n in &nodes {
+        n.stop();
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+// TRA-199: importing keyed snapshot entries must refresh the API-key auth cache. Before the fix a
+// populated cache kept serving the pre-import roles, so a role delivered by the snapshot did not
+// authenticate until a restart.
+#[test]
+fn test_tra199_keyed_snapshot_import_refreshes_api_key_auth_cache() {
+    let dir = tmp_dir("tra199_auth_cache");
+    let leader = TrajectDb::open(DbConfig::new(dir.join("leader"))).unwrap();
+    leader
+        .query("CREATE ROLE late_reader API_KEY 'k-tra199-late'")
+        .unwrap();
+    leader
+        .query("CREATE POLICY late_pol ON spans FOR late_reader USING (user_id = 'alice')")
+        .unwrap();
+    let keyed = leader
+        .export_keyed_tables_json()
+        .unwrap()
+        .expect("roles and RLS policies are keyed snapshot entries");
+
+    let follower = TrajectDb::open(DbConfig::new(dir.join("follower"))).unwrap();
+    follower
+        .query("CREATE ROLE early_reader API_KEY 'k-tra199-early'")
+        .unwrap();
+    // These lookups leave a valid, populated cache behind.
+    assert_eq!(
+        follower
+            .resolve_api_key_role(Some("k-tra199-early"))
+            .as_deref(),
+        Some("early_reader")
+    );
+    assert_eq!(follower.resolve_api_key_role(Some("k-tra199-late")), None);
+
+    follower.import_keyed_tables_json(&keyed).unwrap();
+    assert_eq!(
+        follower
+            .resolve_api_key_role(Some("k-tra199-late"))
+            .as_deref(),
+        Some("late_reader"),
+        "a role delivered by a snapshot must authenticate without a restart"
+    );
+    assert_eq!(
+        follower
+            .resolve_api_key_role(Some("k-tra199-early"))
+            .as_deref(),
+        Some("early_reader")
+    );
+    let policies = follower.list_policies().unwrap();
+    assert!(
+        policies.iter().any(|p| p.policy_name.eq_ignore_ascii_case("late_pol")
+            && p.role_name.eq_ignore_ascii_case("late_reader")),
+        "{policies:?}"
+    );
+    drop(follower);
+    drop(leader);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+// TRA-199: a role (with API key and grant), an RLS policy and a view created while follower F is
+// partitioned reach F through InstallSnapshot, and F authenticates the new role's API key without
+// a restart. A role, policy and view that F already holds and that are dropped while it lags are
+// removed by the same install, and F then refuses the dropped role's API key.
+#[test]
+fn test_tra199_snapshot_catchup_delivers_roles_policies_and_views_created_while_lagging() {
+    fn wait_for(what: &str, mut ok: impl FnMut() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !ok() {
+            assert!(Instant::now() < deadline, "timed out waiting for {what}");
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    let dir = tmp_dir("tra199_snap_rbac");
+    let mut nodes: Vec<Arc<MultiRaftClusterNode>> = Vec::new();
+    let mut dbs: Vec<Arc<TrajectDb>> = Vec::new();
+    for i in 0..3 {
+        let nid = (i + 1) as u64;
+        let mut cfg =
+            MultiRaftNodeConfig::new(nid, "127.0.0.1:0", dir.join(format!("mr_{nid}")));
+        cfg.heartbeat_ms = 35;
+        cfg.election_timeout_ms = 240;
+        cfg.snapshot_threshold = 0;
+        nodes.push(MultiRaftClusterNode::spawn(cfg).unwrap());
+    }
+    for (i, node) in nodes.iter().enumerate() {
+        let nid = (i + 1) as u64;
+        let db = Arc::new(TrajectDb::open(DbConfig::new(dir.join(format!("db_{nid}")))).unwrap());
+        dbs.push(db.clone());
+        let peers: HashMap<u64, String> = nodes
+            .iter()
+            .filter(|n| n.node_id() != nid)
+            .map(|n| (n.node_id(), n.addr().to_string()))
+            .collect();
+        node.add_shard(0, peers, db, None).unwrap();
+    }
+
+    let mut leader_idx = None;
+    wait_for("3-node Multi-Raft leader election", || {
+        leader_idx = nodes.iter().position(|n| {
+            n.shard_status(0)
+                .is_ok_and(|st| st.role == RaftRole::Leader && st.commit_index >= 1)
+        });
+        leader_idx.is_some()
+    });
+    let lag_idx = (leader_idx.unwrap() + 1) % 3;
+
+    let mut topology: HashMap<u32, Vec<ShardReplicaEndpoint>> = HashMap::new();
+    topology.insert(
+        0,
+        nodes
+            .iter()
+            .map(|n| ShardReplicaEndpoint {
+                node_id: n.node_id(),
+                shard_id: 0,
+                raft_addr: n.addr().to_string(),
+                http_addr: n.addr().to_string(),
+            })
+            .collect(),
+    );
+    let router = ShardLeaderRouter::with_replicas(topology, None, "localhost");
+    let ddl = |sql: &str| {
+        router
+            .propose_ddl_quorum(0, sql.to_string(), None, Duration::from_secs(5))
+            .expect(sql);
+    };
+
+    ddl("CREATE ROLE early_reader API_KEY 'k-tra199-early'");
+    // Resolving the key on every replica also leaves each auth cache valid and populated.
+    wait_for("early_reader on every replica", || {
+        dbs.iter().all(|db| {
+            db.resolve_api_key_role(Some("k-tra199-early")).as_deref() == Some("early_reader")
+        })
+    });
+
+    // Created before the partition and dropped while F lags (below).
+    for sql in [
+        "CREATE ROLE doomed_reader API_KEY 'k-tra199-doomed'",
+        "CREATE POLICY doomed_pol ON spans FOR doomed_reader USING (user_id = 'bob')",
+        "CREATE VIEW doomed_view AS SELECT name FROM spans",
+    ] {
+        ddl(sql);
+    }
+    let has_doomed_role = |db: &TrajectDb| -> bool {
+        db.resolve_api_key_role(Some("k-tra199-doomed")).as_deref() == Some("doomed_reader")
+    };
+    let has_doomed_policy = |db: &TrajectDb| -> bool {
+        db.list_policies()
+            .is_ok_and(|ps| ps.iter().any(|p| p.policy_name.eq_ignore_ascii_case("doomed_pol")))
+    };
+    let has_doomed_view =
+        |db: &TrajectDb| -> bool { db.query("SELECT name FROM doomed_view").is_ok() };
+    wait_for("doomed role, policy and view on every replica", || {
+        dbs.iter()
+            .all(|db| has_doomed_role(db) && has_doomed_policy(db) && has_doomed_view(db))
+    });
+
+    nodes[lag_idx].set_partitioned(true);
+    for sql in [
+        "CREATE ROLE late_reader API_KEY 'k-tra199-late'",
+        "GRANT SELECT ON spans TO late_reader",
+        "CREATE POLICY late_pol ON spans FOR late_reader USING (user_id = 'alice')",
+        "CREATE VIEW late_view AS SELECT name FROM spans",
+    ] {
+        ddl(sql);
+    }
+    router
+        .propose_span_batch_quorum(
+            0,
+            vec![make_span(TraceId::new_random(), "alice", "tra199-rbac-span")],
+            Duration::from_secs(5),
+        )
+        .expect("insert span while F lags");
+    // The policy goes before the role it names.
+    for sql in [
+        "DROP POLICY doomed_pol",
+        "DROP ROLE doomed_reader",
+        "DROP VIEW doomed_view",
+    ] {
+        ddl(sql);
+    }
+
+    let has_late_state = |db: &TrajectDb| -> bool {
+        db.resolve_api_key_role(Some("k-tra199-late")).as_deref() == Some("late_reader")
+            && db.list_policies().is_ok_and(|ps| {
+                ps.iter().any(|p| {
+                    p.policy_name.eq_ignore_ascii_case("late_pol")
+                        && p.role_name.eq_ignore_ascii_case("late_reader")
+                })
+            })
+            && db
+                .query("SELECT name FROM late_view")
+                .is_ok_and(|r| r.rows.len() == 1)
+    };
+    let target_commit = (0..3)
+        .filter(|&i| i != lag_idx)
+        .filter_map(|i| nodes[i].shard_status(0).ok().map(|st| st.commit_index))
+        .max()
+        .unwrap_or(0);
+    wait_for("late state on both active replicas", || {
+        (0..3).filter(|&i| i != lag_idx).all(|i| {
+            nodes[i]
+                .shard_status(0)
+                .is_ok_and(|st| st.commit_index >= target_commit)
+                && has_late_state(&dbs[i])
+        })
+    });
+    // F saw none of it, and its populated cache does not know the new key.
+    assert!(!has_late_state(&dbs[lag_idx]));
+    wait_for("the drops on both active replicas", || {
+        (0..3).filter(|&i| i != lag_idx).all(|i| {
+            !has_doomed_role(&dbs[i]) && !has_doomed_policy(&dbs[i]) && !has_doomed_view(&dbs[i])
+        })
+    });
+    // F missed the drops too and still holds all three.
+    assert!(
+        has_doomed_role(&dbs[lag_idx])
+            && has_doomed_policy(&dbs[lag_idx])
+            && has_doomed_view(&dbs[lag_idx]),
+        "F must still hold the doomed role, policy and view before the install"
+    );
+
+    let mut snap_idx = u64::MAX;
+    for (i, node) in nodes.iter().enumerate() {
+        if i != lag_idx {
+            snap_idx = snap_idx.min(node.force_compact_snapshot(0).unwrap());
+        }
+    }
+    assert!(snap_idx >= target_commit);
+
+    nodes[lag_idx].set_partitioned(false);
+    wait_for("F to install the snapshot", || {
+        nodes[lag_idx]
+            .shard_status(0)
+            .is_ok_and(|st| st.snapshot_index >= snap_idx && st.last_applied >= snap_idx)
+    });
+    assert!(
+        has_late_state(&dbs[lag_idx]),
+        "F must hold the role, policy and view and authenticate the new key after InstallSnapshot"
+    );
+    assert_eq!(
+        dbs[lag_idx]
+            .resolve_api_key_role(Some("k-tra199-early"))
+            .as_deref(),
+        Some("early_reader")
+    );
+    // The install replaces these keyed namespaces: what was dropped while F lagged is gone.
+    assert_eq!(
+        dbs[lag_idx].resolve_api_key_role(Some("k-tra199-doomed")),
+        None,
+        "F must refuse the API key of a role dropped while it lagged"
+    );
+    assert!(
+        !has_doomed_policy(&dbs[lag_idx]),
+        "F must not keep an RLS policy dropped while it lagged"
+    );
+    assert!(
+        !has_doomed_view(&dbs[lag_idx]),
+        "F must not keep a view dropped while it lagged"
     );
 
     for n in &nodes {

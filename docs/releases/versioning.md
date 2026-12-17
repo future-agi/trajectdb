@@ -4,7 +4,7 @@
 
 The [package manifest](https://github.com/future-agi/trajectdb/blob/main/Cargo.toml) uses major, minor and patch numbers. A release tag identifies a specific source snapshot. The development branch can carry changes after a release without changing the package version. Record the commit or image digest with deployment records.
 
-The [changelog](index.md) records release dates. It is a history, not a fixed release schedule. Unreleased entries describe development changes. Confirm inclusion using the release tag and packaged command help.
+The [changelog](index.md) records release dates. It is a history, not a fixed release schedule. Development changes made after a release are listed when the next release is cut. Confirm inclusion using the release tag and packaged command help.
 
 ## Compatibility and deprecation {#compatibility}
 

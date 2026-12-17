@@ -3,6 +3,8 @@
 //! (b) Failing PITR into a pre-existing unlocked target leaves it byte-identical.
 //! (c) `DELETE FROM spans` is WAL-logged: PITR after DELETE returns 0 deleted rows, PITR before returns them.
 //! (d) SQL `RESTORE PITR` explicitly reports custom MergeTree table exclusion.
+//! (h) After archive pruning, PITR to a target at or after the latest `pitr_base` replays the
+//!     base plus the retained WAL tail (child process with a small archive cap).
 //!
 //! Uses only public APIs present on the pre-fix baseline.
 
@@ -602,12 +604,155 @@ fn tra60_g_pitr_replays_retention_expiry_and_enforces_wal_history_contracts() {
     let _ = fs::remove_dir_all(&root);
 }
 
+/// Child entry point for `tra60_h_base_plus_tail_pitr_after_archive_pruning`. It runs only
+/// when `TRA60_CHILD_ROOT` is set, in a child process started with a small
+/// `TRAJECTDB_WAL_ARCHIVE_MAX_SEGMENTS`. The archive caps are process-wide environment
+/// variables, so setting them in this multi-threaded test binary would change every other
+/// PITR test running at the same time.
+#[test]
+fn tra60_child_helper() {
+    let Ok(root) = std::env::var("TRA60_CHILD_ROOT") else {
+        return; // Normal test run: no-op.
+    };
+    let root = PathBuf::from(root);
+    let src_dir = root.join("src");
+    fs::create_dir_all(&src_dir).unwrap();
+    let mut cfg = DbConfig::new(&src_dir);
+    cfg.copy_allowed_dir = Some(root.clone());
+    let db = TrajectDb::open(cfg).expect("open src db");
+
+    // Every FLUSH archives one WAL segment. With a 4-segment cap, flushes 5..=8 each prune the
+    // oldest archived segment and first replace `pitr_base` at that flush's LSN.
+    let mut lsn_by_cycle = Vec::new();
+    for cycle in 1..=8u64 {
+        let batch: Vec<Span> = (0..3)
+            .map(|j| {
+                let id = (cycle - 1) * 3 + j;
+                make_span(id, &format!("u{cycle}"), &format!("cycle-{cycle}-span-{j}"))
+            })
+            .collect();
+        db.ingest_spans(batch).unwrap();
+        db.query("FLUSH").unwrap();
+        lsn_by_cycle.push(db.stats().unwrap().last_lsn);
+    }
+
+    let archive_dir = src_dir.join("wal_archive");
+    let pruned: u64 = fs::read_to_string(archive_dir.join("ARCHIVE_PRUNED_LSN"))
+        .expect("a 4-segment archive cap must have pruned after 8 flushes")
+        .trim()
+        .parse()
+        .unwrap();
+    assert!(pruned > 0, "ARCHIVE_PRUNED_LSN must be positive after pruning");
+    assert!(
+        !archive_dir.join("wal_00000001.log").exists(),
+        "the first WAL segment must have been pruned, so full replay from LSN 1 is impossible"
+    );
+    let err_full = trajectdb::storage::wal::read_wal_history_up_to(&src_dir, lsn_by_cycle[7])
+        .expect_err("the complete-history reader must refuse a pruned archive");
+    assert!(err_full.to_string().contains("pruned"), "unexpected error: {err_full}");
+    let base_lsn: u64 = fs::read_to_string(src_dir.join("pitr_base").join("base.lsn"))
+        .expect("a pruning flush must leave pitr_base/base.lsn")
+        .trim()
+        .parse()
+        .unwrap();
+    assert!(
+        lsn_by_cycle[6] < base_lsn && base_lsn <= lsn_by_cycle[7],
+        "pitr_base must come from the last pruning flush (base {base_lsn}, cycles 7/8 end at {}/{})",
+        lsn_by_cycle[6],
+        lsn_by_cycle[7]
+    );
+
+    // Two batches after the last flush exist only in the WAL tail after the base.
+    db.ingest_spans((0..3).map(|j| make_span(100 + j, "tail-x", &format!("tail-x-{j}"))).collect())
+        .unwrap();
+    let lsn_x = db.stats().unwrap().last_lsn;
+    db.ingest_spans((0..2).map(|j| make_span(200 + j, "tail-y", &format!("tail-y-{j}"))).collect())
+        .unwrap();
+    let lsn_y = db.stats().unwrap().last_lsn;
+    assert!(base_lsn < lsn_x && lsn_x < lsn_y);
+
+    let count = |db: &TrajectDb, sql: &str| -> i64 {
+        db.query(sql).unwrap().rows[0][0].as_i64().unwrap()
+    };
+    for (tag, target_lsn, tail_x, tail_y) in [
+        ("cycle8", lsn_by_cycle[7], 0i64, 0i64),
+        ("tail_x", lsn_x, 3, 0),
+        ("tail_y", lsn_y, 3, 2),
+    ] {
+        let dst_dir = root.join(format!("pitr_{tag}"));
+        db.query(&format!(
+            "RESTORE PITR '{}' TO '{}' LSN {}",
+            src_dir.display(),
+            dst_dir.display(),
+            target_lsn
+        ))
+        .unwrap_or_else(|e| {
+            panic!("TRA-60: base-plus-tail RESTORE PITR to {tag} (LSN {target_lsn}, base {base_lsn}) failed: {e}")
+        });
+        let restored = TrajectDb::open(DbConfig::new(&dst_dir)).expect("open restored db");
+        assert_eq!(
+            count(&restored, "SELECT COUNT(*) FROM spans"),
+            24 + tail_x + tail_y,
+            "TRA-60: {tag} must hold the 24 flushed spans from the base plus the replayed tail"
+        );
+        // Spans flushed before the first prune come only from the base copy.
+        assert_eq!(count(&restored, "SELECT COUNT(*) FROM spans WHERE user_id = 'u1'"), 3);
+        assert_eq!(count(&restored, "SELECT COUNT(*) FROM spans WHERE user_id = 'u8'"), 3);
+        assert_eq!(
+            count(&restored, "SELECT COUNT(*) FROM spans WHERE user_id = 'tail-x'"),
+            tail_x
+        );
+        assert_eq!(
+            count(&restored, "SELECT COUNT(*) FROM spans WHERE user_id = 'tail-y'"),
+            tail_y
+        );
+        drop(restored);
+    }
+    drop(db);
+    println!("TRA60_CHILD_OK");
+}
+
+/// After the archive prunes, RESTORE PITR must use the latest `pitr_base` plus the WAL after it
+/// for targets at or after the base, with the exact span set (`TRA-60`). Runs in a child
+/// process so the small archive cap applies to that process only.
+#[test]
+fn tra60_h_base_plus_tail_pitr_after_archive_pruning() {
+    let root = unique_dir("base_plus_tail");
+    let exact = match module_path!().split_once("::") {
+        Some((_, mod_path)) => format!("{mod_path}::tra60_child_helper"),
+        None => "tra60_child_helper".to_string(),
+    };
+    let out = std::process::Command::new(std::env::current_exe().expect("current_exe"))
+        .args(["--exact", &exact, "--nocapture", "--test-threads=1"])
+        .env("TRA60_CHILD_ROOT", &root)
+        .env("TRAJECTDB_WAL_ARCHIVE_MAX_SEGMENTS", "4")
+        .env_remove("TRAJECTDB_WAL_ARCHIVE_MAX_BYTES")
+        .output()
+        .expect("spawn TRA-60 child test process");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    // The marker proves the child ran the scenario; a filter that matched no test exits 0.
+    assert!(
+        out.status.success() && stdout.contains("TRA60_CHILD_OK"),
+        "TRA-60 child failed ({}):\n--- stdout ---\n{stdout}\n--- stderr ---\n{stderr}",
+        out.status
+    );
+    let _ = fs::remove_dir_all(&root);
+}
+
 #[test]
 fn tra60_docs_state_one_shot_pitr_budget() {
     let pitr = include_str!("../docs/operations/backup-restore-pitr.md");
     assert!(!pitr.contains("fails closed until you restore from a full `BACKUP TO` snapshot"));
     assert!(!pitr.contains("within retention cap"));
-    assert!(pitr.contains("`(target_dir, target_lsn, wal_replayed, notes)`"));
+    // The SQL statement returns five columns and passes the unlocked key ring.
+    assert!(pitr.contains("`(target_dir, target_lsn, wal_replayed, notes, excluded)`"));
+    assert!(!pitr.contains("`(target_dir, target_lsn, wal_replayed, notes)`"));
+    assert!(!pitr.contains("calls the unkeyed API"));
+    // The base-plus-tail fallback and its window are documented.
+    assert!(pitr.contains("pitr_base"));
+    let failure = include_str!("../docs/architecture/failure-model.md");
+    assert!(failure.contains("pitr_base"));
     assert!(pitr.contains("not a sliding window"));
     assert!(pitr.contains("the default <data_dir>/backups rejects the source"));
     let best = include_str!("../docs/guides/best-practices.md");

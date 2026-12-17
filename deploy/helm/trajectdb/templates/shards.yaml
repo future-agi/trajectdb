@@ -300,6 +300,9 @@ spec:
                     {{- end }}
                     --timeout-secs 45
           volumeMounts:
+            {{- if .Values.objectStore.caSecret }}
+            {{- include "trajectdb.objectStoreCaMount" . | nindent 12 }}
+            {{- end }}
             - name: data
               mountPath: /data
             {{- if .Values.tls.enabled }}
@@ -324,6 +327,9 @@ spec:
             - name: tmp
               mountPath: /tmp
       volumes:
+        {{- if .Values.objectStore.caSecret }}
+        {{- include "trajectdb.objectStoreCaVolume" . | nindent 8 }}
+        {{- end }}
         {{- if .Values.tls.enabled }}
         - name: mesh-tls
           {{- if $useCsi }}
@@ -345,18 +351,18 @@ spec:
               {{- end }}
           {{- else }}
           secret:
-            secretName: {{ .Values.meshTls.existingSecret }}
+            secretName: {{ required "meshTls.existingSecret is required" .Values.meshTls.existingSecret }}
           {{- end }}
         {{- end }}
         {{- if .Values.auth.enabled }}
         - name: auth
           secret:
-            secretName: {{ .Values.auth.existingSecret }}
+            secretName: {{ required "auth.existingSecret is required" .Values.auth.existingSecret }}
         {{- end }}
         {{- if .Values.kms.enabled }}
         - name: kms
           secret:
-            secretName: {{ .Values.kms.existingSecret }}
+            secretName: {{ required "kms.existingSecret is required" .Values.kms.existingSecret }}
         {{- end }}
         {{- if .Values.backupVerify.enabled }}
         - name: backup-scratch

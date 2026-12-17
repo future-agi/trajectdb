@@ -11,6 +11,8 @@
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet, VecDeque};
 use std::fs::{self, File, OpenOptions};
+#[cfg(not(unix))]
+use std::io::Read;
 use std::io::{Seek, SeekFrom, Write};
 #[cfg(unix)]
 use std::os::unix::fs::FileExt;
@@ -1752,6 +1754,88 @@ fn decoded_tile_shard_idx(table_id: u32, seg_id: u64, col_id: u32, tile_idx: u32
     (mixed as usize) & (DECODED_TILE_CACHE_SHARDS - 1)
 }
 
+/// Per-tier snapshot of the custom-table block cache, returned by
+/// [`CustomTableStore::block_cache_stats_detailed`].
+///
+/// The cache has three tiers: raw column blocks, decoded string tiles, and parsed block
+/// metadata (BP128 / dictionary block tables). Counters are cumulative for the life of the
+/// store. Clearing the cache drops cached bytes but never resets a counter, so callers take
+/// the difference between two snapshots. Nothing is counted while the cache is disabled
+/// (capacity 0). The counters are diagnostic only and never feed planning or results.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct BlockCacheStatsDetailed {
+    /// Configured capacity in bytes (0 = cache disabled).
+    pub capacity_bytes: usize,
+    /// Raw tier lookups that found the block (the raw part of the `block_cache_stats()`
+    /// hits).
+    pub raw_hits: u64,
+    /// Raw tier lookups that missed while the tier held at least one entry (the raw part of
+    /// the `block_cache_stats()` misses).
+    pub raw_misses: u64,
+    /// Raw tier lookups made while the tier held no entries at all. Kept apart from
+    /// `raw_misses` so the legacy tuple keeps its meaning; total raw misses are the sum.
+    pub raw_misses_empty: u64,
+    /// Raw blocks refused because they do not fit the space left by decoded tiles.
+    pub raw_rejected: u64,
+    /// Bytes held by the raw tier.
+    pub raw_used_bytes: usize,
+    /// Entries held by the raw tier.
+    pub raw_entries: usize,
+    /// Decoded string tile lookups that found the tile.
+    pub decoded_hits: u64,
+    /// Decoded string tile lookups that missed, including lookups while the tier was empty.
+    pub decoded_misses: u64,
+    /// Decoded tiles refused by the budget check before insertion.
+    pub decoded_rejected_budget: u64,
+    /// Decoded tiles that passed the budget check but lost the byte reservation to a
+    /// concurrent insert.
+    pub decoded_rejected_reserve: u64,
+    /// Bytes held by the decoded tile tier.
+    pub decoded_used_bytes: usize,
+    /// Entries held by the decoded tile tier.
+    pub decoded_entries: usize,
+    /// Parsed metadata lookups that found an entry matching the block bytes.
+    pub parsed_hits: u64,
+    /// Parsed metadata lookups that found nothing, found the tier empty, or found an entry
+    /// that no longer matches the block bytes.
+    pub parsed_misses: u64,
+    /// Parsed entries refused because they exceed the tier budget, even after a shard drain.
+    pub parsed_rejected: u64,
+    /// Times a parsed shard was emptied to make room for a new entry.
+    pub parsed_shard_drains: u64,
+    /// Bytes held by the parsed metadata tier (approximate heap size of the entries).
+    pub parsed_used_bytes: usize,
+    /// Entries held by the parsed metadata tier.
+    pub parsed_entries: usize,
+    /// Blocks of cacheable columns read with only some tiles decoded; such blocks are never
+    /// offered to the raw tier.
+    pub partial_not_admitted: u64,
+    /// Sparse tiled-string blocks assembled from the active tiles only; such blocks are never
+    /// offered to the raw tier.
+    pub sparse_not_admitted: u64,
+}
+
+/// Lookup and admission counters that complete the per-tier view of [`CtBlockCache`].
+/// Relaxed atomics only.
+#[derive(Default)]
+struct CtBlockCacheCounters {
+    raw_misses_empty: AtomicU64,
+    raw_rejected: AtomicU64,
+    decoded_rejected_budget: AtomicU64,
+    decoded_rejected_reserve: AtomicU64,
+    parsed_hits: AtomicU64,
+    parsed_misses: AtomicU64,
+    parsed_rejected: AtomicU64,
+    parsed_shard_drains: AtomicU64,
+    partial_not_admitted: AtomicU64,
+    sparse_not_admitted: AtomicU64,
+}
+
+#[inline(always)]
+fn ct_bump_counter(c: &AtomicU64) {
+    c.fetch_add(1, AtomicOrdering::Relaxed);
+}
+
 struct CtBlockCache {
     inner: RwLock<CtBlockCacheInner>,
     capacity_atomic: AtomicUsize,
@@ -1766,6 +1850,7 @@ struct CtBlockCache {
     parsed_used_bytes: AtomicUsize,
     table_ids: RwLock<HashMap<String, u32>>,
     next_table_id: AtomicU32,
+    counters: CtBlockCacheCounters,
 }
 
 impl CtBlockCache {
@@ -1796,6 +1881,7 @@ impl CtBlockCache {
             parsed_used_bytes: AtomicUsize::new(0),
             table_ids: RwLock::new(HashMap::new()),
             next_table_id: AtomicU32::new(1),
+            counters: CtBlockCacheCounters::default(),
         }
     }
 
@@ -1867,6 +1953,10 @@ impl CtBlockCache {
         }
     }
 
+    /// Budget check for a decoded tile of `raw_len` bytes. A refusal while the cache is
+    /// enabled is counted in `decoded_rejected_budget`. The tile reader calls this before
+    /// `insert_decoded_tile` and skips the insert on refusal, and the insert repeats the check,
+    /// so each refused tile is counted once.
     #[inline]
     fn can_accept_decoded_tile(&self, raw_len: usize) -> bool {
         let cap = self.capacity_atomic.load(AtomicOrdering::Relaxed);
@@ -1878,7 +1968,11 @@ impl CtBlockCache {
         let inner_used = self.inner_used_atomic.load(AtomicOrdering::Relaxed);
         let max_dec = dec_budget.min(cap.saturating_sub(inner_used));
         let cur_dec = self.decoded_used_bytes.load(AtomicOrdering::Relaxed);
-        cur_dec.checked_add(tile_bytes).is_some_and(|n| n <= max_dec)
+        let fits = cur_dec.checked_add(tile_bytes).is_some_and(|n| n <= max_dec);
+        if !fits {
+            ct_bump_counter(&self.counters.decoded_rejected_budget);
+        }
+        fits
     }
 
     #[inline]
@@ -1934,11 +2028,18 @@ impl CtBlockCache {
             return;
         }
         if !self.reserve_decoded_bytes(tile_bytes) {
+            if self.capacity_atomic.load(AtomicOrdering::Relaxed) > 0 {
+                ct_bump_counter(&self.counters.decoded_rejected_reserve);
+            }
             return;
         }
         shard.insert(key, data);
     }
 
+    /// Look up cached parsed metadata. Counts a miss when the tier is empty or nothing is
+    /// cached for the key, the same way `get_decoded_tile` does. A found entry is not counted
+    /// here: the caller must validate it against the block bytes and then call
+    /// `note_parsed_hit` or `note_parsed_stale`, so a failed validation is never a hit.
     #[inline]
     fn get_parsed(
         &self,
@@ -1946,15 +2047,51 @@ impl CtBlockCache {
         seg_id: u64,
         col_id: u32,
     ) -> Option<Arc<CtCachedParsedEntry>> {
-        if table_id == 0
-            || self.capacity_atomic.load(AtomicOrdering::Relaxed) == 0
-            || self.parsed_used_bytes.load(AtomicOrdering::Relaxed) == 0
-        {
+        if table_id == 0 || self.capacity_atomic.load(AtomicOrdering::Relaxed) == 0 {
+            return None;
+        }
+        if self.parsed_used_bytes.load(AtomicOrdering::Relaxed) == 0 {
+            ct_bump_counter(&self.counters.parsed_misses);
             return None;
         }
         let sidx = parsed_block_shard_idx(table_id, seg_id, col_id);
         let guard = self.parsed_shards[sidx].read().ok()?;
-        guard.get(&(table_id, seg_id, col_id)).map(Arc::clone)
+        let found = guard.get(&(table_id, seg_id, col_id)).map(Arc::clone);
+        if found.is_none() {
+            ct_bump_counter(&self.counters.parsed_misses);
+        }
+        found
+    }
+
+    /// A parsed entry returned by `get_parsed` matched the block bytes.
+    #[inline(always)]
+    fn note_parsed_hit(&self) {
+        ct_bump_counter(&self.counters.parsed_hits);
+    }
+
+    /// A parsed entry returned by `get_parsed` did not match the block bytes (the block was
+    /// rewritten under the same key); this is a miss and the block is parsed again.
+    #[inline(always)]
+    fn note_parsed_stale(&self) {
+        ct_bump_counter(&self.counters.parsed_misses);
+    }
+
+    /// A block of a cacheable column was read with only some of its tiles decoded, so it was
+    /// not offered to the raw tier. Not counted while the cache is disabled.
+    #[inline]
+    fn note_partial_not_admitted(&self) {
+        if self.capacity_atomic.load(AtomicOrdering::Relaxed) > 0 {
+            ct_bump_counter(&self.counters.partial_not_admitted);
+        }
+    }
+
+    /// A sparse tiled-string block was assembled from its active tiles only, so it was not
+    /// offered to the raw tier. Not counted while the cache is disabled.
+    #[inline]
+    fn note_sparse_not_admitted(&self) {
+        if self.capacity_atomic.load(AtomicOrdering::Relaxed) > 0 {
+            ct_bump_counter(&self.counters.sparse_not_admitted);
+        }
     }
 
     fn insert_parsed(
@@ -1966,7 +2103,11 @@ impl CtBlockCache {
     ) {
         let cap = self.capacity_atomic.load(AtomicOrdering::Relaxed);
         let max_parsed = cap / 2;
-        if table_id == 0 || max_parsed == 0 || entry.approx_bytes > max_parsed {
+        if table_id == 0 || cap == 0 {
+            return;
+        }
+        if max_parsed == 0 || entry.approx_bytes > max_parsed {
+            ct_bump_counter(&self.counters.parsed_rejected);
             return;
         }
         let sidx = parsed_block_shard_idx(table_id, seg_id, col_id);
@@ -1992,6 +2133,9 @@ impl CtBlockCache {
         }
         let cur = self.parsed_used_bytes.load(AtomicOrdering::Relaxed);
         if cur.saturating_add(entry.approx_bytes) > max_parsed {
+            if !shard.is_empty() {
+                ct_bump_counter(&self.counters.parsed_shard_drains);
+            }
             let mut freed = 0usize;
             for (_, v) in shard.drain() {
                 freed = freed.saturating_add(v.approx_bytes);
@@ -2006,6 +2150,7 @@ impl CtBlockCache {
                 .saturating_add(entry.approx_bytes)
                 > max_parsed
             {
+                ct_bump_counter(&self.counters.parsed_rejected);
                 return;
             }
         }
@@ -2055,7 +2200,12 @@ impl CtBlockCache {
 
     fn get(&self, table: &str, seg_id: u64, col_id: u32) -> Option<Arc<Vec<u8>>> {
         let guard = self.inner.read().ok()?;
-        if guard.capacity_bytes == 0 || guard.entries.is_empty() {
+        if guard.capacity_bytes == 0 {
+            return None;
+        }
+        if guard.entries.is_empty() {
+            // Counted apart from `misses` so the legacy stats tuple keeps its meaning.
+            ct_bump_counter(&self.counters.raw_misses_empty);
             return None;
         }
         // Avoid allocating key String when cache is empty; look up via owned key otherwise.
@@ -2071,6 +2221,19 @@ impl CtBlockCache {
         }
     }
 
+    /// True when `(table, seg_id, col_id)` is cached. Unlike [`Self::get`] this does not set the
+    /// CLOCK reference bit or touch the hit/miss counters, so read-ahead planning cannot change
+    /// eviction order or cache statistics.
+    fn contains(&self, table: &str, seg_id: u64, col_id: u32) -> bool {
+        let Ok(guard) = self.inner.read() else {
+            return false;
+        };
+        if guard.capacity_bytes == 0 || guard.entries.is_empty() {
+            return false;
+        }
+        guard.index.contains_key(&(table.to_string(), seg_id, col_id))
+    }
+
     fn insert(&self, table: &str, seg_id: u64, col_id: u32, data: Arc<Vec<u8>>) {
         let bytes = data.len().saturating_add(128);
         let Ok(mut g) = self.inner.write() else {
@@ -2079,6 +2242,11 @@ impl CtBlockCache {
         let dec_used = self.decoded_used_bytes.load(AtomicOrdering::Acquire);
         let eff_cap = g.capacity_bytes.saturating_sub(dec_used);
         if eff_cap == 0 || bytes > eff_cap {
+            // A disabled cache (capacity 0) refuses every insert; only count refusals of an
+            // enabled cache.
+            if g.capacity_bytes > 0 {
+                ct_bump_counter(&self.counters.raw_rejected);
+            }
             return;
         }
         let key = (table.to_string(), seg_id, col_id);
@@ -2347,6 +2515,51 @@ impl CtBlockCache {
         )
     }
 
+    /// Per-tier snapshot. The legacy `stats()` tuple is unchanged and does not include the
+    /// parsed tier or any of the admission counters.
+    fn stats_detailed(&self) -> BlockCacheStatsDetailed {
+        let (raw_used_bytes, raw_entries) = self
+            .inner
+            .read()
+            .map(|g| (g.used_bytes, g.entries.len()))
+            .unwrap_or((0, 0));
+        let decoded_entries: usize = self
+            .decoded_shards
+            .iter()
+            .map(|s| s.read().map(|g| g.len()).unwrap_or(0))
+            .sum();
+        let parsed_entries: usize = self
+            .parsed_shards
+            .iter()
+            .map(|s| s.read().map(|g| g.len()).unwrap_or(0))
+            .sum();
+        let load = |c: &AtomicU64| c.load(AtomicOrdering::Relaxed);
+        let c = &self.counters;
+        BlockCacheStatsDetailed {
+            capacity_bytes: self.capacity_atomic.load(AtomicOrdering::Relaxed),
+            raw_hits: load(&self.hits),
+            raw_misses: load(&self.misses),
+            raw_misses_empty: load(&c.raw_misses_empty),
+            raw_rejected: load(&c.raw_rejected),
+            raw_used_bytes,
+            raw_entries,
+            decoded_hits: load(&self.decoded_hits),
+            decoded_misses: load(&self.decoded_misses),
+            decoded_rejected_budget: load(&c.decoded_rejected_budget),
+            decoded_rejected_reserve: load(&c.decoded_rejected_reserve),
+            decoded_used_bytes: self.decoded_used_bytes.load(AtomicOrdering::Relaxed),
+            decoded_entries,
+            parsed_hits: load(&c.parsed_hits),
+            parsed_misses: load(&c.parsed_misses),
+            parsed_rejected: load(&c.parsed_rejected),
+            parsed_shard_drains: load(&c.parsed_shard_drains),
+            parsed_used_bytes: self.parsed_used_bytes.load(AtomicOrdering::Relaxed),
+            parsed_entries,
+            partial_not_admitted: load(&c.partial_not_admitted),
+            sparse_not_admitted: load(&c.sparse_not_admitted),
+        }
+    }
+
     #[cfg(test)]
     fn decoded_tile_stats(&self) -> (u64, u64, usize, usize) {
         let dec_used = self.decoded_used_bytes.load(AtomicOrdering::Relaxed);
@@ -2369,12 +2582,142 @@ const CT_TILE_ROWS: usize = 32_768;
 /// Maximum parallel worker threads for intra-segment decode/filter/aggregate/ingest.
 const CT_MAX_WORKERS: usize = 32;
 
-#[inline]
-pub(crate) fn ct_worker_count() -> usize {
+/// Optional environment override for the custom-table worker cap. It exists so the worker count
+/// can be measured (for example a 32-vCPU host capped at 16) without a rebuild. It is read once
+/// per process; when unset the default below is used, exactly as before.
+const CT_MAX_WORKERS_ENV: &str = "TRAJECTDB_CT_MAX_WORKERS";
+
+/// Default worker cap: available CPUs clamped to `1..=CT_MAX_WORKERS` (unchanged behaviour).
+fn ct_default_worker_count() -> usize {
     std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(4)
         .clamp(1, CT_MAX_WORKERS)
+}
+
+/// Parse a worker-cap override. Missing, empty, non-numeric and `0` values return `None`, so the
+/// caller keeps the default. Any other value is clamped to `1..=CT_MAX_WORKERS`.
+fn parse_ct_worker_override(raw: Option<&str>) -> Option<usize> {
+    let n: usize = raw?.trim().parse().ok()?;
+    if n == 0 {
+        return None;
+    }
+    Some(n.clamp(1, CT_MAX_WORKERS))
+}
+
+/// `(default, override)` worker caps, computed once.
+static CT_WORKER_CAP: std::sync::OnceLock<(usize, Option<usize>)> = std::sync::OnceLock::new();
+
+#[inline]
+fn ct_worker_caps() -> (usize, Option<usize>) {
+    *CT_WORKER_CAP.get_or_init(|| {
+        (
+            ct_default_worker_count(),
+            parse_ct_worker_override(std::env::var(CT_MAX_WORKERS_ENV).ok().as_deref()),
+        )
+    })
+}
+
+/// Pure worker-cap rule. With no override the default is used, exactly as before. With an
+/// override, the default is still used while a replicated Raft entry is applied (`in_apply`):
+/// some float aggregation paths merge per-worker partials, so their rounding can depend on the
+/// worker count, and the override must not change what a follower computes.
+#[inline]
+fn select_ct_worker_cap(default_cap: usize, override_cap: Option<usize>, in_apply: bool) -> usize {
+    match override_cap {
+        Some(cap) if !in_apply => cap,
+        _ => default_cap,
+    }
+}
+
+thread_local! {
+    /// Worker cap pinned on this thread. Tasks run by the `ScopedWorkerPool` (`query::morsel`),
+    /// and the scoped helper threads in this module and in the executor's parallel dimension
+    /// loader, get the cap their caller resolved (see [`ct_worker_cap_to_pin`]). So
+    /// `ct_worker_count()` on those threads agrees with the thread that started the work,
+    /// including its Raft-apply state, which is per-thread. Threads started any other way are not
+    /// covered. Only set while an override is configured, or by the test hook; otherwise `None`.
+    static CT_WORKER_CAP_PINNED: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+/// Run `f` with `ct_worker_count()` returning `cap` on the current thread; the previous value is
+/// restored afterwards, also when `f` unwinds.
+pub(crate) fn with_pinned_ct_worker_cap<R>(cap: usize, f: impl FnOnce() -> R) -> R {
+    struct Restore(Option<usize>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            CT_WORKER_CAP_PINNED.with(|c| c.set(self.0));
+        }
+    }
+    let _restore = Restore(CT_WORKER_CAP_PINNED.with(|c| c.replace(Some(cap))));
+    f()
+}
+
+/// The cap a task handed to another thread must pin so that nested `ct_worker_count()` calls
+/// there agree with this thread. `None` when nothing needs pinning: with no override configured
+/// (the default) every thread already computes the same default, so this is a single
+/// `OnceLock` read and no task is wrapped.
+#[inline]
+pub(crate) fn ct_worker_cap_to_pin() -> Option<usize> {
+    let (_, override_cap) = ct_worker_caps();
+    if override_cap.is_none() && !cfg!(test) {
+        return None;
+    }
+    if let Some(cap) = CT_WORKER_CAP_PINNED.with(|c| c.get()) {
+        return Some(cap);
+    }
+    override_cap.map(|_| ct_worker_count())
+}
+
+/// Run `f` with `cap` pinned when it is `Some`, else unchanged. For tasks moved to other threads
+/// outside the worker pool (which pins on its own).
+#[inline]
+pub(crate) fn with_ct_worker_cap_pin<R>(pin: Option<usize>, f: impl FnOnce() -> R) -> R {
+    match pin {
+        Some(cap) => with_pinned_ct_worker_cap(cap, f),
+        None => f(),
+    }
+}
+
+/// Run `f` with `ct_worker_count()` returning `cap` on the current thread and on pool threads
+/// that run its tasks (test only). Other tests running in parallel are not affected.
+#[cfg(test)]
+pub(crate) fn with_ct_worker_cap_for_test<R>(cap: usize, f: impl FnOnce() -> R) -> R {
+    with_pinned_ct_worker_cap(cap.clamp(1, CT_MAX_WORKERS), f)
+}
+
+#[inline]
+pub(crate) fn ct_worker_count() -> usize {
+    let (default_cap, override_cap) = ct_worker_caps();
+    if override_cap.is_none() && !cfg!(test) {
+        // Default configuration: unchanged behaviour, no thread-local read.
+        return default_cap;
+    }
+    if let Some(cap) = CT_WORKER_CAP_PINNED.with(|c| c.get()) {
+        return cap;
+    }
+    let in_apply = override_cap.is_some()
+        && (crate::engine::in_replicated_apply()
+            || crate::cluster::multi_raft::current_raft_apply_entry().is_some());
+    select_ct_worker_cap(default_cap, override_cap, in_apply)
+}
+
+/// Pack a join-tile scan's fan-out into one `u64` (bits 0..8 mode, 8..24 `max_workers`,
+/// 24..40 segment workers) so it can be recorded with a single `Relaxed` store per scan.
+#[inline]
+fn pack_join_scan_fanout(mode: u8, max_workers: usize, seg_workers: usize) -> u64 {
+    (mode as u64)
+        | ((max_workers.min(0xFFFF) as u64) << 8)
+        | ((seg_workers.min(0xFFFF) as u64) << 24)
+}
+
+#[inline]
+fn unpack_join_scan_fanout(v: u64) -> (u8, usize, usize) {
+    (
+        (v & 0xFF) as u8,
+        ((v >> 8) & 0xFFFF) as usize,
+        ((v >> 24) & 0xFFFF) as usize,
+    )
 }
 
 /// Segment-level fan-out worker count: uses up to `64` concurrent I/O workers when any active
@@ -4169,8 +4512,8 @@ fn extract_clickbench_url_domain_bytes(b: &[u8]) -> &[u8] {
 }
 
 /// Compiled `REGEXP_REPLACE(col, pattern, replacement)` evaluator compiled ONCE per segment/query
-/// using either the O(N) zero-alloc URL-domain fast path or TrajectDB's bounded linear-time
-/// `LinearRegex` engine (0 extra crates, 0 ReDoS!).
+/// using either the O(N) zero-alloc URL-domain fast path or TrajectDB's `LinearRegex` PikeVM
+/// engine (no backtracking, 0 extra crates).
 enum CompiledRegexpReplace {
     ClickBenchUrlDomain,
     Linear {
@@ -4179,7 +4522,12 @@ enum CompiledRegexpReplace {
     },
 }
 
+/// Per-dictionary-entry results of a `Linear` replacement on one dictionary-encoded block:
+/// slot `code` holds `None` when the entry is unchanged. Each slot is filled on first use.
+type RegexpDictMemo = Vec<std::sync::OnceLock<Option<Box<[u8]>>>>;
+
 impl CompiledRegexpReplace {
+    /// `None` only for patterns the row evaluator must handle: empty or not compilable.
     fn compile(pattern: &str, replacement: &str) -> Option<Self> {
         if crate::query::regex::is_url_domain_extract_pattern(pattern, replacement, false) {
             return Some(Self::ClickBenchUrlDomain);
@@ -4194,10 +4542,32 @@ impl CompiledRegexpReplace {
         })
     }
 
+    /// Lazy per-dictionary-code memo for a dictionary-encoded block (`TRA-67`), or `None` when
+    /// the view has no dictionary, the zero-copy URL-domain shortcut applies, or the dictionary
+    /// exceeds 4096 entries or a 4 MiB worst-case bound on retained results.
+    fn dict_memo(&self, view: &CtBlockView<'_>) -> Option<RegexpDictMemo> {
+        let Self::Linear { replacement, .. } = self else {
+            return None;
+        };
+        let entries = view.dict_entries()?;
+        if entries.is_empty() || entries.len() > 4096 {
+            return None;
+        }
+        // Bound retained results per group key. Each replacement byte can
+        // expand to at most the whole input; unmatched bytes are copied once.
+        let mut budget = 4 * 1024 * 1024usize;
+        for b in entries {
+            let upper = b.len().max(1).saturating_mul(replacement.len().saturating_add(1));
+            budget = budget.checked_sub(upper)?;
+        }
+        Some((0..entries.len()).map(|_| std::sync::OnceLock::new()).collect())
+    }
+
     /// Apply replacement to `b`, returning either a zero-copy slice of `b` or a slice of `scratch`.
-    /// Uses the shared linear-time RE2/PikeVM `LinearRegex::replace_into` evaluator (`TRA-67`),
-    /// giving exact leftmost-greedy/lazy capture groups and full `\0`-`\9`, `$0`-`$9`, `${N}`
-    /// expansion identical to the row evaluator.
+    /// Uses the shared PikeVM `LinearRegex::replace_into` evaluator (`TRA-67`) with
+    /// `replace_all = false`, so each value costs one `find_captures_from` pass (see its cost
+    /// note), giving exact leftmost-greedy/lazy capture groups and full `\0`-`\9`, `$0`-`$9`,
+    /// `${N}` expansion identical to the row evaluator.
     #[inline]
     fn apply_bytes<'a>(&self, b: &'a [u8], scratch: &'a mut Vec<u8>) -> &'a [u8] {
         match self {
@@ -4216,6 +4586,13 @@ impl CompiledRegexpReplace {
                 }
             }
         }
+    }
+
+    /// The memo slot value for dictionary entry `b`: `None` when the result is `b` itself.
+    fn replace_owned(&self, b: &[u8]) -> Option<Box<[u8]>> {
+        let mut out = Vec::new();
+        let r = self.apply_bytes(b, &mut out);
+        (r != b).then(|| r.into())
     }
 }
 
@@ -7466,7 +7843,9 @@ pub enum CustomGroupKey {
         else_val: String,
     },
     /// Regex replacement on a string column (`Q28`: `REGEXP_REPLACE(Referer, pat, repl)`),
-    /// compiled ONCE per query/segment with an O(N) zero-alloc URL-domain fast path.
+    /// compiled ONCE per query/segment with an O(N) zero-alloc URL-domain fast path; other
+    /// literal patterns get the row evaluator's results, computed once per dictionary entry
+    /// on dictionary-encoded blocks.
     RegexpReplace {
         col: String,
         pattern: String,
@@ -9456,6 +9835,11 @@ struct CtsegMeta {
     text_indexes: HashMap<u32, CtsegTextIndex>,
     tde_encrypted: bool,
     dir_crc: u32,
+    /// Per-tile statistics from the optional tile-index trailer (the directory bytes after the
+    /// last entry), decoded and checked once when this meta is built by open or write, and
+    /// shared by clones. The trailer bytes are not kept. `None` for TDE and V1 segments and for
+    /// any trailer that fails a check.
+    tile_index: Option<Arc<CtsegTileStats>>,
 }
 
 impl CtsegMeta {
@@ -9736,6 +10120,20 @@ impl StagedCustomTableRefresh {
     }
 }
 
+/// Map a Raft step ordinal loaded from `manifest.json` or a table WAL frame (`TRA-405`).
+///
+/// Current builds number steps `statement * 1024 + action`, so every step they persist is at
+/// least 1025. A persisted step in `1..1024` was written by an older build that numbered each
+/// write call from 1; it cannot be compared with current ordinals, so it is read as `u32::MAX`
+/// and covers every write to this table in that entry.
+fn normalize_persisted_raft_step(raw_step: u32) -> u32 {
+    if raw_step > 0 && raw_step < 1024 {
+        u32::MAX
+    } else {
+        raw_step
+    }
+}
+
 #[derive(Debug, Clone)]
 struct TableManifest {
     active_seg_ids: Vec<u64>,
@@ -9858,12 +10256,9 @@ impl TableManifest {
                         arr.get(1).and_then(JsonValue::as_u64),
                     )
                 {
-                    let raw_step = u32::try_from(step_u64).unwrap_or(u32::MAX);
-                    let step = if raw_step > 0 && raw_step < 1024 {
-                        u32::MAX
-                    } else {
-                        raw_step
-                    };
+                    let step = normalize_persisted_raft_step(
+                        u32::try_from(step_u64).unwrap_or(u32::MAX),
+                    );
                     applied_raft_steps.insert(sid, (idx, step));
                     applied_raft_indices
                         .entry(sid)
@@ -9941,6 +10336,18 @@ struct TableState {
     total_segments_pruned: Arc<AtomicU64>,
     last_scan_pgm_tiles_skipped: Arc<AtomicU64>,
     total_pgm_tiles_skipped: Arc<AtomicU64>,
+    /// Fan-out of the most recent `scan_segment_tiles_for_join*` call, packed by
+    /// [`pack_join_scan_fanout`]: scan mode (1, 2 or 3), `max_workers` and segment workers.
+    /// Written once per scan with `Relaxed`; read for measurement only.
+    last_join_scan_fanout: Arc<AtomicU64>,
+    /// Files opened only to issue read-ahead hints (cumulative). Lets tests check that hot,
+    /// fully cached scans open nothing extra.
+    io_hint_opens: Arc<AtomicU64>,
+    /// Byte ranges passed to `hint_column_range_willneed` by the segment prefetch paths (cumulative).
+    io_hint_ranges: Arc<AtomicU64>,
+    /// Tiles ruled out by per-tile zone maps (optional tile index) in the latest typed scan.
+    last_scan_zm_tiles_skipped: Arc<AtomicU64>,
+    total_zm_tiles_skipped: Arc<AtomicU64>,
 }
 
 impl TableState {
@@ -9997,6 +10404,11 @@ impl TableState {
             total_segments_pruned: Arc::new(AtomicU64::new(0)),
             last_scan_pgm_tiles_skipped: Arc::new(AtomicU64::new(0)),
             total_pgm_tiles_skipped: Arc::new(AtomicU64::new(0)),
+            last_join_scan_fanout: Arc::new(AtomicU64::new(0)),
+            io_hint_opens: Arc::new(AtomicU64::new(0)),
+            io_hint_ranges: Arc::new(AtomicU64::new(0)),
+            last_scan_zm_tiles_skipped: Arc::new(AtomicU64::new(0)),
+            total_zm_tiles_skipped: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -11029,6 +11441,11 @@ impl CustomTableStore {
 
     /// Open `<data_dir>/custom_tables/` with an optional KMS [`KeyRing`] and a
     /// [`CompressionProfile`] controlling `.ctseg` inner column compression (`Fast`/`Balanced`/`Max`).
+    ///
+    /// The `.ctseg` metadata of a table with two or more segments is read on the process-wide
+    /// scoped worker pool (`ScopedWorkerPool::global`), up to one task per CPU, so open creates
+    /// that pool if no query has yet, as the remote mount path already does. Tables are still
+    /// opened one after another, and results and errors follow manifest order.
     pub fn open_with_keyring_and_profile(
         data_dir: impl AsRef<Path>,
         key_ring: Option<KeyRing>,
@@ -11236,6 +11653,14 @@ impl CustomTableStore {
     /// Snapshot CLOCK-LRU block cache statistics: `(hits, misses, used_bytes, entry_count)`.
     pub fn block_cache_stats(&self) -> (u64, u64, usize, usize) {
         self.block_cache.stats()
+    }
+
+    /// Per-tier block cache snapshot: hits, misses, refusals and bytes for the raw block,
+    /// decoded tile and parsed metadata tiers, plus blocks that were read but never offered
+    /// to the cache. Counters are cumulative and are not reset by
+    /// [`Self::clear_block_cache`]; take the difference of two snapshots.
+    pub fn block_cache_stats_detailed(&self) -> BlockCacheStatsDetailed {
+        self.block_cache.stats_detailed()
     }
 
     /// Currently mounted remote manifest epoch (0 for purely local stores).
@@ -12346,7 +12771,7 @@ impl CustomTableStore {
         self.persist_entry(&state, None)?;
         ddl.insert(name, state)?;
         drop(ddl);
-        self.maybe_checkpoint_catalog()?;
+        self.checkpoint_catalog_after_delta()?;
         Ok(())
     }
 
@@ -12395,7 +12820,7 @@ impl CustomTableStore {
         remove_dir_if_exists(&self.table_dir(table))?;
         drop(_writer);
         drop(ddl);
-        self.maybe_checkpoint_catalog()?;
+        self.checkpoint_catalog_after_delta()?;
         Ok(true)
     }
 
@@ -12485,6 +12910,27 @@ impl CustomTableStore {
         Ok(())
     }
 
+    /// TRA-238: reject caller rows whose value for a `Vector(N)` column is not exactly `N` finite
+    /// numbers (the insert check), before an `UPDATE` is proposed to Raft. A committed entry keeps
+    /// the permissive coercion when it is applied (`normalize_mutated_row`), so this leader-side
+    /// check is where such an update is refused on Multi-Raft shards. Values for columns of other
+    /// types are not judged. The name resolves like
+    /// [`Self::reject_undecodable_container_rows`]; an unknown table is left to the statement.
+    pub fn reject_invalid_vector_rows(&self, table: &str, rows: &[CustomRow]) -> Result<()> {
+        let Some(state) = self.tables.lookup(table, true)? else {
+            return Ok(());
+        };
+        for row in rows {
+            for col in &state.schema.columns {
+                if let Some(value) = row.get(&col.name) {
+                    // Only `Vector(N)` (also inside `Nullable`/`LowCardinality`) can fail here.
+                    col.prepare_insert_value(value)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Count how many active `.ctseg` segments of `table` carry a loaded `PgmIndex` sidecar.
     pub fn table_pgm_indexed_segments(&self, table: &str) -> Result<usize> {
         let guard = self.tables.get(table)?;
@@ -12568,6 +13014,37 @@ impl CustomTableStore {
         let state = &*guard;
         Ok(state
             .last_scan_pgm_tiles_skipped
+            .load(AtomicOrdering::Relaxed))
+    }
+
+    /// Fan-out of the most recent `scan_segment_tiles_for_join*` call on `table`, as
+    /// `(mode, max_workers, seg_workers)`. Mode 1 is parallel multi-segment streaming, 2 is the
+    /// wave-parallel path, 3 is the single-segment / one-worker path, and 0 means no join-tile scan
+    /// has reached the segment loop yet. Measurement only.
+    pub fn last_join_scan_fanout(&self, table: &str) -> Result<(u8, usize, usize)> {
+        let guard = self.tables.get(table)?;
+        Ok(unpack_join_scan_fanout(
+            guard.last_join_scan_fanout.load(AtomicOrdering::Relaxed),
+        ))
+    }
+
+    /// Cumulative `(files opened only for hints, ranges hinted)` by the segment read-ahead paths
+    /// on `table`. Measurement and tests only.
+    pub fn io_hint_stats(&self, table: &str) -> Result<(u64, u64)> {
+        let guard = self.tables.get(table)?;
+        Ok((
+            guard.io_hint_opens.load(AtomicOrdering::Relaxed),
+            guard.io_hint_ranges.load(AtomicOrdering::Relaxed),
+        ))
+    }
+
+    /// Number of `.ctseg` tiles ruled out by per-tile zone maps (the optional tile index) during
+    /// the most recent typed-column load on `table`.
+    pub fn last_scan_zm_tiles_skipped(&self, table: &str) -> Result<u64> {
+        let guard = self.tables.get(table)?;
+        let state = &*guard;
+        Ok(state
+            .last_scan_zm_tiles_skipped
             .load(AtomicOrdering::Relaxed))
     }
 
@@ -19995,6 +20472,16 @@ impl CustomTableStore {
 
         let mut needed_names: Vec<&str> = Vec::new();
         for gk in group_keys {
+            // Decline unsupported replacements before loading blocks for any scan strategy.
+            if let CustomGroupKey::RegexpReplace {
+                pattern,
+                replacement,
+                ..
+            } = gk
+                && CompiledRegexpReplace::compile(pattern, replacement).is_none()
+            {
+                return Ok(None);
+            }
             gk.collect_col_names(&mut needed_names);
         }
         for agg in aggs {
@@ -21821,24 +22308,27 @@ impl CustomTableStore {
 
             let (a_surviving, b_surviving): (Vec<usize>, Vec<usize>) =
                 if seg.is_remote() && a_ok && b_ok {
+                    let cap_pin = ct_worker_cap_to_pin();
                     let (a_res, b_res): (Result<Vec<usize>>, Result<Vec<usize>>) =
                         std::thread::scope(|scope| {
                             let b_handle = scope.spawn(|| -> Result<Vec<usize>> {
-                                let mut b_file = seg.open_reader()?;
-                                let mut b_cache: HashMap<u32, Arc<Vec<u8>>> = HashMap::new();
-                                filter_segment_surviving_rows_plan(
-                                    &mut b_file,
-                                    seg,
-                                    schema_ref,
-                                    b_preds,
-                                    b_plan_ref,
-                                    &empty_keep,
-                                    &mut b_cache,
-                                    None,
-                                    None,
-                                    kr_ref,
-                                    bc_ref,
-                                )
+                                with_ct_worker_cap_pin(cap_pin, || -> Result<Vec<usize>> {
+                                    let mut b_file = seg.open_reader()?;
+                                    let mut b_cache: HashMap<u32, Arc<Vec<u8>>> = HashMap::new();
+                                    filter_segment_surviving_rows_plan(
+                                        &mut b_file,
+                                        seg,
+                                        schema_ref,
+                                        b_preds,
+                                        b_plan_ref,
+                                        &empty_keep,
+                                        &mut b_cache,
+                                        None,
+                                        None,
+                                        kr_ref,
+                                        bc_ref,
+                                    )
+                                })
                             });
                             let a_out = (|| -> Result<Vec<usize>> {
                                 let mut a_file = seg.open_reader()?;
@@ -22581,11 +23071,13 @@ impl CustomTableStore {
                     seg,
                     &state.schema,
                     &pred_plan,
+                    preds,
                     &load_col_indices,
                     &out_col_indices,
                     &empty_template,
                     1,
                     Some(&mut pgm_tiles_skipped),
+                    None,
                     kr.as_ref(),
                     Some(self.block_cache.as_ref()),
                 )?
@@ -22612,21 +23104,32 @@ impl CustomTableStore {
         // Fast path: 1 active segment and empty memtable -> zero cross-segment merging!
         if active_segs.len() == 1 && state.memtable.is_empty() {
             let mut pgm_tiles_skipped = 0u64;
+            let mut zm_tiles_skipped = 0u64;
             let Some(tbl) = extract_segment_typed_table(
                 active_segs[0],
                 &state.schema,
                 &pred_plan,
+                preds,
                 &load_col_indices,
                 &out_col_indices,
                 &empty_template,
                 ct_worker_count(),
                 Some(&mut pgm_tiles_skipped),
+                Some(&mut zm_tiles_skipped),
                 kr.as_ref(),
                 Some(self.block_cache.as_ref()),
             )?
             else {
                 return Ok(None);
             };
+            state
+                .last_scan_zm_tiles_skipped
+                .store(zm_tiles_skipped, AtomicOrdering::Relaxed);
+            if zm_tiles_skipped > 0 {
+                state
+                    .total_zm_tiles_skipped
+                    .fetch_add(zm_tiles_skipped, AtomicOrdering::Relaxed);
+            }
             state
                 .last_scan_segments_total
                 .store(total_segs, AtomicOrdering::Relaxed);
@@ -22652,6 +23155,7 @@ impl CustomTableStore {
         // Multi-segment + memtable path: extract active segments IN PARALLEL across CPU threads,
         // preserving exact segment order, then concatenate cleanly!
         let mut pgm_tiles_skipped = 0u64;
+        let mut zm_tiles_skipped = 0u64;
         let mut combined: Option<CtTypedColumnarTable> = None;
         let total_workers = ct_worker_count();
         let seg_workers = ct_seg_io_workers(&active_segs);
@@ -22663,6 +23167,7 @@ impl CustomTableStore {
             let per_seg_workers = (total_workers / seg_workers).max(1);
             let next_seg = AtomicUsize::new(0);
             let pgm_skipped_atomic = AtomicU64::new(0);
+            let zm_skipped_atomic = AtomicU64::new(0);
             let segs_ref = active_segs.as_slice();
             let schema_ref = &state.schema;
             let plan_ref = &pred_plan;
@@ -22673,10 +23178,12 @@ impl CustomTableStore {
             let bc_ref = Some(self.block_cache.as_ref());
             let next_ref = &next_seg;
             let pgm_ref = &pgm_skipped_atomic;
+            let zm_ref = &zm_skipped_atomic;
             let worker_parts: Vec<Vec<(usize, Option<CtTypedColumnarTable>)>> =
                 run_ct_workers(seg_workers, |_| {
                     let mut local = Vec::new();
                     let mut local_skipped = 0u64;
+                    let mut local_zm_skipped = 0u64;
                     loop {
                         let idx = next_ref.fetch_add(1, AtomicOrdering::Relaxed);
                         if idx >= segs_ref.len() {
@@ -22686,11 +23193,13 @@ impl CustomTableStore {
                             segs_ref[idx],
                             schema_ref,
                             plan_ref,
+                            preds,
                             load_ref,
                             out_ref,
                             empty_ref,
                             per_seg_workers,
                             Some(&mut local_skipped),
+                            Some(&mut local_zm_skipped),
                             kr_ref,
                             bc_ref,
                         )?;
@@ -22699,9 +23208,13 @@ impl CustomTableStore {
                     if local_skipped > 0 {
                         pgm_ref.fetch_add(local_skipped, AtomicOrdering::Relaxed);
                     }
+                    if local_zm_skipped > 0 {
+                        zm_ref.fetch_add(local_zm_skipped, AtomicOrdering::Relaxed);
+                    }
                     Ok(local)
                 })?;
             pgm_tiles_skipped = pgm_skipped_atomic.load(AtomicOrdering::Relaxed);
+            zm_tiles_skipped = zm_skipped_atomic.load(AtomicOrdering::Relaxed);
             let mut ordered: Vec<Option<Option<CtTypedColumnarTable>>> =
                 (0..active_segs.len()).map(|_| None).collect();
             for wp in worker_parts {
@@ -22730,11 +23243,13 @@ impl CustomTableStore {
                     seg,
                     &state.schema,
                     &pred_plan,
+                    preds,
                     &load_col_indices,
                     &out_col_indices,
                     &empty_template,
                     ct_worker_count(),
                     Some(&mut pgm_tiles_skipped),
+                    Some(&mut zm_tiles_skipped),
                     kr.as_ref(),
                     Some(self.block_cache.as_ref()),
                 )?
@@ -22794,6 +23309,14 @@ impl CustomTableStore {
             state
                 .total_pgm_tiles_skipped
                 .fetch_add(pgm_tiles_skipped, AtomicOrdering::Relaxed);
+        }
+        state
+            .last_scan_zm_tiles_skipped
+            .store(zm_tiles_skipped, AtomicOrdering::Relaxed);
+        if zm_tiles_skipped > 0 {
+            state
+                .total_zm_tiles_skipped
+                .fetch_add(zm_tiles_skipped, AtomicOrdering::Relaxed);
         }
 
         Ok(Some(combined.unwrap_or(CtTypedColumnarTable {
@@ -23652,6 +24175,29 @@ impl CustomTableStore {
             let next_ref = &next_seg;
             let pgm_ref = &pgm_skipped_atomic;
             let fb_ref = &fallback_atomic;
+            state.last_join_scan_fanout.store(
+                pack_join_scan_fanout(1, max_workers, seg_workers),
+                AtomicOrdering::Relaxed,
+            );
+
+            // Read-ahead hints (advisory only, results unchanged). Decided once here, on the
+            // calling thread, after the access and TDE checks above.
+            // 1. Look-ahead: the worker that claims segment `i` hints the uncached blocks of
+            //    segment `i + seg_workers` (see `SegLookaheadHints`). With late materialization
+            //    only phase-1 columns are hinted, so phase-2 columns are still read only for
+            //    segments that keep rows.
+            // 2. Phase 2: once this scan's own phase-1 results show that nearly every segment
+            //    keeps rows (`Phase2HintGate`), a segment's phase-2 blocks are hinted together
+            //    with its phase-1 read.
+            let hints_on = ct_willneed_hints_allowed();
+            let lookahead_cids: &[u32] = if use_late_mat { p1_cids_ref } else { req_cids_ref };
+            let lookahead = hints_on
+                .then(|| SegLookaheadHints::new(segs_ref, lookahead_cids, seg_workers, bc));
+            let lookahead_ref = lookahead.as_ref();
+            let p2_gate = Phase2HintGate::new();
+            let p2_gate_ref = &p2_gate;
+            let hint_opens_ref: &AtomicU64 = &state.io_hint_opens;
+            let hint_ranges_ref: &AtomicU64 = &state.io_hint_ranges;
 
             let _ = run_ct_workers(seg_workers, |_| {
                 let mut local_sk = 0u64;
@@ -23665,6 +24211,17 @@ impl CustomTableStore {
                     let idx = next_ref.fetch_add(1, AtomicOrdering::Relaxed);
                     if idx >= segs_ref.len() {
                         break;
+                    }
+                    if let Some(la) = lookahead_ref {
+                        la.on_claim(
+                            idx,
+                            schema_ref,
+                            plan_ref,
+                            kr_ref,
+                            bc,
+                            hint_opens_ref,
+                            hint_ranges_ref,
+                        );
                     }
                     let seg = segs_ref[idx];
                     let row_count = seg.row_count as usize;
@@ -23698,7 +24255,19 @@ impl CustomTableStore {
                     let mut tile_sels_opt: Option<Vec<Vec<u16>>> = None;
 
                     if use_late_mat {
-                        read_ctseg_raw_blocks_selective_lazy(
+                        // Phase-2 blocks are pre-hinted only when the whole segment is in play
+                        // (PGM `Full`) and the gate has seen that phase 1 keeps rows in nearly
+                        // every segment of this scan. The reader issues the hint only if phase 1
+                        // misses the block cache.
+                        let p2_hint: &[u32] = if hints_on
+                            && pgm_row_window.is_none()
+                            && p2_gate_ref.is_open()
+                        {
+                            p2_cids_ref
+                        } else {
+                            &[]
+                        };
+                        read_ctseg_raw_blocks_selective_lazy_with_hint(
                             &mut file_opt,
                             seg,
                             p1_cids_ref,
@@ -23708,6 +24277,8 @@ impl CustomTableStore {
                             schema_ref,
                             kr_ref,
                             bc,
+                            p2_hint,
+                            Some(hint_ranges_ref),
                         )?;
                         let mut p1_views: Vec<CtBlockView<'_>> =
                             Vec::with_capacity(pred_cols_ref.len());
@@ -23744,6 +24315,7 @@ impl CustomTableStore {
                         }
                         let p1_bound = BoundTilePlan::bind(plan_ref, &p1_map, &p1_views);
                         if p1_bound.always_false {
+                            p2_gate_ref.record(false);
                             continue;
                         }
                         let mut full_sels = vec![Vec::new(); num_tiles];
@@ -23781,6 +24353,7 @@ impl CustomTableStore {
                         drop(p1_cursors);
                         drop(p1_bound);
                         drop(p1_views);
+                        p2_gate_ref.record(any_hit);
                         if !any_hit {
                             continue;
                         }
@@ -23938,6 +24511,14 @@ impl CustomTableStore {
             let req_cids_ref = req_cids.as_slice();
             let kr_ref = kr.as_ref();
             let probe_ref = &probe_fn;
+            // No read-ahead hints here: with local segments this mode only runs when
+            // `active_segs.len() <= max_workers`, so all segments form one wave whose first reads
+            // already run concurrently, and the per-scan phase-2 gate would have no evidence
+            // before those reads start.
+            state.last_join_scan_fanout.store(
+                pack_join_scan_fanout(2, max_workers, active_segs.len().min(max_workers.max(8))),
+                AtomicOrdering::Relaxed,
+            );
 
             for wave in active_segs.chunks(max_workers.max(8)) {
                 let mut wave_segs: Vec<(usize, WaveSegRaw)> = Vec::with_capacity(wave.len());
@@ -24397,7 +24978,31 @@ impl CustomTableStore {
             }
         } else {
             // Mode 3: Single-segment (or 1-worker) path — parallelizes tiles within the segment.
-            for seg in &active_segs {
+            state.last_join_scan_fanout.store(
+                pack_join_scan_fanout(3, max_workers, 1),
+                AtomicOrdering::Relaxed,
+            );
+            // Read-ahead hints (advisory only, results unchanged), as in Mode 1: segments are
+            // processed one after another here, so before reading segment `i` the loop hints
+            // segment `i + 1`, and phase-2 blocks join a segment's phase-1 read once this scan's
+            // phase-1 results show that nearly every segment keeps rows.
+            let hints_on = ct_willneed_hints_allowed();
+            let lookahead_cids: &[u32] = if use_late_mat { &p1_cids } else { &req_cids };
+            let lookahead = (hints_on && active_segs.len() >= 2)
+                .then(|| SegLookaheadHints::new(&active_segs, lookahead_cids, 1, bc));
+            let p2_gate = Phase2HintGate::new();
+            for (seg_pos, seg) in active_segs.iter().enumerate() {
+                if let Some(la) = &lookahead {
+                    la.on_claim(
+                        seg_pos,
+                        &state.schema,
+                        &pred_plan,
+                        kr.as_ref(),
+                        bc,
+                        &state.io_hint_opens,
+                        &state.io_hint_ranges,
+                    );
+                }
                 let row_count = seg.row_count as usize;
                 let tile_rows = CT_TILE_ROWS;
                 let num_tiles = row_count.div_ceil(tile_rows);
@@ -24438,7 +25043,15 @@ impl CustomTableStore {
                 let mut tile_sels_opt: Option<Vec<Vec<u16>>> = None;
 
                 if use_late_mat {
-                    read_ctseg_raw_blocks_selective_lazy(
+                    // Same rule as Mode 1: phase-2 pre-hint only for a `Full` PGM window and an
+                    // open gate, and only issued by the reader on a phase-1 cache miss.
+                    let p2_hint: &[u32] =
+                        if hints_on && pgm_row_window.is_none() && p2_gate.is_open() {
+                            &p2_cids
+                        } else {
+                            &[]
+                        };
+                    read_ctseg_raw_blocks_selective_lazy_with_hint(
                         &mut file_opt,
                         seg,
                         &p1_cids,
@@ -24448,6 +25061,8 @@ impl CustomTableStore {
                         &state.schema,
                         kr.as_ref(),
                         bc,
+                        p2_hint,
+                        Some(&*state.io_hint_ranges),
                     )?;
                     let mut p1_views: Vec<CtBlockView<'_>> =
                         Vec::with_capacity(pred_col_indices.len());
@@ -24477,6 +25092,7 @@ impl CustomTableStore {
                     }
                     let p1_bound = BoundTilePlan::bind(&pred_plan, &p1_map, &p1_views);
                     if p1_bound.always_false {
+                        p2_gate.record(false);
                         continue;
                     }
                     let mut full_sels = vec![Vec::new(); num_tiles];
@@ -24552,6 +25168,7 @@ impl CustomTableStore {
                     }
                     drop(p1_bound);
                     drop(p1_views);
+                    p2_gate.record(any_hit);
                     if !any_hit {
                         continue;
                     }
@@ -24852,7 +25469,9 @@ impl CustomTableStore {
         state.schema.schema_version = state.schema.schema_version.saturating_add(1);
         state.rebuild_col_types();
         self.persist_entry(state, None)?;
-        Ok(())
+        drop(guard);
+        drop(lease);
+        self.checkpoint_catalog_after_delta()
     }
 
     /// Drop a column from `table` immediately on read without rewriting
@@ -24967,7 +25586,9 @@ impl CustomTableStore {
         state.rebuild_col_types();
         self.block_cache.invalidate_table(table);
         self.persist_entry(state, None)?;
-        Ok(())
+        drop(guard);
+        drop(lease);
+        self.checkpoint_catalog_after_delta()
     }
 
     /// Modify a column's type and/or default without rewriting historical
@@ -25031,7 +25652,9 @@ impl CustomTableStore {
         state.rebuild_col_types();
         self.block_cache.invalidate_table(table);
         self.persist_entry(state, None)?;
-        Ok(())
+        drop(guard);
+        drop(lease);
+        self.checkpoint_catalog_after_delta()
     }
 
     /// Rename a column while preserving its stable `col_id`, so all historical
@@ -25150,7 +25773,9 @@ impl CustomTableStore {
         state.schema.schema_version = state.schema.schema_version.saturating_add(1);
         state.rebuild_col_types();
         self.persist_entry(state, None)?;
-        Ok(())
+        drop(guard);
+        drop(lease);
+        self.checkpoint_catalog_after_delta()
     }
 
     /// Clear a column's historical values by recording `col_cleared_before_seq[col_id] = next_seq`.
@@ -25227,7 +25852,9 @@ impl CustomTableStore {
             write_table_manifest(&table_dir, &state.schema.name, &manifest, kr.as_ref())?;
             state.record_raft_step(shard_id, raft_index, step);
         }
-        Ok(())
+        drop(guard);
+        drop(lease);
+        self.checkpoint_catalog_after_delta()
     }
 
     /// Crash-safe durable row updates across memtable + `.ctseg` segments
@@ -25503,7 +26130,7 @@ impl CustomTableStore {
         drop(guard);
         drop(lease);
         if updated_count > 0 {
-            self.maybe_checkpoint_catalog()?;
+            self.checkpoint_catalog_after_delta()?;
         }
         Ok(updated_count)
     }
@@ -25635,12 +26262,15 @@ impl CustomTableStore {
         )?;
         if surviving.is_empty() {
             self.persist_entry(state, None)?;
+            drop(guard);
+            drop(lease);
+            self.checkpoint_catalog_after_delta()?;
         }
         Ok(deleted_count)
     }
 
-    /// Rename `old_name` to `new_name`, rejecting reserved names and existing
-    /// targets, renaming directory/WAL atomically, and updating `catalog.json`.
+    /// Refuse `op` on `table` while it is held unavailable because its catalog entry failed to
+    /// load (`TRA-40`), so the operation cannot touch the table's preserved on-disk files.
     pub(crate) fn ensure_not_unavailable(&self, table: &str, op: &str) -> Result<()> {
         if let Ok(unavail) = self.corrupt_unavailable_tables.read()
             && let Some((reason, _)) = unavail.get(&table.to_ascii_lowercase())
@@ -25675,6 +26305,15 @@ impl CustomTableStore {
         )))
     }
 
+    /// Rename `old_name` to `new_name`, rejecting unavailable and reserved names and existing
+    /// targets, then appending the renamed entry to the catalog log.
+    ///
+    /// Unencrypted tables move the table directory, WAL and snapshot to the new name first, then
+    /// write the manifest and append the catalog entry; an error in that commit moves the files
+    /// back. This is not crash-atomic: a crash after the moves and before the catalog append
+    /// leaves the catalog naming the old table while its files sit under the new name (`TRA-40`).
+    /// Encrypted tables stage a re-encoded copy under the new name, append the catalog entry,
+    /// and only then delete the old files.
     pub fn rename_table(
         &self,
         old_name: &str,
@@ -25833,7 +26472,7 @@ impl CustomTableStore {
         }
         drop(_writer);
         drop(ddl);
-        self.maybe_checkpoint_catalog()?;
+        self.checkpoint_catalog_after_delta()?;
         Ok(())
     }
 
@@ -25906,7 +26545,9 @@ impl CustomTableStore {
         remove_file_if_exists(&self.snap_path(table))?;
         init_wal_file(&self.wal_path(table))?;
         self.block_cache.invalidate_table(table);
-        Ok(())
+        drop(guard);
+        drop(lease);
+        self.checkpoint_catalog_after_delta()
     }
 
     /// Merge all `.ctseg` segments + memtable into a single deduplicated,
@@ -25916,8 +26557,12 @@ impl CustomTableStore {
     /// enforcing `TTL` row expiration, and re-sorting `.ctseg` segments by `ORDER BY`).
     pub fn compact_table(&self, table: &str) -> Result<CustomTableCompactionReport> {
         let lease = self.tables.lease(table, false)?;
-        lease.rewrite(table, |state| self.compact_snapshot(table, state),
-            || init_wal_file(&self.wal_path(table)))
+        let report = lease.rewrite(table, |state| self.compact_snapshot(table, state),
+            || init_wal_file(&self.wal_path(table)))?;
+        // A compaction to empty appends a catalog delta; checkpoint with no lease held.
+        drop(lease);
+        self.checkpoint_catalog_after_delta()?;
+        Ok(report)
     }
 
     fn compact_snapshot(&self, table: &str, state: &mut TableState) -> Result<CustomTableCompactionReport> {
@@ -27412,7 +28057,9 @@ impl CustomTableStore {
         state.schema.indexes.push(index);
         state.schema.schema_version = state.schema.schema_version.saturating_add(1);
         self.persist_entry(state, None)?;
-        Ok(())
+        drop(guard);
+        drop(lease);
+        self.checkpoint_catalog_after_delta()
     }
 
     /// Drop a skipping `INDEX` definition from `table`, persisting a catalog delta.
@@ -27463,7 +28110,9 @@ impl CustomTableStore {
         }
         state.schema.schema_version = state.schema.schema_version.saturating_add(1);
         self.persist_entry(state, None)?;
-        Ok(())
+        drop(guard);
+        drop(lease);
+        self.checkpoint_catalog_after_delta()
     }
 
     /// Materialize a declared skipping `INDEX` on `table` (flushing buffered
@@ -27521,7 +28170,9 @@ impl CustomTableStore {
             }
         }
         self.persist_entry(state, None)?;
-        Ok(())
+        drop(guard);
+        drop(lease);
+        self.checkpoint_catalog_after_delta()
     }
 
     /// Clear a declared skipping `INDEX` on `table` (validates ownership & existence).
@@ -27586,7 +28237,9 @@ impl CustomTableStore {
         state.schema.projections.push(projection);
         state.schema.schema_version = state.schema.schema_version.saturating_add(1);
         self.persist_entry(state, None)?;
-        Ok(())
+        drop(guard);
+        drop(lease);
+        self.checkpoint_catalog_after_delta()
     }
 
     /// Drop a `PROJECTION` definition from `table`, persisting a catalog delta.
@@ -27622,7 +28275,9 @@ impl CustomTableStore {
         state.schema.projections.remove(pos);
         state.schema.schema_version = state.schema.schema_version.saturating_add(1);
         self.persist_entry(state, None)?;
-        Ok(())
+        drop(guard);
+        drop(lease);
+        self.checkpoint_catalog_after_delta()
     }
 
     /// Materialize a declared `PROJECTION` on `table` (flushing memtable to disk).
@@ -27657,7 +28312,9 @@ impl CustomTableStore {
         }
         self.flush_state_locked(table, state, false)?;
         self.persist_entry(state, None)?;
-        Ok(())
+        drop(guard);
+        drop(lease);
+        self.checkpoint_catalog_after_delta()
     }
 
     /// Clear a declared `PROJECTION` on `table` (validates ownership & existence).
@@ -27728,7 +28385,9 @@ impl CustomTableStore {
         state.schema.ttl = Some(trimmed.to_string());
         state.schema.schema_version = state.schema.schema_version.saturating_add(1);
         self.persist_entry(state, None)?;
-        Ok(())
+        drop(guard);
+        drop(lease);
+        self.checkpoint_catalog_after_delta()
     }
 
     /// Remove `table`'s ClickHouse `TTL` policy (`ALTER TABLE <table> REMOVE TTL`)
@@ -27749,7 +28408,9 @@ impl CustomTableStore {
         state.schema.ttl = None;
         state.schema.schema_version = state.schema.schema_version.saturating_add(1);
         self.persist_entry(state, None)?;
-        Ok(())
+        drop(guard);
+        drop(lease);
+        self.checkpoint_catalog_after_delta()
     }
 
     /// Update a ClickHouse table `SETTING` (`ALTER TABLE <table> MODIFY SETTING k = v`)
@@ -27786,7 +28447,9 @@ impl CustomTableStore {
             .insert(key_trimmed.to_string(), val_trimmed);
         state.schema.schema_version = state.schema.schema_version.saturating_add(1);
         self.persist_entry(state, None)?;
-        Ok(())
+        drop(guard);
+        drop(lease);
+        self.checkpoint_catalog_after_delta()
     }
 
     /// Update `table`'s ClickHouse `COMMENT '...'` and persist a catalog delta.
@@ -27811,7 +28474,9 @@ impl CustomTableStore {
         };
         state.schema.schema_version = state.schema.schema_version.saturating_add(1);
         self.persist_entry(state, None)?;
-        Ok(())
+        drop(guard);
+        drop(lease);
+        self.checkpoint_catalog_after_delta()
     }
 
     // =========================================================================
@@ -28234,12 +28899,15 @@ impl CustomTableStore {
         Ok(())
     }
 
-    /// Stream the custom-table store as bounded JSON chunks (`<= target_chunk_bytes` each) so
-    /// Multi-Raft Snapshot v2 never materializes all custom-table rows in leader RAM or exceeds
-    /// the wire chunk cap.
+    /// Stream the custom-table store as JSON chunks for Multi-Raft Snapshot v2, so the leader
+    /// never builds one string holding every custom-table row.
     ///
-    /// Chunk 0 carries `"reset": true` and all table schemas; subsequent chunks carry bounded
-    /// `applied_op_ids` dedup histories and bounded row batches for one table at a time.
+    /// Chunk 0 carries `"reset": true` and all table schemas in one chunk; subsequent chunks
+    /// carry `applied_op_ids` dedup histories and row batches for one table at a time. A batch
+    /// is closed before it would pass `target_chunk_bytes` (at least 64 KiB), but a single row
+    /// or dedup entry larger than that travels alone in a larger chunk, and the schema chunk
+    /// is not split. Each `.ctseg` segment is decoded whole before its rows are batched, and
+    /// the caller's `emit` runs while every table's snapshot is pinned (`TRA-64`).
     pub fn stream_snapshot_chunks<F>(
         &self,
         target_chunk_bytes: usize,
@@ -28401,23 +29069,29 @@ impl CustomTableStore {
         if is_reset {
             type ImportedSchemaState = (CustomTableSchema, u64, Vec<(String, usize)>);
             let mut new_schemas: Vec<ImportedSchemaState> = Vec::new();
-            if let Some(arr) = parsed.get("schemas").and_then(|x| x.as_array()) {
-                for item in arr {
-                    let schema_val = item.get("schema").ok_or_else(|| {
-                        DbError::Corruption("snapshot chunk schema entry missing schema".into())
-                    })?;
-                    let mut schema = CustomTableSchema::from_json(schema_val)?;
-                    validate_identifier(&schema.name)?;
-                    schema.ensure_col_ids();
-                    schema.table_uuid = generate_table_uuid();
-                    let next_seq = item
-                        .get("next_seq")
-                        .and_then(|x| x.as_u64())
-                        .unwrap_or(1)
-                        .max(1);
-                    let applied_op_ids = Self::decode_applied_op_ids_json(item);
-                    new_schemas.push((schema, next_seq, applied_op_ids));
-                }
+            // Every exporter writes the `schemas` array, empty when no table is left. A reset
+            // without it is malformed and must not wipe the local catalog (`TRA-199`).
+            let arr = parsed
+                .get("schemas")
+                .and_then(|x| x.as_array())
+                .ok_or_else(|| {
+                    DbError::Corruption("snapshot reset chunk missing schemas array".into())
+                })?;
+            for item in arr {
+                let schema_val = item.get("schema").ok_or_else(|| {
+                    DbError::Corruption("snapshot chunk schema entry missing schema".into())
+                })?;
+                let mut schema = CustomTableSchema::from_json(schema_val)?;
+                validate_identifier(&schema.name)?;
+                schema.ensure_col_ids();
+                schema.table_uuid = generate_table_uuid();
+                let next_seq = item
+                    .get("next_seq")
+                    .and_then(|x| x.as_u64())
+                    .unwrap_or(1)
+                    .max(1);
+                let applied_op_ids = Self::decode_applied_op_ids_json(item);
+                new_schemas.push((schema, next_seq, applied_op_ids));
             }
             let mut guard = self
                 .tables
@@ -28911,6 +29585,25 @@ impl CustomTableStore {
         Ok(())
     }
 
+    /// [`Self::maybe_checkpoint_catalog`] after a statement whose catalog delta is already
+    /// durable (`TRA-286`). Outside replicated apply a checkpoint error is returned. During
+    /// replicated or Multi-Raft log apply it is only logged: the committed entry's result must
+    /// not depend on this local compaction step, and the pending deltas are checkpointed later.
+    fn checkpoint_catalog_after_delta(&self) -> Result<()> {
+        match self.maybe_checkpoint_catalog() {
+            Err(err)
+                if crate::engine::in_replicated_apply()
+                    || crate::cluster::multi_raft::current_raft_apply_entry().is_some() =>
+            {
+                eprintln!(
+                    "[trajectdb] WARN: custom table catalog checkpoint failed during replicated apply; the delta is durable and the checkpoint will be retried: {err}"
+                );
+                Ok(())
+            }
+            other => other,
+        }
+    }
+
     fn persist_entry(&self, state: &TableState, previous: Option<&str>) -> Result<()> {
         let JsonValue::Object(mut item) = state.schema.to_json() else { unreachable!() };
         item.insert("flushed_through_seq".into(), JsonValue::Int(state.flushed_through_seq as i64));
@@ -28962,9 +29655,11 @@ impl CustomTableStore {
 /// `UPDATE ... SET embedding = [1,2,3]` on a `Vector(4)` column fails with
 /// InvalidArgument instead of storing three elements. Unchanged values keep
 /// the permissive coercion, so rows written before the check stay updatable
-/// through their other columns. A statement applied from a replicated log
-/// keeps the permissive coercion, so replaying an entry that an older version
-/// applied gives the same rows on every replica.
+/// through their other columns. A statement applied from a committed Multi-Raft
+/// entry keeps the permissive coercion, so replaying an entry that an older
+/// version applied gives the same rows on every replica. Migration statements
+/// (startup migrations directory and the admin migrations endpoint) are not log
+/// entries: they get the same checks as a direct UPDATE, as an INSERT does.
 fn normalize_mutated_row(
     row: &mut CustomRow,
     original: &CustomRow,
@@ -28978,9 +29673,11 @@ fn normalize_mutated_row(
     // (undecodable `Array`/`Tuple`/`Map` text, vector dimensions). Values the mutation left
     // unchanged keep the read-time coercion, so rows stored by older builds can still be
     // updated, and a committed Raft entry keeps the legacy coercion when applied so every
-    // replica and build applies it the same way.
-    let strict = !crate::engine::in_replicated_apply()
-        && crate::cluster::multi_raft::current_raft_apply_entry().is_none();
+    // replica and build applies it the same way. The gate matches the INSERT path
+    // (`coerce_custom_rows_for_schema`): every Multi-Raft apply runs inside
+    // `ScopedRaftApplyEntry`, while migration statements, which also run under
+    // `ReplicatedApplyGuard` but are not log entries, stay strict.
+    let strict = crate::cluster::multi_raft::current_raft_apply_entry().is_none();
     for col in &schema.columns {
         if let Some(existing) = row.get(&col.name) {
             let changed = original.get(&col.name) != Some(existing);
@@ -30517,6 +31214,57 @@ fn path_exists_checked(path: &Path) -> Result<bool> {
     }
 }
 
+/// Threads used to read the metadata of `n_segments` local segments at open: one per CPU, at
+/// most one per segment. Inside replicated Raft apply the reads stay on the calling thread. The
+/// result is the same either way; this only keeps that path off the shared pool.
+fn local_segment_open_workers(n_segments: usize) -> usize {
+    if crate::engine::in_replicated_apply()
+        || crate::cluster::multi_raft::current_raft_apply_entry().is_some()
+    {
+        return 1;
+    }
+    ct_worker_count().min(n_segments).max(1)
+}
+
+/// Read the metadata of the local segments `segs`, given as `(seg_id, path)` in manifest order
+/// (or in ascending id order when the table has no manifest).
+///
+/// Segments are independent, so with `workers > 1` they are read concurrently on the shared
+/// scoped pool. `run_scoped_map` creates that pool on first use, and runs the tasks inline when
+/// it is called from one of the pool's own workers. The returned list keeps the input order. When
+/// several segments fail, the error returned is the one with the lowest index, which is the
+/// error a one-at-a-time loop returns. Opening a segment only reads files, so reading the
+/// segments after a failing one has no side effect.
+///
+/// With `require_exists`, each task first checks that its file exists and reports a missing
+/// file as manifest corruption, then opens it.
+fn open_local_segment_metas(
+    segs: &[(u64, PathBuf)],
+    schema: &CustomTableSchema,
+    key_ring: Option<&KeyRing>,
+    require_exists: bool,
+    workers: usize,
+) -> Result<Vec<CtsegMeta>> {
+    let table_name = schema.name.as_str();
+    let open_one = |i: usize| -> Result<CtsegMeta> {
+        let (seg_id, p) = &segs[i];
+        let seg_id = *seg_id;
+        if require_exists && !path_exists_checked(p)? {
+            return Err(DbError::Corruption(format!(
+                "custom table '{table_name}' manifest references missing segment {seg_id} ('{}')",
+                p.display()
+            )));
+        }
+        open_ctseg_meta(p, schema, seg_id, key_ring)
+    };
+    let results = run_scoped_map(workers.max(1), segs.len(), open_one);
+    let mut out = Vec::with_capacity(results.len());
+    for r in results {
+        out.push(r?);
+    }
+    Ok(out)
+}
+
 #[allow(clippy::type_complexity)]
 fn load_table_segments(
     table_dir: &Path,
@@ -30583,21 +31331,28 @@ fn load_table_segments(
         applied_raft_steps = m.applied_raft_steps;
         applied_op_ids = m.applied_op_ids;
         let active_set: HashSet<u64> = m.active_seg_ids.iter().copied().collect();
-        for seg_id in &m.active_seg_ids {
-            max_seg_id = max_seg_id.max(*seg_id);
-            let p = ctseg_path_in(table_dir, *seg_id);
-            if !path_exists_checked(&p)? {
-                return Err(DbError::Corruption(format!(
-                    "custom table '{table_name}' manifest references missing segment {seg_id} ('{}')",
-                    p.display()
-                )));
-            }
-            // Fail closed on ANY segment open error (Corruption, Io/EACCES/EIO, crypto/key):
-            // never rename/quarantine or silently return fewer rows (`TRA-40`).
-            let meta = open_ctseg_meta(&p, schema, *seg_id, key_ring)?;
+        let seg_paths: Vec<(u64, PathBuf)> = m
+            .active_seg_ids
+            .iter()
+            .map(|&seg_id| (seg_id, ctseg_path_in(table_dir, seg_id)))
+            .collect();
+        // Fail closed on a missing segment and on ANY segment open error (Corruption,
+        // Io/EACCES/EIO, crypto/key): never rename/quarantine or silently return fewer rows.
+        // The segments are read concurrently, but the first failing segment in manifest order
+        // decides the error, as in a one-at-a-time loop.
+        let metas = open_local_segment_metas(
+            &seg_paths,
+            schema,
+            key_ring,
+            true,
+            local_segment_open_workers(seg_paths.len()),
+        )?;
+        for (&(seg_id, _), meta) in seg_paths.iter().zip(&metas) {
+            max_seg_id = max_seg_id.max(seg_id);
             flushed_seq = flushed_seq.max(meta.next_write_seq);
-            segments.push(meta);
         }
+        segments.extend(metas);
+        // Runs only after every listed segment opened, so a failed open never deletes files.
         // Clean up any unreferenced orphan `.ctseg` / `.pgm` / `.ctidx` left by a crash after manifest rename,
         // and surface any previously quarantined `.corrupt.` files in this table directory.
         for entry in &dir_entries {
@@ -30637,12 +31392,20 @@ fn load_table_segments(
             }
         }
         found.sort_by_key(|(id, _)| *id);
-        for (id, p) in found {
+        // Same rules as the manifest branch, in ascending segment id order, without the
+        // existence check (every path here came from the directory listing).
+        let metas = open_local_segment_metas(
+            &found,
+            schema,
+            key_ring,
+            false,
+            local_segment_open_workers(found.len()),
+        )?;
+        for (&(id, _), meta) in found.iter().zip(&metas) {
             max_seg_id = max_seg_id.max(id);
-            let meta = open_ctseg_meta(&p, schema, id, key_ring)?;
             flushed_seq = flushed_seq.max(meta.next_write_seq);
-            segments.push(meta);
         }
+        segments.extend(metas);
     }
 
     Ok((
@@ -30655,6 +31418,556 @@ fn load_table_segments(
         applied_raft_steps,
         applied_op_ids,
     ))
+}
+
+#[cfg(test)]
+#[allow(clippy::manual_is_multiple_of)]
+mod local_segment_open_tests {
+    use super::*;
+    use crate::crypto::aead::derive_key_from_secret;
+    use crate::storage::ct_text_index::ctidx_path_for_segment_col;
+
+    /// Manifest order used by `build_mixed_table`; deliberately not ascending.
+    const MANIFEST_ORDER: [u64; 8] = [4, 1, 7, 3, 2, 8, 6, 5];
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "trajectdb_ct_seg_open_{tag}_{}_{}",
+            std::process::id(),
+            now_unix_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn fixture_schema() -> CustomTableSchema {
+        let mut schema = CustomTableSchema::new(
+            "seg_open",
+            vec![
+                CustomColDef::new("id", CustomColType::Int64),
+                CustomColDef::new(
+                    "v",
+                    CustomColType::Nullable(Box::new(CustomColType::Int64)),
+                ),
+                CustomColDef::new("body", CustomColType::String),
+            ],
+            CustomTableEngine::MergeTree,
+            vec!["id".into()],
+        )
+        .with_indexes(vec![CustomIndexDef::new(
+            "idx_body",
+            "body",
+            "text(tokenizer = 'splitByNonAlpha')",
+            1,
+        )]);
+        schema.ensure_col_ids();
+        schema
+    }
+
+    fn col_id(schema: &CustomTableSchema, name: &str) -> u32 {
+        schema
+            .columns
+            .iter()
+            .find(|c| c.name == name)
+            .map(|c| c.col_id)
+            .unwrap()
+    }
+
+    /// Writes segment `seg_id` with `rows` rows through the normal segment writer, which also
+    /// writes the `.pgm` and `.ctidx` sidecars when they apply. `id` ascends, or descends with
+    /// `descending` (an unsorted key gets no `.pgm`). `v` is NULL on every third row, or on
+    /// every row with `all_null_v`.
+    fn write_segment(
+        table_dir: &Path,
+        schema: &CustomTableSchema,
+        seg_id: u64,
+        rows: usize,
+        all_null_v: bool,
+        descending: bool,
+        key_ring: Option<&KeyRing>,
+    ) -> PathBuf {
+        let base_seq = seg_id * 1_000_000;
+        let stored: Vec<StoredRow> = (0..rows)
+            .map(|i| {
+                let offset = if descending { rows - 1 - i } else { i };
+                let id = (seg_id * 100_000) as i64 + offset as i64;
+                let mut r = CustomRow::new();
+                r.insert("id".into(), JsonValue::Int(id));
+                let v = if all_null_v || i % 3 == 0 {
+                    JsonValue::Null
+                } else {
+                    JsonValue::Int(id * 10)
+                };
+                r.insert("v".into(), v);
+                r.insert(
+                    "body".into(),
+                    JsonValue::String(format!("word{} shared text", id % 7)),
+                );
+                StoredRow {
+                    write_seq: base_seq + i as u64 + 1,
+                    data: Arc::new(r),
+                }
+            })
+            .collect();
+        let path = ctseg_path_in(table_dir, seg_id);
+        write_ctseg_file(
+            &path,
+            seg_id,
+            schema,
+            &stored,
+            base_seq + rows as u64 + 1,
+            key_ring,
+        )
+        .unwrap();
+        path
+    }
+
+    fn write_manifest(
+        table_dir: &Path,
+        schema: &CustomTableSchema,
+        ids: &[u64],
+        key_ring: Option<&KeyRing>,
+    ) {
+        let manifest = TableManifest {
+            active_seg_ids: ids.to_vec(),
+            next_seg_id: ids.iter().copied().max().unwrap_or(0) + 1,
+            flushed_through_seq: 1,
+            clean_deduped: false,
+            applied_raft_indices: BTreeMap::new(),
+            applied_raft_steps: BTreeMap::new(),
+            applied_op_ids: Vec::new(),
+        };
+        write_table_manifest(table_dir, &schema.name, &manifest, key_ring).unwrap();
+    }
+
+    /// Marks a segment as format version 1 and recomputes the header/directory CRC, so metadata
+    /// open takes the old-format path (no codec probe). Only metadata is compared afterwards;
+    /// the blocks are never decoded.
+    fn rewrite_header_as_v1(path: &Path) {
+        let mut bytes = fs::read(path).unwrap();
+        bytes[4..8].copy_from_slice(&CTSEG_VERSION_V1.to_le_bytes());
+        let dir_len = u32::from_le_bytes(bytes[56..60].try_into().unwrap()) as usize;
+        let mut crc_input = bytes[0..60].to_vec();
+        crc_input.extend_from_slice(&bytes[CTSEG_HEADER_LEN..CTSEG_HEADER_LEN + dir_len]);
+        let crc = crc32c(&crc_input);
+        bytes[60..64].copy_from_slice(&crc.to_le_bytes());
+        fs::write(path, &bytes).unwrap();
+    }
+
+    /// Breaks the header magic: open reports "invalid magic" for this segment.
+    fn corrupt_magic(path: &Path) {
+        let mut bytes = fs::read(path).unwrap();
+        bytes[0] ^= 0xFF;
+        fs::write(path, &bytes).unwrap();
+    }
+
+    /// Flips one directory byte: open reports a header/directory CRC mismatch for this segment.
+    fn corrupt_directory(path: &Path) {
+        let mut bytes = fs::read(path).unwrap();
+        bytes[CTSEG_HEADER_LEN] ^= 0xFF;
+        fs::write(path, &bytes).unwrap();
+    }
+
+    /// Eight segments covering the shapes metadata open tells apart, listed in the manifest in
+    /// `MANIFEST_ORDER`. Returns `(seg_id, path)` in manifest order.
+    fn build_mixed_table(
+        table_dir: &Path,
+        schema: &CustomTableSchema,
+        key_ring: Option<&KeyRing>,
+    ) -> Vec<(u64, PathBuf)> {
+        fs::create_dir_all(table_dir).unwrap();
+        let body = col_id(schema, "body");
+        // (seg_id, rows, `v` all NULL, `id` descending)
+        let shapes: [(u64, usize, bool, bool); 8] = [
+            (1, CTSEG_PGM_MIN_ROWS + 100, false, false), // `.pgm` and `.ctidx`
+            (2, 3, false, false),                        // below the `.pgm` row minimum
+            (3, 0, false, false),                        // empty: no zone maps, no sidecars
+            (4, CTSEG_PGM_MIN_ROWS + 7, false, false),   // rewritten as format version 1
+            (5, 10, true, false),                        // `v` all NULL, `.ctidx` removed
+            (6, CTSEG_PGM_MIN_ROWS + 1, false, false),   // `.pgm` removed
+            (7, CTSEG_PGM_MIN_ROWS, true, false),        // exactly the `.pgm` row minimum
+            (8, CTSEG_PGM_MIN_ROWS + 3, false, true),    // unsorted key: no `.pgm`
+        ];
+        for &(seg_id, rows, all_null_v, descending) in &shapes {
+            let p = write_segment(
+                table_dir, schema, seg_id, rows, all_null_v, descending, key_ring,
+            );
+            match seg_id {
+                4 => rewrite_header_as_v1(&p),
+                5 => {
+                    let _ = fs::remove_file(ctidx_path_for_segment_col(&p, body));
+                }
+                6 => {
+                    let _ = fs::remove_file(ctseg_pgm_path(&p));
+                }
+                _ => {}
+            }
+        }
+        write_manifest(table_dir, schema, &MANIFEST_ORDER, key_ring);
+        MANIFEST_ORDER
+            .iter()
+            .map(|&id| (id, ctseg_path_in(table_dir, id)))
+            .collect()
+    }
+
+    /// Order-independent text form of every field metadata open fills in (`CtsegMeta` has no
+    /// `PartialEq`, and its maps iterate in random order).
+    fn meta_fingerprint(metas: &[CtsegMeta]) -> Vec<String> {
+        metas
+            .iter()
+            .map(|m| {
+                let mut cols: Vec<String> =
+                    m.cols_by_id.values().map(|c| format!("{c:?}")).collect();
+                cols.sort();
+                let mut text_cols: Vec<u32> = m.text_indexes.keys().copied().collect();
+                text_cols.sort_unstable();
+                let mut subcols: Vec<String> =
+                    m.json_subcols.keys().map(|k| format!("{k:?}")).collect();
+                subcols.sort();
+                let mut blooms: Vec<u32> = m.json_residual_blooms.keys().copied().collect();
+                blooms.sort_unstable();
+                let pgm = m.pgm_index.as_ref().map(|p| {
+                    (p.col_id, p.index.len(), p.index.min_key(), p.index.max_key())
+                });
+                format!(
+                    "seg={} ver={} path={} len={} rows={} schema_ver={} seq=[{},{},{}] tde={} \
+                     dir_crc={} pgm={pgm:?} text={text_cols:?} subcols={subcols:?} \
+                     blooms={blooms:?} cols={cols:?}",
+                    m.seg_id,
+                    m.format_version,
+                    m.path.display(),
+                    m.file_len,
+                    m.row_count,
+                    m.schema_version,
+                    m.min_write_seq,
+                    m.max_write_seq,
+                    m.next_write_seq,
+                    m.tde_encrypted,
+                    m.dir_crc,
+                )
+            })
+            .collect()
+    }
+
+    fn open_err(
+        segs: &[(u64, PathBuf)],
+        schema: &CustomTableSchema,
+        key_ring: Option<&KeyRing>,
+        workers: usize,
+    ) -> String {
+        match open_local_segment_metas(segs, schema, key_ring, true, workers) {
+            Ok(_) => panic!("segment open must fail closed (workers={workers})"),
+            Err(e) => e.to_string(),
+        }
+    }
+
+    fn load_err(table_dir: &Path, schema: &CustomTableSchema) -> DbError {
+        match load_table_segments(table_dir, schema, None) {
+            Ok(_) => panic!("table load must fail closed"),
+            Err(e) => e,
+        }
+    }
+
+    #[test]
+    fn parallel_segment_open_matches_serial_open() {
+        let root = temp_dir("mixed");
+        let table_dir = root.join("seg_open");
+        let schema = fixture_schema();
+        let segs = build_mixed_table(&table_dir, &schema, None);
+
+        let serial = open_local_segment_metas(&segs, &schema, None, true, 1).unwrap();
+        let parallel = open_local_segment_metas(&segs, &schema, None, true, 8).unwrap();
+        let expected = meta_fingerprint(&serial);
+        assert_eq!(meta_fingerprint(&parallel), expected);
+
+        // Manifest order is kept, not id order.
+        let ids: Vec<u64> = parallel.iter().map(|m| m.seg_id).collect();
+        assert_eq!(ids, MANIFEST_ORDER.to_vec());
+        let by_id = |id: u64| parallel.iter().find(|m| m.seg_id == id).unwrap();
+        assert!(by_id(1).pgm_index.is_some(), "segment 1 has a valid .pgm sidecar");
+        assert!(by_id(2).pgm_index.is_none(), "segment 2 is below the .pgm row minimum");
+        assert!(by_id(6).pgm_index.is_none(), "segment 6 has no .pgm sidecar");
+        assert!(
+            by_id(7).pgm_index.is_some(),
+            "segment 7 has exactly the .pgm row minimum"
+        );
+        assert!(by_id(8).pgm_index.is_none(), "segment 8 is not sorted on its key");
+        assert!(
+            matches!(
+                by_id(8).cols_by_id[&col_id(&schema, "id")].zone_map,
+                Some(ZoneMapRange::Int { min, max }) if min < max
+            ),
+            "an unsorted segment still has its min/max zone map"
+        );
+        assert!(!by_id(1).text_indexes.is_empty(), "segment 1 has a .ctidx sidecar");
+        assert!(by_id(5).text_indexes.is_empty(), "segment 5 has no .ctidx sidecar");
+        assert_eq!(by_id(4).format_version, CTSEG_VERSION_V1);
+        assert_eq!(by_id(1).format_version, CTSEG_VERSION_V2);
+        assert_eq!(by_id(3).row_count, 0);
+        assert!(by_id(3).cols_by_id[&WRITE_SEQ_COL_ID].zone_map.is_none());
+        let v = col_id(&schema, "v");
+        assert!(
+            by_id(5).cols_by_id[&v].zone_map.is_none(),
+            "an all-NULL column has no zone map"
+        );
+        assert!(by_id(1).cols_by_id[&v].zone_map.is_some());
+        assert!(parallel.iter().all(|m| !m.tde_encrypted));
+
+        // Through `load_table_segments`, with the manifest.
+        let (loaded, next_seg_id, flushed_seq, ..) =
+            load_table_segments(&table_dir, &schema, None).unwrap();
+        assert_eq!(meta_fingerprint(&loaded), expected);
+        assert_eq!(next_seg_id, 9);
+        let max_next = serial.iter().map(|m| m.next_write_seq).max().unwrap();
+        assert_eq!(flushed_seq, max_next.max(1));
+
+        // Without a manifest the segments are found by listing and opened in id order.
+        fs::remove_file(manifest_path_in(&table_dir)).unwrap();
+        let mut by_listing = segs;
+        by_listing.sort_by_key(|(id, _)| *id);
+        let serial_listing =
+            open_local_segment_metas(&by_listing, &schema, None, false, 1).unwrap();
+        let (loaded, next_seg_id, flushed_seq, ..) =
+            load_table_segments(&table_dir, &schema, None).unwrap();
+        assert_eq!(meta_fingerprint(&loaded), meta_fingerprint(&serial_listing));
+        assert_eq!(
+            loaded.iter().map(|m| m.seg_id).collect::<Vec<_>>(),
+            (1..=8).collect::<Vec<u64>>()
+        );
+        assert_eq!(next_seg_id, 9);
+        assert_eq!(flushed_seq, max_next.max(1));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn parallel_segment_open_matches_serial_open_under_tde() {
+        let root = temp_dir("tde");
+        let table_dir = root.join("seg_open");
+        let schema = fixture_schema();
+        let right = KeyRing::new(1, derive_key_from_secret("segment-open-test-right-key"));
+        let wrong = KeyRing::new(1, derive_key_from_secret("segment-open-test-wrong-key"));
+        let segs = build_mixed_table(&table_dir, &schema, Some(&right));
+
+        let serial = open_local_segment_metas(&segs, &schema, Some(&right), true, 1).unwrap();
+        let parallel = open_local_segment_metas(&segs, &schema, Some(&right), true, 8).unwrap();
+        let expected = meta_fingerprint(&serial);
+        assert_eq!(meta_fingerprint(&parallel), expected);
+        assert!(parallel.iter().all(|m| m.tde_encrypted));
+        let (loaded, ..) = load_table_segments(&table_dir, &schema, Some(&right)).unwrap();
+        assert_eq!(meta_fingerprint(&loaded), expected);
+
+        // Every segment fails with the wrong key or with none, so both paths report the first
+        // segment in manifest order.
+        for (label, key) in [("wrong key", Some(&wrong)), ("no key", None)] {
+            let s = open_err(&segs, &schema, key, 1);
+            let p = open_err(&segs, &schema, key, 8);
+            assert_eq!(s, p, "{label}");
+            assert!(load_table_segments(&table_dir, &schema, key).is_err(), "{label}");
+        }
+        let no_key = open_err(&segs, &schema, None, 8);
+        assert!(
+            no_key.contains(&segs[0].1.display().to_string()),
+            "the first segment in manifest order is reported: {no_key}"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn first_failing_segment_in_manifest_order_decides_the_error() {
+        let k = 2usize;
+        let schema = fixture_schema();
+
+        // Corrupt k and missing k + 3: the error names k, with today's message.
+        let root = temp_dir("err_corrupt_missing");
+        let table_dir = root.join("seg_open");
+        let segs = build_mixed_table(&table_dir, &schema, None);
+        corrupt_magic(&segs[k].1);
+        fs::remove_file(&segs[k + 3].1).unwrap();
+        let serial = open_err(&segs, &schema, None, 1);
+        assert_eq!(open_err(&segs, &schema, None, 8), serial);
+        assert_eq!(
+            serial,
+            DbError::Corruption(format!(
+                ".ctseg '{}' invalid magic",
+                segs[k].1.display()
+            ))
+            .to_string()
+        );
+        assert_eq!(load_err(&table_dir, &schema).to_string(), serial);
+        let _ = fs::remove_dir_all(&root);
+
+        // Missing k + 3 alone: the manifest error, naming that segment.
+        let root = temp_dir("err_missing");
+        let table_dir = root.join("seg_open");
+        let segs = build_mixed_table(&table_dir, &schema, None);
+        fs::remove_file(&segs[k + 3].1).unwrap();
+        let expected = DbError::Corruption(format!(
+            "custom table 'seg_open' manifest references missing segment {} ('{}')",
+            segs[k + 3].0,
+            segs[k + 3].1.display()
+        ))
+        .to_string();
+        assert_eq!(open_err(&segs, &schema, None, 1), expected);
+        assert_eq!(open_err(&segs, &schema, None, 8), expected);
+        let err = load_err(&table_dir, &schema);
+        assert!(matches!(err, DbError::Corruption(_)), "{err}");
+        assert_eq!(err.to_string(), expected);
+        let _ = fs::remove_dir_all(&root);
+
+        // Corrupt k and k + 5 with different faults: the error is k's.
+        let root = temp_dir("err_two_corrupt");
+        let table_dir = root.join("seg_open");
+        let segs = build_mixed_table(&table_dir, &schema, None);
+        corrupt_magic(&segs[k].1);
+        corrupt_directory(&segs[k + 5].1);
+        let serial = open_err(&segs, &schema, None, 1);
+        assert!(serial.contains("invalid magic"), "{serial}");
+        assert!(serial.contains(&segs[k].1.display().to_string()), "{serial}");
+        assert_eq!(open_err(&segs, &schema, None, 8), serial);
+        assert_eq!(load_err(&table_dir, &schema).to_string(), serial);
+        let _ = fs::remove_dir_all(&root);
+
+        // Only k + 5 corrupt: its own error is reported.
+        let root = temp_dir("err_last_corrupt");
+        let table_dir = root.join("seg_open");
+        let segs = build_mixed_table(&table_dir, &schema, None);
+        corrupt_directory(&segs[k + 5].1);
+        let serial = open_err(&segs, &schema, None, 1);
+        assert!(serial.contains("CRC32C mismatch"), "{serial}");
+        assert!(serial.contains(&segs[k + 5].1.display().to_string()), "{serial}");
+        assert_eq!(open_err(&segs, &schema, None, 8), serial);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_segment_fails_closed() {
+        use std::os::unix::fs::PermissionsExt;
+        struct RestoreMode(PathBuf, u32);
+        impl Drop for RestoreMode {
+            fn drop(&mut self) {
+                let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(self.1));
+            }
+        }
+
+        let root = temp_dir("chmod");
+        let table_dir = root.join("seg_open");
+        let schema = fixture_schema();
+        let segs = build_mixed_table(&table_dir, &schema, None);
+        let target = segs[3].1.clone();
+        let mode = fs::metadata(&target).unwrap().permissions().mode();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o000)).unwrap();
+        let restore = RestoreMode(target.clone(), mode);
+        if File::open(&target).is_ok() {
+            // Running as root: file permissions are not enforced, so there is nothing to test.
+            drop(restore);
+            let _ = fs::remove_dir_all(&root);
+            return;
+        }
+        let serial = open_err(&segs, &schema, None, 1);
+        assert_eq!(open_err(&segs, &schema, None, 8), serial);
+        let err = load_err(&table_dir, &schema);
+        assert!(matches!(err, DbError::Io(_)), "{err}");
+        assert_eq!(err.to_string(), serial);
+        // Nothing was removed or quarantined: with the mode restored the table opens in full.
+        drop(restore);
+        let (loaded, ..) = load_table_segments(&table_dir, &schema, None).unwrap();
+        assert_eq!(loaded.len(), MANIFEST_ORDER.len());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn orphans_are_removed_only_after_every_segment_opened() {
+        let root = temp_dir("orphans");
+        let table_dir = root.join("seg_open");
+        let schema = fixture_schema();
+        let segs = build_mixed_table(&table_dir, &schema, None);
+        // Segment 9 is on disk but not in the manifest, as after a crash between writing a
+        // segment and publishing the manifest.
+        let orphan = write_segment(&table_dir, &schema, 9, 5, false, false, None);
+        let orphan_ctidx = ctidx_path_for_segment_col(&orphan, col_id(&schema, "body"));
+        assert!(orphan.exists());
+        assert!(orphan_ctidx.exists());
+        let tmp_sidecar = table_dir.join("seg_000001.ctidx.tmp.12345");
+        fs::write(&tmp_sidecar, b"partial").unwrap();
+
+        let good = fs::read(&segs[4].1).unwrap();
+        corrupt_magic(&segs[4].1);
+        let _ = load_err(&table_dir, &schema);
+        assert!(orphan.exists(), "a failed open must not delete unreferenced segments");
+        assert!(orphan_ctidx.exists(), "a failed open must not delete unreferenced sidecars");
+        // The temporary-sidecar sweep still runs before any segment is read.
+        assert!(!tmp_sidecar.exists());
+
+        fs::write(&segs[4].1, &good).unwrap();
+        let (loaded, next_seg_id, ..) = load_table_segments(&table_dir, &schema, None).unwrap();
+        assert_eq!(loaded.len(), MANIFEST_ORDER.len());
+        assert_eq!(next_seg_id, 9);
+        assert!(!orphan.exists());
+        assert!(!orphan_ctidx.exists());
+        for (_, p) in &segs {
+            assert!(p.exists(), "listed segment {} must stay", p.display());
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn repeated_parallel_open_gives_the_same_result() {
+        let root = temp_dir("loop");
+        let table_dir = root.join("seg_open");
+        let schema = fixture_schema();
+        let segs = build_mixed_table(&table_dir, &schema, None);
+        let expected =
+            meta_fingerprint(&open_local_segment_metas(&segs, &schema, None, true, 1).unwrap());
+        for round in 0..40 {
+            let (loaded, ..) = load_table_segments(&table_dir, &schema, None).unwrap();
+            assert_eq!(meta_fingerprint(&loaded), expected, "round {round}");
+        }
+        corrupt_magic(&segs[2].1);
+        corrupt_directory(&segs[7].1);
+        let expected_err = open_err(&segs, &schema, None, 1);
+        for round in 0..40 {
+            assert_eq!(
+                load_err(&table_dir, &schema).to_string(),
+                expected_err,
+                "round {round}"
+            );
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn segment_open_from_inside_a_pool_worker_runs_inline() {
+        let root = temp_dir("nested");
+        let table_dir = root.join("seg_open");
+        let schema = fixture_schema();
+        let segs = build_mixed_table(&table_dir, &schema, None);
+        let expected =
+            meta_fingerprint(&open_local_segment_metas(&segs, &schema, None, true, 1).unwrap());
+        // Pool workers run the nested map inline; the calling thread dispatches it again.
+        // Both must finish and agree.
+        let results = run_scoped_map(4, 4, |_| {
+            load_table_segments(&table_dir, &schema, None).map(|r| meta_fingerprint(&r.0))
+        });
+        for r in results {
+            assert_eq!(r.unwrap(), expected);
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn segment_open_worker_count() {
+        assert_eq!(local_segment_open_workers(0), 1);
+        assert_eq!(local_segment_open_workers(1), 1);
+        let many = local_segment_open_workers(10_000);
+        assert!((1..=ct_worker_count()).contains(&many));
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 42, || {
+            assert_eq!(local_segment_open_workers(10_000), 1);
+        });
+    }
 }
 
 #[allow(clippy::type_complexity)]
@@ -36212,6 +37525,13 @@ fn encode_ctseg_directory(entries: &[CtsegColEntry]) -> Vec<u8> {
 }
 
 fn decode_ctseg_directory(raw: &[u8]) -> Result<Vec<CtsegColEntry>> {
+    decode_ctseg_directory_entries(raw).map(|(entries, _)| entries)
+}
+
+/// Decode the `count` directory entries and return them together with the number of bytes they
+/// occupy. Bytes after the last entry (the optional tile-index trailer) are not inspected here,
+/// which is also how every earlier reader of this format treats them.
+fn decode_ctseg_directory_entries(raw: &[u8]) -> Result<(Vec<CtsegColEntry>, usize)> {
     if raw.len() < 4 {
         return Err(DbError::Corruption("truncated .ctseg directory".into()));
     }
@@ -36338,7 +37658,2718 @@ fn decode_ctseg_directory(raw: &[u8]) -> Result<Vec<CtsegColEntry>> {
             block_crc32c,
         });
     }
-    Ok(entries)
+    Ok((entries, pos))
+}
+
+// Optional per-tile index trailer for `.ctseg` directories.
+//
+// When a table sets `ctseg_tile_index = 1`, the writer appends this section after the last
+// directory entry, inside the directory bytes that the header CRC32C already covers:
+//
+//   b"CTX1" | u16 version | u16 flags (0) | u32 payload_len | payload | u32 crc32c(payload)
+//
+// payload: u32 tile_rows | u32 num_tiles | u64 row_count | u32 col_count | column records
+//
+// column record:
+//   u32 col_id | u32 block_len | u32 block_crc32c | u8 layout | u8 col_flags
+//   range               prefix: block bytes before the null bitmap
+//   num_tiles ranges    null-bitmap slice of each tile            (col_flags & HAS_NULLS)
+//   range               head: bytes between the null bitmap and tile 0
+//   num_tiles ranges    tile data
+//   range               suffix: bytes after the last tile
+//   num_tiles u64       absolute first value of each tile's first BP128 block
+//                                                                 (col_flags & HAS_DELTA_FIRSTS)
+//   num_tiles x (u32 non_null, zone map in the directory's zone-map encoding)
+//                                                                 (col_flags & HAS_STATS)
+//
+// A range is (u32 off, u32 len, u32 crc32c) relative to the first byte of the stored block (the
+// outer codec byte). The ranges of one record cover the block exactly once, in order. Each
+// record also stores the block's length and CRC32C, so a record left behind after the block was
+// rewritten is never applied to different bytes.
+//
+// Compatibility: readers of this format stop after `count` directory entries and never look at
+// the bytes after them (`decode_ctseg_directory_entries`), so they open segments that carry the
+// trailer exactly as before; the header CRC32C covers the trailer like any directory byte. A
+// segment without a trailer, with a TDE-sealed directory, or whose trailer fails any check below
+// has no tile index, which means no tile pruning. Emission is opt-in per table because binaries
+// older than this tree have not been checked against directories with trailing bytes.
+//
+// Memory: the trailer is decoded and checked once, when a segment is opened or written. Only
+// each record's block binding (column id, block length, block CRC32C) and per-tile statistics
+// stay in memory (`CtsegTileStats`); the raw bytes, byte ranges and Delta first values do not.
+
+/// Table setting that turns on the per-tile index trailer for newly written segments.
+const CTSEG_TILE_INDEX_SETTING: &str = "ctseg_tile_index";
+const CTSEG_TILE_INDEX_MAGIC: &[u8; 4] = b"CTX1";
+const CTSEG_TILE_INDEX_VERSION: u16 = 1;
+/// Size cap for one encoded trailer. The writer drops tile zone maps first, then whole column
+/// records, then the trailer to stay under it (and under `MAX_CTSEG_DIR_BYTES` overall).
+const CTSEG_TILE_INDEX_MAX_BYTES: usize = 1024 * 1024;
+/// magic(4) + version(2) + flags(2) + payload_len(4) + crc32c(4).
+const CTSEG_TILE_INDEX_FRAME_BYTES: usize = 16;
+/// tile_rows(4) + num_tiles(4) + row_count(8) + col_count(4).
+const CTSEG_TILE_INDEX_PAYLOAD_HDR_BYTES: usize = 20;
+/// col_id(4) + block_len(4) + block_crc32c(4) + layout(1) + col_flags(1).
+const CTSEG_TILE_COL_FIXED_BYTES: usize = 14;
+const CTSEG_TILE_RANGE_BYTES: usize = 12;
+/// Longest string bound kept in a tile zone map; a longer bound drops the column's tile maps.
+const CTSEG_TILE_ZM_MAX_STR_BYTES: usize = 64;
+const CTSEG_TILE_LAYOUT_ALP: u8 = 1;
+const CTSEG_TILE_LAYOUT_BP128: u8 = 2;
+const CTSEG_TILE_LAYOUT_FDBP: u8 = 3;
+const CTSEG_TILE_COL_HAS_NULLS: u8 = 0x01;
+const CTSEG_TILE_COL_HAS_DELTA_FIRSTS: u8 = 0x02;
+const CTSEG_TILE_COL_HAS_STATS: u8 = 0x04;
+/// Null-bitmap bytes per tile (one bit per row; tiles start on byte boundaries).
+const CTSEG_TILE_NULL_BM_BYTES: usize = CT_TILE_ROWS / 8;
+/// BP128 blocks per tile.
+const CTSEG_BP128_BLOCKS_PER_TILE: usize = CT_TILE_ROWS / crate::codec::bp128::BP128_BLOCK;
+
+/// Byte range inside one stored column block, with the CRC32C of exactly those bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CtsegByteRange {
+    off: u32,
+    len: u32,
+    crc: u32,
+}
+
+impl CtsegByteRange {
+    fn of(block: &[u8], start: usize, end: usize) -> Option<Self> {
+        if start > end || end > block.len() {
+            return None;
+        }
+        Some(Self {
+            off: u32::try_from(start).ok()?,
+            len: u32::try_from(end - start).ok()?,
+            crc: crc32c(&block[start..end]),
+        })
+    }
+
+    #[inline]
+    fn end(&self) -> u64 {
+        u64::from(self.off) + u64::from(self.len)
+    }
+}
+
+/// Per-tile statistics: non-null row count and, when recorded, the min/max of the tile's
+/// non-null values with the same meaning as the segment-level zone map. A tile map may be wider
+/// than the exact range (BP128 block headers include NULL placeholder values), never narrower.
+#[derive(Debug, Clone, PartialEq)]
+struct CtsegTileStat {
+    non_null: u32,
+    zone_map: Option<ZoneMapRange>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct CtsegColTileIndex {
+    col_id: u32,
+    block_len: u32,
+    block_crc32c: u32,
+    layout: u8,
+    prefix: CtsegByteRange,
+    null_tiles: Vec<CtsegByteRange>,
+    head: CtsegByteRange,
+    tiles: Vec<CtsegByteRange>,
+    suffix: CtsegByteRange,
+    delta_firsts: Vec<u64>,
+    stats: Vec<CtsegTileStat>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct CtsegTileIndex {
+    tile_rows: u32,
+    num_tiles: u32,
+    row_count: u64,
+    cols: Vec<CtsegColTileIndex>,
+}
+
+/// What tile pruning keeps of one validated column record: the block binding and the per-tile
+/// statistics.
+#[derive(Debug, Clone, PartialEq)]
+struct CtsegColTileStats {
+    col_id: u32,
+    block_len: u32,
+    block_crc32c: u32,
+    stats: Vec<CtsegTileStat>,
+}
+
+/// In-memory form of a tile index that passed [`ctseg_tile_index_matches_segment`]. Byte ranges
+/// and Delta first values are checked at load and then dropped; nothing here reads them.
+#[derive(Debug, Clone, PartialEq)]
+struct CtsegTileStats {
+    num_tiles: u32,
+    cols: Vec<CtsegColTileStats>,
+}
+
+impl CtsegTileStats {
+    fn from_index(idx: CtsegTileIndex) -> Self {
+        Self {
+            num_tiles: idx.num_tiles,
+            cols: idx
+                .cols
+                .into_iter()
+                .map(|c| CtsegColTileStats {
+                    col_id: c.col_id,
+                    block_len: c.block_len,
+                    block_crc32c: c.block_crc32c,
+                    stats: c.stats,
+                })
+                .collect(),
+        }
+    }
+
+    fn col(&self, col_id: u32) -> Option<&CtsegColTileStats> {
+        self.cols.iter().find(|c| c.col_id == col_id)
+    }
+
+    /// Tile `t`'s statistics for the block described by `entry`, only while the record still
+    /// describes exactly that block (same length and CRC32C).
+    fn tile_stat(&self, entry: &CtsegColEntry, t: usize) -> Option<&CtsegTileStat> {
+        let col = self.col(entry.col_id)?;
+        if col.block_len != entry.compressed_len || col.block_crc32c != entry.block_crc32c {
+            return None;
+        }
+        col.stats.get(t)
+    }
+}
+
+impl CtsegMeta {
+    /// Per-tile statistics of this segment, or `None` when the segment has no trailer, is
+    /// TDE-encrypted or V1, or the trailer failed any check when the meta was built.
+    fn tile_index(&self) -> Option<&CtsegTileStats> {
+        if self.tde_encrypted || self.format_version != CTSEG_VERSION_V2 {
+            return None;
+        }
+        self.tile_index.as_deref()
+    }
+}
+
+/// Whether newly written segments of `schema`'s table carry the per-tile index trailer.
+fn ctseg_tile_index_enabled(schema: &CustomTableSchema) -> bool {
+    schema
+        .settings
+        .iter()
+        .find(|(k, _)| k.trim().eq_ignore_ascii_case(CTSEG_TILE_INDEX_SETTING))
+        .is_some_and(|(_, v)| {
+            let v = v.trim().trim_matches(|c: char| c == '\'' || c == '"');
+            v == "1" || v.eq_ignore_ascii_case("true")
+        })
+}
+
+/// Rows in tile `t` of a segment with `rows` rows.
+#[inline]
+fn ctseg_tile_len(rows: usize, t: usize) -> usize {
+    rows.saturating_sub(t.saturating_mul(CT_TILE_ROWS)).min(CT_TILE_ROWS)
+}
+
+/// Non-null rows of tile `t`; `null_bm` has one set bit per NULL row.
+fn ctseg_tile_non_null(null_bm: Option<&[u8]>, rows: usize, t: usize) -> Option<u32> {
+    let start = t.checked_mul(CT_TILE_ROWS)?;
+    let len = ctseg_tile_len(rows, t);
+    let Some(bm) = null_bm else {
+        return u32::try_from(len).ok();
+    };
+    let end = start + len;
+    let full_end = end / 8;
+    let mut nulls: usize = bm
+        .get(start / 8..full_end)?
+        .iter()
+        .map(|b| b.count_ones() as usize)
+        .sum();
+    let rem = end % 8;
+    if rem != 0 {
+        let last = *bm.get(full_end)?;
+        nulls += (last & ((1u8 << rem) - 1)).count_ones() as usize;
+    }
+    u32::try_from(len.checked_sub(nulls)?).ok()
+}
+
+/// One range per tile over a null bitmap of `rows` bits starting at `nb_start` in `block`.
+fn ctseg_null_tile_ranges(
+    block: &[u8],
+    nb_start: usize,
+    rows: usize,
+    nt: usize,
+) -> Option<Vec<CtsegByteRange>> {
+    let bm_len = rows.div_ceil(8);
+    let mut out = Vec::with_capacity(nt);
+    for t in 0..nt {
+        let s = t.checked_mul(CTSEG_TILE_NULL_BM_BYTES)?;
+        let e = s.checked_add(CTSEG_TILE_NULL_BM_BYTES)?.min(bm_len);
+        out.push(CtsegByteRange::of(
+            block,
+            nb_start.checked_add(s)?,
+            nb_start.checked_add(e)?,
+        )?);
+    }
+    Some(out)
+}
+
+/// Byte range of each tile of a BP128 stream that starts at `base` in `block` and runs to the
+/// end of the block, plus each tile's absolute first value for Delta streams. A tile starts at
+/// the header of its first 128-row block and ends where the next tile's first header starts.
+fn ctseg_bp128_tile_ranges(
+    block: &[u8],
+    base: usize,
+    view: &Bp128View<'_>,
+    nt: usize,
+) -> Option<(Vec<CtsegByteRange>, Vec<u64>)> {
+    let metas = view.blocks();
+    let nb = metas.len();
+    if nb > nt.checked_mul(CTSEG_BP128_BLOCKS_PER_TILE)? {
+        return None;
+    }
+    let hdr_start = |b: usize| -> Option<usize> {
+        if b == 0 {
+            Some(crate::codec::bp128::BP128_STREAM_HEADER_BYTES)
+        } else {
+            let m = metas.get(b - 1)?;
+            (m.payload_off as usize).checked_add(m.payload_len as usize)
+        }
+    };
+    let stream_len = block.len().checked_sub(base)?;
+    // The last block must end right before the stream's CRC footer.
+    if hdr_start(nb)?.checked_add(crate::codec::bp128::BP128_STREAM_FOOTER_BYTES)? != stream_len {
+        return None;
+    }
+    let mut tiles = Vec::with_capacity(nt);
+    let mut firsts = Vec::new();
+    for t in 0..nt {
+        let b0 = t * CTSEG_BP128_BLOCKS_PER_TILE;
+        let b1 = (b0 + CTSEG_BP128_BLOCKS_PER_TILE).min(nb);
+        if b0 >= b1 {
+            return None;
+        }
+        let s = base.checked_add(hdr_start(b0)?)?;
+        let e = base.checked_add(hdr_start(b1)?)?;
+        tiles.push(CtsegByteRange::of(block, s, e)?);
+        if view.is_delta() {
+            firsts.push(metas[b0].base_val);
+        }
+    }
+    Some((tiles, firsts))
+}
+
+/// Tile `t`'s zone map from the exact per-block min/max in the BP128 headers.
+fn ctseg_bp128_tile_zone_map(
+    view: &Bp128View<'_>,
+    t: usize,
+    kind: ZoneMapKind,
+) -> Option<ZoneMapRange> {
+    let metas = view.blocks();
+    let b0 = t.checked_mul(CTSEG_BP128_BLOCKS_PER_TILE)?;
+    let b1 = b0.checked_add(CTSEG_BP128_BLOCKS_PER_TILE)?.min(metas.len());
+    let tile = metas.get(b0..b1)?;
+    if view.is_signed() {
+        let mn = tile.iter().map(|m| m.min_val as i64).min()?;
+        let mx = tile.iter().map(|m| m.max_val as i64).max()?;
+        match kind {
+            ZoneMapKind::Int => Some(ZoneMapRange::Int { min: mn, max: mx }),
+            ZoneMapKind::UInt if mn >= 0 => Some(ZoneMapRange::UInt {
+                min: mn as u64,
+                max: mx as u64,
+            }),
+            _ => None,
+        }
+    } else {
+        let mn = tile.iter().map(|m| m.min_val).min()?;
+        let mx = tile.iter().map(|m| m.max_val).max()?;
+        match kind {
+            ZoneMapKind::UInt => Some(ZoneMapRange::UInt { min: mn, max: mx }),
+            ZoneMapKind::Int if mx <= i64::MAX as u64 => Some(ZoneMapRange::Int {
+                min: mn as i64,
+                max: mx as i64,
+            }),
+            _ => None,
+        }
+    }
+}
+
+/// Tile `t`'s zone map from the decoded ALP values, skipping NULL rows. A tile holding any
+/// non-finite value gets no map.
+fn ctseg_alp_tile_zone_map(
+    view: &AlpF64View<'_>,
+    null_bm: Option<&[u8]>,
+    rows: usize,
+    t: usize,
+    buf: &mut [f64],
+) -> Option<ZoneMapRange> {
+    let start = t.checked_mul(CT_TILE_ROWS)?;
+    let len = ctseg_tile_len(rows, t);
+    if len == 0 || buf.len() < len || view.unpack_range(start, len, &mut buf[..len]) != len {
+        return None;
+    }
+    let mut mn: Option<f64> = None;
+    let mut mx: Option<f64> = None;
+    for (i, &v) in buf[..len].iter().enumerate() {
+        let row = start + i;
+        if null_bm.is_some_and(|bm| bm.get(row >> 3).is_some_and(|b| (b & (1u8 << (row & 7))) != 0))
+        {
+            continue;
+        }
+        if !v.is_finite() {
+            return None;
+        }
+        mn = Some(mn.map_or(v, |c| c.min(v)));
+        mx = Some(mx.map_or(v, |c| c.max(v)));
+    }
+    Some(ZoneMapRange::Float { min: mn?, max: mx? })
+}
+
+/// Zone-map kind to record per tile for `entry`: the column type's own kind, as for segment
+/// maps, and none for temporal columns (whose segment maps use nanosecond units or never prune)
+/// or when the segment map has a different kind. Encrypted columns never reach this point and
+/// master-key segments get no trailer, which covers the segment-level encryption rules. When the
+/// segment map is absent (for example because one tile holds a non-finite float), tiles whose
+/// values allow a map still get one.
+fn ctseg_tile_zm_kind(entry: &CtsegColEntry) -> Option<ZoneMapKind> {
+    if entry.col_type.is_temporal() {
+        return None;
+    }
+    let kind = entry.col_type.zone_map_kind()?;
+    match &entry.zone_map {
+        Some(zm) if zm.kind() != kind => None,
+        _ => Some(kind),
+    }
+}
+
+/// Derive one column's tile record from its final stored block, or `None` when the block's
+/// layout has no fixed tile boundaries (inner Zstd, AEAD codecs, tiled Zstd, other encodings).
+fn build_ctseg_col_tile_index(
+    entry: &CtsegColEntry,
+    block: &[u8],
+    rows: usize,
+    nt: usize,
+) -> Option<CtsegColTileIndex> {
+    if block.len() < 3
+        || block[0] != CTSEG_CODEC_RAW
+        || block.len() != (entry.uncompressed_len as usize).checked_add(1)?
+        || block.len() != entry.compressed_len as usize
+    {
+        return None;
+    }
+    let block_len = u32::try_from(block.len()).ok()?;
+    let tag = block[1];
+    let flags = block[2];
+    let bm_len = rows.div_ceil(8);
+    let zm_kind = ctseg_tile_zm_kind(entry);
+    match tag {
+        COL_ENC_INT64_BP128 if (flags & !0x01) == 0 => {
+            // [codec][tag][flags][null bitmap if flags & 1][BP12 stream]
+            let has_nulls = (flags & 0x01) != 0;
+            let nb_start = 3usize;
+            let nb_end = nb_start.checked_add(if has_nulls { bm_len } else { 0 })?;
+            let null_bm = if has_nulls {
+                Some(block.get(nb_start..nb_end)?)
+            } else {
+                None
+            };
+            let view = Bp128View::from_bytes(block.get(nb_end..)?).ok()?;
+            if view.len() != rows {
+                return None;
+            }
+            let (tiles, delta_firsts) = ctseg_bp128_tile_ranges(block, nb_end, &view, nt)?;
+            let mut stats = Vec::with_capacity(nt);
+            for t in 0..nt {
+                let non_null = ctseg_tile_non_null(null_bm, rows, t)?;
+                let zone_map = if non_null == 0 {
+                    None
+                } else {
+                    zm_kind.and_then(|k| ctseg_bp128_tile_zone_map(&view, t, k))
+                };
+                stats.push(CtsegTileStat { non_null, zone_map });
+            }
+            Some(CtsegColTileIndex {
+                col_id: entry.col_id,
+                block_len,
+                block_crc32c: entry.block_crc32c,
+                layout: CTSEG_TILE_LAYOUT_BP128,
+                prefix: CtsegByteRange::of(block, 0, nb_start)?,
+                null_tiles: if has_nulls {
+                    ctseg_null_tile_ranges(block, nb_start, rows, nt)?
+                } else {
+                    Vec::new()
+                },
+                head: CtsegByteRange::of(
+                    block,
+                    nb_end,
+                    nb_end.checked_add(crate::codec::bp128::BP128_STREAM_HEADER_BYTES)?,
+                )?,
+                tiles,
+                suffix: CtsegByteRange::of(
+                    block,
+                    block
+                        .len()
+                        .checked_sub(crate::codec::bp128::BP128_STREAM_FOOTER_BYTES)?,
+                    block.len(),
+                )?,
+                delta_firsts,
+                stats,
+            })
+        }
+        COL_ENC_FLOAT64_ALP if (flags & !0x01) == 0 => {
+            // [codec][tag][flags][null bitmap if flags & 1][ALP: magic | varint rows | exp u8 |
+            // fac u8 | base i64 | bit_width u8 | varint packed_len | packed | exceptions]
+            const ALP_RAW_MAGIC: &[u8; 5] = b"\x00ALP1";
+            let has_nulls = (flags & 0x01) != 0;
+            let nb_start = 3usize;
+            let nb_end = nb_start.checked_add(if has_nulls { bm_len } else { 0 })?;
+            let null_bm = if has_nulls {
+                Some(block.get(nb_start..nb_end)?)
+            } else {
+                None
+            };
+            let alp = block.get(nb_end..)?;
+            if alp.get(..ALP_RAW_MAGIC.len())? != ALP_RAW_MAGIC {
+                return None;
+            }
+            let view = parse_alp_f64_view(alp).ok()?;
+            if view.len() != rows {
+                return None;
+            }
+            let mut pos = ALP_RAW_MAGIC.len();
+            let n = crate::codec::varint::decode_u64(alp, &mut pos).ok()?;
+            if n != rows as u64 {
+                return None;
+            }
+            let bw = *alp.get(pos.checked_add(10)?)? as usize;
+            pos = pos.checked_add(11)?;
+            let plen =
+                usize::try_from(crate::codec::varint::decode_u64(alp, &mut pos).ok()?).ok()?;
+            let packed_start = pos;
+            let packed_end = packed_start.checked_add(plen)?;
+            if bw > 64 || packed_end > alp.len() {
+                return None;
+            }
+            // Offsets are bit-packed LSB-first with no padding, so a full tile is exactly
+            // CT_TILE_ROWS * bit_width / 8 bytes; the last tile runs to the end of the packing.
+            let tile_bytes = (CT_TILE_ROWS / 8).checked_mul(bw)?;
+            let mut tiles = Vec::with_capacity(nt);
+            for t in 0..nt {
+                let s = packed_start.checked_add(t.checked_mul(tile_bytes)?)?;
+                let e = if t + 1 == nt {
+                    packed_end
+                } else {
+                    s.checked_add(tile_bytes)?
+                };
+                if e > packed_end {
+                    return None;
+                }
+                tiles.push(CtsegByteRange::of(
+                    block,
+                    nb_end.checked_add(s)?,
+                    nb_end.checked_add(e)?,
+                )?);
+            }
+            let want_maps = zm_kind == Some(ZoneMapKind::Float);
+            let mut buf = if want_maps {
+                vec![0f64; CT_TILE_ROWS]
+            } else {
+                Vec::new()
+            };
+            let mut stats = Vec::with_capacity(nt);
+            for t in 0..nt {
+                let non_null = ctseg_tile_non_null(null_bm, rows, t)?;
+                let zone_map = if non_null == 0 || !want_maps {
+                    None
+                } else {
+                    ctseg_alp_tile_zone_map(&view, null_bm, rows, t, &mut buf)
+                };
+                stats.push(CtsegTileStat { non_null, zone_map });
+            }
+            Some(CtsegColTileIndex {
+                col_id: entry.col_id,
+                block_len,
+                block_crc32c: entry.block_crc32c,
+                layout: CTSEG_TILE_LAYOUT_ALP,
+                prefix: CtsegByteRange::of(block, 0, nb_start)?,
+                null_tiles: if has_nulls {
+                    ctseg_null_tile_ranges(block, nb_start, rows, nt)?
+                } else {
+                    Vec::new()
+                },
+                head: CtsegByteRange::of(block, nb_end, nb_end.checked_add(packed_start)?)?,
+                tiles,
+                suffix: CtsegByteRange::of(block, nb_end.checked_add(packed_end)?, block.len())?,
+                delta_firsts: Vec::new(),
+                stats,
+            })
+        }
+        COL_ENC_DICT_STR_FDBP if (flags & !0x0B) == 0 => {
+            // [codec][tag][flags][dict count][dict bytes len?][dict][num_tiles][tile_minmax]
+            // [null bitmap if flags & 1][BP12 id stream]
+            let has_nulls = (flags & 0x01) != 0;
+            let body = block.get(2..)?;
+            let (parsed, cache) = ParsedDictStrFdbp::parse_with_cache_meta(body, rows).ok()?;
+            let Some(CtCachedParsed::DictStrFdbp {
+                bm_offset,
+                bp_offset,
+                ..
+            }) = cache
+            else {
+                return None;
+            };
+            let nb_start = 2usize.checked_add(bm_offset)?;
+            let nb_end = nb_start.checked_add(if has_nulls { bm_len } else { 0 })?;
+            if 2usize.checked_add(bp_offset)? != nb_end {
+                return None;
+            }
+            let null_bm = if has_nulls {
+                Some(block.get(nb_start..nb_end)?)
+            } else {
+                None
+            };
+            let view = Bp128View::from_bytes(block.get(nb_end..)?).ok()?;
+            if view.len() != rows {
+                return None;
+            }
+            let (tiles, delta_firsts) = ctseg_bp128_tile_ranges(block, nb_end, &view, nt)?;
+            // String bounds come from the sorted dictionary and the block's per-tile rank range.
+            // Any bound longer than the cap (or any inconsistency) drops this column's maps.
+            let mut maps_ok = zm_kind == Some(ZoneMapKind::Str)
+                && parsed.lex_sorted
+                && parsed.tile_minmax.len() == nt;
+            let mut stats = Vec::with_capacity(nt);
+            for t in 0..nt {
+                let non_null = ctseg_tile_non_null(null_bm, rows, t)?;
+                let mut zone_map = None;
+                if maps_ok && non_null > 0 {
+                    let (lo, hi) = parsed.tile_minmax[t];
+                    let bounds = if lo <= hi {
+                        parsed
+                            .dict
+                            .get(lo as usize)
+                            .zip(parsed.dict.get(hi as usize))
+                    } else {
+                        None
+                    };
+                    match bounds {
+                        Some((lo_b, hi_b))
+                            if lo_b.len() <= CTSEG_TILE_ZM_MAX_STR_BYTES
+                                && hi_b.len() <= CTSEG_TILE_ZM_MAX_STR_BYTES =>
+                        {
+                            match (std::str::from_utf8(lo_b), std::str::from_utf8(hi_b)) {
+                                (Ok(min), Ok(max)) => {
+                                    zone_map = Some(ZoneMapRange::Str {
+                                        min: min.to_string(),
+                                        max: max.to_string(),
+                                    });
+                                }
+                                _ => maps_ok = false,
+                            }
+                        }
+                        _ => maps_ok = false,
+                    }
+                }
+                stats.push(CtsegTileStat { non_null, zone_map });
+            }
+            if !maps_ok {
+                for s in &mut stats {
+                    s.zone_map = None;
+                }
+            }
+            Some(CtsegColTileIndex {
+                col_id: entry.col_id,
+                block_len,
+                block_crc32c: entry.block_crc32c,
+                layout: CTSEG_TILE_LAYOUT_FDBP,
+                prefix: CtsegByteRange::of(block, 0, nb_start)?,
+                null_tiles: if has_nulls {
+                    ctseg_null_tile_ranges(block, nb_start, rows, nt)?
+                } else {
+                    Vec::new()
+                },
+                head: CtsegByteRange::of(
+                    block,
+                    nb_end,
+                    nb_end.checked_add(crate::codec::bp128::BP128_STREAM_HEADER_BYTES)?,
+                )?,
+                tiles,
+                suffix: CtsegByteRange::of(
+                    block,
+                    block
+                        .len()
+                        .checked_sub(crate::codec::bp128::BP128_STREAM_FOOTER_BYTES)?,
+                    block.len(),
+                )?,
+                delta_firsts,
+                stats,
+            })
+        }
+        _ => None,
+    }
+}
+
+/// Derive the per-tile index of a segment from its final stored blocks. A pure function of the
+/// entries, the block bytes and the row count, so every writer of the same blocks produces the
+/// same index. Segments of one tile or less, and encrypted columns, get no record.
+fn build_ctseg_tile_index(
+    schema: &CustomTableSchema,
+    row_count: u64,
+    entries: &[CtsegColEntry],
+    blocks: &[Vec<u8>],
+) -> Option<CtsegTileIndex> {
+    let rows = usize::try_from(row_count).ok()?;
+    if rows > u32::MAX as usize || entries.len() != blocks.len() {
+        return None;
+    }
+    let nt = rows.div_ceil(CT_TILE_ROWS);
+    if nt < 2 {
+        return None;
+    }
+    let mut cols = Vec::new();
+    for (entry, block) in entries.iter().zip(blocks.iter()) {
+        if entry.col_id == WRITE_SEQ_COL_ID || entry.col_id == EXTRA_COL_ID {
+            continue;
+        }
+        if read_policy_for_col(schema, entry.col_id).1 {
+            continue;
+        }
+        if let Some(rec) = build_ctseg_col_tile_index(entry, block, rows, nt) {
+            cols.push(rec);
+        }
+    }
+    if cols.is_empty() {
+        return None;
+    }
+    Some(CtsegTileIndex {
+        tile_rows: CT_TILE_ROWS as u32,
+        num_tiles: nt as u32,
+        row_count,
+        cols,
+    })
+}
+
+fn put_ctseg_tile_range(buf: &mut Vec<u8>, r: &CtsegByteRange) {
+    buf.extend_from_slice(&r.off.to_le_bytes());
+    buf.extend_from_slice(&r.len.to_le_bytes());
+    buf.extend_from_slice(&r.crc.to_le_bytes());
+}
+
+/// Zone map in the directory's encoding (tag 0 none, 1 Int, 2 UInt, 3 Float bits, 4 Str).
+fn put_ctseg_tile_zone_map(buf: &mut Vec<u8>, zm: Option<&ZoneMapRange>) {
+    match zm {
+        None => buf.push(0),
+        Some(ZoneMapRange::Int { min, max }) => {
+            buf.push(1);
+            buf.extend_from_slice(&min.to_le_bytes());
+            buf.extend_from_slice(&max.to_le_bytes());
+        }
+        Some(ZoneMapRange::UInt { min, max }) => {
+            buf.push(2);
+            buf.extend_from_slice(&min.to_le_bytes());
+            buf.extend_from_slice(&max.to_le_bytes());
+        }
+        Some(ZoneMapRange::Float { min, max }) => {
+            buf.push(3);
+            buf.extend_from_slice(&min.to_bits().to_le_bytes());
+            buf.extend_from_slice(&max.to_bits().to_le_bytes());
+        }
+        Some(ZoneMapRange::Str { min, max }) => {
+            buf.push(4);
+            buf.extend_from_slice(&(min.len() as u32).to_le_bytes());
+            buf.extend_from_slice(min.as_bytes());
+            buf.extend_from_slice(&(max.len() as u32).to_le_bytes());
+            buf.extend_from_slice(max.as_bytes());
+        }
+    }
+}
+
+/// Encode one column record. With `zone_maps == false` the per-tile non-null counts are kept
+/// and every tile map is written as "none".
+fn encode_ctseg_tile_col(buf: &mut Vec<u8>, col: &CtsegColTileIndex, zone_maps: bool) {
+    let mut flags = 0u8;
+    if !col.null_tiles.is_empty() {
+        flags |= CTSEG_TILE_COL_HAS_NULLS;
+    }
+    if !col.delta_firsts.is_empty() {
+        flags |= CTSEG_TILE_COL_HAS_DELTA_FIRSTS;
+    }
+    if !col.stats.is_empty() {
+        flags |= CTSEG_TILE_COL_HAS_STATS;
+    }
+    buf.extend_from_slice(&col.col_id.to_le_bytes());
+    buf.extend_from_slice(&col.block_len.to_le_bytes());
+    buf.extend_from_slice(&col.block_crc32c.to_le_bytes());
+    buf.push(col.layout);
+    buf.push(flags);
+    put_ctseg_tile_range(buf, &col.prefix);
+    for r in &col.null_tiles {
+        put_ctseg_tile_range(buf, r);
+    }
+    put_ctseg_tile_range(buf, &col.head);
+    for r in &col.tiles {
+        put_ctseg_tile_range(buf, r);
+    }
+    put_ctseg_tile_range(buf, &col.suffix);
+    for v in &col.delta_firsts {
+        buf.extend_from_slice(&v.to_le_bytes());
+    }
+    for s in &col.stats {
+        buf.extend_from_slice(&s.non_null.to_le_bytes());
+        put_ctseg_tile_zone_map(buf, if zone_maps { s.zone_map.as_ref() } else { None });
+    }
+}
+
+fn encode_ctseg_tile_index_frame(idx: &CtsegTileIndex, records: &[Vec<u8>]) -> Vec<u8> {
+    let body_len: usize = records.iter().map(Vec::len).sum();
+    let mut payload = Vec::with_capacity(CTSEG_TILE_INDEX_PAYLOAD_HDR_BYTES + body_len);
+    payload.extend_from_slice(&idx.tile_rows.to_le_bytes());
+    payload.extend_from_slice(&idx.num_tiles.to_le_bytes());
+    payload.extend_from_slice(&idx.row_count.to_le_bytes());
+    payload.extend_from_slice(&(records.len() as u32).to_le_bytes());
+    for r in records {
+        payload.extend_from_slice(r);
+    }
+    let mut out = Vec::with_capacity(CTSEG_TILE_INDEX_FRAME_BYTES + payload.len());
+    out.extend_from_slice(CTSEG_TILE_INDEX_MAGIC);
+    out.extend_from_slice(&CTSEG_TILE_INDEX_VERSION.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    out.extend_from_slice(&payload);
+    out.extend_from_slice(&crc32c(&payload).to_le_bytes());
+    out
+}
+
+#[cfg(test)]
+fn encode_ctseg_tile_index(idx: &CtsegTileIndex) -> Vec<u8> {
+    let records: Vec<Vec<u8>> = idx
+        .cols
+        .iter()
+        .map(|c| {
+            let mut b = Vec::new();
+            encode_ctseg_tile_col(&mut b, c, true);
+            b
+        })
+        .collect();
+    encode_ctseg_tile_index_frame(idx, &records)
+}
+
+/// Encode `idx` in at most `cap` bytes. Over the cap, every tile zone map goes first, then whole
+/// column records from the end; when not even one record fits, there is no trailer.
+fn encode_ctseg_tile_index_capped(idx: &CtsegTileIndex, cap: usize) -> Option<Vec<u8>> {
+    let fixed = CTSEG_TILE_INDEX_FRAME_BYTES + CTSEG_TILE_INDEX_PAYLOAD_HDR_BYTES;
+    let records_for = |zone_maps: bool| -> Vec<Vec<u8>> {
+        idx.cols
+            .iter()
+            .map(|c| {
+                let mut b = Vec::new();
+                encode_ctseg_tile_col(&mut b, c, zone_maps);
+                b
+            })
+            .collect()
+    };
+    let mut records = records_for(true);
+    let mut total = fixed + records.iter().map(Vec::len).sum::<usize>();
+    if total > cap {
+        records = records_for(false);
+        total = fixed + records.iter().map(Vec::len).sum::<usize>();
+    }
+    while total > cap {
+        let dropped = records.pop()?;
+        total -= dropped.len();
+    }
+    if records.is_empty() {
+        return None;
+    }
+    Some(encode_ctseg_tile_index_frame(idx, &records))
+}
+
+/// Bounded little-endian reader for the tile-index trailer; every read past the end is `None`.
+struct CtsegTileCursor<'a> {
+    buf: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> CtsegTileCursor<'a> {
+    #[inline]
+    fn remaining(&self) -> usize {
+        self.buf.len() - self.pos
+    }
+
+    fn take(&mut self, n: usize) -> Option<&'a [u8]> {
+        let end = self.pos.checked_add(n)?;
+        let s = self.buf.get(self.pos..end)?;
+        self.pos = end;
+        Some(s)
+    }
+
+    fn u8(&mut self) -> Option<u8> {
+        Some(self.take(1)?[0])
+    }
+
+    fn u16(&mut self) -> Option<u16> {
+        Some(u16::from_le_bytes(self.take(2)?.try_into().ok()?))
+    }
+
+    fn u32(&mut self) -> Option<u32> {
+        Some(u32::from_le_bytes(self.take(4)?.try_into().ok()?))
+    }
+
+    fn u64(&mut self) -> Option<u64> {
+        Some(u64::from_le_bytes(self.take(8)?.try_into().ok()?))
+    }
+
+    fn i64(&mut self) -> Option<i64> {
+        Some(i64::from_le_bytes(self.take(8)?.try_into().ok()?))
+    }
+
+    fn range(&mut self) -> Option<CtsegByteRange> {
+        Some(CtsegByteRange {
+            off: self.u32()?,
+            len: self.u32()?,
+            crc: self.u32()?,
+        })
+    }
+
+    fn ranges(&mut self, n: usize) -> Option<Vec<CtsegByteRange>> {
+        if n.checked_mul(CTSEG_TILE_RANGE_BYTES)? > self.remaining() {
+            return None;
+        }
+        let mut out = Vec::with_capacity(n);
+        for _ in 0..n {
+            out.push(self.range()?);
+        }
+        Some(out)
+    }
+
+    fn short_str(&mut self) -> Option<String> {
+        let len = self.u32()? as usize;
+        if len > CTSEG_TILE_ZM_MAX_STR_BYTES {
+            return None;
+        }
+        Some(std::str::from_utf8(self.take(len)?).ok()?.to_string())
+    }
+
+    fn zone_map(&mut self) -> Option<Option<ZoneMapRange>> {
+        match self.u8()? {
+            0 => Some(None),
+            1 => Some(Some(ZoneMapRange::Int {
+                min: self.i64()?,
+                max: self.i64()?,
+            })),
+            2 => Some(Some(ZoneMapRange::UInt {
+                min: self.u64()?,
+                max: self.u64()?,
+            })),
+            3 => Some(Some(ZoneMapRange::Float {
+                min: f64::from_bits(self.u64()?),
+                max: f64::from_bits(self.u64()?),
+            })),
+            4 => Some(Some(ZoneMapRange::Str {
+                min: self.short_str()?,
+                max: self.short_str()?,
+            })),
+            _ => None,
+        }
+    }
+}
+
+/// Parse a tile-index trailer. Every count is checked against the bytes that remain before
+/// anything is allocated. Any malformed, truncated, unknown-version or CRC-failing input gives
+/// `None`, never an error.
+fn decode_ctseg_tile_index(raw: &[u8]) -> Option<CtsegTileIndex> {
+    if raw.len() < CTSEG_TILE_INDEX_FRAME_BYTES
+        || raw.len() > CTSEG_TILE_INDEX_MAX_BYTES.min(MAX_CTSEG_DIR_BYTES)
+    {
+        return None;
+    }
+    let mut frame = CtsegTileCursor { buf: raw, pos: 0 };
+    if frame.take(4)? != CTSEG_TILE_INDEX_MAGIC
+        || frame.u16()? != CTSEG_TILE_INDEX_VERSION
+        || frame.u16()? != 0
+    {
+        return None;
+    }
+    let payload_len = frame.u32()? as usize;
+    let payload = frame.take(payload_len)?;
+    let crc = frame.u32()?;
+    if frame.remaining() != 0 || crc32c(payload) != crc {
+        return None;
+    }
+    let mut p = CtsegTileCursor {
+        buf: payload,
+        pos: 0,
+    };
+    let tile_rows = p.u32()?;
+    let num_tiles = p.u32()?;
+    let row_count = p.u64()?;
+    let col_count = p.u32()? as usize;
+    if tile_rows as usize != CT_TILE_ROWS || num_tiles == 0 {
+        return None;
+    }
+    let nt = num_tiles as usize;
+    // Smallest column record: fixed fields, prefix/head/suffix, one data range per tile.
+    let min_col_bytes = CTSEG_TILE_COL_FIXED_BYTES
+        .checked_add(3 * CTSEG_TILE_RANGE_BYTES)?
+        .checked_add(nt.checked_mul(CTSEG_TILE_RANGE_BYTES)?)?;
+    if col_count > p.remaining() / min_col_bytes {
+        return None;
+    }
+    let mut cols = Vec::with_capacity(col_count);
+    for _ in 0..col_count {
+        let col_id = p.u32()?;
+        let block_len = p.u32()?;
+        let block_crc32c = p.u32()?;
+        let layout = p.u8()?;
+        let flags = p.u8()?;
+        let known = CTSEG_TILE_COL_HAS_NULLS | CTSEG_TILE_COL_HAS_DELTA_FIRSTS | CTSEG_TILE_COL_HAS_STATS;
+        if (flags & !known) != 0 {
+            return None;
+        }
+        let prefix = p.range()?;
+        let null_tiles = if (flags & CTSEG_TILE_COL_HAS_NULLS) != 0 {
+            p.ranges(nt)?
+        } else {
+            Vec::new()
+        };
+        let head = p.range()?;
+        let tiles = p.ranges(nt)?;
+        let suffix = p.range()?;
+        let delta_firsts = if (flags & CTSEG_TILE_COL_HAS_DELTA_FIRSTS) != 0 {
+            if nt.checked_mul(8)? > p.remaining() {
+                return None;
+            }
+            let mut v = Vec::with_capacity(nt);
+            for _ in 0..nt {
+                v.push(p.u64()?);
+            }
+            v
+        } else {
+            Vec::new()
+        };
+        let stats = if (flags & CTSEG_TILE_COL_HAS_STATS) != 0 {
+            // non_null(4) + zone-map tag(1) at least per tile.
+            if nt.checked_mul(5)? > p.remaining() {
+                return None;
+            }
+            let mut v = Vec::with_capacity(nt);
+            for _ in 0..nt {
+                let non_null = p.u32()?;
+                let zone_map = p.zone_map()?;
+                v.push(CtsegTileStat { non_null, zone_map });
+            }
+            v
+        } else {
+            Vec::new()
+        };
+        cols.push(CtsegColTileIndex {
+            col_id,
+            block_len,
+            block_crc32c,
+            layout,
+            prefix,
+            null_tiles,
+            head,
+            tiles,
+            suffix,
+            delta_firsts,
+            stats,
+        });
+    }
+    if p.remaining() != 0 {
+        return None;
+    }
+    Some(CtsegTileIndex {
+        tile_rows,
+        num_tiles,
+        row_count,
+        cols,
+    })
+}
+
+/// Check a decoded tile index against the segment it was read from: tile geometry, that each
+/// record names an existing column whose block has the recorded length and CRC32C, that the
+/// ranges cover each block exactly once in order, and that the statistics are well formed. Any
+/// failure rejects the whole index.
+fn ctseg_tile_index_matches_segment(idx: &CtsegTileIndex, meta: &CtsegMeta) -> bool {
+    let Ok(rows) = usize::try_from(meta.row_count) else {
+        return false;
+    };
+    let nt = rows.div_ceil(CT_TILE_ROWS);
+    if idx.row_count != meta.row_count
+        || idx.tile_rows as usize != CT_TILE_ROWS
+        || idx.num_tiles as usize != nt
+        || nt < 2
+    {
+        return false;
+    }
+    let bm_len = rows.div_ceil(8);
+    let mut seen: HashSet<u32> = HashSet::with_capacity(idx.cols.len());
+    for col in &idx.cols {
+        if !seen.insert(col.col_id) {
+            return false;
+        }
+        let Some(entry) = meta.cols_by_id.get(&col.col_id) else {
+            return false;
+        };
+        if entry.compressed_len != col.block_len || entry.block_crc32c != col.block_crc32c {
+            return false;
+        }
+        if !matches!(
+            col.layout,
+            CTSEG_TILE_LAYOUT_ALP | CTSEG_TILE_LAYOUT_BP128 | CTSEG_TILE_LAYOUT_FDBP
+        ) {
+            return false;
+        }
+        if col.tiles.len() != nt || col.prefix.off != 0 {
+            return false;
+        }
+        let mut next = col.prefix.end();
+        if !col.null_tiles.is_empty() {
+            if col.null_tiles.len() != nt {
+                return false;
+            }
+            for (t, r) in col.null_tiles.iter().enumerate() {
+                let want = bm_len
+                    .saturating_sub(t * CTSEG_TILE_NULL_BM_BYTES)
+                    .min(CTSEG_TILE_NULL_BM_BYTES);
+                if u64::from(r.off) != next || r.len as usize != want {
+                    return false;
+                }
+                next = r.end();
+            }
+        }
+        if u64::from(col.head.off) != next {
+            return false;
+        }
+        next = col.head.end();
+        for r in &col.tiles {
+            if u64::from(r.off) != next {
+                return false;
+            }
+            next = r.end();
+        }
+        if u64::from(col.suffix.off) != next || col.suffix.end() != u64::from(col.block_len) {
+            return false;
+        }
+        if !col.delta_firsts.is_empty()
+            && (col.layout == CTSEG_TILE_LAYOUT_ALP || col.delta_firsts.len() != nt)
+        {
+            return false;
+        }
+        if !col.stats.is_empty() {
+            if col.stats.len() != nt {
+                return false;
+            }
+            for (t, s) in col.stats.iter().enumerate() {
+                if s.non_null as usize > ctseg_tile_len(rows, t) {
+                    return false;
+                }
+                let ok = match &s.zone_map {
+                    None => true,
+                    Some(_) if s.non_null == 0 => false,
+                    Some(ZoneMapRange::Int { min, max }) => min <= max,
+                    Some(ZoneMapRange::UInt { min, max }) => min <= max,
+                    Some(ZoneMapRange::Float { min, max }) => {
+                        min.is_finite() && max.is_finite() && min <= max
+                    }
+                    Some(ZoneMapRange::Str { min, max }) => min <= max,
+                };
+                if !ok {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+/// Decode the tile-index trailer `raw` of the segment described by `meta` and check it against
+/// that segment. Returns the statistics tile pruning reads, or `None` for a TDE or V1 segment or
+/// any trailer that fails a check. Never an error: a bad trailer cannot stop a segment from
+/// opening, it only turns tile pruning off for that segment.
+fn load_ctseg_tile_stats(raw: &[u8], meta: &CtsegMeta) -> Option<Arc<CtsegTileStats>> {
+    if raw.is_empty() || meta.tde_encrypted || meta.format_version != CTSEG_VERSION_V2 {
+        return None;
+    }
+    decode_ctseg_tile_index(raw)
+        .filter(|idx| ctseg_tile_index_matches_segment(idx, meta))
+        .map(|idx| Arc::new(CtsegTileStats::from_index(idx)))
+}
+
+/// Tile-level counterpart of [`segment_may_match_ct_preds`]: returns `false` only when tile
+/// `t`'s recorded non-null count and min/max prove that no row of the tile satisfies the AND of
+/// `preds`. It applies the same per-predicate test ([`ZoneMapRange::may_match_ct_pred`]) and the
+/// same column skip rules as segment pruning (FINAL outside `order_by`, cleared after the segment
+/// was written, type changed), skips encrypted and temporal columns, and keeps the tile alive for
+/// column comparisons, LIKE, text and anything else it cannot decide.
+#[allow(clippy::too_many_arguments)]
+fn tile_may_match_ct_preds(
+    seg: &CtsegMeta,
+    idx: &CtsegTileStats,
+    schema: &CustomTableSchema,
+    preds: &[CtColPred],
+    t: usize,
+    is_final_merge: bool,
+    order_by_low: &HashSet<String>,
+) -> bool {
+    for pred in preds {
+        match pred {
+            CtColPred::Or(branches) => {
+                if branches.is_empty() {
+                    continue;
+                }
+                let any_alive = branches.iter().any(|b| {
+                    tile_may_match_ct_preds(seg, idx, schema, b, t, is_final_merge, order_by_low)
+                });
+                if !any_alive {
+                    return false;
+                }
+                continue;
+            }
+            CtColPred::ColCmp { .. } | CtColPred::Like { .. } | CtColPred::Text { .. } => continue,
+            _ => {}
+        }
+        let Some(col_idx) = find_schema_col_index(schema, pred.col_name()) else {
+            continue;
+        };
+        let col_def = &schema.columns[col_idx];
+        if is_final_merge && !order_by_low.contains(&col_def.name.to_ascii_lowercase()) {
+            continue;
+        }
+        if col_def.encryption.is_some() {
+            continue;
+        }
+        if schema
+            .col_cleared_before_seq
+            .get(&col_def.col_id)
+            .is_some_and(|&c| c > seg.min_write_seq)
+        {
+            continue;
+        }
+        let Some(entry) = seg.cols_by_id.get(&col_def.col_id) else {
+            continue;
+        };
+        if entry.col_type != col_def.col_type {
+            continue;
+        }
+        let Some(stat) = idx.tile_stat(entry, t) else {
+            continue;
+        };
+        if stat.non_null == 0 {
+            if !pred.can_match_null() {
+                return false;
+            }
+            continue;
+        }
+        if col_def.col_type.is_temporal() {
+            continue;
+        }
+        if let Some(ref zm) = stat.zone_map
+            && col_def.col_type.zone_map_kind() == Some(zm.kind())
+            && !zm.may_match_ct_pred(pred, false)
+        {
+            return false;
+        }
+    }
+    true
+}
+
+/// Tile mask from the optional tile index: `Some(alive)` where `alive[t]` is `false` for every
+/// tile whose recorded statistics prove that no row satisfies the AND of `preds`, or `None` when
+/// the segment has no usable tile index or no tile can be ruled out. A pure function of the
+/// trailer and the predicates.
+fn resolve_tile_zm_mask(
+    seg: &CtsegMeta,
+    schema: &CustomTableSchema,
+    preds: &[CtColPred],
+    is_final_merge: bool,
+    order_by_low: &HashSet<String>,
+) -> Option<Vec<bool>> {
+    if preds.is_empty() {
+        return None;
+    }
+    let idx = seg.tile_index()?;
+    let mut alive = vec![true; idx.num_tiles as usize];
+    let mut any_dead = false;
+    for (t, slot) in alive.iter_mut().enumerate() {
+        if !tile_may_match_ct_preds(seg, idx, schema, preds, t, is_final_merge, order_by_low) {
+            *slot = false;
+            any_dead = true;
+        }
+    }
+    any_dead.then_some(alive)
+}
+
+#[cfg(test)]
+#[allow(clippy::manual_is_multiple_of)]
+mod ctseg_tile_index_tests {
+    use super::*;
+
+    const TR: usize = CT_TILE_ROWS;
+
+    fn tmp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "trajectdb_ct_tileidx_{tag}_{}_{}",
+            std::process::id(),
+            now_unix_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn null_bitmap(rows: usize, is_null: impl Fn(usize) -> bool) -> Vec<u8> {
+        let mut bm = vec![0u8; rows.div_ceil(8)];
+        for i in 0..rows {
+            if is_null(i) {
+                bm[i >> 3] |= 1u8 << (i & 7);
+            }
+        }
+        bm
+    }
+
+    fn bp128_raw(vals: &[i64], null_bm: Option<&[u8]>, delta: bool) -> Vec<u8> {
+        let mut raw = vec![COL_ENC_INT64_BP128, u8::from(null_bm.is_some())];
+        if let Some(bm) = null_bm {
+            raw.extend_from_slice(bm);
+        }
+        if delta {
+            raw.extend_from_slice(&encode_delta_bp128_i64(vals));
+        } else {
+            raw.extend_from_slice(&encode_bp128_i64(vals));
+        }
+        raw
+    }
+
+    fn alp_raw(vals: &[f64], null_bm: Option<&[u8]>) -> Vec<u8> {
+        let mut raw = vec![COL_ENC_FLOAT64_ALP, u8::from(null_bm.is_some())];
+        if let Some(bm) = null_bm {
+            raw.extend_from_slice(bm);
+        }
+        raw.extend_from_slice(&try_encode_alp_f64_raw(vals).expect("decimal test data encodes as ALP"));
+        raw
+    }
+
+    fn entry_for(
+        col_id: u32,
+        col_type: CustomColType,
+        json: &[JsonValue],
+        raw: &[u8],
+        block: &[u8],
+    ) -> CtsegColEntry {
+        let refs: Vec<&JsonValue> = json.iter().collect();
+        let (zone_map, non_null_count) = compute_zone_map(&refs, &col_type);
+        CtsegColEntry {
+            col_id,
+            col_name: format!("c{col_id}"),
+            col_type,
+            zone_map,
+            non_null_count,
+            offset: 0,
+            compressed_len: block.len() as u32,
+            uncompressed_len: raw.len() as u32,
+            block_crc32c: crc32c(block),
+        }
+    }
+
+    /// The ranges of a record cover the block exactly once, in order, with matching CRC32Cs.
+    fn assert_covers_block(rec: &CtsegColTileIndex, block: &[u8]) {
+        let mut all = vec![rec.prefix];
+        all.extend(rec.null_tiles.iter().copied());
+        all.push(rec.head);
+        all.extend(rec.tiles.iter().copied());
+        all.push(rec.suffix);
+        let mut next = 0usize;
+        for r in all {
+            assert_eq!(r.off as usize, next, "ranges must be contiguous");
+            let end = next + r.len as usize;
+            assert_eq!(crc32c(&block[next..end]), r.crc);
+            next = end;
+        }
+        assert_eq!(next, block.len());
+    }
+
+    fn one_col_index(rec: CtsegColTileIndex, rows: usize) -> CtsegTileIndex {
+        CtsegTileIndex {
+            tile_rows: TR as u32,
+            num_tiles: rows.div_ceil(TR) as u32,
+            row_count: rows as u64,
+            cols: vec![rec],
+        }
+    }
+
+    /// A meta built the way open and write build one: the trailer, when given, goes through
+    /// `load_ctseg_tile_stats` against the finished meta.
+    fn meta_for(rows: usize, entries: Vec<CtsegColEntry>, trailer: Option<Vec<u8>>) -> CtsegMeta {
+        let mut meta = CtsegMeta {
+            seg_id: 1,
+            format_version: CTSEG_VERSION_V2,
+            path: PathBuf::from("unused.ctseg"),
+            source: CtsegSource::Local(PathBuf::from("unused.ctseg")),
+            file_len: 0,
+            row_count: rows as u64,
+            schema_version: 1,
+            min_write_seq: 1,
+            max_write_seq: 1,
+            next_write_seq: 2,
+            cols_by_id: entries.into_iter().map(|e| (e.col_id, e)).collect(),
+            json_subcols: HashMap::new(),
+            json_residual_blooms: HashMap::new(),
+            pgm_index: None,
+            text_indexes: HashMap::new(),
+            tde_encrypted: false,
+            dir_crc: 0,
+            tile_index: None,
+        };
+        if let Some(t) = trailer {
+            meta.tile_index = load_ctseg_tile_stats(&t, &meta);
+        }
+        meta
+    }
+
+    /// Directory bytes after the last entry of a plaintext segment file: the tile-index trailer,
+    /// or nothing.
+    fn segment_dir_trailer(path: &Path) -> Vec<u8> {
+        let bytes = fs::read(path).unwrap();
+        let dir_len = u32::from_le_bytes(bytes[56..60].try_into().unwrap()) as usize;
+        let dir = &bytes[CTSEG_HEADER_LEN..CTSEG_HEADER_LEN + dir_len];
+        let used = decode_ctseg_directory_entries(dir).unwrap().1;
+        dir[used..].to_vec()
+    }
+
+    /// Ascending ints over 2 tiles + 10 rows, no NULLs: (rows, entry, block, record).
+    fn simple_bp128() -> (usize, CtsegColEntry, Vec<u8>, CtsegColTileIndex) {
+        let rows = 2 * TR + 10;
+        let vals: Vec<i64> = (0..rows as i64).collect();
+        let json: Vec<JsonValue> = vals.iter().map(|&v| JsonValue::Int(v)).collect();
+        let raw = bp128_raw(&vals, None, false);
+        let block = compress_ctseg_block_v2(&raw);
+        let entry = entry_for(4, CustomColType::Int64, &json, &raw, &block);
+        let rec = build_ctseg_col_tile_index(&entry, &block, rows, rows.div_ceil(TR))
+            .expect("BP128 record");
+        (rows, entry, block, rec)
+    }
+
+    #[test]
+    fn bp128_for_and_delta_records_cover_block_and_bound_every_tile() {
+        let rows = 3 * TR + 777;
+        let nt = rows.div_ceil(TR);
+        // Tile 0 plain, tile 1 NULL-only, tile 2 partly NULL with i64::MIN / i64::MAX, tile 3
+        // partial.
+        let is_null =
+            |i: usize| (TR..2 * TR).contains(&i) || ((2 * TR..3 * TR).contains(&i) && i % 3 == 0);
+        let mut vals: Vec<i64> = Vec::with_capacity(rows);
+        let mut json = Vec::with_capacity(rows);
+        for i in 0..rows {
+            if is_null(i) {
+                vals.push(vals.last().copied().unwrap_or(0));
+                json.push(JsonValue::Null);
+                continue;
+            }
+            let v = if i == 2 * TR + 1 {
+                i64::MIN
+            } else if i == 2 * TR + 4 {
+                i64::MAX
+            } else {
+                i as i64 * 3 - 50_000
+            };
+            vals.push(v);
+            json.push(JsonValue::Int(v));
+        }
+        let bm = null_bitmap(rows, is_null);
+        for delta in [false, true] {
+            let raw = bp128_raw(&vals, Some(&bm), delta);
+            let block = compress_ctseg_block_v2(&raw);
+            assert_eq!(block[0], CTSEG_CODEC_RAW);
+            let entry = entry_for(5, CustomColType::Int64, &json, &raw, &block);
+            let rec = build_ctseg_col_tile_index(&entry, &block, rows, nt).expect("BP128 record");
+            assert_eq!(rec.layout, CTSEG_TILE_LAYOUT_BP128);
+            assert_covers_block(&rec, &block);
+            assert_eq!(rec.null_tiles.len(), nt);
+            if delta {
+                let firsts: Vec<u64> = (0..nt).map(|t| vals[t * TR] as u64).collect();
+                assert_eq!(rec.delta_firsts, firsts);
+            } else {
+                assert!(rec.delta_firsts.is_empty());
+            }
+            assert_eq!(rec.stats.len(), nt, "one stats entry per tile");
+            for (t, stat) in rec.stats.iter().enumerate() {
+                let live: Vec<i64> = (t * TR..((t + 1) * TR).min(rows))
+                    .filter(|&i| !is_null(i))
+                    .map(|i| vals[i])
+                    .collect();
+                assert_eq!(stat.non_null as usize, live.len(), "tile {t}");
+                if live.is_empty() {
+                    assert_eq!(stat.zone_map, None, "NULL-only tile {t} has no map");
+                    continue;
+                }
+                let Some(ZoneMapRange::Int { min, max }) = &stat.zone_map else {
+                    panic!("tile {t} needs an Int map");
+                };
+                assert!(*min <= *live.iter().min().unwrap(), "tile {t}");
+                assert!(*max >= *live.iter().max().unwrap(), "tile {t}");
+            }
+            let idx = one_col_index(rec, rows);
+            assert_eq!(decode_ctseg_tile_index(&encode_ctseg_tile_index(&idx)), Some(idx));
+        }
+    }
+
+    #[test]
+    fn alp_records_skip_null_rows_and_non_finite_tiles() {
+        let rows = 3 * TR + 100;
+        let nt = rows.div_ceil(TR);
+        // Tile 0 has -0.0, tile 1 is NULL-only, tile 2 is partly NULL, tile 3 holds a NaN.
+        let is_null =
+            |i: usize| (TR..2 * TR).contains(&i) || ((2 * TR..3 * TR).contains(&i) && i % 3 == 0);
+        let mut vals = Vec::with_capacity(rows);
+        let mut json = Vec::with_capacity(rows);
+        for i in 0..rows {
+            if is_null(i) {
+                // Placeholder far outside every real value: tile maps must not include it.
+                vals.push(1.0e9);
+                json.push(JsonValue::Null);
+                continue;
+            }
+            let v = if i == 5 {
+                -0.0
+            } else if i == 3 * TR + 7 {
+                f64::NAN
+            } else if i < TR {
+                (i % 1000) as f64 / 100.0
+            } else {
+                ((i % 500) + 1000) as f64 / 10.0
+            };
+            vals.push(v);
+            json.push(JsonValue::Float(v));
+        }
+        let bm = null_bitmap(rows, is_null);
+        let raw = alp_raw(&vals, Some(&bm));
+        let block = compress_ctseg_block_v2(&raw);
+        let entry = entry_for(6, CustomColType::Float64, &json, &raw, &block);
+        let rec = build_ctseg_col_tile_index(&entry, &block, rows, nt).expect("ALP record");
+        assert_eq!(rec.layout, CTSEG_TILE_LAYOUT_ALP);
+        assert_covers_block(&rec, &block);
+        assert!(rec.delta_firsts.is_empty());
+
+        assert_eq!(rec.stats[0].non_null as usize, TR);
+        assert_eq!(
+            rec.stats[0].zone_map,
+            Some(ZoneMapRange::Float { min: 0.0, max: 9.99 }),
+            "-0.0 compares equal to 0.0"
+        );
+        assert_eq!(rec.stats[1].non_null, 0);
+        assert_eq!(rec.stats[1].zone_map, None);
+        let live2: Vec<f64> = (2 * TR..3 * TR).filter(|&i| !is_null(i)).map(|i| vals[i]).collect();
+        assert_eq!(rec.stats[2].non_null as usize, live2.len());
+        assert_eq!(
+            rec.stats[2].zone_map,
+            Some(ZoneMapRange::Float {
+                min: live2.iter().copied().fold(f64::INFINITY, f64::min),
+                max: live2.iter().copied().fold(f64::NEG_INFINITY, f64::max),
+            }),
+            "NULL placeholders are not part of the map"
+        );
+        assert_eq!(rec.stats[3].non_null, 100);
+        assert_eq!(rec.stats[3].zone_map, None, "a NaN drops the tile's map");
+
+        let idx = one_col_index(rec, rows);
+        assert_eq!(decode_ctseg_tile_index(&encode_ctseg_tile_index(&idx)), Some(idx));
+    }
+
+    #[test]
+    fn fdbp_records_use_dictionary_bounds_and_drop_long_bounds() {
+        let rows = 2 * TR + 500;
+        let nt = rows.div_ceil(TR);
+        let is_null = |i: usize| (TR..2 * TR).contains(&i) && i % 2 == 0;
+        let short: Vec<Option<String>> = (0..rows)
+            .map(|i| (!is_null(i)).then(|| format!("k{:05}", i / 64)))
+            .collect();
+        let raw = encode_str_column_from_slices_with_profile(
+            rows,
+            |i| short[i].as_deref().map(str::as_bytes),
+            CompressionProfile::Fast,
+        );
+        assert_eq!(raw[0], COL_ENC_DICT_STR_FDBP);
+        assert_eq!(raw[1] & 0x04, 0, "Fast profile keeps FDBP without inner Zstd");
+        let block = compress_ctseg_block_v2(&raw);
+        let json: Vec<JsonValue> = short
+            .iter()
+            .map(|s| s.clone().map_or(JsonValue::Null, JsonValue::String))
+            .collect();
+        let entry = entry_for(9, CustomColType::String, &json, &raw, &block);
+        let rec = build_ctseg_col_tile_index(&entry, &block, rows, nt).expect("FDBP record");
+        assert_eq!(rec.layout, CTSEG_TILE_LAYOUT_FDBP);
+        assert_covers_block(&rec, &block);
+        assert_eq!(rec.null_tiles.len(), nt);
+        assert_eq!(rec.stats.len(), nt, "one stats entry per tile");
+        for (t, stat) in rec.stats.iter().enumerate() {
+            let live: Vec<&str> = (t * TR..((t + 1) * TR).min(rows))
+                .filter_map(|i| short[i].as_deref())
+                .collect();
+            assert_eq!(stat.non_null as usize, live.len(), "tile {t}");
+            let Some(ZoneMapRange::Str { min, max }) = &stat.zone_map else {
+                panic!("tile {t} needs a Str map");
+            };
+            assert_eq!(min.as_str(), *live.iter().min().unwrap());
+            assert_eq!(max.as_str(), *live.iter().max().unwrap());
+        }
+        let idx = one_col_index(rec, rows);
+        assert_eq!(decode_ctseg_tile_index(&encode_ctseg_tile_index(&idx)), Some(idx));
+
+        // One bound over the length cap drops every tile map of the column; counts stay.
+        let long: Vec<String> = (0..rows)
+            .map(|i| {
+                if i == TR + 3 {
+                    "x".repeat(CTSEG_TILE_ZM_MAX_STR_BYTES + 1)
+                } else {
+                    format!("k{:05}", i / 64)
+                }
+            })
+            .collect();
+        let raw = encode_str_column_from_slices_with_profile(
+            rows,
+            |i| Some(long[i].as_bytes()),
+            CompressionProfile::Fast,
+        );
+        assert_eq!(raw[0], COL_ENC_DICT_STR_FDBP);
+        let block = compress_ctseg_block_v2(&raw);
+        let json: Vec<JsonValue> = long.iter().cloned().map(JsonValue::String).collect();
+        let entry = entry_for(10, CustomColType::String, &json, &raw, &block);
+        let rec = build_ctseg_col_tile_index(&entry, &block, rows, nt).expect("FDBP record");
+        assert!(rec.stats.iter().all(|s| s.zone_map.is_none()));
+        assert_eq!(
+            rec.stats.iter().map(|s| s.non_null as usize).sum::<usize>(),
+            rows
+        );
+    }
+
+    #[test]
+    fn blocks_without_fixed_tile_boundaries_and_encrypted_columns_get_no_record() {
+        let rows = 2 * TR + 10;
+        let nt = rows.div_ceil(TR);
+        let vals: Vec<i64> = (0..rows as i64).collect();
+        let json: Vec<JsonValue> = vals.iter().map(|&v| JsonValue::Int(v)).collect();
+
+        // Inner-Zstd flag on a BP128 block.
+        let mut raw = bp128_raw(&vals, None, false);
+        raw[1] |= 0x02;
+        let block = compress_ctseg_block_v2(&raw);
+        let entry = entry_for(3, CustomColType::Int64, &json, &raw, &block);
+        assert!(build_ctseg_col_tile_index(&entry, &block, rows, nt).is_none());
+
+        // Dense int64 under an outer Zstd codec.
+        let mut dense = vec![COL_ENC_INT64];
+        dense.resize(1 + rows.div_ceil(8), 0);
+        for v in &vals {
+            dense.extend_from_slice(&v.to_le_bytes());
+        }
+        let block = compress_ctseg_block_v2(&dense);
+        assert_ne!(block[0], CTSEG_CODEC_RAW);
+        let entry = entry_for(3, CustomColType::Int64, &json, &dense, &block);
+        assert!(build_ctseg_col_tile_index(&entry, &block, rows, nt).is_none());
+
+        // A value above i64::MAX cannot stay an Int, so the column mixes value kinds and is
+        // stored with the JSON fallback encoding: no record.
+        let big: Vec<JsonValue> = (0..rows)
+            .map(|i| {
+                if i == 7 {
+                    JsonValue::Float(u64::MAX as f64)
+                } else {
+                    JsonValue::Int(i as i64)
+                }
+            })
+            .collect();
+        let big_refs: Vec<&JsonValue> = big.iter().collect();
+        let raw = encode_json_column_with_profile(&big_refs, CompressionProfile::Fast, false);
+        assert_ne!(raw[0], COL_ENC_INT64_BP128);
+        let block = compress_ctseg_block_v2(&raw);
+        let entry = entry_for(3, CustomColType::UInt64, &big, &raw, &block);
+        assert!(build_ctseg_col_tile_index(&entry, &block, rows, nt).is_none());
+
+        // A plaintext-shaped block of an encrypted column gets no record; without encryption
+        // the same block does.
+        let raw = bp128_raw(&vals, None, false);
+        let block = compress_ctseg_block_v2(&raw);
+        let entry = entry_for(3, CustomColType::Int64, &json, &raw, &block);
+        let mut schema = CustomTableSchema::new(
+            "tz_enc",
+            vec![CustomColDef::new("v", CustomColType::Int64)],
+            CustomTableEngine::MergeTree,
+            vec![],
+        );
+        schema.columns[0].col_id = 3;
+        schema.columns[0].encryption = Some(ColumnEncryption::DatabaseKey);
+        let entries = std::slice::from_ref(&entry);
+        let blocks = std::slice::from_ref(&block);
+        assert!(build_ctseg_tile_index(&schema, rows as u64, entries, blocks).is_none());
+        schema.columns[0].encryption = None;
+        let a = build_ctseg_tile_index(&schema, rows as u64, entries, blocks)
+            .expect("plaintext column gets a record");
+        // Same blocks, same index, byte for byte.
+        let b = build_ctseg_tile_index(&schema, rows as u64, entries, blocks).unwrap();
+        assert_eq!(encode_ctseg_tile_index(&a), encode_ctseg_tile_index(&b));
+
+        // One tile or less: no index at all.
+        let small: Vec<i64> = (0..TR as i64).collect();
+        let small_json: Vec<JsonValue> = small.iter().map(|&v| JsonValue::Int(v)).collect();
+        let raw = bp128_raw(&small, None, false);
+        let block = compress_ctseg_block_v2(&raw);
+        let entry = entry_for(3, CustomColType::Int64, &small_json, &raw, &block);
+        assert!(build_ctseg_tile_index(&schema, TR as u64, &[entry], &[block]).is_none());
+    }
+
+    #[test]
+    fn malformed_trailers_decode_to_none_without_panicking() {
+        let (rows, _entry, _block, rec) = simple_bp128();
+        let idx = one_col_index(rec, rows);
+        let good = encode_ctseg_tile_index(&idx);
+        assert_eq!(decode_ctseg_tile_index(&good).as_ref(), Some(&idx));
+
+        let mut bad = good.clone();
+        bad[12 + 5] ^= 0x01;
+        assert!(decode_ctseg_tile_index(&bad).is_none(), "payload CRC mismatch");
+        let mut bad = good.clone();
+        bad[4] = 2;
+        assert!(decode_ctseg_tile_index(&bad).is_none(), "unknown version");
+        let mut bad = good.clone();
+        bad[6] = 1;
+        assert!(decode_ctseg_tile_index(&bad).is_none(), "unknown frame flags");
+        let mut bad = good.clone();
+        bad[0] = b'X';
+        assert!(decode_ctseg_tile_index(&bad).is_none(), "bad magic");
+        let mut longer = good.clone();
+        longer.push(0);
+        assert!(decode_ctseg_tile_index(&longer).is_none(), "trailing byte");
+        for n in 0..good.len() {
+            assert!(decode_ctseg_tile_index(&good[..n]).is_none(), "prefix of {n} bytes");
+        }
+        let mut other = idx.clone();
+        other.tile_rows = 1024;
+        assert!(decode_ctseg_tile_index(&encode_ctseg_tile_index(&other)).is_none());
+        let mut other = idx.clone();
+        other.cols[0].layout = 77;
+        let mut other_flags = encode_ctseg_tile_index(&other);
+        assert!(decode_ctseg_tile_index(&other_flags).is_some(), "layout is checked later");
+        // Unknown column flag bits.
+        other_flags[12 + CTSEG_TILE_INDEX_PAYLOAD_HDR_BYTES + 13] |= 0x80;
+        let payload_end = other_flags.len() - 4;
+        let crc = crc32c(&other_flags[12..payload_end]);
+        other_flags[payload_end..].copy_from_slice(&crc.to_le_bytes());
+        assert!(decode_ctseg_tile_index(&other_flags).is_none(), "unknown column flags");
+        let mut junk = good[..12].to_vec();
+        junk.extend_from_slice(&[0xAB; 64]);
+        assert!(decode_ctseg_tile_index(&junk).is_none());
+    }
+
+    #[test]
+    fn tile_index_is_bound_to_segment_geometry_and_block_bytes() {
+        let (rows, entry, _block, rec) = simple_bp128();
+        let idx = one_col_index(rec, rows);
+        let trailer = encode_ctseg_tile_index(&idx);
+
+        // In memory only the block binding and per-tile statistics are kept.
+        let want = CtsegTileStats::from_index(idx.clone());
+        assert_eq!(want.num_tiles, idx.num_tiles);
+        assert_eq!(want.cols.len(), 1);
+        assert_eq!(want.cols[0].col_id, entry.col_id);
+        assert_eq!(want.cols[0].block_len, entry.compressed_len);
+        assert_eq!(want.cols[0].block_crc32c, entry.block_crc32c);
+        assert_eq!(want.cols[0].stats, idx.cols[0].stats);
+
+        let meta = meta_for(rows, vec![entry.clone()], Some(trailer.clone()));
+        assert_eq!(meta.tile_index(), Some(&want));
+        assert_eq!(meta.clone().tile_index(), Some(&want), "clones share the statistics");
+        assert!(Arc::ptr_eq(
+            meta.tile_index.as_ref().unwrap(),
+            meta.clone().tile_index.as_ref().unwrap()
+        ));
+        assert!(meta_for(rows, vec![entry.clone()], None).tile_index().is_none());
+
+        let mut tde = meta_for(rows, vec![entry.clone()], Some(trailer.clone()));
+        tde.tde_encrypted = true;
+        assert!(tde.tile_index().is_none());
+
+        // Nothing is kept for TDE or V1 segments, empty input, or bytes that fail the frame checks.
+        let mut tde_meta = meta_for(rows, vec![entry.clone()], None);
+        tde_meta.tde_encrypted = true;
+        assert!(load_ctseg_tile_stats(&trailer, &tde_meta).is_none(), "TDE segment");
+        let mut v1 = meta_for(rows, vec![entry.clone()], None);
+        v1.format_version = CTSEG_VERSION_V1;
+        assert!(load_ctseg_tile_stats(&trailer, &v1).is_none(), "V1 segment");
+        v1.tile_index = Some(Arc::new(want.clone()));
+        assert!(v1.tile_index().is_none(), "V1 segments are never pruned by tile");
+        assert!(load_ctseg_tile_stats(&[], &meta).is_none(), "empty trailer");
+        let mut bad_magic = trailer.clone();
+        bad_magic[0] = b'X';
+        assert!(load_ctseg_tile_stats(&bad_magic, &meta).is_none(), "bad magic");
+        let mut bad_crc = trailer.clone();
+        let last = bad_crc.len() - 1;
+        bad_crc[last] ^= 0x01;
+        assert!(load_ctseg_tile_stats(&bad_crc, &meta).is_none(), "bad CRC32C");
+
+        let more_rows = meta_for(rows + TR, vec![entry.clone()], Some(trailer.clone()));
+        assert!(more_rows.tile_index().is_none(), "num_tiles must match the segment");
+
+        // Stale record: the block was rewritten and the trailer was not.
+        let mut stale = entry.clone();
+        stale.block_crc32c ^= 1;
+        assert!(meta_for(rows, vec![stale.clone()], Some(trailer.clone())).tile_index().is_none());
+        assert!(want.tile_stat(&stale, 0).is_none());
+        let mut resized = entry.clone();
+        resized.compressed_len += 1;
+        assert!(want.tile_stat(&resized, 0).is_none());
+        assert!(want.tile_stat(&entry, 0).is_some());
+
+        let mut unknown = entry.clone();
+        unknown.col_id = 99;
+        assert!(meta_for(rows, vec![unknown], Some(trailer.clone())).tile_index().is_none());
+
+        let mut bad = idx.clone();
+        bad.cols[0].tiles[1].len += 1;
+        let m = meta_for(rows, vec![entry.clone()], Some(encode_ctseg_tile_index(&bad)));
+        assert!(m.tile_index().is_none(), "range outside the block");
+
+        let mut bad = idx.clone();
+        bad.cols[0].stats[0].zone_map = Some(ZoneMapRange::Int { min: 5, max: 1 });
+        let m = meta_for(rows, vec![entry.clone()], Some(encode_ctseg_tile_index(&bad)));
+        assert!(m.tile_index().is_none(), "unordered map");
+
+        let mut bad = idx.clone();
+        bad.cols[0].stats[1].non_null = TR as u32 + 1;
+        let m = meta_for(rows, vec![entry.clone()], Some(encode_ctseg_tile_index(&bad)));
+        assert!(m.tile_index().is_none(), "non-null count above the tile length");
+
+        let mut bad = idx.clone();
+        bad.cols.push(bad.cols[0].clone());
+        let m = meta_for(rows, vec![entry.clone()], Some(encode_ctseg_tile_index(&bad)));
+        assert!(m.tile_index().is_none(), "duplicate record");
+
+        let mut bad = idx.clone();
+        bad.num_tiles += 1;
+        let m = meta_for(rows, vec![entry], Some(encode_ctseg_tile_index(&bad)));
+        assert!(m.tile_index().is_none(), "num_tiles field mismatch");
+    }
+
+    #[test]
+    fn capped_encoding_drops_zone_maps_then_columns_then_the_trailer() {
+        let (rows, _entry, _block, rec) = simple_bp128();
+        let mut idx = one_col_index(rec, rows);
+        let base = idx.cols[0].clone();
+        for id in 5..8u32 {
+            let mut c = base.clone();
+            c.col_id = id;
+            idx.cols.push(c);
+        }
+        let full = encode_ctseg_tile_index(&idx);
+        assert_eq!(encode_ctseg_tile_index_capped(&idx, full.len()), Some(full.clone()));
+
+        let no_maps = encode_ctseg_tile_index_capped(&idx, full.len() - 1).unwrap();
+        assert!(no_maps.len() < full.len());
+        let d = decode_ctseg_tile_index(&no_maps).unwrap();
+        assert_eq!(d.cols.len(), 4);
+        for (got, want) in d.cols.iter().zip(&idx.cols) {
+            assert!(got.stats.iter().all(|s| s.zone_map.is_none()));
+            let counts: Vec<u32> = got.stats.iter().map(|s| s.non_null).collect();
+            let want_counts: Vec<u32> = want.stats.iter().map(|s| s.non_null).collect();
+            assert_eq!(counts, want_counts, "non-null counts survive");
+            assert_eq!(got.tiles, want.tiles);
+        }
+
+        let fewer = encode_ctseg_tile_index_capped(&idx, no_maps.len() - 1).unwrap();
+        let d = decode_ctseg_tile_index(&fewer).unwrap();
+        assert_eq!(
+            d.cols.iter().map(|c| c.col_id).collect::<Vec<_>>(),
+            vec![4, 5, 6],
+            "whole records go from the end"
+        );
+
+        let tiny = CTSEG_TILE_INDEX_FRAME_BYTES + CTSEG_TILE_INDEX_PAYLOAD_HDR_BYTES + 8;
+        assert_eq!(encode_ctseg_tile_index_capped(&idx, tiny), None);
+
+        // The writer's cap keeps the whole directory within MAX_CTSEG_DIR_BYTES.
+        let entries_len = MAX_CTSEG_DIR_BYTES - no_maps.len() + 1;
+        let cap = CTSEG_TILE_INDEX_MAX_BYTES.min(MAX_CTSEG_DIR_BYTES.saturating_sub(entries_len));
+        let t = encode_ctseg_tile_index_capped(&idx, cap).map_or(0, |t| t.len());
+        assert!(entries_len + t <= MAX_CTSEG_DIR_BYTES);
+    }
+
+    fn tile_test_schema(name: &str, tile_index: bool) -> CustomTableSchema {
+        let mut s = CustomTableSchema::new(
+            name,
+            vec![
+                CustomColDef::new("k", CustomColType::Int64),
+                CustomColDef::new("f", CustomColType::Float64),
+                CustomColDef::new("s", CustomColType::String),
+                CustomColDef::new("n", CustomColType::Int64),
+            ],
+            CustomTableEngine::MergeTree,
+            vec![],
+        );
+        if tile_index {
+            s.settings
+                .insert(CTSEG_TILE_INDEX_SETTING.to_string(), "1".to_string());
+        }
+        s
+    }
+
+    /// `k` of row `i`: `i` when `sorted`, otherwise `(i * 7919) % rows`.
+    fn tile_test_key(i: usize, rows: usize, sorted: bool) -> usize {
+        if sorted { i } else { (i * 7_919) % rows }
+    }
+
+    /// `s` of the row whose key is `k`.
+    fn tile_test_s(k: usize) -> String {
+        format!("s{:06}", k / 64)
+    }
+
+    /// Rows in insertion order. `k` is `0..rows` when `sorted`, otherwise a fixed permutation of
+    /// it. `n` is NULL for the whole second tile and for every third row of the third tile.
+    fn tile_test_rows(rows: usize, sorted: bool) -> Vec<CustomRow> {
+        (0..rows)
+            .map(|i| {
+                let k = tile_test_key(i, rows, sorted);
+                let n_null = (TR..2 * TR).contains(&i) || ((2 * TR..3 * TR).contains(&i) && i % 3 == 0);
+                let mut r = CustomRow::new();
+                r.insert("k".into(), JsonValue::Int(k as i64));
+                r.insert("f".into(), JsonValue::Float(k as f64 / 10.0));
+                r.insert("s".into(), JsonValue::String(tile_test_s(k)));
+                r.insert(
+                    "n".into(),
+                    if n_null {
+                        JsonValue::Null
+                    } else {
+                        JsonValue::Int(k as i64 * 2)
+                    },
+                );
+                r
+            })
+            .collect()
+    }
+
+    fn open_fast_store(dir: &Path) -> CustomTableStore {
+        let store =
+            CustomTableStore::open_with_keyring_and_profile(dir, None, CompressionProfile::Fast)
+                .unwrap();
+        store.set_memtable_max_rows(1 << 22);
+        store
+    }
+
+    fn typed_cell(col: &CtTypedCol, r: usize) -> String {
+        let is_null = |nulls: &Option<Vec<u8>>| {
+            nulls
+                .as_ref()
+                .is_some_and(|bm| bm.get(r >> 3).is_some_and(|b| (b & (1u8 << (r & 7))) != 0))
+        };
+        match col {
+            CtTypedCol::Int64 { vals, nulls } => {
+                if is_null(nulls) {
+                    "NULL".into()
+                } else {
+                    format!("i{}", vals[r])
+                }
+            }
+            CtTypedCol::Float64 { vals, nulls } => {
+                if is_null(nulls) {
+                    "NULL".into()
+                } else {
+                    format!("f{:016x}", vals[r].to_bits())
+                }
+            }
+            CtTypedCol::Bool { vals, nulls } => {
+                if is_null(nulls) {
+                    "NULL".into()
+                } else {
+                    format!("b{:?}", vals.get(r))
+                }
+            }
+            CtTypedCol::DictStr { dict, codes } => {
+                if codes[r] == u32::MAX {
+                    "NULL".into()
+                } else {
+                    format!("s{}", dict[codes[r] as usize])
+                }
+            }
+            CtTypedCol::PlainStr {
+                data,
+                offsets,
+                nulls,
+            } => {
+                if is_null(nulls) {
+                    "NULL".into()
+                } else {
+                    format!("s{}", String::from_utf8_lossy(&data[offsets[r]..offsets[r + 1]]))
+                }
+            }
+        }
+    }
+
+    fn load(store: &CustomTableStore, table: &str, preds: &[CtColPred]) -> Option<Vec<Vec<String>>> {
+        let cols: Vec<String> = ["k", "f", "s", "n"].iter().map(|c| c.to_string()).collect();
+        let tbl = store
+            .load_typed_columns_filtered(table, false, preds, &cols)
+            .unwrap()?;
+        Some(
+            (0..tbl.row_count)
+                .map(|r| tbl.cols.iter().map(|c| typed_cell(c, r)).collect())
+                .collect(),
+        )
+    }
+
+    fn k_range(lo: f64, hi: f64) -> Vec<CtColPred> {
+        vec![
+            CtColPred::GteNum("k".into(), lo),
+            CtColPred::LtNum("k".into(), hi),
+        ]
+    }
+
+    #[test]
+    fn tile_zone_map_pruning_returns_identical_rows() {
+        let dir = tmp_dir("diff");
+        let store = open_fast_store(&dir);
+        let rows = 2 * TR + 5_000;
+        for (name, on, sorted) in [
+            ("tz_on", true, true),
+            ("tz_off", false, true),
+            ("tz_on_unsorted", true, false),
+            ("tz_off_unsorted", false, false),
+        ] {
+            store.create_table(tile_test_schema(name, on), false).unwrap();
+            store.insert_rows(name, tile_test_rows(rows, sorted)).unwrap();
+            store.flush_table(name).unwrap();
+        }
+        {
+            let g = store.tables.get("tz_on").unwrap();
+            assert!(g.segments.iter().any(|s| s.row_count as usize > TR));
+            for seg in g.segments.iter().filter(|s| s.row_count as usize > TR) {
+                let idx = seg.tile_index().expect("opted-in table writes the tile index");
+                for c in &g.schema.columns {
+                    assert!(idx.col(c.col_id).is_some(), "record for {}", c.name);
+                }
+            }
+        }
+        {
+            let g = store.tables.get("tz_off").unwrap();
+            assert!(!g.segments.is_empty());
+            for s in &g.segments {
+                assert!(s.tile_index.is_none() && s.tile_index().is_none());
+                assert!(
+                    segment_dir_trailer(&s.path).is_empty(),
+                    "no trailer is written while the setting is off"
+                );
+            }
+        }
+
+        // Every key in `0..rows` occurs exactly once in both row orders, so a predicate on `k`,
+        // `f` or `s` alone selects the same number of rows from all four tables.
+        let mut keys: Vec<usize> = (0..rows).map(|i| tile_test_key(i, rows, false)).collect();
+        keys.sort_unstable();
+        assert!(keys.iter().copied().eq(0..rows), "unsorted keys are a permutation of 0..rows");
+        fn count_keys(rows: usize, keep: impl Fn(usize) -> bool) -> usize {
+            (0..rows).filter(|&k| keep(k)).count()
+        }
+
+        let t = TR as f64;
+        let last = rows as f64;
+        // (predicates, expected row count when it follows from the keys alone). The `n` cases
+        // depend on where the NULLs fall and are checked by the on/off comparison only.
+        let cases: Vec<(Vec<CtColPred>, Option<usize>)> = vec![
+            (k_range(t, 2.0 * t), Some(count_keys(rows, |k| (TR..2 * TR).contains(&k)))),
+            (k_range(t - 1.0, t), Some(count_keys(rows, |k| k == TR - 1))),
+            (vec![CtColPred::EqNum("k".into(), t)], Some(count_keys(rows, |k| k == TR))),
+            (k_range(10.0, 5.0), Some(0)),
+            (
+                vec![CtColPred::GteNum("k".into(), last - 10.0)],
+                Some(count_keys(rows, |k| k >= rows - 10)),
+            ),
+            (vec![CtColPred::LteNum("k".into(), 0.0)], Some(count_keys(rows, |k| k == 0))),
+            (
+                vec![CtColPred::Or(vec![
+                    vec![CtColPred::LtNum("k".into(), 100.0)],
+                    vec![CtColPred::GteNum("k".into(), last - 100.0)],
+                ])],
+                Some(count_keys(rows, |k| !(100..rows - 100).contains(&k))),
+            ),
+            (
+                vec![
+                    CtColPred::GteStr("s".into(), "s000600".into()),
+                    CtColPred::LtStr("s".into(), "s000700".into()),
+                ],
+                Some(count_keys(rows, |k| {
+                    ("s000600".."s000700").contains(&tile_test_s(k).as_str())
+                })),
+            ),
+            (
+                vec![CtColPred::EqStr("s".into(), "s000512".into())],
+                Some(count_keys(rows, |k| tile_test_s(k) == "s000512")),
+            ),
+            (vec![CtColPred::IsNotNull("n".into())], None),
+            (vec![CtColPred::NotIn("n".into(), vec![])], None),
+            (
+                vec![
+                    CtColPred::GteNum("f".into(), t / 10.0),
+                    CtColPred::LtNum("f".into(), t / 10.0 + 1.0),
+                ],
+                Some(count_keys(rows, |k| (t / 10.0..t / 10.0 + 1.0).contains(&(k as f64 / 10.0)))),
+            ),
+            (
+                vec![CtColPred::Like {
+                    col: "s".into(),
+                    pattern: "s0006%".into(),
+                    case_insensitive: false,
+                    negated: false,
+                }],
+                Some(count_keys(rows, |k| tile_test_s(k).starts_with("s0006"))),
+            ),
+            (
+                vec![
+                    CtColPred::IsNotNull("n".into()),
+                    CtColPred::GteNum("k".into(), t - 50.0),
+                    CtColPred::LtNum("k".into(), 2.0 * t + 50.0),
+                ],
+                None,
+            ),
+            (
+                vec![
+                    CtColPred::GteNum("n".into(), 2.0 * t),
+                    CtColPred::LtNum("n".into(), 2.0 * t + 20.0),
+                ],
+                None,
+            ),
+        ];
+        for (preds, want) in &cases {
+            // Both sides must take the typed path, so the comparison always compares rows.
+            let off = load(&store, "tz_off", preds).expect("typed path loads tz_off");
+            assert_eq!(load(&store, "tz_on", preds).as_ref(), Some(&off), "{preds:?}");
+            let off_unsorted = load(&store, "tz_off_unsorted", preds)
+                .expect("typed path loads tz_off_unsorted");
+            assert_eq!(
+                load(&store, "tz_on_unsorted", preds).as_ref(),
+                Some(&off_unsorted),
+                "unsorted {preds:?}"
+            );
+            if let Some(want) = want {
+                assert_eq!(off.len(), *want, "{preds:?}");
+                assert_eq!(off_unsorted.len(), *want, "unsorted {preds:?}");
+            }
+        }
+        let narrow = k_range(t, t + 10.0);
+        assert_eq!(load(&store, "tz_on", &narrow).map(|r| r.len()), Some(10));
+        assert!(store.last_scan_zm_tiles_skipped("tz_on").unwrap() >= 2);
+        assert_eq!(load(&store, "tz_off", &narrow).map(|r| r.len()), Some(10));
+        assert_eq!(store.last_scan_zm_tiles_skipped("tz_off").unwrap(), 0);
+        assert_eq!(load(&store, "tz_on_unsorted", &narrow).map(|r| r.len()), Some(10));
+        assert_eq!(store.last_scan_zm_tiles_skipped("tz_on_unsorted").unwrap(), 0);
+        // The NULL-only tile of `n` is ruled out for IS NOT NULL.
+        assert!(load(&store, "tz_on", &[CtColPred::IsNotNull("n".into())]).is_some());
+        assert!(store.last_scan_zm_tiles_skipped("tz_on").unwrap() >= 1);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Apply a same-length edit to a plaintext segment's directory, then refresh the header and
+    /// file CRC32Cs so only the tile-index checks can notice.
+    fn edit_segment_directory(path: &Path, edit: impl FnOnce(&mut [u8], usize)) {
+        let mut bytes = fs::read(path).unwrap();
+        let dir_len = u32::from_le_bytes(bytes[56..60].try_into().unwrap()) as usize;
+        let dir_end = CTSEG_HEADER_LEN + dir_len;
+        let used = decode_ctseg_directory_entries(&bytes[CTSEG_HEADER_LEN..dir_end])
+            .unwrap()
+            .1;
+        edit(&mut bytes[CTSEG_HEADER_LEN..dir_end], used);
+        let mut crc_in = bytes[..60].to_vec();
+        crc_in.extend_from_slice(&bytes[CTSEG_HEADER_LEN..dir_end]);
+        let dir_crc = crc32c(&crc_in);
+        bytes[60..64].copy_from_slice(&dir_crc.to_le_bytes());
+        let footer = bytes.len() - CTSEG_FOOTER_LEN;
+        let file_crc = crc32c(&bytes[..footer]);
+        bytes[footer..footer + 4].copy_from_slice(&file_crc.to_le_bytes());
+        fs::write(path, &bytes).unwrap();
+    }
+
+    #[test]
+    fn trailer_survives_reopen_and_directory_decoding_ignores_it() {
+        let dir = tmp_dir("reopen");
+        let rows = 2 * TR + 5_000;
+        let (seg_path, written) = {
+            let store = open_fast_store(&dir);
+            store.create_table(tile_test_schema("tz_re", true), false).unwrap();
+            store.insert_rows("tz_re", tile_test_rows(rows, true)).unwrap();
+            store.flush_table("tz_re").unwrap();
+            for r in store.check_table("tz_re").unwrap() {
+                assert!(r.passed, "{}: {}", r.part_name, r.message);
+            }
+            let g = store.tables.get("tz_re").unwrap();
+            let seg = g
+                .segments
+                .iter()
+                .find(|s| s.row_count as usize > TR)
+                .expect("multi-tile segment");
+            (seg.path.clone(), seg.tile_index().cloned().expect("tile index"))
+        };
+
+        // Readers that only know the entries see the same directory with or without the trailer.
+        let bytes = fs::read(&seg_path).unwrap();
+        let dir_len = u32::from_le_bytes(bytes[56..60].try_into().unwrap()) as usize;
+        let dir_bytes = &bytes[CTSEG_HEADER_LEN..CTSEG_HEADER_LEN + dir_len];
+        let (entries, used) = decode_ctseg_directory_entries(dir_bytes).unwrap();
+        assert!(used < dir_len);
+        assert_eq!(&dir_bytes[used..used + 4], CTSEG_TILE_INDEX_MAGIC);
+        let with_trailer = decode_ctseg_directory(dir_bytes).unwrap();
+        let without_trailer = decode_ctseg_directory(&dir_bytes[..used]).unwrap();
+        assert_eq!(encode_ctseg_directory(&with_trailer), encode_ctseg_directory(&entries));
+        assert_eq!(encode_ctseg_directory(&without_trailer), dir_bytes[..used].to_vec());
+        // The statistics held after the write are exactly those of the trailer on disk.
+        assert_eq!(
+            decode_ctseg_tile_index(&dir_bytes[used..])
+                .map(CtsegTileStats::from_index)
+                .as_ref(),
+            Some(&written)
+        );
+
+        {
+            let store = open_fast_store(&dir);
+            let g = store.tables.get("tz_re").unwrap();
+            let seg = g.segments.iter().find(|s| s.path == seg_path).unwrap();
+            assert_eq!(seg.tile_index(), Some(&written));
+        }
+        let mut checked = 0usize;
+        let mut errs = Vec::new();
+        assert!(!scrub_custom_tables_dir(&dir, None, &mut checked, &mut errs, None));
+        assert!(checked >= 1);
+        assert!(errs.is_empty(), "{errs:?}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn damaged_trailers_are_ignored_and_the_segment_still_scans() {
+        let dir = tmp_dir("damaged");
+        let rows = 2 * TR + 5_000;
+        let preds = k_range(TR as f64, TR as f64 + 500.0);
+        let (seg_path, expected, expected_all) = {
+            let store = open_fast_store(&dir);
+            for (name, on) in [("tz_dmg", true), ("tz_ref", false)] {
+                store.create_table(tile_test_schema(name, on), false).unwrap();
+                store.insert_rows(name, tile_test_rows(rows, true)).unwrap();
+                store.flush_table(name).unwrap();
+            }
+            let g = store.tables.get("tz_dmg").unwrap();
+            let seg = g.segments.iter().find(|s| s.row_count as usize > TR).unwrap();
+            assert!(seg.tile_index().is_some());
+            let path = seg.path.clone();
+            drop(g);
+            (
+                path,
+                load(&store, "tz_ref", &preds).unwrap(),
+                load(&store, "tz_ref", &[]).unwrap(),
+            )
+        };
+        let original = fs::read(&seg_path).unwrap();
+        fn flip_payload_byte(d: &mut [u8], used: usize) {
+            d[used + 12 + 3] ^= 0x40;
+        }
+        fn bump_version(d: &mut [u8], used: usize) {
+            d[used + 4] = 9;
+        }
+        // Re-encode the trailer after `change`; only fixed-width fields change, so the length
+        // stays the same and the trailer's own CRC32C is valid.
+        fn reencode(d: &mut [u8], used: usize, change: fn(&mut CtsegTileIndex)) {
+            let mut idx = decode_ctseg_tile_index(&d[used..]).unwrap();
+            change(&mut idx);
+            let enc = encode_ctseg_tile_index(&idx);
+            d[used..].copy_from_slice(&enc);
+        }
+        fn range_outside_block(d: &mut [u8], used: usize) {
+            reencode(d, used, |idx| idx.cols[0].tiles[1].len += 1);
+        }
+        fn wrong_num_tiles(d: &mut [u8], used: usize) {
+            reencode(d, used, |idx| idx.num_tiles += 1);
+        }
+        fn stale_binding(d: &mut [u8], used: usize) {
+            reencode(d, used, |idx| idx.cols[0].block_crc32c ^= 1);
+        }
+        #[allow(clippy::type_complexity)]
+        let edits: [(&str, fn(&mut [u8], usize)); 5] = [
+            ("payload byte", flip_payload_byte),
+            ("version", bump_version),
+            ("range outside its block", range_outside_block),
+            ("num_tiles", wrong_num_tiles),
+            ("stale block binding", stale_binding),
+        ];
+        for (label, edit) in edits {
+            fs::write(&seg_path, &original).unwrap();
+            edit_segment_directory(&seg_path, edit);
+            let store = open_fast_store(&dir);
+            {
+                let g = store.tables.get("tz_dmg").unwrap();
+                let seg = g.segments.iter().find(|s| s.path == seg_path).unwrap();
+                assert!(seg.tile_index().is_none(), "{label}");
+                assert!(seg.tile_index.is_none(), "{label}: nothing is kept in memory");
+            }
+            assert_eq!(load(&store, "tz_dmg", &preds).as_ref(), Some(&expected), "{label}");
+            assert_eq!(load(&store, "tz_dmg", &[]).as_ref(), Some(&expected_all), "{label}");
+            assert_eq!(store.last_scan_zm_tiles_skipped("tz_dmg").unwrap(), 0, "{label}");
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Replace the stored block of column `col_id` in a plaintext segment with `new_block`
+    /// (`new_raw_len` bytes before compression) the way a tool that rewrites one block but
+    /// copies the rest of the directory would: the other entries and the bytes after the last
+    /// entry (the tile-index trailer) stay as they are, blocks are laid out again in directory
+    /// order, and the header and file CRC32Cs are refreshed.
+    fn rewrite_block_keeping_trailer(path: &Path, col_id: u32, new_block: &[u8], new_raw_len: usize) {
+        let bytes = fs::read(path).unwrap();
+        let dir_len = u32::from_le_bytes(bytes[56..60].try_into().unwrap()) as usize;
+        let dir_end = CTSEG_HEADER_LEN + dir_len;
+        let (mut entries, used) =
+            decode_ctseg_directory_entries(&bytes[CTSEG_HEADER_LEN..dir_end]).unwrap();
+        let trailer = bytes[CTSEG_HEADER_LEN + used..dir_end].to_vec();
+        let mut blocks: Vec<Vec<u8>> = entries
+            .iter()
+            .map(|e| {
+                let start = e.offset as usize;
+                bytes[start..start + e.compressed_len as usize].to_vec()
+            })
+            .collect();
+        let i = entries
+            .iter()
+            .position(|e| e.col_id == col_id)
+            .expect("column in segment");
+        blocks[i] = new_block.to_vec();
+        entries[i].compressed_len = u32::try_from(new_block.len()).unwrap();
+        entries[i].uncompressed_len = u32::try_from(new_raw_len).unwrap();
+        entries[i].block_crc32c = crc32c(new_block);
+        // Only fixed-width fields change, so the directory keeps its length and the first block
+        // still starts right after it.
+        let mut off = dir_end as u64;
+        for (e, b) in entries.iter_mut().zip(&blocks) {
+            e.offset = off;
+            off += b.len() as u64;
+        }
+        let mut dir = encode_ctseg_directory(&entries);
+        assert_eq!(dir.len(), used);
+        dir.extend_from_slice(&trailer);
+        let mut out = bytes[..60].to_vec();
+        let mut crc_in = out.clone();
+        crc_in.extend_from_slice(&dir);
+        out.extend_from_slice(&crc32c(&crc_in).to_le_bytes());
+        out.extend_from_slice(&dir);
+        for b in &blocks {
+            out.extend_from_slice(b);
+        }
+        let file_crc = crc32c(&out);
+        out.extend_from_slice(&file_crc.to_le_bytes());
+        out.extend_from_slice(&bytes[bytes.len() - 4..]);
+        fs::write(path, &out).unwrap();
+    }
+
+    #[test]
+    fn rewriting_a_block_under_a_kept_trailer_turns_tile_pruning_off() {
+        let dir = tmp_dir("rewrite");
+        let rows = 2 * TR + 5_000;
+        let preds = k_range(TR as f64, TR as f64 + 500.0);
+        let (seg_path, k_id, expected, expected_all) = {
+            let store = open_fast_store(&dir);
+            for (name, on) in [("tz_rw", true), ("tz_rw_ref", false)] {
+                store.create_table(tile_test_schema(name, on), false).unwrap();
+                store.insert_rows(name, tile_test_rows(rows, true)).unwrap();
+                store.flush_table(name).unwrap();
+            }
+            let g = store.tables.get("tz_rw").unwrap();
+            let k_id = g
+                .schema
+                .columns
+                .iter()
+                .find(|c| c.name == "k")
+                .expect("column k")
+                .col_id;
+            let seg = g.segments.iter().find(|s| s.row_count as usize > TR).unwrap();
+            assert!(seg.tile_index().is_some_and(|idx| idx.col(k_id).is_some()));
+            let path = seg.path.clone();
+            drop(g);
+            (
+                path,
+                k_id,
+                load(&store, "tz_rw_ref", &preds).unwrap(),
+                load(&store, "tz_rw_ref", &[]).unwrap(),
+            )
+        };
+
+        // Store `k` again with the same values as a dense Int64 block: other bytes, another
+        // length and another CRC32C.
+        let bytes = fs::read(&seg_path).unwrap();
+        let dir_len = u32::from_le_bytes(bytes[56..60].try_into().unwrap()) as usize;
+        let (entries, _) =
+            decode_ctseg_directory_entries(&bytes[CTSEG_HEADER_LEN..CTSEG_HEADER_LEN + dir_len])
+                .unwrap();
+        let k_entry = entries.iter().find(|e| e.col_id == k_id).unwrap();
+        let start = k_entry.offset as usize;
+        let old_block = &bytes[start..start + k_entry.compressed_len as usize];
+        assert_eq!(old_block[0], CTSEG_CODEC_RAW);
+        let DecodedColumn::Json(vals) = decode_column_block(&old_block[1..], rows, false).unwrap()
+        else {
+            panic!("an Int64 block decodes to values");
+        };
+        assert_eq!(vals.len(), rows);
+        let mut dense = vec![COL_ENC_INT64];
+        dense.resize(1 + rows.div_ceil(8), 0);
+        for v in &vals {
+            let JsonValue::Int(x) = v else {
+                panic!("k has no NULLs");
+            };
+            dense.extend_from_slice(&x.to_le_bytes());
+        }
+        let new_block = compress_ctseg_block_v2(&dense);
+        assert_ne!(new_block.as_slice(), old_block);
+        rewrite_block_keeping_trailer(&seg_path, k_id, &new_block, dense.len());
+
+        // The trailer is still on disk and still a valid frame with a record for `k`, but that
+        // record describes the old block, so the whole index is rejected at open.
+        let trailer = segment_dir_trailer(&seg_path);
+        assert!(
+            decode_ctseg_tile_index(&trailer)
+                .is_some_and(|idx| idx.cols.iter().any(|c| c.col_id == k_id))
+        );
+        let store = open_fast_store(&dir);
+        {
+            let g = store.tables.get("tz_rw").unwrap();
+            let seg = g.segments.iter().find(|s| s.path == seg_path).unwrap();
+            assert_eq!(seg.cols_by_id[&k_id].block_crc32c, crc32c(&new_block));
+            assert!(seg.tile_index.is_none(), "nothing is kept for a stale trailer");
+            assert!(seg.tile_index().is_none());
+        }
+        assert_eq!(load(&store, "tz_rw", &preds).as_ref(), Some(&expected));
+        assert_eq!(store.last_scan_zm_tiles_skipped("tz_rw").unwrap(), 0);
+        assert_eq!(load(&store, "tz_rw", &[]).as_ref(), Some(&expected_all));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// `decode_ctseg_directory` of the base tree this change starts from (before the tile-index
+    /// trailer existed), with the same statements; only the name, indentation and line breaks
+    /// differ. Binaries built from that tree parse a segment directory with exactly this code.
+    fn base_tree_decode_ctseg_directory(raw: &[u8]) -> Result<Vec<CtsegColEntry>> {
+        if raw.len() < 4 {
+            return Err(DbError::Corruption("truncated .ctseg directory".into()));
+        }
+        let count = u32::from_le_bytes(raw[0..4].try_into().unwrap()) as usize;
+        // Each directory entry is at least 33 bytes:
+        // col_id(4) + name_len(2) + type_len(2) + non_null(4) + offset(8)
+        // + comp_len(4) + uncomp_len(4) + crc32c(4) + zm_tag(1).
+        const MIN_ENTRY_BYTES: usize = 33;
+        if count > (raw.len().saturating_sub(4)) / MIN_ENTRY_BYTES {
+            return Err(DbError::Corruption(format!(
+                "crafted .ctseg directory claims {count} columns in {} bytes",
+                raw.len()
+            )));
+        }
+        let mut pos = 4usize;
+        let mut entries = Vec::with_capacity(count);
+        for _ in 0..count {
+            if pos + 6 > raw.len() {
+                return Err(DbError::Corruption("truncated .ctseg dir entry".into()));
+            }
+            let col_id = u32::from_le_bytes(raw[pos..pos + 4].try_into().unwrap());
+            pos += 4;
+            let name_len = u16::from_le_bytes(raw[pos..pos + 2].try_into().unwrap()) as usize;
+            pos += 2;
+            if pos + name_len + 2 > raw.len() {
+                return Err(DbError::Corruption("truncated .ctseg col name".into()));
+            }
+            let col_name = std::str::from_utf8(&raw[pos..pos + name_len])
+                .map_err(|e| DbError::Corruption(e.to_string()))?
+                .to_string();
+            pos += name_len;
+
+            let type_len = u16::from_le_bytes(raw[pos..pos + 2].try_into().unwrap()) as usize;
+            pos += 2;
+            if pos + type_len + 25 > raw.len() {
+                return Err(DbError::Corruption("truncated .ctseg col type/meta".into()));
+            }
+            let type_str = std::str::from_utf8(&raw[pos..pos + type_len])
+                .map_err(|e| DbError::Corruption(e.to_string()))?;
+            let col_type = CustomColType::parse_ch_type(type_str)?;
+            pos += type_len;
+
+            let non_null_count = u32::from_le_bytes(raw[pos..pos + 4].try_into().unwrap());
+            pos += 4;
+            let offset = u64::from_le_bytes(raw[pos..pos + 8].try_into().unwrap());
+            pos += 8;
+            let compressed_len = u32::from_le_bytes(raw[pos..pos + 4].try_into().unwrap());
+            pos += 4;
+            let uncompressed_len = u32::from_le_bytes(raw[pos..pos + 4].try_into().unwrap());
+            pos += 4;
+            let block_crc32c = u32::from_le_bytes(raw[pos..pos + 4].try_into().unwrap());
+            pos += 4;
+            let zm_tag = raw[pos];
+            pos += 1;
+            let zone_map = match zm_tag {
+                0 => None,
+                1 => {
+                    if pos + 16 > raw.len() {
+                        return Err(DbError::Corruption("truncated int zone map".into()));
+                    }
+                    let min = i64::from_le_bytes(raw[pos..pos + 8].try_into().unwrap());
+                    let max = i64::from_le_bytes(raw[pos + 8..pos + 16].try_into().unwrap());
+                    pos += 16;
+                    Some(ZoneMapRange::Int { min, max })
+                }
+                2 => {
+                    if pos + 16 > raw.len() {
+                        return Err(DbError::Corruption("truncated uint zone map".into()));
+                    }
+                    let min = u64::from_le_bytes(raw[pos..pos + 8].try_into().unwrap());
+                    let max = u64::from_le_bytes(raw[pos + 8..pos + 16].try_into().unwrap());
+                    pos += 16;
+                    Some(ZoneMapRange::UInt { min, max })
+                }
+                3 => {
+                    if pos + 16 > raw.len() {
+                        return Err(DbError::Corruption("truncated float zone map".into()));
+                    }
+                    let min =
+                        f64::from_bits(u64::from_le_bytes(raw[pos..pos + 8].try_into().unwrap()));
+                    let max = f64::from_bits(u64::from_le_bytes(
+                        raw[pos + 8..pos + 16].try_into().unwrap(),
+                    ));
+                    pos += 16;
+                    Some(ZoneMapRange::Float { min, max })
+                }
+                4 => {
+                    if pos + 4 > raw.len() {
+                        return Err(DbError::Corruption("truncated str zone map min len".into()));
+                    }
+                    let min_len =
+                        u32::from_le_bytes(raw[pos..pos + 4].try_into().unwrap()) as usize;
+                    pos += 4;
+                    if pos + min_len + 4 > raw.len() {
+                        return Err(DbError::Corruption("truncated str zone map min".into()));
+                    }
+                    let min = std::str::from_utf8(&raw[pos..pos + min_len])
+                        .map_err(|e| DbError::Corruption(e.to_string()))?
+                        .to_string();
+                    pos += min_len;
+                    let max_len =
+                        u32::from_le_bytes(raw[pos..pos + 4].try_into().unwrap()) as usize;
+                    pos += 4;
+                    if pos + max_len > raw.len() {
+                        return Err(DbError::Corruption("truncated str zone map max".into()));
+                    }
+                    let max = std::str::from_utf8(&raw[pos..pos + max_len])
+                        .map_err(|e| DbError::Corruption(e.to_string()))?
+                        .to_string();
+                    pos += max_len;
+                    Some(ZoneMapRange::Str { min, max })
+                }
+                other => {
+                    return Err(DbError::Corruption(format!(
+                        "unknown zone map tag {other}"
+                    )));
+                }
+            };
+            entries.push(CtsegColEntry {
+                col_id,
+                col_name,
+                col_type,
+                zone_map,
+                non_null_count,
+                offset,
+                compressed_len,
+                uncompressed_len,
+                block_crc32c,
+            });
+        }
+        Ok(entries)
+    }
+
+    #[test]
+    fn base_tree_directory_decoder_reads_directories_that_carry_a_trailer() {
+        let dir = tmp_dir("basedec");
+        let rows = 2 * TR + 5_000;
+        let seg_path = {
+            let store = open_fast_store(&dir);
+            store.create_table(tile_test_schema("tz_old", true), false).unwrap();
+            store.insert_rows("tz_old", tile_test_rows(rows, true)).unwrap();
+            store.flush_table("tz_old").unwrap();
+            let g = store.tables.get("tz_old").unwrap();
+            let seg = g
+                .segments
+                .iter()
+                .find(|s| s.row_count as usize > TR)
+                .expect("multi-tile segment");
+            assert!(seg.tile_index().is_some());
+            seg.path.clone()
+        };
+        let bytes = fs::read(&seg_path).unwrap();
+        let dir_len = u32::from_le_bytes(bytes[56..60].try_into().unwrap()) as usize;
+        let dir_bytes = &bytes[CTSEG_HEADER_LEN..CTSEG_HEADER_LEN + dir_len];
+        let (entries, used) = decode_ctseg_directory_entries(dir_bytes).unwrap();
+        assert!(used < dir_len, "the directory carries a trailer");
+        assert!(decode_ctseg_tile_index(&dir_bytes[used..]).is_some());
+        // The base-tree decoder stops after the entries: the trailer neither fails the decode
+        // nor changes any entry.
+        let old = base_tree_decode_ctseg_directory(dir_bytes)
+            .expect("the base-tree decoder accepts a directory with a trailer");
+        assert_eq!(encode_ctseg_directory(&old), encode_ctseg_directory(&entries));
+        assert_eq!(encode_ctseg_directory(&old), dir_bytes[..used].to_vec());
+        let old_plain = base_tree_decode_ctseg_directory(&dir_bytes[..used]).unwrap();
+        assert_eq!(encode_ctseg_directory(&old_plain), encode_ctseg_directory(&old));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tde_segments_never_carry_a_trailer() {
+        let dir = tmp_dir("tde");
+        let kr = KeyRing::new(1, crate::crypto::aead::derive_key_from_secret("tile-index-tde"));
+        let store =
+            CustomTableStore::open_with_keyring_and_profile(&dir, Some(kr), CompressionProfile::Fast)
+                .unwrap();
+        store.set_memtable_max_rows(1 << 22);
+        let rows = 2 * TR + 5_000;
+        store.create_table(tile_test_schema("tz_tde", true), false).unwrap();
+        store.insert_rows("tz_tde", tile_test_rows(rows, true)).unwrap();
+        store.flush_table("tz_tde").unwrap();
+        let seg_paths: Vec<PathBuf> = {
+            let g = store.tables.get("tz_tde").unwrap();
+            assert!(!g.segments.is_empty());
+            for seg in &g.segments {
+                assert!(seg.tde_encrypted);
+                assert!(seg.tile_index.is_none(), "nothing is kept in memory");
+                assert!(seg.tile_index().is_none());
+            }
+            g.segments.iter().map(|s| s.path.clone()).collect()
+        };
+        // On disk, each sealed directory holds its entries and nothing after them.
+        let dir_kr = KeyRing::new(1, crate::crypto::aead::derive_key_from_secret("tile-index-tde"));
+        for path in &seg_paths {
+            let bytes = fs::read(path).unwrap();
+            let seg_id = u64::from_le_bytes(bytes[8..16].try_into().unwrap());
+            let dir_len = u32::from_le_bytes(bytes[56..60].try_into().unwrap()) as usize;
+            let sealed = &bytes[CTSEG_HEADER_LEN..CTSEG_HEADER_LEN + dir_len];
+            assert!(is_aead_envelope(sealed), "TDE directory is sealed");
+            let aad = format!("ctseg:dir:tz_tde:{seg_id}");
+            let plain = dir_kr.decrypt(aad.as_bytes(), sealed).unwrap();
+            let used = decode_ctseg_directory_entries(&plain).unwrap().1;
+            assert_eq!(used, plain.len(), "TDE directories carry no trailer");
+        }
+        // With the master key the typed scan reads TDE segments; there is no tile index, so no
+        // tile is skipped. The row reader agrees.
+        let narrow = k_range(TR as f64, TR as f64 + 10.0);
+        let got = load(&store, "tz_tde", &narrow).expect("typed path reads TDE segments");
+        assert_eq!(got.len(), 10);
+        assert_eq!(store.last_scan_zm_tiles_skipped("tz_tde").unwrap(), 0);
+        assert_eq!(
+            store
+                .read_rows_filtered("tz_tde", &narrow, None, None)
+                .unwrap()
+                .len(),
+            10
+        );
+        drop(store);
+        let kr = KeyRing::new(1, crate::crypto::aead::derive_key_from_secret("tile-index-tde"));
+        let store =
+            CustomTableStore::open_with_keyring_and_profile(&dir, Some(kr), CompressionProfile::Fast)
+                .unwrap();
+        {
+            let g = store.tables.get("tz_tde").unwrap();
+            assert!(!g.segments.is_empty());
+            assert!(
+                g.segments
+                    .iter()
+                    .all(|s| s.tile_index.is_none() && s.tile_index().is_none())
+            );
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn identical_blocks_from_two_flushes_give_identical_trailers() {
+        let dir = tmp_dir("ident");
+        let store = open_fast_store(&dir);
+        let rows = 2 * TR + 5_000;
+        let mut trailers = Vec::new();
+        for name in ["tz_a", "tz_b"] {
+            store.create_table(tile_test_schema(name, true), false).unwrap();
+            store.insert_rows(name, tile_test_rows(rows, true)).unwrap();
+            store.flush_table(name).unwrap();
+            let g = store.tables.get(name).unwrap();
+            let seg = g.segments.iter().find(|s| s.row_count as usize > TR).unwrap();
+            assert!(seg.tile_index().is_some(), "{name}");
+            let trailer = segment_dir_trailer(&seg.path);
+            assert!(!trailer.is_empty(), "{name} carries a trailer on disk");
+            trailers.push(trailer);
+        }
+        assert_eq!(trailers[0], trailers[1]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn compaction_output_carries_the_trailer_and_matches_results() {
+        let dir = tmp_dir("compact");
+        let store = open_fast_store(&dir);
+        let half = TR + 1_000;
+        for (name, on) in [("tz_cmp", true), ("tz_cmp_ref", false)] {
+            store.create_table(tile_test_schema(name, on), false).unwrap();
+            let rows = tile_test_rows(2 * half, true);
+            let (a, b) = rows.split_at(half);
+            store.insert_rows(name, a.to_vec()).unwrap();
+            store.flush_table(name).unwrap();
+            store.insert_rows(name, b.to_vec()).unwrap();
+            store.flush_table(name).unwrap();
+            store.compact_table(name).unwrap();
+        }
+        {
+            let g = store.tables.get("tz_cmp").unwrap();
+            assert!(g.segments.iter().any(|s| s.row_count as usize > TR));
+            for seg in g.segments.iter().filter(|s| s.row_count as usize > TR) {
+                assert!(seg.tile_index().is_some(), "segment {}", seg.seg_id);
+            }
+        }
+        for preds in [
+            k_range(TR as f64, TR as f64 + 300.0),
+            vec![CtColPred::IsNotNull("n".into())],
+        ] {
+            assert_eq!(load(&store, "tz_cmp", &preds), load(&store, "tz_cmp_ref", &preds));
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ndjson_ingest_writer_emits_the_trailer_when_enabled() {
+        let dir = tmp_dir("ndjson");
+        let store = open_fast_store(&dir);
+        let mut schema = CustomTableSchema::new(
+            "tz_json",
+            vec![CustomColDef::new("doc", CustomColType::Json)],
+            CustomTableEngine::MergeTree,
+            vec![],
+        );
+        schema
+            .settings
+            .insert(CTSEG_TILE_INDEX_SETTING.to_string(), "true".to_string());
+        store.create_table(schema, false).unwrap();
+        let rows = 2 * TR + 100;
+        let lines: Vec<String> = (0..rows)
+            .map(|i| format!("{{\"a\":{i},\"b\":\"v{}\"}}", i % 7))
+            .collect();
+        let refs: Vec<&[u8]> = lines.iter().map(|l| l.as_bytes()).collect();
+        store
+            .ingest_ndjson_json_column_no_wal("tz_json", "doc", &refs)
+            .unwrap();
+        let g = store.tables.get("tz_json").unwrap();
+        let seg = g
+            .segments
+            .iter()
+            .find(|s| s.row_count as usize == rows)
+            .expect("ingested segment");
+        let idx = seg.tile_index().expect("NDJSON writer emits the trailer");
+        assert!(!idx.cols.is_empty());
+        for col in &idx.cols {
+            assert!(seg.cols_by_id.contains_key(&col.col_id));
+        }
+        drop(g);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tile_index_setting_parsing() {
+        let mut s = tile_test_schema("tz_set", false);
+        assert!(!ctseg_tile_index_enabled(&s));
+        for (v, want) in [("1", true), ("true", true), ("TRUE", true), ("'1'", true), ("0", false), ("false", false), ("", false)] {
+            s.settings.insert("CTSEG_TILE_INDEX".to_string(), v.to_string());
+            assert_eq!(ctseg_tile_index_enabled(&s), want, "{v:?}");
+        }
+    }
 }
 
 fn checked_ctseg_block_lens(col_name: &str, raw_len: usize, comp_len: usize) -> Result<(u32, u32)> {
@@ -36685,7 +40716,23 @@ fn write_ctseg_from_encoded_blocks(
     }
     // Compute exact (plaintext or AEAD-encrypted under Whole-DB TDE) directory length
     // & fill exact block offsets before writing the final directory bytes.
-    let dir_placeholder = encode_ctseg_directory(&entries);
+    let mut dir_placeholder = encode_ctseg_directory(&entries);
+    // Optional per-tile index trailer: opt-in per table, plaintext segments only (never under a
+    // master key or with an encrypted `__write_seq` block). It holds block-relative offsets only,
+    // so the same bytes stay valid after the absolute block offsets are assigned below.
+    let tile_trailer: Vec<u8> = if !tde_encrypted
+        && !key_ring.is_some_and(|k| k.has_master_key())
+        && ctseg_tile_index_enabled(schema)
+    {
+        let cap = CTSEG_TILE_INDEX_MAX_BYTES
+            .min(MAX_CTSEG_DIR_BYTES.saturating_sub(dir_placeholder.len()));
+        build_ctseg_tile_index(schema, row_count, &entries, &blocks)
+            .and_then(|idx| encode_ctseg_tile_index_capped(&idx, cap))
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    dir_placeholder.extend_from_slice(&tile_trailer);
     let (dir_bytes, dir_len) = if let Some(kr) = key_ring.filter(|k| k.has_master_key()) {
         let dir_aad = format!("ctseg:dir:{table_name}:{seg_id}");
         let probe_enc = kr.encrypt(dir_aad.as_bytes(), &dir_placeholder)?;
@@ -36714,7 +40761,8 @@ fn write_ctseg_from_encoded_blocks(
             entry.offset = cur_offset;
             cur_offset += entry.compressed_len as u64;
         }
-        let plain_dir = encode_ctseg_directory(&entries);
+        let mut plain_dir = encode_ctseg_directory(&entries);
+        plain_dir.extend_from_slice(&tile_trailer);
         debug_assert_eq!(plain_dir.len(), plain_dir_len);
         (plain_dir, plain_dir_len)
     };
@@ -36798,7 +40846,11 @@ fn write_ctseg_from_encoded_blocks(
         text_indexes: HashMap::new(),
         tde_encrypted,
         dir_crc,
+        tile_index: None,
     };
+    // Same decode and checks as a later open of this file, from the bytes just written (after
+    // the size cap), so a fresh segment and a reopened one hold the same statistics.
+    meta.tile_index = load_ctseg_tile_stats(&tile_trailer, &meta);
     if let Err(err) = build_and_write_ctidx_sidecars_for_segment(path, &mut meta, schema, key_ring) {
         remove_ctseg_and_sidecars(path);
         return Err(err);
@@ -38410,7 +42462,17 @@ fn open_ctseg_meta_from_reader(
         (dir_bytes, false)
     };
 
-    let entries = decode_ctseg_directory(&plain_dir_bytes)?;
+    let (entries, dir_entries_len) = decode_ctseg_directory_entries(&plain_dir_bytes)?;
+    // Bytes after the last entry are the optional tile-index trailer. They are decoded once the
+    // meta is complete and not kept; TDE-sealed directories never get one (checked again below
+    // once TDE state is known).
+    let dir_trailer: Option<&[u8]> = if dir_was_encrypted {
+        None
+    } else {
+        plain_dir_bytes
+            .get(dir_entries_len..)
+            .filter(|t| !t.is_empty() && t.len() <= CTSEG_TILE_INDEX_MAX_BYTES)
+    };
     let data_start = (CTSEG_HEADER_LEN + dir_len) as u64;
     let data_end = file_len - CTSEG_FOOTER_LEN as u64;
     let max_comp_len = (MAX_CTSEG_BLOCK_UNCOMPRESSED_BYTES + 16 * 1024 * 1024) as u64;
@@ -38464,7 +42526,7 @@ fn open_ctseg_meta_from_reader(
     }
 
     let (json_subcols, json_residual_blooms) = extract_json_shred_meta_from_cols(&cols_by_id);
-    Ok(CtsegMeta {
+    let mut meta = CtsegMeta {
         seg_id,
         format_version: version,
         path,
@@ -38482,7 +42544,14 @@ fn open_ctseg_meta_from_reader(
         text_indexes: HashMap::new(),
         tde_encrypted,
         dir_crc: expected_dir_crc,
-    })
+        tile_index: None,
+    };
+    // `load_ctseg_tile_stats` returns `None` for TDE and V1 segments and for any trailer that
+    // fails its checks, so only validated statistics are kept.
+    if let Some(raw) = dir_trailer {
+        meta.tile_index = load_ctseg_tile_stats(raw, &meta);
+    }
+    Ok(meta)
 }
 
 fn load_remote_ct_manifest(
@@ -40541,9 +44610,13 @@ impl<'a> CtBlockView<'a> {
         let tid = cache.table_id(&schema.name);
         if tid != 0
             && let Some(entry) = cache.get_parsed(tid, seg.seg_id, col_id)
-            && let Some(view) = entry.as_view(raw, row_count)
         {
-            return Ok(Some(view));
+            // A hit is counted only once the entry is validated against these block bytes.
+            if let Some(view) = entry.as_view(raw, row_count) {
+                cache.note_parsed_hit();
+                return Ok(Some(view));
+            }
+            cache.note_parsed_stale();
         }
         let body = &raw[1..];
         let (view, parsed_meta) = match tag {
@@ -42050,6 +46123,15 @@ enum CompiledLikeKind<'a> {
         r2: usize,
     },
     MultiContainsCs(Vec<(&'a [u8], usize, usize)>),
+    /// Fused `Or` of `k >= 2` case-sensitive `LIKE '<lit>%'` branches on one column whose
+    /// literals all have the same byte length `len >= 1` (see
+    /// [`fuse_or_same_len_prefix_likes`]). A value matches when it is at least `len` bytes long
+    /// and its first `len` bytes are one of `keys` (sorted, deduplicated). Never built for
+    /// literals that carry a trigram signature, so tile skipping is unaffected.
+    MultiPrefixCs {
+        len: usize,
+        keys: Vec<&'a [u8]>,
+    },
     ExactCiAscii { pat: &'a [u8], lower_chars: Vec<char> },
     PrefixCiAscii { pat: &'a [u8], lower_chars: Vec<char> },
     SuffixCiAscii { pat: &'a [u8], lower_chars: Vec<char> },
@@ -42233,6 +46315,14 @@ impl<'a> CompiledLike<'a> {
             }
             CompiledLikeKind::MultiContainsCs(parts) => {
                 bytes_multi_contains_cs_slices(bytes, parts)
+            }
+            // Same truth table as `k` `starts_with` tests: with equal-length literals, a value
+            // starts with one of them exactly when its first `len` bytes equal that literal.
+            CompiledLikeKind::MultiPrefixCs { len, keys } => {
+                bytes.len() >= *len
+                    && keys
+                        .binary_search_by(|k| (**k).cmp(&bytes[..*len]))
+                        .is_ok()
             }
             CompiledLikeKind::ExactCiAscii { pat, lower_chars } => {
                 if bytes.is_ascii() {
@@ -44639,6 +48729,98 @@ impl<'a> CompiledCtPlan<'a> {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Test-only switch that turns prefix-LIKE `Or` fusion off on the current thread, so tests
+    /// can compare fused and unfused plans.
+    static CT_FUSE_PREFIX_OR_OFF_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Run `f` with prefix-LIKE `Or` fusion disabled on the current thread (test only).
+#[cfg(test)]
+fn with_prefix_or_fusion_disabled_for_test<R>(f: impl FnOnce() -> R) -> R {
+    let prev = CT_FUSE_PREFIX_OR_OFF_TEST.with(|c| c.replace(true));
+    let out = f();
+    CT_FUSE_PREFIX_OR_OFF_TEST.with(|c| c.set(prev));
+    out
+}
+
+/// Fuse the compiled branches of an `Or` into one column group when every branch is exactly one
+/// non-negated, case-sensitive `LIKE '<lit>%'` (compiled to `CompiledLikeKind::PrefixCs`) on the
+/// same column, all literals have the same byte length `L >= 1`, and no branch carries a trigram
+/// signature. Literals are sorted and deduplicated; at least two distinct literals are required.
+///
+/// Returns `None` for any other shape (one literal, mixed lengths, negated or ILIKE branches,
+/// `_` or inner `%` in a literal, branches with more than one predicate or with column
+/// comparisons or nested `Or`s, different columns, literals of 3+ ASCII bytes that have a trigram
+/// signature), and the caller keeps today's `Or` evaluation.
+///
+/// The target is taken from the already compiled branches, so column resolution (declared vs
+/// extra column, column type) is exactly what the per-branch compile did.
+fn fuse_or_same_len_prefix_likes<'a>(
+    branches: &[CompiledCtPlan<'a>],
+) -> Option<PredColGroup<'a>> {
+    #[cfg(test)]
+    if CT_FUSE_PREFIX_OR_OFF_TEST.with(|c| c.get()) {
+        return None;
+    }
+    if branches.len() < 2 {
+        return None;
+    }
+    let mut target: Option<&PredColTarget<'a>> = None;
+    let mut len: Option<usize> = None;
+    let mut keys: Vec<&'a [u8]> = Vec::with_capacity(branches.len());
+    for b in branches {
+        if b.groups.len() != 1 || !b.col_cmps.is_empty() || !b.or_groups.is_empty() {
+            return None;
+        }
+        let g = &b.groups[0];
+        if g.ops.len() != 1 {
+            return None;
+        }
+        let CompiledPredOp::Like(cl) = &g.ops[0] else {
+            return None;
+        };
+        if cl.negated || cl.trigram_sig != 0 {
+            return None;
+        }
+        let CompiledLikeKind::PrefixCs(p) = cl.kind else {
+            return None;
+        };
+        if p.is_empty() {
+            return None;
+        }
+        match len {
+            None => len = Some(p.len()),
+            Some(l) if l != p.len() => return None,
+            Some(_) => {}
+        }
+        match target {
+            None => target = Some(&g.target),
+            Some(t) if *t != g.target => return None,
+            Some(_) => {}
+        }
+        keys.push(p);
+    }
+    keys.sort_unstable();
+    keys.dedup();
+    if keys.len() < 2 {
+        return None;
+    }
+    let op = CompiledPredOp::Like(CompiledLike {
+        kind: CompiledLikeKind::MultiPrefixCs { len: len?, keys },
+        negated: false,
+        trigram_sig: 0,
+        trigram_requires_ascii: false,
+    });
+    let priority = op.priority();
+    Some(PredColGroup {
+        target: target?.clone(),
+        ops: vec![op],
+        priority,
+    })
+}
+
 /// Compile predicates (including `Or` and `ColCmp`) into a structured execution plan.
 /// Returns `None` if statically unsatisfiable (0 rows can ever match).
 fn compile_ct_pred_plan<'a>(
@@ -44667,7 +48849,21 @@ fn compile_ct_pred_plan<'a>(
                     if compiled_branches.is_empty() {
                         return None;
                     }
-                    or_groups.push(compiled_branches);
+                    // An `Or` of same-length literal prefix LIKEs on one column is a set test on
+                    // the first `L` bytes: evaluate it as one op in a column group (one pass per
+                    // tile) instead of `k` branch passes with mask copies. Any other shape keeps
+                    // the `Or` exactly as before.
+                    if let Some(fused) = fuse_or_same_len_prefix_likes(&compiled_branches) {
+                        if let Some(existing) = groups.iter_mut().find(|g| g.target == fused.target)
+                        {
+                            existing.priority = existing.priority.min(fused.priority);
+                            existing.ops.extend(fused.ops);
+                        } else {
+                            groups.push(fused);
+                        }
+                    } else {
+                        or_groups.push(compiled_branches);
+                    }
                 }
             }
             CtColPred::ColCmp {
@@ -45134,6 +49330,301 @@ fn read_ctseg_single_raw_block(
     Ok(Some(raw))
 }
 
+// -----------------------------------------------------------------------------------------------
+// Read-ahead hints for multi-step segment scans.
+//
+// These helpers only call `posix_fadvise(WILLNEED)` (or macOS `F_RDADVISE`) on byte ranges that a
+// scan is about to read anyway. They never change which bytes `pread` returns, the CRC32C checks,
+// decode order or the rows probed, so results are identical with or without them. They are
+// skipped while applying replicated Raft entries so follower page-cache behaviour is unchanged.
+// -----------------------------------------------------------------------------------------------
+
+/// Smallest range worth a hint; matches the 4 KiB floor used by `read_ranges_coalesced`.
+const CT_WILLNEED_MIN_RANGE_BYTES: u64 = 4096;
+/// Largest number of bytes one scan may pre-hint (also capped at a quarter of the block cache).
+const CT_WILLNEED_MAX_SCAN_BYTES: u64 = 256 << 20;
+/// Phase-2 pre-hints need evidence from this many segments of the same scan before they start.
+const CT_PHASE2_HINT_WARMUP_SEGS: u64 = 8;
+
+#[cfg(test)]
+thread_local! {
+    /// Test-only switch that turns the read-ahead hint paths off on the current thread.
+    static CT_WILLNEED_OFF_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Run `f` with read-ahead hints disabled on the current thread (test only). Scans decide once,
+/// on the calling thread, whether to hint, so this covers their worker threads too.
+#[cfg(test)]
+pub(crate) fn with_willneed_hints_disabled_for_test<R>(f: impl FnOnce() -> R) -> R {
+    let prev = CT_WILLNEED_OFF_TEST.with(|c| c.replace(true));
+    let out = f();
+    CT_WILLNEED_OFF_TEST.with(|c| c.set(prev));
+    out
+}
+
+/// True when read-ahead hints may be issued on this thread. Always false on targets where the
+/// hint is a no-op, so scans there neither plan hints nor open segment files for them.
+#[inline]
+fn ct_willneed_hints_allowed() -> bool {
+    if !crate::storage::kernel_io::willneed_supported() {
+        return false;
+    }
+    #[cfg(test)]
+    if CT_WILLNEED_OFF_TEST.with(|c| c.get()) {
+        return false;
+    }
+    !(crate::engine::in_replicated_apply()
+        || crate::cluster::multi_raft::current_raft_apply_entry().is_some())
+}
+
+/// Per-scan pre-hint byte budget: `min(256 MiB, block cache capacity / 4)`. A disabled block cache
+/// still gets the fixed cap, because the hinted bytes are read by the scan either way.
+fn ct_willneed_budget_bytes(block_cache: Option<&CtBlockCache>) -> u64 {
+    match block_cache.map(|c| c.capacity_bytes() as u64) {
+        Some(cap) if cap > 0 => CT_WILLNEED_MAX_SCAN_BYTES.min(cap / 4),
+        _ => CT_WILLNEED_MAX_SCAN_BYTES,
+    }
+}
+
+/// The static half of the sparse per-tile read test in [`read_ctseg_raw_blocks_selective`]:
+/// plaintext tiled-string blocks of at least 16 KiB stored RAW may be fetched tile by tile, so a
+/// whole-block hint could pull in bytes the scan never reads.
+#[inline]
+fn is_static_sparse_tile_candidate(schema: &CustomTableSchema, e: &CtsegColEntry) -> bool {
+    let (_policy, must_enc) = read_policy_for_col(schema, e.col_id);
+    !must_enc
+        && col_type_can_be_tiled_string(&e.col_type)
+        && e.compressed_len as usize >= 16 * 1024
+        && e.compressed_len as usize == (e.uncompressed_len as usize).saturating_add(1)
+}
+
+/// True when `seg` can take read-ahead hints at all: local, non-empty and not TDE-encrypted.
+#[inline]
+fn seg_accepts_willneed(seg: &CtsegMeta) -> bool {
+    !seg.is_remote() && seg.row_count > 0 && !seg.tde_encrypted
+}
+
+/// Whole-block `(offset, len)` ranges of `cids` in `seg` that a read-ahead hint may cover.
+///
+/// Skips columns the segment does not store, non-cacheable columns, static sparse tile
+/// candidates, ranges under 4 KiB and, when `probe_cache` is set, blocks already in the block
+/// cache. The cache probe uses [`CtBlockCache::contains`], so it changes neither CLOCK bits nor
+/// hit/miss counters. Returns nothing for segments rejected by [`seg_accepts_willneed`].
+fn seg_willneed_ranges(
+    seg: &CtsegMeta,
+    cids: &[u32],
+    schema: &CustomTableSchema,
+    key_ring: Option<&KeyRing>,
+    block_cache: Option<&CtBlockCache>,
+    probe_cache: bool,
+) -> Vec<(u64, u64)> {
+    if !seg_accepts_willneed(seg) {
+        return Vec::new();
+    }
+    // Same condition as `read_ctseg_raw_blocks_selective_lazy` uses before it consults the cache.
+    let cache_allowed_for_seg =
+        !seg.tde_encrypted || key_ring.is_some_and(|kr| kr.has_master_key());
+    let mut out: Vec<(u64, u64)> = Vec::new();
+    for &cid in cids {
+        let Some(e) = seg.cols_by_id.get(&cid) else {
+            continue;
+        };
+        if !CtBlockCache::is_cacheable(schema, cid) || is_static_sparse_tile_candidate(schema, e) {
+            continue;
+        }
+        let len = e.compressed_len as u64;
+        if len < CT_WILLNEED_MIN_RANGE_BYTES {
+            continue;
+        }
+        if probe_cache
+            && cache_allowed_for_seg
+            && block_cache.is_some_and(|c| c.contains(&schema.name, seg.seg_id, cid))
+        {
+            continue;
+        }
+        if !out.iter().any(|&(o, _)| o == e.offset) {
+            out.push((e.offset, len));
+        }
+    }
+    out
+}
+
+/// Pure planner: the uncached whole-block ranges of `cids` across `segs`, as
+/// `(segment position, offset, len)`, in segment order and then column order. Planning stops at
+/// the first range that would push the total past `budget_bytes`, so truncation is deterministic.
+fn plan_willneed_ranges(
+    segs: &[&CtsegMeta],
+    cids: &[u32],
+    schema: &CustomTableSchema,
+    key_ring: Option<&KeyRing>,
+    block_cache: Option<&CtBlockCache>,
+    budget_bytes: u64,
+) -> Vec<(usize, u64, u64)> {
+    let mut out: Vec<(usize, u64, u64)> = Vec::new();
+    let mut used = 0u64;
+    for (pos, seg) in segs.iter().enumerate() {
+        for (off, len) in seg_willneed_ranges(seg, cids, schema, key_ring, block_cache, true) {
+            let Some(next) = used.checked_add(len).filter(|&n| n <= budget_bytes) else {
+                return out;
+            };
+            used = next;
+            out.push((pos, off, len));
+        }
+    }
+    out
+}
+
+/// Open a local segment, issue WILLNEED for `ranges`, and close it again. The page cache is per
+/// inode, so the read-ahead outlives the handle. Infallible: a failed open just skips the hint,
+/// and the real read reports any error in its usual place. Opens nothing when `ranges` is empty.
+fn hint_local_seg_ranges(
+    seg: &CtsegMeta,
+    ranges: &[(u64, u64)],
+    opens: &AtomicU64,
+    hinted: &AtomicU64,
+) {
+    if ranges.is_empty() {
+        return;
+    }
+    let CtsegSource::Local(path) = &seg.source else {
+        return;
+    };
+    let Ok(file) = File::open(path) else {
+        return;
+    };
+    opens.fetch_add(1, AtomicOrdering::Relaxed);
+    for &(off, len) in ranges {
+        crate::storage::kernel_io::hint_column_range_willneed(&file, off, len);
+    }
+    hinted.fetch_add(ranges.len() as u64, AtomicOrdering::Relaxed);
+}
+
+/// Look-ahead read-ahead for segment loops that do blocking read -> decode -> probe per segment.
+///
+/// When a worker claims segment `i` it hints segment `i + distance`; with `distance` equal to the
+/// number of workers, each segment's blocks are requested about one segment-time before a worker
+/// claims it. Every segment is hinted at most once, by whichever worker claims `i`, so the hint
+/// work is spread across the workers with no serial prologue. Segments `0..distance` are never
+/// hinted: they are claimed straight away, so a hint would not overlap anything.
+struct SegLookaheadHints<'s> {
+    segs: &'s [&'s CtsegMeta],
+    cids: &'s [u32],
+    distance: usize,
+    budget_left: AtomicU64,
+}
+
+impl<'s> SegLookaheadHints<'s> {
+    fn new(
+        segs: &'s [&'s CtsegMeta],
+        cids: &'s [u32],
+        distance: usize,
+        block_cache: Option<&CtBlockCache>,
+    ) -> Self {
+        Self {
+            segs,
+            cids,
+            distance: distance.max(1),
+            budget_left: AtomicU64::new(ct_willneed_budget_bytes(block_cache)),
+        }
+    }
+
+    /// Called by the worker that just claimed `claimed_idx`. Hints the segment `distance` ahead
+    /// when it is local, its PGM window is `Full` and it has uncached blocks within the budget.
+    #[allow(clippy::too_many_arguments)]
+    fn on_claim(
+        &self,
+        claimed_idx: usize,
+        schema: &CustomTableSchema,
+        plan: &CompiledCtPlan<'_>,
+        key_ring: Option<&KeyRing>,
+        block_cache: Option<&CtBlockCache>,
+        opens: &AtomicU64,
+        hinted: &AtomicU64,
+    ) {
+        let Some(target) = claimed_idx.checked_add(self.distance) else {
+            return;
+        };
+        if target >= self.segs.len() || self.budget_left.load(AtomicOrdering::Relaxed) == 0 {
+            return;
+        }
+        let seg = self.segs[target];
+        if !seg_accepts_willneed(seg) {
+            return;
+        }
+        // `Empty` segments are never read and a `Window` may be read tile by tile, so only a
+        // `Full` window is hinted.
+        if !matches!(resolve_pgm_row_window(seg, schema, plan), PgmWindowOutcome::Full) {
+            return;
+        }
+        let left = self.budget_left.load(AtomicOrdering::Relaxed);
+        let planned = plan_willneed_ranges(
+            std::slice::from_ref(&seg),
+            self.cids,
+            schema,
+            key_ring,
+            block_cache,
+            left,
+        );
+        if planned.is_empty() {
+            return;
+        }
+        let bytes: u64 = planned.iter().map(|&(_, _, len)| len).sum();
+        // Reserve `bytes` from the hint budget, or skip the hint if it would go below zero.
+        let mut cur = self.budget_left.load(AtomicOrdering::Relaxed);
+        loop {
+            let Some(next) = cur.checked_sub(bytes) else {
+                return;
+            };
+            match self.budget_left.compare_exchange_weak(
+                cur,
+                next,
+                AtomicOrdering::Relaxed,
+                AtomicOrdering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(actual) => cur = actual,
+            }
+        }
+        let ranges: Vec<(u64, u64)> = planned.iter().map(|&(_, off, len)| (off, len)).collect();
+        hint_local_seg_ranges(seg, &ranges, opens, hinted);
+    }
+}
+
+/// Per-scan gate for pre-hinting phase-2 (output-only) columns of a late-materialized scan.
+///
+/// Phase-2 blocks are only read when phase 1 keeps at least one row of the segment. Pre-hinting
+/// them before phase 1 runs therefore wastes I/O on segments phase 1 empties. The gate stays shut
+/// until `CT_PHASE2_HINT_WARMUP_SEGS` segments of this scan have been evaluated, opens while at
+/// least 7 in 8 of them kept rows, and shuts again when the ratio drops.
+struct Phase2HintGate {
+    evaluated: AtomicU64,
+    kept: AtomicU64,
+}
+
+impl Phase2HintGate {
+    fn new() -> Self {
+        Self {
+            evaluated: AtomicU64::new(0),
+            kept: AtomicU64::new(0),
+        }
+    }
+
+    #[inline]
+    fn is_open(&self) -> bool {
+        let e = self.evaluated.load(AtomicOrdering::Relaxed);
+        let k = self.kept.load(AtomicOrdering::Relaxed);
+        e >= CT_PHASE2_HINT_WARMUP_SEGS && k.saturating_mul(8) >= e.saturating_mul(7)
+    }
+
+    #[inline]
+    fn record(&self, kept_rows: bool) {
+        if kept_rows {
+            self.kept.fetch_add(1, AtomicOrdering::Relaxed);
+        }
+        self.evaluated.fetch_add(1, AtomicOrdering::Relaxed);
+    }
+}
+
 /// Cache-first lazy-reader wrapper around [`read_ctseg_raw_blocks_selective`]: probes
 /// `CtBlockCache` BEFORE calling `meta.open_reader()`, eliminating `open(2)`/`close(2)` syscalls
 /// completely on hot cache hits!
@@ -45149,6 +49640,47 @@ fn read_ctseg_raw_blocks_selective_lazy(
     key_ring: Option<&KeyRing>,
     block_cache: Option<&CtBlockCache>,
 ) -> Result<()> {
+    read_ctseg_raw_blocks_selective_lazy_with_hint(
+        file_opt,
+        meta,
+        requested_col_ids,
+        active_tiles,
+        row_count,
+        out,
+        schema,
+        key_ring,
+        block_cache,
+        &[],
+        None,
+    )
+    .map(|_| ())
+}
+
+/// [`read_ctseg_raw_blocks_selective_lazy`] plus an optional read-ahead hint for `hint_cids`,
+/// the columns a later phase of the same scan will read from this segment.
+///
+/// The hint is issued only on the cache-miss branch: after the file is opened for the requested
+/// columns and before they are read, so the later columns' I/O overlaps this read and the decode
+/// and filter work that follows. When every requested column is served from the block cache the
+/// file is not opened and no hint is issued, so hot scans keep doing zero opens. The hint skips
+/// remote and TDE segments, columns the segment does not store, non-cacheable columns, static
+/// sparse tile candidates and ranges under 4 KiB. `hinted`, when given, counts hinted ranges.
+///
+/// Returns `true` when at least one requested column had to be read from the file.
+#[allow(clippy::too_many_arguments)]
+fn read_ctseg_raw_blocks_selective_lazy_with_hint(
+    file_opt: &mut Option<CtsegReader>,
+    meta: &CtsegMeta,
+    requested_col_ids: &[u32],
+    active_tiles: Option<&[bool]>,
+    row_count: usize,
+    out: &mut HashMap<u32, Arc<Vec<u8>>>,
+    schema: &CustomTableSchema,
+    key_ring: Option<&KeyRing>,
+    block_cache: Option<&CtBlockCache>,
+    hint_cids: &[u32],
+    hinted: Option<&AtomicU64>,
+) -> Result<bool> {
     let cache_allowed_for_seg =
         !meta.tde_encrypted || key_ring.is_some_and(|kr| kr.has_master_key());
     if cache_allowed_for_seg
@@ -45180,12 +49712,29 @@ fn read_ctseg_raw_blocks_selective_lazy(
         .iter()
         .any(|id| !out.contains_key(id) && meta.cols_by_id.contains_key(id));
     if !any_missing {
-        return Ok(());
+        return Ok(false);
     }
     let file = match file_opt.as_mut() {
         Some(f) => f,
         None => file_opt.insert(meta.open_reader()?),
     };
+    // Cache-miss branch only: tell the kernel about the later phase's blocks now, before the
+    // blocking read below, so both phases' I/O is in flight together. No block-cache probe is
+    // made for these columns (a phase-1 miss is the signal). Issued after the open above, so an
+    // open error surfaces exactly as before; the hint itself cannot fail.
+    if !hint_cids.is_empty()
+        && let CtsegReader::Local(f) = &*file
+    {
+        let ranges = seg_willneed_ranges(meta, hint_cids, schema, key_ring, block_cache, false);
+        for &(off, len) in &ranges {
+            crate::storage::kernel_io::hint_column_range_willneed(f, off, len);
+        }
+        if let Some(h) = hinted
+            && !ranges.is_empty()
+        {
+            h.fetch_add(ranges.len() as u64, AtomicOrdering::Relaxed);
+        }
+    }
     read_ctseg_raw_blocks_selective(
         file,
         meta,
@@ -45196,7 +49745,8 @@ fn read_ctseg_raw_blocks_selective_lazy(
         schema,
         key_ring,
         block_cache,
-    )
+    )?;
+    Ok(true)
 }
 
 /// Read & decode `.ctseg` column blocks with TDE-safe CLOCK-LRU caching, coalesced Range-GET
@@ -45281,12 +49831,7 @@ fn read_ctseg_raw_blocks_selective(
             let mut sparse_cands: Vec<&CtsegColEntry> = Vec::new();
             let mut other_full: Vec<&CtsegColEntry> = Vec::new();
             for &e in &to_read {
-                let (_policy, must_enc) = read_policy_for_col(schema, e.col_id);
-                if !must_enc
-                    && col_type_can_be_tiled_string(&e.col_type)
-                    && e.compressed_len as usize >= 16 * 1024
-                    && e.compressed_len as usize == (e.uncompressed_len as usize).saturating_add(1)
-                {
+                if is_static_sparse_tile_candidate(schema, e) {
                     sparse_cands.push(e);
                 } else {
                     other_full.push(e);
@@ -45578,6 +50123,12 @@ fn read_ctseg_raw_blocks_selective(
                         for (_, slot) in cs.tile_range_slots {
                             assembled.extend_from_slice(&batch_fetched[slot]);
                         }
+                        if cache_allowed_for_seg
+                            && CtBlockCache::is_cacheable(schema, cs.entry.col_id)
+                            && let Some(cache) = block_cache
+                        {
+                            cache.note_sparse_not_admitted();
+                        }
                         out.insert(cs.entry.col_id, Arc::new(assembled));
                     }
 
@@ -45653,12 +50204,16 @@ fn read_ctseg_raw_blocks_selective(
     let insert_and_cache =
         |out: &mut HashMap<u32, Arc<Vec<u8>>>, cid: u32, raw_vec: Vec<u8>, is_complete: bool| {
             let arc = Arc::new(raw_vec);
-            if is_complete
-                && cache_allowed_for_seg
+            if cache_allowed_for_seg
                 && CtBlockCache::is_cacheable(schema, cid)
                 && let Some(cache) = block_cache
             {
-                cache.insert(&schema.name, meta.seg_id, cid, Arc::clone(&arc));
+                if is_complete {
+                    cache.insert(&schema.name, meta.seg_id, cid, Arc::clone(&arc));
+                } else {
+                    // Only some tiles were decoded; such a block is never cached.
+                    cache.note_partial_not_admitted();
+                }
             }
             out.insert(cid, arc);
         };
@@ -57839,21 +62394,24 @@ fn execute_segment_ctidx_agg(
     let doc_ids: Vec<u32> = if !prefetch_cids.is_empty() {
         let mut prefetched_blocks: HashMap<u32, Arc<Vec<u8>>> =
             HashMap::with_capacity(prefetch_cids.len());
+        let cap_pin = ct_worker_cap_to_pin();
         let (doc_ids_res, prefetch_res): (Result<Vec<u32>>, Result<()>) =
             std::thread::scope(|scope| {
                 let prefetch_handle = scope.spawn(|| -> Result<()> {
-                    let mut pfile = seg.open_reader()?;
-                    read_ctseg_raw_blocks_selective(
-                        &mut pfile,
-                        seg,
-                        &prefetch_cids,
-                        None,
-                        row_count,
-                        &mut prefetched_blocks,
-                        schema,
-                        key_ring,
-                        block_cache,
-                    )
+                    with_ct_worker_cap_pin(cap_pin, || -> Result<()> {
+                        let mut pfile = seg.open_reader()?;
+                        read_ctseg_raw_blocks_selective(
+                            &mut pfile,
+                            seg,
+                            &prefetch_cids,
+                            None,
+                            row_count,
+                            &mut prefetched_blocks,
+                            schema,
+                            key_ring,
+                            block_cache,
+                        )
+                    })
                 });
                 let docs = if let Some(ref eff_ranges) = eff_ranges_owned {
                     cplan
@@ -65300,6 +69858,8 @@ enum BoundGroupKey<'a> {
     RegexpReplace {
         view_idx: usize,
         compiled: CompiledRegexpReplace,
+        /// Set when `view_idx` is dictionary-encoded and `compiled` is not zero-copy.
+        dict_memo: Option<RegexpDictMemo>,
     },
 }
 
@@ -65456,7 +70016,8 @@ fn eval_view_extract_hour_micro<'a>(
 
 /// Evaluate a single string-producing `BoundGroupKey` (`RegexpReplace`, `CaseWhen*`) at `row`,
 /// returning either `Ok(None)` (SQL NULL) or `Ok(Some(bytes))` borrowed from the view/cursor/else/scratch
-/// with ZERO heap allocation per row!
+/// or a `RegexpReplace` dictionary memo, with ZERO heap allocation per row (a memo slot allocates
+/// once per distinct dictionary entry)!
 #[inline]
 fn eval_bound_str_key_at<'c, 'v: 'c>(
     bk: &'c BoundGroupKey<'_>,
@@ -65466,8 +70027,25 @@ fn eval_bound_str_key_at<'c, 'v: 'c>(
     scratch: &'c mut Vec<u8>,
 ) -> Result<Option<&'c [u8]>> {
     match bk {
-        BoundGroupKey::RegexpReplace { view_idx, compiled } => {
-            let Some(b) = read_view_bytes_at(&views[*view_idx], &mut curs[*view_idx], row)? else {
+        BoundGroupKey::RegexpReplace {
+            view_idx,
+            compiled,
+            dict_memo,
+        } => {
+            let view = &views[*view_idx];
+            // Dictionary block: replace each distinct entry once, then map row codes to results.
+            if let Some(memo) = dict_memo
+                && let Some(dict) = view.dict_entries()
+            {
+                let Some(code) = view.dict_code_at(row) else {
+                    return Ok(None);
+                };
+                if let (Some(slot), Some(&entry)) = (memo.get(code), dict.get(code)) {
+                    let out = slot.get_or_init(|| compiled.replace_owned(entry));
+                    return Ok(Some(out.as_deref().unwrap_or(entry)));
+                }
+            }
+            let Some(b) = read_view_bytes_at(view, &mut curs[*view_idx], row)? else {
                 return Ok(None);
             };
             Ok(Some(compiled.apply_bytes(b, scratch)))
@@ -66172,9 +70750,11 @@ fn execute_segment_time_bucket_agg(
                 let Some(compiled) = CompiledRegexpReplace::compile(pattern, replacement) else {
                     return Ok(None);
                 };
+                let dict_memo = compiled.dict_memo(&views[gv]);
                 BoundGroupKey::RegexpReplace {
                     view_idx: gv,
                     compiled,
+                    dict_memo,
                 }
             }
         };
@@ -68821,9 +73401,11 @@ fn bind_custom_group_keys_on_views<'g>(
                     return None;
                 }
                 let compiled = CompiledRegexpReplace::compile(pattern, replacement)?;
+                let dict_memo = compiled.dict_memo(&views[gv]);
                 BoundGroupKey::RegexpReplace {
                     view_idx: gv,
                     compiled,
+                    dict_memo,
                 }
             }
         };
@@ -79213,6 +83795,44 @@ fn execute_multi_seg_flat_2col_low_card_arith(
     Ok(Some((out, 0)))
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Test-only switch: when set, the dense-SUM kernel uses its batched loop only for full
+    /// tiles, as before the contiguous-run change, so tests can compare both paths.
+    static CT_DENSE_SUM_RUN_OFF_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Test-only count of tiles the dense-SUM kernel ran through its batched loop over a partial
+    /// contiguous run (`run_end - run_lo < tile rows`). Added to the calling thread's counter after
+    /// each kernel call, so a test can prove the contiguous-run path really ran.
+    static CT_DENSE_SUM_PARTIAL_RUNS_TEST: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Partial-run tiles counted on this thread by the dense-SUM kernel so far (test only).
+#[cfg(test)]
+fn dense_sum_partial_runs_for_test() -> usize {
+    CT_DENSE_SUM_PARTIAL_RUNS_TEST.with(|c| c.get())
+}
+
+/// Run `f` with the dense-SUM contiguous-run path disabled on the current thread (test only).
+#[cfg(test)]
+fn with_dense_sum_run_path_disabled_for_test<R>(f: impl FnOnce() -> R) -> R {
+    let prev = CT_DENSE_SUM_RUN_OFF_TEST.with(|c| c.replace(true));
+    let out = f();
+    CT_DENSE_SUM_RUN_OFF_TEST.with(|c| c.set(prev));
+    out
+}
+
+#[inline]
+fn dense_sum_run_path_enabled() -> bool {
+    #[cfg(test)]
+    {
+        !CT_DENSE_SUM_RUN_OFF_TEST.with(|c| c.get())
+    }
+    #[cfg(not(test))]
+    {
+        true
+    }
+}
+
 /// Flat 18-core dense-slot 1-Int `SUM(expr)` multi-segment fast path (`TPC-H Q15` `revenue0`
 /// and any bounded-domain integer `GROUP BY` with `SUM(arithmetic_expr)`!).
 /// Eliminates all per-group `HashMap` / `Vec<CtCanonicalKey>` allocations & 32-shard merges!
@@ -79407,6 +84027,10 @@ fn execute_multi_seg_1int_dense_sum_expr(
     let workers = ct_worker_count().min(tasks_ref.len()).max(1);
     let next_task = AtomicUsize::new(0);
     let next_task_ref = &next_task;
+    // Read once on the calling thread (a test switch can turn the contiguous-run path off).
+    let run_path_on = dense_sum_run_path_enabled();
+    #[cfg(test)]
+    let partial_runs_test = AtomicUsize::new(0);
     type DenseSumOut = (Vec<f64>, Vec<u64>, Vec<u64>, bool, bool, f64);
     let partials: Vec<DenseSumOut> = run_ct_workers(workers, |_| {
         let mut sums = vec![0.0f64; span];
@@ -79434,18 +84058,48 @@ fn execute_multi_seg_1int_dense_sum_expr(
             let gv_nbm = views_ref[gv].null_bitmap();
             let start = t * CT_TILE_ROWS;
             let len = (ds.row_count - start).min(CT_TILE_ROWS);
-            let dense_full = if let Some(sels) = ds.phase1_sels {
-                sels[t].len() == len
+            // Rows `[run_lo, run_end)` the batched loop below may cover: the whole tile when it is
+            // dense, or the tile's phase-1 selection when that selection is one contiguous run
+            // (typical for a range predicate on a sort key). A selection vector is ascending and
+            // unique, so `last - first + 1 == len` means contiguous. With `phase1_sels == None`
+            // the rule is exactly the old one (no filter plan and no PGM window).
+            let batch_run: Option<(usize, usize)> = if let Some(sels) = ds.phase1_sels {
+                let sel = &sels[t];
+                match (sel.first(), sel.last()) {
+                    (Some(&lo), Some(&hi))
+                        if (hi as usize)
+                            .checked_sub(lo as usize)
+                            .is_some_and(|d| d + 1 == sel.len())
+                            && (run_path_on || sel.len() == len) =>
+                    {
+                        Some((start + lo as usize, start + hi as usize + 1))
+                    }
+                    _ => None,
+                }
+            } else if ds.bound_pred.is_empty() && ds.pgm_row_window.is_none() {
+                Some((start, start + len))
             } else {
-                ds.bound_pred.is_empty() && ds.pgm_row_window.is_none()
+                None
             };
-            if dense_full && let FastDenseSumSpec::MulOneMinus { va, vb } = ds.spec {
+            if let Some((run_lo, run_end)) = batch_run
+                && let FastDenseSumSpec::MulOneMinus { va, vb } = ds.spec
+            {
+                // Same loop body as before; only its bounds changed. Rows are still accumulated
+                // in ascending order with the same expression, so sums are bit-identical to the
+                // per-row path.
+                #[cfg(test)]
+                if run_end - run_lo < len {
+                    partial_runs_test.fetch_add(1, AtomicOrdering::Relaxed);
+                }
                 let va_nbm = views_ref[va].null_bitmap();
                 let vb_nbm = views_ref[vb].null_bitmap();
-                let mut row = start;
-                let end = start + len;
+                let mut row = run_lo;
+                let end = run_end;
                 while row < end {
-                    let take = (end - row).min(128);
+                    // At most 128 rows, ending at the next 128-row boundary, so an unaligned run
+                    // start costs one short chunk and later chunks stay block-aligned (the same
+                    // chunks as before when the run starts at the tile start).
+                    let take = (end - row).min(128 - (row % 128));
                     views_ref[gv].unpack_i64_range(row, take, &mut g_buf[..take]);
                     views_ref[va].unpack_f64_range(row, take, &mut a_buf[..take]);
                     views_ref[vb].unpack_f64_range(row, take, &mut b_buf[..take]);
@@ -79541,6 +84195,9 @@ fn execute_multi_seg_1int_dense_sum_expr(
         }
         Ok((sums, seen, any, null_seen, null_any, null_sum))
     })?;
+    #[cfg(test)]
+    CT_DENSE_SUM_PARTIAL_RUNS_TEST
+        .with(|c| c.set(c.get() + partial_runs_test.load(AtomicOrdering::Relaxed)));
 
     let mut m_sums = vec![0.0f64; span];
     let mut m_seen = vec![0u64; words];
@@ -89571,11 +94228,13 @@ fn extract_segment_typed_table(
     seg: &CtsegMeta,
     schema: &CustomTableSchema,
     pred_plan: &CompiledCtPlan<'_>,
+    preds: &[CtColPred],
     load_col_indices: &[usize],
     out_col_indices: &[usize],
     empty_template: &[CtTypedCol],
     max_workers: usize,
     pgm_tiles_skipped: Option<&mut u64>,
+    zm_tiles_skipped: Option<&mut u64>,
     key_ring: Option<&KeyRing>,
     block_cache: Option<&CtBlockCache>,
 ) -> Result<Option<CtTypedColumnarTable>> {
@@ -89631,6 +94290,34 @@ fn extract_segment_typed_table(
         1
     };
 
+    // Tile zone maps from the optional tile index. A tile is dead only when its recorded
+    // min/max and non-null count prove that no row satisfies `preds`; dead tiles are not read
+    // for predicate evaluation and get the empty selection evaluating them would produce. Loop
+    // ranges and worker counts stay as computed above, so the work split is unchanged.
+    let zm_alive: Option<Vec<bool>> = if pred_plan.is_empty() {
+        None
+    } else {
+        resolve_tile_zm_mask(seg, schema, preds, false, &HashSet::new())
+            .filter(|alive| alive.len() == num_tiles)
+    };
+    if let Some(ref alive) = zm_alive {
+        let dead_in_window = (tile_start..tile_end).filter(|&t| !alive[t]).count();
+        if let Some(acc) = zm_tiles_skipped {
+            *acc = acc.saturating_add(dead_in_window as u64);
+        }
+        if dead_in_window == active_tile_count {
+            return Ok(Some(CtTypedColumnarTable {
+                row_count: 0,
+                cols: empty_template.to_vec(),
+            }));
+        }
+    }
+    let phase1_active_tiles: Option<Vec<bool>> = match (&zm_alive, &pgm_active_tiles) {
+        (Some(alive), Some(pgm)) => Some(alive.iter().zip(pgm).map(|(&a, &p)| a && p).collect()),
+        (Some(alive), None) => Some(alive.clone()),
+        (None, pgm) => pgm.clone(),
+    };
+
     // 2-Phase Late Materialization + PGM & Frame-Skip Decoding:
     // Decode & evaluate predicate columns FIRST (skipping Zstd frames outside `pgm_active_tiles`!),
     // then skip decompressing ALL dead `CTSEG_CODEC_TILED_ZSTD = 3` frames on payload columns!
@@ -89684,7 +94371,7 @@ fn extract_segment_typed_table(
         &mut file,
         seg,
         &phase1_cids,
-        pgm_active_tiles.as_deref(),
+        phase1_active_tiles.as_deref(),
         row_count,
         &mut phase1_raw_blocks,
         schema,
@@ -89771,7 +94458,10 @@ fn extract_segment_typed_table(
             }));
         }
 
-        if bound_pred.is_empty() && pgm_row_window.is_none() {
+        // With dead zone-map tiles the all-rows shortcut is not taken: dead tiles may hold
+        // unread (zero-filled) data and must end with an empty selection.
+        let zm_alive_ref: Option<&[bool]> = zm_alive.as_deref();
+        if bound_pred.is_empty() && pgm_row_window.is_none() && zm_alive_ref.is_none() {
             (None, row_count)
         } else if workers >= 2 {
             let next_tile = AtomicUsize::new(tile_start);
@@ -89787,6 +94477,10 @@ fn extract_segment_typed_table(
                     let t = next_tile.fetch_add(1, AtomicOrdering::Relaxed);
                     if t >= tile_end {
                         break;
+                    }
+                    if zm_alive_ref.is_some_and(|alive| !alive[t]) {
+                        local.push((t, Vec::new()));
+                        continue;
                     }
                     let start = t * tile_rows;
                     let len = (row_count - start).min(tile_rows);
@@ -89831,6 +94525,10 @@ fn extract_segment_typed_table(
                 .take(tile_end)
                 .skip(tile_start)
             {
+                if zm_alive_ref.is_some_and(|alive| !alive[t]) {
+                    // Dead zone-map tile: keep the empty selection.
+                    continue;
+                }
                 let start = t * tile_rows;
                 let len = (row_count - start).min(tile_rows);
                 for (c, v) in str_cursors.iter_mut().zip(all_views.iter()) {
@@ -94076,11 +98774,13 @@ fn decode_wal_frame_rows(
     let raft_step = arr.first().and_then(|first| {
         let sid = first.get("raft_shard").and_then(|v| v.as_u64())? as u32;
         let ridx = first.get("raft_index").and_then(|v| v.as_u64())?;
+        // Map an older build's step like the manifest loader does, so rows still in the WAL
+        // after an upgrade are not re-applied by a later step number (`TRA-405`).
         let step = first
             .get("raft_step")
             .and_then(|v| v.as_u64())
             .and_then(|s| u32::try_from(s).ok())
-            .unwrap_or(u32::MAX);
+            .map_or(u32::MAX, normalize_persisted_raft_step);
         Some((sid, ridx, step))
     });
     let raft_op = arr.first().and_then(|first| {
@@ -94750,10 +99450,8 @@ pub(crate) fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> Result<()> {
         f.sync_all()?;
     }
     fs::rename(&tmp_path, path)?;
-    if let Some(parent) = path.parent()
-        && let Ok(dir) = File::open(parent)
-    {
-        let _ = dir.sync_all();
+    if let Some(parent) = path.parent() {
+        let _ = crate::storage::kernel_io::sync_dir(parent);
     }
     Ok(())
 }
@@ -98082,6 +102780,678 @@ mod tests {
                 .is_err()
         );
         let _ = fs::remove_dir_all(&tde_dir);
+    }
+
+    #[test]
+    fn test_block_cache_detailed_raw_and_decoded_refusals_and_legacy_tuple() {
+        // Raw tier: lookups on an empty tier are counted apart from ordinary misses.
+        let cache = CtBlockCache::new(1024);
+        assert!(cache.get("t", 1, 1).is_none());
+        let s = cache.stats_detailed();
+        assert_eq!((s.raw_misses, s.raw_misses_empty), (0, 1));
+
+        // A block larger than the whole cache is refused and counted.
+        cache.insert("t", 1, 1, Arc::new(vec![7u8; 4096]));
+        let s = cache.stats_detailed();
+        assert_eq!(s.raw_rejected, 1);
+        assert_eq!(s.raw_entries, 0);
+
+        // Boundary: a block that exactly fills the capacity (data + 128 bytes) is admitted.
+        cache.insert("t", 1, 2, Arc::new(vec![1u8; 1024 - 128]));
+        let s = cache.stats_detailed();
+        assert_eq!(s.raw_rejected, 1);
+        assert_eq!(s.raw_entries, 1);
+        assert_eq!(s.raw_used_bytes, 1024);
+        assert!(cache.get("t", 1, 2).is_some());
+        assert!(cache.get("t", 1, 3).is_none());
+        let s = cache.stats_detailed();
+        assert_eq!((s.raw_hits, s.raw_misses, s.raw_misses_empty), (1, 1, 1));
+        // The legacy tuple is unchanged: raw + decoded hits and misses only.
+        assert_eq!(cache.stats(), (1, 1, 1024, 1));
+
+        // clear() drops bytes and entries but keeps every counter.
+        cache.clear();
+        let after_clear = cache.stats_detailed();
+        assert_eq!(after_clear.raw_entries, 0);
+        assert_eq!(after_clear.raw_used_bytes, 0);
+        assert_eq!(
+            (
+                after_clear.raw_hits,
+                after_clear.raw_misses,
+                after_clear.raw_misses_empty,
+                after_clear.raw_rejected
+            ),
+            (1, 1, 1, 1)
+        );
+
+        // A disabled cache counts nothing at all.
+        let off = CtBlockCache::new(0);
+        assert!(off.get("t", 1, 1).is_none());
+        off.insert("t", 1, 1, Arc::new(vec![0u8; 16]));
+        let off_tid = off.table_id("t");
+        off.insert_decoded_tile(off_tid, 1, 1, 0, Arc::new(vec![0u8; 16]));
+        assert!(off.get_decoded_tile(off_tid, 1, 1, 0).is_none());
+        assert!(!off.can_accept_decoded_tile(16));
+        assert_eq!(off.stats_detailed(), BlockCacheStatsDetailed::default());
+
+        // Decoded tier: a tile larger than 3/4 of the capacity fails the budget check.
+        let dec = CtBlockCache::new(4096);
+        let tid = dec.table_id("t_dec");
+        dec.insert_decoded_tile(tid, 1, 1, 0, Arc::new(vec![0u8; 4096]));
+        assert_eq!(dec.stats_detailed().decoded_rejected_budget, 1);
+        assert!(!dec.can_accept_decoded_tile(4096));
+        assert_eq!(dec.stats_detailed().decoded_rejected_budget, 2);
+        // Empty data and table id 0 are not refusals.
+        dec.insert_decoded_tile(tid, 1, 1, 1, Arc::new(Vec::new()));
+        dec.insert_decoded_tile(0, 1, 1, 2, Arc::new(vec![0u8; 16]));
+        assert!(!dec.can_accept_decoded_tile(0));
+        let s = dec.stats_detailed();
+        assert_eq!(s.decoded_rejected_budget, 2);
+        assert_eq!(s.decoded_rejected_reserve, 0);
+        // A small tile is admitted and then hit.
+        dec.insert_decoded_tile(tid, 1, 1, 3, Arc::new(vec![9u8; 100]));
+        assert!(dec.get_decoded_tile(tid, 1, 1, 3).is_some());
+        assert!(dec.get_decoded_tile(tid, 1, 1, 4).is_none());
+        let s = dec.stats_detailed();
+        assert_eq!(s.decoded_entries, 1);
+        assert_eq!(s.decoded_used_bytes, 164);
+        assert_eq!((s.decoded_hits, s.decoded_misses), (1, 1));
+        assert_eq!(s.decoded_rejected_budget, 2);
+        // None of the new counters leak into the legacy tuple.
+        assert_eq!(dec.stats(), (1, 1, 164, 1));
+    }
+
+    #[test]
+    fn test_block_cache_detailed_parsed_tier_drains_and_refusals() {
+        let mk = |approx: usize| {
+            Arc::new(CtCachedParsedEntry {
+                raw_len: 32,
+                row_count: 1,
+                head: [0u8; 16],
+                tail: [0u8; 16],
+                parsed: CtCachedParsed::Int64Bp128 {
+                    has_nulls: false,
+                    bm_offset: 0,
+                    bm_len: 0,
+                    bp_offset: 0,
+                    meta: None,
+                    owned: None,
+                },
+                approx_bytes: approx,
+            })
+        };
+        // Capacity 2000 bytes gives the parsed tier a budget of 1000 bytes.
+        let pc = CtBlockCache::new(2_000);
+        let tid = pc.table_id("t_parsed_budget");
+        pc.insert_parsed(tid, 1, 1, mk(1_001));
+        let s = pc.stats_detailed();
+        assert_eq!(s.parsed_rejected, 1, "an entry over the whole budget is refused");
+        assert_eq!(s.parsed_entries, 0);
+
+        // Boundary: an entry of exactly the budget is admitted.
+        pc.insert_parsed(tid, 1, 1, mk(1_000));
+        let s = pc.stats_detailed();
+        assert_eq!(s.parsed_entries, 1);
+        assert_eq!(s.parsed_used_bytes, 1_000);
+
+        // A new entry in the same shard overflows the budget: that shard is drained and the
+        // new entry is admitted.
+        let shard_of = |col: u32| parsed_block_shard_idx(tid, 1, col);
+        let same_col = (2u32..100_000)
+            .find(|&c| shard_of(c) == shard_of(1))
+            .expect("some column id shares the shard");
+        pc.insert_parsed(tid, 1, same_col, mk(600));
+        let s = pc.stats_detailed();
+        assert_eq!(s.parsed_shard_drains, 1);
+        assert_eq!(s.parsed_rejected, 1);
+        assert_eq!(s.parsed_entries, 1);
+        assert_eq!(s.parsed_used_bytes, 600);
+
+        // An entry in another (empty) shard still overflows: nothing to drain, so refused.
+        let other_col = (2u32..100_000)
+            .find(|&c| shard_of(c) != shard_of(same_col))
+            .expect("some column id maps to another shard");
+        pc.insert_parsed(tid, 1, other_col, mk(600));
+        let s = pc.stats_detailed();
+        assert_eq!(s.parsed_shard_drains, 1);
+        assert_eq!(s.parsed_rejected, 2);
+        assert_eq!(s.parsed_entries, 1);
+
+        // Table id 0 and a disabled cache are not refusals.
+        pc.insert_parsed(0, 1, 1, mk(10));
+        let off = CtBlockCache::new(0);
+        off.insert_parsed(1, 1, 1, mk(10));
+        assert_eq!(pc.stats_detailed().parsed_rejected, 2);
+        assert_eq!(off.stats_detailed(), BlockCacheStatsDetailed::default());
+
+        // clear() empties the tier but keeps the counters.
+        pc.clear();
+        let s = pc.stats_detailed();
+        assert_eq!((s.parsed_entries, s.parsed_used_bytes), (0, 0));
+        assert_eq!((s.parsed_shard_drains, s.parsed_rejected), (1, 2));
+        // The parsed tier never shows up in the legacy tuple.
+        assert_eq!(pc.stats(), (0, 0, 0, 0));
+    }
+
+    #[test]
+    fn test_block_cache_detailed_parse_cached_counts_validated_hits_only() {
+        let dir = temp_test_dir("bc_detail_parse_cached");
+        let store = CustomTableStore::open(&dir).unwrap();
+        let schema = CustomTableSchema::new(
+            "t_parsed_detail",
+            vec![
+                CustomColDef::new("id", CustomColType::Int64),
+                CustomColDef::new("v", CustomColType::Int64),
+            ],
+            CustomTableEngine::MergeTree,
+            vec!["id".into()],
+        );
+        store.create_table(schema, false).unwrap();
+        let n = 4_096usize;
+        store
+            .ingest_columnar_segment_no_wal(
+                "t_parsed_detail",
+                n,
+                vec![
+                    (
+                        "id".into(),
+                        BulkColumnInput::Int64 {
+                            values: (0..n as i64).collect(),
+                            null_bm: None,
+                        },
+                    ),
+                    (
+                        "v".into(),
+                        BulkColumnInput::Int64 {
+                            values: (0..n).map(|i| ((i * 37) % 1000) as i64).collect(),
+                            null_bm: None,
+                        },
+                    ),
+                ],
+            )
+            .unwrap();
+
+        // Two different valid BP128 blocks (different row counts) used under the same
+        // (segment, column) key. The Fast profile keeps the BP128 payload unwrapped.
+        let encode = |rows: usize, mul: usize| -> Vec<u8> {
+            let vals: Vec<i64> = (0..rows).map(|i| ((i * mul) % 1000) as i64).collect();
+            encode_typed_i64_column_with_profile(&vals, None, CompressionProfile::Fast, false)
+        };
+        let n_b = n - 96;
+        let block_a = encode(n, 37);
+        let block_b = encode(n_b, 53);
+        assert_eq!(block_a[0], COL_ENC_INT64_BP128);
+        assert_eq!(block_b[0], COL_ENC_INT64_BP128);
+        assert!(!has_inner_zstd_ct_block(&block_a));
+        assert!(!has_inner_zstd_ct_block(&block_b));
+
+        let tables = store.tables.read().unwrap();
+        let st = tables.get("t_parsed_detail").unwrap();
+        let seg = &st.segments[0];
+        let cid = st.schema.columns[1].col_id;
+        // A standalone cache, so ingest or other activity cannot move its counters.
+        let cache = CtBlockCache::new(64 * 1024 * 1024);
+        let parse_ok = |raw: &[u8], rows: usize| -> bool {
+            matches!(
+                CtBlockView::parse_cached(raw, rows, Some(&cache), seg, &st.schema, cid, None),
+                Ok(Some(_))
+            )
+        };
+        let parsed = |c: &CtBlockCache| {
+            let s = c.stats_detailed();
+            (s.parsed_hits, s.parsed_misses)
+        };
+
+        // First parse: the tier is empty, which counts as a miss; the entry is then cached.
+        assert!(parse_ok(&block_a, n));
+        assert_eq!(parsed(&cache), (0, 1));
+        let s = cache.stats_detailed();
+        assert_eq!(s.parsed_entries, 1);
+        assert!(s.parsed_used_bytes > 0);
+
+        // Same bytes again: one validated hit.
+        assert!(parse_ok(&block_a, n));
+        assert_eq!(parsed(&cache), (1, 1));
+
+        // Different bytes under the same key: the cached entry fails validation, which is a
+        // miss (not a hit), and the block is parsed again and replaces the entry.
+        assert!(parse_ok(&block_b, n_b));
+        assert_eq!(parsed(&cache), (1, 2));
+        assert_eq!(cache.stats_detailed().parsed_entries, 1);
+        assert!(parse_ok(&block_b, n_b));
+        assert_eq!(parsed(&cache), (2, 2));
+
+        // Same length but different tail bytes: also a miss. The re-parse may accept or
+        // reject the altered bytes; either way it is never counted as a hit.
+        let mut block_b_mod = block_b.clone();
+        let last = block_b_mod.len() - 1;
+        block_b_mod[last] ^= 0xFF;
+        let _ = parse_ok(&block_b_mod, n_b);
+        assert_eq!(parsed(&cache), (2, 3));
+
+        // The parsed tier never shows up in the legacy tuple.
+        assert_eq!(cache.stats(), (0, 0, 0, 0));
+
+        // clear() empties the tier but keeps the counters; the next lookup finds the tier
+        // empty and counts a miss.
+        cache.clear();
+        let s = cache.stats_detailed();
+        assert_eq!((s.parsed_entries, s.parsed_used_bytes), (0, 0));
+        assert_eq!(parsed(&cache), (2, 3));
+        assert!(parse_ok(&block_a, n));
+        assert_eq!(parsed(&cache), (2, 4));
+
+        // A tier too small for any entry refuses each insert and keeps missing.
+        let tiny = CtBlockCache::new(64);
+        for _ in 0..2 {
+            assert!(matches!(
+                CtBlockView::parse_cached(&block_a, n, Some(&tiny), seg, &st.schema, cid, None),
+                Ok(Some(_))
+            ));
+        }
+        let s = tiny.stats_detailed();
+        assert_eq!((s.parsed_hits, s.parsed_misses, s.parsed_rejected), (0, 2, 2));
+        assert_eq!(s.parsed_entries, 0);
+
+        // A disabled cache is bypassed and counts nothing.
+        let off = CtBlockCache::new(0);
+        assert!(matches!(
+            CtBlockView::parse_cached(&block_a, n, Some(&off), seg, &st.schema, cid, None),
+            Ok(Some(_))
+        ));
+        assert_eq!(off.stats_detailed(), BlockCacheStatsDetailed::default());
+
+        drop(tables);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_block_cache_detailed_partial_float_tile_reads_are_not_admitted() {
+        let dir = temp_test_dir("bc_detail_partial_f64");
+        let store = CustomTableStore::open(&dir).unwrap();
+        let schema = CustomTableSchema::new(
+            "t_partial_f64",
+            vec![
+                CustomColDef::new("id", CustomColType::Int64),
+                CustomColDef::new(
+                    "f",
+                    CustomColType::Nullable(Box::new(CustomColType::Float64)),
+                ),
+            ],
+            CustomTableEngine::MergeTree,
+            vec!["id".into()],
+        );
+        store.create_table(schema, false).unwrap();
+        // 8 tiles of irrational values (so ALP cannot encode them) with NULLs: a plain Float64
+        // block of about 2 MiB, stored as independent 256 KiB Zstd frames.
+        let n = CT_TILE_ROWS * 8;
+        let mut f_vals = Vec::with_capacity(n);
+        let mut f_nulls = vec![0u8; n.div_ceil(8)];
+        for i in 0..n {
+            if i % 7 == 3 {
+                f_nulls[i >> 3] |= 1u8 << (i & 7);
+                f_vals.push(0.0);
+            } else {
+                f_vals.push(((i as f64) + 0.5).sqrt() * std::f64::consts::PI);
+            }
+        }
+        store
+            .ingest_columnar_segment_no_wal(
+                "t_partial_f64",
+                n,
+                vec![
+                    (
+                        "id".into(),
+                        BulkColumnInput::Int64 {
+                            values: (0..n as i64).collect(),
+                            null_bm: None,
+                        },
+                    ),
+                    (
+                        "f".into(),
+                        BulkColumnInput::Float64 {
+                            values: f_vals,
+                            null_bm: Some(f_nulls),
+                        },
+                    ),
+                ],
+            )
+            .unwrap();
+
+        let tables = store.tables.read().unwrap();
+        let st = tables.get("t_partial_f64").unwrap();
+        assert_eq!(st.segments.len(), 1);
+        let seg = &st.segments[0];
+        let rows = seg.row_count as usize;
+        assert_eq!(rows, n);
+        let cid_f = st.schema.columns[1].col_id;
+        let num_tiles = rows.div_ceil(CT_TILE_ROWS);
+        assert_eq!(num_tiles, 8);
+
+        // On-disk shape this test relies on.
+        let mut rdr = seg.open_reader().unwrap();
+        let col_entry = &seg.cols_by_id[&cid_f];
+        let comp = rdr
+            .read_range_exact(col_entry.offset, col_entry.compressed_len as usize)
+            .unwrap();
+        assert_eq!(comp[0], CTSEG_CODEC_TILED_ZSTD);
+        let mut full = HashMap::new();
+        read_ctseg_raw_blocks_selective(
+            &mut rdr,
+            seg,
+            &[cid_f],
+            None,
+            rows,
+            &mut full,
+            &st.schema,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(full[&cid_f][0], COL_ENC_FLOAT64);
+
+        let mut mask_low_vec = vec![false; num_tiles];
+        mask_low_vec[3] = true; // 1 of 8 tiles: under 25%
+        let mut mask_quarter_vec = vec![false; num_tiles];
+        mask_quarter_vec[2] = true;
+        mask_quarter_vec[5] = true; // 2 of 8 tiles: exactly 25%
+        let mask_low: &[bool] = &mask_low_vec;
+        let mask_quarter: &[bool] = &mask_quarter_vec;
+
+        let cache = CtBlockCache::new(64 * 1024 * 1024);
+        let mut read = |cache: &CtBlockCache, cols: &[u32], mask: Option<&[bool]>| {
+            let mut out = HashMap::new();
+            read_ctseg_raw_blocks_selective(
+                &mut rdr,
+                seg,
+                cols,
+                mask,
+                rows,
+                &mut out,
+                &st.schema,
+                None,
+                Some(cache),
+            )
+            .unwrap();
+            out.len()
+        };
+
+        // Empty request: nothing is read and nothing is counted.
+        let s0 = cache.stats_detailed();
+        assert_eq!(read(&cache, &[], Some(mask_low)), 0);
+        assert_eq!(cache.stats_detailed(), s0);
+
+        // Under 25% of tiles active: only those frames are decoded, so the block is not
+        // admitted and is counted as such. The raw lookup found the tier empty.
+        assert_eq!(read(&cache, &[cid_f], Some(mask_low)), 1);
+        let s1 = cache.stats_detailed();
+        assert_eq!(s1.partial_not_admitted, 1);
+        assert_eq!(s1.raw_entries, 0);
+        assert_eq!(s1.raw_rejected, 0);
+        assert_eq!(s1.sparse_not_admitted, 0);
+        assert_eq!(s1.raw_misses_empty, 1);
+        assert_eq!(cache.stats(), (0, 0, 0, 0));
+
+        // Repeating the read is again not admitted: this is what a cache that never fills
+        // looks like across runs.
+        assert_eq!(read(&cache, &[cid_f], Some(mask_low)), 1);
+        assert_eq!(cache.stats_detailed().partial_not_admitted, 2);
+
+        // Boundary: exactly 25% active decodes the whole block, which is admitted.
+        assert_eq!(read(&cache, &[cid_f], Some(mask_quarter)), 1);
+        let s2 = cache.stats_detailed();
+        assert_eq!(s2.partial_not_admitted, 2);
+        assert_eq!(s2.raw_entries, 1);
+
+        // Once admitted, a low-coverage read is served from the raw tier.
+        assert_eq!(read(&cache, &[cid_f], Some(mask_low)), 1);
+        let s3 = cache.stats_detailed();
+        assert_eq!(s3.partial_not_admitted, 2);
+        assert_eq!(s3.raw_hits, s2.raw_hits + 1);
+
+        // A disabled cache counts nothing, partial reads included.
+        let off = CtBlockCache::new(0);
+        assert_eq!(read(&off, &[cid_f], Some(mask_low)), 1);
+        assert_eq!(off.stats_detailed(), BlockCacheStatsDetailed::default());
+
+        drop(tables);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_block_cache_detailed_tde_without_master_and_named_key_count_nothing() {
+        use crate::crypto::aead::derive_key_from_secret;
+
+        let dir = temp_test_dir("bc_detail_tde_named");
+        let kr = KeyRing::new(1, derive_key_from_secret("bc-detail-tde-master"));
+        kr.register_named_key("pii", derive_key_from_secret("bc-detail-named-pii"))
+            .unwrap();
+        let store = CustomTableStore::open_with_keyring(&dir, Some(kr.clone())).unwrap();
+        let schema = CustomTableSchema::new(
+            "t_tde_detail",
+            vec![
+                CustomColDef::new("id", CustomColType::Int64),
+                CustomColDef::new("f_pub", CustomColType::Float64),
+                CustomColDef::new("f_pii", CustomColType::Float64)
+                    .with_encryption(ColumnEncryption::NamedKey("pii".into())),
+            ],
+            CustomTableEngine::MergeTree,
+            vec!["id".into()],
+        );
+        store.create_table(schema, false).unwrap();
+        let n = CT_TILE_ROWS * 8;
+        let vals = |salt: f64| -> Vec<f64> {
+            (0..n)
+                .map(|i| ((i as f64) + salt).sqrt() * std::f64::consts::E)
+                .collect()
+        };
+        store
+            .ingest_columnar_segment_no_wal(
+                "t_tde_detail",
+                n,
+                vec![
+                    (
+                        "id".into(),
+                        BulkColumnInput::Int64 {
+                            values: (0..n as i64).collect(),
+                            null_bm: None,
+                        },
+                    ),
+                    (
+                        "f_pub".into(),
+                        BulkColumnInput::Float64 {
+                            values: vals(0.25),
+                            null_bm: None,
+                        },
+                    ),
+                    (
+                        "f_pii".into(),
+                        BulkColumnInput::Float64 {
+                            values: vals(0.75),
+                            null_bm: None,
+                        },
+                    ),
+                ],
+            )
+            .unwrap();
+
+        let tables = store.tables.read().unwrap();
+        let st = tables.get("t_tde_detail").unwrap();
+        let seg = &st.segments[0];
+        assert!(seg.tde_encrypted, "a store with a master key writes TDE segments");
+        let rows = seg.row_count as usize;
+        let cid_pub = st.schema.columns[1].col_id;
+        let cid_pii = st.schema.columns[2].col_id;
+        let mut mask_low = vec![false; rows.div_ceil(CT_TILE_ROWS)];
+        mask_low[3] = true;
+        let cache = CtBlockCache::new(64 * 1024 * 1024);
+        let mut rdr = seg.open_reader().unwrap();
+        let s0 = cache.stats_detailed();
+
+        // TDE segment read without a master key: the cache is never consulted, so nothing
+        // is counted whether or not the read itself succeeds.
+        for mask in [None, Some(mask_low.as_slice())] {
+            let mut out = HashMap::new();
+            let _ = read_ctseg_raw_blocks_selective(
+                &mut rdr,
+                seg,
+                &[cid_pub],
+                mask,
+                rows,
+                &mut out,
+                &st.schema,
+                None,
+                Some(&cache),
+            );
+        }
+        assert_eq!(cache.stats_detailed(), s0);
+
+        // NamedKey column with its key: never cacheable, so neither a full nor a partial
+        // read counts a lookup, an admission or a refusal.
+        for mask in [None, Some(mask_low.as_slice())] {
+            let mut out = HashMap::new();
+            read_ctseg_raw_blocks_selective(
+                &mut rdr,
+                seg,
+                &[cid_pii],
+                mask,
+                rows,
+                &mut out,
+                &st.schema,
+                Some(&kr),
+                Some(&cache),
+            )
+            .unwrap();
+            assert!(out.contains_key(&cid_pii));
+        }
+        assert_eq!(cache.stats_detailed(), s0);
+
+        // Control: a cacheable column of the same TDE segment, read with the master key and a
+        // partial mask, is accounted exactly once (not admitted, admitted, or refused).
+        let mut out = HashMap::new();
+        read_ctseg_raw_blocks_selective(
+            &mut rdr,
+            seg,
+            &[cid_pub],
+            Some(mask_low.as_slice()),
+            rows,
+            &mut out,
+            &st.schema,
+            Some(&kr),
+            Some(&cache),
+        )
+        .unwrap();
+        let s1 = cache.stats_detailed();
+        let accounted = (s1.partial_not_admitted - s0.partial_not_admitted)
+            + (s1.raw_entries - s0.raw_entries) as u64
+            + (s1.raw_rejected - s0.raw_rejected);
+        assert_eq!(accounted, 1);
+        assert_eq!(s1.sparse_not_admitted, 0, "the sparse path never runs on TDE segments");
+
+        drop(tables);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_block_cache_detailed_masked_string_read_is_accounted_once() {
+        let dir = temp_test_dir("bc_detail_masked_str");
+        let store = CustomTableStore::open(&dir).unwrap();
+        let schema = CustomTableSchema::new(
+            "t_masked_str",
+            vec![
+                CustomColDef::new("id", CustomColType::Int64),
+                CustomColDef::new("URL", CustomColType::String),
+            ],
+            CustomTableEngine::MergeTree,
+            vec!["id".into()],
+        );
+        store.create_table(schema, false).unwrap();
+        // 100,000 unique URLs: 4 tiles, the last one partial.
+        let n = 100_000usize;
+        let urls: Vec<String> = (0..n)
+            .map(|i| format!("https://example.org/docs/{}/unique_path_{i:08x}", i % 97))
+            .collect();
+        store
+            .ingest_columnar_segment_no_wal(
+                "t_masked_str",
+                n,
+                vec![
+                    (
+                        "id".into(),
+                        BulkColumnInput::Int64 {
+                            values: (0..n as i64).collect(),
+                            null_bm: None,
+                        },
+                    ),
+                    (
+                        "URL".into(),
+                        BulkColumnInput::Str {
+                            values: urls,
+                            null_bm: None,
+                        },
+                    ),
+                ],
+            )
+            .unwrap();
+
+        let tables = store.tables.read().unwrap();
+        let st = tables.get("t_masked_str").unwrap();
+        let seg = &st.segments[0];
+        let rows = seg.row_count as usize;
+        let cid = st.schema.columns[1].col_id;
+        let num_tiles = rows.div_ceil(CT_TILE_ROWS);
+        assert_eq!(num_tiles, 4);
+        let mut rdr = seg.open_reader().unwrap();
+        let mut full = HashMap::new();
+        read_ctseg_raw_blocks_selective(
+            &mut rdr,
+            seg,
+            &[cid],
+            None,
+            rows,
+            &mut full,
+            &st.schema,
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(
+            matches!(
+                full[&cid][0],
+                COL_ENC_STRING_TILED_ZSTD | COL_ENC_STRING_TILED_ZDF3
+            ),
+            "URL must use a tiled string encoding"
+        );
+
+        // One of four tiles active. Whichever path serves the read (sparse assembly, partial
+        // decode, or a whole-block read), the block is accounted exactly once.
+        let mut mask = vec![false; num_tiles];
+        mask[1] = true;
+        let cache = CtBlockCache::new(64 * 1024 * 1024);
+        let s0 = cache.stats_detailed();
+        let mut out = HashMap::new();
+        read_ctseg_raw_blocks_selective(
+            &mut rdr,
+            seg,
+            &[cid],
+            Some(mask.as_slice()),
+            rows,
+            &mut out,
+            &st.schema,
+            None,
+            Some(&cache),
+        )
+        .unwrap();
+        assert!(out.contains_key(&cid));
+        let s1 = cache.stats_detailed();
+        let accounted = (s1.sparse_not_admitted - s0.sparse_not_admitted)
+            + (s1.partial_not_admitted - s0.partial_not_admitted)
+            + (s1.raw_entries - s0.raw_entries) as u64
+            + (s1.raw_rejected - s0.raw_rejected);
+        assert_eq!(accounted, 1);
+
+        drop(tables);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -104082,6 +109452,93 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
     }
+
+    /// TRA-405: an older build numbered every write call of a Raft entry from 1. A step it
+    /// persisted, here `(41, 2)`, must cover that entry when the upgraded build re-applies it,
+    /// whether the step is in `manifest.json` or only in the table WAL (rows not yet flushed).
+    #[test]
+    fn tra405_old_build_raft_steps_in_manifest_and_wal_skip_reapplied_writes() {
+        let dir = temp_test_dir("tra405_old_steps");
+        let schema = |name: &str| {
+            CustomTableSchema::new(
+                name,
+                vec![CustomColDef::new("id", CustomColType::UInt64)],
+                CustomTableEngine::MergeTree,
+                vec!["id".into()],
+            )
+        };
+        let row = |id: i64| CustomRow::from([("id".into(), JsonValue::Int(id))]);
+        {
+            let store = CustomTableStore::open(&dir).unwrap();
+            store.create_table(schema("old_manifest"), false).unwrap();
+            store.create_table(schema("old_wal"), false).unwrap();
+            store.insert_rows("old_manifest", vec![row(1)]).unwrap();
+            store.flush_table("old_manifest").unwrap();
+        }
+        let root = dir.join("custom_tables");
+
+        // The old build applied entry 41 to `old_manifest` as write call 2, then flushed.
+        let manifest_dir = root.join("old_manifest");
+        let mut manifest =
+            read_table_manifest(&manifest_path_in(&manifest_dir), "old_manifest", None).unwrap();
+        manifest.applied_raft_steps.insert(0, (41, 2));
+        manifest.applied_raft_indices.insert(0, 41);
+        write_table_manifest(&manifest_dir, "old_manifest", &manifest, None).unwrap();
+
+        // It also wrote entry 41 to `old_wal`; that row is still only in the table WAL.
+        let wal_path = root.join("old_wal.wal");
+        let legacy = StoredRow {
+            write_seq: 1_000_000,
+            data: Arc::new(row(1)),
+        };
+        append_wal_batch(
+            &wal_path,
+            "old_wal",
+            &schema("old_wal"),
+            &[legacy],
+            None,
+            Some((0, 41, 2)),
+            None,
+        )
+        .unwrap();
+        let (_, _, _, wal_steps, _) =
+            replay_wal_file(&wal_path, "old_wal", &schema("old_wal"), None).unwrap();
+        assert_eq!(
+            wal_steps.get(&0),
+            Some(&(41, u32::MAX)),
+            "an old-build WAL step must load like the manifest one"
+        );
+
+        let store = CustomTableStore::open(&dir).unwrap();
+        assert_eq!(store.count_rows_fast("old_manifest", false).unwrap(), Some(1));
+        assert_eq!(store.count_rows_fast("old_wal", false).unwrap(), Some(1));
+
+        // The upgraded build re-applies entry 41. Its write steps start at 1025, above the raw
+        // old step 2, so without the mapping both inserts would land a second time.
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 41, || {
+            store.insert_rows("old_manifest", vec![row(1)]).unwrap();
+            store.insert_rows("old_wal", vec![row(1)]).unwrap();
+        });
+        assert_eq!(
+            store.count_rows_fast("old_manifest", false).unwrap(),
+            Some(1),
+            "re-applied entry 41 must not repeat the write recorded in manifest.json"
+        );
+        assert_eq!(
+            store.count_rows_fast("old_wal", false).unwrap(),
+            Some(1),
+            "re-applied entry 41 must not repeat the write still held in the WAL"
+        );
+
+        // The mapped step covers entry 41 only; the next entry still applies.
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 42, || {
+            store.insert_rows("old_wal", vec![row(2)]).unwrap();
+        });
+        assert_eq!(store.count_rows_fast("old_wal", false).unwrap(), Some(2));
+
+        drop(store);
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
 
 #[cfg(test)]
@@ -104474,4 +109931,1118 @@ fn test_snapshot_export_import_preserves_applied_op_ids_dedup() {
     drop(dst_c);
     drop(dst_d);
     let _ = fs::remove_dir_all(&dir);
+}
+
+/// Tests for the worker-cap override, segment read-ahead hints, prefix-LIKE `Or` fusion and the
+/// dense-SUM contiguous-run path. Every switch used here is thread-local, so these tests do not
+/// affect other tests running in parallel.
+#[cfg(test)]
+mod scan_perf_tests {
+    use super::*;
+
+    fn tdir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "trajectdb_ct_perf_{tag}_{}_{}",
+            std::process::id(),
+            now_unix_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// Deterministic 64-bit LCG stream (random enough to give column blocks well over 4 KiB).
+    fn lcg(seed: u64, n: usize) -> Vec<u64> {
+        let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+        (0..n)
+            .map(|_| {
+                x = x
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                x
+            })
+            .collect()
+    }
+
+    /// NULL bitmap (bit set = NULL) with every `every`-th row NULL.
+    fn every_nth_null(n: usize, every: usize) -> Option<Vec<u8>> {
+        let mut bm = vec![0u8; n.div_ceil(8)];
+        for r in (0..n).step_by(every) {
+            bm[r >> 3] |= 1 << (r & 7);
+        }
+        Some(bm)
+    }
+
+    /// Table `name` with `segs` segments of `rows` rows: `ok` Int64 row id (sorted, no NULLs),
+    /// `k` Int64 join key (heavy duplicates, NULL every 97th row), `f` Int64 random filter column,
+    /// `v` Float64 random payload (NULL every 89th row).
+    fn build_kfv(store: &CustomTableStore, name: &str, segs: usize, rows: usize) {
+        store
+            .create_table(
+                CustomTableSchema::new(
+                    name,
+                    vec![
+                        CustomColDef::new("ok", CustomColType::Int64),
+                        CustomColDef::new("k", CustomColType::Int64),
+                        CustomColDef::new("f", CustomColType::Int64),
+                        CustomColDef::new("v", CustomColType::Float64),
+                    ],
+                    CustomTableEngine::MergeTree,
+                    vec!["ok".into()],
+                ),
+                false,
+            )
+            .unwrap();
+        for s in 0..segs {
+            let base = (s * rows) as i64;
+            let r = lcg(s as u64 + 1, rows * 3);
+            let ok: Vec<i64> = (0..rows as i64).map(|i| base + i).collect();
+            let k: Vec<i64> = (0..rows).map(|i| (r[i] % 5_000) as i64).collect();
+            let f: Vec<i64> = (0..rows).map(|i| r[rows + i] as i64).collect();
+            let v: Vec<f64> = (0..rows).map(|i| (r[2 * rows + i] >> 11) as f64 * 1.0e-3).collect();
+            store
+                .ingest_columnar_segment_no_wal(
+                    name,
+                    rows,
+                    vec![
+                        ("ok".into(), BulkColumnInput::Int64 { values: ok, null_bm: None }),
+                        ("k".into(), BulkColumnInput::Int64 { values: k, null_bm: every_nth_null(rows, 97) }),
+                        ("f".into(), BulkColumnInput::Int64 { values: f, null_bm: None }),
+                        ("v".into(), BulkColumnInput::Float64 { values: v, null_bm: every_nth_null(rows, 89) }),
+                    ],
+                )
+                .unwrap();
+        }
+    }
+
+    /// Appends two edge-case segments to a [`build_kfv`] table, with `ok` starting at `first_ok`:
+    /// 3,000 rows whose join key `k` is NULL in every row, then a single-row segment.
+    fn add_edge_segments(store: &CustomTableStore, name: &str, first_ok: i64) {
+        let n = 3_000usize;
+        let r = lcg(9_999, n * 2);
+        store
+            .ingest_columnar_segment_no_wal(
+                name,
+                n,
+                vec![
+                    ("ok".into(), BulkColumnInput::Int64 { values: (0..n as i64).map(|i| first_ok + i).collect(), null_bm: None }),
+                    ("k".into(), BulkColumnInput::Int64 { values: vec![0; n], null_bm: Some(vec![0xFF; n.div_ceil(8)]) }),
+                    ("f".into(), BulkColumnInput::Int64 { values: (0..n).map(|i| r[i] as i64).collect(), null_bm: None }),
+                    ("v".into(), BulkColumnInput::Float64 { values: (0..n).map(|i| (r[n + i] >> 11) as f64 * 1.0e-3).collect(), null_bm: None }),
+                ],
+            )
+            .unwrap();
+        store
+            .ingest_columnar_segment_no_wal(
+                name,
+                1,
+                vec![
+                    ("ok".into(), BulkColumnInput::Int64 { values: vec![first_ok + n as i64], null_bm: None }),
+                    ("k".into(), BulkColumnInput::Int64 { values: vec![42], null_bm: None }),
+                    ("f".into(), BulkColumnInput::Int64 { values: vec![7], null_bm: None }),
+                    ("v".into(), BulkColumnInput::Float64 { values: vec![1.5], null_bm: None }),
+                ],
+            )
+            .unwrap();
+    }
+
+    /// Join-tile scan of `(k, v)`: sorted `(k, v bits)` pairs for non-NULL keys (NULL `v` maps to
+    /// `u64::MAX`) plus the number of NULL-key rows. Sorting removes worker scheduling order.
+    fn scan_kv(
+        store: &CustomTableStore,
+        name: &str,
+        preds: &[CtColPred],
+        segs: Option<&[usize]>,
+    ) -> (Vec<(i64, u64)>, usize) {
+        let acc = Mutex::new((Vec::<(i64, u64)>::new(), 0usize));
+        let cb = |b: CtJoinTileBatch<'_>| -> Result<()> {
+            let mut local = Vec::with_capacity(b.row_count);
+            let mut nulls = 0usize;
+            for r in 0..b.row_count {
+                match b.cols[0].i64_at(r) {
+                    Some(k) => local.push((k, b.cols[1].f64_at(r).map_or(u64::MAX, f64::to_bits))),
+                    None => nulls += 1,
+                }
+            }
+            let mut g = acc.lock().unwrap();
+            g.0.extend(local);
+            g.1 += nulls;
+            Ok(())
+        };
+        let ok = match segs {
+            Some(s) => store
+                .scan_segment_tiles_for_join_segs(name, false, preds, &["k", "v"], s, cb)
+                .unwrap(),
+            None => store
+                .scan_segment_tiles_for_join(name, false, preds, &["k", "v"], cb)
+                .unwrap(),
+        };
+        assert!(ok, "join-tile scan of '{name}' fell back");
+        let (mut pairs, nulls) = acc.into_inner().unwrap();
+        pairs.sort_unstable();
+        (pairs, nulls)
+    }
+
+    fn col_id(store: &CustomTableStore, table: &str, col: &str) -> u32 {
+        let snap = store.tables.get(table).unwrap();
+        snap.schema
+            .columns
+            .iter()
+            .find(|c| c.name == col)
+            .unwrap()
+            .col_id
+    }
+
+    // ---------------------------------------------------------------- worker cap (q02q07 P0)
+
+    #[test]
+    fn ct_worker_override_parse_and_clamp() {
+        assert_eq!(parse_ct_worker_override(None), None);
+        assert_eq!(parse_ct_worker_override(Some("")), None);
+        assert_eq!(parse_ct_worker_override(Some("   ")), None);
+        assert_eq!(parse_ct_worker_override(Some("0")), None);
+        assert_eq!(parse_ct_worker_override(Some("abc")), None);
+        assert_eq!(parse_ct_worker_override(Some("-3")), None);
+        assert_eq!(parse_ct_worker_override(Some("1")), Some(1));
+        assert_eq!(parse_ct_worker_override(Some(" 16 ")), Some(16));
+        assert_eq!(parse_ct_worker_override(Some("33")), Some(CT_MAX_WORKERS));
+        assert_eq!(parse_ct_worker_override(Some("1000000")), Some(CT_MAX_WORKERS));
+        // The test hook clamps the same way. It applies to this thread and to pool tasks this
+        // thread starts, not to other tests.
+        with_ct_worker_cap_for_test(1, || assert_eq!(ct_worker_count(), 1));
+        with_ct_worker_cap_for_test(0, || assert_eq!(ct_worker_count(), 1));
+        with_ct_worker_cap_for_test(99, || assert_eq!(ct_worker_count(), CT_MAX_WORKERS));
+        let d = ct_worker_count();
+        assert!((1..=CT_MAX_WORKERS).contains(&d));
+        assert_eq!(unpack_join_scan_fanout(pack_join_scan_fanout(2, 16, 9)), (2, 16, 9));
+    }
+
+    #[test]
+    fn copart_join_agg_float_sum_bit_identical_at_cap_1_and_cap_n() {
+        let dir = tdir("cap_equiv");
+        let store = CustomTableStore::open(&dir).unwrap();
+        build_kfv(&store, "fact", 6, 9_000);
+        // Semi-join keys include duplicates of nothing special and a key that never occurs.
+        let keys: Vec<i64> = (0..5_000).step_by(3).chain([999_999]).collect();
+        let semi = ct_bitset_int_from_keys("k".into(), &keys, 10_000_000).unwrap();
+        let n_segs = store.tables.get("fact").unwrap().segments.len();
+        // Shards: one per segment plus an empty shard.
+        let mut shards: Vec<Vec<usize>> = (0..n_segs).map(|i| vec![i]).collect();
+        shards.insert(2, Vec::new());
+        let run = |cap: usize| {
+            with_ct_worker_cap_for_test(cap, || {
+                let mut total: BTreeMap<i64, f64> = BTreeMap::new();
+                let mut null_key_rows = 0usize;
+                for shard in &shards {
+                    // Per shard: SUM(v) per key in stream order (shard scans use one worker).
+                    let part = Mutex::new((BTreeMap::<i64, f64>::new(), 0usize));
+                    let ok = store
+                        .scan_segment_tiles_for_join_segs(
+                            "fact",
+                            false,
+                            std::slice::from_ref(&semi),
+                            &["k", "v"],
+                            shard,
+                            |b| {
+                                let mut g = part.lock().unwrap();
+                                for r in 0..b.row_count {
+                                    match (b.cols[0].i64_at(r), b.cols[1].f64_at(r)) {
+                                        (Some(k), Some(v)) => *g.0.entry(k).or_insert(0.0) += v,
+                                        (None, _) => g.1 += 1,
+                                        _ => {}
+                                    }
+                                }
+                                Ok(())
+                            },
+                        )
+                        .unwrap();
+                    assert!(ok);
+                    let (m, n) = part.into_inner().unwrap();
+                    null_key_rows += n;
+                    // Merge in shard order.
+                    for (k, v) in m {
+                        *total.entry(k).or_insert(0.0) += v;
+                    }
+                }
+                let bits: Vec<(i64, u64)> = total.into_iter().map(|(k, v)| (k, v.to_bits())).collect();
+                (bits, null_key_rows)
+            })
+        };
+        let one = run(1);
+        let many = run(8);
+        assert!(!one.0.is_empty());
+        assert_eq!(one.1, 0, "a semi-join bitset never matches a NULL key");
+        assert_eq!(one, many, "copart join-agg must not depend on the worker cap");
+        drop(store);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn select_ct_worker_cap_keeps_default_under_replicated_apply() {
+        // No override: the default, whatever the apply state.
+        assert_eq!(select_ct_worker_cap(12, None, false), 12);
+        assert_eq!(select_ct_worker_cap(12, None, true), 12);
+        // An override wins outside apply, below or above the default.
+        assert_eq!(select_ct_worker_cap(12, Some(4), false), 4);
+        assert_eq!(select_ct_worker_cap(4, Some(16), false), 16);
+        assert_eq!(select_ct_worker_cap(1, Some(1), false), 1);
+        // While a replicated entry is applied the default is kept.
+        assert_eq!(select_ct_worker_cap(12, Some(4), true), 12);
+        assert_eq!(select_ct_worker_cap(4, Some(16), true), 4);
+    }
+
+    #[test]
+    fn pinned_worker_cap_reaches_pool_threads_and_is_restored() {
+        let default_here = ct_worker_count();
+        let seen = with_ct_worker_cap_for_test(3, || {
+            crate::query::morsel::run_scoped_map(8, 64, |_| {
+                // Nested dispatch on a pool thread runs inline and must see the same cap.
+                let nested = crate::query::morsel::run_scoped_map(4, 4, |_| ct_worker_count());
+                (ct_worker_count(), nested)
+            })
+        });
+        assert_eq!(seen.len(), 64);
+        for (cap, nested) in seen {
+            assert_eq!(cap, 3);
+            assert_eq!(nested, vec![3; 4]);
+        }
+        // Outside the hook nothing stays pinned, on this thread or on pool threads.
+        assert_eq!(ct_worker_count(), default_here);
+        let after = crate::query::morsel::run_scoped_map(8, 64, |_| ct_worker_count());
+        assert!(after.iter().all(|&c| c == default_here), "{after:?}");
+        // The pin is restored when the closure unwinds too.
+        let r = std::panic::catch_unwind(|| {
+            with_ct_worker_cap_for_test(2, || -> usize { panic!("unwind test") })
+        });
+        assert!(r.is_err());
+        assert_eq!(ct_worker_count(), default_here);
+        assert_eq!(ct_worker_cap_to_pin(), None, "no override and no test cap: nothing to pin");
+        with_ct_worker_cap_for_test(5, || assert_eq!(ct_worker_cap_to_pin(), Some(5)));
+    }
+
+    #[test]
+    fn join_scan_results_independent_of_worker_cap_when_fan_out_changes() {
+        let dir = tdir("cap_fanout");
+        let store = CustomTableStore::open(&dir).unwrap();
+        // One segment of 4 tiles: Mode 3 splits it across `min(cap, 4)` workers.
+        build_kfv(&store, "one", 1, 100_000);
+        // Four segments of 2 tiles: Mode 3 at cap 1, Mode 1 at cap 2, Mode 2 at cap 8.
+        build_kfv(&store, "four", 4, 40_000);
+        // No filter (NULL keys included), late materialization keeping about half the rows, and a
+        // range on the sort key that prunes a segment of "four" and tiles of "one".
+        let pred_sets: [Vec<CtColPred>; 3] = [
+            Vec::new(),
+            vec![CtColPred::GteNum("f".into(), 0.0)],
+            vec![CtColPred::GteNum("ok".into(), 50_000.0)],
+        ];
+        let plans: [(&str, &[(usize, u8)]); 2] = [
+            ("one", &[(1, 3), (8, 3)]),
+            ("four", &[(1, 3), (2, 1), (8, 2)]),
+        ];
+        for (tbl, caps) in plans {
+            for preds in &pred_sets {
+                #[allow(clippy::type_complexity)]
+                let mut results: Vec<(usize, (Vec<(i64, u64)>, usize))> = Vec::new();
+                for &(cap, want_mode) in caps {
+                    let got = with_ct_worker_cap_for_test(cap, || scan_kv(&store, tbl, preds, None));
+                    // The cap really reached the scan, so the fan-out differs between runs.
+                    let (mode, max_workers, _) = store.last_join_scan_fanout(tbl).unwrap();
+                    assert_eq!((mode, max_workers), (want_mode, cap), "{tbl} {preds:?} cap {cap}");
+                    results.push((cap, got));
+                }
+                for (cap, got) in &results[1..] {
+                    assert_eq!(got, &results[0].1, "{tbl} {preds:?}: cap {cap} differs from cap 1");
+                }
+            }
+        }
+        // An aggregate that merges per-worker partials. Integer results are exact in any merge
+        // order, so they must agree across caps, and with the scan when the fast path answers.
+        let aggs = vec![CustomFastAgg::CountStar, CustomFastAgg::SumCol("k".into())];
+        let (pairs, nulls) = scan_kv(&store, "one", &[], None);
+        let want_count = (pairs.len() + nulls) as f64;
+        let want_sum = pairs.iter().map(|&(k, _)| k).sum::<i64>() as f64;
+        let agg_at = |cap: usize| {
+            with_ct_worker_cap_for_test(cap, || {
+                store
+                    .aggregate_columnar_fast_multi("one", false, &[], &[], &aggs)
+                    .unwrap()
+            })
+        };
+        let a1 = agg_at(1);
+        let a8 = agg_at(8);
+        assert_eq!(a1, a8, "COUNT/SUM must not depend on the worker cap");
+        if let Some(rows) = a1 {
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].1[0].as_f64(), Some(want_count));
+            assert_eq!(rows[0].1[1].as_f64(), Some(want_sum));
+        }
+        drop(store);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // ---------------------------------------------------------------- read-ahead (q22/q18/q02q07 P1)
+
+    #[test]
+    fn plan_willneed_ranges_skips_and_budget() {
+        let dir = tdir("ra_plan");
+        let store = CustomTableStore::open(&dir).unwrap();
+        build_kfv(&store, "pl", 3, 20_000);
+        let (k_cid, f_cid, v_cid) = (
+            col_id(&store, "pl", "k"),
+            col_id(&store, "pl", "f"),
+            col_id(&store, "pl", "v"),
+        );
+        store.clear_block_cache();
+        let snap = store.tables.get("pl").unwrap();
+        let schema = &snap.schema;
+        let segs: Vec<&CtsegMeta> = snap.segments.iter().collect();
+        assert_eq!(segs.len(), 3);
+        let bc: &CtBlockCache = &store.block_cache;
+        let cids = [f_cid, v_cid];
+
+        // (a) No segments, no ranges.
+        assert!(plan_willneed_ranges(&[], &cids, schema, None, Some(bc), u64::MAX).is_empty());
+
+        let full = plan_willneed_ranges(&segs, &cids, schema, None, Some(bc), u64::MAX);
+        // Both random columns are well over 4 KiB in every segment, in segment then column order.
+        assert_eq!(full.len(), 6, "{full:?}");
+        let positions: Vec<usize> = full.iter().map(|&(p, _, _)| p).collect();
+        assert_eq!(positions, vec![0, 0, 1, 1, 2, 2]);
+        for &(p, off, len) in &full {
+            let e_f = &segs[p].cols_by_id[&f_cid];
+            let e_v = &segs[p].cols_by_id[&v_cid];
+            assert!(
+                (off, len) == (e_f.offset, e_f.compressed_len as u64)
+                    || (off, len) == (e_v.offset, e_v.compressed_len as u64)
+            );
+        }
+
+        // (b) A segment with no rows gets nothing.
+        let mut empty_seg = segs[0].clone();
+        empty_seg.row_count = 0;
+        assert!(plan_willneed_ranges(&[&empty_seg], &cids, schema, None, Some(bc), u64::MAX).is_empty());
+
+        // (c) A column the segment does not store is skipped; the rest are still planned.
+        let mut missing_col = segs[0].clone();
+        missing_col.cols_by_id.remove(&v_cid);
+        let p = plan_willneed_ranges(&[&missing_col], &cids, schema, None, Some(bc), u64::MAX);
+        assert_eq!(p.len(), 1);
+        assert_eq!(p[0].1, segs[0].cols_by_id[&f_cid].offset);
+        assert!(plan_willneed_ranges(&[segs[0]], &[4_000_000], schema, None, Some(bc), u64::MAX).is_empty());
+
+        // (e) Budget truncates deterministically in segment order.
+        let seg0_bytes: u64 = full.iter().filter(|r| r.0 == 0).map(|r| r.2).sum();
+        let cut = plan_willneed_ranges(&segs, &cids, schema, None, Some(bc), seg0_bytes);
+        assert_eq!(cut, full[..2].to_vec());
+        let cut2 = plan_willneed_ranges(&segs, &cids, schema, None, Some(bc), seg0_bytes + full[2].2 - 1);
+        assert_eq!(cut2, full[..2].to_vec());
+        assert!(plan_willneed_ranges(&segs, &cids, schema, None, Some(bc), 0).is_empty());
+
+        // (f) Planning only the phase-1 column plans only that column.
+        let p1 = plan_willneed_ranges(&segs, &[k_cid], schema, None, Some(bc), u64::MAX);
+        for &(p, off, _) in &p1 {
+            assert_eq!(off, segs[p].cols_by_id[&k_cid].offset);
+        }
+
+        // (g) Remote and TDE segments get nothing.
+        let mut remote = segs[0].clone();
+        let mem: Arc<dyn ObjectStore> = Arc::new(crate::storage::object_store::InMemoryObjectStore::new());
+        remote.source = CtsegSource::Remote {
+            store: mem,
+            object_key: "seg".into(),
+        };
+        assert!(plan_willneed_ranges(&[&remote], &cids, schema, None, Some(bc), u64::MAX).is_empty());
+        let mut tde = segs[0].clone();
+        tde.tde_encrypted = true;
+        assert!(plan_willneed_ranges(&[&tde], &cids, schema, None, Some(bc), u64::MAX).is_empty());
+
+        // Static sparse tile candidates are never hinted as whole blocks.
+        let sparse_like = CtsegColEntry {
+            col_id: 4_000_001,
+            col_name: "s".into(),
+            col_type: CustomColType::String,
+            zone_map: None,
+            non_null_count: 0,
+            offset: 0,
+            compressed_len: 20_000,
+            uncompressed_len: 19_999,
+            block_crc32c: 0,
+        };
+        assert!(is_static_sparse_tile_candidate(schema, &sparse_like));
+        let mut not_raw = sparse_like.clone();
+        not_raw.uncompressed_len = 40_000;
+        assert!(!is_static_sparse_tile_candidate(schema, &not_raw));
+        let mut small = sparse_like.clone();
+        small.compressed_len = 10_000;
+        small.uncompressed_len = 9_999;
+        assert!(!is_static_sparse_tile_candidate(schema, &small));
+        let mut numeric = sparse_like.clone();
+        numeric.col_type = CustomColType::Int64;
+        assert!(!is_static_sparse_tile_candidate(schema, &numeric));
+        let mut with_sparse = segs[0].clone();
+        if let Some(e) = with_sparse.cols_by_id.get_mut(&v_cid) {
+            e.col_type = CustomColType::String;
+            e.compressed_len = 20_000;
+            e.uncompressed_len = 19_999;
+        }
+        let p = plan_willneed_ranges(&[&with_sparse], &cids, schema, None, Some(bc), u64::MAX);
+        assert_eq!(p.len(), 1, "the sparse-candidate column must be skipped");
+
+        // (d) A block-cache hit is skipped, and the probe changes no cache statistics.
+        bc.insert(&schema.name, segs[0].seg_id, v_cid, Arc::new(vec![1u8; 16]));
+        let stats_before = store.block_cache_stats();
+        let hit_plan = plan_willneed_ranges(&segs, &cids, schema, None, Some(bc), u64::MAX);
+        assert_eq!(store.block_cache_stats().0, stats_before.0, "contains() must not count hits");
+        assert_eq!(store.block_cache_stats().1, stats_before.1, "contains() must not count misses");
+        assert_eq!(hit_plan.len(), 5);
+        assert!(!hit_plan
+            .iter()
+            .any(|&(p, off, _)| p == 0 && off == segs[0].cols_by_id[&v_cid].offset));
+        drop(snap);
+        drop(store);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lookahead_hints_respect_pgm_window_distance_and_budget() {
+        let dir = tdir("ra_lookahead");
+        let store = CustomTableStore::open(&dir).unwrap();
+        build_kfv(&store, "la", 3, 20_000);
+        let (ok_cid, v_cid) = (col_id(&store, "la", "ok"), col_id(&store, "la", "v"));
+        store.clear_block_cache();
+        let snap = store.tables.get("la").unwrap();
+        let schema = &snap.schema;
+        let bc: &CtBlockCache = &store.block_cache;
+        let segs: Vec<&CtsegMeta> = snap.segments.iter().collect();
+        let no_preds: Vec<CtColPred> = Vec::new();
+        let full_plan = compile_ct_pred_plan(schema, &no_preds).unwrap();
+        let cids = [v_cid];
+
+        // Distance 2: claiming segment 0 hints segment 2; claiming 1 or 2 hints nothing more.
+        let opens = AtomicU64::new(0);
+        let hinted = AtomicU64::new(0);
+        let la = SegLookaheadHints::new(&segs, &cids, 2, Some(bc));
+        la.on_claim(0, schema, &full_plan, None, Some(bc), &opens, &hinted);
+        assert_eq!((opens.load(AtomicOrdering::Relaxed), hinted.load(AtomicOrdering::Relaxed)), (1, 1));
+        la.on_claim(1, schema, &full_plan, None, Some(bc), &opens, &hinted);
+        la.on_claim(2, schema, &full_plan, None, Some(bc), &opens, &hinted);
+        assert_eq!(opens.load(AtomicOrdering::Relaxed), 1);
+
+        // A zero budget hints nothing.
+        let la0 = SegLookaheadHints::new(&segs, &cids, 1, Some(bc));
+        la0.budget_left.store(0, AtomicOrdering::Relaxed);
+        la0.on_claim(0, schema, &full_plan, None, Some(bc), &opens, &hinted);
+        assert_eq!(opens.load(AtomicOrdering::Relaxed), 1);
+
+        // PGM: give a copy of segment 2 a PGM index on its sorted `ok` column.
+        let mut pseg = segs[2].clone();
+        let (mn, mx) = match pseg.cols_by_id[&ok_cid].zone_map {
+            Some(ZoneMapRange::Int { min, max }) => (min, max),
+            _ => panic!("expected an Int zone map on `ok`"),
+        };
+        let ok_vals: Vec<i64> = (mn..=mx).collect();
+        assert_eq!(ok_vals.len() as u64, pseg.row_count);
+        pseg.pgm_index = Some(CtsegPgmIndex {
+            col_id: ok_cid,
+            index: Arc::new(PgmIndex::build(&ok_vals, CTSEG_PGM_EPSILON)),
+        });
+        let psegs: Vec<&CtsegMeta> = vec![segs[0], segs[1], &pseg];
+        let window_preds = vec![CtColPred::GteNum("ok".into(), (mn + (mx - mn) / 2) as f64)];
+        let window_plan = compile_ct_pred_plan(schema, &window_preds).unwrap();
+        assert!(matches!(
+            resolve_pgm_row_window(&pseg, schema, &window_plan),
+            PgmWindowOutcome::Window(..)
+        ));
+        let empty_preds = vec![
+            CtColPred::GteNum("ok".into(), (mx + 10) as f64),
+            CtColPred::LteNum("ok".into(), (mn - 10) as f64),
+        ];
+        let empty_plan = compile_ct_pred_plan(schema, &empty_preds).unwrap();
+        assert!(matches!(
+            resolve_pgm_row_window(&pseg, schema, &empty_plan),
+            PgmWindowOutcome::Empty
+        ));
+        let opens_p = AtomicU64::new(0);
+        let hinted_p = AtomicU64::new(0);
+        // An `Empty` segment and a partial `Window` are not hinted.
+        SegLookaheadHints::new(&psegs, &cids, 2, Some(bc))
+            .on_claim(0, schema, &empty_plan, None, Some(bc), &opens_p, &hinted_p);
+        SegLookaheadHints::new(&psegs, &cids, 2, Some(bc))
+            .on_claim(0, schema, &window_plan, None, Some(bc), &opens_p, &hinted_p);
+        assert_eq!(opens_p.load(AtomicOrdering::Relaxed), 0);
+        // A `Full` window is.
+        SegLookaheadHints::new(&psegs, &cids, 2, Some(bc))
+            .on_claim(0, schema, &full_plan, None, Some(bc), &opens_p, &hinted_p);
+        assert_eq!(opens_p.load(AtomicOrdering::Relaxed), 1);
+        drop(snap);
+        drop(store);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn phase2_hint_only_on_phase1_cache_miss_and_zero_opens_when_hot() {
+        let dir = tdir("ra_p2");
+        let store = CustomTableStore::open(&dir).unwrap();
+        build_kfv(&store, "p2", 2, 20_000);
+        let (f_cid, v_cid) = (col_id(&store, "p2", "f"), col_id(&store, "p2", "v"));
+        store.clear_block_cache();
+        let snap = store.tables.get("p2").unwrap();
+        let schema = &snap.schema;
+        let bc: &CtBlockCache = &store.block_cache;
+        let seg = &snap.segments[1];
+        let rc = seg.row_count as usize;
+        let hinted = AtomicU64::new(0);
+
+        // Cold: phase 1 misses the cache, so the file is opened and phase 2 is hinted once.
+        let mut file_opt: Option<CtsegReader> = None;
+        let mut out: HashMap<u32, Arc<Vec<u8>>> = HashMap::new();
+        let missed = read_ctseg_raw_blocks_selective_lazy_with_hint(
+            &mut file_opt, seg, &[f_cid], None, rc, &mut out, schema, None, Some(bc), &[v_cid], Some(&hinted),
+        )
+        .unwrap();
+        assert!(missed);
+        assert!(file_opt.is_some());
+        assert_eq!(hinted.load(AtomicOrdering::Relaxed), 1);
+
+        // Hot: phase 1 hits the cache, so nothing is opened and no phase-2 hint is issued.
+        let mut file_opt2: Option<CtsegReader> = None;
+        let mut out2: HashMap<u32, Arc<Vec<u8>>> = HashMap::new();
+        let missed2 = read_ctseg_raw_blocks_selective_lazy_with_hint(
+            &mut file_opt2, seg, &[f_cid], None, rc, &mut out2, schema, None, Some(bc), &[v_cid], Some(&hinted),
+        )
+        .unwrap();
+        assert!(!missed2);
+        assert!(file_opt2.is_none());
+        assert_eq!(hinted.load(AtomicOrdering::Relaxed), 1);
+        assert_eq!(out[&f_cid], out2[&f_cid], "same bytes with and without the hint");
+
+        // The plain wrapper reads the same bytes as the hinting variant.
+        let mut file_opt3: Option<CtsegReader> = None;
+        let mut out3: HashMap<u32, Arc<Vec<u8>>> = HashMap::new();
+        store.clear_block_cache();
+        read_ctseg_raw_blocks_selective_lazy(
+            &mut file_opt3, seg, &[f_cid, v_cid], None, rc, &mut out3, schema, None, Some(bc),
+        )
+        .unwrap();
+        assert_eq!(out3[&f_cid], out[&f_cid]);
+        drop(snap);
+        drop(store);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn phase2_hint_gate_opens_after_warmup_and_closes_when_phase1_prunes() {
+        let g = Phase2HintGate::new();
+        assert!(!g.is_open());
+        for _ in 0..7 {
+            g.record(true);
+        }
+        assert!(!g.is_open(), "needs evidence from 8 segments first");
+        g.record(true);
+        assert!(g.is_open());
+        g.record(false); // 8 of 9 kept: 64 >= 63
+        assert!(g.is_open());
+        g.record(false); // 8 of 10 kept: 64 < 70
+        assert!(!g.is_open());
+        // A scan where phase 1 empties most segments never opens the gate.
+        let g2 = Phase2HintGate::new();
+        for i in 0..64 {
+            g2.record(i % 4 == 0);
+        }
+        assert!(!g2.is_open());
+    }
+
+    #[test]
+    fn join_scan_read_ahead_keeps_results_in_mode1_mode2_and_mode3() {
+        let dir = tdir("ra_equiv");
+        let store = CustomTableStore::open(&dir).unwrap();
+        build_kfv(&store, "m1", 70, 2_000);
+        build_kfv(&store, "m2", 4, 20_000);
+        // Edge segments: all join keys NULL, and a single row. (A zero-row segment cannot exist:
+        // ingest rejects `row_count == 0` and deletes rewrite the table.)
+        add_edge_segments(&store, "m1", 70 * 2_000);
+        add_edge_segments(&store, "m2", 4 * 20_000);
+        let pred_sets: [Vec<CtColPred>; 5] = [
+            // No filter: every row, NULL keys included.
+            Vec::new(),
+            // Late materialization keeping about half the rows of every segment.
+            vec![CtColPred::GteNum("f".into(), 0.0)],
+            // Passes every zone map but selects no row (phase 1 keeps nothing).
+            vec![CtColPred::EqNum("f".into(), 12_345.0)],
+            // Keeps every row through phase 1.
+            vec![CtColPred::GteNum("f".into(), i64::MIN as f64)],
+            // Range on the sort key.
+            vec![CtColPred::GteNum("ok".into(), 1_000.0)],
+        ];
+        for (tbl, cap, want_mode) in [("m1", 8usize, 1u8), ("m2", 8, 2)] {
+            for preds in &pred_sets {
+                let cold = |hints: bool| {
+                    store.clear_block_cache();
+                    with_ct_worker_cap_for_test(cap, || {
+                        if hints {
+                            scan_kv(&store, tbl, preds, None)
+                        } else {
+                            with_willneed_hints_disabled_for_test(|| scan_kv(&store, tbl, preds, None))
+                        }
+                    })
+                };
+                let on = cold(true);
+                let off = cold(false);
+                assert_eq!(on, off, "{tbl} {preds:?}: hints must not change results");
+                let (opens_before, _) = store.io_hint_stats(tbl).unwrap();
+                let hot = with_ct_worker_cap_for_test(cap, || scan_kv(&store, tbl, preds, None));
+                assert_eq!(hot, on, "{tbl} {preds:?}: hot result differs");
+                let (opens_after, _) = store.io_hint_stats(tbl).unwrap();
+                assert_eq!(opens_before, opens_after, "{tbl} {preds:?}: a hot scan opened files for hints");
+                // Per-segment (Mode 3) scans give the same multiset.
+                let n = store.tables.get(tbl).unwrap().segments.len();
+                let mut per_seg: (Vec<(i64, u64)>, usize) = (Vec::new(), 0);
+                store.clear_block_cache();
+                for i in 0..n {
+                    let (p, nn) = scan_kv(&store, tbl, preds, Some(&[i][..]));
+                    per_seg.0.extend(p);
+                    per_seg.1 += nn;
+                }
+                per_seg.0.sort_unstable();
+                assert_eq!(per_seg, on, "{tbl} {preds:?}: per-segment scans differ");
+                // An empty segment list streams nothing, with or without hints.
+                let none: &[usize] = &[];
+                assert_eq!(scan_kv(&store, tbl, preds, Some(none)), (Vec::new(), 0));
+                assert_eq!(
+                    with_willneed_hints_disabled_for_test(|| scan_kv(&store, tbl, preds, Some(none))),
+                    (Vec::new(), 0)
+                );
+            }
+            store.clear_block_cache();
+            let _ = with_ct_worker_cap_for_test(cap, || scan_kv(&store, tbl, &[], None));
+            assert_eq!(store.last_join_scan_fanout(tbl).unwrap().0, want_mode);
+        }
+        // Mode 1 cold scans did issue look-ahead hints for the 70-segment table, on targets where
+        // the hint does something; elsewhere no file is opened for hints at all.
+        let (opens, ranges) = store.io_hint_stats("m1").unwrap();
+        if crate::storage::kernel_io::willneed_supported() {
+            assert!(opens > 0 && ranges > 0, "expected look-ahead hints, got opens={opens} ranges={ranges}");
+        } else {
+            assert_eq!((opens, ranges), (0, 0), "hints must be skipped where they are a no-op");
+        }
+        let _ = scan_kv(&store, "m1", &[], Some(&[0usize][..]));
+        assert_eq!(store.last_join_scan_fanout("m1").unwrap().0, 3);
+        drop(store);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hints_skipped_under_replicated_apply_with_same_results() {
+        let dir = tdir("ra_apply");
+        let store = CustomTableStore::open(&dir).unwrap();
+        build_kfv(&store, "ap", 40, 2_000);
+        store.clear_block_cache();
+        let normal = with_ct_worker_cap_for_test(8, || scan_kv(&store, "ap", &[], None));
+        let (opens0, ranges0) = store.io_hint_stats("ap").unwrap();
+        store.clear_block_cache();
+        let applied = crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 7, || {
+            with_ct_worker_cap_for_test(8, || scan_kv(&store, "ap", &[], None))
+        });
+        assert_eq!(normal, applied);
+        assert_eq!(store.io_hint_stats("ap").unwrap(), (opens0, ranges0), "no hints during apply");
+        drop(store);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // ---------------------------------------------------------------- prefix-LIKE Or fusion (q22 P3)
+
+    fn like(col: &str, pat: &str) -> CtColPred {
+        CtColPred::Like {
+            col: col.into(),
+            pattern: pat.into(),
+            case_insensitive: false,
+            negated: false,
+        }
+    }
+
+    fn or_of(preds: Vec<CtColPred>) -> CtColPred {
+        CtColPred::Or(preds.into_iter().map(|p| vec![p]).collect())
+    }
+
+    fn plan_is_fused(plan: &CompiledCtPlan<'_>) -> bool {
+        plan.or_groups.is_empty()
+            && plan.groups.iter().any(|g| {
+                g.ops.iter().any(|op| {
+                    matches!(op, CompiledPredOp::Like(cl)
+                        if matches!(cl.kind, CompiledLikeKind::MultiPrefixCs { .. }))
+                })
+            })
+    }
+
+    fn phone_schema() -> CustomTableSchema {
+        CustomTableSchema::new(
+            "ph",
+            vec![
+                CustomColDef::new("ok", CustomColType::Int64),
+                CustomColDef::new("phone", CustomColType::String),
+                CustomColDef::new("other", CustomColType::String),
+                CustomColDef::new("bal", CustomColType::Float64),
+            ],
+            CustomTableEngine::MergeTree,
+            vec!["ok".into()],
+        )
+        .with_allow_extra_columns(true)
+    }
+
+    #[test]
+    fn prefix_or_fusion_truth_table_matches_unfused() {
+        let schema = phone_schema();
+        let mut keys: Vec<String> = (0..64).map(|i| format!("{i:02}")).collect();
+        keys.push("13".into()); // duplicate literal
+        let values: [Option<&str>; 14] = [
+            None,
+            Some(""),
+            Some("1"),
+            Some("13"),
+            Some("13-555"),
+            Some("31x"),
+            Some("99-1"),
+            Some("é"),
+            Some("éa"),
+            Some("ab"),
+            Some("abc"),
+            Some("6"),
+            Some("63"),
+            Some("64"),
+        ];
+        let shapes = [
+            // Fusible: same column, same length, k up to 64 with a duplicate.
+            (vec![or_of(keys.iter().map(|k| like("phone", &format!("{k}%"))).collect())], true),
+            (vec![or_of(vec![like("phone", "13%"), like("phone", "31%")])], true),
+            // Non-ASCII literal of the same byte length.
+            (vec![or_of(vec![like("phone", "é%"), like("phone", "ab%")])], true),
+            // Undeclared (extra) column target.
+            (vec![or_of(vec![like("xtra", "13%"), like("xtra", "31%")])], true),
+            // Not fusible.
+            (vec![or_of(vec![like("phone", "13%")])], false),
+            (vec![or_of(vec![like("phone", "13%"), like("phone", "13%")])], false),
+            (vec![or_of(vec![like("phone", "13%"), like("phone", "3%")])], false),
+            (
+                vec![or_of(vec![
+                    like("phone", "13%"),
+                    CtColPred::Like {
+                        col: "phone".into(),
+                        pattern: "31%".into(),
+                        case_insensitive: false,
+                        negated: true,
+                    },
+                ])],
+                false,
+            ),
+            (
+                vec![or_of(vec![
+                    like("phone", "13%"),
+                    CtColPred::Like {
+                        col: "phone".into(),
+                        pattern: "ab%".into(),
+                        case_insensitive: true,
+                        negated: false,
+                    },
+                ])],
+                false,
+            ),
+            (vec![or_of(vec![like("phone", "1_%"), like("phone", "31%")])], false),
+            (vec![or_of(vec![like("phone", "13%"), like("other", "31%")])], false),
+            (
+                vec![CtColPred::Or(vec![
+                    vec![like("phone", "13%"), like("phone", "1%")],
+                    vec![like("phone", "31%")],
+                ])],
+                false,
+            ),
+            // Literals of 3+ ASCII bytes carry a trigram signature: not fused.
+            (vec![or_of(vec![like("phone", "abc%"), like("phone", "abd%")])], false),
+        ];
+        for (preds, want_fused) in &shapes {
+            let fused = compile_ct_pred_plan(&schema, preds).unwrap();
+            let unfused =
+                with_prefix_or_fusion_disabled_for_test(|| compile_ct_pred_plan(&schema, preds).unwrap());
+            assert_eq!(plan_is_fused(&fused), *want_fused, "{preds:?}");
+            assert!(!plan_is_fused(&unfused));
+            for v in &values {
+                for col in ["phone", "xtra", "other"] {
+                    let mut row = CustomRow::new();
+                    row.insert("ok".into(), JsonValue::Int(1));
+                    row.insert(
+                        col.into(),
+                        v.map_or(JsonValue::Null, |s| JsonValue::String(s.to_string())),
+                    );
+                    let sr = StoredRow {
+                        write_seq: 1,
+                        data: Arc::new(row),
+                    };
+                    assert_eq!(
+                        memtable_row_matches_plan(&sr, &schema, &fused),
+                        memtable_row_matches_plan(&sr, &schema, &unfused),
+                        "{preds:?} on {col}={v:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn prefix_or_fusion_scan_and_aggregate_results_unchanged() {
+        let dir = tdir("prefix_or");
+        let store = CustomTableStore::open(&dir).unwrap();
+        store.create_table(phone_schema(), false).unwrap();
+        let rows = 40_000usize;
+        for s in 0..3usize {
+            let r = lcg(100 + s as u64, rows);
+            let ok: Vec<i64> = (0..rows as i64).map(|i| (s * rows) as i64 + i).collect();
+            let phone: Vec<String> = (0..rows)
+                .map(|i| match i % 50 {
+                    0 => String::new(),
+                    1 => "1".into(),
+                    2 => "13".into(),
+                    _ => format!("{:02}-{}", r[i] % 40, r[i] % 10_000),
+                })
+                .collect();
+            let other: Vec<String> = (0..rows).map(|i| format!("{}", r[i] % 7)).collect();
+            // Whole numbers, so SUM is exact in any order and the comparison is bit-exact even if
+            // the fused plan picks a different aggregation kernel.
+            let bal: Vec<f64> = (0..rows).map(|i| (r[i] % 1_000_000) as f64 - 999.0).collect();
+            store
+                .ingest_columnar_segment_no_wal(
+                    "ph",
+                    rows,
+                    vec![
+                        ("ok".into(), BulkColumnInput::Int64 { values: ok, null_bm: None }),
+                        ("phone".into(), BulkColumnInput::Str { values: phone, null_bm: every_nth_null(rows, 37) }),
+                        ("other".into(), BulkColumnInput::Str { values: other, null_bm: None }),
+                        ("bal".into(), BulkColumnInput::Float64 { values: bal, null_bm: None }),
+                    ],
+                )
+                .unwrap();
+        }
+        let codes = ["13", "31", "23", "29", "30", "18", "17", "31"];
+        let preds = vec![
+            or_of(codes.iter().map(|c| like("phone", &format!("{c}%"))).collect()),
+            CtColPred::GtNum("bal".into(), 0.0),
+        ];
+        let scan = || {
+            let acc = Mutex::new(Vec::<(i64, u64)>::new());
+            let ok = store
+                .scan_segment_tiles_for_join("ph", false, &preds, &["ok", "bal"], |b| {
+                    let mut g = acc.lock().unwrap();
+                    for r in 0..b.row_count {
+                        g.push((b.cols[0].i64_at(r).unwrap(), b.cols[1].f64_at(r).unwrap().to_bits()));
+                    }
+                    Ok(())
+                })
+                .unwrap();
+            assert!(ok);
+            let mut v = acc.into_inner().unwrap();
+            v.sort_unstable();
+            let pruned = store.table_disk_stats("ph").unwrap().last_scan_segments_pruned;
+            (v, pruned)
+        };
+        let fused = scan();
+        let unfused = with_prefix_or_fusion_disabled_for_test(scan);
+        assert!(!fused.0.is_empty());
+        assert_eq!(fused, unfused, "rows and pruned-segment count must match");
+
+        let norm = |rows: Vec<(Vec<JsonValue>, Vec<JsonValue>)>| {
+            let mut out: Vec<String> = rows
+                .into_iter()
+                .map(|(k, vals)| {
+                    let vs: Vec<String> = vals
+                        .iter()
+                        .map(|v| match v {
+                            JsonValue::Float(f) => format!("f{}", f.to_bits()),
+                            other => format!("{other:?}"),
+                        })
+                        .collect();
+                    format!("{k:?}|{}", vs.join(","))
+                })
+                .collect();
+            out.sort();
+            out
+        };
+        let aggs = vec![
+            CustomFastAgg::CountStar,
+            CustomFastAgg::SumCol("bal".into()),
+        ];
+        for group in [Vec::<String>::new(), vec!["other".to_string()]] {
+            let run = || {
+                with_ct_worker_cap_for_test(1, || {
+                    store
+                        .aggregate_columnar_fast_multi("ph", false, &preds, &group, &aggs)
+                        .unwrap()
+                })
+            };
+            let a = run();
+            let b = with_prefix_or_fusion_disabled_for_test(run);
+            assert_eq!(a.is_some(), b.is_some());
+            // Ungrouped: when the fast path answers, it must also match the scan above (whole
+            // numbers, so the SUM is exact in any order).
+            if group.is_empty()
+                && let Some(rows) = &a
+            {
+                let want_sum: f64 = fused.0.iter().map(|&(_, bits)| f64::from_bits(bits)).sum();
+                assert_eq!(rows.len(), 1);
+                assert_eq!(rows[0].1[0].as_f64(), Some(fused.0.len() as f64), "COUNT(*)");
+                assert_eq!(rows[0].1[1].as_f64().map(f64::to_bits), Some(want_sum.to_bits()), "SUM(bal)");
+            }
+            if let (Some(a), Some(b)) = (a, b) {
+                assert_eq!(norm(a), norm(b), "GROUP BY {group:?}");
+            }
+        }
+        drop(store);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // ---------------------------------------------------------------- dense SUM run path (Q15-P2)
+
+    #[test]
+    fn dense_sum_contiguous_run_bit_identical_to_row_path() {
+        let dir = tdir("dense_run");
+        let store = CustomTableStore::open(&dir).unwrap();
+        let rows = 70_000usize; // 3 tiles per segment, last one partial
+        // "ds": the two segments hold disjoint `d` ranges, so most ranges keep one segment and take
+        // a single-segment path. "ds_same": both segments hold `d` 0..70_000 (duplicate sort keys
+        // across segments), so every non-empty range keeps two segments and reaches the
+        // multi-segment dense-SUM kernel, which needs at least two active segments.
+        for (tbl, shared_d) in [("ds", false), ("ds_same", true)] {
+            store
+                .create_table(
+                    CustomTableSchema::new(
+                        tbl,
+                        vec![
+                            CustomColDef::new("d", CustomColType::Int64),
+                            CustomColDef::new("g", CustomColType::Int64),
+                            CustomColDef::new("a", CustomColType::Float64),
+                            CustomColDef::new("b", CustomColType::Float64),
+                        ],
+                        CustomTableEngine::MergeTree,
+                        vec!["d".into()],
+                    ),
+                    false,
+                )
+                .unwrap();
+            for s in 0..2usize {
+                let base = if shared_d { 0 } else { (s * rows) as i64 };
+                let r = lcg(500 + s as u64, rows);
+                let d: Vec<i64> = (0..rows as i64).map(|i| base + i).collect();
+                let g: Vec<i64> = (0..rows).map(|i| (r[i] % 200) as i64).collect();
+                let a: Vec<f64> = (0..rows)
+                    .map(|i| match i % 1_000 {
+                        7 => -0.0,
+                        11 => 1.0e300,
+                        13 => 123_456.789_012_345,
+                        _ => (r[i] % 10_000_000) as f64 / 100.0,
+                    })
+                    .collect();
+                let b: Vec<f64> = (0..rows).map(|i| (r[i] % 11) as f64 / 100.0).collect();
+                store
+                    .ingest_columnar_segment_no_wal(
+                        tbl,
+                        rows,
+                        vec![
+                            ("d".into(), BulkColumnInput::Int64 { values: d, null_bm: None }),
+                            ("g".into(), BulkColumnInput::Int64 { values: g, null_bm: every_nth_null(rows, 101) }),
+                            ("a".into(), BulkColumnInput::Float64 { values: a, null_bm: every_nth_null(rows, 53) }),
+                            ("b".into(), BulkColumnInput::Float64 { values: b, null_bm: every_nth_null(rows, 59) }),
+                        ],
+                    )
+                    .unwrap();
+            }
+        }
+        let expr = CtAggExpr::Mul(
+            Box::new(CtAggExpr::Col("a".into())),
+            Box::new(CtAggExpr::Sub(
+                Box::new(CtAggExpr::Const(1.0)),
+                Box::new(CtAggExpr::Col("b".into())),
+            )),
+        );
+        let aggs = vec![CustomFastAgg::SumExpr(expr)];
+        let group = vec!["g".to_string()];
+        let to_bits = |rows: Vec<(Vec<JsonValue>, Vec<JsonValue>)>| {
+            let mut out: Vec<String> = rows
+                .into_iter()
+                .map(|(k, vals)| {
+                    let vs: Vec<String> = vals
+                        .iter()
+                        .map(|v| match v {
+                            JsonValue::Float(f) => format!("f{}", f.to_bits()),
+                            other => format!("{other:?}"),
+                        })
+                        .collect();
+                    format!("{k:?}|{}", vs.join(","))
+                })
+                .collect();
+            out.sort();
+            out
+        };
+        // Unaligned bounds crossing 128-row and 256-row blocks and tile boundaries; a run touching
+        // the first row; a run touching the last row; a range that selects nothing.
+        // Each case is `(lo, hi, fast path must answer, a partial contiguous run must be batched)`.
+        #[allow(clippy::type_complexity)]
+        let cases: [(&str, &[(f64, f64, bool, bool)]); 2] = [
+            (
+                "ds",
+                &[
+                    (1_003.0, 33_001.0, false, false),
+                    (0.0, 129.0, false, false),
+                    (32_700.0, 32_900.0, false, false),
+                    (100_000.0, 139_999.0, false, false),
+                    // Spans both segments: a 1-row run in segment 0, a 2-row run in segment 1.
+                    (65_535.0, 70_001.0, true, true),
+                    (500_000.0, 600_000.0, false, false),
+                ],
+            ),
+            (
+                "ds_same",
+                &[
+                    (1_003.0, 33_001.0, true, true),
+                    (0.0, 129.0, true, true),
+                    (32_700.0, 32_900.0, true, true),
+                    (65_535.0, 69_999.0, true, true),
+                    (31_000.0, 66_000.0, true, true),
+                    // Whole segments: the predicate holds for every row, so no partial run.
+                    (0.0, 69_999.0, true, false),
+                    (500_000.0, 600_000.0, false, false),
+                ],
+            ),
+        ];
+        for (tbl, ranges) in cases {
+            for &(lo, hi, want_some, want_partial) in ranges {
+                let preds = vec![
+                    CtColPred::GteNum("d".into(), lo),
+                    CtColPred::LteNum("d".into(), hi),
+                ];
+                let run = || {
+                    with_ct_worker_cap_for_test(1, || {
+                        store
+                            .aggregate_columnar_fast_multi(tbl, false, &preds, &group, &aggs)
+                            .unwrap()
+                    })
+                };
+                let ctx = format!("{tbl} range [{lo}, {hi}]");
+                let runs_0 = dense_sum_partial_runs_for_test();
+                let new_path = run();
+                let runs_1 = dense_sum_partial_runs_for_test();
+                let old_path = with_dense_sum_run_path_disabled_for_test(run);
+                let runs_2 = dense_sum_partial_runs_for_test();
+                assert_eq!(runs_2 - runs_1, 0, "{ctx}: the old rule never batches a partial run");
+                if want_some {
+                    assert!(new_path.is_some(), "{ctx}: the aggregate fast path declined");
+                }
+                if want_partial {
+                    assert!(runs_1 > runs_0, "{ctx}: the contiguous-run path did not run");
+                }
+                assert_eq!(new_path.is_some(), old_path.is_some(), "{ctx}");
+                if let (Some(a), Some(b)) = (new_path, old_path) {
+                    assert_eq!(to_bits(a), to_bits(b), "{ctx}");
+                }
+            }
+        }
+        drop(store);
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

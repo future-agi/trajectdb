@@ -2041,6 +2041,64 @@ fn tra225_pgwire_parameter_description_matches_binary_bind() {
         &[0],
     );
     assert_eq!(result.rows.len(), 2);
+    // Multi-word cast types also run, not only Describe: Bind and Execute each form. A binary
+    // timestamp is microseconds since 2000-01-01 UTC; every span starts at 2023-11-14 22:13:20 UTC.
+    const ALL: &[&str] = &["500000", "2000000", "10000000"];
+    const LONG: &[&str] = &["2000000", "10000000"];
+    const NO_ROWS: &[&str] = &[];
+    let pg_micros = |unix_secs: i64| ((unix_secs - 946_684_800) * 1_000_000).to_be_bytes();
+    let before = pg_micros(1_699_920_000); // 2023-11-14 00:00:00 UTC
+    let after = pg_micros(1_700_006_400); // 2023-11-15 00:00:00 UTC
+    let half = 0.5f64.to_be_bytes();
+    for (statement, value_format, value, expected) in [
+        (
+            "SELECT duration_ns FROM spans WHERE start_ns >= $1::timestamp with time zone ORDER BY duration_ns",
+            1i16,
+            &before[..],
+            ALL,
+        ),
+        (
+            "SELECT duration_ns FROM spans WHERE start_ns >= $1::timestamp with time zone ORDER BY duration_ns",
+            1,
+            &after[..],
+            NO_ROWS,
+        ),
+        (
+            "SELECT duration_ns FROM spans WHERE start_ns >= $1::timestamp without time zone ORDER BY duration_ns",
+            1,
+            &before[..],
+            ALL,
+        ),
+        (
+            "SELECT duration_ns FROM spans WHERE start_ns >= CAST($1 AS timestamp(3) with time zone) ORDER BY duration_ns",
+            1,
+            &after[..],
+            NO_ROWS,
+        ),
+        (
+            "SELECT duration_ns FROM spans WHERE cost_usd > $1::double precision ORDER BY duration_ns",
+            1,
+            &half[..],
+            LONG,
+        ),
+        (
+            "SELECT duration_ns FROM spans WHERE model = $1::character varying ORDER BY duration_ns",
+            0,
+            &b"gpt-5"[..],
+            ALL,
+        ),
+        (
+            "SELECT duration_ns FROM spans WHERE model = CAST($1 AS character varying(16)) ORDER BY duration_ns",
+            0,
+            &b"gpt-5"[..],
+            ALL,
+        ),
+    ] {
+        let r = pg_ext_query(&mut s, statement, &[], &[value_format], &[Some(value)], &[0]);
+        assert_eq!(r.error_code, None, "{statement}");
+        let got: Vec<String> = r.rows.iter().map(|row| cell_str(&row[0]).unwrap()).collect();
+        assert_eq!(got, expected, "{statement}");
+    }
     drop(s);
     pg.stop();
     drop(db);
@@ -2188,7 +2246,10 @@ fn tra224_pgwire_portal_description_carries_the_executed_shape() {
     let pg = spawn_pgwire_server_with_config(db.clone(), PgWireConfig::new("127.0.0.1:0")).unwrap();
     let (mut s, _) = pg_connect_with_params(&pg.addr, &[("user", "trajectdb")]);
     let types = |cols: &[(String, u32, i16)]| cols.iter().map(|c| c.1).collect::<Vec<_>>();
-    // Shapes Describe('S') cannot fully predict from the SQL text alone.
+    // Shapes that are not a plain projection. The last element is the outcome of an Execute
+    // without Describe('P'): `None` when Describe('S') predicts the executed shape and the rows
+    // arrive, 0A000 when it cannot. `SELECT *` over a JOIN is still described from the first
+    // FROM table only, so that case changes once JOIN stars are expanded statically.
     let cases = [
         (
             "SELECT * FROM ja INNER JOIN jb USING (id)",
@@ -2198,6 +2259,7 @@ fn tra224_pgwire_portal_description_carries_the_executed_shape() {
                 Some(b"x".to_vec()),
                 Some(b"y".to_vec()),
             ]],
+            Some("0A000"),
         ),
         (
             "DESCRIBE ja",
@@ -2206,9 +2268,19 @@ fn tra224_pgwire_portal_description_carries_the_executed_shape() {
                 vec![Some(b"id".to_vec()), Some(b"Int64".to_vec())],
                 vec![Some(b"a".to_vec()), Some(b"String".to_vec())],
             ],
+            None,
+        ),
+        (
+            "DESCRIBE TABLE jb",
+            vec![25, 25],
+            vec![
+                vec![Some(b"id".to_vec()), Some(b"Int64".to_vec())],
+                vec![Some(b"b".to_vec()), Some(b"String".to_vec())],
+            ],
+            None,
         ),
     ];
-    for (i, (sql, oids, rows)) in cases.into_iter().enumerate() {
+    for (i, (sql, oids, rows, direct_error)) in cases.into_iter().enumerate() {
         let name = format!("shape{i}");
         let described = pg_describe_stmt(&mut s, &name, sql);
         assert!(!described.is_empty(), "Describe(S) {sql}");
@@ -2225,12 +2297,88 @@ fn tra224_pgwire_portal_description_carries_the_executed_shape() {
             direct.rows.iter().all(|row| row.len() == described.len()),
             "Execute {sql}"
         );
-        if direct.error_code.is_some() {
-            assert_eq!(direct.error_code.as_deref(), Some("0A000"), "Execute {sql}");
+        assert_eq!(direct.ready_status, b'I', "Execute {sql}");
+        assert_eq!(direct.error_code.as_deref(), direct_error, "Execute {sql}");
+        if direct_error.is_some() {
             assert!(direct.rows.is_empty(), "Execute {sql}");
-            assert_eq!(direct.ready_status, b'I');
+        } else {
+            // Describe('S') announced the executed shape, so the rows decode with it.
+            assert_eq!(types(&described), oids, "Describe(S) {sql}");
+            assert_eq!(
+                described.iter().map(|c| c.0.as_str()).collect::<Vec<_>>(),
+                portal.cols.iter().map(|c| c.0.as_str()).collect::<Vec<_>>(),
+                "Describe(S) names {sql}"
+            );
+            assert_eq!(direct.rows, rows, "Execute {sql}");
         }
         assert_eq!(types(&pg_simple(&mut s, sql).cols), oids, "Simple {sql}");
+    }
+    drop(s);
+    pg.stop();
+    drop(db);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// TRA-224: `DESCRIBE spans` and `DESCRIBE` of a custom table with an encrypted column. Describe('S')
+/// announces two and three text columns, and the rows an Execute sends without Describe('P')
+/// decode with that shape and equal the engine's rows.
+#[test]
+fn tra224_pgwire_describe_shapes_for_spans_and_encrypted_columns() {
+    let dir = temp_dir("tra224_describe");
+    let mut cfg = DbConfig::new(&dir);
+    cfg.key_ring = Some(trajectdb::crypto::aead::KeyRing::new(1, [0x29; 32]));
+    let db = TrajectDb::open(cfg).unwrap();
+    db.query("CREATE ENCRYPTION KEY 'tra224'").unwrap();
+    db.query(
+        "CREATE TABLE enc224 (id Int64, ssn String ENCRYPTED WITH KEY 'tra224') ENGINE = MergeTree ORDER BY id",
+    )
+    .unwrap();
+    let encrypted_rows = db.query("DESCRIBE TABLE enc224").unwrap().rows;
+    assert!(
+        encrypted_rows.iter().any(|row| row.len() == 3
+            && row[0].as_str() == Some("ssn")
+            && row[2].as_str().is_some_and(|e| e.starts_with("ENCRYPTED"))),
+        "the engine reports the encrypted column: {encrypted_rows:?}"
+    );
+    let pg = spawn_pgwire_server_with_config(db.clone(), PgWireConfig::new("127.0.0.1:0")).unwrap();
+    let (mut s, _) = pg_connect_with_params(&pg.addr, &[("user", "trajectdb")]);
+    let types = |cols: &[(String, u32, i16)]| cols.iter().map(|c| c.1).collect::<Vec<_>>();
+    let names = |cols: &[(String, u32, i16)]| cols.iter().map(|c| c.0.clone()).collect::<Vec<_>>();
+    for (i, (sql, width)) in [("DESCRIBE spans", 2usize), ("DESCRIBE TABLE enc224", 3)]
+        .into_iter()
+        .enumerate()
+    {
+        // The engine's rows as PGwire text cells.
+        let expected: Vec<Vec<Option<Vec<u8>>>> = db
+            .query(sql)
+            .unwrap()
+            .rows
+            .iter()
+            .map(|row| {
+                row.iter()
+                    .map(|cell| cell.as_str().map(|v| v.as_bytes().to_vec()))
+                    .collect()
+            })
+            .collect();
+        assert!(!expected.is_empty(), "{sql}");
+        assert!(
+            expected.iter().all(|row| row.len() == width),
+            "{sql}: {expected:?}"
+        );
+        let name = format!("describe{i}");
+        let described = pg_describe_stmt(&mut s, &name, sql);
+        assert_eq!(types(&described), vec![25; width], "Describe(S) {sql}");
+        // Without Describe('P') the client decodes with Describe('S').
+        let direct = pg_execute_binary(&mut s, &name, false);
+        assert_eq!(direct.error_code, None, "Execute {sql}");
+        assert_eq!(direct.ready_status, b'I', "Execute {sql}");
+        assert_eq!(direct.rows, expected, "Execute {sql}");
+        let portal = pg_execute_binary(&mut s, &name, true);
+        assert_eq!(portal.error_code, None, "Describe(P) {sql}");
+        assert_eq!(names(&portal.cols), names(&described), "Describe(P) names {sql}");
+        assert_eq!(types(&portal.cols), types(&described), "Describe(P) {sql}");
+        assert_eq!(portal.rows, expected, "Describe(P) {sql}");
+        assert_eq!(types(&pg_simple(&mut s, sql).cols), vec![25; width], "Simple {sql}");
     }
     drop(s);
     pg.stop();
@@ -2266,6 +2414,13 @@ fn tra229_pgwire_sqlstate_is_independent_of_identifier_and_query_protocol() {
         assert_eq!(refused.error_code.as_deref(), Some("0A000"));
         assert_eq!(refused.ready_status, b'E');
         assert_eq!(run("ROLLBACK").ready_status, b'I');
+        // TRA-23 (12 Dec psycopg 3 report): BEGIN / INSERT / ROLLBACK on a MergeTree table over
+        // Parse/Bind/Execute must leave no row behind, not only report 0A000.
+        assert_eq!(
+            run("SELECT COUNT(*) FROM metrics").rows,
+            vec![vec![Some(b"0".to_vec())]],
+            "{mode}: the refused INSERT left a row in metrics"
+        );
         assert_eq!(run("SELECT 1").rows, vec![vec![Some(vec![b'1'])]]);
     }
     drop(s);
@@ -2397,6 +2552,30 @@ fn tra228_pgwire_reports_the_utc_calendar_used_for_day_and_week_boundaries() {
             }
         }
     }
+    // Acceptance 6 control: the same GROUP BY over HTTP `/api/v1/query` returns the
+    // same two UTC day buckets with count 1 each.
+    let http = spawn_server_with_config(db.clone(), HttpServerConfig::new("127.0.0.1:0")).unwrap();
+    let resp = send_raw_http(
+        &http.addr,
+        "POST",
+        "/api/v1/query",
+        &[("Content-Type", "application/json")],
+        format!(r#"{{"query":"{group}"}}"#).as_bytes(),
+    );
+    let text = String::from_utf8_lossy(&resp.body).into_owned();
+    assert_eq!(resp.status, 200, "{text}");
+    let parsed = trajectdb::codec::json::parse(&text).unwrap();
+    let buckets: Vec<(Option<i64>, Option<i64>)> = parsed
+        .get("rows")
+        .and_then(JsonValue::as_array)
+        .unwrap_or_else(|| panic!("missing rows: {text}"))
+        .iter()
+        .map(|r| (r.get("d").and_then(JsonValue::as_i64), r.get("c").and_then(JsonValue::as_i64)))
+        .collect();
+    let expected: Vec<(Option<i64>, Option<i64>)> =
+        days.iter().map(|d| (d.parse().ok(), Some(1))).collect();
+    assert_eq!(buckets, expected, "{text}");
+    http.stop();
     ingest(1_797_192_000_000_000_000); // Sunday, Dec 13, 2026 20:00 UTC
     for extended in [false, true] {
         let (mut s, startup) = pg_connect_with_params(&pg.addr, &[("user", "trajectdb"), ("TimeZone", "Asia/Kolkata")]);
@@ -2445,6 +2624,30 @@ fn tra227_pgwire_numeric_describe_and_binary_results() {
     assert_eq!(no_desc.rows[1][1].as_deref(), Some("κόστος".as_bytes()));
     for r in [pg_simple(&mut s, sql), pg_ext_query(&mut s, sql, &[], &[], &[], &[])] {
         assert_eq!(r.rows[0][1].as_deref(), Some(b"12.5".as_slice()));
+    }
+    drop(s);
+    pg.stop();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn tra118_pgwire_catalog_like_escape() {
+    // TRA-118: an ESCAPE clause on a catalog filter reaches the matcher over the wire, so `#_`
+    // is a literal underscore and `axb` is not returned.
+    let dir = temp_dir("tra118_catalog");
+    let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+    for table in ["a_b", "axb"] {
+        db.query(&format!("CREATE TABLE {table} (id Int64) ENGINE = MergeTree ORDER BY id"))
+            .unwrap();
+    }
+    let pg = spawn_pgwire_server_with_config(db, PgWireConfig::new("127.0.0.1:0")).unwrap();
+    let (mut s, _) = pg_connect_with_params(&pg.addr, &[("user", "trajectdb")]);
+    for filter in ["LIKE 'a#_b' ESCAPE '#'", "ILIKE 'A#_B' ESCAPE '#'"] {
+        let sql = format!("SELECT relname FROM pg_catalog.pg_class WHERE relname {filter}");
+        let r = pg_simple(&mut s, &sql);
+        assert_eq!(r.error_code, None, "{sql}");
+        let names: Vec<String> = r.rows.iter().filter_map(|row| cell_str(&row[0])).collect();
+        assert_eq!(names, vec!["a_b"], "{sql}");
     }
     drop(s);
     pg.stop();

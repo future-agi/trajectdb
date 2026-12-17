@@ -377,3 +377,56 @@ fn tra294_append_advances_track_row_with_higher_version() {
     let _ = std::fs::remove_dir_all(&src_dir);
     let _ = std::fs::remove_dir_all(&dst_dir);
 }
+
+/// A purged track id re-created with an OLDER explicit `start_ns` must come back. Media rows are
+/// versioned by `max(wall clock, start_ns)`, so the new row beats the purge tombstone; with
+/// event-time versions (`start_ns` alone) the re-create and its chunk would be silently dropped.
+#[test]
+fn tra294_purged_track_recreated_with_older_start_ns_is_visible() {
+    let dir = temp_dir("recreate");
+    let db = open(&dir);
+    db.create_media_track(track_at("re-1", "u1", 2_000_000_000))
+        .unwrap();
+    db.append_media_chunk("re-1", 0, 1000, b"XXXX", None, None)
+        .unwrap();
+    db.query("DELETE USER 'u1'").unwrap();
+    assert!(
+        db.get_media_track_meta("re-1").is_err(),
+        "DELETE USER must remove the original track"
+    );
+    std::thread::sleep(Duration::from_millis(2));
+
+    db.create_media_track(track_at("re-1", "u1", 1_000)).unwrap();
+    let c = db
+        .append_media_chunk("re-1", 0, 1000, b"ZZZZ", None, None)
+        .unwrap();
+    assert_eq!(c.chunk_index, 0, "the purged chunk must not shift the index");
+
+    let check = |db: &TrajectDb, ctx: &str| {
+        let t = db
+            .get_media_track("re-1")
+            .unwrap_or_else(|e| panic!("re-created track missing {ctx}: {e}"));
+        assert_eq!(t.start_ns, 1_000, "start_ns {ctx}");
+        assert_eq!(t.user_id, "u1", "user_id {ctx}");
+        assert_eq!(t.chunks.len(), 1, "chunks {ctx}");
+        assert_eq!(t.raw_bytes_total, 4, "raw_bytes_total {ctx}");
+        let (_, sliced) = db.slice_media_track_raw("re-1", 0, 1000).unwrap();
+        let data: Vec<Vec<u8>> = sliced.into_iter().map(|(_, bytes)| bytes).collect();
+        assert_eq!(data, vec![b"ZZZZ".to_vec()], "slice {ctx}");
+        assert_eq!(
+            chunk_counts(db),
+            vec![("re-1".to_string(), 1)],
+            "chunk_count {ctx}"
+        );
+    };
+    check(&db, "live");
+    drop(db);
+    let db = open(&dir);
+    check(&db, "after reopen (WAL replay)");
+    db.flush().unwrap();
+    drop(db);
+    let db = open(&dir);
+    check(&db, "after reopen (SST)");
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}

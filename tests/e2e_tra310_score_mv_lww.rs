@@ -297,6 +297,102 @@ fn tra310_live_purge_trace_retracts_scores_from_score_mv() {
     assert_view_matches_base(&db, "after reopen");
 }
 
+const TRACE: &str = "4bf92f3577b34da6a3ce929d0e0e4736";
+
+fn score_json(id: &str, value: f64, version_ns: u64) -> String {
+    format!(
+        r#"{{"score_id":"{id}","trace_id":"{TRACE}","name":"correctness","value":{value},"version_ns":{version_ns}}}"#
+    )
+}
+
+fn score_key(raw: &str) -> String {
+    EvalScore::from_json(&json::parse(raw).expect("parse score json"))
+        .expect("score")
+        .lsm_key()
+}
+
+fn assert_view_equals_base(db: &TrajectDb, phase: &str, count: i64, sum: f64) {
+    let (bc, bs) = query_base_scores(db);
+    let (mc, ms) = query_sc_mv(db);
+    assert_eq!(bc, count, "{phase}: base count");
+    assert!((bs - sum).abs() < 1e-6, "{phase}: base sum must be {sum}, got {bs}");
+    assert_eq!(mc, bc, "{phase}: view count must equal scores count");
+    assert!((ms - bs).abs() < 1e-6, "{phase}: view sum {ms} must equal scores sum {bs}");
+}
+
+/// `delete_score_at_version` must change a score MV exactly when it changes `scores`: a stale
+/// lower-version delete leaves both alone, a newer versioned delete and an unversioned delete
+/// remove the score from both, and the view still matches after reopen and an MV checkpoint.
+#[test]
+fn tra310_delete_score_at_version_retracts_from_score_mv() {
+    let dir = TempDirGuard::new("tdb_tra310_delete_at_version");
+    let keep = score_json("keep", 0.9, 200);
+    let doomed = score_json("doomed", 0.5, 200);
+    let unversioned = score_json("unversioned", 0.3, 200);
+    {
+        let db = TrajectDb::open(DbConfig::new(&dir.0)).expect("open db");
+        db.query(SC_MV_DDL).expect("create sc_mv");
+        for raw in [&keep, &doomed, &unversioned] {
+            post_score(&db, raw);
+        }
+        assert_view_equals_base(&db, "after three scores", 3, 1.7);
+
+        // Version 100 is older than the stored version 200: nothing may change.
+        db.delete_score_at_version(&score_key(&doomed), 100)
+            .expect("stale delete");
+        assert_view_equals_base(&db, "after stale versioned delete", 3, 1.7);
+
+        // A newer explicit version wins in `scores` and must retract the view's contribution.
+        db.delete_score_at_version(&score_key(&doomed), 300)
+            .expect("versioned delete");
+        assert_view_equals_base(&db, "after newer versioned delete", 2, 1.2);
+
+        // Version 0 erases whatever version is stored.
+        db.delete_score(&score_key(&unversioned))
+            .expect("unversioned delete");
+        assert_view_equals_base(&db, "after unversioned delete", 1, 0.9);
+    }
+    let db = TrajectDb::open(DbConfig::new(&dir.0)).expect("reopen");
+    assert_view_equals_base(&db, "after reopen", 1, 0.9);
+    db.mv_catalog().flush().expect("flush mv");
+    drop(db);
+    let db = TrajectDb::open(DbConfig::new(&dir.0)).expect("reopen after checkpoint");
+    assert_view_equals_base(&db, "after MV checkpoint", 1, 0.9);
+}
+
+/// A lower-version score write is ignored by `scores` (LWW) and must not reach the view as a new
+/// row; a lower-version tombstone is ignored by both. A higher version still re-grades both.
+#[test]
+fn tra310_stale_lower_version_write_and_delete_leave_score_mv_unchanged() {
+    let dir = TempDirGuard::new("tdb_tra310_stale_version");
+    {
+        let db = TrajectDb::open(DbConfig::new(&dir.0)).expect("open db");
+        db.query(SC_MV_DDL).expect("create sc_mv");
+        post_score(&db, &score_json("s1", 0.9, 200));
+        assert_view_equals_base(&db, "after s1 at version 200", 1, 0.9);
+
+        post_score(&db, &score_json("s1", 0.2, 100));
+        assert_view_equals_base(&db, "after stale s1 at version 100", 1, 0.9);
+
+        post_score(
+            &db,
+            &format!(
+                r#"{{"score_id":"s1","trace_id":"{TRACE}","name":"correctness","is_deleted":true,"version_ns":150}}"#
+            ),
+        );
+        assert_view_equals_base(&db, "after stale tombstone at version 150", 1, 0.9);
+
+        post_score(&db, &score_json("s1", 0.6, 300));
+        assert_view_equals_base(&db, "after re-grade at version 300", 1, 0.6);
+    }
+    let db = TrajectDb::open(DbConfig::new(&dir.0)).expect("reopen");
+    assert_view_equals_base(&db, "after reopen", 1, 0.6);
+    db.mv_catalog().flush().expect("flush mv");
+    drop(db);
+    let db = TrajectDb::open(DbConfig::new(&dir.0)).expect("reopen after checkpoint");
+    assert_view_equals_base(&db, "after MV checkpoint", 1, 0.6);
+}
+
 /// Crash after the `GdprPurgeTrace` WAL record but before the live score-MV retraction:
 /// open-time replay must retract the purged scores from the view.
 #[test]
@@ -351,4 +447,50 @@ fn tra310_gdpr_purge_trace_replay_retracts_scores_from_score_mv() {
     drop(db);
     let db = TrajectDb::open(DbConfig::new(&dir.0)).expect("second reopen");
     assert_view_matches_base(&db, "after second replay");
+}
+
+/// Catalog export and import move views in a Multi-Raft snapshot install. A score view must
+/// keep its per-score LWW history across them, from both its immutable runs and memory, so a
+/// later re-grade or delete still retracts the value counted before the transfer, also after
+/// a reopen and an MV checkpoint.
+#[test]
+fn score_members_survive_catalog_export_and_import() {
+    let dir = TempDirGuard::new("tdb_tra310_export_import");
+    {
+        let db = TrajectDb::open(DbConfig::new(&dir.0)).expect("open db");
+        db.query(SC_MV_DDL).expect("create sc_mv");
+        post_score(&db, &score_json("s1", 0.2, 100));
+        // s1's history now sits in an immutable run; s2 and s3 stay in memory.
+        db.mv_catalog().flush().expect("flush mv");
+        post_score(&db, &score_json("s2", 0.4, 100));
+        post_score(&db, &score_json("s3", 0.1, 100));
+        assert_view_equals_base(&db, "before export", 3, 0.7);
+
+        let exported = db.mv_catalog().export_state_bytes().expect("export");
+        db.mv_catalog()
+            .import_state_bytes(&exported)
+            .expect("import");
+        assert_view_equals_base(&db, "after import", 3, 0.7);
+
+        post_score(&db, &score_json("s1", 0.9, 200));
+        assert_view_equals_base(&db, "after re-grade of an imported run score", 3, 1.4);
+
+        post_score(
+            &db,
+            &format!(
+                r#"{{"score_id":"s2","trace_id":"{TRACE}","name":"correctness","is_deleted":true,"version_ns":200}}"#
+            ),
+        );
+        assert_view_equals_base(&db, "after delete of an imported memory score", 2, 1.0);
+    }
+    {
+        let db = TrajectDb::open(DbConfig::new(&dir.0)).expect("reopen");
+        assert_view_equals_base(&db, "after reopen", 2, 1.0);
+        // s3 has no record newer than the imported history.
+        post_score(&db, &score_json("s3", 0.6, 200));
+        assert_view_equals_base(&db, "after re-grade after reopen", 2, 1.5);
+        db.mv_catalog().flush().expect("flush mv");
+    }
+    let db = TrajectDb::open(DbConfig::new(&dir.0)).expect("reopen after checkpoint");
+    assert_view_equals_base(&db, "after MV checkpoint", 2, 1.5);
 }

@@ -10,7 +10,7 @@ use std::path::PathBuf;
 use trajectdb::codec::json::JsonValue;
 use trajectdb::engine::{DbConfig, TrajectDb};
 use trajectdb::model::ids::{SpanId, TraceId};
-use trajectdb::model::span::{Span, SpanKind};
+use trajectdb::model::span::{ChatMessage, Span, SpanKind};
 use trajectdb::storage::columnar_seg::ColumnarStore;
 
 fn temp_dir(label: &str) -> PathBuf {
@@ -233,6 +233,31 @@ fn test_tra81_property_special_casing_before_and_after_flush() {
             ));
         }
     }
+    // Needles that cross a case expansion (`ß` -> `SS`, `ﬁ` -> `FI`, `ı` -> `I`, `ſ` -> `S`): an
+    // ASCII run of the uppercased text that the raw text, with only its ASCII letters
+    // uppercased, does not contain.
+    let mut crossing: Vec<usize> = Vec::new();
+    for raw in texts.iter().take(15) {
+        let ascii_upper = raw.to_ascii_uppercase();
+        let Some(needle) = ascii_alnum_windows(&raw.to_uppercase(), 4)
+            .into_iter()
+            .find(|w| !ascii_upper.contains(w.as_str()))
+        else {
+            continue;
+        };
+        crossing.push(sqls.len());
+        sqls.push(format!(
+            "SELECT span_id FROM spans WHERE UPPER(output_text) LIKE '%{needle}%'"
+        ));
+        crossing.push(sqls.len());
+        sqls.push(format!(
+            "SELECT span_id FROM spans WHERE CONTAINS(UPPER(output_text), '{needle}')"
+        ));
+    }
+    assert!(
+        !crossing.is_empty(),
+        "at least one generated UPPER() needle must cross a case expansion"
+    );
     assert!(
         sqls.len() >= 40,
         "expected >= 40 generated property queries, got {}",
@@ -240,6 +265,13 @@ fn test_tra81_property_special_casing_before_and_after_flush() {
     );
 
     let pre_flush: Vec<BTreeSet<String>> = sqls.iter().map(|q| query_ids(&db, q)).collect();
+    for &i in &crossing {
+        assert!(
+            !pre_flush[i].is_empty(),
+            "pre-FLUSH `{}` must match the row its needle came from",
+            sqls[i]
+        );
+    }
 
     db.flush().unwrap();
     drop(db);
@@ -398,9 +430,10 @@ fn test_tra81_upper_pruning_kept_on_upper_fold_safe_segments() {
 }
 
 #[test]
-#[ignore = "TRA-81 open: on dev UPPER(col) LIKE '%STRASSE%' misses the flushed 'Straße' row (CI: count 1, expected 2)"]
 fn test_tra81_upper_pruning_scans_only_case_expanding_segments() {
     // Six segments: one ASCII segment with "strasse", one segment with ß/ﬁ, four ASCII misses.
+    // The ß/ﬁ text sits only in `output_text`, which ingest moves to Merkle storage before the
+    // segment is built; the flag must still see it, because the `.tidx` indexes that text.
     let dir = temp_dir("prune_flagged");
     let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
     let mut id = 0u64;
@@ -452,6 +485,51 @@ fn test_tra81_upper_pruning_scans_only_case_expanding_segments() {
         flags.iter().filter(|&&safe| !safe).count(),
         1,
         "exactly the ß/ﬁ segment must be flagged as not upper-fold-safe: {flags:?}"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_tra81_upper_fold_flag_covers_input_messages_and_large_attributes() {
+    // Three segments with a plain name and output: an ASCII control, one with "Straße" only in
+    // an input message, and one with "Straße" only in an attribute over the 2 KiB size at which
+    // ingest moves attribute text to FastCDC storage. Ingest offloads both before the segment
+    // is built, so the flag must come from the `.tidx` that indexes that text.
+    let dir = temp_dir("offloaded_expansion");
+    let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+    let control = make_flag_span(1, "plain name", "plain output");
+    let mut in_message = make_flag_span(2, "plain name", "plain output");
+    in_message.input_messages = vec![ChatMessage::new("user", "deliver to Großhandel Straße 5")];
+    let mut large_attr = make_flag_span(3, "plain name", "plain output");
+    let filler = "ordinary ascii filler text ".repeat(100);
+    let large_note = format!("{filler}Großhandel Straße 5");
+    assert!(large_note.len() > 2048, "the attribute must exceed the FastCDC threshold");
+    large_attr
+        .attributes
+        .insert("note".to_string(), JsonValue::String(large_note));
+    for sp in [control, in_message, large_attr] {
+        db.ingest_spans(vec![sp]).unwrap();
+        db.flush().unwrap();
+    }
+
+    for sql in [
+        "SELECT count() FROM spans WHERE UPPER(input) LIKE '%STRASSE%'",
+        "SELECT count() FROM spans WHERE UPPER(attributes.note) LIKE '%STRASSE%'",
+    ] {
+        assert_eq!(
+            query_count(&db, sql),
+            1,
+            "TRA-81: post-FLUSH `{sql}` must match the one row holding 'Straße'"
+        );
+    }
+    drop(db);
+
+    let flags = segment_upper_fold_flags(&dir);
+    assert_eq!(flags.len(), 3, "expected 3 flushed segments, got {flags:?}");
+    assert_eq!(
+        flags.iter().filter(|&&safe| !safe).count(),
+        2,
+        "the input-message and large-attribute segments must be flagged, the control not: {flags:?}"
     );
     let _ = fs::remove_dir_all(&dir);
 }
@@ -603,5 +681,82 @@ fn test_tra81_property_upper_fold_safe_chars_before_and_after_flush() {
         "segments holding only non-hazard characters must attest upper-fold safety: {flags:?}"
     );
     let _ = fs::remove_dir_all(&dir_mem);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn tra81_rare_upper_prunes_without_confusing_candidates_with_matches() {
+    // One segment per row. Rows 3, 5 and 6 hold case-expanding text (`ı`, `ﬅ`, `ß`, `ſ`), so
+    // their segments set `has_upper_case_expansion`: `UPPER()` needles there narrow to a required
+    // ASCII fragment (`KRYPTONITE` -> `RYP`) or scan when none survives (`STRASSE`, `MISSION`).
+    let dir = temp_dir("selective");
+    let mut cfg = DbConfig::new(&dir);
+    cfg.enable_query_cache = false;
+    cfg.async_secondary_indexing = false;
+    let db = TrajectDb::open(cfg).unwrap();
+    let texts = [
+        "ordinary request",
+        "abc xyz",
+        "kryptonite",
+        "kryptonıte",
+        "cryptic",
+        "ﬅraße miſſion",
+        "ſtraße β",
+        "🦀",
+    ];
+    for (i, text) in texts.iter().enumerate() {
+        let mut span = make_span(i as u32 + 1, &format!("row_{i}"), text, "ordinary");
+        span.user_id = if i == 2 {
+            "quartz-vip-01"
+        } else {
+            "regular-user"
+        }
+        .into();
+        db.ingest_span(span).unwrap();
+        db.flush().unwrap();
+    }
+    for (predicate, expected, min_pruned) in [
+        ("UPPER(output_text) LIKE '%KRYPTONITE%'", 2, 5),
+        ("UPPER(output) LIKE '%KRYPTONITE%'", 2, 5),
+        ("UPPERUTF8(output_text) ILIKE '%kryptonite%'", 2, 5),
+        ("CONTAINS(UPPER(output_text),'KRYPTONITE')", 2, 5),
+        ("position(UPPER(output_text),'KRYPTONITE')>0", 2, 5),
+        (
+            "positionCaseInsensitive(UPPER(output_text),'kryptonite')>0",
+            2,
+            5,
+        ),
+        ("UPPER(user_id) LIKE '%QUARTZ-VIP%'", 1, 7),
+        ("UPPER(output_text) LIKE '%STRASSE%'", 2, 0),
+        ("UPPER(output_text) LIKE '%MISSION%'", 1, 0),
+        (
+            "UPPER(output_text) LIKE '%KRYPTONITE%' OR UPPER(output_text) LIKE '%STRASSE%'",
+            4,
+            0,
+        ),
+        (
+            "UPPER(output_text) LIKE '%KRYPTONITE%' OR name='row_0'",
+            3,
+            0,
+        ),
+        ("UPPER(output_text) NOT LIKE '%KRYPTONITE%'", 6, 0),
+    ] {
+        let sql = format!("SELECT count() FROM spans WHERE {predicate}");
+        let (count, pruned) = query_count_pruned(&db, &sql);
+        assert_eq!(count, expected, "{sql}");
+        assert!(
+            pruned >= min_pruned,
+            "{sql}: pruned {pruned} segments, expected at least {min_pruned}"
+        );
+    }
+    drop(db);
+
+    let flags = segment_upper_fold_flags(&dir);
+    assert_eq!(flags.len(), texts.len(), "expected one segment per row, got {flags:?}");
+    assert_eq!(
+        flags.iter().filter(|&&safe| !safe).count(),
+        3,
+        "only the rows with `ı`, `ﬅ`/`ß`/`ſ` and `ſ`/`ß` may be flagged: {flags:?}"
+    );
     let _ = fs::remove_dir_all(&dir);
 }

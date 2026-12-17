@@ -51,40 +51,45 @@ fn test_tra164_stddev_samp_one_row_int64_overflow_and_agg_in_where() {
         ..Span::default()
     }])
     .unwrap();
-    db.flush().unwrap();
 
-    let grp_fast = db
-        .query("SELECT model, stddevSamp(duration_ns), varSamp(duration_ns), STDDEV_SAMP(duration_ns), VAR_SAMP(duration_ns) FROM spans GROUP BY model")
-        .unwrap();
-    assert_eq!(
-        grp_fast.rows,
-        vec![vec![
-            JsonValue::String("m1".into()),
-            JsonValue::Null,
-            JsonValue::Null,
-            JsonValue::Null,
-            JsonValue::Null,
-        ]],
-        "grouped fast path with N=1 must return NULL for all sample functions"
-    );
-    let grp_row = db
-        .query("SELECT DISTINCT model, stddevSamp(duration_ns), varSamp(duration_ns), STDDEV_SAMP(duration_ns), VAR_SAMP(duration_ns) FROM spans GROUP BY model")
-        .unwrap();
-    assert_eq!(grp_row.rows, grp_fast.rows);
+    // The N=1 checks run twice: first with the span only in the memtable, then after a flush.
+    for stage in ["memtable", "flushed"] {
+        if stage == "flushed" {
+            db.flush().unwrap();
+        }
+        let grp_fast = db
+            .query("SELECT model, stddevSamp(duration_ns), varSamp(duration_ns), STDDEV_SAMP(duration_ns), VAR_SAMP(duration_ns) FROM spans GROUP BY model")
+            .unwrap();
+        assert_eq!(
+            grp_fast.rows,
+            vec![vec![
+                JsonValue::String("m1".into()),
+                JsonValue::Null,
+                JsonValue::Null,
+                JsonValue::Null,
+                JsonValue::Null,
+            ]],
+            "grouped fast path with N=1 must return NULL for all sample functions ({stage})"
+        );
+        let grp_row = db
+            .query("SELECT DISTINCT model, stddevSamp(duration_ns), varSamp(duration_ns), STDDEV_SAMP(duration_ns), VAR_SAMP(duration_ns) FROM spans GROUP BY model")
+            .unwrap();
+        assert_eq!(grp_row.rows, grp_fast.rows, "row path must match ({stage})");
 
-    let ungrp_fast = db
-        .query("SELECT stddevSamp(duration_ns), varSamp(duration_ns), STDDEV_SAMP(duration_ns), VAR_SAMP(duration_ns) FROM spans")
-        .unwrap();
-    assert_eq!(
-        ungrp_fast.rows,
-        vec![vec![
-            JsonValue::Null,
-            JsonValue::Null,
-            JsonValue::Null,
-            JsonValue::Null,
-        ]],
-        "ungrouped fast path with N=1 must return NULL for all sample functions"
-    );
+        let ungrp_fast = db
+            .query("SELECT stddevSamp(duration_ns), varSamp(duration_ns), STDDEV_SAMP(duration_ns), VAR_SAMP(duration_ns) FROM spans")
+            .unwrap();
+        assert_eq!(
+            ungrp_fast.rows,
+            vec![vec![
+                JsonValue::Null,
+                JsonValue::Null,
+                JsonValue::Null,
+                JsonValue::Null,
+            ]],
+            "ungrouped fast path with N=1 must return NULL for all sample functions ({stage})"
+        );
+    }
 
     // Control: with 2 values, both paths return the exact same finite sample stddev/variance!
     db.ingest_spans(vec![Span {
@@ -142,4 +147,63 @@ fn test_tra164_stddev_samp_one_row_int64_overflow_and_agg_in_where() {
         .query("SELECT x FROM t WHERE x = (SELECT max(x) FROM t)")
         .unwrap();
     assert_eq!(sub_ok.rows, vec![vec![JsonValue::Int(2)]]);
+}
+
+/// Int64 `+`, `-`, `*` and unary `-` in a generic `WHERE` wrap on the vectorized filter VM
+/// (used for 256 or more rows) exactly as on the row path (used below 256 rows). None of these
+/// predicates is a pushed-down column predicate, so both tables reach the executor's filter.
+#[test]
+fn test_tra164_where_int64_wrap_parity_vm_vs_row_path() {
+    let dir = TempDir::new("vm_wrap");
+    let mut cfg = DbConfig::new(&dir.0);
+    cfg.enable_query_cache = false;
+    let db = TrajectDb::open(cfg).unwrap();
+    let tables = [("w10", 10usize), ("w300", 300usize)];
+    for (tbl, n) in tables {
+        db.query(&format!(
+            "CREATE TABLE {tbl} (id Int64, x Int64, y Int64) ENGINE = MergeTree ORDER BY id"
+        ))
+        .unwrap();
+        let vals: Vec<String> = (1..=n)
+            .map(|i| format!("({i}, 9223372036854775807, -9223372036854775807)"))
+            .collect();
+        db.query(&format!("INSERT INTO {tbl} VALUES {}", vals.join(",")))
+            .unwrap();
+        let rt = db
+            .query(&format!("SELECT x, y FROM {tbl} WHERE id = 1"))
+            .unwrap();
+        assert_eq!(
+            rt.rows,
+            vec![vec![JsonValue::Int(i64::MAX), JsonValue::Int(-i64::MAX)]],
+            "{tbl}: stored values must round-trip exactly"
+        );
+    }
+    // Each predicate holds on every row under wrapping and on no row under saturation.
+    let preds = [
+        "x + 1 < 0",        // i64::MAX + 1 wraps to i64::MIN
+        "x * 2 < 0",        // i64::MAX * 2 wraps to -2
+        "y - 2 > 0",        // (i64::MIN + 1) - 2 wraps to i64::MAX
+        "-(x + 1) = x + 1", // -(i64::MIN) wraps to i64::MIN
+    ];
+    for stage in ["memtable", "flushed"] {
+        if stage == "flushed" {
+            for (tbl, _) in tables {
+                db.custom_tables().flush_table(tbl).unwrap();
+            }
+        }
+        for pred in preds {
+            for (tbl, n) in tables {
+                let sql = format!("SELECT id FROM {tbl} WHERE {pred}");
+                let got = db
+                    .query(&sql)
+                    .unwrap_or_else(|e| panic!("{sql} failed: {e}"))
+                    .rows
+                    .len();
+                assert_eq!(
+                    got, n,
+                    "`{pred}` on {tbl} ({stage}): every row must match under Int64 wrapping"
+                );
+            }
+        }
+    }
 }

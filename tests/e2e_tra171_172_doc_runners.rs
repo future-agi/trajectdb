@@ -10,6 +10,9 @@
 //! - `scripts/test_generate_interface_docs.py` compares the HTTP route table in
 //!   `docs/interfaces/http-rest-api.md` with the router source.
 //!
+//! A static check also keeps `docs/operations/schema-migrations.md` in line with the migration
+//! behavior table in `docs/sql/statements-ddl.md`.
+//!
 //! `scripts/check_interface_docs.py` binds the documented fixed loopback ports, so it runs after
 //! the first-run runner in `readme_and_getting_started_examples_run_in_ci`
 //! (tests/e2e_tra173_175_docs_ci.rs), not here.
@@ -37,6 +40,7 @@ fn run_python_check(script: &str, args: &[&str]) {
 
 #[test]
 fn sql_reference_examples_run_in_ci() {
+    run_python_check("scripts/test_check_sql_reference.py", &[]);
     run_python_check(
         "scripts/check_sql_reference.py",
         &["--binary", env!("CARGO_BIN_EXE_trajectdb")],
@@ -46,4 +50,36 @@ fn sql_reference_examples_run_in_ci() {
 #[test]
 fn interface_route_table_matches_router_in_ci() {
     run_python_check("scripts/test_generate_interface_docs.py", &[]);
+}
+
+/// TRA-171: `docs/sql/statements-ddl.md` (Migration behavior) says a ClickHouse migration needs
+/// rewrites for `INSERT ... SELECT` and partition statements and loses `SAMPLE BY` and `CHECK` or
+/// `UNIQUE` constraints. The schema migration guide must not repeat the old claim that migration
+/// directories run without rewriting.
+#[test]
+fn schema_migration_guide_names_the_clickhouse_rewrites() {
+    let page = include_str!("../docs/operations/schema-migrations.md");
+    for stale in [
+        "without rewriting DDL syntax",
+        "**unchanged**",
+        "eliminating manual SQL translation",
+    ] {
+        assert!(
+            !page.contains(stale),
+            "docs/operations/schema-migrations.md still says ClickHouse migrations run as \
+             written: {stale:?}"
+        );
+    }
+    for named in [
+        "INSERT ... SELECT",
+        "ATTACH PARTITION",
+        "SAMPLE BY",
+        "CONSTRAINT ... CHECK",
+    ] {
+        assert!(
+            page.contains(named),
+            "docs/operations/schema-migrations.md must name `{named}` among the statements a \
+             ClickHouse migration has to rewrite or loses"
+        );
+    }
 }

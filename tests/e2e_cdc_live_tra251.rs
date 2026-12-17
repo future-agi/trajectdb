@@ -399,6 +399,70 @@ fn test_tra251_live_pg_invalidated_slot_exits_fast_zero_reconnects() {
         0,
         "invalidated slot must fail fast with reconnects_total == 0"
     );
+
+    // Acceptance check 1, binary half: the shipped `pg-mirror` binary on the same lost slot and
+    // checkpoint must exit 1 and print `Error: ...` naming the slot and re-bootstrap on stderr.
+    // The session fails at the slot-state gate, before any sink call, so the binary gets its own
+    // `--data` dir (the in-process TrajectDb above still holds `dir/tdb`). stderr goes to a file
+    // and the run has a deadline, so a regression to the retry loop fails instead of hanging.
+    let bin_dir = dir.join("bin_run");
+    fs::create_dir_all(&bin_dir).unwrap();
+    let dsn = format!(
+        "postgres://{}:{}@127.0.0.1:{}/postgres?sslmode=disable",
+        pg.user, pg.password, pg.port
+    );
+    let stderr_path = bin_dir.join("pg_mirror.stderr.log");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_trajectdb"))
+        .args([
+            "pg-mirror",
+            "--pg-dsn",
+            &dsn,
+            "--slot",
+            "slot_251",
+            "--publication",
+            "p_251",
+            "--tables",
+            "public.t",
+            "--compat-columns",
+            "peerdb",
+            "--checkpoint",
+            ck_path.to_str().unwrap(),
+            "--data",
+            bin_dir.join("tdb").to_str().unwrap(),
+            "--allow-private-endpoints",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::from(fs::File::create(&stderr_path).unwrap()))
+        .spawn()
+        .expect("spawn trajectdb pg-mirror");
+    let bin_started = Instant::now();
+    let status = loop {
+        if let Some(st) = child.try_wait().expect("try_wait pg-mirror") {
+            break st;
+        }
+        if bin_started.elapsed() > Duration::from_secs(60) {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!(
+                "pg-mirror binary kept running on the invalidated slot instead of exiting; stderr:\n{}",
+                fs::read_to_string(&stderr_path).unwrap_or_default()
+            );
+        }
+        thread::sleep(Duration::from_millis(50));
+    };
+    let bin_stderr = fs::read_to_string(&stderr_path).unwrap_or_default();
+    assert_eq!(
+        status.code(),
+        Some(1),
+        "pg-mirror binary must exit 1 on the invalidated slot; stderr:\n{bin_stderr}"
+    );
+    assert!(
+        bin_stderr.lines().any(|l| l.starts_with("Error: ")
+            && l.contains("slot_251")
+            && l.contains("re-bootstrap")),
+        "pg-mirror binary must print `Error: ...` naming slot_251 and re-bootstrap; stderr:\n{bin_stderr}"
+    );
     let _ = fs::remove_dir_all(&dir);
 }
 

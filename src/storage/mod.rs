@@ -39,6 +39,7 @@ pub mod relations;
 pub mod scrubber;
 #[cfg(feature = "full")]
 pub mod spatial_4d;
+pub(crate) mod span_winners;
 pub mod stateless_ingest;
 pub mod tiering;
 pub mod trajectory;

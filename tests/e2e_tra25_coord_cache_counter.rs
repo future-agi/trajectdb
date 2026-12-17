@@ -230,3 +230,58 @@ fn tra25_coordinator_query_cache_hits_counter() {
     drop(_shard);
     let _ = fs::remove_dir_all(&shard_dir);
 }
+
+/// The 200x harness's fail-closed cache-hit collector and its abort on a non-zero hit delta are
+/// covered by `benchmarks/prod_200x_suite/test_bench_200x_cache_hits.py` (stdlib only, loopback
+/// HTTP stubs, no TrajectDB or ClickHouse). The CI Python unittest steps do not discover tests
+/// under `benchmarks/`, so this test runs that file as part of the Rust suite. A missing
+/// `python3` fails the test; it is never treated as a skip.
+#[test]
+fn tra25_bench_200x_cache_hit_python_suite_passes() {
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let script = manifest_dir.join("benchmarks/prod_200x_suite/test_bench_200x_cache_hits.py");
+    assert!(script.is_file(), "missing {}", script.display());
+    // `-I` keeps the environment and the working directory off `sys.path`; the test file adds
+    // its own directory, which is where the harness module lives.
+    let output = Command::new("python3")
+        .arg("-I")
+        .arg(&script)
+        .arg("-v")
+        .current_dir(&manifest_dir)
+        .output()
+        .expect("run python3 benchmarks/prod_200x_suite/test_bench_200x_cache_hits.py -v");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "200x cache-hit Python suite failed ({}):\nstdout:\n{stdout}\nstderr:\n{stderr}",
+        output.status
+    );
+    assert!(
+        !stderr.contains("skipped="),
+        "200x cache-hit Python suite skipped tests:\nstderr:\n{stderr}"
+    );
+    // `unittest -v` names every test it ran on stderr. Require the fail-closed collector and
+    // delta-abort cases by name, so a run that collects none of them cannot pass.
+    for name in [
+        "test_reads_coordinator_and_every_shard_replica",
+        "test_shard_metrics_401_fails_closed",
+        "test_coordinator_metrics_non_200_fails_closed",
+        "test_missing_shard_counter_fails_closed",
+        "test_missing_coordinator_counter_fails_closed",
+        "test_non_numeric_counter_fails_closed",
+        "test_topology_error_fails_closed",
+        "test_unreachable_shard_fails_closed",
+        "test_unlisted_reader_pods_require_extra_urls",
+        "test_cached_phase_records_error_instead_of_zero",
+        "test_coordinator_hit_aborts",
+        "test_shard_hit_aborts",
+        "test_offsetting_reset_aborts",
+        "test_node_set_change_aborts",
+    ] {
+        assert!(
+            stderr.lines().any(|l| l.starts_with(&format!("{name} ("))),
+            "200x cache-hit Python suite did not run {name}:\nstderr:\n{stderr}"
+        );
+    }
+}

@@ -1,5 +1,6 @@
 # Rust build artifacts
 /target/
+/tests/tra182-regex-oracle/target/
 **/*.rs.bk
 *.pdb
 

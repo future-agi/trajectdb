@@ -53,6 +53,15 @@ pub fn pass_pow_k(n: usize, c: usize, k: usize) -> f64 {
 /// Compute percentile p in [0.0, 100.0] using linear interpolation (exact O(N) selection,
 /// bit-for-bit identical to full `total_cmp` sort).
 pub fn percentile(values: &[f64], p: f64) -> f64 {
+    if values.len() <= 1 {
+        return values.first().copied().unwrap_or(0.0);
+    }
+    percentile_in_place(&mut values.to_vec(), p)
+}
+
+/// [`percentile`] over the caller's buffer: selects the two neighboring ranks without
+/// copying it. The buffer is permuted; its multiset is unchanged.
+pub(crate) fn percentile_in_place(values: &mut [f64], p: f64) -> f64 {
     if values.is_empty() {
         return 0.0;
     }
@@ -64,8 +73,7 @@ pub fn percentile(values: &[f64], p: f64) -> f64 {
     let lo = rank.floor() as usize;
     let hi = rank.ceil() as usize;
     let frac = rank - (lo as f64);
-    let mut buf = values.to_vec();
-    let (_, lo_val, after_lo) = buf.select_nth_unstable_by(lo, |a, b| a.total_cmp(b));
+    let (_, lo_val, after_lo) = values.select_nth_unstable_by(lo, f64::total_cmp);
     let v_lo = *lo_val;
     let v_hi = if hi == lo {
         v_lo
@@ -83,10 +91,15 @@ pub fn percentile(values: &[f64], p: f64) -> f64 {
 /// returns `sorted_in_order_direction[max(ceil(p * n) - 1, 0)]`, guaranteed to be an
 /// exact element of `values` with zero interpolation or sketch approximation (`TRA-57`).
 pub fn percentile_disc(values: &[f64], p: f64, desc: bool) -> f64 {
-    if values.is_empty() {
+    percentile_disc_in_place(&mut values.to_vec(), p, desc)
+}
+
+/// [`percentile_disc`] over the caller's buffer, without copying it. The buffer is
+/// permuted; its multiset is unchanged.
+pub(crate) fn percentile_disc_in_place(buf: &mut [f64], p: f64, desc: bool) -> f64 {
+    if buf.is_empty() {
         return 0.0;
     }
-    let mut buf = values.to_vec();
     let n = buf.len();
     let idx = ((p.clamp(0.0, 1.0) * (n as f64)).ceil() as usize)
         .saturating_sub(1)
@@ -110,15 +123,23 @@ pub fn quantile_exact_ch(values: &[f64], p_pct: f64) -> f64 {
     if n == 1 {
         return values[0];
     }
-    let p = (p_pct / 100.0).clamp(0.0, 1.0);
-    let idx = if p >= 1.0 {
-        n - 1
-    } else {
-        ((p * (n as f64)).floor() as usize).min(n - 1)
-    };
+    let idx = quantile_exact_ch_rank(n, p_pct);
     let mut buf = values.to_vec();
     let (_, elem, _) = buf.select_nth_unstable_by(idx, |a, b| a.total_cmp(b));
     *elem
+}
+
+/// Zero-based rank that [`quantile_exact_ch`] selects among `n` sorted values for
+/// `p_pct` in `[0.0, 100.0]`: `floor(p * n)`, clamped to `n - 1` (and to `0` when `n == 0`).
+/// Shared with the in-place multi-rank selection so every path picks the same element.
+pub(crate) fn quantile_exact_ch_rank(n: usize, p_pct: f64) -> usize {
+    let last = n.saturating_sub(1);
+    let p = (p_pct / 100.0).clamp(0.0, 1.0);
+    if p >= 1.0 {
+        last
+    } else {
+        ((p * (n as f64)).floor() as usize).min(last)
+    }
 }
 
 #[derive(Debug, Clone)]

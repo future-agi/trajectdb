@@ -29,7 +29,15 @@
 //!    - Persists exact query result rows (`rows` + `columns` + `sample_rows`) into `--out-json`
 //!      after stopping the query timer so external parity checkers (`check_tpch_parity.py`) can
 //!      verify 100% full-result accuracy against DuckDB 2.0.1.
+//!    - Records a `per_try` array per query in `--out-json`: minor/major page-fault deltas and
+//!      VmRSS (Linux only, `null` elsewhere), block cache counter deltas, and per-statement
+//!      times for multi-statement queries. All of these are read outside the timed region.
+//!    - Records `stmt_ms` per query (per run: each statement's wall and engine time, single
+//!      statements included) and `engine_elapsed_ms` (per run: engine time of the returned
+//!      result), next to the unchanged headline `runs_ms`.
+//!    - A run with `GLIBC_TUNABLES` set is marked `diagnostic_only` and is not a reported result.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
@@ -52,7 +60,8 @@ use trajectdb::codec::compress::CompressionProfile;
 use trajectdb::codec::json::JsonValue;
 use trajectdb::error::{DbError, Result};
 use trajectdb::storage::custom_tables::{
-    BulkColumnInput, CustomColDef, CustomColType, CustomTableEngine, CustomTableSchema,
+    BlockCacheStatsDetailed, BulkColumnInput, CustomColDef, CustomColType, CustomTableEngine,
+    CustomTableSchema,
 };
 use trajectdb::storage::wal::SyncMode;
 use trajectdb::{DbConfig, QueryResult, TrajectDb};
@@ -4065,24 +4074,100 @@ fn split_sql_statements(sql: &str) -> Vec<&str> {
     stmts
 }
 
+/// First keyword of a statement as written (`SELECT`, `CREATE`, ...); empty for a blank statement.
+fn stmt_head(stmt: &str) -> &str {
+    stmt.split_whitespace().next().unwrap_or("")
+}
+
 fn is_select_like_stmt(stmt: &str) -> bool {
-    let head = stmt.split_whitespace().next().unwrap_or("");
+    let head = stmt_head(stmt);
     head.eq_ignore_ascii_case("SELECT") || head.eq_ignore_ascii_case("WITH")
+}
+
+/// Lowercased first keyword of a statement (`select`, `create`, `drop`, ...).
+fn stmt_kind(stmt: &str) -> String {
+    stmt_head(stmt).to_ascii_lowercase()
+}
+
+/// Timing of one statement of a (possibly multi-statement) script.
+///
+/// Reporting only: these values sit next to the headline `runs_ms` timer and never replace it.
+/// While a try is timed, `head` borrows the statement's first keyword from the script, so
+/// recording a statement allocates nothing; [`StmtTiming::into_owned`] copies it once the try's
+/// elapsed time has been captured.
+#[derive(Debug, Clone, PartialEq)]
+struct StmtTiming<'a> {
+    /// First keyword of the statement as written (`SELECT`, `CREATE`, `DROP`, ...).
+    head: Cow<'a, str>,
+    /// Wall-clock time measured around the whole call, so it includes audit logging and any
+    /// DDL bookkeeping done outside the executor.
+    wall_ms: f64,
+    /// `QueryResult::elapsed_ms` reported by the engine for this statement. It excludes audit
+    /// time, so `wall_ms - engine_ms` shows how much of a statement is spent outside the executor.
+    engine_ms: f64,
+}
+
+impl StmtTiming<'_> {
+    /// A copy that no longer borrows the script, so it can be kept in a [`TryRecord`].
+    fn into_owned(self) -> StmtTiming<'static> {
+        StmtTiming {
+            head: Cow::Owned(self.head.into_owned()),
+            wall_ms: self.wall_ms,
+            engine_ms: self.engine_ms,
+        }
+    }
 }
 
 /// Execute a single-statement or multi-statement TPC-H query (e.g. Q15 `CREATE VIEW; SELECT; DROP VIEW;`),
 /// returning the `QueryResult` of the `SELECT` statement and cleaning up `revenue0` on error.
-fn execute_tpch_sql(db: &TrajectDb, q_nr: usize, sql: &str) -> Result<QueryResult> {
+///
+/// One [`StmtTiming`] per successful statement is appended to `stmt_times`, in script order and
+/// for single-statement queries too, so DDL cost (for example a view created and dropped around
+/// the `SELECT`) can be told apart from `SELECT` time.
+fn execute_tpch_sql<'a>(
+    db: &TrajectDb,
+    q_nr: usize,
+    sql: &'a str,
+    stmt_times: &mut Vec<StmtTiming<'a>>,
+) -> Result<QueryResult> {
+    run_sql_script(q_nr, sql, stmt_times, |stmt| db.query(stmt))
+}
+
+/// Statement loop behind [`execute_tpch_sql`]. `exec` runs one statement; it is a closure so the
+/// per-statement timing can be unit-tested without a database. Give `stmt_times` spare capacity
+/// before a timed try so that recording a statement does not allocate inside the timed region.
+fn run_sql_script<'a, F>(
+    q_nr: usize,
+    sql: &'a str,
+    stmt_times: &mut Vec<StmtTiming<'a>>,
+    mut exec: F,
+) -> Result<QueryResult>
+where
+    F: FnMut(&str) -> Result<QueryResult>,
+{
     let stmts = split_sql_statements(sql);
     if stmts.len() == 1 {
-        return db.query(stmts[0]);
+        let t0 = Instant::now();
+        let res = exec(stmts[0])?;
+        stmt_times.push(StmtTiming {
+            head: Cow::Borrowed(stmt_head(stmts[0])),
+            wall_ms: t0.elapsed().as_secs_f64() * 1_000.0,
+            engine_ms: res.elapsed_ms,
+        });
+        return Ok(res);
     }
 
     let mut select_res: Option<QueryResult> = None;
     let mut last_res: Option<QueryResult> = None;
     for stmt in stmts {
-        match db.query(stmt) {
+        let t0 = Instant::now();
+        match exec(stmt) {
             Ok(res) => {
+                stmt_times.push(StmtTiming {
+                    head: Cow::Borrowed(stmt_head(stmt)),
+                    wall_ms: t0.elapsed().as_secs_f64() * 1_000.0,
+                    engine_ms: res.elapsed_ms,
+                });
                 if is_select_like_stmt(stmt) {
                     select_res = Some(res);
                 } else {
@@ -4091,7 +4176,7 @@ fn execute_tpch_sql(db: &TrajectDb, q_nr: usize, sql: &str) -> Result<QueryResul
             }
             Err(e) => {
                 if q_nr == 15 {
-                    let _ = db.query("DROP VIEW IF EXISTS revenue0");
+                    let _ = exec("DROP VIEW IF EXISTS revenue0");
                 }
                 return Err(e);
             }
@@ -4100,6 +4185,485 @@ fn execute_tpch_sql(db: &TrajectDb, q_nr: usize, sql: &str) -> Result<QueryResul
     select_res
         .or(last_res)
         .ok_or_else(|| DbError::QueryExec(format!("Q{q_nr:02} produced no statement result")))
+}
+
+// =============================================================================
+// Per-Try Process & Cache Counters
+// =============================================================================
+//
+// Every timed try records page-fault counts, resident set size and block cache counters
+// before and after the try. All reads happen outside the timed region: before `t0` and after
+// the elapsed time has been captured. Comparing these per try separates effects of the run
+// index (for example a cache that only fills on a later run) from effects of process age
+// (allocator state, page faults on first touch).
+
+/// Page-fault counts, resident set size and read I/O of this process. Every field is `None`
+/// when the platform does not expose them (anything other than Linux) or when a read fails.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct ProcCounters {
+    minflt: Option<u64>,
+    majflt: Option<u64>,
+    vm_rss_kb: Option<u64>,
+    /// `read_bytes` of `/proc/self/io`: bytes this process caused to be fetched from storage
+    /// (page-cache hits do not count). `None` when the kernel has no per-task I/O accounting.
+    read_bytes: Option<u64>,
+    /// `rchar` of `/proc/self/io`: bytes passed to read-like system calls, page-cache hits
+    /// included. Each snapshot reads small `/proc` files, so a delta includes a few KiB of
+    /// those reads.
+    rchar: Option<u64>,
+}
+
+/// Parse `(read_bytes, rchar)` from the text of `/proc/<pid>/io` (`name: value` lines). A
+/// field that is missing or not a number is `None`.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn parse_proc_io(io: &str) -> (Option<u64>, Option<u64>) {
+    let mut read_bytes = None;
+    let mut rchar = None;
+    for line in io.lines() {
+        let Some((name, value)) = line.split_once(':') else {
+            continue;
+        };
+        let value = value.trim().parse::<u64>().ok();
+        match name.trim() {
+            "read_bytes" => read_bytes = value,
+            "rchar" => rchar = value,
+            _ => {}
+        }
+    }
+    (read_bytes, rchar)
+}
+
+/// `(read_bytes, rchar)` from the `/proc/<pid>/io` file at `path`; both `None` when the file
+/// cannot be read.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn read_proc_io_from(path: &Path) -> (Option<u64>, Option<u64>) {
+    fs::read_to_string(path)
+        .ok()
+        .map_or((None, None), |s| parse_proc_io(&s))
+}
+
+/// Parse the minor and major fault counts from the text of `/proc/<pid>/stat`.
+///
+/// The second field (`comm`) is the executable name in parentheses and may itself contain
+/// spaces and `)`, so the other fields are split only after the last `)`. Numbered from 1
+/// over the whole line, `minflt` is field 10 and `majflt` is field 12; the first token after
+/// the last `)` is field 3, so they are tokens 7 and 9 after it.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn parse_proc_stat_faults(stat: &str) -> Option<(u64, u64)> {
+    let close = stat.rfind(')')?;
+    let mut fields = stat[close + 1..].split_ascii_whitespace();
+    let minflt = fields.nth(7)?.parse::<u64>().ok()?;
+    let majflt = fields.nth(1)?.parse::<u64>().ok()?;
+    Some((minflt, majflt))
+}
+
+/// Parse `VmRSS` in kB from the text of `/proc/<pid>/status`.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn parse_proc_status_vm_rss_kb(status: &str) -> Option<u64> {
+    status.lines().find_map(|line| {
+        let rest = line.strip_prefix("VmRSS:")?;
+        let mut parts = rest.split_ascii_whitespace();
+        let value = parts.next()?.parse::<u64>().ok()?;
+        match parts.next() {
+            None | Some("kB") => Some(value),
+            Some(_) => None,
+        }
+    })
+}
+
+/// `(minflt, majflt)` from the `/proc/<pid>/stat` file at `path`; `None` when the file cannot
+/// be read or does not parse.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn read_proc_stat_faults_from(path: &Path) -> Option<(u64, u64)> {
+    fs::read_to_string(path)
+        .ok()
+        .and_then(|s| parse_proc_stat_faults(&s))
+}
+
+/// `VmRSS` in kB from the `/proc/<pid>/status` file at `path`; `None` when the file cannot be
+/// read or has no valid `VmRSS` line.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn read_proc_status_vm_rss_kb_from(path: &Path) -> Option<u64> {
+    fs::read_to_string(path)
+        .ok()
+        .and_then(|s| parse_proc_status_vm_rss_kb(&s))
+}
+
+#[cfg(target_os = "linux")]
+fn read_proc_counters() -> ProcCounters {
+    let faults = read_proc_stat_faults_from(Path::new("/proc/self/stat"));
+    let vm_rss_kb = read_proc_status_vm_rss_kb_from(Path::new("/proc/self/status"));
+    let (read_bytes, rchar) = read_proc_io_from(Path::new("/proc/self/io"));
+    ProcCounters {
+        minflt: faults.map(|f| f.0),
+        majflt: faults.map(|f| f.1),
+        vm_rss_kb,
+        read_bytes,
+        rchar,
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn read_proc_counters() -> ProcCounters {
+    ProcCounters::default()
+}
+
+/// Counters taken immediately before or immediately after one timed try.
+#[derive(Debug, Clone, Copy, Default)]
+struct TrySnapshot {
+    proc_counters: ProcCounters,
+    /// `CustomTableStore::block_cache_stats()`: `(hits, misses, used_bytes, entries)`.
+    block_cache: (u64, u64, usize, usize),
+    /// Optional per-tier split of the block cache counters. Reported only when present, so
+    /// the 4-tuple above stays the primary record.
+    block_cache_detail: Option<BlockCacheStatsDetailed>,
+}
+
+fn take_try_snapshot(db: &TrajectDb) -> TrySnapshot {
+    TrySnapshot {
+        proc_counters: read_proc_counters(),
+        block_cache: db.custom_tables().block_cache_stats(),
+        block_cache_detail: Some(db.custom_tables().block_cache_stats_detailed()),
+    }
+}
+
+/// One successful timed try of a query.
+#[derive(Debug, Clone)]
+struct TryRecord {
+    attempt: usize,
+    run_ms: f64,
+    before: TrySnapshot,
+    after: TrySnapshot,
+    /// One timing per statement, in script order, single-statement queries included. The
+    /// `per_try` JSON lists them only for multi-statement scripts; the per-query `stmt_ms` JSON
+    /// lists every one.
+    statements: Vec<StmtTiming<'static>>,
+}
+
+/// Result of the timed tries of one query.
+struct TimedTries {
+    runs_ms: Vec<f64>,
+    per_try: Vec<TryRecord>,
+    error: Option<String>,
+}
+
+/// Run up to `tries` timed attempts, stopping at the first error.
+///
+/// `snapshot` is called strictly outside the timed region: once before `t0` and once after
+/// the elapsed time has been captured. `exec` runs the query and may append per-statement
+/// times to the vector it is given; that vector is allocated before `t0` and copied into the
+/// try's record after the elapsed time is captured. `on_ok` receives each successful result
+/// after the second snapshot, so result handling is never timed. `runs_ms` and `per_try` always
+/// have the same length: one entry per successful try.
+fn run_timed_tries<'s, T>(
+    tries: usize,
+    mut snapshot: impl FnMut() -> TrySnapshot,
+    mut exec: impl FnMut(&mut Vec<StmtTiming<'s>>) -> Result<T>,
+    mut on_ok: impl FnMut(usize, T),
+) -> TimedTries {
+    let mut out = TimedTries {
+        runs_ms: Vec::with_capacity(tries),
+        per_try: Vec::with_capacity(tries),
+        error: None,
+    };
+    for attempt in 0..tries {
+        let mut stmt_times: Vec<StmtTiming<'s>> = Vec::with_capacity(4);
+        let before = snapshot();
+        let t0 = Instant::now();
+        let res = exec(&mut stmt_times);
+        let ms = t0.elapsed().as_secs_f64() * 1_000.0;
+        let after = snapshot();
+        match res {
+            Ok(value) => {
+                out.runs_ms.push(ms);
+                out.per_try.push(TryRecord {
+                    attempt,
+                    run_ms: ms,
+                    before,
+                    after,
+                    statements: stmt_times
+                        .into_iter()
+                        .map(StmtTiming::into_owned)
+                        .collect(),
+                });
+                on_ok(attempt, value);
+            }
+            Err(e) => {
+                out.error = Some(e.to_string());
+                break;
+            }
+        }
+    }
+    out
+}
+
+fn json_u64(v: u64) -> JsonValue {
+    JsonValue::Int(i64::try_from(v).unwrap_or(i64::MAX))
+}
+
+fn json_opt_u64(v: Option<u64>) -> JsonValue {
+    v.map_or(JsonValue::Null, json_u64)
+}
+
+/// `after - before` for a counter that only grows. `None` when either side is missing. A
+/// counter that moved backwards reports 0, so a delta is never negative.
+fn counter_delta(before: Option<u64>, after: Option<u64>) -> Option<u64> {
+    Some(after?.saturating_sub(before?))
+}
+
+/// Insert `read_bytes_delta` and `rchar_delta` (from `/proc/self/io`) into `m`. Each is `null`
+/// when either side is missing, as off Linux.
+fn insert_proc_io_deltas(
+    m: &mut BTreeMap<String, JsonValue>,
+    before: &ProcCounters,
+    after: &ProcCounters,
+) {
+    m.insert(
+        "read_bytes_delta".into(),
+        json_opt_u64(counter_delta(before.read_bytes, after.read_bytes)),
+    );
+    m.insert(
+        "rchar_delta".into(),
+        json_opt_u64(counter_delta(before.rchar, after.rchar)),
+    );
+}
+
+// =============================================================================
+// Process Phase Counters
+// =============================================================================
+//
+// The stretches of a benchmark process before its first query: start-up (from the first
+// statement of `main`; it includes the load phase when this process ran one), the
+// data-directory size walk, configuration, `TrajectDb::open`, and the work between open and
+// the first query. Each phase records its wall time and counter growth, so the time a fresh
+// process spends outside `open_ms` and the timed tries can be assigned to code paging (major
+// faults), first-touch memory (minor faults) or data reads (`read_bytes`). The counters around
+// open are read outside the open timer, so `open_ms` is unchanged.
+
+/// Process counters read at one point, with the time they were read.
+#[derive(Debug, Clone, Copy)]
+struct PhaseMark {
+    at: Instant,
+    counters: ProcCounters,
+}
+
+impl PhaseMark {
+    fn now() -> Self {
+        let counters = read_proc_counters();
+        Self {
+            at: Instant::now(),
+            counters,
+        }
+    }
+}
+
+/// Wall time and counters at both ends of one phase.
+#[derive(Debug, Clone, Copy)]
+struct PhaseRecord {
+    name: &'static str,
+    ms: f64,
+    before: ProcCounters,
+    after: ProcCounters,
+}
+
+impl PhaseRecord {
+    fn between(name: &'static str, start: &PhaseMark, end: &PhaseMark) -> Self {
+        Self {
+            name,
+            ms: end.at.saturating_duration_since(start.at).as_secs_f64() * 1_000.0,
+            before: start.counters,
+            after: end.counters,
+        }
+    }
+}
+
+/// Counters at the start of `main` and the phases before the first query, in time order.
+#[derive(Debug, Clone, Default)]
+struct ProcessPhases {
+    at_main_start: ProcCounters,
+    phases: Vec<PhaseRecord>,
+}
+
+/// Absolute counter values; each field is `null` when it could not be read.
+fn proc_counters_json(c: &ProcCounters) -> JsonValue {
+    let mut m: BTreeMap<String, JsonValue> = BTreeMap::new();
+    m.insert("minflt".into(), json_opt_u64(c.minflt));
+    m.insert("majflt".into(), json_opt_u64(c.majflt));
+    m.insert("vm_rss_kb".into(), json_opt_u64(c.vm_rss_kb));
+    m.insert("read_bytes".into(), json_opt_u64(c.read_bytes));
+    m.insert("rchar".into(), json_opt_u64(c.rchar));
+    JsonValue::Object(m)
+}
+
+/// JSON for one phase, with the same counter keys as a per-try record. Growing counters are
+/// non-negative deltas, `null` when either side is missing; RSS is reported before and after.
+fn phase_record_json(p: &PhaseRecord) -> JsonValue {
+    let mut m: BTreeMap<String, JsonValue> = BTreeMap::new();
+    m.insert("phase".into(), JsonValue::String(p.name.to_string()));
+    m.insert("ms".into(), JsonValue::Float(round3(p.ms)));
+    m.insert(
+        "minflt_delta".into(),
+        json_opt_u64(counter_delta(p.before.minflt, p.after.minflt)),
+    );
+    m.insert(
+        "majflt_delta".into(),
+        json_opt_u64(counter_delta(p.before.majflt, p.after.majflt)),
+    );
+    insert_proc_io_deltas(&mut m, &p.before, &p.after);
+    m.insert("vm_rss_kb_before".into(), json_opt_u64(p.before.vm_rss_kb));
+    m.insert("vm_rss_kb_after".into(), json_opt_u64(p.after.vm_rss_kb));
+    JsonValue::Object(m)
+}
+
+/// The report's top-level `process_phases` value; `null` when no query phase ran (load only).
+fn process_phases_json(p: Option<&ProcessPhases>) -> JsonValue {
+    let Some(p) = p else {
+        return JsonValue::Null;
+    };
+    let mut m: BTreeMap<String, JsonValue> = BTreeMap::new();
+    m.insert("at_main_start".into(), proc_counters_json(&p.at_main_start));
+    m.insert(
+        "phases".into(),
+        JsonValue::Array(p.phases.iter().map(phase_record_json).collect()),
+    );
+    JsonValue::Object(m)
+}
+
+/// JSON object with the per-tier block cache split for one try: a non-negative `_delta` for
+/// every counter, and the after-try level for every byte and entry count.
+fn block_cache_detail_json(b: &BlockCacheStatsDetailed, a: &BlockCacheStatsDetailed) -> JsonValue {
+    let deltas: [(&str, u64, u64); 16] = [
+        ("raw_hits_delta", b.raw_hits, a.raw_hits),
+        ("raw_misses_delta", b.raw_misses, a.raw_misses),
+        ("raw_misses_empty_delta", b.raw_misses_empty, a.raw_misses_empty),
+        ("raw_rejected_delta", b.raw_rejected, a.raw_rejected),
+        ("decoded_hits_delta", b.decoded_hits, a.decoded_hits),
+        ("decoded_misses_delta", b.decoded_misses, a.decoded_misses),
+        (
+            "decoded_rejected_budget_delta",
+            b.decoded_rejected_budget,
+            a.decoded_rejected_budget,
+        ),
+        (
+            "decoded_rejected_reserve_delta",
+            b.decoded_rejected_reserve,
+            a.decoded_rejected_reserve,
+        ),
+        ("parsed_hits_delta", b.parsed_hits, a.parsed_hits),
+        ("parsed_misses_delta", b.parsed_misses, a.parsed_misses),
+        ("parsed_rejected_delta", b.parsed_rejected, a.parsed_rejected),
+        (
+            "parsed_shard_drains_delta",
+            b.parsed_shard_drains,
+            a.parsed_shard_drains,
+        ),
+        (
+            "partial_not_admitted_delta",
+            b.partial_not_admitted,
+            a.partial_not_admitted,
+        ),
+        (
+            "sparse_not_admitted_delta",
+            b.sparse_not_admitted,
+            a.sparse_not_admitted,
+        ),
+        // Two sums for easier reading: all raw-tier misses, and all parsed-tier lookups.
+        (
+            "raw_misses_total_delta",
+            b.raw_misses.saturating_add(b.raw_misses_empty),
+            a.raw_misses.saturating_add(a.raw_misses_empty),
+        ),
+        (
+            "parsed_lookups_delta",
+            b.parsed_hits.saturating_add(b.parsed_misses),
+            a.parsed_hits.saturating_add(a.parsed_misses),
+        ),
+    ];
+    let levels: [(&str, usize); 7] = [
+        ("capacity_bytes", a.capacity_bytes),
+        ("raw_used_bytes_after", a.raw_used_bytes),
+        ("raw_entries_after", a.raw_entries),
+        ("decoded_used_bytes_after", a.decoded_used_bytes),
+        ("decoded_entries_after", a.decoded_entries),
+        ("parsed_used_bytes_after", a.parsed_used_bytes),
+        ("parsed_entries_after", a.parsed_entries),
+    ];
+    let mut m: BTreeMap<String, JsonValue> = BTreeMap::new();
+    for (key, before, after) in deltas {
+        m.insert(key.to_string(), json_u64(after.saturating_sub(before)));
+    }
+    for (key, level) in levels {
+        m.insert(key.to_string(), json_u64(level as u64));
+    }
+    JsonValue::Object(m)
+}
+
+/// JSON object for one try. Counters that only grow (faults, cache hits and misses) are
+/// reported as non-negative deltas; levels that can go down (RSS, cached bytes, entries) are
+/// reported as before/after values. Fault, read I/O and RSS fields are `null` off Linux.
+fn try_record_json(r: &TryRecord) -> JsonValue {
+    let mut m: BTreeMap<String, JsonValue> = BTreeMap::new();
+    m.insert("attempt".into(), JsonValue::Int(r.attempt as i64));
+    m.insert("run_ms".into(), JsonValue::Float(round3(r.run_ms)));
+    let (pb, pa) = (&r.before.proc_counters, &r.after.proc_counters);
+    m.insert(
+        "minflt_delta".into(),
+        json_opt_u64(counter_delta(pb.minflt, pa.minflt)),
+    );
+    m.insert(
+        "majflt_delta".into(),
+        json_opt_u64(counter_delta(pb.majflt, pa.majflt)),
+    );
+    insert_proc_io_deltas(&mut m, pb, pa);
+    m.insert("vm_rss_kb_before".into(), json_opt_u64(pb.vm_rss_kb));
+    m.insert("vm_rss_kb_after".into(), json_opt_u64(pa.vm_rss_kb));
+
+    let (bh, bm, bu, be) = r.before.block_cache;
+    let (ah, am, au, ae) = r.after.block_cache;
+    let mut bc: BTreeMap<String, JsonValue> = BTreeMap::new();
+    bc.insert("hits_delta".into(), json_u64(ah.saturating_sub(bh)));
+    bc.insert("misses_delta".into(), json_u64(am.saturating_sub(bm)));
+    bc.insert("used_bytes_before".into(), json_u64(bu as u64));
+    bc.insert("used_bytes_after".into(), json_u64(au as u64));
+    bc.insert("entries_before".into(), json_u64(be as u64));
+    bc.insert("entries_after".into(), json_u64(ae as u64));
+    m.insert("block_cache".into(), JsonValue::Object(bc));
+
+    if let (Some(bd), Some(ad)) = (
+        r.before.block_cache_detail.as_ref(),
+        r.after.block_cache_detail.as_ref(),
+    ) {
+        m.insert("block_cache_detail".into(), block_cache_detail_json(bd, ad));
+    }
+
+    // Listed for multi-statement scripts only: a single statement's time is `run_ms` itself,
+    // and the per-query `stmt_ms` array already carries every statement.
+    if r.statements.len() > 1 {
+        m.insert(
+            "statements".into(),
+            JsonValue::Array(
+                r.statements
+                    .iter()
+                    .map(|t| {
+                        let mut s: BTreeMap<String, JsonValue> = BTreeMap::new();
+                        s.insert("head".into(), JsonValue::String(t.head.to_ascii_uppercase()));
+                        s.insert("ms".into(), JsonValue::Float(round3(t.wall_ms)));
+                        JsonValue::Object(s)
+                    })
+                    .collect(),
+            ),
+        );
+    }
+    JsonValue::Object(m)
+}
+
+/// Value of `GLIBC_TUNABLES` when set and non-empty. A run with changed allocator tunables
+/// is a diagnostic pass only: it is never a reported result and is never applied to another
+/// engine for comparison.
+fn glibc_tunables_env() -> Option<String> {
+    std::env::var("GLIBC_TUNABLES")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
 }
 
 // =============================================================================
@@ -4152,11 +4716,26 @@ struct QueryBenchRecord {
     hot_min_ms: Option<f64>,
     warm_median_ms: Option<f64>,
     min_ms: Option<f64>,
+    /// Per-run engine `elapsed_ms` of the returned (SELECT) result, aligned with `runs_ms`.
+    /// Per-run statement timings live in `per_try[i].statements` and are written as `stmt_ms`.
+    engine_elapsed_ms: Vec<f64>,
     columns: Vec<String>,
     row_count: usize,
     sample_rows: Vec<Vec<JsonValue>>,
     rows: Option<Vec<Vec<JsonValue>>>,
     error: Option<String>,
+    /// One record per successful try, in the same order as `runs_ms`.
+    per_try: Vec<TryRecord>,
+    /// 0-based position of this query among the queries run by this process.
+    ordinal_in_process: usize,
+    /// Milliseconds from the end of `TrajectDb::open` to the start of this query (before the
+    /// per-query cache clear), so results can be compared by process age.
+    ms_since_open_at_start: f64,
+}
+
+/// JSON array of the per-try records of one query; its length equals `runs_ms.len()`.
+fn per_try_json(q: &QueryBenchRecord) -> JsonValue {
+    JsonValue::Array(q.per_try.iter().map(try_record_json).collect())
 }
 
 struct ReportContext<'a> {
@@ -4174,6 +4753,9 @@ struct ReportContext<'a> {
     block_cache_stats: Option<(u64, u64, usize, usize)>,
     queries: &'a [QueryBenchRecord],
     completed: bool,
+    /// Counters for start-up, the size walk, open and the work before the first query;
+    /// `None` when no query phase ran (load only).
+    process_phases: Option<&'a ProcessPhases>,
 }
 
 fn round3(v: f64) -> f64 {
@@ -4272,6 +4854,16 @@ fn write_json_report(path: &Path, ctx: &ReportContext<'_>) -> Result<()> {
     let mut root: BTreeMap<String, JsonValue> = BTreeMap::new();
     root.insert("completed".into(), JsonValue::Bool(ctx.completed));
     root.insert("engine".into(), JsonValue::String("trajectdb".to_string()));
+    // A run with GLIBC_TUNABLES set is a diagnostic pass, never a reported result.
+    let glibc_tunables = glibc_tunables_env();
+    root.insert(
+        "diagnostic_only".into(),
+        JsonValue::Bool(glibc_tunables.is_some()),
+    );
+    root.insert(
+        "glibc_tunables".into(),
+        glibc_tunables.map_or(JsonValue::Null, JsonValue::String),
+    );
     root.insert("scale_factor".into(), JsonValue::Float(ctx.scale_factor));
     root.insert(
         "q11_fraction".into(),
@@ -4388,6 +4980,10 @@ fn write_json_report(path: &Path, ctx: &ReportContext<'_>) -> Result<()> {
         "open_ms".into(),
         ctx.open_ms
             .map_or(JsonValue::Null, |ms| JsonValue::Float(round3(ms))),
+    );
+    root.insert(
+        "process_phases".into(),
+        process_phases_json(ctx.process_phases),
     );
     root.insert(
         "query_cache_hits".into(),
@@ -4509,6 +5105,53 @@ fn write_json_report(path: &Path, ctx: &ReportContext<'_>) -> Result<()> {
             q.min_ms
                 .map_or(JsonValue::Null, |v| JsonValue::Float(round3(v))),
         );
+        // New keys only: per-statement timings and engine-reported time. Existing keys above are
+        // unchanged so parity and scorecard tooling keep reading `runs_ms` / `cold_ms` / `hot_min_ms`.
+        // `stmt_ms` holds one inner array per successful run (taken from `per_try`, so it lines
+        // up with `runs_ms`), single-statement queries included.
+        qm.insert(
+            "stmt_ms".into(),
+            JsonValue::Array(
+                q.per_try
+                    .iter()
+                    .map(|run| {
+                        JsonValue::Array(
+                            run.statements
+                                .iter()
+                                .map(|t| {
+                                    let mut o: BTreeMap<String, JsonValue> = BTreeMap::new();
+                                    o.insert("kind".into(), JsonValue::String(stmt_kind(&t.head)));
+                                    o.insert("wall_ms".into(), JsonValue::Float(round3(t.wall_ms)));
+                                    o.insert(
+                                        "engine_ms".into(),
+                                        JsonValue::Float(round3(t.engine_ms)),
+                                    );
+                                    JsonValue::Object(o)
+                                })
+                                .collect(),
+                        )
+                    })
+                    .collect(),
+            ),
+        );
+        qm.insert(
+            "engine_elapsed_ms".into(),
+            JsonValue::Array(
+                q.engine_elapsed_ms
+                    .iter()
+                    .map(|&v| JsonValue::Float(round3(v)))
+                    .collect(),
+            ),
+        );
+        qm.insert("per_try".into(), per_try_json(q));
+        qm.insert(
+            "ordinal_in_process".into(),
+            JsonValue::Int(q.ordinal_in_process as i64),
+        );
+        qm.insert(
+            "ms_since_open_at_start".into(),
+            JsonValue::Float(round3(q.ms_since_open_at_start)),
+        );
         qm.insert(
             "columns".into(),
             JsonValue::Array(
@@ -4587,7 +5230,11 @@ fn write_json_report(path: &Path, ctx: &ReportContext<'_>) -> Result<()> {
     Ok(())
 }
 
-fn run_query_phase(cli: &CliConfig, load_summary: Option<&LoadSummary>) -> Result<()> {
+fn run_query_phase(
+    cli: &CliConfig,
+    load_summary: Option<&LoadSummary>,
+    main_start: &PhaseMark,
+) -> Result<()> {
     if !cli.data_dir.exists() {
         return Err(DbError::InvalidArgument(format!(
             "--data-dir '{}' does not exist",
@@ -4595,7 +5242,9 @@ fn run_query_phase(cli: &CliConfig, load_summary: Option<&LoadSummary>) -> Resul
         )));
     }
 
+    let before_disk_walk = PhaseMark::now();
     let disk = measure_disk_breakdown(&cli.data_dir)?;
+    let after_disk_walk = PhaseMark::now();
 
     let mut cfg = DbConfig::new(&cli.data_dir);
     cfg.enable_query_cache = false;
@@ -4608,9 +5257,13 @@ fn run_query_phase(cli: &CliConfig, load_summary: Option<&LoadSummary>) -> Resul
     };
     cfg.max_query_memory_bytes = cli.max_query_memory_mb.saturating_mul(1024 * 1024);
 
+    // Counters are read before the open timer starts and after it stops, never inside it.
+    let before_open = PhaseMark::now();
     let t_open = Instant::now();
     let db = TrajectDb::open(cfg)?;
-    let open_ms = t_open.elapsed().as_secs_f64() * 1_000.0;
+    let opened_at = Instant::now();
+    let open_ms = opened_at.duration_since(t_open).as_secs_f64() * 1_000.0;
+    let after_open = PhaseMark::now();
 
     let mut table_rows = BTreeMap::new();
     let mut table_segments = BTreeMap::new();
@@ -4672,11 +5325,28 @@ fn run_query_phase(cli: &CliConfig, load_summary: Option<&LoadSummary>) -> Resul
         },
         cli.drop_os_caches,
     );
+    if let Some(tunables) = glibc_tunables_env() {
+        println!(
+            "  DIAGNOSTIC ONLY: GLIBC_TUNABLES={tunables} is set; this run is not a reported result"
+        );
+    }
     println!(
         "\n{:<5} | {:>9} | {:>9} | {:>9} | {:>10} | {:>6} | {:<6} | Sample",
         "Query", "Cold(ms)", "Run1(ms)", "Run2(ms)", "HotMin(ms)", "Rows", "Status"
     );
     println!("{}", "-".repeat(104));
+
+    let before_queries = PhaseMark::now();
+    let process_phases = ProcessPhases {
+        at_main_start: main_start.counters,
+        phases: vec![
+            PhaseRecord::between("startup", main_start, &before_disk_walk),
+            PhaseRecord::between("disk_walk", &before_disk_walk, &after_disk_walk),
+            PhaseRecord::between("pre_open", &after_disk_walk, &before_open),
+            PhaseRecord::between("open", &before_open, &after_open),
+            PhaseRecord::between("post_open", &after_open, &before_queries),
+        ],
+    };
 
     let mut records: Vec<QueryBenchRecord> = Vec::with_capacity(selected.len());
 
@@ -4684,6 +5354,8 @@ fn run_query_phase(cli: &CliConfig, load_summary: Option<&LoadSummary>) -> Resul
         let (sql_owned, q11_fraction) = build_tpch_query_sql(q_nr, scale_factor);
         let sql = sql_owned.as_str();
         let qid = format!("Q{q_nr:02}");
+        let ordinal_in_process = records.len();
+        let ms_since_open_at_start = opened_at.elapsed().as_secs_f64() * 1_000.0;
 
         if cli.clear_cache_per_query {
             db.custom_tables().clear_block_cache();
@@ -4692,34 +5364,36 @@ fn run_query_phase(cli: &CliConfig, load_summary: Option<&LoadSummary>) -> Resul
             drop_linux_os_page_cache()?;
         }
 
-        let mut runs_ms: Vec<f64> = Vec::with_capacity(cli.tries);
         let mut columns: Vec<String> = Vec::new();
         let mut row_count: usize = 0;
         let mut sample_rows: Vec<Vec<JsonValue>> = Vec::new();
         let mut full_rows: Option<Vec<Vec<JsonValue>>> = None;
-        let mut err_msg: Option<String> = None;
+        let mut engine_elapsed_ms: Vec<f64> = Vec::with_capacity(cli.tries);
 
-        for attempt in 0..cli.tries {
-            let t0 = Instant::now();
-            match execute_tpch_sql(&db, q_nr, sql) {
-                Ok(res) => {
-                    let ms = t0.elapsed().as_secs_f64() * 1_000.0;
-                    runs_ms.push(ms);
-                    row_count = res.rows.len();
-                    if attempt == 0 {
-                        columns = res.columns;
-                        sample_rows = res.rows.iter().take(3).cloned().collect();
-                        if cli.save_rows {
-                            full_rows = Some(res.rows);
-                        }
+        // Counters are read before t0 and after the elapsed time is captured, never inside
+        // the timed region. The headline timer still covers the whole statement sequence;
+        // per-statement times are recorded inside it into a vector allocated before t0.
+        let timed = run_timed_tries(
+            cli.tries,
+            || take_try_snapshot(&db),
+            |stmt_times| execute_tpch_sql(&db, q_nr, sql, stmt_times),
+            |attempt, res: QueryResult| {
+                engine_elapsed_ms.push(res.elapsed_ms);
+                row_count = res.rows.len();
+                if attempt == 0 {
+                    columns = res.columns;
+                    sample_rows = res.rows.iter().take(3).cloned().collect();
+                    if cli.save_rows {
+                        full_rows = Some(res.rows);
                     }
                 }
-                Err(e) => {
-                    err_msg = Some(e.to_string());
-                    break;
-                }
-            }
-        }
+            },
+        );
+        let TimedTries {
+            runs_ms,
+            per_try,
+            error: err_msg,
+        } = timed;
 
         let cold_ms = runs_ms.first().copied();
         let run1_ms = runs_ms.get(1).copied();
@@ -4774,11 +5448,15 @@ fn run_query_phase(cli: &CliConfig, load_summary: Option<&LoadSummary>) -> Resul
             hot_min_ms,
             warm_median_ms,
             min_ms,
+            engine_elapsed_ms,
             columns,
             row_count,
             sample_rows,
             rows: full_rows,
             error: err_msg,
+            per_try,
+            ordinal_in_process,
+            ms_since_open_at_start,
         });
 
         if let Some(ref out_path) = cli.out_json {
@@ -4799,6 +5477,7 @@ fn run_query_phase(cli: &CliConfig, load_summary: Option<&LoadSummary>) -> Resul
                 block_cache_stats: Some(bc),
                 queries: &records,
                 completed: false,
+                process_phases: Some(&process_phases),
             };
             write_json_report(out_path, &report_ctx)?;
         }
@@ -4880,6 +5559,7 @@ fn run_query_phase(cli: &CliConfig, load_summary: Option<&LoadSummary>) -> Resul
             block_cache_stats: Some(bc_stats),
             queries: &records,
             completed: true,
+            process_phases: Some(&process_phases),
         };
         write_json_report(out_path, &report_ctx)?;
         println!("  JSON Report    : {}", out_path.display());
@@ -4899,7 +5579,7 @@ fn run_query_phase(cli: &CliConfig, load_summary: Option<&LoadSummary>) -> Resul
     Ok(())
 }
 
-fn run(args: &[String]) -> Result<()> {
+fn run(args: &[String], main_start: &PhaseMark) -> Result<()> {
     let Some(cli) = parse_cli(args)? else {
         return Ok(());
     };
@@ -4937,6 +5617,7 @@ fn run(args: &[String]) -> Result<()> {
                 block_cache_stats: None,
                 queries: &[],
                 completed: true,
+                process_phases: None,
             };
             write_json_report(out_path, &report_ctx)?;
             println!("  JSON Report    : {}", out_path.display());
@@ -4944,12 +5625,15 @@ fn run(args: &[String]) -> Result<()> {
         return Ok(());
     }
 
-    run_query_phase(&cli, load_summary.as_ref())
+    run_query_phase(&cli, load_summary.as_ref(), main_start)
 }
 
 fn main() {
+    // First statement, so the start-up phase covers everything `main` does before the query
+    // phase; faults counted here already include those of process start and dynamic loading.
+    let main_start = PhaseMark::now();
     let args: Vec<String> = std::env::args().skip(1).collect();
-    if let Err(e) = run(&args) {
+    if let Err(e) = run(&args, &main_start) {
         eprintln!("ERROR: {e}");
         std::process::exit(1);
     }
@@ -4981,5 +5665,732 @@ mod tests {
         rows.insert("supplier".to_string(), 100_000u64);
         assert!((resolve_scale_factor(None, &rows) - 10.0).abs() < 1e-9);
         assert!((resolve_scale_factor(Some(2.5), &rows) - 2.5).abs() < 1e-9);
+    }
+
+    #[test]
+    fn split_sql_statements_handles_quotes_comments_and_empty_pieces() {
+        assert_eq!(split_sql_statements("SELECT 1"), vec!["SELECT 1"]);
+        assert_eq!(split_sql_statements("SELECT 1;"), vec!["SELECT 1"]);
+        assert_eq!(
+            split_sql_statements("CREATE VIEW v AS SELECT 1; SELECT * FROM v; DROP VIEW v;"),
+            vec!["CREATE VIEW v AS SELECT 1", "SELECT * FROM v", "DROP VIEW v"]
+        );
+        // `;` inside a string literal (including an escaped quote) does not split.
+        assert_eq!(
+            split_sql_statements("SELECT 'a;b', 'it''s;x'; SELECT 2"),
+            vec!["SELECT 'a;b', 'it''s;x'", "SELECT 2"]
+        );
+        // `;` inside a `--` comment does not split; the comment stays with its statement.
+        assert_eq!(
+            split_sql_statements("SELECT 1 -- a;b\n; SELECT 2"),
+            vec!["SELECT 1 -- a;b", "SELECT 2"]
+        );
+        // Empty pieces and whitespace-only input give no statements.
+        assert_eq!(split_sql_statements(" ; ;\n ;"), Vec::<&str>::new());
+        assert_eq!(split_sql_statements(""), Vec::<&str>::new());
+    }
+
+    fn stub_result(elapsed_ms: f64, rows: usize) -> QueryResult {
+        QueryResult {
+            columns: vec!["c".to_string()],
+            rows: vec![vec![JsonValue::Int(1)]; rows],
+            elapsed_ms,
+            segments_scanned: 0,
+            segments_pruned: 0,
+            text_output: None,
+            extra_json: None,
+        }
+    }
+
+    fn json_obj(v: &JsonValue) -> &BTreeMap<String, JsonValue> {
+        match v {
+            JsonValue::Object(m) => m,
+            other => panic!("expected a JSON object, got {other:?}"),
+        }
+    }
+
+    fn assert_non_negative_int(m: &BTreeMap<String, JsonValue>, key: &str) {
+        match m.get(key) {
+            Some(JsonValue::Int(v)) => assert!(*v >= 0, "{key} must be non-negative, got {v}"),
+            other => panic!("{key} must be an integer, got {other:?}"),
+        }
+    }
+
+    fn sample_snapshot(base: u64) -> TrySnapshot {
+        TrySnapshot {
+            proc_counters: ProcCounters {
+                minflt: Some(1_000 + base),
+                majflt: Some(base / 10),
+                vm_rss_kb: Some(50_000 + base),
+                read_bytes: Some(4_096 * base),
+                rchar: Some(8_192 * base),
+            },
+            block_cache: (base, 2 * base, 4_096 + base as usize, 3),
+            block_cache_detail: Some(BlockCacheStatsDetailed {
+                capacity_bytes: 1 << 20,
+                raw_hits: base,
+                raw_misses_empty: base,
+                parsed_hits: base,
+                parsed_misses: 2 * base,
+                partial_not_admitted: base,
+                ..Default::default()
+            }),
+        }
+    }
+
+    #[test]
+    fn run_sql_script_times_each_statement() {
+        // 3-statement script: one timing entry per statement, in order, with the SELECT result
+        // returned and each entry carrying the engine time of its own statement.
+        let mut seen: Vec<String> = Vec::new();
+        let mut timings: Vec<StmtTiming<'_>> = Vec::new();
+        let res = run_sql_script(
+            15,
+            "CREATE VIEW v AS SELECT 1; SELECT * FROM v; DROP VIEW v",
+            &mut timings,
+            |stmt| {
+                seen.push(stmt.to_string());
+                Ok(match stmt_kind(stmt).as_str() {
+                    "select" => stub_result(2.0, 3),
+                    "create" => stub_result(1.0, 0),
+                    _ => stub_result(0.5, 0),
+                })
+            },
+        )
+        .unwrap();
+        assert_eq!(seen.len(), 3);
+        assert_eq!(res.rows.len(), 3, "the SELECT result must be returned");
+        assert_eq!(timings.len(), 3);
+        let kinds: Vec<String> = timings.iter().map(|t| stmt_kind(&t.head)).collect();
+        assert_eq!(kinds, vec!["create", "select", "drop"]);
+        // `head` keeps the keyword as written; it borrows from the script.
+        assert!(matches!(timings[0].head, Cow::Borrowed("CREATE")));
+        assert_eq!(timings[0].engine_ms, 1.0);
+        assert_eq!(timings[1].engine_ms, 2.0);
+        assert_eq!(timings[2].engine_ms, 0.5);
+        assert!(timings.iter().all(|t| t.wall_ms >= 0.0));
+
+        // Single statement: exactly one entry.
+        let mut timings1: Vec<StmtTiming<'_>> = Vec::new();
+        let res1 =
+            run_sql_script(1, "SELECT 1", &mut timings1, |_| Ok(stub_result(4.0, 1))).unwrap();
+        assert_eq!(res1.rows.len(), 1);
+        assert_eq!(timings1.len(), 1);
+        assert_eq!(stmt_kind(&timings1[0].head), "select");
+        assert_eq!(timings1[0].engine_ms, 4.0);
+
+        // The owned copy kept in a per-try record holds the same values.
+        let owned = timings1[0].clone().into_owned();
+        assert_eq!(owned, timings1[0]);
+    }
+
+    #[test]
+    fn run_sql_script_error_keeps_q15_cleanup() {
+        // A failing SELECT in Q15 still issues the cleanup DROP and returns the original error.
+        let mut seen: Vec<String> = Vec::new();
+        let mut timings: Vec<StmtTiming<'_>> = Vec::new();
+        let err = run_sql_script(
+            15,
+            "CREATE VIEW revenue0 AS SELECT 1; SELECT x; DROP VIEW revenue0",
+            &mut timings,
+            |stmt| {
+                seen.push(stmt.to_string());
+                if stmt.starts_with("SELECT") {
+                    Err(DbError::QueryExec("boom".into()))
+                } else {
+                    Ok(stub_result(0.0, 0))
+                }
+            },
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("boom"));
+        assert_eq!(
+            seen,
+            vec![
+                "CREATE VIEW revenue0 AS SELECT 1".to_string(),
+                "SELECT x".to_string(),
+                "DROP VIEW IF EXISTS revenue0".to_string(),
+            ]
+        );
+        // Only the statement that succeeded before the error is timed; the cleanup is not.
+        assert_eq!(timings.len(), 1);
+        assert_eq!(stmt_kind(&timings[0].head), "create");
+    }
+
+    #[test]
+    fn proc_stat_parser_handles_comm_with_spaces_and_parens() {
+        // `comm` holds spaces and a ')' of its own; only the last ')' ends it.
+        let tricky =
+            "4242 (tpch bench) (x)) R 1 4242 4242 0 -1 4194304 1234 55 7 0 10 2 0 0 20 0 17 0";
+        assert_eq!(parse_proc_stat_faults(tricky), Some((1234, 7)));
+        let plain = "1 (init) S 0 1 1 0 -1 4194560 900 0 3 0 5 6";
+        assert_eq!(parse_proc_stat_faults(plain), Some((900, 3)));
+        // Boundary: the line ends right after majflt.
+        let shortest = "7 (a) S 0 0 0 0 0 0 11 0 22";
+        assert_eq!(parse_proc_stat_faults(shortest), Some((11, 22)));
+        // Malformed input gives None rather than a wrong count.
+        assert_eq!(parse_proc_stat_faults(""), None);
+        assert_eq!(parse_proc_stat_faults("12 (no close paren S 0 1"), None);
+        assert_eq!(parse_proc_stat_faults("7 (a) S 0 0 0 0 0 0 11 0"), None);
+        assert_eq!(parse_proc_stat_faults("7 (a) S 0 0 0 0 0 0 x 0 22"), None);
+        assert_eq!(parse_proc_stat_faults("7 (a) S 0 0 0 0 0 0 -1 0 22"), None);
+    }
+
+    #[test]
+    fn proc_status_parser_reads_vm_rss_in_kb() {
+        let status =
+            "Name:\ttpch bench\nVmPeak:\t  204800 kB\nVmRSS:\t   20480 kB\nThreads:\t17\n";
+        assert_eq!(parse_proc_status_vm_rss_kb(status), Some(20_480));
+        assert_eq!(parse_proc_status_vm_rss_kb("VmRSS:\t0 kB"), Some(0));
+        assert_eq!(parse_proc_status_vm_rss_kb(""), None);
+        assert_eq!(parse_proc_status_vm_rss_kb("Name:\tx\nVmHWM:\t 10 kB\n"), None);
+        assert_eq!(parse_proc_status_vm_rss_kb("VmRSS:\tabc kB\n"), None);
+        assert_eq!(parse_proc_status_vm_rss_kb("VmRSS:\t10 MB\n"), None);
+    }
+
+    #[test]
+    fn proc_counters_are_present_only_on_linux() {
+        let c = read_proc_counters();
+        let on_linux = cfg!(target_os = "linux");
+        assert_eq!(c.minflt.is_some(), on_linux);
+        assert_eq!(c.majflt.is_some(), on_linux);
+        assert_eq!(c.vm_rss_kb.is_some(), on_linux);
+    }
+
+    #[test]
+    fn try_json_reports_null_when_process_counters_are_missing() {
+        let rec = TryRecord {
+            attempt: 0,
+            run_ms: 1.5,
+            before: TrySnapshot::default(),
+            after: TrySnapshot::default(),
+            statements: Vec::new(),
+        };
+        let json = try_record_json(&rec);
+        let m = json_obj(&json);
+        for key in [
+            "minflt_delta",
+            "majflt_delta",
+            "vm_rss_kb_before",
+            "vm_rss_kb_after",
+        ] {
+            assert_eq!(m.get(key), Some(&JsonValue::Null), "{key} must be null");
+        }
+        // The optional split is omitted when absent; single statements list no statements.
+        assert!(!m.contains_key("block_cache_detail"));
+        assert!(!m.contains_key("statements"));
+        let bc = json_obj(&m["block_cache"]);
+        assert_eq!(bc.get("hits_delta"), Some(&JsonValue::Int(0)));
+        assert_eq!(bc.get("entries_after"), Some(&JsonValue::Int(0)));
+
+        // One side missing is also null, never a guess.
+        let mut half = rec.clone();
+        half.after.proc_counters.minflt = Some(10);
+        let json_half = try_record_json(&half);
+        assert_eq!(json_obj(&json_half).get("minflt_delta"), Some(&JsonValue::Null));
+
+        // A single recorded statement is still not listed: its time is `run_ms` itself.
+        let mut single = rec.clone();
+        single.statements.push(StmtTiming {
+            head: Cow::Borrowed("SELECT"),
+            wall_ms: 1.25,
+            engine_ms: 1.0,
+        });
+        assert!(!json_obj(&try_record_json(&single)).contains_key("statements"));
+    }
+
+    #[test]
+    fn counter_deltas_are_never_negative_and_levels_keep_direction() {
+        assert_eq!(counter_delta(Some(10), Some(25)), Some(15));
+        assert_eq!(counter_delta(Some(25), Some(25)), Some(0));
+        // A counter that moved backwards reports 0, not a negative value.
+        assert_eq!(counter_delta(Some(25), Some(10)), Some(0));
+        assert_eq!(counter_delta(None, Some(10)), None);
+        assert_eq!(counter_delta(Some(10), None), None);
+
+        // Every counter in `before` is larger than in `after`.
+        let rec = TryRecord {
+            attempt: 1,
+            run_ms: 2.0,
+            before: sample_snapshot(50),
+            after: sample_snapshot(5),
+            statements: Vec::new(),
+        };
+        let json = try_record_json(&rec);
+        let m = json_obj(&json);
+        assert_eq!(m.get("minflt_delta"), Some(&JsonValue::Int(0)));
+        assert_eq!(m.get("majflt_delta"), Some(&JsonValue::Int(0)));
+        let bc = json_obj(&m["block_cache"]);
+        assert_eq!(bc.get("hits_delta"), Some(&JsonValue::Int(0)));
+        assert_eq!(bc.get("misses_delta"), Some(&JsonValue::Int(0)));
+        // Levels are reported as read, in either direction.
+        assert_eq!(bc.get("used_bytes_before"), Some(&JsonValue::Int(4_146)));
+        assert_eq!(bc.get("used_bytes_after"), Some(&JsonValue::Int(4_101)));
+        assert_eq!(m.get("vm_rss_kb_before"), Some(&JsonValue::Int(50_050)));
+        assert_eq!(m.get("vm_rss_kb_after"), Some(&JsonValue::Int(50_005)));
+        let detail = json_obj(&m["block_cache_detail"]);
+        for (key, value) in detail {
+            if key.ends_with("_delta") {
+                assert_eq!(value, &JsonValue::Int(0), "{key} must clamp to 0");
+            }
+        }
+    }
+
+    #[test]
+    fn timed_tries_record_one_entry_per_try_with_snapshots_outside_the_timed_call() {
+        use std::cell::{Cell, RefCell};
+
+        let log: RefCell<Vec<&'static str>> = RefCell::new(Vec::new());
+        let tick = Cell::new(0u64);
+        let mut seen: Vec<(usize, u32)> = Vec::new();
+        let out = run_timed_tries(
+            3,
+            || {
+                log.borrow_mut().push("snapshot");
+                tick.set(tick.get() + 10);
+                sample_snapshot(tick.get())
+            },
+            |stmt_times: &mut Vec<StmtTiming<'static>>| {
+                log.borrow_mut().push("exec");
+                stmt_times.push(StmtTiming {
+                    head: Cow::Borrowed("create"),
+                    wall_ms: 0.25,
+                    engine_ms: 0.2,
+                });
+                stmt_times.push(StmtTiming {
+                    head: Cow::Borrowed("select"),
+                    wall_ms: 0.5,
+                    engine_ms: 0.4,
+                });
+                Ok(7u32)
+            },
+            |attempt, v| seen.push((attempt, v)),
+        );
+        assert!(out.error.is_none());
+        assert_eq!(out.runs_ms.len(), 3);
+        assert_eq!(out.per_try.len(), 3, "one per-try record per try");
+        assert_eq!(seen, vec![(0, 7), (1, 7), (2, 7)]);
+        assert_eq!(
+            *log.borrow(),
+            ["snapshot", "exec", "snapshot"].repeat(3),
+            "counters must be read before and after the timed call, never inside it"
+        );
+        for (i, rec) in out.per_try.iter().enumerate() {
+            assert_eq!(rec.attempt, i);
+            assert_eq!(rec.run_ms.to_bits(), out.runs_ms[i].to_bits());
+            assert!(rec.run_ms >= 0.0);
+            let json = try_record_json(rec);
+            let m = json_obj(&json);
+            assert_non_negative_int(m, "minflt_delta");
+            assert_non_negative_int(m, "majflt_delta");
+            assert_eq!(m.get("minflt_delta"), Some(&JsonValue::Int(10)));
+            let bc = json_obj(&m["block_cache"]);
+            assert_non_negative_int(bc, "hits_delta");
+            assert_non_negative_int(bc, "misses_delta");
+            let detail = json_obj(&m["block_cache_detail"]);
+            for key in detail.keys().filter(|k| k.ends_with("_delta")) {
+                assert_non_negative_int(detail, key);
+            }
+            assert_eq!(detail.get("parsed_hits_delta"), Some(&JsonValue::Int(10)));
+            assert_eq!(detail.get("parsed_lookups_delta"), Some(&JsonValue::Int(30)));
+            assert_eq!(detail.get("raw_misses_total_delta"), Some(&JsonValue::Int(10)));
+            let JsonValue::Array(stmts) = &m["statements"] else {
+                panic!("multi-statement tries must list their statements");
+            };
+            assert_eq!(stmts.len(), 2);
+            assert_eq!(
+                json_obj(&stmts[0]).get("head"),
+                Some(&JsonValue::String("CREATE".into()))
+            );
+            assert_eq!(
+                json_obj(&stmts[1]).get("head"),
+                Some(&JsonValue::String("SELECT".into()))
+            );
+            // `ms` is the statement's wall time.
+            assert_eq!(json_obj(&stmts[0]).get("ms"), Some(&JsonValue::Float(0.25)));
+        }
+
+        // The report's per-query array has exactly one entry per try.
+        let record = QueryBenchRecord {
+            index: 1,
+            id: "Q01".into(),
+            sql: String::new(),
+            q11_fraction: None,
+            runs_ms: out.runs_ms.clone(),
+            cold_ms: out.runs_ms.first().copied(),
+            hot_min_ms: None,
+            warm_median_ms: None,
+            min_ms: None,
+            engine_elapsed_ms: Vec::new(),
+            columns: Vec::new(),
+            row_count: 0,
+            sample_rows: Vec::new(),
+            rows: None,
+            error: None,
+            per_try: out.per_try.clone(),
+            ordinal_in_process: 0,
+            ms_since_open_at_start: 0.0,
+        };
+        let JsonValue::Array(arr) = per_try_json(&record) else {
+            panic!("per_try must be an array");
+        };
+        assert_eq!(arr.len(), record.runs_ms.len());
+        assert_eq!(arr.len(), 3);
+    }
+
+    #[test]
+    fn timed_tries_stop_at_the_first_error_and_keep_lengths_equal() {
+        let mut calls = 0usize;
+        let out = run_timed_tries(
+            4,
+            TrySnapshot::default,
+            |_stmts: &mut Vec<StmtTiming<'static>>| {
+                calls += 1;
+                if calls == 2 {
+                    Err(DbError::QueryExec("boom".into()))
+                } else {
+                    Ok(())
+                }
+            },
+            |_, ()| {},
+        );
+        assert_eq!(calls, 2);
+        assert_eq!(out.runs_ms.len(), 1);
+        assert_eq!(out.per_try.len(), out.runs_ms.len());
+        assert!(out.error.as_deref().is_some_and(|e| e.contains("boom")));
+    }
+
+    #[test]
+    fn timed_tries_with_zero_tries_record_nothing() {
+        let mut snapshots = 0usize;
+        let out = run_timed_tries(
+            0,
+            || {
+                snapshots += 1;
+                TrySnapshot::default()
+            },
+            |_stmts: &mut Vec<StmtTiming<'static>>| Ok(()),
+            |_, ()| {},
+        );
+        assert_eq!(snapshots, 0);
+        assert!(out.runs_ms.is_empty());
+        assert!(out.per_try.is_empty());
+        assert!(out.error.is_none());
+    }
+
+    // The tests below run under `cargo test --example tpch_bench` (and the CI
+    // `cargo nextest run --all-targets`); a plain `cargo test` builds examples without running
+    // their tests.
+
+    #[test]
+    fn proc_io_parser_reads_read_bytes_and_rchar() {
+        let io = "rchar: 323934931\nwchar: 323929600\nsyscr: 632687\nsyscw: 632675\n\
+                  read_bytes: 4096\nwrite_bytes: 323932160\ncancelled_write_bytes: 0\n";
+        assert_eq!(parse_proc_io(io), (Some(4_096), Some(323_934_931)));
+        // Boundary: zero values and no trailing newline.
+        assert_eq!(parse_proc_io("rchar: 0\nread_bytes: 0"), (Some(0), Some(0)));
+        // A missing field is None; the other one is still read.
+        assert_eq!(parse_proc_io("rchar: 17\nwchar: 3\n"), (None, Some(17)));
+        assert_eq!(parse_proc_io("read_bytes: 8192\n"), (Some(8_192), None));
+        // Malformed values and empty input give None rather than a wrong count.
+        assert_eq!(parse_proc_io("rchar: x\nread_bytes: -1\n"), (None, None));
+        assert_eq!(parse_proc_io("rchar 5\nread_bytes\n"), (None, None));
+        assert_eq!(parse_proc_io(""), (None, None));
+        // Fields whose names only contain the wanted names are not taken.
+        assert_eq!(
+            parse_proc_io("write_bytes: 5\ncancelled_write_bytes: 6\n"),
+            (None, None)
+        );
+    }
+
+    #[test]
+    fn proc_io_reader_gives_none_when_the_file_cannot_be_read() {
+        let dir =
+            std::env::temp_dir().join(format!("tpch_bench_proc_io_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        assert_eq!(read_proc_io_from(&dir.join("missing")), (None, None));
+        // A directory cannot be read as text either.
+        assert_eq!(read_proc_io_from(&dir), (None, None));
+        let path = dir.join("io");
+        fs::write(&path, "rchar: 10\nread_bytes: 20\n").unwrap();
+        assert_eq!(read_proc_io_from(&path), (Some(20), Some(10)));
+        let _ = fs::remove_dir_all(&dir);
+        if !cfg!(target_os = "linux") {
+            let c = read_proc_counters();
+            assert_eq!((c.read_bytes, c.rchar), (None, None));
+        }
+    }
+
+    #[test]
+    fn proc_stat_and_status_readers_give_none_for_missing_or_truncated_files() {
+        let dir =
+            std::env::temp_dir().join(format!("tpch_bench_proc_stat_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        assert_eq!(read_proc_stat_faults_from(&dir.join("missing")), None);
+        assert_eq!(read_proc_status_vm_rss_kb_from(&dir.join("missing")), None);
+        assert_eq!(read_proc_stat_faults_from(&dir), None);
+        assert_eq!(read_proc_status_vm_rss_kb_from(&dir), None);
+
+        let stat = dir.join("stat");
+        // `comm` with spaces and parentheses, full line.
+        fs::write(&stat, "9 (a (b) c) S 1 9 9 0 -1 0 321 0 4 0 1 1\n").unwrap();
+        assert_eq!(read_proc_stat_faults_from(&stat), Some((321, 4)));
+        // Truncated before majflt.
+        fs::write(&stat, "9 (a (b) c) S 1 9 9 0 -1 0 321 0").unwrap();
+        assert_eq!(read_proc_stat_faults_from(&stat), None);
+        // Truncated inside `comm`.
+        fs::write(&stat, "9 (a (b").unwrap();
+        assert_eq!(read_proc_stat_faults_from(&stat), None);
+
+        let status = dir.join("status");
+        fs::write(&status, "Name:\tx\nVmRSS:\t  4096 kB\n").unwrap();
+        assert_eq!(read_proc_status_vm_rss_kb_from(&status), Some(4_096));
+        // Truncated after the field name.
+        fs::write(&status, "Name:\tx\nVmRSS:").unwrap();
+        assert_eq!(read_proc_status_vm_rss_kb_from(&status), None);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn phase_and_try_json_report_io_deltas_and_nulls() {
+        let before = ProcCounters {
+            minflt: Some(100),
+            majflt: Some(7),
+            vm_rss_kb: Some(2_000),
+            read_bytes: Some(4_096),
+            rchar: Some(10_000),
+        };
+        let after = ProcCounters {
+            minflt: Some(160),
+            majflt: Some(9),
+            vm_rss_kb: Some(1_500),
+            read_bytes: Some(12_288),
+            // Moved backwards: reported as 0, never negative.
+            rchar: Some(9_000),
+        };
+        let phase = PhaseRecord {
+            name: "open",
+            ms: 12.5,
+            before,
+            after,
+        };
+        let json = phase_record_json(&phase);
+        let m = json_obj(&json);
+        assert_eq!(m.get("phase"), Some(&JsonValue::String("open".into())));
+        assert_eq!(m.get("ms"), Some(&JsonValue::Float(12.5)));
+        assert_eq!(m.get("minflt_delta"), Some(&JsonValue::Int(60)));
+        assert_eq!(m.get("majflt_delta"), Some(&JsonValue::Int(2)));
+        assert_eq!(m.get("read_bytes_delta"), Some(&JsonValue::Int(8_192)));
+        assert_eq!(m.get("rchar_delta"), Some(&JsonValue::Int(0)));
+        assert_eq!(m.get("vm_rss_kb_before"), Some(&JsonValue::Int(2_000)));
+        assert_eq!(m.get("vm_rss_kb_after"), Some(&JsonValue::Int(1_500)));
+
+        // Off Linux nothing can be read: every counter field is null and the time is kept.
+        let empty = PhaseRecord {
+            name: "disk_walk",
+            ms: 0.0,
+            before: ProcCounters::default(),
+            after: ProcCounters::default(),
+        };
+        let json = phase_record_json(&empty);
+        let m = json_obj(&json);
+        for key in [
+            "minflt_delta",
+            "majflt_delta",
+            "read_bytes_delta",
+            "rchar_delta",
+            "vm_rss_kb_before",
+            "vm_rss_kb_after",
+        ] {
+            assert_eq!(m.get(key), Some(&JsonValue::Null), "{key} must be null");
+        }
+        assert_eq!(m.get("ms"), Some(&JsonValue::Float(0.0)));
+        // One side missing is null too.
+        let half = PhaseRecord {
+            after: ProcCounters {
+                read_bytes: Some(1),
+                ..ProcCounters::default()
+            },
+            ..empty
+        };
+        assert_eq!(
+            json_obj(&phase_record_json(&half)).get("read_bytes_delta"),
+            Some(&JsonValue::Null)
+        );
+        let start = proc_counters_json(&ProcCounters::default());
+        assert!(json_obj(&start).values().all(|v| *v == JsonValue::Null));
+
+        // Per-try records carry the same I/O deltas, warm-up tries included.
+        let mut snaps = [sample_snapshot(5), sample_snapshot(15)].into_iter();
+        let out = run_timed_tries(
+            1,
+            || snaps.next().unwrap(),
+            |_stmts: &mut Vec<StmtTiming<'static>>| Ok(()),
+            |_, ()| {},
+        );
+        let json = try_record_json(&out.per_try[0]);
+        let m = json_obj(&json);
+        assert_eq!(m.get("read_bytes_delta"), Some(&JsonValue::Int(40_960)));
+        assert_eq!(m.get("rchar_delta"), Some(&JsonValue::Int(81_920)));
+        let out = run_timed_tries(
+            1,
+            TrySnapshot::default,
+            |_stmts: &mut Vec<StmtTiming<'static>>| Ok(()),
+            |_, ()| {},
+        );
+        let json = try_record_json(&out.per_try[0]);
+        let m = json_obj(&json);
+        assert_eq!(m.get("read_bytes_delta"), Some(&JsonValue::Null));
+        assert_eq!(m.get("rchar_delta"), Some(&JsonValue::Null));
+    }
+
+    #[test]
+    fn report_json_has_process_phases_and_per_try_io_for_ok_and_failed_queries() {
+        fn record(id: &str, t: TimedTries) -> QueryBenchRecord {
+            QueryBenchRecord {
+                index: 1,
+                id: id.into(),
+                sql: String::new(),
+                q11_fraction: None,
+                cold_ms: t.runs_ms.first().copied(),
+                runs_ms: t.runs_ms,
+                hot_min_ms: None,
+                warm_median_ms: None,
+                min_ms: None,
+                engine_elapsed_ms: Vec::new(),
+                columns: Vec::new(),
+                row_count: 0,
+                sample_rows: Vec::new(),
+                rows: None,
+                error: t.error,
+                per_try: t.per_try,
+                ordinal_in_process: 0,
+                ms_since_open_at_start: 0.0,
+            }
+        }
+
+        let dir =
+            std::env::temp_dir().join(format!("tpch_bench_report_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let cli = parse_cli(&[
+            "--data-dir".to_string(),
+            dir.display().to_string(),
+            "--skip-load".to_string(),
+        ])
+        .unwrap()
+        .unwrap();
+        let disk = DiskBreakdown::default();
+        let table_rows = BTreeMap::new();
+        let table_segments = BTreeMap::new();
+
+        // One query with a warm-up try and a timed try, and one whose first try failed.
+        let mut snaps = (1..=4u64).map(|i| sample_snapshot(10 * i));
+        let ok = run_timed_tries(
+            2,
+            || snaps.next().unwrap(),
+            |_stmts: &mut Vec<StmtTiming<'static>>| Ok(()),
+            |_, ()| {},
+        );
+        let failed = run_timed_tries(
+            2,
+            TrySnapshot::default,
+            |_stmts: &mut Vec<StmtTiming<'static>>| -> Result<()> {
+                Err(DbError::QueryExec("boom".into()))
+            },
+            |_, ()| {},
+        );
+        let queries = vec![record("Q01", ok), record("Q02", failed)];
+        let phases = ProcessPhases {
+            at_main_start: ProcCounters {
+                minflt: Some(5),
+                majflt: Some(1),
+                ..ProcCounters::default()
+            },
+            phases: vec![PhaseRecord {
+                name: "open",
+                ms: 2.5,
+                before: ProcCounters::default(),
+                after: ProcCounters::default(),
+            }],
+        };
+
+        let out_path = dir.join("report.json");
+        for with_phases in [true, false] {
+            let ctx = ReportContext {
+                cli: &cli,
+                load: None,
+                disk: &disk,
+                scale_factor: 1.0,
+                total_rows: 0,
+                table_rows: &table_rows,
+                table_segments: &table_segments,
+                segment_count: 0,
+                open_ms: Some(1.0),
+                effective_block_cache_mb: 0,
+                query_cache_hits: 0,
+                block_cache_stats: None,
+                queries: &queries,
+                completed: true,
+                process_phases: with_phases.then_some(&phases),
+            };
+            write_json_report(&out_path, &ctx).unwrap();
+            let root =
+                trajectdb::codec::json::parse(&fs::read_to_string(&out_path).unwrap()).unwrap();
+            let root = json_obj(&root);
+
+            let pp = &root["process_phases"];
+            if with_phases {
+                let pp = json_obj(pp);
+                let start = json_obj(&pp["at_main_start"]);
+                assert_eq!(start.get("minflt"), Some(&JsonValue::Int(5)));
+                assert_eq!(start.get("read_bytes"), Some(&JsonValue::Null));
+                let JsonValue::Array(list) = &pp["phases"] else {
+                    panic!("phases must be an array");
+                };
+                assert_eq!(list.len(), 1);
+                let open = json_obj(&list[0]);
+                assert_eq!(open.get("phase"), Some(&JsonValue::String("open".into())));
+                assert_eq!(open.get("read_bytes_delta"), Some(&JsonValue::Null));
+            } else {
+                assert_eq!(pp, &JsonValue::Null, "no query phase: process_phases is null");
+            }
+
+            let JsonValue::Array(qs) = &root["queries"] else {
+                panic!("queries must be an array");
+            };
+            // The successful query: one per-try entry per run, warm-up included.
+            let q_ok = json_obj(&qs[0]);
+            let JsonValue::Array(runs) = &q_ok["runs_ms"] else {
+                panic!("runs_ms must be an array");
+            };
+            let JsonValue::Array(tries) = &q_ok["per_try"] else {
+                panic!("per_try must be an array");
+            };
+            assert_eq!(runs.len(), 2);
+            assert_eq!(tries.len(), runs.len());
+            for t in tries {
+                let t = json_obj(t);
+                assert_eq!(t.get("read_bytes_delta"), Some(&JsonValue::Int(40_960)));
+                assert_eq!(t.get("rchar_delta"), Some(&JsonValue::Int(81_920)));
+            }
+            // Per-statement timings sit next to `per_try`, one inner array per run.
+            let JsonValue::Array(stmt_runs) = &q_ok["stmt_ms"] else {
+                panic!("stmt_ms must be an array");
+            };
+            assert_eq!(stmt_runs.len(), runs.len());
+            assert!(q_ok.contains_key("engine_elapsed_ms"));
+            // The failed query: no successful try, so no timings and no per-try entry.
+            let q_err = json_obj(&qs[1]);
+            assert_eq!(q_err.get("status"), Some(&JsonValue::String("ERROR".into())));
+            assert_eq!(q_err.get("runs_ms"), Some(&JsonValue::Array(Vec::new())));
+            assert_eq!(q_err.get("per_try"), Some(&JsonValue::Array(Vec::new())));
+            assert_eq!(q_err.get("stmt_ms"), Some(&JsonValue::Array(Vec::new())));
+            assert_eq!(q_err.get("engine_elapsed_ms"), Some(&JsonValue::Array(Vec::new())));
+            assert_eq!(q_err.get("cold_ms"), Some(&JsonValue::Null));
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 }

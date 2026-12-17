@@ -22,12 +22,12 @@ These identifiers describe the logical payload. Encryption or a container format
 | `.ttape` | TTAP | [Cold archive](https://github.com/future-agi/trajectdb/blob/main/src/storage/tiering.rs) | Preserve the tape and erasure ledger |
 | `.pgcd` | PGCD01 | [PostgreSQL checkpoint](https://github.com/future-agi/trajectdb/blob/main/src/streaming/pg_cdc.rs) | No |
 | `.tdb` | TDB1 | [Embedded archive](https://github.com/future-agi/trajectdb/blob/main/src/storage/bundle.rs) | No |
-| `.trbl` | TRBL01 | [Rebalance journal](https://github.com/future-agi/trajectdb/blob/main/src/cluster/rebalancer.rs) | No |
+| `.trbl` | TRBL01 | Journal format of `ShardSplitController` in the [rebalancer module](https://github.com/future-agi/trajectdb/blob/main/src/cluster/rebalancer.rs). The coordinator writes it only in opt-in [automatic span split](../operations/maintenance-and-compaction.md#redistribute-spans-onto-an-empty-spare) mode, as `shard-split.trbl` in its `--state-dir`. Manual rebalance state stays in `active_migration.json` (see [scale-out](../operations/scale-out.md#rebalance)) | No |
 | NVMe cache | TNC2 | [Local object cache](https://github.com/future-agi/trajectdb/blob/main/src/storage/nvme_cache_ring.rs) | Only discard a dedicated cache after shutdown and remote verification |
 
 ## Markers {#markers}
 
-Leave `.trajectdb.lock` and bundle lock sidecars in place. File presence alone does not establish ownership. Preserve `indexes/watermark.lsn` and `mv_watermark.lsn` with their associated state. Preserve `cli_auth_latched`, role data, key envelopes, audit checkpoints and the erasure ledger. With `--object-store-primary` and no `--node-id` or `TRAJECTDB_NODE_ID`, the first start writes the derived node ID (`POD_NAME`, `HOSTNAME`, then `node-0`) to `object_store_node_id`, and later starts reuse it. That ID is the shard's storage identity on its object-store prefix, so preserve the file with the directory. An explicit `--node-id` is used as given and must stay the same across restarts.
+Leave `.trajectdb.lock` and bundle lock sidecars in place. File presence alone does not establish ownership. Preserve `indexes/watermark.lsn`, `mv_watermark.lsn`, `span_views.lsn` and `span_views.pending` with their associated state. Preserve `cli_auth_latched`, role data, key envelopes, audit checkpoints and the erasure ledger. With `--object-store-primary` and no `--node-id` or `TRAJECTDB_NODE_ID`, the first start writes the derived node ID (`POD_NAME`, `HOSTNAME`, then `node-0`) to `object_store_node_id`, and later starts reuse it. That ID is the shard's storage identity on its object-store prefix, so preserve the file with the directory. An explicit `--node-id` is used as given and must stay the same across restarts.
 
 The [upgrade procedure](../operations/upgrades.md#rollback) explains the special case for `lww_reconciled` and `lww_unreconciled`. Removing a marker to make startup proceed can change visible data or access control.
 

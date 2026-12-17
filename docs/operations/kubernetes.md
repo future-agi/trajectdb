@@ -18,7 +18,7 @@ kubectl -n trajectdb-dev port-forward --address 127.0.0.1 svc/trajectdb 4318:431
 
 1. Create the namespace, label it for Pod Security Admission and check admission events. The chart sets security contexts compatible with the restricted profile. It does not label namespaces. QoS depends on all containers' requests and limits. Default reader resources yield Burstable QoS.
 2. Provision the storage classes named in your overlay, a private bucket, and an immutable image digest. Confirm access from every role using the bucket. Install Prometheus Operator CRDs if enabling `serviceMonitor.enabled` or `monitoring.prometheusRule.enabled`.
-3. Provision the Secrets below in the release namespace before starting pods. Validate keys, file permissions, issuers, expiration dates and certificate chains. Helm validates the backup PVC claim name when `backupVerify.enabled=true` and enforces distinct Multi-Raft mesh role Secret names when `tls.enabled=true` and `multiRaft.enabled=true`, but it does not check whether Secrets exist in the cluster or inspect their contents.
+3. Provision the Secrets below in the release namespace before starting pods. Validate keys, file permissions, issuers, expiration dates and certificate chains. Helm fails rendering when an enabled TLS, mesh, Raft, authentication or KMS Secret name is empty, validates the backup PVC claim name when `backupVerify.enabled=true` and enforces distinct Multi-Raft mesh role Secret names when `tls.enabled=true` and `multiRaft.enabled=true`, but it does not check whether Secrets exist in the cluster or inspect their contents.
 
 <!-- illustrative -->
 ```bash
@@ -41,7 +41,9 @@ For the examples, both release and namespace are `trajectdb`. In the DNS rules, 
 | `raft.tls.clientSecret` → `trajectdb-raft-client-tls` | `ca.crt`, `tls.crt` and `tls.key` for the coordinator client, SAN `R-coordinator.N.svc.cluster.local`. Keep this identity separate from peers. |
 | `auth.existingSecret` → `trajectdb-auth` | `api-keys` with one `role:secret` per line. Use separate random values for admin, ingestion and read roles. |
 | `kms.existingSecret` → `trajectdb-kms` | `kms-keys` in [KeyRing format](key-management.md). Preserve the original keys for existing volumes and backups. |
-| `objectStore.credentialsSecret` → `trajectdb-s3-creds` | With static S3 credentials supply `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` and, for temporary credentials, `AWS_SESSION_TOKEN`. The chart has no built-in S3 CA bundle value; for a private object-store CA, add a custom volume/mount (or bake the CA into your image) and set `TRAJECTDB_S3_CA_CERT` on shard, coordinator, reader, and compactor pods. |
+| `objectStore.credentialsSecret` → `trajectdb-s3-creds` | With static S3 credentials supply `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` and, for temporary credentials, `AWS_SESSION_TOKEN`. |
+| `objectStore.caSecret` → unset | Optional. `ca.crt` with the PEM CA that signed a private object-store endpoint, see [MinIO or Ceph](#cloud-overlays). |
+| `objectStore.publishIntervalMs` → `1000` | Timed publication flush interval in ms under `objectStore.primary=true` (`0` disables; each flush rotates a WAL archive segment, see [retention and restore](backup-restore-pitr.md#point-in-time-recovery-limits)). |
 
 Issue all new leaves **before** adding pods. The default (`meshTls.perPodCerts=true`, `meshTls.csi.enabled=false`) mounts a shared Secret containing the set of peer key files within each StatefulSet, paired with dedicated role Secrets for coordinator, reader and backup-verify pods. Per-pod file selection does not isolate private keys from other pods mounting that Secret; for stricter isolation, enable `meshTls.csi.enabled=true` with `cert-manager-csi-driver` (or another cluster certificate CSI integration). When both `tls.enabled=true` and `multiRaft.enabled=true` are set, Helm fails template rendering if `meshTls.perPodCerts=false` or if any role Secret is empty or matches `meshTls.existingSecret`.
 
@@ -61,7 +63,7 @@ kubectl create secret generic trajectdb-coordinator-mesh-tls -n trajectdb \
 - **EKS**. Use `values-aws-eks.yaml`, set `objectStore.uri=s3://BUCKET` and `objectStore.region` to the bucket region. Leave `objectStore.endpoint` empty for a regional AWS endpoint. Bind the IAM role to the Kubernetes ServiceAccount and replace its `eks.amazonaws.com/role-arn` annotation. The S3 client can use IRSA. [AWS KMS has different requirements](key-management.md).
 - **GKE**. Use `values-gcp-gke.yaml` with native `gs://BUCKET`. Enable Workload Identity Federation for the cluster and node pool. Grant the Google service account `roles/storage.objectAdmin` on the bucket. Grant `roles/iam.workloadIdentityUser` on that account to `serviceAccount:PROJECT_ID.svc.id.goog[trajectdb/trajectdb-sa]`. Set the annotation `iam.gke.io/gcp-service-account` to its email. The overlay suppresses the static S3 Secret. Confirm the pod can use the GKE metadata server.
 - **AKS**. Use `values-azure-aks.yaml` with a compatible S3 gateway, matching endpoint, bucket, region and credentials. Native Azure Blob URIs are outside this configuration.
-- **MinIO or Ceph**. Use `values-baremetal-minio.yaml`, set the gateway HTTPS endpoint and credentials. The chart has no built-in S3 CA value; for private CAs, add a custom CA mount (or trust the CA in your container image) and set `TRAJECTDB_S3_CA_CERT`. The coordinator Service uses `LoadBalancer` in this overlay and exposes `:8081` alongside `:4318`; restrict `:8081` metrics access with network policy or keep the coordinator Service `ClusterIP` behind an Ingress.
+- **MinIO or Ceph**. Use `values-baremetal-minio.yaml`, set the gateway HTTPS endpoint and credentials. For a private CA, create a Secret with a `ca.crt` key in the release namespace and set `objectStore.caSecret` to its name. The chart mounts that file read-only at `/etc/trajectdb/object-store-ca/ca.crt` on shard, reader, compactor and pg-mirror pods and the compactor's `gc` CronJob, and sets `TRAJECTDB_S3_CA_CERT` to it. Without `objectStore.caSecret` the S3 client uses the image's system CA bundle. The coordinator Service uses `LoadBalancer` in this overlay and publishes only the client ports such as `:4318`. Probes and `/metrics` stay on the internal `<release>-health` ClusterIP Service at `:8081`.
 
 Render before installing. This example requires `GCS_BUCKET` (bucket name only), `GSA_EMAIL` and a verified `TRAJECTDB_IMAGE_DIGEST` including the `sha256:` prefix. Review all generated volume claims, identities and resource limits. For an approved first install run the same arguments with `helm install` in place of `helm template`.
 
@@ -73,6 +75,10 @@ helm template trajectdb deploy/helm/trajectdb -n trajectdb \
   --set-string "serviceAccount.annotations.iam\.gke\.io/gcp-service-account=${GSA_EMAIL:?}" \
   --set-string "image.digest=${TRAJECTDB_IMAGE_DIGEST:?}"
 ```
+
+## Mount replicated cold readers
+
+With Multi-Raft, the chart's `TRAJECTDB_READER_PREFIXES` ConfigMap key supplies the reader's `TRAJECTDB_OBJECT_STORE_PREFIXES` environment variable as a grouped `ID=PREFIX` list. A manual reader takes the same grouped list through `--object-store-prefixes`. The separate `TRAJECTDB_OBJECT_STORE_PREFIXES` ConfigMap key retains all physical prefixes for compaction and GC. Follow [reader rollout and recovery](production-deployment.md#multi-raft-reader-rollout-and-recovery) before changing reader routing or pod assignments.
 
 ## Scale out without changing the live ring
 

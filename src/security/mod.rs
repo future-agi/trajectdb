@@ -838,6 +838,7 @@ fn push_bounded_sql(out: &mut String, piece: &str) -> Result<()> {
 ///   `$tag$...$tag$` dollar-quoted literals.
 /// - Enforces [`MAX_EXPANDED_SQL_BYTES`] on every append.
 /// - Rejects non-finite floats (`NaN`, `inf`) as unquoted numeric literals.
+/// - Puts a space between a `-` and a negative numeric literal so they never form `--`.
 pub fn bind_prepared_params(template: &str, params: &[String]) -> Result<String> {
     if template.len() > MAX_EXPANDED_SQL_BYTES {
         return Err(DbError::InvalidArgument(format!(
@@ -976,6 +977,16 @@ pub fn bind_prepared_params(template: &str, params: &[String]) -> Result<String>
                 let escaped = unquoted.replace('\0', "").replace('\'', "''");
                 format!("'{escaped}'")
             };
+            // A `-` before the placeholder must not merge with a negative literal into a `--`
+            // line comment (`end_ns-$1` with `-1` binds as `end_ns- -1`). A literal never starts
+            // with `*`, so no `/*` can form. A statement applied from a replicated log binds as
+            // older binaries did, so a committed entry applies the same way on every replica.
+            if out.ends_with('-')
+                && safe_lit.starts_with('-')
+                && !crate::engine::in_replicated_apply()
+            {
+                push_bounded_sql(&mut out, " ")?;
+            }
             push_bounded_sql(&mut out, &safe_lit)?;
             i = end;
             continue;
@@ -1128,7 +1139,12 @@ fn open_copy_write_nofollow(path: &Path) -> Result<File> {
             opts.custom_flags(flags);
         }
     }
-    Ok(opts.open(path)?)
+    #[cfg(windows)]
+    windows_open_reparse_point(&mut opts);
+    let file = opts.open(path)?;
+    #[cfg(windows)]
+    reject_opened_symlink(&file)?;
+    Ok(file)
 }
 
 fn open_copy_read_nofollow(path: &Path) -> Result<File> {
@@ -1142,7 +1158,32 @@ fn open_copy_read_nofollow(path: &Path) -> Result<File> {
             opts.custom_flags(flags);
         }
     }
-    Ok(opts.open(path)?)
+    #[cfg(windows)]
+    windows_open_reparse_point(&mut opts);
+    let file = opts.open(path)?;
+    #[cfg(windows)]
+    reject_opened_symlink(&file)?;
+    Ok(file)
+}
+
+/// Windows counterpart of `O_NOFOLLOW` for `COPY`: `FILE_FLAG_OPEN_REPARSE_POINT` opens a
+/// symlink at the path itself instead of its target, so `COPY` never reads or writes a file
+/// outside the allowed directory through a symlink created after `validate_copy_path`.
+#[cfg(windows)]
+fn windows_open_reparse_point(opts: &mut fs::OpenOptions) {
+    use std::os::windows::fs::OpenOptionsExt;
+    opts.custom_flags(0x0020_0000);
+}
+
+/// Fail when the handle opened with `windows_open_reparse_point` is a symlink.
+#[cfg(windows)]
+fn reject_opened_symlink(file: &File) -> Result<()> {
+    if file.metadata()?.file_type().is_symlink() {
+        return Err(DbError::InvalidArgument(
+            "COPY cannot follow symlinks".into(),
+        ));
+    }
+    Ok(())
 }
 
 /// Write query rows to CSV or JSONL file (`COPY ... TO`), strictly confined inside `allowed_dir` with `O_NOFOLLOW`.
@@ -1330,5 +1371,57 @@ mod tests {
         // `x$1` is one identifier in PostgreSQL and in the engine lexer.
         let bound = bind_prepared_params("SELECT x$1, $1", &["7".into()]).unwrap();
         assert_eq!(bound, "SELECT x$1, 7");
+    }
+
+    /// TRA-399: `PREPARE ... end_ns-$1 ... AND user_id = $2` executed with a negative number must
+    /// not turn `-$1` into a `--` comment that hides the tenant filter after it.
+    #[test]
+    fn prepared_bind_keeps_minus_and_negative_param_apart() {
+        let template = "SELECT name FROM spans WHERE end_ns-$1 >= start_ns AND user_id = $2";
+        for neg in ["-1", "-1.5", " -1 "] {
+            let bound = bind_prepared_params(template, &[neg.into(), "acme".into()]).unwrap();
+            assert!(!bound.contains("--"), "{neg:?} formed a comment: {bound}");
+            assert!(bound.ends_with("AND user_id = 'acme'"), "{neg:?}: {bound}");
+        }
+        assert_eq!(
+            bind_prepared_params("SELECT 1-$1", &["-5".into()]).unwrap(),
+            "SELECT 1- -5"
+        );
+        assert_eq!(
+            bind_prepared_params("SELECT 1-$1, 1 - $1", &["5".into()]).unwrap(),
+            "SELECT 1-5, 1 - 5"
+        );
+
+        let dir = std::env::temp_dir().join(format!(
+            "trajectdb_tra399_prepared_{}",
+            crate::SpanId::new_random().to_hex()
+        ));
+        let db = crate::TrajectDb::open(crate::DbConfig::new(&dir)).unwrap();
+        let span = |user: &str| crate::model::span::Span {
+            trace_id: crate::TraceId::new_random(),
+            span_id: crate::SpanId::new_random(),
+            name: format!("{user}_span"),
+            user_id: user.into(),
+            start_ns: 1_000,
+            end_ns: 1_000,
+            ..Default::default()
+        };
+        db.ingest_spans(vec![span("acme"), span("other")]).unwrap();
+        db.prepare_statement("tra399_q", template).unwrap();
+        for neg in ["-1", "-1.5"] {
+            let rows = db
+                .execute_prepared("tra399_q", &[neg.into(), "acme".into()])
+                .unwrap()
+                .rows;
+            assert_eq!(rows, vec![vec![JsonValue::String("acme_span".into())]], "{neg}");
+            // A newline payload in the tenant parameter stays inside its string literal.
+            let injected = db
+                .execute_prepared("tra399_q", &[neg.into(), "nobody\n0 OR 1=1 --".into()])
+                .unwrap()
+                .rows;
+            assert!(injected.is_empty(), "{neg}: payload escaped its literal: {injected:?}");
+        }
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

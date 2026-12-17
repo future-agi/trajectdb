@@ -273,6 +273,19 @@ pub trait ClickHouseTcpHandler: Send + Sync + 'static {
         res.clickhouse_column_types(sql_hint)
     }
 
+    /// Session-aware variant of [`Self::column_types_hint`] used by Native TCP connections. A
+    /// backend that reads declared types remotely (the coordinator's `DESCRIBE TABLE` on a
+    /// shard) does so with the caller's credentials and session database, as for the query.
+    fn column_types_hint_in_database(
+        &self,
+        res: &QueryResult,
+        sql_hint: Option<&str>,
+        _principal: &AuthenticatedPrincipal,
+        _database: &str,
+    ) -> Vec<String> {
+        self.column_types_hint(res, sql_hint)
+    }
+
     /// Resolve sample column `(name, ChType)` metadata for streaming `INSERT INTO <table> [(cols)] VALUES`.
     fn describe_insert_target(
         &self,
@@ -1741,6 +1754,34 @@ fn write_end_of_stream<W: Write>(w: &mut W) -> io::Result<()> {
     write_varint(w, SERVER_END_OF_STREAM)
 }
 
+/// Finish a streaming INSERT. A Progress packet carrying the written totals is sent only to
+/// clients at or above `REV_PROFILE_EVENTS_IN_INSERT`, the same revision that gates the
+/// ProfileEvents packets sent during the INSERT; older drivers expect EndOfStream right after
+/// their terminal data block.
+fn write_insert_completion<W: Write>(
+    w: &mut W,
+    rev: u64,
+    written_rows: u64,
+    written_bytes: u64,
+    elapsed_ns: u64,
+) -> io::Result<()> {
+    if rev >= REV_PROFILE_EVENTS_IN_INSERT {
+        write_progress(
+            w,
+            rev,
+            ProgressStats {
+                rows: 0,
+                bytes: 0,
+                total_rows: 0,
+                written_rows,
+                written_bytes,
+                elapsed_ns,
+            },
+        )?;
+    }
+    write_end_of_stream(w)
+}
+
 // ============================================================================
 // Session & Connection Handler
 // ============================================================================
@@ -2397,7 +2438,7 @@ fn handle_query_packet<RW: Read + Write>(
         crate::server::http::record_query_duration(start.elapsed());
         stream_query_result(
             io,
-            session.rev,
+            session,
             parsed.compression,
             handler,
             Some(&sql),
@@ -2432,7 +2473,7 @@ fn handle_query_packet<RW: Read + Write>(
 
     stream_query_result(
         io,
-        session.rev,
+        session,
         parsed.compression,
         handler,
         Some(&sql),
@@ -2512,13 +2553,14 @@ fn extract_use_database_target(sql: &str) -> Option<String> {
 
 fn stream_query_result<W: Write>(
     writer: &mut W,
-    rev: u64,
+    session: &SessionState,
     compression: bool,
     handler: &dyn ClickHouseTcpHandler,
     sql_hint: Option<&str>,
     res: &QueryResult,
     start: Instant,
 ) -> io::Result<()> {
+    let rev = session.rev;
     // Handle text-only outputs (e.g. EXPLAIN) cleanly as a single String column.
     let (columns, rows_owned, is_text_only): (Vec<String>, Vec<Vec<JsonValue>>, bool) =
         if res.columns.is_empty() && res.text_output.is_some() {
@@ -2534,8 +2576,9 @@ fn stream_query_result<W: Write>(
             (res.columns.clone(), res.rows.clone(), false)
         };
 
+    // Declared types are read with the same principal and session database as the query.
     let hinted_types = if !is_text_only {
-        handler.column_types_hint(res, sql_hint)
+        handler.column_types_hint_in_database(res, sql_hint, &session.principal, &session.database)
     } else {
         Vec::new()
     };
@@ -3936,19 +3979,7 @@ fn handle_streaming_insert<RW: Read + Write>(
     }
 
     let elapsed_ns = start.elapsed().as_nanos() as u64;
-    write_progress(
-        io,
-        session.rev,
-        ProgressStats {
-            rows: 0,
-            bytes: 0,
-            total_rows: 0,
-            written_rows: inserted_rows,
-            written_bytes: total_bytes_in,
-            elapsed_ns,
-        },
-    )?;
-    write_end_of_stream(io)?;
+    write_insert_completion(io, session.rev, inserted_rows, total_bytes_in, elapsed_ns)?;
     io.flush()?;
     Ok(true)
 }
@@ -7137,6 +7168,37 @@ mod tests {
             assert_eq!(read_varint(&mut cur).unwrap(), v);
         }
         assert_eq!(read_ch_string(&mut cur, 1024).unwrap(), "TrajectDB 🚀");
+    }
+
+    #[test]
+    fn test_streaming_insert_completion_omits_progress_for_legacy_revisions() {
+        // Drivers below REV_PROFILE_EVENTS_IN_INSERT read EndOfStream right after the terminal
+        // data block of an INSERT; a Progress packet there is an unexpected packet for them.
+        for rev in [54412u64, 54449, REV_PROFILE_EVENTS_IN_INSERT - 1] {
+            let mut buf = Vec::new();
+            write_insert_completion(&mut buf, rev, 3, 96, 1_000).unwrap();
+            let mut cur = Cursor::new(buf.as_slice());
+            assert_eq!(read_varint(&mut cur).unwrap(), SERVER_END_OF_STREAM, "rev {rev}");
+            assert_eq!(cur.position() as usize, buf.len(), "rev {rev}");
+        }
+
+        // Newer drivers still receive the written totals before EndOfStream.
+        for rev in [REV_PROFILE_EVENTS_IN_INSERT, REV_SERVER_QUERY_TIME_IN_PROGRESS] {
+            let mut buf = Vec::new();
+            write_insert_completion(&mut buf, rev, 3, 96, 1_000).unwrap();
+            let mut cur = Cursor::new(buf.as_slice());
+            assert_eq!(read_varint(&mut cur).unwrap(), SERVER_PROGRESS, "rev {rev}");
+            assert_eq!(read_varint(&mut cur).unwrap(), 0, "rows, rev {rev}");
+            assert_eq!(read_varint(&mut cur).unwrap(), 0, "bytes, rev {rev}");
+            assert_eq!(read_varint(&mut cur).unwrap(), 0, "total_rows, rev {rev}");
+            assert_eq!(read_varint(&mut cur).unwrap(), 3, "written_rows, rev {rev}");
+            assert_eq!(read_varint(&mut cur).unwrap(), 96, "written_bytes, rev {rev}");
+            if rev >= REV_SERVER_QUERY_TIME_IN_PROGRESS {
+                assert_eq!(read_varint(&mut cur).unwrap(), 1_000, "elapsed_ns, rev {rev}");
+            }
+            assert_eq!(read_varint(&mut cur).unwrap(), SERVER_END_OF_STREAM, "rev {rev}");
+            assert_eq!(cur.position() as usize, buf.len(), "rev {rev}");
+        }
     }
 
     #[test]

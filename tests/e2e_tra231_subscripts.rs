@@ -11,6 +11,17 @@ fn with_db(test: impl FnOnce(&TrajectDb)) {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// Like [`with_db`], with the result cache off so a query repeated after a flush runs again.
+fn with_uncached_db(test: impl FnOnce(&TrajectDb)) {
+    let dir = std::env::temp_dir().join(format!("subscripts-{}", SpanId::new_random().to_hex()));
+    let mut cfg = DbConfig::new(&dir);
+    cfg.enable_query_cache = false;
+    let db = TrajectDb::open(cfg).unwrap();
+    test(&db);
+    drop(db);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 fn rows(db: &TrajectDb, sql: &str) -> Vec<Vec<JsonValue>> {
     db.query(sql).unwrap_or_else(|e| panic!("{sql}: {e}")).rows
 }
@@ -175,29 +186,83 @@ fn tra231_span_attributes_are_explicitly_nullable() {
 
 #[test]
 fn tra231_derived_table_cte_and_view_preserve_declared_subscript_types() {
-    with_db(|db| {
+    with_uncached_db(|db| {
         db.query("CREATE TABLE billing (id UInt64, meta Map(String,String), n Map(String, Nullable(String))) ENGINE = MergeTree ORDER BY id").unwrap();
         db.query("INSERT INTO billing VALUES (1, map('tier','enterprise'), map('k','v')), (2, map(), map('other','nonnull'))").unwrap();
         db.query("CREATE VIEW v_billing AS SELECT * FROM billing").unwrap();
-        db.custom_tables().flush_table("billing").unwrap();
 
-        for sql in [
-            "SELECT count() FROM (SELECT * FROM billing) WHERE meta['tier'] = ''",
-            "WITH b AS (SELECT * FROM billing) SELECT count() FROM b WHERE meta['tier'] = ''",
-            "SELECT count() FROM v_billing WHERE meta['tier'] = ''",
-            "SELECT count() FROM (SELECT * FROM billing LIMIT 10) WHERE meta['tier'] = ''",
-        ] {
-            assert_eq!(rows(db, sql), vec![vec![Int(1)]], "{sql}");
+        // Each query runs before and after the table is flushed.
+        for flush in [false, true] {
+            if flush {
+                db.custom_tables().flush_table("billing").unwrap();
+            }
+            for sql in [
+                "SELECT count() FROM (SELECT * FROM billing) WHERE meta['tier'] = ''",
+                "WITH b AS (SELECT * FROM billing) SELECT count() FROM b WHERE meta['tier'] = ''",
+                "SELECT count() FROM v_billing WHERE meta['tier'] = ''",
+                "SELECT count() FROM (SELECT * FROM billing LIMIT 10) WHERE meta['tier'] = ''",
+            ] {
+                assert_eq!(rows(db, sql), vec![vec![Int(1)]], "{sql} flushed={flush}");
+            }
+
+            // Map(String, Nullable(String)) missing key MUST return NULL (not '') even when the
+            // row contains other non-null values in the same map, through derived table, CTE,
+            // and view.
+            for sql in [
+                "SELECT n['missing'] FROM (SELECT * FROM billing) WHERE id = 2",
+                "WITH b AS (SELECT * FROM billing) SELECT n['missing'] FROM b WHERE id = 2",
+                "SELECT n['missing'] FROM v_billing WHERE id = 2",
+            ] {
+                assert_eq!(rows(db, sql), vec![vec![Null]], "{sql} flushed={flush}");
+            }
         }
+    });
+}
 
-        // Map(String, Nullable(String)) missing key MUST return NULL (not '') even when the row
-        // contains other non-null values in the same map, through derived table, CTE, and view.
-        for sql in [
-            "SELECT n['missing'] FROM (SELECT * FROM billing) WHERE id = 2",
-            "WITH b AS (SELECT * FROM billing) SELECT n['missing'] FROM b WHERE id = 2",
-            "SELECT n['missing'] FROM v_billing WHERE id = 2",
-        ] {
-            assert_eq!(rows(db, sql), vec![vec![Null]], "{sql}");
+/// The right side of a JOIN keeps its declared subscript types when it is a derived table, a
+/// CTE or a view, and in RIGHT and FULL joins to a custom table. `accounts` has no `meta` or
+/// `n` column, so the bare-name fallback cannot supply the type from the left side.
+#[test]
+fn tra231_join_right_side_preserves_declared_subscript_types() {
+    with_uncached_db(|db| {
+        db.query("CREATE TABLE billing (id UInt64, meta Map(String,String), n Map(String, Nullable(String))) ENGINE = MergeTree ORDER BY id").unwrap();
+        db.query("INSERT INTO billing VALUES (1, map('tier','enterprise'), map('k','v')), (2, map(), map('other','nonnull'))").unwrap();
+        db.query("CREATE TABLE accounts (id UInt64, label String) ENGINE = MergeTree ORDER BY id")
+            .unwrap();
+        db.query("INSERT INTO accounts VALUES (1, 'one'), (2, 'two')").unwrap();
+        db.query("CREATE VIEW v_billing AS SELECT * FROM billing").unwrap();
+
+        // (WITH clause, right side) pairs.
+        let right_sides = [
+            ("", "JOIN (SELECT * FROM billing) AS b ON a.id = b.id"),
+            ("", "LEFT JOIN (SELECT * FROM billing) AS b ON a.id = b.id"),
+            ("WITH bc AS (SELECT * FROM billing) ", "JOIN bc AS b ON a.id = b.id"),
+            ("", "JOIN v_billing AS b ON a.id = b.id"),
+            ("", "RIGHT JOIN billing AS b ON a.id = b.id"),
+            ("", "FULL OUTER JOIN billing AS b ON a.id = b.id"),
+        ];
+        for flush in [false, true] {
+            if flush {
+                db.custom_tables().flush_table("billing").unwrap();
+                db.custom_tables().flush_table("accounts").unwrap();
+            }
+            for (with, join) in right_sides {
+                let sql = format!(
+                    "{with}SELECT b.id, b.meta['tier'], b.n['missing'] FROM accounts AS a {join} ORDER BY b.id"
+                );
+                assert_eq!(
+                    rows(db, &sql),
+                    vec![
+                        vec![Int(1), string("enterprise"), Null],
+                        vec![Int(2), string(""), Null],
+                    ],
+                    "{sql} flushed={flush}"
+                );
+                let sql = format!(
+                    "{with}SELECT count() FROM accounts AS a {join} WHERE b.meta['tier'] = ''"
+                );
+                assert_eq!(rows(db, &sql), vec![vec![Int(1)]], "{sql} flushed={flush}");
+            }
         }
     });
 }

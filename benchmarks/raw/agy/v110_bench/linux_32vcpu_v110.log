@@ -1,0 +1,670 @@
+External IP address was not found; defaulting to using IAP tunneling.
+rustc 1.100.1 (20ddd0171 2026-11-25)
+cargo 1.100.1 (3acc79c0c 2026-11-05)
+CPU(s):                                  32
+Model name:                              AMD EPYC 7B13
+Flags:                                   fpu vme de pse tsc msr pae mce cx8 apic sep mtrr pge mca cmov pat pse36 clflush mmx fxsr sse sse2 ht syscall nx mmxext fxsr_opt pdpe1gb rdtscp lm constant_tsc rep_good nopl xtopology nonstop_tsc cpuid extd_apicid tsc_known_freq pni pclmulqdq ssse3 fma cx16 pcid sse4_1 sse4_2 x2apic movbe popcnt aes xsave avx f16c rdrand hypervisor lahf_lm cmp_legacy cr8_legacy abm sse4a misalignsse 3dnowprefetch osvw topoext ssbd ibrs ibpb stibp vmmcall fsgsbase tsc_adjust bmi1 avx2 smep bmi2 erms invpcid rdseed adx smap clflushopt clwb sha_ni xsaveopt xsavec xgetbv1 clzero xsaveerptr arat umip vaes vpclmulqdq rdpid fsrm
+NUMA node0 CPU(s):                       0-31
+=== LINUX CLIPPY (-D warnings) ===
+    Checking cfg-if v1.0.5
+   Compiling libc v0.2.191
+   Compiling version_check v0.9.5
+    Checking typenum v1.20.1
+   Compiling libm v0.2.16
+   Compiling shlex v2.0.1
+   Compiling autocfg v1.5.1
+   Compiling find-msvc-tools v0.1.16
+   Compiling proc-macro2 v1.0.107
+   Compiling unicode-ident v1.0.27
+   Compiling quote v1.0.47
+   Compiling zerocopy v0.8.66
+    Checking subtle v2.6.1
+   Compiling getrandom v0.4.3
+    Checking once_cell v1.21.4
+   Compiling pkg-config v0.3.34
+    Checking bytes v1.12.2
+   Compiling semver v1.0.28
+    Checking arrow-schema v60.2.0
+    Checking iana-time-zone v0.1.65
+    Checking hashbrown v0.17.2
+    Checking cpufeatures v0.2.17
+    Checking zeroize v1.9.2
+    Checking untrusted v0.9.0
+   Compiling zstd-safe v8.4.0
+    Checking bitflags v2.13.2
+    Checking opaque-debug v0.3.1
+   Compiling snap v1.1.2
+    Checking zlib-rs v0.6.9
+   Compiling rustls v0.23.46
+    Checking twox-hash v2.1.5
+    Checking base64 v0.23.1
+   Compiling seq-macro v0.3.6
+    Checking num-conv v0.2.2
+    Checking powerfmt v0.2.1
+    Checking time-core v0.1.9
+    Checking deranged v0.5.9
+    Checking base64 v0.22.1
+    Checking rustls-pki-types v1.16.0
+   Compiling rustc_version v0.4.1
+   Compiling generic-array v0.14.7
+   Compiling ahash v0.8.15
+   Compiling num-traits v0.2.19
+    Checking pem v3.0.6
+   Compiling flatbuffers v25.12.19
+    Checking inout v0.1.4
+    Checking block-buffer v0.10.4
+    Checking flate2 v1.1.11
+    Checking time v0.3.55
+   Compiling syn v2.0.119
+    Checking getrandom v0.2.17
+   Compiling jobserver v0.1.35
+    Checking rand_core v0.6.4
+   Compiling cc v1.12.0
+    Checking crypto-common v0.1.7
+    Checking yasna v0.5.2
+    Checking cipher v0.4.4
+    Checking universal-hash v0.5.1
+    Checking digest v0.10.7
+    Checking aead v0.5.2
+    Checking polyval v0.6.2
+    Checking aes v0.8.4
+    Checking ctr v0.9.2
+    Checking hmac v0.12.1
+    Checking sha2 v0.10.9
+    Checking ghash v0.5.1
+    Checking num-integer v0.1.47
+    Checking num-complex v0.4.6
+    Checking chrono v0.4.45
+    Checking hkdf v0.12.4
+    Checking num-bigint v0.5.1
+    Checking aes-gcm v0.10.3
+   Compiling ring v0.17.14
+   Compiling zstd-sys v2.2.0+zstd.1.6.0
+   Compiling zerocopy-derive v0.8.66
+    Checking rustls-webpki v0.103.17
+    Checking rcgen v0.13.2
+    Checking zstd v0.14.5
+    Checking half v2.7.1
+    Checking arrow-buffer v60.2.0
+    Checking arrow-data v60.2.0
+    Checking arrow-array v60.2.0
+    Checking arrow-cmp v60.2.0
+    Checking arrow-select v60.2.0
+    Checking arrow-ipc v60.2.0
+    Checking parquet v60.2.0
+    Checking trajectdb v1.10.0 (/home/<user>/tdb_v110)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 54.33s
+    Checking trajectdb v1.10.0 (/home/<user>/tdb_v110)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 2.45s
+=== LINUX TARGETED v1.10.0 + RED-TEAM + TRACK 0 TESTS ===
+   Compiling cfg-if v1.0.5
+   Compiling typenum v1.20.1
+   Compiling subtle v2.6.1
+   Compiling bytes v1.12.2
+   Compiling once_cell v1.21.4
+   Compiling arrow-schema v60.2.0
+   Compiling iana-time-zone v0.1.65
+   Compiling hashbrown v0.17.2
+   Compiling cpufeatures v0.2.17
+   Compiling untrusted v0.9.0
+   Compiling zeroize v1.9.2
+   Compiling opaque-debug v0.3.1
+   Compiling bitflags v2.13.2
+   Compiling zlib-rs v0.6.9
+   Compiling twox-hash v2.1.5
+   Compiling libc v0.2.191
+   Compiling base64 v0.23.1
+   Compiling time-core v0.1.9
+   Compiling num-conv v0.2.2
+   Compiling powerfmt v0.2.1
+   Compiling libm v0.2.16
+   Compiling snap v1.1.2
+   Compiling deranged v0.5.9
+   Compiling base64 v0.22.1
+   Compiling zerocopy v0.8.66
+   Compiling zstd-sys v2.2.0+zstd.1.6.0
+   Compiling rustls-pki-types v1.16.0
+   Compiling flatbuffers v25.12.19
+   Compiling zstd-safe v8.4.0
+   Compiling pem v3.0.6
+   Compiling zstd v0.14.5
+   Compiling generic-array v0.14.7
+   Compiling num-traits v0.2.19
+   Compiling getrandom v0.2.17
+   Compiling getrandom v0.4.3
+   Compiling inout v0.1.4
+   Compiling block-buffer v0.10.4
+   Compiling time v0.3.55
+   Compiling rand_core v0.6.4
+   Compiling ring v0.17.14
+   Compiling crypto-common v0.1.7
+   Compiling universal-hash v0.5.1
+   Compiling cipher v0.4.4
+   Compiling digest v0.10.7
+   Compiling aead v0.5.2
+   Compiling polyval v0.6.2
+   Compiling hmac v0.12.1
+   Compiling sha2 v0.10.9
+   Compiling ctr v0.9.2
+   Compiling aes v0.8.4
+   Compiling ghash v0.5.1
+   Compiling num-integer v0.1.47
+   Compiling num-complex v0.4.6
+   Compiling chrono v0.4.45
+   Compiling hkdf v0.12.4
+   Compiling num-bigint v0.5.1
+   Compiling yasna v0.5.2
+   Compiling aes-gcm v0.10.3
+   Compiling rustls-webpki v0.103.17
+   Compiling rcgen v0.13.2
+   Compiling rustls v0.23.46
+   Compiling half v2.7.1
+   Compiling ahash v0.8.15
+   Compiling flate2 v1.1.11
+   Compiling arrow-buffer v60.2.0
+   Compiling arrow-data v60.2.0
+   Compiling arrow-array v60.2.0
+   Compiling arrow-cmp v60.2.0
+   Compiling arrow-select v60.2.0
+   Compiling arrow-ipc v60.2.0
+   Compiling parquet v60.2.0
+   Compiling trajectdb v1.10.0 (/home/<user>/tdb_v110)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1m 41s
+     Running tests/e2e_v10_http_ingest_builtin_extensions.rs (target/debug/build/trajectdb/662148fda9a21ead/out/e2e_v10_http_ingest_builtin_extensions-662148fda9a21ead)
+
+running 9 tests
+test test_jsoneachrow_route_observation_type_raw_value_reads_back ... ok
+test test_json_route_observation_type_raw_value_reads_back ... ok
+test test_json_route_limit_by_observation_type_uses_raw_value ... ok
+test test_json_route_where_observation_type_matches_raw_value ... ok
+test test_jsoneachrow_route_where_observation_type_matches_raw_value ... ok
+test test_edge_sync_push_observation_type_raw_value_reads_back ... ok
+test test_jsoneachrow_route_limit_by_observation_type_uses_raw_value ... ok
+test test_edge_sync_push_where_observation_type_matches_raw_value ... ok
+test test_edge_sync_push_limit_by_observation_type_uses_raw_value ... ok
+
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.98s
+
+     Running tests/e2e_v110_dist_rlvr_per_grpo.rs (target/debug/build/trajectdb/5b9e703fe45c785d/out/e2e_v110_dist_rlvr_per_grpo-5b9e703fe45c785d)
+
+running 6 tests
+test test_05_tdbdl1_wire_framing_arrow_recordbatch_roundtrip_and_crc_tamper ... ok
+test test_01_per_sumtree_statistical_proportionality_and_exact_is_weights ... ok
+test test_04_preemption_resume_cursor_bit_exact_and_hmac_tamper_rejection ... ok
+test test_02_per_sumtree_eviction_validation_100k_drift_recalibration_and_per01_checkpoint ... ok
+test test_03_grpo_sampler_hot_cold_world8_1000_groups_8000_rollouts_isolation_and_staleness ... ok
+test test_06_live_python_e2e_pytorch_grain_ray_against_rust_shm_and_tdbdl1 ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.75s
+
+     Running tests/e2e_v110_flight_sql_iceberg_v2.rs (target/debug/build/trajectdb/c07f8cc402dcba99/out/e2e_v110_flight_sql_iceberg_v2-c07f8cc402dcba99)
+
+running 5 tests
+test test_4_iceberg_v2_position_and_equality_deletes_with_sequence_number_ordering ... ok
+test test_5_iceberg_v2_refs_branches_tags_timetravel_occ_and_cow_sync ... ok
+test test_1_flight_sql_prepared_statements_cancel_and_cross_role_theft_rejection ... ok
+test test_2_flight_sql_doput_updates_bulk_ingest_transactions_and_rbac ... ok
+test test_3_flight_sql_multi_partition_parallel_fanout_and_rlvr_vla_streams ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.42s
+
+     Running tests/e2e_v110_http_mcp_sdk_integration.rs (target/debug/build/trajectdb/c461d28e1143b2f4/out/e2e_v110_http_mcp_sdk_integration-c461d28e1143b2f4)
+
+running 5 tests
+test test_v110_http_01_attestation_key_and_offline_trace_proof ... ok
+test test_v110_live_python_typescript_sdks_and_dlpack_iterable_dataset ... ok
+test test_v110_http_and_flight_03_per_grpo_tdbdl1_cursor_and_arrow_flight ... ok
+test test_v110_http_02_video_gop_spatial_4d_rbac_and_tenant_isolation ... ok
+test test_v110_http_04_iceberg_v2_refs_and_mcp_v110_tools ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.43s
+
+     Running tests/e2e_v110_kms_kmip_tee.rs (target/debug/build/trajectdb/253f113aff170aec/out/e2e_v110_kms_kmip_tee-253f113aff170aec)
+
+running 4 tests
+test test_2_kmip_21_ttlv_binary_mtls_hsm_and_dos_defenses ... ok
+test test_1_azure_key_vault_74_https_imds_oauth2_and_envelope_manager ... ok
+test test_4_intel_tdx_dcap_quote_v4_and_amd_sev_snp_v2_attestation ... ok
+test test_3_aws_imdsv2_sts_gcp_metadata_oauth_refresh_and_kms_dek_cache ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.75s
+
+     Running tests/e2e_v110_native_edge_sdks.rs (target/debug/build/trajectdb/ffbb831109bdcaae/out/e2e_v110_native_edge_sdks-ffbb831109bdcaae)
+
+running 4 tests
+test test_swift6_sdk_compile_and_execute_e2e ... ok
+test test_c_header_jni_and_sdk_manifest_parity ... ok
+test test_android_jni_all_exports_e2e_with_real_jni_vtable ... ok
+test test_cpp20_sdk_and_ros2_node_compile_and_execute_e2e ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 10.42s
+
+     Running tests/e2e_v110_pq_mldsa_ed25519_tls.rs (target/debug/build/trajectdb/266c9cbce06acf9b/out/e2e_v110_pq_mldsa_ed25519_tls-266c9cbce06acf9b)
+
+running 5 tests
+test test_5_live_tcp_pq_tls13_x25519mlkem768_mtls_and_classical_fallback ... ok
+test test_4_edge_flight_recorder_asymmetric_hybrid_pq_ota_policy_verification ... ok
+test test_3_hybrid_pq_signatures_and_offline_verifiable_inclusion_and_erasure_proofs ... ok
+test test_1_rfc8032_ed25519_official_vectors_malleability_and_small_order_rejection ... ok
+test test_2_fips204_mldsa65_deterministic_kat_hedged_and_adversarial_rejection ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.14s
+
+
+running 12 tests
+test test_rt1_p0_2_keyring_sticky_master_configured_and_is_master_locked ... ok
+test test_rt3_p1_4_aws_region_hostname_injection_ssrf_blocked ... ok
+     Running tests/e2e_v110_redteam_fix_crypto_kms_tee.rs (target/debug/build/trajectdb/01296e43c8be5f2f/out/e2e_v110_redteam_fix_crypto_kms_tee-01296e43c8be5f2f)
+test test_rt3_p1_5_kms_envelope_cache_epoch_toctou_rotation_eviction_and_scope_isolation ... ok
+test test_rt3_p1_3_and_p1_6_kmip_anti_downgrade_gcm_tag_batch_validation_and_bigint ... ok
+test test_rt3_p1_7_bounded_oauth_expires_in_ttl_and_safe_iso8601_year_range ... ok
+test test_rt1_p1_2_mldsa65_secret_key_from_bytes_fips204_tr_and_t0_integrity ... ok
+test test_rt1_p0_3_flight_recorder_policy_auth_pinning_anti_downgrade ... ok
+test test_rt1_p0_1_proof_mac_binds_signer_public_key_id_blocks_pq_stripping ... ok
+test test_rt3_p0_2_amd_sev_snp_fail_closed_ecdsa_p384_and_raw_reserved_bytes ... ok
+test test_rt3_p0_1_intel_tdx_hardware_trust_anchor_and_qe_report_chain ... ok
+test test_rt1_p1_3_ed25519_mldsa65_branchless_norms_and_tls_pem_file_zeroization ... ok
+test test_rt3_p1_8_secret_zeroization_and_corrupt_kms_response_handling ... ok
+
+test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.53s
+
+     Running tests/e2e_v110_redteam_fix_engine_track0_routes.rs (target/debug/build/trajectdb/b4ad2ebfc2806b92/out/e2e_v110_redteam_fix_engine_track0_routes-b4ad2ebfc2806b92)
+
+running 11 tests
+test test_01_t0_1_locked_keyring_fails_closed_no_plaintext_gdpr_ledger ... ok
+test test_06_rt1_p0_2_rt5_5_locked_keyring_fails_closed_no_plaintext_or_ram_bypass ... ok
+test test_07_rt1_p0_3_rt5_7_flight_policy_pq_bypass_ratchet_and_http ... ok
+test test_05_rt1_p0_1_hybrid_pq_proof_stripping_rejected ... ok
+test test_08_rt1_p1_1_complete_atomic_kms_metadata_rotation ... ok
+test test_11_t2i_4_rt5_13_ast_query_cache_exclusion_as_of_and_external_iceberg ... ok
+test test_03_t0_3_transient_phase5b_error_never_poisons_lww_tombstones ... ok
+test test_04_t0_4_attach_cold_store_preserves_post_gdpr_reingested_hot_segment ... ok
+test test_02_t0_2_lww_split_tenant_scopes_empty_project_id_and_offlock_repack ... ok
+test test_10_rt5_6_12_14_caps_dedup_b64_cursor_epoch_seed_and_orphan_mcrg_tde ... ok
+test test_09_rt5_1_cross_tenant_rl_signal_grpo_isolation ... ok
+
+test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 9.04s
+
+     Running tests/e2e_v110_redteam_fix_flight_iceberg_sdks.rs (target/debug/build/trajectdb/4497a705044dc984/out/e2e_v110_redteam_fix_flight_iceberg_sdks-4497a705044dc984)
+
+running 10 tests
+test test_09_rt5_2_3_4_10_14_jni_and_c_abi_hardening ... ok
+test test_06_t2i2_iceberg_equality_delete_strict_lt_coercion_and_field_id_rename ... ok
+test test_05_t2i1_iceberg_position_delete_path_normalization ... ok
+test test_07_t2i3_iceberg_local_and_remote_path_traversal_and_cross_tenant_isolation ... ok
+test test_08_rt1_p0_3_edge_flight_trigger_policy_auth_and_fleet_id_binding ... ok
+test test_01_t2f1_flight_sql_prepared_binding_lexing_and_injection ... ok
+test test_03_t2f3_flight_sql_signed_cancel_and_cross_tenant_isolation ... ok
+test test_02_t2f2_flight_sql_prepared_param_memory_dos_caps ... ok
+test test_04_t2f4_t2f5_rt5_13_rlvr_injection_partition_quota_tx_ingest_rls_tenant ... ok
+test test_10_rt5_2_8_9_11_live_cpp20_ros2_swift6_and_kotlin_redteam_verification ... ok
+
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 8.76s
+
+     Running tests/e2e_v110_redteam_fix_video_spatial_rlvr.rs (target/debug/build/trajectdb/8400e1fd3f5976c4/out/e2e_v110_redteam_fix_video_spatial_rlvr-8400e1fd3f5976c4)
+
+running 17 tests
+test test_d1_tdbdl1_strided_escape_and_non_contiguous_rejected ... ok
+test test_s1_spatial_4d_bbox_pad_ulp_precision_and_fail_closed_insert ... ok
+test test_s2_antimeridian_disjoint_quantized_lon_zero_duplicates ... ok
+test test_s3_s4_iou_3d_extreme_scales_and_large_world_coords ... ok
+test test_v2_trun_oom_bomb_and_missing_sample_size ... ok
+test test_d2_d3_arrow_nulls_oom_width_mismatch_and_cursor_binding ... ok
+test test_s5_ecef_hypot_quantize_huge_span_cartesian_radius_err_decode_u64 ... ok
+test test_v3_largesize_headers_tfhd_bounds_and_first_sample_flags_bounds ... ok
+test test_v4_h264_scaling_list_delta_scale_bounds ... ok
+test test_v6_av1_uvlc_32_leading_zeros_and_dos_cap ... ok
+test test_v7_video_integer_boundaries_duration_tkhd_leb128 ... ok
+test test_v8_vgop_decode_invariants_and_seek_inter_gop_gap ... ok
+test test_d6_d7_grpo_checked_resume_epoch_bounds_and_utf8_names ... ok
+test test_v5_avcc_hvcc_length_256_511_and_1_and_malformed_sps_rejection ... ok
+test test_d4_d5_per_sumtree_oom_bombs_ring_invariants_and_floor ... ok
+test test_v1_mp4_largesize_overflow_and_max_boxes_dos ... ok
+test test_p1_to_p6_live_python_adversarial_suite ... ok
+
+test result: ok. 17 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.08s
+
+     Running tests/e2e_v110_sql_engine_integration.rs (target/debug/build/trajectdb/629ba412423cfccc/out/e2e_v110_sql_engine_integration-629ba412423cfccc)
+
+running 5 tests
+test test_v110_e2e_04_spatial_4d_sql_functions_and_index_tenant_isolation ... ok
+test test_v110_e2e_03_multicam_video_gop_slice_sql_persistence_and_tenant_isolation ... ok
+test test_v110_e2e_05_live_per_sumtree_grpo_stream_and_cursor_resume ... ok
+test test_v110_e2e_02_iceberg_v2_timetravel_deletes_and_cow_branch_sync ... ok
+test test_v110_e2e_01_pq_attestation_offline_proofs_tee_ota_tde_restart ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.21s
+
+     Running tests/e2e_v110_track0_gdpr_cold_attach_lww.rs (target/debug/build/trajectdb/7e678da4f476127a/out/e2e_v110_track0_gdpr_cold_attach_lww-7e678da4f476127a)
+
+running 10 tests
+test test_th13529_31_40_failed_cold_purge_in_ingest_spans_lww_switches_dedup_on_durably ... ok
+test test_th13530_unflushed_pending_only_lww_delete_survives_crash_wal_replay ... ok
+test test_th13528_fully_purged_cold_segment_dropped_before_mount ... ok
+test test_th13528_legacy_manifest_deferred_purge_migrates_to_encrypted_ledger ... ok
+test test_th13528_tde_encrypted_deferred_ledger_zero_plaintext_and_read_fault_blocks_mount ... ok
+test test_th13530_cow_branch_pinned_compaction_retains_tombstones_while_cold_pending ... ok
+test test_th13528_gdpr_user_and_trace_deferred_purge_before_partial_and_full_cold_attach ... ok
+test test_th13529_31_40_plain_direct_ingest_and_tape_restore_onto_reconciled_lww_store ... ok
+test test_th13530_pending_only_lww_delete_survives_compaction_cold_attach_and_reconcile ... ok
+test test_th13529_31_40_concurrent_memtable_segment_interleaving_zero_duplicates ... ok
+
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.65s
+
+     Running tests/e2e_v110_video_gop_spatial_4d.rs (target/debug/build/trajectdb/2efb5b2d421d4d38/out/e2e_v110_video_gop_spatial_4d-2efb5b2d421d4d38)
+
+running 5 tests
+test test_h264_h265_av1_sps_and_sequence_header_decoding ... ok
+test test_real_ffmpeg_bitstreams_h264_h265_av1_fmp4_verified_by_ffprobe ... ok
+test test_h264_h265_av1_multi_gop_seek_and_zero_transcode_fmp4_slicing ... ok
+test test_8_camera_tesla_rig_synchronized_10s_clip_slicing ... ok
+test test_spatial_4d_50k_fleet_records_haversine_pruning_iou_and_persistence ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.21s
+
+     Running tests/e2e_v181_lww_compaction_flag.rs (target/debug/build/trajectdb/49188e8a586c2a70/out/e2e_v181_lww_compaction_flag-49188e8a586c2a70)
+
+running 6 tests
+test test_reclaim_only_compact_keeps_dedup ... ok
+test test_full_compaction_with_pending_cold_keeps_tombstones ... ok
+test test_full_single_batch_compaction_clears_flag_durably ... ok
+test test_reclaim_only_vacuum_keeps_dedup ... ok
+test test_optimize_final_fully_reconciles_store_with_oversized_segment ... ok
+test test_partial_compaction_with_oversized_segment_keeps_dedup ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 25.71s
+
+     Running tests/e2e_v181_lww_dedup_marker_and_replication.rs (target/debug/build/trajectdb/0d835809a02884b6/out/e2e_v181_lww_dedup_marker_and_replication-0d835809a02884b6)
+
+running 17 tests
+test test_failed_unreconciled_write_still_removes_stale_reconciled_marker ... ok
+test test_marker_less_store_with_lww_key_names_only_in_values_persists_reconciled_marker ... ok
+test test_marker_less_store_without_lww_rows_persists_reconciled_marker ... ok
+test test_marker_less_store_without_attr_bloom_persists_reconciled_marker ... ok
+test test_runtime_cold_store_attach_dedups_plain_cold_copy_against_unflushed_lww_version ... ok
+test test_restore_pitr_dedups_lww_versions ... ok
+test test_follower_wal_apply_dedups_lww_versions ... ok
+test test_reconciled_marker_skips_derive_and_its_absence_derives_dedup_on ... ok
+test test_wal_replay_that_switches_dedup_on_persists_marker ... ok
+test test_lww_update_after_partial_cold_attach_switches_dedup_on ... ok
+test test_tiered_store_opened_without_cold_store_and_no_lww_rows_records_reconciled ... ok
+test test_runtime_cold_store_attach_dedups_plain_cold_copy_against_local_lww_version ... ok
+test test_marker_less_store_with_lww_segments_dedups_on_reopen ... ok
+test test_pending_cold_segment_mounted_at_open_switches_dedup_on ... ok
+test test_partial_cold_attach_with_lww_rows_switches_dedup_on_before_returning_err ... ok
+test test_runtime_cold_store_attach_dedups_pending_cold_versions ... ok
+test test_restore_from_tape_into_reconciled_store_dedups_lww_versions ... ok
+
+test result: ok. 17 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.55s
+
+     Running tests/e2e_v181_lww_full_reconcile_operator_only.rs (target/debug/build/trajectdb/06cd6ba68508ef3e/out/e2e_v181_lww_full_reconcile_operator_only-06cd6ba68508ef3e)
+
+running 9 tests
+test test_coordinator_refusal_classifier_matches_executor_full_reconcile ... ok
+test test_migration_body_classifier_finds_optimize_final ... ok
+test test_coordinator_refuses_migration_record_with_optimize_final ... ok
+test test_replicated_apply_entry_point_never_runs_full_reconcile_and_does_not_leak ... ok
+test test_direct_optimize_final_failure_returns_error_and_keeps_dedup_on ... ok
+test test_coordinator_refuses_optimize_final_and_still_broadcasts_plain_optimize ... ok
+test test_replicated_execute_ddl_apply_of_optimize_final_runs_plain_compaction ... ok
+test test_node_migration_record_never_runs_full_reconcile_in_any_form ... ok
+test test_optimize_final_requires_admin_role ... ok
+
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.27s
+
+=== BENCH 1: bench_v110_mldsa_pq_tls ===
+   Compiling cfg-if v1.0.5
+   Compiling libc v0.2.191
+   Compiling version_check v0.9.5
+   Compiling typenum v1.20.1
+   Compiling autocfg v1.5.1
+   Compiling shlex v2.0.1
+   Compiling libm v0.2.16
+   Compiling find-msvc-tools v0.1.16
+   Compiling proc-macro2 v1.0.107
+   Compiling unicode-ident v1.0.27
+   Compiling quote v1.0.47
+   Compiling zerocopy v0.8.66
+   Compiling subtle v2.6.1
+   Compiling getrandom v0.4.3
+   Compiling bytes v1.12.2
+   Compiling once_cell v1.21.4
+   Compiling pkg-config v0.3.34
+   Compiling iana-time-zone v0.1.65
+   Compiling arrow-schema v60.2.0
+   Compiling semver v1.0.28
+   Compiling hashbrown v0.17.2
+   Compiling cpufeatures v0.2.17
+   Compiling zstd-safe v8.4.0
+   Compiling zeroize v1.9.2
+   Compiling untrusted v0.9.0
+   Compiling snap v1.1.2
+   Compiling bitflags v2.13.2
+   Compiling opaque-debug v0.3.1
+   Compiling num-conv v0.2.2
+   Compiling zlib-rs v0.6.9
+   Compiling rustls v0.23.46
+   Compiling powerfmt v0.2.1
+   Compiling deranged v0.5.9
+   Compiling time-core v0.1.9
+   Compiling twox-hash v2.1.5
+   Compiling base64 v0.23.1
+   Compiling seq-macro v0.3.6
+   Compiling base64 v0.22.1
+   Compiling rustls-pki-types v1.16.0
+   Compiling generic-array v0.14.7
+   Compiling ahash v0.8.15
+   Compiling rustc_version v0.4.1
+   Compiling num-traits v0.2.19
+   Compiling flatbuffers v25.12.19
+   Compiling pem v3.0.6
+   Compiling syn v2.0.119
+   Compiling jobserver v0.1.35
+   Compiling inout v0.1.4
+   Compiling block-buffer v0.10.4
+   Compiling time v0.3.55
+   Compiling getrandom v0.2.17
+   Compiling cc v1.12.0
+   Compiling rand_core v0.6.4
+   Compiling crypto-common v0.1.7
+   Compiling cipher v0.4.4
+   Compiling universal-hash v0.5.1
+   Compiling digest v0.10.7
+   Compiling aead v0.5.2
+   Compiling polyval v0.6.2
+   Compiling ghash v0.5.1
+   Compiling hmac v0.12.1
+   Compiling sha2 v0.10.9
+   Compiling aes v0.8.4
+   Compiling ctr v0.9.2
+   Compiling hkdf v0.12.4
+   Compiling num-integer v0.1.47
+   Compiling num-complex v0.4.6
+   Compiling chrono v0.4.45
+   Compiling yasna v0.5.2
+   Compiling num-bigint v0.5.1
+   Compiling aes-gcm v0.10.3
+   Compiling ring v0.17.14
+   Compiling zstd-sys v2.2.0+zstd.1.6.0
+   Compiling flate2 v1.1.11
+   Compiling zerocopy-derive v0.8.66
+   Compiling rustls-webpki v0.103.17
+   Compiling rcgen v0.13.2
+   Compiling half v2.7.1
+   Compiling arrow-buffer v60.2.0
+   Compiling arrow-data v60.2.0
+   Compiling arrow-array v60.2.0
+   Compiling zstd v0.14.5
+   Compiling arrow-cmp v60.2.0
+   Compiling arrow-select v60.2.0
+   Compiling arrow-ipc v60.2.0
+   Compiling parquet v60.2.0
+   Compiling trajectdb v1.10.0 (/home/<user>/tdb_v110)
+    Finished `release` profile [optimized] target(s) in 10m 57s
+     Running `target/release/examples/bench_v110_mldsa_pq_tls`
+
+TrajectDB v1.10.0 Track 1 — ML-DSA-65, Ed25519, Offline Hybrid Proofs & PQ TLS 1.3 Benchmark
+Detected CPU threads: 32
+
+==========================================================================================
+1. Pure-Rust NIST FIPS 204 ML-DSA-65 Latency & Throughput (32 threads)
+==========================================================================================
+  FIPS 204 ML-DSA-65 KAT (OpenSSL 4.1.0 SHA3-256 parity + tamper checks): VERIFIED in 2.73 ms
+
+Operation                              1T Latency     1T ops/sec       MT ops/sec
+----------------------------------------------------------------------------------
+ML-DSA-65 KeyGen                        154.36 us           6478           109978
+ML-DSA-65 Sign (deterministic)          760.88 us           1314            23505
+ML-DSA-65 Sign (hedged)                 608.82 us           1643            25108
+ML-DSA-65 Verify                        142.32 us           7027           121114
+  Key/Sig sizes: pk=1952 B, sk=4032 B, sig=3309 B
+
+==========================================================================================
+2. Pure-Rust RFC 8032 Ed25519 Latency & Throughput (32 threads)
+==========================================================================================
+  RFC 8032 §7.1 Ed25519 Vector 1 + strict verification check: VERIFIED
+
+Operation                              1T Latency     1T ops/sec       MT ops/sec
+----------------------------------------------------------------------------------
+Ed25519 KeyGen                           67.94 us          14720           248828
+Ed25519 Sign                             75.68 us          13214           227893
+Ed25519 Verify                          138.38 us           7226           123009
+
+==========================================================================================
+3. Hybrid ML-DSA-65 + Ed25519 Offline PROVE TRACE & PROVE ERASURE (ZERO Server Secrets)
+==========================================================================================
+  TraceMerkleTree::build (100,000 leaves): 96.52 ms (1036090 leaves/sec)
+  Hybrid Public Key: 1984 B raw (4102 B JSON), Hybrid Sig: 3373 B raw
+  Serialized JSON proofs: PROVE TRACE=8688 B, PROVE ERASURE=7521 B (0 server secrets needed!)
+
+Operation (ML-DSA-65 + Ed25519)               Mean us     P50 us     P99 us      ops/sec
+----------------------------------------------------------------------------------------
+PROVE TRACE issue (100k tree, hybrid)           739.5      610.6     2210.9         1352
+VERIFY TRACE offline (0 secrets)                297.4      296.8      306.7         3362
+PROVE ERASURE issue (GDPR, hybrid)              707.8      605.3     1833.4         1413
+VERIFY ERASURE offline (0 secrets)              291.4      289.7      328.3         3431
+  Independent Ed25519 & ML-DSA-65 half-tamper checks: ALL REJECTED (fail-closed)
+
+==========================================================================================
+4. Live Loopback TCP TLS 1.3 Handshake: IETF X25519MLKEM768 (0x11ec) vs Classical X25519
+==========================================================================================
+TLS 1.3 Mode (1 KiB echo)              Mean ms    P50 ms    P95 ms    P99 ms     HS / sec
+----------------------------------------------------------------------------------------
+TLS 1.3 X25519MLKEM768 (0x11ec)          0.617     0.613     0.652     0.667         1562
+mTLS 1.3 X25519MLKEM768 (0x11ec)         0.642     0.637     0.663     0.824         1501
+TLS 1.3 X25519 (0x001d classical)        0.382     0.374     0.417     0.630         2481
+  PQ X25519MLKEM768 vs Classical X25519 P50 delta: +0.239 ms (100% of 150 handshakes verified)
+
+=== BENCH 2: bench_v110_flight_iceberg ===
+   Compiling trajectdb v1.10.0 (/home/<user>/tdb_v110)
+    Finished `release` profile [optimized] target(s) in 2m 57s
+     Running `target/release/examples/bench_v110_flight_iceberg`
+
+TrajectDB v1.10.0 Track 2 — Live Arrow Flight SQL & Apache Iceberg v2 Deletes Benchmark
+
+==========================================================================================
+1. Live HTTP/2 Arrow Flight SQL DoPut Zero-Copy Arrow IPC Bulk Ingest
+==========================================================================================
+DoPut Workload (HTTP/2 gRPC Arrow IPC)           Rows    Wire MB     Rows / sec     MB / sec
+--------------------------------------------------------------------------------------------
+CommandStatementIngest (flight_telemetry)      100000       7.38         137041         11.5
+FlightDescriptor::path(['spans'])               40000       3.33          94858         10.5
+  SQL parity verified: flight_telemetry=100000 rows (sum(id)=5000050000), spans=40000 rows
+
+==========================================================================================
+2. Live Arrow Flight SQL Multi-Partition DoGet Parallel Fanout (1 vs 4 vs 8 Partitions)
+==========================================================================================
+Fanout Config                  Rows     DoGet ms     Rows / sec    Wire MB/s    Speedup
+--------------------------------------------------------------------------------------
+1 partition(s) (1T)          100000       211.73         472292         34.9      1.00x
+4 partition(s) (4T)          100000         8.70       11494024        848.8     24.34x
+8 partition(s) (8T)          100000         7.61       13149129        971.8     27.84x
+  Partition completeness & disjointness verified: 100,000/100,000 unique IDs, 0 drops, 0 dupes
+
+==========================================================================================
+3. Apache Iceberg v2 Read Throughput (Active Position Deletes + Equality Deletes)
+==========================================================================================
+  Table: 50,000 raw rows (2 data files) + 2,500 pos deletes (content=1) + 2,500 eq deletes (content=2)
+  Seq-number ordering: 500 seq=4 re-inserted keys survived seq=3 eq-deletes -> 45,000 exact rows (100.0% accuracy)
+  Total Parquet data + delete footprint: 0.28 MiB
+
+Iceberg v2 Read Mode                       Latency ms    Surviving   Raw rows/sec  Surv rows/sec
+------------------------------------------------------------------------------------------------
+Full Read (pos + eq deletes applied)            81.41        45000         614213         552791
+Projected Read (excl. eq-delete key `id`)       65.42        45000         764324         687891
+  Wire verification: Parquet field_ids (2147483546/2147483545) + Avro Delete Manifests (content=1/2) OK
+
+=== BENCH 3: bench_v110_video_spatial_4d ===
+   Compiling trajectdb v1.10.0 (/home/<user>/tdb_v110)
+    Finished `release` profile [optimized] target(s) in 2m 45s
+     Running `target/release/examples/bench_v110_video_spatial_4d`
+
+TrajectDB v1.10.0 Track 4 — 8-Cam Video GOP fMP4 & 100k 4D Morton Spatial Benchmark
+
+==========================================================================================
+1. 8-Camera Tesla-Rig H.264 / H.265 / AV1 GOP Indexing & Zero-Transcode fMP4 Clip Slicing
+==========================================================================================
+GOP Indexing Workload (30s @ 30fps)     Frames  Stream MB   Frames / sec     MB / sec
+------------------------------------------------------------------------------------
+H.264 Annex-B (5 cams)                   4500      14.06         156291        488.3
+H.265 HEVC HW4 5MP (2 cams)              1800       9.87          90484        495.9
+AV1 OBU 1080p (1 cam)                     900       3.01        2644459       8853.2
+ALL 8 CAMERAS (Tesla HW4 Rig)            7200      26.94         146851        549.4
+  MCRG01 binary index size: 277662 B for 8 cameras / 7200 frames (roundtrip VERIFIED)
+
+  Zero-Transcode 8-Camera Synchronized fMP4 Clip Slicing (3s incident window, 100 runs):
+    Mean:  4157.0 us | P50:  4103.7 us | P95:  4776.1 us | P99:  5856.7 us
+    Avg 8-cam fMP4 bundle: 3.25 MiB -> 782.4 MiB/s | Validated 800/800 fMP4 boxes via parse_and_validate_mp4_boxes
+
+==========================================================================================
+2. 100,000-Entry 4D Morton BIGMIN Spatial Index (WGS-84 Radius-Time & 3D BBox IoU)
+==========================================================================================
+  Index build (100,000 WGS-84 records):   37.49 ms (2667594 entries/sec) | S4DX01=4.10 MiB (enc 4.8 ms / dec 24.2 ms)
+  Index build (100,000 3D BBox records):  35.92 ms (2783984 entries/sec)
+
+4D Query (100,000 entries)            P50 us    P99 us Brute P50   Speedup   Pruned %   Recall
+----------------------------------------------------------------------------------------------
+WGS-84 Radius-Time (BIGMIN)            101.4     185.3     348.2      3.5x     99.98%   100.0%
+4D BBox Intersect + 3D IoU >=0.05       27.1      51.1     223.0      7.8x     99.99%   100.0%
+  WGS-84 stats: avg hits=17.1, avg BIGMIN jumps=431.7, brute P99=652.5 us
+  3D BBox IoU stats: avg hits=5.8, avg BIGMIN jumps=116.8, brute P99=305.0 us
+  OrientedBBox3D::iou_3d (rotated Sutherland-Hodgman): 2052239 ops/sec (0.49 us/op)
+
+=== BENCH 4: bench_v110_per_grpo_stream ===
+   Compiling trajectdb v1.10.0 (/home/<user>/tdb_v110)
+    Finished `release` profile [optimized] target(s) in 2m 45s
+     Running `target/release/examples/bench_v110_per_grpo_stream`
+
+TrajectDB v1.10.0 Track 5 — 100k PerSumTree & 8-Rank Distributed GRPO Streaming Benchmark
+
+==========================================================================================
+1. 100,000-Sample O(log N) PerSumTree Push, Priority Update & Stratified Sampling
+==========================================================================================
+PerSumTree Operation (N=100,000)            Ops / sec         Mean          P50          P99
+--------------------------------------------------------------------------------------------
+push (initial fill 100k)                      4618430     216.5 ns            -            -
+push (steady-state ring evict 100k)           4319977     231.5 ns            -            -
+update_priority (100k random leaves)          5284449     189.2 ns            -            -
+update_priorities (batch=256)                 5432808      47.1 us      41.6 us     322.1 us
+sample_batch stratified (batch=256)           9061943      27.8 us      27.2 us      37.6 us
+  Drift check: rel_err=1.86e-16 (< 1e-12), auto-recalibrations=26, exact IS weights verified (5120 draws)
+  PER01 CRC32C checkpoint (100k leaves): 2.29 MiB | serialize 1.77 ms | restore 14.41 ms (bit-identical)
+
+==========================================================================================
+2. 8-Rank Distributed GrpoStreamSampler (4,000 Groups x G=8 = 32,000 Rollouts)
+   + TDBDL1 Zero-Copy Streaming, Arrow RecordBatch/IPC & TDBCUR01 Preemption Resume
+==========================================================================================
+  Dataset: 4000 groups x G=8 = 32000 rollouts (seq_len=256, raw tensors=71.25 MiB)
+  Hot+Cold ingest (50/50 split-tier): 46.96 ms (681465 rollouts/sec) | Rank balance: [500, 500, 500, 500, 500, 500, 500, 500]
+
+Distributed GRPO Stage (8 Ranks Parallel)     Time ms   Rollouts / s   GB / sec
+--------------------------------------------------------------------------------
+GrpoStreamSampler 8-Rank Sample & Pack         356.49          89765       0.20
+TDBDL1 Binary Stream Encode (CRC32C)             3.58        8948246      19.55
+TDBDL1 Zero-Copy Aligned Decode (64B)            2.06       15539563      33.79
+Arrow RecordBatch Encode (pack_grpo)             3.15       10172132      22.12
+Arrow IPC Wire Encode (grpo_to_ipc)              4.02        7953257      17.47
+  Batches encoded: 256 | TDBDL1 wire=71.58 MiB | Arrow IPC wire=71.97 MiB
+  Preemption resume (Rank 3 @ 40%, reversed cold+hot rebuild): BIT-EXACT in 60.99 ms (HMAC tamper REJECTED)
+
+LINUX_32VCPU_V110_ALL_PASSED

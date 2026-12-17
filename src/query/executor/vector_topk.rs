@@ -179,7 +179,14 @@ impl Snapshot {
             None
         };
         let eval_lsm_snap = if spec.bm25_query.is_some() && spec.bm25_column.is_none() {
-            Some(guard.eval_lsm.snapshot_linked_text_reader())
+            // Budgeted: only the linked-text namespaces are cloned, each charged (`TRA-337`).
+            // Not while applying a replicated log entry, so an entry an older version applied
+            // applies the same way.
+            if crate::engine::in_replicated_apply() {
+                Some(guard.eval_lsm.snapshot_linked_text_reader())
+            } else {
+                Some(guard.eval_lsm.linked_search_text_snapshot(qctx)?)
+            }
         } else {
             None
         };
@@ -205,6 +212,8 @@ impl Snapshot {
         let mut scanned = 0;
         for (seg_num, seg) in self.segments.iter().enumerate() {
             qctx.check()?;
+            // TRA-80: trust a legacy segment's zone map only after its whole-file CRC.
+            seg.verify_legacy_crc_before_prune()?;
             if hints.is_some_and(|h| !segment_may_match(&seg.zonemap, h, true)) {
                 continue;
             }

@@ -1830,6 +1830,138 @@ PRICE_VCPU_MO = 0.04225 * 730.0     # n2d-standard vCPU (~$30.84/vCPU-mo)
 PRICE_RAM_GIB_MO = 0.00566 * 730.0  # n2d-standard RAM  (~$4.13/GiB-mo)
 
 
+# Storage inputs. Both ClickHouse storage policies use one metric: active-part `bytes_on_disk`
+# from `system.parts` for the spans and scores tables. A whole-prefix object-store `du` also counts
+# inactive parts and unrelated objects, so it is diagnostic only and never read here.
+CH_ACTIVE_PARTS_SOURCE = "system.parts.active_1.bytes_on_disk"
+TRAJECT_BULK_REPORT_SOURCE = "traject_bulk_report.compressed_bytes"
+TRAJECT_COLD_INVENTORY_SOURCE = "traject_cold_inventory"
+# Byte override flags and the (target, volume) each one sets. Every flag that is passed, an
+# explicit 0 included, is recorded in `cli_byte_overrides`, and such a run is never published.
+BYTE_OVERRIDE_FLAGS: dict[str, tuple[str, str]] = {
+    "--traject-hot-bytes": ("traject_hot", "local_ssd_bytes"),
+    "--traject-cold-gcs-bytes": ("traject_cold", "gcs_bytes"),
+    "--traject-cold-local-bytes": ("traject_cold", "local_ssd_bytes"),
+    "--ch-hot-bytes": ("ch_hot", "local_ssd_bytes"),
+    "--ch-cold-gcs-bytes": ("ch_cold", "gcs_bytes"),
+    "--ch-cold-local-bytes": ("ch_cold", "local_ssd_bytes"),
+}
+# ClickHouse target -> (table suffix in `clickhouse_load_stats.json`, volume its bytes bill to).
+CH_STORAGE_TABLES: dict[str, tuple[str, str]] = {
+    "ch_hot": ("hot", "local_ssd_bytes"),
+    "ch_cold": ("cold_gcs", "gcs_bytes"),
+}
+
+
+def _override_dest(flag: str) -> str:
+    """argparse destination of a byte override flag, also its key in `cli_byte_overrides`."""
+    return flag[2:].replace("-", "_")
+
+
+def cold_inventory(path: Path) -> dict[str, Any]:
+    """Sum a `gcloud storage ls --long --recursive` listing of a fresh prefix that holds only this
+    run's TrajectDB objects.
+
+    Each object counts once. A listing that names an object twice (for example two listings
+    concatenated) or has a row other than `<size> <time> gs://...` is rejected, never summed."""
+    seen: set[str] = set()
+    total = 0
+    for lineno, raw in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
+        line = raw.strip()
+        if not line or line.startswith("TOTAL:") or (line.startswith("gs://") and line.endswith(":")):
+            continue
+        parts = line.split(maxsplit=2)
+        if len(parts) != 3 or not parts[0].isdigit() or not parts[2].startswith("gs://"):
+            raise ValueError(f"unexpected row {lineno} in TrajectDB cold inventory {path}")
+        if parts[2] in seen:
+            raise ValueError(f"duplicate object on row {lineno} of TrajectDB cold inventory {path}")
+        seen.add(parts[2])
+        total += int(parts[0])
+    if total <= 0:
+        raise ValueError(f"empty TrajectDB cold inventory {path}")
+    return {"objects": len(seen), "stored_bytes": total, "gcs_bytes": total, "local_ssd_bytes": 0}
+
+
+def storage_accounting(
+    args: argparse.Namespace,
+    meta: dict[str, Any],
+) -> tuple[dict[str, dict[str, Any]], dict[str, str], dict[str, int]]:
+    """Return `(storage_inputs, storage_sources, cli_byte_overrides)` for this run.
+
+    TrajectDB hot comes from the `bulk-convert` report and TrajectDB cold from `cold_inventory`;
+    the bulk report's local bytes are never reused as an object-store size. A ClickHouse target
+    counts only when its spans and scores tables both have active-part bytes and active row counts
+    equal to ground truth; otherwise it stays unmeasured and records a `reason`. Raises ValueError,
+    or OSError for an unreadable input file."""
+    storage_inputs: dict[str, dict[str, Any]] = {t: {} for t in TARGET_ORDER}
+    storage_sources: dict[str, str] = {}
+    cli_byte_overrides: dict[str, int] = {}
+    for flag in BYTE_OVERRIDE_FLAGS:
+        value = getattr(args, _override_dest(flag), None)
+        if value is None:
+            continue
+        if value < 0:
+            raise ValueError(f"{flag} must not be negative")
+        cli_byte_overrides[_override_dest(flag)] = value
+
+    if args.traject_bulk_report:
+        bulk = json.loads(args.traject_bulk_report.read_text(encoding="utf-8"))
+        size = int(bulk.get("compressed_bytes") or 0)
+        if size > 0:
+            storage_inputs["traject_hot"] = {
+                "stored_bytes": size,
+                "local_ssd_bytes": size,
+                "ingest_elapsed_secs": bulk.get("elapsed_secs"),
+            }
+            storage_sources["traject_hot"] = TRAJECT_BULK_REPORT_SOURCE
+    if args.traject_cold_inventory:
+        storage_inputs["traject_cold"] = cold_inventory(args.traject_cold_inventory)
+        storage_sources["traject_cold"] = TRAJECT_COLD_INVENTORY_SOURCE
+    if args.ch_load_stats:
+        tables = json.loads(args.ch_load_stats.read_text(encoding="utf-8")).get("tables") or {}
+        expected_rows = {"spans": int(meta["total_spans"]), "scores": int(meta.get("scores_count") or 0)}
+        for target, (suffix, volume) in CH_STORAGE_TABLES.items():
+            table_bytes: dict[str, int] = {}
+            reason: str | None = None
+            for kind, expected in expected_rows.items():
+                if expected <= 0:
+                    continue
+                name = f"{kind}_{suffix}"
+                stats = (tables.get(name) or {}).get("storage") or {}
+                on_disk = int(stats.get("bytes_on_disk") or 0)
+                if int(stats.get("total_rows") or 0) != expected or on_disk <= 0:
+                    reason = f"{name} missing, empty or not matching the ground-truth row count {expected}"
+                    break
+                table_bytes[name] = on_disk
+            if reason is None and not table_bytes:
+                reason = "ground truth expects no rows"
+            if reason is not None:
+                storage_inputs[target]["reason"] = reason
+                continue
+            size = sum(table_bytes.values())
+            storage_inputs[target] = {
+                "tables": table_bytes,
+                "stored_bytes": size,
+                volume: size,
+                "ingest_elapsed_secs": (tables.get(f"spans_{suffix}") or {}).get("total_elapsed_secs"),
+            }
+            storage_sources[target] = CH_ACTIVE_PARTS_SOURCE
+
+    for flag, (target, volume) in BYTE_OVERRIDE_FLAGS.items():
+        dest = _override_dest(flag)
+        if dest not in cli_byte_overrides:
+            continue
+        value = cli_byte_overrides[dest]
+        entry = storage_inputs[target]
+        # A cold target's local bytes are a cost input only; its stored size is the object-store size.
+        if target.endswith("hot") or volume == "gcs_bytes":
+            entry["stored_bytes"] = value
+            storage_sources[target] = f"cli_override:{flag}"
+        entry[volume] = value
+        entry[f"{volume}_source"] = f"cli_override:{flag}"
+    return storage_inputs, storage_sources, cli_byte_overrides
+
+
 def compute_tco_and_scaling(
     gt: dict[str, Any],
     target_results: dict[str, Any],
@@ -1845,7 +1977,9 @@ def compute_tco_and_scaling(
         stored_bytes = int(s.get("stored_bytes") or 0)
         local_ssd_bytes = int(s.get("local_ssd_bytes") or (stored_bytes if t.endswith("hot") else 0))
         gcs_bytes = int(s.get("gcs_bytes") or (stored_bytes if t.endswith("cold") else 0))
-        effective_bytes = stored_bytes if stored_bytes > 0 else (local_ssd_bytes + gcs_bytes)
+        # Only a measured (or explicitly overridden) stored size counts; a cold target's local
+        # cache bytes alone never become its footprint.
+        effective_bytes = stored_bytes
         ratio = round(raw_bytes / effective_bytes, 2) if effective_bytes > 0 else None
         rss_gib = round(((target_results.get(t) or {}).get("peak_rss_mib") or 0.0) / 1024.0, 2)
         storage_cost_mo = round(
@@ -1870,7 +2004,7 @@ def compute_tco_and_scaling(
 
     # Projections derived linearly from measured compression ratios (transparent fallback only if a target wasn't measured)
     scale_tiers: list[dict[str, Any]] = [
-        {"tier": "10.34M Spans (Measured 200x)", "mode": "Measured", "raw_gb": round(raw_gb, 2), "spans": total_spans},
+        {"tier": "10.34M Spans (Measured 200x)", "mode": "Modeled costs", "raw_gb": round(raw_gb, 2), "spans": total_spans},
         {"tier": "200M Spans (~4 TB Raw)", "mode": "Linearly Projected", "raw_gb": 4_000.0, "spans": 200_000_000},
         {"tier": "1B Spans (~20 TB Raw)", "mode": "Linearly Projected", "raw_gb": 20_000.0, "spans": 1_000_000_000},
         {"tier": "10 TB Raw (~360M Spans)", "mode": "Linearly Projected", "raw_gb": 10_000.0, "spans": int(10_000.0 / max(1e-6, raw_gb / total_spans))},
@@ -1973,8 +2107,11 @@ def compute_tco_and_scaling(
             "notes": f"{int(meta['shards'])}-shard Multi-Agent + 20 Monster Traces (250k spans/trace) vs ClickHouse Hot & Cold",
         },
     ]
-    eff_ratio = th_comp or tc_comp or 18.0
+    # Projections need a measured TrajectDB ratio; without one there is nothing to extrapolate.
+    eff_ratio = th_comp or tc_comp
     for lbl, tgt_gb in (("10 TB Raw", 10_000.0), ("100 TB Raw", 100_000.0), ("1 PB Raw", 1_000_000.0)):
+        if not eff_ratio:
+            break
         proj_shards = max(8, int(math.ceil((tgt_gb / max(1.0, raw_gb)) * int(meta["shards"]))))
         scaling_curve.append(
             {
@@ -2123,6 +2260,22 @@ def render_markdown_report(
         )
     lines.append("")
 
+    # Where each stored size came from; a target without a source has no storage measurement.
+    storage_sources = report_data.get("storage_sources") or {}
+    lines.append("Storage inputs for this run:")
+    lines.append("")
+    for t in TARGET_ORDER:
+        lines.append(f"- {TARGET_LABELS[t]}: `{storage_sources.get(t, 'unavailable')}`")
+    byte_overrides = report_data.get("cli_byte_overrides") or {}
+    if byte_overrides:
+        lines.append(f"- CLI byte overrides (internal estimate only): `{byte_overrides}`")
+    lines.append("")
+    lines.append(
+        "ClickHouse sizes count active parts only, for both storage policies. "
+        "All cost figures are estimates."
+    )
+    lines.append("")
+
     # Section 3: All 24 Analytical Queries Head-to-Head (Hot & Cold + Exact Parity)
     lines.append("## 3. Full 24-Query Head-to-Head Results (Cat A / B / C)")
     lines.append("")
@@ -2218,14 +2371,16 @@ def render_markdown_report(
         lines.append("# 1. Generate 200x (10,341,400-span + 2,000,000-score) multi-agent + monster-trace dataset")
         lines.append("python3 benchmarks/prod_200x_suite/gen_200x_dataset.py --out-dir ./data_200x --total-spans 10341400 --scores-count 2000000 --shards 8")
         lines.append("")
-        lines.append("# 2. Convert & publish 8-shard native TrajectDB + GCS object store")
-        lines.append("trajectdb bulk-convert --input-dir ./data_200x --shards 8 --out-dir ./shards_8 --gcs-out gs://<your-object-store-bucket>/trajectdb-200x")
+        lines.append("# 2. Convert & publish 8-shard native TrajectDB to a new, empty object-store prefix used only for this run")
+        lines.append("mkdir -p ./reports_200x")
+        lines.append("trajectdb bulk-convert --input-dir ./data_200x --shards 8 --out-dir ./shards_8 --compression-profile max_ratio --no-embeddings --report-out ./reports_200x/bulk.json --gcs-out $FRESH_PREFIX")
+        lines.append("gcloud storage ls --long --recursive $FRESH_PREFIX > ./reports_200x/cold-inventory.txt")
         lines.append("")
         lines.append("# 3. Setup & load tuned ClickHouse Hot SSD + Cold GCS tables from the exact same .jsonl.zst files")
-        lines.append("python3 benchmarks/prod_200x_suite/clickhouse_200x_setup.py --ch-url http://127.0.0.1:8123 --data-dir ./data_200x --modes hot,cold --recreate")
+        lines.append("python3 benchmarks/prod_200x_suite/clickhouse_200x_setup.py --ch-url http://127.0.0.1:8123 --data-dir ./data_200x --modes hot,cold --recreate --cold-storage-policy gcs_cold --out-stats ./reports_200x/clickhouse_load_stats.json")
         lines.append("")
         lines.append("# 4. Execute 4-way 28-query benchmark + exact parity + TCO + anonymized public report")
-        lines.append("python3 benchmarks/prod_200x_suite/bench_200x_vs_clickhouse.py --ground-truth ./data_200x/ground_truth_200x.json --out-dir ./reports_200x --public-report ./reports_200x/public_benchmark_report.md")
+        lines.append("python3 benchmarks/prod_200x_suite/bench_200x_vs_clickhouse.py --ground-truth ./data_200x/ground_truth_200x.json --out-dir ./reports_200x --ch-load-stats ./reports_200x/clickhouse_load_stats.json --traject-bulk-report ./reports_200x/bulk.json --traject-cold-inventory ./reports_200x/cold-inventory.txt --traject-hot-url $HOT_COORDINATOR --traject-cold-url $COLD_COORDINATOR --ch-url http://127.0.0.1:8123 --fail-on-parity-error --public-report ./reports_200x/public_benchmark_report.md")
         lines.append("```")
         lines.append("")
 
@@ -2240,11 +2395,17 @@ def render_markdown_report(
 # ---------------------------------------------------------------------------
 
 def public_report_blockers(report_data: dict[str, Any]) -> list[str]:
-    """Reasons a run may not be published: a published run must use no CLI byte overrides."""
+    """Reasons a run may not be published: a published run must use no CLI byte overrides, and
+    every target it reports on needs a measured stored size."""
     blockers: list[str] = []
     overrides = report_data.get("cli_byte_overrides") or {}
     if overrides or report_data.get("has_cli_byte_overrides"):
         blockers.append(f"CLI byte overrides present ({', '.join(sorted(overrides)) or 'unnamed'})")
+    ran = report_data.get("targets") or {}
+    inputs = report_data.get("storage_inputs") or {}
+    unmeasured = [t for t in TARGET_ORDER if t in ran and not (inputs.get(t) or {}).get("stored_bytes")]
+    if unmeasured:
+        blockers.append(f"no measured storage size for {', '.join(unmeasured)}")
     return blockers
 
 
@@ -2277,12 +2438,23 @@ def main() -> int:
     # Optional storage/load stats inputs for accurate TCO calculation
     parser.add_argument("--ch-load-stats", type=Path, default=None, help="Path to `clickhouse_load_stats.json`")
     parser.add_argument("--traject-bulk-report", type=Path, default=None, help="Path to `trajectdb bulk-convert` JSON report")
-    parser.add_argument("--traject-hot-bytes", type=int, default=0, help="Override TrajectDB Hot SSD stored bytes")
-    parser.add_argument("--traject-cold-gcs-bytes", type=int, default=0, help="Override TrajectDB Cold GCS stored bytes")
-    parser.add_argument("--traject-cold-local-bytes", type=int, default=0, help="Override TrajectDB Cold local SSD bytes (e.g. 0)")
-    parser.add_argument("--ch-hot-bytes", type=int, default=0, help="Override ClickHouse Hot SSD bytes on disk")
-    parser.add_argument("--ch-cold-gcs-bytes", type=int, default=0, help="Override ClickHouse Cold GCS bytes")
-    parser.add_argument("--ch-cold-local-bytes", type=int, default=0, help="Override ClickHouse Cold local SSD bytes")
+    parser.add_argument(
+        "--traject-cold-inventory",
+        type=Path,
+        default=None,
+        help=(
+            "`gcloud storage ls --long --recursive` output for the new, empty prefix that `bulk-convert --gcs-out` "
+            "published this run to; the only source of the TrajectDB Cold GCS size (each object must appear once)"
+        ),
+    )
+    # Byte overrides are internal estimates: any one passed (an explicit 0 included) is recorded in
+    # `cli_byte_overrides` and blocks `--public-report`.
+    parser.add_argument("--traject-hot-bytes", type=int, default=None, help="Override TrajectDB Hot SSD stored bytes")
+    parser.add_argument("--traject-cold-gcs-bytes", type=int, default=None, help="Override TrajectDB Cold GCS stored bytes")
+    parser.add_argument("--traject-cold-local-bytes", type=int, default=None, help="Override TrajectDB Cold local SSD bytes (e.g. 0)")
+    parser.add_argument("--ch-hot-bytes", type=int, default=None, help="Override ClickHouse Hot SSD bytes on disk")
+    parser.add_argument("--ch-cold-gcs-bytes", type=int, default=None, help="Override ClickHouse Cold GCS bytes")
+    parser.add_argument("--ch-cold-local-bytes", type=int, default=None, help="Override ClickHouse Cold local SSD bytes")
 
     # Multi-phase run & merge support (so Hot and Cold clusters can run sequentially on the same VM!)
     parser.add_argument(
@@ -2324,6 +2496,11 @@ def main() -> int:
     args = parser.parse_args()
 
     gt = json.loads(args.ground_truth.read_text(encoding="utf-8"))
+    # Validate storage inputs before any target runs, so a bad inventory or stats file fails fast.
+    try:
+        storage_inputs, storage_sources, cli_byte_overrides = storage_accounting(args, gt["dataset_meta"])
+    except (ValueError, OSError, KeyError, TypeError, AttributeError) as exc:
+        parser.error(f"storage inputs: {exc}")
     args.out_dir.mkdir(parents=True, exist_ok=True)
     api_key = os.environ.get(args.traject_api_key_env) or None
     ch_password = os.environ.get(args.ch_password_env, "")
@@ -2373,65 +2550,6 @@ def main() -> int:
         # Persist per-target JSON immediately for safe multi-phase merging
         (args.out_dir / f"target_{t}.json").write_text(json.dumps(res, indent=2) + "\n", encoding="utf-8")
 
-    # Assemble storage footprint inputs from bulk-convert report + clickhouse_load_stats.json (and record overrides)
-    storage_inputs: dict[str, dict[str, Any]] = {t: {} for t in TARGET_ORDER}
-    storage_sources: dict[str, str] = {}
-    if args.traject_bulk_report and args.traject_bulk_report.is_file():
-        br = json.loads(args.traject_bulk_report.read_text(encoding="utf-8"))
-        cb = int(br.get("compressed_bytes") or 0)
-        if cb > 0:
-            storage_inputs["traject_hot"]["stored_bytes"] = cb
-            storage_inputs["traject_hot"]["local_ssd_bytes"] = cb
-            storage_inputs["traject_hot"]["ingest_elapsed_secs"] = br.get("elapsed_secs")
-            storage_sources["traject_hot"] = "traject_bulk_report.compressed_bytes"
-            storage_inputs["traject_cold"]["stored_bytes"] = cb
-            storage_inputs["traject_cold"]["gcs_bytes"] = cb
-            storage_inputs["traject_cold"]["local_ssd_bytes"] = 0
-            storage_sources["traject_cold"] = "traject_bulk_report.compressed_bytes"
-    if args.ch_load_stats and args.ch_load_stats.is_file():
-        cs = json.loads(args.ch_load_stats.read_text(encoding="utf-8"))
-        tbls = cs.get("tables") or {}
-        hot_b = sum(int((tbls.get(n) or {}).get("storage", {}).get("bytes_on_disk") or 0) for n in ("spans_hot", "scores_hot"))
-        if hot_b > 0:
-            storage_inputs["ch_hot"]["stored_bytes"] = hot_b
-            storage_inputs["ch_hot"]["local_ssd_bytes"] = hot_b
-            storage_inputs["ch_hot"]["ingest_elapsed_secs"] = (tbls.get("spans_hot") or {}).get("total_elapsed_secs")
-            storage_sources["ch_hot"] = "system.parts.active_1.bytes_on_disk"
-        # Use the exact same active-parts bytes_on_disk metric for both ClickHouse Hot and Cold!
-        cold_b = sum(
-            int((tbls.get(n) or {}).get("storage", {}).get("bytes_on_disk") or 0)
-            for n in ("spans_cold_gcs", "scores_cold_gcs")
-        )
-        if cold_b > 0:
-            storage_inputs["ch_cold"]["stored_bytes"] = cold_b
-            storage_inputs["ch_cold"]["gcs_bytes"] = cold_b
-            storage_inputs["ch_cold"]["ingest_elapsed_secs"] = (tbls.get("spans_cold_gcs") or {}).get("total_elapsed_secs")
-            storage_sources["ch_cold"] = "system.parts.active_1.bytes_on_disk"
-
-    cli_byte_overrides: dict[str, int] = {}
-    if args.traject_hot_bytes > 0:
-        storage_inputs["traject_hot"]["stored_bytes"] = args.traject_hot_bytes
-        storage_inputs["traject_hot"]["local_ssd_bytes"] = args.traject_hot_bytes
-        storage_sources["traject_hot"] = "cli_override:--traject-hot-bytes"
-        cli_byte_overrides["traject_hot_bytes"] = args.traject_hot_bytes
-    if args.traject_cold_gcs_bytes > 0:
-        storage_inputs["traject_cold"]["stored_bytes"] = args.traject_cold_gcs_bytes
-        storage_inputs["traject_cold"]["gcs_bytes"] = args.traject_cold_gcs_bytes
-        storage_inputs["traject_cold"]["local_ssd_bytes"] = args.traject_cold_local_bytes
-        storage_sources["traject_cold"] = "cli_override:--traject-cold-gcs-bytes"
-        cli_byte_overrides["traject_cold_gcs_bytes"] = args.traject_cold_gcs_bytes
-    if args.ch_hot_bytes > 0:
-        storage_inputs["ch_hot"]["stored_bytes"] = args.ch_hot_bytes
-        storage_inputs["ch_hot"]["local_ssd_bytes"] = args.ch_hot_bytes
-        storage_sources["ch_hot"] = "cli_override:--ch-hot-bytes"
-        cli_byte_overrides["ch_hot_bytes"] = args.ch_hot_bytes
-    if args.ch_cold_gcs_bytes > 0:
-        storage_inputs["ch_cold"]["stored_bytes"] = args.ch_cold_gcs_bytes
-        storage_inputs["ch_cold"]["gcs_bytes"] = args.ch_cold_gcs_bytes
-        storage_inputs["ch_cold"]["local_ssd_bytes"] = args.ch_cold_local_bytes
-        storage_sources["ch_cold"] = "cli_override:--ch-cold-gcs-bytes"
-        cli_byte_overrides["ch_cold_gcs_bytes"] = args.ch_cold_gcs_bytes
-
     tco = compute_tco_and_scaling(gt, target_results, storage_inputs)
     pairwise_parity = compute_pairwise_parity(target_results)
 
@@ -2441,6 +2559,9 @@ def main() -> int:
         "hardware_spec": args.hardware_spec,
         "dataset_meta": gt["dataset_meta"],
         "storage_sources": storage_sources,
+        # Per-target bytes, per-table ClickHouse bytes, object counts and the reason a target
+        # stayed unmeasured.
+        "storage_inputs": storage_inputs,
         "cli_byte_overrides": cli_byte_overrides,
         "has_cli_byte_overrides": bool(cli_byte_overrides),
         "targets": target_results,

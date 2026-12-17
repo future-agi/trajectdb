@@ -8,7 +8,9 @@
 //!   `AwsKmsProvider`, `GcpKmsProvider`, `KmsEnvelopeManager`)**:
 //!   Zero-new-crate envelope DEK generation, caching with TTL, and zero-downtime live key rotation.
 //! - **C. Hash-Chained SIEM Audit Log (`AuditLogger`, `AuditEvent`, `AuditVerifyReport`)**:
-//!   Mutex-serialized durable JSONL ledger chained with BLAKE3-256 hashes + CEF (Splunk/ArcSight/Datadog) export.
+//!   Mutex-serialized durable JSONL ledger chained with HMAC-SHA256 entry MACs and a MAC'd
+//!   (count, head) checkpoint + CEF (Splunk/ArcSight/Datadog) export. Legacy v1 ledgers used
+//!   unkeyed BLAKE3-256 hashes; `audit-upgrade` checks them with that formula.
 //! - **D. Tenant-Scoped Blob & Media ACL Registry (`MediaAclStore`)**:
 //!   Atomic persistent `media_hash -> HashSet<tenant_scope>` preserving 100% cross-tenant FastCDC/image
 //!   deduplication savings with strict fail-closed cross-tenant isolation.
@@ -9746,7 +9748,7 @@ fn verify_checkpoint_file(
     Ok((total_entries, head_hash))
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 static TEST_FAIL_POST_RENAME_DIR_SYNC: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
@@ -9791,17 +9793,16 @@ fn write_audit_checkpoint(
     // Once `fs::rename` succeeds, the new anchor is already live on disk and attests
     // `(total_entries, head_hash)`. A subsequent parent-directory fsync failure (e.g. EMFILE)
     // must NOT roll back or truncate the already-attested ledger record.
-    #[cfg(unix)]
     if do_fsync && let Some(parent) = anchor_path.parent() {
         #[cfg(test)]
         let dir_sync_res: std::io::Result<()> =
             if TEST_FAIL_POST_RENAME_DIR_SYNC.swap(false, std::sync::atomic::Ordering::AcqRel) {
                 Err(std::io::Error::other("injected post-rename dir sync failure"))
             } else {
-                File::open(parent).and_then(|d| d.sync_all())
+                crate::storage::kernel_io::sync_dir(parent)
             };
         #[cfg(not(test))]
-        let dir_sync_res: std::io::Result<()> = File::open(parent).and_then(|d| d.sync_all());
+        let dir_sync_res: std::io::Result<()> = crate::storage::kernel_io::sync_dir(parent);
         if let Err(e) = dir_sync_res {
             eprintln!(
                 "[trajectdb] warning: audit checkpoint directory sync failed after rename (record committed): {e}"
@@ -9877,6 +9878,9 @@ fn lock_audit_writer(path: &Path, anchor_path: &Path) -> Result<File> {
     crate::storage::backup::try_flock_exclusive(&file).map_err(|e| {
         DbError::Storage(format!("audit ledger '{}' is locked: {e}", path.display()))
     })?;
+    // Elsewhere the exclusive open above (share_mode(0) on Windows) is the lock.
+    #[cfg(not(unix))]
+    let _ = path;
     Ok(file)
 }
 
@@ -10732,7 +10736,7 @@ impl MediaAclState {
         file.write_all(line.as_bytes())?;
         file.sync_data()?;
         if self.valid_bytes == 0 && let Some(dir) = self.journal.parent() {
-            File::open(dir)?.sync_all()?;
+            crate::storage::kernel_io::sync_dir(dir)?;
         }
         self.writer = Some(file);
         self.valid_bytes += line.len() as u64;
@@ -10971,10 +10975,8 @@ fn atomic_write_file(path: &Path, data: &[u8]) -> Result<()> {
         f.sync_data()?;
     }
     fs::rename(&tmp, path)?;
-    if let Some(parent) = path.parent()
-        && let Ok(dir) = File::open(parent)
-    {
-        let _ = dir.sync_all();
+    if let Some(parent) = path.parent() {
+        let _ = crate::storage::kernel_io::sync_dir(parent);
     }
     Ok(())
 }

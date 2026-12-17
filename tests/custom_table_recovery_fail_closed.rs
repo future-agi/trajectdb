@@ -102,10 +102,10 @@ fn test_tra40_clean_dir_positive_control_opens_ok() {
     assert_eq!(cnt, 3);
 }
 
-#[test]
-fn test_tra40_case_a_midfile_wal_bitflip_and_length_overrun_fail_closed() {
-    // 1. Mid-file payload CRC32C bit flip
-    let dir = TempDir::new("case_a_crc");
+/// Fresh store with table `t` holding 5 rows written as 5 separate WAL frames. Returns the dir,
+/// the `t.wal` path, the clean WAL bytes and the `(offset, payload_len)` of each frame.
+fn five_frame_wal_fixture(tag: &str) -> (TempDir, PathBuf, Vec<u8>, Vec<(usize, usize)>) {
+    let dir = TempDir::new(tag);
     {
         let store = CustomTableStore::open(&dir.0).unwrap();
         store.create_table(make_schema("t"), false).unwrap();
@@ -119,8 +119,17 @@ fn test_tra40_case_a_midfile_wal_bitflip_and_length_overrun_fail_closed() {
     let orig_bytes = fs::read(&wal_path).unwrap();
     let frames = parse_wal_frame_offsets(&orig_bytes);
     assert_eq!(frames.len(), 5, "expected 5 separate WAL frames");
+    (dir, wal_path, orig_bytes, frames)
+}
 
-    let mut bytes = orig_bytes.clone();
+/// Case (a), first half: a payload bit flip in frame 2 of 5. Runs on its own fixture so it is
+/// checked even when the length-overrun half fails.
+#[test]
+fn test_tra40_case_a_midfile_wal_bitflip_fails_closed() {
+    // Mid-file payload CRC32C bit flip
+    let (dir, wal_path, orig_bytes, frames) = five_frame_wal_fixture("case_a_crc");
+
+    let mut bytes = orig_bytes;
     let (f2_off, f2_len) = frames[1];
     assert!(f2_len > 0);
     bytes[f2_off + 9 + (f2_len / 2)] ^= 0x01;
@@ -150,9 +159,17 @@ fn test_tra40_case_a_midfile_wal_bitflip_and_length_overrun_fail_closed() {
         "unexpected TrajectDb::open error: {db_err}"
     );
     assert_eq!(fs::read(&wal_path).unwrap(), bytes);
+}
 
-    // 2. Mid-file length overrun (XOR 0x01 at frame-2 offset+3, turning len into ~65 KiB past EOF
-    //    while CRC-valid frames 3..5 follow!) -> MUST fail closed and leave t.wal untouched!
+/// Case (a), second half: a length overrun in frame 2 of 5, on its own fixture so it is checked
+/// even when the bit-flip half fails.
+#[test]
+fn test_tra40_case_a_midfile_wal_length_overrun_fails_closed() {
+    let (dir, wal_path, orig_bytes, frames) = five_frame_wal_fixture("case_a_len");
+    let (f2_off, _) = frames[1];
+
+    // Mid-file length overrun (XOR 0x01 at frame-2 offset+3, turning len into ~65 KiB past EOF
+    // while CRC-valid frames 3..5 follow!) -> MUST fail closed and leave t.wal untouched!
     let mut len_flip = orig_bytes;
     len_flip[f2_off + 3] ^= 0x01;
     fs::write(&wal_path, &len_flip).unwrap();
@@ -207,9 +224,10 @@ fn test_tra40_case_b_invalid_wal_opcode_fails_closed_no_quarantine() {
     assert!(!has_corrupt_quarantine(&dir.0.join("custom_tables")));
 }
 
-#[test]
-fn test_tra40_case_c_deleted_manifest_segment_and_empty_manifest_fail_closed() {
-    let dir = TempDir::new("case_c");
+/// Fresh store with table `t` holding 60 rows flushed into `.ctseg` segments. Returns the dir,
+/// the table dir `custom_tables/t` and the path of `seg_000001.ctseg`.
+fn flushed_segment_fixture(tag: &str) -> (TempDir, PathBuf, PathBuf) {
+    let dir = TempDir::new(tag);
     {
         let store = CustomTableStore::open(&dir.0)
             .unwrap()
@@ -223,11 +241,18 @@ fn test_tra40_case_c_deleted_manifest_segment_and_empty_manifest_fail_closed() {
 
     let tbl_dir = dir.0.join("custom_tables").join("t");
     let seg1 = tbl_dir.join("seg_000001.ctseg");
-    let manifest_path = tbl_dir.join("manifest.json");
     assert!(seg1.exists(), "expected flushed seg_000001.ctseg");
-    let orig_manifest = fs::read(&manifest_path).unwrap();
+    (dir, tbl_dir, seg1)
+}
 
-    // 1. manifest.json = {} MUST fail closed and MUST NOT run orphan sweep to delete seg1!
+/// Case (c), first half: `manifest.json = {}`. Runs on its own fixture so it is checked even
+/// when the deleted-segment half fails.
+#[test]
+fn test_tra40_case_c_empty_manifest_fails_closed_without_orphan_sweep() {
+    let (dir, tbl_dir, seg1) = flushed_segment_fixture("case_c_empty_manifest");
+    let manifest_path = tbl_dir.join("manifest.json");
+
+    // manifest.json = {} MUST fail closed and MUST NOT run orphan sweep to delete seg1!
     fs::write(&manifest_path, b"{}").unwrap();
     let empty_m_err = match CustomTableStore::open(&dir.0) {
         Ok(_) => panic!("manifest.json = {{}} must fail closed and never orphan-sweep segments"),
@@ -241,9 +266,16 @@ fn test_tra40_case_c_deleted_manifest_segment_and_empty_manifest_fail_closed() {
         seg1.exists(),
         "manifest.json = {{}} must NEVER trigger orphan sweep deleting seg_000001.ctseg!"
     );
+}
 
-    // Restore valid manifest, then delete seg1 -> missing segment MUST fail closed!
-    fs::write(&manifest_path, &orig_manifest).unwrap();
+/// Case (c), second half: a segment listed in an intact manifest is deleted. Runs on its own
+/// fixture, with the manifest never touched, so it is checked even when the empty-manifest half
+/// fails.
+#[test]
+fn test_tra40_case_c_deleted_manifest_segment_fails_closed() {
+    let (dir, _tbl_dir, seg1) = flushed_segment_fixture("case_c_deleted_seg");
+
+    // Delete seg1 while manifest.json still lists it -> missing segment MUST fail closed!
     fs::remove_file(&seg1).unwrap();
 
     let err = match CustomTableStore::open(&dir.0) {
@@ -525,8 +557,66 @@ fn test_tra40_unavailable_table_blocks_queries_rename_export_and_import() {
     .unwrap();
 
     let db = trajectdb::TrajectDb::open(trajectdb::DbConfig::new(&dir.0)).unwrap();
-    assert!(db.query("SELECT count() FROM t").is_err(), "SELECT on unavailable table must error");
-    assert!(db.query("INSERT INTO t VALUES (3)").is_err(), "INSERT into unavailable table must error");
+    // The errors must name the table unavailable: a bare is_err() is also met by the generic
+    // not-found path, which would not prove the guard ran.
+    let sel_err = db
+        .query("SELECT count() FROM t")
+        .expect_err("SELECT on unavailable table must error");
+    assert!(
+        sel_err.to_string().contains("unavailable"),
+        "expected the unavailable-table error from SELECT, got: {sel_err}"
+    );
+    let ins_err = db
+        .query("INSERT INTO t VALUES (3)")
+        .expect_err("INSERT into unavailable table must error");
+    assert!(
+        ins_err.to_string().contains("unavailable"),
+        "expected the unavailable-table error from INSERT, got: {ins_err}"
+    );
+    // Control: names that never existed keep the generic not-found error.
+    let missing_sel = db
+        .query("SELECT count() FROM never_created_tra40")
+        .expect_err("SELECT on a table that never existed must error");
+    assert!(
+        !missing_sel.to_string().contains("unavailable"),
+        "a never-created table must not be reported unavailable, got: {missing_sel}"
+    );
+    let missing_ins = db
+        .query("INSERT INTO never_created_tra40 VALUES (3)")
+        .expect_err("INSERT into a table that never existed must error");
+    assert!(
+        !missing_ins.to_string().contains("unavailable"),
+        "a never-created table must not be reported unavailable, got: {missing_ins}"
+    );
+    // The loaded sibling is unaffected.
+    assert_eq!(
+        db.query("SELECT count() FROM x").unwrap().rows[0][0].as_i64(),
+        Some(1)
+    );
+    // On the replicated-apply path (Multi-Raft log entries and migration statements) the
+    // unavailable table keeps the not-found error of an absent table, so a committed entry
+    // fails the same way on every replica. The apply path writes nothing to t.wal.
+    for sql in ["SELECT count() FROM t", "INSERT INTO t VALUES (3)"] {
+        let apply_err = db
+            .query_in_session_replicated_apply(sql, None, "tra40_apply")
+            .expect_err("apply-path statement on an unavailable table must error");
+        assert!(
+            matches!(apply_err, trajectdb::error::DbError::NotFound(_)),
+            "{sql}: expected the not-found error on the apply path, got: {apply_err}"
+        );
+        assert!(
+            !apply_err.to_string().contains("unavailable"),
+            "{sql}: the apply path must not report the table unavailable, got: {apply_err}"
+        );
+    }
+    // Leaving the apply path restores the unavailable-table error.
+    let sel_after = db
+        .query("SELECT count() FROM t")
+        .expect_err("SELECT on unavailable table must still error after an apply");
+    assert!(
+        sel_after.to_string().contains("unavailable"),
+        "expected the unavailable-table error after the apply-path statements, got: {sel_after}"
+    );
     let chk_err = db
         .query("CHECK TABLE t")
         .expect_err("CHECK TABLE on unavailable table must error");

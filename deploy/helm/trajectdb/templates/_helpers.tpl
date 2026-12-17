@@ -94,6 +94,22 @@ app.kubernetes.io/version: {{ .Chart.AppVersion | quote }}
 app.kubernetes.io/managed-by: {{ .Release.Service }}
 {{- end -}}
 
+{{/* Optional private object-store CA (objectStore.caSecret). The ConfigMap points TRAJECTDB_S3_CA_CERT at this file. */}}
+{{- define "trajectdb.objectStoreCaMount" -}}
+- name: object-store-ca
+  mountPath: /etc/trajectdb/object-store-ca
+  readOnly: true
+{{- end -}}
+
+{{- define "trajectdb.objectStoreCaVolume" -}}
+- name: object-store-ca
+  secret:
+    secretName: {{ .Values.objectStore.caSecret | quote }}
+    items:
+      - key: ca.crt
+        path: ca.crt
+{{- end -}}
+
 {{- define "trajectdb.validateMeshTls" -}}
 {{- if .Values.tls.enabled -}}
 {{- $perPod := true -}}

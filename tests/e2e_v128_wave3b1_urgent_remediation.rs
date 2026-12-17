@@ -38,16 +38,22 @@ use trajectdb::{DbConfig, TrajectDb};
 struct TempDir(PathBuf);
 impl TempDir {
     fn new(tag: &str) -> Self {
+        // Tests in this module run concurrently and two of them can read the
+        // same clock value. A per-process counter keeps every name distinct,
+        // and `create_dir` fails instead of silently sharing a directory if a
+        // stale one with the same name is still present.
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
         let p = std::env::temp_dir().join(format!(
-            "tdb_w3b1_{tag}_{}_{}",
+            "tdb_w3b1_{tag}_{}_{}_{}",
             std::process::id(),
-            nanos
+            nanos,
+            NEXT.fetch_add(1, Ordering::Relaxed),
         ));
-        fs::create_dir_all(&p).unwrap();
+        fs::create_dir(&p).unwrap();
         Self(p)
     }
 }
@@ -1124,6 +1130,266 @@ fn test_tra5_hold_window_replay_skips_applied_stream_and_2pc_commits_around_trun
 }
 
 // ============================================================================
+// TRA-5 (Mock): The OLDER prepared tx resolves first; its hold carries to the younger one
+// ============================================================================
+
+/// WAL for the hold-carry test. An ordinary commit ends (0x2100) between PREPARE `g1` (0x2000)
+/// and PREPARE `g2` (0x2200), and `g1`, the older one, commits first while `g2` stays prepared.
+/// `take_prepared` must carry `g1`'s hold onto `g2`. Without the carry the hold becomes `g2`'s
+/// own PREPARE, the flush advances the checkpoint to the ordinary commit's end (past `g1`'s
+/// PREPARE), and a restart there receives COMMIT PREPARED `g1` without its PREPARE and halts on
+/// the unknown gid.
+fn tra5c_carry_frames(rel_cols: &[(bool, &str, u32)]) -> Vec<Vec<u8>> {
+    vec![
+        pg_xlog_data(0x1F00, 0x1F10, &enc_relation(16385, "public", "t", rel_cols)),
+        // g1: prepared first (insert t.1).
+        pg_xlog_data(0x2000, 0x2040, &enc_begin_prepare(0x2000, 0x2040, 1000, 201, "g1")),
+        pg_xlog_data(0x2000, 0x2040, &enc_insert(16385, &[Some("1"), Some("g1")])),
+        pg_xlog_data(0x2000, 0x2040, &enc_prepare(0x2000, 0x2040, 1000, 201, "g1")),
+        // Ordinary commit (insert t.2) ending between the two PREPAREs.
+        pg_xlog_data(0x2080, 0x2100, &enc_begin(0x20E0, 1100, 202)),
+        pg_xlog_data(0x2080, 0x2100, &enc_insert(16385, &[Some("2"), Some("ord")])),
+        pg_xlog_data(0x2080, 0x2100, &enc_commit(0x20E0, 0x2100, 1100)),
+        // g2: prepared second (insert t.3), still prepared at the end of session 1.
+        pg_xlog_data(0x2200, 0x2240, &enc_begin_prepare(0x2200, 0x2240, 1200, 203, "g2")),
+        pg_xlog_data(0x2200, 0x2240, &enc_insert(16385, &[Some("3"), Some("g2")])),
+        pg_xlog_data(0x2200, 0x2240, &enc_prepare(0x2200, 0x2240, 1200, 203, "g2")),
+        // COMMIT PREPARED g1: the older prepared tx resolves first.
+        pg_xlog_data(0x22E0, 0x2300, &enc_commit_prepared(0x22E0, 0x2300, 1300, 201, "g1")),
+    ]
+}
+
+#[test]
+fn test_tra5_hold_carry_keeps_checkpoint_below_older_prepare_resolved_first() {
+    let tmp = TempDir::new("tra5_hold_carry");
+    let db = Arc::new(TrajectDb::open(DbConfig::new(tmp.0.join("db"))).unwrap());
+    let sink: Arc<dyn PgCdcSink> = Arc::new(LocalTrajectDbSink::new(Arc::clone(&db)));
+    let ck_path = tmp.0.join("slot_2pc_carry.pgcd");
+
+    let rel_cols = [(true, "id", 20u32), (false, "val", 25u32)];
+    let g1_prepare_lsn = 0x2000u64;
+    let g1_commit_end = 0x2300u64;
+    let g2_commit_end = 0x2400u64;
+    let shared_frames = Arc::new(tra5c_carry_frames(&rel_cols));
+
+    let session_num = Arc::new(AtomicUsize::new(0));
+    let observed_acks = Arc::new(Mutex::new(Vec::<(usize, u64)>::new()));
+    let observed_start_lsns = Arc::new(Mutex::new(Vec::<(usize, u64)>::new()));
+    let stop = Arc::new(AtomicBool::new(false));
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    listener.set_nonblocking(true).unwrap();
+
+    let sn_c = Arc::clone(&session_num);
+    let acks_c = Arc::clone(&observed_acks);
+    let starts_c = Arc::clone(&observed_start_lsns);
+    let stop_c = Arc::clone(&stop);
+    let frames_c = Arc::clone(&shared_frames);
+    let srv = thread::spawn(move || {
+        let mut workers = Vec::new();
+        while !stop_c.load(Ordering::Acquire) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                    let sn = Arc::clone(&sn_c);
+                    let acks = Arc::clone(&acks_c);
+                    let starts = Arc::clone(&starts_c);
+                    let frames = Arc::clone(&frames_c);
+                    workers.push(thread::spawn(move || {
+                        if !read_startup(&mut stream) {
+                            return;
+                        }
+                        while let Some(sql) = read_frontend_query(&mut stream) {
+                            let up = sql.trim().to_ascii_uppercase();
+                            if up == "SHOW WAL_LEVEL" {
+                                send_result_set(&mut stream, &["wal_level"], &[vec![Some("logical")]]);
+                            } else if up == "IDENTIFY_SYSTEM" {
+                                send_result_set(
+                                    &mut stream,
+                                    &["systemid", "timeline", "xlogpos", "dbname"],
+                                    &[vec![Some("5555557"), Some("1"), Some("0/1000"), Some("postgres")]],
+                                );
+                            } else if up.contains("FROM PG_PUBLICATION WHERE") {
+                                send_result_set(&mut stream, &["pubname"], &[vec![Some("p_test")]]);
+                            } else if up.contains("FROM PG_PUBLICATION_TABLES") {
+                                send_result_set(
+                                    &mut stream,
+                                    &["schemaname", "tablename"],
+                                    &[vec![Some("public"), Some("t")]],
+                                );
+                            } else if up.contains("FROM PG_REPLICATION_SLOTS") {
+                                if sn.load(Ordering::Acquire) > 0 {
+                                    send_result_set(&mut stream, &["slot_name"], &[vec![Some("slot_2pc_carry")]]);
+                                } else {
+                                    send_result_set(&mut stream, &["slot_name"], &[]);
+                                }
+                            } else if up.starts_with("CREATE_REPLICATION_SLOT") {
+                                send_result_set(
+                                    &mut stream,
+                                    &["slot_name", "consistent_point", "snapshot_name", "output_plugin"],
+                                    &[vec![
+                                        Some("slot_2pc_carry"),
+                                        Some("0/1000"),
+                                        Some("00000001-00000001-1"),
+                                        Some("pgoutput"),
+                                    ]],
+                                );
+                            } else if up.contains("FROM PG_ATTRIBUTE") && !up.contains("PG_INDEX") {
+                                send_result_set(
+                                    &mut stream,
+                                    &["attname", "atttypid", "nullable"],
+                                    &[
+                                        vec![Some("id"), Some("20"), Some("f")],
+                                        vec![Some("val"), Some("25"), Some("t")],
+                                    ],
+                                );
+                            } else if up.contains("FROM PG_INDEX") {
+                                send_result_set(&mut stream, &["attname"], &[vec![Some("id")]]);
+                            } else if up.starts_with("COPY ") {
+                                let _ = stream.write_all(&pg_frame(b'H', &[0, 0, 2, 0, 0, 0, 0]));
+                                let _ = stream.write_all(&pg_frame(b'c', &[]));
+                                let _ = stream.write_all(&pg_command_complete("COPY 0"));
+                                let _ = stream.write_all(&pg_ready());
+                                let _ = stream.flush();
+                            } else if up.starts_with("START_REPLICATION") {
+                                let sess = sn.fetch_add(1, Ordering::AcqRel) + 1;
+                                let start_lsn = parse_start_repl_lsn(&sql);
+                                starts.lock().unwrap().push((sess, start_lsn));
+                                let _ = stream.write_all(&pg_copy_both_resp());
+                                let mut out: Vec<Vec<u8>> = Vec::new();
+                                if sess == 1 {
+                                    out.extend(frames.iter().cloned());
+                                    out.push(pg_keepalive(g1_commit_end, true));
+                                } else {
+                                    // Like PostgreSQL: a restart at or below g1's PREPARE replays
+                                    // everything. A restart past it (the checkpoint the missing
+                                    // carry would leave, 0x2100) gets neither g1's PREPARE nor the
+                                    // ordinary commit, only PREPARE g2 and COMMIT PREPARED g1.
+                                    if start_lsn <= g1_prepare_lsn {
+                                        out.extend(frames.iter().cloned());
+                                    } else {
+                                        out.extend(frames.iter().take(1).cloned());
+                                        out.extend(frames.iter().skip(7).cloned());
+                                    }
+                                    out.push(pg_xlog_data(
+                                        0x23E0,
+                                        g2_commit_end,
+                                        &enc_commit_prepared(0x23E0, g2_commit_end, 1400, 203, "g2"),
+                                    ));
+                                    out.push(pg_keepalive(g2_commit_end, true));
+                                }
+                                for f in out {
+                                    let _ = stream.write_all(&f);
+                                }
+                                let _ = stream.flush();
+                                for a in read_standby_acks(&mut stream, Duration::from_millis(400)) {
+                                    acks.lock().unwrap().push((sess, a));
+                                }
+                                let _ = stream.write_all(&pg_frame(b'c', &[]));
+                                let _ = stream.flush();
+                                return;
+                            } else {
+                                let _ = stream.write_all(&pg_command_complete("OK"));
+                                let _ = stream.write_all(&pg_ready());
+                                let _ = stream.flush();
+                            }
+                        }
+                    }));
+                }
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => break,
+            }
+        }
+        for w in workers {
+            let _ = w.join();
+        }
+    });
+
+    let live_rows = || {
+        db.query("SELECT id, val FROM t FINAL WHERE _peerdb_is_deleted = 0 ORDER BY id ASC")
+            .unwrap()
+            .rows
+    };
+    let mk_cfg = || {
+        let mut cfg = make_mock_cfg(port, "slot_2pc_carry", ck_path.clone());
+        // No flush until the keepalive, so the ordinary commit and COMMIT PREPARED g1 land in the
+        // same flush. With `flush_max_rows = 1` the ordinary commit would flush on its own while
+        // g1 still pins the hold, and the checkpoint would stay below 0x2000 even without the
+        // carry.
+        cfg.flush_max_rows = 1_000;
+        cfg.flush_interval = Duration::from_secs(60);
+        cfg
+    };
+
+    // Session 1: g1 commits first while g2 is still prepared.
+    let runner1 = PgMirrorRunner::new(mk_cfg(), Arc::clone(&sink)).unwrap();
+    let _ = runner1.run_single_session(&AtomicBool::new(false));
+    let ck1 = PgMirrorCheckpoint::load(&ck_path, None, None).unwrap().unwrap();
+    assert_eq!(
+        ck1.applied_end_lsn, g1_commit_end,
+        "session 1 must apply the ordinary commit and COMMIT PREPARED g1"
+    );
+    assert_eq!(
+        live_rows(),
+        vec![
+            vec![JsonValue::Int(1), JsonValue::String("g1".into())],
+            vec![JsonValue::Int(2), JsonValue::String("ord".into())],
+        ],
+        "session 1 must mirror g1's row and the ordinary commit's row, not g2's"
+    );
+    assert!(
+        ck1.confirmed_flush_lsn < g1_prepare_lsn,
+        "TRA-5 hold carry: with g2 still prepared, confirmed_flush_lsn ({:#x}) must stay below g1's PREPARE ({g1_prepare_lsn:#x}) after g1 resolves, not advance to the ordinary commit's end (0x2100)",
+        ck1.confirmed_flush_lsn
+    );
+    {
+        let acks = observed_acks.lock().unwrap();
+        let s1_acks: Vec<u64> = acks.iter().filter(|(s, _)| *s == 1).map(|(_, a)| *a).collect();
+        assert!(!s1_acks.is_empty(), "session 1 must send at least one standby status update");
+        for a in &s1_acks {
+            assert!(
+                *a < g1_prepare_lsn,
+                "TRA-5 hold carry: session 1 ACK {a:#x} must stay below g1's PREPARE ({g1_prepare_lsn:#x})"
+            );
+        }
+    }
+
+    // Session 2: the restart point is below g1's PREPARE, so the replay carries PREPARE g1 again,
+    // COMMIT PREPARED g1 finds its gid and is skipped as already applied, and g2 commits.
+    let runner2 = PgMirrorRunner::new(mk_cfg(), Arc::clone(&sink)).unwrap();
+    let _ = runner2.run_single_session(&AtomicBool::new(false));
+    let s2_start = observed_start_lsns
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|(s, _)| *s == 2)
+        .map(|(_, l)| *l)
+        .expect("session 2 START_REPLICATION observed");
+    assert!(
+        s2_start <= g1_prepare_lsn,
+        "session 2 must restart at or below g1's PREPARE, got {s2_start:#x}"
+    );
+    assert_eq!(
+        live_rows(),
+        vec![
+            vec![JsonValue::Int(1), JsonValue::String("g1".into())],
+            vec![JsonValue::Int(2), JsonValue::String("ord".into())],
+            vec![JsonValue::Int(3), JsonValue::String("g2".into())],
+        ],
+        "after restart, g1 and the ordinary commit must not be applied twice and g2 must commit"
+    );
+    let ck2 = PgMirrorCheckpoint::load(&ck_path, None, None).unwrap().unwrap();
+    assert_eq!(ck2.confirmed_flush_lsn, g2_commit_end);
+
+    stop.store(true, Ordering::Release);
+    let _ = srv.join();
+}
+
+// ============================================================================
 // TRA-6 (Mock): Retrying an interrupted backfill into a SHARED destination fails closed
 // ============================================================================
 
@@ -1299,6 +1565,227 @@ fn test_tra6_shared_destination_interrupted_backfill_retry_fails_closed() {
     let ck_after = PgMirrorCheckpoint::load(&ck_path, None, None).unwrap().unwrap();
     assert!(!ck_after.tables["public.ev_p2"].snapshot_completed);
     assert!(ck_after.tables["public.ev_p1"].snapshot_completed);
+}
+
+/// Scripted PostgreSQL for the shared-destination tests: two route-overridden sources
+/// `public.ev_p1` / `public.ev_p2` with columns `(id int8 PK, val text)`, an empty `COPY`, and a
+/// `START_REPLICATION` that closes the stream after 300 ms.
+fn spawn_tra6_shared_destination_mock(stop: Arc<AtomicBool>) -> (u16, thread::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    listener.set_nonblocking(true).unwrap();
+    let srv = thread::spawn(move || {
+        let mut workers = Vec::new();
+        while !stop.load(Ordering::Acquire) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                    workers.push(thread::spawn(move || {
+                        if !read_startup(&mut stream) {
+                            return;
+                        }
+                        while let Some(sql) = read_frontend_query(&mut stream) {
+                            let up = sql.trim().to_ascii_uppercase();
+                            if up == "SHOW WAL_LEVEL" {
+                                send_result_set(&mut stream, &["wal_level"], &[vec![Some("logical")]]);
+                            } else if up == "IDENTIFY_SYSTEM" {
+                                send_result_set(
+                                    &mut stream,
+                                    &["systemid", "timeline", "xlogpos", "dbname"],
+                                    &[vec![Some("7777777"), Some("1"), Some("0/1000"), Some("postgres")]],
+                                );
+                            } else if up.contains("FROM PG_PUBLICATION WHERE") {
+                                send_result_set(&mut stream, &["pubname"], &[vec![Some("p_test")]]);
+                            } else if up.contains("FROM PG_REPLICATION_SLOTS") {
+                                send_result_set(&mut stream, &["slot_name"], &[vec![Some("slot_shared")]]);
+                            } else if up.contains("FROM PG_ATTRIBUTE") && !up.contains("PG_INDEX") {
+                                send_result_set(
+                                    &mut stream,
+                                    &["attname", "atttypid", "nullable"],
+                                    &[
+                                        vec![Some("id"), Some("20"), Some("f")],
+                                        vec![Some("val"), Some("25"), Some("t")],
+                                    ],
+                                );
+                            } else if up.contains("FROM PG_INDEX") {
+                                send_result_set(&mut stream, &["attname"], &[vec![Some("id")]]);
+                            } else if up.starts_with("COPY ") {
+                                let _ = stream.write_all(&pg_frame(b'H', &[0, 0, 2, 0, 0, 0, 0]));
+                                let _ = stream.write_all(&pg_frame(b'c', &[]));
+                                let _ = stream.write_all(&pg_command_complete("COPY 0"));
+                                let _ = stream.write_all(&pg_ready());
+                                let _ = stream.flush();
+                            } else if up.starts_with("START_REPLICATION") {
+                                let _ = stream.write_all(&pg_copy_both_resp());
+                                let _ = stream.flush();
+                                let _ = read_standby_acks(&mut stream, Duration::from_millis(300));
+                                return;
+                            } else {
+                                let _ = stream.write_all(&pg_command_complete("OK"));
+                                let _ = stream.write_all(&pg_ready());
+                                let _ = stream.flush();
+                            }
+                        }
+                    }));
+                }
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => break,
+            }
+        }
+        for w in workers {
+            let _ = w.join();
+        }
+    });
+    (port, srv)
+}
+
+// ============================================================================
+// TRA-6 (Mock): A shared-destination source pruned on one warm restart and re-added on a later
+//               one fails closed instead of being re-copied without a truncate
+// ============================================================================
+
+#[test]
+fn test_tra6_shared_destination_source_pruned_then_readded_fails_closed() {
+    let tmp = TempDir::new("tra6_shared_readd");
+    let db = Arc::new(TrajectDb::open(DbConfig::new(tmp.0.join("db"))).unwrap());
+    let sink: Arc<dyn PgCdcSink> = Arc::new(LocalTrajectDbSink::new(Arc::clone(&db)));
+    let ck_path = tmp.0.join("slot_shared.pgcd");
+
+    // `events` holds one mirrored row per source. ev_p2's row 2 is deleted in PostgreSQL while
+    // ev_p2 is out of the mirror (the mock's ev_p2 COPY is empty), so a re-copy that skips the
+    // truncate would leave it live.
+    db.query("CREATE TABLE IF NOT EXISTS `events` (`id` Int64, `val` Nullable(String), `_peerdb_version` Int64 DEFAULT 0, `_peerdb_is_deleted` Int64 DEFAULT 0, `_peerdb_synced_at` String DEFAULT '') ENGINE = ReplacingMergeTree(`_peerdb_version`, `_peerdb_is_deleted`) ORDER BY (`id`)").unwrap();
+    let seed = |id: i64, val: &str| -> BTreeMap<String, JsonValue> {
+        let mut r = BTreeMap::new();
+        r.insert("id".to_string(), JsonValue::Int(id));
+        r.insert("val".to_string(), JsonValue::String(val.to_string()));
+        r.insert("_peerdb_version".to_string(), JsonValue::Int(0x0FFF));
+        r.insert("_peerdb_is_deleted".to_string(), JsonValue::Int(0));
+        r.insert("_peerdb_synced_at".to_string(), JsonValue::String(String::new()));
+        r
+    };
+    sink.insert_rows("events", vec![seed(1, "p1"), seed(2, "p2_deleted_in_pg")], "tra6-readd-seed")
+        .unwrap();
+
+    let meta = |tbl: &str| trajectdb::streaming::pg_cdc::PgMirroredTableMeta {
+        schema: "public".into(),
+        pg_table: tbl.into(),
+        target_table: "events".into(),
+        pk_columns: vec!["id".into()],
+        columns: vec![("id".into(), 20, false), ("val".into(), 25, true)],
+        snapshot_completed: true,
+        snapshot_rows: 0,
+    };
+    let mut tables = BTreeMap::new();
+    tables.insert("public.ev_p1".to_string(), meta("ev_p1"));
+    tables.insert("public.ev_p2".to_string(), meta("ev_p2"));
+    let init_ck = PgMirrorCheckpoint {
+        slot_name: "slot_shared".into(),
+        publication_name: "p_test".into(),
+        snapshot_complete: true,
+        snapshot_consistent_lsn: 0x1000,
+        confirmed_flush_lsn: 0x1000,
+        tables,
+        ..PgMirrorCheckpoint::default()
+    };
+    init_ck.save(&ck_path, None, None).unwrap();
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let (port, srv) = spawn_tra6_shared_destination_mock(Arc::clone(&stop));
+    let make_cfg = |tables: &[&str]| -> PgMirrorConfig {
+        let mut cfg = make_mock_cfg(port, "slot_shared", ck_path.clone());
+        cfg.pgoutput_two_phase = false;
+        cfg.tables = tables.iter().map(|t| (*t).to_string()).collect();
+        cfg.table_route_overrides
+            .insert("public.ev_p1".into(), "events".into());
+        cfg.table_route_overrides
+            .insert("public.ev_p2".into(), "events".into());
+        cfg
+    };
+
+    // Restart 1: ev_p2 is left out of --tables, so the warm restart prunes its checkpoint entry
+    // and keeps a token naming the shared destination it wrote to.
+    let runner1 = PgMirrorRunner::new(make_cfg(&["public.ev_p1"]), Arc::clone(&sink)).unwrap();
+    let res1 = runner1.run_single_session(&AtomicBool::new(false));
+    assert!(
+        !matches!(res1, Err(DbError::InvalidArgument(_))),
+        "TRA-6: the restart that drops ev_p2 must keep mirroring ev_p1, got {res1:?}"
+    );
+    let ck_mid = PgMirrorCheckpoint::load(&ck_path, None, None).unwrap().unwrap();
+    assert!(ck_mid.tables.contains_key("public.ev_p1"));
+    assert!(
+        !ck_mid.tables.contains_key("public.ev_p2"),
+        "the warm restart must prune the source left out of --tables"
+    );
+    assert_eq!(
+        ck_mid.pub_membership_ids.get("public.ev_p2").map(String::as_str),
+        Some("__pruned_shared__:events"),
+        "TRA-6: a pruned source of a shared destination must keep a token naming that destination"
+    );
+
+    // Restart 2: ev_p2 is back in --tables. Its re-copy cannot truncate `events` (ev_p1 shares it)
+    // and must not skip the truncate either, so the mirror stops with a non-retryable error.
+    let runner2 = Arc::new(
+        PgMirrorRunner::new(
+            make_cfg(&["public.ev_p1", "public.ev_p2"]),
+            Arc::clone(&sink),
+        )
+        .unwrap(),
+    );
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let r_bg = Arc::clone(&runner2);
+    let sh_bg = Arc::clone(&shutdown);
+    let worker = thread::spawn(move || r_bg.run_until_shutdown(sh_bg));
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while !worker.is_finished() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(20));
+    }
+    let finished_in_time = worker.is_finished();
+    shutdown.store(true, Ordering::Release);
+    let res2 = worker.join().unwrap();
+    stop.store(true, Ordering::Release);
+    let _ = srv.join();
+
+    assert!(
+        finished_in_time,
+        "TRA-6: re-adding a pruned shared-destination source must fail fast instead of re-copying and streaming"
+    );
+    let err = res2.expect_err("TRA-6: re-adding a pruned shared-destination source must return Err");
+    let msg = err.to_string();
+    assert!(
+        matches!(err, DbError::InvalidArgument(_))
+            && msg.contains("public.ev_p2")
+            && msg.contains("public.ev_p1")
+            && msg.contains("events"),
+        "expected a non-retryable InvalidArgument naming the source, sibling and destination, got {err:?}"
+    );
+    assert_eq!(
+        runner2.metrics().reconnects_total.load(Ordering::Relaxed),
+        0,
+        "TRA-6: the refusal must not loop behind reconnects"
+    );
+    // Nothing was truncated or copied: the refusal ran before the sink was touched.
+    let rows = db
+        .query("SELECT id, val FROM events FINAL WHERE _peerdb_is_deleted = 0 ORDER BY id ASC")
+        .unwrap()
+        .rows;
+    assert_eq!(
+        rows,
+        vec![
+            vec![JsonValue::Int(1), JsonValue::String("p1".into())],
+            vec![JsonValue::Int(2), JsonValue::String("p2_deleted_in_pg".into())],
+        ]
+    );
+    // The token survives the refusal, so every later restart refuses again.
+    let ck_after = PgMirrorCheckpoint::load(&ck_path, None, None).unwrap().unwrap();
+    assert!(!ck_after.tables.contains_key("public.ev_p2"));
+    assert_eq!(
+        ck_after.pub_membership_ids.get("public.ev_p2").map(String::as_str),
+        Some("__pruned_shared__:events")
+    );
 }
 
 // ============================================================================
@@ -1889,6 +2376,12 @@ fn test_tra5_live_postgres_2pc_three_gids_two_tables_all_restarts() {
     child3.kill().expect("send OS SIGKILL to 3-gid 2-table worker");
     let kill_st = child3.wait().expect("wait SIGKILLed child");
     assert!(!kill_st.success(), "child must terminate by SIGKILL, got {kill_st}");
+    #[cfg(unix)]
+    assert_eq!(
+        std::os::unix::process::ExitStatusExt::signal(&kill_st),
+        Some(9),
+        "3-gid worker must die by SIGKILL (signal 9), got {kill_st}"
+    );
 
     // Phase 3: Fresh restart directly to PG, then COMMIT PREPARED g1 & g2 and ROLLBACK PREPARED g3!
     let db3 = Arc::new(TrajectDb::open(DbConfig::new(&db_dir)).unwrap());
@@ -1996,6 +2489,11 @@ fn test_tra5_sigkill_worker_helper() {
         .unwrap_or_else(|_| "0".into())
         .parse()
         .unwrap();
+    // Prepares that must arrive as pgoutput StreamPrepare, not as an ordinary Prepare.
+    let min_stream_prepared: u64 = std::env::var("TRA5_WORKER_MIN_STREAM_PREPARED")
+        .unwrap_or_else(|_| "0".into())
+        .parse()
+        .unwrap();
 
     let db = Arc::new(TrajectDb::open(DbConfig::new(&db_dir)).unwrap());
     let mut cfg = PgMirrorConfig::new(
@@ -2036,15 +2534,19 @@ fn test_tra5_sigkill_worker_helper() {
         let ins = runner.metrics().rows_inserted_total.load(Ordering::Relaxed);
         let c2pc = runner.metrics().two_phase_committed_total.load(Ordering::Relaxed);
         let truncs = runner.metrics().truncates_total.load(Ordering::Relaxed);
+        let streamed = runner.metrics().stream_prepared_total.load(Ordering::Relaxed);
         if ready
             && preps >= min_prepared
             && ins >= min_inserted
             && c2pc >= min_committed_2pc
             && truncs >= min_truncates
+            && streamed >= min_stream_prepared
         {
             let _ = fs::write(
                 &ready_file,
-                format!("ready preps={preps} ins={ins} c2pc={c2pc} truncs={truncs}\n"),
+                format!(
+                    "ready preps={preps} streamed={streamed} ins={ins} c2pc={c2pc} truncs={truncs}\n"
+                ),
             );
             break;
         }
@@ -2085,6 +2587,7 @@ fn test_tra5_live_postgres_real_sigkill_streamprepare_and_monotonic_flush_lsn() 
         .env("TRA5_WORKER_STREAMING", "1")
         .env("TRA5_WORKER_READY_FILE", ready_file.to_str().unwrap())
         .env("TRA5_WORKER_MIN_PREPARED", "2")
+        .env("TRA5_WORKER_MIN_STREAM_PREPARED", "1")
         .env("TRA5_WORKER_MIN_INSERTED", "2")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -2175,10 +2678,15 @@ fn test_tra5_live_postgres_real_sigkill_streamprepare_and_monotonic_flush_lsn() 
         "confirmed_flush_lsn ({lsn_after_b:#x}) must equal Session B's commit end ({b_commit_lsn:#x}) right before adjacent PREPARE"
     );
 
-    // Now Session A issues PREPARE TRANSACTION immediately adjacent to B's commit!
+    // Now Session A issues PREPARE TRANSACTION immediately adjacent to B's commit! It first reads
+    // the WAL insert position, which is where the PREPARE record starts (its `prepare_lsn`).
     {
         let stdin_a = sess_a.stdin.as_mut().unwrap();
-        writeln!(stdin_a, "PREPARE TRANSACTION 'gid_norm';").unwrap();
+        writeln!(
+            stdin_a,
+            "SELECT 'A_PRE_PREPARE=' || pg_current_wal_insert_lsn()::text;\nPREPARE TRANSACTION 'gid_norm';"
+        )
+        .unwrap();
         stdin_a.flush().unwrap();
     }
     drop(sess_a.stdin.take());
@@ -2192,6 +2700,23 @@ fn test_tra5_live_postgres_real_sigkill_streamprepare_and_monotonic_flush_lsn() 
     assert!(
         prepare_norm_lsn > b_commit_lsn,
         "PREPARE WAL LSN ({prepare_norm_lsn:#x}) must advance immediately after B's commit ({b_commit_lsn:#x})"
+    );
+    // Adjacency precondition: no WAL record was written between B's commit end and the PREPARE,
+    // so gid_norm's `prepare_lsn` equals B's commit end. When B's commit ends exactly on an
+    // 8 KiB WAL page boundary, the next record starts after the page header (24 bytes, or 40 at
+    // a segment start).
+    let sess_a_stdout = String::from_utf8_lossy(&sess_a_out.stdout);
+    let prepare_start_lsn = sess_a_stdout
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("A_PRE_PREPARE="))
+        .and_then(|s| parse_pg_lsn(s.trim()).ok())
+        .unwrap_or_else(|| panic!("session A did not print its pre-PREPARE WAL insert LSN: {sess_a_stdout}"));
+    let prepare_adjacent = prepare_start_lsn == b_commit_lsn
+        || (b_commit_lsn.is_multiple_of(8192)
+            && (prepare_start_lsn == b_commit_lsn + 24 || prepare_start_lsn == b_commit_lsn + 40));
+    assert!(
+        prepare_adjacent,
+        "adjacency not established: gid_norm's PREPARE starts at {prepare_start_lsn:#x}, not at Session B's commit end ({b_commit_lsn:#x}); another WAL record landed in between"
     );
 
     // 2. Large incompressible StreamPrepare transaction (> 64kB logical_decoding_work_mem:
@@ -2208,10 +2733,14 @@ fn test_tra5_live_postgres_real_sigkill_streamprepare_and_monotonic_flush_lsn() 
 
     let wait_dl = Instant::now() + Duration::from_secs(25);
     while !ready_file.exists() {
-        assert!(
-            Instant::now() < wait_dl,
-            "TRA-5 child worker did not observe 2 prepares + 2 ordinary inserts"
-        );
+        if Instant::now() >= wait_dl || child.try_wait().unwrap().is_some() {
+            let _ = child.kill();
+            let result = child.wait_with_output().unwrap();
+            panic!(
+                "TRA-5 child worker did not observe 2 prepares (1 via StreamPrepare) + 2 ordinary inserts: {}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+        }
         sample_slot_lsn(&mut lsn_samples);
         thread::sleep(Duration::from_millis(40));
     }
@@ -2220,6 +2749,13 @@ fn test_tra5_live_postgres_real_sigkill_streamprepare_and_monotonic_flush_lsn() 
     assert!(
         lsn_before_kill >= b_commit_lsn && lsn_before_kill <= prepare_norm_lsn,
         "confirmed_flush_lsn ({lsn_before_kill:#x}) must stay monotonic >= B's commit ({b_commit_lsn:#x}) and <= pending PREPARE ({prepare_norm_lsn:#x})"
+    );
+    // Exact: the ack floor holds the slot at B's commit end, which is also gid_norm's PREPARE start
+    // (checked above). The hold alone would cap it at prepare_lsn - 1; the floor keeps it from
+    // regressing below the earlier ack. The ordinary commit after both PREPAREs must not move it.
+    assert_eq!(
+        lsn_before_kill, b_commit_lsn,
+        "confirmed_flush_lsn ({lsn_before_kill:#x}) must stay exactly at Session B's commit end ({b_commit_lsn:#x}) while gid_norm (PREPARE at {prepare_start_lsn:#x}) is pending"
     );
     // Prove PostgreSQL actually streamed gid_stream via pgoutput StreamStart/StreamPrepare!
     let stream_txns: i64 = pg
@@ -2271,11 +2807,16 @@ fn test_tra5_live_postgres_real_sigkill_streamprepare_and_monotonic_flush_lsn() 
     let s2_bg = Arc::clone(&shut2);
     let t2 = thread::spawn(move || r2_bg.run_until_shutdown(s2_bg));
 
+    // The replay must carry gid_stream as a StreamPrepare, not just ordinary Prepares.
     let rep_dl = Instant::now() + Duration::from_secs(15);
-    while runner2.metrics().two_phase_prepared_total.load(Ordering::Relaxed) < 2 {
+    while runner2.metrics().two_phase_prepared_total.load(Ordering::Relaxed) < 2
+        || runner2.metrics().stream_prepared_total.load(Ordering::Relaxed) < 1
+    {
         assert!(
             Instant::now() < rep_dl,
-            "post-SIGKILL runner did not replay both gid_norm and gid_stream"
+            "post-SIGKILL runner did not replay both gid_norm and gid_stream with gid_stream via StreamPrepare (preps={}, stream_preps={})",
+            runner2.metrics().two_phase_prepared_total.load(Ordering::Relaxed),
+            runner2.metrics().stream_prepared_total.load(Ordering::Relaxed)
         );
         sample_slot_lsn(&mut lsn_samples);
         thread::sleep(Duration::from_millis(25));
@@ -2393,9 +2934,12 @@ fn test_tra5_2pc_replay_consistency_with_truncate_and_hold_carry() {
     };
 
     // =========================================================================
-    // Probe 1a + Hold Carry: PREPARE g1 (INSERT), PREPARE g2 (INSERT),
+    // Probe 1a: PREPARE g1 (INSERT), PREPARE g2 (INSERT),
     // COMMIT PREPARED g1, TRUNCATE t_rep (ordinary TX), SIGKILL with g2 pending!
     // On restart + COMMIT PREPARED g2: g1's rows MUST NOT come back!
+    // No commit ends between the two PREPAREs here, so this probe passes with or without the
+    // `take_prepared` hold carry; the carry is covered by the mock
+    // `test_tra5_hold_carry_keeps_checkpoint_below_older_prepare_resolved_first`.
     // =========================================================================
     {
         let tmp = TempDir::new("tra5_probe1a");
@@ -2445,13 +2989,15 @@ fn test_tra5_2pc_replay_consistency_with_truncate_and_hold_carry() {
         child.kill().expect("SIGKILL probe 1a worker");
         let _ = child.wait();
 
-        // Verify applied_end_lsn > confirmed_flush_lsn in checkpoint (proving hold carry pinned ck!).
+        // Verify applied_end_lsn > confirmed_flush_lsn in checkpoint: the pending PREPARE pins ck
+        // below the applied commits (g2's own PREPARE is already below them, so this holds with or
+        // without the hold carry).
         let ck_saved = PgMirrorCheckpoint::load(&ck_path, None, None)
             .unwrap()
             .expect("probe 1a checkpoint exists");
         assert!(
             ck_saved.applied_end_lsn > ck_saved.confirmed_flush_lsn,
-            "hold carry must pin confirmed_flush_lsn ({:#x}) below applied_end_lsn ({:#x}) while g2 is pending",
+            "the pending g2 PREPARE must pin confirmed_flush_lsn ({:#x}) below applied_end_lsn ({:#x})",
             ck_saved.confirmed_flush_lsn,
             ck_saved.applied_end_lsn
         );

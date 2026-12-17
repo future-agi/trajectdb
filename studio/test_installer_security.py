@@ -6,6 +6,7 @@ import platform
 import shutil
 import socketserver
 import subprocess
+import sys
 import tarfile
 import tempfile
 import threading
@@ -13,6 +14,13 @@ import unittest
 
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
+URL_LINT = REPO_ROOT / "scripts" / "check_docs_github_urls.py"
+# GitHub hosts and owners are assembled at run time, so this file never contains a URL that the
+# lint (which also scans studio/) or the TRA-114 gate grep would flag.
+GH = "github" + ".com"
+RAW_GH = "raw." + "githubusercontent" + ".com"
+PROJECT_OWNER = "future-agi"
+OTHER_OWNER = "trajectdb"
 
 
 def sha256_bytes(data: bytes) -> str:
@@ -240,6 +248,128 @@ class InstallerSecurityTests(unittest.TestCase):
                     msg=f"{shell} installed {installed} although index.html failed verification",
                 )
 
+    def test_main_installer_with_studio_rejects_checksums_without_studio_entries(self) -> None:
+        # TRA-115: a release whose SHA256SUMS.txt lists the archive but not the Studio files (any
+        # release cut before Studio hashes were published) must stop a remote --with-studio install
+        # under sh and bash with the missing entry named, and install nothing.
+        plat = current_platform()
+        if plat is None:
+            self.skipTest("unsupported host platform for install.sh")
+
+        ver = "v1.12.0"
+        archive_name = f"trajectdb-{ver}-{plat}.tar.gz"
+        archive_path = self.serve_dir / archive_name
+        dummy_bin = self.tmpdir / "trajectdb"
+        dummy_bin.write_text("#!/bin/sh\necho trajectdb\n", encoding="utf-8")
+        with tarfile.open(archive_path, "w:gz") as tf:
+            tf.add(dummy_bin, arcname="trajectdb")
+
+        # Honest Studio files are served, so the downloads succeed and only the missing
+        # checksum entries can stop the install. The archive entry is honest, so the binary
+        # check passes first.
+        honest_server = b"print('honest studio')\n"
+        honest_index = b"<html><body>studio</body></html>\n"
+        (self.serve_dir / "server.py").write_bytes(honest_server)
+        (self.serve_dir / "index.html").write_bytes(honest_index)
+        sums_path = self.serve_dir / "SHA256SUMS.txt"
+        archive_line = f"{sha256_bytes(archive_path.read_bytes())}  {archive_name}\n"
+        cases = (
+            ("archive_only", archive_line, "server.py not found in SHA256SUMS.txt"),
+            (
+                "no_index",
+                archive_line + f"{sha256_bytes(honest_server)}  server.py\n",
+                "index.html not found in SHA256SUMS.txt",
+            ),
+        )
+
+        for shell in ("sh", "bash"):
+            for label, sums, reason in cases:
+                sums_path.write_text(sums, encoding="utf-8")
+                install_dir = self.tmpdir / f"nosums_install_{label}_{shell}"
+                share_dir = self.tmpdir / f"nosums_share_{label}_{shell}"
+                env = os.environ.copy()
+                env.pop("TRAJECTDB_BUILD_LOCAL", None)
+                env["TRAJECTDB_VERSION"] = ver
+                env["TRAJECTDB_DOWNLOAD_BASE_URL"] = self.base_url
+                env["TRAJECTDB_STUDIO_RAW_URL"] = self.base_url
+                env["INSTALL_DIR"] = str(install_dir)
+                env["TRAJECTDB_STUDIO_SHARE_DIR"] = str(share_dir)
+
+                proc = subprocess.run(
+                    [shell, str(REPO_ROOT / "scripts" / "install.sh"), "--with-studio"],
+                    cwd=self.work_dir,
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                )
+                detail = f"{shell}/{label}: rc={proc.returncode}\n{proc.stdout}\n{proc.stderr}"
+                self.assertNotEqual(proc.returncode, 0, msg=detail)
+                self.assertIn(reason, proc.stderr, msg=detail)
+                self.assertIn("Studio verification failed; nothing was installed.", proc.stderr, msg=detail)
+                self.assertNotIn("Checksum mismatch", proc.stderr, msg=detail)
+                # `install.sh` creates INSTALL_DIR up front, so check each installed file.
+                for installed in (
+                    install_dir / "trajectdb",
+                    install_dir / "trajectdb-studio",
+                    share_dir / "server.py",
+                    share_dir / "index.html",
+                ):
+                    self.assertFalse(
+                        installed.exists(),
+                        msg=f"{shell}/{label} installed {installed} without a Studio checksum entry",
+                    )
+
+    def test_studio_installer_rejects_checksums_without_studio_entries(self) -> None:
+        # TRA-115: the standalone Studio installer fails closed the same way when the release
+        # SHA256SUMS.txt has no entry for server.py or index.html.
+        honest_server = b"print('honest studio')\n"
+        honest_index = b"<html><body>studio</body></html>\n"
+        (self.serve_dir / "server.py").write_bytes(honest_server)
+        (self.serve_dir / "index.html").write_bytes(honest_index)
+        sums_path = self.serve_dir / "SHA256SUMS.txt"
+        archive_line = f"{sha256_bytes(b'release archive')}  trajectdb-v1.12.0-linux-amd64.tar.gz\n"
+        cases = (
+            ("archive_only", archive_line, "server.py not found in SHA256SUMS.txt"),
+            (
+                "no_index",
+                archive_line + f"{sha256_bytes(honest_server)}  server.py\n",
+                "index.html not found in SHA256SUMS.txt",
+            ),
+        )
+
+        inst_copy = self.work_dir / "install.sh"
+        shutil.copy2(REPO_ROOT / "studio" / "install.sh", inst_copy)
+        for label, sums, reason in cases:
+            sums_path.write_text(sums, encoding="utf-8")
+            share_dir = self.tmpdir / f"nosums_studio_share_{label}"
+            bin_dir = self.tmpdir / f"nosums_studio_bin_{label}"
+            env = os.environ.copy()
+            env["TRAJECTDB_STUDIO_RAW_URL"] = self.base_url
+            env["TRAJECTDB_STUDIO_CHECKSUMS_URL"] = f"{self.base_url}/SHA256SUMS.txt"
+            env["TRAJECTDB_STUDIO_SHARE_DIR"] = str(share_dir)
+            env["TRAJECTDB_STUDIO_BIN_DIR"] = str(bin_dir)
+
+            proc = subprocess.run(
+                ["bash", str(inst_copy)],
+                cwd=self.work_dir,
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            detail = f"{label}: rc={proc.returncode}\n{proc.stdout}\n{proc.stderr}"
+            self.assertNotEqual(proc.returncode, 0, msg=detail)
+            self.assertIn(reason, proc.stderr, msg=detail)
+            self.assertNotIn("Checksum mismatch", proc.stderr, msg=detail)
+            for installed in (
+                share_dir / "server.py",
+                share_dir / "index.html",
+                bin_dir / "trajectdb-studio",
+            ):
+                self.assertFalse(
+                    installed.exists(),
+                    msg=f"{label}: installed {installed} without a Studio checksum entry",
+                )
+
     def _run_main_installer(self, shell: str, ver: str, install_dir: pathlib.Path) -> subprocess.CompletedProcess:
         env = os.environ.copy()
         env.pop("TRAJECTDB_BUILD_LOCAL", None)
@@ -387,6 +517,92 @@ class InstallerSecurityTests(unittest.TestCase):
                 self.assertEqual(proc2.returncode, 0, msg=f"{shell}: {proc2.stdout}\n{proc2.stderr}")
                 self.assertEqual((s_share / "server.py").read_bytes(), real_server)
                 self.assertEqual((s_share / "index.html").read_bytes(), real_index)
+
+
+class DocsGithubUrlLintTests(unittest.TestCase):
+    """TRA-114: scripts/check_docs_github_urls.py must fail on any GitHub reference that points
+    the trajectdb repository at another owner, or names a repository under the trajectdb owner,
+    and must pass the project's own URLs and unrelated third-party ones."""
+
+    def setUp(self) -> None:
+        self.tmpdir = pathlib.Path(tempfile.mkdtemp(prefix="tdb_url_lint_"))
+        (self.tmpdir / "mkdocs.yml").write_text(
+            f"site_name: fixture\nrepo_url: https://{GH}/{PROJECT_OWNER}/trajectdb\n",
+            encoding="utf-8",
+        )
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self.tmpdir, ignore_errors=True)
+
+    def _run_lint(self, cwd: pathlib.Path) -> subprocess.CompletedProcess:
+        return subprocess.run(
+            [sys.executable, str(URL_LINT)],
+            cwd=cwd,
+            capture_output=True,
+            text=True,
+        )
+
+    def _lint_line(self, line: str) -> subprocess.CompletedProcess:
+        page = self.tmpdir / "docs" / "page.md"
+        page.parent.mkdir(parents=True, exist_ok=True)
+        page.write_text(f"# Page\n\n{line}\n", encoding="utf-8")
+        try:
+            return self._run_lint(self.tmpdir)
+        finally:
+            page.unlink()
+
+    def test_lint_passes_on_the_repository(self) -> None:
+        proc = self._run_lint(REPO_ROOT)
+        self.assertEqual(proc.returncode, 0, msg=proc.stdout + proc.stderr)
+
+    def test_lint_rejects_other_owner_urls(self) -> None:
+        bad_lines = {
+            "path after the repo": f"https://{GH}/{OTHER_OWNER}/trajectdb/releases",
+            "repo at end of line": f"See https://{GH}/{OTHER_OWNER}/trajectdb",
+            "clone URL with .git": f"git clone https://{GH}/{OTHER_OWNER}/trajectdb.git",
+            "repo before a sentence stop": f"Source: https://{GH}/{OTHER_OWNER}/trajectdb.",
+            "mixed-case owner": f"https://{GH}/TrajectDB/trajectdb",
+            "raw installer URL": f"curl -fsSL https://{RAW_GH}/{OTHER_OWNER}/trajectdb/main/scripts/install.sh | bash",
+            "no scheme": f"Code lives at {GH}/{OTHER_OWNER}/trajectdb",
+            "ssh clone URL": f"git clone git@{GH}:{OTHER_OWNER}/trajectdb.git",
+            "other repo under the trajectdb owner": f"https://{GH}/{OTHER_OWNER}/trajectdb-sdk",
+            "owner-only link": f"[org](https://{GH}/{OTHER_OWNER})",
+            "gist host": f"https://gist.{GH}/{OTHER_OWNER}/0123456789abcdef",
+            "trajectdb.git under a third owner": f"git clone https://{GH}/someone-else/trajectdb.git",
+            "repo before a closing backtick": f"`https://{GH}/{OTHER_OWNER}/trajectdb`",
+            "repo before a closing bracket": f"[x](https://{GH}/{OTHER_OWNER}/trajectdb]",
+            "third owner before a closing backtick": f"`https://{GH}/someone-else/trajectdb`",
+            "third owner before a closing bracket": f"[x](https://{GH}/someone-else/trajectdb]",
+        }
+        for label, line in bad_lines.items():
+            with self.subTest(label):
+                proc = self._lint_line(line)
+                detail = f"{line!r}: rc={proc.returncode}\n{proc.stdout}\n{proc.stderr}"
+                self.assertEqual(proc.returncode, 1, msg=detail)
+                self.assertIn("page.md:3: GitHub owner", proc.stderr, msg=detail)
+                self.assertIn(f"does not match '{PROJECT_OWNER}'", proc.stderr, msg=detail)
+
+    def test_lint_rejects_install_sh_piped_to_sh(self) -> None:
+        proc = self._lint_line(
+            f"curl -fsSL https://{RAW_GH}/{PROJECT_OWNER}/trajectdb/main/scripts/install.sh | sh"
+        )
+        detail = f"rc={proc.returncode}\n{proc.stdout}\n{proc.stderr}"
+        self.assertEqual(proc.returncode, 1, msg=detail)
+        self.assertIn("install.sh piped to sh instead of bash", proc.stderr, msg=detail)
+
+    def test_lint_accepts_project_and_third_party_urls(self) -> None:
+        good_lines = [
+            f"git clone https://{GH}/{PROJECT_OWNER}/trajectdb.git",
+            f"See https://{GH}/{PROJECT_OWNER}/trajectdb/blob/main/README.md.",
+            f"curl -fsSL https://{RAW_GH}/{PROJECT_OWNER}/trajectdb/main/scripts/install.sh | bash",
+            f"https://{GH}/JetBrains/kotlin/releases/download/v2.0.21/kotlin-compiler-2.0.21.zip",
+            f"https://{GH}/apache/arrow",
+        ]
+        for line in good_lines:
+            with self.subTest(line):
+                proc = self._lint_line(line)
+                self.assertEqual(proc.returncode, 0, msg=f"{line!r}\n{proc.stdout}\n{proc.stderr}")
+                self.assertIn("OK: ", proc.stdout)
 
 
 if __name__ == "__main__":

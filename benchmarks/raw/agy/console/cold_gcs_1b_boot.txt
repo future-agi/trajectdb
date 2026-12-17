@@ -1,0 +1,26 @@
+--- steps/12601/output.txt lines 28-52 ---
+[1B-gen] shard_1 committed manifest epoch=1 (inline=0, sub_manifests=1)
+[1B-gen] shard_2 committed manifest epoch=1 (inline=0, sub_manifests=1)
+[1B-gen] shard_3 committed manifest epoch=1 (inline=0, sub_manifests=1)
+[1B-gen] shard_4 committed manifest epoch=1 (inline=0, sub_manifests=1)
+[1B-gen] shard_5 committed manifest epoch=1 (inline=0, sub_manifests=1)
+[1B-gen] shard_6 committed manifest epoch=1 (inline=0, sub_manifests=1)
+[1B-gen] shard_7 committed manifest epoch=1 (inline=0, sub_manifests=1)
+=== DONE: 1000000000 spans in 553.3s (1.81M spans/s), Cold GCS=58.81 GB (58.8 B/span), ground truth -> /opt/bench/reports_1b/ground_truth_1b.json ===
+[stageA] Verified 1-Billion-Span Cold GCS bytes = 58814369020
+[stageA] 1-BILLION-SPAN Stateless Cold GCS Cluster booted in 10291ms
+[B1_global_1b_count_cost] parity=PASS cold=8057.7ms warm=5.02ms shards=8 scanned=4000 pruned=0 sample={'in_tok': 574999999550.0, 'out_tok': 147500002055.0, 'spans': 1000000000, 'total_cost': 1475000.0468499998}
+[B2_global_1b_by_model] parity=PASS cold=4213.02ms warm=5.01ms shards=8 scanned=4000 pruned=0 sample={'cost': 120833.43014999515, 'errs': 6666663, 'model': 'claude-opus-4', 'spans': 166666697}
+[B3_single_project_1_of_1000] parity=PASS cold=44.62ms warm=5.03ms shards=8 scanned=4 pruned=3996 sample={'cost': 1474.9952000000164, 'spans': 1000000}
+[B4_single_org_1_of_200] parity=PASS cold=66.95ms warm=4.73ms shards=8 scanned=24 pruned=3976 sample={'cost': 8850.002400000089, 'errs': 240000, 'spans': 6000000}
+[B5_single_workspace_1_of_500] parity=PASS cold=6.7ms warm=4.93ms shards=8 scanned=8 pruned=3992 sample={'cost': 2949.9952000000294, 'spans': 2000000}
+[B6_mega_elephant_1m_span_trace] parity=PASS cold=90.8ms warm=4.7ms shards=1 scanned=8 pruned=499 sample={'cost': 1474.9952000000164, 'errs': 40000, 'spans': 1000000}
+[B7_needle_in_1_billion_spans] parity=PASS cold=5441.4ms warm=4.77ms shards=1 scanned=9 pruned=498 sample={'cost_usd': 0.0025, 'model': 'claude-opus-4', 'name': 'needle_agent_step', 'span_id': 'f9f43872815c00c7', 'status': 'OK'}
+[B8_global_1b_agent_archetypes_p95] parity=PASS cold=6451.69ms warm=5.11ms shards=8 scanned=4000 pruned=0 sample={'agent_name': 'coding_agent', 'p50': 620.275878065827, 'p95': 1153.0720547568596, 'spans': 250500000}
+=== 1B VERIFY COMPLETE: 8/8 EXACT PARITY -> /opt/bench/reports_1b/report_1b_cold_gcs.json ===
+[stageA] 1B COMPLETE: boot=10291ms gcs=58814369020B local_after=1266610020B local_tseg=0
+Copying file:///opt/bench/reports_1b/ground_truth_1b.json to gs://<bucket>/reports/scale_1billion_cold_gcs/ground_truth_1b.json
+Copying file:///opt/bench/reports_1b/report_1b_cold_gcs.json to gs://<bucket>/reports/scale_1billion_cold_gcs/report_1b_cold_gcs.json
+  
+
+

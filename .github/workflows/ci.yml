@@ -80,6 +80,9 @@ jobs:
         run: cargo nextest run --locked --all-targets --no-fail-fast
       - name: Rust Doctests
         run: cargo test --locked --doc
+      - name: Edge Feature Test Suite
+        # The release gate runs the edge-feature lib tests, so CI runs them too.
+        run: cargo test --locked --lib --no-default-features --features edge
       - name: Free debug test binaries before release build
         run: |
           rm -rf target/debug
@@ -205,6 +208,7 @@ jobs:
         run: cd sdk/go && go test -v ./...
       - name: Documentation Snippet & Reference Checks
         run: |
+          python3 -m unittest discover -s scripts -p 'test_check_docs_snippets.py' -v
           python3 scripts/check_docs_snippets.py --binary target/release/trajectdb
           python3 scripts/generate_cli_docs.py --check --binary target/release/trajectdb
           python3 scripts/check_sql_reference.py --binary target/release/trajectdb
@@ -321,4 +325,215 @@ jobs:
         env:
           TRAJECTDB_REQUIRE_NATIVE_DRIVERS: "1"
         run: cargo test --locked --test suite_platform e2e_v110_redteam_fix_flight_iceberg_sdks::test_10_rt5_2_8_9_11_live_cpp20_ros2_swift6_and_kotlin_redteam_verification -- --nocapture
+
+  windows-build-and-unit-tests:
+    name: Windows Build, Clippy & Unit Tests
+    # x86_64-pc-windows-msvc, the target release.yml ships as windows-amd64.
+    runs-on: windows-latest
+    timeout-minutes: 180
+    permissions:
+      contents: read
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
+    defaults:
+      run:
+        # Git Bash, so `--` reaches cargo unchanged; the smoke test sets its own shell.
+        shell: bash
+    steps:
+      - name: Allow long paths in git
+        # Some committed benchmark result files have paths longer than 260 characters.
+        run: git config --system core.longpaths true
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Clippy (-D warnings)
+        run: cargo clippy --locked --all-targets -- -D warnings
+      - name: Clippy, edge features (-D warnings)
+        # The windows-amd64 release leg builds trajectdb-edge with these features; check them
+        # here so a Windows-only error in that build shows up before a tag.
+        run: cargo clippy --locked --no-default-features --features edge --all-targets -- -D warnings
+      - name: Unit Tests (lib)
+        run: cargo test --locked --lib
+      - name: Release Build (trajectdb.exe)
+        run: cargo build --locked --release --bin trajectdb
+      - name: Serve smoke test (/readyz, /healthz and SELECT 1 over HTTP)
+        # `serve --data DIR --bind 127.0.0.1:PORT` opens only the HTTP listener: PGwire, gRPC,
+        # health and ClickHouse TCP stay off unless their flags are given. With no API keys
+        # configured, loopback callers are admitted, so the query needs no credentials.
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $bin = Join-Path $env:GITHUB_WORKSPACE 'target\release\trajectdb.exe'
+          & $bin --version
+          if ($LASTEXITCODE -ne 0) { throw "trajectdb --version exited $LASTEXITCODE" }
+
+          $work = Join-Path $env:RUNNER_TEMP 'tdb-serve-smoke'
+          New-Item -ItemType Directory -Force -Path $work | Out-Null
+          $data = Join-Path $work 'data'
+          $outLog = Join-Path $work 'serve.out.log'
+          $errLog = Join-Path $work 'serve.err.log'
+
+          # Ask the OS for a free loopback port, release it, then bind the server to it.
+          $probe = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 0)
+          $probe.Start()
+          $port = ([System.Net.IPEndPoint]$probe.LocalEndpoint).Port
+          $probe.Stop()
+          $url = "http://127.0.0.1:$port"
+
+          $proc = Start-Process -FilePath $bin `
+            -ArgumentList @('serve', '--data', "`"$data`"", '--bind', "127.0.0.1:$port") `
+            -RedirectStandardOutput $outLog -RedirectStandardError $errLog `
+            -NoNewWindow -PassThru
+          try {
+            $ready = $false
+            for ($i = 0; $i -lt 120; $i++) {
+              if ($proc.HasExited) { break }
+              try {
+                $r = Invoke-RestMethod -Uri "$url/readyz" -TimeoutSec 2
+                if ($r.status -eq 'ready') { $ready = $true; break }
+              } catch {
+                # Not listening yet, or 503 while starting.
+              }
+              Start-Sleep -Milliseconds 500
+            }
+            if (-not $ready) {
+              throw "trajectdb serve did not report ready at $url/readyz (process exited: $($proc.HasExited))"
+            }
+
+            $health = Invoke-RestMethod -Uri "$url/healthz" -TimeoutSec 10
+            if ($health.status -ne 'ok') {
+              throw "unexpected /healthz body: $($health | ConvertTo-Json -Compress)"
+            }
+
+            $res = Invoke-RestMethod -Uri "$url/api/v1/query" -Method Post `
+              -ContentType 'application/json' -Body '{"query":"SELECT 1 AS n"}' -TimeoutSec 30
+            $json = $res | ConvertTo-Json -Depth 6 -Compress
+            Write-Host "POST /api/v1/query -> $json"
+            $columns = @($res.columns)
+            $rows = @($res.rows)
+            if ($res.row_count -ne 1) { throw "expected row_count 1: $json" }
+            if ($columns.Count -ne 1 -or $columns[0] -ne 'n') { throw "expected columns [n]: $json" }
+            if ($rows.Count -ne 1 -or $rows[0].n -ne 1) { throw "expected rows [{n: 1}]: $json" }
+            Write-Host 'WINDOWS_SERVE_SMOKE_OK'
+          } finally {
+            if (-not $proc.HasExited) { Stop-Process -Id $proc.Id -Force }
+            $proc.WaitForExit()
+            Write-Host '--- trajectdb serve stdout ---'
+            Get-Content -LiteralPath $outLog -ErrorAction SilentlyContinue
+            Write-Host '--- trajectdb serve stderr ---'
+            Get-Content -LiteralPath $errLog -ErrorAction SilentlyContinue
+          }
+      - name: Serve restart smoke test (ingest, flush, restart on the same data directory, read back)
+        # Starts `trajectdb serve` on a new data directory and ingests one span with
+        # `POST /api/v1/spans/batch`, flushes it to a segment with `POST /api/v1/admin/flush`, and
+        # ingests a second span after the flush. It then stops the process, starts it again on the
+        # same data directory and checks that `SELECT` over HTTP returns both spans. This runs the
+        # directory flushes on data-directory creation, WAL segment creation and segment publish,
+        # and WAL recovery after a stop without the graceful drain.
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $bin = Join-Path $env:GITHUB_WORKSPACE 'target\release\trajectdb.exe'
+          $work = Join-Path $env:RUNNER_TEMP 'tdb-restart-smoke'
+          if (Test-Path -LiteralPath $work) { Remove-Item -LiteralPath $work -Recurse -Force }
+          New-Item -ItemType Directory -Force -Path $work | Out-Null
+          $data = Join-Path $work 'data'
+
+          function Get-FreePort {
+            # Ask the OS for a free loopback port, release it, then bind the server to it.
+            $probe = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 0)
+            $probe.Start()
+            $port = ([System.Net.IPEndPoint]$probe.LocalEndpoint).Port
+            $probe.Stop()
+            return $port
+          }
+
+          function Start-Serve([string]$name) {
+            $port = Get-FreePort
+            $outLog = Join-Path $work "$name.out.log"
+            $errLog = Join-Path $work "$name.err.log"
+            $proc = Start-Process -FilePath $bin `
+              -ArgumentList @('serve', '--data', "`"$data`"", '--bind', "127.0.0.1:$port") `
+              -RedirectStandardOutput $outLog -RedirectStandardError $errLog `
+              -NoNewWindow -PassThru
+            return [pscustomobject]@{
+              Name = $name; Proc = $proc; Url = "http://127.0.0.1:$port"; Out = $outLog; Err = $errLog
+            }
+          }
+
+          function Wait-Ready($srv) {
+            for ($i = 0; $i -lt 120; $i++) {
+              if ($srv.Proc.HasExited) { break }
+              try {
+                $r = Invoke-RestMethod -Uri "$($srv.Url)/readyz" -TimeoutSec 2
+                if ($r.status -eq 'ready') { return }
+              } catch {
+                # Not listening yet, or 503 while starting.
+              }
+              Start-Sleep -Milliseconds 500
+            }
+            throw "trajectdb serve ($($srv.Name)) did not report ready at $($srv.Url)/readyz (process exited: $($srv.Proc.HasExited))"
+          }
+
+          function Stop-Serve($srv) {
+            if (-not $srv.Proc.HasExited) { Stop-Process -Id $srv.Proc.Id -Force }
+            $srv.Proc.WaitForExit()
+            Write-Host "--- trajectdb serve ($($srv.Name)) stdout ---"
+            Get-Content -LiteralPath $srv.Out -ErrorAction SilentlyContinue
+            Write-Host "--- trajectdb serve ($($srv.Name)) stderr ---"
+            Get-Content -LiteralPath $srv.Err -ErrorAction SilentlyContinue
+          }
+
+          function Add-Span($srv, [string]$spanId, [string]$spanName) {
+            $body = '{"spans":[{"trace_id":"0000000000000000000000000000a001","span_id":"' + $spanId +
+              '","name":"' + $spanName + '","kind":"AGENT","start_ns":1700000000000000000,' +
+              '"end_ns":1700000000250000000,"status":"OK"}]}'
+            $res = Invoke-RestMethod -Uri "$($srv.Url)/api/v1/spans/batch" -Method Post `
+              -ContentType 'application/json' -Body $body -TimeoutSec 30
+            $json = $res | ConvertTo-Json -Depth 6 -Compress
+            Write-Host "POST /api/v1/spans/batch ($spanName) -> $json"
+            if ($res.ingested -ne 1) { throw "expected ingested 1 for ${spanName}: $json" }
+          }
+
+          function Get-SpanNames($srv) {
+            $res = Invoke-RestMethod -Uri "$($srv.Url)/api/v1/query" -Method Post `
+              -ContentType 'application/json' -Body '{"query":"SELECT name FROM spans"}' -TimeoutSec 30
+            $json = $res | ConvertTo-Json -Depth 6 -Compress
+            Write-Host "POST /api/v1/query (SELECT name FROM spans, $($srv.Name)) -> $json"
+            $names = @(@($res.rows) | ForEach-Object { $_.name } | Sort-Object)
+            if ($res.row_count -ne 2 -or $names.Count -ne 2 -or
+                $names[0] -ne 'after_flush' -or $names[1] -ne 'before_flush') {
+              throw "expected spans after_flush and before_flush ($($srv.Name)): $json"
+            }
+          }
+
+          $first = Start-Serve 'first'
+          try {
+            Wait-Ready $first
+            Add-Span $first '000000000000a001' 'before_flush'
+            $flush = Invoke-RestMethod -Uri "$($first.Url)/api/v1/admin/flush" -Method Post `
+              -ContentType 'application/json' -Body '{}' -TimeoutSec 120
+            $flushJson = $flush | ConvertTo-Json -Depth 6 -Compress
+            Write-Host "POST /api/v1/admin/flush -> $flushJson"
+            if ($flush.status -ne 'flushed') { throw "unexpected /api/v1/admin/flush body: $flushJson" }
+            Add-Span $first '000000000000a002' 'after_flush'
+            Get-SpanNames $first
+          } finally {
+            Stop-Serve $first
+          }
+
+          # Same data directory, new process: the flushed span comes from its segment and the
+          # second span from WAL recovery.
+          $second = Start-Serve 'second'
+          try {
+            Wait-Ready $second
+            Get-SpanNames $second
+            Write-Host 'WINDOWS_RESTART_SMOKE_OK'
+          } finally {
+            Stop-Serve $second
+          }
 

@@ -5284,9 +5284,7 @@ fn atomic_write_and_sync(tmp: &Path, dst: &Path, dir: &Path, bytes: &[u8]) -> Re
         let _ = fs::remove_file(tmp);
         return Err(e);
     }
-    if let Ok(df) = fs::File::open(dir) {
-        let _ = df.sync_all();
-    }
+    let _ = crate::storage::kernel_io::sync_dir(dir);
     Ok(())
 }
 

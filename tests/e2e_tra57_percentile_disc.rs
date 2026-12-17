@@ -764,3 +764,32 @@ fn test_tra57_distributed_two_shards_150k_group_exact_and_50k_control() {
     drop(coord);
     drop(servers);
 }
+
+#[test]
+fn test_tra57_clickhouse_types_follow_ordered_values_despite_alias_collisions() {
+    let dir = TempDir::new("wire_types");
+    let db = TrajectDb::open(DbConfig::new(&dir.0)).unwrap();
+    db.query("CREATE TABLE pd (x Int16, label String, tag String) ENGINE = MergeTree ORDER BY x")
+        .unwrap();
+    // DISC returns the ordered value, so its wire type follows that value even when the
+    // output alias names a String column, the result is all NULL, or FILTER (WHERE ...)
+    // wraps the ordered value.
+    let sql = "SELECT PERCENTILE_DISC(0.5) WITHIN GROUP (ORDER BY x DESC) AS label, \
+                      PERCENTILE_DISC(0.5) WITHIN GROUP (ORDER BY x + 0.5) AS tag, \
+                      PERCENTILE_DISC(0.5) WITHIN GROUP (ORDER BY x) FILTER (WHERE x > 9) AS other, \
+                      PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY x) AS mid FROM pd";
+    let expected = ["Int16", "Float64", "Int16", "Float64"];
+    let empty = db.query(sql).unwrap();
+    assert_eq!(empty.rows, vec![vec![JsonValue::Null; 4]]);
+    assert_eq!(empty.clickhouse_column_types_with_db(&db, Some(sql)), expected);
+
+    db.query("INSERT INTO pd VALUES (7, 'one', 'two')").unwrap();
+    let one = db.query(sql).unwrap();
+    assert_eq!(one.clickhouse_column_types_with_db(&db, Some(sql)), expected);
+    // A client without a catalog can still infer the value type from a non-NULL row.
+    let hints = one.clickhouse_column_types(Some(sql));
+    assert_eq!(&hints[..2], ["Int64", "Float64"]);
+    assert_eq!(one.rows[0][0], JsonValue::Int(7));
+    assert_eq!(one.rows[0][1], JsonValue::Float(7.5));
+    assert_eq!(one.rows[0][2], JsonValue::Null);
+}

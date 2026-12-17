@@ -1454,7 +1454,17 @@ impl FactorizedMerkleDag {
 
         let matched_trajectories = candidates.len();
         let cmp_hit = |a: &(usize, f64), b: &(usize, f64)| -> Ordering {
-            b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0))
+            // Enumeration order can change on a fresh DAG build. Use stable
+            // identity for ties during both top-k selection and final sorting.
+            b.1.total_cmp(&a.1).then_with(|| {
+                let left = &self.trajectories[a.0];
+                let right = &self.trajectories[b.0];
+                left.tenant_id
+                    .cmp(&right.tenant_id)
+                    .then_with(|| left.trace_id.cmp(&right.trace_id))
+                    .then_with(|| left.span_id.cmp(&right.span_id))
+                    .then_with(|| a.0.cmp(&b.0))
+            })
         };
 
         let k = config.top_k.min(candidates.len());

@@ -253,17 +253,37 @@ fn test_tra266_two_shard_coordinator_parity() {
 
     let (st, j) = http_query(
         &coord.addr.to_string(),
-        "SELECT id, v::int2 AS i2, v::smallint AS si, v::tinyint AS ti FROM t WHERE id >= 2 ORDER BY id",
+        "SELECT id, v::int4 AS i4, v::int2 AS i2, v::smallint AS si, v::tinyint AS ti FROM t WHERE id >= 2 ORDER BY id",
     );
-    assert_eq!(st, 200, "coordinator int2/smallint/tinyint projection failed: {j:?}");
+    assert_eq!(st, 200, "coordinator int4/int2/smallint/tinyint projection failed: {j:?}");
     let rows = j.get("rows").and_then(|v| v.as_array()).expect("rows");
     assert_eq!(rows.len(), 2, "rows: {rows:?}");
     for (row, id, val) in [(&rows[0], 2, 25), (&rows[1], 3, 100)] {
         assert_eq!(row.get("id"), Some(&JsonValue::Int(id)));
-        for col in ["i2", "si", "ti"] {
+        for col in ["i4", "i2", "si", "ti"] {
             assert_eq!(
                 row.get(col),
                 Some(&JsonValue::Int(val)),
+                "id {id} column {col}: {row:?}"
+            );
+        }
+    }
+
+    // Check 5 value types for the float and decimal casts: each cast value must come back
+    // from the coordinator as a JSON number (Float), not as a string, on every shard's rows.
+    let (st, j) = http_query(
+        &coord.addr.to_string(),
+        "SELECT id, v::float4 AS f4, v::float8 AS f8, CAST(v AS Decimal(10,2)) AS d FROM t ORDER BY id",
+    );
+    assert_eq!(st, 200, "coordinator float4/float8/Decimal projection failed: {j:?}");
+    let rows = j.get("rows").and_then(|v| v.as_array()).expect("rows");
+    assert_eq!(rows.len(), 3, "rows: {rows:?}");
+    for (row, id, val) in [(&rows[0], 1, 9.5), (&rows[1], 2, 25.0), (&rows[2], 3, 100.0)] {
+        assert_eq!(row.get("id"), Some(&JsonValue::Int(id)), "{row:?}");
+        for col in ["f4", "f8", "d"] {
+            assert_eq!(
+                row.get(col),
+                Some(&JsonValue::Float(val)),
                 "id {id} column {col}: {row:?}"
             );
         }

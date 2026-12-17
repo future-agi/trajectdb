@@ -8,6 +8,8 @@ mod audit_local;
 mod audit_recovery;
 #[path = "audit_upgrade.rs"]
 mod audit_upgrade;
+#[path = "e2e_gdpr_vacuum_purge_visibility.rs"]
+mod e2e_gdpr_vacuum_purge_visibility;
 #[cfg(feature = "full")]
 #[path = "e2e_perf_compliance_sdk_regressions.rs"]
 mod e2e_perf_compliance_sdk_regressions;
@@ -33,6 +35,14 @@ mod e2e_tra368_matches_negation_prefix_tokenizer;
 mod e2e_tra375_audit_logs_tail_scan;
 #[path = "e2e_tra376_reader_replica_metrics.rs"]
 mod e2e_tra376_reader_replica_metrics;
+#[path = "e2e_tra379_builtin_insert_tenant_scope.rs"]
+mod e2e_tra379_builtin_insert_tenant_scope;
+#[path = "e2e_tra380_prove_trace_after_mutation.rs"]
+mod e2e_tra380_prove_trace_after_mutation;
+#[path = "e2e_tra386_reader_refresh_roles_rls.rs"]
+mod e2e_tra386_reader_refresh_roles_rls;
+#[path = "e2e_tra393_ingest_auth_success_durable.rs"]
+mod e2e_tra393_ingest_auth_success_durable;
 #[path = "e2e_tra50_grpc_preauth_exhaustion.rs"]
 mod e2e_tra50_grpc_preauth_exhaustion;
 #[path = "e2e_tra72_siem_audit_anchoring.rs"]

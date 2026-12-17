@@ -713,3 +713,252 @@ fn test_tra28_bm25_output_alias_matches_output_text() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+/// Runs `sql`, which projects `name` and then a BM25 score, and checks that it returns only the
+/// row named `target`, scored within 1e-9 of `expected`.
+fn assert_only_target_scores(db: &TrajectDb, sql: &str, expected: f64, what: &str) {
+    let res = db
+        .query(sql)
+        .unwrap_or_else(|e| panic!("[{what}] {sql}: {e}"));
+    assert_eq!(res.rows.len(), 1, "[{what}] {sql}: {:?}", res.rows);
+    assert_eq!(res.rows[0][0].as_str(), Some("target"), "[{what}] {sql}");
+    let s = res.rows[0][1]
+        .as_f64()
+        .unwrap_or_else(|| panic!("[{what}] {sql}: score is not a float: {:?}", res.rows[0]));
+    assert!(
+        (s - expected).abs() < 1e-9,
+        "[{what}] {sql}: got {s}, full-corpus Okapi {expected}"
+    );
+}
+
+/// Read-time LWW is active (`_version` rows and a tombstone) and the rows sit in several
+/// segments. A trace filter must not narrow the segment list the BM25 corpus is read from, and
+/// the tombstoned row must count neither in `N` nor in `df`.
+#[test]
+fn test_tra28_lww_trace_filters_keep_full_bm25_corpus() {
+    use trajectdb::codec::json::JsonValue;
+    let versioned = |idx: u32, name: &str, output: &str, version: i64, deleted: bool| -> Span {
+        let mut sp = traced_span(idx, name, output, "one");
+        sp.attributes
+            .insert("_version".to_string(), JsonValue::Int(version));
+        if deleted {
+            sp.attributes
+                .insert("is_deleted".to_string(), JsonValue::Int(1));
+        }
+        sp
+    };
+    let dir = temp_dir("lww_segments");
+    let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+
+    // Segment 1: the ten background rows only, so no trace filter below keeps it by accident.
+    let background: Vec<Span> = (0..10u32)
+        .map(|i| versioned(i + 1, &format!("bg_{i}"), "alpha beta gamma delta", 1, false))
+        .collect();
+    db.ingest_spans(background).unwrap();
+    db.flush().unwrap();
+    // Segment 2: a decoy row that also contains 'zzrare'.
+    let decoy = versioned(300, "decoy", "zzrare filler", 1, false);
+    let decoy_tid = decoy.trace_id.to_hex();
+    db.ingest_spans(vec![decoy]).unwrap();
+    db.flush().unwrap();
+    // Segment 3: a newer tombstone for the decoy.
+    db.ingest_spans(vec![versioned(300, "decoy", "zzrare filler", 2, true)])
+        .unwrap();
+    db.flush().unwrap();
+    // The target sits in the memtable, then in a fourth segment of its own.
+    let target = versioned(100, "target", "zzrare zzrare", 1, false);
+    let tid = target.trace_id.to_hex();
+    db.ingest_spans(vec![target]).unwrap();
+    // The ten background rows plus the target: the tombstoned decoy is not in the corpus.
+    let expected = where_corpus_expected();
+
+    for phase in ["memtable", "flushed"] {
+        // LWW dedup is on: the decoy is hidden, and every live row is scored.
+        let all = db
+            .query("SELECT name, BM25_SCORE(output_text, 'zzrare') AS s FROM spans")
+            .unwrap_or_else(|e| panic!("[{phase}] unfiltered: {e}"));
+        assert_eq!(all.rows.len(), 11, "[{phase}] live rows: {:?}", all.rows);
+        assert!(
+            all.rows.iter().all(|r| r[0].as_str() != Some("decoy")),
+            "[{phase}] the tombstoned decoy must be hidden: {:?}",
+            all.rows
+        );
+        let s_all = all
+            .rows
+            .iter()
+            .find(|r| r[0].as_str() == Some("target"))
+            .expect("target row")[1]
+            .as_f64()
+            .expect("target score");
+        assert!(
+            (s_all - expected).abs() < 1e-9,
+            "[{phase}] unfiltered: got {s_all}, full-corpus Okapi {expected}"
+        );
+
+        for filter in [
+            format!("trace_id = '{tid}'"),
+            format!("trace_id IN ('{tid}', '{decoy_tid}')"),
+            "name = 'target'".to_string(),
+        ] {
+            for tail in ["", " ORDER BY s DESC LIMIT 1"] {
+                let sql = format!(
+                    "SELECT name, BM25_SCORE(output_text, 'zzrare') AS s FROM spans WHERE {filter}{tail}"
+                );
+                assert_only_target_scores(&db, &sql, expected, phase);
+            }
+        }
+        if phase == "memtable" {
+            db.flush().unwrap();
+        }
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// A fresh stateless S3 reader pod scores against the whole live corpus as well: trace, time and
+/// text filters must not narrow it, on the plain and the `ORDER BY ... LIMIT` shapes.
+#[test]
+fn test_tra28_stateless_reader_bm25_uses_full_corpus() {
+    use std::sync::Arc;
+    use trajectdb::storage::object_store::{LocalFsObjectStore, ObjectStore};
+    use trajectdb::storage::stateless_ingest::{StatelessDurability, StatelessS3Config};
+
+    let dir = temp_dir("stateless");
+    let bucket = dir.join("bucket");
+    fs::create_dir_all(&bucket).unwrap();
+    let store: Arc<dyn ObjectStore> = Arc::new(LocalFsObjectStore::new(&bucket).unwrap());
+    let writer_cfg = StatelessS3Config {
+        prefix: "tra28-bm25".into(),
+        durability: StatelessDurability::Sync,
+        local_cache_dir: dir.join("writer_cache"),
+        manifest_poll_ttl_ms: 0,
+        ..Default::default()
+    };
+    let writer =
+        TrajectDb::open_stateless_s3(Arc::clone(&store), writer_cfg.clone(), None).unwrap();
+    // Two writes, so the background rows and the target land in different segments and traces.
+    let background: Vec<Span> = (0..10u32)
+        .map(|i| traced_span(i + 1, &format!("bg_{i}"), "alpha beta gamma delta", "one"))
+        .collect();
+    writer.ingest_spans(background).unwrap();
+    let target = traced_span(100, "target", "zzrare zzrare", "one");
+    let tid = target.trace_id.to_hex();
+    let start = target.start_ns;
+    writer.ingest_spans(vec![target]).unwrap();
+
+    let mut reader_cfg = writer_cfg;
+    reader_cfg.local_cache_dir = dir.join("reader_cache");
+    let reader = TrajectDb::open_stateless_s3(Arc::clone(&store), reader_cfg, None).unwrap();
+    let expected = where_corpus_expected();
+
+    let all = reader
+        .query("SELECT name, BM25_SCORE(output_text, 'zzrare') AS s FROM spans")
+        .unwrap_or_else(|e| panic!("stateless unfiltered: {e}"));
+    assert_eq!(all.rows.len(), 11, "stateless live rows: {:?}", all.rows);
+    let s_all = all
+        .rows
+        .iter()
+        .find(|r| r[0].as_str() == Some("target"))
+        .expect("target row")[1]
+        .as_f64()
+        .expect("target score");
+    assert!(
+        (s_all - expected).abs() < 1e-9,
+        "stateless unfiltered: got {s_all}, full-corpus Okapi {expected}"
+    );
+
+    for filter in [
+        "name = 'target'".to_string(),
+        format!("trace_id = '{tid}'"),
+        format!("start_ns >= {start}"),
+        "SEARCH_TEXT('zzrare')".to_string(),
+    ] {
+        for tail in ["", " ORDER BY s DESC LIMIT 1"] {
+            let sql = format!(
+                "SELECT name, BM25_SCORE(output_text, 'zzrare') AS s FROM spans WHERE {filter}{tail}"
+            );
+            assert_only_target_scores(&reader, &sql, expected, "stateless reader");
+        }
+    }
+    drop(reader);
+    drop(writer);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// The top-k routes return the same operator-query score as the plain projection. Rows that an
+/// operator excludes stay in `N` and `avgdl`; they only drop out of the result.
+#[test]
+fn test_tra28_operator_topk_scores_equal_projection() {
+    let dir = temp_dir("operator_topk_values");
+    let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+    let mut spans = Vec::with_capacity(100);
+    for i in 0..99u32 {
+        spans.push(make_span(i + 1, &format!("s{i:02}"), "aaaa filler"));
+    }
+    spans.push(make_span(100, "x", "aaaa zzqx alpha bravo charlie delta"));
+    db.ingest_spans(spans).unwrap();
+
+    let avgdl = (99.0 * 2.0 + 6.0) / 100.0;
+    let exp_z = okapi_bm25_single_term(100.0, 1.0, 1.0, 6.0, avgdl, 1.2, 0.75);
+    let score_of_x = |sql: &str, phase: &str| -> f64 {
+        let res = db
+            .query(sql)
+            .unwrap_or_else(|e| panic!("[{phase}] {sql}: {e}"));
+        let row = res
+            .rows
+            .iter()
+            .find(|r| r[0].as_str() == Some("x"))
+            .unwrap_or_else(|| panic!("[{phase}] {sql}: no row x in {:?}", res.rows));
+        row[1]
+            .as_f64()
+            .unwrap_or_else(|| panic!("[{phase}] {sql}: score is not a float: {row:?}"))
+    };
+    let topk_score_of_x = |sql: &str, phase: &str| -> f64 {
+        let res = db
+            .query(sql)
+            .unwrap_or_else(|e| panic!("[{phase}] {sql}: {e}"));
+        assert_eq!(res.rows.len(), 1, "[{phase}] {sql}: {:?}", res.rows);
+        assert_eq!(res.rows[0][0].as_str(), Some("x"), "[{phase}] {sql}");
+        res.rows[0][1]
+            .as_f64()
+            .unwrap_or_else(|| panic!("[{phase}] {sql}: score is not a float: {:?}", res.rows[0]))
+    };
+    let close = |got: f64, want: f64, what: String| {
+        assert!((got - want).abs() < 1e-9, "{what}: got {got}, expected {want}");
+    };
+
+    for phase in ["pre_flush", "post_flush"] {
+        // 1-arg: the top-k value equals the plain projection, and excluding 'filler' rows
+        // leaves x's score as it is without the operator.
+        let plain = score_of_x("SELECT name, BM25_SCORE('zzqx -filler') AS s FROM spans", phase);
+        let plain_term = score_of_x("SELECT name, BM25_SCORE('zzqx') AS s FROM spans", phase);
+        let topk = topk_score_of_x(
+            "SELECT name, BM25_SCORE('zzqx -filler') AS s FROM spans ORDER BY s DESC LIMIT 1",
+            phase,
+        );
+        assert!(plain > 0.0, "[{phase}] 'zzqx -filler' on x: {plain}");
+        close(topk, plain, format!("[{phase}] 1-arg 'zzqx -filler' top-k vs projection"));
+        close(plain, plain_term, format!("[{phase}] 1-arg 'zzqx -filler' vs 'zzqx'"));
+
+        // 2-arg: negation and prefix, each against brute-force Okapi on both shapes.
+        for q in ["zzqx -filler", "zzq*"] {
+            let plain = score_of_x(
+                &format!("SELECT name, BM25_SCORE(output_text, '{q}') AS s FROM spans"),
+                phase,
+            );
+            let topk = topk_score_of_x(
+                &format!(
+                    "SELECT name, BM25_SCORE(output_text, '{q}') AS s FROM spans \
+                     ORDER BY s DESC LIMIT 1"
+                ),
+                phase,
+            );
+            close(plain, exp_z, format!("[{phase}] 2-arg '{q}' projection"));
+            close(topk, exp_z, format!("[{phase}] 2-arg '{q}' top-k"));
+        }
+
+        if phase == "pre_flush" {
+            db.flush().unwrap();
+        }
+    }
+    let _ = fs::remove_dir_all(&dir);
+}

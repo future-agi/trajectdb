@@ -1399,3 +1399,34 @@ fn test_v180_release_workflow_and_prebuilt_dockerfile_integrity() {
     assert!(pub_section.contains("actions/attest-build-provenance@v4"));
     assert!(pub_section.contains("github-release:"));
 }
+
+#[test]
+fn merkle_bm25_tied_cutoff_is_stable_across_rebuilds() {
+    use trajectdb::query::dag_algebra::{TrajectoryMeta, TurnInput};
+
+    // A fresh SQL query and a direct DAG rebuild can enumerate the same
+    // trajectories in different orders. All four documents tie at rank two.
+    let ids = [("b", "1"), ("a", "2"), ("a", "1"), ("b", "2")];
+    for order in [[0, 1, 2, 3], [3, 2, 0, 1]] {
+        let mut dag = FactorizedMerkleDag::new();
+        for i in order {
+            dag.add_trajectory(
+                &[TurnInput::new("tool", b"database retry")],
+                TrajectoryMeta {
+                    trace_id: ids[i].0.into(),
+                    span_id: ids[i].1.into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        }
+        let result = dag.search_bm25_factorized("retry", 2).unwrap();
+        let hits: Vec<_> = result
+            .hits
+            .iter()
+            .map(|hit| (hit.trace_id.as_str(), hit.span_id.as_str()))
+            .collect();
+        assert_eq!(hits, [("a", "1"), ("a", "2")]);
+        assert_eq!(result.hits[0].score, result.hits[1].score);
+    }
+}

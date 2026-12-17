@@ -8,6 +8,7 @@ objectStore:
   primary: true
   uri: "s3://trajectdb"
   endpoint: "https://minio.storage.svc.cluster.local:9000"
+  # For a private CA, set objectStore.caSecret to a Secret in the release namespace containing ca.crt.
   region: "us-east-1"
   useIrsa: false
   credentialsSecret: "trajectdb-s3-creds"

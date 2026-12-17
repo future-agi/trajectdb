@@ -1,0 +1,279 @@
+{
+  "date": "2026-12-12",
+  "scope": "Functional check on a shared ARM64 macOS host using debug builds. One execution per query. No OS page-cache drop.",
+  "engine_revision": "78308972c2456f567d1c9895b27977b85b88f753",
+  "harness_revision": "11562e88e0faea2cc26546f1a99801c428d88708",
+  "pyarrow_version": "26.0.1",
+  "inputs": {
+    "public_source": "https://public-pme.s3.eu-west-3.amazonaws.com/text_bench/part_000.parquet",
+    "slice": "first 1,000,000 records, source order",
+    "bytes": 77153745,
+    "sha256": "c6531f4c50ab813dd882d3105f60bd34f8c0f89ca9629e094acb14841b2bf337"
+  },
+  "http": {
+    "row_count": 1000000,
+    "benchmark_config": {
+      "cold_restart_mode": "round",
+      "query_cache_disabled": true,
+      "query_cache_hits_observed": 0,
+      "os_page_cache_dropped": false,
+      "tries": 1,
+      "rounds": 1
+    },
+    "summary": {
+      "EXACT_MATCH": 55,
+      "MISMATCH": 0,
+      "PARSE_ERROR": 0,
+      "EXEC_ERROR": 0,
+      "TIMEOUT": 0,
+      "OK": 37,
+      "NO_ORACLE": 0
+    },
+    "fixture_comparisons": 1
+  },
+  "cold_object_store": {
+    "storage_backend": "LocalFsObjectStore (wrapped in CountingObjectStore)",
+    "protocol": "Fresh read-only mount before each query. Query result cache disabled.",
+    "saved_oracle": {
+      "oracle_sha256": "c607f9e7f1367988a0bed34e598effc5120c20c0861678130a0d7ddcaca6bdd3",
+      "results_sha256": "1dfca1c7034c51521ce067fb1bc72baf6b24e7b2aec69b0eb4b1342b90604b1d",
+      "oracle_sources": {
+        "duckdb_2.0.1": 70,
+        "python_exact_oracle": 22
+      },
+      "coverage_by_query": {
+        "complete": 55,
+        "sampled": 29,
+        "shape_only": 8
+      },
+      "checks": {
+        "row_count": {
+          "matched": 92,
+          "checked": 92
+        },
+        "column_count": {
+          "matched": 92,
+          "checked": 92
+        },
+        "scalar": {
+          "matched": 41,
+          "checked": 41
+        },
+        "bm25_top5_time_service": {
+          "matched": 21,
+          "checked": 21
+        },
+        "all_group_keys_and_counts": {
+          "matched": 14,
+          "checked": 14
+        },
+        "group_order": {
+          "matched": 11,
+          "checked": 11
+        },
+        "recent_descending_ns": {
+          "matched": 8,
+          "checked": 8
+        },
+        "recent_top5_time_service_us": {
+          "matched": 8,
+          "checked": 8
+        },
+        "recent_last_time_us": {
+          "matched": 8,
+          "checked": 8
+        }
+      },
+      "discrepancies": {},
+      "limits": [
+        "Q33-Q53 have five timestamp/service signatures. Scores and source row IDs are not projected.",
+        "Q68-Q75 have five timestamp/service signatures and a last timestamp at microsecond precision.",
+        "Q76-Q83 have row counts only. No recent or BM25 result has a full row oracle."
+      ]
+    },
+    "source_comparison": {
+      "fixture_sha256": "c6531f4c50ab813dd882d3105f60bd34f8c0f89ca9629e094acb14841b2bf337",
+      "results_sha256": "1dfca1c7034c51521ce067fb1bc72baf6b24e7b2aec69b0eb4b1342b90604b1d",
+      "fixture_rows": 1000000,
+      "queries_checked": 92,
+      "queries_matched": 92,
+      "duckdb_version": "2.0.1",
+      "checks": {
+        "row_count": {
+          "matched": 54,
+          "checked": 54
+        },
+        "column_count": {
+          "matched": 54,
+          "checked": 54
+        },
+        "scalar": {
+          "matched": 40,
+          "checked": 40
+        },
+        "proximity": {
+          "matched": 1,
+          "checked": 1
+        },
+        "top5_source_row_projections": {
+          "matched": 21,
+          "checked": 21
+        },
+        "corpus_hit_count": {
+          "matched": 21,
+          "checked": 21
+        },
+        "oracle_top5_scores": {
+          "matched": 21,
+          "checked": 21
+        },
+        "oracle_kth_score": {
+          "matched": 21,
+          "checked": 21
+        },
+        "tuples_and_multiplicity": {
+          "matched": 21,
+          "checked": 21
+        },
+        "all_returned_ranks": {
+          "matched": 21,
+          "checked": 21
+        },
+        "payment_and_window": {
+          "matched": 1,
+          "checked": 1
+        },
+        "all_group_keys_and_counts": {
+          "matched": 14,
+          "checked": 14
+        },
+        "group_order": {
+          "matched": 11,
+          "checked": 11
+        },
+        "complete_eligible_tuples": {
+          "matched": 16,
+          "checked": 16
+        },
+        "limit": {
+          "matched": 16,
+          "checked": 16
+        },
+        "all_latest_ns": {
+          "matched": 8,
+          "checked": 8
+        }
+      },
+      "discrepancies": {},
+      "scope": "41 scalar results, 14 grouped results, 21 BM25 top-100 rankings by independently recomputed scores (6 decimals), 8 ordered and 8 unordered recent queries. Includes source tuple multiplicity. Does not compare unprojected engine scores."
+    }
+  },
+  "timing_ms": {
+    "http_query_geomean": 9.19,
+    "cold_query_excluding_mount_geomean": 13.17,
+    "cold_mount_mean": 37.48,
+    "cold_query_including_mount_geomean_from_rounded_pairs": 63.68
+  },
+  "per_query_columns": [
+    "query_id",
+    "http_saved_oracle_status",
+    "rows",
+    "http_ms",
+    "cold_query_ms",
+    "cold_mount_ms"
+  ],
+  "per_query": [
+    ["Q01", "EXACT_MATCH", 1, 3.06, 2.94, 39.02],
+    ["Q02", "EXACT_MATCH", 1, 1.01, 0.32, 36.03],
+    ["Q03", "EXACT_MATCH", 1, 7.86, 6.14, 34.96],
+    ["Q04", "EXACT_MATCH", 1, 11.99, 12.9, 37.53],
+    ["Q05", "EXACT_MATCH", 1, 10.34, 12.52, 38.81],
+    ["Q06", "EXACT_MATCH", 1, 2.68, 2.26, 34.86],
+    ["Q07", "EXACT_MATCH", 1, 6.38, 7.06, 48.24],
+    ["Q08", "EXACT_MATCH", 1, 10.63, 10.59, 36.41],
+    ["Q09", "EXACT_MATCH", 1, 11.56, 13.5, 37.76],
+    ["Q10", "EXACT_MATCH", 1, 1.08, 0.34, 36.34],
+    ["Q11", "EXACT_MATCH", 1, 0.85, 0.44, 35.18],
+    ["Q12", "EXACT_MATCH", 1, 7.8, 7.73, 36.18],
+    ["Q13", "EXACT_MATCH", 1, 61.3, 65.32, 36.81],
+    ["Q14", "EXACT_MATCH", 1, 8.19, 7.99, 37.76],
+    ["Q15", "EXACT_MATCH", 1, 7.23, 6.05, 36.97],
+    ["Q16", "EXACT_MATCH", 1, 2.17, 0.65, 37.81],
+    ["Q17", "EXACT_MATCH", 1, 6.26, 5.69, 37.35],
+    ["Q18", "EXACT_MATCH", 1, 4.46, 3.31, 36.45],
+    ["Q19", "EXACT_MATCH", 1, 1.81, 0.86, 36.26],
+    ["Q20", "EXACT_MATCH", 1, 3.76, 3.48, 36.65],
+    ["Q21", "EXACT_MATCH", 1, 1.12, 0.51, 36.94],
+    ["Q22", "EXACT_MATCH", 1, 3.43, 3.55, 36.23],
+    ["Q23", "EXACT_MATCH", 1, 18.36, 17.5, 40.85],
+    ["Q24", "EXACT_MATCH", 1, 25.11, 27.46, 38.53],
+    ["Q25", "EXACT_MATCH", 1, 3.93, 3.11, 37.38],
+    ["Q26", "EXACT_MATCH", 1, 9.9, 8.55, 35.73],
+    ["Q27", "EXACT_MATCH", 1, 3.39, 3.73, 39.29],
+    ["Q28", "EXACT_MATCH", 1, 5.95, 4.54, 35.27],
+    ["Q29", "EXACT_MATCH", 1, 6.55, 6.91, 37.35],
+    ["Q30", "EXACT_MATCH", 1, 0.91, 0.55, 35.69],
+    ["Q31", "EXACT_MATCH", 1, 0.94, 0.4, 33.68],
+    ["Q32", "EXACT_MATCH", 1, 8.94, 10.23, 36.71],
+    ["Q33", "OK", 100, 43.2, 43.16, 36.26],
+    ["Q34", "OK", 100, 94.45, 63.33, 39.31],
+    ["Q35", "OK", 100, 36.04, 30.59, 36.94],
+    ["Q36", "OK", 100, 88.04, 87.02, 38.81],
+    ["Q37", "OK", 100, 60.17, 95.42, 36.6],
+    ["Q38", "OK", 100, 7.05, 37.18, 36.1],
+    ["Q39", "OK", 100, 108.26, 141.45, 35.24],
+    ["Q40", "OK", 100, 69.27, 71.21, 36.4],
+    ["Q41", "OK", 100, 12.66, 43.68, 36.88],
+    ["Q42", "OK", 100, 128.7, 155.82, 35.48],
+    ["Q43", "OK", 100, 4.47, 32.99, 35.55],
+    ["Q44", "OK", 100, 3.68, 29.92, 35.49],
+    ["Q45", "OK", 100, 12.17, 43.79, 54.39],
+    ["Q46", "OK", 100, 93.15, 78.96, 53.29],
+    ["Q47", "OK", 100, 4.23, 42.26, 46.66],
+    ["Q48", "OK", 100, 11.53, 63.14, 56.48],
+    ["Q49", "OK", 100, 13.11, 40.88, 33.47],
+    ["Q50", "OK", 100, 46.27, 70.69, 35.14],
+    ["Q51", "OK", 100, 31.26, 56.11, 34.78],
+    ["Q52", "OK", 100, 59.74, 91.44, 35.08],
+    ["Q53", "OK", 100, 4.44, 35.22, 34.33],
+    ["Q54", "EXACT_MATCH", 4, 7.09, 4.67, 45.56],
+    ["Q55", "EXACT_MATCH", 2, 1.02, 0.31, 32.9],
+    ["Q56", "EXACT_MATCH", 3, 5.72, 8.07, 35.2],
+    ["Q57", "EXACT_MATCH", 3, 4.67, 4.07, 34.4],
+    ["Q58", "EXACT_MATCH", 2, 1.12, 0.52, 35.87],
+    ["Q59", "EXACT_MATCH", 2, 2.85, 3.35, 35.99],
+    ["Q60", "EXACT_MATCH", 3, 3.17, 3.88, 35.02],
+    ["Q61", "EXACT_MATCH", 1, 1.29, 0.67, 34.11],
+    ["Q62", "EXACT_MATCH", 1, 5.38, 5.96, 35.03],
+    ["Q63", "EXACT_MATCH", 1, 0.95, 0.52, 36.91],
+    ["Q64", "EXACT_MATCH", 1, 7.89, 6.75, 34.74],
+    ["Q65", "EXACT_MATCH", 1, 1.12, 0.57, 36.09],
+    ["Q66", "EXACT_MATCH", 2, 1.83, 2.32, 33.84],
+    ["Q67", "EXACT_MATCH", 6, 3.99, 6.88, 34.09],
+    ["Q68", "OK", 100, 27.8, 67.04, 37.2],
+    ["Q69", "OK", 100, 138.45, 109.39, 36.41],
+    ["Q70", "OK", 100, 21.34, 102.06, 48.14],
+    ["Q71", "OK", 100, 13.26, 66.31, 35.54],
+    ["Q72", "OK", 100, 7.43, 54.06, 36.44],
+    ["Q73", "OK", 100, 12.96, 60.71, 40.82],
+    ["Q74", "OK", 100, 20.02, 94.18, 35.41],
+    ["Q75", "OK", 100, 37.29, 120.09, 35.56],
+    ["Q76", "OK", 100, 6.95, 47.63, 35.35],
+    ["Q77", "OK", 100, 15.22, 73.59, 40.39],
+    ["Q78", "OK", 100, 8.33, 89.66, 34.21],
+    ["Q79", "OK", 100, 3.99, 45.48, 42.89],
+    ["Q80", "OK", 100, 5.89, 67.87, 41.67],
+    ["Q81", "OK", 100, 3.26, 41.96, 60.45],
+    ["Q82", "OK", 100, 4.5, 41.6, 34.55],
+    ["Q83", "OK", 100, 3.14, 37.78, 34.82],
+    ["Q84", "EXACT_MATCH", 1, 33.61, 29.5, 33.38],
+    ["Q85", "EXACT_MATCH", 1, 38.19, 33.52, 33.96],
+    ["Q86", "EXACT_MATCH", 1, 21.7, 17.14, 35.82],
+    ["Q87", "EXACT_MATCH", 1, 50.67, 45.24, 34.97],
+    ["Q88", "EXACT_MATCH", 1, 102.74, 86.77, 32.48],
+    ["Q89", "EXACT_MATCH", 1, 48.4, 43.42, 35.16],
+    ["Q90", "EXACT_MATCH", 1, 46.46, 40.69, 32.4],
+    ["Q91", "EXACT_MATCH", 1, 26.81, 25.8, 33.36],
+    ["Q92", "EXACT_MATCH", 1, 52.02, 45.75, 33.49]
+  ]
+}

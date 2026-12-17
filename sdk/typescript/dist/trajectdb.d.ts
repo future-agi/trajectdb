@@ -1,5 +1,5 @@
 /**
- * TrajectDB v0.3 Zero-Dependency TypeScript / Node.js 18+ SDK.
+ * TrajectDB v0.3 Zero-Dependency TypeScript / Node.js 20+ SDK.
  *
  * Features:
  * - Persistent HTTP/1.1 Keep-Alive agent (`http` / `https` built-in Node modules)

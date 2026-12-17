@@ -6,12 +6,13 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use trajectdb::engine::{DbConfig, TrajectDb};
 use trajectdb::model::ids::{SpanId, TraceId};
 use trajectdb::model::span::{Span, SpanKind};
 use trajectdb::multimodal::MediaTrack;
+use trajectdb::storage::fulltext::FullTextIndex;
 
 struct TempDir(PathBuf);
 impl TempDir {
@@ -273,4 +274,58 @@ fn test_tra315_media_chunk_transcripts_and_embeddings_survive_rebuilds_and_reope
             "[{op}] erased track must not resurrect after reopen"
         );
     }
+}
+
+/// Document count and the chunk's BM25 score for `query` in the `fulltext.tidx` saved under
+/// `idx_dir`. Reading the saved file avoids the engine's exact-scan fallback, which would hide a
+/// doubled term frequency in the in-memory index.
+fn saved_chunk_bm25(idx_dir: &Path, query: &str, tid: TraceId) -> (usize, f64) {
+    let ft = FullTextIndex::load(idx_dir.join("fulltext.tidx")).unwrap();
+    let score = ft
+        .search(query, 10)
+        .iter()
+        .find(|h| h.doc_ref.trace_id == tid)
+        .map(|h| h.score)
+        .expect("saved fulltext.tidx must hold the chunk document");
+    (ft.doc_count(), score)
+}
+
+/// Indexing a stored chunk is idempotent. When only `vectors.thnsw` is missing on a data dir with
+/// no span segments, open loads `fulltext.tidx` (which already holds the chunk document) and then
+/// re-indexes every stored chunk into it. Appending the transcript to the existing document again
+/// would double its term frequencies and change its BM25 score in the re-saved file.
+#[test]
+fn test_tra315_reindexing_a_saved_chunk_on_open_does_not_double_count_it() {
+    let tmp = TempDir::new("idempotent_reindex");
+    let idx_dir = tmp.0.join("indexes");
+    let (db, tid) = setup_track_with_chunk(&tmp.0);
+    db.flush().unwrap();
+    drop(db);
+    let (docs_before, score_before) = saved_chunk_bm25(&idx_dir, "cancel subscription", tid);
+    assert!(score_before > 0.0, "control: chunk must score above zero");
+
+    fs::remove_file(idx_dir.join("vectors.thnsw")).unwrap();
+    let db2 = TrajectDb::open(DbConfig::new(&tmp.0)).unwrap();
+    assert!(
+        db2.search_hybrid("cancel subscription", 10)
+            .unwrap()
+            .iter()
+            .any(|h| h.trace_id == tid),
+        "chunk transcript must stay searchable after the re-index"
+    );
+    db2.flush().unwrap();
+    drop(db2);
+    // Both index files are written together, so a re-created vector file shows that the
+    // re-indexed fulltext.tidx was saved again.
+    assert!(
+        idx_dir.join("vectors.thnsw").exists(),
+        "the open-time chunk re-index must save both index files"
+    );
+
+    let (docs_after, score_after) = saved_chunk_bm25(&idx_dir, "cancel subscription", tid);
+    assert_eq!(docs_after, docs_before, "re-index must not add documents");
+    assert!(
+        (score_after - score_before).abs() < 1e-9,
+        "re-indexing must not change the chunk's BM25 score: {score_before} -> {score_after}"
+    );
 }

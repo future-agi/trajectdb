@@ -1255,6 +1255,8 @@ fn test_p0_8_file_dictionary_security_allowlist_symlink_device_ttl_and_rls() {
     let secret_file = outside_dir.join("secret.json");
     fs::write(&secret_file, r#"[{"id":"k1","val":"SECRET"}]"#).unwrap();
 
+    // Creating a symlink needs extra privileges on Windows, so the escape case is Unix-only.
+    #[cfg(unix)]
     let symlink_escape = allowed_dir.join("escape.json");
     #[cfg(unix)]
     std::os::unix::fs::symlink(&secret_file, &symlink_escape).unwrap();

@@ -12,6 +12,7 @@
 use std::fs::File;
 use std::io;
 use std::net::{TcpListener, TcpStream};
+#[cfg(unix)]
 use std::ptr;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -331,10 +332,20 @@ pub fn hint_wal_file(file: &File, prealloc_bytes: u64, direct_io: bool) {
     }
 }
 
+/// True on targets where [`hint_column_range_willneed`] issues a real read-ahead hint
+/// (`posix_fadvise` on Linux, `F_RDADVISE` on macOS). Elsewhere, Windows included, it does nothing,
+/// so callers can skip the work of planning hints and opening files for them.
+#[inline]
+pub const fn willneed_supported() -> bool {
+    cfg!(any(target_os = "linux", target_os = "macos"))
+}
+
 /// Advise the OS kernel to asynchronously prefetch a specific column byte range `[offset, offset+len)`
 /// into page cache (pipelining multi-segment cold NVMe/Hyperdisk I/O without loading unprojected columns!).
 #[allow(unused_variables)]
 pub fn hint_column_range_willneed(file: &File, offset: u64, len: u64) {
+    // Other targets have no range read-ahead hint, so there is nothing to do there.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     if len == 0 {
         return;
     }
@@ -503,6 +514,82 @@ pub fn batch_pread_file(file: &File, ranges: &[(u64, usize)]) -> io::Result<Vec<
     crate::storage::io_uring_io::read_ranges_batched(file, ranges)
 }
 
+// ── Directory and file flushes ───────────────────────────────────────────────────────────────────
+
+/// Flush directory `dir` so that a rename, create or remove of one of its entries is durable.
+///
+/// Every directory flush in the crate goes through this function or [`DirSync`], except
+/// `sync_snapshot_parent` in `edge.rs` (the edge build does not compile `storage`; that function
+/// is compiled only on Unix). Each caller keeps its own error handling: callers that propagate
+/// the error use `?`, best-effort callers ignore it.
+///
+/// On every target except Windows this is exactly `File::open(dir)?.sync_all()`.
+///
+/// On Windows it does nothing and returns `Ok(())` without opening the directory. Windows has no
+/// directory fsync, and `std::fs::File::open` does not pass `FILE_FLAG_BACKUP_SEMANTICS`, so it
+/// cannot open a directory there. NTFS records creates, renames and removes in its metadata
+/// journal, so the established practice is to flush the file's own data and rely on the journal
+/// for the entry. PostgreSQL does the same (`fsync_fname` returns success when a
+/// directory cannot be opened on Windows), and so does RocksDB (`WinDirectory::Fsync` returns
+/// success without flushing anything). See `docs/operations/windows.md`.
+pub fn sync_dir(dir: impl AsRef<std::path::Path>) -> io::Result<()> {
+    DirSync::open(dir)?.sync_all()
+}
+
+/// A directory flush that is opened before a rename and performed after it, so that a failure to
+/// open the directory is reported before the rename happens.
+///
+/// On every target except Windows, [`DirSync::open`] is `File::open(dir)` and
+/// [`DirSync::sync_all`] is `File::sync_all`. On Windows both do nothing, for the reasons given
+/// on [`sync_dir`].
+pub struct DirSync {
+    #[cfg(not(windows))]
+    dir: File,
+}
+
+impl DirSync {
+    pub fn open(dir: impl AsRef<std::path::Path>) -> io::Result<Self> {
+        #[cfg(not(windows))]
+        {
+            Ok(Self {
+                dir: File::open(dir)?,
+            })
+        }
+        #[cfg(windows)]
+        {
+            let _ = dir;
+            Ok(Self {})
+        }
+    }
+
+    pub fn sync_all(&self) -> io::Result<()> {
+        #[cfg(not(windows))]
+        {
+            self.dir.sync_all()
+        }
+        #[cfg(windows)]
+        {
+            Ok(())
+        }
+    }
+}
+
+/// Open the existing regular file `path` so that `sync_all` or `sync_data` can be called on it.
+///
+/// On every target except Windows this is exactly `File::open(path)` (read-only). On Windows the
+/// file is opened with write access instead, because `FlushFileBuffers` fails with
+/// `ERROR_ACCESS_DENIED` on a read-only handle. Nothing is written through the handle.
+pub fn open_file_for_sync(path: impl AsRef<std::path::Path>) -> io::Result<File> {
+    #[cfg(not(windows))]
+    {
+        File::open(path)
+    }
+    #[cfg(windows)]
+    {
+        std::fs::OpenOptions::new().write(true).open(path)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -524,12 +611,26 @@ mod tests {
         let f = File::open(&path).unwrap();
         hint_segment_read(&f);
         // SAFETY: Temp file was flushed/synced and is read-only for the test duration.
-        let mmap = unsafe { MmapRegion::map_file_readonly(&f, 16384) }.unwrap();
-        mmap.advise_sequential();
-        mmap.advise_willneed(0, 4096);
-        assert_eq!(mmap.len(), 16384);
-        assert_eq!(mmap.slice(100, 4), Some(&[100u8, 101, 102, 103][..]));
-        assert_eq!(mmap.slice(16380, 10), None);
+        let mapped = unsafe { MmapRegion::map_file_readonly(&f, 16384) };
+        #[cfg(unix)]
+        {
+            let mmap = mapped.unwrap();
+            mmap.advise_sequential();
+            mmap.advise_willneed(0, 4096);
+            assert_eq!(mmap.len(), 16384);
+            assert_eq!(mmap.slice(100, 4), Some(&[100u8, 101, 102, 103][..]));
+            assert_eq!(mmap.slice(16380, 10), None);
+        }
+        // Other targets have no mapping: every caller falls back to `pread` when
+        // `map_file_readonly` fails, and the batched read below is that fallback.
+        #[cfg(not(unix))]
+        {
+            let Err(err) = mapped else {
+                panic!("mmap must report Unsupported off Unix");
+            };
+            assert_eq!(err.kind(), io::ErrorKind::Unsupported);
+            assert!(!KernelIoCapabilities::detect().mmap_zero_copy);
+        }
 
         let batch = batch_pread_file(&f, &[(10, 4), (500, 4), (4096, 4)]).unwrap();
         assert_eq!(batch[0], vec![10, 11, 12, 13]);
@@ -539,5 +640,41 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         tune_tcp_listener(&listener);
         let _ = std::fs::remove_file(&path);
+    }
+
+    /// The flush helpers must succeed on a writable directory and file on every target, including
+    /// Windows, where a plain `File::open` of a directory fails.
+    #[test]
+    fn test_sync_dir_and_open_file_for_sync() {
+        let dir = std::env::temp_dir().join(format!(
+            "trajectdb_kernel_io_sync_{}_{}",
+            std::process::id(),
+            crate::model::ids::SpanId::new_random().to_hex()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("data.bin");
+        {
+            let mut f = File::create(&file).unwrap();
+            f.write_all(b"flush").unwrap();
+        }
+        sync_dir(&dir).unwrap();
+        let held = DirSync::open(&dir).unwrap();
+        std::fs::rename(&file, dir.join("renamed.bin")).unwrap();
+        held.sync_all().unwrap();
+        let f = open_file_for_sync(dir.join("renamed.bin")).unwrap();
+        f.sync_data().unwrap();
+        f.sync_all().unwrap();
+        drop(f);
+        assert_eq!(std::fs::read(dir.join("renamed.bin")).unwrap(), b"flush");
+        // Other targets open the directory, so a missing one is an error; the Windows no-op does
+        // not open it, so it succeeds.
+        if cfg!(not(windows)) {
+            assert!(sync_dir(dir.join("missing")).is_err());
+            assert!(DirSync::open(dir.join("missing")).is_err());
+        } else {
+            assert!(sync_dir(dir.join("missing")).is_ok());
+            assert!(DirSync::open(dir.join("missing")).is_ok());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -26,12 +26,13 @@ For client commands using `resolve_cli_api_key`, `--api-key-file` accepts a raw 
 
 ## Path and size options {#paths}
 
-`--copy-allowed-dir` overrides the storage server's default copy roots (`backups/` and `exports/` under the data directory). See [backup and restore](../operations/backup-restore-pitr.md).
+`--copy-allowed-dir` overrides the storage server's default copy roots (`backups/`, `exports/` and `dlpack/` under the data directory) with one directory. It does not grant lake reads. See [backup and restore](../operations/backup-restore-pitr.md).
 
 | Default root | Operations |
 | --- | --- |
 | `backups/` | [Backups, tape archives and PITR](../operations/backup-restore-pitr.md) |
 | `exports/` | `COPY` exports and local `iceberg` / external files read or written under the allowed root ([`ENGINE =` external tables](https://github.com/future-agi/trajectdb/blob/main/src/engine.rs)) |
+| `dlpack/` | [DLPack ring exports](https://github.com/future-agi/trajectdb/blob/main/src/server/routes.rs). Non-superuser administrators write under a tenant subdirectory. |
 
 For NVMe capacity, `--nvme-cache-gb` and then `TRAJECTDB_NVME_CACHE_GB` are checked before the MiB options. Use only one unit. Positive fractional GiB values are accepted.
 
@@ -101,6 +102,11 @@ The following [constructor expressions](https://github.com/future-agi/trajectdb/
 | `geo_default_deny_unregistered` | `false` |
 | `read_only` | `false` |
 | `manifest_poll_interval_ms` | `500` |
+| `iceberg_refresh_interval_secs` | `None` |
+| `iceberg_refresh_target` | `None` |
+| `iceberg_refresh_table` | `"spans".to_string()` |
+| `iceberg_refresh_query` | `"SELECT * FROM spans".to_string()` |
+| `iceberg_refresh_object_store` | `false` |
 
 ## `serve` {#serve}
 
@@ -117,7 +123,7 @@ The following [constructor expressions](https://github.com/future-agi/trajectdb/
 | `--block-cache-mb` | value | `TRAJECTDB_BLOCK_CACHE_MB` | 64 MiB |
 | `--clickhouse-tcp-port` | value | `TRAJECTDB_CLICKHOUSE_TCP_PORT` | 0 (off) |
 | `--compression-profile` | value | `TRAJECTDB_COMPRESSION_PROFILE` | balanced |
-| `--copy-allowed-dir` | value | `TRAJECTDB_COPY_ALLOWED_DIR` | `backups/` and `exports/` under the data directory |
+| `--copy-allowed-dir` | value | `TRAJECTDB_COPY_ALLOWED_DIR` | `backups/`, `exports/` and `dlpack/` under the data directory |
 | `--cors-allow-origin` | repeatable | `TRAJECTDB_CORS_ALLOW_ORIGINS`, `TRAJECTDB_CORS_ALLOW_ORIGIN` | Unset |
 | `--cors-allow-origins` | repeatable | `TRAJECTDB_CORS_ALLOW_ORIGINS`, `TRAJECTDB_CORS_ALLOW_ORIGIN` | Unset |
 | `--cors-allowed-origins` | value | `TRAJECTDB_CORS_ALLOWED_ORIGINS` | Unset |
@@ -133,6 +139,13 @@ The following [constructor expressions](https://github.com/future-agi/trajectdb/
 | `--grpc-bind` | value | `TRAJECTDB_GRPC_BIND` | Unset |
 | `--health-bind` | value | `TRAJECTDB_HEALTH_BIND` | Unset |
 | `--help` | switch | — | Off |
+| `--http-max-connections` | value | `TRAJECTDB_HTTP_MAX_CONNECTIONS` | RAM / 64 KiB, clamped to 4,096–65,536, at most 3/4 of the open-file limit (RAM is host memory, or a quarter of a lower cgroup memory limit) |
+| `--http-max-queue` | value | `TRAJECTDB_HTTP_MAX_QUEUE` | RAM / 128 KiB, clamped to 4,096–32,768 (RAM is host memory, or a quarter of a lower cgroup memory limit) |
+| `--iceberg-refresh-interval-secs` | value | `TRAJECTDB_ICEBERG_REFRESH_INTERVAL_SECS` | Unset (scheduled refresh off) |
+| `--iceberg-refresh-object-store` | switch | `TRAJECTDB_ICEBERG_REFRESH_OBJECT_STORE` | false |
+| `--iceberg-refresh-query` | value | `TRAJECTDB_ICEBERG_REFRESH_QUERY` | SELECT * FROM spans |
+| `--iceberg-refresh-table` | value | `TRAJECTDB_ICEBERG_REFRESH_TABLE` | spans |
+| `--iceberg-refresh-target` | value | `TRAJECTDB_ICEBERG_REFRESH_TARGET` | Unset |
 | `--kms-ca-cert` | value | `TRAJECTDB_KMS_CA_CERT` | Unset |
 | `--kms-cache-ttl-secs` | value | `TRAJECTDB_KMS_CACHE_TTL_SECS` | 300 s |
 | `--kms-client-cert` | value | `TRAJECTDB_KMS_CLIENT_CERT` | Unset |
@@ -143,8 +156,8 @@ The following [constructor expressions](https://github.com/future-agi/trajectdb/
 | `--kms-key-id` | value | `TRAJECTDB_KMS_KEY_ID` | trajectdb-master |
 | `--kms-local-secret` | value | `TRAJECTDB_KMS_LOCAL_SECRET` | Unset |
 | `--kms-provider` | value | `TRAJECTDB_KMS_PROVIDER` | Unset |
-| `--lake-local-root` | repeatable | — | Unset |
-| `--lake-mount` | repeatable | — | Unset |
+| `--lake-local-root` | repeatable | `TRAJECTDB_LAKE_LOCAL_ROOTS` | Unset |
+| `--lake-mount` | repeatable | `TRAJECTDB_LAKE_MOUNTS` | Unset |
 | `--max-query-memory-mb` | value | `TRAJECTDB_MAX_QUERY_MEMORY_MB` | 256 MiB |
 | `--max-query-ms` | value | `TRAJECTDB_MAX_QUERY_MS` | 30,000 ms |
 | `--multi-raft-allowed-peers` | value | `TRAJECTDB_RAFT_ALLOWED_PEERS` | Unset |
@@ -169,6 +182,7 @@ The following [constructor expressions](https://github.com/future-agi/trajectdb/
 | `--object-store-dir` | value | `TRAJECTDB_OBJECT_STORE_DIR` | Unset |
 | `--object-store-prefix` | value | `TRAJECTDB_OBJECT_STORE_PREFIX` | trajectdb |
 | `--object-store-primary` | switch | `TRAJECTDB_OBJECT_STORE_PRIMARY` | Off |
+| `--object-store-publish-interval-ms` | value | `TRAJECTDB_OBJECT_STORE_PUBLISH_INTERVAL_MS` | 1,000 ms (0 disables) |
 | `--oidc-admin-roles` | value | `TRAJECTDB_OIDC_ADMIN_ROLES` | Unset |
 | `--oidc-allow-loopback-jwks` | switch | `TRAJECTDB_OIDC_ALLOW_LOOPBACK_JWKS` | Off |
 | `--oidc-allowed-algs` | value | `TRAJECTDB_OIDC_ALLOWED_ALGS` | Unset |
@@ -200,9 +214,9 @@ The following [constructor expressions](https://github.com/future-agi/trajectdb/
 | `--s3-session-token-env` | value | — | Variable name `AWS_SESSION_TOKEN` |
 | `--scrub-interval-secs` | value | `TRAJECTDB_SCRUB_INTERVAL_SECS` | 3,600 s |
 | `--stateless-s3` | switch | `TRAJECTDB_STATELESS_S3` | Off |
-| `--stateless-s3-durability` | value | `TRAJECTDB_STATELESS_DURABILITY` | Unset |
-| `--stateless-s3-max-cas-retries` | value | `TRAJECTDB_STATELESS_MAX_CAS_RETRIES` | Unset |
-| `--stateless-s3-snapshot-every` | value | `TRAJECTDB_STATELESS_SNAPSHOT_EVERY` | Unset |
+| `--stateless-s3-durability` | value | `TRAJECTDB_STATELESS_DURABILITY` | sync |
+| `--stateless-s3-max-cas-retries` | value | `TRAJECTDB_STATELESS_MAX_CAS_RETRIES` | 32 attempts |
+| `--stateless-s3-snapshot-every` | value | `TRAJECTDB_STATELESS_SNAPSHOT_EVERY` | 64 commits |
 | `--tls-cert` | value | `TRAJECTDB_TLS_CERT` | Unset |
 | `--tls-client-ca` | value | `TRAJECTDB_TLS_CLIENT_CA` | Unset |
 | `--tls-key` | value | `TRAJECTDB_TLS_KEY` | Unset |
@@ -245,6 +259,8 @@ The following [constructor expressions](https://github.com/future-agi/trajectdb/
 | `--gcs-use-gcloud-auth` | switch | `GCS_USE_GCLOUD_AUTH` | Off |
 | `--health-bind` | value | `TRAJECTDB_HEALTH_BIND` | Unset |
 | `--help` | switch | — | Off |
+| `--http-max-connections` | value | `TRAJECTDB_HTTP_MAX_CONNECTIONS` | RAM / 64 KiB, clamped to 4,096–65,536, at most 3/4 of the open-file limit (RAM is host memory, or a quarter of a lower cgroup memory limit) |
+| `--http-max-queue` | value | `TRAJECTDB_HTTP_MAX_QUEUE` | RAM / 128 KiB, clamped to 4,096–32,768 (RAM is host memory, or a quarter of a lower cgroup memory limit) |
 | `--kms-ca-cert` | value | `TRAJECTDB_KMS_CA_CERT` | Unset |
 | `--kms-cache-ttl-secs` | value | `TRAJECTDB_KMS_CACHE_TTL_SECS` | 300 s |
 | `--kms-client-cert` | value | `TRAJECTDB_KMS_CLIENT_CERT` | Unset |
@@ -255,8 +271,8 @@ The following [constructor expressions](https://github.com/future-agi/trajectdb/
 | `--kms-key-id` | value | `TRAJECTDB_KMS_KEY_ID` | trajectdb-master |
 | `--kms-local-secret` | value | `TRAJECTDB_KMS_LOCAL_SECRET` | Unset |
 | `--kms-provider` | value | `TRAJECTDB_KMS_PROVIDER` | Unset |
-| `--lake-local-root` | repeatable | — | Unset |
-| `--lake-mount` | repeatable | — | Unset |
+| `--lake-local-root` | repeatable | `TRAJECTDB_LAKE_LOCAL_ROOTS` | Unset |
+| `--lake-mount` | repeatable | `TRAJECTDB_LAKE_MOUNTS` | Unset |
 | `--manifest-poll-ms` | value | `TRAJECTDB_MANIFEST_POLL_MS` | 500 ms |
 | `--max-query-memory-mb` | value | `TRAJECTDB_MAX_QUERY_MEMORY_MB` | 256 MiB |
 | `--max-query-ms` | value | `TRAJECTDB_MAX_QUERY_MS` | 30,000 ms |
@@ -311,6 +327,9 @@ The following [constructor expressions](https://github.com/future-agi/trajectdb/
 | `--allow-insecure-bind` | switch | `TRAJECTDB_ALLOW_INSECURE_BIND` | Off |
 | `--allowed-hosts` | value | `TRAJECTDB_ALLOWED_HOSTS` | Unset |
 | `--api-keys-file` | value | `TRAJECTDB_API_KEYS_FILE` | Unset |
+| `--auto-split-max-spans` | value | `TRAJECTDB_AUTO_SPLIT_MAX_SPANS` | 50,000,000 spans when enabled |
+| `--auto-split-rate` | value | `TRAJECTDB_AUTO_SPLIT_RATE` | Unset |
+| `--auto-split-target` | value | `TRAJECTDB_AUTO_SPLIT_TARGET` | Unset |
 | `--bind` | value | `TRAJECTDB_BIND` | 0.0.0.0:4318 (bind guard applies) |
 | `--broadcast-dimension-tables` | value | `TRAJECTDB_BROADCAST_DIMENSION_TABLES` | Unset |
 | `--broadcast-join-threshold-mb` | value | `TRAJECTDB_BROADCAST_JOIN_THRESHOLD_MB` | Unset |
@@ -478,6 +497,7 @@ The following [constructor expressions](https://github.com/future-agi/trajectdb/
 | `--pgoutput-two-phase` | switch | `TRAJECTDB_PG_PGOUTPUT_TWO_PHASE` | Off |
 | `--publication` | value | `TRAJECTDB_PG_PUBLICATION` | Unset |
 | `--publish-via-partition-root` | switch | `TRAJECTDB_PG_PUBLISH_VIA_PARTITION_ROOT` | Off |
+| `--rebootstrap` | value | — | Unset |
 | `--s3-access-key-env` | value | — | Variable name `AWS_ACCESS_KEY_ID` |
 | `--s3-bucket` | value | `TRAJECTDB_S3_BUCKET` | Unset |
 | `--s3-ca-cert` | value | `TRAJECTDB_S3_CA_CERT` | Unset |
@@ -562,8 +582,8 @@ The following [constructor expressions](https://github.com/future-agi/trajectdb/
 | `--dir` | value | — | Unset |
 | `--help` | switch | — | Off |
 | `--json` | switch | — | Off |
-| `--lake-local-root` | repeatable | — | Unset |
-| `--lake-mount` | repeatable | — | Unset |
+| `--lake-local-root` | repeatable | `TRAJECTDB_LAKE_LOCAL_ROOTS` | Unset |
+| `--lake-mount` | repeatable | `TRAJECTDB_LAKE_MOUNTS` | Unset |
 | `--timeout-secs` | value | — | 120 s |
 | `--url` | value | `TRAJECTDB_URL` | Unset |
 | `-h` | switch | — | Off |
@@ -678,8 +698,8 @@ The following [constructor expressions](https://github.com/future-agi/trajectdb/
 | `--data` | value | `TRAJECTDB_DATA_DIR` | Unset |
 | `--data-dir` | value | `TRAJECTDB_DATA_DIR` | Unset |
 | `--help` | switch | — | Off |
-| `--lake-local-root` | repeatable | — | Unset |
-| `--lake-mount` | repeatable | — | Unset |
+| `--lake-local-root` | repeatable | `TRAJECTDB_LAKE_LOCAL_ROOTS` | Unset |
+| `--lake-mount` | repeatable | `TRAJECTDB_LAKE_MOUNTS` | Unset |
 | `--timeout-secs` | value | — | 60 s |
 | `--url` | value | `TRAJECTDB_URL` | Unset |
 | `-h` | switch | — | Off |
@@ -698,8 +718,8 @@ The following [constructor expressions](https://github.com/future-agi/trajectdb/
 | `--file` | value | — | Unset |
 | `--format` | value | — | table (also json, tsv, csv) |
 | `--help` | switch | — | Off |
-| `--lake-local-root` | repeatable | — | Unset |
-| `--lake-mount` | repeatable | — | Unset |
+| `--lake-local-root` | repeatable | `TRAJECTDB_LAKE_LOCAL_ROOTS` | Unset |
+| `--lake-mount` | repeatable | `TRAJECTDB_LAKE_MOUNTS` | Unset |
 | `--timeout-secs` | value | — | 60 s |
 | `--url` | value | `TRAJECTDB_URL` | Unset |
 | `-f` | value | — | Unset |
@@ -777,8 +797,8 @@ The following [constructor expressions](https://github.com/future-agi/trajectdb/
 | `--bind` | value | `TRAJECTDB_BIND` | 127.0.0.1:4318 |
 | `--cors-allowed-origins` | value | `TRAJECTDB_CORS_ALLOWED_ORIGINS` | Unset |
 | `--data` | value | `TRAJECTDB_DATA_DIR` | ./trajectdb_quickstart |
-| `--lake-local-root` | repeatable | — | Unset |
-| `--lake-mount` | repeatable | — | Unset |
+| `--lake-local-root` | repeatable | `TRAJECTDB_LAKE_LOCAL_ROOTS` | Unset |
+| `--lake-mount` | repeatable | `TRAJECTDB_LAKE_MOUNTS` | Unset |
 | `--no-seed` | switch | `TRAJECTDB_NO_SEED` | Off |
 | `--pg-bind` | value | `TRAJECTDB_PG_BIND` | 127.0.0.1:5432 |
 
@@ -911,6 +931,7 @@ The following [constructor expressions](https://github.com/future-agi/trajectdb/
 - `TRAJECTDB_STS_HOST`
 - `TRAJECTDB_SYNC_INTERVAL_SECS`
 - `TRAJECTDB_URL`
+- `TRAJECTDB_WAN_HMAC_SECRET_FILE`
 - `VAULT_ADDR`
 - `VAULT_NAMESPACE`
 - `VAULT_TOKEN`

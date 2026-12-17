@@ -1257,7 +1257,9 @@ fn test_2f_grafana_dashboard_sql_bounded_to_selected_range() {
     })
     .unwrap();
 
-    // 10,000 Ok spans a day ago over 100 traces; 100 Error spans in [now-10min, now-1min].
+    // 10,000 Ok spans a day ago over 100 traces; 100 Error spans in [now-10min, now-1min],
+    // one trace each. Old and recent spans carry distinct models, agents, users, tokens and
+    // explicit costs so every panel's in-window value differs from its all-time value.
     let now = now_unix_nanos();
     let day_ago = now - 24 * 60 * MIN_NS;
     let old_traces: Vec<TraceId> = (0..100).map(|_| TraceId::new_random()).collect();
@@ -1269,9 +1271,15 @@ fn test_2f_grafana_dashboard_sql_bounded_to_selected_range() {
             span_id: SpanId::new_random(),
             name: "old_ok".into(),
             kind: SpanKind::Llm,
+            model: "tra324-old-model".into(),
+            agent_name: "tra324-old-agent".into(),
+            user_id: "u_old".into(),
             status: SpanStatus::Ok,
             start_ns,
             end_ns: start_ns + 1_000_000,
+            input_tokens: 1,
+            output_tokens: 1,
+            cost_usd: 0.001,
             ..Span::default()
         });
     }
@@ -1282,9 +1290,15 @@ fn test_2f_grafana_dashboard_sql_bounded_to_selected_range() {
             span_id: SpanId::new_random(),
             name: "recent_error".into(),
             kind: SpanKind::Llm,
+            model: "tra324-recent-model".into(),
+            agent_name: "tra324-recent-agent".into(),
+            user_id: "u_recent".into(),
             status: SpanStatus::Error,
             start_ns,
             end_ns: start_ns + 1_000_000,
+            input_tokens: 10,
+            output_tokens: 5,
+            cost_usd: 0.01,
             ..Span::default()
         });
     }
@@ -1335,16 +1349,62 @@ fn test_2f_grafana_dashboard_sql_bounded_to_selected_range() {
             .unwrap_or_else(|| panic!("panel {id} has no rawSql"))
             .to_string()
     };
-    let expand = |id: i64, from: u64, to: u64| -> String {
-        panel_sql(id)
-            .replace(
-                "$__unixEpochNanoFilter(start_ns)",
-                &format!("start_ns >= {from} AND start_ns <= {to}"),
-            )
-            .replace(
-                "$__unixEpochNanoFilter(created_ns)",
-                &format!("created_ns >= {from} AND created_ns <= {to}"),
-            )
+    let expand_raw = |sql: &str, from: u64, to: u64| -> String {
+        sql.replace(
+            "$__unixEpochNanoFilter(start_ns)",
+            &format!("start_ns >= {from} AND start_ns <= {to}"),
+        )
+        .replace(
+            "$__unixEpochNanoFilter(created_ns)",
+            &format!("created_ns >= {from} AND created_ns <= {to}"),
+        )
+    };
+    let expand = |id: i64, from: u64, to: u64| -> String { expand_raw(&panel_sql(id), from, to) };
+    // Every PGwire target of the dashboard, taken from the JSON and expanded the way Grafana
+    // does, keyed by panel id. `pg_simple_query` panics on an ErrorResponse, so this also
+    // proves that each panel's own SQL runs.
+    type PanelRows = (Vec<String>, Vec<Vec<Option<String>>>);
+    let run_every_pg_target = |s: &mut TcpStream, from: u64, to: u64| -> HashMap<i64, PanelRows> {
+        let mut out = HashMap::new();
+        for panel in dash
+            .get("panels")
+            .and_then(|v| v.as_array())
+            .expect("panels array")
+        {
+            let id = panel.get("id").and_then(|v| v.as_i64()).unwrap_or(-1);
+            let Some(targets) = panel.get("targets").and_then(|v| v.as_array()) else {
+                continue;
+            };
+            for t in targets {
+                let ds_type = t
+                    .get("datasource")
+                    .and_then(|d| d.get("type"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                if ds_type != "postgres" {
+                    continue;
+                }
+                let raw = t
+                    .get("rawSql")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_else(|| panic!("panel {id} has no rawSql"));
+                let sql = expand_raw(raw, from, to);
+                assert!(!sql.contains("$__"), "panel {id}: unexpanded Grafana macro in {sql}");
+                let (cols, rows, _) = pg_simple_query(s, &sql);
+                assert!(
+                    out.insert(id, (cols, rows)).is_none(),
+                    "panel {id} has more than one PGwire target"
+                );
+            }
+        }
+        out
+    };
+    let cell = |cols: &[String], row: &[Option<String>], name: &str| -> String {
+        let idx = cols
+            .iter()
+            .position(|c| c == name)
+            .unwrap_or_else(|| panic!("missing column {name}: {cols:?}"));
+        row[idx].clone().unwrap_or_default()
     };
     let first_f64 = |rows: &[Vec<Option<String>>]| -> f64 {
         rows[0][0]
@@ -1399,6 +1459,75 @@ fn test_2f_grafana_dashboard_sql_bounded_to_selected_range() {
         (first_f64(&p6) - 10.0 * 100.0 / 60.0).abs() < 1e-6,
         "panel 6, full range: {p6:?}"
     );
+
+    // Acceptance check 2 over every target: run all 13 PGwire panels from the JSON at the
+    // last hour and at the full range.
+    let hour = run_every_pg_target(&mut s, now - 60 * MIN_NS, now);
+    let full = run_every_pg_target(&mut s, 0, now);
+    let mut ids: Vec<i64> = hour.keys().copied().collect();
+    ids.sort_unstable();
+    assert_eq!(ids, (1..=13).collect::<Vec<i64>>(), "PGwire panels run at the last hour");
+    assert_eq!(full.len(), 13, "PGwire panels run at the full range");
+
+    // Panels 1 and 5 from the loop agree with the per-panel checks above.
+    assert_eq!(hour[&1].1, vec![vec![Some("100".into())]], "panel 1 (loop), last hour");
+    assert_eq!(full[&1].1, vec![vec![Some("10100".into())]], "panel 1 (loop), full range");
+    assert!((first_f64(&hour[&5].1) - 100.0).abs() < 1e-6, "panel 5 (loop), last hour");
+
+    // Panel 2, Total Traces: 100 one-span error traces in the hour, plus 100 old traces.
+    assert!((first_f64(&hour[&2].1) - 100.0).abs() < 1e-6, "panel 2, last hour: {:?}", hour[&2]);
+    assert!((first_f64(&full[&2].1) - 200.0).abs() < 1e-6, "panel 2, full range: {:?}", full[&2]);
+
+    // Panel 3, Total Token Burn: 100 x (10 + 5) in the hour; 10,000 x (1 + 1) more in total.
+    assert!((first_f64(&hour[&3].1) - 1_500.0).abs() < 1e-6, "panel 3, last hour: {:?}", hour[&3]);
+    assert!((first_f64(&full[&3].1) - 21_500.0).abs() < 1e-6, "panel 3, full range: {:?}", full[&3]);
+
+    // Panel 4, Total LLM Cost: 100 x 0.01 in the hour; 10,000 x 0.001 more in total.
+    assert!((first_f64(&hour[&4].1) - 1.0).abs() < 1e-6, "panel 4, last hour: {:?}", hour[&4]);
+    assert!((first_f64(&full[&4].1) - 11.0).abs() < 1e-6, "panel 4, full range: {:?}", full[&4]);
+
+    // Panel 9, by model: only the recent model in the hour; the old model leads on cost overall.
+    let (c9, r9) = &hour[&9];
+    assert_eq!(r9.len(), 1, "panel 9, last hour: {r9:?}");
+    assert_eq!(cell(c9, &r9[0], "model"), "tra324-recent-model", "panel 9, last hour");
+    assert!((col_sum(c9, r9, "spans") - 100.0).abs() < 1e-6, "panel 9, last hour: {r9:?}");
+    let (c9, r9) = &full[&9];
+    assert_eq!(r9.len(), 2, "panel 9, full range: {r9:?}");
+    assert_eq!(cell(c9, &r9[0], "model"), "tra324-old-model", "panel 9, full range");
+
+    // Panel 10, Top Failing Models & Agents: the 100 error spans, all inside the hour.
+    let (c10, r10) = &hour[&10];
+    assert_eq!(r10.len(), 1, "panel 10, last hour: {r10:?}");
+    assert_eq!(cell(c10, &r10[0], "model"), "tra324-recent-model", "panel 10, last hour");
+    assert_eq!(cell(c10, &r10[0], "agent_name"), "tra324-recent-agent", "panel 10, last hour");
+    assert!((col_sum(c10, r10, "error_spans") - 100.0).abs() < 1e-6, "panel 10, last hour: {r10:?}");
+    let (c10, r10) = &full[&10];
+    assert!((col_sum(c10, r10, "error_spans") - 100.0).abs() < 1e-6, "panel 10, full range: {r10:?}");
+
+    // Panel 11, Top Users (rewritten over spans): only the recent user in the hour.
+    let (c11, r11) = &hour[&11];
+    assert_eq!(r11.len(), 1, "panel 11, last hour: {r11:?}");
+    assert_eq!(cell(c11, &r11[0], "user_id"), "u_recent", "panel 11, last hour");
+    assert!((col_sum(c11, r11, "span_count") - 100.0).abs() < 1e-6, "panel 11, last hour: {r11:?}");
+    assert!((col_sum(c11, r11, "trace_count") - 100.0).abs() < 1e-6, "panel 11, last hour: {r11:?}");
+    let (c11, r11) = &full[&11];
+    assert_eq!(r11.len(), 2, "panel 11, full range: {r11:?}");
+    assert_eq!(cell(c11, &r11[0], "user_id"), "u_old", "panel 11, full range");
+
+    // Panel 13, Slowest Traces (LIMIT 25 by duration): only the recent one-span error traces in
+    // the hour, although each old trace lasts about 9.9 s; over the full range the old traces lead.
+    let (c13, r13) = &hour[&13];
+    assert_eq!(r13.len(), 25, "panel 13, last hour: {r13:?}");
+    for row in r13 {
+        assert_eq!(cell(c13, row, "status"), "ERROR", "panel 13, last hour: {row:?}");
+        assert_eq!(cell(c13, row, "span_count"), "1", "panel 13, last hour: {row:?}");
+    }
+    let (c13, r13) = &full[&13];
+    assert_eq!(r13.len(), 25, "panel 13, full range: {r13:?}");
+    for row in r13 {
+        assert_eq!(cell(c13, row, "status"), "OK", "panel 13, full range: {row:?}");
+        assert_eq!(cell(c13, row, "span_count"), "100", "panel 13, full range: {row:?}");
+    }
 
     pg_write_msg(&mut s, b'X', &[]);
     drop(s);

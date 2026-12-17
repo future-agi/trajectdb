@@ -12,8 +12,9 @@ Concurrently runs:
      (`spans` aggregations + P50/P95/P99, `traces` & `users` & `conversations` rollups,
      `DATE_TRUNC` time buckets, nested JSON attribute filters).
   3. Periodic `FLUSH` + `COMPACT` driver forcing continuous `.tseg` creation & compaction.
-  4. Chaos Monkey injecting brutal `SIGKILL` (`kill -9`) into live shards mid-ingest
-     AND mid-compaction, restarting them from disk, and timing WAL + `.tseg` recovery.
+  4. Chaos Monkey sending `SIGKILL` (`kill -9`) to live, unreplicated shards during ingest,
+     shortly after a compaction request (any overlap is timing dependent), restarting them
+     from disk, and timing WAL + `.tseg` recovery.
   5. RSS memory telemetry sampler + optional Prometheus `/metrics` exporter for 72h K8s runs.
 
 Post-soak Durability & Integrity Assertions:
@@ -23,7 +24,7 @@ Post-soak Durability & Integrity Assertions:
   - Structured JSON soak report written to `--report-path`
 
 Usage:
-  # Fast 30s local CI chaos soak:
+  # Fast 30s local run (no CI workflow runs this harness):
   python3 deploy/chaos/chaos_soak_runner.py --duration-secs 30 --shards 3 --kill-interval-secs 10
 
   # Full 72-hour EKS/GKE cloud soak:
@@ -590,7 +591,7 @@ def main(argv: list[str] | None = None) -> int:
 
         print("=" * 84)
         print(
-            f"TrajectDB v0.7 JEPSEN-STYLE CHAOS & SOAK HARNESS | duration={duration_secs}s "
+            f"TrajectDB v0.7 MULTI-NODE WAL-RECOVERY CHAOS & SOAK HARNESS | duration={duration_secs}s "
             f"| shards={num_shards} | kill_interval={kill_interval}s"
         )
         print(f"Host: {platform.system()}/{platform.machine()} ({os.cpu_count()} CPUs) | WorkDir: {work_dir}")
@@ -735,7 +736,7 @@ def main(argv: list[str] | None = None) -> int:
                 kill_num += 1
                 elapsed = round(time.monotonic() - t_start, 2)
 
-                # Kick off an asynchronous compaction right before SIGKILL so crash lands mid-compaction + mid-ingest!
+                # Request compaction before the restart. Its overlap with writes is timing dependent.
                 def trigger_compact_async(p: int) -> None:
                     try:
                         http_json(p, "POST", "/api/v1/admin/compact", {}, timeout=3.0)

@@ -127,8 +127,10 @@ Verified by `benchmarks/searchbench/verify_10m_duckdb_spot.py` against `otel_log
 ## 4. Verification Artifacts & Reproducibility
 
 - Integration test & 1M cold `ObjectStore` benchmark: `tests/e2e_v113_ctidx_cold_object_store_bench.rs`
-  - Default smoke test: `cargo test --locked --test e2e_v113_ctidx_cold_object_store_bench` (`1 passed; 0 failed`)
-  - Full 1M 92-query cold `ObjectStore` telemetry: `cargo test --release --locked --test suite_storage bench_1m_92_queries_cold_object_store_io -- --ignored --nocapture`. The published run (`1 passed; 0 failed`) asserted only Q01's value and did not read `oracle_1m.json`. The test now fails when its dataset is missing, checks all 92 queries against `oracle_1m.json`, and prints and writes `EXACT_MATCH` (full answer: count/join, group_by), `TOP5_MATCH` (row count + the top-5 rows the oracle stores) and `ROWCOUNT_ONLY` (unordered `LIMIT` queries Q76–Q83) counts. Re-run pending.
+  - Default (non-ignored) tests: `cargo test --locked --test suite_storage e2e_v113_ctidx_cold_object_store_bench`. The file is a module of the `suite_storage` test target, not a test target of its own; the filter runs its non-ignored tests (the cold `ObjectStore` smoke test and the two TRA-70 oracle-verifier tests).
+  - Full 1M 92-query cold `ObjectStore` telemetry: `cargo test --release --locked --test suite_storage bench_1m_92_queries_cold_object_store_io -- --ignored --nocapture`. The published run (`1 passed; 0 failed`) asserted only Q01's value and did not read `oracle_1m.json`. The test now fails when its dataset is missing, checks all 92 queries against `oracle_1m.json`, and prints and writes `EXACT_MATCH` (full answer: count/join, group_by), `TOP5_MATCH` (row count plus, for top_k, the timestamp and service of the first 5 rows, or, for recent, whichever of the first 5 timestamps and services and the last timestamp the oracle stores; the oracle's top_k `row_id` and BM25 values are not compared because the top_k queries select only `Timestamp`, `ServiceName` and `Body`, and rows after the fifth are not in the oracle) and `ROWCOUNT_ONLY` (unordered `LIMIT` queries Q76–Q83) counts. Re-run pending.
+  - The [oracle](oracle_1m.json) supports full comparisons for 41 scalar and 14 grouped results. It provides five timestamp and service pairs per BM25 query and per ordered recent query, plus the last timestamp for each ordered recent query. Q76–Q83 have only expected row counts. The historical timings above predate the independent fixture check below.
+  - Run the verifier regression tests with `python3 -m unittest discover -s benchmarks/searchbench -p 'test_searchbench_oracle.py'`. The default `suite_storage` tests above also run them.
   - Clippy lint verification: `cargo clippy --locked --all-targets -- -D warnings` (0 warnings)
 - Data & JSON reports:
   - `benchmarks/searchbench/v2_post_redteam_1m_uncached.json`
@@ -136,3 +138,31 @@ Verified by `benchmarks/searchbench/verify_10m_duckdb_spot.py` against `otel_log
   - `benchmarks/searchbench/v2_post_redteam_10m_uncached.json`
   - `benchmarks/searchbench/v2_10m_duckdb_spot_check.json`
   - `benchmarks/searchbench/verify_10m_duckdb_spot.py`
+  - `benchmarks/searchbench/compare_cold.py` and `benchmarks/searchbench/compare_fixture.py` (result checks for a fresh 1M capture)
+
+### Local functional check on 2026-12-12
+
+The [1M verification record](verification_1m_2026-12-12.json) covers the first million rows of the public Parquet source. The HTTP server and the cold ObjectStore test used debug engine revision `7830897` with harness revision `11562e8` on a shared ARM64 Mac. Each ran all 92 queries once. HTTP restarted before the round and recorded zero query-cache hits. The ObjectStore test mounted a new read-only database for each query. These checks do not replace the historical timings above.
+
+For each run, the saved oracle supported 55 complete checks, 29 samples and eight shape checks. That harness revision labelled the 37 sampled and shape-only HTTP results `OK` and compared the HTTP capture with the source fixture once (`fixture_comparisons`). The current harness labels those results `TOP5_MATCH` or `ROWCOUNT_ONLY` and does not run the source comparison itself. The separate source comparison found no discrepancies across the 92 queries. It checked projection membership and multiplicity for recent queries, timestamp ordering where requested, and the ranks of all returned BM25 results using independently computed scores rounded to six decimals. SQL does not expose engine scores or source row IDs for direct comparison.
+
+The observed geometric means were 9.19 ms over HTTP, 13.17 ms for cold query execution excluding the mount and 63.68 ms for cold mount plus query. The last value uses the paired durations rounded to hundredths of a millisecond. The arithmetic mean mount time was 37.48 ms.
+
+### Recheck a fresh 1M capture
+
+Use the first 1,000,000 rows of the public [SearchBench Parquet source](https://public-pme.s3.eu-west-3.amazonaws.com/text_bench/part_000.parquet), in source order. The [slice utility](upstream/lib/slice_parquet.py) accepts the source URL, `--rows 1000000` and `--out benchmarks/searchbench/data/otel_logs_1m/part_000.parquet`. The commands below run from the repository root with Python, PyArrow and DuckDB 2.0.1 installed. Use a fresh directory for the raw rows. They contain log bodies.
+
+<!-- illustrative -->
+```sh
+sb=benchmarks/searchbench
+run=$(mktemp -d)
+cargo build --release --locked
+python3 "$sb/run_searchbench.py" --data-dir "$sb/data/trajectdb_v2_diet_1m" \
+  --reuse-data --disable-query-cache --out "$run/http.json"
+TRAJECTDB_SEARCHBENCH_ROWS="$run/rows.jsonl" TRAJECTDB_SEARCHBENCH_REPORT="$run/io.json" \
+  cargo test --release --locked --test suite_storage bench_1m_92_queries_cold_object_store_io -- --ignored --nocapture
+python3 "$sb/compare_cold.py" "$run/rows.jsonl"
+python3 "$sb/compare_fixture.py" "$run/rows.jsonl"
+```
+
+The HTTP harness reserves `EXACT_MATCH` for complete scalar and grouped results. `TOP5_MATCH` and `ROWCOUNT_ONLY` record sampled and row-count checks. It checks every attempt, keeps the first mismatch across tries and rounds, and exits 1 when any query fails against the oracle. `TRAJECTDB_SEARCHBENCH_REPORT` keeps the cold run from overwriting the committed telemetry, and `TRAJECTDB_SEARCHBENCH_ROWS` captures every cold result in a new file. A cold oracle failure stops the run, and `compare_cold.py` then reports the partial capture as incomplete. `compare_cold.py` grades that capture against the saved oracle and allows permutations inside tied BM25 scores and microsecond timestamps. The final command independently evaluates the captured cold results against the public fixture. It reruns all 70 DuckDB references, recomputes proximity and ranks all 21 BM25 result sets by corpus scores rounded to six decimal places. It also checks the projected values at the five reference row IDs per ranked query. The SQL omits engine scores and source row IDs. For the eight ordered recent queries, the timestamps must be the 100 latest at full precision. For the eight unordered recent queries, any 100 qualifying rows are valid, subject to the source multiplicity of each complete tuple.

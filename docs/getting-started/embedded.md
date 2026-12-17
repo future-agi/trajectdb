@@ -20,6 +20,20 @@ holds the bundle lock until close. Older clients may lack this coordination.
 Never open a second writer. After a failed close, preserve
 the reported working directory for recovery.
 
+A native open extracts into a private directory before publishing a complete
+working copy. If extraction stops early, the next open uses the original
+bundle. If a native writer exits without closing, the next open by a native
+or matching Node client replays that working copy and repacks the bundle.
+
+An older client may have left a partial extraction or unsaved writes in a
+directory such as `.agent.tdb.work.123.0`. If opening reports an unverified
+workspace or multiple workspaces, stop all clients and preserve both the
+bundle and each listed directory. Move those directories out of the bundle's
+folder for separate inspection before reopening the bundle. Compare any
+recovered rows with the saved version before choosing which data to keep.
+The [recovery rules](sdks-and-ingestion.md#embedded-mode) list each
+directory name that an open checks.
+
 The persistent native API uses the [native configuration](https://github.com/future-agi/trajectdb/blob/main/src/engine.rs)
 of `SyncMode::EveryN(64)` for the span WAL. Acknowledged writes since the
 last sync can be lost after a crash. The counter is in

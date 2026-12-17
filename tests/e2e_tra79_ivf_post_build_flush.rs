@@ -731,6 +731,66 @@ fn test_tra79_uncovered_cap_directions_rls_and_compaction_preserves_coverage() {
     let rrf_sql = "SELECT span_id, RRF(BM25_SCORE('betaterm'), COSINE_DISTANCE(embedding,[1,0,0,0,0,0,0,0])) AS rrf FROM spans ORDER BY rrf DESC LIMIT 10";
     let got_rrf_admin = db.query(rrf_sql).unwrap();
     assert_eq!(got_rrf_admin.rows.len(), 10);
+    // Admin RRF is answered by the vector top-k snapshot route, which runs before the cost-based
+    // route and caps neither leg, so the scores are an exact RRF (k = 60) over all 500 spans.
+    // The vector leg ranks the 300 uncovered spans 1..=300 in `expected_asc` order (every
+    // covered span is farther away). Only the 10 `betaterm` spans (i = 0, 30, ..., 270) are
+    // BM25 hits. Each is in both legs, so it scores at least 1/70 + 1/360, more than 1/61,
+    // the most a span in only one leg can score. So the 10 rows are exactly the `betaterm` spans,
+    // and the 11th row is the best uncovered span without `betaterm` (score 1/(60 + its vector
+    // rank)), which reaches the rows only through the vector leg. If uncovered segments were
+    // skipped, the `betaterm` spans would score at most 1/61 and covered spans would take rows.
+    let betaterm_ids: HashSet<&str> = post_meta
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| i % 30 == 0)
+        .map(|(_, (id, _, _))| id.as_str())
+        .collect();
+    let got_admin_ids: HashSet<&str> = got_rrf_admin
+        .rows
+        .iter()
+        .filter_map(|r| r[0].as_str())
+        .collect();
+    assert_eq!(
+        got_admin_ids, betaterm_ids,
+        "admin RRF top 10 must be exactly the 10 betaterm spans, got {:?}",
+        got_rrf_admin.rows
+    );
+    for row in &got_rrf_admin.rows {
+        let score = row[1]
+            .as_f64()
+            .unwrap_or_else(|| panic!("admin RRF score must be numeric, got {:?}", row[1]));
+        assert!(
+            score > 1.0 / 61.0 + 1e-9,
+            "betaterm span {:?} must get a vector-leg contribution, RRF score {score}",
+            row[0]
+        );
+    }
+    let best_vector_only_pos = expected_asc
+        .iter()
+        .position(|(_, id)| !betaterm_ids.contains(id))
+        .expect("an uncovered span without betaterm");
+    let best_vector_only = expected_asc[best_vector_only_pos].1;
+    let got_rrf_admin_11 = db.query(&rrf_sql.replace("LIMIT 10", "LIMIT 11")).unwrap();
+    assert_eq!(got_rrf_admin_11.rows.len(), 11);
+    assert_eq!(
+        got_rrf_admin_11.rows[10][0].as_str(),
+        Some(best_vector_only),
+        "admin RRF row 11 must be the best uncovered span without betaterm, got {:?}",
+        got_rrf_admin_11.rows
+    );
+    let vector_only_score = got_rrf_admin_11.rows[10][1].as_f64().unwrap_or_else(|| {
+        panic!(
+            "admin RRF score must be numeric, got {:?}",
+            got_rrf_admin_11.rows[10][1]
+        )
+    });
+    let want_vector_only_score = 1.0 / (60.0 + (best_vector_only_pos + 1) as f64);
+    assert!(
+        (vector_only_score - want_vector_only_score).abs() < 1e-9,
+        "best uncovered span without betaterm must score 1/(60 + its vector rank {}) = {want_vector_only_score}, got {vector_only_score}",
+        best_vector_only_pos + 1
+    );
     let got_rrf_vip = db.query_as_role(rrf_sql, Some("vip_reader")).unwrap();
     assert_eq!(got_rrf_vip.rows.len(), 10);
     assert!(

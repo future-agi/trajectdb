@@ -1,6 +1,8 @@
 # ATQL & AI Trajectory Queries
 
-Agent Trajectory Query Language (ATQL) adds trace comparisons, search and diagnostic statements. Run these examples in order against a disposable loopback server. The shell blocks use `TDB_URL` when set.
+Beyond ANSI PostgreSQL and ClickHouse SQL, TrajectDB natively embeds **Agent Trajectory Query Language (ATQL)** — first-class SQL predicates, rollups, and diagnostic statements engineered for multi-step LLM/AI agents, prompt-cache debugging, full-text + vector retrieval, evaluation & RLVR mining, bi-temporal cognitive memory, voice agents, and embodied robotics.
+
+Run these examples in order against a disposable loopback server. The shell blocks use `TDB_URL` when set.
 
 ### Sample traces
 
@@ -119,7 +121,7 @@ SELECT * FROM prompt_cache_stats ORDER BY cache_bust_count DESC LIMIT 20;
 
 ---
 
-## 3. Full-Text Search, Semantic Vector Search & Structural Trajectory Matching
+## 3. Full-Text Search, Vector Search & Structural Trajectory Matching
 
 TrajectDB integrates **`.tidx` Unicode FST full-text search**, **BM25 inverted indexing**, **SQ8 + 1-bit RaBitQ HNSW vector search**, **Reciprocal Rank Fusion (RRF)**, and a **structural trajectory pattern matcher** directly inside SQL.
 
@@ -129,10 +131,10 @@ TrajectDB integrates **`.tidx` Unicode FST full-text search**, **BM25 inverted i
 | :--- | :--- | :--- | :--- |
 | **`SEARCH_TEXT`** (`TEXT_SEARCH`) | `WHERE SEARCH_TEXT('needle')` | `.tidx` Unicode case-folded FST | Fast exact/substring search across prompts, completions, tool args/results, errors, and attributes (skips zero-hit segments with zero `.tseg`/Merkle reads). |
 | **`ANY_ATTR_CONTAINS`** (`SEARCH_ALL_ATTRS`) | `WHERE ANY_ATTR_CONTAINS('needle')` | `attr_trigram_bloom` + `.tidx` FST | Cross-attribute search across all keys and values inside `attributes`. |
-| **`MATCHES`** | `WHERE MATCHES '429 rate limit -cached error.code=429'` | Okapi BM25 inverted index | Token membership with negation (`-term`) and JSON path filters (`key=val`). Stateless readers evaluate the live, deduplicated spans from the manifest. |
-| **`SIMILAR_TO`** | `WHERE SIMILAR_TO 'postgres auth timeout' TOP 20` | HNSW vector index (SQ8 + RaBitQ) | Semantic nearest-neighbor span/trace retrieval (`TOP k` defaults to `20`, max `10000`). Stateless readers compute cosine similarity on the live remote rows and keep the top k candidates. |
-| **`cosineDistance`** | `ORDER BY cosineDistance(embedding, [0.12, -0.44, 0.89, 0.03])` | Vectorized dot-product | Exact cosine distance ($1 - \cos\theta$) over custom `Vector(N)` / `Array(Float64)` columns. |
-| **`HYBRID SEARCH`** | `HYBRID SEARCH '<query>' [LIMIT N];` | BM25 + HNSW RRF (`k=60`) | Combined lexical + semantic search returning `(trace_id, span_id, rrf_score, bm25_rank, vec_rank, preview)`. |
+| **`MATCHES`** | `WHERE MATCHES '429 rate limit -cached error.code=429'` | Okapi BM25 inverted index | Full-text query supporting boolean negation (`-term`) and JSON path filters (`key=val`). In `WHERE` it is a token-membership filter; rank matches with `ORDER BY BM25_SCORE('...')`. Stateless readers evaluate the live, deduplicated spans from the manifest. |
+| **`SIMILAR_TO`** | `WHERE SIMILAR_TO 'postgres auth timeout' TOP 20` | Exact cosine distance over explicit span embeddings or on-demand text sketches | Selects the nearest eligible spans or traces after row policies and independent `AND` filters (`TOP k` defaults to `20`, max `10000`); see [candidate selection](#similar-to). Stateless readers compute cosine similarity on the live remote rows and keep the top k candidates. |
+| **`cosineDistance`** | `ORDER BY cosineDistance(embedding, [0.1, ...])` | Vectorized dot-product | Exact cosine distance ($1 - \cos\theta$) over custom `Vector(N)` / `Array(Float64)` columns. |
+| **`HYBRID SEARCH`** | `HYBRID SEARCH '<query>' [LIMIT N];` | BM25 + HNSW RRF (`k=60`) | Admin only. Lexical BM25 combined with a hash-sketch vector of the query text (no language model) returning `(trace_id, span_id, rrf_score, bm25_rank, vec_rank, preview)`. See the [search limits](../guides/vector-and-hybrid-search.md#limits). |
 | **`TRAJECTORY`** | `WHERE TRAJECTORY 'TOOL(bash, ERROR) >> TOOL(bash){>=3}'` | Structural sequence matcher | Matches multi-step agent execution patterns: `->` (immediate next step), `>>` (eventual follower), `{>=k}` / `{==k}` (repeat counts). |
 
 ### `MATCHES` and BM25 query operands
@@ -144,7 +146,23 @@ TrajectDB integrates **`.tidx` Unicode FST full-text search**, **BM25 inverted i
 - `-word` excludes spans containing all of the operand's tokens, so `-gpt-4o` excludes spans with both `gpt` and `4o`.
 - `word*` is a prefix: every word before the last must be present exactly and the last is prefix-matched against whole identifiers, so `gpt-4*` matches `gpt-4o`, `rate_lim*` matches `rate_limit` and `StripeCard*` matches `StripeCardError`.
 - `-word*` excludes spans that hold the exact words before the last and a word starting with the last, so `-time*` also excludes `timeout`.
-- An operand with nothing to match (a bare `-`, `*` or `-*`, or one made only of punctuation such as `-!!`) is rejected with an `Invalid argument` error instead of being ignored.
+- An operand with nothing to match (a bare `-`, `*` or `-*`, or one made only of punctuation such as `!!!` or `-!!`) is rejected with an `Invalid argument` error instead of being ignored.
+
+### `SIMILAR_TO` candidate selection and sketches {#similar-to}
+
+`SIMILAR_TO` on spans, traces and named experiment tables ranks the rows that pass row policies and independent `AND` filters. Other sources, including conversations, users and custom tables, still take the in-memory vector index's top `k` hits before applying filters and row policies.
+
+On spans, traces and named experiment tables, each `SIMILAR_TO` ranks separately. An `AND` condition narrows its candidates if that condition can be evaluated without another `SIMILAR_TO`. For example, in `SIMILAR_TO 'a' TOP 5 AND (project_id = 'p' OR SIMILAR_TO 'b' TOP 2)`, the project test does not restrict the first ranking. Ranking runs after joins and `SAMPLE` have selected their input rows. The full `WHERE` expression is applied to the resulting memberships before `ORDER BY` and `LIMIT`.
+
+On spans, `TOP` counts distinct `(trace_id, span_id)` keys. Duplicate rows for a selected key can still appear in the result. On traces, each trace counts once, using its closest visible span. Ranked trace rows expose referenced promoted attributes such as `project_id` from the merged span attributes. In a scatter query each shard selects its own `TOP` set, so the combined result can contain more than `k` keys. Ranking identifies a span by its trace and span IDs, so spans in different projects that share both IDs count as one key. Projects sharing the same pair should assign distinct IDs.
+
+A span with an explicit embedding is ranked by that embedding. An embedding whose length differs from the index dimension is not ranked and is not replaced by a sketch. When [`auto_sketch_embeddings`](../reference/configuration.md) is on (the default), a span with no explicit embedding is ranked by a sketch of its text if it is an LLM, tool, agent or guardrail span or has error status, and it also has a status message, prompt, output, tool arguments or tool result.
+
+Sketches use at most 2 KiB per field and 4 KiB of field data per span. Inline fields are truncated. The sketch omits offloaded output, tool arguments, tool results and the final serialized prompt message when that blob exceeds 2 KiB, and does not read it. A span with no remaining text has no sketch. Each offloaded field the sketch does read is charged to the query memory budget before the read. An unreadable sketch input skips the candidate and increments `trajectdb_sketch_input_errors_total`. Index rebuilds instead check the size of the whole offloaded prompt chain and can keep other fields if one read fails. A query memory limit, deadline or cancellation still stops the query. Payloads required by a filter or projection follow normal read-error handling.
+
+On a plain span scan with a required `SIMILAR_TO` condition and metadata-only filters, the executor fetches output payloads only for the selected keys, also under read-time last-write-wins. Queries with payload filters, `BM25_SCORE` calls, joins, `ARRAY JOIN`, sampling, correlated subqueries, column renaming, row policies that only the row path can evaluate, or rankings only under `OR` or `NOT` can still fetch and charge payloads for every candidate before ranking.
+
+The columnar span path keeps the vectors it reads or sketches for eligible segment and memtable rows in a separate 64 MiB process-wide cache (up to 1,024 dimensions) and reuses them across filters and query texts. It does not cache membership or bypass row policies. Because ranking can read payloads, the SQL query governor assigns `SIMILAR_TO` to its heavy lane.
 
 ### Examples
 
@@ -158,10 +176,10 @@ WHERE project_id = 'acme_prod'
 ORDER BY start_ns DESC
 LIMIT 25;
 
--- 2. Hybrid BM25 + HNSW semantic search (Reciprocal Rank Fusion)
+-- 2. Hybrid lexical BM25 + hash-sketch vector search (Reciprocal Rank Fusion)
 HYBRID SEARCH 'rate limit retry storm on checkout webhook' LIMIT 10;
 
--- 3. Combine BM25, HNSW semantic similarity, and structural retry-loop detection in SQL
+-- 3. Find similar traces within a project and a structural retry pattern
 SELECT trace_id, agent_name, span_count, cost_usd, error_count
 FROM traces
 WHERE project_id = 'acme_prod'
@@ -287,7 +305,7 @@ MINE GRPO GROUPS MIN_STD 0.15;
 
 ### Exporting Clean SFT / DPO / GRPO Training Datasets
 
-Check the joined rows before export. For JSONL append `FORMAT JSONEachRow` when sending the statement to ClickHouse HTTP `POST /`. Omit the suffix on the JSON API.
+Use SQL joins with `FORMAT JSONEachRow` (over ClickHouse HTTP `POST /`) or `POST /api/v1/export/parquet` to stream training-ready JSONL/Parquet directly to your training cluster. Check the joined rows before export. Append the `FORMAT JSONEachRow` suffix only on ClickHouse HTTP; omit it on the JSON API, as in the example below.
 
 <!-- test -->
 ```sql
@@ -338,7 +356,7 @@ LIMIT 20;
 
 ### Voice Agent Diagnostics (`ANALYZE VOICE`)
 
-The session owns `pipeline_arch`. Join it to `voice_turns` by `session_id` to group turn latency and interruptions by pipeline.
+Analyzes turn-by-turn voice-to-voice latency waterfall (`VAD/EOU -> STT -> LLM TTFT -> TTS TTFB`), barge-in rate, dead air, MOS score, and audio anomalies. The session owns `pipeline_arch`. Join it to `voice_turns` by `session_id` to group turn latency and interruptions by pipeline.
 
 <!-- test -->
 ```bash
@@ -372,7 +390,7 @@ LIMIT 20;
 
 ### Embodied Robotics Telemetry & LeRobot Export (`EXPORT LEROBOT`)
 
-The HTTP frame field below maps to the SQL boolean `sensor_frames.safety_interlock`. The sample contains one synthetic stop, so the query should report one.
+Query high-frequency kinematics (`sensor_frames`) and export episodes directly to LeRobot / RLDS v3 format. The HTTP frame field below maps to the SQL boolean `sensor_frames.safety_interlock`. The sample contains one synthetic stop, so the query should report one.
 
 <!-- test -->
 ```bash
@@ -401,6 +419,56 @@ LIMIT 20;
 EXPORT LEROBOT 'droid_ep_42';
 ```
 
+### Replaying a Checkpoint onto a CoW Data Branch (`BRANCH`)
+
+`REPLAY` returns both `checkpoint.trace_id` (the source trace ID) and `suggested_fork_trace_id` (a fresh trace ID for creating a separate trace on `main`). When you instead create a Copy-on-Write branch (`POST /api/v1/branches`, returning `branch_id` and `name`), you can write an alternate turn directly onto that branch while keeping the original `trace_id` intact—`main` stays untouched until merge:
+
+- **HTTP branch ingest:** `POST /api/v1/branches/<branch>/spans` (or `?branch=<branch>`, `X-TrajectDB-Branch: <branch>`, or `"branch": "<branch>"` in `/api/v1/spans` / `/api/v1/spans/batch` / `/v1/traces`).
+- **SQL branch write/read:** `INSERT INTO spans BRANCH '<branch>' (...) VALUES (...)` and `SELECT ... FROM spans BRANCH '<branch>'`.
+- **MCP:** `manage_branch` actions `write_spans` and `spans`.
+
+<!-- test -->
+```bash
+url="${TDB_URL:-http://127.0.0.1:4318}"
+curl -fsS "$url/api/v1/spans/batch" -H "Content-Type: application/json" -d '{
+  "spans": [
+    {"trace_id":"5a00112233445566778899aabbccddee","span_id":"0000000000000001","project_id":"acme_prod","name":"step_1","kind":"LLM","step_index":1,"start_ns":1700100001000,"end_ns":1700100002000,"status":"OK","output_text":"step 1"},
+    {"trace_id":"5a00112233445566778899aabbccddee","span_id":"0000000000000002","project_id":"acme_prod","name":"step_2","kind":"TOOL","tool_name":"lookup","step_index":2,"start_ns":1700100003000,"end_ns":1700100004000,"status":"OK"},
+    {"trace_id":"5a00112233445566778899aabbccddee","span_id":"0000000000000003","project_id":"acme_prod","name":"step_3","kind":"LLM","step_index":3,"start_ns":1700100005000,"end_ns":1700100006000,"status":"OK","output_text":"checkpoint 3"},
+    {"trace_id":"5a00112233445566778899aabbccddee","span_id":"0000000000000004","project_id":"acme_prod","name":"step_4","kind":"LLM","step_index":4,"start_ns":1700100007000,"end_ns":1700100008000,"status":"OK","output_text":"original step 4"},
+    {"trace_id":"5a00112233445566778899aabbccddee","span_id":"0000000000000005","project_id":"acme_prod","name":"step_5","kind":"LLM","step_index":5,"start_ns":1700100009000,"end_ns":1700100010000,"status":"OK","output_text":"original step 5"}
+  ]
+}'
+curl -fsS -X POST "$url/api/v1/replay/5a00112233445566778899aabbccddee/3" >/dev/null
+curl -fsS "$url/api/v1/branches" -H "Content-Type: application/json" -d '{"name":"alt","parent":"main"}' >/dev/null
+curl -fsS "$url/api/v1/branches/alt/spans" -H "Content-Type: application/json" -d '{
+  "spans":[{"trace_id":"5a00112233445566778899aabbccddee","span_id":"0000000000000004","project_id":"acme_prod","name":"step_4","kind":"LLM","step_index":4,"start_ns":1700100007000,"end_ns":1700100008000,"status":"OK","output_text":"alternate step 4 on alt","forked_from_trace":"5a00112233445566778899aabbccddee","forked_from_step":3}]
+}' >/dev/null
+curl -fsS "$url/api/v1/branches/diff" -H "Content-Type: application/json" -d '{"base":"main","target":"alt"}' | grep -q '"modified_spans":1'
+```
+
+<!-- test -->
+```sql
+-- Main stays unchanged before merge; branch alt sees alternate step 4
+-- expect [{"output_text":"original step 4"}]
+SELECT output_text FROM spans WHERE trace_id = '5a00112233445566778899aabbccddee' AND step_index = 4;
+
+-- expect [{"output_text":"alternate step 4 on alt"}]
+SELECT output_text FROM spans BRANCH 'alt' WHERE trace_id = '5a00112233445566778899aabbccddee' AND step_index = 4;
+
+-- Write directly via SQL onto branch alt
+INSERT INTO spans BRANCH 'alt' (trace_id, span_id, name, kind, model, output_text, step_index, status)
+VALUES ('5a00112233445566778899aabbccddee', '000000000000004b', 'step_4b', 'LLM', 'sample', 'alt branch follow-up', 4, 'OK');
+```
+
+<!-- test -->
+```bash
+url="${TDB_URL:-http://127.0.0.1:4318}"
+curl -fsS "$url/api/v1/branches/merge" -H "Content-Type: application/json" \
+  -d '{"source":"alt","target":"main","policy":"source_wins"}' | grep -q '"spans_merged":2'
+curl -fsS "$url/api/v1/traces/5a00112233445566778899aabbccddee/spans" | grep -q "alternate step 4 on alt"
+```
+
 ---
 
 ## Limits
@@ -417,5 +485,5 @@ The voice-turn relation does not expose a pipeline architecture. Join to `voice_
 - [Scalar Functions Reference](functions-scalar.md)
 - [Aggregate & Window Functions Reference](functions-aggregate.md)
 - [Built-in Tables Reference](../reference/built-in-tables.md)
-- [Search & Indexing Architecture](../guides/vector-and-hybrid-search.md)
+- [Search & Indexing Architecture](../SEARCH_AND_INDEXING.md)
 - [ATQL Quick Overview](../ATQL_REFERENCE.md)

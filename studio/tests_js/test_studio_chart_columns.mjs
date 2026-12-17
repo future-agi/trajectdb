@@ -1,5 +1,6 @@
 #!/usr/bin/env node
-// Browser regression test for Studio Chart X/Y column-name binding (TRA-356).
+// Browser regression test for Studio Chart X/Y column-name binding and for leaving NULL Y values out
+// of the chart (TRA-356).
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
@@ -19,6 +20,8 @@ if (!findChrome()) {
   process.exit(0);
 }
 
+const BIG = "9007199254740993"; // 2^53 + 1, Number() gives 9007199254740992
+
 const freePort = () =>
   new Promise((resolve) => {
     const s = net.createServer();
@@ -36,6 +39,34 @@ const mockUp = http.createServer((req, res) => {
     if (req.url === "/health") return res.end(JSON.stringify({ status: "ok" }));
     const { sql = "" } = JSON.parse(body || "{}");
     if (/system\./i.test(sql)) return res.end(JSON.stringify({ columns: [], rows: [], row_count: 0 }));
+    // Matched before /region, 72 AS latency_ms/, which this query also contains.
+    if (/UNION ALL SELECT 'south', NULL/.test(sql)) {
+      return res.end(
+        JSON.stringify({
+          columns: ["region", "latency_ms"],
+          rows: [
+            { region: "north", latency_ms: 72 },
+            { region: "south", latency_ms: null },
+          ],
+          row_count: 2,
+        }),
+      );
+    }
+    if (/NULL AS region, 5 AS latency_ms/.test(sql)) {
+      return res.end(
+        JSON.stringify({
+          columns: ["region", "latency_ms"],
+          rows: [{ region: null, latency_ms: 5 }],
+          row_count: 1,
+        }),
+      );
+    }
+    if (/AS big_calls/.test(sql)) {
+      // Written by hand: JSON.stringify cannot emit an integer above 2^53.
+      return res.end(
+        `{"columns":["region","big_calls"],"rows":[{"region":"north","big_calls":${BIG}}],"row_count":1}`,
+      );
+    }
     if (/72 AS latency_ms, 'x' AS tag/.test(sql)) {
       return res.end(
         JSON.stringify({
@@ -157,6 +188,25 @@ try {
   info = await chartInfo();
   assert.equal(info.yLabel, "latency_ms");
   assert.ok(info.title.endsWith(": 72"), `Check 3: expected value 72, got ${info.title}`);
+
+  // Check 4: a NULL Y value leaves its row out of the chart instead of drawing it as 0.
+  await runSql("SELECT 'north' AS region, 72 AS latency_ms UNION ALL SELECT 'south', NULL");
+  info = await chartInfo();
+  assert.equal(info.yLabel, "latency_ms");
+  assert.equal(await page.eval(`document.querySelectorAll('#res-main svg rect title').length`), 1);
+  assert.equal(info.title, "north: 72", `Check 4: expected north: 72, got ${info.title}`);
+
+  // Check 4b: a NULL X value is labelled NULL, not with the row number.
+  await runSql("SELECT NULL AS region, 5 AS latency_ms");
+  info = await chartInfo();
+  assert.equal(info.xLabel, "region");
+  assert.equal(info.title, "NULL: 5", `Check 4b: expected NULL: 5, got ${info.title}`);
+
+  // Check 4c: a BigInt Y column above 2^53 stays chartable and its bar keeps every digit.
+  await runSql(`SELECT 'north' AS region, ${BIG} AS big_calls`);
+  info = await chartInfo();
+  assert.equal(info.yLabel, "big_calls");
+  assert.equal(info.title, `north: ${BIG}`, `Check 4c: expected north: ${BIG}, got ${info.title}`);
 
   // Check 2: fresh page, set X = latency_ms, then run qC (latency_ms absent) -> X falls back to region ('north').
   await loadFresh();

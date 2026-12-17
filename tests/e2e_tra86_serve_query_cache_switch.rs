@@ -67,12 +67,18 @@ impl Drop for ChildGuard {
     }
 }
 
-fn run_cache_probe(disable_cache: bool) -> u64 {
+/// Serve flags that `benchmarks/tpch/run_tpch.py` passes besides `--disable-query-cache`.
+const TPCH_SERVE_ARGS: &[&str] = &["--wal-fsync-every", "0"];
+/// Serve flags that `benchmarks/clickbench/run_clickbench.py` passes besides `--disable-query-cache`.
+const CLICKBENCH_SERVE_ARGS: &[&str] = &["--wal-fsync-every", "0", "--compression-profile", "balanced"];
+
+fn run_cache_probe(disable_cache: bool, serve_args: &[&str]) -> u64 {
     let bin = env!("CARGO_BIN_EXE_trajectdb");
     let port = free_port();
     let data_dir = std::env::temp_dir().join(format!(
-        "tra86_serve_{}_{}_{}",
+        "tra86_serve_{}_{}_{}_{}",
         disable_cache,
+        serve_args.len(),
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -87,8 +93,7 @@ fn run_cache_probe(disable_cache: bool) -> u64 {
         .arg(&data_dir)
         .arg("--bind")
         .arg(format!("127.0.0.1:{port}"))
-        .arg("--wal-fsync-every")
-        .arg("0")
+        .args(serve_args)
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     if disable_cache {
@@ -136,10 +141,59 @@ fn run_cache_probe(disable_cache: bool) -> u64 {
 #[test]
 fn tra86_serve_disable_query_cache_keeps_hits_at_zero() {
     // Positive control: default `serve` caches repeated SELECT and increments hits by 1.
-    let delta_default = run_cache_probe(false);
+    let delta_default = run_cache_probe(false, TPCH_SERVE_ARGS);
     assert_eq!(delta_default, 1, "expected default serve to hit query cache once");
 
     // Fix verification: `--disable-query-cache` keeps hits delta == 0.
-    let delta_disabled = run_cache_probe(true);
+    let delta_disabled = run_cache_probe(true, TPCH_SERVE_ARGS);
     assert_eq!(delta_disabled, 0, "expected --disable-query-cache to keep cache hits at 0");
+}
+
+#[test]
+fn tra86_clickbench_serve_args_disable_query_cache_keeps_hits_at_zero() {
+    // Same probe with the ClickBench harness serve args (`--compression-profile balanced`).
+    let delta_default = run_cache_probe(false, CLICKBENCH_SERVE_ARGS);
+    assert_eq!(
+        delta_default, 1,
+        "expected serve with the ClickBench args to hit query cache once"
+    );
+    let delta_disabled = run_cache_probe(true, CLICKBENCH_SERVE_ARGS);
+    assert_eq!(
+        delta_disabled, 0,
+        "expected --disable-query-cache with the ClickBench args to keep cache hits at 0"
+    );
+}
+
+#[test]
+fn tra86_harnesses_pass_the_switch_and_check_the_hit_counter() {
+    // CI does not run the Python harnesses. This source check keeps the serve flags probed
+    // above, the switch and the post-sweep counter check in each harness. It does not run
+    // either harness.
+    let root = env!("CARGO_MANIFEST_DIR");
+    for (path, serve_args) in [
+        ("benchmarks/clickbench/run_clickbench.py", CLICKBENCH_SERVE_ARGS),
+        ("benchmarks/tpch/run_tpch.py", TPCH_SERVE_ARGS),
+    ] {
+        let src = std::fs::read_to_string(format!("{root}/{path}"))
+            .unwrap_or_else(|e| panic!("read {path}: {e}"));
+        let flags = serve_args
+            .iter()
+            .copied()
+            .filter(|arg| arg.starts_with("--"))
+            .chain(["--disable-query-cache"]);
+        for flag in flags {
+            assert!(
+                src.contains(&format!("\"{flag}\",")),
+                "{path} no longer passes serve flag {flag}"
+            );
+        }
+        for needle in [
+            "cache_hits_before = fetch_query_cache_hits(base_url)",
+            "cache_hits_after = fetch_query_cache_hits(base_url)",
+            "if cache_hits_delta > 0:",
+            "\"query_cache_hits_delta\": cache_hits_delta,",
+        ] {
+            assert!(src.contains(needle), "{path} lost its query-cache check: {needle}");
+        }
+    }
 }

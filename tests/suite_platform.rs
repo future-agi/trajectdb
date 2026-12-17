@@ -1,17 +1,29 @@
 //! Consolidated integration test harness: HTTP, gRPC, OTLP, Flight, SDK, CLI, and platform suites.
 
+#[path = "support/postgres.rs"]
+mod postgres_fixture;
+
 #[path = "adversarial_fuzz.rs"]
 mod adversarial_fuzz;
 #[path = "concurrency_stress.rs"]
 mod concurrency_stress;
+#[cfg(unix)]
+#[path = "e2e_http_scale_admission.rs"]
+mod e2e_http_scale_admission;
+#[path = "e2e_branch_writes_lake_refresh_retention.rs"]
+mod e2e_branch_writes_lake_refresh_retention;
 #[path = "e2e_tra04_stream_consumers.rs"]
 mod e2e_tra04_stream_consumers;
 #[path = "e2e_tra111_health_listener_concurrency.rs"]
 mod e2e_tra111_health_listener_concurrency;
+#[path = "e2e_tra124_cluster_bench_docs.rs"]
+mod e2e_tra124_cluster_bench_docs;
 #[path = "e2e_tra13_identity_consumers.rs"]
 mod e2e_tra13_identity_consumers;
 #[path = "e2e_tra151_count_distinct_exact.rs"]
 mod e2e_tra151_count_distinct_exact;
+#[path = "e2e_tra152_video_store_docs.rs"]
+mod e2e_tra152_video_store_docs;
 #[path = "e2e_tra163_native_tcp_variant_utf8_cast.rs"]
 mod e2e_tra163_native_tcp_variant_utf8_cast;
 #[path = "e2e_tra167_tidx_binding_and_fuzzy_suggest.rs"]
@@ -29,6 +41,9 @@ mod e2e_tra172_native_tcp_insert_formats;
 #[cfg(feature = "full")]
 #[path = "e2e_tra173_175_docs_ci.rs"]
 mod e2e_tra173_175_docs_ci;
+#[cfg(unix)]
+#[path = "e2e_tra176_wasm_budget_gate.rs"]
+mod e2e_tra176_wasm_budget_gate;
 #[path = "e2e_tra181_dml_subqueries.rs"]
 mod e2e_tra181_dml_subqueries;
 #[path = "e2e_tra182_extract_greedy_captures.rs"]
@@ -49,6 +64,8 @@ mod e2e_tra200_append_entries_size_cap;
 mod e2e_tra212_duplicate_columns_http_cli;
 #[path = "e2e_tra213_demo_args.rs"]
 mod e2e_tra213_demo_args;
+#[path = "e2e_ome2264_subcommand_help.rs"]
+mod e2e_ome2264_subcommand_help;
 #[path = "e2e_tra219_write_deadline.rs"]
 mod e2e_tra219_write_deadline;
 #[path = "e2e_tra222_rate_limit_principals.rs"]
@@ -65,6 +82,8 @@ mod e2e_tra234_quantile_exact_ch;
 mod e2e_tra235_datediff;
 #[path = "e2e_tra239_rrf.rs"]
 mod e2e_tra239_rrf;
+#[path = "e2e_tra24_brand_asset_figures.rs"]
+mod e2e_tra24_brand_asset_figures;
 #[path = "e2e_tra264_with_rollup.rs"]
 mod e2e_tra264_with_rollup;
 #[path = "e2e_tra265_setop_precedence.rs"]
@@ -83,6 +102,9 @@ mod e2e_tra273_iceberg_types;
 mod e2e_tra289_array_attr_paths;
 #[path = "e2e_tra290_dynamic_defaults.rs"]
 mod e2e_tra290_dynamic_defaults;
+#[cfg(feature = "full")]
+#[path = "e2e_tra2_searchbench_scorecards.rs"]
+mod e2e_tra2_searchbench_scorecards;
 #[cfg(unix)]
 #[path = "e2e_tra303_bundle_limit.rs"]
 mod e2e_tra303_bundle_limit;
@@ -126,6 +148,8 @@ mod e2e_tra365_stream_cursor;
 mod e2e_tra371_raft_plain_control_bind;
 #[path = "e2e_tra36_native_tcp_column_types.rs"]
 mod e2e_tra36_native_tcp_column_types;
+#[path = "e2e_tra3_clickbench_scorecard.rs"]
+mod e2e_tra3_clickbench_scorecard;
 #[path = "e2e_tra46_default_deny_table_acl.rs"]
 mod e2e_tra46_default_deny_table_acl;
 #[path = "e2e_tra49_float_to_text.rs"]
@@ -152,12 +176,16 @@ mod e2e_tra66_live_rebalance;
 mod e2e_tra80_tseg_crc32c;
 #[path = "e2e_tra81_upper_tidx_pruning.rs"]
 mod e2e_tra81_upper_tidx_pruning;
+#[path = "e2e_tra82_cohere_scorecard.rs"]
+mod e2e_tra82_cohere_scorecard;
 #[path = "e2e_tra83_min_max_int64.rs"]
 mod e2e_tra83_min_max_int64;
 #[path = "e2e_tra84_exact_quantiles.rs"]
 mod e2e_tra84_exact_quantiles;
 #[path = "e2e_tra87_3vl_and_falsy.rs"]
 mod e2e_tra87_3vl_and_falsy;
+#[path = "e2e_tra87_interval_aggregates.rs"]
+mod e2e_tra87_interval_aggregates;
 #[path = "e2e_tra95_live_pg_v2_suite.rs"]
 mod e2e_tra95_live_pg_v2_suite;
 #[path = "e2e_tra_datasets.rs"]
@@ -263,14 +291,22 @@ mod table_write_grants;
 mod tra103_live_pg_gate;
 #[path = "tra105_suite_names.rs"]
 mod tra105_suite_names;
+#[path = "tra107_fuzz_matrix_check.rs"]
+mod tra107_fuzz_matrix_check;
+#[path = "tra109_ghcr_owner_lint.rs"]
+mod tra109_ghcr_owner_lint;
 #[path = "tra120_media_track_create_oracle.rs"]
 mod tra120_media_track_create_oracle;
+#[path = "tra143_metric_badge_writers.rs"]
+mod tra143_metric_badge_writers;
 #[path = "tra153_kdf_hardening.rs"]
 mod tra153_kdf_hardening;
 #[path = "tra157_crypto_hardening.rs"]
 mod tra157_crypto_hardening;
 #[path = "tra160_media_size_caps.rs"]
 mod tra160_media_size_caps;
+#[path = "tra178_412_bench_table_checks.rs"]
+mod tra178_412_bench_table_checks;
 #[path = "tra191_typed_rows.rs"]
 mod tra191_typed_rows;
 #[path = "tra209_federated_read.rs"]

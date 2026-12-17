@@ -1359,6 +1359,289 @@ fn rt_p1_ct_agg_having_and_q17_nan_semantics() {
     assert_rows_parity(&fast_neq.rows, &ref_neq.rows, "q17_min_nan_neq_parity");
 }
 
+/// `REGEXP_REPLACE` GROUP BY keys must stay on the columnar path before and after `flush_table`
+/// for `\N`, `$N` and `${N}` references to groups 0, 1, 2 and 9 and for an unanchored match
+/// (`TRA-67`), and must give the exact expected keys and counts.
+#[test]
+fn regexp_replace_group_keys_before_and_after_flush() -> trajectdb::error::Result<()> {
+    let tmp = TempDir::new("regexp_replace_group_keys");
+    let mut cfg = DbConfig::new(&tmp.0);
+    // The same SQL runs before and after the flush; a cached result would skip the segment path.
+    cfg.enable_query_cache = false;
+    let db = TrajectDb::open(cfg)?;
+    db.query(
+        "CREATE TABLE rr (id Int64, Referer Nullable(String)) ENGINE = MergeTree() ORDER BY id",
+    )?;
+    db.custom_tables().insert_ndjson(
+        "rr",
+        br#"{"id":1,"Referer":"https://www.example.com/a"}
+{"id":2,"Referer":"https://example.com/b"}
+{"id":3,"Referer":"http://www.x.org/c"}
+"#,
+    )?;
+
+    let row = |key: &str, count| vec![JsonValue::String(key.into()), JsonValue::Int(count)];
+    let hosts: &[Vec<JsonValue>] = &[
+        row("example.com", 1),
+        row("www.example.com", 1),
+        row("www.x.org", 1),
+    ];
+    let domains: &[Vec<JsonValue>] = &[row("example.com", 2), row("x.org", 1)];
+    let originals: &[Vec<JsonValue>] = &[
+        row("http://www.x.org/c", 1),
+        row("https://example.com/b", 1),
+        row("https://www.example.com/a", 1),
+    ];
+    let urls: &[Vec<JsonValue>] = &[
+        row("http://x.org/c", 1),
+        row("https://example.com/a", 1),
+        row("https://example.com/b", 1),
+    ];
+    let q28 = r"^https?://(?:www\.)?([^/]+)/.*$";
+    let two_groups = r"^(https?)://([^/]+)/.*$";
+    let nine_groups = r"^(h)(t)(t)(p)(s?)(:)(/)(/)([^/]+)/.*$";
+    let cases = [
+        (two_groups, r"\2", hosts),
+        (two_groups, "$2", hosts),
+        (two_groups, "${2}", hosts),
+        (q28, "${1}", domains),
+        (r"^https?://(?:www\.)?([^/]+)/.*", r"\1", domains),
+        (r"^(?:https?)://(?:www\.)?([^/]+)/.*$", r"\1", domains),
+        (nine_groups, r"\9", hosts),
+        (nine_groups, "$9", hosts),
+        (nine_groups, "${9}", hosts),
+        (two_groups, r"\0", originals),
+        (two_groups, "$0", originals),
+        (two_groups, "${0}", originals),
+        // An unanchored match must preserve both the scheme and the path.
+        (r"(://)(?:www\.)?([^/]+)(/)", r"\1${2}$3", urls),
+        (q28, r"\1", domains),
+        (q28, "$1", domains),
+    ];
+    let direct_count = |pattern: &str, replacement: &str| {
+        db.custom_tables().aggregate_columnar_fast_keys_topk(
+            "rr",
+            true,
+            &[],
+            &[CustomGroupKey::RegexpReplace {
+                col: "Referer".into(),
+                pattern: pattern.into(),
+                replacement: replacement.into(),
+            }],
+            &[CustomFastAgg::CountStar],
+            None,
+        )
+    };
+    for flushed in [false, true] {
+        if flushed {
+            db.custom_tables().flush_table("rr")?;
+        }
+        assert_eq!(list_ctsegs_sorted(&tmp.0, "rr").len(), usize::from(flushed));
+        for (pattern, replacement, expected) in cases {
+            let sql = format!(
+                "SELECT REGEXP_REPLACE(Referer, '{pattern}', '{replacement}') AS k, \
+                 COUNT(*) AS c FROM rr GROUP BY k ORDER BY k"
+            );
+            assert_eq!(db.query(&sql)?.rows.as_slice(), expected, "{sql}, flushed={flushed}");
+
+            // Every compilable literal pattern has a columnar evaluator; none may fall back.
+            let Some(mut groups) = direct_count(pattern, replacement)? else {
+                panic!("{sql}: no columnar result, flushed={flushed}");
+            };
+            groups.sort_by(|(a, _), (b, _)| a[0].as_str().cmp(&b[0].as_str()));
+            assert_eq!(groups.len(), expected.len(), "{sql}, flushed={flushed}");
+            for ((key, counts), want) in groups.iter().zip(expected) {
+                assert_eq!(key.as_slice(), &want[..1], "{sql}, flushed={flushed}");
+                assert_eq!(counts.as_slice(), &want[1..], "{sql}, flushed={flushed}");
+            }
+        }
+        // Empty and invalid patterns are declined, so the row evaluator handles them.
+        for pattern in ["", "("] {
+            assert!(
+                direct_count(pattern, r"\1")?.is_none(),
+                "pattern {pattern:?} must decline, flushed={flushed}"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// A `REGEXP_REPLACE` result as a map key (`None` for SQL NULL).
+fn regexp_key(v: &JsonValue) -> Option<String> {
+    match v {
+        JsonValue::String(s) => Some(s.clone()),
+        JsonValue::Null => None,
+        other => panic!("unexpected REGEXP_REPLACE result {other:?}"),
+    }
+}
+
+/// The columnar `REGEXP_REPLACE` group key must group rows exactly as the row evaluator does: on
+/// memtable rows, on dictionary-encoded (`Referer`, where each distinct entry is replaced once)
+/// and plain (`Url`) segment blocks, on one and on two segments, and with segments plus memtable
+/// rows.
+#[test]
+fn regexp_replace_group_keys_columnar_matches_row_evaluator() -> trajectdb::error::Result<()> {
+    let tmp = TempDir::new("regexp_replace_columnar_vs_row");
+    let mut cfg = DbConfig::new(&tmp.0);
+    // Each phase re-runs the same SQL; a cached result would skip the new segment layout.
+    cfg.enable_query_cache = false;
+    let db = TrajectDb::open(cfg)?;
+    db.query(
+        "CREATE TABLE rp (id Int64, flag Int64, Referer Nullable(String), Url Nullable(String)) \
+         ENGINE = MergeTree() ORDER BY id",
+    )?;
+    const BASES: [&str; 10] = [
+        "https://www.example.com/a",
+        "https://example.com/b",
+        "http://www.x.org/c",
+        "http://www./x",
+        "https://www.example.com",
+        "ftp://a/b",
+        "",
+        "https://www.ünï.org/p/q",
+        "http://x.org/c/d/e",
+        "https://sub.www.example.com/z",
+    ];
+    // `Referer` repeats 10 values (a dictionary block once flushed); `Url` is unique per row.
+    let batch = |lo: usize, hi: usize| -> String {
+        let mut body = String::new();
+        for i in lo..hi {
+            let base = BASES[i % BASES.len()];
+            let referer = if i % 11 == 10 {
+                "null".to_string()
+            } else {
+                format!("\"{base}\"")
+            };
+            let url = if i % 13 == 12 {
+                "null".to_string()
+            } else {
+                format!("\"{base}?n={i}\"")
+            };
+            let _ = writeln!(
+                body,
+                r#"{{"id":{i},"flag":{},"Referer":{referer},"Url":{url}}}"#,
+                i % 3
+            );
+        }
+        body
+    };
+    let q28 = r"^https?://(?:www\.)?([^/]+)/.*$";
+    let cases = [
+        (q28, r"\1"),
+        (q28, "${1}"),
+        (r"^https?://([^/]+)/.*$", r"\1"),
+        (r"^(https?)://([^/]+)/.*$", r"\2"),
+        (r"^https?://(?:www\.)?([^/.]+)\..*$", r"\1"),
+        (r"(://)(?:www\.)?([^/]+)(/)", r"\1${2}$3"),
+        (r"^(h)(t)(t)(p)(s?)(:)(/)(/)([^/]+)/.*$", "$9-$5"),
+        (r"(\w+)$", "[$1]"),
+        (r"^(.*)/(.*)$", r"\2|\1"),
+        (r"x|(y)", r"<\1>"),
+        (r"zzz(\d)", r"\1"),
+    ];
+    for phase in 0..4 {
+        match phase {
+            0 => {
+                db.custom_tables().insert_ndjson("rp", batch(0, 40).as_bytes())?;
+            }
+            2 => {
+                db.custom_tables().insert_ndjson("rp", batch(40, 80).as_bytes())?;
+            }
+            _ => db.custom_tables().flush_table("rp")?,
+        }
+        let segs = [0, 1, 1, 2][phase];
+        assert_eq!(list_ctsegs_sorted(&tmp.0, "rp").len(), segs, "phase {phase}");
+        let rows: usize = if phase < 2 { 40 } else { 80 };
+        let mut by_case: Vec<BTreeMap<Option<String>, i64>> = Vec::new();
+        for (pattern, replacement) in cases {
+            let label = format!("phase {phase}, {pattern:?} -> {replacement:?}");
+            for col in ["Referer", "Url"] {
+                let expr = format!("REGEXP_REPLACE({col}, '{pattern}', '{replacement}')");
+                // Row evaluator: one projected value per row, counted here.
+                let projected = db.query(&format!("SELECT {expr} AS k FROM rp"))?;
+                assert_eq!(projected.rows.len(), rows, "{label}, {col}");
+                let mut want: BTreeMap<Option<String>, i64> = BTreeMap::new();
+                for r in &projected.rows {
+                    *want.entry(regexp_key(&r[0])).or_insert(0) += 1;
+                }
+
+                // Columnar evaluator, called directly so a fallback cannot hide.
+                let direct = db.custom_tables().aggregate_columnar_fast_keys_topk(
+                    "rp",
+                    true,
+                    &[],
+                    &[CustomGroupKey::RegexpReplace {
+                        col: col.into(),
+                        pattern: pattern.into(),
+                        replacement: replacement.into(),
+                    }],
+                    &[CustomFastAgg::CountStar],
+                    None,
+                )?;
+                match direct {
+                    Some(groups) => {
+                        let mut got: BTreeMap<Option<String>, i64> = BTreeMap::new();
+                        for (key, counts) in &groups {
+                            let JsonValue::Int(n) = counts[0] else {
+                                panic!("{label}, {col}: count {:?}", counts[0]);
+                            };
+                            *got.entry(regexp_key(&key[0])).or_insert(0) += n;
+                        }
+                        assert_eq!(got, want, "{label}, {col}");
+                    }
+                    // Segments plus memtable rows may take another route; the SQL checks
+                    // below still compare it with the row evaluator.
+                    None => assert_eq!(phase, 2, "{label}, {col}: no columnar result"),
+                }
+                if col == "Referer" {
+                    by_case.push(want);
+                }
+
+                for sql in [
+                    format!("SELECT {expr} AS k, COUNT(*) AS c FROM rp GROUP BY k ORDER BY k"),
+                    format!(
+                        "SELECT {expr} AS k, AVG(length({col})) AS l, COUNT(*) AS c, \
+                         MIN({col}) AS m FROM rp WHERE {col} <> '' GROUP BY k ORDER BY k"
+                    ),
+                    format!(
+                        "SELECT {expr} AS k, flag, COUNT(*) AS c FROM rp \
+                         GROUP BY k, flag ORDER BY k, flag"
+                    ),
+                ] {
+                    let fast = db.query(&sql)?;
+                    let reference = db.query(&with_forced_row_fallback(&sql))?;
+                    assert!(!fast.rows.is_empty(), "{sql}");
+                    assert_rows_parity(&fast.rows, &reference.rows, &format!("{label}: {sql}"));
+                }
+            }
+            // Two string keys: each key keeps its own buffer.
+            let sql = format!(
+                "SELECT REGEXP_REPLACE(Referer, '{pattern}', '{replacement}') AS k1, \
+                 REGEXP_REPLACE(Url, '{pattern}', '{replacement}') AS k2, COUNT(*) AS c \
+                 FROM rp GROUP BY k1, k2 ORDER BY k1, k2"
+            );
+            let fast = db.query(&sql)?;
+            let reference = db.query(&with_forced_row_fallback(&sql))?;
+            assert_rows_parity(&fast.rows, &reference.rows, &format!("{label}: {sql}"));
+        }
+        // Positive controls on the reference itself: `\2` really extracts the host (only
+        // non-NULL rows of the first base URL give `www.example.com`), and a pattern that never
+        // matches leaves every input as its own key.
+        let www = (0..rows)
+            .filter(|i| i.is_multiple_of(10) && i % 11 != 10)
+            .count();
+        assert_eq!(
+            by_case[3].get(&Some("www.example.com".to_string())),
+            Some(&(www as i64)),
+            "phase {phase}: hosts {:?}",
+            by_case[3]
+        );
+        let untouched = by_case[10].keys().flatten().filter(|k| BASES.contains(&k.as_str()));
+        assert_eq!(untouched.count(), BASES.len(), "phase {phase}: {:?}", by_case[10]);
+    }
+    Ok(())
+}
+
 // =============================================================================
 // P1 BUG #9 + ClickBench Q28 Zipfian L2 + 256-Way Radix + Zero-Copy `MinStr` Boundaries
 // (`src/storage/custom_tables.rs:75391-75999`)

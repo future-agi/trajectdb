@@ -3,8 +3,10 @@
 
 Plain JSON.parse rounds integers outside +/-(2^53 - 1) and JSON.stringify throws on BigInt, so every
 place where Studio parses server or import JSON, or serialises result rows, must use the lossless
-helpers in studio/index.html. The browser behaviour itself is covered by
-studio/tests_js/test_studio_json_bigint.mjs; this stdlib check runs in CI with the other studio tests.
+helpers in studio/index.html. This stdlib check runs in CI with the other studio tests. The behaviour
+is covered by studio/tests_js/test_studio_int64_precision.mjs (Node only, run in CI through
+test_studio_node_js.py) and by the browser test studio/tests_js/test_studio_json_bigint.mjs (needs
+Chrome; CI does not run it).
 """
 
 from __future__ import annotations
@@ -63,6 +65,18 @@ class TestStudioLosslessJson(unittest.TestCase):
         self.assertIn("downloadBlob('trajectdb_export.json', stringifyJsonLossless(objs, 2)", self.src)
         self.assertIn("q(stringifyJsonLossless(v))", self.src)
         self.assertIn("$('insp-pre').textContent = stringifyJsonLossless(obj, 2)", self.src)
+
+    def test_ops_and_vector_views_keep_bigint_digits(self) -> None:
+        # /api/v1/branches, /api/v1/alerts and rollups return nanosecond timestamps above 2^53,
+        # which apiFetch hands back as BigInt; plain JSON.stringify throws on them.
+        ops = function_body(self.src, "refreshOps")
+        self.assertNotIn("JSON.stringify", ops)
+        self.assertIn("stringifyJsonLossless(list, 2)", ops)
+        self.assertIn("stringifyJsonLossless(al.value, 2)", ops)
+        self.assertIn("stringifyJsonLossless(rl.status === 'fulfilled' ? rl.value", ops)
+        self.assertIn("stringifyJsonLossless(lk.status === 'fulfilled' ? lk.value", ops)
+        # Vector search results print object cells the same way.
+        self.assertIn("typeof v === 'object' && v !== null ? stringifyJsonLossless(v)", self.src)
 
 
 if __name__ == "__main__":

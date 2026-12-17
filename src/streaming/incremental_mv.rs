@@ -45,6 +45,46 @@ const MAX_SNAPSHOT_METRICS_PER_VIEW: usize = 128;
 /// reload cleanly under `MAX_STREAMING_STATE_FILE_BYTES`.
 const MAX_SNAPSHOT_PAYLOAD_BYTES: usize = MAX_STREAMING_STATE_FILE_BYTES - 1024;
 
+/// Library-test fault injection for [`IncrementalRollupEngine::save_snapshot`]: every save to a
+/// registered snapshot path fails until the path is cleared, while loads keep working. Paths are
+/// unique per test directory, so tests running in parallel do not affect each other.
+#[cfg(test)]
+pub(crate) mod save_faults {
+    use std::path::{Path, PathBuf};
+    use std::sync::Mutex;
+
+    use crate::error::{DbError, Result};
+
+    /// `(snapshot path, fail with PayloadTooLarge instead of a storage error)`.
+    static FAULTS: Mutex<Vec<(PathBuf, bool)>> = Mutex::new(Vec::new());
+
+    pub(crate) fn set(path: &Path, payload_too_large: bool) {
+        let mut faults = FAULTS.lock().unwrap_or_else(|p| p.into_inner());
+        faults.retain(|(p, _)| p != path);
+        faults.push((path.to_path_buf(), payload_too_large));
+    }
+
+    pub(crate) fn clear(path: &Path) {
+        FAULTS
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .retain(|(p, _)| p != path);
+    }
+
+    pub(super) fn check(path: &Path) -> Result<()> {
+        let faults = FAULTS.lock().unwrap_or_else(|p| p.into_inner());
+        match faults.iter().find(|(p, _)| p == path) {
+            Some((_, true)) => Err(DbError::PayloadTooLarge(
+                "injected rollup snapshot save failure".into(),
+            )),
+            Some((_, false)) => Err(DbError::Storage(
+                "injected rollup snapshot save failure".into(),
+            )),
+            None => Ok(()),
+        }
+    }
+}
+
 // ============================================================================
 // Declarative View Definition & Filter / Metric Specs
 // ============================================================================
@@ -1349,6 +1389,9 @@ pub struct RollupViewStats {
     pub max_groups_per_view: usize,
     pub ingested_spans: u64,
     pub cardinality_overflow_drops: u64,
+    /// Lowest bucket timestamp (inclusive) still retained after oldest-bucket eviction, or
+    /// `None` while the view has evicted nothing. A read that starts before it is rejected.
+    pub retained_from: Option<u64>,
 }
 
 /// Metric requirement passed to [`IncrementalRollupEngine::can_accelerate_query`].
@@ -1469,6 +1512,32 @@ impl CompiledRollupView {
             scratch.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
             scratch.extend_from_slice(bytes);
         }
+    }
+
+    /// Whether a group key, filter or metric of this view reads attribute `key` by name.
+    /// Scope attributes such as `tenant_id` are checked separately by the caller.
+    fn reads_attribute(&self, key: &str) -> bool {
+        let dim = |field: &DimField| matches!(field, DimField::Attr(k) if k == key);
+        let num = |field: &NumField| matches!(field, NumField::Attr(k) if k == key);
+        self.dim_extractors.iter().any(dim)
+            || self.filters.iter().any(|filter| match filter {
+                CompiledFilter::Eq(d, _) | CompiledFilter::NotEq(d, _) | CompiledFilter::In(d, _) => {
+                    dim(d)
+                }
+                CompiledFilter::Gt(n, _)
+                | CompiledFilter::Gte(n, _)
+                | CompiledFilter::Lt(n, _)
+                | CompiledFilter::Lte(n, _) => num(n),
+            })
+            || self.metrics.iter().any(|metric| match metric {
+                CompiledMetric::Sum(n)
+                | CompiledMetric::Min(n)
+                | CompiledMetric::Max(n)
+                | CompiledMetric::Avg(n)
+                | CompiledMetric::QuantileDDSketch { field: n, .. } => num(n),
+                CompiledMetric::UniqHll(HllField::Dim(d)) => dim(d),
+                _ => false,
+            })
     }
 
     #[inline(always)]
@@ -1778,9 +1847,10 @@ impl IncrementalRollupEngine {
 
     /// Recompute even non-invertible sketches from surviving rows. Replace the
     /// registry as a unit, preserving the original filters, tenant scope and caps.
+    /// `scan` also receives a predicate reporting whether any view reads an attribute.
     pub(crate) fn rebuild_from_spans(
         &self,
-        scan: impl FnOnce(&mut dyn FnMut(&[Span]) -> Result<()>) -> Result<()>,
+        scan: impl FnOnce(&mut dyn FnMut(&[Span]) -> Result<()>, &dyn Fn(&str) -> bool) -> Result<()>,
     ) -> Result<()> {
         let mut reg = self
             .registry
@@ -1808,7 +1878,7 @@ impl IncrementalRollupEngine {
                 }
             }
             Ok(())
-        })?;
+        }, &|key: &str| fresh.views.values().any(|view| view.reads_attribute(key)))?;
         *reg = fresh;
         Ok(())
     }
@@ -1884,6 +1954,7 @@ impl IncrementalRollupEngine {
             max_groups_per_view: view.def.max_groups_per_view,
             ingested_spans: st.ingested_spans,
             cardinality_overflow_drops: st.cardinality_overflow_drops,
+            retained_from: st.retained_from_bucket_ns,
         })
     }
 
@@ -2265,6 +2336,8 @@ impl IncrementalRollupEngine {
 
     /// Crash-safe atomic binary snapshot (`TIMV01` + CRC32C + optional KMS `KeyRing` AEAD, `0600`).
     pub fn save_snapshot(&self, path: &Path, keyring: Option<&KeyRing>) -> Result<()> {
+        #[cfg(test)]
+        save_faults::check(path)?;
         // Keep the registry pinned through rename: a snapshot started before a
         // rebuild must not overwrite the replacement after the rebuild returns.
         let reg = self

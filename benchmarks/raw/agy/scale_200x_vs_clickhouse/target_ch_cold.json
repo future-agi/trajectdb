@@ -1,0 +1,573 @@
+{
+  "target": "ch_cold",
+  "label": "ClickHouse Cold GCS",
+  "measured_at_utc": "2026-12-03T03:13:26Z",
+  "caches_dropped": [
+    "SYSTEM DROP MARK CACHE",
+    "SYSTEM DROP UNCOMPRESSED CACHE",
+    "SYSTEM DROP INDEX MARK CACHE",
+    "SYSTEM DROP INDEX UNCOMPRESSED CACHE",
+    "SYSTEM DROP QUERY CACHE",
+    "SYSTEM DROP FILESYSTEM CACHE",
+    "linux_page_cache"
+  ],
+  "parity_passed": 24,
+  "parity_failed": 0,
+  "parity_total": 24,
+  "summary_latency": {
+    "cold_p50_ms": 456.98,
+    "cold_p95_ms": 28329.09,
+    "cold_mean_ms": 3378.22,
+    "warm_p50_ms": 243.57,
+    "warm_p95_ms": 783.21,
+    "warm_mean_ms": 350.7
+  },
+  "peak_rss_mib": 4771.61,
+  "telemetry": {
+    "peak_rss_mib": 520.61
+  },
+  "queries": {
+    "A1": {
+      "id": "A1",
+      "category": "Cat A: 4-Level Tenant & Minute Attrs",
+      "name": "4-Level Tenant: Coding Rust Failing Tests",
+      "cold_ms": 3389.22,
+      "warm_median_ms": 906.6,
+      "warm_runs_ms": [
+        906.6,
+        1049.63,
+        797.89
+      ],
+      "row_count": 1,
+      "parity_ok": true,
+      "parity_note": "cnt=37131/37131, cost=747.7661/747.7661",
+      "error": null,
+      "meta": {
+        "server_elapsed_ms": 3388.374,
+        "rows_read": 954351,
+        "bytes_read": 679879945
+      }
+    },
+    "A2": {
+      "id": "A2",
+      "category": "Cat A: 4-Level Tenant & Minute Attrs",
+      "name": "4-Level Tenant: Robotics Safety Stop & Torque > 85 Nm",
+      "cold_ms": 696.11,
+      "warm_median_ms": 512.11,
+      "warm_runs_ms": [
+        512.11,
+        598.75,
+        488.31
+      ],
+      "row_count": 1,
+      "parity_ok": true,
+      "parity_note": "cnt=73732/73732, avg_torque=97.76/97.76",
+      "error": null,
+      "meta": {
+        "server_elapsed_ms": 695.442,
+        "rows_read": 1128578,
+        "bytes_read": 381071442
+      }
+    },
+    "A3": {
+      "id": "A3",
+      "category": "Cat A: 4-Level Tenant & Minute Attrs",
+      "name": "4-Level Tenant: Voice Barge-In & TTFA > 500ms",
+      "cold_ms": 532.53,
+      "warm_median_ms": 461.2,
+      "warm_runs_ms": [
+        467.43,
+        461.2,
+        461.13
+      ],
+      "row_count": 1,
+      "parity_ok": true,
+      "parity_note": "cnt=51456/51456, avg_ttfa=750.22/750.22",
+      "error": null,
+      "meta": {
+        "server_elapsed_ms": 531.954,
+        "rows_read": 472331,
+        "bytes_read": 132306308
+      }
+    },
+    "A4": {
+      "id": "A4",
+      "category": "Cat A: 4-Level Tenant & Minute Attrs",
+      "name": "4-Level Tenant: Mega-Elephant High-Cost Anthropic LLM",
+      "cold_ms": 943.3,
+      "warm_median_ms": 716.62,
+      "warm_runs_ms": [
+        600.26,
+        764.18,
+        716.62
+      ],
+      "row_count": 1,
+      "parity_ok": true,
+      "parity_note": "cnt=94606/94606, tokens=740707402/740707402",
+      "error": null,
+      "meta": {
+        "server_elapsed_ms": 942.769,
+        "rows_read": 875245,
+        "bytes_read": 522164910
+      }
+    },
+    "A5": {
+      "id": "A5",
+      "category": "Cat A: 4-Level Tenant & Minute Attrs",
+      "name": "Rare 0.002% Fulltext Needle #1 (Robotics Emergency)",
+      "cold_ms": 34805.76,
+      "warm_median_ms": 772.3,
+      "warm_runs_ms": [
+        1638.4,
+        567.65,
+        772.3
+      ],
+      "row_count": 1,
+      "parity_ok": true,
+      "parity_note": "cnt=200/200",
+      "error": null,
+      "meta": {
+        "server_elapsed_ms": 34805.214,
+        "rows_read": 10341400,
+        "bytes_read": 320049187394
+      }
+    },
+    "A6": {
+      "id": "A6",
+      "category": "Cat A: 4-Level Tenant & Minute Attrs",
+      "name": "Rare 0.002% Fulltext Needle #2 (Coding Segfault)",
+      "cold_ms": 32730.24,
+      "warm_median_ms": 655.45,
+      "warm_runs_ms": [
+        794.26,
+        655.45,
+        588.89
+      ],
+      "row_count": 1,
+      "parity_ok": true,
+      "parity_note": "cnt=200/200",
+      "error": null,
+      "meta": {
+        "server_elapsed_ms": 32729.655,
+        "rows_read": 10341400,
+        "bytes_read": 320049187394
+      }
+    },
+    "A7": {
+      "id": "A7",
+      "category": "Cat A: 4-Level Tenant & Minute Attrs",
+      "name": "Rare 0.002% Attribute Value Search (ANY_ATTR_CONTAINS)",
+      "cold_ms": 737.71,
+      "warm_median_ms": 153.79,
+      "warm_runs_ms": [
+        77.21,
+        153.79,
+        568.33
+      ],
+      "row_count": 1,
+      "parity_ok": true,
+      "parity_note": "cnt=200/200",
+      "error": null,
+      "meta": {
+        "server_elapsed_ms": 737.12,
+        "rows_read": 10341400,
+        "bytes_read": 4483552479
+      }
+    },
+    "A8": {
+      "id": "A8",
+      "category": "Cat A: 4-Level Tenant & Minute Attrs",
+      "name": "Cross-Org/Workspace/Customer Zero-Leak Isolation Gate",
+      "cold_ms": 623.38,
+      "warm_median_ms": 94.17,
+      "warm_runs_ms": [
+        86.51,
+        94.17,
+        108.75
+      ],
+      "row_count": 1,
+      "parity_ok": true,
+      "parity_note": "cnt=0/0",
+      "error": null,
+      "meta": {
+        "server_elapsed_ms": 622.68,
+        "rows_read": 7884132,
+        "bytes_read": 1229903248
+      }
+    },
+    "B1": {
+      "id": "B1",
+      "category": "Cat B: Monster Traces (250k Spans/Trace)",
+      "name": "250k-Span Ultra-Monster Full KPI + P50/P95/P99 Rollup",
+      "cold_ms": 456.84,
+      "warm_median_ms": 204.69,
+      "warm_runs_ms": [
+        204.69,
+        186.52,
+        237.51
+      ],
+      "row_count": 1,
+      "parity_ok": true,
+      "parity_note": "cnt=250000/250000, errs=8308/8308, p95=1732.0/1728.0",
+      "error": null,
+      "meta": {
+        "server_elapsed_ms": 456.211,
+        "rows_read": 259764,
+        "bytes_read": 26291174
+      }
+    },
+    "B2": {
+      "id": "B2",
+      "category": "Cat B: Monster Traces (250k Spans/Trace)",
+      "name": "250k-Span Ultra-Monster GROUP BY observation_type",
+      "cold_ms": 703.8,
+      "warm_median_ms": 219.51,
+      "warm_runs_ms": [
+        278.12,
+        148.09,
+        219.51
+      ],
+      "row_count": 8,
+      "parity_ok": true,
+      "parity_note": "groups=8/8 exact",
+      "error": null,
+      "meta": {
+        "server_elapsed_ms": 703.166,
+        "rows_read": 259764,
+        "bytes_read": 24523002
+      }
+    },
+    "B3": {
+      "id": "B3",
+      "category": "Cat B: Monster Traces (250k Spans/Trace)",
+      "name": "250k-Span Ultra-Monster Parent-Child Agent Graph Self-JOIN",
+      "cold_ms": 755.66,
+      "warm_median_ms": 516.72,
+      "warm_runs_ms": [
+        468.97,
+        516.72,
+        790.18
+      ],
+      "row_count": 64,
+      "parity_ok": true,
+      "parity_note": "total_edges=249999/249999, pairs=64 exact",
+      "error": null,
+      "meta": {
+        "server_elapsed_ms": 754.85,
+        "rows_read": 519528,
+        "bytes_read": 51822966
+      }
+    },
+    "B4": {
+      "id": "B4",
+      "category": "Cat B: Monster Traces (250k Spans/Trace)",
+      "name": "250k-Span Ultra-Monster Top-50 Slowest Spans",
+      "cold_ms": 372.91,
+      "warm_median_ms": 241.64,
+      "warm_runs_ms": [
+        239.1,
+        270.5,
+        241.64
+      ],
+      "row_count": 50,
+      "parity_ok": true,
+      "parity_note": "top50 exact (max=49943ms)",
+      "error": null,
+      "meta": {
+        "server_elapsed_ms": 372.178,
+        "rows_read": 272299,
+        "bytes_read": 20118000
+      }
+    },
+    "B5": {
+      "id": "B5",
+      "category": "Cat B: Monster Traces (250k Spans/Trace)",
+      "name": "250k-Span Ultra-Monster Minute Needle Attribute",
+      "cold_ms": 226.81,
+      "warm_median_ms": 110.88,
+      "warm_runs_ms": [
+        110.78,
+        110.88,
+        142.94
+      ],
+      "row_count": 1,
+      "parity_ok": true,
+      "parity_note": "cnt=20/20, cost=0.2666/0.2666",
+      "error": null,
+      "meta": {
+        "server_elapsed_ms": 226.209,
+        "rows_read": 32757,
+        "bytes_read": 16892665
+      }
+    },
+    "B6": {
+      "id": "B6",
+      "category": "Cat B: Monster Traces (250k Spans/Trace)",
+      "name": "TRAJECTORY Pattern Match across 20 Monster Traces (Native vs Multi-CTE)",
+      "cold_ms": 975.29,
+      "warm_median_ms": 785.14,
+      "warm_runs_ms": [
+        703.73,
+        1181.16,
+        785.14
+      ],
+      "row_count": 12,
+      "parity_ok": true,
+      "parity_note": "matched_traces=12/12, spans=1325000/1325000",
+      "error": null,
+      "meta": {
+        "server_elapsed_ms": 974.091,
+        "rows_read": 14129684,
+        "bytes_read": 558534231
+      }
+    },
+    "B7": {
+      "id": "B7",
+      "category": "Cat B: Monster Traces (250k Spans/Trace)",
+      "name": "Cross-Monster-Trace Leaderboard (All 20 Traces / 2M Spans)",
+      "cold_ms": 277.13,
+      "warm_median_ms": 162.63,
+      "warm_runs_ms": [
+        214.38,
+        118.82,
+        162.63
+      ],
+      "row_count": 20,
+      "parity_ok": true,
+      "parity_note": "all 20 monster traces exact",
+      "error": null,
+      "meta": {
+        "server_elapsed_ms": 276.437,
+        "rows_read": 2179307,
+        "bytes_read": 120373249
+      }
+    },
+    "B8": {
+      "id": "B8",
+      "category": "Cat B: Monster Traces (250k Spans/Trace)",
+      "name": "250k-Span Ultra-Monster #2 (Robotics) Safety & Torque by Model",
+      "cold_ms": 438.87,
+      "warm_median_ms": 147.44,
+      "warm_runs_ms": [
+        218.71,
+        147.44,
+        144.66
+      ],
+      "row_count": 4,
+      "parity_ok": true,
+      "parity_note": "models=4 exact",
+      "error": null,
+      "meta": {
+        "server_elapsed_ms": 438.273,
+        "rows_read": 260923,
+        "bytes_read": 189439953
+      }
+    },
+    "C1": {
+      "id": "C1",
+      "category": "Cat C: Multi-Domain Fleet & Eval Scores",
+      "name": "Coding Fleet: Failure Rates by (code.repo, code.lang)",
+      "cold_ms": 403.62,
+      "warm_median_ms": 250.62,
+      "warm_runs_ms": [
+        215.25,
+        626.2,
+        250.62
+      ],
+      "row_count": 24,
+      "parity_ok": true,
+      "parity_note": "groups=24 exact",
+      "error": null,
+      "meta": {
+        "server_elapsed_ms": 403.037,
+        "rows_read": 2137339,
+        "bytes_read": 1098643992
+      }
+    },
+    "C2": {
+      "id": "C2",
+      "category": "Cat C: Multi-Domain Fleet & Eval Scores",
+      "name": "Robotics Fleet: Safety, Torque, Battery & LiDAR by (fleet_id, model)",
+      "cold_ms": 457.12,
+      "warm_median_ms": 342.41,
+      "warm_runs_ms": [
+        342.41,
+        329.4,
+        505.22
+      ],
+      "row_count": 16,
+      "parity_ok": true,
+      "parity_note": "groups=16 exact",
+      "error": null,
+      "meta": {
+        "server_elapsed_ms": 456.471,
+        "rows_read": 2651761,
+        "bytes_read": 1511399934
+      }
+    },
+    "C3": {
+      "id": "C3",
+      "category": "Cat C: Multi-Domain Fleet & Eval Scores",
+      "name": "Voice Fleet: TTFA P95, WER & Barge-In by (audio.codec, deploy.region)",
+      "cold_ms": 293.19,
+      "warm_median_ms": 222.35,
+      "warm_runs_ms": [
+        186.83,
+        222.35,
+        441.07
+      ],
+      "row_count": 16,
+      "parity_ok": true,
+      "parity_note": "groups=16 exact",
+      "error": null,
+      "meta": {
+        "server_elapsed_ms": 292.587,
+        "rows_read": 1562542,
+        "bytes_read": 908527822
+      }
+    },
+    "C4": {
+      "id": "C4",
+      "category": "Cat C: Multi-Domain Fleet & Eval Scores",
+      "name": "Mega-Elephant: Hourly Dashboard Timeseries",
+      "cold_ms": 270.23,
+      "warm_median_ms": 267.23,
+      "warm_runs_ms": [
+        267.23,
+        635.47,
+        186.81
+      ],
+      "row_count": 720,
+      "parity_ok": true,
+      "parity_note": "hours=720, spans=1021780 exact",
+      "error": null,
+      "meta": {
+        "server_elapsed_ms": 269.717,
+        "rows_read": 1025094,
+        "bytes_read": 97331119
+      }
+    },
+    "C5": {
+      "id": "C5",
+      "category": "Cat C: Multi-Domain Fleet & Eval Scores",
+      "name": "Eval Scores Point Lookup on 250k-Span Ultra-Monster Trace",
+      "cold_ms": 234.78,
+      "warm_median_ms": 129.74,
+      "warm_runs_ms": [
+        115.48,
+        558.16,
+        129.74
+      ],
+      "row_count": 8,
+      "parity_ok": true,
+      "parity_note": "eval_names=8 exact",
+      "error": null,
+      "meta": {
+        "server_elapsed_ms": 234.172,
+        "rows_read": 229376,
+        "bytes_read": 9470134
+      }
+    },
+    "C6": {
+      "id": "C6",
+      "category": "Cat C: Multi-Domain Fleet & Eval Scores",
+      "name": "Eval Scores Fleet Pass-Rate by Eval Name (2M Scores)",
+      "cold_ms": 64.89,
+      "warm_median_ms": 71.46,
+      "warm_runs_ms": [
+        98.3,
+        71.46,
+        52.08
+      ],
+      "row_count": 8,
+      "parity_ok": true,
+      "parity_note": "eval_names=8 exact",
+      "error": null,
+      "meta": {
+        "server_elapsed_ms": 64.221,
+        "rows_read": 2000000,
+        "bytes_read": 20000000
+      }
+    },
+    "C7": {
+      "id": "C7",
+      "category": "Cat C: Multi-Domain Fleet & Eval Scores",
+      "name": "Users Top-50 Rollup on Mega-Elephant Customer",
+      "cold_ms": 355.5,
+      "warm_median_ms": 226.55,
+      "warm_runs_ms": [
+        226.55,
+        272.98,
+        188.32
+      ],
+      "row_count": 50,
+      "parity_ok": true,
+      "parity_note": "top50 users exact",
+      "error": null,
+      "meta": {
+        "server_elapsed_ms": 354.874,
+        "rows_read": 1024361,
+        "bytes_read": 96274762
+      }
+    },
+    "C8": {
+      "id": "C8",
+      "category": "Cat C: Multi-Domain Fleet & Eval Scores",
+      "name": "Sessions Top-50 Rollup on Mega-Elephant Customer",
+      "cold_ms": 332.46,
+      "warm_median_ms": 245.51,
+      "warm_runs_ms": [
+        174.28,
+        647.3,
+        245.51
+      ],
+      "row_count": 50,
+      "parity_ok": true,
+      "parity_note": "top50 sessions exact",
+      "error": null,
+      "meta": {
+        "server_elapsed_ms": 331.797,
+        "rows_read": 1024361,
+        "bytes_read": 96276994
+      }
+    }
+  },
+  "cat_d_stress": {
+    "concurrency": 32,
+    "total_queries": 2000,
+    "ok_queries": 2000,
+    "error_queries": 0,
+    "error_rate_pct": 0.0,
+    "elapsed_secs": 141.324,
+    "qps": 14.15,
+    "p50_ms": 1314.16,
+    "p95_ms": 5088.34,
+    "p99_ms": 5584.41,
+    "max_ms": 6351.02,
+    "peak_rss_mib": 4771.61,
+    "oom_count": 0,
+    "error_samples": [],
+    "checks": {
+      "D1_sustained_qps": {
+        "value": 14.15,
+        "unit": "qps",
+        "pass": true
+      },
+      "D2_tail_latency_ms": {
+        "p50": 1314.16,
+        "p95": 5088.34,
+        "p99": 5584.41,
+        "pass": true
+      },
+      "D3_error_rate_pct": {
+        "value": 0.0,
+        "pass": true
+      },
+      "D4_peak_rss_mib_zero_oom": {
+        "value": 4771.61,
+        "ooms": 0,
+        "pass": true
+      }
+    }
+  }
+}

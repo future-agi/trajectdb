@@ -638,6 +638,13 @@ pub trait ObjectStore: Send + Sync {
     /// entries and forward to their inner store; stores with no cache do nothing (`TRA-203`:
     /// retired stateless segments must leave local caches once a refreshed manifest drops them).
     fn invalidate_cached(&self, _key: &str) {}
+    /// Drop the bytes of every object whose key is not in `live` from any local cache layer that
+    /// keeps entries across restarts (the NVMe range cache), WITHOUT touching backing objects.
+    /// Caching wrappers forward to their inner store; stores with no such cache do nothing
+    /// (`TRA-203`: a stateless reader calls this on its first manifest install, which has no
+    /// previous manifest to diff against, so segments retired while the process was down
+    /// cannot stay in a reloaded NVMe cache).
+    fn retain_cached_objects(&self, _live: &std::collections::HashSet<String>) {}
 }
 
 /// Atomic local-filesystem object store (temp write + sync + atomic rename).
@@ -664,7 +671,7 @@ impl LocalFsObjectStore {
 
 impl ObjectStore for LocalFsObjectStore {
     fn uri_root(&self) -> Result<Option<String>> {
-        Ok(Some(format!("file://{}", fs::canonicalize(&self.root)?.display())))
+        Ok(Some(crate::storage::iceberg::local_file_uri(&fs::canonicalize(&self.root)?)))
     }
 
     fn put(&self, key: &str, data: &[u8]) -> Result<()> {
@@ -683,7 +690,7 @@ impl ObjectStore for LocalFsObjectStore {
         }
         fs::rename(&tmp, &path)?;
         if let Some(parent) = path.parent() {
-            fs::File::open(parent)?.sync_all()?;
+            crate::storage::kernel_io::sync_dir(parent)?;
         }
         Ok(())
     }
@@ -709,7 +716,7 @@ impl ObjectStore for LocalFsObjectStore {
         match linked {
             Ok(()) => {
                 if let Some(parent) = path.parent() {
-                    fs::File::open(parent)?.sync_all()?;
+                    crate::storage::kernel_io::sync_dir(parent)?;
                 }
                 Ok(true)
             }
@@ -726,7 +733,7 @@ impl ObjectStore for LocalFsObjectStore {
                         f.write_all(data)?;
                         f.sync_data()?;
                         if let Some(parent) = path.parent() {
-                            fs::File::open(parent)?.sync_all()?;
+                            crate::storage::kernel_io::sync_dir(parent)?;
                         }
                         Ok(true)
                     }

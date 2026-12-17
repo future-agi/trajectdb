@@ -85,7 +85,9 @@ fn test_tra234_quantile_exact_clickhouse_semantics_all_paths() {
                quantilesExactIf(0.25, 0.5)(x, x > 0), \
                quantile(0.5)(x), \
                PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY x), \
-               PERCENTILE_DISC(0.5) WITHIN GROUP (ORDER BY x) \
+               PERCENTILE_DISC(0.5) WITHIN GROUP (ORDER BY x), \
+               median(x), \
+               quantileExactWeighted(0.5)(x, 1) \
              FROM q",
         )
         .unwrap();
@@ -111,6 +113,10 @@ fn test_tra234_quantile_exact_clickhouse_semantics_all_paths() {
     assert_eq!(r.rows[0][6].as_f64(), Some(2.5), "quantile(0.5) stays 2.5");
     assert_eq!(r.rows[0][7].as_f64(), Some(2.5), "PERCENTILE_CONT(0.5) stays 2.5");
     assert_eq!(r.rows[0][8].as_f64(), Some(2.0), "PERCENTILE_DISC(0.5) stays 2.0");
+    // Acceptance 4 controls: median keeps interpolating; quantileExactWeighted with weight 1
+    // returns the first element whose cumulative weight reaches 0.5 * 4 = 2.
+    assert_eq!(r.rows[0][9].as_f64(), Some(2.5), "median(x) stays 2.5");
+    assert_eq!(r.rows[0][10].as_f64(), Some(2.0), "quantileExactWeighted(0.5)(x, 1) stays 2");
 
     // 2. Spans vectorized path (flushed): {1000, 2000, 3000, 4000}
     let tid = TraceId::new_random();
@@ -156,6 +162,28 @@ fn test_tra234_quantile_exact_clickhouse_semantics_all_paths() {
     assert_eq!(sp_r.rows[0][4].as_f64(), Some(2500.0), "p50 stays interpolating");
     assert_eq!(sp_r.rows[0][5].as_f64(), Some(2500.0), "median stays interpolating");
 
+    // Acceptance 2: the repro step 4 query without GROUP BY, and its SELECT DISTINCT form.
+    let sp_ungrouped = db
+        .query("SELECT quantileExact(0.5)(duration_ns) FROM spans")
+        .unwrap();
+    assert_eq!(sp_ungrouped.rows.len(), 1, "ungrouped spans quantileExact: one row");
+    assert_eq!(
+        sp_ungrouped.rows[0][0].as_f64(),
+        Some(3000.0),
+        "spans quantileExact(0.5) without GROUP BY"
+    );
+    let step4 = "SELECT model, quantileExact(0.5)(duration_ns) FROM spans GROUP BY model";
+    let sp_grouped = db.query(step4).unwrap();
+    let sp_distinct = db
+        .query(&step4.replacen("SELECT ", "SELECT DISTINCT ", 1))
+        .unwrap();
+    assert_eq!(sp_grouped.rows.len(), 1, "step 4 query: one model");
+    assert_eq!(sp_grouped.rows[0][1].as_f64(), Some(3000.0), "step 4 query");
+    assert_eq!(
+        sp_distinct.rows, sp_grouped.rows,
+        "SELECT DISTINCT form of the step 4 query must return the same rows"
+    );
+
     // 3. State/Merge combinators
     let mg = db
         .query(
@@ -182,7 +210,9 @@ fn test_tra234_quantile_exact_clickhouse_semantics_all_paths() {
                quantilesExactIf(0.25, 0.5)(x, x > 0), \
                quantile(0.5)(x), \
                PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY x), \
-               PERCENTILE_DISC(0.5) WITHIN GROUP (ORDER BY x) \
+               PERCENTILE_DISC(0.5) WITHIN GROUP (ORDER BY x), \
+               median(x), \
+               quantileExactWeighted(0.5)(x, 1) \
              FROM q",
         )
         .unwrap();
@@ -207,6 +237,12 @@ fn test_tra234_quantile_exact_clickhouse_semantics_all_paths() {
     assert_eq!(rf.rows[0][6].as_f64(), Some(2.5), "quantile(0.5) stays 2.5 (flushed)");
     assert_eq!(rf.rows[0][7].as_f64(), Some(2.5), "PERCENTILE_CONT(0.5) stays 2.5 (flushed)");
     assert_eq!(rf.rows[0][8].as_f64(), Some(2.0), "PERCENTILE_DISC(0.5) stays 2.0 (flushed)");
+    assert_eq!(rf.rows[0][9].as_f64(), Some(2.5), "median(x) stays 2.5 (flushed)");
+    assert_eq!(
+        rf.rows[0][10].as_f64(),
+        Some(2.0),
+        "quantileExactWeighted(0.5)(x, 1) stays 2 (flushed)"
+    );
 }
 
 #[test]

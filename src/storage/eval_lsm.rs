@@ -42,16 +42,52 @@ const MAX_EXACT_ZM_CARDINALITY: usize = 2_048;
 const MAX_HOT_SCORE_CACHE_ENTRIES: usize = 500_000;
 const HOUR_NS: u64 = 3_600_000_000_000;
 
-static SCORE_ROWS_DECODED_OR_CLONED: AtomicU64 = AtomicU64::new(0);
-
-/// Total score rows decoded from storage or cloned out of the hot score cache (for diagnostics/tests).
-pub fn score_rows_decoded_or_cloned_total() -> u64 {
-    SCORE_ROWS_DECODED_OR_CLONED.load(Ordering::Relaxed)
+std::thread_local! {
+    static SCORE_ROWS_DECODED_OR_CLONED_THIS_THREAD: std::cell::Cell<u64> =
+        const { std::cell::Cell::new(0) };
+    static SCORE_ENTRIES_BUFFERED_THIS_THREAD: std::cell::Cell<u64> =
+        const { std::cell::Cell::new(0) };
 }
 
-/// Reset the score row decode/clone diagnostic counter.
-pub fn reset_score_rows_decoded_or_cloned() {
-    SCORE_ROWS_DECODED_OR_CLONED.store(0, Ordering::Relaxed);
+/// Score rows decoded from storage or cloned out of the hot score cache on the calling thread,
+/// for diagnostics/tests (`TRA-311`). Counted per thread, so reads on other threads, such as
+/// other tests in the same process, never add to it.
+pub fn score_rows_decoded_or_cloned_on_this_thread() -> u64 {
+    SCORE_ROWS_DECODED_OR_CLONED_THIS_THREAD.with(|c| c.get())
+}
+
+/// Reset [`score_rows_decoded_or_cloned_on_this_thread`] for the calling thread.
+pub fn reset_score_rows_decoded_or_cloned_on_this_thread() {
+    SCORE_ROWS_DECODED_OR_CLONED_THIS_THREAD.with(|c| c.set(0));
+}
+
+fn note_score_rows_decoded_or_cloned(n: u64) {
+    if n > 0 {
+        SCORE_ROWS_DECODED_OR_CLONED_THIS_THREAD.with(|c| c.set(c.get().saturating_add(n)));
+    }
+}
+
+/// Distinct score keys that the filtered disk score visitor buffered in memory on the calling
+/// thread, for diagnostics/tests (`TRA-311`): the size of its LWW merge map on the overlapping-SST
+/// path (every live or deleted score key of the scanned SSTs and memtable), or of its
+/// candidate-key set on the experiment-scoped path (keys whose payload passed the metadata
+/// pre-filter). Every use of that visitor counts, including a hot score cache rebuild on an
+/// overlapping store. Counted per thread, so reads on other threads never add to it. Reads served
+/// by the warm hot score cache, by the `trace_id` point seek of `query_scores_filtered` or by the
+/// disjoint streaming path add nothing.
+pub fn score_entries_buffered_on_this_thread() -> u64 {
+    SCORE_ENTRIES_BUFFERED_THIS_THREAD.with(|c| c.get())
+}
+
+/// Reset [`score_entries_buffered_on_this_thread`] for the calling thread.
+pub fn reset_score_entries_buffered_on_this_thread() {
+    SCORE_ENTRIES_BUFFERED_THIS_THREAD.with(|c| c.set(0));
+}
+
+fn note_score_entries_buffered(n: u64) {
+    if n > 0 {
+        SCORE_ENTRIES_BUFFERED_THIS_THREAD.with(|c| c.set(c.get().saturating_add(n)));
+    }
 }
 
 /// Columnar/indexed pushdown filter for `EvalLsmStore` score queries (`scores` / `eval_results`).
@@ -470,6 +506,28 @@ impl LsmEntry {
     }
 }
 
+/// Trailing field of a keyed snapshot chunk that lists the stored version of each row
+/// (`TRA-15`). Versions are decimal strings so that every `u64` survives the JSON codec.
+const KEYED_VERSIONS_FIELD: &str = "keyed_versions_ns";
+
+/// The winning revision of one key in a keyed snapshot chunk. `payload` is `None` for a delete.
+pub(crate) struct KeyedSnapshotRow {
+    key: String,
+    version_ns: u64,
+    payload: Option<Vec<u8>>,
+}
+
+/// Append the version list for the rows of one keyed snapshot chunk and close its array.
+fn close_keyed_snapshot_chunk(buf: &mut String, versions: Vec<JsonValue>) {
+    let trailer = JsonValue::Object(BTreeMap::from([(
+        KEYED_VERSIONS_FIELD.to_string(),
+        JsonValue::Array(versions),
+    )]));
+    buf.push(',');
+    buf.push_str(&trailer.to_canonical_string());
+    buf.push(']');
+}
+
 #[derive(Debug, Clone)]
 struct SstBlockMeta {
     min_key: String,
@@ -652,9 +710,16 @@ impl EvalInventoryCounts {
 }
 
 /// Owned snapshot of `EvalLsmStore` metadata allowing exact streaming K-way inventory counting
-/// completely off the `DbInner::read()` lock, caching the result if no intervening mutation occurred.
+/// off the `DbInner::read()` lock, caching the result if no intervening mutation occurred.
+/// Local `.tsst` handles are opened while the snapshot is taken (under the lock); only the
+/// block reads run off the lock.
 pub struct EvalInventorySnapshot {
     ssts: Vec<SstMeta>,
+    /// One slot per entry of `ssts`: a handle on the local `.tsst`, or `None` when no local
+    /// file could be opened (remote-only SSTs read through their object store). A compaction
+    /// or publish can unlink a snapshotted file before the off-lock count reads it; the open
+    /// handle keeps it readable, so `/metrics` does not fail with `NotFound` (`TRA-377`).
+    files: Vec<Option<File>>,
     memtable_entries: Vec<(String, u64, bool)>,
     key_ring: Option<KeyRing>,
     expected_gen: u64,
@@ -699,21 +764,16 @@ impl EvalInventorySnapshot {
         }
 
         let kr_ref = self.key_ring.as_ref();
+        // Read through the handles opened under the lock (`TRA-377`). A `None` slot falls back
+        // to the path-or-remote readers below.
         let mut cursors: Vec<SstKeyCursor> = self
-            .ssts
-            .iter()
-            .map(|sst| {
-                let file = if !sst.blocks.is_empty() && sst.path.exists() {
-                    File::open(&sst.path).ok()
-                } else {
-                    None
-                };
-                SstKeyCursor {
-                    file,
-                    next_block: 0,
-                    legacy_loaded: false,
-                    buf: VecDeque::new(),
-                }
+            .files
+            .into_iter()
+            .map(|file| SstKeyCursor {
+                file,
+                next_block: 0,
+                legacy_loaded: false,
+                buf: VecDeque::new(),
             })
             .collect();
 
@@ -740,7 +800,12 @@ impl EvalInventorySnapshot {
                     }
                 } else if !cur.legacy_loaded {
                     cur.legacy_loaded = true;
-                    for (k, e) in read_sst_all(sst, kr_ref)? {
+                    let entries = if let Some(ref mut f) = cur.file {
+                        read_legacy_sst_from_file(f, sst, kr_ref)?
+                    } else {
+                        read_sst_all(sst, kr_ref)?
+                    };
+                    for (k, e) in entries {
                         cur.buf.push_back((k, e.version_ns, e.deleted));
                     }
                 } else {
@@ -1004,64 +1069,119 @@ impl LinkedTextSnapshot {
         &self,
         ns: LsmNamespace,
         qctx: &crate::query::executor::QueryExecutionContext,
-        mut consume: impl FnMut(&str, &[u8]) -> Result<()>,
+        consume: impl FnMut(&str, &[u8]) -> Result<()>,
     ) -> Result<()> {
-        let prefix = EvalLsmStore::composite_key(ns, "");
-        let mut rows = BTreeMap::<String, LsmEntry>::new();
-        let mut reserved = 0usize;
-        // Release the merge reservation on every path, so a caller that retries after a
-        // concurrent `.tsst` unlink (or fails on its budget) is not left charged (`TRA-337`).
-        let result = (|| -> Result<()> {
-            let mut merge = |k: String, v: LsmEntry| {
-                qctx.check()?;
-                if k.starts_with(&prefix)
-                    && rows
-                        .get(&k)
-                        .is_none_or(|prior| prior.version_ns <= v.version_ns)
-                {
-                    let bytes = 128 + k.len() + v.payload.len();
+        visit_linked_rows_budgeted(&self.mem, &self.ssts, self.keys.as_ref(), ns, qctx, consume)
+    }
+}
+
+/// Budgeted merge-and-visit of one namespace over a captured memtable slice and `.tsst`
+/// descriptors: `.tsst` blocks are streamed off-lock, `qctx.check()` runs per row and every
+/// merged row is charged to `qctx` while it is held (not while a replicated log entry is
+/// applied). Shared by [`LinkedTextSnapshot`] and
+/// [`EvalLsmLinkedSnapshot`] (`TRA-337`).
+fn visit_linked_rows_budgeted(
+    mem: &BTreeMap<String, LsmEntry>,
+    ssts: &[SstMeta],
+    keys: Option<&KeyRing>,
+    ns: LsmNamespace,
+    qctx: &crate::query::executor::QueryExecutionContext,
+    mut consume: impl FnMut(&str, &[u8]) -> Result<()>,
+) -> Result<()> {
+    let prefix = EvalLsmStore::composite_key(ns, "");
+    let mut rows = BTreeMap::<String, LsmEntry>::new();
+    let mut reserved = 0usize;
+    // While a replicated log entry is applied, merged rows are not charged, like the snapshot
+    // they come from (`EvalLsmStore::linked_search_text_snapshot`): one node's memory budget
+    // must not fail a committed entry on some replicas only (`TRA-337`).
+    let charge_rows = !(crate::engine::in_replicated_apply()
+        || crate::cluster::multi_raft::current_raft_apply_entry().is_some());
+    // Release the merge reservation on every path, so a caller that retries after a
+    // concurrent `.tsst` unlink (or fails on its budget) is not left charged (`TRA-337`).
+    let result = (|| -> Result<()> {
+        let mut merge = |k: String, v: LsmEntry| {
+            qctx.check()?;
+            if k.starts_with(&prefix)
+                && rows
+                    .get(&k)
+                    .is_none_or(|prior| prior.version_ns <= v.version_ns)
+            {
+                let bytes = 128 + k.len() + v.payload.len();
+                if charge_rows {
                     qctx.reserve_memory(bytes)?;
                     reserved += bytes;
-                    let klen = k.len();
-                    if let Some(old) = rows.insert(k, v) {
-                        let bytes = 128 + klen + old.payload.len();
-                        qctx.release_memory(bytes);
-                        reserved -= bytes;
-                    }
                 }
-                Ok(true)
-            };
-            for sst in &self.ssts {
-                qctx.check()?;
-                if sst_key_range_overlaps_prefix(sst, &prefix) {
-                    visit_sst_prefix_streaming(sst, &prefix, self.keys.as_ref(), &mut merge)?;
+                let klen = k.len();
+                if let Some(old) = rows.insert(k, v)
+                    && charge_rows
+                {
+                    let bytes = 128 + klen + old.payload.len();
+                    qctx.release_memory(bytes);
+                    reserved -= bytes;
                 }
             }
-            for (k, v) in self
-                .mem
-                .range(prefix.clone()..)
-                .take_while(|(k, _)| k.starts_with(&prefix))
-            {
-                merge(k.clone(), v.clone())?;
+            Ok(true)
+        };
+        for sst in ssts {
+            qctx.check()?;
+            if sst_key_range_overlaps_prefix(sst, &prefix) {
+                visit_sst_prefix_streaming(sst, &prefix, keys, &mut merge)?;
             }
-            for (key, row) in &rows {
-                qctx.check()?;
-                if !row.deleted {
-                    consume(key, &row.payload)?;
-                }
+        }
+        for (k, v) in mem
+            .range(prefix.clone()..)
+            .take_while(|(k, _)| k.starts_with(&prefix))
+        {
+            merge(k.clone(), v.clone())?;
+        }
+        for (key, row) in &rows {
+            qctx.check()?;
+            if !row.deleted {
+                consume(key, &row.payload)?;
             }
-            Ok(())
-        })();
-        qctx.release_memory(reserved);
-        result
+        }
+        Ok(())
+    })();
+    qctx.release_memory(reserved);
+    result
+}
+
+impl EvalLsmStore {
+    /// Budgeted snapshot for text search (`WHERE MATCHES`, `BM25_SCORE`, `search_fulltext`,
+    /// `search_hybrid`). Built by [`Self::linked_text_snapshot`], so every cloned memtable entry
+    /// and `.tsst` descriptor is charged to `qctx`, and only the linked-text namespaces
+    /// (`MediaAsset`, `ComputerAction`, `VoiceTurn`, `MediaTrack`, `MediaChunk`) and the `.tsst`
+    /// files that overlap them are cloned under the caller's `DbInner` guard (`TRA-337`). Read
+    /// it with the `visit_*_budgeted` methods of [`EvalLsmLinkedSnapshot`].
+    ///
+    /// While a replicated log entry is applied, the snapshot is taken uncharged, as before
+    /// `TRA-337`, so a committed entry that reads linked text applies the same way on every
+    /// replica and build instead of failing on one node's memory budget.
+    pub(crate) fn linked_search_text_snapshot(
+        &self,
+        qctx: &crate::query::executor::QueryExecutionContext,
+    ) -> Result<EvalLsmLinkedSnapshot> {
+        if crate::engine::in_replicated_apply()
+            || crate::cluster::multi_raft::current_raft_apply_entry().is_some()
+        {
+            return Ok(self.snapshot_linked_text_reader());
+        }
+        let snap = self.linked_text_snapshot(qctx)?;
+        Ok(EvalLsmLinkedSnapshot {
+            memtable: snap.mem,
+            ssts: snap.ssts,
+            key_ring: snap.keys,
+        })
     }
 }
 
 /// Dedicated LSM-Tree engine for mutable agent evaluation entities.
 /// Lightweight lock-free reader snapshot of `EvalLsmStore` for off-lock scans of linked
 /// text/media/checkpoint/sensor namespaces (`MediaAsset`, `ComputerAction`, `VoiceTurn`,
-/// `MediaTrack`, `MediaChunk`, `Checkpoint`, `SensorFrame`). Created in O(1) without disk I/O
-/// while holding `DbInner`'s lock so callers can scan `.tsst` files completely off-lock.
+/// `MediaTrack`, `MediaChunk`, `Checkpoint`, `SensorFrame`). Created without disk I/O while
+/// holding `DbInner`'s lock: it clones the SST metadata list and every memtable entry in those
+/// namespaces, so its cost grows with those memtable entries. Callers then scan the `.tsst`
+/// files off-lock.
 pub struct EvalLsmLinkedSnapshot {
     memtable: BTreeMap<String, LsmEntry>,
     ssts: Vec<SstMeta>,
@@ -1069,6 +1189,15 @@ pub struct EvalLsmLinkedSnapshot {
 }
 
 impl EvalLsmLinkedSnapshot {
+    /// Approximate heap bytes of the memtable entries cloned into this snapshot (key, payload
+    /// and a fixed per-entry overhead), so a query can charge the clone to its memory budget.
+    pub fn memtable_bytes(&self) -> usize {
+        self.memtable
+            .iter()
+            .map(|(k, e)| k.len().saturating_add(e.payload.len()).saturating_add(64))
+            .fold(0usize, usize::saturating_add)
+    }
+
     fn merged_prefix(&self, full_prefix: String) -> Result<BTreeMap<String, LsmEntry>> {
         let mut merged: BTreeMap<String, LsmEntry> = BTreeMap::new();
         for sst in &self.ssts {
@@ -1179,8 +1308,108 @@ impl EvalLsmLinkedSnapshot {
     }
 }
 
+/// Budgeted streaming readers used by text search (`TRA-337`). Unlike the `all_*` methods,
+/// which merge and decode a whole namespace before the caller sees a row, these stream the
+/// `.tsst` blocks, run `qctx.check()` per row and charge each merged row to `qctx` while it
+/// is held; the callback charges whatever it keeps.
+impl EvalLsmLinkedSnapshot {
+    fn visit_with_key_budgeted(
+        &self,
+        ns: LsmNamespace,
+        qctx: &crate::query::executor::QueryExecutionContext,
+        consume: impl FnMut(&str, &[u8]) -> Result<()>,
+    ) -> Result<()> {
+        visit_linked_rows_budgeted(
+            &self.memtable,
+            &self.ssts,
+            self.key_ring.as_ref(),
+            ns,
+            qctx,
+            consume,
+        )
+    }
+
+    pub(crate) fn visit_media_assets_budgeted(
+        &self,
+        qctx: &crate::query::executor::QueryExecutionContext,
+        mut f: impl FnMut(MediaAsset) -> Result<()>,
+    ) -> Result<()> {
+        self.visit_with_key_budgeted(LsmNamespace::MediaAsset, qctx, |_, payload| {
+            f(MediaAsset::decode_bin(payload)?)
+        })
+    }
+
+    pub(crate) fn visit_computer_actions_budgeted(
+        &self,
+        qctx: &crate::query::executor::QueryExecutionContext,
+        mut f: impl FnMut(ComputerAction) -> Result<()>,
+    ) -> Result<()> {
+        self.visit_with_key_budgeted(LsmNamespace::ComputerAction, qctx, |_, payload| {
+            f(ComputerAction::decode_bin(payload)?)
+        })
+    }
+
+    pub(crate) fn visit_voice_turns_budgeted(
+        &self,
+        qctx: &crate::query::executor::QueryExecutionContext,
+        mut f: impl FnMut(VoiceTurn) -> Result<()>,
+    ) -> Result<()> {
+        self.visit_with_key_budgeted(LsmNamespace::VoiceTurn, qctx, |_, payload| {
+            f(VoiceTurn::decode_bin(payload)?)
+        })
+    }
+
+    /// Budgeted form of [`Self::all_media_tracks`]: each live track is passed to `f`, in track
+    /// key order, with its chunk rows attached in `(start_ms, end_ms, chunk_index)` order. The
+    /// decoded chunk rows are charged to `qctx` until every track has been visited.
+    pub(crate) fn visit_media_tracks_budgeted(
+        &self,
+        qctx: &crate::query::executor::QueryExecutionContext,
+        mut f: impl FnMut(MediaTrack) -> Result<()>,
+    ) -> Result<()> {
+        let chunk_ns = EvalLsmStore::composite_key(LsmNamespace::MediaChunk, "");
+        let mut chunks: HashMap<String, Vec<MediaChunkRef>> = HashMap::new();
+        let mut held = 0usize;
+        let result = (|| -> Result<()> {
+            self.visit_with_key_budgeted(LsmNamespace::MediaChunk, qctx, |key, payload| {
+                // Chunk rows are keyed `<track_id>:<10-digit index>`, exactly the rows
+                // `scan_media_chunk_rows` attaches to a track.
+                let Some((track_id, idx)) = key
+                    .strip_prefix(chunk_ns.as_str())
+                    .and_then(|rest| rest.rsplit_once(':'))
+                else {
+                    return Ok(());
+                };
+                if idx.len() != 10 || !idx.bytes().all(|b| b.is_ascii_digit()) {
+                    return Ok(());
+                }
+                let bytes = 128 + key.len() + payload.len();
+                qctx.reserve_memory(bytes)?;
+                held += bytes;
+                chunks
+                    .entry(track_id.to_string())
+                    .or_default()
+                    .push(MediaChunkRef::decode_bin(payload)?);
+                Ok(())
+            })?;
+            self.visit_with_key_budgeted(LsmNamespace::MediaTrack, qctx, |_, payload| {
+                let mut track = MediaTrack::decode_bin(payload)?;
+                let mut track_chunks = chunks.remove(&track.track_id).unwrap_or_default();
+                track_chunks.sort_by_key(|c| (c.start_ms, c.end_ms, c.chunk_index));
+                track.chunks = track_chunks;
+                f(track)
+            })
+        })();
+        qctx.release_memory(held);
+        result
+    }
+}
+
 pub struct EvalLsmStore {
     dir: PathBuf,
+    /// Set on stores that back a Multi-Raft group. A lagging peer can still hold a deleted key
+    /// after local SST compaction, so keep delete markers for its next snapshot (`TRA-15`).
+    pub(crate) retain_raft_tombstones: bool,
     memtable: BTreeMap<String, LsmEntry>,
     memtable_bytes: usize,
     flush_threshold_bytes: usize,
@@ -1283,6 +1512,7 @@ impl EvalLsmStore {
         };
         Ok(Self {
             dir,
+            retain_raft_tombstones: false,
             memtable: BTreeMap::new(),
             memtable_bytes: 0,
             flush_threshold_bytes: flush_threshold_bytes.max(32 * 1024),
@@ -1324,8 +1554,10 @@ impl EvalLsmStore {
         }
     }
 
-    /// Snapshot metadata needed to compute exact `EvalInventoryCounts` completely off the
-    /// `DbInner::read()` lock (only called on cache miss, e.g. first scrape after restart).
+    /// Snapshot metadata needed to compute exact `EvalInventoryCounts` off the `DbInner::read()`
+    /// lock (only called on cache miss, e.g. first scrape after restart). Call it while holding
+    /// the lock: it opens a handle on every local `.tsst` (one `open` per SST, no data reads), so
+    /// a compaction or publish that unlinks a file afterwards cannot fail the count (`TRA-377`).
     pub fn snapshot_for_inventory_counts(&self) -> EvalInventorySnapshot {
         let expected_gen = self.inventory_gen.load(Ordering::Acquire);
         let memtable_entries = self
@@ -1333,8 +1565,14 @@ impl EvalLsmStore {
             .iter()
             .map(|(k, e)| (k.clone(), e.version_ns, e.deleted))
             .collect();
+        let files = self
+            .ssts
+            .iter()
+            .map(|sst| File::open(&sst.path).ok())
+            .collect();
         EvalInventorySnapshot {
             ssts: self.ssts.clone(),
+            files,
             memtable_entries,
             key_ring: self.key_ring.clone(),
             expected_gen,
@@ -1757,7 +1995,8 @@ impl EvalLsmStore {
             .filter(|s| s.remote_key.is_none())
             .collect();
         let local_count = local.len();
-        let keep_tombstones = local_count != self.ssts.len()
+        let keep_tombstones = self.retain_raft_tombstones
+            || local_count != self.ssts.len()
             || !self.pending_remote.is_empty()
             || !self.memtable.is_empty();
         local.sort_unstable_by(|a, b| a.min_key.cmp(&b.min_key));
@@ -2056,6 +2295,11 @@ impl EvalLsmStore {
     /// O(log B) block-indexed point lookup: checks Bloom filter + binary searches 64-entry blocks
     /// so only ONE small block is ever read & decompressed from disk!
     fn get_exact_entry(&self, ns: LsmNamespace, key: &str) -> Result<Option<LsmEntry>> {
+        Ok(self.get_exact_revision(ns, key)?.filter(|e| !e.deleted))
+    }
+
+    /// Point lookup of the winning revision of one key, including a delete marker.
+    fn get_exact_revision(&self, ns: LsmNamespace, key: &str) -> Result<Option<LsmEntry>> {
         let ck = Self::composite_key(ns, key);
         let mut best: Option<LsmEntry> = self.memtable.get(&ck).cloned();
 
@@ -2071,7 +2315,7 @@ impl EvalLsmStore {
             }
         }
 
-        Ok(best.filter(|e| !e.deleted))
+        Ok(best)
     }
 
     fn get_exact(&self, ns: LsmNamespace, key: &str) -> Result<Option<Vec<u8>>> {
@@ -2289,11 +2533,11 @@ impl EvalLsmStore {
 
     pub fn all_scores(&self) -> Result<Vec<EvalScore>> {
         if let Some(hot) = self.get_or_build_hot_score_index()? {
-            SCORE_ROWS_DECODED_OR_CLONED.fetch_add(hot.scores.len() as u64, Ordering::Relaxed);
+            note_score_rows_decoded_or_cloned(hot.scores.len() as u64);
             return Ok(hot.scores.clone());
         }
         let rows = self.scan_prefix(LsmNamespace::Score, "")?;
-        SCORE_ROWS_DECODED_OR_CLONED.fetch_add(rows.len() as u64, Ordering::Relaxed);
+        note_score_rows_decoded_or_cloned(rows.len() as u64);
         rows.into_iter()
             .map(|(_, bytes)| EvalScore::decode_bin(&bytes))
             .collect()
@@ -2884,7 +3128,7 @@ impl EvalLsmStore {
             if !raw_score_payload_may_match_filter(&entry.payload, filter) {
                 continue;
             }
-            SCORE_ROWS_DECODED_OR_CLONED.fetch_add(1, Ordering::Relaxed);
+            note_score_rows_decoded_or_cloned(1);
             let sc = EvalScore::decode_bin(&entry.payload)?;
             if score_matches_filter(&sc, filter) {
                 out.push(sc);
@@ -2952,7 +3196,7 @@ impl EvalLsmStore {
                         if !raw_score_payload_may_match_filter(&entry.payload, filter) {
                             return Ok(true);
                         }
-                        SCORE_ROWS_DECODED_OR_CLONED.fetch_add(1, Ordering::Relaxed);
+                        note_score_rows_decoded_or_cloned(1);
                         let sc = EvalScore::decode_bin(&entry.payload)?;
                         if score_matches_filter(&sc, filter) {
                             f(&sc);
@@ -3017,6 +3261,7 @@ impl EvalLsmStore {
                     candidate_keys.insert(k.clone());
                 }
             }
+            note_score_entries_buffered(candidate_keys.len() as u64);
             for ck in candidate_keys {
                 let Some(raw_key) = ck.strip_prefix(SCORE_NS_PREFIX) else {
                     continue;
@@ -3027,7 +3272,7 @@ impl EvalLsmStore {
                 if winner.deleted || !raw_score_payload_may_match_filter(&winner.payload, filter) {
                     continue;
                 }
-                SCORE_ROWS_DECODED_OR_CLONED.fetch_add(1, Ordering::Relaxed);
+                note_score_rows_decoded_or_cloned(1);
                 let sc = EvalScore::decode_bin(&winner.payload)?;
                 if score_matches_filter(&sc, filter) {
                     f(&sc);
@@ -3084,6 +3329,7 @@ impl EvalLsmStore {
                 }
             }
         }
+        note_score_entries_buffered(merged.len() as u64);
 
         for (_, entry) in merged {
             if entry.deleted {
@@ -3092,7 +3338,7 @@ impl EvalLsmStore {
             if !raw_score_payload_may_match_filter(&entry.payload, filter) {
                 continue;
             }
-            SCORE_ROWS_DECODED_OR_CLONED.fetch_add(1, Ordering::Relaxed);
+            note_score_rows_decoded_or_cloned(1);
             let sc = EvalScore::decode_bin(&entry.payload)?;
             if score_matches_filter(&sc, filter) {
                 f(&sc);
@@ -3779,76 +4025,104 @@ impl EvalLsmStore {
         Ok(Some(JsonValue::Array(entries).to_canonical_string()))
     }
 
-    /// Stream all live keyed-table namespaces as bounded JSON array chunks (`target_chunk_bytes`),
+    /// Stream all keyed-table namespaces as bounded JSON array chunks (`target_chunk_bytes`),
     /// invoking `emit` for each non-empty chunk so arbitrarily large score, memory, media, or
-    /// checkpoint stores never assemble a single monolithic snapshot chunk (`TRA-64`).
+    /// checkpoint stores never assemble a single monolithic snapshot chunk (`TRA-64`). Each chunk
+    /// also carries the stored version of its rows and the retained deletes (`TRA-15`).
     pub fn stream_keyed_tables_chunks<F>(&self, target_chunk_bytes: usize, emit: F) -> Result<usize>
     where
         F: FnMut(String) -> Result<()>,
     {
         Self::stream_keyed_snapshot_namespaces(
             target_chunk_bytes,
-            |ns| self.scan_prefix(ns, ""),
+            |ns| self.scan_keyed_snapshot_namespace(ns),
             emit,
         )
     }
 
-    /// Read every live entry of one keyed snapshot namespace (`TRA-64`). The whole namespace is
-    /// materialized, as in [`Self::stream_keyed_tables_chunks`].
+    /// Read the winning revision of every key in one keyed snapshot namespace (`TRA-64`). The
+    /// whole namespace is materialized, as in [`Self::stream_keyed_tables_chunks`]. Deletes are
+    /// included so that a follower that missed one removes the key on install (`TRA-15`). Score
+    /// deletes stay out, as before: an imported score takes its version from its payload.
     pub(crate) fn scan_keyed_snapshot_namespace(
         &self,
         ns: LsmNamespace,
-    ) -> Result<Vec<(String, Vec<u8>)>> {
-        self.scan_prefix(ns, "")
+    ) -> Result<Vec<KeyedSnapshotRow>> {
+        let prefix = Self::composite_key(ns, "");
+        Ok(self
+            .merged_prefix(prefix.clone(), None)?
+            .into_iter()
+            .filter(|(_, e)| !(e.deleted && ns == LsmNamespace::Score))
+            .map(|(k, e)| KeyedSnapshotRow {
+                key: k.strip_prefix(&prefix).unwrap_or(&k).to_string(),
+                version_ns: e.version_ns,
+                payload: (!e.deleted).then_some(e.payload),
+            })
+            .collect())
     }
 
     /// Chunking core of [`Self::stream_keyed_tables_chunks`]. `scan_ns` is called once per keyed
     /// snapshot namespace, in order, and `emit` is never called from inside `scan_ns`, so a
     /// caller can hold a store lock only while one namespace is scanned (`TRA-64`).
+    ///
+    /// Rows keep the three-field `[ns, key, payload]` shape. A delete has a `null` payload, and
+    /// every chunk ends with one `{"keyed_versions_ns": [...]}` object that lists the stored
+    /// version of each row in order (`TRA-15`). Decoders from before that change skip the object
+    /// and the deletes, and import the live rows as they did.
     pub(crate) fn stream_keyed_snapshot_namespaces<S, F>(
         target_chunk_bytes: usize,
         mut scan_ns: S,
         mut emit: F,
     ) -> Result<usize>
     where
-        S: FnMut(LsmNamespace) -> Result<Vec<(String, Vec<u8>)>>,
+        S: FnMut(LsmNamespace) -> Result<Vec<KeyedSnapshotRow>>,
         F: FnMut(String) -> Result<()>,
     {
+        // `,{"keyed_versions_ns":[]}` around the version list that closes each chunk.
+        let trailer_len = KEYED_VERSIONS_FIELD.len() + 8;
         let budget = target_chunk_bytes.max(64 * 1024);
         let init_cap = budget.min(2 * 1024 * 1024).saturating_add(1024);
         let mut cur_buf = String::with_capacity(init_cap);
         cur_buf.push('[');
-        let mut cur_count = 0usize;
+        let mut cur_versions: Vec<JsonValue> = Vec::new();
+        let mut versions_len = trailer_len;
         let mut emitted = 0usize;
 
         for &ns in Self::KEYED_SNAPSHOT_NAMESPACES {
             let rows = scan_ns(ns)?;
-            for (key, payload) in rows {
+            for row in rows {
                 let entry_str = JsonValue::Array(vec![
                     JsonValue::Int(ns as u8 as i64),
-                    JsonValue::String(key),
-                    JsonValue::String(crate::codec::base64::base64_encode(&payload)),
+                    JsonValue::String(row.key),
+                    row.payload.map_or(JsonValue::Null, |payload| {
+                        JsonValue::String(crate::codec::base64::base64_encode(&payload))
+                    }),
                 ])
                 .to_canonical_string();
-                let sep_len = usize::from(cur_count > 0);
-                if cur_count > 0 && cur_buf.len() + sep_len + entry_str.len() + 1 > budget {
-                    cur_buf.push(']');
+                let version = row.version_ns.to_string();
+                // Two quotes and a separator around each listed version.
+                let version_len = version.len() + 3;
+                if !cur_versions.is_empty()
+                    && cur_buf.len() + 1 + entry_str.len() + versions_len + version_len + 1 > budget
+                {
+                    close_keyed_snapshot_chunk(&mut cur_buf, std::mem::take(&mut cur_versions));
                     let out = std::mem::replace(&mut cur_buf, String::with_capacity(init_cap));
                     cur_buf.push('[');
-                    cur_count = 0;
+                    versions_len = trailer_len;
                     emit(out)?;
                     emitted += 1;
                 }
-                if cur_count > 0 {
+                if !cur_versions.is_empty() {
                     cur_buf.push(',');
                 }
                 cur_buf.push_str(&entry_str);
-                cur_count += 1;
+                cur_versions.push(JsonValue::String(version));
+                versions_len += version_len;
             }
         }
 
-        if cur_count > 0 {
-            cur_buf.push(']');
+        if !cur_versions.is_empty() {
+            close_keyed_snapshot_chunk(&mut cur_buf, cur_versions);
             emit(cur_buf)?;
             emitted += 1;
         }
@@ -3870,8 +4144,32 @@ impl EvalLsmStore {
         let arr = v
             .as_array()
             .ok_or_else(|| DbError::Corruption("keyed_tables_state must be a JSON array".into()))?;
+        // A chunk streamed since `TRA-15` ends with the stored version of every preceding row.
+        // Without it (older leaders and the legacy export) live rows take the local import clock.
+        let (rows, versions) = match arr.split_last() {
+            Some((tail, rows)) if tail.get(KEYED_VERSIONS_FIELD).is_some() => {
+                let versions = tail
+                    .get(KEYED_VERSIONS_FIELD)
+                    .and_then(JsonValue::as_array)
+                    .filter(|list| list.len() == rows.len())
+                    .ok_or_else(|| {
+                        DbError::Corruption("keyed snapshot version count mismatch".into())
+                    })?
+                    .iter()
+                    .map(|v| {
+                        v.as_str()
+                            .and_then(|s| s.parse::<u64>().ok())
+                            .ok_or_else(|| {
+                                DbError::Corruption("invalid keyed snapshot version".into())
+                            })
+                    })
+                    .collect::<Result<Vec<u64>>>()?;
+                (rows, Some(versions))
+            }
+            _ => (arr, None),
+        };
         let now_ns = crate::model::ids::now_unix_nanos().max(1);
-        for item in arr {
+        for (index, item) in rows.iter().enumerate() {
             let Some(parts) = item.as_array() else {
                 continue;
             };
@@ -3882,9 +4180,6 @@ impl EvalLsmStore {
                 continue;
             };
             let Some(key) = parts[1].as_str() else {
-                continue;
-            };
-            let Some(b64) = parts[2].as_str() else {
                 continue;
             };
             let ns = match ns_num {
@@ -3911,12 +4206,39 @@ impl EvalLsmStore {
                 21 => LsmNamespace::MediaChunk,
                 _ => continue,
             };
+            let leader_version = versions.as_ref().map(|list| list[index]);
+            let Some(b64) = parts[2].as_str() else {
+                match (leader_version, &parts[2]) {
+                    // A delete this follower may have missed. Score deletes are never streamed.
+                    (Some(version), JsonValue::Null) => {
+                        if ns != LsmNamespace::Score {
+                            let version = self.snapshot_import_version(ns, key, version)?;
+                            self.delete_raw(ns, key, version)?;
+                            if ns == LsmNamespace::MediaTrack {
+                                self.media_chunk_counts.remove(key);
+                            }
+                        }
+                    }
+                    (Some(_), _) => {
+                        return Err(DbError::Corruption("invalid keyed snapshot payload".into()));
+                    }
+                    // Unversioned chunks carry live rows only.
+                    (None, _) => {}
+                }
+                continue;
+            };
             let payload = crate::codec::base64::base64_decode(b64)?;
             if ns == LsmNamespace::Score {
+                // Older v2 snapshots duplicated live scores here. The payload version keeps
+                // later CDC sequence numbers ordered (`TRA-201`).
                 let sc = EvalScore::decode_bin(&payload)?;
                 self.put_raw(ns, key, sc.version_ns, payload)?;
             } else {
-                self.put_raw(ns, key, now_ns, payload)?;
+                let version = match leader_version {
+                    Some(version) => self.snapshot_import_version(ns, key, version)?,
+                    None => now_ns,
+                };
+                self.put_raw(ns, key, version, payload)?;
             }
             if let Some(keys) = seen.as_deref_mut()
                 && matches!(ns_num, 1 | 7 | 10 | 11 | 12..=21)
@@ -3931,6 +4253,22 @@ impl EvalLsmStore {
         Ok(())
     }
 
+    /// Version for one imported snapshot revision (`TRA-15`). The leader's stored version lets
+    /// later writes order the same way on every replica. A replica clock can still have stamped
+    /// a newer local revision of the key (media tracks and chunks take the local clock), so step
+    /// just past it and keep the leader's row authoritative, as the import clock did before.
+    fn snapshot_import_version(
+        &self,
+        ns: LsmNamespace,
+        key: &str,
+        leader_version: u64,
+    ) -> Result<u64> {
+        Ok(match self.get_exact_revision(ns, key)? {
+            Some(local) if local.version_ns > leader_version => local.version_ns.saturating_add(1),
+            _ => leader_version,
+        })
+    }
+
     pub fn delete_media_track(&mut self, track_id: &str, version_ns: u64) -> Result<()> {
         self.delete_raw(LsmNamespace::MediaTrack, track_id, version_ns)?;
         let existing = self.scan_media_chunk_rows(track_id)?;
@@ -3941,8 +4279,10 @@ impl EvalLsmStore {
         Ok(())
     }
 
-    /// Capture an O(1) lock-free snapshot of SST metadata and linked-namespace memtable entries
-    /// (zero disk I/O) so callers can scan linked text/media/checkpoint/sensor records off-lock.
+    /// Capture a snapshot of SST metadata and linked-namespace memtable entries (zero disk I/O)
+    /// so callers can scan linked text/media/checkpoint/sensor records off-lock. It clones every
+    /// memtable entry in those namespaces, so it is O(those entries), not O(1), and it runs
+    /// under the caller's lock. [`EvalLsmLinkedSnapshot::memtable_bytes`] reports the clone size.
     pub fn snapshot_linked_text_reader(&self) -> EvalLsmLinkedSnapshot {
         let mut memtable = BTreeMap::new();
         for ns in [
@@ -4009,7 +4349,7 @@ impl EvalLsmStore {
             f.sync_data()?;
         }
         fs::rename(&tmp, &dst)?;
-        File::open(&self.dir)?.sync_all()?;
+        crate::storage::kernel_io::sync_dir(&self.dir)?;
         Ok(())
     }
 }
@@ -4216,7 +4556,7 @@ fn write_sst(
         f.sync_data()?;
     }
     fs::rename(&tmp_path, &final_path)?;
-    File::open(dir)?.sync_all()?;
+    crate::storage::kernel_io::sync_dir(dir)?;
 
     let score_zm = Some(Arc::new(build_score_zonemap_from_entries(&all_items)));
 
@@ -5120,12 +5460,7 @@ fn read_sst_all(
         )));
     }
     // Legacy v1 single-block `.tsst` fallback (rejected if at-rest encryption is active!)
-    let active_kr = key_ring.filter(|k| k.has_master_key());
-    if active_kr.is_some() {
-        return Err(DbError::Corruption(
-            "legacy plaintext v1 .tsst rejected while at-rest encryption is configured (downgrade protection)".into(),
-        ));
-    }
+    reject_legacy_sst_under_encryption(key_ring)?;
     let data = if sst.path.exists() {
         fs::read(&sst.path)?
     } else if let (Some(rkey), Some(store)) = (&sst.remote_key, &sst.remote_store) {
@@ -5133,6 +5468,33 @@ fn read_sst_all(
     } else {
         return Err(DbError::NotFound(format!("SST {:?} missing", sst.path)));
     };
+    decode_legacy_sst(sst, &data)
+}
+
+/// Read a legacy v1 single-block `.tsst` through a handle opened before a compaction or
+/// publish could unlink its path (`TRA-377`). Same checks as the path read in `read_sst_all`.
+fn read_legacy_sst_from_file(
+    file: &mut File,
+    sst: &SstMeta,
+    key_ring: Option<&KeyRing>,
+) -> Result<Vec<(String, LsmEntry)>> {
+    reject_legacy_sst_under_encryption(key_ring)?;
+    let mut data = Vec::new();
+    file.rewind()?;
+    file.read_to_end(&mut data)?;
+    decode_legacy_sst(sst, &data)
+}
+
+fn reject_legacy_sst_under_encryption(key_ring: Option<&KeyRing>) -> Result<()> {
+    if key_ring.is_some_and(|k| k.has_master_key()) {
+        return Err(DbError::Corruption(
+            "legacy plaintext v1 .tsst rejected while at-rest encryption is configured (downgrade protection)".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn decode_legacy_sst(sst: &SstMeta, data: &[u8]) -> Result<Vec<(String, LsmEntry)>> {
     if data.len() < 16 || &data[0..4] != TSST_MAGIC {
         return Err(DbError::Corruption("invalid .tsst magic".into()));
     }
@@ -8185,7 +8547,7 @@ impl ScoreHotIndex {
                     for &idx_u32 in slice {
                         let idx = idx_u32 as usize;
                         if self.matches_idx(idx, filter, target_pid, target_name, target_cfg) {
-                            SCORE_ROWS_DECODED_OR_CLONED.fetch_add(1, Ordering::Relaxed);
+                            note_score_rows_decoded_or_cloned(1);
                             out.push(self.scores[idx].clone());
                             if lim == Some(out.len()) {
                                 break;
@@ -8196,7 +8558,7 @@ impl ScoreHotIndex {
                 HotCandidateIter::All(n) => {
                     for idx in 0..n {
                         if self.matches_idx(idx, filter, target_pid, target_name, target_cfg) {
-                            SCORE_ROWS_DECODED_OR_CLONED.fetch_add(1, Ordering::Relaxed);
+                            note_score_rows_decoded_or_cloned(1);
                             out.push(self.scores[idx].clone());
                             if lim == Some(out.len()) {
                                 break;
@@ -8244,7 +8606,7 @@ impl ScoreHotIndex {
             matched.truncate(lim);
         }
         matched.sort_unstable_by(cmp_desc);
-        SCORE_ROWS_DECODED_OR_CLONED.fetch_add(matched.len() as u64, Ordering::Relaxed);
+        note_score_rows_decoded_or_cloned(matched.len() as u64);
         matched
             .into_iter()
             .map(|(_, idx)| self.scores[idx as usize].clone())
@@ -8371,6 +8733,50 @@ impl ScoreHotIndex {
 mod tests {
     use super::*;
     use crate::model::eval::ScoreSource;
+
+    /// TRA-337: the budgeted linked-text reader charges every merged row to the query budget,
+    /// except while a replicated log entry is applied, so a node-local budget cannot fail a
+    /// committed entry on some replicas only.
+    #[test]
+    fn tra337_linked_row_charge_is_skipped_in_replicated_apply() {
+        let ns = LsmNamespace::MediaAsset;
+        let mut mem = BTreeMap::new();
+        for (version_ns, key) in [(1u64, "a"), (2, "b")] {
+            mem.insert(
+                EvalLsmStore::composite_key(ns, key),
+                LsmEntry {
+                    version_ns,
+                    deleted: false,
+                    payload: vec![7; 64],
+                },
+            );
+        }
+        // Each row is charged 128 bytes plus its key and payload, so a 128-byte budget
+        // refuses the first one.
+        let read = |budget: usize| {
+            let qctx = crate::query::executor::QueryExecutionContext::new(None, budget, None);
+            let mut rows = 0usize;
+            let res = visit_linked_rows_budgeted(&mem, &[], None, ns, &qctx, |_, _| {
+                rows += 1;
+                Ok(())
+            });
+            (res, rows)
+        };
+        let (res, rows) = read(128);
+        assert!(
+            matches!(res, Err(DbError::ResourceExhausted(ref m)) if m.contains("max_query_memory_bytes")),
+            "{res:?}"
+        );
+        assert_eq!(rows, 0);
+        let (res, rows) = read(1 << 20);
+        assert!(res.is_ok(), "{res:?}");
+        assert_eq!(rows, 2);
+
+        let _apply = crate::engine::ReplicatedApplyGuard::enter(0);
+        let (res, rows) = read(128);
+        assert!(res.is_ok(), "a replicated apply must not be refused by the budget: {res:?}");
+        assert_eq!(rows, 2);
+    }
 
     #[test]
     fn tra285_pending_value_cannot_outlive_newer_delete_during_eval_merge() {
@@ -8845,5 +9251,136 @@ mod tests {
         assert!(EvalLsmStore::open_with_keyring(&dir, 4 * 1024 * 1024, Some(kr_wrong)).is_err());
         assert!(EvalLsmStore::open_with_keyring(&dir, 4 * 1024 * 1024, None).is_err());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn tra15_dir(tag: &str) -> PathBuf {
+        std::env::temp_dir().join(format!("tra15-keyed-{tag}-{}", SpanId::new_random().to_hex()))
+    }
+
+    fn tra15_memory(id: &str, version: u64, content: &str) -> MemoryRecord {
+        let raw = format!(
+            r#"{{"memory_id":"{id}","user_id":"{id}","valid_from_ns":1,"recorded_ns":{version},"content":"{content}"}}"#
+        );
+        MemoryRecord::from_json(&json::parse(&raw).unwrap()).unwrap()
+    }
+
+    fn tra15_content(lsm: &EvalLsmStore, id: &str) -> Option<String> {
+        lsm.get_memory(id).unwrap().map(|m| m.content)
+    }
+
+    fn tra15_chunks(lsm: &EvalLsmStore) -> Vec<String> {
+        let mut chunks = Vec::new();
+        lsm.stream_keyed_tables_chunks(64 * 1024, |chunk| {
+            chunks.push(chunk);
+            Ok(())
+        })
+        .unwrap();
+        chunks
+    }
+
+    #[test]
+    fn tra15_raft_store_keeps_deletes_through_full_compaction() {
+        for retain in [false, true] {
+            let dir = tra15_dir("compact");
+            let mut lsm = EvalLsmStore::open(&dir, 64 * 1024).unwrap();
+            lsm.retain_raft_tombstones = retain;
+            lsm.put_memory(&tra15_memory("a", 100, "removed")).unwrap();
+            lsm.flush().unwrap();
+            lsm.delete_memory("a", 200).unwrap();
+            lsm.compact_all().unwrap();
+            let rows = lsm.scan_keyed_snapshot_namespace(LsmNamespace::Memory).unwrap();
+            let kept: Vec<_> = rows
+                .iter()
+                .map(|r| (r.key.as_str(), r.version_ns, r.payload.is_none()))
+                .collect();
+            if retain {
+                assert_eq!(kept, vec![("a", 200, true)]);
+            } else {
+                assert!(kept.is_empty(), "{kept:?}");
+            }
+            drop(lsm);
+            fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn tra15_keyed_snapshot_replays_deletes_and_versions() {
+        let leader_dir = tra15_dir("leader");
+        let follower_dir = tra15_dir("follower");
+        let fresh_dir = tra15_dir("fresh");
+        let mut leader = EvalLsmStore::open(&leader_dir, 64 * 1024).unwrap();
+        leader.retain_raft_tombstones = true;
+        let mut follower = EvalLsmStore::open(&follower_dir, 64 * 1024).unwrap();
+        for lsm in [&mut leader, &mut follower] {
+            lsm.put_memory(&tra15_memory("a", 100, "removed")).unwrap();
+            lsm.put_memory(&tra15_memory("b", 100, "original")).unwrap();
+        }
+        // The follower misses this delete, then the leader compacts every file.
+        leader.delete_memory("a", 150).unwrap();
+        leader.compact_all().unwrap();
+
+        let chunks = tra15_chunks(&leader);
+        assert_eq!(chunks.len(), 1);
+        let parsed = json::parse(&chunks[0]).unwrap();
+        let items = parsed.as_array().unwrap();
+        assert_eq!(items.len(), 3);
+        assert_eq!(items[0].to_canonical_string(), r#"[7,"a",null]"#);
+        assert_eq!(
+            items[2].to_canonical_string(),
+            r#"{"keyed_versions_ns":["150","100"]}"#
+        );
+        // An older decoder skips any item that is not a three-field array.
+        assert!(items[1].as_array().is_some_and(|row| row.len() == 3));
+        assert!(items[2].as_array().is_none());
+
+        for chunk in &chunks {
+            follower.import_snapshot_keys(chunk, None).unwrap();
+        }
+        assert_eq!(tra15_content(&follower, "a"), None);
+        assert_eq!(tra15_content(&follower, "b").as_deref(), Some("original"));
+        // A correction stamped before the install clock wins, and an older write loses.
+        follower.put_memory(&tra15_memory("b", 101, "corrected")).unwrap();
+        follower.put_memory(&tra15_memory("b", 99, "stale")).unwrap();
+        assert_eq!(tra15_content(&follower, "b").as_deref(), Some("corrected"));
+
+        // The unversioned export still imports its live rows.
+        let mut fresh = EvalLsmStore::open(&fresh_dir, 64 * 1024).unwrap();
+        fresh
+            .import_keyed_tables_json(&leader.export_keyed_tables_json().unwrap().unwrap())
+            .unwrap();
+        assert_eq!(tra15_content(&fresh, "a"), None);
+        assert_eq!(tra15_content(&fresh, "b").as_deref(), Some("original"));
+
+        drop((leader, follower, fresh));
+        for dir in [leader_dir, follower_dir, fresh_dir] {
+            fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn tra15_keyed_snapshot_replaces_newer_local_revision() {
+        let leader_dir = tra15_dir("clock-leader");
+        let follower_dir = tra15_dir("clock-follower");
+        let mut leader = EvalLsmStore::open(&leader_dir, 64 * 1024).unwrap();
+        let mut follower = EvalLsmStore::open(&follower_dir, 64 * 1024).unwrap();
+        let ns = LsmNamespace::MediaAsset;
+        leader.put_raw(ns, "kept", 300, b"leader".to_vec()).unwrap();
+        leader.put_raw(ns, "gone", 300, b"x".to_vec()).unwrap();
+        leader.delete_raw(ns, "gone", 310).unwrap();
+        // This replica's clock stamped the same keys later than the leader's clock.
+        follower.put_raw(ns, "kept", 500, b"follower".to_vec()).unwrap();
+        follower.put_raw(ns, "gone", 900, b"x".to_vec()).unwrap();
+        follower.flush().unwrap();
+
+        for chunk in tra15_chunks(&leader) {
+            follower.import_snapshot_keys(&chunk, None).unwrap();
+        }
+        assert_eq!(follower.get_exact(ns, "kept").unwrap(), Some(b"leader".to_vec()));
+        assert_eq!(follower.get_exact(ns, "gone").unwrap(), None);
+
+        drop((leader, follower));
+        for dir in [leader_dir, follower_dir] {
+            fs::remove_dir_all(dir).unwrap();
+        }
     }
 }

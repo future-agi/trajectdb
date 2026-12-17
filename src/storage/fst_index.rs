@@ -1323,6 +1323,17 @@ impl SegmentFstIndex {
     ) -> Result<Self> {
         let tix1_bytes =
             Self::build_bytes_with_handle_workers(seg_id, spans, read_handle, max_workers)?;
+        Self::save_prebuilt_with_keyring(path, seg_id, tix1_bytes, key_ring)
+    }
+
+    /// Persist an in-memory `.tidx` image from [`Self::build_bytes_with_handle_workers_flagged`]
+    /// atomically to `path` (sealed in a `TIXE` envelope when `key_ring` is `Some(...)`).
+    pub fn save_prebuilt_with_keyring(
+        path: &Path,
+        seg_id: u64,
+        tix1_bytes: Vec<u8>,
+        key_ring: Option<&KeyRing>,
+    ) -> Result<Self> {
         if let Some(kr) = key_ring {
             let sealed = seal_tidx_envelope(seg_id, &tix1_bytes, kr)?;
             save_atomic_bytes(path, &sealed)?;
@@ -1362,6 +1373,21 @@ impl SegmentFstIndex {
         read_handle: Option<&crate::storage::merkle_dag::MerkleReadHandle>,
         max_workers: usize,
     ) -> Result<Vec<u8>> {
+        Self::build_bytes_with_handle_workers_flagged(seg_id, spans, read_handle, max_workers)
+            .map(|(bytes, _)| bytes)
+    }
+
+    /// [`Self::build_bytes_with_handle_workers`] that also reports whether the indexed text
+    /// (inline AND Merkle-offloaded) holds an uppercase-expanding character, or whether an
+    /// offloaded payload was skipped. Segment writers OR this into
+    /// `SegmentZoneMap.has_upper_case_expansion`, because ingest clears offloaded payloads from
+    /// the spans a segment is built from (TRA-81).
+    pub fn build_bytes_with_handle_workers_flagged(
+        seg_id: u64,
+        spans: &[&Span],
+        read_handle: Option<&crate::storage::merkle_dag::MerkleReadHandle>,
+        max_workers: usize,
+    ) -> Result<(Vec<u8>, bool)> {
         let row_count = u32::try_from(spans.len()).map_err(|_| {
             DbError::InvalidArgument("segment span count exceeds u32::MAX for .tidx".into())
         })?;
@@ -1452,7 +1478,8 @@ impl SegmentFstIndex {
             }
             acc
         };
-        merged.finish(seg_id, row_count)
+        let upper_case_expansion = merged.upper_case_expansion;
+        Ok((merged.finish(seg_id, row_count)?, upper_case_expansion))
     }
 
     /// O(1)-RAM open of a local `.tidx` file: loads ONLY the 80B header, tiny sparse anchor footer,
@@ -3692,6 +3719,10 @@ struct TidxBuilder {
     attr_overflow: RoaringBitmap32,
     word_scratch: Vec<u8>,
     folded_scratch: Vec<u8>,
+    /// `true` once any text fed into this index holds a character whose uppercase mapping
+    /// expands or crosses the ASCII boundary, or once an offloaded payload was skipped (a later
+    /// `rebuild-fst` may index it). Feeds `SegmentZoneMap.has_upper_case_expansion` (TRA-81).
+    upper_case_expansion: bool,
 }
 
 struct SpanBudgetState {
@@ -3733,6 +3764,16 @@ impl TidxBuilder {
             attr_overflow: RoaringBitmap32::new(),
             word_scratch: Vec::with_capacity(MAX_WORD_LEN),
             folded_scratch: Vec::with_capacity(256),
+            upper_case_expansion: false,
+        }
+    }
+
+    #[inline]
+    fn note_upper_case_expansion(&mut self, text: &str) {
+        if !self.upper_case_expansion
+            && crate::storage::columnar_seg::str_has_upper_case_expansion(text)
+        {
+            self.upper_case_expansion = true;
         }
     }
 
@@ -3893,6 +3934,9 @@ impl TidxBuilder {
         if core_state.overflowed || any_core_skipped {
             self.core_overflow.insert(row_idx);
         }
+        if any_core_skipped {
+            self.upper_case_expansion = true;
+        }
 
         // 2. Attributes namespace (`NS_ATTR_WORD`, `NS_ATTR_TRIGRAM`)
         //    Index inline small attributes FIRST, then offloaded non-`attributes_extra` payloads
@@ -3959,6 +4003,9 @@ impl TidxBuilder {
             }
             if attr_state.overflowed || any_skipped_blob {
                 self.attr_overflow.insert(row_idx);
+            }
+            if any_skipped_blob {
+                self.upper_case_expansion = true;
             }
         }
     }
@@ -4103,6 +4150,7 @@ impl TidxBuilder {
 
     #[inline]
     fn feed_core_text(&mut self, row_idx: u32, text: &str, state: &mut SpanBudgetState) {
+        self.note_upper_case_expansion(text);
         feed_text_into_maps(
             row_idx,
             text,
@@ -4118,6 +4166,7 @@ impl TidxBuilder {
 
     #[inline]
     fn feed_attr_text(&mut self, row_idx: u32, text: &str, state: &mut SpanBudgetState) {
+        self.note_upper_case_expansion(text);
         feed_text_into_maps(
             row_idx,
             text,
@@ -4132,6 +4181,7 @@ impl TidxBuilder {
     }
 
     fn merge_from(&mut self, other: TidxBuilder) {
+        self.upper_case_expansion |= other.upper_case_expansion;
         for (k, mut v) in other.core_words {
             self.core_words.entry(k).or_default().append(&mut v);
         }
@@ -4996,7 +5046,7 @@ fn save_atomic_bytes(path: &Path, data: &[u8]) -> Result<()> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
-        let _ = File::open(parent).and_then(|d| d.sync_all());
+        let _ = crate::storage::kernel_io::sync_dir(parent);
     }
     Ok(())
 }

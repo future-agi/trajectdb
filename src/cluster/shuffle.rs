@@ -551,8 +551,10 @@ pub struct ShuffleExchange {
     pub read_timeout: Duration,
     pub fwd_headers: Vec<(String, String)>,
     /// Optional per-shard `X-TrajectDB-Exclude-Migrated-To` header keyed by shard ordinal
-    /// in `shard_endpoints` (`TRA-18`), so cross-shard shuffle JOINs and `users`/`conversations`
-    /// rollups never double-count unpruned traces during `PRUNING` or `prune_source: false`.
+    /// in `shard_endpoints` (`TRA-18`). It is sent with that shard's shuffle requests so an
+    /// unpruned source shard (during `PRUNING`, or after commit with `prune_source: false`)
+    /// filters migrated traces out of its rows for cross-shard shuffle JOINs and
+    /// `users`/`conversations` rollups, on the shard query paths that apply the filter.
     pub per_shard_exclude_headers: HashMap<usize, String>,
     pub spill_dir: Option<PathBuf>,
     pub spill_budget_bytes: Option<usize>,

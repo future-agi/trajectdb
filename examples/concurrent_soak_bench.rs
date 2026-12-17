@@ -8,9 +8,12 @@
 //!   - Filtered range + `COUNT(DISTINCT)` analytical queries (query cache OFF!)
 //!   - Hybrid `RRF(BM25_SCORE(...), COSINE_DISTANCE(...))` vector + full-text queries
 //!
-//! Verifies zero errors, monotonic row visibility, exact final row count & sum, and reports
-//! P50 / P95 / P99 / Max latency + sustained QPS and ingest throughput.
+//! Verifies zero errors; per-tenant writer bounds and per-tenant monotonic counts on every agg
+//! read; generator-derived values on every range and hybrid read; and the exact final row
+//! count, quantized sum, per-tenant totals and span count. Reports P50 / P95 / P99 / Max
+//! latency + sustained QPS and ingest throughput.
 
+use std::collections::HashSet;
 use std::fmt::Write as FmtWrite;
 use std::fs;
 use std::path::PathBuf;
@@ -21,6 +24,19 @@ use std::time::{Duration, Instant};
 use trajectdb::codec::json::JsonValue;
 use trajectdb::model::span::{Span, SpanKind, SpanStatus};
 use trajectdb::{DbConfig, SpanId, TraceId, TrajectDb};
+
+/// `sum * 4` as an exact integer. Every generated `val` is a whole number of quarter units
+/// (`q * 0.25`), and f64 holds every multiple of 0.25 below 2^51 exactly, so a correct SUM
+/// is a whole number of quarter units whatever the summation order. Returns `None` for any
+/// fractional part (no tolerance), for a negative or non-finite sum, and from 2^53 quarter
+/// units up, where f64 no longer holds every integer.
+fn exact_sum_q(sum: f64) -> Option<u64> {
+    let q = sum * 4.0;
+    if !q.is_finite() || q < 0.0 || q.fract() != 0.0 || q >= (1u64 << 53) as f64 {
+        return None;
+    }
+    Some(q as u64)
+}
 
 #[allow(clippy::too_many_arguments)]
 fn verify_soak_final_audit(
@@ -36,14 +52,12 @@ fn verify_soak_final_audit(
     if got_rows != want_rows {
         return Err(format!("FINAL ROW COUNT MISMATCH: got {got_rows}, want {want_rows}"));
     }
-    let frac_err = (got_sum * 4.0 - (got_sum * 4.0).round()).abs();
-    if frac_err > 1e-6 {
+    let Some(got_sum_q) = exact_sum_q(got_sum) else {
         return Err(format!(
             "FINAL SUM QUANTIZATION DRIFT: got {got_sum}, 4*got={}",
             got_sum * 4.0
         ));
-    }
-    let got_sum_q = (got_sum * 4.0).round() as u64;
+    };
     if got_sum_q != want_sum_q {
         return Err(format!(
             "FINAL EXACT SUM_Q MISMATCH: got_q={got_sum_q} ({got_sum}), want_q={want_sum_q} ({})",
@@ -94,23 +108,142 @@ fn check_agg_reader_snapshot(
             Some(JsonValue::Int(i)) => *i as f64,
             _ => -1.0,
         };
-        let got_q = (got_s * 4.0).round() as u64;
-        let q_drift = (got_s * 4.0 - (got_s * 4.0).round()).abs();
+        // `None` when the sum is not a whole number of quarter units (no tolerance).
+        let got_q = exact_sum_q(got_s);
+        let q_ok = got_q
+            .is_some_and(|q| (min_sum_q[expected_t]..=max_sum_q[expected_t]).contains(&q));
         if !t_ok
-            || q_drift > 1e-6
+            || !q_ok
             || got_c < prev_cnt[expected_t]
             || got_c < min_cnt[expected_t]
             || got_c > max_cnt[expected_t]
-            || got_q < min_sum_q[expected_t]
-            || got_q > max_sum_q[expected_t]
         {
             violations.push(format!(
-                "tenant {expected_t} invariant violation: c={got_c} (prev={} min={} max={}), q={got_q} (min={} max={}), drift={q_drift}",
+                "tenant {expected_t} invariant violation: c={got_c} (prev={} min={} max={}), s={got_s} q={got_q:?} (min={} max={})",
                 prev_cnt[expected_t], min_cnt[expected_t], max_cnt[expected_t],
                 min_sum_q[expected_t], max_sum_q[expected_t]
             ));
         }
         prev_cnt[expected_t] = got_c;
+    }
+    violations
+}
+
+/// Per-tenant `(count, sum_q)` from the final
+/// `SELECT tenant, COUNT(*), SUM(val) FROM events GROUP BY tenant ORDER BY tenant ASC`.
+/// Each sum goes through [`exact_sum_q`], so a tenant sum that is not a whole number of
+/// quarter units fails here instead of being rounded to the expected value.
+fn final_per_tenant_totals(rows: &[Vec<JsonValue>]) -> Result<Vec<(i64, u64)>, String> {
+    rows.iter()
+        .enumerate()
+        .map(|(t, r)| {
+            let c = match r.get(1) {
+                Some(JsonValue::Int(x)) => *x,
+                other => {
+                    return Err(format!(
+                        "FINAL PER-TENANT COUNT: tenant row {t} has count {other:?}"
+                    ));
+                }
+            };
+            let s = match r.get(2) {
+                Some(JsonValue::Float(f)) => *f,
+                Some(JsonValue::Int(i)) => *i as f64,
+                other => {
+                    return Err(format!("FINAL PER-TENANT SUM: tenant row {t} has sum {other:?}"));
+                }
+            };
+            let q = exact_sum_q(s).ok_or_else(|| {
+                format!(
+                    "FINAL PER-TENANT SUM QUANTIZATION DRIFT: tenant row {t} sum {s}, 4*sum={}",
+                    s * 4.0
+                )
+            })?;
+            Ok((c, q))
+        })
+        .collect()
+}
+
+/// RRF smoothing constant of the hybrid reader query (the engine default, `DEFAULT_RRF_K`).
+const HYBRID_RRF_K: f64 = 60.0;
+/// `LIMIT` of the hybrid reader query.
+const HYBRID_LIMIT: usize = 10;
+
+/// Hybrid-reader invariant for one snapshot of
+/// `SELECT span_id, RRF(BM25_SCORE('alien telemetry latency'), COSINE_DISTANCE(embedding, q))
+/// AS rrf FROM spans ORDER BY rrf DESC LIMIT 10`, where `q` is span 1's embedding.
+///
+/// With `k = 60` and unit weights, a span scores `1/(k + bm25_rank) + 1/(k + vector_rank)`,
+/// each term present only when the span is in that leg, with distinct 1-based ranks. From
+/// the generator (`init_spans` seeded spans, all with embeddings; seed `s` holds every query
+/// term when `s % 5 == 0` and none otherwise; live spans hold two of them):
+/// - the seeds are visible, so there are `min(10, init_spans)` to 10 rows, with distinct
+///   span ids that decode to a sequence number a writer had started (`1..=max_seq`);
+/// - scores are non-increasing and at most `2/(k+1)`;
+/// - row `i` (0-based) scores at least `1/(k+1+i)`, because the spans at ranks `1..=i+1` of
+///   one leg each score that much. Row 0 always qualifies; later rows need `i + 1` seeded
+///   BM25 matches (`init_spans / 5`);
+/// - a seed with `s % 5 != 0` has no BM25 match, so it scores at most `1/(k+1)`, and span 1
+///   is the query vector itself (vector rank 1), so it scores exactly `1/(k+1)`.
+///
+/// Returns one message per failing row (or for the row count); empty means the snapshot passed.
+fn check_hybrid_rrf_snapshot(rows: &[Vec<JsonValue>], init_spans: u64, max_seq: u64) -> Vec<String> {
+    const EPS: f64 = 1e-12;
+    let mut violations = Vec::new();
+    let min_rows = HYBRID_LIMIT.min(usize::try_from(init_spans).unwrap_or(usize::MAX));
+    if !(min_rows..=HYBRID_LIMIT).contains(&rows.len()) {
+        violations.push(format!(
+            "hybrid row len {} not in {min_rows}..={HYBRID_LIMIT}",
+            rows.len()
+        ));
+    }
+    let top = 1.0 / (HYBRID_RRF_K + 1.0);
+    let seeded_matches = init_spans / 5;
+    let mut seen = HashSet::new();
+    let mut prev_rrf = f64::INFINITY;
+    for (i, row) in rows.iter().enumerate() {
+        let seq = match row.first() {
+            Some(JsonValue::String(s)) if s.len() == 16 => u64::from_str_radix(s, 16).ok(),
+            _ => None,
+        };
+        let rrf = match row.get(1) {
+            Some(JsonValue::Float(f)) => *f,
+            Some(JsonValue::Int(n)) => *n as f64,
+            _ => -1.0,
+        };
+        let mut bad: Vec<&str> = Vec::new();
+        match seq {
+            Some(s) if (1..=max_seq).contains(&s) => {
+                if !seen.insert(s) {
+                    bad.push("duplicate span");
+                }
+                if s == 1 && (rrf - top).abs() > EPS {
+                    bad.push("span 1 (the query vector) must score exactly 1/(k+1)");
+                }
+                if s <= init_spans && !s.is_multiple_of(5) && rrf > top + EPS {
+                    bad.push("seed without query terms scored above 1/(k+1)");
+                }
+            }
+            _ => bad.push("span_id is not a generated span"),
+        }
+        if !rrf.is_finite() || rrf <= 0.0 || rrf > 2.0 * top + EPS {
+            bad.push("score outside (0, 2/(k+1)]");
+        }
+        if rrf > prev_rrf + EPS {
+            bad.push("score above the previous row");
+        }
+        if (i == 0 || (i as u64) < seeded_matches)
+            && rrf < 1.0 / (HYBRID_RRF_K + 1.0 + i as f64) - EPS
+        {
+            bad.push("score below 1/(k+1+row)");
+        }
+        if !bad.is_empty() {
+            violations.push(format!(
+                "hybrid row {i} invariant violation: span_id={:?} seq={seq:?} rrf={rrf} prev={prev_rrf} max_seq={max_seq}: {}",
+                row.first(),
+                bad.join(", ")
+            ));
+        }
+        prev_rrf = rrf;
     }
     violations
 }
@@ -358,6 +491,9 @@ fn run_soak(opts: &SoakOpts) -> Result<String, String> {
     let ingested_event_rows = Arc::new(AtomicU64::new(0));
     let ingested_event_sum_q = Arc::new(AtomicU64::new(0)); // val * 4 exact integer sum!
     let ingested_spans_cnt = Arc::new(AtomicU64::new(0));
+    // Highest span sequence number writer 2 has handed to `ingest_spans` (seeds are 1..=init_spans).
+    // Published before each insert, so a span a reader sees is never above it.
+    let span_seq_started = Arc::new(AtomicU64::new(init_spans));
     let compactions_cnt = Arc::new(AtomicU64::new(0));
     let errors_cnt = Arc::new(AtomicU64::new(0));
 
@@ -436,6 +572,7 @@ fn run_soak(opts: &SoakOpts) -> Result<String, String> {
     let db_w2 = Arc::clone(&db);
     let stop_w2 = Arc::clone(&stop);
     let spans_w2 = Arc::clone(&ingested_spans_cnt);
+    let seq_hi_w2 = Arc::clone(&span_seq_started);
     let err_w2 = Arc::clone(&errors_cnt);
     let h_w2 = std::thread::spawn(move || {
         let mut seq = init_spans + 1;
@@ -462,6 +599,7 @@ fn run_soak(opts: &SoakOpts) -> Result<String, String> {
                     ..Span::default()
                 });
             }
+            seq_hi_w2.store(seq - 1, Ordering::Release);
             if let Err(e) = db_w2.ingest_spans(b) {
                 eprintln!("[soak] writer_span error: {e}");
                 err_w2.fetch_add(1, Ordering::Relaxed);
@@ -524,6 +662,7 @@ fn run_soak(opts: &SoakOpts) -> Result<String, String> {
         let st_sum_r = Arc::clone(&started_tenant_sum_q);
         let cm_cnt_r = Arc::clone(&committed_tenant_cnt);
         let cm_sum_r = Arc::clone(&committed_tenant_sum_q);
+        let seq_hi_r = Arc::clone(&span_seq_started);
         let kind = cid % 8; // 3 agg, 3 range_distinct, 2 hybrid_rrf => 24/24/16 at clients=64
         reader_handles.push(std::thread::spawn(move || -> (u8, Vec<f64>) {
             let mut lats = Vec::with_capacity(2048);
@@ -625,18 +764,11 @@ fn run_soak(opts: &SoakOpts) -> Result<String, String> {
                                 err_r.fetch_add(1, Ordering::Relaxed);
                                 continue;
                             }
-                            let mut prev_rrf = f64::INFINITY;
-                            for row in &res.rows {
-                                let rrf = match row.get(1) {
-                                    Some(JsonValue::Float(f)) => *f,
-                                    Some(JsonValue::Int(i)) => *i as f64,
-                                    _ => -1.0,
-                                };
-                                if !rrf.is_finite() || rrf <= 0.0 || rrf > prev_rrf + 1e-12 {
-                                    eprintln!("[soak] hybrid RRF order/score violation: rrf={rrf} prev={prev_rrf}");
-                                    err_r.fetch_add(1, Ordering::Relaxed);
-                                }
-                                prev_rrf = rrf;
+                            // Read after the query, like the agg readers' upper bounds.
+                            let max_seq = seq_hi_r.load(Ordering::Acquire);
+                            for violation in check_hybrid_rrf_snapshot(&res.rows, init_spans, max_seq) {
+                                eprintln!("[soak] {violation}");
+                                err_r.fetch_add(1, Ordering::Relaxed);
                             }
                         }
                         Err(e) => {
@@ -697,22 +829,8 @@ fn run_soak(opts: &SoakOpts) -> Result<String, String> {
             final_tenant_res.rows.len()
         ));
     }
-    let got_per_tenant: Vec<(i64, u64)> = final_tenant_res
-        .rows
-        .iter()
-        .map(|r| {
-            let c = match r[1] {
-                JsonValue::Int(x) => x,
-                _ => panic!("expected tenant int count"),
-            };
-            let s = match r[2] {
-                JsonValue::Float(f) => f,
-                JsonValue::Int(i) => i as f64,
-                _ => panic!("expected tenant float sum"),
-            };
-            (c, (s * 4.0).round() as u64)
-        })
-        .collect();
+    let got_per_tenant = final_per_tenant_totals(&final_tenant_res.rows)
+        .map_err(|e| format!("final soak audit: {e}"))?;
     let want_per_tenant: Vec<(i64, u64)> = (0..32)
         .map(|t| {
             (
@@ -965,6 +1083,147 @@ mod tests {
             assert_eq!(row[1], JsonValue::Int(7));
             assert_eq!(row[2], JsonValue::Float(7.0));
         }
+    }
+
+    /// 4*SUM must be a whole number exactly. Each drift below is under the 1e-6 tolerance the
+    /// checks used to allow, so each case passed before and must fail now.
+    #[test]
+    fn tra137_quantized_sums_admit_no_fractional_drift() {
+        assert_eq!(exact_sum_q(8000.0), Some(32_000));
+        assert_eq!(exact_sum_q(0.25), Some(1));
+        assert_eq!(exact_sum_q(0.0), Some(0));
+        assert_eq!(exact_sum_q(8000.0 + 1e-7), None);
+        assert_eq!(exact_sum_q(0.25 + 1e-9), None);
+        assert_eq!(exact_sum_q(-0.25), None);
+        assert_eq!(exact_sum_q(f64::NAN), None);
+        assert_eq!(exact_sum_q(f64::INFINITY), None);
+
+        // Final audit, global SUM.
+        let want_t = vec![(100, 1000u64); 32];
+        let err = verify_soak_final_audit(3200, 8000.0 + 1e-7, &want_t, 500, 3200, 32000, &want_t, 500)
+            .unwrap_err();
+        assert!(err.starts_with("FINAL SUM QUANTIZATION DRIFT"), "{err}");
+
+        // Final audit, per-tenant SUM.
+        let mut rows = tra137_agg_rows(&[100u64; 32], &[1000u64; 32]);
+        assert_eq!(final_per_tenant_totals(&rows).unwrap(), want_t);
+        rows[5][2] = JsonValue::Float(250.0 + 1e-8);
+        let err = final_per_tenant_totals(&rows).unwrap_err();
+        assert!(err.contains("QUANTIZATION DRIFT: tenant row 5 "), "{err}");
+
+        // Concurrent agg check: the same drift on one tenant is one violation.
+        let mut prev = [0u64; 32];
+        let v = check_agg_reader_snapshot(&rows, &mut prev, &[100; 32], &[100; 32], &[1000; 32], &[1000; 32]);
+        assert_eq!(v.len(), 1, "{v:?}");
+        assert!(v[0].starts_with("tenant 5 "), "{v:?}");
+    }
+
+    /// Hybrid rows `(seq, rrf)` as the reader query returns them: 16-hex span ids, then the score.
+    fn tra137_hybrid_rows(rows: &[(u64, f64)]) -> Vec<Vec<JsonValue>> {
+        rows.iter()
+            .map(|&(seq, rrf)| vec![JsonValue::String(format!("{seq:016x}")), JsonValue::Float(rrf)])
+            .collect()
+    }
+
+    /// RRF with k = 60 and unit weights, as the engine scores it.
+    fn tra137_rrf(bm25_rank: Option<u32>, vector_rank: Option<u32>) -> f64 {
+        bm25_rank.map_or(0.0, |r| 1.0 / (HYBRID_RRF_K + f64::from(r)))
+            + vector_rank.map_or(0.0, |r| 1.0 / (HYBRID_RRF_K + f64::from(r)))
+    }
+
+    /// Sorts rows by score, highest first, as `ORDER BY rrf DESC` returns them.
+    fn tra137_sorted(mut rows: Vec<(u64, f64)>) -> Vec<(u64, f64)> {
+        rows.sort_by(|a, b| b.1.total_cmp(&a.1));
+        rows
+    }
+
+    #[test]
+    fn tra137_hybrid_reader_check_enforces_generator_derived_values() {
+        // A consistent top 10 over 500 seeds with live spans up to seq 600: seeds 5, 10, ...
+        // and live span 505 match BM25, span 1 is the query vector, seed 2 matches only by vector.
+        let good = tra137_sorted(vec![
+            (20, tra137_rrf(Some(4), Some(2))),
+            (505, tra137_rrf(Some(7), Some(3))),
+            (10, tra137_rrf(Some(2), Some(9))),
+            (5, tra137_rrf(Some(1), Some(40))),
+            (1, tra137_rrf(None, Some(1))),
+            (2, tra137_rrf(None, Some(2))),
+            (15, tra137_rrf(Some(3), None)),
+            (25, tra137_rrf(Some(5), None)),
+            (30, tra137_rrf(Some(6), None)),
+            (35, tra137_rrf(Some(8), None)),
+        ]);
+        let check = |rows: &[(u64, f64)]| check_hybrid_rrf_snapshot(&tra137_hybrid_rows(rows), 500, 600);
+        assert!(check(&good).is_empty(), "{:?}", check(&good));
+
+        // Shape alone is not enough: 9 rows when 500 spans are seeded.
+        assert_eq!(check(&good[..9]).len(), 1);
+
+        // Span 1 scored as if it also had a BM25 match.
+        let mut bad = good.clone();
+        for row in &mut bad {
+            if row.0 == 1 {
+                row.1 = tra137_rrf(Some(9), Some(1));
+            }
+        }
+        let v = check(&tra137_sorted(bad));
+        assert_eq!(v.len(), 1, "{v:?}");
+        assert!(v[0].contains("span 1 (the query vector)"), "{v:?}");
+
+        // Seed 2 holds none of the query terms but scored above 1/(k+1).
+        let mut bad = good.clone();
+        for row in &mut bad {
+            if row.0 == 2 {
+                row.1 = tra137_rrf(Some(10), Some(2));
+            }
+        }
+        let v = check(&tra137_sorted(bad));
+        assert_eq!(v.len(), 1, "{v:?}");
+        assert!(v[0].contains("seed without query terms"), "{v:?}");
+
+        // A span id no writer had started, and one that is no span id at all.
+        for seq in [0, 601] {
+            let mut bad = good.clone();
+            bad[9].0 = seq;
+            let v = check(&bad);
+            assert_eq!(v.len(), 1, "{v:?}");
+            assert!(v[0].contains("not a generated span"), "{v:?}");
+        }
+        let mut rows = tra137_hybrid_rows(&good);
+        rows[9][0] = JsonValue::String("not-a-span-id!!!".into());
+        assert_eq!(check_hybrid_rrf_snapshot(&rows, 500, 600).len(), 1);
+
+        // The same span twice.
+        let mut bad = good.clone();
+        bad[9].0 = bad[8].0;
+        let v = check(&bad);
+        assert_eq!(v.len(), 1, "{v:?}");
+        assert!(v[0].contains("duplicate span"), "{v:?}");
+
+        // Last row below 1/(k+10), first row below 1/(k+1), and a non-finite score.
+        let mut bad = good.clone();
+        bad[9].1 = 1.0 / (HYBRID_RRF_K + 11.0);
+        assert_eq!(check(&bad).len(), 1);
+        // Row i scores exactly its floor 1/(k+1+i), except row 0, which scores 1/(k+2).
+        let low_top: Vec<(u64, f64)> = (0..10u32)
+            .map(|i| (u64::from(i + 1) * 5, 1.0 / (HYBRID_RRF_K + 1.0 + f64::from(i.max(1)))))
+            .collect();
+        let v = check(&low_top);
+        assert_eq!(v.len(), 1, "{v:?}");
+        assert!(v[0].starts_with("hybrid row 0 "), "{v:?}");
+        let mut bad = good.clone();
+        bad[9].1 = f64::NAN;
+        assert_eq!(check(&bad).len(), 1);
+
+        // Out of order.
+        let mut bad = good.clone();
+        bad.swap(0, 1);
+        assert!(!check(&bad).is_empty());
+
+        // With fewer seeds than the limit, fewer rows and no lower bound past row 0 are expected.
+        let few: [(u64, f64); 3] =
+            [(1, tra137_rrf(None, Some(1))), (2, tra137_rrf(None, Some(2))), (3, tra137_rrf(None, Some(3)))];
+        assert!(check_hybrid_rrf_snapshot(&tra137_hybrid_rows(&few), 3, 3).is_empty());
     }
 
     fn tra137_soak_opts(tag: &str, fault_drop_seed_segment: bool) -> SoakOpts {

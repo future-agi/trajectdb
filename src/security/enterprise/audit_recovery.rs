@@ -112,9 +112,9 @@ pub(super) fn recover(
 }
 
 pub(super) fn sync_parent(path: &Path) -> Result<()> {
-    #[cfg(unix)]
+    // A no-op on Windows; see `kernel_io::sync_dir`.
     if let Some(parent) = path.parent() {
-        File::open(parent)?.sync_all()?;
+        crate::storage::kernel_io::sync_dir(parent)?;
     }
     Ok(())
 }

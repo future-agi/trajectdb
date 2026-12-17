@@ -1659,7 +1659,7 @@ fn test_05_t2i1_iceberg_position_delete_path_normalization() {
     };
 
     let abs_str = data_file_abs.to_string_lossy().to_string();
-    let mut deletes = vec![
+    let deletes = vec![
         // (a) Relative path anchored to table_root
         IcebergPositionDelete::new(format!("data/{data_file_name}"), 0),
         // (b) Uppercase `FILE://LOCALHOST` URI
@@ -1670,8 +1670,13 @@ fn test_05_t2i1_iceberg_position_delete_path_normalization() {
             2,
         ),
     ];
+    // (d) Path through a symlinked parent (Unix only; see `symlink_data_uri`).
     #[cfg(unix)]
-    deletes.push(IcebergPositionDelete::new(symlink_data_uri, 3));
+    let deletes = {
+        let mut deletes = deletes;
+        deletes.push(IcebergPositionDelete::new(symlink_data_uri, 3));
+        deletes
+    };
 
     write_iceberg_v2_position_deletes_local(&table_dir, &deletes).unwrap();
 

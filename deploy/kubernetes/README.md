@@ -4,14 +4,14 @@ Prefer the [Helm installation guide](../../docs/operations/kubernetes.md) for ne
 
 ## Prerequisites
 
-- Use a verified multi-architecture manifest digest for the release tag matching [Cargo.toml](../../Cargo.toml). Set `TRAJECTDB_IMAGE_DIGEST` to the full `sha256:…` value from your release verification process. The raw YAML intentionally contains an unresolved digest. The renderer checks the version and digest format. It cannot verify signatures or prove that a digest belongs to a tag.
+- The manifests pin the image by tag only, `ghcr.io/future-agi/trajectdb:v<version>`, where `<version>` is the `version` in [Cargo.toml](../../Cargo.toml). A unit test that CI runs (`deploy/helm/test_tra173_manifests_and_overlays.py`) fails when a manifest names another tag. Nothing in this directory resolves, adds or checks an image digest, and nothing verifies signatures. For production, look up the multi-architecture digest of that tag in your own release verification process and replace each tag with `v<version>@sha256:<digest>` before applying.
 - Provision Secrets through your secret manager. [secrets-example.yaml](secrets-example.yaml) is a schema example. Replace **every** placeholder. For a new KeyRing generate a fresh value with `openssl rand -hex 32` and securely store the output. Never regenerate keys for existing data.
-- The raw shard and coordinator examples mount `trajectdb-mesh-tls` using `ca.crt`, `tls.crt` and `tls.key`. The shared leaf needs all shard DNS names, plus client and server use. For separate per-pod peer certificates use Helm. The Helm default (`meshTls.perPodCerts=true`, `meshTls.csi.enabled=false`) puts every shard's certificate and private key in one `trajectdb-mesh-tls` Secret that each shard pod mounts, so it does not isolate private keys; set `meshTls.csi.enabled=true` with `cert-manager-csi-driver` when each pod must hold only its own key. Raft peers require their individual pod certificates. Keep the public, mesh and Raft CAs separate.
+- The raw shard StatefulSet does not mount a mesh Secret. Each shard pod gets its own `ca.crt`, `tls.crt` and `tls.key` from a `csi.cert-manager.io` volume issued by the cert-manager `Issuer` `trajectdb-mesh-ca` in the `trajectdb` namespace. Install `cert-manager-csi-driver` and create that Issuer first; this directory creates neither, and without them shard pods stay in `ContainerCreating`. Only the raw coordinator mounts `trajectdb-mesh-tls`: `ca.crt` is the CA behind `trajectdb-mesh-ca`, and `tls.crt` and `tls.key` are a coordinator client leaf signed by that CA. The Helm default (`meshTls.perPodCerts=true`, `meshTls.csi.enabled=false`) puts every shard's certificate and private key in one `trajectdb-mesh-tls` Secret that each shard pod mounts, so it does not isolate private keys; set `meshTls.csi.enabled=true` with `cert-manager-csi-driver` when each pod must hold only its own key. Raft peers require their individual pod certificates. Keep the public, mesh and Raft CAs separate.
 - Install the Prometheus Operator CRDs before using `servicemonitor.yaml`. Keep plaintext health traffic internal.
 
 ## Render and review
 
-From the repository root, update the legacy `0.3.0` image references in the YAML manifests to your verified multi-architecture digest before applying (or prefer the Helm chart in `deploy/helm/trajectdb`):
+From the repository root, list the tag-only image references and replace each with your verified multi-architecture digest before applying (or prefer the Helm chart in `deploy/helm/trajectdb`):
 
 <!-- illustrative -->
 ```bash

@@ -1,0 +1,109 @@
+--- tasks/task-16347.log lines 100-140 ---
+  [traject_cold] C7 (Users Top-50 Rollup on Mega-Elephant Custome) | cold=   91.45ms | warm=    0.33ms | parity=PASS (top50 users exact)
+  [traject_cold] C8 (Sessions Top-50 Rollup on Mega-Elephant Cust) | cold=   147.9ms | warm=    0.29ms | parity=PASS (top50 sessions exact)
+[bench] Running Cat D (32 workers x 2000 mixed queries) on traject_cold...
+  [traject_cold] Cat D: QPS=3083.24, P50=7.18ms, P95=22.26ms, P99=30.01ms, err=0.0%, peak_rss=0.0 MiB
+
+[bench] Wrote engineering reports: /opt/bench/reports_200x_v140_v3/report_200x.md and /opt/bench/reports_200x_v140_v3/report_200x.json
+[v140_v3] Cold GCS LOCAL_AFTER=20340685 LOCAL_TSEG=0
+/tmp/run_v140_bench.sh: line 54: 2861526 Killed                  MALLOC_ARENA_MAX=4 "$BIN" coordinator --bind 127.0.0.1:8080 --clickhouse-tcp-port 9000 --shards "$SHARDS_SPEC" --workers 32 > "/opt/bench/tdb_200x_logs/cold_${LABEL}_coord.log" 2>&1
+/tmp/run_v140_bench.sh: line 54: 2861511 Killed                  TRAJECTDB_MAX_CONCURRENT_QUERIES=16 TRAJECTDB_MAX_HEAVY_CONCURRENT_QUERIES=4 MALLOC_ARENA_MAX=4 "$BIN" serve --data "$COLD_DIR/shard_$i" --node-id "cold-${LABEL}-s$i" --bind "127.0.0.1:$PORT" --object-store "$GCS_URI/shard_$i" --object-store-primary --workers 16 > "/opt/bench/tdb_200x_logs/cold_${LABEL}_s$i.log" 2>&1
+/tmp/run_v140_bench.sh: line 54: 2861513 Killed                  TRAJECTDB_MAX_CONCURRENT_QUERIES=16 TRAJECTDB_MAX_HEAVY_CONCURRENT_QUERIES=4 MALLOC_ARENA_MAX=4 "$BIN" serve --data "$COLD_DIR/shard_$i" --node-id "cold-${LABEL}-s$i" --bind "127.0.0.1:$PORT" --object-store "$GCS_URI/shard_$i" --object-store-primary --workers 16 > "/opt/bench/tdb_200x_logs/cold_${LABEL}_s$i.log" 2>&1
+/tmp/run_v140_bench.sh: line 54: 2861515 Killed                  TRAJECTDB_MAX_CONCURRENT_QUERIES=16 TRAJECTDB_MAX_HEAVY_CONCURRENT_QUERIES=4 MALLOC_ARENA_MAX=4 "$BIN" serve --data "$COLD_DIR/shard_$i" --node-id "cold-${LABEL}-s$i" --bind "127.0.0.1:$PORT" --object-store "$GCS_URI/shard_$i" --object-store-primary --workers 16 > "/opt/bench/tdb_200x_logs/cold_${LABEL}_s$i.log" 2>&1
+/tmp/run_v140_bench.sh: line 54: 2861517 Killed                  TRAJECTDB_MAX_CONCURRENT_QUERIES=16 TRAJECTDB_MAX_HEAVY_CONCURRENT_QUERIES=4 MALLOC_ARENA_MAX=4 "$BIN" serve --data "$COLD_DIR/shard_$i" --node-id "cold-${LABEL}-s$i" --bind "127.0.0.1:$PORT" --object-store "$GCS_URI/shard_$i" --object-store-primary --workers 16 > "/opt/bench/tdb_200x_logs/cold_${LABEL}_s$i.log" 2>&1
+/tmp/run_v140_bench.sh: line 54: 2861519 Killed                  TRAJECTDB_MAX_CONCURRENT_QUERIES=16 TRAJECTDB_MAX_HEAVY_CONCURRENT_QUERIES=4 MALLOC_ARENA_MAX=4 "$BIN" serve --data "$COLD_DIR/shard_$i" --node-id "cold-${LABEL}-s$i" --bind "127.0.0.1:$PORT" --object-store "$GCS_URI/shard_$i" --object-store-primary --workers 16 > "/opt/bench/tdb_200x_logs/cold_${LABEL}_s$i.log" 2>&1
+/tmp/run_v140_bench.sh: line 54: 2861521 Killed                  TRAJECTDB_MAX_CONCURRENT_QUERIES=16 TRAJECTDB_MAX_HEAVY_CONCURRENT_QUERIES=4 MALLOC_ARENA_MAX=4 "$BIN" serve --data "$COLD_DIR/shard_$i" --node-id "cold-${LABEL}-s$i" --bind "127.0.0.1:$PORT" --object-store "$GCS_URI/shard_$i" --object-store-primary --workers 16 > "/opt/bench/tdb_200x_logs/cold_${LABEL}_s$i.log" 2>&1
+/tmp/run_v140_bench.sh: line 54: 2861523 Killed                  TRAJECTDB_MAX_CONCURRENT_QUERIES=16 TRAJECTDB_MAX_HEAVY_CONCURRENT_QUERIES=4 MALLOC_ARENA_MAX=4 "$BIN" serve --data "$COLD_DIR/shard_$i" --node-id "cold-${LABEL}-s$i" --bind "127.0.0.1:$PORT" --object-store "$GCS_URI/shard_$i" --object-store-primary --workers 16 > "/opt/bench/tdb_200x_logs/cold_${LABEL}_s$i.log" 2>&1
+/tmp/run_v140_bench.sh: line 54: 2861525 Killed                  TRAJECTDB_MAX_CONCURRENT_QUERIES=16 TRAJECTDB_MAX_HEAVY_CONCURRENT_QUERIES=4 MALLOC_ARENA_MAX=4 "$BIN" serve --data "$COLD_DIR/shard_$i" --node-id "cold-${LABEL}-s$i" --bind "127.0.0.1:$PORT" --object-store "$GCS_URI/shard_$i" --object-store-primary --workers 16 > "/opt/bench/tdb_200x_logs/cold_${LABEL}_s$i.log" 2>&1
+
+[bench] Wrote engineering reports: /opt/bench/reports_200x_v140_v3/report_200x.md and /opt/bench/reports_200x_v140_v3/report_200x.json
+[bench] Wrote 100% anonymized public report: /opt/bench/reports_200x_v140_v3/public_benchmark_report.md
+=== [3/6] Preparing isolated copy tdb_200x_8shard_v140 (hardlinked chunks/) & Tenant-Partitioned Compaction ===
+[step3] Segments before compaction: 309
+  [/opt/bench/tdb_200x_8shard_v140/shard_0] tenant-compacted 36 segs -> 12 segs, eval_lsm compacted 4 SSTs
+  [/opt/bench/tdb_200x_8shard_v140/shard_6] tenant-compacted 49 segs -> 16 segs, eval_lsm compacted 6 SSTs
+  [/opt/bench/tdb_200x_8shard_v140/shard_2] tenant-compacted 31 segs -> 10 segs, eval_lsm compacted 4 SSTs
+  [/opt/bench/tdb_200x_8shard_v140/shard_5] tenant-compacted 39 segs -> 14 segs, eval_lsm compacted 3 SSTs
+  [/opt/bench/tdb_200x_8shard_v140/shard_1] tenant-compacted 50 segs -> 16 segs, eval_lsm compacted 6 SSTs
+  [/opt/bench/tdb_200x_8shard_v140/shard_7] tenant-compacted 32 segs -> 10 segs, eval_lsm compacted 4 SSTs
+  [/opt/bench/tdb_200x_8shard_v140/shard_3] tenant-compacted 29 segs -> 9 segs, eval_lsm compacted 4 SSTs
+  [/opt/bench/tdb_200x_8shard_v140/shard_4] tenant-compacted 43 segs -> 13 segs, eval_lsm compacted 6 SSTs
+Tenant-partitioned compaction complete in 3529.24s: 309 -> 100 span segments, 37 score SSTs compacted.
+[step3] Tenant-partitioned compaction + 0xB4 SCOL upgrade finished in 3529s
+[step3] Segments after compaction: 100
+=== [4/6] Publishing compacted v140 shards to temporary GCS prefix ===
+{"elapsed_secs":150.905,"mode":"publish_only","num_shards":8,"shards":[{"manifest_epoch":1,"object_store_prefix":"tmp-v140-200x/shard_0","published_objects":72,"shard_id":0},{"manifest_epoch":1,"object_store_prefix":"tmp-v140-200x/shard_1","published_objects":92,"shard_id":1},{"manifest_epoch":1,"object_store_prefix":"tmp-v140-200x/shard_2","published_objects":64,"shard_id":2},{"manifest_epoch":1,"object_store_prefix":"tmp-v140-200x/shard_3","published_objects":60,"shard_id":3},{"manifest_epoch":1,"object_store_prefix":"tmp-v140-200x/shard_4","published_objects":80,"shard_id":4},{"manifest_epoch":1,"object_store_prefix":"tmp-v140-200x/shard_5","published_objects":77,"shard_id":5},{"manifest_epoch":1,"object_store_prefix":"tmp-v140-200x/shard_6","published_objects":94,"shard_id":6},{"manifest_epoch":1,"object_store_prefix":"tmp-v140-200x/shard_7","published_objects":62,"shard_id":7}],"total_objects_uploaded":601}
+[step4] Published v140 shards to GCS in 151s
+=== [5/6] PASS 2: Tenant-Compacted + 0xB4 SCOL + AVX2 + io_uring + Hedged GCS (v140_v4) ===
+[v140_v4] HOT_BYTES=32146497042 COLD_GCS_BYTES=27314294907
+=== [v140_v4] Hot SSD (8-Shard, 200x) ===
+=== [v140_v4] Runtime Hardware Capabilities Check (Shard 0 EXPLAIN) ===
+QueryPlan(table=spans)\n  Segments: total=12, pruned_by_zonemap_or_bloom=0, scanned=12\n  FastPath: columnar_projection=true, shredded_attr_subcolumns=false\n  Pushdown: bloom=false, zonemap=false, bm25=false, hnsw=false, trajectory=false, eval_lsm_overlay=false\n  Runtime: simd=avx2, io_uring=true
+
+--- tasks/task-16347.log lines 205-270 ---
+  [traject_cold] C5 (Eval Scores Point Lookup on 250k-Span Ultra-) | cold=   124.9ms | warm=    0.27ms | parity=PASS (eval_names=8 exact)
+  [traject_cold] C6 (Eval Scores Fleet Pass-Rate by Eval Name (2M) | cold=    1.66ms | warm=    0.24ms | parity=PASS (eval_names=8 exact)
+  [traject_cold] C7 (Users Top-50 Rollup on Mega-Elephant Custome) | cold=   59.26ms | warm=    0.29ms | parity=PASS (top50 users exact)
+  [traject_cold] C8 (Sessions Top-50 Rollup on Mega-Elephant Cust) | cold=   64.08ms | warm=    0.32ms | parity=PASS (top50 sessions exact)
+[bench] Running Cat D (32 workers x 2000 mixed queries) on traject_cold...
+  [traject_cold] Cat D: QPS=3109.62, P50=7.4ms, P95=21.43ms, P99=27.91ms, err=0.0%, peak_rss=0.0 MiB
+
+[bench] Wrote engineering reports: /opt/bench/reports_200x_v140_v4/report_200x.md and /opt/bench/reports_200x_v140_v4/report_200x.json
+[v140_v4] Cold GCS LOCAL_AFTER=16359447 LOCAL_TSEG=0
+/tmp/run_v140_bench.sh: line 54: 2889237 Killed                  MALLOC_ARENA_MAX=4 "$BIN" coordinator --bind 127.0.0.1:8080 --clickhouse-tcp-port 9000 --shards "$SHARDS_SPEC" --workers 32 > "/opt/bench/tdb_200x_logs/cold_${LABEL}_coord.log" 2>&1
+/tmp/run_v140_bench.sh: line 54: 2889222 Killed                  TRAJECTDB_MAX_CONCURRENT_QUERIES=16 TRAJECTDB_MAX_HEAVY_CONCURRENT_QUERIES=4 MALLOC_ARENA_MAX=4 "$BIN" serve --data "$COLD_DIR/shard_$i" --node-id "cold-${LABEL}-s$i" --bind "127.0.0.1:$PORT" --object-store "$GCS_URI/shard_$i" --object-store-primary --workers 16 > "/opt/bench/tdb_200x_logs/cold_${LABEL}_s$i.log" 2>&1
+/tmp/run_v140_bench.sh: line 54: 2889224 Killed                  TRAJECTDB_MAX_CONCURRENT_QUERIES=16 TRAJECTDB_MAX_HEAVY_CONCURRENT_QUERIES=4 MALLOC_ARENA_MAX=4 "$BIN" serve --data "$COLD_DIR/shard_$i" --node-id "cold-${LABEL}-s$i" --bind "127.0.0.1:$PORT" --object-store "$GCS_URI/shard_$i" --object-store-primary --workers 16 > "/opt/bench/tdb_200x_logs/cold_${LABEL}_s$i.log" 2>&1
+/tmp/run_v140_bench.sh: line 54: 2889226 Killed                  TRAJECTDB_MAX_CONCURRENT_QUERIES=16 TRAJECTDB_MAX_HEAVY_CONCURRENT_QUERIES=4 MALLOC_ARENA_MAX=4 "$BIN" serve --data "$COLD_DIR/shard_$i" --node-id "cold-${LABEL}-s$i" --bind "127.0.0.1:$PORT" --object-store "$GCS_URI/shard_$i" --object-store-primary --workers 16 > "/opt/bench/tdb_200x_logs/cold_${LABEL}_s$i.log" 2>&1
+/tmp/run_v140_bench.sh: line 54: 2889228 Killed                  TRAJECTDB_MAX_CONCURRENT_QUERIES=16 TRAJECTDB_MAX_HEAVY_CONCURRENT_QUERIES=4 MALLOC_ARENA_MAX=4 "$BIN" serve --data "$COLD_DIR/shard_$i" --node-id "cold-${LABEL}-s$i" --bind "127.0.0.1:$PORT" --object-store "$GCS_URI/shard_$i" --object-store-primary --workers 16 > "/opt/bench/tdb_200x_logs/cold_${LABEL}_s$i.log" 2>&1
+/tmp/run_v140_bench.sh: line 54: 2889230 Killed                  TRAJECTDB_MAX_CONCURRENT_QUERIES=16 TRAJECTDB_MAX_HEAVY_CONCURRENT_QUERIES=4 MALLOC_ARENA_MAX=4 "$BIN" serve --data "$COLD_DIR/shard_$i" --node-id "cold-${LABEL}-s$i" --bind "127.0.0.1:$PORT" --object-store "$GCS_URI/shard_$i" --object-store-primary --workers 16 > "/opt/bench/tdb_200x_logs/cold_${LABEL}_s$i.log" 2>&1
+/tmp/run_v140_bench.sh: line 54: 2889232 Killed                  TRAJECTDB_MAX_CONCURRENT_QUERIES=16 TRAJECTDB_MAX_HEAVY_CONCURRENT_QUERIES=4 MALLOC_ARENA_MAX=4 "$BIN" serve --data "$COLD_DIR/shard_$i" --node-id "cold-${LABEL}-s$i" --bind "127.0.0.1:$PORT" --object-store "$GCS_URI/shard_$i" --object-store-primary --workers 16 > "/opt/bench/tdb_200x_logs/cold_${LABEL}_s$i.log" 2>&1
+/tmp/run_v140_bench.sh: line 54: 2889234 Killed                  TRAJECTDB_MAX_CONCURRENT_QUERIES=16 TRAJECTDB_MAX_HEAVY_CONCURRENT_QUERIES=4 MALLOC_ARENA_MAX=4 "$BIN" serve --data "$COLD_DIR/shard_$i" --node-id "cold-${LABEL}-s$i" --bind "127.0.0.1:$PORT" --object-store "$GCS_URI/shard_$i" --object-store-primary --workers 16 > "/opt/bench/tdb_200x_logs/cold_${LABEL}_s$i.log" 2>&1
+/tmp/run_v140_bench.sh: line 54: 2889236 Killed                  TRAJECTDB_MAX_CONCURRENT_QUERIES=16 TRAJECTDB_MAX_HEAVY_CONCURRENT_QUERIES=4 MALLOC_ARENA_MAX=4 "$BIN" serve --data "$COLD_DIR/shard_$i" --node-id "cold-${LABEL}-s$i" --bind "127.0.0.1:$PORT" --object-store "$GCS_URI/shard_$i" --object-store-primary --workers 16 > "/opt/bench/tdb_200x_logs/cold_${LABEL}_s$i.log" 2>&1
+
+[bench] Wrote engineering reports: /opt/bench/reports_200x_v140_v4/report_200x.md and /opt/bench/reports_200x_v140_v4/report_200x.json
+[bench] Wrote 100% anonymized public report: /opt/bench/reports_200x_v140_v4/public_benchmark_report.md
+=== [6/6] PASS 3: Stateless Cold GCS + Local NVMe Cache Ring (--nvme-cache-dir, warm 2nd run) ===
+
+[bench] === Running Target: traject_cold (TrajectDB Cold GCS (Stateless)) ===
+[bench] Cold cache clearing for traject_cold: ['stateless_cold_boot']
+  [traject_cold] A1 (4-Level Tenant: Coding Rust Failing Tests   ) | cold=  210.03ms | warm=    0.24ms | parity=PASS (cnt=37131/37131, cost=747.7661/747.7661)
+  [traject_cold] A2 (4-Level Tenant: Robotics Safety Stop & Torqu) | cold=  649.26ms | warm=    0.23ms | parity=PASS (cnt=73732/73732, avg_torque=97.76/97.76)
+  [traject_cold] A3 (4-Level Tenant: Voice Barge-In & TTFA > 500m) | cold=  160.01ms | warm=    0.26ms | parity=PASS (cnt=51456/51456, avg_ttfa=750.22/750.22)
+  [traject_cold] A4 (4-Level Tenant: Mega-Elephant High-Cost Anth) | cold=  172.86ms | warm=    0.22ms | parity=PASS (cnt=94606/94606, tokens=740707402/740707402)
+  [traject_cold] A5 (Rare 0.002% Fulltext Needle #1 (Robotics Eme) | cold= 5211.63ms | warm=    0.19ms | parity=PASS (cnt=200/200)
+  [traject_cold] A6 (Rare 0.002% Fulltext Needle #2 (Coding Segfa) | cold=  216.13ms | warm=    0.19ms | parity=PASS (cnt=200/200)
+  [traject_cold] A7 (Rare 0.002% Attribute Value Search (ANY_ATTR) | cold=   298.0ms | warm=     0.2ms | parity=PASS (cnt=200/200)
+  [traject_cold] A8 (Cross-Org/Workspace/Customer Zero-Leak Isola) | cold=  174.38ms | warm=    0.21ms | parity=PASS (cnt=0/0)
+  [traject_cold] B1 (250k-Span Ultra-Monster Full KPI + P50/P95/P) | cold=  155.86ms | warm=    0.24ms | parity=PASS (cnt=250000/250000, errs=8308/8308, p95=1720.2/1728.0)
+  [traject_cold] B2 (250k-Span Ultra-Monster GROUP BY observation) | cold=   51.83ms | warm=    0.23ms | parity=PASS (groups=8/8 exact)
+  [traject_cold] B3 (250k-Span Ultra-Monster Parent-Child Agent G) | cold=   70.83ms | warm=     0.3ms | parity=PASS (total_edges=249999/249999, pairs=64 exact)
+  [traject_cold] B4 (250k-Span Ultra-Monster Top-50 Slowest Spans) | cold=   229.7ms | warm=    0.28ms | parity=PASS (top50 exact (max=49943ms))
+  [traject_cold] B5 (250k-Span Ultra-Monster Minute Needle Attrib) | cold=   37.92ms | warm=    0.23ms | parity=PASS (cnt=20/20, cost=0.2666/0.2666)
+  [traject_cold] B6 (TRAJECTORY Pattern Match across 20 Monster T) | cold=  427.74ms | warm=    0.26ms | parity=PASS (matched_traces=12/12, spans=1325000/1325000)
+  [traject_cold] B7 (Cross-Monster-Trace Leaderboard (All 20 Trac) | cold=   68.66ms | warm=    0.29ms | parity=PASS (all 20 monster traces exact)
+  [traject_cold] B8 (250k-Span Ultra-Monster #2 (Robotics) Safety) | cold=  298.34ms | warm=    0.21ms | parity=PASS (models=4 exact)
+  [traject_cold] C1 (Coding Fleet: Failure Rates by (code.repo, c) | cold=  134.92ms | warm=    0.27ms | parity=PASS (groups=24 exact)
+  [traject_cold] C2 (Robotics Fleet: Safety, Torque, Battery & Li) | cold=  189.55ms | warm=    0.27ms | parity=PASS (groups=16 exact)
+  [traject_cold] C3 (Voice Fleet: TTFA P95, WER & Barge-In by (au) | cold=   90.51ms | warm=    0.25ms | parity=PASS (groups=16 exact)
+  [traject_cold] C4 (Mega-Elephant: Hourly Dashboard Timeseries  ) | cold=  226.38ms | warm=     1.1ms | parity=PASS (hours=720, spans=1021780 exact)
+  [traject_cold] C5 (Eval Scores Point Lookup on 250k-Span Ultra-) | cold=   176.7ms | warm=    0.22ms | parity=PASS (eval_names=8 exact)
+  [traject_cold] C6 (Eval Scores Fleet Pass-Rate by Eval Name (2M) | cold=    1.59ms | warm=     0.2ms | parity=PASS (eval_names=8 exact)
+  [traject_cold] C7 (Users Top-50 Rollup on Mega-Elephant Custome) | cold=   46.89ms | warm=    0.29ms | parity=PASS (top50 users exact)
+  [traject_cold] C8 (Sessions Top-50 Rollup on Mega-Elephant Cust) | cold=   83.35ms | warm=    0.29ms | parity=PASS (top50 sessions exact)
+[bench] Running Cat D (32 workers x 2000 mixed queries) on traject_cold...
+  [traject_cold] Cat D: QPS=3031.12, P50=7.34ms, P95=21.57ms, P99=29.59ms, err=0.0%, peak_rss=0.0 MiB
+
+[bench] Wrote engineering reports: /opt/bench/reports_200x_v140_nvme/pass1_populate/report_200x.md and /opt/bench/reports_200x_v140_nvme/pass1_populate/report_200x.json
+/tmp/run_v140_bench.sh: line 216: 2895655 Killed                  TRAJECTDB_MAX_CONCURRENT_QUERIES=16 TRAJECTDB_MAX_HEAVY_CONCURRENT_QUERIES=4 MALLOC_ARENA_MAX=4 "$BIN" serve --data "$COLD_NVME/shard_$i" --node-id "nvme-v140-s$i" --bind "127.0.0.1:$PORT" --object-store "$GCS_V140/shard_$i" --object-store-primary --nvme-cache-dir "$NVME_CACHE/shard_$i" --nvme-cache-mb 2048 --workers 16 > "/opt/bench/tdb_200x_logs/nvme_v140_s$i.log" 2>&1
+/tmp/run_v140_bench.sh: line 216: 2895657 Killed                  TRAJECTDB_MAX_CONCURRENT_QUERIES=16 TRAJECTDB_MAX_HEAVY_CONCURRENT_QUERIES=4 MALLOC_ARENA_MAX=4 "$BIN" serve --data "$COLD_NVME/shard_$i" --node-id "nvme-v140-s$i" --bind "127.0.0.1:$PORT" --object-store "$GCS_V140/shard_$i" --object-store-primary --nvme-cache-dir "$NVME_CACHE/shard_$i" --nvme-cache-mb 2048 --workers 16 > "/opt/bench/tdb_200x_logs/nvme_v140_s$i.log" 2>&1
+/tmp/run_v140_bench.sh: line 216: 2895659 Killed                  TRAJECTDB_MAX_CONCURRENT_QUERIES=16 TRAJECTDB_MAX_HEAVY_CONCURRENT_QUERIES=4 MALLOC_ARENA_MAX=4 "$BIN" serve --data "$COLD_NVME/shard_$i" --node-id "nvme-v140-s$i" --bind "127.0.0.1:$PORT" --object-store "$GCS_V140/shard_$i" --object-store-primary --nvme-cache-dir "$NVME_CACHE/shard_$i" --nvme-cache-mb 2048 --workers 16 > "/opt/bench/tdb_200x_logs/nvme_v140_s$i.log" 2>&1
+/tmp/run_v140_bench.sh: line 216: 2895661 Killed                  TRAJECTDB_MAX_CONCURRENT_QUERIES=16 TRAJECTDB_MAX_HEAVY_CONCURRENT_QUERIES=4 MALLOC_ARENA_MAX=4 "$BIN" serve --data "$COLD_NVME/shard_$i" --node-id "nvme-v140-s$i" --bind "127.0.0.1:$PORT" --object-store "$GCS_V140/shard_$i" --object-store-primary --nvme-cache-dir "$NVME_CACHE/shard_$i" --nvme-cache-mb 2048 --workers 16 > "/opt/bench/tdb_200x_logs/nvme_v140_s$i.log" 2>&1
+/tmp/run_v140_bench.sh: line 216: 2895663 Killed                  TRAJECTDB_MAX_CONCURRENT_QUERIES=16 TRAJECTDB_MAX_HEAVY_CONCURRENT_QUERIES=4 MALLOC_ARENA_MAX=4 "$BIN" serve --data "$COLD_NVME/shard_$i" --node-id "nvme-v140-s$i" --bind "127.0.0.1:$PORT" --object-store "$GCS_V140/shard_$i" --object-store-primary --nvme-cache-dir "$NVME_CACHE/shard_$i" --nvme-cache-mb 2048 --workers 16 > "/opt/bench/tdb_200x_logs/nvme_v140_s$i.log" 2>&1
+/tmp/run_v140_bench.sh: line 216: 2895665 Killed                  TRAJECTDB_MAX_CONCURRENT_QUERIES=16 TRAJECTDB_MAX_HEAVY_CONCURRENT_QUERIES=4 MALLOC_ARENA_MAX=4 "$BIN" serve --data "$COLD_NVME/shard_$i" --node-id "nvme-v140-s$i" --bind "127.0.0.1:$PORT" --object-store "$GCS_V140/shard_$i" --object-store-primary --nvme-cache-dir "$NVME_CACHE/shard_$i" --nvme-cache-mb 2048 --workers 16 > "/opt/bench/tdb_200x_logs/nvme_v140_s$i.log" 2>&1
+/tmp/run_v140_bench.sh: line 216: 2895667 Killed                  TRAJECTDB_MAX_CONCURRENT_QUERIES=16 TRAJECTDB_MAX_HEAVY_CONCURRENT_QUERIES=4 MALLOC_ARENA_MAX=4 "$BIN" serve --data "$COLD_NVME/shard_$i" --node-id "nvme-v140-s$i" --bind "127.0.0.1:$PORT" --object-store "$GCS_V140/shard_$i" --object-store-primary --nvme-cache-dir "$NVME_CACHE/shard_$i" --nvme-cache-mb 2048 --workers 16 > "/opt/bench/tdb_200x_logs/nvme_v140_s$i.log" 2>&1
+/tmp/run_v140_bench.sh: line 216: 2895669 Killed                  TRAJECTDB_MAX_CONCURRENT_QUERIES=16 TRAJECTDB_MAX_HEAVY_CONCURRENT_QUERIES=4 MALLOC_ARENA_MAX=4 "$BIN" serve --data "$COLD_NVME/shard_$i" --node-id "nvme-v140-s$i" --bind "127.0.0.1:$PORT" --object-store "$GCS_V140/shard_$i" --object-store-primary --nvme-cache-dir "$NVME_CACHE/shard_$i" --nvme-cache-mb 2048 --workers 16 > "/opt/bench/tdb_200x_logs/nvme_v140_s$i.log" 2>&1
+/tmp/run_v140_bench.sh: line 216: 2895670 Killed                  MALLOC_ARENA_MAX=4 "$BIN" coordinator --bind 127.0.0.1:8080 --clickhouse-tcp-port 9000 --shards "$SHARDS_SPEC" --workers 32 > "/opt/bench/tdb_200x_logs/nvme_v140_coord.log" 2>&1
+[nvme_warm] Persistent NVMe cache size across pod restart: 566617664 bytes
+
+[bench] === Running Target: traject_cold (TrajectDB Cold GCS (Stateless)) ===
+[bench] Cold cache clearing for traject_cold: ['stateless_cold_boot']

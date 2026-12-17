@@ -14,7 +14,7 @@
 #   1. `embedded` (default): executes the full self-contained isolated validation suite
 #      inside the Job pod against the staged `trajectdb` binary — covering migrations +
 #      CLI ops (Gate A), Multi-Raft + Coordinator + process `SIGKILL` failover (Gate C),
-#      2-pod zero-disk Stateless S3 (Gate D), atomic BLAKE3 backup/verify/restore (Gate E),
+#      2-pod Stateless S3 (Gate D), atomic BLAKE3 backup/verify/restore (Gate E),
 #      and the sustained concurrent HTTP/SQL/SEARCH_TEXT/`OPTIMIZE TABLE`/`CHECK TABLE`/RSS
 #      stability soak (Gate F). Pass `GATES="A,B,C,D,E,F"` with `clickhouse-driver` pre-bundled
 #      in a custom runner image to also run Gate B Native TCP driver checks.
@@ -45,7 +45,7 @@ data:
   TDB_URL: "https://trajectdb-sandbox.trajectdb-sandbox.svc.cluster.local:4318"
   TDB_TCP_HOST: "trajectdb-sandbox.trajectdb-sandbox.svc.cluster.local"
   TDB_TCP_PORT: "9000"
-  TDB_HEALTH_URL: "http://trajectdb-sandbox.trajectdb-sandbox.svc.cluster.local:8081"
+  TDB_HEALTH_URL: "http://trajectdb-sandbox-health.trajectdb-sandbox.svc.cluster.local:8081"
 ---
 apiVersion: batch/v1
 kind: Job

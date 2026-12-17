@@ -192,7 +192,16 @@ struct ParsedDirCol {
     zm_raw: Vec<u8>,
 }
 
+/// Parse a whole directory that holds entries only (a decrypted Whole-DB TDE directory never
+/// carries a trailer).
 fn parse_ctseg_dir_bytes(dir: &[u8]) -> Vec<ParsedDirCol> {
+    let (out, pos) = parse_ctseg_dir_entries(dir);
+    assert_eq!(pos, dir.len());
+    out
+}
+
+/// Parse the `count` directory entries and return them with the number of bytes they occupy.
+fn parse_ctseg_dir_entries(dir: &[u8]) -> (Vec<ParsedDirCol>, usize) {
     let count = u32::from_le_bytes(dir[0..4].try_into().unwrap()) as usize;
     let mut pos = 4usize;
     let mut out = Vec::with_capacity(count);
@@ -248,8 +257,23 @@ fn parse_ctseg_dir_bytes(dir: &[u8]) -> Vec<ParsedDirCol> {
             zm_raw,
         });
     }
-    assert_eq!(pos, dir.len());
-    out
+    (out, pos)
+}
+
+/// The directory bytes after the last entry are either nothing or exactly one CRC-valid
+/// tile-index trailer frame (`ctseg_tile_index = 1` tables):
+/// `b"CTX1" | u16 version | u16 flags | u32 payload_len | payload | u32 crc32c(payload)`.
+fn assert_ctseg_dir_tail(tail: &[u8]) {
+    if tail.is_empty() {
+        return;
+    }
+    assert!(tail.len() >= 16, "{} stray bytes after the .ctseg directory entries", tail.len());
+    assert_eq!(&tail[0..4], b"CTX1", "unexpected bytes after the .ctseg directory entries");
+    let payload_len = u32::from_le_bytes(tail[8..12].try_into().unwrap()) as usize;
+    assert_eq!(tail.len(), 16 + payload_len, "tile-index trailer length");
+    let payload = &tail[12..12 + payload_len];
+    let crc = u32::from_le_bytes(tail[12 + payload_len..].try_into().unwrap());
+    assert_eq!(crc32c(payload), crc, "tile-index trailer CRC32C");
 }
 
 /// Parse an unencrypted `.ctseg` binary directory into full entries (for inspection & rewriting).
@@ -257,7 +281,9 @@ fn parse_ctseg_dir(raw: &[u8]) -> (Vec<ParsedDirCol>, usize) {
     assert!(raw.len() >= 72, ".ctseg too short");
     let dir_len = u32::from_le_bytes(raw[56..60].try_into().unwrap()) as usize;
     let dir = &raw[64..64 + dir_len];
-    (parse_ctseg_dir_bytes(dir), dir_len)
+    let (cols, used) = parse_ctseg_dir_entries(dir);
+    assert_ctseg_dir_tail(&dir[used..]);
+    (cols, dir_len)
 }
 
 fn encode_parsed_dir(cols: &[ParsedDirCol]) -> Vec<u8> {
@@ -282,8 +308,10 @@ fn encode_parsed_dir(cols: &[ParsedDirCol]) -> Vec<u8> {
 /// Replace `target_col`'s compressed block inside a plaintext `.ctseg` file with
 /// `[CTSEG_CODEC_RAW][new_raw_inner]`, updating offsets, block CRC32C, dir CRC32C, and file CRC32C
 /// so outer framing checks pass and the inner codec parser/decoder sees the crafted payload directly.
+/// An optional tile-index trailer describes the old blocks, so the rewritten directory holds the
+/// entries only and the header's directory length is set to match.
 fn rewrite_ctseg_col_raw_block(orig: &[u8], target_col: &str, new_raw_inner: &[u8]) -> Vec<u8> {
-    let (mut cols, dir_len) = parse_ctseg_dir(orig);
+    let (mut cols, _orig_dir_len) = parse_ctseg_dir(orig);
     let mut blocks: Vec<Vec<u8>> = cols
         .iter()
         .map(|c| {
@@ -304,6 +332,7 @@ fn rewrite_ctseg_col_raw_block(orig: &[u8], target_col: &str, new_raw_inner: &[u
     cols[idx].block_crc32c = crc32c(&wrapped);
     blocks[idx] = wrapped;
 
+    let dir_len = encode_parsed_dir(&cols).len();
     let mut cur_off = (64 + dir_len) as u64;
     for c in &mut cols {
         c.offset = cur_off;

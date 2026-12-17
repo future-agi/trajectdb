@@ -14,6 +14,27 @@ pub use crate::model::ids::{
 };
 use crate::model::ids::{Hash256, SpanId, TraceId};
 
+/// Keys that stay inline through Merkle offload, so identity, scope and LWW
+/// rank are readable before payload hydration during WAL replay, LWW
+/// resolution and compaction. Both the inline and the parallel offload paths
+/// skip these keys, even for long raw IDs or padded version strings.
+#[inline]
+pub(crate) fn inline_identity_attr(key: &str) -> bool {
+    key.starts_with("__tdb_")
+        || is_internal_raw_id_attr(key)
+        || matches!(
+            key,
+            "project_id"
+                | "tenant_id"
+                | "org_id"
+                | "workspace_id"
+                | "_version"
+                | "_peerdb_version"
+                | "is_deleted"
+                | "_peerdb_is_deleted"
+        )
+}
+
 /// Shared by OTLP ingest and erasure of spans written before integer IDs were promoted.
 pub(crate) const OTLP_USER_ID_KEYS: &[&str] = &[
     "enduser.id",
@@ -866,26 +887,20 @@ impl Span {
     /// Extract the LWW `_version` / `_peerdb_version` counter (0 when unversioned).
     #[inline]
     pub fn lww_version(&self) -> u64 {
-        self.attributes
-            .get("_version")
-            .and_then(|v| v.as_u64())
-            .or_else(|| {
-                self.attributes
-                    .get("_peerdb_version")
-                    .and_then(|v| v.as_u64())
-            })
-            .unwrap_or(0)
+        lww_version_from_fields(
+            self.attributes.get("_version"),
+            self.attributes.get("_peerdb_version"),
+        )
     }
 
     /// Return `true` when this span carries a truthy LWW soft-delete flag
     /// (`is_deleted` or `_peerdb_is_deleted`).
     #[inline]
     pub fn is_lww_deleted(&self) -> bool {
-        self.attributes
-            .get("is_deleted")
-            .or_else(|| self.attributes.get("_peerdb_is_deleted"))
-            .and_then(parse_flexible_bool)
-            .unwrap_or(false)
+        lww_deleted_from_fields(
+            self.attributes.get("is_deleted"),
+            self.attributes.get("_peerdb_is_deleted"),
+        )
     }
 
     /// Return `true` when this span carries any LWW versioning or soft-delete attributes.
@@ -1685,20 +1700,24 @@ impl Span {
                 s.attributes.insert(dst_key.into(), val.clone());
             }
         }
-        // Preserve ClickHouse ReplacingMergeTree / PeerDB LWW versioning & soft-delete flags!
-        if let Some(ver) = first_non_null(&["_version", "_peerdb_version"])
-            .or_else(|| s.attributes.get("_peerdb_version"))
-            .and_then(|x| x.as_u64())
-        {
-            s.attributes
-                .insert("_version".into(), JsonValue::Int(ver.min(i64::MAX as u64) as i64));
+        // Preserve ClickHouse ReplacingMergeTree / PeerDB LWW versioning & soft-delete flags.
+        // Normalize top-level fields and nested PeerDB aliases with the same precedence and
+        // parsing used on reads, view updates, rebuilds and projected compaction.
+        let field = |key: &str| v.get(key).filter(|x| !matches!(x, JsonValue::Null));
+        let native = field("_version").or_else(|| s.attributes.get("_version"));
+        let peer = field("_peerdb_version").or_else(|| s.attributes.get("_peerdb_version"));
+        if field("_version").is_some() || peer.is_some() {
+            let version = lww_version_from_fields(native, peer);
+            let value = i64::try_from(version)
+                .map(JsonValue::Int)
+                .unwrap_or_else(|_| JsonValue::String(version.to_string()));
+            s.attributes.insert("_version".into(), value);
         }
-        if let Some(deleted) = first_non_null(&["is_deleted", "_peerdb_is_deleted"])
-            .or_else(|| s.attributes.get("_peerdb_is_deleted"))
-            .and_then(parse_flexible_bool)
-        {
-            s.attributes
-                .insert("is_deleted".into(), JsonValue::Bool(deleted));
+        let native = field("is_deleted").or_else(|| s.attributes.get("is_deleted"));
+        let peer = field("_peerdb_is_deleted").or_else(|| s.attributes.get("_peerdb_is_deleted"));
+        if field("is_deleted").is_some() || peer.is_some() {
+            let deleted = lww_deleted_from_fields(native, peer);
+            s.attributes.insert("is_deleted".into(), JsonValue::Bool(deleted));
         }
         // Defense-in-depth anti-spoofing: strip any client-supplied internal `__trajectdb_raw_*`
         // keys regardless of whether they came from `attributes`, `attrs_string`, `metadata`,
@@ -2145,6 +2164,30 @@ fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
     let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
     era * 146_097 + (doe as i64) - 719_468
+}
+
+/// LWW version from the native `_version` field and its PeerDB alias. A missing or null native
+/// field falls back to the alias; a non-null native field always wins, even when malformed.
+/// Kept independent of `Span` so projected compaction applies exactly the same rule.
+#[inline]
+pub(crate) fn lww_version_from_fields(native: Option<&JsonValue>, peer: Option<&JsonValue>) -> u64 {
+    match native.filter(|v| !matches!(v, JsonValue::Null)).or(peer) {
+        Some(JsonValue::Int(i)) if *i >= 0 => *i as u64,
+        Some(JsonValue::Float(f)) if f.is_finite() && *f >= 0.0 => *f as u64,
+        Some(JsonValue::String(s)) => s.trim().parse::<u64>().unwrap_or(0),
+        _ => 0,
+    }
+}
+
+/// LWW delete flag from the native `is_deleted` field and its PeerDB alias, with the same
+/// precedence as [`lww_version_from_fields`].
+#[inline]
+pub(crate) fn lww_deleted_from_fields(native: Option<&JsonValue>, peer: Option<&JsonValue>) -> bool {
+    native
+        .filter(|v| !matches!(v, JsonValue::Null))
+        .or(peer)
+        .and_then(parse_flexible_bool)
+        .unwrap_or(false)
 }
 
 pub(crate) fn parse_flexible_bool(v: &JsonValue) -> Option<bool> {

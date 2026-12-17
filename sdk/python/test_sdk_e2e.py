@@ -19,6 +19,70 @@ def free_port() -> int:
         return s.getsockname()[1]
 
 
+def check_lost_reply_retry(port: int) -> None:
+    """TRA-302: after a lost reply the SDK retries with the same Idempotency-Key, and the
+    server replays the first result instead of inserting again."""
+    import http.client
+    import http.server
+    import threading
+
+    def forward(path, body, key=None):
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=30)
+        try:
+            headers = {"Content-Type": "application/json"}
+            if key:
+                headers["Idempotency-Key"] = key
+            conn.request("POST", path, body=body, headers=headers)
+            res = conn.getresponse()
+            return res.status, {k.lower(): v for k, v in res.getheaders()}, res.read()
+        finally:
+            conn.close()
+
+    def sql(query):
+        return json.dumps({"query": query}).encode()
+
+    class Proxy(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_POST(self):
+            key = self.headers.get("Idempotency-Key")
+            body = self.rfile.read(int(self.headers["Content-Length"]))
+            status, headers, data = forward(self.path, body, key)
+            self.server.seen.append((key, status, headers.get("x-idempotency-replayed")))
+            if len(self.server.seen) == 1:
+                # The write committed upstream; drop the reply so the SDK retries.
+                self.close_connection = True
+                return
+            self.send_response(status)
+            self.send_header("Content-Type", headers.get("content-type", "application/json"))
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+    status, _, body = forward(
+        "/api/v1/query", sql("CREATE TABLE delivery_log (id UInt64) ENGINE = MergeTree ORDER BY id")
+    )
+    assert status == 200, body
+    with http.server.HTTPServer(("127.0.0.1", 0), Proxy) as proxy:
+        proxy.seen = []
+        thread = threading.Thread(target=proxy.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+        thread.start()
+        retrying = TrajectClient(f"http://127.0.0.1:{proxy.server_port}")
+        try:
+            retrying.query("INSERT INTO delivery_log VALUES (7)")
+        finally:
+            retrying.close()
+            proxy.shutdown()
+            thread.join()
+        seen = list(proxy.seen)
+    assert len(seen) == 2 and seen[0][0] and seen[0][0] == seen[1][0], seen
+    assert seen[0][1:] == (200, None) and seen[1][1:] == (200, "true"), seen
+    status, _, body = forward("/api/v1/query", sql("SELECT count(*) AS n FROM delivery_log WHERE id = 7"))
+    assert status == 200 and json.loads(body)["rows"][0]["n"] == 1, body
+    print("Python SDK lost-reply retry was replayed once")
+
+
 def main() -> None:
     bin_path = os.path.abspath(
         os.path.join(os.path.dirname(__file__), "../../target/release/trajectdb")
@@ -321,6 +385,30 @@ def main() -> None:
         assert st["voice_sessions_count"] == 1
         assert st["voice_turns_count"] == 1
         assert st["media_tracks_count"] == 1
+
+        # 8. Media track ids with ':', '/' and '+' round-trip through the SDK's percent-encoded
+        #    paths: create, append and WAV slice each address exactly their own track.
+        special_ids = {"room:1": b"R1R1", "cam/1": b"C1C1", "a+b": b"ABAB"}
+        for track_id, payload in special_ids.items():
+            created = client.create_media_track(
+                {"track_id": track_id, "modality": "AUDIO", "codec": "opus"}
+            )
+            assert created["track_id"] == track_id, created
+            chunk = client.append_media_chunk(track_id, 0, 1000, payload)
+            assert chunk["chunk_index"] == 0, (track_id, chunk)
+        for track_id, payload in special_ids.items():
+            wav = client.slice_audio_wav(track_id, 0, 1000)
+            assert wav[:4] == b"RIFF" and wav[8:12] == b"WAVE", track_id
+            assert wav[44:] == payload, (track_id, wav[44:])
+        listed = client.query("SELECT track_id FROM media_tracks ORDER BY track_id")
+        assert [r["track_id"] for r in listed["rows"]] == [
+            "a+b",
+            "cam/1",
+            "py_audio_trk",
+            "room:1",
+        ], listed
+
+        check_lost_reply_retry(port)
         print("Python E2E SDK v0.3 test PASSED! Stats:", json.dumps(st, indent=2))
     finally:
         client.close()

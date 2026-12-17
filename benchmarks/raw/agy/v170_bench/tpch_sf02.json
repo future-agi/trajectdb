@@ -1,0 +1,96 @@
+{
+  "sf": 0.2,
+  "parity_failures": 0,
+  "engines": {
+    "trajectdb": {
+      "ingest_secs": 0.44,
+      "queries": {
+        "Q01": {
+          "desc": "Pricing Summary Report (full scan + arithmetic + GROUP BY)",
+          "cold_ms": 7.49,
+          "warm_median_ms": 0.71
+        },
+        "Q03": {
+          "desc": "Shipping Priority (3-way JOIN: customer x orders x lineitem)",
+          "cold_ms": 6.69,
+          "warm_median_ms": 0.53
+        },
+        "Q05": {
+          "desc": "Local Supplier Volume (6-way JOIN: customer x orders x lineitem x supplier x nation x region)",
+          "cold_ms": 5.55,
+          "warm_median_ms": 0.51
+        },
+        "Q06": {
+          "desc": "Forecasting Revenue Change (pure columnar SIMD filter + SUM)",
+          "cold_ms": 3.25,
+          "warm_median_ms": 0.42
+        },
+        "Q10": {
+          "desc": "Returned Item Reporting (4-way JOIN: customer x orders x lineitem x nation)",
+          "cold_ms": 5.76,
+          "warm_median_ms": 0.5
+        },
+        "Q12": {
+          "desc": "Shipping Modes & Order Priority (2-way JOIN + CASE WHEN)",
+          "cold_ms": 4.55,
+          "warm_median_ms": 0.62
+        },
+        "Q14": {
+          "desc": "Promotion Effect (2-way JOIN lineitem x part + LIKE)",
+          "cold_ms": 3.5,
+          "warm_median_ms": 0.49
+        },
+        "Q19": {
+          "desc": "Discounted Revenue (2-way JOIN lineitem x part + disjunctive predicates)",
+          "cold_ms": 4.0,
+          "warm_median_ms": 0.54
+        }
+      }
+    },
+    "duckdb": {
+      "ingest_secs": 0.4,
+      "queries": {
+        "Q01": {
+          "desc": "Pricing Summary Report (full scan + arithmetic + GROUP BY)",
+          "cold_ms": 17.17,
+          "warm_median_ms": 4.56
+        },
+        "Q03": {
+          "desc": "Shipping Priority (3-way JOIN: customer x orders x lineitem)",
+          "cold_ms": 7.47,
+          "warm_median_ms": 4.57
+        },
+        "Q05": {
+          "desc": "Local Supplier Volume (6-way JOIN: customer x orders x lineitem x supplier x nation x region)",
+          "cold_ms": 8.07,
+          "warm_median_ms": 5.54
+        },
+        "Q06": {
+          "desc": "Forecasting Revenue Change (pure columnar SIMD filter + SUM)",
+          "cold_ms": 2.31,
+          "warm_median_ms": 1.85
+        },
+        "Q10": {
+          "desc": "Returned Item Reporting (4-way JOIN: customer x orders x lineitem x nation)",
+          "cold_ms": 6.53,
+          "warm_median_ms": 5.02
+        },
+        "Q12": {
+          "desc": "Shipping Modes & Order Priority (2-way JOIN + CASE WHEN)",
+          "cold_ms": 13.36,
+          "warm_median_ms": 4.47
+        },
+        "Q14": {
+          "desc": "Promotion Effect (2-way JOIN lineitem x part + LIKE)",
+          "cold_ms": 2.53,
+          "warm_median_ms": 2.31
+        },
+        "Q19": {
+          "desc": "Discounted Revenue (2-way JOIN lineitem x part + disjunctive predicates)",
+          "cold_ms": 5.97,
+          "warm_median_ms": 4.17
+        }
+      }
+    }
+  }
+}

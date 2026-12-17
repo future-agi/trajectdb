@@ -310,6 +310,24 @@ impl ScopedWorkerPool {
             return;
         }
 
+        // Helper threads do not share the caller's thread-locals. When a custom-table worker cap
+        // override (or a test cap) is active, carry the caller's resolved cap over to every task
+        // so nested `ct_worker_count()` calls agree with the caller. In the default configuration
+        // nothing is pinned and `f` runs unwrapped.
+        match crate::storage::custom_tables::ct_worker_cap_to_pin() {
+            None => self.dispatch_to_helpers(eff_workers, num_tasks, f),
+            Some(cap) => self.dispatch_to_helpers(eff_workers, num_tasks, |task_idx| {
+                crate::storage::custom_tables::with_pinned_ct_worker_cap(cap, || f(task_idx))
+            }),
+        }
+    }
+
+    /// Run all tasks on the caller thread plus up to `eff_workers - 1` pool helpers
+    /// (`eff_workers >= 2`, caller not a pool worker).
+    fn dispatch_to_helpers<F>(&self, eff_workers: usize, num_tasks: usize, f: F)
+    where
+        F: Fn(usize) + Sync,
+    {
         unsafe fn trampoline<F: Fn(usize) + Sync>(ctx: *const (), task_idx: usize) {
             // SAFETY: `ctx` points to `&f` on the caller's stack for the duration of the job.
             let func = unsafe { &*(ctx as *const F) };

@@ -1,5 +1,5 @@
 /**
- * TrajectDB v0.3 Zero-Dependency TypeScript / Node.js 18+ SDK.
+ * TrajectDB v0.3 Zero-Dependency TypeScript / Node.js 20+ SDK.
  *
  * Features:
  * - Persistent HTTP/1.1 Keep-Alive agent (`http` / `https` built-in Node modules)
@@ -1045,6 +1045,7 @@ export class EmbeddedTrajectDb {
     sessionChild;
     sessionControlDir;
     sessionSeq = 0;
+    sessionReady = false;
     closed = false;
     constructor(targetPath, opts = {}) {
         this.isMemory = targetPath.trim() === ":memory:";
@@ -1060,9 +1061,17 @@ export class EmbeddedTrajectDb {
                     if (process.platform === "win32") {
                         this.sessionControlDir = fs.mkdtempSync(path.join(os.tmpdir(), "trajectdb-sess-"));
                         const child = childProcess.spawn(this.bin, ["embedded-session", this.targetPath, this.workDir, this.sessionControlDir], { stdio: ["pipe", "ignore", "ignore"], windowsHide: true });
+                        // A spawn failure leaves `pid` undefined and also emits 'error' later;
+                        // the listener keeps that event from becoming an uncaught exception.
+                        child.on("error", () => { });
+                        child.stdin?.on("error", () => { });
                         child.unref();
                         this.sessionChild = child;
+                        if (child.pid === undefined) {
+                            throw new Error(`trajectdb embedded-open failed: could not start ${this.bin}`);
+                        }
                         this.waitForSessionRes(0, "embedded-open");
+                        this.sessionReady = true;
                     }
                     else {
                         const stem = path.basename(this.targetPath).slice(0, -4);
@@ -1101,10 +1110,22 @@ export class EmbeddedTrajectDb {
                 const detail = reply.startsWith("ERR:") ? reply.slice(4) : reply;
                 throw new Error(`trajectdb ${label} failed: ${detail}`);
             }
-            if (this.sessionChild && this.sessionChild.exitCode !== null) {
+            // `exitCode` changes only on the event loop, which this synchronous wait never yields to,
+            // so also probe the process: ESRCH means a session that died or an older CLI that exited.
+            let gone = this.sessionChild !== undefined && this.sessionChild.exitCode !== null;
+            const pid = this.sessionChild?.pid;
+            if (!gone && pid !== undefined) {
+                try {
+                    process.kill(pid, 0);
+                }
+                catch (err) {
+                    gone = err.code === "ESRCH";
+                }
+            }
+            if (gone) {
                 if (fs.existsSync(resPath))
                     continue;
-                throw new Error(`trajectdb ${label} failed: session exited with code ${this.sessionChild.exitCode}`);
+                throw new Error(`trajectdb ${label} failed: embedded session exited before replying`);
             }
             this.sleepSync(5);
         }
@@ -1181,8 +1202,13 @@ export class EmbeddedTrajectDb {
         try {
             if (this.sessionChild !== undefined) {
                 try {
-                    if (this.sessionChild.exitCode === null) {
+                    if (this.sessionReady && this.sessionChild.exitCode === null) {
                         this.sendSessionCmd("CLOSE", "embedded-close");
+                    }
+                    else {
+                        // A session whose open failed has already exited (or never started) and
+                        // reads no requests, so never wait for a CLOSE reply from it.
+                        this.sessionChild.kill();
                     }
                 }
                 catch {

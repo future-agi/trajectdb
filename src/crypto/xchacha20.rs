@@ -1,5 +1,6 @@
 //! Pure-Rust, Zero-Dependency RFC 8439 ChaCha20-Poly1305 & XChaCha20-Poly1305 AEAD,
-//! HChaCha20, Salted Iterated BLAKE3 Passphrase KDF, and Safe 192-Bit Nonce Generator.
+//! HChaCha20, PBKDF2-HMAC-SHA256 Passphrase KDF (plus the legacy iterated-BLAKE3 unwrap-only
+//! helper), and Safe 192-Bit Nonce Generator.
 //!
 //! Engineered for `TrajectEdgeDb` across native, mobile (iOS/Android), robotics (ARM/Linux),
 //! and bare `wasm32-unknown-unknown` targets with ZERO external crates and ZERO `unsafe`
@@ -28,8 +29,12 @@ pub const TAG_LEN: usize = 16;
 
 /// Default RFC 2898 PBKDF2-HMAC-SHA256 passphrase KDF rounds (OWASP minimum).
 pub const DEFAULT_KDF_ROUNDS: u32 = crate::crypto::blake3::PBKDF2_SHA256_MIN_ITERATIONS;
-/// Minimum allowed passphrase KDF rounds (prevents accidental weak KDF configs).
-pub const MIN_KDF_ROUNDS: u32 = 1_000;
+/// Minimum PBKDF2-HMAC-SHA256 rounds for edge passphrase keys (the OWASP minimum). Lower
+/// non-zero requests are raised to it, so no caller can derive a weaker key.
+pub const MIN_KDF_ROUNDS: u32 = crate::crypto::blake3::PBKDF2_SHA256_MIN_ITERATIONS;
+/// Round floor of the pre-PBKDF2 iterated-BLAKE3 edge KDF. Only the legacy unwrap helper uses
+/// it, so keys of files sealed by those builds still re-derive byte for byte.
+const LEGACY_BLAKE3_MIN_KDF_ROUNDS: u32 = 1_000;
 /// Minimum allowed passphrase salt length in bytes (128 bits).
 pub const MIN_KDF_SALT_LEN: usize = crate::crypto::blake3::PASSWORD_KDF_MIN_SALT_LEN;
 
@@ -601,8 +606,8 @@ pub fn xchacha20_poly1305_decrypt(
 // ── Standard RFC 2898 PBKDF2-HMAC-SHA256 Edge Passphrase KDF ─────────────────────────────────────
 
 /// Derive a 256-bit edge encryption key from `(passphrase, salt)` using standard RFC 2898
-/// **PBKDF2-HMAC-SHA256** (`rounds` defaults to `DEFAULT_KDF_ROUNDS = 600_000` when `0`,
-/// clamped to minimum `MIN_KDF_ROUNDS`).
+/// **PBKDF2-HMAC-SHA256** (`rounds` defaults to `DEFAULT_KDF_ROUNDS = 600_000` when `0`;
+/// lower non-zero values are raised to `MIN_KDF_ROUNDS = 600_000`).
 pub fn derive_edge_key_from_passphrase(passphrase: &[u8], salt: &[u8], rounds: u32) -> [u8; 32] {
     let effective_rounds = if rounds == 0 {
         DEFAULT_KDF_ROUNDS
@@ -622,7 +627,7 @@ pub fn derive_edge_key_from_passphrase_legacy_blake3(
     let effective_rounds = if rounds == 0 {
         100_000
     } else {
-        rounds.max(MIN_KDF_ROUNDS)
+        rounds.max(LEGACY_BLAKE3_MIN_KDF_ROUNDS)
     };
 
     let mut bind_hasher = Blake3Hasher::new();
@@ -1040,18 +1045,44 @@ mod tests {
 
     #[test]
     fn test_passphrase_kdf_and_nonce_uniqueness() {
-        let k1 = derive_edge_key_from_passphrase(b"my-edge-passphrase", b"salt-12345678", 1_000);
-        let k2 = derive_edge_key_from_passphrase(b"my-edge-passphrase", b"salt-12345678", 1_000);
-        let k3 = derive_edge_key_from_passphrase(b"my-edge-passphrase", b"salt-87654321", 1_000);
-        let k4 = derive_edge_key_from_passphrase(b"my-edge-passphrase", b"salt-12345678", 2_000);
+        let k1 =
+            derive_edge_key_from_passphrase(b"my-edge-passphrase", b"salt-12345678", MIN_KDF_ROUNDS);
+        let k2 =
+            derive_edge_key_from_passphrase(b"my-edge-passphrase", b"salt-12345678", MIN_KDF_ROUNDS);
+        let k3 =
+            derive_edge_key_from_passphrase(b"my-edge-passphrase", b"salt-87654321", MIN_KDF_ROUNDS);
+        let k4 = derive_edge_key_from_passphrase(
+            b"my-edge-passphrase",
+            b"salt-12345678",
+            MIN_KDF_ROUNDS + 1,
+        );
         assert_eq!(k1, k2);
         assert_ne!(k1, k3);
         assert_ne!(k1, k4);
 
-        // Rounds below MIN_KDF_ROUNDS are clamped to MIN_KDF_ROUNDS
+        // Rounds below MIN_KDF_ROUNDS, including the old 1,000-round floor, are raised to it.
         let k_clamped =
             derive_edge_key_from_passphrase(b"my-edge-passphrase", b"salt-12345678", 1);
         assert_eq!(k_clamped, k1);
+        let k_old_floor =
+            derive_edge_key_from_passphrase(b"my-edge-passphrase", b"salt-12345678", 1_000);
+        assert_eq!(k_old_floor, k1);
+
+        // The legacy BLAKE3 helper keeps its own 1,000-round floor for old files.
+        let legacy_low =
+            derive_edge_key_from_passphrase_legacy_blake3(b"my-edge-passphrase", b"salt-1234", 1);
+        let legacy_floor = derive_edge_key_from_passphrase_legacy_blake3(
+            b"my-edge-passphrase",
+            b"salt-1234",
+            1_000,
+        );
+        let legacy_2k = derive_edge_key_from_passphrase_legacy_blake3(
+            b"my-edge-passphrase",
+            b"salt-1234",
+            2_000,
+        );
+        assert_eq!(legacy_low, legacy_floor);
+        assert_ne!(legacy_floor, legacy_2k);
 
         // Entropy seeding + 192-bit nonce uniqueness
         seed_edge_entropy(&[0xABu8; 32]).unwrap();

@@ -10,7 +10,10 @@ use trajectdb::codec::json::JsonValue;
 use trajectdb::engine::{DbConfig, TrajectDb};
 use trajectdb::model::ids::{SpanId, TraceId};
 use trajectdb::model::span::{Span, SpanKind, SpanStatus};
+use trajectdb::query::ast::{BinOp, Expr, Literal};
+use trajectdb::query::planner::{extract_pushdown_hints, segment_may_match, PushdownHints};
 use trajectdb::storage::bloom::BloomFilter;
+use trajectdb::storage::columnar_seg::SegmentZoneMap;
 
 static SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -267,4 +270,170 @@ fn test_tra183_property_memtable_vs_flushed_unicode_and_ascii_pruning_control() 
     );
 
     let _ = std::fs::remove_dir_all(&dir_prune);
+}
+
+/// Trigram Bloom built the way segments written before the Unicode-folding fix stored it: every
+/// 3-byte window of the raw UTF-8 bytes, folded with `to_ascii_lowercase` only.
+fn legacy_ascii_folded_trigram_bloom(values: &[&str]) -> BloomFilter {
+    let mut bf = BloomFilter::with_capacity(256, 12);
+    for v in values {
+        for w in v.as_bytes().windows(3) {
+            bf.insert(&[
+                w[0].to_ascii_lowercase(),
+                w[1].to_ascii_lowercase(),
+                w[2].to_ascii_lowercase(),
+            ]);
+        }
+    }
+    bf
+}
+
+/// One-row zonemap whose core, attribute and payload trigram Blooms are all `bloom`.
+fn zonemap_with_trigram_blooms(bloom: &BloomFilter, unicode_folded_blooms: bool) -> SegmentZoneMap {
+    let empty = || BloomFilter::with_capacity(1, 12);
+    SegmentZoneMap {
+        segment_id: 183,
+        row_count: 1,
+        min_lsn: 1,
+        max_lsn: 1,
+        min_start_ns: 1_700_000_000_000_000_000,
+        max_start_ns: 1_700_000_000_000_000_000,
+        min_duration_ns: 500_000,
+        max_duration_ns: 500_000,
+        min_cost_usd: 0.001,
+        max_cost_usd: 0.001,
+        min_input_tokens: 10,
+        max_input_tokens: 10,
+        min_output_tokens: 10,
+        max_output_tokens: 10,
+        models: Default::default(),
+        providers: Default::default(),
+        agents: Default::default(),
+        tools: Default::default(),
+        experiments: Default::default(),
+        kinds: Default::default(),
+        statuses: Default::default(),
+        trace_bloom: empty(),
+        span_bloom: empty(),
+        tool_bloom: empty(),
+        experiment_bloom: empty(),
+        user_bloom: empty(),
+        conversation_bloom: empty(),
+        project_bloom: None,
+        exact_projects: None,
+        trigram_bloom: Some(bloom.clone()),
+        attr_val_bloom: None,
+        attr_trigram_bloom: Some(bloom.clone()),
+        unindexed_attr_val_keys: Default::default(),
+        payload_trigram_bloom: Some(bloom.clone()),
+        unique_attr_keys: 0,
+        shredded_attr_keys: 0,
+        has_upper_case_expansion: false,
+        unicode_folded_blooms,
+    }
+}
+
+/// Upgrade case: a segment written before zonemap TLV tag 10 holds '\u{212A}ISS' under
+/// ASCII-folded trigram Blooms. `segment_may_match` must keep it for 'kiss' (no trigram pruning
+/// on legacy segments), and tag 10 must round-trip through encode/decode.
+#[test]
+fn test_tra183_legacy_zonemap_without_tag10_keeps_unicode_rows_and_tag10_round_trip() {
+    let kelvin = "\u{212A}ISS";
+    let legacy = legacy_ascii_folded_trigram_bloom(&[kelvin]);
+    // Precondition: the legacy Bloom lacks "kis", so trigram pruning WOULD drop the row.
+    assert!(
+        !legacy.may_contain_trigrams("kiss"),
+        "an ASCII-folded Bloom over the Kelvin sign must lack 'kis'"
+    );
+    assert!(legacy.may_contain_trigrams("iss"));
+
+    // Hints exactly as the planner extracts them for `<target> ILIKE '%kiss%'`.
+    let ilike_kiss = |target: Expr| {
+        let mut h = PushdownHints::default();
+        extract_pushdown_hints(
+            &Expr::Binary {
+                left: Box::new(target),
+                op: BinOp::ILike,
+                right: Box::new(Expr::Literal(Literal::Str("%kiss%".into()))),
+            },
+            &mut h,
+        );
+        h
+    };
+    let by_output = ilike_kiss(Expr::Column("output_text".into()));
+    assert_eq!(by_output.any_text_trigram_needles, vec!["kiss".to_string()]);
+    let by_name = ilike_kiss(Expr::Column("name".into()));
+    assert_eq!(by_name.core_trigram_needles, vec!["kiss".to_string()]);
+    let by_attr = ilike_kiss(Expr::JsonExtract {
+        column: "attributes".into(),
+        path: "note".into(),
+    });
+    assert_eq!(by_attr.attr_trigram_needles, vec!["kiss".to_string()]);
+    let by_payload = PushdownHints {
+        payload_trigram_needles: vec!["kiss".into()],
+        ..Default::default()
+    };
+    let by_upper = PushdownHints {
+        upper_payload_trigram_needles: vec!["KISS".into()],
+        ..Default::default()
+    };
+    let all = [&by_output, &by_name, &by_attr, &by_payload, &by_upper];
+    let absent = PushdownHints {
+        payload_trigram_needles: vec!["zzzz_absent".into()],
+        ..Default::default()
+    };
+
+    // Control: the same Blooms marked as Unicode-folded prune every needle, so it is the missing
+    // marker alone that keeps the legacy segment.
+    let flagged = zonemap_with_trigram_blooms(&legacy, true);
+    for h in all {
+        assert!(
+            !segment_may_match(&flagged, h, true),
+            "control: marked ASCII-folded Blooms must prune 'kiss' ({h:?})"
+        );
+    }
+
+    // Legacy segment (marker false): trigram Blooms never prune, even an absent ASCII needle.
+    let legacy_zm = zonemap_with_trigram_blooms(&legacy, false);
+    for h in all {
+        assert!(
+            segment_may_match(&legacy_zm, h, true),
+            "TRA-183: a legacy segment holding the Kelvin sign must be kept for 'kiss' ({h:?})"
+        );
+    }
+    assert!(segment_may_match(&legacy_zm, &absent, true));
+    assert!(!segment_may_match(&flagged, &absent, true));
+
+    // Tag 10 round trip: it is the last TLV, written as [10, len = 1, flag].
+    for flag in [true, false] {
+        let enc = zonemap_with_trigram_blooms(&legacy, flag).encode();
+        assert_eq!(&enc[enc.len() - 3..], &[10u8, 1, u8::from(flag)]);
+        let dec = SegmentZoneMap::decode(&enc).unwrap();
+        assert_eq!(dec.unicode_folded_blooms, flag, "tag 10 must round-trip");
+        assert_eq!(segment_may_match(&dec, &by_output, true), !flag);
+    }
+
+    // A zonemap written before tag 10 existed: the same bytes without the trailing TLV.
+    let enc = zonemap_with_trigram_blooms(&legacy, true).encode();
+    let dec = SegmentZoneMap::decode(&enc[..enc.len() - 3]).unwrap();
+    assert!(
+        !dec.unicode_folded_blooms,
+        "a zonemap without tag 10 must decode as legacy"
+    );
+    for h in all {
+        assert!(
+            segment_may_match(&dec, h, true),
+            "TRA-183: a decoded pre-tag-10 zonemap must be kept for 'kiss' ({h:?})"
+        );
+    }
+
+    // Blooms from the fixed writer (Unicode-folded, marker set) keep the row and still prune
+    // an absent ASCII needle.
+    let mut fixed = BloomFilter::with_capacity(256, 12);
+    fixed.insert_trigrams(kelvin, 256);
+    let fixed_zm = zonemap_with_trigram_blooms(&fixed, true);
+    for h in all {
+        assert!(segment_may_match(&fixed_zm, h, true), "fixed Blooms must keep 'kiss' ({h:?})");
+    }
+    assert!(!segment_may_match(&fixed_zm, &absent, true));
 }

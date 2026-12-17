@@ -30,6 +30,22 @@ These are server defaults for a direct launch. [Helm values](https://github.com/
 | Result and export buffers | [Full result rows](../ARCHITECTURE.md#exports) can be live during encoding. | Use keyset paging and select fewer columns. |
 | Coordinator fan-in | [64 MiB](https://github.com/future-agi/trajectdb/blob/main/src/cluster/coordinator.rs) on bounded paths | `--max-fanin-mb` |
 | HTTP workers | [16 for serve](https://github.com/future-agi/trajectdb/blob/main/src/bin/trajectdb.rs) and [32 for coordinator](https://github.com/future-agi/trajectdb/blob/main/src/bin/trajectdb.rs) | `--workers`. [Server rate limiting](https://github.com/future-agi/trajectdb/blob/main/src/bin/trajectdb.rs) is off unless `--rate-limit-rps` is positive. |
+| HTTP admission on serve and reader | [Ready-request queue](https://github.com/future-agi/trajectdb/blob/main/src/server/http.rs) of RAM / 128 KiB (4,096–32,768). Open connections RAM / 64 KiB (4,096–65,536), at most 3/4 of the open-file limit, which the server first raises to 65,536 or the hard limit. RAM is the host memory, or a quarter of the cgroup memory limit when that is lower. | `--http-max-queue` and `--http-max-connections`. On Unix, a socket that has not sent request bytes and an idle keep-alive socket wait in a readiness reactor and take no worker or queue slot. A new connection over either limit gets `503` and `Retry-After: 1`. |
+
+### Stateless prompts and memory
+
+A stateless span stores its full ordered message history in its segment row. Shared prefixes can therefore take space on every turn. OTLP attributes and short native `input` strings may also retain a copy. The ingest and retry buffer estimates include message strings, nested parts and tool metadata.
+
+Queries can decode inline messages even when they return only aggregate values. The span loaders account for retained message bytes after decoding, so the query budget does not bound every temporary allocation. A query that analyzes prefixes also serializes and hashes each message. Metadata-only analysis keeps the prefix nodes and releases those serialized copies.
+
+In [stateless mode](deployment-modes.md#publication), prefix analyses such as branch and failure-cluster diffs, KV cache analysis, rollout forests, prompt cache statistics and trajectory rehydration build a temporary [prefix index](https://github.com/future-agi/trajectdb/blob/main/src/storage/merkle_dag.rs) from the inline messages of the spans they index. When an analysis requests previews or reconstructed turns, the index keeps canonical bytes for each distinct message in the **indexed** spans for the duration of the query. A small preview limit reduces the number of chunks read for display but does not reduce that retained set. The index itself sits outside the query memory budget.
+
+| [Analysis](https://github.com/future-agi/trajectdb/blob/main/src/engine.rs) | Spans passed to `index_inline_prompts` |
+| --- | --- |
+| Rollout forest, including [gRPC](https://github.com/future-agi/trajectdb/blob/main/src/server/grpc.rs) | All spans visible to the caller, before the project or prompt-group filter. |
+| Failure clusters and KV cache | Visible spans remaining after the optional project filter. |
+| Pairwise branch diff | Only the two selected traces, even when the scan reads other visible spans. |
+| Trajectory rehydration | The selected trace. |
 
 ## Mounting object storage {#mount}
 

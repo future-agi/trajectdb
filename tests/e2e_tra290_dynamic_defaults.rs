@@ -351,6 +351,165 @@ fn run_dynamic_defaults_e2e(auth_mode: &str) {
     .expect("insert deploy-44");
     assert_eq!(c, 200, "deploy-44 failed: {}", String::from_utf8_lossy(&b));
 
+    // Raw-SQL fallback: `concat(...)` is not a constant the coordinator can fold, so the whole
+    // statement is replicated as SQL and replayed on every replica. The volatile calls in it are
+    // materialized once before the log, so deploy-45 must still be identical on every replica.
+    let (c, b) = http_request(
+        &coord_addr,
+        "POST",
+        "/api/v1/query",
+        &admin_json_hdrs,
+        Some(br#"{"query":"INSERT INTO audit_events (event_id, created_at, label) VALUES (generateUUIDv4(), now64(6, 'UTC'), concat('deploy-', '45'))"}"#),
+    )
+    .expect("insert deploy-45");
+    assert_eq!(c, 200, "deploy-45 failed: {}", String::from_utf8_lossy(&b));
+
+    // `now('UTC')` is folded on the coordinator like `now()`, so this insert takes the path that
+    // fills the omitted event_id once, and deploy-48 must be identical on every replica.
+    let (c, b) = http_request(
+        &coord_addr,
+        "POST",
+        "/api/v1/query",
+        &write_json_hdrs,
+        Some(br#"{"query":"INSERT INTO audit_events (created_at, label) VALUES (now('UTC'), 'deploy-48')"}"#),
+    )
+    .expect("insert deploy-48");
+    assert_eq!(c, 200, "deploy-48 failed: {}", String::from_utf8_lossy(&b));
+
+    // Raw-SQL fallback that omits the dynamic-DEFAULT columns: each replica would fill
+    // event_id/created_at itself, so the leader must refuse it before the log, and no replica
+    // may store the row.
+    let (c, b) = http_request(
+        &coord_addr,
+        "POST",
+        "/api/v1/query",
+        &admin_json_hdrs,
+        Some(br#"{"query":"INSERT INTO audit_events (label) VALUES (concat('deploy-', '46'))"}"#),
+    )
+    .expect("insert deploy-46");
+    let body46 = String::from_utf8_lossy(&b);
+    assert_eq!(c, 400, "deploy-46 must be refused: {body46}");
+    assert!(
+        body46.contains("event_id") && body46.contains("created_at"),
+        "refusal must name the omitted dynamic-DEFAULT columns: {body46}"
+    );
+    for a in &http_addrs {
+        let rows = query_rows(
+            a,
+            "SELECT event_id, created_at FROM audit_events WHERE label = 'deploy-46'",
+            admin_auth,
+        )
+        .expect("query deploy-46");
+        assert!(rows.is_empty(), "refused deploy-46 was stored on {a}: {rows:?}");
+    }
+
+    // A constant toUnixTimestamp64Milli(...) argument is kept, not replaced by the current time:
+    // the raw-SQL fallback stores 2020-01-01 00:00:00 UTC in milliseconds on every replica.
+    let (c, b) = http_request(
+        &coord_addr,
+        "POST",
+        "/api/v1/query",
+        &admin_json_hdrs,
+        Some(br#"{"query":"CREATE TABLE ts_consts (id Int64, ms Int64) ENGINE = MergeTree() ORDER BY id"}"#),
+    )
+    .expect("create ts_consts");
+    assert_eq!(c, 200, "create ts_consts failed: {}", String::from_utf8_lossy(&b));
+    wait_until(Duration::from_secs(5), "all replicas see ts_consts", || {
+        http_addrs
+            .iter()
+            .all(|a| query_rows(a, "SELECT id, ms FROM ts_consts", admin_auth).is_some())
+    });
+    let (c, b) = http_request(
+        &coord_addr,
+        "POST",
+        "/api/v1/query",
+        &admin_json_hdrs,
+        Some(br#"{"query":"INSERT INTO ts_consts (id, ms) VALUES (1, toUnixTimestamp64Milli(toDateTime64('2020-01-01 00:00:00', 3)))"}"#),
+    )
+    .expect("insert ts_consts");
+    assert_eq!(c, 200, "ts_consts insert failed: {}", String::from_utf8_lossy(&b));
+    wait_until(
+        Duration::from_secs(5),
+        "constant toUnixTimestamp64Milli stored as 1577836800000 on all replicas",
+        || {
+            http_addrs.iter().all(|a| {
+                query_rows(a, "SELECT ms FROM ts_consts WHERE id = 1", admin_auth).is_some_and(
+                    |rows| {
+                        rows.len() == 1
+                            && rows[0]
+                                .get("ms")
+                                .or_else(|| rows[0].as_array().and_then(|r| r.first()))
+                                .and_then(|v| v.as_i64())
+                                == Some(1_577_836_800_000)
+                    },
+                )
+            })
+        },
+    );
+
+    // Check 3, replayed-HTTP branch: a session in a non-default database (X-ClickHouse-Database)
+    // cannot take the direct InsertCustomRows path, so the coordinator proposes the ClickHouse
+    // JSONEachRow request itself and every replica replays it. The leader must fill the omitted
+    // dynamic DEFAULTs in that body once, before the log. In the legacy run this request carries
+    // the plain API key, which the replicas also accept.
+    for q in [
+        "CREATE DATABASE analytics",
+        "CREATE TABLE analytics.audit_replay (event_id UUID DEFAULT generateUUIDv4(), created_at DateTime64(6, 'UTC') DEFAULT now64(6, 'UTC'), label String) ENGINE = MergeTree() ORDER BY event_id",
+    ] {
+        let body = JsonValue::Object(BTreeMap::from([(
+            "query".to_string(),
+            JsonValue::String(q.to_string()),
+        )]))
+        .to_canonical_string();
+        let (c, b) = http_request(
+            &coord_addr,
+            "POST",
+            "/api/v1/query",
+            &admin_json_hdrs,
+            Some(body.as_bytes()),
+        )
+        .expect(q);
+        assert_eq!(c, 200, "{q} failed: {}", String::from_utf8_lossy(&b));
+    }
+    wait_until(
+        Duration::from_secs(5),
+        "all replicas see analytics.audit_replay",
+        || {
+            http_addrs.iter().all(|a| {
+                query_rows(a, "SELECT label FROM analytics.audit_replay", admin_auth).is_some()
+            })
+        },
+    );
+    let mut replay_hdrs = vec![("X-ClickHouse-Database", "analytics")];
+    if let Some(ah) = admin_auth {
+        replay_hdrs.push(ah);
+    }
+    let (c, b) = http_request(
+        &coord_addr,
+        "POST",
+        "/?query=INSERT%20INTO%20audit_replay%20FORMAT%20JSONEachRow",
+        &replay_hdrs,
+        Some(br#"{"label":"deploy-47"}"#),
+    )
+    .expect("insert deploy-47");
+    assert_eq!(c, 200, "deploy-47 failed: {}", String::from_utf8_lossy(&b));
+    let replay_sql =
+        "SELECT event_id, created_at FROM analytics.audit_replay WHERE label = 'deploy-47'";
+    wait_until(
+        Duration::from_secs(5),
+        "all 3 replicas agree on deploy-47 (replayed-HTTP branch)",
+        || {
+            let sets: Vec<Vec<(String, String)>> = http_addrs
+                .iter()
+                .filter_map(|a| {
+                    let rows = query_rows(a, replay_sql, admin_auth)?;
+                    Some(rows.iter().filter_map(row_pair).collect())
+                })
+                .collect();
+            sets.len() == 3 && sets[0].len() == 1 && sets[0] == sets[1] && sets[1] == sets[2]
+        },
+    );
+
     // 5. Multi-row batch + later insert monotonicity + 7. Positive control explicit row
     let (c, _) = http_request(
         &coord_addr,
@@ -375,7 +534,14 @@ fn run_dynamic_defaults_e2e(auth_mode: &str) {
     // Assert all 3 replicas agree byte-for-byte on (event_id, created_at) for every label
     let mut created_at_by_label: std::collections::HashMap<&str, String> =
         std::collections::HashMap::new();
-    for lbl in ["deploy-42", "deploy-43", "deploy-44", "pinned"] {
+    for lbl in [
+        "deploy-42",
+        "deploy-43",
+        "deploy-44",
+        "deploy-45",
+        "deploy-48",
+        "pinned",
+    ] {
         let sql = format!("SELECT event_id, created_at FROM audit_events WHERE label = '{lbl}'");
         wait_until(
             Duration::from_secs(5),
@@ -391,21 +557,22 @@ fn run_dynamic_defaults_e2e(auth_mode: &str) {
                 sets.len() == 3 && sets[0].len() == 1 && sets[0] == sets[1] && sets[1] == sets[2]
             },
         );
-        if let Some(pair) = query_rows(&http_addrs[0], &sql, admin_auth)
+        // Check 5b must not be skipped when the read fails: a missing row is a failure.
+        let pair = query_rows(&http_addrs[0], &sql, admin_auth)
             .and_then(|r| r.first().and_then(row_pair))
-        {
-            created_at_by_label.insert(lbl, pair.1);
-        }
+            .unwrap_or_else(|| panic!("read (event_id, created_at) for {lbl} from replica 1"));
+        created_at_by_label.insert(lbl, pair.1);
     }
-    if let (Some(t42), Some(t43)) = (
-        created_at_by_label.get("deploy-42"),
-        created_at_by_label.get("deploy-43"),
-    ) {
-        assert!(
-            t43 >= t42,
-            "later insert created_at ({t43}) must be >= earlier insert created_at ({t42})"
-        );
-    }
+    let t42 = created_at_by_label
+        .get("deploy-42")
+        .expect("deploy-42 created_at recorded");
+    let t43 = created_at_by_label
+        .get("deploy-43")
+        .expect("deploy-43 created_at recorded");
+    assert!(
+        t43 >= t42,
+        "later insert created_at ({t43}) must be >= earlier insert created_at ({t42})"
+    );
 
     // Batch a and b must have distinct event_ids, identical on every replica
     wait_until(
@@ -513,6 +680,175 @@ fn test_tra290_dynamic_defaults_policy_key() {
 #[test]
 fn test_tra290_dynamic_defaults_replayed_http_legacy_key() {
     run_dynamic_defaults_e2e("legacy");
+}
+
+/// Broadcast dimension tables: on a 2-shard cluster the coordinator copies every row of a
+/// broadcast table to each shard, so it must fill omitted dynamic DEFAULTs once before that
+/// fan-out. That includes DEFAULT forms its constant folder does not know (`now('UTC')`, and
+/// `toUnixTimestamp64Nano(...)` over an expression, which each shard evaluates as the current
+/// time in nanoseconds), so both shards store identical rows.
+#[test]
+fn test_tra290_broadcast_dimension_defaults_identical_across_shards() {
+    let dir = make_temp_dir("broadcast_dim");
+    let bin = env!("CARGO_BIN_EXE_trajectdb");
+    let s0_http = format!("127.0.0.1:{}", free_local_port());
+    let s0_raft = format!("127.0.0.1:{}", free_local_port());
+    let s1_http = format!("127.0.0.1:{}", free_local_port());
+    let s1_raft = format!("127.0.0.1:{}", free_local_port());
+    let coord_addr = format!("127.0.0.1:{}", free_local_port());
+
+    let mut shard_procs = Vec::new();
+    for (sid, http, raft) in [(0u32, &s0_http, &s0_raft), (1u32, &s1_http, &s1_raft)] {
+        let data_dir = dir.join(format!("s{sid}"));
+        let sid_arg = sid.to_string();
+        let peers_arg = format!("1={raft}");
+        shard_procs.push(ChildGuard::new(
+            Command::new(bin)
+                .args([
+                    "serve",
+                    "--data",
+                    data_dir.to_str().unwrap(),
+                    "--bind",
+                    http.as_str(),
+                    "--workers",
+                    "2",
+                    "--drain-secs",
+                    "0",
+                    "--scrub-interval-secs",
+                    "0",
+                    "--multi-raft-shard-id",
+                    sid_arg.as_str(),
+                    "--multi-raft-node-id",
+                    "1",
+                    "--multi-raft-bind",
+                    raft.as_str(),
+                    "--multi-raft-peers",
+                    peers_arg.as_str(),
+                ])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("spawn shard"),
+        ));
+    }
+    let shards_spec = format!("0=1@http://{s0_http}|{s0_raft},1=1@http://{s1_http}|{s1_raft}");
+    let _coord = ChildGuard::new(
+        Command::new(bin)
+            .args([
+                "coordinator",
+                "--bind",
+                coord_addr.as_str(),
+                "--workers",
+                "4",
+                "--drain-secs",
+                "0",
+                "--multi-raft-shards",
+                shards_spec.as_str(),
+                "--broadcast-dimension-tables",
+                "end_users",
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn coordinator"),
+    );
+
+    wait_until(Duration::from_secs(12), "2 shards + coordinator healthy", || {
+        [&s0_http, &s1_http, &coord_addr].iter().all(|a| {
+            http_request(a, "GET", "/health", &[], None).is_ok_and(|(c, _)| c == 200)
+        })
+    });
+
+    let json_hdrs = [("Content-Type", "application/json")];
+    let (c, b) = http_request(
+        &coord_addr,
+        "POST",
+        "/api/v1/query",
+        &json_hdrs,
+        Some(br#"{"query":"CREATE TABLE end_users (end_user_id String, event_id UUID DEFAULT generateUUIDv4(), seen_at DateTime DEFAULT now('UTC'), ver_ns UInt64 DEFAULT toUnixTimestamp64Nano(now64(9, 'UTC') + 0)) ENGINE = MergeTree() ORDER BY end_user_id"}"#),
+    )
+    .expect("create end_users");
+    assert_eq!(c, 200, "create end_users failed: {}", String::from_utf8_lossy(&b));
+    wait_until(Duration::from_secs(5), "both shards see end_users", || {
+        [&s0_http, &s1_http].iter().all(|a| {
+            query_rows(a, "SELECT end_user_id FROM end_users", None).is_some()
+        })
+    });
+
+    let (c, b) = http_request(
+        &coord_addr,
+        "POST",
+        "/?query=INSERT%20INTO%20end_users%20FORMAT%20JSONEachRow",
+        &[],
+        Some(b"{\"end_user_id\":\"u1\"}\n{\"end_user_id\":\"u2\"}\n"),
+    )
+    .expect("insert end_users");
+    assert_eq!(c, 200, "broadcast insert failed: {}", String::from_utf8_lossy(&b));
+
+    let sql = "SELECT end_user_id, event_id, seen_at, ver_ns FROM end_users ORDER BY end_user_id";
+    wait_until(
+        Duration::from_secs(5),
+        "both shards store identical broadcast rows with filled DEFAULTs",
+        || {
+            let (Some(r0), Some(r1)) = (
+                query_rows(&s0_http, sql, None),
+                query_rows(&s1_http, sql, None),
+            ) else {
+                return false;
+            };
+            r0.len() == 2 && r0 == r1
+        },
+    );
+    let rows = query_rows(&s0_http, sql, None).expect("read end_users from shard 0");
+    let cell = |row: &JsonValue, name: &str, pos: usize| -> JsonValue {
+        row.get(name)
+            .or_else(|| row.as_array().and_then(|a| a.get(pos)))
+            .cloned()
+            .unwrap_or(JsonValue::Null)
+    };
+    for row in &rows {
+        for (name, pos) in [("event_id", 1usize), ("seen_at", 2), ("ver_ns", 3)] {
+            assert!(
+                !matches!(cell(row, name, pos), JsonValue::Null),
+                "{name} must be filled: {row:?}"
+            );
+        }
+    }
+    assert_ne!(
+        cell(&rows[0], "event_id", 1),
+        cell(&rows[1], "event_id", 1),
+        "each row gets its own UUID"
+    );
+
+    // An UPDATE sent to every shard that calls now64() is materialized once on the coordinator,
+    // so both shards store the same value instead of each shard leader picking its own.
+    let ver_before = cell(&rows[0], "ver_ns", 3);
+    let (c, b) = http_request(
+        &coord_addr,
+        "POST",
+        "/api/v1/query",
+        &json_hdrs,
+        Some(br#"{"query":"UPDATE end_users SET ver_ns = now64(9) WHERE end_user_id = 'u1'"}"#),
+    )
+    .expect("broadcast update");
+    assert_eq!(c, 200, "broadcast update failed: {}", String::from_utf8_lossy(&b));
+    let ver_sql = "SELECT ver_ns FROM end_users WHERE end_user_id = 'u1'";
+    wait_until(
+        Duration::from_secs(5),
+        "both shards store the same updated ver_ns",
+        || {
+            let (Some(r0), Some(r1)) = (
+                query_rows(&s0_http, ver_sql, None),
+                query_rows(&s1_http, ver_sql, None),
+            ) else {
+                return false;
+            };
+            r0.len() == 1 && r0 == r1 && cell(&r0[0], "ver_ns", 0) != ver_before
+        },
+    );
+
+    drop(shard_procs);
+    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]

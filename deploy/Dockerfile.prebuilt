@@ -4,7 +4,7 @@
 # (eliminating 90-minute QEMU Rust compilation timeouts during multi-arch releases).
 FROM ubuntu:24.04
 ARG TARGETARCH
-ARG TRAJECTDB_VERSION=1.8.0
+ARG TRAJECTDB_VERSION
 
 LABEL org.opencontainers.image.title="TrajectDB" \
       org.opencontainers.image.description="Frontier-lab production Rust database for AI agent telemetry, Merkle-DAG trajectories, RLVR/evals, voice/multimodal streams, mTLS Raft control plane, and S3-primary stateless compute." \

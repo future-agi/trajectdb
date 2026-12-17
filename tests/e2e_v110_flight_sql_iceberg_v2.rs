@@ -451,6 +451,44 @@ fn encode_doput_flight_data(
     out
 }
 
+/// Encode DoPut `FlightData` the way stock Arrow Flight clients do (`TRA-388`): `data_body` on
+/// field 1000 as Flight.proto defines it, and IPC buffers padded to 8 bytes (the protocol
+/// minimum) instead of the Rust writer's 64-byte default.
+fn encode_doput_flight_data_stock(
+    descriptor_bytes: &[u8],
+    schema: &Schema,
+    batches: &[RecordBatch],
+) -> Vec<Vec<u8>> {
+    let ipc_gen = IpcDataGenerator::default();
+    let mut tracker = DictionaryTracker::new(false);
+    let opts = IpcWriteOptions::try_new(8, false, arrow_ipc::MetadataVersion::V5).unwrap();
+    let mut out = Vec::with_capacity(1 + batches.len());
+
+    let schema_enc = ipc_gen.schema_to_bytes_with_dictionary_tracker(schema, &mut tracker, &opts);
+    let mut fd0 = ProtoWriter::new();
+    fd0.write_message(1, descriptor_bytes);
+    fd0.write_bytes(2, &schema_enc.ipc_message);
+    out.push(fd0.into_bytes());
+
+    let mut write_ctx = Default::default();
+    for batch in batches {
+        let (dicts, batch_enc) = ipc_gen
+            .encode(batch, &mut tracker, &opts, &mut write_ctx)
+            .unwrap();
+        for d in dicts {
+            let mut dfd = ProtoWriter::new();
+            dfd.write_bytes(2, &d.ipc_message);
+            dfd.write_bytes(1000, &d.arrow_data);
+            out.push(dfd.into_bytes());
+        }
+        let mut bfd = ProtoWriter::new();
+        bfd.write_bytes(2, &batch_enc.ipc_message);
+        bfd.write_bytes(1000, &batch_enc.arrow_data);
+        out.push(bfd.into_bytes());
+    }
+    out
+}
+
 fn decode_doput_update_record_count(put_result_msg: &[u8]) -> i64 {
     let mut r = ProtoReader::new(put_result_msg);
     let mut app_meta = Vec::new();
@@ -2120,5 +2158,107 @@ fn test_5_iceberg_v2_refs_branches_tags_timetravel_occ_and_cow_sync() {
     let _: Option<ArrayRef> = None;
     let _: Option<BTreeMap<String, JsonValue>> = None;
 
+    let _ = fs::remove_dir_all(&dir);
+}
+
+// ============================================================================
+// TEST 6 — Stock-client DoPut: data_body on field 1000, bodies padded to 8 (TRA-388)
+// ============================================================================
+
+#[test]
+fn test_6_flight_doput_ingests_stock_field_1000_bodies_padded_to_8_bytes() {
+    let (dir, db) = setup_multi_tenant_db("flight_stock_doput");
+    db.query(
+        "CREATE TABLE stock_flight_ingest (id Int64, label String, score Float64) \
+         ENGINE = MergeTree ORDER BY id",
+    )
+    .unwrap();
+    let srv = spawn_grpc_server(db.clone(), GrpcServerConfig::new("127.0.0.1:0")).unwrap();
+
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("label", DataType::Utf8, false),
+        Field::new("score", DataType::Float64, false),
+    ]));
+    let mut score_b = Float64Builder::new();
+    for s in [0.25, 0.5, 0.75] {
+        score_b.append_value(s);
+    }
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(Int64Array::from(vec![1i64, 2, 3])),
+            Arc::new(StringArray::from(vec!["tra388-a", "tra388-b", "tra388-c"])),
+            Arc::new(score_b.finish()),
+        ],
+    )
+    .unwrap();
+    let mut ing_cmd = ProtoWriter::new();
+    ing_cmd.write_string(2, "stock_flight_ingest");
+    let ing_desc = pb_descriptor_cmd(&pb_any(
+        FLIGHT_SQL_CMD_STATEMENT_INGEST,
+        &ing_cmd.into_bytes(),
+    ));
+    let frames = encode_doput_flight_data_stock(&ing_desc, &schema, &[batch]);
+
+    // The request must look like a stock client's, or this test proves nothing: every body on
+    // field 1000 (none on legacy field 4), every body padded to 8, and at least one body whose
+    // length is not a multiple of 64, which a 64-byte reframing rejects as "not aligned".
+    let mut body_lens = Vec::new();
+    for frame in &frames {
+        let mut r = ProtoReader::new(frame);
+        while let Some((f, w)) = r.read_tag().unwrap() {
+            match (f, w) {
+                (1000, WireType::LengthDelimited) => {
+                    body_lens.push(r.read_bytes().unwrap().len());
+                }
+                (4, _) => panic!("stock DoPut frames must not carry legacy field 4"),
+                _ => r.skip(w).unwrap(),
+            }
+        }
+    }
+    assert!(!body_lens.is_empty(), "no field-1000 data_body in the DoPut frames");
+    assert!(
+        body_lens.iter().all(|n| n.is_multiple_of(8)),
+        "IPC bodies must be padded to 8 bytes: {body_lens:?}"
+    );
+    assert!(
+        body_lens.iter().any(|n| !n.is_multiple_of(64)),
+        "need a body that is not 64-byte aligned to cover the 8-byte reframing: {body_lens:?}"
+    );
+
+    let (st, msg, msgs) = grpc_stream_call(
+        &srv.addr,
+        "/arrow.flight.protocol.FlightService/DoPut",
+        &frames,
+        Some("sk-admin"),
+        &[],
+    );
+    assert_eq!(st, 0, "stock-client DoPut (field 1000, 8-byte bodies) failed: {msg}");
+    assert_eq!(decode_doput_update_record_count(&msgs[0]), 3);
+
+    let qr = db
+        .query("SELECT id, label, score FROM stock_flight_ingest ORDER BY id ASC")
+        .unwrap();
+    let got: Vec<(i64, String)> = qr
+        .rows
+        .iter()
+        .map(|r| (r[0].as_i64().unwrap(), r[1].as_str().unwrap().to_string()))
+        .collect();
+    assert_eq!(
+        got,
+        vec![
+            (1, "tra388-a".to_string()),
+            (2, "tra388-b".to_string()),
+            (3, "tra388-c".to_string()),
+        ]
+    );
+    let scores: Vec<f64> = qr.rows.iter().map(|r| r[2].as_f64().unwrap()).collect();
+    assert_eq!(scores.len(), 3);
+    for (score, want) in scores.iter().zip([0.25f64, 0.5, 0.75]) {
+        assert!((*score - want).abs() < 1e-9, "score {score} != {want}");
+    }
+
+    srv.stop();
     let _ = fs::remove_dir_all(&dir);
 }

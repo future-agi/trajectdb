@@ -2842,6 +2842,10 @@ class EmbeddedTrajectDb:
     - `"./agent.tdb"` -> single portable BLAKE3-verified Zstd-LDM `.tdb` file
     - `"./agent_dir"` -> full multi-segment directory store
 
+    Opening a .tdb holds an exclusive lock for this handle's lifetime. After
+    a process crash the next open can recover one fully unpacked native workspace.
+    Multiple workspaces or an unverified legacy workspace cause an error
+    naming the retained paths. Preserve the bundle and those paths for review.
     The .tdb limit is 16 GiB uncompressed, including paths and entry headers.
     Failed packing preserves the previous bundle. A close error identifies the
     retained working directory containing the unsaved changes.
