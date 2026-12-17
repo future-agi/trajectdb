@@ -9,8 +9,8 @@ use crate::codec::json::{self, JsonValue};
 use crate::codec::varint;
 use crate::error::{DbError, Result};
 pub use crate::model::ids::{
-    is_internal_raw_id_attr, ATTR_RAW_PARENT_SPAN_ID, ATTR_RAW_SPAN_ID, ATTR_RAW_TRACE_ID,
-    ATTR_RLS_TENANT_SCOPE,
+    ATTR_PARTIAL_CLEARED, ATTR_PARTIAL_OMITTED, ATTR_RAW_PARENT_SPAN_ID, ATTR_RAW_SPAN_ID,
+    ATTR_RAW_TRACE_ID, ATTR_RLS_TENANT_SCOPE, is_internal_raw_id_attr,
 };
 use crate::model::ids::{Hash256, SpanId, TraceId};
 
@@ -255,7 +255,10 @@ impl ToolCall {
         let mut m = BTreeMap::new();
         m.insert("id".into(), JsonValue::String(self.id.clone()));
         m.insert("name".into(), JsonValue::String(self.name.clone()));
-        m.insert("arguments".into(), JsonValue::String(self.arguments.clone()));
+        m.insert(
+            "arguments".into(),
+            JsonValue::String(self.arguments.clone()),
+        );
         JsonValue::Object(m)
     }
 
@@ -267,7 +270,11 @@ impl ToolCall {
             Some(other) => other.to_canonical_string(),
             None => String::new(),
         };
-        Some(Self { id, name, arguments })
+        Some(Self {
+            id,
+            name,
+            arguments,
+        })
     }
 }
 
@@ -542,8 +549,14 @@ impl SpanEvent {
     pub fn to_json(&self) -> JsonValue {
         let mut m = BTreeMap::new();
         m.insert("name".into(), JsonValue::String(self.name.clone()));
-        m.insert("timestamp_ns".into(), JsonValue::Int(self.timestamp_ns as i64));
-        m.insert("attributes".into(), JsonValue::Object(self.attributes.clone()));
+        m.insert(
+            "timestamp_ns".into(),
+            JsonValue::Int(self.timestamp_ns as i64),
+        );
+        m.insert(
+            "attributes".into(),
+            JsonValue::Object(self.attributes.clone()),
+        );
         JsonValue::Object(m)
     }
 
@@ -910,6 +923,8 @@ impl Span {
             || self.attributes.contains_key("_peerdb_version")
             || self.attributes.contains_key("is_deleted")
             || self.attributes.contains_key("_peerdb_is_deleted")
+            || self.attributes.contains_key(ATTR_PARTIAL_OMITTED)
+            || self.attributes.contains_key(ATTR_PARTIAL_CLEARED)
     }
 
     /// Build a minimal compact tombstone row preserving ONLY identity, tenant scope, raw IDs,
@@ -944,7 +959,10 @@ impl Span {
             }
         }
         let ver = self.lww_version();
-        attrs.insert("_version".into(), JsonValue::Int(ver.min(i64::MAX as u64) as i64));
+        attrs.insert(
+            "_version".into(),
+            JsonValue::Int(ver.min(i64::MAX as u64) as i64),
+        );
         attrs.insert("is_deleted".into(), JsonValue::Bool(true));
         Self {
             trace_id: self.trace_id,
@@ -1264,54 +1282,114 @@ impl Span {
         if let Some(p) = self.display_parent_span_id() {
             m.insert("parent_span_id".into(), JsonValue::String(p.into_owned()));
         }
-        m.insert("session_id".into(), JsonValue::String(self.session_id.clone()));
-        m.insert("conversation_id".into(), JsonValue::String(self.conversation_id.clone()));
+        m.insert(
+            "session_id".into(),
+            JsonValue::String(self.session_id.clone()),
+        );
+        m.insert(
+            "conversation_id".into(),
+            JsonValue::String(self.conversation_id.clone()),
+        );
         m.insert("user_id".into(), JsonValue::String(self.user_id.clone()));
-        m.insert("agent_name".into(), JsonValue::String(self.agent_name.clone()));
-        m.insert("agent_version".into(), JsonValue::String(self.agent_version.clone()));
+        m.insert(
+            "agent_name".into(),
+            JsonValue::String(self.agent_name.clone()),
+        );
+        m.insert(
+            "agent_version".into(),
+            JsonValue::String(self.agent_version.clone()),
+        );
         if !self.generation_id.is_empty() {
-            m.insert("generation_id".into(), JsonValue::String(self.generation_id.clone()));
+            m.insert(
+                "generation_id".into(),
+                JsonValue::String(self.generation_id.clone()),
+            );
         }
         if !self.rollout_group_id.is_empty() {
-            m.insert("rollout_group_id".into(), JsonValue::String(self.rollout_group_id.clone()));
+            m.insert(
+                "rollout_group_id".into(),
+                JsonValue::String(self.rollout_group_id.clone()),
+            );
         }
         if !self.embodiment_id.is_empty() {
-            m.insert("embodiment_id".into(), JsonValue::String(self.embodiment_id.clone()));
+            m.insert(
+                "embodiment_id".into(),
+                JsonValue::String(self.embodiment_id.clone()),
+            );
         }
         m.insert("name".into(), JsonValue::String(self.name.clone()));
-        m.insert("operation_name".into(), JsonValue::String(self.operation_name.clone()));
+        m.insert(
+            "operation_name".into(),
+            JsonValue::String(self.operation_name.clone()),
+        );
         m.insert("kind".into(), JsonValue::String(self.kind.as_str().into()));
         m.insert("provider".into(), JsonValue::String(self.provider.clone()));
         m.insert("model".into(), JsonValue::String(self.model.clone()));
         m.insert("start_ns".into(), JsonValue::Int(self.start_ns as i64));
         m.insert("end_ns".into(), JsonValue::Int(self.end_ns as i64));
         m.insert("duration_ms".into(), JsonValue::Float(self.duration_ms()));
-        m.insert("status".into(), JsonValue::String(self.status.as_str().into()));
+        m.insert(
+            "status".into(),
+            JsonValue::String(self.status.as_str().into()),
+        );
         if !self.status_message.is_empty() {
-            m.insert("status_message".into(), JsonValue::String(self.status_message.clone()));
+            m.insert(
+                "status_message".into(),
+                JsonValue::String(self.status_message.clone()),
+            );
         }
         if !self.finish_reason.is_empty() {
-            m.insert("finish_reason".into(), JsonValue::String(self.finish_reason.clone()));
+            m.insert(
+                "finish_reason".into(),
+                JsonValue::String(self.finish_reason.clone()),
+            );
         }
-        m.insert("input_tokens".into(), JsonValue::Int(self.input_tokens as i64));
-        m.insert("output_tokens".into(), JsonValue::Int(self.output_tokens as i64));
-        m.insert("cache_read_tokens".into(), JsonValue::Int(self.cache_read_tokens as i64));
-        m.insert("cache_write_tokens".into(), JsonValue::Int(self.cache_write_tokens as i64));
-        m.insert("reasoning_tokens".into(), JsonValue::Int(self.reasoning_tokens as i64));
+        m.insert(
+            "input_tokens".into(),
+            JsonValue::Int(self.input_tokens as i64),
+        );
+        m.insert(
+            "output_tokens".into(),
+            JsonValue::Int(self.output_tokens as i64),
+        );
+        m.insert(
+            "cache_read_tokens".into(),
+            JsonValue::Int(self.cache_read_tokens as i64),
+        );
+        m.insert(
+            "cache_write_tokens".into(),
+            JsonValue::Int(self.cache_write_tokens as i64),
+        );
+        m.insert(
+            "reasoning_tokens".into(),
+            JsonValue::Int(self.reasoning_tokens as i64),
+        );
         m.insert("cost_usd".into(), JsonValue::Float(self.cost_usd));
         m.insert("step_index".into(), JsonValue::Int(self.step_index as i64));
         if !self.tool_name.is_empty() {
-            m.insert("tool_name".into(), JsonValue::String(self.tool_name.clone()));
+            m.insert(
+                "tool_name".into(),
+                JsonValue::String(self.tool_name.clone()),
+            );
         }
         if !self.mcp_method.is_empty() {
-            m.insert("mcp_method".into(), JsonValue::String(self.mcp_method.clone()));
+            m.insert(
+                "mcp_method".into(),
+                JsonValue::String(self.mcp_method.clone()),
+            );
         }
         if !self.mcp_resource_uri.is_empty() {
-            m.insert("mcp_resource_uri".into(), JsonValue::String(self.mcp_resource_uri.clone()));
+            m.insert(
+                "mcp_resource_uri".into(),
+                JsonValue::String(self.mcp_resource_uri.clone()),
+            );
         }
         if let Some(h) = self.context_dag_head {
             m.insert("context_dag_head".into(), JsonValue::String(h.to_hex()));
-            m.insert("context_depth".into(), JsonValue::Int(self.context_depth as i64));
+            m.insert(
+                "context_depth".into(),
+                JsonValue::Int(self.context_depth as i64),
+            );
         }
         if !self.input_messages.is_empty() {
             m.insert(
@@ -1320,19 +1398,34 @@ impl Span {
             );
         }
         if !self.output_text.is_empty() {
-            m.insert("output_text".into(), JsonValue::String(self.output_text.clone()));
+            m.insert(
+                "output_text".into(),
+                JsonValue::String(self.output_text.clone()),
+            );
         }
         if !self.tool_args.is_empty() {
-            m.insert("tool_args".into(), JsonValue::String(self.tool_args.clone()));
+            m.insert(
+                "tool_args".into(),
+                JsonValue::String(self.tool_args.clone()),
+            );
         }
         if !self.tool_result.is_empty() {
-            m.insert("tool_result".into(), JsonValue::String(self.tool_result.clone()));
+            m.insert(
+                "tool_result".into(),
+                JsonValue::String(self.tool_result.clone()),
+            );
         }
         if !self.experiment_id.is_empty() {
-            m.insert("experiment_id".into(), JsonValue::String(self.experiment_id.clone()));
+            m.insert(
+                "experiment_id".into(),
+                JsonValue::String(self.experiment_id.clone()),
+            );
         }
         if !self.dataset_item_id.is_empty() {
-            m.insert("dataset_item_id".into(), JsonValue::String(self.dataset_item_id.clone()));
+            m.insert(
+                "dataset_item_id".into(),
+                JsonValue::String(self.dataset_item_id.clone()),
+            );
         }
         if let Some(ft) = self.forked_from_trace {
             m.insert("forked_from_trace".into(), JsonValue::String(ft.to_hex()));
@@ -1343,7 +1436,12 @@ impl Span {
         if !self.tags.is_empty() {
             m.insert(
                 "tags".into(),
-                JsonValue::Array(self.tags.iter().map(|t| JsonValue::String(t.clone())).collect()),
+                JsonValue::Array(
+                    self.tags
+                        .iter()
+                        .map(|t| JsonValue::String(t.clone()))
+                        .collect(),
+                ),
             );
         }
         if !self.attributes.is_empty() {
@@ -1359,7 +1457,10 @@ impl Span {
                     m.insert("attributes".into(), JsonValue::Object(public_attrs));
                 }
             } else {
-                m.insert("attributes".into(), JsonValue::Object(self.attributes.clone()));
+                m.insert(
+                    "attributes".into(),
+                    JsonValue::Object(self.attributes.clone()),
+                );
             }
         }
         if !self.events.is_empty() {
@@ -1498,13 +1599,17 @@ impl Span {
         if let Some(x) = first_non_empty_str(&["model", "model_name"]) {
             s.model = x.to_string();
         }
-        // Validate even lower-priority aliases before applying any defaults.
-        s.start_ns = parse_span_time(
+        // Validate even lower-priority aliases before applying any defaults. A partial update that
+        // carries only an end time keeps that end time as its start rather than `now()`.
+        let parsed_start_ns = parse_span_time(
             v,
             &["start_ns", "start_time", "start_time_unix_nano", "timestamp"],
-        )?
-        .unwrap_or_else(crate::model::ids::now_unix_nanos);
-        s.end_ns = parse_span_time(v, &["end_ns", "end_time", "end_time_unix_nano"])?
+        )?;
+        let parsed_end_ns = parse_span_time(v, &["end_ns", "end_time", "end_time_unix_nano"])?;
+        s.start_ns = parsed_start_ns
+            .or(parsed_end_ns)
+            .unwrap_or_else(crate::model::ids::now_unix_nanos);
+        s.end_ns = parsed_end_ns
             .or_else(|| {
                 first_non_null(&["latency_ms", "duration_ms"])
                     .and_then(|x| x.as_f64())
@@ -1667,7 +1772,11 @@ impl Span {
                 }
             }
         }
-        merge_object_or_json_str(&mut s.attributes, v.get("attributes_extra"), Some("attributes_extra"));
+        merge_object_or_json_str(
+            &mut s.attributes,
+            v.get("attributes_extra"),
+            Some("attributes_extra"),
+        );
         merge_object_or_json_str(&mut s.attributes, v.get("resource_attrs"), None);
         merge_object_or_json_str(&mut s.attributes, v.get("metadata"), None);
 
@@ -1719,10 +1828,11 @@ impl Span {
             let deleted = lww_deleted_from_fields(native, peer);
             s.attributes.insert("is_deleted".into(), JsonValue::Bool(deleted));
         }
-        // Defense-in-depth anti-spoofing: strip any client-supplied internal `__trajectdb_raw_*`
+        // Defense-in-depth anti-spoofing: strip any client-supplied internal `__trajectdb_*`
         // keys regardless of whether they came from `attributes`, `attrs_string`, `metadata`,
-        // `resource_attrs`, or `attributes_extra` before stamping authentic non-canonical raw IDs.
+        // `resource_attrs`, or `attributes_extra` before stamping authentic raw IDs and merge hints.
         s.attributes.retain(|k, _| !is_internal_raw_id_attr(k));
+        stamp_partial_update_hints(v, &mut s);
         // Store lossless original raw IDs ONLY when non-canonical (ZERO overhead for OTel hex!).
         if let Some(raw_tid) = raw_trace_id {
             s.attributes
@@ -1746,6 +1856,237 @@ impl Span {
             s.events = arr.iter().filter_map(SpanEvent::from_json).collect();
         }
         Ok(s)
+    }
+
+    /// Merge earlier fields from `older` into `self` for partial span updates.
+    ///
+    /// Any field omitted (or left empty/default) in `self` inherits `older`'s value unless `self`
+    /// explicitly cleared that field (`null`, `""`, `[]`, or `{}` in the update payload).
+    pub fn merge_partial_from(&mut self, older: &Span) {
+        let omitted_set: std::collections::HashSet<&str> = self
+            .attributes
+            .get(ATTR_PARTIAL_OMITTED)
+            .and_then(|v| v.as_str())
+            .map(|s| s.split(',').filter(|k| !k.is_empty()).collect())
+            .unwrap_or_default();
+        let cleared_set: std::collections::HashSet<&str> = self
+            .attributes
+            .get(ATTR_PARTIAL_CLEARED)
+            .and_then(|v| v.as_str())
+            .map(|s| s.split(',').filter(|k| !k.is_empty()).collect())
+            .unwrap_or_default();
+
+        let is_cleared = |k: &str| cleared_set.contains(k);
+        let is_omitted = |k: &str| omitted_set.contains(k);
+
+        if self.parent_span_id.is_none() && !is_cleared("parent_span_id") {
+            self.parent_span_id = older.parent_span_id;
+        }
+        if self.session_id.is_empty() && !is_cleared("session_id") {
+            self.session_id = older.session_id.clone();
+        }
+        if self.conversation_id.is_empty() && !is_cleared("conversation_id") {
+            self.conversation_id = older.conversation_id.clone();
+        }
+        if self.user_id.is_empty() && !is_cleared("user_id") {
+            self.user_id = older.user_id.clone();
+        }
+        if self.agent_name.is_empty() && !is_cleared("agent_name") {
+            self.agent_name = older.agent_name.clone();
+        }
+        if self.agent_version.is_empty() && !is_cleared("agent_version") {
+            self.agent_version = older.agent_version.clone();
+        }
+        if self.generation_id.is_empty() && !is_cleared("generation_id") {
+            self.generation_id = older.generation_id.clone();
+        }
+        if self.rollout_group_id.is_empty() && !is_cleared("rollout_group_id") {
+            self.rollout_group_id = older.rollout_group_id.clone();
+        }
+        if self.embodiment_id.is_empty() && !is_cleared("embodiment_id") {
+            self.embodiment_id = older.embodiment_id.clone();
+        }
+        if self.name.is_empty() && !is_cleared("name") {
+            self.name = older.name.clone();
+        }
+        if self.operation_name.is_empty() && !is_cleared("operation_name") {
+            self.operation_name = older.operation_name.clone();
+        }
+        if !is_cleared("kind") && (is_omitted("kind") || self.kind == SpanKind::Custom) {
+            self.kind = older.kind;
+        }
+        if self.provider.is_empty() && !is_cleared("provider") {
+            self.provider = older.provider.clone();
+        }
+        if self.model.is_empty() && !is_cleared("model") {
+            self.model = older.model.clone();
+        }
+
+        let start_omitted = is_omitted("start_ns") || self.start_ns == 0;
+        let end_omitted = is_omitted("end_ns") || self.end_ns == 0;
+        if start_omitted && !is_cleared("start_ns") && older.start_ns > 0 {
+            self.start_ns = older.start_ns;
+        }
+        if end_omitted && !is_cleared("end_ns") && older.end_ns > 0 {
+            self.end_ns = older.end_ns;
+        }
+        if self.end_ns < self.start_ns {
+            self.end_ns = self.start_ns;
+        }
+
+        if !is_cleared("status") && is_omitted("status") {
+            self.status = older.status;
+        }
+        if self.status_message.is_empty() && !is_cleared("status_message") {
+            self.status_message = older.status_message.clone();
+        }
+        if self.finish_reason.is_empty() && !is_cleared("finish_reason") {
+            self.finish_reason = older.finish_reason.clone();
+        }
+        if self.input_tokens == 0 && !is_cleared("input_tokens") {
+            self.input_tokens = older.input_tokens;
+        }
+        if self.output_tokens == 0 && !is_cleared("output_tokens") {
+            self.output_tokens = older.output_tokens;
+        }
+        if self.cache_read_tokens == 0 && !is_cleared("cache_read_tokens") {
+            self.cache_read_tokens = older.cache_read_tokens;
+        }
+        if self.cache_write_tokens == 0 && !is_cleared("cache_write_tokens") {
+            self.cache_write_tokens = older.cache_write_tokens;
+        }
+        if self.reasoning_tokens == 0 && !is_cleared("reasoning_tokens") {
+            self.reasoning_tokens = older.reasoning_tokens;
+        }
+        if self.cost_usd == 0.0 && !is_cleared("cost_usd") {
+            self.cost_usd = older.cost_usd;
+        }
+        if self.step_index == 0 && !is_cleared("step_index") {
+            self.step_index = older.step_index;
+        }
+        if self.tool_name.is_empty() && !is_cleared("tool_name") {
+            self.tool_name = older.tool_name.clone();
+        }
+        if self.mcp_method.is_empty() && !is_cleared("mcp_method") {
+            self.mcp_method = older.mcp_method.clone();
+        }
+        if self.mcp_resource_uri.is_empty() && !is_cleared("mcp_resource_uri") {
+            self.mcp_resource_uri = older.mcp_resource_uri.clone();
+        }
+        if !is_cleared("input") {
+            if self.context_dag_head.is_none() {
+                self.context_dag_head = older.context_dag_head;
+            }
+            if self.context_depth == 0 {
+                self.context_depth = older.context_depth;
+            }
+            if self.input_messages.is_empty() {
+                self.input_messages = older.input_messages.clone();
+            }
+        }
+        if !is_cleared("output") {
+            if self.output_text.is_empty() {
+                self.output_text = older.output_text.clone();
+            }
+            if self.output_blob_ref.is_none() {
+                self.output_blob_ref = older.output_blob_ref;
+            }
+        }
+        if !is_cleared("tool_args") {
+            if self.tool_args.is_empty() {
+                self.tool_args = older.tool_args.clone();
+            }
+            if self.tool_args_ref.is_none() {
+                self.tool_args_ref = older.tool_args_ref;
+            }
+        }
+        if !is_cleared("tool_result") {
+            if self.tool_result.is_empty() {
+                self.tool_result = older.tool_result.clone();
+            }
+            if self.tool_result_ref.is_none() {
+                self.tool_result_ref = older.tool_result_ref;
+            }
+        }
+        if self.experiment_id.is_empty() && !is_cleared("experiment_id") {
+            self.experiment_id = older.experiment_id.clone();
+        }
+        if self.dataset_item_id.is_empty() && !is_cleared("dataset_item_id") {
+            self.dataset_item_id = older.dataset_item_id.clone();
+        }
+        if self.forked_from_trace.is_none() && !is_cleared("forked_from_trace") {
+            self.forked_from_trace = older.forked_from_trace;
+        }
+        if self.forked_from_step.is_none() && !is_cleared("forked_from_step") {
+            self.forked_from_step = older.forked_from_step;
+        }
+        if self.embedding.is_none() && !is_cleared("embedding") {
+            self.embedding = older.embedding.clone();
+        }
+        if self.tags.is_empty() && !is_cleared("tags") {
+            self.tags = older.tags.clone();
+        }
+        if self.events.is_empty() && !is_cleared("events") {
+            self.events = older.events.clone();
+        }
+
+        // Merge attributes: preserve older attributes unless `attributes` was explicitly cleared
+        // or a specific attribute key was explicitly set to `null` (`attr:<k>`).
+        let clear_all_attrs = is_cleared("attributes");
+        let clear_input = is_cleared("input");
+        let mut merged_attrs: BTreeMap<String, JsonValue> = BTreeMap::new();
+        if !clear_all_attrs {
+            for (k, v) in &older.attributes {
+                if k == ATTR_PARTIAL_OMITTED || k == ATTR_PARTIAL_CLEARED {
+                    continue;
+                }
+                if clear_input && (k == "input" || k == "input_text") {
+                    continue;
+                }
+                if cleared_set.contains(format!("attr:{k}").as_str()) {
+                    continue;
+                }
+                merged_attrs.insert(k.clone(), v.clone());
+            }
+        } else {
+            // Even when user attributes are explicitly cleared, preserve internal raw IDs & RLS scope.
+            for (k, v) in &older.attributes {
+                if matches!(
+                    k.as_str(),
+                    ATTR_RAW_SPAN_ID
+                        | ATTR_RAW_TRACE_ID
+                        | ATTR_RAW_PARENT_SPAN_ID
+                        | ATTR_RLS_TENANT_SCOPE
+                ) {
+                    merged_attrs.insert(k.clone(), v.clone());
+                }
+            }
+        }
+        for (k, v) in &self.attributes {
+            if k == ATTR_PARTIAL_OMITTED || k == ATTR_PARTIAL_CLEARED {
+                continue;
+            }
+            merged_attrs.insert(k.clone(), v.clone());
+        }
+        // Propagate only still-omitted fields (if `older` also omitted them) so chained updates work.
+        let older_omitted: std::collections::HashSet<&str> = older
+            .attributes
+            .get(ATTR_PARTIAL_OMITTED)
+            .and_then(|v| v.as_str())
+            .map(|s| s.split(',').filter(|k| !k.is_empty()).collect())
+            .unwrap_or_default();
+        let remaining_omitted: Vec<&str> = omitted_set
+            .iter()
+            .copied()
+            .filter(|k| older_omitted.contains(k))
+            .collect();
+        if !remaining_omitted.is_empty() {
+            merged_attrs.insert(
+                ATTR_PARTIAL_OMITTED.into(),
+                JsonValue::String(remaining_omitted.join(",")),
+            );
+        }
+        self.attributes = merged_attrs;
     }
 
     /// Zero-copy ingest fast-path for owned `JsonValue`: moves multi-KB/MB payload strings
@@ -2222,10 +2563,7 @@ pub(crate) fn is_nil_uuid_or_zero_hex(s: &str) -> bool {
     saw_hex
 }
 
-fn take_first_non_null(
-    map: &mut BTreeMap<String, JsonValue>,
-    keys: &[&str],
-) -> Option<JsonValue> {
+fn take_first_non_null(map: &mut BTreeMap<String, JsonValue>, keys: &[&str]) -> Option<JsonValue> {
     for &k in keys {
         if map
             .get(k)
@@ -2281,6 +2619,131 @@ fn parse_input_to_messages(val: &JsonValue, raw_str: &str) -> Vec<ChatMessage> {
         return msgs;
     }
     vec![ChatMessage::new("user", raw_str.to_string())]
+}
+
+fn stamp_partial_update_hints(v: &JsonValue, s: &mut Span) {
+    let Some(obj) = v.as_object() else {
+        return;
+    };
+    let has_any = |keys: &[&str]| keys.iter().any(|k| obj.contains_key(*k));
+    let mut omitted: Vec<&str> = Vec::new();
+    if !has_any(&[
+        "start_ns",
+        "start_time",
+        "start_time_unix_nano",
+        "timestamp",
+    ]) {
+        omitted.push("start_ns");
+    }
+    if !has_any(&[
+        "end_ns",
+        "end_time",
+        "end_time_unix_nano",
+        "latency_ms",
+        "duration_ms",
+    ]) {
+        omitted.push("end_ns");
+    }
+    if !has_any(&["kind", "observation_type", "type"]) {
+        omitted.push("kind");
+    }
+    if !has_any(&["status", "status_code"]) {
+        omitted.push("status");
+    }
+    if !omitted.is_empty() {
+        s.attributes.insert(
+            ATTR_PARTIAL_OMITTED.into(),
+            JsonValue::String(omitted.join(",")),
+        );
+    }
+
+    let is_explicit_clear = |val: &JsonValue| -> bool {
+        match val {
+            JsonValue::Null => true,
+            JsonValue::String(st) => st.is_empty(),
+            JsonValue::Array(arr) => arr.is_empty(),
+            JsonValue::Object(m) => m.is_empty(),
+            _ => false,
+        }
+    };
+    let mut cleared: Vec<String> = Vec::new();
+    for (canonical, aliases) in [
+        ("parent_span_id", &["parent_span_id", "parent_id"][..]),
+        ("session_id", &["session_id", "trace_session_id"][..]),
+        ("conversation_id", &["conversation_id"][..]),
+        ("user_id", &["user_id", "end_user_id"][..]),
+        ("agent_name", &["agent_name", "service_name"][..]),
+        ("agent_version", &["agent_version"][..]),
+        ("generation_id", &["generation_id"][..]),
+        ("rollout_group_id", &["rollout_group_id"][..]),
+        ("embodiment_id", &["embodiment_id"][..]),
+        ("name", &["name"][..]),
+        ("operation_name", &["operation_name"][..]),
+        ("kind", &["kind", "observation_type", "type"][..]),
+        ("provider", &["provider", "llm_provider"][..]),
+        ("model", &["model", "model_name"][..]),
+        ("status", &["status", "status_code"][..]),
+        ("status_message", &["status_message"][..]),
+        ("finish_reason", &["finish_reason"][..]),
+        ("tool_name", &["tool_name"][..]),
+        ("mcp_method", &["mcp_method"][..]),
+        ("mcp_resource_uri", &["mcp_resource_uri"][..]),
+        ("input", &["input", "input_text", "input_messages"][..]),
+        ("output", &["output", "output_text"][..]),
+        ("tool_args", &["tool_args"][..]),
+        ("tool_result", &["tool_result"][..]),
+        ("experiment_id", &["experiment_id"][..]),
+        ("dataset_item_id", &["dataset_item_id"][..]),
+        ("forked_from_trace", &["forked_from_trace"][..]),
+        ("forked_from_step", &["forked_from_step"][..]),
+        ("embedding", &["embedding"][..]),
+        ("tags", &["tags"][..]),
+        ("events", &["events"][..]),
+    ] {
+        let mut saw_present = false;
+        let mut saw_non_clear = false;
+        for alias in aliases {
+            if let Some(val) = obj.get(*alias) {
+                saw_present = true;
+                if !is_explicit_clear(val) {
+                    saw_non_clear = true;
+                    break;
+                }
+            }
+        }
+        if saw_present && !saw_non_clear {
+            cleared.push(canonical.to_string());
+        }
+    }
+    // Check explicit clears inside `attributes` / `metadata` (explicit `null` key removes that key,
+    // explicit empty `{}` or `null` on `attributes` clears all user attributes).
+    if let Some(attr_val) = obj.get("attributes") {
+        match attr_val {
+            JsonValue::Null => cleared.push("attributes".into()),
+            JsonValue::Object(m) if m.is_empty() => cleared.push("attributes".into()),
+            JsonValue::Object(m) => {
+                for (k, val) in m {
+                    if !is_internal_raw_id_attr(k) && matches!(val, JsonValue::Null) {
+                        cleared.push(format!("attr:{k}"));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if let Some(JsonValue::Object(m)) = obj.get("metadata") {
+        for (k, val) in m {
+            if !is_internal_raw_id_attr(k) && matches!(val, JsonValue::Null) {
+                cleared.push(format!("attr:{k}"));
+            }
+        }
+    }
+    if !cleared.is_empty() {
+        s.attributes.insert(
+            ATTR_PARTIAL_CLEARED.into(),
+            JsonValue::String(cleared.join(",")),
+        );
+    }
 }
 
 /// Unpack ONLY small (`< 2 KiB` scalar) keys from `attributes_extra` into `dst` so large

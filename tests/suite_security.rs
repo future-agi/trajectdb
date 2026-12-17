@@ -13,6 +13,8 @@ mod e2e_gdpr_vacuum_purge_visibility;
 #[cfg(feature = "full")]
 #[path = "e2e_perf_compliance_sdk_regressions.rs"]
 mod e2e_perf_compliance_sdk_regressions;
+#[path = "e2e_prove_trace_index_invalidation.rs"]
+mod e2e_prove_trace_index_invalidation;
 #[path = "e2e_security_durability_cli.rs"]
 mod e2e_security_durability_cli;
 #[path = "e2e_tra100_auth_before_decompression.rs"]

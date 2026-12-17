@@ -301,6 +301,30 @@ export class TrajectEdgeWasm {
         }
       }
       db.enableWal(true);
+      db._opfsWalFilename = filename;
+      if (
+        options?.autoFlushOnPageHide !== false &&
+        typeof globalThis !== "undefined" &&
+        typeof globalThis.addEventListener === "function"
+      ) {
+        const onPageHide = () => {
+          if (!db._handle || !db._opfsWalFilename) {
+            return;
+          }
+          let walBytes;
+          try {
+            walBytes = db.exportWalBytes();
+          } catch (_) {
+            return;
+          }
+          if (!walBytes || walBytes.length === 0) {
+            return;
+          }
+          db._writeWalBytesToOpfs(db._opfsWalFilename, walBytes).catch(() => {});
+        };
+        db._onPageHide = onPageHide;
+        globalThis.addEventListener("pagehide", onPageHide);
+      }
       return db;
     } catch (err) {
       db.close();
@@ -1160,7 +1184,46 @@ export class TrajectEdgeInstance {
     return this.exec({ op: "stats" });
   }
 
+  async _writeWalBytesToOpfs(filename, walBytes) {
+    if (
+      typeof navigator === "undefined" ||
+      !navigator.storage ||
+      typeof navigator.storage.getDirectory !== "function"
+    ) {
+      return 0;
+    }
+    const root = await navigator.storage.getDirectory();
+    const fh = await root.getFileHandle(`${filename}.wal`, { create: true });
+    const writable = await fh.createWritable();
+    try {
+      await writable.write(walBytes);
+      await writable.close();
+    } catch (err) {
+      await writable.abort().catch(() => {});
+      throw err;
+    }
+    return walBytes.length;
+  }
+
   close() {
+    if (
+      this._onPageHide &&
+      typeof globalThis !== "undefined" &&
+      typeof globalThis.removeEventListener === "function"
+    ) {
+      globalThis.removeEventListener("pagehide", this._onPageHide);
+      this._onPageHide = null;
+    }
+    if (this._handle && this._opfsWalFilename) {
+      const filename = this._opfsWalFilename;
+      this._opfsWalFilename = null;
+      try {
+        const walBytes = this.exportWalBytes();
+        if (walBytes && walBytes.length > 0) {
+          this._writeWalBytesToOpfs(filename, walBytes).catch(() => {});
+        }
+      } catch (_) {}
+    }
     if (this._handle) {
       this._rt._exports.traject_edge_close(this._handle);
       this._handle = 0;
