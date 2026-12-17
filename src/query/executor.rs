@@ -5479,10 +5479,6 @@ pub(crate) fn execute_statement_inner(
                 db.bump_data_generation();
                 return Ok(ok_status_res("INSERT", inserted as i64, start));
             }
-            if !database.eq_ignore_ascii_case("default") {
-                ensure_custom_table_available_for_sql(db, &table, "INSERT")?;
-                return Err(DbError::NotFound(format!("table '{database}.{table}' not found")));
-            }
             let norm_table = table
                 .trim()
                 .trim_matches('"')
@@ -5503,6 +5499,12 @@ pub(crate) fn execute_statement_inner(
                 "scores" | "annotations" | "tracer_eval_logger" => Some("scores"),
                 _ => None,
             };
+            let is_builtin_db = database.eq_ignore_ascii_case("default")
+                || (database.eq_ignore_ascii_case("public") && builtin_canonical.is_some());
+            if !is_builtin_db {
+                ensure_custom_table_available_for_sql(db, &table, "INSERT")?;
+                return Err(DbError::NotFound(format!("table '{database}.{table}' not found")));
+            }
             if let Some(canonical) = builtin_canonical
                 && (caller.tenant_scope.is_some()
                     || !rls_policies.is_empty()
@@ -5538,6 +5540,7 @@ pub(crate) fn execute_statement_inner(
                     columns.clone()
                 };
                 let mut spans = Vec::with_capacity(values.len());
+                let mut has_lww_cols = false;
                 for tuple in values {
                     if tuple.len() > target_cols.len() {
                         return Err(DbError::InvalidArgument(format!(
@@ -5548,8 +5551,15 @@ pub(crate) fn execute_statement_inner(
                     }
                     let mut obj = BTreeMap::new();
                     for (col, expr) in target_cols.iter().zip(tuple.iter()) {
+                        let col_low = col.to_ascii_lowercase();
+                        if matches!(
+                            col_low.as_str(),
+                            "_version" | "_peerdb_version" | "is_deleted" | "_peerdb_is_deleted"
+                        ) {
+                            has_lww_cols = true;
+                        }
                         let val = eval_expr(expr, &empty_row, &empty_ctx);
-                        obj.insert(col.clone(), val);
+                        obj.insert(col_low, val);
                     }
                     if let Some(err) = empty_ctx.take_eval_error() {
                         return Err(err);
@@ -5562,6 +5572,8 @@ pub(crate) fn execute_statement_inner(
                 {
                     db.write_spans_to_branch_as_role(br, &eff_tenant, spans, active_role)?
                         .len()
+                } else if has_lww_cols {
+                    db.ingest_spans_lww_as_role(spans, active_role)?
                 } else {
                     db.ingest_spans_dedup_as_role(spans, active_role)?.len()
                 };
