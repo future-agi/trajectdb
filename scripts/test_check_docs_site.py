@@ -166,6 +166,23 @@ class ClickHouseMultiplierTests(unittest.TestCase):
         self.assertEqual(page_errors, [f"{page}:1: {MULTIPLIER_ERROR}"])
         self.assertEqual(readme_errors, [])
 
+    def test_readme_section1_benchmark_methodology_disclosures(self):
+        text = README.read_text()
+        for required in (
+            "untagged pre-release/master server build",
+            "2.01×",
+            "3.45×",
+            "30.04×",
+            "1.84×",
+            "2.31×",
+            "6.92×",
+            "`A2`",
+            "`C4`",
+            "`A5`",
+            "`A6`",
+        ):
+            self.assertIn(required, text)
+
     def test_current_docs_pages_pass(self):
         # Walk every page as check_page does: skip fenced examples, inline code and link targets.
         for page in sorted(Path("docs").rglob("*.md")):

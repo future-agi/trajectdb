@@ -313,6 +313,7 @@ pub enum Statement {
         table: String,
         columns: Vec<String>,
         values: Vec<Vec<Expr>>,
+        branch: Option<String>,
     },
     UpdateTable {
         database: Option<String>,
@@ -853,6 +854,8 @@ pub struct SelectStmt {
     pub from_column_aliases: Vec<String>,
     /// Optional Apache Iceberg v2 time-travel selector (`AS OF SNAPSHOT`, `AS OF VERSION`, `AS OF TIMESTAMP`).
     pub time_travel: Option<IcebergReadTarget>,
+    /// Optional TrajectDB CoW data branch selector (`FROM spans BRANCH '<name>'` / `AS OF BRANCH '<name>'`).
+    pub branch: Option<String>,
     pub joins: Vec<JoinClause>,
     pub array_joins: Vec<ArrayJoinClause>,
     pub sample: Option<f64>,

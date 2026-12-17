@@ -277,6 +277,25 @@ impl Drop for SegmentDropGuard {
     }
 }
 
+/// Compaction partition key under active plain `FROM spans` Iceberg refresh watermarks.
+///
+/// Segments straddling any barrier `w` (`min_lsn <= w && max_lsn > w`) or missing segment LSN
+/// bounds while barriers are active return `None` so compaction never merges already-exported rows
+/// (`max_lsn <= w`) into a segment with `max_lsn > w` (which would bypass `min_lsn_exclusive`).
+pub(crate) fn segment_watermark_bucket(
+    min_lsn: u64,
+    max_lsn: u64,
+    barriers: &[u64],
+) -> Option<usize> {
+    if barriers.is_empty() {
+        return Some(0);
+    }
+    if max_lsn == 0 || barriers.iter().any(|&w| min_lsn <= w && max_lsn > w) {
+        return None;
+    }
+    Some(barriers.partition_point(|&w| max_lsn > w))
+}
+
 /// Segment-level statistics & min/max zonemap for predicate pushdown and segment pruning.
 #[derive(Debug, Clone)]
 pub struct SegmentZoneMap {
@@ -8132,16 +8151,82 @@ impl ColumnarStore {
         &mut self,
         target_rows: usize,
     ) -> Result<HotCompactionReport> {
-        let target_rows = target_rows.clamp(16_384, 524_288);
-        let dedicated_thresh = (target_rows / 8).clamp(8_192, 32_768);
+        self.compact_tenant_partitioned_with_report_and_barriers(target_rows, &[])
+    }
 
-        let mut hot_indices: Vec<usize> = self
+    pub fn compact_tenant_partitioned_with_report_and_barriers(
+        &mut self,
+        target_rows: usize,
+        watermark_barriers: &[u64],
+    ) -> Result<HotCompactionReport> {
+        if !watermark_barriers.is_empty() {
+            return self
+                .compact_tenant_partitioned_by_watermark_buckets(target_rows, watermark_barriers);
+        }
+        let hot_indices: Vec<usize> = self
             .segments
             .iter()
             .enumerate()
             .filter(|(_, s)| !s.is_cold_remote())
             .map(|(idx, _)| idx)
             .collect();
+        self.compact_tenant_partitioned_hot_indices(target_rows, hot_indices, false)
+    }
+
+    fn compact_tenant_partitioned_by_watermark_buckets(
+        &mut self,
+        target_rows: usize,
+        watermark_barriers: &[u64],
+    ) -> Result<HotCompactionReport> {
+        let mut by_bucket: BTreeMap<usize, Vec<u64>> = BTreeMap::new();
+        for s in &self.segments {
+            if s.is_cold_remote() {
+                continue;
+            }
+            if let Some(bucket) =
+                segment_watermark_bucket(s.zonemap.min_lsn, s.zonemap.max_lsn, watermark_barriers)
+            {
+                by_bucket
+                    .entry(bucket)
+                    .or_default()
+                    .push(s.zonemap.segment_id);
+            }
+        }
+        let multi_bucket = by_bucket.len() > 1;
+        let mut total_compacted = 0usize;
+        for (_, seg_ids) in by_bucket {
+            let id_set: std::collections::HashSet<u64> = seg_ids.into_iter().collect();
+            let subset: Vec<usize> = self
+                .segments
+                .iter()
+                .enumerate()
+                .filter(|(_, s)| id_set.contains(&s.zonemap.segment_id))
+                .map(|(idx, _)| idx)
+                .collect();
+            if subset.is_empty() {
+                continue;
+            }
+            let r = self.compact_tenant_partitioned_hot_indices(
+                target_rows,
+                subset,
+                multi_bucket || watermark_barriers.iter().any(|&w| w > 0),
+            )?;
+            total_compacted = total_compacted.saturating_add(r.compacted);
+        }
+        Ok(HotCompactionReport {
+            compacted: total_compacted,
+            fully_reconciled: false,
+        })
+    }
+
+    fn compact_tenant_partitioned_hot_indices(
+        &mut self,
+        target_rows: usize,
+        mut hot_indices: Vec<usize>,
+        force_retain_tombstones: bool,
+    ) -> Result<HotCompactionReport> {
+        let target_rows = target_rows.clamp(16_384, 524_288);
+        let dedicated_thresh = (target_rows / 8).clamp(8_192, 32_768);
         if hot_indices.is_empty() {
             return Ok(HotCompactionReport::default());
         }
@@ -8149,7 +8234,8 @@ impl ColumnarStore {
         // Keep winning tombstones when a cold remote segment is left out of this pass, or a
         // detached cold segment (contents unknown) is pending: either may hold older versions.
         let has_pending_cold = !self.pending_cold.is_empty();
-        let retain_tombstones = hot_indices.len() < self.segments.len() || has_pending_cold;
+        let retain_tombstones =
+            force_retain_tombstones || hot_indices.len() < self.segments.len() || has_pending_cold;
 
         // Pass 1: Discover exact canonical `Span::lww_tenant_scope()`
         // (`__trajectdb_rls_scope` > `project_id` > `tenant_id` > `org_id` > `workspace_id`)
@@ -8233,8 +8319,8 @@ impl ColumnarStore {
                             for (pos, &r) in row_ids.iter().enumerate() {
                                 let ri = r as usize;
                                 if ri < n && row_scope[ri].is_none() && !seg.is_row_deleted(ri) {
-                                    let s = fcol
-                                        .decompress_slice_to_string(fcol.compressed_slice(pos));
+                                    let s =
+                                        fcol.decompress_slice_to_string(fcol.compressed_slice(pos));
                                     let trimmed = s.trim();
                                     if !trimmed.is_empty() {
                                         row_scope[ri] = Some(trimmed.to_string());

@@ -27,7 +27,7 @@ The [browser code](https://github.com/future-agi/trajectdb/blob/main/studio/inde
 | Results | Grid displays up to 2,000 filtered rows. JSON view shows the first 1,000 rows. Bar charts sample the first 40 rows and use JavaScript numbers. |
 | Export | CSV and JSON use the full returned result, regardless of the grid filter. Markdown copies up to 500 rows to the clipboard. Parquet reruns the selection or full editor through `/api/v1/export/parquet` without `?database=`. Qualify table names explicitly. |
 | Imports | Use small files. The browser reads the whole input. Batches of up to 250 rows commit separately. The import is not atomic. |
-| Saved SQL | The browser retains up to 60 saved queries and 50 history entries per origin, shared across browser tabs. |
+| Saved SQL & Saved Searches | Both Studio (up to 60 saved queries and 50 history entries) and the built-in `/ui` console (`tdb_ui_saved_searches`, storing named queries with filters and reopening them directly) store entries in browser `localStorage` **per browser origin**. They are not persisted server-side or shared across users or devices. |
 
 CSV uses the header for columns. The current parser supports quoted newlines, doubled quotes and CRLF. Numeric strings in numeric columns become SQL numbers. Use String columns to retain leading zeros. JSON arrays and NDJSON use the JSONEachRow decoder, including for nested values. Older browsers may represent large integers as decimal strings. Spreadsheet programs can round long identifiers on CSV import.
 

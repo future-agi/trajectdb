@@ -104,12 +104,15 @@ use crate::storage::backup::{
 };
 use crate::storage::block_cache::{BlockCacheStats, CachedObjectStore, LruBlockCache};
 use crate::storage::branching::{
-    BranchCatalog, BranchDiff, BranchMeta, BranchSummary, DropBranchReport, MergeConflictPolicy,
-    MergeReport,
+    decode_span_overlay_key, BranchCatalog, BranchDiff, BranchMeta, BranchSummary, DropBranchReport,
+    MergeConflictPolicy, MergeReport, DEFAULT_TENANT_ID, MAIN_BRANCH,
+};
+use crate::storage::iceberg::{
+    IcebergRefreshSchedule, IcebergRefreshScheduler, IcebergSnapshotReport,
 };
 use crate::storage::compactor::{
-    build_tenant_repack_offlock, compact_local_tenant_partitioned_unpinned,
-    select_mixed_segments_for_cycle_with_pin_check, AutoCompactionPassResult,
+    build_tenant_repack_offlock, compact_local_tenant_partitioned_unpinned_with_barriers,
+    select_mixed_segments_for_cycle_with_pin_check_and_barriers, AutoCompactionPassResult,
     AutoTenantCompactorConfig, AutoTenantCompactorHandle, AutoTenantCompactorStatsSnapshot,
     RaftCheckpoint,
 };
@@ -293,6 +296,16 @@ pub struct DbConfig {
     /// Polling interval in milliseconds for background object-store manifest tailing on stateless
     /// read-only replicas (default `500` ms).
     pub manifest_poll_interval_ms: u64,
+    /// Optional interval in seconds for background scheduled Apache Iceberg v2 lakehouse refreshes.
+    pub iceberg_refresh_interval_secs: Option<u64>,
+    /// Target directory path or ObjectStore prefix for background scheduled Iceberg v2 refreshes.
+    pub iceberg_refresh_target: Option<String>,
+    /// Iceberg table name used for the startup scheduled lakehouse refresh (default `"spans"`).
+    pub iceberg_refresh_table: String,
+    /// Read-only SELECT SQL query executed on each scheduled Iceberg v2 refresh tick.
+    pub iceberg_refresh_query: String,
+    /// When `true`, write scheduled Iceberg v2 refreshes to the attached ObjectStore instead of local disk.
+    pub iceberg_refresh_object_store: bool,
 }
 
 impl std::fmt::Debug for DbConfig {
@@ -325,6 +338,10 @@ impl std::fmt::Debug for DbConfig {
             )
             .field("read_only", &self.read_only)
             .field("manifest_poll_interval_ms", &self.manifest_poll_interval_ms)
+            .field("iceberg_refresh_interval_secs", &self.iceberg_refresh_interval_secs)
+            .field("iceberg_refresh_target", &self.iceberg_refresh_target)
+            .field("iceberg_refresh_table", &self.iceberg_refresh_table)
+            .field("iceberg_refresh_object_store", &self.iceberg_refresh_object_store)
             .finish()
     }
 }
@@ -385,7 +402,29 @@ impl DbConfig {
             geo_default_deny_unregistered: false,
             read_only: false,
             manifest_poll_interval_ms: 500,
+            iceberg_refresh_interval_secs: None,
+            iceberg_refresh_target: None,
+            iceberg_refresh_table: "spans".to_string(),
+            iceberg_refresh_query: "SELECT * FROM spans".to_string(),
+            iceberg_refresh_object_store: false,
         }
+    }
+
+    /// Configure a periodic background Apache Iceberg v2 lakehouse refresh schedule on open.
+    pub fn with_iceberg_refresh(
+        mut self,
+        interval_secs: u64,
+        target: impl Into<String>,
+        table_name: impl Into<String>,
+        query: impl Into<String>,
+        use_object_store: bool,
+    ) -> Self {
+        self.iceberg_refresh_interval_secs = Some(interval_secs.max(1));
+        self.iceberg_refresh_target = Some(target.into());
+        self.iceberg_refresh_table = table_name.into();
+        self.iceberg_refresh_query = query.into();
+        self.iceberg_refresh_object_store = use_object_store;
+        self
     }
 
     /// Enable or disable stateless read-only replica mode (skips `.trajectdb.lock` & WAL writes,
@@ -3038,6 +3077,13 @@ pub struct TrajectDb {
     storage_root: PathBuf,
     mv_watermark_path: PathBuf,
     bg_flush_state: Arc<(Mutex<BgFlushState>, std::sync::Condvar)>,
+    /// Persisted Apache Iceberg v2 scheduled lakehouse refresh manager (`<storage_root>/iceberg_schedules.json`).
+    iceberg_scheduler: Arc<IcebergRefreshScheduler>,
+    /// Wakeup signal `(stop, Condvar)` for the background Iceberg refresh scheduler thread.
+    iceberg_worker_wakeup: Arc<(Mutex<bool>, std::sync::Condvar)>,
+    /// Background scheduled Iceberg v2 refresh handle (strictly BEFORE `_data_dir_lock` so the
+    /// worker thread exits cleanly and drops its non-locking clone BEFORE releasing `.trajectdb.lock`!).
+    _iceberg_refresh_worker: Option<Arc<IcebergRefreshWorkerHandle>>,
     /// Continuous online background tenant-partitioned compactor (declared strictly BEFORE
     /// `_data_dir_lock` so dropping the last `TrajectDb` handle cleanly stops the background
     /// thread BEFORE releasing `.trajectdb.lock`!).
@@ -3049,6 +3095,68 @@ pub struct TrajectDb {
     _data_dir_lock: Option<Arc<DataDirLock>>,
     /// RAII cleanup for ephemeral scratch directories used by stateless / read-only instances.
     _ephemeral_dirs: Arc<EphemeralDirsGuard>,
+}
+
+
+struct IcebergRefreshWorkerHandle {
+    wakeup: Arc<(Mutex<bool>, std::sync::Condvar)>,
+    join: Option<std::thread::JoinHandle<()>>,
+}
+
+impl IcebergRefreshWorkerHandle {
+    fn spawn(db: TrajectDb, wakeup: Arc<(Mutex<bool>, std::sync::Condvar)>) -> Result<Self> {
+        let wk = Arc::clone(&wakeup);
+        let handle = std::thread::Builder::new()
+            .name("trajectdb-iceberg-refresh".into())
+            .spawn(move || {
+                loop {
+                    {
+                        let Ok(mut stop_guard) = wk.0.lock() else {
+                            break;
+                        };
+                        if *stop_guard {
+                            break;
+                        }
+                        let wait_dur = if let Some(next_ns) = db.next_iceberg_refresh_deadline_ns() {
+                            let now = now_unix_nanos();
+                            if next_ns <= now {
+                                std::time::Duration::from_millis(0)
+                            } else {
+                                std::time::Duration::from_nanos(next_ns - now)
+                                    .min(std::time::Duration::from_millis(500))
+                            }
+                        } else {
+                            std::time::Duration::from_millis(500)
+                        };
+                        if !wait_dur.is_zero() {
+                            let (g, _) = wk.1.wait_timeout(stop_guard, wait_dur).unwrap_or_else(|e| e.into_inner());
+                            stop_guard = g;
+                            if *stop_guard {
+                                break;
+                            }
+                        }
+                    }
+                    db.run_due_iceberg_refresh_ticks();
+                }
+            })
+            .map_err(DbError::Io)?;
+        Ok(Self {
+            wakeup,
+            join: Some(handle),
+        })
+    }
+}
+
+impl Drop for IcebergRefreshWorkerHandle {
+    fn drop(&mut self) {
+        if let Ok(mut stop) = self.wakeup.0.lock() {
+            *stop = true;
+            self.wakeup.1.notify_all();
+        }
+        if let Some(h) = self.join.take() {
+            let _ = h.join();
+        }
+    }
 }
 
 struct EphemeralDirsGuard(Vec<PathBuf>);
@@ -3261,6 +3369,12 @@ impl TrajectDb {
         )?);
         dictionaries.set_read_only(config.read_only);
         let branches = Arc::new(BranchCatalog::open(&storage_root, key_ring.clone())?);
+        let iceberg_scheduler = Arc::new(if is_stateless || is_remote_read_only || read_only {
+            IcebergRefreshScheduler::in_memory()
+        } else {
+            IcebergRefreshScheduler::open(&storage_root)?
+        });
+        let iceberg_worker_wakeup = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
         let streaming_alerts =
             Arc::new(StreamingAlertEngine::open(&storage_root, key_ring.clone())?);
         let flight_policies = Arc::new(RwLock::new(Vec::new()));
@@ -5110,8 +5224,10 @@ impl TrajectDb {
             let weak_branches = Arc::downgrade(&branches);
             let weak_publish = Arc::downgrade(&s3_publish_lock);
             let weak_tde = Arc::downgrade(&tde_transition_lock);
+            let weak_iceberg = Arc::downgrade(&iceberg_scheduler);
             let pass_cfg = auto_comp_cfg.clone();
-            let handle = AutoTenantCompactorHandle::spawn_with_callback(auto_comp_cfg, move || {
+            let handle =
+                AutoTenantCompactorHandle::spawn_with_callback(auto_comp_cfg, move || {
                 let t0 = Instant::now();
                 let (
                     Some(inner_strong),
@@ -5147,11 +5263,16 @@ impl TrajectDb {
                     // Off-lock background compaction NEVER holds `lock_for_lww_clear_decision` and
                     // MUST ALWAYS retain winning LWW tombstones (`[T0-2]`).
                     let _ = has_pending_cold;
+                    let barriers = weak_iceberg
+                        .upgrade()
+                        .map(|s| TrajectDb::iceberg_watermark_barriers_for(&s))
+                        .unwrap_or_default();
                     let total_segs = usize::MAX;
-                    let selected = select_mixed_segments_for_cycle_with_pin_check(
+                    let selected = select_mixed_segments_for_cycle_with_pin_check_and_barriers(
                         &snapshot,
                         &pass_cfg,
                         |sid| branches_strong.is_segment_pinned(sid),
+                        &barriers,
                     );
                     let mixed_detected = selected.len();
                     let mut segments_repacked = 0usize;
@@ -5204,17 +5325,41 @@ impl TrajectDb {
                         let mut guard = inner_strong
                             .write()
                             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-                        if paused_strong.load(Ordering::Acquire) {
+                        let current_barriers = weak_iceberg
+                            .upgrade()
+                            .map(|s| TrajectDb::iceberg_watermark_barriers_for(&s))
+                            .unwrap_or_default();
+                        let barriers_conflict = !current_barriers.is_empty() && {
+                            let first = crate::storage::columnar_seg::segment_watermark_bucket(
+                                selected[0].zonemap.min_lsn,
+                                selected[0].zonemap.max_lsn,
+                                &current_barriers,
+                            );
+                            first.is_none()
+                                || selected.iter().any(|s| {
+                                    crate::storage::columnar_seg::segment_watermark_bucket(
+                                        s.zonemap.min_lsn,
+                                        s.zonemap.max_lsn,
+                                        &current_barriers,
+                                    ) != first
+                                })
+                        };
+                        if paused_strong.load(Ordering::Acquire) || barriers_conflict {
                             plan.cleanup_files();
-                    } else if plan.commit_to_columnar_store_with_pin_check(
-                        &mut guard.columnar,
-                        |sid| branches_strong.is_segment_pinned(sid),
-                    )? {
+                        } else if plan
+                            .commit_to_columnar_store_with_pin_check(&mut guard.columnar, |sid| {
+                                branches_strong.is_segment_pinned(sid)
+                            })?
+                        {
                         // Carry `.tivf` coverage over to the repacked outputs (`TRA-79`). Lock
                         // order matches the other callers: `inner.write()` -> `indexes.write()`.
                         let new_ids: Vec<u64> =
                             new_tier_metas.iter().map(|meta| meta.0).collect();
-                        propagate_ivf_coverage_across_compaction(&guard, &replaced_ids, &new_ids);
+                            propagate_ivf_coverage_across_compaction(
+                                &guard,
+                                &replaced_ids,
+                                &new_ids,
+                            );
                             for old_id in replaced_ids {
                                 guard.tier_manager.records.remove(&old_id);
                             }
@@ -5259,7 +5404,9 @@ impl TrajectDb {
                             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
                         // A concurrent publication can retire inputs during build.
                         // Ignore stale work and let the next timer retry.
-                        if !paused_strong.load(Ordering::Acquire) && plan.current(&guard.eval_lsm) {
+                            if !paused_strong.load(Ordering::Acquire)
+                                && plan.current(&guard.eval_lsm)
+                            {
                             built?;
                             score_ssts_upgraded = plan.commit(&mut guard.eval_lsm)?;
                             if score_ssts_upgraded > 0 {
@@ -5284,7 +5431,7 @@ impl TrajectDb {
         } else {
             None
         };
-        let opened = Self {
+        let mut opened = Self {
             instance_id,
             inner: inner_arc,
             span_memtable: striped_memtable,
@@ -5381,6 +5528,9 @@ impl TrajectDb {
             storage_root,
             mv_watermark_path,
             bg_flush_state,
+            iceberg_scheduler,
+            iceberg_worker_wakeup: iceberg_worker_wakeup.clone(),
+            _iceberg_refresh_worker: None,
             auto_tenant_compactor,
             _bg_flush_drain: bg_flush_drain,
             _data_dir_lock: data_dir_lock,
@@ -5406,6 +5556,41 @@ impl TrajectDb {
                     &db.wal.last_lsn().to_string(),
                 );
             }
+        }
+        if !is_stateless && !read_only {
+            let (cfg_interval, cfg_target, cfg_table, cfg_query, cfg_obj) = {
+                let g = opened
+                    .inner
+                    .read()
+                    .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                (
+                    g.config.iceberg_refresh_interval_secs,
+                    g.config.iceberg_refresh_target.clone(),
+                    g.config.iceberg_refresh_table.clone(),
+                    g.config.iceberg_refresh_query.clone(),
+                    g.config.iceberg_refresh_object_store,
+                )
+            };
+            if let (Some(secs), Some(target)) = (cfg_interval, cfg_target)
+                && !target.trim().is_empty()
+            {
+                let mut sched = IcebergRefreshSchedule::new(
+                    "default-iceberg-refresh",
+                    cfg_table,
+                    target,
+                    cfg_obj,
+                    cfg_query,
+                    secs,
+                )?;
+                sched.role = None;
+                let _ = opened.add_iceberg_refresh_schedule(sched)?;
+            }
+            let mut bg_db = opened.clone();
+            bg_db.auto_tenant_compactor = None;
+            bg_db._iceberg_refresh_worker = None;
+            bg_db._data_dir_lock = None;
+            let handle = IcebergRefreshWorkerHandle::spawn(bg_db, iceberg_worker_wakeup)?;
+            opened._iceberg_refresh_worker = Some(Arc::new(handle));
         }
         Ok(opened)
     }
@@ -13518,6 +13703,14 @@ impl TrajectDb {
         db.tier_manager.save()
     }
 
+    pub fn get_retention_policy(&self) -> Result<RetentionPolicy> {
+        let db = self
+            .inner
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        Ok(db.tier_manager.policy.clone())
+    }
+
     pub fn tier_records(&self) -> Result<Vec<SegmentTierRecord>> {
         let db = self
             .inner
@@ -14049,6 +14242,7 @@ impl TrajectDb {
         let mut tape_entries = Vec::new();
         let mut tape_sids = Vec::new();
         let mut expire_sids = Vec::new();
+        let mut rule_eval_expire_sids = Vec::new();
 
         for (sid, path, fname, max_start, is_cold_remote, del_cnt) in seg_meta {
             let age_secs = now.saturating_sub(max_start) / 1_000_000_000;
@@ -14099,7 +14293,11 @@ impl TrajectDb {
                 }
                 StorageTier::Expired => {
                     if !is_pinned {
+                        if policy.rules.is_empty() {
                         expire_sids.push(sid);
+                        } else {
+                            rule_eval_expire_sids.push(sid);
+                        }
                     }
                 }
             }
@@ -14156,10 +14354,130 @@ impl TrajectDb {
                             && s.deleted_row_count() == 0
                     })
             });
-        let expire_sids: Vec<u64> = expire_sids
+        let mut expire_sids: Vec<u64> = expire_sids
             .into_iter()
             .filter(|&sid| !self.branches.is_segment_pinned(sid))
             .collect();
+        let mut protected_spans_count: usize = 0;
+        let mut expired_spans_count: usize = 0;
+        let mut rule_protected_sids: Vec<(u64, StorageTier)> = Vec::new();
+        struct MixedRetentionRewrite {
+            old_sid: u64,
+            keep_spans: Vec<Span>,
+            kept_tier: StorageTier,
+            drop_ids: Vec<[u8; 24]>,
+            min_lsn: u64,
+            max_lsn: u64,
+        }
+        let mut mixed_rewrites: Vec<MixedRetentionRewrite> = Vec::new();
+
+        // Precompute trace-wide matching retention rules and trace max timestamp across all
+        // live segments and active memtable so a rule matching one span protects its entire trace
+        // (even sibling spans in the same or other segments).
+        let mut trace_matched_rules: HashMap<TraceId, Vec<bool>> = HashMap::new();
+        let mut trace_max_start: HashMap<TraceId, u64> = HashMap::new();
+        if !rule_eval_expire_sids.is_empty() && !policy.rules.is_empty() {
+            let mut observe_trace_span = |sp: &Span, fallback_ts: u64| {
+                if sp.is_lww_deleted() {
+                    return;
+                }
+                let ts = if sp.start_ns > 0 { sp.start_ns } else { fallback_ts };
+                trace_max_start
+                    .entry(sp.trace_id)
+                    .and_modify(|prev| *prev = (*prev).max(ts))
+                    .or_insert(ts);
+                let flags = trace_matched_rules
+                    .entry(sp.trace_id)
+                    .or_insert_with(|| vec![false; policy.rules.len()]);
+                for (idx, rule) in policy.rules.iter().enumerate() {
+                    if !flags[idx] && rule.matches_span(sp) {
+                        flags[idx] = true;
+                    }
+                }
+            };
+            for seg in &db.columnar.segments {
+                if seg.live_row_count() == 0 {
+                    continue;
+                }
+                if let Ok(seg_spans) = seg.read_all_spans() {
+                    let seg_max_ts = seg.zonemap.max_start_ns;
+                    for sp in &seg_spans {
+                        observe_trace_span(sp, seg_max_ts);
+                    }
+                }
+            }
+            for sp in db.snapshot_all_memtable() {
+                observe_trace_span(&sp, now);
+            }
+        }
+
+        for sid in rule_eval_expire_sids {
+            if self.branches.is_segment_pinned(sid) {
+                continue;
+            }
+            let Some(seg) = db
+                .columnar
+                .segments
+                .iter()
+                .find(|s| s.zonemap.segment_id == sid)
+                .cloned()
+            else {
+                continue;
+            };
+            let max_start_seg = seg.zonemap.max_start_ns;
+            let min_lsn = seg.zonemap.min_lsn;
+            let max_lsn = seg.zonemap.max_lsn;
+            let spans = match seg.read_all_spans() {
+                Ok(s) => s,
+                Err(_) => {
+                    expire_sids.push(sid);
+                    continue;
+                }
+            };
+            let mut keep_spans = Vec::new();
+            let mut drop_ids = Vec::new();
+            let mut warmest_keep = StorageTier::ArchiveTape;
+            for sp in spans {
+                let matched_rules: Vec<&crate::storage::tiering::RetentionRule> = trace_matched_rules
+                    .get(&sp.trace_id)
+                    .map(|flags| {
+                        policy
+                            .rules
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(idx, r)| flags.get(idx).copied().unwrap_or(false).then_some(r))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let ref_ts = trace_max_start
+                    .get(&sp.trace_id)
+                    .copied()
+                    .filter(|&t| t > 0)
+                    .unwrap_or(if sp.start_ns > 0 { sp.start_ns } else { max_start_seg });
+                let tr_age = now.saturating_sub(ref_ts) / 1_000_000_000;
+                let tr_tier = policy.evaluate_tier_for_matched_rules(&matched_rules, tr_age);
+                if tr_tier == StorageTier::Expired {
+                    let mut rid = [0u8; 24];
+                    rid[..16].copy_from_slice(&sp.trace_id.0);
+                    rid[16..24].copy_from_slice(&sp.span_id.0);
+                    drop_ids.push(rid);
+                } else {
+                    if (tr_tier as u8) < (warmest_keep as u8) {
+                        warmest_keep = tr_tier;
+                    }
+                    keep_spans.push(sp);
+                }
+            }
+            if keep_spans.is_empty() {
+                expire_sids.push(sid);
+            } else if drop_ids.is_empty() {
+                protected_spans_count += keep_spans.len();
+                rule_protected_sids.push((sid, warmest_keep));
+            } else {
+                protected_spans_count += keep_spans.len();
+                mixed_rewrites.push(MixedRetentionRewrite { old_sid: sid, keep_spans, kept_tier: warmest_keep, drop_ids, min_lsn, max_lsn });
+            }
+        }
         let stale_tape_path = if !tape_all_clean {
             tape_path_written.clone()
         } else {
@@ -14178,10 +14496,14 @@ impl TrajectDb {
         let mut expired_ivf_ids: HashSet<[u8; 24]> = HashSet::new();
         let ret_kr = db.config.resolved_key_ring();
         let mut prev_ivf_journal_snap: Option<IvfExclusionSnapshot> = None;
-        if !expire_sids.is_empty() {
+        if !expire_sids.is_empty() || !mixed_rewrites.is_empty() {
             let need_ivf_ids = db.config.data_dir.join("indexes").join("vectors.tivf").exists()
                 || ivf_exclusions_path(&db.config.data_dir).exists();
             let expire_set: HashSet<u64> = expire_sids.iter().copied().collect();
+            let mixed_drop_map: HashMap<u64, HashSet<[u8; 24]>> = mixed_rewrites
+                .iter()
+                .map(|mr| (mr.old_sid, mr.drop_ids.iter().copied().collect()))
+                .collect();
             let mut expire_plan = SpanDeletePlan {
                 ids: &mut expired_ivf_ids,
                 frames: Vec::new(),
@@ -14190,7 +14512,10 @@ impl TrajectDb {
                 prev_journal_snap: None,
             };
             for seg in &db.columnar.segments {
-                if !expire_set.contains(&seg.zonemap.segment_id) {
+                let sid = seg.zonemap.segment_id;
+                let is_full = expire_set.contains(&sid);
+                let mixed_set = mixed_drop_map.get(&sid);
+                if !is_full && mixed_set.is_none() {
                     continue;
                 }
                 let n = seg.zonemap.row_count as usize;
@@ -14198,7 +14523,10 @@ impl TrajectDb {
                     continue;
                 }
                 let visit_res = seg.visit_live_span_bytes(|_, row| {
-                    expire_plan.add_row(*span_row_id(row)?, row);
+                    let row_key = *span_row_id(row)?;
+                    if is_full || mixed_set.is_some_and(|set| set.contains(&row_key)) {
+                        expire_plan.add_row(row_key, row);
+                    }
                     Ok(())
                 });
                 if need_ivf_ids {
@@ -14207,6 +14535,7 @@ impl TrajectDb {
                     continue;
                 }
             }
+            expired_spans_count = expire_plan.ids.len();
             if !expire_plan.ids.is_empty() {
                 let db_ref = &mut *db;
                 expire_plan.persist(&mut db_ref.wal, &db_ref.config)?;
@@ -14239,6 +14568,45 @@ impl TrajectDb {
             }
         }
         db.install_tape_offloads(staged_tape);
+        for (sid, kept_tier) in &rule_protected_sids {
+            if let Some(rec) = db.tier_manager.records.get_mut(sid) {
+                rec.tier = *kept_tier;
+                rec.updated_ns = now;
+            }
+        }
+        let mut mixed_segment_swaps: Vec<(u64, u64, StorageTier)> = Vec::new();
+        for mr in mixed_rewrites {
+            let (old_sid, keep_spans, kept_tier, min_lsn, max_lsn) = (mr.old_sid, mr.keep_spans, mr.kept_tier, mr.min_lsn, mr.max_lsn);
+            let db_ref = &mut *db;
+            let (new_sid, fname, min_s, max_s, fsz, rcnt) = {
+                let new_seg = db_ref.columnar.flush_spans_with_merkle(
+                    &keep_spans,
+                    min_lsn,
+                    max_lsn,
+                    Some(&db_ref.merkle),
+                )?;
+                let fname = new_seg
+                    .path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("seg.tseg")
+                    .to_string();
+                (
+                    new_seg.zonemap.segment_id,
+                    fname,
+                    new_seg.zonemap.min_start_ns,
+                    new_seg.zonemap.max_start_ns,
+                    new_seg.file_size_bytes,
+                    new_seg.zonemap.row_count,
+                )
+            };
+            db_ref.tier_manager.register_hot_segment(new_sid, fname, min_s, max_s, fsz, rcnt);
+            if let Some(rec) = db_ref.tier_manager.records.get_mut(&new_sid) {
+                rec.tier = kept_tier;
+                rec.updated_ns = now;
+            }
+            mixed_segment_swaps.push((old_sid, new_sid, kept_tier));
+        }
         for sid in &expire_sids {
             if let Some(rec) = db.tier_manager.records.get_mut(sid) {
                 rec.tier = StorageTier::Expired;
@@ -14271,6 +14639,12 @@ impl TrajectDb {
                 moved_tape += 1;
             }
         }
+        for (old_sid, new_sid, _kept_tier) in mixed_segment_swaps {
+            let _ = db.columnar.remove_segment_by_id_ex(old_sid, true)?;
+            db.tier_manager.records.remove(&old_sid);
+            propagate_ivf_coverage_across_compaction(&db, &[old_sid], &[new_sid]);
+            expired += 1;
+        }
         for sid in expire_sids {
             // Expiring a cold remote segment deletes its S3 object too AFTER manifest commit!
             let _ = db.columnar.remove_segment_by_id_ex(sid, true)?;
@@ -14290,7 +14664,7 @@ impl TrajectDb {
         if moved_cold > 0 || moved_tape > 0 || expired > 0 {
             db.data_generation.fetch_add(1, Ordering::Relaxed);
         }
-        if expired > 0 {
+        if expired > 0 || expired_spans_count > 0 {
             // Retention expires raw rows, not the longer-lived aggregates.
             self.mv_catalog.invalidate_span_coverage();
             self.invalidate_proof_index_all();
@@ -14327,6 +14701,8 @@ impl TrajectDb {
             "custom_tables_ttl_expired".into(),
             JsonValue::Int(custom_ttl_expired as i64),
         );
+        m.insert("expired_spans".into(), JsonValue::Int(expired_spans_count as i64));
+        m.insert("protected_spans".into(), JsonValue::Int(protected_spans_count as i64));
         Ok(JsonValue::Object(m))
     }
 
@@ -17861,6 +18237,40 @@ impl TrajectDb {
             false,
             use_query_cache,
         )
+    }
+
+    pub(crate) fn query_as_role_incremental_spans_windowed(
+        &self,
+        sql: &str,
+        role: Option<&str>,
+        min_lsn_exclusive: Option<u64>,
+        max_lsn_inclusive: Option<u64>,
+        skip_memtable: bool,
+    ) -> Result<(QueryResult, bool)> {
+        let _restore = ThreadRoleRestoreGuard::save(self.instance_id);
+        let normalized = role.map(|r| r.to_ascii_lowercase());
+        let lww_flag = Arc::new(AtomicBool::new(false));
+        let res = self.query_inner_full(
+            sql,
+            normalized.as_deref(),
+            DEFAULT_TX_SESSION,
+            None,
+            false,
+            false,
+            None,
+            None,
+            false,
+            crate::query::lexer::SqlDialect::Standard,
+            None,
+            false,
+            false,
+            None,
+            min_lsn_exclusive,
+            max_lsn_inclusive,
+            skip_memtable,
+            Some(lww_flag.clone()),
+        )?;
+        Ok((res, lww_flag.load(Ordering::Acquire)))
     }
 
     /// Race-free execution of a SQL/ATQL query scoped to BOTH an explicit RBAC role AND an isolated transaction session.
@@ -21718,6 +22128,28 @@ impl TrajectDb {
         exclude_migrated_ring: Option<Arc<crate::query::executor::RebalanceExcludeFilter>>,
         read_only_request: bool,
     ) -> Result<QueryResult> {
+        self.execute_sql_with_database_role_dialect_filter_ro_and_branch(
+            sql,
+            database,
+            principal,
+            sql_dialect,
+            exclude_migrated_ring,
+            read_only_request,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn execute_sql_with_database_role_dialect_filter_ro_and_branch(
+        &self,
+        sql: &str,
+        database: Option<&str>,
+        principal: &AuthenticatedPrincipal,
+        sql_dialect: crate::query::lexer::SqlDialect,
+        exclude_migrated_ring: Option<Arc<crate::query::executor::RebalanceExcludeFilter>>,
+        read_only_request: bool,
+        branch: Option<&str>,
+    ) -> Result<QueryResult> {
         let _restore = ThreadRoleRestoreGuard::save(self.instance_id);
         let role = if principal.is_superuser {
             None
@@ -21726,7 +22158,7 @@ impl TrajectDb {
         };
         let normalized = role.map(|r| r.to_ascii_lowercase());
         let sess = next_stateless_tx_session_id("http");
-        self.query_inner_with_cancel_and_context_dialect_filter_and_ro(
+        self.query_inner_with_cancel_and_context_dialect_filter_ro_and_branch(
             sql,
             normalized.as_deref(),
             &sess,
@@ -21740,6 +22172,34 @@ impl TrajectDb {
             exclude_migrated_ring,
             read_only_request,
             false,
+            branch,
+        )
+    }
+
+    pub fn query_as_role_on_branch(
+        &self,
+        sql: &str,
+        branch: Option<&str>,
+        role: Option<&str>,
+    ) -> Result<QueryResult> {
+        let _restore = ThreadRoleRestoreGuard::save(self.instance_id);
+        let normalized = role.map(|r| r.to_ascii_lowercase());
+        let sess = next_stateless_tx_session_id("branch");
+        self.query_inner_with_cancel_and_context_dialect_filter_ro_and_branch(
+            sql,
+            normalized.as_deref(),
+            &sess,
+            None,
+            false,
+            true,
+            None,
+            None,
+            false,
+            crate::query::lexer::SqlDialect::Standard,
+            None,
+            false,
+            false,
+            branch,
         )
     }
 
@@ -21978,6 +22438,86 @@ impl TrajectDb {
         read_only_request: bool,
         flight_sql: bool,
     ) -> Result<QueryResult> {
+        self.query_inner_with_cancel_and_context_dialect_filter_ro_and_branch(
+            sql,
+            explicit_role,
+            session_id,
+            cancel,
+            allow_thread_local_role,
+            use_query_cache,
+            active_database,
+            active_actor,
+            pg_dialect,
+            sql_dialect,
+            exclude_migrated_ring,
+            read_only_request,
+            flight_sql,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn query_inner_with_cancel_and_context_dialect_filter_ro_and_branch(
+        &self,
+        sql: &str,
+        explicit_role: Option<&str>,
+        session_id: &str,
+        cancel: Option<Arc<AtomicBool>>,
+        allow_thread_local_role: bool,
+        use_query_cache: bool,
+        active_database: Option<&str>,
+        active_actor: Option<&str>,
+        pg_dialect: bool,
+        sql_dialect: crate::query::lexer::SqlDialect,
+        exclude_migrated_ring: Option<Arc<crate::query::executor::RebalanceExcludeFilter>>,
+        read_only_request: bool,
+        flight_sql: bool,
+        branch: Option<&str>,
+    ) -> Result<QueryResult> {
+        self.query_inner_full(
+            sql,
+            explicit_role,
+            session_id,
+            cancel,
+            allow_thread_local_role,
+            use_query_cache,
+            active_database,
+            active_actor,
+            pg_dialect,
+            sql_dialect,
+            exclude_migrated_ring,
+            read_only_request,
+            flight_sql,
+            branch,
+            None,
+            None,
+            false,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn query_inner_full(
+        &self,
+        sql: &str,
+        explicit_role: Option<&str>,
+        session_id: &str,
+        cancel: Option<Arc<AtomicBool>>,
+        allow_thread_local_role: bool,
+        use_query_cache: bool,
+        active_database: Option<&str>,
+        active_actor: Option<&str>,
+        pg_dialect: bool,
+        sql_dialect: crate::query::lexer::SqlDialect,
+        exclude_migrated_ring: Option<Arc<crate::query::executor::RebalanceExcludeFilter>>,
+        read_only_request: bool,
+        flight_sql: bool,
+        branch: Option<&str>,
+        min_lsn_exclusive: Option<u64>,
+        max_lsn_inclusive: Option<u64>,
+        skip_memtable: bool,
+        lww_scan_used: Option<Arc<AtomicBool>>,
+    ) -> Result<QueryResult> {
         let q_start = Instant::now();
         let trimmed = sql.trim();
         let effective_role = explicit_role
@@ -22053,7 +22593,9 @@ impl TrajectDb {
                     ));
                 }
                 let low_trimmed = trimmed.to_ascii_lowercase();
+                let eff_branch = branch.map(str::trim).filter(|b| !b.is_empty() && *b != MAIN_BRANCH);
                 let is_cacheable_select = use_query_cache
+                    && eff_branch.is_none()
                     && crate::cluster::multi_raft::current_raft_apply_entry().is_none()
                     && exclude_migrated_ring.is_none()
                     && cache_enabled
@@ -22140,6 +22682,21 @@ impl TrajectDb {
                 }
                 if read_only_request {
                     qctx = qctx.with_read_only(true);
+                }
+                if let Some(br) = eff_branch {
+                    qctx = qctx.with_branch(br);
+                }
+                if let Some(min_lsn_ex) = min_lsn_exclusive {
+                    qctx = qctx.with_min_lsn_exclusive(Some(min_lsn_ex));
+                }
+                if let Some(max_lsn_inc) = max_lsn_inclusive {
+                    qctx = qctx.with_max_lsn_inclusive(Some(max_lsn_inc));
+                }
+                if skip_memtable {
+                    qctx = qctx.with_skip_memtable(true);
+                }
+                if let Some(flag) = lww_scan_used {
+                    qctx = qctx.with_lww_scan_used(flag);
                 }
                 // Derive query_log text strictly from the parsed AST (including through EXPLAIN / EXPLAIN ANALYZE
                 // wrappers!) for credential-bearing statements so NO lexer syntax can leak secrets into `query_log`.
@@ -22832,19 +23389,21 @@ impl TrajectDb {
             .iter()
             .map(|s| s.zonemap.segment_id)
             .collect();
+        let barriers = self.active_iceberg_watermark_barriers();
         let no_pinned_before = self.branches.pinned_segment_refcounts().is_empty();
         let (segs_compacted, fully_reconciled) = if no_pinned_before {
             let report = db
                 .columnar
-                .compact_tenant_partitioned_with_report(target_rows)?;
+                .compact_tenant_partitioned_with_report_and_barriers(target_rows, &barriers)?;
             (report.compacted, report.fully_reconciled)
         } else {
             let merkle_handle = db.merkle.read_handle();
-            let compacted = compact_local_tenant_partitioned_unpinned(
+            let compacted = compact_local_tenant_partitioned_unpinned_with_barriers(
                 &mut db.columnar,
                 Some(&merkle_handle),
                 target_rows,
                 |seg_id| self.branches.is_segment_pinned(seg_id),
+                &barriers,
             )?;
             (compacted, false)
         };
@@ -22931,9 +23490,13 @@ impl TrajectDb {
             .iter()
             .map(|s| s.zonemap.segment_id)
             .collect();
+        let barriers = self.active_iceberg_watermark_barriers();
         let report = db
             .columnar
-            .compact_tenant_partitioned_with_report(LWW_FULL_RECONCILE_TARGET_ROWS)?;
+            .compact_tenant_partitioned_with_report_and_barriers(
+                LWW_FULL_RECONCILE_TARGET_ROWS,
+                &barriers,
+            )?;
         if report.compacted > 0 {
             // Carry `.tivf` coverage over to the rewritten segments (`TRA-79`), under the same
             // flush gate + `inner.write()` -> `indexes.write()` order as `compact_tenant_partitioned`.
@@ -23810,21 +24373,36 @@ impl TrajectDb {
         } else {
             export_id
         };
-        let (segments, memtable_snap) = {
+        let cached = if offset > 0 {
             let mut snaps = self
                 .rebalance_export_snaps
                 .lock()
                 .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
             snaps.evict_expired();
-            let need_refresh = offset == 0 || !snaps.entries.contains_key(key);
-            if need_refresh {
-                let (segs, mem) = {
+            snaps.entries.get_mut(key).map(|entry| {
+                entry.last_used_at = Instant::now();
+                (entry.segments.clone(), entry.memtable.clone())
+            })
+        } else {
+            None
+        };
+        let (segments, memtable_snap) = match cached {
+            Some(hit) => hit,
+            None => {
+                // Keep lock order strict (`self.inner` -> `self.rebalance_export_snaps`) so
+                // concurrent `purge_*`/`delete_*` holding `inner.write()` never deadlock with
+                // `clear_rebalance_export_snapshots()`.
                     let db = self
                         .inner
                         .read()
                         .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-                    (db.columnar.segments.clone(), db.snapshot_all_memtable())
-                };
+                let segs = db.columnar.segments.clone();
+                let mem = db.snapshot_all_memtable();
+                let mut snaps = self
+                    .rebalance_export_snaps
+                    .lock()
+                    .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                snaps.evict_expired();
                 if !snaps.entries.contains_key(key) {
                     snaps.enforce_cap();
                 }
@@ -23834,14 +24412,12 @@ impl TrajectDb {
                     ExportSnapshotEntry {
                         created_at: now,
                         last_used_at: now,
-                        segments: segs,
-                        memtable: mem,
+                        segments: segs.clone(),
+                        memtable: mem.clone(),
                     },
                 );
+                (segs, mem)
             }
-            let entry = snaps.entries.get_mut(key).unwrap();
-            entry.last_used_at = Instant::now();
-            (entry.segments.clone(), entry.memtable.clone())
         };
         let merkle_handle = {
             let db = self
@@ -25169,6 +25745,530 @@ impl TrajectDb {
                 &res.columns,
                 &res.rows,
             )
+        }
+    }
+
+    pub fn add_iceberg_refresh_schedule(
+        &self,
+        sched: IcebergRefreshSchedule,
+    ) -> Result<IcebergRefreshSchedule> {
+        self.ensure_writable()?;
+        let parsed = parse_query(&sched.query)?;
+        if !is_pure_select_stmt(&parsed) {
+            return Err(DbError::InvalidArgument(
+                "Apache Iceberg v2 refresh schedule strictly permits read-only SELECT queries".into(),
+            ));
+        }
+        if sched.use_object_store {
+            let db = self
+                .inner
+                .read()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            if db.cold_store.is_none() {
+                return Err(DbError::InvalidArgument(
+                    "object-store Iceberg refresh schedule requires a configured S3/GCS ObjectStore".into(),
+                ));
+            }
+        } else {
+            let _ = self.validate_local_admin_path(&sched.target, true)?;
+        }
+        let saved = self.iceberg_scheduler.upsert(sched)?;
+        self.wake_iceberg_refresh_worker();
+        Ok(saved)
+    }
+
+    pub fn list_iceberg_refresh_schedules(&self) -> Vec<IcebergRefreshSchedule> {
+        self.iceberg_scheduler.list()
+    }
+
+    pub fn remove_iceberg_refresh_schedule(&self, schedule_id: &str) -> Result<bool> {
+        self.ensure_writable()?;
+        let removed = self.iceberg_scheduler.remove(schedule_id)?;
+        self.wake_iceberg_refresh_worker();
+        Ok(removed)
+    }
+
+    pub fn run_iceberg_refresh_schedule_now(
+        &self,
+        schedule_id: &str,
+    ) -> Result<IcebergRefreshSchedule> {
+        self.ensure_writable()?;
+        let sid = schedule_id.trim();
+        if self.iceberg_scheduler.get(sid).is_none() {
+            return Err(DbError::NotFound(format!(
+                "Iceberg refresh schedule {schedule_id} not found"
+            )));
+        }
+        let run_mutex = self.iceberg_scheduler.schedule_run_mutex(sid);
+        let _run_guard = run_mutex
+            .lock()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        let sched = self.iceberg_scheduler.get(sid).ok_or_else(|| {
+            DbError::NotFound(format!("Iceberg refresh schedule {schedule_id} not found"))
+        })?;
+        self.execute_iceberg_refresh_schedule(&sched)
+    }
+
+    fn wake_iceberg_refresh_worker(&self) {
+        if let Ok(_g) = self.iceberg_worker_wakeup.0.lock() {
+            self.iceberg_worker_wakeup.1.notify_all();
+        }
+    }
+
+    fn next_iceberg_refresh_deadline_ns(&self) -> Option<u64> {
+        self.iceberg_scheduler.next_deadline_ns()
+    }
+
+    fn run_due_iceberg_refresh_ticks(&self) {
+        let due_ids = self.iceberg_scheduler.due_schedule_ids(now_unix_nanos());
+        for sid in due_ids {
+            let run_mutex = self.iceberg_scheduler.schedule_run_mutex(&sid);
+            let Ok(_run_guard) = run_mutex.try_lock() else {
+                continue;
+            };
+            if let Some(sched) = self.iceberg_scheduler.get(&sid) {
+                let _ = self.execute_iceberg_refresh_schedule(&sched);
+            }
+        }
+    }
+
+    fn iceberg_watermark_barriers_for(scheduler: &IcebergRefreshScheduler) -> Vec<u64> {
+        let mut barriers: Vec<u64> = scheduler
+            .watermark_queries()
+            .into_iter()
+            .filter_map(|(q, w)| {
+                (w > 0 && Self::is_plain_incremental_spans_select(&q)).then_some(w)
+            })
+            .chain(scheduler.pending_barrier_lsns().into_iter().filter(|&w| w > 0))
+            .collect();
+        barriers.sort_unstable();
+        barriers.dedup();
+        barriers
+    }
+
+    pub(crate) fn active_iceberg_watermark_barriers(&self) -> Vec<u64> {
+        Self::iceberg_watermark_barriers_for(&self.iceberg_scheduler)
+    }
+
+    fn safe_prune_lsn_for_columnar(db: &DbInner, candidate: u64) -> Option<u64> {
+        let lww_active = db.lww_read_dedup_needed.load(Ordering::Acquire);
+        let all_segs_have_lsn = db.columnar.segments.iter().all(|s| s.zonemap.max_lsn > 0);
+        if lww_active || !all_segs_have_lsn {
+            return None;
+        }
+        let mut acc = candidate;
+        // Clamp below any unflushed or in-flight-flushing memtable span LSNs so concurrent writes
+        // or steady ingest never stall watermark pruning of already-flushed columnar segments.
+        if !db.span_memtable.active_is_empty() {
+            let (active_min, _) = db.span_memtable.active_lsn_bounds();
+            if active_min == 0 || active_min == u64::MAX {
+                return None;
+            }
+            acc = acc.min(active_min.saturating_sub(1));
+        }
+        if !db.flushing_span_memtable.is_empty() {
+            let (flush_min, _) = db.flushing_span_memtable.lsn_bounds();
+            if flush_min == 0 || flush_min == u64::MAX {
+                return None;
+            }
+            acc = acc.min(flush_min.saturating_sub(1));
+        }
+        // Fixed-point check: never prune past any segment whose [min_lsn, max_lsn] straddles `acc`.
+        loop {
+            let mut next = acc;
+            for seg in &db.columnar.segments {
+                if seg.zonemap.max_lsn > acc
+                    && seg.zonemap.min_lsn > 0
+                    && seg.zonemap.min_lsn <= acc
+                {
+                    next = next.min(seg.zonemap.min_lsn.saturating_sub(1));
+                }
+            }
+            if next == acc {
+                break;
+            }
+            acc = next;
+        }
+        Some(acc)
+    }
+
+    pub(crate) fn is_plain_incremental_spans_select(sql: &str) -> bool {
+        let Ok(crate::query::ast::Statement::Select(sel)) = crate::query::parser::parse_query(sql)
+        else {
+            return false;
+        };
+        matches!(sel.from, crate::query::ast::TableRef::Spans)
+            && sel.branch.is_none()
+            && sel.time_travel.is_none()
+            && sel.joins.is_empty()
+            && sel.group_by.is_empty()
+            && sel.having.is_none()
+            && !sel.distinct
+            && sel.limit.is_none()
+            && sel.offset == 0
+            && sel.ctes.is_empty()
+            && !crate::query::executor::stmt_uses_special_scan_predicates(&sel)
+            && !sel.projections.iter().any(|p| match p {
+                crate::query::ast::SelectItem::Expr { expr, .. } => {
+                    crate::query::executor::expr_contains_agg(expr)
+                }
+                _ => false,
+            })
+    }
+
+    fn execute_iceberg_refresh_schedule(
+        &self,
+        sched: &IcebergRefreshSchedule,
+    ) -> Result<IcebergRefreshSchedule> {
+        let now = now_unix_nanos();
+        // Acquire `memtable_flush_gate.write()` briefly in global hierarchy order
+        // (`memtable_flush_gate -> self.inner`) so every WAL batch at or below `pre_lsn` has
+        // already finished Phase 3 memtable insertion before we inspect bounds or query.
+        let is_plain_spans = Self::is_plain_incremental_spans_select(&sched.query);
+        let min_lsn_ex = (sched.incremental && sched.watermark_lsn > 0 && is_plain_spans)
+            .then_some(sched.watermark_lsn);
+        let (
+            pre_lsn,
+            pre_gen,
+            prune_candidate_lsn,
+            pre_old_safe_prune_opt,
+            split_prune_cutoff,
+            _pending_barrier_guard,
+        ) = {
+            let _flush_gate = self
+                .memtable_flush_gate
+                .write()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            let db = self
+                .inner
+                .read()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            let pre_lsn = db.wal.last_lsn();
+            let prune_candidate_lsn = Self::safe_prune_lsn_for_columnar(&db, pre_lsn);
+            let pre_old_safe = if is_plain_spans && min_lsn_ex.is_some() {
+                Self::safe_prune_lsn_for_columnar(&db, pre_lsn.min(sched.watermark_lsn))
+            } else {
+                None
+            };
+            let split_prune_cutoff = if sched.incremental && is_plain_spans {
+                prune_candidate_lsn.filter(|&p| {
+                    p > sched.watermark_lsn
+                        && db.columnar.segments.iter().any(|s| {
+                            s.zonemap.max_lsn > sched.watermark_lsn && s.zonemap.max_lsn <= p
+                        })
+                })
+            } else {
+                None
+            };
+            // Publish `pre_lsn` (and `split_prune_cutoff` when active) as pending barriers while
+            // still under `memtable_flush_gate.write()` + `inner.read()` so concurrent `compact()`
+            // or `AutoTenantCompactor` runs never merge across this tick's watermark before finish.
+            let mut pending = Vec::new();
+            if sched.incremental && is_plain_spans {
+                if pre_lsn > 0 {
+                    pending.push(pre_lsn);
+                }
+                if let Some(cutoff) = split_prune_cutoff
+                    && cutoff > 0
+                    && cutoff != pre_lsn
+                {
+                    pending.push(cutoff);
+                }
+            }
+            let guard = (!pending.is_empty())
+                .then(|| self.iceberg_scheduler.register_pending_barriers(&pending));
+            (
+                pre_lsn,
+                db.data_generation.load(Ordering::Relaxed),
+                prune_candidate_lsn,
+                pre_old_safe,
+                split_prune_cutoff,
+                guard,
+            )
+        };
+        let prune_lsn = if is_plain_spans {
+            prune_candidate_lsn
+        } else {
+            None
+        };
+        // Fast-path: if nothing changed since the previous successful tick, or this is a plain
+        // `FROM spans` incremental query and WAL LSN has not advanced since `watermark_lsn`
+        // (including cleanly across restart), skip re-running the full query while still pruning
+        // any previously cached fingerprints whose segments are now flushed at or below `prune_lsn`.
+        if self
+            .iceberg_scheduler
+            .skip_unchanged_tick(sched, pre_lsn, pre_gen)
+            || (sched.incremental
+                && sched.runs_total > 0
+                && sched.watermark_lsn > 0
+                && is_plain_spans
+                && pre_lsn <= sched.watermark_lsn)
+        {
+            return self
+                .iceberg_scheduler
+                .finish_tick_success_with_watermarks(
+                    &sched.schedule_id,
+                    0,
+                    None,
+                    Vec::new(),
+                    pre_lsn,
+                    pre_lsn,
+                    prune_lsn,
+                    Some(pre_gen),
+                    now,
+                )
+                .inspect_err(|e| {
+                    let _ = self.iceberg_scheduler.finish_tick_error(
+                        &sched.schedule_id,
+                        e.to_string(),
+                        now,
+                    );
+                });
+        }
+        let (res, prunable_prefix_rows) = if let Some(cutoff) = split_prune_cutoff {
+            let (mut res1, lww1) = match self.query_as_role_incremental_spans_windowed(
+                &sched.query,
+                sched.role.as_deref(),
+                min_lsn_ex,
+                Some(cutoff),
+                true,
+            ) {
+                Ok(v) => v,
+                Err(e) => {
+                    let _ = self.iceberg_scheduler.finish_tick_error(
+                        &sched.schedule_id,
+                        e.to_string(),
+                        now,
+                    );
+                    return Err(e);
+                }
+            };
+            if lww1 {
+                (res1, 0)
+            } else {
+                let (res2, lww2) = match self.query_as_role_incremental_spans_windowed(
+                    &sched.query,
+                    sched.role.as_deref(),
+                    Some(cutoff),
+                    None,
+                    false,
+                ) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        let _ = self.iceberg_scheduler.finish_tick_error(
+                            &sched.schedule_id,
+                            e.to_string(),
+                            now,
+                        );
+                        return Err(e);
+                    }
+                };
+                if lww2 {
+                    (res2, 0)
+                } else {
+                    let prefix_len = res1.rows.len();
+                    if res1.columns.is_empty() && !res2.columns.is_empty() {
+                        res1.columns = res2.columns;
+                    }
+                    res1.rows.extend(res2.rows);
+                    (res1, prefix_len)
+                }
+            }
+        } else {
+            let (res, _) = match self.query_as_role_incremental_spans_windowed(
+                &sched.query,
+                sched.role.as_deref(),
+                min_lsn_ex,
+                None,
+                false,
+            ) {
+                Ok(v) => v,
+                Err(e) => {
+                    let _ = self.iceberg_scheduler.finish_tick_error(
+                        &sched.schedule_id,
+                        e.to_string(),
+                        now,
+                    );
+                    return Err(e);
+                }
+            };
+            (res, 0)
+        };
+        let (post_lsn, post_gen, final_prune_lsn, old_safe_prune_opt) = self
+            .inner
+            .read()
+            .map(|db| {
+                let p_lsn = db.wal.last_lsn().max(pre_lsn);
+                let p_gen = db.data_generation.load(Ordering::Relaxed);
+                let prune_after = if is_plain_spans {
+                    Self::safe_prune_lsn_for_columnar(&db, pre_lsn)
+                } else {
+                    None
+                };
+                let post_old_safe = if is_plain_spans && min_lsn_ex.is_some() {
+                    Self::safe_prune_lsn_for_columnar(&db, pre_lsn.min(sched.watermark_lsn))
+                } else {
+                    None
+                };
+                let old_safe = pre_old_safe_prune_opt.and_then(|a| post_old_safe.map(|b| a.min(b)));
+                (p_lsn, p_gen, prune_after, old_safe)
+            })
+            .unwrap_or((pre_lsn, pre_gen, None, None));
+        let effective_prunable_prefix = match split_prune_cutoff {
+            Some(cutoff) if final_prune_lsn.is_some_and(|p| p >= cutoff) => prunable_prefix_rows,
+            _ => 0,
+        };
+        // Prune previously cached fingerprints ONLY at the straddle-checked value for
+        // `min(pre_lsn, sched.watermark_lsn)` so segments straddling `sched.watermark_lsn` still
+        // deduplicate older rows that `min_lsn_exclusive` re-scans.
+        if let Some(old_safe_prune) = old_safe_prune_opt.filter(|&p| p > 0)
+            && let Err(e) = self
+                .iceberg_scheduler
+                .prune_flushed_up_to(&sched.schedule_id, old_safe_prune)
+        {
+            let _ = self.iceberg_scheduler.finish_tick_error(
+                &sched.schedule_id,
+                e.to_string(),
+                now,
+            );
+            return Err(e);
+        }
+        let immediate_prune_only = sched.incremental
+            && is_plain_spans
+            && final_prune_lsn.is_some_and(|p| p >= post_lsn && post_lsn <= pre_lsn);
+        let prune_before_commit_lsn = if sched.incremental && is_plain_spans {
+            final_prune_lsn.filter(|&p| post_lsn > p)
+        } else {
+            None
+        };
+        let tick_batch = match self
+            .iceberg_scheduler
+            .filter_rows_for_tick_with_prunable_prefix_and_cap(
+                &sched.schedule_id,
+                &res.columns,
+                res.rows,
+                immediate_prune_only,
+                prune_before_commit_lsn,
+                effective_prunable_prefix,
+            ) {
+            Ok(v) => v,
+            Err(e) => {
+                let _ = self.iceberg_scheduler.finish_tick_error(
+                    &sched.schedule_id,
+                    e.to_string(),
+                    now,
+                );
+                return Err(e);
+            }
+        };
+        let rows_to_export = tick_batch.rows;
+        let new_fps = tick_batch.fingerprints;
+        let finish_prune_check = |final_prune: Option<u64>, imm_prune: bool| -> (u64, Option<u64>) {
+            if !(is_plain_spans && sched.incremental) {
+                return (pre_lsn, final_prune);
+            }
+            let live_safe = self
+                .inner
+                .read()
+                .ok()
+                .and_then(|db| Self::safe_prune_lsn_for_columnar(&db, pre_lsn));
+            let eff_prune = final_prune.and_then(|a| live_safe.map(|b| a.min(b)));
+            let eff_wm = if imm_prune {
+                match live_safe {
+                    Some(f) if f >= pre_lsn => pre_lsn,
+                    Some(f) => f.max(sched.watermark_lsn),
+                    None => sched.watermark_lsn,
+                }
+            } else {
+                pre_lsn
+            };
+            (eff_wm, eff_prune)
+        };
+        // Tag new fingerprints with `post_lsn` (strictly `> pre_lsn` if concurrent writes arrived
+        // before the query snapshot) so pruning `<= pre_lsn` retains concurrently ingested rows.
+        if rows_to_export.is_empty() {
+            let (eff_wm, eff_prune) = finish_prune_check(final_prune_lsn, immediate_prune_only);
+            return self
+                .iceberg_scheduler
+                .finish_tick_success_with_watermarks(
+                    &sched.schedule_id,
+                    0,
+                    None,
+                    Vec::new(),
+                    eff_wm,
+                    post_lsn,
+                    eff_prune,
+                    Some(post_gen),
+                    now,
+                )
+                .inspect_err(|e| {
+                    let _ = self.iceberg_scheduler.finish_tick_error(
+                        &sched.schedule_id,
+                        e.to_string(),
+                        now,
+                    );
+                });
+        }
+        let report_res: Result<IcebergSnapshotReport> = if sched.use_object_store {
+            let store = {
+                let db = self
+                    .inner
+                    .read()
+                    .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                db.cold_store.clone().ok_or_else(|| {
+                    DbError::InvalidArgument(
+                        "object-store Iceberg refresh requires a configured ObjectStore".into(),
+                    )
+                })?
+            };
+            crate::storage::iceberg::append_iceberg_v2_data_object_store(
+                &store,
+                &sched.target,
+                &sched.table_name,
+                &res.columns,
+                &rows_to_export,
+            )
+        } else {
+            let validated_dir = self.validate_local_admin_path(&sched.target, true)?;
+            crate::storage::iceberg::append_iceberg_v2_data_local(
+                validated_dir.to_string_lossy().as_ref(),
+                &sched.table_name,
+                &res.columns,
+                &rows_to_export,
+            )
+        };
+        match report_res {
+            Ok(rep) => {
+                let (eff_wm, eff_prune) =
+                    finish_prune_check(final_prune_lsn, immediate_prune_only);
+                self.iceberg_scheduler
+                    .finish_tick_success_with_watermarks(
+                        &sched.schedule_id,
+                        rows_to_export.len(),
+                        Some(&rep),
+                        new_fps,
+                        eff_wm,
+                        post_lsn,
+                        eff_prune,
+                        Some(post_gen),
+                        now,
+                    )
+                    .inspect_err(|e| {
+                        let _ = self.iceberg_scheduler.finish_tick_error(
+                            &sched.schedule_id,
+                            e.to_string(),
+                            now,
+                        );
+                    })
+            }
+            Err(e) => {
+                let _ = self.iceberg_scheduler.finish_tick_error(
+                    &sched.schedule_id,
+                    e.to_string(),
+                    now,
+                );
+                Err(e)
+            }
         }
     }
 
@@ -32319,12 +33419,379 @@ impl TrajectDb {
         self.branches.list_branches(tenant_filter)
     }
 
-    /// Compute the exact structural + eval metric diff between `base` and `target` within `tenant_id`.
-    pub fn diff_branches(&self, base: &str, target: &str, tenant_id: &str) -> Result<BranchDiff> {
-        self.branches.diff_branches(base, target, tenant_id)
+    /// Write spans directly onto branch `branch` within `tenant_id` (or onto `main` when `branch == "main"`),
+    /// leaving `main` and sibling branches untouched until merge.
+    pub fn write_spans_to_branch(
+        &self,
+        branch: &str,
+        tenant_id: &str,
+        spans: Vec<Span>,
+    ) -> Result<Vec<(TraceId, SpanId)>> {
+        self.write_spans_to_branch_as_role(branch, tenant_id, spans, None)
     }
 
-    /// Atomically 3-way merge `source` into `target` within `tenant_id` under `policy`.
+    /// RBAC + RLS-validated branch span ingestion.
+    pub fn write_spans_to_branch_as_role(
+        &self,
+        branch: &str,
+        tenant_id: &str,
+        mut spans: Vec<Span>,
+        role: Option<&str>,
+    ) -> Result<Vec<(TraceId, SpanId)>> {
+        self.ensure_writable()?;
+        self.validate_span_write_scope(&mut spans, role)?;
+        if spans.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.enforce_geo_residency_for_spans(&spans)?;
+        if self.ingest_flags.enable_pii_redaction {
+            let mut pii = 0u64;
+            for sp in &mut spans {
+                pii += redact_span_pii(sp);
+            }
+            if pii > 0
+                && let Ok(mut db) = self.inner.write()
+            {
+                db.pii_redactions_total += pii;
+            }
+        }
+        if branch.trim() == MAIN_BRANCH {
+            let write_policies = self.resolve_span_write_rls_policies(role)?;
+            let (live_ids, _) =
+                self.ingest_spans_lww_inner(spans, &write_policies, SpanWriteSource::Versioned)?;
+            return Ok(live_ids);
+        }
+        let ids: Vec<(TraceId, SpanId)> = spans.iter().map(|s| (s.trace_id, s.span_id)).collect();
+        self.branches.write_spans_to_branch(branch, tenant_id, spans)?;
+        self.bump_data_generation();
+        Ok(ids)
+    }
+
+    fn branch_base_tenant_filter<'a>(&self, tenant_id: &'a str) -> Result<Option<&'a str>> {
+        if tenant_id == DEFAULT_TENANT_ID {
+            let db = self
+                .inner
+                .read()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            if db.all_policies_effective()?.is_empty() {
+                return Ok(None);
+            }
+        }
+        Ok(Some(tenant_id))
+    }
+
+    fn resolve_span_read_rls_policies(
+        &self,
+        role: Option<&str>,
+        extra_rls: &[RlsPolicy],
+    ) -> Result<Vec<RlsPolicy>> {
+        let mut policies = Vec::with_capacity(extra_rls.len());
+        if let Some(role_name) = role {
+            let role_info = self.lookup_cached_role_by_name(role_name)?.ok_or_else(|| {
+                DbError::PermissionDenied(format!("permission denied: unknown role '{role_name}'"))
+            })?;
+            if !role_info.is_superuser {
+                if !role_info.grants.allows_table("spans") {
+                    return Err(DbError::PermissionDenied(format!(
+                        "permission denied for role '{}' on table 'spans'",
+                        role_info.role_name
+                    )));
+                }
+                policies.extend(
+                    role_info
+                        .rls_policies
+                        .iter()
+                        .filter(|p| {
+                            matches!(
+                                p.table_name.as_str(),
+                                "*" | "spans" | "observations" | "tracer_observation_span"
+                            )
+                        })
+                        .cloned(),
+                );
+            }
+        }
+        policies.extend(extra_rls.iter().cloned());
+        Ok(policies)
+    }
+
+    /// Read live + branch-overlay spans for `branch` (optionally filtered to a single `trace_id`).
+    pub fn list_branch_spans(
+        &self,
+        branch: &str,
+        tenant_id: &str,
+        trace_id: Option<&TraceId>,
+    ) -> Result<Vec<Span>> {
+        self.list_branch_spans_for_role(branch, tenant_id, trace_id, None, &[])
+    }
+
+    /// Read live + branch-overlay spans for `branch`, enforcing the caller's full RBAC + RLS policies.
+    pub fn list_branch_spans_for_role(
+        &self,
+        branch: &str,
+        tenant_id: &str,
+        trace_id: Option<&TraceId>,
+        role: Option<&str>,
+        extra_rls: &[RlsPolicy],
+    ) -> Result<Vec<Span>> {
+        let read_policies = self.resolve_span_read_rls_policies(role, extra_rls)?;
+        let base_tenant_filter = self.branch_base_tenant_filter(tenant_id)?;
+        let mut base_spans = match trace_id {
+            Some(tid) => {
+                let mut ts = self.get_trace_spans_hydrated(tid)?;
+                if let Some(target_t) = base_tenant_filter {
+                    ts.retain(|sp| span_tenant_id(sp) == target_t);
+                }
+                ts
+            }
+            None => self.collect_live_spans_for_tenant_hydrated(base_tenant_filter, None)?,
+        };
+        if branch.trim() == MAIN_BRANCH {
+            if !read_policies.is_empty() {
+                base_spans.retain(|sp| {
+                    crate::query::executor::span_satisfies_rls_policies(sp, &read_policies)
+                });
+            }
+            return Ok(base_spans);
+        }
+        let view = self
+            .branches
+            .resolve_branch_view(branch, tenant_id, &base_spans, &[])?;
+        let mut out: Vec<Span> = if let Some(tid) = trace_id {
+            view.spans.into_iter().filter(|s| s.trace_id == *tid).collect()
+        } else {
+            view.spans
+        };
+        let merkle_handle = {
+            let db = self
+                .inner
+                .read()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            db.merkle.read_handle()
+        };
+        for sp in &mut out {
+            let _ = hydrate_span_with_handle(sp, &merkle_handle)?;
+        }
+        if !read_policies.is_empty() {
+            out.retain(|sp| {
+                crate::query::executor::span_satisfies_rls_policies(sp, &read_policies)
+            });
+        }
+        out.sort_by_key(|a| (a.start_ns, a.step_index));
+        Ok(out)
+    }
+
+    pub fn get_trace_spans_on_branch(
+        &self,
+        trace_id: &TraceId,
+        branch: &str,
+        tenant_id: &str,
+    ) -> Result<Vec<Span>> {
+        self.get_trace_spans_on_branch_for_role(trace_id, branch, tenant_id, None, &[])
+    }
+
+    pub fn get_trace_spans_on_branch_for_role(
+        &self,
+        trace_id: &TraceId,
+        branch: &str,
+        tenant_id: &str,
+        role: Option<&str>,
+        extra_rls: &[RlsPolicy],
+    ) -> Result<Vec<Span>> {
+        if branch.trim() == MAIN_BRANCH {
+            let read_policies = self.resolve_span_read_rls_policies(role, extra_rls)?;
+            let mut spans = self.get_trace_spans(trace_id)?;
+            if !read_policies.is_empty() {
+                spans.retain(|sp| {
+                    crate::query::executor::span_satisfies_rls_policies(sp, &read_policies)
+                });
+            }
+            return Ok(spans);
+        }
+        self.list_branch_spans_for_role(branch, tenant_id, Some(trace_id), role, extra_rls)
+    }
+
+    pub fn get_trace_spans_hydrated_on_branch(
+        &self,
+        trace_id: &TraceId,
+        branch: &str,
+        tenant_id: &str,
+    ) -> Result<Vec<Span>> {
+        self.get_trace_spans_hydrated_on_branch_for_role(trace_id, branch, tenant_id, None, &[])
+    }
+
+    pub fn get_trace_spans_hydrated_on_branch_for_role(
+        &self,
+        trace_id: &TraceId,
+        branch: &str,
+        tenant_id: &str,
+        role: Option<&str>,
+        extra_rls: &[RlsPolicy],
+    ) -> Result<Vec<Span>> {
+        if branch.trim() == MAIN_BRANCH {
+            let read_policies = self.resolve_span_read_rls_policies(role, extra_rls)?;
+            let mut spans = self.get_trace_spans_hydrated(trace_id)?;
+            if !read_policies.is_empty() {
+                spans.retain(|sp| {
+                    crate::query::executor::span_satisfies_rls_policies(sp, &read_policies)
+                });
+            }
+            return Ok(spans);
+        }
+        self.list_branch_spans_for_role(branch, tenant_id, Some(trace_id), role, extra_rls)
+    }
+
+    pub fn get_trace_tree_on_branch(
+        &self,
+        trace_id: &TraceId,
+        branch: &str,
+        tenant_id: &str,
+    ) -> Result<TraceTree> {
+        self.get_trace_tree_on_branch_for_role(trace_id, branch, tenant_id, None, &[])
+    }
+
+    pub fn get_trace_tree_on_branch_for_role(
+        &self,
+        trace_id: &TraceId,
+        branch: &str,
+        tenant_id: &str,
+        role: Option<&str>,
+        extra_rls: &[RlsPolicy],
+    ) -> Result<TraceTree> {
+        let spans = self.get_trace_spans_hydrated_on_branch_for_role(
+            trace_id, branch, tenant_id, role, extra_rls,
+        )?;
+        if spans.is_empty() {
+            return Err(DbError::NotFound(format!("trace {}", trace_id.to_hex())));
+        }
+        Ok(TraceTree::build(*trace_id, spans))
+    }
+
+    pub fn rehydrate_trajectory_on_branch(
+        &self,
+        trace_id: &str,
+        branch: &str,
+        tenant_id: &str,
+        mode: RehydrateMode,
+    ) -> Result<RehydratedTrajectory> {
+        self.rehydrate_trajectory_on_branch_for_role(trace_id, branch, tenant_id, mode, None, &[])
+    }
+
+    pub fn rehydrate_trajectory_on_branch_for_role(
+        &self,
+        trace_id: &str,
+        branch: &str,
+        tenant_id: &str,
+        mode: RehydrateMode,
+        role: Option<&str>,
+        extra_rls: &[RlsPolicy],
+    ) -> Result<RehydratedTrajectory> {
+        let tid = TraceId::parse_flexible(trace_id)?;
+        let mut spans = self.get_trace_spans_hydrated_on_branch_for_role(
+            &tid, branch, tenant_id, role, extra_rls,
+        )?;
+        if spans.is_empty() {
+            return Err(DbError::NotFound(format!(
+                "trace {trace_id} not found on branch {branch}"
+            )));
+        }
+        let mut handle = {
+            let db = self
+                .inner
+                .read()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            db.merkle.read_handle()
+        };
+        let _ = handle.compaction_edges_for_trace(trace_id, tenant_id)?;
+        handle.index_inline_prompts(&mut spans, true);
+        let head_override = spans.iter().rev().find_map(|sp| sp.context_dag_head);
+        rehydrate_trajectory_with_handle(&handle, trace_id, tenant_id, head_override, mode)
+    }
+
+    pub fn create_replay_plan_on_branch(
+        &self,
+        trace_id: &TraceId,
+        target_step: u32,
+        branch: &str,
+        tenant_id: &str,
+    ) -> Result<ReplayPlan> {
+        self.create_replay_plan_on_branch_for_role(trace_id, target_step, branch, tenant_id, None, &[])
+    }
+
+    pub fn create_replay_plan_on_branch_for_role(
+        &self,
+        trace_id: &TraceId,
+        target_step: u32,
+        branch: &str,
+        tenant_id: &str,
+        role: Option<&str>,
+        extra_rls: &[RlsPolicy],
+    ) -> Result<ReplayPlan> {
+        if branch.trim() != MAIN_BRANCH {
+            let _ = self.branches.get_branch(branch, tenant_id)?;
+        }
+        let spans = self.get_trace_spans_hydrated_on_branch_for_role(
+            trace_id, branch, tenant_id, role, extra_rls,
+        )?;
+        let mut db = self
+            .inner
+            .write()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        let plan = build_replay_plan(*trace_id, spans, target_step, &db.merkle)?;
+        db.wal
+            .append(WalRecordType::Checkpoint, &plan.checkpoint.encode_bin())?;
+        db.eval_lsm.put_checkpoint(&plan.checkpoint)?;
+        db.reference_checkpoint(&plan.checkpoint);
+        Ok(plan)
+    }
+
+    /// Compute the exact structural + eval metric diff between `base` and `target` within `tenant_id`
+    /// against live base spans and evaluation scores on `main`.
+    pub fn diff_branches(&self, base: &str, target: &str, tenant_id: &str) -> Result<BranchDiff> {
+        let base_tenant_filter = self.branch_base_tenant_filter(tenant_id)?;
+        let (touched_traces, needs_full_scan) =
+            self.branches.diff_touched_trace_ids(base, target, tenant_id)?;
+        let base_spans = if needs_full_scan {
+            self.collect_live_spans_for_tenant_hydrated(base_tenant_filter, None)?
+        } else if touched_traces.is_empty() {
+            Vec::new()
+        } else {
+            let mut spans = Vec::new();
+            for tid in &touched_traces {
+                let ts = self.get_trace_spans_hydrated(tid)?;
+                for sp in ts {
+                    if base_tenant_filter.is_none_or(|t| span_tenant_id(&sp) == t) {
+                        spans.push(sp);
+                    }
+                }
+            }
+            spans
+        };
+        let base_evals = if needs_full_scan || !touched_traces.is_empty() {
+            let db = self
+                .inner
+                .read()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            let all_scores = db
+                .eval_lsm
+                .query_scores_filtered(&crate::storage::eval_lsm::EvalScoreFilter::default())?;
+            if needs_full_scan {
+                all_scores
+            } else {
+                all_scores
+                    .into_iter()
+                    .filter(|ev| touched_traces.contains(&ev.trace_id))
+                    .collect()
+            }
+        } else {
+            Vec::new()
+        };
+        self.branches
+            .diff_branches_with_base(base, target, tenant_id, &base_spans, &base_evals)
+    }
+
+    /// Atomically 3-way merge `source` into `target` within `tenant_id` under `policy`,
+    /// materializing promoted spans, tombstones, eval scores, and table rows onto `main`.
     pub fn merge_branch(
         &self,
         source: &str,
@@ -32333,7 +33800,159 @@ impl TrajectDb {
         policy: MergeConflictPolicy,
     ) -> Result<MergeReport> {
         self.ensure_writable()?;
-        self.branches.merge_branch(source, target, tenant_id, policy)
+        let applied = self
+            .branches
+            .merge_branch_with_applied(source, target, tenant_id, policy)?;
+        let rep = applied.report;
+        if target == MAIN_BRANCH {
+            let mut existing_versions: HashMap<SpanLwwKey, u64> = HashMap::new();
+            let mut existing_spans_by_tid: HashMap<TraceId, Vec<Span>> = HashMap::new();
+            if !applied.upserted_spans.is_empty() || !applied.tombstoned_span_keys.is_empty() {
+                let mut trace_ids: HashSet<TraceId> = HashSet::new();
+                for sp in &applied.upserted_spans {
+                    trace_ids.insert(sp.trace_id);
+                }
+                for tkey in &applied.tombstoned_span_keys {
+                    if let Some((tid_str, _)) = decode_span_overlay_key(tkey) {
+                        let (tid, _) = TraceId::parse_lossless(&tid_str);
+                        if !tid.is_zero() {
+                            trace_ids.insert(tid);
+                        }
+                    }
+                }
+                let db = self
+                    .inner
+                    .read()
+                    .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                for tid in trace_ids {
+                    if let Ok(existing) = load_trace_spans_inner(&db, &tid) {
+                        for sp in &existing {
+                            let ver = span_lww_version(sp);
+                            existing_versions
+                                .entry(sp.lww_key())
+                                .and_modify(|v| *v = (*v).max(ver))
+                                .or_insert(ver);
+                        }
+                        existing_spans_by_tid.insert(tid, existing);
+                    }
+                }
+                for (k, &v) in &db.lww_tombstones {
+                    existing_versions
+                        .entry(k.clone())
+                        .and_modify(|cur| *cur = (*cur).max(v))
+                        .or_insert(v);
+                }
+            }
+
+            let mut lww_spans: Vec<Span> = Vec::with_capacity(
+                applied.upserted_spans.len() + applied.tombstoned_span_keys.len(),
+            );
+            for mut sp in applied.upserted_spans {
+                sp.attributes.remove("is_deleted");
+                sp.attributes.remove("_peerdb_is_deleted");
+                let key = sp.lww_key();
+                let next_ver = existing_versions
+                    .get(&key)
+                    .copied()
+                    .unwrap_or(0)
+                    .max(span_lww_version(&sp))
+                    .saturating_add(1);
+                sp.attributes
+                    .insert("_version".into(), JsonValue::Int(next_ver as i64));
+                existing_versions.insert(key, next_ver);
+                lww_spans.push(sp);
+            }
+            let base_tenant_filter = self.branch_base_tenant_filter(tenant_id)?;
+            for tkey in applied.tombstoned_span_keys {
+                if let Some((tid_str, sid_str)) = decode_span_overlay_key(&tkey) {
+                    let (tid, raw_tid) = TraceId::parse_lossless(&tid_str);
+                    let (sid, raw_sid) = SpanId::parse_lossless(&sid_str);
+                    if !tid.is_zero() && !sid.is_zero() {
+                        // Preserve server-stamped RLS scope (`__trajectdb_rls_scope`) and
+                        // tenant metadata from matching live spans on `main` so `lww_key()`
+                        // targets the exact tenant/RLS-scoped span instead of defaulting to "".
+                        // Under active RLS, `"default"` must match ONLY `"default"` spans, never
+                        // another tenant's spans with the same `(trace_id, span_id)`.
+                        let matched_live: Vec<&Span> = existing_spans_by_tid
+                            .get(&tid)
+                            .map(|spans| {
+                                spans
+                                    .iter()
+                                    .filter(|existing| {
+                                        !existing.is_lww_deleted()
+                                            && existing.span_id == sid
+                                            && existing.raw_span_id().map(str::to_string) == raw_sid
+                                            && existing.raw_trace_id().map(str::to_string) == raw_tid
+                                            && base_tenant_filter.is_none_or(|target_t| {
+                                                span_tenant_id(existing) == target_t
+                                                    || existing.routing_tenant().as_ref() == target_t
+                                                    || existing.lww_tenant_scope() == target_t
+                                            })
+                                    })
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        if !matched_live.is_empty() {
+                            for live_sp in matched_live {
+                                let mut tomb = live_sp.compact_tombstone_copy();
+                                let key = tomb.lww_key();
+                                let next_ver = existing_versions
+                                    .get(&key)
+                                    .copied()
+                                    .unwrap_or(0)
+                                    .saturating_add(1);
+                                tomb.attributes
+                                    .insert("_version".into(), JsonValue::Int(next_ver as i64));
+                                existing_versions.insert(key, next_ver);
+                                lww_spans.push(tomb);
+                            }
+                        } else {
+                            let mut sp = Span {
+                                trace_id: tid,
+                                span_id: sid,
+                                ..Span::default()
+                            };
+                            if let Some(rt) = raw_tid {
+                                sp.attributes
+                                    .insert("raw_trace_id".into(), JsonValue::String(rt));
+                            }
+                            if let Some(rs) = raw_sid {
+                                sp.attributes
+                                    .insert("raw_span_id".into(), JsonValue::String(rs));
+                            }
+                            if !tenant_id.is_empty() && tenant_id != "default" {
+                                sp.attributes
+                                    .insert("tenant_id".into(), JsonValue::String(tenant_id.to_string()));
+                            }
+                            let key = sp.lww_key();
+                            let next_ver = existing_versions
+                                .get(&key)
+                                .copied()
+                                .unwrap_or(0)
+                                .saturating_add(1);
+                            sp.attributes.insert("is_deleted".into(), JsonValue::Bool(true));
+                            sp.attributes
+                                .insert("_version".into(), JsonValue::Int(next_ver as i64));
+                            existing_versions.insert(key, next_ver);
+                            lww_spans.push(sp);
+                        }
+                    }
+                }
+            }
+            if !lww_spans.is_empty() {
+                let _ = self.ingest_spans_lww_inner(lww_spans, &[], SpanWriteSource::Versioned)?;
+            }
+            if !applied.upserted_evals.is_empty() {
+                self.put_scores(applied.upserted_evals)?;
+            }
+            for (tbl, rows) in applied.appended_table_rows {
+                if !rows.is_empty() && self.custom_tables().resolve_table_name(&tbl).is_some() {
+                    let _ = self.insert_into_table(&tbl, rows)?;
+                }
+            }
+            self.bump_data_generation();
+        }
+        Ok(rep)
     }
 
     /// Drop branch `name` within `tenant_id`, releasing immutable segment GC pins.
@@ -36779,7 +38398,9 @@ impl TrajectDb {
     }
 
     fn stmt_bypasses_query_cache(&self, stmt: &crate::query::ast::Statement) -> bool {
-        if stmt_uses_time_travel_or_external_table(stmt, &self.external_tables) {
+        if stmt_uses_branch(stmt)
+            || stmt_uses_time_travel_or_external_table(stmt, &self.external_tables)
+        {
             return true;
         }
         let lake_cat = self.external_lake_catalog.read().ok().map(|g| Arc::clone(&*g));
@@ -36953,6 +38574,40 @@ pub(crate) fn is_pure_select_stmt(stmt: &crate::query::ast::Statement) -> bool {
         crate::query::ast::Statement::SetOp { left, right, .. } => {
             is_pure_select_stmt(left) && is_pure_select_stmt(right)
         }
+        _ => false,
+    }
+}
+
+fn select_uses_branch(sel: &crate::query::ast::SelectStmt) -> bool {
+    if sel.branch.is_some() {
+        return true;
+    }
+    for cte in &sel.ctes {
+        if select_uses_branch(&cte.query) {
+            return true;
+        }
+    }
+    if let crate::query::ast::TableRef::Subquery(sub) = &sel.from
+        && select_uses_branch(sub)
+    {
+        return true;
+    }
+    for (_, rhs) in &sel.set_ops {
+        if select_uses_branch(rhs) {
+            return true;
+        }
+    }
+    false
+}
+
+fn stmt_uses_branch(stmt: &crate::query::ast::Statement) -> bool {
+    use crate::query::ast::Statement;
+    match stmt {
+        Statement::Select(sel) => select_uses_branch(sel),
+        Statement::SetOp { left, right, .. } => stmt_uses_branch(left) || stmt_uses_branch(right),
+        Statement::Explain(inner)
+        | Statement::ExplainAnalyze(inner)
+        | Statement::ExplainEstimate(inner) => stmt_uses_branch(inner),
         _ => false,
     }
 }

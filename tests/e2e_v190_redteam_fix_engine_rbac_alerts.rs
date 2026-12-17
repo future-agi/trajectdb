@@ -1626,7 +1626,8 @@ fn test_rt2_07_rt2_08_cow_branch_pin_retention_delete_and_lww_dedup() {
         tape_after_secs: Some(3),
         expire_after_secs: Some(4),
         keep_eval_scores_forever: false,
-        created_ns: now_unix_nanos(),
+        rules: Vec::new(),
+            created_ns: now_unix_nanos(),
     })
     .unwrap();
     db.apply_retention(None, None, Some(now_unix_nanos()))

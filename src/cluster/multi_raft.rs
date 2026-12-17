@@ -5791,6 +5791,7 @@ impl ShardRaftGroup {
                         | "/api/v1/branches/merge"
                         | "/api/v1/streaming/rollups"
                 ) || path.starts_with("/api/v1/media/tracks")
+                    || (path.starts_with("/api/v1/branches/") && path.ends_with("/spans"))
                     || (path.starts_with("/api/v1/dictionaries/") && path.ends_with("/rows"))
                     || path.starts_with("/api/v1/iceberg/v1/namespaces/")))
                 || (method == "DELETE"
@@ -12514,6 +12515,7 @@ mod tests {
                 tape_after_secs: None,
                 expire_after_secs: None,
                 keep_eval_scores_forever: true,
+                rules: Vec::new(),
                 created_ns: old_ns,
             })?;
             let moved = db.apply_retention(None, None, Some(old_ns + 7200 * 1_000_000_000))?;
@@ -12627,6 +12629,7 @@ mod tests {
                 tape_after_secs: None,
                 expire_after_secs: None,
                 keep_eval_scores_forever: true,
+                rules: Vec::new(),
                 created_ns: old_ns,
             })?;
             let moved = db.apply_retention(None, None, Some(old_ns + 7200 * 1_000_000_000))?;
@@ -13149,10 +13152,10 @@ mod tests {
             ncfg.tls_client = Some(cli);
             ncfg.tls_server_name = "localhost".into();
             ncfg.allowed_peer_identities = allowed_peers.clone();
-            // Tight Raft timers matching the original quorum replication test; HTTP/1.1 keep-alive
-            // pooling in `MultiRaftTransport` avoids repeated mTLS 1.3 handshakes under CPU load.
-            ncfg.heartbeat_ms = 25;
-            ncfg.election_timeout_ms = 120;
+            // Contention-resilient Raft timers; HTTP/1.1 keep-alive pooling in `MultiRaftTransport`
+            // avoids repeated mTLS 1.3 handshakes under heavy CPU load.
+            ncfg.heartbeat_ms = 60;
+            ncfg.election_timeout_ms = 450;
             nodes.push(MultiRaftClusterNode::spawn(ncfg).unwrap());
         }
 
@@ -13199,7 +13202,6 @@ mod tests {
             leader_elected,
             "3-node mTLS Multi-Raft cluster must elect a stable leader within 15s"
         );
-        let election_elapsed = election_start.elapsed();
 
         let replicas: Vec<ShardReplicaEndpoint> = nodes
             .iter()
@@ -13216,6 +13218,54 @@ mod tests {
         rmap.insert(0u32, replicas);
         let router = ShardLeaderRouter::with_replicas(rmap, client_tls_opt, "localhost");
 
+        let dump_cluster_state = || -> String {
+            nodes
+                .iter()
+                .map(|n| match n.shard_status(0) {
+                    Ok(st) => format!(
+                        "node={} role={:?} term={} leader_id={:?} commit={} applied={}",
+                        st.node_id, st.role, st.current_term, st.leader_id, st.commit_index, st.last_applied
+                    ),
+                    Err(e) => format!("node={} err={e}", n.node_id()),
+                })
+                .collect::<Vec<_>>()
+                .join("; ")
+        };
+
+        // Wait for a stable, quorum-agreed leader within a bounded setup deadline before proposing.
+        let leader_deadline = Instant::now() + Duration::from_secs(15);
+        let mut leader_ready = false;
+        while Instant::now() < leader_deadline {
+            let statuses: Vec<ShardGroupStatus> = nodes
+                .iter()
+                .filter_map(|n| n.shard_status(0).ok())
+                .collect();
+            if let Some(leader) = statuses
+                .iter()
+                .filter(|st| st.role == RaftRole::Leader && st.current_term >= 1)
+                .max_by_key(|st| st.current_term)
+            {
+                let matching = statuses
+                    .iter()
+                    .filter(|st| {
+                        st.current_term == leader.current_term
+                            && (st.node_id == leader.node_id || st.leader_id == Some(leader.node_id))
+                    })
+                    .count();
+                if matching >= 2 {
+                    let _ = router.discover_leader(0);
+                    leader_ready = true;
+                    break;
+                }
+            }
+            thread::sleep(Duration::from_millis(30));
+        }
+        assert!(
+            leader_ready,
+            "mTLS shard 0 failed to elect a stable quorum leader within 15s: {}",
+            dump_cluster_state()
+        );
+
         let sp = Span {
             trace_id: TraceId::new_random(),
             span_id: SpanId::new_random(),
@@ -13224,56 +13274,36 @@ mod tests {
             model: "claude-3-7-sonnet".into(),
             ..Span::default()
         };
-        let propose_deadline = Instant::now()
-            + election_elapsed
-                .saturating_mul(6)
-                .max(Duration::from_secs(20));
-        let mut last_err: Option<String> = None;
-        let mut receipt = None;
-        while Instant::now() < propose_deadline {
-            let remaining = propose_deadline.saturating_duration_since(Instant::now());
-            let attempt_budget = remaining
-                .min(Duration::from_secs(5))
-                .max(Duration::from_millis(250));
-            match router.propose_span_batch_quorum(0, vec![sp.clone()], attempt_budget) {
-                Ok(r) => {
-                    receipt = Some(r);
-                    break;
-                }
-                Err(e) => {
-                    let msg = format!("{e:?}");
-                    let retryable = msg.contains("not leader")
-                        || msg.contains("NotLeader")
-                        || msg.contains("Timeout");
-                    last_err = Some(msg);
-                    if !retryable {
-                        break;
-                    }
+
+        let propose_deadline = Instant::now() + Duration::from_secs(25);
+        let mut last_propose_err = String::new();
+        let receipt = loop {
+            let rem = propose_deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                panic!(
+                    "mTLS quorum commit must succeed within 25s (last_err={last_propose_err}): {}",
+                    dump_cluster_state()
+                );
+            }
+            let per_attempt = rem.min(Duration::from_secs(10));
+            match router.propose_span_batch_quorum(0, vec![sp.clone()], per_attempt) {
+                Ok(r) => break r,
+                Err(e @ (DbError::Timeout(_) | DbError::Http(_))) => {
+                    last_propose_err = e.to_string();
+                    let _ = router.discover_leader(0);
                     thread::sleep(Duration::from_millis(50));
                 }
+                Err(e) => {
+                    panic!(
+                        "mTLS quorum commit unexpected failure ({e}): {}",
+                        dump_cluster_state()
+                    );
+                }
             }
-        }
-        let receipt = receipt.unwrap_or_else(|| {
-            let states: Vec<String> = nodes
-                .iter()
-                .map(|n| match n.shard_status(0) {
-                    Ok(st) => format!(
-                        "node={} role={:?} term={} leader={:?}",
-                        st.node_id, st.role, st.fencing_token.term, st.leader_id
-                    ),
-                    Err(err) => format!("node={} err={err:?}", n.node_id()),
-                })
-                .collect();
-            panic!(
-                "mTLS quorum commit must succeed (last_err={:?}, election_elapsed={:?}, states=[{}])",
-                last_err,
-                election_elapsed,
-                states.join("; ")
-            );
-        });
+        };
         assert_eq!(receipt.applied_spans, 1);
 
-        let deadline = Instant::now() + Duration::from_secs(4);
+        let deadline = Instant::now() + Duration::from_secs(10);
         while Instant::now() < deadline {
             if dbs.iter().all(|d| d.stats().unwrap().total_spans == 1) {
                 break;

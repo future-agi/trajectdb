@@ -3042,17 +3042,41 @@ pub fn select_mixed_segments_for_cycle_with_pin_check<F>(
 where
     F: Fn(u64) -> bool,
 {
-    let mut mixed: Vec<Arc<ColumnarSegment>> = segments
-        .iter()
-        .filter(|s| !is_pinned(s.zonemap.segment_id) && is_mixed_tenant_segment(s))
-        .cloned()
-        .collect();
-    if mixed.len() < config.min_mixed_segments.max(1) {
-        return Vec::new();
+    select_mixed_segments_for_cycle_with_pin_check_and_barriers(segments, config, is_pinned, &[])
+}
+
+pub(crate) fn select_mixed_segments_for_cycle_with_pin_check_and_barriers<F>(
+    segments: &[Arc<ColumnarSegment>],
+    config: &AutoTenantCompactorConfig,
+    is_pinned: F,
+    watermark_barriers: &[u64],
+) -> Vec<Arc<ColumnarSegment>>
+where
+    F: Fn(u64) -> bool,
+{
+    let min_req = config.min_mixed_segments.max(1);
+    let mut by_bucket: std::collections::BTreeMap<usize, Vec<Arc<ColumnarSegment>>> =
+        std::collections::BTreeMap::new();
+    for s in segments {
+        if !is_pinned(s.zonemap.segment_id)
+            && is_mixed_tenant_segment(s)
+            && let Some(bucket) = crate::storage::columnar_seg::segment_watermark_bucket(
+                s.zonemap.min_lsn,
+                s.zonemap.max_lsn,
+                watermark_barriers,
+            )
+        {
+            by_bucket.entry(bucket).or_default().push(s.clone());
     }
+    }
+    for (_, mut mixed) in by_bucket {
+        if mixed.len() >= min_req {
     mixed.sort_by_key(|s| s.zonemap.segment_id);
     mixed.truncate(config.max_segments_per_cycle.max(1));
-    mixed
+            return mixed;
+        }
+    }
+    Vec::new()
 }
 
 /// Bounded-memory local compaction of unpinned hot `.tseg` segments that guarantees ZERO segments
@@ -3065,6 +3089,18 @@ pub fn compact_local_unpinned_segments<F>(
 where
     F: Fn(u64) -> bool,
 {
+    compact_local_unpinned_segments_with_barriers(columnar, merkle_handle, is_pinned, &[])
+}
+
+pub(crate) fn compact_local_unpinned_segments_with_barriers<F>(
+    columnar: &mut ColumnarStore,
+    merkle_handle: Option<&crate::storage::merkle_dag::MerkleReadHandle>,
+    is_pinned: F,
+    watermark_barriers: &[u64],
+) -> Result<usize>
+where
+    F: Fn(u64) -> bool,
+{
     const MAX_SPANS_PER_COMPACTED_SEG: usize = 131_072;
     const MAX_SPANS_PER_COMPACTION_BATCH: usize = 262_144;
     const MAX_DISK_BYTES_PER_COMPACTED_SEG: u64 = 96 * 1024 * 1024;
@@ -3072,22 +3108,28 @@ where
     let snapshot = columnar.snapshot_segments();
     let total_segments_before = snapshot.len();
     let has_pending_cold = columnar.has_pending_cold();
-    let small_hot_indices: Vec<usize> = snapshot
-        .iter()
-        .enumerate()
-        .filter(|(_, s)| {
-            !s.is_cold_remote()
+    let mut by_bucket: std::collections::BTreeMap<usize, Vec<usize>> =
+        std::collections::BTreeMap::new();
+    for (idx, s) in snapshot.iter().enumerate() {
+        if !s.is_cold_remote()
                 && !is_pinned(s.zonemap.segment_id)
                 && (s.zonemap.row_count as usize) < MAX_SPANS_PER_COMPACTED_SEG
                 && s.file_size_bytes < MAX_DISK_BYTES_PER_COMPACTED_SEG
-        })
-        .map(|(idx, _)| idx)
-        .collect();
-    if small_hot_indices.len() <= 1 {
+            && let Some(bucket) = crate::storage::columnar_seg::segment_watermark_bucket(
+                s.zonemap.min_lsn,
+                s.zonemap.max_lsn,
+                watermark_barriers,
+            )
+        {
+            by_bucket.entry(bucket).or_default().push(idx);
+        }
+    }
+    if by_bucket.values().all(|v| v.len() <= 1) {
         return Ok(0);
     }
 
     let mut batches: Vec<Vec<usize>> = Vec::new();
+    for (_, small_hot_indices) in by_bucket {
     let mut curr_batch: Vec<usize> = Vec::new();
     let mut curr_rows = 0usize;
     let mut curr_bytes = 0u64;
@@ -3108,6 +3150,7 @@ where
     }
     if !curr_batch.is_empty() {
         batches.push(curr_batch);
+    }
     }
     let active_batches: Vec<Vec<usize>> = batches.into_iter().filter(|b| b.len() >= 2).collect();
     if active_batches.is_empty() {
@@ -3266,17 +3309,54 @@ pub fn compact_local_tenant_partitioned_unpinned<F>(
 where
     F: Fn(u64) -> bool,
 {
+    compact_local_tenant_partitioned_unpinned_with_barriers(
+        columnar,
+        merkle_handle,
+        target_rows,
+        is_pinned,
+        &[],
+    )
+}
+
+pub(crate) fn compact_local_tenant_partitioned_unpinned_with_barriers<F>(
+    columnar: &mut ColumnarStore,
+    merkle_handle: Option<&crate::storage::merkle_dag::MerkleReadHandle>,
+    target_rows: usize,
+    is_pinned: F,
+    watermark_barriers: &[u64],
+) -> Result<usize>
+where
+    F: Fn(u64) -> bool,
+{
     let snapshot = columnar.snapshot_segments();
     // Detached pending cold segments may hold older versions of keys tombstoned locally;
     // inflate `total_segs` so `build_tenant_repack_offlock` keeps `retain_tombstones == true`.
     let total_segs = snapshot.len() + usize::from(columnar.has_pending_cold());
-    let mut unpinned: Vec<Arc<ColumnarSegment>> = snapshot
-        .iter()
-        .filter(|s| !s.is_cold_remote() && !is_pinned(s.zonemap.segment_id))
-        .cloned()
-        .collect();
+    let mut by_bucket: std::collections::BTreeMap<usize, Vec<Arc<ColumnarSegment>>> =
+        std::collections::BTreeMap::new();
+    for s in &snapshot {
+        if !s.is_cold_remote()
+            && !is_pinned(s.zonemap.segment_id)
+            && let Some(bucket) = crate::storage::columnar_seg::segment_watermark_bucket(
+                s.zonemap.min_lsn,
+                s.zonemap.max_lsn,
+                watermark_barriers,
+            )
+        {
+            by_bucket.entry(bucket).or_default().push(s.clone());
+        }
+    }
+    drop(snapshot);
+    let mut total_repacked = 0usize;
+    let force_keep_tombstones = by_bucket.len() > 1 || watermark_barriers.iter().any(|&w| w > 0);
+    let total_arg = if force_keep_tombstones {
+        usize::MAX
+    } else {
+        total_segs
+    };
+    for (_, mut unpinned) in by_bucket {
     if unpinned.is_empty() {
-        return Ok(0);
+            continue;
     }
     unpinned.sort_by_key(|s| s.zonemap.segment_id);
     let cfg = AutoTenantCompactorConfig::default()
@@ -3287,7 +3367,7 @@ where
     let key_ring = columnar.key_ring_clone();
     let Some(plan) = build_tenant_repack_offlock(
         &unpinned,
-        total_segs,
+            total_arg,
         &out_dir,
         &cfg,
         key_ring,
@@ -3295,16 +3375,15 @@ where
         || Ok(columnar.reserve_offlock_flush_slot()),
     )?
     else {
-        return Ok(0);
+            continue;
     };
     let in_cnt = plan.replaced_segments.len();
     drop(unpinned);
-    drop(snapshot);
-    if plan.commit_to_columnar_store_with_pin_check(columnar, is_pinned)? {
-        Ok(in_cnt)
-    } else {
-        Ok(0)
+        if plan.commit_to_columnar_store_with_pin_check(columnar, &is_pinned)? {
+            total_repacked = total_repacked.saturating_add(in_cnt);
     }
+    }
+    Ok(total_repacked)
 }
 
 fn fill_tenant_attr_column(
