@@ -42,7 +42,7 @@ fn decoded(_rows: usize) {
 impl Sources {
     pub fn capture(db: &DbInner) -> Self {
         let mut segments = db.columnar.snapshot_segments();
-        let lww = db.lww_read_dedup_needed.load(Ordering::Acquire) || !db.lww_tombstones.is_empty();
+        let lww = db.lww_read_dedup_needed.load(Ordering::Acquire) || db.has_active_lww_tombstones();
         if lww {
             segments.sort_by_key(|s| s.zonemap.segment_id);
         }
@@ -60,7 +60,7 @@ impl Sources {
             dim: db.config.vector_dim,
             profile: db.config.compression_profile,
             collect_exclusions: db.indexes.read().is_ok_and(|idx| idx.ivf_vector.is_some()),
-            tombstones: db.lww_tombstones.snapshot(),
+            tombstones: db.active_lww_tombstone_snapshot(),
         }
     }
 

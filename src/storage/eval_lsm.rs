@@ -2965,7 +2965,10 @@ impl EvalLsmStore {
                     found
                 };
                 if let Some(tid) = tid_opt {
-                    let sid = synth("chunk", &format!("{track_id}:{chunk_idx}"));
+                    let sid = match chunk_idx.parse::<u32>() {
+                        Ok(idx) => synth("chunk", &format!("{track_id}:{idx}")),
+                        Err(_) => synth("chunk", &format!("{track_id}:{chunk_idx}")),
+                    };
                     out.push((tid, sid));
                 }
             }

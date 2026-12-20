@@ -6036,6 +6036,7 @@ impl ShardRaftGroup {
                 raft_node.last_log_index() == 0 && raft_node.snapshot_index == 0,
             )?,
         };
+        cfg.db.set_multi_raft_apply_level(active_apply_level)?;
 
         let fencing_guard = Arc::new(FencingGuard::open(Some(
             persist_dir.join("fencing_guard.json"),

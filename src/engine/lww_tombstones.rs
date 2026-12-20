@@ -8,7 +8,9 @@
 //! segment `flushed_lsn` and before pruning the WAL, and `TrajectDb::open` replays any
 //! retained WAL frames above the persisted `last_mutation_lsn` so tombstones survive
 //! restarts, flushes, failed checkpoints, and `VACUUM`. In `stateless_s3` mode, this store
-//! runs in memory only (stateless pods rely on S3 micro-segments for persistence).
+//! runs in memory only (stateless pods rely on S3 micro-segments for persistence). On Multi-Raft
+//! shards operating below [`crate::cluster::apply_level::LEVEL_DURABLE_LWW_TOMBSTONES`], replicas
+//! use the bounded in-memory legacy tombstone map instead to preserve level-1 apply parity.
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -483,6 +485,23 @@ pub struct LwwTombstoneSnapshot {
 }
 
 impl LwwTombstoneSnapshot {
+    pub fn from_legacy_map(map: &HashMap<SpanLwwKey, u64>) -> Self {
+        let mut hot = HashMap::with_capacity(map.len());
+        for (k, &version) in map {
+            hot.insert(
+                encode_lww_key(k),
+                LwwTombstoneRecord {
+                    version,
+                    active: true,
+                },
+            );
+        }
+        Self {
+            hot,
+            runs: Vec::new(),
+        }
+    }
+
     pub fn is_empty(&self) -> bool {
         if !self.runs.is_empty() {
             return false;

@@ -29457,9 +29457,7 @@ fn execute_select_leaf_inner(
         let eff_lww_read_dedup = g
             .lww_read_dedup_needed
             .load(std::sync::atomic::Ordering::Acquire);
-        let use_durable_lww_tombs = crate::cluster::apply_level::apply_semantics_at_least(
-            crate::cluster::apply_level::LEVEL_DURABLE_LWW_TOMBSTONES,
-        );
+        let use_durable_lww_tombs = g.use_durable_lww_tombstones();
         let fast_has_lww_tombs =
             use_durable_lww_tombs && eff_lww_read_dedup && !g.lww_tombstones.is_empty();
         let fast_lww_tombs = if fast_has_lww_tombs {
@@ -30264,9 +30262,7 @@ fn execute_select_leaf_inner(
                 let eff_lww_read_dedup = g
                     .lww_read_dedup_needed
                     .load(std::sync::atomic::Ordering::Acquire);
-                let use_durable_lww_tombs = crate::cluster::apply_level::apply_semantics_at_least(
-                    crate::cluster::apply_level::LEVEL_DURABLE_LWW_TOMBSTONES,
-                );
+                let use_durable_lww_tombs = g.use_durable_lww_tombstones();
                 let has_lww_tombs =
                     use_durable_lww_tombs && eff_lww_read_dedup && !g.lww_tombstones.is_empty();
                 let lww_tombs_snap = if has_lww_tombs {

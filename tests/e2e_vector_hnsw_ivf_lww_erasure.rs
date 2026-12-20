@@ -1025,90 +1025,218 @@ fn wait_for_auto_flush(db: &TrajectDb) {
 
 #[test]
 fn lww_tombstone_survives_failed_checkpoint_after_flush_and_reopen() {
-    let live_tmp = TempDirGuard::new("lww_ckpt_fail_live");
-    let copy_tmp = TempDirGuard::new("lww_ckpt_fail_copy");
-
-    let open_at = |p: &Path| {
+    let open_at = |p: &Path, flush_rows: usize| {
         let mut cfg = DbConfig::new(p);
         cfg.vector_dim = 4;
         cfg.auto_sketch_embeddings = false;
         cfg.async_secondary_indexing = false;
+        cfg.span_memtable_flush_rows = flush_rows;
         TrajectDb::open(cfg).unwrap()
     };
 
-    let tid = TraceId::new_random();
-    let sid = SpanId::new_random();
-    let sid_hex = sid.to_hex();
-
+    // Leg 1: Explicit `flush()` with a non-empty memtable (`K2 v1` after `K v2_del`).
+    // Checkpoint must fail before committing `K2`, keeping both the WAL frames and the v2 fence.
     {
-        let db = open_at(live_tmp.path());
-        db.ingest_spans_lww(vec![mk_span(
-            tid,
-            sid,
-            "u1",
-            "v1",
-            Some(vec![1.0, 0.0, 0.0, 0.0]),
-            1_000,
-            Some(1),
-            None,
-        )])
-        .unwrap();
-        db.flush().unwrap();
+        let live_tmp = TempDirGuard::new("lww_ckpt_fail_explicit_live");
+        let copy_tmp = TempDirGuard::new("lww_ckpt_fail_explicit_copy");
 
-        db.ingest_spans_lww(vec![mk_span(
-            tid,
-            sid,
-            "u1",
-            "v2_del",
-            None,
-            2_000,
-            Some(2),
-            Some(1),
-        )])
-        .unwrap();
+        let tid = TraceId::new_random();
+        let sid = SpanId::new_random();
+        let sid_hex = sid.to_hex();
+        let tid2 = TraceId::new_random();
+        let sid2 = SpanId::new_random();
+        let sid2_hex = sid2.to_hex();
 
-        // Force tombstone checkpoint failure by occupying `lww_tombstones` with a regular file.
-        let tomb_path = live_tmp.path().join("lww_tombstones");
-        let _ = fs::remove_dir_all(&tomb_path);
-        fs::write(&tomb_path, b"block").unwrap();
+        {
+            let db = open_at(live_tmp.path(), 10_000);
+            db.ingest_spans_lww(vec![mk_span(
+                tid,
+                sid,
+                "u1",
+                "v1",
+                Some(vec![1.0, 0.0, 0.0, 0.0]),
+                1_000,
+                Some(1),
+                None,
+            )])
+            .unwrap();
+            db.flush().unwrap();
 
-        assert!(
-            db.flush().is_err(),
-            "explicit flush must fail when lww_tombstones checkpoint cannot write"
+            db.ingest_spans_lww(vec![mk_span(
+                tid,
+                sid,
+                "u1",
+                "v2_del",
+                None,
+                2_000,
+                Some(2),
+                Some(1),
+            )])
+            .unwrap();
+            // Insert a subsequent live span so the memtable is non-empty when `flush()` runs.
+            db.ingest_spans_lww(vec![mk_span(
+                tid2,
+                sid2,
+                "u2",
+                "k2_v1",
+                Some(vec![0.0, 1.0, 0.0, 0.0]),
+                2_500,
+                Some(1),
+                None,
+            )])
+            .unwrap();
+
+            // Force tombstone checkpoint failure by occupying `lww_tombstones` with a regular file.
+            let tomb_path = live_tmp.path().join("lww_tombstones");
+            let _ = fs::remove_dir_all(&tomb_path);
+            fs::write(&tomb_path, b"block").unwrap();
+
+            assert!(
+                db.flush().is_err(),
+                "explicit flush must fail when lww_tombstones checkpoint cannot write"
+            );
+            copy_dir_recursive(live_tmp.path(), copy_tmp.path());
+        }
+
+        // Remove blocker and reopen: both `K2 v1` and the `K v2` tombstone fence must survive.
+        let _ = fs::remove_file(copy_tmp.path().join("lww_tombstones"));
+        let db2 = open_at(copy_tmp.path(), 10_000);
+        let sql_k2 = db2
+            .query(&format!("SELECT span_id FROM spans WHERE span_id = '{sid2_hex}'"))
+            .unwrap();
+        assert_eq!(sql_k2.rows.len(), 1, "K2 v1 must survive failed tombstone checkpoint");
+        let applied = db2
+            .ingest_spans_lww(vec![mk_span(
+                tid,
+                sid,
+                "u1",
+                "v1_stale",
+                Some(vec![1.0, 0.0, 0.0, 0.0]),
+                3_000,
+                Some(1),
+                None,
+            )])
+            .unwrap();
+        assert_eq!(
+            applied, 0,
+            "stale LWW v1 must be rejected after failed explicit checkpoint + reopen"
         );
-        copy_dir_recursive(live_tmp.path(), copy_tmp.path());
+        let sql = db2
+            .query(&format!("SELECT span_id FROM spans WHERE span_id = '{sid_hex}'"))
+            .unwrap();
+        assert!(sql.rows.is_empty(), "SQL must return 0 rows for tombstoned span");
+        let (st, txt, j) = post_json(
+            &db2,
+            "/api/v1/vectors/search",
+            r#"{"vector":[1.0,0.0,0.0,0.0],"k":5}"#,
+        );
+        assert_eq!(st, 200, "{txt}");
+        assert!(!hit_span_ids(&j).contains(&sid_hex), "REST search must hide K: {txt}");
     }
 
-    // Remove blocker and reopen: WAL replay must reconstruct the v2 tombstone fence.
-    let _ = fs::remove_file(copy_tmp.path().join("lww_tombstones"));
-    let db2 = open_at(copy_tmp.path());
-    let applied = db2
-        .ingest_spans_lww(vec![mk_span(
-            tid,
-            sid,
-            "u1",
-            "v1_stale",
-            Some(vec![1.0, 0.0, 0.0, 0.0]),
-            3_000,
-            Some(1),
-            None,
-        )])
-        .unwrap();
-    assert_eq!(
-        applied, 0,
-        "stale LWW v1 must be rejected after failed checkpoint + reopen"
-    );
-    let sql = db2
-        .query(&format!("SELECT span_id FROM spans WHERE span_id = '{sid_hex}'"))
-        .unwrap();
-    assert!(sql.rows.is_empty(), "SQL must return 0 rows for tombstoned span");
-    let (st, txt, j) = post_json(
-        &db2,
-        "/api/v1/vectors/search",
-        r#"{"vector":[1.0,0.0,0.0,0.0],"k":5}"#,
-    );
-    assert_eq!(st, 200, "{txt}");
-    assert!(!hit_span_ids(&j).contains(&sid_hex), "REST search must hide K: {txt}");
+    // Leg 2: Background auto-flush with a non-empty memtable (`K2 v1` after `K v2_del`).
+    // Here the background flusher commits `K2`'s segment (advancing `flushed_lsn` strictly past
+    // `K v2_del`) while the tombstone checkpoint fails, keeping the WAL unpruned so reopen
+    // replays flushed WAL frames above `tomb_persisted_lsn` and reconstructs the v2 fence.
+    {
+        let live_tmp = TempDirGuard::new("lww_ckpt_fail_bg_live");
+        let copy_tmp = TempDirGuard::new("lww_ckpt_fail_bg_copy");
+
+        let tid = TraceId::new_random();
+        let sid = SpanId::new_random();
+        let sid_hex = sid.to_hex();
+        let tid2 = TraceId::new_random();
+        let sid2 = SpanId::new_random();
+        let sid2_hex = sid2.to_hex();
+
+        {
+            let db = open_at(live_tmp.path(), 1);
+            db.ingest_spans_lww(vec![mk_span(
+                tid,
+                sid,
+                "u1",
+                "v1",
+                Some(vec![1.0, 0.0, 0.0, 0.0]),
+                1_000,
+                Some(1),
+                None,
+            )])
+            .unwrap();
+            wait_for_auto_flush(&db);
+            let segs_after_v1 = db.stats().unwrap().columnar_segments;
+            assert!(segs_after_v1 >= 1, "v1 must flush to a segment");
+
+            db.ingest_spans_lww(vec![mk_span(
+                tid,
+                sid,
+                "u1",
+                "v2_del",
+                None,
+                2_000,
+                Some(2),
+                Some(1),
+            )])
+            .unwrap();
+
+            // Block tombstone checkpoint before triggering the background flush for `K2 v1`.
+            let tomb_path = live_tmp.path().join("lww_tombstones");
+            let _ = fs::remove_dir_all(&tomb_path);
+            fs::write(&tomb_path, b"block").unwrap();
+
+            db.ingest_spans_lww(vec![mk_span(
+                tid2,
+                sid2,
+                "u2",
+                "k2_v1",
+                Some(vec![0.0, 1.0, 0.0, 0.0]),
+                2_500,
+                Some(1),
+                None,
+            )])
+            .unwrap();
+            wait_for_auto_flush(&db);
+            let segs_after_k2 = db.stats().unwrap().columnar_segments;
+            assert!(
+                segs_after_k2 > segs_after_v1,
+                "background auto-flush must commit K2 segment past v2_del LSN (before={segs_after_v1}, after={segs_after_k2})"
+            );
+            copy_dir_recursive(live_tmp.path(), copy_tmp.path());
+        }
+
+        let _ = fs::remove_file(copy_tmp.path().join("lww_tombstones"));
+        let db2 = open_at(copy_tmp.path(), 10_000);
+        let sql_k2 = db2
+            .query(&format!("SELECT span_id FROM spans WHERE span_id = '{sid2_hex}'"))
+            .unwrap();
+        assert_eq!(sql_k2.rows.len(), 1, "flushed K2 v1 must be readable after reopen");
+        let applied = db2
+            .ingest_spans_lww(vec![mk_span(
+                tid,
+                sid,
+                "u1",
+                "v1_stale",
+                Some(vec![1.0, 0.0, 0.0, 0.0]),
+                3_000,
+                Some(1),
+                None,
+            )])
+            .unwrap();
+        assert_eq!(
+            applied, 0,
+            "stale LWW v1 must be rejected after bg flush past v2_del LSN with failed checkpoint + reopen"
+        );
+        let sql = db2
+            .query(&format!("SELECT span_id FROM spans WHERE span_id = '{sid_hex}'"))
+            .unwrap();
+        assert!(sql.rows.is_empty(), "SQL must return 0 rows for tombstoned span");
+        let (st, txt, j) = post_json(
+            &db2,
+            "/api/v1/vectors/search",
+            r#"{"vector":[1.0,0.0,0.0,0.0],"k":5}"#,
+        );
+        assert_eq!(st, 200, "{txt}");
+        assert!(!hit_span_ids(&j).contains(&sid_hex), "REST search must hide K: {txt}");
+    }
 }
 
 #[test]
@@ -1436,11 +1564,13 @@ fn purge_trace_and_delete_user_with_ivf_attached_mask_without_sync_rebuild() {
             (victim_trace, "other")
         } else if i < 200 {
             (TraceId::new_random(), "victim_user")
+        } else if i < 300 {
+            (TraceId::new_random(), "sql_victim_user")
         } else {
             (TraceId::new_random(), "live_user")
         };
         let sid = SpanId::new_random();
-        if i < 200 {
+        if i < 300 {
             victim_sids.push(sid.to_hex());
         }
         spans.push(mk_span(
@@ -1503,6 +1633,8 @@ fn purge_trace_and_delete_user_with_ivf_attached_mask_without_sync_rebuild() {
 
     db.purge_trace(&victim_trace).unwrap();
     db.delete_user_data("victim_user").unwrap();
+    db.query("DELETE FROM spans WHERE user_id = 'sql_victim_user'")
+        .unwrap();
     stop.store(true, Ordering::Release);
     let max_wait = writer.join().unwrap();
     assert!(
@@ -1512,13 +1644,18 @@ fn purge_trace_and_delete_user_with_ivf_attached_mask_without_sync_rebuild() {
 
     let (st_sum, txt_sum, sum_j) = get_json(&db, "/api/v1/vectors/summary");
     assert_eq!(st_sum, 200, "{txt_sum}");
-    // `summary().masked_vectors` / `deleted_count()` counts `deleted_ids` (`delete_user_data` masks
-    // 100 span IDs), while `purge_trace` masks the other 100 via `deleted_traces`. Both sets are
-    // verified absent from IVF search immediately below.
+    // Off-lock local IVF compaction physically removes all 300 erased vectors across PURGE TRACE,
+    // DELETE USER, and SQL DELETE FROM spans without blocking concurrent ingest on the engine
+    // write lock, leaving 3,700 live vectors and 0 masked immediately (before VACUUM).
+    assert_eq!(
+        sum_j.get("total_vectors").and_then(|v| v.as_i64()),
+        Some(3_700),
+        "local IVF must be compacted off-lock to 3,700 surviving vectors: {txt_sum}"
+    );
     assert_eq!(
         sum_j.get("masked_vectors").and_then(|v| v.as_i64()),
-        Some(100),
-        "erased user vectors must be masked immediately in memory: {txt_sum}"
+        Some(0),
+        "local IVF must have 0 masked vectors after off-lock compaction: {txt_sum}"
     );
     let mut q = [0.0f32; 32];
     q[0] = 1.0;
@@ -1876,4 +2013,358 @@ fn hnsw_rabitq_40k_dim128_recall_under_deletes_and_reembeds() {
             );
         }
     }
+}
+
+#[test]
+fn tiv2_without_tv01_stale_centroids_marker_error_is_surfaced() {
+    let tmp = TempDirGuard::new("tiv2_stale_marker_err");
+    let open_at = |p: &Path| {
+        let mut cfg = DbConfig::new(p);
+        cfg.vector_dim = 16;
+        cfg.auto_sketch_embeddings = false;
+        cfg.async_secondary_indexing = false;
+        TrajectDb::open(cfg).unwrap()
+    };
+
+    let alice_vec: Vec<f32> = (0..16).map(|i| if i == 0 { 0.8 } else { 0.05 }).collect();
+    let bob_vec: Vec<f32> = (0..16).map(|i| if i == 1 { 0.8 } else { 0.05 }).collect();
+
+    {
+        let db = open_at(tmp.path());
+        let mut spans = Vec::new();
+        let mut items = Vec::new();
+        for i in 0..8usize {
+            let tid_a = TraceId::new_random();
+            let sid_a = SpanId::new_random();
+            spans.push(mk_span(
+                tid_a,
+                sid_a,
+                "alice",
+                "a",
+                Some(alice_vec.clone()),
+                1_000 + i as u64,
+                None,
+                None,
+            ));
+            items.push(IvfVectorItem {
+                trace_id: tid_a,
+                span_id: sid_a,
+                tenant_id: String::new(),
+                vector: alice_vec.clone(),
+            });
+            let tid_b = TraceId::new_random();
+            let sid_b = SpanId::new_random();
+            spans.push(mk_span(
+                tid_b,
+                sid_b,
+                "bob",
+                "b",
+                Some(bob_vec.clone()),
+                2_000 + i as u64,
+                None,
+                None,
+            ));
+            items.push(IvfVectorItem {
+                trace_id: tid_b,
+                span_id: sid_b,
+                tenant_id: String::new(),
+                vector: bob_vec.clone(),
+            });
+        }
+        db.ingest_spans(spans).unwrap();
+        db.flush().unwrap();
+        db.build_ivf_vector_index(
+            &items,
+            &IvfBuildConfig {
+                dim: 16,
+                metric: DistanceMetric::Cosine,
+                nlist: 1,
+                store_exact_f32: false,
+                rabitq_bits: IvfQuantBits::Bits4,
+                ..IvfBuildConfig::default()
+            },
+        )
+        .unwrap();
+
+        // Occupy `ivf_centroids_stale.fp` with a directory so persisting the marker fails.
+        let marker_path = tmp.path().join("indexes").join("ivf_centroids_stale.fp");
+        fs::create_dir_all(&marker_path).unwrap();
+
+        let err = db.delete_user_data("alice");
+        assert!(
+            err.is_err(),
+            "compaction must surface an error when ivf_centroids_stale.fp cannot be written"
+        );
+
+        // Remove the blocker directory and run VACUUM: marker must persist cleanly.
+        fs::remove_dir_all(&marker_path).unwrap();
+        db.vacuum().unwrap();
+        assert_eq!(
+            fs::read(&marker_path).unwrap().len(),
+            32,
+            "ivf_centroids_stale.fp must contain the 32-byte .tivf fingerprint"
+        );
+    }
+
+    let db2 = open_at(tmp.path());
+    let (st, txt, j) = get_json(&db2, "/api/v1/vectors/summary");
+    assert_eq!(st, 200, "{txt}");
+    assert_eq!(
+        j.get("needs_rebuild").and_then(|v| v.as_bool()),
+        Some(true),
+        "needs_rebuild must remain true after reopening with persisted marker: {txt}"
+    );
+}
+
+#[test]
+fn multi_raft_level1_preserves_in_memory_lww_tombstone_fence_without_persisting() {
+    use trajectdb::cluster::multi_raft::{MultiRaftCmd, ShardRaftConfig, ShardRaftGroup};
+    use trajectdb::cluster::raft::{AppendEntriesReq, RaftLogEntry};
+
+    let tmp = TempDirGuard::new("mr_lvl1_lww_fence");
+    let db_dir = tmp.path().join("db");
+    let raft_dir = tmp.path().join("raft");
+    let mut cfg = DbConfig::new(&db_dir);
+    cfg.vector_dim = 4;
+    cfg.auto_sketch_embeddings = false;
+    cfg.async_secondary_indexing = false;
+    let db = Arc::new(TrajectDb::open(cfg).unwrap());
+
+    let group = ShardRaftGroup::open(ShardRaftConfig::new(
+        0,
+        1,
+        "127.0.0.1:0",
+        HashMap::from([(2, "127.0.0.1:1".into())]),
+        raft_dir,
+        Arc::clone(&db),
+    ))
+    .unwrap();
+    assert_eq!(group.apply_level(), 1);
+
+    let tid = TraceId::new_random();
+    let sid = SpanId::new_random();
+    let sid_hex = sid.to_hex();
+
+    let v1 = mk_span(
+        tid,
+        sid,
+        "u1",
+        "v1",
+        Some(vec![1.0, 0.0, 0.0, 0.0]),
+        1_000,
+        Some(1),
+        None,
+    );
+    let v2_del = mk_span(tid, sid, "u1", "v2_del", None, 2_000, Some(2), Some(1));
+    let v1_stale = mk_span(
+        tid,
+        sid,
+        "u1",
+        "v1_stale",
+        Some(vec![1.0, 0.0, 0.0, 0.0]),
+        3_000,
+        Some(1),
+        None,
+    );
+
+    // Entry 1: LWW K v1, followed by flush so the memtable is empty.
+    let ae1 = AppendEntriesReq {
+        term: 1,
+        leader_id: 2,
+        prev_log_index: 0,
+        prev_log_term: 0,
+        leader_commit: 1,
+        entries: vec![RaftLogEntry {
+            index: 1,
+            term: 1,
+            command: MultiRaftCmd::from_spans(1, &[v1]).to_bytes(),
+        }],
+    };
+    assert!(group.handle_append_entries(&ae1).unwrap().success);
+    assert_eq!(group.last_applied_index(), 1);
+    db.flush().unwrap();
+
+    // Entry 2: LWW delete K v2 (masks v1 via .tdv; no memtable copy with no pending cold).
+    let ae2 = AppendEntriesReq {
+        term: 1,
+        leader_id: 2,
+        prev_log_index: 1,
+        prev_log_term: 1,
+        leader_commit: 2,
+        entries: vec![RaftLogEntry {
+            index: 2,
+            term: 1,
+            command: MultiRaftCmd::from_spans(1, &[v2_del]).to_bytes(),
+        }],
+    };
+    assert!(group.handle_append_entries(&ae2).unwrap().success);
+    assert_eq!(group.last_applied_index(), 2);
+
+    // Entry 3: stale LWW K v1 must be rejected by the level-1 in-memory tombstone map.
+    let ae3 = AppendEntriesReq {
+        term: 1,
+        leader_id: 2,
+        prev_log_index: 2,
+        prev_log_term: 1,
+        leader_commit: 3,
+        entries: vec![RaftLogEntry {
+            index: 3,
+            term: 1,
+            command: MultiRaftCmd::from_spans(1, &[v1_stale]).to_bytes(),
+        }],
+    };
+    assert!(group.handle_append_entries(&ae3).unwrap().success);
+    assert_eq!(group.last_applied_index(), 3);
+
+    let sql = db
+        .query(&format!("SELECT span_id FROM spans WHERE span_id = '{sid_hex}'"))
+        .unwrap();
+    assert!(
+        sql.rows.is_empty(),
+        "level-1 in-memory LWW fence must reject stale v1 after flush + delete"
+    );
+    assert!(
+        db.get_trace_spans(&tid).unwrap().is_empty(),
+        "get_trace_spans must not return tombstoned K at level 1"
+    );
+    let (st, txt, j) = post_json(
+        &db,
+        "/api/v1/vectors/search",
+        r#"{"vector":[1.0,0.0,0.0,0.0],"k":5}"#,
+    );
+    assert_eq!(st, 200, "{txt}");
+    assert!(!hit_span_ids(&j).contains(&sid_hex), "REST search must hide K: {txt}");
+
+    // Rollup creation at level 1 must still honor the in-memory tombstone map.
+    db.query("CREATE ROLLUP VIEW lvl1_per_min BUCKET 60s GROUP BY model METRICS COUNT")
+        .unwrap();
+    let r = db.query("SELECT * FROM lvl1_per_min").unwrap();
+    assert!(r.rows.is_empty(), "rollup fill must exclude tombstoned K at level 1");
+
+    // Flushing at level 1 must never create the durable `lww_tombstones` directory.
+    db.flush().unwrap();
+    assert!(
+        !db_dir.join("lww_tombstones").exists(),
+        "level-1 replica must not persist durable lww_tombstones on disk"
+    );
+}
+
+#[test]
+fn multi_raft_level1_restart_does_not_diverge_from_running_replica() {
+    use trajectdb::cluster::multi_raft::{MultiRaftCmd, ShardRaftConfig, ShardRaftGroup};
+    use trajectdb::cluster::raft::{AppendEntriesReq, RaftLogEntry};
+
+    let tmp = TempDirGuard::new("mr_lvl1_restart_parity");
+    let open_replica = |name: &str| {
+        let base = tmp.path().join(name);
+        let mut cfg = DbConfig::new(base.join("db"));
+        cfg.vector_dim = 4;
+        cfg.auto_sketch_embeddings = false;
+        cfg.async_secondary_indexing = false;
+        let db = Arc::new(TrajectDb::open(cfg).unwrap());
+        let group = ShardRaftGroup::open(ShardRaftConfig::new(
+            0,
+            1,
+            "127.0.0.1:0",
+            HashMap::from([(2, "127.0.0.1:1".into())]),
+            base.join("raft"),
+            Arc::clone(&db),
+        ))
+        .unwrap();
+        assert_eq!(group.apply_level(), 1);
+        (db, group)
+    };
+
+    let tid = TraceId::new_random();
+    let sid = SpanId::new_random();
+    let sid_hex = sid.to_hex();
+    let v2_del = mk_span(tid, sid, "u1", "v2_del", None, 2_000, Some(2), Some(1));
+    let v1_live = mk_span(
+        tid,
+        sid,
+        "u1",
+        "v1_live",
+        Some(vec![1.0, 0.0, 0.0, 0.0]),
+        3_000,
+        Some(1),
+        None,
+    );
+
+    let ae1 = AppendEntriesReq {
+        term: 1,
+        leader_id: 2,
+        prev_log_index: 0,
+        prev_log_term: 0,
+        leader_commit: 1,
+        entries: vec![RaftLogEntry {
+            index: 1,
+            term: 1,
+            command: MultiRaftCmd::from_spans(1, &[v2_del]).to_bytes(),
+        }],
+    };
+
+    let (db_a, group_a) = open_replica("replica_a");
+    let (db_b, group_b) = open_replica("replica_b");
+
+    assert!(group_a.handle_append_entries(&ae1).unwrap().success);
+    assert!(group_b.handle_append_entries(&ae1).unwrap().success);
+
+    // Restart replica A BEFORE flush (while WAL still retains the level-1 tombstone frame),
+    // then flush both replicas. A level-1 reopen must never populate or checkpoint durable
+    // `lww_tombstones` that would cause client reads to diverge from replica B.
+    drop(group_a);
+    drop(db_a);
+    let (db_a, group_a) = open_replica("replica_a");
+
+    db_a.flush().unwrap();
+    db_b.flush().unwrap();
+    assert!(
+        !tmp.path().join("replica_a/db/lww_tombstones").exists(),
+        "restarted level-1 replica must not create durable lww_tombstones directory"
+    );
+    assert!(
+        !tmp.path().join("replica_b/db/lww_tombstones").exists(),
+        "running level-1 replica must not create durable lww_tombstones directory"
+    );
+
+    // Now apply a plain (non-LWW-reconciled) v1 span on both replicas; neither replica filters
+    // SQL or HNSW by durable tombstones at level 1, so both must return identical results
+    // regardless of replica A's earlier restart.
+    db_a.ingest_spans(vec![v1_live.clone()]).unwrap();
+    db_b.ingest_spans(vec![v1_live]).unwrap();
+
+    let sql_a = db_a
+        .query(&format!("SELECT span_id FROM spans WHERE span_id = '{sid_hex}'"))
+        .unwrap();
+    let sql_b = db_b
+        .query(&format!("SELECT span_id FROM spans WHERE span_id = '{sid_hex}'"))
+        .unwrap();
+    assert_eq!(
+        sql_a.rows.len(),
+        sql_b.rows.len(),
+        "restarted level-1 replica SQL must match running replica (a={}, b={})",
+        sql_a.rows.len(),
+        sql_b.rows.len()
+    );
+    assert_eq!(sql_a.rows.len(), 1);
+
+    let (st_a, txt_a, j_a) = post_json(
+        &db_a,
+        "/api/v1/vectors/search",
+        r#"{"vector":[1.0,0.0,0.0,0.0],"k":5}"#,
+    );
+    let (st_b, txt_b, j_b) = post_json(
+        &db_b,
+        "/api/v1/vectors/search",
+        r#"{"vector":[1.0,0.0,0.0,0.0],"k":5}"#,
+    );
+    assert_eq!(st_a, 200, "{txt_a}");
+    assert_eq!(st_b, 200, "{txt_b}");
+    assert_eq!(
+        hit_span_ids(&j_a).contains(&sid_hex),
+        hit_span_ids(&j_b).contains(&sid_hex),
+        "restarted level-1 replica HNSW must match running replica (a={txt_a}, b={txt_b})"
+    );
+    drop(group_a);
+    drop(group_b);
 }

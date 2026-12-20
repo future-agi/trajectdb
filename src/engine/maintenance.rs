@@ -204,7 +204,7 @@ impl TrajectDb {
                 let tombstones = if ivf.is_some() {
                     let mut set = HashSet::new();
                     let kr = db.config.resolved_key_ring();
-                    db.lww_tombstones.for_each_active_key(kr.as_ref(), |key, _| {
+                    db.for_each_active_lww_tombstone_key(kr.as_ref(), |key, _| {
                         set.insert(pack_ivf_id(key.trace_id, key.span_id));
                     })?;
                     set
@@ -298,7 +298,9 @@ impl TrajectDb {
             {
                 continue;
             }
-            db.lww_tombstones.checkpoint(keys.as_ref(), true)?;
+            if db.use_durable_lww_tombstones() {
+                db.lww_tombstones.checkpoint(keys.as_ref(), true)?;
+            }
             db.indexer.sync_barrier();
             let mut indexes = db
                 .indexes
@@ -367,13 +369,14 @@ impl TrajectDb {
                 }
             };
             let mut coverage = std::mem::take(&mut indexes.ivf_covered_segments);
+            let mut stale_res = Ok(());
             if next_ivf.as_ref().is_none_or(|v| v.summary().is_remote) {
                 coverage.clear();
             } else if let Ok(fp) = IvfVectorIndex::file_fingerprint(&current_path) {
                 let _ = mark_ivf_exclusions_applied(&root, fp, keys.as_ref());
                 let _ = save_ivf_coverage(&root, fp, &coverage);
                 if next_ivf.as_ref().is_some_and(|v| v.has_stale_centroids()) {
-                    let _ = save_ivf_centroids_stale(&root, fp);
+                    stale_res = save_ivf_centroids_stale(&root, fp);
                 } else {
                     let _ = clear_ivf_centroids_stale(&root);
                 }
@@ -432,6 +435,7 @@ impl TrajectDb {
             drop(db);
             drop(_gate);
             drop(old);
+            stale_res?;
             return Ok(true);
         }
         // Continuous writes have priority. Keep the live indexes (including

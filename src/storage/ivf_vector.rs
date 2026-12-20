@@ -1831,9 +1831,9 @@ impl IvfVectorIndex {
         excluded_traces: &HashSet<TraceId>,
         out_path: &Path,
     ) -> Result<Option<Option<Self>>> {
-        let IvfBacking::Local { ref path, .. } = self.backing else {
+        if matches!(self.backing, IvfBacking::Remote { .. }) {
             return Ok(Some(None));
-        };
+        }
 
         let mut all_excluded_ids: HashSet<[u8; 24]> = excluded_ids.clone();
         if let Ok(g) = self.deleted_ids.read() {
@@ -1851,9 +1851,21 @@ impl IvfVectorIndex {
         let rq_rec_len = self.rabitq_words.saturating_mul(8).saturating_add(40);
         let sq8_rec_len = self.dim.saturating_add(8);
 
-        let mut f = File::open(path)?;
+        #[cfg(unix)]
+        let backing_file: &File = match &self.backing {
+            IvfBacking::Local { file, .. } => file,
+            IvfBacking::Remote { .. } => unreachable!(),
+        };
+        #[cfg(not(unix))]
+        let opened_file: File = match &self.backing {
+            IvfBacking::Local { path, .. } => File::open(path)?,
+            IvfBacking::Remote { .. } => unreachable!(),
+        };
+        #[cfg(not(unix))]
+        let backing_file: &File = &opened_file;
+
         fn read_range(
-            f: &mut File,
+            f: &File,
             off: u64,
             len: u32,
             expected_crc: u32,
@@ -1868,9 +1880,8 @@ impl IvfVectorIndex {
                     "TIVF {label} block len {n} exceeds MAX_IVF_BLOCK_BYTES"
                 )));
             }
-            f.seek(SeekFrom::Start(off))?;
             let mut buf = vec![0u8; n];
-            f.read_exact(&mut buf)?;
+            read_file_range_into(f, off, n, &mut buf)?;
             let got_crc = crc32c(&buf);
             if got_crc != expected_crc {
                 return Err(DbError::Corruption(format!(
@@ -1892,7 +1903,13 @@ impl IvfVectorIndex {
                 cluster_keeps.push((Vec::new(), Vec::new()));
                 continue;
             }
-            let enc_rq = read_range(&mut f, dir.rabitq_off, dir.rabitq_len, dir.rabitq_crc, "rabitq")?;
+            let enc_rq = read_range(
+                backing_file,
+                dir.rabitq_off,
+                dir.rabitq_len,
+                dir.rabitq_crc,
+                "rabitq",
+            )?;
             let pt_rq = self.decrypt_block_if_needed(cid as u32, 0, &enc_rq)?;
             let rq_raw = decompress_ivf_block(&pt_rq)?;
 
@@ -1996,7 +2013,7 @@ impl IvfVectorIndex {
                 }
                 let old_cnt = dir.count as usize;
                 let exact_vals = if can_rebuild_from_exact {
-                    let enc_ex = read_range(&mut f, dir.exact_off, dir.exact_len, dir.exact_crc, "exact")?;
+                    let enc_ex = read_range(backing_file, dir.exact_off, dir.exact_len, dir.exact_crc, "exact")?;
                     let pt_ex = self.decrypt_block_if_needed(cid as u32, 2, &enc_ex)?;
                     let vals = decode_f32_tensor_lossless(&pt_ex, MAX_TENSOR_ELEMS)?;
                     if vals.len() < old_cnt.saturating_mul(self.dim) {
@@ -2009,7 +2026,7 @@ impl IvfVectorIndex {
                     None
                 };
                 let sq8_raw = if can_rebuild_from_sq8 {
-                    let enc_sq8 = read_range(&mut f, dir.sq8_off, dir.sq8_len, dir.sq8_crc, "sq8")?;
+                    let enc_sq8 = read_range(backing_file, dir.sq8_off, dir.sq8_len, dir.sq8_crc, "sq8")?;
                     let pt_sq8 = self.decrypt_block_if_needed(cid as u32, 1, &enc_sq8)?;
                     let raw = decompress_ivf_block(&pt_sq8)?;
                     if raw.len() < old_cnt.saturating_mul(sq8_rec_len) {
@@ -2071,7 +2088,8 @@ impl IvfVectorIndex {
                     adapted.extend_from_slice(vec_slice);
                 }
             }
-            drop(f);
+            #[cfg(not(unix))]
+            drop(opened_file);
             if meta.is_empty() {
                 if let Err(e) = fs::remove_file(out_path)
                     && e.kind() != std::io::ErrorKind::NotFound
@@ -2256,7 +2274,7 @@ impl IvfVectorIndex {
 
             // 2. Filter SQ8 block (TIV1 only)
             let mut sq8_blob = if !is_v2 && dir.sq8_len > 0 {
-                let enc_sq8 = read_range(&mut f, dir.sq8_off, dir.sq8_len, dir.sq8_crc, "sq8")?;
+                let enc_sq8 = read_range(backing_file, dir.sq8_off, dir.sq8_len, dir.sq8_crc, "sq8")?;
                 let pt_sq8 = self.decrypt_block_if_needed(cid as u32, 1, &enc_sq8)?;
                 let sq8_raw = decompress_ivf_block(&pt_sq8)?;
                 if sq8_raw.len() < old_cnt.saturating_mul(sq8_rec_len) {
@@ -2280,7 +2298,7 @@ impl IvfVectorIndex {
 
             // 3. Filter Exact TV01 block (if present)
             let mut exact_blob = if dir.exact_len > 0 {
-                let enc_ex = read_range(&mut f, dir.exact_off, dir.exact_len, dir.exact_crc, "exact")?;
+                let enc_ex = read_range(backing_file, dir.exact_off, dir.exact_len, dir.exact_crc, "exact")?;
                 let pt_ex = self.decrypt_block_if_needed(cid as u32, 2, &enc_ex)?;
                 let vals = decode_f32_tensor_lossless(&pt_ex, MAX_TENSOR_ELEMS)?;
                 if vals.len() < old_cnt.saturating_mul(self.dim) {
@@ -2500,7 +2518,8 @@ impl IvfVectorIndex {
             let _ = fs::remove_file(&tmp_path);
             return Err(e);
         }
-        drop(f);
+        #[cfg(not(unix))]
+        drop(opened_file);
         let reopened = Self::open_with_keyring(out_path, active_kr.cloned())?;
         if self.has_stale_centroids() || any_cluster_shrank {
             reopened.set_centroids_stale(true);

@@ -29,8 +29,8 @@ These defaults apply to this checkout. Each layer checks its own budget. A trans
 | Flight response | 64 MiB | Select fewer columns or rows. | [server/grpc.rs:106](https://github.com/future-agi/trajectdb/blob/main/src/server/grpc.rs#L106) |
 | Flight DoPut | 250,000 rows | Split input batches. | [server/grpc.rs:107](https://github.com/future-agi/trajectdb/blob/main/src/server/grpc.rs#L107) |
 | Flight DoPut | 32 MiB | Reduce the batch size. | [server/grpc.rs:108](https://github.com/future-agi/trajectdb/blob/main/src/server/grpc.rs#L108) |
-| Idempotency-Key cache | 16,384 entries | Old entries can be evicted during subsequent checks. | [engine.rs:1697](https://github.com/future-agi/trajectdb/blob/main/src/engine.rs#L1697) |
-| Completed response retention | 600 s | A later retry can execute again. Restart clears the cache. | [engine.rs:1698](https://github.com/future-agi/trajectdb/blob/main/src/engine.rs#L1698) |
+| Idempotency-Key cache | 16,384 entries | Old entries can be evicted during subsequent checks. | [engine.rs:1770](https://github.com/future-agi/trajectdb/blob/main/src/engine.rs#L1770) |
+| Completed response retention | 600 s | A later retry can execute again. Restart clears the cache. | [engine.rs:1771](https://github.com/future-agi/trajectdb/blob/main/src/engine.rs#L1771) |
 | Hot full-text index | 250,000 documents | An incomplete index can require a scan. | [engine.rs:976](https://github.com/future-agi/trajectdb/blob/main/src/engine.rs#L976) |
 | Automatic sketch index | 25,000 nodes | Automatic indexing stops. Explicit vectors have separate behavior. | [engine.rs:971](https://github.com/future-agi/trajectdb/blob/main/src/engine.rs#L971) |
 | Materialized view seen spans | 65,536 entries | Spill to sorted storage, not a fixed deduplication window. | [storage/materialized_views.rs:64](https://github.com/future-agi/trajectdb/blob/main/src/storage/materialized_views.rs#L64) |

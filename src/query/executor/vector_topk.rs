@@ -648,9 +648,7 @@ impl Snapshot {
             (mem.len() + segments.len()).saturating_mul(std::mem::size_of::<usize>()),
         )?;
         let lww = mem_lww || guard.lww_read_dedup_needed.load(AtomicOrdering::Acquire);
-        let use_durable_lww_tombs = crate::cluster::apply_level::apply_semantics_at_least(
-            crate::cluster::apply_level::LEVEL_DURABLE_LWW_TOMBSTONES,
-        );
+        let use_durable_lww_tombs = guard.use_durable_lww_tombstones();
         let lww_tombstones = if use_durable_lww_tombs && lww && !guard.lww_tombstones.is_empty() {
             guard.lww_tombstones.snapshot()
         } else {
