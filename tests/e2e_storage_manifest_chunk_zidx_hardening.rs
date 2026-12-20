@@ -651,10 +651,11 @@ fn test_catalog_zidx_compact_failure_and_tde_legacy_cleanup() {
             "live merged segment seg_00000003.tseg must not be overwritten after faulted merge"
         );
 
-        // Rewrite path (`DELETE USER`) while fault is armed must also succeed without Err and
-        // leave dead/REMOVE records pending in catalog.zidx for the reopen check below.
+        // Rewrite path (`DELETE USER` + `vacuum`) while fault is armed must also succeed without
+        // Err and leave dead/REMOVE records pending in catalog.zidx for the reopen check below.
         let hits_before_rewrite = fault_hits.load(Ordering::Relaxed);
         db.query("DELETE USER 'u_z1'").unwrap();
+        db.vacuum().unwrap();
         assert!(
             fault_hits.load(Ordering::Relaxed) > hits_before_rewrite,
             "segment rewrite path must have exercised the catalog.zidx compact fault"
