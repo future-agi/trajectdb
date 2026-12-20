@@ -202,10 +202,12 @@ impl TrajectDb {
                     .ivf_vector
                     .clone();
                 let tombstones = if ivf.is_some() {
-                    db.lww_tombstones
-                        .keys()
-                        .map(|key| pack_ivf_id(key.trace_id, key.span_id))
-                        .collect()
+                    let mut set = HashSet::new();
+                    let kr = db.config.resolved_key_ring();
+                    db.lww_tombstones.for_each_active_key(kr.as_ref(), |key, _| {
+                        set.insert(pack_ivf_id(key.trace_id, key.span_id));
+                    })?;
+                    set
                 } else {
                     HashSet::new()
                 };
@@ -290,12 +292,13 @@ impl TrajectDb {
                     };
                 }
             }
-            let (_gate, db) = self.quiesce_bg_flush_and_lock_write()?;
+            let (_gate, mut db) = self.quiesce_bg_flush_and_lock_write()?;
             if generation != db.data_generation.load(Ordering::Acquire)
                 || before != IvfVectorIndex::file_fingerprint(&current_path).ok()
             {
                 continue;
             }
+            db.lww_tombstones.checkpoint(keys.as_ref(), true)?;
             db.indexer.sync_barrier();
             let mut indexes = db
                 .indexes
@@ -355,6 +358,7 @@ impl TrajectDb {
                     fs::remove_file(&current_path)?;
                     let _ = clear_ivf_exclusions(&root);
                     let _ = clear_ivf_coverage(&root);
+                    let _ = clear_ivf_centroids_stale(&root);
                     None
                 }
                 IvfUpdate::Replace(mut index) => {
@@ -368,6 +372,11 @@ impl TrajectDb {
             } else if let Ok(fp) = IvfVectorIndex::file_fingerprint(&current_path) {
                 let _ = mark_ivf_exclusions_applied(&root, fp, keys.as_ref());
                 let _ = save_ivf_coverage(&root, fp, &coverage);
+                if next_ivf.as_ref().is_some_and(|v| v.has_stale_centroids()) {
+                    let _ = save_ivf_centroids_stale(&root, fp);
+                } else {
+                    let _ = clear_ivf_centroids_stale(&root);
+                }
             }
             db.indexer.fulltext_full.store(
                 rebuilt.fulltext.doc_count() >= MAX_INMEM_FULLTEXT_DOCS,
@@ -404,6 +413,7 @@ impl TrajectDb {
                     ivf_delta,
                     ivf_delta_vectors,
                     dirty: true,
+                    has_unpersisted_erasure: false,
                 },
             );
             db.data_generation.fetch_add(1, Ordering::Release);

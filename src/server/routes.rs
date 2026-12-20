@@ -10742,10 +10742,21 @@ fn handle_vectors_search(
         let Some(x) = f.as_f64() else {
             return HttpResponse::error_json(400, "non-numeric query vector element");
         };
-        query_vec.push(x as f32);
+        let xf = x as f32;
+        if !xf.is_finite() {
+            return HttpResponse::error_json(400, "non-finite query vector element");
+        }
+        query_vec.push(xf);
     }
-    let k = val.get("k").and_then(|v| v.as_u64()).unwrap_or(10).clamp(1, 10_000) as usize;
-    let nprobe = val.get("nprobe").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+    let k = match json_opt_bounded_usize(&val, &["k"], 10, 1, 10_000) {
+        Ok(v) => v,
+        Err(e) => return HttpResponse::error_json(400, &e.to_string()),
+    };
+    let nprobe = match val.get("nprobe") {
+        None | Some(JsonValue::Null) => 0usize,
+        Some(JsonValue::Int(i)) if *i >= 0 => (*i as u64).min(65_536) as usize,
+        Some(_) => return HttpResponse::error_json(400, "'nprobe' must be a non-negative integer"),
+    };
     let req_tenant: Option<&str> = match val.get("tenant_id") {
         None | Some(JsonValue::Null) => None,
         Some(JsonValue::String(s)) => Some(s.as_str()),

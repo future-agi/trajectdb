@@ -71,6 +71,8 @@ pub(super) struct Snapshot {
     mem: Vec<Arc<Span>>,
     merkle: MerkleReadHandle,
     lww: bool,
+    lww_tombstones: crate::engine::LwwTombstoneSnapshot,
+    key_ring: Option<crate::crypto::aead::KeyRing>,
     eval_lsm_snap: Option<crate::storage::eval_lsm::EvalLsmLinkedSnapshot>,
     ivf: Option<Arc<IvfVectorIndex>>,
 }
@@ -646,6 +648,19 @@ impl Snapshot {
             (mem.len() + segments.len()).saturating_mul(std::mem::size_of::<usize>()),
         )?;
         let lww = mem_lww || guard.lww_read_dedup_needed.load(AtomicOrdering::Acquire);
+        let use_durable_lww_tombs = crate::cluster::apply_level::apply_semantics_at_least(
+            crate::cluster::apply_level::LEVEL_DURABLE_LWW_TOMBSTONES,
+        );
+        let lww_tombstones = if use_durable_lww_tombs && lww && !guard.lww_tombstones.is_empty() {
+            guard.lww_tombstones.snapshot()
+        } else {
+            crate::engine::LwwTombstoneSnapshot::default()
+        };
+        let key_ring = if !lww_tombstones.is_empty() {
+            guard.config.resolved_key_ring()
+        } else {
+            None
+        };
         let ivf = if !lww && mem.is_empty() && spec.kind == HybridQueryKind::VectorOnly {
             guard.indexes.read().ok().and_then(|idx| {
                 if segments
@@ -677,6 +692,8 @@ impl Snapshot {
             mem,
             merkle: guard.merkle.read_handle(),
             lww,
+            lww_tombstones,
+            key_ring,
             eval_lsm_snap,
             ivf,
         })
@@ -856,6 +873,14 @@ impl Snapshot {
                 }
                 Ok(())
             })?;
+            if !self.lww_tombstones.is_empty() && !winners.is_empty() {
+                let tombs = self
+                    .lww_tombstones
+                    .lookup_many(winners.keys(), self.key_ring.as_ref())?;
+                if !tombs.is_empty() {
+                    winners.retain(|k, &mut (ver, _, _, _)| tombs.get(k).is_none_or(|&tv| ver > tv));
+                }
+            }
         }
         let live = |pos, sp: &Span| {
             !self.lww

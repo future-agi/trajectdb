@@ -1,0 +1,1879 @@
+//! End-to-end regression suite for HNSW/IVF vector search correctness, local IVF centroid
+//! erasure on compaction, REST vector search validation, durable unbounded LWW tombstones,
+//! crash-safe HNSW tombstone reconciliation, and O(k) erasure without HNSW rebuilds under
+//! the engine write lock.
+
+use std::collections::{BTreeMap, HashMap};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use trajectdb::codec::json::{self, JsonValue};
+use trajectdb::model::ids::{Hash256, SpanId, TraceId};
+use trajectdb::model::span::Span;
+use trajectdb::multimodal::{MediaAsset, MediaModality};
+use trajectdb::server::http::HttpRequest;
+use trajectdb::server::routes::handle_request;
+use trajectdb::storage::ivf_vector::{IvfBuildConfig, IvfQuantBits, IvfVectorItem};
+use trajectdb::storage::object_store::InMemoryObjectStore;
+use trajectdb::storage::vector::{DistanceMetric, embed_text_sketch};
+use trajectdb::storage::wal::{WalEntry, WalRecordType};
+use trajectdb::{DbConfig, TrajectDb};
+
+struct TempDirGuard(PathBuf);
+
+impl TempDirGuard {
+    fn new(prefix: &str) -> Self {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let p = std::env::temp_dir().join(format!(
+            "{prefix}_{}_{}_{}",
+            std::process::id(),
+            nanos,
+            SpanId::new_random().to_hex()
+        ));
+        let _ = fs::remove_dir_all(&p);
+        fs::create_dir_all(&p).unwrap();
+        Self(p)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn copy_dir_recursive(src: &Path, dst: &Path) {
+    fs::create_dir_all(dst).unwrap();
+    for entry in fs::read_dir(src).unwrap() {
+        let entry = entry.unwrap();
+        let name = entry.file_name();
+        if name.to_str() == Some(".trajectdb.lock") {
+            continue;
+        }
+        let sp = entry.path();
+        let dp = dst.join(name);
+        if entry.file_type().unwrap().is_dir() {
+            copy_dir_recursive(&sp, &dp);
+        } else if entry.file_type().unwrap().is_file() {
+            fs::copy(&sp, &dp).unwrap();
+        }
+    }
+}
+
+fn post_json(db: &TrajectDb, path: &str, body: &str) -> (u16, String, JsonValue) {
+    let mut headers = HashMap::new();
+    headers.insert("content-type".into(), "application/json".into());
+    let req = HttpRequest {
+        method: "POST".into(),
+        path: path.into(),
+        query: String::new(),
+        headers,
+        body: body.as_bytes().to_vec(),
+    };
+    let resp = handle_request(db, &req);
+    let text = String::from_utf8_lossy(&resp.body).into_owned();
+    let parsed = json::parse(&text).unwrap_or(JsonValue::Null);
+    (resp.status, text, parsed)
+}
+
+fn get_json(db: &TrajectDb, path: &str) -> (u16, String, JsonValue) {
+    let req = HttpRequest {
+        method: "GET".into(),
+        path: path.into(),
+        query: String::new(),
+        headers: HashMap::new(),
+        body: Vec::new(),
+    };
+    let resp = handle_request(db, &req);
+    let text = String::from_utf8_lossy(&resp.body).into_owned();
+    let parsed = json::parse(&text).unwrap_or(JsonValue::Null);
+    (resp.status, text, parsed)
+}
+
+fn hit_span_ids(resp: &JsonValue) -> Vec<String> {
+    resp.get("hits")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|h| h.get("span_id").and_then(|s| s.as_str()).map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn mk_span(
+    tid: TraceId,
+    sid: SpanId,
+    user_id: &str,
+    name: &str,
+    embedding: Option<Vec<f32>>,
+    start_ns: u64,
+    version: Option<i64>,
+    is_deleted: Option<i64>,
+) -> Span {
+    let mut attrs = BTreeMap::new();
+    if let Some(v) = version {
+        attrs.insert("_version".into(), JsonValue::Int(v));
+    }
+    if let Some(d) = is_deleted {
+        attrs.insert("is_deleted".into(), JsonValue::Int(d));
+    }
+    Span {
+        trace_id: tid,
+        span_id: sid,
+        user_id: user_id.into(),
+        name: name.into(),
+        start_ns,
+        end_ns: start_ns + 100,
+        embedding,
+        attributes: attrs,
+        ..Span::default()
+    }
+}
+
+#[test]
+fn hnsw_rebuild_skips_mismatched_dimension_embeddings() {
+    let tmp = TempDirGuard::new("vec_dim_rebuild");
+    let mut cfg = DbConfig::new(tmp.path());
+    cfg.vector_dim = 4;
+    cfg.auto_sketch_embeddings = false;
+    cfg.async_secondary_indexing = false;
+    let db = TrajectDb::open(cfg).unwrap();
+
+    let tid_ok = TraceId::new_random();
+    let sid_ok = SpanId::new_random();
+    let tid_other = TraceId::new_random();
+    let sid_other = SpanId::new_random();
+    let tid_bad = TraceId::new_random();
+    let sid_bad = SpanId::new_random();
+
+    // 8-dim vector folds modulo 4 onto `[1, 0, 0, 0]` if blindly adapted by HNSW.
+    db.ingest_spans(vec![
+        mk_span(
+            tid_ok,
+            sid_ok,
+            "u1",
+            "match_4d",
+            Some(vec![0.0, 1.0, 0.0, 0.0]),
+            1_000,
+            None,
+            None,
+        ),
+        mk_span(
+            tid_other,
+            sid_other,
+            "u1",
+            "other_4d",
+            Some(vec![0.0, 0.0, 1.0, 0.0]),
+            2_000,
+            None,
+            None,
+        ),
+        mk_span(
+            tid_bad,
+            sid_bad,
+            "u1",
+            "mismatch_8d",
+            Some(vec![0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0]),
+            3_000,
+            None,
+            None,
+        ),
+    ])
+    .unwrap();
+    db.flush().unwrap();
+
+    let bad_hex = sid_bad.to_hex();
+    let query_body = r#"{"vector":[1.0,0.0,0.0,0.0],"k":5}"#;
+
+    let (st0, txt0, j0) = post_json(&db, "/api/v1/vectors/search", query_body);
+    assert_eq!(st0, 200, "{txt0}");
+    assert!(
+        !hit_span_ids(&j0).contains(&bad_hex),
+        "live ingest must not index mismatched-dim embedding: {txt0}"
+    );
+
+    db.rebuild_secondary_indexes().unwrap();
+    let (st1, txt1, j1) = post_json(&db, "/api/v1/vectors/search", query_body);
+    assert_eq!(st1, 200, "{txt1}");
+    assert!(
+        !hit_span_ids(&j1).contains(&bad_hex),
+        "rebuild_secondary_indexes must not fold mismatched-dim embedding into HNSW: {txt1}"
+    );
+
+    db.vacuum().unwrap();
+    let (st2, txt2, j2) = post_json(&db, "/api/v1/vectors/search", query_body);
+    assert_eq!(st2, 200, "{txt2}");
+    assert!(
+        !hit_span_ids(&j2).contains(&bad_hex),
+        "VACUUM rebuild must not fold mismatched-dim embedding into HNSW: {txt2}"
+    );
+}
+
+#[test]
+fn rest_vector_search_excludes_zero_norm_embeddings_in_hnsw_and_ivf() {
+    let tmp = TempDirGuard::new("vec_zero_norm");
+    let mut cfg = DbConfig::new(tmp.path());
+    cfg.vector_dim = 4;
+    cfg.auto_sketch_embeddings = false;
+    cfg.async_secondary_indexing = false;
+    let db = TrajectDb::open(cfg).unwrap();
+
+    let tid_zero = TraceId::new_random();
+    let sid_zero = SpanId::new_random();
+    let tid_anti = TraceId::new_random();
+    let sid_anti = SpanId::new_random();
+
+    db.ingest_spans(vec![
+        mk_span(
+            tid_zero,
+            sid_zero,
+            "u1",
+            "zero_vec",
+            Some(vec![0.0, 0.0, 0.0, 0.0]),
+            1_000,
+            None,
+            None,
+        ),
+        mk_span(
+            tid_anti,
+            sid_anti,
+            "u1",
+            "antipodal_vec",
+            Some(vec![-1.0, 0.0, 0.0, 0.0]),
+            2_000,
+            None,
+            None,
+        ),
+    ])
+    .unwrap();
+    db.flush().unwrap();
+
+    let zero_hex = sid_zero.to_hex();
+    let anti_hex = sid_anti.to_hex();
+
+    // HNSW path: zero-norm stored vector must not rank at distance 1.0 ahead of antipodal (dist 2.0).
+    let (st_h, txt_h, j_h) = post_json(
+        &db,
+        "/api/v1/vectors/search",
+        r#"{"vector":[1.0,0.0,0.0,0.0],"k":5}"#,
+    );
+    assert_eq!(st_h, 200, "{txt_h}");
+    let h_ids = hit_span_ids(&j_h);
+    assert!(!h_ids.contains(&zero_hex), "HNSW returned zero-norm vector: {txt_h}");
+    assert_eq!(h_ids, vec![anti_hex.clone()], "HNSW must return antipodal vector: {txt_h}");
+
+    // Zero-norm query vector must also return empty hits on HNSW.
+    let (st_zq, txt_zq, j_zq) = post_json(
+        &db,
+        "/api/v1/vectors/search",
+        r#"{"vector":[0.0,0.0,0.0,0.0],"k":5}"#,
+    );
+    assert_eq!(st_zq, 200, "{txt_zq}");
+    assert!(hit_span_ids(&j_zq).is_empty(), "zero-norm query on HNSW must return empty: {txt_zq}");
+
+    // IVF path: build local cosine IVF index with both vectors and verify zero-norm is excluded.
+    let ivf_items = vec![
+        IvfVectorItem {
+            trace_id: tid_zero,
+            span_id: sid_zero,
+            tenant_id: String::new(),
+            vector: vec![0.0, 0.0, 0.0, 0.0],
+        },
+        IvfVectorItem {
+            trace_id: tid_anti,
+            span_id: sid_anti,
+            tenant_id: String::new(),
+            vector: vec![-1.0, 0.0, 0.0, 0.0],
+        },
+    ];
+    let ivf_cfg = IvfBuildConfig {
+        dim: 4,
+        metric: DistanceMetric::Cosine,
+        nlist: 1,
+        store_exact_f32: true,
+        ..IvfBuildConfig::default()
+    };
+    db.build_ivf_vector_index(&ivf_items, &ivf_cfg).unwrap();
+
+    let (st_i, txt_i, j_i) = post_json(
+        &db,
+        "/api/v1/vectors/search",
+        r#"{"vector":[1.0,0.0,0.0,0.0],"k":5,"require_index":"ivf"}"#,
+    );
+    assert_eq!(st_i, 200, "{txt_i}");
+    let i_ids = hit_span_ids(&j_i);
+    assert!(!i_ids.contains(&zero_hex), "IVF returned zero-norm vector: {txt_i}");
+    assert_eq!(i_ids, vec![anti_hex], "IVF must return antipodal vector: {txt_i}");
+}
+
+#[test]
+fn local_ivf_compaction_purges_erased_user_centroid_bytes() {
+    let tmp = TempDirGuard::new("ivf_centroid_erasure");
+    let mut cfg = DbConfig::new(tmp.path());
+    cfg.vector_dim = 16;
+    cfg.auto_sketch_embeddings = false;
+    cfg.async_secondary_indexing = false;
+    let db = TrajectDb::open(cfg).unwrap();
+
+    // Exact IEEE-754 power-of-two unit vectors so `l2_normalize` preserves bytes bit-for-bit.
+    let alice_vec = vec![
+        0.5, -0.5, 0.5, -0.25, 0.25, -0.25, 0.25, 0.0,
+        0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+    ];
+    let bob_vec = vec![
+        0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+        0.5, 0.5, -0.5, 0.25, -0.25, 0.25, -0.25, 0.0,
+    ];
+
+    let tid_a = TraceId::new_random();
+    let sid_a = SpanId::new_random();
+    let tid_b = TraceId::new_random();
+    let sid_b = SpanId::new_random();
+
+    db.ingest_spans(vec![
+        mk_span(tid_a, sid_a, "alice", "alice_secret", Some(alice_vec.clone()), 1_000, None, None),
+        mk_span(tid_b, sid_b, "bob", "bob_live", Some(bob_vec.clone()), 2_000, None, None),
+    ])
+    .unwrap();
+    db.flush().unwrap();
+
+    let items = vec![
+        IvfVectorItem {
+            trace_id: tid_a,
+            span_id: sid_a,
+            tenant_id: String::new(),
+            vector: alice_vec.clone(),
+        },
+        IvfVectorItem {
+            trace_id: tid_b,
+            span_id: sid_b,
+            tenant_id: String::new(),
+            vector: bob_vec.clone(),
+        },
+    ];
+    let ivf_cfg = IvfBuildConfig {
+        dim: 16,
+        metric: DistanceMetric::Cosine,
+        nlist: 2,
+        store_exact_f32: true,
+        ..IvfBuildConfig::default()
+    };
+    db.build_ivf_vector_index(&items, &ivf_cfg).unwrap();
+
+    let alice_bytes: Vec<u8> = alice_vec.iter().flat_map(|f| f.to_le_bytes()).collect();
+    let tivf_path = tmp.path().join("indexes").join("vectors.tivf");
+    let before_raw = fs::read(&tivf_path).unwrap();
+    assert!(
+        before_raw.windows(alice_bytes.len()).any(|w| w == alice_bytes.as_slice()),
+        "sanity check: alice's vector should initially appear in vectors.tivf as a centroid"
+    );
+
+    db.delete_user_data("alice").unwrap();
+    db.vacuum().unwrap();
+
+    let after_raw = fs::read(&tivf_path).unwrap();
+    assert!(
+        !after_raw.windows(alice_bytes.len()).any(|w| w == alice_bytes.as_slice()),
+        "erased user vector must not remain in local vectors.tivf centroids after DELETE USER + VACUUM"
+    );
+
+    let (st_sum, txt_sum, sum_j) = get_json(&db, "/api/v1/vectors/summary");
+    assert_eq!(st_sum, 200, "{txt_sum}");
+    assert_eq!(sum_j.get("masked_vectors").and_then(|v| v.as_i64()), Some(0), "{txt_sum}");
+    assert_eq!(sum_j.get("needs_rebuild").and_then(|v| v.as_bool()), Some(false), "{txt_sum}");
+
+    let q_bob = format!(
+        r#"{{"vector":{},"k":5,"require_index":"ivf"}}"#,
+        JsonValue::Array(bob_vec.iter().map(|&x| JsonValue::Float(x as f64)).collect())
+            .to_canonical_string()
+    );
+    let (st_q, txt_q, j_q) = post_json(&db, "/api/v1/vectors/search", &q_bob);
+    assert_eq!(st_q, 200, "{txt_q}");
+    assert_eq!(hit_span_ids(&j_q), vec![sid_b.to_hex()], "{txt_q}");
+}
+
+#[test]
+fn rest_vector_search_validates_k_and_nprobe() {
+    let tmp = TempDirGuard::new("vec_validate_params");
+    let mut cfg = DbConfig::new(tmp.path());
+    cfg.vector_dim = 4;
+    cfg.auto_sketch_embeddings = false;
+    cfg.async_secondary_indexing = false;
+    let db = TrajectDb::open(cfg).unwrap();
+
+    let tid = TraceId::new_random();
+    let sid = SpanId::new_random();
+    db.ingest_spans(vec![mk_span(
+        tid,
+        sid,
+        "u1",
+        "v",
+        Some(vec![1.0, 0.0, 0.0, 0.0]),
+        1_000,
+        None,
+        None,
+    )])
+    .unwrap();
+    db.flush().unwrap();
+
+    let check_invalid = |db: &TrajectDb, label: &str| {
+        let (st_ok, txt_ok, j_ok) = post_json(
+            db,
+            "/api/v1/vectors/search",
+            r#"{"vector":[1.0,0.0,0.0,0.0],"k":1,"nprobe":0}"#,
+        );
+        assert_eq!(st_ok, 200, "{label}: {txt_ok}");
+        assert_eq!(hit_span_ids(&j_ok).len(), 1, "{label}: {txt_ok}");
+
+        for bad_k in [
+            r#"{"vector":[1.0,0.0,0.0,0.0],"k":0}"#,
+            r#"{"vector":[1.0,0.0,0.0,0.0],"k":-1}"#,
+            r#"{"vector":[1.0,0.0,0.0,0.0],"k":1.5}"#,
+            r#"{"vector":[1.0,0.0,0.0,0.0],"k":10001}"#,
+            r#"{"vector":[1.0,0.0,0.0,0.0],"k":5000000000}"#,
+            r#"{"vector":[1.0,0.0,0.0,0.0],"k":"5"}"#,
+            r#"{"vector":[1.0,0.0,0.0,0.0],"k":true}"#,
+        ] {
+            let (st, txt, _) = post_json(db, "/api/v1/vectors/search", bad_k);
+            assert_eq!(st, 400, "{label} bad k {bad_k}: got {st} {txt}");
+            assert!(
+                txt.contains("k"),
+                "{label} error for {bad_k} should name field 'k': {txt}"
+            );
+        }
+
+        for bad_nprobe in [
+            r#"{"vector":[1.0,0.0,0.0,0.0],"k":1,"nprobe":-1}"#,
+            r#"{"vector":[1.0,0.0,0.0,0.0],"k":1,"nprobe":1.5}"#,
+            r#"{"vector":[1.0,0.0,0.0,0.0],"k":1,"nprobe":"2"}"#,
+        ] {
+            let (st, txt, _) = post_json(db, "/api/v1/vectors/search", bad_nprobe);
+            assert_eq!(st, 400, "{label} bad nprobe {bad_nprobe}: got {st} {txt}");
+            assert!(
+                txt.contains("nprobe"),
+                "{label} error for {bad_nprobe} should name field 'nprobe': {txt}"
+            );
+        }
+
+        // Values above 65,536 are clamped rather than rejected so "probe everything" callers stay 200.
+        for clamped_nprobe in [
+            r#"{"vector":[1.0,0.0,0.0,0.0],"k":1,"nprobe":100000}"#,
+            r#"{"vector":[1.0,0.0,0.0,0.0],"k":1,"nprobe":5000000000}"#,
+        ] {
+            let (st, txt, j) = post_json(db, "/api/v1/vectors/search", clamped_nprobe);
+            assert_eq!(st, 200, "{label} clamped nprobe {clamped_nprobe}: got {st} {txt}");
+            assert_eq!(hit_span_ids(&j).len(), 1, "{label}: {txt}");
+        }
+    };
+
+    check_invalid(&db, "hnsw");
+
+    let items = vec![IvfVectorItem {
+        trace_id: tid,
+        span_id: sid,
+        tenant_id: String::new(),
+        vector: vec![1.0, 0.0, 0.0, 0.0],
+    }];
+    db.build_ivf_vector_index(
+        &items,
+        &IvfBuildConfig {
+            dim: 4,
+            metric: DistanceMetric::Cosine,
+            nlist: 1,
+            ..IvfBuildConfig::default()
+        },
+    )
+    .unwrap();
+    check_invalid(&db, "ivf");
+}
+
+#[test]
+fn lww_tombstones_survive_restart_and_exceed_100k_without_resurrection() {
+    let tmp = TempDirGuard::new("lww_tombstone_durable");
+    let open_db = || {
+        let mut cfg = DbConfig::new(tmp.path());
+        cfg.vector_dim = 4;
+        cfg.auto_sketch_embeddings = false;
+        cfg.async_secondary_indexing = false;
+        TrajectDb::open(cfg).unwrap()
+    };
+
+    let tid_a = TraceId::new_random();
+    let sid_a = SpanId::new_random();
+    let sid_a_hex = sid_a.to_hex();
+
+    // Part A: delete at v2, flush, restart, then send stale v1 via LWW ingest.
+    {
+        let db = open_db();
+        db.ingest_spans_lww(vec![mk_span(
+            tid_a,
+            sid_a,
+            "u1",
+            "span_a_v1",
+            Some(vec![1.0, 0.0, 0.0, 0.0]),
+            1_000,
+            Some(1),
+            None,
+        )])
+        .unwrap();
+        db.flush().unwrap();
+
+        db.ingest_spans_lww(vec![mk_span(
+            tid_a,
+            sid_a,
+            "u1",
+            "span_a_del",
+            None,
+            2_000,
+            Some(2),
+            Some(1),
+        )])
+        .unwrap();
+        db.flush().unwrap();
+    }
+
+    {
+        let db = open_db();
+        let applied = db
+            .ingest_spans_lww(vec![mk_span(
+                tid_a,
+                sid_a,
+                "u1",
+                "span_a_stale_v1",
+                Some(vec![1.0, 0.0, 0.0, 0.0]),
+                1_000,
+                Some(1),
+                None,
+            )])
+            .unwrap();
+        assert_eq!(applied, 0, "stale v1 must be rejected after restart");
+
+        let sql = db
+            .query(&format!("SELECT span_id FROM spans WHERE span_id = '{sid_a_hex}'"))
+            .unwrap();
+        assert!(
+            sql.rows.is_empty(),
+            "stale v1 must not reappear in SQL after restart: {:?}",
+            sql.rows
+        );
+        let (st, txt, j) = post_json(
+            &db,
+            "/api/v1/vectors/search",
+            r#"{"vector":[1.0,0.0,0.0,0.0],"k":5}"#,
+        );
+        assert_eq!(st, 200, "{txt}");
+        assert!(
+            !hit_span_ids(&j).contains(&sid_a_hex),
+            "stale v1 must not reappear in REST vector search after restart: {txt}"
+        );
+    }
+
+    // Part B: push > 100,000 later tombstones so any bounded in-memory eviction would drop key B.
+    let tid_b = TraceId::new_random();
+    let sid_b = SpanId::new_random();
+    let sid_b_hex = sid_b.to_hex();
+    {
+        let db = open_db();
+        db.ingest_spans_lww(vec![mk_span(
+            tid_b,
+            sid_b,
+            "u1",
+            "span_b_v1",
+            Some(vec![0.0, 1.0, 0.0, 0.0]),
+            3_000,
+            Some(1),
+            None,
+        )])
+        .unwrap();
+        db.ingest_spans_lww(vec![mk_span(
+            tid_b,
+            sid_b,
+            "u1",
+            "span_b_del",
+            None,
+            4_000,
+            Some(2),
+            Some(1),
+        )])
+        .unwrap();
+
+        let batch_size = 5_000usize;
+        let total_extra = 105_000usize;
+        for chunk in 0..(total_extra / batch_size) {
+            let mut batch = Vec::with_capacity(batch_size);
+            let base = (chunk * batch_size) as u64 + 100;
+            for i in 0..batch_size {
+                let n = base + i as u64;
+                let mut tbytes = [0u8; 16];
+                tbytes[..8].copy_from_slice(&n.to_le_bytes());
+                tbytes[8..].copy_from_slice(&0x5A5A_5A5A_u64.to_le_bytes());
+                let sbytes = n.to_le_bytes();
+                batch.push(mk_span(
+                    TraceId(tbytes),
+                    SpanId(sbytes),
+                    "u_bulk",
+                    "tomb",
+                    None,
+                    10_000 + n,
+                    Some(2),
+                    Some(1),
+                ));
+            }
+            db.ingest_spans_lww(batch).unwrap();
+        }
+
+        let applied = db
+            .ingest_spans_lww(vec![mk_span(
+                tid_b,
+                sid_b,
+                "u1",
+                "span_b_stale_v1",
+                Some(vec![0.0, 1.0, 0.0, 0.0]),
+                3_000,
+                Some(1),
+                None,
+            )])
+            .unwrap();
+        assert_eq!(
+            applied, 0,
+            "stale v1 must still be rejected after 105,000 later tombstones"
+        );
+
+        let sql = db
+            .query(&format!("SELECT span_id FROM spans WHERE span_id = '{sid_b_hex}'"))
+            .unwrap();
+        assert!(sql.rows.is_empty(), "stale v1 resurrected in SQL after 105k tombstones");
+
+        let (st, txt, j) = post_json(
+            &db,
+            "/api/v1/vectors/search",
+            r#"{"vector":[0.0,1.0,0.0,0.0],"k":5}"#,
+        );
+        assert_eq!(st, 200, "{txt}");
+        assert!(
+            !hit_span_ids(&j).contains(&sid_b_hex),
+            "stale v1 resurrected in REST vector search after 105k tombstones: {txt}"
+        );
+        db.flush().unwrap();
+    }
+
+    // Reopen once more and verify tombstones persisted in on-disk runs still block stale v1.
+    {
+        let db = open_db();
+        let applied = db
+            .ingest_spans_lww(vec![mk_span(
+                tid_b,
+                sid_b,
+                "u1",
+                "span_b_stale_v1_after_reopen",
+                Some(vec![0.0, 1.0, 0.0, 0.0]),
+                3_000,
+                Some(1),
+                None,
+            )])
+            .unwrap();
+        assert_eq!(applied, 0, "stale v1 must stay blocked after reopen with >100k tombstones");
+    }
+}
+
+#[test]
+fn hnsw_search_survives_many_near_identical_deleted_and_reembedded_vectors() {
+    let tmp = TempDirGuard::new("hnsw_tombstone_starve");
+    let mut cfg = DbConfig::new(tmp.path());
+    // dim = 16 exercises the HNSW layer-0 graph search directly (below the 32-dim RaBitQ shortlist).
+    cfg.vector_dim = 16;
+    cfg.auto_sketch_embeddings = false;
+    cfg.async_secondary_indexing = false;
+    let db = TrajectDb::open(cfg).unwrap();
+
+    // Insert 400 live background vectors pointing in distinct directions.
+    let mut live_batch = Vec::with_capacity(400);
+    for i in 0..400usize {
+        let mut v = vec![0.0f32; 16];
+        v[0] = 0.3;
+        v[1 + (i % 15)] = 1.0;
+        v[1 + ((i * 7) % 15)] += 0.25;
+        live_batch.push(mk_span(
+            TraceId::new_random(),
+            SpanId::new_random(),
+            "u_live",
+            "live",
+            Some(v),
+            1_000 + i as u64,
+            Some(1),
+            None,
+        ));
+    }
+    db.ingest_spans_lww(live_batch).unwrap();
+
+    // Insert 160 near-identical vectors right at `[1, 0, ..., 0]`, then LWW-delete 120 of them
+    // and re-embed the other 40 to an orthogonal direction `[0, 0, ..., 1]`.
+    let mut target_ids = Vec::with_capacity(160);
+    let mut near_batch = Vec::with_capacity(160);
+    for i in 0..160usize {
+        let tid = TraceId::new_random();
+        let sid = SpanId::new_random();
+        target_ids.push((tid, sid));
+        let mut v = vec![0.0f32; 16];
+        v[0] = 1.0;
+        v[1] = (i as f32) * 1e-4;
+        near_batch.push(mk_span(
+            tid,
+            sid,
+            "u_near",
+            "near",
+            Some(v),
+            10_000 + i as u64,
+            Some(1),
+            None,
+        ));
+    }
+    db.ingest_spans_lww(near_batch).unwrap();
+
+    let mut mut_batch = Vec::with_capacity(160);
+    for (i, &(tid, sid)) in target_ids.iter().enumerate() {
+        if i < 120 {
+            mut_batch.push(mk_span(
+                tid,
+                sid,
+                "u_near",
+                "near_del",
+                None,
+                20_000 + i as u64,
+                Some(2),
+                Some(1),
+            ));
+        } else {
+            let mut v = vec![0.0f32; 16];
+            v[15] = 1.0;
+            mut_batch.push(mk_span(
+                tid,
+                sid,
+                "u_near",
+                "near_reembed",
+                Some(v),
+                20_000 + i as u64,
+                Some(2),
+                None,
+            ));
+        }
+    }
+    db.ingest_spans_lww(mut_batch).unwrap();
+
+    let deleted_hexes: std::collections::HashSet<String> =
+        target_ids[..120].iter().map(|(_, s)| s.to_hex()).collect();
+
+    let query = r#"{"vector":[1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],"k":10}"#;
+    let (st, txt, j) = post_json(&db, "/api/v1/vectors/search", query);
+    assert_eq!(st, 200, "{txt}");
+    let hits = hit_span_ids(&j);
+    assert_eq!(
+        hits.len(),
+        10,
+        "160 deleted/re-embedded near-identical vectors must not starve live HNSW results: {txt}"
+    );
+    for h in &hits {
+        assert!(
+            !deleted_hexes.contains(h),
+            "deleted span {h} must not appear in HNSW search results: {txt}"
+        );
+    }
+}
+
+#[test]
+fn lww_deleted_spans_stay_excluded_from_hnsw_after_crash_and_graceful_restarts() {
+    let live_tmp = TempDirGuard::new("hnsw_crash_live");
+    let crash_tmp = TempDirGuard::new("hnsw_crash_copy");
+
+    let open_at = |p: &Path| {
+        let mut cfg = DbConfig::new(p);
+        cfg.vector_dim = 4;
+        cfg.auto_sketch_embeddings = false;
+        cfg.async_secondary_indexing = false;
+        TrajectDb::open(cfg).unwrap()
+    };
+
+    let tid_victim = TraceId::new_random();
+    let sid_victim = SpanId::new_random();
+    let victim_hex = sid_victim.to_hex();
+    let tid_keep = TraceId::new_random();
+    let sid_keep = SpanId::new_random();
+    let keep_hex = sid_keep.to_hex();
+
+    {
+        let db = open_at(live_tmp.path());
+        db.ingest_spans_lww(vec![
+            mk_span(
+                tid_victim,
+                sid_victim,
+                "u1",
+                "victim",
+                Some(vec![1.0, 0.0, 0.0, 0.0]),
+                1_000,
+                Some(1),
+                None,
+            ),
+            mk_span(
+                tid_keep,
+                sid_keep,
+                "u1",
+                "keep",
+                Some(vec![0.0, 1.0, 0.0, 0.0]),
+                2_000,
+                Some(1),
+                None,
+            ),
+        ])
+        .unwrap();
+        // Persist `vectors.thnsw` containing both `victim` and `keep`.
+        db.flush().unwrap();
+
+        // LWW-delete `victim` (WAL synced + `.tdv` written + in-memory HNSW removed),
+        // WITHOUT flushing `vectors.thnsw`.
+        db.ingest_spans_lww(vec![mk_span(
+            tid_victim,
+            sid_victim,
+            "u1",
+            "victim_del",
+            None,
+            3_000,
+            Some(2),
+            Some(1),
+        )])
+        .unwrap();
+
+        // Snapshot on-disk state while `db` is still alive: exact equivalent of `kill -9`.
+        copy_dir_recursive(live_tmp.path(), crash_tmp.path());
+    }
+
+    // Reopen #1 after simulated `kill -9` (no VACUUM).
+    {
+        let db = open_at(crash_tmp.path());
+        let sql = db
+            .query(&format!("SELECT span_id FROM spans WHERE span_id = '{victim_hex}'"))
+            .unwrap();
+        assert!(sql.rows.is_empty(), "SQL must hide LWW-deleted span after crash");
+
+        let (st, txt, j) = post_json(
+            &db,
+            "/api/v1/vectors/search",
+            r#"{"vector":[1.0,0.0,0.0,0.0],"k":5}"#,
+        );
+        assert_eq!(st, 200, "{txt}");
+        let hits = hit_span_ids(&j);
+        assert!(
+            !hits.contains(&victim_hex),
+            "LWW-deleted span must not reappear in REST HNSW search after crash: {txt}"
+        );
+        assert!(hits.contains(&keep_hex), "surviving span must remain searchable: {txt}");
+
+        // Graceful flush + close (still no VACUUM).
+        db.flush().unwrap();
+    }
+
+    // Reopen #2 after graceful restart (still no VACUUM).
+    {
+        let db = open_at(crash_tmp.path());
+        let (st, txt, j) = post_json(
+            &db,
+            "/api/v1/vectors/search",
+            r#"{"vector":[1.0,0.0,0.0,0.0],"k":5}"#,
+        );
+        assert_eq!(st, 200, "{txt}");
+        let hits = hit_span_ids(&j);
+        assert!(
+            !hits.contains(&victim_hex),
+            "LWW-deleted span must stay excluded from REST HNSW search after graceful restart: {txt}"
+        );
+        assert!(hits.contains(&keep_hex), "surviving span must remain searchable: {txt}");
+    }
+}
+
+#[test]
+fn purge_trace_and_delete_user_do_not_rebuild_hnsw_under_write_lock() {
+    let tmp = TempDirGuard::new("gdpr_no_hnsw_rebuild");
+    let mut cfg = DbConfig::new(tmp.path());
+    cfg.vector_dim = 64;
+    cfg.auto_sketch_embeddings = false;
+    cfg.async_secondary_indexing = false;
+    let db = TrajectDb::open(cfg).unwrap();
+
+    let victim_trace = TraceId::new_random();
+    let mut victim_trace_sids = Vec::new();
+    let mut victim_user_sids = Vec::new();
+
+    let mut batch = Vec::with_capacity(2_500);
+    for i in 0..2_500usize {
+        let mut v = vec![0.0f32; 64];
+        v[i % 64] = 1.0;
+        v[(i * 13 + 7) % 64] += 0.5;
+        let (tid, uid) = if i < 40 {
+            (victim_trace, "other_user")
+        } else if i < 80 {
+            (TraceId::new_random(), "victim_user")
+        } else {
+            (TraceId::new_random(), "live_user")
+        };
+        let sid = SpanId::new_random();
+        if i < 40 {
+            victim_trace_sids.push(sid.to_hex());
+        } else if i < 80 {
+            victim_user_sids.push(sid.to_hex());
+        }
+        batch.push(mk_span(
+            tid,
+            sid,
+            uid,
+            "emb_span",
+            Some(v),
+            1_000 + i as u64,
+            None,
+            None,
+        ));
+    }
+    db.ingest_spans(batch).unwrap();
+    db.flush().unwrap();
+    assert_eq!(db.stats().unwrap().vector_nodes, 2_500);
+
+    // Measure a full HNSW rebuild baseline on this exact machine and corpus.
+    let t_rebuild = Instant::now();
+    db.rebuild_secondary_indexes().unwrap();
+    let rebuild_dur = t_rebuild.elapsed();
+
+    // PURGE TRACE must erase the trace's vectors in O(k) without rebuilding the full HNSW graph.
+    let t_purge = Instant::now();
+    db.purge_trace(&victim_trace).unwrap();
+    let purge_dur = t_purge.elapsed();
+
+    assert_eq!(db.stats().unwrap().vector_nodes, 2_460);
+    assert!(
+        purge_dur.saturating_mul(3) < rebuild_dur,
+        "PURGE TRACE took {purge_dur:?} vs full rebuild {rebuild_dur:?} (should not rebuild HNSW under write lock)"
+    );
+
+    // DELETE USER must also erase the user's vectors in O(k) without rebuilding the full HNSW graph.
+    let t_del = Instant::now();
+    db.delete_user_data("victim_user").unwrap();
+    let del_dur = t_del.elapsed();
+
+    assert_eq!(db.stats().unwrap().vector_nodes, 2_420);
+    assert!(
+        del_dur.saturating_mul(3) < rebuild_dur,
+        "DELETE USER took {del_dur:?} vs full rebuild {rebuild_dur:?} (should not rebuild HNSW under write lock)"
+    );
+
+    // Verify erased spans are completely absent from REST HNSW search while live spans remain.
+    let mut q = vec![0.0f32; 64];
+    q[0] = 1.0;
+    let q_body = format!(
+        r#"{{"vector":{},"k":200}}"#,
+        JsonValue::Array(q.iter().map(|&x| JsonValue::Float(x as f64)).collect())
+            .to_canonical_string()
+    );
+    let (st, txt, j) = post_json(&db, "/api/v1/vectors/search", &q_body);
+    assert_eq!(st, 200, "{txt}");
+    let hits = hit_span_ids(&j);
+    assert!(!hits.is_empty(), "live vectors must still be returned: {txt}");
+    for gone in victim_trace_sids.iter().chain(victim_user_sids.iter()) {
+        assert!(
+            !hits.contains(gone),
+            "erased span {gone} leaked in REST HNSW search after O(k) erasure"
+        );
+    }
+
+    // Flush and reopen to verify erased spans stay absent on disk.
+    db.flush().unwrap();
+    drop(db);
+    let mut cfg2 = DbConfig::new(tmp.path());
+    cfg2.vector_dim = 64;
+    cfg2.auto_sketch_embeddings = false;
+    cfg2.async_secondary_indexing = false;
+    let db2 = TrajectDb::open(cfg2).unwrap();
+    assert_eq!(db2.stats().unwrap().vector_nodes, 2_420);
+    let (st2, txt2, j2) = post_json(&db2, "/api/v1/vectors/search", &q_body);
+    assert_eq!(st2, 200, "{txt2}");
+    let hits2 = hit_span_ids(&j2);
+    for gone in victim_trace_sids.iter().chain(victim_user_sids.iter()) {
+        assert!(
+            !hits2.contains(gone),
+            "erased span {gone} leaked after flush + reopen"
+        );
+    }
+}
+
+fn wait_for_auto_flush(db: &TrajectDb) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if db.stats().map(|s| s.memtable_spans).unwrap_or(0) == 0 {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn lww_tombstone_survives_failed_checkpoint_after_flush_and_reopen() {
+    let live_tmp = TempDirGuard::new("lww_ckpt_fail_live");
+    let copy_tmp = TempDirGuard::new("lww_ckpt_fail_copy");
+
+    let open_at = |p: &Path| {
+        let mut cfg = DbConfig::new(p);
+        cfg.vector_dim = 4;
+        cfg.auto_sketch_embeddings = false;
+        cfg.async_secondary_indexing = false;
+        TrajectDb::open(cfg).unwrap()
+    };
+
+    let tid = TraceId::new_random();
+    let sid = SpanId::new_random();
+    let sid_hex = sid.to_hex();
+
+    {
+        let db = open_at(live_tmp.path());
+        db.ingest_spans_lww(vec![mk_span(
+            tid,
+            sid,
+            "u1",
+            "v1",
+            Some(vec![1.0, 0.0, 0.0, 0.0]),
+            1_000,
+            Some(1),
+            None,
+        )])
+        .unwrap();
+        db.flush().unwrap();
+
+        db.ingest_spans_lww(vec![mk_span(
+            tid,
+            sid,
+            "u1",
+            "v2_del",
+            None,
+            2_000,
+            Some(2),
+            Some(1),
+        )])
+        .unwrap();
+
+        // Force tombstone checkpoint failure by occupying `lww_tombstones` with a regular file.
+        let tomb_path = live_tmp.path().join("lww_tombstones");
+        let _ = fs::remove_dir_all(&tomb_path);
+        fs::write(&tomb_path, b"block").unwrap();
+
+        assert!(
+            db.flush().is_err(),
+            "explicit flush must fail when lww_tombstones checkpoint cannot write"
+        );
+        copy_dir_recursive(live_tmp.path(), copy_tmp.path());
+    }
+
+    // Remove blocker and reopen: WAL replay must reconstruct the v2 tombstone fence.
+    let _ = fs::remove_file(copy_tmp.path().join("lww_tombstones"));
+    let db2 = open_at(copy_tmp.path());
+    let applied = db2
+        .ingest_spans_lww(vec![mk_span(
+            tid,
+            sid,
+            "u1",
+            "v1_stale",
+            Some(vec![1.0, 0.0, 0.0, 0.0]),
+            3_000,
+            Some(1),
+            None,
+        )])
+        .unwrap();
+    assert_eq!(
+        applied, 0,
+        "stale LWW v1 must be rejected after failed checkpoint + reopen"
+    );
+    let sql = db2
+        .query(&format!("SELECT span_id FROM spans WHERE span_id = '{sid_hex}'"))
+        .unwrap();
+    assert!(sql.rows.is_empty(), "SQL must return 0 rows for tombstoned span");
+    let (st, txt, j) = post_json(
+        &db2,
+        "/api/v1/vectors/search",
+        r#"{"vector":[1.0,0.0,0.0,0.0],"k":5}"#,
+    );
+    assert_eq!(st, 200, "{txt}");
+    assert!(!hit_span_ids(&j).contains(&sid_hex), "REST search must hide K: {txt}");
+}
+
+#[test]
+fn plain_higher_version_ingest_after_lww_delete_survives_flush_restart_and_ivf_vacuum() {
+    let tmp = TempDirGuard::new("lww_plain_v3");
+    let open_at = |p: &Path, flush_rows: usize| {
+        let mut cfg = DbConfig::new(p);
+        cfg.vector_dim = 4;
+        cfg.auto_sketch_embeddings = false;
+        cfg.async_secondary_indexing = false;
+        cfg.span_memtable_flush_rows = flush_rows;
+        TrajectDb::open(cfg).unwrap()
+    };
+
+    let tid = TraceId::new_random();
+    let sid = SpanId::new_random();
+    let sid_hex = sid.to_hex();
+    let e1 = vec![1.0, 0.0, 0.0, 0.0];
+    let e3 = vec![0.0, 0.0, 1.0, 0.0];
+
+    {
+        let db = open_at(tmp.path(), 10_000);
+        db.ingest_spans_lww(vec![mk_span(
+            tid,
+            sid,
+            "u1",
+            "v1",
+            Some(e1),
+            1_000,
+            Some(1),
+            None,
+        )])
+        .unwrap();
+        db.ingest_spans_lww(vec![mk_span(
+            tid,
+            sid,
+            "u1",
+            "v2_del",
+            None,
+            2_000,
+            Some(2),
+            Some(1),
+        )])
+        .unwrap();
+        db.flush().unwrap();
+    }
+
+    // Reopen with inline auto-flush threshold=1 so plain v3 lands in a segment without saving indexes.
+    {
+        let db = open_at(tmp.path(), 1);
+        db.ingest_spans(vec![mk_span(
+            tid,
+            sid,
+            "u1",
+            "v3_live",
+            Some(e3.clone()),
+            3_000,
+            Some(3),
+            None,
+        )])
+        .unwrap();
+        wait_for_auto_flush(&db);
+    }
+
+    let db = open_at(tmp.path(), 10_000);
+    let sql = db
+        .query(&format!("SELECT span_id FROM spans WHERE span_id = '{sid_hex}'"))
+        .unwrap();
+    assert_eq!(sql.rows.len(), 1, "SQL must return live plain v3");
+    let q_e3 = r#"{"vector":[0.0,0.0,1.0,0.0],"k":5}"#;
+    let (st, txt, j) = post_json(&db, "/api/v1/vectors/search", q_e3);
+    assert_eq!(st, 200, "{txt}");
+    assert!(
+        hit_span_ids(&j).contains(&sid_hex),
+        "REST HNSW search must return live plain v3 after non-index flush + restart: {txt}"
+    );
+
+    // Build local IVF over v3 and run VACUUM; v3 must remain present and searchable.
+    db.build_ivf_vector_index(
+        &[IvfVectorItem {
+            trace_id: tid,
+            span_id: sid,
+            tenant_id: String::new(),
+            vector: e3,
+        }],
+        &IvfBuildConfig {
+            dim: 4,
+            metric: DistanceMetric::Cosine,
+            nlist: 1,
+            store_exact_f32: true,
+            ..IvfBuildConfig::default()
+        },
+    )
+    .unwrap();
+    db.vacuum().unwrap();
+    let (st2, txt2, j2) = post_json(
+        &db,
+        "/api/v1/vectors/search",
+        r#"{"vector":[0.0,0.0,1.0,0.0],"k":5,"require_index":"ivf"}"#,
+    );
+    assert_eq!(st2, 200, "{txt2}");
+    assert!(
+        hit_span_ids(&j2).contains(&sid_hex),
+        "REST IVF search must retain live plain v3 after VACUUM: {txt2}"
+    );
+}
+
+#[test]
+fn object_store_primary_replays_unflushed_span_into_hnsw_and_bm25_and_keeps_lww_tombstone() {
+    let live_tmp = TempDirGuard::new("osp_replay_live");
+    let crash_tmp = TempDirGuard::new("osp_replay_crash");
+    let store = Arc::new(InMemoryObjectStore::new());
+
+    let open_at = |p: &Path| {
+        let mut cfg = DbConfig::new(p);
+        cfg.vector_dim = 4;
+        cfg.auto_sketch_embeddings = false;
+        cfg.async_secondary_indexing = false;
+        cfg.object_store_primary = true;
+        cfg.cold_store = Some(store.clone());
+        TrajectDb::open(cfg).unwrap()
+    };
+
+    let tid_live = TraceId::new_random();
+    let sid_live = SpanId::new_random();
+    let live_hex = sid_live.to_hex();
+    let tid_del = TraceId::new_random();
+    let sid_del = SpanId::new_random();
+
+    {
+        let db = open_at(live_tmp.path());
+        db.ingest_spans_lww(vec![mk_span(
+            tid_del,
+            sid_del,
+            "u1",
+            "to_delete",
+            Some(vec![0.0, 1.0, 0.0, 0.0]),
+            1_000,
+            Some(1),
+            None,
+        )])
+        .unwrap();
+        db.ingest_spans_lww(vec![mk_span(
+            tid_del,
+            sid_del,
+            "u1",
+            "deleted_v2",
+            None,
+            2_000,
+            Some(2),
+            Some(1),
+        )])
+        .unwrap();
+        db.flush().unwrap();
+
+        // Leave this span unflushed (WAL only).
+        let mut sp = mk_span(
+            tid_live,
+            sid_live,
+            "u1",
+            "ospuniquemarker",
+            Some(vec![1.0, 0.0, 0.0, 0.0]),
+            3_000,
+            None,
+            None,
+        );
+        sp.output_text = "ospuniquemarker".into();
+        db.ingest_spans(vec![sp]).unwrap();
+        copy_dir_recursive(live_tmp.path(), crash_tmp.path());
+    }
+
+    let db2 = open_at(crash_tmp.path());
+    let (st, txt, j) = post_json(
+        &db2,
+        "/api/v1/vectors/search",
+        r#"{"vector":[1.0,0.0,0.0,0.0],"k":5}"#,
+    );
+    assert_eq!(st, 200, "{txt}");
+    assert_eq!(
+        hit_span_ids(&j).first().map(String::as_str),
+        Some(live_hex.as_str()),
+        "object_store_primary WAL replay must populate HNSW: {txt}"
+    );
+    let ft_hits = db2.search_fulltext("ospuniquemarker", 5).unwrap();
+    assert!(
+        ft_hits.iter().any(|h| h.doc_ref.span_id == sid_live),
+        "object_store_primary WAL replay must populate BM25"
+    );
+    let applied = db2
+        .ingest_spans_lww(vec![mk_span(
+            tid_del,
+            sid_del,
+            "u1",
+            "stale_v1",
+            Some(vec![0.0, 1.0, 0.0, 0.0]),
+            4_000,
+            Some(1),
+            None,
+        )])
+        .unwrap();
+    assert_eq!(
+        applied, 0,
+        "object_store_primary must reject stale LWW v1 across restart"
+    );
+}
+
+#[test]
+fn tiv2_without_tv01_compaction_reports_needs_rebuild_after_restart_cosine_and_l2() {
+    for (label, metric) in [("cosine", DistanceMetric::Cosine), ("l2", DistanceMetric::L2)] {
+        let tmp = TempDirGuard::new(&format!("tiv2_no_tv01_{label}"));
+        let open_at = |p: &Path| {
+            let mut cfg = DbConfig::new(p);
+            cfg.vector_dim = 16;
+            cfg.auto_sketch_embeddings = false;
+            cfg.async_secondary_indexing = false;
+            TrajectDb::open(cfg).unwrap()
+        };
+
+        let alice_vec: Vec<f32> = (0..16)
+            .map(|i| if i == 0 { 0.8 } else { 0.05 })
+            .collect();
+        let bob_vec: Vec<f32> = (0..16)
+            .map(|i| if i == 1 { 0.8 } else { 0.05 })
+            .collect();
+
+        {
+            let db = open_at(tmp.path());
+            let mut spans = Vec::new();
+            let mut items = Vec::new();
+            for i in 0..8usize {
+                let tid_a = TraceId::new_random();
+                let sid_a = SpanId::new_random();
+                spans.push(mk_span(
+                    tid_a,
+                    sid_a,
+                    "alice",
+                    "a",
+                    Some(alice_vec.clone()),
+                    1_000 + i as u64,
+                    None,
+                    None,
+                ));
+                items.push(IvfVectorItem {
+                    trace_id: tid_a,
+                    span_id: sid_a,
+                    tenant_id: String::new(),
+                    vector: alice_vec.clone(),
+                });
+                let tid_b = TraceId::new_random();
+                let sid_b = SpanId::new_random();
+                spans.push(mk_span(
+                    tid_b,
+                    sid_b,
+                    "bob",
+                    "b",
+                    Some(bob_vec.clone()),
+                    2_000 + i as u64,
+                    None,
+                    None,
+                ));
+                items.push(IvfVectorItem {
+                    trace_id: tid_b,
+                    span_id: sid_b,
+                    tenant_id: String::new(),
+                    vector: bob_vec.clone(),
+                });
+            }
+            db.ingest_spans(spans).unwrap();
+            db.flush().unwrap();
+
+            db.build_ivf_vector_index(
+                &items,
+                &IvfBuildConfig {
+                    dim: 16,
+                    metric,
+                    nlist: 1,
+                    store_exact_f32: false,
+                    rabitq_bits: IvfQuantBits::Bits4,
+                    ..IvfBuildConfig::default()
+                },
+            )
+            .unwrap();
+
+            db.delete_user_data("alice").unwrap();
+            db.vacuum().unwrap();
+
+            let (st, txt, j) = get_json(&db, "/api/v1/vectors/summary");
+            assert_eq!(st, 200, "{label}: {txt}");
+            assert_eq!(
+                j.get("needs_rebuild").and_then(|v| v.as_bool()),
+                Some(true),
+                "{label}: TIV2 compaction without TV01 must report needs_rebuild=true: {txt}"
+            );
+        }
+
+        let db2 = open_at(tmp.path());
+        let (st2, txt2, j2) = get_json(&db2, "/api/v1/vectors/summary");
+        assert_eq!(st2, 200, "{label} reopen: {txt2}");
+        assert_eq!(
+            j2.get("needs_rebuild").and_then(|v| v.as_bool()),
+            Some(true),
+            "{label} reopen: needs_rebuild=true must persist across restart: {txt2}"
+        );
+    }
+}
+
+#[test]
+fn purge_trace_and_delete_user_with_ivf_attached_mask_without_sync_rebuild() {
+    let tmp = TempDirGuard::new("ivf_erasure_lock");
+    let mut cfg = DbConfig::new(tmp.path());
+    cfg.vector_dim = 32;
+    cfg.auto_sketch_embeddings = false;
+    cfg.async_secondary_indexing = false;
+    let db = Arc::new(TrajectDb::open(cfg).unwrap());
+
+    let victim_trace = TraceId::new_random();
+    let mut spans = Vec::with_capacity(4_000);
+    let mut items = Vec::with_capacity(4_000);
+    let mut victim_sids = Vec::new();
+    for i in 0..4_000usize {
+        let mut v = vec![0.0f32; 32];
+        v[i % 32] = 1.0;
+        v[(i * 7 + 3) % 32] += 0.3;
+        let (tid, uid) = if i < 100 {
+            (victim_trace, "other")
+        } else if i < 200 {
+            (TraceId::new_random(), "victim_user")
+        } else {
+            (TraceId::new_random(), "live_user")
+        };
+        let sid = SpanId::new_random();
+        if i < 200 {
+            victim_sids.push(sid.to_hex());
+        }
+        spans.push(mk_span(
+            tid,
+            sid,
+            uid,
+            "s",
+            Some(v.clone()),
+            1_000 + i as u64,
+            None,
+            None,
+        ));
+        items.push(IvfVectorItem {
+            trace_id: tid,
+            span_id: sid,
+            tenant_id: String::new(),
+            vector: v,
+        });
+    }
+    db.ingest_spans(spans).unwrap();
+    db.flush().unwrap();
+    db.build_ivf_vector_index(
+        &items,
+        &IvfBuildConfig {
+            dim: 32,
+            metric: DistanceMetric::Cosine,
+            nlist: 16,
+            store_exact_f32: true,
+            ..IvfBuildConfig::default()
+        },
+    )
+    .unwrap();
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_w = stop.clone();
+    let db_w = db.clone();
+    let writer = std::thread::spawn(move || {
+        let mut max_wait = Duration::ZERO;
+        let mut n = 0u64;
+        while !stop_w.load(Ordering::Acquire) {
+            let t0 = Instant::now();
+            let _ = db_w.ingest_spans(vec![mk_span(
+                TraceId::new_random(),
+                SpanId::new_random(),
+                "concurrent",
+                "c",
+                None,
+                50_000 + n,
+                None,
+                None,
+            )]);
+            let d = t0.elapsed();
+            if d > max_wait {
+                max_wait = d;
+            }
+            n += 1;
+        }
+        max_wait
+    });
+
+    db.purge_trace(&victim_trace).unwrap();
+    db.delete_user_data("victim_user").unwrap();
+    stop.store(true, Ordering::Release);
+    let max_wait = writer.join().unwrap();
+    assert!(
+        max_wait < Duration::from_secs(1),
+        "concurrent 1-span ingest waited {max_wait:?} during IVF erasure"
+    );
+
+    let (st_sum, txt_sum, sum_j) = get_json(&db, "/api/v1/vectors/summary");
+    assert_eq!(st_sum, 200, "{txt_sum}");
+    // `summary().masked_vectors` / `deleted_count()` counts `deleted_ids` (`delete_user_data` masks
+    // 100 span IDs), while `purge_trace` masks the other 100 via `deleted_traces`. Both sets are
+    // verified absent from IVF search immediately below.
+    assert_eq!(
+        sum_j.get("masked_vectors").and_then(|v| v.as_i64()),
+        Some(100),
+        "erased user vectors must be masked immediately in memory: {txt_sum}"
+    );
+    let mut q = [0.0f32; 32];
+    q[0] = 1.0;
+    let q_body = format!(
+        r#"{{"vector":{},"k":100,"require_index":"ivf"}}"#,
+        JsonValue::Array(q.iter().map(|&x| JsonValue::Float(x as f64)).collect())
+            .to_canonical_string()
+    );
+    let (st_q, txt_q, j_q) = post_json(&db, "/api/v1/vectors/search", &q_body);
+    assert_eq!(st_q, 200, "{txt_q}");
+    let hits = hit_span_ids(&j_q);
+    for gone in &victim_sids {
+        assert!(!hits.contains(gone), "erased span {gone} leaked before VACUUM");
+    }
+    db.vacuum().unwrap();
+    let (st_sum2, txt_sum2, sum_j2) = get_json(&db, "/api/v1/vectors/summary");
+    assert_eq!(st_sum2, 200, "{txt_sum2}");
+    assert_eq!(sum_j2.get("masked_vectors").and_then(|v| v.as_i64()), Some(0), "{txt_sum2}");
+}
+
+#[test]
+fn erasure_non_index_flush_preserves_media_asset_in_bm25_and_hnsw_on_reopen() {
+    let live_tmp = TempDirGuard::new("erasure_media_live");
+    let copy_tmp = TempDirGuard::new("erasure_media_copy");
+    let open_at = |p: &Path, flush_rows: usize| {
+        let mut cfg = DbConfig::new(p);
+        cfg.vector_dim = 16;
+        cfg.auto_sketch_embeddings = true;
+        cfg.async_secondary_indexing = false;
+        cfg.span_memtable_flush_rows = flush_rows;
+        TrajectDb::open(cfg).unwrap()
+    };
+
+    let t1 = TraceId::new_random();
+    let s1 = SpanId::new_random();
+    let t2 = TraceId::new_random();
+    let token = "mediakeepuniquexyz99";
+
+    {
+        let db = open_at(live_tmp.path(), 10_000);
+        db.ingest_spans(vec![
+            mk_span(t1, s1, "u1", "media_owner", None, 1_000, None, None),
+            mk_span(t2, SpanId::new_random(), "u2", "unrelated", None, 2_000, None, None),
+        ])
+        .unwrap();
+        let asset = MediaAsset {
+            asset_id: "asset_keep".into(),
+            trace_id: t1,
+            span_id: Some(s1),
+            user_id: "u1".into(),
+            step_index: 0,
+            timestamp_ns: 1_500,
+            modality: MediaModality::Screenshot,
+            mime_type: "image/png".into(),
+            blob_hash: Hash256::ZERO,
+            byte_len: 0,
+            width: Some(16),
+            height: Some(16),
+            duration_ms: None,
+            sample_rate_hz: None,
+            fps: None,
+            codec: "png".into(),
+            transcript: token.into(),
+            caption: String::new(),
+            storage_tier: "HOT".into(),
+            attributes: BTreeMap::new(),
+        };
+        db.put_media_blob(b"bytes", asset).unwrap();
+        db.flush().unwrap();
+    }
+
+    {
+        let db = open_at(live_tmp.path(), 1);
+        db.purge_trace(&t2).unwrap();
+        // Trigger non-index inline auto-flush so stale on-disk index files are deleted.
+        db.ingest_spans(vec![mk_span(
+            TraceId::new_random(),
+            SpanId::new_random(),
+            "u3",
+            "trigger",
+            None,
+            3_000,
+            None,
+            None,
+        )])
+        .unwrap();
+        wait_for_auto_flush(&db);
+        copy_dir_recursive(live_tmp.path(), copy_tmp.path());
+    }
+
+    let db2 = open_at(copy_tmp.path(), 10_000);
+    let ft_hits = db2.search_fulltext(token, 10).unwrap();
+    assert!(
+        ft_hits.iter().any(|h| h.doc_ref.trace_id == t1),
+        "media asset on unrelated trace T1 must stay searchable in BM25 after restart"
+    );
+    let sketch = embed_text_sketch(&format!("screenshot image/png png {token}"), 16);
+    let q_body = format!(
+        r#"{{"vector":{},"k":10}}"#,
+        JsonValue::Array(sketch.iter().map(|&x| JsonValue::Float(x as f64)).collect())
+            .to_canonical_string()
+    );
+    let (st, txt, j) = post_json(&db2, "/api/v1/vectors/search", &q_body);
+    assert_eq!(st, 200, "{txt}");
+    assert!(
+        hit_span_ids(&j).contains(&s1.to_hex()),
+        "media asset sketch on unrelated trace T1 must stay searchable in HNSW after restart: {txt}"
+    );
+}
+
+#[test]
+fn open_catchup_and_replicated_apply_skip_rows_shadowed_by_durable_tombstone() {
+    let tmp = TempDirGuard::new("catchup_tomb_shadow");
+    let open_at = |p: &Path, flush_rows: usize| {
+        let mut cfg = DbConfig::new(p);
+        cfg.vector_dim = 4;
+        cfg.auto_sketch_embeddings = false;
+        cfg.async_secondary_indexing = false;
+        cfg.span_memtable_flush_rows = flush_rows;
+        TrajectDb::open(cfg).unwrap()
+    };
+
+    let tid = TraceId::new_random();
+    let sid = SpanId::new_random();
+    let sid_hex = sid.to_hex();
+
+    {
+        let db = open_at(tmp.path(), 10_000);
+        db.ingest_spans_lww(vec![mk_span(
+            tid,
+            sid,
+            "u1",
+            "v1",
+            Some(vec![1.0, 0.0, 0.0, 0.0]),
+            1_000,
+            Some(1),
+            None,
+        )])
+        .unwrap();
+        db.ingest_spans_lww(vec![mk_span(
+            tid,
+            sid,
+            "u1",
+            "v2_del",
+            None,
+            2_000,
+            Some(2),
+            Some(1),
+        )])
+        .unwrap();
+        db.flush().unwrap();
+    }
+
+    // Stale plain ingest v1 followed by non-index inline auto-flush (`max_lsn > watermark.lsn`).
+    {
+        let db = open_at(tmp.path(), 1);
+        db.ingest_spans(vec![mk_span(
+            tid,
+            sid,
+            "u1",
+            "v1_stale_plain",
+            Some(vec![1.0, 0.0, 0.0, 0.0]),
+            3_000,
+            Some(1),
+            None,
+        )])
+        .unwrap();
+        wait_for_auto_flush(&db);
+    }
+
+    let db = open_at(tmp.path(), 10_000);
+    let sql = db
+        .query(&format!("SELECT span_id FROM spans WHERE span_id = '{sid_hex}'"))
+        .unwrap();
+    assert!(sql.rows.is_empty(), "SQL must hide stale v1 shadowed by v2 tombstone");
+    let (st, txt, j) = post_json(
+        &db,
+        "/api/v1/vectors/search",
+        r#"{"vector":[1.0,0.0,0.0,0.0],"k":5}"#,
+    );
+    assert_eq!(st, 200, "{txt}");
+    assert!(
+        !hit_span_ids(&j).contains(&sid_hex),
+        "open catch-up must not re-index stale v1 shadowed by durable tombstone: {txt}"
+    );
+
+    // Replicated WAL apply of stale v1 must also not index it into HNSW.
+    let stale_sp = mk_span(
+        tid,
+        sid,
+        "u1",
+        "v1_replicated_stale",
+        Some(vec![1.0, 0.0, 0.0, 0.0]),
+        4_000,
+        Some(1),
+        None,
+    );
+    let entry = WalEntry {
+        lsn: 999_999,
+        record_type: WalRecordType::Span,
+        payload: stale_sp.encode_bin(),
+    };
+    db.apply_replicated_wal_entries(vec![entry]).unwrap();
+    let (st2, txt2, j2) = post_json(
+        &db,
+        "/api/v1/vectors/search",
+        r#"{"vector":[1.0,0.0,0.0,0.0],"k":5}"#,
+    );
+    assert_eq!(st2, 200, "{txt2}");
+    assert!(
+        !hit_span_ids(&j2).contains(&sid_hex),
+        "replicated WAL apply must not index stale v1 shadowed by durable tombstone: {txt2}"
+    );
+}
+
+#[test]
+fn hnsw_rabitq_40k_dim128_recall_under_deletes_and_reembeds() {
+    let tmp = TempDirGuard::new("hnsw_rabitq_40k_recall");
+    let mut cfg = DbConfig::new(tmp.path());
+    cfg.vector_dim = 128;
+    cfg.auto_sketch_embeddings = false;
+    cfg.async_secondary_indexing = false;
+    let db = TrajectDb::open(cfg).unwrap();
+
+    let mut q = vec![0.0f32; 128];
+    q[0] = 1.0;
+
+    // 38,000 background vectors + 2,000 near-duplicates around q (total = 40,000 > 32,768).
+    let mut bg = Vec::with_capacity(38_000);
+    for i in 0..38_000usize {
+        let mut v = vec![0.0f32; 128];
+        v[1 + (i % 127)] = 1.0;
+        v[1 + ((i * 31 + 17) % 127)] += 0.35;
+        v[0] = ((i % 100) as f32) * 0.002;
+        bg.push(mk_span(
+            TraceId::new_random(),
+            SpanId::new_random(),
+            "u_bg",
+            "bg",
+            Some(v),
+            1_000 + i as u64,
+            Some(1),
+            None,
+        ));
+    }
+    for chunk in bg.chunks(2_000) {
+        db.ingest_spans_lww(chunk.to_vec()).unwrap();
+    }
+
+    let mut near_ids = Vec::with_capacity(2_000);
+    let mut near_vecs = Vec::with_capacity(2_000);
+    let mut near_batch = Vec::with_capacity(2_000);
+    for i in 0..2_000usize {
+        let tid = TraceId::new_random();
+        let sid = SpanId::new_random();
+        let mut v = vec![0.0f32; 128];
+        v[0] = 1.0;
+        v[1 + (i % 127)] = 0.001 * (1 + (i / 127)) as f32;
+        near_ids.push((tid, sid));
+        near_vecs.push(v.clone());
+        near_batch.push(mk_span(
+            tid,
+            sid,
+            "u_near",
+            "near",
+            Some(v),
+            100_000 + i as u64,
+            Some(1),
+            None,
+        ));
+    }
+    db.ingest_spans_lww(near_batch).unwrap();
+
+    // Exact cosine distance helper for oracle comparison among surviving near-duplicates.
+    let cos_dist = |a: &[f32], b: &[f32]| -> f32 {
+        let mut dot = 0.0f32;
+        let mut na = 0.0f32;
+        let mut nb = 0.0f32;
+        for (&x, &y) in a.iter().zip(b.iter()) {
+            dot += x * y;
+            na += x * x;
+            nb += y * y;
+        }
+        1.0 - dot / (na.sqrt() * nb.sqrt())
+    };
+
+    let q_json = JsonValue::Array(q.iter().map(|&x| JsonValue::Float(x as f64)).collect())
+        .to_canonical_string();
+    let mut live_flags = vec![true; 2_000];
+    let mut cursor = 0usize;
+    for stage in [64usize, 256usize, 1_500usize] {
+        let mut muts = Vec::new();
+        while cursor < stage {
+            let (tid, sid) = near_ids[cursor];
+            live_flags[cursor] = false;
+            if cursor.is_multiple_of(2) {
+                muts.push(mk_span(
+                    tid,
+                    sid,
+                    "u_near",
+                    "del",
+                    None,
+                    200_000 + cursor as u64,
+                    Some(2),
+                    Some(1),
+                ));
+            } else {
+                let mut v = vec![0.0f32; 128];
+                v[127] = 1.0;
+                muts.push(mk_span(
+                    tid,
+                    sid,
+                    "u_near",
+                    "reembed",
+                    Some(v),
+                    200_000 + cursor as u64,
+                    Some(2),
+                    None,
+                ));
+            }
+            cursor += 1;
+        }
+        db.ingest_spans_lww(muts).unwrap();
+
+        let mut oracle: Vec<(f32, String)> = near_ids
+            .iter()
+            .zip(near_vecs.iter())
+            .enumerate()
+            .filter(|(i, _)| live_flags[*i])
+            .map(|(_, ((_, sid), v))| (cos_dist(&q, v), sid.to_hex()))
+            .collect();
+        oracle.sort_by(|a, b| a.0.total_cmp(&b.0));
+
+        let oracle_dist: std::collections::HashMap<String, f32> =
+            oracle.iter().map(|(d, s)| (s.clone(), *d)).collect();
+        for k in [10usize, 100usize] {
+            let body = format!(r#"{{"vector":{q_json},"k":{k}}}"#);
+            let (st, txt, j) = post_json(&db, "/api/v1/vectors/search", &body);
+            assert_eq!(st, 200, "stage={stage} k={k}: {txt}");
+            let hits = hit_span_ids(&j);
+            assert_eq!(hits.len(), k, "stage={stage} k={k}: expected {k} hits: {txt}");
+            let cutoff = oracle[k - 1].0 + 5e-5;
+            let good = hits
+                .iter()
+                .filter(|sid| {
+                    oracle_dist
+                        .get(*sid)
+                        .is_some_and(|&d| d <= cutoff)
+                })
+                .count();
+            let recall = good as f64 / k as f64;
+            assert!(
+                recall >= 0.9,
+                "stage={stage} k={k}: recall={recall:.3} (< 0.90), good={good}/{k}, cutoff={cutoff:.2e}"
+            );
+        }
+    }
+}

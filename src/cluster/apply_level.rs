@@ -113,6 +113,11 @@ pub const LEVEL_REGEX_ADJACENT_EMPTY_MATCH_SKIP: u32 = 2;
 /// before the entry instead of recording a client error and skipping the committed rows.
 pub const LEVEL_CLICKHOUSE_INSERT_MISSING_TABLE_CLASS: u32 = 2;
 
+/// First level at which Multi-Raft apply records, clears, and consults durable LWW span
+/// tombstones and applies the updated secondary index maintenance during replicated WAL apply.
+/// Below this level, replicas keep the earlier in-memory tombstone and replay behavior.
+pub const LEVEL_DURABLE_LWW_TOMBSTONES: u32 = 2;
+
 /// First level at which Multi-Raft apply records a migration record or rollback whose statement
 /// or inverse fails with a deterministic error (an HTTP 5xx reply tagged `deterministic_client`)
 /// and advances on every replica, as for any other recorded client error. The client gets the

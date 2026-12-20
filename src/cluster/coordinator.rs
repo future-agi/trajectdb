@@ -16875,11 +16875,20 @@ fn scatter_gather_vector_search(
     let parsed = std::str::from_utf8(&req.body)
         .ok()
         .and_then(|s| json::parse(s).ok());
-    let k = parsed
-        .as_ref()
-        .and_then(|v| v.get("k").and_then(|x| x.as_u64()))
-        .unwrap_or(10)
-        .clamp(1, 10_000) as usize;
+    let k = match parsed.as_ref().and_then(|v| v.get("k")) {
+        None | Some(JsonValue::Null) => 10usize,
+        Some(JsonValue::Int(i)) if (1..=10_000).contains(i) => *i as usize,
+        Some(_) => {
+            return HttpResponse::error_json(400, "'k' must be an integer in 1..=10000");
+        }
+    };
+    match parsed.as_ref().and_then(|v| v.get("nprobe")) {
+        None | Some(JsonValue::Null) => {}
+        Some(JsonValue::Int(i)) if *i >= 0 => {}
+        Some(_) => {
+            return HttpResponse::error_json(400, "'nprobe' must be a non-negative integer");
+        }
+    }
     let (require_ivf, stripped_body) = match take_vector_require_index(parsed) {
         Ok(pair) => pair,
         Err(msg) => return HttpResponse::error_json(400, msg),

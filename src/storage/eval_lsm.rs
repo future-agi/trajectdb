@@ -2920,6 +2920,59 @@ impl EvalLsmStore {
         Ok(keys)
     }
 
+    /// Resolve the `(trace_id, span_id)` secondary-index keys for any MediaAsset, ComputerAction,
+    /// VoiceTurn, or MediaChunk entries listed in `keys` (before `apply_purge` tombstones them).
+    pub(crate) fn secondary_ids_for_purge_keys(
+        &self,
+        keys: &[(String, u64)],
+        synth: impl Fn(&str, &str) -> SpanId,
+    ) -> Result<Vec<(TraceId, SpanId)>> {
+        if keys.is_empty() {
+            return Ok(Vec::new());
+        }
+        let media_prefix = Self::composite_key(LsmNamespace::MediaAsset, "");
+        let action_prefix = Self::composite_key(LsmNamespace::ComputerAction, "");
+        let voice_prefix = Self::composite_key(LsmNamespace::VoiceTurn, "");
+        let mut track_traces: HashMap<String, Option<TraceId>> = HashMap::new();
+        let mut out = Vec::new();
+        for (ck, _) in keys {
+            if let Some(raw) = ck.strip_prefix(&media_prefix) {
+                if let Some(bytes) = self.get_exact(LsmNamespace::MediaAsset, raw)? {
+                    let a = MediaAsset::decode_bin(&bytes)?;
+                    let sid = a.span_id.unwrap_or_else(|| synth("media", &a.asset_id));
+                    out.push((a.trace_id, sid));
+                }
+            } else if let Some(raw) = ck.strip_prefix(&action_prefix) {
+                if let Some(bytes) = self.get_exact(LsmNamespace::ComputerAction, raw)? {
+                    let c = ComputerAction::decode_bin(&bytes)?;
+                    let sid = c.span_id.unwrap_or_else(|| synth("action", &c.action_id));
+                    out.push((c.trace_id, sid));
+                }
+            } else if let Some(raw) = ck.strip_prefix(&voice_prefix) {
+                if let Some(bytes) = self.get_exact(LsmNamespace::VoiceTurn, raw)? {
+                    let vt = VoiceTurn::decode_bin(&bytes)?;
+                    let sid = vt.span_id.unwrap_or_else(|| synth("voice", &vt.turn_id));
+                    out.push((vt.trace_id, sid));
+                }
+            } else if let Some(raw) = ck.strip_prefix(CHUNK_NS_PREFIX)
+                && let Some((track_id, chunk_idx)) = raw.rsplit_once(':')
+            {
+                let tid_opt = if let Some(&cached) = track_traces.get(track_id) {
+                    cached
+                } else {
+                    let found = self.get_media_track_meta(track_id)?.map(|t| t.trace_id);
+                    track_traces.insert(track_id.to_string(), found);
+                    found
+                };
+                if let Some(tid) = tid_opt {
+                    let sid = synth("chunk", &format!("{track_id}:{chunk_idx}"));
+                    out.push((tid, sid));
+                }
+            }
+        }
+        Ok(out)
+    }
+
     pub(crate) fn apply_purge(&mut self, keys: Vec<(String, u64)>) -> Result<usize> {
         let mut deleted = 0;
         for (key, version) in keys {
