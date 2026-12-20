@@ -38064,8 +38064,13 @@ fn expr_is_temporal_in_ctx(expr: &Expr, ctx: &EvalContext) -> bool {
         Expr::Column(c) => match ctx.column_custom_type(c) {
             Some(ct) => {
                 custom_col_type_is_temporal(ct)
-                    || (matches!(ct, CustomColType::Int64 | CustomColType::UInt64)
-                        && is_timestamp_col_name(c))
+                    || (matches!(
+                        unwrap_custom_col_type(ct),
+                        CustomColType::Int64
+                            | CustomColType::UInt64
+                            | CustomColType::String
+                            | CustomColType::FixedString(_)
+                    ) && is_timestamp_col_name(c))
             }
             None => is_timestamp_col_name(c),
         },
