@@ -313,6 +313,103 @@ impl JsonValue {
     }
 }
 
+/// Record any non-finite `JsonValue::Float` values inside `val` as
+/// `[path, "NaN" | "Infinity" | "-Infinity"]` entries so JSON serialization can persist
+/// IEEE float specials losslessly without colliding with string values.
+#[cfg(feature = "full")]
+pub(crate) fn collect_non_finite_floats(val: &JsonValue) -> Vec<JsonValue> {
+    fn walk(v: &JsonValue, path: &mut Vec<JsonValue>, out: &mut Vec<JsonValue>) {
+        match v {
+            JsonValue::Float(f) if !f.is_finite() => {
+                let tag = if f.is_nan() {
+                    "NaN"
+                } else if *f == f64::INFINITY {
+                    "Infinity"
+                } else {
+                    "-Infinity"
+                };
+                out.push(JsonValue::Array(vec![
+                    JsonValue::Array(path.clone()),
+                    JsonValue::String(tag.into()),
+                ]));
+            }
+            JsonValue::Array(arr) => {
+                for (i, item) in arr.iter().enumerate() {
+                    path.push(JsonValue::Int(i as i64));
+                    walk(item, path, out);
+                    path.pop();
+                }
+            }
+            JsonValue::Object(map) => {
+                for (k, item) in map {
+                    path.push(JsonValue::String(k.clone()));
+                    walk(item, path, out);
+                    path.pop();
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut path = Vec::new();
+    let mut out = Vec::new();
+    walk(val, &mut path, &mut out);
+    out
+}
+
+/// Restore non-finite `JsonValue::Float` entries captured by [`collect_non_finite_floats`].
+#[cfg(feature = "full")]
+pub(crate) fn restore_non_finite_floats(root: &mut JsonValue, entries: &[JsonValue]) {
+    for entry in entries {
+        let Some(pair) = entry.as_array() else {
+            continue;
+        };
+        if pair.len() != 2 {
+            continue;
+        }
+        let Some(path) = pair[0].as_array() else {
+            continue;
+        };
+        let Some(tag) = pair[1].as_str() else {
+            continue;
+        };
+        let f = match tag {
+            "NaN" => f64::NAN,
+            "Infinity" => f64::INFINITY,
+            "-Infinity" => f64::NEG_INFINITY,
+            _ => continue,
+        };
+        let mut cur = root;
+        let mut ok = true;
+        for step in path {
+            match (cur, step) {
+                (JsonValue::Object(map), JsonValue::String(k)) => {
+                    if let Some(next) = map.get_mut(k) {
+                        cur = next;
+                    } else {
+                        ok = false;
+                        break;
+                    }
+                }
+                (JsonValue::Array(arr), JsonValue::Int(idx)) if *idx >= 0 => {
+                    if let Some(next) = arr.get_mut(*idx as usize) {
+                        cur = next;
+                    } else {
+                        ok = false;
+                        break;
+                    }
+                }
+                _ => {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        if ok {
+            *cur = JsonValue::Float(f);
+        }
+    }
+}
+
 /// Estimate payload size for batch limits without serializing nested values.
 #[cfg(feature = "full")]
 pub(crate) fn estimate_json_value_bytes(v: &JsonValue) -> usize {

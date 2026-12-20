@@ -470,6 +470,27 @@ fn relational_column_coercion_pk_normalization_and_pgwire_reads() {
     }
     db.query("UPDATE rel_typed SET v = 4.5 WHERE id = 1").unwrap();
 
+    // Multi-row UPDATE attempting to collapse distinct PKs onto an existing key MUST fail.
+    db.query("CREATE TABLE rel_multi_pk (id INT PRIMARY KEY, note TEXT)")
+        .unwrap();
+    db.query("INSERT INTO rel_multi_pk VALUES (5, 'five'), (6, 'six')")
+        .unwrap();
+    assert!(
+        db.query("UPDATE rel_multi_pk SET id = 5").is_err(),
+        "unfiltered UPDATE collapsing 6 onto existing PK 5 must fail"
+    );
+    assert!(
+        db.query("UPDATE rel_multi_pk SET id = 5 WHERE id IN (5, 6)")
+            .is_err(),
+        "filtered multi-row UPDATE collapsing 6 onto existing PK 5 must fail"
+    );
+    assert_eq!(
+        db.query("SELECT id FROM rel_multi_pk ORDER BY id")
+            .unwrap()
+            .rows,
+        vec![vec![JsonValue::Int(5)], vec![JsonValue::Int(6)]]
+    );
+
     // WHERE, COUNT(*), and PGwire text + binary reads must all succeed cleanly.
     assert_eq!(
         db.query("SELECT COUNT(*) FROM rel_typed").unwrap().rows[0][0],
@@ -652,33 +673,84 @@ fn pgwire_multidimensional_arrays_binary_and_text_roundtrip() {
         ]
     );
 
-    // 5. Jagged array [[1, 2], [3]]: clean nested text under OID 1016, clean rejection in binary!
+    // 5. Jagged [[1, 2], [3]], empty-inner [[1, 2], []], and [[]] nested arrays must succeed
+    //    in both text and binary SELECT via JSONB (OID 3802) chosen before RowDescription,
+    //    while rectangular [[10, 20], [30, 40]] keeps OID 1016 N-D encoding.
     db.query("INSERT INTO nd_arrs (id, mat, cube) VALUES (3, [[1, 2], [3]], [[[1]]])")
         .unwrap();
-    let jag_txt = pg_simple(&mut conn, "SELECT mat FROM nd_arrs WHERE id = 3");
-    assert_eq!(jag_txt.error_code, None, "{:?}", jag_txt.error_msg);
-    assert_eq!(jag_txt.cols[0].1, 1016, "jagged int array must NOT use text[] OID 1009");
-    assert_eq!(
-        cell_text(&jag_txt.rows[0][0]).as_deref(),
-        Some("{{1,2},{3}}")
-    );
+    db.query("INSERT INTO nd_arrs (id, mat, cube) VALUES (4, [[1, 2], []], [[[1]]])")
+        .unwrap();
+    db.query("INSERT INTO nd_arrs (id, mat, cube) VALUES (5, [[]], [[[1]]])")
+        .unwrap();
 
-    let jag_bin = pg_ext(
+    for (row_id, expected_json) in [
+        (3, "[[1,2],[3]]"),
+        (4, "[[1,2],[]]"),
+        (5, "[[]]"),
+    ] {
+        let sql = format!("SELECT mat FROM nd_arrs WHERE id = {row_id}");
+        let txt = pg_simple(&mut conn, &sql);
+        assert_eq!(txt.error_code, None, "text SELECT failed for id={row_id}: {:?}", txt.error_msg);
+        assert_eq!(txt.cols[0].1, 3802, "jagged/empty-inner array must advertise JSONB (3802)");
+        assert_eq!(cell_text(&txt.rows[0][0]).as_deref(), Some(expected_json));
+
+        let bin = pg_ext(&mut conn, &sql, &[], &[], &[], &[1]);
+        assert_eq!(bin.error_code, None, "binary SELECT failed for id={row_id}: {:?}", bin.error_msg);
+        assert_eq!(bin.cols[0].1, 3802, "jagged/empty-inner binary SELECT must advertise JSONB (3802)");
+        let raw = bin.rows[0][0].as_ref().expect("non-null binary cell");
+        assert_eq!(raw[0], 1u8, "PostgreSQL binary JSONB must start with version byte 1");
+        assert_eq!(std::str::from_utf8(&raw[1..]).unwrap(), expected_json);
+    }
+
+    // Mixed result set (rectangular row 1 + jagged row 3 + empty-inner row 4) must also succeed
+    // in binary mode because RowDescription checks every row, not only the first non-null row.
+    let mixed_bin = pg_ext(
         &mut conn,
-        "SELECT mat FROM nd_arrs WHERE id = 3",
+        "SELECT mat FROM nd_arrs WHERE id IN (1, 3, 4) ORDER BY id",
         &[],
         &[],
         &[],
         &[1],
     );
+    assert_eq!(mixed_bin.error_code, None, "{:?}", mixed_bin.error_msg);
+    assert_eq!(mixed_bin.cols[0].1, 3802);
+    assert_eq!(mixed_bin.rows.len(), 3);
     assert_eq!(
-        jag_bin.error_code.as_deref(),
-        Some("22003"),
-        "jagged array in PG binary format must fail cleanly instead of emitting mis-typed text"
+        std::str::from_utf8(&mixed_bin.rows[0][0].as_ref().unwrap()[1..]).unwrap(),
+        "[[10,20],[30,40]]"
     );
-    // Connection remains usable after error.
-    let ok_after = pg_simple(&mut conn, "SELECT 1");
-    assert_eq!(ok_after.error_code, None);
+    assert_eq!(
+        std::str::from_utf8(&mixed_bin.rows[1][0].as_ref().unwrap()[1..]).unwrap(),
+        "[[1,2],[3]]"
+    );
+    assert_eq!(
+        std::str::from_utf8(&mixed_bin.rows[2][0].as_ref().unwrap()[1..]).unwrap(),
+        "[[1,2],[]]"
+    );
+
+    // Array(Array(String)) token lists with jagged and empty inner arrays also succeed in binary.
+    db.query("CREATE TABLE nd_tokens (id Int64, toks Array(Array(String))) ENGINE = MergeTree ORDER BY id")
+        .unwrap();
+    db.query("INSERT INTO nd_tokens VALUES (1, [['a', 'b'], ['c']]), (2, [['x'], []])")
+        .unwrap();
+    let tok_bin = pg_ext(
+        &mut conn,
+        "SELECT toks FROM nd_tokens ORDER BY id",
+        &[],
+        &[],
+        &[],
+        &[1],
+    );
+    assert_eq!(tok_bin.error_code, None, "{:?}", tok_bin.error_msg);
+    assert_eq!(tok_bin.cols[0].1, 3802);
+    assert_eq!(
+        std::str::from_utf8(&tok_bin.rows[0][0].as_ref().unwrap()[1..]).unwrap(),
+        "[[\"a\",\"b\"],[\"c\"]]"
+    );
+    assert_eq!(
+        std::str::from_utf8(&tok_bin.rows[1][0].as_ref().unwrap()[1..]).unwrap(),
+        "[[\"x\"],[]]"
+    );
 
     drop(conn);
     pg.stop();
@@ -862,6 +934,247 @@ fn array_membership_and_search_temporal_normalization() {
         where_rows,
         vec![vec![JsonValue::Int(1)], vec![JsonValue::Int(2)]]
     );
+
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn assert_ieee_float_row(row: &[JsonValue], expected: &[f64], ctx: &str) {
+    assert_eq!(row.len(), expected.len(), "{ctx}: row width mismatch");
+    for (i, (got, &exp)) in row.iter().zip(expected.iter()).enumerate() {
+        match got {
+            JsonValue::Float(f) => {
+                if exp.is_nan() {
+                    assert!(f.is_nan(), "{ctx} col {i}: expected NaN, got {f}");
+                } else {
+                    assert_eq!(*f, exp, "{ctx} col {i}: expected {exp}, got {f}");
+                }
+            }
+            other => panic!("{ctx} col {i}: expected IEEE Float({exp}), got {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn ieee_float_specials_persistence_reopen_and_copy_roundtrip() {
+    let dir = temp_dir("ieee_floats");
+    let exports_dir = dir.join("exports");
+    std::fs::create_dir_all(&exports_dir).unwrap();
+    let make_cfg = || {
+        let mut cfg = DbConfig::new(&dir);
+        cfg.copy_allowed_dir = Some(exports_dir.clone());
+        cfg
+    };
+
+    {
+        let db = TrajectDb::open(make_cfg()).unwrap();
+        db.query(
+            "CREATE TABLE t (id INT PRIMARY KEY, x FLOAT NOT NULL, y DOUBLE PRECISION, k FLOAT)",
+        )
+        .unwrap();
+        db.query("INSERT INTO t VALUES (1, 'NaN', 'Infinity', 'NaN'), (2, '-Infinity', '-inf', 1.0)")
+            .unwrap();
+
+        let rows = db.query("SELECT x, y, k FROM t ORDER BY id").unwrap().rows;
+        assert_eq!(rows.len(), 2);
+        assert_ieee_float_row(&rows[0], &[f64::NAN, f64::INFINITY, f64::NAN], "rel before reopen row 0");
+        assert_ieee_float_row(&rows[1], &[f64::NEG_INFINITY, f64::NEG_INFINITY, 1.0], "rel before reopen row 1");
+
+        // NaN / ±Infinity FLOAT primary keys persist and reject duplicate NaN.
+        db.query("CREATE TABLE fp (k FLOAT PRIMARY KEY, tag TEXT)")
+            .unwrap();
+        db.query("INSERT INTO fp VALUES ('NaN', 'n'), ('Infinity', 'p'), ('-Infinity', 'm')")
+            .unwrap();
+        assert!(
+            db.query("INSERT INTO fp VALUES ('NaN', 'dup')").is_err(),
+            "duplicate NaN FLOAT primary key must be rejected"
+        );
+
+        // MergeTree Float64 with NaN / ±Infinity.
+        db.query(
+            "CREATE TABLE mt_f (id Int64, x Float64, y Float64) ENGINE = MergeTree ORDER BY id",
+        )
+        .unwrap();
+        db.query("INSERT INTO mt_f VALUES (1, 'NaN', 'Infinity'), (2, '-Infinity', 1.5)")
+            .unwrap();
+        let mt_rows = db.query("SELECT x, y FROM mt_f ORDER BY id").unwrap().rows;
+        assert_ieee_float_row(&mt_rows[0], &[f64::NAN, f64::INFINITY], "mt before reopen row 0");
+        assert_ieee_float_row(&mt_rows[1], &[f64::NEG_INFINITY, 1.5], "mt before reopen row 1");
+    }
+
+    // Reopen the same directory and confirm every IEEE special survived persistence.
+    let db = TrajectDb::open(make_cfg()).unwrap();
+    let reopened = db.query("SELECT x, y, k FROM t ORDER BY id").unwrap().rows;
+    assert_eq!(reopened.len(), 2);
+    assert_ieee_float_row(&reopened[0], &[f64::NAN, f64::INFINITY, f64::NAN], "rel after reopen row 0");
+    assert_ieee_float_row(&reopened[1], &[f64::NEG_INFINITY, f64::NEG_INFINITY, 1.0], "rel after reopen row 1");
+
+    let fp_rows = db.query("SELECT tag, k FROM fp ORDER BY tag").unwrap().rows;
+    assert_eq!(fp_rows.len(), 3);
+    assert_ieee_float_row(&fp_rows[0][1..], &[f64::NEG_INFINITY], "fp -Inf");
+    assert_ieee_float_row(&fp_rows[1][1..], &[f64::NAN], "fp NaN");
+    assert_ieee_float_row(&fp_rows[2][1..], &[f64::INFINITY], "fp +Inf");
+
+    let mt_reopened = db.query("SELECT x, y FROM mt_f ORDER BY id").unwrap().rows;
+    assert_ieee_float_row(&mt_reopened[0], &[f64::NAN, f64::INFINITY], "mt after reopen row 0");
+    assert_ieee_float_row(&mt_reopened[1], &[f64::NEG_INFINITY, 1.5], "mt after reopen row 1");
+
+    // COPY FROM direct CSV and TSV with NaN, inf, -Infinity into relational table.
+    let csv_in = exports_dir.join("float_in.csv");
+    std::fs::write(&csv_in, "id,x,y,k\n1,NaN,inf,NaN\n2,-Infinity,-inf,2.5\n").unwrap();
+    let tsv_in = exports_dir.join("float_in.tsv");
+    std::fs::write(&tsv_in, "id\tx\ty\tk\n1\tNaN\tinf\tNaN\n2\t-Infinity\t-inf\t2.5\n").unwrap();
+    for (tbl, fmt, path) in [
+        ("t_csv_in", "CSV", &csv_in),
+        ("t_tsv_in", "TSV", &tsv_in),
+    ] {
+        db.query(&format!(
+            "CREATE TABLE {tbl} (id INT PRIMARY KEY, x FLOAT NOT NULL, y DOUBLE PRECISION, k FLOAT)"
+        ))
+        .unwrap();
+        db.query(&format!("COPY {tbl} FROM '{}' (FORMAT {fmt})", path.display()))
+            .unwrap();
+        let rows = db
+            .query(&format!("SELECT x, y, k FROM {tbl} ORDER BY id"))
+            .unwrap()
+            .rows;
+        assert_ieee_float_row(&rows[0], &[f64::NAN, f64::INFINITY, f64::NAN], &format!("{tbl} row 0"));
+        assert_ieee_float_row(&rows[1], &[f64::NEG_INFINITY, f64::NEG_INFINITY, 2.5], &format!("{tbl} row 1"));
+    }
+
+    // COPY TO -> COPY FROM round-trip in CSV, TSV, and JSONL for both relational FLOAT/DOUBLE
+    // and MergeTree Float64 tables.
+    for (fmt, ext) in [("CSV", "csv"), ("TSV", "tsv"), ("JSONL", "jsonl")] {
+        let rel_file = exports_dir.join(format!("rel_ieee.{ext}"));
+        let rel_dst = format!("rel_ieee_dst_{ext}");
+        db.query(&format!(
+            "CREATE TABLE {rel_dst} (id INT PRIMARY KEY, x FLOAT NOT NULL, y DOUBLE PRECISION, k FLOAT)"
+        ))
+        .unwrap();
+        db.query(&format!("COPY t TO '{}' (FORMAT {fmt})", rel_file.display()))
+            .unwrap();
+        db.query(&format!("COPY {rel_dst} FROM '{}' (FORMAT {fmt})", rel_file.display()))
+            .unwrap();
+        let rows = db
+            .query(&format!("SELECT x, y, k FROM {rel_dst} ORDER BY id"))
+            .unwrap()
+            .rows;
+        assert_ieee_float_row(&rows[0], &[f64::NAN, f64::INFINITY, f64::NAN], &format!("rel {fmt} rt row 0"));
+        assert_ieee_float_row(&rows[1], &[f64::NEG_INFINITY, f64::NEG_INFINITY, 1.0], &format!("rel {fmt} rt row 1"));
+
+        let mt_file = exports_dir.join(format!("mt_ieee.{ext}"));
+        let mt_dst = format!("mt_ieee_dst_{ext}");
+        db.query(&format!(
+            "CREATE TABLE {mt_dst} (id Int64, x Float64, y Float64) ENGINE = MergeTree ORDER BY id"
+        ))
+        .unwrap();
+        db.query(&format!("COPY mt_f TO '{}' (FORMAT {fmt})", mt_file.display()))
+            .unwrap();
+        db.query(&format!("COPY {mt_dst} FROM '{}' (FORMAT {fmt})", mt_file.display()))
+            .unwrap();
+        let mt_rt = db
+            .query(&format!("SELECT x, y FROM {mt_dst} ORDER BY id"))
+            .unwrap()
+            .rows;
+        assert_ieee_float_row(&mt_rt[0], &[f64::NAN, f64::INFINITY], &format!("mt {fmt} rt row 0"));
+        assert_ieee_float_row(&mt_rt[1], &[f64::NEG_INFINITY, 1.5], &format!("mt {fmt} rt row 1"));
+    }
+
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn exact_numeric_and_mergetree_decimal_copy_roundtrip() {
+    let dir = temp_dir("exact_numeric_copy");
+    let exports_dir = dir.join("exports");
+    std::fs::create_dir_all(&exports_dir).unwrap();
+    let mut cfg = DbConfig::new(&dir);
+    cfg.copy_allowed_dir = Some(exports_dir.clone());
+    let db = TrajectDb::open(cfg).unwrap();
+
+    let csv_in = exports_dir.join("num_in.csv");
+    std::fs::write(&csv_in, "id,a\n1,9007199254740993\n2,12345678901234567.25\n").unwrap();
+    let tsv_in = exports_dir.join("num_in.tsv");
+    std::fs::write(&tsv_in, "id\ta\n1\t9007199254740993\n2\t12345678901234567.25\n").unwrap();
+
+    let expected = vec![
+        vec![JsonValue::Int(1), JsonValue::Int(9_007_199_254_740_993)],
+        vec![
+            JsonValue::Int(2),
+            JsonValue::String("12345678901234567.25".into()),
+        ],
+    ];
+
+    // Load relational NUMERIC and MergeTree Decimal(38,2) via CSV and TSV COPY FROM.
+    for (fmt, path, rel_tbl, mt_tbl) in [
+        ("CSV", &csv_in, "rel_num_csv", "mt_dec_csv"),
+        ("TSV", &tsv_in, "rel_num_tsv", "mt_dec_tsv"),
+    ] {
+        db.query(&format!("CREATE TABLE {rel_tbl} (id INT PRIMARY KEY, a NUMERIC)"))
+            .unwrap();
+        db.query(&format!("COPY {rel_tbl} FROM '{}' (FORMAT {fmt})", path.display()))
+            .unwrap();
+        assert_eq!(
+            db.query(&format!("SELECT id, a FROM {rel_tbl} ORDER BY id"))
+                .unwrap()
+                .rows,
+            expected,
+            "relational NUMERIC {fmt} COPY FROM lost precision"
+        );
+
+        db.query(&format!(
+            "CREATE TABLE {mt_tbl} (id Int64, a Decimal(38, 2)) ENGINE = MergeTree ORDER BY id"
+        ))
+        .unwrap();
+        db.query(&format!("COPY {mt_tbl} FROM '{}' (FORMAT {fmt})", path.display()))
+            .unwrap();
+        assert_eq!(
+            db.query(&format!("SELECT id, a FROM {mt_tbl} ORDER BY id"))
+                .unwrap()
+                .rows,
+            expected,
+            "MergeTree Decimal(38,2) {fmt} COPY FROM lost precision"
+        );
+    }
+
+    // COPY TO -> COPY FROM round-trip in CSV, TSV, and JSONL for both relational NUMERIC
+    // and MergeTree Decimal(38,2).
+    for (fmt, ext) in [("CSV", "csv"), ("TSV", "tsv"), ("JSONL", "jsonl")] {
+        let rel_out = exports_dir.join(format!("rel_num_rt.{ext}"));
+        let rel_dst = format!("rel_num_rt_{ext}");
+        db.query(&format!("CREATE TABLE {rel_dst} (id INT PRIMARY KEY, a NUMERIC)"))
+            .unwrap();
+        db.query(&format!("COPY rel_num_csv TO '{}' (FORMAT {fmt})", rel_out.display()))
+            .unwrap();
+        db.query(&format!("COPY {rel_dst} FROM '{}' (FORMAT {fmt})", rel_out.display()))
+            .unwrap();
+        assert_eq!(
+            db.query(&format!("SELECT id, a FROM {rel_dst} ORDER BY id"))
+                .unwrap()
+                .rows,
+            expected,
+            "relational NUMERIC {fmt} round-trip mismatch"
+        );
+
+        let mt_out = exports_dir.join(format!("mt_dec_rt.{ext}"));
+        let mt_dst = format!("mt_dec_rt_{ext}");
+        db.query(&format!(
+            "CREATE TABLE {mt_dst} (id Int64, a Decimal(38, 2)) ENGINE = MergeTree ORDER BY id"
+        ))
+        .unwrap();
+        db.query(&format!("COPY mt_dec_csv TO '{}' (FORMAT {fmt})", mt_out.display()))
+            .unwrap();
+        db.query(&format!("COPY {mt_dst} FROM '{}' (FORMAT {fmt})", mt_out.display()))
+            .unwrap();
+        assert_eq!(
+            db.query(&format!("SELECT id, a FROM {mt_dst} ORDER BY id"))
+                .unwrap()
+                .rows,
+            expected,
+            "MergeTree Decimal(38,2) {fmt} round-trip mismatch"
+        );
+    }
 
     drop(db);
     let _ = std::fs::remove_dir_all(&dir);

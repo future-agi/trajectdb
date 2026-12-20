@@ -1258,12 +1258,39 @@ fn escape_copy_csv_str(s: &str) -> String {
     }
 }
 
+fn format_copy_float(f: f64) -> String {
+    if f.is_nan() {
+        "NaN".into()
+    } else if f == f64::INFINITY {
+        "Infinity".into()
+    } else if f == f64::NEG_INFINITY {
+        "-Infinity".into()
+    } else {
+        format!("{f}")
+    }
+}
+
+fn sanitize_jsonl_non_finite(v: &JsonValue) -> JsonValue {
+    match v {
+        JsonValue::Float(f) if !f.is_finite() => JsonValue::String(format_copy_float(*f)),
+        JsonValue::Array(arr) => {
+            JsonValue::Array(arr.iter().map(sanitize_jsonl_non_finite).collect())
+        }
+        JsonValue::Object(map) => JsonValue::Object(
+            map.iter()
+                .map(|(k, val)| (k.clone(), sanitize_jsonl_non_finite(val)))
+                .collect(),
+        ),
+        other => other.clone(),
+    }
+}
+
 fn escape_copy_csv_cell(v: &JsonValue) -> String {
     match v {
         JsonValue::Null => String::new(),
         JsonValue::Bool(b) => b.to_string(),
         JsonValue::Int(i) => i.to_string(),
-        JsonValue::Float(f) => format!("{f}"),
+        JsonValue::Float(f) => format_copy_float(*f),
         JsonValue::String(x) => escape_copy_csv_str(x),
         other => escape_copy_csv_str(&other.to_canonical_string()),
     }
@@ -1449,18 +1476,14 @@ fn parse_copy_cell_by_kind(
         Some(CopyColKind::Float) => {
             let t = raw.trim();
             match t.to_ascii_lowercase().as_str() {
-                "nan" => Ok(JsonValue::String("NaN".into())),
-                "inf" | "+inf" | "infinity" | "+infinity" => Ok(JsonValue::String("Infinity".into())),
-                "-inf" | "-infinity" => Ok(JsonValue::String("-Infinity".into())),
-                _ => match t.parse::<f64>() {
-                    Ok(f) if f.is_nan() => Ok(JsonValue::String("NaN".into())),
-                    Ok(f) if f == f64::INFINITY => Ok(JsonValue::String("Infinity".into())),
-                    Ok(f) if f == f64::NEG_INFINITY => Ok(JsonValue::String("-Infinity".into())),
-                    Ok(f) => Ok(JsonValue::Float(f)),
-                    Err(_) => Err(DbError::InvalidArgument(format!(
+                "nan" => Ok(JsonValue::Float(f64::NAN)),
+                "inf" | "+inf" | "infinity" | "+infinity" => Ok(JsonValue::Float(f64::INFINITY)),
+                "-inf" | "-infinity" => Ok(JsonValue::Float(f64::NEG_INFINITY)),
+                _ => t.parse::<f64>().map(JsonValue::Float).map_err(|_| {
+                    DbError::InvalidArgument(format!(
                         "COPY parse error at line {line_no} column '{col}': invalid float '{raw}'"
-                    ))),
-                },
+                    ))
+                }),
             }
         }
         Some(CopyColKind::Numeric) => {
@@ -1533,7 +1556,7 @@ pub fn write_copy_file(
             for r in rows {
                 let mut m = BTreeMap::new();
                 for (c, v) in columns.iter().zip(r.iter()) {
-                    m.insert(c.clone(), v.clone());
+                    m.insert(c.clone(), sanitize_jsonl_non_finite(v));
                 }
                 writeln!(f, "{}", JsonValue::Object(m).to_canonical_string())?;
             }
@@ -1555,7 +1578,7 @@ pub fn write_copy_file(
                         JsonValue::Null => "\\N".into(),
                         JsonValue::String(s) => escape_tsv_str(s),
                         JsonValue::Int(i) => i.to_string(),
-                        JsonValue::Float(fl) => format!("{fl}"),
+                        JsonValue::Float(fl) => format_copy_float(*fl),
                         JsonValue::Bool(b) => b.to_string(),
                         other => escape_tsv_str(&other.to_canonical_string()),
                     })
@@ -1593,6 +1616,62 @@ pub fn read_copy_file(
     read_copy_file_with_schema(path, allowed_dir, format, &[])
 }
 
+/// Legacy `COPY ... FROM` reader preserved for Multi-Raft entries stamped below
+/// `LEVEL_COPY_SCHEMA_TYPED` and migration replays: skips blank lines and infers scalar types
+/// from CSV cell text without schema lookups.
+pub fn read_copy_file_legacy(
+    path: impl AsRef<Path>,
+    allowed_dir: &Path,
+    format: &str,
+) -> Result<Vec<BTreeMap<String, JsonValue>>> {
+    let safe_path = validate_copy_path(path.as_ref(), allowed_dir)?;
+    let mut text = String::new();
+    std::io::Read::read_to_string(&mut open_copy_read_nofollow(&safe_path)?, &mut text)?;
+    let mut out = Vec::new();
+    match format.to_ascii_uppercase().as_str() {
+        "JSONL" | "NDJSON" | "JSONEACHROW" => {
+            for line in text.lines() {
+                let l = line.trim();
+                if l.is_empty() {
+                    continue;
+                }
+                if let JsonValue::Object(m) = json::parse(l)? {
+                    out.push(m);
+                }
+            }
+        }
+        _ => {
+            let mut lines = text.lines().filter(|l| !l.trim().is_empty());
+            let Some(header_line) = lines.next() else {
+                return Ok(out);
+            };
+            let headers = parse_csv_line(header_line);
+            for line in lines {
+                let vals = parse_csv_line(line);
+                let mut m = BTreeMap::new();
+                for (h, v) in headers.iter().zip(vals.iter()) {
+                    let parsed = if v.is_empty() {
+                        JsonValue::Null
+                    } else if v.eq_ignore_ascii_case("true") {
+                        JsonValue::Bool(true)
+                    } else if v.eq_ignore_ascii_case("false") {
+                        JsonValue::Bool(false)
+                    } else if let Ok(i) = v.parse::<i64>() {
+                        JsonValue::Int(i)
+                    } else if let Ok(fl) = v.parse::<f64>() {
+                        JsonValue::Float(fl)
+                    } else {
+                        JsonValue::String(v.clone())
+                    };
+                    m.insert(h.trim().to_string(), parsed);
+                }
+                out.push(m);
+            }
+        }
+    }
+    Ok(out)
+}
+
 /// Schema-aware `COPY ... FROM` reader: parses CSV, TSV, and JSONL according to target column
 /// types, preserves empty strings vs NULL and multiline CSV values, and rejects malformed input
 /// with the failing 1-based line number.
@@ -1624,7 +1703,34 @@ pub fn read_copy_file_with_schema(
                     ))
                 })?;
                 match parsed {
-                    JsonValue::Object(m) => out.push(m),
+                    JsonValue::Object(m) => {
+                        if schema_map.is_empty() {
+                            out.push(m);
+                        } else {
+                            let mut norm = BTreeMap::new();
+                            for (k, v) in m {
+                                let low = k.to_ascii_lowercase();
+                                if let Some(&(canon, kind)) = schema_map.get(&low) {
+                                    let coerced = match (kind, v) {
+                                        (CopyColKind::Float, JsonValue::String(ref s)) => {
+                                            parse_copy_cell_by_kind(
+                                                canon,
+                                                s,
+                                                false,
+                                                Some(CopyColKind::Float),
+                                                line_no,
+                                            )?
+                                        }
+                                        (_, other) => other,
+                                    };
+                                    norm.insert(canon.to_string(), coerced);
+                                } else {
+                                    norm.insert(k, v);
+                                }
+                            }
+                            out.push(norm);
+                        }
+                    }
                     _ => {
                         return Err(DbError::InvalidArgument(format!(
                             "COPY JSONL parse error at line {line_no}: expected JSON object"

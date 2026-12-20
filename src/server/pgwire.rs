@@ -1405,11 +1405,22 @@ fn handle_pg_session(
                                     }) => {
                                         // A result of the announced width was typed with the
                                         // announced OIDs. When a JOIN star returned other names,
-                                        // those OIDs belong to other columns: type it again.
-                                        let col_types = if !rows.is_empty()
+                                        // or when any executed row is incompatible with the
+                                        // statically planned OID (e.g. jagged or empty-inner
+                                        // nested arrays), re-infer from the executed rows before
+                                        // sending RowDescription.
+                                        let needs_retype = !rows.is_empty()
                                             && portal.col_types.len() == columns.len()
-                                            && portal.join_star_differs(&columns)
-                                        {
+                                            && (portal.join_star_differs(&columns)
+                                                || col_types.iter().enumerate().any(|(ci, ty)| {
+                                                    rows.iter()
+                                                        .filter_map(|r| r.get(ci))
+                                                        .filter(|v| !matches!(v, JsonValue::Null))
+                                                        .any(|v| {
+                                                            !pg_value_compatible_with_oid(v, ty.oid)
+                                                        })
+                                                }));
+                                        let col_types = if needs_retype {
                                             infer_result_column_types_with_schema(
                                                 &db,
                                                 &portal.bound_sql,
@@ -9679,16 +9690,18 @@ fn pg_value_compatible_with_oid(val: &JsonValue, oid: u32) -> bool {
     match (oid, val) {
         (_, JsonValue::Null) => true,
         (oid, JsonValue::Array(items)) if is_pg_array_oid(oid) => {
-            fn array_items_compatible(items: &[JsonValue], elem_oid: u32) -> bool {
-                items.iter().all(|v| match v {
-                    JsonValue::Null => true,
-                    JsonValue::Array(sub) if elem_oid != OID_JSONB => {
-                        array_items_compatible(sub, elem_oid)
-                    }
-                    other => pg_value_compatible_with_oid(other, elem_oid),
-                })
+            let elem_oid = pg_array_elem_oid(oid);
+            let allow_nested = elem_oid != OID_JSONB;
+            match analyze_pg_array_shape(items, allow_nested, 1) {
+                Ok((dims, leaves)) => {
+                    !dims.contains(&0)
+                        && leaves.iter().all(|v| {
+                            matches!(v, JsonValue::Null)
+                                || pg_value_compatible_with_oid(v, elem_oid)
+                        })
+                }
+                Err(_) => false,
             }
-            array_items_compatible(items, pg_array_elem_oid(oid))
         }
         (OID_BOOL, JsonValue::Bool(_)) => true,
         (OID_INT2, JsonValue::Int(i)) => i16::try_from(*i).is_ok(),
@@ -9852,7 +9865,11 @@ fn infer_result_column_types_with_schema(
                 .filter_map(|r| r.get(ci))
                 .find(|v| !matches!(v, JsonValue::Null));
             if let Some(soid) = schema_oid
-                && first_non_null.is_none_or(|v| pg_value_compatible_with_oid(v, soid.oid))
+                && rows
+                    .iter()
+                    .filter_map(|r| r.get(ci))
+                    .filter(|v| !matches!(v, JsonValue::Null))
+                    .all(|v| pg_value_compatible_with_oid(v, soid.oid))
             {
                 return soid;
             }
@@ -10788,6 +10805,9 @@ fn analyze_pg_array_shape(
     if let Some(sub_dims) = expected_sub_dims {
         dims.extend(sub_dims);
     }
+    if depth == 1 && dims.contains(&0) {
+        return Err("cannot encode empty inner array in PostgreSQL binary format");
+    }
     Ok((dims, leaves))
 }
 
@@ -11059,7 +11079,31 @@ fn format_pg_text_cell(v: &JsonValue, oid: u32) -> String {
             .map(|m| format_pg_timestamp_wire_text(m, true))
             .unwrap_or_else(|| format_text_cell(v)),
         OID_FLOAT4 => match v {
-            JsonValue::Float(f) => (*f as f32).to_string(),
+            JsonValue::Float(f) => {
+                if f.is_nan() {
+                    "NaN".into()
+                } else if *f == f64::INFINITY {
+                    "Infinity".into()
+                } else if *f == f64::NEG_INFINITY {
+                    "-Infinity".into()
+                } else {
+                    (*f as f32).to_string()
+                }
+            }
+            _ => format_text_cell(v),
+        },
+        OID_FLOAT8 => match v {
+            JsonValue::Float(f) => {
+                if f.is_nan() {
+                    "NaN".into()
+                } else if *f == f64::INFINITY {
+                    "Infinity".into()
+                } else if *f == f64::NEG_INFINITY {
+                    "-Infinity".into()
+                } else {
+                    format!("{f}")
+                }
+            }
             _ => format_text_cell(v),
         },
         _ => format_text_cell(v),

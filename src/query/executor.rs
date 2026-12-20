@@ -34,8 +34,8 @@ use crate::query::morsel::{ParallelMorselHashJoin, UNMATCHED_ROW_SENTINEL};
 use crate::query::namespace::implicit_alias;
 use crate::query::planner::{build_select_plan, row_group_may_match, segment_may_match, PushdownHints};
 use crate::security::{
-    read_copy_file_with_schema, validate_copy_path, write_copy_file, CopyColKind, RlsPolicy,
-    RoleDef,
+    read_copy_file_legacy, read_copy_file_with_schema, validate_copy_path, write_copy_file,
+    CopyColKind, RlsPolicy, RoleDef,
 };
 use crate::storage::columnar_seg::ColumnarSegment;
 use crate::storage::custom_tables::{
@@ -6009,7 +6009,13 @@ pub(crate) fn execute_statement_inner(
                                     next_rows.push(row.clone());
                                 }
                             }
-                            tbl.validate_and_replace_rows(next_rows, &modified_indices)?;
+                            let assigned_cols: Vec<&str> =
+                                assignments.iter().map(|(c, _)| c.as_str()).collect();
+                            tbl.validate_and_replace_rows(
+                                next_rows,
+                                &modified_indices,
+                                &assigned_cols,
+                            )?;
                             Ok(count)
                         })?;
                         affected += updated;
@@ -6441,7 +6447,9 @@ pub(crate) fn execute_statement_inner(
                         next_rows.push(row.clone());
                     }
                 }
-                tbl.validate_and_replace_rows(next_rows, &modified_indices)?;
+                let assigned_cols: Vec<&str> =
+                    assignments.iter().map(|(c, _)| c.as_str()).collect();
+                tbl.validate_and_replace_rows(next_rows, &modified_indices, &assigned_cols)?;
                 Ok(count)
             })?;
             db.bump_data_generation();
@@ -7056,7 +7064,15 @@ pub(crate) fn execute_statement_inner(
         } => {
             let allowed_dir = db.copy_allowed_dir()?;
             validate_copy_path(std::path::Path::new(&path), &allowed_dir)?;
-            let count = if let Some(actual_name) = resolve_custom_table_name(db, &table) {
+            let schema_typed = !crate::cluster::apply_level::replicated_apply_below(
+                crate::cluster::apply_level::LEVEL_COPY_SCHEMA_TYPED,
+            );
+            let count = if !schema_typed {
+                let imported_rows = read_copy_file_legacy(&path, &allowed_dir, &format)?;
+                let n = db.insert_into_table_in(session_id, &table, imported_rows)?;
+                db.bump_data_generation();
+                n
+            } else if let Some(actual_name) = resolve_custom_table_name(db, &table) {
                 let schema = db.custom_tables().describe_table(&actual_name)?;
                 let col_schema: Vec<(String, CopyColKind)> = schema
                     .columns
@@ -28356,9 +28372,8 @@ fn custom_col_type_to_copy_kind(ct: &CustomColType) -> CopyColKind {
         | CustomColType::UInt32
         | CustomColType::UInt64
         | CustomColType::UInt128 => CopyColKind::Int,
-        CustomColType::Float32 | CustomColType::Float64 | CustomColType::Decimal { .. } => {
-            CopyColKind::Float
-        }
+        CustomColType::Float32 | CustomColType::Float64 => CopyColKind::Float,
+        CustomColType::Decimal { .. } => CopyColKind::Numeric,
         CustomColType::Bool => CopyColKind::Bool,
         CustomColType::Array(_)
         | CustomColType::Map(_, _)
@@ -103060,6 +103075,280 @@ mod tests {
             let _migration = crate::engine::ReplicatedApplyGuard::enter(0);
             assert_eq!(eval_has(), JsonValue::Bool(false), "migration outside Raft keeps legacy comparison");
         }
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_duplicate_pk_updates_collision_guard_and_repair_e2e() {
+        let dir = test_temp_dir("legacy_dup_pk_e2e");
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        db.query("CREATE TABLE t (id INT PRIMARY KEY, note TEXT)")
+            .unwrap();
+
+        // Seed legacy duplicate primary keys (1, 1.0, '1') plus distinct row 2 under legacy apply.
+        {
+            let _legacy = crate::engine::ReplicatedApplyGuard::enter(0);
+            db.query("INSERT INTO t VALUES (1, 'a')").unwrap();
+            db.query("INSERT INTO t VALUES (1.0, 'b')").unwrap();
+            db.query("INSERT INTO t VALUES ('1', 'c')").unwrap();
+            db.query("INSERT INTO t VALUES (2, 'd')").unwrap();
+        }
+        assert_eq!(db.query("SELECT COUNT(*) FROM t").unwrap().rows[0][0], JsonValue::Int(4));
+
+        // Non-PK UPDATE targeting one legacy duplicate by non-key column must succeed.
+        db.query("UPDATE t SET note = 'b2' WHERE note = 'b'").unwrap();
+        // Non-PK UPDATE matching all three legacy duplicates via WHERE id = 1 must succeed.
+        db.query("UPDATE t SET note = 'x' WHERE id = 1").unwrap();
+        let id1_notes = db.query("SELECT note FROM t WHERE id = 1").unwrap().rows;
+        assert_eq!(
+            id1_notes,
+            vec![
+                vec![JsonValue::String("x".into())],
+                vec![JsonValue::String("x".into())],
+                vec![JsonValue::String("x".into())],
+            ]
+        );
+        // Unfiltered non-PK UPDATE across the entire table must succeed.
+        db.query("UPDATE t SET note = 'all'").unwrap();
+        let all_notes = db.query("SELECT note FROM t").unwrap().rows;
+        assert_eq!(all_notes.len(), 4);
+        assert!(all_notes.iter().all(|r| r[0] == JsonValue::String("all".into())));
+
+        // Changing another row's PK to 1 must still fail, both single-row and multi-row.
+        assert!(
+            db.query("UPDATE t SET id = 1 WHERE id = 2").is_err(),
+            "PK-changing UPDATE of row 2 to occupied key 1 must fail"
+        );
+        assert!(
+            db.query("UPDATE t SET id = 1").is_err(),
+            "unfiltered UPDATE collapsing row 2 onto occupied key 1 must fail"
+        );
+
+        // Clean table multi-row UPDATE collapsing two distinct PKs must also fail.
+        db.query("CREATE TABLE clean_t (id INT PRIMARY KEY, note TEXT)")
+            .unwrap();
+        db.query("INSERT INTO clean_t VALUES (5, 'five'), (6, 'six')")
+            .unwrap();
+        assert!(db.query("UPDATE clean_t SET id = 5").is_err());
+        assert!(db.query("UPDATE clean_t SET id = 5 WHERE id IN (5, 6)").is_err());
+
+        // Documented repair statement leaves exactly one row per normalized primary key.
+        db.query(
+            "DELETE FROM t WHERE _rowid NOT IN (SELECT MIN(_rowid) FROM t GROUP BY CAST(id AS INT))",
+        )
+        .unwrap();
+        db.query("UPDATE t SET id = CAST(id AS INT)").unwrap();
+        assert_eq!(
+            db.query("SELECT id FROM t ORDER BY id").unwrap().rows,
+            vec![vec![JsonValue::Int(1)], vec![JsonValue::Int(2)]]
+        );
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_untouched_columns_preserved_on_relational_update_e2e() {
+        let dir = test_temp_dir("legacy_untouched_cols_e2e");
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        db.query("CREATE TABLE t (id INT PRIMARY KEY, v INT, note TEXT, tag TEXT)")
+            .unwrap();
+
+        {
+            let _legacy = crate::engine::ReplicatedApplyGuard::enter(0);
+            db.query("INSERT INTO t VALUES (1, 'abc', 'x', 5)").unwrap();
+            db.query("INSERT INTO t VALUES (2, 1.5, 'x', 6)").unwrap();
+            db.query("INSERT INTO t VALUES (3, 1099511627776, 'x', 7)")
+                .unwrap();
+        }
+
+        // Updating only `note` must succeed for all three legacy rows and preserve untouched
+        // `v` and `tag` values verbatim.
+        for id in [1, 2, 3] {
+            db.query(&format!("UPDATE t SET note = 'y' WHERE id = {id}"))
+                .unwrap();
+        }
+        let rows = db
+            .query("SELECT id, v, note, tag FROM t ORDER BY id")
+            .unwrap()
+            .rows;
+        assert_eq!(
+            rows,
+            vec![
+                vec![
+                    JsonValue::Int(1),
+                    JsonValue::String("abc".into()),
+                    JsonValue::String("y".into()),
+                    JsonValue::Int(5),
+                ],
+                vec![
+                    JsonValue::Int(2),
+                    JsonValue::Float(1.5),
+                    JsonValue::String("y".into()),
+                    JsonValue::Int(6),
+                ],
+                vec![
+                    JsonValue::Int(3),
+                    JsonValue::Int(1_099_511_627_776),
+                    JsonValue::String("y".into()),
+                    JsonValue::Int(7),
+                ],
+            ]
+        );
+
+        // Explicitly assigning an invalid or overflowing value to `v` must still be refused.
+        assert!(db.query("UPDATE t SET v = 'bad' WHERE id = 1").is_err());
+        assert!(db.query("UPDATE t SET v = 1099511627776 WHERE id = 1").is_err());
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn copy_from_parsing_and_custom_target_follow_entry_apply_level() {
+        use crate::cluster::apply_level::{ApplyLevelScope, LEVEL_COPY_SCHEMA_TYPED};
+
+        let dir = test_temp_dir("apply_level_copy_from");
+        let exports_dir = dir.join("exports");
+        std::fs::create_dir_all(&exports_dir).unwrap();
+        let mut cfg = DbConfig::new(&dir);
+        cfg.copy_allowed_dir = Some(exports_dir.clone());
+        let db = TrajectDb::open(cfg).unwrap();
+
+        let legacy_csv = exports_dir.join("seed.csv");
+        std::fs::write(&legacy_csv, "id,s,n\n1,007,\n\n2,true,5\n").unwrap();
+        let strict_csv = exports_dir.join("strict.csv");
+        std::fs::write(&strict_csv, "id,s,n\n1,007,\n2,true,5\n").unwrap();
+        let mt_csv = exports_dir.join("mt.csv");
+        std::fs::write(&mt_csv, "id,s\n1,007\n").unwrap();
+
+        db.query("CREATE TABLE mt (id Int64, s String) ENGINE = MergeTree ORDER BY id")
+            .unwrap();
+
+        let expected_legacy = vec![
+            vec![JsonValue::Int(1), JsonValue::Int(7), JsonValue::Null],
+            vec![JsonValue::Int(2), JsonValue::Bool(true), JsonValue::Int(5)],
+        ];
+        let expected_strict = vec![
+            vec![
+                JsonValue::Int(1),
+                JsonValue::String("007".into()),
+                JsonValue::Null,
+            ],
+            vec![
+                JsonValue::Int(2),
+                JsonValue::String("true".into()),
+                JsonValue::Int(5),
+            ],
+        ];
+
+        // 1. Inside Multi-Raft apply at level 1: legacy type inference, blank line skipped,
+        //    and COPY into MergeTree table returns NotFound.
+        db.query("CREATE TABLE t_lvl1 (id INT PRIMARY KEY, s TEXT, n INT)")
+            .unwrap();
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 51, || {
+            let _below = ApplyLevelScope::enter(LEVEL_COPY_SCHEMA_TYPED - 1);
+            db.query(&format!(
+                "COPY t_lvl1 FROM '{}' (FORMAT CSV)",
+                legacy_csv.display()
+            ))
+            .unwrap();
+            let err = db
+                .query(&format!("COPY mt FROM '{}' (FORMAT CSV)", mt_csv.display()))
+                .unwrap_err();
+            assert!(
+                matches!(err, DbError::NotFound(_)),
+                "level-1 COPY into custom table must return NotFound, got {err:?}"
+            );
+        });
+        assert_eq!(
+            db.query("SELECT id, s, n FROM t_lvl1 ORDER BY id")
+                .unwrap()
+                .rows,
+            expected_legacy
+        );
+
+        // 2. Under ReplicatedApplyGuard::enter(0) (migration replay): same legacy behavior.
+        db.query("CREATE TABLE t_mig (id INT PRIMARY KEY, s TEXT, n INT)")
+            .unwrap();
+        {
+            let _mig = crate::engine::ReplicatedApplyGuard::enter(0);
+            db.query(&format!(
+                "COPY t_mig FROM '{}' (FORMAT CSV)",
+                legacy_csv.display()
+            ))
+            .unwrap();
+            let err = db
+                .query(&format!("COPY mt FROM '{}' (FORMAT CSV)", mt_csv.display()))
+                .unwrap_err();
+            assert!(
+                matches!(err, DbError::NotFound(_)),
+                "migration COPY into custom table must return NotFound, got {err:?}"
+            );
+        }
+        assert_eq!(
+            db.query("SELECT id, s, n FROM t_mig ORDER BY id")
+                .unwrap()
+                .rows,
+            expected_legacy
+        );
+
+        // 3. Inside Multi-Raft apply at level 2: schema-typed parsing, blank line rejected,
+        //    and custom-table COPY FROM succeeds.
+        db.query("CREATE TABLE t_lvl2 (id INT PRIMARY KEY, s TEXT, n INT)")
+            .unwrap();
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 52, || {
+            let _adopted = ApplyLevelScope::enter(LEVEL_COPY_SCHEMA_TYPED);
+            assert!(
+                db.query(&format!(
+                    "COPY t_lvl2 FROM '{}' (FORMAT CSV)",
+                    legacy_csv.display()
+                ))
+                .is_err(),
+                "level-2 COPY must reject blank line"
+            );
+            db.query(&format!(
+                "COPY t_lvl2 FROM '{}' (FORMAT CSV)",
+                strict_csv.display()
+            ))
+            .unwrap();
+            db.query(&format!("COPY mt FROM '{}' (FORMAT CSV)", mt_csv.display()))
+                .unwrap();
+        });
+        assert_eq!(
+            db.query("SELECT id, s, n FROM t_lvl2 ORDER BY id")
+                .unwrap()
+                .rows,
+            expected_strict
+        );
+        assert_eq!(
+            db.query("SELECT id, s FROM mt ORDER BY id").unwrap().rows,
+            vec![vec![JsonValue::Int(1), JsonValue::String("007".into())]]
+        );
+
+        // 4. Direct statement: schema-typed parsing and custom-table COPY FROM succeed.
+        db.query("CREATE TABLE t_direct (id INT PRIMARY KEY, s TEXT, n INT)")
+            .unwrap();
+        assert!(
+            db.query(&format!(
+                "COPY t_direct FROM '{}' (FORMAT CSV)",
+                legacy_csv.display()
+            ))
+            .is_err()
+        );
+        db.query(&format!(
+            "COPY t_direct FROM '{}' (FORMAT CSV)",
+            strict_csv.display()
+        ))
+        .unwrap();
+        assert_eq!(
+            db.query("SELECT id, s, n FROM t_direct ORDER BY id")
+                .unwrap()
+                .rows,
+            expected_strict
+        );
+
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
     }

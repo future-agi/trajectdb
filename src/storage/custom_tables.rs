@@ -5620,23 +5620,62 @@ impl CustomColType {
                 }
                 other => other.clone(),
             },
-            CustomColType::Float32 => match coerce_f64(val) {
+            CustomColType::Float32 => match coerce_f64_with_specials(val) {
                 JsonValue::Float(f) => JsonValue::Float((f as f32) as f64),
                 other => other,
             },
-            CustomColType::Float64 => coerce_f64(val),
-            CustomColType::Decimal { scale, .. } => match coerce_f64(val) {
-                JsonValue::Float(f) if f.is_finite() => {
-                    if *scale <= 12 {
-                        let factor = 10f64.powi(*scale as i32);
-                        let rounded = (f * factor).round() / factor;
-                        JsonValue::Float(if rounded.is_finite() { rounded } else { f })
-                    } else {
-                        JsonValue::Float(f)
+            CustomColType::Float64 => coerce_f64_with_specials(val),
+            CustomColType::Decimal { scale, .. } => {
+                if !crate::cluster::apply_level::replicated_apply_below(
+                    crate::cluster::apply_level::LEVEL_RELATIONAL_TYPE_COERCION,
+                ) {
+                    match val {
+                        JsonValue::Int(i) if i.unsigned_abs() > (1u64 << 53) => {
+                            return JsonValue::Int(*i);
+                        }
+                        JsonValue::String(s) => {
+                            let trimmed = s.trim();
+                            let body = trimmed.strip_prefix(['+', '-']).unwrap_or(trimmed);
+                            let valid_dec = !trimmed.contains(['e', 'E'])
+                                && match body.split_once('.') {
+                                    Some((int_p, frac_p)) => {
+                                        (!int_p.is_empty() || !frac_p.is_empty())
+                                            && int_p.bytes().all(|b| b.is_ascii_digit())
+                                            && frac_p.bytes().all(|b| b.is_ascii_digit())
+                                    }
+                                    None => {
+                                        !body.is_empty() && body.bytes().all(|b| b.is_ascii_digit())
+                                    }
+                                };
+                            if valid_dec {
+                                let sig_digits =
+                                    body.bytes().filter(|b| b.is_ascii_digit()).count();
+                                if sig_digits > 15 {
+                                    if !trimmed.contains('.')
+                                        && let Ok(i) = trimmed.parse::<i64>()
+                                    {
+                                        return JsonValue::Int(i);
+                                    }
+                                    return JsonValue::String(trimmed.to_string());
+                                }
+                            }
+                        }
+                        _ => {}
                     }
                 }
-                other => other,
-            },
+                match coerce_f64(val) {
+                    JsonValue::Float(f) if f.is_finite() => {
+                        if *scale <= 12 {
+                            let factor = 10f64.powi(*scale as i32);
+                            let rounded = (f * factor).round() / factor;
+                            JsonValue::Float(if rounded.is_finite() { rounded } else { f })
+                        } else {
+                            JsonValue::Float(f)
+                        }
+                    }
+                    other => other,
+                }
+            }
             CustomColType::Bool => match val {
                 JsonValue::Bool(b) => JsonValue::Bool(*b),
                 JsonValue::Int(i) => JsonValue::Bool(*i != 0),
@@ -5975,6 +6014,22 @@ fn coerce_f64(val: &JsonValue) -> JsonValue {
             .unwrap_or_else(|| val.clone()),
         other => other.clone(),
     }
+}
+
+fn coerce_f64_with_specials(val: &JsonValue) -> JsonValue {
+    if let JsonValue::String(s) = val
+        && !crate::cluster::apply_level::replicated_apply_below(
+            crate::cluster::apply_level::LEVEL_RELATIONAL_TYPE_COERCION,
+        )
+    {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "nan" => return JsonValue::Float(f64::NAN),
+            "inf" | "+inf" | "infinity" | "+infinity" => return JsonValue::Float(f64::INFINITY),
+            "-inf" | "-infinity" => return JsonValue::Float(f64::NEG_INFINITY),
+            _ => {}
+        }
+    }
+    coerce_f64(val)
 }
 
 fn coerce_enum_i8(val: &JsonValue, entries: &[(String, i8)]) -> JsonValue {
@@ -9719,7 +9774,12 @@ impl StoredRow {
     fn to_json(&self) -> JsonValue {
         let mut m = BTreeMap::new();
         m.insert("seq".into(), JsonValue::Int(self.write_seq as i64));
-        m.insert("data".into(), JsonValue::Object((*self.data).clone()));
+        let data_val = JsonValue::Object((*self.data).clone());
+        let non_finite = crate::codec::json::collect_non_finite_floats(&data_val);
+        if !non_finite.is_empty() {
+            m.insert("non_finite_floats".into(), JsonValue::Array(non_finite));
+        }
+        m.insert("data".into(), data_val);
         JsonValue::Object(m)
     }
 
@@ -9729,15 +9789,26 @@ impl StoredRow {
             .or_else(|| v.get("write_seq"))
             .and_then(|x| x.as_u64())
             .unwrap_or(0);
-        let data = match v.get("data") {
-            Some(JsonValue::Object(m)) => Arc::new(m.clone()),
+        let mut data_val = match v.get("data") {
+            Some(obj @ JsonValue::Object(_)) => obj.clone(),
             _ => {
                 return Err(DbError::Corruption(
                     "stored custom table row missing object data".into(),
                 ));
             }
         };
-        Ok(Self { write_seq, data })
+        if let Some(nf) = v.get("non_finite_floats").and_then(|x| x.as_array()) {
+            crate::codec::json::restore_non_finite_floats(&mut data_val, nf);
+        }
+        let JsonValue::Object(m) = data_val else {
+            return Err(DbError::Corruption(
+                "stored custom table row missing object data".into(),
+            ));
+        };
+        Ok(Self {
+            write_seq,
+            data: Arc::new(m),
+        })
     }
 }
 
@@ -95089,8 +95160,14 @@ impl CtTypedCol {
                     vals.push(0.0);
                     ct_push_null_bit(nulls, row_idx, true);
                     true
-                } else if let Some(f) = val.and_then(JsonValue::as_f64) {
-                    vals.push(f);
+                } else if let Some(JsonValue::Float(f)) = val {
+                    vals.push(*f);
+                    ct_push_null_bit(nulls, row_idx, false);
+                    true
+                } else if let Some(JsonValue::Int(i)) = val
+                    && i.unsigned_abs() <= (1u64 << 53)
+                {
+                    vals.push(*i as f64);
                     ct_push_null_bit(nulls, row_idx, false);
                     true
                 } else {

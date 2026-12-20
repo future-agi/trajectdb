@@ -94,9 +94,12 @@ impl UserTable {
                     let new_pk = row.get(&col.name).unwrap_or(&JsonValue::Null);
                     let dup = self.rows.iter().any(|existing| {
                         existing.get(&col.name).is_some_and(|ex_val| {
+                            if pk_values_equal(ex_val, new_pk) {
+                                return true;
+                            }
                             let norm_ex = coerce_relational_value(col, ex_val, &self.name)
                                 .unwrap_or_else(|_| ex_val.clone());
-                            norm_ex == *new_pk
+                            pk_values_equal(&norm_ex, new_pk)
                         })
                     });
                     if dup {
@@ -104,7 +107,7 @@ impl UserTable {
                             "UNIQUE / PRIMARY KEY constraint violated on '{}.{}' = {}",
                             self.name,
                             col.name,
-                            new_pk.to_canonical_string()
+                            format_relational_val_for_err(new_pk)
                         )));
                     }
                 }
@@ -149,13 +152,21 @@ impl UserTable {
         &mut self,
         mut next_rows: Vec<BTreeMap<String, JsonValue>>,
         modified_indices: &[usize],
+        assigned_cols: &[&str],
     ) -> Result<()> {
         if relational_type_coercion_enabled() {
+            // Only coerce columns explicitly assigned by the UPDATE so pre-existing legacy
+            // values in untouched columns neither block the statement nor are silently rewritten.
             for &idx in modified_indices {
                 if let Some(row) = next_rows.get_mut(idx) {
                     for col in &self.columns {
-                        let raw =
-                            take_column_value(row, &col.name).unwrap_or(JsonValue::Null);
+                        let is_assigned = assigned_cols
+                            .iter()
+                            .any(|assigned| assigned.eq_ignore_ascii_case(&col.name));
+                        if !is_assigned {
+                            continue;
+                        }
+                        let raw = take_column_value(row, &col.name).unwrap_or(JsonValue::Null);
                         let coerced = coerce_relational_value(col, &raw, &self.name)?;
                         row.insert(col.name.clone(), coerced);
                     }
@@ -165,45 +176,42 @@ impl UserTable {
             if !modified_set.is_empty() {
                 for col in &self.columns {
                     if col.primary_key {
-                        let mut existing_keys: HashSet<String> =
+                        // Seed occupied keys from ALL unmodified rows AND ALL modified rows whose
+                        // own normalized primary key is unchanged. That preserves updatability for
+                        // pre-existing legacy duplicates while preventing any PK-changing row in a
+                        // single- or multi-row UPDATE from colliding with a kept key.
+                        let mut occupied_keys: HashSet<String> =
                             HashSet::with_capacity(next_rows.len());
-                        let mut modified_keys: HashSet<String> =
-                            HashSet::with_capacity(modified_set.len());
-                        // Seed unmodified rows first without rejecting legacy duplicate keys
-                        // written before PK normalization was enabled.
+                        let mut pk_changed: Vec<(String, String)> = Vec::new();
                         for (idx, row) in next_rows.iter().enumerate() {
-                            if modified_set.contains(&idx) {
-                                continue;
-                            }
                             let val = row.get(&col.name).unwrap_or(&JsonValue::Null);
                             let norm = coerce_relational_value(col, val, &self.name)
                                 .unwrap_or_else(|_| val.clone());
-                            existing_keys.insert(norm.to_canonical_string());
+                            let key = canonical_pk_key(&norm);
+                            if !modified_set.contains(&idx) {
+                                occupied_keys.insert(key);
+                                continue;
+                            }
+                            let pk_unchanged = self.rows.get(idx).is_some_and(|old_row| {
+                                let old_val = old_row.get(&col.name).unwrap_or(&JsonValue::Null);
+                                let old_norm = coerce_relational_value(col, old_val, &self.name)
+                                    .unwrap_or_else(|_| old_val.clone());
+                                canonical_pk_key(&old_norm) == key
+                            });
+                            if pk_unchanged {
+                                occupied_keys.insert(key);
+                            } else {
+                                pk_changed.push((key, format_relational_val_for_err(&norm)));
+                            }
                         }
-                        for &idx in &modified_set {
-                            if let Some(row) = next_rows.get(idx) {
-                                let val = row.get(&col.name).unwrap_or(&JsonValue::Null);
-                                let norm = coerce_relational_value(col, val, &self.name)
-                                    .unwrap_or_else(|_| val.clone());
-                                let key = norm.to_canonical_string();
-                                // Permit updating a legacy duplicate-key row when its own PK is
-                                // unchanged (comparing against the pre-update row in `self.rows`).
-                                let pk_unchanged = self.rows.get(idx).is_some_and(|old_row| {
-                                    let old_val = old_row.get(&col.name).unwrap_or(&JsonValue::Null);
-                                    let old_norm = coerce_relational_value(col, old_val, &self.name)
-                                        .unwrap_or_else(|_| old_val.clone());
-                                    old_norm.to_canonical_string() == key
-                                });
-                                if pk_unchanged {
-                                    continue;
-                                }
-                                if existing_keys.contains(&key) || !modified_keys.insert(key.clone())
-                                {
-                                    return Err(DbError::InvalidArgument(format!(
-                                        "UNIQUE / PRIMARY KEY constraint violated on '{}.{}' = {key}",
-                                        self.name, col.name
-                                    )));
-                                }
+                        let mut claimed_new_keys: HashSet<String> =
+                            HashSet::with_capacity(pk_changed.len());
+                        for (key, display) in pk_changed {
+                            if occupied_keys.contains(&key) || !claimed_new_keys.insert(key) {
+                                return Err(DbError::InvalidArgument(format!(
+                                    "UNIQUE / PRIMARY KEY constraint violated on '{}.{}' = {display}",
+                                    self.name, col.name
+                                )));
                             }
                         }
                     }
@@ -221,15 +229,17 @@ impl UserTable {
             "columns".into(),
             JsonValue::Array(self.columns.iter().map(|c| c.to_json()).collect()),
         );
-        m.insert(
-            "rows".into(),
-            JsonValue::Array(
-                self.rows
-                    .iter()
-                    .map(|r| JsonValue::Object(r.clone()))
-                    .collect(),
-            ),
+        let rows_val = JsonValue::Array(
+            self.rows
+                .iter()
+                .map(|r| JsonValue::Object(r.clone()))
+                .collect(),
         );
+        let non_finite = json::collect_non_finite_floats(&rows_val);
+        if !non_finite.is_empty() {
+            m.insert("non_finite_floats".into(), JsonValue::Array(non_finite));
+        }
+        m.insert("rows".into(), rows_val);
         m.insert("next_rowid".into(), JsonValue::Int(self.next_rowid as i64));
         m.insert("created_ns".into(), JsonValue::Int(self.created_ns as i64));
         m.insert("updated_ns".into(), JsonValue::Int(self.updated_ns as i64));
@@ -248,11 +258,18 @@ impl UserTable {
                 columns.push(ColumnDef::from_json(c)?);
             }
         }
+        let mut rows_val = v
+            .get("rows")
+            .cloned()
+            .unwrap_or_else(|| JsonValue::Array(Vec::new()));
+        if let Some(nf) = v.get("non_finite_floats").and_then(|x| x.as_array()) {
+            json::restore_non_finite_floats(&mut rows_val, nf);
+        }
         let mut rows = Vec::new();
-        if let Some(arr) = v.get("rows").and_then(|x| x.as_array()) {
+        if let JsonValue::Array(arr) = rows_val {
             for r in arr {
                 if let JsonValue::Object(map) = r {
-                    rows.push(map.clone());
+                    rows.push(map);
                 }
             }
         }
@@ -286,6 +303,43 @@ pub(crate) fn relational_type_coercion_enabled() -> bool {
     !crate::cluster::apply_level::replicated_apply_below(
         crate::cluster::apply_level::LEVEL_RELATIONAL_TYPE_COERCION,
     )
+}
+
+fn canonical_pk_key(v: &JsonValue) -> String {
+    match v {
+        JsonValue::Float(f) => {
+            if f.is_nan() {
+                "float:NaN".into()
+            } else if *f == f64::INFINITY {
+                "float:+Infinity".into()
+            } else if *f == f64::NEG_INFINITY {
+                "float:-Infinity".into()
+            } else if *f == 0.0 {
+                "float:0.0".into()
+            } else {
+                format!("float:{f}")
+            }
+        }
+        other => other.to_canonical_string(),
+    }
+}
+
+fn pk_values_equal(a: &JsonValue, b: &JsonValue) -> bool {
+    match (a, b) {
+        (JsonValue::Float(fa), JsonValue::Float(fb)) => {
+            (fa.is_nan() && fb.is_nan()) || fa == fb
+        }
+        _ => a == b,
+    }
+}
+
+fn format_relational_val_for_err(v: &JsonValue) -> String {
+    match v {
+        JsonValue::Float(f) if f.is_nan() => "NaN".into(),
+        JsonValue::Float(f) if *f == f64::INFINITY => "Infinity".into(),
+        JsonValue::Float(f) if *f == f64::NEG_INFINITY => "-Infinity".into(),
+        other => other.to_canonical_string(),
+    }
 }
 
 fn take_column_value(row: &mut BTreeMap<String, JsonValue>, col_name: &str) -> Option<JsonValue> {
@@ -455,15 +509,28 @@ fn coerce_numeric_value(
 ) -> Result<JsonValue> {
     match val {
         JsonValue::Int(i) => Ok(JsonValue::Int(*i)),
-        JsonValue::Float(f) => Ok(JsonValue::Float(*f)),
+        JsonValue::Float(f) => {
+            if f.is_nan() {
+                Ok(JsonValue::String("NaN".into()))
+            } else if *f == f64::INFINITY {
+                Ok(JsonValue::String("Infinity".into()))
+            } else if *f == f64::NEG_INFINITY {
+                Ok(JsonValue::String("-Infinity".into()))
+            } else {
+                Ok(JsonValue::Float(if *f == 0.0 { 0.0 } else { *f }))
+            }
+        }
         JsonValue::String(s) => {
             let t = s.trim();
             let lower = t.to_ascii_lowercase();
-            if matches!(
-                lower.as_str(),
-                "nan" | "inf" | "+inf" | "-inf" | "infinity" | "+infinity" | "-infinity"
-            ) {
-                return Ok(JsonValue::String(t.to_string()));
+            if lower == "nan" {
+                return Ok(JsonValue::String("NaN".into()));
+            }
+            if matches!(lower.as_str(), "inf" | "+inf" | "infinity" | "+infinity") {
+                return Ok(JsonValue::String("Infinity".into()));
+            }
+            if matches!(lower.as_str(), "-inf" | "-infinity") {
+                return Ok(JsonValue::String("-Infinity".into()));
             }
             let body = t.strip_prefix(['+', '-']).unwrap_or(t);
             let (mantissa, exp_ok) = match body.split_once(['e', 'E']) {
@@ -494,7 +561,7 @@ fn coerce_numeric_value(
             "invalid input syntax for type {} on column '{table_name}.{}': {}",
             col.col_type,
             col.name,
-            other.to_canonical_string()
+            format_relational_val_for_err(other)
         ))),
     }
 }
@@ -529,20 +596,18 @@ fn coerce_float_value(
                 "invalid input syntax for type {} on column '{table_name}.{}': {}",
                 col.col_type,
                 col.name,
-                other.to_canonical_string()
+                format_relational_val_for_err(other)
             )));
         }
     };
-    // Store non-finite IEEE floats as canonical strings so JSON serialization and persistence
-    // never silently convert NaN / ±Infinity into NULL (including NOT NULL columns and PKs).
     if f.is_nan() {
-        return Ok(JsonValue::String("NaN".into()));
+        return Ok(JsonValue::Float(f64::NAN));
     }
     if f == f64::INFINITY {
-        return Ok(JsonValue::String("Infinity".into()));
+        return Ok(JsonValue::Float(f64::INFINITY));
     }
     if f == f64::NEG_INFINITY {
-        return Ok(JsonValue::String("-Infinity".into()));
+        return Ok(JsonValue::Float(f64::NEG_INFINITY));
     }
     Ok(JsonValue::Float(if f == 0.0 { 0.0 } else { f }))
 }
@@ -885,12 +950,12 @@ mod tests {
 
     #[test]
     fn relational_float_specials_exact_numeric_and_legacy_dup_pk_update() {
-        // 1. FLOAT / REAL / DOUBLE accept NaN and ±Infinity without error.
+        // 1. FLOAT / REAL / DOUBLE store and persist actual IEEE NaN and ±Infinity values.
         let mut f_tbl = UserTable::new(
             "floats_rel".into(),
             vec![
                 ColumnDef { name: "id".into(), col_type: "INT".into(), primary_key: true, not_null: true },
-                ColumnDef { name: "x".into(), col_type: "FLOAT".into(), primary_key: false, not_null: false },
+                ColumnDef { name: "x".into(), col_type: "FLOAT".into(), primary_key: false, not_null: true },
                 ColumnDef { name: "y".into(), col_type: "DOUBLE PRECISION".into(), primary_key: false, not_null: false },
             ],
         );
@@ -899,18 +964,20 @@ mod tests {
         r1.insert("x".into(), JsonValue::String("NaN".into()));
         r1.insert("y".into(), JsonValue::String("Infinity".into()));
         f_tbl.validate_and_insert(r1).unwrap();
-        assert_eq!(f_tbl.rows[0]["x"], JsonValue::String("NaN".into()));
-        assert_eq!(f_tbl.rows[0]["y"], JsonValue::String("Infinity".into()));
 
         let mut r2 = BTreeMap::new();
         r2.insert("id".into(), JsonValue::Int(2));
         r2.insert("x".into(), JsonValue::String("-inf".into()));
         r2.insert("y".into(), JsonValue::Float(f64::NEG_INFINITY));
         f_tbl.validate_and_insert(r2).unwrap();
-        assert_eq!(f_tbl.rows[1]["x"], JsonValue::String("-Infinity".into()));
-        assert_eq!(f_tbl.rows[1]["y"], JsonValue::String("-Infinity".into()));
 
-        // 2. NUMERIC / DECIMAL preserve exact precision (never downcast to f64).
+        let reloaded = UserTable::decode_bin(&f_tbl.encode_bin()).unwrap();
+        assert!(matches!(reloaded.rows[0]["x"], JsonValue::Float(f) if f.is_nan()));
+        assert_eq!(reloaded.rows[0]["y"], JsonValue::Float(f64::INFINITY));
+        assert_eq!(reloaded.rows[1]["x"], JsonValue::Float(f64::NEG_INFINITY));
+        assert_eq!(reloaded.rows[1]["y"], JsonValue::Float(f64::NEG_INFINITY));
+
+        // 2. NUMERIC / DECIMAL preserve exact precision and non-finite specials across encode/decode.
         let mut n_tbl = UserTable::new(
             "num_rel".into(),
             vec![
@@ -933,13 +1000,20 @@ mod tests {
             JsonValue::String("12345678901234567.25".into())
         );
 
+        let mut nr3 = BTreeMap::new();
+        nr3.insert("id".into(), JsonValue::Int(3));
+        nr3.insert("amount".into(), JsonValue::Float(f64::NAN));
+        n_tbl.validate_and_insert(nr3).unwrap();
+        let n_reloaded = UserTable::decode_bin(&n_tbl.encode_bin()).unwrap();
+        assert_eq!(n_reloaded.rows[2]["amount"], JsonValue::String("NaN".into()));
+
         let mut bad_num = BTreeMap::new();
-        bad_num.insert("id".into(), JsonValue::Int(3));
+        bad_num.insert("id".into(), JsonValue::Int(4));
         bad_num.insert("amount".into(), JsonValue::String("not-a-number".into()));
         assert!(n_tbl.validate_and_insert(bad_num).is_err());
 
-        // 3. Upgraded table with legacy duplicate PKs (1, 1.0, "1") still permits unrelated UPDATEs,
-        //    while rejecting a modified row that collides with an existing PK.
+        // 3. Upgraded table with legacy duplicate PKs (1, 1.0, "1") permits non-PK UPDATEs across
+        //    all three duplicate rows, while rejecting any PK-changing collision (single- or multi-row).
         let mut legacy = UserTable::new(
             "legacy_pk".into(),
             vec![
@@ -959,24 +1033,46 @@ mod tests {
             mk(JsonValue::String("1".into()), "c"),
             mk(JsonValue::Int(2), "keep"),
         ];
-        // No-match UPDATE (empty modified_indices) succeeds.
         let rows = legacy.rows.clone();
-        legacy.validate_and_replace_rows(rows, &[]).unwrap();
+        legacy.validate_and_replace_rows(rows, &[], &["note"]).unwrap();
         // Unrelated UPDATE on row 3 (id=2) succeeds despite legacy duplicates at 0..3.
         let mut rows = legacy.rows.clone();
         rows[3].insert("note".into(), JsonValue::String("updated".into()));
-        legacy.validate_and_replace_rows(rows, &[3]).unwrap();
+        legacy.validate_and_replace_rows(rows, &[3], &["note"]).unwrap();
         assert_eq!(legacy.rows[3]["note"], JsonValue::String("updated".into()));
-        // Updating a legacy duplicate row without changing its key (e.g. WHERE id = 1) succeeds.
+        // Updating all three legacy duplicate rows (1, 1.0, '1') without changing their PK succeeds.
         let mut rows = legacy.rows.clone();
         rows[0].insert("note".into(), JsonValue::String("a2".into()));
         rows[1].insert("note".into(), JsonValue::String("b2".into()));
-        legacy.validate_and_replace_rows(rows, &[0, 1]).unwrap();
+        rows[2].insert("note".into(), JsonValue::String("c2".into()));
+        legacy.validate_and_replace_rows(rows, &[0, 1, 2], &["note"]).unwrap();
         assert_eq!(legacy.rows[0]["note"], JsonValue::String("a2".into()));
         assert_eq!(legacy.rows[1]["note"], JsonValue::String("b2".into()));
-        // Modifying row 3's PK to collide with legacy key 1 is rejected.
+        assert_eq!(legacy.rows[2]["note"], JsonValue::String("c2".into()));
+        // Single-row PK collision rejected.
         let mut colliding = legacy.rows.clone();
         colliding[3].insert("id".into(), JsonValue::Int(1));
-        assert!(legacy.validate_and_replace_rows(colliding, &[3]).is_err());
+        assert!(legacy.validate_and_replace_rows(colliding, &[3], &["id"]).is_err());
+        // Multi-row UPDATE setting id=1 across all four rows (including kept id=1 rows) MUST fail!
+        let mut multi_colliding = legacy.rows.clone();
+        for row in &mut multi_colliding {
+            row.insert("id".into(), JsonValue::Int(1));
+        }
+        assert!(legacy.validate_and_replace_rows(multi_colliding, &[0, 1, 2, 3], &["id"]).is_err());
+
+        // Clean table multi-row UPDATE setting id=5 over {5, 6} MUST fail!
+        let mut clean = UserTable::new(
+            "clean_pk".into(),
+            vec![
+                ColumnDef { name: "id".into(), col_type: "INT".into(), primary_key: true, not_null: true },
+                ColumnDef { name: "note".into(), col_type: "TEXT".into(), primary_key: false, not_null: false },
+            ],
+        );
+        clean.validate_and_insert(mk(JsonValue::Int(5), "five")).unwrap();
+        clean.validate_and_insert(mk(JsonValue::Int(6), "six")).unwrap();
+        let mut set_five = clean.rows.clone();
+        set_five[0].insert("id".into(), JsonValue::Int(5));
+        set_five[1].insert("id".into(), JsonValue::Int(5));
+        assert!(clean.validate_and_replace_rows(set_five, &[0, 1], &["id"]).is_err());
     }
 }

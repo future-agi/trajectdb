@@ -93,7 +93,7 @@ For ordinary user names in the default context, plain SQL types and no ClickHous
 | --- | --- | --- |
 | Example form | Plain `INT` and `TEXT` | Add `ENGINE = MergeTree()` to make the choice explicit |
 | Session `BEGIN`, savepoints and rollback | Yes, in a transaction-capable session | Writes inside a transaction are rejected |
-| `COPY FROM` | Supported | Use HTTP `JSONEachRow` or Native inserts |
+| `COPY FROM` | Supported | Supported (CSV, TSV, JSONL) |
 | Ownership | No custom-table `owner_role` | Owner and tenant checks for scoped callers |
 | Keys | Relational primary key | Sorting and merge keys, no uniqueness constraint |
 
