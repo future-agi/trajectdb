@@ -34171,10 +34171,10 @@ fn execute_select_leaf_inner(
                     return Ok(sub_res);
                 }
 
-                // Zero-RowMap Direct Columnar Single-Int Projection Fast Path (`SELECT id FROM tbl
-                // WHERE ...`, including decorrelated `col <op> __CORR_SCALAR_LOOKUP(...)` residuals
-                // like TPC-H Q20 `part`/`partsupp` and Q16 `supplier` `IN` subqueries!).
-                // Eliminates thousands of `BTreeMap` `RowMap`s and AST `eval_bool` calls!
+                // Zero-RowMap Direct Columnar Single-Column Projection Fast Path (`SELECT col FROM
+                // tbl WHERE ...`, including decorrelated `col <op> __CORR_SCALAR_LOOKUP(...)`
+                // residuals and large single-column `IN (SELECT ...)` subqueries).
+                // Eliminates per-row `BTreeMap` `RowMap` allocations and AST `eval_bool` calls!
                 if !rls_applies_to_custom
                     && stmt.joins.is_empty()
                     && stmt.array_joins.is_empty()
@@ -34189,6 +34189,7 @@ fn execute_select_leaf_inner(
                     && !stmt.distinct
                     && !stmt.with_rollup
                     && !stmt_has_window(&stmt)
+                    && stmt.from_column_aliases.is_empty()
                     && stmt.projections.len() == 1
                     && ctx.exists_flags.is_empty()
                     && ctx.in_subqueries.is_empty()
@@ -34199,7 +34200,22 @@ fn execute_select_leaf_inner(
                         ref alias,
                     } = stmt.projections[0]
                 {
-                    let proj_bare = proj_col.rsplit('.').next().unwrap_or(proj_col);
+                    let proj_bare = match proj_col.rsplit_once('.') {
+                        Some((pfx, bare)) => {
+                            let tbl_pfx = pfx.rsplit('.').next().unwrap_or(pfx);
+                            if stmt
+                                .from_alias
+                                .as_deref()
+                                .is_some_and(|a| a.eq_ignore_ascii_case(tbl_pfx))
+                                || actual_name.eq_ignore_ascii_case(tbl_pfx)
+                            {
+                                bare
+                            } else {
+                                ""
+                            }
+                        }
+                        None => proj_col.as_str(),
+                    };
                     if let Some(out_cd) = schema
                         .columns
                         .iter()
@@ -34214,6 +34230,7 @@ fn execute_select_leaf_inner(
                                 | CustomColType::UInt16
                                 | CustomColType::UInt32
                                 | CustomColType::UInt64
+                                | CustomColType::String
                         )
                     {
                         struct ColCorrCmp {
@@ -34379,11 +34396,12 @@ fn execute_select_leaf_inner(
                                 let mut pending_out_bytes = 0usize;
                                 if compiled_cmps.is_empty() {
                                     for r in 0..tbl.row_count {
-                                        let cell = match out_c.int_at(r) {
-                                            Some(v) => JsonValue::Int(v),
-                                            None => JsonValue::Null,
-                                        };
-                                        pending_out_bytes = pending_out_bytes.saturating_add(48);
+                                        let cell = out_c.json_at(r);
+                                        pending_out_bytes = pending_out_bytes.saturating_add(
+                                            24usize.saturating_add(
+                                                crate::query::spill::estimate_json_bytes(&cell),
+                                            ),
+                                        );
                                         if (r + 1).is_multiple_of(256) {
                                             typed_scratch.reserve(pending_out_bytes)?;
                                             pending_out_bytes = 0;
@@ -34446,17 +34464,17 @@ fn execute_select_leaf_inner(
                                             }
                                         }
                                         if pass {
-                                            let cell = match out_c.int_at(r) {
-                                                Some(v) => JsonValue::Int(v),
-                                                None => JsonValue::Null,
-                                            };
-                                            pending_out_bytes =
-                                                pending_out_bytes.saturating_add(48);
+                                            let cell = out_c.json_at(r);
+                                            pending_out_bytes = pending_out_bytes.saturating_add(
+                                                24usize.saturating_add(
+                                                    crate::query::spill::estimate_json_bytes(&cell),
+                                                ),
+                                            );
+                                            out_rows.push(vec![cell]);
                                             if out_rows.len().is_multiple_of(256) {
                                                 typed_scratch.reserve(pending_out_bytes)?;
                                                 pending_out_bytes = 0;
                                             }
-                                            out_rows.push(vec![cell]);
                                         }
                                     }
                                 }
@@ -47895,6 +47913,166 @@ fn execute_projection_with_source(
     )
 }
 
+fn insert_projected_name_variants(raw: &str, out: &mut HashSet<String>) {
+    if raw.is_empty() {
+        return;
+    }
+    out.insert(raw.to_ascii_lowercase());
+    if let Some((base, _)) = raw.split_once("->")
+        && !base.is_empty()
+    {
+        out.insert(base.to_ascii_lowercase());
+    }
+    if let Some((root, _)) = raw.split_once('.')
+        && !root.is_empty()
+    {
+        out.insert(root.to_ascii_lowercase());
+    }
+    if let Some((_, bare)) = raw.rsplit_once('.')
+        && !bare.is_empty()
+    {
+        out.insert(bare.to_ascii_lowercase());
+        if let Some(canon) = canonical_span_alias(bare) {
+            out.insert(canon.to_string());
+        }
+    } else if let Some(canon) = canonical_span_alias(raw) {
+        out.insert(canon.to_string());
+    }
+}
+
+fn collect_projected_ref_names_expr(
+    expr: &Expr,
+    out: &mut HashSet<String>,
+    keep_all: &mut bool,
+) {
+    if *keep_all {
+        return;
+    }
+    match expr {
+        Expr::Literal(_) => {}
+        Expr::Column(c) => {
+            if c == "*" || c.ends_with(".*") {
+                *keep_all = true;
+            } else {
+                insert_projected_name_variants(c, out);
+            }
+        }
+        Expr::JsonExtract { column, path, .. } => {
+            insert_projected_name_variants(column, out);
+            let clean = path.trim_matches('\'').trim_matches('"');
+            out.insert(format!("{column}->{clean}").to_ascii_lowercase());
+            out.insert(format!("{column}->{path}").to_ascii_lowercase());
+        }
+        Expr::Function { name, args } => {
+            if name.eq_ignore_ascii_case("__WILDCARD_EXCEPT__")
+                || name.eq_ignore_ascii_case("ANY_ATTR_CONTAINS")
+                || name.eq_ignore_ascii_case("SEARCH_TEXT")
+                || name.eq_ignore_ascii_case("TEXT_SEARCH")
+                || (args.len() < 2
+                    && (name.eq_ignore_ascii_case("PHRASE_SEARCH")
+                        || name.eq_ignore_ascii_case("FUZZY_SEARCH")
+                        || name.eq_ignore_ascii_case("BM25_SCORE")
+                        || name.eq_ignore_ascii_case("BM25")))
+            {
+                *keep_all = true;
+                return;
+            }
+            for a in args {
+                collect_projected_ref_names_expr(a, out, keep_all);
+            }
+        }
+        Expr::Lambda { body, .. } => collect_projected_ref_names_expr(body, out, keep_all),
+        Expr::CountDistinct(e)
+        | Expr::UnaryNeg(e)
+        | Expr::Cast { expr: e, .. }
+        | Expr::Not(e)
+        | Expr::InList { expr: e, .. }
+        | Expr::NotInList { expr: e, .. }
+        | Expr::IsNull { expr: e, .. } => collect_projected_ref_names_expr(e, out, keep_all),
+        Expr::Binary { left, right, .. } => {
+            collect_projected_ref_names_expr(left, out, keep_all);
+            collect_projected_ref_names_expr(right, out, keep_all);
+        }
+        Expr::Between {
+            expr, low, high, ..
+        } => {
+            collect_projected_ref_names_expr(expr, out, keep_all);
+            collect_projected_ref_names_expr(low, out, keep_all);
+            collect_projected_ref_names_expr(high, out, keep_all);
+        }
+        Expr::Case {
+            operand,
+            branches,
+            else_expr,
+        } => {
+            if let Some(op) = operand {
+                collect_projected_ref_names_expr(op, out, keep_all);
+            }
+            for (c, t) in branches {
+                collect_projected_ref_names_expr(c, out, keep_all);
+                collect_projected_ref_names_expr(t, out, keep_all);
+            }
+            if let Some(ee) = else_expr {
+                collect_projected_ref_names_expr(ee, out, keep_all);
+            }
+        }
+        Expr::Window { .. }
+        | Expr::InSubquery { .. }
+        | Expr::NotInSubquery { .. }
+        | Expr::Exists(_)
+        | Expr::ScalarSubquery(_)
+        | Expr::Matches(_)
+        | Expr::SimilarTo { .. }
+        | Expr::Trajectory(_)
+        | Expr::QualifiedTrajectory(_) => {
+            *keep_all = true;
+        }
+    }
+}
+
+/// Collect the lowercased projected column/alias names that `ORDER BY` or `LIMIT BY` may look up
+/// in `ProjectedRow.1` (`projected: RowMap`). Returns `None` when every projected column must be
+/// kept in `projected` (e.g., wildcard or whole-row search expression).
+fn collect_order_limit_by_projected_names(
+    stmt: &SelectStmt,
+    num_columns: usize,
+) -> Option<HashSet<String>> {
+    let mut needed = HashSet::new();
+    let mut keep_all = false;
+    for ob in &stmt.order_by {
+        if let Some(Expr::Literal(Literal::Int(ord))) = &ob.expr
+            && *ord >= 1
+            && (*ord as usize) <= num_columns
+        {
+            continue;
+        }
+        insert_projected_name_variants(&ob.column, &mut needed);
+        if let Some(ref e) = ob.expr {
+            insert_projected_name_variants(&default_expr_name(e), &mut needed);
+            collect_projected_ref_names_expr(e, &mut needed, &mut keep_all);
+        }
+        if keep_all {
+            return None;
+        }
+    }
+    if let Some((_, ref by_exprs)) = stmt.limit_by {
+        for e in by_exprs {
+            if let Expr::Literal(Literal::Int(ord)) = e
+                && *ord >= 1
+                && (*ord as usize) <= num_columns
+            {
+                continue;
+            }
+            insert_projected_name_variants(&default_expr_name(e), &mut needed);
+            collect_projected_ref_names_expr(e, &mut needed, &mut keep_all);
+            if keep_all {
+                return None;
+            }
+        }
+    }
+    Some(needed)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn execute_projection_with_source_scratch(
     stmt: &SelectStmt,
@@ -47906,9 +48084,9 @@ fn execute_projection_with_source_scratch(
     mut proj_scratch: Option<&mut QueryScratch<'_>>,
 ) -> Result<(Vec<String>, Vec<ProjectedRow>)> {
     enum ProjPlan<'a> {
-        Wildcard(Vec<String>),
-        Pairs(Vec<(String, String)>),
-        Expr(&'a Expr, String, bool),
+        Wildcard(Vec<(String, bool)>),
+        Pairs(Vec<(String, String, bool)>),
+        Expr(&'a Expr, String, bool, bool),
     }
 
     let mut columns = Vec::new();
@@ -47920,7 +48098,7 @@ fn execute_projection_with_source_scratch(
                 for c in default_cols {
                     if !columns.contains(c) {
                         columns.push(c.clone());
-                        added.push(c.clone());
+                        added.push((c.clone(), false));
                     }
                 }
                 plan.push(ProjPlan::Wildcard(added));
@@ -47934,7 +48112,7 @@ fn execute_projection_with_source_scratch(
                 for (out_name, lookup_key) in pairs {
                     if !columns.contains(&out_name) {
                         columns.push(out_name.clone());
-                        added.push((out_name, lookup_key));
+                        added.push((out_name, lookup_key, false));
                     }
                 }
                 plan.push(ProjPlan::Pairs(added));
@@ -47959,7 +48137,7 @@ fn execute_projection_with_source_scratch(
                 for (out_name, lookup_key) in pairs {
                     if !columns.contains(&out_name) {
                         columns.push(out_name.clone());
-                        added.push((out_name, lookup_key));
+                        added.push((out_name, lookup_key, false));
                     }
                 }
                 plan.push(ProjPlan::Pairs(added));
@@ -47967,12 +48145,38 @@ fn execute_projection_with_source_scratch(
             SelectItem::Expr { expr, alias } => {
                 let name = alias.clone().unwrap_or_else(|| default_expr_name(expr));
                 columns.push(name.clone());
-                plan.push(ProjPlan::Expr(expr, name, alias.is_some()));
+                plan.push(ProjPlan::Expr(expr, name, alias.is_some(), false));
             }
         }
     }
 
     let needs_source = !stmt.order_by.is_empty() || stmt.limit_by.is_some();
+    if needs_source {
+        let needed_out = collect_order_limit_by_projected_names(stmt, columns.len());
+        let want = |name: &str| -> bool {
+            match &needed_out {
+                None => true,
+                Some(set) => set.contains(&name.to_ascii_lowercase()),
+            }
+        };
+        for step in &mut plan {
+            match step {
+                ProjPlan::Wildcard(cols_to_emit) => {
+                    for (c, keep) in cols_to_emit {
+                        *keep = want(c);
+                    }
+                }
+                ProjPlan::Pairs(pairs) => {
+                    for (out_name, _, keep) in pairs {
+                        *keep = want(out_name);
+                    }
+                }
+                ProjPlan::Expr(_, name, _, keep) => {
+                    *keep = want(name);
+                }
+            }
+        }
+    }
     let track_aliases = plan.len() > 1 || needs_source;
     let move_single_wildcard = !needs_source && plan.len() == 1;
     let ncols = columns.len();
@@ -47996,7 +48200,7 @@ fn execute_projection_with_source_scratch(
         for step in &plan {
             match step {
                 ProjPlan::Wildcard(cols_to_emit) => {
-                    for c in cols_to_emit {
+                    for (c, keep_in_out) in cols_to_emit {
                         let val = if move_single_wildcard {
                             if let Some(v) = eval_row.remove(c) {
                                 v
@@ -48021,7 +48225,7 @@ fn execute_projection_with_source_scratch(
                                 .cloned()
                                 .unwrap_or(JsonValue::Null)
                         };
-                        if needs_source {
+                        if *keep_in_out {
                             vals.push(val.clone());
                             out.entry(c.clone()).or_insert(val);
                         } else {
@@ -48030,13 +48234,13 @@ fn execute_projection_with_source_scratch(
                     }
                 }
                 ProjPlan::Pairs(pairs) => {
-                    for (out_name, lookup_key) in pairs {
+                    for (out_name, lookup_key, keep_in_out) in pairs {
                         let val = eval_row
                             .get(lookup_key)
                             .or_else(|| eval_row.get(out_name))
                             .cloned()
                             .unwrap_or(JsonValue::Null);
-                        if needs_source {
+                        if *keep_in_out {
                             vals.push(val.clone());
                             out.entry(out_name.clone()).or_insert(val);
                         } else {
@@ -48044,7 +48248,7 @@ fn execute_projection_with_source_scratch(
                         }
                     }
                 }
-                ProjPlan::Expr(expr, name, is_explicit_alias) => {
+                ProjPlan::Expr(expr, name, is_explicit_alias, keep_in_out) => {
                     let val = eval_expr(expr, &eval_row, ctx);
                     // Allow ClickHouse-style reuse of explicit SELECT aliases in subsequent projections,
                     // WITHOUT letting unaliased qualified cols (`r.id`) or swapped aliases (`b AS a, a AS b`)
@@ -48055,7 +48259,7 @@ fn execute_projection_with_source_scratch(
                     {
                         eval_row.insert(name.clone(), val.clone());
                     }
-                    if needs_source {
+                    if *keep_in_out {
                         vals.push(val.clone());
                         if *is_explicit_alias {
                             out.insert(name.clone(), val);
@@ -48074,7 +48278,7 @@ fn execute_projection_with_source_scratch(
                     .map(crate::query::spill::estimate_json_bytes)
                     .fold(0usize, usize::saturating_add),
             );
-            if needs_source {
+            if !out.is_empty() {
                 rb = rb.saturating_add(crate::storage::custom_tables::estimate_custom_row_bytes(&out));
             }
             pending_proj_bytes = pending_proj_bytes.saturating_add(rb);
