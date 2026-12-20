@@ -26305,6 +26305,29 @@ impl TrajectDb {
         Ok(live_ids)
     }
 
+    /// Role-aware deduplicating span ingest for `POST /api/v1/edge/sync`. Keys listed in
+    /// `repair_keys` may replace an existing live span at the exact same LWW version (used only
+    /// to repair earlier empty-payload rows without synthesizing a higher `_version`).
+    pub fn ingest_spans_edge_sync_as_role(
+        &self,
+        mut spans: Vec<Span>,
+        repair_keys: &HashSet<SpanLwwKey>,
+        role: Option<&str>,
+    ) -> Result<Vec<(TraceId, SpanId)>> {
+        self.validate_span_write_scope(&mut spans, role)?;
+        let write_policies = self.resolve_span_write_rls_policies(role)?;
+        let repair_opt = (!repair_keys.is_empty()).then_some(repair_keys);
+        let res = self.ingest_spans_lww_inner_with_repairs(
+            spans,
+            &write_policies,
+            SpanWriteSource::Versioned,
+            repair_opt,
+        );
+        self.flush_wan_lww_feed();
+        let (live_ids, _) = res?;
+        Ok(live_ids)
+    }
+
     /// Superuser span append with an explicit last-write-wins scope (`lww_scope`, see
     /// [`parse_lww_scope`]). Each span is stamped as if a role with one span write policy per
     /// `col=val` pair had written it, so a later write by such a role, or by a superuser with the
@@ -26379,9 +26402,19 @@ impl TrajectDb {
 
     fn ingest_spans_lww_inner(
         &self,
+        spans: Vec<Span>,
+        write_rls_policies: &[RlsPolicy],
+        source: SpanWriteSource,
+    ) -> Result<(Vec<(TraceId, SpanId)>, usize)> {
+        self.ingest_spans_lww_inner_with_repairs(spans, write_rls_policies, source, None)
+    }
+
+    fn ingest_spans_lww_inner_with_repairs(
+        &self,
         mut spans: Vec<Span>,
         write_rls_policies: &[RlsPolicy],
         source: SpanWriteSource,
+        allow_equal_version_replace: Option<&HashSet<SpanLwwKey>>,
     ) -> Result<(Vec<(TraceId, SpanId)>, usize)> {
         use crate::storage::columnar_seg::ColMask;
 
@@ -26701,6 +26734,37 @@ impl TrajectDb {
             .map(|k| (k.trace_id, k.span_id))
             .collect();
 
+        // If any equal-version empty-payload repair key currently resides in the active memtable,
+        // flush the memtable first so the superseded empty row moves to a columnar segment where
+        // TDV deletes only that exact old copy without affecting the newly ingested equal-version
+        // repaired copy (and without resurrecting on WAL replay).
+        if let Some(repair_keys) = allow_equal_version_replace
+            && !repair_keys.is_empty()
+        {
+            let repair_pairs: HashSet<(TraceId, SpanId)> = repair_keys
+                .iter()
+                .map(|k| (k.trace_id, k.span_id))
+                .collect();
+            let in_mem = {
+                let db = self
+                    .inner
+                    .read()
+                    .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                !db.span_memtable.active_is_empty()
+                    && !db
+                        .span_memtable
+                        .active_matching_id_pairs(&repair_pairs)
+                        .is_empty()
+            };
+            if in_mem {
+                let _cut = self.mv_catalog.source_write(&MvSourceTable::Spans)?;
+                let (_flush_write_guard, mut db) = self.quiesce_bg_flush_and_lock_write()?;
+                if !db.span_memtable.active_is_empty() {
+                    flush_local_data_inner(&mut db, false)?;
+                }
+            }
+        }
+
         // Phase 2: Brief read-lock snapshot of striped memtable, LWW tombstones, and segment Arcs.
         // Uses O(1/16) per-stripe `id_set` probing (skips untouched stripes and non-matching stripes!).
         let mut existing_state: HashMap<SpanLwwKey, ExistingSpanState> = HashMap::new();
@@ -26926,8 +26990,14 @@ impl TrajectDb {
                         for &seg_id in &ex.cold_seg_ids {
                             cold_delete_keys.entry(seg_id).or_default().insert(key.clone());
                         }
-                    } else if in_ver > ex.max_ver {
-                        // Strictly newer live update (or resurrection over an older tombstone).
+                    } else if in_ver > ex.max_ver
+                        || (in_ver == ex.max_ver
+                            && !ex.is_tombstoned_only
+                            && allow_equal_version_replace
+                                .is_some_and(|keys| keys.contains(&key)))
+                    {
+                        // Strictly newer live update (or resurrection over an older tombstone),
+                        // or an equal-version repair of an earlier empty-payload edge span.
                         live_to_insert.push(sp);
                         live_updates_to_prune.insert(key.clone(), in_ver);
                         if ex.in_memtable {

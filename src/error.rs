@@ -268,6 +268,40 @@ impl DbError {
         }
         JsonValue::Object(m)
     }
+    /// Compact error formatting shared by edge/WASM paths without pulling `std::io::Error::fmt`
+    /// into `wasm32` binaries. Produces byte-for-byte identical strings to `Display for DbError`.
+    #[inline(never)]
+    pub(crate) fn format_edge_error(&self) -> String {
+        let (prefix, detail) = match self {
+            #[cfg(not(target_arch = "wasm32"))]
+            DbError::Io(e) => return format!("I/O error: {e}"),
+            #[cfg(target_arch = "wasm32")]
+            DbError::Io(_) => return "I/O error".to_string(),
+            DbError::Corruption(s) => ("Data corruption: ", s.as_str()),
+            DbError::Codec(s) => ("Codec error: ", s.as_str()),
+            DbError::Json(s) => ("JSON error: ", s.as_str()),
+            DbError::Protobuf(s) => ("Protobuf error: ", s.as_str()),
+            DbError::QueryParse(s) => ("Query parse error: ", s.as_str()),
+            DbError::QueryExec(s) => ("Query execution error: ", s.as_str()),
+            DbError::NotFound(s) => ("Not found: ", s.as_str()),
+            DbError::Conflict(s) => ("Conflict: ", s.as_str()),
+            DbError::InvalidArgument(s) => ("Invalid argument: ", s.as_str()),
+            DbError::Http(s) => ("HTTP error: ", s.as_str()),
+            DbError::Storage(s) => ("Storage error: ", s.as_str()),
+            DbError::LockPoisoned(s) => ("Lock poisoned: ", s.as_str()),
+            DbError::ResourceExhausted(s) => ("Resource exhausted: ", s.as_str()),
+            DbError::Timeout(s) => ("Timeout exceeded: ", s.as_str()),
+            DbError::PermissionDenied(s) => ("Permission denied: ", s.as_str()),
+            DbError::PayloadTooLarge(s) => ("Payload too large: ", s.as_str()),
+            DbError::StorageFull(s) => ("Storage full: ", s.as_str()),
+            #[cfg(feature = "full")]
+            DbError::Unavailable { msg, .. } => ("Unavailable: ", msg.as_str()),
+        };
+        let mut out = String::with_capacity(prefix.len() + detail.len());
+        out.push_str(prefix);
+        out.push_str(detail);
+        out
+    }
 }
 
 impl fmt::Display for DbError {

@@ -1,0 +1,1917 @@
+//! E2E regressions for Edge SQL grouped `ORDER BY`, Edge text recall past many invalidated
+//! versions, and `POST /api/v1/edge/sync` blob/Merkle payload resolution & atomicity.
+
+use std::collections::{BTreeMap, HashSet};
+use std::ffi::{CStr, c_char};
+use std::io::{Read, Write};
+use std::net::TcpStream;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use trajectdb::cluster::coordinator::spawn_coordinator;
+use trajectdb::cluster::sharding::ConsistentHashRing;
+use trajectdb::codec::json::{self, JsonValue};
+use trajectdb::edge::{EdgeSpan, EdgeSpanMeta, TrajectEdgeDb};
+use trajectdb::edge_abi::{
+    traject_edge_close, traject_edge_exec_json, traject_edge_free_str, traject_edge_last_error,
+    traject_edge_open,
+};
+use trajectdb::model::ids::TraceId;
+use trajectdb::model::span::Span;
+use trajectdb::server::http::spawn_server;
+use trajectdb::{DbConfig, TrajectDb};
+
+static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
+
+struct TempDb {
+    dir: PathBuf,
+    db: TrajectDb,
+}
+
+impl TempDb {
+    fn open(tag: &str) -> Self {
+        let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "trajectdb_edge_pack_{tag}_{}_{seq}_{nanos}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut cfg = DbConfig::new(&dir);
+        cfg.async_secondary_indexing = false;
+        let db = TrajectDb::open(cfg).expect("open temp db");
+        Self { dir, db }
+    }
+}
+
+impl Drop for TempDb {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn http_post_json(addr: &str, path: &str, body: &str) -> (u16, String) {
+    let mut stream = TcpStream::connect(addr).expect("http connect");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(30)))
+        .expect("read timeout");
+    stream
+        .set_write_timeout(Some(Duration::from_secs(30)))
+        .expect("write timeout");
+    let req = format!(
+        "POST {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    stream.write_all(req.as_bytes()).expect("http write");
+    stream.flush().expect("http flush");
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).expect("http read");
+    let text = String::from_utf8_lossy(&raw).into_owned();
+    let (head, body_part) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
+    let status = head
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|s| s.parse::<u16>().ok())
+        .unwrap_or(0);
+    (status, body_part.to_string())
+}
+
+fn c_abi_call(
+    handle: *mut trajectdb::edge_abi::TrajectEdgeHandle,
+    op_json: &str,
+) -> Result<JsonValue, String> {
+    let ptr = unsafe {
+        traject_edge_exec_json(handle, op_json.as_ptr() as *const c_char, op_json.len())
+    };
+    if ptr.is_null() {
+        let err = unsafe {
+            let e = traject_edge_last_error();
+            if e.is_null() {
+                "unknown error".to_string()
+            } else {
+                CStr::from_ptr(e).to_string_lossy().into_owned()
+            }
+        };
+        return Err(err);
+    }
+    let out = unsafe { CStr::from_ptr(ptr).to_str().unwrap().to_string() };
+    unsafe { traject_edge_free_str(ptr) };
+    Ok(json::parse(&out).expect("valid C ABI JSON output"))
+}
+
+fn delta_to_push_json(delta: &trajectdb::edge::EdgeSyncDelta) -> JsonValue {
+    let mut val = delta.to_json();
+    if let JsonValue::Object(ref mut m) = val {
+        m.insert("mode".into(), JsonValue::String("push".into()));
+    }
+    val
+}
+
+#[test]
+fn edge_sql_grouped_orderby_aliased_aggregates_and_c_abi() {
+    let mut db = TrajectEdgeDb::new();
+    let handle = traject_edge_open();
+    assert!(!handle.is_null());
+
+    // Alphabetical group order would be "alpha" (1 row, 50ms), "mid" (2 rows, 300ms),
+    // "zeta" (4 rows, 100ms).
+    let fixtures: &[(&str, f64)] = &[
+        ("alpha", 50.0),
+        ("mid", 300.0),
+        ("mid", 300.0),
+        ("zeta", 100.0),
+        ("zeta", 100.0),
+        ("zeta", 100.0),
+        ("zeta", 100.0),
+    ];
+    for (i, &(model, latency_ms)) in fixtures.iter().enumerate() {
+        db.ingest_span(EdgeSpan {
+            span_id: format!("sp-ord-{i}"),
+            trace_id: "tr-ord".into(),
+            name: "llm_call".into(),
+            kind: "llm".into(),
+            model: Some(model.into()),
+            latency_ms,
+            timestamp_ms: 10_000 + i as u64,
+            ..Default::default()
+        })
+        .unwrap();
+
+        let ingest_op = format!(
+            r#"{{"op":"ingest_span","span":{{"span_id":"sp-ord-{i}","trace_id":"tr-ord","name":"llm_call","kind":"llm","model":"{model}","latency_ms":{latency_ms},"timestamp_ms":{}}}}}"#,
+            10_000 + i as u64
+        );
+        c_abi_call(handle, &ingest_op).expect("c abi ingest_span");
+    }
+
+    let checks: &[(&str, &str)] = &[
+        (
+            "SELECT model, COUNT(*) AS n FROM spans GROUP BY model ORDER BY COUNT(*) DESC LIMIT 1",
+            "zeta",
+        ),
+        (
+            "SELECT model, AVG(latency_ms) AS avg_ms FROM spans GROUP BY model ORDER BY AVG(latency_ms) DESC LIMIT 1",
+            "mid",
+        ),
+        (
+            "SELECT model AS m, COUNT(*) AS n FROM spans GROUP BY model ORDER BY model DESC LIMIT 1",
+            "zeta",
+        ),
+        (
+            "SELECT model FROM spans GROUP BY model ORDER BY COUNT(*) DESC LIMIT 1",
+            "zeta",
+        ),
+    ];
+
+    for &(sql, expected_model) in checks {
+        let qr = db.query_sql(sql).unwrap_or_else(|e| panic!("SQL failed ({sql}): {e}"));
+        assert_eq!(qr.rows.len(), 1, "SQL: {sql}");
+        assert_eq!(
+            qr.rows[0][0].as_str(),
+            Some(expected_model),
+            "Rust query_sql mismatch for: {sql}"
+        );
+
+        let mut req = BTreeMap::new();
+        req.insert("op".into(), JsonValue::String("query_sql".into()));
+        req.insert("sql".into(), JsonValue::String(sql.into()));
+        let abi_res = c_abi_call(handle, &JsonValue::Object(req).to_canonical_string())
+            .unwrap_or_else(|e| panic!("C ABI query_sql failed ({sql}): {e}"));
+        let first_cell = abi_res
+            .get("rows")
+            .and_then(|v| v.as_array())
+            .and_then(|rows| rows.first())
+            .and_then(|r| r.as_array())
+            .and_then(|cols| cols.first())
+            .and_then(|c| c.as_str());
+        assert_eq!(
+            first_cell,
+            Some(expected_model),
+            "C ABI query_sql mismatch for: {sql}"
+        );
+    }
+
+    // Unresolvable non-grouped ORDER BY key must fail explicitly rather than silently preserving
+    // group-key order.
+    let bad_sql =
+        "SELECT model, COUNT(*) AS n FROM spans GROUP BY model ORDER BY latency_ms DESC LIMIT 1";
+    assert!(db.query_sql(bad_sql).is_err(), "expected error for: {bad_sql}");
+    let mut bad_req = BTreeMap::new();
+    bad_req.insert("op".into(), JsonValue::String("query_sql".into()));
+    bad_req.insert("sql".into(), JsonValue::String(bad_sql.into()));
+    assert!(
+        c_abi_call(handle, &JsonValue::Object(bad_req).to_canonical_string()).is_err(),
+        "C ABI must reject unresolvable grouped ORDER BY"
+    );
+
+    unsafe { traject_edge_close(handle) };
+}
+
+#[test]
+fn edge_text_recall_retains_valid_and_as_of_memories_past_invalidated_history() {
+    for stale_count in [32usize, 40, 220] {
+        let mut db = TrajectEdgeDb::new();
+        for i in 0..stale_count {
+            let id = format!("mem-stale-{i:04}");
+            let t0 = (i as u64) * 1_000;
+            db.remember(
+                &id,
+                "user-recall",
+                "quantum calibration parameter",
+                Some(vec![1.0, 0.0, 0.0, 0.0]),
+                t0,
+                0.5,
+            )
+            .unwrap();
+            db.invalidate_memory(&id, t0 + 1_000).unwrap();
+        }
+        let active_t = (stale_count as u64) * 1_000;
+        db.remember(
+            "mem-current",
+            "user-recall",
+            "quantum calibration parameter active revision with longer descriptive tail",
+            Some(vec![0.0, 1.0, 0.0, 0.0]),
+            active_t,
+            0.9,
+        )
+        .unwrap();
+
+        let current = db.recall_memory(
+            "user-recall",
+            "quantum calibration parameter",
+            None,
+            None,
+            5,
+        );
+        assert_eq!(
+            current.len(),
+            1,
+            "stale_count={stale_count}: current memory dropped from text recall"
+        );
+        assert_eq!(current[0].id, "mem-current");
+
+        let mid = stale_count / 2;
+        let as_of = (mid as u64) * 1_000 + 500;
+        let historical = db.recall_memory(
+            "user-recall",
+            "quantum calibration parameter",
+            None,
+            Some(as_of),
+            5,
+        );
+        assert_eq!(
+            historical.len(),
+            1,
+            "stale_count={stale_count}: historical as_of_ms memory dropped from text recall"
+        );
+        assert_eq!(historical[0].id, format!("mem-stale-{mid:04}"));
+
+        // Control: empty query & vector-only recall remain intact.
+        assert_eq!(
+            db.recall_memory("user-recall", "", None, None, 5)[0].id,
+            "mem-current"
+        );
+        assert_eq!(
+            db.recall_memory("user-recall", "", Some(&[0.0, 1.0, 0.0, 0.0]), None, 5)[0].id,
+            "mem-current"
+        );
+    }
+}
+
+fn build_rich_edge_fixture() -> (TrajectEdgeDb, String, String) {
+    let mut edge = TrajectEdgeDb::new();
+    let trace_id = "11223344556677889900aabbccddeeff".to_string();
+
+    // Span 1: Multi-turn LLM conversation + output_text + attrs.
+    let mut llm_attrs = BTreeMap::new();
+    llm_attrs.insert("env".into(), JsonValue::String("edge-prod".into()));
+    edge.ingest_messages(
+        &trace_id,
+        &[
+            ("system".into(), "You are a concise robotics planner.".into()),
+            ("user".into(), "Compute safe waypoint alpha-7.".into()),
+        ],
+        EdgeSpanMeta {
+            span_id: Some("1000000000000001".into()),
+            name: Some("plan_turn".into()),
+            kind: Some("llm".into()),
+            model: Some("gpt-5-mini".into()),
+            status: Some("ok".into()),
+            timestamp_ms: 1_765_000_000_000,
+            latency_ms: 42.5,
+            input_tokens: 120,
+            output_tokens: 45,
+            cost_usd: 0.0025,
+            output_text: Some("Waypoint alpha-7 verified safe.".into()),
+            attrs: llm_attrs,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    // Span 2: Tool error span with tool_args, tool_result, error_message, output_text.
+    edge.ingest_span(EdgeSpan {
+        span_id: "1000000000000002".into(),
+        trace_id: trace_id.clone(),
+        parent_span_id: Some("1000000000000001".into()),
+        name: "gripper_exec".into(),
+        kind: "tool".into(),
+        tool_name: Some("gripper_close".into()),
+        tool_args: Some(r#"{"force_n":14.5,"jaw":"left"}"#.into()),
+        tool_result: Some(r#"{"slip_detected":true}"#.into()),
+        status: "error".into(),
+        error_message: Some("torque threshold exceeded on left jaw".into()),
+        timestamp_ms: 1_765_000_001_000,
+        latency_ms: 18.0,
+        output_text: Some("aborted grip sequence safely".into()),
+        ..Default::default()
+    })
+    .unwrap();
+
+    // Span 3: Multi-chunk (> 96 KiB) output_text to exercise FastCDC `blobs` recipes.
+    let big_output = (0..3_000)
+        .map(|i| format!("chunk-line-{i:04}-telemetry-payload-value;"))
+        .collect::<String>();
+    edge.ingest_span(EdgeSpan {
+        span_id: "1000000000000003".into(),
+        trace_id: trace_id.clone(),
+        name: "telemetry_dump".into(),
+        kind: "llm".into(),
+        model: Some("gpt-5-mini".into()),
+        status: "ok".into(),
+        timestamp_ms: 1_765_000_002_000,
+        latency_ms: 75.0,
+        output_text: Some(big_output.clone()),
+        ..Default::default()
+    })
+    .unwrap();
+
+    // Memory stored via content_blob.
+    edge.remember(
+        "mem-edge-sync-1",
+        "pilot-1",
+        "Always check torque threshold before closing left jaw",
+        None,
+        1_765_000_000_500,
+        0.95,
+    )
+    .unwrap();
+
+    (edge, trace_id, big_output)
+}
+
+#[test]
+fn edge_sync_delta_push_resolves_span_and_memory_blobs_equivalently_to_ndjson() {
+    let (edge, trace_id, big_output) = build_rich_edge_fixture();
+    let delta = edge.build_sync_delta(&HashSet::new(), 0);
+    assert!(
+        !delta.blobs.is_empty(),
+        "fixture must exercise multi-chunk FastCDC blob recipes"
+    );
+    let push_body = delta_to_push_json(&delta).to_canonical_string();
+
+    // 1. Push via POST /api/v1/edge/sync.
+    let sync_tdb = TempDb::open("sync_delta");
+    let http = spawn_server(sync_tdb.db.clone(), "127.0.0.1:0", 2).expect("spawn http");
+    let (status, resp) = http_post_json(&http.addr, "/api/v1/edge/sync", &push_body);
+    http.stop();
+    assert_eq!(status, 200, "edge sync push failed: {resp}");
+    let resp_json = json::parse(&resp).expect("sync response json");
+    assert_eq!(resp_json.get("ingested_spans").and_then(|v| v.as_u64()), Some(3));
+    assert_eq!(resp_json.get("ingested_memories").and_then(|v| v.as_u64()), Some(1));
+
+    // 2. Control: push direct NDJSON export to a separate server.
+    let ndjson_tdb = TempDb::open("ndjson_ctrl");
+    let ndjson_http = spawn_server(ndjson_tdb.db.clone(), "127.0.0.1:0", 2).expect("spawn http");
+    let ndjson_lines: Vec<String> = edge.export_spans_ndjson().lines().map(str::to_string).collect();
+    let ctrl_body = format!(r#"{{"mode":"push","spans":[{}]}}"#, ndjson_lines.join(","));
+    let (ctrl_st, ctrl_resp) = http_post_json(&ndjson_http.addr, "/api/v1/edge/sync", &ctrl_body);
+    ndjson_http.stop();
+    assert_eq!(ctrl_st, 200, "control ndjson push failed: {ctrl_resp}");
+
+    // 3. Compare hydrated spans between delta sync and direct NDJSON export.
+    let tid = TraceId::parse_flexible(&trace_id).unwrap();
+    let mut synced_spans = sync_tdb.db.get_trace_spans_hydrated(&tid).unwrap();
+    let mut ctrl_spans = ndjson_tdb.db.get_trace_spans_hydrated(&tid).unwrap();
+    synced_spans.sort_by_key(|s| s.span_id.to_hex());
+    ctrl_spans.sort_by_key(|s| s.span_id.to_hex());
+    assert_eq!(synced_spans.len(), 3);
+    assert_eq!(ctrl_spans.len(), 3);
+
+    for (got, want) in synced_spans.iter().zip(&ctrl_spans) {
+        assert_eq!(got.span_id, want.span_id);
+        assert_eq!(got.output_text, want.output_text, "output_text mismatch for {}", got.name);
+        assert_eq!(
+            got.status_message, want.status_message,
+            "status_message mismatch for {}",
+            got.name
+        );
+        assert_eq!(got.tool_args, want.tool_args, "tool_args mismatch for {}", got.name);
+        assert_eq!(got.tool_result, want.tool_result, "tool_result mismatch for {}", got.name);
+        assert_eq!(
+            got.input_messages.len(),
+            want.input_messages.len(),
+            "input_messages len mismatch for {}",
+            got.name
+        );
+        for (gm, wm) in got.input_messages.iter().zip(&want.input_messages) {
+            assert_eq!(gm.role, wm.role);
+            assert_eq!(gm.content, wm.content);
+        }
+        assert_eq!(got.attributes.get("env"), want.attributes.get("env"));
+    }
+
+    // Spot-check exact payloads including multi-chunk output and SQL `input` projection.
+    assert_eq!(synced_spans[0].output_text, "Waypoint alpha-7 verified safe.");
+    assert_eq!(synced_spans[0].input_messages.len(), 2);
+    assert_eq!(synced_spans[0].input_messages[0].role, "system");
+    assert_eq!(synced_spans[0].input_messages[1].content, "Compute safe waypoint alpha-7.");
+    assert_eq!(
+        synced_spans[1].status_message,
+        "torque threshold exceeded on left jaw"
+    );
+    assert_eq!(synced_spans[1].tool_args, r#"{"force_n":14.5,"jaw":"left"}"#);
+    assert_eq!(synced_spans[1].tool_result, r#"{"slip_detected":true}"#);
+    assert_eq!(synced_spans[2].output_text, big_output);
+
+    let sql_qr = sync_tdb
+        .db
+        .query("SELECT input, output_text FROM spans WHERE name = 'plan_turn'")
+        .unwrap();
+    assert_eq!(sql_qr.rows.len(), 1);
+    assert!(
+        sql_qr.rows[0][0]
+            .as_str()
+            .is_some_and(|s| s.contains("Compute safe waypoint alpha-7.")),
+        "SQL input column must contain reconstructed prompt: {:?}",
+        sql_qr.rows[0][0]
+    );
+    assert_eq!(
+        sql_qr.rows[0][1].as_str(),
+        Some("Waypoint alpha-7 verified safe.")
+    );
+
+    // 4. Verify synced memory content was resolved from `content_blob`.
+    let mems = sync_tdb
+        .db
+        .recall_memories("torque threshold", Some("pilot-1"), None, 5)
+        .unwrap();
+    assert_eq!(mems.len(), 1, "synced memory must be recalled");
+    assert_eq!(mems[0].1.memory_id, "mem-edge-sync-1");
+    assert_eq!(
+        mems[0].1.content,
+        "Always check torque threshold before closing left jaw"
+    );
+}
+
+#[test]
+fn edge_sync_delta_push_rejects_missing_blobs_atomically_and_recovers_on_retry() {
+    let (edge, trace_id, _) = build_rich_edge_fixture();
+    let delta = edge.build_sync_delta(&HashSet::new(), 0);
+    let full_push = delta_to_push_json(&delta);
+
+    let tdb = TempDb::open("sync_atomic_missing");
+    let http = spawn_server(tdb.db.clone(), "127.0.0.1:0", 2).expect("spawn http");
+
+    // Case A: Push with spans + memories referencing missing chunks -> must reject atomically!
+    let mut missing_chunks = full_push.clone();
+    if let JsonValue::Object(ref mut m) = missing_chunks {
+        m.insert("chunks".into(), JsonValue::Array(Vec::new()));
+    }
+    let (st, resp) = http_post_json(
+        &http.addr,
+        "/api/v1/edge/sync",
+        &missing_chunks.to_canonical_string(),
+    );
+    assert!(
+        (400..500).contains(&st),
+        "expected 4xx for missing blobs, got status={st} body={resp}"
+    );
+    assert_eq!(
+        tdb.db.query("SELECT count() FROM spans").unwrap().rows[0][0].as_i64(),
+        Some(0),
+        "atomic rejection must persist 0 spans"
+    );
+    assert!(
+        tdb.db
+            .recall_memories("torque", Some("pilot-1"), None, 5)
+            .unwrap()
+            .is_empty(),
+        "atomic rejection must persist 0 memories"
+    );
+
+    // Case B: Push with all chunks EXCEPT missing merkle_nodes for `prompt_head_hash` -> 4xx & 0 spans!
+    let mut missing_nodes = full_push.clone();
+    if let JsonValue::Object(ref mut m) = missing_nodes {
+        m.insert("merkle_nodes".into(), JsonValue::Array(Vec::new()));
+    }
+    let (st_n, resp_n) = http_post_json(
+        &http.addr,
+        "/api/v1/edge/sync",
+        &missing_nodes.to_canonical_string(),
+    );
+    assert!(
+        (400..500).contains(&st_n),
+        "expected 4xx for missing prompt_head_hash Merkle node, got status={st_n} body={resp_n}"
+    );
+    assert_eq!(
+        tdb.db.query("SELECT count() FROM spans").unwrap().rows[0][0].as_i64(),
+        Some(0),
+        "missing prompt_head_hash must not partially commit spans"
+    );
+
+    // Case C: Retry with complete delta succeeds and persists every resolved field.
+    let (st_ok, resp_ok) = http_post_json(
+        &http.addr,
+        "/api/v1/edge/sync",
+        &full_push.to_canonical_string(),
+    );
+    http.stop();
+    assert_eq!(st_ok, 200, "retry with full delta must succeed: {resp_ok}");
+    let tid = TraceId::parse_flexible(&trace_id).unwrap();
+    let spans = tdb.db.get_trace_spans_hydrated(&tid).unwrap();
+    assert_eq!(spans.len(), 3);
+    assert!(spans.iter().any(|s| s.output_text == "Waypoint alpha-7 verified safe."));
+    assert!(spans
+        .iter()
+        .any(|s| s.status_message == "torque threshold exceeded on left jaw"));
+}
+
+#[test]
+fn edge_sync_delta_push_resolves_stored_chunks_and_upgrades_partial_span() {
+    let (edge, trace_id, big_output) = build_rich_edge_fixture();
+    let delta = edge.build_sync_delta(&HashSet::new(), 0);
+    let full_push = delta_to_push_json(&delta);
+
+    let tdb = TempDb::open("sync_stored_and_upgrade");
+    let http = spawn_server(tdb.db.clone(), "127.0.0.1:0", 2).expect("spawn http");
+
+    // Seed an earlier partial/empty span with the same (trace_id, span_id) as span 2.
+    let partial_span = Span::from_json(&json::parse(&format!(
+        r#"{{"trace_id":"{trace_id}","span_id":"1000000000000002","name":"gripper_exec","kind":"tool","status":"error","start_ns":1765000001000000000}}"#
+    )).unwrap()).unwrap();
+    tdb.db.ingest_spans(vec![partial_span]).unwrap();
+
+    // Page 1: Push ONLY chunks, blob recipes, and merkle_nodes (no spans or memories).
+    let mut page1 = full_push.clone();
+    if let JsonValue::Object(ref mut m) = page1 {
+        m.insert("spans".into(), JsonValue::Array(Vec::new()));
+        m.insert("memories".into(), JsonValue::Array(Vec::new()));
+    }
+    let (st1, resp1) = http_post_json(&http.addr, "/api/v1/edge/sync", &page1.to_canonical_string());
+    assert_eq!(st1, 200, "page 1 (chunks+blobs+merkle_nodes) failed: {resp1}");
+
+    // Page 2: Push ONLY spans and memories referencing blobs & Merkle nodes already stored by Page 1.
+    let mut page2 = full_push.clone();
+    if let JsonValue::Object(ref mut m) = page2 {
+        m.insert("chunks".into(), JsonValue::Array(Vec::new()));
+        m.insert("blobs".into(), JsonValue::Array(Vec::new()));
+        m.insert("merkle_nodes".into(), JsonValue::Array(Vec::new()));
+    }
+    let (st2, resp2) = http_post_json(&http.addr, "/api/v1/edge/sync", &page2.to_canonical_string());
+    assert_eq!(st2, 200, "page 2 (stored-chunk resolution) failed: {resp2}");
+
+    // Idempotent retry of Page 2 must not duplicate spans.
+    let (st3, resp3) = http_post_json(&http.addr, "/api/v1/edge/sync", &page2.to_canonical_string());
+    http.stop();
+    assert_eq!(st3, 200, "page 2 retry failed: {resp3}");
+
+    assert_eq!(
+        tdb.db.query("SELECT count() FROM spans").unwrap().rows[0][0].as_i64(),
+        Some(3),
+        "partial span upgrade + retry must leave exactly 3 spans"
+    );
+    let tid = TraceId::parse_flexible(&trace_id).unwrap();
+    let mut spans = tdb.db.get_trace_spans_hydrated(&tid).unwrap();
+    spans.sort_by_key(|s| s.span_id.to_hex());
+    assert_eq!(spans.len(), 3);
+    assert_eq!(spans[0].input_messages.len(), 2);
+    assert_eq!(spans[0].output_text, "Waypoint alpha-7 verified safe.");
+    // Earlier partial/empty span 2 must now hold the full resolved payload!
+    assert_eq!(spans[1].status_message, "torque threshold exceeded on left jaw");
+    assert_eq!(spans[1].tool_args, r#"{"force_n":14.5,"jaw":"left"}"#);
+    assert_eq!(spans[1].tool_result, r#"{"slip_detected":true}"#);
+    assert_eq!(spans[1].output_text, "aborted grip sequence safely");
+    // Multi-chunk blob recipe stored on Page 1 resolved on Page 2!
+    assert_eq!(spans[2].output_text, big_output);
+
+    let mems = tdb
+        .db
+        .recall_memories("torque threshold", Some("pilot-1"), None, 5)
+        .unwrap();
+    assert_eq!(mems.len(), 1);
+    assert_eq!(
+        mems[0].1.content,
+        "Always check torque threshold before closing left jaw"
+    );
+}
+
+#[test]
+fn edge_sync_spans_only_page_rejects_unresolved_refs_atomically() {
+    let (edge, _, _) = build_rich_edge_fixture();
+    let delta = edge.build_sync_delta(&HashSet::new(), 0);
+    let mut spans_only = delta_to_push_json(&delta);
+    if let JsonValue::Object(ref mut m) = spans_only {
+        m.insert("chunks".into(), JsonValue::Array(Vec::new()));
+        m.insert("blobs".into(), JsonValue::Array(Vec::new()));
+        m.insert("merkle_nodes".into(), JsonValue::Array(Vec::new()));
+        m.insert("memories".into(), JsonValue::Array(Vec::new()));
+    }
+
+    let tdb = TempDb::open("sync_spans_only_unresolved");
+    let http = spawn_server(tdb.db.clone(), "127.0.0.1:0", 2).expect("spawn http");
+    let (st, resp) = http_post_json(
+        &http.addr,
+        "/api/v1/edge/sync",
+        &spans_only.to_canonical_string(),
+    );
+    http.stop();
+    assert_eq!(
+        st, 400,
+        "spans-only page with unresolved blob/Merkle refs must return 400, got {st}: {resp}"
+    );
+    assert_eq!(
+        tdb.db.query("SELECT count() FROM spans").unwrap().rows[0][0].as_i64(),
+        Some(0),
+        "spans-only rejection must store 0 spans"
+    );
+}
+
+#[test]
+fn edge_sync_large_multichunk_blob_over_4mib_and_multiturn_conversation() {
+    // Part A: Multi-chunk blob > 4 MiB (~4.5 MiB) across Page 1 (chunks+blobs) and Page 2 (spans).
+    let mut edge_big = TrajectEdgeDb::new();
+    let big_trace = "22334455667788990011aabbccddeeff";
+    let huge_output: String = (0..110_000)
+        .map(|i| format!("large-blob-row-{i:06}-telemetry-segment;"))
+        .collect();
+    assert!(
+        huge_output.len() > 4 * 1024 * 1024,
+        "fixture must exceed 4 MiB single-chunk cap"
+    );
+    edge_big
+        .ingest_span(EdgeSpan {
+            span_id: "2000000000000001".into(),
+            trace_id: big_trace.into(),
+            name: "huge_blob_span".into(),
+            kind: "llm".into(),
+            status: "ok".into(),
+            timestamp_ms: 1_765_010_000_000,
+            output_text: Some(huge_output.clone()),
+            ..Default::default()
+        })
+        .unwrap();
+    let big_delta = edge_big.build_sync_delta(&HashSet::new(), 0);
+    assert!(!big_delta.has_more, "fixture fits in one sync page");
+    assert!(!big_delta.blobs.is_empty(), "must produce multi-chunk recipe");
+    let big_push = delta_to_push_json(&big_delta);
+
+    let tdb = TempDb::open("sync_big_and_multiturn");
+    let http = spawn_server(tdb.db.clone(), "127.0.0.1:0", 2).expect("spawn http");
+
+    // Page 1: chunks + blobs only.
+    let mut p1 = big_push.clone();
+    if let JsonValue::Object(ref mut m) = p1 {
+        m.insert("spans".into(), JsonValue::Array(Vec::new()));
+        m.insert("memories".into(), JsonValue::Array(Vec::new()));
+    }
+    let (st1, r1) = http_post_json(&http.addr, "/api/v1/edge/sync", &p1.to_canonical_string());
+    assert_eq!(st1, 200, "Page 1 (>4 MiB blob recipe) failed: {r1}");
+
+    // Page 2: spans only (must resolve >4 MiB blob from stored TEDG-BLOB recipe + chunks).
+    let mut p2 = big_push;
+    if let JsonValue::Object(ref mut m) = p2 {
+        m.insert("chunks".into(), JsonValue::Array(Vec::new()));
+        m.insert("blobs".into(), JsonValue::Array(Vec::new()));
+        m.insert("merkle_nodes".into(), JsonValue::Array(Vec::new()));
+    }
+    let (st2, r2) = http_post_json(&http.addr, "/api/v1/edge/sync", &p2.to_canonical_string());
+    assert_eq!(st2, 200, "Page 2 (>4 MiB blob span) failed: {r2}");
+
+    let big_spans = tdb
+        .db
+        .get_trace_spans_hydrated(&TraceId::parse_flexible(big_trace).unwrap())
+        .unwrap();
+    assert_eq!(big_spans.len(), 1);
+    assert_eq!(big_spans[0].output_text.len(), huge_output.len());
+    assert_eq!(big_spans[0].output_text, huge_output);
+
+    // Part B: 40-turn conversation where each turn is ~80 KiB (unique ~3.2 MiB, quadratic sum
+    // ~65.6 MiB > 64 MiB). Must succeed without hitting the 64 MiB unique-blob cap!
+    let mut edge_conv = TrajectEdgeDb::new();
+    let conv_trace = "33445566778899001122aabbccddeeff";
+    let pad = "a".repeat(80 * 1024);
+    let mut turns: Vec<(String, String)> = Vec::with_capacity(40);
+    for t in 0..40usize {
+        let role = if t % 2 == 0 { "user" } else { "assistant" };
+        turns.push((role.to_string(), format!("turn-{t:02}-{pad}")));
+        edge_conv
+            .ingest_messages(
+                conv_trace,
+                &turns,
+                EdgeSpanMeta {
+                    span_id: Some(format!("30000000000000{:02x}", t + 1)),
+                    name: Some(format!("conv_turn_{t:02}")),
+                    kind: Some("llm".into()),
+                    status: Some("ok".into()),
+                    timestamp_ms: 1_765_020_000_000 + t as u64,
+                    output_text: Some(format!("reply-{t:02}")),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+    }
+    let conv_delta = edge_conv.build_sync_delta(&HashSet::new(), 0);
+    assert!(!conv_delta.has_more, "40-turn delta fits in one sync page");
+    let conv_push = delta_to_push_json(&conv_delta);
+    let (st_c, resp_c) = http_post_json(
+        &http.addr,
+        "/api/v1/edge/sync",
+        &conv_push.to_canonical_string(),
+    );
+    http.stop();
+    assert_eq!(
+        st_c, 200,
+        "valid 40-turn conversation must not hit false 413 from quadratic counting: {resp_c}"
+    );
+    let conv_spans = tdb
+        .db
+        .get_trace_spans_hydrated(&TraceId::parse_flexible(conv_trace).unwrap())
+        .unwrap();
+    assert_eq!(conv_spans.len(), 40);
+    let last_span = conv_spans
+        .iter()
+        .find(|s| s.name == "conv_turn_39")
+        .expect("final turn span");
+    assert_eq!(last_span.input_messages.len(), 40);
+    assert!(last_span.input_messages[0].content.starts_with("turn-00-"));
+    assert!(last_span.input_messages[39].content.starts_with("turn-39-"));
+}
+
+#[test]
+fn edge_sync_repair_preserves_newer_server_version_and_non_empty_content() {
+    let trace_id = "44556677889900112233aabbccddeeff";
+    let mut edge = TrajectEdgeDb::new();
+    for (sid, name, out_txt, err_txt) in [
+        ("4000000000000001", "newer_ver", "stale edge output", Some("stale edge err")),
+        ("4000000000000002", "non_empty", "stale edge output 2", None),
+        ("4000000000000003", "empty_row", "repaired edge output 3", Some("repaired err 3")),
+    ] {
+        edge.ingest_span(EdgeSpan {
+            span_id: sid.into(),
+            trace_id: trace_id.into(),
+            name: name.into(),
+            kind: "llm".into(),
+            status: "ok".into(),
+            error_message: err_txt.map(str::to_string),
+            timestamp_ms: 1_765_030_000_000,
+            output_text: Some(out_txt.into()),
+            ..Default::default()
+        })
+        .unwrap();
+    }
+    let delta = edge.build_sync_delta(&HashSet::new(), 0);
+    let push_body = delta_to_push_json(&delta).to_canonical_string();
+
+    let tdb = TempDb::open("sync_repair_lww_safety");
+    // Seed:
+    // - S1 at _version=5 with newer server content (empty status_message)
+    // - S2 at _version=0 with non-empty server output_text
+    // - S3 at _version=0 with empty payload (partial row from an earlier unpatched push)
+    let seed_rows = [
+        format!(
+            r#"{{"trace_id":"{trace_id}","span_id":"4000000000000001","name":"newer_ver","kind":"llm","status":"ok","start_ns":1765030000000000000,"output_text":"newer server content","attributes":{{"_version":5}}}}"#
+        ),
+        format!(
+            r#"{{"trace_id":"{trace_id}","span_id":"4000000000000002","name":"non_empty","kind":"llm","status":"ok","start_ns":1765030000000000000,"output_text":"server edited output"}}"#
+        ),
+        format!(
+            r#"{{"trace_id":"{trace_id}","span_id":"4000000000000003","name":"empty_row","kind":"llm","status":"ok","start_ns":1765030000000000000}}"#
+        ),
+    ];
+    let seeded: Vec<Span> = seed_rows
+        .iter()
+        .map(|j| Span::from_json(&json::parse(j).unwrap()).unwrap())
+        .collect();
+    tdb.db.ingest_spans(seeded).unwrap();
+
+    let http = spawn_server(tdb.db.clone(), "127.0.0.1:0", 2).expect("spawn http");
+    let (st, resp) = http_post_json(&http.addr, "/api/v1/edge/sync", &push_body);
+    http.stop();
+    assert_eq!(st, 200, "edge sync push failed: {resp}");
+
+    let tid = TraceId::parse_flexible(trace_id).unwrap();
+    let mut spans = tdb.db.get_trace_spans_hydrated(&tid).unwrap();
+    spans.sort_by_key(|s| s.span_id.to_hex());
+    assert_eq!(spans.len(), 3, "must keep exactly 3 spans without duplicates");
+
+    // S1: newer _version=5 row must NOT be overwritten by stale unversioned edge push.
+    assert_eq!(spans[0].lww_version(), 5);
+    assert_eq!(spans[0].output_text, "newer server content");
+    assert_eq!(spans[0].status_message, "");
+
+    // S2: non-empty server row at _version=0 must NOT be clobbered.
+    assert_eq!(spans[1].lww_version(), 0);
+    assert_eq!(spans[1].output_text, "server edited output");
+
+    // S3: empty-payload row at _version=0 IS repaired IN PLACE without synthesizing _version=1!
+    assert_eq!(spans[2].lww_version(), 0);
+    assert_eq!(spans[2].output_text, "repaired edge output 3");
+    assert_eq!(spans[2].status_message, "repaired err 3");
+
+    // Verify a legitimate server update at _version=1 still cleanly beats repaired S3!
+    let v1_span = Span::from_json(
+        &json::parse(&format!(
+            r#"{{"trace_id":"{trace_id}","span_id":"4000000000000003","name":"empty_row","kind":"llm","status":"ok","start_ns":1765030000000000000,"output_text":"server v1 update","attributes":{{"_version":1}}}}"#
+        ))
+        .unwrap(),
+    )
+    .unwrap();
+    tdb.db.ingest_spans_dedup_as_role(vec![v1_span], None).unwrap();
+    let after_v1 = tdb.db.get_trace_spans_hydrated(&tid).unwrap();
+    let s3_after = after_v1
+        .iter()
+        .find(|s| s.span_id.to_hex() == "4000000000000003")
+        .expect("s3 after v1");
+    assert_eq!(s3_after.lww_version(), 1);
+    assert_eq!(s3_after.output_text, "server v1 update");
+}
+
+#[test]
+fn edge_sync_sharded_coordinator_resolves_cross_shard_blobs_atomically_and_repairs() {
+    let s0 = TempDb::open("coord_edge_s0");
+    let s1 = TempDb::open("coord_edge_s1");
+    let h0 = spawn_server(s0.db.clone(), "127.0.0.1:0", 4).expect("spawn shard 0");
+    let h1 = spawn_server(s1.db.clone(), "127.0.0.1:0", 4).expect("spawn shard 1");
+
+    let mut ring = ConsistentHashRing::new(128);
+    ring.add_shard(0, vec![format!("http://{}", h0.addr)]);
+    ring.add_shard(1, vec![format!("http://{}", h1.addr)]);
+    let coord = spawn_coordinator(ring.clone(), "127.0.0.1:0").expect("spawn coordinator");
+
+    let (mut edge, trace_id, big_output) = build_rich_edge_fixture();
+    // Add a second trace so spans land on both shards.
+    let trace_b = "55667788990011223344aabbccddeeff";
+    edge.ingest_span(EdgeSpan {
+        span_id: "5000000000000001".into(),
+        trace_id: trace_b.into(),
+        name: "second_trace_span".into(),
+        kind: "llm".into(),
+        status: "ok".into(),
+        timestamp_ms: 1_765_040_000_000,
+        output_text: Some("cross-shard second trace output".into()),
+        ..Default::default()
+    })
+    .unwrap();
+    let delta = edge.build_sync_delta(&HashSet::new(), 0);
+    let mut full_push = delta_to_push_json(&delta);
+    if let JsonValue::Object(ref mut m) = full_push {
+        m.insert("user_id".into(), JsonValue::String("pilot-coord".into()));
+    }
+
+    // 1. Missing blob behind coordinator -> 400 and ZERO partial commits on either shard!
+    let mut missing = full_push.clone();
+    if let JsonValue::Object(ref mut m) = missing {
+        m.insert("chunks".into(), JsonValue::Array(Vec::new()));
+    }
+    let (st_miss, resp_miss) = http_post_json(
+        &coord.addr,
+        "/api/v1/edge/sync",
+        &missing.to_canonical_string(),
+    );
+    assert_eq!(st_miss, 400, "missing blob via coordinator must 400: {resp_miss}");
+    assert_eq!(
+        s0.db.query("SELECT count() FROM spans").unwrap().rows[0][0].as_i64(),
+        Some(0),
+        "shard 0 must have 0 spans after refused push"
+    );
+    assert_eq!(
+        s1.db.query("SELECT count() FROM spans").unwrap().rows[0][0].as_i64(),
+        Some(0),
+        "shard 1 must have 0 spans after refused push"
+    );
+
+    // 2. Seed an earlier partial/empty span on whichever shard owns `trace_id` to prove
+    // coordinator retry repairs earlier empty rows too!
+    let owner_sid = ring.route(&trace_id).unwrap().shard_id;
+    let owner_db = if owner_sid == 0 { &s0.db } else { &s1.db };
+    let partial = Span::from_json(
+        &json::parse(&format!(
+            r#"{{"trace_id":"{trace_id}","span_id":"1000000000000002","name":"gripper_exec","kind":"tool","status":"error","start_ns":1765000001000000000}}"#
+        ))
+        .unwrap(),
+    )
+    .unwrap();
+    owner_db.ingest_spans(vec![partial]).unwrap();
+
+    // 3. Two-page sync behind coordinator:
+    //    Page 1: chunks + blobs + merkle_nodes only (distributed across shards by hash).
+    let mut page1 = full_push.clone();
+    if let JsonValue::Object(ref mut m) = page1 {
+        m.insert("spans".into(), JsonValue::Array(Vec::new()));
+        m.insert("memories".into(), JsonValue::Array(Vec::new()));
+    }
+    let (st1, r1) = http_post_json(&coord.addr, "/api/v1/edge/sync", &page1.to_canonical_string());
+    assert_eq!(st1, 200, "coordinator page 1 failed: {r1}");
+
+    //    Page 2: spans + memories only (resolving cross-shard chunks, TEDG-BLOB recipes, and
+    //    TEDG-META Merkle nodes across shards, AND repairing the earlier empty span!).
+    let mut page2 = full_push.clone();
+    if let JsonValue::Object(ref mut m) = page2 {
+        m.insert("chunks".into(), JsonValue::Array(Vec::new()));
+        m.insert("blobs".into(), JsonValue::Array(Vec::new()));
+        m.insert("merkle_nodes".into(), JsonValue::Array(Vec::new()));
+    }
+    let (st2, r2) = http_post_json(&coord.addr, "/api/v1/edge/sync", &page2.to_canonical_string());
+    assert_eq!(st2, 200, "coordinator page 2 cross-shard resolution failed: {r2}");
+
+    // Verify all 4 spans exist across the 2 shards with full payloads and repaired span 2!
+    let c0 = s0.db.query("SELECT count() FROM spans").unwrap().rows[0][0]
+        .as_i64()
+        .unwrap();
+    let c1 = s1.db.query("SELECT count() FROM spans").unwrap().rows[0][0]
+        .as_i64()
+        .unwrap();
+    assert_eq!(c0 + c1, 4, "expected 4 total spans across shards: {c0}+{c1}");
+
+    let tid = TraceId::parse_flexible(&trace_id).unwrap();
+    let mut t1_spans = owner_db.get_trace_spans_hydrated(&tid).unwrap();
+    t1_spans.sort_by_key(|s| s.span_id.to_hex());
+    assert_eq!(t1_spans.len(), 3);
+    assert_eq!(t1_spans[0].input_messages.len(), 2);
+    assert_eq!(t1_spans[0].output_text, "Waypoint alpha-7 verified safe.");
+    assert_eq!(t1_spans[1].lww_version(), 0);
+    assert_eq!(
+        t1_spans[1].status_message,
+        "torque threshold exceeded on left jaw"
+    );
+    assert_eq!(t1_spans[1].tool_args, r#"{"force_n":14.5,"jaw":"left"}"#);
+    assert_eq!(t1_spans[1].tool_result, r#"{"slip_detected":true}"#);
+    assert_eq!(t1_spans[2].output_text, big_output);
+
+    let mem_sid = ring.route("pilot-1").unwrap().shard_id;
+    let mem_db = if mem_sid == 0 { &s0.db } else { &s1.db };
+    let mems = mem_db
+        .recall_memories("torque threshold", Some("pilot-1"), None, 5)
+        .unwrap();
+    assert_eq!(mems.len(), 1);
+    assert_eq!(
+        mems[0].1.content,
+        "Always check torque threshold before closing left jaw"
+    );
+
+    coord.stop();
+    h0.stop();
+    h1.stop();
+}
+
+#[test]
+fn test_edge_sync_rejects_forged_merkle_node_hash_and_allows_long_shared_prefix() {
+    let tdb = TempDb::open("edge_sync_forged_and_prefix");
+    let http = spawn_server(tdb.db.clone(), "127.0.0.1:0", 2).expect("spawn http");
+
+    // 1. A Merkle node whose hash does not match BLAKE3("TEDG-NODE\0" || parent || role || content)
+    //    must be rejected with HTTP 400 so another tenant cannot poison predictable node keys.
+    let content = b"system prompt content";
+    let content_hash = trajectdb::crypto::blake3::hash(content);
+    let content_hex = trajectdb::model::ids::Hash256(content_hash).to_hex();
+    let forged_hash = trajectdb::model::ids::Hash256([0xABu8; 32]).to_hex();
+    let forged_push = format!(
+        r#"{{"mode":"push","chunks":[{{"hash":"{content_hex}","data_b64":"{b64}"}}],"blobs":[],"merkle_nodes":[{{"hash":"{forged_hash}","role":"system","content_blob":"{content_hex}"}}],"spans":[],"memories":[]}}"#,
+        b64 = trajectdb::codec::base64::base64_encode(content),
+    );
+    let (st_forged, body_forged) = http_post_json(&http.addr, "/api/v1/edge/sync", &forged_push);
+    assert_eq!(st_forged, 400, "forged Merkle node hash must return 400: {body_forged}");
+    assert!(
+        body_forged.contains("hash does not match"),
+        "expected hash mismatch error, got: {body_forged}"
+    );
+
+    // 2. 81 LLM spans sharing a long 80 KiB prefix turn must succeed without quadratic 413.
+    let mut turns_chunks = Vec::new();
+    let mut turns_nodes = Vec::new();
+    let mut spans = Vec::new();
+    let mut prev_hash: Option<[u8; 32]> = None;
+    let trace_id = TraceId::new_random().to_hex();
+    let big_body = "x".repeat(80 * 1024);
+    for i in 0..81usize {
+        let content_str = format!("turn-{i:02}-{big_body}");
+        let cbytes = content_str.as_bytes();
+        let chash = trajectdb::crypto::blake3::hash(cbytes);
+        let chex = trajectdb::model::ids::Hash256(chash).to_hex();
+        let cb64 = trajectdb::codec::base64::base64_encode(cbytes);
+        turns_chunks.push(format!(r#"{{"hash":"{chex}","data_b64":"{cb64}"}}"#));
+
+        let mut h = trajectdb::crypto::blake3::Blake3Hasher::new();
+        h.update(b"TEDG-NODE\0");
+        if let Some(p) = prev_hash {
+            h.update(&[1u8]);
+            h.update(&p);
+        } else {
+            h.update(&[0u8]);
+        }
+        let role = if i == 0 { "system" } else { "user" };
+        h.update(&(role.len() as u32).to_le_bytes());
+        h.update(role.as_bytes());
+        h.update(&(cbytes.len() as u32).to_le_bytes());
+        h.update(cbytes);
+        let nhash = h.finalize();
+        let nhex = trajectdb::model::ids::Hash256(nhash).to_hex();
+        let parent_json = prev_hash
+            .map(|p| format!(r#","parent":"{}""#, trajectdb::model::ids::Hash256(p).to_hex()))
+            .unwrap_or_default();
+        turns_nodes.push(format!(
+            r#"{{"hash":"{nhex}","role":"{role}","content_blob":"{chex}"{parent_json}}}"#
+        ));
+        prev_hash = Some(nhash);
+
+        let sid = format!("{:016x}", 0x2000_0000_0000_0000u64 + i as u64);
+        spans.push(format!(
+            r#"{{"trace_id":"{trace_id}","span_id":"{sid}","name":"llm_{i}","kind":"llm","status":"ok","start_ns":{},"prompt_head_hash":"{nhex}","output_text":"ok"}}"#,
+            1_765_000_000_000_000_000i64 + (i as i64) * 1_000_000
+        ));
+    }
+    let long_push = format!(
+        r#"{{"mode":"push","chunks":[{}],"blobs":[],"merkle_nodes":[{}],"spans":[{}],"memories":[]}}"#,
+        turns_chunks.join(","),
+        turns_nodes.join(","),
+        spans.join(","),
+    );
+    let (st_long, body_long) = http_post_json(&http.addr, "/api/v1/edge/sync", &long_push);
+    assert_eq!(st_long, 200, "81-span shared-prefix push must succeed without 413: {body_long}");
+
+    http.stop();
+}
+
+fn http_post_json_auth(addr: &str, path: &str, body: &str, token: &str) -> (u16, String) {
+    let mut stream = TcpStream::connect(addr).expect("http connect");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(60)))
+        .expect("read timeout");
+    stream
+        .set_write_timeout(Some(Duration::from_secs(60)))
+        .expect("write timeout");
+    let req = format!(
+        "POST {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nAuthorization: Bearer {token}\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    stream.write_all(req.as_bytes()).expect("http write");
+    stream.flush().expect("http flush");
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).expect("http read");
+    let text = String::from_utf8_lossy(&raw).into_owned();
+    let (head, body_part) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
+    let status = head
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|s| s.parse::<u16>().ok())
+        .unwrap_or(0);
+    (status, body_part.to_string())
+}
+
+fn make_merkle_node_hash(parent: Option<[u8; 32]>, role: &str, content: &[u8]) -> [u8; 32] {
+    let mut h = trajectdb::crypto::blake3::Blake3Hasher::new();
+    h.update(b"TEDG-NODE\0");
+    if let Some(p) = parent {
+        h.update(&[1u8]);
+        h.update(&p);
+    } else {
+        h.update(&[0u8]);
+    }
+    h.update(&(role.len() as u32).to_le_bytes());
+    h.update(role.as_bytes());
+    h.update(&(content.len() as u32).to_le_bytes());
+    h.update(content);
+    h.finalize()
+}
+
+fn make_temp_dir(tag: &str) -> PathBuf {
+    let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!(
+        "trajectdb_edge_r4_{tag}_{}_{seq}_{nanos}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("mkdir temp");
+    dir
+}
+
+fn wait_until(timeout: Duration, what: &str, mut cond: impl FnMut() -> bool) {
+    let start = std::time::Instant::now();
+    while start.elapsed() < timeout {
+        if cond() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    panic!("timed out waiting for {what}");
+}
+
+/// Regression test for shared-prefix byte amplification (7 x 4 MiB LZ4 nodes x 10,000 spans) and
+/// empty-turn amplification (40,000 empty nodes x 10,000 spans) on both single node and Multi-Raft
+/// coordinator validate path, plus 1-turn empty-content control.
+#[test]
+fn edge_sync_rejects_amplified_prefix_and_empty_turn_chains_bounded() {
+    use std::collections::HashMap;
+    use std::sync::Arc;
+    use trajectdb::cluster::coordinator::{CoordinatorConfig, spawn_coordinator_with_config};
+    use trajectdb::cluster::multi_raft::{
+        MultiRaftClusterNode, MultiRaftNodeConfig, ShardLeaderRouter, ShardReplicaEndpoint,
+    };
+    use trajectdb::cluster::raft::RaftRole;
+
+    let tdb = TempDb::open("edge_sync_amp_bounds");
+    let http = spawn_server(tdb.db.clone(), "127.0.0.1:0", 2).expect("spawn http");
+
+    // Coordinator with Multi-Raft router attached (level 1).
+    let mr_dir = make_temp_dir("amp_mr");
+    let mut ncfg = MultiRaftNodeConfig::new(1, "127.0.0.1:0", mr_dir.join("mr"));
+    ncfg.heartbeat_ms = 25;
+    ncfg.election_timeout_ms = 140;
+    let node = MultiRaftClusterNode::spawn(ncfg).expect("spawn raft node");
+    let mr_db = Arc::new(TrajectDb::open(DbConfig::new(mr_dir.join("db"))).expect("open mr db"));
+    let mr_http = spawn_server((*mr_db).clone(), "127.0.0.1:0", 2).expect("spawn mr http");
+    node.add_shard(0, HashMap::new(), mr_db.clone(), None)
+        .expect("add shard 0");
+    wait_until(Duration::from_secs(10), "leader elected", || {
+        node.shard_status(0)
+            .is_ok_and(|s| s.role == RaftRole::Leader)
+    });
+    let mut topo = HashMap::new();
+    topo.insert(
+        0,
+        vec![ShardReplicaEndpoint {
+            node_id: 1,
+            shard_id: 0,
+            raft_addr: node.addr().to_string(),
+            http_addr: format!("http://{}", mr_http.addr),
+        }],
+    );
+    let router = Arc::new(ShardLeaderRouter::with_replicas(topo, None, "localhost"));
+    let mut ring = ConsistentHashRing::new(128);
+    ring.add_shard(0, vec![format!("http://{}", mr_http.addr)]);
+    let coord = spawn_coordinator_with_config(
+        ring,
+        CoordinatorConfig::new("127.0.0.1:0").with_multi_raft_router(router),
+    )
+    .expect("spawn coord");
+
+    // 1. 7 x 4 MiB LZ4-compressed nodes + 10,000 spans pointing at tip -> 413 on both targets.
+    let mut chunks = Vec::with_capacity(7);
+    let mut nodes = Vec::with_capacity(7);
+    let mut prev: Option<[u8; 32]> = None;
+    let raw_len = 4 * 1024 * 1024;
+    for i in 0..7u8 {
+        let content = vec![b'a' + i; raw_len];
+        let chash = trajectdb::crypto::blake3::hash(&content);
+        let chex = trajectdb::model::ids::Hash256(chash).to_hex();
+        let comp = trajectdb::codec::lz4::compress(&content);
+        let lz4_b64 = trajectdb::codec::base64::base64_encode(&comp);
+        chunks.push(format!(
+            r#"{{"hash":"{chex}","encoding":"lz4","lz4_b64":"{lz4_b64}","raw_len":{raw_len}}}"#
+        ));
+        let nhash = make_merkle_node_hash(prev, "user", &content);
+        let nhex = trajectdb::model::ids::Hash256(nhash).to_hex();
+        let pjson = prev
+            .map(|p| format!(r#","parent":"{}""#, trajectdb::model::ids::Hash256(p).to_hex()))
+            .unwrap_or_default();
+        nodes.push(format!(
+            r#"{{"hash":"{nhex}","role":"user","content_blob":"{chex}"{pjson}}}"#
+        ));
+        prev = Some(nhash);
+    }
+    let tip_hex = trajectdb::model::ids::Hash256(prev.unwrap()).to_hex();
+    let tid = TraceId::new_random().to_hex();
+    let spans: Vec<String> = (0..10_000u64)
+        .map(|i| {
+            format!(
+                r#"{{"trace_id":"{tid}","span_id":"{:016x}","name":"s{i}","kind":"llm","status":"ok","start_ns":1765000000000000000,"prompt_head_hash":"{tip_hex}","output_text":"ok"}}"#,
+                0x3000_0000_0000_0000u64 + i
+            )
+        })
+        .collect();
+    let byte_amp_body = format!(
+        r#"{{"mode":"push","chunks":[{}],"blobs":[],"merkle_nodes":[{}],"spans":[{}],"memories":[]}}"#,
+        chunks.join(","),
+        nodes.join(","),
+        spans.join(","),
+    );
+    let (st_node_amp, r_node_amp) = http_post_json(&http.addr, "/api/v1/edge/sync", &byte_amp_body);
+    assert_eq!(st_node_amp, 413, "byte amplification must 413 on node: {r_node_amp}");
+    let (st_coord_amp, r_coord_amp) =
+        http_post_json(&coord.addr, "/api/v1/edge/sync", &byte_amp_body);
+    assert_eq!(st_coord_amp, 413, "byte amplification must 413 on coord: {r_coord_amp}");
+
+    // 2. 40,000 empty-turn Merkle nodes + 10,000 spans pointing at tip -> 413 on both targets.
+    let empty_hash = trajectdb::crypto::blake3::hash(b"");
+    let empty_hex = trajectdb::model::ids::Hash256(empty_hash).to_hex();
+    let mut empty_nodes = Vec::with_capacity(40_000);
+    let mut eprev: Option<[u8; 32]> = None;
+    for _ in 0..40_000usize {
+        let nhash = make_merkle_node_hash(eprev, "", b"");
+        let nhex = trajectdb::model::ids::Hash256(nhash).to_hex();
+        let pjson = eprev
+            .map(|p| format!(r#","parent":"{}""#, trajectdb::model::ids::Hash256(p).to_hex()))
+            .unwrap_or_default();
+        empty_nodes.push(format!(
+            r#"{{"hash":"{nhex}","content_blob":"{empty_hex}"{pjson}}}"#
+        ));
+        eprev = Some(nhash);
+    }
+    let etip_hex = trajectdb::model::ids::Hash256(eprev.unwrap()).to_hex();
+    let espans: Vec<String> = (0..10_000u64)
+        .map(|i| {
+            format!(
+                r#"{{"trace_id":"{tid}","span_id":"{:016x}","name":"e{i}","kind":"llm","status":"ok","start_ns":1765000000000000000,"prompt_head_hash":"{etip_hex}","output_text":"ok"}}"#,
+                0x4000_0000_0000_0000u64 + i
+            )
+        })
+        .collect();
+    let empty_amp_body = format!(
+        r#"{{"mode":"push","chunks":[{{"hash":"{empty_hex}","data_b64":""}}],"blobs":[],"merkle_nodes":[{}],"spans":[{}],"memories":[]}}"#,
+        empty_nodes.join(","),
+        espans.join(","),
+    );
+    let (st_node_empty, r_node_empty) =
+        http_post_json(&http.addr, "/api/v1/edge/sync", &empty_amp_body);
+    assert_eq!(st_node_empty, 413, "empty-turn amp must 413 on node: {r_node_empty}");
+    let (st_coord_empty, r_coord_empty) =
+        http_post_json(&coord.addr, "/api/v1/edge/sync", &empty_amp_body);
+    assert_eq!(st_coord_empty, 413, "empty-turn amp must 413 on coord: {r_coord_empty}");
+
+    // 3. Control: 1-turn empty-content span must still succeed with 200.
+    let one_hash = make_merkle_node_hash(None, "user", b"");
+    let one_hex = trajectdb::model::ids::Hash256(one_hash).to_hex();
+    let ctrl_body = format!(
+        r#"{{"mode":"push","chunks":[{{"hash":"{empty_hex}","data_b64":""}}],"blobs":[],"merkle_nodes":[{{"hash":"{one_hex}","role":"user","content_blob":"{empty_hex}"}}],"spans":[{{"trace_id":"{tid}","span_id":"4000000000009999","name":"empty_ctrl","kind":"llm","status":"ok","start_ns":1765000000000000000,"prompt_head_hash":"{one_hex}","output_text":"ok"}}],"memories":[]}}"#
+    );
+    let (st_ctrl, r_ctrl) = http_post_json(&http.addr, "/api/v1/edge/sync", &ctrl_body);
+    assert_eq!(st_ctrl, 200, "1-turn empty-content control must 200: {r_ctrl}");
+
+    coord.stop();
+    mr_http.stop();
+    node.stop();
+    http.stop();
+    let _ = std::fs::remove_dir_all(&mr_dir);
+}
+
+/// Multi-Raft level 1 behind a coordinator must refuse a delta page with blob-only memories
+/// atomically with zero spans committed on any shard group (matching earlier-release parity).
+#[test]
+fn edge_sync_multiraft_level1_coordinator_rejects_memory_blob_page_atomically() {
+    use std::collections::HashMap;
+    use std::sync::Arc;
+    use trajectdb::cluster::coordinator::{CoordinatorConfig, spawn_coordinator_with_config};
+    use trajectdb::cluster::multi_raft::{
+        MultiRaftClusterNode, MultiRaftNodeConfig, ShardLeaderRouter, ShardReplicaEndpoint,
+    };
+    use trajectdb::cluster::raft::RaftRole;
+
+    let dir = make_temp_dir("mr_lvl1_atomic");
+    let mut nodes = Vec::new();
+    let mut dbs = Vec::new();
+    let mut topo = HashMap::new();
+    let mut ring = ConsistentHashRing::new(128);
+    let mut http_handles = Vec::new();
+    for sid in 0..2u32 {
+        let nid = (sid + 1) as u64;
+        let mut cfg = MultiRaftNodeConfig::new(nid, "127.0.0.1:0", dir.join(format!("mr_{sid}")));
+        cfg.heartbeat_ms = 25;
+        cfg.election_timeout_ms = 140;
+        let n = MultiRaftClusterNode::spawn(cfg).expect("spawn raft node");
+        let db = Arc::new(
+            TrajectDb::open(DbConfig::new(dir.join(format!("db_{sid}")))).expect("open db"),
+        );
+        let h = spawn_server((*db).clone(), "127.0.0.1:0", 2).expect("spawn http");
+        n.add_shard(sid, HashMap::new(), db.clone(), None)
+            .expect("add shard");
+        topo.insert(
+            sid,
+            vec![ShardReplicaEndpoint {
+                node_id: nid,
+                shard_id: sid,
+                raft_addr: n.addr().to_string(),
+                http_addr: format!("http://{}", h.addr),
+            }],
+        );
+        ring.add_shard(sid, vec![format!("http://{}", h.addr)]);
+        dbs.push(db);
+        http_handles.push(h);
+        nodes.push(n);
+    }
+    for sid in 0..2u32 {
+        wait_until(Duration::from_secs(10), "shard leader elected", || {
+            nodes[sid as usize]
+                .shard_status(sid)
+                .is_ok_and(|s| s.role == RaftRole::Leader)
+        });
+    }
+    let router = Arc::new(ShardLeaderRouter::with_replicas(topo, None, "localhost"));
+    let coord = spawn_coordinator_with_config(
+        ring,
+        CoordinatorConfig::new("127.0.0.1:0").with_multi_raft_router(router),
+    )
+    .expect("spawn coordinator");
+
+    let (edge, _, _) = build_rich_edge_fixture();
+    let delta = edge.build_sync_delta(&HashSet::new(), 0);
+    let body = delta_to_push_json(&delta).to_canonical_string();
+    let (st, resp) = http_post_json(&coord.addr, "/api/v1/edge/sync", &body);
+    assert!(
+        !(200..300).contains(&st),
+        "level-1 Multi-Raft must refuse blob-only memory page: {st} {resp}"
+    );
+    assert!(
+        !resp.contains("\"partial_commit\":true"),
+        "must not partially commit on level-1 Multi-Raft: {resp}"
+    );
+    for (sid, db) in dbs.iter().enumerate() {
+        let cnt = db.query("SELECT count() FROM spans").unwrap().rows[0][0]
+            .as_i64()
+            .unwrap();
+        assert_eq!(cnt, 0, "shard {sid} must have 0 spans after refused page");
+    }
+
+    coord.stop();
+    for h in http_handles {
+        h.stop();
+    }
+    for n in nodes {
+        n.stop();
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Two non-admin tenants sharing the exact same system prompt must both succeed on 2-page sync;
+/// the second tenant gets read ACL to the hash-verified derived Merkle node metadata.
+#[test]
+fn edge_sync_shared_system_prompt_grants_acl_to_second_tenant() {
+    let dir = make_temp_dir("shared_prompt_acl");
+    let mut cfg = DbConfig::new(&dir);
+    cfg.api_keys = vec!["admin_key".into()];
+    cfg.async_secondary_indexing = false;
+    let db = TrajectDb::open(cfg).expect("open db");
+    for q in [
+        "CREATE ROLE tenant_a API_KEY 'key_a'",
+        "GRANT WRITE ON spans TO tenant_a",
+        "GRANT WRITE ON blobs TO tenant_a",
+        "CREATE POLICY pa ON spans FOR tenant_a USING (user_id = 'alice')",
+        "CREATE ROLE tenant_b API_KEY 'key_b'",
+        "GRANT WRITE ON spans TO tenant_b",
+        "GRANT WRITE ON blobs TO tenant_b",
+        "CREATE POLICY pb ON spans FOR tenant_b USING (user_id = 'bob')",
+    ] {
+        db.query(q).expect(q);
+    }
+    let http = spawn_server(db.clone(), "127.0.0.1:0", 2).expect("spawn http");
+
+    let shared_sys = "You are a shared enterprise assistant.";
+    let make_two_pages = |trace_id: &str, span_id: &str, user_msg: &str| {
+        let mut edge = TrajectEdgeDb::new();
+        edge.ingest_messages(
+            trace_id,
+            &[
+                ("system".into(), shared_sys.into()),
+                ("user".into(), user_msg.into()),
+            ],
+            EdgeSpanMeta {
+                span_id: Some(span_id.into()),
+                name: Some("turn".into()),
+                kind: Some("llm".into()),
+                status: Some("ok".into()),
+                timestamp_ms: 1_765_000_000_000,
+                output_text: Some("reply".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let delta = edge.build_sync_delta(&HashSet::new(), 0);
+        let full = delta_to_push_json(&delta);
+        let mut p1 = full.clone();
+        if let JsonValue::Object(ref mut m) = p1 {
+            m.insert("spans".into(), JsonValue::Array(Vec::new()));
+            m.insert("memories".into(), JsonValue::Array(Vec::new()));
+        }
+        let mut p2 = full;
+        if let JsonValue::Object(ref mut m) = p2 {
+            m.insert("chunks".into(), JsonValue::Array(Vec::new()));
+            m.insert("blobs".into(), JsonValue::Array(Vec::new()));
+            m.insert("merkle_nodes".into(), JsonValue::Array(Vec::new()));
+        }
+        (p1.to_canonical_string(), p2.to_canonical_string())
+    };
+
+    let (a1, a2) = make_two_pages("aaaa1111222233334444555566667777", "a000000000000001", "hi from alice");
+    let trace_b = "bbbb1111222233334444555566667777";
+    let (b1, b2) = make_two_pages(trace_b, "b000000000000001", "hi from bob");
+
+    let (sa1, ra1) = http_post_json_auth(&http.addr, "/api/v1/edge/sync", &a1, "key_a");
+    assert_eq!(sa1, 200, "alice p1: {ra1}");
+    let (sa2, ra2) = http_post_json_auth(&http.addr, "/api/v1/edge/sync", &a2, "key_a");
+    assert_eq!(sa2, 200, "alice p2: {ra2}");
+
+    let (sb1, rb1) = http_post_json_auth(&http.addr, "/api/v1/edge/sync", &b1, "key_b");
+    assert_eq!(sb1, 200, "bob p1: {rb1}");
+    let (sb2, rb2) = http_post_json_auth(&http.addr, "/api/v1/edge/sync", &b2, "key_b");
+    assert_eq!(sb2, 200, "bob p2 must succeed with shared system prompt: {rb2}");
+
+    let tid_b = TraceId::parse_flexible(trace_b).unwrap();
+    let bob_spans = db.get_trace_spans_hydrated(&tid_b).unwrap();
+    assert_eq!(bob_spans.len(), 1);
+    assert_eq!(bob_spans[0].input_messages.len(), 2);
+    assert_eq!(bob_spans[0].input_messages[0].content, shared_sys);
+
+    http.stop();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Client-supplied `derived_chunks` must be rejected with 400 on both single nodes and plain
+/// coordinators so no caller can squat predictable Merkle node or blob recipe keys.
+#[test]
+fn edge_sync_rejects_client_derived_chunks_squatting() {
+    let s0 = TempDb::open("squat_s0");
+    let s1 = TempDb::open("squat_s1");
+    let h0 = spawn_server(s0.db.clone(), "127.0.0.1:0", 2).expect("spawn s0");
+    let h1 = spawn_server(s1.db.clone(), "127.0.0.1:0", 2).expect("spawn s1");
+    let mut ring = ConsistentHashRing::new(128);
+    ring.add_shard(0, vec![format!("http://{}", h0.addr)]);
+    ring.add_shard(1, vec![format!("http://{}", h1.addr)]);
+    let coord = spawn_coordinator(ring, "127.0.0.1:0").expect("spawn coord");
+
+    let (edge, trace_id, big_output) = build_rich_edge_fixture();
+    let delta = edge.build_sync_delta(&HashSet::new(), 0);
+    let node_hex = delta.merkle_nodes[0].hash.clone();
+    let node_bytes = trajectdb::model::ids::Hash256::from_hex(&node_hex).unwrap().0;
+    let mut key_buf = [0u8; 14 + 32];
+    key_buf[..14].copy_from_slice(b"TEDG-NODE-KEY\0");
+    key_buf[14..].copy_from_slice(&node_bytes);
+    let node_key_hex =
+        trajectdb::model::ids::Hash256(trajectdb::crypto::blake3::hash(&key_buf)).to_hex();
+
+    let forged = format!(
+        r#"{{"mode":"push","derived_chunks":[{{"hash":"{node_key_hex}","data_b64":"{}"}}],"spans":[],"memories":[]}}"#,
+        trajectdb::codec::base64::base64_encode(b"TEDG-META\0forged"),
+    );
+    let (st_node, r_node) = http_post_json(&h0.addr, "/api/v1/edge/sync", &forged);
+    assert_eq!(st_node, 400, "node must reject client derived_chunks: {r_node}");
+    let (st_coord, r_coord) = http_post_json(&coord.addr, "/api/v1/edge/sync", &forged);
+    assert_eq!(st_coord, 400, "coord must reject client derived_chunks: {r_coord}");
+
+    // Victim's normal 2-page sync succeeds with full payloads.
+    let full = delta_to_push_json(&delta);
+    let mut p1 = full.clone();
+    if let JsonValue::Object(ref mut m) = p1 {
+        m.insert("spans".into(), JsonValue::Array(Vec::new()));
+        m.insert("memories".into(), JsonValue::Array(Vec::new()));
+    }
+    let mut p2 = full;
+    if let JsonValue::Object(ref mut m) = p2 {
+        m.insert("chunks".into(), JsonValue::Array(Vec::new()));
+        m.insert("blobs".into(), JsonValue::Array(Vec::new()));
+        m.insert("merkle_nodes".into(), JsonValue::Array(Vec::new()));
+    }
+    let (sp1, rp1) = http_post_json(&coord.addr, "/api/v1/edge/sync", &p1.to_canonical_string());
+    assert_eq!(sp1, 200, "victim p1: {rp1}");
+    let (sp2, rp2) = http_post_json(&coord.addr, "/api/v1/edge/sync", &p2.to_canonical_string());
+    assert_eq!(sp2, 200, "victim p2: {rp2}");
+
+    let tid = TraceId::parse_flexible(&trace_id).unwrap();
+    let mut got = s0.db.get_trace_spans_hydrated(&tid).unwrap_or_default();
+    if got.is_empty() {
+        got = s1.db.get_trace_spans_hydrated(&tid).unwrap_or_default();
+    }
+    got.sort_by_key(|s| s.span_id.to_hex());
+    assert_eq!(got.len(), 3);
+    assert_eq!(got[0].input_messages.len(), 2);
+    assert_eq!(got[2].output_text, big_output);
+
+    coord.stop();
+    h0.stop();
+    h1.stop();
+}
+
+/// Multi-Raft level 2 behind a coordinator must resolve cross-shard recipes and Merkle prompts
+/// end to end when every shard group runs at `LEVEL_EDGE_SYNC_BLOB_RESOLUTION`.
+#[test]
+fn edge_sync_multiraft_level2_coordinator_resolves_cross_shard_delta() {
+    use std::collections::HashMap;
+    use std::sync::Arc;
+    use trajectdb::cluster::apply_level::{
+        APPLY_LEVEL_STATE_FILE, LEVEL_EDGE_SYNC_BLOB_RESOLUTION, encode_apply_level_state,
+    };
+    use trajectdb::cluster::coordinator::{CoordinatorConfig, spawn_coordinator_with_config};
+    use trajectdb::cluster::multi_raft::{
+        MultiRaftClusterNode, MultiRaftNodeConfig, ShardLeaderRouter, ShardRaftConfig,
+        ShardReplicaEndpoint,
+    };
+    use trajectdb::cluster::raft::RaftRole;
+
+    let dir = make_temp_dir("mr_lvl2_resolve");
+    let mut nodes = Vec::new();
+    let mut dbs = Vec::new();
+    let mut topo = HashMap::new();
+    let mut ring = ConsistentHashRing::new(128);
+    let mut http_handles = Vec::new();
+    for sid in 0..2u32 {
+        let nid = (sid + 1) as u64;
+        let raft_dir = dir.join(format!("mr_{sid}"));
+        let persist_dir = raft_dir.join("multi_raft").join(format!("shard_{sid}"));
+        std::fs::create_dir_all(&persist_dir).unwrap();
+        std::fs::write(
+            persist_dir.join(APPLY_LEVEL_STATE_FILE),
+            encode_apply_level_state(LEVEL_EDGE_SYNC_BLOB_RESOLUTION),
+        )
+        .unwrap();
+        let mut ncfg = MultiRaftNodeConfig::new(nid, "127.0.0.1:0", raft_dir.clone());
+        ncfg.heartbeat_ms = 25;
+        ncfg.election_timeout_ms = 140;
+        let n = MultiRaftClusterNode::spawn(ncfg).expect("spawn raft node");
+        let db = Arc::new(
+            TrajectDb::open(DbConfig::new(dir.join(format!("db_{sid}")))).expect("open db"),
+        );
+        let h = spawn_server((*db).clone(), "127.0.0.1:0", 2).expect("spawn http");
+        let mut scfg = ShardRaftConfig::new(
+            sid,
+            nid,
+            n.addr().to_string(),
+            HashMap::new(),
+            raft_dir,
+            db.clone(),
+        );
+        scfg.heartbeat_ms = 25;
+        scfg.election_timeout_ms = 140;
+        scfg.apply_level_max_override = Some(LEVEL_EDGE_SYNC_BLOB_RESOLUTION);
+        n.manager()
+            .open_and_add_shard(scfg)
+            .expect("open level-2 shard");
+        topo.insert(
+            sid,
+            vec![ShardReplicaEndpoint {
+                node_id: nid,
+                shard_id: sid,
+                raft_addr: n.addr().to_string(),
+                http_addr: format!("http://{}", h.addr),
+            }],
+        );
+        ring.add_shard(sid, vec![format!("http://{}", h.addr)]);
+        dbs.push(db);
+        http_handles.push(h);
+        nodes.push(n);
+    }
+    for sid in 0..2u32 {
+        wait_until(Duration::from_secs(10), "level-2 leader elected", || {
+            nodes[sid as usize]
+                .shard_status(sid)
+                .is_ok_and(|s| s.role == RaftRole::Leader && s.apply_level >= LEVEL_EDGE_SYNC_BLOB_RESOLUTION)
+        });
+    }
+    let router = Arc::new(ShardLeaderRouter::with_replicas(topo, None, "localhost"));
+    let coord = spawn_coordinator_with_config(
+        ring.clone(),
+        CoordinatorConfig::new("127.0.0.1:0").with_multi_raft_router(router),
+    )
+    .expect("spawn coordinator");
+
+    let (edge, trace_id, big_output) = build_rich_edge_fixture();
+    let delta = edge.build_sync_delta(&HashSet::new(), 0);
+    let body = delta_to_push_json(&delta).to_canonical_string();
+    let (st, resp) = http_post_json(&coord.addr, "/api/v1/edge/sync", &body);
+    assert_eq!(st, 200, "level-2 Multi-Raft push failed: {resp}");
+
+    let owner_sid = ring.route(&trace_id).unwrap().shard_id as usize;
+    let tid = TraceId::parse_flexible(&trace_id).unwrap();
+    let mut spans = dbs[owner_sid].get_trace_spans_hydrated(&tid).unwrap();
+    spans.sort_by_key(|s| s.span_id.to_hex());
+    assert_eq!(spans.len(), 3);
+    assert_eq!(spans[0].input_messages.len(), 2);
+    assert_eq!(spans[0].output_text, "Waypoint alpha-7 verified safe.");
+    assert_eq!(spans[2].output_text, big_output);
+
+    coord.stop();
+    for h in http_handles {
+        h.stop();
+    }
+    for n in nodes {
+        n.stop();
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// SDK-natural sync of 3,000 distinct 30 KiB outputs (~88 MiB total) across `build_sync_delta_page`
+/// pages and a single 33 MiB span must all succeed with 200 on a single node.
+#[test]
+fn edge_sync_large_many_unique_blobs_and_33mib_single_span_succeed() {
+    let tdb = TempDb::open("edge_sync_a6_large");
+    let http = spawn_server(tdb.db.clone(), "127.0.0.1:0", 2).expect("spawn http");
+
+    let mut edge = TrajectEdgeDb::new();
+    let tid_str = "77889900112233445566aabbccddeeff";
+    let pad = "p".repeat(30 * 1024);
+    for i in 0..3_000usize {
+        edge.ingest_span(EdgeSpan {
+            span_id: format!("{:016x}", 0x7000_0000_0000_0000u64 + i as u64),
+            trace_id: tid_str.into(),
+            name: format!("s{i}"),
+            kind: "llm".into(),
+            status: "ok".into(),
+            timestamp_ms: 1_765_000_000_000 + i as u64,
+            output_text: Some(format!("out-{i:04}-{pad}")),
+            ..Default::default()
+        })
+        .unwrap();
+    }
+    let known = HashSet::new();
+    let mut cursor = 0usize;
+    loop {
+        let page = edge.build_sync_delta_page(&known, cursor);
+        let body = delta_to_push_json(&page).to_canonical_string();
+        let (st, resp) = http_post_json(&http.addr, "/api/v1/edge/sync", &body);
+        assert_eq!(st, 200, "page at cursor {cursor} failed: {resp}");
+        if !page.has_more {
+            break;
+        }
+        cursor = page.next_cursor.expect("has_more requires next_cursor");
+    }
+    assert_eq!(
+        tdb.db.query("SELECT count() FROM spans").unwrap().rows[0][0].as_i64(),
+        Some(3_000)
+    );
+
+    // Single 33 MiB span output pushed via chunked blob recipe.
+    let big_33 = vec![b'Z'; 33 * 1024 * 1024];
+    let bhash = trajectdb::crypto::blake3::hash(&big_33);
+    let bhex = trajectdb::model::ids::Hash256(bhash).to_hex();
+    let chunk_sz = 4 * 1024 * 1024;
+    let mut part_hexes = Vec::new();
+    let mut offset = 0usize;
+    while offset < big_33.len() {
+        let end = (offset + chunk_sz).min(big_33.len());
+        let slice = &big_33[offset..end];
+        let ch = trajectdb::model::ids::Hash256(trajectdb::crypto::blake3::hash(slice)).to_hex();
+        let comp = trajectdb::codec::lz4::compress(slice);
+        let cb64 = trajectdb::codec::base64::base64_encode(&comp);
+        let pbody = format!(
+            r#"{{"mode":"push","chunks":[{{"hash":"{ch}","encoding":"lz4","lz4_b64":"{cb64}","raw_len":{}}}],"spans":[],"memories":[]}}"#,
+            slice.len()
+        );
+        let (cst, cresp) = http_post_json(&http.addr, "/api/v1/edge/sync", &pbody);
+        assert_eq!(cst, 200, "33 MiB chunk upload failed: {cresp}");
+        part_hexes.push(format!(r#""{ch}""#));
+        offset = end;
+    }
+    let tid2 = "88990011223344556677aabbccddeeff";
+    let span_body = format!(
+        r#"{{"mode":"push","chunks":[],"blobs":[{{"hash":"{bhex}","chunk_hashes":[{}]}}],"merkle_nodes":[],"spans":[{{"trace_id":"{tid2}","span_id":"8000000000000001","name":"big33","kind":"llm","status":"ok","start_ns":1765000000000000000,"output_blob":"{bhex}"}}],"memories":[]}}"#,
+        part_hexes.join(",")
+    );
+    let (sst, sresp) = http_post_json(&http.addr, "/api/v1/edge/sync", &span_body);
+    assert_eq!(sst, 200, "33 MiB single span must return 200: {sresp}");
+    let got = tdb
+        .db
+        .get_trace_spans_hydrated(&TraceId::parse_flexible(tid2).unwrap())
+        .unwrap();
+    assert_eq!(got.len(), 1);
+    assert_eq!(got[0].output_text.len(), 33 * 1024 * 1024);
+
+    http.stop();
+}
+
+/// Head coordinator pushing page 1 to shards mimicking v1.12.0 (ignoring `blobs`/`merkle_nodes`)
+/// never emits `derived_chunks` and completes page 1 with 200.
+#[test]
+fn edge_sync_head_coordinator_to_v112_style_shards_stores_chunks_without_derived_chunks() {
+    use std::net::TcpListener;
+    use std::sync::{Arc, Mutex};
+
+    let seen_bodies: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let mut listeners = Vec::new();
+    let mut addrs = Vec::new();
+    let mut threads = Vec::new();
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    for _ in 0..2 {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        addrs.push(listener.local_addr().unwrap().to_string());
+        listeners.push(listener);
+    }
+    for listener in listeners {
+        let seen = seen_bodies.clone();
+        let stop_flag = stop.clone();
+        threads.push(std::thread::spawn(move || {
+            while !stop_flag.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                        let mut buf = Vec::new();
+                        let mut tmp = [0u8; 4096];
+                        let mut content_len = 0usize;
+                        let mut header_end = None;
+                        while let Ok(n) = stream.read(&mut tmp) {
+                            if n == 0 {
+                                break;
+                            }
+                            buf.extend_from_slice(&tmp[..n]);
+                            if header_end.is_none()
+                                && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+                            {
+                                header_end = Some(pos + 4);
+                                let hdr = String::from_utf8_lossy(&buf[..pos]);
+                                for line in hdr.lines() {
+                                    if let Some(v) = line.strip_prefix("Content-Length:").or_else(|| line.strip_prefix("content-length:")) {
+                                        content_len = v.trim().parse().unwrap_or(0);
+                                    }
+                                }
+                            }
+                            if let Some(he) = header_end
+                                && buf.len() >= he + content_len
+                            {
+                                break;
+                            }
+                        }
+                        if let Some(he) = header_end {
+                            seen.lock()
+                                .unwrap()
+                                .push(String::from_utf8_lossy(&buf[he..]).into_owned());
+                        }
+                        let resp_body = r#"{"ok":true,"ingested_spans":0,"ingested_memories":0,"ingested_chunks":1,"deduped_chunks":0}"#;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                            resp_body.len()
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        }));
+    }
+
+    let mut ring = ConsistentHashRing::new(128);
+    ring.add_shard(0, vec![format!("http://{}", addrs[0])]);
+    ring.add_shard(1, vec![format!("http://{}", addrs[1])]);
+    let coord = spawn_coordinator(ring, "127.0.0.1:0").expect("spawn coord");
+
+    let (edge, _, _) = build_rich_edge_fixture();
+    let delta = edge.build_sync_delta(&HashSet::new(), 0);
+    let mut page1 = delta_to_push_json(&delta);
+    if let JsonValue::Object(ref mut m) = page1 {
+        m.insert("spans".into(), JsonValue::Array(Vec::new()));
+        m.insert("memories".into(), JsonValue::Array(Vec::new()));
+    }
+    let (st, resp) = http_post_json(&coord.addr, "/api/v1/edge/sync", &page1.to_canonical_string());
+    assert_eq!(st, 200, "head coordinator page 1 to v1.12.0 shards failed: {resp}");
+    let captured = seen_bodies.lock().unwrap();
+    assert!(!captured.is_empty());
+    for body in captured.iter() {
+        assert!(
+            !body.contains("derived_chunks"),
+            "coordinator must never emit derived_chunks: {body}"
+        );
+    }
+
+    stop.store(true, Ordering::Relaxed);
+    coord.stop();
+    for t in threads {
+        let _ = t.join();
+    }
+}
+
+/// Plain 2-shard coordinator must split oversized resolved memories (> 32 MiB) into sub-batches,
+/// accept a single 31 MiB resolved span, and reject a single span escaping > 32 MiB atomically.
+#[test]
+fn edge_sync_coordinator_splits_large_memories_and_guards_oversized_single_span() {
+    let s0 = TempDb::open("coord_b2_s0");
+    let s1 = TempDb::open("coord_b2_s1");
+    let h0 = spawn_server(s0.db.clone(), "127.0.0.1:0", 2).expect("spawn s0");
+    let h1 = spawn_server(s1.db.clone(), "127.0.0.1:0", 2).expect("spawn s1");
+    let mut ring = ConsistentHashRing::new(128);
+    ring.add_shard(0, vec![format!("http://{}", h0.addr)]);
+    ring.add_shard(1, vec![format!("http://{}", h1.addr)]);
+    let coord = spawn_coordinator(ring, "127.0.0.1:0").expect("spawn coord");
+
+    // 1. 4,096 memories totaling ~40 MiB referencing stored LZ4 chunk (all same user -> 1 shard).
+    let mem_content = vec![b'm'; 10 * 1024];
+    let mhash = trajectdb::model::ids::Hash256(trajectdb::crypto::blake3::hash(&mem_content)).to_hex();
+    let mcomp = trajectdb::codec::lz4::compress(&mem_content);
+    let mb64 = trajectdb::codec::base64::base64_encode(&mcomp);
+    let p1 = format!(
+        r#"{{"mode":"push","chunks":[{{"hash":"{mhash}","encoding":"lz4","lz4_b64":"{mb64}","raw_len":{}}}],"spans":[],"memories":[]}}"#,
+        mem_content.len()
+    );
+    let (sp1, rp1) = http_post_json(&coord.addr, "/api/v1/edge/sync", &p1);
+    assert_eq!(sp1, 200, "mem chunk p1: {rp1}");
+    let mems: Vec<String> = (0..4_096usize)
+        .map(|i| {
+            format!(
+                r#"{{"id":"mem-{i:04}","user_id":"heavy-user","content_blob":"{mhash}","ingested_at_ms":1765000000000,"importance":0.5}}"#
+            )
+        })
+        .collect();
+    let p2 = format!(
+        r#"{{"mode":"push","chunks":[],"spans":[],"memories":[{}]}}"#,
+        mems.join(",")
+    );
+    let (sp2, rp2) = http_post_json(&coord.addr, "/api/v1/edge/sync", &p2);
+    assert_eq!(sp2, 200, "40 MiB memories page must split and succeed: {rp2}");
+
+    // 2. Single 6 MiB control-char span escaping to ~36 MiB JSON -> 413 with 0 spans stored.
+    let ctrl_raw = vec![0x01u8; 6 * 1024 * 1024];
+    let chash = trajectdb::model::ids::Hash256(trajectdb::crypto::blake3::hash(&ctrl_raw)).to_hex();
+    let c0 = &ctrl_raw[..4 * 1024 * 1024];
+    let c1 = &ctrl_raw[4 * 1024 * 1024..];
+    let h_c0 = trajectdb::model::ids::Hash256(trajectdb::crypto::blake3::hash(c0)).to_hex();
+    let h_c1 = trajectdb::model::ids::Hash256(trajectdb::crypto::blake3::hash(c1)).to_hex();
+    for part in [c0, c1] {
+        let ph = trajectdb::model::ids::Hash256(trajectdb::crypto::blake3::hash(part)).to_hex();
+        let comp = trajectdb::codec::lz4::compress(part);
+        let b64 = trajectdb::codec::base64::base64_encode(&comp);
+        let body = format!(
+            r#"{{"mode":"push","chunks":[{{"hash":"{ph}","encoding":"lz4","lz4_b64":"{b64}","raw_len":{}}}],"spans":[],"memories":[]}}"#,
+            part.len()
+        );
+        let (st, r) = http_post_json(&coord.addr, "/api/v1/edge/sync", &body);
+        assert_eq!(st, 200, "ctrl chunk upload: {r}");
+    }
+    let bad_span = format!(
+        r#"{{"mode":"push","chunks":[],"blobs":[{{"hash":"{chash}","chunk_hashes":["{h_c0}","{h_c1}"]}}],"merkle_nodes":[],"spans":[{{"trace_id":"99001122334455667788aabbccddeeff","span_id":"9000000000000001","name":"esc","kind":"llm","status":"ok","start_ns":1765000000000000000,"output_blob":"{chash}"}}],"memories":[]}}"#
+    );
+    let (sb, rb) = http_post_json(&coord.addr, "/api/v1/edge/sync", &bad_span);
+    assert_eq!(sb, 413, "escaped >32 MiB span must 413 atomically: {rb}");
+    assert_eq!(
+        s0.db.query("SELECT count() FROM spans").unwrap().rows[0][0].as_i64(),
+        Some(0)
+    );
+    assert_eq!(
+        s1.db.query("SELECT count() FROM spans").unwrap().rows[0][0].as_i64(),
+        Some(0)
+    );
+
+    coord.stop();
+    h0.stop();
+    h1.stop();
+}
+
+/// Equal-version repair of an empty-payload span must preserve all existing non-empty metadata
+/// fields (model, tokens, cost, custom attributes) while filling missing payload text.
+#[test]
+fn edge_sync_equal_version_repair_preserves_existing_metadata_and_attrs() {
+    let trace_id = "aa112233445566778899bbccddeeff00";
+    let span_id = "a100000000000001";
+    let tdb = TempDb::open("repair_preserve_meta");
+    let seeded = Span::from_json(
+        &json::parse(&format!(
+            r#"{{"trace_id":"{trace_id}","span_id":"{span_id}","name":"meta_row","kind":"llm","status":"ok","model":"gpt-4o","input_tokens":120,"cost_usd":0.01,"start_ns":1765030000000000000,"attributes":{{"customer":"acme"}}}}"#
+        ))
+        .unwrap(),
+    )
+    .unwrap();
+    tdb.db.ingest_spans(vec![seeded]).unwrap();
+
+    let mut edge = TrajectEdgeDb::new();
+    edge.ingest_span(EdgeSpan {
+        span_id: span_id.into(),
+        trace_id: trace_id.into(),
+        name: "meta_row".into(),
+        kind: "llm".into(),
+        status: "ok".into(),
+        timestamp_ms: 1_765_030_000_000,
+        output_text: Some("filled from edge blob".into()),
+        ..Default::default()
+    })
+    .unwrap();
+    let delta = edge.build_sync_delta(&HashSet::new(), 0);
+    let body = delta_to_push_json(&delta).to_canonical_string();
+
+    let http = spawn_server(tdb.db.clone(), "127.0.0.1:0", 2).expect("spawn http");
+    let (st, resp) = http_post_json(&http.addr, "/api/v1/edge/sync", &body);
+    http.stop();
+    assert_eq!(st, 200, "repair push failed: {resp}");
+
+    let spans = tdb
+        .db
+        .get_trace_spans_hydrated(&TraceId::parse_flexible(trace_id).unwrap())
+        .unwrap();
+    assert_eq!(spans.len(), 1);
+    assert_eq!(spans[0].lww_version(), 0);
+    assert_eq!(spans[0].model, "gpt-4o");
+    assert_eq!(spans[0].input_tokens, 120);
+    assert!((spans[0].cost_usd - 0.01).abs() < 1e-9);
+    assert_eq!(
+        spans[0].attributes.get("customer").and_then(|v| v.as_str()),
+        Some("acme")
+    );
+    assert_eq!(spans[0].output_text, "filled from edge blob");
+}

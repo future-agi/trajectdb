@@ -7561,14 +7561,49 @@ fn pin_edge_sync_span_ids(spans: &mut [JsonValue], pin_trace_ids: bool) -> Vec<S
 /// answer sums the shard counts. When a shard refuses its part (for example because the caller
 /// may not write one kind of item), the answer carries that shard's status, `ok: false`, the
 /// shards that committed and the errors; a single node would have refused the whole request.
+/// Returns whether every Multi-Raft shard group in `shard_ids` currently runs at or above
+/// `min_level`. For non-Multi-Raft coordinators, returns `true`.
+fn multiraft_shards_support_apply_level(
+    state: &CoordinatorState,
+    shard_ids: &[u32],
+    min_level: u32,
+) -> bool {
+    let Some(router) = state.multi_raft_router.as_ref() else {
+        return true;
+    };
+    if shard_ids.is_empty() {
+        return false;
+    }
+    shard_ids.iter().all(|&sid| {
+        let level = router
+            .tracker()
+            .cached_leader(sid)
+            .and_then(|(ep, term)| {
+                router
+                    .shard_status(sid, &ep.raft_addr)
+                    .ok()
+                    .filter(|st| {
+                        st.role == crate::cluster::raft::RaftRole::Leader
+                            && st.current_term >= term
+                    })
+                    .map(|st| st.apply_level)
+            })
+            .or_else(|| router.discover_leader(sid).map(|(_, st)| st.apply_level));
+        level.is_some_and(|l| l >= min_level)
+    })
+}
+
 fn route_edge_sync_push(
     state: &CoordinatorState,
     req: &HttpRequest,
     fwd_hdrs: &[(String, String)],
 ) -> HttpResponse {
+    use crate::cluster::apply_level::LEVEL_EDGE_SYNC_BLOB_RESOLUTION;
     use crate::cluster::route_classes::{merge_edge_sync_push, split_edge_sync_push};
+    use crate::model::ids::Hash256;
     use crate::server::routes::{
-        MAX_EDGE_SYNC_BODY_BYTES, MAX_EDGE_SYNC_CHUNKS, MAX_EDGE_SYNC_MEMORIES, MAX_EDGE_SYNC_SPANS,
+        MAX_EDGE_SYNC_BODY_BYTES, MAX_EDGE_SYNC_CHUNKS, MAX_EDGE_SYNC_MEMORIES,
+        MAX_EDGE_SYNC_SINGLE_SPAN_BYTES, MAX_EDGE_SYNC_SPANS,
     };
     if req.body.len() > MAX_EDGE_SYNC_BODY_BYTES {
         return HttpResponse::error_json(413, "edge sync request body exceeds 32 MiB safety cap");
@@ -7615,10 +7650,29 @@ fn route_edge_sync_push(
             );
         }
     }
+
+    // Determine whether target shards run blob/Merkle resolution BEFORE validation so Multi-Raft
+    // level-1 clusters reject memories without inline `content` atomically before contacting any
+    // shard (matching earlier-release parity), while level >= 2 and plain shards resolve normally.
+    let probe_shard_ids: Vec<u32> = match state.ring.read() {
+        Ok(r) => r.all_shards().into_iter().map(|s| s.shard_id).collect(),
+        Err(_) => return HttpResponse::error_json(500, "shard ring lock poisoned"),
+    };
+    if probe_shard_ids.is_empty() {
+        return HttpResponse::error_json(503, "coordinator has no shards configured");
+    }
+    let resolve_blobs_on_coord = multiraft_shards_support_apply_level(
+        state,
+        &probe_shard_ids,
+        LEVEL_EDGE_SYNC_BLOB_RESOLUTION,
+    );
+
     // A push that a single node refuses for its content (a bad chunk hash, encoding, size or
-    // digest, or a span or memory that does not parse) is refused before any shard stores part
-    // of it.
-    if let Err((code, msg)) = crate::server::routes::validate_edge_sync_push_body(&val) {
+    // digest, forged node hash, client-supplied derived_chunks, or a span or memory that does not
+    // parse) is refused before any shard stores part of it.
+    if let Err((code, msg)) =
+        crate::server::routes::validate_edge_sync_push_body_for_level(&val, resolve_blobs_on_coord)
+    {
         return HttpResponse::error_json(code, &msg);
     }
 
@@ -7635,22 +7689,243 @@ fn route_edge_sync_push(
         return HttpResponse::error_json(503, "coordinator has no shards configured");
     }
 
-    // Pin span IDs (and, as span batches do, trace IDs with Multi-Raft or during a rebalance), so
-    // every replica of a Multi-Raft group and a rebalance target store the same rows, and a retry
-    // after a partial commit stores a committed span again under the same ID.
-    let mut dual_spans: Vec<JsonValue> = Vec::new();
+    // Pin span IDs (and, as span batches do, trace IDs with Multi-Raft or during a rebalance)
+    // BEFORE blob resolution so IDs derive from the original request JSON, matching earlier
+    // coordinators. Record which span indices move during a live rebalance so their resolved
+    // copies are dual-written below.
+    let mut dual_span_indices: Vec<usize> = Vec::new();
     let pin_trace_ids = state.multi_raft_router.is_some() || dual_write_target.is_some();
     if let JsonValue::Object(map) = &mut val
         && let Some(JsonValue::Array(spans)) = map.get_mut("spans")
     {
         let keys = pin_edge_sync_span_ids(spans, pin_trace_ids);
-        for (sp, key) in spans.iter().zip(&keys) {
+        for (idx, key) in keys.iter().enumerate() {
             if let Some((new_sid, _, ref t_ring)) = dual_write_target
                 && t_ring.route(key).map(|s| s.shard_id) == Some(new_sid)
                 && ring.route(key).map(|s| s.shard_id) != Some(new_sid)
             {
+                dual_span_indices.push(idx);
+            }
+        }
+    }
+
+    // Resolve ALL blob/Merkle references atomically across pushed chunks and chunks already stored
+    // on any shard BEFORE splitting or writing to any shard, so cross-shard references succeed and
+    // missing blobs fail with 400 and zero partial commits.
+    let mut pushed_chunk_json: HashMap<Hash256, JsonValue> = HashMap::new();
+    let chunk_shard_map: std::cell::RefCell<HashMap<Hash256, u32>> =
+        std::cell::RefCell::new(HashMap::new());
+    let has_meta_in_push = resolve_blobs_on_coord
+        && ["blobs", "merkle_nodes"].iter().any(|k| {
+            val.get(k)
+                .and_then(|v| v.as_array())
+                .is_some_and(|a| !a.is_empty())
+        });
+    if has_meta_in_push
+        && let Some(arr) = val.get("chunks").and_then(|v| v.as_array())
+    {
+        for item in arr {
+            if let Some(hs) = item.get("hash").and_then(|v| v.as_str())
+                && let Ok(h) = Hash256::from_hex(hs)
+            {
+                if let Some(sid) = ring.route(&h.to_hex()).map(|sg| sg.shard_id) {
+                    chunk_shard_map.borrow_mut().insert(h, sid);
+                }
+                pushed_chunk_json.entry(h).or_insert_with(|| item.clone());
+            }
+        }
+    }
+    let read_stored = |h: &Hash256| -> std::result::Result<Option<Vec<u8>>, (u16, String)> {
+        let hex = h.to_hex();
+        let media_path = format!("/api/v1/media/{hex}");
+        let primary_sid = ring.route(&hex).map(|sg| sg.shard_id);
+        let mut probe_order: Vec<u32> = Vec::with_capacity(endpoints_by_shard.len());
+        if let Some(sid) = primary_sid {
+            probe_order.push(sid);
+        }
+        for &sid in endpoints_by_shard.keys() {
+            if Some(sid) != primary_sid {
+                probe_order.push(sid);
+            }
+        }
+        for sid in probe_order {
+            let Some(eps) = endpoints_by_shard.get(&sid) else {
+                continue;
+            };
+            let read_eps = leader_first_read_endpoints(state, sid, eps);
+            let hdrs = derive_shard_headers(fwd_hdrs, sid);
+            match send_with_safe_failover(
+                state,
+                &read_eps,
+                "GET",
+                &media_path,
+                &[],
+                &hdrs,
+                true,
+                MAX_EDGE_SYNC_SINGLE_SPAN_BYTES,
+            ) {
+                Ok((200, bytes)) => {
+                    chunk_shard_map.borrow_mut().insert(*h, sid);
+                    return Ok(Some(bytes));
+                }
+                Ok((404 | 403, _)) => continue,
+                Ok((status, body)) => {
+                    return Err((status, String::from_utf8_lossy(&body).into_owned()));
+                }
+                Err(e) => {
+                    let msg = e.to_string();
+                    let code = if msg.contains("413") { 413 } else { 502 };
+                    return Err((code, msg));
+                }
+            }
+        }
+        Ok(None)
+    };
+    let coord_meta = if resolve_blobs_on_coord {
+        match crate::server::routes::resolve_edge_sync_push_for_coordinator(&mut val, &read_stored) {
+            Ok(meta) => Some(meta),
+            Err((code, msg)) => return HttpResponse::error_json(code, &msg),
+        }
+    } else {
+        None
+    };
+
+    let mut dual_spans: Vec<JsonValue> = Vec::new();
+    if !dual_span_indices.is_empty()
+        && let Some(spans) = val.get("spans").and_then(|v| v.as_array())
+    {
+        for &idx in &dual_span_indices {
+            if let Some(sp) = spans.get(idx) {
                 dual_spans.push(sp.clone());
             }
+        }
+    }
+
+    // Build shared envelope fields (mode, user_id, device, etc.) without item arrays so verified
+    // metadata jobs and split sub-batches preserve chunk ownership and request metadata.
+    let base_fields: BTreeMap<String, JsonValue> = match val.as_object() {
+        Some(obj) => obj
+            .iter()
+            .filter(|(k, _)| {
+                !matches!(
+                    k.as_str(),
+                    "chunks" | "spans" | "memories" | "blobs" | "merkle_nodes" | "derived_chunks"
+                )
+            })
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect(),
+        None => BTreeMap::new(),
+    };
+
+    // Place verified multi-chunk recipes and Merkle nodes onto shards that hold their underlying
+    // chunks so every shard verifies them cryptographically without trusting `derived_chunks`.
+    let mut recipe_jobs: Vec<(u32, Vec<u8>)> = Vec::new();
+    let mut meta_blobs_by_shard: BTreeMap<u32, Vec<JsonValue>> = BTreeMap::new();
+    let mut meta_nodes_by_shard: BTreeMap<u32, Vec<JsonValue>> = BTreeMap::new();
+    if let Some(meta) = coord_meta {
+        for (recipe_hash, parts) in meta.verified_multi_recipes {
+            let mut part_shards: HashSet<u32> = HashSet::new();
+            let mut all_located = true;
+            for p in &parts {
+                if let Some(&sid) = chunk_shard_map.borrow().get(p) {
+                    part_shards.insert(sid);
+                } else if let Some(sid) = ring.route(&p.to_hex()).map(|sg| sg.shard_id) {
+                    part_shards.insert(sid);
+                } else {
+                    all_located = false;
+                }
+            }
+            let mut recipe_obj = BTreeMap::new();
+            recipe_obj.insert("hash".into(), JsonValue::String(recipe_hash.to_hex()));
+            recipe_obj.insert(
+                "chunk_hashes".into(),
+                JsonValue::Array(
+                    parts
+                        .iter()
+                        .map(|p| JsonValue::String(p.to_hex()))
+                        .collect(),
+                ),
+            );
+            let recipe_json = JsonValue::Object(recipe_obj);
+            if all_located && part_shards.len() == 1 {
+                let sid = *part_shards.iter().next().unwrap();
+                chunk_shard_map.borrow_mut().insert(recipe_hash, sid);
+                meta_blobs_by_shard
+                    .entry(sid)
+                    .or_default()
+                    .push(recipe_json);
+            } else {
+                let Some(sid) = ring
+                    .route(&recipe_hash.to_hex())
+                    .map(|sg| sg.shard_id)
+                    .or_else(|| endpoints_by_shard.keys().next().copied())
+                else {
+                    return HttpResponse::error_json(503, "coordinator has no shards configured");
+                };
+                let mut job_chunks = Vec::with_capacity(parts.len());
+                let mut seen_parts = HashSet::new();
+                for p in &parts {
+                    if !seen_parts.insert(*p) {
+                        continue;
+                    }
+                    if let Some(cj) = pushed_chunk_json.get(p) {
+                        job_chunks.push(cj.clone());
+                    } else {
+                        match read_stored(p) {
+                            Ok(Some(raw)) => {
+                                let mut cobj = BTreeMap::new();
+                                cobj.insert("hash".into(), JsonValue::String(p.to_hex()));
+                                cobj.insert(
+                                    "data_b64".into(),
+                                    JsonValue::String(crate::codec::base64::base64_encode(&raw)),
+                                );
+                                job_chunks.push(JsonValue::Object(cobj));
+                            }
+                            Ok(None) => {
+                                return HttpResponse::error_json(
+                                    400,
+                                    &format!(
+                                        "edge sync blob recipe '{}' references a missing chunk '{}'",
+                                        recipe_hash.to_hex(),
+                                        p.to_hex()
+                                    ),
+                                );
+                            }
+                            Err((code, msg)) => return HttpResponse::error_json(code, &msg),
+                        }
+                    }
+                }
+                chunk_shard_map.borrow_mut().insert(recipe_hash, sid);
+                let mut job_obj = base_fields.clone();
+                job_obj.insert("chunks".into(), JsonValue::Array(job_chunks));
+                job_obj.insert("blobs".into(), JsonValue::Array(vec![recipe_json]));
+                recipe_jobs.push((sid, JsonValue::Object(job_obj).to_canonical_string().into_bytes()));
+            }
+        }
+        for (node_hash, content_blob, parent, role) in meta.verified_nodes {
+            let sid = chunk_shard_map
+                .borrow()
+                .get(&content_blob)
+                .copied()
+                .or_else(|| ring.route(&content_blob.to_hex()).map(|sg| sg.shard_id))
+                .or_else(|| endpoints_by_shard.keys().next().copied());
+            let Some(sid) = sid else {
+                return HttpResponse::error_json(503, "coordinator has no shards configured");
+            };
+            let mut node_obj = BTreeMap::new();
+            node_obj.insert("hash".into(), JsonValue::String(node_hash.to_hex()));
+            node_obj.insert(
+                "content_blob".into(),
+                JsonValue::String(content_blob.to_hex()),
+            );
+            node_obj.insert("role".into(), JsonValue::String(role));
+            if let Some(p) = parent {
+                node_obj.insert("parent".into(), JsonValue::String(p.to_hex()));
+            }
+            meta_nodes_by_shard
+                .entry(sid)
+                .or_default()
+                .push(JsonValue::Object(node_obj));
         }
     }
 
@@ -7661,7 +7936,11 @@ fn route_edge_sync_push(
         Err(msg) => return HttpResponse::error_json(400, &msg),
     };
     let path = full_target_path(req);
-    if parts.is_empty() {
+    if parts.is_empty()
+        && recipe_jobs.is_empty()
+        && meta_blobs_by_shard.is_empty()
+        && meta_nodes_by_shard.is_empty()
+    {
         // Nothing to place: the first shard checks the caller's permissions and answers with
         // zero counts, as a single node does.
         let Some((sid, eps)) = endpoints_by_shard.first_key_value() else {
@@ -7675,31 +7954,151 @@ fn route_edge_sync_push(
         };
     }
 
+    // Split any oversized shard part across `chunks`, `memories`, and `spans` so inlining large
+    // batches never pushes a shard request over `MAX_EDGE_SYNC_BODY_BYTES`.
+    let split_part_bodies = |part: &JsonValue| -> Vec<Vec<u8>> {
+        let whole = part.to_canonical_string().into_bytes();
+        if whole.len() <= MAX_EDGE_SYNC_BODY_BYTES {
+            return vec![whole];
+        }
+        let Some(obj) = part.as_object() else {
+            return vec![whole];
+        };
+        let base: BTreeMap<String, JsonValue> = obj
+            .iter()
+            .filter(|(k, _)| !matches!(k.as_str(), "chunks" | "memories" | "spans"))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        let target_cap = MAX_EDGE_SYNC_BODY_BYTES / 2;
+        let mut out = Vec::new();
+        for kind in ["chunks", "memories", "spans"] {
+            let Some(items) = obj.get(kind).and_then(|v| v.as_array()) else {
+                continue;
+            };
+            if items.is_empty() {
+                continue;
+            }
+            let mut cur: Vec<JsonValue> = Vec::new();
+            let mut cur_bytes: usize = 0;
+            for item in items {
+                let item_len = item.to_canonical_string().len();
+                if !cur.is_empty() && cur_bytes.saturating_add(item_len) > target_cap {
+                    let mut sub = base.clone();
+                    sub.insert(kind.into(), JsonValue::Array(std::mem::take(&mut cur)));
+                    out.push(JsonValue::Object(sub).to_canonical_string().into_bytes());
+                    cur_bytes = 0;
+                }
+                cur.push(item.clone());
+                cur_bytes = cur_bytes.saturating_add(item_len + 1);
+            }
+            if !cur.is_empty() {
+                let mut sub = base.clone();
+                sub.insert(kind.into(), JsonValue::Array(cur));
+                out.push(JsonValue::Object(sub).to_canonical_string().into_bytes());
+            }
+        }
+        if out.is_empty() {
+            out.push(whole);
+        }
+        out
+    };
+
+    // Build jobs in causal order: chunks -> cross-shard recipe jobs -> verified metadata jobs ->
+    // memories -> spans -> rebalance copies.
     // (shard, endpoints, body, is the rebalance copy)
-    let mut jobs: Vec<(u32, Vec<String>, Vec<u8>, bool)> = Vec::with_capacity(parts.len() + 1);
+    let mut chunk_jobs: Vec<(u32, Vec<String>, Vec<u8>, bool)> = Vec::new();
+    let mut data_jobs: Vec<(u32, Vec<String>, Vec<u8>, bool)> = Vec::new();
     for (sid, part) in &parts {
         let Some(eps) = endpoints_by_shard.get(sid) else {
             return HttpResponse::error_json(500, &format!("shard {sid} left the ring"));
         };
+        if let Some(obj) = part.as_object() {
+            let base: BTreeMap<String, JsonValue> = obj
+                .iter()
+                .filter(|(k, _)| !matches!(k.as_str(), "chunks" | "memories" | "spans"))
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            if let Some(chunks) = obj.get("chunks").and_then(|v| v.as_array())
+                && !chunks.is_empty()
+            {
+                let mut cp = base.clone();
+                cp.insert("chunks".into(), JsonValue::Array(chunks.to_vec()));
+                for body in split_part_bodies(&JsonValue::Object(cp)) {
+                    chunk_jobs.push((*sid, eps.clone(), body, false));
+                }
+            }
+            let mut dp = base;
+            let mut has_data = false;
+            for kind in ["memories", "spans"] {
+                if let Some(items) = obj.get(kind).and_then(|v| v.as_array())
+                    && !items.is_empty()
+                {
+                    dp.insert(kind.into(), JsonValue::Array(items.to_vec()));
+                    has_data = true;
+                }
+            }
+            if has_data {
+                for body in split_part_bodies(&JsonValue::Object(dp)) {
+                    data_jobs.push((*sid, eps.clone(), body, false));
+                }
+            }
+        }
+    }
+
+    let mut jobs: Vec<(u32, Vec<String>, Vec<u8>, bool)> =
+        Vec::with_capacity(chunk_jobs.len() + recipe_jobs.len() + data_jobs.len() + 2);
+    jobs.extend(chunk_jobs);
+    for (sid, body) in recipe_jobs {
+        let Some(eps) = endpoints_by_shard.get(&sid) else {
+            return HttpResponse::error_json(500, &format!("shard {sid} left the ring"));
+        };
+        jobs.push((sid, eps.clone(), body, false));
+    }
+    let meta_sids: BTreeSet<u32> = meta_blobs_by_shard
+        .keys()
+        .chain(meta_nodes_by_shard.keys())
+        .copied()
+        .collect();
+    for sid in meta_sids {
+        let Some(eps) = endpoints_by_shard.get(&sid) else {
+            return HttpResponse::error_json(500, &format!("shard {sid} left the ring"));
+        };
+        let mut mobj = base_fields.clone();
+        if let Some(blobs) = meta_blobs_by_shard.remove(&sid) {
+            mobj.insert("blobs".into(), JsonValue::Array(blobs));
+        }
+        if let Some(nodes) = meta_nodes_by_shard.remove(&sid) {
+            mobj.insert("merkle_nodes".into(), JsonValue::Array(nodes));
+        }
         jobs.push((
-            *sid,
+            sid,
             eps.clone(),
-            part.to_canonical_string().into_bytes(),
+            JsonValue::Object(mobj).to_canonical_string().into_bytes(),
             false,
         ));
     }
+    jobs.extend(data_jobs);
     if !dual_spans.is_empty()
         && let Some((new_sid, ref new_eps, _)) = dual_write_target
     {
         let mut part = BTreeMap::new();
         part.insert("mode".to_string(), JsonValue::String("push".into()));
         part.insert("spans".to_string(), JsonValue::Array(dual_spans));
-        jobs.push((
-            new_sid,
-            new_eps.clone(),
-            JsonValue::Object(part).to_canonical_string().into_bytes(),
-            true,
-        ));
+        let dual_val = JsonValue::Object(part);
+        for body in split_part_bodies(&dual_val) {
+            jobs.push((new_sid, new_eps.clone(), body, true));
+        }
+    }
+
+    // Refuse atomically BEFORE sending any sub-batch if any resolved job still exceeds the shard
+    // body cap (e.g. a single span whose escaped JSON exceeds 32 MiB).
+    for (_, _, body, _) in &jobs {
+        if body.len() > MAX_EDGE_SYNC_BODY_BYTES {
+            return HttpResponse::error_json(
+                413,
+                "edge sync resolved item exceeds 32 MiB shard body safety cap",
+            );
+        }
     }
 
     let mut results = Vec::with_capacity(jobs.len());
@@ -7711,7 +8110,9 @@ fn route_edge_sync_push(
         match send_shard_write(state, sid, &eps, "POST", &path, &body, &hdrs) {
             Ok((status, resp)) if (200..300).contains(&status) => {
                 if !is_rebalance_copy {
-                    committed.push(sid);
+                    if !committed.contains(&sid) {
+                        committed.push(sid);
+                    }
                     results.push(
                         std::str::from_utf8(&resp)
                             .ok()

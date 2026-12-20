@@ -22,11 +22,12 @@ use crate::codec::base64::{base64_decode, base64_decode_bounded, base64_encode};
 use crate::codec::json::{self, JsonValue};
 use crate::crypto::xchacha20;
 use crate::edge::{
-    frozen_clips_batch_to_json, inv_arg, j_bool, j_f64, j_int, j_ints, j_opt_s, j_str, j_str_arr,
-    j_str_opt, j_str_req, j_strict_opt_i64, j_strict_opt_usize, j_u64, lock_poisoned, parse_hash32,
-    parse_span_from_json, too_large, EdgeDedupStats, EdgeDistanceMetric, EdgeKvCacheStats,
-    EdgeSearchHit, EdgeSpanMeta, EdgeStats, EdgeSyncDelta, EdgeSyncManifest, TrajectEdgeDb,
-    DEFAULT_WAL_CHECKPOINT_THRESHOLD_BYTES, MAX_EDGE_SNAPSHOT_BYTES,
+    frozen_clips_batch_to_json, inv_arg, j_bool, j_f64, j_int, j_ints, j_opt_f64, j_opt_s, j_str,
+    j_str_arr, j_str_opt, j_str_req, j_strict_opt_i64, j_strict_opt_usize, j_u64, lock_poisoned,
+    parse_hash32, parse_messages_arr, parse_span_from_json, too_large, EdgeDedupStats,
+    EdgeDistanceMetric, EdgeKvCacheStats, EdgeSearchHit, EdgeSpanMeta, EdgeStats, EdgeSyncDelta,
+    EdgeSyncManifest, TrajectEdgeDb, DEFAULT_WAL_CHECKPOINT_THRESHOLD_BYTES,
+    MAX_EDGE_SNAPSHOT_BYTES,
 };
 use crate::edge_compaction::EDGE_MAX_LEDGER_BYTES;
 use crate::error::{DbError, Result};
@@ -48,8 +49,18 @@ pub struct TrajectEdgeHandle {
 }
 
 #[inline(never)]
+fn sanitize_nul_bytes(mut bytes: Vec<u8>) -> Vec<u8> {
+    for b in &mut bytes {
+        if *b == 0 {
+            *b = b' ';
+        }
+    }
+    bytes
+}
+
+#[inline(never)]
 fn set_last_error_str(msg: &str) {
-    let clean = msg.replace('\0', " ");
+    let clean = sanitize_nul_bytes(msg.as_bytes().to_vec());
     let _ = EDGE_LAST_ERROR.try_with(|slot| {
         if let Ok(mut guard) = slot.try_borrow_mut() {
             *guard = CString::new(clean).ok();
@@ -59,12 +70,12 @@ fn set_last_error_str(msg: &str) {
 
 #[inline(never)]
 fn set_last_error_db(err: &DbError) {
-    set_last_error_str(&err.to_string());
+    set_last_error_str(&err.format_edge_error());
 }
 
 #[inline]
-fn set_last_error(msg: impl AsRef<str>) {
-    set_last_error_str(msg.as_ref());
+fn set_last_error(msg: &str) {
+    set_last_error_str(msg);
 }
 
 #[inline(never)]
@@ -92,12 +103,9 @@ fn validate_ffi_byte_slice(ptr: *const u8, len: usize, max_len: usize) -> Result
     Ok(())
 }
 
+#[inline(never)]
 fn string_to_c_ptr(s: String) -> *mut c_char {
-    let clean = if s.contains('\0') {
-        s.replace('\0', " ")
-    } else {
-        s
-    };
+    let clean = sanitize_nul_bytes(s.into_bytes());
     match CString::new(clean) {
         Ok(cs) => cs.into_raw(),
         Err(_) => {
@@ -244,7 +252,7 @@ pub unsafe extern "C" fn traject_edge_seed_entropy(ptr: *const u8, len: usize) -
         return -1;
     }
     if let Err(e) = validate_ffi_byte_slice(ptr, len, 64 * 1024) {
-        set_last_error(e.to_string());
+        set_last_error_db(&e);
         return -1;
     }
     let res = catch_unwind(AssertUnwindSafe(|| -> Result<()> {
@@ -255,7 +263,7 @@ pub unsafe extern "C" fn traject_edge_seed_entropy(ptr: *const u8, len: usize) -
     match res {
         Ok(Ok(())) => 0,
         Ok(Err(e)) => {
-            set_last_error(e.to_string());
+            set_last_error_db(&e);
             -1
         }
         Err(_) => {
@@ -410,7 +418,7 @@ pub unsafe extern "C" fn traject_edge_from_snapshot_with_key_bytes(
         return ptr::null_mut();
     }
     if let Err(e) = validate_ffi_byte_slice(bytes_ptr, bytes_len, MAX_EDGE_SNAPSHOT_BYTES + 1024) {
-        set_last_error(e.to_string());
+        set_last_error_db(&e);
         return ptr::null_mut();
     }
     let has_key = !(key_ptr.is_null() && key_len == 0);
@@ -420,7 +428,7 @@ pub unsafe extern "C" fn traject_edge_from_snapshot_with_key_bytes(
             return ptr::null_mut();
         }
         if let Err(e) = validate_ffi_byte_slice(key_ptr, key_len, 32) {
-            set_last_error(e.to_string());
+            set_last_error_db(&e);
             return ptr::null_mut();
         }
     }
@@ -449,7 +457,7 @@ pub unsafe extern "C" fn traject_edge_from_snapshot_with_key_bytes(
     match res {
         Ok(Ok(handle)) => handle,
         Ok(Err(e)) => {
-            set_last_error(e.to_string());
+            set_last_error_db(&e);
             ptr::null_mut()
         }
         Err(_) => {
@@ -545,7 +553,7 @@ pub unsafe extern "C" fn traject_edge_from_snapshot_with_passphrase(
         return ptr::null_mut();
     }
     if let Err(e) = validate_ffi_byte_slice(bytes_ptr, bytes_len, MAX_EDGE_SNAPSHOT_BYTES + 1024) {
-        set_last_error(e.to_string());
+        set_last_error_db(&e);
         return ptr::null_mut();
     }
     if pass_ptr.is_null() || pass_len == 0 {
@@ -566,7 +574,7 @@ pub unsafe extern "C" fn traject_edge_from_snapshot_with_passphrase(
     match res {
         Ok(Ok(handle)) => handle,
         Ok(Err(e)) => {
-            set_last_error(e.to_string());
+            set_last_error_db(&e);
             ptr::null_mut()
         }
         Err(_) => {
@@ -607,7 +615,7 @@ pub unsafe extern "C" fn traject_edge_open_persistent(
             return ptr::null_mut();
         }
         if let Err(e) = validate_ffi_byte_slice(key_hex_ptr as *const u8, key_hex_len, 64) {
-            set_last_error(e.to_string());
+            set_last_error_db(&e);
             return ptr::null_mut();
         }
     }
@@ -645,7 +653,7 @@ pub unsafe extern "C" fn traject_edge_open_persistent(
     match res {
         Ok(Ok(handle)) => handle,
         Ok(Err(e)) => {
-            set_last_error(e.to_string());
+            set_last_error_db(&e);
             ptr::null_mut()
         }
         Err(_) => {
@@ -691,7 +699,7 @@ pub unsafe extern "C" fn traject_edge_from_snapshot_with_key_hex(
         return ptr::null_mut();
     }
     if let Err(e) = validate_ffi_byte_slice(bytes_ptr, bytes_len, MAX_EDGE_SNAPSHOT_BYTES + 1024) {
-        set_last_error(e.to_string());
+        set_last_error_db(&e);
         return ptr::null_mut();
     }
     let has_key = !(key_hex_ptr.is_null() && key_hex_len == 0);
@@ -701,7 +709,7 @@ pub unsafe extern "C" fn traject_edge_from_snapshot_with_key_hex(
             return ptr::null_mut();
         }
         if let Err(e) = validate_ffi_byte_slice(key_hex_ptr as *const u8, key_hex_len, 64) {
-            set_last_error(e.to_string());
+            set_last_error_db(&e);
             return ptr::null_mut();
         }
     }
@@ -727,7 +735,7 @@ pub unsafe extern "C" fn traject_edge_from_snapshot_with_key_hex(
     match res {
         Ok(Ok(handle)) => handle,
         Ok(Err(e)) => {
-            set_last_error(e.to_string());
+            set_last_error_db(&e);
             ptr::null_mut()
         }
         Err(_) => {
@@ -774,9 +782,9 @@ pub unsafe extern "C" fn traject_edge_save_bytes(
         let len = bytes.len();
         let buf = alloc_raw(len);
         if len > 0 && buf.is_null() {
-            return Err(DbError::Io(std::io::Error::other(
-                "out of memory allocating snapshot buffer",
-            )));
+            return Err(DbError::ResourceExhausted(
+                "out of memory allocating snapshot buffer".into(),
+            ));
         }
         if len > 0 {
             // SAFETY: `buf` was just allocated with `len` bytes and does not overlap `bytes`.
@@ -795,7 +803,7 @@ pub unsafe extern "C" fn traject_edge_save_bytes(
             buf
         }
         Ok(Err(e)) => {
-            set_last_error(e.to_string());
+            set_last_error_db(&e);
             ptr::null_mut()
         }
         Err(_) => {
@@ -1075,9 +1083,9 @@ unsafe fn write_out_json_buf(
     let len = bytes.len();
     let buf = alloc_raw(len);
     if len > 0 && buf.is_null() {
-        return Err(DbError::Io(std::io::Error::other(
-            "out of memory allocating JSON response buffer",
-        )));
+        return Err(DbError::ResourceExhausted(
+            "out of memory allocating JSON response buffer".into(),
+        ));
     }
     if len > 0 {
         // SAFETY: `buf` is freshly allocated for `len` bytes and does not overlap `bytes`.
@@ -1225,12 +1233,7 @@ pub unsafe extern "C" fn traject_edge_ingest_span_json(
             out_len,
             |db, raw| {
                 let val = json::parse(raw)?;
-                let span = parse_span_from_json(&val)?;
-                db.ingest_span(span)?;
-                let mut m = BTreeMap::new();
-                j_bool(&mut m, "ok", true);
-                j_int(&mut m, "spans", db.stats().spans as i64);
-                Ok(JsonValue::Object(m).to_canonical_string())
+                Ok(ingest_span_val(db, &val)?.to_canonical_string())
             },
         )
     }
@@ -1416,8 +1419,7 @@ pub unsafe extern "C" fn tdb_edge_flight_drain_clips_json(
 ) -> i32 {
     clear_last_error();
     if let Err(e) = unsafe { init_out_buf(out_ptr, out_len) } {
-        set_last_error(e.to_string());
-        return -1;
+        return set_err_rc(e);
     }
     unsafe {
         run_tdb_rc_dyn(handle, &mut |db| {
@@ -1541,33 +1543,48 @@ fn build_delta_for_keys_json_from_val(db: &TrajectEdgeDb, val: &JsonValue) -> Re
 // ── JSON Op Dispatcher ───────────────────────────────────────────────────────────────────────────
 
 #[inline(never)]
+fn opt_u64_checked(
+    obj: &BTreeMap<String, JsonValue>,
+    key: &str,
+    default: u64,
+    max: u64,
+) -> Result<u64> {
+    match obj.get(key) {
+        None | Some(JsonValue::Null) => Ok(default),
+        Some(v) => {
+            let u = v
+                .as_u64()
+                .ok_or_else(|| inv_arg("integer parameter must be a non-negative integer"))?;
+            if u > max {
+                return Err(inv_arg("integer parameter overflows target type"));
+            }
+            Ok(u)
+        }
+    }
+}
+
+#[inline]
 fn opt_usize_checked(
     obj: &BTreeMap<String, JsonValue>,
     key: &str,
     default: usize,
 ) -> Result<usize> {
-    match obj.get(key) {
-        None | Some(JsonValue::Null) => Ok(default),
-        Some(v) => {
-            let u = v
-                .as_u64()
-                .ok_or_else(|| inv_arg("integer parameter must be a non-negative integer"))?;
-            usize::try_from(u).map_err(|_| inv_arg("integer parameter overflows usize"))
-        }
-    }
+    Ok(opt_u64_checked(obj, key, default as u64, usize::MAX as u64)? as usize)
+}
+
+#[inline]
+fn opt_u32_checked(obj: &BTreeMap<String, JsonValue>, key: &str, default: u32) -> Result<u32> {
+    Ok(opt_u64_checked(obj, key, default as u64, u32::MAX as u64)? as u32)
 }
 
 #[inline(never)]
-fn opt_u32_checked(obj: &BTreeMap<String, JsonValue>, key: &str, default: u32) -> Result<u32> {
-    match obj.get(key) {
-        None | Some(JsonValue::Null) => Ok(default),
-        Some(v) => {
-            let u = v
-                .as_u64()
-                .ok_or_else(|| inv_arg("integer parameter must be a non-negative integer"))?;
-            u32::try_from(u).map_err(|_| inv_arg("integer parameter overflows u32"))
-        }
-    }
+fn ingest_span_val(db: &mut TrajectEdgeDb, span_val: &JsonValue) -> Result<JsonValue> {
+    let span = parse_span_from_json(span_val)?;
+    db.ingest_span(span)?;
+    let mut m = BTreeMap::new();
+    j_bool(&mut m, "ok", true);
+    j_int(&mut m, "spans", db.stats().spans as i64);
+    Ok(JsonValue::Object(m))
 }
 
 #[inline(never)]
@@ -1587,37 +1604,14 @@ pub(crate) fn dispatch_json_op(db: &mut TrajectEdgeDb, req: &JsonValue) -> Resul
         .ok_or_else(|| inv_arg("missing string field 'op'"))?;
 
     match op {
-        "ingest_span" => {
-            let span_val = obj.get("span").unwrap_or(req);
-            let span = parse_span_from_json(span_val)?;
-            db.ingest_span(span)?;
-            let mut m = BTreeMap::new();
-            j_bool(&mut m, "ok", true);
-            j_int(&mut m, "spans", db.stats().spans as i64);
-            Ok(JsonValue::Object(m))
-        }
+        "ingest_span" => ingest_span_val(db, obj.get("span").unwrap_or(req)),
         "ingest_messages" => {
             let trace_id = j_str_opt(req, "trace_id").unwrap_or("");
             let msgs_arr = obj
                 .get("messages")
                 .and_then(JsonValue::as_array)
                 .ok_or_else(|| inv_arg("missing array 'messages'"))?;
-            let mut role_contents = Vec::with_capacity(msgs_arr.len());
-            for item in msgs_arr {
-                if item.as_object().is_some() {
-                    role_contents.push((
-                        j_str_opt(item, "role").unwrap_or("user").to_string(),
-                        j_str_opt(item, "content").unwrap_or("").to_string(),
-                    ));
-                } else if let Some(pair) = item.as_array()
-                    && pair.len() == 2
-                {
-                    role_contents.push((
-                        pair[0].as_str().unwrap_or("user").to_string(),
-                        pair[1].as_str().unwrap_or("").to_string(),
-                    ));
-                }
-            }
+            let role_contents = parse_messages_arr(msgs_arr);
             let meta = EdgeSpanMeta {
                 span_id: j_opt_s(req, "span_id"),
                 parent_span_id: j_opt_s(req, "parent_span_id"),
@@ -1630,10 +1624,10 @@ pub(crate) fn dispatch_json_op(db: &mut TrajectEdgeDb, req: &JsonValue) -> Resul
                 status: j_opt_s(req, "status"),
                 error_message: j_opt_s(req, "error_message"),
                 timestamp_ms: j_u64(req, "timestamp_ms"),
-                latency_ms: obj.get("latency_ms").and_then(JsonValue::as_f64).unwrap_or(0.0),
+                latency_ms: j_opt_f64(req, "latency_ms"),
                 input_tokens: j_u64(req, "input_tokens"),
                 output_tokens: j_u64(req, "output_tokens"),
-                cost_usd: obj.get("cost_usd").and_then(JsonValue::as_f64).unwrap_or(0.0),
+                cost_usd: j_opt_f64(req, "cost_usd"),
                 output_text: j_opt_s(req, "output_text"),
                 attrs: obj
                     .get("attrs")
@@ -2762,7 +2756,7 @@ pub mod jni {
         match catch_unwind(AssertUnwindSafe(f)) {
             Ok(Ok(v)) => v,
             Ok(Err(e)) => {
-                set_last_error(e.to_string());
+                set_last_error_db(&e);
                 0
             }
             Err(_) => {
@@ -2777,7 +2771,7 @@ pub mod jni {
         match catch_unwind(AssertUnwindSafe(f)) {
             Ok(Ok(v)) => v,
             Ok(Err(e)) => {
-                set_last_error(e.to_string());
+                set_last_error_db(&e);
                 -1
             }
             Err(_) => {
@@ -2792,7 +2786,7 @@ pub mod jni {
         match catch_unwind(AssertUnwindSafe(f)) {
             Ok(Ok(v)) => v,
             Ok(Err(e)) => {
-                set_last_error(e.to_string());
+                set_last_error_db(&e);
                 ptr::null_mut()
             }
             Err(_) => {

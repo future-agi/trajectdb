@@ -28808,6 +28808,237 @@ mod tests {
         Ok(())
     }
 
+    /// Replicated `POST /api/v1/edge/sync` blob/Merkle resolution and derived-chunk persistence
+    /// are gated on [`LEVEL_EDGE_SYNC_BLOB_RESOLUTION`]: below it (level 1), replicated apply
+    /// keeps the earlier release's behaviour so mixed-version replicas never diverge; at level 2,
+    /// apply resolves blobs atomically, repairs equal-version empty-payload rows, and pins both
+    /// pushed chunks and derived recipe/Merkle metadata under the owning user so `DELETE USER`
+    /// erases all of them.
+    #[test]
+    fn edge_sync_blob_resolution_follows_apply_level_and_pins_derived_chunks_under_owner()
+    -> Result<()> {
+        use crate::cluster::apply_level::{APPLY_LEVEL_MIN, LEVEL_EDGE_SYNC_BLOB_RESOLUTION};
+        use crate::codec::base64::base64_encode;
+        use crate::edge::{EdgeSpan, EdgeSpanMeta, TrajectEdgeDb};
+        use crate::model::ids::TraceId;
+
+        let admin = ReplicatedPrincipal {
+            actor: "admin".into(),
+            resolved_role: None,
+            is_admin: true,
+            is_superuser: true,
+            can_write: true,
+            tenant_scopes: Vec::new(),
+            unscoped_single_tenant: true,
+            auth_method: "open_dev".into(),
+        };
+
+        let trace_id = "66778899001122334455aabbccddeeff";
+        let big_out: String = (0..1_200)
+            .map(|i| format!("raft-multichunk-line-{i:04}-payload;"))
+            .collect();
+        let mut edge = TrajectEdgeDb::new();
+        edge.ingest_messages(
+            trace_id,
+            &[
+                ("system".into(), "You are a raft test planner.".into()),
+                ("user".into(), "Confirm alice private route.".into()),
+            ],
+            EdgeSpanMeta {
+                span_id: Some("6000000000000001".into()),
+                name: Some("raft_llm".into()),
+                kind: Some("llm".into()),
+                status: Some("ok".into()),
+                timestamp_ms: 1_765_050_000_000,
+                output_text: Some(big_out.clone()),
+                ..Default::default()
+            },
+        )?;
+        edge.ingest_span(EdgeSpan {
+            span_id: "6000000000000002".into(),
+            trace_id: trace_id.into(),
+            name: "raft_tool".into(),
+            kind: "tool".into(),
+            status: "error".into(),
+            error_message: Some("raft tool error text".into()),
+            timestamp_ms: 1_765_050_001_000,
+            ..Default::default()
+        })?;
+        edge.remember(
+            "mem-raft-alice",
+            "alice",
+            "alice private edge memory",
+            None,
+            1_765_050_000_500,
+            0.9,
+        )?;
+        let delta = edge.build_sync_delta(&HashSet::new(), 0);
+        assert!(!delta.blobs.is_empty(), "fixture must produce a multi-chunk recipe");
+        assert!(!delta.merkle_nodes.is_empty(), "fixture must produce Merkle nodes");
+
+        let mut full = delta.to_json();
+        if let JsonValue::Object(ref mut m) = full {
+            m.insert("mode".into(), JsonValue::String("push".into()));
+            m.insert("user_id".into(), JsonValue::String("alice".into()));
+        }
+
+        // Page 1: chunks + blobs + merkle_nodes only.
+        let mut page1 = full.clone();
+        if let JsonValue::Object(ref mut m) = page1 {
+            m.insert("spans".into(), JsonValue::Array(Vec::new()));
+            m.insert("memories".into(), JsonValue::Array(Vec::new()));
+        }
+        // Page 1b (merkle_nodes-only without `chunks`): leader check must still mark owner!
+        let mut nodes_only = page1.clone();
+        if let JsonValue::Object(ref mut m) = nodes_only {
+            m.insert("chunks".into(), JsonValue::Array(Vec::new()));
+        }
+        assert!(
+            crate::server::routes::check_replicated_edge_sync_owner(
+                nodes_only.to_canonical_string().as_bytes(),
+                &admin.clone().into_principal(),
+            )
+            .unwrap(),
+            "leader must mark owner when a push carries blobs/merkle_nodes even with empty chunks"
+        );
+
+        // Page 2: spans + memories only (unresolved until Page 1 is applied).
+        let mut page2 = full.clone();
+        if let JsonValue::Object(ref mut m) = page2 {
+            m.insert("chunks".into(), JsonValue::Array(Vec::new()));
+            m.insert("blobs".into(), JsonValue::Array(Vec::new()));
+            m.insert("merkle_nodes".into(), JsonValue::Array(Vec::new()));
+        }
+        let mut spans_only = page2.clone();
+        if let JsonValue::Object(ref mut m) = spans_only {
+            m.insert("memories".into(), JsonValue::Array(Vec::new()));
+        }
+
+        let make_cmd = |body: &JsonValue| MultiRaftCmd::ApplyLocalHttpWrite {
+            fencing_term: 1,
+            method: "POST".into(),
+            path: "/api/v1/edge/sync".into(),
+            query: String::new(),
+            body_b64: base64_encode(body.to_canonical_string().as_bytes()),
+            headers: BTreeMap::new(),
+            auth_token: None,
+            principal: Some(admin.clone()),
+        };
+
+        let dir = temp_dir("edge_sync_apply_level");
+        let db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("db")))?);
+        let mut cfg = ShardRaftConfig::new(7, 1, "127.0.0.1:0", HashMap::new(), &dir, db);
+        cfg.apply_level_max_override = Some(LEVEL_EDGE_SYNC_BLOB_RESOLUTION);
+        let group = ShardRaftGroup::open(cfg)?;
+        let alice_owner =
+            crate::storage::merkle_dag::MerkleDagStore::edge_owner_digest("alice");
+        let alice_hashes = || {
+            let guard = group.db.inner.read().unwrap();
+            guard.merkle.edge_owner_hashes(&alice_owner, None)
+        };
+
+        // 1. Level 1: spans-only push with unresolved blobs preserves earlier build's permissive
+        //    behaviour (200 with empty payload) so mixed-version replicas never diverge.
+        let lvl1_out = group.apply_single_entry(
+            &RaftLogEntry {
+                index: 1,
+                term: 1,
+                command: make_cmd(&spans_only).to_log_bytes(APPLY_LEVEL_MIN),
+            },
+            false,
+        )?;
+        assert_eq!(lvl1_out.http_response.as_ref().map(|(s, _)| *s), Some(200));
+        let tid = TraceId::parse_flexible(trace_id).unwrap();
+        let before_repair = group.db.get_trace_spans_hydrated(&tid)?;
+        assert_eq!(before_repair.len(), 2);
+        assert!(before_repair.iter().all(|s| s.output_text.is_empty()));
+
+        // 2. Level 2: apply_level_max_override = Some(2) is enabled on this shard group.
+
+        // 2a. Unresolved spans-only push at level 2 is rejected atomically with HTTP 400.
+        let miss_out = group.apply_single_entry(
+            &RaftLogEntry {
+                index: 2,
+                term: 1,
+                command: make_cmd(&spans_only).to_log_bytes(LEVEL_EDGE_SYNC_BLOB_RESOLUTION),
+            },
+            false,
+        )?;
+        assert_eq!(miss_out.http_response.as_ref().map(|(s, _)| *s), Some(400));
+
+        // 2b. Apply Page 1 (chunks + blobs + merkle_nodes, marked owner_resolved = true) at level 2.
+        let p1_out = group.apply_single_entry(
+            &RaftLogEntry {
+                index: 3,
+                term: 1,
+                command: make_cmd(&page1).to_log_bytes_issued(
+                    LEVEL_EDGE_SYNC_BLOB_RESOLUTION,
+                    None,
+                    false,
+                    false,
+                    true,
+                ),
+            },
+            false,
+        )?;
+        assert_eq!(p1_out.http_response.as_ref().map(|(s, _)| *s), Some(200));
+        let owned_after_p1 = alice_hashes();
+        assert!(
+            owned_after_p1.len() > delta.chunks.len(),
+            "derived recipe/Merkle metadata chunks must also be pinned under alice: owned={} raw_chunks={}",
+            owned_after_p1.len(),
+            delta.chunks.len()
+        );
+
+        // 2c. Apply Page 2 (spans + memories referencing Page 1's stored chunks & derived metadata)
+        //     at level 2: repairs the earlier empty level-1 spans in place at _version=0!
+        let p2_out = group.apply_single_entry(
+            &RaftLogEntry {
+                index: 4,
+                term: 1,
+                command: make_cmd(&page2).to_log_bytes(LEVEL_EDGE_SYNC_BLOB_RESOLUTION),
+            },
+            false,
+        )?;
+        assert_eq!(p2_out.http_response.as_ref().map(|(s, _)| *s), Some(200));
+        let mut after_p2 = group.db.get_trace_spans_hydrated(&tid)?;
+        after_p2.sort_by_key(|s| s.span_id.to_hex());
+        assert_eq!(after_p2.len(), 2);
+        assert_eq!(after_p2[0].lww_version(), 0);
+        assert_eq!(after_p2[0].output_text, big_out);
+        assert_eq!(after_p2[0].input_messages.len(), 2);
+        assert_eq!(after_p2[1].lww_version(), 0);
+        assert_eq!(after_p2[1].status_message, "raft tool error text");
+        let mems = group
+            .db
+            .recall_memories("alice private edge", Some("alice"), None, 5)?;
+        assert_eq!(mems.len(), 1);
+        assert_eq!(mems[0].1.content, "alice private edge memory");
+
+        // 2d. `DELETE USER 'alice'` + `VACUUM` must erase ALL pushed chunks AND derived metadata!
+        group.db.query("DELETE USER 'alice'")?;
+        group.db.query("VACUUM")?;
+        assert!(
+            alice_hashes().is_empty(),
+            "DELETE USER must release all pushed and derived chunks owned by alice"
+        );
+        {
+            let guard = group.db.inner.read().unwrap();
+            let rh = guard.merkle.read_handle();
+            for h in &owned_after_p1 {
+                assert!(
+                    !rh.contains_chunk_fast(h)?,
+                    "chunk {} owned by alice must be physically reclaimed after DELETE USER + VACUUM",
+                    h.to_hex()
+                );
+            }
+        }
+
+        drop(group);
+        let _ = fs::remove_dir_all(dir);
+        Ok(())
+    }
+
     #[test]
     fn tra312_multiraft_leader_allocates_unapplied_versions_and_enforces_auth_first() {
         use crate::codec::base64::base64_encode;

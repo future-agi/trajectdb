@@ -47,6 +47,108 @@ impl<K: Eq + std::hash::Hash, V> PoolMapExt<K, V> for HashMap<K, V> {
     }
 }
 
+/// Set of 32-byte hashes backed by `HashMap<[u8; 32], usize>` so WASM shares a single
+/// hashbrown table monomorphization across pools, indexes, and sets.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Hash32Set(HashMap<[u8; 32], usize>);
+
+impl Hash32Set {
+    #[inline]
+    pub(crate) fn new() -> Self {
+        Self(HashMap::new())
+    }
+
+    #[inline]
+    pub(crate) fn with_capacity(cap: usize) -> Self {
+        Self(HashMap::with_capacity(cap))
+    }
+
+    #[inline]
+    pub(crate) fn insert(&mut self, k: [u8; 32]) -> bool {
+        self.0.insert(k, 0).is_none()
+    }
+
+    #[inline]
+    pub(crate) fn contains(&self, k: &[u8; 32]) -> bool {
+        self.0.contains_key(k)
+    }
+
+    #[inline]
+    pub(crate) fn remove(&mut self, k: &[u8; 32]) -> bool {
+        self.0.remove(k).is_some()
+    }
+
+    #[inline]
+    pub(crate) fn clear(&mut self) {
+        self.0.clear();
+    }
+
+    #[inline]
+    pub(crate) fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    #[allow(dead_code)]
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    #[inline]
+    pub(crate) fn keys(&self) -> std::collections::hash_map::Keys<'_, [u8; 32], usize> {
+        self.0.keys()
+    }
+}
+
+/// Sensor stream state map keyed by `(episode_id_str, modality_id)` backed by
+/// `HashMap<[u8; 32], usize>` + dense `Vec` so WASM avoids a dedicated hashbrown table.
+#[derive(Debug, Clone, Default)]
+struct SensorStateMap {
+    index: HashMap<[u8; 32], usize>,
+    rows: Vec<Option<(Vec<f32>, u32)>>,
+}
+
+impl SensorStateMap {
+    #[inline]
+    fn key_bytes(key: (u32, u32)) -> [u8; 32] {
+        let mut k = [0u8; 32];
+        k[0..4].copy_from_slice(&key.0.to_le_bytes());
+        k[4..8].copy_from_slice(&key.1.to_le_bytes());
+        k
+    }
+
+    #[inline(never)]
+    fn get(&self, key: &(u32, u32)) -> Option<&(Vec<f32>, u32)> {
+        let &slot = self.index.get(&Self::key_bytes(*key))?;
+        self.rows[slot].as_ref()
+    }
+
+    #[inline(never)]
+    fn get_mut(&mut self, key: &(u32, u32)) -> Option<&mut (Vec<f32>, u32)> {
+        let &slot = self.index.get(&Self::key_bytes(*key))?;
+        self.rows[slot].as_mut()
+    }
+
+    #[inline(never)]
+    fn insert(&mut self, key: (u32, u32), val: (Vec<f32>, u32)) {
+        let kb = Self::key_bytes(key);
+        if let Some(&slot) = self.index.get(&kb) {
+            self.rows[slot] = Some(val);
+        } else {
+            let slot = self.rows.len();
+            self.rows.push(Some(val));
+            self.index.insert(kb, slot);
+        }
+    }
+
+    #[inline(never)]
+    fn remove(&mut self, key: &(u32, u32)) {
+        if let Some(&slot) = self.index.get(&Self::key_bytes(*key)) {
+            self.rows[slot] = None;
+        }
+    }
+}
+
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::OnceLock;
@@ -2183,7 +2285,7 @@ pub struct TrajectEdgeDb {
     vectors: PoolMap<String, InternalVectorDoc>,
     memories: PoolMap<String, InternalMemory>,
     memory_edges: Vec<InternalMemoryEdge>,
-    memory_edge_index: HashSet<[u8; 32]>,
+    memory_edge_index: Hash32Set,
 
     // Temporal frame-delta store
     frames: PoolMap<[u8; 32], FrameEntry>,
@@ -2193,8 +2295,8 @@ pub struct TrajectEdgeDb {
     // Bounded robotics sensor ring with lossless temporal float-XOR + RLE
     sensor_frames: VecDeque<CompressedSensorFrame>,
     sensor_frames_trimmed_on_load: usize,
-    sensor_last_state: HashMap<(u32, u32), (Vec<f32>, u32)>,
-    sensor_oldest_state: HashMap<(u32, u32), (Vec<f32>, u32)>,
+    sensor_last_state: SensorStateMap,
+    sensor_oldest_state: SensorStateMap,
     sensor_logical_bytes: u64,
     sensor_stored_bytes: u64,
 
@@ -2216,9 +2318,9 @@ pub struct TrajectEdgeDb {
     wal_truncated_tail_bytes: u64,
     wal_last_error: Option<String>,
     wal_replaying: bool,
-    // Blob recipes a peer sync added with no WAL record of their own (TRA-45). put_blob logs
+    // Blob recipes a peer sync added with no WAL record of their own. put_blob logs
     // the full bytes for these instead of a reference, until a checkpoint snapshots them.
-    sync_unlogged_blobs: HashSet<[u8; 32]>,
+    sync_unlogged_blobs: Hash32Set,
     #[cfg(not(target_arch = "wasm32"))]
     native_wal: Option<NativeWalState>,
 
@@ -2368,14 +2470,14 @@ impl TrajectEdgeDb {
             vectors: PoolMap::default(),
             memories: PoolMap::default(),
             memory_edges: Vec::new(),
-            memory_edge_index: HashSet::new(),
+            memory_edge_index: Hash32Set::new(),
             frames: PoolMap::default(),
             frame_logical_bytes: 0,
             frame_stored_bytes: 0,
             sensor_frames: VecDeque::new(),
             sensor_frames_trimmed_on_load: 0,
-            sensor_last_state: HashMap::new(),
-            sensor_oldest_state: HashMap::new(),
+            sensor_last_state: SensorStateMap::default(),
+            sensor_oldest_state: SensorStateMap::default(),
             sensor_logical_bytes: 0,
             sensor_stored_bytes: 0,
             bm25: OnceLock::new(),
@@ -2392,7 +2494,7 @@ impl TrajectEdgeDb {
             wal_truncated_tail_bytes: 0,
             wal_last_error: None,
             wal_replaying: false,
-            sync_unlogged_blobs: HashSet::new(),
+            sync_unlogged_blobs: Hash32Set::new(),
             #[cfg(not(target_arch = "wasm32"))]
             native_wal: None,
             encryption_key: None,
@@ -2704,7 +2806,7 @@ impl TrajectEdgeDb {
         let should_wal = self.wal_enabled && !self.wal_replaying;
         if should_wal && bytes.len() > MAX_EDGE_WAL_FRAME_BYTES {
             let err = too_large("WAL frame exceeds max uncompressed blob size");
-            self.wal_last_error = Some(err.to_string());
+            self.wal_last_error = Some(err.format_edge_error());
             return Err(err);
         }
         self.admit(Self::blob_growth(bytes.len()))?;
@@ -2755,7 +2857,7 @@ impl TrajectEdgeDb {
         let log = self.wal_enabled && !self.wal_replaying;
         if log && bytes.len() > MAX_EDGE_WAL_FRAME_BYTES {
             let err = too_large("WAL frame exceeds max");
-            self.wal_last_error = Some(err.to_string());
+            self.wal_last_error = Some(err.format_edge_error());
             return Err(err);
         }
         let frame_hash = blake3::hash(bytes);
@@ -3847,9 +3949,12 @@ impl TrajectEdgeDb {
 
         if has_text {
             let ns = concat2("mem:", user_id);
+            // The index also holds invalidated versions, so a top-k cut before
+            // the valid-time filter can hide every valid memory. Score all
+            // matches in this namespace and rank only the valid ones.
             let bm25_hits = self
                 .text_index()
-                .search(query_text, Some(&ns), Some("memory"), valid_mems.len().max(32));
+                .search(query_text, Some(&ns), Some("memory"), usize::MAX);
             let mut rank = 0usize;
             for (id, _, _, _, _) in bm25_hits {
                 if let Ok(idx) = valid_mems.binary_search_by(|m| m.id.as_str().cmp(id.as_str())) {
@@ -4375,7 +4480,7 @@ impl TrajectEdgeDb {
         episode_id: Option<&str>,
         modality: Option<&str>,
     ) -> Result<Vec<EdgeSensorFrame>> {
-        let mut states: HashMap<(u32, u32), (Vec<f32>, u32)> = HashMap::new();
+        let mut states = SensorStateMap::default();
         let mut out = Vec::new();
         for f in &self.sensor_frames {
             let key = (f.episode_id_str, f.modality_id);
@@ -4477,8 +4582,10 @@ impl TrajectEdgeDb {
             .collect();
 
         let has_agg = parsed.select_items.iter().any(|s| s.agg.is_some());
+        let is_grouped = !parsed.group_by.is_empty() || has_agg;
+        let mut group_order_vals: Option<Vec<JsonValue>> = None;
         let (columns, mut out_rows): (Vec<String>, Vec<Vec<JsonValue>>) =
-            if !parsed.group_by.is_empty() || has_agg {
+            if is_grouped {
                 let mut groups: PoolMap<String, Vec<usize>> = PoolMap::default();
                 if parsed.group_by.is_empty() {
                     groups.insert(String::new(), (0..filtered.len()).collect());
@@ -4505,15 +4612,53 @@ impl TrajectEdgeDb {
                     .iter()
                     .map(|item| item.output_name())
                     .collect();
+                let extra_order_item = if let Some((ref order_col, _)) = parsed.order_by {
+                    let in_select = cols.iter().any(|c| c.eq_ignore_ascii_case(order_col))
+                        || (!parsed.select_star
+                            && parsed.select_items.iter().any(|it| {
+                                it.raw_label.eq_ignore_ascii_case(order_col)
+                                    || (it.agg.is_none()
+                                        && it.expr.eq_ignore_ascii_case(order_col))
+                            }));
+                    if in_select {
+                        None
+                    } else if let Some(gb) = parsed
+                        .group_by
+                        .iter()
+                        .find(|c| c.eq_ignore_ascii_case(order_col))
+                    {
+                        Some(SqlSelectItem {
+                            expr: gb.clone(),
+                            agg: None,
+                            alias: None,
+                            raw_label: gb.clone(),
+                        })
+                    } else if let Some(agg_item) = parse_order_agg(order_col) {
+                        Some(agg_item)
+                    } else {
+                        return Err(qparse(
+                            "ORDER BY in grouped or aggregate query must reference a selected column, alias, GROUP BY column, or aggregate",
+                        ));
+                    }
+                } else {
+                    None
+                };
                 let mut rows_vec = Vec::with_capacity(gkeys.len());
+                let mut order_vec = extra_order_item
+                    .as_ref()
+                    .map(|_| Vec::with_capacity(gkeys.len()));
                 for gk in &gkeys {
                     let idxs = &groups[gk];
                     let mut vals = Vec::with_capacity(parsed.select_items.len());
                     for item in &parsed.select_items {
                         vals.push(eval_select_agg(&filtered, idxs, item));
                     }
+                    if let (Some(oi), Some(ov)) = (&extra_order_item, &mut order_vec) {
+                        ov.push(eval_select_agg(&filtered, idxs, oi));
+                    }
                     rows_vec.push(vals);
                 }
+                group_order_vals = order_vec;
                 (cols, rows_vec)
             } else {
                 let cols = if parsed.select_star {
@@ -4544,25 +4689,44 @@ impl TrajectEdgeDb {
             };
 
         if let Some((ref order_col, desc)) = parsed.order_by {
-            let order_idx = columns
-                .iter()
-                .position(|c| c.eq_ignore_ascii_case(order_col));
-            if let Some(idx) = order_idx {
-                let mut indexed: Vec<(usize, Vec<JsonValue>)> =
-                    out_rows.into_iter().enumerate().collect();
-                heapsort_by(&mut indexed, |a, b| {
-                    let ord = cmp_json_values(&a.1[idx], &b.1[idx]);
-                    let ord = if desc { ord.reverse() } else { ord };
-                    ord.then_with(|| a.0.cmp(&b.0))
-                });
-                out_rows = indexed.into_iter().map(|(_, r)| r).collect();
-            } else if !has_agg && parsed.group_by.is_empty() && !filtered.is_empty() {
-                // Sort using filtered rows if ORDER BY column wasn't projected
-                let mut paired: Vec<(usize, JsonValue, Vec<JsonValue>)> = filtered
+            let mut key_vals = group_order_vals;
+            if key_vals.is_none() {
+                let order_idx = columns
                     .iter()
+                    .position(|c| c.eq_ignore_ascii_case(order_col))
+                    .or_else(|| {
+                        if parsed.select_star {
+                            return None;
+                        }
+                        parsed.select_items.iter().position(|it| {
+                            it.raw_label.eq_ignore_ascii_case(order_col)
+                                || (it.agg.is_none() && it.expr.eq_ignore_ascii_case(order_col))
+                        })
+                    });
+                if let Some(idx) = order_idx {
+                    key_vals = Some(out_rows.iter().map(|r| r[idx].clone()).collect());
+                } else if !is_grouped {
+                    if parse_order_agg(order_col).is_some() {
+                        return Err(qparse(
+                            "aggregate ORDER BY requires GROUP BY or aggregate SELECT",
+                        ));
+                    }
+                    if !filtered.is_empty() {
+                        key_vals = Some(
+                            filtered
+                                .iter()
+                                .map(|r| r.get(order_col).cloned().unwrap_or(JsonValue::Null))
+                                .collect(),
+                        );
+                    }
+                }
+            }
+            if let Some(order_vals) = key_vals {
+                let mut paired: Vec<(usize, JsonValue, Vec<JsonValue>)> = order_vals
+                    .into_iter()
                     .zip(out_rows)
                     .enumerate()
-                    .map(|(i, (r, v))| (i, r.get(order_col).cloned().unwrap_or(JsonValue::Null), v))
+                    .map(|(i, (k, v))| (i, k, v))
                     .collect();
                 heapsort_by(&mut paired, |a, b| {
                     let ord = cmp_json_values(&a.1, &b.1);
@@ -4693,15 +4857,20 @@ impl TrajectEdgeDb {
             "kv_cache" => {
                 let kv = self.kv_cache_stats();
                 let mut m = BTreeMap::new();
-                j_int(&mut m, "total_conversations", kv.total_conversations as i64);
-                j_int(&mut m, "total_merkle_nodes", kv.total_merkle_nodes as i64);
-                j_int(&mut m, "total_logical_bytes", kv.total_logical_bytes as i64);
-                j_int(&mut m, "total_physical_bytes", kv.total_physical_bytes as i64);
+                j_ints(
+                    &mut m,
+                    &[
+                        ("total_conversations", kv.total_conversations as i64),
+                        ("total_merkle_nodes", kv.total_merkle_nodes as i64),
+                        ("total_logical_bytes", kv.total_logical_bytes as i64),
+                        ("total_physical_bytes", kv.total_physical_bytes as i64),
+                        ("total_turns_ingested", kv.total_turns_ingested as i64),
+                        ("reused_prefix_turns", kv.reused_prefix_turns as i64),
+                        ("cache_bust_cliffs", kv.cache_bust_cliffs.len() as i64),
+                    ],
+                );
                 j_f64(&mut m, "compression_dedup_ratio", kv.compression_dedup_ratio);
-                j_int(&mut m, "total_turns_ingested", kv.total_turns_ingested as i64);
-                j_int(&mut m, "reused_prefix_turns", kv.reused_prefix_turns as i64);
                 j_f64(&mut m, "kv_cache_reuse_ratio", kv.kv_cache_reuse_ratio);
-                j_int(&mut m, "cache_bust_cliffs", kv.cache_bust_cliffs.len() as i64);
                 Ok(vec![m])
             }
             "agent_loops" => {
@@ -4709,10 +4878,20 @@ impl TrajectEdgeDb {
                 let mut out = Vec::with_capacity(loops.len());
                 for lp in loops {
                     let mut m = BTreeMap::new();
-                    j_str(&mut m, "trace_id", &lp.trace_id);
-                    j_str(&mut m, "step_signature", &lp.step_signature);
-                    j_int(&mut m, "repeat_count", lp.repeat_count as i64);
-                    j_int(&mut m, "start_index", lp.start_index as i64);
+                    j_strs(
+                        &mut m,
+                        &[
+                            ("trace_id", &lp.trace_id),
+                            ("step_signature", &lp.step_signature),
+                        ],
+                    );
+                    j_ints(
+                        &mut m,
+                        &[
+                            ("repeat_count", lp.repeat_count as i64),
+                            ("start_index", lp.start_index as i64),
+                        ],
+                    );
                     out.push(m);
                 }
                 Ok(out)
@@ -4720,17 +4899,22 @@ impl TrajectEdgeDb {
             "dedup_stats" => {
                 let d = self.dedup_stats();
                 let mut m = BTreeMap::new();
-                j_int(&mut m, "logical_bytes_total", d.logical_bytes_total as i64);
-                j_int(&mut m, "stored_bytes_total", d.stored_bytes_total as i64);
+                j_ints(
+                    &mut m,
+                    &[
+                        ("logical_bytes_total", d.logical_bytes_total as i64),
+                        ("stored_bytes_total", d.stored_bytes_total as i64),
+                        ("unique_chunks", d.unique_chunks as i64),
+                        ("total_chunk_refs", d.total_chunk_refs as i64),
+                        ("unique_strings", d.unique_strings as i64),
+                        ("total_string_refs", d.total_string_refs as i64),
+                        ("unique_vectors", d.unique_vectors as i64),
+                        ("total_vector_refs", d.total_vector_refs as i64),
+                        ("frames_stored", d.frames_stored as i64),
+                        ("sensor_frames_stored", d.sensor_frames_stored as i64),
+                    ],
+                );
                 j_f64(&mut m, "dedup_ratio", d.dedup_ratio);
-                j_int(&mut m, "unique_chunks", d.unique_chunks as i64);
-                j_int(&mut m, "total_chunk_refs", d.total_chunk_refs as i64);
-                j_int(&mut m, "unique_strings", d.unique_strings as i64);
-                j_int(&mut m, "total_string_refs", d.total_string_refs as i64);
-                j_int(&mut m, "unique_vectors", d.unique_vectors as i64);
-                j_int(&mut m, "total_vector_refs", d.total_vector_refs as i64);
-                j_int(&mut m, "frames_stored", d.frames_stored as i64);
-                j_int(&mut m, "sensor_frames_stored", d.sensor_frames_stored as i64);
                 Ok(vec![m])
             }
             _ => Err(DbError::QueryExec("unknown edge table".into())),
@@ -5698,7 +5882,7 @@ impl TrajectEdgeDb {
 
         // 10. Sensor frames (also reconstruct stream_last_state so subsequent appends delta-encode cleanly!)
         let sf_count = read_count(raw, &mut pos)?;
-        let mut replay_state: HashMap<(u32, u32), (Vec<f32>, u32)> = HashMap::new();
+        let mut replay_state = SensorStateMap::default();
 
         for _ in 0..sf_count {
             let episode_id_str = v_dec(raw, &mut pos)? as u32;
@@ -6255,7 +6439,7 @@ impl TrajectEdgeDb {
         match self.append_wal_frame_inner(op_tag, payload) {
             Ok(seq) => Ok(seq),
             Err(e) => {
-                self.wal_last_error = Some(e.to_string());
+                self.wal_last_error = Some(e.format_edge_error());
                 Err(e)
             }
         }
@@ -6272,7 +6456,7 @@ impl TrajectEdgeDb {
         match self.append_wal_batch_inner(frames) {
             Ok(()) => Ok(()),
             Err(e) => {
-                self.wal_last_error = Some(e.to_string());
+                self.wal_last_error = Some(e.format_edge_error());
                 Err(e)
             }
         }
@@ -6564,8 +6748,11 @@ impl TrajectEdgeDb {
         #[cfg(target_arch = "wasm32")]
         let retain_in_mem = true;
 
-        let mut seen_span_ids: HashSet<String> =
-            self.spans.iter().map(|s| s.span_id.clone()).collect();
+        let mut seen_span_ids: HashMap<String, usize> =
+            HashMap::with_capacity(self.spans.len());
+        for s in &self.spans {
+            seen_span_ids.insert(s.span_id.clone(), 0);
+        }
         let prev_replaying = self.wal_replaying;
         self.wal_replaying = true;
 
@@ -6591,7 +6778,7 @@ impl TrajectEdgeDb {
         bytes: &[u8],
         pos: &mut usize,
         retain_in_mem: bool,
-        seen_span_ids: &mut HashSet<String>,
+        seen_span_ids: &mut HashMap<String, usize>,
     ) -> Result<(u64, u64, usize)> {
         // ── Phase 1: Strictly read-only decrypt, Poly1305 authenticate, contiguous-sequence verify,
         // and parse ALL frames into `staged` before mutating ANY state in `self`! ──
@@ -6631,13 +6818,10 @@ impl TrajectEdgeDb {
                 {
                     return Err(corrupt("unsupported or expired encrypted .tedge.wal TEWE flags"));
                 }
-                let outer_seq =
-                    u64::from_le_bytes(bytes[cur_pos + 8..cur_pos + 16].try_into().unwrap());
+                let outer_seq = le_u64(&bytes[cur_pos + 8..cur_pos + 16]);
                 let mut nonce = [0u8; 24];
                 nonce.copy_from_slice(&bytes[cur_pos + 16..cur_pos + 40]);
-                let ct_len =
-                    u32::from_le_bytes(bytes[cur_pos + 40..cur_pos + 44].try_into().unwrap())
-                        as usize;
+                let ct_len = le_u32(&bytes[cur_pos + 40..cur_pos + 44]) as usize;
 
                 let min_ct_len = EDGE_WAL_FRAME_HEADER_BYTES + xchacha20::TAG_LEN;
                 let max_ct_len =
@@ -6661,8 +6845,8 @@ impl TrajectEdgeDb {
                     break;
                 }
 
-                let tewe_hdr: [u8; EDGE_WAL_ENC_FRAME_HEADER_BYTES] =
-                    bytes[cur_pos..ct_start].try_into().unwrap();
+                let mut tewe_hdr = [0u8; EDGE_WAL_ENC_FRAME_HEADER_BYTES];
+                tewe_hdr.copy_from_slice(&bytes[cur_pos..ct_start]);
                 let ct_and_tag = &bytes[ct_start..frame_end];
                 let mut inner = if flags == EDGE_WAL_ENC_FLAG_EPOCH_BOUND {
                     let cur_aad = tewe_epoch_aad(&tewe_hdr, self.wal_encryption_epoch);
@@ -6704,11 +6888,10 @@ impl TrajectEdgeDb {
                     xchacha20::zeroize_bytes(&mut inner);
                     return Err(corrupt("decrypted TEWE frame does not contain valid TDWF inner header"));
                 }
-                let inner_seq = u64::from_le_bytes(inner[4..12].try_into().unwrap());
+                let inner_seq = le_u64(&inner[4..12]);
                 let op_tag = inner[12];
-                let inner_payload_len =
-                    u32::from_le_bytes(inner[13..17].try_into().unwrap()) as usize;
-                let inner_expected_crc = u32::from_le_bytes(inner[17..21].try_into().unwrap());
+                let inner_payload_len = le_u32(&inner[13..17]) as usize;
+                let inner_expected_crc = le_u32(&inner[17..21]);
                 if inner_seq != outer_seq
                     || EDGE_WAL_FRAME_HEADER_BYTES.checked_add(inner_payload_len)
                         != Some(inner.len())
@@ -6771,13 +6954,10 @@ impl TrajectEdgeDb {
                     truncated_tail_bytes = rem;
                     break;
                 }
-                let seq = u64::from_le_bytes(bytes[cur_pos + 4..cur_pos + 12].try_into().unwrap());
+                let seq = le_u64(&bytes[cur_pos + 4..cur_pos + 12]);
                 let op_tag = bytes[cur_pos + 12];
-                let payload_len =
-                    u32::from_le_bytes(bytes[cur_pos + 13..cur_pos + 17].try_into().unwrap())
-                        as usize;
-                let expected_crc =
-                    u32::from_le_bytes(bytes[cur_pos + 17..cur_pos + 21].try_into().unwrap());
+                let payload_len = le_u32(&bytes[cur_pos + 13..cur_pos + 17]) as usize;
+                let expected_crc = le_u32(&bytes[cur_pos + 17..cur_pos + 21]);
 
                 if payload_len > MAX_EDGE_WAL_FRAME_BYTES {
                     truncated_tail_bytes = rem;
@@ -7150,7 +7330,7 @@ impl TrajectEdgeDb {
     fn apply_staged_wal_op(
         &mut self,
         op: StagedWalOp,
-        seen_span_ids: &mut HashSet<String>,
+        seen_span_ids: &mut HashMap<String, usize>,
     ) -> Result<()> {
         match op {
             StagedWalOp::IngestSpan {
@@ -7161,7 +7341,7 @@ impl TrajectEdgeDb {
                 messages,
                 prompt_head,
             } => {
-                if !span_id.is_empty() && seen_span_ids.contains(&span_id) {
+                if !span_id.is_empty() && seen_span_ids.contains_key(&span_id) {
                     return Ok(());
                 }
                 let prompt_head_hash =
@@ -7178,7 +7358,7 @@ impl TrajectEdgeDb {
                         prompt_head
                     };
                 if !span_id.is_empty() {
-                    seen_span_ids.insert(span_id.clone());
+                    seen_span_ids.insert(span_id.clone(), 0);
                 }
                 let _ = self.alloc_seq();
                 self.push_span_record(
@@ -7494,10 +7674,12 @@ impl TrajectEdgeDb {
             Err(e) => {
                 self.checkpoint_wal_seq = prev_checkpoint_wal_seq;
                 self.wal_encryption_epoch = prev_wal_encryption_epoch;
-                self.sync_unlogged_blobs.extend(snapshotted_blobs);
+                for &h in snapshotted_blobs.keys() {
+                    self.sync_unlogged_blobs.insert(h);
+                }
                 #[cfg(not(target_arch = "wasm32"))]
                 if self.native_wal.is_some() {
-                    self.wal_last_error = Some(e.to_string());
+                    self.wal_last_error = Some(e.format_edge_error());
                 }
                 return Err(e);
             }
@@ -7510,7 +7692,9 @@ impl TrajectEdgeDb {
             self.recorder_dirty = false;
         }
         if let Err(e) = self.finish_checkpoint(truncate_wal) {
-            self.sync_unlogged_blobs.extend(snapshotted_blobs);
+            for &h in snapshotted_blobs.keys() {
+                self.sync_unlogged_blobs.insert(h);
+            }
             return Err(e);
         }
         self.capacity.retry_at = 0;
@@ -7566,7 +7750,7 @@ impl TrajectEdgeDb {
         }
         heapsort_ord(&mut chunk_hashes);
 
-        let mut head_set: HashSet<[u8; 32]> = HashSet::new();
+        let mut head_set = Hash32Set::new();
         let mut span_ids = Vec::with_capacity(self.spans.len());
         let mut span_hashes = Vec::with_capacity(self.spans.len());
         for s in &self.spans {
@@ -7577,7 +7761,7 @@ impl TrajectEdgeDb {
             span_hashes.push(hex_encode(&self.canonical_span_hash(s)));
         }
         let mut merkle_heads = Vec::with_capacity(head_set.len());
-        for h in &head_set {
+        for h in head_set.keys() {
             merkle_heads.push(hex_encode(h));
         }
         heapsort_ord(&mut merkle_heads);
@@ -7845,8 +8029,8 @@ impl TrajectEdgeDb {
             node_idx.insert(nh, idx);
         }
 
-        let mut verified_acyclic: HashSet<[u8; 32]> = HashSet::with_capacity(parsed_nodes.len());
-        let mut visiting: HashSet<[u8; 32]> = HashSet::new();
+        let mut verified_acyclic = Hash32Set::with_capacity(parsed_nodes.len());
+        let mut visiting = Hash32Set::new();
         for pn in &parsed_nodes {
             if verified_acyclic.contains(&pn.hash) {
                 continue;
@@ -7873,7 +8057,10 @@ impl TrajectEdgeDb {
                     return Err(corrupt("sync Merkle node missing parent"));
                 }
             }
-            verified_acyclic.extend(visiting.drain());
+            for &h in visiting.keys() {
+                verified_acyclic.insert(h);
+            }
+            visiting.clear();
         }
 
         for pn in &parsed_nodes {
@@ -7992,7 +8179,9 @@ impl TrajectEdgeDb {
 
         // LWW conflict resolution for memories (`ingested_at_ms` / `valid_until_ms`). A later
         // duplicate in this delta is compared with the earlier winner, as in one-by-one apply.
-        let mut memory_winners: HashMap<&str, SyncMemoryOrder<'_>> = HashMap::new();
+        // Keyed by 256-bit BLAKE3 ID digest to reuse the shared `HashMap<[u8; 32], usize>` table.
+        let mut memory_winners: HashMap<[u8; 32], usize> = HashMap::new();
+        let mut memory_winner_orders: Vec<SyncMemoryOrder<'_>> = Vec::new();
         // (index in `delta.memories`, content blob, id already present)
         let mut memory_plan: Vec<(usize, [u8; 32], bool)> =
             Vec::with_capacity(validated_memories.len());
@@ -8014,21 +8203,25 @@ impl TrajectEdgeDb {
                 canon_f32_bits(m.importance.clamp(0.0, 1.0)),
                 m.embedding.as_ref().map(|v| v.len() as u32),
             );
-            let prior = memory_winners.get(m.id.as_str()).copied().or_else(|| {
-                self.memories.get(&m.id).map(|old| {
-                    (
-                        old.ingested_at_ms,
-                        old.valid_until_ms,
-                        old.content_blob,
-                        self.strings.resolve(old.user_id_str),
-                        old.valid_from_ms,
-                        canon_f32_bits(old.importance),
-                        old.vec_hash
-                            .and_then(|h| self.vector_pool.get(&h))
-                            .map(|sv| sv.dim),
-                    )
-                })
-            });
+            let id_hash = blake3::hash(m.id.as_bytes());
+            let prior = memory_winners
+                .get(&id_hash)
+                .map(|&idx| memory_winner_orders[idx])
+                .or_else(|| {
+                    self.memories.get(&m.id).map(|old| {
+                        (
+                            old.ingested_at_ms,
+                            old.valid_until_ms,
+                            old.content_blob,
+                            self.strings.resolve(old.user_id_str),
+                            old.valid_from_ms,
+                            canon_f32_bits(old.importance),
+                            old.vec_hash
+                                .and_then(|h| self.vector_pool.get(&h))
+                                .map(|sv| sv.dim),
+                        )
+                    })
+                });
             if prior.is_some_and(|old| new_order <= old) {
                 continue;
             }
@@ -8059,13 +8252,20 @@ impl TrajectEdgeDb {
                     frames.push((WAL_OP_INVALIDATE_MEMORY, pi));
                 }
             }
-            memory_winners.insert(m.id.as_str(), new_order);
+            if let Some(&idx) = memory_winners.get(&id_hash) {
+                memory_winner_orders[idx] = new_order;
+            } else {
+                let idx = memory_winner_orders.len();
+                memory_winner_orders.push(new_order);
+                memory_winners.insert(id_hash, idx);
+            }
             memory_plan.push((src_i, content_blob, prior.is_some()));
         }
         drop(memory_winners);
+        drop(memory_winner_orders);
 
         // New knowledge-graph edges, deduplicated against the store and within the delta.
-        let mut pending_edges: HashSet<[u8; 32]> = HashSet::new();
+        let mut pending_edges = Hash32Set::new();
         let mut edge_plan: Vec<usize> = Vec::new();
         let mut edge_growth = 0usize;
         for (i, e) in delta.memory_edges.iter().enumerate() {
@@ -10213,8 +10413,8 @@ fn heapsort_core(n: usize, op: &mut dyn FnMut(usize, usize, bool) -> bool) {
     }
 }
 
-#[inline]
-fn hash_len_str(h: &mut Blake3Hasher, s: &str) {
+#[inline(never)]
+pub(crate) fn hash_len_str(h: &mut Blake3Hasher, s: &str) {
     h.update(&(s.len() as u32).to_le_bytes());
     h.update(s.as_bytes());
 }
@@ -10559,8 +10759,7 @@ impl ProllySyncTree {
     /// Return bounded node details for requested hashes (deduplicated & capped against DoS).
     #[inline(never)]
     pub fn children_for_hashes(&self, parent_hashes: &[[u8; 32]]) -> Vec<ProllyNodeDetail> {
-        let mut seen: HashSet<[u8; 32]> =
-            HashSet::with_capacity(parent_hashes.len().min(MAX_PROLLY_REQUEST_HASHES));
+        let mut seen = Hash32Set::with_capacity(parent_hashes.len().min(MAX_PROLLY_REQUEST_HASHES));
         let mut out = Vec::new();
         let mut total_items_returned = 0usize;
 
@@ -10796,7 +10995,7 @@ pub fn prolly_reconcile_diff(
 }
 
 #[inline(never)]
-fn compute_merkle_node_hash(parent: Option<[u8; 32]>, role: &str, content: &[u8]) -> [u8; 32] {
+pub(crate) fn compute_merkle_node_hash(parent: Option<[u8; 32]>, role: &str, content: &[u8]) -> [u8; 32] {
     let mut h = Blake3Hasher::new();
     h.update(b"TEDG-NODE\0");
     if let Some(p) = parent {
@@ -11002,7 +11201,7 @@ fn j_str_or_null(m: &mut BTreeMap<String, JsonValue>, k: &str, v: Option<&str>) 
 }
 
 #[inline(never)]
-fn j_opt_f64(v: &JsonValue, k: &str) -> f64 {
+pub(crate) fn j_opt_f64(v: &JsonValue, k: &str) -> f64 {
     v.get(k).and_then(JsonValue::as_f64).unwrap_or(0.0)
 }
 
@@ -11553,6 +11752,27 @@ impl EdgeSyncApplyResult {
 // ── Shared JSON & Validation Helpers ─────────────────────────────────────────────────────────────
 
 #[inline(never)]
+pub(crate) fn parse_messages_arr(arr: &[JsonValue]) -> Vec<(String, String)> {
+    let mut msgs = Vec::with_capacity(arr.len());
+    for item in arr {
+        if item.as_object().is_some() {
+            msgs.push((
+                j_opt_s(item, "role").unwrap_or_else(|| "user".into()),
+                j_opt_s(item, "content").unwrap_or_default(),
+            ));
+        } else if let Some(pair) = item.as_array()
+            && pair.len() == 2
+        {
+            msgs.push((
+                pair[0].as_str().unwrap_or("user").to_string(),
+                pair[1].as_str().unwrap_or("").to_string(),
+            ));
+        }
+    }
+    msgs
+}
+
+#[inline(never)]
 pub(crate) fn parse_span_from_json(val: &JsonValue) -> Result<EdgeSpan> {
     let obj = val
         .as_object()
@@ -11586,22 +11806,7 @@ pub(crate) fn parse_span_from_json(val: &JsonValue) -> Result<EdgeSpan> {
     span.cost_usd = j_opt_f64(val, "cost_usd");
     span.output_text = j_opt_s(val, "output_text");
     if let Some(arr) = obj.get("messages").and_then(JsonValue::as_array) {
-        let mut msgs = Vec::with_capacity(arr.len());
-        for item in arr {
-            if item.as_object().is_some() {
-                msgs.push((
-                    j_opt_s(item, "role").unwrap_or_else(|| "user".into()),
-                    j_opt_s(item, "content").unwrap_or_default(),
-                ));
-            } else if let Some(pair) = item.as_array()
-                && pair.len() == 2
-            {
-                msgs.push((
-                    pair[0].as_str().unwrap_or("user").to_string(),
-                    pair[1].as_str().unwrap_or("").to_string(),
-                ));
-            }
-        }
+        let msgs = parse_messages_arr(arr);
         if !msgs.is_empty() {
             span.messages = Some(msgs);
         }
@@ -11719,22 +11924,29 @@ fn read_exact_slice<'a>(data: &'a [u8], pos: &mut usize, n: usize) -> Result<&'a
     Ok(s)
 }
 
+#[inline]
+fn le_u32(s: &[u8]) -> u32 {
+    u32::from_le_bytes([s[0], s[1], s[2], s[3]])
+}
+
+#[inline]
+fn le_u64(s: &[u8]) -> u64 {
+    u64::from_le_bytes([s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]])
+}
+
 #[inline(never)]
 fn read_u64_le(data: &[u8], pos: &mut usize) -> Result<u64> {
-    let s = read_exact_slice(data, pos, 8)?;
-    Ok(u64::from_le_bytes(s.try_into().unwrap()))
+    Ok(le_u64(read_exact_slice(data, pos, 8)?))
 }
 
 #[inline(never)]
 fn read_f32(data: &[u8], pos: &mut usize) -> Result<f32> {
-    let s = read_exact_slice(data, pos, 4)?;
-    Ok(f32::from_le_bytes(s.try_into().unwrap()))
+    Ok(f32::from_bits(le_u32(read_exact_slice(data, pos, 4)?)))
 }
 
 #[inline(never)]
 fn read_f64(data: &[u8], pos: &mut usize) -> Result<f64> {
-    let s = read_exact_slice(data, pos, 8)?;
-    Ok(f64::from_le_bytes(s.try_into().unwrap()))
+    Ok(f64::from_bits(le_u64(read_exact_slice(data, pos, 8)?)))
 }
 
 #[inline(never)]
@@ -11812,6 +12024,33 @@ enum SqlAgg {
     Avg,
     Min,
     Max,
+}
+
+fn parse_sql_agg(name: &str) -> Option<SqlAgg> {
+    match name.to_ascii_uppercase().as_str() {
+        "COUNT" => Some(SqlAgg::Count),
+        "SUM" => Some(SqlAgg::Sum),
+        "AVG" => Some(SqlAgg::Avg),
+        "MIN" => Some(SqlAgg::Min),
+        "MAX" => Some(SqlAgg::Max),
+        _ => None,
+    }
+}
+
+fn parse_order_agg(order_col: &str) -> Option<SqlSelectItem> {
+    let open = order_col.find('(')?;
+    let inner = order_col.strip_suffix(')')?;
+    let agg = parse_sql_agg(&order_col[..open])?;
+    let arg = inner.get(open + 1..)?;
+    if arg.is_empty() {
+        return None;
+    }
+    Some(SqlSelectItem {
+        expr: arg.to_string(),
+        agg: Some(agg),
+        alias: None,
+        raw_label: order_col.to_string(),
+    })
 }
 
 #[derive(Debug, Clone)]
@@ -11940,32 +12179,36 @@ enum SqlTok {
     Sym(String),
 }
 
+#[inline(never)]
 fn tokenize_sql(sql: &str) -> Result<Vec<SqlTok>> {
     let mut toks = Vec::new();
-    let chars: Vec<char> = sql.chars().collect();
+    let bytes = sql.as_bytes();
+    let len = bytes.len();
     let mut i = 0usize;
-    while i < chars.len() {
-        let c = chars[i];
-        if c.is_ascii_whitespace() || c == ';' {
+    while i < len {
+        let b = bytes[i];
+        if b.is_ascii_whitespace() || b == b';' {
             i += 1;
             continue;
         }
-        if c == '\'' {
+        if b == b'\'' {
             i += 1;
             let mut s = String::new();
+            let mut seg = i;
             let mut closed = false;
-            while i < chars.len() {
-                if chars[i] == '\'' {
-                    if i + 1 < chars.len() && chars[i + 1] == '\'' {
+            while i < len {
+                if bytes[i] == b'\'' {
+                    s.push_str(&sql[seg..i]);
+                    if i + 1 < len && bytes[i + 1] == b'\'' {
                         s.push('\'');
                         i += 2;
+                        seg = i;
                     } else {
                         closed = true;
                         i += 1;
                         break;
                     }
                 } else {
-                    s.push(chars[i]);
                     i += 1;
                 }
             }
@@ -11975,40 +12218,31 @@ fn tokenize_sql(sql: &str) -> Result<Vec<SqlTok>> {
             toks.push(SqlTok::Str(s));
             continue;
         }
-        if c.is_ascii_digit()
-            || (c == '-' && i + 1 < chars.len() && chars[i + 1].is_ascii_digit())
-        {
+        if b.is_ascii_digit() || (b == b'-' && i + 1 < len && bytes[i + 1].is_ascii_digit()) {
             let start = i;
             i += 1;
-            while i < chars.len() && (chars[i].is_ascii_digit() || chars[i] == '.') {
+            while i < len && (bytes[i].is_ascii_digit() || bytes[i] == b'.') {
                 i += 1;
             }
-            let num: String = chars[start..i].iter().collect();
-            toks.push(SqlTok::Num(num));
+            toks.push(SqlTok::Num(sql[start..i].to_string()));
             continue;
         }
-        if c.is_ascii_alphabetic() || c == '_' {
+        if b.is_ascii_alphabetic() || b == b'_' {
             let start = i;
             i += 1;
-            while i < chars.len()
-                && (chars[i].is_ascii_alphanumeric() || chars[i] == '_' || chars[i] == '.')
-            {
+            while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'.') {
                 i += 1;
             }
-            let ident: String = chars[start..i].iter().collect();
-            toks.push(SqlTok::Ident(ident));
+            toks.push(SqlTok::Ident(sql[start..i].to_string()));
             continue;
         }
-        if i + 1 < chars.len() {
-            let two: String = [c, chars[i + 1]].iter().collect();
-            if matches!(two.as_str(), "!=" | "<>" | "<=" | ">=") {
-                toks.push(SqlTok::Sym(two));
-                i += 2;
-                continue;
-            }
+        if i + 1 < len && matches!(&bytes[i..i + 2], b"!=" | b"<>" | b"<=" | b">=") {
+            toks.push(SqlTok::Sym(sql[i..i + 2].to_string()));
+            i += 2;
+            continue;
         }
-        if matches!(c, '*' | ',' | '(' | ')' | '=' | '<' | '>') {
-            toks.push(SqlTok::Sym(c.to_string()));
+        if matches!(b, b'*' | b',' | b'(' | b')' | b'=' | b'<' | b'>') {
+            toks.push(SqlTok::Sym(sql[i..i + 1].to_string()));
             i += 1;
             continue;
         }
@@ -12017,10 +12251,51 @@ fn tokenize_sql(sql: &str) -> Result<Vec<SqlTok>> {
     Ok(toks)
 }
 
+#[inline(never)]
 fn is_kw(tok: Option<&SqlTok>, kw: &str) -> bool {
     matches!(tok, Some(SqlTok::Ident(s)) if s.eq_ignore_ascii_case(kw))
 }
 
+#[inline(never)]
+fn eat_sym(toks: &[SqlTok], p: &mut usize, sym: &str) -> bool {
+    if matches!(toks.get(*p), Some(SqlTok::Sym(s)) if s == sym) {
+        *p += 1;
+        true
+    } else {
+        false
+    }
+}
+
+#[inline(never)]
+fn take_ident(toks: &[SqlTok], p: &mut usize, msg: &str) -> Result<String> {
+    match toks.get(*p) {
+        Some(SqlTok::Ident(s)) => {
+            *p += 1;
+            Ok(s.clone())
+        }
+        _ => Err(qparse(msg)),
+    }
+}
+
+#[inline(never)]
+fn parse_sql_agg_call(toks: &[SqlTok], p: &mut usize, ident: &str) -> Result<(String, SqlAgg, String)> {
+    let agg_fn = parse_sql_agg(ident).ok_or_else(|| qparse("unsupported aggregate function"))?;
+    let arg = if eat_sym(toks, p, "*") {
+        "*".to_string()
+    } else {
+        take_ident(toks, p, "expected '*' or column name inside aggregate")?
+    };
+    if !eat_sym(toks, p, ")") {
+        return Err(qparse("expected ')' after aggregate argument"));
+    }
+    let mut lbl = ident.to_ascii_uppercase();
+    lbl.push('(');
+    lbl.push_str(&arg);
+    lbl.push(')');
+    Ok((arg, agg_fn, lbl))
+}
+
+#[inline(never)]
 fn parse_edge_sql(sql: &str) -> Result<ParsedSql> {
     let toks = tokenize_sql(sql)?;
     let mut p = 0usize;
@@ -12031,66 +12306,21 @@ fn parse_edge_sql(sql: &str) -> Result<ParsedSql> {
 
     let mut select_star = false;
     let mut select_items = Vec::new();
-    if matches!(toks.get(p), Some(SqlTok::Sym(s)) if s == "*") {
+    if eat_sym(&toks, &mut p, "*") {
         select_star = true;
-        p += 1;
     } else {
         loop {
-            let ident = match toks.get(p) {
-                Some(SqlTok::Ident(s)) => {
-                    p += 1;
-                    s.clone()
-                }
-                _ => {
-                    return Err(qparse("expected column or aggregate in SELECT list"))
-                }
+            let ident = take_ident(&toks, &mut p, "expected column or aggregate in SELECT list")?;
+            let (expr, agg, raw_label) = if eat_sym(&toks, &mut p, "(") {
+                let (arg, agg_fn, lbl) = parse_sql_agg_call(&toks, &mut p, &ident)?;
+                (arg, Some(agg_fn), lbl)
+            } else {
+                (ident.clone(), None, ident)
             };
-            let (expr, agg, raw_label) =
-                if matches!(toks.get(p), Some(SqlTok::Sym(s)) if s == "(") {
-                    p += 1;
-                    let agg_fn = match ident.to_ascii_uppercase().as_str() {
-                        "COUNT" => SqlAgg::Count,
-                        "SUM" => SqlAgg::Sum,
-                        "AVG" => SqlAgg::Avg,
-                        "MIN" => SqlAgg::Min,
-                        "MAX" => SqlAgg::Max,
-                        _ => return Err(qparse("unsupported aggregate function")),
-                    };
-                    let arg = match toks.get(p) {
-                        Some(SqlTok::Sym(s)) if s == "*" => {
-                            p += 1;
-                            "*".to_string()
-                        }
-                        Some(SqlTok::Ident(c)) => {
-                            p += 1;
-                            c.clone()
-                        }
-                        _ => {
-                            return Err(qparse("expected '*' or column name inside aggregate"))
-                        }
-                    };
-                    if !matches!(toks.get(p), Some(SqlTok::Sym(s)) if s == ")") {
-                        return Err(qparse("expected ')' after aggregate argument"));
-                    }
-                    p += 1;
-                    let mut lbl = ident.to_ascii_uppercase();
-                    lbl.push('(');
-                    lbl.push_str(&arg);
-                    lbl.push(')');
-                    (arg, Some(agg_fn), lbl)
-                } else {
-                    (ident.clone(), None, ident)
-                };
 
             let alias = if is_kw(toks.get(p), "AS") {
                 p += 1;
-                match toks.get(p) {
-                    Some(SqlTok::Ident(a)) => {
-                        p += 1;
-                        Some(a.clone())
-                    }
-                    _ => return Err(qparse("expected alias after AS")),
-                }
+                Some(take_ident(&toks, &mut p, "expected alias after AS")?)
             } else {
                 None
             };
@@ -12101,9 +12331,7 @@ fn parse_edge_sql(sql: &str) -> Result<ParsedSql> {
                 alias,
                 raw_label,
             });
-            if matches!(toks.get(p), Some(SqlTok::Sym(s)) if s == ",") {
-                p += 1;
-            } else {
+            if !eat_sym(&toks, &mut p, ",") {
                 break;
             }
         }
@@ -12113,27 +12341,13 @@ fn parse_edge_sql(sql: &str) -> Result<ParsedSql> {
         return Err(qparse("expected FROM clause"));
     }
     p += 1;
-    let table = match toks.get(p) {
-        Some(SqlTok::Ident(t)) => {
-            p += 1;
-            t.clone()
-        }
-        _ => return Err(qparse("expected table name after FROM")),
-    };
+    let table = take_ident(&toks, &mut p, "expected table name after FROM")?;
 
     let mut where_clauses = Vec::new();
     if is_kw(toks.get(p), "WHERE") {
         p += 1;
         loop {
-            let col = match toks.get(p) {
-                Some(SqlTok::Ident(c)) => {
-                    p += 1;
-                    c.clone()
-                }
-                _ => {
-                    return Err(qparse("expected column name in WHERE predicate"))
-                }
-            };
+            let col = take_ident(&toks, &mut p, "expected column name in WHERE predicate")?;
             let (op, val) = if is_kw(toks.get(p), "IS") {
                 p += 1;
                 if is_kw(toks.get(p), "NOT") {
@@ -12167,9 +12381,7 @@ fn parse_edge_sql(sql: &str) -> Result<ParsedSql> {
                                 _ => return Err(qparse("unsupported comparison operator")),
                             }
                         }
-                        _ => {
-                            return Err(qparse("expected comparison operator in WHERE"))
-                        }
+                        _ => return Err(qparse("expected comparison operator in WHERE")),
                     }
                 };
                 let lit = match toks.get(p) {
@@ -12202,9 +12414,7 @@ fn parse_edge_sql(sql: &str) -> Result<ParsedSql> {
                         p += 1;
                         JsonValue::Null
                     }
-                    _ => {
-                        return Err(qparse("expected literal value in WHERE clause"))
-                    }
+                    _ => return Err(qparse("expected literal value in WHERE clause")),
                 };
                 (cmp, lit)
             };
@@ -12225,16 +12435,8 @@ fn parse_edge_sql(sql: &str) -> Result<ParsedSql> {
         }
         p += 1;
         loop {
-            match toks.get(p) {
-                Some(SqlTok::Ident(c)) => {
-                    p += 1;
-                    group_by.push(c.clone());
-                }
-                _ => return Err(qparse("expected column in GROUP BY")),
-            }
-            if matches!(toks.get(p), Some(SqlTok::Sym(s)) if s == ",") {
-                p += 1;
-            } else {
+            group_by.push(take_ident(&toks, &mut p, "expected column in GROUP BY")?);
+            if !eat_sym(&toks, &mut p, ",") {
                 break;
             }
         }
@@ -12247,38 +12449,11 @@ fn parse_edge_sql(sql: &str) -> Result<ParsedSql> {
             return Err(qparse("expected BY after ORDER"));
         }
         p += 1;
-        let col = match toks.get(p) {
-            Some(SqlTok::Ident(c)) => {
-                p += 1;
-                if matches!(toks.get(p), Some(SqlTok::Sym(s)) if s == "(") {
-                    p += 1;
-                    let arg = match toks.get(p) {
-                        Some(SqlTok::Sym(s)) if s == "*" => {
-                            p += 1;
-                            "*".to_string()
-                        }
-                        Some(SqlTok::Ident(a)) => {
-                            p += 1;
-                            a.clone()
-                        }
-                        _ => {
-                            return Err(qparse("expected aggregate arg in ORDER BY"))
-                        }
-                    };
-                    if !matches!(toks.get(p), Some(SqlTok::Sym(s)) if s == ")") {
-                        return Err(qparse("expected ')' in ORDER BY"));
-                    }
-                    p += 1;
-                    let mut lbl = c.to_ascii_uppercase();
-                    lbl.push('(');
-                    lbl.push_str(&arg);
-                    lbl.push(')');
-                    lbl
-                } else {
-                    c.clone()
-                }
-            }
-            _ => return Err(qparse("expected column in ORDER BY")),
+        let c = take_ident(&toks, &mut p, "expected column in ORDER BY")?;
+        let col = if eat_sym(&toks, &mut p, "(") {
+            parse_sql_agg_call(&toks, &mut p, &c)?.2
+        } else {
+            c
         };
         let desc = if is_kw(toks.get(p), "DESC") {
             p += 1;
@@ -12298,10 +12473,7 @@ fn parse_edge_sql(sql: &str) -> Result<ParsedSql> {
         match toks.get(p) {
             Some(SqlTok::Num(n)) => {
                 p += 1;
-                limit = Some(
-                    n.parse::<usize>()
-                        .map_err(|_| qparse("invalid LIMIT"))?,
-                );
+                limit = Some(n.parse::<usize>().map_err(|_| qparse("invalid LIMIT"))?);
             }
             _ => return Err(qparse("expected integer after LIMIT")),
         }
@@ -15420,6 +15592,160 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn edge_sql_grouped_orderby_resolves_aliased_aggregates_and_columns() {
+        let mut db = TrajectEdgeDb::new();
+        // Alphabetically: "alpha" (1 span, avg 50ms), "mid" (2 spans, avg 300ms),
+        // "zeta" (4 spans, avg 100ms). Group-key order would wrongly pick "alpha".
+        let rows: &[(&str, f64)] = &[
+            ("alpha", 50.0),
+            ("mid", 300.0),
+            ("mid", 300.0),
+            ("zeta", 100.0),
+            ("zeta", 100.0),
+            ("zeta", 100.0),
+            ("zeta", 100.0),
+        ];
+        for (i, &(model, latency_ms)) in rows.iter().enumerate() {
+            db.ingest_span(EdgeSpan {
+                span_id: format!("sp-{i}"),
+                trace_id: "tr-ord".into(),
+                name: "gen".into(),
+                kind: "llm".into(),
+                model: Some(model.into()),
+                latency_ms,
+                timestamp_ms: 1_000 + i as u64,
+                ..Default::default()
+            })
+            .unwrap();
+        }
+
+        let by_count = db
+            .query_sql(
+                "SELECT model, COUNT(*) AS n FROM spans GROUP BY model ORDER BY COUNT(*) DESC LIMIT 1",
+            )
+            .unwrap();
+        assert_eq!(by_count.rows.len(), 1);
+        assert_eq!(by_count.rows[0][0].as_str(), Some("zeta"));
+        assert_eq!(by_count.rows[0][1].as_i64(), Some(4));
+
+        let by_avg = db
+            .query_sql(
+                "SELECT model, AVG(latency_ms) AS avg_ms FROM spans GROUP BY model ORDER BY AVG(latency_ms) DESC LIMIT 1",
+            )
+            .unwrap();
+        assert_eq!(by_avg.rows.len(), 1);
+        assert_eq!(by_avg.rows[0][0].as_str(), Some("mid"));
+        assert_eq!(by_avg.rows[0][1].as_f64(), Some(300.0));
+
+        let by_source_col = db
+            .query_sql(
+                "SELECT model AS m, COUNT(*) AS n FROM spans GROUP BY model ORDER BY model DESC LIMIT 1",
+            )
+            .unwrap();
+        assert_eq!(by_source_col.columns, vec!["m".to_string(), "n".to_string()]);
+        assert_eq!(by_source_col.rows.len(), 1);
+        assert_eq!(by_source_col.rows[0][0].as_str(), Some("zeta"));
+        assert_eq!(by_source_col.rows[0][1].as_i64(), Some(4));
+
+        let by_alias = db
+            .query_sql(
+                "SELECT model, COUNT(*) AS n FROM spans GROUP BY model ORDER BY n DESC LIMIT 1",
+            )
+            .unwrap();
+        assert_eq!(by_alias.rows[0][0].as_str(), Some("zeta"));
+
+        let unprojected_agg = db
+            .query_sql("SELECT model FROM spans GROUP BY model ORDER BY COUNT(*) DESC LIMIT 1")
+            .unwrap();
+        assert_eq!(unprojected_agg.rows[0][0].as_str(), Some("zeta"));
+
+        let unprojected_group = db
+            .query_sql("SELECT COUNT(*) AS n FROM spans GROUP BY model ORDER BY model DESC LIMIT 1")
+            .unwrap();
+        assert_eq!(unprojected_group.rows[0][0].as_i64(), Some(4));
+
+        // Unresolvable non-grouped ORDER BY key must error, never silently keep group-key order.
+        assert!(
+            db.query_sql(
+                "SELECT model, COUNT(*) AS n FROM spans GROUP BY model ORDER BY latency_ms DESC LIMIT 1"
+            )
+            .is_err()
+        );
+        assert!(
+            db.query_sql(
+                "SELECT model, COUNT(*) AS n FROM spans GROUP BY model ORDER BY nonexistent DESC LIMIT 1"
+            )
+            .is_err()
+        );
+        assert!(
+            db.query_sql("SELECT model FROM spans ORDER BY COUNT(*) DESC LIMIT 1")
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn edge_recall_text_survives_many_invalidated_versions_and_as_of_history() {
+        for stale_count in [32usize, 40, 210] {
+            let mut db = TrajectEdgeDb::new();
+            for i in 0..stale_count {
+                let id = format!("mem-old-{i:04}");
+                let valid_from = (i as u64) * 1_000;
+                let valid_until = valid_from + 1_000;
+                // Shorter text gives invalidated entries higher BM25 scores than the longer active one.
+                db.remember(
+                    &id,
+                    "u1",
+                    "aurora deployment token",
+                    Some(vec![1.0, 0.0, 0.0, 0.0]),
+                    valid_from,
+                    0.5,
+                )
+                .unwrap();
+                db.invalidate_memory(&id, valid_until).unwrap();
+            }
+            let active_from = (stale_count as u64) * 1_000;
+            db.remember(
+                "mem-active",
+                "u1",
+                "aurora deployment token with additional active metadata context payload",
+                Some(vec![0.0, 1.0, 0.0, 0.0]),
+                active_from,
+                0.9,
+            )
+            .unwrap();
+
+            // Active text recall must still find the valid memory past 32/40/210 stale versions.
+            let active_hits = db.recall_memory("u1", "aurora deployment token", None, None, 5);
+            assert_eq!(
+                active_hits.len(),
+                1,
+                "stale_count={stale_count}: expected active memory to be recalled"
+            );
+            assert_eq!(active_hits[0].id, "mem-active");
+
+            // Historical `as_of_ms` recall must find the version valid at that timestamp.
+            let target_idx = stale_count / 2;
+            let as_of = (target_idx as u64) * 1_000 + 500;
+            let hist_hits = db.recall_memory("u1", "aurora deployment token", None, Some(as_of), 5);
+            assert_eq!(
+                hist_hits.len(),
+                1,
+                "stale_count={stale_count}: expected historical as_of_ms memory to be recalled"
+            );
+            assert_eq!(hist_hits[0].id, format!("mem-old-{target_idx:04}"));
+
+            // Empty-query and vector-only recall remain intact.
+            let empty_hits = db.recall_memory("u1", "", None, None, 5);
+            assert_eq!(empty_hits.len(), 1);
+            assert_eq!(empty_hits[0].id, "mem-active");
+
+            let vec_hits = db.recall_memory("u1", "", Some(&[0.0, 1.0, 0.0, 0.0]), None, 5);
+            assert_eq!(vec_hits.len(), 1);
+            assert_eq!(vec_hits[0].id, "mem-active");
+        }
     }
 }
 

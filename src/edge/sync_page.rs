@@ -79,7 +79,7 @@ pub(super) fn edge_hash(from: &str, relation: &str, to: &str) -> [u8; 32] {
 }
 
 #[inline(never)]
-fn refill_hash_set(set: &mut HashSet<[u8; 32]>, hashes: &[String]) {
+fn refill_hash_set(set: &mut Hash32Set, hashes: &[String]) {
     set.clear();
     for s in hashes {
         if let Ok(h) = parse_hash32(s) {
@@ -100,7 +100,7 @@ fn refill_positions(map: &mut HashMap<[u8; 32], usize>, ids: &[String], hash_len
 }
 
 #[inline(never)]
-fn key_requested(keys: Option<&HashSet<[u8; 32]>>, prefix: &[u8], id: &str) -> bool {
+fn key_requested(keys: Option<&Hash32Set>, prefix: &[u8], id: &str) -> bool {
     let Some(set) = keys else {
         return true;
     };
@@ -111,7 +111,7 @@ fn key_requested(keys: Option<&HashSet<[u8; 32]>>, prefix: &[u8], id: &str) -> b
 }
 
 #[inline(never)]
-fn record_opt_blobs(set: &mut HashSet<[u8; 32]>, blobs: &[Option<[u8; 32]>]) {
+fn record_opt_blobs(set: &mut Hash32Set, blobs: &[Option<[u8; 32]>]) {
     for &bh in blobs.iter().flatten() {
         set.insert(bh);
     }
@@ -164,7 +164,7 @@ impl TrajectEdgeDb {
 
     #[inline(never)]
     pub fn build_sync_page_for_keys(&self, keys: &[String], cursor: usize) -> EdgeSyncDelta {
-        let mut key_set = HashSet::with_capacity(keys.len());
+        let mut key_set = Hash32Set::with_capacity(keys.len());
         let mut extra_nodes = Vec::new();
         for k in keys {
             key_set.insert(blake3::hash(k.as_bytes()));
@@ -186,15 +186,15 @@ impl TrajectEdgeDb {
     fn sync_page_inner(
         &self,
         remote: &EdgeSyncManifest,
-        keys: Option<&HashSet<[u8; 32]>>,
+        keys: Option<&Hash32Set>,
         extra_nodes: &[[u8; 32]],
         cursor: usize,
     ) -> EdgeSyncDelta {
         let mut page = Page::new(self.next_seq, cursor);
-        let mut known_set = HashSet::new();
+        let mut known_set = Hash32Set::new();
         let mut pos_map = HashMap::new();
-        let mut required_nodes = HashSet::new();
-        let mut referenced = HashSet::new();
+        let mut required_nodes = Hash32Set::new();
+        let mut referenced = Hash32Set::new();
 
         refill_positions(&mut pos_map, &remote.span_ids, remote.span_hashes.len());
         let mut spans = Vec::new();
@@ -237,7 +237,7 @@ impl TrajectEdgeDb {
             }
         }
         let mut nodes = Vec::new();
-        for h in &required_nodes {
+        for h in required_nodes.keys() {
             if !known_set.contains(h)
                 && let Some(n) = self.merkle_nodes.get(h)
             {
@@ -268,7 +268,7 @@ impl TrajectEdgeDb {
 
         refill_hash_set(&mut known_set, &remote.chunk_hashes);
         let mut chunk_keys: Vec<&[u8; 32]> = Vec::new();
-        let mut shipped = HashSet::new();
+        let mut shipped = Hash32Set::new();
         for hash in self.chunks.chunks.keys() {
             if !known_set.contains(hash)
                 && (keys.is_none() || key_requested(keys, b"chunk:", &hex_encode(hash)))
@@ -410,7 +410,7 @@ impl TrajectEdgeDb {
     }
 
     #[inline(never)]
-    fn collect_ancestors(&self, head: [u8; 32], out: &mut HashSet<[u8; 32]>) {
+    fn collect_ancestors(&self, head: [u8; 32], out: &mut Hash32Set) {
         let mut current = Some(head);
         while let Some(h) = current {
             if !out.insert(h) {
