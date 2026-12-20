@@ -2010,7 +2010,9 @@ fn test_12_drop_purge_safety_overlap_race_remote_readonly_and_retry() {
     // (d) Read-only parent dir local purge MUST return 500 (never 204), persist pending_purges
     // across a simulated process restart, block overlapping re-create until retried, and complete
     // cleanly on retry DELETE ?purgeRequested=true.
+    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut active_srv = srv;
+    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut active_db = db;
     #[cfg(unix)]
     {
