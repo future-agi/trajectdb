@@ -47094,18 +47094,6 @@ impl CtTemporalKind {
         !matches!(self, Self::None)
     }
 
-    /// Magnitude cap above which a `DateTime64(7)` or `DateTime64(8)` integer exceeds year ~2103
-    /// in column ticks and therefore represents raw Unix nanoseconds (as written by ClickHouse
-    /// Native TCP ingest, `toDateTime64`, and pre-upgrade releases).
-    #[inline]
-    const fn pre_2103_tick_cap(p: u8) -> Option<u64> {
-        match p {
-            7 => Some(42_000_000_000_000_000),
-            8 => Some(420_000_000_000_000_000),
-            _ => None,
-        }
-    }
-
     #[inline]
     pub(crate) fn i64_to_ns_signed(self, v: i64) -> Option<i64> {
         match self {
@@ -47115,13 +47103,11 @@ impl CtTemporalKind {
             } else {
                 scale_epoch_4band_signed(v)
             }),
-            Self::DateTimePrec(9) => Some(v),
+            // `DateTime64(7..=9)` columns store raw Unix nanoseconds (matching ClickHouse Native
+            // TCP ingest, `toDateTime64`, `now64`, `CAST`, and pre-upgrade on-disk segments),
+            // while preserving declared precision `7..=9` for text formatting and wire encoding.
+            Self::DateTimePrec(7..=9) => Some(v),
             Self::DateTimePrec(p) => {
-                if let Some(cap) = Self::pre_2103_tick_cap(p)
-                    && v.unsigned_abs() >= cap
-                {
-                    return Some(v);
-                }
                 let factor = 10i64.pow(9 - u32::from(p));
                 Some(
                     v.checked_mul(factor)
@@ -47146,13 +47132,8 @@ impl CtTemporalKind {
                     epoch_u64_to_ns(u)
                 }
             }
-            Self::DateTimePrec(9) => Some(v as u64),
+            Self::DateTimePrec(7..=9) => Some(v as u64),
             Self::DateTimePrec(p) => {
-                if let Some(cap) = Self::pre_2103_tick_cap(p)
-                    && (v as u64) >= cap
-                {
-                    return Some(v as u64);
-                }
                 let factor = 10i64.pow(9 - u32::from(p));
                 v.checked_mul(factor)
                     .map(|ns| ns as u64)
@@ -47191,13 +47172,8 @@ impl CtTemporalKind {
                     epoch_u64_to_ns(u)
                 }
             }
-            Self::DateTimePrec(9) => Some(u),
+            Self::DateTimePrec(7..=9) => Some(u),
             Self::DateTimePrec(p) => {
-                if let Some(cap) = Self::pre_2103_tick_cap(p)
-                    && u >= cap
-                {
-                    return Some(u);
-                }
                 let factor = 10u128.pow(9 - u32::from(p));
                 let scaled = (u as u128).checked_mul(factor)?;
                 if scaled <= i64::MAX as u128 {
@@ -47233,7 +47209,7 @@ impl CtTemporalKind {
                     epoch_f64_to_ns(f)
                 }
             }
-            Self::DateTimePrec(9) => {
+            Self::DateTimePrec(7..=9) => {
                 if f < u64::MAX as f64 {
                     Some(f.round() as u64)
                 } else {
@@ -47241,11 +47217,6 @@ impl CtTemporalKind {
                 }
             }
             Self::DateTimePrec(p) => {
-                if let Some(cap) = Self::pre_2103_tick_cap(p)
-                    && f >= cap as f64
-                {
-                    return (f < u64::MAX as f64).then(|| f.round() as u64);
-                }
                 let whole = f.trunc();
                 let frac = f - whole;
                 let factor_u128 = 10u128.pow(9 - u32::from(p));
@@ -47267,9 +47238,15 @@ impl CtTemporalKind {
         if !self.is_temporal() {
             return None;
         }
+        if legacy_ct_temporal_apply() {
+            return parse_timestamp_str_to_ns(s);
+        }
         let t = s.trim();
-        if let Ok(i) = t.parse::<i64>() {
-            return self.i64_to_ns_u64(i);
+        if !t.is_empty()
+            && t.bytes().all(|b| b.is_ascii_digit())
+            && let Ok(i) = t.parse::<i64>()
+        {
+            return self.i64_to_ns_u64_exact(i);
         }
         parse_timestamp_str_to_ns(t)
     }
@@ -47279,8 +47256,17 @@ impl CtTemporalKind {
         if !self.is_temporal() {
             return None;
         }
+        if legacy_ct_temporal_apply() {
+            return parse_timestamp_str_to_ns(s).and_then(|u| i64::try_from(u).ok());
+        }
         let t = s.trim();
-        if let Ok(i) = t.parse::<i64>() {
+        if !t.is_empty()
+            && (t.bytes().all(|b| b.is_ascii_digit())
+                || (t.starts_with('-')
+                    && t.len() > 1
+                    && t[1..].bytes().all(|b| b.is_ascii_digit())))
+            && let Ok(i) = t.parse::<i64>()
+        {
             return self.i64_to_ns_signed(i);
         }
         parse_timestamp_str_to_ns(t).and_then(|u| i64::try_from(u).ok())
@@ -47361,9 +47347,6 @@ fn temporal_int_ns_bounds_for_kind(min: i64, max: i64, kind: CtTemporalKind) -> 
             let hi = max.checked_mul(1_000)?;
             (lo <= hi).then_some((lo as u64, hi as u64))
         }
-        CtTemporalKind::DateTimePrec(9) if min >= 10_000_000_000_000_000 => {
-            Some((min as u64, max as u64))
-        }
         CtTemporalKind::DateDays if max < 10_000_000 => {
             let lo = (min as u64).checked_mul(86_400_000_000_000)?;
             let hi = (max as u64).checked_mul(86_400_000_000_000)?;
@@ -47397,9 +47380,6 @@ fn temporal_uint_ns_bounds_for_kind(min: u64, max: u64, kind: CtTemporalKind) ->
             let lo = min.checked_mul(1_000)?;
             let hi = max.checked_mul(1_000)?;
             (lo <= hi && hi <= i64::MAX as u64).then_some((lo, hi))
-        }
-        CtTemporalKind::DateTimePrec(9) if min >= 10_000_000_000_000_000 && max <= i64::MAX as u64 => {
-            Some((min, max))
         }
         CtTemporalKind::DateDays if max < 10_000_000 => {
             let lo = min.checked_mul(86_400_000_000_000)?;
@@ -116157,11 +116137,10 @@ mod scan_perf_tests {
         let pred_2026 = CtColPred::EqStr("d".into(), "2026-01-01 00:00:00".into());
         let pred_2025 = CtColPred::EqStr("d".into(), "2025-01-01 00:00:00".into());
 
-        // Pre-upgrade mixed blocks band-scaled integers into `>= 1e16` ns at precisions 0..=8,
-        // so high-range `ZoneMapRange::Int` bounds are conservatively untrusted (`None`) at
-        // direct / level-2 reads and never false-prune. For `p=9`, ticks are already nanoseconds
-        // so `>= 1e16` bounds safely prune non-overlapping segments.
-        for p in 0u8..=8 {
+        // Pre-upgrade mixed blocks band-scaled integers into `>= 1e16` ns at every precision
+        // (including p=0/3/6/9), so high-range `ZoneMapRange::Int` bounds are conservatively
+        // untrusted (`None`) at direct / level-2 reads and never false-prune.
+        for p in 0u8..=9 {
             let ct = CustomColType::DateTime64(p);
             let tk = CtTemporalKind::from_col_type(&ct);
             let zm_2026 = ZoneMapRange::Int {
@@ -116392,22 +116371,51 @@ mod scan_perf_tests {
     }
 
     #[test]
-    fn datetime64_p7_p8_nanos_roundtrip_and_ticks_coexist() {
+    fn datetime64_p7_p8_nanos_roundtrip_and_level1_plus_prefix_parity() {
+        use crate::cluster::apply_level::{
+            ApplyLevelScope, LEVEL_DATETIME64_DML_INSTANT_COMPARE,
+        };
         let tk7 = CtTemporalKind::DateTimePrec(7);
         let tk8 = CtTemporalKind::DateTimePrec(8);
 
-        // Raw ticks for 1990 and 2026 stay tick-scaled.
-        assert_eq!(tk7.i64_to_ns_signed(6_311_520_000_000_000), Some(631_152_000_000_000_000));
-        assert_eq!(tk7.i64_to_ns_signed(17_672_256_000_000_000), Some(1_767_225_600_000_000_000));
-        assert_eq!(tk8.i64_to_ns_signed(63_115_200_000_000_000), Some(631_152_000_000_000_000));
-        assert_eq!(tk8.i64_to_ns_signed(176_722_560_000_000_000), Some(1_767_225_600_000_000_000));
+        // DateTime64(7) and DateTime64(8) store raw Unix nanoseconds across the entire range
+        // (including 1970..1983, pre-1970, and 1990..2026) so Native TCP, toDateTime64, CAST,
+        // now64, and pre-upgrade on-disk segments never collide with 10x/100x tick scaling.
+        for ns in [
+            -500_000_000i64,              // 1969-12-31 23:59:59.5
+            1_000_000_000,                // 1970-01-01 00:00:01
+            2_678_400_000_000_000,        // 1970-02-01 00:00:00 (< 1e16)
+            13_046_400_000_000_000,       // 1970-06-01 00:00:00
+            31_536_000_000_000_000,       // 1971-01-01 00:00:00
+            44_582_400_000_000_000,       // 1971-06-01 00:00:00
+            176_722_560_000_000_000,      // 1975-08-08 09:36:00
+            315_532_800_000_000_000,      // 1980-01-01 00:00:00
+            631_152_000_000_000_000,      // 1990-01-01 00:00:00
+            1_767_225_600_000_000_000,    // 2026-01-01 00:00:00
+        ] {
+            assert_eq!(tk7.i64_to_ns_signed(ns), Some(ns), "p7 signed {ns}");
+            assert_eq!(tk8.i64_to_ns_signed(ns), Some(ns), "p8 signed {ns}");
+            if ns >= 0 {
+                let u = ns as u64;
+                assert_eq!(tk7.i64_to_ns_u64_exact(ns), Some(u), "p7 u64_exact {ns}");
+                assert_eq!(tk8.i64_to_ns_u64_exact(ns), Some(u), "p8 u64_exact {ns}");
+                assert_eq!(tk7.u64_to_ns_u64(u), Some(u), "p7 u64 {u}");
+                assert_eq!(tk8.u64_to_ns_u64(u), Some(u), "p8 u64 {u}");
+            }
+        }
 
-        // Raw Unix nanoseconds written by Native TCP / toDateTime64 / pre-upgrade releases
-        // above the year-2103 tick cap remain exact nanoseconds.
-        assert_eq!(tk7.i64_to_ns_signed(44_582_400_000_000_000), Some(44_582_400_000_000_000));
-        assert_eq!(tk8.i64_to_ns_signed(631_152_000_000_000_000), Some(631_152_000_000_000_000));
-        assert_eq!(tk7.i64_to_ns_u64_exact(44_582_400_000_000_000), Some(44_582_400_000_000_000));
-        assert_eq!(tk8.i64_to_ns_u64_exact(631_152_000_000_000_000), Some(631_152_000_000_000_000));
+        // Leading '+' numeric strings must not parse as timestamps (matches parse_timestamp_str_to_ns),
+        // both directly and under level-1 replicated apply.
+        let tk3 = CtTemporalKind::DateTimePrec(3);
+        assert_eq!(tk3.str_to_ns_u64("+1767225600"), None);
+        assert_eq!(tk3.str_to_ns_signed("+1767225600"), None);
+        assert_eq!(tk3.str_to_ns_u64("1767225600000"), Some(1_767_225_600_000_000_000));
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 72, || {
+            let _level = ApplyLevelScope::enter(LEVEL_DATETIME64_DML_INSTANT_COMPARE - 1);
+            assert_eq!(tk3.str_to_ns_u64("+1767225600"), None);
+            assert_eq!(tk3.str_to_ns_signed("+1767225600"), None);
+            assert_eq!(tk3.str_to_ns_u64("-100"), None);
+        });
     }
 
     #[test]

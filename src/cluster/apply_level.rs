@@ -117,8 +117,8 @@ pub const LEVEL_CLICKHOUSE_INSERT_MISSING_TABLE_CLASS: u32 = 2;
 /// column types for instant comparison, widened ISO parsing, integer-epoch normalization,
 /// `BETWEEN` / `val_eq_sql` / temporal function typing, conditional branch recursion, storage
 /// numeric/string predicates, fast-agg min/max and dict string ordering, fast-agg HAVING/derived
-/// column-type binding, and exact-precision zone-map reads (tracked under `#306` before raising
-/// `APPLY_LEVEL_MAX`). Below it, replicated apply keeps the pre-level-2 behaviour across those
+/// column-type binding, and exact-precision zone-map reads (until `APPLY_LEVEL_MAX` is raised
+/// to 2). Below it, replicated apply keeps the pre-level-2 behaviour across those
 /// paths (and forwards only the dedicated `CT_DATETIME64_LEGACY` flag to worker threads, never
 /// the whole apply level).
 pub const LEVEL_DATETIME64_DML_INSTANT_COMPARE: u32 = 2;

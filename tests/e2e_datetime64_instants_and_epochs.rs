@@ -1090,8 +1090,8 @@ fn datetime64_all_precisions_0_to_9_exact_epochs_zonemaps_and_conditional_exprs(
         ("d4", 17_672_256_000_000),
         ("d5", 176_722_560_000_000),
         ("d6", 1_767_225_600_000_000),
-        ("d7", 17_672_256_000_000_000),
-        ("d8", 176_722_560_000_000_000),
+        ("d7", 1_767_225_600_000_000_000),
+        ("d8", 1_767_225_600_000_000_000),
         ("d9", 1_767_225_600_000_000_000),
     ];
     let int_vals = cols_and_vals
@@ -1328,8 +1328,8 @@ fn datetime64_flushed_p7_p8_zonemap_topk_pgwire_cast_coalesce_and_join() {
     db.custom_tables().flush_table("p78_seg").unwrap();
     db.query(
         "INSERT INTO p78_seg VALUES \
-         (3, 6311520000000000, 63115200000000000), \
-         (4, 17672256000000000, 176722560000000000)",
+         (3, 631152000000000000, 631152000000000000), \
+         (4, 1767225600000000000, 1767225600000000000)",
     )
     .unwrap();
     db.custom_tables().flush_table("p78_seg").unwrap();
@@ -1544,8 +1544,8 @@ fn datetime64_flushed_p7_p8_zonemap_topk_pgwire_cast_coalesce_and_join() {
     db.query(
         "INSERT INTO topk_all_p VALUES \
          (1, 1780272000, 1780272000, 17802720000, 178027200000, 1780272000000, \
-             17802720000000, 178027200000000, 1780272000000000, 17802720000000000, \
-             178027200000000000, 1780272000000000000)",
+             17802720000000, 178027200000000, 1780272000000000, 1780272000000000000, \
+             1780272000000000000, 1780272000000000000)",
     )
     .unwrap();
     // Row 2: 2025-01-01 (string in flushed segment 1)
@@ -1562,8 +1562,8 @@ fn datetime64_flushed_p7_p8_zonemap_topk_pgwire_cast_coalesce_and_join() {
     db.query(
         "INSERT INTO topk_all_p VALUES \
          (3, 1767225600, 1767225600, 17672256000, 176722560000, 1767225600000, \
-             17672256000000, 176722560000000, 1767225600000000, 17672256000000000, \
-             176722560000000000, 1767225600000000000)",
+             17672256000000, 176722560000000, 1767225600000000, 1767225600000000000, \
+             1767225600000000000, 1767225600000000000)",
     )
     .unwrap();
     // Row 4: 2027-01-01 (ISO offset string in memtable: 2026-12-31T19:00:00-05:00 == 2027-01-01T00:00:00Z)
@@ -1648,41 +1648,76 @@ fn pgwire_epoch_boundary_timestamp_casts_and_p78_ns_roundtrip() {
         assert_eq!(got, *exp, "PG binary cast col {i}");
     }
 
-    // 2. DateTime64(8) 1990-01-01 and DateTime64(7) 1971-06-01 stored as Unix nanoseconds
-    //    (e.g. via toDateTime64 / ClickHouse Native TCP) across memtable and flushed segments.
+    // 2. DateTime64(7) and DateTime64(8) stored as Unix nanoseconds (via toDateTime64 /
+    //    ClickHouse Native TCP / pre-upgrade segments) across the full 1970..2026 range,
+    //    explicitly covering 1970-01-01..1971-05-02 (p7) and 1970-01-01..1983-04-24 (p8)
+    //    such as 1970-02-01, 1971-01-01, 1975-08-08, and 1980-01-01 across memtable + flushed.
     db.query(
         "CREATE TABLE p78_ns (id UInt32, d7 DateTime64(7), d8 DateTime64(8)) ENGINE = MergeTree ORDER BY id",
     )
     .unwrap();
     db.query(
-        "INSERT INTO p78_ns VALUES (1, toDateTime64('1971-06-01 00:00:00', 7), toDateTime64('1990-01-01 00:00:00', 8))",
+        "INSERT INTO p78_ns VALUES \
+         (1, toDateTime64('1970-01-01 00:00:01', 7), toDateTime64('1970-01-01 00:00:01', 8)), \
+         (2, toDateTime64('1970-02-01 00:00:00', 7), toDateTime64('1970-02-01 00:00:00', 8)), \
+         (3, toDateTime64('1971-01-01 00:00:00', 7), toDateTime64('1980-01-01 00:00:00', 8)), \
+         (4, toDateTime64('1971-06-01 00:00:00', 7), toDateTime64('1990-01-01 00:00:00', 8))",
     )
     .unwrap();
 
-    let exp_d7_secs: i64 = 44_582_400;
-    let exp_d8_secs: i64 = 631_152_000;
+    let p78_cases: [(i64, &str, i64, &str, i64); 4] = [
+        (1, "1970-01-01 00:00:01", 1, "1970-01-01 00:00:01", 1),
+        (2, "1970-02-01 00:00:00", 2_678_400, "1970-02-01 00:00:00", 2_678_400),
+        (3, "1971-01-01 00:00:00", 31_536_000, "1980-01-01 00:00:00", 315_532_800),
+        (4, "1971-06-01 00:00:00", 44_582_400, "1990-01-01 00:00:00", 631_152_000),
+    ];
     for flushed in [false, true] {
         if flushed {
             db.custom_tables().flush_table("p78_ns").unwrap();
         }
         let phase = if flushed { "flushed" } else { "memtable" };
 
-        let q_eq7 = "SELECT id FROM p78_ns WHERE d7 = '1971-06-01 00:00:00'";
-        let q_eq8 = "SELECT id FROM p78_ns WHERE d8 = '1990-01-01 00:00:00'";
-        assert_eq!(extract_i64_col0(&ch_http_json_rows(&http.addr, q_eq7)), vec![1], "[{phase}] d7 WHERE =");
-        assert_eq!(extract_i64_col0(&ch_http_json_rows(&http.addr, q_eq8)), vec![1], "[{phase}] d8 WHERE =");
+        for &(id, d7_txt, d7_secs, d8_txt, d8_secs) in &p78_cases {
+            let q_eq7 = format!("SELECT id FROM p78_ns WHERE d7 = '{d7_txt}' ORDER BY id");
+            let q_eq8 = format!("SELECT id FROM p78_ns WHERE d8 = '{d8_txt}' ORDER BY id");
+            assert_eq!(
+                extract_i64_col0(&ch_http_json_rows(&http.addr, &q_eq7)),
+                vec![id],
+                "[{phase}] d7 WHERE = '{d7_txt}'"
+            );
+            assert_eq!(
+                extract_i64_col0(&ch_http_json_rows(&http.addr, &q_eq8)),
+                vec![id],
+                "[{phase}] d8 WHERE = '{d8_txt}'"
+            );
 
-        let q_sel = "SELECT d7, d8, toUnixTimestamp(d7), toUnixTimestamp(d8) FROM p78_ns";
-        let rest = rest_query_rows(&http.addr, q_sel);
-        assert_eq!(rest.len(), 1);
-        assert_eq!(rest[0][0].as_str(), Some("1971-06-01 00:00:00"), "[{phase}] REST d7");
-        assert_eq!(rest[0][1].as_str(), Some("1990-01-01 00:00:00"), "[{phase}] REST d8");
-        assert_eq!(rest[0][2].as_i64(), Some(exp_d7_secs), "[{phase}] toUnixTimestamp(d7)");
-        assert_eq!(rest[0][3].as_i64(), Some(exp_d8_secs), "[{phase}] toUnixTimestamp(d8)");
+            let q_sel = format!(
+                "SELECT d7, d8, toUnixTimestamp(d7), toUnixTimestamp(d8) FROM p78_ns WHERE id = {id}"
+            );
+            let rest = rest_query_rows(&http.addr, &q_sel);
+            assert_eq!(rest.len(), 1);
+            assert_eq!(rest[0][0].as_str(), Some(d7_txt), "[{phase}] REST d7 id={id}");
+            assert_eq!(rest[0][1].as_str(), Some(d8_txt), "[{phase}] REST d8 id={id}");
+            assert_eq!(rest[0][2].as_i64(), Some(d7_secs), "[{phase}] toUnixTimestamp(d7) id={id}");
+            assert_eq!(rest[0][3].as_i64(), Some(d8_secs), "[{phase}] toUnixTimestamp(d8) id={id}");
 
-        let pg_r = pg_simple(&mut pg_conn, "SELECT d7, d8 FROM p78_ns");
-        assert!(pg_r.error.is_none(), "[{phase}] PG p78_ns error: {:?}", pg_r.error);
-        assert_eq!(pg_cell_str(&pg_r.rows[0][0]), "1971-06-01 00:00:00", "[{phase}] PG d7");
-        assert_eq!(pg_cell_str(&pg_r.rows[0][1]), "1990-01-01 00:00:00", "[{phase}] PG d8");
+            let pg_r = pg_simple(
+                &mut pg_conn,
+                &format!("SELECT d7, d8 FROM p78_ns WHERE id = {id}"),
+            );
+            assert!(pg_r.error.is_none(), "[{phase}] PG p78_ns id={id} error: {:?}", pg_r.error);
+            assert_eq!(pg_cell_str(&pg_r.rows[0][0]), d7_txt, "[{phase}] PG d7 id={id}");
+            assert_eq!(pg_cell_str(&pg_r.rows[0][1]), d8_txt, "[{phase}] PG d8 id={id}");
+        }
     }
+
+    // CAST('1980-01-01 00:00:00' AS DateTime64(8)) and CAST('1970-02-01 00:00:00' AS DateTime64(7))
+    // must also render identically over PGwire text and binary.
+    let pg_cast_80 = pg_simple(
+        &mut pg_conn,
+        "SELECT CAST('1980-01-01 00:00:00' AS DateTime64(8)), CAST('1970-02-01 00:00:00' AS DateTime64(7))",
+    );
+    assert!(pg_cast_80.error.is_none(), "PG cast 1980/1970 error: {:?}", pg_cast_80.error);
+    assert_eq!(pg_cell_str(&pg_cast_80.rows[0][0]), "1980-01-01 00:00:00");
+    assert_eq!(pg_cell_str(&pg_cast_80.rows[0][1]), "1970-02-01 00:00:00");
 }
