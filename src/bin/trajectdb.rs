@@ -9176,20 +9176,36 @@ fn cmd_query(args: &[String]) -> Result<()> {
             "--client-key",
             "--timeout-secs",
         ],
-        &["--help", "-h"],
+        &["--help", "-h", "--sql-stdin"],
     )?;
     if parsed.bools.contains("--help") || parsed.bools.contains("-h") {
         println!(
             "USAGE:\n\
                trajectdb query [--url <URL> | --data-dir <DIR>] [--api-key <KEY>]\n\
                                [--lake-local-root DIR] [--lake-mount BUCKET[=URI]] (local only)\n\
-                               [--format table|json|tsv|csv] [<SQL> | -f <file.sql>]"
+                               [--format table|json|tsv|csv] [<SQL> | -f <file.sql> | --sql-stdin | -]"
         );
         return Ok(());
     }
     let format = parsed.val("--format").unwrap_or_else(|| "table".into());
     let file_opt = parsed.val("-f").or_else(|| parsed.val("--file"));
-    let statements: Vec<String> = if let Some(fpath) = file_opt {
+    let read_stdin = parsed.bools.contains("--sql-stdin")
+        || file_opt.as_deref() == Some("-")
+        || (file_opt.is_none()
+            && parsed.positionals.len() == 1
+            && parsed.positionals[0] == "-");
+    let statements: Vec<String> = if read_stdin {
+        let mut content = String::new();
+        io::stdin().read_to_string(&mut content)?;
+        let clean = content.strip_prefix('\u{FEFF}').unwrap_or(&content);
+        let stmts = trajectdb::storage::migrations::split_sql_statements(clean);
+        if stmts.is_empty() {
+            return Err(DbError::InvalidArgument(
+                "stdin SQL input contains no executable statements".into(),
+            ));
+        }
+        stmts
+    } else if let Some(fpath) = file_opt {
         let content = fs::read_to_string(&fpath)?;
         let clean = content.strip_prefix('\u{FEFF}').unwrap_or(&content);
         let stmts = trajectdb::storage::migrations::split_sql_statements(clean);
@@ -9214,7 +9230,7 @@ fn cmd_query(args: &[String]) -> Result<()> {
         }
     } else {
         return Err(DbError::InvalidArgument(
-            "query requires a SQL statement argument or -f <file.sql>".into(),
+            "query requires a SQL statement argument, -f <file.sql>, or --sql-stdin".into(),
         ));
     };
 
@@ -9241,6 +9257,87 @@ fn cmd_query(args: &[String]) -> Result<()> {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IngestPayloadKind {
+    OtlpJson,
+    Jsonl,
+}
+
+/// Returns `true` when `map` strictly matches the OTel `ExportTraceServiceRequest` envelope
+/// structure:
+/// - Contains `resourceSpans` or `resource_spans`.
+/// - All top-level keys are a subset of the OTLP envelope keys
+///   (`resourceSpans`, `resource_spans`, `schemaUrl`, `schema_url`) so JSONL spans carrying
+///   any span field or alias (e.g. `kind`, `start_time`, `output_text`, `name`, `trace_id`)
+///   alongside a `resourceSpans` key always route to JSONL.
+/// - `resourceSpans` is an array where either:
+///   - it is empty (`[]`), representing a valid empty OTLP export, OR
+///   - every item is an object whose keys are a subset of the OTLP `ResourceSpans` keys
+///     (`resource`, `scopeSpans`, `scope_spans`, `schemaUrl`, `schema_url`) — whether or not
+///     `scopeSpans` is present (an empty ResourceSpans entry yields 0 OTLP spans, never a
+///     junk JSONL row).
+///
+/// Malformed OTLP-only envelopes (non-array `resourceSpans` or array containing non-object
+/// entries when all top-level keys are OTLP envelope keys) return `Err` loudly.
+fn is_otlp_envelope_map(map: &std::collections::BTreeMap<String, JsonValue>) -> Result<bool> {
+    let Some(rs) = map
+        .get("resourceSpans")
+        .or_else(|| map.get("resource_spans"))
+    else {
+        return Ok(false);
+    };
+    const OTLP_ENVELOPE_KEYS: &[&str] =
+        &["resourceSpans", "resource_spans", "schemaUrl", "schema_url"];
+    const OTLP_RESOURCE_SPANS_KEYS: &[&str] = &[
+        "resource",
+        "scopeSpans",
+        "scope_spans",
+        "schemaUrl",
+        "schema_url",
+    ];
+    if !map
+        .keys()
+        .all(|k| OTLP_ENVELOPE_KEYS.contains(&k.as_str()))
+    {
+        return Ok(false);
+    }
+    let JsonValue::Array(items) = rs else {
+        return Err(DbError::InvalidArgument(
+            "OTLP JSON 'resourceSpans' must be an array".into(),
+        ));
+    };
+    if items.is_empty() {
+        return Ok(true);
+    }
+    let mut all_otlp_resource_spans = true;
+    for item in items {
+        let JsonValue::Object(item_map) = item else {
+            return Err(DbError::InvalidArgument(
+                "OTLP JSON 'resourceSpans' entries must be objects".into(),
+            ));
+        };
+        if !item_map
+            .keys()
+            .all(|k| OTLP_RESOURCE_SPANS_KEYS.contains(&k.as_str()))
+        {
+            all_otlp_resource_spans = false;
+        }
+    }
+    Ok(all_otlp_resource_spans)
+}
+
+/// Strictly classify an ingest payload by parsed JSON structure (never raw substring matching).
+/// Only a single JSON document whose top-level object is an OTLP `ExportTraceServiceRequest`
+/// envelope is classified as `OtlpJson`.
+fn classify_ingest_payload(trimmed: &str) -> Result<IngestPayloadKind> {
+    if let Ok(JsonValue::Object(map)) = json::parse(trimmed)
+        && is_otlp_envelope_map(&map)?
+    {
+        return Ok(IngestPayloadKind::OtlpJson);
+    }
+    Ok(IngestPayloadKind::Jsonl)
+}
+
 fn cmd_ingest(args: &[String]) -> Result<()> {
     let parsed = ParsedArgs::parse(args, &["--data", "--file"], &[])?;
     let dir = parsed
@@ -9253,25 +9350,40 @@ fn cmd_ingest(args: &[String]) -> Result<()> {
     let content = fs::read_to_string(&file)?;
     let db = TrajectDb::open_path(dir)?;
     let trimmed = content.trim();
-    if trimmed.starts_with('{') && trimmed.contains("resourceSpans") {
+    if !trimmed.is_empty() && classify_ingest_payload(trimmed)? == IngestPayloadKind::OtlpJson {
         let count = db.ingest_otlp_json(trimmed)?;
         db.flush()?;
         println!("Ingested {count} OTLP span(s) from {file}.");
         return Ok(());
     }
     let mut spans = Vec::new();
+    let mut otlp_count = 0usize;
     for line in content.lines() {
         let l = line.trim();
         if l.is_empty() {
             continue;
         }
         let v = json::parse(l)?;
+        if let JsonValue::Object(ref map) = v
+            && is_otlp_envelope_map(map)?
+        {
+            otlp_count += db.ingest_otlp_json(l)?;
+            continue;
+        }
         spans.push(Span::from_json(&v)?);
     }
     let n = spans.len();
-    db.ingest_spans(spans)?;
+    if n > 0 {
+        db.ingest_spans(spans)?;
+    }
     db.flush()?;
-    println!("Ingested {n} JSONL span(s) from {file}.");
+    if otlp_count > 0 && n == 0 {
+        println!("Ingested {otlp_count} OTLP span(s) from {file}.");
+    } else if otlp_count > 0 {
+        println!("Ingested {n} JSONL span(s) and {otlp_count} OTLP span(s) from {file}.");
+    } else {
+        println!("Ingested {n} JSONL span(s) from {file}.");
+    }
     Ok(())
 }
 
