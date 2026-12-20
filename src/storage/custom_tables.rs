@@ -6207,7 +6207,8 @@ impl ZoneMapRange {
     }
 
     fn may_match(&self, pred: &CustomScanPredicate, col_type: &CustomColType) -> bool {
-        let is_temporal = col_type.is_temporal();
+        let tkind = CtTemporalKind::from_col_type(col_type);
+        let is_temporal = tkind.is_temporal();
         if is_temporal && matches!(self, ZoneMapRange::Str { .. }) {
             return true;
         }
@@ -6219,9 +6220,9 @@ impl ZoneMapRange {
                         if is_temporal {
                             let target_ns = eq
                                 .as_i64()
-                                .and_then(epoch_i64_to_ns)
-                                .or_else(|| eq.as_str().and_then(parse_timestamp_str_to_ns));
-                            match (temporal_int_ns_bounds(*min, *max), target_ns) {
+                                .and_then(|v| tkind.i64_to_ns_u64(v))
+                                .or_else(|| eq.as_str().and_then(|s| tkind.str_to_ns_u64(s)));
+                            match (temporal_int_ns_bounds_for_kind(*min, *max, tkind), target_ns) {
                                 (Some((min_ns, max_ns)), Some(t_ns)) => {
                                     t_ns >= min_ns && t_ns <= max_ns
                                 }
@@ -6235,9 +6236,9 @@ impl ZoneMapRange {
                         if is_temporal {
                             let target_ns = eq
                                 .as_u64()
-                                .and_then(epoch_u64_to_ns)
-                                .or_else(|| eq.as_str().and_then(parse_timestamp_str_to_ns));
-                            match (temporal_uint_ns_bounds(*min, *max), target_ns) {
+                                .and_then(|v| tkind.u64_to_ns_u64(v))
+                                .or_else(|| eq.as_str().and_then(|s| tkind.str_to_ns_u64(s)));
+                            match (temporal_uint_ns_bounds_for_kind(*min, *max, tkind), target_ns) {
                                 (Some((min_ns, max_ns)), Some(t_ns)) => {
                                     t_ns >= min_ns && t_ns <= max_ns
                                 }
@@ -6268,9 +6269,9 @@ impl ZoneMapRange {
                         if is_temporal {
                             let target_ns = lo
                                 .as_i64()
-                                .and_then(epoch_i64_to_ns)
-                                .or_else(|| lo.as_str().and_then(parse_timestamp_str_to_ns));
-                            match (temporal_int_ns_bounds(*min, *max), target_ns) {
+                                .and_then(|v| tkind.i64_to_ns_u64(v))
+                                .or_else(|| lo.as_str().and_then(|s| tkind.str_to_ns_u64(s)));
+                            match (temporal_int_ns_bounds_for_kind(*min, *max, tkind), target_ns) {
                                 (Some((_, max_ns)), Some(t_ns)) => max_ns >= t_ns,
                                 _ => true,
                             }
@@ -6282,9 +6283,9 @@ impl ZoneMapRange {
                         if is_temporal {
                             let target_ns = lo
                                 .as_u64()
-                                .and_then(epoch_u64_to_ns)
-                                .or_else(|| lo.as_str().and_then(parse_timestamp_str_to_ns));
-                            match (temporal_uint_ns_bounds(*min, *max), target_ns) {
+                                .and_then(|v| tkind.u64_to_ns_u64(v))
+                                .or_else(|| lo.as_str().and_then(|s| tkind.str_to_ns_u64(s)));
+                            match (temporal_uint_ns_bounds_for_kind(*min, *max, tkind), target_ns) {
                                 (Some((_, max_ns)), Some(t_ns)) => max_ns >= t_ns,
                                 _ => true,
                             }
@@ -6311,9 +6312,9 @@ impl ZoneMapRange {
                         if is_temporal {
                             let target_ns = hi
                                 .as_i64()
-                                .and_then(epoch_i64_to_ns)
-                                .or_else(|| hi.as_str().and_then(parse_timestamp_str_to_ns));
-                            match (temporal_int_ns_bounds(*min, *max), target_ns) {
+                                .and_then(|v| tkind.i64_to_ns_u64(v))
+                                .or_else(|| hi.as_str().and_then(|s| tkind.str_to_ns_u64(s)));
+                            match (temporal_int_ns_bounds_for_kind(*min, *max, tkind), target_ns) {
                                 (Some((min_ns, _)), Some(t_ns)) => min_ns <= t_ns,
                                 _ => true,
                             }
@@ -6325,9 +6326,9 @@ impl ZoneMapRange {
                         if is_temporal {
                             let target_ns = hi
                                 .as_u64()
-                                .and_then(epoch_u64_to_ns)
-                                .or_else(|| hi.as_str().and_then(parse_timestamp_str_to_ns));
-                            match (temporal_uint_ns_bounds(*min, *max), target_ns) {
+                                .and_then(|v| tkind.u64_to_ns_u64(v))
+                                .or_else(|| hi.as_str().and_then(|s| tkind.str_to_ns_u64(s)));
+                            match (temporal_uint_ns_bounds_for_kind(*min, *max, tkind), target_ns) {
                                 (Some((min_ns, _)), Some(t_ns)) => min_ns <= t_ns,
                                 _ => true,
                             }
@@ -6349,7 +6350,8 @@ impl ZoneMapRange {
         true
     }
 
-    fn may_match_ct_pred(&self, pred: &CtColPred, is_temporal: bool) -> bool {
+    fn may_match_ct_pred(&self, pred: &CtColPred, tkind: CtTemporalKind) -> bool {
+        let is_temporal = tkind.is_temporal();
         match pred {
             CtColPred::IsNotNull(_) => true,
             CtColPred::EqStr(_, t) => match self {
@@ -6362,7 +6364,7 @@ impl ZoneMapRange {
                 }
                 ZoneMapRange::Int { min, max } => {
                     if is_temporal {
-                        match (temporal_int_ns_bounds(*min, *max), parse_timestamp_str_to_ns(t)) {
+                        match (temporal_int_ns_bounds_for_kind(*min, *max, tkind), tkind.str_to_ns_u64(t)) {
                             (Some((min_ns, max_ns)), Some(t_ns)) => {
                                 t_ns >= min_ns && t_ns <= max_ns
                             }
@@ -6376,7 +6378,7 @@ impl ZoneMapRange {
                 }
                 ZoneMapRange::UInt { min, max } => {
                     if is_temporal {
-                        match (temporal_uint_ns_bounds(*min, *max), parse_timestamp_str_to_ns(t)) {
+                        match (temporal_uint_ns_bounds_for_kind(*min, *max, tkind), tkind.str_to_ns_u64(t)) {
                             (Some((min_ns, max_ns)), Some(t_ns)) => {
                                 t_ns >= min_ns && t_ns <= max_ns
                             }
@@ -6408,11 +6410,14 @@ impl ZoneMapRange {
                     }
                     ZoneMapRange::Int { min, max } => {
                         if is_temporal {
-                            let Some((min_ns, max_ns)) = temporal_int_ns_bounds(*min, *max) else {
+                            let Some((min_ns, max_ns)) =
+                                temporal_int_ns_bounds_for_kind(*min, *max, tkind)
+                            else {
                                 return true;
                             };
                             list.iter().any(|t| {
-                                parse_timestamp_str_to_ns(t)
+                                tkind
+                                    .str_to_ns_u64(t)
                                     .is_none_or(|t_ns| t_ns >= min_ns && t_ns <= max_ns)
                             })
                         } else {
@@ -6422,11 +6427,14 @@ impl ZoneMapRange {
                     }
                     ZoneMapRange::UInt { min, max } => {
                         if is_temporal {
-                            let Some((min_ns, max_ns)) = temporal_uint_ns_bounds(*min, *max) else {
+                            let Some((min_ns, max_ns)) =
+                                temporal_uint_ns_bounds_for_kind(*min, *max, tkind)
+                            else {
                                 return true;
                             };
                             list.iter().any(|t| {
-                                parse_timestamp_str_to_ns(t)
+                                tkind
+                                    .str_to_ns_u64(t)
                                     .is_none_or(|t_ns| t_ns >= min_ns && t_ns <= max_ns)
                             })
                         } else {
@@ -6451,7 +6459,7 @@ impl ZoneMapRange {
                 }
                 ZoneMapRange::Int { min, max } => {
                     if is_temporal {
-                        match (temporal_int_ns_bounds(*min, *max), parse_timestamp_str_to_ns(t)) {
+                        match (temporal_int_ns_bounds_for_kind(*min, *max, tkind), tkind.str_to_ns_u64(t)) {
                             (Some((_, max_ns)), Some(t_ns)) => max_ns >= t_ns,
                             _ => true,
                         }
@@ -6463,7 +6471,7 @@ impl ZoneMapRange {
                 }
                 ZoneMapRange::UInt { min, max } => {
                     if is_temporal {
-                        match (temporal_uint_ns_bounds(*min, *max), parse_timestamp_str_to_ns(t)) {
+                        match (temporal_uint_ns_bounds_for_kind(*min, *max, tkind), tkind.str_to_ns_u64(t)) {
                             (Some((_, max_ns)), Some(t_ns)) => max_ns >= t_ns,
                             _ => true,
                         }
@@ -6488,7 +6496,7 @@ impl ZoneMapRange {
                 }
                 ZoneMapRange::Int { min, max } => {
                     if is_temporal {
-                        match (temporal_int_ns_bounds(*min, *max), parse_timestamp_str_to_ns(t)) {
+                        match (temporal_int_ns_bounds_for_kind(*min, *max, tkind), tkind.str_to_ns_u64(t)) {
                             (Some((_, max_ns)), Some(t_ns)) => max_ns > t_ns,
                             _ => true,
                         }
@@ -6500,7 +6508,7 @@ impl ZoneMapRange {
                 }
                 ZoneMapRange::UInt { min, max } => {
                     if is_temporal {
-                        match (temporal_uint_ns_bounds(*min, *max), parse_timestamp_str_to_ns(t)) {
+                        match (temporal_uint_ns_bounds_for_kind(*min, *max, tkind), tkind.str_to_ns_u64(t)) {
                             (Some((_, max_ns)), Some(t_ns)) => max_ns > t_ns,
                             _ => true,
                         }
@@ -6525,7 +6533,7 @@ impl ZoneMapRange {
                 }
                 ZoneMapRange::Int { min, max } => {
                     if is_temporal {
-                        match (temporal_int_ns_bounds(*min, *max), parse_timestamp_str_to_ns(t)) {
+                        match (temporal_int_ns_bounds_for_kind(*min, *max, tkind), tkind.str_to_ns_u64(t)) {
                             (Some((min_ns, _)), Some(t_ns)) => min_ns <= t_ns,
                             _ => true,
                         }
@@ -6537,7 +6545,7 @@ impl ZoneMapRange {
                 }
                 ZoneMapRange::UInt { min, max } => {
                     if is_temporal {
-                        match (temporal_uint_ns_bounds(*min, *max), parse_timestamp_str_to_ns(t)) {
+                        match (temporal_uint_ns_bounds_for_kind(*min, *max, tkind), tkind.str_to_ns_u64(t)) {
                             (Some((min_ns, _)), Some(t_ns)) => min_ns <= t_ns,
                             _ => true,
                         }
@@ -6562,7 +6570,7 @@ impl ZoneMapRange {
                 }
                 ZoneMapRange::Int { min, max } => {
                     if is_temporal {
-                        match (temporal_int_ns_bounds(*min, *max), parse_timestamp_str_to_ns(t)) {
+                        match (temporal_int_ns_bounds_for_kind(*min, *max, tkind), tkind.str_to_ns_u64(t)) {
                             (Some((min_ns, _)), Some(t_ns)) => min_ns < t_ns,
                             _ => true,
                         }
@@ -6574,7 +6582,7 @@ impl ZoneMapRange {
                 }
                 ZoneMapRange::UInt { min, max } => {
                     if is_temporal {
-                        match (temporal_uint_ns_bounds(*min, *max), parse_timestamp_str_to_ns(t)) {
+                        match (temporal_uint_ns_bounds_for_kind(*min, *max, tkind), tkind.str_to_ns_u64(t)) {
                             (Some((min_ns, _)), Some(t_ns)) => min_ns < t_ns,
                             _ => true,
                         }
@@ -6597,7 +6605,7 @@ impl ZoneMapRange {
                 match self {
                     ZoneMapRange::Int { min, max } => {
                         if is_temporal {
-                            match (temporal_int_ns_bounds(*min, *max), epoch_f64_to_ns(*target)) {
+                            match (temporal_int_ns_bounds_for_kind(*min, *max, tkind), tkind.f64_to_ns_u64(*target)) {
                                 (Some((min_ns, max_ns)), Some(t_ns)) => {
                                     t_ns >= min_ns && t_ns <= max_ns
                                 }
@@ -6610,7 +6618,7 @@ impl ZoneMapRange {
                     }
                     ZoneMapRange::UInt { min, max } => {
                         if is_temporal {
-                            match (temporal_uint_ns_bounds(*min, *max), epoch_f64_to_ns(*target)) {
+                            match (temporal_uint_ns_bounds_for_kind(*min, *max, tkind), tkind.f64_to_ns_u64(*target)) {
                                 (Some((min_ns, max_ns)), Some(t_ns)) => {
                                     t_ns >= min_ns && t_ns <= max_ns
                                 }
@@ -6632,7 +6640,7 @@ impl ZoneMapRange {
                 match self {
                     ZoneMapRange::Int { min, max } => {
                         if is_temporal {
-                            match (temporal_int_ns_bounds(*min, *max), epoch_f64_to_ns(*target)) {
+                            match (temporal_int_ns_bounds_for_kind(*min, *max, tkind), tkind.f64_to_ns_u64(*target)) {
                                 (Some((_, max_ns)), Some(t_ns)) => max_ns >= t_ns,
                                 _ => true,
                             }
@@ -6642,7 +6650,7 @@ impl ZoneMapRange {
                     }
                     ZoneMapRange::UInt { min, max } => {
                         if is_temporal {
-                            match (temporal_uint_ns_bounds(*min, *max), epoch_f64_to_ns(*target)) {
+                            match (temporal_uint_ns_bounds_for_kind(*min, *max, tkind), tkind.f64_to_ns_u64(*target)) {
                                 (Some((_, max_ns)), Some(t_ns)) => max_ns >= t_ns,
                                 _ => true,
                             }
@@ -6661,7 +6669,7 @@ impl ZoneMapRange {
                 match self {
                     ZoneMapRange::Int { min, max } => {
                         if is_temporal {
-                            match (temporal_int_ns_bounds(*min, *max), epoch_f64_to_ns(*target)) {
+                            match (temporal_int_ns_bounds_for_kind(*min, *max, tkind), tkind.f64_to_ns_u64(*target)) {
                                 (Some((_, max_ns)), Some(t_ns)) => max_ns > t_ns,
                                 _ => true,
                             }
@@ -6671,7 +6679,7 @@ impl ZoneMapRange {
                     }
                     ZoneMapRange::UInt { min, max } => {
                         if is_temporal {
-                            match (temporal_uint_ns_bounds(*min, *max), epoch_f64_to_ns(*target)) {
+                            match (temporal_uint_ns_bounds_for_kind(*min, *max, tkind), tkind.f64_to_ns_u64(*target)) {
                                 (Some((_, max_ns)), Some(t_ns)) => max_ns > t_ns,
                                 _ => true,
                             }
@@ -6690,7 +6698,7 @@ impl ZoneMapRange {
                 match self {
                     ZoneMapRange::Int { min, max } => {
                         if is_temporal {
-                            match (temporal_int_ns_bounds(*min, *max), epoch_f64_to_ns(*target)) {
+                            match (temporal_int_ns_bounds_for_kind(*min, *max, tkind), tkind.f64_to_ns_u64(*target)) {
                                 (Some((min_ns, _)), Some(t_ns)) => min_ns <= t_ns,
                                 _ => true,
                             }
@@ -6700,7 +6708,7 @@ impl ZoneMapRange {
                     }
                     ZoneMapRange::UInt { min, max } => {
                         if is_temporal {
-                            match (temporal_uint_ns_bounds(*min, *max), epoch_f64_to_ns(*target)) {
+                            match (temporal_uint_ns_bounds_for_kind(*min, *max, tkind), tkind.f64_to_ns_u64(*target)) {
                                 (Some((min_ns, _)), Some(t_ns)) => min_ns <= t_ns,
                                 _ => true,
                             }
@@ -6719,7 +6727,7 @@ impl ZoneMapRange {
                 match self {
                     ZoneMapRange::Int { min, max } => {
                         if is_temporal {
-                            match (temporal_int_ns_bounds(*min, *max), epoch_f64_to_ns(*target)) {
+                            match (temporal_int_ns_bounds_for_kind(*min, *max, tkind), tkind.f64_to_ns_u64(*target)) {
                                 (Some((min_ns, _)), Some(t_ns)) => min_ns < t_ns,
                                 _ => true,
                             }
@@ -6729,7 +6737,7 @@ impl ZoneMapRange {
                     }
                     ZoneMapRange::UInt { min, max } => {
                         if is_temporal {
-                            match (temporal_uint_ns_bounds(*min, *max), epoch_f64_to_ns(*target)) {
+                            match (temporal_uint_ns_bounds_for_kind(*min, *max, tkind), tkind.f64_to_ns_u64(*target)) {
                                 (Some((min_ns, _)), Some(t_ns)) => min_ns < t_ns,
                                 _ => true,
                             }
@@ -6751,8 +6759,8 @@ impl ZoneMapRange {
                 ZoneMapRange::Int { min, max } => {
                     if is_temporal {
                         match (
-                            temporal_int_ns_bounds(*min, *max),
-                            parse_timestamp_str_to_ns(target),
+                            temporal_int_ns_bounds_for_kind(*min, *max, tkind),
+                            tkind.str_to_ns_u64(target),
                         ) {
                             (Some((min_ns, max_ns)), Some(t_ns)) => {
                                 !(min_ns == max_ns && min_ns == t_ns)
@@ -6769,8 +6777,8 @@ impl ZoneMapRange {
                 ZoneMapRange::UInt { min, max } => {
                     if is_temporal {
                         match (
-                            temporal_uint_ns_bounds(*min, *max),
-                            parse_timestamp_str_to_ns(target),
+                            temporal_uint_ns_bounds_for_kind(*min, *max, tkind),
+                            tkind.str_to_ns_u64(target),
                         ) {
                             (Some((min_ns, max_ns)), Some(t_ns)) => {
                                 !(min_ns == max_ns && min_ns == t_ns)
@@ -6797,7 +6805,7 @@ impl ZoneMapRange {
                 match self {
                     ZoneMapRange::Int { min, max } => {
                         if is_temporal {
-                            match (temporal_int_ns_bounds(*min, *max), epoch_f64_to_ns(*target)) {
+                            match (temporal_int_ns_bounds_for_kind(*min, *max, tkind), tkind.f64_to_ns_u64(*target)) {
                                 (Some((min_ns, max_ns)), Some(t_ns)) => {
                                     !(min_ns == max_ns && min_ns == t_ns)
                                 }
@@ -6809,7 +6817,7 @@ impl ZoneMapRange {
                     }
                     ZoneMapRange::UInt { min, max } => {
                         if is_temporal {
-                            match (temporal_uint_ns_bounds(*min, *max), epoch_f64_to_ns(*target)) {
+                            match (temporal_uint_ns_bounds_for_kind(*min, *max, tkind), tkind.f64_to_ns_u64(*target)) {
                                 (Some((min_ns, max_ns)), Some(t_ns)) => {
                                     !(min_ns == max_ns && min_ns == t_ns)
                                 }
@@ -6973,7 +6981,8 @@ impl ZoneMapRange {
 
     /// Returns `true` ONLY when EVERY non-null value in `[min, max]` is 100% guaranteed to
     /// satisfy `pred` (sound universal tautology check — never returns a false positive).
-    fn satisfies_ct_pred_universally(&self, pred: &CtColPred, is_temporal: bool) -> bool {
+    fn satisfies_ct_pred_universally(&self, pred: &CtColPred, tkind: CtTemporalKind) -> bool {
+        let is_temporal = tkind.is_temporal();
         match pred {
             CtColPred::IsNotNull(_) => true,
             CtColPred::GteNum(_, target) => {
@@ -6983,7 +6992,7 @@ impl ZoneMapRange {
                 match self {
                     ZoneMapRange::Int { min, max } => {
                         if is_temporal {
-                            match (temporal_int_ns_bounds(*min, *max), epoch_f64_to_ns(*target)) {
+                            match (temporal_int_ns_bounds_for_kind(*min, *max, tkind), tkind.f64_to_ns_u64(*target)) {
                                 (Some((min_ns, _)), Some(t_ns)) => min_ns >= t_ns,
                                 _ => false,
                             }
@@ -6993,7 +7002,7 @@ impl ZoneMapRange {
                     }
                     ZoneMapRange::UInt { min, max } => {
                         if is_temporal {
-                            match (temporal_uint_ns_bounds(*min, *max), epoch_f64_to_ns(*target)) {
+                            match (temporal_uint_ns_bounds_for_kind(*min, *max, tkind), tkind.f64_to_ns_u64(*target)) {
                                 (Some((min_ns, _)), Some(t_ns)) => min_ns >= t_ns,
                                 _ => false,
                             }
@@ -7014,7 +7023,7 @@ impl ZoneMapRange {
                 match self {
                     ZoneMapRange::Int { min, max } => {
                         if is_temporal {
-                            match (temporal_int_ns_bounds(*min, *max), epoch_f64_to_ns(*target)) {
+                            match (temporal_int_ns_bounds_for_kind(*min, *max, tkind), tkind.f64_to_ns_u64(*target)) {
                                 (Some((min_ns, _)), Some(t_ns)) => min_ns > t_ns,
                                 _ => false,
                             }
@@ -7024,7 +7033,7 @@ impl ZoneMapRange {
                     }
                     ZoneMapRange::UInt { min, max } => {
                         if is_temporal {
-                            match (temporal_uint_ns_bounds(*min, *max), epoch_f64_to_ns(*target)) {
+                            match (temporal_uint_ns_bounds_for_kind(*min, *max, tkind), tkind.f64_to_ns_u64(*target)) {
                                 (Some((min_ns, _)), Some(t_ns)) => min_ns > t_ns,
                                 _ => false,
                             }
@@ -7045,7 +7054,7 @@ impl ZoneMapRange {
                 match self {
                     ZoneMapRange::Int { min, max } => {
                         if is_temporal {
-                            match (temporal_int_ns_bounds(*min, *max), epoch_f64_to_ns(*target)) {
+                            match (temporal_int_ns_bounds_for_kind(*min, *max, tkind), tkind.f64_to_ns_u64(*target)) {
                                 (Some((_, max_ns)), Some(t_ns)) => max_ns <= t_ns,
                                 _ => false,
                             }
@@ -7055,7 +7064,7 @@ impl ZoneMapRange {
                     }
                     ZoneMapRange::UInt { min, max } => {
                         if is_temporal {
-                            match (temporal_uint_ns_bounds(*min, *max), epoch_f64_to_ns(*target)) {
+                            match (temporal_uint_ns_bounds_for_kind(*min, *max, tkind), tkind.f64_to_ns_u64(*target)) {
                                 (Some((_, max_ns)), Some(t_ns)) => max_ns <= t_ns,
                                 _ => false,
                             }
@@ -7076,7 +7085,7 @@ impl ZoneMapRange {
                 match self {
                     ZoneMapRange::Int { min, max } => {
                         if is_temporal {
-                            match (temporal_int_ns_bounds(*min, *max), epoch_f64_to_ns(*target)) {
+                            match (temporal_int_ns_bounds_for_kind(*min, *max, tkind), tkind.f64_to_ns_u64(*target)) {
                                 (Some((_, max_ns)), Some(t_ns)) => max_ns < t_ns,
                                 _ => false,
                             }
@@ -7086,7 +7095,7 @@ impl ZoneMapRange {
                     }
                     ZoneMapRange::UInt { min, max } => {
                         if is_temporal {
-                            match (temporal_uint_ns_bounds(*min, *max), epoch_f64_to_ns(*target)) {
+                            match (temporal_uint_ns_bounds_for_kind(*min, *max, tkind), tkind.f64_to_ns_u64(*target)) {
                                 (Some((_, max_ns)), Some(t_ns)) => max_ns < t_ns,
                                 _ => false,
                             }
@@ -7107,7 +7116,7 @@ impl ZoneMapRange {
                 match self {
                     ZoneMapRange::Int { min, max } => {
                         if is_temporal {
-                            match (temporal_int_ns_bounds(*min, *max), epoch_f64_to_ns(*target)) {
+                            match (temporal_int_ns_bounds_for_kind(*min, *max, tkind), tkind.f64_to_ns_u64(*target)) {
                                 (Some((min_ns, max_ns)), Some(t_ns)) => {
                                     min_ns == max_ns && min_ns == t_ns
                                 }
@@ -7119,7 +7128,7 @@ impl ZoneMapRange {
                     }
                     ZoneMapRange::UInt { min, max } => {
                         if is_temporal {
-                            match (temporal_uint_ns_bounds(*min, *max), epoch_f64_to_ns(*target)) {
+                            match (temporal_uint_ns_bounds_for_kind(*min, *max, tkind), tkind.f64_to_ns_u64(*target)) {
                                 (Some((min_ns, max_ns)), Some(t_ns)) => {
                                     min_ns == max_ns && min_ns == t_ns
                                 }
@@ -7142,7 +7151,7 @@ impl ZoneMapRange {
                 match self {
                     ZoneMapRange::Int { min, max } => {
                         if is_temporal {
-                            match (temporal_int_ns_bounds(*min, *max), epoch_f64_to_ns(*target)) {
+                            match (temporal_int_ns_bounds_for_kind(*min, *max, tkind), tkind.f64_to_ns_u64(*target)) {
                                 (Some((min_ns, max_ns)), Some(t_ns)) => {
                                     max_ns < t_ns || min_ns > t_ns
                                 }
@@ -7155,7 +7164,7 @@ impl ZoneMapRange {
                     }
                     ZoneMapRange::UInt { min, max } => {
                         if is_temporal {
-                            match (temporal_uint_ns_bounds(*min, *max), epoch_f64_to_ns(*target)) {
+                            match (temporal_uint_ns_bounds_for_kind(*min, *max, tkind), tkind.f64_to_ns_u64(*target)) {
                                 (Some((min_ns, max_ns)), Some(t_ns)) => {
                                     max_ns < t_ns || min_ns > t_ns
                                 }
@@ -7181,7 +7190,7 @@ impl ZoneMapRange {
                 }
                 ZoneMapRange::Int { min, max } => {
                     if is_temporal {
-                        match (temporal_int_ns_bounds(*min, *max), parse_timestamp_str_to_ns(t)) {
+                        match (temporal_int_ns_bounds_for_kind(*min, *max, tkind), tkind.str_to_ns_u64(t)) {
                             (Some((min_ns, _)), Some(t_ns)) => min_ns >= t_ns,
                             _ => false,
                         }
@@ -7193,7 +7202,7 @@ impl ZoneMapRange {
                 }
                 ZoneMapRange::UInt { min, max } => {
                     if is_temporal {
-                        match (temporal_uint_ns_bounds(*min, *max), parse_timestamp_str_to_ns(t)) {
+                        match (temporal_uint_ns_bounds_for_kind(*min, *max, tkind), tkind.str_to_ns_u64(t)) {
                             (Some((min_ns, _)), Some(t_ns)) => min_ns >= t_ns,
                             _ => false,
                         }
@@ -7221,7 +7230,7 @@ impl ZoneMapRange {
                 }
                 ZoneMapRange::Int { min, max } => {
                     if is_temporal {
-                        match (temporal_int_ns_bounds(*min, *max), parse_timestamp_str_to_ns(t)) {
+                        match (temporal_int_ns_bounds_for_kind(*min, *max, tkind), tkind.str_to_ns_u64(t)) {
                             (Some((min_ns, _)), Some(t_ns)) => min_ns > t_ns,
                             _ => false,
                         }
@@ -7233,7 +7242,7 @@ impl ZoneMapRange {
                 }
                 ZoneMapRange::UInt { min, max } => {
                     if is_temporal {
-                        match (temporal_uint_ns_bounds(*min, *max), parse_timestamp_str_to_ns(t)) {
+                        match (temporal_uint_ns_bounds_for_kind(*min, *max, tkind), tkind.str_to_ns_u64(t)) {
                             (Some((min_ns, _)), Some(t_ns)) => min_ns > t_ns,
                             _ => false,
                         }
@@ -7261,7 +7270,7 @@ impl ZoneMapRange {
                 }
                 ZoneMapRange::Int { min, max } => {
                     if is_temporal {
-                        match (temporal_int_ns_bounds(*min, *max), parse_timestamp_str_to_ns(t)) {
+                        match (temporal_int_ns_bounds_for_kind(*min, *max, tkind), tkind.str_to_ns_u64(t)) {
                             (Some((_, max_ns)), Some(t_ns)) => max_ns <= t_ns,
                             _ => false,
                         }
@@ -7273,7 +7282,7 @@ impl ZoneMapRange {
                 }
                 ZoneMapRange::UInt { min, max } => {
                     if is_temporal {
-                        match (temporal_uint_ns_bounds(*min, *max), parse_timestamp_str_to_ns(t)) {
+                        match (temporal_uint_ns_bounds_for_kind(*min, *max, tkind), tkind.str_to_ns_u64(t)) {
                             (Some((_, max_ns)), Some(t_ns)) => max_ns <= t_ns,
                             _ => false,
                         }
@@ -7301,7 +7310,7 @@ impl ZoneMapRange {
                 }
                 ZoneMapRange::Int { min, max } => {
                     if is_temporal {
-                        match (temporal_int_ns_bounds(*min, *max), parse_timestamp_str_to_ns(t)) {
+                        match (temporal_int_ns_bounds_for_kind(*min, *max, tkind), tkind.str_to_ns_u64(t)) {
                             (Some((_, max_ns)), Some(t_ns)) => max_ns < t_ns,
                             _ => false,
                         }
@@ -7313,7 +7322,7 @@ impl ZoneMapRange {
                 }
                 ZoneMapRange::UInt { min, max } => {
                     if is_temporal {
-                        match (temporal_uint_ns_bounds(*min, *max), parse_timestamp_str_to_ns(t)) {
+                        match (temporal_uint_ns_bounds_for_kind(*min, *max, tkind), tkind.str_to_ns_u64(t)) {
                             (Some((_, max_ns)), Some(t_ns)) => max_ns < t_ns,
                             _ => false,
                         }
@@ -7341,7 +7350,7 @@ impl ZoneMapRange {
                 }
                 ZoneMapRange::Int { min, max } => {
                     if is_temporal {
-                        match (temporal_int_ns_bounds(*min, *max), parse_timestamp_str_to_ns(t)) {
+                        match (temporal_int_ns_bounds_for_kind(*min, *max, tkind), tkind.str_to_ns_u64(t)) {
                             (Some((min_ns, max_ns)), Some(t_ns)) => {
                                 min_ns == max_ns && min_ns == t_ns
                             }
@@ -7355,7 +7364,7 @@ impl ZoneMapRange {
                 }
                 ZoneMapRange::UInt { min, max } => {
                     if is_temporal {
-                        match (temporal_uint_ns_bounds(*min, *max), parse_timestamp_str_to_ns(t)) {
+                        match (temporal_uint_ns_bounds_for_kind(*min, *max, tkind), tkind.str_to_ns_u64(t)) {
                             (Some((min_ns, max_ns)), Some(t_ns)) => {
                                 min_ns == max_ns && min_ns == t_ns
                             }
@@ -7386,7 +7395,7 @@ impl ZoneMapRange {
                 }
                 ZoneMapRange::Int { min, max } => {
                     if is_temporal {
-                        match (temporal_int_ns_bounds(*min, *max), parse_timestamp_str_to_ns(t)) {
+                        match (temporal_int_ns_bounds_for_kind(*min, *max, tkind), tkind.str_to_ns_u64(t)) {
                             (Some((min_ns, max_ns)), Some(t_ns)) => max_ns < t_ns || min_ns > t_ns,
                             _ => false,
                         }
@@ -7398,7 +7407,7 @@ impl ZoneMapRange {
                 }
                 ZoneMapRange::UInt { min, max } => {
                     if is_temporal {
-                        match (temporal_uint_ns_bounds(*min, *max), parse_timestamp_str_to_ns(t)) {
+                        match (temporal_uint_ns_bounds_for_kind(*min, *max, tkind), tkind.str_to_ns_u64(t)) {
                             (Some((min_ns, max_ns)), Some(t_ns)) => max_ns < t_ns || min_ns > t_ns,
                             _ => false,
                         }
@@ -13847,12 +13856,12 @@ impl CustomTableStore {
             .collect();
 
         // Build `perm: Vec<usize>` sorted by `schema.order_by` (NULLs first, matching `TopKKey`!).
-        let ob_specs: Vec<(usize, bool)> = schema
+        let ob_specs: Vec<(usize, CtTemporalKind)> = schema
             .order_by
             .iter()
             .filter_map(|ob| {
                 let ci = find_schema_col_index(&schema, ob)?;
-                Some((ci, schema.columns[ci].col_type.is_temporal()))
+                Some((ci, CtTemporalKind::from_col_type(&schema.columns[ci].col_type)))
             })
             .collect();
 
@@ -13862,8 +13871,8 @@ impl CustomTableStore {
             // Pre-parse temporal string `order_by` columns once (O(N)) to avoid O(N log N) string parsing!
             let ob_ts_cache: Vec<Option<Vec<Option<u64>>>> = ob_specs
                 .iter()
-                .map(|&(ci, is_temp)| {
-                    if is_temp
+                .map(|&(ci, tkind)| {
+                    if tkind.is_temporal()
                         && let BulkColumnInput::Str { values, null_bm } = &col_inputs[ci]
                     {
                         let parsed = (0..row_count)
@@ -13886,7 +13895,7 @@ impl CustomTableStore {
                 .collect();
 
             let cmp_rows = |a: usize, b: usize| -> Ordering {
-                for (ob_i, &(ci, is_temp)) in ob_specs.iter().enumerate() {
+                for (ob_i, &(ci, tkind)) in ob_specs.iter().enumerate() {
                     let inp = &col_inputs[ci];
                     let na = inp.is_null_at(a);
                     let nb = inp.is_null_at(b);
@@ -13898,9 +13907,9 @@ impl CustomTableStore {
                             BulkColumnInput::Int64 { values, .. } => {
                                 let va = values[a];
                                 let vb = values[b];
-                                if is_temp
+                                if tkind.is_temporal()
                                     && let (Some(ta), Some(tb)) =
-                                        (epoch_i64_to_ns(va), epoch_i64_to_ns(vb))
+                                        (tkind.i64_to_ns_u64(va), tkind.i64_to_ns_u64(vb))
                                 {
                                     ta.cmp(&tb)
                                 } else {
@@ -13910,9 +13919,9 @@ impl CustomTableStore {
                             BulkColumnInput::Float64 { values, .. } => {
                                 let va = values[a];
                                 let vb = values[b];
-                                if is_temp
+                                if tkind.is_temporal()
                                     && let (Some(ta), Some(tb)) =
-                                        (epoch_f64_to_ns(va), epoch_f64_to_ns(vb))
+                                        (tkind.f64_to_ns_u64(va), tkind.f64_to_ns_u64(vb))
                                 {
                                     ta.cmp(&tb)
                                 } else {
@@ -15684,8 +15693,10 @@ impl CustomTableStore {
             && !(state.clean_deduped && state.memtable.is_empty());
 
         let order_col_idx = find_schema_col_index(&state.schema, order_col);
-        let order_is_temporal = order_col_idx
-            .is_some_and(|idx| state.schema.columns[idx].col_type.is_temporal());
+        let order_tkind = order_col_idx.map_or(CtTemporalKind::None, |idx| {
+            CtTemporalKind::from_col_type(&state.schema.columns[idx].col_type)
+        });
+        let order_is_temporal = order_tkind.is_temporal();
         let order_canonical_name: String = order_col_idx
             .map(|idx| state.schema.columns[idx].name.clone())
             .unwrap_or_else(|| order_col.to_string());
@@ -15717,7 +15728,7 @@ impl CustomTableStore {
                     let v = r
                         .get(&order_canonical_name)
                         .unwrap_or(&JsonValue::Null);
-                    (TopKKey::from_json(v, order_is_temporal), idx)
+                    (TopKKey::from_json(v, order_tkind), idx)
                 })
                 .collect();
             let cmp = |a: &(TopKKey, usize), b: &(TopKKey, usize)| {
@@ -15811,7 +15822,7 @@ impl CustomTableStore {
                     Some(TopKKey::Null)
                 } else {
                     entry.zone_map.as_ref().and_then(|zm| {
-                        TopKKey::from_zone_map_bound(zm, desc, order_is_temporal)
+                        TopKKey::from_zone_map_bound(zm, desc, order_tkind)
                     })
                 };
                 (b, all_nn)
@@ -15926,11 +15937,11 @@ impl CustomTableStore {
                 .get(&ord_def.col_id)
                 .is_some_and(|&cutoff| mr.write_seq < cutoff);
             let key = if cleared {
-                TopKKey::from_json(&ord_def.materialize_default(), order_is_temporal)
+                TopKKey::from_json(&ord_def.materialize_default(), order_tkind)
             } else if let Some(v) = mr.data.get(&ord_def.name) {
-                TopKKey::from_json(v, order_is_temporal)
+                TopKKey::from_json(v, order_tkind)
             } else {
-                TopKKey::from_json(&ord_def.materialize_default(), order_is_temporal)
+                TopKKey::from_json(&ord_def.materialize_default(), order_tkind)
             };
             let loc = TopKLoc::Memtable(mem_idx);
             if can_beat_heap(&heap, &key, loc, desc) {
@@ -16529,7 +16540,7 @@ impl CustomTableStore {
                                             None => TopKKey::Null,
                                             Some(v) => {
                                                 if order_is_temporal {
-                                                    if let Some(ns) = epoch_i64_to_ns(v) {
+                                                    if let Some(ns) = order_tkind.i64_to_ns_u64(v) {
                                                         if (desc && ns < cur_ns_th)
                                                             || (!desc && ns > cur_ns_th)
                                                         {
@@ -17034,7 +17045,7 @@ impl CustomTableStore {
                                         None => TopKKey::Null,
                                         Some(f) => {
                                             if order_is_temporal
-                                                && let Some(ns) = epoch_f64_to_ns(f)
+                                                && let Some(ns) = order_tkind.f64_to_ns_u64(f)
                                             {
                                                 TopKKey::TsNs(ns)
                                             } else {
@@ -17062,7 +17073,7 @@ impl CustomTableStore {
                                 if let Some(mut cur) = RawBlockCursor::parse(raw, row_count)? {
                                     let mut eval_row = |row_idx: usize| -> Result<()> {
                                         let val_opt = cur.val_at(row_idx)?;
-                                        let key = TopKKey::from_raw_opt(val_opt, order_is_temporal);
+                                        let key = TopKKey::from_raw_opt(val_opt, order_tkind);
                                         let loc = TopKLoc::Segment(seg_idx, row_idx);
                                         if can_beat_heap(target_heap, &key, loc, desc) {
                                             push_candidate(target_heap, key, loc, desc);
@@ -17099,7 +17110,7 @@ impl CustomTableStore {
                                     continue;
                                 }
                             }
-                            let key = TopKKey::from_raw_opt(val_opt, order_is_temporal);
+                            let key = TopKKey::from_raw_opt(val_opt, order_tkind);
                             let loc = TopKLoc::Segment(seg_idx, row_idx);
                             if can_beat_heap(target_heap, &key, loc, desc) {
                                 push_candidate(target_heap, key, loc, desc);
@@ -17130,7 +17141,7 @@ impl CustomTableStore {
                 )?;
                 for ((_, row), &row_idx) in ord_rows.into_iter().zip(ord_surviving.iter()) {
                     let v = row.get(&ord_def.name).unwrap_or(&JsonValue::Null);
-                    let key = TopKKey::from_json(v, order_is_temporal);
+                    let key = TopKKey::from_json(v, order_tkind);
                     let loc = TopKLoc::Segment(seg_idx, row_idx);
                     if can_beat_heap(target_heap, &key, loc, desc) {
                         push_candidate(target_heap, key, loc, desc);
@@ -17499,7 +17510,7 @@ impl CustomTableStore {
             && !(state.clean_deduped && state.memtable.is_empty());
 
         let mut ord_col_indices: Vec<Option<usize>> = Vec::with_capacity(order_by.len());
-        let mut ord_is_temporal: Vec<bool> = Vec::with_capacity(order_by.len());
+        let mut ord_temporal_kinds: Vec<CtTemporalKind> = Vec::with_capacity(order_by.len());
         let mut ord_canonical_names: Vec<String> = Vec::with_capacity(order_by.len());
         let specs: Arc<[(bool, Option<bool>)]> = order_by
             .iter()
@@ -17508,7 +17519,9 @@ impl CustomTableStore {
             .into();
         for (col_name, _, _) in order_by {
             let idx = find_schema_col_index(&state.schema, col_name);
-            ord_is_temporal.push(idx.is_some_and(|i| state.schema.columns[i].col_type.is_temporal()));
+            ord_temporal_kinds.push(idx.map_or(CtTemporalKind::None, |i| {
+                CtTemporalKind::from_col_type(&state.schema.columns[i].col_type)
+            }));
             ord_canonical_names.push(
                 idx.map(|i| state.schema.columns[i].name.clone())
                     .unwrap_or_else(|| col_name.clone()),
@@ -17541,10 +17554,10 @@ impl CustomTableStore {
                 .map(|(idx, r)| {
                     let ks: Vec<TopKKey> = ord_canonical_names
                         .iter()
-                        .zip(ord_is_temporal.iter())
-                        .map(|(cname, &is_temp)| {
+                        .zip(ord_temporal_kinds.iter())
+                        .map(|(cname, &tkind)| {
                             let v = r.get(cname).unwrap_or(&JsonValue::Null);
-                            TopKKey::from_json(v, is_temp)
+                            TopKKey::from_json(v, tkind)
                         })
                         .collect();
                     (ks, idx)
@@ -17590,7 +17603,8 @@ impl CustomTableStore {
             .collect();
         let ord0_def = ord_defs[0];
         let (desc0, nf0) = specs[0];
-        let is_temp0 = ord_is_temporal[0];
+        let tkind0 = ord_temporal_kinds[0];
+        let is_temp0 = tkind0.is_temporal();
 
         let proj_set = resolve_needed_col_set(&state.schema, needed_cols);
         let kr = self.key_ring_clone();
@@ -17655,7 +17669,7 @@ impl CustomTableStore {
                     entry
                         .zone_map
                         .as_ref()
-                        .and_then(|zm| TopKKey::from_zone_map_bound(zm, desc0, is_temp0))
+                        .and_then(|zm| TopKKey::from_zone_map_bound(zm, desc0, tkind0))
                 };
                 (b, all_nn)
             } else {
@@ -17717,8 +17731,8 @@ impl CustomTableStore {
                     mr.data.get(&od.name)
                 };
                 match val {
-                    Some(v) => TopKKey::from_json(v, ord_is_temporal[ci]),
-                    None => TopKKey::from_json(&od.materialize_default(), ord_is_temporal[ci]),
+                    Some(v) => TopKKey::from_json(v, ord_temporal_kinds[ci]),
+                    None => TopKKey::from_json(&od.materialize_default(), ord_temporal_kinds[ci]),
                 }
             };
             let k0 = extract_mem_key(0);
@@ -17748,7 +17762,7 @@ impl CustomTableStore {
         let plan_ref = &pred_plan;
         let keep_p1_ref = &keep_for_phase1;
         let ord_defs_ref = ord_defs.as_slice();
-        let ord_temp_ref = ord_is_temporal.as_slice();
+        let ord_tkinds_ref = ord_temporal_kinds.as_slice();
         let specs_ref = &specs;
         let kr_ref = kr.as_ref();
         let bc_ref = Some(self.block_cache.as_ref());
@@ -17987,7 +18001,7 @@ impl CustomTableStore {
                                     };
                                     if let Some(v) = val_opt {
                                         if is_temp0 {
-                                            if let Some(ns) = epoch_i64_to_ns(v) {
+                                            if let Some(ns) = tkind0.i64_to_ns_u64(v) {
                                                 if (desc0 && ns < cur_ns_th)
                                                     || (!desc0 && ns > cur_ns_th)
                                                 {
@@ -18151,7 +18165,7 @@ impl CustomTableStore {
                                     None => TopKKey::Null,
                                     Some(f) => {
                                         if is_temp0
-                                            && let Some(ns) = epoch_f64_to_ns(f)
+                                            && let Some(ns) = tkind0.f64_to_ns_u64(f)
                                         {
                                             TopKKey::TsNs(ns)
                                         } else {
@@ -18292,7 +18306,8 @@ impl CustomTableStore {
                             let mut keys = Vec::with_capacity(ord_defs_ref.len());
                             keys.push(k0);
                             for (ti, src) in tie_views.iter().enumerate() {
-                                let is_t = ord_temp_ref[ti + 1];
+                                let tk_kind = ord_tkinds_ref[ti + 1];
+                                let is_t = tk_kind.is_temporal();
                                 let tk = match src {
                                     TieColSource::SparseStrs(vals) => match vals[cand_pos] {
                                         None => TopKKey::Null,
@@ -18318,7 +18333,7 @@ impl CustomTableStore {
                                                 None => TopKKey::Null,
                                                 Some(iv) => {
                                                     if is_t
-                                                        && let Some(ns) = epoch_i64_to_ns(iv)
+                                                        && let Some(ns) = tk_kind.i64_to_ns_u64(iv)
                                                     {
                                                         TopKKey::TsNs(ns)
                                                     } else {
@@ -18332,7 +18347,7 @@ impl CustomTableStore {
                                             None => TopKKey::Null,
                                             Some(fv) => {
                                                 if is_t
-                                                    && let Some(ns) = epoch_f64_to_ns(fv)
+                                                    && let Some(ns) = tk_kind.f64_to_ns_u64(fv)
                                                 {
                                                     TopKKey::TsNs(ns)
                                                 } else {
@@ -18442,10 +18457,10 @@ impl CustomTableStore {
                 for ((_, row), &row_idx) in ord_rows.into_iter().zip(surviving.iter()) {
                     let keys: Vec<TopKKey> = ord_defs_ref
                         .iter()
-                        .zip(ord_temp_ref.iter())
-                        .map(|(od, &is_t)| {
+                        .zip(ord_tkinds_ref.iter())
+                        .map(|(od, &tk)| {
                             let v = row.get(&od.name).unwrap_or(&JsonValue::Null);
-                            TopKKey::from_json(v, is_t)
+                            TopKKey::from_json(v, tk)
                         })
                         .collect();
                     push_multi(
@@ -19077,10 +19092,12 @@ impl CustomTableStore {
                 CustomFastAgg::MinCol(c) | CustomFastAgg::MaxCol(c) => {
                     let ci = col_idx_by_low[&c.to_ascii_lowercase()];
                     let cdef = &eff_schema.columns[ci];
-                    if cdef.encryption.is_some() || cdef.col_type.zone_map_kind().is_none() {
+                    if cdef.encryption.is_some()
+                        || cdef.col_type.zone_map_kind().is_none()
+                        || cdef.col_type.is_temporal()
+                    {
                         return false;
                     }
-                    let is_temp = cdef.col_type.is_temporal();
                     let cid = cdef.col_id;
                     let is_virtual =
                         (JSON_SHRED_COL_ID_START..JSON_SHRED_COL_ID_END).contains(&cid);
@@ -19094,16 +19111,7 @@ impl CustomTableStore {
                         if ent.non_null_count == 0 {
                             return true;
                         }
-                        match ent.zone_map.as_ref() {
-                            None => false,
-                            // Temporal columns store UTC-ns in `ZoneMapRange::Int` even when the
-                            // underlying block holds ISO strings (`EventDate`), so only short-circuit
-                            // at metadata level when the zone map is `ZoneMapRange::Str`; temporal
-                            // blocks are handled in O(1) inside `execute_segment_vectorized_agg`
-                            // once the block encoding (`DictStrFdbp` vs `Int64`) is known!
-                            Some(ZoneMapRange::Str { .. }) => true,
-                            Some(_) => !is_temp,
-                        }
+                        ent.zone_map.is_some()
                     })
                 }
                 _ => false,
@@ -20231,7 +20239,12 @@ impl CustomTableStore {
                 shards[p0]
                     .lock()
                     .unwrap()
-                    .insert(Vec::new(), aggs.iter().map(CtGlobalAcc::new_for).collect());
+                    .insert(
+                        Vec::new(),
+                        aggs.iter()
+                            .map(|a| CtGlobalAcc::new_for_schema(a, eff_schema, &col_idx_by_low))
+                            .collect(),
+                    );
             }
 
             let (seg_workers, per_seg_workers) = multi_seg_worker_plan(&active_segs);
@@ -20328,9 +20341,11 @@ impl CustomTableStore {
                     }
                     let p = ((bh.hash_one(&gkey) >> 56) as usize) & MULTI_SEG_SHARD_MASK;
                     let mut guard_s = shards[p].lock().unwrap();
-                    let accs = guard_s
-                        .entry(gkey)
-                        .or_insert_with(|| aggs.iter().map(CtGlobalAcc::new_for).collect());
+                    let accs = guard_s.entry(gkey).or_insert_with(|| {
+                        aggs.iter()
+                            .map(|a| CtGlobalAcc::new_for_schema(a, eff_schema, &col_idx_by_low))
+                            .collect()
+                    });
                     fold_memtable_row_aggs(
                         row,
                         aggs,
@@ -20371,7 +20386,9 @@ impl CustomTableStore {
         if group_cols.is_empty() {
             global_groups.insert(
                 Vec::new(),
-                aggs.iter().map(CtGlobalAcc::new_for).collect(),
+                aggs.iter()
+                    .map(|a| CtGlobalAcc::new_for_schema(a, eff_schema, &col_idx_by_low))
+                    .collect(),
             );
         }
         let mut pgm_tiles_skipped = 0u64;
@@ -20454,9 +20471,11 @@ impl CustomTableStore {
                         _ => return Ok(None),
                     }
                 }
-                let accs = global_groups
-                    .entry(gkey)
-                    .or_insert_with(|| aggs.iter().map(CtGlobalAcc::new_for).collect());
+                let accs = global_groups.entry(gkey).or_insert_with(|| {
+                    aggs.iter()
+                        .map(|a| CtGlobalAcc::new_for_schema(a, eff_schema, &col_idx_by_low))
+                        .collect()
+                });
                 for (ai, spec) in aggs.iter().enumerate() {
                     match spec {
                         CustomFastAgg::CountStar => {
@@ -21751,9 +21770,11 @@ impl CustomTableStore {
                         },
                     }
                 }
-                let accs = global_groups
-                    .entry(gkey)
-                    .or_insert_with(|| aggs.iter().map(CtGlobalAcc::new_for).collect());
+                let accs = global_groups.entry(gkey).or_insert_with(|| {
+                    aggs.iter()
+                        .map(|a| CtGlobalAcc::new_for_schema(a, eff_schema, &col_idx_by_low))
+                        .collect()
+                });
                 for (ai, spec) in aggs.iter().enumerate() {
                     match spec {
                         CustomFastAgg::CountStar => {
@@ -22728,26 +22749,31 @@ impl CustomTableStore {
             let (a_surviving, b_surviving): (Vec<usize>, Vec<usize>) =
                 if seg.is_remote() && a_ok && b_ok {
                     let cap_pin = ct_worker_cap_to_pin();
+                    let dt_legacy = legacy_ct_temporal_apply();
                     let (a_res, b_res): (Result<Vec<usize>>, Result<Vec<usize>>) =
                         std::thread::scope(|scope| {
                             let b_handle = scope.spawn(|| -> Result<Vec<usize>> {
-                                with_ct_worker_cap_pin(cap_pin, || -> Result<Vec<usize>> {
-                                    let mut b_file = seg.open_reader()?;
-                                    let mut b_cache: HashMap<u32, Arc<Vec<u8>>> = HashMap::new();
-                                    filter_segment_surviving_rows_plan(
-                                        &mut b_file,
-                                        seg,
-                                        schema_ref,
-                                        b_preds,
-                                        b_plan_ref,
-                                        &empty_keep,
-                                        &mut b_cache,
-                                        None,
-                                        None,
-                                        kr_ref,
-                                        bc_ref,
-                                    )
-                                })
+                                with_ct_datetime64_legacy(dt_legacy, || {
+                                    with_ct_worker_cap_pin(cap_pin, || -> Result<Vec<usize>> {
+                                        let mut b_file = seg.open_reader()?;
+                                        let mut b_cache: HashMap<u32, Arc<Vec<u8>>> =
+                                            HashMap::new();
+                                        filter_segment_surviving_rows_plan(
+                                            &mut b_file,
+                                            seg,
+                                            schema_ref,
+                                            b_preds,
+                                            b_plan_ref,
+                                                &empty_keep,
+                                                &mut b_cache,
+                                                None,
+                                                None,
+                                                kr_ref,
+                                                bc_ref,
+                                            )
+                                        })
+                                    },
+                                )
                             });
                             let a_out = (|| -> Result<Vec<usize>> {
                                 let mut a_file = seg.open_reader()?;
@@ -33593,26 +33619,16 @@ fn compute_zone_map(values: &[&JsonValue], col_type: &CustomColType) -> (Option<
                 min_v.zip(max_v).map(|(min, max)| ZoneMapRange::Int { min, max })
             } else if col_type.is_temporal() {
                 // Temporal columns (`DateTime64`, `DateTime`, `Date`) often store ISO/ClickHouse
-                // timestamp strings; emit a true chronological UTC-nanosecond `ZoneMapRange::Int`
-                // ONLY when 100% of non-null values parse cleanly into unambiguous ns!
+                // timestamp strings; emit a chronological UTC-nanosecond `ZoneMapRange::Int` only
+                // when 100% of non-null values are parseable timestamp strings (never mix raw
+                // integer ticks and parsed strings in one zone map).
                 let mut min_ns: Option<i64> = None;
                 let mut max_ns: Option<i64> = None;
                 for v in values {
                     if matches!(v, JsonValue::Null) {
                         continue;
                     }
-                    let ns_opt = v
-                        .as_str()
-                        .and_then(parse_temporal_str_ns_for_zm)
-                        .or_else(|| {
-                            v.as_i64()
-                                .and_then(epoch_i64_to_ns)
-                                .filter(|&ns| {
-                                    ns >= 10_000_000_000_000_000 && ns <= i64::MAX as u64
-                                })
-                                .map(|ns| ns as i64)
-                        });
-                    let Some(ns) = ns_opt else {
+                    let Some(ns) = v.as_str().and_then(parse_temporal_str_ns_for_zm) else {
                         return (None, non_null);
                     };
                     min_ns = Some(min_ns.map_or(ns, |cur| cur.min(ns)));
@@ -40419,7 +40435,7 @@ fn tile_may_match_ct_preds(
         }
         if let Some(ref zm) = stat.zone_map
             && col_def.col_type.zone_map_kind() == Some(zm.kind())
-            && !zm.may_match_ct_pred(pred, false)
+            && !zm.may_match_ct_pred(pred, CtTemporalKind::None)
         {
             return false;
         }
@@ -44568,7 +44584,10 @@ fn segment_may_match_ct_preds(
             // Column added after this segment: if no `__extra` block and default is static,
             // we can test the static default directly right here!
             if !seg.cols_by_id.contains_key(&EXTRA_COL_ID) && col_def.default_expr.is_none() {
-                let op = CompiledPredOp::from_pred(pred, col_def.col_type.is_temporal());
+                let op = CompiledPredOp::from_pred(
+                    pred,
+                    CtTemporalKind::from_col_type(&col_def.col_type),
+                );
                 if !op.matches_json(&col_def.materialize_default()) {
                     return false;
                 }
@@ -44584,7 +44603,7 @@ fn segment_may_match_ct_preds(
         if let Some(ref zm) = entry.zone_map
             && (zm.kind() == col_def.col_type.zone_map_kind().unwrap_or(zm.kind())
                 || (zm.kind() == ZoneMapKind::Str && col_def.col_type.is_temporal()))
-            && !zm.may_match_ct_pred(pred, col_def.col_type.is_temporal())
+            && !zm.may_match_ct_pred(pred, CtTemporalKind::from_col_type(&col_def.col_type))
         {
             return false;
         }
@@ -44650,7 +44669,7 @@ fn segment_satisfies_pred_universally(
     {
         return false;
     }
-    zm.satisfies_ct_pred_universally(pred, col_def.col_type.is_temporal())
+    zm.satisfies_ct_pred_universally(pred, CtTemporalKind::from_col_type(&col_def.col_type))
 }
 
 struct SegCtidxPlan {
@@ -47021,6 +47040,377 @@ fn epoch_u64_tier(u: u64) -> u8 {
 }
 
 #[inline]
+fn scale_epoch_4band_signed(v: i64) -> i64 {
+    let a = v.unsigned_abs();
+    if a == 0 {
+        0
+    } else if a < 10_000_000_000 {
+        v.saturating_mul(1_000_000_000)
+    } else if a < 10_000_000_000_000 {
+        v.saturating_mul(1_000_000)
+    } else if a < 10_000_000_000_000_000 {
+        v.saturating_mul(1_000)
+    } else {
+        v
+    }
+}
+
+/// Declared temporal interpretation of a custom-table column (`Date`/`Date32` days,
+/// `DateTime` seconds, or `DateTime64(p)` ticks at `10^-p` seconds).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CtTemporalKind {
+    None,
+    DateDays,
+    DateTimePrec(u8),
+}
+
+impl CtTemporalKind {
+    #[inline]
+    pub(crate) fn from_col_type(ct: &CustomColType) -> Self {
+        match ct {
+            CustomColType::Nullable(inner) | CustomColType::LowCardinality(inner) => {
+                Self::from_col_type(inner)
+            }
+            CustomColType::Date | CustomColType::Date32 => Self::DateDays,
+            CustomColType::DateTime(_) => Self::DateTimePrec(0),
+            CustomColType::DateTime64(p) | CustomColType::DateTime64Tz(p, _) => {
+                Self::DateTimePrec((*p).min(9))
+            }
+            _ => Self::None,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn from_col_type_for_apply(ct: &CustomColType) -> Self {
+        if legacy_ct_temporal_apply() {
+            Self::None
+        } else {
+            Self::from_col_type(ct)
+        }
+    }
+
+    #[inline]
+    pub(crate) fn is_temporal(self) -> bool {
+        !matches!(self, Self::None)
+    }
+
+    /// Magnitude cap above which a `DateTime64(7)` or `DateTime64(8)` integer exceeds year ~2103
+    /// in column ticks and therefore represents raw Unix nanoseconds (as written by ClickHouse
+    /// Native TCP ingest, `toDateTime64`, and pre-upgrade releases).
+    #[inline]
+    const fn pre_2103_tick_cap(p: u8) -> Option<u64> {
+        match p {
+            7 => Some(42_000_000_000_000_000),
+            8 => Some(420_000_000_000_000_000),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn i64_to_ns_signed(self, v: i64) -> Option<i64> {
+        match self {
+            Self::None => None,
+            Self::DateDays => Some(if v.unsigned_abs() < 10_000_000 {
+                v.saturating_mul(86_400_000_000_000)
+            } else {
+                scale_epoch_4band_signed(v)
+            }),
+            Self::DateTimePrec(9) => Some(v),
+            Self::DateTimePrec(p) => {
+                if let Some(cap) = Self::pre_2103_tick_cap(p)
+                    && v.unsigned_abs() >= cap
+                {
+                    return Some(v);
+                }
+                let factor = 10i64.pow(9 - u32::from(p));
+                Some(
+                    v.checked_mul(factor)
+                        .unwrap_or_else(|| scale_epoch_4band_signed(v)),
+                )
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn i64_to_ns_u64_exact(self, v: i64) -> Option<u64> {
+        if v < 0 {
+            return None;
+        }
+        match self {
+            Self::None => None,
+            Self::DateDays => {
+                let u = v as u64;
+                if u < 10_000_000 {
+                    u.checked_mul(86_400_000_000_000)
+                } else {
+                    epoch_u64_to_ns(u)
+                }
+            }
+            Self::DateTimePrec(9) => Some(v as u64),
+            Self::DateTimePrec(p) => {
+                if let Some(cap) = Self::pre_2103_tick_cap(p)
+                    && (v as u64) >= cap
+                {
+                    return Some(v as u64);
+                }
+                let factor = 10i64.pow(9 - u32::from(p));
+                v.checked_mul(factor)
+                    .map(|ns| ns as u64)
+                    .or_else(|| epoch_u64_to_ns(v as u64))
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn i64_to_ns_u64(self, v: i64) -> Option<u64> {
+        if legacy_ct_temporal_apply() {
+            return if self.is_temporal() {
+                epoch_i64_to_ns(v)
+            } else {
+                None
+            };
+        }
+        self.i64_to_ns_u64_exact(v)
+    }
+
+    #[inline]
+    pub(crate) fn u64_to_ns_u64(self, u: u64) -> Option<u64> {
+        if legacy_ct_temporal_apply() {
+            return if self.is_temporal() {
+                epoch_u64_to_ns(u)
+            } else {
+                None
+            };
+        }
+        match self {
+            Self::None => None,
+            Self::DateDays => {
+                if u < 10_000_000 {
+                    u.checked_mul(86_400_000_000_000)
+                } else {
+                    epoch_u64_to_ns(u)
+                }
+            }
+            Self::DateTimePrec(9) => Some(u),
+            Self::DateTimePrec(p) => {
+                if let Some(cap) = Self::pre_2103_tick_cap(p)
+                    && u >= cap
+                {
+                    return Some(u);
+                }
+                let factor = 10u128.pow(9 - u32::from(p));
+                let scaled = (u as u128).checked_mul(factor)?;
+                if scaled <= i64::MAX as u128 {
+                    Some(scaled as u64)
+                } else {
+                    epoch_u64_to_ns(u)
+                }
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn f64_to_ns_u64(self, f: f64) -> Option<u64> {
+        if legacy_ct_temporal_apply() {
+            return if self.is_temporal() {
+                epoch_f64_to_ns(f)
+            } else {
+                None
+            };
+        }
+        if !f.is_finite() || f < 0.0 {
+            return None;
+        }
+        if let Some(exact_i) = f64_to_exact_i64(f) {
+            return self.i64_to_ns_u64_exact(exact_i);
+        }
+        match self {
+            Self::None => None,
+            Self::DateDays => {
+                if f < 1e7 {
+                    Some((f * 86_400_000_000_000.0).round() as u64)
+                } else {
+                    epoch_f64_to_ns(f)
+                }
+            }
+            Self::DateTimePrec(9) => {
+                if f < u64::MAX as f64 {
+                    Some(f.round() as u64)
+                } else {
+                    None
+                }
+            }
+            Self::DateTimePrec(p) => {
+                if let Some(cap) = Self::pre_2103_tick_cap(p)
+                    && f >= cap as f64
+                {
+                    return (f < u64::MAX as f64).then(|| f.round() as u64);
+                }
+                let whole = f.trunc();
+                let frac = f - whole;
+                let factor_u128 = 10u128.pow(9 - u32::from(p));
+                if whole <= i64::MAX as f64 {
+                    let whole_ns = (whole as u128).checked_mul(factor_u128)?;
+                    let frac_ns = (frac * (factor_u128 as f64)).round().max(0.0) as u128;
+                    let total = whole_ns.checked_add(frac_ns)?;
+                    if total <= i64::MAX as u128 {
+                        return Some(total as u64);
+                    }
+                }
+                epoch_f64_to_ns(f)
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn str_to_ns_u64(self, s: &str) -> Option<u64> {
+        if !self.is_temporal() {
+            return None;
+        }
+        let t = s.trim();
+        if let Ok(i) = t.parse::<i64>() {
+            return self.i64_to_ns_u64(i);
+        }
+        parse_timestamp_str_to_ns(t)
+    }
+
+    #[inline]
+    pub(crate) fn str_to_ns_signed(self, s: &str) -> Option<i64> {
+        if !self.is_temporal() {
+            return None;
+        }
+        let t = s.trim();
+        if let Ok(i) = t.parse::<i64>() {
+            return self.i64_to_ns_signed(i);
+        }
+        parse_timestamp_str_to_ns(t).and_then(|u| i64::try_from(u).ok())
+    }
+
+    #[inline]
+    pub(crate) fn cmp_str_bytes(self, a: &[u8], b: &[u8]) -> Ordering {
+        if !legacy_ct_temporal_apply()
+            && self.is_temporal()
+            && !same_simple_utc_ts_format(a, b)
+            && let (Ok(sa), Ok(sb)) = (std::str::from_utf8(a), std::str::from_utf8(b))
+            && let (Some(na), Some(nb)) = (self.str_to_ns_u64(sa), self.str_to_ns_u64(sb))
+        {
+            return na.cmp(&nb);
+        }
+        a.cmp(b)
+    }
+}
+
+thread_local! {
+    /// Worker-side copy of the caller's [`legacy_ct_temporal_apply`] state, set by the scoped
+    /// worker pool and scoped spawns for each task they run on behalf of a caller.
+    static CT_DATETIME64_LEGACY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// `true` while this thread evaluates replicated apply below
+/// [`crate::cluster::apply_level::LEVEL_DATETIME64_DML_INSTANT_COMPARE`], directly or as a
+/// worker running on behalf of such a caller.
+#[inline]
+pub(crate) fn legacy_ct_temporal_apply() -> bool {
+    CT_DATETIME64_LEGACY.with(std::cell::Cell::get)
+        || crate::cluster::apply_level::replicated_apply_below(
+            crate::cluster::apply_level::LEVEL_DATETIME64_DML_INSTANT_COMPARE,
+        )
+}
+
+/// Run `f` with this thread's [`legacy_ct_temporal_apply`] worker flag set to `legacy`,
+/// restoring the previous value afterwards (also on unwind).
+#[inline]
+pub(crate) fn with_ct_datetime64_legacy<R>(legacy: bool, f: impl FnOnce() -> R) -> R {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let prev = self.0;
+            CT_DATETIME64_LEGACY.with(|c| c.set(prev));
+        }
+    }
+    let _restore = Restore(CT_DATETIME64_LEGACY.with(|c| c.replace(legacy)));
+    f()
+}
+
+/// Convert a `ZoneMapRange::Int` temporal bound into UTC nanoseconds when safe for pruning.
+/// Pre-upgrade mixed blocks band-scaled integers into `>= 1e16` ns at any precision (including
+/// `p=0/3/6/9`), so without a segment-level canonical marker we only trust raw-tick ranges below
+/// the band boundary on `p ∈ {0, 3, 6}` and raw-day ranges on `Date`/`Date32`.
+#[inline]
+fn temporal_int_ns_bounds_for_kind(min: i64, max: i64, kind: CtTemporalKind) -> Option<(u64, u64)> {
+    if legacy_ct_temporal_apply() {
+        return temporal_int_ns_bounds(min, max);
+    }
+    if min < 0 || max < min {
+        return None;
+    }
+    match kind {
+        CtTemporalKind::None => None,
+        CtTemporalKind::DateTimePrec(0) if max < 10_000_000_000 => {
+            let lo = min.checked_mul(1_000_000_000)?;
+            let hi = max.checked_mul(1_000_000_000)?;
+            (lo <= hi).then_some((lo as u64, hi as u64))
+        }
+        CtTemporalKind::DateTimePrec(3) if max < 10_000_000_000_000 => {
+            let lo = min.checked_mul(1_000_000)?;
+            let hi = max.checked_mul(1_000_000)?;
+            (lo <= hi).then_some((lo as u64, hi as u64))
+        }
+        CtTemporalKind::DateTimePrec(6) if max < 10_000_000_000_000_000 => {
+            let lo = min.checked_mul(1_000)?;
+            let hi = max.checked_mul(1_000)?;
+            (lo <= hi).then_some((lo as u64, hi as u64))
+        }
+        CtTemporalKind::DateTimePrec(9) if min >= 10_000_000_000_000_000 => {
+            Some((min as u64, max as u64))
+        }
+        CtTemporalKind::DateDays if max < 10_000_000 => {
+            let lo = (min as u64).checked_mul(86_400_000_000_000)?;
+            let hi = (max as u64).checked_mul(86_400_000_000_000)?;
+            (lo <= hi).then_some((lo, hi))
+        }
+        _ => None,
+    }
+}
+
+#[inline]
+fn temporal_uint_ns_bounds_for_kind(min: u64, max: u64, kind: CtTemporalKind) -> Option<(u64, u64)> {
+    if legacy_ct_temporal_apply() {
+        return temporal_uint_ns_bounds(min, max);
+    }
+    if max < min {
+        return None;
+    }
+    match kind {
+        CtTemporalKind::None => None,
+        CtTemporalKind::DateTimePrec(0) if max < 10_000_000_000 => {
+            let lo = min.checked_mul(1_000_000_000)?;
+            let hi = max.checked_mul(1_000_000_000)?;
+            (lo <= hi && hi <= i64::MAX as u64).then_some((lo, hi))
+        }
+        CtTemporalKind::DateTimePrec(3) if max < 10_000_000_000_000 => {
+            let lo = min.checked_mul(1_000_000)?;
+            let hi = max.checked_mul(1_000_000)?;
+            (lo <= hi && hi <= i64::MAX as u64).then_some((lo, hi))
+        }
+        CtTemporalKind::DateTimePrec(6) if max < 10_000_000_000_000_000 => {
+            let lo = min.checked_mul(1_000)?;
+            let hi = max.checked_mul(1_000)?;
+            (lo <= hi && hi <= i64::MAX as u64).then_some((lo, hi))
+        }
+        CtTemporalKind::DateTimePrec(9) if min >= 10_000_000_000_000_000 && max <= i64::MAX as u64 => {
+            Some((min, max))
+        }
+        CtTemporalKind::DateDays if max < 10_000_000 => {
+            let lo = min.checked_mul(86_400_000_000_000)?;
+            let hi = max.checked_mul(86_400_000_000_000)?;
+            (lo <= hi && hi <= i64::MAX as u64).then_some((lo, hi))
+        }
+        _ => None,
+    }
+}
+
+#[inline]
 fn temporal_int_ns_bounds(min: i64, max: i64) -> Option<(u64, u64)> {
     if min < 0 || max < min || epoch_u64_tier(min as u64) != epoch_u64_tier(max as u64) {
         return None;
@@ -49097,54 +49487,64 @@ enum CompiledPredOp<'a> {
         as_i64: Option<i64>,
         as_f64: Option<f64>,
         as_ts_ns: Option<u64>,
+        temporal_kind: CtTemporalKind,
     },
     NotEqStr {
         target: &'a str,
         as_i64: Option<i64>,
         as_f64: Option<f64>,
         as_ts_ns: Option<u64>,
+        temporal_kind: CtTemporalKind,
     },
     InStrSmall {
         targets: &'a [String],
         ts_ns_targets: Option<Vec<u64>>,
+        temporal_kind: CtTemporalKind,
     },
     InStrSet {
         targets: CtFastHashSet<&'a [u8]>,
         raw_targets: &'a [String],
         ts_ns_targets: Option<CtFastHashSet<u64>>,
+        temporal_kind: CtTemporalKind,
     },
     NotInStrSmall {
         targets: &'a [String],
         ts_ns_targets: Option<Vec<u64>>,
+        temporal_kind: CtTemporalKind,
     },
     NotInStrSet {
         targets: CtFastHashSet<&'a [u8]>,
         raw_targets: &'a [String],
         ts_ns_targets: Option<CtFastHashSet<u64>>,
+        temporal_kind: CtTemporalKind,
     },
     GteStr {
         target: &'a str,
         as_i64: Option<i64>,
         as_f64: Option<f64>,
         as_ts_ns: Option<u64>,
+        temporal_kind: CtTemporalKind,
     },
     LteStr {
         target: &'a str,
         as_i64: Option<i64>,
         as_f64: Option<f64>,
         as_ts_ns: Option<u64>,
+        temporal_kind: CtTemporalKind,
     },
     GtStr {
         target: &'a str,
         as_i64: Option<i64>,
         as_f64: Option<f64>,
         as_ts_ns: Option<u64>,
+        temporal_kind: CtTemporalKind,
     },
     LtStr {
         target: &'a str,
         as_i64: Option<i64>,
         as_f64: Option<f64>,
         as_ts_ns: Option<u64>,
+        temporal_kind: CtTemporalKind,
     },
     Like(CompiledLike<'a>),
     Text {
@@ -49155,11 +49555,13 @@ enum CompiledPredOp<'a> {
         target: f64,
         as_exact_i64: Option<i64>,
         as_ts_ns: Option<u64>,
+        temporal_kind: CtTemporalKind,
     },
     NotEqNum {
         target: f64,
         as_exact_i64: Option<i64>,
         as_ts_ns: Option<u64>,
+        temporal_kind: CtTemporalKind,
     },
     NotEqInt(i64),
     NotEqBool(bool),
@@ -49172,21 +49574,25 @@ enum CompiledPredOp<'a> {
         target: f64,
         i64_min: Option<i64>,
         as_ts_ns: Option<u64>,
+        temporal_kind: CtTemporalKind,
     },
     LteNum {
         target: f64,
         i64_max: Option<i64>,
         as_ts_ns: Option<u64>,
+        temporal_kind: CtTemporalKind,
     },
     GtNum {
         target: f64,
         i64_min: Option<i64>,
         as_ts_ns: Option<u64>,
+        temporal_kind: CtTemporalKind,
     },
     LtNum {
         target: f64,
         i64_max: Option<i64>,
         as_ts_ns: Option<u64>,
+        temporal_kind: CtTemporalKind,
     },
     SemiIntSet(&'a CtIntSet),
     SemiStrSet(&'a CtStrSet),
@@ -49316,33 +49722,24 @@ fn f64_max_i64_lt(f: f64) -> Option<i64> {
 }
 
 impl<'a> CompiledPredOp<'a> {
-    fn from_pred(pred: &'a CtColPred, is_temporal: bool) -> Self {
-        let parse_ts = |t: &str| -> Option<u64> {
-            if is_temporal {
-                parse_timestamp_str_to_ns(t)
-            } else {
-                None
-            }
-        };
-        let parse_num_ts = |v: f64| -> Option<u64> {
-            if is_temporal {
-                epoch_f64_to_ns(v)
-            } else {
-                None
-            }
-        };
+    fn from_pred(pred: &'a CtColPred, temporal_kind: CtTemporalKind) -> Self {
+        let is_temporal = temporal_kind.is_temporal();
+        let parse_ts = |t: &str| -> Option<u64> { temporal_kind.str_to_ns_u64(t) };
+        let parse_num_ts = |v: f64| -> Option<u64> { temporal_kind.f64_to_ns_u64(v) };
         match pred {
             CtColPred::EqStr(_, t) => CompiledPredOp::EqStr {
                 target: t.as_str(),
                 as_i64: t.parse::<i64>().ok(),
                 as_f64: t.parse::<f64>().ok().filter(|f| !f.is_nan()),
                 as_ts_ns: parse_ts(t),
+                temporal_kind,
             },
             CtColPred::NotEqStr(_, t) => CompiledPredOp::NotEqStr {
                 target: t.as_str(),
                 as_i64: t.parse::<i64>().ok(),
                 as_f64: t.parse::<f64>().ok().filter(|f| !f.is_nan()),
                 as_ts_ns: parse_ts(t),
+                temporal_kind,
             },
             CtColPred::InStr(_, list) => {
                 if list.len() > 8 {
@@ -49351,7 +49748,7 @@ impl<'a> CompiledPredOp<'a> {
                     let ts_ns_targets = if is_temporal {
                         let s: CtFastHashSet<u64> = list
                             .iter()
-                            .filter_map(|x| parse_timestamp_str_to_ns(x))
+                            .filter_map(|x| parse_ts(x))
                             .collect();
                         if s.is_empty() { None } else { Some(s) }
                     } else {
@@ -49361,12 +49758,13 @@ impl<'a> CompiledPredOp<'a> {
                         targets: set,
                         raw_targets: list.as_slice(),
                         ts_ns_targets,
+                        temporal_kind,
                     }
                 } else {
                     let ts_ns_targets = if is_temporal {
                         let v: Vec<u64> = list
                             .iter()
-                            .filter_map(|x| parse_timestamp_str_to_ns(x))
+                            .filter_map(|x| parse_ts(x))
                             .collect();
                         if v.is_empty() { None } else { Some(v) }
                     } else {
@@ -49375,6 +49773,7 @@ impl<'a> CompiledPredOp<'a> {
                     CompiledPredOp::InStrSmall {
                         targets: list.as_slice(),
                         ts_ns_targets,
+                        temporal_kind,
                     }
                 }
             }
@@ -49387,7 +49786,7 @@ impl<'a> CompiledPredOp<'a> {
                     let ts_ns_targets = if is_temporal {
                         let s: CtFastHashSet<u64> = list
                             .iter()
-                            .filter_map(|x| parse_timestamp_str_to_ns(x))
+                            .filter_map(|x| parse_ts(x))
                             .collect();
                         if s.is_empty() { None } else { Some(s) }
                     } else {
@@ -49397,12 +49796,13 @@ impl<'a> CompiledPredOp<'a> {
                         targets: set,
                         raw_targets: list.as_slice(),
                         ts_ns_targets,
+                        temporal_kind,
                     }
                 } else {
                     let ts_ns_targets = if is_temporal {
                         let v: Vec<u64> = list
                             .iter()
-                            .filter_map(|x| parse_timestamp_str_to_ns(x))
+                            .filter_map(|x| parse_ts(x))
                             .collect();
                         if v.is_empty() { None } else { Some(v) }
                     } else {
@@ -49411,6 +49811,7 @@ impl<'a> CompiledPredOp<'a> {
                     CompiledPredOp::NotInStrSmall {
                         targets: list.as_slice(),
                         ts_ns_targets,
+                        temporal_kind,
                     }
                 }
             }
@@ -49419,24 +49820,28 @@ impl<'a> CompiledPredOp<'a> {
                 as_i64: t.parse::<i64>().ok(),
                 as_f64: t.parse::<f64>().ok().filter(|f| !f.is_nan()),
                 as_ts_ns: parse_ts(t),
+                temporal_kind,
             },
             CtColPred::LteStr(_, t) => CompiledPredOp::LteStr {
                 target: t.as_str(),
                 as_i64: t.parse::<i64>().ok(),
                 as_f64: t.parse::<f64>().ok().filter(|f| !f.is_nan()),
                 as_ts_ns: parse_ts(t),
+                temporal_kind,
             },
             CtColPred::GtStr(_, t) => CompiledPredOp::GtStr {
                 target: t.as_str(),
                 as_i64: t.parse::<i64>().ok(),
                 as_f64: t.parse::<f64>().ok().filter(|f| !f.is_nan()),
                 as_ts_ns: parse_ts(t),
+                temporal_kind,
             },
             CtColPred::LtStr(_, t) => CompiledPredOp::LtStr {
                 target: t.as_str(),
                 as_i64: t.parse::<i64>().ok(),
                 as_f64: t.parse::<f64>().ok().filter(|f| !f.is_nan()),
                 as_ts_ns: parse_ts(t),
+                temporal_kind,
             },
             CtColPred::Like {
                 pattern,
@@ -49456,11 +49861,13 @@ impl<'a> CompiledPredOp<'a> {
                 target: *v,
                 as_exact_i64: f64_to_exact_i64(*v),
                 as_ts_ns: parse_num_ts(*v),
+                temporal_kind,
             },
             CtColPred::NotEqNum(_, v) => CompiledPredOp::NotEqNum {
                 target: *v,
                 as_exact_i64: f64_to_exact_i64(*v),
                 as_ts_ns: parse_num_ts(*v),
+                temporal_kind,
             },
             CtColPred::NotEq(_, val) => match val {
                 JsonValue::Null => CompiledPredOp::AlwaysFalse,
@@ -49469,6 +49876,7 @@ impl<'a> CompiledPredOp<'a> {
                     target: *f,
                     as_exact_i64: f64_to_exact_i64(*f),
                     as_ts_ns: parse_num_ts(*f),
+                    temporal_kind,
                 },
                 JsonValue::Bool(b) => CompiledPredOp::NotEqBool(*b),
                 JsonValue::String(s) => CompiledPredOp::NotEqStr {
@@ -49476,6 +49884,7 @@ impl<'a> CompiledPredOp<'a> {
                     as_i64: s.parse::<i64>().ok(),
                     as_f64: s.parse::<f64>().ok().filter(|f| !f.is_nan()),
                     as_ts_ns: parse_ts(s),
+                    temporal_kind,
                 },
                 _ => CompiledPredOp::IsNotNull,
             },
@@ -49516,21 +49925,25 @@ impl<'a> CompiledPredOp<'a> {
                 target: *v,
                 i64_min: f64_min_i64_ge(*v),
                 as_ts_ns: parse_num_ts(*v),
+                temporal_kind,
             },
             CtColPred::LteNum(_, v) => CompiledPredOp::LteNum {
                 target: *v,
                 i64_max: f64_max_i64_le(*v),
                 as_ts_ns: parse_num_ts(*v),
+                temporal_kind,
             },
             CtColPred::GtNum(_, v) => CompiledPredOp::GtNum {
                 target: *v,
                 i64_min: f64_min_i64_gt(*v),
                 as_ts_ns: parse_num_ts(*v),
+                temporal_kind,
             },
             CtColPred::LtNum(_, v) => CompiledPredOp::LtNum {
                 target: *v,
                 i64_max: f64_max_i64_lt(*v),
                 as_ts_ns: parse_num_ts(*v),
+                temporal_kind,
             },
             CtColPred::InIntSet(_, set) => {
                 if set.is_empty() {
@@ -49660,7 +50073,10 @@ impl<'a> CompiledPredOp<'a> {
             CompiledPredOp::AlwaysTrue | CompiledPredOp::IsNotNull => true,
             CompiledPredOp::AlwaysFalse => false,
             CompiledPredOp::EqStr {
-                target, as_ts_ns, ..
+                target,
+                as_ts_ns,
+                temporal_kind,
+                ..
             } => {
                 if bytes == target.as_bytes() {
                     return true;
@@ -49668,14 +50084,17 @@ impl<'a> CompiledPredOp<'a> {
                 if let Some(t_ns) = as_ts_ns
                     && !same_simple_utc_ts_format(bytes, target.as_bytes())
                     && let Ok(s) = std::str::from_utf8(bytes)
-                    && let Some(row_ns) = parse_timestamp_str_to_ns(s)
+                    && let Some(row_ns) = temporal_kind.str_to_ns_u64(s)
                 {
                     return row_ns == *t_ns;
                 }
                 false
             }
             CompiledPredOp::NotEqStr {
-                target, as_ts_ns, ..
+                target,
+                as_ts_ns,
+                temporal_kind,
+                ..
             } => {
                 if bytes == target.as_bytes() {
                     return false;
@@ -49683,7 +50102,7 @@ impl<'a> CompiledPredOp<'a> {
                 if let Some(t_ns) = as_ts_ns
                     && !same_simple_utc_ts_format(bytes, target.as_bytes())
                     && let Ok(s) = std::str::from_utf8(bytes)
-                    && let Some(row_ns) = parse_timestamp_str_to_ns(s)
+                    && let Some(row_ns) = temporal_kind.str_to_ns_u64(s)
                 {
                     return row_ns != *t_ns;
                 }
@@ -49692,13 +50111,14 @@ impl<'a> CompiledPredOp<'a> {
             CompiledPredOp::InStrSmall {
                 targets,
                 ts_ns_targets,
+                temporal_kind,
             } => {
                 if targets.iter().any(|t| bytes == t.as_bytes()) {
                     return true;
                 }
                 if let Some(ts_list) = ts_ns_targets
                     && let Ok(s) = std::str::from_utf8(bytes)
-                    && let Some(row_ns) = parse_timestamp_str_to_ns(s)
+                    && let Some(row_ns) = temporal_kind.str_to_ns_u64(s)
                 {
                     return ts_list.contains(&row_ns);
                 }
@@ -49707,6 +50127,7 @@ impl<'a> CompiledPredOp<'a> {
             CompiledPredOp::InStrSet {
                 targets,
                 ts_ns_targets,
+                temporal_kind,
                 ..
             } => {
                 if targets.contains(bytes) {
@@ -49714,7 +50135,7 @@ impl<'a> CompiledPredOp<'a> {
                 }
                 if let Some(ts_set) = ts_ns_targets
                     && let Ok(s) = std::str::from_utf8(bytes)
-                    && let Some(row_ns) = parse_timestamp_str_to_ns(s)
+                    && let Some(row_ns) = temporal_kind.str_to_ns_u64(s)
                 {
                     return ts_set.contains(&row_ns);
                 }
@@ -49723,13 +50144,14 @@ impl<'a> CompiledPredOp<'a> {
             CompiledPredOp::NotInStrSmall {
                 targets,
                 ts_ns_targets,
+                temporal_kind,
             } => {
                 if targets.iter().any(|t| bytes == t.as_bytes()) {
                     return false;
                 }
                 if let Some(ts_list) = ts_ns_targets
                     && let Ok(s) = std::str::from_utf8(bytes)
-                    && let Some(row_ns) = parse_timestamp_str_to_ns(s)
+                    && let Some(row_ns) = temporal_kind.str_to_ns_u64(s)
                 {
                     return !ts_list.contains(&row_ns);
                 }
@@ -49738,6 +50160,7 @@ impl<'a> CompiledPredOp<'a> {
             CompiledPredOp::NotInStrSet {
                 targets,
                 ts_ns_targets,
+                temporal_kind,
                 ..
             } => {
                 if targets.contains(bytes) {
@@ -49745,55 +50168,67 @@ impl<'a> CompiledPredOp<'a> {
                 }
                 if let Some(ts_set) = ts_ns_targets
                     && let Ok(s) = std::str::from_utf8(bytes)
-                    && let Some(row_ns) = parse_timestamp_str_to_ns(s)
+                    && let Some(row_ns) = temporal_kind.str_to_ns_u64(s)
                 {
                     return !ts_set.contains(&row_ns);
                 }
                 true
             }
             CompiledPredOp::GteStr {
-                target, as_ts_ns, ..
+                target,
+                as_ts_ns,
+                temporal_kind,
+                ..
             } => {
                 if let Some(t_ns) = as_ts_ns
                     && !same_simple_utc_ts_format(bytes, target.as_bytes())
                     && let Ok(s) = std::str::from_utf8(bytes)
-                    && let Some(row_ns) = parse_timestamp_str_to_ns(s)
+                    && let Some(row_ns) = temporal_kind.str_to_ns_u64(s)
                 {
                     return row_ns >= *t_ns;
                 }
                 bytes >= target.as_bytes()
             }
             CompiledPredOp::LteStr {
-                target, as_ts_ns, ..
+                target,
+                as_ts_ns,
+                temporal_kind,
+                ..
             } => {
                 if let Some(t_ns) = as_ts_ns
                     && !same_simple_utc_ts_format(bytes, target.as_bytes())
                     && let Ok(s) = std::str::from_utf8(bytes)
-                    && let Some(row_ns) = parse_timestamp_str_to_ns(s)
+                    && let Some(row_ns) = temporal_kind.str_to_ns_u64(s)
                 {
                     return row_ns <= *t_ns;
                 }
                 bytes <= target.as_bytes()
             }
             CompiledPredOp::GtStr {
-                target, as_ts_ns, ..
+                target,
+                as_ts_ns,
+                temporal_kind,
+                ..
             } => {
                 if let Some(t_ns) = as_ts_ns
                     && !same_simple_utc_ts_format(bytes, target.as_bytes())
                     && let Ok(s) = std::str::from_utf8(bytes)
-                    && let Some(row_ns) = parse_timestamp_str_to_ns(s)
+                    && let Some(row_ns) = temporal_kind.str_to_ns_u64(s)
                 {
                     return row_ns > *t_ns;
                 }
                 bytes > target.as_bytes()
             }
             CompiledPredOp::LtStr {
-                target, as_ts_ns, ..
+                target,
+                as_ts_ns,
+                temporal_kind,
+                ..
             } => {
                 if let Some(t_ns) = as_ts_ns
                     && !same_simple_utc_ts_format(bytes, target.as_bytes())
                     && let Ok(s) = std::str::from_utf8(bytes)
-                    && let Some(row_ns) = parse_timestamp_str_to_ns(s)
+                    && let Some(row_ns) = temporal_kind.str_to_ns_u64(s)
                 {
                     return row_ns < *t_ns;
                 }
@@ -49953,10 +50388,16 @@ impl<'a> CompiledPredOp<'a> {
             CompiledPredOp::BitsetInt {
                 bits, min, span, ..
             } => bitset_int_test_span(bits, *min, *span, v),
-            CompiledPredOp::EqNum { as_exact_i64, .. } => as_exact_i64.is_some_and(|ti| v == ti),
-            CompiledPredOp::NotEqNum { as_exact_i64, .. } => {
-                as_exact_i64.is_none_or(|ti| v != ti)
-            }
+            CompiledPredOp::EqNum {
+                as_exact_i64,
+                as_ts_ns: None,
+                ..
+            } => as_exact_i64.is_some_and(|ti| v == ti),
+            CompiledPredOp::NotEqNum {
+                as_exact_i64,
+                as_ts_ns: None,
+                ..
+            } => as_exact_i64.is_none_or(|ti| v != ti),
             CompiledPredOp::NotEqInt(ti) => v != *ti,
             CompiledPredOp::EqStr {
                 as_i64: Some(ti),
@@ -49968,10 +50409,26 @@ impl<'a> CompiledPredOp<'a> {
                 as_ts_ns: None,
                 ..
             } => v != *ti,
-            CompiledPredOp::GteNum { i64_min, .. } => i64_min.is_some_and(|lo| v >= lo),
-            CompiledPredOp::LteNum { i64_max, .. } => i64_max.is_some_and(|hi| v <= hi),
-            CompiledPredOp::GtNum { i64_min, .. } => i64_min.is_some_and(|lo| v >= lo),
-            CompiledPredOp::LtNum { i64_max, .. } => i64_max.is_some_and(|hi| v <= hi),
+            CompiledPredOp::GteNum {
+                i64_min,
+                as_ts_ns: None,
+                ..
+            } => i64_min.is_some_and(|lo| v >= lo),
+            CompiledPredOp::LteNum {
+                i64_max,
+                as_ts_ns: None,
+                ..
+            } => i64_max.is_some_and(|hi| v <= hi),
+            CompiledPredOp::GtNum {
+                i64_min,
+                as_ts_ns: None,
+                ..
+            } => i64_min.is_some_and(|lo| v >= lo),
+            CompiledPredOp::LtNum {
+                i64_max,
+                as_ts_ns: None,
+                ..
+            } => i64_max.is_some_and(|hi| v <= hi),
             CompiledPredOp::NotInJson {
                 int_set: Some(set), ..
             } => !set.contains(&v),
@@ -49992,10 +50449,12 @@ impl<'a> CompiledPredOp<'a> {
                 as_i64,
                 as_f64,
                 as_ts_ns,
+                temporal_kind,
             } => match val {
                 RawScalarRef::Int(v) => {
                     as_i64.is_some_and(|ti| v == ti)
-                        || as_ts_ns.is_some_and(|t_ns| epoch_i64_to_ns(v) == Some(t_ns))
+                        || as_ts_ns
+                            .is_some_and(|t_ns| temporal_kind.i64_to_ns_u64(v) == Some(t_ns))
                 }
                 RawScalarRef::Float(f) => as_f64.is_some_and(|tf| f == tf),
                 RawScalarRef::Bool(b) => (if b { "true" } else { "false" }) == *target,
@@ -50006,14 +50465,25 @@ impl<'a> CompiledPredOp<'a> {
                 as_i64,
                 as_f64,
                 as_ts_ns,
+                temporal_kind,
             } => match val {
                 RawScalarRef::Int(v) => {
-                    if let Some(ti) = as_i64 {
+                    if legacy_ct_temporal_apply() {
+                        if let Some(ti) = as_i64 {
+                            v != *ti
+                        } else if let Some(tf) = as_f64 {
+                            cmp_i64_f64(v, *tf) != Some(Ordering::Equal)
+                        } else if let Some(t_ns) = as_ts_ns {
+                            epoch_i64_to_ns(v) != Some(*t_ns)
+                        } else {
+                            true
+                        }
+                    } else if let Some(t_ns) = as_ts_ns {
+                        temporal_kind.i64_to_ns_u64(v) != Some(*t_ns)
+                    } else if let Some(ti) = as_i64 {
                         v != *ti
                     } else if let Some(tf) = as_f64 {
                         cmp_i64_f64(v, *tf) != Some(Ordering::Equal)
-                    } else if let Some(t_ns) = as_ts_ns {
-                        epoch_i64_to_ns(v) != Some(*t_ns)
                     } else {
                         true
                     }
@@ -50025,13 +50495,16 @@ impl<'a> CompiledPredOp<'a> {
             CompiledPredOp::InStrSmall {
                 targets,
                 ts_ns_targets,
+                temporal_kind,
             } => match val {
                 RawScalarRef::Int(v) => {
                     let mut buf = [0u8; 24];
                     let bytes = format_i64_stack(v, &mut buf);
                     targets.iter().any(|t| t.as_bytes() == bytes)
                         || ts_ns_targets.as_ref().is_some_and(|ts| {
-                            epoch_i64_to_ns(v).is_some_and(|rns| ts.contains(&rns))
+                            temporal_kind
+                                .i64_to_ns_u64(v)
+                                .is_some_and(|rns| ts.contains(&rns))
                         })
                 }
                 RawScalarRef::Float(f) => targets
@@ -50047,13 +50520,16 @@ impl<'a> CompiledPredOp<'a> {
                 targets,
                 raw_targets,
                 ts_ns_targets,
+                temporal_kind,
             } => match val {
                 RawScalarRef::Int(v) => {
                     let mut buf = [0u8; 24];
                     let bytes = format_i64_stack(v, &mut buf);
                     targets.contains(bytes)
                         || ts_ns_targets.as_ref().is_some_and(|ts| {
-                            epoch_i64_to_ns(v).is_some_and(|rns| ts.contains(&rns))
+                            temporal_kind
+                                .i64_to_ns_u64(v)
+                                .is_some_and(|rns| ts.contains(&rns))
                         })
                 }
                 RawScalarRef::Float(f) => raw_targets
@@ -50067,13 +50543,16 @@ impl<'a> CompiledPredOp<'a> {
             CompiledPredOp::NotInStrSmall {
                 targets,
                 ts_ns_targets,
+                temporal_kind,
             } => match val {
                 RawScalarRef::Int(v) => {
                     let mut buf = [0u8; 24];
                     let bytes = format_i64_stack(v, &mut buf);
                     !targets.iter().any(|t| t.as_bytes() == bytes)
                         && ts_ns_targets.as_ref().is_none_or(|ts| {
-                            epoch_i64_to_ns(v).is_none_or(|rns| !ts.contains(&rns))
+                            temporal_kind
+                                .i64_to_ns_u64(v)
+                                .is_none_or(|rns| !ts.contains(&rns))
                         })
                 }
                 RawScalarRef::Float(f) => !targets
@@ -50089,13 +50568,16 @@ impl<'a> CompiledPredOp<'a> {
                 targets,
                 raw_targets,
                 ts_ns_targets,
+                temporal_kind,
             } => match val {
                 RawScalarRef::Int(v) => {
                     let mut buf = [0u8; 24];
                     let bytes = format_i64_stack(v, &mut buf);
                     !targets.contains(bytes)
                         && ts_ns_targets.as_ref().is_none_or(|ts| {
-                            epoch_i64_to_ns(v).is_none_or(|rns| !ts.contains(&rns))
+                            temporal_kind
+                                .i64_to_ns_u64(v)
+                                .is_none_or(|rns| !ts.contains(&rns))
                         })
                 }
                 RawScalarRef::Float(f) => !raw_targets
@@ -50110,12 +50592,19 @@ impl<'a> CompiledPredOp<'a> {
                 as_i64,
                 as_f64,
                 as_ts_ns,
+                temporal_kind,
                 ..
             } => match val {
                 RawScalarRef::Int(v) => {
-                    as_i64.is_some_and(|ti| v >= ti)
-                        || as_ts_ns
-                            .is_some_and(|t_ns| epoch_i64_to_ns(v).is_some_and(|rns| rns >= t_ns))
+                    if legacy_ct_temporal_apply() {
+                        as_i64.is_some_and(|ti| v >= ti)
+                            || as_ts_ns
+                                .is_some_and(|t_ns| epoch_i64_to_ns(v).is_some_and(|rns| rns >= t_ns))
+                    } else if let Some(t_ns) = as_ts_ns {
+                        temporal_kind.i64_to_ns_u64(v).is_some_and(|rns| rns >= *t_ns)
+                    } else {
+                        as_i64.is_some_and(|ti| v >= ti)
+                    }
                 }
                 RawScalarRef::Float(f) => as_f64.is_some_and(|tf| f >= tf),
                 RawScalarRef::Bool(_) => false,
@@ -50125,12 +50614,19 @@ impl<'a> CompiledPredOp<'a> {
                 as_i64,
                 as_f64,
                 as_ts_ns,
+                temporal_kind,
                 ..
             } => match val {
                 RawScalarRef::Int(v) => {
-                    as_i64.is_some_and(|ti| v <= ti)
-                        || as_ts_ns
-                            .is_some_and(|t_ns| epoch_i64_to_ns(v).is_some_and(|rns| rns <= t_ns))
+                    if legacy_ct_temporal_apply() {
+                        as_i64.is_some_and(|ti| v <= ti)
+                            || as_ts_ns
+                                .is_some_and(|t_ns| epoch_i64_to_ns(v).is_some_and(|rns| rns <= t_ns))
+                    } else if let Some(t_ns) = as_ts_ns {
+                        temporal_kind.i64_to_ns_u64(v).is_some_and(|rns| rns <= *t_ns)
+                    } else {
+                        as_i64.is_some_and(|ti| v <= ti)
+                    }
                 }
                 RawScalarRef::Float(f) => as_f64.is_some_and(|tf| f <= tf),
                 RawScalarRef::Bool(_) => false,
@@ -50140,12 +50636,19 @@ impl<'a> CompiledPredOp<'a> {
                 as_i64,
                 as_f64,
                 as_ts_ns,
+                temporal_kind,
                 ..
             } => match val {
                 RawScalarRef::Int(v) => {
-                    as_i64.is_some_and(|ti| v > ti)
-                        || as_ts_ns
-                            .is_some_and(|t_ns| epoch_i64_to_ns(v).is_some_and(|rns| rns > t_ns))
+                    if legacy_ct_temporal_apply() {
+                        as_i64.is_some_and(|ti| v > ti)
+                            || as_ts_ns
+                                .is_some_and(|t_ns| epoch_i64_to_ns(v).is_some_and(|rns| rns > t_ns))
+                    } else if let Some(t_ns) = as_ts_ns {
+                        temporal_kind.i64_to_ns_u64(v).is_some_and(|rns| rns > *t_ns)
+                    } else {
+                        as_i64.is_some_and(|ti| v > ti)
+                    }
                 }
                 RawScalarRef::Float(f) => as_f64.is_some_and(|tf| f > tf),
                 RawScalarRef::Bool(_) => false,
@@ -50155,12 +50658,19 @@ impl<'a> CompiledPredOp<'a> {
                 as_i64,
                 as_f64,
                 as_ts_ns,
+                temporal_kind,
                 ..
             } => match val {
                 RawScalarRef::Int(v) => {
-                    as_i64.is_some_and(|ti| v < ti)
-                        || as_ts_ns
-                            .is_some_and(|t_ns| epoch_i64_to_ns(v).is_some_and(|rns| rns < t_ns))
+                    if legacy_ct_temporal_apply() {
+                        as_i64.is_some_and(|ti| v < ti)
+                            || as_ts_ns
+                                .is_some_and(|t_ns| epoch_i64_to_ns(v).is_some_and(|rns| rns < t_ns))
+                    } else if let Some(t_ns) = as_ts_ns {
+                        temporal_kind.i64_to_ns_u64(v).is_some_and(|rns| rns < *t_ns)
+                    } else {
+                        as_i64.is_some_and(|ti| v < ti)
+                    }
                 }
                 RawScalarRef::Float(f) => as_f64.is_some_and(|tf| f < tf),
                 RawScalarRef::Bool(_) => false,
@@ -50200,17 +50710,37 @@ impl<'a> CompiledPredOp<'a> {
             CompiledPredOp::EqNum {
                 target,
                 as_exact_i64,
-                ..
+                as_ts_ns,
+                temporal_kind,
             } => match val {
-                RawScalarRef::Int(v) => as_exact_i64.is_some_and(|ti| v == ti),
+                RawScalarRef::Int(v) => {
+                    if !legacy_ct_temporal_apply()
+                        && let Some(t_ns) = as_ts_ns
+                        && let Some(rns) = temporal_kind.i64_to_ns_u64(v)
+                    {
+                        rns == *t_ns
+                    } else {
+                        as_exact_i64.is_some_and(|ti| v == ti)
+                    }
+                }
                 _ => val.as_f64().is_some_and(|x| x == *target),
             },
             CompiledPredOp::NotEqNum {
                 target,
                 as_exact_i64,
-                ..
+                as_ts_ns,
+                temporal_kind,
             } => match val {
-                RawScalarRef::Int(v) => as_exact_i64.is_none_or(|ti| v != ti),
+                RawScalarRef::Int(v) => {
+                    if !legacy_ct_temporal_apply()
+                        && let Some(t_ns) = as_ts_ns
+                        && let Some(rns) = temporal_kind.i64_to_ns_u64(v)
+                    {
+                        rns != *t_ns
+                    } else {
+                        as_exact_i64.is_none_or(|ti| v != ti)
+                    }
+                }
                 _ => val.as_f64().is_none_or(|x| x != *target),
             },
             CompiledPredOp::NotEqInt(ti) => match val {
@@ -50281,27 +50811,75 @@ impl<'a> CompiledPredOp<'a> {
                 RawScalarRef::Str(_) => unreachable!(),
             },
             CompiledPredOp::GteNum {
-                target, i64_min, ..
+                target,
+                i64_min,
+                as_ts_ns,
+                temporal_kind,
             } => match val {
-                RawScalarRef::Int(v) => i64_min.is_some_and(|lo| v >= lo),
+                RawScalarRef::Int(v) => {
+                    if !legacy_ct_temporal_apply()
+                        && let Some(t_ns) = as_ts_ns
+                        && let Some(rns) = temporal_kind.i64_to_ns_u64(v)
+                    {
+                        rns >= *t_ns
+                    } else {
+                        i64_min.is_some_and(|lo| v >= lo)
+                    }
+                }
                 _ => val.as_f64().is_some_and(|x| x >= *target),
             },
             CompiledPredOp::LteNum {
-                target, i64_max, ..
+                target,
+                i64_max,
+                as_ts_ns,
+                temporal_kind,
             } => match val {
-                RawScalarRef::Int(v) => i64_max.is_some_and(|hi| v <= hi),
+                RawScalarRef::Int(v) => {
+                    if !legacy_ct_temporal_apply()
+                        && let Some(t_ns) = as_ts_ns
+                        && let Some(rns) = temporal_kind.i64_to_ns_u64(v)
+                    {
+                        rns <= *t_ns
+                    } else {
+                        i64_max.is_some_and(|hi| v <= hi)
+                    }
+                }
                 _ => val.as_f64().is_some_and(|x| x <= *target),
             },
             CompiledPredOp::GtNum {
-                target, i64_min, ..
+                target,
+                i64_min,
+                as_ts_ns,
+                temporal_kind,
             } => match val {
-                RawScalarRef::Int(v) => i64_min.is_some_and(|lo| v >= lo),
+                RawScalarRef::Int(v) => {
+                    if !legacy_ct_temporal_apply()
+                        && let Some(t_ns) = as_ts_ns
+                        && let Some(rns) = temporal_kind.i64_to_ns_u64(v)
+                    {
+                        rns > *t_ns
+                    } else {
+                        i64_min.is_some_and(|lo| v >= lo)
+                    }
+                }
                 _ => val.as_f64().is_some_and(|x| x > *target),
             },
             CompiledPredOp::LtNum {
-                target, i64_max, ..
+                target,
+                i64_max,
+                as_ts_ns,
+                temporal_kind,
             } => match val {
-                RawScalarRef::Int(v) => i64_max.is_some_and(|hi| v <= hi),
+                RawScalarRef::Int(v) => {
+                    if !legacy_ct_temporal_apply()
+                        && let Some(t_ns) = as_ts_ns
+                        && let Some(rns) = temporal_kind.i64_to_ns_u64(v)
+                    {
+                        rns < *t_ns
+                    } else {
+                        i64_max.is_some_and(|hi| v <= hi)
+                    }
+                }
                 _ => val.as_f64().is_some_and(|x| x < *target),
             },
             CompiledPredOp::SemiIntSet(set) => match val {
@@ -50591,18 +51169,18 @@ fn compile_ct_pred_plan<'a>(
                 });
             }
             _ => {
-                let (target, is_temporal) =
+                let (target, temporal_kind) =
                     if let Some(col_idx) = find_schema_col_index(schema, pred.col_name()) {
                         (
                             PredColTarget::Declared(col_idx),
-                            schema.columns[col_idx].col_type.is_temporal(),
+                            CtTemporalKind::from_col_type(&schema.columns[col_idx].col_type),
                         )
                     } else if schema.allow_extra_columns {
-                        (PredColTarget::Extra(pred.col_name()), false)
+                        (PredColTarget::Extra(pred.col_name()), CtTemporalKind::None)
                     } else {
                         return None;
                     };
-                let op = CompiledPredOp::from_pred(pred, is_temporal);
+                let op = CompiledPredOp::from_pred(pred, temporal_kind);
                 if op.is_always_false() {
                     return None;
                 }
@@ -50666,7 +51244,11 @@ fn pgm_key_window_for_plan(plan: &CompiledCtPlan<'_>, target_col_idx: usize) -> 
         }
         for op in &g.ops {
             match op {
-                CompiledPredOp::EqNum { as_exact_i64, .. } => match as_exact_i64 {
+                CompiledPredOp::EqNum {
+                    as_exact_i64,
+                    as_ts_ns: None,
+                    ..
+                } => match as_exact_i64 {
                     Some(v) => {
                         lo = lo.max(*v);
                         hi = hi.min(*v);
@@ -50674,24 +51256,38 @@ fn pgm_key_window_for_plan(plan: &CompiledCtPlan<'_>, target_col_idx: usize) -> 
                     }
                     None => return Some(PgmKeyWindow::Empty),
                 },
-                CompiledPredOp::GteNum { i64_min, .. } | CompiledPredOp::GtNum { i64_min, .. } => {
-                    match i64_min {
-                        Some(m) => {
-                            lo = lo.max(*m);
-                            has_bound = true;
-                        }
-                        None => return Some(PgmKeyWindow::Empty),
-                    }
+                CompiledPredOp::GteNum {
+                    i64_min,
+                    as_ts_ns: None,
+                    ..
                 }
-                CompiledPredOp::LteNum { i64_max, .. } | CompiledPredOp::LtNum { i64_max, .. } => {
-                    match i64_max {
-                        Some(m) => {
-                            hi = hi.min(*m);
-                            has_bound = true;
-                        }
-                        None => return Some(PgmKeyWindow::Empty),
+                | CompiledPredOp::GtNum {
+                    i64_min,
+                    as_ts_ns: None,
+                    ..
+                } => match i64_min {
+                    Some(m) => {
+                        lo = lo.max(*m);
+                        has_bound = true;
                     }
+                    None => return Some(PgmKeyWindow::Empty),
+                },
+                CompiledPredOp::LteNum {
+                    i64_max,
+                    as_ts_ns: None,
+                    ..
                 }
+                | CompiledPredOp::LtNum {
+                    i64_max,
+                    as_ts_ns: None,
+                    ..
+                } => match i64_max {
+                    Some(m) => {
+                        hi = hi.min(*m);
+                        has_bound = true;
+                    }
+                    None => return Some(PgmKeyWindow::Empty),
+                },
                 CompiledPredOp::SemiIntSet(set) => {
                     if set.is_empty() {
                         return Some(PgmKeyWindow::Empty);
@@ -54621,52 +55217,52 @@ fn segment_satisfies_compiled_op_universally(
     let Some(ref zm) = entry.zone_map else {
         return false;
     };
-    let is_temporal = col_def.col_type.is_temporal();
+    let tkind = CtTemporalKind::from_col_type(&col_def.col_type);
     if !(zm.kind() == col_def.col_type.zone_map_kind().unwrap_or(zm.kind())
-        || (zm.kind() == ZoneMapKind::Str && is_temporal))
+        || (zm.kind() == ZoneMapKind::Str && tkind.is_temporal()))
     {
         return false;
     }
     match op {
         CompiledPredOp::GteStr { target, .. } => {
-            zm.satisfies_ct_pred_universally(&CtColPred::GteStr(String::new(), (*target).to_string()), is_temporal)
+            zm.satisfies_ct_pred_universally(&CtColPred::GteStr(String::new(), (*target).to_string()), tkind)
         }
         CompiledPredOp::LteStr { target, .. } => {
-            zm.satisfies_ct_pred_universally(&CtColPred::LteStr(String::new(), (*target).to_string()), is_temporal)
+            zm.satisfies_ct_pred_universally(&CtColPred::LteStr(String::new(), (*target).to_string()), tkind)
         }
         CompiledPredOp::GtStr { target, .. } => {
-            zm.satisfies_ct_pred_universally(&CtColPred::GtStr(String::new(), (*target).to_string()), is_temporal)
+            zm.satisfies_ct_pred_universally(&CtColPred::GtStr(String::new(), (*target).to_string()), tkind)
         }
         CompiledPredOp::LtStr { target, .. } => {
-            zm.satisfies_ct_pred_universally(&CtColPred::LtStr(String::new(), (*target).to_string()), is_temporal)
+            zm.satisfies_ct_pred_universally(&CtColPred::LtStr(String::new(), (*target).to_string()), tkind)
         }
         CompiledPredOp::EqStr { target, .. } => {
-            zm.satisfies_ct_pred_universally(&CtColPred::EqStr(String::new(), (*target).to_string()), is_temporal)
+            zm.satisfies_ct_pred_universally(&CtColPred::EqStr(String::new(), (*target).to_string()), tkind)
         }
         CompiledPredOp::NotEqStr { target, .. } => {
-            zm.satisfies_ct_pred_universally(&CtColPred::NotEqStr(String::new(), (*target).to_string()), is_temporal)
+            zm.satisfies_ct_pred_universally(&CtColPred::NotEqStr(String::new(), (*target).to_string()), tkind)
         }
         CompiledPredOp::GteNum { target, .. } => {
-            zm.satisfies_ct_pred_universally(&CtColPred::GteNum(String::new(), *target), is_temporal)
+            zm.satisfies_ct_pred_universally(&CtColPred::GteNum(String::new(), *target), tkind)
         }
         CompiledPredOp::LteNum { target, .. } => {
-            zm.satisfies_ct_pred_universally(&CtColPred::LteNum(String::new(), *target), is_temporal)
+            zm.satisfies_ct_pred_universally(&CtColPred::LteNum(String::new(), *target), tkind)
         }
         CompiledPredOp::GtNum { target, .. } => {
-            zm.satisfies_ct_pred_universally(&CtColPred::GtNum(String::new(), *target), is_temporal)
+            zm.satisfies_ct_pred_universally(&CtColPred::GtNum(String::new(), *target), tkind)
         }
         CompiledPredOp::LtNum { target, .. } => {
-            zm.satisfies_ct_pred_universally(&CtColPred::LtNum(String::new(), *target), is_temporal)
+            zm.satisfies_ct_pred_universally(&CtColPred::LtNum(String::new(), *target), tkind)
         }
         CompiledPredOp::EqNum { target, .. } => {
-            zm.satisfies_ct_pred_universally(&CtColPred::EqNum(String::new(), *target), is_temporal)
+            zm.satisfies_ct_pred_universally(&CtColPred::EqNum(String::new(), *target), tkind)
         }
         CompiledPredOp::NotEqNum { target, .. } => {
-            zm.satisfies_ct_pred_universally(&CtColPred::NotEqNum(String::new(), *target), is_temporal)
+            zm.satisfies_ct_pred_universally(&CtColPred::NotEqNum(String::new(), *target), tkind)
         }
         CompiledPredOp::NotEqInt(v) => zm.satisfies_ct_pred_universally(
             &CtColPred::NotEq(String::new(), JsonValue::Int(*v)),
-            is_temporal,
+            tkind,
         ),
         _ => false,
     }
@@ -55240,10 +55836,12 @@ fn eval_bound_plan_on_tile<'a>(
                                 }
                                 CompiledPredOp::NotEqNum {
                                     as_exact_i64: Some(t),
+                                    as_ts_ns: None,
                                     ..
                                 } => Some((crate::codec::simd_arch::SimdCmpOp::Neq, *t)),
                                 CompiledPredOp::EqNum {
                                     as_exact_i64: Some(t),
+                                    as_ts_ns: None,
                                     ..
                                 } => Some((crate::codec::simd_arch::SimdCmpOp::Eq, *t)),
                                 CompiledPredOp::EqStr {
@@ -55257,16 +55855,24 @@ fn eval_bound_plan_on_tile<'a>(
                                     ..
                                 } => Some((crate::codec::simd_arch::SimdCmpOp::Neq, *t)),
                                 CompiledPredOp::LtNum {
-                                    i64_max: Some(hi), ..
+                                    i64_max: Some(hi),
+                                    as_ts_ns: None,
+                                    ..
                                 }
                                 | CompiledPredOp::LteNum {
-                                    i64_max: Some(hi), ..
+                                    i64_max: Some(hi),
+                                    as_ts_ns: None,
+                                    ..
                                 } => Some((crate::codec::simd_arch::SimdCmpOp::Le, *hi)),
                                 CompiledPredOp::GteNum {
-                                    i64_min: Some(lo), ..
+                                    i64_min: Some(lo),
+                                    as_ts_ns: None,
+                                    ..
                                 }
                                 | CompiledPredOp::GtNum {
-                                    i64_min: Some(lo), ..
+                                    i64_min: Some(lo),
+                                    as_ts_ns: None,
+                                    ..
                                 } => Some((crate::codec::simd_arch::SimdCmpOp::Ge, *lo)),
                                 _ => None,
                             };
@@ -55471,10 +56077,12 @@ fn eval_bound_plan_on_tile<'a>(
                         }
                         CompiledPredOp::NotEqNum {
                             as_exact_i64: Some(t),
+                            as_ts_ns: None,
                             ..
                         } => Some((crate::codec::simd_arch::SimdCmpOp::Neq, *t)),
                         CompiledPredOp::EqNum {
                             as_exact_i64: Some(t),
+                            as_ts_ns: None,
                             ..
                         } => Some((crate::codec::simd_arch::SimdCmpOp::Eq, *t)),
                         CompiledPredOp::EqStr {
@@ -55488,16 +56096,24 @@ fn eval_bound_plan_on_tile<'a>(
                             ..
                         } => Some((crate::codec::simd_arch::SimdCmpOp::Neq, *t)),
                         CompiledPredOp::LtNum {
-                            i64_max: Some(hi), ..
+                            i64_max: Some(hi),
+                            as_ts_ns: None,
+                            ..
                         }
                         | CompiledPredOp::LteNum {
-                            i64_max: Some(hi), ..
+                            i64_max: Some(hi),
+                            as_ts_ns: None,
+                            ..
                         } => Some((crate::codec::simd_arch::SimdCmpOp::Le, *hi)),
                         CompiledPredOp::GteNum {
-                            i64_min: Some(lo), ..
+                            i64_min: Some(lo),
+                            as_ts_ns: None,
+                            ..
                         }
                         | CompiledPredOp::GtNum {
-                            i64_min: Some(lo), ..
+                            i64_min: Some(lo),
+                            as_ts_ns: None,
+                            ..
                         } => Some((crate::codec::simd_arch::SimdCmpOp::Ge, *lo)),
                         _ => None,
                     }
@@ -55508,19 +56124,27 @@ fn eval_bound_plan_on_tile<'a>(
                     if p.null_bm.is_none() && !g.all_is_not_null && g.ops.len() == 2 {
                         let lo = g.ops.iter().find_map(|op| match op {
                             CompiledPredOp::GteNum {
-                                i64_min: Some(lo), ..
+                                i64_min: Some(lo),
+                                as_ts_ns: None,
+                                ..
                             }
                             | CompiledPredOp::GtNum {
-                                i64_min: Some(lo), ..
+                                i64_min: Some(lo),
+                                as_ts_ns: None,
+                                ..
                             } => Some(*lo),
                             _ => None,
                         });
                         let hi = g.ops.iter().find_map(|op| match op {
                             CompiledPredOp::LteNum {
-                                i64_max: Some(hi), ..
+                                i64_max: Some(hi),
+                                as_ts_ns: None,
+                                ..
                             }
                             | CompiledPredOp::LtNum {
-                                i64_max: Some(hi), ..
+                                i64_max: Some(hi),
+                                as_ts_ns: None,
+                                ..
                             } => Some(*hi),
                             _ => None,
                         });
@@ -58214,6 +58838,7 @@ enum CtGlobalAcc {
         any: bool,
         str_val: Option<String>,
         bool_val: Option<bool>,
+        temporal_kind: CtTemporalKind,
     },
     Max {
         int_val: Option<i64>,
@@ -58221,6 +58846,7 @@ enum CtGlobalAcc {
         any: bool,
         str_val: Option<String>,
         bool_val: Option<bool>,
+        temporal_kind: CtTemporalKind,
     },
 }
 
@@ -58271,6 +58897,7 @@ impl CtGlobalAcc {
                 any: false,
                 str_val: None,
                 bool_val: None,
+                temporal_kind: CtTemporalKind::None,
             },
             CustomFastAgg::MaxCol(_) | CustomFastAgg::MaxExpr(_) => CtGlobalAcc::Max {
                 int_val: None,
@@ -58278,8 +58905,33 @@ impl CtGlobalAcc {
                 any: false,
                 str_val: None,
                 bool_val: None,
+                temporal_kind: CtTemporalKind::None,
             },
         }
+    }
+
+    fn new_for_schema<S: std::hash::BuildHasher>(
+        spec: &CustomFastAgg,
+        schema: &CustomTableSchema,
+        col_idx_by_low: &HashMap<String, usize, S>,
+    ) -> Self {
+        let mut acc = Self::new_for(spec);
+        let col = match spec {
+            CustomFastAgg::MinCol(c) | CustomFastAgg::MaxCol(c) => Some(c.as_str()),
+            _ => None,
+        };
+        if let Some(c) = col
+            && let Some(&ci) = col_idx_by_low.get(&c.to_ascii_lowercase())
+        {
+            let tk = CtTemporalKind::from_col_type_for_apply(&schema.columns[ci].col_type);
+            match &mut acc {
+                CtGlobalAcc::Min { temporal_kind, .. } | CtGlobalAcc::Max { temporal_kind, .. } => {
+                    *temporal_kind = tk;
+                }
+                _ => {}
+            }
+        }
+        acc
     }
 
     #[inline]
@@ -58312,24 +58964,60 @@ impl CtGlobalAcc {
                 *count += 1;
             }
             CtGlobalAcc::Min {
-                int_val, val, any, ..
+                int_val,
+                val,
+                any,
+                temporal_kind,
+                ..
             } => {
                 if *any {
                     let vf = v as f64;
                     if vf < *val {
                         *val = vf;
                     }
+                } else if temporal_kind.is_temporal() {
+                    let replace = match *int_val {
+                        None => true,
+                        Some(cur) => match (
+                            temporal_kind.i64_to_ns_signed(v),
+                            temporal_kind.i64_to_ns_signed(cur),
+                        ) {
+                            (Some(vn), Some(cn)) => vn < cn,
+                            _ => v < cur,
+                        },
+                    };
+                    if replace {
+                        *int_val = Some(v);
+                    }
                 } else {
                     *int_val = Some(int_val.map_or(v, |cur| cur.min(v)));
                 }
             }
             CtGlobalAcc::Max {
-                int_val, val, any, ..
+                int_val,
+                val,
+                any,
+                temporal_kind,
+                ..
             } => {
                 if *any {
                     let vf = v as f64;
                     if vf > *val {
                         *val = vf;
+                    }
+                } else if temporal_kind.is_temporal() {
+                    let replace = match *int_val {
+                        None => true,
+                        Some(cur) => match (
+                            temporal_kind.i64_to_ns_signed(v),
+                            temporal_kind.i64_to_ns_signed(cur),
+                        ) {
+                            (Some(vn), Some(cn)) => vn > cn,
+                            _ => v > cur,
+                        },
+                    };
+                    if replace {
+                        *int_val = Some(v);
                     }
                 } else {
                     *int_val = Some(int_val.map_or(v, |cur| cur.max(v)));
@@ -58460,13 +59148,23 @@ impl CtGlobalAcc {
     #[inline]
     fn add_str_minmax(&mut self, s: &str) {
         match self {
-            CtGlobalAcc::Min { str_val, .. }
-                if str_val.as_deref().is_none_or(|cur| s < cur) =>
+            CtGlobalAcc::Min {
+                str_val,
+                temporal_kind,
+                ..
+            } if str_val
+                .as_deref()
+                .is_none_or(|cur| temporal_kind.cmp_str_bytes(s.as_bytes(), cur.as_bytes()) == Ordering::Less) =>
             {
                 *str_val = Some(s.to_string());
             }
-            CtGlobalAcc::Max { str_val, .. }
-                if str_val.as_deref().is_none_or(|cur| s > cur) =>
+            CtGlobalAcc::Max {
+                str_val,
+                temporal_kind,
+                ..
+            } if str_val
+                .as_deref()
+                .is_none_or(|cur| temporal_kind.cmp_str_bytes(s.as_bytes(), cur.as_bytes()) == Ordering::Greater) =>
             {
                 *str_val = Some(s.to_string());
             }
@@ -58566,6 +59264,7 @@ impl CtGlobalAcc {
                     any: aa,
                     str_val: stra,
                     bool_val: ba,
+                    temporal_kind: tka,
                 },
                 CtGlobalAcc::Min {
                     int_val: ivb,
@@ -58573,8 +59272,11 @@ impl CtGlobalAcc {
                     any: ab,
                     str_val: strb,
                     bool_val: bb,
+                    temporal_kind: tkb,
                 },
             ) => {
+                let tk = if tka.is_temporal() { *tka } else { tkb };
+                *tka = tk;
                 if *aa || ab {
                     if let Some(ia) = iva.take() {
                         let iaf = ia as f64;
@@ -58595,10 +59297,25 @@ impl CtGlobalAcc {
                         *aa = true;
                     }
                 } else if let Some(ib) = ivb {
-                    *iva = Some(iva.map_or(ib, |cur| cur.min(ib)));
+                    if tk.is_temporal() {
+                        let replace = match *iva {
+                            None => true,
+                            Some(cur) => match (tk.i64_to_ns_signed(ib), tk.i64_to_ns_signed(cur)) {
+                                (Some(bn), Some(an)) => bn < an,
+                                _ => ib < cur,
+                            },
+                        };
+                        if replace {
+                            *iva = Some(ib);
+                        }
+                    } else {
+                        *iva = Some(iva.map_or(ib, |cur| cur.min(ib)));
+                    }
                 }
                 if let Some(sb) = strb
-                    && stra.as_deref().is_none_or(|sa| sb.as_str() < sa)
+                    && stra
+                        .as_deref()
+                        .is_none_or(|sa| tk.cmp_str_bytes(sb.as_bytes(), sa.as_bytes()) == Ordering::Less)
                 {
                     *stra = Some(sb);
                 }
@@ -58615,6 +59332,7 @@ impl CtGlobalAcc {
                     any: aa,
                     str_val: stra,
                     bool_val: ba,
+                    temporal_kind: tka,
                 },
                 CtGlobalAcc::Max {
                     int_val: ivb,
@@ -58622,8 +59340,11 @@ impl CtGlobalAcc {
                     any: ab,
                     str_val: strb,
                     bool_val: bb,
+                    temporal_kind: tkb,
                 },
             ) => {
+                let tk = if tka.is_temporal() { *tka } else { tkb };
+                *tka = tk;
                 if *aa || ab {
                     if let Some(ia) = iva.take() {
                         let iaf = ia as f64;
@@ -58644,10 +59365,25 @@ impl CtGlobalAcc {
                         *aa = true;
                     }
                 } else if let Some(ib) = ivb {
-                    *iva = Some(iva.map_or(ib, |cur| cur.max(ib)));
+                    if tk.is_temporal() {
+                        let replace = match *iva {
+                            None => true,
+                            Some(cur) => match (tk.i64_to_ns_signed(ib), tk.i64_to_ns_signed(cur)) {
+                                (Some(bn), Some(an)) => bn > an,
+                                _ => ib > cur,
+                            },
+                        };
+                        if replace {
+                            *iva = Some(ib);
+                        }
+                    } else {
+                        *iva = Some(iva.map_or(ib, |cur| cur.max(ib)));
+                    }
                 }
                 if let Some(sb) = strb
-                    && stra.as_deref().is_none_or(|sa| sb.as_str() > sa)
+                    && stra
+                        .as_deref()
+                        .is_none_or(|sa| tk.cmp_str_bytes(sb.as_bytes(), sa.as_bytes()) == Ordering::Greater)
                 {
                     *stra = Some(sb);
                 }
@@ -58695,16 +59431,50 @@ impl CtGlobalAcc {
                 any,
                 str_val,
                 bool_val,
+                temporal_kind,
+            } => {
+                if *any {
+                    JsonValue::Float(*val)
+                } else if temporal_kind.is_temporal()
+                    && let (Some(iv), Some(s)) = (int_val, str_val)
+                {
+                    match (
+                        temporal_kind.i64_to_ns_signed(*iv),
+                        temporal_kind.str_to_ns_signed(s),
+                    ) {
+                        (Some(in_ns), Some(sn_ns)) if sn_ns < in_ns => JsonValue::String(s.clone()),
+                        _ => JsonValue::Int(*iv),
+                    }
+                } else if let Some(iv) = int_val {
+                    JsonValue::Int(*iv)
+                } else if let Some(b) = bool_val {
+                    JsonValue::Bool(*b)
+                } else if let Some(s) = str_val {
+                    JsonValue::String(s.clone())
+                } else {
+                    JsonValue::Null
+                }
             }
-            | CtGlobalAcc::Max {
+            CtGlobalAcc::Max {
                 int_val,
                 val,
                 any,
                 str_val,
                 bool_val,
+                temporal_kind,
             } => {
                 if *any {
                     JsonValue::Float(*val)
+                } else if temporal_kind.is_temporal()
+                    && let (Some(iv), Some(s)) = (int_val, str_val)
+                {
+                    match (
+                        temporal_kind.i64_to_ns_signed(*iv),
+                        temporal_kind.str_to_ns_signed(s),
+                    ) {
+                        (Some(in_ns), Some(sn_ns)) if sn_ns > in_ns => JsonValue::String(s.clone()),
+                        _ => JsonValue::Int(*iv),
+                    }
                 } else if let Some(iv) = int_val {
                     JsonValue::Int(*iv)
                 } else if let Some(b) = bool_val {
@@ -59340,10 +60110,12 @@ enum BoundAggOp {
     MinCol {
         view_idx: usize,
         dict_ranks: Option<Vec<u32>>,
+        temporal_kind: CtTemporalKind,
     },
     MaxCol {
         view_idx: usize,
         dict_ranks: Option<Vec<u32>>,
+        temporal_kind: CtTemporalKind,
     },
     SumExpr(BoundAggExpr),
     AvgExpr(BoundAggExpr),
@@ -59396,12 +60168,21 @@ enum TileAcc {
 }
 
 fn build_dict_ranks_for_view(view: &CtBlockView<'_>) -> Option<Vec<u32>> {
+    build_dict_ranks_for_view_temporal(view, CtTemporalKind::None)
+}
+
+fn build_dict_ranks_for_view_temporal(
+    view: &CtBlockView<'_>,
+    temporal_kind: CtTemporalKind,
+) -> Option<Vec<u32>> {
     match view {
-        CtBlockView::DictStrFdbp(d) if d.lex_sorted => Some((0..d.dict.len() as u32).collect()),
+        CtBlockView::DictStrFdbp(d) if !temporal_kind.is_temporal() && d.lex_sorted => {
+            Some((0..d.dict.len() as u32).collect())
+        }
         CtBlockView::DictStr(_) | CtBlockView::DictStrFdbp(_) => {
             let dict = view.dict_entries()?;
             let mut order: Vec<usize> = (0..dict.len()).collect();
-            order.sort_unstable_by(|&a, &b| dict[a].cmp(dict[b]));
+            order.sort_unstable_by(|&a, &b| temporal_kind.cmp_str_bytes(dict[a], dict[b]));
             let mut ranks = vec![0u32; dict.len()];
             for (r, &code) in order.iter().enumerate() {
                 ranks[code] = r as u32;
@@ -59641,6 +60422,7 @@ impl TileAcc {
             BoundAggOp::MinCol {
                 view_idx,
                 dict_ranks,
+                temporal_kind,
             } => {
                 let TileAcc::Min {
                     int_val,
@@ -59656,7 +60438,23 @@ impl TileAcc {
                 match &views[*view_idx] {
                     CtBlockView::Int64 { .. } | CtBlockView::Int64Bp128(_) => {
                         if let Some(iv) = views[*view_idx].int_at(row) {
-                            *int_val = Some(int_val.map_or(iv, |cur| cur.min(iv)));
+                            if temporal_kind.is_temporal() {
+                                let replace = match *int_val {
+                                    None => true,
+                                    Some(cur) => match (
+                                        temporal_kind.i64_to_ns_signed(iv),
+                                        temporal_kind.i64_to_ns_signed(cur),
+                                    ) {
+                                        (Some(vn), Some(cn)) => vn < cn,
+                                        _ => iv < cur,
+                                    },
+                                };
+                                if replace {
+                                    *int_val = Some(iv);
+                                }
+                            } else {
+                                *int_val = Some(int_val.map_or(iv, |cur| cur.min(iv)));
+                            }
                         }
                     }
                     CtBlockView::DictStr(_) | CtBlockView::DictStrFdbp(_) => {
@@ -59680,7 +60478,10 @@ impl TileAcc {
                         if let Some(b) = str_cursors[*view_idx].bytes_at(row)? {
                             match str_bytes {
                                 None => *str_bytes = Some(b.to_vec()),
-                                Some(cur) if b < cur.as_slice() => {
+                                Some(cur)
+                                    if temporal_kind.cmp_str_bytes(b, cur.as_slice())
+                                        == Ordering::Less =>
+                                {
                                     cur.clear();
                                     cur.extend_from_slice(b);
                                 }
@@ -59710,6 +60511,7 @@ impl TileAcc {
             BoundAggOp::MaxCol {
                 view_idx,
                 dict_ranks,
+                temporal_kind,
             } => {
                 let TileAcc::Max {
                     int_val,
@@ -59725,7 +60527,23 @@ impl TileAcc {
                 match &views[*view_idx] {
                     CtBlockView::Int64 { .. } | CtBlockView::Int64Bp128(_) => {
                         if let Some(iv) = views[*view_idx].int_at(row) {
-                            *int_val = Some(int_val.map_or(iv, |cur| cur.max(iv)));
+                            if temporal_kind.is_temporal() {
+                                let replace = match *int_val {
+                                    None => true,
+                                    Some(cur) => match (
+                                        temporal_kind.i64_to_ns_signed(iv),
+                                        temporal_kind.i64_to_ns_signed(cur),
+                                    ) {
+                                        (Some(vn), Some(cn)) => vn > cn,
+                                        _ => iv > cur,
+                                    },
+                                };
+                                if replace {
+                                    *int_val = Some(iv);
+                                }
+                            } else {
+                                *int_val = Some(int_val.map_or(iv, |cur| cur.max(iv)));
+                            }
                         }
                     }
                     CtBlockView::DictStr(_) | CtBlockView::DictStrFdbp(_) => {
@@ -59749,7 +60567,10 @@ impl TileAcc {
                         if let Some(b) = str_cursors[*view_idx].bytes_at(row)? {
                             match str_bytes {
                                 None => *str_bytes = Some(b.to_vec()),
-                                Some(cur) if b > cur.as_slice() => {
+                                Some(cur)
+                                    if temporal_kind.cmp_str_bytes(b, cur.as_slice())
+                                        == Ordering::Greater =>
+                                {
                                     cur.clear();
                                     cur.extend_from_slice(b);
                                 }
@@ -60345,12 +61166,17 @@ impl TileAcc {
                 } else {
                     None
                 };
+                let temporal_kind = match op {
+                    BoundAggOp::MinCol { temporal_kind, .. } => *temporal_kind,
+                    _ => CtTemporalKind::None,
+                };
                 CtGlobalAcc::Min {
                     int_val,
                     val,
                     any,
                     str_val,
                     bool_val,
+                    temporal_kind,
                 }
             }
             TileAcc::Max {
@@ -60374,12 +61200,17 @@ impl TileAcc {
                 } else {
                     None
                 };
+                let temporal_kind = match op {
+                    BoundAggOp::MaxCol { temporal_kind, .. } => *temporal_kind,
+                    _ => CtTemporalKind::None,
+                };
                 CtGlobalAcc::Max {
                     int_val,
                     val,
                     any,
                     str_val,
                     bool_val,
+                    temporal_kind,
                 }
             }
         }
@@ -63603,7 +64434,11 @@ where
                                         }
                                     }
                                 }
-                                BoundAggOp::MinCol { view_idx: v, .. } => {
+                                BoundAggOp::MinCol {
+                                    view_idx: v,
+                                    temporal_kind,
+                                    ..
+                                } => {
                                     let ci = v2s_slice[*v] as usize;
                                     if (chunk_valid[ci] & (1u128 << li)) != 0 {
                                         if views[*v].is_int_col() {
@@ -63613,7 +64448,23 @@ where
                                                     ..
                                                 } = accs[ai]
                                             {
-                                                *int_val = Some(int_val.map_or(iv, |cur| cur.min(iv)));
+                                                if temporal_kind.is_temporal() {
+                                                    let replace = match *int_val {
+                                                        None => true,
+                                                        Some(cur) => match (
+                                                            temporal_kind.i64_to_ns_signed(iv),
+                                                            temporal_kind.i64_to_ns_signed(cur),
+                                                        ) {
+                                                            (Some(vn), Some(cn)) => vn < cn,
+                                                            _ => iv < cur,
+                                                        },
+                                                    };
+                                                    if replace {
+                                                        *int_val = Some(iv);
+                                                    }
+                                                } else {
+                                                    *int_val = Some(int_val.map_or(iv, |cur| cur.min(iv)));
+                                                }
                                             }
                                         } else {
                                             let num = chunk_vals[ci][li];
@@ -63631,7 +64482,11 @@ where
                                         }
                                     }
                                 }
-                                BoundAggOp::MaxCol { view_idx: v, .. } => {
+                                BoundAggOp::MaxCol {
+                                    view_idx: v,
+                                    temporal_kind,
+                                    ..
+                                } => {
                                     let ci = v2s_slice[*v] as usize;
                                     if (chunk_valid[ci] & (1u128 << li)) != 0 {
                                         if views[*v].is_int_col() {
@@ -63641,7 +64496,23 @@ where
                                                     ..
                                                 } = accs[ai]
                                             {
-                                                *int_val = Some(int_val.map_or(iv, |cur| cur.max(iv)));
+                                                if temporal_kind.is_temporal() {
+                                                    let replace = match *int_val {
+                                                        None => true,
+                                                        Some(cur) => match (
+                                                            temporal_kind.i64_to_ns_signed(iv),
+                                                            temporal_kind.i64_to_ns_signed(cur),
+                                                        ) {
+                                                            (Some(vn), Some(cn)) => vn > cn,
+                                                            _ => iv > cur,
+                                                        },
+                                                    };
+                                                    if replace {
+                                                        *int_val = Some(iv);
+                                                    }
+                                                } else {
+                                                    *int_val = Some(int_val.map_or(iv, |cur| cur.max(iv)));
+                                                }
                                             }
                                         } else {
                                             let num = chunk_vals[ci][li];
@@ -64292,22 +65163,25 @@ fn execute_segment_ctidx_agg(
         let mut prefetched_blocks: HashMap<u32, Arc<Vec<u8>>> =
             HashMap::with_capacity(prefetch_cids.len());
         let cap_pin = ct_worker_cap_to_pin();
+        let dt_legacy = legacy_ct_temporal_apply();
         let (doc_ids_res, prefetch_res): (Result<Vec<u32>>, Result<()>) =
             std::thread::scope(|scope| {
                 let prefetch_handle = scope.spawn(|| -> Result<()> {
-                    with_ct_worker_cap_pin(cap_pin, || -> Result<()> {
-                        let mut pfile = seg.open_reader()?;
-                        read_ctseg_raw_blocks_selective(
-                            &mut pfile,
-                            seg,
-                            &prefetch_cids,
-                            None,
-                            row_count,
-                            &mut prefetched_blocks,
-                            schema,
-                            key_ring,
-                            block_cache,
-                        )
+                    with_ct_datetime64_legacy(dt_legacy, || {
+                        with_ct_worker_cap_pin(cap_pin, || -> Result<()> {
+                            let mut pfile = seg.open_reader()?;
+                            read_ctseg_raw_blocks_selective(
+                                &mut pfile,
+                                seg,
+                                &prefetch_cids,
+                                None,
+                                row_count,
+                                &mut prefetched_blocks,
+                                schema,
+                                key_ring,
+                                block_cache,
+                            )
+                        })
                     })
                 });
                 let docs = if let Some(ref eff_ranges) = eff_ranges_owned {
@@ -64989,17 +65863,23 @@ fn execute_segment_ctidx_agg(
                 BoundAggOp::AvgCol(col_idx_to_view[&col_idx_by_low[&c.to_ascii_lowercase()]])
             }
             CustomFastAgg::MinCol(c) => {
-                let vidx = col_idx_to_view[&col_idx_by_low[&c.to_ascii_lowercase()]];
+                let ci = col_idx_by_low[&c.to_ascii_lowercase()];
+                let vidx = col_idx_to_view[&ci];
+                let temporal_kind = CtTemporalKind::from_col_type_for_apply(&schema.columns[ci].col_type);
                 BoundAggOp::MinCol {
                     view_idx: vidx,
-                    dict_ranks: build_dict_ranks_for_view(&views[vidx]),
+                    dict_ranks: build_dict_ranks_for_view_temporal(&views[vidx], temporal_kind),
+                    temporal_kind,
                 }
             }
             CustomFastAgg::MaxCol(c) => {
-                let vidx = col_idx_to_view[&col_idx_by_low[&c.to_ascii_lowercase()]];
+                let ci = col_idx_by_low[&c.to_ascii_lowercase()];
+                let vidx = col_idx_to_view[&ci];
+                let temporal_kind = CtTemporalKind::from_col_type_for_apply(&schema.columns[ci].col_type);
                 BoundAggOp::MaxCol {
                     view_idx: vidx,
-                    dict_ranks: build_dict_ranks_for_view(&views[vidx]),
+                    dict_ranks: build_dict_ranks_for_view_temporal(&views[vidx], temporal_kind),
+                    temporal_kind,
                 }
             }
             CustomFastAgg::SumExpr(e) => {
@@ -65820,49 +66700,23 @@ fn execute_segment_vectorized_agg(
                 BoundAggOp::AvgCol(col_idx_to_view[&col_idx_by_low[&c.to_ascii_lowercase()]])
             }
             CustomFastAgg::MinCol(c) => {
-                let vidx = col_idx_to_view[&col_idx_by_low[&c.to_ascii_lowercase()]];
-                let dict_ranks = match &views[vidx] {
-                    CtBlockView::DictStrFdbp(d) if d.lex_sorted => {
-                        Some((0..d.dict.len() as u32).collect())
-                    }
-                    CtBlockView::DictStr(_) | CtBlockView::DictStrFdbp(_) => {
-                        let dict = views[vidx].dict_entries().unwrap();
-                        let mut order: Vec<usize> = (0..dict.len()).collect();
-                        order.sort_unstable_by(|&a, &b| dict[a].cmp(dict[b]));
-                        let mut ranks = vec![0u32; dict.len()];
-                        for (r, &code) in order.iter().enumerate() {
-                            ranks[code] = r as u32;
-                        }
-                        Some(ranks)
-                    }
-                    _ => None,
-                };
+                let ci = col_idx_by_low[&c.to_ascii_lowercase()];
+                let vidx = col_idx_to_view[&ci];
+                let temporal_kind = CtTemporalKind::from_col_type_for_apply(&schema.columns[ci].col_type);
                 BoundAggOp::MinCol {
                     view_idx: vidx,
-                    dict_ranks,
+                    dict_ranks: build_dict_ranks_for_view_temporal(&views[vidx], temporal_kind),
+                    temporal_kind,
                 }
             }
             CustomFastAgg::MaxCol(c) => {
-                let vidx = col_idx_to_view[&col_idx_by_low[&c.to_ascii_lowercase()]];
-                let dict_ranks = match &views[vidx] {
-                    CtBlockView::DictStrFdbp(d) if d.lex_sorted => {
-                        Some((0..d.dict.len() as u32).collect())
-                    }
-                    CtBlockView::DictStr(_) | CtBlockView::DictStrFdbp(_) => {
-                        let dict = views[vidx].dict_entries().unwrap();
-                        let mut order: Vec<usize> = (0..dict.len()).collect();
-                        order.sort_unstable_by(|&a, &b| dict[a].cmp(dict[b]));
-                        let mut ranks = vec![0u32; dict.len()];
-                        for (r, &code) in order.iter().enumerate() {
-                            ranks[code] = r as u32;
-                        }
-                        Some(ranks)
-                    }
-                    _ => None,
-                };
+                let ci = col_idx_by_low[&c.to_ascii_lowercase()];
+                let vidx = col_idx_to_view[&ci];
+                let temporal_kind = CtTemporalKind::from_col_type_for_apply(&schema.columns[ci].col_type);
                 BoundAggOp::MaxCol {
                     view_idx: vidx,
-                    dict_ranks,
+                    dict_ranks: build_dict_ranks_for_view_temporal(&views[vidx], temporal_kind),
+                    temporal_kind,
                 }
             }
             CustomFastAgg::SumExpr(e) => {
@@ -65922,7 +66776,16 @@ fn execute_segment_vectorized_agg(
                 let non_null = seg.cols_by_id.get(&cid).map_or(0, |e| e.non_null_count);
                 non_null > 0 || *dlen == 0
             }
-            BoundAggOp::MinCol { view_idx, .. } | BoundAggOp::MaxCol { view_idx, .. } => {
+            BoundAggOp::MinCol {
+                view_idx,
+                temporal_kind,
+                ..
+            }
+            | BoundAggOp::MaxCol {
+                view_idx,
+                temporal_kind,
+                ..
+            } => {
                 let cid = schema.columns[active_col_indices[*view_idx]].col_id;
                 let ent = seg.cols_by_id.get(&cid);
                 let non_null = ent.map_or(0, |e| e.non_null_count);
@@ -65932,7 +66795,11 @@ fn execute_segment_vectorized_agg(
                 match &views[*view_idx] {
                     CtBlockView::DictStrFdbp(_) | CtBlockView::DictStr(_) => true,
                     CtBlockView::Int64 { .. } | CtBlockView::Int64Bp128(_) => {
-                        matches!(ent.and_then(|e| e.zone_map.as_ref()), Some(ZoneMapRange::Int { .. }))
+                        !temporal_kind.is_temporal()
+                            && matches!(
+                                ent.and_then(|e| e.zone_map.as_ref()),
+                                Some(ZoneMapRange::Int { .. })
+                            )
                     }
                     CtBlockView::Float64 { .. } | CtBlockView::Float64Alp(_) => {
                         matches!(
@@ -65944,7 +66811,8 @@ fn execute_segment_vectorized_agg(
                     | CtBlockView::ChunkedStr(_)
                     | CtBlockView::TiledZstdStr(_)
                     | CtBlockView::Hex32Tiled(_) => {
-                        matches!(ent.and_then(|e| e.zone_map.as_ref()), Some(ZoneMapRange::Str { .. }))
+                        !temporal_kind.is_temporal()
+                            && matches!(ent.and_then(|e| e.zone_map.as_ref()), Some(ZoneMapRange::Str { .. }))
                     }
                     CtBlockView::Bool { .. } => false,
                 }
@@ -65953,7 +66821,9 @@ fn execute_segment_vectorized_agg(
         })
     {
         let eval_o1_minmax = |view_idx: usize, is_max: bool| -> CtGlobalAcc {
-            let cid = schema.columns[active_col_indices[view_idx]].col_id;
+            let col_def = &schema.columns[active_col_indices[view_idx]];
+            let cid = col_def.col_id;
+            let temporal_kind = CtTemporalKind::from_col_type_for_apply(&col_def.col_type);
             let ent = seg.cols_by_id.get(&cid);
             let non_null = ent.map_or(0, |e| e.non_null_count);
             let empty_acc = if is_max {
@@ -65963,6 +66833,7 @@ fn execute_segment_vectorized_agg(
                     any: false,
                     str_val: None,
                     bool_val: None,
+                    temporal_kind,
                 }
             } else {
                 CtGlobalAcc::Min {
@@ -65971,6 +66842,7 @@ fn execute_segment_vectorized_agg(
                     any: false,
                     str_val: None,
                     bool_val: None,
+                    temporal_kind,
                 }
             };
             if non_null == 0 {
@@ -65978,16 +66850,22 @@ fn execute_segment_vectorized_agg(
             }
             let mut acc = empty_acc;
             match &views[view_idx] {
-                CtBlockView::DictStrFdbp(d) if d.lex_sorted && !d.dict.is_empty() => {
+                CtBlockView::DictStrFdbp(d)
+                    if !temporal_kind.is_temporal() && d.lex_sorted && !d.dict.is_empty() =>
+                {
                     let b = if is_max { d.dict[d.dict.len() - 1] } else { d.dict[0] };
                     acc.add_str_minmax(&String::from_utf8_lossy(b));
                 }
                 CtBlockView::DictStr(_) | CtBlockView::DictStrFdbp(_) => {
                     if let Some(dict) = views[view_idx].dict_entries() {
                         let best = if is_max {
-                            dict.iter().copied().max()
+                            dict.iter()
+                                .copied()
+                                .max_by(|a, b| temporal_kind.cmp_str_bytes(a, b))
                         } else {
-                            dict.iter().copied().min()
+                            dict.iter()
+                                .copied()
+                                .min_by(|a, b| temporal_kind.cmp_str_bytes(a, b))
                         };
                         if let Some(b) = best {
                             acc.add_str_minmax(&String::from_utf8_lossy(b));
@@ -71503,13 +72381,13 @@ fn sort_stored_rows_by_order_by(rows: &mut [StoredRow], schema: &CustomTableSche
     if rows.len() < 2 || schema.order_by.is_empty() {
         return;
     }
-    let key_defs: Vec<(String, bool)> = schema
+    let key_defs: Vec<(String, CtTemporalKind)> = schema
         .order_by
         .iter()
         .filter_map(|ob| {
             let ci = find_schema_col_index(schema, ob)?;
             let col = &schema.columns[ci];
-            Some((col.name.clone(), col.col_type.is_temporal()))
+            Some((col.name.clone(), CtTemporalKind::from_col_type(&col.col_type)))
         })
         .collect();
     if key_defs.is_empty() {
@@ -71521,8 +72399,8 @@ fn sort_stored_rows_by_order_by(rows: &mut [StoredRow], schema: &CustomTableSche
         .map(|(i, r)| {
             let ks = key_defs
                 .iter()
-                .map(|(cn, is_t)| {
-                    TopKKey::from_json(r.data.get(cn).unwrap_or(&JsonValue::Null), *is_t)
+                .map(|(cn, tkind)| {
+                    TopKKey::from_json(r.data.get(cn).unwrap_or(&JsonValue::Null), *tkind)
                 })
                 .collect();
             (ks, i)
@@ -72760,17 +73638,23 @@ fn execute_segment_time_bucket_agg(
                 BoundAggOp::AvgCol(col_idx_to_view[&col_idx_by_low[&c.to_ascii_lowercase()]])
             }
             CustomFastAgg::MinCol(c) => {
-                let vidx = col_idx_to_view[&col_idx_by_low[&c.to_ascii_lowercase()]];
+                let ci = col_idx_by_low[&c.to_ascii_lowercase()];
+                let vidx = col_idx_to_view[&ci];
+                let temporal_kind = CtTemporalKind::from_col_type_for_apply(&schema.columns[ci].col_type);
                 BoundAggOp::MinCol {
                     view_idx: vidx,
-                    dict_ranks: build_dict_ranks_for_view(&views[vidx]),
+                    dict_ranks: build_dict_ranks_for_view_temporal(&views[vidx], temporal_kind),
+                    temporal_kind,
                 }
             }
             CustomFastAgg::MaxCol(c) => {
-                let vidx = col_idx_to_view[&col_idx_by_low[&c.to_ascii_lowercase()]];
+                let ci = col_idx_by_low[&c.to_ascii_lowercase()];
+                let vidx = col_idx_to_view[&ci];
+                let temporal_kind = CtTemporalKind::from_col_type_for_apply(&schema.columns[ci].col_type);
                 BoundAggOp::MaxCol {
                     view_idx: vidx,
-                    dict_ranks: build_dict_ranks_for_view(&views[vidx]),
+                    dict_ranks: build_dict_ranks_for_view_temporal(&views[vidx], temporal_kind),
+                    temporal_kind,
                 }
             }
             CustomFastAgg::SumExpr(e) => {
@@ -96818,30 +97702,24 @@ impl TopKKey {
         }
     }
 
-    fn from_raw_opt(opt: Option<RawScalarRef<'_>>, is_temporal: bool) -> Self {
+    fn from_raw_opt(opt: Option<RawScalarRef<'_>>, tkind: CtTemporalKind) -> Self {
         match opt {
             None => TopKKey::Null,
             Some(RawScalarRef::Bool(b)) => TopKKey::Bool(b),
             Some(RawScalarRef::Int(v)) => {
-                if is_temporal
-                    && let Some(ns) = epoch_i64_to_ns(v)
-                {
+                if let Some(ns) = tkind.i64_to_ns_u64(v) {
                     return TopKKey::TsNs(ns);
                 }
                 TopKKey::Int(v)
             }
             Some(RawScalarRef::Float(f)) => {
-                if is_temporal
-                    && let Some(ns) = epoch_f64_to_ns(f)
-                {
+                if let Some(ns) = tkind.f64_to_ns_u64(f) {
                     return TopKKey::TsNs(ns);
                 }
                 TopKKey::Num(f)
             }
             Some(RawScalarRef::Str(s)) => {
-                if is_temporal
-                    && let Some(ns) = parse_timestamp_str_to_ns(s)
-                {
+                if let Some(ns) = tkind.str_to_ns_u64(s) {
                     return TopKKey::TsNs(ns);
                 }
                 TopKKey::Str(s.to_string())
@@ -96849,30 +97727,24 @@ impl TopKKey {
         }
     }
 
-    fn from_json(val: &JsonValue, is_temporal: bool) -> Self {
+    fn from_json(val: &JsonValue, tkind: CtTemporalKind) -> Self {
         match val {
             JsonValue::Null => TopKKey::Null,
             JsonValue::Bool(b) => TopKKey::Bool(*b),
             JsonValue::Int(v) => {
-                if is_temporal
-                    && let Some(ns) = epoch_i64_to_ns(*v)
-                {
+                if let Some(ns) = tkind.i64_to_ns_u64(*v) {
                     return TopKKey::TsNs(ns);
                 }
                 TopKKey::Int(*v)
             }
             JsonValue::Float(f) => {
-                if is_temporal
-                    && let Some(ns) = epoch_f64_to_ns(*f)
-                {
+                if let Some(ns) = tkind.f64_to_ns_u64(*f) {
                     return TopKKey::TsNs(ns);
                 }
                 TopKKey::Num(*f)
             }
             JsonValue::String(s) => {
-                if is_temporal
-                    && let Some(ns) = parse_timestamp_str_to_ns(s)
-                {
+                if let Some(ns) = tkind.str_to_ns_u64(s) {
                     return TopKKey::TsNs(ns);
                 }
                 TopKKey::Str(s.clone())
@@ -96881,12 +97753,13 @@ impl TopKKey {
         }
     }
 
-    fn from_zone_map_bound(zm: &ZoneMapRange, desc: bool, is_temporal: bool) -> Option<Self> {
+    fn from_zone_map_bound(zm: &ZoneMapRange, desc: bool, tkind: CtTemporalKind) -> Option<Self> {
+        let is_temporal = tkind.is_temporal();
         match zm {
             ZoneMapRange::Int { min, max } => {
                 let v = if desc { *max } else { *min };
                 if is_temporal {
-                    let (lo, hi) = temporal_int_ns_bounds(*min, *max)?;
+                    let (lo, hi) = temporal_int_ns_bounds_for_kind(*min, *max, tkind)?;
                     Some(TopKKey::TsNs(if desc { hi } else { lo }))
                 } else {
                     Some(TopKKey::Int(v))
@@ -96895,7 +97768,7 @@ impl TopKKey {
             ZoneMapRange::UInt { min, max } => {
                 let v = if desc { *max } else { *min };
                 if is_temporal {
-                    let (lo, hi) = temporal_uint_ns_bounds(*min, *max)?;
+                    let (lo, hi) = temporal_uint_ns_bounds_for_kind(*min, *max, tkind)?;
                     Some(TopKKey::TsNs(if desc { hi } else { lo }))
                 } else if v <= i64::MAX as u64 {
                     Some(TopKKey::Int(v as i64))
@@ -96909,8 +97782,8 @@ impl TopKKey {
                     if !min.is_finite() || !max.is_finite() || *min < 0.0 || *max < *min {
                         return None;
                     }
-                    let lo = epoch_f64_to_ns(*min)?;
-                    let hi = epoch_f64_to_ns(*max)?;
+                    let lo = tkind.f64_to_ns_u64(*min)?;
+                    let hi = tkind.f64_to_ns_u64(*max)?;
                     if lo > hi {
                         return None;
                     }
@@ -98142,6 +99015,7 @@ fn try_threshold_first_int_prefilter(
     if row_count == 0
         || limit == 0
         || limit > 1024
+        || order_is_temporal
         || !seg.text_indexes.is_empty()
         || plan.has_extra()
         || !is_declared_int_or_datetime(&ord_def.col_type)
@@ -115271,6 +116145,337 @@ mod scan_perf_tests {
                 }
             }
         }
+        drop(store);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn temporal_zone_map_bounds_preserve_legacy_and_canonical_segments() {
+        let ns_1990: i64 = 631_152_000_000_000_000;
+        let ns_2026: i64 = 1_767_225_600_000_000_000;
+        let pred_1990 = CtColPred::EqStr("d".into(), "1990-01-01 00:00:00".into());
+        let pred_2026 = CtColPred::EqStr("d".into(), "2026-01-01 00:00:00".into());
+        let pred_2025 = CtColPred::EqStr("d".into(), "2025-01-01 00:00:00".into());
+
+        // Pre-upgrade mixed blocks band-scaled integers into `>= 1e16` ns at precisions 0..=8,
+        // so high-range `ZoneMapRange::Int` bounds are conservatively untrusted (`None`) at
+        // direct / level-2 reads and never false-prune. For `p=9`, ticks are already nanoseconds
+        // so `>= 1e16` bounds safely prune non-overlapping segments.
+        for p in 0u8..=8 {
+            let ct = CustomColType::DateTime64(p);
+            let tk = CtTemporalKind::from_col_type(&ct);
+            let zm_2026 = ZoneMapRange::Int {
+                min: ns_2026,
+                max: ns_2026,
+            };
+            assert!(
+                temporal_int_ns_bounds_for_kind(ns_2026, ns_2026, tk).is_none(),
+                "DateTime64({p}) high-range zone map must stay untrusted without canonical tag"
+            );
+            assert!(
+                zm_2026.may_match_ct_pred(&pred_2026, tk),
+                "DateTime64({p}) canonical ns 2026 must match 2026"
+            );
+            assert!(
+                zm_2026.may_match_ct_pred(&pred_2025, tk),
+                "DateTime64({p}) untrusted high-range zone map must never false-prune"
+            );
+            let zm_1990 = ZoneMapRange::Int {
+                min: ns_1990,
+                max: ns_1990,
+            };
+            assert!(
+                zm_1990.may_match_ct_pred(&pred_1990, tk),
+                "DateTime64({p}) canonical ns 1990 must match 1990"
+            );
+        }
+
+        // Raw-tick zone maps below the band boundary retain exact-precision pruning on {0, 3, 6}
+        // and stay conservative on {1, 2, 4, 5, 7, 8} (never false-prune).
+        for p in 0u8..=8 {
+            let ct = CustomColType::DateTime64(p);
+            let tk = CtTemporalKind::from_col_type(&ct);
+            let div = 10_i64.pow(u32::from(9 - p));
+            let raw_1990 = ns_1990 / div;
+            let raw_2026 = ns_2026 / div;
+            let zm_raw_2026 = ZoneMapRange::Int {
+                min: raw_2026,
+                max: raw_2026,
+            };
+            assert!(
+                ZoneMapRange::Int {
+                    min: raw_1990,
+                    max: raw_1990,
+                }
+                .may_match_ct_pred(&pred_1990, tk),
+                "raw-int DateTime64({p}) 1990 must match 1990"
+            );
+            assert!(
+                zm_raw_2026.may_match_ct_pred(&pred_2026, tk),
+                "raw-int DateTime64({p}) 2026 must match 2026"
+            );
+            if matches!(p, 0 | 3 | 6) {
+                assert!(
+                    !zm_raw_2026.may_match_ct_pred(&pred_2025, tk),
+                    "raw-int DateTime64({p}) below band boundary must prune 2025"
+                );
+            } else {
+                assert!(
+                    temporal_int_ns_bounds_for_kind(raw_2026, raw_2026, tk).is_none(),
+                    "DateTime64({p}) raw-int zone map must stay conservative"
+                );
+            }
+        }
+
+        // Legacy mixed int+string segments (min in raw ticks, max in ns) must fall back to
+        // conservative None (never false-prune).
+        for p in 0u8..=8 {
+            let ct = CustomColType::DateTime64(p);
+            let tk = CtTemporalKind::from_col_type(&ct);
+            let div = 10_i64.pow(u32::from(9 - p));
+            let mixed_zm = ZoneMapRange::Int {
+                min: ns_2026 / div,
+                max: ns_2026,
+            };
+            assert!(
+                mixed_zm.may_match_ct_pred(&pred_2026, tk),
+                "legacy mixed int+string DateTime64({p}) must not false-prune"
+            );
+            assert!(
+                TopKKey::from_zone_map_bound(&mixed_zm, false, tk).is_none(),
+                "TopKKey zone-map bound on mixed DateTime64({p}) must be None"
+            );
+        }
+    }
+
+    #[test]
+    fn all_int_zone_maps_stay_raw_for_rollback_and_level1_compat() {
+        use crate::cluster::apply_level::{
+            ApplyLevelScope, LEVEL_DATETIME64_DML_INSTANT_COMPARE,
+        };
+        let dir = tdir("all_int_zm_raw_rollback");
+        let store = CustomTableStore::open(&dir).unwrap();
+        let schema = CustomTableSchema::new(
+            "raw_p25",
+            vec![
+                CustomColDef::new("id", CustomColType::UInt32),
+                CustomColDef::new("d2", CustomColType::DateTime64(2)),
+                CustomColDef::new("d5", CustomColType::DateTime64(5)),
+            ],
+            CustomTableEngine::MergeTree,
+            vec!["id".into()],
+        );
+        store.create_table(schema, false).unwrap();
+
+        let mut r1 = CustomRow::new();
+        r1.insert("id".into(), JsonValue::Int(1));
+        r1.insert("d2".into(), JsonValue::Int(176_722_560_000));
+        r1.insert("d5".into(), JsonValue::Int(176_722_560_000_000));
+        store.insert_rows("raw_p25", vec![r1]).unwrap();
+        store.flush_table("raw_p25").unwrap();
+
+        {
+            let tables = store.tables.read().unwrap();
+            let state = tables.get("raw_p25").unwrap();
+            let seg = &state.segments[0];
+            assert_eq!(
+                seg.cols_by_id.get(&state.schema.columns[1].col_id).unwrap().zone_map,
+                Some(ZoneMapRange::Int {
+                    min: 176_722_560_000,
+                    max: 176_722_560_000,
+                }),
+                "all-int DateTime64(2) zone map must stay raw ticks for rollback/level-1 compatibility"
+            );
+            assert_eq!(
+                seg.cols_by_id.get(&state.schema.columns[2].col_id).unwrap().zone_map,
+                Some(ZoneMapRange::Int {
+                    min: 176_722_560_000_000,
+                    max: 176_722_560_000_000,
+                }),
+                "all-int DateTime64(5) zone map must stay raw ticks for rollback/level-1 compatibility"
+            );
+        }
+
+        // Under level-1 apply, band-decoded instant of 176_722_560_000 / 176_722_560_000_000
+        // (`1.7672256e17` ns = 1975-08-08 09:36:00 UTC) must match row 1 without zone-map pruning.
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 71, || {
+            let _level = ApplyLevelScope::enter(LEVEL_DATETIME64_DML_INSTANT_COMPARE - 1);
+            for col in ["d2", "d5"] {
+                let rows = store
+                    .read_rows_filtered(
+                        "raw_p25",
+                        &[CtColPred::EqStr(col.into(), "1975-08-08 09:36:00".into())],
+                        None,
+                        None,
+                    )
+                    .unwrap();
+                let ids: Vec<i64> = rows
+                    .iter()
+                    .filter_map(|r| r.get("id").and_then(JsonValue::as_i64))
+                    .collect();
+                assert_eq!(ids, vec![1], "level-1 band-decoded query on {col} must find row 1");
+            }
+        });
+
+        drop(store);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_mixed_zone_map_p3_and_p9_never_false_prunes_flushed_rows() {
+        let dir = tdir("legacy_mixed_zm_p3_p9");
+        let store = CustomTableStore::open(&dir).unwrap();
+        let schema = CustomTableSchema::new(
+            "legacy_p39",
+            vec![
+                CustomColDef::new("id", CustomColType::UInt32),
+                CustomColDef::new("d3", CustomColType::DateTime64(3)),
+                CustomColDef::new("d9", CustomColType::DateTime64(9)),
+            ],
+            CustomTableEngine::MergeTree,
+            vec!["id".into()],
+        );
+        store.create_table(schema, false).unwrap();
+
+        let mut r1 = CustomRow::new();
+        r1.insert("id".into(), JsonValue::Int(1));
+        r1.insert("d3".into(), JsonValue::Int(5_000_000_000));
+        r1.insert("d9".into(), JsonValue::Int(1_767_225_600_000));
+        let mut r2 = CustomRow::new();
+        r2.insert("id".into(), JsonValue::Int(2));
+        r2.insert("d3".into(), JsonValue::String("2026-01-01 00:00:00".into()));
+        r2.insert("d9".into(), JsonValue::String("2026-01-01 00:00:00".into()));
+        store.insert_rows("legacy_p39", vec![r1, r2]).unwrap();
+        store.flush_table("legacy_p39").unwrap();
+
+        // Inject band-scaled zone maps that match pre-upgrade mixed blocks:
+        // d3: 5_000_000_000 band-scaled as seconds -> 5e18 ns (exact decode is 5e15 ns = 1970).
+        // d9: 1_767_225_600_000 band-scaled as ms -> 1.767e18 ns (exact decode is 1.767e12 ns = 1970).
+        {
+            let mut tables = store.tables.write().unwrap();
+            let state = tables.get_mut("legacy_p39").unwrap();
+            let d3_cid = state.schema.columns[1].col_id;
+            let d9_cid = state.schema.columns[2].col_id;
+            let seg = &mut state.segments[0];
+            seg.cols_by_id.get_mut(&d3_cid).unwrap().zone_map = Some(ZoneMapRange::Int {
+                min: 1_767_225_600_000_000_000,
+                max: 5_000_000_000_000_000_000,
+            });
+            seg.cols_by_id.get_mut(&d9_cid).unwrap().zone_map = Some(ZoneMapRange::Int {
+                min: 1_767_225_600_000_000_000,
+                max: 1_767_225_600_000_000_000,
+            });
+        }
+
+        for col in ["d3", "d9"] {
+            let rows = store
+                .read_rows_filtered(
+                    "legacy_p39",
+                    &[CtColPred::LtStr(col.into(), "2000-01-01 00:00:00".into())],
+                    None,
+                    None,
+                )
+                .unwrap();
+            let ids: Vec<i64> = rows
+                .iter()
+                .filter_map(|r| r.get("id").and_then(JsonValue::as_i64))
+                .collect();
+            assert_eq!(
+                ids,
+                vec![1],
+                "band-scaled mixed zone map on {col} must never prune exact-precision row 1"
+            );
+        }
+
+        drop(store);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn datetime64_p7_p8_nanos_roundtrip_and_ticks_coexist() {
+        let tk7 = CtTemporalKind::DateTimePrec(7);
+        let tk8 = CtTemporalKind::DateTimePrec(8);
+
+        // Raw ticks for 1990 and 2026 stay tick-scaled.
+        assert_eq!(tk7.i64_to_ns_signed(6_311_520_000_000_000), Some(631_152_000_000_000_000));
+        assert_eq!(tk7.i64_to_ns_signed(17_672_256_000_000_000), Some(1_767_225_600_000_000_000));
+        assert_eq!(tk8.i64_to_ns_signed(63_115_200_000_000_000), Some(631_152_000_000_000_000));
+        assert_eq!(tk8.i64_to_ns_signed(176_722_560_000_000_000), Some(1_767_225_600_000_000_000));
+
+        // Raw Unix nanoseconds written by Native TCP / toDateTime64 / pre-upgrade releases
+        // above the year-2103 tick cap remain exact nanoseconds.
+        assert_eq!(tk7.i64_to_ns_signed(44_582_400_000_000_000), Some(44_582_400_000_000_000));
+        assert_eq!(tk8.i64_to_ns_signed(631_152_000_000_000_000), Some(631_152_000_000_000_000));
+        assert_eq!(tk7.i64_to_ns_u64_exact(44_582_400_000_000_000), Some(44_582_400_000_000_000));
+        assert_eq!(tk8.i64_to_ns_u64_exact(631_152_000_000_000_000), Some(631_152_000_000_000_000));
+    }
+
+    #[test]
+    fn legacy_mixed_zone_map_p2_and_p5_never_false_prunes_flushed_rows() {
+        // Simulate a pre-upgrade mixed-block `.ctseg` whose zone map was written by the older
+        // magnitude-band scaler (`DateTime64(2)` epoch 176722560000 -> 1.767e17 >= 1e17, and
+        // `DateTime64(5)` epoch 176722560000000 -> 1.767e17 >= 1e17), then query after upgrade.
+        let dir = tdir("legacy_mixed_zm_p2_p5");
+        let store = CustomTableStore::open(&dir).unwrap();
+        let schema = CustomTableSchema::new(
+            "legacy_p25",
+            vec![
+                CustomColDef::new("id", CustomColType::UInt32),
+                CustomColDef::new("d2", CustomColType::DateTime64(2)),
+                CustomColDef::new("d5", CustomColType::DateTime64(5)),
+            ],
+            CustomTableEngine::MergeTree,
+            vec!["id".into()],
+        );
+        store.create_table(schema, false).unwrap();
+
+        let mut r1 = CustomRow::new();
+        r1.insert("id".into(), JsonValue::Int(1));
+        r1.insert("d2".into(), JsonValue::Int(176_722_560_000));
+        r1.insert("d5".into(), JsonValue::Int(176_722_560_000_000));
+        let mut r2 = CustomRow::new();
+        r2.insert("id".into(), JsonValue::Int(2));
+        r2.insert("d2".into(), JsonValue::String("1975-08-08 00:00:00".into()));
+        r2.insert("d5".into(), JsonValue::String("1975-08-08 00:00:00".into()));
+        store.insert_rows("legacy_p25", vec![r1, r2]).unwrap();
+        store.flush_table("legacy_p25").unwrap();
+
+        // Inject the exact pre-upgrade magnitude-band mixed-block zone map (>= 1e17, < 2026 ns)
+        // into the flushed segment's metadata for both `d2` and `d5`.
+        let shifted_zm = ZoneMapRange::Int {
+            min: 176_688_000_000_000_000,
+            max: 176_722_560_000_000_000,
+        };
+        {
+            let mut tables = store.tables.write().unwrap();
+            let state = tables.get_mut("legacy_p25").unwrap();
+            let d2_cid = state.schema.columns[1].col_id;
+            let d5_cid = state.schema.columns[2].col_id;
+            let seg = &mut state.segments[0];
+            seg.cols_by_id.get_mut(&d2_cid).unwrap().zone_map = Some(shifted_zm.clone());
+            seg.cols_by_id.get_mut(&d5_cid).unwrap().zone_map = Some(shifted_zm);
+        }
+
+        for col in ["d2", "d5"] {
+            let rows = store
+                .read_rows_filtered(
+                    "legacy_p25",
+                    &[CtColPred::EqStr(col.into(), "2026-01-01 00:00:00".into())],
+                    None,
+                    None,
+                )
+                .unwrap();
+            let ids: Vec<i64> = rows
+                .iter()
+                .filter_map(|r| r.get("id").and_then(JsonValue::as_i64))
+                .collect();
+            assert_eq!(
+                ids,
+                vec![1],
+                "pre-upgrade shifted zone map on {col} must never prune matching 2026 row"
+            );
+        }
+
         drop(store);
         let _ = fs::remove_dir_all(&dir);
     }

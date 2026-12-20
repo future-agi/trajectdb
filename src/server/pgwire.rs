@@ -473,9 +473,14 @@ impl From<u32> for PgResultType {
 impl PgResultType {
     fn from_cast(ty: &str) -> Self {
         let oid = pg_cast_type_to_oid(ty);
+        // Carry Decimal display scale only; temporal casts may yield either UTC nanoseconds
+        // (string/typed-column inputs) or raw epoch integers (untyped integer inputs), so leave
+        // `scale = None` and let `parse_pg_timestamp_to_pg_micros_with_prec` decode by magnitude.
         let scale = if oid == OID_NUMERIC {
             crate::storage::custom_tables::CustomColType::parse_type(ty)
-                .ok().as_ref().and_then(numeric_column_scale)
+                .ok()
+                .as_ref()
+                .and_then(numeric_column_scale)
         } else {
             None
         };
@@ -487,6 +492,8 @@ fn numeric_column_scale(ty: &crate::storage::custom_tables::CustomColType) -> Op
     use crate::storage::custom_tables::CustomColType;
     match ty {
         CustomColType::Decimal { scale, .. } => Some(*scale),
+        CustomColType::DateTime(_) => Some(0),
+        CustomColType::DateTime64(p) | CustomColType::DateTime64Tz(p, _) => Some((*p).min(9)),
         CustomColType::Nullable(inner) | CustomColType::LowCardinality(inner) => numeric_column_scale(inner),
         _ => None,
     }
@@ -1991,7 +1998,24 @@ fn infer_pg_param_oids_from_sql(db: &TrajectDb, sql: &str, role: Option<&str>, o
     }
     let access = PgCatalogAccess::resolve(db, role);
     let mut cols = HashMap::new();
-    for tbl in from_join_table_tokens(&tokens) {
+    let mut target_tables = from_join_table_tokens(&tokens);
+    // Also capture the target table for `UPDATE [ONLY] <table> ...` and
+    // `ALTER TABLE [IF EXISTS] <table> (DELETE|UPDATE) WHERE ...` so DML parameter
+    // OID inference resolves declared column types (e.g. `DateTime64` -> `TIMESTAMPTZ`).
+    if kw(0, "UPDATE") {
+        let idx = if kw(1, "ONLY") { 2 } else { 1 };
+        let t = tok(idx);
+        if !t.is_empty() && t != "(" && t != "__LIT__" {
+            target_tables.push(t.to_ascii_lowercase());
+        }
+    } else if kw(0, "ALTER") && kw(1, "TABLE") {
+        let idx = if kw(2, "IF") && kw(3, "EXISTS") { 4 } else { 2 };
+        let t = tok(idx);
+        if !t.is_empty() && t != "(" && t != "__LIT__" {
+            target_tables.push(t.to_ascii_lowercase());
+        }
+    }
+    for tbl in target_tables {
         if let Some(schema) = resolve_table_pg_columns(db, &tbl, &access) {
             for (name, ty) in schema {
                 let oid = ty.oid;
@@ -2290,6 +2314,24 @@ fn format_pg_timestamp_micros(pg_micros: i64) -> String {
     }
 }
 
+fn format_pg_timestamp_text(pg_micros: i64, with_tz: bool) -> String {
+    let unix_micros = pg_micros.saturating_add(PG_EPOCH_UNIX_MICROS);
+    let unix_secs = unix_micros.div_euclid(1_000_000);
+    let rem_micros = unix_micros.rem_euclid(1_000_000);
+    let unix_days = unix_secs.div_euclid(86_400);
+    let sod = unix_secs.rem_euclid(86_400);
+    let (y, m, d) = unix_days_to_civil(unix_days);
+    let hh = sod / 3600;
+    let mm = (sod % 3600) / 60;
+    let ss = sod % 60;
+    let tz = if with_tz { "+00" } else { "" };
+    if rem_micros == 0 {
+        format!("{y:04}-{m:02}-{d:02} {hh:02}:{mm:02}:{ss:02}{tz}")
+    } else {
+        format!("{y:04}-{m:02}-{d:02} {hh:02}:{mm:02}:{ss:02}.{rem_micros:06}{tz}")
+    }
+}
+
 fn parse_pg_date_to_pg_days(v: &JsonValue) -> Option<i32> {
     match v {
         JsonValue::String(s) => {
@@ -2324,22 +2366,35 @@ fn parse_pg_date_to_pg_days(v: &JsonValue) -> Option<i32> {
 }
 
 fn parse_pg_timestamp_to_pg_micros(v: &JsonValue) -> Option<i64> {
+    parse_pg_timestamp_to_pg_micros_with_prec(v, None)
+}
+
+fn parse_pg_timestamp_to_pg_micros_with_prec(v: &JsonValue, prec: Option<u8>) -> Option<i64> {
     match v {
         JsonValue::Int(n) => {
-            let abs_n = n.unsigned_abs();
-            let unix_micros = if abs_n >= 1_000_000_000_000_000 {
-                n.div_euclid(1_000)
-            } else if abs_n >= 1_000_000_000_000 {
-                *n
-            } else if abs_n >= 10_000_000_000 {
-                n.saturating_mul(1_000)
+            let unix_micros = if let Some(p) = prec {
+                let ns = crate::storage::custom_tables::CtTemporalKind::DateTimePrec(p.min(9))
+                    .i64_to_ns_signed(*n)?;
+                ns.div_euclid(1_000)
             } else {
-                n.saturating_mul(1_000_000)
+                let abs_n = n.unsigned_abs();
+                if abs_n >= 10_000_000_000_000_000 {
+                    n.div_euclid(1_000)
+                } else if abs_n >= 10_000_000_000_000 {
+                    *n
+                } else if abs_n >= 10_000_000_000 {
+                    n.saturating_mul(1_000)
+                } else {
+                    n.saturating_mul(1_000_000)
+                }
             };
             Some(unix_micros.saturating_sub(PG_EPOCH_UNIX_MICROS))
         }
         JsonValue::String(s) => {
             let t = s.trim();
+            if let Ok(i) = t.parse::<i64>() {
+                return parse_pg_timestamp_to_pg_micros_with_prec(&JsonValue::Int(i), prec);
+            }
             if t.len() == 10 && t.is_ascii() {
                 let pg_days = parse_pg_date_to_pg_days(v)?;
                 return Some((pg_days as i64).saturating_mul(86_400_000_000));
@@ -9745,29 +9800,130 @@ fn find_outer_select_offset(sql: &str) -> Option<usize> {
     find_top_level_sql_keyword(sql, "SELECT")
 }
 
+fn merge_conditional_pg_types(
+    iter: impl Iterator<Item = Option<PgResultType>>,
+) -> Option<PgResultType> {
+    let mut first_non_none: Option<PgResultType> = None;
+    let mut ts_oid: Option<u32> = None;
+    let mut ts_scale: Option<Option<u8>> = None;
+    let mut ts_heterogeneous = false;
+    let mut ts_has_unscaled = false;
+    for opt in iter {
+        let Some(ty) = opt else {
+            continue;
+        };
+        if first_non_none.is_none() {
+            first_non_none = Some(ty);
+        }
+        if matches!(ty.oid, OID_TIMESTAMP | OID_TIMESTAMPTZ) {
+            if ts_oid.is_none() || ty.oid == OID_TIMESTAMPTZ {
+                ts_oid = Some(ty.oid);
+            }
+            if ty.scale.is_none() {
+                ts_has_unscaled = true;
+            }
+            match ts_scale {
+                None => ts_scale = Some(ty.scale),
+                Some(prev) if prev != ty.scale => ts_heterogeneous = true,
+                Some(_) => {}
+            }
+        }
+    }
+    if let Some(oid) = ts_oid {
+        let scale = if ts_has_unscaled {
+            None
+        } else if ts_heterogeneous {
+            Some(9)
+        } else {
+            ts_scale.flatten()
+        };
+        return Some(PgResultType { oid, scale });
+    }
+    first_non_none
+}
+
+fn lookup_pg_column_type(
+    name: &str,
+    columns: &HashMap<String, PgResultType>,
+    qual_columns: &HashMap<String, PgResultType>,
+) -> Option<PgResultType> {
+    if let Some((q, c)) = name.rsplit_once('.') {
+        let ql = q.trim().trim_matches('"').to_ascii_lowercase();
+        let cl = c.trim().trim_matches('"').to_ascii_lowercase();
+        if let Some(ty) = qual_columns.get(&format!("{ql}.{cl}")).copied() {
+            return Some(ty);
+        }
+    }
+    columns.get(&normalize_catalog_ident(name)).copied()
+}
+
 /// Resolve computed projection types without executing the SELECT. In particular,
 /// aggregate aliases carry the type of the argument, not the spelling of the alias.
-fn projected_pg_type(expr: &crate::query::ast::Expr, columns: &HashMap<String, PgResultType>) -> Option<PgResultType> {
+fn projected_pg_type(
+    expr: &crate::query::ast::Expr,
+    columns: &HashMap<String, PgResultType>,
+    qual_columns: &HashMap<String, PgResultType>,
+) -> Option<PgResultType> {
     use crate::query::ast::{BinOp, Expr, Literal};
     match expr {
-        Expr::Column(name) => columns.get(&normalize_catalog_ident(name)).copied(),
-        Expr::Cast { target_type, .. } => Some(PgResultType::from_cast(target_type)),
+        Expr::Column(name) => lookup_pg_column_type(name, columns, qual_columns),
+        Expr::Cast {
+            expr: inner,
+            target_type,
+        } => {
+            let mut ty = PgResultType::from_cast(target_type);
+            // `eval_cast_value` always returns UTC nanoseconds for non-numeric string literals
+            // and temporal column/expression inputs, including values near the epoch (< 1e15 ns).
+            if matches!(ty.oid, OID_TIMESTAMP | OID_TIMESTAMPTZ)
+                && (matches!(inner.as_ref(), Expr::Literal(Literal::Str(s)) if s.trim().parse::<i64>().is_err())
+                    || projected_pg_type(inner, columns, qual_columns).is_some_and(|it| {
+                        matches!(it.oid, OID_TIMESTAMP | OID_TIMESTAMPTZ | OID_DATE)
+                    }))
+            {
+                ty.scale = Some(9);
+            }
+            Some(ty)
+        }
         Expr::Literal(Literal::Int(_)) | Expr::CountDistinct(_) => Some(OID_INT8.into()),
         Expr::Literal(Literal::Float(_)) => Some(OID_FLOAT8.into()),
         Expr::Literal(Literal::Bool(_)) => Some(OID_BOOL.into()),
-        Expr::UnaryNeg(value) => projected_pg_type(value, columns),
+        Expr::UnaryNeg(value) => projected_pg_type(value, columns, qual_columns),
         Expr::Function { name, args } => match name.as_str() {
-            "MIN" | "MAX" | "ANY" | "COALESCE" | "ARGMIN" | "ARGMAX" =>
-                projected_pg_type(args.first()?, columns),
+            "MIN" | "MAX" | "ANY" | "ARGMIN" | "ARGMAX" => {
+                projected_pg_type(args.first()?, columns, qual_columns)
+            }
+            "COALESCE" | "IFNULL" => merge_conditional_pg_types(
+                args.iter()
+                    .map(|a| projected_pg_type(a, columns, qual_columns)),
+            ),
+            "IF" if args.len() >= 3 => merge_conditional_pg_types(
+                [&args[1], &args[2]]
+                    .into_iter()
+                    .map(|a| projected_pg_type(a, columns, qual_columns)),
+            ),
             "COUNT" | "COUNTIF" | "COUNT_IF" => Some(OID_INT8.into()),
             "AVG" | "ROUND" | "ABS" | "SQRT" => Some(OID_FLOAT8.into()),
             _ => None,
         },
+        Expr::Case {
+            branches,
+            else_expr,
+            ..
+        } => merge_conditional_pg_types(
+            branches
+                .iter()
+                .map(|(_, e)| projected_pg_type(e, columns, qual_columns))
+                .chain(std::iter::once(
+                    else_expr
+                        .as_deref()
+                        .and_then(|e| projected_pg_type(e, columns, qual_columns)),
+                )),
+        ),
         Expr::Binary { op, left, right } => Some(match op {
             BinOp::Div => OID_FLOAT8,
             BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Mod => {
-                let lhs = projected_pg_type(left, columns)?;
-                let rhs = projected_pg_type(right, columns)?;
+                let lhs = projected_pg_type(left, columns, qual_columns)?;
+                let rhs = projected_pg_type(right, columns, qual_columns)?;
                 if matches!(lhs.oid, OID_INT2 | OID_INT4 | OID_INT8)
                     && matches!(rhs.oid, OID_INT2 | OID_INT4 | OID_INT8)
                 {
@@ -10038,12 +10194,52 @@ fn describe_statement_columns(
         return Some((vec!["result".into()], vec![OID_TEXT.into()]));
     }
 
-    use crate::query::ast::{SelectItem, Statement};
+    use crate::query::ast::{SelectItem, Statement, TableRef};
     // Whether the outer SELECT joins tables.
     let mut has_join = false;
-    let (projections, mut join_star) = match crate::query::parser::parse_query(trimmed) {
+    let mut qual_col_oid_map: HashMap<String, PgResultType> = HashMap::new();
+    let register_select_qual_cols =
+        |select: &crate::query::ast::SelectStmt, out: &mut HashMap<String, PgResultType>| {
+            let mut register_one = |tref: &TableRef, raw: Option<&str>, alias: Option<&str>| {
+                let tbl_name = match tref {
+                    TableRef::MaterializedView(name) => {
+                        raw.filter(|s| !s.is_empty()).unwrap_or(name.as_str())
+                    }
+                    _ => return,
+                };
+                let Some(tcols) = resolve_table_pg_columns(db, tbl_name, &catalog_access) else {
+                    return;
+                };
+                let bare_tbl = tbl_name.rsplit('.').next().unwrap_or(tbl_name);
+                let mut quals = Vec::with_capacity(3);
+                if let Some(a) = alias.filter(|a| !a.is_empty()) {
+                    quals.push(a.to_ascii_lowercase());
+                }
+                quals.push(bare_tbl.to_ascii_lowercase());
+                let full_low = tbl_name.to_ascii_lowercase();
+                if full_low != bare_tbl.to_ascii_lowercase() {
+                    quals.push(full_low);
+                }
+                for (cname, ty) in tcols {
+                    let cl = cname.to_ascii_lowercase();
+                    for q in &quals {
+                        out.insert(format!("{q}.{cl}"), ty);
+                    }
+                }
+            };
+            register_one(
+                &select.from,
+                select.from_raw_name.as_deref(),
+                select.from_alias.as_deref(),
+            );
+            for jc in &select.joins {
+                register_one(&jc.table, jc.table_raw_name.as_deref(), jc.alias.as_deref());
+            }
+        };
+    let (mut projections, mut join_star) = match crate::query::parser::parse_query(trimmed) {
         Ok(Statement::Select(select)) => {
             has_join = !select.joins.is_empty();
+            register_select_qual_cols(&select, &mut qual_col_oid_map);
             let join_star = if expand_join_star {
                 describe_join_star_columns(db, &select, &catalog_access)
             } else {
@@ -10057,13 +10253,19 @@ fn describe_statement_columns(
         let it = item.trim();
         it == "*" || it.ends_with(".*")
     });
-    if join_star.is_none() && has_star {
+    if (join_star.is_none() && has_star) || qual_col_oid_map.is_empty() || projections.is_empty() {
         if let Some(select) = parse_select_with_null_params(trimmed) {
             has_join |= !select.joins.is_empty();
-            if expand_join_star {
+            if qual_col_oid_map.is_empty() {
+                register_select_qual_cols(&select, &mut qual_col_oid_map);
+            }
+            if expand_join_star && join_star.is_none() && has_star {
                 join_star = describe_join_star_columns(db, &select, &catalog_access);
             }
-        } else if count_sql_placeholders(trimmed).is_ok_and(|count| count > 0) {
+            if projections.is_empty() {
+                projections = select.projections;
+            }
+        } else if has_star && count_sql_placeholders(trimmed).is_ok_and(|count| count > 0) {
             // The statement has placeholders and parses with neither substitution, so the
             // joins are read from its text. The name check below then still applies.
             has_join |= sql_text_joins_tables(trimmed);
@@ -10219,12 +10421,21 @@ fn describe_statement_columns(
         };
 
         let projected = match projections.get(index) {
-            Some(SelectItem::Expr { expr, .. }) => projected_pg_type(expr, &col_oid_map),
+            Some(SelectItem::Expr { expr, .. }) => {
+                projected_pg_type(expr, &col_oid_map, &qual_col_oid_map)
+            }
             _ => None,
         };
-        let final_type = cast_opt.map(PgResultType::from_cast).or(projected)
-            .or_else(|| col_oid_map.get(&normalize_catalog_ident(expr_clean)).copied())
-            .unwrap_or_else(|| inferred_oid.into());
+        let final_type = match (cast_opt.map(PgResultType::from_cast), projected) {
+            (Some(mut ct), Some(pt)) if ct.oid == pt.oid && ct.scale.is_none() => {
+                ct.scale = pt.scale;
+                ct
+            }
+            (Some(ct), _) => ct,
+            (None, Some(pt)) => pt,
+            (None, None) => lookup_pg_column_type(expr_clean, &col_oid_map, &qual_col_oid_map)
+                .unwrap_or_else(|| inferred_oid.into()),
+        };
         let final_name = alias_opt.unwrap_or(default_name);
         out_cols.push(final_name);
         out_oids.push(final_type);
@@ -10795,6 +11006,14 @@ fn send_data_row(
             other if fmt == 1 && oid == OID_NUMERIC && ty.scale.is_some() => {
                 encode_pg_numeric_cell(&mut b, other, ty.scale)?;
             }
+            other if fmt == 1 && matches!(oid, OID_TIMESTAMP | OID_TIMESTAMPTZ) => {
+                if let Some(micros) = parse_pg_timestamp_to_pg_micros_with_prec(other, ty.scale) {
+                    b.extend_from_slice(&8i32.to_be_bytes());
+                    b.extend_from_slice(&micros.to_be_bytes());
+                } else {
+                    encode_pg_binary_cell(&mut b, oid, other)?;
+                }
+            }
             other if fmt == 1 => encode_pg_binary_cell(&mut b, oid, other)?,
             JsonValue::Array(values) if is_pg_array_oid(oid) => {
                 let items = values.iter().map(|v| match v {
@@ -10806,6 +11025,13 @@ fn send_data_row(
                 let text = format!("{{{}}}", items.join(","));
                 b.extend_from_slice(&(text.len() as i32).to_be_bytes());
                 b.extend_from_slice(text.as_bytes());
+            }
+            JsonValue::Int(_) if matches!(oid, OID_TIMESTAMP | OID_TIMESTAMPTZ) => {
+                let s = parse_pg_timestamp_to_pg_micros_with_prec(v, ty.scale)
+                    .map(|m| format_pg_timestamp_text(m, false))
+                    .unwrap_or_else(|| format_text_cell(v));
+                b.extend_from_slice(&(s.len() as i32).to_be_bytes());
+                b.extend_from_slice(s.as_bytes());
             }
             other => {
                 let s = format_text_cell(other);

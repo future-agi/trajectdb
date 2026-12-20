@@ -5998,7 +5998,7 @@ fn execute_audited_http_query_with_filter(
         db.query_stateless_as_role_with_cache(sql, principal.resolved_role.as_deref(), !want_tdbr)
     };
     match query_res {
-        Ok(res) => {
+        Ok(mut res) => {
             if want_tdbr
                 && res.text_output.is_none()
                 && let Ok(frame) = crate::cluster::coordinator::encode_tdbr(
@@ -6015,6 +6015,7 @@ fn execute_audited_http_query_with_filter(
                     frame,
                 );
             }
+            normalize_custom_table_datetime_int_cells(db, sql, active_db, &mut res);
             HttpResponse::json(200, res.to_json().to_canonical_string())
         }
         Err(e) => query_error_response(&e),
@@ -8583,6 +8584,269 @@ pub(crate) fn precheck_clickhouse_http_insert_target(
     Ok(())
 }
 
+fn normalize_custom_table_datetime_int_cells(
+    db: &TrajectDb,
+    sql: &str,
+    active_db: Option<&str>,
+    res: &mut crate::query::executor::QueryResult,
+) {
+    use crate::query::ast::{Expr, SelectItem, Statement, TableRef};
+    use crate::storage::custom_tables::{CtTemporalKind, CustomColType, CustomTableSchema};
+    use std::collections::{HashMap, HashSet};
+
+    if res.rows.is_empty()
+        || res.columns.is_empty()
+        || !res
+            .rows
+            .iter()
+            .any(|r| r.iter().any(|v| matches!(v, JsonValue::Int(_))))
+    {
+        return;
+    }
+    let Ok(Statement::Select(stmt)) = crate::query::parser::parse_query(sql) else {
+        return;
+    };
+    if !stmt.set_ops.is_empty() {
+        return;
+    }
+    let cte_names: HashSet<String> = stmt
+        .ctes
+        .iter()
+        .map(|c| c.name.to_ascii_lowercase())
+        .collect();
+
+    let lookup_schema = |tref: &TableRef, raw_name: Option<&str>| -> Option<(String, CustomTableSchema)> {
+        let TableRef::MaterializedView(bare) = tref else {
+            return None;
+        };
+        let table_name = raw_name.filter(|s| !s.is_empty()).unwrap_or(bare.as_str());
+        if cte_names.contains(&table_name.to_ascii_lowercase()) {
+            return None;
+        }
+        let schema = db
+            .custom_tables()
+            .describe_table(table_name)
+            .ok()
+            .or_else(|| {
+                let db_pfx = active_db?;
+                if table_name.contains('.') {
+                    return None;
+                }
+                db.custom_tables()
+                    .describe_table(&format!("{db_pfx}.{table_name}"))
+                    .ok()
+            })?;
+        Some((table_name.to_string(), schema))
+    };
+
+    // Map `{qualifier}.{col}` -> `Option<CustomColType>` (Some only for DateTime/DateTime64)
+    // and `{col}` -> `Option<CustomColType>` (Some only when every joined source defining `{col}`
+    // agrees on the same DateTime/DateTime64 precision).
+    let mut qual_cols: HashMap<String, Option<CustomColType>> = HashMap::new();
+    let mut bare_cols: HashMap<String, Option<CustomColType>> = HashMap::new();
+    let mut has_any_dt = false;
+    let mut has_non_custom_source = false;
+
+    let mut register_source = |tref: &TableRef, raw_name: Option<&str>, alias: Option<&str>| -> Option<CustomTableSchema> {
+        let Some((table_name, schema)) = lookup_schema(tref, raw_name) else {
+            has_non_custom_source = true;
+            return None;
+        };
+        let bare_tbl = table_name.rsplit('.').next().unwrap_or(&table_name);
+        let mut quals = Vec::with_capacity(3);
+        if let Some(a) = alias.filter(|a| !a.is_empty()) {
+            quals.push(a.to_ascii_lowercase());
+        }
+        quals.push(bare_tbl.to_ascii_lowercase());
+        let full_low = table_name.to_ascii_lowercase();
+        if full_low != bare_tbl.to_ascii_lowercase() {
+            quals.push(full_low);
+        }
+        for c in &schema.columns {
+            let col_low = c.name.to_ascii_lowercase();
+            let dt_opt = matches!(
+                CtTemporalKind::from_col_type(&c.col_type),
+                CtTemporalKind::DateTimePrec(_)
+            )
+            .then(|| c.col_type.clone());
+            if dt_opt.is_some() {
+                has_any_dt = true;
+            }
+            for q in &quals {
+                qual_cols.insert(format!("{q}.{col_low}"), dt_opt.clone());
+            }
+            match bare_cols.entry(col_low) {
+                std::collections::hash_map::Entry::Vacant(e) => {
+                    e.insert(dt_opt);
+                }
+                std::collections::hash_map::Entry::Occupied(mut e) => {
+                    let same = match (e.get(), &dt_opt) {
+                        (Some(prev), Some(cur)) => {
+                            CtTemporalKind::from_col_type(prev)
+                                == CtTemporalKind::from_col_type(cur)
+                        }
+                        _ => false,
+                    };
+                    if !same {
+                        e.insert(None);
+                    }
+                }
+            }
+        }
+        Some(schema)
+    };
+
+    let from_schema = register_source(
+        &stmt.from,
+        stmt.from_raw_name.as_deref(),
+        stmt.from_alias.as_deref(),
+    );
+    for jc in &stmt.joins {
+        let _ = register_source(&jc.table, jc.table_raw_name.as_deref(), jc.alias.as_deref());
+    }
+    if !has_any_dt {
+        return;
+    }
+    let allow_bare = !has_non_custom_source;
+
+    fn lookup_col(
+        col: &str,
+        qual_cols: &HashMap<String, Option<CustomColType>>,
+        bare_cols: &HashMap<String, Option<CustomColType>>,
+        allow_bare: bool,
+    ) -> Option<CustomColType> {
+        if let Some((q, c)) = col.rsplit_once('.') {
+            let ql = q.trim().trim_matches('"').to_ascii_lowercase();
+            let cl = c.trim().trim_matches('"').to_ascii_lowercase();
+            return qual_cols.get(&format!("{ql}.{cl}")).cloned().flatten();
+        }
+        if allow_bare {
+            let cl = col.trim().trim_matches('"').to_ascii_lowercase();
+            return bare_cols.get(&cl).cloned().flatten();
+        }
+        None
+    }
+
+    fn expr_dt_col(
+        expr: &Expr,
+        qual_cols: &HashMap<String, Option<CustomColType>>,
+        bare_cols: &HashMap<String, Option<CustomColType>>,
+        allow_bare: bool,
+        in_conditional: bool,
+    ) -> Option<CustomColType> {
+        fn merge_branches(
+            mut iter: impl Iterator<Item = Option<CustomColType>>,
+        ) -> Option<CustomColType> {
+            let mut chosen: Option<CustomColType> = None;
+            for opt in &mut iter {
+                let Some(ct) = opt else { continue };
+                match &chosen {
+                    None => chosen = Some(ct),
+                    Some(prev)
+                        if CtTemporalKind::from_col_type(prev)
+                            != CtTemporalKind::from_col_type(&ct) =>
+                    {
+                        // Executor normalizes heterogeneous temporal conditional branches
+                        // to canonical UTC nanoseconds (`DateTime64(9)`).
+                        return Some(CustomColType::DateTime64(9));
+                    }
+                    _ => {}
+                }
+            }
+            chosen
+        }
+        match expr {
+            Expr::Column(c) => lookup_col(c, qual_cols, bare_cols, allow_bare),
+            Expr::Cast { target_type, .. } if in_conditional => {
+                let up = target_type.trim().to_ascii_uppercase();
+                (up.starts_with("DATETIME") || up.starts_with("TIMESTAMP"))
+                    .then_some(CustomColType::DateTime64(9))
+            }
+            Expr::Function { name, args }
+                if matches!(
+                    name.as_str(),
+                    "MIN" | "MAX" | "MINORNULL" | "MAXORNULL" | "MINIF" | "MIN_IF" | "MAXIF"
+                        | "MAX_IF" | "ANY" | "ANYHEAVY" | "ANYLAST" | "ANY_LAST"
+                ) =>
+            {
+                args.first()
+                    .and_then(|a| expr_dt_col(a, qual_cols, bare_cols, allow_bare, in_conditional))
+            }
+            Expr::Function { name, args } if matches!(name.as_str(), "COALESCE" | "IFNULL") => {
+                merge_branches(
+                    args.iter()
+                        .map(|a| expr_dt_col(a, qual_cols, bare_cols, allow_bare, true)),
+                )
+            }
+            Expr::Function { name, args } if name == "IF" && args.len() >= 3 => merge_branches(
+                [&args[1], &args[2]]
+                    .into_iter()
+                    .map(|a| expr_dt_col(a, qual_cols, bare_cols, allow_bare, true)),
+            ),
+            Expr::Case {
+                branches,
+                else_expr,
+                ..
+            } => merge_branches(
+                branches
+                    .iter()
+                    .map(|(_, e)| expr_dt_col(e, qual_cols, bare_cols, allow_bare, true))
+                    .chain(std::iter::once(else_expr.as_deref().and_then(|e| {
+                        expr_dt_col(e, qual_cols, bare_cols, allow_bare, true)
+                    }))),
+            ),
+            _ => None,
+        }
+    }
+
+    let mut col_types: Vec<Option<CustomColType>> = Vec::with_capacity(res.columns.len());
+    if !stmt.joins.is_empty()
+        && stmt.projections.len() == 1
+        && matches!(stmt.projections[0], SelectItem::Wildcard)
+    {
+        for col_name in &res.columns {
+            col_types.push(lookup_col(col_name, &qual_cols, &bare_cols, allow_bare));
+        }
+    } else {
+        for item in &stmt.projections {
+            match item {
+                SelectItem::Wildcard => {
+                    if stmt.joins.is_empty()
+                        && let Some(schema) = &from_schema
+                    {
+                        for c in &schema.columns {
+                            col_types.push(
+                                bare_cols
+                                    .get(&c.name.to_ascii_lowercase())
+                                    .cloned()
+                                    .flatten(),
+                            );
+                        }
+                    } else {
+                        return;
+                    }
+                }
+                SelectItem::Expr { expr, .. } => {
+                    col_types.push(expr_dt_col(expr, &qual_cols, &bare_cols, allow_bare, false));
+                }
+            }
+        }
+    }
+    if col_types.len() != res.columns.len() || !col_types.iter().any(Option::is_some) {
+        return;
+    }
+    for row in &mut res.rows {
+        for (cell, ct_opt) in row.iter_mut().zip(&col_types) {
+            if let Some(ct) = ct_opt
+                && let Some(formatted) =
+                    crate::server::clickhouse_tcp::ch_datetime_text_cell(cell, ct)
+            {
+                *cell = JsonValue::String(formatted);
+            }
+        }
+    }
+}
+
 fn format_ch_http_json_cell(v: &JsonValue, col_type: Option<&str>) -> JsonValue {
     if let Some(date) =
         col_type.and_then(|t| crate::server::clickhouse_tcp::ch_date_text_cell(v, t))
@@ -9908,6 +10172,10 @@ fn handle_clickhouse_http(
         }
     };
 
+    let mut res = res;
+    if canon_fmt != "Native" {
+        normalize_custom_table_datetime_int_cells(db, &sql, Some(&active_db), &mut res);
+    }
     let row_count = res.rows.len();
     let ch_col_types = resolve_clickhouse_col_types(db, &res, Some(&sql));
     let resp = match canon_fmt {

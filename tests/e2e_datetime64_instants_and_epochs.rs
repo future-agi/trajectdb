@@ -1,0 +1,1688 @@
+//! End-to-end integration tests for custom-table `DateTime` / `DateTime64` instant
+//! comparisons (`WHERE`, `SELECT`, `BETWEEN`, `IN`, `ORDER BY`, `min`, `max`),
+//! column-name independence, PGwire naive/tz-aware datetime parameter binding, and
+//! unified integer epoch normalization across `DateTime`, `DateTime64(3)`,
+//! `DateTime64(6)`, and `DateTime64(9)` on HTTP, REST, and PGwire (memtable + flushed).
+
+use std::io::{Read, Write};
+use std::net::TcpStream;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+use trajectdb::codec::json::JsonValue;
+use trajectdb::engine::{DbConfig, TrajectDb};
+use trajectdb::server::http::spawn_server;
+use trajectdb::server::pgwire::{spawn_pgwire_server_with_config, PgWireConfig};
+
+static TEST_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+const PG_EPOCH_UNIX_SECS: i64 = 946_684_800;
+const OID_TIMESTAMP: u32 = 1114;
+const OID_TIMESTAMPTZ: u32 = 1184;
+
+struct DirGuard(PathBuf);
+impl Drop for DirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn temp_dir(prefix: &str) -> PathBuf {
+    let n = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let dir = std::env::temp_dir().join(format!("trajectdb_dt64_{prefix}_{pid}_{n}"));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn send_http(addr: &str, path: &str, content_type: Option<&str>, body: &str) -> (u16, String) {
+    let mut s = TcpStream::connect(addr).expect("connect http");
+    s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    s.set_write_timeout(Some(Duration::from_secs(10))).unwrap();
+    let mut req = format!(
+        "POST {path} HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\nConnection: close\r\n",
+        body.len()
+    );
+    if let Some(ct) = content_type {
+        req.push_str(&format!("Content-Type: {ct}\r\n"));
+    }
+    req.push_str("\r\n");
+    req.push_str(body);
+    s.write_all(req.as_bytes()).unwrap();
+    s.flush().unwrap();
+
+    let mut raw = String::new();
+    s.read_to_string(&mut raw).unwrap();
+    let (head, resp_body) = raw.split_once("\r\n\r\n").unwrap_or((raw.as_str(), ""));
+    let status = head
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|c| c.parse::<u16>().ok())
+        .unwrap_or(0);
+    let chunked = head
+        .lines()
+        .any(|l| l.to_ascii_lowercase().replace(' ', "") == "transfer-encoding:chunked");
+    if !chunked {
+        return (status, resp_body.to_string());
+    }
+    let mut out = String::new();
+    let mut rest = resp_body;
+    while let Some((size_line, tail)) = rest.split_once("\r\n") {
+        let size = usize::from_str_radix(size_line.trim(), 16).unwrap_or(0);
+        if size == 0 {
+            break;
+        }
+        out.push_str(tail.get(..size).unwrap_or(tail));
+        rest = tail.get(size + 2..).unwrap_or("");
+    }
+    (status, out)
+}
+
+fn ch_http_json_rows(addr: &str, sql: &str) -> Vec<Vec<JsonValue>> {
+    let q = format!("{sql} FORMAT JSONCompact");
+    let (status, body) = send_http(addr, "/", None, &q);
+    assert_eq!(status, 200, "ClickHouse HTTP `{sql}` failed: {body}");
+    let parsed = trajectdb::codec::json::parse(&body)
+        .unwrap_or_else(|e| panic!("invalid JSONCompact for `{sql}`: {e}: {body}"));
+    parsed
+        .get("data")
+        .and_then(|v| match v {
+            JsonValue::Array(arr) => Some(
+                arr.iter()
+                    .map(|row| match row {
+                        JsonValue::Array(cells) => cells.clone(),
+                        other => panic!("expected row array, got {other:?}"),
+                    })
+                    .collect(),
+            ),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("missing data array for `{sql}`: {body}"))
+}
+
+fn rest_query_rows(addr: &str, sql: &str) -> Vec<Vec<JsonValue>> {
+    let escaped = sql.replace('\\', "\\\\").replace('"', "\\\"");
+    let payload = format!(r#"{{"query":"{escaped}"}}"#);
+    let (status, body) = send_http(addr, "/api/v1/query", Some("application/json"), &payload);
+    assert_eq!(status, 200, "REST `/api/v1/query` `{sql}` failed: {body}");
+    let parsed = trajectdb::codec::json::parse(&body)
+        .unwrap_or_else(|e| panic!("invalid REST JSON for `{sql}`: {e}: {body}"));
+    let cols: Vec<String> = parsed
+        .get("columns")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|c| c.as_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default();
+    parsed
+        .get("rows")
+        .and_then(|v| match v {
+            JsonValue::Array(arr) => Some(
+                arr.iter()
+                    .map(|row| match row {
+                        JsonValue::Array(cells) => cells.clone(),
+                        JsonValue::Object(map) => cols
+                            .iter()
+                            .map(|c| map.get(c).cloned().unwrap_or(JsonValue::Null))
+                            .collect(),
+                        other => panic!("expected row array or object, got {other:?}"),
+                    })
+                    .collect(),
+            ),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("missing rows array for `{sql}`: {body}"))
+}
+
+fn extract_i64_col0(rows: &[Vec<JsonValue>]) -> Vec<i64> {
+    rows.iter()
+        .map(|r| {
+            r[0].as_i64()
+                .or_else(|| r[0].as_str().and_then(|s| s.parse::<i64>().ok()))
+                .unwrap_or_else(|| panic!("expected integer in col 0, got {:?}", r[0]))
+        })
+        .collect()
+}
+
+fn pg_write_msg(stream: &mut TcpStream, tag: u8, body: &[u8]) {
+    let len = (body.len() + 4) as u32;
+    stream.write_all(&[tag]).unwrap();
+    stream.write_all(&len.to_be_bytes()).unwrap();
+    stream.write_all(body).unwrap();
+}
+
+fn pg_read_msg(stream: &mut TcpStream) -> (u8, Vec<u8>) {
+    let mut hdr = [0u8; 5];
+    stream.read_exact(&mut hdr).unwrap();
+    let tag = hdr[0];
+    let len = u32::from_be_bytes(hdr[1..5].try_into().unwrap()) as usize;
+    let mut body = vec![0u8; len.saturating_sub(4)];
+    if !body.is_empty() {
+        stream.read_exact(&mut body).unwrap();
+    }
+    (tag, body)
+}
+
+fn pg_connect(addr: &str) -> TcpStream {
+    let mut s = TcpStream::connect(addr).expect("connect pgwire");
+    s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    s.set_write_timeout(Some(Duration::from_secs(10))).unwrap();
+
+    let mut payload = Vec::new();
+    payload.extend_from_slice(&196608u32.to_be_bytes());
+    payload.extend_from_slice(b"user\0trajectdb\0database\0default\0\0");
+    let total_len = (payload.len() + 4) as u32;
+    s.write_all(&total_len.to_be_bytes()).unwrap();
+    s.write_all(&payload).unwrap();
+    s.flush().unwrap();
+
+    loop {
+        let (tag, body) = pg_read_msg(&mut s);
+        match tag {
+            b'Z' => break,
+            b'E' => panic!("PG startup error: {}", String::from_utf8_lossy(&body)),
+            _ => {}
+        }
+    }
+    s
+}
+
+struct PgResp {
+    rows: Vec<Vec<Option<Vec<u8>>>>,
+    error: Option<String>,
+}
+
+fn pg_parse_data_row(body: &[u8]) -> Vec<Option<Vec<u8>>> {
+    let n = u16::from_be_bytes(body[0..2].try_into().unwrap()) as usize;
+    let mut pos = 2usize;
+    let mut row = Vec::with_capacity(n);
+    for _ in 0..n {
+        let len = i32::from_be_bytes(body[pos..pos + 4].try_into().unwrap());
+        pos += 4;
+        if len < 0 {
+            row.push(None);
+        } else {
+            let ulen = len as usize;
+            row.push(Some(body[pos..pos + ulen].to_vec()));
+            pos += ulen;
+        }
+    }
+    row
+}
+
+fn pg_simple(stream: &mut TcpStream, sql: &str) -> PgResp {
+    let mut p = sql.as_bytes().to_vec();
+    p.push(0);
+    pg_write_msg(stream, b'Q', &p);
+    stream.flush().unwrap();
+    let mut resp = PgResp {
+        rows: Vec::new(),
+        error: None,
+    };
+    loop {
+        let (tag, body) = pg_read_msg(stream);
+        match tag {
+            b'D' => resp.rows.push(pg_parse_data_row(&body)),
+            b'E' => resp.error = Some(String::from_utf8_lossy(&body).to_string()),
+            b'Z' => break,
+            _ => {}
+        }
+    }
+    resp
+}
+
+fn pg_extended(
+    stream: &mut TcpStream,
+    sql: &str,
+    param_oids: &[u32],
+    param_fmts: &[i16],
+    param_vals: &[Option<&[u8]>],
+    result_fmts: &[i16],
+) -> PgResp {
+    let mut parse = Vec::new();
+    parse.push(0);
+    parse.extend_from_slice(sql.as_bytes());
+    parse.push(0);
+    parse.extend_from_slice(&(param_oids.len() as u16).to_be_bytes());
+    for &oid in param_oids {
+        parse.extend_from_slice(&oid.to_be_bytes());
+    }
+    pg_write_msg(stream, b'P', &parse);
+
+    let mut bind = Vec::new();
+    bind.push(0);
+    bind.push(0);
+    bind.extend_from_slice(&(param_fmts.len() as u16).to_be_bytes());
+    for &f in param_fmts {
+        bind.extend_from_slice(&f.to_be_bytes());
+    }
+    bind.extend_from_slice(&(param_vals.len() as u16).to_be_bytes());
+    for pv in param_vals {
+        match pv {
+            None => bind.extend_from_slice(&(-1i32).to_be_bytes()),
+            Some(bytes) => {
+                bind.extend_from_slice(&(bytes.len() as i32).to_be_bytes());
+                bind.extend_from_slice(bytes);
+            }
+        }
+    }
+    bind.extend_from_slice(&(result_fmts.len() as u16).to_be_bytes());
+    for &f in result_fmts {
+        bind.extend_from_slice(&f.to_be_bytes());
+    }
+    pg_write_msg(stream, b'B', &bind);
+    pg_write_msg(stream, b'D', b"P\0");
+    let mut exec = vec![0u8];
+    exec.extend_from_slice(&0u32.to_be_bytes());
+    pg_write_msg(stream, b'E', &exec);
+    pg_write_msg(stream, b'S', &[]);
+    stream.flush().unwrap();
+
+    let mut resp = PgResp {
+        rows: Vec::new(),
+        error: None,
+    };
+    loop {
+        let (tag, body) = pg_read_msg(stream);
+        match tag {
+            b'D' => resp.rows.push(pg_parse_data_row(&body)),
+            b'E' => resp.error = Some(String::from_utf8_lossy(&body).to_string()),
+            b'Z' => break,
+            _ => {}
+        }
+    }
+    resp
+}
+
+fn pg_cell_str(cell: &Option<Vec<u8>>) -> String {
+    String::from_utf8_lossy(cell.as_deref().expect("expected non-null PG cell")).to_string()
+}
+
+fn pg_col0_ids(resp: &PgResp) -> Vec<i64> {
+    assert!(resp.error.is_none(), "PGwire error: {:?}", resp.error);
+    resp.rows
+        .iter()
+        .map(|r| pg_cell_str(&r[0]).parse::<i64>().unwrap())
+        .collect()
+}
+
+fn pg_col0_ids_binary_i64_or_i32(resp: &PgResp) -> Vec<i64> {
+    assert!(resp.error.is_none(), "PGwire binary error: {:?}", resp.error);
+    resp.rows
+        .iter()
+        .map(|r| {
+            let b = r[0].as_deref().expect("non-null id cell");
+            match b.len() {
+                4 => i64::from(i32::from_be_bytes(b.try_into().unwrap())),
+                8 => i64::from_be_bytes(b.try_into().unwrap()),
+                other => panic!("unexpected binary int len {other}"),
+            }
+        })
+        .collect()
+}
+
+fn json_cell_bool(v: &JsonValue) -> bool {
+    match v {
+        JsonValue::Bool(b) => *b,
+        JsonValue::Int(i) => *i != 0,
+        other => panic!("expected bool/int cell, got {other:?}"),
+    }
+}
+
+#[test]
+fn datetime64_instant_filters_order_by_min_max_across_protocols_and_flush() {
+    let dir = DirGuard(temp_dir("instants"));
+    let db = TrajectDb::open(DbConfig::new(&dir.0)).unwrap();
+    let http = spawn_server(db.clone(), "127.0.0.1:0", 4).unwrap();
+    let pg = spawn_pgwire_server_with_config(db.clone(), PgWireConfig::new("127.0.0.1:0")).unwrap();
+    let mut pg_conn = pg_connect(&pg.addr);
+
+    db.query("CREATE TABLE ev (id UInt32, event_time DateTime64(3), z_custom_ts DateTime64(3)) ENGINE = MergeTree ORDER BY id")
+        .unwrap();
+    db.query(
+        "INSERT INTO ev VALUES \
+         (1, '2026-03-07 22:00:00', '2026-03-07 22:00:00'), \
+         (2, '2026-03-08 00:00:00', '2026-03-08 00:00:00'), \
+         (3, '2026-03-08 09:15:00', '2026-03-08 09:15:00'), \
+         (4, '2026-03-08 23:59:59', '2026-03-08 23:59:59'), \
+         (5, '2026-03-09 01:00:00', '2026-03-09 01:00:00')",
+    )
+    .unwrap();
+
+    db.query(
+        "CREATE TABLE mixed (id UInt32, ts DateTime64(9), created_at DateTime64(9)) ENGINE = MergeTree ORDER BY id",
+    )
+    .unwrap();
+    let ndjson = concat!(
+        "INSERT INTO mixed FORMAT JSONEachRow\n",
+        r#"{"id":1,"ts":"2026-03-08 07:30:00","created_at":"2026-03-08 07:30:00"}"#, "\n",
+        r#"{"id":2,"ts":"2026-03-08T02:30:00-05:00","created_at":"2026-03-08T02:30:00-05:00"}"#, "\n",
+        r#"{"id":3,"ts":"2026-03-08T13:00:00+05:30","created_at":"2026-03-08T13:00:00+05:30"}"#, "\n",
+        r#"{"id":4,"ts":"2026-03-08T07:30:00Z","created_at":"2026-03-08T07:30:00Z"}"#, "\n",
+        r#"{"id":5,"ts":"2026-03-08T23:30:00-08:00","created_at":"2026-03-08T23:30:00-08:00"}"#, "\n",
+        r#"{"id":6,"ts":"2026-03-09 00:30:00","created_at":"2026-03-09 00:30:00"}"#, "\n",
+    );
+    let (st, body) = send_http(&http.addr, "/", None, ndjson);
+    assert_eq!(st, 200, "JSONEachRow insert into mixed failed: {body}");
+
+    // 2026-03-08T00:00:00Z in PostgreSQL binary microseconds since 2000-01-01T00:00:00Z.
+    let pg_micros_2026_03_08: i64 = (1_772_928_000i64 - PG_EPOCH_UNIX_SECS) * 1_000_000;
+    let pg_micros_be = pg_micros_2026_03_08.to_be_bytes();
+
+    for flushed in [false, true] {
+        if flushed {
+            db.custom_tables().flush_table("ev").unwrap();
+            db.custom_tables().flush_table("mixed").unwrap();
+        }
+        let phase = if flushed { "flushed" } else { "memtable" };
+
+        // 1. ev filters (column-name independent: event_time AND z_custom_ts) over HTTP, REST, PGwire.
+        for col in ["event_time", "z_custom_ts"] {
+            for (sql, expected) in [
+                (
+                    format!("SELECT id FROM ev WHERE {col} >= '2026-03-08 00:00:00' ORDER BY id"),
+                    vec![2, 3, 4, 5],
+                ),
+                (
+                    format!("SELECT id FROM ev WHERE {col} >= '2026-03-08T00:00:00Z' ORDER BY id"),
+                    vec![2, 3, 4, 5],
+                ),
+                (
+                    format!("SELECT id FROM ev WHERE {col} = '2026-03-08T00:00:00Z' ORDER BY id"),
+                    vec![2],
+                ),
+                (
+                    format!(
+                        "SELECT id FROM ev WHERE {col} BETWEEN '2026-03-08T00:00:00Z' AND '2026-03-08T23:59:59Z' ORDER BY id"
+                    ),
+                    vec![2, 3, 4],
+                ),
+                (
+                    format!(
+                        "SELECT id FROM ev WHERE {col} IN ('2026-03-08T00:00:00Z', '2026-03-09T01:00:00+00:00') ORDER BY id"
+                    ),
+                    vec![2, 5],
+                ),
+            ] {
+                assert_eq!(
+                    extract_i64_col0(&ch_http_json_rows(&http.addr, &sql)),
+                    expected,
+                    "[{phase}] HTTP `{sql}`"
+                );
+                assert_eq!(
+                    extract_i64_col0(&rest_query_rows(&http.addr, &sql)),
+                    expected,
+                    "[{phase}] REST `{sql}`"
+                );
+                assert_eq!(
+                    pg_col0_ids(&pg_simple(&mut pg_conn, &sql)),
+                    expected,
+                    "[{phase}] PGwire simple `{sql}`"
+                );
+            }
+
+            // PGwire psycopg-style text params (tz-aware ISO + naive ISO) & asyncpg-style binary params.
+            let param_sql = format!("SELECT id FROM ev WHERE {col} >= $1 ORDER BY id");
+            let r_psycopg_utc = pg_extended(
+                &mut pg_conn,
+                &param_sql,
+                &[OID_TIMESTAMPTZ],
+                &[0],
+                &[Some(b"2026-03-08T00:00:00+00:00")],
+                &[0],
+            );
+            assert_eq!(
+                pg_col0_ids(&r_psycopg_utc),
+                vec![2, 3, 4, 5],
+                "[{phase}] psycopg tz-aware `{param_sql}`"
+            );
+
+            let r_psycopg_naive = pg_extended(
+                &mut pg_conn,
+                &param_sql,
+                &[OID_TIMESTAMP],
+                &[0],
+                &[Some(b"2026-03-08T00:00:00")],
+                &[0],
+            );
+            assert_eq!(
+                pg_col0_ids(&r_psycopg_naive),
+                vec![2, 3, 4, 5],
+                "[{phase}] psycopg naive `{param_sql}`"
+            );
+
+            let r_asyncpg_naive = pg_extended(
+                &mut pg_conn,
+                &param_sql,
+                &[OID_TIMESTAMP],
+                &[1],
+                &[Some(&pg_micros_be)],
+                &[1],
+            );
+            assert_eq!(
+                pg_col0_ids_binary_i64_or_i32(&r_asyncpg_naive),
+                vec![2, 3, 4, 5],
+                "[{phase}] asyncpg binary naive `{param_sql}`"
+            );
+
+            let r_asyncpg_tz = pg_extended(
+                &mut pg_conn,
+                &param_sql,
+                &[OID_TIMESTAMPTZ],
+                &[1],
+                &[Some(&pg_micros_be)],
+                &[1],
+            );
+            assert_eq!(
+                pg_col0_ids_binary_i64_or_i32(&r_asyncpg_tz),
+                vec![2, 3, 4, 5],
+                "[{phase}] asyncpg binary tz-aware `{param_sql}`"
+            );
+        }
+
+        // 2. mixed filters, ORDER BY (with & without LIMIT), and min/max must match for BOTH `ts` and `created_at`!
+        for col in ["ts", "created_at"] {
+            let filt_sql =
+                format!("SELECT id FROM mixed WHERE {col} >= '2026-03-08T07:30:00Z' ORDER BY id");
+            assert_eq!(
+                extract_i64_col0(&ch_http_json_rows(&http.addr, &filt_sql)),
+                vec![1, 2, 3, 4, 5, 6],
+                "[{phase}] HTTP `{filt_sql}`"
+            );
+            assert_eq!(
+                extract_i64_col0(&rest_query_rows(&http.addr, &filt_sql)),
+                vec![1, 2, 3, 4, 5, 6],
+                "[{phase}] REST `{filt_sql}`"
+            );
+            assert_eq!(
+                pg_col0_ids(&pg_simple(&mut pg_conn, &filt_sql)),
+                vec![1, 2, 3, 4, 5, 6],
+                "[{phase}] PGwire `{filt_sql}`"
+            );
+
+            for ord_sql in [
+                format!("SELECT id FROM mixed ORDER BY {col}, id"),
+                format!("SELECT id FROM mixed ORDER BY {col}, id LIMIT 6"),
+            ] {
+                assert_eq!(
+                    extract_i64_col0(&ch_http_json_rows(&http.addr, &ord_sql)),
+                    vec![1, 2, 3, 4, 6, 5],
+                    "[{phase}] HTTP `{ord_sql}`"
+                );
+                assert_eq!(
+                    extract_i64_col0(&rest_query_rows(&http.addr, &ord_sql)),
+                    vec![1, 2, 3, 4, 6, 5],
+                    "[{phase}] REST `{ord_sql}`"
+                );
+                assert_eq!(
+                    pg_col0_ids(&pg_simple(&mut pg_conn, &ord_sql)),
+                    vec![1, 2, 3, 4, 6, 5],
+                    "[{phase}] PGwire `{ord_sql}`"
+                );
+            }
+
+            let agg_sql = format!(
+                "SELECT toUnixTimestamp(max({col})), toUnixTimestamp(min({col})) FROM mixed"
+            );
+            let http_agg = ch_http_json_rows(&http.addr, &agg_sql);
+            assert_eq!(
+                (http_agg[0][0].as_i64(), http_agg[0][1].as_i64()),
+                (Some(1_773_041_400), Some(1_772_955_000)),
+                "[{phase}] HTTP `{agg_sql}`"
+            );
+            let rest_agg = rest_query_rows(&http.addr, &agg_sql);
+            assert_eq!(
+                (rest_agg[0][0].as_i64(), rest_agg[0][1].as_i64()),
+                (Some(1_773_041_400), Some(1_772_955_000)),
+                "[{phase}] REST `{agg_sql}`"
+            );
+            let pg_agg = pg_simple(&mut pg_conn, &agg_sql);
+            assert!(pg_agg.error.is_none(), "[{phase}] PGwire `{agg_sql}`: {:?}", pg_agg.error);
+            assert_eq!(pg_cell_str(&pg_agg.rows[0][0]), "1773041400");
+            assert_eq!(pg_cell_str(&pg_agg.rows[0][1]), "1772955000");
+
+            // Also verify filtered min/max (non-O(1) path) picks the same UTC instant!
+            let filt_agg_sql = format!(
+                "SELECT toUnixTimestamp(max({col})), toUnixTimestamp(min({col})) FROM mixed WHERE id >= 1"
+            );
+            let fa = rest_query_rows(&http.addr, &filt_agg_sql);
+            assert_eq!(
+                (fa[0][0].as_i64(), fa[0][1].as_i64()),
+                (Some(1_773_041_400), Some(1_772_955_000)),
+                "[{phase}] REST `{filt_agg_sql}`"
+            );
+        }
+    }
+}
+
+#[test]
+fn datetime_integer_epochs_agree_across_all_readers_and_precisions() {
+    let dir = DirGuard(temp_dir("epochs"));
+    let db = TrajectDb::open(DbConfig::new(&dir.0)).unwrap();
+    let http = spawn_server(db.clone(), "127.0.0.1:0", 4).unwrap();
+    let pg = spawn_pgwire_server_with_config(db.clone(), PgWireConfig::new("127.0.0.1:0")).unwrap();
+    let mut pg_conn = pg_connect(&pg.addr);
+
+    db.query(
+        "CREATE TABLE du (\
+            id UInt32, \
+            d DateTime, \
+            d3 DateTime64(3), \
+            d6 DateTime64(6), \
+            d9 DateTime64(9)\
+        ) ENGINE = MergeTree ORDER BY id",
+    )
+    .unwrap();
+    db.query(
+        "INSERT INTO du VALUES \
+         (1, 1767225600, 1767225600000, 1767225600000000, 1767225600000000000), \
+         (2, '2026-01-01 00:00:00', '2026-01-01 00:00:00', '2026-01-01 00:00:00', '2026-01-01 00:00:00')",
+    )
+    .unwrap();
+
+    let expected_pg_micros: i64 = (1_767_225_600i64 - PG_EPOCH_UNIX_SECS) * 1_000_000;
+
+    for flushed in [false, true] {
+        if flushed {
+            db.custom_tables().flush_table("du").unwrap();
+        }
+        let phase = if flushed { "flushed" } else { "memtable" };
+
+        for col in ["d", "d3", "d6", "d9"] {
+            let expr_sql = format!(
+                "SELECT id, toUnixTimestamp({col}), toYYYYMMDD({col}), toYear({col}), \
+                 formatDateTime({col}, '%F'), toStartOfDay({col}), ({col} = '2026-01-01 00:00:00') \
+                 FROM du ORDER BY id"
+            );
+            for (proto, rows) in [
+                ("HTTP", ch_http_json_rows(&http.addr, &expr_sql)),
+                ("REST", rest_query_rows(&http.addr, &expr_sql)),
+            ] {
+                assert_eq!(rows.len(), 2, "[{phase}] {proto} `{expr_sql}`");
+                for (row_idx, expected_id) in [(0, 1i64), (1, 2i64)] {
+                    let r = &rows[row_idx];
+                    assert_eq!(r[0].as_i64(), Some(expected_id), "[{phase}] {proto} {col} id");
+                    assert_eq!(
+                        r[1].as_i64(),
+                        Some(1_767_225_600),
+                        "[{phase}] {proto} toUnixTimestamp({col}) row {expected_id}"
+                    );
+                    assert_eq!(
+                        r[2].as_i64(),
+                        Some(20_260_101),
+                        "[{phase}] {proto} toYYYYMMDD({col}) row {expected_id}"
+                    );
+                    assert_eq!(
+                        r[3].as_i64(),
+                        Some(2026),
+                        "[{phase}] {proto} toYear({col}) row {expected_id}"
+                    );
+                    assert_eq!(
+                        r[4].as_str(),
+                        Some("2026-01-01"),
+                        "[{phase}] {proto} formatDateTime({col}) row {expected_id}"
+                    );
+                    assert_eq!(
+                        r[5].as_i64(),
+                        Some(1_767_225_600_000_000_000),
+                        "[{phase}] {proto} toStartOfDay({col}) row {expected_id}"
+                    );
+                    assert!(
+                        json_cell_bool(&r[6]),
+                        "[{phase}] {proto} ({col} = '2026-01-01 00:00:00') row {expected_id}"
+                    );
+                }
+            }
+
+            let pg_expr = pg_simple(&mut pg_conn, &expr_sql);
+            assert!(
+                pg_expr.error.is_none(),
+                "[{phase}] PGwire `{expr_sql}`: {:?}",
+                pg_expr.error
+            );
+            assert_eq!(pg_expr.rows.len(), 2);
+            for r in &pg_expr.rows {
+                assert_eq!(pg_cell_str(&r[1]), "1767225600", "[{phase}] PG toUnixTimestamp({col})");
+                assert_eq!(pg_cell_str(&r[2]), "20260101", "[{phase}] PG toYYYYMMDD({col})");
+                assert_eq!(pg_cell_str(&r[3]), "2026", "[{phase}] PG toYear({col})");
+                assert_eq!(pg_cell_str(&r[4]), "2026-01-01", "[{phase}] PG formatDateTime({col})");
+                assert_eq!(
+                    pg_cell_str(&r[5]),
+                    "1767225600000000000",
+                    "[{phase}] PG toStartOfDay({col})"
+                );
+                assert_eq!(pg_cell_str(&r[6]), "t", "[{phase}] PG ({col} = literal)");
+            }
+
+            // WHERE predicates: direct equality, ISO equality, and toYYYYMMDD equality.
+            for where_sql in [
+                format!("SELECT id FROM du WHERE {col} = '2026-01-01 00:00:00' ORDER BY id"),
+                format!("SELECT id FROM du WHERE {col} = '2026-01-01T00:00:00Z' ORDER BY id"),
+                format!("SELECT id FROM du WHERE toYYYYMMDD({col}) = 20260101 ORDER BY id"),
+            ] {
+                assert_eq!(
+                    extract_i64_col0(&ch_http_json_rows(&http.addr, &where_sql)),
+                    vec![1, 2],
+                    "[{phase}] HTTP `{where_sql}`"
+                );
+                assert_eq!(
+                    pg_col0_ids(&pg_simple(&mut pg_conn, &where_sql)),
+                    vec![1, 2],
+                    "[{phase}] PGwire `{where_sql}`"
+                );
+            }
+
+            // Aggregations wrapping integer-epoch columns preserve declared precision.
+            let agg_sql = format!(
+                "SELECT toUnixTimestamp(max({col})), toYYYYMMDD(min({col})), formatDateTime(max({col}), '%F') FROM du WHERE id = 1"
+            );
+            let agg_rows = rest_query_rows(&http.addr, &agg_sql);
+            assert_eq!(agg_rows[0][0].as_i64(), Some(1_767_225_600), "[{phase}] `{agg_sql}`");
+            assert_eq!(agg_rows[0][1].as_i64(), Some(20_260_101), "[{phase}] `{agg_sql}`");
+            assert_eq!(agg_rows[0][2].as_str(), Some("2026-01-01"), "[{phase}] `{agg_sql}`");
+        }
+
+        // Sub-second unix timestamp accessors agree on both rows.
+        let sub_sql = "SELECT id, toUnixTimestamp64Milli(d3), toUnixTimestamp64Micro(d6), toUnixTimestamp64Nano(d9) FROM du ORDER BY id";
+        let sub_rows = ch_http_json_rows(&http.addr, sub_sql);
+        assert_eq!(sub_rows.len(), 2);
+        for row in &sub_rows {
+            assert_eq!(row[1].as_i64(), Some(1_767_225_600_000));
+            assert_eq!(row[2].as_i64(), Some(1_767_225_600_000_000));
+            assert_eq!(row[3].as_i64(), Some(1_767_225_600_000_000_000));
+        }
+
+        // SELECT d, d3, d6, d9 over PGwire binary & text must agree on the 2026-01-01 instant for both rows!
+        let pg_bin = pg_extended(
+            &mut pg_conn,
+            "SELECT id, d, d3, d6, d9 FROM du ORDER BY id",
+            &[],
+            &[],
+            &[],
+            &[1],
+        );
+        assert!(pg_bin.error.is_none(), "[{phase}] PG binary SELECT: {:?}", pg_bin.error);
+        assert_eq!(pg_bin.rows.len(), 2);
+        for (row_idx, row) in pg_bin.rows.iter().enumerate() {
+            for (col_idx, cell) in row.iter().enumerate().skip(1) {
+                let raw = cell.as_deref().expect("non-null PG binary timestamp");
+                assert_eq!(raw.len(), 8, "[{phase}] PG binary len row={row_idx} col={col_idx}");
+                let micros = i64::from_be_bytes(raw.try_into().unwrap());
+                assert_eq!(
+                    micros, expected_pg_micros,
+                    "[{phase}] PG binary timestamp mismatch row={row_idx} col={col_idx}"
+                );
+            }
+        }
+
+        let pg_txt = pg_simple(&mut pg_conn, "SELECT id, d, d3, d6, d9 FROM du ORDER BY id");
+        assert!(pg_txt.error.is_none(), "[{phase}] PG text SELECT: {:?}", pg_txt.error);
+        assert_eq!(pg_txt.rows.len(), 2);
+        for (col_idx, (c0, c1)) in pg_txt.rows[0][1..=4]
+            .iter()
+            .zip(&pg_txt.rows[1][1..=4])
+            .enumerate()
+        {
+            assert_eq!(
+                pg_cell_str(c0),
+                "2026-01-01 00:00:00",
+                "[{phase}] PG text row 1 col={} must match row 2 canonical timestamp",
+                col_idx + 1
+            );
+            assert_eq!(
+                pg_cell_str(c1),
+                "2026-01-01 00:00:00",
+                "[{phase}] PG text row 2 col={}",
+                col_idx + 1
+            );
+        }
+
+        // Plain SELECT d, d3, d6, d9 over HTTP & REST must return identical canonical timestamps for row 1 and row 2!
+        for (proto, rows) in [
+            ("HTTP", ch_http_json_rows(&http.addr, "SELECT id, d, d3, d6, d9 FROM du ORDER BY id")),
+            ("REST", rest_query_rows(&http.addr, "SELECT id, d, d3, d6, d9 FROM du ORDER BY id")),
+        ] {
+            assert_eq!(rows.len(), 2, "[{phase}] {proto} plain SELECT du");
+            for (col_idx, (c0, c1)) in rows[0][1..=4].iter().zip(&rows[1][1..=4]).enumerate() {
+                assert_eq!(
+                    c0.as_str(),
+                    Some("2026-01-01 00:00:00"),
+                    "[{phase}] {proto} row 1 col={}",
+                    col_idx + 1
+                );
+                assert_eq!(
+                    c1.as_str(),
+                    Some("2026-01-01 00:00:00"),
+                    "[{phase}] {proto} row 2 col={}",
+                    col_idx + 1
+                );
+            }
+        }
+    }
+
+    // Separate-segment flush: integer-only segment (`Int64`/BP128 + `ZoneMapRange::Int`)
+    // plus string-only segment (`DictStr`) must still agree on WHERE, min/max, and scalar readers!
+    db.query(
+        "CREATE TABLE du_sep (\
+            id UInt32, \
+            d DateTime, \
+            d3 DateTime64(3), \
+            d6 DateTime64(6), \
+            d9 DateTime64(9)\
+        ) ENGINE = MergeTree ORDER BY id",
+    )
+    .unwrap();
+    db.query(
+        "INSERT INTO du_sep VALUES \
+         (1, 1767225600, 1767225600000, 1767225600000000, 1767225600000000000)",
+    )
+    .unwrap();
+    db.custom_tables().flush_table("du_sep").unwrap();
+    db.query(
+        "INSERT INTO du_sep VALUES \
+         (2, '2026-01-01 00:00:00', '2026-01-01 00:00:00', '2026-01-01 00:00:00', '2026-01-01 00:00:00')",
+    )
+    .unwrap();
+    db.custom_tables().flush_table("du_sep").unwrap();
+
+    for col in ["d", "d3", "d6", "d9"] {
+        let eq_sql = format!("SELECT id FROM du_sep WHERE {col} = '2026-01-01 00:00:00' ORDER BY id");
+        assert_eq!(
+            extract_i64_col0(&ch_http_json_rows(&http.addr, &eq_sql)),
+            vec![1, 2],
+            "[separate-seg] HTTP `{eq_sql}`"
+        );
+        let ymd_sql = format!("SELECT id FROM du_sep WHERE toYYYYMMDD({col}) = 20260101 ORDER BY id");
+        assert_eq!(
+            extract_i64_col0(&rest_query_rows(&http.addr, &ymd_sql)),
+            vec![1, 2],
+            "[separate-seg] REST `{ymd_sql}`"
+        );
+        let mm_sql = format!("SELECT toUnixTimestamp(min({col})), toUnixTimestamp(max({col})) FROM du_sep");
+        let mm = rest_query_rows(&http.addr, &mm_sql);
+        assert_eq!(
+            (mm[0][0].as_i64(), mm[0][1].as_i64()),
+            (Some(1_767_225_600), Some(1_767_225_600)),
+            "[separate-seg] REST `{mm_sql}`"
+        );
+    }
+}
+
+#[test]
+fn datetime64_retention_delete_and_update_preserve_newer_rows_across_protocols_and_flush() {
+    let dir = DirGuard(temp_dir("retention_dml"));
+    let db = TrajectDb::open(DbConfig::new(&dir.0)).unwrap();
+    let http = spawn_server(db.clone(), "127.0.0.1:0", 4).unwrap();
+    let pg = spawn_pgwire_server_with_config(db.clone(), PgWireConfig::new("127.0.0.1:0")).unwrap();
+    let mut pg_conn = pg_connect(&pg.addr);
+
+    // 2026-03-08T00:00:00Z in PostgreSQL binary microseconds since 2000-01-01T00:00:00Z.
+    let pg_micros_2026_03_08: i64 = (1_772_928_000i64 - PG_EPOCH_UNIX_SECS) * 1_000_000;
+    let pg_micros_be = pg_micros_2026_03_08.to_be_bytes();
+
+    let reset_table = |tbl: &str, flushed: bool| {
+        let _ = db.query(&format!("DROP TABLE IF EXISTS {tbl}"));
+        db.query(&format!(
+            "CREATE TABLE {tbl} (id UInt32, event_time DateTime64(3), tag String) ENGINE = MergeTree ORDER BY id"
+        ))
+        .unwrap();
+        db.query(&format!(
+            "INSERT INTO {tbl} VALUES \
+             (1, '2026-03-07 22:00:00', 'keep'), \
+             (2, '2026-03-08 00:00:00', 'keep'), \
+             (3, '2026-03-08 09:15:00', 'keep')"
+        ))
+        .unwrap();
+        if flushed {
+            db.custom_tables().flush_table(tbl).unwrap();
+        }
+    };
+
+    for flushed in [false, true] {
+        let phase = if flushed { "flushed" } else { "memtable" };
+
+        // 1. SQL DELETE FROM and ALTER TABLE DELETE WHERE with space, ISO Z, and +/- offsets
+        // over ClickHouse HTTP and REST must delete ONLY row 1 and keep rows [2, 3].
+        for (case_idx, stmt_tpl) in [
+            "DELETE FROM {t} WHERE event_time < '2026-03-08 00:00:00'",
+            "DELETE FROM {t} WHERE event_time < '2026-03-08T00:00:00Z'",
+            "DELETE FROM {t} WHERE event_time < '2026-03-07T19:00:00-05:00'",
+            "ALTER TABLE {t} DELETE WHERE event_time < '2026-03-08T00:00:00Z'",
+            "ALTER TABLE {t} DELETE WHERE event_time < '2026-03-08T05:30:00+05:30'",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let tbl = format!("ret_del_{phase}_{case_idx}");
+            reset_table(&tbl, flushed);
+            let sql = stmt_tpl.replace("{t}", &tbl);
+            let (st, body) = send_http(&http.addr, "/", None, &sql);
+            assert_eq!(st, 200, "[{phase}] HTTP `{sql}` failed: {body}");
+            let surviving = extract_i64_col0(&ch_http_json_rows(
+                &http.addr,
+                &format!("SELECT id FROM {tbl} ORDER BY id"),
+            ));
+            assert_eq!(
+                surviving,
+                vec![2, 3],
+                "[{phase}] rows [2, 3] MUST survive `{sql}`"
+            );
+        }
+
+        // 2. UPDATE ... SET and ALTER TABLE ... UPDATE ... WHERE with ISO Z bound must update
+        // ONLY row 1, leaving rows [2, 3] untouched!
+        for (case_idx, stmt_tpl) in [
+            "UPDATE {t} SET tag = 'expired' WHERE event_time < '2026-03-08T00:00:00Z'",
+            "ALTER TABLE {t} UPDATE tag = 'expired' WHERE event_time < '2026-03-08T00:00:00Z'",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let tbl = format!("ret_upd_{phase}_{case_idx}");
+            reset_table(&tbl, flushed);
+            let sql = stmt_tpl.replace("{t}", &tbl);
+            let (st, body) = send_http(&http.addr, "/", None, &sql);
+            assert_eq!(st, 200, "[{phase}] HTTP `{sql}` failed: {body}");
+            let rows = rest_query_rows(&http.addr, &format!("SELECT id, tag FROM {tbl} ORDER BY id"));
+            let tags: Vec<(Option<i64>, Option<&str>)> = rows
+                .iter()
+                .map(|r| (r[0].as_i64(), r[1].as_str()))
+                .collect();
+            assert_eq!(
+                tags,
+                vec![
+                    (Some(1), Some("expired")),
+                    (Some(2), Some("keep")),
+                    (Some(3), Some("keep")),
+                ],
+                "[{phase}] ONLY row 1 should be updated by `{sql}`"
+            );
+        }
+
+        // 3. PGwire psycopg-style text params (tz-aware, naive, offset) & asyncpg-style binary params
+        // (including OID inference with param_oid = 0!) for DELETE FROM, ALTER TABLE DELETE, and UPDATE.
+        let pg_del_cases: [(&str, u32, i16, &[u8]); 5] = [
+            ("psycopg_utc", OID_TIMESTAMPTZ, 0, b"2026-03-08T00:00:00+00:00"),
+            ("psycopg_naive", OID_TIMESTAMP, 0, b"2026-03-08T00:00:00"),
+            ("psycopg_offset", OID_TIMESTAMPTZ, 0, b"2026-03-07T19:00:00-05:00"),
+            ("asyncpg_tz_inferred", 0, 1, &pg_micros_be),
+            ("asyncpg_naive_bin", OID_TIMESTAMP, 1, &pg_micros_be),
+        ];
+        for (label, p_oid, p_fmt, p_bytes) in pg_del_cases {
+            let tbl = format!("ret_pg_del_{phase}_{label}");
+            reset_table(&tbl, flushed);
+            let del_sql = format!("DELETE FROM {tbl} WHERE event_time < $1");
+            let resp = pg_extended(&mut pg_conn, &del_sql, &[p_oid], &[p_fmt], &[Some(p_bytes)], &[0]);
+            assert!(resp.error.is_none(), "[{phase}] PG {label} `{del_sql}`: {:?}", resp.error);
+            let surviving = pg_col0_ids(&pg_simple(
+                &mut pg_conn,
+                &format!("SELECT id FROM {tbl} ORDER BY id"),
+            ));
+            assert_eq!(
+                surviving,
+                vec![2, 3],
+                "[{phase}] PG {label} rows [2, 3] MUST survive `{del_sql}`"
+            );
+        }
+
+        // PGwire extended ALTER TABLE DELETE and UPDATE with inferred param OID (0) + binary timestamp.
+        let tbl_alt = format!("ret_pg_alt_{phase}");
+        reset_table(&tbl_alt, flushed);
+        let alt_sql = format!("ALTER TABLE {tbl_alt} DELETE WHERE event_time < $1");
+        let resp_alt = pg_extended(
+            &mut pg_conn,
+            &alt_sql,
+            &[0],
+            &[1],
+            &[Some(&pg_micros_be)],
+            &[0],
+        );
+        assert!(resp_alt.error.is_none(), "[{phase}] PG `{alt_sql}`: {:?}", resp_alt.error);
+        assert_eq!(
+            pg_col0_ids(&pg_simple(
+                &mut pg_conn,
+                &format!("SELECT id FROM {tbl_alt} ORDER BY id")
+            )),
+            vec![2, 3],
+            "[{phase}] PG inferred-OID `{alt_sql}` must preserve rows [2, 3]"
+        );
+
+        let tbl_upd = format!("ret_pg_upd_{phase}");
+        reset_table(&tbl_upd, flushed);
+        let upd_sql = format!("UPDATE {tbl_upd} SET tag = 'expired' WHERE event_time < $1");
+        let resp_upd = pg_extended(
+            &mut pg_conn,
+            &upd_sql,
+            &[0],
+            &[1],
+            &[Some(&pg_micros_be)],
+            &[0],
+        );
+        assert!(resp_upd.error.is_none(), "[{phase}] PG `{upd_sql}`: {:?}", resp_upd.error);
+        let kept_ids = pg_col0_ids(&pg_simple(
+            &mut pg_conn,
+            &format!("SELECT id FROM {tbl_upd} WHERE tag = 'keep' ORDER BY id"),
+        ));
+        assert_eq!(
+            kept_ids,
+            vec![2, 3],
+            "[{phase}] PG inferred-OID `{upd_sql}` must leave rows [2, 3] untouched"
+        );
+
+        // 4. Retention DELETE on integer-epoch DateTime / DateTime64(3) rows must also compare instants!
+        let tbl_int = format!("ret_int_epoch_{phase}");
+        let _ = db.query(&format!("DROP TABLE IF EXISTS {tbl_int}"));
+        db.query(&format!(
+            "CREATE TABLE {tbl_int} (id UInt32, d DateTime, d3 DateTime64(3)) ENGINE = MergeTree ORDER BY id"
+        ))
+        .unwrap();
+        // Row 1 = 2025-12-31 23:00:00Z, Row 2 = 2026-01-01 00:00:00Z (int), Row 3 = 2026-01-01 00:00:00Z (str)
+        db.query(&format!(
+            "INSERT INTO {tbl_int} VALUES \
+             (1, 1767222000, 1767222000000), \
+             (2, 1767225600, 1767225600000), \
+             (3, '2026-01-01 00:00:00', '2026-01-01 00:00:00')"
+        ))
+        .unwrap();
+        if flushed {
+            db.custom_tables().flush_table(&tbl_int).unwrap();
+        }
+        db.query(&format!(
+            "DELETE FROM {tbl_int} WHERE d < '2026-01-01T00:00:00Z'"
+        ))
+        .unwrap();
+        assert_eq!(
+            extract_i64_col0(&rest_query_rows(
+                &http.addr,
+                &format!("SELECT id FROM {tbl_int} ORDER BY id")
+            )),
+            vec![2, 3],
+            "[{phase}] integer-epoch retention DELETE must preserve rows [2, 3]"
+        );
+    }
+}
+
+#[test]
+fn datetime64_all_precisions_0_to_9_exact_epochs_zonemaps_and_conditional_exprs() {
+    let dir = DirGuard(temp_dir("all_precisions"));
+    let db = TrajectDb::open(DbConfig::new(&dir.0)).unwrap();
+    let http = spawn_server(db.clone(), "127.0.0.1:0", 4).unwrap();
+    let pg = spawn_pgwire_server_with_config(db.clone(), PgWireConfig::new("127.0.0.1:0")).unwrap();
+    let mut pg_conn = pg_connect(&pg.addr);
+
+    // 1. Exact integer-epoch matching without f64 ulp rounding (sub-second ticks on d3/d6/d9).
+    db.query(
+        "CREATE TABLE exact_ticks (\
+            id UInt32, \
+            d3 DateTime64(3), \
+            d6 DateTime64(6), \
+            d9 DateTime64(9)\
+        ) ENGINE = MergeTree ORDER BY id",
+    )
+    .unwrap();
+    db.query(
+        "INSERT INTO exact_ticks VALUES \
+         (1, 1767225600123, 1767225600123456, 1767225600123456789), \
+         (2, 1767225600124, 1767225600123457, 1767225600123456790)",
+    )
+    .unwrap();
+
+    for flushed in [false, true] {
+        if flushed {
+            db.custom_tables().flush_table("exact_ticks").unwrap();
+        }
+        let phase = if flushed { "flushed" } else { "memtable" };
+        for (sql, expected) in [
+            ("SELECT id FROM exact_ticks WHERE d3 = 1767225600123 ORDER BY id", vec![1]),
+            ("SELECT id FROM exact_ticks WHERE d3 = 1767225600124 ORDER BY id", vec![2]),
+            ("SELECT id FROM exact_ticks WHERE d6 = 1767225600123456 ORDER BY id", vec![1]),
+            ("SELECT id FROM exact_ticks WHERE d9 = 1767225600123456789 ORDER BY id", vec![1]),
+            ("SELECT id FROM exact_ticks WHERE d9 = 1767225600123456790 ORDER BY id", vec![2]),
+        ] {
+            assert_eq!(
+                extract_i64_col0(&ch_http_json_rows(&http.addr, sql)),
+                expected,
+                "[{phase}] HTTP `{sql}`"
+            );
+            assert_eq!(
+                extract_i64_col0(&rest_query_rows(&http.addr, sql)),
+                expected,
+                "[{phase}] REST `{sql}`"
+            );
+            assert_eq!(
+                pg_col0_ids(&pg_simple(&mut pg_conn, sql)),
+                expected,
+                "[{phase}] PGwire `{sql}`"
+            );
+        }
+    }
+
+    // 2. ALL precisions DateTime + DateTime64(0..=9) across memtable AND separate flushed segments
+    //    (segment 1 = pure Int64/ZoneMapRange::Int, segment 2 = DictStr), across HTTP, REST, PGwire.
+    db.query(
+        "CREATE TABLE all_p (\
+            id UInt32, \
+            d DateTime, \
+            d0 DateTime64(0), \
+            d1 DateTime64(1), \
+            d2 DateTime64(2), \
+            d3 DateTime64(3), \
+            d4 DateTime64(4), \
+            d5 DateTime64(5), \
+            d6 DateTime64(6), \
+            d7 DateTime64(7), \
+            d8 DateTime64(8), \
+            d9 DateTime64(9)\
+        ) ENGINE = MergeTree ORDER BY id",
+    )
+    .unwrap();
+    let cols_and_vals: [(&str, i64); 11] = [
+        ("d", 1_767_225_600),
+        ("d0", 1_767_225_600),
+        ("d1", 17_672_256_000),
+        ("d2", 176_722_560_000),
+        ("d3", 1_767_225_600_000),
+        ("d4", 17_672_256_000_000),
+        ("d5", 176_722_560_000_000),
+        ("d6", 1_767_225_600_000_000),
+        ("d7", 17_672_256_000_000_000),
+        ("d8", 176_722_560_000_000_000),
+        ("d9", 1_767_225_600_000_000_000),
+    ];
+    let int_vals = cols_and_vals
+        .iter()
+        .map(|(_, v)| v.to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let str_vals = cols_and_vals
+        .iter()
+        .map(|_| "'2026-01-01 00:00:00'")
+        .collect::<Vec<_>>()
+        .join(", ");
+    db.query(&format!("INSERT INTO all_p VALUES (1, {int_vals})"))
+        .unwrap();
+    db.query(&format!("INSERT INTO all_p VALUES (2, {str_vals})"))
+        .unwrap();
+
+    let expected_pg_micros: i64 = (1_767_225_600i64 - PG_EPOCH_UNIX_SECS) * 1_000_000;
+    let col_list = cols_and_vals
+        .iter()
+        .map(|(c, _)| *c)
+        .collect::<Vec<_>>()
+        .join(", ");
+
+    for flushed in [false, true] {
+        if flushed {
+            // Re-seed as two separate flushed segments (pure Int64 + pure DictStr) to exercise
+            // per-segment ZoneMapRange::Int pruning on every precision 0..=9!
+            db.query("DROP TABLE all_p").unwrap();
+            db.query(
+                "CREATE TABLE all_p (\
+                    id UInt32, \
+                    d DateTime, \
+                    d0 DateTime64(0), \
+                    d1 DateTime64(1), \
+                    d2 DateTime64(2), \
+                    d3 DateTime64(3), \
+                    d4 DateTime64(4), \
+                    d5 DateTime64(5), \
+                    d6 DateTime64(6), \
+                    d7 DateTime64(7), \
+                    d8 DateTime64(8), \
+                    d9 DateTime64(9)\
+                ) ENGINE = MergeTree ORDER BY id",
+            )
+            .unwrap();
+            db.query(&format!("INSERT INTO all_p VALUES (1, {int_vals})"))
+                .unwrap();
+            db.custom_tables().flush_table("all_p").unwrap();
+            db.query(&format!("INSERT INTO all_p VALUES (2, {str_vals})"))
+                .unwrap();
+            db.custom_tables().flush_table("all_p").unwrap();
+        }
+        let phase = if flushed { "flushed" } else { "memtable" };
+
+        // Plain SELECT across HTTP, REST, PGwire text, and PGwire binary must agree on EVERY precision 0..=9!
+        let sel_sql = format!("SELECT id, {col_list} FROM all_p ORDER BY id");
+        for (proto, rows) in [
+            ("HTTP", ch_http_json_rows(&http.addr, &sel_sql)),
+            ("REST", rest_query_rows(&http.addr, &sel_sql)),
+        ] {
+            assert_eq!(rows.len(), 2, "[{phase}] {proto} `{sel_sql}`");
+            for (idx, (col, _)) in cols_and_vals.iter().enumerate() {
+                assert_eq!(
+                    rows[0][idx + 1].as_str(),
+                    Some("2026-01-01 00:00:00"),
+                    "[{phase}] {proto} row 1 {col}"
+                );
+                assert_eq!(
+                    rows[1][idx + 1].as_str(),
+                    Some("2026-01-01 00:00:00"),
+                    "[{phase}] {proto} row 2 {col}"
+                );
+            }
+        }
+
+        let pg_txt = pg_simple(&mut pg_conn, &sel_sql);
+        assert!(pg_txt.error.is_none(), "[{phase}] PG text `{sel_sql}`: {:?}", pg_txt.error);
+        assert_eq!(pg_txt.rows.len(), 2);
+        for (idx, (col, _)) in cols_and_vals.iter().enumerate() {
+            assert_eq!(
+                pg_cell_str(&pg_txt.rows[0][idx + 1]),
+                "2026-01-01 00:00:00",
+                "[{phase}] PG text row 1 {col}"
+            );
+            assert_eq!(
+                pg_cell_str(&pg_txt.rows[1][idx + 1]),
+                "2026-01-01 00:00:00",
+                "[{phase}] PG text row 2 {col}"
+            );
+        }
+
+        let pg_bin = pg_extended(&mut pg_conn, &sel_sql, &[], &[], &[], &[1]);
+        assert!(pg_bin.error.is_none(), "[{phase}] PG binary `{sel_sql}`: {:?}", pg_bin.error);
+        assert_eq!(pg_bin.rows.len(), 2);
+        for (row_idx, row) in pg_bin.rows.iter().enumerate() {
+            for (idx, (col, _)) in cols_and_vals.iter().enumerate() {
+                let raw = row[idx + 1].as_deref().expect("non-null PG binary ts");
+                assert_eq!(raw.len(), 8);
+                let micros = i64::from_be_bytes(raw.try_into().unwrap());
+                assert_eq!(
+                    micros, expected_pg_micros,
+                    "[{phase}] PG binary row={row_idx} {col}"
+                );
+            }
+        }
+
+        // WHERE with ISO Z, space literal, AND native integer epoch must return [1, 2] on EVERY precision 0..=9!
+        for &(col, int_v) in &cols_and_vals {
+            for sql in [
+                format!("SELECT id FROM all_p WHERE {col} = '2026-01-01 00:00:00' ORDER BY id"),
+                format!("SELECT id FROM all_p WHERE {col} = '2026-01-01T00:00:00Z' ORDER BY id"),
+                format!("SELECT id FROM all_p WHERE {col} = {int_v} ORDER BY id"),
+            ] {
+                assert_eq!(
+                    extract_i64_col0(&ch_http_json_rows(&http.addr, &sql)),
+                    vec![1, 2],
+                    "[{phase}] HTTP `{sql}`"
+                );
+            }
+        }
+    }
+
+    // 3. Heterogeneous COALESCE / IF / CASE across DateTime (seconds) and DateTime64(3) (ms).
+    db.query(
+        "CREATE TABLE cond_ts (\
+            id UInt32, \
+            d DateTime, \
+            d3 Nullable(DateTime64(3))\
+        ) ENGINE = MergeTree ORDER BY id",
+    )
+    .unwrap();
+    db.query(
+        "INSERT INTO cond_ts VALUES \
+         (1, 1767225600, NULL), \
+         (2, 1767225600, 1767225600000)",
+    )
+    .unwrap();
+    for flushed in [false, true] {
+        if flushed {
+            db.custom_tables().flush_table("cond_ts").unwrap();
+        }
+        let phase = if flushed { "flushed" } else { "memtable" };
+        let sql = "SELECT id, \
+            toYear(COALESCE(d3, d)), toYYYYMMDD(COALESCE(d3, d)), \
+            toUnixTimestamp(COALESCE(d3, d)), formatDateTime(COALESCE(d3, d), '%F'), \
+            toYear(IF(id = 1, d, d3)), toYear(CASE WHEN id = 1 THEN d ELSE d3 END), \
+            (COALESCE(d3, d) = '2026-01-01 00:00:00') \
+            FROM cond_ts ORDER BY id";
+        let rows = rest_query_rows(&http.addr, sql);
+        assert_eq!(rows.len(), 2, "[{phase}] `{sql}`");
+        for row in &rows {
+            assert_eq!(row[1].as_i64(), Some(2026), "[{phase}] toYear(COALESCE(d3, d))");
+            assert_eq!(row[2].as_i64(), Some(20_260_101), "[{phase}] toYYYYMMDD(COALESCE(d3, d))");
+            assert_eq!(row[3].as_i64(), Some(1_767_225_600), "[{phase}] toUnixTimestamp(COALESCE(d3, d))");
+            assert_eq!(row[4].as_str(), Some("2026-01-01"), "[{phase}] formatDateTime(COALESCE(d3, d))");
+            assert_eq!(row[5].as_i64(), Some(2026), "[{phase}] toYear(IF(...))");
+            assert_eq!(row[6].as_i64(), Some(2026), "[{phase}] toYear(CASE ...)");
+            assert!(json_cell_bool(&row[7]), "[{phase}] COALESCE(d3, d) = '2026-01-01 00:00:00'");
+        }
+        assert_eq!(
+            extract_i64_col0(&ch_http_json_rows(
+                &http.addr,
+                "SELECT id FROM cond_ts WHERE COALESCE(d3, d) = '2026-01-01 00:00:00' ORDER BY id"
+            )),
+            vec![1, 2],
+            "[{phase}] WHERE COALESCE(d3, d) = '2026-01-01 00:00:00'"
+        );
+    }
+
+    // 4. Retention DELETE over stored rows with mixed UTC offsets (both memtable and flushed).
+    for flushed in [false, true] {
+        let phase = if flushed { "flushed" } else { "memtable" };
+        let tbl = format!("ret_mixed_off_{phase}");
+        db.query(&format!(
+            "CREATE TABLE {tbl} (id UInt32, ts DateTime64(9)) ENGINE = MergeTree ORDER BY id"
+        ))
+        .unwrap();
+        let ndjson = format!(
+            "INSERT INTO {tbl} FORMAT JSONEachRow\n\
+             {{\"id\":1,\"ts\":\"2026-03-08 07:30:00\"}}\n\
+             {{\"id\":2,\"ts\":\"2026-03-08T02:30:00-05:00\"}}\n\
+             {{\"id\":3,\"ts\":\"2026-03-08T13:00:00+05:30\"}}\n\
+             {{\"id\":4,\"ts\":\"2026-03-08T07:30:00Z\"}}\n\
+             {{\"id\":5,\"ts\":\"2026-03-08T23:30:00-08:00\"}}\n\
+             {{\"id\":6,\"ts\":\"2026-03-09 00:30:00\"}}\n"
+        );
+        let (st, body) = send_http(&http.addr, "/", None, &ndjson);
+        assert_eq!(st, 200, "[{phase}] JSONEachRow insert failed: {body}");
+        if flushed {
+            db.custom_tables().flush_table(&tbl).unwrap();
+        }
+        // Row 5 is 2026-03-09T07:30:00Z and Row 6 is 2026-03-09T00:30:00Z; rows 1..=4 are 2026-03-08T07:30:00Z.
+        db.query(&format!("DELETE FROM {tbl} WHERE ts < '2026-03-09T00:00:00Z'"))
+            .unwrap();
+        assert_eq!(
+            extract_i64_col0(&rest_query_rows(
+                &http.addr,
+                &format!("SELECT id FROM {tbl} ORDER BY id")
+            )),
+            vec![5, 6],
+            "[{phase}] DELETE over mixed-offset stored rows must preserve [5, 6]"
+        );
+    }
+}
+
+#[test]
+fn datetime64_flushed_p7_p8_zonemap_topk_pgwire_cast_coalesce_and_join() {
+    let dir = DirGuard(temp_dir("p7_p8_topk_pgwire_join"));
+    let db = TrajectDb::open(DbConfig::new(&dir.0)).unwrap();
+    let http = spawn_server(db.clone(), "127.0.0.1:0", 4).unwrap();
+    let pg = spawn_pgwire_server_with_config(db.clone(), PgWireConfig::new("127.0.0.1:0")).unwrap();
+    let mut pg_conn = pg_connect(&pg.addr);
+
+    let pg_micros_1990: i64 = (631_152_000i64 - PG_EPOCH_UNIX_SECS) * 1_000_000;
+    let pg_micros_2026: i64 = (1_767_225_600i64 - PG_EPOCH_UNIX_SECS) * 1_000_000;
+
+    // 1. Flushed string-only AND int-only DateTime64(7) and DateTime64(8) segments for both
+    //    1990 and 2026 must never false-prune via 10x/100x zone-map over-scaling.
+    db.query(
+        "CREATE TABLE p78_seg (\
+            id UInt32, \
+            d7 DateTime64(7), \
+            d8 DateTime64(8)\
+        ) ENGINE = MergeTree ORDER BY id",
+    )
+    .unwrap();
+    db.query(
+        "INSERT INTO p78_seg VALUES \
+         (1, '1990-01-01 00:00:00', '1990-01-01 00:00:00'), \
+         (2, '2026-01-01 00:00:00', '2026-01-01 00:00:00')",
+    )
+    .unwrap();
+    db.custom_tables().flush_table("p78_seg").unwrap();
+    db.query(
+        "INSERT INTO p78_seg VALUES \
+         (3, 6311520000000000, 63115200000000000), \
+         (4, 17672256000000000, 176722560000000000)",
+    )
+    .unwrap();
+    db.custom_tables().flush_table("p78_seg").unwrap();
+
+    for col in ["d7", "d8"] {
+        for (pred, expected) in [
+            ("= '1990-01-01 00:00:00'", vec![1, 3]),
+            ("= '1990-01-01T00:00:00Z'", vec![1, 3]),
+            ("= '2026-01-01 00:00:00'", vec![2, 4]),
+            ("= '2026-01-01T00:00:00Z'", vec![2, 4]),
+            (">= '2026-01-01T00:00:00Z'", vec![2, 4]),
+            ("< '2000-01-01 00:00:00'", vec![1, 3]),
+        ] {
+            let sql = format!("SELECT id FROM p78_seg WHERE {col} {pred} ORDER BY id");
+            assert_eq!(
+                extract_i64_col0(&ch_http_json_rows(&http.addr, &sql)),
+                expected,
+                "HTTP `{sql}`"
+            );
+            assert_eq!(
+                pg_col0_ids(&pg_simple(&mut pg_conn, &sql)),
+                expected,
+                "PG `{sql}`"
+            );
+        }
+    }
+
+    // 2. PGwire COALESCE / IF / CASE across heterogeneous temporal precisions and
+    //    CAST(... AS DateTime64(7|8)) in both text and binary modes.
+    db.query(
+        "CREATE TABLE cond_cast_pg (\
+            id UInt32, \
+            d DateTime, \
+            d3 Nullable(DateTime64(3)), \
+            d4 DateTime64(4)\
+        ) ENGINE = MergeTree ORDER BY id",
+    )
+    .unwrap();
+    db.query(
+        "INSERT INTO cond_cast_pg VALUES \
+         (1, 1767225600, NULL, 17672256000000), \
+         (2, 1767225600, 1767225600000, 17672256000000)",
+    )
+    .unwrap();
+    for flushed in [false, true] {
+        if flushed {
+            db.custom_tables().flush_table("cond_cast_pg").unwrap();
+        }
+        let phase = if flushed { "flushed" } else { "memtable" };
+
+        let cond_sql = "SELECT id, \
+            COALESCE(d3, d), \
+            COALESCE(NULL, d), \
+            IF(id = 1, d, d3), \
+            CASE WHEN id = 1 THEN d ELSE d3 END, \
+            CAST('2026-01-01 00:00:00' AS DateTime64(7)), \
+            CAST('1990-01-01 00:00:00' AS DateTime64(8)), \
+            CAST(d4 AS DateTime64(8)), \
+            CAST(1767225600 AS TIMESTAMP), \
+            CAST(1767225600 AS DateTime), \
+            CAST(1767225600000 AS TIMESTAMP), \
+            COALESCE(d3, CAST(1767225600 AS TIMESTAMP)) \
+            FROM cond_cast_pg ORDER BY id";
+
+        let pg_txt = pg_simple(&mut pg_conn, cond_sql);
+        assert!(pg_txt.error.is_none(), "[{phase}] PG text cond/cast: {:?}", pg_txt.error);
+        assert_eq!(pg_txt.rows.len(), 2);
+        for (row_idx, row) in pg_txt.rows.iter().enumerate() {
+            for col_idx in [1usize, 2, 3, 4, 5, 7, 8, 9, 10, 11] {
+                assert_eq!(
+                    pg_cell_str(&row[col_idx]),
+                    "2026-01-01 00:00:00",
+                    "[{phase}] PG text row={row_idx} col={col_idx}"
+                );
+            }
+            assert_eq!(
+                pg_cell_str(&row[6]),
+                "1990-01-01 00:00:00",
+                "[{phase}] PG text row={row_idx} CAST 1990 AS DateTime64(8)"
+            );
+        }
+
+        let pg_bin = pg_extended(&mut pg_conn, cond_sql, &[], &[], &[], &[1]);
+        assert!(pg_bin.error.is_none(), "[{phase}] PG binary cond/cast: {:?}", pg_bin.error);
+        assert_eq!(pg_bin.rows.len(), 2);
+        for (row_idx, row) in pg_bin.rows.iter().enumerate() {
+            for col_idx in [1usize, 2, 3, 4, 5, 7, 8, 9, 10, 11] {
+                let raw = row[col_idx].as_deref().expect("non-null PG binary ts");
+                assert_eq!(raw.len(), 8);
+                assert_eq!(
+                    i64::from_be_bytes(raw.try_into().unwrap()),
+                    pg_micros_2026,
+                    "[{phase}] PG binary row={row_idx} col={col_idx}"
+                );
+            }
+            let raw_1990 = row[6].as_deref().expect("non-null PG binary 1990 ts");
+            assert_eq!(raw_1990.len(), 8);
+            assert_eq!(
+                i64::from_be_bytes(raw_1990.try_into().unwrap()),
+                pg_micros_1990,
+                "[{phase}] PG binary row={row_idx} CAST 1990 AS DateTime64(8)"
+            );
+        }
+
+        // HTTP & REST must also format heterogeneous COALESCE/IF/CASE to exact 2026-01-01!
+        let http_cond_sql = "SELECT id, COALESCE(d3, d), IF(id = 1, d, d3), \
+            CASE WHEN id = 1 THEN d ELSE d3 END FROM cond_cast_pg ORDER BY id";
+        for (proto, rows) in [
+            ("HTTP", ch_http_json_rows(&http.addr, http_cond_sql)),
+            ("REST", rest_query_rows(&http.addr, http_cond_sql)),
+        ] {
+            assert_eq!(rows.len(), 2, "[{phase}] {proto} cond_cast_pg");
+            for (row_idx, row) in rows.iter().enumerate() {
+                for (offset, cell) in row[1..=3].iter().enumerate() {
+                    let col_idx = offset + 1;
+                    assert_eq!(
+                        cell.as_str(),
+                        Some("2026-01-01 00:00:00"),
+                        "[{phase}] {proto} row={row_idx} col={col_idx}"
+                    );
+                }
+            }
+        }
+    }
+
+    // 3. Multi-table JOIN across tables with different DateTime64 precisions over HTTP, REST,
+    //    and PGwire (both text and binary).
+    db.query(
+        "CREATE TABLE join_a (id UInt32, ts DateTime64(3)) ENGINE = MergeTree ORDER BY id",
+    )
+    .unwrap();
+    db.query(
+        "CREATE TABLE join_b (id UInt32, ts DateTime64(6), ts4 DateTime64(4)) ENGINE = MergeTree ORDER BY id",
+    )
+    .unwrap();
+    db.query("INSERT INTO join_a VALUES (1, 1767225600000)").unwrap();
+    db.query("INSERT INTO join_b VALUES (1, 1767225600000000, 17672256000000)")
+        .unwrap();
+
+    for flushed in [false, true] {
+        if flushed {
+            db.custom_tables().flush_table("join_a").unwrap();
+            db.custom_tables().flush_table("join_b").unwrap();
+        }
+        let phase = if flushed { "flushed" } else { "memtable" };
+        let join_sql = "SELECT a.id, a.ts, b.ts, b.ts4, ts4, COALESCE(a.ts, b.ts) \
+            FROM join_a a JOIN join_b b ON a.id = b.id ORDER BY a.id";
+
+        for (proto, rows) in [
+            ("HTTP", ch_http_json_rows(&http.addr, join_sql)),
+            ("REST", rest_query_rows(&http.addr, join_sql)),
+        ] {
+            assert_eq!(rows.len(), 1, "[{phase}] {proto} JOIN");
+            for (offset, cell) in rows[0][1..=5].iter().enumerate() {
+                let col_idx = offset + 1;
+                assert_eq!(
+                    cell.as_str(),
+                    Some("2026-01-01 00:00:00"),
+                    "[{phase}] {proto} JOIN col={col_idx}"
+                );
+            }
+        }
+
+        let pg_txt = pg_simple(&mut pg_conn, join_sql);
+        assert!(pg_txt.error.is_none(), "[{phase}] PG text JOIN: {:?}", pg_txt.error);
+        assert_eq!(pg_txt.rows.len(), 1);
+        for (offset, cell) in pg_txt.rows[0][1..=5].iter().enumerate() {
+            let col_idx = offset + 1;
+            assert_eq!(
+                pg_cell_str(cell),
+                "2026-01-01 00:00:00",
+                "[{phase}] PG text JOIN col={col_idx}"
+            );
+        }
+
+        let pg_bin = pg_extended(&mut pg_conn, join_sql, &[], &[], &[], &[1]);
+        assert!(pg_bin.error.is_none(), "[{phase}] PG binary JOIN: {:?}", pg_bin.error);
+        assert_eq!(pg_bin.rows.len(), 1);
+        for (offset, cell) in pg_bin.rows[0][1..=5].iter().enumerate() {
+            let col_idx = offset + 1;
+            let raw = cell.as_deref().expect("non-null PG binary JOIN ts");
+            assert_eq!(raw.len(), 8);
+            assert_eq!(
+                i64::from_be_bytes(raw.try_into().unwrap()),
+                pg_micros_2026,
+                "[{phase}] PG binary JOIN col={col_idx}"
+            );
+        }
+    }
+
+    // 4. ORDER BY <col> LIMIT k (single-key and multi-key top-K) across all precisions 0..=9
+    //    mixing integer epochs and ISO strings across separate flushed segments + memtable.
+    db.query(
+        "CREATE TABLE topk_all_p (\
+            id UInt32, \
+            d DateTime, \
+            d0 DateTime64(0), \
+            d1 DateTime64(1), \
+            d2 DateTime64(2), \
+            d3 DateTime64(3), \
+            d4 DateTime64(4), \
+            d5 DateTime64(5), \
+            d6 DateTime64(6), \
+            d7 DateTime64(7), \
+            d8 DateTime64(8), \
+            d9 DateTime64(9)\
+        ) ENGINE = MergeTree ORDER BY id",
+    )
+    .unwrap();
+    // Row 1: 2026-06-01 (int epochs in flushed segment 1)
+    // 2026-06-01T00:00:00Z = 1_780_272_000
+    db.query(
+        "INSERT INTO topk_all_p VALUES \
+         (1, 1780272000, 1780272000, 17802720000, 178027200000, 1780272000000, \
+             17802720000000, 178027200000000, 1780272000000000, 17802720000000000, \
+             178027200000000000, 1780272000000000000)",
+    )
+    .unwrap();
+    // Row 2: 2025-01-01 (string in flushed segment 1)
+    db.query(
+        "INSERT INTO topk_all_p VALUES \
+         (2, '2025-01-01 00:00:00', '2025-01-01 00:00:00', '2025-01-01 00:00:00', \
+             '2025-01-01 00:00:00', '2025-01-01 00:00:00', '2025-01-01 00:00:00', \
+             '2025-01-01 00:00:00', '2025-01-01 00:00:00', '2025-01-01 00:00:00', \
+             '2025-01-01 00:00:00', '2025-01-01 00:00:00')",
+    )
+    .unwrap();
+    db.custom_tables().flush_table("topk_all_p").unwrap();
+    // Row 3: 2026-01-01 (int epochs in flushed segment 2)
+    db.query(
+        "INSERT INTO topk_all_p VALUES \
+         (3, 1767225600, 1767225600, 17672256000, 176722560000, 1767225600000, \
+             17672256000000, 176722560000000, 1767225600000000, 17672256000000000, \
+             176722560000000000, 1767225600000000000)",
+    )
+    .unwrap();
+    // Row 4: 2027-01-01 (ISO offset string in memtable: 2026-12-31T19:00:00-05:00 == 2027-01-01T00:00:00Z)
+    db.query(
+        "INSERT INTO topk_all_p VALUES \
+         (4, '2026-12-31T19:00:00-05:00', '2026-12-31T19:00:00-05:00', '2026-12-31T19:00:00-05:00', \
+             '2026-12-31T19:00:00-05:00', '2026-12-31T19:00:00-05:00', '2026-12-31T19:00:00-05:00', \
+             '2026-12-31T19:00:00-05:00', '2026-12-31T19:00:00-05:00', '2026-12-31T19:00:00-05:00', \
+             '2026-12-31T19:00:00-05:00', '2026-12-31T19:00:00-05:00')",
+    )
+    .unwrap();
+
+    for flushed in [false, true] {
+        if flushed {
+            db.custom_tables().flush_table("topk_all_p").unwrap();
+        }
+        let phase = if flushed { "all-flushed" } else { "mixed-mem-seg" };
+        // Chronological order: id=2 (2025-01-01) < id=3 (2026-01-01) < id=1 (2026-06-01) < id=4 (2027-01-01)
+        for col in ["d", "d0", "d1", "d2", "d3", "d4", "d5", "d6", "d7", "d8", "d9"] {
+            let full_asc = extract_i64_col0(&rest_query_rows(
+                &http.addr,
+                &format!("SELECT id FROM topk_all_p ORDER BY {col} ASC"),
+            ));
+            assert_eq!(full_asc, vec![2, 3, 1, 4], "[{phase}] full ORDER BY {col} ASC");
+
+            let top2_asc = extract_i64_col0(&rest_query_rows(
+                &http.addr,
+                &format!("SELECT id FROM topk_all_p ORDER BY {col} ASC LIMIT 2"),
+            ));
+            assert_eq!(top2_asc, vec![2, 3], "[{phase}] ORDER BY {col} ASC LIMIT 2");
+
+            let top2_desc = extract_i64_col0(&rest_query_rows(
+                &http.addr,
+                &format!("SELECT id FROM topk_all_p ORDER BY {col} DESC LIMIT 2"),
+            ));
+            assert_eq!(top2_desc, vec![4, 1], "[{phase}] ORDER BY {col} DESC LIMIT 2");
+
+            let multi_top2 = extract_i64_col0(&rest_query_rows(
+                &http.addr,
+                &format!("SELECT id FROM topk_all_p ORDER BY {col} ASC, id DESC LIMIT 2"),
+            ));
+            assert_eq!(
+                multi_top2,
+                vec![2, 3],
+                "[{phase}] ORDER BY {col} ASC, id DESC LIMIT 2"
+            );
+        }
+    }
+}
+
+#[test]
+fn pgwire_epoch_boundary_timestamp_casts_and_p78_ns_roundtrip() {
+    let dir = temp_dir("dt64_pg_epoch_casts_p78_ns");
+    let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+    let http = spawn_server(db.clone(), "127.0.0.1:0", 4).unwrap();
+    let pg = spawn_pgwire_server_with_config(db.clone(), PgWireConfig::new("127.0.0.1:0")).unwrap();
+    let mut pg_conn = pg_connect(&pg.addr);
+
+    // 1. PGwire text & binary for epoch-boundary string TIMESTAMP casts (< 1e15 ns and 1e12 ns).
+    let cast_sql =
+        "SELECT CAST('1970-01-12 13:46:40' AS TIMESTAMP), CAST('1970-01-01 00:16:40' AS TIMESTAMP)";
+    let expected_text = ["1970-01-12 13:46:40", "1970-01-01 00:16:40"];
+    let expected_micros = [
+        (1_000_000i64 - PG_EPOCH_UNIX_SECS) * 1_000_000,
+        (1_000i64 - PG_EPOCH_UNIX_SECS) * 1_000_000,
+    ];
+
+    let pg_txt = pg_simple(&mut pg_conn, cast_sql);
+    assert!(pg_txt.error.is_none(), "PG text cast error: {:?}", pg_txt.error);
+    assert_eq!(pg_txt.rows.len(), 1);
+    for (i, exp) in expected_text.iter().enumerate() {
+        assert_eq!(pg_cell_str(&pg_txt.rows[0][i]), *exp, "PG text cast col {i}");
+    }
+
+    let pg_bin = pg_extended(&mut pg_conn, cast_sql, &[], &[], &[], &[1, 1]);
+    assert!(pg_bin.error.is_none(), "PG binary cast error: {:?}", pg_bin.error);
+    assert_eq!(pg_bin.rows.len(), 1);
+    for (i, exp) in expected_micros.iter().enumerate() {
+        let raw = pg_bin.rows[0][i].as_deref().expect("non-null PG binary ts");
+        assert_eq!(raw.len(), 8);
+        let got = i64::from_be_bytes(raw.try_into().unwrap());
+        assert_eq!(got, *exp, "PG binary cast col {i}");
+    }
+
+    // 2. DateTime64(8) 1990-01-01 and DateTime64(7) 1971-06-01 stored as Unix nanoseconds
+    //    (e.g. via toDateTime64 / ClickHouse Native TCP) across memtable and flushed segments.
+    db.query(
+        "CREATE TABLE p78_ns (id UInt32, d7 DateTime64(7), d8 DateTime64(8)) ENGINE = MergeTree ORDER BY id",
+    )
+    .unwrap();
+    db.query(
+        "INSERT INTO p78_ns VALUES (1, toDateTime64('1971-06-01 00:00:00', 7), toDateTime64('1990-01-01 00:00:00', 8))",
+    )
+    .unwrap();
+
+    let exp_d7_secs: i64 = 44_582_400;
+    let exp_d8_secs: i64 = 631_152_000;
+    for flushed in [false, true] {
+        if flushed {
+            db.custom_tables().flush_table("p78_ns").unwrap();
+        }
+        let phase = if flushed { "flushed" } else { "memtable" };
+
+        let q_eq7 = "SELECT id FROM p78_ns WHERE d7 = '1971-06-01 00:00:00'";
+        let q_eq8 = "SELECT id FROM p78_ns WHERE d8 = '1990-01-01 00:00:00'";
+        assert_eq!(extract_i64_col0(&ch_http_json_rows(&http.addr, q_eq7)), vec![1], "[{phase}] d7 WHERE =");
+        assert_eq!(extract_i64_col0(&ch_http_json_rows(&http.addr, q_eq8)), vec![1], "[{phase}] d8 WHERE =");
+
+        let q_sel = "SELECT d7, d8, toUnixTimestamp(d7), toUnixTimestamp(d8) FROM p78_ns";
+        let rest = rest_query_rows(&http.addr, q_sel);
+        assert_eq!(rest.len(), 1);
+        assert_eq!(rest[0][0].as_str(), Some("1971-06-01 00:00:00"), "[{phase}] REST d7");
+        assert_eq!(rest[0][1].as_str(), Some("1990-01-01 00:00:00"), "[{phase}] REST d8");
+        assert_eq!(rest[0][2].as_i64(), Some(exp_d7_secs), "[{phase}] toUnixTimestamp(d7)");
+        assert_eq!(rest[0][3].as_i64(), Some(exp_d8_secs), "[{phase}] toUnixTimestamp(d8)");
+
+        let pg_r = pg_simple(&mut pg_conn, "SELECT d7, d8 FROM p78_ns");
+        assert!(pg_r.error.is_none(), "[{phase}] PG p78_ns error: {:?}", pg_r.error);
+        assert_eq!(pg_cell_str(&pg_r.rows[0][0]), "1971-06-01 00:00:00", "[{phase}] PG d7");
+        assert_eq!(pg_cell_str(&pg_r.rows[0][1]), "1990-01-01 00:00:00", "[{phase}] PG d8");
+    }
+}
