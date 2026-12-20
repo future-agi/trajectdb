@@ -29316,7 +29316,7 @@ fn store_may_have_duplicate_span_ids(
         if seg.is_cold_remote() || !seg.path.exists() {
             return (true, 0);
         }
-        total_live_rows = total_live_rows.saturating_add(seg.live_row_count() as u64);
+        total_live_rows = total_live_rows.saturating_add(seg.live_row_count());
         if total_live_rows > scan_row_cap {
             return (true, 0);
         }

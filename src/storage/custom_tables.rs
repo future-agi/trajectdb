@@ -72045,11 +72045,11 @@ fn resolve_local_offset(
         }
         0 => {
             // Spring-forward gap: subtract the pre-transition offset (matches PostgreSQL).
-            for idx in lo..hi.min(n) {
+            for (idx, &tr) in transitions.iter().enumerate().take(hi.min(n)).skip(lo) {
                 let prev = type_for_interval(idx);
                 let next = type_for_interval(idx + 1);
-                let lo_local = transitions[idx] + prev.utoff;
-                let hi_local = transitions[idx] + next.utoff;
+                let lo_local = tr + prev.utoff;
+                let hi_local = tr + next.utoff;
                 if local_secs >= lo_local && local_secs < hi_local {
                     return prev.utoff;
                 }
