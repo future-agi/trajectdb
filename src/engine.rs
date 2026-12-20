@@ -4740,14 +4740,17 @@ impl TrajectDb {
                                     let old_ver = span_lww_version(existing);
                                     let new_del = span_is_deleted(&sp);
                                     let old_del = span_is_deleted(existing);
-                                    let replay_rank = usize::from(allow_replay_eqver || new_del);
+                                    // Open-time WAL memtable replay always resolves equal-version
+                                    // live duplicates in WAL order (later wins), matching both
+                                    // level-1 and level-2 apply semantics (plain append paths can
+                                    // write equal-version live duplicates to the WAL at level 1).
                                     if crate::model::span::lww_winner_replaces(
                                         old_ver,
                                         old_del,
                                         0,
                                         new_ver,
                                         new_del,
-                                        replay_rank,
+                                        1,
                                     ) {
                                         replay_span_lsn.insert((sp.trace_id, sp.span_id), entry.lsn);
                                         span_memtable[existing_idx] = Arc::new(sp);
@@ -9478,12 +9481,12 @@ impl TrajectDb {
         }
     }
 
-    /// Persist the lowest Multi-Raft apply level applied to this database so open-time WAL replay
+    /// Persist the current Multi-Raft apply level applied to this database so open-time WAL replay
     /// reproduces the shard's exact apply semantics even when the Raft directory lives outside
-    /// `data_dir`.
+    /// `data_dir` (and advances cleanly when a shard adopts a higher apply level).
     pub(crate) fn note_raft_apply_level(&self, level: u32) {
-        let prev = self.raft_apply_level.fetch_min(level, Ordering::AcqRel);
-        if level < prev && !self.read_only {
+        let prev = self.raft_apply_level.swap(level, Ordering::AcqRel);
+        if level != prev && !self.read_only {
             let content = crate::cluster::apply_level::encode_apply_level_state(level);
             let _ = write_watermark_atomic(&self.raft_apply_level_path, &content);
         }
@@ -39763,9 +39766,18 @@ fn spans_logically_equal(
         return false;
     }
 
-    // Normalize omitted timestamps (`start_ns == 0 && end_ns == 0` -> stamped as `start == end`).
-    let timestamps_match = if incoming.start_ns == 0 && incoming.end_ns == 0 {
-        existing.start_ns == existing.end_ns
+    // Normalize omitted start timestamps (`start_ns == 0`):
+    // - `end_ns == 0` -> stamped as `start == end` (zero duration).
+    // - `end_ns > 0` -> either a relative duration from `latency_ms`/`duration_ms`
+    //   (`existing.end_ns - existing.start_ns == incoming.end_ns`) or an explicit future
+    //   `end_ns` (`existing.start_ns > 0 && existing.end_ns == incoming.end_ns`).
+    let timestamps_match = if incoming.start_ns == 0 {
+        if incoming.end_ns == 0 {
+            existing.start_ns == existing.end_ns
+        } else {
+            existing.end_ns.saturating_sub(existing.start_ns) == incoming.end_ns
+                || (existing.start_ns > 0 && existing.end_ns == incoming.end_ns)
+        }
     } else {
         existing.start_ns == incoming.start_ns
             && existing.end_ns == incoming.end_ns.max(incoming.start_ns)

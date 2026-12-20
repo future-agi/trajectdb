@@ -2334,6 +2334,11 @@ pub enum MultiRaftCmd {
     IngestSpanBatch {
         fencing_term: u64,
         spans_json: String,
+        /// Non-persisted proposal hint for the level-1 equal-version gate: `(span_index,
+        /// has_explicit_end)` for rows whose caller omitted a start time before replication
+        /// normalization stamped `now_unix_nanos()`. Stripped before appending to the Raft log so
+        /// committed entries stay byte-identical across builds.
+        omitted_start_hints: Vec<(usize, bool)>,
     },
     /// Atomically replicate and upsert a JSON-encoded batch of eval scores/annotations stamped with `fencing_term`,
     /// carrying optional caller `caller_role` & `tenant_scope` so followers enforce tenant isolation!
@@ -2417,10 +2422,21 @@ impl MultiRaftCmd {
 
     /// Build an `IngestSpanBatch` command from a normalized slice of `Span`s.
     pub fn from_spans(fencing_term: u64, spans: &[Span]) -> Self {
+        Self::from_spans_with_omitted_starts(fencing_term, spans, Vec::new())
+    }
+
+    /// Build an `IngestSpanBatch` command carrying non-persisted omitted-start-time hints for the
+    /// leader's pre-propose level-1 equal-version gate.
+    pub fn from_spans_with_omitted_starts(
+        fencing_term: u64,
+        spans: &[Span],
+        omitted_start_hints: Vec<(usize, bool)>,
+    ) -> Self {
         let arr = JsonValue::Array(spans.iter().map(|s| s.to_internal_json()).collect());
         Self::IngestSpanBatch {
             fencing_term,
             spans_json: arr.to_canonical_string(),
+            omitted_start_hints,
         }
     }
 
@@ -2590,6 +2606,7 @@ impl MultiRaftCmd {
             Self::IngestSpanBatch { spans_json, .. } => Self::IngestSpanBatch {
                 fencing_term: term,
                 spans_json,
+                omitted_start_hints: Vec::new(),
             },
             Self::IngestScoreBatch {
                 scores_json,
@@ -2663,10 +2680,27 @@ impl MultiRaftCmd {
             Self::IngestSpanBatch {
                 fencing_term,
                 spans_json,
+                omitted_start_hints,
             } => {
                 m.insert("op".into(), JsonValue::String("ingest_span_batch".into()));
                 m.insert("fencing_term".into(), JsonValue::Int(*fencing_term as i64));
                 m.insert("spans_json".into(), JsonValue::String(spans_json.clone()));
+                if !omitted_start_hints.is_empty() {
+                    m.insert(
+                        "omitted_start_hints".into(),
+                        JsonValue::Array(
+                            omitted_start_hints
+                                .iter()
+                                .map(|&(idx, explicit_end)| {
+                                    JsonValue::Array(vec![
+                                        JsonValue::Int(idx as i64),
+                                        JsonValue::Bool(explicit_end),
+                                    ])
+                                })
+                                .collect(),
+                        ),
+                    );
+                }
             }
             Self::IngestScoreBatch {
                 fencing_term,
@@ -2796,9 +2830,24 @@ impl MultiRaftCmd {
                         DbError::InvalidArgument("ingest_span_batch missing spans_json".into())
                     })?
                     .to_string();
+                let omitted_start_hints = v
+                    .get("omitted_start_hints")
+                    .and_then(|x| x.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|pair| {
+                                let elems = pair.as_array()?;
+                                let idx = elems.first()?.as_u64()? as usize;
+                                let explicit_end = elems.get(1)?.as_bool().unwrap_or(false);
+                                Some((idx, explicit_end))
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
                 Ok(Self::IngestSpanBatch {
                     fencing_term,
                     spans_json,
+                    omitted_start_hints,
                 })
             }
             "ingest_score_batch" => {
@@ -10771,7 +10820,27 @@ impl ShardRaftGroup {
                     *sql = materialized;
                 }
             }
-            MultiRaftCmd::IngestSpanBatch { spans_json, .. } => {
+            MultiRaftCmd::IngestSpanBatch {
+                spans_json,
+                omitted_start_hints,
+                ..
+            } => {
+                let mut effective_omitted_hints = omitted_start_hints.clone();
+                if check_eqver_below_level
+                    && self.db.is_pii_redaction_enabled()
+                    && let Ok(JsonValue::Array(arr)) = json::parse(spans_json)
+                {
+                    for (idx, item) in arr.iter().enumerate() {
+                        if crate::model::span::json_omits_span_start_time(item)
+                            && !effective_omitted_hints.iter().any(|&(i, _)| i == idx)
+                        {
+                            effective_omitted_hints.push((
+                                idx,
+                                crate::model::span::json_has_explicit_span_end_time(item),
+                            ));
+                        }
+                    }
+                }
                 let mut spans = MultiRaftCmd::parse_spans_json(spans_json)?;
                 writes_spans = !spans.is_empty();
                 if self.db.is_pii_redaction_enabled() {
@@ -10808,9 +10877,13 @@ impl ShardRaftGroup {
                 }
                 if check_eqver_below_level && !spans.is_empty() {
                     if let Some(ref legacy_json) = span_parts_legacy {
-                        legacy_lww_spans = Some(parse_spans_for_lww_gate(legacy_json)?);
+                        legacy_lww_spans = Some(parse_spans_for_lww_gate(
+                            legacy_json,
+                            &effective_omitted_hints,
+                        )?);
                     }
-                    let gate_spans = parse_spans_for_lww_gate(spans_json)?;
+                    let gate_spans =
+                        parse_spans_for_lww_gate(spans_json, &effective_omitted_hints)?;
                     pending_lww_spans = Some(crate::server::routes::ExtractedHttpLwwSpans {
                         spans: gate_spans,
                         write_policies: Vec::new(),
@@ -11283,8 +11356,8 @@ impl ShardRaftGroup {
                         } else {
                             false
                         };
-                        if downgrade_actual != downgrade_guess && attempt == 0 {
-                            attempt = 1;
+                        if downgrade_actual != downgrade_guess && attempt < 4 {
+                            attempt += 1;
                             drop(rt);
                             continue;
                         }
@@ -11339,11 +11412,17 @@ impl ShardRaftGroup {
             if rt.active_apply_level < level_req
                 && (!eqver_conflicts.is_empty() || unparseable_unapplied_idx.is_some())
             {
-                let rows = if let Some(bad_idx) = unparseable_unapplied_idx
-                    && eqver_conflicts.is_empty()
+                if eqver_conflicts.is_empty()
+                    && let Some(bad_idx) = unparseable_unapplied_idx
                 {
-                    format!("unparseable unapplied HTTP span entry at log index {bad_idx}")
-                } else {
+                    return Err(mixed_version_gate_error(format!(
+                        "shard {} {MIXED_VERSION_GATE_MSG}: waiting for unparseable unapplied \
+                         HTTP span entry at log index {bad_idx} to apply before admitting \
+                         LWW span writes at apply level {}; retry shortly",
+                        self.shard_id, rt.active_apply_level,
+                    )));
+                }
+                let rows = {
                     const MAX_SHOWN: usize = 8;
                     let shown: Vec<String> = eqver_conflicts
                         .iter()
@@ -11372,7 +11451,7 @@ impl ShardRaftGroup {
                     return Err(DbError::InvalidArgument(format!(
                         "shard {}: equal-version live span replacement is not supported at apply \
                          level {} (this build supports up to apply level {}; level {level_req} is \
-                         tracked by PR #306). Entire command refused before appending to the Raft \
+                         not yet defined). Entire command refused before appending to the Raft \
                          log. Conflicting row(s): {rows}. Send a higher _version, delete with a \
                          tombstone, or split out non-conflicting rows.",
                         self.shard_id, rt.active_apply_level, max_supported,
@@ -11665,7 +11744,7 @@ impl ShardRaftGroup {
             };
             let prior_spans = match cmd {
                 MultiRaftCmd::IngestSpanBatch { spans_json, .. } => {
-                    let Ok(spans) = parse_spans_for_lww_gate(&spans_json) else {
+                    let Ok(spans) = parse_spans_for_lww_gate(&spans_json, &[]) else {
                         continue;
                     };
                     spans
@@ -12675,8 +12754,14 @@ impl MultiRaftManager {
         spans: Vec<Span>,
         timeout: Duration,
     ) -> Result<ProposeOutcome> {
+        let omitted_start_hints: Vec<(usize, bool)> = spans
+            .iter()
+            .enumerate()
+            .filter(|(_, sp)| sp.start_ns == 0)
+            .map(|(i, sp)| (i, sp.end_ns > 0))
+            .collect();
         let normalized = normalize_spans_for_replication(spans);
-        let cmd = MultiRaftCmd::from_spans(0, &normalized);
+        let cmd = MultiRaftCmd::from_spans_with_omitted_starts(0, &normalized, omitted_start_hints);
         self.propose_cmd_quorum(shard_id, cmd, None, timeout)
     }
 
@@ -16552,8 +16637,25 @@ impl ShardLeaderRouter {
         spans: Vec<Span>,
         timeout: Duration,
     ) -> Result<ProposeReceipt> {
+        self.propose_span_batch_quorum_with_omitted_starts(shard_id, spans, Vec::new(), timeout)
+    }
+
+    /// [`Self::propose_span_batch_quorum`] carrying caller-detected omitted-start-time hints for
+    /// spans whose JSON omitted a start timestamp before [`Span::from_json`] stamped `now()`.
+    pub fn propose_span_batch_quorum_with_omitted_starts(
+        &self,
+        shard_id: u32,
+        spans: Vec<Span>,
+        mut omitted_start_hints: Vec<(usize, bool)>,
+        timeout: Duration,
+    ) -> Result<ProposeReceipt> {
+        for (i, sp) in spans.iter().enumerate() {
+            if sp.start_ns == 0 && !omitted_start_hints.iter().any(|&(idx, _)| idx == i) {
+                omitted_start_hints.push((i, sp.end_ns > 0));
+            }
+        }
         let normalized = normalize_spans_for_replication(spans);
-        let cmd = MultiRaftCmd::from_spans(0, &normalized);
+        let cmd = MultiRaftCmd::from_spans_with_omitted_starts(0, &normalized, omitted_start_hints);
         self.propose_cmd_with_failover(shard_id, &cmd, None, timeout)
     }
 
@@ -16702,8 +16804,18 @@ impl ShardLeaderRouter {
         expected_fencing_term: u64,
         timeout: Duration,
     ) -> Result<ProposeReceipt> {
+        let omitted_start_hints: Vec<(usize, bool)> = spans
+            .iter()
+            .enumerate()
+            .filter(|(_, sp)| sp.start_ns == 0)
+            .map(|(i, sp)| (i, sp.end_ns > 0))
+            .collect();
         let normalized = normalize_spans_for_replication(spans);
-        let cmd = MultiRaftCmd::from_spans(expected_fencing_term, &normalized);
+        let cmd = MultiRaftCmd::from_spans_with_omitted_starts(
+            expected_fencing_term,
+            &normalized,
+            omitted_start_hints,
+        );
         self.propose_cmd_with_failover(shard_id, &cmd, Some(expected_fencing_term), timeout)
     }
 
@@ -18953,38 +19065,37 @@ fn legacy_span_batch_json(spans_json: &str) -> Result<Option<String>> {
 }
 
 /// Parse an `IngestSpanBatch` JSON array for level-1 equal-version comparison without stamping
-/// `now_unix_nanos()` onto rows whose `start_ns` was omitted or `0`, so identical retries compare
-/// equal both while unapplied in the Raft log and after apply clamps `end_ns = start_ns`.
-fn parse_spans_for_lww_gate(spans_json: &str) -> Result<Vec<Span>> {
+/// `now_unix_nanos()` onto rows whose start time was omitted (either in `spans_json` or recorded
+/// in `omitted_start_hints` before replication normalization stamped a concrete clock), so
+/// identical retries compare equal both while unapplied in the Raft log and after apply.
+fn parse_spans_for_lww_gate(
+    spans_json: &str,
+    omitted_start_hints: &[(usize, bool)],
+) -> Result<Vec<Span>> {
     let v = json::parse(spans_json)?;
     let arr = v.as_array().ok_or_else(|| {
         DbError::InvalidArgument("spans_json must be a JSON array of spans".into())
     })?;
     let mut out = Vec::with_capacity(arr.len());
-    for item in arr {
+    for (idx, item) in arr.iter().enumerate() {
         let mut sp = Span::from_internal_json(item)?;
-        let start_was_zero_or_missing = item
-            .get("start_ns")
-            .is_none_or(|x| matches!(x, JsonValue::Null) || x.as_u64() == Some(0))
-            && item.get("start_time").is_none_or(|x| matches!(x, JsonValue::Null))
-            && item
-                .get("start_time_unix_nano")
-                .is_none_or(|x| matches!(x, JsonValue::Null))
-            && item.get("timestamp").is_none_or(|x| matches!(x, JsonValue::Null));
-        let end_was_zero_or_missing = item
-            .get("end_ns")
-            .is_none_or(|x| matches!(x, JsonValue::Null) || x.as_u64() == Some(0))
-            && item.get("end_time").is_none_or(|x| matches!(x, JsonValue::Null))
-            && item
-                .get("end_time_unix_nano")
-                .is_none_or(|x| matches!(x, JsonValue::Null))
-            && item.get("latency_ms").is_none_or(|x| matches!(x, JsonValue::Null))
-            && item.get("duration_ms").is_none_or(|x| matches!(x, JsonValue::Null));
-        if start_was_zero_or_missing {
+        crate::model::span::normalize_omitted_start_for_lww_gate(item, &mut sp);
+        if sp.start_ns != 0
+            && let Some(&(_, has_explicit_end)) =
+                omitted_start_hints.iter().find(|&&(i, _)| i == idx)
+        {
+            let duration = sp.end_ns.saturating_sub(sp.start_ns);
+            let clamped_explicit_end = if sp.end_ns > sp.start_ns {
+                sp.end_ns
+            } else {
+                0
+            };
             sp.start_ns = 0;
-            if end_was_zero_or_missing {
-                sp.end_ns = 0;
-            }
+            sp.end_ns = if has_explicit_end {
+                clamped_explicit_end
+            } else {
+                duration
+            };
         }
         out.push(sp);
     }
@@ -26134,6 +26245,7 @@ mod tests {
         let batch = |spans_json: String| MultiRaftCmd::IngestSpanBatch {
             fencing_term: 0,
             spans_json,
+            omitted_start_hints: Vec::new(),
         };
         // The spans parsed from it do have `parts`, outside the `input_messages` key.
         let refused_json = batch_json("refused");
@@ -31044,6 +31156,7 @@ mod tests {
         let spans = MultiRaftCmd::IngestSpanBatch {
             fencing_term: 1,
             spans_json: "[]".into(),
+            omitted_start_hints: Vec::new(),
         };
         let (_, _, strict) =
             MultiRaftCmd::from_log_bytes_strict(&spans.to_log_bytes_marking_owner(true, false))?;
@@ -31346,6 +31459,10 @@ mod tests {
                     assert!(
                         msg.contains(&expected_hex),
                         "{label}: refusal must name conflicting span_id {expected_hex}, got: {msg}"
+                    );
+                    assert!(
+                        !msg.contains("PR #"),
+                        "{label}: client-facing refusal must not reference PR numbers, got: {msg}"
                     );
                 }
                 other => panic!(
@@ -32018,6 +32135,285 @@ mod tests {
         drop(l1_group);
         drop(leader);
         drop(follower);
+        let _ = fs::remove_dir_all(dir);
+        Ok(())
+    }
+
+    /// Level-1 gate accepts byte-identical retries of spans sent without a start time across every
+    /// LWW-routed Multi-Raft write path (REST `?dedup_span_id=1`, `/api/v1/edge/sync` push,
+    /// ClickHouse HTTP `JSONEachRow`, ClickHouse HTTP `Native`, and `propose_span_batch_quorum`
+    /// with `start_ns == 0`), including rows with `latency_ms`, while still refusing changed
+    /// payloads with a non-retryable 400 (`InvalidArgument`) containing no internal PR numbers.
+    #[test]
+    fn level1_gate_accepts_omitted_start_identical_retries_across_http_and_raft() -> Result<()> {
+        let dir = temp_dir("l1_omitted_start_retries");
+        let db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("db")))?);
+        let mgr = MultiRaftManager::new(1, dir.join("raft"), "127.0.0.1:0");
+        let group = mgr.open_and_add_shard(ShardRaftConfig::new(
+            0,
+            1,
+            "127.0.0.1:0",
+            HashMap::new(),
+            dir.join("raft").join("shard_0"),
+            Arc::clone(&db),
+        ))?;
+        let _ = group.trigger_election()?;
+        group.apply_committed()?;
+        assert_eq!(group.apply_level(), APPLY_LEVEL_UNSTAMPED);
+
+        let assert_refused = |err: DbError, sid: SpanId, label: &str| {
+            let hex = sid.to_hex();
+            match err {
+                DbError::InvalidArgument(msg) => {
+                    assert!(msg.contains(&hex), "{label}: must name {hex}, got: {msg}");
+                    assert!(
+                        !msg.contains("PR #"),
+                        "{label}: refusal must not contain PR references, got: {msg}"
+                    );
+                }
+                other => panic!("{label}: expected InvalidArgument, got {other:?}"),
+            }
+        };
+
+        let http_cmd = |path: &str, query: &str, body: &[u8]| MultiRaftCmd::ApplyLocalHttpWrite {
+            fencing_term: 0,
+            method: "POST".into(),
+            path: path.into(),
+            query: query.into(),
+            body_b64: crate::codec::base64::base64_encode(body),
+            headers: BTreeMap::new(),
+            auth_token: None,
+            principal: None,
+        };
+
+        // 1. REST `?dedup_span_id=1` without start time (plain + latency_ms).
+        let tid = TraceId::new_random();
+        let rest_sid = SpanId::new_random();
+        let rest_lat_sid = SpanId::new_random();
+        let rest_body = format!(
+            r#"[{{"trace_id":"{}","span_id":"{}","name":"rest_nostart","_version":3}},{{"trace_id":"{}","span_id":"{}","name":"rest_lat","latency_ms":42,"_version":3}}]"#,
+            tid.to_hex(),
+            rest_sid.to_hex(),
+            tid.to_hex(),
+            rest_lat_sid.to_hex(),
+        );
+        group
+            .propose_cmd_local(http_cmd("/api/v1/spans/batch", "dedup_span_id=1", rest_body.as_bytes()), None)?
+            .expect("initial REST write commits");
+        std::thread::sleep(Duration::from_millis(5));
+        group
+            .propose_cmd_local(http_cmd("/api/v1/spans/batch", "dedup_span_id=1", rest_body.as_bytes()), None)?
+            .expect("byte-identical REST retry without start time must succeed at level 1");
+        let rest_changed = format!(
+            r#"[{{"trace_id":"{}","span_id":"{}","name":"rest_changed","_version":3}}]"#,
+            tid.to_hex(),
+            rest_sid.to_hex(),
+        );
+        let err = group
+            .propose_cmd_local(http_cmd("/api/v1/spans/batch", "dedup_span_id=1", rest_changed.as_bytes()), None)
+            .expect_err("changed REST payload without start time must still be refused");
+        assert_refused(err, rest_sid, "REST omitted-start changed");
+        let rest_lat_changed = format!(
+            r#"[{{"trace_id":"{}","span_id":"{}","name":"rest_lat","latency_ms":99,"_version":3}}]"#,
+            tid.to_hex(),
+            rest_lat_sid.to_hex(),
+        );
+        let err = group
+            .propose_cmd_local(http_cmd("/api/v1/spans/batch", "dedup_span_id=1", rest_lat_changed.as_bytes()), None)
+            .expect_err("changed latency_ms without start time must still be refused");
+        assert_refused(err, rest_lat_sid, "REST omitted-start latency_ms changed");
+
+        // 2. `/api/v1/edge/sync` push without start time.
+        let es_sid = SpanId::new_random();
+        let es_body = format!(
+            r#"{{"mode":"push","spans":[{{"trace_id":"{}","span_id":"{}","name":"edge_nostart","_version":5,"is_deleted":0}}]}}"#,
+            tid.to_hex(),
+            es_sid.to_hex(),
+        );
+        group
+            .propose_cmd_local(http_cmd("/api/v1/edge/sync", "", es_body.as_bytes()), None)?
+            .expect("initial edge/sync commits");
+        std::thread::sleep(Duration::from_millis(5));
+        group
+            .propose_cmd_local(http_cmd("/api/v1/edge/sync", "", es_body.as_bytes()), None)?
+            .expect("byte-identical edge/sync retry without start time must succeed at level 1");
+        let es_changed = format!(
+            r#"{{"mode":"push","spans":[{{"trace_id":"{}","span_id":"{}","name":"edge_changed","_version":5,"is_deleted":0}}]}}"#,
+            tid.to_hex(),
+            es_sid.to_hex(),
+        );
+        let err = group
+            .propose_cmd_local(http_cmd("/api/v1/edge/sync", "", es_changed.as_bytes()), None)
+            .expect_err("changed edge/sync payload without start time must still be refused");
+        assert_refused(err, es_sid, "edge/sync omitted-start changed");
+
+        // 3. ClickHouse HTTP `JSONEachRow` without start time.
+        let ch_sid = SpanId::new_random();
+        let ch_body = format!(
+            r#"{{"trace_id":"{}","span_id":"{}","name":"ch_nostart","_version":4,"is_deleted":0}}"#,
+            tid.to_hex(),
+            ch_sid.to_hex(),
+        );
+        group
+            .propose_cmd_local(
+                http_cmd("/", "query=INSERT%20INTO%20spans%20FORMAT%20JSONEachRow", ch_body.as_bytes()),
+                None,
+            )?
+            .expect("initial CH JSONEachRow commits");
+        std::thread::sleep(Duration::from_millis(5));
+        group
+            .propose_cmd_local(
+                http_cmd("/", "query=INSERT%20INTO%20spans%20FORMAT%20JSONEachRow", ch_body.as_bytes()),
+                None,
+            )?
+            .expect("byte-identical CH JSONEachRow retry without start time must succeed at level 1");
+        let ch_changed = format!(
+            r#"{{"trace_id":"{}","span_id":"{}","name":"ch_changed","_version":4,"is_deleted":0}}"#,
+            tid.to_hex(),
+            ch_sid.to_hex(),
+        );
+        let err = group
+            .propose_cmd_local(
+                http_cmd("/", "query=INSERT%20INTO%20spans%20FORMAT%20JSONEachRow", ch_changed.as_bytes()),
+                None,
+            )
+            .expect_err("changed CH JSONEachRow without start time must still be refused");
+        assert_refused(err, ch_sid, "CH JSONEachRow omitted-start changed");
+
+        // 4. ClickHouse HTTP `Native` without `start_ns` column.
+        let nat_sid = SpanId::new_random();
+        let native_cols = vec![
+            "trace_id".to_string(),
+            "span_id".to_string(),
+            "name".to_string(),
+            "_version".to_string(),
+            "is_deleted".to_string(),
+        ];
+        let mut nat_row = BTreeMap::new();
+        nat_row.insert("trace_id".into(), JsonValue::String(tid.to_hex()));
+        nat_row.insert("span_id".into(), JsonValue::String(nat_sid.to_hex()));
+        nat_row.insert("name".into(), JsonValue::String("native_nostart".into()));
+        nat_row.insert("_version".into(), JsonValue::Int(6));
+        nat_row.insert("is_deleted".into(), JsonValue::Int(0));
+        let nat_bytes =
+            crate::server::clickhouse_tcp::encode_http_native_block(&native_cols, &[nat_row.clone()]);
+        group
+            .propose_cmd_local(
+                http_cmd("/", "query=INSERT%20INTO%20spans%20FORMAT%20Native", &nat_bytes),
+                None,
+            )?
+            .expect("initial CH Native commits");
+        std::thread::sleep(Duration::from_millis(5));
+        group
+            .propose_cmd_local(
+                http_cmd("/", "query=INSERT%20INTO%20spans%20FORMAT%20Native", &nat_bytes),
+                None,
+            )?
+            .expect("byte-identical CH Native retry without start time must succeed at level 1");
+        nat_row.insert("name".into(), JsonValue::String("native_changed".into()));
+        let nat_changed_bytes =
+            crate::server::clickhouse_tcp::encode_http_native_block(&native_cols, &[nat_row]);
+        let err = group
+            .propose_cmd_local(
+                http_cmd("/", "query=INSERT%20INTO%20spans%20FORMAT%20Native", &nat_changed_bytes),
+                None,
+            )
+            .expect_err("changed CH Native without start time must still be refused");
+        assert_refused(err, nat_sid, "CH Native omitted-start changed");
+
+        // 5. Direct `MultiRaftManager::propose_span_batch_quorum` with `start_ns == 0`.
+        let quorum_sid = SpanId::new_random();
+        let make_quorum_span = |name: &str| {
+            let mut sp = Span {
+                trace_id: tid,
+                span_id: quorum_sid,
+                name: name.to_string(),
+                start_ns: 0,
+                end_ns: 0,
+                ..Span::default()
+            };
+            sp.attributes.insert("_version".into(), JsonValue::Int(2));
+            sp
+        };
+        let r1 = mgr.propose_span_batch_quorum(0, vec![make_quorum_span("quorum_nostart")], Duration::from_secs(5))?;
+        assert!(matches!(r1, ProposeOutcome::Committed(_)), "initial quorum span commits: {r1:?}");
+        std::thread::sleep(Duration::from_millis(5));
+        let r2 = mgr.propose_span_batch_quorum(0, vec![make_quorum_span("quorum_nostart")], Duration::from_secs(5))?;
+        assert!(
+            matches!(r2, ProposeOutcome::Committed(_)),
+            "identical propose_span_batch_quorum retry with start_ns=0 must succeed at level 1: {r2:?}"
+        );
+        let q_err = mgr
+            .propose_span_batch_quorum(0, vec![make_quorum_span("quorum_changed")], Duration::from_secs(5))
+            .expect_err("changed propose_span_batch_quorum with start_ns=0 must still be refused");
+        assert_refused(q_err, quorum_sid, "propose_span_batch_quorum omitted-start changed");
+
+        drop(group);
+        drop(mgr);
+        drop(db);
+        let _ = fs::remove_dir_all(dir);
+        Ok(())
+    }
+
+    /// Level-1 open-time WAL memtable replay MUST match dev: when plain-append entries write two
+    /// equal-key, equal-version live copies into the WAL on a level-1 replica, reopening without
+    /// flushing MUST retain the later live copy in the memtable.
+    #[test]
+    fn level1_open_time_wal_memtable_replay_keeps_later_live_duplicate() -> Result<()> {
+        let dir = temp_dir("l1_wal_memtable_replay_later_wins");
+        let db_path = dir.join("db");
+        let tid = TraceId::new_random();
+        let sid = SpanId::new_random();
+        {
+            let db = Arc::new(TrajectDb::open(DbConfig::new(&db_path))?);
+            let group = ShardRaftGroup::open(ShardRaftConfig::new(
+                12,
+                1,
+                "127.0.0.1:0",
+                HashMap::new(),
+                dir.join("raft"),
+                Arc::clone(&db),
+            ))?;
+            let _ = group.trigger_election()?;
+            group.apply_committed()?;
+            assert_eq!(group.apply_level(), APPLY_LEVEL_UNSTAMPED);
+
+            for name in ["first_live_copy", "second_live_copy"] {
+                let body = format!(
+                    r#"[{{"trace_id":"{}","span_id":"{}","name":"{}","start_ns":1770000000000000000,"end_ns":1770000000001000000,"_version":7}}]"#,
+                    tid.to_hex(),
+                    sid.to_hex(),
+                    name,
+                );
+                let (idx, _, _) = group
+                    .propose_cmd_local(
+                        MultiRaftCmd::ApplyLocalHttpWrite {
+                            fencing_term: 0,
+                            method: "POST".into(),
+                            path: "/api/v1/spans/batch".into(),
+                            query: String::new(),
+                            body_b64: crate::codec::base64::base64_encode(body.as_bytes()),
+                            headers: BTreeMap::new(),
+                            auth_token: None,
+                            principal: None,
+                        },
+                        None,
+                    )?
+                    .expect("plain REST append commits at level 1");
+                assert_eq!(group.last_applied_index(), idx);
+            }
+            drop(group);
+            drop(db);
+        }
+        // Reopen without flush: open-time WAL replay runs with recorded level 1.
+        let reopened = TrajectDb::open(DbConfig::new(&db_path))?;
+        let spans = reopened.get_trace_spans(&tid)?;
+        assert_eq!(spans.len(), 1, "WAL replay collapses duplicate keys to one memtable slot");
+        assert_eq!(
+            spans[0].name, "second_live_copy",
+            "level-1 open-time WAL memtable replay must match dev (later live copy wins)"
+        );
+        drop(reopened);
         let _ = fs::remove_dir_all(dir);
         Ok(())
     }
@@ -37819,6 +38215,7 @@ mod routed_replication_tests {
             MultiRaftCmd::IngestSpanBatch {
                 fencing_term: 1,
                 spans_json: "[]".into(),
+                omitted_start_hints: Vec::new(),
             },
             MultiRaftCmd::IngestScoreBatch {
                 fencing_term: 1,

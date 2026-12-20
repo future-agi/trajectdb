@@ -118,14 +118,14 @@ pub const LEVEL_CLICKHOUSE_INSERT_MISSING_TABLE_CLASS: u32 = 2;
 /// identical retries as strict no-ops) across span storage, incremental materialized views, and
 /// streaming rollups. Below it, an equal-`_version` live write keeps the earlier live row so
 /// mixed-build replicas apply identically. Outside Multi-Raft apply, later-write-wins always
-/// applies. Tracked for adoption in apply-level-2 PR #306.
+/// applies. Reserved for adoption when a future release defines apply level 2.
 pub const LEVEL_EQUAL_VERSION_SPAN_REPLACE: u32 = 2;
 
 /// First level at which Multi-Raft apply retracts prior contributions from a global (no
 /// `GROUP BY`, empty `group_key`) incremental materialized view when an LWW update or tombstone
 /// replaces a seen span. Below it, `retract_seen_record` returns early on an empty `group_key`,
 /// matching earlier builds. Outside Multi-Raft apply, global MV retraction always applies.
-/// Tracked for adoption in apply-level-2 PR #306.
+/// Reserved for adoption when a future release defines apply level 2.
 pub const LEVEL_GLOBAL_MV_RETRACTION: u32 = 2;
 
 /// First level at which Multi-Raft apply records a migration record or rollback whose statement

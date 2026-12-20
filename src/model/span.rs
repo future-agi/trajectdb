@@ -1961,6 +1961,54 @@ pub(crate) fn parse_optional_embedding(row: &JsonValue) -> Result<Option<Vec<f32
 }
 
 /// The first non-null alias wins, but a malformed value is always an ingest error.
+/// Return `true` when `v` does not carry an explicit start timestamp (`start_ns`, `start_time`,
+/// `start_time_unix_nano`, or `timestamp`), matching [`Span::from_json`]'s fallback to
+/// `now_unix_nanos()`.
+pub fn json_omits_span_start_time(v: &JsonValue) -> bool {
+    v.get("start_ns")
+        .is_none_or(|x| matches!(x, JsonValue::Null) || x.as_u64() == Some(0))
+        && v.get("start_time")
+            .is_none_or(|x| matches!(x, JsonValue::Null))
+        && v.get("start_time_unix_nano")
+            .is_none_or(|x| matches!(x, JsonValue::Null))
+        && v.get("timestamp")
+            .is_none_or(|x| matches!(x, JsonValue::Null))
+}
+
+/// Return `true` when `v` carries an explicit non-zero end timestamp (`end_ns`, `end_time`, or
+/// `end_time_unix_nano`).
+pub fn json_has_explicit_span_end_time(v: &JsonValue) -> bool {
+    v.get("end_ns")
+        .is_some_and(|x| !matches!(x, JsonValue::Null) && x.as_u64() != Some(0))
+        || v.get("end_time")
+            .is_some_and(|x| !matches!(x, JsonValue::Null))
+        || v.get("end_time_unix_nano")
+            .is_some_and(|x| !matches!(x, JsonValue::Null))
+}
+
+/// Normalize a `Span` parsed from `v` for pre-propose equal-version comparison when `v` omitted
+/// its start timestamp: sets `start_ns` to `0` and preserves either the relative duration
+/// (`latency_ms`/`duration_ms`) or an explicit future `end_ns` (clamped to `0` when
+/// `end_ns <= start_ns`, matching ingest clamping).
+pub fn normalize_omitted_start_for_lww_gate(v: &JsonValue, sp: &mut Span) {
+    if !json_omits_span_start_time(v) {
+        return;
+    }
+    let has_explicit_end = json_has_explicit_span_end_time(v);
+    let duration = sp.end_ns.saturating_sub(sp.start_ns);
+    let clamped_explicit_end = if sp.end_ns > sp.start_ns {
+        sp.end_ns
+    } else {
+        0
+    };
+    sp.start_ns = 0;
+    sp.end_ns = if has_explicit_end {
+        clamped_explicit_end
+    } else {
+        duration
+    };
+}
+
 fn parse_span_time(row: &JsonValue, fields: &[&str]) -> Result<Option<u64>> {
     let mut chosen = None;
     for &field in fields {

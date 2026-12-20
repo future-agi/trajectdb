@@ -8261,6 +8261,7 @@ pub(crate) fn extract_http_lww_spans_for_raft_propose(
         for item in arr {
             let norm = normalize_edge_sync_span_json(item);
             let mut sp = Span::from_json(&norm)?;
+            crate::model::span::normalize_omitted_start_for_lww_gate(&norm, &mut sp);
             apply_span_builtin_extensions_with_exts(&span_exts, &norm, &mut sp);
             spans.push(sp);
         }
@@ -8304,6 +8305,7 @@ pub(crate) fn extract_http_lww_spans_for_raft_propose(
             for item in arr.iter_mut() {
                 strip_spoofed_internal_raw_id_attrs(item);
                 let mut sp = Span::from_json(item)?;
+                crate::model::span::normalize_omitted_start_for_lww_gate(item, &mut sp);
                 apply_span_builtin_extensions_with_exts(&span_exts, item, &mut sp);
                 spans.push(sp);
             }
@@ -8314,12 +8316,14 @@ pub(crate) fn extract_http_lww_spans_for_raft_propose(
             for item in arr.iter_mut() {
                 strip_spoofed_internal_raw_id_attrs(item);
                 let mut sp = Span::from_json(item)?;
+                crate::model::span::normalize_omitted_start_for_lww_gate(item, &mut sp);
                 apply_span_builtin_extensions_with_exts(&span_exts, item, &mut sp);
                 spans.push(sp);
             }
         } else {
             strip_spoofed_internal_raw_id_attrs(&mut val);
             let mut sp = Span::from_json(&val)?;
+            crate::model::span::normalize_omitted_start_for_lww_gate(&val, &mut sp);
             apply_span_builtin_extensions_with_exts(&span_exts, &val, &mut sp);
             spans.push(sp);
         }
@@ -8381,6 +8385,7 @@ pub(crate) fn extract_http_lww_spans_for_raft_propose(
                 strip_spoofed_internal_raw_id_attrs_map(&mut row_map);
                 let v = JsonValue::Object(row_map);
                 let mut sp = Span::from_json(&v)?;
+                crate::model::span::normalize_omitted_start_for_lww_gate(&v, &mut sp);
                 apply_span_builtin_extensions_with_exts(&span_exts, &v, &mut sp);
                 spans.push(sp);
             }
@@ -8409,6 +8414,7 @@ pub(crate) fn extract_http_lww_spans_for_raft_propose(
                 let mut v = json::parse(l)?;
                 strip_spoofed_internal_raw_id_attrs(&mut v);
                 let mut sp = Span::from_json(&v)?;
+                crate::model::span::normalize_omitted_start_for_lww_gate(&v, &mut sp);
                 apply_span_builtin_extensions_with_exts(&span_exts, &v, &mut sp);
                 spans.push(sp);
             }
