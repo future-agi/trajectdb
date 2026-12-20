@@ -4784,6 +4784,12 @@ pub struct ShardRaftConfig {
     /// Explicitly mark that multiple Multi-Raft shard groups share `db`, so shared-store keyed
     /// snapshot scoping is active before any second shard group opens or serves RPCs.
     pub shared_db: bool,
+    /// Allow auto-detecting shared-DB mode from populated sibling `multi_raft/shard_*`
+    /// directories under `db`'s `data_dir`. Defaults to `true` for library callers upgrading from
+    /// older multi-shard layouts; explicitly calling `Self::with_shared_db(false)` sets this to
+    /// `false` so single-group processes (such as `trajectdb serve`) stay single-group even if
+    /// stale sibling shard directories remain on disk after a shard ID change.
+    auto_detect_disk_sibling_shared: bool,
     /// When `true` and `key_ring` has a master key, allow one-time upgrade migration of an
     /// unmigrated all-plaintext legacy Raft shard directory (no `raft_tde.marker` and zero
     /// encrypted files) by loading plaintext and immediately rewriting every file encrypted.
@@ -4817,13 +4823,16 @@ impl ShardRaftConfig {
                 v == "1" || v.eq_ignore_ascii_case("true")
             }),
             shared_db: false,
+            auto_detect_disk_sibling_shared: true,
             migrate_legacy_plaintext_raft: false,
         }
     }
 
-    /// Explicitly mark that multiple Multi-Raft shard groups share `db`.
+    /// Explicitly mark whether multiple Multi-Raft shard groups share `db`. Passing `false`
+    /// pins single-group mode and disables sibling-directory auto-detection.
     pub fn with_shared_db(mut self, shared: bool) -> Self {
         self.shared_db = shared;
+        self.auto_detect_disk_sibling_shared = shared;
         self
     }
 
@@ -6101,12 +6110,15 @@ impl ShardRaftGroup {
         sweep_stale_fallback_staging_dirs(&persist_dir);
 
         // Auto-detect shared-DB layout when Raft metadata lives directly under the DB's own
-        // `data_dir` and sibling `shard_*` directories already exist on disk.
-        let disk_sibling_shared = cfg
-            .db
-            .config_data_dir()
-            .ok()
-            .is_some_and(|db_dir| db_dir == cfg.data_dir)
+        // `data_dir` and populated sibling `shard_*` directories already exist on disk, unless
+        // the caller explicitly opted into single-group mode via `with_shared_db(false)` (e.g.,
+        // `trajectdb serve`, where stale `shard_*` directories can remain after a shard ID change).
+        let disk_sibling_shared = cfg.auto_detect_disk_sibling_shared
+            && cfg
+                .db
+                .config_data_dir()
+                .ok()
+                .is_some_and(|db_dir| db_dir == cfg.data_dir)
             && has_sibling_shard_dir(&cfg.data_dir.join("multi_raft"), cfg.shard_id);
         let effective_shared_db =
             cfg.shared_db || disk_sibling_shared || cfg.db.is_shared_raft_store().unwrap_or(false);
@@ -6142,7 +6154,7 @@ impl ShardRaftGroup {
         let (has_any_raft, has_enc_raft) = if active_kr.is_some()
             && !tde_marker_exists
             && !migrating_marker_exists
-            && (cfg.preserve_downgrade || cfg.migrate_legacy_plaintext_raft)
+            && cfg.migrate_legacy_plaintext_raft
         {
             inspect_raft_dir_encryption(&persist_dir)?
         } else {
@@ -6150,9 +6162,13 @@ impl ShardRaftGroup {
         };
         let legacy_plaintext_dir = has_any_raft && !has_enc_raft;
         // Honour `preserve_downgrade` for the entire group lifetime on legacy plaintext or fresh
-        // empty shard directories before any KMS migration starts. Once `raft_tde_migrating.marker`
-        // or `raft_tde.marker` exists, the migration cannot be reversed.
-        let skip_tde_for_preserve_downgrade = cfg.preserve_downgrade
+        // empty shard directories before any KMS migration starts, when legacy plaintext Raft
+        // migration is enabled (as in `trajectdb serve --kms-key-file`). Keeping this gated on
+        // `migrate_legacy_plaintext_raft` prevents embedded callers with migration disabled from
+        // producing an unopenable plaintext directory once `preserve_downgrade` is later cleared.
+        // Once `raft_tde_migrating.marker` or `raft_tde.marker` exists, migration is irreversible.
+        let skip_tde_for_preserve_downgrade = cfg.migrate_legacy_plaintext_raft
+            && cfg.preserve_downgrade
             && !tde_marker_exists
             && !migrating_marker_exists
             && !has_enc_raft;
@@ -14758,6 +14774,9 @@ pub struct MultiRaftNodeConfig {
     /// to every shard attached via `add_shard(...)` so shared-store snapshot scoping is active
     /// before the second shard opens.
     pub shared_db: bool,
+    /// Allow auto-detecting shared-DB mode from populated sibling `multi_raft/shard_*`
+    /// directories under the database's `data_dir`. Set to `false` by `with_shared_db(false)`.
+    auto_detect_disk_sibling_shared: bool,
     /// When `true` and `key_ring` has a master key, allow one-time upgrade migration of an
     /// unmigrated all-plaintext legacy Raft shard directory to KMS encryption on open.
     pub migrate_legacy_plaintext_raft: bool,
@@ -14785,6 +14804,7 @@ impl MultiRaftNodeConfig {
             peer_auth_token: env_raft_peer_token(),
             allowed_peer_identities: Vec::new(),
             shared_db: false,
+            auto_detect_disk_sibling_shared: true,
             migrate_legacy_plaintext_raft: false,
         }
     }
@@ -14831,9 +14851,12 @@ impl MultiRaftNodeConfig {
         self
     }
 
-    /// Mark that multiple shard consensus groups on this node share a single `TrajectDb`.
+    /// Explicitly mark whether multiple shard consensus groups on this node share a single
+    /// `TrajectDb`. Passing `false` pins single-group mode and disables sibling-directory
+    /// auto-detection.
     pub fn with_shared_db(mut self, shared: bool) -> Self {
         self.shared_db = shared;
+        self.auto_detect_disk_sibling_shared = shared;
         self
     }
 
@@ -14872,6 +14895,7 @@ pub struct MultiRaftClusterNode {
     peer_auth_token: Option<String>,
     allowed_peer_identities: Vec<String>,
     shared_db: bool,
+    auto_detect_disk_sibling_shared: bool,
     migrate_legacy_plaintext_raft: bool,
     partitioned: Arc<AtomicBool>,
     test_delay_next_propose_ms: Arc<std::sync::atomic::AtomicU64>,
@@ -14959,6 +14983,7 @@ impl MultiRaftClusterNode {
             peer_auth_token: cfg.peer_auth_token,
             allowed_peer_identities: cfg.allowed_peer_identities,
             shared_db: cfg.shared_db,
+            auto_detect_disk_sibling_shared: cfg.auto_detect_disk_sibling_shared,
             migrate_legacy_plaintext_raft: cfg.migrate_legacy_plaintext_raft,
             partitioned,
             test_delay_next_propose_ms: Arc::new(std::sync::atomic::AtomicU64::new(0)),
@@ -15147,6 +15172,7 @@ impl MultiRaftClusterNode {
                 .manager
                 .sibling_groups_sharing_db(&cfg.db, shard_id)
                 .is_empty();
+        cfg.auto_detect_disk_sibling_shared = self.auto_detect_disk_sibling_shared;
         self.add_shard_with_config(cfg)
     }
 
@@ -15198,6 +15224,9 @@ impl MultiRaftClusterNode {
             if self.migrate_legacy_plaintext_raft {
                 cfg.migrate_legacy_plaintext_raft = true;
             }
+        }
+        if !self.auto_detect_disk_sibling_shared && !cfg.shared_db {
+            cfg.auto_detect_disk_sibling_shared = false;
         }
         let peer_pairs: Vec<(u64, String)> = cfg
             .peers
@@ -19440,6 +19469,32 @@ fn persist_owned_keys(
     }
 }
 
+/// Return `true` iff `tail` (containing no `\n`) is a valid incomplete prefix of a plaintext
+/// `append_owned_keys_delta` line (`+"<canonical_json_string>\n`).
+fn is_torn_owned_keys_delta_prefix(tail: &[u8]) -> bool {
+    if tail == b"+" {
+        return true;
+    }
+    if !tail.starts_with(b"+\"") {
+        return false;
+    }
+    let mut escaped = false;
+    let body = &tail[2..];
+    for (idx, &b) in body.iter().enumerate() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if b == b'\\' {
+            escaped = true;
+        } else if b == b'"' {
+            // Only a final closing quote (truncated right before `\n`) is a valid prefix.
+            return idx + 1 == body.len();
+        }
+    }
+    true
+}
+
 fn append_owned_keys_delta(
     path: &Path,
     shard_id: u32,
@@ -19465,12 +19520,18 @@ fn append_owned_keys_delta(
             return atomic_write_file(path, &frame);
         }
         // If a legacy single-envelope file exists on disk, upgrade it to `OKD1` framing once
-        // before appending delta frames so every subsequent delta stays O(delta).
+        // before appending delta frames so every subsequent delta stays O(delta). If an empty
+        // 0-byte file exists, write frame 0 atomically so frame 0 is never torn.
         {
             let mut prefix = [0u8; 4];
             let mut existing = fs::File::open(path)?;
             let n = existing.read(&mut prefix)?;
-            if n > 0 && &prefix[..n] != OWNED_KEYS_ENC_FRAME_MAGIC {
+            if n == 0 {
+                let mut plain = buf.into_bytes();
+                let frame = seal_owned_keys_frame(shard_id, &mut plain, kr)?;
+                return atomic_write_file(path, &frame);
+            }
+            if &prefix[..n] != OWNED_KEYS_ENC_FRAME_MAGIC {
                 let mut merged = load_owned_keys(path, shard_id, Some(kr))?.unwrap_or_default();
                 for k in added {
                     merged.insert(k.clone());
@@ -19484,6 +19545,9 @@ fn append_owned_keys_delta(
         f.write_all(&frame)?;
         f.sync_data()?;
         return Ok(());
+    }
+    if !path.exists() || fs::metadata(path).is_ok_and(|m| m.len() == 0) {
+        return atomic_write_file(path, buf.as_bytes());
     }
     let mut f = OpenOptions::new().create(true).append(true).open(path)?;
     f.write_all(buf.as_bytes())?;
@@ -19585,10 +19649,24 @@ fn load_owned_keys(
         let valid_len = last_nl + 1;
         parse_owned_keys_lines(&raw[..valid_len], &mut set)?;
         if valid_len < raw.len() {
+            if !is_torn_owned_keys_delta_prefix(&raw[valid_len..]) {
+                return Err(DbError::Corruption(format!(
+                    "corrupt trailing entry in shard {shard_id} owned_keys.state"
+                )));
+            }
             let f = OpenOptions::new().write(true).open(path)?;
             f.set_len(valid_len as u64)?;
             f.sync_data()?;
         }
+        return Ok(Some(set));
+    }
+    if raw.is_empty() {
+        return Ok(Some(set));
+    }
+    if is_torn_owned_keys_delta_prefix(&raw) {
+        let f = OpenOptions::new().write(true).open(path)?;
+        f.set_len(0)?;
+        f.sync_data()?;
         return Ok(Some(set));
     }
     parse_owned_keys_lines(&raw, &mut set)?;
@@ -42369,6 +42447,46 @@ mod routed_replication_tests {
         assert!(!fshard_dir.join(RAFT_TDE_MIGRATING_MARKER_FILE).exists());
         drop(fdb);
         let _ = fs::remove_dir_all(&fdir);
+
+        // Part 3: embedded caller with `migrate_legacy_plaintext_raft = false` and a key ring
+        // encrypts a fresh shard immediately even if `preserve_downgrade = true`, so clearing
+        // `preserve_downgrade` on restart never leaves an unopenable plaintext directory.
+        let edir = temp_dir("preserve_downgrade_embedded_no_migrate");
+        let emr_dir = edir.join("mr");
+        let eshard_dir = emr_dir.join("multi_raft").join("shard_0");
+        let edb = Arc::new(TrajectDb::open(DbConfig::new(edir.join("db"))).unwrap());
+        let etid = TraceId::new_random();
+        {
+            let mut cfg =
+                ShardRaftConfig::new(0, 1, "127.0.0.1:0", HashMap::new(), &emr_dir, edb.clone())
+                    .with_key_ring(kr.clone());
+            cfg.migrate_legacy_plaintext_raft = false;
+            cfg.preserve_downgrade = true;
+            let g = ShardRaftGroup::open(cfg).unwrap();
+            assert!(g.key_ring().is_some());
+            {
+                let mut rt = g.runtime.lock().unwrap();
+                rt.node.current_term = 1;
+                rt.node.role = RaftRole::Leader;
+            }
+            g.propose_cmd_local(MultiRaftCmd::from_spans(0, &[mk_span(etid, "emb")]), None)
+                .unwrap()
+                .unwrap();
+            g.apply_committed().unwrap();
+        }
+        assert!(eshard_dir.join(RAFT_TDE_MARKER_FILE).exists());
+        let (has_any, has_enc) = RaftNode::inspect_persisted_encryption(&eshard_dir).unwrap();
+        assert!(has_any && has_enc);
+        {
+            let mut cfg =
+                ShardRaftConfig::new(0, 1, "127.0.0.1:0", HashMap::new(), &emr_dir, edb.clone())
+                    .with_key_ring(kr.clone());
+            cfg.migrate_legacy_plaintext_raft = false;
+            cfg.preserve_downgrade = false;
+            let _g = ShardRaftGroup::open(cfg).expect("reopen after clearing preserve_downgrade");
+        }
+        drop(edb);
+        let _ = fs::remove_dir_all(&edir);
     }
 
     #[test]
@@ -42447,11 +42565,23 @@ mod routed_replication_tests {
 
     #[test]
     fn single_group_node_stays_format_v3_even_with_empty_stale_sibling_dir() {
-        for with_stale_dir in [false, true] {
-            let dir = temp_dir(&format!("single_group_stale_{with_stale_dir}"));
+        for stale_case in ["none", "empty_dir", "populated_raft_state"] {
+            let dir = temp_dir(&format!("single_group_stale_{stale_case}"));
             let db_dir = dir.join("db");
-            if with_stale_dir {
-                fs::create_dir_all(db_dir.join("multi_raft").join("shard_9")).unwrap();
+            let stale_dir = db_dir.join("multi_raft").join("shard_9");
+            match stale_case {
+                "none" => {}
+                "empty_dir" => {
+                    fs::create_dir_all(&stale_dir).unwrap();
+                }
+                "populated_raft_state" => {
+                    // Simulate a stale sibling shard directory left behind after a shard ID
+                    // change, complete with real Raft metadata and log files.
+                    fs::create_dir_all(&stale_dir).unwrap();
+                    fs::write(stale_dir.join("raft_meta.state"), "term=3\nvoted_for=1\n").unwrap();
+                    fs::write(stale_dir.join("raft_log.bin"), b"stale_raft_log_bytes").unwrap();
+                }
+                _ => unreachable!(),
             }
             let db = Arc::new(TrajectDb::open(DbConfig::new(&db_dir)).unwrap());
             let node = MultiRaftClusterNode::spawn(
@@ -42471,6 +42601,7 @@ mod routed_replication_tests {
                 .unwrap(),
             )
             .unwrap();
+            db.flush().unwrap();
             {
                 let mut rt = g.runtime.lock().unwrap();
                 rt.node.current_term = 1;
@@ -42487,22 +42618,48 @@ mod routed_replication_tests {
             assert_eq!(
                 manifest.snapshot_format_version,
                 Some(SNAPSHOT_FORMAT_VERSION),
-                "single-group shard must write format version 3 (with_stale_dir={with_stale_dir})"
+                "single-group shard must write format version 3 (stale_case={stale_case})"
             );
             assert!(
                 !db.is_shared_raft_store().unwrap(),
-                "single-group shard must not mark store shared (with_stale_dir={with_stale_dir})"
+                "single-group shard must not mark store shared (stale_case={stale_case})"
             );
             let lsm_manifest_path = db_dir.join("eval_lsm").join("LSM_MANIFEST");
-            if lsm_manifest_path.exists() {
-                let text = fs::read_to_string(&lsm_manifest_path).unwrap();
-                assert!(
-                    !text.contains("shared_raft_store"),
-                    "LSM_MANIFEST must not record shared_raft_store (with_stale_dir={with_stale_dir})"
-                );
-            }
+            assert!(
+                lsm_manifest_path.exists(),
+                "flush after put_memory must materialize LSM_MANIFEST (stale_case={stale_case})"
+            );
+            let text = fs::read_to_string(&lsm_manifest_path).unwrap();
+            assert!(
+                !text.contains("shared_raft_store"),
+                "LSM_MANIFEST must not record shared_raft_store (stale_case={stale_case})"
+            );
             node.stop();
             drop(db);
+
+            // Also verify direct `ShardRaftGroup::open` with `with_shared_db(false)` ignores
+            // populated stale sibling shard directories.
+            if stale_case == "populated_raft_state" {
+                let direct_db = Arc::new(TrajectDb::open(DbConfig::new(&db_dir)).unwrap());
+                let direct_g = ShardRaftGroup::open(
+                    ShardRaftConfig::new(
+                        0,
+                        1,
+                        "127.0.0.1:0",
+                        HashMap::new(),
+                        &db_dir,
+                        direct_db.clone(),
+                    )
+                    .with_shared_db(false),
+                )
+                .unwrap();
+                assert!(
+                    !direct_db.is_shared_raft_store().unwrap(),
+                    "direct ShardRaftGroup::open with with_shared_db(false) must stay single-group"
+                );
+                drop((direct_g, direct_db));
+            }
+
             let _ = fs::remove_dir_all(&dir);
         }
     }
@@ -42538,17 +42695,65 @@ mod routed_replication_tests {
             f.sync_data().unwrap();
         }
         let db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("db"))).unwrap());
-        let _g = ShardRaftGroup::open(
+        let g = ShardRaftGroup::open(
             ShardRaftConfig::new(0, 1, "127.0.0.1:0", HashMap::new(), &mr_dir, db.clone())
                 .with_shared_db(true),
         )
         .unwrap();
         assert_eq!(fs::read(&path).unwrap(), clean_bytes);
+        drop(g);
 
-        // Mid-file corruption must still fail closed.
+        // Torn first-ever plaintext append (no newline at all in the file) must also recover
+        // cleanly by truncating to 0 bytes, both directly and through `ShardRaftGroup::open`.
+        for torn_first in [
+            b"+" as &[u8],
+            b"+\"",
+            b"+\"7:mem_ab",
+            b"+\"7:mem\\\"esc",
+            b"+\"7:a\"",
+        ] {
+            fs::write(&path, torn_first).unwrap();
+            let loaded_first = load_owned_keys(&path, 0, None).unwrap().unwrap();
+            assert!(
+                loaded_first.is_empty(),
+                "torn first append {torn_first:?} must recover as empty set"
+            );
+            assert!(
+                fs::read(&path).unwrap().is_empty(),
+                "torn first append {torn_first:?} must truncate file to 0 bytes"
+            );
+        }
+        fs::write(&path, br#"+"7:mem_ab"#).unwrap();
+        let g_first = ShardRaftGroup::open(
+            ShardRaftConfig::new(0, 1, "127.0.0.1:0", HashMap::new(), &mr_dir, db.clone())
+                .with_shared_db(true),
+        )
+        .unwrap();
+        assert!(
+            fs::read(&path).unwrap().is_empty(),
+            "ShardRaftGroup::open must truncate torn first-ever plaintext append to 0 bytes"
+        );
+        append_owned_keys_delta(&path, 0, &["7:mem_after".to_string()], None).unwrap();
+        assert_eq!(
+            load_owned_keys(&path, 0, None).unwrap(),
+            Some(HashSet::from(["7:mem_after".to_string()]))
+        );
+        drop(g_first);
+
+        // Mid-file, trailing-garbage, and non-delta no-newline corruption must still fail closed.
         let corrupt_path = shard_dir.join("owned_keys_corrupt.state");
-        fs::write(&corrupt_path, b"\"7:a\"\nnot_json\n\"7:b\"\n").unwrap();
-        assert!(load_owned_keys(&corrupt_path, 0, None).is_err());
+        for corrupt_bytes in [
+            b"\"7:a\"\nnot_json\n\"7:b\"\n" as &[u8],
+            b"\"7:a\"\nnot_json",
+            b"not_json",
+            b"+\"7:bad\"trailing",
+        ] {
+            fs::write(&corrupt_path, corrupt_bytes).unwrap();
+            assert!(
+                load_owned_keys(&corrupt_path, 0, None).is_err(),
+                "corrupt owned_keys payload {corrupt_bytes:?} must fail closed"
+            );
+        }
 
         drop(db);
         let _ = fs::remove_dir_all(&dir);
