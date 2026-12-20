@@ -263,6 +263,8 @@ mod e2e_v127_wave3a_urgent_remediation;
 mod e2e_v128_wave3b1_urgent_remediation;
 #[path = "e2e_v130_24of24_dominance.rs"]
 mod e2e_v130_24of24_dominance;
+#[path = "e2e_iceberg_rest_catalog_and_deflate.rs"]
+mod e2e_iceberg_rest_catalog_and_deflate;
 #[path = "e2e_v140_simd_cbo_rlvr_iceberg.rs"]
 mod e2e_v140_simd_cbo_rlvr_iceberg;
 #[path = "e2e_v170_analytics_engine.rs"]

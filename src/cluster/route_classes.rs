@@ -123,6 +123,7 @@ pub const FAMILY_PREFIXES: &[&str] = &[
     "/api/v1/admin/migrations",
     "/v1/config",
     "/v1/namespaces",
+    "/v1/trajectdb/namespaces",
 ];
 
 /// Routes under [`FAMILY_PREFIXES`] that the coordinator serves before consulting [`classify`].
@@ -190,14 +191,17 @@ pub fn classify(method: &str, path: &str, body: &[u8]) -> Option<RouteRule> {
     };
     let s = |i: usize| segs.get(i).copied().unwrap_or("");
 
-    // Iceberg REST catalog: every node holds the same catalog.
+    // Iceberg REST catalog: every node holds the same catalog (both unprefixed `/v1/...`
+    // and prefix-qualified `/v1/trajectdb/...` matching `GET /v1/config` overrides.prefix).
     if s(0) == "v1" {
-        return match (method, &segs[1..]) {
-            ("GET", ["config"]) => rule(Reference, Read),
+        let has_prefix = segs.get(1) == Some(&"trajectdb");
+        let rest = if has_prefix { &segs[2..] } else { &segs[1..] };
+        return match (method, rest) {
+            ("GET", ["config"]) if !has_prefix => rule(Reference, Read),
             ("GET", ["namespaces"])
-            | ("GET", ["namespaces", _])
+            | ("GET" | "HEAD", ["namespaces", _])
             | ("GET", ["namespaces", _, "tables"])
-            | ("GET", ["namespaces", _, "tables", _]) => rule(Reference, Read),
+            | ("GET" | "HEAD", ["namespaces", _, "tables", _]) => rule(Reference, Read),
             ("POST", ["namespaces"])
             | ("POST", ["namespaces", _, "tables"])
             | ("POST", ["namespaces", _, "tables", _])
@@ -680,6 +684,17 @@ mod tests {
             ("GET", "/v1/namespaces/ns/tables/t", "reference", Read),
             ("POST", "/v1/namespaces/ns/tables/t", "reference", Write),
             ("DELETE", "/v1/namespaces/ns/tables/t", "reference", Write),
+            ("GET", "/v1/trajectdb/namespaces", "reference", Read),
+            ("POST", "/v1/trajectdb/namespaces", "reference", Write),
+            ("GET", "/v1/trajectdb/namespaces/ns", "reference", Read),
+            ("HEAD", "/v1/trajectdb/namespaces/ns", "reference", Read),
+            ("DELETE", "/v1/trajectdb/namespaces/ns", "reference", Write),
+            ("GET", "/v1/trajectdb/namespaces/ns/tables", "reference", Read),
+            ("POST", "/v1/trajectdb/namespaces/ns/tables", "reference", Write),
+            ("GET", "/v1/trajectdb/namespaces/ns/tables/t", "reference", Read),
+            ("HEAD", "/v1/trajectdb/namespaces/ns/tables/t", "reference", Read),
+            ("POST", "/v1/trajectdb/namespaces/ns/tables/t", "reference", Write),
+            ("DELETE", "/v1/trajectdb/namespaces/ns/tables/t", "reference", Write),
         ];
         for (method, path, class, access) in expected {
             assert_eq!(

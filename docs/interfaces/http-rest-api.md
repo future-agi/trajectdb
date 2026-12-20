@@ -440,12 +440,25 @@ This [generated index](https://github.com/future-agi/trajectdb/blob/main/scripts
 | `POST` | `/v1/namespaces` | Write |
 | `DELETE` | `/v1/namespaces/{namespace}` | Write |
 | `GET` | `/v1/namespaces/{namespace}` | Read |
+| `HEAD` | `/v1/namespaces/{namespace}` | Read |
 | `GET` | `/v1/namespaces/{namespace}/tables` | Read |
 | `POST` | `/v1/namespaces/{namespace}/tables` | Write |
 | `DELETE` | `/v1/namespaces/{namespace}/tables/{table}` | Write |
 | `GET` | `/v1/namespaces/{namespace}/tables/{table}` | Read |
+| `HEAD` | `/v1/namespaces/{namespace}/tables/{table}` | Read |
 | `POST` | `/v1/namespaces/{namespace}/tables/{table}` | Write |
 | `POST` | `/v1/traces` | Write |
+| `GET` | `/v1/trajectdb/namespaces` | Read |
+| `POST` | `/v1/trajectdb/namespaces` | Write |
+| `DELETE` | `/v1/trajectdb/namespaces/{namespace}` | Write |
+| `GET` | `/v1/trajectdb/namespaces/{namespace}` | Read |
+| `HEAD` | `/v1/trajectdb/namespaces/{namespace}` | Read |
+| `GET` | `/v1/trajectdb/namespaces/{namespace}/tables` | Read |
+| `POST` | `/v1/trajectdb/namespaces/{namespace}/tables` | Write |
+| `DELETE` | `/v1/trajectdb/namespaces/{namespace}/tables/{table}` | Write |
+| `GET` | `/v1/trajectdb/namespaces/{namespace}/tables/{table}` | Read |
+| `HEAD` | `/v1/trajectdb/namespaces/{namespace}/tables/{table}` | Read |
+| `POST` | `/v1/trajectdb/namespaces/{namespace}/tables/{table}` | Write |
 
 <!-- routes:end -->
 
@@ -629,7 +642,7 @@ Routes without a cluster-wide implementation are forwarded rather than refused. 
 
 #### Routing classes {#coordinator-routing-classes}
 
-Each documented route under `/api/v1/streaming`, `/api/v1/cluster/geo`, `/api/v1/lake`, `/api/v1/alerts`, `/api/v1/analytics`, `/api/v1/branches`, `/api/v1/compaction`, `/api/v1/edge`, `/api/v1/iceberg`, `/api/v1/merkle`, `/api/v1/replication`, `/api/v1/robotics` and `/api/v1/training`, plus `/api/v1/rl/rollout-forest`, `/api/v1/admin/backup`, `/api/v1/admin/migrations/rollback` and the Iceberg REST catalog under `/v1/config` and `/v1/namespaces`, has a declared routing class. The [registry](https://github.com/future-agi/trajectdb/blob/main/src/cluster/route_classes.rs) is checked against this route index. Robotics frame and plan ingest, robotics episode export and the migration history routes keep the handlers described above. Another path under these prefixes returns `404` `coordinator route not found`.
+Each documented route under `/api/v1/streaming`, `/api/v1/cluster/geo`, `/api/v1/lake`, `/api/v1/alerts`, `/api/v1/analytics`, `/api/v1/branches`, `/api/v1/compaction`, `/api/v1/edge`, `/api/v1/iceberg`, `/api/v1/merkle`, `/api/v1/replication`, `/api/v1/robotics` and `/api/v1/training`, plus `/api/v1/rl/rollout-forest`, `/api/v1/admin/backup`, `/api/v1/admin/migrations/rollback` and the Iceberg REST catalog under `/v1/config`, `/v1/namespaces` and `/v1/trajectdb/namespaces`, has a declared routing class. The [registry](https://github.com/future-agi/trajectdb/blob/main/src/cluster/route_classes.rs) is checked against this route index. Robotics frame and plan ingest, robotics episode export and the migration history routes keep the handlers described above. Another path under these prefixes returns `404` `coordinator route not found`.
 
 * **Keyed.** The shard that owns the key serves the request, and a write is stored on that shard only. Compaction records, analyses and rehydration use the body's `trace_id` (a record may carry it as `edge.trace_id`), and a request without it returns `400`. Robotics video ingest uses `rig_id`, or `track_id` when there is no rig, so the cameras of a rig share a shard. For `POST /api/v1/robotics/mcap` the coordinator chooses the episode's trace ID, sends the upload to the shard that owns it and passes it in the `trace_id` query parameter, replacing one the client sent. With an `Idempotency-Key` the ID is derived from the key and a caller name that holds no secret: the role and tenant scopes of the coordinator's API key policy for the credential a shard authenticates, or else, on a coordinator started with OIDC settings, the issuer and subject of the JWT bearer token when no `X-API-Key` or `X-ClickHouse-Key` is sent with it, or the anonymous caller for a request without a credential. A retry, including one with a refreshed token or a new key for the same role, then reaches the same shard. When the coordinator cannot name the caller (an API key that only the shards know), or without an `Idempotency-Key`, the ID is random, and a retry of an upload whose first attempt was stored can store it again. During a live rebalance the coordinator uses only an ID that stays on its shard, because the upload is not copied to the new shard: a random ID is drawn again, and an upload whose derived ID would move answers `503` with `Retry-After`; retry it with the same `Idempotency-Key`. A shard outside a Multi-Raft group answers `409` if a trace with that ID already holds spans. A shard from an earlier release ignores the parameter and stores the upload once under a trace ID of its own, which may belong to another shard; the answer then includes `placement_warning`.
 * **Split by key.** An `/api/v1/edge/sync` push sends each span to the shard that owns its trace, each memory to the shard that owns its `user_id` (`default` when absent) and each chunk to the shard that owns its content hash. The body and item limits apply to the whole request. Before any shard is contacted, the coordinator makes the checks a single node makes on the body: chunk hashes, encodings, size caps and BLAKE3 digests, and span and memory parsing. A push that fails them gets the single-node `400` or `413` and nothing is stored. A span without `span_id` (or `id`) gets an ID derived from its routing key, its JSON and its position among identical spans of the request, so a retried push stores a span that has a `trace_id` once. During a live rebalance, spans that move to the new shard are sent there too. The answer sums the shard counts. Permissions are checked by each shard. If a shard refuses its part, for example because the caller's role may not write chunks or memories, the answer has that shard's status, `ok: false`, `partial_commit`, `committed_shards` and `error`, and the other shards keep their parts.

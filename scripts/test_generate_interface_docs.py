@@ -35,6 +35,14 @@ class RouteIndexTests(unittest.TestCase):
         # Answered before dispatch, in the replica-guard handler.
         self.assertIn("| `POST` | `/api/v1/internal/shard/route_fence` | Admin |", table)
         self.assertIn("| `GET` | `/api/v1/system/capabilities` | Admin |", table)
+        self.assertIn("| `GET` | `/v1/config` | Read |", table)
+        self.assertIn("| `HEAD` | `/v1/namespaces/{namespace}` | Read |", table)
+        self.assertIn("| `GET` | `/v1/trajectdb/namespaces` | Read |", table)
+        self.assertIn("| `POST` | `/v1/trajectdb/namespaces` | Write |", table)
+        self.assertIn(
+            "| `HEAD` | `/v1/trajectdb/namespaces/{namespace}/tables/{table}` | Read |",
+            table,
+        )
 
 
 if __name__ == "__main__":

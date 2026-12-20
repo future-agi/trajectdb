@@ -314,7 +314,7 @@ fn corrupt_next_metadata_cannot_be_replaced_or_leak_staged_files() {
         assert_eq!(fs::read(&next).unwrap(), b"competing version");
         assert_eq!(
             fs::read_to_string(scratch.0.join("metadata/version-hint.text")).unwrap(),
-            "1\n"
+            "1"
         );
     }
     let store: Arc<dyn ObjectStore> = Arc::new(InMemoryObjectStore::default());
@@ -342,7 +342,7 @@ fn corrupt_next_metadata_cannot_be_replaced_or_leak_staged_files() {
             store
                 .get("lake/iceberg/ev/metadata/version-hint.text")
                 .unwrap(),
-            b"1\n"
+            b"1"
         );
     }
 }
@@ -586,7 +586,7 @@ fn legacy_table_needs_explicit_mount_and_a_new_export_location() {
         store
             .get("lake/iceberg/ev/metadata/version-hint.text")
             .unwrap(),
-        b"1\n"
+        b"1"
     );
     let migrated =
         export_iceberg_v2_object_store(&store, "lake2", "ev", &cols, &table.rows).unwrap();
@@ -652,7 +652,7 @@ fn missing_first_hint_recovers_local_and_store_exports() {
     fs::remove_file(&hint).unwrap();
     let next = export_iceberg_v2_local(&dir.0, "ev", &cols, &[vec![J::Int(2)]]).unwrap();
     assert_eq!(next.sequence_number, 2);
-    assert_eq!(fs::read_to_string(hint).unwrap(), "2\n");
+    assert_eq!(fs::read_to_string(hint).unwrap(), "2");
     let meta = metadata(&fs::read(next.metadata_path).unwrap());
     assert_eq!(local_ids(&meta), [1, 2]);
     assert_eq!(
@@ -667,7 +667,7 @@ fn missing_first_hint_recovers_local_and_store_exports() {
     let next =
         export_iceberg_v2_object_store(&store, "lake", "ev", &cols, &[vec![J::Int(2)]]).unwrap();
     assert_eq!(next.sequence_number, 2);
-    assert_eq!(store.get(hint).unwrap(), b"2\n");
+    assert_eq!(store.get(hint).unwrap(), b"2");
     assert_eq!(
         current_ids(
             &metadata(&store.get(&next.metadata_path).unwrap()),
@@ -762,7 +762,7 @@ fn stale_hint_local_writers_continue_after_commit_and_preserve_history() {
     fs::write(&hint, "1\n").unwrap();
     let eq = write_iceberg_v2_equality_deletes_local(&dir.0, &cols, &[vec![J::Int(2)]]).unwrap();
     assert_eq!(eq.sequence_number, 5);
-    assert_eq!(fs::read_to_string(&hint).unwrap(), "5\n");
+    assert_eq!(fs::read_to_string(&hint).unwrap(), "5");
     assert_eq!(fs::read(second.metadata_path).unwrap(), saved);
     let rows = read_iceberg_table_to_rows(&first.table_location, &dir.0, None, None)
         .unwrap()
@@ -784,7 +784,7 @@ fn copied_metadata_advances_file_version_independently_of_sequence() {
     assert!(next.metadata_path.ends_with("v3.metadata.json"));
     assert_eq!(
         fs::read_to_string(dir.0.join("metadata/version-hint.text")).unwrap(),
-        "3\n"
+        "3"
     );
     assert_eq!(
         local_ids(&metadata(&fs::read(next.metadata_path).unwrap())),
@@ -882,7 +882,7 @@ fn failed_hint_write_does_not_turn_committed_data_into_a_retry() {
     let last =
         export_iceberg_v2_object_store(&store, "lake", "ev", &cols, &[vec![J::Int(3)]]).unwrap();
     assert_eq!(last.sequence_number, 5);
-    assert_eq!(store.get(hint).unwrap(), b"5\n");
+    assert_eq!(store.get(hint).unwrap(), b"5");
     let rows = read_iceberg_table_to_rows(
         &first.table_location,
         &std::env::temp_dir(),
