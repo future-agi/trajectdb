@@ -16167,8 +16167,8 @@ fn route_clickhouse_jsoneachrow_insert(
                 format!("Code: 497. DB::Exception: {msg}\n").into_bytes(),
             );
         }
-        let mut by_shard: BTreeMap<u32, (Vec<String>, bool, Vec<(Span, Option<bool>)>)> =
-            BTreeMap::new();
+        type ChShardBatch = (Vec<String>, bool, Vec<(Span, Option<bool>)>);
+        let mut by_shard: BTreeMap<u32, ChShardBatch> = BTreeMap::new();
         for (sp, omitted) in parsed_spans.into_iter().zip(omitted_starts) {
             let key = extract_span_partition_key(&sp);
             let primary_sg = match ring.route(&key) {
@@ -16199,7 +16199,8 @@ fn route_clickhouse_jsoneachrow_insert(
         }
 
         type ChShardInsertOutcome = (u32, bool, Result<(u16, Vec<u8>)>);
-        let jobs: Vec<(u32, Vec<String>, bool, Vec<(Span, Option<bool>)>)> = by_shard
+        type ChShardInsertJob = (u32, Vec<String>, bool, Vec<(Span, Option<bool>)>);
+        let jobs: Vec<ChShardInsertJob> = by_shard
             .into_iter()
             .map(|(sid, (eps, is_dual, batch))| (sid, eps, is_dual, batch))
             .collect();
