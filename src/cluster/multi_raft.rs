@@ -42635,7 +42635,7 @@ mod routed_replication_tests {
                 "LSM_MANIFEST must not record shared_raft_store (stale_case={stale_case})"
             );
             node.stop();
-            drop(db);
+            drop((g, node, db));
 
             // Also verify direct `ShardRaftGroup::open` with `with_shared_db(false)` ignores
             // populated stale sibling shard directories.
