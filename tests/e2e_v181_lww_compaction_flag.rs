@@ -442,11 +442,17 @@ fn test_full_compaction_with_pending_cold_keeps_tombstones() {
     }
     // Model a detached cold segment: listed in the MANIFEST, but no cold store is attached, so it
     // stays pending (contents unknown) after reopen.
-    let mut manifest = fs::read_to_string(segs_dir.join("MANIFEST")).unwrap();
-    if !manifest.ends_with('\n') {
-        manifest.push('\n');
+    let raw = fs::read_to_string(segs_dir.join("MANIFEST")).unwrap();
+    let mut manifest = String::new();
+    for line in raw.lines() {
+        if !line.trim().starts_with("manifest_crc=") {
+            manifest.push_str(line);
+            manifest.push('\n');
+        }
     }
     manifest.push_str("cold_seg=seg_9999999.tseg|cold/detached/seg_9999999.tseg|4096\n");
+    let crc = trajectdb::crypto::crc32c::crc32c(manifest.as_bytes());
+    manifest.push_str(&format!("manifest_crc={crc:08x}\n"));
     fs::write(segs_dir.join("MANIFEST"), manifest).unwrap();
     {
         let db = TrajectDb::open(cfg(&dir)).unwrap();
