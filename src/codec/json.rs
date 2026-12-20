@@ -359,7 +359,7 @@ pub(crate) fn collect_non_finite_floats(val: &JsonValue) -> Vec<JsonValue> {
 /// Restore non-finite `JsonValue::Float` entries captured by [`collect_non_finite_floats`].
 #[cfg(feature = "full")]
 pub(crate) fn restore_non_finite_floats(root: &mut JsonValue, entries: &[JsonValue]) {
-    for entry in entries {
+    'entries: for entry in entries {
         let Some(pair) = entry.as_array() else {
             continue;
         };
@@ -378,35 +378,29 @@ pub(crate) fn restore_non_finite_floats(root: &mut JsonValue, entries: &[JsonVal
             "-Infinity" => f64::NEG_INFINITY,
             _ => continue,
         };
-        let mut cur = root;
-        let mut ok = true;
+        let mut cur = &mut *root;
         for step in path {
             match (cur, step) {
                 (JsonValue::Object(map), JsonValue::String(k)) => {
                     if let Some(next) = map.get_mut(k) {
                         cur = next;
                     } else {
-                        ok = false;
-                        break;
+                        continue 'entries;
                     }
                 }
                 (JsonValue::Array(arr), JsonValue::Int(idx)) if *idx >= 0 => {
                     if let Some(next) = arr.get_mut(*idx as usize) {
                         cur = next;
                     } else {
-                        ok = false;
-                        break;
+                        continue 'entries;
                     }
                 }
                 _ => {
-                    ok = false;
-                    break;
+                    continue 'entries;
                 }
             }
         }
-        if ok {
-            *cur = JsonValue::Float(f);
-        }
+        *cur = JsonValue::Float(f);
     }
 }
 
