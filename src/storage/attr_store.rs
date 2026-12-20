@@ -1305,19 +1305,33 @@ impl ShreddedAttrBlock {
                             } else {
                                 val_bloom_ok = false;
                             }
-                            continue;
-                        }
-                        let s1 = crate::codec::json::format_f64_shortest(*f).to_ascii_lowercase();
-                        let f_norm = if *f == 0.0 { 0.0 } else { *f };
-                        let s2 =
-                            crate::codec::json::format_f64_shortest(f_norm).to_ascii_lowercase();
-                        let same = s1 == s2;
-                        forms[0] = Some(s1);
-                        if same {
+                            // Index lowercased non-finite text into `attr_trigram_bloom` so
+                            // `LIKE`/`ILIKE`/`CONTAINS`/regex pushdowns (both level-2 `'nan'`
+                            // and level-1 legacy `'NaN'`, plus `'inf'`/`'-inf'`) never
+                            // false-negative prune segments containing non-finite float attributes.
+                            let nf_low = if f.is_nan() {
+                                "nan"
+                            } else if f.is_sign_negative() {
+                                "-inf"
+                            } else {
+                                "inf"
+                            };
+                            forms[0] = Some(nf_low.to_string());
                             1
                         } else {
-                            forms[1] = Some(s2);
-                            2
+                            let s1 =
+                                crate::codec::json::format_f64_shortest(*f).to_ascii_lowercase();
+                            let f_norm = if *f == 0.0 { 0.0 } else { *f };
+                            let s2 =
+                                crate::codec::json::format_f64_shortest(f_norm).to_ascii_lowercase();
+                            let same = s1 == s2;
+                            forms[0] = Some(s1);
+                            if same {
+                                1
+                            } else {
+                                forms[1] = Some(s2);
+                                2
+                            }
                         }
                     }
                     TypedVal::Bool(b) => {
@@ -3524,6 +3538,84 @@ mod tests {
             for row in [0u32, 1, 64, 511, 512, 2048, (n - 1) as u32] {
                 assert_eq!(got.get_row(row), exp.get_row(row), "row mismatch on {k}@{row}");
             }
+        }
+    }
+
+    #[test]
+    fn test_non_finite_float_attr_trigram_bloom_no_false_negatives() {
+        let mut r0 = BTreeMap::new();
+        r0.insert("nf_nan".into(), JsonValue::Float(f64::NAN));
+        r0.insert("nf_pos_inf".into(), JsonValue::Float(f64::INFINITY));
+        r0.insert("nf_neg_inf".into(), JsonValue::Float(f64::NEG_INFINITY));
+        r0.insert("nf_mixed".into(), JsonValue::Float(f64::NAN));
+        let mut r1 = BTreeMap::new();
+        r1.insert("nf_nan".into(), JsonValue::Float(1.5));
+        r1.insert("nf_mixed".into(), JsonValue::String("other".into()));
+
+        let refs = vec![&r0, &r1];
+        let (block, _val_bf, tri_bf, unindexed) =
+            ShreddedAttrBlock::build_with_skip_indexes(&refs, DEFAULT_MAX_DYNAMIC_PATHS);
+
+        assert!(unindexed.contains("nf_nan"));
+        assert!(unindexed.contains("nf_pos_inf"));
+        assert!(unindexed.contains("nf_neg_inf"));
+        assert!(unindexed.contains("nf_mixed"));
+
+        let tri = tri_bf.expect("attr_trigram_bloom must remain active for non-finite float attrs");
+        for needle in ["nan", "NaN", "NAN", "inf", "INF", "-inf", "-INF"] {
+            assert!(
+                tri.may_contain_trigrams(needle),
+                "attr_trigram_bloom must not false-negative prune needle={needle:?}"
+            );
+        }
+
+        let sa02 = block.encode();
+        let cols =
+            ShreddedAttrBlock::read_attributes_from_bytes(&sa02, &["nf_nan", "nf_mixed"]).unwrap();
+        assert!(matches!(
+            cols["nf_nan"].repr,
+            DecodedAttrColRepr::Floats { .. }
+        ));
+        assert!(matches!(cols["nf_mixed"].repr, DecodedAttrColRepr::Map(_)));
+
+        for key in ["nf_nan", "nf_mixed"] {
+            let mut m_lower = [0u64; 1];
+            cols[key].eval_str_like_pattern_mask("nan", false, false, None, 2, &mut m_lower);
+            assert_eq!(m_lower[0], 0b01, "direct LIKE 'nan' must match row 0 for {key}");
+
+            let mut m_legacy = [0u64; 1];
+            cols[key].eval_str_like_pattern_mask("NaN", false, false, None, 2, &mut m_legacy);
+            assert_eq!(m_legacy[0], 0, "direct LIKE 'NaN' must not match row 0 for {key}");
+
+            crate::cluster::apply_level::with_non_finite_float_legacy(true, || {
+                let mut m_leg_hit = [0u64; 1];
+                cols[key].eval_str_like_pattern_mask(
+                    "NaN",
+                    false,
+                    false,
+                    None,
+                    2,
+                    &mut m_leg_hit,
+                );
+                assert_eq!(
+                    m_leg_hit[0], 0b01,
+                    "legacy LIKE 'NaN' must match row 0 for {key}"
+                );
+
+                let mut m_leg_miss = [0u64; 1];
+                cols[key].eval_str_like_pattern_mask(
+                    "nan",
+                    false,
+                    false,
+                    None,
+                    2,
+                    &mut m_leg_miss,
+                );
+                assert_eq!(
+                    m_leg_miss[0], 0,
+                    "legacy LIKE 'nan' must not match row 0 for {key}"
+                );
+            });
         }
     }
 }

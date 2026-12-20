@@ -37633,6 +37633,9 @@ mod tests {
             })
             .unwrap();
             let mut attrs_str = BTreeMap::new();
+            // Populate `nf_float` on both rows so `non_null_count == row_count` keeps `nf_float`
+            // on the vectorized shredded `DecodedAttrColRepr::Floats` pushdown path.
+            attrs_str.insert("nf_float".into(), JsonValue::Float(1.5));
             attrs_str.insert("nf_mixed".into(), JsonValue::String("other".into()));
             db.ingest_span(Span {
                 trace_id: TraceId::new_random(),

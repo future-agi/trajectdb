@@ -18653,14 +18653,37 @@ mod tests {
             "tombstoned row must disappear under ReplacingMergeTree FINAL"
         );
         let del_col = PgCdcCompatColumns::default().is_deleted_col();
+        // SQL SELECT on ReplacingMergeTree automatically applies FINAL LWW suppression, so read
+        // raw stored rows (`apply_final = false`) to verify the persisted tombstone row itself.
+        let raw_rows = db.custom_tables().scan_rows("pg_nf_del", false).unwrap();
+        let stored_tombstones: Vec<_> = raw_rows
+            .iter()
+            .filter(|r| r.get(del_col) == Some(&JsonValue::Int(1)))
+            .collect();
         assert_eq!(
-            db.query(&format!(
-                "SELECT opt_score, opt_weight FROM pg_nf_del WHERE `{del_col}` = 1"
-            ))
-            .unwrap()
-            .rows,
-            vec![vec![JsonValue::Null, JsonValue::Null]],
-            "stored tombstone row must keep Nullable float columns as NULL"
+            stored_tombstones.len(),
+            1,
+            "raw table scan must retain exactly one stored DELETE tombstone row"
+        );
+        assert_eq!(
+            stored_tombstones[0].get("score"),
+            Some(&JsonValue::Float(0.0)),
+            "stored tombstone row must keep 0.0 placeholder for non-Nullable Float64"
+        );
+        assert_eq!(
+            stored_tombstones[0].get("weight"),
+            Some(&JsonValue::Float(0.0)),
+            "stored tombstone row must keep 0.0 placeholder for non-Nullable Float32"
+        );
+        assert_eq!(
+            stored_tombstones[0].get("opt_score"),
+            Some(&JsonValue::Null),
+            "stored tombstone row must keep Nullable Float64 column as NULL"
+        );
+        assert_eq!(
+            stored_tombstones[0].get("opt_weight"),
+            Some(&JsonValue::Null),
+            "stored tombstone row must keep Nullable Float32 column as NULL"
         );
 
         let _ = std::fs::remove_dir_all(&dir);
