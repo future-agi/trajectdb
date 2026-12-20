@@ -13913,6 +13913,11 @@ fn push_ct_cmp_pred(
             | CustomColType::Enum16(_),
         ) => match val {
             JsonValue::String(s) => {
+                if is_timestamp_col_name(&col)
+                    && crate::model::span::parse_timestamp_str_to_ns(s).is_some()
+                {
+                    return false;
+                }
                 push_str(col, op, s.clone(), out);
                 is_declared
             }
