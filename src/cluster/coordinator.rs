@@ -35682,10 +35682,12 @@ mod lww_scope_tests {
             SpanId::new_random().to_hex()
         ));
         std::fs::create_dir_all(&dir).unwrap();
+        let writer_key = "rebal-plain-writer-key";
         let open_shard = |sid: u32, node_id: u64| {
             let mut db_cfg = crate::engine::DbConfig::new(dir.join(format!("s{sid}")));
             db_cfg.auto_sketch_embeddings = false;
             db_cfg.async_secondary_indexing = false;
+            db_cfg.api_keys = vec![writer_key.to_string()];
             let db = Arc::new(crate::engine::TrajectDb::open(db_cfg).unwrap());
             let srv = crate::server::http::spawn_server((*db).clone(), "127.0.0.1:0", 2).unwrap();
             let mut rcfg = crate::cluster::multi_raft::MultiRaftNodeConfig::new(
@@ -35742,7 +35744,6 @@ mod lww_scope_tests {
         // Configure a legacy writer API key so `can_use_direct_multiraft_write` is `false` and
         // `route_span_write` takes the forwarded `/api/v1/spans/batch` (+ dual `?dedup_span_id=1`)
         // path through Multi-Raft.
-        let writer_key = "rebal-plain-writer-key";
         let coord = spawn_coordinator_with_config(
             ring,
             CoordinatorConfig::new("127.0.0.1:0")
