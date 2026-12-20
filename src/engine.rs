@@ -33871,28 +33871,44 @@ fn segment_may_contain_tenant(
     project_match || attr_match || zm.may_match_user(tenant_id)
 }
 
-/// Conservatively checks whether a columnar segment could contain any LWW version or delete
-/// attribute (`_version`, `_peerdb_version`, `is_deleted`, `_peerdb_is_deleted`).
+const PROOF_TENANT_ATTR_KEYS: [&str; 4] = ["tenant_id", "project_id", "org_id", "workspace_id"];
+
+/// Conservatively checks whether a columnar segment could contain any span whose
+/// [`span_tenant_id`] equals `tenant_id` (already trimmed).
 ///
-/// Returns `true` whenever the segment's attribute catalog is incomplete, truncated, or unreadable
-/// so pruning never skips a tombstone or superseding version that lacks a `tenant_id` attribute.
-fn segment_may_contain_lww(seg: &ColumnarSegment) -> bool {
-    if seg.zonemap.unique_attr_keys == 0 {
-        return false;
-    }
-    if seg.incomplete_attr_index()
-        || seg.zonemap.unique_attr_keys != seg.zonemap.shredded_attr_keys
+/// Accounts for whitespace-padded strings, integer tenant attributes, short (<3-byte) and
+/// non-ASCII tenant names, and legacy segments without lossless typed attribute columns.
+fn segment_may_contain_tenant_for_proof(
+    seg: &ColumnarSegment,
+    tenant_id: &str,
+) -> Result<bool> {
+    if tenant_id.is_empty()
+        || tenant_id == GLOBAL_TENANT_SCOPE
+        || tenant_id == crate::storage::branching::DEFAULT_TENANT_ID
     {
-        return true;
+        return Ok(true);
     }
-    let Some(cat) = seg.cached_attribute_catalog() else {
-        return true;
-    };
-    cat.keys().any(|k| {
-        LWW_ATTR_KEY_NAMES
-            .iter()
-            .any(|lww_k| k.eq_ignore_ascii_case(lww_k))
-    })
+    seg.verify_legacy_crc_before_prune()?;
+    if seg.zonemap.unique_attr_keys == 0 {
+        return Ok(false);
+    }
+    if seg.incomplete_attr_index() || !seg.has_typed_attr_values() {
+        return Ok(true);
+    }
+    if !seg.zonemap.may_match_attr_trigrams(tenant_id) {
+        return Ok(false);
+    }
+    let keys: Vec<String> = PROOF_TENANT_ATTR_KEYS
+        .iter()
+        .map(|&k| k.to_string())
+        .collect();
+    let cols = seg.read_shredded_attributes_cached(&keys)?;
+    for col in cols.values() {
+        if col.may_contain_trimmed_tenant(tenant_id) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn atomic_write_kms_file(dir: &Path, dst: &Path, data: &[u8]) -> Result<()> {
@@ -35468,7 +35484,7 @@ impl TrajectDb {
         tenant_filter: Option<&str>,
         caller_qctx: Option<&crate::query::executor::QueryExecutionContext>,
     ) -> Result<Vec<Span>> {
-        self.collect_live_spans_for_tenant_inner(tenant_filter, caller_qctx, false, true)
+        self.collect_live_spans_for_tenant_inner(tenant_filter, caller_qctx, false)
     }
 
     fn collect_live_spans_for_tenant_inner(
@@ -35476,12 +35492,12 @@ impl TrajectDb {
         tenant_filter: Option<&str>,
         caller_qctx: Option<&crate::query::executor::QueryExecutionContext>,
         prune_tenant: bool,
-        sort_output: bool,
     ) -> Result<Vec<Span>> {
         let mut map: HashMap<SpanLwwKey, (u64, bool, usize, Span)> = HashMap::new();
         let mut rank = 0usize;
-        // Perform LWW merge across ALL candidate spans FIRST before applying tenant_filter so
-        // tombstones without tenant_id attributes still shadow superseded live spans (RT1-P1-5).
+        // Perform LWW merge across ALL spans sharing any candidate trace_id FIRST before applying
+        // tenant_filter so cross-segment overwrites and tombstones under different tenant
+        // attributes still shadow superseded live spans.
         fn accept_span(
             map: &mut HashMap<SpanLwwKey, (u64, bool, usize, Span)>,
             rank: &mut usize,
@@ -35542,49 +35558,157 @@ impl TrajectDb {
                     db.lww_tombstones.clone(),
                 )
             };
-            let mut selected_segments: Vec<&Arc<ColumnarSegment>> =
-                Vec::with_capacity(segments.len());
-            let mut est_rows = memtable.len();
-            for seg in &segments {
-                if let Some(ctx) = caller_qctx {
-                    ctx.check()?;
+            let prune_target = prune_tenant
+                .then_some(tenant_filter)
+                .flatten()
+                .filter(|t| {
+                    !t.is_empty()
+                        && *t != GLOBAL_TENANT_SCOPE
+                        && *t != crate::storage::branching::DEFAULT_TENANT_ID
+                });
+            if let Some(target_t) = prune_target {
+                // Two-pass trace-closed merge:
+                // 1. Discover every trace_id that has any span matching `target_t` across all
+                //    candidate segments (pruned soundly with trimmed/int tenant checks) + memtable.
+                // 2. Merge every span whose trace_id is in that candidate set across ALL segments
+                //    and memtable in canonical rank order (using trace Bloom + index on pruned
+                //    segments), preserving exact LWW semantics for cross-segment overwrites and
+                //    tombstones regardless of attribute schema or version presence.
+                const MAX_RETAINED_PASS1_SPANS: usize = 262_144;
+                let mut loaded_segs: Vec<Option<Vec<Span>>> = Vec::with_capacity(segments.len());
+                let mut matched_pass1: Vec<bool> = Vec::with_capacity(segments.len());
+                let mut cand_traces: HashSet<TraceId> = HashSet::new();
+                let mut retained_spans = 0usize;
+
+                for seg in &segments {
+                    if let Some(ctx) = caller_qctx {
+                        ctx.check()?;
+                    }
+                    if seg.live_row_count() == 0
+                        || !segment_may_contain_tenant_for_proof(seg, target_t)?
+                    {
+                        loaded_segs.push(None);
+                        matched_pass1.push(false);
+                        continue;
+                    }
+                    let seg_spans = seg.read_all_spans()?;
+                    for sp in &seg_spans {
+                        if span_tenant_id(sp) == target_t {
+                            cand_traces.insert(sp.trace_id);
+                        }
+                    }
+                    matched_pass1.push(true);
+                    if retained_spans.saturating_add(seg_spans.len()) <= MAX_RETAINED_PASS1_SPANS {
+                        retained_spans = retained_spans.saturating_add(seg_spans.len());
+                        loaded_segs.push(Some(seg_spans));
+                    } else {
+                        loaded_segs.push(None);
+                    }
                 }
-                if seg.live_row_count() == 0 {
-                    continue;
+                for (i, sp) in memtable.iter().enumerate() {
+                    if (i & 0x3ff) == 0
+                        && let Some(ctx) = caller_qctx
+                    {
+                        ctx.check()?;
+                    }
+                    if span_tenant_id(sp) == target_t {
+                        cand_traces.insert(sp.trace_id);
+                    }
                 }
-                if prune_tenant
-                    && let Some(target_t) = tenant_filter
-                    && !segment_may_contain_tenant(&seg.zonemap, target_t)
-                    && !segment_may_contain_lww(seg)
+                if cand_traces.is_empty() {
+                    return Ok(Vec::new());
+                }
+
+                map.reserve(retained_spans.max(cand_traces.len()).min(1_048_576));
+                for ((seg, loaded), was_matched) in segments
+                    .iter()
+                    .zip(loaded_segs.into_iter())
+                    .zip(matched_pass1.into_iter())
                 {
-                    continue;
+                    if let Some(ctx) = caller_qctx {
+                        ctx.check()?;
+                    }
+                    if let Some(seg_spans) = loaded {
+                        for sp in seg_spans {
+                            if cand_traces.contains(&sp.trace_id) {
+                                accept_span(&mut map, &mut rank, sp);
+                            }
+                        }
+                        continue;
+                    }
+                    if seg.live_row_count() == 0 {
+                        continue;
+                    }
+                    if was_matched {
+                        for sp in seg.read_all_spans()? {
+                            if cand_traces.contains(&sp.trace_id) {
+                                accept_span(&mut map, &mut rank, sp);
+                            }
+                        }
+                        continue;
+                    }
+                    seg.verify_legacy_crc_before_prune()?;
+                    if seg.has_indexed_trace_lookup() {
+                        for (ti, tid) in cand_traces.iter().enumerate() {
+                            if (ti & 0x3ff) == 0
+                                && let Some(ctx) = caller_qctx
+                            {
+                                ctx.check()?;
+                            }
+                            if seg.zonemap.may_match_trace(tid) {
+                                for sp in seg.read_trace_spans_for_proof(tid)? {
+                                    accept_span(&mut map, &mut rank, sp);
+                                }
+                            }
+                        }
+                    } else if cand_traces
+                        .iter()
+                        .any(|tid| seg.zonemap.may_match_trace(tid))
+                    {
+                        for sp in seg.read_all_spans()? {
+                            if cand_traces.contains(&sp.trace_id) {
+                                accept_span(&mut map, &mut rank, sp);
+                            }
+                        }
+                    }
                 }
-                est_rows = est_rows.saturating_add(seg.live_row_count() as usize);
-                selected_segments.push(seg);
-            }
-            map.reserve(est_rows.min(1_048_576));
-            for seg in selected_segments {
-                if let Some(ctx) = caller_qctx {
-                    ctx.check()?;
+                for (i, sp) in memtable.into_iter().enumerate() {
+                    if (i & 0x3ff) == 0
+                        && let Some(ctx) = caller_qctx
+                    {
+                        ctx.check()?;
+                    }
+                    if cand_traces.contains(&sp.trace_id) {
+                        accept_span(&mut map, &mut rank, (*sp).clone());
+                    }
                 }
-                for sp in seg.read_all_spans()? {
-                    accept_span(&mut map, &mut rank, sp);
+            } else {
+                let mut est_rows = memtable.len();
+                for seg in &segments {
+                    if seg.live_row_count() > 0 {
+                        est_rows = est_rows.saturating_add(seg.live_row_count() as usize);
+                    }
                 }
-            }
-            for (i, sp) in memtable.into_iter().enumerate() {
-                if (i & 0x3ff) == 0
-                    && let Some(ctx) = caller_qctx
-                {
-                    ctx.check()?;
+                map.reserve(est_rows.min(1_048_576));
+                for seg in &segments {
+                    if let Some(ctx) = caller_qctx {
+                        ctx.check()?;
+                    }
+                    if seg.live_row_count() == 0 {
+                        continue;
+                    }
+                    for sp in seg.read_all_spans()? {
+                        accept_span(&mut map, &mut rank, sp);
+                    }
                 }
-                if prune_tenant
-                    && let Some(target_t) = tenant_filter
-                    && !span_has_lww_attr_keys(&sp)
-                    && span_tenant_id(&sp) != target_t
-                {
-                    continue;
+                for (i, sp) in memtable.into_iter().enumerate() {
+                    if (i & 0x3ff) == 0
+                        && let Some(ctx) = caller_qctx
+                    {
+                        ctx.check()?;
+                    }
+                    accept_span(&mut map, &mut rank, (*sp).clone());
                 }
-                accept_span(&mut map, &mut rank, (*sp).clone());
             }
             tombstones
         };
@@ -35603,33 +35727,38 @@ impl TrajectDb {
                 Some(sp)
             })
             .collect();
-        if sort_output {
-            out.sort_by_key(|s| (s.start_ns, s.step_index, s.span_id.0));
-        }
+        out.sort_by_key(|s| (s.start_ns, s.step_index, s.span_id.0));
         Ok(out)
     }
 
     /// Look up live spans for a single `trace_id` through the trace Bloom filter, `trace_index`,
     /// and single-stripe memtable lookup instead of scanning every stored span.
     ///
-    /// Performs full cross-segment + memtable LWW deduplication and consults `lww_tombstones`
-    /// without cloning the full tombstone table or holding the DB read lock across segment I/O.
+    /// Atomically snapshots segments, trace memtable stripe, and matching `lww_tombstones`
+    /// under one read lock before running segment I/O off-lock.
     fn collect_live_spans_for_trace_with_ctx(
         &self,
         trace_id: &TraceId,
         caller_qctx: Option<&crate::query::executor::QueryExecutionContext>,
     ) -> Result<Vec<Span>> {
         if let Some(ref s3_eng) = self.stateless_s3 {
-            return s3_eng.read_trace_spans_with_ctx(*trace_id, caller_qctx);
+            return s3_eng.read_trace_spans_for_proof_with_ctx(*trace_id, caller_qctx);
         }
-        let (segments, memtable) = {
+        let (segments, memtable, trace_tombstones) = {
             let db = self
                 .inner
                 .read()
                 .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            let trace_tombstones: HashMap<SpanLwwKey, u64> = db
+                .lww_tombstones
+                .iter()
+                .filter(|(k, _)| k.trace_id == *trace_id)
+                .map(|(k, &v)| (k.clone(), v))
+                .collect();
             (
                 db.columnar.snapshot_segments(),
                 db.span_memtable.spans_for_trace(trace_id),
+                trace_tombstones,
             )
         };
         let mut map: HashMap<SpanLwwKey, (u64, bool, usize, Span)> = HashMap::new();
@@ -35666,26 +35795,21 @@ impl TrajectDb {
             if seg.live_row_count() == 0 {
                 continue;
             }
-            for sp in seg.read_trace_spans(trace_id)? {
+            for sp in seg.read_trace_spans_for_proof(trace_id)? {
                 accept_span(&mut map, &mut rank, sp);
             }
         }
-        for sp in memtable {
-            if let Some(ctx) = caller_qctx {
+        for (i, sp) in memtable.into_iter().enumerate() {
+            if (i & 0x3ff) == 0
+                && let Some(ctx) = caller_qctx
+            {
                 ctx.check()?;
             }
             accept_span(&mut map, &mut rank, (*sp).clone());
         }
-        map.retain(|_, (_, del, _, _)| !*del);
-        if !map.is_empty() {
-            let db = self
-                .inner
-                .read()
-                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-            map.retain(|k, (ver, _, _, _)| {
-                db.lww_tombstones.get(k).is_none_or(|&tv| *ver > tv)
-            });
-        }
+        map.retain(|k, (ver, del, _, _)| {
+            !*del && trace_tombstones.get(k).is_none_or(|&tv| *ver > tv)
+        });
         let mut out: Vec<Span> = map.into_values().map(|(_, _, _, sp)| sp).collect();
         out.sort_by_key(|s| (s.start_ns, s.step_index, s.span_id.0));
         Ok(out)
@@ -36138,7 +36262,7 @@ impl TrajectDb {
             }
         }
         let spans =
-            self.collect_live_spans_for_tenant_inner(Some(tenant_trimmed), qctx, true, false)?;
+            self.collect_live_spans_for_tenant_inner(Some(tenant_trimmed), qctx, true)?;
         if spans.is_empty() {
             return Err(DbError::NotFound(format!(
                 "trace '{trace_trimmed}' not found for tenant '{tenant_trimmed}' (pass PROVE TRACE '{trace_trimmed}' TENANT '<tenant_id>' or omit TENANT to resolve automatically within your authorized scope)"

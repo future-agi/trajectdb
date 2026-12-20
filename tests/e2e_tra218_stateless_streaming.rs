@@ -381,9 +381,10 @@ fn cancellation_stops_fetching_before_the_fourth_segment() {
     });
 }
 /// SQL `PROVE TRACE` resolves the target trace through the per-segment Bloom filter and trace
-/// index (skipping unrelated segments for missing traces), then scans the tenant's segments to
-/// build the Merkle proof. Both phases run under the statement's own context, so KILL QUERY
-/// (the cancel flag) stops the proof scan part way instead of after every segment is fetched.
+/// index (skipping unrelated segments for missing traces), then scans the active segments to
+/// collect the tenant's spans and build the Merkle proof. Both phases run under the statement's
+/// own context, so KILL QUERY (the cancel flag) stops the proof scan part way instead of after
+/// every segment is fetched.
 #[test]
 fn prove_trace_scans_obey_the_statement_cancel_flag() {
     for tenant_clause in ["", " TENANT 'default'"] {

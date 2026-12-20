@@ -200,6 +200,44 @@ impl DecodedAttrColumn {
         }
     }
 
+    /// Return `true` if any stored value in this column can resolve to `target_t` (already
+    /// trimmed) under tenant attribute extraction (trimmed string equality, decimal integer
+    /// formatting, or a FastCDC-offloaded string sentinel requiring full row inspection).
+    pub fn may_contain_trimmed_tenant(&self, target_t: &str) -> bool {
+        let is_cdc = |s: &str| {
+            s.starts_with(crate::engine::ATTR_CDC_STR_PREFIX)
+                || s.starts_with(crate::engine::ATTR_CDC_JSON_PREFIX)
+        };
+        let target_int = target_t
+            .parse::<i64>()
+            .ok()
+            .filter(|i| i.to_string() == target_t);
+        match &self.repr {
+            DecodedAttrColRepr::Empty
+            | DecodedAttrColRepr::Floats { .. }
+            | DecodedAttrColRepr::Bools { .. } => false,
+            DecodedAttrColRepr::DictStr { dict, .. }
+            | DecodedAttrColRepr::DictStrRle { dict, .. } => {
+                dict.iter().any(|s| s.trim() == target_t || is_cdc(s))
+            }
+            DecodedAttrColRepr::DirectStr { vals, .. } => {
+                vals.iter().any(|s| s.trim() == target_t || is_cdc(s))
+            }
+            DecodedAttrColRepr::FsstStr { col, .. } => (0..col.len()).any(|i| {
+                let s = col.get_owned(i);
+                s.trim() == target_t || is_cdc(&s)
+            }),
+            DecodedAttrColRepr::Ints { vals, .. } => {
+                target_int.is_some_and(|ti| vals.contains(&ti))
+            }
+            DecodedAttrColRepr::Map(m) => m.values().any(|v| match v {
+                JsonValue::String(s) => s.trim() == target_t || is_cdc(s),
+                JsonValue::Int(i) => target_int == Some(*i),
+                _ => false,
+            }),
+        }
+    }
+
     /// Zero-allocation string equality filter into a 64-row packed bitmask!
     /// For dictionary-encoded shredded attributes (`project_id`, `customer.tier`, etc.),
     /// resolves `val` ONCE against the dictionary and runs a tight `u32` scan!

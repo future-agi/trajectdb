@@ -5780,13 +5780,14 @@ impl StatelessS3Reader {
     /// for skipped segments!), then reading only the matching trace's row group via `read_trace_spans`
     /// and applying cross-segment `SpanLwwKey` LWW deduplication + tombstone suppression!
     pub fn read_trace_spans_remote(&self, trace_id: TraceId) -> Result<Vec<Span>> {
-        self.read_trace_spans_remote_with_ctx(trace_id, None)
+        self.read_trace_spans_remote_with_ctx(trace_id, None, false)
     }
 
     pub(crate) fn read_trace_spans_remote_with_ctx(
         &self,
         trace_id: TraceId,
         qctx: Option<&crate::query::executor::QueryExecutionContext>,
+        include_legacy_rows: bool,
     ) -> Result<Vec<Span>> {
         if let Some(ctx) = qctx {
             ctx.check()?;
@@ -5811,7 +5812,11 @@ impl StatelessS3Reader {
                 ctx.check()?;
             }
             let remote_seg = self.open_remote_segment(seg_meta)?;
-            let spans = remote_seg.read_trace_spans(&trace_id)?;
+            let spans = if include_legacy_rows {
+                remote_seg.read_trace_spans_for_proof(&trace_id)?
+            } else {
+                remote_seg.read_trace_spans(&trace_id)?
+            };
             for sp in spans {
                 if let Some(ref mut scratch) = retained {
                     let bytes = span_memory_bytes(&sp);
@@ -6671,12 +6676,13 @@ impl StatelessS3ServerEngine {
         self.reader.read_trace_spans_remote(trace_id)
     }
 
-    pub(crate) fn read_trace_spans_with_ctx(
+    pub(crate) fn read_trace_spans_for_proof_with_ctx(
         &self,
         trace_id: TraceId,
         qctx: Option<&crate::query::executor::QueryExecutionContext>,
     ) -> Result<Vec<Span>> {
-        self.reader.read_trace_spans_remote_with_ctx(trace_id, qctx)
+        self.reader
+            .read_trace_spans_remote_with_ctx(trace_id, qctx, true)
     }
 
     /// Bounded, zone-map pruned span query returning at most `max_rows` live spans directly across

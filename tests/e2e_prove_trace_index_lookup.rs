@@ -424,3 +424,447 @@ fn prove_trace_index_lookup_120k_rows_fast() {
         "wrong-tenant PROVE TRACE took {wrong_tenant_elapsed:?} at 120k rows"
     );
 }
+
+#[test]
+fn prove_trace_pruning_honors_cross_tenant_overwrites_and_tombstones() {
+    let dir = temp_dir("cross_tenant_lww");
+    let db = TrajectDb::open(DbConfig::new(&dir.0)).unwrap();
+    let now = now_unix_nanos();
+
+    let tid_anchor = TraceId::new_random();
+    let sid_anchor = SpanId::new_random();
+
+    // Case 1: Earlier higher-version span in another tenant's segment beats a later lower-version
+    // span in tenant_a that shares the same LWW key (project_id: "proj_p").
+    let tid_early_ver = TraceId::new_random();
+    let sid_early_ver = SpanId::new_random();
+    let mut sp_early_high = Span {
+        trace_id: tid_early_ver,
+        span_id: sid_early_ver,
+        kind: SpanKind::Llm,
+        name: "early_high".into(),
+        start_ns: now,
+        end_ns: now + 1_000,
+        status: SpanStatus::Ok,
+        attributes: BTreeMap::from([
+            ("project_id".into(), JsonValue::String("proj_p".into())),
+            ("_version".into(), JsonValue::Int(10)),
+        ]),
+        ..Span::default()
+    };
+    sp_early_high.output_text = "high_ver_owner_p".into();
+    db.ingest_spans(vec![sp_early_high]).unwrap();
+    db.flush().unwrap();
+
+    // Flush tenant_a's anchor trace + candidate spans that will be superseded across segments/memtable.
+    let mut sp_anchor = make_span(tid_anchor, "tenant_a", "anchor", now + 10_000);
+    sp_anchor.span_id = sid_anchor;
+
+    let tid_mem_over = TraceId::new_random();
+    let sid_mem_over = SpanId::new_random();
+    let mut sp_mem_over_v0 = Span {
+        trace_id: tid_mem_over,
+        span_id: sid_mem_over,
+        kind: SpanKind::Llm,
+        name: "mem_over_v0".into(),
+        start_ns: now + 11_000,
+        end_ns: now + 12_000,
+        status: SpanStatus::Ok,
+        attributes: BTreeMap::from([
+            ("tenant_id".into(), JsonValue::String("tenant_a".into())),
+            ("project_id".into(), JsonValue::String("proj_p".into())),
+        ]),
+        ..Span::default()
+    };
+    sp_mem_over_v0.output_text = "initial_a".into();
+
+    let tid_seg_over = TraceId::new_random();
+    let sid_seg_over = SpanId::new_random();
+    let sp_seg_over_v0 = Span {
+        trace_id: tid_seg_over,
+        span_id: sid_seg_over,
+        kind: SpanKind::Llm,
+        name: "seg_over_v0".into(),
+        start_ns: now + 13_000,
+        end_ns: now + 14_000,
+        status: SpanStatus::Ok,
+        attributes: BTreeMap::from([
+            ("tenant_id".into(), JsonValue::String("tenant_a".into())),
+            ("project_id".into(), JsonValue::String("proj_p".into())),
+        ]),
+        ..Span::default()
+    };
+
+    let sp_late_low = Span {
+        trace_id: tid_early_ver,
+        span_id: sid_early_ver,
+        kind: SpanKind::Llm,
+        name: "late_low".into(),
+        start_ns: now + 15_000,
+        end_ns: now + 16_000,
+        status: SpanStatus::Ok,
+        attributes: BTreeMap::from([
+            ("tenant_id".into(), JsonValue::String("tenant_a".into())),
+            ("project_id".into(), JsonValue::String("proj_p".into())),
+            ("_version".into(), JsonValue::Int(5)),
+        ]),
+        ..Span::default()
+    };
+
+    let tid_seg_tomb = TraceId::new_random();
+    let sid_seg_tomb = SpanId::new_random();
+    let sp_seg_tomb_v1 = Span {
+        trace_id: tid_seg_tomb,
+        span_id: sid_seg_tomb,
+        kind: SpanKind::Llm,
+        name: "seg_tomb_v1".into(),
+        start_ns: now + 17_000,
+        end_ns: now + 18_000,
+        status: SpanStatus::Ok,
+        attributes: BTreeMap::from([
+            ("tenant_id".into(), JsonValue::String("tenant_a".into())),
+            ("project_id".into(), JsonValue::String("proj_p".into())),
+            ("_version".into(), JsonValue::Int(1)),
+        ]),
+        ..Span::default()
+    };
+
+    let tid_rls_over = TraceId::new_random();
+    let sid_rls_over = SpanId::new_random();
+    let mut sp_rls_v0 = Span {
+        trace_id: tid_rls_over,
+        span_id: sid_rls_over,
+        kind: SpanKind::Llm,
+        name: "rls_v0".into(),
+        start_ns: now + 19_000,
+        end_ns: now + 20_000,
+        status: SpanStatus::Ok,
+        attributes: BTreeMap::from([("tenant_id".into(), JsonValue::String("tenant_a".into()))]),
+        ..Span::default()
+    };
+    sp_rls_v0.stamp_rls_tenant_scope("user_id=u1");
+
+    db.ingest_spans(vec![
+        sp_anchor.clone(),
+        sp_mem_over_v0,
+        sp_seg_over_v0,
+        sp_late_low,
+        sp_seg_tomb_v1,
+        sp_rls_v0,
+    ])
+    .unwrap();
+    db.flush().unwrap();
+
+    // Separate flushed segment with NO "tenant_a" and NO LWW attributes: unversioned overwrites!
+    let sp_seg_over_v1 = Span {
+        trace_id: tid_seg_over,
+        span_id: sid_seg_over,
+        kind: SpanKind::Llm,
+        name: "seg_over_v1".into(),
+        start_ns: now + 21_000,
+        end_ns: now + 22_000,
+        status: SpanStatus::Ok,
+        attributes: BTreeMap::from([("project_id".into(), JsonValue::String("proj_p".into()))]),
+        ..Span::default()
+    };
+    let mut sp_rls_v1 = Span {
+        trace_id: tid_rls_over,
+        span_id: sid_rls_over,
+        kind: SpanKind::Llm,
+        name: "rls_v1".into(),
+        start_ns: now + 23_000,
+        end_ns: now + 24_000,
+        status: SpanStatus::Ok,
+        attributes: BTreeMap::from([("tenant_id".into(), JsonValue::String("tenant_b".into()))]),
+        ..Span::default()
+    };
+    sp_rls_v1.stamp_rls_tenant_scope("user_id=u1");
+    db.ingest_spans(vec![sp_seg_over_v1, sp_rls_v1]).unwrap();
+    db.flush().unwrap();
+
+    // Separate flushed segment carrying a tombstone without tenant_id.
+    let sp_seg_tomb_v2 = Span {
+        trace_id: tid_seg_tomb,
+        span_id: sid_seg_tomb,
+        kind: SpanKind::Llm,
+        name: "seg_tomb_v2".into(),
+        start_ns: now + 25_000,
+        end_ns: now + 26_000,
+        status: SpanStatus::Ok,
+        attributes: BTreeMap::from([
+            ("project_id".into(), JsonValue::String("proj_p".into())),
+            ("_version".into(), JsonValue::Int(2)),
+            ("is_deleted".into(), JsonValue::Bool(true)),
+        ]),
+        ..Span::default()
+    };
+    db.ingest_spans(vec![sp_seg_tomb_v2]).unwrap();
+    db.flush().unwrap();
+
+    // Unversioned memtable overwrite lacking tenant_id (same LWW key via project_id: "proj_p").
+    let sp_mem_over_v1 = Span {
+        trace_id: tid_mem_over,
+        span_id: sid_mem_over,
+        kind: SpanKind::Llm,
+        name: "mem_over_v1".into(),
+        start_ns: now + 27_000,
+        end_ns: now + 28_000,
+        status: SpanStatus::Ok,
+        attributes: BTreeMap::from([("project_id".into(), JsonValue::String("proj_p".into()))]),
+        ..Span::default()
+    };
+    db.ingest_spans(vec![sp_mem_over_v1]).unwrap();
+
+    let vk = db.attestation_verifying_key().unwrap();
+    let res = db
+        .query(&format!(
+            "PROVE TRACE '{}' TENANT 'tenant_a'",
+            tid_anchor.to_hex()
+        ))
+        .unwrap();
+    let proof_a = TraceInclusionProof::from_json(res.rows[0][7].as_str().unwrap()).unwrap();
+    assert_eq!(proof_a.tenant_id, "tenant_a");
+    assert_eq!(
+        proof_a.tree_size, 1,
+        "all superseded and tombstoned traces must be excluded from tenant_a's Merkle root"
+    );
+    assert!(verify_inclusion_proof_offline(&proof_a, &proof_a.merkle_root, &vk).unwrap());
+
+    // Reference clean DB with ONLY sp_anchor must produce the exact same Merkle root.
+    let ref_dir = temp_dir("cross_tenant_lww_ref");
+    let ref_db = TrajectDb::open(DbConfig::new(&ref_dir.0)).unwrap();
+    ref_db.ingest_spans(vec![sp_anchor]).unwrap();
+    let ref_proof = ref_db.prove_trace(&tid_anchor.to_hex(), "tenant_a").unwrap();
+    assert_eq!(proof_a.merkle_root, ref_proof.merkle_root);
+    assert_eq!(proof_a.content_hash, ref_proof.content_hash);
+
+    // Every superseded or tombstoned trace must fail closed for tenant_a.
+    for gone_tid in [tid_mem_over, tid_seg_over, tid_early_ver, tid_seg_tomb, tid_rls_over] {
+        assert!(matches!(
+            db.query(&format!(
+                "PROVE TRACE '{}' TENANT 'tenant_a'",
+                gone_tid.to_hex()
+            )),
+            Err(DbError::NotFound(_))
+        ));
+    }
+
+    // Overwritten traces now belong to their new winning tenants; tombstoned trace is gone.
+    for (tid, expected_tenant) in [
+        (tid_mem_over, "proj_p"),
+        (tid_seg_over, "proj_p"),
+        (tid_early_ver, "proj_p"),
+        (tid_rls_over, "tenant_b"),
+    ] {
+        let r = db.query(&format!("PROVE TRACE '{}'", tid.to_hex())).unwrap();
+        assert_eq!(r.rows[0][2].as_str(), Some(expected_tenant));
+    }
+    assert!(matches!(
+        db.query(&format!("PROVE TRACE '{}'", tid_seg_tomb.to_hex())),
+        Err(DbError::NotFound(_))
+    ));
+}
+
+#[test]
+fn prove_trace_pruning_matches_trimmed_short_and_integer_tenants() {
+    let dir = temp_dir("trimmed_short_int_tenants");
+    let db = TrajectDb::open(DbConfig::new(&dir.0)).unwrap();
+    let now = now_unix_nanos();
+
+    // Unrelated noise segment so pruning actively skips non-matching segments.
+    db.ingest_spans(vec![make_span(
+        TraceId::new_random(),
+        "unrelated_noise",
+        "noise",
+        now,
+    )])
+    .unwrap();
+    db.flush().unwrap();
+
+    // Segment 1: padded tenant_id " acme " (bare PROVE TRACE resolves "acme").
+    let tid_padded = TraceId::new_random();
+    let sp_padded = Span {
+        trace_id: tid_padded,
+        span_id: SpanId::new_random(),
+        kind: SpanKind::Llm,
+        name: "padded_acme".into(),
+        start_ns: now + 1_000,
+        end_ns: now + 2_000,
+        status: SpanStatus::Ok,
+        attributes: BTreeMap::from([("tenant_id".into(), JsonValue::String(" acme ".into()))]),
+        ..Span::default()
+    };
+    db.ingest_spans(vec![sp_padded]).unwrap();
+    db.flush().unwrap();
+
+    // Verify bare + explicit PROVE TRACE work when ONLY the padded spelling exists.
+    let vk = db.attestation_verifying_key().unwrap();
+    let bare_only = db
+        .query(&format!("PROVE TRACE '{}'", tid_padded.to_hex()))
+        .unwrap();
+    assert_eq!(bare_only.rows[0][2].as_str(), Some("acme"));
+    let proof_only =
+        TraceInclusionProof::from_json(bare_only.rows[0][7].as_str().unwrap()).unwrap();
+    assert_eq!(proof_only.tree_size, 1);
+    assert!(verify_inclusion_proof_offline(&proof_only, &proof_only.merkle_root, &vk).unwrap());
+
+    // Segment 2: clean "acme".
+    let tid_clean = TraceId::new_random();
+    db.ingest_spans(vec![make_span(tid_clean, "acme", "clean_acme", now + 3_000)])
+        .unwrap();
+    db.flush().unwrap();
+
+    // Segment 3: tab-padded tenant_id AND whitespace-only tenant_id falling back to padded project_id.
+    let tid_tab = TraceId::new_random();
+    let sp_tab = Span {
+        trace_id: tid_tab,
+        span_id: SpanId::new_random(),
+        kind: SpanKind::Llm,
+        name: "tab_acme".into(),
+        start_ns: now + 4_000,
+        end_ns: now + 5_000,
+        status: SpanStatus::Ok,
+        attributes: BTreeMap::from([("tenant_id".into(), JsonValue::String("  acme\t".into()))]),
+        ..Span::default()
+    };
+    let tid_proj_padded = TraceId::new_random();
+    let sp_proj_padded = Span {
+        trace_id: tid_proj_padded,
+        span_id: SpanId::new_random(),
+        kind: SpanKind::Llm,
+        name: "proj_padded_acme".into(),
+        start_ns: now + 6_000,
+        end_ns: now + 7_000,
+        status: SpanStatus::Ok,
+        attributes: BTreeMap::from([
+            ("tenant_id".into(), JsonValue::String("   ".into())),
+            ("project_id".into(), JsonValue::String(" acme ".into())),
+        ]),
+        ..Span::default()
+    };
+    db.ingest_spans(vec![sp_tab, sp_proj_padded]).unwrap();
+    db.flush().unwrap();
+
+    // Segment 4: 1-character padded tenant " A " and integer tenant 42.
+    let tid_short = TraceId::new_random();
+    let sp_short = Span {
+        trace_id: tid_short,
+        span_id: SpanId::new_random(),
+        kind: SpanKind::Llm,
+        name: "short_tenant".into(),
+        start_ns: now + 8_000,
+        end_ns: now + 9_000,
+        status: SpanStatus::Ok,
+        attributes: BTreeMap::from([("tenant_id".into(), JsonValue::String(" A ".into()))]),
+        ..Span::default()
+    };
+    db.ingest_spans(vec![sp_short]).unwrap();
+    db.flush().unwrap();
+
+    let tid_int = TraceId::new_random();
+    let sp_int = Span {
+        trace_id: tid_int,
+        span_id: SpanId::new_random(),
+        kind: SpanKind::Llm,
+        name: "int_tenant".into(),
+        start_ns: now + 10_000,
+        end_ns: now + 11_000,
+        status: SpanStatus::Ok,
+        attributes: BTreeMap::from([("tenant_id".into(), JsonValue::Int(42))]),
+        ..Span::default()
+    };
+    db.ingest_spans(vec![sp_int]).unwrap();
+    db.flush().unwrap();
+
+    // All four "acme" traces (clean + padded variants across 3 segments) must share one root of size 4.
+    let mut acme_roots = HashSet::new();
+    for tid in [tid_padded, tid_clean, tid_tab, tid_proj_padded] {
+        let res = db
+            .query(&format!("PROVE TRACE '{}' TENANT 'acme'", tid.to_hex()))
+            .unwrap();
+        let proof = TraceInclusionProof::from_json(res.rows[0][7].as_str().unwrap()).unwrap();
+        assert_eq!(proof.tenant_id, "acme");
+        assert_eq!(proof.tree_size, 4);
+        assert!(verify_inclusion_proof_offline(&proof, &proof.merkle_root, &vk).unwrap());
+        acme_roots.insert(proof.merkle_root);
+    }
+    assert_eq!(acme_roots.len(), 1);
+
+    // 1-char padded tenant "A" and integer tenant "42" both resolve and prove cleanly.
+    let res_short = db
+        .query(&format!("PROVE TRACE '{}'", tid_short.to_hex()))
+        .unwrap();
+    let proof_short =
+        TraceInclusionProof::from_json(res_short.rows[0][7].as_str().unwrap()).unwrap();
+    assert_eq!(proof_short.tenant_id, "A");
+    assert_eq!(proof_short.tree_size, 1);
+    assert!(verify_inclusion_proof_offline(&proof_short, &proof_short.merkle_root, &vk).unwrap());
+
+    let res_int = db
+        .query(&format!("PROVE TRACE '{}'", tid_int.to_hex()))
+        .unwrap();
+    let proof_int = TraceInclusionProof::from_json(res_int.rows[0][7].as_str().unwrap()).unwrap();
+    assert_eq!(proof_int.tenant_id, "42");
+    assert_eq!(proof_int.tree_size, 1);
+    assert!(verify_inclusion_proof_offline(&proof_int, &proof_int.merkle_root, &vk).unwrap());
+}
+
+#[test]
+fn prove_trace_preserves_step_index_tiebreak_determinism() {
+    let tid = TraceId::new_random();
+    let shared_sid = SpanId::new_random();
+    let ts = now_unix_nanos();
+
+    let mut sp_step1 = Span {
+        trace_id: tid,
+        span_id: shared_sid,
+        kind: SpanKind::Llm,
+        name: "step_one".into(),
+        start_ns: ts,
+        end_ns: ts + 1_000,
+        step_index: 1,
+        status: SpanStatus::Ok,
+        attributes: BTreeMap::from([
+            ("tenant_id".into(), JsonValue::String("tenant_tie".into())),
+            ("project_id".into(), JsonValue::String("proj_1".into())),
+        ]),
+        ..Span::default()
+    };
+    sp_step1.output_text = "first".into();
+
+    let mut sp_step2 = Span {
+        trace_id: tid,
+        span_id: shared_sid,
+        kind: SpanKind::Llm,
+        name: "step_two".into(),
+        start_ns: ts,
+        end_ns: ts + 1_000,
+        step_index: 2,
+        status: SpanStatus::Ok,
+        attributes: BTreeMap::from([
+            ("tenant_id".into(), JsonValue::String("tenant_tie".into())),
+            ("project_id".into(), JsonValue::String("proj_2".into())),
+        ]),
+        ..Span::default()
+    };
+    sp_step2.output_text = "second".into();
+
+    let dir_fwd = temp_dir("tiebreak_fwd");
+    let db_fwd = TrajectDb::open(DbConfig::new(&dir_fwd.0)).unwrap();
+    db_fwd
+        .ingest_spans(vec![sp_step1.clone(), sp_step2.clone()])
+        .unwrap();
+    db_fwd.flush().unwrap();
+
+    let dir_rev = temp_dir("tiebreak_rev");
+    let db_rev = TrajectDb::open(DbConfig::new(&dir_rev.0)).unwrap();
+    db_rev.ingest_spans(vec![sp_step2, sp_step1]).unwrap();
+    db_rev.flush().unwrap();
+
+    let p_fwd = db_fwd.prove_trace(&tid.to_hex(), "tenant_tie").unwrap();
+    let p_rev = db_rev.prove_trace(&tid.to_hex(), "tenant_tie").unwrap();
+    assert_eq!(p_fwd.span_count, 2);
+    assert_eq!(p_rev.span_count, 2);
+    assert_eq!(p_fwd.content_hash, p_rev.content_hash);
+    assert_eq!(p_fwd.merkle_root, p_rev.merkle_root);
+}

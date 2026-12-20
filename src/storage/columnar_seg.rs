@@ -3869,6 +3869,16 @@ impl ColumnarSegment {
             && !self.footer.section_offsets.contains_key("attr_paths_complete")
     }
 
+    #[inline]
+    pub(crate) fn has_typed_attr_values(&self) -> bool {
+        self.footer.section_offsets.contains_key("typed_attr_values")
+    }
+
+    #[inline]
+    pub(crate) fn has_indexed_trace_lookup(&self) -> bool {
+        self.footer.section_offsets.contains_key("trace_index") || self.has_row_groups()
+    }
+
     fn needs_attr_rows(&self, keys: &[String]) -> bool {
         use crate::storage::attr_store::AttrColType;
         if self.incomplete_attr_index() {
@@ -5848,7 +5858,20 @@ impl ColumnarSegment {
             }
             return Ok(out);
         }
-        // Legacy single-blob `rows` fallback without `trace_index` or row groups
+        Ok(Vec::new())
+    }
+
+    /// Proof-path variant of [`Self::read_trace_spans`] that also scans legacy single-blob
+    /// `rows` segments lacking both `trace_index` and `row_group_dir`, keeping
+    /// [`Self::read_trace_spans`] unchanged for replication and snapshot reconcile callers.
+    pub(crate) fn read_trace_spans_for_proof(&self, trace_id: &TraceId) -> Result<Vec<Span>> {
+        self.verify_legacy_crc_before_prune()?;
+        if !self.zonemap.may_match_trace(trace_id) {
+            return Ok(Vec::new());
+        }
+        if self.has_indexed_trace_lookup() {
+            return self.read_trace_spans(trace_id);
+        }
         if self.footer.section_offsets.contains_key("rows") {
             let mut out = Vec::new();
             for sp in self.read_all_spans()? {
@@ -11644,5 +11667,84 @@ mod tests {
         assert!(span_has_upper_case_expansion(&span));
         span.input_messages = vec![crate::model::span::ChatMessage::new("user", "Strasse")];
         assert!(!span_has_upper_case_expansion(&span));
+    }
+
+    #[test]
+    fn legacy_rows_only_segment_isolated_to_proof_trace_lookup() {
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_col_legacy_rows_proof_{}",
+            SpanId::new_random().to_hex()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let tid = TraceId::new_random();
+        let sp = mk_span(tid, 1, Some(JsonValue::String("legacy_proj".into())));
+        let base_seg =
+            ColumnarSegment::write(&dir, 8203, 1, 1, std::slice::from_ref(&sp)).unwrap();
+
+        let mut rows_raw = Vec::new();
+        varint::encode_u64(1, &mut rows_raw);
+        let sp_enc = sp.encode_bin();
+        varint::encode_u64(sp_enc.len() as u64, &mut rows_raw);
+        rows_raw.extend_from_slice(&sp_enc);
+
+        let sections: Vec<(String, Vec<u8>)> = vec![
+            ("zonemap".into(), base_seg.zonemap.encode()),
+            ("rows".into(), lz4::compress(&rows_raw)),
+        ];
+        let mut file_buf = Vec::new();
+        file_buf.extend_from_slice(SEG_MAGIC);
+        file_buf.extend_from_slice(&SEG_VERSION.to_le_bytes());
+        let mut section_offsets = BTreeMap::new();
+        let mut section_crcs = BTreeMap::new();
+        for (name, bytes) in sections {
+            let sec_crc = crc32c(&bytes);
+            let offset = file_buf.len() as u64;
+            let len = bytes.len() as u32;
+            file_buf.extend_from_slice(&bytes);
+            section_offsets.insert(name.clone(), (offset, len));
+            section_crcs.insert(name, sec_crc);
+        }
+        let raw_scrc = encode_section_crcs(&section_crcs);
+        let sc_off = file_buf.len() as u64;
+        let sc_len = raw_scrc.len() as u32;
+        file_buf.extend_from_slice(&raw_scrc);
+        section_offsets.insert("section_crcs".into(), (sc_off, sc_len));
+
+        let footer_offset = file_buf.len() as u64;
+        varint::encode_u64(section_offsets.len() as u64, &mut file_buf);
+        for (name, (off, len)) in &section_offsets {
+            varint::encode_u64(name.len() as u64, &mut file_buf);
+            file_buf.extend_from_slice(name.as_bytes());
+            file_buf.extend_from_slice(&off.to_le_bytes());
+            file_buf.extend_from_slice(&len.to_le_bytes());
+        }
+        let footer_len = (file_buf.len() as u64 - footer_offset) as u32;
+        file_buf.extend_from_slice(&footer_offset.to_le_bytes());
+        file_buf.extend_from_slice(&footer_len.to_le_bytes());
+        let crc = crc32c(&file_buf);
+        file_buf.extend_from_slice(&crc.to_le_bytes());
+        file_buf.extend_from_slice(SEG_MAGIC);
+
+        let legacy_path = dir.join("seg_00008204.tseg");
+        fs::write(&legacy_path, &file_buf).unwrap();
+        let legacy = ColumnarSegment::open(&legacy_path).unwrap();
+
+        assert!(
+            legacy.read_trace_spans(&tid).unwrap().is_empty(),
+            "shared read_trace_spans must preserve existing behavior on legacy rows-only segments"
+        );
+        let proof_spans = legacy.read_trace_spans_for_proof(&tid).unwrap();
+        assert_eq!(proof_spans.len(), 1);
+        assert_eq!(proof_spans[0].trace_id, tid);
+        assert_eq!(proof_spans[0].span_id, sp.span_id);
+        assert!(
+            legacy
+                .read_trace_spans_for_proof(&TraceId::new_random())
+                .unwrap()
+                .is_empty()
+        );
+        drop(legacy);
+        drop(base_seg);
+        let _ = fs::remove_dir_all(&dir);
     }
 }
