@@ -421,14 +421,50 @@ impl Drop for ScopedRaftApplyIcebergTableUuid {
     }
 }
 
-fn is_iceberg_create_table_http_write(method: &str, path: &str) -> bool {
+/// Internal coordinator-to-shard header carrying the single table UUID chosen for a
+/// cross-shard Iceberg REST `create_table` broadcast so every shard records the same `table-uuid`.
+pub(crate) const ICEBERG_TABLE_UUID_HEADER: &str = "x-trajectdb-iceberg-table-uuid";
+
+/// Strict RFC 4122 lowercase UUID v4 validator (`8-4-4-4-12` hex with version `4` and variant 1).
+pub(crate) fn is_valid_iceberg_table_uuid(s: &str) -> bool {
+    let b = s.as_bytes();
+    if b.len() != 36 {
+        return false;
+    }
+    for (i, &c) in b.iter().enumerate() {
+        if matches!(i, 8 | 13 | 18 | 23) {
+            if c != b'-' {
+                return false;
+            }
+        } else if !matches!(c, b'0'..=b'9' | b'a'..=b'f') {
+            return false;
+        }
+    }
+    b[14] == b'4' && matches!(b[19], b'8' | b'9' | b'a' | b'b')
+}
+
+pub(crate) fn is_iceberg_create_table_http_write(method: &str, path: &str) -> bool {
     if !method.eq_ignore_ascii_case("POST") {
         return false;
     }
-    let segs: Vec<&str> = path.trim_matches('/').split('/').collect();
+    let path_only = path.split('?').next().unwrap_or(path);
+    let segs: Vec<&str> = path_only.trim_matches('/').split('/').collect();
     matches!(
         segs.as_slice(),
         ["v1", "namespaces", _, "tables"] | ["v1", "trajectdb", "namespaces", _, "tables"]
+    )
+}
+
+fn is_iceberg_drop_table_http_write(method: &str, path: &str) -> bool {
+    if !method.eq_ignore_ascii_case("DELETE") {
+        return false;
+    }
+    let path_only = path.split('?').next().unwrap_or(path);
+    let segs: Vec<&str> = path_only.trim_matches('/').split('/').collect();
+    matches!(
+        segs.as_slice(),
+        ["v1", "namespaces", _, "tables", _]
+            | ["v1", "trajectdb", "namespaces", _, "tables", _]
     )
 }
 
@@ -5674,17 +5710,45 @@ fn is_recorded_migration_statement_error(
         )
 }
 
+/// `true` when an Iceberg REST `DELETE /v1/[trajectdb/]namespaces/{ns}/tables/{table}` reply at
+/// HTTP 501 reports an unsupported remote-location purge (`UnsupportedOperationException`) tagged
+/// `deterministic_client`. That outcome depends solely on the replicated catalog state (remote
+/// table URI) and leaves catalog state unchanged on every replica, so at
+/// `LEVEL_ICEBERG_CATALOG_V2` every replica records the 501 reply and advances instead of halting
+/// apply. Any HTTP 500 (including incomplete local purge I/O faults) still halts apply.
+fn is_recorded_iceberg_purge_unsupported_error(
+    method: &str,
+    path: &str,
+    status: u16,
+    err_class: Option<&str>,
+    body_low: Option<&str>,
+) -> bool {
+    status == 501
+        && err_class == Some("deterministic_client")
+        && is_iceberg_drop_table_http_write(method, path)
+        && !body_low.is_some_and(|low| {
+            low.contains("keyring is locked")
+                || low.contains("key ring is locked")
+                || low.contains("read-only replica")
+        })
+        && crate::cluster::apply_level::apply_semantics_at_least(
+            crate::cluster::apply_level::LEVEL_ICEBERG_CATALOG_V2,
+        )
+}
+
 /// Classify an `ApplyLocalHttpWrite` response at Raft state-machine apply time.
 ///
 /// Returns `Err(...)` (halting apply without advancing `applied_index`) for any server-side 5xx
-/// other than a migration statement failure ([`is_recorded_migration_statement_error`]), HTTP
-/// 429 (`ResourceExhausted`), node-local `X-TrajectDB-Error-Class` header, local replica fault
-/// (locked KMS KeyRing / read-only replica), or non-deterministic follower 403/404.
-/// Deterministic auth/ownership 403s, deterministic client 400/404s and a migration record or
-/// rollback 5xx tagged `deterministic_client` (a statement or inverse that raised a query
-/// execution error, `TRA-15`) return `Ok(())` at every apply level, so the failure is recorded
-/// as the entry's outcome and unauthorized, malformed or failing committed entries cannot
-/// permanently wedge the shard.
+/// other than a migration statement failure ([`is_recorded_migration_statement_error`]) or a
+/// deterministic level-2 Iceberg remote-purge 501
+/// ([`is_recorded_iceberg_purge_unsupported_error`]), HTTP 429 (`ResourceExhausted`), node-local
+/// `X-TrajectDB-Error-Class` header, local replica fault (locked KMS KeyRing / read-only replica),
+/// or non-deterministic follower 403/404.
+/// Deterministic auth/ownership 403s, deterministic client 400/404s, deterministic level-2
+/// Iceberg remote-purge 501s, and a migration record or rollback 5xx tagged `deterministic_client`
+/// (a statement or inverse that raised a query execution error) return `Ok(())`, so the
+/// failure is recorded as the entry's outcome and unauthorized, malformed or failing committed
+/// entries cannot permanently wedge the shard.
 fn classify_local_http_write_response(
     method: &str,
     path: &str,
@@ -5708,6 +5772,12 @@ fn classify_local_http_write_response(
     let body_low = body_str.as_deref().map(str::to_ascii_lowercase);
 
     if is_recorded_migration_statement_error(
+        path,
+        resp.status,
+        err_class.as_deref(),
+        body_low.as_deref(),
+    ) || is_recorded_iceberg_purge_unsupported_error(
+        method,
         path,
         resp.status,
         err_class.as_deref(),
@@ -11474,12 +11544,29 @@ impl ShardRaftGroup {
             // An owned entry keeps the strict value stamp like any other entry.
             let iceberg_table_uuid = if rt.active_apply_level
                 >= crate::cluster::apply_level::LEVEL_ICEBERG_CATALOG_V2
-                && matches!(
-                    &stamped,
-                    MultiRaftCmd::ApplyLocalHttpWrite { method, path, .. }
-                        if is_iceberg_create_table_http_write(method, path)
-                ) {
-                Some(crate::storage::iceberg_catalog::generate_uuid_v4())
+                && let MultiRaftCmd::ApplyLocalHttpWrite {
+                    method,
+                    path,
+                    headers,
+                    ..
+                } = &stamped
+                && is_iceberg_create_table_http_write(method, path)
+            {
+                let from_coord = headers
+                    .iter()
+                    .find_map(|(k, v)| {
+                        if k.eq_ignore_ascii_case(ICEBERG_TABLE_UUID_HEADER) {
+                            let trimmed = v.trim();
+                            if is_valid_iceberg_table_uuid(trimmed) {
+                                Some(trimmed.to_string())
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    });
+                Some(from_coord.unwrap_or_else(crate::storage::iceberg_catalog::generate_uuid_v4))
             } else {
                 None
             };
@@ -38849,6 +38936,305 @@ mod routed_replication_tests {
         assert_eq!(u2_leader, u2_f1);
         assert_eq!(u2_leader, u2_f2);
 
+        // Level 2 schema create reserves explicit IDs before auto-assigning (a=2, b=1).
+        let (st_res, body_res) = apply_proposed(mk_write(
+            "POST",
+            "/v1/namespaces/acme/tables",
+            "",
+            br#"{"name":"res_ids","schema":{"type":"struct","fields":[{"id":0,"name":"a","type":"long"},{"id":1,"name":"b","type":"long"}]}}"#,
+        ));
+        assert_eq!(st_res, 200, "level-2 create reserves explicit schema field IDs: {body_res}");
+
+        // Level 2 remote-location purge returns 501 tagged deterministic_client and MUST NOT
+        // halt Multi-Raft apply on leader or followers; subsequent writes keep applying.
+        let (st_s3, body_s3) = apply_proposed(mk_write(
+            "POST",
+            "/v1/namespaces/acme/tables",
+            "",
+            br#"{"name":"remote_t","location":"s3://bucket/remote_t","schema":{"type":"struct","fields":[{"id":1,"name":"id","type":"long","required":true}]}}"#,
+        ));
+        assert_eq!(st_s3, 200, "{body_s3}");
+        let (st_s3_del, body_s3_del) = apply_proposed(mk_write(
+            "DELETE",
+            "/v1/namespaces/acme/tables/remote_t",
+            "purgeRequested=true",
+            b"",
+        ));
+        assert_eq!(
+            st_s3_del, 501,
+            "remote purge at level 2 must return 501 without halting apply: {body_s3_del}"
+        );
+        // Subsequent write commits and applies cleanly on all 3 replicas (shard is not wedged).
+        let (st_after, body_after) = apply_proposed(mk_write(
+            "POST",
+            "/v1/namespaces/acme/tables",
+            "",
+            br#"{"name":"after_s3","schema":{"type":"struct","fields":[{"id":1,"name":"id","type":"long","required":true}]}}"#,
+        ));
+        assert_eq!(st_after, 200, "{body_after}");
+        for (label, g) in [("leader", &leader), ("f1", &f1), ("f2", &f2)] {
+            assert_eq!(
+                g.db.iceberg_catalog().load_table("acme", "remote_t").0,
+                200,
+                "{label} must preserve remote_t after 501"
+            );
+            assert_eq!(
+                g.db.iceberg_catalog().load_table("acme", "after_s3").0,
+                200,
+                "{label} must apply subsequent writes after 501"
+            );
+        }
+
+        // Cross-shard coordinator UUID propagation: shard 1 (3 replicas) receiving the same
+        // coordinator-minted x-trajectdb-iceberg-table-uuid header as shard 0 records the exact
+        // same table-uuid across all 6 replicas on both shards, so assert-table-uuid succeeds
+        // on both shards.
+        let open_shard1_replica = |sub: &str, node_id: u64, peer_id: u64| -> ShardRaftGroup {
+            use crate::cluster::apply_level::{encode_apply_level_state, APPLY_LEVEL_STATE_FILE};
+            let base = dir.join(sub);
+            let db = Arc::new(TrajectDb::open(DbConfig::new(base.join(format!("db_{node_id}")))).unwrap());
+            let raft_dir = base.join(format!("n{node_id}"));
+            let persist_dir = raft_dir.join("multi_raft").join("shard_1");
+            fs::create_dir_all(&persist_dir).unwrap();
+            fs::write(
+                persist_dir.join(APPLY_LEVEL_STATE_FILE),
+                encode_apply_level_state(level2),
+            )
+            .unwrap();
+            let mut peers = HashMap::new();
+            peers.insert(peer_id, format!("127.0.0.1:{peer_id}"));
+            let mut cfg = ShardRaftConfig::new(
+                1,
+                node_id,
+                format!("127.0.0.1:{node_id}"),
+                peers,
+                raft_dir,
+                db,
+            );
+            cfg.apply_level_max_override = Some(level2);
+            ShardRaftGroup::open(cfg).unwrap()
+        };
+        let s1_leader = open_shard1_replica("s1_n1", 11, 12);
+        let s1_f1 = open_shard1_replica("s1_n2", 12, 11);
+        let s1_f2 = open_shard1_replica("s1_n3", 13, 11);
+        let rv1 = s1_leader.trigger_election().unwrap().unwrap();
+        assert!(s1_leader.on_vote_response(
+            12,
+            &RequestVoteResp {
+                term: rv1.term,
+                vote_granted: true,
+            }
+        ));
+        s1_leader.record_peer_ops(12, Some(all_ops()));
+        {
+            let mut rt = s1_leader.runtime.lock().unwrap();
+            let noop = rt.leader_noop_index;
+            if rt.node.commit_index < noop {
+                rt.node.commit_index = noop;
+            }
+        }
+        s1_leader.apply_committed().unwrap();
+
+        let apply_s1 = |cmd: MultiRaftCmd| -> (u16, String) {
+            let (idx, entry_term, _) = s1_leader.propose_cmd_local(cmd, None).unwrap().unwrap();
+            let entry = s1_leader
+                .runtime
+                .lock()
+                .unwrap()
+                .node
+                .log
+                .iter()
+                .find(|e| e.index == idx)
+                .cloned()
+                .unwrap();
+            assert_eq!(entry.term, entry_term);
+            let lo = s1_leader.apply_single_entry(&entry, true).unwrap();
+            {
+                let mut rt = s1_leader.runtime.lock().unwrap();
+                if rt.node.commit_index < idx {
+                    rt.node.commit_index = idx;
+                }
+                if rt.node.last_applied < idx {
+                    rt.node.last_applied = idx;
+                }
+                if rt.persisted_applied_index < idx {
+                    rt.persisted_applied_index = idx;
+                }
+            }
+            let o1 = s1_f1.apply_single_entry(&entry, false).unwrap();
+            let o2 = s1_f2.apply_single_entry(&entry, false).unwrap();
+            assert!(o1.apply_error.is_none(), "s1_f1 error: {:?}", o1.apply_error);
+            assert!(o2.apply_error.is_none(), "s1_f2 error: {:?}", o2.apply_error);
+            let (st, body) = lo.http_response.expect("http response on s1_leader");
+            (st, String::from_utf8_lossy(&body).into_owned())
+        };
+
+        assert_eq!(
+            apply_s1(mk_write(
+                "POST",
+                "/v1/namespaces",
+                "",
+                br#"{"namespace":["acme"]}"#,
+            ))
+            .0,
+            200
+        );
+        let shared_uuid = crate::storage::iceberg_catalog::generate_uuid_v4();
+        let mut coord_hdrs = BTreeMap::new();
+        coord_hdrs.insert(ICEBERG_TABLE_UUID_HEADER.to_string(), shared_uuid.clone());
+        let cross_create = br#"{"name":"xshard","schema":{"type":"struct","fields":[{"id":1,"name":"id","type":"long","required":true}]}}"#;
+        let mk_write_hdrs = |method: &str, path: &str, query: &str, body: &[u8], hdrs: BTreeMap<String, String>| {
+            MultiRaftCmd::ApplyLocalHttpWrite {
+                fencing_term: 1,
+                method: method.into(),
+                path: path.into(),
+                query: query.into(),
+                body_b64: base64_encode(body),
+                headers: hdrs,
+                auth_token: None,
+                principal: Some(admin_rp()),
+            }
+        };
+        assert_eq!(
+            apply_proposed(mk_write_hdrs(
+                "POST",
+                "/v1/namespaces/acme/tables",
+                "",
+                cross_create,
+                coord_hdrs.clone(),
+            ))
+            .0,
+            200
+        );
+        assert_eq!(
+            apply_s1(mk_write_hdrs(
+                "POST",
+                "/v1/namespaces/acme/tables",
+                "",
+                cross_create,
+                coord_hdrs,
+            ))
+            .0,
+            200
+        );
+        for (label, g) in [
+            ("s0_leader", &leader),
+            ("s0_f1", &f1),
+            ("s0_f2", &f2),
+            ("s1_leader", &s1_leader),
+            ("s1_f1", &s1_f1),
+            ("s1_f2", &s1_f2),
+        ] {
+            let (s, v) = g.db.iceberg_catalog().load_table("acme", "xshard");
+            assert_eq!(s, 200, "{label}: {v:?}");
+            assert_eq!(
+                v.get("metadata")
+                    .and_then(|m| m.get("table-uuid"))
+                    .and_then(|x| x.as_str()),
+                Some(shared_uuid.as_str()),
+                "{label} must record coordinator-stamped table-uuid"
+            );
+        }
+        // assert-table-uuid commit succeeds across BOTH shard 0 and shard 1.
+        for (label, apply_fn, grp) in [
+            (
+                "shard0",
+                &apply_proposed as &dyn Fn(MultiRaftCmd) -> (u16, String),
+                &leader,
+            ),
+            (
+                "shard1",
+                &apply_s1 as &dyn Fn(MultiRaftCmd) -> (u16, String),
+                &s1_leader,
+            ),
+        ] {
+            let loc = grp
+                .db
+                .iceberg_catalog()
+                .load_table("acme", "xshard")
+                .1
+                .get("metadata")
+                .and_then(|m| m.get("location"))
+                .and_then(|x| x.as_str())
+                .unwrap()
+                .to_string();
+            let cbody = format!(
+                r#"{{"requirements":[{{"type":"assert-table-uuid","uuid":"{shared_uuid}"}}],"updates":[{{"action":"add-snapshot","snapshot":{{"snapshot-id":888,"manifest-list":"{loc}/metadata/s888.avro","summary":{{"operation":"append"}}}}}},{{"action":"set-snapshot-ref","ref-name":"main","type":"branch","snapshot-id":888}}]}}"#
+            );
+            let (st_c, body_c) = apply_fn(mk_write(
+                "POST",
+                "/v1/namespaces/acme/tables/xshard",
+                "",
+                cbody.as_bytes(),
+            ));
+            assert_eq!(st_c, 200, "{label} assert-table-uuid commit failed: {body_c}");
+        }
+
+        // Direct classifier unit checks for Iceberg purge 501 vs 500 at level 1 and level 2.
+        let flags = (true, true, true);
+        let det_501 = HttpResponse::error_json(501, "UnsupportedOperationException")
+            .with_header("X-TrajectDB-Error-Class", "deterministic_client");
+        let untagged_501 = HttpResponse::error_json(501, "UnsupportedOperationException");
+        let det_500 = HttpResponse::error_json(500, "incomplete purge")
+            .with_header("X-TrajectDB-Error-Class", "deterministic_client");
+        let io_500 = HttpResponse::error_json(500, "incomplete purge")
+            .with_header("X-TrajectDB-Error-Class", "storage_io");
+        with_raft_apply_entry_for_test(0, 99, || {
+            {
+                let _l1 = crate::cluster::apply_level::ApplyLevelScope::enter(1);
+                assert!(
+                    classify_local_http_write_response(
+                        "DELETE",
+                        "/v1/namespaces/acme/tables/t",
+                        &det_501,
+                        flags,
+                        false
+                    )
+                    .is_err(),
+                    "level-1 apply must not accept 501"
+                );
+            }
+            {
+                let _l2 = crate::cluster::apply_level::ApplyLevelScope::enter(level2);
+                for p in [
+                    "/v1/namespaces/acme/tables/t",
+                    "/v1/trajectdb/namespaces/acme/tables/t",
+                ] {
+                    assert!(
+                        classify_local_http_write_response("DELETE", p, &det_501, flags, false)
+                            .is_ok(),
+                        "level-2 deterministic 501 on {p} must advance apply"
+                    );
+                    assert!(
+                        classify_local_http_write_response("DELETE", p, &untagged_501, flags, false)
+                            .is_err(),
+                        "untagged 501 on {p} must halt apply"
+                    );
+                    assert!(
+                        classify_local_http_write_response("DELETE", p, &det_500, flags, false)
+                            .is_err(),
+                        "500 deterministic_client on {p} must halt apply"
+                    );
+                    assert!(
+                        classify_local_http_write_response("DELETE", p, &io_500, flags, false)
+                            .is_err(),
+                        "500 storage_io on {p} must halt apply"
+                    );
+                }
+                assert!(
+                    classify_local_http_write_response(
+                        "POST",
+                        "/v1/namespaces/acme/tables",
+                        &det_501,
+                        flags,
+                        false
+                    )
+                    .is_err(),
+                    "non-DELETE 501 must halt apply"
+                );
+            }
+        });
+
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -39006,16 +39392,132 @@ mod routed_replication_tests {
                 .is_none()
         );
 
-        // purgeRequested=true keeps files at level 1.
+        // Level-1 schema field ID assignment matches dev: auto-assign skips only already-seen
+        // IDs, so [{"id":0,"name":"a"},{"id":1,"name":"b"}] returns 400 'duplicate schema field id 1'.
+        let (st_dup_id, body_dup_id) = apply_l1(
+            6,
+            "POST",
+            "/v1/namespaces/acme/tables",
+            "",
+            br#"{"name":"dup_id_tbl","schema":{"type":"struct","fields":[{"id":0,"name":"a","type":"long"},{"id":1,"name":"b","type":"long"}]}}"#,
+            admin_rp.clone(),
+            true,
+        );
+        assert_eq!(
+            st_dup_id, 400,
+            "level-1 create must match dev schema ID error: {body_dup_id}"
+        );
+        assert!(
+            body_dup_id.contains("duplicate schema field id 1"),
+            "unexpected error body: {body_dup_id}"
+        );
+        assert_eq!(
+            group.db.iceberg_catalog().load_table("acme", "dup_id_tbl").0,
+            404
+        );
+
+        // Level-1 snapshot-ref routes keep last-sequence-number unchanged and write
+        // v{cur_seq}-ref-{rev}.metadata.json with a filename hint ending in '\n', matching dev.
         let meta_loc = snap_meta
             .get("location")
             .and_then(|x| x.as_str())
             .unwrap()
             .to_string();
         let meta_dir = group.db.iceberg_catalog().catalog_dir().join("warehouse/acme/t/metadata");
+        let (st_ref_add, body_ref_add) = apply_l1(
+            7,
+            "POST",
+            "/api/v1/iceberg/v1/namespaces/acme/tables/t/refs",
+            "",
+            br#"{"ref_name":"v1_tag","type":"tag","snapshot_id":55}"#,
+            admin_rp.clone(),
+            true,
+        );
+        assert_eq!(st_ref_add, 200, "{body_ref_add}");
+        let ref_add_json = parse_json_bytes(body_ref_add.as_bytes()).unwrap();
+        assert_eq!(
+            ref_add_json
+                .get("metadata")
+                .and_then(|m| m.get("last-sequence-number"))
+                .and_then(|x| x.as_i64()),
+            Some(1),
+            "level-1 set_snapshot_ref must keep last-sequence-number at 1: {body_ref_add}"
+        );
+        let add_mloc = ref_add_json
+            .get("metadata-location")
+            .and_then(|x| x.as_str())
+            .unwrap();
+        assert!(
+            add_mloc.contains("v1-ref-") && add_mloc.ends_with(".metadata.json"),
+            "level-1 set_snapshot_ref must write v1-ref-*.metadata.json: {add_mloc}"
+        );
+        let hint_after_add = fs::read_to_string(meta_dir.join("version-hint.text")).unwrap();
+        assert!(
+            hint_after_add.starts_with("v1-ref-") && hint_after_add.ends_with(".metadata.json\n"),
+            "level-1 set_snapshot_ref hint must be filename + newline: {hint_after_add:?}"
+        );
+
+        let (st_ref_del, body_ref_del) = apply_l1(
+            8,
+            "DELETE",
+            "/api/v1/iceberg/v1/namespaces/acme/tables/t/refs/v1_tag",
+            "",
+            b"",
+            admin_rp.clone(),
+            true,
+        );
+        assert_eq!(st_ref_del, 200, "{body_ref_del}");
+        let ref_del_json = parse_json_bytes(body_ref_del.as_bytes()).unwrap();
+        assert_eq!(
+            ref_del_json
+                .get("metadata")
+                .and_then(|m| m.get("last-sequence-number"))
+                .and_then(|x| x.as_i64()),
+            Some(1),
+            "level-1 remove_snapshot_ref must keep last-sequence-number at 1: {body_ref_del}"
+        );
+        let del_mloc = ref_del_json
+            .get("metadata-location")
+            .and_then(|x| x.as_str())
+            .unwrap();
+        assert!(
+            del_mloc.contains("v1-ref-") && del_mloc.ends_with(".metadata.json"),
+            "level-1 remove_snapshot_ref must write v1-ref-*.metadata.json: {del_mloc}"
+        );
+        let hint_after_del = fs::read_to_string(meta_dir.join("version-hint.text")).unwrap();
+        assert!(
+            hint_after_del.starts_with("v1-ref-") && hint_after_del.ends_with(".metadata.json\n"),
+            "level-1 remove_snapshot_ref hint must be filename + newline: {hint_after_del:?}"
+        );
+
+        // Next snapshot append at level 1 gets sequence-number 2 (not 4).
+        let snap2_body = format!(
+            r#"{{"requirements":[{{"type":"assert-ref-snapshot-id","ref":"main","snapshot-id":55}}],"updates":[{{"action":"add-snapshot","snapshot":{{"snapshot-id":56,"manifest-list":"{tloc}/metadata/s56.avro"}}}}]}}"#
+        );
+        let (st_snap2, body_snap2) = apply_l1(
+            9,
+            "POST",
+            "/v1/namespaces/acme/tables/t",
+            "",
+            snap2_body.as_bytes(),
+            admin_rp.clone(),
+            true,
+        );
+        assert_eq!(st_snap2, 200, "{body_snap2}");
+        assert_eq!(
+            parse_json_bytes(body_snap2.as_bytes())
+                .unwrap()
+                .get("metadata")
+                .and_then(|m| m.get("last-sequence-number"))
+                .and_then(|x| x.as_i64()),
+            Some(2),
+            "level-1 append after ref ops must advance sequence number to 2"
+        );
+
+        // purgeRequested=true keeps files at level 1.
         assert!(meta_dir.join("v0.metadata.json").exists(), "{meta_loc}");
         let (st_del, _) = apply_l1(
-            6,
+            10,
             "DELETE",
             "/v1/namespaces/acme/tables/t",
             "purgeRequested=true",

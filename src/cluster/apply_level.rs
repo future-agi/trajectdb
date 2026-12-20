@@ -114,12 +114,14 @@ pub const LEVEL_REGEX_ADJACENT_EMPTY_MATCH_SKIP: u32 = 2;
 pub const LEVEL_CLICKHOUSE_INSERT_MISSING_TABLE_CLASS: u32 = 2;
 
 /// First level at which Multi-Raft apply runs the updated Iceberg REST catalog semantics:
-/// exact case-sensitive namespace ACL, multi-action commits (including metadata-only commits),
-/// branch-targeted commits, prefix-routed `/v1/trajectdb/namespaces/...` routes, `HEAD` routes,
-/// `purgeRequested=true` file removal, leader-proposed fresh table UUIDs carried in the log
-/// envelope, and rollback-safe metadata filenames. Below this level, catalog writes run through
-/// `ApplyLocalHttpWrite` keep the v1.12.0 apply semantics so mixed-version replicas agree on
-/// every entry.
+/// exact case-sensitive namespace ACL, schema field-ID reservation on create, multi-action commits
+/// (including metadata-only commits), branch-targeted commits, prefix-routed
+/// `/v1/trajectdb/namespaces/...` routes, `HEAD` routes, `purgeRequested=true` local file removal
+/// (with deterministic HTTP 501 recording on remote-location tables so apply never halts),
+/// coordinator/leader-proposed fresh table UUIDs carried in the log envelope, and rollback-safe
+/// metadata filenames and sequence numbers (including on snapshot-ref routes). Below this level,
+/// catalog writes run through `ApplyLocalHttpWrite` keep the v1.12.0 apply semantics so
+/// mixed-version replicas agree on every entry.
 pub const LEVEL_ICEBERG_CATALOG_V2: u32 = 2;
 
 /// First level at which Multi-Raft apply records a migration record or rollback whose statement

@@ -860,6 +860,14 @@ fn normalize_iceberg_schema_json(
     schema: &JsonValue,
     schema_id_override: Option<i64>,
 ) -> Result<(JsonValue, i32, HashSet<i32>)> {
+    normalize_iceberg_schema_json_with_reservation(schema, schema_id_override, true)
+}
+
+fn normalize_iceberg_schema_json_with_reservation(
+    schema: &JsonValue,
+    schema_id_override: Option<i64>,
+    reserve_explicit_ids: bool,
+) -> Result<(JsonValue, i32, HashSet<i32>)> {
     let Some(sobj) = schema.as_object() else {
         return Err(DbError::InvalidArgument(
             "Iceberg schema must be a JSON object".into(),
@@ -877,7 +885,9 @@ fn normalize_iceberg_schema_json(
         .and_then(|v| v.as_array())
         .ok_or_else(|| DbError::InvalidArgument("Iceberg schema missing 'fields' array".into()))?;
     let mut reserved_ids = HashSet::new();
-    collect_explicit_schema_ids(schema, &mut reserved_ids, 0);
+    if reserve_explicit_ids {
+        collect_explicit_schema_ids(schema, &mut reserved_ids, 0);
+    }
     let mut seen_ids = HashSet::with_capacity(reserved_ids.len().max(fields_arr.len()));
     let mut next_auto_id = 1i32;
     let mut max_id = 0i32;
@@ -1563,6 +1573,8 @@ pub struct IcebergRestCatalog {
     state_path: PathBuf,
     warehouse_uri: String,
     state: RwLock<CatalogState>,
+    #[cfg(test)]
+    after_persist_before_purge_hook: std::sync::Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
 impl IcebergRestCatalog {
@@ -1589,7 +1601,16 @@ impl IcebergRestCatalog {
             state_path,
             warehouse_uri,
             state: RwLock::new(loaded),
+            #[cfg(test)]
+            after_persist_before_purge_hook: std::sync::Mutex::new(None),
         })
+    }
+
+    #[cfg(test)]
+    fn set_after_persist_before_purge_hook(&self, hook: Option<Arc<dyn Fn() + Send + Sync>>) {
+        if let Ok(mut g) = self.after_persist_before_purge_hook.lock() {
+            *g = hook;
+        }
     }
 
     /// Return the catalog root directory on disk.
@@ -1892,6 +1913,33 @@ impl IcebergRestCatalog {
         properties: BTreeMap<String, String>,
         location: Option<String>,
     ) -> (u16, JsonValue) {
+        self.create_table_from_spec_with_uuid(
+            namespace,
+            name,
+            schema_json,
+            partition_spec_json,
+            write_order_json,
+            properties,
+            location,
+            None,
+        )
+    }
+
+    /// Variant of [`Self::create_table_from_spec`] accepting an optional coordinator-chosen table
+    /// UUID for non-Raft multi-shard HTTP broadcasts. Ignored at apply level 1 and inside
+    /// Multi-Raft apply (where the Raft log envelope is authoritative).
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_table_from_spec_with_uuid(
+        &self,
+        namespace: &str,
+        name: &str,
+        schema_json: Option<&JsonValue>,
+        partition_spec_json: Option<&JsonValue>,
+        write_order_json: Option<&JsonValue>,
+        properties: BTreeMap<String, String>,
+        location: Option<String>,
+        table_uuid_override: Option<&str>,
+    ) -> (u16, JsonValue) {
         if let Err(e) = validate_iceberg_ident(namespace) {
             return iceberg_error(400, "BadRequestException", e.to_string());
         }
@@ -1903,6 +1951,10 @@ impl IcebergRestCatalog {
         {
             return iceberg_error(400, "BadRequestException", e.to_string());
         }
+
+        let v2_semantics = crate::cluster::apply_level::apply_semantics_at_least(
+            crate::cluster::apply_level::LEVEL_ICEBERG_CATALOG_V2,
+        );
 
         let default_schema = {
             let mut m = BTreeMap::new();
@@ -1916,7 +1968,11 @@ impl IcebergRestCatalog {
         };
         let effective_schema_in = schema_json.unwrap_or(&default_schema);
         let (normalized_schema, last_column_id, schema_field_ids) =
-            match normalize_iceberg_schema_json(effective_schema_in, Some(0)) {
+            match normalize_iceberg_schema_json_with_reservation(
+                effective_schema_in,
+                Some(0),
+                v2_semantics,
+            ) {
                 Ok(v) => v,
                 Err(e) => return iceberg_error(400, "BadRequestException", e.to_string()),
             };
@@ -1986,9 +2042,6 @@ impl IcebergRestCatalog {
             );
         }
 
-        let v2_semantics = crate::cluster::apply_level::apply_semantics_at_least(
-            crate::cluster::apply_level::LEVEL_ICEBERG_CATALOG_V2,
-        );
         let explicit_location = location.is_some();
         let default_loc = if self.warehouse_uri.is_empty() {
             crate::storage::iceberg::local_file_uri(
@@ -2028,12 +2081,14 @@ impl IcebergRestCatalog {
             )
         } else if let Some(u) = crate::cluster::multi_raft::current_raft_apply_iceberg_table_uuid() {
             u
-        } else if let Some((shard_id, entry_index)) =
+        } else if let Some((_shard_id, entry_index)) =
             crate::cluster::multi_raft::current_raft_apply_entry()
         {
             crate::storage::iceberg::build_uuid_v4_deterministic(
-                format!("{namespace}.{name}:{table_location}:{shard_id}:{entry_index}").as_bytes(),
+                format!("{namespace}.{name}:{table_location}:{entry_index}").as_bytes(),
             )
+        } else if let Some(u) = table_uuid_override {
+            u.to_string()
         } else {
             generate_uuid_v4()
         };
@@ -3992,23 +4047,36 @@ impl IcebergRestCatalog {
         }
         updated_meta.insert("last-updated-ms".into(), JsonValue::Int(ts_ms));
 
+        let v2_semantics = crate::cluster::apply_level::apply_semantics_at_least(
+            crate::cluster::apply_level::LEVEL_ICEBERG_CATALOG_V2,
+        );
         let meta_dir = self.effective_local_metadata_dir(
             namespace,
             table,
             &existing_table.metadata_location,
         );
-        let next_ver = match next_local_metadata_version(
-            &meta_dir,
-            Some(&existing_table.metadata_location),
-            Some(&existing_table.metadata),
-            cur_seq.saturating_add(1),
-        ) {
-            Ok(v) => v,
-            Err(e) => return iceberg_error(500, "InternalServerError", e.to_string()),
+        let (new_metadata_val, fname, hint_bytes) = if v2_semantics {
+            let next_ver = match next_local_metadata_version(
+                &meta_dir,
+                Some(&existing_table.metadata_location),
+                Some(&existing_table.metadata),
+                cur_seq.saturating_add(1),
+            ) {
+                Ok(v) => v,
+                Err(e) => return iceberg_error(500, "InternalServerError", e.to_string()),
+            };
+            updated_meta.insert("last-sequence-number".into(), JsonValue::Int(next_ver));
+            (
+                JsonValue::Object(updated_meta),
+                format!("v{next_ver}.metadata.json"),
+                next_ver.to_string(),
+            )
+        } else {
+            let rev = ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let fname = format!("v{cur_seq}-ref-{rev}.metadata.json");
+            let hint = format!("{fname}\n");
+            (JsonValue::Object(updated_meta), fname, hint)
         };
-        updated_meta.insert("last-sequence-number".into(), JsonValue::Int(next_ver));
-        let new_metadata_val = JsonValue::Object(updated_meta);
-        let fname = format!("v{next_ver}.metadata.json");
         let new_meta_path = meta_dir.join(&fname);
         let hint_path = meta_dir.join("version-hint.text");
 
@@ -4018,7 +4086,7 @@ impl IcebergRestCatalog {
         ) {
             return iceberg_error(500, "InternalServerError", e.to_string());
         }
-        if let Err(e) = atomic_write_file(&hint_path, next_ver.to_string().as_bytes()) {
+        if let Err(e) = atomic_write_file(&hint_path, hint_bytes.as_bytes()) {
             return iceberg_error(500, "InternalServerError", e.to_string());
         }
 
@@ -4133,23 +4201,36 @@ impl IcebergRestCatalog {
         updated_meta.insert("refs".into(), JsonValue::Object(refs));
         updated_meta.insert("last-updated-ms".into(), JsonValue::Int(ts_ms));
 
+        let v2_semantics = crate::cluster::apply_level::apply_semantics_at_least(
+            crate::cluster::apply_level::LEVEL_ICEBERG_CATALOG_V2,
+        );
         let meta_dir = self.effective_local_metadata_dir(
             namespace,
             table,
             &existing_table.metadata_location,
         );
-        let next_ver = match next_local_metadata_version(
-            &meta_dir,
-            Some(&existing_table.metadata_location),
-            Some(&existing_table.metadata),
-            cur_seq.saturating_add(1),
-        ) {
-            Ok(v) => v,
-            Err(e) => return iceberg_error(500, "InternalServerError", e.to_string()),
+        let (new_metadata_val, fname, hint_bytes) = if v2_semantics {
+            let next_ver = match next_local_metadata_version(
+                &meta_dir,
+                Some(&existing_table.metadata_location),
+                Some(&existing_table.metadata),
+                cur_seq.saturating_add(1),
+            ) {
+                Ok(v) => v,
+                Err(e) => return iceberg_error(500, "InternalServerError", e.to_string()),
+            };
+            updated_meta.insert("last-sequence-number".into(), JsonValue::Int(next_ver));
+            (
+                JsonValue::Object(updated_meta),
+                format!("v{next_ver}.metadata.json"),
+                next_ver.to_string(),
+            )
+        } else {
+            let rev = ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let fname = format!("v{cur_seq}-ref-{rev}.metadata.json");
+            let hint = format!("{fname}\n");
+            (JsonValue::Object(updated_meta), fname, hint)
         };
-        updated_meta.insert("last-sequence-number".into(), JsonValue::Int(next_ver));
-        let new_metadata_val = JsonValue::Object(updated_meta);
-        let fname = format!("v{next_ver}.metadata.json");
         let new_meta_path = meta_dir.join(&fname);
         let hint_path = meta_dir.join("version-hint.text");
 
@@ -4159,7 +4240,7 @@ impl IcebergRestCatalog {
         ) {
             return iceberg_error(500, "InternalServerError", e.to_string());
         }
-        if let Err(e) = atomic_write_file(&hint_path, next_ver.to_string().as_bytes()) {
+        if let Err(e) = atomic_write_file(&hint_path, hint_bytes.as_bytes()) {
             return iceberg_error(500, "InternalServerError", e.to_string());
         }
 
@@ -4350,30 +4431,43 @@ impl IcebergRestCatalog {
     /// Retry all pending table purges durably recorded in `catalog_state.json`.
     /// Returns `(completed_count, errors)`.
     pub fn retry_pending_purges(&self) -> (usize, Vec<String>) {
-        let mut guard = match self.state.write() {
-            Ok(g) => g,
-            Err(_) => return (0, vec!["catalog lock poisoned".into()]),
+        let (pending, state_snapshot) = {
+            let guard = match self.state.read() {
+                Ok(g) => g,
+                Err(_) => return (0, vec!["catalog lock poisoned".into()]),
+            };
+            let list: Vec<(String, CatalogTableEntry)> = guard
+                .pending_purges
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            (list, guard.clone())
         };
-        let keys: Vec<String> = guard.pending_purges.keys().cloned().collect();
         let mut completed = 0usize;
         let mut all_errors = Vec::new();
-        for key in keys {
-            let Some(entry) = guard.pending_purges.get(&key).cloned() else {
-                continue;
-            };
+        for (key, entry) in pending {
             let Some((ns, name)) = key.split_once('.') else {
                 all_errors.push(format!("invalid pending purge key '{key}'"));
                 continue;
             };
-            let errs = self.purge_local_table_files(ns, name, &entry, &guard);
+            let errs = self.purge_local_table_files(ns, name, &entry, &state_snapshot);
             if errs.is_empty() {
-                let mut next = guard.clone();
-                next.pending_purges.remove(&key);
-                if let Err(e) = self.persist_state(&next) {
-                    all_errors.push(format!("persist after purge '{key}': {e}"));
-                } else {
-                    *guard = next;
-                    completed += 1;
+                let mut guard = match self.state.write() {
+                    Ok(g) => g,
+                    Err(_) => {
+                        all_errors.push("catalog lock poisoned".into());
+                        break;
+                    }
+                };
+                if guard.pending_purges.contains_key(&key) {
+                    let mut next = guard.clone();
+                    next.pending_purges.remove(&key);
+                    if let Err(e) = self.persist_state(&next) {
+                        all_errors.push(format!("persist after purge '{key}': {e}"));
+                    } else {
+                        *guard = next;
+                        completed += 1;
+                    }
                 }
             } else {
                 all_errors.extend(errs);
@@ -4394,99 +4488,116 @@ impl IcebergRestCatalog {
         if let Err(e) = validate_iceberg_ident(name) {
             return iceberg_error(400, "BadRequestException", e.to_string());
         }
+        let pp_key = pending_purge_key(namespace, name);
+        let (entry_to_purge, state_snapshot) = {
+            let mut guard = match self.state.write() {
+                Ok(g) => g,
+                Err(_) => {
+                    return iceberg_error(500, "InternalServerError", "catalog lock poisoned");
+                }
+            };
+            let existing_entry = guard
+                .namespaces
+                .get(namespace)
+                .and_then(|ns_entry| ns_entry.tables.get(name))
+                .cloned();
+            match existing_entry {
+                None => {
+                    if purge_requested
+                        && let Some(pending_entry) = guard.pending_purges.get(&pp_key).cloned()
+                    {
+                        if table_has_remote_uri(&pending_entry) {
+                            return iceberg_error(
+                                501,
+                                "UnsupportedOperationException",
+                                format!(
+                                    "purgeRequested=true is not supported for remote object-store location '{}'",
+                                    pending_entry.table_location
+                                ),
+                            );
+                        }
+                        (pending_entry, guard.clone())
+                    } else if !guard.namespaces.contains_key(namespace) {
+                        return iceberg_error(
+                            404,
+                            "NoSuchNamespaceException",
+                            format!("Namespace does not exist: {namespace}"),
+                        );
+                    } else {
+                        return iceberg_error(
+                            404,
+                            "NoSuchTableException",
+                            format!("Table does not exist: {namespace}.{name}"),
+                        );
+                    }
+                }
+                Some(removed_entry) => {
+                    if purge_requested && table_has_remote_uri(&removed_entry) {
+                        return iceberg_error(
+                            501,
+                            "UnsupportedOperationException",
+                            format!(
+                                "purgeRequested=true is not supported for remote object-store location '{}'; drop without purgeRequested=true and delete objects via the object store",
+                                removed_entry.table_location
+                            ),
+                        );
+                    }
+
+                    let mut next = guard.clone();
+                    if let Some(ns_mut) = next.namespaces.get_mut(namespace) {
+                        ns_mut.tables.remove(name);
+                    }
+                    if purge_requested {
+                        // Persist durable purge intent before releasing the lock or deleting any file so:
+                        // (a) concurrent create/set-location at overlapping paths is refused with 409 by
+                        //     `table_overlaps_any`, without blocking unrelated catalog reads/writes, and
+                        // (b) a crash mid-purge is retryable via `DELETE ...?purgeRequested=true`.
+                        next.pending_purges
+                            .insert(pp_key.clone(), removed_entry.clone());
+                    }
+                    if let Err(e) = self.persist_state(&next) {
+                        return iceberg_error(500, "InternalServerError", e.to_string());
+                    }
+                    *guard = next;
+
+                    if !purge_requested {
+                        return (204, JsonValue::Null);
+                    }
+                    (removed_entry, guard.clone())
+                }
+            }
+        };
+
+        #[cfg(test)]
+        {
+            let hook = self
+                .after_persist_before_purge_hook
+                .lock()
+                .ok()
+                .and_then(|g| g.clone());
+            if let Some(cb) = hook {
+                cb();
+            }
+        }
+
+        // Run filesystem I/O outside the catalog write lock; `pending_purges` protects this
+        // location from overlapping creates/moves until the purge finishes and is cleared.
+        let errs = self.purge_local_table_files(namespace, name, &entry_to_purge, &state_snapshot);
+        if !errs.is_empty() {
+            return iceberg_error(
+                500,
+                "InternalServerError",
+                format!("incomplete purge for {namespace}.{name}: {}", errs.join("; ")),
+            );
+        }
+
         let mut guard = match self.state.write() {
             Ok(g) => g,
             Err(_) => {
                 return iceberg_error(500, "InternalServerError", "catalog lock poisoned");
             }
         };
-        let pp_key = pending_purge_key(namespace, name);
-        let existing_entry = guard
-            .namespaces
-            .get(namespace)
-            .and_then(|ns_entry| ns_entry.tables.get(name))
-            .cloned();
-        let Some(removed_entry) = existing_entry else {
-            if purge_requested
-                && let Some(pending_entry) = guard.pending_purges.get(&pp_key).cloned()
-            {
-                if table_has_remote_uri(&pending_entry) {
-                    return iceberg_error(
-                        501,
-                        "UnsupportedOperationException",
-                        format!(
-                            "purgeRequested=true is not supported for remote object-store location '{}'",
-                            pending_entry.table_location
-                        ),
-                    );
-                }
-                let errs = self.purge_local_table_files(namespace, name, &pending_entry, &guard);
-                if !errs.is_empty() {
-                    return iceberg_error(
-                        500,
-                        "InternalServerError",
-                        format!("incomplete purge for {namespace}.{name}: {}", errs.join("; ")),
-                    );
-                }
-                let mut next = guard.clone();
-                next.pending_purges.remove(&pp_key);
-                if let Err(e) = self.persist_state(&next) {
-                    return iceberg_error(500, "InternalServerError", e.to_string());
-                }
-                *guard = next;
-                return (204, JsonValue::Null);
-            }
-            if !guard.namespaces.contains_key(namespace) {
-                return iceberg_error(
-                    404,
-                    "NoSuchNamespaceException",
-                    format!("Namespace does not exist: {namespace}"),
-                );
-            }
-            return iceberg_error(
-                404,
-                "NoSuchTableException",
-                format!("Table does not exist: {namespace}.{name}"),
-            );
-        };
-
-        if purge_requested && table_has_remote_uri(&removed_entry) {
-            return iceberg_error(
-                501,
-                "UnsupportedOperationException",
-                format!(
-                    "purgeRequested=true is not supported for remote object-store location '{}'; drop without purgeRequested=true and delete objects via the object store",
-                    removed_entry.table_location
-                ),
-            );
-        }
-
-        let mut next = guard.clone();
-        if let Some(ns_mut) = next.namespaces.get_mut(namespace) {
-            ns_mut.tables.remove(name);
-        }
-        if purge_requested {
-            // Persist durable purge intent before deleting files so a crash mid-purge
-            // can always be retried via `DELETE ...?purgeRequested=true`.
-            next.pending_purges
-                .insert(pp_key.clone(), removed_entry.clone());
-        }
-        if let Err(e) = self.persist_state(&next) {
-            return iceberg_error(500, "InternalServerError", e.to_string());
-        }
-        *guard = next;
-
-        if purge_requested {
-            // Keep the catalog write lock held for the duration of the purge so a concurrent
-            // `create_table` at the same location cannot race and lose its newly written files.
-            let errs = self.purge_local_table_files(namespace, name, &removed_entry, &guard);
-            if !errs.is_empty() {
-                return iceberg_error(
-                    500,
-                    "InternalServerError",
-                    format!("incomplete purge for {namespace}.{name}: {}", errs.join("; ")),
-                );
-            }
+        if guard.pending_purges.contains_key(&pp_key) {
             let mut cleared = guard.clone();
             cleared.pending_purges.remove(&pp_key);
             if let Err(e) = self.persist_state(&cleared) {
@@ -8984,6 +9095,138 @@ mod tests {
             read_iceberg_table_to_rows("s3://evil_remote", &allowed, Some(&store), None)
                 .expect_err("remote s3:// Iceberg table referencing local file:// MUST be rejected!");
         assert!(matches!(cross_err, DbError::InvalidArgument(_)));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_drop_purge_pause_hook_blocks_overlapping_create_and_allows_reads() {
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_iceberg_purge_hook_{}",
+            crate::model::ids::SpanId::new_random().to_hex()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let cat = Arc::new(
+            IcebergRestCatalog::open(&dir, local_file_uri(&dir)).expect("open catalog"),
+        );
+        assert_eq!(cat.create_namespace("acme", BTreeMap::new()).0, 200);
+        let tbl_dir = dir.join("race_hook_tbl");
+        let tbl_uri = local_file_uri(&tbl_dir);
+        let fields = vec![IcebergFieldDef::new(1, "id", "long", true)];
+        assert_eq!(
+            cat.create_table(
+                "acme",
+                "target",
+                fields.clone(),
+                BTreeMap::new(),
+                Some(tbl_uri.clone()),
+            )
+            .0,
+            200
+        );
+        assert_eq!(
+            cat.create_table("acme", "other", fields.clone(), BTreeMap::new(), None)
+                .0,
+            200
+        );
+        fs::create_dir_all(tbl_dir.join("data")).unwrap();
+        let data_file = tbl_dir.join("data/part-0.parquet");
+        fs::write(&data_file, b"old-data").unwrap();
+
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let release_rx = Arc::new(std::sync::Mutex::new(release_rx));
+        cat.set_after_persist_before_purge_hook(Some(Arc::new(move || {
+            let _ = entered_tx.send(());
+            let _ = release_rx.lock().unwrap().recv();
+        })));
+
+        let cat_del = Arc::clone(&cat);
+        let t_del = std::thread::spawn(move || cat_del.drop_table_with_purge("acme", "target", true));
+        entered_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("purge must reach pause hook after persisting pending_purges");
+
+        // While purge is paused between persist_state and filesystem unlink:
+        // (1) Unrelated catalog reads proceed immediately without blocking on purge I/O.
+        assert_eq!(cat.load_table("acme", "other").0, 200);
+        // (2) Overlapping create at the same location is refused with 409 (pending purge).
+        let (st_conflict, body_conflict) = cat.create_table(
+            "acme",
+            "target",
+            fields.clone(),
+            BTreeMap::new(),
+            Some(tbl_uri.clone()),
+        );
+        assert_eq!(
+            st_conflict, 409,
+            "overlapping create during in-flight purge must return 409: {body_conflict:?}"
+        );
+
+        let _ = release_tx.send(());
+        let (st_del, body_del) = t_del.join().unwrap();
+        assert_eq!(st_del, 204, "{body_del:?}");
+        assert!(!data_file.exists(), "purge must delete old data file");
+        cat.set_after_persist_before_purge_hook(None);
+
+        // After purge completes and clears pending_purges, re-create succeeds and survives.
+        let (st_re, body_re) = cat.create_table(
+            "acme",
+            "target",
+            fields,
+            BTreeMap::new(),
+            Some(tbl_uri),
+        );
+        assert_eq!(st_re, 200, "{body_re:?}");
+        let meta_loc = body_re
+            .get("metadata-location")
+            .and_then(|v| v.as_str())
+            .unwrap();
+        assert!(Path::new(meta_loc).exists(), "re-created metadata must exist");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_retry_pending_purges_recovers_after_crash() {
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_iceberg_retry_pending_{}",
+            crate::model::ids::SpanId::new_random().to_hex()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let tbl_dir = dir.join("crash_tbl");
+        fs::create_dir_all(tbl_dir.join("data")).unwrap();
+        fs::create_dir_all(tbl_dir.join("metadata")).unwrap();
+        let data_file = tbl_dir.join("data/part-0.parquet");
+        let meta_file = tbl_dir.join("metadata/v0.metadata.json");
+        fs::write(&data_file, b"pending-bytes").unwrap();
+        fs::write(&meta_file, b"{}").unwrap();
+
+        let state_json = format!(
+            r#"{{
+                "version": 1,
+                "namespaces": {{"acme": {{"properties": {{}}, "tables": {{}}}}}},
+                "pending_purges": {{
+                    "acme.crashed": {{
+                        "table_location": "{tbl_uri}",
+                        "metadata_location": "{meta_str}",
+                        "metadata": {{"format-version": 2, "table-uuid": "u-crash", "location": "{tbl_uri}", "last-sequence-number": 0, "snapshots": [], "metadata-log": []}}
+                    }}
+                }}
+            }}"#,
+            tbl_uri = local_file_uri(&tbl_dir),
+            meta_str = meta_file.to_string_lossy().replace('\\', "\\\\"),
+        );
+        fs::write(dir.join("catalog_state.json"), state_json).unwrap();
+
+        let cat = IcebergRestCatalog::open(&dir, local_file_uri(&dir)).expect("open catalog");
+        let (completed, errs) = cat.retry_pending_purges();
+        assert_eq!(completed, 1);
+        assert!(errs.is_empty(), "unexpected retry errors: {errs:?}");
+        assert!(!data_file.exists(), "retry_pending_purges must remove data file");
+        assert!(!meta_file.exists(), "retry_pending_purges must remove metadata file");
 
         let _ = fs::remove_dir_all(&dir);
     }

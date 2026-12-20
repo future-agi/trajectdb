@@ -9460,9 +9460,44 @@ fn broadcast_write_all_shards(
         return HttpResponse::error_json(503, "coordinator has no shards configured");
     }
     let path = full_target_path(req);
+    // For Iceberg REST `create_table`, mint one table UUID for the entire cross-shard broadcast
+    // so every shard records the exact same `table-uuid` (allowing `assert-table-uuid` commits
+    // to succeed across all shards). When `Idempotency-Key` is supplied, derive deterministically
+    // so retries after partial shard failure assign the same UUID to remaining shards.
+    let mut broadcast_hdrs: Vec<(String, String)> = fwd_hdrs.to_vec();
+    if crate::cluster::multi_raft::is_iceberg_create_table_http_write(&req.method, &req.path) {
+        let table_uuid = fwd_hdrs
+            .iter()
+            .find_map(|(k, v)| {
+                if k.eq_ignore_ascii_case("idempotency-key") && !v.trim().is_empty() {
+                    Some(v.as_str())
+                } else {
+                    None
+                }
+            })
+            .map(|idem| {
+                let mut seed =
+                    Vec::with_capacity(idem.len() + req.path.len() + req.body.len() + 32);
+                seed.extend_from_slice(b"iceberg-table-uuid:v1:");
+                seed.extend_from_slice(idem.as_bytes());
+                seed.push(0);
+                seed.extend_from_slice(req.path.as_bytes());
+                seed.push(0);
+                seed.extend_from_slice(&req.body);
+                crate::storage::iceberg::build_uuid_v4_deterministic(&seed)
+            })
+            .unwrap_or_else(crate::storage::iceberg_catalog::generate_uuid_v4);
+        broadcast_hdrs.retain(|(k, _)| {
+            !k.eq_ignore_ascii_case(crate::cluster::multi_raft::ICEBERG_TABLE_UUID_HEADER)
+        });
+        broadcast_hdrs.push((
+            crate::cluster::multi_raft::ICEBERG_TABLE_UUID_HEADER.to_string(),
+            table_uuid,
+        ));
+    }
     let mut first_ok: Option<(u16, Vec<u8>)> = None;
     for (sid, eps) in shards {
-        let sh_hdrs = derive_shard_headers(fwd_hdrs, sid);
+        let sh_hdrs = derive_shard_headers(&broadcast_hdrs, sid);
         match send_shard_write(
             state,
             sid,
@@ -41986,5 +42021,140 @@ mod route_fence_cutover_tests {
         assert!(seen[0].contains(r#""trace_id":"aa""#) && seen[0].contains(r#""trace_id":"bb""#));
         assert!(!seen[0].contains(r#""trace_id":"cc""#));
         drop(coord);
+    }
+
+    #[test]
+    fn test_iceberg_coordinator_multi_shard_shared_table_uuid_and_assert_table_uuid() {
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_coord_iceberg_uuid_{}",
+            crate::model::ids::SpanId::new_random().to_hex()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut cfg0 = crate::DbConfig::new(dir.join("s0"));
+        cfg0.async_secondary_indexing = false;
+        let mut cfg1 = crate::DbConfig::new(dir.join("s1"));
+        cfg1.async_secondary_indexing = false;
+        let db0 = crate::engine::TrajectDb::open(cfg0).unwrap();
+        let db1 = crate::engine::TrajectDb::open(cfg1).unwrap();
+        let srv0 = crate::server::http::spawn_server(db0.clone(), "127.0.0.1:0", 2).unwrap();
+        let srv1 = crate::server::http::spawn_server(db1.clone(), "127.0.0.1:0", 2).unwrap();
+        let mut ring = ConsistentHashRing::new(64);
+        ring.add_shard(0, vec![format!("http://{}", srv0.addr)]);
+        ring.add_shard(1, vec![format!("http://{}", srv1.addr)]);
+        let coord =
+            spawn_coordinator_with_config(ring, CoordinatorConfig::new("127.0.0.1:0")).unwrap();
+
+        let send = |method: &str, path: &str, extra_hdr: Option<(&str, &str)>, body: &str| -> (u16, String) {
+            let mut s = TcpStream::connect(&coord.addr).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let extra = match extra_hdr {
+                Some((k, v)) => format!("{k}: {v}\r\n"),
+                None => String::new(),
+            };
+            let raw = format!(
+                "{method} {path} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n{extra}Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                coord.addr,
+                body.len()
+            );
+            s.write_all(raw.as_bytes()).unwrap();
+            s.flush().unwrap();
+            let mut buf = Vec::new();
+            s.read_to_end(&mut buf).unwrap();
+            let txt = String::from_utf8_lossy(&buf).to_string();
+            let (hdr, b) = txt.split_once("\r\n\r\n").unwrap_or((&txt, ""));
+            let code = hdr
+                .lines()
+                .next()
+                .and_then(|l| l.split_whitespace().nth(1))
+                .and_then(|c| c.parse::<u16>().ok())
+                .unwrap_or(0);
+            (code, b.to_string())
+        };
+
+        let (st_ns, body_ns) = send("POST", "/v1/namespaces", None, r#"{"namespace":["acme"]}"#);
+        assert_eq!(st_ns, 200, "{body_ns}");
+
+        // Client-supplied X-TrajectDB-Iceberg-Table-Uuid must be stripped by coordinator,
+        // while the coordinator-minted UUID is shared identically across shard 0 and shard 1.
+        let spoofed = "11111111-1111-4111-8111-111111111111";
+        let create_body = r#"{"name":"t","schema":{"type":"struct","fields":[{"id":1,"name":"id","type":"long","required":true}]}}"#;
+        let (st_cr, body_cr) = send(
+            "POST",
+            "/v1/namespaces/acme/tables",
+            Some(("X-TrajectDB-Iceberg-Table-Uuid", spoofed)),
+            create_body,
+        );
+        assert_eq!(st_cr, 200, "{body_cr}");
+        let resp_uuid = json::parse(&body_cr)
+            .unwrap()
+            .get("metadata")
+            .and_then(|m| m.get("table-uuid"))
+            .and_then(|v| v.as_str())
+            .unwrap()
+            .to_string();
+        assert_ne!(resp_uuid, spoofed, "external client must not control table-uuid");
+
+        let read_uuid = |db: &crate::engine::TrajectDb| -> String {
+            let (st, val) = db.iceberg_catalog().load_table("acme", "t");
+            assert_eq!(st, 200, "{val:?}");
+            val.get("metadata")
+                .and_then(|m| m.get("table-uuid"))
+                .and_then(|v| v.as_str())
+                .unwrap()
+                .to_string()
+        };
+        let u0 = read_uuid(&db0);
+        let u1 = read_uuid(&db1);
+        assert_eq!(u0, resp_uuid);
+        assert_eq!(u0, u1, "shard 0 and shard 1 must record the exact same table-uuid");
+
+        // assert-table-uuid commit succeeds across BOTH shards.
+        let loc0 = db0
+            .iceberg_catalog()
+            .load_table("acme", "t")
+            .1
+            .get("metadata")
+            .and_then(|m| m.get("location"))
+            .and_then(|v| v.as_str())
+            .unwrap()
+            .to_string();
+        let commit_body = format!(
+            r#"{{"requirements":[{{"type":"assert-table-uuid","uuid":"{u0}"}},{{"type":"assert-ref-snapshot-id","ref":"main","snapshot-id":null}}],"updates":[{{"action":"add-snapshot","snapshot":{{"snapshot-id":901,"manifest-list":"{loc0}/metadata/s901.avro","summary":{{"operation":"append"}}}}}},{{"action":"set-snapshot-ref","ref-name":"main","type":"branch","snapshot-id":901}}]}}"#
+        );
+        let (st_cm, body_cm) = send("POST", "/v1/namespaces/acme/tables/t", None, &commit_body);
+        assert_eq!(st_cm, 200, "assert-table-uuid commit must succeed on all shards: {body_cm}");
+        for (label, db) in [("shard0", &db0), ("shard1", &db1)] {
+            let (st, val) = db.iceberg_catalog().load_table("acme", "t");
+            assert_eq!(st, 200, "{label}: {val:?}");
+            assert_eq!(
+                val.get("metadata")
+                    .and_then(|m| m.get("current-snapshot-id"))
+                    .and_then(|v| v.as_i64()),
+                Some(901),
+                "{label} must apply commit"
+            );
+        }
+
+        // Drop with purge and re-create -> fresh distinct UUID matching across both shards.
+        let (st_del, body_del) = send(
+            "DELETE",
+            "/v1/namespaces/acme/tables/t?purgeRequested=true",
+            None,
+            "",
+        );
+        assert_eq!(st_del, 204, "{body_del}");
+        let (st_cr2, body_cr2) = send("POST", "/v1/namespaces/acme/tables", None, create_body);
+        assert_eq!(st_cr2, 200, "{body_cr2}");
+        let u0_2 = read_uuid(&db0);
+        let u1_2 = read_uuid(&db1);
+        assert_ne!(u0_2, u0, "re-created table must receive a fresh uuid");
+        assert_eq!(u0_2, u1_2, "re-created uuid must match across shards");
+
+        drop(coord);
+        srv0.stop();
+        srv1.stop();
+        drop(db0);
+        drop(db1);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

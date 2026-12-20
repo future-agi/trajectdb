@@ -15261,7 +15261,16 @@ fn handle_iceberg_rest_dynamic(
                 }
                 cat.create_table(&ns, tname, fields, props, location)
             } else {
-                cat.create_table_from_spec(
+                let coord_table_uuid =
+                    if crate::cluster::multi_raft::current_raft_apply_entry().is_none() {
+                        req.headers
+                            .get(crate::cluster::multi_raft::ICEBERG_TABLE_UUID_HEADER)
+                            .map(|s| s.trim())
+                            .filter(|s| crate::cluster::multi_raft::is_valid_iceberg_table_uuid(s))
+                    } else {
+                        None
+                    };
+                cat.create_table_from_spec_with_uuid(
                     &ns,
                     tname,
                     schema_opt,
@@ -15269,6 +15278,7 @@ fn handle_iceberg_rest_dynamic(
                     write_order_opt,
                     props,
                     location,
+                    coord_table_uuid,
                 )
             };
             if (200..300).contains(&status) {
@@ -15520,7 +15530,13 @@ fn handle_iceberg_rest_dynamic(
             if status == 204 {
                 HttpResponse::bytes(204, "application/json", Vec::new())
             } else {
-                HttpResponse::json(status, val.to_canonical_string())
+                let mut resp = HttpResponse::json(status, val.to_canonical_string());
+                if status == 501 {
+                    resp = resp.with_header("X-TrajectDB-Error-Class", "deterministic_client");
+                } else if status >= 500 {
+                    resp = resp.with_header("X-TrajectDB-Error-Class", "storage_io");
+                }
+                resp
             }
         }
         _ => HttpResponse::error_json(404, "not found"),

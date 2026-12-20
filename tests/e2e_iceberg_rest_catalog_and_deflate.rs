@@ -1907,13 +1907,13 @@ fn test_12_drop_purge_safety_overlap_race_remote_readonly_and_retry() {
         200
     );
 
-    // (b) Concurrent drop+purge racing create at the same location.
+    // (b) Concurrent drop+purge racing create at the same location (200 barrier-synced races).
     let race_dir = dir.join("race_tbl");
     let race_uri = local_file_uri(&race_dir);
     let race_body = format!(
         r#"{{"name":"race_t","location":"{race_uri}","schema":{{"type":"struct","fields":[{{"id":1,"name":"id","type":"long","required":true}}]}}}}"#
     );
-    for _ in 0..50 {
+    for _ in 0..200 {
         let _ = http_req(
             &srv.addr,
             "POST",
@@ -1921,10 +1921,14 @@ fn test_12_drop_purge_safety_overlap_race_remote_readonly_and_retry() {
             Some("admin-key"),
             race_body.as_bytes(),
         );
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let b_del = std::sync::Arc::clone(&barrier);
+        let b_cre = std::sync::Arc::clone(&barrier);
         let addr1 = srv.addr.clone();
         let addr2 = srv.addr.clone();
         let b2 = race_body.clone();
         let t_del = std::thread::spawn(move || {
+            b_del.wait();
             http_req(
                 &addr1,
                 "DELETE",
@@ -1935,6 +1939,7 @@ fn test_12_drop_purge_safety_overlap_race_remote_readonly_and_retry() {
             .0
         });
         let t_cre = std::thread::spawn(move || {
+            b_cre.wait();
             http_req(
                 &addr2,
                 "POST",
@@ -2002,57 +2007,205 @@ fn test_12_drop_purge_safety_overlap_race_remote_readonly_and_retry() {
     );
     assert_eq!(fs::read(&acme_data_file).unwrap(), b"keep-me");
 
-    // (d) Read-only parent dir local purge returns 500 and is retryable via pending_purges.
+    // (d) Read-only parent dir local purge MUST return 500 (never 204), persist pending_purges
+    // across a simulated process restart, block overlapping re-create until retried, and complete
+    // cleanly on retry DELETE ?purgeRequested=true.
+    let mut active_srv = srv;
+    let mut active_db = db;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let ro_dir = dir.join("ro_tbl");
-        let ro_data_dir = ro_dir.join("data");
-        fs::create_dir_all(&ro_data_dir).unwrap();
-        let ro_file = ro_data_dir.join("stuck.parquet");
-        fs::write(&ro_file, b"locked").unwrap();
-        let ro_uri = local_file_uri(&ro_dir);
-        let ro_body = format!(
-            r#"{{"name":"ro_t","location":"{ro_uri}","schema":{{"type":"struct","fields":[{{"id":1,"name":"id","type":"long","required":true}}]}}}}"#
-        );
-        assert_eq!(
-            http_req(
-                &srv.addr,
-                "POST",
-                "/v1/namespaces/acme/tables",
-                Some("admin-key"),
-                ro_body.as_bytes(),
-            )
-            .0,
-            200
-        );
-        fs::set_permissions(&ro_data_dir, fs::Permissions::from_mode(0o555)).unwrap();
-        let (st_ro, resp_ro) = http_req(
-            &srv.addr,
-            "DELETE",
-            "/v1/namespaces/acme/tables/ro_t?purgeRequested=true",
-            Some("admin-key"),
-            &[],
-        );
-        // Restore permissions before asserting so cleanup succeeds even on failure.
-        fs::set_permissions(&ro_data_dir, fs::Permissions::from_mode(0o755)).unwrap();
-        if st_ro != 204 {
-            assert_eq!(st_ro, 500, "incomplete purge must not return 204: {resp_ro}");
-            assert!(ro_file.exists(), "file should still exist after failed purge");
-            let (st_retry, resp_retry) = http_req(
-                &srv.addr,
+        unsafe extern "C" {
+            fn geteuid() -> u32;
+        }
+        // SAFETY: `geteuid` has no preconditions and cannot fail.
+        if unsafe { geteuid() } != 0 {
+            let ro_dir = dir.join("ro_tbl");
+            let ro_data_dir = ro_dir.join("data");
+            fs::create_dir_all(&ro_data_dir).unwrap();
+            let ro_file = ro_data_dir.join("stuck.parquet");
+            fs::write(&ro_file, b"locked").unwrap();
+            let ro_uri = local_file_uri(&ro_dir);
+            let ro_body = format!(
+                r#"{{"name":"ro_t","location":"{ro_uri}","schema":{{"type":"struct","fields":[{{"id":1,"name":"id","type":"long","required":true}}]}}}}"#
+            );
+            assert_eq!(
+                http_req(
+                    &active_srv.addr,
+                    "POST",
+                    "/v1/namespaces/acme/tables",
+                    Some("admin-key"),
+                    ro_body.as_bytes(),
+                )
+                .0,
+                200
+            );
+            fs::set_permissions(&ro_data_dir, fs::Permissions::from_mode(0o555)).unwrap();
+            let (st_ro, resp_ro) = http_req(
+                &active_srv.addr,
                 "DELETE",
                 "/v1/namespaces/acme/tables/ro_t?purgeRequested=true",
                 Some("admin-key"),
                 &[],
             );
-            assert_eq!(st_retry, 204, "retry must finish pending purge: {resp_retry}");
+            // Restore permissions before asserting so cleanup always succeeds even on failure.
+            fs::set_permissions(&ro_data_dir, fs::Permissions::from_mode(0o755)).unwrap();
+            assert_eq!(st_ro, 500, "incomplete purge must return 500, never 204: {resp_ro}");
+            assert!(ro_file.exists(), "undeletable file must still exist after failed purge");
+            let state_text =
+                fs::read_to_string(dir.join("iceberg_catalog/catalog_state.json")).unwrap();
+            assert!(
+                state_text.contains("acme.ro_t"),
+                "pending_purges must persist acme.ro_t in catalog_state.json"
+            );
+
+            // Simulate process restart while purge is pending.
+            active_srv.stop();
+            drop(active_db);
+            let mut cfg2 = DbConfig::new(&dir);
+            cfg2.api_keys = vec!["admin-key".into()];
+            active_db = TrajectDb::open(cfg2).expect("reopen db after incomplete purge");
+            active_srv =
+                spawn_server(active_db.clone(), "127.0.0.1:0", 4).expect("respawn server");
+
+            assert!(ro_file.exists(), "file remains until retry after restart");
+            assert_eq!(
+                http_req(
+                    &active_srv.addr,
+                    "POST",
+                    "/v1/namespaces/acme/tables",
+                    Some("admin-key"),
+                    ro_body.as_bytes(),
+                )
+                .0,
+                409,
+                "overlapping create must be refused while pending purge exists after restart"
+            );
+            let (st_retry, resp_retry) = http_req(
+                &active_srv.addr,
+                "DELETE",
+                "/v1/namespaces/acme/tables/ro_t?purgeRequested=true",
+                Some("admin-key"),
+                &[],
+            );
+            assert_eq!(st_retry, 204, "retry after restart must finish pending purge: {resp_retry}");
             assert!(!ro_file.exists(), "retry must delete remaining file");
+            assert_eq!(
+                http_req(
+                    &active_srv.addr,
+                    "POST",
+                    "/v1/namespaces/acme/tables",
+                    Some("admin-key"),
+                    ro_body.as_bytes(),
+                )
+                .0,
+                200,
+                "re-create must succeed once pending purge is cleared"
+            );
         }
     }
 
-    srv.stop();
-    drop(db);
+    // (h) Unconditional crash-between-persist-and-purge simulation (runs on all users/OSes):
+    // create table with data + metadata, stop DB, move table entry from namespaces into
+    // pending_purges (exact on-disk state if process crashed right after persist_state before
+    // any file unlink), restart DB + server, verify overlapping create returns 409, and verify
+    // retry DELETE ?purgeRequested=true returns 204 and deletes both data and metadata files.
+    let crash_dir = dir.join("crash_tbl");
+    fs::create_dir_all(crash_dir.join("data")).unwrap();
+    let crash_data = crash_dir.join("data/part-0.parquet");
+    fs::write(&crash_data, b"crash-recovery-data").unwrap();
+    let crash_uri = local_file_uri(&crash_dir);
+    let crash_body = format!(
+        r#"{{"name":"crash_t","location":"{crash_uri}","schema":{{"type":"struct","fields":[{{"id":1,"name":"id","type":"long","required":true}}]}}}}"#
+    );
+    let (st_cr, resp_cr) = http_req(
+        &active_srv.addr,
+        "POST",
+        "/v1/namespaces/acme/tables",
+        Some("admin-key"),
+        crash_body.as_bytes(),
+    );
+    assert_eq!(st_cr, 200, "{resp_cr}");
+    let crash_meta_loc = parse_json(&resp_cr)
+        .get("metadata-location")
+        .and_then(|v| v.as_str())
+        .unwrap()
+        .to_string();
+    assert!(Path::new(&crash_meta_loc).exists());
+
+    active_srv.stop();
+    drop(active_db);
+    let state_path = dir.join("iceberg_catalog/catalog_state.json");
+    let mut state_val = parse_json(&fs::read_to_string(&state_path).unwrap());
+    let JsonValue::Object(ref mut root_obj) = state_val else {
+        panic!("catalog_state.json root must be object");
+    };
+    let removed_entry = match root_obj.get_mut("namespaces") {
+        Some(JsonValue::Object(ns_map)) => match ns_map.get_mut("acme") {
+            Some(JsonValue::Object(acme_obj)) => match acme_obj.get_mut("tables") {
+                Some(JsonValue::Object(tbls)) => tbls
+                    .remove("crash_t")
+                    .expect("crash_t entry in catalog_state.json"),
+                _ => panic!("missing acme.tables object"),
+            },
+            _ => panic!("missing namespaces.acme object"),
+        },
+        _ => panic!("missing namespaces object"),
+    };
+    let pp_entry = root_obj
+        .entry("pending_purges".to_string())
+        .or_insert_with(|| JsonValue::Object(BTreeMap::new()));
+    if let JsonValue::Object(pp_obj) = pp_entry {
+        pp_obj.insert("acme.crash_t".to_string(), removed_entry);
+    } else {
+        panic!("pending_purges must be object");
+    }
+    fs::write(&state_path, state_val.to_canonical_string()).unwrap();
+
+    let mut cfg3 = DbConfig::new(&dir);
+    cfg3.api_keys = vec!["admin-key".into()];
+    let db3 = TrajectDb::open(cfg3).expect("reopen db after simulated crash");
+    let srv3 = spawn_server(db3.clone(), "127.0.0.1:0", 4).expect("respawn server");
+    assert_eq!(
+        http_req(
+            &srv3.addr,
+            "GET",
+            "/v1/namespaces/acme/tables/crash_t",
+            Some("admin-key"),
+            &[],
+        )
+        .0,
+        404
+    );
+    assert!(crash_data.exists() && Path::new(&crash_meta_loc).exists());
+    assert_eq!(
+        http_req(
+            &srv3.addr,
+            "POST",
+            "/v1/namespaces/acme/tables",
+            Some("admin-key"),
+            crash_body.as_bytes(),
+        )
+        .0,
+        409,
+        "overlapping create must be blocked by pending_purges after crash"
+    );
+    let (st_cr_retry, resp_cr_retry) = http_req(
+        &srv3.addr,
+        "DELETE",
+        "/v1/namespaces/acme/tables/crash_t?purgeRequested=true",
+        Some("admin-key"),
+        &[],
+    );
+    assert_eq!(st_cr_retry, 204, "crash-recovery retry must succeed: {resp_cr_retry}");
+    assert!(!crash_data.exists(), "crash-recovery retry must delete data file");
+    assert!(
+        !Path::new(&crash_meta_loc).exists(),
+        "crash-recovery retry must delete metadata file"
+    );
+
+    srv3.stop();
+    drop(db3);
 
     // (g) Synthetic overlapping v1.12.0 catalog_state.json fixture (B3(ii)): purging
     // warehouse.acme MUST preserve acme.data nested inside <cat>/warehouse/acme/data!
