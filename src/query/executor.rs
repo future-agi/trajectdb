@@ -18582,7 +18582,14 @@ fn resolve_table_ref_known_cols(
             if let Ok(Some(ut)) = guard.eval_lsm.get_user_table(&low)
                 && !ut.columns.is_empty()
             {
-                return Some(ut.columns.iter().map(|c| c.name.clone()).collect());
+                let mut cols: Vec<String> = ut.columns.iter().map(|c| c.name.clone()).collect();
+                if !crate::cluster::apply_level::replicated_apply_below(
+                    crate::cluster::apply_level::LEVEL_RELATIONAL_TYPE_COERCION,
+                ) && !cols.iter().any(|c| c.eq_ignore_ascii_case("_rowid"))
+                {
+                    cols.push("_rowid".to_string());
+                }
+                return Some(cols);
             }
         }
         None
