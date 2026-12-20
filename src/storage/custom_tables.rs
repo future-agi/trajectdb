@@ -71766,180 +71766,591 @@ pub(crate) enum ParsedTemporal {
     Infinity(bool),
 }
 
-fn last_sunday_of_month(y: i64, mo: u32) -> u32 {
-    let last_d = days_in_month_ct(y, mo);
-    let days = days_from_civil_ct(y, mo, last_d);
-    let dow = (days + 4).rem_euclid(7) as u32; // 1970-01-01 was Thursday (4)
-    last_d - dow
+#[derive(Clone, Copy, Debug)]
+struct TzifType {
+    utoff: i64,
+    is_dst: bool,
 }
 
-fn nth_sunday_of_month(y: i64, mo: u32, n: u32) -> u32 {
-    let first_days = days_from_civil_ct(y, mo, 1);
-    let dow = (first_days + 4).rem_euclid(7) as u32;
-    let first_sun = 1 + (7 - dow) % 7;
-    first_sun + (n - 1) * 7
+#[derive(Clone, Copy, Debug)]
+enum PosixRuleDay {
+    /// `Mm.n.d` (`m` in 1..=12, `n` in 1..=5 where 5 = last, `d` in 0..=6 where 0 = Sun).
+    MonthWeekDay { month: u32, week: u32, weekday: u32 },
+    /// `Jn` (1..=365, ignoring Feb 29).
+    Julian1(u32),
+    /// `n` (0..=365, counting Feb 29).
+    ZeroBased(u32),
 }
 
-fn is_eu_dst(y: i64, mo: u32, d: u32, h: i64) -> bool {
-    if !(3..=10).contains(&mo) {
-        return false;
+#[derive(Clone, Copy, Debug)]
+struct PosixRule {
+    day: PosixRuleDay,
+    /// Transition time in local seconds (RFC 8536 TZif v3 allows `-167h..=+167h`).
+    time_secs: i64,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct PosixTz {
+    std_utoff: i64,
+    dst: Option<(i64, PosixRule, PosixRule)>,
+}
+
+impl PosixTz {
+    fn parse(raw: &str) -> Option<Self> {
+        let s = raw.trim();
+        if s.is_empty() {
+            return None;
+        }
+        let rest = Self::skip_abbr(s)?;
+        let (std_posix_secs, rest) = Self::parse_hms_secs(rest, false)?;
+        // POSIX TZ offsets are inverted relative to ISO-8601 (`EST5` = UTC-5, `CET-1` = UTC+1).
+        let std_utoff = -std_posix_secs;
+        if rest.is_empty() {
+            return Some(Self {
+                std_utoff,
+                dst: None,
+            });
+        }
+        let rest = Self::skip_abbr(rest)?;
+        let (dst_utoff, rest) = if rest.is_empty() || rest.starts_with(',') {
+            (std_utoff + 3600, rest)
+        } else {
+            let (dst_posix_secs, r) = Self::parse_hms_secs(rest, false)?;
+            (-dst_posix_secs, r)
+        };
+        let rest = rest.strip_prefix(',')?;
+        let (start_str, end_str) = rest.split_once(',')?;
+        let start = Self::parse_rule(start_str)?;
+        let end = Self::parse_rule(end_str)?;
+        Some(Self {
+            std_utoff,
+            dst: Some((dst_utoff, start, end)),
+        })
     }
-    if mo > 3 && mo < 10 {
-        return true;
+
+    fn skip_abbr(s: &str) -> Option<&str> {
+        if let Some(after_lt) = s.strip_prefix('<') {
+            let close = after_lt.find('>')?;
+            if close == 0 {
+                return None;
+            }
+            Some(&after_lt[close + 1..])
+        } else {
+            let len = s.bytes().take_while(|b| b.is_ascii_alphabetic()).count();
+            if len == 0 {
+                return None;
+            }
+            Some(&s[len..])
+        }
     }
-    if mo == 3 {
-        let start = last_sunday_of_month(y, 3);
-        d > start || (d == start && h >= 2)
-    } else {
-        let end = last_sunday_of_month(y, 10);
-        d < end || (d == end && h < 3)
+
+    fn parse_hms_secs(s: &str, allow_wide_hours: bool) -> Option<(i64, &str)> {
+        let (sign, mut rem) = if let Some(r) = s.strip_prefix('+') {
+            (1i64, r)
+        } else if let Some(r) = s.strip_prefix('-') {
+            (-1i64, r)
+        } else {
+            (1i64, s)
+        };
+        let h_len = rem.bytes().take_while(|b| b.is_ascii_digit()).count();
+        if h_len == 0 {
+            return None;
+        }
+        let h: i64 = rem[..h_len].parse().ok()?;
+        let max_h = if allow_wide_hours { 167 } else { 24 };
+        if !(0..=max_h).contains(&h) {
+            return None;
+        }
+        rem = &rem[h_len..];
+        let mut m = 0i64;
+        let mut sec = 0i64;
+        if let Some(after_c) = rem.strip_prefix(':') {
+            let m_len = after_c.bytes().take_while(|b| b.is_ascii_digit()).count();
+            if m_len == 0 {
+                return None;
+            }
+            m = after_c[..m_len].parse().ok()?;
+            if !(0..=59).contains(&m) {
+                return None;
+            }
+            rem = &after_c[m_len..];
+            if let Some(after_c2) = rem.strip_prefix(':') {
+                let s_len = after_c2.bytes().take_while(|b| b.is_ascii_digit()).count();
+                if s_len == 0 {
+                    return None;
+                }
+                sec = after_c2[..s_len].parse().ok()?;
+                if !(0..=59).contains(&sec) {
+                    return None;
+                }
+                rem = &after_c2[s_len..];
+            }
+        }
+        Some((sign * (h * 3600 + m * 60 + sec), rem))
+    }
+
+    fn parse_rule(s: &str) -> Option<PosixRule> {
+        let (day_part, time_part) = match s.split_once('/') {
+            Some((d, t)) => (d, Some(t)),
+            None => (s, None),
+        };
+        let day = if let Some(rest) = day_part.strip_prefix('M') {
+            let mut it = rest.split('.');
+            let month: u32 = it.next()?.parse().ok()?;
+            let week: u32 = it.next()?.parse().ok()?;
+            let weekday: u32 = it.next()?.parse().ok()?;
+            if it.next().is_some()
+                || !(1..=12).contains(&month)
+                || !(1..=5).contains(&week)
+                || weekday > 6
+            {
+                return None;
+            }
+            PosixRuleDay::MonthWeekDay {
+                month,
+                week,
+                weekday,
+            }
+        } else if let Some(rest) = day_part.strip_prefix('J') {
+            let n: u32 = rest.parse().ok()?;
+            if !(1..=365).contains(&n) {
+                return None;
+            }
+            PosixRuleDay::Julian1(n)
+        } else {
+            let n: u32 = day_part.parse().ok()?;
+            if n > 365 {
+                return None;
+            }
+            PosixRuleDay::ZeroBased(n)
+        };
+        let time_secs = match time_part {
+            Some(t) => {
+                let (secs, rem) = Self::parse_hms_secs(t, true)?;
+                if !rem.is_empty() {
+                    return None;
+                }
+                secs
+            }
+            None => 2 * 3600,
+        };
+        Some(PosixRule { day, time_secs })
+    }
+
+    fn rule_local_secs(year: i64, rule: PosixRule) -> i64 {
+        let day_num = match rule.day {
+            PosixRuleDay::MonthWeekDay {
+                month,
+                week,
+                weekday,
+            } => {
+                let first_days = days_from_civil_ct(year, month, 1);
+                let first_dow = (first_days + 4).rem_euclid(7) as u32; // 1970-01-01 was Thu (4)
+                let first_match = 1 + (weekday + 7 - first_dow) % 7;
+                let max_d = days_in_month_ct(year, month);
+                let d = if week == 5 {
+                    first_match + ((max_d - first_match) / 7) * 7
+                } else {
+                    (first_match + (week - 1) * 7).min(max_d)
+                };
+                days_from_civil_ct(year, month, d)
+            }
+            PosixRuleDay::Julian1(n) => {
+                let is_leap = days_in_month_ct(year, 2) == 29;
+                let doy0 = if is_leap && n >= 60 { n } else { n - 1 };
+                days_from_civil_ct(year, 1, 1) + doy0 as i64
+            }
+            PosixRuleDay::ZeroBased(n) => days_from_civil_ct(year, 1, 1) + n as i64,
+        };
+        day_num * 86_400 + rule.time_secs
+    }
+
+    fn offset_for_local(&self, year: i64, local_secs: i64) -> i64 {
+        let Some((dst_utoff, start, end)) = self.dst else {
+            return self.std_utoff;
+        };
+        let std_ty = TzifType {
+            utoff: self.std_utoff,
+            is_dst: false,
+        };
+        let dst_ty = TzifType {
+            utoff: dst_utoff,
+            is_dst: true,
+        };
+        let mut events: Vec<(i64, u8)> = Vec::with_capacity(6);
+        for y in (year - 1)..=(year + 1) {
+            let start_utc = Self::rule_local_secs(y, start) - self.std_utoff;
+            let end_utc = Self::rule_local_secs(y, end) - dst_utoff;
+            events.push((start_utc, 1));
+            events.push((end_utc, 0));
+        }
+        events.sort_by_key(|&(u, _)| u);
+        let initial = if events.first().is_some_and(|&(_, idx)| idx == 1) {
+            std_ty
+        } else {
+            dst_ty
+        };
+        let transitions: Vec<i64> = events.iter().map(|&(u, _)| u).collect();
+        let type_idxs: Vec<u8> = events.iter().map(|&(_, idx)| idx).collect();
+        resolve_local_offset(&transitions, &type_idxs, &[std_ty, dst_ty], initial, local_secs)
     }
 }
 
-fn is_us_dst(y: i64, mo: u32, d: u32, h: i64) -> bool {
-    if !(3..=11).contains(&mo) {
-        return false;
-    }
-    if mo > 3 && mo < 11 {
-        return true;
-    }
-    if mo == 3 {
-        let start = nth_sunday_of_month(y, 3, 2);
-        d > start || (d == start && h >= 2)
-    } else {
-        let end = nth_sunday_of_month(y, 11, 1);
-        d < end || (d == end && h < 2)
-    }
+#[derive(Clone, Debug)]
+struct TzifZone {
+    transitions: Vec<i64>,
+    type_idxs: Vec<u8>,
+    types: Vec<TzifType>,
+    initial_type: TzifType,
+    posix_footer: Option<PosixTz>,
 }
 
-fn is_valid_iana_zone_name(tz: &str) -> bool {
-    let Some((region, rest)) = tz.split_once('/') else {
-        return false;
+fn resolve_local_offset(
+    transitions: &[i64],
+    type_idxs: &[u8],
+    types: &[TzifType],
+    initial_type: TzifType,
+    local_secs: i64,
+) -> i64 {
+    let n = transitions.len();
+    let type_for_interval = |k: usize| -> TzifType {
+        if k == 0 {
+            initial_type
+        } else {
+            types[type_idxs[k - 1] as usize]
+        }
     };
-    if rest.is_empty()
-        || !matches!(
-            region.to_ascii_lowercase().as_str(),
-            "africa"
-                | "america"
-                | "antarctica"
-                | "arctic"
-                | "asia"
-                | "atlantic"
-                | "australia"
-                | "europe"
-                | "indian"
-                | "pacific"
-                | "etc"
-                | "us"
-                | "canada"
+    let lo = transitions.partition_point(|&t| t < local_secs.saturating_sub(86_400));
+    let hi = transitions.partition_point(|&t| t <= local_secs.saturating_add(86_400));
+    let mut matches: Vec<TzifType> = Vec::with_capacity(2);
+    for k in lo..=hi {
+        let ty = type_for_interval(k);
+        let u = local_secs - ty.utoff;
+        let ge_prev = k == 0 || u >= transitions[k - 1];
+        let lt_next = k == n || u < transitions[k];
+        if ge_prev && lt_next {
+            matches.push(ty);
+        }
+    }
+    match matches.len() {
+        1 => matches[0].utoff,
+        2.. => {
+            // Ambiguous fall-back hour: PostgreSQL prefers standard time (non-DST), else smaller
+            // UTC offset (later UTC instant).
+            if let Some(std_m) = matches.iter().find(|m| !m.is_dst) {
+                std_m.utoff
+            } else {
+                matches.iter().map(|m| m.utoff).min().unwrap_or(0)
+            }
+        }
+        0 => {
+            // Spring-forward gap: subtract the pre-transition offset (matches PostgreSQL).
+            for idx in lo..hi.min(n) {
+                let prev = type_for_interval(idx);
+                let next = type_for_interval(idx + 1);
+                let lo_local = transitions[idx] + prev.utoff;
+                let hi_local = transitions[idx] + next.utoff;
+                if local_secs >= lo_local && local_secs < hi_local {
+                    return prev.utoff;
+                }
+            }
+            type_for_interval(hi).utoff
+        }
+    }
+}
+
+impl TzifZone {
+    fn parse(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() < 44 || &bytes[0..4] != b"TZif" {
+            return None;
+        }
+        let version = bytes[4];
+        let rd_u32 = |off: usize| -> Option<usize> {
+            let b: [u8; 4] = bytes.get(off..off + 4)?.try_into().ok()?;
+            Some(u32::from_be_bytes(b) as usize)
+        };
+        let isut1 = rd_u32(20)?;
+        let isstd1 = rd_u32(24)?;
+        let leap1 = rd_u32(28)?;
+        let time1 = rd_u32(32)?;
+        let type1 = rd_u32(36)?;
+        let char1 = rd_u32(40)?;
+        let (off, timecnt, typecnt, charcnt, leapcnt, isstdcnt, isutcnt, is_64) =
+            if version >= b'2' {
+                let v1_body = time1
+                    .checked_mul(5)?
+                    .checked_add(type1.checked_mul(6)?)?
+                    .checked_add(char1)?
+                    .checked_add(leap1.checked_mul(8)?)?
+                    .checked_add(isstd1)?
+                    .checked_add(isut1)?;
+                let v2_hdr = 44usize.checked_add(v1_body)?;
+                if bytes.get(v2_hdr..v2_hdr + 4) != Some(b"TZif") || bytes.len() < v2_hdr + 44 {
+                    return None;
+                }
+                (
+                    v2_hdr + 44,
+                    rd_u32(v2_hdr + 32)?,
+                    rd_u32(v2_hdr + 36)?,
+                    rd_u32(v2_hdr + 40)?,
+                    rd_u32(v2_hdr + 28)?,
+                    rd_u32(v2_hdr + 24)?,
+                    rd_u32(v2_hdr + 20)?,
+                    true,
+                )
+            } else {
+                (44, time1, type1, char1, leap1, isstd1, isut1, false)
+            };
+        if typecnt == 0 || typecnt > 256 {
+            return None;
+        }
+        let mut pos = off;
+        let mut transitions = Vec::with_capacity(timecnt);
+        if is_64 {
+            for _ in 0..timecnt {
+                let b: [u8; 8] = bytes.get(pos..pos + 8)?.try_into().ok()?;
+                transitions.push(i64::from_be_bytes(b));
+                pos += 8;
+            }
+        } else {
+            for _ in 0..timecnt {
+                let b: [u8; 4] = bytes.get(pos..pos + 4)?.try_into().ok()?;
+                transitions.push(i32::from_be_bytes(b) as i64);
+                pos += 4;
+            }
+        }
+        let type_idxs = bytes.get(pos..pos + timecnt)?.to_vec();
+        pos += timecnt;
+        let mut types = Vec::with_capacity(typecnt);
+        for _ in 0..typecnt {
+            let ut_b: [u8; 4] = bytes.get(pos..pos + 4)?.try_into().ok()?;
+            let is_dst = *bytes.get(pos + 4)? != 0;
+            types.push(TzifType {
+                utoff: i32::from_be_bytes(ut_b) as i64,
+                is_dst,
+            });
+            pos += 6;
+        }
+        if type_idxs.iter().any(|&idx| (idx as usize) >= types.len()) {
+            return None;
+        }
+        let leap_sz = if is_64 { 12 } else { 8 };
+        let trailing = charcnt
+            .checked_add(leapcnt.checked_mul(leap_sz)?)?
+            .checked_add(isstdcnt)?
+            .checked_add(isutcnt)?;
+        pos = pos.checked_add(trailing)?;
+        let posix_footer = if is_64 && pos < bytes.len() {
+            let rem = &bytes[pos..];
+            if rem.len() >= 2 && rem[0] == b'\n' && rem[rem.len() - 1] == b'\n' {
+                std::str::from_utf8(&rem[1..rem.len() - 1])
+                    .ok()
+                    .and_then(PosixTz::parse)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let initial_type = types
+            .iter()
+            .copied()
+            .find(|t| !t.is_dst)
+            .unwrap_or(types[0]);
+        Some(Self {
+            transitions,
+            type_idxs,
+            types,
+            initial_type,
+            posix_footer,
+        })
+    }
+
+    fn offset_for_local(&self, year: i64, local_secs: i64) -> i64 {
+        let use_footer = match self.transitions.last() {
+            None => true,
+            Some(&last) => local_secs.saturating_sub(86_400) > last,
+        };
+        if use_footer
+            && let Some(ref footer) = self.posix_footer
+        {
+            return footer.offset_for_local(year, local_secs);
+        }
+        resolve_local_offset(
+            &self.transitions,
+            &self.type_idxs,
+            &self.types,
+            self.initial_type,
+            local_secs,
         )
+    }
+}
+
+fn find_zoneinfo_roots() -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    if let Ok(tzdir) = std::env::var("TZDIR")
+        && !tzdir.is_empty()
     {
+        let p = PathBuf::from(tzdir);
+        if p.is_dir() {
+            roots.push(p);
+        }
+    }
+    for cand in [
+        "/usr/share/zoneinfo",
+        "/var/db/timezone/zoneinfo",
+        "/usr/lib/zoneinfo",
+        "/etc/zoneinfo",
+    ] {
+        let p = PathBuf::from(cand);
+        if p.is_dir() && !roots.contains(&p) {
+            roots.push(p);
+        }
+    }
+    roots
+}
+
+fn is_safe_iana_path(tz: &str) -> bool {
+    if tz.is_empty() || tz.len() > 128 || tz.starts_with('/') || tz.ends_with('/') {
         return false;
     }
-    rest.split('/').all(|seg| {
+    let parts: Vec<&str> = tz.split('/').collect();
+    if parts.len() > 4 {
+        return false;
+    }
+    parts.iter().all(|seg| {
         !seg.is_empty()
+            && *seg != "."
+            && *seg != ".."
             && seg
                 .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'+'))
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'+' | b'.'))
     })
 }
 
-fn parse_named_tz_offset_secs(tz: &str, y: i64, mo: u32, d: u32, h: i64) -> Option<i64> {
+fn resolve_zoneinfo_file_ci(root: &Path, tz: &str) -> Option<PathBuf> {
+    let direct = root.join(tz);
+    if direct.is_file() {
+        return Some(direct);
+    }
+    let mut cur = root.to_path_buf();
+    for seg in tz.split('/') {
+        let exact = cur.join(seg);
+        if exact.exists() {
+            cur = exact;
+            continue;
+        }
+        let rd = fs::read_dir(&cur).ok()?;
+        let mut matched = None;
+        for entry in rd.flatten() {
+            let fname = entry.file_name();
+            if fname.to_string_lossy().eq_ignore_ascii_case(seg) {
+                matched = Some(entry.path());
+                break;
+            }
+        }
+        cur = matched?;
+    }
+    cur.is_file().then_some(cur)
+}
+
+fn load_tzif_zone(tz: &str) -> Option<Arc<TzifZone>> {
+    if !is_safe_iana_path(tz) {
+        return None;
+    }
+    type TzCacheMap = RwLock<HashMap<String, Option<Arc<TzifZone>>>>;
+    static TZ_CACHE: std::sync::OnceLock<TzCacheMap> = std::sync::OnceLock::new();
+    let cache = TZ_CACHE.get_or_init(|| RwLock::new(HashMap::new()));
+    let key = tz.to_ascii_lowercase();
+    if let Ok(g) = cache.read()
+        && let Some(cached) = g.get(&key)
+    {
+        return cached.clone();
+    }
+    let mut parsed: Option<Arc<TzifZone>> = None;
+    for root in find_zoneinfo_roots() {
+        if let Some(path) = resolve_zoneinfo_file_ci(&root, tz)
+            && let Ok(bytes) = fs::read(&path)
+            && let Some(zone) = TzifZone::parse(&bytes)
+        {
+            parsed = Some(Arc::new(zone));
+            break;
+        }
+    }
+    if let Ok(mut g) = cache.write() {
+        if g.len() >= 1024 {
+            g.clear();
+        }
+        g.insert(key, parsed.clone());
+    }
+    parsed
+}
+
+fn parse_named_tz_offset_secs(
+    tz: &str,
+    y: i64,
+    mo: u32,
+    d: u32,
+    h: i64,
+    mi: i64,
+    sec: i64,
+) -> Option<i64> {
     let low = tz.to_ascii_lowercase();
-    let offset = match low.as_str() {
+    // Fast path for unambiguous fixed-offset abbreviations (PostgreSQL Default tznames).
+    let fixed = match low.as_str() {
         "z" | "utc" | "gmt" | "etc/utc" | "etc/gmt" | "etc/gmt+0" | "etc/gmt-0" | "etc/uct"
-        | "uct" | "wet" => 0,
-        "west" | "bst" | "cet" => 3600,
-        "cest" | "eet" => 2 * 3600,
-        "eest" | "msk" => 3 * 3600,
-        "ist" | "asia/kolkata" | "asia/calcutta" => 5 * 3600 + 30 * 60,
-        "asia/shanghai" | "asia/hong_kong" | "asia/singapore" | "hkt" | "sgt" | "cst_cn" => {
-            8 * 3600
-        }
-        "asia/tokyo" | "asia/seoul" | "jst" | "kst" => 9 * 3600,
-        "aest" => 10 * 3600,
-        "aedt" => 11 * 3600,
-        "nzst" => 12 * 3600,
-        "nzdt" => 13 * 3600,
-        "est" | "cdt" => -5 * 3600,
-        "edt" => -4 * 3600,
-        "cst" | "mdt" => -6 * 3600,
-        "mst" | "pdt" => -7 * 3600,
-        "pst" => -8 * 3600,
-        "europe/london" | "europe/dublin" | "europe/lisbon" => {
-            if is_eu_dst(y, mo, d, h) {
-                3600
-            } else {
-                0
-            }
-        }
-        "europe/paris"
-        | "europe/berlin"
-        | "europe/madrid"
-        | "europe/rome"
-        | "europe/amsterdam"
-        | "europe/brussels"
-        | "europe/zurich"
-        | "europe/vienna"
-        | "europe/stockholm"
-        | "europe/oslo"
-        | "europe/copenhagen"
-        | "europe/warsaw"
-        | "europe/prague"
-        | "europe/budapest" => {
-            if is_eu_dst(y, mo, d, h) {
-                2 * 3600
-            } else {
-                3600
-            }
-        }
-        "europe/athens" | "europe/helsinki" | "europe/bucharest" | "europe/sofia" => {
-            if is_eu_dst(y, mo, d, h) {
-                3 * 3600
-            } else {
-                2 * 3600
-            }
-        }
-        "america/new_york" | "america/toronto" | "us/eastern" => {
-            if is_us_dst(y, mo, d, h) {
-                -4 * 3600
-            } else {
-                -5 * 3600
-            }
-        }
-        "america/chicago" | "us/central" => {
-            if is_us_dst(y, mo, d, h) {
-                -5 * 3600
-            } else {
-                -6 * 3600
-            }
-        }
-        "america/denver" | "us/mountain" => {
-            if is_us_dst(y, mo, d, h) {
-                -6 * 3600
-            } else {
-                -7 * 3600
-            }
-        }
-        "america/los_angeles" | "america/vancouver" | "us/pacific" => {
-            if is_us_dst(y, mo, d, h) {
-                -7 * 3600
-            } else {
-                -8 * 3600
-            }
-        }
+        | "uct" | "wet" => Some(0),
+        "west" | "bst" | "cet" => Some(3600),
+        // PostgreSQL's Default tznames maps `IST` to Israel Standard Time (+02:00).
+        "cest" | "eet" | "ist" => Some(2 * 3600),
+        "eest" | "msk" => Some(3 * 3600),
+        "hkt" | "sgt" => Some(8 * 3600),
+        "jst" | "kst" => Some(9 * 3600),
+        "aest" => Some(10 * 3600),
+        "aedt" => Some(11 * 3600),
+        "nzst" => Some(12 * 3600),
+        "nzdt" => Some(13 * 3600),
+        "adt" => Some(-3 * 3600),
+        "ast" | "edt" => Some(-4 * 3600),
+        "est" | "cdt" => Some(-5 * 3600),
+        "cst" | "mdt" => Some(-6 * 3600),
+        "mst" | "pdt" => Some(-7 * 3600),
+        "pst" | "akdt" => Some(-8 * 3600),
+        "akst" => Some(-9 * 3600),
+        "hst" => Some(-10 * 3600),
         _ if low.starts_with("etc/gmt+") || low.starts_with("etc/gmt-") => {
             let sign = if low.as_bytes()[7] == b'+' { -1i64 } else { 1i64 };
             let hrs: i64 = low[8..].parse().ok()?;
             if !(0..=14).contains(&hrs) {
                 return None;
             }
-            sign * hrs * 3600
+            Some(sign * hrs * 3600)
         }
-        _ if is_valid_iana_zone_name(tz) => 0,
-        _ => return None,
+        _ => None,
     };
-    Some(offset)
+    if let Some(off) = fixed {
+        return Some(off);
+    }
+    // Resolve IANA zone names against the system TZif database (exact historical + POSIX DST).
+    // Unknown names such as `Europe/Nowhere` are rejected rather than silently mapped to UTC.
+    if (tz.contains('/')
+        || matches!(
+            low.as_str(),
+            "est5edt" | "cst6cdt" | "mst7mdt" | "pst8pdt" | "met"
+        ))
+        && let Some(zone) = load_tzif_zone(tz)
+    {
+        let local_secs = days_from_civil_ct(y, mo, d) * 86_400 + h * 3600 + mi * 60 + sec;
+        return Some(zone.offset_for_local(y, local_secs));
+    }
+    None
+}
+
+fn current_utc_nanos_ct() -> i128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as i128)
+        .unwrap_or(0)
 }
 
 /// Strictly parse an ISO-8601 / PostgreSQL / ClickHouse date or timestamp string into full
@@ -71961,11 +72372,37 @@ pub(crate) fn parse_strict_temporal_detailed(
     if t.is_empty() || !t.is_ascii() {
         return Err(TemporalParseError::Syntax);
     }
-    if t.eq_ignore_ascii_case("epoch") {
+    if t.eq_ignore_ascii_case("epoch") || t.eq_ignore_ascii_case("allballs") {
         return Ok(ParsedTemporal::DateTime {
             local_ymd: (1970, 1, 1),
             utc_ns: 0,
             has_time: true,
+        });
+    }
+    if t.eq_ignore_ascii_case("now") {
+        let utc_ns = current_utc_nanos_ct();
+        let days = (utc_ns.div_euclid(86_400_000_000_000i128)) as i64;
+        return Ok(ParsedTemporal::DateTime {
+            local_ymd: civil_from_days_ct(days),
+            utc_ns,
+            has_time: true,
+        });
+    }
+    if t.eq_ignore_ascii_case("today")
+        || t.eq_ignore_ascii_case("tomorrow")
+        || t.eq_ignore_ascii_case("yesterday")
+    {
+        let utc_ns_now = current_utc_nanos_ct();
+        let mut days = (utc_ns_now.div_euclid(86_400_000_000_000i128)) as i64;
+        if t.eq_ignore_ascii_case("tomorrow") {
+            days += 1;
+        } else if t.eq_ignore_ascii_case("yesterday") {
+            days -= 1;
+        }
+        return Ok(ParsedTemporal::DateTime {
+            local_ymd: civil_from_days_ct(days),
+            utc_ns: (days as i128) * 86_400_000_000_000i128,
+            has_time: false,
         });
     }
     if t.eq_ignore_ascii_case("infinity") || t.eq_ignore_ascii_case("+infinity") {
@@ -72071,6 +72508,11 @@ pub(crate) fn parse_strict_temporal_detailed(
     if (!is_2400 && !(0..=23).contains(&h)) || !(0..=59).contains(&mi) || !(0..=60).contains(&sec) {
         return Err(TemporalParseError::OutOfRange);
     }
+    let local_ymd = if is_2400 {
+        civil_from_days_ct(days_from_civil_ct(y, mo, d) + 1)
+    } else {
+        local_ymd
+    };
     let tail = tail.trim();
     let tz_offset_secs = if tail.is_empty() {
         0i64
@@ -72121,7 +72563,15 @@ pub(crate) fn parse_strict_temporal_detailed(
             return Err(TemporalParseError::OutOfRange);
         }
         sign * (tzh * 3600 + tzm * 60 + tzs)
-    } else if let Some(off) = parse_named_tz_offset_secs(tail, y, mo, d, h) {
+    } else if let Some(off) = parse_named_tz_offset_secs(
+        tail,
+        local_ymd.0,
+        local_ymd.1,
+        local_ymd.2,
+        if is_2400 { 0 } else { h },
+        mi,
+        sec.min(59),
+    ) {
         off
     } else {
         return Err(TemporalParseError::Syntax);
@@ -72439,15 +72889,21 @@ pub(crate) fn validate_temporal_value_for_type_name(
         match val {
             JsonValue::Int(_) => Ok(()),
             JsonValue::Float(f) if f.is_finite() => Ok(()),
-            JsonValue::String(s) => match parse_strict_temporal_detailed(s) {
-                Ok(_) => Ok(()),
-                Err(TemporalParseError::OutOfRange) => Err(DbError::InvalidArgument(format!(
-                    "column '{col_name}' of type {col_type}: date/time field value out of range: '{s}'"
-                ))),
-                Err(TemporalParseError::Syntax) => Err(DbError::InvalidArgument(format!(
-                    "column '{col_name}' of type {col_type}: invalid input syntax for type timestamp: '{s}'"
-                ))),
-            },
+            JsonValue::String(s) => {
+                // ClickHouse accepts signed integer Unix-epoch strings into DateTime / DateTime64.
+                if s.trim().parse::<i64>().is_ok() {
+                    return Ok(());
+                }
+                match parse_strict_temporal_detailed(s) {
+                    Ok(_) => Ok(()),
+                    Err(TemporalParseError::OutOfRange) => Err(DbError::InvalidArgument(format!(
+                        "column '{col_name}' of type {col_type}: date/time field value out of range: '{s}'"
+                    ))),
+                    Err(TemporalParseError::Syntax) => Err(DbError::InvalidArgument(format!(
+                        "column '{col_name}' of type {col_type}: invalid input syntax for type timestamp: '{s}'"
+                    ))),
+                }
+            }
             _ => Err(DbError::InvalidArgument(format!(
                 "column '{col_name}' of type {col_type}: invalid input syntax for type timestamp"
             ))),

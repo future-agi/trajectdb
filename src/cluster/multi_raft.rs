@@ -30656,6 +30656,301 @@ mod tests {
         Ok(())
     }
 
+    /// Temporal strictness is gated solely on `LEVEL_STRICT_TEMPORAL_VALUES` (level 2):
+    /// a level-1 Multi-Raft entry keeps permissive temporal semantics EVEN when stamped with
+    /// `strict_write_values` (which only enables container/vector checks at level 1), while a
+    /// level-2 entry enforces strict temporal validation across INSERT, UPDATE, CAST, and WHERE.
+    #[test]
+    fn temporal_strictness_follows_apply_level_not_strict_write_values_stamp() -> Result<()> {
+        use crate::cluster::apply_level::LEVEL_STRICT_TEMPORAL_VALUES;
+
+        let dir1 = temp_dir("temporal_apply_level1_stamped");
+        let group1 = purge_test_group(&dir1)?;
+        let db1 = &group1.db;
+        db1.query(
+            "CREATE TABLE tt (id Int64, d Date, ts DateTime64(6), vals Array(Int64), note String) \
+             ENGINE=MergeTree ORDER BY id",
+        )?;
+        db1.query(
+            "INSERT INTO tt VALUES (1, '2024-01-15', '2024-01-15T10:00:00Z', [1], 'bad_arr')",
+        )?;
+
+        let stamped_l1 = |index: u64, sql: &str| RaftLogEntry {
+            index,
+            term: 1,
+            command: MultiRaftCmd::ExecuteDdl {
+                fencing_term: 1,
+                sql: sql.into(),
+                caller_role: None,
+            }
+            .to_log_bytes_issued(1, None, false, true, false),
+        };
+
+        // Sanity check: the `strict_write_values` stamp STILL rejects undecodable container text
+        // at level 1.
+        let bad_arr = group1.apply_single_entry(
+            &stamped_l1(1, "ALTER TABLE tt UPDATE vals = note WHERE id = 1"),
+            false,
+        )?;
+        assert!(
+            format!("{:?}", bad_arr.apply_error).contains("cannot store this string value"),
+            "level-1 strict_write_values must still enforce container checks: {:?}",
+            bad_arr.apply_error
+        );
+
+        // Level-1 stamped entries MUST keep permissive temporal writes & updates (parity with dev).
+        let l1_ins = group1.apply_single_entry(
+            &stamped_l1(
+                2,
+                "INSERT INTO tt VALUES (2, '2024-99-99', 'not-a-timestamp', [2], 'ok')",
+            ),
+            false,
+        )?;
+        assert!(
+            l1_ins.apply_error.is_none(),
+            "level-1 stamped entry must allow permissive temporal INSERT: {:?}",
+            l1_ins.apply_error
+        );
+        let l1_upd = group1.apply_single_entry(
+            &stamped_l1(
+                3,
+                "ALTER TABLE tt UPDATE ts = 'legacy-ts' WHERE id = 1 AND ts >= 'not-a-timestamp'",
+            ),
+            false,
+        )?;
+        assert!(
+            l1_upd.apply_error.is_none(),
+            "level-1 stamped entry must allow permissive temporal UPDATE/WHERE: {:?}",
+            l1_upd.apply_error
+        );
+        assert_eq!(db1.query("SELECT id FROM tt ORDER BY id")?.rows.len(), 2);
+        drop(group1);
+        let _ = fs::remove_dir_all(dir1);
+
+        // At level 2 (without even needing strict_write_values), malformed temporal writes,
+        // updates, and WHERE literals are refused.
+        let dir2 = temp_dir("temporal_apply_level2");
+        let db2 = Arc::new(TrajectDb::open(DbConfig::new(dir2.join("db")))?);
+        let mut cfg2 = ShardRaftConfig::new(7, 1, "127.0.0.1:0", HashMap::new(), &dir2, db2.clone());
+        cfg2.apply_level_max_override = Some(LEVEL_STRICT_TEMPORAL_VALUES);
+        let group2 = ShardRaftGroup::open(cfg2)?;
+        db2.query(
+            "CREATE TABLE tt2 (id Int64, d Date, ts DateTime64(6)) ENGINE=MergeTree ORDER BY id",
+        )?;
+        db2.query("INSERT INTO tt2 VALUES (1, '2024-01-15', '2024-01-15T10:00:00Z')")?;
+
+        let entry_l2 = |index: u64, sql: &str| RaftLogEntry {
+            index,
+            term: 1,
+            command: MultiRaftCmd::ExecuteDdl {
+                fencing_term: 1,
+                sql: sql.into(),
+                caller_role: None,
+            }
+            .to_log_bytes_issued(LEVEL_STRICT_TEMPORAL_VALUES, None, false, false, false),
+        };
+        for (idx, bad_sql) in [
+            (1u64, "INSERT INTO tt2 VALUES (2, '2024-99-99', '2024-01-15T10:00:00Z')"),
+            (2u64, "INSERT INTO tt2 VALUES (3, '2024-01-15', 'not-a-timestamp')"),
+            (3u64, "ALTER TABLE tt2 UPDATE ts = 'not-a-timestamp' WHERE id = 1"),
+            (
+                4u64,
+                "ALTER TABLE tt2 UPDATE d = '2024-01-16' WHERE ts >= 'not-a-timestamp'",
+            ),
+        ] {
+            let outcome = group2.apply_single_entry(&entry_l2(idx, bad_sql), false)?;
+            assert!(
+                outcome.apply_error.is_some(),
+                "level-2 entry must refuse malformed temporal SQL '{bad_sql}'"
+            );
+        }
+        assert_eq!(
+            db2.query("SELECT id FROM tt2 ORDER BY id")?.rows.len(),
+            1,
+            "refused level-2 entries must not insert rows"
+        );
+        drop(group2);
+        let _ = fs::remove_dir_all(dir2);
+        Ok(())
+    }
+
+    /// `ApplyLevelScope::enter(1)` preserves level-1 cast and `toStartOfMinute` `GROUP BY`
+    /// parity with dev (including rejecting `CAST(... AS INTERVAL)`), while level 2 enables
+    /// strict temporal casts and interval cast validation.
+    #[test]
+    fn temporal_casts_and_to_start_of_minute_group_by_parity_at_level1_vs_level2() -> Result<()> {
+        use crate::cluster::apply_level::{ApplyLevelScope, LEVEL_STRICT_TEMPORAL_VALUES};
+
+        let dir = temp_dir("temporal_cast_level1_parity");
+        let db = TrajectDb::open(DbConfig::new(dir.join("db")))?;
+        db.query(
+            "CREATE TABLE t_min (id Int64, ts String) ENGINE=MergeTree ORDER BY id",
+        )?;
+        db.query(
+            "INSERT INTO t_min VALUES \
+             (1, '2024-01-15T10:01:12Z'), \
+             (2, '2024-01-15T10:01:49Z'), \
+             (3, '2024-01-15T10:02:05Z')",
+        )?;
+
+        with_raft_apply_entry_for_test(0, 21, || -> Result<()> {
+            let _l1 = ApplyLevelScope::enter(1);
+            assert_eq!(
+                db.query("SELECT CAST('not-a-timestamp' AS DateTime)")?.rows[0][0],
+                JsonValue::Null,
+                "level-1 CAST(... AS DateTime) must return NULL on malformed text"
+            );
+            assert_eq!(
+                db.query("SELECT CAST('2024-99-99' AS Date)")?.rows[0][0],
+                JsonValue::Null,
+                "level-1 CAST(... AS Date) must return NULL on malformed date"
+            );
+            assert!(
+                db.query("SELECT CAST('1 day' AS INTERVAL)").is_err(),
+                "level-1 CAST(... AS INTERVAL) must stay unsupported as on dev"
+            );
+            let grouped = db.query(
+                "SELECT toStartOfMinute(CAST(ts AS DateTime)) AS m, count() \
+                 FROM t_min GROUP BY m ORDER BY m",
+            )?;
+            assert_eq!(grouped.rows.len(), 2, "expected 2 minute buckets: {:?}", grouped.rows);
+            assert_eq!(grouped.rows[0][1], JsonValue::Int(2));
+            assert_eq!(grouped.rows[1][1], JsonValue::Int(1));
+            Ok(())
+        })?;
+
+        with_raft_apply_entry_for_test(0, 22, || -> Result<()> {
+            let _l2 = ApplyLevelScope::enter(LEVEL_STRICT_TEMPORAL_VALUES);
+            assert!(db.query("SELECT CAST('not-a-timestamp' AS DateTime)").is_err());
+            assert!(db.query("SELECT CAST('2024-99-99' AS Date)").is_err());
+            assert_eq!(
+                db.query("SELECT CAST('1 day' AS INTERVAL)")?.rows[0][0],
+                JsonValue::String("1 day".into())
+            );
+            assert!(db.query("SELECT CAST('not-an-interval' AS INTERVAL)").is_err());
+            Ok(())
+        })?;
+
+        drop(db);
+        let _ = fs::remove_dir_all(dir);
+        Ok(())
+    }
+
+    /// `morsel::run_scoped`, `run_scoped_limited`, and `run_scoped_map` forward the caller's
+    /// apply level to pool worker threads so parallel SQL queries under level-1 apply keep
+    /// level-1 temporal semantics on every worker.
+    #[test]
+    fn morsel_workers_inherit_forwarded_apply_level_for_temporal_checks() -> Result<()> {
+        use crate::cluster::apply_level::{
+            apply_semantics_at_least_forwarded, ApplyLevelScope, LEVEL_STRICT_TEMPORAL_VALUES,
+        };
+        use crate::query::executor::eval_cast_value;
+        use std::sync::atomic::{AtomicUsize, Ordering as AOrd};
+
+        // 1. Direct unit verification across all three scoped worker pool entry points.
+        with_raft_apply_entry_for_test(0, 31, || {
+            let _l1 = ApplyLevelScope::enter(1);
+            let scoped_strict = AtomicUsize::new(0);
+            crate::query::morsel::run_scoped(16, |_| {
+                if apply_semantics_at_least_forwarded(LEVEL_STRICT_TEMPORAL_VALUES) {
+                    scoped_strict.fetch_add(1, AOrd::Relaxed);
+                }
+                assert_eq!(
+                    eval_cast_value(JsonValue::String("not-a-timestamp".into()), "DateTime")
+                        .unwrap(),
+                    JsonValue::Null
+                );
+            });
+            assert_eq!(scoped_strict.load(AOrd::Relaxed), 0);
+
+            let lim_strict = AtomicUsize::new(0);
+            crate::query::morsel::run_scoped_limited(4, 16, |_| {
+                if apply_semantics_at_least_forwarded(LEVEL_STRICT_TEMPORAL_VALUES) {
+                    lim_strict.fetch_add(1, AOrd::Relaxed);
+                }
+            });
+            assert_eq!(lim_strict.load(AOrd::Relaxed), 0);
+
+            let mapped = crate::query::morsel::run_scoped_map(4, 16, |_| {
+                (
+                    apply_semantics_at_least_forwarded(LEVEL_STRICT_TEMPORAL_VALUES),
+                    eval_cast_value(JsonValue::String("1 day".into()), "INTERVAL").is_ok(),
+                )
+            });
+            assert!(
+                mapped.iter().all(|&(strict, iv_ok)| !strict && !iv_ok),
+                "all level-1 workers must observe level-1 semantics: {mapped:?}"
+            );
+        });
+
+        with_raft_apply_entry_for_test(0, 32, || {
+            let _l2 = ApplyLevelScope::enter(LEVEL_STRICT_TEMPORAL_VALUES);
+            let mapped = crate::query::morsel::run_scoped_map(4, 16, |_| {
+                (
+                    apply_semantics_at_least_forwarded(LEVEL_STRICT_TEMPORAL_VALUES),
+                    eval_cast_value(JsonValue::String("not-a-timestamp".into()), "DateTime")
+                        .is_err(),
+                )
+            });
+            assert!(
+                mapped.iter().all(|&(strict, refused)| strict && refused),
+                "all level-2 workers must enforce strict temporal checks: {mapped:?}"
+            );
+        });
+
+        // 2. Forced-worker parallel MergeTree e2e SQL query (multiple flushed segments + rows).
+        let dir = temp_dir("morsel_worker_temporal_e2e");
+        let db = TrajectDb::open(DbConfig::new(dir.join("db")))?;
+        db.query(
+            "CREATE TABLE t_par_ts (id Int64, grp Int64, raw_ts String) \
+             ENGINE=MergeTree ORDER BY id",
+        )?;
+        for seg_idx in 0..4i64 {
+            let mut vals = Vec::with_capacity(2000);
+            for j in 0..2000i64 {
+                let id = seg_idx * 2000 + j;
+                let grp = id % 4;
+                let raw = if j == 1000 {
+                    "'not-a-timestamp'"
+                } else {
+                    "'2024-01-15T10:00:00Z'"
+                };
+                vals.push(format!("({id}, {grp}, {raw})"));
+            }
+            db.query(&format!("INSERT INTO t_par_ts VALUES {}", vals.join(", ")))?;
+            db.custom_tables().flush_table("t_par_ts")?;
+        }
+
+        let sql = "SELECT grp, count() FROM t_par_ts \
+                   WHERE CAST(raw_ts AS DateTime) IS NULL GROUP BY grp ORDER BY grp";
+        let l1_res = with_raft_apply_entry_for_test(0, 33, || {
+            let _l1 = ApplyLevelScope::enter(1);
+            db.query(sql)
+        })?;
+        let total_nulls: i64 = l1_res
+            .rows
+            .iter()
+            .filter_map(|r| r[1].as_i64())
+            .sum();
+        assert_eq!(
+            total_nulls, 4,
+            "level-1 parallel workers must evaluate CAST('not-a-timestamp' AS DateTime) to NULL"
+        );
+
+        let l2_res = with_raft_apply_entry_for_test(0, 34, || {
+            let _l2 = ApplyLevelScope::enter(LEVEL_STRICT_TEMPORAL_VALUES);
+            db.query(sql)
+        });
+        assert!(
+            l2_res.is_err(),
+            "level-2 parallel workers must refuse malformed timestamp cast"
+        );
+
+        drop(db);
+        let _ = fs::remove_dir_all(dir);
+        Ok(())
+    }
+
     /// A leader stamps an SQL entry for strict value checks only while every peer advertises
     /// them: a peer whose capabilities are unknown or older, or whose last RPC failed, turns the
     /// stamp off. The stamp survives the log encoding and is read only on SQL entries.

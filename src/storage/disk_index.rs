@@ -23,7 +23,7 @@ use std::collections::{BTreeMap, BinaryHeap, HashMap, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering};
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use crate::codec::lz4;
@@ -1239,12 +1239,44 @@ pub struct LazySegmentCatalog {
     misses: AtomicU64,
 }
 
-static CATALOG_COMPACT_FAIL_FOR_TEST: AtomicBool = AtomicBool::new(false);
+type CatalogFaultMap = Mutex<HashMap<PathBuf, Arc<AtomicU64>>>;
+static CATALOG_COMPACT_FAULT_PATHS: std::sync::OnceLock<CatalogFaultMap> =
+    std::sync::OnceLock::new();
 
-/// Test hook: when armed, [`LazySegmentCatalog::compact`] returns an error before touching disk.
+/// Test hook: arm or disarm an injected compaction failure for a specific `catalog.zidx` path.
+/// Scoped by path so parallel tests never interfere with each other. Returns the fault-hit
+/// counter for that path when armed.
 #[doc(hidden)]
-pub fn set_catalog_compact_fail_for_test(fail: bool) {
-    CATALOG_COMPACT_FAIL_FOR_TEST.store(fail, AtomicOrdering::Release);
+pub fn set_catalog_compact_fail_for_test_path(
+    zidx_path: &Path,
+    fail: bool,
+) -> Option<Arc<AtomicU64>> {
+    let map = CATALOG_COMPACT_FAULT_PATHS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut g = map.lock().ok()?;
+    let key = zidx_path.to_path_buf();
+    if fail {
+        let counter = g
+            .entry(key)
+            .or_insert_with(|| Arc::new(AtomicU64::new(0)))
+            .clone();
+        Some(counter)
+    } else {
+        g.remove(&key);
+        None
+    }
+}
+
+fn check_catalog_compact_fault_for_test(zidx_path: &Path) -> bool {
+    let Some(map) = CATALOG_COMPACT_FAULT_PATHS.get() else {
+        return false;
+    };
+    if let Ok(g) = map.lock()
+        && let Some(counter) = g.get(zidx_path)
+    {
+        counter.fetch_add(1, AtomicOrdering::Relaxed);
+        return true;
+    }
+    false
 }
 
 impl LazySegmentCatalog {
@@ -1596,7 +1628,7 @@ impl LazySegmentCatalog {
 
     /// Atomically compact `catalog.zidx` (reclaiming deleted/overwritten zonemap records).
     pub fn compact(&self) -> Result<()> {
-        if CATALOG_COMPACT_FAIL_FOR_TEST.load(AtomicOrdering::Acquire) {
+        if check_catalog_compact_fault_for_test(&self.path) {
             return Err(DbError::Io(std::io::Error::other(
                 "injected catalog.zidx compaction failure",
             )));

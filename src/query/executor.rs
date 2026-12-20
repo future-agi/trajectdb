@@ -5592,6 +5592,7 @@ pub(crate) fn execute_statement_inner(
                                     .chain(assignments.iter_mut().map(|(_, e)| e)),
                             );
                             coerce_numeric_predicates(&mut where_clause, &|c| numeric_custom_column(&schema, c))?;
+                            validate_temporal_predicates(&where_clause, &|c| temporal_custom_column(&schema, c))?;
                             validate_constant_regexes_in_expr(&where_clause)?;
                             for (_, expr) in &assignments {
                                 validate_constant_regexes_in_expr(expr)?;
@@ -5646,6 +5647,7 @@ pub(crate) fn execute_statement_inner(
                                 std::iter::once(&mut where_clause),
                             );
                             coerce_numeric_predicates(&mut where_clause, &|c| numeric_custom_column(&schema, c))?;
+                            validate_temporal_predicates(&where_clause, &|c| temporal_custom_column(&schema, c))?;
                             validate_constant_regexes_in_expr(&where_clause)?;
                             ctx.clear_dml_subquery_cache();
                             precompute_dml_subqueries(
@@ -6335,6 +6337,7 @@ pub(crate) fn execute_statement_inner(
                 );
                 if let Some(w) = &mut where_clause {
                     coerce_numeric_predicates(w, &|col| numeric_custom_column(&schema, col))?;
+                    validate_temporal_predicates(w, &|col| temporal_custom_column(&schema, col))?;
                 }
                 custom_schema = Some(schema);
             }
@@ -6486,6 +6489,7 @@ pub(crate) fn execute_statement_inner(
                 );
                 if let Some(w) = &mut where_clause {
                     coerce_numeric_predicates(w, &|col| numeric_custom_column(&schema, col))?;
+                    validate_temporal_predicates(w, &|col| temporal_custom_column(&schema, col))?;
                 }
                 custom_schema = Some(schema);
             }
@@ -28509,6 +28513,21 @@ fn numeric_custom_column(schema: &CustomTableSchema, name: &str) -> bool {
     })
 }
 
+fn temporal_custom_column(schema: &CustomTableSchema, name: &str) -> Option<&'static str> {
+    let bare = name.rsplit('.').next().unwrap_or(name);
+    schema
+        .columns
+        .iter()
+        .find(|col| col.name.eq_ignore_ascii_case(bare))
+        .and_then(|col| match unwrap_custom_col_type(&col.col_type) {
+            CustomColType::Date | CustomColType::Date32 => Some("date"),
+            CustomColType::DateTime(_)
+            | CustomColType::DateTime64(_)
+            | CustomColType::DateTime64Tz(_, _) => Some("timestamp"),
+            _ => None,
+        })
+}
+
 fn numeric_builtin_column(table: &TableRef, name: &str) -> bool {
     let canonical;
     let name = if matches!(table, TableRef::Spans) && !name.contains('.') {
@@ -40702,7 +40721,23 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
                     ) && let JsonValue::String(ref s) = raw
                     {
                         match crate::storage::custom_tables::parse_strict_temporal_detailed(s) {
-                            Ok(_) => {}
+                            Ok(parsed) => {
+                                if lit == "DATE_LIT" {
+                                    return match parsed {
+                                        crate::storage::custom_tables::ParsedTemporal::DateTime {
+                                            local_ymd: (y, m, d),
+                                            ..
+                                        } => JsonValue::String(format!("{y:04}-{m:02}-{d:02}")),
+                                        crate::storage::custom_tables::ParsedTemporal::Infinity(
+                                            pos,
+                                        ) => JsonValue::String(if pos {
+                                            "infinity".into()
+                                        } else {
+                                            "-infinity".into()
+                                        }),
+                                    };
+                                }
+                            }
                             Err(crate::storage::custom_tables::TemporalParseError::OutOfRange) => {
                                 ctx.record_eval_error(DbError::InvalidArgument(format!(
                                     "date/time field value out of range: '{s}'"
@@ -44285,7 +44320,10 @@ pub(crate) fn eval_cast_value(v: JsonValue, target_type: &str) -> Result<JsonVal
         CustomColType::DateTime(_)
         | CustomColType::DateTime64(_)
         | CustomColType::DateTime64Tz(_, _) => {
-            if strict_temporal && let JsonValue::String(ref s) = v {
+            if strict_temporal
+                && let JsonValue::String(ref s) = v
+                && s.trim().parse::<i64>().is_err()
+            {
                 match crate::storage::custom_tables::parse_strict_temporal_detailed(s) {
                     Ok(crate::storage::custom_tables::ParsedTemporal::DateTime {
                         utc_ns, ..

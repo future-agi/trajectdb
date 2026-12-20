@@ -3023,18 +3023,37 @@ const WAL_SYNC_FAULT_READ_ONLY: &str = "database switched to read-only after a W
 /// Retry delay sent with writes refused by a node latched read-only.
 const NODE_LATCH_RETRY_MS: u64 = 10_000;
 
-static READYZ_ROW_GROUPS_DECODED: AtomicU64 = AtomicU64::new(0);
+/// Hard upper bound on total live span rows scanned at open time for the one-time v1.12.0
+/// unversioned duplicate backfill check. Above this cap (or for `read_only` opens / remote cold
+/// segments), `TrajectDb::open` does zero row decoding and enables read-time LWW dedup directly
+/// until compaction reconciles the store.
+const MAX_OPEN_DUP_SCAN_ROWS: u64 = 65_536;
 
-/// Test hook: number of columnar row groups decoded by `/readyz` span-chunk verification.
+static OPEN_DUP_SCAN_CAP_OVERRIDES: OnceLock<Mutex<HashMap<PathBuf, u64>>> = OnceLock::new();
+
+/// Test hook: override the open-time duplicate scan row cap for a single store root directory.
+/// Pass `None` to clear the override. Scoped per path so parallel tests never interfere.
 #[doc(hidden)]
-pub fn readyz_row_groups_decoded() -> u64 {
-    READYZ_ROW_GROUPS_DECODED.load(Ordering::Acquire)
+pub fn set_open_dup_scan_cap_for_test(storage_root: &Path, cap: Option<u64>) {
+    let map = OPEN_DUP_SCAN_CAP_OVERRIDES.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(mut g) = map.lock() {
+        match cap {
+            Some(c) => {
+                g.insert(storage_root.to_path_buf(), c);
+            }
+            None => {
+                g.remove(storage_root);
+            }
+        }
+    }
 }
 
-/// Test hook: reset the `/readyz` row-group decode counter to zero.
-#[doc(hidden)]
-pub fn reset_readyz_row_groups_decoded() {
-    READYZ_ROW_GROUPS_DECODED.store(0, Ordering::Release);
+fn open_dup_scan_row_cap(storage_root: &Path) -> u64 {
+    OPEN_DUP_SCAN_CAP_OVERRIDES
+        .get()
+        .and_then(|m| m.lock().ok())
+        .and_then(|g| g.get(storage_root).copied())
+        .unwrap_or(MAX_OPEN_DUP_SCAN_ROWS)
 }
 
 /// Returns `true` when every previously seen pack/log file is still present and either unchanged
@@ -3119,6 +3138,10 @@ pub struct TrajectDb {
     span_chunk_health_cache: Arc<Mutex<Option<SpanChunkHealthCache>>>,
     /// Single-flight guard so concurrent `/readyz` probes never run duplicate chunk scans.
     span_chunk_health_flight: Arc<Mutex<()>>,
+    /// Per-instance counter of columnar row groups decoded by `/readyz` span-chunk verification.
+    readyz_row_groups_decoded: Arc<AtomicU64>,
+    /// Number of span rows projected during `TrajectDb::open`'s bounded unversioned-dup check.
+    open_dup_scan_rows: u64,
     /// Local scrubs reopen pack files by path. Their shared guard keeps one
     /// Merkle generation in place until every verification read finishes,
     /// including the encrypted index checks. Tape restore takes it exclusively;
@@ -4510,19 +4533,37 @@ impl TrajectDb {
             }
         }
         let lww_derive_needed = !lww_reconciled_path.exists()
-            || !unversioned_dup_checked_path.exists()
             || object_store_manifest_mounted
             || cold_segments_mounted_at_open > 0;
-        if !lww_read_dedup_init && lww_derive_needed {
-            if store_may_hold_lww_rows(&columnar) || store_has_duplicate_span_ids(&columnar) {
+        let unversioned_dup_check_needed = !unversioned_dup_checked_path.exists();
+        let mut open_dup_scan_rows = 0u64;
+        if !lww_read_dedup_init && (lww_derive_needed || unversioned_dup_check_needed) {
+            let needs_dedup = if store_may_hold_lww_rows(&columnar) {
+                true
+            } else if unversioned_dup_check_needed {
+                let (may_dup, scanned) = store_may_have_duplicate_span_ids(
+                    &columnar,
+                    read_only,
+                    open_dup_scan_row_cap(&storage_root),
+                );
+                open_dup_scan_rows = scanned;
+                may_dup
+            } else {
+                false
+            };
+            if needs_dedup {
                 lww_read_dedup_init = true;
                 if !read_only {
                     persist_lww_unreconciled_marker(&lww_unreconciled_path, &lww_reconciled_path);
-                    let _ = write_lww_marker_durable(&unversioned_dup_checked_path);
+                    if unversioned_dup_check_needed {
+                        let _ = write_lww_marker_durable(&unversioned_dup_checked_path);
+                    }
                 }
             } else if !read_only {
                 let _ = write_lww_marker_durable(&lww_reconciled_path);
-                let _ = write_lww_marker_durable(&unversioned_dup_checked_path);
+                if unversioned_dup_check_needed {
+                    let _ = write_lww_marker_durable(&unversioned_dup_checked_path);
+                }
             }
         }
         // Precompute whether existing segments may hold LWW rows so WAL replay of a plain span
@@ -5861,6 +5902,8 @@ impl TrajectDb {
             repack_lock: Arc::new(Mutex::new(())),
             span_chunk_health_cache: Arc::new(Mutex::new(None)),
             span_chunk_health_flight: Arc::new(Mutex::new(())),
+            readyz_row_groups_decoded: Arc::new(AtomicU64::new(0)),
+            open_dup_scan_rows,
             merkle_generation: Arc::new(RwLock::new(())),
             indexer,
             idempotency: Arc::new(Mutex::new(IdempotencyStore::new())),
@@ -6791,7 +6834,7 @@ impl TrajectDb {
                 })
                 .unwrap_or(0)
         };
-        match verify_span_chunk_refs_with_handle(&local_segs, &mem_spans, &merkle_handle, false, false) {
+        match verify_span_chunk_refs_with_handle(&local_segs, &mem_spans, &merkle_handle, false, None) {
             Ok((checked, missing_count, errors)) => {
                 if missing_count == 0 {
                     if checked > 0 {
@@ -6878,7 +6921,10 @@ impl TrajectDb {
         {
             return entry.unhealthy_reason.clone();
         }
-        let _flight = self.span_chunk_health_flight.lock().ok()?;
+        let _flight = match self.span_chunk_health_flight.lock() {
+            Ok(guard) => guard,
+            Err(_) => return Some("span chunk health check lock poisoned".into()),
+        };
         let (gen_before, seg_ids, memtable_len, pack_fp) = read_state()?;
         let (prev_verified, prev_ok_for_segs) = {
             if let Ok(cache) = self.span_chunk_health_cache.lock()
@@ -6926,7 +6972,7 @@ impl TrajectDb {
             &mem_spans,
             &merkle_handle,
             true,
-            true,
+            Some(&self.readyz_row_groups_decoded),
         ) {
             Ok((_, 0, _)) => None,
             Ok((_, _, errors)) => Some(format!(
@@ -6962,6 +7008,25 @@ impl TrajectDb {
             });
         }
         reason
+    }
+
+    /// Test hook: number of columnar row groups decoded by `/readyz` on this `TrajectDb` instance.
+    #[doc(hidden)]
+    pub fn readyz_row_groups_decoded(&self) -> u64 {
+        self.readyz_row_groups_decoded.load(Ordering::Acquire)
+    }
+
+    /// Test hook: reset this `TrajectDb` instance's `/readyz` row-group decode counter to zero.
+    #[doc(hidden)]
+    pub fn reset_readyz_row_groups_decoded(&self) {
+        self.readyz_row_groups_decoded.store(0, Ordering::Release);
+    }
+
+    /// Test hook: number of span rows projected during `TrajectDb::open`'s bounded
+    /// unversioned-duplicate backfill check.
+    #[doc(hidden)]
+    pub fn open_dup_scan_rows_for_test(&self) -> u64 {
+        self.open_dup_scan_rows
     }
 
     /// Generate a comprehensive diagnostic health & maintenance report (powers `trajectdb doctor`
@@ -29224,32 +29289,66 @@ fn store_may_hold_lww_rows(columnar: &ColumnarStore) -> bool {
 }
 
 /// One-time open-time backfill check for unversioned duplicate `(trace_id, span_id)` pairs
-/// left behind by earlier releases. Stops immediately on the first duplicate found and never
-/// triggers object-store I/O for cold remote segments.
-fn store_has_duplicate_span_ids(columnar: &ColumnarStore) -> bool {
-    let mut seen: HashSet<(TraceId, SpanId)> = HashSet::new();
+/// left behind by earlier releases.
+///
+/// Strictly bounded in both CPU and RAM:
+/// - Empty stores return `(false, 0)` in O(1).
+/// - `read_only` opens and stores with cold remote segments never scan rows and return `(true, 0)`
+///   conservatively so reads stay duplicate-safe with zero I/O or RAM overhead.
+/// - Local stores whose live row count exceeds `scan_row_cap` return `(true, 0)` immediately
+///   without decoding any rows, enabling read-time dedup and persisting the checked marker so
+///   large stores never stall or OOM at startup (compaction reconciles and clears dedup later).
+/// - Smaller local stores project only `(TRACE_ID, SPAN_ID)` columns (skipping deleted rows) into
+///   a bounded `HashSet` and stop immediately on the first duplicate.
+fn store_may_have_duplicate_span_ids(
+    columnar: &ColumnarStore,
+    read_only: bool,
+    scan_row_cap: u64,
+) -> (bool, u64) {
+    if columnar.segments.is_empty() {
+        return (false, 0);
+    }
+    if read_only {
+        return (true, 0);
+    }
+    let mut total_live_rows = 0u64;
     for seg in &columnar.segments {
         if seg.is_cold_remote() || !seg.path.exists() {
-            continue;
+            return (true, 0);
         }
-        let mut found = false;
-        let res = seg.for_each_row_group_filtered(
-            |_| true,
-            |batch| {
-                for sp in &batch {
-                    if !seen.insert((sp.trace_id, sp.span_id)) {
-                        found = true;
-                        return Ok(false);
-                    }
-                }
-                Ok(true)
-            },
-        );
-        if found || res.is_err() {
-            return true;
+        total_live_rows = total_live_rows.saturating_add(seg.live_row_count() as u64);
+        if total_live_rows > scan_row_cap {
+            return (true, 0);
         }
     }
-    false
+    let mut id_mask = crate::storage::columnar_seg::ColMask::default();
+    id_mask.add(crate::storage::columnar_seg::ColMask::TRACE_ID);
+    id_mask.add(crate::storage::columnar_seg::ColMask::SPAN_ID);
+    let mut seen: HashSet<(TraceId, SpanId)> = HashSet::with_capacity(total_live_rows as usize);
+    let mut rows_scanned = 0u64;
+    for seg in &columnar.segments {
+        if seg.live_row_count() == 0 {
+            continue;
+        }
+        match seg.read_projected_columns(id_mask) {
+            Ok(proj) => {
+                let (Some(tids), Some(sids)) = (proj.trace_ids, proj.span_ids) else {
+                    return (true, rows_scanned);
+                };
+                for (i, (&t, &s)) in tids.iter().zip(sids.iter()).enumerate() {
+                    if seg.is_row_deleted(i) {
+                        continue;
+                    }
+                    rows_scanned = rows_scanned.saturating_add(1);
+                    if !seen.insert((t, s)) {
+                        return (true, rows_scanned);
+                    }
+                }
+            }
+            Err(_) => return (true, rows_scanned),
+        }
+    }
+    (false, rows_scanned)
 }
 
 /// Exact check whether any mounted segment already holds `(trace_id, span_id)`:
@@ -29412,6 +29511,12 @@ fn clear_lww_dedup_after_full_reconcile(db: &DbInner) {
     }
     if write_lww_marker_durable(&reconciled_path).is_err() {
         return;
+    }
+    let dup_checked_path = db
+        .lww_unreconciled_path
+        .with_file_name("unversioned_dup_checked");
+    if !dup_checked_path.exists() {
+        let _ = write_lww_marker_durable(&dup_checked_path);
     }
     match fs::remove_file(&db.lww_unreconciled_path) {
         Ok(()) => {
@@ -39077,7 +39182,7 @@ fn verify_span_chunk_refs_with_handle(
     memtable_spans: &[Arc<Span>],
     merkle: &crate::storage::merkle_dag::MerkleReadHandle,
     fail_fast: bool,
-    count_readyz: bool,
+    readyz_counter: Option<&AtomicU64>,
 ) -> Result<(u64, u64, Vec<String>)> {
     let mut checked_chunks: HashSet<Hash256> = HashSet::new();
     let mut checked_heads: HashSet<Hash256> = HashSet::new();
@@ -39218,8 +39323,8 @@ fn verify_span_chunk_refs_with_handle(
         seg.for_each_row_group_filtered(
             |_| true,
             |batch| {
-                if count_readyz {
-                    READYZ_ROW_GROUPS_DECODED.fetch_add(1, Ordering::Relaxed);
+                if let Some(counter) = readyz_counter {
+                    counter.fetch_add(1, Ordering::Relaxed);
                 }
                 for sp in &batch {
                     if !check_span(sp)? {

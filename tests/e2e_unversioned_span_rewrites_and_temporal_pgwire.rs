@@ -420,8 +420,53 @@ fn test_unversioned_span_rewrites_reconcile_consistently_across_all_query_shapes
     let _ = fs::remove_file(dir.join("unversioned_dup_checked"));
     let db = TrajectDb::open(test_cfg(&dir)).unwrap();
     assert_all_shapes_see_only_v2(&db, "backfill_after_marker_removed");
-
     drop(db);
+
+    // Stage 5: read_only open without unversioned_dup_checked must NOT scan segment rows and
+    // must still deduplicate reads safely.
+    let _ = fs::remove_file(dir.join("lww_unreconciled"));
+    let _ = fs::remove_file(dir.join("lww_reconciled"));
+    let _ = fs::remove_file(dir.join("unversioned_dup_checked"));
+    let mut ro_cfg = test_cfg(&dir);
+    ro_cfg.read_only = true;
+    let db_ro = TrajectDb::open(ro_cfg).unwrap();
+    assert_eq!(
+        db_ro.open_dup_scan_rows_for_test(),
+        0,
+        "read_only open must never scan segment rows for unversioned duplicates"
+    );
+    assert_all_shapes_see_only_v2(&db_ro, "read_only_no_scan");
+    drop(db_ro);
+
+    // Stage 6: large store exceeding open-time row scan cap must decode 0 rows at open, persist
+    // both markers (avoiding any startup crash loop), deduplicate on read, and do 0 scans on
+    // subsequent reopens.
+    struct CapGuard(PathBuf);
+    impl Drop for CapGuard {
+        fn drop(&mut self) {
+            trajectdb::engine::set_open_dup_scan_cap_for_test(&self.0, None);
+        }
+    }
+    trajectdb::engine::set_open_dup_scan_cap_for_test(&dir, Some(1));
+    let _cap_guard = CapGuard(dir.clone());
+    let db_capped = TrajectDb::open(test_cfg(&dir)).unwrap();
+    assert_eq!(
+        db_capped.open_dup_scan_rows_for_test(),
+        0,
+        "open above row scan cap must skip decoding rows"
+    );
+    assert!(dir.join("lww_unreconciled").exists());
+    assert!(dir.join("unversioned_dup_checked").exists());
+    assert_all_shapes_see_only_v2(&db_capped, "over_cap_conservative_dedup");
+    drop(db_capped);
+    drop(_cap_guard);
+
+    // Reopen after marker persistence performs 0 scans.
+    let db_reopen = TrajectDb::open(test_cfg(&dir)).unwrap();
+    assert_eq!(db_reopen.open_dup_scan_rows_for_test(), 0);
+    assert_all_shapes_see_only_v2(&db_reopen, "reopen_after_checked_marker");
+
+    drop(db_reopen);
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -735,7 +780,7 @@ fn test_malformed_temporal_strings_rejected_in_casts_pgwire_binds_and_inserts() 
         );
     }
 
-    // Valid PG/CH wide-range and shorthand temporal inputs must succeed.
+    // Valid PG/CH wide-range, shorthand, special-value, and ClickHouse unix-epoch inputs.
     for sql in [
         "SELECT '0001-01-01'::DATE",
         "SELECT '1500-01-01'::DATE",
@@ -745,8 +790,15 @@ fn test_malformed_temporal_strings_rejected_in_casts_pgwire_binds_and_inserts() 
         "SELECT '2024-01-15 10:00'::TIMESTAMPTZ",
         "SELECT 'infinity'::TIMESTAMPTZ",
         "SELECT 'epoch'::TIMESTAMPTZ",
+        "SELECT 'now'::TIMESTAMPTZ",
+        "SELECT 'today'::DATE",
+        "SELECT 'tomorrow'::DATE",
+        "SELECT 'yesterday'::DATE",
+        "SELECT 'allballs'::TIMESTAMPTZ",
+        "SELECT DATE 'today'",
         "SELECT '20240115'::DATE",
         "SELECT '2024-01-15 10:00:00 Europe/Paris'::TIMESTAMPTZ",
+        "SELECT '1700000000'::DateTime",
     ] {
         let pg_resp = pg_simple(&mut s, sql);
         assert_eq!(
@@ -755,6 +807,183 @@ fn test_malformed_temporal_strings_rejected_in_casts_pgwire_binds_and_inserts() 
             pg_resp.error_code, pg_resp.error_msg
         );
     }
+
+    // Midnight 24:00 rolls over to the next calendar day when cast to DATE (matches PostgreSQL).
+    assert_eq!(
+        db.query("SELECT '2024-01-15 24:00'::DATE").unwrap().rows[0][0],
+        JsonValue::String("2024-01-16".into())
+    );
+    assert_eq!(
+        db.query("SELECT DATE '2024-01-15 24:00'").unwrap().rows[0][0],
+        JsonValue::String("2024-01-16".into())
+    );
+
+    // ClickHouse unix-epoch strings work consistently across CAST, INSERT, and WHERE.
+    assert_eq!(
+        db.query("SELECT CAST('1700000000' AS DateTime)").unwrap().rows[0][0],
+        JsonValue::Int(1_700_000_000)
+    );
+    db.query("INSERT INTO mt_temp VALUES (10, '2024-01-15', '1700000000')")
+        .unwrap();
+    assert!(
+        db.query("SELECT count() FROM mt_temp WHERE ts >= '1700000000'")
+            .is_ok()
+    );
+
+    // Exact TZif-backed named timezones: non-UTC IANA zones, historical DST, EU switch hours,
+    // PG Default IST (+02:00), post-2038 POSIX TZ footer, case-insensitive lookup, and rejection
+    // of unknown zones like `Europe/Nowhere`.
+    let tz_exact_cases: &[(&str, &str)] = &[
+        (
+            "2024-01-15 10:00:00 Asia/Dubai",
+            "2024-01-15T06:00:00Z",
+        ),
+        (
+            "2024-01-15 10:00:00 asia/dubai",
+            "2024-01-15T06:00:00Z",
+        ),
+        (
+            "2024-01-15 10:00:00 America/Sao_Paulo",
+            "2024-01-15T13:00:00Z",
+        ),
+        (
+            "2024-01-15 10:00:00 Asia/Kolkata",
+            "2024-01-15T04:30:00Z",
+        ),
+        // PostgreSQL Default abbreviation IST = Israel Standard Time (+02:00).
+        (
+            "2024-01-15 10:00:00 IST",
+            "2024-01-15T08:00:00Z",
+        ),
+        // Pre-2007 US DST started in April, so March 20, 2005 was EST (-05:00), while March 20,
+        // 2024 was EDT (-04:00).
+        (
+            "2005-03-20 10:00:00 America/New_York",
+            "2005-03-20T15:00:00Z",
+        ),
+        (
+            "2024-03-20 10:00:00 America/New_York",
+            "2024-03-20T14:00:00Z",
+        ),
+        // Athens switches at 03:00 local (01:00Z), so 02:30 local on 2024-03-31 is still EET (+02:00).
+        (
+            "2024-03-31 02:30:00 Europe/Athens",
+            "2024-03-31T00:30:00Z",
+        ),
+        // London ends DST at 01:00Z; ambiguous 01:30 local resolves to GMT (+00:00).
+        (
+            "2024-10-27 01:30:00 Europe/London",
+            "2024-10-27T01:30:00Z",
+        ),
+        // Post-2038 POSIX TZ footer: Paris is in CEST (+02:00) in July 2050.
+        (
+            "2050-07-15 10:00:00 Europe/Paris",
+            "2050-07-15T08:00:00Z",
+        ),
+    ];
+    for &(input, expected_utc) in tz_exact_cases {
+        let got = db
+            .query(&format!("SELECT '{input}'::TIMESTAMPTZ"))
+            .unwrap()
+            .rows[0][0]
+            .clone();
+        let want = db
+            .query(&format!("SELECT '{expected_utc}'::TIMESTAMPTZ"))
+            .unwrap()
+            .rows[0][0]
+            .clone();
+        assert_eq!(
+            got, want,
+            "named timezone instant mismatch for '{input}' (expected '{expected_utc}')"
+        );
+    }
+    // Verify binary PGwire readback for `Asia/Dubai` matches `06:00:00Z` exactly.
+    let dubai_bin = pg_parse_bind_describe_portal(
+        &mut s,
+        "SELECT $1",
+        &[1184u32],
+        &[Some(b"2024-01-15 10:00:00 Asia/Dubai")],
+        &[1],
+        true,
+    );
+    let utc_bin = pg_parse_bind_describe_portal(
+        &mut s,
+        "SELECT $1",
+        &[1184u32],
+        &[Some(b"2024-01-15T06:00:00Z")],
+        &[1],
+        true,
+    );
+    assert_eq!(dubai_bin.error_code, None, "{:?}", dubai_bin.error_msg);
+    assert_eq!(dubai_bin.rows, utc_bin.rows, "binary Asia/Dubai must equal 06:00:00Z");
+
+    // Unknown IANA zone must be rejected with SQLSTATE 22007 (never silently treated as UTC).
+    let bad_tz = pg_simple(&mut s, "SELECT '2024-01-15 10:00:00 Europe/Nowhere'::TIMESTAMPTZ");
+    assert_eq!(
+        bad_tz.error_code.as_deref(),
+        Some("22007"),
+        "unknown IANA timezone must fail with 22007, got: {:?} {:?}",
+        bad_tz.error_code,
+        bad_tz.error_msg
+    );
+    assert!(
+        db.query("INSERT INTO mt_temp VALUES (11, '2024-01-15', '2024-01-15 10:00:00 Europe/Nowhere')")
+            .is_err(),
+        "INSERT must reject unknown IANA timezone"
+    );
+
+    // Wide-range dates/timestamps & relational DATE offset preservation on INSERT + binary readback.
+    db.query(
+        "INSERT INTO pg_temp VALUES \
+         (5, '2024-01-15T23:30:00-05:00', '2300-01-01 00:00:00+00', '1 day'), \
+         (6, '0001-01-01', '1500-01-01 00:00:00+00', '2 hours'), \
+         (7, '9999-12-31', '2300-01-01 00:00:00+00', '3 days')",
+    )
+    .unwrap();
+    let rel_bin = pg_parse_bind_describe_portal(
+        &mut s,
+        "SELECT d, ts FROM pg_temp WHERE id IN (5, 6, 7) ORDER BY id",
+        &[],
+        &[],
+        &[1, 1],
+        true,
+    );
+    assert_eq!(rel_bin.error_code, None, "{:?}", rel_bin.error_msg);
+    assert_eq!(rel_bin.rows.len(), 3);
+    let rel_pg_days = i32::from_be_bytes(
+        rel_bin.rows[0][0].as_ref().unwrap().as_slice().try_into().unwrap(),
+    );
+    assert_eq!(
+        rel_pg_days, 8780,
+        "relational DATE column binary readback must preserve local date 2024-01-15"
+    );
+
+    // Legacy level-1 stored row (with trailing non-ISO text) still encodes cleanly in binary format.
+    {
+        let _l1 = trajectdb::cluster::apply_level::ApplyLevelScope::enter(1);
+        db.query(
+            "INSERT INTO pg_temp VALUES \
+             (8, '2024-01-15 legacy-suffix', '2024-01-15 10:00:00 legacy-suffix', '1 day')",
+        )
+        .unwrap();
+    }
+    let legacy_bin = pg_parse_bind_describe_portal(
+        &mut s,
+        "SELECT d, ts FROM pg_temp WHERE id = 8",
+        &[],
+        &[],
+        &[1, 1],
+        true,
+    );
+    assert_eq!(
+        legacy_bin.error_code, None,
+        "binary readback of legacy level-1 stored row must succeed: {:?}",
+        legacy_bin.error_msg
+    );
+    let legacy_days = i32::from_be_bytes(
+        legacy_bin.rows[0][0].as_ref().unwrap().as_slice().try_into().unwrap(),
+    );
+    assert_eq!(legacy_days, 8780);
 
     // Binary DATE bind must preserve local calendar day without UTC shift.
     let date_tz = pg_parse_bind_describe_portal(

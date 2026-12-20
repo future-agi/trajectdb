@@ -607,13 +607,37 @@ pub fn scrub_directory_with_keyring_cancellable(
         }
     }
 
-    // 3b. Verify every content-addressed chunk and DAG node referenced by local .tseg segments
-    //     exists in intact local packfiles / dag_nodes.log.
+    // 3b. Verify every content-addressed chunk and DAG node referenced by live local .tseg
+    //     segments (listed in segments/MANIFEST when present) exists in intact local packfiles /
+    //     dag_nodes.log.
     if is_cancelled() {
         return (rep, true);
     }
+    let live_local_segs: Vec<PathBuf> = match fs::read_to_string(data_dir.join("segments/MANIFEST"))
+    {
+        Ok(manifest) => {
+            let live_names: HashSet<&str> = manifest
+                .lines()
+                .filter_map(|line| line.trim().strip_prefix("seg="))
+                .collect();
+            if live_names.is_empty() {
+                Vec::new()
+            } else {
+                valid_local_segs
+                    .iter()
+                    .filter(|p| {
+                        p.file_name()
+                            .and_then(|n| n.to_str())
+                            .is_some_and(|n| live_names.contains(n))
+                    })
+                    .cloned()
+                    .collect()
+            }
+        }
+        Err(_) => valid_local_segs.clone(),
+    };
     scrub_span_chunk_references(
-        &valid_local_segs,
+        &live_local_segs,
         &chunk_locs,
         &dag_nodes,
         key_ring.as_ref(),

@@ -9655,10 +9655,19 @@ impl ColumnarStore {
                     .iter()
                     .map(|s| s.zonemap.segment_id)
                     .collect();
-                let compacted = if self.pending_cold.is_empty() {
-                    cat.retain_segments(&live_ids)?
+                let compact_res = if self.pending_cold.is_empty() {
+                    cat.retain_segments(&live_ids)
                 } else {
-                    cat.compact_if_dead()?
+                    cat.compact_if_dead()
+                };
+                let compacted = match compact_res {
+                    Ok(c) => c,
+                    Err(e) => {
+                        eprintln!(
+                            "[WARN] catalog.zidx compaction failed after segment rewrite: {e}"
+                        );
+                        false
+                    }
                 };
                 if !compacted {
                     let _ = cat.sync();

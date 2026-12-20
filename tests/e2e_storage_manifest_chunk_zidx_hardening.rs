@@ -566,16 +566,37 @@ fn test_truncated_manifests_fail_closed_and_preserve_segments() {
     let _ = fs::remove_dir_all(&dir);
 }
 
-/// 7. `catalog.zidx` compaction failures must NEVER fail `TrajectDb::open`, must NEVER reuse a
-///    live merged segment ID, and TDE open must remove any legacy plaintext `catalog.zidx`.
+/// 7. `catalog.zidx` compaction failures must NEVER fail `TrajectDb::open`, hot compaction, or
+///    segment rewrites, must NEVER reuse a live merged segment ID, and TDE open must remove any
+///    legacy plaintext `catalog.zidx`.
 #[test]
 fn test_catalog_zidx_compact_failure_and_tde_legacy_cleanup() {
+    use std::sync::atomic::Ordering;
+
     let dir = make_temp_dir("zidx_fault_and_tde");
     let tid1 = TraceId::new_random();
     let tid2 = TraceId::new_random();
     let tid3 = TraceId::new_random();
     let zidx_path = dir.join("segments").join("catalog.zidx");
 
+    let fault_hits = trajectdb::storage::disk_index::set_catalog_compact_fail_for_test_path(
+        &zidx_path,
+        true,
+    )
+    .expect("fault hook must return hit counter");
+
+    // Scope guard so the per-path fault hook is always disarmed even on assertion panic.
+    struct DisarmGuard(PathBuf);
+    impl Drop for DisarmGuard {
+        fn drop(&mut self) {
+            trajectdb::storage::disk_index::set_catalog_compact_fail_for_test_path(&self.0, false);
+        }
+    }
+    let _disarm = DisarmGuard(zidx_path.clone());
+
+    let merged_seg_path = dir.join("segments").join("seg_00000003.tseg");
+    let saved_merged_bytes: Vec<u8>;
+    let saved_zidx: Vec<u8>;
     {
         let db = TrajectDb::open(test_cfg(&dir)).unwrap();
         db.ingest_span(make_span(
@@ -600,29 +621,62 @@ fn test_catalog_zidx_compact_failure_and_tde_legacy_cleanup() {
         ))
         .unwrap();
         db.flush().unwrap();
+
+        // Compact WHILE fault is armed: hot compaction commits seg_00000003, advances
+        // next_segment_id to 4, appends REMOVE records to catalog.zidx, and hits the fault
+        // without failing or leaving next_segment_id stale.
+        let hits_before_merge = fault_hits.load(Ordering::Relaxed);
         db.compact().unwrap();
+        assert!(
+            fault_hits.load(Ordering::Relaxed) > hits_before_merge,
+            "hot compaction must have exercised the catalog.zidx compact fault"
+        );
+        saved_merged_bytes = fs::read(&merged_seg_path).unwrap();
+
+        // Subsequent ingest + flush must allocate seg_00000004 and leave seg_00000003 intact.
+        db.ingest_span(make_span(
+            tid3,
+            SpanId::new_random(),
+            "u_z3",
+            "gpt-4o",
+            "t3",
+            "after fault merge",
+            BTreeMap::new(),
+        ))
+        .unwrap();
+        db.flush().unwrap();
+        assert_eq!(
+            fs::read(&merged_seg_path).unwrap(),
+            saved_merged_bytes,
+            "live merged segment seg_00000003.tseg must not be overwritten after faulted merge"
+        );
+
+        // Rewrite path (`DELETE USER`) while fault is armed must also succeed without Err and
+        // leave dead/REMOVE records pending in catalog.zidx for the reopen check below.
+        let hits_before_rewrite = fault_hits.load(Ordering::Relaxed);
+        db.query("DELETE USER 'u_z1'").unwrap();
+        assert!(
+            fault_hits.load(Ordering::Relaxed) > hits_before_rewrite,
+            "segment rewrite path must have exercised the catalog.zidx compact fault"
+        );
+        saved_zidx = fs::read(&zidx_path).unwrap();
     }
 
-    // Armed fault on open must not prevent store startup.
-    let saved_zidx = fs::read(&zidx_path).unwrap();
-    trajectdb::storage::disk_index::set_catalog_compact_fail_for_test(true);
-    let db = TrajectDb::open(test_cfg(&dir)).expect("open must succeed when catalog.zidx compact fails");
-    db.ingest_span(make_span(
-        tid3,
-        SpanId::new_random(),
-        "u_z3",
-        "gpt-4o",
-        "t3",
-        "after fault open",
-        BTreeMap::new(),
-    ))
-    .unwrap();
-    db.flush().unwrap();
-    db.compact().unwrap();
-    trajectdb::storage::disk_index::set_catalog_compact_fail_for_test(false);
-    assert_eq!(db.get_trace_spans_hydrated(&tid1).unwrap().len(), 1);
+    // Reopen WHILE dead/REMOVE records are present in catalog.zidx AND fault is still armed:
+    // TrajectDb::open MUST invoke compact(), hit the fault, log it, and still open cleanly!
+    let hits_before_open = fault_hits.load(Ordering::Relaxed);
+    let db = TrajectDb::open(test_cfg(&dir))
+        .expect("open must succeed even when catalog.zidx compaction fails on dead records");
+    assert!(
+        fault_hits.load(Ordering::Relaxed) > hits_before_open,
+        "TrajectDb::open must have actually attempted catalog.zidx compaction on dead records"
+    );
+    drop(_disarm);
+
+    assert_eq!(db.get_trace_spans_hydrated(&tid1).unwrap().len(), 0);
     assert_eq!(db.get_trace_spans_hydrated(&tid2).unwrap().len(), 1);
     assert_eq!(db.get_trace_spans_hydrated(&tid3).unwrap().len(), 1);
+    db.compact().unwrap();
     drop(db);
 
     // Simulate a legacy plaintext catalog.zidx left behind on a TDE store: opening with a key
@@ -667,10 +721,10 @@ fn test_readyz_chunk_check_skips_already_verified_segments_on_writes() {
     }
 
     // Warm the cache with the first /readyz call.
-    trajectdb::engine::reset_readyz_row_groups_decoded();
+    db.reset_readyz_row_groups_decoded();
     let r0 = handle_request(&db, &http_get("/readyz"));
     assert_eq!(r0.status, 200);
-    assert!(trajectdb::engine::readyz_row_groups_decoded() >= 3);
+    assert!(db.readyz_row_groups_decoded() >= 3);
 
     // Ingest 1 new span (bumps data_generation and appends to packfile).
     db.ingest_span(make_span(
@@ -684,7 +738,7 @@ fn test_readyz_chunk_check_skips_already_verified_segments_on_writes() {
     ))
     .unwrap();
 
-    trajectdb::engine::reset_readyz_row_groups_decoded();
+    db.reset_readyz_row_groups_decoded();
     for _ in 0..3 {
         let r = handle_request(&db, &http_get("/readyz"));
         assert_eq!(r.status, 200);
@@ -699,7 +753,7 @@ fn test_readyz_chunk_check_skips_already_verified_segments_on_writes() {
         assert_eq!(h.join().unwrap(), 200);
     }
     assert_eq!(
-        trajectdb::engine::readyz_row_groups_decoded(),
+        db.readyz_row_groups_decoded(),
         0,
         "/readyz must not re-decode already-verified immutable segments after a write"
     );
