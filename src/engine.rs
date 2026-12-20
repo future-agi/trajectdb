@@ -35009,7 +35009,7 @@ impl ShreddedKeyRecord {
 /// Builds before this one reused the short id for a colliding trace. While a replicated log
 /// entry is applied the short id is kept as before, so replicas on old and new builds store the
 /// same id for a committed promotion; the collision rule applies to local promotions only.
-fn promoted_trace_item_id(tid: &TraceId, taken: &mut HashSet<String>) -> String {
+pub(crate) fn promoted_trace_item_id(tid: &TraceId, taken: &mut HashSet<String>) -> String {
     let hex = tid.to_hex();
     let mut item_id = format!("trace_{}", &hex[..12]);
     let replicated = crate::engine::in_replicated_apply()
