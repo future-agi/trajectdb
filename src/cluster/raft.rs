@@ -23,6 +23,8 @@ use crate::error::{DbError, Result};
 const RAFT_SNAP_MAGIC_PLAIN: &[u8; 4] = b"TSNP";
 const RAFT_SNAP_MAGIC_ENC: &[u8; 4] = b"TSNE";
 pub(crate) const RAFT_SNAP_MANIFEST_CHUNK_IDX: u32 = u32::MAX;
+pub(crate) const RAFT_TDE_MARKER_FILE: &str = "raft_tde.marker";
+pub(crate) const RAFT_TDE_MIGRATING_MARKER_FILE: &str = "raft_tde_migrating.marker";
 
 /// Maximum valid Raft term (`i64::MAX - 1`), ensuring `term` fits losslessly in signed 64-bit
 /// JSON integers and never exhausts the term space or overflows to `2^63` on `current_term + 1`.
@@ -1263,7 +1265,70 @@ impl RaftNode {
         Ok(())
     }
 
+    /// Inspect `raft_snapshot.bin` and `raft_log.bin` under `dir`, returning
+    /// `(has_any_raft_file, has_any_encrypted_file)` without mutating disk.
+    pub(crate) fn inspect_persisted_encryption(dir: &Path) -> Result<(bool, bool)> {
+        let mut has_any = false;
+        let mut has_enc = false;
+        let snap_path = dir.join("raft_snapshot.bin");
+        if snap_path.exists() {
+            let raw = fs::read(&snap_path)?;
+            if !raw.is_empty() {
+                has_any = true;
+                if (raw.len() >= 4 && &raw[0..4] == RAFT_SNAP_MAGIC_ENC)
+                    || (raw.len() >= 28 && is_aead_envelope(&raw[24..raw.len() - 4]))
+                {
+                    has_enc = true;
+                }
+            }
+        }
+        let log_path = dir.join("raft_log.bin");
+        if log_path.exists() {
+            let data = fs::read(&log_path)?;
+            if !data.is_empty() {
+                has_any = true;
+                let mut pos = 0usize;
+                while pos + 8 <= data.len() {
+                    let rlen = u32::from_le_bytes(data[pos..pos + 4].try_into().unwrap()) as usize;
+                    let frame_end = pos.saturating_add(8).saturating_add(rlen);
+                    if frame_end > data.len() {
+                        break;
+                    }
+                    let rec = &data[pos + 8..frame_end];
+                    if rec.len() >= 20 && is_aead_envelope(&rec[20..]) {
+                        has_enc = true;
+                        break;
+                    }
+                    pos = frame_end;
+                }
+            }
+        }
+        Ok((has_any, has_enc))
+    }
+
+    /// Atomically rewrite persisted `raft_snapshot.bin` and `raft_log.bin` encrypted with
+    /// `key_ring` (used during one-time legacy plaintext-to-KMS shard upgrade migration).
+    pub(crate) fn migrate_plaintext_to_key_ring(&mut self, key_ring: KeyRing) -> Result<()> {
+        self.key_ring = Some(key_ring);
+        let Some(dir) = self.persist_dir.clone() else {
+            return Ok(());
+        };
+        if self.snapshot_index > 0 || dir.join("raft_snapshot.bin").exists() {
+            self.persist_snapshot_parts(
+                self.snapshot_index,
+                self.snapshot_term,
+                &self.snapshot_data,
+            )?;
+        }
+        if !self.log.is_empty() || dir.join("raft_log.bin").exists() {
+            self.persist_log_slice(&self.log)?;
+        }
+        Ok(())
+    }
+
     fn load_persisted(&mut self, dir: &Path) -> Result<()> {
+        let allow_mixed_tde_migration = dir.join(RAFT_TDE_MIGRATING_MARKER_FILE).exists()
+            && !dir.join(RAFT_TDE_MARKER_FILE).exists();
         let meta = dir.join("raft_meta.state");
         if meta.exists() {
             let text = fs::read_to_string(&meta)?;
@@ -1325,7 +1390,7 @@ impl RaftNode {
                 })?;
                 let aad = raft_snapshot_aad(self.shard_id, snap_idx, RAFT_SNAP_MANIFEST_CHUNK_IDX);
                 kr.decrypt(&aad, stored_data)?
-            } else if self.active_key_ring().is_some() {
+            } else if self.active_key_ring().is_some() && !allow_mixed_tde_migration {
                 return Err(DbError::Corruption(
                     "plaintext raft_snapshot.bin rejected while KMS KeyRing is configured".into(),
                 ));
@@ -1401,7 +1466,7 @@ impl RaftNode {
                     })?;
                     let aad = raft_log_aad(self.node_id, self.shard_id, term, index);
                     kr.decrypt(&aad, raw_cmd)?
-                } else if self.active_key_ring().is_some() {
+                } else if self.active_key_ring().is_some() && !allow_mixed_tde_migration {
                     return Err(DbError::Corruption(format!(
                         "plaintext raft_log.bin entry index {index} rejected while KMS KeyRing is configured"
                     )));

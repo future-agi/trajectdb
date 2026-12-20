@@ -13,7 +13,7 @@ mod oidc_settings;
 mod pitr_backup_base;
 mod span_delete;
 mod tde_upgrade;
-use merkle_purge::MerklePurgeTarget;
+use merkle_purge::{MerklePurgeTarget, PurgeKeyFilter};
 use span_delete::{
     delete_user_selector, log_span_delete, span_row_id, SpanDelete, SpanDeletePlan,
     TapeSpanDelete, DELETE_ALL, DELETE_ROWS, DELETE_ROWS_RETENTION, DELETE_TRACE,
@@ -4832,7 +4832,7 @@ impl TrajectDb {
                         &media_acl,
                         ver,
                         Some((&media_puts, entry.lsn)),
-                        None,
+                        PurgeKeyFilter::All,
                     )?;
                     // Replaying an older purge against segments flushed after the purge
                     // would wrongly wipe post-purge spans.
@@ -4881,6 +4881,18 @@ impl TrajectDb {
                             columnar.verify_pending_legacy_segments_before_replay()?;
                         }
                         tape_purges_dirty |= columnar.note_tape_trace_purge(tid, entry.lsn);
+                        let replay_only_keys: Option<HashSet<String>> = if purge.floor == Some(0) {
+                            purge
+                                .keys
+                                .as_ref()
+                                .map(|ks| ks.iter().map(|(k, _)| k.clone()).collect())
+                        } else {
+                            None
+                        };
+                        let key_filter = match replay_only_keys.as_ref() {
+                            Some(allowed) => PurgeKeyFilter::OnlyKeys(allowed),
+                            None => PurgeKeyFilter::All,
+                        };
                         MerklePurgeTarget::Trace(tid).replay(
                             (entry.lsn > flushed_lsn).then_some((&columnar, span_memtable.as_slice())),
                             &mut eval_lsm,
@@ -4888,7 +4900,7 @@ impl TrajectDb {
                             &media_acl,
                             ver,
                             Some((&media_puts, entry.lsn)),
-                            None,
+                            key_filter,
                         )?;
                         if entry.lsn > flushed_lsn {
                             replayed_ivf_excluded_traces.insert(tid);
@@ -8832,6 +8844,15 @@ impl TrajectDb {
             .ok()
             .and_then(|db| db.config.resolved_key_ring())
             .is_some_and(|kr| kr.has_master_key())
+    }
+
+    /// Return a clone of the active master `KeyRing` when database encryption-at-rest is enabled.
+    pub fn active_key_ring(&self) -> Option<KeyRing> {
+        self.inner
+            .read()
+            .ok()
+            .and_then(|db| db.config.resolved_key_ring())
+            .filter(|kr| kr.has_master_key())
     }
 
     /// Return the active master `KeyRing` required for durable named KMS encryption keys.
@@ -17057,12 +17078,26 @@ impl TrajectDb {
 
     /// During snapshot reconciliation a missing span does not imply deletion of
     /// every linked overlay. Never log tombstones for keys still on the leader.
+    #[cfg(test)]
     pub(crate) fn purge_trace_except(
         &self,
         trace_id: &TraceId,
         snapshot_keys: Option<&HashSet<String>>,
     ) -> Result<JsonValue> {
-        self.purge_trace_except_with_ctx(trace_id, snapshot_keys, None)
+        self.purge_trace_except_with_ctx(trace_id, snapshot_keys, None, None)
+    }
+
+    /// Shard-scoped counterpart of trace reconciliation purge for Multi-Raft snapshot install:
+    /// never tombstones a trace-linked keyed entry owned exclusively by another shard group
+    /// sharing this database (for example a memory routed by `user_id` to group 0 that references
+    /// a trace owned by group 1).
+    pub(crate) fn purge_trace_for_shard_snapshot(
+        &self,
+        shard_id: u32,
+        trace_id: &TraceId,
+        snapshot_keys: &HashSet<String>,
+    ) -> Result<JsonValue> {
+        self.purge_trace_except_with_ctx(trace_id, Some(snapshot_keys), Some(shard_id), None)
     }
 
     pub(crate) fn purge_trace_with_ctx(
@@ -17073,7 +17108,7 @@ impl TrajectDb {
         let labels = audit::AuditLabels::current(None, None);
         let result = self
             .require_audit_intent(None, "trace.purge")
-            .and_then(|()| self.purge_trace_except_with_ctx(trace_id, None, qctx));
+            .and_then(|()| self.purge_trace_except_with_ctx(trace_id, None, None, qctx));
         let action = if in_replicated_apply() {
             "trace.purge.apply"
         } else {
@@ -17087,6 +17122,7 @@ impl TrajectDb {
         &self,
         trace_id: &TraceId,
         snapshot_keys: Option<&HashSet<String>>,
+        snapshot_shard_id: Option<u32>,
         qctx: Option<&crate::query::executor::QueryExecutionContext>,
     ) -> Result<JsonValue> {
         self.ensure_writable()?;
@@ -17131,6 +17167,11 @@ impl TrajectDb {
         if let Some(keep) = snapshot_keys {
             keys.retain(|(key, _)| !keep.contains(key));
         }
+        if let Some(sid) = snapshot_shard_id
+            && db.eval_lsm.is_shared_raft_store()
+        {
+            keys.retain(|(key, _)| db.eval_lsm.is_key_reconcilable_by_shard(sid, key));
+        }
         let scores_changed = self.stateless_s3.is_some()
             && keys.iter().any(|(key, _)| key.starts_with(crate::storage::eval_lsm::SCORE_NS_PREFIX));
         let wal_payload = encode_gdpr_wal_payload(ver, &hex, &keys)?;
@@ -17149,11 +17190,18 @@ impl TrajectDb {
             &tset,
             db.config.resolved_key_ring().as_ref(),
         )?;
+        let key_filter = match snapshot_keys {
+            Some(keep_keys) => PurgeKeyFilter::Snapshot {
+                keep_keys,
+                shard_id: snapshot_shard_id,
+            },
+            None => PurgeKeyFilter::All,
+        };
         let mut lsm_deleted = self.purge_payloads_except(
             &mut db,
             MerklePurgeTarget::Trace(*trace_id),
             ver,
-            snapshot_keys,
+            key_filter,
         )?;
         let mem_removed = db
             .span_memtable
@@ -20930,7 +20978,7 @@ impl TrajectDb {
     }
 
     /// Whether this node has cold segments whose cold object store is not attached yet. A trace
-    /// purge refuses meanwhile ([`Self::purge_trace_except`]).
+    /// purge refuses meanwhile ([`Self::purge_trace_for_shard_snapshot`]).
     pub(crate) fn has_pending_cold_segments(&self) -> Result<bool> {
         let db = self
             .inner
@@ -26001,12 +26049,169 @@ impl TrajectDb {
     {
         crate::storage::eval_lsm::EvalLsmStore::stream_keyed_snapshot_namespaces(
             target_chunk_bytes,
+            false,
             |ns, start_after| {
                 let db = self
                     .inner
                     .read()
                     .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-                db.eval_lsm.scan_keyed_snapshot_namespace_page(
+                db.eval_lsm.scan_keyed_snapshot_namespace_page_for_shard(
+                    None,
+                    ns,
+                    start_after,
+                    crate::storage::eval_lsm::KEYED_SNAPSHOT_PAGE_KEYS,
+                    crate::storage::eval_lsm::KEYED_SNAPSHOT_PAGE_SOURCE_BYTES,
+                )
+            },
+            emit,
+        )
+    }
+
+    pub(crate) fn register_raft_shard_keys(
+        &self,
+        shard_id: u32,
+        owned_keys: &HashSet<String>,
+        shared_db: bool,
+    ) -> Result<()> {
+        let mut db = self
+            .inner
+            .write()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        db.eval_lsm
+            .register_raft_shard(shard_id, owned_keys, shared_db)
+    }
+
+    /// Pre-register all Multi-Raft shard group IDs configured to share this `TrajectDb` before
+    /// any group opens or serves RPCs, so shared-store snapshot isolation does not depend on
+    /// shard attach order.
+    pub fn pre_register_multi_raft_shards(&self, shard_ids: &[u32]) -> Result<()> {
+        let mut db = self
+            .inner
+            .write()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        db.eval_lsm.pre_register_raft_shards(shard_ids)
+    }
+
+    /// Explicitly mark whether this `TrajectDb` is shared across multiple Multi-Raft shard groups.
+    pub fn set_shared_multi_raft_store(&self, shared: bool) -> Result<()> {
+        let mut db = self
+            .inner
+            .write()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        db.eval_lsm.set_shared_raft_store(shared)
+    }
+
+    pub(crate) fn unregister_raft_shard(&self, shard_id: u32) -> Result<()> {
+        let mut db = self
+            .inner
+            .write()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        db.eval_lsm.unregister_raft_shard(shard_id)
+    }
+
+    pub(crate) fn rollback_raft_shard_keys(&self, shard_id: u32, keys: &[String]) {
+        if keys.is_empty() {
+            return;
+        }
+        if let Ok(mut db) = self.inner.write() {
+            db.eval_lsm.rollback_raft_shard_keys(shard_id, keys);
+        }
+    }
+
+    pub(crate) fn config_data_dir(&self) -> Result<PathBuf> {
+        let db = self
+            .inner
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        Ok(db.config.data_dir.clone())
+    }
+
+    pub(crate) fn eval_lsm_next_sst_id(&self) -> Result<u64> {
+        let db = self
+            .inner
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        Ok(db.eval_lsm.next_sst_id())
+    }
+
+    /// Scan `candidate_keys` in bounded batches under short-lived read locks (never holding the
+    /// global DB write lock) to identify keys that are absent or tombstoned and safe to prune.
+    pub(crate) fn find_prunable_raft_shard_keys(
+        &self,
+        candidate_keys: &[String],
+        prune_tombstones: bool,
+    ) -> Result<Vec<String>> {
+        let mut prunable = Vec::new();
+        for batch in candidate_keys.chunks(256) {
+            let db = self
+                .inner
+                .read()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            let found = db
+                .eval_lsm
+                .find_prunable_raft_shard_keys(batch, prune_tombstones)?;
+            prunable.extend(found);
+        }
+        Ok(prunable)
+    }
+
+    /// Pure in-memory removal of already-identified pruned keys from `shard_ownership`.
+    pub(crate) fn remove_raft_shard_keys(&self, shard_id: u32, keys: &[String]) -> Result<()> {
+        if keys.is_empty() {
+            return Ok(());
+        }
+        let mut db = self
+            .inner
+            .write()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        db.eval_lsm.remove_raft_shard_keys(shard_id, keys);
+        Ok(())
+    }
+
+    pub(crate) fn replace_raft_shard_keys(
+        &self,
+        shard_id: u32,
+        owned_keys: &HashSet<String>,
+    ) -> Result<()> {
+        let mut db = self
+            .inner
+            .write()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        db.eval_lsm.replace_raft_shard_keys(shard_id, owned_keys);
+        Ok(())
+    }
+
+    pub(crate) fn is_shared_raft_store(&self) -> Result<bool> {
+        let db = self
+            .inner
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        Ok(db.eval_lsm.is_shared_raft_store())
+    }
+
+    /// Shard-scoped counterpart of [`Self::stream_keyed_tables_chunks`]: omits keyed rows owned
+    /// exclusively by other Multi-Raft shard groups sharing this database, and records per-row
+    /// shard ownership in the chunk trailer when multiple shard groups are attached.
+    pub(crate) fn stream_keyed_tables_chunks_for_shard<F>(
+        &self,
+        shard_id: u32,
+        target_chunk_bytes: usize,
+        emit: F,
+    ) -> Result<usize>
+    where
+        F: FnMut(String) -> Result<()>,
+    {
+        let include_shard_owned = self.is_shared_raft_store()?;
+        crate::storage::eval_lsm::EvalLsmStore::stream_keyed_snapshot_namespaces(
+            target_chunk_bytes,
+            include_shard_owned,
+            |ns, start_after| {
+                let db = self
+                    .inner
+                    .read()
+                    .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                db.eval_lsm.scan_keyed_snapshot_namespace_page_for_shard(
+                    Some(shard_id),
                     ns,
                     start_after,
                     crate::storage::eval_lsm::KEYED_SNAPSHOT_PAGE_KEYS,
@@ -26019,10 +26224,25 @@ impl TrajectDb {
 
     /// Idempotently import `eval_lsm` keyed tables from a Multi-Raft snapshot (`TRA-15`).
     pub fn import_keyed_tables_json(&self, raw: &str) -> Result<()> {
-        self.import_snapshot_keys(raw, None)
+        self.import_snapshot_keys_inner(None, raw, None)?;
+        Ok(())
     }
 
-    pub(crate) fn import_snapshot_keys(&self, raw: &str, seen: Option<&mut HashSet<String>>) -> Result<()> {
+    pub(crate) fn import_snapshot_keys_for_shard(
+        &self,
+        shard_id: u32,
+        raw: &str,
+        seen: Option<&mut HashSet<String>>,
+    ) -> Result<crate::storage::eval_lsm::KeyedSnapshotImportOutcome> {
+        self.import_snapshot_keys_inner(Some(shard_id), raw, seen)
+    }
+
+    fn import_snapshot_keys_inner(
+        &self,
+        shard_id: Option<u32>,
+        raw: &str,
+        seen: Option<&mut HashSet<String>>,
+    ) -> Result<crate::storage::eval_lsm::KeyedSnapshotImportOutcome> {
         let mut db = self
             .inner
             .write()
@@ -26033,11 +26253,11 @@ impl TrajectDb {
             .write()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?
             .valid = false;
-        db.eval_lsm.import_snapshot_keys(raw, seen)?;
+        let outcome = db.eval_lsm.import_snapshot_keys_for_shard(raw, shard_id, seen)?;
         db.merkle.invalidate_visibility();
         db.data_generation.fetch_add(1, Ordering::Release);
         self.rebuild_auth_cache_locked(&db);
-        Ok(())
+        Ok(outcome)
     }
 
     /// Concurrent-safe paginated hydrated span export isolated under `export_key`.

@@ -41,9 +41,9 @@ use crate::cluster::apply_results::{
 };
 use crate::cluster::raft::{
     encode_lossless_u64_json, estimate_append_entry_encoded_bytes, raft_snapshot_aad,
-    AppendEntriesReq, AppendEntriesResp,
-    InstallSnapshotReq, InstallSnapshotResp, RaftLogEntry, RaftNode, RaftRole, RequestVoteReq,
-    RequestVoteResp, APPEND_ENTRIES_ENVELOPE_OVERHEAD_BYTES, MAX_APPEND_ENTRIES_ENCODED_BYTES,
+    AppendEntriesReq, AppendEntriesResp, InstallSnapshotReq, InstallSnapshotResp, RaftLogEntry,
+    RaftNode, RaftRole, RequestVoteReq, RequestVoteResp, APPEND_ENTRIES_ENVELOPE_OVERHEAD_BYTES,
+    MAX_APPEND_ENTRIES_ENCODED_BYTES, RAFT_TDE_MARKER_FILE, RAFT_TDE_MIGRATING_MARKER_FILE,
 };
 use crate::codec::base64::{base64_decode, base64_encode};
 use crate::codec::json::{self, JsonValue};
@@ -93,9 +93,15 @@ const SNAPSHOT_STREAM_CHUNK_TAG: &str = "trajectdb_multi_raft_snap_stream_chunk_
 /// and answers `success:false` without staging the chunk, so it can never install a snapshot
 /// whose MV or dictionary state it could not read.
 const SNAPSHOT_STREAM_CHUNK_V3_TAG: &str = "trajectdb_multi_raft_snap_stream_chunk_v3";
-/// `snapshot_format_version` of a chunk that carries a [`SnapshotCatalogPart`], and the highest
-/// version this build reads. A chunk that declares a higher version is refused with an error.
+/// `snapshot_format_version` of a chunk that carries a [`SnapshotCatalogPart`].
 const SNAPSHOT_STREAM_FORMAT_VERSION_PARTS: u32 = 3;
+/// `snapshot_format_version` of a shared-database shard-scoped keyed snapshot chunk. Older builds
+/// that read only up to format 3 refuse this version instead of installing a scoped snapshot and
+/// purging another shard's trace-linked overlays during rollback.
+const SNAPSHOT_STREAM_FORMAT_VERSION_SCOPED_KEYED: u32 = 4;
+/// Highest streamed snapshot format version this build reads.
+const MAX_READABLE_SNAPSHOT_STREAM_FORMAT_VERSION: u32 =
+    SNAPSHOT_STREAM_FORMAT_VERSION_SCOPED_KEYED;
 /// Capability a replica lists next to its `supported_ops` in Raft RPC replies when it installs
 /// stream snapshots whose MV catalog and dictionaries travel as bounded parts. A leader sends
 /// those parts only to a peer that listed it; a peer that is sent a snapshot without having
@@ -103,8 +109,16 @@ const SNAPSHOT_STREAM_FORMAT_VERSION_PARTS: u32 = 3;
 /// or that does not list `SNAPSHOT_FORMAT_V3_CAPABILITY`, is sent no snapshot at all
 /// (`snapshot_send_hold_reason`).
 pub const SNAPSHOT_STREAM_V3_CAPABILITY: &str = "snapshot_stream_v3";
+/// Capability a replica advertises in `supported_ops` when it installs shard-scoped keyed
+/// snapshots (filtering out other shards' keyed rows and protecting cross-group trace-linked
+/// overlays during snapshot trace reconciliation). A leader on a shared database sends filtered
+/// keyed chunks with per-row ownership flags only to peers that advertise this capability; any
+/// other peer receives the unfiltered version-3 keyed export.
+pub const SNAPSHOT_SCOPED_KEYED_CAPABILITY: &str = "snapshot_scoped_keyed";
 /// Target JSON size of one MV or dictionary state part in a stream snapshot.
 const SNAPSHOT_STREAM_CATALOG_PART_RAW_BYTES: usize = 1024 * 1024;
+/// Target JSON size of one keyed-table chunk in a stream snapshot.
+const SNAPSHOT_STREAM_KEYED_CHUNK_RAW_BYTES: usize = 1024 * 1024;
 /// How long a leader waits before it offers a snapshot again to a peer that must be upgraded
 /// to receive it, or that refused a chunk of it.
 const SNAPSHOT_UPGRADE_REQUIRED_RETRY: Duration = Duration::from_secs(60);
@@ -353,6 +367,8 @@ std::thread_local! {
         const { std::cell::Cell::new(false) };
     static CURRENT_RAFT_APPLY_STRICT_WRITE_VALUES: std::cell::Cell<bool> =
         const { std::cell::Cell::new(false) };
+    static CURRENT_RAFT_APPLY_TOUCHED_KEYED: std::cell::RefCell<Option<Vec<(String, bool)>>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 /// Return the leader-chosen compaction cutoff (Unix nanoseconds) of the `execute_ddl_at` or
@@ -539,6 +555,17 @@ pub(crate) fn current_raft_apply_entry() -> Option<(u32, u64)> {
     CURRENT_RAFT_APPLY_ENTRY.with(|c| c.get())
 }
 
+/// Record a composite `EvalLsmStore` key (`"<ns>:<key>"`) mutated during the current Raft apply
+/// entry on this thread so `ShardRaftGroup` persists shard ownership alongside `owned_traces`
+/// (and can roll back newly recorded in-memory ownership if apply fails).
+pub(crate) fn record_raft_apply_keyed_mutation(composite_key: &str, newly_owned: bool) {
+    CURRENT_RAFT_APPLY_TOUCHED_KEYED.with(|slot| {
+        if let Some(ref mut keys) = *slot.borrow_mut() {
+            keys.push((composite_key.to_string(), newly_owned));
+        }
+    });
+}
+
 /// Record whether the current Multi-Raft dataset payload carries the upgraded leader's strict
 /// version-conflict marker (`_tdb_raft_strict_version: true`).
 pub(crate) fn set_current_raft_apply_strict_dataset(strict: bool) {
@@ -698,10 +725,17 @@ struct ScopedRaftApplyEntry {
     prev_strict_dataset: bool,
     prev_compaction_cutoff: Option<u64>,
     prev_strict_write_values: bool,
+    prev_touched_keyed: Option<Vec<(String, bool)>>,
 }
 
 impl ScopedRaftApplyEntry {
+    #[cfg(test)]
+    #[allow(dead_code)]
     fn enter(shard_id: u32, raft_index: u64) -> Self {
+        Self::enter_with_key_tracking(shard_id, raft_index, true)
+    }
+
+    fn enter_with_key_tracking(shard_id: u32, raft_index: u64, track_keys: bool) -> Self {
         let prev_entry = CURRENT_RAFT_APPLY_ENTRY.with(|c| c.replace(Some((shard_id, raft_index))));
         let prev_step = CURRENT_RAFT_APPLY_STEP.with(|s| s.replace(0));
         let prev_stmt_index = CURRENT_RAFT_APPLY_STMT_INDEX.with(|s| s.replace(0));
@@ -711,6 +745,8 @@ impl ScopedRaftApplyEntry {
         let prev_compaction_cutoff = CURRENT_RAFT_APPLY_COMPACTION_CUTOFF.with(|c| c.replace(None));
         let prev_strict_write_values =
             CURRENT_RAFT_APPLY_STRICT_WRITE_VALUES.with(|d| d.replace(false));
+        let prev_touched_keyed = CURRENT_RAFT_APPLY_TOUCHED_KEYED
+            .with(|c| c.replace(track_keys.then(Vec::new)));
         Self {
             prev_entry,
             prev_step,
@@ -720,6 +756,7 @@ impl ScopedRaftApplyEntry {
             prev_strict_dataset,
             prev_compaction_cutoff,
             prev_strict_write_values,
+            prev_touched_keyed,
         }
     }
 
@@ -727,6 +764,24 @@ impl ScopedRaftApplyEntry {
     /// `apply_local_http_write_at`) carrying the leader's `cutoff_ns`. Cleared on drop.
     fn set_compaction_cutoff(&self, cutoff_ns: Option<u64>) {
         CURRENT_RAFT_APPLY_COMPACTION_CUTOFF.with(|c| c.set(cutoff_ns));
+    }
+
+    fn take_touched_keyed(&self) -> (Vec<String>, Vec<String>) {
+        let raw = CURRENT_RAFT_APPLY_TOUCHED_KEYED.with(|slot| {
+            slot.borrow_mut()
+                .as_mut()
+                .map(std::mem::take)
+                .unwrap_or_default()
+        });
+        let mut all = Vec::with_capacity(raw.len());
+        let mut newly_owned = Vec::new();
+        for (key, is_new) in raw {
+            if is_new {
+                newly_owned.push(key.clone());
+            }
+            all.push(key);
+        }
+        (all, newly_owned)
     }
 }
 
@@ -740,6 +795,7 @@ impl Drop for ScopedRaftApplyEntry {
         CURRENT_RAFT_APPLY_STRICT_DATASET.with(|d| d.set(self.prev_strict_dataset));
         CURRENT_RAFT_APPLY_COMPACTION_CUTOFF.with(|c| c.set(self.prev_compaction_cutoff));
         CURRENT_RAFT_APPLY_STRICT_WRITE_VALUES.with(|d| d.set(self.prev_strict_write_values));
+        CURRENT_RAFT_APPLY_TOUCHED_KEYED.with(|c| c.replace(self.prev_touched_keyed.take()));
     }
 }
 
@@ -1830,6 +1886,7 @@ pub const MULTI_RAFT_SUPPORTED_OPS: &[&str] = &[
     SEMANTICS_LEVEL_CAPABILITY,
     SNAPSHOT_FORMAT_V3_CAPABILITY,
     STRICT_WRITE_VALUES_CAPABILITY,
+    SNAPSHOT_SCOPED_KEYED_CAPABILITY,
 ];
 
 /// Log op of an `ExecuteDdl` entry whose statement compacts custom tables (`OPTIMIZE TABLE`,
@@ -4247,14 +4304,15 @@ impl SnapshotStreamChunk {
         // conversion, so a value above `u32::MAX` never wraps into an accepted version. Every
         // chunk this build writes carries at least `SNAPSHOT_FORMAT_VERSION`, which therefore
         // must stay readable.
-        const _: () = assert!(SNAPSHOT_FORMAT_VERSION <= SNAPSHOT_STREAM_FORMAT_VERSION_PARTS);
+        const _: () =
+            assert!(SNAPSHOT_FORMAT_VERSION <= MAX_READABLE_SNAPSHOT_STREAM_FORMAT_VERSION);
         let declared_version = v
             .get("snapshot_format_version")
             .and_then(|x| x.as_u64())
             .unwrap_or(1);
-        if declared_version > u64::from(SNAPSHOT_STREAM_FORMAT_VERSION_PARTS) {
+        if declared_version > u64::from(MAX_READABLE_SNAPSHOT_STREAM_FORMAT_VERSION) {
             return Err(StreamChunkDecodeError::Unreadable(DbError::InvalidArgument(format!(
-                "stream snapshot chunk declares format version {declared_version}; this replica reads up to {SNAPSHOT_STREAM_FORMAT_VERSION_PARTS} and must be upgraded to install it"
+                "stream snapshot chunk declares format version {declared_version}; this replica reads up to {MAX_READABLE_SNAPSHOT_STREAM_FORMAT_VERSION} and must be upgraded to install it"
             ))));
         }
         let snapshot_format_version = u32::try_from(declared_version).unwrap_or(u32::MAX);
@@ -4723,6 +4781,13 @@ pub struct ShardRaftConfig {
     /// feature the group has already activated stays active. Defaults to the
     /// [`RAFT_PRESERVE_DOWNGRADE_ENV`] environment variable (`1` or `true`), otherwise off.
     pub preserve_downgrade: bool,
+    /// Explicitly mark that multiple Multi-Raft shard groups share `db`, so shared-store keyed
+    /// snapshot scoping is active before any second shard group opens or serves RPCs.
+    pub shared_db: bool,
+    /// When `true` and `key_ring` has a master key, allow one-time upgrade migration of an
+    /// unmigrated all-plaintext legacy Raft shard directory (no `raft_tde.marker` and zero
+    /// encrypted files) by loading plaintext and immediately rewriting every file encrypted.
+    pub migrate_legacy_plaintext_raft: bool,
 }
 
 impl ShardRaftConfig {
@@ -4751,7 +4816,21 @@ impl ShardRaftConfig {
                 let v = v.trim();
                 v == "1" || v.eq_ignore_ascii_case("true")
             }),
+            shared_db: false,
+            migrate_legacy_plaintext_raft: false,
         }
+    }
+
+    /// Explicitly mark that multiple Multi-Raft shard groups share `db`.
+    pub fn with_shared_db(mut self, shared: bool) -> Self {
+        self.shared_db = shared;
+        self
+    }
+
+    /// Enable one-time upgrade migration of legacy plaintext Raft state to KMS encryption.
+    pub fn with_legacy_plaintext_raft_migration(mut self, migrate: bool) -> Self {
+        self.migrate_legacy_plaintext_raft = migrate;
+        self
     }
 
     /// Enable AES-256-GCM (`TAE2`) encryption-at-rest for this shard's Raft log, snapshot & chunks.
@@ -5006,6 +5085,10 @@ struct ShardRaftRuntime {
     /// Exact set of `TraceId`s owned by THIS shard group (persisted in `owned_traces.state`),
     /// preventing cross-shard snapshot leakage or purging when multiple shard groups share one `TrajectDb`!
     owned_traces: HashSet<TraceId>,
+    /// Exact set of `EvalLsmStore` composite keys (`"<ns>:<key>"`) owned by THIS shard group
+    /// (persisted in `owned_keys.state`), preventing cross-shard keyed snapshot leakage or
+    /// overwrites when multiple shard groups share one `TrajectDb`.
+    owned_keys: HashSet<String>,
     peer_last_ack: HashMap<u64, Instant>,
     vote_sent_term: HashMap<u64, u64>,
     /// Raft §9.6 Pre-Vote state: prevents lagging/rejoining or partitioned nodes from bumping
@@ -5549,9 +5632,17 @@ struct ApplyEntryOutcome {
     fence_bump: Option<u64>,
     added_traces: Vec<TraceId>,
     removed_trace: Option<TraceId>,
+    touched_keyed: Vec<String>,
     apply_error: Option<AppliedEntryError>,
     http_response: Option<(u16, Vec<u8>)>,
     idempotency_replayed: bool,
+}
+
+struct SnapshotInstallOwnership {
+    traces: HashSet<TraceId>,
+    keyed_keys: HashSet<String>,
+    has_explicit_keyed_ownership: bool,
+    had_keyed_payload: bool,
 }
 
 /// `true` when a replayed migration record or rollback reply at HTTP 5xx is a statement failure
@@ -5935,6 +6026,7 @@ struct PendingStreamInstall {
     seen_span_traces: HashSet<TraceId>,
     seen_span_keys: HashSet<SpanLwwKey>,
     seen_eval_keys: HashSet<String>,
+    max_format_version: u32,
 }
 
 fn snapshot_score_key(score: &EvalScore) -> String {
@@ -6004,6 +6096,20 @@ impl ShardRaftGroup {
             .join("multi_raft")
             .join(format!("shard_{}", cfg.shard_id));
         fs::create_dir_all(&persist_dir)?;
+        // Sweep any stale legacy-peer fallback staging dirs left behind by a prior crash.
+        sweep_stale_fallback_staging_dirs(&persist_dir.join("snapshot_stream_v2"));
+        sweep_stale_fallback_staging_dirs(&persist_dir);
+
+        // Auto-detect shared-DB layout when Raft metadata lives directly under the DB's own
+        // `data_dir` and sibling `shard_*` directories already exist on disk.
+        let disk_sibling_shared = cfg
+            .db
+            .config_data_dir()
+            .ok()
+            .is_some_and(|db_dir| db_dir == cfg.data_dir)
+            && has_sibling_shard_dir(&cfg.data_dir.join("multi_raft"), cfg.shard_id);
+        let effective_shared_db =
+            cfg.shared_db || disk_sibling_shared || cfg.db.is_shared_raft_store().unwrap_or(false);
 
         // Every apply level check while opening uses this replica's highest level, which an
         // in-process test may set apart from the build's (`apply_level_max_override`).
@@ -6018,12 +6124,67 @@ impl ShardRaftGroup {
         let recorded_apply_level = check_recorded_apply_level(&persist_dir, cfg.shard_id)?;
 
         let peer_ids: Vec<u64> = cfg.peers.keys().copied().collect();
+        let active_kr = cfg.key_ring.as_ref().filter(|k| k.has_master_key());
+        let tde_marker_path = persist_dir.join(RAFT_TDE_MARKER_FILE);
+        let tde_marker_exists = tde_marker_path.exists();
+        let migrating_marker_path = persist_dir.join(RAFT_TDE_MIGRATING_MARKER_FILE);
+        let migrating_marker_exists = migrating_marker_path.exists();
+        if active_kr.is_some()
+            && migrating_marker_exists
+            && !tde_marker_exists
+            && !cfg.migrate_legacy_plaintext_raft
+        {
+            return Err(DbError::Corruption(format!(
+                "multi-raft shard {} has {} without {} while legacy plaintext migration is disabled",
+                cfg.shard_id, RAFT_TDE_MIGRATING_MARKER_FILE, RAFT_TDE_MARKER_FILE
+            )));
+        }
+        let (has_any_raft, has_enc_raft) = if active_kr.is_some()
+            && !tde_marker_exists
+            && !migrating_marker_exists
+            && (cfg.preserve_downgrade || cfg.migrate_legacy_plaintext_raft)
+        {
+            inspect_raft_dir_encryption(&persist_dir)?
+        } else {
+            (false, false)
+        };
+        let legacy_plaintext_dir = has_any_raft && !has_enc_raft;
+        // Honour `preserve_downgrade` for the entire group lifetime on legacy plaintext or fresh
+        // empty shard directories before any KMS migration starts. Once `raft_tde_migrating.marker`
+        // or `raft_tde.marker` exists, the migration cannot be reversed.
+        let skip_tde_for_preserve_downgrade = cfg.preserve_downgrade
+            && !tde_marker_exists
+            && !migrating_marker_exists
+            && !has_enc_raft;
+        let migrating_legacy_plaintext = cfg.migrate_legacy_plaintext_raft
+            && active_kr.is_some()
+            && !tde_marker_exists
+            && (migrating_marker_exists
+                || (!cfg.preserve_downgrade && legacy_plaintext_dir));
+        // On a first-time migration of a verified all-plaintext legacy directory, open RaftNode
+        // and `owned_traces.state` with `None` so a v1.12.0 torn or bad-CRC final frame in
+        // `raft_log.bin` truncates cleanly (and any mid-log corruption or AEAD payload still fails
+        // closed) before `raft_tde_migrating.marker` is written. When resuming an interrupted
+        // migration (`raft_tde_migrating.marker` present without `raft_tde.marker`), open with the
+        // key ring so mixed plaintext and AEAD files both load.
+        let load_key_ring = if skip_tde_for_preserve_downgrade
+            || (migrating_legacy_plaintext && !migrating_marker_exists)
+        {
+            None
+        } else {
+            cfg.key_ring.clone()
+        };
+        let group_key_ring = if skip_tde_for_preserve_downgrade {
+            None
+        } else {
+            cfg.key_ring.clone()
+        };
         let mut raft_node = RaftNode::open_with_keyring_and_shard(
             cfg.node_id,
             cfg.shard_id,
             peer_ids,
             Some(persist_dir.clone()),
-            cfg.key_ring.clone(),
+            load_key_ring.clone(),
         )?;
 
         // A directory without a record is marked now, before any entry of it is applied or any
@@ -6067,7 +6228,7 @@ impl ShardRaftGroup {
         let owned_traces = match load_owned_traces(
             &persist_dir.join("owned_traces.state"),
             cfg.shard_id,
-            cfg.key_ring.as_ref(),
+            load_key_ring.as_ref(),
         )? {
             Some(set) => set,
             None => {
@@ -6117,6 +6278,69 @@ impl ShardRaftGroup {
                 }
                 rebuilt
             }
+        };
+        // If upgrading a legacy all-plaintext Raft shard directory under KMS encryption, rewrite
+        // all Raft state encrypted on disk now and latch the one-way `raft_tde.marker` so any
+        // subsequent plaintext downgrade fails closed forever. When resuming an interrupted
+        // migration (`raft_tde_migrating.marker` present), finish it even if preserve-downgrade
+        // is set so the directory never remains half-encrypted.
+        let effective_kr = if skip_tde_for_preserve_downgrade {
+            None
+        } else {
+            active_kr
+        };
+        if let Some(kr) = effective_kr {
+            if migrating_legacy_plaintext {
+                migrate_plaintext_shard_files_to_kms(
+                    &persist_dir,
+                    cfg.shard_id,
+                    &mut raft_node,
+                    &owned_traces,
+                    kr,
+                )?;
+            }
+            if !tde_marker_path.exists() {
+                atomic_write_file(&tde_marker_path, b"TDE1\n")?;
+            }
+            if migrating_marker_path.exists() {
+                match fs::remove_file(&migrating_marker_path) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(e.into()),
+                }
+                crate::storage::kernel_io::sync_dir(&persist_dir)?;
+            }
+        }
+        // Only track and persist per-shard `owned_keys` in shared-DB mode so single-group
+        // deployments incur zero ownership tracking overhead and never over-claim pre-upgrade
+        // unfiltered snapshot rows before a second shard attaches.
+        let owned_keys = if effective_shared_db {
+            match load_owned_keys(
+                &persist_dir.join("owned_keys.state"),
+                cfg.shard_id,
+                effective_kr,
+            )? {
+                Some(set) => set,
+                None => {
+                    let rebuilt = rebuild_owned_keys_from_snapshot_and_log(
+                        cfg.shard_id,
+                        effective_kr,
+                        &raft_node,
+                        persisted_applied,
+                    );
+                    if !rebuilt.is_empty() {
+                        let _ = persist_owned_keys(
+                            &persist_dir.join("owned_keys.state"),
+                            cfg.shard_id,
+                            &rebuilt,
+                            effective_kr,
+                        );
+                    }
+                    rebuilt
+                }
+            }
+        } else {
+            HashSet::new()
         };
 
         // Never regress FencingGuard below durable Raft term on restart!
@@ -6185,6 +6409,7 @@ impl ShardRaftGroup {
             snapshot_send_blocked: BTreeMap::new(),
             stale_snapshot_refresh_at: None,
             owned_traces,
+            owned_keys: owned_keys.clone(),
             peer_last_ack: HashMap::new(),
             vote_sent_term: HashMap::new(),
             pre_vote_active: false,
@@ -6210,13 +6435,10 @@ impl ShardRaftGroup {
         let record_applied = cfg.db.prepare_raft_apply(cfg.shard_id)?;
         record_applied(persisted_applied);
         // A lagging peer learns about deletes only from the keyed snapshot, so local SST
-        // compaction must keep the delete markers (`TRA-15`).
+        // compaction must keep the delete markers (`TRA-15`), and shared-DB shard snapshots need
+        // this group's key ownership registered before any compaction or install runs.
         cfg.db
-            .inner
-            .write()
-            .map_err(|e| DbError::LockPoisoned(e.to_string()))?
-            .eval_lsm
-            .retain_raft_tombstones = true;
+            .register_raft_shard_keys(cfg.shard_id, &owned_keys, effective_shared_db)?;
 
         Ok(Arc::new(Self {
             shard_id: cfg.shard_id,
@@ -6237,7 +6459,7 @@ impl ShardRaftGroup {
             shutdown: Arc::new(AtomicBool::new(false)),
             election_timeout_ms: cfg.election_timeout_ms,
             snapshot_threshold: cfg.snapshot_threshold,
-            key_ring: cfg.key_ring,
+            key_ring: group_key_ring,
             catalog_order: RwLock::new(()),
             apply_level_max_override: cfg.apply_level_max_override,
             preserve_downgrade: cfg.preserve_downgrade,
@@ -6258,6 +6480,43 @@ impl ShardRaftGroup {
 
     pub fn db(&self) -> &Arc<TrajectDb> {
         &self.db
+    }
+
+    /// Transition an already-open single-group shard into shared-DB mode when a second shard
+    /// attaches to the same `TrajectDb`. Rebuilds `owned_keys` strictly from explicit scoped
+    /// snapshot metadata and this shard's own retained applied Raft log (never over-claiming
+    /// unowned rows from a pre-upgrade unfiltered snapshot), persists `owned_keys.state`, and
+    /// syncs `eval_lsm`'s shard ownership map.
+    fn promote_to_shared_db_mode(&self) -> Result<()> {
+        let _apply_guard = self
+            .apply_lock
+            .lock()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        let rebuilt = {
+            let mut rt = self
+                .runtime
+                .lock()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            let keys = rebuild_owned_keys_from_snapshot_and_log(
+                self.shard_id,
+                self.key_ring.as_ref(),
+                &rt.node,
+                rt.persisted_applied_index,
+            );
+            rt.owned_keys = keys.clone();
+            keys
+        };
+        self.db.replace_raft_shard_keys(self.shard_id, &rebuilt)?;
+        let owned_keys_path = self.persist_dir.join("owned_keys.state");
+        if !rebuilt.is_empty() || owned_keys_path.exists() {
+            persist_owned_keys(
+                &owned_keys_path,
+                self.shard_id,
+                &rebuilt,
+                self.key_ring.as_ref(),
+            )?;
+        }
+        Ok(())
     }
 
     pub fn peers(&self) -> &HashMap<u64, String> {
@@ -6763,13 +7022,25 @@ impl ShardRaftGroup {
         })
     }
 
+    /// Whether `peer_id` advertised [`SNAPSHOT_SCOPED_KEYED_CAPABILITY`] in a Raft RPC reply.
+    /// A leader on a shared database sends filtered keyed chunks with per-row ownership flags only
+    /// to peers that advertise this capability; any other peer receives the unfiltered version-3
+    /// keyed export so it never drops cross-group trace-linked overlays during reconciliation.
+    fn peer_accepts_scoped_keyed_snapshots(&self, peer_id: u64) -> bool {
+        self.runtime.lock().is_ok_and(|rt| {
+            rt.peer_supported_ops
+                .get(&peer_id)
+                .is_some_and(|ops| ops.iter().any(|s| s == SNAPSHOT_SCOPED_KEYED_CAPABILITY))
+        })
+    }
+
     /// Offer this leader's snapshot `req` to `peer_id` at `peer_addr`, in the form the peer reads
-    /// ([`Self::peer_accepts_snapshot_parts`]). For a peer without
-    /// [`SNAPSHOT_STREAM_V3_CAPABILITY`], the leader decodes its stored chunks to rejoin their MV
-    /// and dictionary parts ([`legacy_tail_for_peer`]), and that decode checks the apply level
-    /// each chunk carries. The send runs inside this group's scope, so the check uses this
-    /// replica's highest level, not the build's `APPLY_LEVEL_MAX` that a peer worker thread sees
-    /// otherwise.
+    /// ([`Self::peer_accepts_snapshot_parts`], [`Self::peer_accepts_scoped_keyed_snapshots`]).
+    /// For a peer without [`SNAPSHOT_STREAM_V3_CAPABILITY`], the leader decodes its stored chunks
+    /// to rejoin their MV and dictionary parts ([`legacy_tail_for_peer`]), and that decode checks
+    /// the apply level each chunk carries. The send runs inside this group's scope, so the check
+    /// uses this replica's highest level, not the build's `APPLY_LEVEL_MAX` that a peer worker
+    /// thread sees otherwise.
     fn send_snapshot_to_peer(
         &self,
         transport: &MultiRaftTransport,
@@ -6779,12 +7050,18 @@ impl ShardRaftGroup {
         key_ring: Option<&KeyRing>,
     ) -> Result<SnapshotSendOutcome> {
         let _supported_levels = self.supported_apply_level_scope();
+        let unfiltered_keyed_fallback = (!self.peer_accepts_scoped_keyed_snapshots(peer_id)
+            && self.db.is_shared_raft_store().unwrap_or(false))
+        .then_some(self.db.as_ref());
         transport.send_install_snapshot_to_peer(
             peer_addr,
             self.shard_id,
             req,
             key_ring,
-            self.peer_accepts_snapshot_parts(peer_id),
+            SnapshotSendPlan {
+                accepts_parts: self.peer_accepts_snapshot_parts(peer_id),
+                unfiltered_keyed_fallback,
+            },
         )
     }
 
@@ -7610,10 +7887,23 @@ impl ShardRaftGroup {
                         None,
                     ));
                 }
-                // 3. Reconcile ONLY this shard's owned traces in local TrajectDb atomically under
-                // both locks BEFORE committing Raft snapshot metadata (if DB install fails, Raft
-                // state remains untouched; other shard groups sharing `self.db` are NEVER touched!).
-                let next_owned = self.install_snapshot_into_db(&parsed, &rt.owned_traces)?;
+                // 3. Reconcile ONLY this shard's owned traces and keyed entries in local TrajectDb
+                // atomically under both locks BEFORE committing Raft snapshot metadata (if DB
+                // install fails, Raft state remains untouched; other shard groups sharing `self.db`
+                // are NEVER touched!).
+                let install_ownership =
+                    self.install_snapshot_into_db(&parsed, &rt.owned_traces)?;
+                let shared_store = self.db.is_shared_raft_store()?;
+                let next_owned_keys = if install_ownership.has_explicit_keyed_ownership
+                    || !shared_store
+                    || !install_ownership.had_keyed_payload
+                {
+                    install_ownership.keyed_keys
+                } else {
+                    let mut merged = rt.owned_keys.clone();
+                    merged.extend(install_ownership.keyed_keys);
+                    merged
+                };
                 let resp = rt.node.handle_install_snapshot_with_repair(req, allow_repair)?;
                 if req.term >= rt.node.current_term {
                     rt.record_leader_rpc(self.election_timeout_ms, self.shard_id);
@@ -7625,14 +7915,15 @@ impl ShardRaftGroup {
                     rt.applied_terms
                         .insert(req.last_included_index, req.last_included_term);
                     rt.apply_results.restart_at(req.last_included_index);
-                    rt.owned_traces = next_owned.clone();
+                    rt.owned_traces = install_ownership.traces.clone();
+                    rt.owned_keys = next_owned_keys.clone();
                     rt.last_apply_error = None;
                     rt.snapshot_install_blocked_reason = None;
                     rt.snapshot_install_blocked_index = None;
                     rt.apply_halted = false;
                     rt.halted_at_index = None;
                     rt.halted_last_log = None;
-                    Some(next_owned)
+                    Some((install_ownership.traces, next_owned_keys))
                 } else {
                     None
                 };
@@ -7642,14 +7933,25 @@ impl ShardRaftGroup {
 
         if did_install {
             set_db_shard_apply_halted(&self.db, self.shard_id, false);
-            // Crash-safe ordering: persist `owned_traces.state` BEFORE `applied_index.state`!
-            if let Some(ref owned) = next_owned_opt {
+            // Crash-safe ordering: persist `owned_traces.state` and `owned_keys.state` BEFORE
+            // `applied_index.state`!
+            if let Some((ref owned_traces, ref owned_keys)) = next_owned_opt {
+                self.db.replace_raft_shard_keys(self.shard_id, owned_keys)?;
                 persist_owned_traces(
                     &self.persist_dir.join("owned_traces.state"),
                     self.shard_id,
-                    owned,
+                    owned_traces,
                     self.key_ring.as_ref(),
                 )?;
+                let owned_keys_path = self.persist_dir.join("owned_keys.state");
+                if !owned_keys.is_empty() || owned_keys_path.exists() {
+                    persist_owned_keys(
+                        &owned_keys_path,
+                        self.shard_id,
+                        owned_keys,
+                        self.key_ring.as_ref(),
+                    )?;
+                }
             }
             persist_applied_index(
                 &self.persist_dir.join("applied_index.state"),
@@ -7794,6 +8096,7 @@ impl ShardRaftGroup {
                     seen_span_traces: HashSet::new(),
                     seen_span_keys: HashSet::new(),
                     seen_eval_keys: HashSet::new(),
+                    max_format_version: MIN_INSTALLABLE_SNAPSHOT_FORMAT_VERSION,
                 }
             } else {
                 let Some(s) = slot.take() else {
@@ -7868,6 +8171,7 @@ impl ShardRaftGroup {
         }
         // Every chunk of a stream carries the same activated features; the last one installs them.
         let carried_features = chunk.active_features.clone();
+        session.max_format_version = session.max_format_version.max(chunk.snapshot_format_version);
         // The rows are on disk; free the decoded chunk before any replay below.
         drop(chunk);
         session.next_chunk_seq += 1;
@@ -7884,7 +8188,7 @@ impl ShardRaftGroup {
 
         // Final chunk received: reconcile full AND partial-trace deletions strictly within this
         // shard's trace ownership (`owned_traces ∪ seen_traces`), promote staged chunks, and commit Raft state!
-        let (resp, did_install, next_owned, features_to_persist) = {
+        let (resp, did_install, next_owned, next_owned_keys, features_to_persist) = {
             let mut rt = self
                 .runtime
                 .lock()
@@ -7905,13 +8209,31 @@ impl ShardRaftGroup {
             //
             // Keyed state goes first, as in a single-payload install: it adds the leader's live
             // overlay keys to `seen_eval_keys`, which the trace purge below must keep.
+            let mut imported_owned_keys: HashSet<String> = HashSet::new();
+            let mut saw_explicit_keyed_ownership = false;
             for &seq in &session.keyed_chunks {
                 let part = self.read_staged_stream_chunk(&staging_dir, snap_applied_idx, seq)?;
                 if let Some(ref kt_json) = part.keyed_tables_json {
-                    self.db
-                        .import_snapshot_keys(kt_json, Some(&mut session.seen_eval_keys))?;
+                    let out = self.db.import_snapshot_keys_for_shard(
+                        self.shard_id,
+                        kt_json,
+                        Some(&mut session.seen_eval_keys),
+                    )?;
+                    imported_owned_keys.extend(out.owned_keys);
+                    saw_explicit_keyed_ownership |= out.has_explicit_ownership;
                 }
             }
+            let shared_store = self.db.is_shared_raft_store()?;
+            let next_owned_keys = if saw_explicit_keyed_ownership
+                || !shared_store
+                || session.keyed_chunks.is_empty()
+            {
+                imported_owned_keys
+            } else {
+                let mut merged = rt.owned_keys.clone();
+                merged.extend(imported_owned_keys);
+                merged
+            };
 
             let mut stale_full_traces: HashSet<TraceId> = HashSet::new();
             let mut partially_deleted_traces: HashSet<TraceId> = HashSet::new();
@@ -7954,7 +8276,8 @@ impl ShardRaftGroup {
             }
 
             for tid in stale_full_traces.iter().chain(&partially_deleted_traces) {
-                self.db.purge_trace_except(tid, Some(&session.seen_eval_keys))?;
+                self.db
+                    .purge_trace_for_shard_snapshot(self.shard_id, tid, &session.seen_eval_keys)?;
             }
 
             // Spans and scores replay after the purge, so the surviving spans of a partially
@@ -7984,8 +8307,9 @@ impl ShardRaftGroup {
                 promote_snapshot_stream_dir(&self.persist_dir, &staging_dir, snap_applied_idx)?;
 
             let manifest = SnapshotStreamManifest {
-                // Every staged chunk passed the format check above.
-                snapshot_format_version: Some(MIN_INSTALLABLE_SNAPSHOT_FORMAT_VERSION),
+                // Preserve the highest chunk format version installed (e.g. 4 for shared-DB
+                // scoped keyed snapshots, 3 for single-group/unfiltered snapshots).
+                snapshot_format_version: Some(session.max_format_version),
                 shard_id: self.shard_id,
                 applied_index: snap_applied_idx,
                 fencing_term: session.fencing_term,
@@ -8016,6 +8340,7 @@ impl ShardRaftGroup {
                     .insert(req.last_included_index, req.last_included_term);
                 rt.apply_results.restart_at(req.last_included_index);
                 rt.owned_traces = session.seen_traces.clone();
+                rt.owned_keys = next_owned_keys.clone();
                 rt.last_apply_error = None;
                 rt.snapshot_install_blocked_reason = None;
                 rt.snapshot_install_blocked_index = None;
@@ -8036,17 +8361,28 @@ impl ShardRaftGroup {
                     features_to_persist = Some(rt.active_features.clone());
                 }
             }
-            (resp, ok, session.seen_traces, features_to_persist)
+            (resp, ok, session.seen_traces, next_owned_keys, features_to_persist)
         };
 
         if did_install {
             set_db_shard_apply_halted(&self.db, self.shard_id, false);
+            self.db
+                .replace_raft_shard_keys(self.shard_id, &next_owned_keys)?;
             persist_owned_traces(
                 &self.persist_dir.join("owned_traces.state"),
                 self.shard_id,
                 &next_owned,
                 self.key_ring.as_ref(),
             )?;
+            let owned_keys_path = self.persist_dir.join("owned_keys.state");
+            if !next_owned_keys.is_empty() || owned_keys_path.exists() {
+                persist_owned_keys(
+                    &owned_keys_path,
+                    self.shard_id,
+                    &next_owned_keys,
+                    self.key_ring.as_ref(),
+                )?;
+            }
             if let Some(ref features) = features_to_persist {
                 persist_active_features(&self.persist_dir.join("features.state"), features)?;
             }
@@ -8191,7 +8527,7 @@ impl ShardRaftGroup {
         &self,
         snap: &ShardSnapshotPayload,
         owned_traces: &HashSet<TraceId>,
-    ) -> Result<HashSet<TraceId>> {
+    ) -> Result<SnapshotInstallOwnership> {
         // Reconcile STRICTLY within this shard's trace ownership (`owned_traces ∪ snap_all_traces`)
         // at exact `SpanLwwKey` granularity (tenant_scope + trace_id + span_id + raw_span_id) so:
         // - Partial-trace `DeleteByFilter` deletions NEVER resurrect on snapshot install (Audit #6),
@@ -8261,13 +8597,22 @@ impl ShardRaftGroup {
         // Protect those keys during reconciliation, just as for streamed installs.
         let reconcile = !stale_full_traces.is_empty() || !partially_deleted_traces.is_empty();
         let mut seen_eval_keys = HashSet::new();
+        let mut keyed_keys = HashSet::new();
+        let mut has_explicit_keyed_ownership = false;
         if let Some(ref kt_json) = snap.keyed_tables_json {
-            self.db.import_snapshot_keys(kt_json, reconcile.then_some(&mut seen_eval_keys))?;
+            let out = self.db.import_snapshot_keys_for_shard(
+                self.shard_id,
+                kt_json,
+                reconcile.then_some(&mut seen_eval_keys),
+            )?;
+            keyed_keys = out.owned_keys;
+            has_explicit_keyed_ownership = out.has_explicit_ownership;
         }
         if reconcile {
             seen_eval_keys.extend(snap.scores.iter().map(snapshot_score_key));
             for tid in stale_full_traces.iter().chain(&partially_deleted_traces) {
-                self.db.purge_trace_except(tid, Some(&seen_eval_keys))?;
+                self.db
+                    .purge_trace_for_shard_snapshot(self.shard_id, tid, &seen_eval_keys)?;
             }
         }
 
@@ -8309,7 +8654,12 @@ impl ShardRaftGroup {
                 .import_state_bytes(dict_json.as_bytes())?;
             self.db.bump_data_generation();
         }
-        Ok(snap_all_traces)
+        Ok(SnapshotInstallOwnership {
+            traces: snap_all_traces,
+            keyed_keys,
+            has_explicit_keyed_ownership,
+            had_keyed_payload: snap.keyed_tables_json.is_some(),
+        })
     }
 
     /// Report a failed fence or applied-watermark write in `last_apply_error` (`TRA-65`). The
@@ -8452,6 +8802,7 @@ impl ShardRaftGroup {
         let mut applied_replays_batch: Vec<(u64, bool)> = Vec::new();
         let mut added_traces: Vec<TraceId> = Vec::new();
         let mut removed_traces: Vec<TraceId> = Vec::new();
+        let mut added_keys: Vec<String> = Vec::new();
         let mut halted_err: Option<(u64, u64, bool, DbError)> = None;
 
         for entry in &entries {
@@ -8495,6 +8846,7 @@ impl ShardRaftGroup {
                     if let Some(del_tid) = outcome.removed_trace {
                         removed_traces.push(del_tid);
                     }
+                    added_keys.extend(outcome.touched_keyed);
                     if let Some(app_err) = outcome.apply_error {
                         MULTI_RAFT_APPLY_ERRORS_TOTAL.fetch_add(1, Ordering::Relaxed);
                         eprintln!(
@@ -8520,37 +8872,45 @@ impl ShardRaftGroup {
 
         if last_idx > 0 {
             let active_enc = self.key_ring.as_ref().is_some_and(|k| k.has_master_key());
-            let (delta_added, delta_removed, full_owned_for_enc) = if !added_traces.is_empty()
-                || !removed_traces.is_empty()
-            {
-                let mut rt = self
-                    .runtime
-                    .lock()
-                    .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-                let mut new_adds = Vec::new();
-                let mut new_removes = Vec::new();
-                for tid in &added_traces {
-                    if rt.owned_traces.insert(*tid) {
-                        new_adds.push(*tid);
+            let (delta_added, delta_removed, full_owned_for_enc, delta_added_keys) =
+                if !added_traces.is_empty() || !removed_traces.is_empty() || !added_keys.is_empty()
+                {
+                    let mut rt = self
+                        .runtime
+                        .lock()
+                        .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                    let mut new_adds = Vec::new();
+                    let mut new_removes = Vec::new();
+                    for tid in &added_traces {
+                        if rt.owned_traces.insert(*tid) {
+                            new_adds.push(*tid);
+                        }
                     }
-                }
-                for tid in &removed_traces {
-                    if rt.owned_traces.remove(tid) {
-                        new_removes.push(*tid);
+                    for tid in &removed_traces {
+                        if rt.owned_traces.remove(tid) {
+                            new_removes.push(*tid);
+                        }
                     }
-                }
-                let snap = if active_enc && (!new_adds.is_empty() || !new_removes.is_empty()) {
-                    Some(rt.owned_traces.clone())
+                    let mut new_key_adds = Vec::new();
+                    for key in &added_keys {
+                        if rt.owned_keys.insert(key.clone()) {
+                            new_key_adds.push(key.clone());
+                        }
+                    }
+                    let snap = if active_enc && (!new_adds.is_empty() || !new_removes.is_empty()) {
+                        Some(rt.owned_traces.clone())
+                    } else {
+                        None
+                    };
+                    (new_adds, new_removes, snap, new_key_adds)
                 } else {
-                    None
+                    (Vec::new(), Vec::new(), None, Vec::new())
                 };
-                (new_adds, new_removes, snap)
-            } else {
-                (Vec::new(), Vec::new(), None)
-            };
             // Crash-safe persistence BEFORE persisting `applied_index.state`!
-            // When KMS at-rest encryption is active, rewrite `owned_traces.state` atomically as a
-            // single authenticated AEAD envelope so ZERO plaintext trace IDs ever touch disk.
+            // When KMS at-rest encryption is active, `owned_traces.state` is rewritten as an
+            // authenticated AEAD envelope and `owned_keys.state` appends a length-prefixed
+            // `OKD1` AEAD delta frame so ZERO plaintext identifiers touch disk without O(N)
+            // rewrites per applied key.
             if let Some(ref full_owned) = full_owned_for_enc {
                 persist_owned_traces(
                     &self.persist_dir.join("owned_traces.state"),
@@ -8563,6 +8923,14 @@ impl ShardRaftGroup {
                     &self.persist_dir.join("owned_traces.state"),
                     &delta_added,
                     &delta_removed,
+                )?;
+            }
+            if !delta_added_keys.is_empty() {
+                append_owned_keys_delta(
+                    &self.persist_dir.join("owned_keys.state"),
+                    self.shard_id,
+                    &delta_added_keys,
+                    self.key_ring.as_ref(),
                 )?;
             }
             // A committed fence must be durable in `raft_meta.state` before its applied
@@ -8837,6 +9205,7 @@ impl ShardRaftGroup {
                         fence_bump: None,
                         added_traces: Vec::new(),
                         removed_trace: None,
+                        touched_keyed: Vec::new(),
                         apply_error: Some(app_err),
                         http_response: None,
                         idempotency_replayed: false,
@@ -8857,7 +9226,9 @@ impl ShardRaftGroup {
         entry: &RaftLogEntry,
         is_locally_proposed: bool,
     ) -> Result<ApplyEntryOutcome> {
-        let _raft_apply_scope = ScopedRaftApplyEntry::enter(self.shard_id, entry.index);
+        let track_keys = self.db.is_shared_raft_store().unwrap_or(false);
+        let _raft_apply_scope =
+            ScopedRaftApplyEntry::enter_with_key_tracking(self.shard_id, entry.index, track_keys);
         // Read from the committed entry, so every replica applies it with the same checks.
         set_current_raft_apply_strict_write_values(strict_write_values);
         let _apply = floor.map(ReplicatedApplyGuard::enter);
@@ -8866,7 +9237,8 @@ impl ShardRaftGroup {
         if stamped_compaction {
             _raft_apply_scope.set_compaction_cutoff(Some(floor.unwrap_or(0)));
         }
-        match cmd {
+        let mut outcome = (|| -> Result<ApplyEntryOutcome> {
+            match cmd {
             MultiRaftCmd::IngestSpanBatch { spans_json, .. } => {
                 let spans = MultiRaftCmd::parse_spans_json(&spans_json)?;
                 let count = spans.len();
@@ -8881,6 +9253,7 @@ impl ShardRaftGroup {
                     fence_bump: None,
                     added_traces: tids,
                     removed_trace: None,
+                    touched_keyed: Vec::new(),
                     apply_error: None,
                     http_response: None,
                     idempotency_replayed: false,
@@ -8946,6 +9319,7 @@ impl ShardRaftGroup {
                     fence_bump: None,
                     added_traces: tids,
                     removed_trace: None,
+                    touched_keyed: Vec::new(),
                     apply_error: None,
                     http_response: None,
                     idempotency_replayed: false,
@@ -8974,6 +9348,7 @@ impl ShardRaftGroup {
                         fence_bump: None,
                         added_traces: Vec::new(),
                         removed_trace: None,
+                        touched_keyed: Vec::new(),
                         apply_error: None,
                         http_response: None,
                         idempotency_replayed: false,
@@ -8984,6 +9359,7 @@ impl ShardRaftGroup {
                             fence_bump: None,
                             added_traces: Vec::new(),
                             removed_trace: None,
+                            touched_keyed: Vec::new(),
                             apply_error: None,
                             http_response: None,
                             idempotency_replayed: false,
@@ -9036,6 +9412,7 @@ impl ShardRaftGroup {
                     fence_bump: None,
                     added_traces: Vec::new(),
                     removed_trace: None,
+                    touched_keyed: Vec::new(),
                     apply_error: None,
                     http_response: None,
                     idempotency_replayed: replayed,
@@ -9058,6 +9435,7 @@ impl ShardRaftGroup {
                     fence_bump: None,
                     added_traces: Vec::new(),
                     removed_trace: removed,
+                    touched_keyed: Vec::new(),
                     apply_error: None,
                     http_response: None,
                     idempotency_replayed: false,
@@ -9078,6 +9456,7 @@ impl ShardRaftGroup {
                         fence_bump: None,
                         added_traces: Vec::new(),
                         removed_trace: None,
+                        touched_keyed: Vec::new(),
                         apply_error: Some(AppliedEntryError::PermissionDenied(
                             "ApplyLocalHttpWrite missing leader-verified principal".into(),
                         )),
@@ -9145,6 +9524,7 @@ impl ShardRaftGroup {
                     fence_bump: None,
                     added_traces,
                     removed_trace: removed,
+                    touched_keyed: Vec::new(),
                     apply_error: None,
                     http_response: Some((resp.status, resp.body)),
                     idempotency_replayed: false,
@@ -9155,6 +9535,7 @@ impl ShardRaftGroup {
                 fence_bump: Some(new_term),
                 added_traces: Vec::new(),
                 removed_trace: None,
+                touched_keyed: Vec::new(),
                 apply_error: None,
                 http_response: None,
                 idempotency_replayed: false,
@@ -9167,6 +9548,7 @@ impl ShardRaftGroup {
                 fence_bump: None,
                 added_traces: Vec::new(),
                 removed_trace: None,
+                touched_keyed: Vec::new(),
                 apply_error: None,
                 http_response: None,
                 idempotency_replayed: false,
@@ -9180,12 +9562,24 @@ impl ShardRaftGroup {
                     fence_bump: None,
                     added_traces: Vec::new(),
                     removed_trace: None,
+                    touched_keyed: Vec::new(),
                     apply_error: None,
                     http_response: None,
                     idempotency_replayed: false,
                 })
             }
+            }
+        })();
+        let (touched, newly_owned) = _raft_apply_scope.take_touched_keyed();
+        match &mut outcome {
+            Ok(out) if out.apply_error.is_none() => {
+                out.touched_keyed = touched;
+            }
+            _ => {
+                self.db.rollback_raft_shard_keys(self.shard_id, &newly_owned);
+            }
         }
+        outcome
     }
 
     /// Record `feature` as active from log index `index`: write `features.state`, then the
@@ -12345,6 +12739,15 @@ impl MultiRaftManager {
     }
 
     pub fn add_shard_group(&self, group: Arc<ShardRaftGroup>) -> Result<()> {
+        let was_shared_before = group.db.is_shared_raft_store().unwrap_or(false);
+        let siblings = self.sibling_groups_sharing_db(&group.db, group.shard_id);
+        if !siblings.is_empty() && !was_shared_before {
+            group.db.set_shared_multi_raft_store(true)?;
+            group.promote_to_shared_db_mode()?;
+            for sibling in &siblings {
+                sibling.promote_to_shared_db_mode()?;
+            }
+        }
         let mut g = self
             .groups
             .write()
@@ -12353,15 +12756,61 @@ impl MultiRaftManager {
         Ok(())
     }
 
-    pub fn open_and_add_shard(&self, cfg: ShardRaftConfig) -> Result<Arc<ShardRaftGroup>> {
+    fn sibling_groups_sharing_db(
+        &self,
+        db: &Arc<TrajectDb>,
+        shard_id: u32,
+    ) -> Vec<Arc<ShardRaftGroup>> {
+        let target_dir = db.config_data_dir().ok();
+        self.groups
+            .read()
+            .map(|g| {
+                g.values()
+                    .filter(|existing| {
+                        existing.shard_id != shard_id
+                            && (Arc::ptr_eq(&existing.db, db)
+                                || target_dir.as_ref().is_some_and(|dir| {
+                                    existing.db.config_data_dir().ok().as_ref() == Some(dir)
+                                }))
+                    })
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    pub fn open_and_add_shard(&self, mut cfg: ShardRaftConfig) -> Result<Arc<ShardRaftGroup>> {
+        let was_shared_before = cfg.db.is_shared_raft_store().unwrap_or(false);
+        let siblings = self.sibling_groups_sharing_db(&cfg.db, cfg.shard_id);
+        if !cfg.shared_db && !siblings.is_empty() {
+            cfg.shared_db = true;
+        }
         let group = ShardRaftGroup::open(cfg)?;
-        self.add_shard_group(group.clone())?;
+        if !was_shared_before && !siblings.is_empty() {
+            for sibling in &siblings {
+                sibling.promote_to_shared_db_mode()?;
+            }
+        }
+        let mut g = self
+            .groups
+            .write()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        g.insert(group.shard_id, group.clone());
+        drop(g);
         self.wake_peers();
         Ok(group)
     }
 
     pub fn remove_shard_group(&self, shard_id: u32) -> Option<Arc<ShardRaftGroup>> {
-        self.groups.write().ok().and_then(|mut g| g.remove(&shard_id))
+        let removed = self
+            .groups
+            .write()
+            .ok()
+            .and_then(|mut g| g.remove(&shard_id));
+        if let Some(ref group) = removed {
+            let _ = group.db.unregister_raft_shard(shard_id);
+        }
+        removed
     }
 
     pub fn get_group(&self, shard_id: u32) -> Option<Arc<ShardRaftGroup>> {
@@ -13063,7 +13512,16 @@ impl MultiRaftTransport {
         req: &InstallSnapshotReq,
         key_ring: Option<&KeyRing>,
     ) -> Result<(InstallSnapshotResp, Option<Vec<String>>)> {
-        match self.send_install_snapshot_to_peer(raft_addr, shard_id, req, key_ring, true)? {
+        match self.send_install_snapshot_to_peer(
+            raft_addr,
+            shard_id,
+            req,
+            key_ring,
+            SnapshotSendPlan {
+                accepts_parts: true,
+                unfiltered_keyed_fallback: None,
+            },
+        )? {
             SnapshotSendOutcome::Sent(resp, caps, _) => Ok((resp, caps.ops)),
             SnapshotSendOutcome::PeerNotCapable => Err(DbError::Http(format!(
                 "{INSTALL_SNAPSHOT_ROUTED_ACTION} to {raft_addr} for shard {shard_id} returned HTTP 405: the peer's build cannot install snapshots from this build"
@@ -13083,7 +13541,16 @@ impl MultiRaftTransport {
         req: &InstallSnapshotReq,
         key_ring: Option<&KeyRing>,
     ) -> Result<Option<InstallSnapshotResp>> {
-        match self.send_install_snapshot_to_peer(raft_addr, shard_id, req, key_ring, true)? {
+        match self.send_install_snapshot_to_peer(
+            raft_addr,
+            shard_id,
+            req,
+            key_ring,
+            SnapshotSendPlan {
+                accepts_parts: true,
+                unfiltered_keyed_fallback: None,
+            },
+        )? {
             SnapshotSendOutcome::Sent(resp, _, _) => Ok(Some(resp)),
             SnapshotSendOutcome::PeerNotCapable => Ok(None),
             SnapshotSendOutcome::FollowerRequiresUpgrade(reason)
@@ -13093,17 +13560,19 @@ impl MultiRaftTransport {
 
     /// Send a snapshot to one peer on [`INSTALL_SNAPSHOT_ROUTED_ACTION`]. A stream snapshot
     /// whose MV and dictionary state travels as parts goes out unchanged to a peer with
-    /// `peer_accepts_parts`; any other peer receives those parts rejoined into the single chunks
+    /// `plan.accepts_parts`; any other peer receives those parts rejoined into the single chunks
     /// it reads, or nothing when they no longer fit one chunk
-    /// ([`SnapshotSendOutcome::FollowerRequiresUpgrade`]). A peer whose build does not accept
-    /// the routed action answers 405 ([`SnapshotSendOutcome::PeerNotCapable`]).
+    /// ([`SnapshotSendOutcome::FollowerRequiresUpgrade`]). When `plan.unfiltered_keyed_fallback`
+    /// is `Some(db)`, the peer does not advertise [`SNAPSHOT_SCOPED_KEYED_CAPABILITY`], so keyed
+    /// chunks are replaced with an unfiltered version-3 keyed export from `db`. A peer whose
+    /// build does not accept the routed action answers 405 ([`SnapshotSendOutcome::PeerNotCapable`]).
     fn send_install_snapshot_to_peer(
         &self,
         raft_addr: &str,
         shard_id: u32,
         req: &InstallSnapshotReq,
         key_ring: Option<&KeyRing>,
-        peer_accepts_parts: bool,
+        plan: SnapshotSendPlan<'_>,
     ) -> Result<SnapshotSendOutcome> {
         if let Some(manifest) = SnapshotStreamManifest::try_from_bytes(&req.data) {
             return self.send_stream_snapshot(
@@ -13112,11 +13581,24 @@ impl MultiRaftTransport {
                 req,
                 &manifest,
                 key_ring,
-                peer_accepts_parts,
+                plan,
             );
         }
         let path = format!("/raft/group/{shard_id}/{INSTALL_SNAPSHOT_ROUTED_ACTION}");
         let timeout = self.rpc_timeout.max(Duration::from_secs(15));
+        if let Some(fallback_db) = plan.unfiltered_keyed_fallback
+            && let Ok(mut parsed) = ShardSnapshotPayload::from_bytes(&req.data, shard_id)
+        {
+            parsed.keyed_tables_json = fallback_db.export_keyed_tables_json()?;
+            let adapted = InstallSnapshotReq {
+                term: req.term,
+                leader_id: req.leader_id,
+                last_included_index: req.last_included_index,
+                last_included_term: req.last_included_term,
+                data: parsed.to_bytes(),
+            };
+            return self.send_legacy_snapshot_payload(raft_addr, &path, &adapted, timeout);
+        }
         self.send_legacy_snapshot_payload(raft_addr, &path, req, timeout)
     }
 
@@ -13129,7 +13611,7 @@ impl MultiRaftTransport {
         req: &InstallSnapshotReq,
         manifest: &SnapshotStreamManifest,
         key_ring: Option<&KeyRing>,
-        peer_accepts_parts: bool,
+        plan: SnapshotSendPlan<'_>,
     ) -> Result<SnapshotSendOutcome> {
         let path = format!("/raft/group/{shard_id}/{INSTALL_SNAPSHOT_ROUTED_ACTION}");
         let timeout = self.rpc_timeout.max(Duration::from_secs(15));
@@ -13145,7 +13627,7 @@ impl MultiRaftTransport {
                 key_ring,
             )
         };
-        let (first_rebuilt, rebuilt) = if peer_accepts_parts {
+        let (first_rebuilt, rebuilt) = if plan.accepts_parts {
             (stored_chunks, Vec::new())
         } else {
             match legacy_tail_for_peer(
@@ -13162,8 +13644,26 @@ impl MultiRaftTransport {
                 }
             }
         };
-        let total_chunks = first_rebuilt + rebuilt.len();
-        let mut rebuilt = rebuilt.into_iter();
+        let (staged_fallback, total_chunks, mut rebuilt) = match plan.unfiltered_keyed_fallback {
+            Some(fallback_db) => {
+                let staged = stage_stream_chunks_with_unfiltered_keyed(
+                    shard_id,
+                    manifest.applied_index,
+                    chunks_dir.parent().unwrap_or_else(|| Path::new(".")),
+                    first_rebuilt,
+                    read_chunk,
+                    rebuilt,
+                    fallback_db,
+                    key_ring,
+                )?;
+                let total = staged.total_chunks;
+                (Some(staged), total, Vec::new().into_iter())
+            }
+            None => {
+                let total = first_rebuilt + rebuilt.len();
+                (None, total, rebuilt.into_iter())
+            }
+        };
         let mut last_resp = InstallSnapshotResp {
             term: req.term,
             success: false,
@@ -13171,7 +13671,9 @@ impl MultiRaftTransport {
         let mut last_caps = PeerCaps::default();
         let mut last_installed = None;
         for seq in 0..total_chunks {
-            let chunk_bytes = if seq < first_rebuilt {
+            let chunk_bytes = if let Some(ref staged) = staged_fallback {
+                staged.read_chunk(seq, key_ring)?
+            } else if seq < first_rebuilt {
                 read_chunk(seq)?
             } else {
                 rebuilt.next().ok_or_else(|| {
@@ -14252,6 +14754,13 @@ pub struct MultiRaftNodeConfig {
     /// permitted to authenticate over mTLS (`TRA-14`). When empty and mTLS client auth is enabled,
     /// accepted client certs must bind to a configured peer node ID or non-loopback peer hostname.
     pub allowed_peer_identities: Vec<String>,
+    /// True when multiple shard consensus groups on this node share one `TrajectDb`, propagated
+    /// to every shard attached via `add_shard(...)` so shared-store snapshot scoping is active
+    /// before the second shard opens.
+    pub shared_db: bool,
+    /// When `true` and `key_ring` has a master key, allow one-time upgrade migration of an
+    /// unmigrated all-plaintext legacy Raft shard directory to KMS encryption on open.
+    pub migrate_legacy_plaintext_raft: bool,
 }
 
 impl MultiRaftNodeConfig {
@@ -14275,6 +14784,8 @@ impl MultiRaftNodeConfig {
             key_ring: None,
             peer_auth_token: env_raft_peer_token(),
             allowed_peer_identities: Vec::new(),
+            shared_db: false,
+            migrate_legacy_plaintext_raft: false,
         }
     }
 
@@ -14319,6 +14830,18 @@ impl MultiRaftNodeConfig {
         self.key_ring = Some(key_ring);
         self
     }
+
+    /// Mark that multiple shard consensus groups on this node share a single `TrajectDb`.
+    pub fn with_shared_db(mut self, shared: bool) -> Self {
+        self.shared_db = shared;
+        self
+    }
+
+    /// Enable one-time upgrade migration of legacy plaintext Raft state to KMS encryption.
+    pub fn with_legacy_plaintext_raft_migration(mut self, migrate: bool) -> Self {
+        self.migrate_legacy_plaintext_raft = migrate;
+        self
+    }
 }
 
 struct AuthenticatedMtlsPeer {
@@ -14348,6 +14871,8 @@ pub struct MultiRaftClusterNode {
     key_ring: Option<KeyRing>,
     peer_auth_token: Option<String>,
     allowed_peer_identities: Vec<String>,
+    shared_db: bool,
+    migrate_legacy_plaintext_raft: bool,
     partitioned: Arc<AtomicBool>,
     test_delay_next_propose_ms: Arc<std::sync::atomic::AtomicU64>,
     test_drop_next_propose_reply: Arc<AtomicBool>,
@@ -14433,6 +14958,8 @@ impl MultiRaftClusterNode {
             key_ring: cfg.key_ring,
             peer_auth_token: cfg.peer_auth_token,
             allowed_peer_identities: cfg.allowed_peer_identities,
+            shared_db: cfg.shared_db,
+            migrate_legacy_plaintext_raft: cfg.migrate_legacy_plaintext_raft,
             partitioned,
             test_delay_next_propose_ms: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             test_drop_next_propose_reply: Arc::new(AtomicBool::new(false)),
@@ -14614,7 +15141,49 @@ impl MultiRaftClusterNode {
         cfg.snapshot_threshold = self.snapshot_threshold;
         cfg.external_fencing_guard = external_fencing_guard;
         cfg.key_ring = self.key_ring.clone();
+        cfg.migrate_legacy_plaintext_raft = self.migrate_legacy_plaintext_raft;
+        cfg.shared_db = self.shared_db
+            || !self
+                .manager
+                .sibling_groups_sharing_db(&cfg.db, shard_id)
+                .is_empty();
         self.add_shard_with_config(cfg)
+    }
+
+    /// Attach multiple shard consensus groups sharing one `TrajectDb`, pre-registering all
+    /// shard IDs on the database before any group opens or serves RPCs so shared-store snapshot
+    /// scoping never depends on attach order.
+    pub fn add_shards_shared_db(
+        self: &Arc<Self>,
+        shards: Vec<(u32, HashMap<u64, String>)>,
+        db: Arc<TrajectDb>,
+        external_fencing_guard: Option<Arc<FencingGuard>>,
+    ) -> Result<Vec<Arc<ShardRaftGroup>>> {
+        let shard_ids: Vec<u32> = shards.iter().map(|(sid, _)| *sid).collect();
+        let is_shared = shard_ids.len() > 1;
+        if is_shared {
+            db.pre_register_multi_raft_shards(&shard_ids)?;
+        }
+        let mut groups = Vec::with_capacity(shards.len());
+        for (shard_id, peers) in shards {
+            let mut cfg = ShardRaftConfig::new(
+                shard_id,
+                self.node_id,
+                self.addr.clone(),
+                peers,
+                self.manager.data_dir.clone(),
+                db.clone(),
+            )
+            .with_shared_db(is_shared);
+            cfg.heartbeat_ms = self.heartbeat_ms;
+            cfg.election_timeout_ms = self.election_timeout_ms;
+            cfg.snapshot_threshold = self.snapshot_threshold;
+            cfg.external_fencing_guard = external_fencing_guard.clone();
+            cfg.key_ring = self.key_ring.clone();
+            cfg.migrate_legacy_plaintext_raft = self.migrate_legacy_plaintext_raft;
+            groups.push(self.add_shard_with_config(cfg)?);
+        }
+        Ok(groups)
     }
 
     /// Attach a shard consensus group using a custom `ShardRaftConfig`.
@@ -14626,6 +15195,9 @@ impl MultiRaftClusterNode {
         cfg.self_raft_addr = self.addr.clone();
         if cfg.key_ring.is_none() {
             cfg.key_ring = self.key_ring.clone();
+            if self.migrate_legacy_plaintext_raft {
+                cfg.migrate_legacy_plaintext_raft = true;
+            }
         }
         let peer_pairs: Vec<(u64, String)> = cfg
             .peers
@@ -14833,7 +15405,7 @@ impl MultiRaftClusterNode {
                                             peer_id,
                                             &peer_addr,
                                             &req,
-                                            group.key_ring().or(me.key_ring.as_ref()),
+                                            group.key_ring(),
                                         )
                                     } else {
                                         Ok(SnapshotSendOutcome::PeerNotCapable)
@@ -18750,6 +19322,10 @@ fn load_owned_traces(
     let raw = fs::read(path)?;
     let active_kr = key_ring.filter(|k| k.has_master_key());
     let mut plain_owned: Option<Vec<u8>> = None;
+    let allow_mixed_tde_migration = path.parent().is_some_and(|p| {
+        p.join(RAFT_TDE_MIGRATING_MARKER_FILE).exists()
+            && !p.join(RAFT_TDE_MARKER_FILE).exists()
+    });
     let text_bytes: &[u8] = if is_aead_envelope(&raw) {
         let kr = active_kr.ok_or_else(|| {
             DbError::Corruption(format!(
@@ -18759,7 +19335,7 @@ fn load_owned_traces(
         let aad = owned_traces_aad(shard_id);
         plain_owned = Some(kr.decrypt(&aad, &raw)?);
         plain_owned.as_deref().unwrap()
-    } else if active_kr.is_some() {
+    } else if active_kr.is_some() && !allow_mixed_tde_migration {
         return Err(DbError::Corruption(format!(
             "plaintext multi-raft shard {shard_id} owned_traces.state rejected while KMS KeyRing is configured"
         )));
@@ -18794,6 +19370,976 @@ fn load_owned_traces(
         crate::crypto::aead::zeroize_bytes(p);
     }
     res
+}
+
+#[inline]
+fn owned_keys_aad(shard_id: u32) -> [u8; 20] {
+    let mut aad = [0u8; 20];
+    aad[0..16].copy_from_slice(b"raft:owned_keys:");
+    aad[16..20].copy_from_slice(&shard_id.to_le_bytes());
+    aad
+}
+
+const OWNED_KEYS_ENC_FRAME_MAGIC: &[u8; 4] = b"OKD1";
+
+fn seal_owned_keys_frame(shard_id: u32, plain: &mut [u8], kr: &KeyRing) -> Result<Vec<u8>> {
+    let aad = owned_keys_aad(shard_id);
+    let sealed_res = kr.encrypt(&aad, plain);
+    crate::crypto::aead::zeroize_bytes(plain);
+    let sealed = sealed_res?;
+    let len: u32 = sealed.len().try_into().map_err(|_| {
+        DbError::Corruption("owned_keys.state encrypted frame exceeds u32 length".into())
+    })?;
+    let mut frame = Vec::with_capacity(8 + sealed.len());
+    frame.extend_from_slice(OWNED_KEYS_ENC_FRAME_MAGIC);
+    frame.extend_from_slice(&len.to_le_bytes());
+    frame.extend_from_slice(&sealed);
+    Ok(frame)
+}
+
+fn parse_owned_keys_lines(text_bytes: &[u8], set: &mut HashSet<String>) -> Result<()> {
+    let text = std::str::from_utf8(text_bytes)
+        .map_err(|e| DbError::Corruption(format!("corrupt UTF-8 in owned_keys.state: {e}")))?;
+    for line in text.lines() {
+        let t = line.trim();
+        if t.is_empty() {
+            continue;
+        }
+        let encoded = t.strip_prefix('+').unwrap_or(t);
+        let parsed = json::parse(encoded)
+            .map_err(|e| DbError::Corruption(format!("corrupt entry in owned_keys.state: {e}")))?;
+        let Some(key) = parsed.as_str() else {
+            return Err(DbError::Corruption(
+                "non-string entry in owned_keys.state".into(),
+            ));
+        };
+        set.insert(key.to_string());
+    }
+    Ok(())
+}
+
+fn persist_owned_keys(
+    path: &Path,
+    shard_id: u32,
+    owned: &HashSet<String>,
+    key_ring: Option<&KeyRing>,
+) -> Result<()> {
+    let mut keys: Vec<&String> = owned.iter().collect();
+    keys.sort();
+    let mut content = String::new();
+    for k in keys {
+        content.push_str(&JsonValue::String(k.clone()).to_canonical_string());
+        content.push('\n');
+    }
+    if let Some(kr) = key_ring.filter(|k| k.has_master_key()) {
+        let mut plain = content.into_bytes();
+        let frame = seal_owned_keys_frame(shard_id, &mut plain, kr)?;
+        atomic_write_file(path, &frame)
+    } else {
+        atomic_write_file(path, content.as_bytes())
+    }
+}
+
+fn append_owned_keys_delta(
+    path: &Path,
+    shard_id: u32,
+    added: &[String],
+    key_ring: Option<&KeyRing>,
+) -> Result<()> {
+    if added.is_empty() {
+        return Ok(());
+    }
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let mut buf = String::new();
+    for k in added {
+        buf.push('+');
+        buf.push_str(&JsonValue::String(k.clone()).to_canonical_string());
+        buf.push('\n');
+    }
+    if let Some(kr) = key_ring.filter(|k| k.has_master_key()) {
+        if !path.exists() {
+            let mut plain = buf.into_bytes();
+            let frame = seal_owned_keys_frame(shard_id, &mut plain, kr)?;
+            return atomic_write_file(path, &frame);
+        }
+        // If a legacy single-envelope file exists on disk, upgrade it to `OKD1` framing once
+        // before appending delta frames so every subsequent delta stays O(delta).
+        {
+            let mut prefix = [0u8; 4];
+            let mut existing = fs::File::open(path)?;
+            let n = existing.read(&mut prefix)?;
+            if n > 0 && &prefix[..n] != OWNED_KEYS_ENC_FRAME_MAGIC {
+                let mut merged = load_owned_keys(path, shard_id, Some(kr))?.unwrap_or_default();
+                for k in added {
+                    merged.insert(k.clone());
+                }
+                return persist_owned_keys(path, shard_id, &merged, Some(kr));
+            }
+        }
+        let mut plain = buf.into_bytes();
+        let frame = seal_owned_keys_frame(shard_id, &mut plain, kr)?;
+        let mut f = OpenOptions::new().create(true).append(true).open(path)?;
+        f.write_all(&frame)?;
+        f.sync_data()?;
+        return Ok(());
+    }
+    let mut f = OpenOptions::new().create(true).append(true).open(path)?;
+    f.write_all(buf.as_bytes())?;
+    f.sync_data()?;
+    Ok(())
+}
+
+fn load_owned_keys(
+    path: &Path,
+    shard_id: u32,
+    key_ring: Option<&KeyRing>,
+) -> Result<Option<HashSet<String>>> {
+    if !path.exists() {
+        return Ok(None);
+    }
+    let raw = fs::read(path)?;
+    let active_kr = key_ring.filter(|k| k.has_master_key());
+    let mut set = HashSet::new();
+    if raw.starts_with(OWNED_KEYS_ENC_FRAME_MAGIC) {
+        let kr = active_kr.ok_or_else(|| {
+            DbError::Corruption(format!(
+                "multi-raft shard {shard_id} owned_keys.state is AEAD-encrypted but no KMS KeyRing was provided"
+            ))
+        })?;
+        let aad = owned_keys_aad(shard_id);
+        let mut pos = 0usize;
+        let mut truncate_to: Option<usize> = None;
+        while pos < raw.len() {
+            let rem = &raw[pos..];
+            if rem.len() < 8 {
+                let valid_prefix = (rem.len() <= 4
+                    && OWNED_KEYS_ENC_FRAME_MAGIC.starts_with(rem))
+                    || (rem.len() > 4 && rem.starts_with(OWNED_KEYS_ENC_FRAME_MAGIC));
+                if pos > 0 && valid_prefix {
+                    truncate_to = Some(pos);
+                    break;
+                }
+                return Err(DbError::Corruption(format!(
+                    "corrupt or truncated OKD1 frame header in shard {shard_id} owned_keys.state"
+                )));
+            }
+            if &rem[0..4] != OWNED_KEYS_ENC_FRAME_MAGIC {
+                return Err(DbError::Corruption(format!(
+                    "corrupt OKD1 frame magic in shard {shard_id} owned_keys.state"
+                )));
+            }
+            let len = u32::from_le_bytes([rem[4], rem[5], rem[6], rem[7]]) as usize;
+            if len == 0 {
+                return Err(DbError::Corruption(format!(
+                    "zero-length OKD1 frame in shard {shard_id} owned_keys.state"
+                )));
+            }
+            let payload_start = pos + 8;
+            if payload_start.saturating_add(len) > raw.len() {
+                if pos > 0 {
+                    truncate_to = Some(pos);
+                    break;
+                }
+                return Err(DbError::Corruption(format!(
+                    "truncated OKD1 frame payload in shard {shard_id} owned_keys.state"
+                )));
+            }
+            let mut plain = kr.decrypt(&aad, &raw[payload_start..payload_start + len])?;
+            let parse_res = parse_owned_keys_lines(&plain, &mut set);
+            crate::crypto::aead::zeroize_bytes(&mut plain);
+            parse_res?;
+            pos = payload_start + len;
+        }
+        if let Some(valid_len) = truncate_to {
+            let f = OpenOptions::new().write(true).open(path)?;
+            f.set_len(valid_len as u64)?;
+            f.sync_data()?;
+        }
+        return Ok(Some(set));
+    }
+    if is_aead_envelope(&raw) {
+        let kr = active_kr.ok_or_else(|| {
+            DbError::Corruption(format!(
+                "multi-raft shard {shard_id} owned_keys.state is AEAD-encrypted but no KMS KeyRing was provided"
+            ))
+        })?;
+        let aad = owned_keys_aad(shard_id);
+        let mut plain = kr.decrypt(&aad, &raw)?;
+        let parse_res = parse_owned_keys_lines(&plain, &mut set);
+        crate::crypto::aead::zeroize_bytes(&mut plain);
+        parse_res?;
+        return Ok(Some(set));
+    }
+    let allow_mixed_tde_migration = path.parent().is_some_and(|p| {
+        p.join(RAFT_TDE_MIGRATING_MARKER_FILE).exists()
+            && !p.join(RAFT_TDE_MARKER_FILE).exists()
+    });
+    if active_kr.is_some() && !allow_mixed_tde_migration {
+        return Err(DbError::Corruption(format!(
+            "plaintext multi-raft shard {shard_id} owned_keys.state rejected while KMS KeyRing is configured"
+        )));
+    }
+    if let Some(last_nl) = raw.iter().rposition(|&b| b == b'\n') {
+        let valid_len = last_nl + 1;
+        parse_owned_keys_lines(&raw[..valid_len], &mut set)?;
+        if valid_len < raw.len() {
+            let f = OpenOptions::new().write(true).open(path)?;
+            f.set_len(valid_len as u64)?;
+            f.sync_data()?;
+        }
+        return Ok(Some(set));
+    }
+    parse_owned_keys_lines(&raw, &mut set)?;
+    Ok(Some(set))
+}
+
+struct SnapshotSendPlan<'a> {
+    accepts_parts: bool,
+    unfiltered_keyed_fallback: Option<&'a TrajectDb>,
+}
+
+static FALLBACK_STAGE_SEQ: AtomicU64 = AtomicU64::new(0);
+const FALLBACK_STAGE_DIR_PREFIX: &str = ".fallback_unfiltered_";
+
+/// Inspect persisted Raft files and sidecars under `persist_dir`, returning `(has_any, has_enc)`
+/// without checking markers or mutating disk.
+fn inspect_raft_dir_encryption(persist_dir: &Path) -> Result<(bool, bool)> {
+    let (mut has_any, mut has_enc) = RaftNode::inspect_persisted_encryption(persist_dir)?;
+    let traces_path = persist_dir.join("owned_traces.state");
+    if traces_path.exists() {
+        let raw = fs::read(&traces_path)?;
+        if !raw.is_empty() {
+            has_any = true;
+            if is_aead_envelope(&raw) {
+                has_enc = true;
+            }
+        }
+    }
+    let keys_path = persist_dir.join("owned_keys.state");
+    if keys_path.exists() {
+        let raw = fs::read(&keys_path)?;
+        if !raw.is_empty() {
+            has_any = true;
+            if raw.starts_with(OWNED_KEYS_ENC_FRAME_MAGIC) || is_aead_envelope(&raw) {
+                has_enc = true;
+            }
+        }
+    }
+    let stream_base = persist_dir.join("snapshot_stream_v2");
+    if let Ok(entries) = fs::read_dir(&stream_base) {
+        for entry in entries.flatten() {
+            let dir_path = entry.path();
+            if !dir_path.is_dir() {
+                continue;
+            }
+            if let Ok(files) = fs::read_dir(&dir_path) {
+                for file in files.flatten() {
+                    let fpath = file.path();
+                    if fpath
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .is_some_and(|n| n.starts_with("chunk_") && n.ends_with(".bin"))
+                    {
+                        let raw = fs::read(&fpath)?;
+                        if !raw.is_empty() {
+                            has_any = true;
+                            if is_aead_envelope(&raw) {
+                                has_enc = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok((has_any, has_enc))
+}
+
+/// Return `true` only when `persist_dir` is an unmigrated legacy all-plaintext Raft shard
+/// directory (no `raft_tde.marker`, at least one existing Raft data file, and ZERO encrypted
+/// Raft files), or an interrupted migration (`raft_tde_migrating.marker` present without
+/// `raft_tde.marker`). Once `raft_tde.marker` exists, this always returns `false`.
+#[cfg(test)]
+#[allow(dead_code)]
+fn is_unmigrated_legacy_plaintext_raft_dir(persist_dir: &Path) -> Result<bool> {
+    if persist_dir.join(RAFT_TDE_MARKER_FILE).exists() {
+        return Ok(false);
+    }
+    if persist_dir.join(RAFT_TDE_MIGRATING_MARKER_FILE).exists() {
+        return Ok(true);
+    }
+    let (has_any, has_enc) = inspect_raft_dir_encryption(persist_dir)?;
+    Ok(has_any && !has_enc)
+}
+
+/// Atomically encrypt every legacy plaintext Raft file in `persist_dir` with `kr` and prune any
+/// obsolete pre-upgrade snapshot generations so zero plaintext Raft state remains on disk.
+fn migrate_plaintext_shard_files_to_kms(
+    persist_dir: &Path,
+    shard_id: u32,
+    raft_node: &mut RaftNode,
+    owned_traces: &HashSet<TraceId>,
+    kr: &KeyRing,
+) -> Result<()> {
+    if persist_dir.join(RAFT_TDE_MARKER_FILE).exists() {
+        return Err(DbError::Corruption(format!(
+            "multi-raft shard {shard_id} already has {RAFT_TDE_MARKER_FILE}; refusing legacy plaintext migration"
+        )));
+    }
+    let migrating_marker = persist_dir.join(RAFT_TDE_MIGRATING_MARKER_FILE);
+    if !migrating_marker.exists() {
+        atomic_write_file(&migrating_marker, b"TDE_MIGRATING1\n")?;
+    }
+    let active_chunks_dir = if raft_node.snapshot_index > 0
+        && !raft_node.snapshot_data.is_empty()
+        && let Some(manifest) = SnapshotStreamManifest::try_from_bytes(&raft_node.snapshot_data)
+    {
+        let chunks_dir = PathBuf::from(&manifest.chunks_dir);
+        for seq in 0..manifest.chunk_count {
+            let chunk_path = chunks_dir.join(snapshot_stream_chunk_file_name(seq));
+            if chunk_path.exists() {
+                let raw = fs::read(&chunk_path)?;
+                if !is_aead_envelope(&raw) {
+                    let enc = encrypt_snapshot_chunk_for_disk(
+                        shard_id,
+                        manifest.applied_index,
+                        seq,
+                        &raw,
+                        Some(kr),
+                    )?;
+                    atomic_write_file(&chunk_path, &enc)?;
+                }
+            }
+        }
+        Some(chunks_dir)
+    } else {
+        None
+    };
+
+    // Prune any obsolete pre-upgrade snapshot chunk directories so zero stale plaintext chunks
+    // remain on disk after migration.
+    let stream_base = persist_dir.join("snapshot_stream_v2");
+    if let Ok(entries) = fs::read_dir(&stream_base) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_dir() && active_chunks_dir.as_ref() != Some(&p) {
+                let _ = fs::remove_dir_all(&p);
+            }
+        }
+    }
+
+    raft_node.migrate_plaintext_to_key_ring(kr.clone())?;
+
+    let traces_path = persist_dir.join("owned_traces.state");
+    if traces_path.exists() {
+        persist_owned_traces(&traces_path, shard_id, owned_traces, Some(kr))?;
+    }
+    let keys_path = persist_dir.join("owned_keys.state");
+    if keys_path.exists()
+        && let Some(mixed_keys) = load_owned_keys(&keys_path, shard_id, Some(kr))?
+    {
+        persist_owned_keys(&keys_path, shard_id, &mixed_keys, Some(kr))?;
+    }
+    Ok(())
+}
+
+fn has_sibling_shard_dir(multi_raft_dir: &Path, self_shard_id: u32) -> bool {
+    const RAFT_STATE_FILES: &[&str] = &[
+        "raft_meta.state",
+        "raft_log.bin",
+        "raft_snapshot.bin",
+        "applied_index.state",
+        "owned_keys.state",
+        "owned_traces.state",
+    ];
+    let Ok(entries) = fs::read_dir(multi_raft_dir) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if let Some(rest) = name_str.strip_prefix("shard_")
+            && let Ok(other_id) = rest.parse::<u32>()
+            && other_id != self_shard_id
+            && entry.path().is_dir()
+            && RAFT_STATE_FILES.iter().any(|f| entry.path().join(f).exists())
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn sweep_stale_fallback_staging_dirs(dir: &Path) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if name
+            .to_str()
+            .is_some_and(|s| s.starts_with(FALLBACK_STAGE_DIR_PREFIX))
+        {
+            let _ = fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
+/// RAII temporary directory holding disk-staged unfiltered version-3 snapshot chunks for a
+/// follower without [`SNAPSHOT_SCOPED_KEYED_CAPABILITY`], encrypted at rest whenever a KMS
+/// `KeyRing` is configured, keeping leader peak RAM bounded to one chunk (~1 MiB) and removing
+/// the staging directory on drop.
+struct StagedFallbackDir {
+    shard_id: u32,
+    applied_index: u64,
+    dir: PathBuf,
+    total_chunks: usize,
+}
+
+impl StagedFallbackDir {
+    fn read_chunk(&self, seq: usize, key_ring: Option<&KeyRing>) -> Result<Vec<u8>> {
+        let path = self.dir.join(snapshot_stream_chunk_file_name(seq));
+        let raw = fs::read(&path)?;
+        decrypt_snapshot_chunk_from_disk(self.shard_id, self.applied_index, seq, &raw, key_ring)
+    }
+}
+
+impl Drop for StagedFallbackDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// Stream a stored snapshot's non-keyed chunks plus a fresh unfiltered version-3 keyed export to
+/// a temporary staging directory on disk (AEAD-encrypted when `key_ring` is configured) for a
+/// peer that does not advertise [`SNAPSHOT_SCOPED_KEYED_CAPABILITY`], so older followers never
+/// drop cross-group trace-linked overlays during `purge_trace_except` without materializing the
+/// full snapshot in leader RAM.
+#[allow(clippy::too_many_arguments)]
+fn stage_stream_chunks_with_unfiltered_keyed<F>(
+    shard_id: u32,
+    applied_index: u64,
+    stage_parent: &Path,
+    first_rebuilt: usize,
+    read_chunk: F,
+    rebuilt_tail: Vec<Vec<u8>>,
+    fallback_db: &TrajectDb,
+    key_ring: Option<&KeyRing>,
+) -> Result<StagedFallbackDir>
+where
+    F: Fn(usize) -> Result<Vec<u8>>,
+{
+    struct ChunkIdentity {
+        shard_id: u32,
+        applied_index: u64,
+        fencing_term: u64,
+        fencing_leader_id: u64,
+        active_features: BTreeMap<String, u64>,
+        apply_level: Option<u32>,
+    }
+
+    let nonce = FALLBACK_STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let stage_dir = stage_parent.join(format!(
+        "{FALLBACK_STAGE_DIR_PREFIX}s{shard_id}_i{applied_index}_p{}_{nonce}",
+        std::process::id()
+    ));
+    fs::create_dir_all(&stage_dir)?;
+    let mut staged = StagedFallbackDir {
+        shard_id,
+        applied_index,
+        dir: stage_dir,
+        total_chunks: 0,
+    };
+
+    let write_staged = |staged: &mut StagedFallbackDir,
+                        mut chunk: SnapshotStreamChunk,
+                        apply_level: Option<u32>|
+     -> Result<()> {
+        // Legacy peers read up to format version 3 (`SNAPSHOT_STREAM_FORMAT_VERSION_PARTS`).
+        chunk.snapshot_format_version = chunk
+            .snapshot_format_version
+            .min(SNAPSHOT_STREAM_FORMAT_VERSION_PARTS);
+        chunk.chunk_seq = staged.total_chunks;
+        chunk.total_chunks = 0;
+        let seq = staged.total_chunks;
+        let path = staged.dir.join(snapshot_stream_chunk_file_name(seq));
+        let plain = chunk.to_bytes_at_level(apply_level);
+        let disk_bytes =
+            encrypt_snapshot_chunk_for_disk(shard_id, applied_index, seq, &plain, key_ring)?;
+        fs::write(&path, disk_bytes)?;
+        staged.total_chunks += 1;
+        Ok(())
+    };
+
+    let mut template: Option<ChunkIdentity> = None;
+    let mut emitted_keyed = false;
+
+    let capture_template =
+        |slot: &mut Option<ChunkIdentity>, chunk: &SnapshotStreamChunk, apply_level: Option<u32>| {
+            if slot.is_none() {
+                *slot = Some(ChunkIdentity {
+                    shard_id: chunk.shard_id,
+                    applied_index: chunk.applied_index,
+                    fencing_term: chunk.fencing_term,
+                    fencing_leader_id: chunk.fencing_leader_id,
+                    active_features: chunk.active_features.clone(),
+                    apply_level,
+                });
+            }
+        };
+
+    let emit_unfiltered_keyed = |staged: &mut StagedFallbackDir,
+                                 tmpl: &ChunkIdentity|
+     -> Result<()> {
+        fallback_db.stream_keyed_tables_chunks(SNAPSHOT_STREAM_KEYED_CHUNK_RAW_BYTES, |kt_json| {
+            write_staged(
+                staged,
+                SnapshotStreamChunk {
+                    snapshot_format_version: SNAPSHOT_FORMAT_VERSION,
+                    shard_id: tmpl.shard_id,
+                    chunk_seq: 0,
+                    total_chunks: 0,
+                    applied_index: tmpl.applied_index,
+                    fencing_term: tmpl.fencing_term,
+                    fencing_leader_id: tmpl.fencing_leader_id,
+                    spans: Vec::new(),
+                    scores: Vec::new(),
+                    custom_tables_json: None,
+                    custom_tables_chunk_json: None,
+                    keyed_tables_json: Some(kt_json),
+                    builtin_schema_extensions_json: None,
+                    databases_json: None,
+                    mv_catalog_json: None,
+                    dictionaries_json: None,
+                    active_features: tmpl.active_features.clone(),
+                    catalog_part: None,
+                },
+                tmpl.apply_level,
+            )
+        })?;
+        Ok(())
+    };
+
+    for seq in 0..first_rebuilt {
+        let bytes = read_chunk(seq)?;
+        let Some((mut chunk, apply_level)) =
+            SnapshotStreamChunk::decode_with_level(&bytes, shard_id).map_err(DbError::from)?
+        else {
+            return Err(DbError::Corruption(format!(
+                "stored snapshot chunk {seq} is not a stream chunk"
+            )));
+        };
+        capture_template(&mut template, &chunk, apply_level);
+        let only_keyed = chunk.keyed_tables_json.is_some()
+            && chunk.spans.is_empty()
+            && chunk.scores.is_empty()
+            && !chunk.carries_catalog();
+        if only_keyed {
+            continue;
+        }
+        chunk.keyed_tables_json = None;
+        if !emitted_keyed && chunk.carries_catalog() {
+            if let Some(ref tmpl) = template {
+                emit_unfiltered_keyed(&mut staged, tmpl)?;
+            }
+            emitted_keyed = true;
+        }
+        write_staged(&mut staged, chunk, apply_level)?;
+    }
+
+    if !emitted_keyed && let Some(ref tmpl) = template {
+        emit_unfiltered_keyed(&mut staged, tmpl)?;
+        emitted_keyed = true;
+    }
+
+    for bytes in rebuilt_tail {
+        let Some((mut chunk, apply_level)) =
+            SnapshotStreamChunk::decode_with_level(&bytes, shard_id).map_err(DbError::from)?
+        else {
+            return Err(DbError::Corruption(
+                "rebuilt tail chunk is not a stream chunk".into(),
+            ));
+        };
+        capture_template(&mut template, &chunk, apply_level);
+        chunk.keyed_tables_json = None;
+        if !emitted_keyed {
+            if let Some(ref tmpl) = template {
+                emit_unfiltered_keyed(&mut staged, tmpl)?;
+            }
+            emitted_keyed = true;
+        }
+        write_staged(&mut staged, chunk, apply_level)?;
+    }
+
+    Ok(staged)
+}
+
+/// Rebuild per-shard keyed ownership in shared-DB mode strictly from explicit scoped snapshot
+/// metadata and this group's own retained applied Raft log entries (never over-claiming unowned
+/// rows from a pre-upgrade unfiltered snapshot).
+fn rebuild_owned_keys_from_snapshot_and_log(
+    shard_id: u32,
+    key_ring: Option<&KeyRing>,
+    raft_node: &RaftNode,
+    persisted_applied: u64,
+) -> HashSet<String> {
+    use crate::storage::eval_lsm::{EvalLsmStore, LsmNamespace};
+
+    let mut rebuilt = HashSet::new();
+    if raft_node.snapshot_index > 0 && !raft_node.snapshot_data.is_empty() {
+        if let Some(manifest) = SnapshotStreamManifest::try_from_bytes(&raft_node.snapshot_data) {
+            let chunks_dir = PathBuf::from(&manifest.chunks_dir);
+            for seq in 0..manifest.chunk_count {
+                let path = chunks_dir.join(snapshot_stream_chunk_file_name(seq));
+                let Ok(raw) = fs::read(&path) else {
+                    continue;
+                };
+                let Ok(bytes) = decrypt_snapshot_chunk_from_disk(
+                    shard_id,
+                    manifest.applied_index,
+                    seq,
+                    &raw,
+                    key_ring,
+                ) else {
+                    continue;
+                };
+                if let Ok(Some((chunk, _))) =
+                    SnapshotStreamChunk::decode_with_level(&bytes, shard_id)
+                {
+                    for sc in &chunk.scores {
+                        rebuilt.insert(EvalLsmStore::composite_key(
+                            LsmNamespace::Score,
+                            &sc.lsm_key(),
+                        ));
+                    }
+                    if let Some(ref kt_json) = chunk.keyed_tables_json {
+                        rebuilt.extend(EvalLsmStore::extract_snapshot_keyed_keys(kt_json, false));
+                    }
+                }
+            }
+        } else if let Ok(snap) =
+            ShardSnapshotPayload::from_bytes(&raft_node.snapshot_data, shard_id)
+        {
+            for sc in &snap.scores {
+                rebuilt.insert(EvalLsmStore::composite_key(
+                    LsmNamespace::Score,
+                    &sc.lsm_key(),
+                ));
+            }
+            if let Some(ref kt_json) = snap.keyed_tables_json {
+                rebuilt.extend(EvalLsmStore::extract_snapshot_keyed_keys(kt_json, false));
+            }
+        }
+    }
+
+    for e in &raft_node.log {
+        if e.index > persisted_applied {
+            continue;
+        }
+        let Ok(cmd) = MultiRaftCmd::from_bytes(&e.command) else {
+            continue;
+        };
+        match cmd {
+            MultiRaftCmd::IngestScoreBatch {
+                scores_json,
+                tenant_scope,
+                ..
+            } => {
+                if let Ok(items) = MultiRaftCmd::parse_scores_lww_json(&scores_json) {
+                    for (mut sc, _) in items {
+                        if let Some(ref ts) = tenant_scope
+                            && !ts.is_empty()
+                        {
+                            if sc.tenant_scope().is_empty() {
+                                sc.set_tenant_scope(ts);
+                            }
+                            if sc.score_id.is_empty() {
+                                sc.score_id =
+                                    crate::model::eval::derive_deterministic_score_id_scoped(
+                                        ts,
+                                        &sc.display_trace_id(),
+                                        sc.display_span_id().as_deref(),
+                                        &sc.name,
+                                        &sc.evaluator_version,
+                                    );
+                            }
+                        }
+                        rebuilt.insert(EvalLsmStore::composite_key(
+                            LsmNamespace::Score,
+                            &sc.lsm_key(),
+                        ));
+                    }
+                }
+            }
+            MultiRaftCmd::ApplyLocalHttpWrite {
+                method,
+                path,
+                body_b64,
+                ..
+            } => {
+                if let Ok(body) = crate::codec::base64::base64_decode(&body_b64) {
+                    extract_keyed_keys_from_local_http_write(&method, &path, &body, &mut rebuilt);
+                }
+            }
+            MultiRaftCmd::ExecuteDdl { sql, .. } => {
+                extract_keyed_keys_from_ddl(&sql, &mut rebuilt);
+            }
+            _ => {}
+        }
+    }
+    rebuilt
+}
+
+fn extract_keyed_keys_from_local_http_write(
+    method: &str,
+    path: &str,
+    body: &[u8],
+    out: &mut HashSet<String>,
+) {
+    use crate::storage::eval_lsm::{EvalLsmStore, LsmNamespace};
+
+    let clean_path = path.trim_end_matches('/');
+    if method.eq_ignore_ascii_case("DELETE") {
+        let segs: Vec<&str> = clean_path.trim_matches('/').split('/').collect();
+        if segs.len() == 4 && segs[0] == "api" && segs[1] == "v1" && segs[2] == "memories" {
+            out.insert(EvalLsmStore::composite_key(LsmNamespace::Memory, segs[3]));
+        }
+        return;
+    }
+    let Ok(text) = std::str::from_utf8(body) else {
+        return;
+    };
+    let Ok(val) = json::parse(text) else {
+        return;
+    };
+    match clean_path {
+        "/api/v1/memories" => {
+            if let Ok(mem) = crate::memory::MemoryRecord::from_json(&val) {
+                out.insert(EvalLsmStore::composite_key(
+                    LsmNamespace::Memory,
+                    &mem.memory_id,
+                ));
+            }
+            if let Some(sup) = val.get("supersedes").and_then(JsonValue::as_str) {
+                out.insert(EvalLsmStore::composite_key(LsmNamespace::Memory, sup));
+            }
+        }
+        "/api/v1/media" | "/api/v1/media/image" => {
+            if let Ok(asset) = crate::multimodal::MediaAsset::from_json(&val) {
+                out.insert(EvalLsmStore::composite_key(
+                    LsmNamespace::MediaAsset,
+                    &asset.lsm_key(),
+                ));
+            }
+        }
+        "/api/v1/computer-use" => {
+            if let Ok(act) = crate::multimodal::ComputerAction::from_json(&val) {
+                out.insert(EvalLsmStore::composite_key(
+                    LsmNamespace::ComputerAction,
+                    &act.lsm_key(),
+                ));
+            }
+        }
+        "/api/v1/voice/sessions" => {
+            if let Ok(sess) = crate::multimodal::VoiceSession::from_json(&val) {
+                out.insert(EvalLsmStore::composite_key(
+                    LsmNamespace::VoiceSession,
+                    &sess.lsm_key(),
+                ));
+            }
+        }
+        "/api/v1/voice/turns" => {
+            if let Ok(turn) = crate::multimodal::VoiceTurn::from_json(&val) {
+                out.insert(EvalLsmStore::composite_key(
+                    LsmNamespace::VoiceTurn,
+                    &turn.lsm_key(),
+                ));
+            }
+        }
+        "/api/v1/media/tracks" => {
+            if let Ok(track) = crate::multimodal::MediaTrack::from_json(&val) {
+                out.insert(EvalLsmStore::composite_key(
+                    LsmNamespace::MediaTrack,
+                    &track.lsm_key(),
+                ));
+                for c in &track.chunks {
+                    let ck = format!("{}:{:010}", track.track_id, c.chunk_index);
+                    out.insert(EvalLsmStore::composite_key(LsmNamespace::MediaChunk, &ck));
+                }
+            }
+        }
+        "/api/v1/robotics/frames" => {
+            if let Ok(frame) = crate::robotics::SensorFrame::from_json(&val) {
+                out.insert(EvalLsmStore::composite_key(
+                    LsmNamespace::SensorFrame,
+                    &frame.lsm_key(),
+                ));
+            }
+        }
+        "/api/v1/robotics/plans" => {
+            if let Ok(plan) = crate::robotics::PlanGraph::from_json(&val) {
+                out.insert(EvalLsmStore::composite_key(
+                    LsmNamespace::PlanGraph,
+                    &plan.lsm_key(),
+                ));
+            }
+        }
+        "/api/v1/rl/signals" => {
+            if let Ok(sig) = crate::model::rl::RlSignal::from_json(&val) {
+                out.insert(EvalLsmStore::composite_key(
+                    LsmNamespace::RlSignal,
+                    &sig.lsm_key(),
+                ));
+            }
+        }
+        "/api/v1/rl/generations" => {
+            if let Ok(gen_rec) = crate::model::rl::PolicyGeneration::from_json(&val) {
+                out.insert(EvalLsmStore::composite_key(
+                    LsmNamespace::Generation,
+                    &gen_rec.generation_id,
+                ));
+            }
+        }
+        "/api/v1/experiments" => {
+            if let Ok(exp) = crate::model::eval::Experiment::from_json(&val) {
+                out.insert(EvalLsmStore::composite_key(
+                    LsmNamespace::Experiment,
+                    &exp.experiment_id,
+                ));
+            }
+        }
+        "/api/v1/datasets" => {
+            if let Ok(ds) = crate::model::eval::DatasetSnapshot::from_json_raft_replay(&val) {
+                out.insert(EvalLsmStore::composite_key(
+                    LsmNamespace::Dataset,
+                    &ds.lsm_key(),
+                ));
+            }
+        }
+        "/api/v1/scores" | "/api/v1/annotations" => {
+            let items: Vec<&JsonValue> = if let Some(arr) = val.as_array() {
+                arr.iter().collect()
+            } else if let Some(arr) = val.get("scores").and_then(JsonValue::as_array) {
+                arr.iter().collect()
+            } else {
+                vec![&val]
+            };
+            for item in items {
+                if let Ok(sc) = EvalScore::from_json(item) {
+                    out.insert(EvalLsmStore::composite_key(
+                        LsmNamespace::Score,
+                        &sc.lsm_key(),
+                    ));
+                }
+            }
+        }
+        "/api/v1/edge/sync" => {
+            if let Some(arr) = val.get("memories").and_then(JsonValue::as_array) {
+                for item in arr {
+                    if let Ok(mem) = crate::memory::MemoryRecord::from_json(item) {
+                        out.insert(EvalLsmStore::composite_key(
+                            LsmNamespace::Memory,
+                            &mem.memory_id,
+                        ));
+                    }
+                }
+            }
+        }
+        "/api/v1/query" => {
+            if let Some(sql) = val
+                .get("query")
+                .or_else(|| val.get("sql"))
+                .and_then(JsonValue::as_str)
+            {
+                extract_keyed_keys_from_ddl(sql, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn extract_keyed_keys_from_ddl(sql: &str, out: &mut HashSet<String>) {
+    use crate::storage::eval_lsm::{EvalLsmStore, LsmNamespace};
+
+    fn clean_ident(tok: &str) -> String {
+        tok.trim_matches(|c: char| matches!(c, '`' | '"' | '\'' | ';' | '(' | ')' | ','))
+            .to_ascii_lowercase()
+    }
+
+    for stmt in sql.split(';') {
+        let tokens: Vec<&str> = stmt.split_whitespace().collect();
+        if tokens.len() < 3 {
+            continue;
+        }
+        let first = tokens[0].to_ascii_uppercase();
+        if matches!(first.as_str(), "GRANT" | "REVOKE") {
+            let kw = if first == "GRANT" { "TO" } else { "FROM" };
+            if let Some(pos) = tokens.iter().position(|t| t.eq_ignore_ascii_case(kw))
+                && let Some(role_tok) = tokens.get(pos + 1)
+            {
+                let name = clean_ident(role_tok);
+                if !name.is_empty() {
+                    out.insert(EvalLsmStore::composite_key(LsmNamespace::Role, &name));
+                }
+            }
+            continue;
+        }
+        if !matches!(first.as_str(), "CREATE" | "ALTER" | "DROP") {
+            continue;
+        }
+        let mut idx = 1usize;
+        if tokens.get(idx).is_some_and(|t| t.eq_ignore_ascii_case("OR"))
+            && tokens
+                .get(idx + 1)
+                .is_some_and(|t| t.eq_ignore_ascii_case("REPLACE"))
+        {
+            idx += 2;
+        }
+        if tokens
+            .get(idx)
+            .is_some_and(|t| t.eq_ignore_ascii_case("UNIQUE") || t.eq_ignore_ascii_case("MATERIALIZED"))
+        {
+            idx += 1;
+        }
+        let Some(kind) = tokens.get(idx) else {
+            continue;
+        };
+        let ns = match kind.to_ascii_uppercase().as_str() {
+            "ROLE" => LsmNamespace::Role,
+            "POLICY" => LsmNamespace::RlsPolicy,
+            "VIEW" => LsmNamespace::MaterializedView,
+            "TRIGGER" => LsmNamespace::Trigger,
+            "INDEX" => LsmNamespace::SecondaryIndex,
+            _ => continue,
+        };
+        idx += 1;
+        if tokens.get(idx).is_some_and(|t| t.eq_ignore_ascii_case("IF")) {
+            if tokens
+                .get(idx + 1)
+                .is_some_and(|t| t.eq_ignore_ascii_case("NOT"))
+                && tokens
+                    .get(idx + 2)
+                    .is_some_and(|t| t.eq_ignore_ascii_case("EXISTS"))
+            {
+                idx += 3;
+            } else if tokens
+                .get(idx + 1)
+                .is_some_and(|t| t.eq_ignore_ascii_case("EXISTS"))
+            {
+                idx += 2;
+            }
+        }
+        if let Some(name_tok) = tokens.get(idx) {
+            let name = clean_ident(name_tok);
+            if !name.is_empty() {
+                out.insert(EvalLsmStore::composite_key(ns, &name));
+            }
+        }
+    }
 }
 
 /// Extract all `TraceId`s touched by a successful `ApplyLocalHttpWrite` (OTLP JSON/Protobuf,
@@ -19149,6 +20695,7 @@ fn compact_snapshot_io(
     let mut cur_spans: Vec<Span> = Vec::new();
     let mut cur_scores: Vec<EvalScore> = Vec::new();
     let mut cur_est_bytes: usize = 0;
+    let keyed_scoped = db.is_shared_raft_store()?;
 
     let write_chunk_file_with_catalog =
         |spans: Vec<Span>,
@@ -19161,10 +20708,12 @@ fn compact_snapshot_io(
          catalog_part: Option<SnapshotCatalogPart>,
          seq: usize|
          -> Result<()> {
-            // Every chunk carries at least the keyed-delete format that upgraded followers
-            // require (`MIN_INSTALLABLE_SNAPSHOT_FORMAT_VERSION`); a chunk with an MV or
-            // dictionary part also needs the parts format.
-            let snapshot_format_version = if catalog_part.is_some() {
+            // Shared-database shard-scoped snapshots carry format version 4 so a node rolled back
+            // to an older release (which reads up to format 3) refuses them instead of purging
+            // another shard's trace-linked overlays; single-group snapshots remain format 3.
+            let snapshot_format_version = if keyed_scoped {
+                SNAPSHOT_STREAM_FORMAT_VERSION_SCOPED_KEYED
+            } else if catalog_part.is_some() {
                 SNAPSHOT_STREAM_FORMAT_VERSION_PARTS.max(SNAPSHOT_FORMAT_VERSION)
             } else {
                 SNAPSHOT_FORMAT_VERSION
@@ -19388,22 +20937,26 @@ fn compact_snapshot_io(
     )?;
 
     // Stream `eval_lsm` keyed tables (scores, memories, media chunks, checkpoints, etc.) in
-    // chunks of about 1 MiB raw JSON (`TRA-64`). Each keyed namespace is read in bounded pages,
-    // never whole. Limit: a single entry larger than the target travels in its own chunk, which
-    // a follower rejects above the 96 MiB raw chunk cap.
-    const SNAPSHOT_STREAM_KEYED_CHUNK_RAW_BYTES: usize = 1024 * 1024;
-    db.stream_keyed_tables_chunks(SNAPSHOT_STREAM_KEYED_CHUNK_RAW_BYTES, |kt_chunk_json| {
-        write_chunk_file(
-            Vec::new(),
-            Vec::new(),
-            None,
-            None,
-            Some(kt_chunk_json),
-            chunk_count,
-        )?;
-        chunk_count += 1;
-        Ok(())
-    })?;
+    // chunks of about 1 MiB raw JSON (`TRA-64`), scoped to this shard group when multiple groups
+    // share one database. Each keyed namespace is read in bounded pages, never whole. Limit: a
+    // single entry larger than the target travels in its own chunk, which a follower rejects above
+    // the 96 MiB raw chunk cap.
+    db.stream_keyed_tables_chunks_for_shard(
+        shard_id,
+        SNAPSHOT_STREAM_KEYED_CHUNK_RAW_BYTES,
+        |kt_chunk_json| {
+            write_chunk_file(
+                Vec::new(),
+                Vec::new(),
+                None,
+                None,
+                Some(kt_chunk_json),
+                chunk_count,
+            )?;
+            chunk_count += 1;
+            Ok(())
+        },
+    )?;
 
     // Emit each catalog component in its own dedicated chunk so large MV state, dictionaries,
     // databases, and built-in schema extensions never share a single combined chunk budget.
@@ -19466,7 +21019,11 @@ fn compact_snapshot_io(
 
     let chunks_dir = promote_snapshot_stream_dir(persist_dir, &tmp_dir, target_idx)?;
     let manifest = SnapshotStreamManifest {
-        snapshot_format_version: Some(SNAPSHOT_FORMAT_VERSION),
+        snapshot_format_version: Some(if keyed_scoped {
+            SNAPSHOT_STREAM_FORMAT_VERSION_SCOPED_KEYED
+        } else {
+            SNAPSHOT_FORMAT_VERSION
+        }),
         shard_id,
         applied_index: target_idx,
         fencing_term: cur_term,
@@ -19475,6 +21032,46 @@ fn compact_snapshot_io(
         chunks_dir: chunks_dir.to_string_lossy().into_owned(),
     };
     let snap_bytes = manifest.to_bytes();
+
+    // On shared-DB deployments only, identify prunable owned keys off the apply lock and off the
+    // global DB write lock in bounded read-locked batches so compaction never stalls writers.
+    let prune_plan = if keyed_scoped {
+        let (applied_before, candidates, prune_tombstones) = {
+            let rt = runtime
+                .lock()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            // Prune tombstoned keys ONLY when every peer has already applied up to `target_idx`
+            // (or in single-node mode). Never prune tombstones on follower compaction, because a
+            // follower may later become leader and need to ship authoritative deletes to a lagging
+            // replica so erased memories/traces are never resurrected.
+            let prune_tombstones = rt.node.peers.is_empty()
+                || (rt.node.role == RaftRole::Leader
+                    && rt
+                        .node
+                        .peers
+                        .iter()
+                        .all(|&pid| rt.node.match_index.get(&pid).copied().unwrap_or(0) >= target_idx));
+            (
+                rt.node.last_applied,
+                rt.owned_keys.iter().cloned().collect::<Vec<String>>(),
+                prune_tombstones,
+            )
+        };
+        if candidates.is_empty() {
+            None
+        } else {
+            let sst_gen_before = db.eval_lsm_next_sst_id()?;
+            let prunable = db.find_prunable_raft_shard_keys(&candidates, prune_tombstones)?;
+            if prunable.is_empty() {
+                None
+            } else {
+                Some((applied_before, sst_gen_before, prunable))
+            }
+        }
+    } else {
+        None
+    };
+
     // Strict lock ordering: `snapshot_io_lock -> apply_lock -> runtime`.
     // Holding `_apply_guard` across reading fresh `rt.owned_traces` AND `persist_owned_traces`
     // eliminates the race where `apply_committed` appends a new trace delta and gets clobbered
@@ -19482,7 +21079,12 @@ fn compact_snapshot_io(
     let _apply_guard = apply_lock
         .lock()
         .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-    let final_owned = {
+    let sst_gen_after = if prune_plan.is_some() {
+        Some(db.eval_lsm_next_sst_id()?)
+    } else {
+        None
+    };
+    let (final_owned, final_owned_keys, pruned_to_sync) = {
         let mut rt = runtime
             .lock()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
@@ -19499,14 +21101,32 @@ fn compact_snapshot_io(
                 merged.insert(*tid);
             }
         }
-        merged
+        let mut pruned_to_sync = Vec::new();
+        if let Some((applied_before, sst_gen_before, prunable)) = prune_plan
+            && rt.node.last_applied == applied_before
+            && sst_gen_after == Some(sst_gen_before)
+        {
+            for ck in prunable {
+                if rt.owned_keys.remove(&ck) {
+                    pruned_to_sync.push(ck);
+                }
+            }
+        }
+        (merged, rt.owned_keys.clone(), pruned_to_sync)
     };
+    if !pruned_to_sync.is_empty() {
+        db.remove_raft_shard_keys(shard_id, &pruned_to_sync)?;
+    }
     persist_owned_traces(
         &persist_dir.join("owned_traces.state"),
         shard_id,
         &final_owned,
         key_ring,
     )?;
+    let owned_keys_path = persist_dir.join("owned_keys.state");
+    if !final_owned_keys.is_empty() || owned_keys_path.exists() {
+        persist_owned_keys(&owned_keys_path, shard_id, &final_owned_keys, key_ring)?;
+    }
     Ok(target_idx)
 }
 
@@ -37332,7 +38952,16 @@ mod routed_replication_tests {
 
         // Outside the group's scope this thread checks the build's highest level, below the
         // chunks' level.
-        match transport.send_install_snapshot_to_peer(&addr, 7, &req, None, false) {
+        match transport.send_install_snapshot_to_peer(
+            &addr,
+            7,
+            &req,
+            None,
+            SnapshotSendPlan {
+                accepts_parts: false,
+                unfiltered_keyed_fallback: None,
+            },
+        ) {
             Err(e) => assert!(is_apply_level_refusal(&e), "{e}"),
             Ok(_) => panic!("a chunk above the build's highest level decoded outside the scope"),
         }
@@ -38550,6 +40179,2378 @@ mod routed_replication_tests {
 
         node.set_partitioned(false);
         node.stop();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn owned_keys_state_persists_across_restart_and_encrypts_with_shard_aad() {
+        let dir = temp_dir("owned_keys_state_roundtrip");
+        let plain_path = dir.join("plain_owned_keys.state");
+        let special_key = "7:mem+with\nnewline\"and\"quote".to_string();
+        let initial = HashSet::from(["7:mem_alpha".to_string(), special_key.clone()]);
+        persist_owned_keys(&plain_path, 0, &initial, None).unwrap();
+        append_owned_keys_delta(&plain_path, 0, &["15:role_reader".to_string()], None).unwrap();
+        let loaded = load_owned_keys(&plain_path, 0, None).unwrap().unwrap();
+        assert_eq!(loaded.len(), 3);
+        assert!(loaded.contains("7:mem_alpha"));
+        assert!(loaded.contains(&special_key));
+        assert!(loaded.contains("15:role_reader"));
+
+        // AEAD-encrypted owned_keys.state (`OKD1` frames): zero plaintext leakage, O(delta)
+        // encrypted append, tamper/truncation/downgrade/cross-shard AAD fail closed.
+        let kr = KeyRing::new(1, [0x5Au8; 32]);
+        let enc_path = dir.join("enc_owned_keys.state");
+        let secret_key = "7:secret_canary_memory_key".to_string();
+        let delta_secret = "7:delta_canary_memory_key".to_string();
+        let enc_set = HashSet::from([secret_key.clone()]);
+        persist_owned_keys(&enc_path, 0, &enc_set, Some(&kr)).unwrap();
+        let initial_len = fs::read(&enc_path).unwrap().len();
+        append_owned_keys_delta(&enc_path, 0, std::slice::from_ref(&delta_secret), Some(&kr))
+            .unwrap();
+        let raw = fs::read(&enc_path).unwrap();
+        assert!(raw.starts_with(OWNED_KEYS_ENC_FRAME_MAGIC));
+        assert!(
+            raw.len() > initial_len,
+            "encrypted delta append must append an OKD1 frame"
+        );
+        assert!(
+            !raw.windows(secret_key.len())
+                .any(|w| w == secret_key.as_bytes()),
+            "encrypted owned_keys.state must not contain initial plaintext key bytes"
+        );
+        assert!(
+            !raw.windows(delta_secret.len())
+                .any(|w| w == delta_secret.as_bytes()),
+            "encrypted owned_keys.state must not contain appended delta plaintext key bytes"
+        );
+        let expected_enc = HashSet::from([secret_key, delta_secret]);
+        assert_eq!(
+            load_owned_keys(&enc_path, 0, Some(&kr)).unwrap(),
+            Some(expected_enc)
+        );
+        // Cross-shard AAD check must fail closed.
+        assert!(load_owned_keys(&enc_path, 1, Some(&kr)).is_err());
+        // Missing keyring must fail closed.
+        assert!(load_owned_keys(&enc_path, 0, None).is_err());
+        // 1-bit tamper in a complete frame must fail closed.
+        let mut tampered = raw.clone();
+        let mid = tampered.len() / 2;
+        tampered[mid] ^= 0x01;
+        fs::write(&enc_path, &tampered).unwrap();
+        assert!(load_owned_keys(&enc_path, 0, Some(&kr)).is_err());
+        // Truncated atomic frame 0 must fail closed.
+        fs::write(&enc_path, &raw[..initial_len - 3]).unwrap();
+        assert!(load_owned_keys(&enc_path, 0, Some(&kr)).is_err());
+        // Mid-file bad magic after frame 0 must fail closed.
+        let mut bad_magic = raw[..initial_len].to_vec();
+        bad_magic.extend_from_slice(b"XXXX\x01\x00\x00\x00");
+        fs::write(&enc_path, &bad_magic).unwrap();
+        assert!(load_owned_keys(&enc_path, 0, Some(&kr)).is_err());
+        // Torn EOF payload on appended frame 1 must cleanly recover frame 0 and truncate tail.
+        fs::write(&enc_path, &raw[..raw.len() - 3]).unwrap();
+        assert_eq!(
+            load_owned_keys(&enc_path, 0, Some(&kr)).unwrap(),
+            Some(enc_set.clone())
+        );
+        assert_eq!(fs::read(&enc_path).unwrap().len(), initial_len);
+        // Torn EOF header on appended frame 1 must cleanly recover frame 0 and truncate tail.
+        fs::write(&enc_path, &raw[..initial_len + 3]).unwrap();
+        assert_eq!(
+            load_owned_keys(&enc_path, 0, Some(&kr)).unwrap(),
+            Some(enc_set)
+        );
+        assert_eq!(fs::read(&enc_path).unwrap().len(), initial_len);
+        // Plaintext downgrade while KMS is configured must fail closed.
+        fs::write(&enc_path, "\"7:plain_downgrade\"\n").unwrap();
+        assert!(load_owned_keys(&enc_path, 0, Some(&kr)).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mixed_version_peer_without_scoped_keyed_capability_receives_unfiltered_v3_snapshot() {
+        let dir = temp_dir("scoped_keyed_capability");
+        let db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("db"))).unwrap());
+        db.pre_register_multi_raft_shards(&[0, 1]).unwrap();
+        let peers = HashMap::from([
+            (2u64, "127.0.0.1:19982".to_string()),
+            (3u64, "127.0.0.1:19983".to_string()),
+        ]);
+        let g0 = ShardRaftGroup::open(
+            ShardRaftConfig::new(0, 1, "127.0.0.1:0", peers.clone(), dir.join("mr"), db.clone())
+                .with_shared_db(true)
+                .with_snapshot_interval_entries(0),
+        )
+        .unwrap();
+        let g1 = ShardRaftGroup::open(
+            ShardRaftConfig::new(1, 1, "127.0.0.1:0", peers, dir.join("mr"), db.clone())
+                .with_shared_db(true)
+                .with_snapshot_interval_entries(0),
+        )
+        .unwrap();
+
+        let admin_rp = ReplicatedPrincipal {
+            actor: "admin".into(),
+            resolved_role: None,
+            is_admin: true,
+            is_superuser: true,
+            can_write: true,
+            tenant_scopes: Vec::new(),
+            unscoped_single_tenant: false,
+            auth_method: "api_key".into(),
+        };
+        let tid = TraceId::new_random();
+        let g0_body = format!(
+            r#"{{"memory_id":"m_g0_linked","user_id":"u0","source_trace_id":"{}","valid_from_ns":1,"recorded_ns":100,"content":"g0_overlay"}}"#,
+            tid.to_hex()
+        );
+        let g1_body = r#"{"memory_id":"m_g1_owned","user_id":"u1","valid_from_ns":1,"recorded_ns":100,"content":"g1_overlay"}"#;
+        let mk_write = |body: &str| MultiRaftCmd::ApplyLocalHttpWrite {
+            fencing_term: 1,
+            method: "POST".into(),
+            path: "/api/v1/memories".into(),
+            query: String::new(),
+            body_b64: crate::codec::base64::base64_encode(body.as_bytes()),
+            headers: BTreeMap::new(),
+            auth_token: None,
+            principal: Some(admin_rp.clone()),
+        };
+
+        let ae0 = AppendEntriesReq {
+            term: 1,
+            leader_id: 1,
+            prev_log_index: 0,
+            prev_log_term: 0,
+            entries: vec![RaftLogEntry {
+                index: 1,
+                term: 1,
+                command: mk_write(&g0_body).to_bytes(),
+            }],
+            leader_commit: 1,
+        };
+        let _ = g0.handle_append_entries_deferred(&ae0).unwrap();
+        g0.apply_committed().unwrap();
+
+        let ae1 = AppendEntriesReq {
+            term: 1,
+            leader_id: 1,
+            prev_log_index: 0,
+            prev_log_term: 0,
+            entries: vec![RaftLogEntry {
+                index: 1,
+                term: 1,
+                command: mk_write(g1_body).to_bytes(),
+            }],
+            leader_commit: 1,
+        };
+        let _ = g1.handle_append_entries_deferred(&ae1).unwrap();
+        g1.apply_committed().unwrap();
+
+        let snap_idx = g1.force_compact_snapshot().unwrap();
+        assert_eq!(snap_idx, 1);
+        let (snap_data, snap_term) = {
+            let rt = g1.runtime.lock().unwrap();
+            (rt.node.snapshot_data.clone(), rt.node.snapshot_term)
+        };
+        let req = InstallSnapshotReq {
+            term: 2,
+            leader_id: 1,
+            last_included_index: snap_idx,
+            last_included_term: snap_term,
+            data: snap_data,
+        };
+
+        // Peer 2 lacks `SNAPSHOT_SCOPED_KEYED_CAPABILITY` (previous build); peer 3 advertises it.
+        {
+            let mut rt = g1.runtime.lock().unwrap();
+            rt.peer_supported_ops.insert(
+                2,
+                vec![
+                    SNAPSHOT_FORMAT_V3_CAPABILITY.to_string(),
+                    SNAPSHOT_STREAM_V3_CAPABILITY.to_string(),
+                ],
+            );
+            rt.peer_supported_ops.insert(
+                3,
+                vec![
+                    SNAPSHOT_FORMAT_V3_CAPABILITY.to_string(),
+                    SNAPSHOT_STREAM_V3_CAPABILITY.to_string(),
+                    SNAPSHOT_SCOPED_KEYED_CAPABILITY.to_string(),
+                ],
+            );
+        }
+
+        let captured_keyed: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let captured_versions: Arc<Mutex<Vec<u32>>> = Arc::new(Mutex::new(Vec::new()));
+        let cap_ref = captured_keyed.clone();
+        let ver_ref = captured_versions.clone();
+        let (addr, stop) = spawn_raft_stub(move |line, body| {
+            if line.contains(INSTALL_SNAPSHOT_ROUTED_ACTION) {
+                let v = json::parse(body).unwrap();
+                let b64 = v.get("data_b64").and_then(JsonValue::as_str).unwrap();
+                let raw = crate::codec::base64::base64_decode(b64).unwrap();
+                let chunk = SnapshotStreamChunk::try_from_bytes(&raw, 1)
+                    .unwrap()
+                    .expect("stream chunk");
+                ver_ref.lock().unwrap().push(chunk.snapshot_format_version);
+                if let Some(kt) = chunk.keyed_tables_json {
+                    cap_ref.lock().unwrap().push(kt);
+                }
+                (
+                    200,
+                    format!(
+                        r#"{{"term":2,"success":true,"protocol_version":{MULTI_RAFT_PROTOCOL_VERSION},"supported_ops":["{SNAPSHOT_FORMAT_V3_CAPABILITY}"]}}"#
+                    ),
+                )
+            } else {
+                (404, r#"{"error":"not found"}"#.to_string())
+            }
+        });
+        let transport = MultiRaftTransport::plain();
+
+        // 1. Peer 2 (without `snapshot_scoped_keyed`): receives unfiltered v3 keyed chunks
+        // containing both `m_g0_linked` and `m_g1_owned`, without `keyed_shard_owned`.
+        match g1.send_snapshot_to_peer(&transport, 2, &addr, &req, None).unwrap() {
+            SnapshotSendOutcome::Sent(resp, _, _) => assert!(resp.success),
+            _ => panic!("expected snapshot send to succeed for peer 2"),
+        }
+        let legacy_versions = std::mem::take(&mut *captured_versions.lock().unwrap());
+        assert!(
+            !legacy_versions.is_empty()
+                && legacy_versions
+                    .iter()
+                    .all(|&v| v <= SNAPSHOT_STREAM_FORMAT_VERSION_PARTS),
+            "peer without scoped-keyed capability must receive format <= 3 chunks: {legacy_versions:?}"
+        );
+        let legacy_keyed = std::mem::take(&mut *captured_keyed.lock().unwrap());
+        assert!(!legacy_keyed.is_empty(), "peer 2 must receive keyed chunks");
+        assert!(
+            legacy_keyed.iter().any(|k| k.contains("m_g0_linked")),
+            "peer without scoped-keyed capability must receive unfiltered keyed rows: {legacy_keyed:?}"
+        );
+        assert!(
+            legacy_keyed.iter().any(|k| k.contains("m_g1_owned")),
+            "peer 2 must receive group-1 keyed row"
+        );
+        assert!(
+            legacy_keyed.iter().all(|k| !k.contains("keyed_shard_owned")),
+            "unfiltered v3 fallback must omit keyed_shard_owned trailer"
+        );
+
+        // 2. Peer 3 (with `snapshot_scoped_keyed`): receives scoped keyed chunks omitting
+        // `m_g0_linked` from data rows while listing `"7:m_g0_linked"` in `keyed_omitted_keys`,
+        // and carrying `m_g1_owned` + `keyed_shard_owned`.
+        match g1.send_snapshot_to_peer(&transport, 3, &addr, &req, None).unwrap() {
+            SnapshotSendOutcome::Sent(resp, _, _) => assert!(resp.success),
+            _ => panic!("expected snapshot send to succeed for peer 3"),
+        }
+        let scoped_versions = std::mem::take(&mut *captured_versions.lock().unwrap());
+        assert!(
+            !scoped_versions.is_empty()
+                && scoped_versions
+                    .iter()
+                    .all(|&v| v == SNAPSHOT_STREAM_FORMAT_VERSION_SCOPED_KEYED),
+            "peer with scoped-keyed capability must receive format 4 scoped chunks: {scoped_versions:?}"
+        );
+        let scoped_keyed = std::mem::take(&mut *captured_keyed.lock().unwrap());
+        assert!(!scoped_keyed.is_empty(), "peer 3 must receive keyed chunks");
+        let mut saw_g1_row = false;
+        let mut saw_g0_omitted = false;
+        let mut saw_shard_owned = false;
+        for chunk_json in &scoped_keyed {
+            let parsed = json::parse(chunk_json).unwrap();
+            let arr = parsed
+                .as_array()
+                .expect("keyed_tables_json must be a JSON array");
+            let (rows, tail) = match arr.split_last() {
+                Some((t, r)) if t.get("keyed_versions_ns").is_some() => (r, Some(t)),
+                _ => (arr, None),
+            };
+            for row in rows {
+                let s = row.to_canonical_string();
+                assert!(
+                    !s.contains("m_g0_linked"),
+                    "peer with scoped-keyed capability must not receive group-0 owned data rows: {s}"
+                );
+                if s.contains("m_g1_owned") {
+                    saw_g1_row = true;
+                }
+            }
+            if let Some(t) = tail {
+                if let Some(omitted) = t.get("keyed_omitted_keys").and_then(JsonValue::as_array)
+                    && omitted
+                        .iter()
+                        .any(|v| v.as_str() == Some("7:m_g0_linked"))
+                {
+                    saw_g0_omitted = true;
+                }
+                if t.get("keyed_shard_owned").is_some() {
+                    saw_shard_owned = true;
+                }
+            }
+        }
+        assert!(saw_g1_row, "peer 3 must receive group-1 owned row");
+        assert!(
+            saw_g0_omitted,
+            "scoped snapshot must record omitted live overlay key in keyed_omitted_keys: {scoped_keyed:?}"
+        );
+        assert!(
+            saw_shard_owned,
+            "scoped snapshot must carry keyed_shard_owned trailer"
+        );
+
+        stop.store(true, Ordering::Release);
+        drop((g0, g1, db));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn deterministic_shared_store_before_second_group_opens_and_unregister_on_remove() {
+        let dir = temp_dir("deterministic_shared_store");
+        let db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("db"))).unwrap());
+        let src_db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("src_db"))).unwrap());
+
+        // Pre-register configured shard IDs BEFORE group 0 opens.
+        db.pre_register_multi_raft_shards(&[0, 1]).unwrap();
+        assert!(db.is_shared_raft_store().unwrap());
+
+        let mgr = MultiRaftManager::new(2, dir.join("mr"), "127.0.0.1:0");
+        let peers = HashMap::from([(1u64, "127.0.0.1:19981".to_string())]);
+        let g0 = mgr
+            .open_and_add_shard(
+                ShardRaftConfig::new(0, 2, "127.0.0.1:0", peers.clone(), dir.join("mr"), db.clone())
+                    .with_shared_db(true),
+            )
+            .unwrap();
+
+        // Group 1 has NOT opened yet on `mgr`, but `db` already holds a newer v200 row.
+        let mk_mem = |id: &str, ver: u64, content: &str| {
+            crate::memory::MemoryRecord::from_json(
+                &json::parse(&format!(
+                    r#"{{"memory_id":"{id}","user_id":"{id}","valid_from_ns":1,"recorded_ns":{ver},"content":"{content}"}}"#
+                ))
+                .unwrap(),
+            )
+            .unwrap()
+        };
+        db.put_memory(mk_mem("g1_newer", 200, "v2")).unwrap();
+        src_db.put_memory(mk_mem("g1_newer", 100, "v1")).unwrap();
+        let mut src_chunks = Vec::new();
+        src_db
+            .stream_keyed_tables_chunks(64 * 1024, |c| {
+                src_chunks.push(c);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(src_chunks.len(), 1);
+
+        // Deliver a flagless v3 snapshot on group 0 BEFORE group 1 opens: because shared-store
+        // detection is deterministic (not attach-order dependent), group 0 must not regress v200.
+        let chunk = SnapshotStreamChunk {
+            snapshot_format_version: SNAPSHOT_FORMAT_VERSION,
+            shard_id: 0,
+            chunk_seq: 0,
+            total_chunks: 1,
+            applied_index: 2,
+            fencing_term: 1,
+            fencing_leader_id: 1,
+            spans: Vec::new(),
+            scores: Vec::new(),
+            custom_tables_json: None,
+            custom_tables_chunk_json: None,
+            keyed_tables_json: Some(src_chunks.remove(0)),
+            builtin_schema_extensions_json: None,
+            databases_json: None,
+            mv_catalog_json: None,
+            dictionaries_json: None,
+            active_features: BTreeMap::new(),
+            catalog_part: None,
+        };
+        let req = InstallSnapshotReq {
+            term: 1,
+            leader_id: 1,
+            last_included_index: 2,
+            last_included_term: 1,
+            data: chunk.to_bytes(),
+        };
+        assert!(g0.handle_install_snapshot_chunk(&req, 0, 1, true).unwrap().success);
+        let rows = db.query("SELECT content FROM memories WHERE memory_id = 'g1_newer'").unwrap().rows;
+        assert_eq!(rows[0][0].as_str(), Some("v2"));
+
+        // Attach group 1, then remove group 1 via `remove_shard_group`: shard 1 unregisters cleanly.
+        let _g1 = mgr
+            .open_and_add_shard(
+                ShardRaftConfig::new(1, 2, "127.0.0.1:0", peers, dir.join("mr"), db.clone())
+                    .with_shared_db(true),
+            )
+            .unwrap();
+        assert!(db.is_shared_raft_store().unwrap());
+        assert!(mgr.remove_shard_group(1).is_some());
+        assert!(
+            !db.is_shared_raft_store().unwrap(),
+            "removing the second shard group must unregister it from the shared store"
+        );
+
+        drop((g0, mgr, db, src_db));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn failed_raft_apply_rolls_back_newly_recorded_key_ownership() {
+        let dir = temp_dir("rollback_key_ownership");
+        let db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("db"))).unwrap());
+        db.pre_register_multi_raft_shards(&[0, 1]).unwrap();
+        let mem = crate::memory::MemoryRecord::from_json(
+            &json::parse(
+                r#"{"memory_id":"rb_mem","user_id":"u0","valid_from_ns":1,"recorded_ns":100,"content":"val"}"#,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        {
+            let _scope = ScopedRaftApplyEntry::enter(0, 1);
+            db.put_memory(mem).unwrap();
+            let (touched, newly_owned) = _scope.take_touched_keyed();
+            assert_eq!(touched, vec!["7:rb_mem".to_string()]);
+            assert_eq!(newly_owned, vec!["7:rb_mem".to_string()]);
+            db.rollback_raft_shard_keys(0, &newly_owned);
+        }
+        // After rollback, shard 0 no longer owns `7:rb_mem`, so shard 1 sees it as unowned (not excluded).
+        let mut chunks = Vec::new();
+        db.stream_keyed_tables_chunks_for_shard(1, 64 * 1024, |c| {
+            chunks.push(c);
+            Ok(())
+        })
+        .unwrap();
+        assert!(
+            chunks.iter().any(|c| c.contains("rb_mem")),
+            "rolled-back key ownership must not remain attached to shard 0"
+        );
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn asymmetric_ownership_trace_reconciliation_preserves_leader_omitted_overlay() {
+        let dir = temp_dir("asymmetric_ownership_reconcile");
+        let leader_db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("leader_db"))).unwrap());
+        leader_db.pre_register_multi_raft_shards(&[0, 1]).unwrap();
+        let follower_db =
+            Arc::new(TrajectDb::open(DbConfig::new(dir.join("follower_db"))).unwrap());
+        follower_db.pre_register_multi_raft_shards(&[0, 1]).unwrap();
+
+        let leader_peers = HashMap::from([(2u64, "127.0.0.1:19992".to_string())]);
+        let follower_peers = HashMap::from([(1u64, "127.0.0.1:19991".to_string())]);
+        let g0_leader = ShardRaftGroup::open(
+            ShardRaftConfig::new(
+                0,
+                1,
+                "127.0.0.1:0",
+                leader_peers.clone(),
+                dir.join("mr_leader"),
+                leader_db.clone(),
+            )
+            .with_shared_db(true)
+            .with_snapshot_interval_entries(0),
+        )
+        .unwrap();
+        let g1_leader = ShardRaftGroup::open(
+            ShardRaftConfig::new(
+                1,
+                1,
+                "127.0.0.1:0",
+                leader_peers,
+                dir.join("mr_leader"),
+                leader_db.clone(),
+            )
+            .with_shared_db(true)
+            .with_snapshot_interval_entries(0),
+        )
+        .unwrap();
+        let _g0_follower = ShardRaftGroup::open(
+            ShardRaftConfig::new(
+                0,
+                2,
+                "127.0.0.1:0",
+                follower_peers.clone(),
+                dir.join("mr_follower"),
+                follower_db.clone(),
+            )
+            .with_shared_db(true)
+            .with_snapshot_interval_entries(0),
+        )
+        .unwrap();
+        let g1_follower = ShardRaftGroup::open(
+            ShardRaftConfig::new(
+                1,
+                2,
+                "127.0.0.1:0",
+                follower_peers,
+                dir.join("mr_follower"),
+                follower_db.clone(),
+            )
+            .with_shared_db(true)
+            .with_snapshot_interval_entries(0),
+        )
+        .unwrap();
+
+        let tid = TraceId::new_random();
+        let keep_span = crate::Span {
+            trace_id: tid,
+            span_id: crate::SpanId::new_random(),
+            name: "keep_span".into(),
+            ..crate::Span::default()
+        };
+        let drop_span = crate::Span {
+            trace_id: tid,
+            span_id: crate::SpanId::new_random(),
+            name: "drop_span".into(),
+            ..crate::Span::default()
+        };
+        let admin_rp = ReplicatedPrincipal {
+            actor: "admin".into(),
+            resolved_role: None,
+            is_admin: true,
+            is_superuser: true,
+            can_write: true,
+            tenant_scopes: Vec::new(),
+            unscoped_single_tenant: false,
+            auth_method: "api_key".into(),
+        };
+        let g0_body = format!(
+            r#"{{"memory_id":"m_asym_linked","user_id":"u0","source_trace_id":"{}","valid_from_ns":1,"recorded_ns":100,"content":"keep_me"}}"#,
+            tid.to_hex()
+        );
+        // Leader group 0 owns `7:m_asym_linked`.
+        let ae_g0 = AppendEntriesReq {
+            term: 1,
+            leader_id: 1,
+            prev_log_index: 0,
+            prev_log_term: 0,
+            entries: vec![RaftLogEntry {
+                index: 1,
+                term: 1,
+                command: MultiRaftCmd::ApplyLocalHttpWrite {
+                    fencing_term: 1,
+                    method: "POST".into(),
+                    path: "/api/v1/memories".into(),
+                    query: String::new(),
+                    body_b64: crate::codec::base64::base64_encode(g0_body.as_bytes()),
+                    headers: BTreeMap::new(),
+                    auth_token: None,
+                    principal: Some(admin_rp),
+                }
+                .to_bytes(),
+            }],
+            leader_commit: 1,
+        };
+        let _ = g0_leader.handle_append_entries_deferred(&ae_g0).unwrap();
+        g0_leader.apply_committed().unwrap();
+
+        // Follower has `m_asym_linked` in its DB WITHOUT local shard-0 ownership (asymmetric!).
+        let mem = crate::memory::MemoryRecord::from_json(&json::parse(&g0_body).unwrap()).unwrap();
+        follower_db.put_memory(mem).unwrap();
+
+        // Both leader and follower group 1 ingest `keep_span` and `drop_span` for `tid`.
+        let ingest_cmd = MultiRaftCmd::from_spans(1, &[keep_span, drop_span]).to_bytes();
+        let ae_ingest = AppendEntriesReq {
+            term: 1,
+            leader_id: 1,
+            prev_log_index: 0,
+            prev_log_term: 0,
+            entries: vec![RaftLogEntry {
+                index: 1,
+                term: 1,
+                command: ingest_cmd,
+            }],
+            leader_commit: 1,
+        };
+        let _ = g1_leader.handle_append_entries_deferred(&ae_ingest).unwrap();
+        g1_leader.apply_committed().unwrap();
+        let _ = g1_follower
+            .handle_append_entries_deferred(&ae_ingest)
+            .unwrap();
+        g1_follower.apply_committed().unwrap();
+
+        // Leader group 1 deletes `drop_span` (partial-trace delete) and compacts a snapshot.
+        let del_cmd = MultiRaftCmd::ExecuteDdl {
+            fencing_term: 1,
+            sql: "DELETE FROM spans WHERE name = 'drop_span'".into(),
+            caller_role: None,
+        }
+        .to_bytes();
+        let ae_del = AppendEntriesReq {
+            term: 1,
+            leader_id: 1,
+            prev_log_index: 1,
+            prev_log_term: 1,
+            entries: vec![RaftLogEntry {
+                index: 2,
+                term: 1,
+                command: del_cmd,
+            }],
+            leader_commit: 2,
+        };
+        let _ = g1_leader.handle_append_entries_deferred(&ae_del).unwrap();
+        g1_leader.apply_committed().unwrap();
+        let snap_idx = g1_leader.force_compact_snapshot().unwrap();
+        assert_eq!(snap_idx, 2);
+
+        // Stream leader group 1's snapshot chunks directly into follower group 1.
+        let snap_data = g1_leader.runtime.lock().unwrap().node.snapshot_data.clone();
+        let manifest = SnapshotStreamManifest::try_from_bytes(&snap_data).unwrap();
+        let chunks_dir = PathBuf::from(&manifest.chunks_dir);
+        for seq in 0..manifest.chunk_count {
+            let chunk_bytes = fs::read(chunks_dir.join(snapshot_stream_chunk_file_name(seq))).unwrap();
+            let req = InstallSnapshotReq {
+                term: 1,
+                leader_id: 1,
+                last_included_index: snap_idx,
+                last_included_term: 1,
+                data: chunk_bytes,
+            };
+            let resp = g1_follower
+                .handle_install_snapshot_chunk(
+                    &req,
+                    seq,
+                    manifest.chunk_count,
+                    seq + 1 == manifest.chunk_count,
+                )
+                .unwrap();
+            assert!(resp.success);
+        }
+
+        // Partial-trace reconciliation MUST have removed `drop_span`, kept `keep_span`, AND
+        // preserved `m_asym_linked` despite follower having no local ownership for it!
+        let spans_rows = follower_db
+            .query(&format!(
+                "SELECT name FROM spans WHERE trace_id = '{}' ORDER BY name",
+                tid.to_hex()
+            ))
+            .unwrap()
+            .rows;
+        assert_eq!(spans_rows.len(), 1);
+        assert_eq!(spans_rows[0][0].as_str(), Some("keep_span"));
+        let mem_rows = follower_db
+            .query("SELECT content FROM memories WHERE memory_id = 'm_asym_linked'")
+            .unwrap()
+            .rows;
+        assert_eq!(
+            mem_rows.len(),
+            1,
+            "leader-omitted overlay key must survive follower trace reconciliation even under asymmetric ownership"
+        );
+        assert_eq!(mem_rows[0][0].as_str(), Some("keep_me"));
+
+        drop((g0_leader, g1_leader, _g0_follower, g1_follower, leader_db, follower_db));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn default_add_shard_with_shared_db_flag_closes_attach_order_window() {
+        let dir = temp_dir("default_add_shard_shared_db");
+        let db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("db"))).unwrap());
+        let src_db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("src_db"))).unwrap());
+        let node = MultiRaftClusterNode::spawn(
+            MultiRaftNodeConfig::new(2, "127.0.0.1:0", dir.join("mr"))
+                .with_snapshot_interval_entries(0)
+                .with_shared_db(true),
+        )
+        .unwrap();
+        let peers = HashMap::from([(1u64, "127.0.0.1:19993".to_string())]);
+        let g0 = node.add_shard(0, peers, db.clone(), None).unwrap();
+        assert!(
+            db.is_shared_raft_store().unwrap(),
+            "add_shard on a shared_db node must mark store shared before group 1 opens"
+        );
+
+        let mk_mem = |id: &str, ver: u64, content: &str| {
+            crate::memory::MemoryRecord::from_json(
+                &json::parse(&format!(
+                    r#"{{"memory_id":"{id}","user_id":"{id}","valid_from_ns":1,"recorded_ns":{ver},"content":"{content}"}}"#
+                ))
+                .unwrap(),
+            )
+            .unwrap()
+        };
+        db.put_memory(mk_mem("order_mem", 200, "v2")).unwrap();
+        src_db.put_memory(mk_mem("order_mem", 100, "v1")).unwrap();
+        let mut src_chunks = Vec::new();
+        src_db
+            .stream_keyed_tables_chunks(64 * 1024, |c| {
+                src_chunks.push(c);
+                Ok(())
+            })
+            .unwrap();
+        let chunk = SnapshotStreamChunk {
+            snapshot_format_version: SNAPSHOT_FORMAT_VERSION,
+            shard_id: 0,
+            chunk_seq: 0,
+            total_chunks: 1,
+            applied_index: 2,
+            fencing_term: 1,
+            fencing_leader_id: 1,
+            spans: Vec::new(),
+            scores: Vec::new(),
+            custom_tables_json: None,
+            custom_tables_chunk_json: None,
+            keyed_tables_json: Some(src_chunks.remove(0)),
+            builtin_schema_extensions_json: None,
+            databases_json: None,
+            mv_catalog_json: None,
+            dictionaries_json: None,
+            active_features: BTreeMap::new(),
+            catalog_part: None,
+        };
+        let req = InstallSnapshotReq {
+            term: 1,
+            leader_id: 1,
+            last_included_index: 2,
+            last_included_term: 1,
+            data: chunk.to_bytes(),
+        };
+        assert!(g0.handle_install_snapshot_chunk(&req, 0, 1, true).unwrap().success);
+        let rows = db
+            .query("SELECT content FROM memories WHERE memory_id = 'order_mem'")
+            .unwrap()
+            .rows;
+        assert_eq!(rows[0][0].as_str(), Some("v2"));
+
+        node.stop();
+        drop((g0, node, db, src_db));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn delete_by_filter_rebuild_skips_other_shards_and_compact_prunes_tombstones() {
+        let dir = temp_dir("rebuild_and_prune_owned_keys");
+        let db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("db"))).unwrap());
+        db.pre_register_multi_raft_shards(&[0, 1]).unwrap();
+        let mr_dir = dir.join("mr");
+        let g1 = ShardRaftGroup::open(
+            ShardRaftConfig::new(1, 1, "127.0.0.1:0", HashMap::new(), mr_dir.clone(), db.clone())
+                .with_shared_db(true)
+                .with_snapshot_interval_entries(0),
+        )
+        .unwrap();
+
+        let tid = TraceId::new_random();
+        let admin_rp = ReplicatedPrincipal {
+            actor: "admin".into(),
+            resolved_role: None,
+            is_admin: true,
+            is_superuser: true,
+            can_write: true,
+            tenant_scopes: Vec::new(),
+            unscoped_single_tenant: false,
+            auth_method: "api_key".into(),
+        };
+        let put_g1 = MultiRaftCmd::ApplyLocalHttpWrite {
+            fencing_term: 1,
+            method: "POST".into(),
+            path: "/api/v1/memories".into(),
+            query: String::new(),
+            body_b64: crate::codec::base64::base64_encode(
+                br#"{"memory_id":"m_g1_temp","user_id":"u1","valid_from_ns":1,"recorded_ns":100,"content":"tmp"}"#,
+            ),
+            headers: BTreeMap::new(),
+            auth_token: None,
+            principal: Some(admin_rp),
+        };
+        let del_g1 = MultiRaftCmd::DeleteByFilter {
+            fencing_term: 1,
+            trace_id: None,
+            user_id: Some("u1".into()),
+        };
+        let dbf_cmd = MultiRaftCmd::DeleteByFilter {
+            fencing_term: 1,
+            trace_id: Some(tid.to_hex()),
+            user_id: None,
+        };
+        let ae = AppendEntriesReq {
+            term: 1,
+            leader_id: 1,
+            prev_log_index: 0,
+            prev_log_term: 0,
+            entries: vec![
+                RaftLogEntry {
+                    index: 1,
+                    term: 1,
+                    command: put_g1.to_bytes(),
+                },
+                RaftLogEntry {
+                    index: 2,
+                    term: 1,
+                    command: del_g1.to_bytes(),
+                },
+                RaftLogEntry {
+                    index: 3,
+                    term: 1,
+                    command: dbf_cmd.to_bytes(),
+                },
+            ],
+            leader_commit: 3,
+        };
+        let _ = g1.handle_append_entries_deferred(&ae).unwrap();
+        g1.apply_committed().unwrap();
+        assert!(
+            db.query("SELECT memory_id FROM memories WHERE memory_id = 'm_g1_temp'")
+                .unwrap()
+                .rows
+                .is_empty(),
+            "m_g1_temp must be tombstoned before compaction pruning test"
+        );
+
+        // After DeleteByFilter applied, group 0 creates a new memory linked to `tid`.
+        let g0_mem = crate::memory::MemoryRecord::from_json(
+            &json::parse(&format!(
+                r#"{{"memory_id":"m_g0_after_dbf","user_id":"u0","source_trace_id":"{}","valid_from_ns":1,"recorded_ns":200,"content":"g0_live"}}"#,
+                tid.to_hex()
+            ))
+            .unwrap(),
+        )
+        .unwrap();
+        db.put_memory(g0_mem).unwrap();
+
+        // Delete `owned_keys.state` and reopen group 1 so `rebuild_owned_keys_from_snapshot_and_log` runs.
+        let owned_keys_path = g1.persist_dir.join("owned_keys.state");
+        drop(g1);
+        let _ = fs::remove_file(&owned_keys_path);
+
+        let g1_reopened = ShardRaftGroup::open(
+            ShardRaftConfig::new(1, 1, "127.0.0.1:0", HashMap::new(), mr_dir, db.clone())
+                .with_shared_db(true)
+                .with_snapshot_interval_entries(0),
+        )
+        .unwrap();
+        {
+            let rt = g1_reopened.runtime.lock().unwrap();
+            assert!(
+                !rt.owned_keys.contains("7:m_g0_after_dbf"),
+                "DeleteByFilter log rebuild must never scan the DB and claim another shard's keys"
+            );
+            assert!(rt.owned_keys.contains("7:m_g1_temp"));
+        }
+
+        // Compacting with all peers caught up (empty peer set) must prune tombstoned `7:m_g1_temp`.
+        assert_eq!(g1_reopened.force_compact_snapshot().unwrap(), 3);
+        {
+            let rt = g1_reopened.runtime.lock().unwrap();
+            assert!(
+                !rt.owned_keys.contains("7:m_g1_temp"),
+                "compaction with all peers caught up must prune tombstoned keys from owned_keys"
+            );
+        }
+
+        drop((g1_reopened, db));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn default_multishard_shared_db_auto_detects_without_opt_in_flag() {
+        let dir = temp_dir("default_multishard_auto_detect");
+        let db_dir = dir.join("db");
+        let peers = HashMap::from([(1u64, "127.0.0.1:19994".to_string())]);
+
+        // 1. Default `MultiRaftNodeConfig::new` (no `.with_shared_db(true)`): attaching shard 0
+        // and shard 1 to the same `TrajectDb` automatically marks the store shared and persists
+        // `shared_raft_store=1` in `LSM_MANIFEST` + sibling `multi_raft/shard_*` dirs.
+        {
+            let db = Arc::new(TrajectDb::open(DbConfig::new(&db_dir)).unwrap());
+            let node = MultiRaftClusterNode::spawn(
+                MultiRaftNodeConfig::new(2, "127.0.0.1:0", &db_dir)
+                    .with_snapshot_interval_entries(0),
+            )
+            .unwrap();
+            let _g0 = node.add_shard(0, peers.clone(), db.clone(), None).unwrap();
+            assert!(!db.is_shared_raft_store().unwrap());
+            let _g1 = node.add_shard(1, peers.clone(), db.clone(), None).unwrap();
+            assert!(
+                db.is_shared_raft_store().unwrap(),
+                "attaching a second shard to the same TrajectDb must auto-enable shared-DB mode"
+            );
+            node.stop();
+        }
+
+        // 2. Restart with default `MultiRaftNodeConfig::new` (still no opt-in flag!) and attach
+        // ONLY shard 0 BEFORE shard 1 opens: shared-DB mode must already be active so a flagless
+        // v3 snapshot on shard 0 cannot regress a newer v200 row.
+        let mk_mem = |id: &str, ver: u64, content: &str| {
+            crate::memory::MemoryRecord::from_json(
+                &json::parse(&format!(
+                    r#"{{"memory_id":"{id}","user_id":"{id}","valid_from_ns":1,"recorded_ns":{ver},"content":"{content}"}}"#
+                ))
+                .unwrap(),
+            )
+            .unwrap()
+        };
+        let src_db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("src_db"))).unwrap());
+        src_db.put_memory(mk_mem("auto_mem", 100, "v1")).unwrap();
+        let mut src_chunks = Vec::new();
+        src_db
+            .stream_keyed_tables_chunks(64 * 1024, |c| {
+                src_chunks.push(c);
+                Ok(())
+            })
+            .unwrap();
+
+        let db = Arc::new(TrajectDb::open(DbConfig::new(&db_dir)).unwrap());
+        db.put_memory(mk_mem("auto_mem", 200, "v2")).unwrap();
+        let node = MultiRaftClusterNode::spawn(
+            MultiRaftNodeConfig::new(2, "127.0.0.1:0", &db_dir).with_snapshot_interval_entries(0),
+        )
+        .unwrap();
+        let g0 = node.add_shard(0, peers.clone(), db.clone(), None).unwrap();
+        assert!(
+            db.is_shared_raft_store().unwrap(),
+            "reopened multi-shard DB must be detected as shared before shard 1 opens"
+        );
+        let chunk = SnapshotStreamChunk {
+            snapshot_format_version: SNAPSHOT_FORMAT_VERSION,
+            shard_id: 0,
+            chunk_seq: 0,
+            total_chunks: 1,
+            applied_index: 2,
+            fencing_term: 1,
+            fencing_leader_id: 1,
+            spans: Vec::new(),
+            scores: Vec::new(),
+            custom_tables_json: None,
+            custom_tables_chunk_json: None,
+            keyed_tables_json: Some(src_chunks.remove(0)),
+            builtin_schema_extensions_json: None,
+            databases_json: None,
+            mv_catalog_json: None,
+            dictionaries_json: None,
+            active_features: BTreeMap::new(),
+            catalog_part: None,
+        };
+        let req = InstallSnapshotReq {
+            term: 1,
+            leader_id: 1,
+            last_included_index: 2,
+            last_included_term: 1,
+            data: chunk.to_bytes(),
+        };
+        assert!(g0.handle_install_snapshot_chunk(&req, 0, 1, true).unwrap().success);
+        let rows = db
+            .query("SELECT content FROM memories WHERE memory_id = 'auto_mem'")
+            .unwrap()
+            .rows;
+        assert_eq!(rows[0][0].as_str(), Some("v2"));
+
+        // 3. Upgrade from an older release where `multi_raft/shard_1` exists under `db_dir` but
+        // `LSM_MANIFEST` does not yet carry `shared_raft_store=1`: attaching ONLY shard 0 via
+        // default `add_shard` (no opt-in flag!) auto-detects the sibling shard directory on disk
+        // and protects newer local rows before shard 1 opens.
+        let upgrade_dir = dir.join("upgrade_db");
+        let upgrade_db = Arc::new(TrajectDb::open(DbConfig::new(&upgrade_dir)).unwrap());
+        let sibling_dir = upgrade_dir.join("multi_raft").join("shard_1");
+        fs::create_dir_all(&sibling_dir).unwrap();
+        fs::write(sibling_dir.join("raft_meta.state"), "term=1\nvoted_for=\n").unwrap();
+        assert!(!upgrade_db.is_shared_raft_store().unwrap());
+        upgrade_db
+            .put_memory(mk_mem("auto_mem", 200, "v2_upgrade"))
+            .unwrap();
+        let mut upgrade_src_chunks = Vec::new();
+        src_db
+            .stream_keyed_tables_chunks(64 * 1024, |c| {
+                upgrade_src_chunks.push(c);
+                Ok(())
+            })
+            .unwrap();
+        let upgrade_node = MultiRaftClusterNode::spawn(
+            MultiRaftNodeConfig::new(3, "127.0.0.1:0", &upgrade_dir)
+                .with_snapshot_interval_entries(0),
+        )
+        .unwrap();
+        let upgrade_g0 = upgrade_node
+            .add_shard(0, peers, upgrade_db.clone(), None)
+            .unwrap();
+        assert!(
+            upgrade_db.is_shared_raft_store().unwrap(),
+            "sibling multi_raft/shard_* directory under db data_dir must auto-enable shared-DB mode before shard 1 opens"
+        );
+        let upgrade_chunk = SnapshotStreamChunk {
+            snapshot_format_version: SNAPSHOT_FORMAT_VERSION,
+            shard_id: 0,
+            chunk_seq: 0,
+            total_chunks: 1,
+            applied_index: 2,
+            fencing_term: 1,
+            fencing_leader_id: 1,
+            spans: Vec::new(),
+            scores: Vec::new(),
+            custom_tables_json: None,
+            custom_tables_chunk_json: None,
+            keyed_tables_json: Some(upgrade_src_chunks.remove(0)),
+            builtin_schema_extensions_json: None,
+            databases_json: None,
+            mv_catalog_json: None,
+            dictionaries_json: None,
+            active_features: BTreeMap::new(),
+            catalog_part: None,
+        };
+        let upgrade_req = InstallSnapshotReq {
+            term: 1,
+            leader_id: 1,
+            last_included_index: 2,
+            last_included_term: 1,
+            data: upgrade_chunk.to_bytes(),
+        };
+        assert!(
+            upgrade_g0
+                .handle_install_snapshot_chunk(&upgrade_req, 0, 1, true)
+                .unwrap()
+                .success
+        );
+        let upgrade_rows = upgrade_db
+            .query("SELECT content FROM memories WHERE memory_id = 'auto_mem'")
+            .unwrap()
+            .rows;
+        assert_eq!(upgrade_rows[0][0].as_str(), Some("v2_upgrade"));
+
+        upgrade_node.stop();
+        node.stop();
+        drop((upgrade_g0, upgrade_node, upgrade_db, g0, node, db, src_db));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn leader_lacking_group0_overlay_and_media_acl_survive_group1_trace_reconciliation() {
+        let dir = temp_dir("leader_lacking_media_acl_reconcile");
+        let leader_db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("leader_db"))).unwrap());
+        leader_db.pre_register_multi_raft_shards(&[0, 1]).unwrap();
+        let follower_db =
+            Arc::new(TrajectDb::open(DbConfig::new(dir.join("follower_db"))).unwrap());
+        follower_db.pre_register_multi_raft_shards(&[0, 1]).unwrap();
+
+        let leader_peers = HashMap::from([(2u64, "127.0.0.1:19995".to_string())]);
+        let follower_peers = HashMap::from([(1u64, "127.0.0.1:19996".to_string())]);
+        // Leader hosts ONLY group 1 (it does NOT have group 0's memory, media asset, or track!).
+        let g1_leader = ShardRaftGroup::open(
+            ShardRaftConfig::new(
+                1,
+                1,
+                "127.0.0.1:0",
+                leader_peers,
+                dir.join("mr_leader"),
+                leader_db.clone(),
+            )
+            .with_shared_db(true)
+            .with_snapshot_interval_entries(0),
+        )
+        .unwrap();
+        let _g0_follower = ShardRaftGroup::open(
+            ShardRaftConfig::new(
+                0,
+                2,
+                "127.0.0.1:0",
+                follower_peers.clone(),
+                dir.join("mr_follower"),
+                follower_db.clone(),
+            )
+            .with_shared_db(true)
+            .with_snapshot_interval_entries(0),
+        )
+        .unwrap();
+        let g1_follower = ShardRaftGroup::open(
+            ShardRaftConfig::new(
+                1,
+                2,
+                "127.0.0.1:0",
+                follower_peers,
+                dir.join("mr_follower"),
+                follower_db.clone(),
+            )
+            .with_shared_db(true)
+            .with_snapshot_interval_entries(0),
+        )
+        .unwrap();
+
+        let tid = TraceId::new_random();
+        let keep_span = crate::Span {
+            trace_id: tid,
+            span_id: crate::SpanId::new_random(),
+            name: "keep_span".into(),
+            ..crate::Span::default()
+        };
+        let drop_span = crate::Span {
+            trace_id: tid,
+            span_id: crate::SpanId::new_random(),
+            name: "drop_span".into(),
+            ..crate::Span::default()
+        };
+
+        // Follower holds a trace-linked memory, media asset (+ ACL), and media track (+ ACL)
+        // WITHOUT local shard-0 ownership AND completely absent from the leader!
+        let mem_json = format!(
+            r#"{{"memory_id":"m_g0_absent","user_id":"u0","source_trace_id":"{}","valid_from_ns":1,"recorded_ns":100,"content":"still_alive"}}"#,
+            tid.to_hex()
+        );
+        let mem = crate::memory::MemoryRecord::from_json(&json::parse(&mem_json).unwrap()).unwrap();
+        follower_db.put_memory(mem).unwrap();
+
+        let asset = crate::multimodal::MediaAsset::from_json(
+            &json::parse(&format!(
+                r#"{{"asset_id":"a_g0_absent","trace_id":"{}","user_id":"u0","transcript":"keep_asset"}}"#,
+                tid.to_hex()
+            ))
+            .unwrap(),
+        )
+        .unwrap();
+        let stored_asset = follower_db
+            .put_media_blob_scoped(
+                b"group0-secret-media-payload",
+                asset,
+                &["tenant_g0".to_string()],
+            )
+            .unwrap();
+        let blob_hex = stored_asset.blob_hash.to_hex();
+        assert!(follower_db.media_acl().has_entry(&blob_hex));
+        assert!(follower_db.media_acl().can_read(&blob_hex, "tenant_g0", false));
+
+        let track = crate::multimodal::MediaTrack::from_json(
+            &json::parse(&format!(
+                r#"{{"track_id":"track_g0_absent","trace_id":"{}","user_id":"u0","track_name":"agent_audio","modality":"AUDIO"}}"#,
+                tid.to_hex()
+            ))
+            .unwrap(),
+        )
+        .unwrap();
+        follower_db.create_media_track(track).unwrap();
+        follower_db
+            .media_acl()
+            .grant_owner("media_track:track_g0_absent", "tenant_g0")
+            .unwrap();
+        assert!(follower_db.media_acl().has_entry("media_track:track_g0_absent"));
+
+        // Both leader and follower group 1 ingest `keep_span` and `drop_span` for `tid`.
+        let ingest_cmd = MultiRaftCmd::from_spans(1, &[keep_span, drop_span]).to_bytes();
+        let ae_ingest = AppendEntriesReq {
+            term: 1,
+            leader_id: 1,
+            prev_log_index: 0,
+            prev_log_term: 0,
+            entries: vec![RaftLogEntry {
+                index: 1,
+                term: 1,
+                command: ingest_cmd,
+            }],
+            leader_commit: 1,
+        };
+        let _ = g1_leader.handle_append_entries_deferred(&ae_ingest).unwrap();
+        g1_leader.apply_committed().unwrap();
+        let _ = g1_follower
+            .handle_append_entries_deferred(&ae_ingest)
+            .unwrap();
+        g1_follower.apply_committed().unwrap();
+
+        // Leader group 1 deletes `drop_span` and compacts a snapshot (carrying NONE of group 0's keys).
+        let del_cmd = MultiRaftCmd::ExecuteDdl {
+            fencing_term: 1,
+            sql: "DELETE FROM spans WHERE name = 'drop_span'".into(),
+            caller_role: None,
+        }
+        .to_bytes();
+        let ae_del = AppendEntriesReq {
+            term: 1,
+            leader_id: 1,
+            prev_log_index: 1,
+            prev_log_term: 1,
+            entries: vec![RaftLogEntry {
+                index: 2,
+                term: 1,
+                command: del_cmd,
+            }],
+            leader_commit: 2,
+        };
+        let _ = g1_leader.handle_append_entries_deferred(&ae_del).unwrap();
+        g1_leader.apply_committed().unwrap();
+        let snap_idx = g1_leader.force_compact_snapshot().unwrap();
+        assert_eq!(snap_idx, 2);
+
+        let snap_data = g1_leader.runtime.lock().unwrap().node.snapshot_data.clone();
+        let manifest = SnapshotStreamManifest::try_from_bytes(&snap_data).unwrap();
+        assert_eq!(
+            manifest.snapshot_format_version,
+            Some(SNAPSHOT_STREAM_FORMAT_VERSION_SCOPED_KEYED)
+        );
+        let chunks_dir = PathBuf::from(&manifest.chunks_dir);
+        for seq in 0..manifest.chunk_count {
+            let chunk_bytes =
+                fs::read(chunks_dir.join(snapshot_stream_chunk_file_name(seq))).unwrap();
+            let req = InstallSnapshotReq {
+                term: 1,
+                leader_id: 1,
+                last_included_index: snap_idx,
+                last_included_term: 1,
+                data: chunk_bytes,
+            };
+            let resp = g1_follower
+                .handle_install_snapshot_chunk(
+                    &req,
+                    seq,
+                    manifest.chunk_count,
+                    seq + 1 == manifest.chunk_count,
+                )
+                .unwrap();
+            assert!(resp.success);
+        }
+
+        // Trace reconciliation ran (`drop_span` gone, `keep_span` kept)...
+        let spans_rows = follower_db
+            .query(&format!(
+                "SELECT name FROM spans WHERE trace_id = '{}' ORDER BY name",
+                tid.to_hex()
+            ))
+            .unwrap()
+            .rows;
+        assert_eq!(spans_rows.len(), 1);
+        assert_eq!(spans_rows[0][0].as_str(), Some("keep_span"));
+
+        // ...AND follower's unowned, leader-absent memory, media asset, media track, AND their
+        // `media_acl` grants ALL survived intact!
+        let mem_rows = follower_db
+            .query("SELECT content FROM memories WHERE memory_id = 'm_g0_absent'")
+            .unwrap()
+            .rows;
+        assert_eq!(mem_rows.len(), 1);
+        assert_eq!(mem_rows[0][0].as_str(), Some("still_alive"));
+
+        let media_rows = follower_db
+            .query("SELECT transcript FROM media_assets WHERE asset_id = 'a_g0_absent'")
+            .unwrap()
+            .rows;
+        assert_eq!(media_rows.len(), 1);
+        assert_eq!(media_rows[0][0].as_str(), Some("keep_asset"));
+        assert!(
+            follower_db.media_acl().has_entry(&blob_hex)
+                && follower_db.media_acl().can_read(&blob_hex, "tenant_g0", false),
+            "group-1 trace reconciliation must never revoke another group's media_acl entry"
+        );
+        assert!(
+            follower_db.get_media_track("track_g0_absent").is_ok(),
+            "group-1 trace reconciliation must preserve another group's media track"
+        );
+        assert!(
+            follower_db.media_acl().has_entry("media_track:track_g0_absent"),
+            "group-1 trace reconciliation must never revoke another group's media_track ACL"
+        );
+
+        drop((g1_leader, _g0_follower, g1_follower, leader_db, follower_db));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn kms_encrypted_legacy_fallback_staging_never_writes_plaintext_and_sweeps_stale_dirs() {
+        let dir = temp_dir("kms_fallback_staging");
+        let kr = KeyRing::new(1, [0xA5u8; 32]);
+        let mut db_cfg = DbConfig::new(dir.join("db"));
+        db_cfg.key_ring = Some(kr.clone());
+        let db = Arc::new(TrajectDb::open(db_cfg).unwrap());
+        db.pre_register_multi_raft_shards(&[0, 1]).unwrap();
+        let mr_dir = dir.join("mr");
+        let peers = HashMap::from([(2u64, "127.0.0.1:19997".to_string())]);
+        let g0 = ShardRaftGroup::open(
+            ShardRaftConfig::new(0, 1, "127.0.0.1:0", peers.clone(), mr_dir.clone(), db.clone())
+                .with_shared_db(true)
+                .with_key_ring(kr.clone())
+                .with_snapshot_interval_entries(0),
+        )
+        .unwrap();
+        let g1 = ShardRaftGroup::open(
+            ShardRaftConfig::new(1, 1, "127.0.0.1:0", peers.clone(), mr_dir.clone(), db.clone())
+                .with_shared_db(true)
+                .with_key_ring(kr.clone())
+                .with_snapshot_interval_entries(0),
+        )
+        .unwrap();
+
+        let admin_rp = ReplicatedPrincipal {
+            actor: "admin".into(),
+            resolved_role: None,
+            is_admin: true,
+            is_superuser: true,
+            can_write: true,
+            tenant_scopes: Vec::new(),
+            unscoped_single_tenant: false,
+            auth_method: "api_key".into(),
+        };
+        let canary_g0 = "kms_fallback_secret_canary_9999";
+        let canary_g1 = "g1_kms_fallback_canary_8888";
+        let mk_write = |id: &str, content: &str| MultiRaftCmd::ApplyLocalHttpWrite {
+            fencing_term: 1,
+            method: "POST".into(),
+            path: "/api/v1/memories".into(),
+            query: String::new(),
+            body_b64: crate::codec::base64::base64_encode(
+                format!(
+                    r#"{{"memory_id":"{id}","user_id":"u0","valid_from_ns":1,"recorded_ns":100,"content":"{content}"}}"#
+                )
+                .as_bytes(),
+            ),
+            headers: BTreeMap::new(),
+            auth_token: None,
+            principal: Some(admin_rp.clone()),
+        };
+        let ae0 = AppendEntriesReq {
+            term: 1,
+            leader_id: 1,
+            prev_log_index: 0,
+            prev_log_term: 0,
+            entries: vec![RaftLogEntry {
+                index: 1,
+                term: 1,
+                command: mk_write("m_kms_g0", canary_g0).to_bytes(),
+            }],
+            leader_commit: 1,
+        };
+        let _ = g0.handle_append_entries_deferred(&ae0).unwrap();
+        g0.apply_committed().unwrap();
+        let ae1 = AppendEntriesReq {
+            term: 1,
+            leader_id: 1,
+            prev_log_index: 0,
+            prev_log_term: 0,
+            entries: vec![RaftLogEntry {
+                index: 1,
+                term: 1,
+                command: mk_write("m_kms_g1", canary_g1).to_bytes(),
+            }],
+            leader_commit: 1,
+        };
+        let _ = g1.handle_append_entries_deferred(&ae1).unwrap();
+        g1.apply_committed().unwrap();
+
+        let snap_idx = g1.force_compact_snapshot().unwrap();
+        assert_eq!(snap_idx, 1);
+        let snap_data = g1.runtime.lock().unwrap().node.snapshot_data.clone();
+        let manifest = SnapshotStreamManifest::try_from_bytes(&snap_data).unwrap();
+        assert_eq!(
+            manifest.snapshot_format_version,
+            Some(SNAPSHOT_STREAM_FORMAT_VERSION_SCOPED_KEYED)
+        );
+        let chunks_dir = PathBuf::from(&manifest.chunks_dir);
+        let stage_parent = chunks_dir.parent().unwrap();
+        let read_chunk = |seq: usize| -> Result<Vec<u8>> {
+            let raw = fs::read(chunks_dir.join(snapshot_stream_chunk_file_name(seq)))?;
+            decrypt_snapshot_chunk_from_disk(1, manifest.applied_index, seq, &raw, Some(&kr))
+        };
+        let staged = stage_stream_chunks_with_unfiltered_keyed(
+            1,
+            manifest.applied_index,
+            stage_parent,
+            manifest.chunk_count,
+            read_chunk,
+            Vec::new(),
+            &db,
+            Some(&kr),
+        )
+        .unwrap();
+        assert!(staged.total_chunks > 0);
+        let staged_dir = staged.dir.clone();
+        let mut saw_g0_decrypted = false;
+        let mut saw_g1_decrypted = false;
+        for seq in 0..staged.total_chunks {
+            let on_disk = fs::read(staged_dir.join(snapshot_stream_chunk_file_name(seq))).unwrap();
+            assert!(
+                is_aead_envelope(&on_disk),
+                "staged fallback chunk {seq} must be AEAD-encrypted on disk"
+            );
+            for secret in [b"m_kms_g0".as_slice(), b"m_kms_g1".as_slice(), canary_g0.as_bytes(), canary_g1.as_bytes()] {
+                assert!(
+                    !on_disk.windows(secret.len()).any(|w| w == secret),
+                    "staged fallback chunk {seq} must not leak plaintext bytes on disk"
+                );
+            }
+            let decrypted = staged.read_chunk(seq, Some(&kr)).unwrap();
+            let chunk = SnapshotStreamChunk::try_from_bytes(&decrypted, 1)
+                .unwrap()
+                .expect("stream chunk");
+            assert!(
+                chunk.snapshot_format_version <= SNAPSHOT_STREAM_FORMAT_VERSION_PARTS,
+                "legacy-peer staged chunk must be clamped to format <= 3"
+            );
+            if let Some(kt) = chunk.keyed_tables_json {
+                if kt.contains("m_kms_g0") {
+                    saw_g0_decrypted = true;
+                }
+                if kt.contains("m_kms_g1") {
+                    saw_g1_decrypted = true;
+                }
+            }
+        }
+        assert!(saw_g0_decrypted && saw_g1_decrypted);
+        drop(staged);
+        assert!(
+            !staged_dir.exists(),
+            "dropping StagedFallbackDir must remove the temp staging directory"
+        );
+
+        // Stale `.fallback_unfiltered_*` dir left by a prior crash must be swept on open.
+        let stale_dir = g1
+            .persist_dir
+            .join("snapshot_stream_v2")
+            .join(format!("{FALLBACK_STAGE_DIR_PREFIX}stale_crash"));
+        fs::create_dir_all(&stale_dir).unwrap();
+        fs::write(stale_dir.join("chunk_000000.bin"), b"stale").unwrap();
+        drop((g0, g1));
+        let g1_reopened = ShardRaftGroup::open(
+            ShardRaftConfig::new(1, 1, "127.0.0.1:0", peers, mr_dir, db.clone())
+                .with_shared_db(true)
+                .with_key_ring(kr)
+                .with_snapshot_interval_entries(0),
+        )
+        .unwrap();
+        assert!(
+            !stale_dir.exists(),
+            "ShardRaftGroup::open must sweep stale fallback staging directories"
+        );
+        drop((g1_reopened, db));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn single_group_skips_owned_keys_tracking_and_shared_mode_prunes_deleted_keys() {
+        let dir = temp_dir("single_group_skips_owned_keys");
+        let admin_rp = ReplicatedPrincipal {
+            actor: "admin".into(),
+            resolved_role: None,
+            is_admin: true,
+            is_superuser: true,
+            can_write: true,
+            tenant_scopes: Vec::new(),
+            unscoped_single_tenant: false,
+            auth_method: "api_key".into(),
+        };
+        let mk_put = |id: &str, uid: &str| MultiRaftCmd::ApplyLocalHttpWrite {
+            fencing_term: 1,
+            method: "POST".into(),
+            path: "/api/v1/memories".into(),
+            query: String::new(),
+            body_b64: crate::codec::base64::base64_encode(
+                format!(
+                    r#"{{"memory_id":"{id}","user_id":"{uid}","valid_from_ns":1,"recorded_ns":100,"content":"val"}}"#
+                )
+                .as_bytes(),
+            ),
+            headers: BTreeMap::new(),
+            auth_token: None,
+            principal: Some(admin_rp.clone()),
+        };
+
+        // Part A: Single-group deployment must NEVER populate `owned_keys` or write `owned_keys.state`.
+        let single_db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("single_db"))).unwrap());
+        let g0_single = ShardRaftGroup::open(
+            ShardRaftConfig::new(
+                0,
+                1,
+                "127.0.0.1:0",
+                HashMap::new(),
+                dir.join("single_mr"),
+                single_db.clone(),
+            )
+            .with_snapshot_interval_entries(0),
+        )
+        .unwrap();
+        let ae_single = AppendEntriesReq {
+            term: 1,
+            leader_id: 1,
+            prev_log_index: 0,
+            prev_log_term: 0,
+            entries: vec![
+                RaftLogEntry {
+                    index: 1,
+                    term: 1,
+                    command: mk_put("single_mem_1", "u_s1").to_bytes(),
+                },
+                RaftLogEntry {
+                    index: 2,
+                    term: 1,
+                    command: MultiRaftCmd::DeleteByFilter {
+                        fencing_term: 1,
+                        trace_id: None,
+                        user_id: Some("u_s1".into()),
+                    }
+                    .to_bytes(),
+                },
+            ],
+            leader_commit: 2,
+        };
+        let _ = g0_single.handle_append_entries_deferred(&ae_single).unwrap();
+        g0_single.apply_committed().unwrap();
+        assert!(
+            g0_single.runtime.lock().unwrap().owned_keys.is_empty(),
+            "single-group deployment must not accumulate owned_keys during Raft apply"
+        );
+        assert!(
+            !g0_single.persist_dir.join("owned_keys.state").exists(),
+            "single-group deployment must not write owned_keys.state"
+        );
+        assert_eq!(g0_single.force_compact_snapshot().unwrap(), 2);
+        assert!(g0_single.runtime.lock().unwrap().owned_keys.is_empty());
+        assert!(!g0_single.persist_dir.join("owned_keys.state").exists());
+        let snap_data = g0_single.runtime.lock().unwrap().node.snapshot_data.clone();
+        let manifest = SnapshotStreamManifest::try_from_bytes(&snap_data).unwrap();
+        assert_eq!(manifest.snapshot_format_version, Some(SNAPSHOT_FORMAT_VERSION));
+
+        // Part B: Shared-DB mode tracks live keys, RETAINS tombstoned keys across follower
+        // compaction and lagging-peer leader compaction, and prunes tombstoned keys once the
+        // leader confirms all peers have caught up (`match_index >= target_idx`).
+        let shared_db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("shared_db"))).unwrap());
+        shared_db.pre_register_multi_raft_shards(&[0, 1]).unwrap();
+        let peers = HashMap::from([(2u64, "127.0.0.1:19998".to_string())]);
+        let g1_shared = ShardRaftGroup::open(
+            ShardRaftConfig::new(
+                1,
+                1,
+                "127.0.0.1:0",
+                peers,
+                dir.join("shared_mr"),
+                shared_db.clone(),
+            )
+            .with_shared_db(true)
+            .with_snapshot_interval_entries(0),
+        )
+        .unwrap();
+        let ae_shared = AppendEntriesReq {
+            term: 1,
+            leader_id: 2,
+            prev_log_index: 0,
+            prev_log_term: 0,
+            entries: vec![
+                RaftLogEntry {
+                    index: 1,
+                    term: 1,
+                    command: mk_put("shared_live", "u_live").to_bytes(),
+                },
+                RaftLogEntry {
+                    index: 2,
+                    term: 1,
+                    command: mk_put("shared_del", "u_del").to_bytes(),
+                },
+                RaftLogEntry {
+                    index: 3,
+                    term: 1,
+                    command: MultiRaftCmd::DeleteByFilter {
+                        fencing_term: 1,
+                        trace_id: None,
+                        user_id: Some("u_del".into()),
+                    }
+                    .to_bytes(),
+                },
+            ],
+            leader_commit: 3,
+        };
+        let _ = g1_shared.handle_append_entries_deferred(&ae_shared).unwrap();
+        g1_shared.apply_committed().unwrap();
+        {
+            let rt = g1_shared.runtime.lock().unwrap();
+            assert!(rt.owned_keys.contains("7:shared_live"));
+            assert!(rt.owned_keys.contains("7:shared_del"));
+        }
+        // 1. Follower compaction MUST retain tombstoned `7:shared_del` so failover never lets a
+        // lagging replica resurrect the erased row.
+        assert_eq!(g1_shared.force_compact_snapshot().unwrap(), 3);
+        {
+            let rt = g1_shared.runtime.lock().unwrap();
+            assert!(rt.owned_keys.contains("7:shared_live"));
+            assert!(
+                rt.owned_keys.contains("7:shared_del"),
+                "follower compaction must keep tombstoned keys in owned_keys until all peers catch up"
+            );
+        }
+        // 2. Append one more entry, promote to leader with peer 2 lagging (`match_index = 2`),
+        // and compact at index 4: tombstone MUST still be retained while peer 2 lags.
+        let ae_4 = AppendEntriesReq {
+            term: 1,
+            leader_id: 2,
+            prev_log_index: 3,
+            prev_log_term: 1,
+            entries: vec![RaftLogEntry {
+                index: 4,
+                term: 1,
+                command: MultiRaftCmd::Noop.to_bytes(),
+            }],
+            leader_commit: 4,
+        };
+        let _ = g1_shared.handle_append_entries_deferred(&ae_4).unwrap();
+        g1_shared.apply_committed().unwrap();
+        {
+            let mut rt = g1_shared.runtime.lock().unwrap();
+            rt.node.role = RaftRole::Leader;
+            rt.node.match_index.insert(2, 2);
+        }
+        assert_eq!(g1_shared.force_compact_snapshot().unwrap(), 4);
+        {
+            let rt = g1_shared.runtime.lock().unwrap();
+            assert!(
+                rt.owned_keys.contains("7:shared_del"),
+                "leader compaction must retain tombstone while a peer lags behind target_idx"
+            );
+        }
+        // 3. Once peer 2 catches up (`match_index >= 5`) and leader compacts at index 5,
+        // tombstoned `7:shared_del` IS pruned while live `7:shared_live` remains owned.
+        let ae_5 = AppendEntriesReq {
+            term: 2,
+            leader_id: 2,
+            prev_log_index: 4,
+            prev_log_term: 1,
+            entries: vec![RaftLogEntry {
+                index: 5,
+                term: 2,
+                command: MultiRaftCmd::Noop.to_bytes(),
+            }],
+            leader_commit: 5,
+        };
+        let _ = g1_shared.handle_append_entries_deferred(&ae_5).unwrap();
+        g1_shared.apply_committed().unwrap();
+        {
+            let mut rt = g1_shared.runtime.lock().unwrap();
+            rt.node.role = RaftRole::Leader;
+            rt.node.match_index.insert(2, 5);
+        }
+        assert_eq!(g1_shared.force_compact_snapshot().unwrap(), 5);
+        {
+            let rt = g1_shared.runtime.lock().unwrap();
+            assert!(
+                rt.owned_keys.contains("7:shared_live"),
+                "live key must remain owned after compaction"
+            );
+            assert!(
+                !rt.owned_keys.contains("7:shared_del"),
+                "deleted key must be pruned from owned_keys once all peers have caught up"
+            );
+        }
+
+        drop((g0_single, single_db, g1_shared, shared_db));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lagging_replica_never_resurrects_erased_memory_after_follower_compaction_and_failover() {
+        let dir = temp_dir("lagging_replica_no_resurrect");
+        let follower_db =
+            Arc::new(TrajectDb::open(DbConfig::new(dir.join("follower_db"))).unwrap());
+        follower_db.pre_register_multi_raft_shards(&[0, 1]).unwrap();
+        let lagging_db =
+            Arc::new(TrajectDb::open(DbConfig::new(dir.join("lagging_db"))).unwrap());
+        lagging_db.pre_register_multi_raft_shards(&[0, 1]).unwrap();
+
+        let follower_peers = HashMap::from([
+            (1u64, "127.0.0.1:19981".to_string()),
+            (3u64, "127.0.0.1:19983".to_string()),
+        ]);
+        let lagging_peers = HashMap::from([
+            (1u64, "127.0.0.1:19981".to_string()),
+            (2u64, "127.0.0.1:19982".to_string()),
+        ]);
+        let g1_follower = ShardRaftGroup::open(
+            ShardRaftConfig::new(
+                1,
+                2,
+                "127.0.0.1:0",
+                follower_peers,
+                dir.join("mr_follower"),
+                follower_db.clone(),
+            )
+            .with_shared_db(true)
+            .with_snapshot_interval_entries(0),
+        )
+        .unwrap();
+        let g1_lagging = ShardRaftGroup::open(
+            ShardRaftConfig::new(
+                1,
+                3,
+                "127.0.0.1:0",
+                lagging_peers,
+                dir.join("mr_lagging"),
+                lagging_db.clone(),
+            )
+            .with_shared_db(true)
+            .with_snapshot_interval_entries(0),
+        )
+        .unwrap();
+
+        let tid = TraceId::new_random();
+        let admin_rp = ReplicatedPrincipal {
+            actor: "admin".into(),
+            resolved_role: None,
+            is_admin: true,
+            is_superuser: true,
+            can_write: true,
+            tenant_scopes: Vec::new(),
+            unscoped_single_tenant: false,
+            auth_method: "api_key".into(),
+        };
+        let put_body = format!(
+            r#"{{"memory_id":"m_erased","user_id":"u_erased","source_trace_id":"{}","valid_from_ns":1,"recorded_ns":100,"content":"secret_to_erase"}}"#,
+            tid.to_hex()
+        );
+        let put_cmd = MultiRaftCmd::ApplyLocalHttpWrite {
+            fencing_term: 1,
+            method: "POST".into(),
+            path: "/api/v1/memories".into(),
+            query: String::new(),
+            body_b64: crate::codec::base64::base64_encode(put_body.as_bytes()),
+            headers: BTreeMap::new(),
+            auth_token: None,
+            principal: Some(admin_rp),
+        };
+        let erase_cmd = MultiRaftCmd::DeleteByFilter {
+            fencing_term: 1,
+            trace_id: Some(tid.to_hex()),
+            user_id: None,
+        };
+
+        // Node 2 (as Follower of leader 1) applies both the memory write and the trace erasure.
+        let ae_follower = AppendEntriesReq {
+            term: 1,
+            leader_id: 1,
+            prev_log_index: 0,
+            prev_log_term: 0,
+            entries: vec![
+                RaftLogEntry {
+                    index: 1,
+                    term: 1,
+                    command: put_cmd.to_bytes(),
+                },
+                RaftLogEntry {
+                    index: 2,
+                    term: 1,
+                    command: erase_cmd.to_bytes(),
+                },
+            ],
+            leader_commit: 2,
+        };
+        let _ = g1_follower
+            .handle_append_entries_deferred(&ae_follower)
+            .unwrap();
+        g1_follower.apply_committed().unwrap();
+
+        // Node 3 (lagging replica) still holds a clock-skewed (v=900) live copy of `m_erased`
+        // without local shard-1 ownership (e.g. written via direct/cross-routed path before erasure).
+        let stale_mem = crate::memory::MemoryRecord::from_json(
+            &json::parse(&format!(
+                r#"{{"memory_id":"m_erased","user_id":"u_erased","source_trace_id":"{}","valid_from_ns":1,"recorded_ns":900,"content":"stale_resurrected"}}"#,
+                tid.to_hex()
+            ))
+            .unwrap(),
+        )
+        .unwrap();
+        lagging_db.put_memory(stale_mem).unwrap();
+
+        // Node 2 compacts WHILE A FOLLOWER (non-empty peer set) — MUST NOT drop `7:m_erased`
+        // from `owned_keys`, so after failover Node 2's snapshot exports the tombstone as owned
+        // (`keyed_shard_owned = true`) and authoritatively erases Node 3's skewed v=900 copy!
+        assert_eq!(g1_follower.force_compact_snapshot().unwrap(), 2);
+        assert!(
+            g1_follower
+                .runtime
+                .lock()
+                .unwrap()
+                .owned_keys
+                .contains("7:m_erased"),
+            "follower compaction must retain tombstoned key in owned_keys"
+        );
+        // Simulate failover: deliver Node 2's compacted snapshot to lagging Node 3.
+        let snap_data = g1_follower.runtime.lock().unwrap().node.snapshot_data.clone();
+        let manifest = SnapshotStreamManifest::try_from_bytes(&snap_data).unwrap();
+        let chunks_dir = PathBuf::from(&manifest.chunks_dir);
+        for seq in 0..manifest.chunk_count {
+            let chunk_bytes =
+                fs::read(chunks_dir.join(snapshot_stream_chunk_file_name(seq))).unwrap();
+            let req = InstallSnapshotReq {
+                term: 2,
+                leader_id: 2,
+                last_included_index: 2,
+                last_included_term: 1,
+                data: chunk_bytes,
+            };
+            let resp = g1_lagging
+                .handle_install_snapshot_chunk(
+                    &req,
+                    seq,
+                    manifest.chunk_count,
+                    seq + 1 == manifest.chunk_count,
+                )
+                .unwrap();
+            assert!(resp.success);
+        }
+
+        let rows = lagging_db
+            .query("SELECT content FROM memories WHERE memory_id = 'm_erased'")
+            .unwrap()
+            .rows;
+        assert!(
+            rows.is_empty(),
+            "lagging replica must NOT resurrect erased memory after follower compaction and failover: got {rows:?}"
+        );
+
+        drop((g1_follower, g1_lagging, follower_db, lagging_db));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn interrupted_plaintext_to_kms_migration_recovers_and_preserve_downgrade_skips_it() {
+        let dir = temp_dir("interrupted_tde_migration");
+        let mr_dir = dir.join("mr");
+        let shard_dir = mr_dir.join("multi_raft").join("shard_0");
+        let db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("db"))).unwrap());
+        let kr = KeyRing::new(1, [0x5au8; 32]);
+
+        // 1. Seed a legacy plaintext shard directory (no key ring, no markers).
+        {
+            let g = ShardRaftGroup::open(ShardRaftConfig::new(
+                0,
+                1,
+                "127.0.0.1:0",
+                HashMap::new(),
+                &mr_dir,
+                db.clone(),
+            ))
+            .unwrap();
+            {
+                let mut rt = g.runtime.lock().unwrap();
+                rt.node.current_term = 1;
+                rt.node.role = RaftRole::Leader;
+            }
+            let sp = Span {
+                trace_id: TraceId::new_random(),
+                span_id: SpanId::new_random(),
+                name: "pre_mig".into(),
+                ..Span::default()
+            };
+            g.propose_cmd_local(MultiRaftCmd::from_spans(0, &[sp]), None)
+                .unwrap()
+                .unwrap();
+            g.force_compact_snapshot().unwrap();
+        }
+        assert!(shard_dir.join("raft_snapshot.bin").exists());
+        assert!(!shard_dir.join(RAFT_TDE_MARKER_FILE).exists());
+
+        // 2. With preserve_downgrade = true, migration MUST be skipped and raft_tde.marker left unwritten.
+        {
+            let mut cfg = ShardRaftConfig::new(
+                0,
+                1,
+                "127.0.0.1:0",
+                HashMap::new(),
+                &mr_dir,
+                db.clone(),
+            )
+            .with_key_ring(kr.clone());
+            cfg.migrate_legacy_plaintext_raft = true;
+            cfg.preserve_downgrade = true;
+            let _g = ShardRaftGroup::open(cfg).unwrap();
+        }
+        assert!(
+            !shard_dir.join(RAFT_TDE_MARKER_FILE).exists(),
+            "preserve_downgrade must skip plaintext-to-KMS migration"
+        );
+        assert!(
+            !shard_dir.join(RAFT_TDE_MIGRATING_MARKER_FILE).exists(),
+            "preserve_downgrade must not leave migrating marker behind"
+        );
+
+        // 3. Simulate a crash mid-migration: encrypt owned_traces.state and write migrating marker
+        //    while leaving raft_snapshot.bin / raft_log.bin plaintext.
+        let traces = load_owned_traces(&shard_dir.join("owned_traces.state"), 0, None)
+            .unwrap()
+            .unwrap_or_default();
+        persist_owned_traces(&shard_dir.join("owned_traces.state"), 0, &traces, Some(&kr))
+            .unwrap();
+        atomic_write_file(&shard_dir.join(RAFT_TDE_MIGRATING_MARKER_FILE), b"TDE_MIGRATING1\n")
+            .unwrap();
+
+        // 4. Reopening with KMS key ring MUST recover cleanly even with preserve_downgrade=true
+        //    (directory is already partially encrypted), finish encrypting every file, write
+        //    raft_tde.marker, and remove raft_tde_migrating.marker.
+        {
+            let mut cfg = ShardRaftConfig::new(
+                0,
+                1,
+                "127.0.0.1:0",
+                HashMap::new(),
+                &mr_dir,
+                db.clone(),
+            )
+            .with_key_ring(kr.clone());
+            cfg.migrate_legacy_plaintext_raft = true;
+            cfg.preserve_downgrade = true;
+            let _g = ShardRaftGroup::open(cfg).unwrap();
+        }
+        assert!(
+            shard_dir.join(RAFT_TDE_MARKER_FILE).exists(),
+            "completed recovery must write raft_tde.marker"
+        );
+        assert!(
+            !shard_dir.join(RAFT_TDE_MIGRATING_MARKER_FILE).exists(),
+            "completed recovery must remove raft_tde_migrating.marker"
+        );
+        let (has_any, has_enc) = RaftNode::inspect_persisted_encryption(&shard_dir).unwrap();
+        assert!(has_any && has_enc, "snapshot/log must now be encrypted");
+        let reopened_plain = ShardRaftGroup::open(ShardRaftConfig::new(
+            0,
+            1,
+            "127.0.0.1:0",
+            HashMap::new(),
+            &mr_dir,
+            db.clone(),
+        ));
+        assert!(
+            reopened_plain.is_err(),
+            "post-migration plaintext reopen must fail closed"
+        );
+
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn assert_no_encrypted_files_under(dir: &Path) {
+        fn walk(cur: &Path) {
+            for entry in fs::read_dir(cur).unwrap() {
+                let entry = entry.unwrap();
+                let path = entry.path();
+                if path.is_dir() {
+                    walk(&path);
+                    continue;
+                }
+                let raw = fs::read(&path).unwrap();
+                assert!(
+                    !is_aead_envelope(&raw),
+                    "unexpected AEAD envelope at {}",
+                    path.display()
+                );
+                assert!(
+                    !raw.starts_with(b"TSNE"),
+                    "unexpected TSNE encrypted snapshot at {}",
+                    path.display()
+                );
+                assert!(
+                    !raw.starts_with(OWNED_KEYS_ENC_FRAME_MAGIC),
+                    "unexpected OKD1 encrypted owned_keys at {}",
+                    path.display()
+                );
+            }
+        }
+        walk(dir);
+    }
+
+    fn append_bad_crc_raft_log_frame(log_path: &Path, index: u64, term: u64) {
+        let payload = b"torn_tail_cmd";
+        let mut rec = Vec::new();
+        rec.extend_from_slice(&index.to_le_bytes());
+        rec.extend_from_slice(&term.to_le_bytes());
+        rec.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        rec.extend_from_slice(payload);
+        let bad_crc = crate::crypto::crc32c::crc32c(&rec) ^ 0xff;
+        let mut frame = Vec::new();
+        frame.extend_from_slice(&(rec.len() as u32).to_le_bytes());
+        frame.extend_from_slice(&bad_crc.to_le_bytes());
+        frame.extend_from_slice(&rec);
+        let mut f = OpenOptions::new().append(true).open(log_path).unwrap();
+        f.write_all(&frame).unwrap();
+        f.sync_data().unwrap();
+    }
+
+    fn append_truncated_payload_raft_log_frame(log_path: &Path, index: u64, term: u64) {
+        let mut rec = Vec::new();
+        rec.extend_from_slice(&index.to_le_bytes());
+        rec.extend_from_slice(&term.to_le_bytes());
+        rec.extend_from_slice(&128u32.to_le_bytes()); // clen > remaining rec bytes
+        rec.extend_from_slice(b"tiny");
+        let crc = crate::crypto::crc32c::crc32c(&rec);
+        let mut frame = Vec::new();
+        frame.extend_from_slice(&(rec.len() as u32).to_le_bytes());
+        frame.extend_from_slice(&crc.to_le_bytes());
+        frame.extend_from_slice(&rec);
+        let mut f = OpenOptions::new().append(true).open(log_path).unwrap();
+        f.write_all(&frame).unwrap();
+        f.sync_data().unwrap();
+    }
+
+    #[test]
+    fn preserve_downgrade_keeps_legacy_and_fresh_shards_plaintext_across_runtime_and_restart() {
+        let kr = KeyRing::new(1, [0x42u8; 32]);
+        let admin_rp = ReplicatedPrincipal {
+            actor: "admin".into(),
+            resolved_role: None,
+            is_admin: true,
+            is_superuser: true,
+            can_write: true,
+            tenant_scopes: Vec::new(),
+            unscoped_single_tenant: false,
+            auth_method: "api_key".into(),
+        };
+        let mk_span = |tid: TraceId, name: &str| Span {
+            trace_id: tid,
+            span_id: SpanId::new_random(),
+            name: name.into(),
+            ..Span::default()
+        };
+        let mk_mem_cmd = |id: &str, content: &str| MultiRaftCmd::ApplyLocalHttpWrite {
+            fencing_term: 1,
+            method: "POST".into(),
+            path: "/api/v1/memories".into(),
+            query: String::new(),
+            body_b64: crate::codec::base64::base64_encode(
+                format!(
+                    r#"{{"memory_id":"{id}","user_id":"u0","valid_from_ns":1,"recorded_ns":100,"content":"{content}"}}"#
+                )
+                .as_bytes(),
+            ),
+            headers: BTreeMap::new(),
+            auth_token: None,
+            principal: Some(admin_rp.clone()),
+        };
+
+        // Part 1: legacy plaintext shard (shared mode, apply, compaction, restart, downgrade, migrate).
+        let dir = temp_dir("preserve_downgrade_legacy_runtime");
+        let mr_dir = dir.join("mr");
+        let shard_dir = mr_dir.join("multi_raft").join("shard_0");
+        let db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("db"))).unwrap());
+        let tid_pre = TraceId::new_random();
+        let tid_post_log = TraceId::new_random();
+        let tid_preserve = TraceId::new_random();
+
+        {
+            let g = ShardRaftGroup::open(
+                ShardRaftConfig::new(0, 1, "127.0.0.1:0", HashMap::new(), &mr_dir, db.clone())
+                    .with_shared_db(true),
+            )
+            .unwrap();
+            {
+                let mut rt = g.runtime.lock().unwrap();
+                rt.node.current_term = 1;
+                rt.node.role = RaftRole::Leader;
+            }
+            g.propose_cmd_local(MultiRaftCmd::from_spans(0, &[mk_span(tid_pre, "pre")]), None)
+                .unwrap()
+                .unwrap();
+            g.force_compact_snapshot().unwrap();
+            g.propose_cmd_local(
+                MultiRaftCmd::from_spans(0, &[mk_span(tid_post_log, "post_snap")]),
+                None,
+            )
+            .unwrap()
+            .unwrap();
+            g.apply_committed().unwrap();
+        }
+
+        {
+            let mut cfg =
+                ShardRaftConfig::new(0, 1, "127.0.0.1:0", HashMap::new(), &mr_dir, db.clone())
+                    .with_shared_db(true)
+                    .with_key_ring(kr.clone());
+            cfg.migrate_legacy_plaintext_raft = true;
+            cfg.preserve_downgrade = true;
+            let g = ShardRaftGroup::open(cfg).unwrap();
+            assert!(
+                g.key_ring().is_none(),
+                "preserve_downgrade must clear runtime key_ring on ShardRaftGroup"
+            );
+            {
+                let mut rt = g.runtime.lock().unwrap();
+                rt.node.current_term = rt.node.current_term.max(1);
+                rt.node.role = RaftRole::Leader;
+            }
+            g.propose_cmd_local(
+                MultiRaftCmd::from_spans(0, &[mk_span(tid_preserve, "during_preserve")]),
+                None,
+            )
+            .unwrap()
+            .unwrap();
+            g.propose_cmd_local(mk_mem_cmd("pd_mem_1", "hello"), None)
+                .unwrap()
+                .unwrap();
+            g.apply_committed().unwrap();
+            g.force_compact_snapshot().unwrap();
+        }
+
+        assert_no_encrypted_files_under(&shard_dir);
+        let (has_any, has_enc) = RaftNode::inspect_persisted_encryption(&shard_dir).unwrap();
+        assert!(has_any && !has_enc);
+        assert!(!shard_dir.join(RAFT_TDE_MARKER_FILE).exists());
+        assert!(!shard_dir.join(RAFT_TDE_MIGRATING_MARKER_FILE).exists());
+
+        // Reopen with preserve_downgrade=true succeeds.
+        {
+            let mut cfg =
+                ShardRaftConfig::new(0, 1, "127.0.0.1:0", HashMap::new(), &mr_dir, db.clone())
+                    .with_shared_db(true)
+                    .with_key_ring(kr.clone());
+            cfg.migrate_legacy_plaintext_raft = true;
+            cfg.preserve_downgrade = true;
+            let _g = ShardRaftGroup::open(cfg).unwrap();
+        }
+
+        // Reopen with key_ring=None (v1.12.0 downgrade view) succeeds with data intact.
+        {
+            let _g = ShardRaftGroup::open(
+                ShardRaftConfig::new(0, 1, "127.0.0.1:0", HashMap::new(), &mr_dir, db.clone())
+                    .with_shared_db(true),
+            )
+            .unwrap();
+            assert!(!db.get_trace_spans(&tid_pre).unwrap().is_empty());
+            assert!(!db.get_trace_spans(&tid_post_log).unwrap().is_empty());
+            assert!(!db.get_trace_spans(&tid_preserve).unwrap().is_empty());
+        }
+
+        // Reopen with preserve_downgrade=false migrates cleanly and latches raft_tde.marker.
+        {
+            let mut cfg =
+                ShardRaftConfig::new(0, 1, "127.0.0.1:0", HashMap::new(), &mr_dir, db.clone())
+                    .with_shared_db(true)
+                    .with_key_ring(kr.clone());
+            cfg.migrate_legacy_plaintext_raft = true;
+            cfg.preserve_downgrade = false;
+            let _g = ShardRaftGroup::open(cfg).unwrap();
+        }
+        assert!(shard_dir.join(RAFT_TDE_MARKER_FILE).exists());
+        assert!(!shard_dir.join(RAFT_TDE_MIGRATING_MARKER_FILE).exists());
+        let (has_any, has_enc) = RaftNode::inspect_persisted_encryption(&shard_dir).unwrap();
+        assert!(has_any && has_enc);
+
+        // Dropping raft_tde_migrating.marker after raft_tde.marker exists must NOT disable
+        // plaintext rejection.
+        let plain_traces = load_owned_traces(&shard_dir.join("owned_traces.state"), 0, Some(&kr))
+            .unwrap()
+            .unwrap_or_default();
+        persist_owned_traces(&shard_dir.join("owned_traces.state"), 0, &plain_traces, None)
+            .unwrap();
+        atomic_write_file(&shard_dir.join(RAFT_TDE_MIGRATING_MARKER_FILE), b"TDE_MIGRATING1\n")
+            .unwrap();
+        let mut forged_cfg =
+            ShardRaftConfig::new(0, 1, "127.0.0.1:0", HashMap::new(), &mr_dir, db.clone())
+                .with_shared_db(true)
+                .with_key_ring(kr.clone());
+        forged_cfg.migrate_legacy_plaintext_raft = true;
+        assert!(
+            ShardRaftGroup::open(forged_cfg).is_err(),
+            "plaintext owned_traces.state must be rejected once raft_tde.marker exists even with migrating marker"
+        );
+
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
+
+        // Part 2: fresh/empty shard directory in preserve mode writes no marker and no AEAD files.
+        let fdir = temp_dir("preserve_downgrade_fresh_shard");
+        let fmr_dir = fdir.join("mr");
+        let fshard_dir = fmr_dir.join("multi_raft").join("shard_0");
+        let fdb = Arc::new(TrajectDb::open(DbConfig::new(fdir.join("db"))).unwrap());
+        let ftid = TraceId::new_random();
+        {
+            let mut cfg =
+                ShardRaftConfig::new(0, 1, "127.0.0.1:0", HashMap::new(), &fmr_dir, fdb.clone())
+                    .with_shared_db(true)
+                    .with_key_ring(kr.clone());
+            cfg.migrate_legacy_plaintext_raft = true;
+            cfg.preserve_downgrade = true;
+            let g = ShardRaftGroup::open(cfg).unwrap();
+            assert!(g.key_ring().is_none());
+            {
+                let mut rt = g.runtime.lock().unwrap();
+                rt.node.current_term = 1;
+                rt.node.role = RaftRole::Leader;
+            }
+            g.propose_cmd_local(MultiRaftCmd::from_spans(0, &[mk_span(ftid, "fresh")]), None)
+                .unwrap()
+                .unwrap();
+            g.propose_cmd_local(mk_mem_cmd("pd_fresh_mem", "fresh_val"), None)
+                .unwrap()
+                .unwrap();
+            g.apply_committed().unwrap();
+            g.force_compact_snapshot().unwrap();
+        }
+        assert_no_encrypted_files_under(&fshard_dir);
+        assert!(!fshard_dir.join(RAFT_TDE_MARKER_FILE).exists());
+        assert!(!fshard_dir.join(RAFT_TDE_MIGRATING_MARKER_FILE).exists());
+        drop(fdb);
+        let _ = fs::remove_dir_all(&fdir);
+    }
+
+    #[test]
+    fn legacy_plaintext_torn_tail_raft_log_truncates_on_migrate_and_preserve() {
+        let kr = KeyRing::new(1, [0x77u8; 32]);
+        for (label, bad_crc_mode, preserve) in [
+            ("bad_crc_migrate", true, false),
+            ("bad_crc_preserve", true, true),
+            ("trunc_payload_migrate", false, false),
+            ("trunc_payload_preserve", false, true),
+        ] {
+            let dir = temp_dir(&format!("torn_tail_{label}"));
+            let mr_dir = dir.join("mr");
+            let shard_dir = mr_dir.join("multi_raft").join("shard_0");
+            let db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("db"))).unwrap());
+            let tid1 = TraceId::new_random();
+            let tid2 = TraceId::new_random();
+            {
+                let g = ShardRaftGroup::open(ShardRaftConfig::new(
+                    0,
+                    1,
+                    "127.0.0.1:0",
+                    HashMap::new(),
+                    &mr_dir,
+                    db.clone(),
+                ))
+                .unwrap();
+                {
+                    let mut rt = g.runtime.lock().unwrap();
+                    rt.node.current_term = 1;
+                    rt.node.role = RaftRole::Leader;
+                }
+                for (tid, name) in [(tid1, "e1"), (tid2, "e2")] {
+                    let sp = Span {
+                        trace_id: tid,
+                        span_id: SpanId::new_random(),
+                        name: name.into(),
+                        ..Span::default()
+                    };
+                    g.propose_cmd_local(MultiRaftCmd::from_spans(0, &[sp]), None)
+                        .unwrap()
+                        .unwrap();
+                }
+            }
+            let log_path = shard_dir.join("raft_log.bin");
+            if bad_crc_mode {
+                append_bad_crc_raft_log_frame(&log_path, 3, 1);
+            } else {
+                append_truncated_payload_raft_log_frame(&log_path, 3, 1);
+            }
+
+            let mut cfg =
+                ShardRaftConfig::new(0, 1, "127.0.0.1:0", HashMap::new(), &mr_dir, db.clone())
+                    .with_key_ring(kr.clone());
+            cfg.migrate_legacy_plaintext_raft = true;
+            cfg.preserve_downgrade = preserve;
+            let g = ShardRaftGroup::open(cfg).expect(label);
+            {
+                let rt = g.runtime.lock().unwrap();
+                assert_eq!(rt.node.last_log_index(), 2, "{label}: entries 1..2 must survive");
+            }
+            assert!(!shard_dir.join(RAFT_TDE_MIGRATING_MARKER_FILE).exists(), "{label}");
+            let (has_any, has_enc) = RaftNode::inspect_persisted_encryption(&shard_dir).unwrap();
+            assert!(has_any, "{label}");
+            if preserve {
+                assert!(!has_enc, "{label}: preserve mode must keep log plaintext");
+                assert!(!shard_dir.join(RAFT_TDE_MARKER_FILE).exists(), "{label}");
+            } else {
+                assert!(has_enc, "{label}: migrate mode must encrypt log");
+                assert!(shard_dir.join(RAFT_TDE_MARKER_FILE).exists(), "{label}");
+            }
+            drop((g, db));
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn single_group_node_stays_format_v3_even_with_empty_stale_sibling_dir() {
+        for with_stale_dir in [false, true] {
+            let dir = temp_dir(&format!("single_group_stale_{with_stale_dir}"));
+            let db_dir = dir.join("db");
+            if with_stale_dir {
+                fs::create_dir_all(db_dir.join("multi_raft").join("shard_9")).unwrap();
+            }
+            let db = Arc::new(TrajectDb::open(DbConfig::new(&db_dir)).unwrap());
+            let node = MultiRaftClusterNode::spawn(
+                MultiRaftNodeConfig::new(1, "127.0.0.1:0", &db_dir).with_shared_db(false),
+            )
+            .unwrap();
+            let g = node
+                .add_shard(0, HashMap::new(), db.clone(), None)
+                .unwrap();
+            db.put_memory(
+                crate::memory::MemoryRecord::from_json(
+                    &json::parse(
+                        r#"{"memory_id":"sg_mem","user_id":"u0","valid_from_ns":1,"recorded_ns":100,"content":"v1"}"#,
+                    )
+                    .unwrap(),
+                )
+                .unwrap(),
+            )
+            .unwrap();
+            {
+                let mut rt = g.runtime.lock().unwrap();
+                rt.node.current_term = 1;
+                rt.node.role = RaftRole::Leader;
+            }
+            g.propose_cmd_local(MultiRaftCmd::Noop, None)
+                .unwrap()
+                .unwrap();
+            g.force_compact_snapshot().unwrap();
+            let manifest = {
+                let rt = g.runtime.lock().unwrap();
+                SnapshotStreamManifest::try_from_bytes(&rt.node.snapshot_data).unwrap()
+            };
+            assert_eq!(
+                manifest.snapshot_format_version,
+                Some(SNAPSHOT_FORMAT_VERSION),
+                "single-group shard must write format version 3 (with_stale_dir={with_stale_dir})"
+            );
+            assert!(
+                !db.is_shared_raft_store().unwrap(),
+                "single-group shard must not mark store shared (with_stale_dir={with_stale_dir})"
+            );
+            let lsm_manifest_path = db_dir.join("eval_lsm").join("LSM_MANIFEST");
+            if lsm_manifest_path.exists() {
+                let text = fs::read_to_string(&lsm_manifest_path).unwrap();
+                assert!(
+                    !text.contains("shared_raft_store"),
+                    "LSM_MANIFEST must not record shared_raft_store (with_stale_dir={with_stale_dir})"
+                );
+            }
+            node.stop();
+            drop(db);
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn load_owned_keys_truncates_torn_plaintext_tail() {
+        let dir = temp_dir("owned_keys_torn_plaintext");
+        let mr_dir = dir.join("mr");
+        let shard_dir = mr_dir.join("multi_raft").join("shard_0");
+        fs::create_dir_all(&shard_dir).unwrap();
+        let path = shard_dir.join("owned_keys.state");
+        let mut initial = HashSet::new();
+        initial.insert("7:a".to_string());
+        persist_owned_keys(&path, 0, &initial, None).unwrap();
+        let clean_bytes = fs::read(&path).unwrap();
+        {
+            let mut f = OpenOptions::new().append(true).open(&path).unwrap();
+            f.write_all(br#"+"7:to"#).unwrap();
+            f.sync_data().unwrap();
+        }
+        let loaded = load_owned_keys(&path, 0, None).unwrap().unwrap();
+        assert_eq!(loaded, initial);
+        assert_eq!(
+            fs::read(&path).unwrap(),
+            clean_bytes,
+            "torn plaintext tail must be truncated to last complete line"
+        );
+
+        // Append torn tail again and verify ShardRaftGroup::open recovers cleanly in shared mode.
+        {
+            let mut f = OpenOptions::new().append(true).open(&path).unwrap();
+            f.write_all(br#"+"7:partial"#).unwrap();
+            f.sync_data().unwrap();
+        }
+        let db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("db"))).unwrap());
+        let _g = ShardRaftGroup::open(
+            ShardRaftConfig::new(0, 1, "127.0.0.1:0", HashMap::new(), &mr_dir, db.clone())
+                .with_shared_db(true),
+        )
+        .unwrap();
+        assert_eq!(fs::read(&path).unwrap(), clean_bytes);
+
+        // Mid-file corruption must still fail closed.
+        let corrupt_path = shard_dir.join("owned_keys_corrupt.state");
+        fs::write(&corrupt_path, b"\"7:a\"\nnot_json\n\"7:b\"\n").unwrap();
+        assert!(load_owned_keys(&corrupt_path, 0, None).is_err());
+
+        drop(db);
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -1735,6 +1735,34 @@ fn print_coordinator_usage() {
     );
 }
 
+fn resolve_serve_multi_raft_peers_and_shared_db(
+    mr_peers_raw: Option<&str>,
+    mr_shards_raw: Option<&str>,
+    mr_shard_id: u32,
+    mr_node_id: u64,
+) -> Result<(HashMap<u64, String>, bool)> {
+    // `trajectdb serve` attaches exactly one shard group to its database, so shared-DB mode must
+    // stay `false` even when a node ID is reused across shard specs (node IDs are unique per shard
+    // only). When `--multi-raft-peers` is supplied explicitly, do not parse `--multi-raft-shards`.
+    let peers = if let Some(spec) = mr_peers_raw {
+        parse_raft_peers(spec, mr_node_id)?
+    } else if let Some(shards_spec_mr) = mr_shards_raw {
+        let map = parse_multi_raft_shards_spec(shards_spec_mr)?;
+        let mut peers = HashMap::new();
+        if let Some(reps) = map.get(&mr_shard_id) {
+            for ep in reps {
+                if ep.node_id != mr_node_id {
+                    peers.insert(ep.node_id, ep.raft_addr.clone());
+                }
+            }
+        }
+        peers
+    } else {
+        HashMap::new()
+    };
+    Ok((peers, false))
+}
+
 fn parse_raft_peers(spec: &str, self_id: u64) -> Result<HashMap<u64, String>> {
     let mut peers = HashMap::new();
     for part in spec.split(',') {
@@ -3887,22 +3915,12 @@ fn cmd_serve(args: &[String]) -> Result<()> {
                 }
             }
         };
-        let mr_peers = if let Some(ref spec) = mr_peers_raw {
-            parse_raft_peers(spec, mr_node_id)?
-        } else if let Some(ref shards_spec_mr) = mr_shards_raw {
-            let map = parse_multi_raft_shards_spec(shards_spec_mr)?;
-            let mut peers = HashMap::new();
-            if let Some(reps) = map.get(&mr_shard_id) {
-                for ep in reps {
-                    if ep.node_id != mr_node_id {
-                        peers.insert(ep.node_id, ep.raft_addr.clone());
-                    }
-                }
-            }
-            peers
-        } else {
-            HashMap::new()
-        };
+        let (mr_peers, mr_shared_db) = resolve_serve_multi_raft_peers_and_shared_db(
+            mr_peers_raw.as_deref(),
+            mr_shards_raw.as_deref(),
+            mr_shard_id,
+            mr_node_id,
+        )?;
         let explicit_mr_cli_tls = load_client_tls_from_flags(
             parsed.val_or_env("--multi-raft-ca", "TRAJECTDB_MULTI_RAFT_CA"),
             parsed.val_or_env(
@@ -3943,6 +3961,7 @@ fn cmd_serve(args: &[String]) -> Result<()> {
             mr_node_id,
             mr_bind,
             mr_peers,
+            mr_shared_db,
             mr_cli_tls,
             mr_sni,
             mr_heartbeat_ms,
@@ -4341,6 +4360,7 @@ fn cmd_serve(args: &[String]) -> Result<()> {
         mr_node_id,
         mr_bind,
         mr_peers,
+        mr_shared_db,
         mr_cli_tls,
         mr_sni,
         mr_hb_ms,
@@ -4348,7 +4368,13 @@ fn cmd_serve(args: &[String]) -> Result<()> {
     )) = multi_raft_setup
     {
         let peer_count = mr_peers.len();
-        let mut mcfg = MultiRaftNodeConfig::new(mr_node_id, &mr_bind, &data_dir);
+        let mut mcfg = MultiRaftNodeConfig::new(mr_node_id, &mr_bind, &data_dir)
+            .with_shared_db(mr_shared_db);
+        if let Some(kr) = db.active_key_ring() {
+            mcfg = mcfg
+                .with_key_ring(kr)
+                .with_legacy_plaintext_raft_migration(true);
+        }
         mcfg.tls_server = tls.clone();
         mcfg.tls_client = mr_cli_tls;
         mcfg.tls_server_name = mr_sni;
@@ -14455,5 +14481,25 @@ mod tests {
             .expect("non-AWS S3-compatible endpoint must pass");
         validate_s3_endpoint_region("s3.amazonaws.com", "eu-west-1")
             .expect("global s3.amazonaws.com endpoint has no region label and must pass");
+    }
+
+    #[test]
+    fn resolve_serve_multi_raft_keeps_single_group_false_even_when_node_id_reused() {
+        let spec = "0=1@http://a|a:7200+2@http://b|b:7200,1=1@http://c|c:7200+2@http://d|d:7200";
+        let (peers, shared_db) =
+            resolve_serve_multi_raft_peers_and_shared_db(None, Some(spec), 0, 1).unwrap();
+        assert!(!shared_db, "serve attaches one group and must not enable shared-DB mode");
+        assert_eq!(peers.get(&2).map(String::as_str), Some("b:7200"));
+        assert!(!peers.contains_key(&1));
+    }
+
+    #[test]
+    fn resolve_serve_multi_raft_ignores_invalid_shards_spec_when_peers_given() {
+        let bad_shards = "0=1@http://a|a:7200,0=2@http://b|b:7200";
+        let (peers, shared_db) =
+            resolve_serve_multi_raft_peers_and_shared_db(Some("2=b:7200"), Some(bad_shards), 0, 1)
+                .unwrap();
+        assert!(!shared_db);
+        assert_eq!(peers.get(&2).map(String::as_str), Some("b:7200"));
     }
 }

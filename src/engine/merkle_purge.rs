@@ -320,7 +320,60 @@ impl MerklePurgeTarget<'_> {
         }
         Ok(purge)
     }
+}
 
+/// Controls which trace/user-linked keyed overlays (`media_assets`, `media_tracks`,
+/// `checkpoints`) are protected from Merkle payload purge and `media_acl` revocation.
+pub(super) enum PurgeKeyFilter<'a> {
+    /// Normal GDPR purge: every matching overlay is purged.
+    All,
+    /// Install-time snapshot trace reconciliation: protect keys present in `keep_keys` and, on a
+    /// shared Multi-Raft database, any local key not exclusively owned by `shard_id`.
+    Snapshot {
+        keep_keys: &'a HashSet<String>,
+        shard_id: Option<u32>,
+    },
+    /// Crash-recovery WAL replay of a snapshot trace reconciliation record (`floor == 0`):
+    /// purge/revoke only assets and tracks explicitly listed in the V3 WAL record.
+    OnlyKeys(&'a HashSet<String>),
+}
+
+impl PurgeKeyFilter<'_> {
+    fn is_overlay_protected(&self, lsm: &EvalLsmStore, composite_key: &str) -> bool {
+        match self {
+            Self::All => false,
+            Self::Snapshot {
+                keep_keys,
+                shard_id,
+            } => {
+                keep_keys.contains(composite_key)
+                    || shard_id.is_some_and(|sid| {
+                        lsm.is_shared_raft_store()
+                            && !lsm.is_key_reconcilable_by_shard(sid, composite_key)
+                    })
+            }
+            Self::OnlyKeys(allowed) => !allowed.contains(composite_key),
+        }
+    }
+
+    fn is_checkpoint_protected(&self, lsm: &EvalLsmStore, composite_key: &str) -> bool {
+        match self {
+            Self::All | Self::OnlyKeys(_) => false,
+            Self::Snapshot {
+                keep_keys,
+                shard_id,
+            } => {
+                keep_keys.contains(composite_key)
+                    || shard_id.is_some_and(|sid| {
+                        lsm.is_shared_raft_store()
+                            && !lsm.is_key_reconcilable_by_shard(sid, composite_key)
+                    })
+            }
+        }
+    }
+}
+
+impl MerklePurgeTarget<'_> {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn replay(
         self,
@@ -330,7 +383,7 @@ impl MerklePurgeTarget<'_> {
         acl: &MediaAclStore,
         ver: u64,
         recovery: Option<(&HashMap<String, u64>, u64)>,
-        snapshot_keys: Option<&HashSet<String>>,
+        key_filter: PurgeKeyFilter<'_>,
     ) -> Result<usize> {
         let mut purge = match spans {
             Some((columnar, memtable)) => self.capture(columnar, memtable)?,
@@ -341,10 +394,9 @@ impl MerklePurgeTarget<'_> {
         let mut removed = Vec::new();
         let mut kept = HashSet::new();
         for (a, version) in &assets {
-            let kept_by_snapshot = snapshot_keys.is_some_and(|keep| {
-                keep.contains(&format!("10:{}", a.lsm_key()))
-            });
-            if !kept_by_snapshot
+            let kept_by_filter =
+                key_filter.is_overlay_protected(lsm, &format!("10:{}", a.lsm_key()));
+            if !kept_by_filter
                 && self.matches(&a.user_id, a.trace_id)
                 && !recovery.is_some_and(|(puts, cursor)| {
                     !puts.is_empty()
@@ -363,9 +415,7 @@ impl MerklePurgeTarget<'_> {
             .iter()
             .filter(|t| {
                 self.matches(&t.user_id, t.trace_id)
-                    && !snapshot_keys.is_some_and(|keep| {
-                        keep.contains(&format!("20:{}", t.lsm_key()))
-                    })
+                    && !key_filter.is_overlay_protected(lsm, &format!("20:{}", t.lsm_key()))
             })
             .collect();
         for track in &tracks {
@@ -374,8 +424,10 @@ impl MerklePurgeTarget<'_> {
         let mut checkpoints = Vec::new();
         if !purge.traces.is_empty() {
             for cp in lsm.all_checkpoints()? {
-                if cp.created_ns <= ver && (matches!(self, Self::Trace(t) if t == cp.trace_id)
-                    || purge.spans.contains(&(cp.trace_id, cp.span_id)))
+                if cp.created_ns <= ver
+                    && !key_filter.is_checkpoint_protected(lsm, &format!("4:{}", cp.lsm_key()))
+                    && (matches!(self, Self::Trace(t) if t == cp.trace_id)
+                        || purge.spans.contains(&(cp.trace_id, cp.span_id)))
                 {
                     mark_checkpoint(&mut purge.roots, &cp);
                     checkpoints.push((cp.lsm_key(), ver.max(cp.created_ns.saturating_add(1))));
@@ -590,7 +642,7 @@ impl TrajectDb {
         target: MerklePurgeTarget<'_>,
         ver: u64,
     ) -> Result<usize> {
-        self.purge_payloads_except(db, target, ver, None)
+        self.purge_payloads_except(db, target, ver, PurgeKeyFilter::All)
     }
 
     pub(super) fn purge_payloads_except(
@@ -598,7 +650,7 @@ impl TrajectDb {
         db: &mut DbInner,
         target: MerklePurgeTarget<'_>,
         ver: u64,
-        snapshot_keys: Option<&HashSet<String>>,
+        key_filter: PurgeKeyFilter<'_>,
     ) -> Result<usize> {
         db.wal.sync()?;
         let memtable = match target {
@@ -612,7 +664,7 @@ impl TrajectDb {
             &self.media_acl,
             ver,
             None,
-            snapshot_keys,
+            key_filter,
         )?;
         self.dag_node_owners.write().map_err(|e| DbError::LockPoisoned(e.to_string()))?.clear();
         self.dag_node_owners_hydrated.store(false, Ordering::Release);

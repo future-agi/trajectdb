@@ -34,6 +34,8 @@ mod e2e_cluster_bench_node_metrics;
 mod e2e_cluster_bench_require_uncached;
 #[path = "e2e_mixed_version_matrix.rs"]
 mod e2e_mixed_version_matrix;
+#[path = "e2e_multiraft_shard_snapshot_keyed_scope.rs"]
+mod e2e_multiraft_shard_snapshot_keyed_scope;
 #[path = "e2e_tra100_multiraft_auth_before_decompression.rs"]
 mod e2e_tra100_multiraft_auth_before_decompression;
 #[path = "e2e_tra123_coordinator_clickhouse_funcs.rs"]
