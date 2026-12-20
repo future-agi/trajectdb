@@ -44557,9 +44557,17 @@ fn validate_expr_functions_depth(
             if name == "DATE_LIT"
                 && args.len() == 1
                 && let Expr::Literal(Literal::Str(s)) = &args[0]
-                && parse_iso_date_ymd(s).is_none()
             {
-                return Err(DbError::InvalidArgument(format!("invalid DATE literal {s}")));
+                let valid = if crate::cluster::apply_level::apply_semantics_at_least_forwarded(
+                    crate::cluster::apply_level::LEVEL_STRICT_TEMPORAL_VALUES,
+                ) {
+                    crate::storage::custom_tables::parse_strict_temporal_detailed(s).is_ok()
+                } else {
+                    parse_iso_date_ymd(s).is_some()
+                };
+                if !valid {
+                    return Err(DbError::InvalidArgument(format!("invalid DATE literal {s}")));
+                }
             }
             if name != "INDEXHINT" {
                 for a in args {
