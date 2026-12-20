@@ -230,7 +230,7 @@ Relational tables created before primary-key type normalization may contain dupl
 To deduplicate an existing table and keep the earliest row (`MIN(_rowid)`) per normalized primary key, run:
 
 <!-- illustrative -->
-```sql
+```text
 DELETE FROM t
 WHERE _rowid NOT IN (
     SELECT MIN(_rowid) FROM t GROUP BY CAST(id AS INT)
