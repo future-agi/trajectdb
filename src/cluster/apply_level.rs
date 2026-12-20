@@ -27,8 +27,8 @@
 //!
 //! | Level | Meaning |
 //! |-------|---------|
-//! | 1 | The apply semantics of this release. Inside a Multi-Raft entry, the checks listed for level 2 keep their earlier, permissive behaviour, except that an SQL entry whose leader stamped it with `strict_write_values` (every peer advertised that capability) gets the value checks of a direct statement: undecodable `Array`, `Tuple` and `Map` text is refused, and so is a `Vector(N)` value that does not hold `N` finite numbers. A dataset write is checked strictly at apply only when the leader marks the payload with `_tdb_raft_strict_version`. A migration record or rollback whose statement fails with a deterministic error is recorded as the entry's outcome on every replica, which keeps applying ([`LEVEL_MIGRATION_STATEMENT_ERRORS`], `TRA-15`). |
-//! | 2 | Reserved; no build defines it yet. An entry at level 2 applies the current single-node semantics for exact fractional interval multipliers and the calendar INTERVAL error ([`LEVEL_EXACT_INTERVAL_MULTIPLIER`]), NULL and nonnumeric INTERVAL counts ([`LEVEL_INTERVAL_COUNT_CHECKS`]), function-name checks in computed columns and analytics operands ([`LEVEL_ADDED_FUNCTION_CHECKS`]), the group key and aggregate argument check of an incremental materialized view body ([`LEVEL_MV_BODY_CHECKS`]), strict container text for `Array`, `Tuple` and `Map` columns ([`LEVEL_STRICT_CONTAINER_TEXT`]), the numeric index of an `IN (subquery)` set for a declared column operand in DML ([`LEVEL_IN_SUBQUERY_DECLARED_OPERAND_INDEX`]), skipping an empty regular expression match that starts where the previous match ended ([`LEVEL_REGEX_ADJACENT_EMPTY_MATCH_SKIP`]), and the `not_found` error class on a ClickHouse HTTP insert into a table that does not exist ([`LEVEL_CLICKHOUSE_INSERT_MISSING_TABLE_CLASS`]). |
+//! | 1 | The apply semantics of this release. Inside a Multi-Raft entry, the checks listed for level 2 keep their earlier, permissive behaviour, except that an SQL entry whose leader stamped it with `strict_write_values` (every peer advertised that capability) gets the container and vector value checks of a direct statement: undecodable `Array`, `Tuple` and `Map` text is refused, and so is a `Vector(N)` value that does not hold `N` finite numbers. A dataset write is checked strictly at apply only when the leader marks the payload with `_tdb_raft_strict_version`. A migration record or rollback whose statement fails with a deterministic error is recorded as the entry's outcome on every replica, which keeps applying ([`LEVEL_MIGRATION_STATEMENT_ERRORS`], `TRA-15`). |
+//! | 2 | Reserved; no build defines it yet. An entry at level 2 applies the current single-node semantics for exact fractional interval multipliers and the calendar INTERVAL error ([`LEVEL_EXACT_INTERVAL_MULTIPLIER`]), NULL and nonnumeric INTERVAL counts ([`LEVEL_INTERVAL_COUNT_CHECKS`]), function-name checks in computed columns and analytics operands ([`LEVEL_ADDED_FUNCTION_CHECKS`]), the group key and aggregate argument check of an incremental materialized view body ([`LEVEL_MV_BODY_CHECKS`]), strict container text for `Array`, `Tuple` and `Map` columns ([`LEVEL_STRICT_CONTAINER_TEXT`]), strict temporal validation for `Date`, `Date32`, `DateTime`, `DateTime64`, `TIMESTAMPTZ` and `INTERVAL` literals, casts, comparisons, and DML writes ([`LEVEL_STRICT_TEMPORAL_VALUES`], `#306`), the numeric index of an `IN (subquery)` set for a declared column operand in DML ([`LEVEL_IN_SUBQUERY_DECLARED_OPERAND_INDEX`]), skipping an empty regular expression match that starts where the previous match ended ([`LEVEL_REGEX_ADJACENT_EMPTY_MATCH_SKIP`]), and the `not_found` error class on a ClickHouse HTTP insert into a table that does not exist ([`LEVEL_CLICKHOUSE_INSERT_MISSING_TABLE_CLASS`]). |
 //!
 //! The leader stamps the shard's recorded level. Rules for later levels:
 //!
@@ -96,6 +96,12 @@ pub const LEVEL_MV_BODY_CHECKS: u32 = 2;
 /// inserted and updated values. Below it, an SQL entry whose leader stamped it with
 /// `strict_write_values` (every peer advertised that capability) is checked the same way.
 pub const LEVEL_STRICT_CONTAINER_TEXT: u32 = 2;
+
+/// First level at which Multi-Raft apply enforces strict date, timestamp and interval validation
+/// in SQL casts (`CAST(... AS Date/DateTime/INTERVAL)`), literals, temporal `WHERE` comparisons,
+/// and inserted/updated temporal columns (`#306`). Level-1 entries — including entries stamped
+/// with `strict_write_values` — keep the earlier permissive behaviour.
+pub const LEVEL_STRICT_TEMPORAL_VALUES: u32 = 2;
 
 /// First level at which Multi-Raft apply builds the numeric index of an `IN (subquery)` set for a
 /// declared column operand of a DML statement, as a direct statement does: an `Int64` 500 then
@@ -237,6 +243,34 @@ fn scoped_apply_level() -> Option<u32> {
 /// any entry.
 pub fn current_apply_level() -> u32 {
     scoped_apply_level().unwrap_or(APPLY_LEVEL_MAX)
+}
+
+thread_local! {
+    /// Apply level forwarded from the calling thread to `morsel::run_scoped*` pool workers so
+    /// level-gated evaluators produce identical results on workers and on the applying thread.
+    static FORWARDED_APPLY_LEVEL: Cell<Option<u32>> = const { Cell::new(None) };
+}
+
+pub(crate) fn forwarded_apply_level() -> Option<u32> {
+    FORWARDED_APPLY_LEVEL.with(Cell::get).or_else(scoped_apply_level)
+}
+
+pub(crate) fn with_forwarded_apply_level<R>(level: Option<u32>, f: impl FnOnce() -> R) -> R {
+    let prev = FORWARDED_APPLY_LEVEL.with(|c| c.replace(level));
+    struct Reset(Option<u32>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            FORWARDED_APPLY_LEVEL.with(|c| c.set(self.0));
+        }
+    }
+    let _reset = Reset(prev);
+    f()
+}
+
+/// Like [`apply_semantics_at_least`], but also honours the apply level forwarded across
+/// `morsel::run_scoped*` worker pool threads.
+pub fn apply_semantics_at_least_forwarded(level: u32) -> bool {
+    forwarded_apply_level().is_none_or(|l| l >= level)
 }
 
 /// `true` outside a Multi-Raft entry. Inside one, `true` only when the entry's level is at least

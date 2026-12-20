@@ -1080,13 +1080,8 @@ fn dispatch_http_route(
                     503,
                     &crate::cluster::multi_raft::apply_halted_readiness_message(db),
                 )
-            } else if let Some(problem) = db.audit_logger().checkpoint_problem() {
-                HttpResponse::error_json(503, &format!("not ready: audit ledger degraded: {problem}"))
-            } else if db.oidc_settings_reload_degraded() {
-                HttpResponse::error_json(
-                    503,
-                    "not ready: saved OIDC settings could not be reloaded; the settings in force are kept",
-                )
+            } else if let Some(reason) = crate::server::http::db_not_ready_reason(db) {
+                HttpResponse::error_json(503, &format!("not ready: {reason}"))
             } else if let Some(reason) = db.write_fault_reason() {
                 HttpResponse::error_json(503, &format!("not ready: writes refused: {reason}"))
                     .with_header("Retry-After", "10")

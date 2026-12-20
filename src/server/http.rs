@@ -4645,10 +4645,14 @@ pub fn db_ready_extra_fields(db: &TrajectDb) -> String {
 }
 
 /// Why `db` should report `/readyz` not ready, besides draining and startup: a degraded audit
-/// ledger, or saved OIDC settings that have kept failing to reload on a read-only node.
+/// ledger, missing/truncated referenced span chunk files, or saved OIDC settings that have kept
+/// failing to reload on a read-only node.
 pub fn db_not_ready_reason(db: &TrajectDb) -> Option<String> {
     if let Some(problem) = db.audit_logger().checkpoint_problem() {
         return Some(format!("audit ledger degraded: {problem}"));
+    }
+    if let Some(chunk_err) = db.span_chunks_not_ready_reason() {
+        return Some(chunk_err);
     }
     db.oidc_settings_reload_degraded().then(|| {
         "saved OIDC settings could not be reloaded; the settings in force are kept".to_string()
@@ -4991,9 +4995,9 @@ fn serve_single_http_request(
                     &crate::cluster::multi_raft::apply_halted_readiness_message(db),
                 )
             } else if req.path == "/readyz"
-                && let Some(problem) = db.audit_logger().checkpoint_problem()
+                && let Some(reason) = db_not_ready_reason(db)
             {
-                HttpResponse::error_json(503, &format!("not ready: audit ledger degraded: {problem}"))
+                HttpResponse::error_json(503, &format!("not ready: {reason}"))
             } else if req.path == "/readyz"
                 && let Some(reason) = db.write_fault_reason()
             {

@@ -1359,6 +1359,9 @@ fn handle_pg_session(
                                 role_name.as_deref(),
                                 Some(&mut join_star),
                             ) {
+                                let oids = bare_param_select_result_types(&ps.sql, &ps.param_oids)
+                                    .filter(|types| types.len() == cols.len())
+                                    .unwrap_or(oids);
                                 send_row_description(&mut stream, &cols, &oids, &[])?;
                                 ps.described_types = oids;
                                 ps.join_star = join_star;
@@ -1377,65 +1380,113 @@ fn handle_pg_session(
                     b'P' => {
                         if let Some(portal) = portals.get_mut(&name) {
                             if !portal.executed {
-                                cancel_flag.store(false, Ordering::SeqCst);
-                                match exec_pg_sql(
-                                    &db,
-                                    &portal.bound_sql,
-                                    PgSessionCtx {
-                                        role: role_name.as_deref(),
-                                        session_user,
-                                        backend_pid,
-                                        session_id: &session_guard.session_id,
-                                        database_name: &database_name,
-                                        described_types: &portal.col_types,
-                                    },
-                                    &mut session_params,
-                                    &mut tx_state,
-                                    &cancel_flag,
-                                ) {
-                                    Ok(PgExecOutcome::Rows {
-                                        columns,
-                                        col_types,
-                                        rows,
-                                        command_tag,
-                                    }) => {
-                                        // A result of the announced width was typed with the
-                                        // announced OIDs. When a JOIN star returned other names,
-                                        // those OIDs belong to other columns: type it again.
-                                        let col_types = if !rows.is_empty()
-                                            && portal.col_types.len() == columns.len()
-                                            && portal.join_star_differs(&columns)
-                                        {
-                                            infer_result_column_types_with_schema(
-                                                &db,
-                                                &portal.bound_sql,
-                                                role_name.as_deref(),
-                                                &columns,
-                                                &rows,
-                                            )
-                                        } else {
-                                            col_types
-                                        };
-                                        portal.describe_columns(columns, col_types, rows.is_empty());
-                                        portal.executed = true;
+                                let execute_inner_sql = {
+                                    let cleaned = strip_pg_sql_comments(&portal.bound_sql);
+                                    let trimmed = cleaned.trim().trim_end_matches(';').trim();
+                                    if split_sql_statements(trimmed).len() == 1
+                                        && let Ok(crate::query::ast::Statement::ExecutePrepared {
+                                            name: prep_name,
+                                            params: prep_params,
+                                        }) = crate::query::parser::parse_query(trimmed)
+                                    {
+                                        db.prepared_stmt_sql(&prep_name, role_name.as_deref())
+                                            .and_then(|tpl| {
+                                                crate::security::bind_prepared_params(
+                                                    &tpl,
+                                                    &prep_params,
+                                                )
+                                                .ok()
+                                            })
+                                    } else {
+                                        None
+                                    }
+                                };
+                                let eval_sql = execute_inner_sql
+                                    .as_deref()
+                                    .unwrap_or(&portal.bound_sql);
+                                if !portal_safe_to_eager_describe(eval_sql) {
+                                    // NEVER execute DML, DDL, PURGE, DELETE USER, DROP INDEX,
+                                    // transaction/session control, EXPLAIN ANALYZE, or writable
+                                    // CTEs during Describe('P') without an explicit Execute!
+                                    let mut join_star = None;
+                                    if let Some((cols, oids)) = describe_prepared_statement(
+                                        &db,
+                                        eval_sql,
+                                        role_name.as_deref(),
+                                        Some(&mut join_star),
+                                    ) {
+                                        portal.columns = cols;
+                                        portal.col_types = oids;
+                                        portal.join_star = join_star;
                                         portal.returns_rows = true;
-                                        portal.rows = rows;
-                                        portal.command_tag = command_tag;
-                                        portal.param_updates.clear();
-                                    }
-                                    Ok(PgExecOutcome::Command {
-                                        tag: tag_str,
-                                        param_updates,
-                                    }) => {
-                                        portal.executed = true;
+                                    } else {
                                         portal.returns_rows = false;
-                                        portal.command_tag = tag_str;
-                                        portal.param_updates = param_updates;
                                     }
-                                    Err((code, msg)) => {
-                                        send_error(&mut stream, &code, &msg)?;
-                                        in_error_state = true;
-                                        continue;
+                                } else {
+                                    cancel_flag.store(false, Ordering::SeqCst);
+                                    match exec_pg_sql(
+                                        &db,
+                                        eval_sql,
+                                        PgSessionCtx {
+                                            role: role_name.as_deref(),
+                                            session_user,
+                                            backend_pid,
+                                            session_id: &session_guard.session_id,
+                                            database_name: &database_name,
+                                            described_types: &portal.col_types,
+                                        },
+                                        &mut session_params,
+                                        &mut tx_state,
+                                        &cancel_flag,
+                                    ) {
+                                        Ok(PgExecOutcome::Rows {
+                                            columns,
+                                            col_types,
+                                            rows,
+                                            command_tag,
+                                        }) => {
+                                            // A result of the announced width was typed with the
+                                            // announced OIDs. When a JOIN star returned other names,
+                                            // those OIDs belong to other columns: type it again.
+                                            let col_types = if !rows.is_empty()
+                                                && portal.col_types.len() == columns.len()
+                                                && portal.join_star_differs(&columns)
+                                            {
+                                                infer_result_column_types_with_schema(
+                                                    &db,
+                                                    eval_sql,
+                                                    role_name.as_deref(),
+                                                    &columns,
+                                                    &rows,
+                                                )
+                                            } else {
+                                                col_types
+                                            };
+                                            portal.describe_columns(
+                                                columns,
+                                                col_types,
+                                                rows.is_empty(),
+                                            );
+                                            portal.executed = true;
+                                            portal.returns_rows = true;
+                                            portal.rows = rows;
+                                            portal.command_tag = command_tag;
+                                            portal.param_updates.clear();
+                                        }
+                                        Ok(PgExecOutcome::Command {
+                                            tag: tag_str,
+                                            param_updates,
+                                        }) => {
+                                            portal.executed = true;
+                                            portal.returns_rows = false;
+                                            portal.command_tag = tag_str;
+                                            portal.param_updates = param_updates;
+                                        }
+                                        Err((code, msg)) => {
+                                            send_error(&mut stream, &code, &msg)?;
+                                            in_error_state = true;
+                                            continue;
+                                        }
                                     }
                                 }
                             }
@@ -2218,7 +2269,12 @@ fn parse_ext_bind(
     }
 
     let bound_sql = substitute_pg_params(&ps.sql, &bound_literals)?;
-    Ok((portal_name, bound_sql, res_fmts, ps.described_types.clone(), ps.join_star.clone()))
+    let described_types = if ps.described_types.is_empty() {
+        bare_param_select_result_types(&ps.sql, &ps.param_oids).unwrap_or_default()
+    } else {
+        ps.described_types.clone()
+    };
+    Ok((portal_name, bound_sql, res_fmts, described_types, ps.join_star.clone()))
 }
 
 fn unix_days_to_civil(unix_days: i64) -> (i64, u32, u32) {
@@ -2293,6 +2349,21 @@ fn format_pg_timestamp_micros(pg_micros: i64) -> String {
 fn parse_pg_date_to_pg_days(v: &JsonValue) -> Option<i32> {
     match v {
         JsonValue::String(s) => {
+            match crate::storage::custom_tables::parse_strict_temporal_detailed(s) {
+                Ok(crate::storage::custom_tables::ParsedTemporal::DateTime {
+                    local_ymd: (year, month, day),
+                    ..
+                }) => {
+                    let unix_days = civil_to_unix_days(year, month as i64, day as i64)?;
+                    return i32::try_from(unix_days - PG_EPOCH_UNIX_DAYS).ok();
+                }
+                Ok(crate::storage::custom_tables::ParsedTemporal::Infinity(pos)) => {
+                    return Some(if pos { i32::MAX } else { i32::MIN });
+                }
+                Err(_) => {}
+            }
+            // Legacy compatibility: rows written by earlier releases may carry a `YYYY-MM-DD`
+            // prefix followed by arbitrary trailing text.
             let t = s.trim();
             if t.len() < 10 || !t.as_bytes()[..10].is_ascii() {
                 return None;
@@ -2339,6 +2410,18 @@ fn parse_pg_timestamp_to_pg_micros(v: &JsonValue) -> Option<i64> {
             Some(unix_micros.saturating_sub(PG_EPOCH_UNIX_MICROS))
         }
         JsonValue::String(s) => {
+            match crate::storage::custom_tables::parse_strict_temporal_detailed(s) {
+                Ok(crate::storage::custom_tables::ParsedTemporal::DateTime { utc_ns, .. }) => {
+                    let unix_micros = utc_ns.div_euclid(1_000);
+                    return i64::try_from(unix_micros - PG_EPOCH_UNIX_MICROS as i128).ok();
+                }
+                Ok(crate::storage::custom_tables::ParsedTemporal::Infinity(pos)) => {
+                    return Some(if pos { i64::MAX } else { i64::MIN });
+                }
+                Err(_) => {}
+            }
+            // Legacy compatibility: rows written by earlier releases may carry a
+            // `YYYY-MM-DD HH:MM:SS[...]` prefix followed by arbitrary trailing text.
             let t = s.trim();
             if t.len() == 10 && t.is_ascii() {
                 let pg_days = parse_pg_date_to_pg_days(v)?;
@@ -2939,6 +3022,60 @@ fn decode_pg_param_to_sql_literal(
                 return Ok("FALSE".into());
             }
         }
+        OID_DATE => {
+            let text = std::str::from_utf8(raw)
+                .map_err(|_| ("22007", "invalid UTF-8 in date parameter".to_string()))?;
+            match crate::storage::custom_tables::parse_strict_temporal_detailed(text) {
+                Ok(crate::storage::custom_tables::ParsedTemporal::DateTime {
+                    local_ymd: (y, m, d),
+                    ..
+                }) => return Ok(format!("'{y:04}-{m:02}-{d:02}'")),
+                Ok(crate::storage::custom_tables::ParsedTemporal::Infinity(pos)) => {
+                    return Ok(if pos { "'infinity'" } else { "'-infinity'" }.to_string());
+                }
+                Err(crate::storage::custom_tables::TemporalParseError::OutOfRange) => {
+                    return Err((
+                        "22008",
+                        format!("date/time field value out of range: \"{text}\""),
+                    ));
+                }
+                Err(crate::storage::custom_tables::TemporalParseError::Syntax) => {
+                    return Err((
+                        "22007",
+                        format!("invalid input syntax for type date: \"{text}\""),
+                    ));
+                }
+            }
+        }
+        OID_TIMESTAMP | OID_TIMESTAMPTZ => {
+            let text = std::str::from_utf8(raw)
+                .map_err(|_| ("22007", "invalid UTF-8 in timestamp parameter".to_string()))?;
+            match crate::storage::custom_tables::parse_strict_temporal_detailed(text) {
+                Ok(_) => {}
+                Err(crate::storage::custom_tables::TemporalParseError::OutOfRange) => {
+                    return Err((
+                        "22008",
+                        format!("date/time field value out of range: \"{text}\""),
+                    ));
+                }
+                Err(crate::storage::custom_tables::TemporalParseError::Syntax) => {
+                    return Err((
+                        "22007",
+                        format!("invalid input syntax for type timestamp: \"{text}\""),
+                    ));
+                }
+            }
+        }
+        OID_INTERVAL => {
+            let text = std::str::from_utf8(raw)
+                .map_err(|_| ("22007", "invalid UTF-8 in interval parameter".to_string()))?;
+            if !crate::storage::custom_tables::is_valid_interval_str(text) {
+                return Err((
+                    "22007",
+                    format!("invalid input syntax for type interval: \"{text}\""),
+                ));
+            }
+        }
         o if is_pg_array_oid(o) => {
             if let Some(arr_lit) =
                 parse_pg_text_array_to_sql_literal(&s, o, depth, remaining_elems)?
@@ -3513,6 +3650,109 @@ fn is_pg_write_verb(tok: &str) -> bool {
     )
 }
 
+/// True when `upper_no_comments` is an `EXPLAIN` carrying `ANALYZE`/`ANALYSE` (which actually
+/// executes the wrapped statement).
+fn is_pg_explain_analyze(upper_no_comments: &str) -> bool {
+    let s = upper_no_comments.trim_start();
+    let Some(mut rest) = pg_starts_with_kw(s, "EXPLAIN") else {
+        return false;
+    };
+    loop {
+        rest = rest.trim_start();
+        if rest.starts_with('(') {
+            let mut depth = 0usize;
+            let mut end = None;
+            for (idx, b) in rest.bytes().enumerate() {
+                match b {
+                    b'(' => depth += 1,
+                    b')' => {
+                        depth = depth.saturating_sub(1);
+                        if depth == 0 {
+                            end = Some(idx + 1);
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(e) = end {
+                let opts = &rest[1..e - 1];
+                for item in opts.split(',') {
+                    let tokens: Vec<&str> = item.split_whitespace().collect();
+                    if let Some(&first) = tokens.first()
+                        && matches!(first, "ANALYZE" | "ANALYSE")
+                    {
+                        let disabled = tokens
+                            .get(1)
+                            .is_some_and(|v| matches!(*v, "FALSE" | "OFF" | "0"));
+                        if !disabled {
+                            return true;
+                        }
+                    }
+                }
+                rest = rest[e..].trim_start();
+                continue;
+            }
+            return true;
+        }
+        if pg_starts_with_kw(rest, "ANALYZE").is_some()
+            || pg_starts_with_kw(rest, "ANALYSE").is_some()
+        {
+            return true;
+        }
+        if let Some(after) = pg_starts_with_kw(rest, "VERBOSE")
+            .or_else(|| pg_starts_with_kw(rest, "COSTS"))
+            .or_else(|| pg_starts_with_kw(rest, "SETTINGS"))
+            .or_else(|| pg_starts_with_kw(rest, "GENERIC_PLAN"))
+            .or_else(|| pg_starts_with_kw(rest, "BUFFERS"))
+            .or_else(|| pg_starts_with_kw(rest, "WAL"))
+            .or_else(|| pg_starts_with_kw(rest, "TIMING"))
+            .or_else(|| pg_starts_with_kw(rest, "SUMMARY"))
+        {
+            rest = after;
+            continue;
+        }
+        if let Some(after_fmt) = pg_starts_with_kw(rest, "FORMAT") {
+            rest = after_fmt
+                .split_once(char::is_whitespace)
+                .map(|(_, tail)| tail.trim_start())
+                .unwrap_or("");
+            continue;
+        }
+        break;
+    }
+    false
+}
+
+/// Only single, strictly read-only, row-returning statements may be evaluated during `Describe('P')`
+/// to resolve dynamic column shapes. Bound DML, DDL, `DROP INDEX`, `PURGE`, `DELETE USER`,
+/// transaction/session commands, `COPY`, `EXECUTE`, `EXPLAIN ANALYZE`, writable CTEs, `set_config`,
+/// and multi-statement strings MUST NEVER execute during `Describe('P')` without `Execute`.
+fn portal_safe_to_eager_describe(sql: &str) -> bool {
+    let cleaned = strip_pg_sql_comments(sql);
+    let trimmed = cleaned.trim().trim_end_matches(';').trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if split_sql_statements(trimmed).len() != 1 {
+        return false;
+    }
+    let up = normalize_pg_whitespace(trimmed).to_ascii_uppercase();
+    if !stmt_returns_rows(&up) {
+        return false;
+    }
+    if pg_starts_with_kw(&up, "EXECUTE").is_some() {
+        return false;
+    }
+    if is_pg_write_statement(&up) || is_pg_explain_analyze(&up) {
+        return false;
+    }
+    if up.contains("SET_CONFIG(") {
+        return false;
+    }
+    true
+}
+
 /// Detect a PostgreSQL COPY command that requests the frontend CopyIn sub-protocol.
 fn is_pg_copy_from_stdin(upper_no_comments: &str) -> bool {
     let s = upper_no_comments.trim_start();
@@ -3813,6 +4053,12 @@ fn pg_statement_state(msg: &str) -> &'static str {
         // A value of the wrong type for an `Array`, `Tuple` or `Map` column: PostgreSQL reports
         // an expression of the wrong type for a column as datatype_mismatch.
         "42804"
+    } else if is_temporal_range_refusal(msg.strip_prefix("Invalid argument: ").unwrap_or(msg)) {
+        // Out-of-range date, timestamp, or timezone field (`datetime_field_overflow`).
+        "22008"
+    } else if is_temporal_syntax_refusal(msg.strip_prefix("Invalid argument: ").unwrap_or(msg)) {
+        // Malformed date, timestamp, or interval string literal/parameter (`invalid_datetime_format`).
+        "22007"
     } else if msg.starts_with("unknown table ")
         || (msg.starts_with("table '")
             && (msg.ends_with("' not found") || msg.ends_with("' does not exist")))
@@ -3832,6 +4078,16 @@ fn is_container_text_refusal(msg: &str) -> bool {
         && msg
             .split_once(" cannot store this string value: expected ")
             .is_some_and(|(head, _)| head.contains("' of type "))
+}
+
+fn is_temporal_range_refusal(msg: &str) -> bool {
+    msg.contains("date/time field value out of range")
+}
+
+fn is_temporal_syntax_refusal(msg: &str) -> bool {
+    msg.contains("invalid input syntax for type date")
+        || msg.contains("invalid input syntax for type timestamp")
+        || msg.contains("invalid input syntax for type interval")
 }
 
 // The coordinator returns shard errors in three shapes:
@@ -7652,6 +7908,36 @@ fn eval_pg_scalar_probe_expr(
                     JsonValue::Bool(false)
                 }
             }
+            OID_DATE => {
+                match crate::storage::custom_tables::parse_strict_temporal_detailed(&s) {
+                    Ok(crate::storage::custom_tables::ParsedTemporal::DateTime {
+                        local_ymd: (y, m, d),
+                        ..
+                    }) => JsonValue::String(format!("{y:04}-{m:02}-{d:02}")),
+                    Ok(crate::storage::custom_tables::ParsedTemporal::Infinity(pos)) => {
+                        JsonValue::String(if pos {
+                            "infinity".into()
+                        } else {
+                            "-infinity".into()
+                        })
+                    }
+                    Err(_) => return None,
+                }
+            }
+            OID_TIMESTAMP | OID_TIMESTAMPTZ => {
+                if crate::storage::custom_tables::parse_strict_temporal_detailed(&s).is_ok() {
+                    JsonValue::String(s)
+                } else {
+                    return None;
+                }
+            }
+            OID_INTERVAL => {
+                if crate::storage::custom_tables::is_valid_interval_str(&s) {
+                    JsonValue::String(s)
+                } else {
+                    return None;
+                }
+            }
             OID_JSONB | OID_JSON => crate::codec::json::parse(&s).unwrap_or(JsonValue::String(s)),
             _ => JsonValue::String(s),
         };
@@ -9922,6 +10208,74 @@ fn describe_join_star_columns(
         merged = typed;
     }
     Some(merged)
+}
+
+/// For a parameter-only `SELECT $1[, $2 AS alias, ...]` with no `FROM`, set-op, or CTE clause,
+/// recover each projected column's PostgreSQL result type from explicit casts or bound parameter
+/// OIDs so clients that skip `Describe('S')` (or call it before `Bind`) still receive the
+/// declared parameter OID (for example binary `OID_DATE` / `OID_TIMESTAMPTZ`).
+fn bare_param_select_result_types(sql: &str, param_oids: &[u32]) -> Option<Vec<PgResultType>> {
+    if param_oids.is_empty() {
+        return None;
+    }
+    let cleaned = strip_pg_sql_comments(sql);
+    let trimmed = cleaned.trim().trim_end_matches(';').trim();
+    if trimmed.contains(';') {
+        return None;
+    }
+    if trimmed
+        .get(..6)
+        .is_none_or(|p| !p.eq_ignore_ascii_case("SELECT"))
+        || trimmed
+            .as_bytes()
+            .get(6)
+            .is_none_or(|b| !b.is_ascii_whitespace())
+    {
+        return None;
+    }
+    let after_sel = trimmed.get(6..)?.trim_start();
+    if find_top_level_sql_keyword(after_sel, "FROM").is_some()
+        || find_top_level_sql_keyword(after_sel, "UNION").is_some()
+        || find_top_level_sql_keyword(after_sel, "INTERSECT").is_some()
+        || find_top_level_sql_keyword(after_sel, "EXCEPT").is_some()
+        || find_top_level_sql_keyword(after_sel, "INTO").is_some()
+    {
+        return None;
+    }
+    let proj_clean = if after_sel
+        .get(..9)
+        .is_some_and(|p| p.eq_ignore_ascii_case("DISTINCT "))
+    {
+        after_sel.get(9..).unwrap_or("").trim()
+    } else if after_sel
+        .get(..4)
+        .is_some_and(|p| p.eq_ignore_ascii_case("ALL "))
+    {
+        after_sel.get(4..).unwrap_or("").trim()
+    } else {
+        after_sel
+    };
+    let items = split_top_level_commas(proj_clean);
+    if items.is_empty() {
+        return None;
+    }
+    let mut out = Vec::with_capacity(items.len());
+    for item in &items {
+        let (expr_part, _) = split_select_item_alias(item.trim());
+        let (expr_nc, cast_opt) = strip_pg_type_cast(expr_part);
+        let expr_clean = strip_outer_parens(expr_nc);
+        let idx_str = expr_clean.strip_prefix('$')?;
+        if idx_str.is_empty() || !idx_str.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let idx = idx_str.parse::<usize>().ok()?;
+        let oid = *param_oids.get(idx.checked_sub(1)?)?;
+        if oid == 0 {
+            return None;
+        }
+        out.push(cast_opt.map_or_else(|| PgResultType::from(oid), PgResultType::from_cast));
+    }
+    Some(out)
 }
 
 /// Schema-aware `Describe('S')` projection parser & live OID resolver for `asyncpg` / `psycopg3` /

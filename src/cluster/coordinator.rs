@@ -12948,7 +12948,15 @@ fn cast_target_in_expr(e: &crate::query::ast::Expr, depth: usize) -> Option<Stri
     let next = depth + 1;
     match e {
         Expr::Cast { expr, target_type } => {
-            if crate::storage::custom_tables::CustomColType::parse_ch_type(target_type).is_err() {
+            let low = target_type.trim().to_ascii_lowercase();
+            let is_interval = crate::cluster::apply_level::apply_semantics_at_least_forwarded(
+                crate::cluster::apply_level::LEVEL_STRICT_TEMPORAL_VALUES,
+            ) && (low == "interval"
+                || low.starts_with("interval ")
+                || low.starts_with("interval("));
+            if !is_interval
+                && crate::storage::custom_tables::CustomColType::parse_ch_type(target_type).is_err()
+            {
                 return Some(target_type.clone());
             }
             cast_target_in_expr(expr, next)

@@ -5062,6 +5062,130 @@ impl MerkleReadHandle {
         }
     }
 
+    /// Lightweight metadata fingerprint of local chunk packfiles and `dag_nodes.log`
+    /// (`(filename, len, modified_ns)`) so readiness probes detect truncated, emptied, or deleted
+    /// packfiles immediately without re-scanning `.tseg` files when nothing on disk changed.
+    pub fn local_pack_fingerprint(&self) -> Vec<(String, u64, u128)> {
+        let mut out = Vec::new();
+        if let Ok(entries) = fs::read_dir(&self.dir) {
+            for entry in entries.flatten() {
+                let fname = entry.file_name();
+                let Some(name) = fname.to_str() else {
+                    continue;
+                };
+                if ((name.starts_with("pack_") && name.ends_with(".pak"))
+                    || name == "dag_nodes.log")
+                    && let Ok(meta) = entry.metadata()
+                {
+                    let mtime_ns = meta
+                        .modified()
+                        .ok()
+                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                        .map(|d| d.as_nanos())
+                        .unwrap_or(0);
+                    out.push((name.to_string(), meta.len(), mtime_ns));
+                }
+            }
+        }
+        out.sort();
+        out
+    }
+
+    /// Verify that a content-addressed chunk exists AND that its backing local `pack_*.pak`
+    /// file exists and covers the chunk's byte range (or is present in inline/staged/remote
+    /// storage). Uses `pack_len_cache` to avoid repeated `stat` syscalls per pack file.
+    pub fn verify_chunk_accessible(
+        &self,
+        hash: Hash256,
+        pack_len_cache: &mut HashMap<u32, Option<u64>>,
+    ) -> Result<Option<String>> {
+        if self
+            .inline
+            .as_ref()
+            .is_some_and(|dag| dag.chunks.contains_key(&hash))
+        {
+            return Ok(None);
+        }
+        let local_loc = {
+            let idx = self
+                .index
+                .read()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            if idx.staged_index.contains_key(&hash) {
+                return Ok(None);
+            }
+            idx.chunks.get(&hash).copied()
+        };
+        let local_loc = match local_loc {
+            Some(loc) => Some(loc),
+            None => self
+                .chunk_disk_idx
+                .get(&hash.0)?
+                .map(|raw| ChunkLocation::decode_fixed(&raw)),
+        };
+        if let Some(loc) = local_loc {
+            let real_pack_id = loc.pack_id & !SOLID_PACK_BIT;
+            let pack_len = *pack_len_cache.entry(real_pack_id).or_insert_with(|| {
+                fs::metadata(pack_path(&self.dir, real_pack_id))
+                    .ok()
+                    .map(|m| m.len())
+            });
+            let Some(file_len) = pack_len else {
+                return Ok(Some(format!(
+                    "chunk {} references missing pack file '{}'",
+                    hash.to_hex(),
+                    pack_path(&self.dir, real_pack_id).display()
+                )));
+            };
+            let min_end = if (loc.pack_id & SOLID_PACK_BIT) != 0 {
+                loc.offset.checked_add(44)
+            } else {
+                loc.offset
+                    .checked_add(44)
+                    .and_then(|v| v.checked_add(loc.compressed_len as u64))
+            };
+            if min_end.is_none_or(|end| end > file_len) {
+                return Ok(Some(format!(
+                    "chunk {} truncated/missing in pack file '{}' (file_len={file_len}, offset={})",
+                    hash.to_hex(),
+                    pack_path(&self.dir, real_pack_id).display(),
+                    loc.offset
+                )));
+            }
+            return Ok(None);
+        }
+        if let Some((ref store, ref prefix)) = self.remote_store {
+            let in_remote_packs = self
+                .remote_packs
+                .read()
+                .ok()
+                .is_some_and(|g| g.chunks.contains_key(&hash));
+            if in_remote_packs {
+                return Ok(None);
+            }
+            if refresh_remote_pack_dir_for_miss(
+                &self.remote_packs,
+                &self.remote_refresh_gate,
+                store.as_ref(),
+                prefix,
+                |g| g.chunks.get(&hash).copied(),
+            )
+            .is_some()
+            {
+                return Ok(None);
+            }
+            let key = format!("{prefix}/chunks/{}.blk", hash.to_hex());
+            if store.get(&key).is_ok() {
+                return Ok(None);
+            }
+        }
+        Ok(Some(format!(
+            "missing referenced span chunk {} (not found in '{}')",
+            hash.to_hex(),
+            self.dir.display()
+        )))
+    }
+
     /// Reconstruct a FastCDC multi-chunk multimodal blob from its `FM01` manifest,
     /// enforcing `raw_len <= max_bytes` BEFORE allocation and verifying exact BLAKE3(`0x02 || data`).
     pub fn get_blob_fastcdc(

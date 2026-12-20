@@ -420,6 +420,28 @@ impl StripedSpanMemTable {
         rows >= max_rows || self.active_bytes() >= max_bytes
     }
 
+    /// O(1) check whether `(trace_id, span_id)` is already present in active or flushing memtable.
+    pub fn contains_span_id(&self, trace_id: &TraceId, span_id: &SpanId) -> bool {
+        if self.inner.flushing_rows.load(Ordering::Acquire) > 0 {
+            let fg = match self.inner.flushing.read() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            if fg.id_set.contains(&(*trace_id, *span_id)) {
+                return true;
+            }
+        }
+        if self.inner.total_rows.load(Ordering::Acquire) == 0 {
+            return false;
+        }
+        let stripe_idx = self.stripe_for_trace(trace_id);
+        let sg = match self.inner.stripes[stripe_idx].lock.read() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        sg.id_set.contains(&(*trace_id, *span_id))
+    }
+
     /// O(1) lock-free check whether any active or flushing span carries LWW version/delete attrs.
     #[inline]
     pub fn has_lww_attrs(&self) -> bool {
@@ -557,9 +579,9 @@ impl StripedSpanMemTable {
         min_lsn: u64,
         max_lsn: u64,
         epoch: Option<&AtomicU64>,
-    ) {
+    ) -> bool {
         if batch.is_empty() {
-            return;
+            return false;
         }
         struct InFlightGuard<'a> {
             in_flight: &'a AtomicUsize,
@@ -582,6 +604,7 @@ impl StripedSpanMemTable {
             epoch,
         };
 
+        let mut duplicate_seen = false;
         // Pipelined ascending stripe acquisition: holds at most one stripe write lock at a time
         // in strictly ascending stripe order, keeping every trace atomic inside its stripe while
         // allowing 16+ writers to pipeline across all stripes concurrently with zero deadlocks.
@@ -595,12 +618,18 @@ impl StripedSpanMemTable {
             };
             sg.spans.reserve(n_rows);
             sg.id_set.reserve(n_rows);
+            let mut bucket_dup = false;
             for sp in bucket.spans {
-                sg.id_set.insert((sp.trace_id, sp.span_id));
+                if !sg.id_set.insert((sp.trace_id, sp.span_id)) {
+                    bucket_dup = true;
+                }
                 sg.spans.push(sp);
             }
+            if bucket_dup {
+                duplicate_seen = true;
+            }
             sg.approx_bytes = sg.approx_bytes.saturating_add(b_bytes);
-            if bucket.has_lww_attrs {
+            if bucket.has_lww_attrs || bucket_dup {
                 sg.has_lww_attrs = true;
                 self.inner.has_lww_attrs.store(true, Ordering::Release);
             }
@@ -635,6 +664,7 @@ impl StripedSpanMemTable {
             self.inner.total_bytes.fetch_add(b_bytes, Ordering::Release);
             drop(sg);
         }
+        duplicate_seen
     }
 
     /// Convenience method: pre-partition `spans` by `trace_id` stripe and insert in ascending
@@ -652,9 +682,9 @@ impl StripedSpanMemTable {
         max_lsn: u64,
         approx_bytes: usize,
         epoch: &AtomicU64,
-    ) {
+    ) -> bool {
         let prepared = self.prepare_batch(spans, None, approx_bytes);
-        self.insert_prepared_batch_with_epoch(prepared, min_lsn, max_lsn, Some(epoch));
+        self.insert_prepared_batch_with_epoch(prepared, min_lsn, max_lsn, Some(epoch))
     }
 
     /// Insert a single span directly into its trace's stripe (used for WAL replay / replication).
@@ -675,10 +705,10 @@ impl StripedSpanMemTable {
             Ok(g) => g,
             Err(p) => p.into_inner(),
         };
-        sg.id_set.insert((arc_sp.trace_id, arc_sp.span_id));
+        let is_dup = !sg.id_set.insert((arc_sp.trace_id, arc_sp.span_id));
         sg.spans.push(arc_sp);
         sg.approx_bytes = sg.approx_bytes.saturating_add(approx_bytes);
-        if has_lww {
+        if has_lww || is_dup {
             sg.has_lww_attrs = true;
             self.inner.has_lww_attrs.store(true, Ordering::Release);
         }

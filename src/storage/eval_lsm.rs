@@ -1604,39 +1604,127 @@ impl EvalLsmStore {
         let mut next_sst_id = 1u64;
         let manifest = dir.join("LSM_MANIFEST");
         if manifest.exists() {
-            let text = fs::read_to_string(&manifest)?;
-            for line in text.lines() {
-                if let Some(rest) = line.strip_prefix("next_id=") {
-                    next_sst_id = rest.parse().unwrap_or(1);
+            let text = fs::read_to_string(&manifest).map_err(|e| {
+                DbError::Corruption(format!(
+                    "corrupt LSM_MANIFEST at '{}': {e}; restore from backup or inspect .tsst files before restarting",
+                    manifest.display()
+                ))
+            })?;
+            if text.trim().is_empty() {
+                return Err(DbError::Corruption(format!(
+                    "corrupt empty LSM_MANIFEST at '{}': refusing to open eval store as empty; restore from backup or inspect .tsst files before restarting",
+                    manifest.display()
+                )));
+            }
+            if !text.ends_with('\n') {
+                return Err(DbError::Corruption(format!(
+                    "corrupt truncated LSM_MANIFEST at '{}': missing trailing newline; restore from backup or inspect .tsst files before restarting",
+                    manifest.display()
+                )));
+            }
+            let mut saw_next_id = false;
+            let mut manifest_crc_seen = false;
+            let mut offset = 0usize;
+            for raw_line in text.split_inclusive('\n') {
+                let line_start = offset;
+                offset += raw_line.len();
+                let line = raw_line.trim();
+                if line.is_empty() {
+                    continue;
+                }
+                if manifest_crc_seen {
+                    return Err(DbError::Corruption(format!(
+                        "corrupt LSM_MANIFEST at '{}': unexpected trailing data after manifest_crc",
+                        manifest.display()
+                    )));
+                }
+                if let Some(rest) = line.strip_prefix("manifest_crc=") {
+                    if rest.len() != 8 || !rest.bytes().all(|b| b.is_ascii_hexdigit()) {
+                        return Err(DbError::Corruption(format!(
+                            "corrupt LSM_MANIFEST at '{}': invalid manifest_crc '{}'",
+                            manifest.display(),
+                            rest
+                        )));
+                    }
+                    let expected = u32::from_str_radix(rest, 16).map_err(|e| {
+                        DbError::Corruption(format!(
+                            "corrupt LSM_MANIFEST at '{}': invalid manifest_crc '{}': {e}",
+                            manifest.display(),
+                            rest
+                        ))
+                    })?;
+                    let actual = crc32c(&text.as_bytes()[..line_start]);
+                    if actual != expected {
+                        return Err(DbError::Corruption(format!(
+                            "corrupt LSM_MANIFEST at '{}': checksum mismatch (expected {expected:08x}, got {actual:08x}); restore from backup or inspect .tsst files before restarting",
+                            manifest.display()
+                        )));
+                    }
+                    manifest_crc_seen = true;
+                } else if let Some(rest) = line.strip_prefix("next_id=") {
+                    let parsed: u64 = rest.parse().map_err(|e| {
+                        DbError::Corruption(format!(
+                            "corrupt LSM_MANIFEST at '{}': invalid next_id '{}': {e}",
+                            manifest.display(),
+                            rest
+                        ))
+                    })?;
+                    if parsed == 0 {
+                        return Err(DbError::Corruption(format!(
+                            "corrupt LSM_MANIFEST at '{}': next_id must be >= 1",
+                            manifest.display()
+                        )));
+                    }
+                    next_sst_id = parsed;
+                    saw_next_id = true;
                 } else if let Some(rest) = line.strip_prefix("sst=") {
                     let parts: Vec<&str> = rest.split('|').collect();
-                    if parts.len() == 3 {
-                        let id: u64 = parts[0].parse().unwrap_or(0);
-                        let level: u8 = parts[1].parse().unwrap_or(0);
-                        let path = dir.join(parts[2]);
-                        if !path.exists() {
-                            return Err(DbError::Corruption(format!(
-                                "missing SSTable referenced in LSM_MANIFEST: {:?}",
-                                path
-                            )));
-                        }
-                        let active_kr = key_ring.as_ref().filter(|k| k.has_master_key());
-                        let meta = read_sst_meta(id, level, &path, active_kr)?;
-                        // Fail fast on open if key mismatch or plaintext downgrade on any existing SST!
-                        if !meta.blocks.is_empty() {
-                            let _ = read_sst_block(&meta, 0, active_kr)?;
-                        } else if active_kr.is_some() {
-                            return Err(DbError::Corruption(format!(
-                                "legacy plaintext .tsst {:?} rejected while encryption key_ring is configured",
-                                path
-                            )));
-                        }
-                        next_sst_id = next_sst_id.max(id + 1);
-                        ssts.push(meta);
+                    if parts.len() != 3 || parts[2].is_empty() {
+                        return Err(DbError::Corruption(format!(
+                            "corrupt LSM_MANIFEST at '{}': malformed sst='{}'",
+                            manifest.display(),
+                            rest
+                        )));
                     }
+                    let id: u64 = parts[0].parse().map_err(|e| {
+                        DbError::Corruption(format!(
+                            "corrupt LSM_MANIFEST at '{}': invalid sst id '{}': {e}",
+                            manifest.display(),
+                            parts[0]
+                        ))
+                    })?;
+                    let level: u8 = parts[1].parse().map_err(|e| {
+                        DbError::Corruption(format!(
+                            "corrupt LSM_MANIFEST at '{}': invalid sst level '{}': {e}",
+                            manifest.display(),
+                            parts[1]
+                        ))
+                    })?;
+                    let path = dir.join(parts[2]);
+                    if !path.exists() {
+                        return Err(DbError::Corruption(format!(
+                            "missing SSTable referenced in LSM_MANIFEST: {:?}",
+                            path
+                        )));
+                    }
+                    let active_kr = key_ring.as_ref().filter(|k| k.has_master_key());
+                    let meta = read_sst_meta(id, level, &path, active_kr)?;
+                    // Fail fast on open if key mismatch or plaintext downgrade on any existing SST!
+                    if !meta.blocks.is_empty() {
+                        let _ = read_sst_block(&meta, 0, active_kr)?;
+                    } else if active_kr.is_some() {
+                        return Err(DbError::Corruption(format!(
+                            "legacy plaintext .tsst {:?} rejected while encryption key_ring is configured",
+                            path
+                        )));
+                    }
+                    next_sst_id = next_sst_id.max(id + 1);
+                    ssts.push(meta);
                 } else if let Some(rest) = line.strip_prefix("remote_sst=") {
                     let parts: Vec<&str> = rest.split('|').collect();
                     if parts.len() == 5
+                        && !parts[2].is_empty()
+                        && !parts[3].is_empty()
                         && let (Ok(id), Ok(level), Ok(sz)) = (
                             parts[0].parse::<u64>(),
                             parts[1].parse::<u8>(),
@@ -1651,17 +1739,55 @@ impl EvalLsmStore {
                             object_key: parts[3].to_string(),
                             file_size_bytes: sz,
                         });
+                    } else {
+                        return Err(DbError::Corruption(format!(
+                            "corrupt LSM_MANIFEST at '{}': malformed remote_sst='{}'",
+                            manifest.display(),
+                            rest
+                        )));
                     }
-                } else if let Some(rest) = line.strip_prefix("retired_remote_sst=")
-                    && !rest.is_empty()
-                {
+                } else if let Some(rest) = line.strip_prefix("retired_remote_sst=") {
+                    if rest.is_empty() {
+                        return Err(DbError::Corruption(format!(
+                            "corrupt LSM_MANIFEST at '{}': empty retired_remote_sst= entry",
+                            manifest.display()
+                        )));
+                    }
                     pending_remote_deletes.push(rest.to_string());
-                } else if let Some(rest) = line.strip_prefix("held_remote_sst=")
-                    && !rest.is_empty()
-                    && !held_remote_deletes.iter().any(|k| k == rest)
-                {
-                    held_remote_deletes.push(rest.to_string());
+                } else if let Some(rest) = line.strip_prefix("held_remote_sst=") {
+                    if rest.is_empty() {
+                        return Err(DbError::Corruption(format!(
+                            "corrupt LSM_MANIFEST at '{}': empty held_remote_sst= entry",
+                            manifest.display()
+                        )));
+                    }
+                    if !held_remote_deletes.iter().any(|k| k == rest) {
+                        held_remote_deletes.push(rest.to_string());
+                    }
                 }
+            }
+            if !saw_next_id {
+                return Err(DbError::Corruption(format!(
+                    "corrupt truncated LSM_MANIFEST at '{}': missing required next_id= header; restore from backup or inspect .tsst files before restarting",
+                    manifest.display()
+                )));
+            }
+            let max_disk_sst_id = max_sst_id_on_disk(&dir);
+            if !manifest_crc_seen
+                && ssts.is_empty()
+                && pending_remote.is_empty()
+                && max_disk_sst_id > 0
+            {
+                return Err(DbError::Corruption(format!(
+                    "corrupt truncated LSM_MANIFEST at '{}': lists no SSTables while .tsst files exist on disk (max id {max_disk_sst_id}); restore from backup or inspect .tsst files before restarting",
+                    manifest.display()
+                )));
+            }
+            next_sst_id = next_sst_id.max(max_disk_sst_id.saturating_add(1));
+        } else {
+            let max_disk_sst_id = max_sst_id_on_disk(&dir);
+            if max_disk_sst_id > 0 {
+                next_sst_id = next_sst_id.max(max_disk_sst_id.saturating_add(1));
             }
         }
         // A key whose delete has started is no longer held.
@@ -5292,6 +5418,10 @@ impl EvalLsmStore {
         for key in &self.held_remote_deletes {
             s.push_str(&format!("held_remote_sst={key}\n"));
         }
+        // Trailing CRC32C checksum detects mid-line, mid-number, and line-aligned truncation.
+        // Earlier releases skip unknown lines when reading LSM_MANIFEST.
+        let crc = crc32c(s.as_bytes());
+        s.push_str(&format!("manifest_crc={crc:08x}\n"));
         let tmp = self.dir.join("LSM_MANIFEST.tmp");
         let dst = self.dir.join("LSM_MANIFEST");
         write_manifest_file(&tmp, &dst, &s).map_err(|error| ManifestCommitError {
@@ -5303,6 +5433,27 @@ impl EvalLsmStore {
             error,
         })
     }
+}
+
+fn max_sst_id_on_disk(dir: &Path) -> u64 {
+    let Ok(rd) = fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut max_id = 0u64;
+    for entry in rd.flatten() {
+        let fname = entry.file_name();
+        let Some(name) = fname.to_str() else {
+            continue;
+        };
+        let Some(stem) = name.strip_suffix(".tsst") else {
+            continue;
+        };
+        let id_str = stem.rsplit('_').next().unwrap_or(stem);
+        if let Ok(id) = id_str.parse::<u64>() {
+            max_id = max_id.max(id);
+        }
+    }
+    max_id
 }
 
 /// Write `contents` to `tmp`, sync it and rename it over `dst`.

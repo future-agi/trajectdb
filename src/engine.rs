@@ -1738,6 +1738,7 @@ struct GroupCommitReq {
     /// `PreparedStripedBatch` locally); `Some` when fallback Merkle interning or triggers run.
     fallback_spans: Option<Vec<Span>>,
     span_count: usize,
+    span_ids: Vec<(TraceId, SpanId)>,
     pre_merkle: Option<crate::storage::merkle_dag::PreparedMerkleBatch>,
     work_items: Vec<IndexWorkItem>,
     pii_redactions: u64,
@@ -2632,11 +2633,24 @@ fn load_builtin_schema_extensions(
     if !path.exists() {
         return Ok(BTreeMap::new());
     }
-    let txt = fs::read_to_string(&path)?;
+    let txt = fs::read_to_string(&path).map_err(|e| {
+        DbError::Corruption(format!(
+            "corrupt builtin schema extensions metadata at '{}': {e}; restore from backup or inspect/repair the metadata file before restarting",
+            path.display()
+        ))
+    })?;
     if txt.trim().is_empty() {
-        return Ok(BTreeMap::new());
+        return Err(DbError::Corruption(format!(
+            "corrupt empty builtin schema extensions metadata at '{}'; restore from backup or inspect/repair the metadata file before restarting",
+            path.display()
+        )));
     }
-    let parsed = crate::codec::json::parse(&txt)?;
+    let parsed = crate::codec::json::parse(&txt).map_err(|e| {
+        DbError::Corruption(format!(
+            "corrupt builtin schema extensions metadata at '{}': {e}; restore from backup or inspect/repair the metadata file before restarting",
+            path.display()
+        ))
+    })?;
     let mut out = BTreeMap::new();
     if let Some(tables) = parsed.get("tables").and_then(|v| v.as_object()) {
         for (tbl, arr_val) in tables {
@@ -3009,6 +3023,49 @@ const WAL_SYNC_FAULT_READ_ONLY: &str = "database switched to read-only after a W
 /// Retry delay sent with writes refused by a node latched read-only.
 const NODE_LATCH_RETRY_MS: u64 = 10_000;
 
+static READYZ_ROW_GROUPS_DECODED: AtomicU64 = AtomicU64::new(0);
+
+/// Test hook: number of columnar row groups decoded by `/readyz` span-chunk verification.
+#[doc(hidden)]
+pub fn readyz_row_groups_decoded() -> u64 {
+    READYZ_ROW_GROUPS_DECODED.load(Ordering::Acquire)
+}
+
+/// Test hook: reset the `/readyz` row-group decode counter to zero.
+#[doc(hidden)]
+pub fn reset_readyz_row_groups_decoded() {
+    READYZ_ROW_GROUPS_DECODED.store(0, Ordering::Release);
+}
+
+/// Returns `true` when every previously seen pack/log file is still present and either unchanged
+/// or strictly appended to (normal writes). Any deletion, truncation, empty rewrite, or same-size
+/// in-place overwrite returns `false` and forces full segment re-verification.
+fn packs_only_grew(old_fp: &[(String, u64, u128)], new_fp: &[(String, u64, u128)]) -> bool {
+    for (name, old_len, old_mtime) in old_fp {
+        let Some((_, new_len, new_mtime)) = new_fp.iter().find(|(n, _, _)| n == name) else {
+            return false;
+        };
+        if *new_len < *old_len {
+            return false;
+        }
+        if *new_len == *old_len && *new_mtime != *old_mtime {
+            return false;
+        }
+    }
+    true
+}
+
+/// Cached result of `/readyz` span-chunk health verification keyed on verified immutable segment
+/// IDs, memtable state, write generation, and local chunk packfile metadata fingerprint.
+struct SpanChunkHealthCache {
+    verified_seg_ids: HashSet<u64>,
+    seg_ids: Vec<u64>,
+    memtable_len: usize,
+    data_generation: u64,
+    pack_fp: Vec<(String, u64, u128)>,
+    unhealthy_reason: Option<String>,
+}
+
 #[derive(Clone)]
 pub struct TrajectDb {
     instance_id: u64,
@@ -3058,6 +3115,10 @@ pub struct TrajectDb {
     s3_publish_lock: Arc<Mutex<()>>,
     /// Serializes use of the private local repack directory, not ordinary flushes.
     repack_lock: Arc<Mutex<()>>,
+    /// Cached `/readyz` span-chunk integrity status keyed on segment IDs + chunk packfile metadata.
+    span_chunk_health_cache: Arc<Mutex<Option<SpanChunkHealthCache>>>,
+    /// Single-flight guard so concurrent `/readyz` probes never run duplicate chunk scans.
+    span_chunk_health_flight: Arc<Mutex<()>>,
     /// Local scrubs reopen pack files by path. Their shared guard keeps one
     /// Merkle generation in place until every verification read finishes,
     /// including the encrypted index checks. Tape restore takes it exclusively;
@@ -3799,6 +3860,7 @@ impl TrajectDb {
         // mounts: no earlier open or `ingest_spans_lww` could see their rows.
         let lww_unreconciled_path = storage_root.join("lww_unreconciled");
         let lww_reconciled_path = storage_root.join("lww_reconciled");
+        let unversioned_dup_checked_path = storage_root.join("unversioned_dup_checked");
         let mut object_store_manifest_mounted = false;
         let mut cold_segments_mounted_at_open = 0usize;
         let mut initial_catalog_v3: Option<Arc<crate::storage::catalog_v3::CatalogV3>> = None;
@@ -4448,16 +4510,19 @@ impl TrajectDb {
             }
         }
         let lww_derive_needed = !lww_reconciled_path.exists()
+            || !unversioned_dup_checked_path.exists()
             || object_store_manifest_mounted
             || cold_segments_mounted_at_open > 0;
         if !lww_read_dedup_init && lww_derive_needed {
-            if store_may_hold_lww_rows(&columnar) {
+            if store_may_hold_lww_rows(&columnar) || store_has_duplicate_span_ids(&columnar) {
                 lww_read_dedup_init = true;
                 if !read_only {
                     persist_lww_unreconciled_marker(&lww_unreconciled_path, &lww_reconciled_path);
+                    let _ = write_lww_marker_durable(&unversioned_dup_checked_path);
                 }
             } else if !read_only {
                 let _ = write_lww_marker_durable(&lww_reconciled_path);
+                let _ = write_lww_marker_durable(&unversioned_dup_checked_path);
             }
         }
         // Precompute whether existing segments may hold LWW rows so WAL replay of a plain span
@@ -4661,7 +4726,13 @@ impl TrajectDb {
                                     || segments_may_hold_lww_at_open
                                     || (sp_has_lww
                                         && (!columnar.segments.is_empty()
-                                            || columnar.has_pending_cold())))
+                                            || columnar.has_pending_cold()))
+                                    || replay_span_pos.contains_key(&sp.lww_key())
+                                    || segments_contain_span_id(
+                                        &columnar.segments,
+                                        &sp.trace_id,
+                                        &sp.span_id,
+                                    ))
                             {
                                 lww_read_dedup_init = true;
                                 // Persist: once these rows are flushed, a later open must still
@@ -5788,6 +5859,8 @@ impl TrajectDb {
             auth_cache: Arc::new(RwLock::new(initial_auth_cache)),
             s3_publish_lock,
             repack_lock: Arc::new(Mutex::new(())),
+            span_chunk_health_cache: Arc::new(Mutex::new(None)),
+            span_chunk_health_flight: Arc::new(Mutex::new(())),
             merkle_generation: Arc::new(RwLock::new(())),
             indexer,
             idempotency: Arc::new(Mutex::new(IdempotencyStore::new())),
@@ -6682,6 +6755,80 @@ impl TrajectDb {
             }
         }
 
+        // 4. Verify that every content-addressed span chunk referenced by active local segments
+        //    and memtable spans actually exists in Merkle chunk storage (and its backing pack file
+        //    is intact), so missing/emptied `chunks/pack_*.pak` fails CHECK TABLE and doctor immediately.
+        let local_segs: Vec<Arc<ColumnarSegment>> = db
+            .columnar
+            .segments
+            .iter()
+            .filter(|seg| {
+                !seg.is_cold_remote()
+                    && !db.tier_manager.tape_hashes.contains_key(&seg.zonemap.segment_id)
+            })
+            .cloned()
+            .collect();
+        let mem_spans = db.snapshot_all_memtable();
+        let merkle_handle = db.merkle.read_handle();
+        let chunks_bytes: u64 = {
+            let chunks_dir = storage_root.join("chunks");
+            fs::read_dir(&chunks_dir)
+                .ok()
+                .map(|rd| {
+                    rd.flatten()
+                        .filter_map(|e| {
+                            let name = e.file_name();
+                            let s = name.to_str()?;
+                            if (s.starts_with("pack_") && s.ends_with(".pak"))
+                                || s == "dag_nodes.log"
+                            {
+                                e.metadata().ok().map(|m| m.len())
+                            } else {
+                                None
+                            }
+                        })
+                        .sum()
+                })
+                .unwrap_or(0)
+        };
+        match verify_span_chunk_refs_with_handle(&local_segs, &mem_spans, &merkle_handle, false, false) {
+            Ok((checked, missing_count, errors)) => {
+                if missing_count == 0 {
+                    if checked > 0 {
+                        reports.push(TableCheckPartReport {
+                            part_name: "chunks/pack_*.pak".to_string(),
+                            passed: true,
+                            rows: checked,
+                            bytes: chunks_bytes,
+                            message: format!(
+                                "OK ({checked} referenced span chunk(s) verified)"
+                            ),
+                        });
+                    }
+                } else {
+                    reports.push(TableCheckPartReport {
+                        part_name: "chunks/pack_*.pak".to_string(),
+                        passed: false,
+                        rows: missing_count,
+                        bytes: chunks_bytes,
+                        message: format!(
+                            "CORRUPT/MISSING span chunks ({missing_count} missing out of {checked} referenced): {}",
+                            errors.join("; ")
+                        ),
+                    });
+                }
+            }
+            Err(e) => {
+                reports.push(TableCheckPartReport {
+                    part_name: "chunks/pack_*.pak".to_string(),
+                    passed: false,
+                    rows: 0,
+                    bytes: chunks_bytes,
+                    message: format!("CORRUPT/UNREADABLE span chunk references: {e}"),
+                });
+            }
+        }
+
         if reports.is_empty() {
             reports.push(TableCheckPartReport {
                 part_name: "memtable".to_string(),
@@ -6692,6 +6839,129 @@ impl TrajectDb {
             });
         }
         Ok(reports)
+    }
+
+    /// Fast, metadata-cached health check used by `/readyz` to verify that all content-addressed
+    /// span chunks referenced by active local segments and memtable spans exist in intact chunk
+    /// packfiles. Already-verified immutable segments are never re-decoded across normal appends
+    /// or writes; concurrent probes serialize via a single-flight lock.
+    pub fn span_chunks_not_ready_reason(&self) -> Option<String> {
+        if self.stateless_s3.is_some() {
+            return None;
+        }
+        let read_state = || {
+            let data_gen = self.data_generation.load(Ordering::Acquire);
+            let db = self.inner.read().ok()?;
+            let seg_ids: Vec<u64> = db
+                .columnar
+                .segments
+                .iter()
+                .filter(|seg| {
+                    !seg.is_cold_remote()
+                        && !db.tier_manager.tape_hashes.contains_key(&seg.zonemap.segment_id)
+                })
+                .map(|seg| seg.zonemap.segment_id)
+                .collect();
+            let mem_len = db.total_memtable_len();
+            let merkle = db.merkle.read_handle();
+            drop(db);
+            let pack_fp = merkle.local_pack_fingerprint();
+            Some((data_gen, seg_ids, mem_len, pack_fp))
+        };
+        let (gen_fast, seg_ids_fast, mem_len_fast, pack_fp_fast) = read_state()?;
+        if let Ok(cache) = self.span_chunk_health_cache.lock()
+            && let Some(ref entry) = *cache
+            && entry.seg_ids == seg_ids_fast
+            && entry.memtable_len == mem_len_fast
+            && entry.data_generation == gen_fast
+            && entry.pack_fp == pack_fp_fast
+        {
+            return entry.unhealthy_reason.clone();
+        }
+        let _flight = self.span_chunk_health_flight.lock().ok()?;
+        let (gen_before, seg_ids, memtable_len, pack_fp) = read_state()?;
+        let (prev_verified, prev_ok_for_segs) = {
+            if let Ok(cache) = self.span_chunk_health_cache.lock()
+                && let Some(ref entry) = *cache
+            {
+                if entry.seg_ids == seg_ids
+                    && entry.memtable_len == memtable_len
+                    && entry.data_generation == gen_before
+                    && entry.pack_fp == pack_fp
+                {
+                    return entry.unhealthy_reason.clone();
+                }
+                let reuse = entry.unhealthy_reason.is_none()
+                    && packs_only_grew(&entry.pack_fp, &pack_fp);
+                (
+                    if reuse {
+                        entry.verified_seg_ids.clone()
+                    } else {
+                        HashSet::new()
+                    },
+                    reuse,
+                )
+            } else {
+                (HashSet::new(), false)
+            }
+        };
+        let (segs_to_check, mem_spans, merkle_handle) = {
+            let db = self.inner.read().ok()?;
+            let segs_to_check: Vec<Arc<ColumnarSegment>> = db
+                .columnar
+                .segments
+                .iter()
+                .filter(|seg| {
+                    !seg.is_cold_remote()
+                        && !db.tier_manager.tape_hashes.contains_key(&seg.zonemap.segment_id)
+                        && (!prev_ok_for_segs || !prev_verified.contains(&seg.zonemap.segment_id))
+                })
+                .cloned()
+                .collect();
+            (segs_to_check, db.snapshot_all_memtable(), db.merkle.read_handle())
+        };
+        let newly_verified: Vec<u64> = segs_to_check.iter().map(|s| s.zonemap.segment_id).collect();
+        let reason = match verify_span_chunk_refs_with_handle(
+            &segs_to_check,
+            &mem_spans,
+            &merkle_handle,
+            true,
+            true,
+        ) {
+            Ok((_, 0, _)) => None,
+            Ok((_, _, errors)) => Some(format!(
+                "missing span chunk data: {}",
+                errors
+                    .into_iter()
+                    .next()
+                    .unwrap_or_else(|| "referenced chunk missing".into())
+            )),
+            Err(e) => Some(format!("span chunk verification failed: {e}")),
+        };
+        let gen_after = self.data_generation.load(Ordering::Acquire);
+        let mut next_verified = if reason.is_none() {
+            let mut set = prev_verified;
+            let live_set: HashSet<u64> = seg_ids.iter().copied().collect();
+            set.retain(|id| live_set.contains(id));
+            set.extend(newly_verified);
+            set
+        } else {
+            HashSet::new()
+        };
+        if reason.is_some() {
+            next_verified.clear();
+        }
+        if let Ok(mut cache) = self.span_chunk_health_cache.lock() {
+            *cache = Some(SpanChunkHealthCache {
+                verified_seg_ids: next_verified,
+                seg_ids,
+                memtable_len,
+                data_generation: gen_after.max(gen_before),
+                pack_fp: pack_fp.to_vec(),
+                unhealthy_reason: reason.clone(),
+            });
+        }
+        reason
     }
 
     /// Generate a comprehensive diagnostic health & maintenance report (powers `trajectdb doctor`
@@ -10982,6 +11252,7 @@ impl TrajectDb {
         let req = GroupCommitReq {
             fallback_spans,
             span_count,
+            span_ids: out.clone(),
             pre_merkle,
             work_items,
             pii_redactions: local_pii_redactions,
@@ -11148,13 +11419,13 @@ impl TrajectDb {
         // disjoint `trace_id` stripes while queries execute in parallel!
         // Bracketing with `self.data_generation` strictly inside `in_flight_inserts` guarantees
         // 100% linearizable read-your-own-writes and monotonic query-cache invalidation!
-        if let Some(prep_batch) = local_prepared_batch {
+        let memtable_dup = if let Some(prep_batch) = local_prepared_batch {
             self.span_memtable.insert_prepared_batch_with_epoch(
                 prep_batch,
                 ack.min_lsn,
                 ack.max_lsn,
                 Some(&self.data_generation),
-            );
+            )
         } else if let Some(fb_spans) = ack.fallback_spans {
             for sp in &fb_spans {
                 if let Some(h) = sp.context_dag_head {
@@ -11167,9 +11438,13 @@ impl TrajectDb {
                 ack.max_lsn,
                 ack.approx_bytes,
                 &self.data_generation,
-            );
+            )
         } else {
             self.data_generation.fetch_add(1, Ordering::SeqCst);
+            false
+        };
+        if memtable_dup && let Ok(db) = self.inner.read() {
+            set_lww_dedup_needed_durable(&db);
         }
 
         if !dag_owner_pairs.is_empty() {
@@ -11543,6 +11818,28 @@ impl TrajectDb {
                 || store_may_hold_lww_rows(&db.columnar))
         {
             mark_lww_unreconciled = true;
+        }
+        // Detect unversioned span rewrites (same `(trace_id, span_id)` re-sent without `_version`)
+        // across the coalesced batch, active/flushing memtable, and flushed segments so every query
+        // shape (point lookup, scan, aggregate, filter, LIKE, SEARCH_TEXT, BM25, RRF, vector)
+        // reconciles to the same visible row.
+        if !mark_lww_unreconciled && !db.lww_read_dedup_needed.load(Ordering::Acquire) {
+            let mut batch_seen: HashSet<(TraceId, SpanId)> = HashSet::with_capacity(total_spans);
+            'dup_scan: for req in reqs.iter() {
+                for &(tid, sid) in &req.span_ids {
+                    if !batch_seen.insert((tid, sid))
+                        || db.span_memtable.contains_span_id(&tid, &sid)
+                    {
+                        mark_lww_unreconciled = true;
+                        break 'dup_scan;
+                    }
+                }
+            }
+            if !mark_lww_unreconciled
+                && segments_contain_any_span_id(&db.columnar.segments, &batch_seen)
+            {
+                mark_lww_unreconciled = true;
+            }
         }
         if mark_lww_unreconciled {
             set_lww_dedup_needed_durable(&db);
@@ -17299,7 +17596,13 @@ impl TrajectDb {
         let (segs_compacted, ssts_compacted) = if paused {
             (0, 0)
         } else {
-            (self.merge_hot_segments()?, self.merge_eval_ssts(false, true)?)
+            let sc = self.merge_hot_segments()?;
+            if let Ok(db) = self.inner.read()
+                && let Err(e) = db.columnar.compact_lazy_catalog_if_dead()
+            {
+                eprintln!("[WARN] catalog.zidx compaction failed during maintenance: {e}");
+            }
+            (sc, self.merge_eval_ssts(false, true)?)
         };
         let rebuilt = self.rebuild_vacuum_indexes()?;
         self.flush_internal(false, false)?;
@@ -19424,6 +19727,12 @@ impl TrajectDb {
         self.execute_prepared_in_database(name, params, role, session_id, None)
     }
 
+    pub(crate) fn prepared_stmt_sql(&self, name: &str, role: Option<&str>) -> Option<String> {
+        let db = self.inner.read().ok()?;
+        let key = Self::prepared_stmt_key(role, name);
+        db.prepared_stmts.get(&key).cloned()
+    }
+
     pub(crate) fn execute_prepared_in_database(
         &self,
         name: &str,
@@ -19862,7 +20171,13 @@ impl TrajectDb {
                             || (!db.lww_read_dedup_needed.load(Ordering::Acquire)
                                 && (db.memtable_has_lww_attrs()
                                     || !db.lww_tombstones.is_empty()
-                                    || store_may_hold_lww_rows(&db.columnar)))
+                                    || store_may_hold_lww_rows(&db.columnar)
+                                    || db.span_memtable.contains_span_id(&sp.trace_id, &sp.span_id)
+                                    || segments_contain_span_id(
+                                        &db.columnar.segments,
+                                        &sp.trace_id,
+                                        &sp.span_id,
+                                    )))
                         {
                             set_lww_dedup_needed_durable(&db);
                         }
@@ -24877,6 +25192,11 @@ impl TrajectDb {
         }
         let (remote, _) = self.maintain_stateless_segments()?;
         let local = self.merge_hot_segments()?;
+        if let Ok(db) = self.inner.read()
+            && let Err(e) = db.columnar.compact_lazy_catalog_if_dead()
+        {
+            eprintln!("[WARN] catalog.zidx compaction failed during maintenance: {e}");
+        }
         Ok((remote.saturating_add(local), self.merge_eval_ssts(true, true)?))
     }
 
@@ -24942,6 +25262,9 @@ impl TrajectDb {
                 && self.branches.pinned_segment_refcounts().is_empty(),
         );
         let ssts_compacted = db.eval_lsm.compact_all()?;
+        if let Err(e) = db.columnar.compact_lazy_catalog_if_dead() {
+            eprintln!("[WARN] catalog.zidx compaction failed during compact: {e}");
+        }
         if segs_compacted > 0 || ssts_compacted > 0 {
             db.data_generation.fetch_add(1, Ordering::Relaxed);
         }
@@ -25020,6 +25343,9 @@ impl TrajectDb {
         clear_lww_dedup_if_fully_reconciled(&db, report.fully_reconciled);
         let dedup_cleared = !db.lww_read_dedup_needed.load(Ordering::Acquire);
         let ssts_compacted = db.eval_lsm.compact_all()?;
+        if let Err(e) = db.columnar.compact_lazy_catalog_if_dead() {
+            eprintln!("[WARN] catalog.zidx compaction failed during vacuum: {e}");
+        }
         if report.compacted > 0 || ssts_compacted > 0 {
             db.data_generation.fetch_add(1, Ordering::Relaxed);
         }
@@ -28895,6 +29221,114 @@ fn store_may_hold_lww_rows(columnar: &ColumnarStore) -> bool {
         .segments
         .iter()
         .any(|seg| segment_may_hold_lww_rows(seg))
+}
+
+/// One-time open-time backfill check for unversioned duplicate `(trace_id, span_id)` pairs
+/// left behind by earlier releases. Stops immediately on the first duplicate found and never
+/// triggers object-store I/O for cold remote segments.
+fn store_has_duplicate_span_ids(columnar: &ColumnarStore) -> bool {
+    let mut seen: HashSet<(TraceId, SpanId)> = HashSet::new();
+    for seg in &columnar.segments {
+        if seg.is_cold_remote() || !seg.path.exists() {
+            continue;
+        }
+        let mut found = false;
+        let res = seg.for_each_row_group_filtered(
+            |_| true,
+            |batch| {
+                for sp in &batch {
+                    if !seen.insert((sp.trace_id, sp.span_id)) {
+                        found = true;
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            },
+        );
+        if found || res.is_err() {
+            return true;
+        }
+    }
+    false
+}
+
+/// Exact check whether any mounted segment already holds `(trace_id, span_id)`:
+/// uses O(1) dual in-RAM Bloom filters (`trace_bloom` AND `span_bloom`) and projects only
+/// `(TRACE_ID, SPAN_ID)` columns on a dual-Bloom hit (never triggers S3 I/O for cold segments).
+fn segments_contain_span_id(
+    segments: &[Arc<ColumnarSegment>],
+    trace_id: &TraceId,
+    span_id: &SpanId,
+) -> bool {
+    let mut id_mask = crate::storage::columnar_seg::ColMask::default();
+    id_mask.add(crate::storage::columnar_seg::ColMask::TRACE_ID);
+    id_mask.add(crate::storage::columnar_seg::ColMask::SPAN_ID);
+    for seg in segments {
+        if !seg.zonemap.may_match_trace(trace_id) || !seg.zonemap.may_match_span(span_id) {
+            continue;
+        }
+        if seg.is_cold_remote() || !seg.path.exists() {
+            return true;
+        }
+        match seg.read_projected_columns(id_mask) {
+            Ok(proj) => {
+                if let (Some(tids), Some(sids)) = (proj.trace_ids, proj.span_ids) {
+                    for (i, (&t, &s)) in tids.iter().zip(sids.iter()).enumerate() {
+                        if !seg.is_row_deleted(i) && t == *trace_id && s == *span_id {
+                            return true;
+                        }
+                    }
+                }
+            }
+            Err(_) => return true,
+        }
+    }
+    false
+}
+
+/// Batch variant of [`segments_contain_span_id`]: projects each candidate segment's
+/// `(TRACE_ID, SPAN_ID)` columns at most once per ingest batch instead of once per span.
+fn segments_contain_any_span_id(
+    segments: &[Arc<ColumnarSegment>],
+    candidates: &HashSet<(TraceId, SpanId)>,
+) -> bool {
+    if candidates.is_empty() || segments.is_empty() {
+        return false;
+    }
+    let mut id_mask = crate::storage::columnar_seg::ColMask::default();
+    id_mask.add(crate::storage::columnar_seg::ColMask::TRACE_ID);
+    id_mask.add(crate::storage::columnar_seg::ColMask::SPAN_ID);
+    for seg in segments {
+        if seg.live_row_count() == 0 {
+            continue;
+        }
+        let mut bloom_hit = false;
+        for (tid, sid) in candidates {
+            if seg.zonemap.may_match_trace(tid) && seg.zonemap.may_match_span(sid) {
+                bloom_hit = true;
+                break;
+            }
+        }
+        if !bloom_hit {
+            continue;
+        }
+        if seg.is_cold_remote() || !seg.path.exists() {
+            return true;
+        }
+        match seg.read_projected_columns(id_mask) {
+            Ok(proj) => {
+                if let (Some(tids), Some(sids)) = (proj.trace_ids, proj.span_ids) {
+                    for (i, (&t, &s)) in tids.iter().zip(sids.iter()).enumerate() {
+                        if !seg.is_row_deleted(i) && candidates.contains(&(t, s)) {
+                            return true;
+                        }
+                    }
+                }
+            }
+            Err(_) => return true,
+        }
+    }
+    false
 }
 
 /// Durably write an LWW marker file: write and fsync the file through one handle, then fsync the
@@ -38633,6 +39067,179 @@ pub(crate) fn hydrate_span_with_handle(
 pub(crate) fn hydrate_span_inner(span: &mut Span, merkle: &MerkleDagStore) -> Result<()> {
     let _ = hydrate_span_with_handle(span, &merkle.read_handle())?;
     Ok(())
+}
+
+/// Verify that every content-addressed Merkle chunk and DAG node referenced by `segments` and
+/// `memtable_spans` exists and has an intact backing `pack_*.pak` range.
+/// Returns `(checked_refs, missing_refs, sample_errors)`.
+fn verify_span_chunk_refs_with_handle(
+    segments: &[Arc<ColumnarSegment>],
+    memtable_spans: &[Arc<Span>],
+    merkle: &crate::storage::merkle_dag::MerkleReadHandle,
+    fail_fast: bool,
+    count_readyz: bool,
+) -> Result<(u64, u64, Vec<String>)> {
+    let mut checked_chunks: HashSet<Hash256> = HashSet::new();
+    let mut checked_heads: HashSet<Hash256> = HashSet::new();
+    let mut checked_manifests: HashSet<Hash256> = HashSet::new();
+    let mut pack_len_cache: HashMap<u32, Option<u64>> = HashMap::new();
+    let mut checked_total = 0u64;
+    let mut missing_total = 0u64;
+    let mut errors: Vec<String> = Vec::new();
+
+    let mut check_span = |sp: &Span| -> Result<bool> {
+        for h in [sp.output_blob_ref, sp.tool_args_ref, sp.tool_result_ref]
+            .into_iter()
+            .flatten()
+        {
+            if checked_chunks.insert(h) {
+                checked_total = checked_total.saturating_add(1);
+                if let Some(msg) = merkle.verify_chunk_accessible(h, &mut pack_len_cache)? {
+                    missing_total = missing_total.saturating_add(1);
+                    if errors.len() < 16 {
+                        errors.push(msg);
+                    }
+                    if fail_fast {
+                        return Ok(false);
+                    }
+                }
+            }
+        }
+        if let Some(head) = sp.context_dag_head {
+            let mut cur = Some(head);
+            while let Some(nh) = cur {
+                if !checked_heads.insert(nh) {
+                    break;
+                }
+                checked_total = checked_total.saturating_add(1);
+                match merkle.resolve_dag_node(nh)? {
+                    Some(node) => {
+                        if checked_chunks.insert(node.chunk_hash) {
+                            checked_total = checked_total.saturating_add(1);
+                            if let Some(msg) = merkle
+                                .verify_chunk_accessible(node.chunk_hash, &mut pack_len_cache)?
+                            {
+                                missing_total = missing_total.saturating_add(1);
+                                if errors.len() < 16 {
+                                    errors.push(msg);
+                                }
+                                if fail_fast {
+                                    return Ok(false);
+                                }
+                            }
+                        }
+                        cur = node.parent_hash;
+                    }
+                    None => {
+                        missing_total = missing_total.saturating_add(1);
+                        if errors.len() < 16 {
+                            errors.push(format!("missing referenced span DAG node {}", nh.to_hex()));
+                        }
+                        if fail_fast {
+                            return Ok(false);
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+        for val in sp.attributes.values() {
+            if let Some(s) = val.as_str()
+                && let Some(hex) = s
+                    .strip_prefix(ATTR_CDC_STR_PREFIX)
+                    .or_else(|| s.strip_prefix(ATTR_CDC_JSON_PREFIX))
+            {
+                match Hash256::from_hex(hex.trim()) {
+                    Ok(mh) => {
+                        if !checked_manifests.insert(mh) {
+                            continue;
+                        }
+                        if checked_chunks.insert(mh) {
+                            checked_total = checked_total.saturating_add(1);
+                            if let Some(msg) =
+                                merkle.verify_chunk_accessible(mh, &mut pack_len_cache)?
+                            {
+                                missing_total = missing_total.saturating_add(1);
+                                if errors.len() < 16 {
+                                    errors.push(msg);
+                                }
+                                if fail_fast {
+                                    return Ok(false);
+                                }
+                                continue;
+                            }
+                        }
+                        if let Ok(raw) = merkle.read_blob(mh)
+                            && raw.len() >= 16
+                            && &raw[..4] == crate::storage::merkle_dag::FASTCDC_MANIFEST_MAGIC
+                        {
+                            let count =
+                                u32::from_le_bytes(raw[12..16].try_into().unwrap()) as usize;
+                            if raw.len() == 16 + count.saturating_mul(32) {
+                                for &arr in raw[16..].as_chunks::<32>().0 {
+                                    let ch = Hash256(arr);
+                                    if checked_chunks.insert(ch) {
+                                        checked_total = checked_total.saturating_add(1);
+                                        if let Some(msg) = merkle
+                                            .verify_chunk_accessible(ch, &mut pack_len_cache)?
+                                        {
+                                            missing_total = missing_total.saturating_add(1);
+                                            if errors.len() < 16 {
+                                                errors.push(msg);
+                                            }
+                                            if fail_fast {
+                                                return Ok(false);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Err(_) => {
+                        missing_total = missing_total.saturating_add(1);
+                        if errors.len() < 16 {
+                            errors.push(format!(
+                                "malformed span attribute chunk reference '{hex}'"
+                            ));
+                        }
+                        if fail_fast {
+                            return Ok(false);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(true)
+    };
+
+    for seg in segments {
+        let mut keep_going = true;
+        seg.for_each_row_group_filtered(
+            |_| true,
+            |batch| {
+                if count_readyz {
+                    READYZ_ROW_GROUPS_DECODED.fetch_add(1, Ordering::Relaxed);
+                }
+                for sp in &batch {
+                    if !check_span(sp)? {
+                        keep_going = false;
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            },
+        )?;
+        if !keep_going {
+            return Ok((checked_total, missing_total, errors));
+        }
+    }
+    for sp in memtable_spans {
+        if !check_span(sp)? {
+            break;
+        }
+    }
+    Ok((checked_total, missing_total, errors))
 }
 
 /// Returns `true` ONLY when `sp` was indexed into `fulltext` completely without cap skips,

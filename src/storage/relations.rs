@@ -83,6 +83,9 @@ impl UserTable {
     }
 
     pub fn validate_and_insert(&mut self, mut row: BTreeMap<String, JsonValue>) -> Result<()> {
+        let strict_temporal = crate::cluster::apply_level::apply_semantics_at_least_forwarded(
+            crate::cluster::apply_level::LEVEL_STRICT_TEMPORAL_VALUES,
+        );
         for col in &self.columns {
             let val = row.get(&col.name).unwrap_or(&JsonValue::Null);
             if (col.not_null || col.primary_key) && matches!(val, JsonValue::Null) {
@@ -90,6 +93,13 @@ impl UserTable {
                     "NOT NULL / PRIMARY KEY constraint violated on '{}.{}'",
                     self.name, col.name
                 )));
+            }
+            if strict_temporal {
+                crate::storage::custom_tables::validate_temporal_value_for_type_name(
+                    &col.name,
+                    &col.col_type,
+                    val,
+                )?;
             }
             if col.primary_key {
                 let dup = self

@@ -1,7 +1,7 @@
 //! Immutable Columnar Analytical Segment Store (`.tseg`) with Zonemaps, Bloom Filters,
 //! Column Projection, Atomic Manifest Commits, and Size-Tiered Compaction.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -6188,31 +6188,129 @@ impl ColumnarStore {
         let mut pending_remote_deletes: Vec<String> = Vec::new();
 
         if manifest_path.exists() {
-            let content = fs::read_to_string(&manifest_path)?;
-            for line in content.lines() {
-                let line = line.trim();
-                if let Some(rest) = line.strip_prefix("flushed_lsn=") {
-                    flushed_lsn = rest.parse().unwrap_or(0);
+            let content = fs::read_to_string(&manifest_path).map_err(|e| {
+                DbError::Corruption(format!(
+                    "corrupt segments MANIFEST at '{}': {e}; restore from backup or inspect segment files before restarting",
+                    manifest_path.display()
+                ))
+            })?;
+            if content.trim().is_empty() {
+                return Err(DbError::Corruption(format!(
+                    "corrupt empty segments MANIFEST at '{}': refusing to open store as empty; restore from backup or inspect segment files before restarting",
+                    manifest_path.display()
+                )));
+            }
+            if !content.ends_with('\n') {
+                return Err(DbError::Corruption(format!(
+                    "corrupt truncated segments MANIFEST at '{}': missing trailing newline; restore from backup or inspect segment files before restarting",
+                    manifest_path.display()
+                )));
+            }
+            let mut saw_flushed_lsn = false;
+            let mut saw_next_seg = false;
+            let mut manifest_crc_seen = false;
+            let mut offset = 0usize;
+            for raw_line in content.split_inclusive('\n') {
+                let line_start = offset;
+                offset += raw_line.len();
+                let line = raw_line.trim();
+                if line.is_empty() {
+                    continue;
+                }
+                if manifest_crc_seen {
+                    return Err(DbError::Corruption(format!(
+                        "corrupt segments MANIFEST at '{}': unexpected trailing data after manifest_crc",
+                        manifest_path.display()
+                    )));
+                }
+                if let Some(rest) = line.strip_prefix("manifest_crc=") {
+                    if rest.len() != 8 || !rest.bytes().all(|b| b.is_ascii_hexdigit()) {
+                        return Err(DbError::Corruption(format!(
+                            "corrupt segments MANIFEST at '{}': invalid manifest_crc '{}'",
+                            manifest_path.display(),
+                            rest
+                        )));
+                    }
+                    let expected = u32::from_str_radix(rest, 16).map_err(|e| {
+                        DbError::Corruption(format!(
+                            "corrupt segments MANIFEST at '{}': invalid manifest_crc '{}': {e}",
+                            manifest_path.display(),
+                            rest
+                        ))
+                    })?;
+                    let actual = crc32c(&content.as_bytes()[..line_start]);
+                    if actual != expected {
+                        return Err(DbError::Corruption(format!(
+                            "corrupt segments MANIFEST at '{}': checksum mismatch (expected {expected:08x}, got {actual:08x}); restore from backup or inspect segment files before restarting",
+                            manifest_path.display()
+                        )));
+                    }
+                    manifest_crc_seen = true;
+                } else if let Some(rest) = line.strip_prefix("flushed_lsn=") {
+                    flushed_lsn = rest.parse().map_err(|e| {
+                        DbError::Corruption(format!(
+                            "corrupt segments MANIFEST at '{}': invalid flushed_lsn '{}': {e}",
+                            manifest_path.display(),
+                            rest
+                        ))
+                    })?;
+                    saw_flushed_lsn = true;
                 } else if let Some(rest) = line.strip_prefix("next_seg=") {
-                    next_segment_id = rest.parse().unwrap_or(1);
+                    let parsed: u64 = rest.parse().map_err(|e| {
+                        DbError::Corruption(format!(
+                            "corrupt segments MANIFEST at '{}': invalid next_seg '{}': {e}",
+                            manifest_path.display(),
+                            rest
+                        ))
+                    })?;
+                    if parsed == 0 {
+                        return Err(DbError::Corruption(format!(
+                            "corrupt segments MANIFEST at '{}': next_seg must be >= 1",
+                            manifest_path.display()
+                        )));
+                    }
+                    next_segment_id = parsed;
+                    saw_next_seg = true;
                 } else if let Some(fname) = line.strip_prefix("seg=") {
+                    if fname.is_empty() {
+                        return Err(DbError::Corruption(format!(
+                            "corrupt segments MANIFEST at '{}': empty seg= entry",
+                            manifest_path.display()
+                        )));
+                    }
                     local_seg_fnames.push(fname.to_string());
                 } else if let Some(rest) = line.strip_prefix("cold_seg=") {
                     let parts: Vec<&str> = rest.split('|').collect();
                     if parts.len() == 3
+                        && !parts[0].is_empty()
+                        && !parts[1].is_empty()
                         && let Ok(sz) = parts[2].parse::<u64>()
                     {
                         pending_cold.push((parts[0].to_string(), parts[1].to_string(), sz));
+                    } else {
+                        return Err(DbError::Corruption(format!(
+                            "corrupt segments MANIFEST at '{}': malformed cold_seg='{}'",
+                            manifest_path.display(),
+                            rest
+                        )));
                     }
-                } else if let Some(key) = line.strip_prefix("retired_remote_tseg=")
-                    && !key.is_empty()
-                {
+                } else if let Some(key) = line.strip_prefix("retired_remote_tseg=") {
+                    if key.is_empty() {
+                        return Err(DbError::Corruption(format!(
+                            "corrupt segments MANIFEST at '{}': empty retired_remote_tseg= entry",
+                            manifest_path.display()
+                        )));
+                    }
                     if !pending_remote_deletes.iter().any(|k| k == key) {
                         pending_remote_deletes.push(key.to_string());
                     }
-                } else if let Some(key) = line.strip_prefix("held_remote_tseg=")
-                    && !key.is_empty()
-                {
+                } else if let Some(key) = line.strip_prefix("held_remote_tseg=") {
+                    if key.is_empty() {
+                        return Err(DbError::Corruption(format!(
+                            "corrupt segments MANIFEST at '{}': empty held_remote_tseg= entry",
+                            manifest_path.display()
+                        )));
+                    }
                     if !held_remote_deletes.iter().any(|k| k == key) {
                         held_remote_deletes.push(key.to_string());
                     }
@@ -6227,6 +6325,31 @@ impl ColumnarStore {
                     legacy_manifest_deferred = true;
                     upsert_deferred_trace(&mut pending_cold_purge_traces, tid, u64::MAX);
                 }
+            }
+            if !saw_flushed_lsn || !saw_next_seg {
+                return Err(DbError::Corruption(format!(
+                    "corrupt truncated segments MANIFEST at '{}': missing required flushed_lsn= or next_seg= header; restore from backup or inspect segment files before restarting",
+                    manifest_path.display()
+                )));
+            }
+            // Scan existing segment files on disk so we never reuse an existing segment ID and
+            // can detect truncated legacy manifests (no checksum) that lost all segment entries.
+            let max_disk_seg_id = max_seg_id_on_disk(&dir);
+            if !manifest_crc_seen
+                && local_seg_fnames.is_empty()
+                && pending_cold.is_empty()
+                && max_disk_seg_id > 0
+            {
+                return Err(DbError::Corruption(format!(
+                    "corrupt truncated segments MANIFEST at '{}': lists no segments while seg_*.tseg files exist on disk (max id {max_disk_seg_id}); restore from backup or inspect segment files before restarting",
+                    manifest_path.display()
+                )));
+            }
+            next_segment_id = next_segment_id.max(max_disk_seg_id.saturating_add(1));
+        } else {
+            let max_disk_seg_id = max_seg_id_on_disk(&dir);
+            if max_disk_seg_id > 0 {
+                next_segment_id = next_segment_id.max(max_disk_seg_id.saturating_add(1));
             }
         }
         // A key whose delete has started is no longer held.
@@ -6251,6 +6374,9 @@ impl ColumnarStore {
                 max_cached_zonemaps.max(1),
             )?))
         } else {
+            if !read_only {
+                let _ = fs::remove_file(dir.join("catalog.zidx"));
+            }
             None
         };
 
@@ -6280,8 +6406,28 @@ impl ColumnarStore {
             }
             segments.push(Arc::new(seg));
         }
-        if catalog_dirty && let Some(ref cat) = lazy_catalog {
-            let _ = cat.sync();
+        if let Some(ref cat) = lazy_catalog {
+            if !read_only {
+                let compact_res = if pending_cold.is_empty() {
+                    let live_ids: HashSet<u64> =
+                        segments.iter().map(|s| s.zonemap.segment_id).collect();
+                    cat.retain_segments(&live_ids)
+                } else {
+                    cat.compact_if_dead()
+                };
+                let compacted = match compact_res {
+                    Ok(c) => c,
+                    Err(e) => {
+                        eprintln!("[WARN] catalog.zidx compaction skipped on open: {e}");
+                        false
+                    }
+                };
+                if catalog_dirty && !compacted {
+                    let _ = cat.sync();
+                }
+            } else if catalog_dirty {
+                let _ = cat.sync();
+            }
         }
 
         let mut store = Self {
@@ -6408,6 +6554,28 @@ impl ColumnarStore {
     /// Borrow the wired `LazySegmentCatalog` (`catalog.zidx`), if enabled (unencrypted mode).
     pub fn lazy_catalog(&self) -> Option<&Arc<LazySegmentCatalog>> {
         self.lazy_catalog.as_ref()
+    }
+
+    /// Reconcile and compact `catalog.zidx` if any retired/overwritten segment records remain.
+    /// On TDE-encrypted stores where `lazy_catalog` is disabled, removes any legacy plaintext
+    /// `catalog.zidx` left behind by an earlier release.
+    pub fn compact_lazy_catalog_if_dead(&self) -> Result<bool> {
+        let Some(ref cat) = self.lazy_catalog else {
+            if self.key_ring.is_some() {
+                let _ = fs::remove_file(self.dir.join("catalog.zidx"));
+            }
+            return Ok(false);
+        };
+        if self.pending_cold.is_empty() {
+            let live_ids: HashSet<u64> = self
+                .segments
+                .iter()
+                .map(|s| s.zonemap.segment_id)
+                .collect();
+            cat.retain_segments(&live_ids)
+        } else {
+            cat.compact_if_dead()
+        }
     }
 
     /// Retrieve a segment's full `SegmentZoneMap` via the bounded-RAM `LazySegmentCatalog`
@@ -6543,6 +6711,7 @@ impl ColumnarStore {
         }
         if key_ring.is_some() {
             self.lazy_catalog = None;
+            let _ = fs::remove_file(self.dir.join("catalog.zidx"));
         }
         for seg in &mut self.segments {
             Arc::make_mut(seg).key_ring = key_ring.clone();
@@ -7725,7 +7894,9 @@ impl ColumnarStore {
         for seg in &final_mounted {
             self.record_catalog_insert(&seg.zonemap);
         }
-        if let Some(ref cat) = self.lazy_catalog {
+        if let Some(ref cat) = self.lazy_catalog
+            && !cat.compact_if_dead().unwrap_or(false)
+        {
             let _ = cat.sync();
         }
         self.segments = final_mounted;
@@ -7940,6 +8111,7 @@ impl ColumnarStore {
                     }
                 }
                 self.segments = kept;
+                let _ = self.compact_lazy_catalog_if_dead();
             }
             return Ok(0);
         }
@@ -8026,6 +8198,7 @@ impl ColumnarStore {
         self.next_segment_id = self.next_segment_id.max(pub_res.next_id);
         self.cold_store = Some(store);
         self.commit_manifest()?;
+        let _ = self.compact_lazy_catalog_if_dead();
         for old_seg in retired_segs {
             old_seg.mark_unlink_on_drop();
         }
@@ -8113,7 +8286,9 @@ impl ColumnarStore {
         self.segments = final_segs;
         self.next_segment_id = next_id;
         self.set_max_mmap_segments(self.max_mmap_segments);
-        if let Some(ref cat) = self.lazy_catalog {
+        if let Some(ref cat) = self.lazy_catalog
+            && !cat.compact_if_dead().unwrap_or(false)
+        {
             let _ = cat.sync();
         }
         Ok(())
@@ -8777,11 +8952,20 @@ impl ColumnarStore {
         }
         final_segs.extend(new_segs);
         self.segments = final_segs;
+        self.next_segment_id = next_id;
         self.set_max_mmap_segments(self.max_mmap_segments);
         if let Some(ref cat) = self.lazy_catalog {
-            let _ = cat.sync();
+            match cat.compact_if_dead() {
+                Ok(true) => {}
+                Ok(false) => {
+                    let _ = cat.sync();
+                }
+                Err(e) => {
+                    eprintln!("[WARN] catalog.zidx compaction failed after hot compaction: {e}");
+                    let _ = cat.sync();
+                }
+            }
         }
-        self.next_segment_id = next_id;
         let fully_reconciled =
             !retain_tombstones && self.pending_cold.is_empty() && !scope_split_across_groups;
         Ok(HotCompactionReport {
@@ -9455,12 +9639,8 @@ impl ColumnarStore {
                 }
             }
             self.segments = final_segs;
-            self.set_max_mmap_segments(self.max_mmap_segments);
-            if let Some(ref cat) = self.lazy_catalog {
-                let _ = cat.sync();
-            }
             self.next_segment_id = next_id;
-
+            self.set_max_mmap_segments(self.max_mmap_segments);
             for local_p in local_temp_to_unlink {
                 let _ = fs::remove_file(&local_p);
                 let _ = fs::remove_file(tidx_path_for_segment(&local_p));
@@ -9468,6 +9648,23 @@ impl ColumnarStore {
             for (rkey, store) in old_remote_to_delete {
                 let _ = store.delete(&rkey);
                 let _ = store.delete(&tidx_key_for_segment_key(&rkey));
+            }
+            if let Some(ref cat) = self.lazy_catalog {
+                let live_ids: HashSet<u64> = self
+                    .segments
+                    .iter()
+                    .map(|s| s.zonemap.segment_id)
+                    .collect();
+                let compacted = if self.pending_cold.is_empty() {
+                    cat.retain_segments(&live_ids)?
+                } else {
+                    cat.compact_if_dead()?
+                };
+                if !compacted {
+                    let _ = cat.sync();
+                }
+            } else if self.key_ring.is_some() {
+                let _ = fs::remove_file(self.dir.join("catalog.zidx"));
             }
         }
         Ok((rewritten, removed_rows))
@@ -9496,9 +9693,6 @@ impl ColumnarStore {
             self.commit_manifest_refs(&staged_refs, self.next_segment_id)?;
             let seg = self.segments.remove(idx);
             self.record_catalog_remove(seg.zonemap.segment_id);
-            if let Some(ref cat) = self.lazy_catalog {
-                let _ = cat.sync();
-            }
             let remote_del = if delete_remote {
                 seg.remote_key.clone().zip(seg.remote_store.clone())
             } else {
@@ -9509,6 +9703,20 @@ impl ColumnarStore {
             if let Some((rkey, store)) = remote_del {
                 store.delete(&rkey)?;
                 let _ = store.delete(&tidx_key_for_segment_key(&rkey));
+            }
+            if let Some(ref cat) = self.lazy_catalog {
+                match cat.compact_if_dead() {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        let _ = cat.sync();
+                    }
+                    Err(e) => {
+                        eprintln!(
+                            "[WARN] catalog.zidx compaction failed after removing segment {segment_id}: {e}"
+                        );
+                        let _ = cat.sync();
+                    }
+                }
             }
             Ok(true)
         } else {
@@ -9602,6 +9810,10 @@ impl ColumnarStore {
         for key in &self.held_remote_deletes {
             content.push_str(&format!("held_remote_tseg={key}\n"));
         }
+        // Trailing CRC32C checksum detects mid-line, mid-number, and line-aligned truncation.
+        // Earlier releases skip unknown lines when reading MANIFEST.
+        let crc = crc32c(content.as_bytes());
+        content.push_str(&format!("manifest_crc={crc:08x}\n"));
         let tmp = self.dir.join("MANIFEST.tmp");
         let final_path = self.dir.join("MANIFEST");
         {
@@ -9871,6 +10083,19 @@ fn infer_seg_id_from_path(path: &Path) -> Option<u64> {
     let fname = path.file_name()?.to_str()?;
     let inner = fname.strip_prefix("seg_")?.strip_suffix(".tseg")?;
     inner.split('_').next()?.parse::<u64>().ok()
+}
+
+fn max_seg_id_on_disk(dir: &Path) -> u64 {
+    let Ok(rd) = fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut max_id = 0u64;
+    for entry in rd.flatten() {
+        if let Some(id) = infer_seg_id_from_path(&entry.path()) {
+            max_id = max_id.max(id);
+        }
+    }
+    max_id
 }
 
 const SECTION_CRCS_MAGIC: &[u8; 4] = b"SCRC";

@@ -189,30 +189,52 @@ impl CatalogLog {
             let filename = path.file_name().unwrap().to_str().unwrap();
             let raw = fs::read(&path)?;
             let payload = match (is_aead_envelope(&raw), kr.filter(|k| k.has_master_key())) {
-                (true, Some(key)) => key.decrypt(filename.as_bytes(), &raw)?,
+                (true, Some(key)) => key.decrypt(filename.as_bytes(), &raw).map_err(|e| {
+                    DbError::Corruption(format!(
+                        "corrupt or undecryptable catalog metadata delta at '{}': {e}; verify KMS key configuration or restore from backup before restarting",
+                        path.display()
+                    ))
+                })?,
                 (true, None) => {
-                    return Err(DbError::PermissionDenied(
-                        "encrypted catalog delta requires master key".into(),
-                    ));
+                    return Err(DbError::PermissionDenied(format!(
+                        "encrypted catalog metadata delta at '{}' requires master key",
+                        path.display()
+                    )));
                 }
                 (false, Some(_)) => {
-                    return Err(DbError::Corruption(
-                        "plaintext catalog delta rejected under TDE".into(),
-                    ));
+                    return Err(DbError::Corruption(format!(
+                        "plaintext catalog metadata delta at '{}' rejected under TDE",
+                        path.display()
+                    )));
                 }
                 (false, None) => raw,
             };
-            let row = json::parse(
-                std::str::from_utf8(&payload).map_err(|e| DbError::Corruption(e.to_string()))?,
-            )?;
+            let text = std::str::from_utf8(&payload).map_err(|e| {
+                DbError::Corruption(format!(
+                    "corrupt catalog metadata delta at '{}' (invalid UTF-8): {e}; restore from backup or inspect/repair the pending .ddl metadata file before restarting",
+                    path.display()
+                ))
+            })?;
+            let row = json::parse(text).map_err(|e| {
+                DbError::Corruption(format!(
+                    "corrupt catalog metadata delta at '{}': {e}; restore from backup or inspect/repair the pending .ddl metadata file before restarting",
+                    path.display()
+                ))
+            })?;
             let name = row
                 .get("name")
                 .and_then(JsonValue::as_str)
-                .ok_or_else(|| DbError::Corruption("catalog delta has no name".into()))?;
+                .ok_or_else(|| {
+                    DbError::Corruption(format!(
+                        "corrupt catalog metadata delta at '{}': missing required 'name' field; restore from backup or inspect/repair the pending .ddl metadata file before restarting",
+                        path.display()
+                    ))
+                })?;
             if filename != self.filename(seq, name) {
-                return Err(DbError::Corruption(
-                    "catalog delta identity mismatch".into(),
-                ));
+                return Err(DbError::Corruption(format!(
+                    "corrupt catalog metadata delta at '{}': catalog delta identity mismatch; restore from backup or inspect/repair the pending .ddl metadata file before restarting",
+                    path.display()
+                )));
             }
             if let Some(old) = row.get("from").and_then(JsonValue::as_str) {
                 rows.remove(old);
@@ -225,7 +247,12 @@ impl CatalogLog {
                 Some(value) if value.get("name").and_then(JsonValue::as_str) == Some(name) => {
                     rows.insert(name.to_owned(), value.clone());
                 }
-                _ => return Err(DbError::Corruption("invalid catalog delta".into())),
+                _ => {
+                    return Err(DbError::Corruption(format!(
+                        "corrupt catalog metadata delta at '{}': invalid catalog delta entry; restore from backup or inspect/repair the pending .ddl metadata file before restarting",
+                        path.display()
+                    )));
+                }
             }
             last_seq = seq;
         }
@@ -306,7 +333,10 @@ impl CatalogLog {
             .get("tables")
             .and_then(JsonValue::as_array)
             .ok_or_else(|| {
-                DbError::Corruption("custom_tables catalog missing required 'tables' array".into())
+                DbError::Corruption(format!(
+                    "corrupt custom-table catalog metadata at '{}': missing required 'tables' array; restore from backup or inspect/repair the metadata file before restarting",
+                    path.display()
+                ))
             })?;
         let (rows, _, _) = self.apply_records(base_rows(base)?, root_seq, Some(through), kr)?;
         let mut folded = BTreeMap::new();
