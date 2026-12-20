@@ -969,7 +969,7 @@ fn ieee_float_specials_persistence_reopen_and_copy_roundtrip() {
     {
         let db = TrajectDb::open(make_cfg()).unwrap();
         db.query(
-            "CREATE TABLE t (id INT PRIMARY KEY, x FLOAT NOT NULL, y DOUBLE PRECISION, k FLOAT)",
+            "CREATE TABLE t (id INT PRIMARY KEY, x FLOAT NOT NULL, y DOUBLE, k FLOAT)",
         )
         .unwrap();
         db.query("INSERT INTO t VALUES (1, 'NaN', 'Infinity', 'NaN'), (2, '-Infinity', '-inf', 1.0)")
@@ -1029,7 +1029,7 @@ fn ieee_float_specials_persistence_reopen_and_copy_roundtrip() {
         ("t_tsv_in", "TSV", &tsv_in),
     ] {
         db.query(&format!(
-            "CREATE TABLE {tbl} (id INT PRIMARY KEY, x FLOAT NOT NULL, y DOUBLE PRECISION, k FLOAT)"
+            "CREATE TABLE {tbl} (id INT PRIMARY KEY, x FLOAT NOT NULL, y DOUBLE, k FLOAT)"
         ))
         .unwrap();
         db.query(&format!("COPY {tbl} FROM '{}' (FORMAT {fmt})", path.display()))
@@ -1048,7 +1048,7 @@ fn ieee_float_specials_persistence_reopen_and_copy_roundtrip() {
         let rel_file = exports_dir.join(format!("rel_ieee.{ext}"));
         let rel_dst = format!("rel_ieee_dst_{ext}");
         db.query(&format!(
-            "CREATE TABLE {rel_dst} (id INT PRIMARY KEY, x FLOAT NOT NULL, y DOUBLE PRECISION, k FLOAT)"
+            "CREATE TABLE {rel_dst} (id INT PRIMARY KEY, x FLOAT NOT NULL, y DOUBLE, k FLOAT)"
         ))
         .unwrap();
         db.query(&format!("COPY t TO '{}' (FORMAT {fmt})", rel_file.display()))
