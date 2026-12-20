@@ -115,15 +115,17 @@ pub const LEVEL_CLICKHOUSE_INSERT_MISSING_TABLE_CLASS: u32 = 2;
 
 /// First level at which Multi-Raft apply uses exact-integer epoch scaling for temporal
 /// comparisons across `push_ct_cmp_pred`, `CompiledPredOp` string arms, `compare_number_text`,
-/// `compare_predicate_values` (declared temporal columns including integer-stored cells),
+/// `compare_predicate_values` (declared temporal columns including integer/float-stored cells),
 /// `compare_json_with_ts(..., true)`, `in_subquery_matches`, and vectorized
 /// `AttrNumCmp`/`AttrStrCmp`/`AttrStrIn`. Below it (and on worker threads running under the
 /// forwarded flag), `push_ct_cmp_pred` keeps the earlier numeric pushdown (scaled in storage via
-/// `epoch_f64_to_ns`), `CompiledPredOp` keeps its earlier string-arm Int/Float matching, and the
-/// generic/vectorized evaluators keep their earlier unscaled comparisons so mixed-version clusters
-/// select identical rows. `epoch_f64_to_ns` keeps the earlier `(f * scale).round()` formula at all
+/// `epoch_f64_to_ns`), `CompiledPredOp` keeps its earlier string-arm Int/Float matching, the
+/// generic evaluator keeps declared temporal columns inactive (deriving `is_ts` from the column
+/// name heuristic only) with unscaled comparisons, and vectorized attribute predicates /
+/// `IN (subquery)` keep their earlier unscaled comparisons so mixed-version clusters select
+/// identical rows. `epoch_f64_to_ns` keeps the earlier `(f * scale).round()` formula at all
 /// levels; temporal `ZoneMapRange::Float` checks stay conservative at all levels without altering
-/// query results. Ships with `#306`.
+/// query results.
 pub const LEVEL_EPOCH_DATETIME_COMPARE: u32 = 2;
 
 std::thread_local! {

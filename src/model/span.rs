@@ -2239,9 +2239,29 @@ pub(crate) fn epoch_json_to_ns(v: &JsonValue) -> Option<u64> {
     }
 }
 
+/// Compare a finite float epoch value against an exact Unix-nanosecond timestamp.
+/// Values in `[0.0, u64::MAX)` scale via [`epoch_f64_to_ns`]; negative finite floats order
+/// strictly less than any non-negative Unix nanosecond, and finite floats `>= u64::MAX` order
+/// strictly greater. Returns `None` for non-finite floats (`NaN`, `±Inf`).
+#[inline]
+pub(crate) fn cmp_epoch_f64_with_ns(f: f64, ts_ns: u64) -> Option<std::cmp::Ordering> {
+    if let Some(lhs) = epoch_f64_to_ns(f) {
+        Some(i128::from(lhs).cmp(&i128::from(ts_ns)))
+    } else if f.is_finite() {
+        Some(if f < 0.0 {
+            std::cmp::Ordering::Less
+        } else {
+            std::cmp::Ordering::Greater
+        })
+    } else {
+        None
+    }
+}
+
 /// Compare a numeric `JsonValue` epoch value against an exact Unix-nanosecond timestamp.
 /// Integers scale via exact integer arithmetic (never `f64`); negative integers compare unscaled
-/// in `i128` space. Returns `None` for non-numeric values or negative/non-finite floats.
+/// in `i128` space; finite floats use [`cmp_epoch_f64_with_ns`]. Returns `None` for non-numeric
+/// values or non-finite floats.
 #[inline]
 pub(crate) fn cmp_epoch_json_with_ns(
     number: &JsonValue,
@@ -2252,9 +2272,7 @@ pub(crate) fn cmp_epoch_json_with_ns(
             let lhs = epoch_i64_to_ns(*i).map(i128::from).unwrap_or(i128::from(*i));
             Some(lhs.cmp(&i128::from(ts_ns)))
         }
-        JsonValue::Float(f) => {
-            epoch_f64_to_ns(*f).map(|lhs| i128::from(lhs).cmp(&i128::from(ts_ns)))
-        }
+        JsonValue::Float(f) => cmp_epoch_f64_with_ns(*f, ts_ns),
         _ => None,
     }
 }

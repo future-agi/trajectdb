@@ -39,7 +39,9 @@ use crate::crypto::aead::{is_aead_envelope, validate_named_key_name, zeroize_byt
 use crate::crypto::crc32c::crc32c;
 use crate::error::{DbError, Result};
 use crate::model::ids::{now_unix_nanos, TraceId};
-use crate::model::span::{epoch_i64_to_ns, epoch_u64_to_ns, parse_timestamp_str_to_ns};
+use crate::model::span::{
+    cmp_epoch_f64_with_ns, epoch_i64_to_ns, epoch_u64_to_ns, parse_timestamp_str_to_ns,
+};
 use crate::query::morsel::{run_scoped_limited, run_scoped_map};
 use crate::storage::learned_index::PgmIndex;
 use crate::storage::object_store::{ByteRange, ObjectStore};
@@ -50048,7 +50050,7 @@ impl<'a> CompiledPredOp<'a> {
                     if *scale_epoch
                         && let Some(t_ns) = as_ts_ns
                     {
-                        epoch_f64_to_ns(f) == Some(*t_ns)
+                        cmp_epoch_f64_with_ns(f, *t_ns) == Some(Ordering::Equal)
                     } else {
                         as_f64.is_some_and(|tf| f == tf)
                     }
@@ -50083,7 +50085,7 @@ impl<'a> CompiledPredOp<'a> {
                     if *scale_epoch
                         && let Some(t_ns) = as_ts_ns
                     {
-                        epoch_f64_to_ns(f) != Some(*t_ns)
+                        cmp_epoch_f64_with_ns(f, *t_ns) != Some(Ordering::Equal)
                     } else {
                         as_f64.is_none_or(|tf| f != tf)
                     }
@@ -50110,7 +50112,8 @@ impl<'a> CompiledPredOp<'a> {
                         .any(|t| t.parse::<f64>().ok().is_some_and(|tf| f == tf))
                         || (*scale_epoch
                             && ts_ns_targets.as_ref().is_some_and(|ts| {
-                                epoch_f64_to_ns(f).is_some_and(|rns| ts.contains(&rns))
+                                crate::model::span::epoch_f64_to_ns(f)
+                                    .is_some_and(|rns| ts.contains(&rns))
                             }))
                 }
                 RawScalarRef::Bool(b) => {
@@ -50139,7 +50142,8 @@ impl<'a> CompiledPredOp<'a> {
                         .any(|t| t.parse::<f64>().ok().is_some_and(|tf| f == tf))
                         || (*scale_epoch
                             && ts_ns_targets.as_ref().is_some_and(|ts| {
-                                epoch_f64_to_ns(f).is_some_and(|rns| ts.contains(&rns))
+                                crate::model::span::epoch_f64_to_ns(f)
+                                    .is_some_and(|rns| ts.contains(&rns))
                             }))
                 }
                 RawScalarRef::Bool(b) => {
@@ -50166,7 +50170,8 @@ impl<'a> CompiledPredOp<'a> {
                         .any(|t| t.parse::<f64>().ok().is_some_and(|tf| f == tf))
                         && (!*scale_epoch
                             || ts_ns_targets.as_ref().is_none_or(|ts| {
-                                epoch_f64_to_ns(f).is_none_or(|rns| !ts.contains(&rns))
+                                crate::model::span::epoch_f64_to_ns(f)
+                                    .is_none_or(|rns| !ts.contains(&rns))
                             }))
                 }
                 RawScalarRef::Bool(b) => {
@@ -50195,7 +50200,8 @@ impl<'a> CompiledPredOp<'a> {
                         .any(|t| t.parse::<f64>().ok().is_some_and(|tf| f == tf))
                         && (!*scale_epoch
                             || ts_ns_targets.as_ref().is_none_or(|ts| {
-                                epoch_f64_to_ns(f).is_none_or(|rns| !ts.contains(&rns))
+                                crate::model::span::epoch_f64_to_ns(f)
+                                    .is_none_or(|rns| !ts.contains(&rns))
                             }))
                 }
                 RawScalarRef::Bool(b) => {
@@ -50228,7 +50234,7 @@ impl<'a> CompiledPredOp<'a> {
                     if *scale_epoch
                         && let Some(t_ns) = as_ts_ns
                     {
-                        epoch_f64_to_ns(f).is_some_and(|rns| rns >= *t_ns)
+                        cmp_epoch_f64_with_ns(f, *t_ns).is_some_and(|o| o != Ordering::Less)
                     } else {
                         as_f64.is_some_and(|tf| f >= tf)
                     }
@@ -50261,7 +50267,7 @@ impl<'a> CompiledPredOp<'a> {
                     if *scale_epoch
                         && let Some(t_ns) = as_ts_ns
                     {
-                        epoch_f64_to_ns(f).is_some_and(|rns| rns <= *t_ns)
+                        cmp_epoch_f64_with_ns(f, *t_ns).is_some_and(|o| o != Ordering::Greater)
                     } else {
                         as_f64.is_some_and(|tf| f <= tf)
                     }
@@ -50294,7 +50300,7 @@ impl<'a> CompiledPredOp<'a> {
                     if *scale_epoch
                         && let Some(t_ns) = as_ts_ns
                     {
-                        epoch_f64_to_ns(f).is_some_and(|rns| rns > *t_ns)
+                        cmp_epoch_f64_with_ns(f, *t_ns) == Some(Ordering::Greater)
                     } else {
                         as_f64.is_some_and(|tf| f > tf)
                     }
@@ -50327,7 +50333,7 @@ impl<'a> CompiledPredOp<'a> {
                     if *scale_epoch
                         && let Some(t_ns) = as_ts_ns
                     {
-                        epoch_f64_to_ns(f).is_some_and(|rns| rns < *t_ns)
+                        cmp_epoch_f64_with_ns(f, *t_ns) == Some(Ordering::Less)
                     } else {
                         as_f64.is_some_and(|tf| f < tf)
                     }
