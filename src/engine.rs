@@ -26213,10 +26213,28 @@ impl TrajectDb {
     ///
     /// Returns the total number of applied LWW mutations (live inserts/updates + applied tombstones).
     pub fn ingest_spans_lww(&self, spans: Vec<Span>) -> Result<usize> {
-        let res = self.ingest_spans_lww_inner(spans, &[], SpanWriteSource::Versioned);
+        let res = self.ingest_spans_lww_inner(spans, &[], SpanWriteSource::Versioned, None);
         // Changes staged before a failed later step are committed: queue them either way.
         self.flush_wan_lww_feed();
         let (live_ids, deleted_applied) = res?;
+        Ok(live_ids.len() + deleted_applied)
+    }
+
+    /// Apply LWW spans received from an authenticated WAN peer whose canonical tenants were
+    /// already verified by [`crate::cluster::geo_replication::WanReplicationStream`]. Still
+    /// checks every standard and locally configured OIDC tenant attribute on each span alongside
+    /// its verified WAN tenant against this node's residency registry.
+    pub(crate) fn ingest_spans_lww_with_wan_tenants(
+        &self,
+        spans: Vec<Span>,
+        wan_tenants: &[String],
+    ) -> Result<usize> {
+        let (live_ids, deleted_applied) = self.ingest_spans_lww_inner(
+            spans,
+            &[],
+            SpanWriteSource::Versioned,
+            Some(wan_tenants),
+        )?;
         Ok(live_ids.len() + deleted_applied)
     }
 
@@ -26271,7 +26289,12 @@ impl TrajectDb {
     ) -> Result<usize> {
         self.validate_span_write_scope(&mut spans, role)?;
         let write_policies = self.resolve_span_write_rls_policies(role)?;
-        let res = self.ingest_spans_lww_inner(spans, &write_policies, SpanWriteSource::Versioned);
+        let res = self.ingest_spans_lww_inner(
+            spans,
+            &write_policies,
+            SpanWriteSource::Versioned,
+            None,
+        );
         self.flush_wan_lww_feed();
         let (live_ids, deleted_applied) = res?;
         Ok(live_ids.len() + deleted_applied)
@@ -26286,13 +26309,15 @@ impl TrajectDb {
         // WAN peers where they were first written; queueing them again with new stamps could
         // bring back rows a peer has since deleted.
         let _no_wan_feed = crate::cluster::geo_replication::WanFeedSuppressGuard::new();
-        let (live_ids, _) = self.ingest_spans_lww_inner(spans, &[], SpanWriteSource::Versioned)?;
+        let (live_ids, _) =
+            self.ingest_spans_lww_inner(spans, &[], SpanWriteSource::Versioned, None)?;
         Ok(live_ids)
     }
 
     /// Import materialized shard rows without re-estimating historical costs.
     pub(crate) fn import_stored_spans(&self, spans: Vec<Span>) -> Result<Vec<(TraceId, SpanId)>> {
-        let (live_ids, _) = self.ingest_spans_lww_inner(spans, &[], SpanWriteSource::StoredRow)?;
+        let (live_ids, _) =
+            self.ingest_spans_lww_inner(spans, &[], SpanWriteSource::StoredRow, None)?;
         Ok(live_ids)
     }
 
@@ -26305,7 +26330,12 @@ impl TrajectDb {
     ) -> Result<Vec<(TraceId, SpanId)>> {
         self.validate_span_write_scope(&mut spans, role)?;
         let write_policies = self.resolve_span_write_rls_policies(role)?;
-        let res = self.ingest_spans_lww_inner(spans, &write_policies, SpanWriteSource::Versioned);
+        let res = self.ingest_spans_lww_inner(
+            spans,
+            &write_policies,
+            SpanWriteSource::Versioned,
+            None,
+        );
         self.flush_wan_lww_feed();
         let (live_ids, _) = res?;
         Ok(live_ids)
@@ -26335,7 +26365,7 @@ impl TrajectDb {
     pub fn ingest_spans_lww_in_scope(&self, mut spans: Vec<Span>, lww_scope: &str) -> Result<usize> {
         let policies = parse_lww_scope(lww_scope)?;
         stamp_span_lww_scope(&mut spans, &policies)?;
-        let res = self.ingest_spans_lww_inner(spans, &policies, SpanWriteSource::Versioned);
+        let res = self.ingest_spans_lww_inner(spans, &policies, SpanWriteSource::Versioned, None);
         // Changes staged before a failed later step are committed: queue them either way.
         self.flush_wan_lww_feed();
         let (live_ids, deleted_applied) = res?;
@@ -26352,7 +26382,7 @@ impl TrajectDb {
     ) -> Result<Vec<(TraceId, SpanId)>> {
         let policies = parse_lww_scope(lww_scope)?;
         stamp_span_lww_scope(&mut spans, &policies)?;
-        let res = self.ingest_spans_lww_inner(spans, &policies, SpanWriteSource::Versioned);
+        let res = self.ingest_spans_lww_inner(spans, &policies, SpanWriteSource::Versioned, None);
         self.flush_wan_lww_feed();
         let (live_ids, _) = res?;
         Ok(live_ids)
@@ -26388,6 +26418,7 @@ impl TrajectDb {
         mut spans: Vec<Span>,
         write_rls_policies: &[RlsPolicy],
         source: SpanWriteSource,
+        wan_tenants: Option<&[String]>,
     ) -> Result<(Vec<(TraceId, SpanId)>, usize)> {
         use crate::storage::columnar_seg::ColMask;
 
@@ -26400,7 +26431,7 @@ impl TrajectDb {
         // v1.11.0 Fail-Closed Cross-Region Geo-Residency Enforcement BEFORE PII redaction
         // or any LWW mutation, matching `ingest_spans_internal` so geo-residency inspects raw
         // tenant values before redaction.
-        self.enforce_geo_residency_for_spans(&spans)?;
+        self.enforce_geo_residency_for_spans_with_wan_tenants(&spans, wan_tenants)?;
         // Single-point span PII redaction BEFORE LWW dedup, WAL, stateless S3, memtable,
         // tombstones, MVs, rollups, alerts, or secondary/FST indexing (`TRA-59`).
         if self.ingest_flags.enable_pii_redaction {
@@ -40688,7 +40719,7 @@ impl TrajectDb {
         if !spans.is_empty() {
             // The broker can discard the entire batch after acknowledgement.
             // Even with asynchronous HTTP ingest, wait for S3 segment + manifest CAS.
-            self.ingest_spans_lww_inner(spans.to_vec(), &[], SpanWriteSource::Stream)?;
+            self.ingest_spans_lww_inner(spans.to_vec(), &[], SpanWriteSource::Stream, None)?;
             if self.stateless_s3.is_none() {
                 self.sync_wal()?;
             }
@@ -41117,12 +41148,20 @@ impl TrajectDb {
     /// both `JsonValue::String` and `JsonValue::Int`, canonicalized to lowercase, and
     /// invoking `enforce_geo_residency_for_tenants` unconditionally (`[RT5-P0-4]`).
     pub(crate) fn enforce_geo_residency_for_spans(&self, spans: &[Span]) -> Result<()> {
+        self.enforce_geo_residency_for_spans_with_wan_tenants(spans, None)
+    }
+
+    pub(crate) fn enforce_geo_residency_for_spans_with_wan_tenants(
+        &self,
+        spans: &[Span],
+        wan_tenants: Option<&[String]>,
+    ) -> Result<()> {
         if !self.geo_residency_enforcement_active() {
             return Ok(());
         }
         let oidc_col = self.configured_oidc_tenant_col();
         let mut tenants: Vec<String> = Vec::with_capacity(spans.len());
-        for sp in spans {
+        for (idx, sp) in spans.iter().enumerate() {
             let before = tenants.len();
             extract_geo_tenants_from_map(&sp.attributes, oidc_col.as_deref(), &mut tenants);
             if tenants.len() == before
@@ -41130,6 +41169,12 @@ impl TrajectDb {
                 && !sp.user_id.trim().is_empty()
             {
                 tenants.push(sp.user_id.trim().to_ascii_lowercase());
+            }
+            if let Some(wt) = wan_tenants.and_then(|arr| arr.get(idx)) {
+                let canon = wt.trim().to_ascii_lowercase();
+                if !canon.is_empty() {
+                    tenants.push(canon);
+                }
             }
             if tenants.len() == before {
                 tenants.push(String::new());

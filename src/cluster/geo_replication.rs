@@ -118,6 +118,10 @@ pub const ATTR_GEO_HLC_LOGICAL: &str = "_geo_hlc_logical";
 pub const ATTR_GEO_ORIGIN_REGION: &str = "_geo_origin_region";
 /// Span attribute recording winning origin WAL LSN.
 pub const ATTR_GEO_ORIGIN_LSN: &str = "_geo_origin_lsn";
+/// Internal WAN wire attribute carrying the custom OIDC tenant column name for spans that have
+/// no standard tenant attribute (`project_id | tenant_id | org_id | workspace_id`). Stripped
+/// before persisting spans into local storage.
+const ATTR_GEO_TENANT_COL: &str = "_geo_tenant_col";
 
 const SEALED_FILE_VERSION: u8 = 1;
 const SEALED_FLAG_ENCRYPTED: u8 = 0x01;
@@ -582,6 +586,26 @@ fn extract_aux_oidc_tenant(
         )));
     }
     Ok(custom_found.into_iter().next())
+}
+
+/// Returns the trimmed custom OIDC tenant column name when `oidc_tenant_col` is a custom
+/// attribute (non-empty, not one of the four built-in tenant keys, not `"user_id"`, and not an
+/// internal `_`-prefixed attribute).
+fn custom_oidc_tenant_col_name(oidc_tenant_col: Option<&str>) -> Option<&str> {
+    let col = oidc_tenant_col.map(str::trim).filter(|s| !s.is_empty())?;
+    if col.starts_with('_') || is_tenant_attr_key(col) || col.eq_ignore_ascii_case("user_id") {
+        return None;
+    }
+    Some(col)
+}
+
+/// Extract and validate the internal wire-declared custom OIDC tenant column on a `SpanUpsert`.
+fn wire_declared_custom_oidc_col(span: &Span) -> Option<&str> {
+    custom_oidc_tenant_col_name(
+        span.attributes
+            .get(ATTR_GEO_TENANT_COL)
+            .and_then(|v| v.as_str()),
+    )
 }
 
 /// Returns `true` when `span` has no standard tenant attribute (`project_id | tenant_id |
@@ -3560,6 +3584,7 @@ impl OutboundCursor {
 pub struct WanCheckpointStore {
     path: Option<PathBuf>,
     key_ring: Option<KeyRing>,
+    max_checkpoint_bytes: usize,
     peers: BTreeMap<RegionId, PeerCheckpoint>,
     vector_clock: RegionVectorClock,
     last_hlc: HlcTimestamp,
@@ -3571,6 +3596,7 @@ impl WanCheckpointStore {
         Self {
             path: None,
             key_ring: None,
+            max_checkpoint_bytes: MAX_WAN_CHECKPOINT_BYTES,
             peers: BTreeMap::new(),
             vector_clock: RegionVectorClock::new(),
             last_hlc: HlcTimestamp::default(),
@@ -3599,15 +3625,26 @@ impl WanCheckpointStore {
     }
 
     pub fn open(path: impl AsRef<Path>, key_ring: Option<KeyRing>) -> Result<Self> {
+        Self::open_with_max_bytes(path, key_ring, MAX_WAN_CHECKPOINT_BYTES)
+    }
+
+    /// Open or create a durable `TWNC01` checkpoint store enforcing an explicit sealed size cap
+    /// (clamped to `[1024, MAX_WAN_CHECKPOINT_BYTES]`).
+    pub fn open_with_max_bytes(
+        path: impl AsRef<Path>,
+        key_ring: Option<KeyRing>,
+        max_bytes: usize,
+    ) -> Result<Self> {
+        let max_checkpoint_bytes = max_bytes.clamp(1024, MAX_WAN_CHECKPOINT_BYTES);
         let p = path.as_ref().to_path_buf();
         if p.exists() {
-            let raw = read_file_bounded_nofollow(&p, MAX_WAN_CHECKPOINT_BYTES)?;
+            let raw = read_file_bounded_nofollow(&p, max_checkpoint_bytes)?;
             let mut pt = unseal_state_file(
                 TWNC_CHECKPOINT_MAGIC,
                 TWNC_AEAD_AAD,
                 &raw,
                 key_ring.as_ref(),
-                MAX_WAN_CHECKPOINT_BYTES,
+                max_checkpoint_bytes,
             )?;
             let parsed = std::str::from_utf8(&pt)
                 .map_err(|_| DbError::Corruption("TWNC01 payload is not valid UTF-8".into()))
@@ -3646,6 +3683,7 @@ impl WanCheckpointStore {
             Ok(Self {
                 path: Some(p),
                 key_ring,
+                max_checkpoint_bytes,
                 peers,
                 vector_clock,
                 last_hlc: HlcTimestamp::new(hlc_phys, hlc_log),
@@ -3655,6 +3693,7 @@ impl WanCheckpointStore {
             let store = Self {
                 path: Some(p),
                 key_ring,
+                max_checkpoint_bytes,
                 peers: BTreeMap::new(),
                 vector_clock: RegionVectorClock::new(),
                 last_hlc: HlcTimestamp::default(),
@@ -3805,7 +3844,7 @@ impl WanCheckpointStore {
             TWNC_AEAD_AAD,
             &pt,
             self.key_ring.as_ref(),
-            MAX_WAN_CHECKPOINT_BYTES,
+            self.max_checkpoint_bytes,
         );
         zeroize_bytes(&mut pt);
         let sealed = sealed_res?;
@@ -3843,6 +3882,8 @@ pub struct WanStreamConfig {
     pub max_held_records: usize,
     /// Per-peer cap on total JSON payload bytes retained in the decoupled holdback store.
     pub max_held_bytes: u64,
+    /// Maximum serialized size of the `TWNC01` checkpoint file (defaults to `MAX_WAN_CHECKPOINT_BYTES`).
+    pub max_checkpoint_bytes: usize,
 }
 
 impl WanStreamConfig {
@@ -3861,7 +3902,15 @@ impl WanStreamConfig {
             max_conflict_entries: DEFAULT_MAX_CONFLICT_ENTRIES,
             max_held_records: DEFAULT_MAX_HELD_RECORDS_PER_PEER,
             max_held_bytes: DEFAULT_MAX_HELD_BYTES_PER_PEER,
+            max_checkpoint_bytes: MAX_WAN_CHECKPOINT_BYTES,
         }
+    }
+
+    /// Cap the maximum serialized size of the `TWNC01` checkpoint file (clamped to
+    /// `[1024, MAX_WAN_CHECKPOINT_BYTES]`).
+    pub fn with_max_checkpoint_bytes(mut self, bytes: usize) -> Self {
+        self.max_checkpoint_bytes = bytes.clamp(1024, MAX_WAN_CHECKPOINT_BYTES);
+        self
     }
 
     /// Cap the number of held-back records retained per peer outside `TWNC01`.
@@ -4324,8 +4373,13 @@ impl HeldRecordStore {
                 max_frame,
             ) {
                 Ok(pt) => pt,
+                Err(e @ DbError::PermissionDenied(_)) => {
+                    // Fail closed when KMS-encrypted frames are opened without a KeyRing or
+                    // when plaintext downgrade is attempted under TDE.
+                    return Err(e);
+                }
                 Err(e) if store.key_ring.is_some() => {
-                    // Fail closed on wrong/missing key ring rather than silently truncating.
+                    // Fail closed on wrong key ring / tampered AEAD frame rather than truncating.
                     return Err(e);
                 }
                 Err(_) => break,
@@ -4701,6 +4755,24 @@ impl PeerOutboundState {
         self.pending_queue.clear();
         self.inflight.clear();
     }
+
+    /// Synchronize advertised peer capabilities from a peer `BatchAck` (accepted or rejected).
+    /// Returns `true` when `peer_supports_extended_tenants` transitioned from `true` to `false`
+    /// (for example when a peer rolled back to v1.12.0 while this sender kept running).
+    fn update_peer_caps(&mut self, peer_caps: u64) -> bool {
+        let supports_ext = (peer_caps & WAN_CAP_EXTENDED_TENANTS) != 0;
+        let downgraded = self.peer_supports_extended_tenants && !supports_ext;
+        self.peer_caps_probed = true;
+        if supports_ext && !self.peer_supports_extended_tenants {
+            self.peer_supports_extended_tenants = true;
+            if self.held.extended_count > 0 {
+                self.force_held_eval = true;
+            }
+        } else if downgraded {
+            self.peer_supports_extended_tenants = false;
+        }
+        downgraded
+    }
 }
 
 fn peer_retention_floor_seq(p: &PeerOutboundState, durable: bool) -> u64 {
@@ -4930,7 +5002,11 @@ impl WanReplicationStream {
         config: WanStreamConfig,
     ) -> Result<Self> {
         let checkpoints = match &config.checkpoint_path {
-            Some(path) => WanCheckpointStore::open(path, config.checkpoint_key_ring.clone())?,
+            Some(path) => WanCheckpointStore::open_with_max_bytes(
+                path,
+                config.checkpoint_key_ring.clone(),
+                config.max_checkpoint_bytes,
+            )?,
             None => WanCheckpointStore::in_memory(),
         };
         let initial_vc = checkpoints.vector_clock().clone();
@@ -5185,6 +5261,16 @@ impl WanReplicationStream {
                 continue;
             }
             let mut span = raw_span.clone();
+            span.attributes.remove(ATTR_GEO_TENANT_COL);
+            if std_opt.is_none()
+                && aux_opt.is_some()
+                && let Some(custom_col) = custom_oidc_tenant_col_name(oidc_col.as_deref())
+            {
+                span.attributes.insert(
+                    ATTR_GEO_TENANT_COL.into(),
+                    JsonValue::String(custom_col.to_string()),
+                );
+            }
             if span.trace_id.is_zero() {
                 span.trace_id = TraceId::new_random();
             }
@@ -5563,14 +5649,36 @@ impl WanReplicationStream {
                         );
                     }
                     // Extended-tenant record (`user_id`-fallback or custom OIDC column only).
+                    let mut aux_matches = false;
                     match extract_aux_oidc_tenant(span, oidc_col.as_deref()) {
-                        Ok(Some(aux_tenant)) if aux_tenant != rec.tenant_id => {
-                            return ReplicationDecision::DeniedByPolicy;
+                        Ok(Some(aux_tenant)) => {
+                            if aux_tenant == rec.tenant_id {
+                                aux_matches = true;
+                            } else if self.registry.check_explicit_policy_denial(
+                                &aux_tenant,
+                                &self.local_region,
+                                peer,
+                                transport_is_tls,
+                            ) {
+                                return ReplicationDecision::DeniedByPolicy;
+                            }
                         }
                         Err(_) => {
                             return ReplicationDecision::DeniedByPolicy;
                         }
-                        Ok(Some(_)) | Ok(None) => {}
+                        Ok(None) => {}
+                    }
+                    let user_id_matches = !span.user_id.trim().is_empty()
+                        && validate_tenant_id(&span.user_id).ok().as_deref()
+                            == Some(rec.tenant_id.as_str());
+                    let wire_col_matches = wire_declared_custom_oidc_col(span).is_some_and(|col| {
+                        matches!(
+                            extract_aux_oidc_tenant(span, Some(col)),
+                            Ok(Some(ref wt)) if wt == &rec.tenant_id
+                        )
+                    });
+                    if !aux_matches && !user_id_matches && !wire_col_matches {
+                        return ReplicationDecision::DeniedByPolicy;
                     }
                     return self.registry.check_replicate_decision(
                         &rec.tenant_id,
@@ -5906,6 +6014,17 @@ impl WanReplicationStream {
         {
             self.registry
                 .authorize_write(aux_t, &self.local_region)?;
+        }
+
+        span.attributes.remove(ATTR_GEO_TENANT_COL);
+        if std_opt.is_none()
+            && aux_opt.is_some()
+            && let Some(custom_col) = custom_oidc_tenant_col_name(oidc_col.as_deref())
+        {
+            span.attributes.insert(
+                ATTR_GEO_TENANT_COL.into(),
+                JsonValue::String(custom_col.to_string()),
+            );
         }
 
         if span.trace_id.is_zero() {
@@ -6300,6 +6419,7 @@ impl WanReplicationStream {
                 let mut released: Vec<WanWalRecord> = Vec::new();
                 let mut kept: Vec<(HeldKind, WanWalRecord)> = Vec::new();
                 let mut dropped_any = false;
+                let mut kind_changed = false;
                 for (kind, rec) in held_entries {
                     let is_ext = matches!(&rec.op, WanRecordOp::SpanUpsert { span } if span_requires_extended_tenant_wire(span));
                     match self.check_record_replication_decision(
@@ -6309,6 +6429,9 @@ impl WanReplicationStream {
                     ) {
                         ReplicationDecision::Allowed => {
                             if is_ext && !peer_ext_ok {
+                                if kind != HeldKind::ExtendedTenantDeferred {
+                                    kind_changed = true;
+                                }
                                 kept.push((HeldKind::ExtendedTenantDeferred, rec));
                             } else {
                                 released.push(rec);
@@ -6318,10 +6441,12 @@ impl WanReplicationStream {
                             dropped_any = true;
                         }
                         ReplicationDecision::DeniedUnregistered => {
+                            if kind != HeldKind::Unregistered {
+                                kind_changed = true;
+                            }
                             kept.push((HeldKind::Unregistered, rec));
                         }
                     }
-                    let _ = kind;
                 }
                 if !released.is_empty() {
                     // Append to the durable outbound log FIRST so crash recovery never loses a
@@ -6332,7 +6457,7 @@ impl WanReplicationStream {
                     p.last_held_eval_gen = cur_policy_gen;
                     p.last_held_eval_unscoped = cur_unscoped;
                     p.force_held_eval = false;
-                } else if dropped_any {
+                } else if dropped_any || kind_changed {
                     let p = st.peers.get_mut(peer_region).unwrap();
                     p.held.replace_retained(kept)?;
                     p.last_held_eval_gen = cur_policy_gen;
@@ -6574,7 +6699,8 @@ impl WanReplicationStream {
             )?;
             let records = deserialize_wal_batch_payload(&raw_payload)?;
             let mut surviving = Vec::with_capacity(records.len());
-            let mut stripped = 0u64;
+            let mut residency_stripped = 0u64;
+            let mut deferred_count = 0u64;
             let mut to_hold: Vec<(HeldKind, WanWalRecord)> = Vec::new();
             let peer_ext_ok = st
                 .peers
@@ -6586,25 +6712,25 @@ impl WanReplicationStream {
                     ReplicationDecision::Allowed => {
                         if is_ext && !peer_ext_ok {
                             to_hold.push((HeldKind::ExtendedTenantDeferred, rec));
-                            stripped += 1;
+                            deferred_count += 1;
                         } else {
                             surviving.push(rec);
                         }
                     }
                     ReplicationDecision::DeniedByPolicy => {
                         self.audit_record_replication_denial(&rec, peer_region, transport_is_tls);
-                        stripped += 1;
+                        residency_stripped += 1;
                         any_violation_audit = true;
                     }
                     ReplicationDecision::DeniedUnregistered => {
                         self.audit_record_replication_denial(&rec, peer_region, transport_is_tls);
-                        stripped += 1;
+                        residency_stripped += 1;
                         any_violation_audit = true;
                         to_hold.push((HeldKind::Unregistered, rec));
                     }
                 }
             }
-            if stripped == 0 {
+            if residency_stripped == 0 && deferred_count == 0 {
                 return Ok(Some(front));
             }
             let mut overflow_added = 0u64;
@@ -6614,8 +6740,10 @@ impl WanReplicationStream {
                 overflow_added = ov;
             }
             let p = st.peers.get_mut(peer_region).unwrap();
-            p.records_filtered_residency = p.records_filtered_residency.saturating_add(stripped);
-            p.violations_blocked = p.violations_blocked.saturating_add(stripped);
+            p.records_filtered_residency = p
+                .records_filtered_residency
+                .saturating_add(residency_stripped);
+            p.violations_blocked = p.violations_blocked.saturating_add(residency_stripped);
             if overflow_added > 0 {
                 p.last_error = Some(format!(
                     "holdback store reached cap; dropped {overflow_added} excess unregistered/deferred record(s)"
@@ -6707,13 +6835,7 @@ impl WanReplicationStream {
         if front_seq != batch_seq {
             return Ok(());
         }
-        p.peer_caps_probed = true;
-        if (peer_caps & WAN_CAP_EXTENDED_TENANTS) != 0 && !p.peer_supports_extended_tenants {
-            p.peer_supports_extended_tenants = true;
-            if p.held.extended_count > 0 {
-                p.force_held_eval = true;
-            }
-        }
+        p.update_peer_caps(peer_caps);
         if ack.duplicate && ack.high_water_seq >= p.next_batch_seq {
             // The peer has applied batch numbers this stream has not issued yet, so the
             // numbering restarted (for example after an upgrade from a release that did not
@@ -6788,13 +6910,7 @@ impl WanReplicationStream {
         let Some(p) = st.peers.get_mut(peer_region) else {
             return Ok(());
         };
-        p.peer_caps_probed = true;
-        if (peer_caps & WAN_CAP_EXTENDED_TENANTS) != 0 {
-            p.peer_supports_extended_tenants = true;
-            if p.held.extended_count > 0 {
-                p.force_held_eval = true;
-            }
-        }
+        p.update_peer_caps(peer_caps);
         let next_seq = probe_batch_seq
             .max(ack.high_water_seq)
             .saturating_add(1);
@@ -6880,6 +6996,39 @@ impl WanReplicationStream {
         {
             p.last_error = Some(err.to_string());
         }
+    }
+
+    /// Record a live TCP/TLS transport failure and reset peer capability discovery so a peer
+    /// that restarted on an older release (e.g. v1.12.0 rollback) is never sent extended-tenant
+    /// batches before re-advertising `WAN_CAP_EXTENDED_TENANTS`.
+    fn record_peer_transport_error(&self, peer_region: &RegionId, err: &str) {
+        if let Ok(mut st) = self.state.lock()
+            && let Some(p) = st.peers.get_mut(peer_region)
+        {
+            p.last_error = Some(err.to_string());
+            p.peer_supports_extended_tenants = false;
+            p.peer_caps_probed = false;
+        }
+    }
+
+    /// Record a rejected `BatchAck` from `peer_region` and sync advertised peer capabilities.
+    /// Returns `true` when `peer_supports_extended_tenants` was downgraded from `true` to
+    /// `false` so the caller can immediately revalidate the head batch for v1.12.0 compatibility.
+    fn record_peer_nack_with_caps(
+        &self,
+        peer_region: &RegionId,
+        peer_caps: u64,
+        err: &str,
+    ) -> Result<bool> {
+        let mut st = self
+            .state
+            .lock()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        let Some(p) = st.peers.get_mut(peer_region) else {
+            return Ok(false);
+        };
+        p.last_error = Some(err.to_string());
+        Ok(p.update_peer_caps(peer_caps))
     }
 
     /// Verify, deduplicate, residency-check, conflict-resolve, and apply one inbound `TWAN01`
@@ -7009,6 +7158,7 @@ impl WanReplicationStream {
         let mut staged_stats = st.conflict_stats.clone();
 
         let mut spans_to_ingest: Vec<Span> = Vec::new();
+        let mut span_wan_tenants: Vec<String> = Vec::new();
         let mut applied_records = 0u64;
         let mut conflicts_resolved = 0u64;
         let mut violations_blocked = 0u64;
@@ -7122,17 +7272,8 @@ impl WanReplicationStream {
                         }
                         Ok(None) => {
                             // Extended-tenant record (custom OIDC column only or `user_id` fallback).
-                            let aux_match = match extract_aux_oidc_tenant(span, oidc_col.as_deref())
-                            {
-                                Ok(Some(ref at)) if at == &rec_tenant => true,
-                                Ok(None)
-                                    if !span.user_id.trim().is_empty()
-                                        && validate_tenant_id(&span.user_id).ok().as_deref()
-                                            == Some(rec_tenant.as_str()) =>
-                                {
-                                    true
-                                }
-                                Ok(_) => false,
+                            let rx_aux = match extract_aux_oidc_tenant(span, oidc_col.as_deref()) {
+                                Ok(opt) => opt,
                                 Err(e) => {
                                     let reason = format!("geo_residency_violation: {e}");
                                     self.registry.record_violation_inner(
@@ -7155,7 +7296,42 @@ impl WanReplicationStream {
                                     continue;
                                 }
                             };
-                            if !aux_match {
+                            if let Some(ref at) = rx_aux
+                                && at != &rec_tenant
+                                && (self.registry.check_explicit_policy_denial(
+                                    at,
+                                    &header.source_region,
+                                    &self.local_region,
+                                    transport_is_tls,
+                                ) || self
+                                    .registry
+                                    .check_explicit_write_denial(at, &self.local_region))
+                            {
+                                self.registry.record_violation_inner(
+                                    GeoOperation::Replicate,
+                                    at,
+                                    Some(header.source_region.clone()),
+                                    &self.local_region,
+                                    "inbound_oidc_tenant_denied",
+                                    "inbound SpanUpsert auxiliary OIDC tenant denied by residency policy",
+                                    false,
+                                );
+                                violations_blocked += 1;
+                                any_violation_audit = true;
+                                continue;
+                            }
+                            let rx_col_match = rx_aux.as_deref() == Some(rec_tenant.as_str());
+                            let user_id_match = !span.user_id.trim().is_empty()
+                                && validate_tenant_id(&span.user_id).ok().as_deref()
+                                    == Some(rec_tenant.as_str());
+                            let wire_col_match =
+                                wire_declared_custom_oidc_col(span).is_some_and(|col| {
+                                    matches!(
+                                        extract_aux_oidc_tenant(span, Some(col)),
+                                        Ok(Some(ref wt)) if wt == &rec_tenant
+                                    )
+                                });
+                            if !rx_col_match && !user_id_match && !wire_col_match {
                                 let reason = format!(
                                     "geo_residency_violation: inbound SpanUpsert missing tenant scope for WAL record tenant '{}'",
                                     rec_tenant
@@ -7312,6 +7488,7 @@ impl WanReplicationStream {
                             rec,
                         )? {
                             spans_to_ingest.push(sp);
+                            span_wan_tenants.push(rec_tenant.clone());
                             applied_records += 1;
                         }
                     }
@@ -7357,7 +7534,8 @@ impl WanReplicationStream {
         //    A peer's records are never queued for WAN shipping again (no echo back to the peer).
         if !spans_to_ingest.is_empty() {
             let _no_feed = WanFeedSuppressGuard::new();
-            self.db.ingest_spans_lww(spans_to_ingest)?;
+            self.db
+                .ingest_spans_lww_with_wan_tenants(spans_to_ingest, &span_wan_tenants)?;
         }
 
         // 6. Atomically advance and persist `TWNC01` per-peer checkpoint & HLC watermark!
@@ -7673,6 +7851,7 @@ fn resolve_and_prepare_span_staged(
     match &rec.op {
         WanRecordOp::SpanUpsert { span } => {
             let mut sp = (**span).clone();
+            sp.attributes.remove(ATTR_GEO_TENANT_COL);
             apply_geo_attrs_to_span(&mut sp, &rec.stamp);
             sp.attributes.insert(
                 "_version".into(),
@@ -8620,12 +8799,13 @@ fn sync_peer_inner(
                     }
                 }
                 Err(e) => {
-                    stream.record_peer_send_error(peer_region, &e.to_string());
+                    stream.record_peer_transport_error(peer_region, &e.to_string());
                     return Err(e);
                 }
             }
         }
 
+        let mut retries_after_downgrade = 0u8;
         while let Some(batch) = stream.revalidate_pending_head(peer_region, is_tls)? {
             if route.partitioned.load(AtomicOrdering::Acquire) {
                 let msg = format!("WAN link to '{peer_region}' partitioned mid-sync");
@@ -8638,9 +8818,15 @@ fn sync_peer_inner(
                         let err_msg = ack
                             .error
                             .unwrap_or_else(|| "remote peer rejected WAN batch".into());
-                        stream.record_peer_send_error(peer_region, &err_msg);
+                        let downgraded =
+                            stream.record_peer_nack_with_caps(peer_region, peer_caps, &err_msg)?;
+                        if downgraded && retries_after_downgrade == 0 {
+                            retries_after_downgrade += 1;
+                            continue;
+                        }
                         return Err(DbError::PermissionDenied(err_msg));
                     }
+                    retries_after_downgrade = 0;
                     stream.ack_pending_batch_with_caps(
                         peer_region,
                         batch.batch_seq,
@@ -8658,7 +8844,7 @@ fn sync_peer_inner(
                     }
                 }
                 Err(e) => {
-                    stream.record_peer_send_error(peer_region, &e.to_string());
+                    stream.record_peer_transport_error(peer_region, &e.to_string());
                     return Err(e);
                 }
             }

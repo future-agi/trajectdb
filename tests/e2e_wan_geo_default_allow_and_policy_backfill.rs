@@ -6,16 +6,17 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{Read, Write};
-use std::net::TcpStream;
+use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use trajectdb::cluster::geo_replication::{
     GeoResidencyPolicy, GeoResidencyRegistry, LwwStamp, RegionId, RegionVectorClock,
     WanAuthConfig, WanBatchAck, WanCheckpointStore, WanCompression, WanFrameMeta, WanFrameType,
     WanRecordOp, WanReplicationMesh, WanReplicationStream, WanStreamConfig, WanWalRecord,
-    decode_wan_frame, encode_wan_frame,
+    decode_wan_frame, encode_wan_frame, read_wan_frame_from_stream,
 };
 use trajectdb::cluster::wan_outbound_log::WanOutboundLog;
 use trajectdb::codec::json::{self, JsonValue};
@@ -1853,6 +1854,592 @@ fn wan_geo_sender_oidc_enable_does_not_strip_queued_registered_tenant() {
 }
 
 #[test]
+fn wan_geo_one_region_rollback_to_v112_downgrades_caps_without_wedging() {
+    let dir = TempDirGuard::new("a5_one_region_rollback_v112");
+    let us = RegionId::new("us-east-1").unwrap();
+    let eu = RegionId::new("eu-west-1").unwrap();
+
+    let oidc_custom = OidcConfig {
+        issuer: "https://idp.example.com".into(),
+        audience: "trajectdb".into(),
+        allowed_algs: vec!["RS256".into()],
+        clock_skew_secs: 60,
+        jwks: Vec::new(),
+        hs256_secret: None,
+        role_claim: "role".into(),
+        tenant_claim: "tenant_id".into(),
+        tenant_rls_column: "customer_org".into(),
+        default_role: "reader".into(),
+        admin_roles: Vec::new(),
+        write_roles: Vec::new(),
+        jwks_uri: Some("https://idp.example.com/.well-known/jwks.json".into()),
+    };
+    let mut oidc_user_id = oidc_custom.clone();
+    oidc_user_id.tenant_rls_column = "user_id".into();
+
+    let mut cfg_us = DbConfig::new(dir.0.join("us_db")).with_region_id("us-east-1");
+    cfg_us.oidc_config = Some(oidc_custom);
+    let db_us = Arc::new(TrajectDb::open(cfg_us).unwrap());
+
+    // Head EU receiver backing the mock peer server when `rolled_back_to_v112 == false`.
+    let db_eu_head = Arc::new(
+        TrajectDb::open(DbConfig::new(dir.0.join("eu_db")).with_region_id("eu-west-1")).unwrap(),
+    );
+    let reg_eu_head = Arc::new(GeoResidencyRegistry::new());
+    reg_eu_head.set_default_deny_unregistered(false).unwrap();
+    let stream_eu_head = Arc::new(
+        WanReplicationStream::new(
+            Arc::clone(&db_eu_head),
+            Arc::clone(&reg_eu_head),
+            WanStreamConfig::new(eu.clone()),
+        )
+        .unwrap(),
+    );
+
+    let rolled_back_to_v112 = Arc::new(AtomicBool::new(false));
+    let stop_srv = Arc::new(AtomicBool::new(false));
+    let v112_nacks = Arc::new(AtomicUsize::new(0));
+    let v112_accepted_names: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock peer");
+    listener.set_nonblocking(true).unwrap();
+    let peer_addr = listener.local_addr().unwrap();
+
+    let srv_rb = Arc::clone(&rolled_back_to_v112);
+    let srv_stop = Arc::clone(&stop_srv);
+    let srv_nacks = Arc::clone(&v112_nacks);
+    let srv_names = Arc::clone(&v112_accepted_names);
+    let srv_head = Arc::clone(&stream_eu_head);
+    let srv_eu = eu.clone();
+    let srv_handle = std::thread::spawn(move || {
+        let mut v112_hwm = 0u64;
+        while !srv_stop.load(Ordering::Acquire) {
+            match listener.accept() {
+                Ok((mut tcp, _)) => {
+                    let _ = tcp.set_nonblocking(false);
+                    let _ = tcp.set_read_timeout(Some(Duration::from_secs(2)));
+                    let _ = tcp.set_write_timeout(Some(Duration::from_secs(2)));
+                    let Ok((hdr, raw_payload)) = read_wan_frame_from_stream(&mut tcp, None, false)
+                    else {
+                        continue;
+                    };
+                    let (ack, advertise_caps) = if srv_rb.load(Ordering::Acquire) {
+                        // Strict v1.12.0 receiver behavior: reject any batch containing a span
+                        // without a matching standard tenant attribute, and omit `wan_caps`.
+                        let text = std::str::from_utf8(&raw_payload).unwrap();
+                        let val = json::parse(text).unwrap();
+                        let recs: Vec<WanWalRecord> = val
+                            .get("records")
+                            .and_then(|v| v.as_array())
+                            .unwrap()
+                            .iter()
+                            .map(|item| WanWalRecord::from_json(item).unwrap())
+                            .collect();
+                        let mut err_reason: Option<String> = None;
+                        let mut batch_names = Vec::new();
+                        for rec in &recs {
+                            if let WanRecordOp::SpanUpsert { span } = &rec.op {
+                                match v112_extract_canonical_span_tenant(span) {
+                                    Ok(t) if t == rec.tenant_id => {
+                                        batch_names.push(span.name.clone());
+                                    }
+                                    Ok(t) => {
+                                        err_reason = Some(format!(
+                                            "geo_residency_violation: span tenant '{t}' != '{}'",
+                                            rec.tenant_id
+                                        ));
+                                        break;
+                                    }
+                                    Err(e) => {
+                                        err_reason = Some(format!("geo_residency_violation: {e}"));
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(reason) = err_reason {
+                            srv_nacks.fetch_add(1, Ordering::Relaxed);
+                            (
+                                WanBatchAck {
+                                    accepted: false,
+                                    duplicate: false,
+                                    batch_seq: hdr.batch_seq,
+                                    applied_records: 0,
+                                    conflicts_resolved: 0,
+                                    violations_blocked: 1,
+                                    high_water_seq: 0,
+                                    ack_timestamp_ns: now_unix_nanos(),
+                                    error: Some(reason),
+                                },
+                                false,
+                            )
+                        } else {
+                            v112_hwm = v112_hwm.max(hdr.batch_seq);
+                            srv_names.lock().unwrap().extend(batch_names);
+                            (
+                                WanBatchAck {
+                                    accepted: true,
+                                    duplicate: false,
+                                    batch_seq: hdr.batch_seq,
+                                    applied_records: recs.len() as u64,
+                                    conflicts_resolved: 0,
+                                    violations_blocked: 0,
+                                    high_water_seq: v112_hwm,
+                                    ack_timestamp_ns: now_unix_nanos(),
+                                    error: None,
+                                },
+                                false,
+                            )
+                        }
+                    } else {
+                        let ack = srv_head
+                            .apply_decoded_batch(&hdr, &raw_payload, false)
+                            .unwrap_or_else(|e| WanBatchAck {
+                                accepted: false,
+                                duplicate: false,
+                                batch_seq: hdr.batch_seq,
+                                applied_records: 0,
+                                conflicts_resolved: 0,
+                                violations_blocked: 1,
+                                high_water_seq: 0,
+                                ack_timestamp_ns: now_unix_nanos(),
+                                error: Some(e.to_string()),
+                            });
+                        (ack, true)
+                    };
+
+                    let ack_meta = WanFrameMeta {
+                        msg_type: WanFrameType::BatchAck,
+                        source_region: srv_eu.clone(),
+                        target_region: hdr.source_region.clone(),
+                        batch_seq: hdr.batch_seq,
+                        min_lsn: hdr.min_lsn,
+                        max_lsn: hdr.max_lsn,
+                        timestamp_ns: now_unix_nanos(),
+                    };
+                    let mut ack_json = ack.to_json();
+                    if advertise_caps
+                        && let JsonValue::Object(ref mut m) = ack_json
+                    {
+                        m.insert("wan_caps".into(), JsonValue::Int(1));
+                    }
+                    let ack_bytes = ack_json.to_canonical_string().into_bytes();
+                    let (wire, _, _) = encode_wan_frame(
+                        &ack_meta,
+                        &ack_bytes,
+                        WanCompression::None,
+                        None,
+                    )
+                    .unwrap();
+                    let _ = tcp.write_all(&wire);
+                    let _ = tcp.flush();
+                }
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let mesh_us = Arc::new(
+        WanReplicationMesh::start(
+            "127.0.0.1:0",
+            Arc::clone(&db_us),
+            Arc::new(GeoResidencyRegistry::new()),
+            WanStreamConfig::new(us.clone())
+                .with_compression(WanCompression::Lz4)
+                .with_checkpoint(dir.0.join("us.twnc"), None)
+                .with_outbound_log_dir(dir.0.join("us_out")),
+            WanAuthConfig::default(),
+        )
+        .unwrap(),
+    );
+    mesh_us
+        .add_peer(eu.clone(), peer_addr.to_string(), WanAuthConfig::default())
+        .unwrap();
+    db_us.attach_wan_mesh(Arc::clone(&mesh_us)).unwrap();
+
+    // Phase 1: EU is on head and advertises `wan_caps`. US learns extended-tenant support and
+    // ships both a standard-tenant span and a tenantless span.
+    db_us
+        .ingest_spans(vec![
+            make_span(Some("std-co"), "head_std_0", 1),
+            make_span(None, "head_tenantless_0", 2),
+        ])
+        .unwrap();
+    mesh_us.sync_peer(&eu).expect("initial head sync succeeds");
+    assert_eq!(
+        db_eu_head
+            .query("SELECT COUNT(*) FROM spans")
+            .unwrap()
+            .rows[0][0]
+            .as_i64(),
+        Some(2),
+        "head EU must receive both standard and tenantless spans"
+    );
+
+    // Phase 2a: EU rolls back to v1.12.0 while US stays running!
+    rolled_back_to_v112.store(true, Ordering::Release);
+    let mut rb_custom = make_span(None, "rb_custom_only", 3);
+    rb_custom
+        .attributes
+        .insert("customer_org".into(), JsonValue::String("acme-custom".into()));
+    db_us
+        .ingest_spans(vec![
+            make_span(None, "rb_tenantless", 4),
+            rb_custom,
+            make_span(Some("std-co"), "rb_std_1", 5),
+        ])
+        .unwrap();
+    // US must downgrade capabilities on the v1.12.0 NACK, defer extended records to `p.held`,
+    // and immediately resend the v1.12.0-compatible batch without wedging!
+    mesh_us
+        .sync_peer(&eu)
+        .expect("sync_peer must recover from one-region rollback without wedging");
+    assert_eq!(
+        *v112_accepted_names.lock().unwrap(),
+        vec!["rb_std_1".to_string()],
+        "v1.12.0 receiver must accept rb_std_1 and never store extended spans"
+    );
+    let (held_after_2a, _, _) = mesh_us.stream().held_store_stats(&eu).unwrap().unwrap();
+    assert_eq!(
+        held_after_2a, 2,
+        "rb_tenantless and rb_custom_only must be deferred in held store"
+    );
+
+    // Phase 2b: Subsequent batches (including a user_id-only span) MUST NOT even trigger a NACK!
+    let nacks_before_2b = v112_nacks.load(Ordering::Relaxed);
+    db_us.configure_oidc(oidc_user_id).unwrap();
+    let mut rb_user = make_span(None, "rb_user_only", 6);
+    rb_user.user_id = "alice".into();
+    db_us
+        .ingest_spans(vec![
+            rb_user,
+            make_span(None, "rb_tenantless_2", 7),
+            make_span(Some("std-co"), "rb_std_2", 8),
+        ])
+        .unwrap();
+    mesh_us
+        .sync_peer(&eu)
+        .expect("subsequent sync after rollback must succeed cleanly");
+    assert_eq!(
+        v112_nacks.load(Ordering::Relaxed),
+        nacks_before_2b,
+        "after capability downgrade, sender must stop emitting extended records to v1.12.0 peer"
+    );
+    assert_eq!(
+        *v112_accepted_names.lock().unwrap(),
+        vec!["rb_std_1".to_string(), "rb_std_2".to_string()]
+    );
+    let (held_after_2b, _, _) = mesh_us.stream().held_store_stats(&eu).unwrap().unwrap();
+    assert_eq!(held_after_2b, 4);
+
+    // Phase 3: EU upgrades back to head; next sync re-discovers `wan_caps` and backfills all 4
+    // previously deferred extended spans!
+    rolled_back_to_v112.store(false, Ordering::Release);
+    db_us
+        .ingest_spans(vec![make_span(Some("std-co"), "rf_std_3", 9)])
+        .unwrap();
+    mesh_us
+        .sync_peer(&eu)
+        .expect("sync after EU rolls forward to head must backfill deferred extended records");
+    let head_names: Vec<String> = db_eu_head
+        .query("SELECT name FROM spans ORDER BY name")
+        .unwrap()
+        .rows
+        .into_iter()
+        .map(|r| r[0].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(
+        head_names,
+        vec![
+            "head_std_0",
+            "head_tenantless_0",
+            "rb_custom_only",
+            "rb_tenantless",
+            "rb_tenantless_2",
+            "rb_user_only",
+            "rf_std_3",
+        ]
+    );
+    let (held_final, _, _) = mesh_us.stream().held_store_stats(&eu).unwrap().unwrap();
+    assert_eq!(held_final, 0);
+
+    stop_srv.store(true, Ordering::Release);
+    let _ = TcpStream::connect_timeout(&peer_addr, Duration::from_millis(50));
+    let _ = srv_handle.join();
+    mesh_us.shutdown();
+}
+
+#[test]
+fn wan_geo_single_region_custom_oidc_column_delivers_without_silent_drop() {
+    let dir = TempDirGuard::new("b1_single_region_oidc_col");
+    let us = RegionId::new("us-east-1").unwrap();
+    let eu = RegionId::new("eu-west-1").unwrap();
+
+    let make_oidc = |col: &str| OidcConfig {
+        issuer: "https://idp.example.com".into(),
+        audience: "trajectdb".into(),
+        allowed_algs: vec!["RS256".into()],
+        clock_skew_secs: 60,
+        jwks: Vec::new(),
+        hs256_secret: None,
+        role_claim: "role".into(),
+        tenant_claim: "tenant_id".into(),
+        tenant_rls_column: col.into(),
+        default_role: "reader".into(),
+        admin_roles: Vec::new(),
+        write_roles: Vec::new(),
+        jwks_uri: Some("https://idp.example.com/.well-known/jwks.json".into()),
+    };
+
+    // Part 1: Sender has `--oidc-tenant-column customer_org`, receiver has NO OIDC column.
+    // Both regions enforce `default_deny = true` + `active_active("acme-eu", US, [EU])`.
+    {
+        let mut cfg_a = DbConfig::new(dir.0.join("us_db_1")).with_region_id("us-east-1");
+        cfg_a.oidc_config = Some(make_oidc("customer_org"));
+        let db_a = Arc::new(TrajectDb::open(cfg_a).unwrap());
+        let db_b = Arc::new(
+            TrajectDb::open(DbConfig::new(dir.0.join("eu_db_1")).with_region_id("eu-west-1"))
+                .unwrap(),
+        );
+
+        let policy =
+            GeoResidencyPolicy::active_active("acme-eu", us.clone(), vec![eu.clone()]).unwrap();
+        db_a.set_geo_residency_policy(policy.clone()).unwrap();
+        db_b.set_geo_residency_policy(policy).unwrap();
+        db_a.set_geo_default_deny_unregistered(true).unwrap();
+        db_b.set_geo_default_deny_unregistered(true).unwrap();
+
+        let mesh_a = Arc::new(
+            WanReplicationMesh::start(
+                "127.0.0.1:0",
+                Arc::clone(&db_a),
+                Arc::new(GeoResidencyRegistry::new()),
+                WanStreamConfig::new(us.clone()).with_compression(WanCompression::Lz4),
+                WanAuthConfig::default(),
+            )
+            .unwrap(),
+        );
+        let mesh_b = Arc::new(
+            WanReplicationMesh::start(
+                "127.0.0.1:0",
+                Arc::clone(&db_b),
+                Arc::new(GeoResidencyRegistry::new()),
+                WanStreamConfig::new(eu.clone()).with_compression(WanCompression::Lz4),
+                WanAuthConfig::default(),
+            )
+            .unwrap(),
+        );
+        mesh_a
+            .add_peer(
+                eu.clone(),
+                mesh_b.local_addr().unwrap().to_string(),
+                WanAuthConfig::default(),
+            )
+            .unwrap();
+        db_a.attach_wan_mesh(Arc::clone(&mesh_a)).unwrap();
+        db_b.attach_wan_mesh(Arc::clone(&mesh_b)).unwrap();
+
+        let mut bg_a = mesh_a
+            .spawn_background_replicator(Duration::from_millis(20))
+            .unwrap();
+
+        let mut custom_only = make_span(None, "custom_only_to_no_oidc", 1);
+        let trace_id = custom_only.trace_id;
+        custom_only
+            .attributes
+            .insert("customer_org".into(), JsonValue::String("acme-eu".into()));
+        db_a.ingest_spans(vec![custom_only]).unwrap();
+
+        wait_until(
+            Duration::from_secs(5),
+            "custom-OIDC-only span arrives on non-OIDC receiver without silent drop",
+            || {
+                db_b.query("SELECT COUNT(*) FROM spans WHERE name = 'custom_only_to_no_oidc'")
+                    .ok()
+                    .and_then(|r| r.rows.first().and_then(|row| row[0].as_i64()))
+                    == Some(1)
+            },
+        );
+        assert_eq!(
+            mesh_b.stream().inbound_records_quarantined(),
+            0,
+            "allowed custom-only span must not be quarantined"
+        );
+        let stored = db_b.get_trace_spans(&trace_id).unwrap();
+        assert_eq!(stored.len(), 1);
+        assert!(
+            !stored[0].attributes.contains_key("_geo_tenant_col"),
+            "internal wire column metadata must be stripped before storage"
+        );
+
+        bg_a.stop();
+        mesh_a.shutdown();
+        mesh_b.shutdown();
+    }
+
+    // Part 2: Sender has `customer_org`, receiver has a DIFFERENT column `org_unit`.
+    // Allowed custom-only and user_id-only spans arrive, while a span carrying a STRICT-pinned
+    // value in the receiver's own `org_unit` column is still blocked fail-closed!
+    {
+        let mut cfg_c = DbConfig::new(dir.0.join("us_db_2")).with_region_id("us-east-1");
+        cfg_c.oidc_config = Some(make_oidc("customer_org"));
+        let mut cfg_d = DbConfig::new(dir.0.join("eu_db_2")).with_region_id("eu-west-1");
+        cfg_d.oidc_config = Some(make_oidc("org_unit"));
+        let db_c = Arc::new(TrajectDb::open(cfg_c).unwrap());
+        let db_d = Arc::new(TrajectDb::open(cfg_d).unwrap());
+
+        let aa =
+            GeoResidencyPolicy::active_active("acme-eu", us.clone(), vec![eu.clone()]).unwrap();
+        let strict =
+            GeoResidencyPolicy::strict_pinned("eu-secret", us.clone(), vec![us.clone()]).unwrap();
+        db_c.set_geo_residency_policy(aa.clone()).unwrap();
+        db_d.set_geo_residency_policy(aa).unwrap();
+        db_c.set_geo_residency_policy(strict.clone()).unwrap();
+        db_d.set_geo_residency_policy(strict).unwrap();
+
+        let mesh_c = Arc::new(
+            WanReplicationMesh::start(
+                "127.0.0.1:0",
+                Arc::clone(&db_c),
+                Arc::new(GeoResidencyRegistry::new()),
+                WanStreamConfig::new(us.clone()).with_compression(WanCompression::Lz4),
+                WanAuthConfig::default(),
+            )
+            .unwrap(),
+        );
+        let mesh_d = Arc::new(
+            WanReplicationMesh::start(
+                "127.0.0.1:0",
+                Arc::clone(&db_d),
+                Arc::new(GeoResidencyRegistry::new()),
+                WanStreamConfig::new(eu.clone()).with_compression(WanCompression::Lz4),
+                WanAuthConfig::default(),
+            )
+            .unwrap(),
+        );
+        mesh_c
+            .add_peer(
+                eu.clone(),
+                mesh_d.local_addr().unwrap().to_string(),
+                WanAuthConfig::default(),
+            )
+            .unwrap();
+        db_c.attach_wan_mesh(Arc::clone(&mesh_c)).unwrap();
+        db_d.attach_wan_mesh(Arc::clone(&mesh_d)).unwrap();
+
+        let mut bg_c = mesh_c
+            .spawn_background_replicator(Duration::from_millis(20))
+            .unwrap();
+
+        let mut allowed_custom = make_span(None, "custom_only_to_diff_oidc", 1);
+        allowed_custom
+            .attributes
+            .insert("customer_org".into(), JsonValue::String("acme-eu".into()));
+        let mut blocked_rx_oidc = make_span(None, "blocked_by_rx_oidc", 2);
+        blocked_rx_oidc
+            .attributes
+            .insert("customer_org".into(), JsonValue::String("acme-eu".into()));
+        blocked_rx_oidc
+            .attributes
+            .insert("org_unit".into(), JsonValue::String("eu-secret".into()));
+        let control = make_span(Some("acme-eu"), "control_after_diff_oidc", 3);
+        db_c.ingest_spans(vec![allowed_custom, blocked_rx_oidc, control])
+            .unwrap();
+
+        wait_until(
+            Duration::from_secs(5),
+            "allowed custom-only and control spans arrive on differently-configured OIDC receiver",
+            || {
+                let custom_ok = db_d
+                    .query("SELECT COUNT(*) FROM spans WHERE name = 'custom_only_to_diff_oidc'")
+                    .ok()
+                    .and_then(|r| r.rows.first().and_then(|row| row[0].as_i64()))
+                    == Some(1);
+                let control_ok = db_d
+                    .query("SELECT COUNT(*) FROM spans WHERE name = 'control_after_diff_oidc'")
+                    .ok()
+                    .and_then(|r| r.rows.first().and_then(|row| row[0].as_i64()))
+                    == Some(1);
+                custom_ok && control_ok
+            },
+        );
+        assert_eq!(
+            db_d.query("SELECT COUNT(*) FROM spans WHERE name = 'custom_only_to_diff_oidc'")
+                .unwrap()
+                .rows[0][0]
+                .as_i64(),
+            Some(1),
+            "custom-only span must arrive even when receiver configures a different OIDC column"
+        );
+        assert_eq!(
+            db_d.query("SELECT COUNT(*) FROM spans WHERE name = 'blocked_by_rx_oidc'")
+                .unwrap()
+                .rows[0][0]
+                .as_i64(),
+            Some(0),
+            "receiver's own STRICT OIDC column policy must still block eu-secret"
+        );
+
+        // Also verify a user_id-only span carrying an unrelated non-denied `org_unit` attribute
+        // is accepted rather than silently dropped by the receiver's `org_unit` column.
+        let mut uid_span = make_span(None, "user_id_with_unrelated_rx_col", 4);
+        uid_span.user_id = "acme-eu".into();
+        uid_span
+            .attributes
+            .insert("org_unit".into(), JsonValue::String("harmless-tag".into()));
+        let now_ns = now_unix_nanos();
+        let uid_rec = WanWalRecord {
+            lsn: 99,
+            tenant_id: "acme-eu".into(),
+            stamp: LwwStamp {
+                hlc_ts_ns: now_ns,
+                hlc_logical: 0,
+                region_id: us.clone(),
+                lsn: 99,
+                is_deleted: false,
+            },
+            vector_clock: RegionVectorClock::new(),
+            op: WanRecordOp::SpanUpsert {
+                span: Box::new(uid_span),
+            },
+        };
+        let meta = WanFrameMeta {
+            msg_type: WanFrameType::WalBatch,
+            source_region: us,
+            target_region: eu,
+            batch_seq: 999,
+            min_lsn: 99,
+            max_lsn: 99,
+            timestamp_ns: now_ns,
+        };
+        let (wire, _, _) = encode_wan_frame(
+            &meta,
+            &encode_batch_records(&[uid_rec]),
+            WanCompression::None,
+            None,
+        )
+        .unwrap();
+        let ack = mesh_d.stream().apply_incoming_frame(&wire, true).unwrap();
+        assert!(ack.accepted);
+        assert_eq!(ack.applied_records, 1);
+        assert_eq!(
+            db_d.query("SELECT COUNT(*) FROM spans WHERE name = 'user_id_with_unrelated_rx_col'")
+                .unwrap()
+                .rows[0][0]
+                .as_i64(),
+            Some(1)
+        );
+
+        bg_c.stop();
+        mesh_c.shutdown();
+        mesh_d.shutdown();
+    }
+}
+
+#[test]
 fn wan_geo_full_held_store_does_not_overflow_twnc01_or_block_inbound_and_other_peers() {
     let dir = TempDirGuard::new("b3_full_held_no_wedge");
     let us = RegionId::new("us-east-1").unwrap();
@@ -1872,41 +2459,78 @@ fn wan_geo_full_held_store_does_not_overflow_twnc01_or_block_inbound_and_other_p
     .unwrap();
     reg.set_default_deny_unregistered(false).unwrap();
 
+    // Enforce a strict 4 KiB TWNC01 ceiling through the real `seal_state_file` production path
+    // while retaining 2,048 held records per peer (4,096 total held entries across 2 peers, which
+    // would exceed both 4 KiB and 16 KiB if stored inside TWNC01).
+    let ckpt_cap: usize = 4096;
+    let held_cap: usize = 2048;
+    let flood_total: u64 = 2560;
     let stream = WanReplicationStream::new(
         Arc::clone(&db),
         Arc::clone(&reg),
         WanStreamConfig::new(us.clone())
             .with_checkpoint(&ckpt, None)
             .with_outbound_log_dir(&log_dir)
-            .with_max_held_records(16)
-            .with_max_held_bytes(8192),
+            .with_max_checkpoint_bytes(ckpt_cap)
+            .with_max_held_records(held_cap)
+            .with_max_held_bytes(4 * 1024 * 1024),
     )
     .unwrap();
     stream.register_peer(eu.clone()).unwrap();
     stream.register_peer(ap.clone()).unwrap();
 
-    let unreg_flood: Vec<Span> = (0..64u64)
+    let unreg_flood: Vec<Span> = (0..flood_total)
         .map(|i| make_span(Some("unreg-flood"), &format!("uf_{i}"), i))
         .collect();
     stream.enqueue_local_spans(&unreg_flood).unwrap();
     reg.set_default_deny_unregistered(true).unwrap();
 
-    // Fill both peers' held stores past cap.
+    // Fill both peers' held stores past `held_cap` (each peer retains 2,048 records and drops 512).
     assert_eq!(stream.enqueue_batches_for_peer(&eu, true).unwrap(), 0);
     assert_eq!(stream.enqueue_batches_for_peer(&ap, true).unwrap(), 0);
+    let (eu_retained, eu_overflow, _) = stream.held_store_stats(&eu).unwrap().unwrap();
+    let (ap_retained, ap_overflow, _) = stream.held_store_stats(&ap).unwrap().unwrap();
+    assert_eq!(eu_retained, held_cap);
+    assert_eq!(ap_retained, held_cap);
+    assert_eq!(eu_overflow, flood_total - held_cap as u64);
+    assert_eq!(ap_overflow, flood_total - held_cap as u64);
+
+    // Each peer's decoupled TWLH01 spill file is far larger than the 4 KiB TWNC01 cap, yet
+    // TWNC01 itself stays tiny (< 2 KiB) and never hits `PayloadTooLarge`.
+    let eu_held_size = fs::metadata(dir.0.join("wan.twnc.held.eu-west-1.twlh"))
+        .expect("eu TWLH01 file")
+        .len();
+    let ap_held_size = fs::metadata(dir.0.join("wan.twnc.held.ap-south-1.twlh"))
+        .expect("ap TWLH01 file")
+        .len();
     assert!(
-        fs::metadata(&ckpt).unwrap().len() < 16 * 1024,
-        "TWNC01 must stay tiny even when per-peer holdback stores are full"
+        eu_held_size > ckpt_cap as u64 && ap_held_size > ckpt_cap as u64,
+        "decoupled TWLH01 files must hold far more than the 4 KiB TWNC01 cap (eu={eu_held_size}, ap={ap_held_size})"
+    );
+    let ckpt_size = fs::metadata(&ckpt).unwrap().len();
+    assert!(
+        ckpt_size < 2048,
+        "TWNC01 must stay well under the 4 KiB cap even with 4,096 held records across 2 peers (got {ckpt_size} bytes)"
     );
 
-    // Outbound registered traffic must still enqueue and ship on both peers.
+    // Outbound registered traffic must still enqueue, ship, and ACK cleanly on BOTH peers.
     stream
-        .enqueue_local_spans(&[make_span(Some("reg-co"), "reg_ok", 100)])
+        .enqueue_local_spans(&[make_span(Some("reg-co"), "reg_ok", 10_000)])
         .unwrap();
     assert_eq!(stream.enqueue_batches_for_peer(&eu, true).unwrap(), 1);
     assert_eq!(stream.enqueue_batches_for_peer(&ap, true).unwrap(), 1);
+    let b_eu = stream.peek_pending_batch(&eu).unwrap().expect("eu batch");
+    let b_ap = stream.peek_pending_batch(&ap).unwrap().expect("ap batch");
+    assert_eq!(b_eu.record_count, 1);
+    assert_eq!(b_ap.record_count, 1);
+    stream
+        .ack_pending_batch(&eu, b_eu.batch_seq, &ok_ack(b_eu.batch_seq, 1))
+        .unwrap();
+    stream
+        .ack_pending_batch(&ap, b_ap.batch_seq, &ok_ack(b_ap.batch_seq, 1))
+        .unwrap();
 
-    // Inbound apply must still succeed and return an accepted ACK.
+    // Inbound apply must still succeed and persist TWNC01 cleanly within the 4 KiB cap.
     let now_ns = now_unix_nanos();
     let inbound_rec = WanWalRecord {
         lsn: 1,
@@ -1920,7 +2544,7 @@ fn wan_geo_full_held_store_does_not_overflow_twnc01_or_block_inbound_and_other_p
         },
         vector_clock: RegionVectorClock::new(),
         op: WanRecordOp::SpanUpsert {
-            span: Box::new(make_span(Some("reg-co"), "inbound_ok", 101)),
+            span: Box::new(make_span(Some("reg-co"), "inbound_ok", 10_001)),
         },
     };
     let meta = WanFrameMeta {
@@ -1942,4 +2566,8 @@ fn wan_geo_full_held_store_does_not_overflow_twnc01_or_block_inbound_and_other_p
     let ack = stream.apply_incoming_frame(&wire, true).unwrap();
     assert!(ack.accepted);
     assert_eq!(ack.applied_records, 1);
+
+    // Reopen TWNC01 under the same 4 KiB cap to prove durability without overflow.
+    let reopened = WanCheckpointStore::open_with_max_bytes(&ckpt, None, ckpt_cap).unwrap();
+    assert!(reopened.outbound_cursor(&ap).is_some());
 }
