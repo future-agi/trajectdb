@@ -28,7 +28,7 @@
 //! | Level | Meaning |
 //! |-------|---------|
 //! | 1 | The apply semantics of this release. Inside a Multi-Raft entry, the checks listed for level 2 keep their earlier, permissive behaviour, except that an SQL entry whose leader stamped it with `strict_write_values` (every peer advertised that capability) gets the value checks of a direct statement: undecodable `Array`, `Tuple` and `Map` text is refused, and so is a `Vector(N)` value that does not hold `N` finite numbers. A dataset write is checked strictly at apply only when the leader marks the payload with `_tdb_raft_strict_version`. A migration record or rollback whose statement fails with a deterministic error is recorded as the entry's outcome on every replica, which keeps applying ([`LEVEL_MIGRATION_STATEMENT_ERRORS`], `TRA-15`). |
-//! | 2 | Reserved; no build defines it yet. An entry at level 2 applies the current single-node semantics for exact fractional interval multipliers and the calendar INTERVAL error ([`LEVEL_EXACT_INTERVAL_MULTIPLIER`]), NULL and nonnumeric INTERVAL counts ([`LEVEL_INTERVAL_COUNT_CHECKS`]), function-name checks in computed columns and analytics operands ([`LEVEL_ADDED_FUNCTION_CHECKS`]), the group key and aggregate argument check of an incremental materialized view body ([`LEVEL_MV_BODY_CHECKS`]), strict container text for `Array`, `Tuple` and `Map` columns ([`LEVEL_STRICT_CONTAINER_TEXT`]), the numeric index of an `IN (subquery)` set for a declared column operand in DML ([`LEVEL_IN_SUBQUERY_DECLARED_OPERAND_INDEX`]), skipping an empty regular expression match that starts where the previous match ended ([`LEVEL_REGEX_ADJACENT_EMPTY_MATCH_SKIP`]), and the `not_found` error class on a ClickHouse HTTP insert into a table that does not exist ([`LEVEL_CLICKHOUSE_INSERT_MISSING_TABLE_CLASS`]). |
+//! | 2 | Reserved; no build defines it yet. An entry at level 2 applies the current single-node semantics for exact fractional interval multipliers and the calendar INTERVAL error ([`LEVEL_EXACT_INTERVAL_MULTIPLIER`]), NULL and nonnumeric INTERVAL counts ([`LEVEL_INTERVAL_COUNT_CHECKS`]), function-name checks in computed columns and analytics operands ([`LEVEL_ADDED_FUNCTION_CHECKS`]), the group key and aggregate argument check of an incremental materialized view body ([`LEVEL_MV_BODY_CHECKS`]), strict container text for `Array`, `Tuple` and `Map` columns ([`LEVEL_STRICT_CONTAINER_TEXT`]), the numeric index of an `IN (subquery)` set for a declared column operand in DML ([`LEVEL_IN_SUBQUERY_DECLARED_OPERAND_INDEX`]), skipping an empty regular expression match that starts where the previous match ended ([`LEVEL_REGEX_ADJACENT_EMPTY_MATCH_SKIP`]), the `not_found` error class on a ClickHouse HTTP insert into a table that does not exist ([`LEVEL_CLICKHOUSE_INSERT_MISSING_TABLE_CLASS`]), and dictionary lookup errors, atomic table-backed `CREATE [OR REPLACE] DICTIONARY`, `LIFETIME(MIN a MAX b)`, `RELOAD DICTIONARY` missing-source errors, default/value coercion, `dictGetDateTime` precision coercion, and suppressing file dictionary auto-refresh during apply ([`LEVEL_DICTIONARY_LOOKUP_ERRORS`], #306). |
 //!
 //! The leader stamps the shard's recorded level. Rules for later levels:
 //!
@@ -112,6 +112,20 @@ pub const LEVEL_REGEX_ADJACENT_EMPTY_MATCH_SKIP: u32 = 2;
 /// `not_found` error class during Multi-Raft apply. A follower that lacks the table then halts
 /// before the entry instead of recording a client error and skipping the committed rows.
 pub const LEVEL_CLICKHOUSE_INSERT_MISSING_TABLE_CLASS: u32 = 2;
+
+/// First level at which Multi-Raft apply adopts the updated dictionary semantics (#306):
+/// - lookup errors from `dictGet*`, `dictHas`, `dictGetOrDefault`, and `dictGetOrNull`
+///   (unknown dictionary, unknown attribute, unparseable `FLAT` UInt64 key, or wrong key arity)
+///   instead of returning `0` / default / `NULL`, as a direct query does;
+/// - atomic pre-load of table-backed `CREATE [OR REPLACE] DICTIONARY`;
+/// - `LIFETIME(MIN a MAX b)` choosing the minimum positive value instead of the last literal;
+/// - `RELOAD DICTIONARY` returning `NotFound` when a table source is missing;
+/// - `DEFAULT` expression error propagation and type coercion on dictionary creation;
+/// - updated `Int64` and `DateTime64` row value coercion and precision-aware `dictGetDateTime`;
+/// - skipping automatic `JsonFile` dictionary refresh inside apply so replicas stay deterministic.
+///
+/// Below it, replicated apply keeps the earlier behavior for all of these.
+pub const LEVEL_DICTIONARY_LOOKUP_ERRORS: u32 = 2;
 
 /// First level at which Multi-Raft apply records a migration record or rollback whose statement
 /// or inverse fails with a deterministic error (an HTTP 5xx reply tagged `deterministic_client`)
@@ -244,6 +258,74 @@ pub fn current_apply_level() -> u32 {
 /// directly, including migration statements, always use it.
 pub fn apply_semantics_at_least(level: u32) -> bool {
     scoped_apply_level().is_none_or(|l| l >= level)
+}
+
+/// Worker-side copy of the caller's dictionary apply context, forwarded by
+/// `crate::query::morsel::run_scoped` and `run_scoped_limited` so pool workers match the caller
+/// thread's apply level and refresh suppression.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct DictWorkerApplyContext {
+    pub(crate) apply_level: Option<u32>,
+    pub(crate) in_replicated_apply: bool,
+}
+
+std::thread_local! {
+    static WORKER_DICT_APPLY_LEVEL: Cell<Option<u32>> = const { Cell::new(None) };
+    static WORKER_IN_DICT_REPLICATED_APPLY: Cell<bool> = const { Cell::new(false) };
+}
+
+fn dict_effective_apply_level() -> Option<u32> {
+    scoped_apply_level().or_else(|| WORKER_DICT_APPLY_LEVEL.with(Cell::get))
+}
+
+/// Capture the caller thread's dictionary apply context for forwarding to scoped pool workers.
+pub(crate) fn dict_worker_apply_context() -> DictWorkerApplyContext {
+    DictWorkerApplyContext {
+        apply_level: dict_effective_apply_level(),
+        in_replicated_apply: dict_in_replicated_apply(),
+    }
+}
+
+/// Run `f` with this worker thread's dictionary apply context set to `ctx`, restoring the
+/// previous value afterwards (including on unwind).
+pub(crate) fn with_dict_worker_apply_context<R>(
+    ctx: DictWorkerApplyContext,
+    f: impl FnOnce() -> R,
+) -> R {
+    struct Restore(Option<u32>, bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            WORKER_DICT_APPLY_LEVEL.with(|c| c.set(self.0));
+            WORKER_IN_DICT_REPLICATED_APPLY.with(|c| c.set(self.1));
+        }
+    }
+    let prev_level = WORKER_DICT_APPLY_LEVEL.with(|c| c.replace(ctx.apply_level));
+    let prev_in_apply = WORKER_IN_DICT_REPLICATED_APPLY.with(|c| c.replace(ctx.in_replicated_apply));
+    let _restore = Restore(prev_level, prev_in_apply);
+    f()
+}
+
+/// `true` when this thread (or the caller that dispatched this scoped worker task) is inside a
+/// replicated apply entry or `ReplicatedApplyGuard`.
+pub(crate) fn dict_in_replicated_apply() -> bool {
+    WORKER_IN_DICT_REPLICATED_APPLY.with(Cell::get)
+        || crate::engine::in_replicated_apply()
+        || crate::cluster::multi_raft::current_raft_apply_entry().is_some()
+}
+
+/// Same as [`apply_semantics_at_least`], also honoring the context forwarded to scoped pool
+/// workers.
+pub(crate) fn dict_apply_semantics_at_least(level: u32) -> bool {
+    dict_effective_apply_level().is_none_or(|l| l >= level)
+}
+
+/// Same as [`replicated_apply_below`], also honoring the context forwarded to scoped pool
+/// workers.
+pub(crate) fn dict_replicated_apply_below(level: u32) -> bool {
+    match dict_effective_apply_level() {
+        Some(l) => l < level,
+        None => dict_in_replicated_apply(),
+    }
 }
 
 /// `true` while a statement must keep the behaviour from before the feature that `level`

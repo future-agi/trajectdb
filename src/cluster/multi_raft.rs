@@ -6217,6 +6217,8 @@ impl ShardRaftGroup {
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?
             .eval_lsm
             .retain_raft_tombstones = true;
+        // Never auto-refresh dictionaries outside Raft on a Multi-Raft replica.
+        cfg.db.dictionaries().set_multi_raft_member(true);
 
         Ok(Arc::new(Self {
             shard_id: cfg.shard_id,

@@ -224,6 +224,8 @@ pub struct DbConfig {
     pub key_ring: Option<KeyRing>,
     /// Optional allow-listed base directory for `COPY TO` / `COPY FROM` (defaults to `<data_dir>/exports`).
     pub copy_allowed_dir: Option<PathBuf>,
+    /// Optional allow-listed directories for admin `SOURCE(FILE(...))` dictionary sources.
+    pub dictionary_allowed_file_dirs: Vec<PathBuf>,
     /// Optional remote cold `ObjectStore` attached automatically BEFORE startup WAL replay!
     pub cold_store: Option<Arc<dyn ObjectStore>>,
     /// Object-Store-First stateless compute mode: boot directly from versioned S3 manifests
@@ -353,6 +355,7 @@ impl DbConfig {
             encryption_key: None,
             key_ring: None,
             copy_allowed_dir: None,
+            dictionary_allowed_file_dirs: Vec::new(),
             cold_store: None,
             object_store_primary: false,
             object_store_prefix: "trajectdb".to_string(),
@@ -3520,6 +3523,9 @@ impl TrajectDb {
             key_ring.clone(),
         )?);
         dictionaries.set_read_only(config.read_only);
+        if !config.dictionary_allowed_file_dirs.is_empty() {
+            dictionaries.set_allowed_file_dirs(config.dictionary_allowed_file_dirs.clone())?;
+        }
         let branches = Arc::new(BranchCatalog::open(&storage_root, key_ring.clone())?);
         let streaming_alerts =
             Arc::new(StreamingAlertEngine::open(&storage_root, key_ring.clone())?);
@@ -5505,6 +5511,7 @@ impl TrajectDb {
             cached_triggers.iter().any(|t| t.table_name == "spans"),
         ));
         let data_generation = Arc::new(AtomicU64::new(1));
+        dictionaries.attach_data_generation(Arc::clone(&data_generation));
         let flush_rows_threshold = config.span_memtable_flush_rows;
         let flush_bytes_threshold = config.span_memtable_flush_bytes;
         let bg_flush_state = Arc::new((
@@ -9192,6 +9199,7 @@ impl TrajectDb {
         self.multi_raft_replica_guard
             .store(enabled, Ordering::Release);
         self.custom_tables.set_multi_raft_member(enabled);
+        self.dictionaries.set_multi_raft_member(enabled);
     }
 
     /// Return `true` when direct external writes to this replica's listeners are forbidden
@@ -24041,6 +24049,11 @@ impl TrajectDb {
                         .read()
                         .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
                     if self.span_memtable.in_flight_inserts() == 0
+                        && !(self.dictionaries.has_any_expired_refreshable_dict()
+                            && crate::storage::merkle_dag::contains_ascii_ci(
+                                trimmed.as_bytes(),
+                                b"dict",
+                            ))
                         && db.data_generation.load(Ordering::SeqCst) == gen_now
                         && let Ok(cache) = db.query_cache.lock()
                         && let Some((cached_gen, cached_res)) = cache.get(ck)

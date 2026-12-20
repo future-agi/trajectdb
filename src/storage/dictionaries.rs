@@ -12,12 +12,12 @@
 //!   `dict_get_or_default_scoped`, `dict_has_scoped`, `reload_dictionary_from_table_scoped`)
 //! - Single-file corrupt quarantine on startup so one bad file never bricks DB open.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::RwLock;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 
 use crate::codec::json::{self, JsonValue};
 use crate::crypto::aead::{is_aead_envelope, KeyRing};
@@ -121,6 +121,14 @@ impl DictionaryAttrType {
         matches!(self, DictionaryAttrType::Nullable(_))
     }
 
+    pub fn is_datetime(&self) -> bool {
+        match self {
+            DictionaryAttrType::DateTime64 => true,
+            DictionaryAttrType::Nullable(inner) => inner.is_datetime(),
+            _ => false,
+        }
+    }
+
     pub(crate) fn coerce(&self, v: &JsonValue) -> DictValue {
         if matches!(v, JsonValue::Null) {
             return DictValue::Null;
@@ -131,10 +139,55 @@ impl DictionaryAttrType {
                 JsonValue::String(s) => DictValue::String(s.clone()),
                 other => DictValue::String(other.to_canonical_string()),
             },
-            DictionaryAttrType::Int64 | DictionaryAttrType::DateTime64 => v
-                .as_i64()
-                .map(DictValue::Int64)
-                .unwrap_or_else(|| DictValue::String(v.to_canonical_string())),
+            DictionaryAttrType::Int64 => {
+                if crate::cluster::apply_level::dict_replicated_apply_below(
+                    crate::cluster::apply_level::LEVEL_DICTIONARY_LOOKUP_ERRORS,
+                ) {
+                    v.as_i64()
+                        .map(DictValue::Int64)
+                        .unwrap_or_else(|| DictValue::String(v.to_canonical_string()))
+                } else {
+                    match v {
+                        JsonValue::Int(i) => DictValue::Int64(*i),
+                        JsonValue::Float(f) if f.is_finite() => DictValue::Int64(*f as i64),
+                        JsonValue::String(s) => s
+                            .trim()
+                            .parse::<i64>()
+                            .map(DictValue::Int64)
+                            .unwrap_or_else(|_| DictValue::String(s.clone())),
+                        other => other
+                            .as_i64()
+                            .map(DictValue::Int64)
+                            .unwrap_or_else(|| DictValue::String(other.to_canonical_string())),
+                    }
+                }
+            }
+            DictionaryAttrType::DateTime64 => {
+                if crate::cluster::apply_level::dict_replicated_apply_below(
+                    crate::cluster::apply_level::LEVEL_DICTIONARY_LOOKUP_ERRORS,
+                ) {
+                    v.as_i64()
+                        .map(DictValue::Int64)
+                        .unwrap_or_else(|| DictValue::String(v.to_canonical_string()))
+                } else {
+                    match v {
+                        JsonValue::Int(i) => DictValue::Int64(*i),
+                        JsonValue::Float(f) if f.is_finite() => DictValue::Int64(*f as i64),
+                        JsonValue::String(s) => {
+                            let clean = unwrap_legacy_quoted_str(s);
+                            if let Ok(i) = clean.trim().parse::<i64>() {
+                                DictValue::Int64(i)
+                            } else {
+                                DictValue::String(clean)
+                            }
+                        }
+                        other => other
+                            .as_i64()
+                            .map(DictValue::Int64)
+                            .unwrap_or_else(|| DictValue::String(other.to_canonical_string())),
+                    }
+                }
+            }
             DictionaryAttrType::UInt64 => v
                 .as_u64()
                 .map(DictValue::UInt64)
@@ -152,6 +205,161 @@ impl DictionaryAttrType {
                 }
                 _ => DictValue::Bool(false),
             },
+        }
+    }
+}
+
+/// Unwrap legacy nested JSON-encoded string layers (e.g. `"\"2026-04-19 12:34:56.789\""`
+/// or `"\"\\\"2026-04-19...\\\"\""`) produced by older builds that serialized string
+/// `DateTime64` values with `JsonValue::to_canonical_string()`.
+fn unwrap_legacy_quoted_str(s: &str) -> String {
+    let mut cur = s.to_string();
+    for _ in 0..16 {
+        let trimmed = cur.trim();
+        if trimmed.len() >= 2
+            && trimmed.starts_with('"')
+            && trimmed.ends_with('"')
+            && let Ok(JsonValue::String(inner)) = json::parse(trimmed)
+        {
+            cur = inner;
+            continue;
+        }
+        break;
+    }
+    cur
+}
+
+/// Extract fractional second precision (0..=9) from a ClickHouse `DateTime` / `DateTime64`
+/// (optionally wrapped in `Nullable(...)`) type string.
+pub(crate) fn parse_datetime_precision(raw: &str) -> Option<u8> {
+    let mut s = raw.trim();
+    if s.len() > 10 && s[..8].eq_ignore_ascii_case("nullable") {
+        let rest = s[8..].trim();
+        if rest.starts_with('(') && rest.ends_with(')') {
+            s = rest[1..rest.len() - 1].trim();
+        }
+    }
+    let lower = s.to_ascii_lowercase();
+    if lower.starts_with("datetime64") {
+        if let Some(open) = s.find('(')
+            && let Some(close) = s.rfind(')')
+            && close > open
+        {
+            let inner = &s[open + 1..close];
+            let first = inner.split(',').next().unwrap_or("").trim();
+            if let Ok(p) = first.parse::<u8>() {
+                return Some(p.min(9));
+            }
+        }
+        return Some(6);
+    }
+    if lower.starts_with("datetime") {
+        return Some(0);
+    }
+    None
+}
+
+/// Returns `true` when `raw` is the ambiguous default string written by older builds for all
+/// `DateTime` / `DateTime64(p)` attributes (`"DateTime64(6)"` or `"Nullable(DateTime64(6))"`).
+fn is_legacy_ambiguous_datetime_type(raw: &str) -> bool {
+    let mut s = raw.trim();
+    if s.len() > 10 && s[..8].eq_ignore_ascii_case("nullable") {
+        let rest = s[8..].trim();
+        if rest.starts_with('(') && rest.ends_with(')') {
+            s = rest[1..rest.len() - 1].trim();
+        }
+    }
+    s.eq_ignore_ascii_case("DateTime64(6)")
+}
+
+/// Infer fractional second precision (`0..=9`) from an unwrapped timestamp string such as
+/// `"2026-04-19 12:34:56.789"`, `"2026-04-19T12:34:56Z"`, or `"2026-04-19 12:34:56"`.
+fn parse_datetime_frac_digits(raw: &str) -> Option<u8> {
+    let s = raw.trim();
+    let bytes = s.as_bytes();
+    if bytes.len() < 19
+        || !bytes[0..4].iter().all(u8::is_ascii_digit)
+        || bytes[4] != b'-'
+        || !bytes[5..7].iter().all(u8::is_ascii_digit)
+        || bytes[7] != b'-'
+        || !bytes[8..10].iter().all(u8::is_ascii_digit)
+        || !matches!(bytes[10], b' ' | b'T' | b't')
+        || !bytes[11..13].iter().all(u8::is_ascii_digit)
+        || bytes[13] != b':'
+        || !bytes[14..16].iter().all(u8::is_ascii_digit)
+        || bytes[16] != b':'
+        || !bytes[17..19].iter().all(u8::is_ascii_digit)
+    {
+        return None;
+    }
+    let rest = &s[19..];
+    if let Some(after_dot) = rest.strip_prefix('.') {
+        let frac_len = after_dot
+            .bytes()
+            .take_while(u8::is_ascii_digit)
+            .count();
+        Some((frac_len.min(9)) as u8)
+    } else {
+        Some(0)
+    }
+}
+
+/// Infer epoch precision (`0`, `3`, `6`, `9`) from a stored integer timestamp magnitude.
+fn infer_epoch_int_precision(val: i64) -> Option<u8> {
+    let abs = val.unsigned_abs();
+    if abs == 0 {
+        None
+    } else if abs < 100_000_000_000 {
+        Some(0)
+    } else if abs < 100_000_000_000_000 {
+        Some(3)
+    } else if abs < 100_000_000_000_000_000 {
+        Some(6)
+    } else {
+        Some(9)
+    }
+}
+
+fn infer_legacy_datetime_precisions(loaded: &mut LoadedDictionary) {
+    for attr in &mut loaded.def.attributes {
+        if !attr.attr_type.is_datetime() || attr.datetime_precision_explicit {
+            continue;
+        }
+        let mut str_prec: Option<u8> = None;
+        let mut int_prec: Option<u8> = None;
+        let mut inspect = |val: &DictValue| match val {
+            DictValue::String(s) => {
+                let clean = unwrap_legacy_quoted_str(s);
+                if let Some(p) = parse_datetime_frac_digits(&clean) {
+                    str_prec = Some(str_prec.map_or(p, |cur| cur.max(p)));
+                } else if let Ok(i) = clean.trim().parse::<i64>()
+                    && let Some(p) = infer_epoch_int_precision(i)
+                {
+                    int_prec = Some(int_prec.map_or(p, |cur| cur.max(p)));
+                }
+            }
+            DictValue::Int64(i) => {
+                if let Some(p) = infer_epoch_int_precision(*i) {
+                    int_prec = Some(int_prec.map_or(p, |cur| cur.max(p)));
+                }
+            }
+            DictValue::UInt64(u) => {
+                if let Ok(i) = i64::try_from(*u)
+                    && let Some(p) = infer_epoch_int_precision(i)
+                {
+                    int_prec = Some(int_prec.map_or(p, |cur| cur.max(p)));
+                }
+            }
+            _ => {}
+        };
+        for row in loaded.entries.values() {
+            if let Some(val) = row.get(&attr.name) {
+                inspect(val);
+            }
+        }
+        inspect(&attr.default_value);
+        if let Some(p) = str_prec.or(int_prec) {
+            attr.datetime_precision = Some(p);
         }
     }
 }
@@ -284,6 +492,11 @@ pub struct DictionaryAttrDef {
     pub name: String,
     pub attr_type: DictionaryAttrType,
     pub default_value: DictValue,
+    /// Declared fractional precision (`0..=9`) for `DateTime` (`0`) / `DateTime64(p)` attributes.
+    pub(crate) datetime_precision: Option<u8>,
+    /// `true` when `datetime_precision` came from an explicit declaration or persisted metadata
+    /// (as opposed to the ambiguous `"DateTime64(6)"` string written by older builds).
+    pub(crate) datetime_precision_explicit: bool,
 }
 
 impl DictionaryAttrDef {
@@ -292,20 +505,54 @@ impl DictionaryAttrDef {
         attr_type: DictionaryAttrType,
         default_value: DictValue,
     ) -> Self {
+        let datetime_precision = attr_type.is_datetime().then_some(6);
         Self {
             name: name.into(),
             attr_type,
             default_value,
+            datetime_precision,
+            datetime_precision_explicit: false,
         }
+    }
+
+    pub(crate) fn with_ch_type_str(mut self, raw_type: &str) -> Self {
+        if self.attr_type.is_datetime() {
+            self.datetime_precision = parse_datetime_precision(raw_type).or(Some(6));
+            self.datetime_precision_explicit = true;
+        }
+        self
+    }
+
+    pub(crate) fn ch_type_str(&self) -> String {
+        if self.attr_type.is_datetime() {
+            let inner = match self.datetime_precision.unwrap_or(6) {
+                0 => "DateTime".to_string(),
+                p => format!("DateTime64({p})"),
+            };
+            if self.attr_type.is_nullable() {
+                format!("Nullable({inner})")
+            } else {
+                inner
+            }
+        } else {
+            self.attr_type.as_ch_str()
+        }
+    }
+
+    pub(crate) fn effective_datetime_precision(&self) -> u8 {
+        self.datetime_precision.unwrap_or(6).min(9)
     }
 
     pub fn to_json(&self) -> JsonValue {
         let mut m = BTreeMap::new();
         m.insert("name".into(), JsonValue::String(self.name.clone()));
-        m.insert(
-            "type".into(),
-            JsonValue::String(self.attr_type.as_ch_str()),
-        );
+        m.insert("type".into(), JsonValue::String(self.ch_type_str()));
+        if self.attr_type.is_datetime() {
+            m.insert(
+                "datetime_precision".into(),
+                JsonValue::Int(i64::from(self.effective_datetime_precision())),
+            );
+        }
         m.insert("default".into(), self.default_value.to_json());
         JsonValue::Object(m)
     }
@@ -321,6 +568,17 @@ impl DictionaryAttrDef {
             .and_then(|x| x.as_str())
             .unwrap_or("String");
         let attr_type = DictionaryAttrType::parse(type_str)?;
+        let (datetime_precision, datetime_precision_explicit) = if attr_type.is_datetime() {
+            if let Some(p) = v.get("datetime_precision").and_then(|x| x.as_u64()) {
+                (Some((p.min(9)) as u8), true)
+            } else {
+                let prec = parse_datetime_precision(type_str).or(Some(6));
+                let explicit = !is_legacy_ambiguous_datetime_type(type_str);
+                (prec, explicit)
+            }
+        } else {
+            (None, false)
+        };
         let default_value = v
             .get("default")
             .map(|dv| attr_type.coerce(dv))
@@ -329,6 +587,8 @@ impl DictionaryAttrDef {
             name,
             attr_type,
             default_value,
+            datetime_precision,
+            datetime_precision_explicit,
         })
     }
 }
@@ -410,6 +670,18 @@ pub struct DictionaryDef {
     pub owner_role: Option<String>,
     /// Optional tenant/project scope bound at creation time.
     pub tenant_scope: Option<String>,
+    /// Declared ClickHouse types for primary key columns (used by `DESCRIBE TABLE <dict>`).
+    pub(crate) primary_key_types: BTreeMap<String, String>,
+    /// Creator's role name recorded at CREATE time for scoped `LIFETIME` table refresh (including
+    /// non-superuser `can_admin` roles subject to RLS).
+    pub(crate) refresh_role: Option<String>,
+    /// Creator's tenant scope recorded at CREATE time for scoped `LIFETIME` table refresh.
+    pub(crate) refresh_tenant: Option<String>,
+    /// Creator's RLS filter pairs `(column_lower, value)` captured at CREATE time.
+    pub(crate) refresh_rls_filters: Vec<(String, String)>,
+    /// `Some(true)` if the creator had unfiltered admin scope at CREATE time; `Some(false)` if
+    /// creator role/tenant/RLS scoping must be applied on refresh; `None` for legacy definitions.
+    pub(crate) refresh_is_admin: Option<bool>,
 }
 
 impl DictionaryDef {
@@ -434,6 +706,48 @@ impl DictionaryDef {
             last_loaded_epoch_secs: now / 1_000_000_000,
             owner_role: None,
             tenant_scope: None,
+            primary_key_types: BTreeMap::new(),
+            refresh_role: None,
+            refresh_tenant: None,
+            refresh_rls_filters: Vec::new(),
+            refresh_is_admin: None,
+        }
+    }
+
+    pub(crate) fn with_refresh_scope(
+        mut self,
+        role: Option<String>,
+        tenant: Option<String>,
+        rls_filters: Vec<(String, String)>,
+        is_admin_unfiltered: bool,
+    ) -> Self {
+        self.refresh_role = role;
+        self.refresh_tenant = tenant;
+        self.refresh_rls_filters = rls_filters;
+        self.refresh_is_admin = Some(is_admin_unfiltered);
+        self
+    }
+
+    pub(crate) fn with_primary_key_types(
+        mut self,
+        primary_key_types: BTreeMap<String, String>,
+    ) -> Self {
+        self.primary_key_types = primary_key_types;
+        self
+    }
+
+    pub(crate) fn primary_key_ch_type(&self, pk: &str) -> String {
+        if let Some(ty) = self.primary_key_types.get(pk) {
+            return ty.clone();
+        }
+        for (k, v) in &self.primary_key_types {
+            if k.eq_ignore_ascii_case(pk) {
+                return v.clone();
+            }
+        }
+        match self.layout {
+            DictionaryLayout::Flat => "UInt64".into(),
+            DictionaryLayout::Hashed | DictionaryLayout::ComplexKeyHashed => "String".into(),
         }
     }
 
@@ -596,6 +910,36 @@ impl DictionaryDef {
         if let Some(ref tenant) = self.tenant_scope {
             m.insert("tenant_scope".into(), JsonValue::String(tenant.clone()));
         }
+        if !self.primary_key_types.is_empty() {
+            let pk_map = self
+                .primary_key_types
+                .iter()
+                .map(|(k, v)| (k.clone(), JsonValue::String(v.clone())))
+                .collect();
+            m.insert("primary_key_types".into(), JsonValue::Object(pk_map));
+        }
+        if let Some(ref role) = self.refresh_role {
+            m.insert("refresh_role".into(), JsonValue::String(role.clone()));
+        }
+        if let Some(ref tenant) = self.refresh_tenant {
+            m.insert("refresh_tenant".into(), JsonValue::String(tenant.clone()));
+        }
+        if !self.refresh_rls_filters.is_empty() {
+            let arr = self
+                .refresh_rls_filters
+                .iter()
+                .map(|(c, val)| {
+                    JsonValue::Array(vec![
+                        JsonValue::String(c.clone()),
+                        JsonValue::String(val.clone()),
+                    ])
+                })
+                .collect();
+            m.insert("refresh_rls_filters".into(), JsonValue::Array(arr));
+        }
+        if let Some(is_adm) = self.refresh_is_admin {
+            m.insert("refresh_is_admin".into(), JsonValue::Bool(is_adm));
+        }
         JsonValue::Object(m)
     }
 
@@ -651,6 +995,39 @@ impl DictionaryDef {
             .and_then(|x| x.as_str())
             .filter(|s| !s.is_empty())
             .map(|s| s.to_string());
+        let mut primary_key_types = BTreeMap::new();
+        if let Some(JsonValue::Object(map)) = v.get("primary_key_types") {
+            for (k, val) in map {
+                if let Some(s) = val.as_str() {
+                    primary_key_types.insert(k.clone(), s.to_string());
+                }
+            }
+        }
+        let refresh_role = v
+            .get("refresh_role")
+            .and_then(|x| x.as_str())
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string());
+        let refresh_tenant = v
+            .get("refresh_tenant")
+            .and_then(|x| x.as_str())
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string());
+        let mut refresh_rls_filters = Vec::new();
+        if let Some(JsonValue::Array(arr)) = v.get("refresh_rls_filters") {
+            for item in arr {
+                if let Some(pair) = item.as_array()
+                    && pair.len() == 2
+                    && let (Some(c), Some(val)) = (pair[0].as_str(), pair[1].as_str())
+                {
+                    refresh_rls_filters.push((c.to_ascii_lowercase(), val.to_string()));
+                }
+            }
+        }
+        let refresh_is_admin = v.get("refresh_is_admin").and_then(|x| match x {
+            JsonValue::Bool(b) => Some(*b),
+            _ => None,
+        });
         Ok(Self {
             name,
             layout,
@@ -663,6 +1040,11 @@ impl DictionaryDef {
             last_loaded_epoch_secs,
             owner_role,
             tenant_scope,
+            primary_key_types,
+            refresh_role,
+            refresh_tenant,
+            refresh_rls_filters,
+            refresh_is_admin,
         })
     }
 }
@@ -675,6 +1057,11 @@ struct LoadedDictionary {
     entries: HashMap<String, HashMap<String, DictValue>>,
     /// Preserved primary key column values per canonical key for lossless persistence + RLS.
     key_columns: HashMap<String, Vec<String>>,
+    /// In-memory epoch second of the last failed automatic LIFETIME refresh (prevents per-row retry storms).
+    last_failed_refresh_epoch_secs: u64,
+    /// Monotonic version bumped on every committed mutation (CREATE OR REPLACE, RELOAD, upsert,
+    /// import) so a slower overlapping scan never overwrites newer state or definitions.
+    version: u64,
 }
 
 impl LoadedDictionary {
@@ -690,6 +1077,8 @@ impl LoadedDictionary {
             attr_index,
             entries: HashMap::new(),
             key_columns: HashMap::new(),
+            last_failed_refresh_epoch_secs: 0,
+            version: 0,
         }
     }
 
@@ -852,6 +1241,7 @@ impl LoadedDictionary {
                 }
             }
         }
+        infer_legacy_datetime_precisions(&mut loaded);
         Ok(loaded)
     }
 }
@@ -1044,6 +1434,37 @@ pub struct DictionaryStore {
     key_ring: RwLock<Option<KeyRing>>,
     /// When `true`, rejects all mutating dictionary operations (stateless read-only replica guard).
     read_only: AtomicBool,
+    /// When `true`, this store belongs to a Multi-Raft replica; automatic `LIFETIME` refreshes
+    /// outside replicated apply are skipped so replicas never diverge.
+    multi_raft_member: AtomicBool,
+    /// Optional shared engine `data_generation` counter bumped on every dictionary mutation/reload
+    /// so SQL query caches never serve stale `dictGet*`/`dictHas` results.
+    data_generation: RwLock<Option<Arc<AtomicU64>>>,
+    /// Earliest Unix epoch second at which any refreshable (`Table` or `JsonFile`) dictionary with
+    /// `lifetime_secs > 0` expires (`u64::MAX` when none are scheduled).
+    next_expiry_epoch_secs: AtomicU64,
+    /// Strictly monotonic counter assigned to every committed dictionary mutation for CAS guards.
+    next_dict_version: AtomicU64,
+    /// Set of dictionary names with an in-flight automatic `LIFETIME` refresh (prevents stampedes).
+    refresh_in_flight: Mutex<HashSet<String>>,
+    #[cfg(test)]
+    reload_before_install_hook: Mutex<Option<ReloadHook>>,
+}
+
+#[cfg(test)]
+type ReloadHook = Arc<dyn Fn(&str) + Send + Sync>;
+
+pub(crate) struct AutoRefreshGuard<'a> {
+    store: &'a DictionaryStore,
+    dict_name: String,
+}
+
+impl Drop for AutoRefreshGuard<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut set) = self.store.refresh_in_flight.lock() {
+            set.remove(&self.dict_name);
+        }
+    }
 }
 
 impl DictionaryStore {
@@ -1091,13 +1512,169 @@ impl DictionaryStore {
             }
         }
 
-        Ok(Self {
+        let store = Self {
             root_dir,
             allowed_file_dirs: RwLock::new(Vec::new()),
             dicts: RwLock::new(dicts),
             key_ring: RwLock::new(key_ring),
             read_only: AtomicBool::new(false),
+            multi_raft_member: AtomicBool::new(false),
+            data_generation: RwLock::new(None),
+            next_expiry_epoch_secs: AtomicU64::new(u64::MAX),
+            next_dict_version: AtomicU64::new(1),
+            refresh_in_flight: Mutex::new(HashSet::new()),
+            #[cfg(test)]
+            reload_before_install_hook: Mutex::new(None),
+        };
+        if let Ok(guard) = store.dicts.read() {
+            store.recompute_next_expiry_locked(&guard);
+        }
+        Ok(store)
+    }
+
+    /// Attach the shared engine `data_generation` counter so every dictionary DDL, row write,
+    /// reload, import, or `LIFETIME` auto-refresh invalidates the engine query result cache.
+    pub(crate) fn attach_data_generation(&self, data_gen: Arc<AtomicU64>) {
+        if let Ok(mut g) = self.data_generation.write() {
+            *g = Some(data_gen);
+        }
+    }
+
+    #[inline]
+    fn bump_generation(&self) {
+        if let Ok(g) = self.data_generation.read()
+            && let Some(ref counter) = *g
+        {
+            counter.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    fn recompute_next_expiry_locked(&self, guard: &HashMap<String, LoadedDictionary>) {
+        let mut earliest = u64::MAX;
+        for d in guard.values() {
+            if d.def.lifetime_secs > 0
+                && matches!(
+                    d.def.source,
+                    DictionarySource::Table(_) | DictionarySource::JsonFile(_)
+                )
+            {
+                let due = d.def.last_loaded_epoch_secs.saturating_add(d.def.lifetime_secs);
+                let effective = if d.last_failed_refresh_epoch_secs > 0 {
+                    due.max(d.last_failed_refresh_epoch_secs.saturating_add(1))
+                } else {
+                    due
+                };
+                if effective < earliest {
+                    earliest = effective;
+                }
+            }
+        }
+        self.next_expiry_epoch_secs.store(earliest, Ordering::Release);
+    }
+
+    #[inline]
+    fn alloc_version(&self) -> u64 {
+        self.next_dict_version.fetch_add(1, Ordering::AcqRel)
+    }
+
+    /// Mark whether this store belongs to a Multi-Raft replica. When `true`, automatic
+    /// `LIFETIME` refreshes never run outside replicated apply.
+    pub fn set_multi_raft_member(&self, enabled: bool) {
+        self.multi_raft_member.store(enabled, Ordering::Release);
+    }
+
+    #[inline]
+    pub fn is_multi_raft_member(&self) -> bool {
+        self.multi_raft_member.load(Ordering::Acquire)
+    }
+
+    /// Acquire a single-flight token for an automatic `LIFETIME` refresh of `dict_name`.
+    pub(crate) fn try_begin_auto_refresh(&self, dict_name: &str) -> Option<AutoRefreshGuard<'_>> {
+        let mut set = self.refresh_in_flight.lock().ok()?;
+        if !set.insert(dict_name.to_string()) {
+            return None;
+        }
+        Some(AutoRefreshGuard {
+            store: self,
+            dict_name: dict_name.to_string(),
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_reload_before_install_hook(
+        &self,
+        hook: Option<ReloadHook>,
+    ) {
+        if let Ok(mut g) = self.reload_before_install_hook.lock() {
+            *g = hook;
+        }
+    }
+
+    #[inline]
+    fn run_reload_before_install_hook(&self, _dict_name: &str) {
+        #[cfg(test)]
+        {
+            let hook = self.reload_before_install_hook.lock().ok().and_then(|g| g.clone());
+            if let Some(h) = hook {
+                h(_dict_name);
+            }
+        }
+    }
+
+    /// Lock-free fast check: returns `true` when at least one `Table` or `JsonFile` dictionary
+    /// with `lifetime_secs > 0` is due for an automatic `LIFETIME` refresh.
+    #[inline]
+    pub(crate) fn has_any_expired_refreshable_dict(&self) -> bool {
+        if self.is_read_only() || self.is_multi_raft_member() {
+            return false;
+        }
+        let next = self.next_expiry_epoch_secs.load(Ordering::Acquire);
+        if next == u64::MAX {
+            return false;
+        }
+        (now_unix_nanos() / 1_000_000_000) >= next
+    }
+
+    /// Return a snapshot of `dict_name`'s definition if it is a `Table`-backed dictionary whose
+    /// `LIFETIME` has expired and has not already failed auto-refresh in the current second.
+    pub(crate) fn expired_table_dict_def(&self, dict_name: &str) -> Option<DictionaryDef> {
+        if self.is_read_only() || self.is_multi_raft_member() {
+            return None;
+        }
+        let now_secs = now_unix_nanos() / 1_000_000_000;
+        let guard = self.dicts.read().ok()?;
+        let loaded = guard.get(dict_name)?;
+        if matches!(loaded.def.source, DictionarySource::Table(_))
+            && loaded.is_expired()
+            && loaded.last_failed_refresh_epoch_secs < now_secs
+        {
+            Some(loaded.def.clone())
+        } else {
+            None
+        }
+    }
+
+    /// Record that an automatic `LIFETIME` refresh attempt failed in the current second so
+    /// subsequent lookups within the same second do not spin trying to reload a missing source.
+    pub(crate) fn mark_auto_refresh_failed(&self, dict_name: &str) {
+        let now_secs = now_unix_nanos() / 1_000_000_000;
+        if let Ok(mut guard) = self.dicts.write() {
+            if let Some(loaded) = guard.get_mut(dict_name) {
+                loaded.last_failed_refresh_epoch_secs = now_secs;
+            }
+            self.recompute_next_expiry_locked(&guard);
+        }
+    }
+
+    /// Look up the declared `DateTime` / `DateTime64` fractional precision (0..=9) for `attr_name`.
+    pub(crate) fn attr_datetime_precision(&self, dict_name: &str, attr_name: &str) -> Option<u8> {
+        let guard = self.dicts.read().ok()?;
+        let loaded = guard.get(dict_name)?;
+        let idx = *loaded.attr_index.get(attr_name)?;
+        let attr = &loaded.def.attributes[idx];
+        attr.attr_type
+            .is_datetime()
+            .then(|| attr.effective_datetime_precision())
     }
 
     /// Enable or disable read-only replica mode on this dictionary store.
@@ -1206,6 +1783,41 @@ impl DictionaryStore {
         is_admin: bool,
         caller_tenant: Option<&str>,
     ) -> Result<bool> {
+        self.create_dictionary_from_table_with_status(
+            def,
+            replace,
+            if_not_exists,
+            caller_role,
+            is_admin,
+            caller_tenant,
+            None,
+            &[],
+            is_admin,
+        )
+    }
+
+    /// Atomically create or replace a dictionary, populating any `JsonFile` or `Table` source
+    /// completely in memory OUTSIDE the store write lock before persisting via temp-file + fsync +
+    /// atomic rename and swapping into the in-memory map.
+    ///
+    /// Guarantees:
+    /// - Zero empty window for concurrent readers during `CREATE OR REPLACE DICTIONARY`.
+    /// - Complete rollback (existing dictionary untouched in memory and on disk) on any schema,
+    ///   key-coercion, permission, or I/O failure.
+    /// - Crash-safe on `kill -9` (either the full previous file or the full new file is on disk).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn create_dictionary_from_table_with_status(
+        &self,
+        def: DictionaryDef,
+        replace: bool,
+        if_not_exists: bool,
+        caller_role: Option<&str>,
+        is_admin: bool,
+        caller_tenant: Option<&str>,
+        custom_tables: Option<&CustomTableStore>,
+        table_rls_pairs: &[(String, String)],
+        reload_is_admin: bool,
+    ) -> Result<bool> {
         self.ensure_writable()?;
         validate_dict_def(&def)?;
 
@@ -1235,25 +1847,43 @@ impl DictionaryStore {
             }
         }
 
-        // Enforce P0 #8 FILE dictionary security & perform bounded disk I/O OUTSIDE write lock!
+        // Build and fully populate the candidate LoadedDictionary OUTSIDE the store write lock!
         let mut loaded = LoadedDictionary::new(def);
-        if let DictionarySource::JsonFile(ref path) = loaded.def.source.clone() {
-            if !is_admin {
-                return Err(DbError::PermissionDenied(
-                    "FILE dictionary source requires admin privileges".into(),
-                ));
+        match loaded.def.source.clone() {
+            DictionarySource::JsonFile(ref path) => {
+                if !is_admin {
+                    return Err(DbError::PermissionDenied(
+                        "FILE dictionary source requires admin privileges".into(),
+                    ));
+                }
+                let allowed = self.allowed_file_dirs()?;
+                if allowed.is_empty() {
+                    return Err(DbError::PermissionDenied(
+                        "FILE dictionary source rejected: no allowed_file_dirs configured".into(),
+                    ));
+                }
+                let canon = validate_dict_file_path(path, &allowed, true)?;
+                load_json_file_bounded(&canon, &mut loaded)?;
+                let now = now_unix_nanos();
+                loaded.def.last_reloaded_ns = now;
+                loaded.def.last_loaded_epoch_secs = now / 1_000_000_000;
             }
-            let allowed = self.allowed_file_dirs()?;
-            if allowed.is_empty() {
-                return Err(DbError::PermissionDenied(
-                    "FILE dictionary source rejected: no allowed_file_dirs configured".into(),
-                ));
+            DictionarySource::Table(ref table_name) => {
+                if let Some(ct) = custom_tables
+                    && let Some(resolved_table) = ct.sql_table_name(table_name)
+                {
+                    populate_loaded_dict_from_table(
+                        &mut loaded,
+                        &resolved_table,
+                        ct,
+                        caller_role,
+                        caller_tenant,
+                        table_rls_pairs,
+                        reload_is_admin,
+                    )?;
+                }
             }
-            let canon = validate_dict_file_path(path, &allowed, true)?;
-            load_json_file_bounded(&canon, &mut loaded)?;
-            let now = now_unix_nanos();
-            loaded.def.last_reloaded_ns = now;
-            loaded.def.last_loaded_epoch_secs = now / 1_000_000_000;
+            DictionarySource::Inline => {}
         }
 
         let mut guard = self
@@ -1265,8 +1895,11 @@ impl DictionaryStore {
         {
             return Ok(false);
         }
+        loaded.version = self.alloc_version();
         self.persist_dict_file(&loaded)?;
         guard.insert(loaded.def.name.clone(), loaded);
+        self.recompute_next_expiry_locked(&guard);
+        self.bump_generation();
         Ok(true)
     }
 
@@ -1301,8 +1934,11 @@ impl DictionaryStore {
                 loaded.def.name
             )));
         }
+        loaded.version = self.alloc_version();
         self.persist_dict_file(&loaded)?;
         guard.insert(loaded.def.name.clone(), loaded);
+        self.recompute_next_expiry_locked(&guard);
+        self.bump_generation();
         Ok(())
     }
 
@@ -1317,6 +1953,8 @@ impl DictionaryStore {
         let existed = guard.remove(name).is_some();
         if existed {
             remove_file_if_exists(&self.dict_path(name))?;
+            self.recompute_next_expiry_locked(&guard);
+            self.bump_generation();
         }
         Ok(existed)
     }
@@ -1344,6 +1982,8 @@ impl DictionaryStore {
         }
         guard.remove(name);
         remove_file_if_exists(&self.dict_path(name))?;
+        self.recompute_next_expiry_locked(&guard);
+        self.bump_generation();
         Ok(true)
     }
 
@@ -1367,7 +2007,11 @@ impl DictionaryStore {
         let now = now_unix_nanos();
         loaded.def.last_reloaded_ns = now;
         loaded.def.last_loaded_epoch_secs = now / 1_000_000_000;
+        loaded.last_failed_refresh_epoch_secs = 0;
+        loaded.version = self.alloc_version();
         self.persist_dict_file(loaded)?;
+        self.recompute_next_expiry_locked(&guard);
+        self.bump_generation();
         Ok(rows.len())
     }
 
@@ -1385,20 +2029,42 @@ impl DictionaryStore {
     }
 
     /// Auto-refresh a `JsonFile` dictionary outside locks if its `LIFETIME` TTL expired.
-    fn maybe_auto_refresh_file(&self, dict_name: &str) {
+    /// Level-1 replicated apply retains the earlier behavior of refreshing on expiry; level 2+
+    /// skips refresh inside apply for determinism. Outside apply on a Multi-Raft replica, refresh
+    /// is always skipped so replicas never diverge.
+    pub(crate) fn maybe_auto_refresh_file(&self, dict_name: &str) {
         if self.is_read_only() {
             return;
         }
+        let in_apply = crate::cluster::apply_level::dict_in_replicated_apply();
+        if in_apply {
+            if crate::cluster::apply_level::dict_apply_semantics_at_least(
+                crate::cluster::apply_level::LEVEL_DICTIONARY_LOOKUP_ERRORS,
+            ) {
+                return;
+            }
+        } else if self.is_multi_raft_member() {
+            return;
+        }
+        let now_secs = now_unix_nanos() / 1_000_000_000;
         let needs_refresh = {
             let Ok(guard) = self.dicts.read() else {
                 return;
             };
             guard.get(dict_name).is_some_and(|d| {
-                matches!(d.def.source, DictionarySource::JsonFile(_)) && d.is_expired()
+                matches!(d.def.source, DictionarySource::JsonFile(_))
+                    && d.is_expired()
+                    && d.last_failed_refresh_epoch_secs < now_secs
             })
         };
-        if needs_refresh {
-            let _ = self.reload_dictionary(dict_name);
+        if !needs_refresh {
+            return;
+        }
+        let Some(_in_flight) = self.try_begin_auto_refresh(dict_name) else {
+            return;
+        };
+        if self.reload_dictionary(dict_name).is_err() {
+            self.mark_auto_refresh_failed(dict_name);
         }
     }
 
@@ -1571,25 +2237,32 @@ impl DictionaryStore {
     /// - `Inline` / `Table`: updates reload timestamp.
     pub fn reload_dictionary(&self, dict_name: &str) -> Result<usize> {
         self.ensure_writable()?;
-        let def_snapshot = {
+        let (def_snapshot, start_version) = {
             let guard = self
                 .dicts
                 .read()
                 .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
             guard
                 .get(dict_name)
-                .map(|d| d.def.clone())
+                .map(|d| (d.def.clone(), d.version))
                 .ok_or_else(|| DbError::NotFound(format!("dictionary '{dict_name}' not found")))?
         };
 
         if let DictionarySource::JsonFile(ref path) = def_snapshot.source {
             let allowed = self.allowed_file_dirs()?;
-            let canon = validate_dict_file_path(path, &allowed, !allowed.is_empty())?;
+            if allowed.is_empty() {
+                return Err(DbError::PermissionDenied(
+                    "FILE dictionary reload rejected: no allowed_file_dirs configured".into(),
+                ));
+            }
+            let canon = validate_dict_file_path(path, &allowed, true)?;
             let mut fresh = LoadedDictionary::new(def_snapshot);
             load_json_file_bounded(&canon, &mut fresh)?;
             let now = now_unix_nanos();
             fresh.def.last_reloaded_ns = now;
             fresh.def.last_loaded_epoch_secs = now / 1_000_000_000;
+
+            self.run_reload_before_install_hook(dict_name);
 
             let mut guard = self
                 .dicts
@@ -1598,9 +2271,15 @@ impl DictionaryStore {
             let loaded = guard
                 .get_mut(dict_name)
                 .ok_or_else(|| DbError::NotFound(format!("dictionary '{dict_name}' not found")))?;
+            if loaded.version != start_version {
+                return Ok(loaded.entries.len());
+            }
+            fresh.version = self.alloc_version();
             self.persist_dict_file(&fresh)?;
             let count = fresh.entries.len();
             *loaded = fresh;
+            self.recompute_next_expiry_locked(&guard);
+            self.bump_generation();
             return Ok(count);
         }
 
@@ -1611,11 +2290,19 @@ impl DictionaryStore {
         let loaded = guard
             .get_mut(dict_name)
             .ok_or_else(|| DbError::NotFound(format!("dictionary '{dict_name}' not found")))?;
+        if loaded.version != start_version {
+            return Ok(loaded.entries.len());
+        }
         let now = now_unix_nanos();
         loaded.def.last_reloaded_ns = now;
         loaded.def.last_loaded_epoch_secs = now / 1_000_000_000;
+        loaded.last_failed_refresh_epoch_secs = 0;
+        loaded.version = self.alloc_version();
         self.persist_dict_file(loaded)?;
-        Ok(loaded.entries.len())
+        let count = loaded.entries.len();
+        self.recompute_next_expiry_locked(&guard);
+        self.bump_generation();
+        Ok(count)
     }
 
     /// Reload a `DictionarySource::Table(table_name)` dictionary from a
@@ -1661,7 +2348,7 @@ impl DictionaryStore {
         is_admin: bool,
     ) -> Result<usize> {
         self.ensure_writable()?;
-        let (def_snapshot, table_name) = {
+        let (def_snapshot, table_name, start_version) = {
             let guard = self
                 .dicts
                 .read()
@@ -1677,55 +2364,28 @@ impl DictionaryStore {
                     )));
                 }
             };
-            (loaded.def.clone(), tname)
+            (loaded.def.clone(), tname, loaded.version)
         };
 
-        let effective_tenant: Option<String> = if is_admin {
-            tenant_filter.map(|s| s.to_string())
-        } else {
-            tenant_filter
-                .map(|s| s.to_string())
-                .or_else(|| def_snapshot.tenant_scope.clone())
-        };
-
-        if !is_admin {
-            let src_schema = custom_tables.describe_table(&table_name)?;
-            if src_schema.owner_role.is_some() || src_schema.tenant_scope.is_some() {
-                src_schema.check_owner_access(
-                    caller_role.or(def_snapshot.owner_role.as_deref()),
-                    false,
-                    effective_tenant.as_deref(),
-                )?;
-            }
-            if let Some(ref st) = src_schema.tenant_scope
-                && !effective_tenant
-                    .as_deref()
-                    .is_some_and(|ct| ct.eq_ignore_ascii_case(st))
-            {
-                return Err(DbError::PermissionDenied(format!(
-                    "cross-tenant dictionary load denied for source table '{table_name}'"
-                )));
-            }
-        }
+        let resolved_table = custom_tables.sql_table_name(&table_name).ok_or_else(|| {
+            DbError::NotFound(format!(
+                "source table '{table_name}' for dictionary '{dict_name}' not found"
+            ))
+        })?;
 
         // Scan and build fresh dictionary OUTSIDE store write lock!
-        let rows = custom_tables.scan_rows_arc(&table_name, true)?;
         let mut fresh = LoadedDictionary::new(def_snapshot);
-        for row in rows {
-            if let Some(ref tenant) = effective_tenant
-                && !custom_row_matches_tenant(&row, tenant)
-            {
-                continue;
-            }
-            if !is_admin && !rls_filters.is_empty() && !custom_row_matches_rls_filters(&row, rls_filters) {
-                continue;
-            }
-            let dict_row = json_object_to_dict_row(&row);
-            fresh.upsert_row(&dict_row)?;
-        }
-        let now = now_unix_nanos();
-        fresh.def.last_reloaded_ns = now;
-        fresh.def.last_loaded_epoch_secs = now / 1_000_000_000;
+        populate_loaded_dict_from_table(
+            &mut fresh,
+            &resolved_table,
+            custom_tables,
+            caller_role,
+            tenant_filter,
+            rls_filters,
+            is_admin,
+        )?;
+
+        self.run_reload_before_install_hook(dict_name);
 
         let mut guard = self
             .dicts
@@ -1734,9 +2394,15 @@ impl DictionaryStore {
         let loaded = guard
             .get_mut(dict_name)
             .ok_or_else(|| DbError::NotFound(format!("dictionary '{dict_name}' not found")))?;
+        if loaded.version != start_version {
+            return Ok(loaded.entries.len());
+        }
+        fresh.version = self.alloc_version();
         self.persist_dict_file(&fresh)?;
         let count = fresh.entries.len();
         *loaded = fresh;
+        self.recompute_next_expiry_locked(&guard);
+        self.bump_generation();
         Ok(count)
     }
 
@@ -1868,7 +2534,10 @@ impl DictionaryStore {
     }
 
     /// Replace every loaded dictionary with `fresh` and rewrite the dictionary files.
-    fn install_imported(&self, fresh: HashMap<String, LoadedDictionary>) -> Result<()> {
+    fn install_imported(&self, mut fresh: HashMap<String, LoadedDictionary>) -> Result<()> {
+        for loaded in fresh.values_mut() {
+            loaded.version = self.alloc_version();
+        }
         let mut guard = self
             .dicts
             .write()
@@ -1883,6 +2552,8 @@ impl DictionaryStore {
         for loaded in guard.values() {
             self.persist_dict_file(loaded)?;
         }
+        self.recompute_next_expiry_locked(&guard);
+        self.bump_generation();
         Ok(())
     }
 
@@ -1900,6 +2571,66 @@ impl DictionaryStore {
         };
         atomic_write_bytes(&self.dict_path(&loaded.def.name), &disk_bytes)
     }
+}
+
+fn populate_loaded_dict_from_table(
+    target: &mut LoadedDictionary,
+    resolved_table: &str,
+    custom_tables: &CustomTableStore,
+    caller_role: Option<&str>,
+    tenant_filter: Option<&str>,
+    rls_filters: &[(String, String)],
+    is_admin: bool,
+) -> Result<()> {
+    let effective_tenant: Option<String> = if is_admin {
+        tenant_filter.map(|s| s.to_string())
+    } else {
+        tenant_filter
+            .map(|s| s.to_string())
+            .or_else(|| target.def.tenant_scope.clone())
+    };
+
+    if !is_admin {
+        let src_schema = custom_tables.describe_table(resolved_table)?;
+        if src_schema.owner_role.is_some() || src_schema.tenant_scope.is_some() {
+            src_schema.check_owner_access(
+                caller_role.or(target.def.owner_role.as_deref()),
+                false,
+                effective_tenant.as_deref(),
+            )?;
+        }
+        if let Some(ref st) = src_schema.tenant_scope
+            && !effective_tenant
+                .as_deref()
+                .is_some_and(|ct| ct.eq_ignore_ascii_case(st))
+        {
+            return Err(DbError::PermissionDenied(format!(
+                "cross-tenant dictionary load denied for source table '{resolved_table}'"
+            )));
+        }
+    }
+
+    let rows = custom_tables.scan_rows_arc(resolved_table, true)?;
+    for row in rows {
+        if let Some(ref tenant) = effective_tenant
+            && !custom_row_matches_tenant(&row, tenant)
+        {
+            continue;
+        }
+        if !is_admin
+            && !rls_filters.is_empty()
+            && !custom_row_matches_rls_filters(&row, rls_filters)
+        {
+            continue;
+        }
+        let dict_row = json_object_to_dict_row(&row);
+        target.upsert_row(&dict_row)?;
+    }
+    let now = now_unix_nanos();
+    target.def.last_reloaded_ns = now;
+    target.def.last_loaded_epoch_secs = now / 1_000_000_000;
+    target.last_failed_refresh_epoch_secs = 0;
+    Ok(())
 }
 
 fn validate_dict_def(def: &DictionaryDef) -> Result<()> {
@@ -2208,6 +2939,738 @@ mod state_parts_tests {
             &[r#"{"dict":"ghost","rows":[]}"#.to_string()]
         )
         .is_err());
+        let _ = fs::remove_dir_all(dir);
+    }
+}
+
+#[cfg(test)]
+mod r2_regression_tests {
+    use super::*;
+    use crate::cluster::apply_level::{ApplyLevelScope, LEVEL_DICTIONARY_LOOKUP_ERRORS};
+    use crate::cluster::multi_raft::with_raft_apply_entry_for_test;
+    use crate::security::{GrantedRole, RlsPolicy, RoleDef};
+    use crate::{DbConfig, TrajectDb};
+    use std::sync::mpsc;
+    use std::thread;
+    use std::time::Duration;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_dict_r2_{tag}_{}",
+            crate::model::ids::SpanId::new_random().to_hex()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn role(name: &str, is_superuser: bool, can_admin: bool, can_write: bool) -> GrantedRole {
+        let mut allowed_tables = HashSet::new();
+        allowed_tables.insert("*".to_string());
+        GrantedRole::from(RoleDef {
+            role_name: name.to_string(),
+            is_superuser,
+            can_write,
+            can_admin,
+            allowed_tables,
+            api_key: None,
+            created_ns: 0,
+        })
+    }
+
+    fn policy(name: &str, table: &str, role_name: &str, col: &str, val: &str) -> RlsPolicy {
+        RlsPolicy {
+            policy_name: name.to_string(),
+            table_name: table.to_string(),
+            role_name: role_name.to_string(),
+            filter_column: col.to_string(),
+            filter_value: val.to_string(),
+            created_ns: 0,
+        }
+    }
+
+    fn backdate_dict(store: &DictionaryStore, dict_name: &str, secs_ago: u64) {
+        let mut guard = store.dicts.write().unwrap();
+        let d = guard.get_mut(dict_name).unwrap();
+        d.def.last_loaded_epoch_secs = d.def.last_loaded_epoch_secs.saturating_sub(secs_ago);
+        d.last_failed_refresh_epoch_secs = 0;
+        store.recompute_next_expiry_locked(&guard);
+    }
+
+    #[test]
+    fn r2_a1_admin_with_rls_refresh_preserves_rls_across_other_admin_and_restart() {
+        let dir = temp_dir("a1_admin_rls");
+        {
+            let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+            db.create_role(role("adm", false, true, true)).unwrap();
+            db.create_role(role("super_reader", true, true, true)).unwrap();
+            db.create_policy(policy("p_adm_us", "src", "adm", "region", "us")).unwrap();
+
+            db.query_as_role(
+                "CREATE TABLE src (id String, v String, region String) ENGINE = MergeTree() ORDER BY id",
+                Some("adm"),
+            )
+            .unwrap();
+            db.query_as_role(
+                "INSERT INTO src VALUES ('k_us', 'u1', 'us'), ('k_eu', 'e1', 'eu')",
+                Some("super_reader"),
+            )
+            .unwrap();
+            db.query_as_role(
+                "CREATE DICTIONARY d (id String, v String DEFAULT '') PRIMARY KEY id \
+                 SOURCE(CLICKHOUSE(TABLE 'src')) LAYOUT(HASHED()) LIFETIME(1)",
+                Some("adm"),
+            )
+            .unwrap();
+            db.query_as_role(
+                "INSERT INTO src VALUES ('k_us2', 'u2', 'us'), ('k_eu2', 'e2', 'eu')",
+                Some("super_reader"),
+            )
+            .unwrap();
+            backdate_dict(db.dictionaries(), "d", 10);
+
+            let res = db
+                .query_as_role(
+                    "SELECT dictHas('d', 'k_us2'), dictHas('d', 'k_eu'), dictHas('d', 'k_eu2')",
+                    Some("super_reader"),
+                )
+                .unwrap();
+            assert_eq!(
+                res.rows,
+                vec![vec![JsonValue::Int(1), JsonValue::Int(0), JsonValue::Int(0)]]
+            );
+        }
+        {
+            let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+            let res = db
+                .query_as_role(
+                    "SELECT dictHas('d', 'k_us2'), dictHas('d', 'k_eu'), dictHas('d', 'k_eu2')",
+                    Some("super_reader"),
+                )
+                .unwrap();
+            assert_eq!(
+                res.rows,
+                vec![vec![JsonValue::Int(1), JsonValue::Int(0), JsonValue::Int(0)]]
+            );
+        }
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn r2_a2_role_owned_refresh_never_uses_triggering_reader_tenant() {
+        let dir = temp_dir("a2_owner_tenant");
+        {
+            let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+            db.create_role(role("owner", false, false, true)).unwrap();
+            db.create_role(role("reader_t1", false, false, false)).unwrap();
+            db.create_policy(policy("p_t1", "*", "reader_t1", "project_id", "t1")).unwrap();
+
+            db.query_as_role(
+                "CREATE TABLE src (id String, v String, project_id Nullable(String)) ENGINE = MergeTree() ORDER BY id",
+                Some("owner"),
+            )
+            .unwrap();
+            db.query_as_role(
+                "INSERT INTO src VALUES ('k0', 'no_tenant', NULL), ('k1', 'v1', 't1'), ('k2', 'v2', 't2')",
+                Some("owner"),
+            )
+            .unwrap();
+            db.query_as_role(
+                "CREATE DICTIONARY d (id String, v String DEFAULT '', project_id Nullable(String)) PRIMARY KEY id \
+                 SOURCE(CLICKHOUSE(TABLE 'src')) LAYOUT(HASHED()) LIFETIME(1)",
+                Some("owner"),
+            )
+            .unwrap();
+            db.query_as_role(
+                "INSERT INTO src VALUES ('k3', 'v3', 't2')",
+                Some("owner"),
+            )
+            .unwrap();
+            backdate_dict(db.dictionaries(), "d", 10);
+
+            // Trigger refresh as the t1-scoped reader.
+            let _ = db
+                .query_as_role("SELECT dictGet('d', 'v', 'k1')", Some("reader_t1"))
+                .unwrap();
+
+            // Owner must still see k0 (no tenant), k2 (t2), and refreshed k3 (t2).
+            let res = db
+                .query_as_role(
+                    "SELECT dictHas('d', 'k0'), dictHas('d', 'k2'), dictHas('d', 'k3')",
+                    Some("owner"),
+                )
+                .unwrap();
+            assert_eq!(
+                res.rows,
+                vec![vec![JsonValue::Int(1), JsonValue::Int(1), JsonValue::Int(1)]]
+            );
+        }
+        {
+            let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+            let res = db
+                .query_as_role(
+                    "SELECT dictHas('d', 'k0'), dictHas('d', 'k2'), dictHas('d', 'k3')",
+                    Some("owner"),
+                )
+                .unwrap();
+            assert_eq!(
+                res.rows,
+                vec![vec![JsonValue::Int(1), JsonValue::Int(1), JsonValue::Int(1)]]
+            );
+        }
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn r2_a3_and_b2_multi_raft_skips_outside_apply_and_level_1_refreshes_json_file() {
+        let dir = temp_dir("a3_b2_file_apply");
+        let src_file = dir.join("fd.json");
+        fs::write(&src_file, r#"[{"id":"k1","v":"old"}]"#).unwrap();
+
+        let store = DictionaryStore::open(&dir).unwrap();
+        store.set_allowed_file_dirs(vec![dir.clone()]).unwrap();
+        store
+            .create_dictionary(
+                DictionaryDef::new(
+                    "fd",
+                    DictionaryLayout::Hashed,
+                    vec!["id".into()],
+                    vec![DictionaryAttrDef::new(
+                        "v",
+                        DictionaryAttrType::String,
+                        DictValue::String(String::new()),
+                    )],
+                    DictionarySource::JsonFile(src_file.clone()),
+                    1,
+                ),
+                false,
+            )
+            .unwrap();
+
+        store.set_multi_raft_member(true);
+        fs::write(&src_file, r#"[{"id":"k1","v":"new"}]"#).unwrap();
+        backdate_dict(&store, "fd", 10);
+
+        // Outside apply on a Multi-Raft replica: never refreshes.
+        assert_eq!(
+            store.dict_get("fd", "v", &DictKey::single("k1")).unwrap(),
+            Some(DictValue::String("old".into()))
+        );
+
+        // Inside level-2 apply: skipped for determinism.
+        with_raft_apply_entry_for_test(0, 1, || {
+            let _l2 = ApplyLevelScope::enter(LEVEL_DICTIONARY_LOOKUP_ERRORS);
+            assert_eq!(
+                store.dict_get("fd", "v", &DictKey::single("k1")).unwrap(),
+                Some(DictValue::String("old".into()))
+            );
+        });
+
+        // Inside level-1 apply: matches earlier behavior and refreshes JsonFile.
+        with_raft_apply_entry_for_test(0, 2, || {
+            let _l1 = ApplyLevelScope::enter(1);
+            assert_eq!(
+                store.dict_get("fd", "v", &DictKey::single("k1")).unwrap(),
+                Some(DictValue::String("new".into()))
+            );
+        });
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn r2_a4_and_b4_reload_cas_never_reverts_or_replace_or_newer_reload() {
+        // A4: slow reload racing CREATE OR REPLACE.
+        let dir = temp_dir("a4_b4_cas");
+        let db = Arc::new(TrajectDb::open(DbConfig::new(&dir)).unwrap());
+        db.query_as_role(
+            "CREATE TABLE s1 (id String, v Int64) ENGINE = MergeTree() ORDER BY id",
+            None,
+        )
+        .unwrap();
+        db.query_as_role(
+            "CREATE TABLE s2 (id String, v Int64) ENGINE = MergeTree() ORDER BY id",
+            None,
+        )
+        .unwrap();
+        db.query_as_role("INSERT INTO s1 VALUES ('1', 100)", None).unwrap();
+        db.query_as_role("INSERT INTO s2 VALUES ('2', 200)", None).unwrap();
+        db.query_as_role(
+            "CREATE DICTIONARY rd (id String, v Int64 DEFAULT 1) PRIMARY KEY id \
+             SOURCE(CLICKHOUSE(TABLE 's1')) LAYOUT(HASHED()) LIFETIME(60)",
+            None,
+        )
+        .unwrap();
+
+        let (paused_tx, paused_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let release_rx = Arc::new(Mutex::new(release_rx));
+        let hook_fired = Arc::new(AtomicBool::new(false));
+        let hook_fired_c = Arc::clone(&hook_fired);
+        db.dictionaries().set_reload_before_install_hook(Some(Arc::new(move |name| {
+            if name == "rd" && !hook_fired_c.swap(true, Ordering::SeqCst) {
+                let _ = paused_tx.send(());
+                let _ = release_rx.lock().unwrap().recv_timeout(Duration::from_secs(5));
+            }
+        })));
+
+        let db_bg = Arc::clone(&db);
+        let t = thread::spawn(move || {
+            db_bg.dictionaries().reload_dictionary_from_table("rd", db_bg.custom_tables())
+        });
+        paused_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        db.dictionaries().set_reload_before_install_hook(None);
+
+        db.query_as_role(
+            "CREATE OR REPLACE DICTIONARY rd (id String, v Int64 DEFAULT -5) PRIMARY KEY id \
+             SOURCE(CLICKHOUSE(TABLE 's2')) LAYOUT(HASHED()) LIFETIME(60)",
+            None,
+        )
+        .unwrap();
+        let _ = release_tx.send(());
+        let _ = t.join().unwrap();
+
+        // Must retain s2 and default -5.
+        let def = db.dictionaries().get_dictionary("rd").unwrap().unwrap();
+        assert_eq!(def.source, DictionarySource::Table("s2".into()));
+        let r = db
+            .query_as_role("SELECT dictGetInt64('rd', 'v', 'missing')", None)
+            .unwrap();
+        assert_eq!(r.rows, vec![vec![JsonValue::Int(-5)]]);
+
+        // B4: slow reload scanning v1 racing newer acknowledged RELOAD scanning v2.
+        let (p2_tx, p2_rx) = mpsc::channel();
+        let (rel2_tx, rel2_rx) = mpsc::channel();
+        let rel2_rx = Arc::new(Mutex::new(rel2_rx));
+        let fired2 = Arc::new(AtomicBool::new(false));
+        let fired2_c = Arc::clone(&fired2);
+        db.dictionaries().set_reload_before_install_hook(Some(Arc::new(move |name| {
+            if name == "rd" && !fired2_c.swap(true, Ordering::SeqCst) {
+                let _ = p2_tx.send(());
+                let _ = rel2_rx.lock().unwrap().recv_timeout(Duration::from_secs(5));
+            }
+        })));
+
+        let db_bg2 = Arc::clone(&db);
+        let t2 = thread::spawn(move || {
+            db_bg2.dictionaries().reload_dictionary_from_table("rd", db_bg2.custom_tables())
+        });
+        p2_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        db.dictionaries().set_reload_before_install_hook(None);
+
+        db.query_as_role("INSERT INTO s2 VALUES ('2', 999)", None).unwrap();
+        db.query_as_role("RELOAD DICTIONARY rd", None).unwrap();
+        let _ = rel2_tx.send(());
+        let _ = t2.join().unwrap();
+
+        let r2 = db
+            .query_as_role("SELECT dictGetInt64('rd', 'v', '2')", None)
+            .unwrap();
+        assert_eq!(r2.rows, vec![vec![JsonValue::Int(999)]]);
+
+        drop(db);
+        let reopened = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        let def_after = reopened.dictionaries().get_dictionary("rd").unwrap().unwrap();
+        assert_eq!(def_after.source, DictionarySource::Table("s2".into()));
+        let r3 = reopened
+            .query_as_role(
+                "SELECT dictGetInt64('rd', 'v', 'missing'), dictGetInt64('rd', 'v', '2')",
+                None,
+            )
+            .unwrap();
+        assert_eq!(r3.rows, vec![vec![JsonValue::Int(-5), JsonValue::Int(999)]]);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn r2_a5_a9_a10_level1_parity_and_worker_context_forwarding() {
+        let dir = temp_dir("a5_a9_a10");
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        db.query_as_role(
+            "CREATE TABLE bad_src (id String, v Int64) ENGINE = MergeTree() ORDER BY id",
+            None,
+        )
+        .unwrap();
+        db.query_as_role("INSERT INTO bad_src VALUES ('not_a_uint', 7)", None).unwrap();
+
+        with_raft_apply_entry_for_test(0, 10, || {
+            let _l1 = ApplyLevelScope::enter(1);
+
+            // A5(b): LIFETIME(MIN 1 MAX 2) stores 2 at level 1.
+            db.query_as_role(
+                "CREATE DICTIONARY d_life (id String, v Int64 DEFAULT 0) PRIMARY KEY id \
+                 LAYOUT(HASHED()) LIFETIME(MIN 1 MAX 2)",
+                None,
+            )
+            .unwrap();
+            assert_eq!(
+                db.dictionaries().get_dictionary("d_life").unwrap().unwrap().lifetime_secs,
+                2
+            );
+
+            // A5(a2): failed plain CREATE installs empty def at level 1 so retry hits already exists.
+            assert!(
+                db.query_as_role(
+                    "CREATE DICTIONARY d_fail (id String, v Int64 DEFAULT 0) PRIMARY KEY id \
+                     SOURCE(CLICKHOUSE(TABLE 'bad_src')) LAYOUT(FLAT()) LIFETIME(0)",
+                    None,
+                )
+                .is_err()
+            );
+            assert!(db.dictionaries().get_dictionary("d_fail").unwrap().is_some());
+            let retry_err = db
+                .query_as_role(
+                    "CREATE DICTIONARY d_fail (id String, v Int64 DEFAULT 0) PRIMARY KEY id \
+                     LAYOUT(FLAT()) LIFETIME(0)",
+                    None,
+                )
+                .unwrap_err();
+            assert!(retry_err.to_string().to_ascii_lowercase().contains("already exists"));
+
+            // A5(c): RELOAD over missing source succeeds at level 1.
+            db.query_as_role(
+                "CREATE DICTIONARY d_miss (id String, v Int64 DEFAULT 0) PRIMARY KEY id \
+                 SOURCE(CLICKHOUSE(TABLE 'no_such_tbl')) LAYOUT(HASHED()) LIFETIME(0)",
+                None,
+            )
+            .unwrap();
+            assert!(db.query_as_role("RELOAD DICTIONARY d_miss", None).is_ok());
+
+            // A5(e): Int64 coercion of Float(1.5) keeps String("1.5") at level 1.
+            assert_eq!(
+                DictionaryAttrType::Int64.coerce(&JsonValue::Float(1.5)),
+                DictValue::String("1.5".into())
+            );
+
+            // A5(d): DEFAULT eval errors are ignored at level 1.
+            db.query_as_role(
+                "CREATE DICTIONARY d_def (id String, v String DEFAULT dictGet('no_dict', 'a', 'k'), \
+                 ts DateTime64(3) DEFAULT 0) PRIMARY KEY id LAYOUT(HASHED()) LIFETIME(0)",
+                None,
+            )
+            .unwrap();
+            db.dictionaries()
+                .upsert_rows(
+                    "d_def",
+                    vec![BTreeMap::from([
+                        ("id".into(), DictValue::String("k1".into())),
+                        ("v".into(), DictValue::String("ok".into())),
+                        ("ts".into(), DictValue::String("2026-04-19 12:34:56.789".into())),
+                    ])],
+                )
+                .unwrap();
+
+            // A5(f): dictGetDateTime keeps raw as_i64().unwrap_or(0) at level 1.
+            let dt_r = db
+                .query_as_role("SELECT dictGetDateTime('d_def', 'ts', 'k1')", None)
+                .unwrap();
+            assert_eq!(dt_r.rows, vec![vec![JsonValue::Int(0)]]);
+
+            // A5(a): failed CREATE OR REPLACE installs empty def at level 1.
+            assert!(
+                db.query_as_role(
+                    "CREATE OR REPLACE DICTIONARY d_def (id String, v Int64 DEFAULT 0) PRIMARY KEY id \
+                     SOURCE(CLICKHOUSE(TABLE 'bad_src')) LAYOUT(FLAT()) LIFETIME(0)",
+                    None,
+                )
+                .is_err()
+            );
+            assert_eq!(db.dictionaries().entry_count("d_def").unwrap(), 0);
+
+            // A10: unknown dictionary returns silent fallbacks at level 1.
+            let r = db
+                .query_as_role(
+                    "SELECT dictGet('no_dict', 'a', 'k'), dictHas('no_dict', 'k'), \
+                     dictGetOrDefault('no_dict', 'a', 'k', 'fb'), dictGetOrNull('no_dict', 'a', 'k')",
+                    None,
+                )
+                .unwrap();
+            assert_eq!(
+                r.rows,
+                vec![vec![
+                    JsonValue::Null,
+                    JsonValue::Int(0),
+                    JsonValue::String("fb".into()),
+                    JsonValue::Null,
+                ]]
+            );
+
+            // A9: scoped pool workers inherit apply level and in-apply flag.
+            let worker_flags = crate::query::morsel::run_scoped_map(2, 2, |_| {
+                (
+                    crate::cluster::apply_level::dict_apply_semantics_at_least(
+                        LEVEL_DICTIONARY_LOOKUP_ERRORS,
+                    ),
+                    crate::cluster::apply_level::dict_in_replicated_apply(),
+                )
+            });
+            assert_eq!(worker_flags, vec![(false, true), (false, true)]);
+        });
+
+        // A10: level 2 surfaces errors on all four lookup functions.
+        with_raft_apply_entry_for_test(0, 11, || {
+            let _l2 = ApplyLevelScope::enter(LEVEL_DICTIONARY_LOOKUP_ERRORS);
+            for q in [
+                "SELECT dictGet('no_dict', 'a', 'k')",
+                "SELECT dictHas('no_dict', 'k')",
+                "SELECT dictGetOrDefault('no_dict', 'a', 'k', 'fb')",
+                "SELECT dictGetOrNull('no_dict', 'a', 'k')",
+            ] {
+                assert!(db.query_as_role(q, None).is_err(), "{q} must error at level 2");
+            }
+        });
+
+        // Outside apply: LIFETIME(MIN 1 MAX 2) stores 1, and Float(1.5) coerces to Int64(1).
+        db.query_as_role(
+            "CREATE DICTIONARY d_life_dir (id String, v Int64 DEFAULT 0) PRIMARY KEY id \
+             LAYOUT(HASHED()) LIFETIME(MIN 1 MAX 2)",
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            db.dictionaries().get_dictionary("d_life_dir").unwrap().unwrap().lifetime_secs,
+            1
+        );
+        assert_eq!(
+            DictionaryAttrType::Int64.coerce(&JsonValue::Float(1.5)),
+            DictValue::Int64(1)
+        );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn r2_a6_legacy_dev_datetime_fixture_and_non_datetime_attributes() {
+        let dir = temp_dir("a6_legacy_dt");
+        let dict_dir = dir.join("dictionaries");
+        fs::create_dir_all(&dict_dir).unwrap();
+        // Exact legacy format written by older builds: "type":"DateTime64(6)" without
+        // "datetime_precision", and nested JSON-quoted string timestamps.
+        let legacy_json = r#"{"version":1,"def":{"name":"ts_dict","layout":"HASHED","primary_keys":["id"],"attributes":[{"name":"ts3","type":"DateTime64(6)","default":0},{"name":"ts0","type":"DateTime64(6)","default":0},{"name":"epoch_i","type":"Int64","default":0},{"name":"epoch_s","type":"String","default":""}],"source":{"kind":"Inline"},"lifetime_secs":0,"created_ns":1,"last_reloaded_ns":1,"last_loaded_epoch_secs":1},"rows":[{"id":"e1","ts3":"\"2026-04-19 12:34:56.789\"","ts0":"\"2026-04-19 12:34:56\"","epoch_i":1776602096,"epoch_s":"1776602096"}]}"#;
+        fs::write(dict_dir.join("ts_dict.json"), legacy_json).unwrap();
+
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        assert_eq!(db.dictionaries().attr_datetime_precision("ts_dict", "ts3"), Some(3));
+        assert_eq!(db.dictionaries().attr_datetime_precision("ts_dict", "ts0"), Some(0));
+        assert_eq!(db.dictionaries().attr_datetime_precision("ts_dict", "epoch_i"), None);
+        assert_eq!(db.dictionaries().attr_datetime_precision("ts_dict", "epoch_s"), None);
+
+        let r = db
+            .query_as_role(
+                "SELECT dictGetDateTime('ts_dict', 'ts3', 'e1'), \
+                 toYear(dictGetDateTime('ts_dict', 'ts3', 'e1')), \
+                 dictGetDateTime('ts_dict', 'ts0', 'e1'), \
+                 dictGetDateTime('ts_dict', 'epoch_i', 'e1'), \
+                 toYear(dictGetDateTime('ts_dict', 'epoch_i', 'e1')), \
+                 dictGetDateTime('ts_dict', 'epoch_s', 'e1')",
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            r.rows,
+            vec![vec![
+                JsonValue::Int(1_776_602_096_789),
+                JsonValue::Int(2026),
+                JsonValue::Int(1_776_602_096),
+                JsonValue::Int(1_776_602_096),
+                JsonValue::Int(2026),
+                JsonValue::Int(1_776_602_096),
+            ]]
+        );
+        drop(db);
+
+        // Explicit DateTime64(6) must not be downgraded to 3 even if rows have .789.
+        let dir2 = temp_dir("a6_explicit_dt6");
+        {
+            let db2 = TrajectDb::open(DbConfig::new(&dir2)).unwrap();
+            db2.query_as_role(
+                "CREATE DICTIONARY dt6 (id String, ts DateTime64(6) DEFAULT 0) PRIMARY KEY id \
+                 LAYOUT(HASHED()) LIFETIME(0)",
+                None,
+            )
+            .unwrap();
+            db2.dictionaries()
+                .upsert_rows(
+                    "dt6",
+                    vec![BTreeMap::from([
+                        ("id".into(), DictValue::String("e1".into())),
+                        ("ts".into(), DictValue::String("2026-04-19 12:34:56.789".into())),
+                    ])],
+                )
+                .unwrap();
+        }
+        {
+            let db2 = TrajectDb::open(DbConfig::new(&dir2)).unwrap();
+            assert_eq!(db2.dictionaries().attr_datetime_precision("dt6", "ts"), Some(6));
+            let r = db2
+                .query_as_role("SELECT dictGetDateTime('dt6', 'ts', 'e1')", None)
+                .unwrap();
+            assert_eq!(r.rows, vec![vec![JsonValue::Int(1_776_602_096_789_000)]]);
+        }
+        let _ = fs::remove_dir_all(dir);
+        let _ = fs::remove_dir_all(dir2);
+    }
+
+    #[test]
+    fn r2_a7_empty_allowlist_fails_closed_on_reload_and_replicated_create_file_is_deterministic() {
+        let dir = temp_dir("a7_allowlist");
+        let allow_dir = dir.join("allowed");
+        fs::create_dir_all(&allow_dir).unwrap();
+        let src_file = allow_dir.join("d.json");
+        fs::write(&src_file, r#"[{"id":"k1","v":"initial"}]"#).unwrap();
+
+        {
+            let mut cfg = DbConfig::new(&dir);
+            cfg.dictionary_allowed_file_dirs = vec![allow_dir.clone()];
+            let db = TrajectDb::open(cfg).unwrap();
+            db.query_as_role(
+                &format!(
+                    "CREATE DICTIONARY fd (id String, v String DEFAULT '') PRIMARY KEY id \
+                     SOURCE(FILE(PATH '{}')) LAYOUT(HASHED()) LIFETIME(1)",
+                    src_file.display()
+                ),
+                None,
+            )
+            .unwrap();
+        }
+        fs::write(&src_file, r#"[{"id":"k1","v":"replaced"}]"#).unwrap();
+        {
+            let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+            backdate_dict(db.dictionaries(), "fd", 10);
+            assert!(matches!(
+                db.query_as_role("RELOAD DICTIONARY fd", None),
+                Err(DbError::PermissionDenied(_))
+            ));
+            let _ = db.query_as_role("SYSTEM RELOAD DICTIONARIES", None);
+            let r = db
+                .query_as_role("SELECT dictGet('fd', 'v', 'k1')", None)
+                .unwrap();
+            assert_eq!(r.rows, vec![vec![JsonValue::String("initial".into())]]);
+        }
+
+        // Replicated CREATE FILE gives identical error on replicas with different allowlists.
+        let r_a_dir = temp_dir("a7_rep_a");
+        let r_b_dir = temp_dir("a7_rep_b");
+        let mut cfg_a = DbConfig::new(&r_a_dir);
+        cfg_a.dictionary_allowed_file_dirs = vec![allow_dir.clone()];
+        let db_a = TrajectDb::open(cfg_a).unwrap();
+        let db_b = TrajectDb::open(DbConfig::new(&r_b_dir)).unwrap();
+        let sql = format!(
+            "CREATE DICTIONARY rep_fd (id String, v String DEFAULT '') PRIMARY KEY id \
+             SOURCE(FILE(PATH '{}')) LAYOUT(HASHED()) LIFETIME(0)",
+            src_file.display()
+        );
+        let err_a = with_raft_apply_entry_for_test(0, 1, || db_a.query_as_role(&sql, None))
+            .unwrap_err()
+            .to_string();
+        let err_b = with_raft_apply_entry_for_test(0, 1, || db_b.query_as_role(&sql, None))
+            .unwrap_err()
+            .to_string();
+        assert_eq!(err_a, err_b);
+
+        let _ = fs::remove_dir_all(dir);
+        let _ = fs::remove_dir_all(r_a_dir);
+        let _ = fs::remove_dir_all(r_b_dir);
+    }
+
+    #[test]
+    fn r2_b1_system_reload_dictionaries_skips_dangling_and_preserves_admin_dict_rows() {
+        let dir = temp_dir("b1_sys_reload");
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        db.create_role(role("adm_rls", false, true, true)).unwrap();
+        db.create_policy(policy("p_us", "src_c", "adm_rls", "region", "us")).unwrap();
+
+        db.query_as_role(
+            "CREATE TABLE src_a (id String, v String) ENGINE = MergeTree() ORDER BY id",
+            None,
+        )
+        .unwrap();
+        db.query_as_role(
+            "CREATE TABLE src_c (id String, v String, region String) ENGINE = MergeTree() ORDER BY id",
+            None,
+        )
+        .unwrap();
+        db.query_as_role("INSERT INTO src_a VALUES ('a1', 'v1')", None).unwrap();
+        db.query_as_role(
+            "INSERT INTO src_c VALUES ('cu', 'u1', 'us'), ('ce', 'e1', 'eu')",
+            None,
+        )
+        .unwrap();
+        db.query_as_role(
+            "CREATE DICTIONARY a_ok (id String, v String DEFAULT '') PRIMARY KEY id \
+             SOURCE(CLICKHOUSE(TABLE 'src_a')) LAYOUT(HASHED()) LIFETIME(0)",
+            None,
+        )
+        .unwrap();
+        db.query_as_role(
+            "CREATE DICTIONARY b_dangling (id String, v String DEFAULT '') PRIMARY KEY id \
+             SOURCE(CLICKHOUSE(TABLE 'missing_src')) LAYOUT(HASHED()) LIFETIME(0)",
+            None,
+        )
+        .unwrap();
+        db.query_as_role(
+            "CREATE DICTIONARY c_ok (id String, v String DEFAULT '') PRIMARY KEY id \
+             SOURCE(CLICKHOUSE(TABLE 'src_c')) LAYOUT(HASHED()) LIFETIME(0)",
+            None,
+        )
+        .unwrap();
+        db.query_as_role("INSERT INTO src_a VALUES ('a2', 'v2')", None).unwrap();
+        db.query_as_role("INSERT INTO src_c VALUES ('ce2', 'e2', 'eu')", None).unwrap();
+
+        // Direct SYSTEM RELOAD DICTIONARIES must not abort at b_dangling and must keep eu rows.
+        assert!(db.query_as_role("SYSTEM RELOAD DICTIONARIES", Some("adm_rls")).is_ok());
+        let r = db
+            .query_as_role(
+                "SELECT dictHas('a_ok', 'a2'), dictHas('c_ok', 'ce'), dictHas('c_ok', 'ce2')",
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            r.rows,
+            vec![vec![JsonValue::Int(1), JsonValue::Int(1), JsonValue::Int(1)]]
+        );
+
+        // Level-1 apply parity.
+        db.query_as_role("INSERT INTO src_c VALUES ('ce3', 'e3', 'eu')", None).unwrap();
+        with_raft_apply_entry_for_test(0, 5, || {
+            let _l1 = ApplyLevelScope::enter(1);
+            assert!(db.query_as_role("SYSTEM RELOAD DICTIONARIES", Some("adm_rls")).is_ok());
+        });
+        let r2 = db
+            .query_as_role("SELECT dictHas('c_ok', 'ce3')", None)
+            .unwrap();
+        assert_eq!(r2.rows, vec![vec![JsonValue::Int(1)]]);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn r2_b3_describe_table_builtin_not_shadowed_by_dictionary() {
+        let dir = temp_dir("b3_describe_shadow");
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        let baseline_spans = db.query_as_role("DESCRIBE TABLE spans", None).unwrap().rows;
+        let baseline_traces = db.query_as_role("DESCRIBE TABLE traces", None).unwrap().rows;
+
+        db.create_role(role("r1", false, false, true)).unwrap();
+        db.create_role(role("r2", false, false, false)).unwrap();
+        db.query_as_role(
+            "CREATE DICTIONARY spans (fake_k String, fake_v Int64 DEFAULT 0) PRIMARY KEY fake_k \
+             LAYOUT(HASHED()) LIFETIME(0)",
+            None,
+        )
+        .unwrap();
+        db.query_as_role(
+            "CREATE DICTIONARY traces (fake_k String, fake_v Int64 DEFAULT 0) PRIMARY KEY fake_k \
+             LAYOUT(HASHED()) LIFETIME(0)",
+            Some("r1"),
+        )
+        .unwrap();
+
+        assert_eq!(
+            db.query_as_role("DESCRIBE TABLE spans", None).unwrap().rows,
+            baseline_spans
+        );
+        assert_eq!(
+            db.query_as_role("DESCRIBE TABLE traces", Some("r2")).unwrap().rows,
+            baseline_traces
+        );
         let _ = fs::remove_dir_all(dir);
     }
 }

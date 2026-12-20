@@ -620,6 +620,9 @@ fn test_dictionaries_hashed_complex_json_reload_table_reload_and_persistence() {
             60,
         );
         store
+            .set_allowed_file_dirs(vec![dir.clone()])
+            .expect("set allowed file dirs");
+        store
             .create_dictionary(pricing_def, false)
             .expect("create pricing dict");
 

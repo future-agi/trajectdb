@@ -73,6 +73,7 @@ The following [constructor expressions](https://github.com/future-agi/trajectdb/
 | `encryption_key` | `None` |
 | `key_ring` | `None` |
 | `copy_allowed_dir` | `None` |
+| `dictionary_allowed_file_dirs` | `Vec::new()` |
 | `cold_store` | `None` |
 | `object_store_primary` | `false` |
 | `object_store_prefix` | `"trajectdb".to_string()` |
@@ -125,6 +126,7 @@ The following [constructor expressions](https://github.com/future-agi/trajectdb/
 | `--cors-allowed-origins` | value | `TRAJECTDB_CORS_ALLOWED_ORIGINS` | Unset |
 | `--data` | value | `TRAJECTDB_DATA_DIR` | ./trajectdb_data |
 | `--data-dir` | value | `TRAJECTDB_DATA_DIR` | Unset |
+| `--dictionary-allowed-file-dirs` | repeatable | `TRAJECTDB_DICTIONARY_ALLOWED_FILE_DIRS` | Unset |
 | `--disable-query-cache` | switch | `TRAJECTDB_DISABLE_QUERY_CACHE` | Off |
 | `--drain-secs` | value | `TRAJECTDB_DRAIN_SECS` | 2 s |
 | `--exit-on-storage-fault` | switch | `TRAJECTDB_EXIT_ON_STORAGE_FAULT` | On for Multi-Raft replicas, otherwise off. `TRAJECTDB_EXIT_ON_STORAGE_FAULT=0` turns it off |
@@ -956,6 +958,7 @@ The following [constructor expressions](https://github.com/future-agi/trajectdb/
 - `TRAJECTDB_COMPACTOR_STALL_SECS`
 - `TRAJECTDB_COORD_QUERY_CACHE`
 - `TRAJECTDB_DATA_DIR`
+- `TRAJECTDB_DICTIONARY_ALLOWED_FILE_DIRS`
 - `TRAJECTDB_EXIT_ON_STORAGE_FAULT`
 - `TRAJECTDB_GC_GRACE_SECS`
 - `TRAJECTDB_KMS_AWS_ACCESS_KEY`

@@ -236,7 +236,7 @@ fn usage_text() -> String {
                                  [--api-keys-file PATH] [--kms-key-file PATH | --kms-key-env VAR]\n\
                                  [--kms-provider local|vault|aws|gcp --kms-key-id ID [--kms-endpoint URL]]\n\
                                  [--oidc-issuer URL --oidc-audience AUD [--oidc-jwks-file PATH | --oidc-jwks-uri URL]]\n\
-                                 [--audit-log-path PATH] [--audit-on-failure fail-operation|continue|shutdown] [--copy-allowed-dir DIR]\n\
+                                 [--audit-log-path PATH] [--audit-on-failure fail-operation|continue|shutdown] [--copy-allowed-dir DIR] [--dictionary-allowed-file-dirs DIR]\n\
                                  [--object-store URI | --object-store-dir DIR] [--object-store-primary] [--object-store-prefix P]\n\
                                  [--stateless-s3 [--stateless-s3-durability sync|async] [--stateless-s3-snapshot-every N] [--gc-grace-secs N]]\n\
                                  [--clickhouse-tcp-port PORT] [--wal-fsync-every N]\n\
@@ -469,6 +469,32 @@ fn parse_cors_allow_origins(parsed: &ParsedArgs) -> Result<Vec<String>> {
     Ok(validated)
 }
 
+fn parse_dictionary_allowed_file_dirs(parsed: &ParsedArgs) -> Result<Vec<PathBuf>> {
+    let mut raw_entries = parsed.vals("--dictionary-allowed-file-dirs");
+    if raw_entries.is_empty()
+        && let Ok(val) = env::var("TRAJECTDB_DICTIONARY_ALLOWED_FILE_DIRS")
+        && !val.trim().is_empty()
+    {
+        raw_entries.push(val);
+    }
+    let mut dirs = Vec::new();
+    for raw in raw_entries {
+        for part in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            let p = PathBuf::from(part);
+            if !p.is_dir() {
+                return Err(DbError::InvalidArgument(format!(
+                    "--dictionary-allowed-file-dirs requires an existing directory, got '{part}'"
+                )));
+            }
+            let canon = fs::canonicalize(&p).unwrap_or(p);
+            if !dirs.contains(&canon) {
+                dirs.push(canon);
+            }
+        }
+    }
+    Ok(dirs)
+}
+
 /// Only the process that reads the data may grant access. Do not inherit
 /// cold-store credentials or settings as authorization to query external data.
 /// The S3 and GCS CA files are the one shared input: they only choose which HTTPS
@@ -538,6 +564,7 @@ fn open_local_sql(parsed: &ParsedArgs, data_dir: &Path) -> Result<TrajectDb> {
     // applying TTL or dropping delete rows, so this node keeps the rows its peers keep.
     if data_dir_is_multi_raft_member(data_dir) {
         db.custom_tables().set_multi_raft_member(true);
+        db.dictionaries().set_multi_raft_member(true);
     }
     Ok(db)
 }
@@ -1607,6 +1634,7 @@ fn print_serve_usage() {
            --wan-poll-ms N                      Background WAN replicator poll interval in ms (default: 100, env: TRAJECTDB_WAN_POLL_MS)\n\
            --wan-max-retained-bytes N           Outbound WAN log bytes kept for one peer; a peer further behind is marked needs_resync and must be rebuilt from a full copy (default: 1073741824, 0 = no cap; env: TRAJECTDB_WAN_MAX_RETAINED_BYTES)\n\
            --copy-allowed-dir DIR               Server root for backup/tape/PITR (default: <data_dir>/backups), COPY/Iceberg (default: <data_dir>/exports) and DLPack rings (default: <data_dir>/dlpack; e.g. /dev/shm for shared-memory rings). Overrides TRAJECTDB_COPY_ALLOWED_DIR on this start.\n\
+           --dictionary-allowed-file-dirs DIR   Allow admin SOURCE(FILE(...)) dictionary reads under DIR (repeatable or comma-separated; env: TRAJECTDB_DICTIONARY_ALLOWED_FILE_DIRS)\n\
            --cors-allow-origin ORIGIN           Explicit CORS allowlist origin(s) (repeatable or comma-separated, '*' forbidden; env: TRAJECTDB_CORS_ALLOW_ORIGINS)\n\
            --run-crypto-post                    Run FIPS 140-3 style 11-engine Crypto POST on startup (env: TRAJECTDB_RUN_CRYPTO_POST)\n\
            --disable-query-cache                Disable the SQL query result cache (env: TRAJECTDB_DISABLE_QUERY_CACHE)\n\
@@ -3634,6 +3662,7 @@ fn cmd_serve(args: &[String]) -> Result<()> {
             "--wan-poll-ms",
             "--wan-max-retained-bytes",
             "--copy-allowed-dir",
+            "--dictionary-allowed-file-dirs",
         ],
         &[
             "--pii-redact",
@@ -4124,6 +4153,7 @@ fn cmd_serve(args: &[String]) -> Result<()> {
             cfg.copy_allowed_dir = Some(PathBuf::from(trimmed));
         }
     }
+    cfg.dictionary_allowed_file_dirs = parse_dictionary_allowed_file_dirs(&parsed)?;
     if parsed.bool_or_env("--run-crypto-post", "TRAJECTDB_RUN_CRYPTO_POST") {
         cfg = cfg.with_run_crypto_post_on_open(true);
     }
@@ -9674,6 +9704,7 @@ fn cmd_compact(args: &[String]) -> Result<()> {
         let db = TrajectDb::open_path(data_dir)?;
         if multi_raft_member {
             db.custom_tables().set_multi_raft_member(true);
+            db.dictionaries().set_multi_raft_member(true);
         }
         if let Some(tbl) = table_opt
             && !tbl.eq_ignore_ascii_case("spans")
