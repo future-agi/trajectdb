@@ -3616,6 +3616,10 @@ pub struct PgTableColumnDdlState {
     /// Historical pre-rename column name -> current target column name so crash/replay of a
     /// pre-rename `Relation` message translates tuples instead of dropping the renamed column.
     pub rename_aliases: BTreeMap<String, String>,
+    /// Column name -> whether the PostgreSQL column was nullable (`NOT attnotnull`) at last known
+    /// schema. Used so DELETE tombstones substitute a placeholder only for non-Nullable float
+    /// columns and leave Nullable float columns as `NULL`.
+    pub nullable_columns: BTreeMap<String, bool>,
 }
 
 impl PgTableColumnDdlState {
@@ -3624,6 +3628,7 @@ impl PgTableColumnDdlState {
             && self.attnums.is_empty()
             && self.retired_columns.is_empty()
             && self.rename_aliases.is_empty()
+            && self.nullable_columns.is_empty()
     }
 
     fn to_json(&self) -> JsonValue {
@@ -3656,6 +3661,13 @@ impl PgTableColumnDdlState {
             }
             m.insert("rename_aliases".into(), JsonValue::Object(ra));
         }
+        if !self.nullable_columns.is_empty() {
+            let mut nc = BTreeMap::new();
+            for (k, v) in &self.nullable_columns {
+                nc.insert(k.clone(), JsonValue::Bool(*v));
+            }
+            m.insert("nullable_columns".into(), JsonValue::Object(nc));
+        }
         JsonValue::Object(m)
     }
 
@@ -3686,6 +3698,13 @@ impl PgTableColumnDdlState {
             for (k, val) in obj {
                 if let Some(s) = val.as_str() {
                     out.rename_aliases.insert(k.clone(), s.to_string());
+                }
+            }
+        }
+        if let Some(obj) = v.get("nullable_columns").and_then(|x| x.as_object()) {
+            for (k, val) in obj {
+                if let Some(b) = val.as_bool() {
+                    out.nullable_columns.insert(k.clone(), b);
                 }
             }
         }
@@ -4078,6 +4097,12 @@ pub trait PgCdcSink: Send + Sync {
         let _ = (target_table, version_col, above, at_most);
         Ok(None)
     }
+
+    /// Return whether `column_name` in `target_table` is declared `Nullable(...)`, if the sink
+    /// can inspect local table metadata without a network round-trip.
+    fn column_is_nullable(&self, _target_table: &str, _column_name: &str) -> Option<bool> {
+        None
+    }
 }
 
 /// Parse the `COUNT(*)` cell of a local [`LocalTrajectDbSink`] `count_live_rows` query
@@ -4129,6 +4154,15 @@ impl LocalTrajectDbSink {
 }
 
 impl PgCdcSink for LocalTrajectDbSink {
+    fn column_is_nullable(&self, target_table: &str, column_name: &str) -> Option<bool> {
+        let schema = self.db.custom_tables().describe_table(target_table).ok()?;
+        schema
+            .columns
+            .iter()
+            .find(|c| c.name == column_name)
+            .map(|c| c.col_type.is_nullable())
+    }
+
     fn execute_ddl(&self, sql: &str) -> Result<()> {
         let _ = self.db.query(sql)?;
         Ok(())
@@ -8479,6 +8513,7 @@ impl PgMirrorRunner {
                     .and_then(|x| x.as_deref())
                     .map(|s| s == "t" || s == "true")
                     .unwrap_or(true);
+                ddl_state.nullable_columns.insert(name.to_string(), nullable);
                 if let Some(tm) = row
                     .get(3)
                     .and_then(|x| x.as_deref())
@@ -12520,6 +12555,34 @@ impl PgMirrorRunner {
         Ok(fetched)
     }
 
+    /// Return whether `col_name` on `rel` is declared `Nullable(...)` in PostgreSQL or in the
+    /// local TrajectDB sink schema. Returns `false` when unknown so tombstones on non-Nullable
+    /// float columns keep a safe finite placeholder.
+    fn tombstone_float_column_is_nullable(&self, rel: &PgRelation, col_name: &str) -> bool {
+        let full_key = format!("{}.{}", rel.namespace, rel.name);
+        if let Ok(cache) = self.introspected_ddl_cache.lock()
+            && let Some(nullable) = cache
+                .get(&full_key)
+                .and_then(|st| st.nullable_columns.get(col_name))
+                .copied()
+        {
+            return nullable;
+        }
+        if let Ok(ck) = self.checkpoint.lock()
+            && let Some(nullable) = ck
+                .table_column_ddl
+                .get(&full_key)
+                .and_then(|st| st.nullable_columns.get(col_name))
+                .copied()
+        {
+            return nullable;
+        }
+        let target = self.cfg.destination_table_name(&rel.namespace, &rel.name);
+        self.sink
+            .column_is_nullable(&target, col_name)
+            .unwrap_or(false)
+    }
+
     fn build_row_from_tuple(
         &self,
         rel: &PgRelation,
@@ -12540,7 +12603,10 @@ impl PgMirrorRunner {
         for (col, val) in rel.columns.iter().zip(tuple.iter()) {
             let jv = match val {
                 PgTupleCol::Null => {
-                    if is_tombstone && matches!(col.type_oid, 700 | 701) {
+                    if is_tombstone
+                        && matches!(col.type_oid, 700 | 701)
+                        && !self.tombstone_float_column_is_nullable(rel, &col.name)
+                    {
                         JsonValue::Float(0.0)
                     } else {
                         JsonValue::Null
@@ -12549,7 +12615,9 @@ impl PgMirrorRunner {
                 PgTupleCol::Text(s) => pg_text_value_to_json(col.type_oid, s),
                 PgTupleCol::UnchangedToast => {
                     if is_tombstone {
-                        if matches!(col.type_oid, 700 | 701) {
+                        if matches!(col.type_oid, 700 | 701)
+                            && !self.tombstone_float_column_is_nullable(rel, &col.name)
+                        {
                             JsonValue::Float(0.0)
                         } else {
                             JsonValue::Null
@@ -18436,12 +18504,25 @@ mod tests {
                 ("id".into(), 20, false),
                 ("score".into(), 701, false),
                 ("weight".into(), 700, false),
+                ("opt_score".into(), 701, true),
+                ("opt_weight".into(), 700, true),
             ],
             &["id".into()],
             PgCdcCompatColumns::default(),
         )
         .unwrap();
         db.query(&ddl).unwrap();
+
+        // Direct NULL into non-Nullable float columns is refused while Nullable float columns
+        // accept NULL.
+        assert!(
+            db.query(
+                "INSERT INTO pg_nf_del (id, score, weight, opt_score, opt_weight) \
+                 VALUES (99, NULL, 1.0, NULL, NULL)"
+            )
+            .is_err(),
+            "NULL into non-Nullable mirrored Float64 column must be refused"
+        );
 
         let sink: Arc<dyn PgCdcSink> = Arc::new(LocalTrajectDbSink::new(db.clone()));
         let mut cfg = PgMirrorConfig::new(
@@ -18483,6 +18564,18 @@ mod tests {
                     type_oid: 700,
                     type_mod: -1,
                 },
+                PgRelationColumn {
+                    is_key: false,
+                    name: "opt_score".into(),
+                    type_oid: 701,
+                    type_mod: -1,
+                },
+                PgRelationColumn {
+                    is_key: false,
+                    name: "opt_weight".into(),
+                    type_oid: 700,
+                    type_mod: -1,
+                },
             ],
         };
 
@@ -18493,6 +18586,8 @@ mod tests {
                     PgTupleCol::Text("1".into()),
                     PgTupleCol::Text("3.5".into()),
                     PgTupleCol::Text("1.25".into()),
+                    PgTupleCol::Text("2.5".into()),
+                    PgTupleCol::Null,
                 ],
                 None,
                 false,
@@ -18514,17 +18609,33 @@ mod tests {
             vec![vec![JsonValue::Int(1)]]
         );
 
-        // Key-only DELETE old_tuple (non-key NOT NULL real/double precision columns arrive as Null).
+        // Key-only DELETE old_tuple: non-Nullable OID 700/701 columns receive 0.0 placeholder so
+        // the tombstone passes non-Nullable validation, while Nullable OID 700/701 columns keep
+        // JsonValue::Null (never overwritten with 0.0).
         let mut tomb = runner
             .build_tombstone_from_tuple(
                 &rel,
                 &[
                     PgTupleCol::Text("1".into()),
                     PgTupleCol::Null,
+                    PgTupleCol::UnchangedToast,
                     PgTupleCol::Null,
+                    PgTupleCol::UnchangedToast,
                 ],
             )
             .unwrap();
+        assert_eq!(tomb.get("score"), Some(&JsonValue::Float(0.0)));
+        assert_eq!(tomb.get("weight"), Some(&JsonValue::Float(0.0)));
+        assert_eq!(
+            tomb.get("opt_score"),
+            Some(&JsonValue::Null),
+            "Nullable OID 701 column must stay NULL in DELETE tombstone"
+        );
+        assert_eq!(
+            tomb.get("opt_weight"),
+            Some(&JsonValue::Null),
+            "Nullable OID 700 column must stay NULL in DELETE tombstone"
+        );
         tomb.insert(
             PgCdcCompatColumns::default().version_col().into(),
             JsonValue::Int(2),
@@ -18540,6 +18651,16 @@ mod tests {
             db.query("SELECT count() FROM pg_nf_del FINAL").unwrap().rows,
             vec![vec![JsonValue::Int(0)]],
             "tombstoned row must disappear under ReplacingMergeTree FINAL"
+        );
+        let del_col = PgCdcCompatColumns::default().is_deleted_col();
+        assert_eq!(
+            db.query(&format!(
+                "SELECT opt_score, opt_weight FROM pg_nf_del WHERE `{del_col}` = 1"
+            ))
+            .unwrap()
+            .rows,
+            vec![vec![JsonValue::Null, JsonValue::Null]],
+            "stored tombstone row must keep Nullable float columns as NULL"
         );
 
         let _ = std::fs::remove_dir_all(&dir);

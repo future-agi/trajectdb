@@ -16,14 +16,17 @@ use crate::error::{DbError, Result};
 pub fn format_f64_shortest(f: f64) -> String {
     #[cfg(feature = "full")]
     {
-        if f.is_nan() {
-            return "nan".to_string();
-        } else if f.is_infinite() {
-            return if f.is_sign_negative() {
-                "-inf".to_string()
-            } else {
-                "inf".to_string()
-            };
+        if !f.is_finite() {
+            if crate::cluster::apply_level::non_finite_float_semantics_enabled() {
+                if f.is_nan() {
+                    return "nan".to_string();
+                } else if f.is_sign_negative() {
+                    return "-inf".to_string();
+                } else {
+                    return "inf".to_string();
+                }
+            }
+            return f.to_string();
         }
     }
     f.to_string()

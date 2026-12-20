@@ -1328,9 +1328,7 @@ pub(crate) fn parse_non_finite_float_ident(ident: &str) -> Option<f64> {
 /// Multi-Raft apply so mixed-version replicas compute identical values.
 #[inline]
 fn non_finite_sql_enabled() -> bool {
-    crate::cluster::apply_level::apply_semantics_at_least(
-        crate::cluster::apply_level::LEVEL_NON_NULLABLE_FLOAT_CHECKS,
-    )
+    crate::cluster::apply_level::non_finite_float_semantics_enabled()
 }
 
 fn infer_expr_ch_type(expr: &Expr, column_type: &dyn Fn(&str) -> Option<String>) -> Option<String> {
@@ -68236,10 +68234,10 @@ fn try_execute_vectorized_ctseg_join_agg(
             }
         }
         if parallel_leaves.len() >= 2 {
-            // Spawned loaders resolve the custom-table worker cap and apply level like this
-            // thread does.
+            // Spawned loaders inherit the custom-table worker cap and dedicated non-finite float
+            // legacy flag without forwarding the full apply level.
             let cap_pin = crate::storage::custom_tables::ct_worker_cap_to_pin();
-            let apply_level = crate::cluster::apply_level::scoped_apply_level_for_worker();
+            let nf_legacy = crate::cluster::apply_level::non_finite_float_legacy();
             let loaded_res: Vec<(usize, Result<Option<CtTypedColumnarTable>>)> =
                 std::thread::scope(|s| {
                     let handles: Vec<_> = parallel_leaves
@@ -68247,14 +68245,16 @@ fn try_execute_vectorized_ctseg_join_agg(
                         .map(|(u, u_preds)| {
                             let load_fn = &load_dim_table;
                             s.spawn(move || {
-                                let _apply_level =
-                                    crate::cluster::apply_level::ApplyLevelScope::enter_opt(
-                                        apply_level,
+                                let loaded =
+                                    crate::cluster::apply_level::with_non_finite_float_legacy(
+                                        nf_legacy,
+                                        || {
+                                            crate::storage::custom_tables::with_ct_worker_cap_pin(
+                                                cap_pin,
+                                                || load_fn(u, &u_preds),
+                                            )
+                                        },
                                     );
-                                let loaded = crate::storage::custom_tables::with_ct_worker_cap_pin(
-                                    cap_pin,
-                                    || load_fn(u, &u_preds),
-                                );
                                 (u, loaded)
                             })
                         })

@@ -418,13 +418,14 @@ where
     F: Fn(usize) + Sync,
 {
     // Pool workers evaluate custom-table aggregates and SQL predicates for the caller, so they
-    // inherit both whether the caller applies a replicated log entry (see `ct_int_expr_legacy`)
-    // and the caller's active Multi-Raft apply level (see `scoped_apply_level_for_worker`).
+    // inherit the dedicated replicated-apply legacy flags (`ct_int_expr_legacy` and
+    // `non_finite_float_legacy`) without forwarding the full apply level.
     let legacy = crate::storage::custom_tables::ct_int_expr_legacy();
-    let apply_level = crate::cluster::apply_level::scoped_apply_level_for_worker();
+    let nf_legacy = crate::cluster::apply_level::non_finite_float_legacy();
     ScopedWorkerPool::global().run_scoped(num_tasks, |idx| {
-        let _apply_level = crate::cluster::apply_level::ApplyLevelScope::enter_opt(apply_level);
-        crate::storage::custom_tables::with_ct_int_expr_legacy(legacy, || f(idx))
+        crate::cluster::apply_level::with_non_finite_float_legacy(nf_legacy, || {
+            crate::storage::custom_tables::with_ct_int_expr_legacy(legacy, || f(idx))
+        })
     });
 }
 
@@ -439,10 +440,11 @@ where
 {
     // Same inheritance as `run_scoped`.
     let legacy = crate::storage::custom_tables::ct_int_expr_legacy();
-    let apply_level = crate::cluster::apply_level::scoped_apply_level_for_worker();
+    let nf_legacy = crate::cluster::apply_level::non_finite_float_legacy();
     let task = |idx: usize| {
-        let _apply_level = crate::cluster::apply_level::ApplyLevelScope::enter_opt(apply_level);
-        crate::storage::custom_tables::with_ct_int_expr_legacy(legacy, || f(idx))
+        crate::cluster::apply_level::with_non_finite_float_legacy(nf_legacy, || {
+            crate::storage::custom_tables::with_ct_int_expr_legacy(legacy, || f(idx))
+        })
     };
     let cpu_pool = ScopedWorkerPool::global();
     if max_workers > cpu_pool.worker_count.saturating_add(1)

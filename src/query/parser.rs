@@ -6844,9 +6844,7 @@ impl Parser<'_> {
             return Ok(Expr::UnaryNeg(Box::new(inner?)));
         }
         if matches!(self.peek(), Token::Plus)
-            && crate::cluster::apply_level::apply_semantics_at_least(
-                crate::cluster::apply_level::LEVEL_NON_NULLABLE_FLOAT_CHECKS,
-            )
+            && crate::cluster::apply_level::non_finite_float_semantics_enabled()
         {
             self.advance();
             self.enter_depth()?;

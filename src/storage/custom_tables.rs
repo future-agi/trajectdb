@@ -5971,10 +5971,7 @@ fn coerce_f64(val: &JsonValue) -> JsonValue {
             .parse::<f64>()
             .ok()
             .filter(|f| {
-                f.is_finite()
-                    || crate::cluster::apply_level::apply_semantics_at_least(
-                        crate::cluster::apply_level::LEVEL_NON_NULLABLE_FLOAT_CHECKS,
-                    )
+                f.is_finite() || crate::cluster::apply_level::non_finite_float_semantics_enabled()
             })
             .map(JsonValue::Float)
             .unwrap_or_else(|| val.clone()),
@@ -6177,10 +6174,7 @@ pub fn eval_default_expr(expr: &str) -> JsonValue {
         return JsonValue::Int(i);
     }
     if let Ok(f) = trimmed.parse::<f64>()
-        && (f.is_finite()
-            || crate::cluster::apply_level::apply_semantics_at_least(
-                crate::cluster::apply_level::LEVEL_NON_NULLABLE_FLOAT_CHECKS,
-            ))
+        && (f.is_finite() || crate::cluster::apply_level::non_finite_float_semantics_enabled())
     {
         return JsonValue::Float(f);
     }
@@ -22756,26 +22750,33 @@ impl CustomTableStore {
             let (a_surviving, b_surviving): (Vec<usize>, Vec<usize>) =
                 if seg.is_remote() && a_ok && b_ok {
                     let cap_pin = ct_worker_cap_to_pin();
+                    let nf_legacy = crate::cluster::apply_level::non_finite_float_legacy();
                     let (a_res, b_res): (Result<Vec<usize>>, Result<Vec<usize>>) =
                         std::thread::scope(|scope| {
                             let b_handle = scope.spawn(|| -> Result<Vec<usize>> {
-                                with_ct_worker_cap_pin(cap_pin, || -> Result<Vec<usize>> {
-                                    let mut b_file = seg.open_reader()?;
-                                    let mut b_cache: HashMap<u32, Arc<Vec<u8>>> = HashMap::new();
-                                    filter_segment_surviving_rows_plan(
-                                        &mut b_file,
-                                        seg,
-                                        schema_ref,
-                                        b_preds,
-                                        b_plan_ref,
-                                        &empty_keep,
-                                        &mut b_cache,
-                                        None,
-                                        None,
-                                        kr_ref,
-                                        bc_ref,
-                                    )
-                                })
+                                crate::cluster::apply_level::with_non_finite_float_legacy(
+                                    nf_legacy,
+                                    || {
+                                        with_ct_worker_cap_pin(cap_pin, || -> Result<Vec<usize>> {
+                                            let mut b_file = seg.open_reader()?;
+                                            let mut b_cache: HashMap<u32, Arc<Vec<u8>>> =
+                                                HashMap::new();
+                                            filter_segment_surviving_rows_plan(
+                                                &mut b_file,
+                                                seg,
+                                                schema_ref,
+                                                b_preds,
+                                                b_plan_ref,
+                                                &empty_keep,
+                                                &mut b_cache,
+                                                None,
+                                                None,
+                                                kr_ref,
+                                                bc_ref,
+                                            )
+                                        })
+                                    },
+                                )
                             });
                             let a_out = (|| -> Result<Vec<usize>> {
                                 let mut a_file = seg.open_reader()?;
@@ -30749,9 +30750,8 @@ fn normalize_mutated_row(
     let strict = crate::cluster::apply_level::apply_semantics_at_least(
         crate::cluster::apply_level::LEVEL_STRICT_CONTAINER_TEXT,
     ) || crate::cluster::multi_raft::strict_write_values_apply();
-    let enforce_non_nullable_float = crate::cluster::apply_level::apply_semantics_at_least(
-        crate::cluster::apply_level::LEVEL_NON_NULLABLE_FLOAT_CHECKS,
-    );
+    let enforce_non_nullable_float =
+        crate::cluster::apply_level::non_finite_float_semantics_enabled();
     for col in &schema.columns {
         if let Some(existing) = row.get(&col.name) {
             let changed = original.get(&col.name) != Some(existing);
@@ -64383,22 +64383,25 @@ fn execute_segment_ctidx_agg(
         let mut prefetched_blocks: HashMap<u32, Arc<Vec<u8>>> =
             HashMap::with_capacity(prefetch_cids.len());
         let cap_pin = ct_worker_cap_to_pin();
+        let nf_legacy = crate::cluster::apply_level::non_finite_float_legacy();
         let (doc_ids_res, prefetch_res): (Result<Vec<u32>>, Result<()>) =
             std::thread::scope(|scope| {
                 let prefetch_handle = scope.spawn(|| -> Result<()> {
-                    with_ct_worker_cap_pin(cap_pin, || -> Result<()> {
-                        let mut pfile = seg.open_reader()?;
-                        read_ctseg_raw_blocks_selective(
-                            &mut pfile,
-                            seg,
-                            &prefetch_cids,
-                            None,
-                            row_count,
-                            &mut prefetched_blocks,
-                            schema,
-                            key_ring,
-                            block_cache,
-                        )
+                    crate::cluster::apply_level::with_non_finite_float_legacy(nf_legacy, || {
+                        with_ct_worker_cap_pin(cap_pin, || -> Result<()> {
+                            let mut pfile = seg.open_reader()?;
+                            read_ctseg_raw_blocks_selective(
+                                &mut pfile,
+                                seg,
+                                &prefetch_cids,
+                                None,
+                                row_count,
+                                &mut prefetched_blocks,
+                                schema,
+                                key_ring,
+                                block_cache,
+                            )
+                        })
                     })
                 });
                 let docs = if let Some(ref eff_ranges) = eff_ranges_owned {
@@ -100776,9 +100779,8 @@ fn coerce_custom_rows_for_schema(
     let check_container_text = crate::cluster::apply_level::apply_semantics_at_least(
         crate::cluster::apply_level::LEVEL_STRICT_CONTAINER_TEXT,
     ) || crate::cluster::multi_raft::strict_write_values_apply();
-    let enforce_non_nullable_float = crate::cluster::apply_level::apply_semantics_at_least(
-        crate::cluster::apply_level::LEVEL_NON_NULLABLE_FLOAT_CHECKS,
-    );
+    let enforce_non_nullable_float =
+        crate::cluster::apply_level::non_finite_float_semantics_enabled();
     let mut out = Vec::with_capacity(rows.len());
     for mut row in rows {
         if !schema.allow_extra_columns {

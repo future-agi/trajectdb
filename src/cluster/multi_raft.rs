@@ -37527,6 +37527,11 @@ mod tests {
                 crate::query::executor::format_cell(&JsonValue::Float(f64::NAN)),
                 "NaN"
             );
+            assert_eq!(
+                crate::codec::json::format_f64_shortest(f64::NAN),
+                "NaN",
+                "format_f64_shortest must preserve legacy 'NaN' under level-1 replicated apply"
+            );
             let cast_qr = db
                 .query_as_role_replicated_apply("SELECT CAST(CAST('nan' AS Float64) AS String)", None)
                 .unwrap();
@@ -37568,6 +37573,7 @@ mod tests {
                 crate::query::executor::format_cell(&JsonValue::Float(f64::NAN)),
                 "nan"
             );
+            assert_eq!(crate::codec::json::format_f64_shortest(f64::NAN), "nan");
             let cast_qr = db
                 .query_as_role_replicated_apply("SELECT CAST(nan AS String)", None)
                 .unwrap();
@@ -37591,6 +37597,7 @@ mod tests {
             crate::query::executor::format_cell(&JsonValue::Float(f64::NAN)),
             "nan"
         );
+        assert_eq!(crate::codec::json::format_f64_shortest(f64::NAN), "nan");
 
         drop(db);
         let _ = fs::remove_dir_all(&dir);
@@ -37599,44 +37606,110 @@ mod tests {
     #[test]
     fn multiraft_level1_morsel_workers_inherit_apply_level() {
         use crate::cluster::apply_level::{
-            ApplyLevelScope, LEVEL_NON_NULLABLE_FLOAT_CHECKS, apply_semantics_at_least,
+            APPLY_LEVEL_MAX, ApplyLevelScope, LEVEL_EXACT_INTERVAL_MULTIPLIER,
+            LEVEL_INTERVAL_COUNT_CHECKS, LEVEL_REGEX_ADJACENT_EMPTY_MATCH_SKIP,
+            LEVEL_STRICT_CONTAINER_TEXT, apply_semantics_at_least, current_apply_level,
+            non_finite_float_legacy, non_finite_float_semantics_enabled, replicated_apply_below,
         };
+        use std::sync::atomic::{AtomicBool, Ordering};
 
         let dir = temp_dir("mr_nf_morsel_apply_level");
         let db = TrajectDb::open(crate::DbConfig::new(&dir)).unwrap();
-        let tid1 = TraceId::new_random();
-        db.ingest_span(Span {
-            trace_id: tid1,
-            span_id: SpanId::new_random(),
-            name: "inf".into(),
-            start_ns: 1_760_000_000_000_000_000,
-            end_ns: 1_760_000_000_001_000_000,
-            ..Span::default()
-        })
-        .unwrap();
-        db.flush().unwrap();
-        let tid2 = TraceId::new_random();
-        db.ingest_span(Span {
-            trace_id: tid2,
-            span_id: SpanId::new_random(),
-            name: "inf".into(),
-            start_ns: 1_760_000_001_000_000_000,
-            end_ns: 1_760_000_001_001_000_000,
-            ..Span::default()
-        })
-        .unwrap();
-        db.flush().unwrap();
+        // Flush two span segments so morsel worker threads run in parallel AND exercise both
+        // `DecodedAttrColRepr::Floats` (`nf_float`) and `DecodedAttrColRepr::Map` (`nf_mixed`,
+        // where a sibling span in the same segment stores a string under the same key).
+        for seg_idx in 0..2u64 {
+            let mut attrs_nan = BTreeMap::new();
+            attrs_nan.insert("nf_float".into(), JsonValue::Float(f64::NAN));
+            attrs_nan.insert("nf_mixed".into(), JsonValue::Float(f64::NAN));
+            db.ingest_span(Span {
+                trace_id: TraceId::new_random(),
+                span_id: SpanId::new_random(),
+                name: "inf".into(),
+                start_ns: 1_760_000_000_000_000_000 + seg_idx * 1_000_000_000,
+                end_ns: 1_760_000_000_001_000_000 + seg_idx * 1_000_000_000,
+                attributes: attrs_nan,
+                ..Span::default()
+            })
+            .unwrap();
+            let mut attrs_str = BTreeMap::new();
+            attrs_str.insert("nf_mixed".into(), JsonValue::String("other".into()));
+            db.ingest_span(Span {
+                trace_id: TraceId::new_random(),
+                span_id: SpanId::new_random(),
+                name: "finite_sibling".into(),
+                start_ns: 1_760_000_000_002_000_000 + seg_idx * 1_000_000_000,
+                end_ns: 1_760_000_000_003_000_000 + seg_idx * 1_000_000_000,
+                attributes: attrs_str,
+                ..Span::default()
+            })
+            .unwrap();
+            db.flush().unwrap();
+        }
 
+        let caller_tid = std::thread::current().id();
+        let helper_observed = AtomicBool::new(false);
         {
             let _scope = ScopedRaftApplyEntry::enter(0, 1);
             let _level = ApplyLevelScope::enter(1);
-            let flags = crate::query::morsel::run_scoped_map(4, 8, |_| {
-                apply_semantics_at_least(LEVEL_NON_NULLABLE_FLOAT_CHECKS)
+            let observations = crate::query::morsel::run_scoped_map(4, 16, |idx| {
+                let is_helper = std::thread::current().id() != caller_tid;
+                if is_helper {
+                    helper_observed.store(true, Ordering::Release);
+                } else if idx == 0 {
+                    let deadline = Instant::now() + Duration::from_millis(200);
+                    while !helper_observed.load(Ordering::Acquire) && Instant::now() < deadline {
+                        std::thread::yield_now();
+                    }
+                }
+                (
+                    is_helper,
+                    non_finite_float_semantics_enabled(),
+                    non_finite_float_legacy(),
+                    crate::codec::json::format_f64_shortest(f64::NAN),
+                    replicated_apply_below(LEVEL_REGEX_ADJACENT_EMPTY_MATCH_SKIP),
+                    replicated_apply_below(LEVEL_INTERVAL_COUNT_CHECKS),
+                    replicated_apply_below(LEVEL_EXACT_INTERVAL_MULTIPLIER),
+                    apply_semantics_at_least(LEVEL_STRICT_CONTAINER_TEXT),
+                    current_apply_level(),
+                )
             });
+            for (
+                is_helper,
+                nf_enabled,
+                nf_leg,
+                nan_txt,
+                regex_below,
+                interval_count_below,
+                interval_mul_below,
+                strict_container,
+                cur_level,
+            ) in &observations
+            {
+                assert!(
+                    !*nf_enabled && *nf_leg,
+                    "every morsel task must inherit dedicated non-finite float legacy flag"
+                );
+                assert_eq!(
+                    nan_txt, "NaN",
+                    "morsel workers must format NaN as legacy 'NaN' under level-1 apply"
+                );
+                if *is_helper {
+                    assert!(
+                        !*regex_below && !*interval_count_below && !*interval_mul_below,
+                        "morsel helpers must not inherit generic apply level for unrelated level-2 gates"
+                    );
+                    assert!(
+                        *strict_container && *cur_level == APPLY_LEVEL_MAX,
+                        "morsel helpers must keep generic apply level unset (cur_level={cur_level})"
+                    );
+                }
+            }
             assert!(
-                flags.iter().all(|f| !*f),
-                "morsel workers must inherit level 1 apply semantics: {flags:?}"
+                helper_observed.load(Ordering::Acquire),
+                "expected at least one morsel pool helper thread to execute"
             );
+
             let qr = db
                 .query_as_role_replicated_apply(
                     "SELECT span_id FROM spans WHERE isInfinite(toFloat64(name))",
@@ -37648,15 +37721,276 @@ mod tests {
                 0,
                 "level-1 replicated apply over multiple span segments must evaluate toFloat64('inf') as NULL"
             );
+
+            // Flushed span-attribute LIKE pushdown (`attr_store::eval_str_like_mask_ex`) must
+            // also match legacy 'NaN' (and not 'nan') at level 1 on both Floats and Map columns.
+            for attr_key in ["nf_float", "nf_mixed"] {
+                let hit_legacy = db
+                    .query_as_role_replicated_apply(
+                        &format!("SELECT span_id FROM spans WHERE attributes->'{attr_key}' LIKE 'NaN'"),
+                        None,
+                    )
+                    .unwrap();
+                assert_eq!(
+                    hit_legacy.rows.len(),
+                    2,
+                    "level-1 span attr pushdown LIKE 'NaN' must match both flushed segments for {attr_key}"
+                );
+                let miss_lower = db
+                    .query_as_role_replicated_apply(
+                        &format!("SELECT span_id FROM spans WHERE attributes->'{attr_key}' LIKE 'nan'"),
+                        None,
+                    )
+                    .unwrap();
+                assert_eq!(
+                    miss_lower.rows.len(),
+                    0,
+                    "level-1 span attr pushdown LIKE 'nan' must not match legacy 'NaN' for {attr_key}"
+                );
+            }
         }
 
-        // Outside replicated apply, both segments match.
+        // Outside replicated apply, both segments match new semantics.
         let direct = db
             .query("SELECT span_id FROM spans WHERE isInfinite(toFloat64(name))")
             .unwrap();
         assert_eq!(direct.rows.len(), 2);
+        for attr_key in ["nf_float", "nf_mixed"] {
+            let hit_lower = db
+                .query(&format!(
+                    "SELECT span_id FROM spans WHERE attributes->'{attr_key}' LIKE 'nan'"
+                ))
+                .unwrap();
+            assert_eq!(
+                hit_lower.rows.len(),
+                2,
+                "direct span attr pushdown LIKE 'nan' must match both flushed segments for {attr_key}"
+            );
+            let miss_legacy = db
+                .query(&format!(
+                    "SELECT span_id FROM spans WHERE attributes->'{attr_key}' LIKE 'NaN'"
+                ))
+                .unwrap();
+            assert_eq!(
+                miss_legacy.rows.len(),
+                0,
+                "direct span attr pushdown LIKE 'NaN' must not match lowercase 'nan' for {attr_key}"
+            );
+        }
 
         drop(db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Real 2-replica (leader + follower) Multi-Raft SQL replication at apply level 2 using
+    /// `ShardRaftConfig::apply_level_max_override` with NO `ApplyLevelScope` override:
+    /// - Replicates `CREATE TABLE` and `INSERT` of `inf`, `toFloat64('-inf')`, and `nan` through
+    ///   `propose_cmd_local(MultiRaftCmd::execute_ddl(...))` and real HTTP `AppendEntries` RPCs.
+    /// - Verifies exact IEEE-754 bits and `isInfinite`/`isNaN` agreement on BOTH leader and
+    ///   follower.
+    /// - Replicates a separate `INSERT INTO t VALUES (4, NULL)` entry and verifies it is refused
+    ///   deterministically on BOTH leader and follower without halting apply.
+    #[test]
+    fn multiraft_level2_leader_follower_sql_non_finite_and_null_refusal() {
+        use crate::cluster::apply_level::LEVEL_NON_NULLABLE_FLOAT_CHECKS;
+
+        let level = LEVEL_NON_NULLABLE_FLOAT_CHECKS;
+        let dir = temp_dir("mr_level2_nf_leader_follower");
+
+        let leader_cfg = apply_level_override_config(&dir, 1, 2, Some(level), Some(level));
+        let leader_db = leader_cfg.db.clone();
+        let leader = ShardRaftGroup::open(leader_cfg).unwrap();
+        assert_eq!(leader.apply_level(), level);
+        assert_eq!(leader.apply_level_max(), level);
+
+        let follower_cfg = apply_level_override_config(&dir, 2, 1, Some(level), Some(level));
+        let follower_db = follower_cfg.db.clone();
+        let mgr = MultiRaftManager::new(2, dir.join("mgr"), "127.0.0.1:2");
+        let follower = mgr.open_and_add_shard(follower_cfg).unwrap();
+        assert_eq!(follower.apply_level(), level);
+        assert_eq!(follower.apply_level_max(), level);
+
+        let post = |action: &str, body: JsonValue| -> JsonValue {
+            let req = HttpRequest {
+                method: "POST".into(),
+                path: format!("/raft/group/0/{action}"),
+                query: String::new(),
+                headers: HashMap::new(),
+                body: body.to_canonical_string().into_bytes(),
+            };
+            let resp = MultiRaftTransport::dispatch_http_request(&mgr, &req);
+            assert_eq!(
+                resp.status,
+                200,
+                "{action}: {}",
+                String::from_utf8_lossy(&resp.body)
+            );
+            parse_json_bytes(&resp.body).unwrap()
+        };
+
+        let rv = leader.trigger_election().unwrap().unwrap();
+        let vote = post("request_vote", encode_request_vote_req_json(&rv).unwrap());
+        let vresp = decode_request_vote_resp_json(&vote).unwrap();
+        assert!(vresp.vote_granted);
+        assert!(leader.on_vote_response(2, &vresp));
+
+        let replicate_through = |target_idx: u64| {
+            for _ in 0..8 {
+                if leader.last_applied_index() >= target_idx
+                    && follower.last_applied_index() >= target_idx
+                {
+                    break;
+                }
+                let ae = match leader.next_peer_rpc(2) {
+                    Some(PeerGroupRpc::Append(ae) | PeerGroupRpc::Probe(ae)) => ae,
+                    other => panic!(
+                        "expected AppendEntries while replicating through {target_idx}, got {}",
+                        other.is_some()
+                    ),
+                };
+                let v = post("append_entries", try_encode_append_entries_req_json(&ae).unwrap());
+                follower.apply_committed().unwrap();
+                let reply = decode_append_entries_reply(&v).unwrap();
+                let _ = leader.on_append_reply(2, ae.term, Instant::now(), reply);
+                leader.apply_committed().unwrap();
+            }
+            assert_eq!(leader.last_applied_index(), target_idx);
+            assert_eq!(follower.last_applied_index(), target_idx);
+        };
+
+        // Replicate and apply the leader's no-op so peer 2's capabilities are recorded.
+        let noop_idx = leader.runtime.lock().unwrap().node.last_log_index();
+        replicate_through(noop_idx);
+
+        // 1. Create table with non-Nullable Float64 via replicated ExecuteDdl.
+        let (create_idx, _, _) = leader
+            .propose_cmd_local(
+                MultiRaftCmd::execute_ddl(
+                    0,
+                    "CREATE TABLE t_lvl2_nf (id UInt64, f Float64) ENGINE=MergeTree ORDER BY id"
+                        .into(),
+                    None,
+                ),
+                None,
+            )
+            .unwrap()
+            .unwrap();
+        replicate_through(create_idx);
+
+        // 2. Insert +inf, -inf, and NaN via replicated ExecuteDdl (stamped at level 2 naturally).
+        let (insert_idx, _, _) = leader
+            .propose_cmd_local(
+                MultiRaftCmd::execute_ddl(
+                    0,
+                    "INSERT INTO t_lvl2_nf VALUES (1, inf), (2, toFloat64('-inf')), (3, nan)"
+                        .into(),
+                    None,
+                ),
+                None,
+            )
+            .unwrap()
+            .unwrap();
+        {
+            let rt = leader.runtime.lock().unwrap();
+            let entry = rt
+                .node
+                .log
+                .iter()
+                .find(|e| e.index == insert_idx)
+                .expect("insert entry in leader log");
+            let env = parse_json_bytes(&entry.command).unwrap();
+            assert_eq!(
+                env.get("apply_level").and_then(JsonValue::as_u64),
+                Some(u64::from(level)),
+                "ExecuteDdl entry must be stamped at apply_level={level} by the shard"
+            );
+        }
+        replicate_through(insert_idx);
+
+        for (label, replica_db) in [("leader", &leader_db), ("follower", &follower_db)] {
+            let qr = replica_db
+                .query("SELECT id, f, isInfinite(f), isNaN(f) FROM t_lvl2_nf ORDER BY id")
+                .unwrap();
+            assert_eq!(qr.rows.len(), 3, "{label} row count");
+            assert_eq!(qr.rows[0][0], JsonValue::Int(1), "{label} row 1 id");
+            assert_eq!(
+                qr.rows[0][1].as_f64().expect("+inf float").to_bits(),
+                f64::INFINITY.to_bits(),
+                "{label} row 1 +inf bits"
+            );
+            assert_eq!(qr.rows[0][2], JsonValue::Bool(true), "{label} row 1 isInfinite");
+            assert_eq!(qr.rows[0][3], JsonValue::Bool(false), "{label} row 1 isNaN");
+
+            assert_eq!(qr.rows[1][0], JsonValue::Int(2), "{label} row 2 id");
+            assert_eq!(
+                qr.rows[1][1].as_f64().expect("-inf float").to_bits(),
+                f64::NEG_INFINITY.to_bits(),
+                "{label} row 2 -inf bits"
+            );
+            assert_eq!(qr.rows[1][2], JsonValue::Bool(true), "{label} row 2 isInfinite");
+            assert_eq!(qr.rows[1][3], JsonValue::Bool(false), "{label} row 2 isNaN");
+
+            assert_eq!(qr.rows[2][0], JsonValue::Int(3), "{label} row 3 id");
+            assert!(
+                qr.rows[2][1].as_f64().expect("NaN float").is_nan(),
+                "{label} row 3 NaN"
+            );
+            assert_eq!(qr.rows[2][2], JsonValue::Bool(false), "{label} row 3 isInfinite");
+            assert_eq!(qr.rows[2][3], JsonValue::Bool(true), "{label} row 3 isNaN");
+        }
+
+        // 3. Separate entry inserting NULL into non-Nullable Float64 must be refused on EVERY
+        //    replica (recorded as a deterministic apply error; row 4 is not stored).
+        let (null_idx, _, _) = leader
+            .propose_cmd_local(
+                MultiRaftCmd::execute_ddl(
+                    0,
+                    "INSERT INTO t_lvl2_nf VALUES (4, NULL)".into(),
+                    None,
+                ),
+                None,
+            )
+            .unwrap()
+            .unwrap();
+        replicate_through(null_idx);
+
+        for (label, group, replica_db) in [
+            ("leader", &leader, &leader_db),
+            ("follower", &follower, &follower_db),
+        ] {
+            let err_opt = group.runtime.lock().unwrap().applied_errors.get(&null_idx).cloned();
+            let err_text = format!(
+                "{:?}",
+                err_opt.unwrap_or_else(|| {
+                    panic!("{label}: INSERT (4, NULL) at apply level 2 must record a refusal")
+                })
+            );
+            assert!(
+                err_text.contains("non-Nullable") || err_text.contains("NULL"),
+                "{label}: unexpected refusal error: {err_text}"
+            );
+            assert!(
+                !replica_db.is_multi_raft_apply_halted(),
+                "{label}: deterministic NULL refusal must not halt apply"
+            );
+            assert_eq!(
+                replica_db
+                    .query("SELECT count() FROM t_lvl2_nf WHERE id = 4")
+                    .unwrap()
+                    .rows,
+                vec![vec![JsonValue::Int(0)]],
+                "{label}: refused row 4 must not exist"
+            );
+            assert_eq!(
+                replica_db.query("SELECT count() FROM t_lvl2_nf").unwrap().rows,
+                vec![vec![JsonValue::Int(3)]],
+                "{label}: existing 3 rows must remain intact"
+            );
+        }
+
+        drop(leader);
+        drop(follower);
+        drop(mgr);
         let _ = fs::remove_dir_all(&dir);
     }
 

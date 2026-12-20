@@ -28,7 +28,7 @@
 //! | Level | Meaning |
 //! |-------|---------|
 //! | 1 | The apply semantics of this release. Inside a Multi-Raft entry, the checks listed for level 2 keep their earlier, permissive behaviour, except that an SQL entry whose leader stamped it with `strict_write_values` (every peer advertised that capability) gets the value checks of a direct statement: undecodable `Array`, `Tuple` and `Map` text is refused, and so is a `Vector(N)` value that does not hold `N` finite numbers. A dataset write is checked strictly at apply only when the leader marks the payload with `_tdb_raft_strict_version`. A migration record or rollback whose statement fails with a deterministic error is recorded as the entry's outcome on every replica, which keeps applying ([`LEVEL_MIGRATION_STATEMENT_ERRORS`], `TRA-15`). |
-//! | 2 | Reserved; no build defines it yet. An entry at level 2 applies the current single-node semantics for exact fractional interval multipliers and the calendar INTERVAL error ([`LEVEL_EXACT_INTERVAL_MULTIPLIER`]), NULL and nonnumeric INTERVAL counts ([`LEVEL_INTERVAL_COUNT_CHECKS`]), function-name checks in computed columns and analytics operands ([`LEVEL_ADDED_FUNCTION_CHECKS`]), the group key and aggregate argument check of an incremental materialized view body ([`LEVEL_MV_BODY_CHECKS`]), strict container text for `Array`, `Tuple` and `Map` columns ([`LEVEL_STRICT_CONTAINER_TEXT`]), non-Nullable `Float32`/`Float64` NULL refusal ([`LEVEL_NON_NULLABLE_FLOAT_CHECKS`]), the numeric index of an `IN (subquery)` set for a declared column operand in DML ([`LEVEL_IN_SUBQUERY_DECLARED_OPERAND_INDEX`]), skipping an empty regular expression match that starts where the previous match ended ([`LEVEL_REGEX_ADJACENT_EMPTY_MATCH_SKIP`]), and the `not_found` error class on a ClickHouse HTTP insert into a table that does not exist ([`LEVEL_CLICKHOUSE_INSERT_MISSING_TABLE_CLASS`]). |
+//! | 2 | Reserved; no build defines it yet. An entry at level 2 applies the current single-node semantics for exact fractional interval multipliers and the calendar INTERVAL error ([`LEVEL_EXACT_INTERVAL_MULTIPLIER`]), NULL and nonnumeric INTERVAL counts ([`LEVEL_INTERVAL_COUNT_CHECKS`]), function-name checks in computed columns and analytics operands ([`LEVEL_ADDED_FUNCTION_CHECKS`]), the group key and aggregate argument check of an incremental materialized view body ([`LEVEL_MV_BODY_CHECKS`]), strict container text for `Array`, `Tuple` and `Map` columns ([`LEVEL_STRICT_CONTAINER_TEXT`]), the numeric index of an `IN (subquery)` set for a declared column operand in DML ([`LEVEL_IN_SUBQUERY_DECLARED_OPERAND_INDEX`]), skipping an empty regular expression match that starts where the previous match ended ([`LEVEL_REGEX_ADJACENT_EMPTY_MATCH_SKIP`]), and the `not_found` error class on a ClickHouse HTTP insert into a table that does not exist ([`LEVEL_CLICKHOUSE_INSERT_MISSING_TABLE_CLASS`]). |
 //!
 //! The leader stamps the shard's recorded level. Rules for later levels:
 //!
@@ -158,11 +158,47 @@ impl ApplyLevelScope {
         let prev = CURRENT_APPLY_LEVEL.with(|c| c.replace(Some(level)));
         Self { prev }
     }
+}
 
-    pub(crate) fn enter_opt(level: Option<u32>) -> Self {
-        let prev = CURRENT_APPLY_LEVEL.with(|c| c.replace(level));
-        Self { prev }
+std::thread_local! {
+    /// Worker-side copy of whether the calling thread must keep legacy (pre-level-2)
+    /// non-finite float SQL, text-formatting, and coercion semantics. Scoped worker pools
+    /// forward this dedicated flag instead of the full [`CURRENT_APPLY_LEVEL`] so unrelated
+    /// apply-level gates on helper threads keep their existing behaviour.
+    static NON_FINITE_FLOAT_LEGACY: Cell<bool> = const { Cell::new(false) };
+}
+
+/// `true` when this thread must keep legacy (below [`LEVEL_NON_NULLABLE_FLOAT_CHECKS`])
+/// non-finite float semantics — either directly inside a pre-level-2 Multi-Raft entry or on a
+/// scoped worker thread running on behalf of such a caller.
+///
+/// Returns `false` for direct statements, single-node migrations outside Multi-Raft, and
+/// Multi-Raft entries at or above [`LEVEL_NON_NULLABLE_FLOAT_CHECKS`].
+#[inline]
+pub fn non_finite_float_legacy() -> bool {
+    NON_FINITE_FLOAT_LEGACY.with(Cell::get)
+        || !apply_semantics_at_least(LEVEL_NON_NULLABLE_FLOAT_CHECKS)
+}
+
+/// `true` when IEEE-754 non-finite float SQL, text-formatting, and coercion semantics are
+/// active on this thread (the exact inverse of [`non_finite_float_legacy`]).
+#[inline]
+pub fn non_finite_float_semantics_enabled() -> bool {
+    !non_finite_float_legacy()
+}
+
+/// Run `f` with this thread's [`non_finite_float_legacy`] worker flag set to `legacy`,
+/// restoring the previous value afterwards (including on unwind).
+pub fn with_non_finite_float_legacy<R>(legacy: bool, f: impl FnOnce() -> R) -> R {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let prev = self.0;
+            NON_FINITE_FLOAT_LEGACY.with(|c| c.set(prev));
+        }
     }
+    let _restore = Restore(NON_FINITE_FLOAT_LEGACY.with(|c| c.replace(legacy)));
+    f()
 }
 
 impl Drop for ApplyLevelScope {
@@ -244,12 +280,6 @@ fn scoped_apply_level() -> Option<u32> {
     CURRENT_APPLY_LEVEL.with(|c| c.get()).or_else(|| {
         crate::cluster::multi_raft::current_raft_apply_entry().map(|_| APPLY_LEVEL_UNSTAMPED)
     })
-}
-
-/// Snapshot the calling thread's apply level so scoped worker pool threads can re-enter it via
-/// [`ApplyLevelScope::enter_opt`] and evaluate replicated-entry semantics identically.
-pub(crate) fn scoped_apply_level_for_worker() -> Option<u32> {
-    scoped_apply_level()
 }
 
 /// Apply level of the Multi-Raft entry applied on this thread, or [`APPLY_LEVEL_MAX`] outside

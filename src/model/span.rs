@@ -1721,9 +1721,7 @@ impl Span {
             }
         }
         if let Some(obj) = v.get("attrs_number").and_then(|x| x.as_object()) {
-            let allow_nf = crate::cluster::apply_level::apply_semantics_at_least(
-                crate::cluster::apply_level::LEVEL_NON_NULLABLE_FLOAT_CHECKS,
-            );
+            let allow_nf = crate::cluster::apply_level::non_finite_float_semantics_enabled();
             for (k, val) in obj {
                 if !matches!(val, JsonValue::Null) && !s.attributes.contains_key(k) {
                     let nv = match val {
