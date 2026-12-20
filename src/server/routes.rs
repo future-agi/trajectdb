@@ -1073,6 +1073,7 @@ fn dispatch_http_route(
         ("GET", "/health") | ("GET", "/healthz") => {
             HttpResponse::json(200, r#"{"status":"ok","engine":"trajectdb"}"#.into())
                 .with_header("X-TrajectDB-Read-Only-Support", "1")
+                .with_header("X-TrajectDB-Edge-Sync-Resolution", "1")
         }
         ("GET", "/readyz") => {
             if db.is_multi_raft_apply_halted() {
@@ -15352,7 +15353,7 @@ pub(crate) const MAX_EDGE_SYNC_BODY_BYTES: usize = 32 * 1024 * 1024;
 const MAX_EDGE_SYNC_MANIFEST_HASHES: usize = 50_000;
 pub(crate) const MAX_EDGE_SYNC_CHUNKS: usize = 4_096;
 const MAX_EDGE_SYNC_SINGLE_CHUNK_BYTES: usize = 4 * 1024 * 1024;
-const MAX_EDGE_SYNC_TOTAL_CHUNK_BYTES: usize = 32 * 1024 * 1024;
+pub(crate) const MAX_EDGE_SYNC_TOTAL_CHUNK_BYTES: usize = 32 * 1024 * 1024;
 pub(crate) const MAX_EDGE_SYNC_SPANS: usize = 10_000;
 pub(crate) const MAX_EDGE_SYNC_MEMORIES: usize = 4_096;
 
@@ -15468,18 +15469,20 @@ const EDGE_SYNC_SPAN_BLOB_FIELDS: [(&str, &str); 4] = [
     ("output_blob", "output_text"),
 ];
 
-/// Cap on unique resolved blob bytes loaded during one edge-sync push.
-pub(crate) const MAX_EDGE_SYNC_INLINED_BYTES: usize = 256 * 1024 * 1024;
+/// Cap on cached decoded text bytes kept in `EdgeSyncBlobRefs::text_cache` during one push.
+/// Shared Merkle prompt turns are cached up to this limit while unique span/memory blobs are
+/// decoded without growing the cache.
+const MAX_EDGE_SYNC_TEXT_CACHE_BYTES: usize = 64 * 1024 * 1024;
 /// Cap on materialized text bytes for any single span (matches `GET /api/v1/media/<hash>`).
 pub(crate) const MAX_EDGE_SYNC_SINGLE_SPAN_BYTES: usize = 64 * 1024 * 1024;
 /// Cap on total materialized bytes emitted across all spans & memories in one push (bounds
-/// blob-amplification DoS while allowing legitimate multi-turn conversations).
-const MAX_EDGE_SYNC_TOTAL_EMITTED_BYTES: usize = 384 * 1024 * 1024;
+/// repeated-blob expansion while allowing large valid SDK pages).
+const MAX_EDGE_SYNC_TOTAL_EMITTED_BYTES: usize = 512 * 1024 * 1024;
 /// Per-turn structural overhead charged against `MAX_EDGE_SYNC_TOTAL_EMITTED_BYTES` so empty or
-/// tiny Merkle turns cannot bypass the byte cap.
-const EDGE_SYNC_TURN_OVERHEAD_BYTES: usize = 256;
+/// tiny Merkle turns are accounted for accurately.
+const EDGE_SYNC_TURN_OVERHEAD_BYTES: usize = 128;
 /// Cap on total materialized conversation turns across all spans in one push.
-const MAX_EDGE_SYNC_TOTAL_TURNS: usize = 100_000;
+const MAX_EDGE_SYNC_TOTAL_TURNS: usize = 1_000_000;
 
 /// Domain-separated key & payload prefixes for compact multi-chunk blob recipes (`TEDG-BLOB\0`)
 /// and edge Merkle node metadata (`TEDG-META\0`) stored in `MerkleDagStore`. Storing compact
@@ -15490,7 +15493,7 @@ const EDGE_BLOB_RECIPE_MAGIC: &[u8] = b"TEDG-BLOB\0";
 const EDGE_MERKLE_NODE_KEY_PREFIX: &[u8] = b"TEDG-NODE-KEY\0";
 const EDGE_MERKLE_NODE_META_MAGIC: &[u8] = b"TEDG-META\0";
 
-fn edge_blob_recipe_key(blob_hash: Hash256) -> Hash256 {
+pub(crate) fn edge_blob_recipe_key(blob_hash: Hash256) -> Hash256 {
     let mut buf = [0u8; 14 + 32];
     buf[..14].copy_from_slice(EDGE_BLOB_RECIPE_KEY_PREFIX);
     buf[14..].copy_from_slice(&blob_hash.0);
@@ -15713,6 +15716,89 @@ fn edge_sync_reject_client_derived_chunks(val: &JsonValue) -> EdgeSyncResult<()>
     Ok(())
 }
 
+/// Returns whether an edge-sync push uses any blob recipe, Merkle node, derived chunk, or span/
+/// memory blob reference field. Ordinary pushes without these fields skip shard capability probes.
+pub(crate) fn edge_sync_uses_blob_features(val: &JsonValue) -> bool {
+    if ["blobs", "merkle_nodes", "derived_chunks"].iter().any(|k| {
+        val.get(k)
+            .and_then(|v| v.as_array())
+            .is_some_and(|arr| !arr.is_empty())
+    }) {
+        return true;
+    }
+    let has_non_empty_field = |m: &BTreeMap<String, JsonValue>, k: &str| {
+        m.get(k).is_some_and(|v| match v {
+            JsonValue::Null => false,
+            JsonValue::String(s) => !s.is_empty(),
+            _ => true,
+        })
+    };
+    if val
+        .get("spans")
+        .and_then(|v| v.as_array())
+        .is_some_and(|arr| {
+            arr.iter().any(|sp| {
+                sp.as_object().is_some_and(|m| {
+                    [
+                        "tool_args_blob",
+                        "tool_result_blob",
+                        "error_blob",
+                        "output_blob",
+                        "attrs_blob",
+                        "prompt_head_hash",
+                    ]
+                    .iter()
+                    .any(|k| has_non_empty_field(m, k))
+                })
+            })
+        })
+    {
+        return true;
+    }
+    val.get("memories")
+        .and_then(|v| v.as_array())
+        .is_some_and(|arr| {
+            arr.iter().any(|mem| {
+                mem.as_object()
+                    .is_some_and(|m| has_non_empty_field(m, "content_blob"))
+            })
+        })
+}
+
+/// Strip blob/Merkle fields ignored by earlier-release shards so a coordinator running in
+/// rolling-upgrade compatibility mode can forward pushes safely across a mix of earlier-release
+/// and upgraded shards without triggering missing-blob `400` rejections on upgraded shards.
+pub(crate) fn strip_edge_sync_blob_fields_for_legacy_compat(val: &mut JsonValue) {
+    let JsonValue::Object(map) = val else {
+        return;
+    };
+    map.remove("blobs");
+    map.remove("merkle_nodes");
+    if let Some(JsonValue::Array(spans)) = map.get_mut("spans") {
+        for sp in spans {
+            if let JsonValue::Object(m) = sp {
+                for k in [
+                    "tool_args_blob",
+                    "tool_result_blob",
+                    "error_blob",
+                    "output_blob",
+                    "attrs_blob",
+                    "prompt_head_hash",
+                ] {
+                    m.remove(k);
+                }
+            }
+        }
+    }
+    if let Some(JsonValue::Array(mems)) = map.get_mut("memories") {
+        for mem in mems {
+            if let JsonValue::Object(m) = mem {
+                m.remove("content_blob");
+            }
+        }
+    }
+}
+
 fn span_has_any_blob_ref(raw: &JsonValue) -> bool {
     let Some(m) = raw.as_object() else {
         return false;
@@ -15898,18 +15984,17 @@ pub(crate) struct EdgeSyncCoordMeta {
 }
 
 /// The blob sources of an edge-sync push: its chunks, blob recipes and Merkle nodes, plus, on a
-/// node or coordinator, the chunks the caller already stored. Resolved blobs and decoded texts
-/// are cached so each unique blob and node hash is verified once, while every materialized turn
-/// and byte emitted into spans is charged against the push safety caps.
+/// node or coordinator, the chunks the caller already stored. Shared Merkle prompt turns are
+/// cached up to `MAX_EDGE_SYNC_TEXT_CACHE_BYTES` so each node hash is verified once, while every
+/// materialized turn and byte emitted into spans is charged against the push safety caps.
 struct EdgeSyncBlobRefs<'a> {
     chunks: std::collections::HashMap<Hash256, &'a [u8]>,
     recipes: std::collections::HashMap<Hash256, Vec<Hash256>>,
     nodes: std::collections::HashMap<Hash256, EdgeSyncNodeMeta>,
-    blob_cache: std::collections::HashMap<Hash256, Vec<u8>>,
-    text_cache: std::collections::HashMap<Hash256, String>,
+    text_cache: std::collections::HashMap<Hash256, std::sync::Arc<str>>,
+    text_cache_bytes: usize,
     verified_nodes: std::collections::HashSet<Hash256>,
     stored: Option<EdgeSyncStoredChunk<'a>>,
-    unique_bytes: usize,
     emitted_bytes: usize,
     emitted_turns: usize,
     materialize: bool,
@@ -15941,7 +16026,7 @@ impl EdgeSyncBlobRefs<'_> {
         if next > MAX_EDGE_SYNC_TOTAL_TURNS {
             return Err((
                 413,
-                "edge sync push exceeds 100,000 materialized conversation turns safety cap"
+                "edge sync push exceeds 1,000,000 materialized conversation turns safety cap"
                     .into(),
             ));
         }
@@ -15961,7 +16046,7 @@ impl EdgeSyncBlobRefs<'_> {
         if next_total > MAX_EDGE_SYNC_TOTAL_EMITTED_BYTES {
             return Err((
                 413,
-                "edge sync push exceeds 384 MiB materialized payload safety cap".into(),
+                "edge sync push exceeds 512 MiB materialized payload safety cap".into(),
             ));
         }
         *span_bytes = next_span;
@@ -15979,31 +16064,52 @@ impl EdgeSyncBlobRefs<'_> {
         Ok(None)
     }
 
-    /// Reassemble and BLAKE3-verify a blob without double-caching raw bytes when the caller only
-    /// needs UTF-8 text. Each unique blob is counted once against `MAX_EDGE_SYNC_INLINED_BYTES`.
-    fn read_blob_uncached(&mut self, h: &Hash256) -> EdgeSyncResult<Option<Vec<u8>>> {
-        if let Some(cached) = self.blob_cache.get(h) {
-            return Ok(Some(cached.clone()));
+    /// Stream-verify a multi-chunk blob recipe without allocating the full reassembled payload.
+    fn verify_recipe_stream(&self, h: &Hash256, parts: &[Hash256]) -> EdgeSyncResult<bool> {
+        let mut hasher = crate::crypto::blake3::Blake3Hasher::new();
+        let mut total_len = 0usize;
+        for ch in parts {
+            let Some(b) = self.load_chunk_bytes(ch)? else {
+                return Ok(false);
+            };
+            total_len = total_len.saturating_add(b.len());
+            if total_len > MAX_EDGE_SYNC_SINGLE_SPAN_BYTES {
+                return Err((
+                    413,
+                    "single edge sync span exceeds 64 MiB safety cap once resolved".into(),
+                ));
+            }
+            hasher.update(&b);
         }
+        if hasher.finalize() != h.0 {
+            return Err((
+                400,
+                format!("edge sync blob '{}' does not match its chunks", h.to_hex()),
+            ));
+        }
+        Ok(true)
+    }
+
+    /// Reassemble and BLAKE3-verify a blob up to `MAX_EDGE_SYNC_SINGLE_SPAN_BYTES`.
+    fn read_blob_uncached(&mut self, h: &Hash256) -> EdgeSyncResult<Option<Vec<u8>>> {
         let parts = if let Some(p) = self.recipes.get(h) {
             p.clone()
         } else if self.chunks.contains_key(h) {
             vec![*h]
         } else if let Some(read) = self.stored {
             if let Some(raw) = read(h)? {
+                if raw.len() > MAX_EDGE_SYNC_SINGLE_SPAN_BYTES {
+                    return Err((
+                        413,
+                        "single edge sync span exceeds 64 MiB safety cap once resolved".into(),
+                    ));
+                }
                 if crate::crypto::blake3::hash(&raw) != h.0 {
                     return Err((
                         400,
                         format!("edge sync blob '{}' does not match its chunks", h.to_hex()),
                     ));
                 }
-                if self.unique_bytes.saturating_add(raw.len()) > MAX_EDGE_SYNC_INLINED_BYTES {
-                    return Err((
-                        413,
-                        "edge sync unique blob references exceed 256 MiB safety cap".into(),
-                    ));
-                }
-                self.unique_bytes += raw.len();
                 return Ok(Some(raw));
             }
             if let Some(manifest) = read(&edge_blob_recipe_key(*h))? {
@@ -16033,12 +16139,10 @@ impl EdgeSyncBlobRefs<'_> {
             let Some(b) = self.load_chunk_bytes(ch)? else {
                 return Ok(None);
             };
-            if self.unique_bytes.saturating_add(out.len().saturating_add(b.len()))
-                > MAX_EDGE_SYNC_INLINED_BYTES
-            {
+            if out.len().saturating_add(b.len()) > MAX_EDGE_SYNC_SINGLE_SPAN_BYTES {
                 return Err((
                     413,
-                    "edge sync unique blob references exceed 256 MiB safety cap".into(),
+                    "single edge sync span exceeds 64 MiB safety cap once resolved".into(),
                 ));
             }
             out.extend_from_slice(&b);
@@ -16049,15 +16153,18 @@ impl EdgeSyncBlobRefs<'_> {
                 format!("edge sync blob '{}' does not match its chunks", h.to_hex()),
             ));
         }
-        self.unique_bytes += out.len();
         Ok(Some(out))
     }
 
-    /// Ensure `h` is decoded and cached in `text_cache`. Returns `Ok(false)` when absent without
-    /// storage; errors with 400 when `stored` is set and the blob is missing or non-UTF-8.
-    fn ensure_text_cached(&mut self, h: &Hash256) -> EdgeSyncResult<bool> {
-        if self.text_cache.contains_key(h) {
-            return Ok(true);
+    /// Load UTF-8 text for `h`, reusing `text_cache` on hits and inserting into `text_cache`
+    /// only when `cache` is true and within `MAX_EDGE_SYNC_TEXT_CACHE_BYTES`.
+    fn get_text(
+        &mut self,
+        h: &Hash256,
+        cache: bool,
+    ) -> EdgeSyncResult<Option<std::sync::Arc<str>>> {
+        if let Some(cached) = self.text_cache.get(h) {
+            return Ok(Some(std::sync::Arc::clone(cached)));
         }
         match self.read_blob_uncached(h)? {
             Some(b) => {
@@ -16067,8 +16174,15 @@ impl EdgeSyncBlobRefs<'_> {
                         format!("edge sync blob '{}' is not UTF-8 text", h.to_hex()),
                     )
                 })?;
-                self.text_cache.insert(*h, s);
-                Ok(true)
+                let arc: std::sync::Arc<str> = std::sync::Arc::from(s);
+                if cache
+                    && self.text_cache_bytes.saturating_add(arc.len())
+                        <= MAX_EDGE_SYNC_TEXT_CACHE_BYTES
+                {
+                    self.text_cache_bytes += arc.len();
+                    self.text_cache.insert(*h, std::sync::Arc::clone(&arc));
+                }
+                Ok(Some(arc))
             }
             None if self.stored.is_some() => Err((
                 400,
@@ -16077,32 +16191,8 @@ impl EdgeSyncBlobRefs<'_> {
                     h.to_hex()
                 ),
             )),
-            None => Ok(false),
+            None => Ok(None),
         }
-    }
-
-    /// The bytes of a blob, from cache, its recipe in this push, a single chunk, or a previously
-    /// persisted `TEDG-BLOB\0` recipe manifest. Each unique blob is loaded, BLAKE3-verified, and
-    /// counted once against `MAX_EDGE_SYNC_INLINED_BYTES`.
-    fn blob(&mut self, h: &Hash256) -> EdgeSyncResult<Option<Vec<u8>>> {
-        if let Some(cached) = self.blob_cache.get(h) {
-            return Ok(Some(cached.clone()));
-        }
-        let Some(raw) = self.read_blob_uncached(h)? else {
-            return Ok(None);
-        };
-        self.blob_cache.insert(*h, raw.clone());
-        Ok(Some(raw))
-    }
-
-    /// The UTF-8 text of a referenced blob (cached per hash). A node or coordinator with stored
-    /// chunk access refuses any reference it cannot resolve; validation without storage leaves
-    /// unresolved hashes as `Ok(None)`.
-    fn text(&mut self, h: &Hash256) -> EdgeSyncResult<Option<String>> {
-        if !self.ensure_text_cached(h)? {
-            return Ok(None);
-        }
-        Ok(Some(self.text_cache[h].clone()))
     }
 
     /// Resolve a span's `prompt_head_hash` by walking pushed and/or stored edge Merkle node
@@ -16156,17 +16246,16 @@ impl EdgeSyncBlobRefs<'_> {
             };
             if let Some((role, content_blob, parent)) = node_meta {
                 is_merkle_chain = true;
-                if !self.ensure_text_cached(&content_blob)? {
+                let Some(content) = self.get_text(&content_blob, true)? else {
                     return Ok(None);
-                }
-                let content_len = self.text_cache[&content_blob].len();
+                };
                 // Verify each node's cryptographic hash once so a writer cannot spoof another
                 // tenant's predictable node key without wasting CPU on repeated walks.
                 if self.verified_nodes.insert(h)
                     && crate::edge::compute_merkle_node_hash(
                         parent.map(|p| p.0),
                         &role,
-                        self.text_cache[&content_blob].as_bytes(),
+                        content.as_bytes(),
                     ) != h.0
                 {
                     return Err((
@@ -16179,26 +16268,25 @@ impl EdgeSyncBlobRefs<'_> {
                 self.charge_turn()?;
                 self.charge_emitted(
                     role.len()
-                        .saturating_add(content_len)
+                        .saturating_add(content.len())
                         .saturating_add(EDGE_SYNC_TURN_OVERHEAD_BYTES),
                     span_bytes,
                 )?;
                 if self.materialize {
-                    let content = self.text_cache[&content_blob].clone();
                     let mut turn = BTreeMap::new();
                     turn.insert("role".to_string(), JsonValue::String(role));
-                    turn.insert("content".to_string(), JsonValue::String(content));
+                    turn.insert("content".to_string(), JsonValue::String(content.to_string()));
                     turns.push(JsonValue::Object(turn));
                 }
                 cur = parent;
                 continue;
             }
             if !is_merkle_chain {
-                if let Some(text_len) = self.text_cache.get(&h).map(String::len) {
-                    self.charge_emitted(text_len, span_bytes)?;
+                if let Some(cached) = self.text_cache.get(&h).cloned() {
+                    self.charge_emitted(cached.len(), span_bytes)?;
                     return Ok(self
                         .materialize
-                        .then(|| EdgePromptResolved::RawInput(self.text_cache[&h].clone())));
+                        .then(|| EdgePromptResolved::RawInput(cached.to_string())));
                 }
                 if let Some(bytes) = self.read_blob_uncached(&h)? {
                     let text = String::from_utf8(bytes).map_err(|_| {
@@ -16210,12 +16298,17 @@ impl EdgeSyncBlobRefs<'_> {
                             ),
                         )
                     })?;
-                    let text_len = text.len();
-                    self.text_cache.insert(h, text);
-                    self.charge_emitted(text_len, span_bytes)?;
+                    let arc: std::sync::Arc<str> = std::sync::Arc::from(text);
+                    if self.text_cache_bytes.saturating_add(arc.len())
+                        <= MAX_EDGE_SYNC_TEXT_CACHE_BYTES
+                    {
+                        self.text_cache_bytes += arc.len();
+                        self.text_cache.insert(h, std::sync::Arc::clone(&arc));
+                    }
+                    self.charge_emitted(arc.len(), span_bytes)?;
                     return Ok(self
                         .materialize
-                        .then(|| EdgePromptResolved::RawInput(self.text_cache[&h].clone())));
+                        .then(|| EdgePromptResolved::RawInput(arc.to_string())));
                 }
             }
             if self.stored.is_some() {
@@ -16242,7 +16335,7 @@ impl EdgeSyncBlobRefs<'_> {
 /// same rows. Fields the item already carries are kept. `chunks` are the push's decoded chunks;
 /// with `stored`, any reference that is neither in the push nor readable by the caller refuses the
 /// whole push atomically before anything is stored. When `materialize` is false (validation only),
-/// caps and hashes are enforced without cloning resolved turn arrays into every span.
+/// caps and hashes are enforced without cloning resolved fields into every span.
 fn resolve_edge_sync_blob_refs(
     val: &mut JsonValue,
     chunks: &[(Hash256, Vec<u8>)],
@@ -16253,11 +16346,10 @@ fn resolve_edge_sync_blob_refs(
         chunks: chunks.iter().map(|(h, b)| (*h, b.as_slice())).collect(),
         recipes: std::collections::HashMap::new(),
         nodes: std::collections::HashMap::new(),
-        blob_cache: std::collections::HashMap::new(),
         text_cache: std::collections::HashMap::new(),
+        text_cache_bytes: 0,
         verified_nodes: std::collections::HashSet::new(),
         stored,
-        unique_bytes: 0,
         emitted_bytes: 0,
         emitted_turns: 0,
         materialize,
@@ -16318,8 +16410,8 @@ fn resolve_edge_sync_blob_refs(
             .map(|(h, parts)| (*h, parts.clone()))
             .collect();
         for (recipe_hash, parts) in multi_recipes {
-            // Verify every referenced chunk exists and reassembles to `recipe_hash`.
-            if refs.blob(&recipe_hash)?.is_none() {
+            // Stream-verify every referenced chunk exists and reassembles to `recipe_hash`.
+            if !refs.verify_recipe_stream(&recipe_hash, &parts)? {
                 return Err((
                     400,
                     format!(
@@ -16344,7 +16436,7 @@ fn resolve_edge_sync_blob_refs(
             refs.nodes.iter().map(|(h, v)| (*h, v.clone())).collect();
         for (node_hash, (role, content_blob, parent)) in node_entries {
             // Verify `content_blob` exists, decodes as UTF-8 text, and hashes to `node_hash`.
-            if !refs.ensure_text_cached(&content_blob)? {
+            let Some(content) = refs.get_text(&content_blob, true)? else {
                 return Err((
                     400,
                     format!(
@@ -16353,12 +16445,12 @@ fn resolve_edge_sync_blob_refs(
                         content_blob.to_hex()
                     ),
                 ));
-            }
+            };
             if refs.verified_nodes.insert(node_hash)
                 && crate::edge::compute_merkle_node_hash(
                     parent.map(|p| p.0),
                     &role,
-                    refs.text_cache[&content_blob].as_bytes(),
+                    content.as_bytes(),
                 ) != node_hash.0
             {
                 return Err((
@@ -16406,10 +16498,12 @@ fn resolve_edge_sync_blob_refs(
                     continue;
                 }
                 if let Some(h) = edge_sync_hash_from_map(m, ref_key)?
-                    && let Some(t) = refs.text(&h)?
+                    && let Some(t) = refs.get_text(&h, false)?
                 {
                     refs.charge_emitted(t.len(), &mut span_bytes)?;
-                    m.insert(field.to_string(), JsonValue::String(t));
+                    if materialize {
+                        m.insert(field.to_string(), JsonValue::String(t.to_string()));
+                    }
                 }
             }
             let attrs_set = m
@@ -16417,12 +16511,14 @@ fn resolve_edge_sync_blob_refs(
                 .is_some_and(|v| !matches!(v, JsonValue::Null));
             if !attrs_set
                 && let Some(h) = edge_sync_hash_from_map(m, "attrs_blob")?
-                && let Some(t) = refs.text(&h)?
+                && let Some(t) = refs.get_text(&h, false)?
             {
                 refs.charge_emitted(t.len(), &mut span_bytes)?;
                 match json::parse(&t) {
                     Ok(attrs @ JsonValue::Object(_)) => {
-                        m.insert("attrs".to_string(), attrs);
+                        if materialize {
+                            m.insert("attrs".to_string(), attrs);
+                        }
                     }
                     _ => {
                         return Err((
@@ -16469,11 +16565,13 @@ fn resolve_edge_sync_blob_refs(
                 continue;
             }
             if let Some(h) = edge_sync_hash_from_map(m, "content_blob")?
-                && let Some(t) = refs.text(&h)?
+                && let Some(t) = refs.get_text(&h, false)?
             {
                 let mut mem_bytes = 0usize;
                 refs.charge_emitted(t.len(), &mut mem_bytes)?;
-                m.insert("content".to_string(), JsonValue::String(t));
+                if materialize {
+                    m.insert("content".to_string(), JsonValue::String(t.to_string()));
+                }
             }
         }
     }
@@ -16786,24 +16884,27 @@ pub(crate) fn validate_edge_sync_push_body(
 }
 
 /// Variant of [`validate_edge_sync_push_body`] aware of whether target shards resolve blob
-/// references (`resolve_blobs = true` for plain shards and Multi-Raft level >= 2; `false` for
-/// Multi-Raft level 1 so memories without inline `content` are rejected atomically before any
-/// shard is contacted, matching the earlier release). Materialization/turn-count safety caps on
-/// `blobs`/`merkle_nodes` are always enforced regardless of level.
+/// references (`resolve_blobs = true` for upgraded plain shards and Multi-Raft level >= 2;
+/// `false` for earlier-release compatibility mode so Multi-Raft level 1 and `v1.12.0` rolling
+/// upgrades match earlier-release validation and never enforce new materialization caps when
+/// shards do not resolve blobs).
 pub(crate) fn validate_edge_sync_push_body_for_level(
     val: &JsonValue,
     resolve_blobs: bool,
 ) -> std::result::Result<(), (u16, String)> {
-    edge_sync_reject_client_derived_chunks(val)?;
+    if resolve_blobs {
+        edge_sync_reject_client_derived_chunks(val)?;
+    }
     let verified_chunks = match val.get("chunks").and_then(|v| v.as_array()) {
         Some(arr) => decode_edge_sync_chunks(arr)?,
         None => Vec::new(),
     };
-    let mut cap_check_copy = val.clone();
-    resolve_edge_sync_blob_refs(&mut cap_check_copy, &verified_chunks, None, false)?;
-    let check_val = if resolve_blobs { &cap_check_copy } else { val };
+    if resolve_blobs {
+        let mut cap_check_copy = val.clone();
+        resolve_edge_sync_blob_refs(&mut cap_check_copy, &verified_chunks, None, false)?;
+    }
 
-    if let Some(arr) = check_val.get("spans").and_then(|v| v.as_array()) {
+    if let Some(arr) = val.get("spans").and_then(|v| v.as_array()) {
         if arr.len() > MAX_EDGE_SYNC_SPANS {
             return Err((
                 413,
@@ -16816,7 +16917,7 @@ pub(crate) fn validate_edge_sync_push_body_for_level(
             }
         }
     }
-    if let Some(arr) = check_val.get("memories").and_then(|v| v.as_array()) {
+    if let Some(arr) = val.get("memories").and_then(|v| v.as_array()) {
         if arr.len() > MAX_EDGE_SYNC_MEMORIES {
             return Err((
                 413,
@@ -16847,10 +16948,14 @@ pub(crate) fn validate_edge_sync_push_body_for_level(
         }
     }
     // The body check of `edge_sync_chunk_owner`, which a node makes after the items above for a
-    // push that carries chunks or blob/Merkle metadata. Every part of a split push keeps the
-    // top-level `user_id`, so only the part with chunks would refuse it, after the other shards
-    // stored their parts.
-    let has_chunks = edge_sync_body_pushes_chunk_data(val);
+    // push that carries chunks (or blob/Merkle metadata when resolution is active).
+    let has_chunks = if resolve_blobs {
+        edge_sync_body_pushes_chunk_data(val)
+    } else {
+        val.get("chunks")
+            .and_then(|v| v.as_array())
+            .is_some_and(|arr| !arr.is_empty())
+    };
     let owner_is_text = matches!(
         val.get("user_id"),
         None | Some(JsonValue::Null | JsonValue::String(_))

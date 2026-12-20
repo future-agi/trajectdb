@@ -57,10 +57,10 @@ impl Drop for TempDb {
 fn http_post_json(addr: &str, path: &str, body: &str) -> (u16, String) {
     let mut stream = TcpStream::connect(addr).expect("http connect");
     stream
-        .set_read_timeout(Some(Duration::from_secs(30)))
+        .set_read_timeout(Some(Duration::from_secs(120)))
         .expect("read timeout");
     stream
-        .set_write_timeout(Some(Duration::from_secs(30)))
+        .set_write_timeout(Some(Duration::from_secs(120)))
         .expect("write timeout");
     let req = format!(
         "POST {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
@@ -79,6 +79,24 @@ fn http_post_json(addr: &str, path: &str, body: &str) -> (u16, String) {
         .and_then(|s| s.parse::<u16>().ok())
         .unwrap_or(0);
     (status, body_part.to_string())
+}
+
+fn http_get_status(addr: &str, path: &str) -> u16 {
+    let mut stream = TcpStream::connect(addr).expect("http connect");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(30)))
+        .expect("read timeout");
+    let req = format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
+    stream.write_all(req.as_bytes()).expect("http write");
+    stream.flush().expect("http flush");
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).expect("http read");
+    let text = String::from_utf8_lossy(&raw);
+    text.lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|s| s.parse::<u16>().ok())
+        .unwrap_or(0)
 }
 
 fn c_abi_call(
@@ -1098,7 +1116,7 @@ fn make_temp_dir(tag: &str) -> PathBuf {
         .unwrap_or_default()
         .as_nanos();
     let dir = std::env::temp_dir().join(format!(
-        "trajectdb_edge_r4_{tag}_{}_{seq}_{nanos}",
+        "trajectdb_edge_sync_{tag}_{}_{seq}_{nanos}",
         std::process::id()
     ));
     let _ = std::fs::remove_dir_all(&dir);
@@ -1118,34 +1136,59 @@ fn wait_until(timeout: Duration, what: &str, mut cond: impl FnMut() -> bool) {
 }
 
 /// Regression test for shared-prefix byte amplification (7 x 4 MiB LZ4 nodes x 10,000 spans) and
-/// empty-turn amplification (40,000 empty nodes x 10,000 spans) on both single node and Multi-Raft
-/// coordinator validate path, plus 1-turn empty-content control.
+/// empty-turn amplification (40,000 empty nodes x 10,000 spans) on both single node and level-2
+/// Multi-Raft coordinator validate path, plus 1-turn empty-content control.
 #[test]
 fn edge_sync_rejects_amplified_prefix_and_empty_turn_chains_bounded() {
     use std::collections::HashMap;
     use std::sync::Arc;
+    use trajectdb::cluster::apply_level::{
+        APPLY_LEVEL_STATE_FILE, LEVEL_EDGE_SYNC_BLOB_RESOLUTION, encode_apply_level_state,
+    };
     use trajectdb::cluster::coordinator::{CoordinatorConfig, spawn_coordinator_with_config};
     use trajectdb::cluster::multi_raft::{
-        MultiRaftClusterNode, MultiRaftNodeConfig, ShardLeaderRouter, ShardReplicaEndpoint,
+        MultiRaftClusterNode, MultiRaftNodeConfig, ShardLeaderRouter, ShardRaftConfig,
+        ShardReplicaEndpoint,
     };
     use trajectdb::cluster::raft::RaftRole;
 
     let tdb = TempDb::open("edge_sync_amp_bounds");
     let http = spawn_server(tdb.db.clone(), "127.0.0.1:0", 2).expect("spawn http");
 
-    // Coordinator with Multi-Raft router attached (level 1).
+    // Coordinator with level-2 Multi-Raft router attached (blob resolution active).
     let mr_dir = make_temp_dir("amp_mr");
-    let mut ncfg = MultiRaftNodeConfig::new(1, "127.0.0.1:0", mr_dir.join("mr"));
+    let raft_dir = mr_dir.join("mr");
+    let persist_dir = raft_dir.join("multi_raft").join("shard_0");
+    std::fs::create_dir_all(&persist_dir).unwrap();
+    std::fs::write(
+        persist_dir.join(APPLY_LEVEL_STATE_FILE),
+        encode_apply_level_state(LEVEL_EDGE_SYNC_BLOB_RESOLUTION),
+    )
+    .unwrap();
+    let mut ncfg = MultiRaftNodeConfig::new(1, "127.0.0.1:0", raft_dir.clone());
     ncfg.heartbeat_ms = 25;
     ncfg.election_timeout_ms = 140;
     let node = MultiRaftClusterNode::spawn(ncfg).expect("spawn raft node");
     let mr_db = Arc::new(TrajectDb::open(DbConfig::new(mr_dir.join("db"))).expect("open mr db"));
     let mr_http = spawn_server((*mr_db).clone(), "127.0.0.1:0", 2).expect("spawn mr http");
-    node.add_shard(0, HashMap::new(), mr_db.clone(), None)
-        .expect("add shard 0");
-    wait_until(Duration::from_secs(10), "leader elected", || {
-        node.shard_status(0)
-            .is_ok_and(|s| s.role == RaftRole::Leader)
+    let mut scfg = ShardRaftConfig::new(
+        0,
+        1,
+        node.addr().to_string(),
+        HashMap::new(),
+        raft_dir,
+        mr_db.clone(),
+    );
+    scfg.heartbeat_ms = 25;
+    scfg.election_timeout_ms = 140;
+    scfg.apply_level_max_override = Some(LEVEL_EDGE_SYNC_BLOB_RESOLUTION);
+    node.manager()
+        .open_and_add_shard(scfg)
+        .expect("add level-2 shard 0");
+    wait_until(Duration::from_secs(10), "level-2 leader elected", || {
+        node.shard_status(0).is_ok_and(|s| {
+            s.role == RaftRole::Leader && s.apply_level >= LEVEL_EDGE_SYNC_BLOB_RESOLUTION
+        })
     });
     let mut topo = HashMap::new();
     topo.insert(
@@ -1435,8 +1478,9 @@ fn edge_sync_shared_system_prompt_grants_acl_to_second_tenant() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Client-supplied `derived_chunks` must be rejected with 400 on both single nodes and plain
-/// coordinators so no caller can squat predictable Merkle node or blob recipe keys.
+/// Client-supplied `derived_chunks` with well-formed forged `TEDG-META\0` and `TEDG-BLOB\0`
+/// payloads must be rejected with 400 on both single nodes and plain coordinators so callers
+/// cannot pre-populate derived Merkle node or blob recipe keys.
 #[test]
 fn edge_sync_rejects_client_derived_chunks_squatting() {
     let s0 = TempDb::open("squat_s0");
@@ -1452,20 +1496,82 @@ fn edge_sync_rejects_client_derived_chunks_squatting() {
     let delta = edge.build_sync_delta(&HashSet::new(), 0);
     let node_hex = delta.merkle_nodes[0].hash.clone();
     let node_bytes = trajectdb::model::ids::Hash256::from_hex(&node_hex).unwrap().0;
-    let mut key_buf = [0u8; 14 + 32];
-    key_buf[..14].copy_from_slice(b"TEDG-NODE-KEY\0");
-    key_buf[14..].copy_from_slice(&node_bytes);
+    let mut node_key_buf = [0u8; 14 + 32];
+    node_key_buf[..14].copy_from_slice(b"TEDG-NODE-KEY\0");
+    node_key_buf[14..].copy_from_slice(&node_bytes);
     let node_key_hex =
-        trajectdb::model::ids::Hash256(trajectdb::crypto::blake3::hash(&key_buf)).to_hex();
+        trajectdb::model::ids::Hash256(trajectdb::crypto::blake3::hash(&node_key_buf)).to_hex();
 
-    let forged = format!(
-        r#"{{"mode":"push","derived_chunks":[{{"hash":"{node_key_hex}","data_b64":"{}"}}],"spans":[],"memories":[]}}"#,
-        trajectdb::codec::base64::base64_encode(b"TEDG-META\0forged"),
+    // Well-formed forged TEDG-META payload (matches decode_edge_merkle_node_meta exactly:
+    // magic + node_hash + has_parent(1) + forged parent + forged content_blob + role_len + role).
+    let mut forged_meta_bytes = Vec::new();
+    forged_meta_bytes.extend_from_slice(b"TEDG-META\0");
+    forged_meta_bytes.extend_from_slice(&node_bytes);
+    forged_meta_bytes.push(1u8);
+    forged_meta_bytes.extend_from_slice(&[0xAAu8; 32]);
+    forged_meta_bytes.extend_from_slice(&[0xBBu8; 32]);
+    forged_meta_bytes.extend_from_slice(&(4u32).to_le_bytes());
+    forged_meta_bytes.extend_from_slice(b"user");
+    let forged_meta_b64 = trajectdb::codec::base64::base64_encode(&forged_meta_bytes);
+
+    // Well-formed forged TEDG-BLOB recipe payload for the victim's multi-chunk output blob
+    // (matches decode_edge_blob_recipe exactly: magic + blob_hash + count(2) + 2 forged chunks).
+    let multi_blob = delta
+        .blobs
+        .iter()
+        .find(|b| b.chunk_hashes.len() > 1)
+        .expect("fixture must include a multi-chunk blob recipe");
+    let blob_bytes = trajectdb::model::ids::Hash256::from_hex(&multi_blob.hash)
+        .unwrap()
+        .0;
+    let mut blob_key_buf = [0u8; 14 + 32];
+    blob_key_buf[..14].copy_from_slice(b"TEDG-BLOB-KEY\0");
+    blob_key_buf[14..].copy_from_slice(&blob_bytes);
+    let blob_key_hex =
+        trajectdb::model::ids::Hash256(trajectdb::crypto::blake3::hash(&blob_key_buf)).to_hex();
+    let mut forged_recipe_bytes = Vec::new();
+    forged_recipe_bytes.extend_from_slice(b"TEDG-BLOB\0");
+    forged_recipe_bytes.extend_from_slice(&blob_bytes);
+    forged_recipe_bytes.extend_from_slice(&(2u32).to_le_bytes());
+    forged_recipe_bytes.extend_from_slice(&[0xCCu8; 32]);
+    forged_recipe_bytes.extend_from_slice(&[0xDDu8; 32]);
+    let forged_recipe_b64 = trajectdb::codec::base64::base64_encode(&forged_recipe_bytes);
+
+    let forged_meta_push = format!(
+        r#"{{"mode":"push","derived_chunks":[{{"hash":"{node_key_hex}","data_b64":"{forged_meta_b64}"}}],"spans":[],"memories":[]}}"#
     );
-    let (st_node, r_node) = http_post_json(&h0.addr, "/api/v1/edge/sync", &forged);
-    assert_eq!(st_node, 400, "node must reject client derived_chunks: {r_node}");
-    let (st_coord, r_coord) = http_post_json(&coord.addr, "/api/v1/edge/sync", &forged);
-    assert_eq!(st_coord, 400, "coord must reject client derived_chunks: {r_coord}");
+    let forged_recipe_push = format!(
+        r#"{{"mode":"push","derived_chunks":[{{"hash":"{blob_key_hex}","data_b64":"{forged_recipe_b64}"}}],"spans":[],"memories":[]}}"#
+    );
+    let forged_both_push = format!(
+        r#"{{"mode":"push","derived_chunks":[{{"hash":"{node_key_hex}","data_b64":"{forged_meta_b64}"}},{{"hash":"{blob_key_hex}","data_b64":"{forged_recipe_b64}"}}],"spans":[],"memories":[]}}"#
+    );
+
+    for (label, payload) in [
+        ("forged TEDG-META", &forged_meta_push),
+        ("forged TEDG-BLOB", &forged_recipe_push),
+        ("forged both", &forged_both_push),
+    ] {
+        let (st_node, r_node) = http_post_json(&h0.addr, "/api/v1/edge/sync", payload);
+        assert_eq!(st_node, 400, "node must reject {label}: {r_node}");
+        assert!(
+            r_node.contains("derived_chunks"),
+            "node must specifically reject client derived_chunks for {label}: {r_node}"
+        );
+        let (st_coord, r_coord) = http_post_json(&coord.addr, "/api/v1/edge/sync", payload);
+        assert_eq!(st_coord, 400, "coord must reject {label}: {r_coord}");
+        assert!(
+            r_coord.contains("derived_chunks"),
+            "coord must specifically reject client derived_chunks for {label}: {r_coord}"
+        );
+    }
+
+    // Confirm neither forged derived key was persisted on either shard.
+    for key_hex in [&node_key_hex, &blob_key_hex] {
+        let media_path = format!("/api/v1/media/{key_hex}");
+        assert_eq!(http_get_status(&h0.addr, &media_path), 404);
+        assert_eq!(http_get_status(&h1.addr, &media_path), 404);
+    }
 
     // Victim's normal 2-page sync succeeds with full payloads.
     let full = delta_to_push_json(&delta);
@@ -1607,17 +1713,18 @@ fn edge_sync_multiraft_level2_coordinator_resolves_cross_shard_delta() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// SDK-natural sync of 3,000 distinct 30 KiB outputs (~88 MiB total) across `build_sync_delta_page`
-/// pages and a single 33 MiB span must all succeed with 200 on a single node.
+/// SDK-natural sync of 9,000 distinct 30 KiB outputs (~264 MiB unique) via both paginated
+/// `build_sync_delta_page` AND a single raw 9,000-span HTTP push (older-SDK compatibility), plus
+/// a single 33 MiB span, must all succeed with 200 on a single node.
 #[test]
 fn edge_sync_large_many_unique_blobs_and_33mib_single_span_succeed() {
-    let tdb = TempDb::open("edge_sync_a6_large");
+    let tdb = TempDb::open("edge_sync_large_paged");
     let http = spawn_server(tdb.db.clone(), "127.0.0.1:0", 2).expect("spawn http");
 
     let mut edge = TrajectEdgeDb::new();
     let tid_str = "77889900112233445566aabbccddeeff";
     let pad = "p".repeat(30 * 1024);
-    for i in 0..3_000usize {
+    for i in 0..9_000usize {
         edge.ingest_span(EdgeSpan {
             span_id: format!("{:016x}", 0x7000_0000_0000_0000u64 + i as u64),
             trace_id: tid_str.into(),
@@ -1625,29 +1732,90 @@ fn edge_sync_large_many_unique_blobs_and_33mib_single_span_succeed() {
             kind: "llm".into(),
             status: "ok".into(),
             timestamp_ms: 1_765_000_000_000 + i as u64,
-            output_text: Some(format!("out-{i:04}-{pad}")),
+            output_text: Some(format!("out-{i:05}-{pad}")),
             ..Default::default()
         })
         .unwrap();
     }
+    // 1. SDK-natural `build_sync_delta_page` loop: paginates cleanly and every page returns 200.
     let known = HashSet::new();
     let mut cursor = 0usize;
+    let mut pages = 0usize;
+    let mut all_chunks = Vec::new();
+    let mut all_blobs = Vec::new();
+    let mut all_spans = Vec::new();
     loop {
         let page = edge.build_sync_delta_page(&known, cursor);
-        let body = delta_to_push_json(&page).to_canonical_string();
+        let j = delta_to_push_json(&page);
+        if let Some(arr) = j.get("chunks").and_then(|v| v.as_array()) {
+            all_chunks.extend(arr.iter().cloned());
+        }
+        if let Some(arr) = j.get("blobs").and_then(|v| v.as_array()) {
+            all_blobs.extend(arr.iter().cloned());
+        }
+        if let Some(arr) = j.get("spans").and_then(|v| v.as_array()) {
+            all_spans.extend(arr.iter().cloned());
+        }
+        let body = j.to_canonical_string();
         let (st, resp) = http_post_json(&http.addr, "/api/v1/edge/sync", &body);
-        assert_eq!(st, 200, "page at cursor {cursor} failed: {resp}");
+        assert_eq!(st, 200, "page {pages} at cursor {cursor} failed: {resp}");
+        pages += 1;
         if !page.has_more {
             break;
         }
         cursor = page.next_cursor.expect("has_more requires next_cursor");
     }
+    assert!(pages > 1, "9,000 x 30 KiB outputs must paginate into multiple pages");
     assert_eq!(
         tdb.db.query("SELECT count() FROM spans").unwrap().rows[0][0].as_i64(),
-        Some(3_000)
+        Some(9_000)
     );
 
-    // Single 33 MiB span output pushed via chunked blob recipe.
+    // 2. Single raw HTTP spans-only push with all 9,000 distinct 30 KiB outputs (~264 MiB unique)
+    //    on a fresh node (simulating an unmodified earlier SDK).
+    let tdb_raw = TempDb::open("edge_sync_large_raw9k");
+    let http_raw = spawn_server(tdb_raw.db.clone(), "127.0.0.1:0", 2).expect("spawn raw http");
+    for chunk_slice in all_chunks.chunks(2_000) {
+        let mut obj = BTreeMap::new();
+        obj.insert("mode".into(), JsonValue::String("push".into()));
+        obj.insert("chunks".into(), JsonValue::Array(chunk_slice.to_vec()));
+        let (st, resp) = http_post_json(
+            &http_raw.addr,
+            "/api/v1/edge/sync",
+            &JsonValue::Object(obj).to_canonical_string(),
+        );
+        assert_eq!(st, 200, "raw9k chunk batch failed: {resp}");
+    }
+    for blob_slice in all_blobs.chunks(4_000) {
+        let mut obj = BTreeMap::new();
+        obj.insert("mode".into(), JsonValue::String("push".into()));
+        obj.insert("blobs".into(), JsonValue::Array(blob_slice.to_vec()));
+        let (st, resp) = http_post_json(
+            &http_raw.addr,
+            "/api/v1/edge/sync",
+            &JsonValue::Object(obj).to_canonical_string(),
+        );
+        assert_eq!(st, 200, "raw9k blob recipe batch failed: {resp}");
+    }
+    let mut spans_obj = BTreeMap::new();
+    spans_obj.insert("mode".into(), JsonValue::String("push".into()));
+    spans_obj.insert("spans".into(), JsonValue::Array(all_spans));
+    let (st_raw, resp_raw) = http_post_json(
+        &http_raw.addr,
+        "/api/v1/edge/sync",
+        &JsonValue::Object(spans_obj).to_canonical_string(),
+    );
+    assert_eq!(
+        st_raw, 200,
+        "single raw 9,000 x 30 KiB (~264 MiB unique) spans push must return 200: {resp_raw}"
+    );
+    assert_eq!(
+        tdb_raw.db.query("SELECT count() FROM spans").unwrap().rows[0][0].as_i64(),
+        Some(9_000)
+    );
+    http_raw.stop();
+
+    // 3. Single 33 MiB span output pushed via chunked blob recipe.
     let big_33 = vec![b'Z'; 33 * 1024 * 1024];
     let bhash = trajectdb::crypto::blake3::hash(&big_33);
     let bhex = trajectdb::model::ids::Hash256(bhash).to_hex();
@@ -1686,29 +1854,267 @@ fn edge_sync_large_many_unique_blobs_and_33mib_single_span_succeed() {
     http.stop();
 }
 
-/// Head coordinator pushing page 1 to shards mimicking v1.12.0 (ignoring `blobs`/`merkle_nodes`)
-/// never emits `derived_chunks` and completes page 1 with 200.
+/// 100 traces x 50 LLM spans with growing full-history prompts (5,000 spans, 127,500 materialized
+/// turns) must succeed via both paginated `build_sync_delta_page` AND a single raw HTTP push on
+/// both a single node and a level-1 Multi-Raft coordinator.
 #[test]
-fn edge_sync_head_coordinator_to_v112_style_shards_stores_chunks_without_derived_chunks() {
+fn edge_sync_quadratic_conversation_history_100_traces_x_50_turns_succeeds() {
+    use std::collections::HashMap;
+    use std::sync::Arc;
+    use trajectdb::cluster::coordinator::{CoordinatorConfig, spawn_coordinator_with_config};
+    use trajectdb::cluster::multi_raft::{
+        MultiRaftClusterNode, MultiRaftNodeConfig, ShardLeaderRouter, ShardReplicaEndpoint,
+    };
+    use trajectdb::cluster::raft::RaftRole;
+
+    let mut edge = TrajectEdgeDb::new();
+    for t in 0..100usize {
+        let trace_id = format!("cc{:030x}", t + 1);
+        let mut history: Vec<(String, String)> = Vec::with_capacity(50);
+        for k in 0..50usize {
+            let role = if k % 2 == 0 { "user" } else { "assistant" };
+            // First turn is trace-specific (100 distinct Merkle chains = 5,000 unique nodes);
+            // later turns share 49 turn chunks so all 149 chunks + 5,000 nodes + 5,000 spans fit
+            // inside one single push for direct raw-HTTP testing against both node and level-1 coord.
+            let msg = if k == 0 {
+                format!("trace {t} initial prompt context")
+            } else {
+                format!("shared conversation turn {k} message content")
+            };
+            history.push((role.into(), msg));
+            edge.ingest_messages(
+                &trace_id,
+                &history,
+                EdgeSpanMeta {
+                    span_id: Some(format!("{:016x}", ((t as u64 + 1) << 16) + k as u64 + 1)),
+                    name: Some(format!("turn_{k}")),
+                    kind: Some("llm".into()),
+                    status: Some("ok".into()),
+                    timestamp_ms: 1_765_100_000_000 + (t * 50 + k) as u64,
+                    output_text: Some(format!("ok-{k}")),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        }
+    }
+
+    // 1. Paginated SDK sync via `build_sync_delta_page`.
+    let tdb_paged = TempDb::open("edge_sync_n1_paged");
+    let http_paged = spawn_server(tdb_paged.db.clone(), "127.0.0.1:0", 2).expect("spawn paged");
+    let known = HashSet::new();
+    let mut cursor = 0usize;
+    let mut pages = 0usize;
+    let mut all_chunks = Vec::new();
+    let mut all_nodes = Vec::new();
+    let mut all_spans = Vec::new();
+    loop {
+        let page = edge.build_sync_delta_page(&known, cursor);
+        let j = delta_to_push_json(&page);
+        if let Some(arr) = j.get("chunks").and_then(|v| v.as_array()) {
+            all_chunks.extend(arr.iter().cloned());
+        }
+        if let Some(arr) = j.get("merkle_nodes").and_then(|v| v.as_array()) {
+            all_nodes.extend(arr.iter().cloned());
+        }
+        if let Some(arr) = j.get("spans").and_then(|v| v.as_array()) {
+            all_spans.extend(arr.iter().cloned());
+        }
+        let (st, resp) = http_post_json(&http_paged.addr, "/api/v1/edge/sync", &j.to_canonical_string());
+        assert_eq!(st, 200, "n1 page {pages} failed: {resp}");
+        pages += 1;
+        if !page.has_more {
+            break;
+        }
+        cursor = page.next_cursor.expect("next_cursor");
+    }
+    assert!(pages > 1, "127,500 turns must paginate across multiple SDK pages");
+    assert_eq!(
+        tdb_paged.db.query("SELECT count() FROM spans").unwrap().rows[0][0].as_i64(),
+        Some(5_000)
+    );
+    let tid0 = TraceId::parse_flexible(&format!("cc{:030x}", 1)).unwrap();
+    let mut t0_spans = tdb_paged.db.get_trace_spans_hydrated(&tid0).unwrap();
+    t0_spans.sort_by_key(|s| s.span_id.to_hex());
+    assert_eq!(t0_spans.len(), 50);
+    assert_eq!(t0_spans[49].input_messages.len(), 50);
+    http_paged.stop();
+
+    // 2. Single raw HTTP push containing ALL chunks + merkle_nodes + 5,000 spans (127,500 turns),
+    //    sent to both a single node and a level-1 Multi-Raft coordinator.
+    let mut combined_push = BTreeMap::new();
+    combined_push.insert("mode".into(), JsonValue::String("push".into()));
+    combined_push.insert("chunks".into(), JsonValue::Array(all_chunks));
+    combined_push.insert("merkle_nodes".into(), JsonValue::Array(all_nodes));
+    combined_push.insert("spans".into(), JsonValue::Array(all_spans));
+    let raw_body = JsonValue::Object(combined_push).to_canonical_string();
+
+    let tdb_raw = TempDb::open("edge_sync_n1_raw");
+    let http_raw = spawn_server(tdb_raw.db.clone(), "127.0.0.1:0", 2).expect("spawn raw");
+    let (st_node, r_node) = http_post_json(&http_raw.addr, "/api/v1/edge/sync", &raw_body);
+    assert_eq!(st_node, 200, "127,500-turn single push must 200 on node: {r_node}");
+    assert_eq!(
+        tdb_raw.db.query("SELECT count() FROM spans").unwrap().rows[0][0].as_i64(),
+        Some(5_000)
+    );
+    let tid99 = TraceId::parse_flexible(&format!("cc{:030x}", 100)).unwrap();
+    let mut t99_spans = tdb_raw.db.get_trace_spans_hydrated(&tid99).unwrap();
+    t99_spans.sort_by_key(|s| s.span_id.to_hex());
+    assert_eq!(t99_spans.len(), 50);
+    assert_eq!(t99_spans[49].input_messages.len(), 50);
+    http_raw.stop();
+
+    // Level-1 Multi-Raft coordinator must also accept the 127,500-turn page with 200.
+    let mr_dir = make_temp_dir("n1_mr_lvl1");
+    let mut ncfg = MultiRaftNodeConfig::new(1, "127.0.0.1:0", mr_dir.join("mr"));
+    ncfg.heartbeat_ms = 25;
+    ncfg.election_timeout_ms = 140;
+    let node = MultiRaftClusterNode::spawn(ncfg).expect("spawn raft node");
+    let mr_db = Arc::new(TrajectDb::open(DbConfig::new(mr_dir.join("db"))).expect("open mr db"));
+    let mr_http = spawn_server((*mr_db).clone(), "127.0.0.1:0", 2).expect("spawn mr http");
+    node.add_shard(0, HashMap::new(), mr_db.clone(), None)
+        .expect("add shard 0");
+    wait_until(Duration::from_secs(10), "leader elected", || {
+        node.shard_status(0)
+            .is_ok_and(|s| s.role == RaftRole::Leader)
+    });
+    let mut topo = HashMap::new();
+    topo.insert(
+        0,
+        vec![ShardReplicaEndpoint {
+            node_id: 1,
+            shard_id: 0,
+            raft_addr: node.addr().to_string(),
+            http_addr: format!("http://{}", mr_http.addr),
+        }],
+    );
+    let router = Arc::new(ShardLeaderRouter::with_replicas(topo, None, "localhost"));
+    let mut ring = ConsistentHashRing::new(128);
+    ring.add_shard(0, vec![format!("http://{}", mr_http.addr)]);
+    let coord = spawn_coordinator_with_config(
+        ring,
+        CoordinatorConfig::new("127.0.0.1:0").with_multi_raft_router(router),
+    )
+    .expect("spawn coord");
+    let (st_mr, r_mr) = http_post_json(&coord.addr, "/api/v1/edge/sync", &raw_body);
+    assert_eq!(
+        st_mr, 200,
+        "level-1 Multi-Raft coordinator must accept 127,500-turn page: {r_mr}"
+    );
+
+    coord.stop();
+    mr_http.stop();
+    node.stop();
+    let _ = std::fs::remove_dir_all(&mr_dir);
+}
+
+/// Coordinator placing a Merkle node whose multi-chunk `content_blob` recipe came from an earlier
+/// push must route the node to the shard holding the stored `TEDG-BLOB` recipe (even when that
+/// differs from `ring.route(content_blob)`), succeeding across all 3 pages with zero 400s.
+#[test]
+fn edge_sync_coordinator_merkle_node_referencing_earlier_multi_chunk_recipe() {
+    let s0 = TempDb::open("n2_s0");
+    let s1 = TempDb::open("n2_s1");
+    let h0 = spawn_server(s0.db.clone(), "127.0.0.1:0", 2).expect("spawn s0");
+    let h1 = spawn_server(s1.db.clone(), "127.0.0.1:0", 2).expect("spawn s1");
+    let mut ring = ConsistentHashRing::new(128);
+    ring.add_shard(0, vec![format!("http://{}", h0.addr)]);
+    ring.add_shard(1, vec![format!("http://{}", h1.addr)]);
+    let coord = spawn_coordinator(ring.clone(), "127.0.0.1:0").expect("spawn coord");
+
+    // Find two chunks c1, c2 that route to the SAME shard `parts_sid`, while their combined
+    // multi-chunk blob hash `B = blake3(c1 || c2)` routes to the OTHER shard!
+    let (c1, c2, h1_hex, h2_hex, blob_hex, full_bytes) = (0u64..10_000)
+        .find_map(|salt| {
+            let p1 = format!("part1-salt-{salt}-{}", "A".repeat(64)).into_bytes();
+            let p2 = format!("part2-salt-{salt}-{}", "B".repeat(64)).into_bytes();
+            let k1 = trajectdb::model::ids::Hash256(trajectdb::crypto::blake3::hash(&p1)).to_hex();
+            let k2 = trajectdb::model::ids::Hash256(trajectdb::crypto::blake3::hash(&p2)).to_hex();
+            let sid1 = ring.route(&k1)?.shard_id;
+            let sid2 = ring.route(&k2)?.shard_id;
+            if sid1 != sid2 {
+                return None;
+            }
+            let mut combined = Vec::with_capacity(p1.len() + p2.len());
+            combined.extend_from_slice(&p1);
+            combined.extend_from_slice(&p2);
+            let bh =
+                trajectdb::model::ids::Hash256(trajectdb::crypto::blake3::hash(&combined)).to_hex();
+            let b_sid = ring.route(&bh)?.shard_id;
+            if b_sid == sid1 {
+                return None;
+            }
+            Some((p1, p2, k1, k2, bh, combined))
+        })
+        .expect("find same-shard parts with cross-shard combined blob hash");
+
+    // Page 1: store chunks + multi-chunk recipe (placed on `parts_sid`, NOT `ring.route(B)`).
+    let p1_body = format!(
+        r#"{{"mode":"push","chunks":[{{"hash":"{h1_hex}","data_b64":"{}"}},{{"hash":"{h2_hex}","data_b64":"{}"}}],"blobs":[{{"hash":"{blob_hex}","chunk_hashes":["{h1_hex}","{h2_hex}"]}}],"merkle_nodes":[],"spans":[],"memories":[]}}"#,
+        trajectdb::codec::base64::base64_encode(&c1),
+        trajectdb::codec::base64::base64_encode(&c2),
+    );
+    let (st1, r1) = http_post_json(&coord.addr, "/api/v1/edge/sync", &p1_body);
+    assert_eq!(st1, 200, "p1 chunks+recipe failed: {r1}");
+
+    // Page 2: push Merkle node referencing stored multi-chunk recipe `blob_hex`.
+    let node_hash = make_merkle_node_hash(None, "user", &full_bytes);
+    let node_hex = trajectdb::model::ids::Hash256(node_hash).to_hex();
+    let p2_body = format!(
+        r#"{{"mode":"push","chunks":[],"blobs":[],"merkle_nodes":[{{"hash":"{node_hex}","role":"user","content_blob":"{blob_hex}"}}],"spans":[],"memories":[]}}"#
+    );
+    let (st2, r2) = http_post_json(&coord.addr, "/api/v1/edge/sync", &p2_body);
+    assert_eq!(st2, 200, "p2 merkle node referencing stored recipe failed: {r2}");
+    assert!(!r2.contains("\"partial_commit\":true"), "unexpected partial commit: {r2}");
+
+    // Page 3: push span referencing the persisted Merkle node and verify full hydration.
+    let trace_id = "dd112233445566778899aabbccddeeff";
+    let p3_body = format!(
+        r#"{{"mode":"push","chunks":[],"blobs":[],"merkle_nodes":[],"spans":[{{"trace_id":"{trace_id}","span_id":"d000000000000001","name":"n2_span","kind":"llm","status":"ok","start_ns":1765200000000000000,"prompt_head_hash":"{node_hex}","output_text":"done"}}],"memories":[]}}"#
+    );
+    let (st3, r3) = http_post_json(&coord.addr, "/api/v1/edge/sync", &p3_body);
+    assert_eq!(st3, 200, "p3 span failed: {r3}");
+
+    let tid = TraceId::parse_flexible(trace_id).unwrap();
+    let mut got = s0.db.get_trace_spans_hydrated(&tid).unwrap_or_default();
+    if got.is_empty() {
+        got = s1.db.get_trace_spans_hydrated(&tid).unwrap_or_default();
+    }
+    assert_eq!(got.len(), 1);
+    assert_eq!(got[0].input_messages.len(), 1);
+    assert_eq!(got[0].input_messages[0].role, "user");
+    assert_eq!(
+        got[0].input_messages[0].content,
+        String::from_utf8(full_bytes).unwrap()
+    );
+
+    coord.stop();
+    h0.stop();
+    h1.stop();
+}
+
+/// Rolling upgrade Order B (coordinator first, then shards one by one):
+/// Stage 1: upgraded coordinator + 2 v1.12.0 shards -> Page 1 and Page 2 succeed without 400 or
+///          derived_chunks; blob-only memories return atomic 400.
+/// Stage 2: upgraded coordinator + [upgraded shard 0, v1.12.0 shard 1] (mixed) -> Page 1 and
+///          Page 2 succeed across both shards with zero 400 or partial_commit.
+/// Stage 3: upgraded coordinator + [upgraded shard 0, upgraded shard 1] -> full cross-shard
+///          resolution activates automatically and repairs earlier empty-payload spans in place.
+#[test]
+fn edge_sync_order_b_rolling_upgrade_v112_mixed_and_upgraded_shards() {
     use std::net::TcpListener;
     use std::sync::{Arc, Mutex};
 
-    let seen_bodies: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
-    let mut listeners = Vec::new();
-    let mut addrs = Vec::new();
-    let mut threads = Vec::new();
-    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    for _ in 0..2 {
+    let spawn_v112_mock_shard = || {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
-        addrs.push(listener.local_addr().unwrap().to_string());
-        listeners.push(listener);
-    }
-    for listener in listeners {
-        let seen = seen_bodies.clone();
-        let stop_flag = stop.clone();
-        threads.push(std::thread::spawn(move || {
-            while !stop_flag.load(Ordering::Relaxed) {
+        let addr = listener.local_addr().unwrap().to_string();
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let seen: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let stop_bg = stop.clone();
+        let seen_bg = seen.clone();
+        let handle = std::thread::spawn(move || {
+            while !stop_bg.load(Ordering::Relaxed) {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
                         let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
@@ -1727,7 +2133,10 @@ fn edge_sync_head_coordinator_to_v112_style_shards_stores_chunks_without_derived
                                 header_end = Some(pos + 4);
                                 let hdr = String::from_utf8_lossy(&buf[..pos]);
                                 for line in hdr.lines() {
-                                    if let Some(v) = line.strip_prefix("Content-Length:").or_else(|| line.strip_prefix("content-length:")) {
+                                    if let Some(v) = line
+                                        .strip_prefix("Content-Length:")
+                                        .or_else(|| line.strip_prefix("content-length:"))
+                                    {
                                         content_len = v.trim().parse().unwrap_or(0);
                                     }
                                 }
@@ -1738,12 +2147,36 @@ fn edge_sync_head_coordinator_to_v112_style_shards_stores_chunks_without_derived
                                 break;
                             }
                         }
-                        if let Some(he) = header_end {
-                            seen.lock()
-                                .unwrap()
-                                .push(String::from_utf8_lossy(&buf[he..]).into_owned());
+                        let Some(he) = header_end else { continue };
+                        let req_line = String::from_utf8_lossy(&buf[..he])
+                            .lines()
+                            .next()
+                            .unwrap_or("")
+                            .to_string();
+                        if req_line.starts_with("GET /health") {
+                            // v1.12.0 `/health` has NO `X-TrajectDB-Edge-Sync-Resolution` header.
+                            let body = r#"{"status":"ok","engine":"trajectdb"}"#;
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nX-TrajectDB-Read-Only-Support: 1\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            );
+                            let _ = stream.write_all(resp.as_bytes());
+                            continue;
                         }
-                        let resp_body = r#"{"ok":true,"ingested_spans":0,"ingested_memories":0,"ingested_chunks":1,"deduped_chunks":0}"#;
+                        let body_str = String::from_utf8_lossy(&buf[he..]).into_owned();
+                        seen_bg.lock().unwrap().push(body_str.clone());
+                        let parsed = json::parse(&body_str).unwrap_or(JsonValue::Null);
+                        let n_chunks = parsed
+                            .get("chunks")
+                            .and_then(|v| v.as_array())
+                            .map_or(0, Vec::len);
+                        let n_spans = parsed
+                            .get("spans")
+                            .and_then(|v| v.as_array())
+                            .map_or(0, Vec::len);
+                        let resp_body = format!(
+                            r#"{{"ok":true,"ingested_spans":{n_spans},"ingested_memories":0,"ingested_chunks":{n_chunks},"deduped_chunks":0}}"#
+                        );
                         let resp = format!(
                             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
                             resp_body.len()
@@ -1756,37 +2189,145 @@ fn edge_sync_head_coordinator_to_v112_style_shards_stores_chunks_without_derived
                     Err(_) => break,
                 }
             }
-        }));
-    }
+        });
+        (addr, stop, seen, handle)
+    };
 
-    let mut ring = ConsistentHashRing::new(128);
-    ring.add_shard(0, vec![format!("http://{}", addrs[0])]);
-    ring.add_shard(1, vec![format!("http://{}", addrs[1])]);
-    let coord = spawn_coordinator(ring, "127.0.0.1:0").expect("spawn coord");
-
-    let (edge, _, _) = build_rich_edge_fixture();
+    let (edge, trace_id, big_output) = build_rich_edge_fixture();
     let delta = edge.build_sync_delta(&HashSet::new(), 0);
-    let mut page1 = delta_to_push_json(&delta);
+    let full = delta_to_push_json(&delta);
+    let mut page1 = full.clone();
     if let JsonValue::Object(ref mut m) = page1 {
         m.insert("spans".into(), JsonValue::Array(Vec::new()));
         m.insert("memories".into(), JsonValue::Array(Vec::new()));
     }
-    let (st, resp) = http_post_json(&coord.addr, "/api/v1/edge/sync", &page1.to_canonical_string());
-    assert_eq!(st, 200, "head coordinator page 1 to v1.12.0 shards failed: {resp}");
-    let captured = seen_bodies.lock().unwrap();
-    assert!(!captured.is_empty());
-    for body in captured.iter() {
-        assert!(
-            !body.contains("derived_chunks"),
-            "coordinator must never emit derived_chunks: {body}"
-        );
+    let mut page2_spans_only = full.clone();
+    if let JsonValue::Object(ref mut m) = page2_spans_only {
+        m.insert("chunks".into(), JsonValue::Array(Vec::new()));
+        m.insert("blobs".into(), JsonValue::Array(Vec::new()));
+        m.insert("merkle_nodes".into(), JsonValue::Array(Vec::new()));
+        m.insert("memories".into(), JsonValue::Array(Vec::new()));
+    }
+    let mut page2_with_mems = full;
+    if let JsonValue::Object(ref mut m) = page2_with_mems {
+        m.insert("chunks".into(), JsonValue::Array(Vec::new()));
+        m.insert("blobs".into(), JsonValue::Array(Vec::new()));
+        m.insert("merkle_nodes".into(), JsonValue::Array(Vec::new()));
     }
 
-    stop.store(true, Ordering::Relaxed);
-    coord.stop();
-    for t in threads {
-        let _ = t.join();
+    // Stage 1: Upgraded coordinator + 2 v1.12.0 shards.
+    let (v0_addr, v0_stop, v0_seen, v0_thr) = spawn_v112_mock_shard();
+    let (v1_addr, v1_stop, v1_seen, v1_thr) = spawn_v112_mock_shard();
+    let mut ring1 = ConsistentHashRing::new(128);
+    ring1.add_shard(0, vec![format!("http://{v0_addr}")]);
+    ring1.add_shard(1, vec![format!("http://{v1_addr}")]);
+    let coord1 = spawn_coordinator(ring1, "127.0.0.1:0").expect("spawn coord1");
+
+    let (s1_p1, r1_p1) =
+        http_post_json(&coord1.addr, "/api/v1/edge/sync", &page1.to_canonical_string());
+    assert_eq!(s1_p1, 200, "stage 1 page 1 failed: {r1_p1}");
+    let (s1_p2, r1_p2) = http_post_json(
+        &coord1.addr,
+        "/api/v1/edge/sync",
+        &page2_spans_only.to_canonical_string(),
+    );
+    assert_eq!(s1_p2, 200, "stage 1 page 2 must 200 on v1.12.0 shards: {r1_p2}");
+    assert!(!r1_p2.contains("\"partial_commit\":true"));
+    let (s1_mem, r1_mem) = http_post_json(
+        &coord1.addr,
+        "/api/v1/edge/sync",
+        &page2_with_mems.to_canonical_string(),
+    );
+    assert_eq!(s1_mem, 400, "stage 1 blob-only memories must 400 atomically: {r1_mem}");
+    assert!(!r1_mem.contains("\"partial_commit\":true"));
+    for body in v0_seen.lock().unwrap().iter().chain(v1_seen.lock().unwrap().iter()) {
+        assert!(!body.contains("derived_chunks"), "must never emit derived_chunks: {body}");
     }
+    coord1.stop();
+    v0_stop.store(true, Ordering::Relaxed);
+    let _ = v0_thr.join();
+
+    // Stage 2 (MIXED): Upgraded coordinator + [real upgraded shard 0, v1.12.0 shard 1].
+    let s0 = TempDb::open("order_b_s0");
+    let h0 = spawn_server(s0.db.clone(), "127.0.0.1:0", 2).expect("spawn upgraded s0");
+    let mut ring2 = ConsistentHashRing::new(128);
+    ring2.add_shard(0, vec![format!("http://{}", h0.addr)]);
+    ring2.add_shard(1, vec![format!("http://{v1_addr}")]);
+    let coord2 = spawn_coordinator(ring2.clone(), "127.0.0.1:0").expect("spawn coord2");
+
+    // Push Page 1 and Page 2 (spans targeting BOTH shards) while mixed.
+    let (s2_p1, r2_p1) =
+        http_post_json(&coord2.addr, "/api/v1/edge/sync", &page1.to_canonical_string());
+    assert_eq!(s2_p1, 200, "stage 2 mixed page 1 failed: {r2_p1}");
+    let (s2_p2, r2_p2) = http_post_json(
+        &coord2.addr,
+        "/api/v1/edge/sync",
+        &page2_spans_only.to_canonical_string(),
+    );
+    assert_eq!(s2_p2, 200, "stage 2 mixed page 2 must 200 with zero 400: {r2_p2}");
+    assert!(!r2_p2.contains("\"partial_commit\":true"));
+
+    // Also push an extra span whose trace routes specifically to upgraded shard 0, with an
+    // output_blob reference, verifying shard 0 stores it in compat mode without 400.
+    let s0_trace = (1u64..1_000)
+        .map(|i| format!("ee{i:030x}"))
+        .find(|t| ring2.route(t).is_some_and(|sg| sg.shard_id == 0))
+        .expect("find trace routing to shard 0");
+    let sample_blob = delta.spans[0]
+        .output_blob
+        .clone()
+        .expect("fixture span 0 must have output_blob");
+    let mixed_s0_span = format!(
+        r#"{{"mode":"push","spans":[{{"trace_id":"{s0_trace}","span_id":"e000000000000001","name":"mixed_s0","kind":"llm","status":"ok","start_ns":1765300000000000000,"output_blob":"{sample_blob}"}}]}}"#
+    );
+    let (sm, rm) = http_post_json(&coord2.addr, "/api/v1/edge/sync", &mixed_s0_span);
+    assert_eq!(sm, 200, "mixed span on upgraded shard 0 must 200: {rm}");
+    coord2.stop();
+    v1_stop.store(true, Ordering::Relaxed);
+    let _ = v1_thr.join();
+
+    // Stage 3 (COMPLETE): Upgraded coordinator + [upgraded shard 0, upgraded shard 1].
+    let s1 = TempDb::open("order_b_s1");
+    let h1 = spawn_server(s1.db.clone(), "127.0.0.1:0", 2).expect("spawn upgraded s1");
+    let mut ring3 = ConsistentHashRing::new(128);
+    ring3.add_shard(0, vec![format!("http://{}", h0.addr)]);
+    ring3.add_shard(1, vec![format!("http://{}", h1.addr)]);
+    let coord3 = spawn_coordinator(ring3, "127.0.0.1:0").expect("spawn coord3");
+
+    let (s3_p1, r3_p1) =
+        http_post_json(&coord3.addr, "/api/v1/edge/sync", &page1.to_canonical_string());
+    assert_eq!(s3_p1, 200, "stage 3 page 1 failed: {r3_p1}");
+    let (s3_p2, r3_p2) = http_post_json(
+        &coord3.addr,
+        "/api/v1/edge/sync",
+        &page2_with_mems.to_canonical_string(),
+    );
+    assert_eq!(s3_p2, 200, "stage 3 page 2 with memories failed: {r3_p2}");
+
+    let tid = TraceId::parse_flexible(&trace_id).unwrap();
+    let mut got = s0.db.get_trace_spans_hydrated(&tid).unwrap_or_default();
+    if got.is_empty() {
+        got = s1.db.get_trace_spans_hydrated(&tid).unwrap_or_default();
+    }
+    got.sort_by_key(|s| s.span_id.to_hex());
+    assert_eq!(got.len(), 3);
+    assert_eq!(got[0].input_messages.len(), 2);
+    assert_eq!(got[2].output_text, big_output);
+
+    // Re-pushing the earlier mixed-stage empty span on shard 0 repairs it in place at _version=0.
+    let (sr, rr) = http_post_json(&coord3.addr, "/api/v1/edge/sync", &mixed_s0_span);
+    assert_eq!(sr, 200, "stage 3 repair push failed: {rr}");
+    let repaired = s0
+        .db
+        .get_trace_spans_hydrated(&TraceId::parse_flexible(&s0_trace).unwrap())
+        .unwrap();
+    assert_eq!(repaired.len(), 1);
+    assert_eq!(repaired[0].lww_version(), 0);
+    assert_eq!(repaired[0].output_text, "Waypoint alpha-7 verified safe.");
+
+    coord3.stop();
+    h0.stop();
+    h1.stop();
 }
 
 /// Plain 2-shard coordinator must split oversized resolved memories (> 32 MiB) into sub-batches,
@@ -1826,8 +2367,50 @@ fn edge_sync_coordinator_splits_large_memories_and_guards_oversized_single_span(
     );
     let (sp2, rp2) = http_post_json(&coord.addr, "/api/v1/edge/sync", &p2);
     assert_eq!(sp2, 200, "40 MiB memories page must split and succeed: {rp2}");
+    let m0 = s0.db.query("SELECT count() FROM memories").unwrap().rows[0][0]
+        .as_i64()
+        .unwrap();
+    let m1 = s1.db.query("SELECT count() FROM memories").unwrap().rows[0][0]
+        .as_i64()
+        .unwrap();
+    assert_eq!(m0 + m1, 4_096, "all 4,096 memories must be persisted across shards");
 
-    // 2. Single 6 MiB control-char span escaping to ~36 MiB JSON -> 413 with 0 spans stored.
+    // 2. Single 31 MiB plain ASCII resolved span across 2 shards must succeed with 200.
+    let plain_31 = vec![b'a'; 31 * 1024 * 1024];
+    let p31_hash = trajectdb::model::ids::Hash256(trajectdb::crypto::blake3::hash(&plain_31)).to_hex();
+    let mut p31_parts = Vec::new();
+    let mut off = 0usize;
+    while off < plain_31.len() {
+        let end = (off + 4 * 1024 * 1024).min(plain_31.len());
+        let slice = &plain_31[off..end];
+        let ph = trajectdb::model::ids::Hash256(trajectdb::crypto::blake3::hash(slice)).to_hex();
+        let comp = trajectdb::codec::lz4::compress(slice);
+        let b64 = trajectdb::codec::base64::base64_encode(&comp);
+        let body = format!(
+            r#"{{"mode":"push","chunks":[{{"hash":"{ph}","encoding":"lz4","lz4_b64":"{b64}","raw_len":{}}}],"spans":[],"memories":[]}}"#,
+            slice.len()
+        );
+        let (st, r) = http_post_json(&coord.addr, "/api/v1/edge/sync", &body);
+        assert_eq!(st, 200, "31 MiB chunk upload: {r}");
+        p31_parts.push(format!(r#""{ph}""#));
+        off = end;
+    }
+    let tid31 = "98001122334455667788aabbccddeeff";
+    let ok_31_span = format!(
+        r#"{{"mode":"push","chunks":[],"blobs":[{{"hash":"{p31_hash}","chunk_hashes":[{}]}}],"merkle_nodes":[],"spans":[{{"trace_id":"{tid31}","span_id":"9000000000000031","name":"plain31","kind":"llm","status":"ok","start_ns":1765000000000000000,"output_blob":"{p31_hash}"}}],"memories":[]}}"#,
+        p31_parts.join(",")
+    );
+    let (s31, r31) = http_post_json(&coord.addr, "/api/v1/edge/sync", &ok_31_span);
+    assert_eq!(s31, 200, "31 MiB plain resolved span must 200 on coordinator: {r31}");
+    let tid31_id = TraceId::parse_flexible(tid31).unwrap();
+    let mut got31 = s0.db.get_trace_spans_hydrated(&tid31_id).unwrap_or_default();
+    if got31.is_empty() {
+        got31 = s1.db.get_trace_spans_hydrated(&tid31_id).unwrap_or_default();
+    }
+    assert_eq!(got31.len(), 1);
+    assert_eq!(got31[0].output_text.len(), 31 * 1024 * 1024);
+
+    // 3. Single 6 MiB control-char span escaping to ~36 MiB JSON -> 413 with 0 spans stored for it.
     let ctrl_raw = vec![0x01u8; 6 * 1024 * 1024];
     let chash = trajectdb::model::ids::Hash256(trajectdb::crypto::blake3::hash(&ctrl_raw)).to_hex();
     let c0 = &ctrl_raw[..4 * 1024 * 1024];
@@ -1845,19 +2428,15 @@ fn edge_sync_coordinator_splits_large_memories_and_guards_oversized_single_span(
         let (st, r) = http_post_json(&coord.addr, "/api/v1/edge/sync", &body);
         assert_eq!(st, 200, "ctrl chunk upload: {r}");
     }
+    let bad_tid = "99001122334455667788aabbccddeeff";
     let bad_span = format!(
-        r#"{{"mode":"push","chunks":[],"blobs":[{{"hash":"{chash}","chunk_hashes":["{h_c0}","{h_c1}"]}}],"merkle_nodes":[],"spans":[{{"trace_id":"99001122334455667788aabbccddeeff","span_id":"9000000000000001","name":"esc","kind":"llm","status":"ok","start_ns":1765000000000000000,"output_blob":"{chash}"}}],"memories":[]}}"#
+        r#"{{"mode":"push","chunks":[],"blobs":[{{"hash":"{chash}","chunk_hashes":["{h_c0}","{h_c1}"]}}],"merkle_nodes":[],"spans":[{{"trace_id":"{bad_tid}","span_id":"9000000000000001","name":"esc","kind":"llm","status":"ok","start_ns":1765000000000000000,"output_blob":"{chash}"}}],"memories":[]}}"#
     );
     let (sb, rb) = http_post_json(&coord.addr, "/api/v1/edge/sync", &bad_span);
     assert_eq!(sb, 413, "escaped >32 MiB span must 413 atomically: {rb}");
-    assert_eq!(
-        s0.db.query("SELECT count() FROM spans").unwrap().rows[0][0].as_i64(),
-        Some(0)
-    );
-    assert_eq!(
-        s1.db.query("SELECT count() FROM spans").unwrap().rows[0][0].as_i64(),
-        Some(0)
-    );
+    let bad_tid_id = TraceId::parse_flexible(bad_tid).unwrap();
+    assert!(s0.db.get_trace_spans_hydrated(&bad_tid_id).unwrap_or_default().is_empty());
+    assert!(s1.db.get_trace_spans_hydrated(&bad_tid_id).unwrap_or_default().is_empty());
 
     coord.stop();
     h0.stop();
