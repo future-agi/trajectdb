@@ -14,6 +14,8 @@ mod concurrency_stress;
 #[cfg(unix)]
 #[path = "e2e_http_scale_admission.rs"]
 mod e2e_http_scale_admission;
+#[path = "e2e_mcap_robotics_pgwire_experiments_geo.rs"]
+mod e2e_mcap_robotics_pgwire_experiments_geo;
 #[cfg(unix)]
 #[path = "e2e_tra01_soak_vm_isolation.rs"]
 mod e2e_tra01_soak_vm_isolation;

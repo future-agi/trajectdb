@@ -1,0 +1,1932 @@
+//! End-to-end regressions for:
+//! 1. MCAP v0 spec opcodes (`DataEnd = 0x0F`, `AttachmentIndex = 0x0A`) with summary sections.
+//! 2. MCAP `"lz4"` chunks encoded with linked-block LZ4 frames (`B.Indep = 0`).
+//! 3. Robotics `SensorFrame` ingest preserving `null`/NaN joint alignment and `ee_pose` values.
+//! 4. PGwire `RowDescription` + `DataRow` framing for `ANALYZE`, `DETECT CHANGEPOINTS`, and `CLUSTER`.
+//! 5. Experiments Pareto and `DIFF` handling ungraded experiments without fabricating `mean_score = 0.0`.
+//! 6. Geo-residency write gate resolving trace tenant from durable storage after restart.
+
+use std::collections::{BTreeMap, HashMap};
+use std::io::{Read, Write};
+use std::net::TcpStream;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+use trajectdb::cluster::apply_level::{
+    ApplyLevelScope, LEVEL_GEO_TRACE_TENANT_STORAGE_LOOKUP, LEVEL_MCAP_SPEC_DECODE,
+    LEVEL_SENSOR_FRAME_NULL_ALIGNMENT,
+};
+use trajectdb::cluster::geo_replication::{GeoResidencyPolicy, RegionId};
+use trajectdb::codec::json::{self, JsonValue};
+use trajectdb::ingest::mcap::{
+    McapCompression, McapHeader, McapMessage, McapWriteOptions, McapWriter, crc32_ieee, read_mcap,
+    read_mcap_strict,
+};
+use trajectdb::model::eval::{EvalScore, Experiment, ScoreSource};
+use trajectdb::model::ids::{SpanId, TraceId, now_unix_nanos};
+use trajectdb::model::rl::RlSignal;
+use trajectdb::model::span::{Span, SpanKind, SpanStatus};
+use trajectdb::robotics::SensorFrame;
+use trajectdb::server::http::HttpRequest;
+use trajectdb::server::pgwire::spawn_pgwire_server;
+use trajectdb::server::routes::handle_request;
+use trajectdb::{DbConfig, TrajectDb};
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(prefix: &str) -> Self {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let p = std::env::temp_dir().join(format!(
+            "tdb_mcap_misc_{prefix}_{}_{}",
+            std::process::id(),
+            id
+        ));
+        let _ = std::fs::remove_dir_all(&p);
+        std::fs::create_dir_all(&p).expect("create temp dir");
+        Self(p)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+// ============================================================================
+// MCAP & LZ4 Frame binary builders (per official MCAP v0 & LZ4 Frame v1.6.4)
+// ============================================================================
+
+const SPEC_MCAP_MAGIC: &[u8; 8] = b"\x89MCAP0\r\n";
+const SPEC_OP_HEADER: u8 = 0x01;
+const SPEC_OP_FOOTER: u8 = 0x02;
+const SPEC_OP_SCHEMA: u8 = 0x03;
+const SPEC_OP_CHANNEL: u8 = 0x04;
+const SPEC_OP_MESSAGE: u8 = 0x05;
+const SPEC_OP_CHUNK: u8 = 0x06;
+const SPEC_OP_ATTACHMENT_INDEX: u8 = 0x0A;
+const SPEC_OP_STATISTICS: u8 = 0x0B;
+const SPEC_OP_DATA_END: u8 = 0x0F;
+
+fn push_mcap_str(dst: &mut Vec<u8>, s: &str) {
+    dst.extend_from_slice(&(s.len() as u32).to_le_bytes());
+    dst.extend_from_slice(s.as_bytes());
+}
+
+fn push_mcap_rec(dst: &mut Vec<u8>, op: u8, body: &[u8]) {
+    dst.push(op);
+    dst.extend_from_slice(&(body.len() as u64).to_le_bytes());
+    dst.extend_from_slice(body);
+}
+
+fn build_spec_schema_body(id: u16, name: &str, encoding: &str, data: &[u8]) -> Vec<u8> {
+    let mut b = Vec::new();
+    b.extend_from_slice(&id.to_le_bytes());
+    push_mcap_str(&mut b, name);
+    push_mcap_str(&mut b, encoding);
+    b.extend_from_slice(&(data.len() as u32).to_le_bytes());
+    b.extend_from_slice(data);
+    b
+}
+
+fn build_spec_channel_body(id: u16, schema_id: u16, topic: &str, encoding: &str) -> Vec<u8> {
+    let mut b = Vec::new();
+    b.extend_from_slice(&id.to_le_bytes());
+    b.extend_from_slice(&schema_id.to_le_bytes());
+    push_mcap_str(&mut b, topic);
+    push_mcap_str(&mut b, encoding);
+    b.extend_from_slice(&0u32.to_le_bytes()); // empty metadata map
+    b
+}
+
+fn build_spec_message_body(
+    channel_id: u16,
+    seq: u32,
+    log_time: u64,
+    publish_time: u64,
+    data: &[u8],
+) -> Vec<u8> {
+    let mut b = Vec::new();
+    b.extend_from_slice(&channel_id.to_le_bytes());
+    b.extend_from_slice(&seq.to_le_bytes());
+    b.extend_from_slice(&log_time.to_le_bytes());
+    b.extend_from_slice(&publish_time.to_le_bytes());
+    b.extend_from_slice(data);
+    b
+}
+
+fn build_spec_statistics_body(
+    msg_count: u64,
+    schema_count: u16,
+    channel_count: u32,
+    chunk_count: u32,
+    start_t: u64,
+    end_t: u64,
+) -> Vec<u8> {
+    let mut b = Vec::new();
+    b.extend_from_slice(&msg_count.to_le_bytes());
+    b.extend_from_slice(&schema_count.to_le_bytes());
+    b.extend_from_slice(&channel_count.to_le_bytes());
+    b.extend_from_slice(&0u32.to_le_bytes()); // attachment_count
+    b.extend_from_slice(&0u32.to_le_bytes()); // metadata_count
+    b.extend_from_slice(&chunk_count.to_le_bytes());
+    b.extend_from_slice(&start_t.to_le_bytes());
+    b.extend_from_slice(&end_t.to_le_bytes());
+    b.extend_from_slice(&0u32.to_le_bytes()); // empty channel_message_counts
+    b
+}
+
+fn xxh32_spec(data: &[u8], seed: u32) -> u32 {
+    const P1: u32 = 2_654_435_761;
+    const P2: u32 = 2_246_822_519;
+    const P3: u32 = 3_266_489_917;
+    const P4: u32 = 668_265_263;
+    const P5: u32 = 374_761_393;
+
+    let len = data.len();
+    let mut i = 0usize;
+    let mut h: u32;
+    if len >= 16 {
+        let mut v1 = seed.wrapping_add(P1).wrapping_add(P2);
+        let mut v2 = seed.wrapping_add(P2);
+        let mut v3 = seed;
+        let mut v4 = seed.wrapping_sub(P1);
+        while i + 16 <= len {
+            let k1 = u32::from_le_bytes([data[i], data[i + 1], data[i + 2], data[i + 3]]);
+            let k2 = u32::from_le_bytes([data[i + 4], data[i + 5], data[i + 6], data[i + 7]]);
+            let k3 = u32::from_le_bytes([data[i + 8], data[i + 9], data[i + 10], data[i + 11]]);
+            let k4 = u32::from_le_bytes([data[i + 12], data[i + 13], data[i + 14], data[i + 15]]);
+            v1 = v1.wrapping_add(k1.wrapping_mul(P2)).rotate_left(13).wrapping_mul(P1);
+            v2 = v2.wrapping_add(k2.wrapping_mul(P2)).rotate_left(13).wrapping_mul(P1);
+            v3 = v3.wrapping_add(k3.wrapping_mul(P2)).rotate_left(13).wrapping_mul(P1);
+            v4 = v4.wrapping_add(k4.wrapping_mul(P2)).rotate_left(13).wrapping_mul(P1);
+            i += 16;
+        }
+        h = v1
+            .rotate_left(1)
+            .wrapping_add(v2.rotate_left(7))
+            .wrapping_add(v3.rotate_left(12))
+            .wrapping_add(v4.rotate_left(18));
+    } else {
+        h = seed.wrapping_add(P5);
+    }
+    h = h.wrapping_add(len as u32);
+    while i + 4 <= len {
+        let k = u32::from_le_bytes([data[i], data[i + 1], data[i + 2], data[i + 3]]);
+        h = h.wrapping_add(k.wrapping_mul(P3)).rotate_left(17).wrapping_mul(P4);
+        i += 4;
+    }
+    while i < len {
+        h = h
+            .wrapping_add((data[i] as u32).wrapping_mul(P5))
+            .rotate_left(11)
+            .wrapping_mul(P1);
+        i += 1;
+    }
+    h ^= h >> 15;
+    h = h.wrapping_mul(P2);
+    h ^= h >> 13;
+    h = h.wrapping_mul(P3);
+    h ^= h >> 16;
+    h
+}
+
+/// Encode a 2-block standard LZ4 Frame with linked blocks (`B.Indep = 0`, `C.Size = 1`,
+/// `C.Checksum = 1`, `BD = 0x40` 64 KiB max block) where block 2 copies a cross-block match
+/// from block 1 so only a true linked-block LZ4 frame decoder can reconstruct `block1 || block2`.
+fn build_linked_block_lz4_frame(block1: &[u8], cross_offset: u16, match_len: usize, tail: &[u8]) -> Vec<u8> {
+    let mut expected = block1.to_vec();
+    let start = expected.len() - (cross_offset as usize);
+    for idx in 0..match_len {
+        let b = expected[start + idx];
+        expected.push(b);
+    }
+    expected.extend_from_slice(tail);
+
+    let mut frame = Vec::new();
+    frame.extend_from_slice(&[0x04, 0x22, 0x4D, 0x18]); // LZ4 frame magic
+    // FLG = 0x4C: version=01, B.Indep=0 (linked!), B.Checksum=0, C.Size=1, C.Checksum=1
+    let mut desc = [0u8; 10];
+    desc[0] = 0x4C;
+    desc[1] = 0x40; // 64 KiB max block size (python-lz4 default)
+    desc[2..10].copy_from_slice(&(expected.len() as u64).to_le_bytes());
+    let hc = ((xxh32_spec(&desc, 0) >> 8) & 0xFF) as u8;
+    frame.extend_from_slice(&desc);
+    frame.push(hc);
+
+    // Block 1: uncompressed block containing `block1`
+    let b1_hdr = (block1.len() as u32) | 0x8000_0000;
+    frame.extend_from_slice(&b1_hdr.to_le_bytes());
+    frame.extend_from_slice(block1);
+
+    // Block 2: compressed raw LZ4 block with 0 literals + match referencing block 1 + final literals
+    let mut b2 = Vec::new();
+    let ml_code = match_len - 4;
+    let tok1 = (ml_code.min(15)) as u8;
+    b2.push(tok1);
+    b2.extend_from_slice(&cross_offset.to_le_bytes());
+    if ml_code >= 15 {
+        let mut rem = ml_code - 15;
+        while rem >= 255 {
+            b2.push(255);
+            rem -= 255;
+        }
+        b2.push(rem as u8);
+    }
+    // Trailing literals sequence
+    let lit_len = tail.len();
+    let tok2 = ((lit_len.min(15)) as u8) << 4;
+    b2.push(tok2);
+    if lit_len >= 15 {
+        let mut rem = lit_len - 15;
+        while rem >= 255 {
+            b2.push(255);
+            rem -= 255;
+        }
+        b2.push(rem as u8);
+    }
+    b2.extend_from_slice(tail);
+
+    frame.extend_from_slice(&(b2.len() as u32).to_le_bytes());
+    frame.extend_from_slice(&b2);
+
+    // EndMark + Content Checksum
+    frame.extend_from_slice(&0u32.to_le_bytes());
+    frame.extend_from_slice(&xxh32_spec(&expected, 0).to_le_bytes());
+    frame
+}
+
+// ============================================================================
+// Test 1: MCAP DataEnd (0x0F) & AttachmentIndex (0x0A) spec opcodes
+// ============================================================================
+
+#[test]
+fn mcap_spec_opcodes_data_end_and_attachment_index() {
+    // Build an official MCAP v0 file using spec opcodes: DataEnd = 0x0F, AttachmentIndex = 0x0A,
+    // with a non-empty summary section and exact CRCs.
+    let mut buf = Vec::new();
+    buf.extend_from_slice(SPEC_MCAP_MAGIC);
+
+    let mut hdr = Vec::new();
+    push_mcap_str(&mut hdr, "ros2");
+    push_mcap_str(&mut hdr, "official-mcap-spec");
+    push_mcap_rec(&mut buf, SPEC_OP_HEADER, &hdr);
+
+    let schema_body = build_spec_schema_body(1, "sensor_msgs/Imu", "jsonschema", b"{}");
+    let chan_body = build_spec_channel_body(1, 1, "/imu/data", "json");
+    let msg_body = build_spec_message_body(
+        1,
+        0,
+        1_000_000_000,
+        1_000_000_000,
+        br#"{"accel_z":9.81,"ttc_sec":1.2}"#,
+    );
+    push_mcap_rec(&mut buf, SPEC_OP_SCHEMA, &schema_body);
+    push_mcap_rec(&mut buf, SPEC_OP_CHANNEL, &chan_body);
+    push_mcap_rec(&mut buf, SPEC_OP_MESSAGE, &msg_body);
+
+    // Official DataEnd (0x0F) with IEEE CRC-32 of bytes before DataEnd
+    let data_crc = crc32_ieee(&buf);
+    push_mcap_rec(&mut buf, SPEC_OP_DATA_END, &data_crc.to_le_bytes());
+
+    // Summary section starting immediately after DataEnd
+    let summary_start = buf.len() as u64;
+    push_mcap_rec(&mut buf, SPEC_OP_SCHEMA, &schema_body);
+    push_mcap_rec(&mut buf, SPEC_OP_CHANNEL, &chan_body);
+    // Include an official AttachmentIndex (0x0A) record (> 4 bytes body) inside Summary!
+    let mut attach_idx = Vec::new();
+    attach_idx.extend_from_slice(&0u64.to_le_bytes()); // offset
+    attach_idx.extend_from_slice(&16u64.to_le_bytes()); // length
+    attach_idx.extend_from_slice(&1_000_000_000u64.to_le_bytes()); // log_time
+    attach_idx.extend_from_slice(&1_000_000_000u64.to_le_bytes()); // create_time
+    attach_idx.extend_from_slice(&4u64.to_le_bytes()); // data_size
+    push_mcap_str(&mut attach_idx, "calibration.yaml");
+    push_mcap_str(&mut attach_idx, "application/yaml");
+    push_mcap_rec(&mut buf, SPEC_OP_ATTACHMENT_INDEX, &attach_idx);
+
+    let stats_body = build_spec_statistics_body(1, 1, 1, 0, 1_000_000_000, 1_000_000_000);
+    push_mcap_rec(&mut buf, SPEC_OP_STATISTICS, &stats_body);
+
+    // Footer (0x02) with summary_start and exact summary_crc
+    buf.push(SPEC_OP_FOOTER);
+    buf.extend_from_slice(&20u64.to_le_bytes());
+    buf.extend_from_slice(&summary_start.to_le_bytes());
+    buf.extend_from_slice(&0u64.to_le_bytes());
+    let summary_crc = crc32_ieee(&buf[summary_start as usize..]);
+    buf.extend_from_slice(&summary_crc.to_le_bytes());
+    buf.extend_from_slice(SPEC_MCAP_MAGIC);
+
+    // 1. Reader & strict reader must accept the spec-compliant file
+    let ep = read_mcap(&buf).expect("read_mcap must accept spec 0x0F DataEnd + 0x0A AttachmentIndex");
+    let ep_strict = read_mcap_strict(&buf)
+        .expect("read_mcap_strict must accept spec 0x0F DataEnd + 0x0A AttachmentIndex");
+    assert_eq!(ep, ep_strict);
+    assert_eq!(ep.messages.len(), 1);
+    assert_eq!(ep.topic_for_channel(1), Some("/imu/data"));
+    assert_eq!(ep.footer.summary_start, summary_start);
+
+    // 2. HTTP POST /api/v1/robotics/mcap must return 201 (not 500!)
+    let dir = TempDir::new("mcap_opcodes");
+    let db = TrajectDb::open(DbConfig::new(&dir.0)).expect("open db");
+    let mut headers = HashMap::new();
+    headers.insert("content-type".into(), "application/x-mcap".into());
+    let resp = handle_request(
+        &db,
+        &HttpRequest {
+            method: "POST".into(),
+            path: "/api/v1/robotics/mcap".into(),
+            query: String::new(),
+            headers,
+            body: buf,
+        },
+    );
+    assert_eq!(
+        resp.status,
+        201,
+        "POST /api/v1/robotics/mcap failed: {}",
+        String::from_utf8_lossy(&resp.body)
+    );
+
+    // 3. McapWriter must also emit official DataEnd (0x0F) immediately before summary_start
+    let mut w = McapWriter::new(
+        McapHeader::default(),
+        McapWriteOptions {
+            compression: McapCompression::None,
+            use_chunks: false,
+            chunk_target_bytes: 1024,
+        },
+    );
+    let sid = w.add_schema("test", "raw", b"").unwrap();
+    let cid = w.add_channel(sid, "/ch", "raw", BTreeMap::new()).unwrap();
+    w.write_message(&McapMessage {
+        channel_id: cid,
+        sequence: 0,
+        log_time: 100,
+        publish_time: 100,
+        data: b"ok".to_vec(),
+    })
+    .unwrap();
+    let written = w.finish().unwrap();
+    let parsed = read_mcap_strict(&written).unwrap();
+    assert!(parsed.footer.summary_start >= 13);
+    // DataEnd record is 1 byte opcode + 8 byte len(=4) + 4 byte crc = 13 bytes right before summary_start
+    let data_end_off = (parsed.footer.summary_start as usize) - 13;
+    assert_eq!(
+        written[data_end_off], SPEC_OP_DATA_END,
+        "McapWriter must emit official 0x0F DataEnd opcode"
+    );
+}
+
+// ============================================================================
+// Test 2: MCAP chunk with standard linked-block LZ4 frame (B.Indep = 0)
+// ============================================================================
+
+#[test]
+fn mcap_linked_block_lz4_chunk_decoding() {
+    // Build raw chunk inner records: Schema + Channel + 2 Messages sharing a repeated 24-byte payload
+    // so Block 2 references Block 1 across the LZ4 block boundary.
+    let shared_payload = br#"{"sensor":"lidar","v":42}"#;
+    let schema_body = build_spec_schema_body(1, "sensor_msgs/Lidar", "jsonschema", b"{}");
+    let chan_body = build_spec_channel_body(1, 1, "/lidar/points", "json");
+    let msg1_body = build_spec_message_body(1, 0, 1_000_000_000, 1_000_000_000, shared_payload);
+    let msg2_prefix = build_spec_message_body(1, 1, 1_050_000_000, 1_050_000_000, b"");
+
+    let mut block1 = Vec::new();
+    push_mcap_rec(&mut block1, SPEC_OP_SCHEMA, &schema_body);
+    push_mcap_rec(&mut block1, SPEC_OP_CHANNEL, &chan_body);
+    push_mcap_rec(&mut block1, SPEC_OP_MESSAGE, &msg1_body);
+    // Place the record header + fixed 22-byte message header of msg2 at the end of block1
+    let msg2_len = (msg2_prefix.len() + shared_payload.len()) as u64;
+    block1.push(SPEC_OP_MESSAGE);
+    block1.extend_from_slice(&msg2_len.to_le_bytes());
+    block1.extend_from_slice(&msg2_prefix);
+
+    // Offset from end of block1 back to msg1's `shared_payload` inside block1:
+    // distance = 1 (op) + 8 (len) + 22 (msg2_prefix) + shared_payload.len()
+    let cross_offset = (1 + 8 + msg2_prefix.len() + shared_payload.len()) as u16;
+    // Append a 3rd message as final literals so block 2 also exercises trailing literals.
+    let msg3_body = build_spec_message_body(1, 2, 1_100_000_000, 1_100_000_000, br#"{"ok":1}"#);
+    let mut tail_rec = Vec::new();
+    push_mcap_rec(&mut tail_rec, SPEC_OP_MESSAGE, &msg3_body);
+
+    let mut raw_chunk = block1.clone();
+    raw_chunk.extend_from_slice(shared_payload);
+    raw_chunk.extend_from_slice(&tail_rec);
+
+    let lz4_linked = build_linked_block_lz4_frame(
+        &block1,
+        cross_offset,
+        shared_payload.len(),
+        &tail_rec,
+    );
+    // Confirm B.Indep bit (0x20) is 0
+    assert_eq!(lz4_linked[4] & 0x20, 0);
+
+    // Wrap into an official MCAP Chunk (0x06) with compression="lz4"
+    let mut buf = Vec::new();
+    buf.extend_from_slice(SPEC_MCAP_MAGIC);
+    let mut hdr = Vec::new();
+    push_mcap_str(&mut hdr, "ros2");
+    push_mcap_str(&mut hdr, "py-mcap-lz4-linked");
+    push_mcap_rec(&mut buf, SPEC_OP_HEADER, &hdr);
+
+    let mut chunk_body = Vec::new();
+    chunk_body.extend_from_slice(&1_000_000_000u64.to_le_bytes()); // start_time
+    chunk_body.extend_from_slice(&1_100_000_000u64.to_le_bytes()); // end_time
+    chunk_body.extend_from_slice(&(raw_chunk.len() as u64).to_le_bytes());
+    chunk_body.extend_from_slice(&crc32_ieee(&raw_chunk).to_le_bytes());
+    push_mcap_str(&mut chunk_body, "lz4");
+    chunk_body.extend_from_slice(&(lz4_linked.len() as u64).to_le_bytes());
+    chunk_body.extend_from_slice(&lz4_linked);
+    push_mcap_rec(&mut buf, SPEC_OP_CHUNK, &chunk_body);
+
+    let data_crc = crc32_ieee(&buf);
+    push_mcap_rec(&mut buf, SPEC_OP_DATA_END, &data_crc.to_le_bytes());
+    let summary_start = buf.len() as u64;
+    push_mcap_rec(&mut buf, SPEC_OP_SCHEMA, &schema_body);
+    push_mcap_rec(&mut buf, SPEC_OP_CHANNEL, &chan_body);
+    let stats_body = build_spec_statistics_body(3, 1, 1, 1, 1_000_000_000, 1_100_000_000);
+    push_mcap_rec(&mut buf, SPEC_OP_STATISTICS, &stats_body);
+
+    buf.push(SPEC_OP_FOOTER);
+    buf.extend_from_slice(&20u64.to_le_bytes());
+    buf.extend_from_slice(&summary_start.to_le_bytes());
+    buf.extend_from_slice(&0u64.to_le_bytes());
+    let summary_crc = crc32_ieee(&buf[summary_start as usize..]);
+    buf.extend_from_slice(&summary_crc.to_le_bytes());
+    buf.extend_from_slice(SPEC_MCAP_MAGIC);
+
+    let ep = read_mcap_strict(&buf).expect("linked-block LZ4 MCAP chunk must decode cleanly");
+    assert_eq!(ep.chunks_read, 1);
+    assert_eq!(ep.messages.len(), 3);
+    assert_eq!(ep.messages[0].data, shared_payload);
+    assert_eq!(ep.messages[1].data, shared_payload);
+    assert_eq!(ep.messages[2].data, br#"{"ok":1}"#);
+
+    let dir = TempDir::new("mcap_lz4_linked");
+    let db = TrajectDb::open(DbConfig::new(&dir.0)).expect("open db");
+    let mut headers = HashMap::new();
+    headers.insert("content-type".into(), "application/x-mcap".into());
+    let resp = handle_request(
+        &db,
+        &HttpRequest {
+            method: "POST".into(),
+            path: "/api/v1/robotics/mcap".into(),
+            query: String::new(),
+            headers,
+            body: buf,
+        },
+    );
+    assert_eq!(
+        resp.status,
+        201,
+        "POST /api/v1/robotics/mcap with linked-block LZ4 failed: {}",
+        String::from_utf8_lossy(&resp.body)
+    );
+}
+
+// ============================================================================
+// Test 3: SensorFrame null/NaN joint alignment & ee_pose preservation
+// ============================================================================
+
+#[test]
+fn sensor_frame_null_joints_preserve_alignment_and_ee_pose() {
+    let dir = TempDir::new("sensor_nan_joints");
+    {
+        let db = TrajectDb::open(DbConfig::new(&dir.0)).expect("open db");
+        let payload = r#"{
+            "frame_id": "frm_nan_01",
+            "embodiment_id": "franka_panda",
+            "episode_id": "ep_nan_align",
+            "step_index": 0,
+            "joint_positions": [0.1, null, 0.3, 0.4, null, 0.6, 0.7],
+            "joint_velocities": [0.01, null, 0.03],
+            "joint_torques": [1.0, null, 3.0],
+            "action_chunk": [0.5, null, 0.9],
+            "ee_pose": [0.4, null, 0.85, 0.0, 0.0, 0.0, 1.0]
+        }"#;
+        let resp = handle_request(
+            &db,
+            &HttpRequest {
+                method: "POST".into(),
+                path: "/api/v1/robotics/frames".into(),
+                query: String::new(),
+                headers: HashMap::new(),
+                body: payload.as_bytes().to_vec(),
+            },
+        );
+        assert_eq!(
+            resp.status,
+            201,
+            "POST /api/v1/robotics/frames failed: {}",
+            String::from_utf8_lossy(&resp.body)
+        );
+        let body_json = json::parse(&String::from_utf8_lossy(&resp.body)).expect("parse response");
+        let jp = body_json
+            .get("joint_positions")
+            .and_then(JsonValue::as_array)
+            .expect("joint_positions array");
+        assert_eq!(jp.len(), 7, "7-DoF joint_positions must not drop null elements: {jp:?}");
+        assert_eq!(jp[1], JsonValue::Null, "joint[1] must remain null");
+        assert!(
+            (jp[2].as_f64().unwrap() - 0.3).abs() < 1e-5,
+            "joint[2] must stay at index 2 (got {:?})",
+            jp[2]
+        );
+        assert_eq!(jp[4], JsonValue::Null, "joint[4] must remain null");
+        assert!(
+            (jp[6].as_f64().unwrap() - 0.7).abs() < 1e-5,
+            "joint[6] must stay at index 6 (got {:?})",
+            jp[6]
+        );
+
+        let pose = body_json
+            .get("ee_pose")
+            .and_then(JsonValue::as_array)
+            .expect("ee_pose array");
+        assert_eq!(pose.len(), 7);
+        assert_eq!(
+            pose[1],
+            JsonValue::Null,
+            "null/NaN ee_pose element must not be silently coerced to 0.0: {pose:?}"
+        );
+        assert!((pose[2].as_f64().unwrap() - 0.85).abs() < 1e-9);
+
+        // Non-numeric junk inside joint_positions or ee_pose must be rejected with 400
+        for bad_body in [
+            r#"{"episode_id":"ep_bad","joint_positions":[0.1,"bad",0.3]}"#,
+            r#"{"episode_id":"ep_bad","ee_pose":[0.4,"bad",0.85,0.0,0.0,0.0,1.0]}"#,
+        ] {
+            let bad_resp = handle_request(
+                &db,
+                &HttpRequest {
+                    method: "POST".into(),
+                    path: "/api/v1/robotics/frames".into(),
+                    query: String::new(),
+                    headers: HashMap::new(),
+                    body: bad_body.as_bytes().to_vec(),
+                },
+            );
+            assert_eq!(
+                bad_resp.status,
+                400,
+                "invalid non-numeric sensor element must return 400, got {}: {}",
+                bad_resp.status,
+                String::from_utf8_lossy(&bad_resp.body)
+            );
+        }
+    }
+
+    // Reopen DB (tests WAL/LSM decode_bin -> from_json round-trip!) and verify LeRobot export
+    let db = TrajectDb::open(DbConfig::new(&dir.0)).expect("reopen db");
+    let exported = db
+        .export_lerobot_episode("ep_nan_align")
+        .expect("export_lerobot_episode");
+    let steps = exported
+        .get("steps")
+        .and_then(JsonValue::as_array)
+        .expect("steps array");
+    assert_eq!(steps.len(), 1);
+    let state = steps[0]
+        .get("observation.state")
+        .and_then(JsonValue::as_array)
+        .expect("observation.state");
+    assert_eq!(state.len(), 7, "reopened joint vector must keep length 7");
+    assert_eq!(state[1], JsonValue::Null);
+    assert!((state[2].as_f64().unwrap() - 0.3).abs() < 1e-5);
+    let pose = steps[0]
+        .get("observation.ee_pose")
+        .and_then(JsonValue::as_array)
+        .expect("observation.ee_pose");
+    assert_eq!(pose[1], JsonValue::Null, "reopened ee_pose[1] must stay null, not 0.0");
+
+    // Direct Rust SensorFrame encode_bin/decode_bin round-trip with NaN
+    let sf = SensorFrame::from_json(
+        &json::parse(r#"{"joint_positions":[1.0,null,3.0],"ee_pose":[0.1,null,0.3,0,0,0,1]}"#)
+            .unwrap(),
+    )
+    .unwrap();
+    let rt = SensorFrame::decode_bin(&sf.encode_bin()).unwrap();
+    assert_eq!(rt.joint_positions.len(), 3);
+    assert!(rt.joint_positions[1].is_nan());
+    assert!((rt.joint_positions[2] - 3.0).abs() < 1e-6);
+    assert!(rt.ee_pose[1].is_nan());
+}
+
+// ============================================================================
+// Test 4: PGwire RowDescription + DataRows for ANALYZE, DETECT, CLUSTER
+// ============================================================================
+
+fn pg_write_msg(stream: &mut TcpStream, tag: u8, payload: &[u8]) {
+    let len = (payload.len() + 4) as u32;
+    stream.write_all(&[tag]).unwrap();
+    stream.write_all(&len.to_be_bytes()).unwrap();
+    stream.write_all(payload).unwrap();
+}
+
+fn pg_read_until_ready(stream: &mut TcpStream) -> Vec<(u8, Vec<u8>)> {
+    let mut msgs = Vec::new();
+    loop {
+        let mut hdr = [0u8; 5];
+        stream.read_exact(&mut hdr).expect("read pg msg hdr");
+        let tag = hdr[0];
+        let len = u32::from_be_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]) as usize;
+        let mut payload = vec![0u8; len.saturating_sub(4)];
+        if !payload.is_empty() {
+            stream.read_exact(&mut payload).expect("read pg payload");
+        }
+        msgs.push((tag, payload));
+        if tag == b'Z' {
+            break;
+        }
+    }
+    msgs
+}
+
+fn pg_startup(stream: &mut TcpStream) {
+    let mut body = Vec::new();
+    body.extend_from_slice(&196_608u32.to_be_bytes());
+    body.extend_from_slice(b"user\0default\0database\0default\0\0");
+    let len = (body.len() + 4) as u32;
+    stream.write_all(&len.to_be_bytes()).unwrap();
+    stream.write_all(&body).unwrap();
+    stream.flush().unwrap();
+    let _ = pg_read_until_ready(stream);
+}
+
+fn parse_row_description_cols(payload: &[u8]) -> Vec<String> {
+    if payload.len() < 2 {
+        return Vec::new();
+    }
+    let count = u16::from_be_bytes([payload[0], payload[1]]) as usize;
+    let mut pos = 2usize;
+    let mut cols = Vec::with_capacity(count);
+    for _ in 0..count {
+        let nul = payload[pos..].iter().position(|&b| b == 0).unwrap();
+        cols.push(String::from_utf8_lossy(&payload[pos..pos + nul]).into_owned());
+        pos += nul + 1 + 18;
+    }
+    cols
+}
+
+fn pg_simple_query_msgs(stream: &mut TcpStream, sql: &str) -> Vec<(u8, Vec<u8>)> {
+    let mut payload = sql.as_bytes().to_vec();
+    payload.push(0);
+    pg_write_msg(stream, b'Q', &payload);
+    stream.flush().unwrap();
+    pg_read_until_ready(stream)
+}
+
+fn pg_extended_query_msgs(
+    stream: &mut TcpStream,
+    sql: &str,
+    describe_stmt: bool,
+) -> Vec<(u8, Vec<u8>)> {
+    // Parse ('P')
+    let mut parse = Vec::new();
+    parse.push(0); // unnamed stmt
+    parse.extend_from_slice(sql.as_bytes());
+    parse.push(0);
+    parse.extend_from_slice(&0u16.to_be_bytes());
+    pg_write_msg(stream, b'P', &parse);
+
+    if describe_stmt {
+        // Describe Statement ('D' 'S' "")
+        pg_write_msg(stream, b'D', &[b'S', 0]);
+    }
+
+    // Bind ('B')
+    let mut bind = Vec::new();
+    bind.push(0); // unnamed portal
+    bind.push(0); // unnamed stmt
+    bind.extend_from_slice(&0u16.to_be_bytes()); // param formats
+    bind.extend_from_slice(&0u16.to_be_bytes()); // param values
+    bind.extend_from_slice(&0u16.to_be_bytes()); // result formats
+    pg_write_msg(stream, b'B', &bind);
+
+    if !describe_stmt {
+        // Describe Portal ('D' 'P' "")
+        pg_write_msg(stream, b'D', &[b'P', 0]);
+    }
+
+    // Execute ('E')
+    let mut exec = Vec::new();
+    exec.push(0);
+    exec.extend_from_slice(&0u32.to_be_bytes()); // unlimited rows
+    pg_write_msg(stream, b'E', &exec);
+
+    // Sync ('S')
+    pg_write_msg(stream, b'S', &[]);
+    stream.flush().unwrap();
+    pg_read_until_ready(stream)
+}
+
+#[test]
+fn pgwire_analytics_and_cluster_send_rows_simple_and_extended() {
+    let dir = TempDir::new("pgwire_analytics_rows");
+    let db = TrajectDb::open(DbConfig::new(&dir.0)).expect("open db");
+
+    // Seed spans covering cohort retention, drift, correlation, changepoints, and failure clustering
+    let base_ns = 1_700_000_000_000_000_000u64;
+    let mut spans = Vec::new();
+    for i in 0..20u64 {
+        let tid = TraceId::new_random();
+        let is_shifted = i >= 10;
+        let dur_ms = if is_shifted { 500 + i * 5 } else { 10 + (i % 3) };
+        let start_ns = base_ns + i * 1_000_000_000;
+        let end_ns = start_ns + dur_ms * 1_000_000;
+        let is_err = i % 4 == 0;
+        spans.push(Span {
+            trace_id: tid,
+            span_id: SpanId::new_random(),
+            kind: SpanKind::Llm,
+            name: format!("step_{i}"),
+            user_id: format!("u_{}", i % 5),
+            step_index: (i / 5) as u32,
+            model: if is_shifted {
+                "gpt-5".into()
+            } else {
+                "gpt-4o".into()
+            },
+            cost_usd: (dur_ms as f64) * 0.001,
+            start_ns,
+            end_ns,
+            status: if is_err {
+                SpanStatus::Error
+            } else {
+                SpanStatus::Ok
+            },
+            status_message: if is_err {
+                if i % 8 == 0 {
+                    "timeout waiting for tool response".into()
+                } else {
+                    "rate limit exceeded 429".into()
+                }
+            } else {
+                String::new()
+            },
+            ..Span::default()
+        });
+    }
+    db.ingest_spans(spans).expect("ingest spans");
+
+    let pg = spawn_pgwire_server(db.clone(), "127.0.0.1:0").expect("spawn pgwire");
+    let mut stream = TcpStream::connect(&pg.addr).expect("connect pgwire");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    pg_startup(&mut stream);
+
+    let cases: [(&str, &[&str]); 5] = [
+        (
+            "ANALYZE COHORT_RETENTION FROM spans (user_id, step_index)",
+            &[
+                "cohort_bucket",
+                "cohort_size",
+                "period_offset",
+                "retained_count",
+                "retention_rate",
+            ],
+        ),
+        (
+            "ANALYZE DRIFT FROM spans (duration_ms, model = 'gpt-4o' VS 'gpt-5')",
+            &[
+                "baseline_count",
+                "current_count",
+                "psi",
+                "jsd_bits",
+                "symmetric_kl",
+                "ks_statistic",
+                "bins",
+            ],
+        ),
+        (
+            "ANALYZE CORRELATION FROM spans (duration_ms, cost_usd)",
+            &[
+                "col_x",
+                "col_y",
+                "pearson_r",
+                "ols_slope",
+                "ols_intercept",
+                "r_squared",
+                "sample_count",
+            ],
+        ),
+        (
+            "DETECT CHANGEPOINTS FROM spans (duration_ms) ORDER BY start_ns DRIFT 0.5 THRESHOLD 2.0",
+            &["index", "kind", "value", "statistic", "direction"],
+        ),
+        (
+            "CLUSTER FAILURES K=2",
+            &[
+                "cluster_id",
+                "count",
+                "cohesion",
+                "root_cause_label",
+                "top_tools",
+                "distinct_users",
+                "distinct_traces",
+                "avg_latency_ms",
+                "total_cost_usd",
+                "error_rate",
+                "sample_error",
+            ],
+        ),
+    ];
+
+    for (sql, expected_cols) in cases {
+        // 1. Simple Query
+        let msgs = pg_simple_query_msgs(&mut stream, sql);
+        assert!(
+            !msgs.iter().any(|(t, _)| *t == b'E'),
+            "Simple Query failed for `{sql}`: {msgs:?}"
+        );
+        let row_desc = msgs
+            .iter()
+            .find(|(t, _)| *t == b'T')
+            .unwrap_or_else(|| panic!("Simple Query sent no RowDescription ('T') for `{sql}`: {msgs:?}"));
+        let got_cols = parse_row_description_cols(&row_desc.1);
+        let exp: Vec<String> = expected_cols.iter().map(|s| (*s).to_string()).collect();
+        assert_eq!(got_cols, exp, "Simple Query columns mismatch for `{sql}`");
+        let data_rows = msgs.iter().filter(|(t, _)| *t == b'D').count();
+        assert!(
+            data_rows >= 1,
+            "Simple Query sent 0 DataRows for `{sql}`: {msgs:?}"
+        );
+
+        // 2. Extended Query (Describe Portal)
+        let ext_p = pg_extended_query_msgs(&mut stream, sql, false);
+        assert!(
+            !ext_p.iter().any(|(t, _)| *t == b'E'),
+            "Extended Query (Describe 'P') failed for `{sql}`: {ext_p:?}"
+        );
+        let rd_p = ext_p
+            .iter()
+            .find(|(t, _)| *t == b'T')
+            .unwrap_or_else(|| panic!("Extended Query (Describe 'P') sent no RowDescription for `{sql}`"));
+        assert_eq!(parse_row_description_cols(&rd_p.1), exp);
+        assert!(
+            ext_p.iter().filter(|(t, _)| *t == b'D').count() >= 1,
+            "Extended Query (Describe 'P') sent 0 DataRows for `{sql}`"
+        );
+
+        // 3. Extended Query (Describe Statement without Describe Portal)
+        let ext_s = pg_extended_query_msgs(&mut stream, sql, true);
+        assert!(
+            !ext_s.iter().any(|(t, _)| *t == b'E'),
+            "Extended Query (Describe 'S') failed for `{sql}`: {ext_s:?}"
+        );
+        let rd_s = ext_s
+            .iter()
+            .find(|(t, _)| *t == b'T')
+            .unwrap_or_else(|| panic!("Extended Query (Describe 'S') sent no RowDescription for `{sql}`"));
+        assert_eq!(parse_row_description_cols(&rd_s.1), exp);
+        assert!(
+            ext_s.iter().filter(|(t, _)| *t == b'D').count() >= 1,
+            "Extended Query (Describe 'S') sent 0 DataRows for `{sql}`"
+        );
+    }
+
+    // 4. CLUSTER FAILURES must also work inside a READ ONLY transaction
+    let begin_ro = pg_simple_query_msgs(&mut stream, "BEGIN READ ONLY");
+    assert!(!begin_ro.iter().any(|(t, _)| *t == b'E'));
+    let ro_cl = pg_simple_query_msgs(&mut stream, "CLUSTER FAILURES K=2");
+    assert!(
+        !ro_cl.iter().any(|(t, _)| *t == b'E'),
+        "CLUSTER FAILURES must be allowed in READ ONLY tx: {ro_cl:?}"
+    );
+    assert!(ro_cl.iter().any(|(t, _)| *t == b'T'));
+    assert!(ro_cl.iter().any(|(t, _)| *t == b'D'));
+    let _ = pg_simple_query_msgs(&mut stream, "COMMIT");
+
+    // 5. Out-of-scope keywords and parenthesized SELECT must keep NoData on Describe('S')
+    //    so clients like asyncpg never hit 0A000 column-count mismatch (e.g., REPLAY).
+    let replay_tid = db
+        .query("SELECT trace_id FROM spans LIMIT 1")
+        .unwrap()
+        .rows[0][0]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let replay_sql = format!("REPLAY '{replay_tid}' FROM STEP 0");
+    let replay_msgs = pg_extended_query_msgs(&mut stream, &replay_sql, true);
+    assert!(
+        !replay_msgs.iter().any(|(t, _)| *t == b'E'),
+        "Extended REPLAY via Describe('S') must not error: {replay_msgs:?}"
+    );
+    assert!(
+        replay_msgs.iter().any(|(t, _)| *t == b'n'),
+        "Extended REPLAY via Describe('S') must send NoData: {replay_msgs:?}"
+    );
+    assert!(
+        !replay_msgs.iter().any(|(t, _)| *t == b'T'),
+        "Extended REPLAY via Describe('S') must not send RowDescription: {replay_msgs:?}"
+    );
+
+    let parse_describe_stmt = |stream: &mut TcpStream, sql: &str| -> Vec<(u8, Vec<u8>)> {
+        let mut parse = Vec::new();
+        parse.push(0);
+        parse.extend_from_slice(sql.as_bytes());
+        parse.push(0);
+        parse.extend_from_slice(&0u16.to_be_bytes());
+        pg_write_msg(stream, b'P', &parse);
+        pg_write_msg(stream, b'D', &[b'S', 0]);
+        pg_write_msg(stream, b'S', &[]);
+        stream.flush().unwrap();
+        pg_read_until_ready(stream)
+    };
+    for sql in [
+        "DESC spans",
+        "SCAN spans",
+        "SEARCH 'timeout'",
+        "HYBRID 'timeout' LIMIT 5",
+        "DISCOVER",
+        "SIMULATE",
+        "PROVE",
+        "REHYDRATE",
+        "SYNC",
+        "SLICE",
+        "STATS",
+        "EXPORT",
+        "CHECK",
+        "(SELECT 1, 2)",
+    ] {
+        let msgs = parse_describe_stmt(&mut stream, sql);
+        assert!(
+            !msgs.iter().any(|(t, _)| *t == b'T'),
+            "Describe('S') must keep NoData (no RowDescription) for `{sql}`: {msgs:?}"
+        );
+        assert!(
+            msgs.iter().any(|(t, _)| *t == b'n'),
+            "Describe('S') must return NoData for `{sql}`: {msgs:?}"
+        );
+    }
+}
+
+// ============================================================================
+// Test 5: Experiments Pareto & DIFF handling of ungraded experiments
+// ============================================================================
+
+#[test]
+fn experiments_pareto_and_diff_handle_ungraded_metric() {
+    let dir = TempDir::new("experiments_ungraded_pareto");
+    let db = TrajectDb::open(DbConfig::new(&dir.0)).expect("open db");
+
+    for name in ["exp_graded", "exp_ungraded", "exp_zero_score"] {
+        db.put_experiment(
+            Experiment::from_json(&json::parse(&format!(r#"{{"name":"{name}"}}"#)).unwrap())
+                .unwrap(),
+        )
+        .unwrap();
+    }
+
+    let base_ns = now_unix_nanos();
+    let mut spans = Vec::new();
+    let mut scores = Vec::new();
+    for i in 0..5u64 {
+        let item_id = format!("item_{i}");
+
+        // 1. exp_graded: cost=$0.10, latency=100ms, correctness=0.9
+        let t_g = TraceId::new_random();
+        spans.push(Span {
+            trace_id: t_g,
+            span_id: SpanId::new_random(),
+            name: "run".into(),
+            experiment_id: "exp_graded".into(),
+            dataset_item_id: item_id.clone(),
+            cost_usd: 0.10,
+            start_ns: base_ns,
+            end_ns: base_ns + 100_000_000,
+            ..Span::default()
+        });
+        scores.push(EvalScore {
+            score_id: format!("g_{i}"),
+            trace_id: t_g,
+            span_id: None,
+            name: "correctness".into(),
+            value_num: Some(0.9),
+            value_bool: Some(true),
+            value_cat: None,
+            source: ScoreSource::LlmJudge,
+            evaluator_version: "v1".into(),
+            rationale: String::new(),
+            experiment_id: "exp_graded".into(),
+            dataset_item_id: item_id.clone(),
+            created_ns: base_ns + i,
+            version_ns: base_ns + i,
+        });
+
+        // 2. exp_ungraded: cheaper ($0.01) and faster (10ms), graded ONLY on `fluency`
+        //    (ZERO `correctness` scores!)
+        let t_u = TraceId::new_random();
+        spans.push(Span {
+            trace_id: t_u,
+            span_id: SpanId::new_random(),
+            name: "run".into(),
+            experiment_id: "exp_ungraded".into(),
+            dataset_item_id: item_id.clone(),
+            cost_usd: 0.01,
+            start_ns: base_ns,
+            end_ns: base_ns + 10_000_000,
+            ..Span::default()
+        });
+        scores.push(EvalScore {
+            score_id: format!("u_fluency_{i}"),
+            trace_id: t_u,
+            span_id: None,
+            name: "fluency".into(),
+            value_num: Some(0.8),
+            value_bool: Some(true),
+            value_cat: None,
+            source: ScoreSource::LlmJudge,
+            evaluator_version: "v1".into(),
+            rationale: String::new(),
+            experiment_id: "exp_ungraded".into(),
+            dataset_item_id: item_id.clone(),
+            created_ns: base_ns + i,
+            version_ns: base_ns + i,
+        });
+
+        // 3. exp_zero_score: cost=$0.02, latency=20ms, genuinely graded correctness=0.0
+        let t_z = TraceId::new_random();
+        spans.push(Span {
+            trace_id: t_z,
+            span_id: SpanId::new_random(),
+            name: "run".into(),
+            experiment_id: "exp_zero_score".into(),
+            dataset_item_id: item_id.clone(),
+            cost_usd: 0.02,
+            start_ns: base_ns,
+            end_ns: base_ns + 20_000_000,
+            ..Span::default()
+        });
+        scores.push(EvalScore {
+            score_id: format!("z_{i}"),
+            trace_id: t_z,
+            span_id: None,
+            name: "correctness".into(),
+            value_num: Some(0.0),
+            value_bool: Some(false),
+            value_cat: None,
+            source: ScoreSource::LlmJudge,
+            evaluator_version: "v1".into(),
+            rationale: String::new(),
+            experiment_id: "exp_zero_score".into(),
+            dataset_item_id: item_id,
+            created_ns: base_ns + i,
+            version_ns: base_ns + i,
+        });
+    }
+    db.ingest_spans(spans).unwrap();
+    db.put_scores(scores).unwrap();
+
+    // 1. GET /api/v1/experiments/pareto?metric=correctness
+    let pareto_resp = handle_request(
+        &db,
+        &HttpRequest {
+            method: "GET".into(),
+            path: "/api/v1/experiments/pareto".into(),
+            query: "metric=correctness".into(),
+            headers: HashMap::new(),
+            body: Vec::new(),
+        },
+    );
+    assert_eq!(pareto_resp.status, 200);
+    let pareto_json = json::parse(&String::from_utf8_lossy(&pareto_resp.body)).unwrap();
+    let frontier: Vec<&str> = pareto_json
+        .get("pareto_frontier")
+        .and_then(JsonValue::as_array)
+        .unwrap()
+        .iter()
+        .filter_map(JsonValue::as_str)
+        .collect();
+    assert!(
+        !frontier.contains(&"exp_ungraded"),
+        "ungraded experiment must NOT join Pareto frontier: {frontier:?}"
+    );
+    assert!(frontier.contains(&"exp_graded"), "graded run must be on frontier: {frontier:?}");
+    assert!(
+        frontier.contains(&"exp_zero_score"),
+        "genuinely 0.0-scored cheaper run must remain eligible for frontier: {frontier:?}"
+    );
+
+    let exps = pareto_json
+        .get("experiments")
+        .and_then(JsonValue::as_array)
+        .unwrap();
+    let zero_entry = exps
+        .iter()
+        .find(|e| e.get("experiment_id").and_then(JsonValue::as_str) == Some("exp_zero_score"))
+        .expect("exp_zero_score in pareto experiments");
+    assert_eq!(
+        zero_entry.get("scored_count"),
+        Some(&JsonValue::Int(5)),
+        "pareto summary must expose scored_count"
+    );
+    assert_eq!(zero_entry.get("mean_score"), Some(&JsonValue::Float(0.0)));
+
+    if let Some(ungraded_entry) = exps
+        .iter()
+        .find(|e| e.get("experiment_id").and_then(JsonValue::as_str) == Some("exp_ungraded"))
+    {
+        assert_eq!(ungraded_entry.get("scored_count"), Some(&JsonValue::Int(0)));
+        assert_eq!(
+            ungraded_entry.get("mean_score"),
+            Some(&JsonValue::Null),
+            "ungraded experiment in pareto must report mean_score: null, not 0.0: {ungraded_entry:?}"
+        );
+    }
+
+    // 2. POST /api/v1/experiments/diff comparing exp_graded vs exp_ungraded on correctness
+    let diff_resp = handle_request(
+        &db,
+        &HttpRequest {
+            method: "POST".into(),
+            path: "/api/v1/experiments/diff".into(),
+            query: String::new(),
+            headers: HashMap::new(),
+            body: br#"{"exp_a":"exp_graded","exp_b":"exp_ungraded","metric":"correctness"}"#.to_vec(),
+        },
+    );
+    assert_eq!(diff_resp.status, 200);
+    let diff_json = json::parse(&String::from_utf8_lossy(&diff_resp.body)).unwrap();
+    let exp_b = diff_json.get("exp_b").expect("exp_b summary");
+    assert_eq!(exp_b.get("scored_count"), Some(&JsonValue::Int(0)));
+    assert_eq!(
+        exp_b.get("mean_score"),
+        Some(&JsonValue::Null),
+        "DIFF must report mean_score: null for ungraded experiment, not 0.0: {exp_b:?}"
+    );
+    let welch_delta = diff_json
+        .get("welch_t_test")
+        .and_then(|w| w.get("delta_b_minus_a"));
+    assert_eq!(
+        welch_delta,
+        Some(&JsonValue::Null),
+        "DIFF welch_t_test must not fabricate delta from 0.0 for ungraded experiment"
+    );
+
+    // 3. SQL DIFF EXPERIMENTS must also emit Null for ungraded mean_score
+    let sql_diff = db
+        .query("DIFF EXPERIMENTS 'exp_graded' VS 'exp_ungraded' METRIC 'correctness'")
+        .unwrap();
+    assert_eq!(sql_diff.rows.len(), 2);
+    assert_eq!(
+        sql_diff.rows[1][2],
+        JsonValue::Null,
+        "SQL DIFF EXPERIMENTS must emit NULL for ungraded mean_score"
+    );
+}
+
+// ============================================================================
+// Test 6: Geo gate score writes resolve trace tenant from durable storage after restart
+// ============================================================================
+
+#[test]
+fn geo_gate_score_writes_resolve_trace_tenant_after_restart() {
+    let dir = TempDir::new("geo_score_restart");
+    let eu_trace = TraceId::new_random();
+
+    let open_geo_db = |path: &std::path::Path| {
+        let mut cfg = DbConfig::new(path).with_geo_default_deny_unregistered(true);
+        cfg.region_id = Some("eu-west-1".into());
+        TrajectDb::open(cfg).expect("open geo db")
+    };
+
+    // Phase 1: Configure geo policy, ingest EU trace, write score without tenant field -> 201, flush
+    {
+        let db = open_geo_db(dir.0.as_path());
+        let eu = RegionId::new("eu-west-1").unwrap();
+        let us = RegionId::new("us-east-1").unwrap();
+        db.set_geo_residency_policy(
+            GeoResidencyPolicy::strict_pinned("eu-corp", eu.clone(), vec![eu]).unwrap(),
+        )
+        .unwrap();
+        db.set_geo_residency_policy(
+            GeoResidencyPolicy::strict_pinned("us-corp", us.clone(), vec![us]).unwrap(),
+        )
+        .unwrap();
+
+        let mut attrs = BTreeMap::new();
+        attrs.insert("org_id".into(), JsonValue::String("eu-corp".into()));
+        db.ingest_spans(vec![Span {
+            trace_id: eu_trace,
+            span_id: SpanId::new_random(),
+            name: "eu_root".into(),
+            kind: SpanKind::Llm,
+            status: SpanStatus::Ok,
+            start_ns: now_unix_nanos(),
+            end_ns: now_unix_nanos() + 1_000,
+            attributes: attrs,
+            ..Span::default()
+        }])
+        .expect("EU span must be accepted in eu-west-1");
+
+        let score_body = format!(
+            r#"{{"trace_id":"{}","name":"accuracy","value_num":0.95}}"#,
+            eu_trace.to_hex()
+        );
+        let resp_before = handle_request(
+            &db,
+            &HttpRequest {
+                method: "POST".into(),
+                path: "/api/v1/scores".into(),
+                query: String::new(),
+                headers: HashMap::new(),
+                body: score_body.into_bytes(),
+            },
+        );
+        assert_eq!(
+            resp_before.status,
+            201,
+            "score write before restart must succeed: {}",
+            String::from_utf8_lossy(&resp_before.body)
+        );
+
+        // Flush spans into columnar segment so span_memtable is empty on restart!
+        db.flush().expect("flush segments");
+    }
+
+    // Phase 2: Restart DB (empty in-memory trace_tenant_cache) and repeat the exact same score write!
+    {
+        let db = open_geo_db(dir.0.as_path());
+
+        let score_body = format!(
+            r#"{{"trace_id":"{}","name":"accuracy_post_restart","value_num":0.97}}"#,
+            eu_trace.to_hex()
+        );
+        let resp_after = handle_request(
+            &db,
+            &HttpRequest {
+                method: "POST".into(),
+                path: "/api/v1/scores".into(),
+                query: String::new(),
+                headers: HashMap::new(),
+                body: score_body.into_bytes(),
+            },
+        );
+        assert_eq!(
+            resp_after.status,
+            201,
+            "score write after flush+restart must resolve trace tenant from durable storage: {}",
+            String::from_utf8_lossy(&resp_after.body)
+        );
+
+        // Sibling path: RL signal referencing persisted EU trace must also succeed after restart
+        db.put_rl_signal(RlSignal {
+            signal_id: "sig_post_restart".into(),
+            trace_id: eu_trace,
+            outcome_reward: Some(1.0),
+            ..RlSignal::default()
+        })
+        .expect("put_rl_signal for persisted EU trace must succeed after restart");
+
+        // Fail-closed positive control 1: unknown trace without tenant must still be denied!
+        let unknown_tid = TraceId::new_random();
+        let unknown_resp = handle_request(
+            &db,
+            &HttpRequest {
+                method: "POST".into(),
+                path: "/api/v1/scores".into(),
+                query: String::new(),
+                headers: HashMap::new(),
+                body: format!(
+                    r#"{{"trace_id":"{}","name":"accuracy","value_num":0.5}}"#,
+                    unknown_tid.to_hex()
+                )
+                .into_bytes(),
+            },
+        );
+        assert_eq!(
+            unknown_resp.status,
+            403,
+            "unattributed score for unknown trace must stay denied fail-closed: {}",
+            String::from_utf8_lossy(&unknown_resp.body)
+        );
+
+        // Fail-closed positive control 2: explicit wrong-region tenant in score must still be denied!
+        let wrong_region_resp = handle_request(
+            &db,
+            &HttpRequest {
+                method: "POST".into(),
+                path: "/api/v1/scores".into(),
+                query: String::new(),
+                headers: HashMap::new(),
+                body: format!(
+                    r#"{{"trace_id":"{}","name":"accuracy","value_num":0.5,"rationale":"{{\"org_id\":\"us-corp\"}}"}}"#,
+                    eu_trace.to_hex()
+                )
+                .into_bytes(),
+            },
+        );
+        assert_eq!(
+            wrong_region_resp.status,
+            403,
+            "score explicitly tagged with us-corp must stay denied in eu-west-1: {}",
+            String::from_utf8_lossy(&wrong_region_resp.body)
+        );
+    }
+}
+
+// ============================================================================
+// Test 7: Legacy v1.12.0 MCAP 0x0A DataEnd compatibility & level-2 Multi-Raft gate
+// ============================================================================
+
+#[test]
+fn mcap_legacy_0x0a_data_end_and_apply_level_gate() {
+    let dir = TempDir::new("mcap_legacy_and_levels");
+    let db = TrajectDb::open(DbConfig::new(&dir.0)).expect("open db");
+
+    // 1. Legacy 0x0A DataEnd + summary files (all 3 compressions) remain readable by both
+    //    read_mcap and read_mcap_strict, and upload with 201 at both level 1 and level 2.
+    let mut legacy_none_bytes = Vec::new();
+    for comp in [
+        McapCompression::None,
+        McapCompression::Lz4,
+        McapCompression::Zstd,
+    ] {
+        let mut w = McapWriter::new(
+            McapHeader::default(),
+            McapWriteOptions {
+                compression: comp,
+                use_chunks: true,
+                chunk_target_bytes: 1024,
+            },
+        );
+        let sid = w.add_schema("sensor_msgs/Imu", "jsonschema", b"{}").unwrap();
+        let cid = w.add_channel(sid, "/imu", "json", BTreeMap::new()).unwrap();
+        w.write_message(&McapMessage {
+            channel_id: cid,
+            sequence: 0,
+            log_time: 1_000_000_000,
+            publish_time: 1_000_000_000,
+            data: br#"{"accel_z":9.81}"#.to_vec(),
+        })
+        .unwrap();
+        let mut legacy = w.finish().unwrap();
+        let parsed_spec = read_mcap_strict(&legacy).unwrap();
+        let data_end_off = (parsed_spec.footer.summary_start as usize) - 13;
+        assert_eq!(legacy[data_end_off], SPEC_OP_DATA_END);
+        // Flip 0x0F -> 0x0A to match v1.12.0 McapWriter::finish() byte-for-byte.
+        legacy[data_end_off] = SPEC_OP_ATTACHMENT_INDEX;
+        if comp == McapCompression::None {
+            legacy_none_bytes = legacy.clone();
+        }
+
+        let ep = read_mcap(&legacy).expect("read_mcap must accept legacy 0x0A DataEnd");
+        let ep_strict = read_mcap_strict(&legacy)
+            .expect("read_mcap_strict must accept legacy 0x0A DataEnd");
+        assert_eq!(ep.messages.len(), 1);
+        assert_eq!(ep_strict.messages.len(), 1);
+
+        // Upload succeeds at both level 1 and level 2
+        for level in [LEVEL_MCAP_SPEC_DECODE - 1, LEVEL_MCAP_SPEC_DECODE] {
+            let _scope = ApplyLevelScope::enter(level);
+            let mut headers = HashMap::new();
+            headers.insert("content-type".into(), "application/x-mcap".into());
+            let resp = handle_request(
+                &db,
+                &HttpRequest {
+                    method: "POST".into(),
+                    path: "/api/v1/robotics/mcap".into(),
+                    query: String::new(),
+                    headers,
+                    body: legacy.clone(),
+                },
+            );
+            assert_eq!(
+                resp.status,
+                201,
+                "legacy 0x0A MCAP ({comp:?}) must succeed at apply level {level}: {}",
+                String::from_utf8_lossy(&resp.body)
+            );
+        }
+
+        // Corrupted legacy 0x0A DataEnd CRC must still be rejected
+        let mut bad_crc = legacy;
+        bad_crc[data_end_off + 9] ^= 0xFF;
+        assert!(read_mcap(&bad_crc).is_err());
+    }
+
+    // 2. Negative case: 0x0A record inside summary after 0x0F DataEnd must NOT be treated
+    //    as a second DataEnd (even with a 4-byte body).
+    {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(SPEC_MCAP_MAGIC);
+        let mut hdr = Vec::new();
+        push_mcap_str(&mut hdr, "ros2");
+        push_mcap_str(&mut hdr, "test");
+        push_mcap_rec(&mut buf, SPEC_OP_HEADER, &hdr);
+        let schema_body = build_spec_schema_body(1, "s", "raw", b"");
+        let chan_body = build_spec_channel_body(1, 1, "/t", "raw");
+        let msg_body = build_spec_message_body(1, 0, 100, 100, b"ok");
+        push_mcap_rec(&mut buf, SPEC_OP_SCHEMA, &schema_body);
+        push_mcap_rec(&mut buf, SPEC_OP_CHANNEL, &chan_body);
+        push_mcap_rec(&mut buf, SPEC_OP_MESSAGE, &msg_body);
+        let data_crc = crc32_ieee(&buf);
+        push_mcap_rec(&mut buf, SPEC_OP_DATA_END, &data_crc.to_le_bytes());
+        let summary_start = buf.len() as u64;
+        push_mcap_rec(&mut buf, SPEC_OP_ATTACHMENT_INDEX, &[1, 2, 3, 4]);
+        let stats_body = build_spec_statistics_body(1, 1, 1, 0, 100, 100);
+        push_mcap_rec(&mut buf, SPEC_OP_STATISTICS, &stats_body);
+        buf.push(SPEC_OP_FOOTER);
+        buf.extend_from_slice(&20u64.to_le_bytes());
+        buf.extend_from_slice(&summary_start.to_le_bytes());
+        buf.extend_from_slice(&0u64.to_le_bytes());
+        let summary_crc = crc32_ieee(&buf[summary_start as usize..]);
+        buf.extend_from_slice(&summary_crc.to_le_bytes());
+        buf.extend_from_slice(SPEC_MCAP_MAGIC);
+
+        let ep = read_mcap_strict(&buf)
+            .expect("0x0A inside summary after 0x0F DataEnd must be skipped as AttachmentIndex");
+        assert_eq!(ep.messages.len(), 1);
+    }
+
+    // 3. Level-1 Multi-Raft apply matches dev for spec 0x0F DataEnd and linked-block LZ4:
+    //    both fail at level 1 (500) and succeed at level 2 (201).
+    let mut w_spec = McapWriter::new(
+        McapHeader::default(),
+        McapWriteOptions {
+            compression: McapCompression::None,
+            use_chunks: false,
+            chunk_target_bytes: 1024,
+        },
+    );
+    let sid = w_spec.add_schema("s", "raw", b"").unwrap();
+    let cid = w_spec.add_channel(sid, "/t", "raw", BTreeMap::new()).unwrap();
+    w_spec
+        .write_message(&McapMessage {
+            channel_id: cid,
+            sequence: 0,
+            log_time: 100,
+            publish_time: 100,
+            data: b"hi".to_vec(),
+        })
+        .unwrap();
+    let spec_0f_bytes = w_spec.finish().unwrap();
+
+    let mut headers = HashMap::new();
+    headers.insert("content-type".into(), "application/x-mcap".into());
+    {
+        let _lvl1 = ApplyLevelScope::enter(LEVEL_MCAP_SPEC_DECODE - 1);
+        let resp_0f = handle_request(
+            &db,
+            &HttpRequest {
+                method: "POST".into(),
+                path: "/api/v1/robotics/mcap".into(),
+                query: String::new(),
+                headers: headers.clone(),
+                body: spec_0f_bytes.clone(),
+            },
+        );
+        assert_eq!(
+            resp_0f.status,
+            500,
+            "level-1 apply must reject spec 0x0F DataEnd like v1.12.0"
+        );
+        let resp_legacy = handle_request(
+            &db,
+            &HttpRequest {
+                method: "POST".into(),
+                path: "/api/v1/robotics/mcap".into(),
+                query: String::new(),
+                headers: headers.clone(),
+                body: legacy_none_bytes,
+            },
+        );
+        assert_eq!(resp_legacy.status, 201);
+    }
+    {
+        let _lvl2 = ApplyLevelScope::enter(LEVEL_MCAP_SPEC_DECODE);
+        let resp_0f = handle_request(
+            &db,
+            &HttpRequest {
+                method: "POST".into(),
+                path: "/api/v1/robotics/mcap".into(),
+                query: String::new(),
+                headers: headers.clone(),
+                body: spec_0f_bytes.clone(),
+            },
+        );
+        assert_eq!(resp_0f.status, 201);
+    }
+
+    // Linked-block LZ4 frame check at level 1 vs level 2
+    let shared_payload = br#"{"sensor":"lidar","v":42}"#;
+    let schema_body = build_spec_schema_body(1, "sensor_msgs/Lidar", "jsonschema", b"{}");
+    let chan_body = build_spec_channel_body(1, 1, "/lidar/points", "json");
+    let msg1_body = build_spec_message_body(1, 0, 1_000_000_000, 1_000_000_000, shared_payload);
+    let msg2_prefix = build_spec_message_body(1, 1, 1_050_000_000, 1_050_000_000, b"");
+    let mut block1 = Vec::new();
+    push_mcap_rec(&mut block1, SPEC_OP_SCHEMA, &schema_body);
+    push_mcap_rec(&mut block1, SPEC_OP_CHANNEL, &chan_body);
+    push_mcap_rec(&mut block1, SPEC_OP_MESSAGE, &msg1_body);
+    let msg2_len = (msg2_prefix.len() + shared_payload.len()) as u64;
+    block1.push(SPEC_OP_MESSAGE);
+    block1.extend_from_slice(&msg2_len.to_le_bytes());
+    block1.extend_from_slice(&msg2_prefix);
+    let cross_offset = (1 + 8 + msg2_prefix.len() + shared_payload.len()) as u16;
+    let mut raw_chunk = block1.clone();
+    raw_chunk.extend_from_slice(shared_payload);
+    let lz4_linked = build_linked_block_lz4_frame(&block1, cross_offset, shared_payload.len(), &[]);
+    let mut linked_mcap = Vec::new();
+    linked_mcap.extend_from_slice(SPEC_MCAP_MAGIC);
+    let mut hdr = Vec::new();
+    push_mcap_str(&mut hdr, "ros2");
+    push_mcap_str(&mut hdr, "linked-lz4-test");
+    push_mcap_rec(&mut linked_mcap, SPEC_OP_HEADER, &hdr);
+    let mut chunk_body = Vec::new();
+    chunk_body.extend_from_slice(&1_000_000_000u64.to_le_bytes());
+    chunk_body.extend_from_slice(&1_050_000_000u64.to_le_bytes());
+    chunk_body.extend_from_slice(&(raw_chunk.len() as u64).to_le_bytes());
+    chunk_body.extend_from_slice(&crc32_ieee(&raw_chunk).to_le_bytes());
+    push_mcap_str(&mut chunk_body, "lz4");
+    chunk_body.extend_from_slice(&(lz4_linked.len() as u64).to_le_bytes());
+    chunk_body.extend_from_slice(&lz4_linked);
+    push_mcap_rec(&mut linked_mcap, SPEC_OP_CHUNK, &chunk_body);
+    let data_crc = crc32_ieee(&linked_mcap);
+    push_mcap_rec(&mut linked_mcap, SPEC_OP_DATA_END, &data_crc.to_le_bytes());
+    let summary_start = linked_mcap.len() as u64;
+    push_mcap_rec(&mut linked_mcap, SPEC_OP_SCHEMA, &schema_body);
+    push_mcap_rec(&mut linked_mcap, SPEC_OP_CHANNEL, &chan_body);
+    let stats_body = build_spec_statistics_body(2, 1, 1, 1, 1_000_000_000, 1_050_000_000);
+    push_mcap_rec(&mut linked_mcap, SPEC_OP_STATISTICS, &stats_body);
+    linked_mcap.push(SPEC_OP_FOOTER);
+    linked_mcap.extend_from_slice(&20u64.to_le_bytes());
+    linked_mcap.extend_from_slice(&summary_start.to_le_bytes());
+    linked_mcap.extend_from_slice(&0u64.to_le_bytes());
+    let summary_crc = crc32_ieee(&linked_mcap[summary_start as usize..]);
+    linked_mcap.extend_from_slice(&summary_crc.to_le_bytes());
+    linked_mcap.extend_from_slice(SPEC_MCAP_MAGIC);
+
+    // Replace 0x0F -> 0x0A so level-1 hits the LZ4 B.Indep=0 check directly
+    let mut linked_mcap_lvl1 = linked_mcap.clone();
+    linked_mcap_lvl1[(summary_start as usize) - 13] = SPEC_OP_ATTACHMENT_INDEX;
+    {
+        let _lvl1 = ApplyLevelScope::enter(LEVEL_MCAP_SPEC_DECODE - 1);
+        let resp = handle_request(
+            &db,
+            &HttpRequest {
+                method: "POST".into(),
+                path: "/api/v1/robotics/mcap".into(),
+                query: String::new(),
+                headers: headers.clone(),
+                body: linked_mcap_lvl1,
+            },
+        );
+        assert_eq!(resp.status, 500);
+        let body = String::from_utf8_lossy(&resp.body);
+        assert!(
+            body.contains("B.Indep=0"),
+            "level-1 apply must return legacy B.Indep=0 error, got: {body}"
+        );
+    }
+    {
+        let _lvl2 = ApplyLevelScope::enter(LEVEL_MCAP_SPEC_DECODE);
+        let resp = handle_request(
+            &db,
+            &HttpRequest {
+                method: "POST".into(),
+                path: "/api/v1/robotics/mcap".into(),
+                query: String::new(),
+                headers,
+                body: linked_mcap.clone(),
+            },
+        );
+        assert_eq!(resp.status, 201, "{}", String::from_utf8_lossy(&resp.body));
+    }
+
+    // 4. Real Multi-Raft shard at apply level 1 stamps `mcap_spec_decode` and applies both
+    //    spec 0x0F DataEnd and linked-block LZ4 (B.Indep=0) uploads with HTTP 201 without
+    //    halting apply.
+    {
+        use std::sync::Arc;
+        use trajectdb::cluster::multi_raft::{
+            MCAP_SPEC_DECODE_CAPABILITY, MULTI_RAFT_SUPPORTED_OPS, MultiRaftCmd, ShardRaftConfig,
+            ShardRaftGroup,
+        };
+        assert!(MULTI_RAFT_SUPPORTED_OPS.contains(&MCAP_SPEC_DECODE_CAPABILITY));
+        let mr_dir = TempDir::new("mcap_multiraft_spec_decode");
+        let mr_db = Arc::new(TrajectDb::open(DbConfig::new(mr_dir.0.join("db"))).unwrap());
+        let group = ShardRaftGroup::open(ShardRaftConfig::new(
+            0,
+            1,
+            "127.0.0.1:0",
+            HashMap::new(),
+            mr_dir.0.join("raft"),
+            Arc::clone(&mr_db),
+        ))
+        .expect("open single-node ShardRaftGroup");
+        group.trigger_election().expect("elect leader");
+        group.apply_committed().expect("apply election noop");
+        for (label, payload) in [
+            ("spec 0x0F DataEnd", &spec_0f_bytes),
+            ("linked-block LZ4", &linked_mcap),
+        ] {
+            let mut req_headers = BTreeMap::new();
+            req_headers.insert("content-type".into(), "application/x-mcap".into());
+            let cmd = MultiRaftCmd::ApplyLocalHttpWrite {
+                fencing_term: 0,
+                method: "POST".into(),
+                path: "/api/v1/robotics/mcap".into(),
+                query: String::new(),
+                body_b64: trajectdb::codec::base64::base64_encode(payload),
+                headers: req_headers,
+                auth_token: None,
+                principal: None,
+            };
+            let (idx, term, span_count) = group
+                .propose_cmd_local(cmd, None)
+                .unwrap_or_else(|e| panic!("propose {label} failed: {e}"))
+                .unwrap_or_else(|nl| panic!("unexpected NotLeader for {label}: {nl:?}"));
+            group.apply_committed().expect("apply committed MCAP entry");
+            let receipt = group
+                .wait_for_commit(idx, term, span_count, Duration::from_secs(5))
+                .unwrap_or_else(|e| panic!("wait_for_commit {label} failed: {e}"));
+            assert_eq!(
+                receipt.http_status,
+                Some(201),
+                "Multi-Raft level-1 apply of {label} must return 201, got {receipt:?}"
+            );
+        }
+    }
+}
+
+// ============================================================================
+// Test 8: SensorFrame finite numeric strings & level-2 Multi-Raft gate
+// ============================================================================
+
+#[test]
+fn sensor_frame_numeric_strings_and_apply_level_gate() {
+    let dir = TempDir::new("sensor_numeric_strings_levels");
+    let db = TrajectDb::open(DbConfig::new(&dir.0)).expect("open db");
+
+    // 1. Finite numeric strings remain accepted on direct writes (and level 2).
+    let str_resp = handle_request(
+        &db,
+        &HttpRequest {
+            method: "POST".into(),
+            path: "/api/v1/robotics/frames".into(),
+            query: String::new(),
+            headers: HashMap::new(),
+            body: br#"{"frame_id":"s1","episode_id":"ep_str","joint_positions":["0.5","0.25",-0.125],"ee_pose":["0.4","0.2","0.85",0,0,0,1]}"#.to_vec(),
+        },
+    );
+    assert_eq!(
+        str_resp.status,
+        201,
+        "finite numeric strings must be accepted: {}",
+        String::from_utf8_lossy(&str_resp.body)
+    );
+    let exp = db.export_lerobot_episode("ep_str").unwrap();
+    let step0 = &exp.get("steps").and_then(JsonValue::as_array).unwrap()[0];
+    let state = step0
+        .get("observation.state")
+        .and_then(JsonValue::as_array)
+        .unwrap();
+    assert_eq!(state.len(), 3);
+    assert!((state[0].as_f64().unwrap() - 0.5).abs() < 1e-6);
+    assert!((state[1].as_f64().unwrap() - 0.25).abs() < 1e-6);
+    assert!((state[2].as_f64().unwrap() - (-0.125)).abs() < 1e-6);
+    let pose = step0
+        .get("observation.ee_pose")
+        .and_then(JsonValue::as_array)
+        .unwrap();
+    assert!((pose[0].as_f64().unwrap() - 0.4).abs() < 1e-9);
+
+    // Non-finite numeric strings ("NaN", "inf", "-inf") and non-numeric strings return 400.
+    for bad in [
+        r#"{"episode_id":"ep_nf","joint_positions":["NaN"]}"#,
+        r#"{"episode_id":"ep_nf","joint_positions":["inf"]}"#,
+        r#"{"episode_id":"ep_nf","joint_positions":["-inf"]}"#,
+        r#"{"episode_id":"ep_nf","ee_pose":["NaN",0,0,0,0,0,1]}"#,
+    ] {
+        let r = handle_request(
+            &db,
+            &HttpRequest {
+                method: "POST".into(),
+                path: "/api/v1/robotics/frames".into(),
+                query: String::new(),
+                headers: HashMap::new(),
+                body: bad.as_bytes().to_vec(),
+            },
+        );
+        assert_eq!(r.status, 400, "non-finite string must return 400: {bad}");
+    }
+
+    // 2. Level-1 Multi-Raft apply matches dev drop-and-shift behaviour identically.
+    let body_null = br#"{"episode_id":"ep_l1_null","frame_id":"f1","joint_positions":[0.5,null,1.5]}"#;
+    let body_bad = br#"{"episode_id":"ep_l1_bad","frame_id":"f2","joint_positions":[0.1,"bad",0.3]}"#;
+    {
+        let _lvl1 = ApplyLevelScope::enter(LEVEL_SENSOR_FRAME_NULL_ALIGNMENT - 1);
+        let r_null = handle_request(
+            &db,
+            &HttpRequest {
+                method: "POST".into(),
+                path: "/api/v1/robotics/frames".into(),
+                query: String::new(),
+                headers: HashMap::new(),
+                body: body_null.to_vec(),
+            },
+        );
+        assert_eq!(r_null.status, 201);
+        let j_null = json::parse(&String::from_utf8_lossy(&r_null.body)).unwrap();
+        let jp_null = j_null
+            .get("joint_positions")
+            .and_then(JsonValue::as_array)
+            .unwrap();
+        assert_eq!(jp_null.len(), 2, "level-1 must keep dev drop-and-shift length 2");
+
+        let r_bad = handle_request(
+            &db,
+            &HttpRequest {
+                method: "POST".into(),
+                path: "/api/v1/robotics/frames".into(),
+                query: String::new(),
+                headers: HashMap::new(),
+                body: body_bad.to_vec(),
+            },
+        );
+        assert_eq!(r_bad.status, 201, "level-1 must keep dev 201 for non-numeric element");
+        let j_bad = json::parse(&String::from_utf8_lossy(&r_bad.body)).unwrap();
+        let jp_bad = j_bad
+            .get("joint_positions")
+            .and_then(JsonValue::as_array)
+            .unwrap();
+        assert_eq!(jp_bad.len(), 2);
+
+        // Persisted frames with null decoded via decode_bin must STILL preserve positional null!
+        let persisted = br#"{"joint_positions":[0.5,null,1.5],"ee_pose":[0.1,null,0.3,0,0,0,1]}"#;
+        let sf = SensorFrame::decode_bin(persisted).unwrap();
+        assert_eq!(sf.joint_positions.len(), 3);
+        assert!(sf.joint_positions[1].is_nan());
+        assert!(sf.ee_pose[1].is_nan());
+    }
+
+    // 3. Level-2 Multi-Raft apply enforces positional null preservation and element validation.
+    {
+        let _lvl2 = ApplyLevelScope::enter(LEVEL_SENSOR_FRAME_NULL_ALIGNMENT);
+        let r_null = handle_request(
+            &db,
+            &HttpRequest {
+                method: "POST".into(),
+                path: "/api/v1/robotics/frames".into(),
+                query: String::new(),
+                headers: HashMap::new(),
+                body: body_null.to_vec(),
+            },
+        );
+        assert_eq!(r_null.status, 201);
+        let j_null = json::parse(&String::from_utf8_lossy(&r_null.body)).unwrap();
+        let jp_null = j_null
+            .get("joint_positions")
+            .and_then(JsonValue::as_array)
+            .unwrap();
+        assert_eq!(jp_null.len(), 3);
+        assert_eq!(jp_null[1], JsonValue::Null);
+
+        let r_bad = handle_request(
+            &db,
+            &HttpRequest {
+                method: "POST".into(),
+                path: "/api/v1/robotics/frames".into(),
+                query: String::new(),
+                headers: HashMap::new(),
+                body: body_bad.to_vec(),
+            },
+        );
+        assert_eq!(r_bad.status, 400);
+    }
+}
+
+// ============================================================================
+// Test 9: Geo gate trace-tenant storage lookup apply-level gate (all 4 paths)
+// ============================================================================
+
+#[test]
+fn geo_gate_all_four_paths_respect_apply_level_after_restart() {
+    let dir = TempDir::new("geo_all_four_apply_levels");
+    let eu_traces: [TraceId; 4] = [
+        TraceId::new_random(),
+        TraceId::new_random(),
+        TraceId::new_random(),
+        TraceId::new_random(),
+    ];
+
+    let open_geo_db = |path: &std::path::Path| {
+        let mut cfg = DbConfig::new(path).with_geo_default_deny_unregistered(true);
+        cfg.region_id = Some("eu-west-1".into());
+        TrajectDb::open(cfg).expect("open geo db")
+    };
+
+    {
+        let db = open_geo_db(dir.0.as_path());
+        let eu = RegionId::new("eu-west-1").unwrap();
+        db.set_geo_residency_policy(
+            GeoResidencyPolicy::strict_pinned("eu-corp", eu.clone(), vec![eu]).unwrap(),
+        )
+        .unwrap();
+        let spans: Vec<Span> = eu_traces
+            .iter()
+            .enumerate()
+            .map(|(i, tid)| {
+                let mut attrs = BTreeMap::new();
+                attrs.insert("org_id".into(), JsonValue::String("eu-corp".into()));
+                Span {
+                    trace_id: *tid,
+                    span_id: SpanId::new_random(),
+                    name: format!("eu_root_{i}"),
+                    kind: SpanKind::Llm,
+                    status: SpanStatus::Ok,
+                    start_ns: now_unix_nanos(),
+                    end_ns: now_unix_nanos() + 1_000,
+                    attributes: attrs,
+                    ..Span::default()
+                }
+            })
+            .collect();
+        db.ingest_spans(spans).unwrap();
+        db.flush().unwrap();
+    }
+
+    let db = open_geo_db(dir.0.as_path());
+    let cases = [
+        (
+            "/api/v1/scores",
+            format!(
+                r#"{{"trace_id":"{}","name":"acc","value_num":0.9}}"#,
+                eu_traces[0].to_hex()
+            ),
+        ),
+        (
+            "/api/v1/rl/signals",
+            format!(
+                r#"{{"signal_id":"rl_lvl","trace_id":"{}","outcome_reward":1.0}}"#,
+                eu_traces[1].to_hex()
+            ),
+        ),
+        (
+            "/api/v1/memories",
+            format!(
+                r#"{{"memory_id":"mem_lvl","content":"hi","source_trace_id":"{}"}}"#,
+                eu_traces[2].to_hex()
+            ),
+        ),
+        (
+            "/api/v1/media/image",
+            format!(
+                r#"{{"width":1,"height":1,"pixel_format":"gray8","pixels_b64":"AA==","trace_id":"{}"}}"#,
+                eu_traces[3].to_hex()
+            ),
+        ),
+    ];
+
+    // Level 1: cache-only lookup -> 403 geo_residency_violation on all four endpoints
+    {
+        let _lvl1 = ApplyLevelScope::enter(LEVEL_GEO_TRACE_TENANT_STORAGE_LOOKUP - 1);
+        for (path, body) in &cases {
+            let resp = handle_request(
+                &db,
+                &HttpRequest {
+                    method: "POST".into(),
+                    path: (*path).into(),
+                    query: String::new(),
+                    headers: HashMap::new(),
+                    body: body.as_bytes().to_vec(),
+                },
+            );
+            assert_eq!(
+                resp.status,
+                403,
+                "level-1 geo gate on {path} must deny on cache miss like v1.12.0: {}",
+                String::from_utf8_lossy(&resp.body)
+            );
+        }
+    }
+
+    // Level 2: storage fallback enabled -> 201 on all four endpoints
+    {
+        let _lvl2 = ApplyLevelScope::enter(LEVEL_GEO_TRACE_TENANT_STORAGE_LOOKUP);
+        for (path, body) in &cases {
+            let resp = handle_request(
+                &db,
+                &HttpRequest {
+                    method: "POST".into(),
+                    path: (*path).into(),
+                    query: String::new(),
+                    headers: HashMap::new(),
+                    body: body.as_bytes().to_vec(),
+                },
+            );
+            assert_eq!(
+                resp.status,
+                201,
+                "level-2 geo gate on {path} must resolve tenant from storage: {}",
+                String::from_utf8_lossy(&resp.body)
+            );
+        }
+    }
+}

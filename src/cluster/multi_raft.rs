@@ -351,6 +351,8 @@ std::thread_local! {
         const { std::cell::Cell::new(0) };
     static CURRENT_RAFT_APPLY_OWNER_RESOLVED: std::cell::Cell<bool> =
         const { std::cell::Cell::new(false) };
+    static CURRENT_RAFT_APPLY_MCAP_SPEC_DECODE: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
     static CURRENT_RAFT_APPLY_STRICT_WRITE_VALUES: std::cell::Cell<bool> =
         const { std::cell::Cell::new(false) };
 }
@@ -391,6 +393,35 @@ impl ScopedRaftApplyOwnerResolved {
 impl Drop for ScopedRaftApplyOwnerResolved {
     fn drop(&mut self) {
         CURRENT_RAFT_APPLY_OWNER_RESOLVED.with(|c| c.set(self.prev));
+    }
+}
+
+/// `true` while this thread applies a Multi-Raft log entry whose envelope carries
+/// [`MCAP_SPEC_DECODE_ENVELOPE_KEY`]: the shard leader checked [`MCAP_SPEC_DECODE_CAPABILITY`]
+/// before proposing an MCAP upload that uses official spec `DataEnd` (`0x0F`) or linked-block
+/// LZ4 (`B.Indep = 0`). The flag comes from the entry alone, so every replica applies the entry
+/// under the same MCAP decoder rules, and an unstamped entry from a leader on an earlier release
+/// keeps legacy level-1 MCAP decoding.
+pub(crate) fn current_raft_apply_mcap_spec_decode() -> bool {
+    current_raft_apply_entry().is_some()
+        && CURRENT_RAFT_APPLY_MCAP_SPEC_DECODE.with(|c| c.get())
+}
+
+/// Restores the enclosing MCAP spec-decode flag on drop, including on early return or unwind.
+struct ScopedRaftApplyMcapSpecDecode {
+    prev: bool,
+}
+
+impl ScopedRaftApplyMcapSpecDecode {
+    fn enter(enabled: bool) -> Self {
+        let prev = CURRENT_RAFT_APPLY_MCAP_SPEC_DECODE.with(|c| c.replace(enabled));
+        Self { prev }
+    }
+}
+
+impl Drop for ScopedRaftApplyMcapSpecDecode {
+    fn drop(&mut self) {
+        CURRENT_RAFT_APPLY_MCAP_SPEC_DECODE.with(|c| c.set(self.prev));
     }
 }
 
@@ -1807,10 +1838,24 @@ pub const EDGE_SYNC_OWNER_CAPABILITY: &str = "edge_sync_owner";
 /// [`current_raft_apply_owner_resolved`].
 const RESOLVED_OWNER_ENVELOPE_KEY: &str = "resolved_owner";
 
+/// Capability, advertised like [`ERASURE_HALT_CAPABILITY`], of a build that decodes MCAP
+/// uploads carrying official spec `DataEnd` (`0x0F`) or linked-block LZ4 (`B.Indep = 0`) when
+/// marked by the leader in the log envelope ([`MCAP_SPEC_DECODE_ENVELOPE_KEY`]). An earlier
+/// build fails those uploads with HTTP 500 and halts apply. While a replica whose capabilities
+/// were recorded lacks it, the leader refuses spec MCAP uploads retryably before the Raft log.
+pub const MCAP_SPEC_DECODE_CAPABILITY: &str = "mcap_spec_decode";
+
+/// Log envelope key, next to `purge_floor_ns`, with which a shard leader on this release marks an
+/// `apply_local_http_write` MCAP upload entry after [`MCAP_SPEC_DECODE_CAPABILITY`] passed. Only
+/// the leader writes the envelope: `MultiRaftCmd::from_json` never reads this key, and a leader
+/// on an earlier release never writes it. See [`current_raft_apply_mcap_spec_decode`].
+const MCAP_SPEC_DECODE_ENVELOPE_KEY: &str = "mcap_spec_decode";
+
 /// Complete set of `MultiRaftCmd` ops supported by this build, plus the capabilities
 /// [`ERASURE_HALT_CAPABILITY`], [`MEDIA_IMAGE_OWNER_CAPABILITY`], [`EDGE_SYNC_OWNER_CAPABILITY`],
-/// [`SEMANTICS_LEVEL_CAPABILITY`], [`SNAPSHOT_FORMAT_V3_CAPABILITY`] and
-/// [`STRICT_WRITE_VALUES_CAPABILITY`], which are not commands.
+/// [`MCAP_SPEC_DECODE_CAPABILITY`], [`SEMANTICS_LEVEL_CAPABILITY`],
+/// [`SNAPSHOT_FORMAT_V3_CAPABILITY`] and [`STRICT_WRITE_VALUES_CAPABILITY`], which are not
+/// commands.
 pub const MULTI_RAFT_SUPPORTED_OPS: &[&str] = &[
     "ingest_span_batch",
     "ingest_score_batch",
@@ -1827,6 +1872,7 @@ pub const MULTI_RAFT_SUPPORTED_OPS: &[&str] = &[
     ERASURE_HALT_CAPABILITY,
     MEDIA_IMAGE_OWNER_CAPABILITY,
     EDGE_SYNC_OWNER_CAPABILITY,
+    MCAP_SPEC_DECODE_CAPABILITY,
     SEMANTICS_LEVEL_CAPABILITY,
     SNAPSHOT_FORMAT_V3_CAPABILITY,
     STRICT_WRITE_VALUES_CAPABILITY,
@@ -2138,11 +2184,12 @@ fn skip_json_value(bytes: &[u8], start: usize) -> Option<usize> {
 /// proposed command, `execute_ddl_at` included), always writes the apply level key; the other
 /// keys mark entries that apply differently. Release 1.12.0 writes none of them: its entries
 /// hold the command's own fields and, for commands that can purge, `purge_floor_ns`.
-const POST_1_12_0_ENVELOPE_KEYS: [&str; 4] = [
+const POST_1_12_0_ENVELOPE_KEYS: [&str; 5] = [
     crate::cluster::apply_level::APPLY_LEVEL_LOG_KEY,
     SEMANTICS_LEVEL_ENVELOPE_KEY,
     STRICT_WRITE_VALUES_LOG_KEY,
     RESOLVED_OWNER_ENVELOPE_KEY,
+    MCAP_SPEC_DECODE_ENVELOPE_KEY,
 ];
 
 /// What the top level of a Raft log command shows, read without decoding the command
@@ -3011,7 +3058,7 @@ impl MultiRaftCmd {
     // The envelope also carries the apply level the leader proposed the entry under
     // (`crate::cluster::apply_level`); builds that predate apply levels ignore the key.
     fn to_log_bytes(&self, apply_level: u32) -> Vec<u8> {
-        self.to_log_bytes_issued(apply_level, None, false, false, false)
+        self.to_log_bytes_issued(apply_level, None, LogEnvelopeFlags::default())
     }
 
     /// Test helper: the envelope a leader on this build writes at
@@ -3023,34 +3070,35 @@ impl MultiRaftCmd {
         self.to_log_bytes_issued(
             crate::cluster::apply_level::APPLY_LEVEL_MIN,
             None,
-            false,
-            strict_write_values,
-            owner_resolved,
+            LogEnvelopeFlags {
+                strict_write_values,
+                owner_resolved,
+                ..LogEnvelopeFlags::default()
+            },
         )
     }
 
     // Same envelope as `to_log_bytes`, plus `issued_by`: who issued a role-less command, next to
     // `purge_floor_ns` and the apply level. `from_json` reads fields by name, so this build and
     // earlier ones decode and apply the entry exactly as without the `issued_by` key.
-    // `stamped_compaction` writes the stamped op name instead of the legacy one, so the
+    // `flags.stamped_compaction` writes the stamped op name instead of the legacy one, so the
     // floor is also the TTL cutoff of the compaction the entry runs.
-    // `strict_write_values` is set only when every peer advertises
+    // `flags.strict_write_values` is set only when every peer advertises
     // `STRICT_WRITE_VALUES_CAPABILITY`, so every replica applies the stamped entry the same way.
-    // `owner_resolved` adds `RESOLVED_OWNER_ENVELOPE_KEY` to an `apply_local_http_write` entry;
-    // only the shard leader sets it, from its own decision in `propose`.
+    // `flags.owner_resolved` adds `RESOLVED_OWNER_ENVELOPE_KEY` to an `apply_local_http_write`
+    // entry; `flags.mcap_spec_decode` adds `MCAP_SPEC_DECODE_ENVELOPE_KEY`; only the shard leader
+    // sets them, from its own decisions in `propose`.
     fn to_log_bytes_issued(
         &self,
         apply_level: u32,
         issuer: Option<&ProposalIssuer>,
-        stamped_compaction: bool,
-        strict_write_values: bool,
-        owner_resolved: bool,
+        flags: LogEnvelopeFlags,
     ) -> Vec<u8> {
         let mut value = self.to_json();
         if let JsonValue::Object(fields) = &mut value {
             if self.can_purge() {
                 fields.insert("purge_floor_ns".into(), JsonValue::Int(now_unix_nanos() as i64));
-                if stamped_compaction && let Some(op) = self.stamped_compaction_op_name() {
+                if flags.stamped_compaction && let Some(op) = self.stamped_compaction_op_name() {
                     fields.insert("op".into(), JsonValue::String(op.into()));
                 }
             }
@@ -3061,11 +3109,14 @@ impl MultiRaftCmd {
             if let Some(issuer) = issuer {
                 fields.insert("issued_by".into(), issuer.to_json());
             }
-            if strict_write_values && self.runs_sql_writes() {
+            if flags.strict_write_values && self.runs_sql_writes() {
                 fields.insert(STRICT_WRITE_VALUES_LOG_KEY.into(), JsonValue::Bool(true));
             }
-            if owner_resolved && matches!(self, Self::ApplyLocalHttpWrite { .. }) {
+            if flags.owner_resolved && matches!(self, Self::ApplyLocalHttpWrite { .. }) {
                 fields.insert(RESOLVED_OWNER_ENVELOPE_KEY.into(), JsonValue::Bool(true));
+            }
+            if flags.mcap_spec_decode && matches!(self, Self::ApplyLocalHttpWrite { .. }) {
+                fields.insert(MCAP_SPEC_DECODE_ENVELOPE_KEY.into(), JsonValue::Bool(true));
             }
         }
         value.to_canonical_string().into_bytes()
@@ -3171,6 +3222,8 @@ impl MultiRaftCmd {
         };
         let owner_resolved = matches!(cmd, Self::ApplyLocalHttpWrite { .. })
             && v.get(RESOLVED_OWNER_ENVELOPE_KEY).and_then(JsonValue::as_bool) == Some(true);
+        let mcap_spec_decode = matches!(cmd, Self::ApplyLocalHttpWrite { .. })
+            && v.get(MCAP_SPEC_DECODE_ENVELOPE_KEY).and_then(JsonValue::as_bool) == Some(true);
         let strict_write_values = cmd.runs_sql_writes()
             && v.get(STRICT_WRITE_VALUES_LOG_KEY).and_then(JsonValue::as_bool) == Some(true);
         Ok((
@@ -3181,10 +3234,21 @@ impl MultiRaftCmd {
                 stamped_compaction,
                 semantics_level,
                 owner_resolved,
+                mcap_spec_decode,
                 strict_write_values,
             },
         ))
     }
+}
+
+/// Optional leader-written flags included in a Multi-Raft log entry's envelope by
+/// [`MultiRaftCmd::to_log_bytes_issued`].
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct LogEnvelopeFlags {
+    stamped_compaction: bool,
+    strict_write_values: bool,
+    owner_resolved: bool,
+    mcap_spec_decode: bool,
 }
 
 /// What a Multi-Raft log entry's envelope carries next to its command
@@ -3205,6 +3269,9 @@ struct LogEnvelope {
     /// Whether the leader marked an `apply_local_http_write` entry with
     /// [`RESOLVED_OWNER_ENVELOPE_KEY`].
     owner_resolved: bool,
+    /// Whether the leader marked an `apply_local_http_write` MCAP entry with
+    /// [`MCAP_SPEC_DECODE_ENVELOPE_KEY`].
+    mcap_spec_decode: bool,
     /// Whether the leader stamped an SQL entry with [`STRICT_WRITE_VALUES_LOG_KEY`].
     strict_write_values: bool,
 }
@@ -8819,6 +8886,9 @@ impl ShardRaftGroup {
         let _semantics_level = ScopedRaftApplySemanticsLevel::enter(envelope.semantics_level);
         // Image and edge-sync owners are recorded only for entries the leader marked.
         let _owner_resolved = ScopedRaftApplyOwnerResolved::enter(envelope.owner_resolved);
+        // Spec MCAP (0x0F DataEnd / linked-block LZ4) at apply level 1 runs only for entries
+        // the leader marked after confirming no known peer lacks MCAP_SPEC_DECODE_CAPABILITY.
+        let _mcap_spec_decode = ScopedRaftApplyMcapSpecDecode::enter(envelope.mcap_spec_decode);
         match self.apply_single_entry_inner(
             cmd,
             envelope.floor,
@@ -10672,6 +10742,9 @@ impl ShardRaftGroup {
         let mut image_owner = false;
         // Whether the command is an edge-sync push whose chunks have an owner; checked the same way.
         let mut edge_owner = false;
+        // Whether the command is an MCAP upload that requires official spec DataEnd (0x0F) or
+        // linked-block LZ4 (B.Indep=0) decoding; checked against peers' builds below.
+        let mut mcap_spec_decode = false;
         // A computed value for a `Vector(N)` column that only an apply-time check could verify.
         // The statement is refused below, under the runtime lock, when the entry will not be
         // stamped for strict value checks.
@@ -11015,6 +11088,12 @@ impl ShardRaftGroup {
                         _ => DbError::InvalidArgument(msg),
                     })?;
                 }
+                if method.eq_ignore_ascii_case("POST")
+                    && path.trim_end_matches('/') == "/api/v1/robotics/mcap"
+                {
+                    mcap_spec_decode =
+                        crate::server::routes::mcap_request_requires_spec_decode(&auth_req);
+                }
                 // TRA-308: refuse undecodable Array/Tuple/Map strings before proposing; the
                 // apply path keeps the legacy coercion for every replica.
                 pre_check_http_write_container_text(
@@ -11296,6 +11375,18 @@ impl ShardRaftGroup {
                     self.shard_id
                 )));
             }
+            // An older build cannot decode spec 0x0F DataEnd or linked-block LZ4 (B.Indep=0)
+            // MCAP uploads and halts apply with HTTP 500. Pause such uploads retryably while any
+            // known peer lacks MCAP_SPEC_DECODE_CAPABILITY.
+            if mcap_spec_decode
+                && let Err(reason) =
+                    Self::check_no_known_peer_lacks_op_locked(&rt, MCAP_SPEC_DECODE_CAPABILITY)
+            {
+                return Err(DbError::ResourceExhausted(format!(
+                    "shard {} spec MCAP uploads (0x0F DataEnd or linked-block LZ4) are paused during a rolling upgrade: {reason}; retry after every replica runs this release",
+                    self.shard_id
+                )));
+            }
             let cur_term = rt.node.current_term;
             if let Some(ft) = expected_fencing_term
                 && ft < cur_term
@@ -11388,9 +11479,12 @@ impl ShardRaftGroup {
             let cmd_bytes = stamped.to_log_bytes_issued(
                 rt.active_apply_level,
                 issuer,
-                stamped_compaction,
-                strict_write_values,
-                image_owner || edge_owner,
+                LogEnvelopeFlags {
+                    stamped_compaction,
+                    strict_write_values,
+                    owner_resolved: image_owner || edge_owner,
+                    mcap_spec_decode,
+                },
             );
             let encoded_est = APPEND_ENTRIES_ENVELOPE_OVERHEAD_BYTES
                 .saturating_add(estimate_append_entry_encoded_bytes(cmd_bytes.len()));
@@ -36830,11 +36924,27 @@ mod routed_replication_tests {
             ),
             (activation.to_log_bytes(level), "activate_feature"),
             (
-                compaction.to_log_bytes_issued(level, None, true, false, false),
+                compaction.to_log_bytes_issued(
+                    level,
+                    None,
+                    LogEnvelopeFlags {
+                        stamped_compaction: true,
+                        ..LogEnvelopeFlags::default()
+                    },
+                ),
                 EXECUTE_DDL_AT_OP,
             ),
             (
-                http_write_cmd().to_log_bytes_issued(level, None, false, true, true),
+                http_write_cmd().to_log_bytes_issued(
+                    level,
+                    None,
+                    LogEnvelopeFlags {
+                        strict_write_values: true,
+                        owner_resolved: true,
+                        mcap_spec_decode: true,
+                        ..LogEnvelopeFlags::default()
+                    },
+                ),
                 "apply_local_http_write",
             ),
         ] {

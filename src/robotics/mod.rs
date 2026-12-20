@@ -39,6 +39,24 @@ pub struct SensorFrame {
     pub attributes: BTreeMap<String, JsonValue>,
 }
 
+#[inline]
+fn f32_to_json(v: f32) -> JsonValue {
+    if v.is_finite() {
+        JsonValue::Float(v as f64)
+    } else {
+        JsonValue::Null
+    }
+}
+
+#[inline]
+fn f64_to_json(v: f64) -> JsonValue {
+    if v.is_finite() {
+        JsonValue::Float(v)
+    } else {
+        JsonValue::Null
+    }
+}
+
 impl SensorFrame {
     pub fn lsm_key(&self) -> String {
         format!(
@@ -58,23 +76,23 @@ impl SensorFrame {
         m.insert("control_hz".into(), JsonValue::Float(self.control_hz as f64));
         m.insert(
             "joint_positions".into(),
-            JsonValue::Array(self.joint_positions.iter().map(|&f| JsonValue::Float(f as f64)).collect()),
+            JsonValue::Array(self.joint_positions.iter().map(|&f| f32_to_json(f)).collect()),
         );
         m.insert(
             "joint_velocities".into(),
-            JsonValue::Array(self.joint_velocities.iter().map(|&f| JsonValue::Float(f as f64)).collect()),
+            JsonValue::Array(self.joint_velocities.iter().map(|&f| f32_to_json(f)).collect()),
         );
         m.insert(
             "joint_torques".into(),
-            JsonValue::Array(self.joint_torques.iter().map(|&f| JsonValue::Float(f as f64)).collect()),
+            JsonValue::Array(self.joint_torques.iter().map(|&f| f32_to_json(f)).collect()),
         );
         m.insert(
             "ee_pose".into(),
-            JsonValue::Array(self.ee_pose.iter().map(|&f| JsonValue::Float(f)).collect()),
+            JsonValue::Array(self.ee_pose.iter().map(|&f| f64_to_json(f)).collect()),
         );
         m.insert(
             "action_chunk".into(),
-            JsonValue::Array(self.action_chunk.iter().map(|&f| JsonValue::Float(f as f64)).collect()),
+            JsonValue::Array(self.action_chunk.iter().map(|&f| f32_to_json(f)).collect()),
         );
         let blobs: BTreeMap<String, JsonValue> = self
             .modal_blob_refs
@@ -101,21 +119,99 @@ impl SensorFrame {
     }
 
     pub fn from_json(v: &JsonValue) -> Result<Self> {
+        let strict_positional = !crate::cluster::apply_level::replicated_apply_below(
+            crate::cluster::apply_level::LEVEL_SENSOR_FRAME_NULL_ALIGNMENT,
+        );
+        Self::from_json_with_mode(v, strict_positional)
+    }
+
+    fn from_json_with_mode(v: &JsonValue, strict_positional: bool) -> Result<Self> {
         let now = now_unix_nanos();
         let trace_id = match v.get("trace_id").and_then(|x| x.as_str()) {
             Some(s) if !s.is_empty() => TraceId::parse_flexible(s)?,
             _ => TraceId::new_random(),
         };
-        let f32_vec = |k: &str| -> Vec<f32> {
-            v.get(k)
-                .and_then(|x| x.as_array())
-                .map(|a| a.iter().filter_map(|e| e.as_f64().map(|f| f as f32)).collect())
-                .unwrap_or_default()
+        let parse_finite_f64 = |e: &JsonValue, label: &str| -> Result<f64> {
+            match e {
+                JsonValue::Null => Ok(f64::NAN),
+                JsonValue::Float(f) if f.is_finite() => Ok(*f),
+                JsonValue::Int(n) => Ok(*n as f64),
+                JsonValue::String(s) => match s.parse::<f64>() {
+                    Ok(f) if f.is_finite() => Ok(f),
+                    _ => Err(DbError::InvalidArgument(format!(
+                        "sensor frame '{label}' must be a number or null"
+                    ))),
+                },
+                _ => Err(DbError::InvalidArgument(format!(
+                    "sensor frame '{label}' must be a number or null"
+                ))),
+            }
+        };
+        let parse_f32_vec = |k: &str| -> Result<Vec<f32>> {
+            if !strict_positional {
+                return Ok(v
+                    .get(k)
+                    .and_then(|x| x.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|e| e.as_f64().map(|f| f as f32))
+                            .collect()
+                    })
+                    .unwrap_or_default());
+            }
+            match v.get(k) {
+                None | Some(JsonValue::Null) => Ok(Vec::new()),
+                Some(JsonValue::Array(arr)) => {
+                    let mut out = Vec::with_capacity(arr.len());
+                    for (i, e) in arr.iter().enumerate() {
+                        let label = format!("{k}[{i}]");
+                        let val = parse_finite_f64(e, &label)?;
+                        if val.is_nan() {
+                            out.push(f32::NAN);
+                        } else {
+                            let fv = val as f32;
+                            if !fv.is_finite() {
+                                return Err(DbError::InvalidArgument(format!(
+                                    "sensor frame '{label}' must be a number or null"
+                                )));
+                            }
+                            out.push(fv);
+                        }
+                    }
+                    Ok(out)
+                }
+                Some(_) => Err(DbError::InvalidArgument(format!(
+                    "sensor frame '{k}' must be an array of numbers or null"
+                ))),
+            }
         };
         let mut ee_pose = [0.0f64; 7];
-        if let Some(arr) = v.get("ee_pose").and_then(|x| x.as_array()) {
-            for (i, e) in arr.iter().take(7).enumerate() {
-                ee_pose[i] = e.as_f64().unwrap_or(0.0);
+        if !strict_positional {
+            if let Some(arr) = v.get("ee_pose").and_then(|x| x.as_array()) {
+                for (i, e) in arr.iter().take(7).enumerate() {
+                    ee_pose[i] = e.as_f64().unwrap_or(0.0);
+                }
+            }
+        } else {
+            match v.get("ee_pose") {
+                None | Some(JsonValue::Null) => {}
+                Some(JsonValue::Array(arr)) => {
+                    if arr.len() > 7 {
+                        return Err(DbError::InvalidArgument(format!(
+                            "sensor frame 'ee_pose' expected at most 7 elements, got {}",
+                            arr.len()
+                        )));
+                    }
+                    for (i, e) in arr.iter().enumerate() {
+                        let label = format!("ee_pose[{i}]");
+                        ee_pose[i] = parse_finite_f64(e, &label)?;
+                    }
+                }
+                Some(_) => {
+                    return Err(DbError::InvalidArgument(
+                        "sensor frame 'ee_pose' must be an array of numbers or null".into(),
+                    ));
+                }
             }
         }
         let mut modal_blob_refs = BTreeMap::new();
@@ -139,11 +235,11 @@ impl SensorFrame {
             step_index: v.get("step_index").and_then(|x| x.as_u64()).unwrap_or(0) as u32,
             timestamp_ns: v.get("timestamp_ns").and_then(|x| x.as_u64()).unwrap_or(now),
             control_hz: v.get("control_hz").and_then(|x| x.as_f64()).unwrap_or(50.0) as f32,
-            joint_positions: f32_vec("joint_positions"),
-            joint_velocities: f32_vec("joint_velocities"),
-            joint_torques: f32_vec("joint_torques"),
+            joint_positions: parse_f32_vec("joint_positions")?,
+            joint_velocities: parse_f32_vec("joint_velocities")?,
+            joint_torques: parse_f32_vec("joint_torques")?,
             ee_pose,
-            action_chunk: f32_vec("action_chunk"),
+            action_chunk: parse_f32_vec("action_chunk")?,
             modal_blob_refs,
             task_instruction: v.get("task_instruction").and_then(|x| x.as_str()).unwrap_or("").to_string(),
             vla_latency_ms: v.get("vla_latency_ms").and_then(|x| x.as_f64()).unwrap_or(0.0),
@@ -169,7 +265,7 @@ impl SensorFrame {
 
     pub fn decode_bin(data: &[u8]) -> Result<Self> {
         let s = std::str::from_utf8(data).map_err(|e| DbError::Codec(e.to_string()))?;
-        Self::from_json(&json::parse(s)?)
+        Self::from_json_with_mode(&json::parse(s)?, true)
     }
 }
 
@@ -311,15 +407,15 @@ pub fn export_lerobot_episode(episode_id: &str, frames: &[SensorFrame]) -> JsonV
             sm.insert("is_terminal".into(), JsonValue::Bool(f.is_terminal));
             sm.insert(
                 "observation.state".into(),
-                JsonValue::Array(f.joint_positions.iter().map(|&x| JsonValue::Float(x as f64)).collect()),
+                JsonValue::Array(f.joint_positions.iter().map(|&x| f32_to_json(x)).collect()),
             );
             sm.insert(
                 "observation.ee_pose".into(),
-                JsonValue::Array(f.ee_pose.iter().map(|&x| JsonValue::Float(x)).collect()),
+                JsonValue::Array(f.ee_pose.iter().map(|&x| f64_to_json(x)).collect()),
             );
             sm.insert(
                 "action".into(),
-                JsonValue::Array(f.action_chunk.iter().map(|&x| JsonValue::Float(x as f64)).collect()),
+                JsonValue::Array(f.action_chunk.iter().map(|&x| f32_to_json(x)).collect()),
             );
             if let Some(r) = f.reward {
                 sm.insert("reward".into(), JsonValue::Float(r));

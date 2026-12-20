@@ -21297,7 +21297,19 @@ impl TrajectDb {
                 summaries.push(summarize_experiment(&eid, &items));
             }
         }
-        summaries.sort_by(|a, b| b.mean_score.total_cmp(&a.mean_score));
+        summaries.sort_by(|a, b| {
+            let a_scored = a.scored_count > 0 && a.mean_score.is_finite();
+            let b_scored = b.scored_count > 0 && b.mean_score.is_finite();
+            b_scored
+                .cmp(&a_scored)
+                .then_with(|| match (a_scored, b_scored) {
+                    (true, true) => b
+                        .mean_score
+                        .total_cmp(&a.mean_score)
+                        .then_with(|| a.experiment_id.cmp(&b.experiment_id)),
+                    _ => a.experiment_id.cmp(&b.experiment_id),
+                })
+        });
         let frontier = pareto_frontier(&summaries);
         Ok((summaries, frontier))
     }
@@ -35329,10 +35341,23 @@ impl TrajectDb {
         }
     }
 
-    /// Resolve a `trace_id`'s unambiguous owning tenant across memtable + columnar segments.
+    /// Resolve a `trace_id`'s unambiguous owning tenant across memtable + columnar segments
+    /// (and stateless S3 segments when configured).
     /// Returns `Some(Some(t))` when uniquely owned by tenant `t`, `Some(None)` when contested
     /// across >=2 tenants, and `None` when no live span with `trace_id` exists anywhere.
     fn resolve_trace_tenant_from_storage(&self, trace_id: TraceId) -> Option<Option<String>> {
+        if let Some(ref s3_eng) = self.stateless_s3 {
+            let Ok(spans) = s3_eng.read_trace_spans(trace_id) else {
+                return None;
+            };
+            let mut found: HashMap<TraceId, Option<String>> = HashMap::new();
+            for sp in &spans {
+                if !span_is_deleted(sp) {
+                    record_trace_tenant_entry(&mut found, trace_id, span_tenant_id(sp).into_owned());
+                }
+            }
+            return found.remove(&trace_id);
+        }
         let (mem_spans, segs) = {
             let Ok(db) = self.inner.read() else {
                 return None;
@@ -36851,7 +36876,11 @@ impl TrajectDb {
                     }
                 })
                 .or_else(|| {
-                    if sf.ee_pose[0] != 0.0 || sf.ee_pose[1] != 0.0 || sf.ee_pose[2] != 0.0 {
+                    if sf.ee_pose[0].is_finite()
+                        && sf.ee_pose[1].is_finite()
+                        && sf.ee_pose[2].is_finite()
+                        && (sf.ee_pose[0] != 0.0 || sf.ee_pose[1] != 0.0 || sf.ee_pose[2] != 0.0)
+                    {
                         Some([
                             sf.ee_pose[0] as f32,
                             sf.ee_pose[1] as f32,
@@ -40990,10 +41019,31 @@ impl TrajectDb {
     }
 
     fn lookup_cached_trace_tenant(&self, trace_id: &TraceId) -> Option<String> {
-        self.trace_tenant_cache
-            .read()
-            .ok()
-            .and_then(|c| c.get(trace_id).and_then(|opt| opt.clone()))
+        if let Ok(c) = self.trace_tenant_cache.read()
+            && let Some(entry) = c.get(trace_id)
+        {
+            return entry.clone();
+        }
+        if crate::cluster::apply_level::replicated_apply_below(
+            crate::cluster::apply_level::LEVEL_GEO_TRACE_TENANT_STORAGE_LOOKUP,
+        ) {
+            return None;
+        }
+        match self.resolve_trace_tenant_from_storage(*trace_id) {
+            Some(Some(tenant)) => {
+                if let Ok(mut c) = self.trace_tenant_cache.write() {
+                    c.record(*trace_id, tenant.clone());
+                }
+                Some(tenant)
+            }
+            Some(None) => {
+                if let Ok(mut c) = self.trace_tenant_cache.write() {
+                    c.mark_contested(*trace_id);
+                }
+                None
+            }
+            None => None,
+        }
     }
 
     /// Shared fail-closed geo-residency write gate invoked BEFORE mutating WAL, memtable, LSM,
@@ -41080,7 +41130,7 @@ impl TrajectDb {
         self.enforce_geo_residency_for_tenants(&tenants)
     }
 
-    fn enforce_geo_residency_for_memory(&self, mem: &MemoryRecord) -> Result<()> {
+    pub(crate) fn enforce_geo_residency_for_memory(&self, mem: &MemoryRecord) -> Result<()> {
         if !self.geo_residency_enforcement_active() {
             return Ok(());
         }

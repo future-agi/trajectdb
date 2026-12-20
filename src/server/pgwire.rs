@@ -3591,6 +3591,16 @@ fn is_pg_write_statement(upper_no_comments: &str) -> bool {
         return is_pg_write_statement(rest);
     }
 
+    // TrajectDB's `CLUSTER FAILURES|SPANS|TRACES|USERS|SESSIONS|CONVERSATIONS` is a read-only
+    // analytics query (distinct from PostgreSQL's `CLUSTER <table> USING <index>` DDL).
+    if let Some(rest) = pg_starts_with_kw(s, "CLUSTER")
+        && ["FAILURES", "SPANS", "TRACES", "USERS", "SESSIONS", "CONVERSATIONS"]
+            .iter()
+            .any(|kw| pg_starts_with_kw(rest, kw).is_some())
+    {
+        return false;
+    }
+
     // Check direct leading keyword
     let first_end = s
         .bytes()
@@ -9457,8 +9467,8 @@ fn build_pg_type_catalog_rows() -> Vec<Vec<JsonValue>> {
 // Execute the original SQL so that string literals retain their exact contents.
 fn stmt_returns_rows(upper: &str) -> bool {
     [
-        "SELECT", "WITH", "SHOW", "EXPLAIN", "DESCRIBE", "MINE", "RECALL", "DIFF",
-        "FIND", "VERIFY", "EXECUTE",
+        "SELECT", "WITH", "SHOW", "EXPLAIN", "DESCRIBE", "ANALYZE", "DETECT", "CLUSTER",
+        "MINE", "RECALL", "DIFF", "FIND", "VERIFY", "EXECUTE",
     ]
     .iter()
     .any(|kw| pg_starts_with_kw(upper, kw).is_some())
@@ -9941,6 +9951,143 @@ fn describe_prepared_statement(
     describe_statement_columns(db, sql, role, expand_join_star, join_star_out)
 }
 
+/// Static wire descriptions for analytics / clustering / search statements whose result
+/// columns do not come from a `SELECT` projection list.
+fn describe_analytics_statement_columns(up: &str) -> Option<(Vec<String>, Vec<PgResultType>)> {
+    let spec: &[(&str, u32)] = if let Some(rest) = pg_starts_with_kw(up, "ANALYZE") {
+        if pg_starts_with_kw(rest, "COHORT_RETENTION").is_some() {
+            &[
+                ("cohort_bucket", OID_INT8),
+                ("cohort_size", OID_INT8),
+                ("period_offset", OID_INT8),
+                ("retained_count", OID_INT8),
+                ("retention_rate", OID_FLOAT8),
+            ]
+        } else if pg_starts_with_kw(rest, "DRIFT").is_some() {
+            &[
+                ("baseline_count", OID_INT8),
+                ("current_count", OID_INT8),
+                ("psi", OID_FLOAT8),
+                ("jsd_bits", OID_FLOAT8),
+                ("symmetric_kl", OID_FLOAT8),
+                ("ks_statistic", OID_FLOAT8),
+                ("bins", OID_INT8),
+            ]
+        } else if pg_starts_with_kw(rest, "CORRELATION").is_some() {
+            &[
+                ("col_x", OID_TEXT),
+                ("col_y", OID_TEXT),
+                ("pearson_r", OID_FLOAT8),
+                ("ols_slope", OID_FLOAT8),
+                ("ols_intercept", OID_FLOAT8),
+                ("r_squared", OID_FLOAT8),
+                ("sample_count", OID_INT8),
+            ]
+        } else if pg_starts_with_kw(rest, "KV_CACHE").is_some() {
+            &[
+                ("parent_prefix_hash", OID_TEXT),
+                ("mutation_depth", OID_INT8),
+                ("distinct_divergent_children", OID_INT8),
+                ("affected_traces", OID_INT8),
+                ("total_suffix_tokens_invalidated", OID_INT8),
+                ("wasted_cost_usd", OID_FLOAT8),
+                ("sample_mutated_preview", OID_TEXT),
+            ]
+        } else if pg_starts_with_kw(rest, "CACHE").is_some() {
+            &[
+                ("step", OID_INT8),
+                ("msgs", OID_INT8),
+                ("shared_msgs", OID_INT8),
+                ("tokens", OID_INT8),
+                ("cached_tokens", OID_INT8),
+                ("hit_pct", OID_FLOAT8),
+                ("busted", OID_BOOL),
+                ("diagnosis", OID_TEXT),
+            ]
+        } else if pg_starts_with_kw(rest, "COMPACTION").is_some() {
+            &[
+                ("trace_id", OID_TEXT),
+                ("tenant_id", OID_TEXT),
+                ("compaction_count", OID_INT8),
+                ("max_nesting_depth", OID_INT8),
+                ("total_pre_tokens", OID_INT8),
+                ("total_summary_tokens", OID_INT8),
+                ("cumulative_tokens_saved", OID_INT8),
+                ("overall_compression_ratio", OID_FLOAT8),
+                ("entity_retention_ratio", OID_FLOAT8),
+                ("intentional_compaction_breaks", OID_INT8),
+                ("genuine_prompt_mutation_cliffs", OID_INT8),
+            ]
+        } else if pg_starts_with_kw(rest, "VOICE").is_some() {
+            &[
+                ("target_id", OID_TEXT),
+                ("p50_v2v_ms", OID_FLOAT8),
+                ("p95_v2v_ms", OID_FLOAT8),
+                ("primary_bottleneck", OID_TEXT),
+                ("barge_in_count", OID_INT8),
+                ("unspoken_tail_chars", OID_INT8),
+                ("longest_dead_air_ms", OID_INT8),
+                ("mos_score", OID_FLOAT8),
+                ("anomalies", OID_TEXT),
+            ]
+        } else {
+            &[
+                ("table_name", OID_TEXT),
+                ("column_name", OID_TEXT),
+                ("row_count", OID_INT8),
+                ("null_count", OID_INT8),
+                ("distinct_count", OID_INT8),
+                ("min_val", OID_TEXT),
+                ("max_val", OID_TEXT),
+            ]
+        }
+    } else if let Some(rest) = pg_starts_with_kw(up, "DETECT") {
+        if pg_starts_with_kw(rest, "CHANGEPOINTS").is_some() {
+            &[
+                ("index", OID_INT8),
+                ("kind", OID_TEXT),
+                ("value", OID_FLOAT8),
+                ("statistic", OID_FLOAT8),
+                ("direction", OID_TEXT),
+            ]
+        } else if pg_starts_with_kw(rest, "AGENT_LOOPS").is_some() {
+            &[
+                ("trace_id", OID_TEXT),
+                ("project_id", OID_TEXT),
+                ("loop_kind", OID_TEXT),
+                ("signature", OID_TEXT),
+                ("start_step", OID_INT8),
+                ("repeat_count", OID_INT8),
+                ("wasted_spans", OID_INT8),
+                ("wasted_tokens", OID_INT8),
+                ("wasted_cost_usd", OID_FLOAT8),
+                ("wasted_latency_ms", OID_FLOAT8),
+            ]
+        } else {
+            return None;
+        }
+    } else if pg_starts_with_kw(up, "CLUSTER").is_some() {
+        &[
+            ("cluster_id", OID_INT8),
+            ("count", OID_INT8),
+            ("cohesion", OID_FLOAT8),
+            ("root_cause_label", OID_TEXT),
+            ("top_tools", OID_TEXT),
+            ("distinct_users", OID_INT8),
+            ("distinct_traces", OID_INT8),
+            ("avg_latency_ms", OID_FLOAT8),
+            ("total_cost_usd", OID_FLOAT8),
+            ("error_rate", OID_FLOAT8),
+            ("sample_error", OID_TEXT),
+        ]
+    } else {
+        return None;
+    };
+    let cols = spec.iter().map(|(name, _)| (*name).to_string()).collect();
+    let oids = spec.iter().map(|(_, oid)| PgResultType::from(*oid)).collect();
+    Some((cols, oids))
+}
+
 /// The body of `describe_prepared_statement`. Only `expand_join_star` expands `*` and `t.*` over
 /// a JOIN over every joined table; without it they list one table's columns. Either way the
 /// names listed for a `*` or `t.*` over a JOIN are stored in `join_star_out`, so a caller that
@@ -9996,6 +10143,9 @@ fn describe_statement_columns(
         }
         let oids: Vec<PgResultType> = vec![OID_TEXT.into(); cols.len()];
         return Some((cols, oids));
+    }
+    if let Some(desc) = describe_analytics_statement_columns(&up) {
+        return Some(desc);
     }
     let Some(sel_pos) = find_outer_select_offset(trimmed) else {
         return Some((vec!["result".into()], vec![OID_TEXT.into()]));

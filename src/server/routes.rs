@@ -3318,6 +3318,8 @@ fn store_memory_authorized(
             "memories",
         )?;
     }
+    db.enforce_geo_residency_for_memory(&mem)
+        .map_err(|e| (e.http_status(), e.to_string()))?;
 
     let mut guard = db
         .inner
@@ -3521,7 +3523,17 @@ fn handle_put_rl_signal(
         })
         .or_else(|| {
             if principal.tenant_scopes.len() == 1 {
-                principal.tenant_scopes.first().cloned()
+                principal
+                    .tenant_scopes
+                    .first()
+                    .filter(|s| {
+                        let s = s.trim();
+                        !s.is_empty()
+                            && s != "*"
+                            && !s.starts_with("scope:")
+                            && !s.starts_with("role:")
+                    })
+                    .cloned()
             } else {
                 None
             }
@@ -10562,7 +10574,16 @@ fn handle_pareto(db: &TrajectDb, req: &HttpRequest) -> HttpResponse {
                         .map(|s| {
                             let mut sm = BTreeMap::new();
                             sm.insert("experiment_id".into(), JsonValue::String(s.experiment_id));
-                            sm.insert("mean_score".into(), JsonValue::Float(s.mean_score));
+                            sm.insert("trace_count".into(), JsonValue::Int(s.trace_count as i64));
+                            sm.insert("scored_count".into(), JsonValue::Int(s.scored_count as i64));
+                            sm.insert(
+                                "mean_score".into(),
+                                if s.scored_count > 0 && s.mean_score.is_finite() {
+                                    JsonValue::Float(s.mean_score)
+                                } else {
+                                    JsonValue::Null
+                                },
+                            );
                             sm.insert("mean_cost_usd".into(), JsonValue::Float(s.mean_cost_usd));
                             sm.insert("p95_latency_ms".into(), JsonValue::Float(s.p95_latency_ms));
                             JsonValue::Object(sm)
@@ -17696,6 +17717,49 @@ fn exec_manage_continuous_alert_json(
 }
 
 // ── 5. Robotics MCAP Ingest, Hard-Scenario Mining & Fleet Flight-Recorder Policies ───────────────
+
+/// Returns `true` when an HTTP `POST /api/v1/robotics/mcap` request carries an MCAP payload
+/// that uses official spec `DataEnd` (`0x0F`) or linked-block LZ4 (`B.Indep = 0`).
+pub(crate) fn mcap_request_requires_spec_decode(req: &HttpRequest) -> bool {
+    if req.body.len() > MAX_HTTP_MCAP_B64_CHARS {
+        return false;
+    }
+    let content_type = req
+        .headers
+        .get("content-type")
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    let is_raw_mcap = req.body.starts_with(b"\x89MCAP0\r\n")
+        || content_type.starts_with("application/octet-stream")
+        || content_type.starts_with("application/x-mcap")
+        || content_type.starts_with("application/mcap");
+    if is_raw_mcap {
+        if req.body.len() > MAX_HTTP_MCAP_BYTES {
+            return false;
+        }
+        return crate::ingest::mcap::mcap_bytes_require_spec_decode(&req.body);
+    }
+    let Ok(val) = parse_http_json_object_or_empty(req) else {
+        return false;
+    };
+    let Ok(b64) = json_req_str(
+        &val,
+        &["mcap_base64", "mcap_b64", "data_b64"],
+        "mcap_base64",
+    ) else {
+        return false;
+    };
+    if b64.len() > MAX_HTTP_MCAP_B64_CHARS {
+        return false;
+    }
+    let Ok(decoded) = base64::base64_decode(b64.trim()) else {
+        return false;
+    };
+    if decoded.len() > MAX_HTTP_MCAP_BYTES {
+        return false;
+    }
+    crate::ingest::mcap::mcap_bytes_require_spec_decode(&decoded)
+}
 
 fn handle_robotics_ingest_mcap(
     db: &TrajectDb,

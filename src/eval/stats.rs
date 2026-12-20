@@ -243,6 +243,17 @@ pub struct WelchTResult {
 
 /// Welch's two-sample unequal-variance t-test with exact regularized incomplete beta p-value.
 pub fn welch_t_test(a: &[f64], b: &[f64]) -> WelchTResult {
+    if a.is_empty() || b.is_empty() {
+        return WelchTResult {
+            mean_a: if a.is_empty() { f64::NAN } else { mean(a) },
+            mean_b: if b.is_empty() { f64::NAN } else { mean(b) },
+            delta_b_minus_a: f64::NAN,
+            t_statistic: 0.0,
+            degrees_of_freedom: 0.0,
+            p_value: 1.0,
+            significant_at_05: false,
+        };
+    }
     let mean_a = mean(a);
     let mean_b = mean(b);
     let delta = mean_b - mean_a;
