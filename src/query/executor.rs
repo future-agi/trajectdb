@@ -14202,6 +14202,11 @@ fn collect_custom_ct_predicates(
                 && let Some((rc, Some(rty), true)) = resolve_custom_pred_col(&raw_r, schema)
                 && let (Some(lf), Some(rf)) = (ct_col_cmp_family(lty), ct_col_cmp_family(rty))
                 && lf == rf
+                && !(lf == 2
+                    && (is_timestamp_col_name(&lc)
+                        || is_timestamp_col_name(&rc)
+                        || custom_col_type_is_temporal(lty)
+                        || custom_col_type_is_temporal(rty)))
             {
                 out.push(CtColPred::ColCmp {
                     left_col: lc,
