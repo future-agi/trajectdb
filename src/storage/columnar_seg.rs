@@ -3863,7 +3863,7 @@ impl ColumnarSegment {
         })
     }
 
-    fn incomplete_attr_index(&self) -> bool {
+    pub(crate) fn incomplete_attr_index(&self) -> bool {
         self.zonemap.unique_attr_keys != 0
             && self.zonemap.attr_val_bloom.is_none()
             && !self.footer.section_offsets.contains_key("attr_paths_complete")
@@ -5844,6 +5844,16 @@ impl ColumnarSegment {
                     if sp.trace_id == *trace_id {
                         out.push(sp);
                     }
+                }
+            }
+            return Ok(out);
+        }
+        // Legacy single-blob `rows` fallback without `trace_index` or row groups
+        if self.footer.section_offsets.contains_key("rows") {
+            let mut out = Vec::new();
+            for sp in self.read_all_spans()? {
+                if sp.trace_id == *trace_id {
+                    out.push(sp);
                 }
             }
             return Ok(out);

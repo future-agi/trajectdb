@@ -33871,6 +33871,30 @@ fn segment_may_contain_tenant(
     project_match || attr_match || zm.may_match_user(tenant_id)
 }
 
+/// Conservatively checks whether a columnar segment could contain any LWW version or delete
+/// attribute (`_version`, `_peerdb_version`, `is_deleted`, `_peerdb_is_deleted`).
+///
+/// Returns `true` whenever the segment's attribute catalog is incomplete, truncated, or unreadable
+/// so pruning never skips a tombstone or superseding version that lacks a `tenant_id` attribute.
+fn segment_may_contain_lww(seg: &ColumnarSegment) -> bool {
+    if seg.zonemap.unique_attr_keys == 0 {
+        return false;
+    }
+    if seg.incomplete_attr_index()
+        || seg.zonemap.unique_attr_keys != seg.zonemap.shredded_attr_keys
+    {
+        return true;
+    }
+    let Some(cat) = seg.cached_attribute_catalog() else {
+        return true;
+    };
+    cat.keys().any(|k| {
+        LWW_ATTR_KEY_NAMES
+            .iter()
+            .any(|lww_k| k.eq_ignore_ascii_case(lww_k))
+    })
+}
+
 fn atomic_write_kms_file(dir: &Path, dst: &Path, data: &[u8]) -> Result<()> {
     static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
     fs::create_dir_all(dir)?;
@@ -35444,26 +35468,45 @@ impl TrajectDb {
         tenant_filter: Option<&str>,
         caller_qctx: Option<&crate::query::executor::QueryExecutionContext>,
     ) -> Result<Vec<Span>> {
-        let mut map: HashMap<SpanLwwKey, (u64, bool, Span)> = HashMap::new();
-        // Perform LWW merge across ALL spans FIRST before applying tenant_filter so tombstones
-        // without tenant_id attributes still shadow superseded live spans (RT1-P1-5).
-        let mut accept = |sp: Span| {
+        self.collect_live_spans_for_tenant_inner(tenant_filter, caller_qctx, false, true)
+    }
+
+    fn collect_live_spans_for_tenant_inner(
+        &self,
+        tenant_filter: Option<&str>,
+        caller_qctx: Option<&crate::query::executor::QueryExecutionContext>,
+        prune_tenant: bool,
+        sort_output: bool,
+    ) -> Result<Vec<Span>> {
+        let mut map: HashMap<SpanLwwKey, (u64, bool, usize, Span)> = HashMap::new();
+        let mut rank = 0usize;
+        // Perform LWW merge across ALL candidate spans FIRST before applying tenant_filter so
+        // tombstones without tenant_id attributes still shadow superseded live spans (RT1-P1-5).
+        fn accept_span(
+            map: &mut HashMap<SpanLwwKey, (u64, bool, usize, Span)>,
+            rank: &mut usize,
+            sp: Span,
+        ) {
+            *rank += 1;
             let key = sp.lww_key();
-            let ver = span_lww_version(&sp);
-            let del = span_is_deleted(&sp);
+            let in_ver = span_lww_version(&sp);
+            let in_del = span_is_deleted(&sp);
             match map.get_mut(&key) {
-                Some((ev, edel, esp)) => {
-                    if ver > *ev || (ver == *ev && (del || !*edel)) {
-                        *ev = ver;
-                        *edel = del;
-                        *esp = sp;
+                Some((ex_ver, ex_del, ex_rank, ex_sp)) => {
+                    if crate::model::span::lww_winner_replaces(
+                        *ex_ver, *ex_del, *ex_rank, in_ver, in_del, *rank,
+                    ) {
+                        *ex_ver = in_ver;
+                        *ex_del = in_del;
+                        *ex_rank = *rank;
+                        *ex_sp = sp;
                     }
                 }
                 None => {
-                    map.insert(key, (ver, del, sp));
+                    map.insert(key, (in_ver, in_del, *rank, sp));
                 }
             }
-        };
+        }
 
         let lww_tombstones: HashMap<SpanLwwKey, u64> = if let Some(ref s3_eng) = self.stateless_s3 {
             let owned_ctx;
@@ -35482,7 +35525,7 @@ impl TrajectDb {
                 if tenant_filter.is_none_or(|target| span_tenant_id(&sp) == target) {
                     let bytes = crate::storage::stateless_ingest::span_memory_bytes(&sp);
                     retained.reserve(bytes.saturating_add(160))?;
-                    accept(sp);
+                    accept_span(&mut map, &mut rank, sp);
                 }
                 Ok(true)
             })?;
@@ -35499,6 +35542,9 @@ impl TrajectDb {
                     db.lww_tombstones.clone(),
                 )
             };
+            let mut selected_segments: Vec<&Arc<ColumnarSegment>> =
+                Vec::with_capacity(segments.len());
+            let mut est_rows = memtable.len();
             for seg in &segments {
                 if let Some(ctx) = caller_qctx {
                     ctx.check()?;
@@ -35506,19 +35552,46 @@ impl TrajectDb {
                 if seg.live_row_count() == 0 {
                     continue;
                 }
+                if prune_tenant
+                    && let Some(target_t) = tenant_filter
+                    && !segment_may_contain_tenant(&seg.zonemap, target_t)
+                    && !segment_may_contain_lww(seg)
+                {
+                    continue;
+                }
+                est_rows = est_rows.saturating_add(seg.live_row_count() as usize);
+                selected_segments.push(seg);
+            }
+            map.reserve(est_rows.min(1_048_576));
+            for seg in selected_segments {
+                if let Some(ctx) = caller_qctx {
+                    ctx.check()?;
+                }
                 for sp in seg.read_all_spans()? {
-                    accept(sp);
+                    accept_span(&mut map, &mut rank, sp);
                 }
             }
-            for sp in memtable {
-                accept((*sp).clone());
+            for (i, sp) in memtable.into_iter().enumerate() {
+                if (i & 0x3ff) == 0
+                    && let Some(ctx) = caller_qctx
+                {
+                    ctx.check()?;
+                }
+                if prune_tenant
+                    && let Some(target_t) = tenant_filter
+                    && !span_has_lww_attr_keys(&sp)
+                    && span_tenant_id(&sp) != target_t
+                {
+                    continue;
+                }
+                accept_span(&mut map, &mut rank, (*sp).clone());
             }
             tombstones
         };
 
         let mut out: Vec<Span> = map
             .into_iter()
-            .filter_map(|(k, (ver, del, sp))| {
+            .filter_map(|(k, (ver, del, _, sp))| {
                 if del || !lww_tombstones.get(&k).is_none_or(|&tv| ver > tv) {
                     return None;
                 }
@@ -35530,6 +35603,90 @@ impl TrajectDb {
                 Some(sp)
             })
             .collect();
+        if sort_output {
+            out.sort_by_key(|s| (s.start_ns, s.step_index, s.span_id.0));
+        }
+        Ok(out)
+    }
+
+    /// Look up live spans for a single `trace_id` through the trace Bloom filter, `trace_index`,
+    /// and single-stripe memtable lookup instead of scanning every stored span.
+    ///
+    /// Performs full cross-segment + memtable LWW deduplication and consults `lww_tombstones`
+    /// without cloning the full tombstone table or holding the DB read lock across segment I/O.
+    fn collect_live_spans_for_trace_with_ctx(
+        &self,
+        trace_id: &TraceId,
+        caller_qctx: Option<&crate::query::executor::QueryExecutionContext>,
+    ) -> Result<Vec<Span>> {
+        if let Some(ref s3_eng) = self.stateless_s3 {
+            return s3_eng.read_trace_spans_with_ctx(*trace_id, caller_qctx);
+        }
+        let (segments, memtable) = {
+            let db = self
+                .inner
+                .read()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            (
+                db.columnar.snapshot_segments(),
+                db.span_memtable.spans_for_trace(trace_id),
+            )
+        };
+        let mut map: HashMap<SpanLwwKey, (u64, bool, usize, Span)> = HashMap::new();
+        let mut rank = 0usize;
+        fn accept_span(
+            map: &mut HashMap<SpanLwwKey, (u64, bool, usize, Span)>,
+            rank: &mut usize,
+            sp: Span,
+        ) {
+            *rank += 1;
+            let key = sp.lww_key();
+            let in_ver = span_lww_version(&sp);
+            let in_del = span_is_deleted(&sp);
+            match map.get_mut(&key) {
+                Some((ex_ver, ex_del, ex_rank, ex_sp)) => {
+                    if crate::model::span::lww_winner_replaces(
+                        *ex_ver, *ex_del, *ex_rank, in_ver, in_del, *rank,
+                    ) {
+                        *ex_ver = in_ver;
+                        *ex_del = in_del;
+                        *ex_rank = *rank;
+                        *ex_sp = sp;
+                    }
+                }
+                None => {
+                    map.insert(key, (in_ver, in_del, *rank, sp));
+                }
+            }
+        }
+        for seg in &segments {
+            if let Some(ctx) = caller_qctx {
+                ctx.check()?;
+            }
+            if seg.live_row_count() == 0 {
+                continue;
+            }
+            for sp in seg.read_trace_spans(trace_id)? {
+                accept_span(&mut map, &mut rank, sp);
+            }
+        }
+        for sp in memtable {
+            if let Some(ctx) = caller_qctx {
+                ctx.check()?;
+            }
+            accept_span(&mut map, &mut rank, (*sp).clone());
+        }
+        map.retain(|_, (_, del, _, _)| !*del);
+        if !map.is_empty() {
+            let db = self
+                .inner
+                .read()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            map.retain(|k, (ver, _, _, _)| {
+                db.lww_tombstones.get(k).is_none_or(|&tv| *ver > tv)
+            });
+        }
+        let mut out: Vec<Span> = map.into_values().map(|(_, _, _, sp)| sp).collect();
         out.sort_by_key(|s| (s.start_ns, s.step_index, s.span_id.0));
         Ok(out)
     }
@@ -35885,7 +36042,10 @@ impl TrajectDb {
             }
         }
         let target_parsed = TraceId::parse_flexible(trace_trimmed).ok();
-        let spans = self.collect_live_spans_for_tenant_with_ctx(None, qctx)?;
+        let spans = match target_parsed {
+            Some(tid) => self.collect_live_spans_for_trace_with_ctx(&tid, qctx)?,
+            None => self.collect_live_spans_for_tenant_with_ctx(None, qctx)?,
+        };
         let mut matched_tenants: std::collections::BTreeSet<String> =
             std::collections::BTreeSet::new();
         for sp in &spans {
@@ -35961,7 +36121,24 @@ impl TrajectDb {
         }
 
         let target_parsed = TraceId::parse_flexible(trace_trimmed).ok();
-        let spans = self.collect_live_spans_for_tenant_with_ctx(Some(tenant_trimmed), qctx)?;
+        if let Some(tid) = target_parsed {
+            let candidates = self.collect_live_spans_for_trace_with_ctx(&tid, qctx)?;
+            let exists_in_tenant = candidates.iter().any(|sp| {
+                if span_tenant_id(sp) != tenant_trimmed {
+                    return false;
+                }
+                let disp = sp.display_trace_id();
+                let hex = sp.trace_id.to_hex();
+                disp == trace_trimmed || hex == trace_trimmed || sp.trace_id == tid
+            });
+            if !exists_in_tenant {
+                return Err(DbError::NotFound(format!(
+                    "trace '{trace_trimmed}' not found for tenant '{tenant_trimmed}' (pass PROVE TRACE '{trace_trimmed}' TENANT '<tenant_id>' or omit TENANT to resolve automatically within your authorized scope)"
+                )));
+            }
+        }
+        let spans =
+            self.collect_live_spans_for_tenant_inner(Some(tenant_trimmed), qctx, true, false)?;
         if spans.is_empty() {
             return Err(DbError::NotFound(format!(
                 "trace '{trace_trimmed}' not found for tenant '{tenant_trimmed}' (pass PROVE TRACE '{trace_trimmed}' TENANT '<tenant_id>' or omit TENANT to resolve automatically within your authorized scope)"
@@ -35971,15 +36148,18 @@ impl TrajectDb {
         let mut grouped: BTreeMap<String, Vec<Span>> = BTreeMap::new();
         let mut matched_key: Option<String> = None;
         for sp in spans {
-            let disp = sp.display_trace_id().into_owned();
-            let hex = sp.trace_id.to_hex();
-            if disp == trace_trimmed
-                || hex == trace_trimmed
-                || target_parsed.is_some_and(|tid| sp.trace_id == tid)
-            {
-                matched_key = Some(disp.clone());
+            let (is_match, disp_owned) = {
+                let disp = sp.display_trace_id();
+                let hex = sp.trace_id.to_hex();
+                let m = disp == trace_trimmed
+                    || hex == trace_trimmed
+                    || target_parsed.is_some_and(|tid| sp.trace_id == tid);
+                (m, disp.into_owned())
+            };
+            if is_match {
+                matched_key = Some(disp_owned.clone());
             }
-            grouped.entry(disp).or_default().push(sp);
+            grouped.entry(disp_owned).or_default().push(sp);
         }
 
         let Some(target_key) = matched_key else {

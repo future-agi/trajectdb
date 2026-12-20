@@ -5780,12 +5780,24 @@ impl StatelessS3Reader {
     /// for skipped segments!), then reading only the matching trace's row group via `read_trace_spans`
     /// and applying cross-segment `SpanLwwKey` LWW deduplication + tombstone suppression!
     pub fn read_trace_spans_remote(&self, trace_id: TraceId) -> Result<Vec<Span>> {
+        self.read_trace_spans_remote_with_ctx(trace_id, None)
+    }
+
+    pub(crate) fn read_trace_spans_remote_with_ctx(
+        &self,
+        trace_id: TraceId,
+        qctx: Option<&crate::query::executor::QueryExecutionContext>,
+    ) -> Result<Vec<Span>> {
+        if let Some(ctx) = qctx {
+            ctx.check()?;
+        }
         let Some(manifest) = self.refresh_manifest_if_stale()? else {
             return Ok(Vec::new());
         };
         let mut seen_keys = HashSet::with_capacity(manifest.segments.len());
         let mut ranked: Vec<(usize, Span)> = Vec::new();
         let mut next_rank = 0usize;
+        let mut retained = qctx.map(crate::query::executor::QueryScratch::new);
 
         for seg_meta in &manifest.segments {
             if !seen_keys.insert(seg_meta.object_key.as_str()) {
@@ -5795,9 +5807,16 @@ impl StatelessS3Reader {
             if !seg_meta.may_contain_trace(&trace_id) {
                 continue;
             }
+            if let Some(ctx) = qctx {
+                ctx.check()?;
+            }
             let remote_seg = self.open_remote_segment(seg_meta)?;
             let spans = remote_seg.read_trace_spans(&trace_id)?;
             for sp in spans {
+                if let Some(ref mut scratch) = retained {
+                    let bytes = span_memory_bytes(&sp);
+                    scratch.reserve(bytes.saturating_add(160))?;
+                }
                 ranked.push((next_rank, sp));
                 next_rank = next_rank.saturating_add(1);
             }
@@ -6650,6 +6669,14 @@ impl StatelessS3ServerEngine {
     /// `SpanLwwKey` LWW deduplication + tombstone suppression (ZERO full S3 scan!).
     pub fn read_trace_spans(&self, trace_id: TraceId) -> Result<Vec<Span>> {
         self.reader.read_trace_spans_remote(trace_id)
+    }
+
+    pub(crate) fn read_trace_spans_with_ctx(
+        &self,
+        trace_id: TraceId,
+        qctx: Option<&crate::query::executor::QueryExecutionContext>,
+    ) -> Result<Vec<Span>> {
+        self.reader.read_trace_spans_remote_with_ctx(trace_id, qctx)
     }
 
     /// Bounded, zone-map pruned span query returning at most `max_rows` live spans directly across
