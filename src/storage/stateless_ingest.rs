@@ -296,6 +296,16 @@ pub fn stateless_current_key(prefix: &str) -> String {
     join_prefix(prefix, "stateless_manifests/CURRENT")
 }
 
+/// Canonical object key for the explicit rollback fence marker (`stateless_manifests/ROLLBACK_PIN`).
+///
+/// When present, this object pins manifest discovery to its target version (or to the version
+/// stored in `stateless_manifests/CURRENT` when its body is `CURRENT`) and fences all writers,
+/// compaction, GC, and `stateless_state/*` mutations until superseded manifests above the pinned
+/// version are removed and `ROLLBACK_PIN` is deleted.
+pub fn stateless_rollback_pin_key(prefix: &str) -> String {
+    join_prefix(prefix, "stateless_manifests/ROLLBACK_PIN")
+}
+
 /// Canonical prefix for stateless S3 micro-segments (`stateless_segments/`), strictly isolated
 /// from `compactor.rs`'s `segments/` namespace for safe orphan GC.
 pub fn stateless_segments_prefix(prefix: &str) -> String {
@@ -1190,15 +1200,161 @@ fn probe_manifest_tail(store: &dyn ObjectStore, prefix: &str, start: u64) -> Res
     Ok(best)
 }
 
-/// Linearizable discovery of the highest committed manifest version number (plus the current
-/// advisory `CURRENT` hint) using O(log gap) exponential + binary `exists` probes, falling back
-/// to `list` under `stateless_manifests/` only on cold start when `CURRENT` is absent and `v1`
-/// does not exist.
+/// Read `<prefix>/stateless_manifests/ROLLBACK_PIN` if present.
+///
+/// Accepts either a positive manifest version number (e.g. `"4"`) or `"CURRENT"` (case-insensitive,
+/// resolving to the version currently stored in `<prefix>/stateless_manifests/CURRENT`). Fails
+/// closed with `DbError::Corruption` if `ROLLBACK_PIN` is unparseable or references a missing
+/// manifest, and propagates non-`NotFound` object-store errors so transient GET failures cannot
+/// bypass an active rollback fence.
+pub fn read_stateless_rollback_pin(store: &dyn ObjectStore, prefix: &str) -> Result<Option<u64>> {
+    let pin_key = stateless_rollback_pin_key(prefix);
+    let raw = match store.get(&pin_key) {
+        Ok(b) => b,
+        Err(DbError::NotFound(_)) => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let text = std::str::from_utf8(&raw).map_err(|_| {
+        DbError::Corruption(format!(
+            "stateless rollback pin '{pin_key}' is not valid UTF-8"
+        ))
+    })?;
+    let trimmed = text.trim();
+    let pin_ver = if trimmed.eq_ignore_ascii_case("CURRENT") {
+        let current_key = stateless_current_key(prefix);
+        let cur_raw = store.get(&current_key).map_err(|e| {
+            DbError::Corruption(format!(
+                "stateless rollback pin '{pin_key}' references CURRENT ('{current_key}'), which could not be read: {e}"
+            ))
+        })?;
+        let cur_text = std::str::from_utf8(&cur_raw).map_err(|_| {
+            DbError::Corruption(format!(
+                "stateless rollback pin '{pin_key}' references non-UTF-8 CURRENT ('{current_key}')"
+            ))
+        })?;
+        cur_text
+            .trim()
+            .parse::<u64>()
+            .ok()
+            .filter(|&v| v >= 1)
+            .ok_or_else(|| {
+                DbError::Corruption(format!(
+                    "stateless rollback pin '{pin_key}' references invalid CURRENT version '{}'",
+                    cur_text.trim()
+                ))
+            })?
+    } else {
+        trimmed
+            .parse::<u64>()
+            .ok()
+            .filter(|&v| v >= 1)
+            .ok_or_else(|| {
+                DbError::Corruption(format!(
+                    "stateless rollback pin '{pin_key}' has invalid version '{trimmed}' (expected positive integer or CURRENT)"
+                ))
+            })?
+    };
+    if !store.exists(&stateless_manifest_key(prefix, pin_ver))? {
+        return Err(DbError::Corruption(format!(
+            "stateless rollback pin '{pin_key}' references missing manifest v{pin_ver}"
+        )));
+    }
+    Ok(Some(pin_ver))
+}
+
+pub(crate) fn ensure_stateless_not_rollback_pinned(
+    store: &dyn ObjectStore,
+    prefix: &str,
+) -> Result<()> {
+    if let Some(pin_ver) = read_stateless_rollback_pin(store, prefix)? {
+        return Err(DbError::PermissionDenied(format!(
+            "stateless rollback fence active at manifest v{pin_ver} (read-only): remove superseded manifests above v{pin_ver} and delete '{}' before resuming writes, compaction, or GC",
+            stateless_rollback_pin_key(prefix)
+        )));
+    }
+    Ok(())
+}
+
+/// Pin a stateless S3 prefix to `version` for point-in-time rollback recovery.
+///
+/// Validates that `v{version:010}.json` exists, writes `stateless_manifests/ROLLBACK_PIN`, and
+/// sets `stateless_manifests/CURRENT` to `version`. While pinned, pods serve `version` read-only
+/// and writers, compaction, GC, and `stateless_state/*` mutations fail closed.
+pub fn pin_stateless_rollback(store: &dyn ObjectStore, prefix: &str, version: u64) -> Result<()> {
+    if version == 0 || !store.exists(&stateless_manifest_key(prefix, version))? {
+        return Err(DbError::NotFound(format!(
+            "cannot pin stateless rollback to missing manifest v{version}"
+        )));
+    }
+    let ver_str = version.to_string();
+    store.put(&stateless_rollback_pin_key(prefix), ver_str.as_bytes())?;
+    store.put(&stateless_current_key(prefix), ver_str.as_bytes())?;
+    Ok(())
+}
+
+/// Clear `stateless_manifests/ROLLBACK_PIN` to resume writes after rollback verification.
+///
+/// When `prune_superseded_manifests` is `true`, deletes every manifest object numbered strictly
+/// above the pinned version first so later commits cannot collide with or jump onto the
+/// superseded timeline. When `false`, refuses to unpin if any manifest numbered above the pinned
+/// version still exists.
+pub fn unpin_stateless_rollback(
+    store: &dyn ObjectStore,
+    prefix: &str,
+    prune_superseded_manifests: bool,
+) -> Result<usize> {
+    let Some(pin_ver) = read_stateless_rollback_pin(store, prefix)? else {
+        return Ok(0);
+    };
+    let list_prefix = join_prefix(prefix, "stateless_manifests/");
+    let keys = store.list(&list_prefix)?;
+    let mut superseded: Vec<(u64, String)> = keys
+        .into_iter()
+        .filter_map(|k| parse_manifest_version_from_key(&k).map(|v| (v, k)))
+        .filter(|(v, _)| *v > pin_ver)
+        .collect();
+    superseded.sort_by_key(|(v, _)| *v);
+    if !superseded.is_empty() && !prune_superseded_manifests {
+        return Err(DbError::Conflict(format!(
+            "cannot unpin stateless rollback at v{pin_ver}: {} superseded manifest(s) above v{pin_ver} still exist; prune them first",
+            superseded.len()
+        )));
+    }
+    let pruned = superseded.len();
+    for (_, key) in superseded {
+        match store.delete(&key) {
+            Ok(()) | Err(DbError::NotFound(_)) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    store.put(&stateless_current_key(prefix), pin_ver.to_string().as_bytes())?;
+    match store.delete(&stateless_rollback_pin_key(prefix)) {
+        Ok(()) | Err(DbError::NotFound(_)) => {}
+        Err(e) => return Err(e),
+    }
+    Ok(pruned)
+}
+
+/// Linearizable discovery of the active committed manifest version number (plus the `CURRENT`
+/// advisory hint value).
+///
+/// When `stateless_manifests/ROLLBACK_PIN` is present, discovery is strictly fenced to the pinned
+/// rollback version and never probes past it or rewrites `CURRENT` forward.
+///
+/// In normal operation (no `ROLLBACK_PIN`), `CURRENT` is an advisory hint: discovery always
+/// probes the manifest tail forward using O(log gap) exponential + binary `exists` probes (falling
+/// back to `list` under `stateless_manifests/` only on cold start when `CURRENT` is absent and
+/// `v1` does not exist), so a lagging best-effort `CURRENT` never hides committed manifests or
+/// causes GC to delete live segments.
 fn discover_latest_manifest_version(
     store: &dyn ObjectStore,
     prefix: &str,
     known_min_version: u64,
 ) -> Result<Option<(u64, u64)>> {
+    if let Some(pin_ver) = read_stateless_rollback_pin(store, prefix)? {
+        return Ok(Some((pin_ver, pin_ver)));
+    }
+
     let current_key = stateless_current_key(prefix);
     let hint_version = store
         .get(&current_key)
@@ -1452,6 +1608,7 @@ fn gc_orphan_segments_checked<F>(
 where
     F: Fn(&str) -> Result<Option<u64>>,
 {
+    ensure_stateless_not_rollback_pinned(store, prefix)?;
     let mut effective_grace_secs = grace_period_secs.max(MIN_STATELESS_GC_GRACE_SECS);
     let seg_prefix = stateless_segments_prefix(prefix);
     let listed_keys = store.list(&seg_prefix)?;
@@ -1763,11 +1920,15 @@ fn commit_retired_queue_change(
     prefix: &str,
     expired: &HashSet<(u64, u64)>,
 ) -> Result<Option<(u64, RetiredQueueChange)>> {
+    ensure_stateless_not_rollback_pinned(store, prefix)?;
     let pod_id = format!("gc-{}", SpanId::new_random().to_hex());
     let mut rng = Rng64::from_entropy();
     let mut cached: Option<ResolvedManifestState> = None;
+    let mut known_min = 0u64;
     for attempt in 0..DEFAULT_MAX_CAS_RETRIES {
-        let Some(base) = load_latest_stateless_manifest_incremental(store, prefix, cached.as_ref(), 0)?
+        ensure_stateless_not_rollback_pinned(store, prefix)?;
+        let Some(base) =
+            load_latest_stateless_manifest_incremental(store, prefix, cached.as_ref(), known_min)?
         else {
             return Ok(None);
         };
@@ -1807,6 +1968,7 @@ fn commit_retired_queue_change(
             let _ = store.put(&stateless_current_key(prefix), version.to_string().as_bytes());
             return Ok(Some((version, change)));
         }
+        known_min = known_min.max(version);
         cached = Some(base);
         if attempt + 1 < DEFAULT_MAX_CAS_RETRIES {
             let cap_ms = (1u64 << attempt.min(5)).min(32);
@@ -1857,6 +2019,7 @@ pub fn gc_orphan_segments(
     prefix: &str,
     grace_period_secs: u64,
 ) -> Result<GcStats> {
+    ensure_stateless_not_rollback_pinned(store, prefix)?;
     let local_now = now_unix_secs();
     let now_secs = if latest_manifest_is_queued(store, prefix)? {
         stateless_gc_now_secs(store, prefix, local_now)
@@ -2569,6 +2732,7 @@ impl StatelessIngestorCore {
         &self,
         batch: &[Span],
     ) -> Result<(StatelessManifestSegment, u64, u64, Instant)> {
+        ensure_stateless_not_rollback_pinned(self.store.as_ref(), &self.config.prefix)?;
         let seg_id = generate_unique_segment_id();
         let scratch_base = if self.config.local_cache_dir.as_os_str().is_empty() {
             std::env::temp_dir()
@@ -2937,7 +3101,7 @@ impl StatelessIngestorCore {
         is_rollback: bool,
         retire_mode: RetireMode,
     ) -> Result<Option<(u64, u32)>> {
-        let known_min = self.last_manifest_version.load(Ordering::Acquire);
+        let mut known_min = self.last_manifest_version.load(Ordering::Acquire);
         let mut retry_base: Option<ResolvedManifestState> = None;
         let mut confirmed_losses_only = true;
         let mut conflicts = 0u32;
@@ -2946,6 +3110,9 @@ impl StatelessIngestorCore {
         let retired_set: HashSet<u64> = retired_ids.iter().copied().collect();
 
         for attempt in 0..self.config.max_cas_retries.max(1) {
+            if !is_rollback {
+                ensure_stateless_not_rollback_pinned(self.store.as_ref(), &self.config.prefix)?;
+            }
             let base_state = if let Some(base) = retry_base.take() {
                 let tail = probe_manifest_tail(
                     self.store.as_ref(),
@@ -3295,6 +3462,10 @@ impl StatelessIngestorCore {
                         )),
                     };
                     if let Err(reason) = post_check {
+                        let current_key = stateless_current_key(&self.config.prefix);
+                        let _ = self
+                            .store
+                            .put(&current_key, next_version.to_string().as_bytes());
                         self.last_manifest_version
                             .fetch_max(next_version, Ordering::AcqRel);
                         return Err(self.attempt_safe_rollback(
@@ -3358,6 +3529,10 @@ impl StatelessIngestorCore {
                     confirmed_losses_only = false;
                 }
                 retry_base = Some(next);
+            } else {
+                // Nonce read-back failed after a conflict or ambiguous create at `next_version`;
+                // advance the local CAS retry floor so the next attempt probes past `CURRENT`.
+                known_min = known_min.max(next_version);
             }
             if attempt + 1 < self.config.max_cas_retries.max(1) {
                 let cap_ms = (1u64 << attempt.min(5)).min(32);
@@ -4046,6 +4221,7 @@ impl StatelessS3Ingestor {
     ///
     /// Returns `Ok(None)` if fewer than `min_segments.max(2)` segments are currently active.
     pub fn compact_segments(&self, min_segments: usize) -> Result<Option<StatelessCompactStats>> {
+        ensure_stateless_not_rollback_pinned(self.core.store.as_ref(), &self.core.config.prefix)?;
         let threshold = min_segments.max(2);
         let cached = self
             .core
@@ -5434,6 +5610,8 @@ impl StatelessS3Reader {
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?
             .clone();
         let known_min = cached.as_ref().map(|c| c.manifest.version).unwrap_or(0);
+        let rollback_pinned =
+            read_stateless_rollback_pin(self.store.as_ref(), &self.config.prefix)?.is_some();
         let latest = load_latest_stateless_manifest_incremental(
             self.store.as_ref(),
             &self.config.prefix,
@@ -5448,8 +5626,9 @@ impl StatelessS3Reader {
                 .manifest_state
                 .write()
                 .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-            if w.as_ref()
-                .is_none_or(|cur| resolved.manifest.version >= cur.manifest.version)
+            if rollback_pinned
+                || w.as_ref()
+                    .is_none_or(|cur| resolved.manifest.version >= cur.manifest.version)
             {
                 let prev = w.replace(resolved.clone());
                 if prev
@@ -6598,6 +6777,7 @@ impl StatelessS3ServerEngine {
     /// `<prefix>/stateless_state/{name}` (e.g. KMS `envelopes.json`, roles/RLS, scores, MVs,
     /// dictionaries, and custom-table metadata shared across stateless pods).
     pub fn put_state_object(&self, name: &str, bytes: &[u8]) -> Result<()> {
+        ensure_stateless_not_rollback_pinned(self.store.as_ref(), &self.config.prefix)?;
         let key = stateless_state_key(&self.config.prefix, name)?;
         self.store.put(&key, bytes).inspect_err(|_| {
             self.ingestor.core.s3_errors_total.fetch_add(1, Ordering::Relaxed);
@@ -6617,6 +6797,7 @@ impl StatelessS3ServerEngine {
 
     /// Delete a named state blob under `<prefix>/stateless_state/{name}` (idempotent on 404).
     pub fn delete_state_object(&self, name: &str) -> Result<()> {
+        ensure_stateless_not_rollback_pinned(self.store.as_ref(), &self.config.prefix)?;
         let key = stateless_state_key(&self.config.prefix, name)?;
         match self.store.delete(&key) {
             Ok(()) | Err(DbError::NotFound(_)) => Ok(()),

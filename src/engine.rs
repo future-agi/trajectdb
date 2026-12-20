@@ -3462,6 +3462,11 @@ impl TrajectDb {
             }
             if let Some(ref boot) = bootstrap_s3
                 && env_path.exists()
+                && crate::storage::stateless_ingest::read_stateless_rollback_pin(
+                    boot.store().as_ref(),
+                    &boot.config().prefix,
+                )?
+                .is_none()
             {
                 let bytes = fs::read(&env_path)?;
                 boot.put_state_object("kms_envelopes.json", &bytes)?;
@@ -3573,11 +3578,12 @@ impl TrajectDb {
                     reg.set_default_deny_unregistered(true)?;
                 }
                 let any = !reg.list_policies()?.is_empty();
+                let effective_deny = reg.default_deny_unregistered();
                 (
                     Arc::new(RwLock::new(reg)),
                     Arc::new(AtomicBool::new(true)),
                     Arc::new(AtomicBool::new(any)),
-                    Arc::new(AtomicBool::new(config.geo_default_deny_unregistered)),
+                    Arc::new(AtomicBool::new(effective_deny)),
                 )
             } else {
                 let reg = GeoResidencyRegistry::new();
@@ -40975,14 +40981,14 @@ impl TrajectDb {
     // ── Cross-Region Geo-Residency Registry & Fail-Closed Write Enforcement ───────────────────
 
     #[inline]
-    fn geo_residency_enforcement_active(&self) -> bool {
+    pub(crate) fn geo_residency_enforcement_active(&self) -> bool {
         self.local_region.is_some()
             && (self.has_geo_policies.load(Ordering::Acquire)
                 || self.geo_default_deny.load(Ordering::Acquire)
                 || self.geo_residency_disk_backed.load(Ordering::Acquire))
     }
 
-    fn configured_oidc_tenant_col(&self) -> Option<String> {
+    pub(crate) fn configured_oidc_tenant_col(&self) -> Option<String> {
         self.oidc
             .config_snapshot()
             .map(|c| c.tenant_rls_column.trim().to_ascii_lowercase())
@@ -41271,6 +41277,7 @@ impl TrajectDb {
             for p in reg.list_policies()? {
                 let _ = mesh.stream().registry().upsert_policy(p);
             }
+            mesh.stream().refresh_held_unregistered_state();
         }
         let mut g = self
             .wan_mesh
@@ -41355,6 +41362,14 @@ impl TrajectDb {
             m.insert(
                 "total_pending_batches".into(),
                 JsonValue::Int(total_pending_batches as i64),
+            );
+            m.insert(
+                "enqueue_dropped_records".into(),
+                JsonValue::Int(mesh.stream().enqueue_dropped_records() as i64),
+            );
+            m.insert(
+                "inbound_records_quarantined".into(),
+                JsonValue::Int(mesh.stream().inbound_records_quarantined() as i64),
             );
             m.insert(
                 "peers".into(),

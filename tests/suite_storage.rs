@@ -26,6 +26,8 @@ mod e2e_remote_ctseg_refresh_parallel;
 mod e2e_stateless_custom_insert_durability;
 #[path = "e2e_stateless_retired_segment_queue.rs"]
 mod e2e_stateless_retired_segment_queue;
+#[path = "e2e_stateless_s3_versioned_rollback.rs"]
+mod e2e_stateless_s3_versioned_rollback;
 #[path = "e2e_tra09_custom_table_ttl.rs"]
 mod e2e_tra09_custom_table_ttl;
 #[path = "e2e_tra125_fsync_power_loss.rs"]

@@ -1,0 +1,1945 @@
+//! End-to-end regression tests for WAN geo-replication default-allow behavior, durable
+//! residency-filtered hold-back & restart/backfill without batch gaps, strict-policy permanent
+//! filtering, retention-cap overflow accounting, tenantless peer non-wedging, and custom OIDC
+//! tenant column residency enforcement.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::{Read, Write};
+use std::net::TcpStream;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use trajectdb::cluster::geo_replication::{
+    GeoResidencyPolicy, GeoResidencyRegistry, LwwStamp, RegionId, RegionVectorClock,
+    WanAuthConfig, WanBatchAck, WanCheckpointStore, WanCompression, WanFrameMeta, WanFrameType,
+    WanRecordOp, WanReplicationMesh, WanReplicationStream, WanStreamConfig, WanWalRecord,
+    decode_wan_frame, encode_wan_frame,
+};
+use trajectdb::cluster::wan_outbound_log::WanOutboundLog;
+use trajectdb::codec::json::{self, JsonValue};
+use trajectdb::model::ids::now_unix_nanos;
+use trajectdb::security::OidcConfig;
+use trajectdb::server::http::spawn_server;
+use trajectdb::{DbConfig, Span, SpanId, SpanKind, TraceId, TrajectDb};
+
+struct TempDirGuard(PathBuf);
+
+impl TempDirGuard {
+    fn new(tag: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!(
+            "trajectdb_wan_geo_{tag}_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp dir");
+        Self(dir)
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn wait_until(timeout: Duration, desc: &str, mut cond: impl FnMut() -> bool) {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if cond() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    panic!("timed out after {timeout:?} waiting for: {desc}");
+}
+
+fn make_span(tenant: Option<&str>, name: &str, offset: u64) -> Span {
+    let mut attrs = BTreeMap::new();
+    if let Some(t) = tenant {
+        attrs.insert("project_id".into(), JsonValue::String(t.to_string()));
+    }
+    Span {
+        trace_id: TraceId::new_random(),
+        span_id: SpanId::new_random(),
+        name: name.to_string(),
+        kind: SpanKind::Llm,
+        start_ns: 1_760_000_000_000_000_000 + offset * 1_000_000,
+        end_ns: 1_760_000_000_000_500_000 + offset * 1_000_000,
+        attributes: attrs,
+        ..Span::default()
+    }
+}
+
+fn post_http(addr: &str, path: &str, body: &[u8]) -> u16 {
+    let mut stream = TcpStream::connect(addr).expect("connect HTTP server");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let req = format!(
+        "POST {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    stream.write_all(req.as_bytes()).unwrap();
+    stream.write_all(body).unwrap();
+    let mut resp = Vec::new();
+    let _ = stream.read_to_end(&mut resp);
+    let head = String::from_utf8_lossy(&resp);
+    head.lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|c| c.parse::<u16>().ok())
+        .unwrap_or(0)
+}
+
+#[test]
+fn wan_geo_default_config_ships_unregistered_and_unscoped_batch_and_otlp_spans() {
+    let dir = TempDirGuard::new("default_allow");
+    let us = RegionId::new("us-east-1").unwrap();
+    let eu = RegionId::new("eu-west-1").unwrap();
+
+    // Default DbConfig has `geo_default_deny_unregistered = false` and no residency policies.
+    let db_a = Arc::new(
+        TrajectDb::open(DbConfig::new(dir.0.join("us_db")).with_region_id("us-east-1")).unwrap(),
+    );
+    let db_b = Arc::new(
+        TrajectDb::open(DbConfig::new(dir.0.join("eu_db")).with_region_id("eu-west-1")).unwrap(),
+    );
+
+    let mesh_a = Arc::new(
+        WanReplicationMesh::start(
+            "127.0.0.1:0",
+            Arc::clone(&db_a),
+            Arc::new(GeoResidencyRegistry::new()),
+            WanStreamConfig::new(us.clone()).with_compression(WanCompression::Lz4),
+            WanAuthConfig::default(),
+        )
+        .unwrap(),
+    );
+    let mesh_b = Arc::new(
+        WanReplicationMesh::start(
+            "127.0.0.1:0",
+            Arc::clone(&db_b),
+            Arc::new(GeoResidencyRegistry::new()),
+            WanStreamConfig::new(eu.clone()).with_compression(WanCompression::Lz4),
+            WanAuthConfig::default(),
+        )
+        .unwrap(),
+    );
+
+    mesh_a
+        .add_peer(
+            eu.clone(),
+            mesh_b.local_addr().unwrap().to_string(),
+            WanAuthConfig::default(),
+        )
+        .unwrap();
+    mesh_b
+        .add_peer(
+            us.clone(),
+            mesh_a.local_addr().unwrap().to_string(),
+            WanAuthConfig::default(),
+        )
+        .unwrap();
+
+    db_a.attach_wan_mesh(Arc::clone(&mesh_a)).unwrap();
+    db_b.attach_wan_mesh(Arc::clone(&mesh_b)).unwrap();
+
+    let mut bg_a = mesh_a
+        .spawn_background_replicator(Duration::from_millis(20))
+        .unwrap();
+    let mut bg_b = mesh_b
+        .spawn_background_replicator(Duration::from_millis(20))
+        .unwrap();
+
+    // 1. Batch write with an unregistered tenant (no residency policy registered).
+    db_a.ingest_spans(vec![
+        make_span(Some("unreg-tenant"), "batch_unreg_1", 1),
+        make_span(Some("unreg-tenant"), "batch_unreg_2", 2),
+    ])
+    .expect("insert unregistered-tenant batch");
+
+    // 2. Batch write with no tenant attribute (unscoped/default span).
+    db_a.ingest_spans(vec![make_span(None, "batch_unscoped_1", 3)])
+        .expect("insert unscoped batch");
+
+    // 3. OTLP/HTTP `/v1/traces` ingest with no tenant attribute.
+    let http_a = spawn_server((*db_a).clone(), "127.0.0.1:0", 2).expect("spawn HTTP server");
+    let otlp_payload = br#"{"resourceSpans":[{"scopeSpans":[{"spans":[{"traceId":"00000000000000000000000000051501","spanId":"0000000000051501","name":"otlp_unscoped_1","startTimeUnixNano":"1760000000004000000","endTimeUnixNano":"1760000000004500000"}]}]}]}"#;
+    let code = post_http(&http_a.addr, "/v1/traces", otlp_payload);
+    assert_eq!(code, 200, "OTLP ingest must succeed under default config");
+
+    // All 4 spans (2 unregistered-tenant batch + 1 unscoped batch + 1 OTLP) MUST reach peer B!
+    wait_until(
+        Duration::from_secs(5),
+        "all 4 default-allowed spans replicate to EU peer",
+        || {
+            db_b.query("SELECT COUNT(*) FROM spans")
+                .ok()
+                .and_then(|r| r.rows.first().and_then(|row| row[0].as_i64()))
+                == Some(4)
+        },
+    );
+
+    let names: Vec<String> = db_b
+        .query("SELECT name FROM spans ORDER BY name")
+        .unwrap()
+        .rows
+        .into_iter()
+        .map(|r| r[0].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(
+        names,
+        vec![
+            "batch_unreg_1",
+            "batch_unreg_2",
+            "batch_unscoped_1",
+            "otlp_unscoped_1"
+        ]
+    );
+
+    let status = db_a.geo_replication_status().unwrap();
+    let eu_peer = status
+        .get("peers")
+        .and_then(|v| v.as_array())
+        .and_then(|arr| {
+            arr.iter()
+                .find(|p| p.get("peer_region").and_then(|r| r.as_str()) == Some("eu-west-1"))
+        })
+        .expect("eu-west-1 peer status");
+    assert_eq!(
+        eu_peer
+            .get("records_filtered_residency")
+            .and_then(|v| v.as_u64()),
+        Some(0)
+    );
+    assert!(
+        eu_peer
+            .get("records_shipped")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0)
+            >= 4
+    );
+
+    http_a.stop();
+    bg_a.stop();
+    bg_b.stop();
+    mesh_a.shutdown();
+    mesh_b.shutdown();
+}
+
+#[test]
+fn wan_geo_default_deny_surfaces_nonzero_rpo_lag_and_backfills_after_policy_registration() {
+    let dir = TempDirGuard::new("deny_lag_backfill");
+    let us = RegionId::new("us-east-1").unwrap();
+    let eu = RegionId::new("eu-west-1").unwrap();
+    let us_ckpt = dir.0.join("us_wan.twnc");
+    let us_out_log = dir.0.join("us_outbound");
+    let eu_ckpt = dir.0.join("eu_wan.twnc");
+    let eu_out_log = dir.0.join("eu_outbound");
+
+    let db_a = Arc::new(
+        TrajectDb::open(DbConfig::new(dir.0.join("us_db")).with_region_id("us-east-1")).unwrap(),
+    );
+    let db_b = Arc::new(
+        TrajectDb::open(DbConfig::new(dir.0.join("eu_db")).with_region_id("eu-west-1")).unwrap(),
+    );
+
+    let mesh_b = Arc::new(
+        WanReplicationMesh::start(
+            "127.0.0.1:0",
+            Arc::clone(&db_b),
+            Arc::new(GeoResidencyRegistry::new()),
+            WanStreamConfig::new(eu.clone())
+                .with_compression(WanCompression::Lz4)
+                .with_checkpoint(&eu_ckpt, None)
+                .with_outbound_log_dir(&eu_out_log),
+            WanAuthConfig::default(),
+        )
+        .unwrap(),
+    );
+    let eu_addr = mesh_b.local_addr().unwrap().to_string();
+
+    let start_mesh_a = |db: &Arc<TrajectDb>| {
+        let m = Arc::new(
+            WanReplicationMesh::start(
+                "127.0.0.1:0",
+                Arc::clone(db),
+                Arc::new(GeoResidencyRegistry::new()),
+                WanStreamConfig::new(us.clone())
+                    .with_compression(WanCompression::Lz4)
+                    .with_checkpoint(&us_ckpt, None)
+                    .with_outbound_log_dir(&us_out_log),
+                WanAuthConfig::default(),
+            )
+            .unwrap(),
+        );
+        m.add_peer(eu.clone(), eu_addr.clone(), WanAuthConfig::default())
+            .unwrap();
+        db.attach_wan_mesh(Arc::clone(&m)).unwrap();
+        m
+    };
+
+    let mesh_a = start_mesh_a(&db_a);
+    mesh_b
+        .add_peer(
+            us.clone(),
+            mesh_a.local_addr().unwrap().to_string(),
+            WanAuthConfig::default(),
+        )
+        .unwrap();
+    db_b.attach_wan_mesh(Arc::clone(&mesh_b)).unwrap();
+
+    // Ingest 3 spans for an unregistered tenant before enabling `geo_default_deny_unregistered = true`
+    // and before starting the background replicator.
+    db_a.ingest_spans(vec![
+        make_span(Some("late-policy-co"), "early_1", 1),
+        make_span(Some("late-policy-co"), "early_2", 2),
+        make_span(Some("late-policy-co"), "early_3", 3),
+    ])
+    .expect("insert early spans");
+
+    // Enable fail-closed default-deny on both nodes.
+    db_a.set_geo_default_deny_unregistered(true).unwrap();
+    db_b.set_geo_default_deny_unregistered(true).unwrap();
+
+    // Direct unregistered writes are now blocked fail-closed.
+    assert!(
+        db_a.ingest_spans(vec![make_span(Some("blocked-co"), "must_fail", 4)])
+            .is_err(),
+        "unregistered write must fail closed when geo_default_deny_unregistered = true"
+    );
+
+    // Scan peer `eu-west-1` while unregistered: records MUST be held durably, not shipped.
+    assert_eq!(
+        mesh_a.stream().enqueue_batches_for_peer(&eu, true).unwrap(),
+        0
+    );
+    assert_eq!(
+        db_b.query("SELECT COUNT(*) FROM spans").unwrap().rows[0][0].as_i64(),
+        Some(0),
+        "filtered unregistered tenant records must not reach peer"
+    );
+    let status_filtered = db_a.geo_replication_status().unwrap();
+    let max_lag_filtered = status_filtered
+        .get("max_rpo_lag_ms")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    assert!(
+        max_lag_filtered > 0,
+        "max_rpo_lag_ms must be > 0 while unregistered records are withheld, got {max_lag_filtered} (status={status_filtered:?})"
+    );
+    let eu_peer = status_filtered
+        .get("peers")
+        .and_then(|v| v.as_array())
+        .and_then(|arr| {
+            arr.iter()
+                .find(|p| p.get("peer_region").and_then(|r| r.as_str()) == Some("eu-west-1"))
+        })
+        .expect("eu peer");
+    assert!(
+        eu_peer
+            .get("records_filtered_residency")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0)
+            >= 3
+    );
+
+    // RESTART #1 (before policy registration): held-back records and nonzero lag MUST survive restart!
+    mesh_a.shutdown();
+    let mesh_a_restarted = start_mesh_a(&db_a);
+    let status_after_restart = db_a.geo_replication_status().unwrap();
+    assert!(
+        status_after_restart
+            .get("max_rpo_lag_ms")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0)
+            > 0,
+        "held-back unregistered lag must survive restart (status={status_after_restart:?})"
+    );
+
+    // Register residency policy allowing `late-policy-co` across US <-> EU.
+    let policy =
+        GeoResidencyPolicy::active_active("late-policy-co", us.clone(), vec![eu.clone()]).unwrap();
+    db_a.set_geo_residency_policy(policy.clone()).unwrap();
+    db_b.set_geo_residency_policy(policy).unwrap();
+
+    // Enqueue the replay batch on A (persisting its durable inflight range + batch_seq=1),
+    // then RESTART #2 BEFORE peer B receives or ACKs batch_seq=1!
+    let replayed_batches = mesh_a_restarted
+        .stream()
+        .enqueue_batches_for_peer(&eu, true)
+        .unwrap();
+    assert_eq!(replayed_batches, 1, "expected 1 replayed batch enqueued");
+    assert_eq!(
+        mesh_a_restarted
+            .stream()
+            .peek_pending_batch(&eu)
+            .unwrap()
+            .expect("pending replay batch")
+            .batch_seq,
+        1
+    );
+
+    mesh_a_restarted.shutdown();
+    let mesh_a_final = start_mesh_a(&db_a);
+    // Rebuilt inflight batch MUST retain batch_seq = 1 (zero peer sequence gap!).
+    let rebuilt = mesh_a_final
+        .stream()
+        .peek_pending_batch(&eu)
+        .unwrap()
+        .expect("replayed batch range must survive restart before peer ACK");
+    assert_eq!(rebuilt.batch_seq, 1);
+    assert_eq!(rebuilt.record_count, 3);
+
+    // Now start background replicator and verify Peer B receives all 3 earlier spans cleanly and lag returns to 0!
+    let mut bg_a = mesh_a_final
+        .spawn_background_replicator(Duration::from_millis(20))
+        .unwrap();
+    wait_until(
+        Duration::from_secs(5),
+        "earlier filtered records backfill to EU peer after restart & policy registration",
+        || {
+            db_b.query("SELECT COUNT(*) FROM spans WHERE project_id = 'late-policy-co'")
+                .ok()
+                .and_then(|r| r.rows.first().and_then(|row| row[0].as_i64()))
+                == Some(3)
+        },
+    );
+    wait_until(
+        Duration::from_secs(5),
+        "max_rpo_lag_ms returns to 0 after backfill completes",
+        || {
+            db_a.geo_replication_status()
+                .ok()
+                .and_then(|st| st.get("max_rpo_lag_ms").and_then(|v| v.as_u64()))
+                == Some(0)
+        },
+    );
+    let final_lag = mesh_a_final.lag_report_for(&eu).unwrap().unwrap();
+    assert_eq!(final_lag.high_water_acked_seq, 1);
+
+    bg_a.stop();
+    mesh_a_final.shutdown();
+    mesh_b.shutdown();
+}
+
+#[test]
+fn wan_geo_strict_policy_denied_span_never_replayed_after_policy_drop() {
+    let dir = TempDirGuard::new("strict_never_replay");
+    let us = RegionId::new("us-east-1").unwrap();
+    let eu = RegionId::new("eu-west-1").unwrap();
+
+    let db_a = Arc::new(
+        TrajectDb::open(DbConfig::new(dir.0.join("us_db")).with_region_id("us-east-1")).unwrap(),
+    );
+    let db_b = Arc::new(
+        TrajectDb::open(DbConfig::new(dir.0.join("eu_db")).with_region_id("eu-west-1")).unwrap(),
+    );
+
+    let strict =
+        GeoResidencyPolicy::strict_pinned("sovereign-bank", us.clone(), vec![us.clone()]).unwrap();
+    let global =
+        GeoResidencyPolicy::active_active("global-ok", us.clone(), vec![eu.clone()]).unwrap();
+    db_a.set_geo_residency_policy(strict.clone()).unwrap();
+    db_a.set_geo_residency_policy(global.clone()).unwrap();
+    db_b.set_geo_residency_policy(strict).unwrap();
+    db_b.set_geo_residency_policy(global).unwrap();
+
+    let mesh_a = Arc::new(
+        WanReplicationMesh::start(
+            "127.0.0.1:0",
+            Arc::clone(&db_a),
+            Arc::new(GeoResidencyRegistry::new()),
+            WanStreamConfig::new(us.clone()).with_compression(WanCompression::Lz4),
+            WanAuthConfig::default(),
+        )
+        .unwrap(),
+    );
+    let mesh_b = Arc::new(
+        WanReplicationMesh::start(
+            "127.0.0.1:0",
+            Arc::clone(&db_b),
+            Arc::new(GeoResidencyRegistry::new()),
+            WanStreamConfig::new(eu.clone()).with_compression(WanCompression::Lz4),
+            WanAuthConfig::default(),
+        )
+        .unwrap(),
+    );
+    mesh_a
+        .add_peer(
+            eu.clone(),
+            mesh_b.local_addr().unwrap().to_string(),
+            WanAuthConfig::default(),
+        )
+        .unwrap();
+    db_a.attach_wan_mesh(Arc::clone(&mesh_a)).unwrap();
+    db_b.attach_wan_mesh(Arc::clone(&mesh_b)).unwrap();
+
+    let mut bg_a = mesh_a
+        .spawn_background_replicator(Duration::from_millis(20))
+        .unwrap();
+
+    // Write 2 STRICT-pinned spans + 1 allowed control span.
+    db_a.ingest_spans(vec![
+        make_span(Some("sovereign-bank"), "strict_secret_1", 1),
+        make_span(Some("sovereign-bank"), "strict_secret_2", 2),
+        make_span(Some("global-ok"), "control_before_drop", 3),
+    ])
+    .unwrap();
+
+    wait_until(Duration::from_secs(5), "control span reaches EU", || {
+        db_b.query("SELECT COUNT(*) FROM spans WHERE project_id = 'global-ok'")
+            .ok()
+            .and_then(|r| r.rows.first().and_then(|row| row[0].as_i64()))
+            == Some(1)
+    });
+    assert_eq!(
+        db_b.query("SELECT COUNT(*) FROM spans WHERE project_id = 'sovereign-bank'")
+            .unwrap()
+            .rows[0][0]
+            .as_i64(),
+        Some(0),
+        "STRICT-pinned spans must not leave US"
+    );
+
+    // Drop the STRICT policy on both nodes (or replace with ActiveActive) and write a NEW span.
+    db_a.delete_geo_residency_policy("sovereign-bank").unwrap();
+    db_b.delete_geo_residency_policy("sovereign-bank").unwrap();
+    db_a.ingest_spans(vec![make_span(
+        Some("sovereign-bank"),
+        "post_drop_allowed",
+        4,
+    )])
+    .unwrap();
+
+    wait_until(
+        Duration::from_secs(5),
+        "post-drop span replicates to EU",
+        || {
+            db_b.query("SELECT COUNT(*) FROM spans WHERE name = 'post_drop_allowed'")
+                .ok()
+                .and_then(|r| r.rows.first().and_then(|row| row[0].as_i64()))
+                == Some(1)
+        },
+    );
+
+    // Earlier STRICT-denied spans MUST NEVER be replayed after policy drop!
+    let eu_names: Vec<String> = db_b
+        .query("SELECT name FROM spans WHERE project_id = 'sovereign-bank' ORDER BY name")
+        .unwrap()
+        .rows
+        .into_iter()
+        .map(|r| r[0].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(
+        eu_names,
+        vec!["post_drop_allowed"],
+        "STRICT policy-denied spans must NEVER replay after policy is dropped"
+    );
+
+    bg_a.stop();
+    mesh_a.shutdown();
+    mesh_b.shutdown();
+}
+
+fn ok_ack(batch_seq: u64, applied_records: u64) -> WanBatchAck {
+    WanBatchAck {
+        accepted: true,
+        duplicate: false,
+        batch_seq,
+        applied_records,
+        conflicts_resolved: 0,
+        violations_blocked: 0,
+        high_water_seq: batch_seq,
+        ack_timestamp_ns: now_unix_nanos(),
+        error: None,
+    }
+}
+
+fn decode_batch_records(wire_frame: &[u8]) -> Vec<WanWalRecord> {
+    let (_hdr, raw) = decode_wan_frame(wire_frame, None, false).expect("decode TWAN01 frame");
+    let text = std::str::from_utf8(&raw).expect("utf8 batch payload");
+    let val = json::parse(text).expect("parse batch json");
+    val.get("records")
+        .and_then(|v| v.as_array())
+        .expect("records array")
+        .iter()
+        .map(|item| WanWalRecord::from_json(item).expect("parse WanWalRecord"))
+        .collect()
+}
+
+/// Mirror of v1.12.0 (`fb0a000a`) `extract_canonical_span_tenant`.
+fn v112_extract_canonical_span_tenant(span: &Span) -> Result<String, String> {
+    let mut found = std::collections::BTreeSet::new();
+    for (k, val) in &span.attributes {
+        let is_std = k.eq_ignore_ascii_case("project_id")
+            || k.eq_ignore_ascii_case("tenant_id")
+            || k.eq_ignore_ascii_case("org_id")
+            || k.eq_ignore_ascii_case("workspace_id");
+        if !is_std {
+            continue;
+        }
+        match val {
+            JsonValue::Null => {}
+            JsonValue::String(s) if !s.trim().is_empty() => {
+                found.insert(s.trim().to_ascii_lowercase());
+            }
+            JsonValue::String(_) => {}
+            JsonValue::Int(i) => {
+                found.insert(i.to_string());
+            }
+            _ => return Err(format!("unsupported tenant attribute '{k}'")),
+        }
+    }
+    if found.len() > 1 {
+        return Err("conflicting standard tenant attributes".into());
+    }
+    let Some(canon) = found.into_iter().next() else {
+        return Err("missing required standard tenant scope attribute".into());
+    };
+    let scope = span.tenant_scope().trim().to_ascii_lowercase();
+    if scope.is_empty() || scope != canon {
+        return Err(format!("tenant_scope '{scope}' != '{canon}'"));
+    }
+    Ok(canon)
+}
+
+#[test]
+fn wan_geo_held_unregistered_does_not_force_resync_past_retention_cap() {
+    let dir = TempDirGuard::new("held_no_resync");
+    let us = RegionId::new("us-east-1").unwrap();
+    let eu = RegionId::new("eu-west-1").unwrap();
+
+    let db = Arc::new(
+        TrajectDb::open(DbConfig::new(dir.0.join("us_db")).with_region_id("us-east-1")).unwrap(),
+    );
+    let reg = Arc::new(GeoResidencyRegistry::new());
+    reg.upsert_policy(
+        GeoResidencyPolicy::active_active("reg-co", us.clone(), vec![eu.clone()]).unwrap(),
+    )
+    .unwrap();
+    reg.set_default_deny_unregistered(false).unwrap();
+
+    let stream = WanReplicationStream::new(
+        Arc::clone(&db),
+        Arc::clone(&reg),
+        WanStreamConfig::new(us.clone())
+            .with_checkpoint(dir.0.join("wan.twnc"), None)
+            .with_outbound_log_dir(dir.0.join("outbound"))
+            .with_max_retained_bytes(4096),
+    )
+    .unwrap();
+    stream.register_peer(eu.clone()).unwrap();
+
+    // Enqueue 1 unregistered span, then flip to default_deny_unregistered = true.
+    let unreg_span = make_span(Some("unreg-co"), "held_unreg_1", 1);
+    stream.enqueue_local_spans(&[unreg_span]).unwrap();
+    reg.set_default_deny_unregistered(true).unwrap();
+
+    // Hold `unreg-co` in the decoupled holdback store (no batch emitted).
+    assert_eq!(stream.enqueue_batches_for_peer(&eu, true).unwrap(), 0);
+    let rep0 = stream.lag_report(&eu).unwrap().unwrap();
+    assert_eq!(rep0.state, "streaming");
+    assert_eq!(rep0.records_held_unregistered, 1);
+    assert!(rep0.lag_ms > 0);
+    assert!(rep0.lag_bytes > 0);
+
+    // Stream ~20 KiB of registered `reg-co` traffic (> 5x max_retained_bytes=4096).
+    let mut reg_shipped = 0u64;
+    for i in 0..20u64 {
+        let mut s = make_span(Some("reg-co"), &format!("reg_{i}"), 10 + i);
+        s.attributes
+            .insert("payload".into(), JsonValue::String("x".repeat(1024)));
+        stream.enqueue_local_spans(&[s]).unwrap();
+        assert_eq!(stream.enqueue_batches_for_peer(&eu, true).unwrap(), 1);
+        let b = stream.peek_pending_batch(&eu).unwrap().expect("reg batch");
+        assert_eq!(b.record_count, 1);
+        stream
+            .ack_pending_batch(&eu, b.batch_seq, &ok_ack(b.batch_seq, b.record_count))
+            .unwrap();
+        reg_shipped += b.record_count;
+        let rep = stream.lag_report(&eu).unwrap().unwrap();
+        assert_eq!(
+            rep.state, "streaming",
+            "held unregistered record must never force needs_resync at iter {i}"
+        );
+    }
+    assert_eq!(reg_shipped, 20);
+
+    // Now register `unreg-co` and verify the held record backfills cleanly despite main log truncation!
+    reg.upsert_policy(GeoResidencyPolicy::active_active("unreg-co", us, vec![eu.clone()]).unwrap())
+        .unwrap();
+    assert_eq!(stream.enqueue_batches_for_peer(&eu, true).unwrap(), 1);
+    let backfill = stream
+        .peek_pending_batch(&eu)
+        .unwrap()
+        .expect("backfill batch for unreg-co");
+    let recs = decode_batch_records(&backfill.wire_frame);
+    assert_eq!(recs.len(), 1);
+    assert_eq!(recs[0].tenant_id, "unreg-co");
+    stream
+        .ack_pending_batch(
+            &eu,
+            backfill.batch_seq,
+            &ok_ack(backfill.batch_seq, backfill.record_count),
+        )
+        .unwrap();
+    let final_rep = stream.lag_report(&eu).unwrap().unwrap();
+    assert_eq!(final_rep.state, "streaming");
+    assert_eq!(final_rep.records_held_unregistered, 0);
+}
+
+#[test]
+fn wan_geo_tenantless_span_does_not_wedge_policy_enforcing_peer() {
+    let dir = TempDirGuard::new("tenantless_no_wedge");
+    let us = RegionId::new("us-east-1").unwrap();
+    let eu = RegionId::new("eu-west-1").unwrap();
+
+    // Node A has default config (no policies -> accepts tenantless spans).
+    // Node B ALREADY enforces a residency policy (rejects unscoped spans).
+    let db_a = Arc::new(
+        TrajectDb::open(DbConfig::new(dir.0.join("us_db")).with_region_id("us-east-1")).unwrap(),
+    );
+    let db_b = Arc::new(
+        TrajectDb::open(DbConfig::new(dir.0.join("eu_db")).with_region_id("eu-west-1")).unwrap(),
+    );
+    db_b.set_geo_residency_policy(
+        GeoResidencyPolicy::active_active("global-co", us.clone(), vec![eu.clone()]).unwrap(),
+    )
+    .unwrap();
+
+    let mesh_a = Arc::new(
+        WanReplicationMesh::start(
+            "127.0.0.1:0",
+            Arc::clone(&db_a),
+            Arc::new(GeoResidencyRegistry::new()),
+            WanStreamConfig::new(us.clone()).with_compression(WanCompression::Lz4),
+            WanAuthConfig::default(),
+        )
+        .unwrap(),
+    );
+    let mesh_b = Arc::new(
+        WanReplicationMesh::start(
+            "127.0.0.1:0",
+            Arc::clone(&db_b),
+            Arc::new(GeoResidencyRegistry::new()),
+            WanStreamConfig::new(eu.clone()).with_compression(WanCompression::Lz4),
+            WanAuthConfig::default(),
+        )
+        .unwrap(),
+    );
+    mesh_a
+        .add_peer(
+            eu.clone(),
+            mesh_b.local_addr().unwrap().to_string(),
+            WanAuthConfig::default(),
+        )
+        .unwrap();
+    db_a.attach_wan_mesh(Arc::clone(&mesh_a)).unwrap();
+    db_b.attach_wan_mesh(Arc::clone(&mesh_b)).unwrap();
+
+    let mut bg_a = mesh_a
+        .spawn_background_replicator(Duration::from_millis(20))
+        .unwrap();
+
+    // Ingest a tenantless span followed by a properly tagged span on Node A.
+    db_a.ingest_spans(vec![
+        make_span(None, "unscoped_probe", 1),
+        make_span(Some("global-co"), "tagged_after_unscoped", 2),
+    ])
+    .unwrap();
+
+    // The tagged span MUST arrive on Node B (proving the tenantless span did NOT wedge the stream!),
+    // while the unscoped span is blocked on Node B.
+    wait_until(
+        Duration::from_secs(5),
+        "tagged span reaches policy-enforcing EU peer without head-of-line wedge",
+        || {
+            db_b.query("SELECT COUNT(*) FROM spans WHERE name = 'tagged_after_unscoped'")
+                .ok()
+                .and_then(|r| r.rows.first().and_then(|row| row[0].as_i64()))
+                == Some(1)
+        },
+    );
+    assert_eq!(
+        db_b.query("SELECT COUNT(*) FROM spans WHERE name = 'unscoped_probe'")
+            .unwrap()
+            .rows[0][0]
+            .as_i64(),
+        Some(0),
+        "policy-enforcing peer must reject unscoped span"
+    );
+
+    bg_a.stop();
+    mesh_a.shutdown();
+    mesh_b.shutdown();
+}
+
+#[test]
+fn wan_geo_custom_oidc_tenant_column_enforces_strict_residency() {
+    let dir = TempDirGuard::new("oidc_strict");
+    let us = RegionId::new("us-east-1").unwrap();
+    let eu = RegionId::new("eu-west-1").unwrap();
+
+    let mut cfg_a = DbConfig::new(dir.0.join("us_db")).with_region_id("us-east-1");
+    cfg_a.oidc_config = Some(OidcConfig {
+        issuer: "https://idp.example.com".into(),
+        audience: "trajectdb".into(),
+        allowed_algs: vec!["HS256".into()],
+        clock_skew_secs: 60,
+        jwks: Vec::new(),
+        hs256_secret: Some("test-hs256-secret-32-bytes-minimum!".into()),
+        role_claim: "role".into(),
+        tenant_claim: "tenant_id".into(),
+        tenant_rls_column: "customer_org".into(),
+        default_role: "reader".into(),
+        admin_roles: Vec::new(),
+        write_roles: Vec::new(),
+        jwks_uri: None,
+    });
+    let db_a = Arc::new(TrajectDb::open(cfg_a).unwrap());
+    let db_b = Arc::new(
+        TrajectDb::open(DbConfig::new(dir.0.join("eu_db")).with_region_id("eu-west-1")).unwrap(),
+    );
+
+    // Pin `eu-vault` strictly to US while keeping `geo_default_deny_unregistered = false`.
+    db_a.set_geo_residency_policy(
+        GeoResidencyPolicy::strict_pinned("eu-vault", us.clone(), vec![us.clone()]).unwrap(),
+    )
+    .unwrap();
+
+    let mesh_a = Arc::new(
+        WanReplicationMesh::start(
+            "127.0.0.1:0",
+            Arc::clone(&db_a),
+            Arc::new(GeoResidencyRegistry::new()),
+            WanStreamConfig::new(us.clone()).with_compression(WanCompression::Lz4),
+            WanAuthConfig::default(),
+        )
+        .unwrap(),
+    );
+    let mesh_b = Arc::new(
+        WanReplicationMesh::start(
+            "127.0.0.1:0",
+            Arc::clone(&db_b),
+            Arc::new(GeoResidencyRegistry::new()),
+            WanStreamConfig::new(eu.clone()).with_compression(WanCompression::Lz4),
+            WanAuthConfig::default(),
+        )
+        .unwrap(),
+    );
+    mesh_a
+        .add_peer(
+            eu.clone(),
+            mesh_b.local_addr().unwrap().to_string(),
+            WanAuthConfig::default(),
+        )
+        .unwrap();
+    db_a.attach_wan_mesh(Arc::clone(&mesh_a)).unwrap();
+    db_b.attach_wan_mesh(Arc::clone(&mesh_b)).unwrap();
+
+    let mut bg_a = mesh_a
+        .spawn_background_replicator(Duration::from_millis(20))
+        .unwrap();
+
+    // 1. Smuggling attempt: unregistered `project_id` + STRICT tenant in custom OIDC column.
+    let mut smuggled = make_span(Some("unregistered-decoy"), "smuggled_oidc_strict", 1);
+    smuggled
+        .attributes
+        .insert("customer_org".into(), JsonValue::String("eu-vault".into()));
+
+    // 2. Custom-OIDC-column-only STRICT span.
+    let mut oidc_only = make_span(None, "oidc_only_strict", 2);
+    oidc_only
+        .attributes
+        .insert("customer_org".into(), JsonValue::String("eu-vault".into()));
+
+    // 3. Control span (unregistered tenant with no STRICT OIDC column -> allowed under default-allow).
+    let control = make_span(Some("open-control"), "open_control_span", 3);
+
+    db_a.ingest_spans(vec![smuggled, oidc_only, control])
+        .unwrap();
+
+    wait_until(
+        Duration::from_secs(5),
+        "control span replicates to EU",
+        || {
+            db_b.query("SELECT COUNT(*) FROM spans WHERE name = 'open_control_span'")
+                .ok()
+                .and_then(|r| r.rows.first().and_then(|row| row[0].as_i64()))
+                == Some(1)
+        },
+    );
+
+    // NEITHER the smuggled span NOR the custom-OIDC-column STRICT span may ever reach EU!
+    assert_eq!(
+        db_b.query("SELECT COUNT(*) FROM spans").unwrap().rows[0][0].as_i64(),
+        Some(1),
+        "only open_control_span may reach EU; custom OIDC STRICT spans must never leak"
+    );
+
+    bg_a.stop();
+    mesh_a.shutdown();
+    mesh_b.shutdown();
+}
+
+fn encode_batch_records(records: &[WanWalRecord]) -> Vec<u8> {
+    let mut root = BTreeMap::new();
+    root.insert(
+        "records".into(),
+        JsonValue::Array(records.iter().map(|r| r.to_json()).collect()),
+    );
+    JsonValue::Object(root).to_canonical_string().into_bytes()
+}
+
+#[test]
+fn wan_geo_default_oidc_replicates_ordinary_spans_with_user_id_ne_project_id() {
+    let dir = TempDirGuard::new("default_oidc_user_ne_proj");
+    let us = RegionId::new("us-east-1").unwrap();
+    let eu = RegionId::new("eu-west-1").unwrap();
+
+    // Default OIDC config uses `tenant_rls_column = "user_id"`. Ordinary spans commonly have
+    // `user_id != project_id` and MUST replicate cleanly (never treated as a tenant conflict!).
+    let default_oidc = OidcConfig {
+        issuer: "https://idp.example.com".into(),
+        audience: "trajectdb".into(),
+        allowed_algs: vec!["HS256".into()],
+        clock_skew_secs: 60,
+        jwks: Vec::new(),
+        hs256_secret: Some("test-hs256-secret-32-bytes-minimum!".into()),
+        role_claim: "role".into(),
+        tenant_claim: "tenant_id".into(),
+        tenant_rls_column: "user_id".into(),
+        default_role: "reader".into(),
+        admin_roles: Vec::new(),
+        write_roles: Vec::new(),
+        jwks_uri: None,
+    };
+
+    let mut cfg_a = DbConfig::new(dir.0.join("us_db")).with_region_id("us-east-1");
+    cfg_a.oidc_config = Some(default_oidc.clone());
+    let mut cfg_b = DbConfig::new(dir.0.join("eu_db")).with_region_id("eu-west-1");
+    cfg_b.oidc_config = Some(default_oidc);
+
+    let db_a = Arc::new(TrajectDb::open(cfg_a).unwrap());
+    let db_b = Arc::new(TrajectDb::open(cfg_b).unwrap());
+
+    let mesh_a = Arc::new(
+        WanReplicationMesh::start(
+            "127.0.0.1:0",
+            Arc::clone(&db_a),
+            Arc::new(GeoResidencyRegistry::new()),
+            WanStreamConfig::new(us.clone()).with_compression(WanCompression::Lz4),
+            WanAuthConfig::default(),
+        )
+        .unwrap(),
+    );
+    let mesh_b = Arc::new(
+        WanReplicationMesh::start(
+            "127.0.0.1:0",
+            Arc::clone(&db_b),
+            Arc::new(GeoResidencyRegistry::new()),
+            WanStreamConfig::new(eu.clone()).with_compression(WanCompression::Lz4),
+            WanAuthConfig::default(),
+        )
+        .unwrap(),
+    );
+    mesh_a
+        .add_peer(
+            eu.clone(),
+            mesh_b.local_addr().unwrap().to_string(),
+            WanAuthConfig::default(),
+        )
+        .unwrap();
+    db_a.attach_wan_mesh(Arc::clone(&mesh_a)).unwrap();
+    db_b.attach_wan_mesh(Arc::clone(&mesh_b)).unwrap();
+
+    let mut bg_a = mesh_a
+        .spawn_background_replicator(Duration::from_millis(20))
+        .unwrap();
+
+    // Ordinary spans where `user_id != project_id`.
+    let mut sp1 = make_span(Some("acme-proj"), "oidc_ordinary_1", 1);
+    sp1.user_id = "alice".into();
+    let mut sp2 = make_span(Some("acme-proj"), "oidc_ordinary_2", 2);
+    sp2.user_id = "bob".into();
+    db_a.ingest_spans(vec![sp1, sp2]).unwrap();
+
+    wait_until(
+        Duration::from_secs(5),
+        "ordinary spans with user_id != project_id replicate under default OIDC config",
+        || {
+            db_b.query("SELECT COUNT(*) FROM spans WHERE project_id = 'acme-proj'")
+                .ok()
+                .and_then(|r| r.rows.first().and_then(|row| row[0].as_i64()))
+                == Some(2)
+        },
+    );
+
+    let st_ok = db_a.geo_replication_status().unwrap();
+    assert_eq!(
+        st_ok
+            .get("enqueue_dropped_records")
+            .and_then(|v| v.as_u64()),
+        Some(0),
+        "ordinary spans must not be dropped at enqueue"
+    );
+
+    // Conflicting built-in tenant attributes MUST still be dropped AND counted in
+    // `enqueue_dropped_records` (never silently dropped with zero accounting!).
+    let mut bad_span = make_span(Some("proj-a"), "conflicting_std_tenants", 3);
+    bad_span
+        .attributes
+        .insert("tenant_id".into(), JsonValue::String("proj-b".into()));
+    db_a.ingest_spans(vec![bad_span]).unwrap();
+
+    let st_after_bad = db_a.geo_replication_status().unwrap();
+    assert!(
+        st_after_bad
+            .get("enqueue_dropped_records")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0)
+            >= 1,
+        "dropped span must increment enqueue_dropped_records (status={st_after_bad:?})"
+    );
+
+    bg_a.stop();
+    mesh_a.shutdown();
+    mesh_b.shutdown();
+}
+
+#[test]
+fn wan_geo_receiver_quarantines_mismatched_record_and_applies_valid_records_in_mixed_batch() {
+    let dir = TempDirGuard::new("receiver_quarantine_mixed");
+    let us = RegionId::new("us-east-1").unwrap();
+    let eu = RegionId::new("eu-west-1").unwrap();
+
+    let reg = Arc::new(GeoResidencyRegistry::new());
+    reg.upsert_policy(
+        GeoResidencyPolicy::strict_pinned("eu-bank", eu.clone(), vec![eu.clone()]).unwrap(),
+    )
+    .unwrap();
+    reg.upsert_policy(
+        GeoResidencyPolicy::active_active("global-saas", us.clone(), vec![eu.clone()]).unwrap(),
+    )
+    .unwrap();
+
+    let us_db = Arc::new(
+        TrajectDb::open(DbConfig::new(dir.0.join("us_db")).with_region_id("us-east-1")).unwrap(),
+    );
+    let us_stream = WanReplicationStream::new(
+        Arc::clone(&us_db),
+        Arc::clone(&reg),
+        WanStreamConfig::new(us.clone()),
+    )
+    .unwrap();
+
+    let now_ns = now_unix_nanos();
+    let valid_1 = WanWalRecord {
+        lsn: 1,
+        tenant_id: "global-saas".into(),
+        stamp: LwwStamp {
+            hlc_ts_ns: now_ns,
+            hlc_logical: 0,
+            region_id: eu.clone(),
+            lsn: 1,
+            is_deleted: false,
+        },
+        vector_clock: RegionVectorClock::new(),
+        op: WanRecordOp::SpanUpsert {
+            span: Box::new(make_span(Some("global-saas"), "valid_before_bad", 1)),
+        },
+    };
+    // Forged/mismatched record: WAL record claims `global-saas`, span carries `eu-bank`.
+    let bad_mismatch = WanWalRecord {
+        lsn: 2,
+        tenant_id: "global-saas".into(),
+        stamp: LwwStamp {
+            hlc_ts_ns: now_ns,
+            hlc_logical: 1,
+            region_id: eu.clone(),
+            lsn: 2,
+            is_deleted: false,
+        },
+        vector_clock: RegionVectorClock::new(),
+        op: WanRecordOp::SpanUpsert {
+            span: Box::new(make_span(Some("eu-bank"), "forged_mismatch", 2)),
+        },
+    };
+    let valid_2 = WanWalRecord {
+        lsn: 3,
+        tenant_id: "global-saas".into(),
+        stamp: LwwStamp {
+            hlc_ts_ns: now_ns,
+            hlc_logical: 2,
+            region_id: eu.clone(),
+            lsn: 3,
+            is_deleted: false,
+        },
+        vector_clock: RegionVectorClock::new(),
+        op: WanRecordOp::SpanUpsert {
+            span: Box::new(make_span(Some("global-saas"), "valid_after_bad", 3)),
+        },
+    };
+
+    let meta1 = WanFrameMeta {
+        msg_type: WanFrameType::WalBatch,
+        source_region: eu.clone(),
+        target_region: us.clone(),
+        batch_seq: 1,
+        min_lsn: 1,
+        max_lsn: 3,
+        timestamp_ns: now_ns,
+    };
+    let (wire1, _, _) = encode_wan_frame(
+        &meta1,
+        &encode_batch_records(&[valid_1, bad_mismatch, valid_2]),
+        WanCompression::None,
+        None,
+    )
+    .unwrap();
+
+    // Mixed batch MUST quarantine `bad_mismatch`, apply BOTH valid records, and ACK batch_seq = 1!
+    let ack1 = us_stream
+        .apply_incoming_frame(&wire1, true)
+        .expect("mixed batch with one mismatched record must quarantine per record and ACK");
+    assert!(ack1.accepted);
+    assert_eq!(ack1.applied_records, 2);
+    assert!(ack1.violations_blocked >= 1);
+    assert_eq!(ack1.high_water_seq, 1);
+
+    let names1: Vec<String> = us_db
+        .query("SELECT name FROM spans ORDER BY name")
+        .unwrap()
+        .rows
+        .into_iter()
+        .map(|r| r[0].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(names1, vec!["valid_after_bad", "valid_before_bad"]);
+
+    // Subsequent batch_seq = 2 MUST apply and advance cleanly (proving stream did not wedge!).
+    let valid_3 = WanWalRecord {
+        lsn: 4,
+        tenant_id: "global-saas".into(),
+        stamp: LwwStamp {
+            hlc_ts_ns: now_ns + 1_000,
+            hlc_logical: 0,
+            region_id: eu.clone(),
+            lsn: 4,
+            is_deleted: false,
+        },
+        vector_clock: RegionVectorClock::new(),
+        op: WanRecordOp::SpanUpsert {
+            span: Box::new(make_span(Some("global-saas"), "valid_next_batch", 4)),
+        },
+    };
+    let meta2 = WanFrameMeta {
+        msg_type: WanFrameType::WalBatch,
+        source_region: eu,
+        target_region: us,
+        batch_seq: 2,
+        min_lsn: 4,
+        max_lsn: 4,
+        timestamp_ns: now_ns + 1_000,
+    };
+    let (wire2, _, _) = encode_wan_frame(
+        &meta2,
+        &encode_batch_records(&[valid_3]),
+        WanCompression::None,
+        None,
+    )
+    .unwrap();
+    let ack2 = us_stream.apply_incoming_frame(&wire2, true).unwrap();
+    assert!(ack2.accepted);
+    assert_eq!(ack2.applied_records, 1);
+    assert_eq!(ack2.high_water_seq, 2);
+    assert_eq!(
+        us_db
+            .query("SELECT COUNT(*) FROM spans WHERE name = 'valid_next_batch'")
+            .unwrap()
+            .rows[0][0]
+            .as_i64(),
+        Some(1)
+    );
+}
+
+#[test]
+fn wan_geo_unregistered_tenant_holdback_does_not_block_registered_tenant_replication() {
+    let dir = TempDirGuard::new("per_tenant_holdback");
+    let us = RegionId::new("us-east-1").unwrap();
+    let eu = RegionId::new("eu-west-1").unwrap();
+
+    let db_a = Arc::new(
+        TrajectDb::open(DbConfig::new(dir.0.join("us_db")).with_region_id("us-east-1")).unwrap(),
+    );
+    let db_b = Arc::new(
+        TrajectDb::open(DbConfig::new(dir.0.join("eu_db")).with_region_id("eu-west-1")).unwrap(),
+    );
+
+    let reg_policy =
+        GeoResidencyPolicy::active_active("reg-fast", us.clone(), vec![eu.clone()]).unwrap();
+    db_a.set_geo_residency_policy(reg_policy.clone()).unwrap();
+    db_b.set_geo_residency_policy(reg_policy).unwrap();
+
+    let mesh_a = Arc::new(
+        WanReplicationMesh::start(
+            "127.0.0.1:0",
+            Arc::clone(&db_a),
+            Arc::new(GeoResidencyRegistry::new()),
+            WanStreamConfig::new(us.clone())
+                .with_compression(WanCompression::Lz4)
+                .with_checkpoint(dir.0.join("us_wan.twnc"), None)
+                .with_outbound_log_dir(dir.0.join("us_outbound")),
+            WanAuthConfig::default(),
+        )
+        .unwrap(),
+    );
+    let mesh_b = Arc::new(
+        WanReplicationMesh::start(
+            "127.0.0.1:0",
+            Arc::clone(&db_b),
+            Arc::new(GeoResidencyRegistry::new()),
+            WanStreamConfig::new(eu.clone())
+                .with_compression(WanCompression::Lz4)
+                .with_checkpoint(dir.0.join("eu_wan.twnc"), None)
+                .with_outbound_log_dir(dir.0.join("eu_outbound")),
+            WanAuthConfig::default(),
+        )
+        .unwrap(),
+    );
+    mesh_a
+        .add_peer(
+            eu.clone(),
+            mesh_b.local_addr().unwrap().to_string(),
+            WanAuthConfig::default(),
+        )
+        .unwrap();
+    db_a.attach_wan_mesh(Arc::clone(&mesh_a)).unwrap();
+    db_b.attach_wan_mesh(Arc::clone(&mesh_b)).unwrap();
+
+    // 1. Ingest 2 spans for unregistered tenant `unreg-hold` BEFORE enabling default-deny.
+    db_a.ingest_spans(vec![
+        make_span(Some("unreg-hold"), "unreg_1", 1),
+        make_span(Some("unreg-hold"), "unreg_2", 2),
+    ])
+    .unwrap();
+
+    // 2. Enable default-deny on both nodes, then write spans for registered tenant `reg-fast`!
+    db_a.set_geo_default_deny_unregistered(true).unwrap();
+    db_b.set_geo_default_deny_unregistered(true).unwrap();
+    db_a.ingest_spans(vec![
+        make_span(Some("reg-fast"), "reg_1", 3),
+        make_span(Some("reg-fast"), "reg_2", 4),
+    ])
+    .unwrap();
+
+    let mut bg_a = mesh_a
+        .spawn_background_replicator(Duration::from_millis(20))
+        .unwrap();
+
+    // 3. Registered tenant `reg-fast` MUST replicate immediately without being blocked behind `unreg-hold`!
+    wait_until(
+        Duration::from_secs(5),
+        "registered tenant replicates while unregistered tenant is held back",
+        || {
+            db_b.query("SELECT COUNT(*) FROM spans WHERE project_id = 'reg-fast'")
+                .ok()
+                .and_then(|r| r.rows.first().and_then(|row| row[0].as_i64()))
+                == Some(2)
+        },
+    );
+    assert_eq!(
+        db_b.query("SELECT COUNT(*) FROM spans WHERE project_id = 'unreg-hold'")
+            .unwrap()
+            .rows[0][0]
+            .as_i64(),
+        Some(0),
+        "unregistered tenant must stay held back while policy is absent"
+    );
+    assert!(
+        db_a.geo_replication_status()
+            .unwrap()
+            .get("max_rpo_lag_ms")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0)
+            > 0,
+        "max_rpo_lag_ms must remain > 0 while unreg-hold is still withheld"
+    );
+
+    // 4. Write ANOTHER registered tenant span while `unreg-hold` is still unregistered -> STILL ships!
+    db_a.ingest_spans(vec![make_span(Some("reg-fast"), "reg_3", 5)])
+        .unwrap();
+    wait_until(
+        Duration::from_secs(5),
+        "subsequent registered tenant span also replicates continuously",
+        || {
+            db_b.query("SELECT COUNT(*) FROM spans WHERE project_id = 'reg-fast'")
+                .ok()
+                .and_then(|r| r.rows.first().and_then(|row| row[0].as_i64()))
+                == Some(3)
+        },
+    );
+
+    // 5. Register policy for `unreg-hold` on receiver first so the live background replicator
+    //    never races ahead of receiver authorization -> held records backfill cleanly and lag clears to 0!
+    let unreg_policy =
+        GeoResidencyPolicy::active_active("unreg-hold", us, vec![eu]).unwrap();
+    db_b.set_geo_residency_policy(unreg_policy.clone()).unwrap();
+    db_a.set_geo_residency_policy(unreg_policy).unwrap();
+
+    wait_until(
+        Duration::from_secs(5),
+        "unregistered tenant records backfill cleanly after policy registration",
+        || {
+            db_b.query("SELECT COUNT(*) FROM spans WHERE project_id = 'unreg-hold'")
+                .ok()
+                .and_then(|r| r.rows.first().and_then(|row| row[0].as_i64()))
+                == Some(2)
+        },
+    );
+    wait_until(
+        Duration::from_secs(5),
+        "max_rpo_lag_ms returns to 0 after per-tenant backfill completes",
+        || {
+            db_a.geo_replication_status()
+                .ok()
+                .and_then(|st| st.get("max_rpo_lag_ms").and_then(|v| v.as_u64()))
+                == Some(0)
+        },
+    );
+
+    bg_a.stop();
+    mesh_a.shutdown();
+    mesh_b.shutdown();
+}
+
+#[test]
+fn wan_geo_custom_oidc_column_cannot_override_strict_project_id_sender_or_receiver() {
+    let dir = TempDirGuard::new("oidc_strict_no_override");
+    let us = RegionId::new("us-east-1").unwrap();
+    let eu = RegionId::new("eu-west-1").unwrap();
+
+    let oidc_cfg = OidcConfig {
+        issuer: "https://idp.example.com".into(),
+        audience: "trajectdb".into(),
+        allowed_algs: vec!["RS256".into()],
+        clock_skew_secs: 60,
+        jwks: Vec::new(),
+        hs256_secret: None,
+        role_claim: "role".into(),
+        tenant_claim: "tenant_id".into(),
+        tenant_rls_column: "customer_org".into(),
+        default_role: "reader".into(),
+        admin_roles: Vec::new(),
+        write_roles: Vec::new(),
+        jwks_uri: Some("https://idp.example.com/.well-known/jwks.json".into()),
+    };
+
+    // (a) Sender half: US has customer_org OIDC column, strict_pinned('eu-vault', US, [US]), default_deny=false.
+    let mut cfg_a = DbConfig::new(dir.0.join("us_db")).with_region_id("us-east-1");
+    cfg_a.oidc_config = Some(oidc_cfg.clone());
+    let db_a = Arc::new(TrajectDb::open(cfg_a).unwrap());
+    let db_b = Arc::new(
+        TrajectDb::open(DbConfig::new(dir.0.join("eu_db")).with_region_id("eu-west-1")).unwrap(),
+    );
+    db_a.set_geo_residency_policy(
+        GeoResidencyPolicy::strict_pinned("eu-vault", us.clone(), vec![us.clone()]).unwrap(),
+    )
+    .unwrap();
+
+    let mesh_a = Arc::new(
+        WanReplicationMesh::start(
+            "127.0.0.1:0",
+            Arc::clone(&db_a),
+            Arc::new(GeoResidencyRegistry::new()),
+            WanStreamConfig::new(us.clone()).with_compression(WanCompression::Lz4),
+            WanAuthConfig::default(),
+        )
+        .unwrap(),
+    );
+    let mesh_b = Arc::new(
+        WanReplicationMesh::start(
+            "127.0.0.1:0",
+            Arc::clone(&db_b),
+            Arc::new(GeoResidencyRegistry::new()),
+            WanStreamConfig::new(eu.clone()).with_compression(WanCompression::Lz4),
+            WanAuthConfig::default(),
+        )
+        .unwrap(),
+    );
+    mesh_a
+        .add_peer(
+            eu.clone(),
+            mesh_b.local_addr().unwrap().to_string(),
+            WanAuthConfig::default(),
+        )
+        .unwrap();
+    db_a.attach_wan_mesh(Arc::clone(&mesh_a)).unwrap();
+    db_b.attach_wan_mesh(Arc::clone(&mesh_b)).unwrap();
+
+    let mut bg_a = mesh_a
+        .spawn_background_replicator(Duration::from_millis(20))
+        .unwrap();
+
+    let mut pinned = make_span(Some("eu-vault"), "pinned_with_custom_col", 1);
+    pinned
+        .attributes
+        .insert("customer_org".into(), JsonValue::String("open-co".into()));
+    let control = make_span(Some("open-control"), "control_ok", 2);
+    db_a.ingest_spans(vec![pinned.clone(), control]).unwrap();
+
+    wait_until(
+        Duration::from_secs(5),
+        "control span reaches EU",
+        || {
+            db_b.query("SELECT COUNT(*) FROM spans WHERE name = 'control_ok'")
+                .ok()
+                .and_then(|r| r.rows.first().and_then(|row| row[0].as_i64()))
+                == Some(1)
+        },
+    );
+    assert_eq!(
+        db_b.query("SELECT COUNT(*) FROM spans WHERE project_id = 'eu-vault'")
+            .unwrap()
+            .rows[0][0]
+            .as_i64(),
+        Some(0),
+        "STRICT-pinned project_id=eu-vault must NEVER leave its region when customer_org=open-co"
+    );
+    bg_a.stop();
+    mesh_a.shutdown();
+    mesh_b.shutdown();
+
+    // (b) Receiver half: EU stream has customer_org OIDC column and strict_pinned('eu-vault', US, [US]).
+    let mut cfg_rx = DbConfig::new(dir.0.join("eu_rx_db")).with_region_id("eu-west-1");
+    cfg_rx.oidc_config = Some(oidc_cfg);
+    let rx_db = Arc::new(TrajectDb::open(cfg_rx).unwrap());
+    let rx_reg = Arc::new(GeoResidencyRegistry::new());
+    rx_reg
+        .upsert_policy(GeoResidencyPolicy::strict_pinned("eu-vault", us.clone(), vec![us.clone()]).unwrap())
+        .unwrap();
+    let rx_stream = WanReplicationStream::new(
+        Arc::clone(&rx_db),
+        rx_reg,
+        WanStreamConfig::new(eu.clone()),
+    )
+    .unwrap();
+
+    let now_ns = now_unix_nanos();
+    let forged = WanWalRecord {
+        lsn: 1,
+        tenant_id: "open-co".into(),
+        stamp: LwwStamp {
+            hlc_ts_ns: now_ns,
+            hlc_logical: 0,
+            region_id: us.clone(),
+            lsn: 1,
+            is_deleted: false,
+        },
+        vector_clock: RegionVectorClock::new(),
+        op: WanRecordOp::SpanUpsert {
+            span: Box::new(pinned),
+        },
+    };
+    let meta = WanFrameMeta {
+        msg_type: WanFrameType::WalBatch,
+        source_region: us,
+        target_region: eu,
+        batch_seq: 1,
+        min_lsn: 1,
+        max_lsn: 1,
+        timestamp_ns: now_ns,
+    };
+    let (wire, _, _) = encode_wan_frame(
+        &meta,
+        &encode_batch_records(&[forged]),
+        WanCompression::None,
+        None,
+    )
+    .unwrap();
+    let _ = rx_stream.apply_incoming_frame(&wire, true);
+    assert_eq!(
+        rx_db
+            .query("SELECT COUNT(*) FROM spans WHERE project_id = 'eu-vault'")
+            .unwrap()
+            .rows[0][0]
+            .as_i64(),
+        Some(0),
+        "receiver must never store a STRICT-pinned eu-vault span claiming tenant_id=open-co"
+    );
+}
+
+#[test]
+fn wan_geo_twnc01_cursor_rolls_back_cleanly_to_v112() {
+    let dir = TempDirGuard::new("twnc01_rollback_v112");
+    let us = RegionId::new("us-east-1").unwrap();
+    let eu = RegionId::new("eu-west-1").unwrap();
+    let ckpt = dir.0.join("wan.twnc");
+    let log_dir = dir.0.join("outbound");
+
+    let db = Arc::new(
+        TrajectDb::open(DbConfig::new(dir.0.join("us_db")).with_region_id("us-east-1")).unwrap(),
+    );
+    let reg = Arc::new(GeoResidencyRegistry::new());
+    reg.upsert_policy(
+        GeoResidencyPolicy::active_active("reg-co", us.clone(), vec![eu.clone()]).unwrap(),
+    )
+    .unwrap();
+    reg.set_default_deny_unregistered(false).unwrap();
+
+    {
+        let stream = WanReplicationStream::new(
+            Arc::clone(&db),
+            Arc::clone(&reg),
+            WanStreamConfig::new(us.clone())
+                .with_checkpoint(&ckpt, None)
+                .with_outbound_log_dir(&log_dir),
+        )
+        .unwrap();
+        stream.register_peer(eu.clone()).unwrap();
+
+        // 3 unregistered spans, then deny=true, then 5 registered spans shipped and acked.
+        stream
+            .enqueue_local_spans(&[
+                make_span(Some("unreg-co"), "h1", 1),
+                make_span(Some("unreg-co"), "h2", 2),
+                make_span(Some("unreg-co"), "h3", 3),
+            ])
+            .unwrap();
+        reg.set_default_deny_unregistered(true).unwrap();
+        assert_eq!(stream.enqueue_batches_for_peer(&eu, true).unwrap(), 0);
+
+        for i in 0..5u64 {
+            stream
+                .enqueue_local_spans(&[make_span(Some("reg-co"), &format!("r{i}"), 10 + i)])
+                .unwrap();
+            assert_eq!(stream.enqueue_batches_for_peer(&eu, true).unwrap(), 1);
+            let b = stream.peek_pending_batch(&eu).unwrap().unwrap();
+            stream
+                .ack_pending_batch(&eu, b.batch_seq, &ok_ack(b.batch_seq, b.record_count))
+                .unwrap();
+        }
+
+        // Register unreg-co policy and enqueue so the replay batch is in flight.
+        reg.upsert_policy(
+            GeoResidencyPolicy::active_active("unreg-co", us.clone(), vec![eu.clone()]).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(stream.enqueue_batches_for_peer(&eu, true).unwrap(), 1);
+    }
+
+    // v1.12.0 fixture: decode TWNC01 cursor strictly under fb0a000a schema & restore_inflight rules.
+    let store = WanCheckpointStore::open(&ckpt, None).unwrap();
+    let cursor = store.outbound_cursor(&eu).expect("outbound cursor present");
+    let raw_json = cursor.to_json();
+    assert!(
+        raw_json.get("held_unregistered_seqs").is_none(),
+        "TWNC01 must not emit v2 held_unregistered_seqs field"
+    );
+    let mut log = WanOutboundLog::open_dir(&log_dir, None, 1, 0).unwrap();
+    let (first, next) = (log.first_seq(), log.next_seq());
+    let resume = cursor.acked_seq + 1;
+    assert!(
+        resume >= first && resume <= next,
+        "v1.12.0 resume {resume} must fall in log {first}..{next}"
+    );
+    let mut expected = resume;
+    let mut delivered = Vec::new();
+    for b in &cursor.inflight {
+        assert_eq!(
+            b.start_seq, expected,
+            "v1.12.0 restore_inflight requires contiguous start_seq == expected"
+        );
+        assert!(b.end_seq >= b.start_seq && b.end_seq < next);
+        let count = (b.end_seq - b.start_seq + 1) as usize;
+        let entries = log.read_from(b.start_seq, count).unwrap();
+        assert_eq!(entries.len(), count);
+        delivered.extend(entries);
+        expected = b.end_seq + 1;
+    }
+    assert_eq!(delivered.len(), 3, "v1.12.0 must still deliver all 3 held records");
+    assert!(delivered.iter().all(|e| e.record.tenant_id == "unreg-co"));
+}
+
+#[test]
+fn wan_geo_held_store_is_bounded_reopens_cleanly_and_ticks_in_o1() {
+    let dir = TempDirGuard::new("held_bounded_o1");
+    let us = RegionId::new("us-east-1").unwrap();
+    let eu = RegionId::new("eu-west-1").unwrap();
+    let ckpt = dir.0.join("wan.twnc");
+    let log_dir = dir.0.join("outbound");
+
+    let db = Arc::new(
+        TrajectDb::open(DbConfig::new(dir.0.join("us_db")).with_region_id("us-east-1")).unwrap(),
+    );
+    let reg = Arc::new(GeoResidencyRegistry::new());
+    reg.set_default_deny_unregistered(false).unwrap();
+
+    let cap = 16usize;
+    {
+        let stream = WanReplicationStream::new(
+            Arc::clone(&db),
+            Arc::clone(&reg),
+            WanStreamConfig::new(us.clone())
+                .with_checkpoint(&ckpt, None)
+                .with_outbound_log_dir(&log_dir)
+                .with_max_held_records(cap),
+        )
+        .unwrap();
+        stream.register_peer(eu.clone()).unwrap();
+
+        let spans: Vec<Span> = (0..64u64)
+            .map(|i| make_span(Some("unreg-flood"), &format!("u_{i}"), i))
+            .collect();
+        stream.enqueue_local_spans(&spans).unwrap();
+        reg.set_default_deny_unregistered(true).unwrap();
+
+        assert_eq!(stream.enqueue_batches_for_peer(&eu, true).unwrap(), 0);
+        let (retained, overflow, reads_before) =
+            stream.held_store_stats(&eu).unwrap().unwrap();
+        assert_eq!(retained, cap);
+        assert_eq!(overflow, (64 - cap) as u64);
+
+        // Steady-state ticks must not re-read the held store from disk.
+        for _ in 0..10 {
+            assert_eq!(stream.enqueue_batches_for_peer(&eu, true).unwrap(), 0);
+        }
+        let (_, _, reads_after) = stream.held_store_stats(&eu).unwrap().unwrap();
+        assert_eq!(
+            reads_after, reads_before,
+            "steady-state enqueue ticks must do zero held-store disk reads"
+        );
+    }
+
+    // Reopen checkpoint + outbound log + holdback store cleanly.
+    let reopened = WanReplicationStream::new(
+        Arc::clone(&db),
+        Arc::clone(&reg),
+        WanStreamConfig::new(us.clone())
+            .with_checkpoint(&ckpt, None)
+            .with_outbound_log_dir(&log_dir)
+            .with_max_held_records(cap),
+    )
+    .unwrap();
+    reopened.register_peer(eu.clone()).unwrap();
+    let rep = reopened.lag_report(&eu).unwrap().unwrap();
+    assert_eq!(rep.state, "streaming");
+    assert_eq!(rep.records_held_unregistered, cap as u64);
+    assert_eq!(rep.records_held_overflow_dropped, (64 - cap) as u64);
+    assert!(rep.lag_ms > 0);
+
+    // Retained held records remain backfillable after reopen.
+    reg.upsert_policy(
+        GeoResidencyPolicy::active_active("unreg-flood", us, vec![eu.clone()]).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(reopened.enqueue_batches_for_peer(&eu, true).unwrap(), 1);
+    let b = reopened.peek_pending_batch(&eu).unwrap().unwrap();
+    assert_eq!(b.record_count, cap as u64);
+}
+
+#[test]
+fn wan_geo_unprobed_peer_receives_only_v112_compatible_records() {
+    let dir = TempDirGuard::new("v112_rx_compat");
+    let us = RegionId::new("us-east-1").unwrap();
+    let eu = RegionId::new("eu-west-1").unwrap();
+
+    let mut cfg = DbConfig::new(dir.0.join("us_db")).with_region_id("us-east-1");
+    cfg.oidc_config = Some(OidcConfig {
+        issuer: "https://idp.example.com".into(),
+        audience: "trajectdb".into(),
+        allowed_algs: vec!["RS256".into()],
+        clock_skew_secs: 60,
+        jwks: Vec::new(),
+        hs256_secret: None,
+        role_claim: "role".into(),
+        tenant_claim: "tenant_id".into(),
+        tenant_rls_column: "customer_org".into(),
+        default_role: "reader".into(),
+        admin_roles: Vec::new(),
+        write_roles: Vec::new(),
+        jwks_uri: Some("https://idp.example.com/.well-known/jwks.json".into()),
+    });
+    let db = Arc::new(TrajectDb::open(cfg).unwrap());
+    let reg = Arc::new(GeoResidencyRegistry::new());
+    reg.set_default_deny_unregistered(false).unwrap();
+
+    let stream = WanReplicationStream::new(
+        Arc::clone(&db),
+        Arc::clone(&reg),
+        WanStreamConfig::new(us),
+    )
+    .unwrap();
+    stream.register_peer(eu.clone()).unwrap();
+
+    // 1. Tenantless span
+    let tenantless = make_span(None, "no_tenant", 1);
+    // 2. user_id-only span (no standard tenant attr)
+    let mut user_only = make_span(None, "user_only", 2);
+    user_only.user_id = "alice".into();
+    // 3. custom-column-only span
+    let mut custom_only = make_span(None, "custom_only", 3);
+    custom_only
+        .attributes
+        .insert("customer_org".into(), JsonValue::String("acme".into()));
+    // 4. standard project_id=a + custom customer_org=b
+    let mut std_and_custom = make_span(Some("a"), "std_and_custom", 4);
+    std_and_custom
+        .attributes
+        .insert("customer_org".into(), JsonValue::String("b".into()));
+
+    stream
+        .enqueue_local_spans(&[tenantless, user_only, custom_only, std_and_custom])
+        .unwrap();
+
+    // Peer has NOT advertised WAN_CAP_EXTENDED_TENANTS yet!
+    let _ = stream.enqueue_batches_for_peer(&eu, true).unwrap();
+    let batch = stream
+        .peek_pending_batch(&eu)
+        .unwrap()
+        .expect("standard span batch expected");
+    let recs = decode_batch_records(&batch.wire_frame);
+    assert_eq!(recs.len(), 1, "only standard-tenant span may be emitted to unprobed peer");
+    for rec in &recs {
+        let WanRecordOp::SpanUpsert { span } = &rec.op else {
+            continue;
+        };
+        let v112_tenant = v112_extract_canonical_span_tenant(span)
+            .expect("v1.12.0 receiver must accept every record emitted to unprobed peer");
+        assert_eq!(v112_tenant, rec.tenant_id);
+    }
+}
+
+#[test]
+fn wan_geo_receiver_with_custom_oidc_accepts_allowed_std_tenant_from_non_oidc_sender() {
+    let dir = TempDirGuard::new("b1_non_oidc_to_oidc");
+    let us = RegionId::new("us-east-1").unwrap();
+    let eu = RegionId::new("eu-west-1").unwrap();
+
+    let db_a = Arc::new(
+        TrajectDb::open(DbConfig::new(dir.0.join("us_db")).with_region_id("us-east-1")).unwrap(),
+    );
+    let mut cfg_b = DbConfig::new(dir.0.join("eu_db")).with_region_id("eu-west-1");
+    cfg_b.oidc_config = Some(OidcConfig {
+        issuer: "https://idp.example.com".into(),
+        audience: "trajectdb".into(),
+        allowed_algs: vec!["RS256".into()],
+        clock_skew_secs: 60,
+        jwks: Vec::new(),
+        hs256_secret: None,
+        role_claim: "role".into(),
+        tenant_claim: "tenant_id".into(),
+        tenant_rls_column: "customer_org".into(),
+        default_role: "reader".into(),
+        admin_roles: Vec::new(),
+        write_roles: Vec::new(),
+        jwks_uri: Some("https://idp.example.com/.well-known/jwks.json".into()),
+    });
+    let db_b = Arc::new(TrajectDb::open(cfg_b).unwrap());
+
+    let policy = GeoResidencyPolicy::active_active("acme", us.clone(), vec![eu.clone()]).unwrap();
+    db_a.set_geo_residency_policy(policy.clone()).unwrap();
+    db_b.set_geo_residency_policy(policy).unwrap();
+
+    let mesh_a = Arc::new(
+        WanReplicationMesh::start(
+            "127.0.0.1:0",
+            Arc::clone(&db_a),
+            Arc::new(GeoResidencyRegistry::new()),
+            WanStreamConfig::new(us.clone()).with_compression(WanCompression::Lz4),
+            WanAuthConfig::default(),
+        )
+        .unwrap(),
+    );
+    let mesh_b = Arc::new(
+        WanReplicationMesh::start(
+            "127.0.0.1:0",
+            Arc::clone(&db_b),
+            Arc::new(GeoResidencyRegistry::new()),
+            WanStreamConfig::new(eu.clone()).with_compression(WanCompression::Lz4),
+            WanAuthConfig::default(),
+        )
+        .unwrap(),
+    );
+    mesh_a
+        .add_peer(
+            eu,
+            mesh_b.local_addr().unwrap().to_string(),
+            WanAuthConfig::default(),
+        )
+        .unwrap();
+    db_a.attach_wan_mesh(Arc::clone(&mesh_a)).unwrap();
+    db_b.attach_wan_mesh(Arc::clone(&mesh_b)).unwrap();
+
+    let mut bg_a = mesh_a
+        .spawn_background_replicator(Duration::from_millis(20))
+        .unwrap();
+
+    let mut span = make_span(Some("acme"), "acme_from_non_oidc", 1);
+    span.attributes
+        .insert("customer_org".into(), JsonValue::String("acme-eu".into()));
+    db_a.ingest_spans(vec![span]).unwrap();
+
+    wait_until(
+        Duration::from_secs(5),
+        "allowed standard-tenant span arrives on receiver with custom OIDC column",
+        || {
+            db_b.query("SELECT COUNT(*) FROM spans WHERE name = 'acme_from_non_oidc'")
+                .ok()
+                .and_then(|r| r.rows.first().and_then(|row| row[0].as_i64()))
+                == Some(1)
+        },
+    );
+
+    bg_a.stop();
+    mesh_a.shutdown();
+    mesh_b.shutdown();
+}
+
+#[test]
+fn wan_geo_sender_oidc_enable_does_not_strip_queued_registered_tenant() {
+    let dir = TempDirGuard::new("b2_oidc_enable_queued");
+    let us = RegionId::new("us-east-1").unwrap();
+    let eu = RegionId::new("eu-west-1").unwrap();
+
+    let db = Arc::new(
+        TrajectDb::open(DbConfig::new(dir.0.join("us_db")).with_region_id("us-east-1")).unwrap(),
+    );
+    let reg = Arc::new(GeoResidencyRegistry::new());
+    reg.upsert_policy(
+        GeoResidencyPolicy::active_active("acme", us.clone(), vec![eu.clone()]).unwrap(),
+    )
+    .unwrap();
+    let stream = WanReplicationStream::new(
+        Arc::clone(&db),
+        Arc::clone(&reg),
+        WanStreamConfig::new(us)
+            .with_checkpoint(dir.0.join("wan.twnc"), None)
+            .with_outbound_log_dir(dir.0.join("outbound")),
+    )
+    .unwrap();
+    stream.register_peer(eu.clone()).unwrap();
+
+    let mut span = make_span(Some("acme"), "acme_queued_before_oidc", 1);
+    span.attributes
+        .insert("customer_org".into(), JsonValue::String("acme-eu".into()));
+    stream.enqueue_local_spans(&[span]).unwrap();
+
+    // Enable OIDC with tenant_rls_column=customer_org AFTER enqueue.
+    db.configure_oidc(OidcConfig {
+        issuer: "https://idp.example.com".into(),
+        audience: "trajectdb".into(),
+        allowed_algs: vec!["RS256".into()],
+        clock_skew_secs: 60,
+        jwks: Vec::new(),
+        hs256_secret: None,
+        role_claim: "role".into(),
+        tenant_claim: "tenant_id".into(),
+        tenant_rls_column: "customer_org".into(),
+        default_role: "reader".into(),
+        admin_roles: Vec::new(),
+        write_roles: Vec::new(),
+        jwks_uri: Some("https://idp.example.com/.well-known/jwks.json".into()),
+    })
+    .unwrap();
+
+    assert_eq!(stream.enqueue_batches_for_peer(&eu, true).unwrap(), 1);
+    let b = stream.peek_pending_batch(&eu).unwrap().expect("pending batch");
+    assert_eq!(b.record_count, 1);
+    let rep = stream.lag_report(&eu).unwrap().unwrap();
+    assert_eq!(rep.records_filtered_residency, 0);
+}
+
+#[test]
+fn wan_geo_full_held_store_does_not_overflow_twnc01_or_block_inbound_and_other_peers() {
+    let dir = TempDirGuard::new("b3_full_held_no_wedge");
+    let us = RegionId::new("us-east-1").unwrap();
+    let eu = RegionId::new("eu-west-1").unwrap();
+    let ap = RegionId::new("ap-south-1").unwrap();
+    let ckpt = dir.0.join("wan.twnc");
+    let log_dir = dir.0.join("outbound");
+
+    let db = Arc::new(
+        TrajectDb::open(DbConfig::new(dir.0.join("us_db")).with_region_id("us-east-1")).unwrap(),
+    );
+    let reg = Arc::new(GeoResidencyRegistry::new());
+    reg.upsert_policy(
+        GeoResidencyPolicy::active_active("reg-co", us.clone(), vec![eu.clone(), ap.clone()])
+            .unwrap(),
+    )
+    .unwrap();
+    reg.set_default_deny_unregistered(false).unwrap();
+
+    let stream = WanReplicationStream::new(
+        Arc::clone(&db),
+        Arc::clone(&reg),
+        WanStreamConfig::new(us.clone())
+            .with_checkpoint(&ckpt, None)
+            .with_outbound_log_dir(&log_dir)
+            .with_max_held_records(16)
+            .with_max_held_bytes(8192),
+    )
+    .unwrap();
+    stream.register_peer(eu.clone()).unwrap();
+    stream.register_peer(ap.clone()).unwrap();
+
+    let unreg_flood: Vec<Span> = (0..64u64)
+        .map(|i| make_span(Some("unreg-flood"), &format!("uf_{i}"), i))
+        .collect();
+    stream.enqueue_local_spans(&unreg_flood).unwrap();
+    reg.set_default_deny_unregistered(true).unwrap();
+
+    // Fill both peers' held stores past cap.
+    assert_eq!(stream.enqueue_batches_for_peer(&eu, true).unwrap(), 0);
+    assert_eq!(stream.enqueue_batches_for_peer(&ap, true).unwrap(), 0);
+    assert!(
+        fs::metadata(&ckpt).unwrap().len() < 16 * 1024,
+        "TWNC01 must stay tiny even when per-peer holdback stores are full"
+    );
+
+    // Outbound registered traffic must still enqueue and ship on both peers.
+    stream
+        .enqueue_local_spans(&[make_span(Some("reg-co"), "reg_ok", 100)])
+        .unwrap();
+    assert_eq!(stream.enqueue_batches_for_peer(&eu, true).unwrap(), 1);
+    assert_eq!(stream.enqueue_batches_for_peer(&ap, true).unwrap(), 1);
+
+    // Inbound apply must still succeed and return an accepted ACK.
+    let now_ns = now_unix_nanos();
+    let inbound_rec = WanWalRecord {
+        lsn: 1,
+        tenant_id: "reg-co".into(),
+        stamp: LwwStamp {
+            hlc_ts_ns: now_ns,
+            hlc_logical: 0,
+            region_id: eu.clone(),
+            lsn: 1,
+            is_deleted: false,
+        },
+        vector_clock: RegionVectorClock::new(),
+        op: WanRecordOp::SpanUpsert {
+            span: Box::new(make_span(Some("reg-co"), "inbound_ok", 101)),
+        },
+    };
+    let meta = WanFrameMeta {
+        msg_type: WanFrameType::WalBatch,
+        source_region: eu,
+        target_region: us,
+        batch_seq: 1,
+        min_lsn: 1,
+        max_lsn: 1,
+        timestamp_ns: now_ns,
+    };
+    let (wire, _, _) = encode_wan_frame(
+        &meta,
+        &encode_batch_records(&[inbound_rec]),
+        WanCompression::None,
+        None,
+    )
+    .unwrap();
+    let ack = stream.apply_incoming_frame(&wire, true).unwrap();
+    assert!(ack.accepted);
+    assert_eq!(ack.applied_records, 1);
+}
