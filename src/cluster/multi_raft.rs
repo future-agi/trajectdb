@@ -1865,6 +1865,20 @@ pub const APPLY_LOCAL_HTTP_WRITE_AT_OP: &str = "apply_local_http_write_at";
 /// feature stops applying at the activation entry.
 pub const SPAN_PARTS_FEATURE: &str = "span_parts_v1";
 
+/// Replicated-entry feature: lossless IEEE-754 non-finite float encoding (`inf`, `-inf`, `NaN`)
+/// in replicated span batches, custom-table row batches, and streamed snapshots.
+///
+/// Until a shard group has activated it, its leader emits legacy canonical RFC-8259 JSON in
+/// replicated log entries and snapshot chunks (never internal float tags or escaped prefix keys),
+/// and replicas decode them with plain `json::parse` so pre-upgrade entries with literal
+/// `\0__tdb_*` keys are never reinterpreted. The leader appends a
+/// [`MultiRaftCmd::ActivateFeature`] entry, once, when a batch needs internal float encoding,
+/// every other replica of the group has advertised the feature, and
+/// [`ShardRaftConfig::preserve_downgrade`] is off. From that entry on the group preserves
+/// non-finite floats whatever the replicas' liveness, and a build that does not apply the feature
+/// stops applying at the activation entry.
+pub const NON_FINITE_FLOAT_FEATURE: &str = "non_finite_float_v1";
+
 /// Replicated-entry features this build applies.
 ///
 /// A `MultiRaftCmd` may name the features it needs in a top-level `required_features` array of
@@ -1872,8 +1886,9 @@ pub const SPAN_PARTS_FEATURE: &str = "span_parts_v1";
 /// at that index without advancing, as for an unknown op, instead of applying the entry under
 /// different rules. Builds that predate this check ignore the key, so a sender may name only
 /// features that change nothing for such builds. Each feature is also advertised in
-/// `supported_ops` and can be activated per shard group (see [`SPAN_PARTS_FEATURE`]).
-pub const MULTI_RAFT_KNOWN_FEATURES: &[&str] = &[SPAN_PARTS_FEATURE];
+/// `supported_ops` and can be activated per shard group (see [`SPAN_PARTS_FEATURE`] and
+/// [`NON_FINITE_FLOAT_FEATURE`]).
+pub const MULTI_RAFT_KNOWN_FEATURES: &[&str] = &[SPAN_PARTS_FEATURE, NON_FINITE_FLOAT_FEATURE];
 
 /// Environment variable that sets [`ShardRaftConfig::preserve_downgrade`] (`1` or `true`).
 pub const RAFT_PRESERVE_DOWNGRADE_ENV: &str = "TRAJECTDB_RAFT_PRESERVE_DOWNGRADE";
@@ -2420,7 +2435,7 @@ impl MultiRaftCmd {
         let arr = JsonValue::Array(spans.iter().map(|s| s.to_internal_json()).collect());
         Self::IngestSpanBatch {
             fencing_term,
-            spans_json: arr.to_canonical_string(),
+            spans_json: arr.to_internal_string(),
         }
     }
 
@@ -2516,7 +2531,18 @@ impl MultiRaftCmd {
     }
 
     pub fn parse_spans_json(spans_json: &str) -> Result<Vec<Span>> {
-        let v = json::parse(spans_json)?;
+        Self::parse_spans_json_with_internal(spans_json, true)
+    }
+
+    pub fn parse_spans_json_with_internal(
+        spans_json: &str,
+        use_internal_floats: bool,
+    ) -> Result<Vec<Span>> {
+        let v = if use_internal_floats {
+            json::parse_internal(spans_json)?
+        } else {
+            json::parse(spans_json)?
+        };
         let arr = v.as_array().ok_or_else(|| {
             DbError::InvalidArgument("spans_json must be a JSON array of spans".into())
         })?;
@@ -2525,6 +2551,32 @@ impl MultiRaftCmd {
             out.push(Span::from_internal_json(item)?);
         }
         Ok(out)
+    }
+
+    /// `true` if this command's embedded JSON payload carries internal float tags or escaped
+    /// `\0__tdb_` prefix keys emitted by [`JsonValue::to_internal_string`].
+    fn has_internal_float_encoding(&self) -> bool {
+        match self {
+            Self::IngestSpanBatch { spans_json, .. } => spans_json.contains("\\u0000__tdb_"),
+            Self::InsertCustomRows { rows_json, .. } => rows_json.contains("\\u0000__tdb_"),
+            _ => false,
+        }
+    }
+
+    /// Re-encode an internal-float command payload into legacy canonical RFC-8259 JSON (non-finite
+    /// floats become `null`, and escaped `\0__tdb_esc_*` keys return to their literal form).
+    fn downgrade_internal_float_encoding(&self) -> Result<Self> {
+        let mut cloned = self.clone();
+        match &mut cloned {
+            Self::IngestSpanBatch { spans_json, .. } => {
+                *spans_json = json::parse_internal(spans_json)?.to_canonical_string();
+            }
+            Self::InsertCustomRows { rows_json, .. } => {
+                *rows_json = json::parse_internal(rows_json)?.to_canonical_string();
+            }
+            _ => {}
+        }
+        Ok(cloned)
     }
 
     pub fn parse_scores_json(scores_json: &str) -> Result<Vec<EvalScore>> {
@@ -4130,7 +4182,12 @@ impl SnapshotStreamChunk {
                 JsonValue::String(part.json().to_string()),
             );
         }
-        JsonValue::Object(m).to_canonical_string().into_bytes()
+        let root = JsonValue::Object(m);
+        if self.active_features.contains_key(NON_FINITE_FLOAT_FEATURE) {
+            root.to_internal_string().into_bytes()
+        } else {
+            root.to_canonical_string().into_bytes()
+        }
     }
 }
 
@@ -4234,9 +4291,19 @@ impl SnapshotStreamChunk {
         let Ok(s) = std::str::from_utf8(decompressed.as_ref()) else {
             return Ok(None);
         };
-        let Ok(v) = json::parse(s) else {
+        let Ok(mut v) = json::parse(s) else {
             return Ok(None);
         };
+        let use_internal_floats = v
+            .get("active_features")
+            .and_then(|x| x.as_object())
+            .is_some_and(|obj| obj.contains_key(NON_FINITE_FLOAT_FEATURE));
+        if use_internal_floats {
+            let Ok(internal_v) = json::parse_internal(s) else {
+                return Ok(None);
+            };
+            v = internal_v;
+        }
         let parts_tag = match v.get("format").and_then(|x| x.as_str()) {
             Some(SNAPSHOT_STREAM_CHUNK_TAG) => false,
             Some(SNAPSHOT_STREAM_CHUNK_V3_TAG) => true,
@@ -4971,6 +5038,9 @@ struct ShardRaftRuntime {
     /// `(index, term)` of a `span_parts_v1` activation entry this leader appended that may not
     /// have applied yet (see [`Self::span_parts_enabled`]).
     span_parts_proposed: Option<(u64, u64)>,
+    /// `(index, term)` of a `non_finite_float_v1` activation entry this leader appended that may
+    /// not have applied yet (see [`Self::non_finite_float_enabled`]).
+    non_finite_float_proposed: Option<(u64, u64)>,
     /// Term in which this leader appended its [`ROUTED_REPLICATION_BARRIER_OP`] entry, so it
     /// appends one per term, before the first non-legacy entry of the term. Only the term is
     /// kept, not the entry's index: compaction of the barrier's index must not cause a second
@@ -5058,6 +5128,15 @@ impl ShardRaftRuntime {
         self.active_features.contains_key(SPAN_PARTS_FEATURE)
             || self
                 .span_parts_proposed
+                .is_some_and(|(index, term)| self.node.term_at(index) == term)
+    }
+
+    /// Whether this leader may append span/custom-row batches using lossless internal non-finite
+    /// float encoding (`non_finite_float_v1`).
+    fn non_finite_float_enabled(&self) -> bool {
+        self.active_features.contains_key(NON_FINITE_FLOAT_FEATURE)
+            || self
+                .non_finite_float_proposed
                 .is_some_and(|(index, term)| self.node.term_at(index) == term)
     }
 
@@ -5198,6 +5277,7 @@ impl ShardRaftRuntime {
         // applied yet stays in this leader's log and commits before anything it appends, so
         // span batches keep their `parts` without waiting for the activation to apply.
         self.span_parts_proposed = None;
+        self.non_finite_float_proposed = None;
         // Each term gets its own routed-replication barrier before its first non-legacy entry
         // (see `ShardRaftGroup::propose_cmd_local_within`).
         self.routed_barrier_term = None;
@@ -5213,6 +5293,22 @@ impl ShardRaftRuntime {
             let unstamped = activation.to_bytes();
             let applied = self.persisted_applied_index;
             self.span_parts_proposed = self
+                .node
+                .log
+                .iter()
+                .rev()
+                .take_while(|e| e.index > applied)
+                .find(|e| e.command == stamped || e.command == unstamped)
+                .map(|e| (e.index, e.term));
+        }
+        if !self.active_features.contains_key(NON_FINITE_FLOAT_FEATURE) {
+            let activation = MultiRaftCmd::ActivateFeature {
+                feature: NON_FINITE_FLOAT_FEATURE.to_string(),
+            };
+            let stamped = activation.to_log_bytes(self.active_apply_level);
+            let unstamped = activation.to_bytes();
+            let applied = self.persisted_applied_index;
+            self.non_finite_float_proposed = self
                 .node
                 .log
                 .iter()
@@ -6090,7 +6186,13 @@ impl ShardRaftGroup {
                     {
                         match cmd {
                             MultiRaftCmd::IngestSpanBatch { spans_json, .. } => {
-                                if let Ok(spans) = MultiRaftCmd::parse_spans_json(&spans_json) {
+                                let use_internal = active_features
+                                    .get(NON_FINITE_FLOAT_FEATURE)
+                                    .is_some_and(|&act_idx| e.index > act_idx);
+                                if let Ok(spans) = MultiRaftCmd::parse_spans_json_with_internal(
+                                    &spans_json,
+                                    use_internal,
+                                ) {
                                     for sp in spans {
                                         rebuilt.insert(sp.trace_id);
                                     }
@@ -6174,6 +6276,7 @@ impl ShardRaftGroup {
             apply_results: ApplyResultsState::new(apply_results_floor),
             active_features,
             span_parts_proposed: None,
+            non_finite_float_proposed: None,
             routed_barrier_term: None,
             capability_probe_at: HashMap::new(),
             peer_snapshot_holds: HashMap::new(),
@@ -8143,14 +8246,20 @@ impl ShardRaftGroup {
                     .add_part(p.as_bytes())?;
             }
         }
+        let use_internal_floats = part.active_features.contains_key(NON_FINITE_FLOAT_FEATURE);
         if let Some(ref ct_json) = part.custom_tables_json {
-            self.db.custom_tables().import_state_bytes(ct_json.as_bytes())?;
+            self.db
+                .custom_tables()
+                .import_state_bytes_with_internal_floats(ct_json.as_bytes(), use_internal_floats)?;
             self.db.bump_data_generation();
         }
         if let Some(ref ct_chunk) = part.custom_tables_chunk_json {
             self.db
                 .custom_tables()
-                .import_snapshot_chunk_bytes(ct_chunk.as_bytes())?;
+                .import_snapshot_chunk_bytes_with_internal_floats(
+                    ct_chunk.as_bytes(),
+                    use_internal_floats,
+                )?;
             self.db.bump_data_generation();
         }
         if let Some(ref ext_json) = part.builtin_schema_extensions_json {
@@ -8289,7 +8398,9 @@ impl ShardRaftGroup {
             self.db.put_scores(snap.scores.clone())?;
         }
         if let Some(ref ct_json) = snap.custom_tables_json {
-            self.db.custom_tables().import_state_bytes(ct_json.as_bytes())?;
+            self.db
+                .custom_tables()
+                .import_state_bytes_with_internal_floats(ct_json.as_bytes(), false)?;
             self.db.bump_data_generation();
         }
         if let Some(ref ext_json) = snap.builtin_schema_extensions_json {
@@ -8868,7 +8979,9 @@ impl ShardRaftGroup {
         }
         match cmd {
             MultiRaftCmd::IngestSpanBatch { spans_json, .. } => {
-                let spans = MultiRaftCmd::parse_spans_json(&spans_json)?;
+                let use_internal_floats = self.non_finite_float_active_for_index(entry.index)?;
+                let spans =
+                    MultiRaftCmd::parse_spans_json_with_internal(&spans_json, use_internal_floats)?;
                 let count = spans.len();
                 let tids: Vec<TraceId> = spans.iter().map(|s| s.trace_id).collect();
                 if !spans.is_empty() {
@@ -8999,7 +9112,12 @@ impl ShardRaftGroup {
                 op_id,
                 ..
             } => {
-                let parsed = json::parse(&rows_json)?;
+                let use_internal_floats = self.non_finite_float_active_for_index(entry.index)?;
+                let parsed = if use_internal_floats {
+                    json::parse_internal(&rows_json)?
+                } else {
+                    json::parse(&rows_json)?
+                };
                 let arr = parsed.as_array().ok_or_else(|| {
                     DbError::InvalidArgument("rows_json must be a JSON array".into())
                 })?;
@@ -9186,6 +9304,18 @@ impl ShardRaftGroup {
                 })
             }
         }
+    }
+
+    /// Whether `NON_FINITE_FLOAT_FEATURE` was activated strictly before log `index`.
+    fn non_finite_float_active_for_index(&self, index: u64) -> Result<bool> {
+        let rt = self
+            .runtime
+            .lock()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        Ok(rt
+            .active_features
+            .get(NON_FINITE_FLOAT_FEATURE)
+            .is_some_and(|&act_idx| index > act_idx))
     }
 
     /// Record `feature` as active from log index `index`: write `features.state`, then the
@@ -10663,6 +10793,11 @@ impl ShardRaftGroup {
         // with `parts` (see [`legacy_span_batch_json`]).
         let mut span_batch_has_parts = false;
         let mut span_parts_legacy: Option<String> = None;
+        // Whether a span or custom-row batch needs lossless internal non-finite float encoding
+        // (contains non-finite floats or `\0__tdb_`-prefixed keys). Unless `non_finite_float_v1`
+        // is already active or activated now, the leader downgrades the payload to legacy
+        // canonical RFC-8259 JSON before appending it to the Raft log.
+        let mut batch_needs_non_finite_float = false;
         // `Some(cleanup)` for a statement that compacts custom tables; decides below, under the
         // runtime lock, whether the entry gets the stamped compaction op.
         let mut compaction_stmt: Option<bool> = None;
@@ -10786,9 +10921,11 @@ impl ShardRaftGroup {
                         let arr = JsonValue::Array(
                             spans.iter().map(|s| s.to_internal_json()).collect(),
                         );
-                        *spans_json = arr.to_canonical_string();
+                        *spans_json = arr.to_internal_string();
                     }
                 }
+                batch_needs_non_finite_float =
+                    json::parse_internal(spans_json)?.needs_internal_encoding();
                 if spans
                     .iter()
                     .any(|s| s.input_messages.iter().any(|m| m.parts.is_some()))
@@ -10852,7 +10989,7 @@ impl ShardRaftGroup {
                         "unknown caller_role '{role}' rejected for Multi-Raft InsertCustomRows"
                     )));
                 }
-                let parsed = json::parse(rows_json)?;
+                let parsed = json::parse_internal(rows_json)?;
                 let arr = parsed.as_array().ok_or_else(|| {
                     DbError::InvalidArgument("rows_json must be a JSON array".into())
                 })?;
@@ -10878,8 +11015,9 @@ impl ShardRaftGroup {
                 self.db
                     .custom_tables()
                     .materialize_row_defaults(table, &mut rows)?;
-                *rows_json = JsonValue::Array(rows.into_iter().map(JsonValue::Object).collect())
-                    .to_canonical_string();
+                let rows_arr = JsonValue::Array(rows.into_iter().map(JsonValue::Object).collect());
+                batch_needs_non_finite_float = rows_arr.needs_internal_encoding();
+                *rows_json = rows_arr.to_internal_string();
             }
             MultiRaftCmd::DeleteByFilter { trace_id, .. } => {
                 if let Some(tid_str) = trace_id {
@@ -10980,6 +11118,10 @@ impl ShardRaftGroup {
                 self.pre_authorize_local_http_write(&auth_req, &verified)?;
                 erasure = replicated_request_is_erasure(&auth_req);
                 writes_spans = is_span_ingest_http_write(&auth_req.method, &auth_req.path);
+                if writes_spans && http_write_needs_non_finite_float(&auth_req, self.apply_level())
+                {
+                    batch_needs_non_finite_float = true;
+                }
                 // Resolve a raw image's owner here, from the body and the caller's scope, and
                 // write the resolved `user_id` into the body. The entry is marked as owned in the
                 // log envelope below, never in the body, so a client cannot mark its own upload.
@@ -11375,6 +11517,39 @@ impl ShardRaftGroup {
                     )));
                 }
             }
+            let mut activate_non_finite_float = false;
+            let level_adopts_non_finite_float = rt.active_apply_level
+                >= crate::cluster::apply_level::LEVEL_NON_NULLABLE_FLOAT_CHECKS;
+            if !rt.non_finite_float_enabled()
+                && (batch_needs_non_finite_float
+                    || (level_adopts_non_finite_float
+                        && matches!(
+                            cmd,
+                            MultiRaftCmd::IngestSpanBatch { .. }
+                                | MultiRaftCmd::InsertCustomRows { .. }
+                                | MultiRaftCmd::ExecuteDdl { .. }
+                                | MultiRaftCmd::ApplyLocalHttpWrite { .. }
+                        )))
+            {
+                if !self.preserve_downgrade && rt.all_peers_advertise(NON_FINITE_FLOAT_FEATURE) {
+                    activate_non_finite_float = true;
+                } else if batch_needs_non_finite_float && level_adopts_non_finite_float {
+                    return Err(mixed_version_gate_error(format!(
+                        "shard {} {MIXED_VERSION_GATE_MSG}: cannot activate '{NON_FINITE_FLOAT_FEATURE}' while apply level {} is active; refusing to downgrade non-finite floats",
+                        self.shard_id, rt.active_apply_level
+                    )));
+                } else if batch_needs_non_finite_float {
+                    match &mut cmd {
+                        MultiRaftCmd::IngestSpanBatch { spans_json, .. } => {
+                            *spans_json = json::parse_internal(spans_json)?.to_canonical_string();
+                        }
+                        MultiRaftCmd::InsertCustomRows { rows_json, .. } => {
+                            *rows_json = json::parse_internal(rows_json)?.to_canonical_string();
+                        }
+                        _ => {}
+                    }
+                }
+            }
             let awaits_http_readback = matches!(cmd, MultiRaftCmd::ApplyLocalHttpWrite { .. });
             let stamped = cmd.with_fencing_term(cur_term);
             let span_count = stamped.span_count_hint();
@@ -11409,7 +11584,9 @@ impl ShardRaftGroup {
             // runtime lock as the entries that follow, keeps any other non-legacy entry of this
             // term from coming first. By Raft's log matching, every log that holds a non-legacy
             // entry of this term also holds this term's barrier at a lower index.
-            let needs_routed_barrier = activate_span_parts || !log_command_is_legacy(&cmd_bytes);
+            let needs_routed_barrier = activate_span_parts
+                || activate_non_finite_float
+                || !log_command_is_legacy(&cmd_bytes);
             if needs_routed_barrier && rt.routed_barrier_term != Some(cur_term) {
                 let barrier_bytes =
                     MultiRaftCmd::RoutedReplicationBarrier.to_log_bytes(rt.active_apply_level);
@@ -11430,6 +11607,19 @@ impl ShardRaftGroup {
                     .propose(activation_bytes)
                     .inspect_err(|_| self.commit_cv.notify_all())?;
                 rt.span_parts_proposed = Some((activation_idx, cur_term));
+            }
+            if activate_non_finite_float {
+                // The activation entry goes right before the first batch that uses internal
+                // non-finite float JSON encoding.
+                let activation = MultiRaftCmd::ActivateFeature {
+                    feature: NON_FINITE_FLOAT_FEATURE.to_string(),
+                };
+                let activation_bytes = activation.to_log_bytes(rt.active_apply_level);
+                let activation_idx = rt
+                    .node
+                    .propose(activation_bytes)
+                    .inspect_err(|_| self.commit_cv.notify_all())?;
+                rt.non_finite_float_proposed = Some((activation_idx, cur_term));
             }
             // A leader whose log is exhausted retires inside `propose`: wake its waiters.
             *reached_log = true;
@@ -11877,33 +12067,44 @@ impl ShardRaftGroup {
         let mut rt = self.runtime.lock().ok()?;
         match rt.node.role {
             RaftRole::Leader => {
-                // Once the group has activated `span_parts_v1`, or this leader's log holds its
-                // activation entry, a replica gets entries or a snapshot only after it has
-                // advertised the feature: a build without it would apply later span batches
-                // under its own rules, and a snapshot would skip the activation entry that such
-                // a build halts on. Until then the replica gets only a capability probe, whose
-                // reply tells the leader its capabilities. A replica that has answered without
-                // the feature gets one probe per half election timeout, so it keeps following
-                // this leader and catches up once it runs a build that applies the feature.
-                let parts_active = rt.span_parts_enabled();
-                let peer_applies_parts = rt
-                    .peer_supported_ops
-                    .get(&peer_id)
-                    .map(|caps| caps.iter().any(|c| c == SPAN_PARTS_FEATURE));
-                if parts_active && peer_applies_parts != Some(true) {
-                    if peer_applies_parts == Some(false) {
-                        let now = Instant::now();
-                        let interval = Duration::from_millis((self.election_timeout_ms / 2).max(1));
-                        if rt
-                            .capability_probe_at
-                            .get(&peer_id)
-                            .is_some_and(|sent| now.duration_since(*sent) < interval)
-                        {
-                            return None;
+                // Once the group has activated any replicated-entry feature (`span_parts_v1`,
+                // `non_finite_float_v1`), or this leader's log holds its activation entry, a
+                // replica gets entries or a snapshot only after it has advertised every active
+                // feature: a build without it would apply later batches under its own rules, and a
+                // snapshot would skip the activation entry that such a build halts on. Until then
+                // the replica gets only a capability probe, whose reply tells the leader its
+                // capabilities. A replica that has answered without an active feature gets one
+                // probe per half election timeout, so it keeps following this leader and catches
+                // up once it runs a build that applies the feature.
+                let mut required_active_features: Vec<&'static str> = Vec::new();
+                if rt.span_parts_enabled() {
+                    required_active_features.push(SPAN_PARTS_FEATURE);
+                }
+                if rt.non_finite_float_enabled() {
+                    required_active_features.push(NON_FINITE_FLOAT_FEATURE);
+                }
+                if !required_active_features.is_empty() {
+                    let peer_applies_all = rt.peer_supported_ops.get(&peer_id).map(|caps| {
+                        required_active_features
+                            .iter()
+                            .all(|feat| caps.iter().any(|c| c == feat))
+                    });
+                    if peer_applies_all != Some(true) {
+                        if peer_applies_all == Some(false) {
+                            let now = Instant::now();
+                            let interval =
+                                Duration::from_millis((self.election_timeout_ms / 2).max(1));
+                            if rt
+                                .capability_probe_at
+                                .get(&peer_id)
+                                .is_some_and(|sent| now.duration_since(*sent) < interval)
+                            {
+                                return None;
+                            }
+                            rt.capability_probe_at.insert(peer_id, now);
                         }
-                        rt.capability_probe_at.insert(peer_id, now);
+                        return Some(PeerGroupRpc::Append(rt.capability_probe(peer_id)));
                     }
-                    return Some(PeerGroupRpc::Append(rt.capability_probe(peer_id)));
                 }
                 // The condition under which `build_install_snapshot` returns a request, checked
                 // first so a held peer does not cost a copy of the snapshot every heartbeat.
@@ -15801,6 +16002,9 @@ struct ShardLeaderEntry {
     cached_leader_raft_addr: Option<String>,
     cached_term: u64,
     replica_supported_ops: HashMap<String, Vec<String>>,
+    /// Monotonic once observed: `true` if any replica of this shard has reported
+    /// [`NON_FINITE_FLOAT_FEATURE`] active or `apply_level >= LEVEL_NON_NULLABLE_FLOAT_CHECKS`.
+    non_finite_float_activated: bool,
 }
 
 #[derive(Default)]
@@ -15837,6 +16041,7 @@ impl ShardLeaderTracker {
                 cached_leader_raft_addr: None,
                 cached_term: 0,
                 replica_supported_ops: HashMap::new(),
+                non_finite_float_activated: false,
             });
             entry.replicas = replicas;
             entry.replica_supported_ops.clear();
@@ -15893,6 +16098,27 @@ impl ShardLeaderTracker {
             .replica_supported_ops
             .get(raft_addr)
             .cloned()
+    }
+
+    /// Record that `shard_id` has activated [`NON_FINITE_FLOAT_FEATURE`] (or adopted apply level
+    /// `>= LEVEL_NON_NULLABLE_FLOAT_CHECKS`). Monotonic: once activated, the router never
+    /// downgrades internal non-finite float payloads for this shard.
+    pub fn record_non_finite_float_activated(&self, shard_id: u32) {
+        if let Ok(mut g) = self.shards.write()
+            && let Some(entry) = g.get_mut(&shard_id)
+        {
+            entry.non_finite_float_activated = true;
+        }
+    }
+
+    /// Whether `shard_id` has been observed with [`NON_FINITE_FLOAT_FEATURE`] active or apply
+    /// level `>= LEVEL_NON_NULLABLE_FLOAT_CHECKS`.
+    pub fn shard_non_finite_float_activated(&self, shard_id: u32) -> bool {
+        self.shards
+            .read()
+            .ok()
+            .and_then(|g| g.get(&shard_id).map(|e| e.non_finite_float_activated))
+            .unwrap_or(false)
     }
 
     /// Return `Ok(())` if `op` is a legacy op, or if no reachable/known replica explicitly omits
@@ -16611,6 +16837,9 @@ impl ShardLeaderRouter {
             }
         }
 
+        let has_internal_floats = cmd.has_internal_float_encoding();
+        let mut downgraded_cmd: Option<MultiRaftCmd> = None;
+
         let deadline = Instant::now() + timeout;
         let mut last_err = String::from("no leader elected yet");
         let mut had_ambiguous_attempt = false;
@@ -16640,7 +16869,7 @@ impl ShardLeaderRouter {
             // Set when the cached leader refused the write as unavailable in this round.
             let mut end_round = false;
             let mut cached_leader_lacks_op: Option<String> = None;
-            for ep in candidates {
+            for ep in &candidates {
                 if end_round || Instant::now() >= deadline {
                     break;
                 }
@@ -16676,6 +16905,93 @@ impl ShardLeaderRouter {
                         last_err = format!("{target_addr}: {e}");
                         break;
                     }
+                    // For batches carrying lossless internal non-finite float encoding, always
+                    // read the group's live activation state / apply level via `/status` rather
+                    // than trusting a potentially stale capability cache, and refuse cleanly
+                    // rather than silently downgrading non-finite floats after activation.
+                    let wire_cmd: &MultiRaftCmd = if has_internal_floats {
+                        match self.transport.send_status(&target_addr, shard_id) {
+                            Ok(st) => {
+                                let ops = status_gate_ops(&st);
+                                let target_supports_nf =
+                                    ops.iter().any(|s| s == NON_FINITE_FLOAT_FEATURE);
+                                self.tracker.update_replica_supported_ops(
+                                    shard_id,
+                                    &target_addr,
+                                    ops,
+                                );
+                                let mut group_activated_nf =
+                                    st.active_features.iter().any(|f| f == NON_FINITE_FLOAT_FEATURE)
+                                        || st.apply_level
+                                            >= crate::cluster::apply_level::LEVEL_NON_NULLABLE_FLOAT_CHECKS
+                                        || self.tracker.shard_non_finite_float_activated(shard_id);
+                                if group_activated_nf {
+                                    self.tracker.record_non_finite_float_activated(shard_id);
+                                }
+                                if target_supports_nf {
+                                    cmd
+                                } else {
+                                    if !group_activated_nf {
+                                        for peer_ep in &candidates {
+                                            if peer_ep.raft_addr == target_addr {
+                                                continue;
+                                            }
+                                            if let Ok(pst) = self
+                                                .transport
+                                                .send_status(&peer_ep.raft_addr, shard_id)
+                                            {
+                                                let pops = status_gate_ops(&pst);
+                                                self.tracker.update_replica_supported_ops(
+                                                    shard_id,
+                                                    &peer_ep.raft_addr,
+                                                    pops,
+                                                );
+                                                if pst
+                                                    .active_features
+                                                    .iter()
+                                                    .any(|f| f == NON_FINITE_FLOAT_FEATURE)
+                                                    || pst.apply_level
+                                                        >= crate::cluster::apply_level::LEVEL_NON_NULLABLE_FLOAT_CHECKS
+                                                {
+                                                    self.tracker
+                                                        .record_non_finite_float_activated(
+                                                            shard_id,
+                                                        );
+                                                    group_activated_nf = true;
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if group_activated_nf {
+                                        if st.role == RaftRole::Leader {
+                                            return Err(mixed_version_gate_error(format!(
+                                                "shard {shard_id} {MIXED_VERSION_GATE_MSG}: replica '{target_addr}' does not support '{NON_FINITE_FLOAT_FEATURE}' after shard activation; refusing to downgrade non-finite floats"
+                                            )));
+                                        }
+                                        self.tracker.invalidate_leader(shard_id, &target_addr);
+                                        last_err = format!(
+                                            "{target_addr}: replica does not support '{NON_FINITE_FLOAT_FEATURE}' after shard activation"
+                                        );
+                                        break;
+                                    }
+                                    if downgraded_cmd.is_none() {
+                                        downgraded_cmd =
+                                            Some(cmd.downgrade_internal_float_encoding()?);
+                                    }
+                                    downgraded_cmd.as_ref().unwrap_or(cmd)
+                                }
+                            }
+                            Err(e) => {
+                                self.tracker.record_failure(&target_addr);
+                                self.tracker.invalidate_leader(shard_id, &target_addr);
+                                last_err = format!("{target_addr}: {e}");
+                                break;
+                            }
+                        }
+                    } else {
+                        cmd
+                    };
                     // A replica that refuses as overloaded is retried here, within its own hop:
                     // it is healthy, and a follower would only redirect back to it. The refusal
                     // says nothing was processed, so the retry is safe without resends too.
@@ -16687,7 +17003,7 @@ impl ShardLeaderRouter {
                         let res = self.transport.send_propose_attempt(
                             &target_addr,
                             shard_id,
-                            cmd,
+                            wire_cmd,
                             expected_fencing_term,
                             extra_fields,
                             per_attempt_budget(rem),
@@ -18167,6 +18483,97 @@ fn is_span_ingest_http_write(method: &str, path: &str) -> bool {
         )
 }
 
+fn span_needs_internal_encoding(sp: &Span) -> bool {
+    sp.attributes
+        .iter()
+        .any(|(k, v)| k.starts_with("\0__tdb_") || v.needs_internal_encoding())
+        || sp.events.iter().any(|ev| {
+            ev.attributes
+                .iter()
+                .any(|(k, v)| k.starts_with("\0__tdb_") || v.needs_internal_encoding())
+        })
+        || sp.input_messages.iter().any(|m| {
+            m.parts
+                .as_ref()
+                .is_some_and(|parts| parts.iter().any(JsonValue::needs_internal_encoding))
+        })
+}
+
+/// Returns `true` if a replicated HTTP span write (`ApplyLocalHttpWrite`) carries any
+/// non-finite IEEE-754 float (`inf`, `-inf`, `NaN`) or `\0__tdb_`-prefixed key so the leader
+/// activates [`NON_FINITE_FLOAT_FEATURE`] and snapshots preserve it losslessly.
+fn http_write_needs_non_finite_float(req: &HttpRequest, apply_level: u32) -> bool {
+    if !is_span_ingest_http_write(&req.method, &req.path) {
+        return false;
+    }
+    let body_cow: std::borrow::Cow<'_, [u8]> = if let Some(ce) = req.headers.get("content-encoding") {
+        match crate::server::http::decompress_http_request_body(
+            &req.body,
+            ce,
+            crate::server::http::MAX_DECOMPRESSED_HTTP_BODY_BYTES,
+        ) {
+            Ok(decompressed) => std::borrow::Cow::Owned(decompressed),
+            Err(_) => return false,
+        }
+    } else {
+        std::borrow::Cow::Borrowed(&req.body)
+    };
+    let body_bytes = body_cow.as_ref();
+    match req.path.as_str() {
+        "/v1/traces" => {
+            let spans = if req.is_otlp_protobuf() {
+                crate::ingest::otlp::parse_otlp_protobuf(body_bytes).ok()
+            } else {
+                std::str::from_utf8(body_bytes)
+                    .ok()
+                    .and_then(|s| crate::ingest::otlp::parse_otlp_json(s).ok())
+            };
+            spans
+                .as_deref()
+                .is_some_and(|list| list.iter().any(span_needs_internal_encoding))
+        }
+        "/api/v1/spans" | "/api/v1/spans/batch" => {
+            let Ok(s) = std::str::from_utf8(body_bytes) else {
+                return false;
+            };
+            let Ok(val) = json::parse(s) else {
+                return false;
+            };
+            if val.needs_internal_encoding() {
+                return true;
+            }
+            if apply_level < crate::cluster::apply_level::LEVEL_NON_NULLABLE_FLOAT_CHECKS {
+                return false;
+            }
+            let check_item = |item: &JsonValue| {
+                Span::from_json(item)
+                    .ok()
+                    .is_some_and(|sp| span_needs_internal_encoding(&sp))
+            };
+            match &val {
+                JsonValue::Array(arr) => arr.iter().any(check_item),
+                JsonValue::Object(obj) => {
+                    if let Some(JsonValue::Array(arr)) = obj.get("spans") {
+                        arr.iter().any(check_item)
+                    } else {
+                        check_item(&val)
+                    }
+                }
+                _ => false,
+            }
+        }
+        "/api/v1/internal/shard/import" | "/api/v1/edge/sync" => {
+            let Ok(s) = std::str::from_utf8(body_bytes) else {
+                return false;
+            };
+            json::parse_internal(s)
+                .ok()
+                .is_some_and(|v| v.needs_internal_encoding())
+        }
+        _ => false,
+    }
+}
+
 /// [`crate::query::executor::unverified_vector_assignment`] for a replicated HTTP write: SQL sent
 /// to `/api/v1/query` or `/`, and the statements of a migration recorded through
 /// `/api/v1/admin/migrations/record`. A migration body is read as
@@ -19028,6 +19435,7 @@ fn stream_custom_table_snapshot_section(
     store: &crate::storage::custom_tables::CustomTableStore,
     shard_id: u32,
     target_chunk_bytes: usize,
+    use_internal_floats: bool,
     tmp_dir: &Path,
     chunk_count: &mut usize,
     shutdown: &AtomicBool,
@@ -19036,11 +19444,15 @@ fn stream_custom_table_snapshot_section(
     let first_seq = *chunk_count;
     let mut attempt = 1u32;
     loop {
-        let res = store.stream_snapshot_chunks(target_chunk_bytes, |chunk_json| {
-            write(chunk_json, *chunk_count)?;
-            *chunk_count += 1;
-            Ok(())
-        });
+        let res = store.stream_snapshot_chunks_with_internal_floats(
+            target_chunk_bytes,
+            use_internal_floats,
+            |chunk_json| {
+                write(chunk_json, *chunk_count)?;
+                *chunk_count += 1;
+                Ok(())
+            },
+        );
         match res {
             Err(DbError::Conflict(msg))
                 if attempt < SNAPSHOT_CUSTOM_TABLE_EXPORT_ATTEMPTS
@@ -19145,6 +19557,7 @@ fn compact_snapshot_io(
     let _ = fs::remove_dir_all(&tmp_dir);
     fs::create_dir_all(&tmp_dir)?;
 
+    let snapshot_use_internal_floats = active_features.contains_key(NON_FINITE_FLOAT_FEATURE);
     let mut chunk_count = 0usize;
     let mut cur_spans: Vec<Span> = Vec::new();
     let mut cur_scores: Vec<EvalScore> = Vec::new();
@@ -19272,7 +19685,12 @@ fn compact_snapshot_io(
                 match v {
                     JsonValue::String(s) => est = est.saturating_add(s.len()),
                     JsonValue::Object(_) | JsonValue::Array(_) => {
-                        est = est.saturating_add(v.to_canonical_string().len());
+                        let est_len = if snapshot_use_internal_floats {
+                            v.to_internal_string().len()
+                        } else {
+                            v.to_canonical_string().len()
+                        };
+                        est = est.saturating_add(est_len);
                     }
                     _ => est = est.saturating_add(32),
                 }
@@ -19372,6 +19790,7 @@ fn compact_snapshot_io(
         db.custom_tables(),
         shard_id,
         SNAPSHOT_STREAM_CUSTOM_CHUNK_RAW_BYTES,
+        snapshot_use_internal_floats,
         &tmp_dir,
         &mut chunk_count,
         shutdown,
@@ -20551,6 +20970,7 @@ mod tests {
             &store,
             7,
             64 * 1024,
+            false,
             &staging,
             &mut chunk_count,
             &shutdown,
@@ -20610,6 +21030,7 @@ mod tests {
             &store,
             7,
             64 * 1024,
+            false,
             &staging,
             &mut chunk_count,
             &shutdown,
@@ -36334,6 +36755,1068 @@ mod tests {
         drop(leader);
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn multiraft_non_finite_float_feature_preserves_spans_custom_rows_and_snapshots() {
+        let dir = temp_dir("mr_nf_feature_snap");
+        let leader_db = span_parts_db(&dir.join("leader"));
+        let leader = span_parts_leader(&dir.join("leader"), leader_db.clone(), false);
+        set_peer_caps(&leader, 2, Some(advertised_capabilities()));
+        set_peer_caps(&leader, 3, Some(advertised_capabilities()));
+
+        let ddl = "CREATE TABLE mr_nf_snap (\
+            id UInt64, \
+            f Float64, \
+            arr Array(Float64), \
+            mp Map(String, Float64)\
+        ) ENGINE = MergeTree ORDER BY id";
+        let (ddl_idx, _, _) = leader
+            .propose_cmd_local(MultiRaftCmd::execute_ddl(0, ddl.into(), None), None)
+            .unwrap()
+            .unwrap();
+        commit_through(&leader, ddl_idx);
+
+        let nan_payload_pos = f64::from_bits(0x7ff8_0000_0000_cafe);
+        let nan_payload_neg = f64::from_bits(0xfff8_0000_0000_beef);
+        let literal_tag_key = "\0__tdb_f64_bits".to_string();
+
+        let tid = TraceId::new_random();
+        let mut attrs = BTreeMap::new();
+        attrs.insert("pos_inf".into(), JsonValue::Float(f64::INFINITY));
+        attrs.insert("neg_inf".into(), JsonValue::Float(f64::NEG_INFINITY));
+        attrs.insert("nan_p".into(), JsonValue::Float(nan_payload_pos));
+        attrs.insert("nan_n".into(), JsonValue::Float(nan_payload_neg));
+        attrs.insert(
+            "arr_f".into(),
+            JsonValue::Array(vec![
+                JsonValue::Float(f64::INFINITY),
+                JsonValue::Float(f64::NEG_INFINITY),
+                JsonValue::Float(nan_payload_pos),
+            ]),
+        );
+        attrs.insert(
+            literal_tag_key.clone(),
+            JsonValue::String("7ff0000000000000".into()),
+        );
+        let span = Span {
+            trace_id: tid,
+            span_id: SpanId::new_random(),
+            name: "mr_nf_snap_span".into(),
+            start_ns: 1_760_000_000_000_000_000,
+            end_ns: 1_760_000_000_001_000_000,
+            attributes: attrs,
+            ..Span::default()
+        };
+
+        let span_idx = propose_spans(&leader, std::slice::from_ref(&span));
+        assert_eq!(
+            proposed_cmd_at(&leader, span_idx - 1),
+            MultiRaftCmd::ActivateFeature {
+                feature: NON_FINITE_FLOAT_FEATURE.to_string(),
+            }
+        );
+
+        let mut ct_row = BTreeMap::new();
+        ct_row.insert("id".into(), JsonValue::Int(1));
+        ct_row.insert("f".into(), JsonValue::Float(nan_payload_pos));
+        ct_row.insert(
+            "arr".into(),
+            JsonValue::Array(vec![
+                JsonValue::Float(f64::INFINITY),
+                JsonValue::Float(f64::NEG_INFINITY),
+                JsonValue::Float(nan_payload_neg),
+            ]),
+        );
+        let mut mp = BTreeMap::new();
+        mp.insert("inf".into(), JsonValue::Float(f64::INFINITY));
+        mp.insert("nan".into(), JsonValue::Float(nan_payload_pos));
+        ct_row.insert("mp".into(), JsonValue::Object(mp));
+        let rows_json = JsonValue::Array(vec![JsonValue::Object(ct_row)]).to_internal_string();
+        let (rows_idx, _, _) = leader
+            .propose_cmd_local(
+                MultiRaftCmd::insert_custom_rows(0, "mr_nf_snap".into(), rows_json, None),
+                None,
+            )
+            .unwrap()
+            .unwrap();
+        // Second batch must not emit a duplicate ActivateFeature.
+        assert_eq!(rows_idx, span_idx + 1);
+        commit_through(&leader, rows_idx);
+
+        assert_eq!(
+            leader.status().unwrap().active_features,
+            vec![NON_FINITE_FLOAT_FEATURE.to_string()]
+        );
+
+        let assert_replica_state = |label: &str, db: &TrajectDb| {
+            let stored = db.get_trace_spans_hydrated_by_str(&tid.to_hex()).unwrap();
+            assert_eq!(stored.len(), 1, "{label}: span count");
+            assert_eq!(
+                stored[0].attributes["pos_inf"].as_f64().unwrap().to_bits(),
+                f64::INFINITY.to_bits(),
+                "{label}: span +inf"
+            );
+            assert_eq!(
+                stored[0].attributes["neg_inf"].as_f64().unwrap().to_bits(),
+                f64::NEG_INFINITY.to_bits(),
+                "{label}: span -inf"
+            );
+            assert_eq!(
+                stored[0].attributes["nan_p"].as_f64().unwrap().to_bits(),
+                nan_payload_pos.to_bits(),
+                "{label}: span +nan payload"
+            );
+            assert_eq!(
+                stored[0].attributes["nan_n"].as_f64().unwrap().to_bits(),
+                nan_payload_neg.to_bits(),
+                "{label}: span -nan payload"
+            );
+            let s_arr = stored[0].attributes["arr_f"].as_array().unwrap();
+            assert_eq!(s_arr[0].as_f64().unwrap().to_bits(), f64::INFINITY.to_bits());
+            assert_eq!(s_arr[1].as_f64().unwrap().to_bits(), f64::NEG_INFINITY.to_bits());
+            assert_eq!(s_arr[2].as_f64().unwrap().to_bits(), nan_payload_pos.to_bits());
+            assert_eq!(
+                stored[0].attributes.get(&literal_tag_key),
+                Some(&JsonValue::String("7ff0000000000000".into())),
+                "{label}: literal reserved key preserved"
+            );
+
+            let qr = db
+                .query("SELECT id, f, arr, mp FROM mr_nf_snap ORDER BY id")
+                .unwrap();
+            assert_eq!(qr.rows.len(), 1, "{label}: custom table row count");
+            assert_eq!(
+                qr.rows[0][1].as_f64().unwrap().to_bits(),
+                nan_payload_pos.to_bits(),
+                "{label}: custom table scalar NaN payload"
+            );
+            let arr = qr.rows[0][2].as_array().unwrap();
+            assert_eq!(arr[0].as_f64().unwrap().to_bits(), f64::INFINITY.to_bits());
+            assert_eq!(arr[1].as_f64().unwrap().to_bits(), f64::NEG_INFINITY.to_bits());
+            assert_eq!(arr[2].as_f64().unwrap().to_bits(), nan_payload_neg.to_bits());
+            let mp_out = qr.rows[0][3].as_object().unwrap();
+            assert_eq!(mp_out["inf"].as_f64().unwrap().to_bits(), f64::INFINITY.to_bits());
+            assert_eq!(mp_out["nan"].as_f64().unwrap().to_bits(), nan_payload_pos.to_bits());
+        };
+
+        assert_replica_state("leader", &leader_db);
+
+        // Replicate all committed log entries to follower 2 via AppendEntries.
+        let (term, entries, commit_idx) = {
+            let rt = leader.runtime.lock().unwrap();
+            (rt.node.current_term, rt.node.log.clone(), rt.node.commit_index)
+        };
+        let follower2_db = span_parts_db(&dir.join("follower2"));
+        let mut f2_peers = HashMap::new();
+        f2_peers.insert(1u64, "127.0.0.1:19981".to_string());
+        f2_peers.insert(3u64, "127.0.0.1:19983".to_string());
+        let follower2 = ShardRaftGroup::open(ShardRaftConfig::new(
+            0,
+            2,
+            "127.0.0.1:0",
+            f2_peers,
+            dir.join("follower2").join("raft"),
+            follower2_db.clone(),
+        ))
+        .unwrap();
+        let ae = AppendEntriesReq {
+            term,
+            leader_id: 1,
+            prev_log_index: 0,
+            prev_log_term: 0,
+            entries,
+            leader_commit: commit_idx,
+        };
+        let (resp, should_apply) = follower2.handle_append_entries_deferred(&ae).unwrap();
+        assert!(resp.success && should_apply);
+        follower2.apply_committed().unwrap();
+        assert_eq!(
+            follower2.status().unwrap().active_features,
+            vec![NON_FINITE_FLOAT_FEATURE.to_string()]
+        );
+        assert_replica_state("follower2_log_apply", &follower2_db);
+
+        // Compact a live streamed snapshot on the leader and install it on fresh follower 3.
+        let snap_idx = leader.force_compact_snapshot().unwrap();
+        assert!(snap_idx >= rows_idx);
+        let (manifest, snap_term) = {
+            let rt = leader.runtime.lock().unwrap();
+            (
+                SnapshotStreamManifest::try_from_bytes(&rt.node.snapshot_data)
+                    .expect("stream snapshot manifest"),
+                rt.node.snapshot_term,
+            )
+        };
+        assert!(manifest.chunk_count >= 1);
+        let chunks_dir = PathBuf::from(&manifest.chunks_dir);
+
+        let follower3_db = span_parts_db(&dir.join("follower3"));
+        let mut f3_peers = HashMap::new();
+        f3_peers.insert(1u64, "127.0.0.1:19981".to_string());
+        f3_peers.insert(2u64, "127.0.0.1:19982".to_string());
+        let follower3 = ShardRaftGroup::open(ShardRaftConfig::new(
+            0,
+            3,
+            "127.0.0.1:0",
+            f3_peers,
+            dir.join("follower3").join("raft"),
+            follower3_db.clone(),
+        ))
+        .unwrap();
+        for seq in 0..manifest.chunk_count {
+            let disk = fs::read(chunks_dir.join(format!("chunk_{seq:06}.bin"))).unwrap();
+            let bytes =
+                decrypt_snapshot_chunk_from_disk(0, manifest.applied_index, seq, &disk, None)
+                    .unwrap();
+            let req = InstallSnapshotReq {
+                term,
+                leader_id: 1,
+                last_included_index: snap_idx,
+                last_included_term: snap_term,
+                data: bytes,
+            };
+            let is_done = seq + 1 == manifest.chunk_count;
+            let resp = follower3
+                .handle_install_snapshot_chunk(&req, seq, manifest.chunk_count, is_done)
+                .unwrap();
+            assert!(resp.success, "chunk {seq} install must succeed");
+        }
+        assert_eq!(
+            follower3.status().unwrap().active_features,
+            vec![NON_FINITE_FLOAT_FEATURE.to_string()]
+        );
+        assert_replica_state("follower3_snapshot_install", &follower3_db);
+
+        drop(follower3);
+        drop(follower3_db);
+        drop(follower2);
+        drop(follower2_db);
+        drop(leader);
+        drop(leader_db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn multiraft_mixed_version_downgrades_non_finite_floats_and_preserves_literal_keys() {
+        let dir = temp_dir("mr_nf_mixed_version");
+        let db = span_parts_db(&dir.join("leader"));
+        let leader = span_parts_leader(&dir.join("leader"), db.clone(), false);
+        // Peer 2 is upgraded, peer 3 is a legacy build without replicated-entry features.
+        set_peer_caps(&leader, 2, Some(advertised_capabilities()));
+        set_peer_caps(&leader, 3, Some(caps_without_features()));
+
+        let ddl = "CREATE TABLE mr_nf_legacy (\
+            id UInt64, \
+            f Nullable(Float64), \
+            meta JSON\
+        ) ENGINE = MergeTree ORDER BY id";
+        let (ddl_idx, _, _) = leader
+            .propose_cmd_local(MultiRaftCmd::execute_ddl(0, ddl.into(), None), None)
+            .unwrap()
+            .unwrap();
+        commit_through(&leader, ddl_idx);
+
+        let literal_tag_key = "\0__tdb_f64_bits".to_string();
+        let tid = TraceId::new_random();
+        let mut attrs = BTreeMap::new();
+        attrs.insert("pos_inf".into(), JsonValue::Float(f64::INFINITY));
+        attrs.insert(
+            "literal_obj".into(),
+            JsonValue::Object(BTreeMap::from([(
+                literal_tag_key.clone(),
+                JsonValue::String("7ff0000000000000".into()),
+            )])),
+        );
+        let span = Span {
+            trace_id: tid,
+            span_id: SpanId::new_random(),
+            name: "mixed_span".into(),
+            start_ns: 1_760_000_000_000_000_000,
+            end_ns: 1_760_000_000_001_000_000,
+            attributes: attrs,
+            ..Span::default()
+        };
+
+        let span_idx = propose_spans(&leader, std::slice::from_ref(&span));
+        assert!(leader.runtime.lock().unwrap().non_finite_float_proposed.is_none());
+        let MultiRaftCmd::IngestSpanBatch { spans_json, .. } = proposed_cmd_at(&leader, span_idx)
+        else {
+            panic!("expected IngestSpanBatch");
+        };
+        assert!(
+            !spans_json.contains("__tdb_esc_"),
+            "legacy log entry must never emit escaped keys: {spans_json}"
+        );
+        // Plain canonical JSON parse must see `pos_inf: null` and literal `literal_obj` object.
+        let raw_spans = json::parse(&spans_json).unwrap();
+        let raw_attrs = raw_spans.as_array().unwrap()[0]
+            .get("attributes")
+            .unwrap()
+            .as_object()
+            .unwrap();
+        assert_eq!(raw_attrs.get("pos_inf"), Some(&JsonValue::Null));
+        assert_eq!(
+            raw_attrs
+                .get("literal_obj")
+                .and_then(JsonValue::as_object)
+                .and_then(|m| m.get(&literal_tag_key)),
+            Some(&JsonValue::String("7ff0000000000000".into()))
+        );
+
+        let mut ct_row = BTreeMap::new();
+        ct_row.insert("id".into(), JsonValue::Int(1));
+        ct_row.insert("f".into(), JsonValue::Float(f64::NAN));
+        ct_row.insert(
+            "meta".into(),
+            JsonValue::Object(BTreeMap::from([(
+                literal_tag_key.clone(),
+                JsonValue::String("7ff0000000000000".into()),
+            )])),
+        );
+        let rows_json = JsonValue::Array(vec![JsonValue::Object(ct_row)]).to_internal_string();
+        let (rows_idx, _, _) = leader
+            .propose_cmd_local(
+                MultiRaftCmd::insert_custom_rows(0, "mr_nf_legacy".into(), rows_json, None),
+                None,
+            )
+            .unwrap()
+            .unwrap();
+        assert!(leader.runtime.lock().unwrap().non_finite_float_proposed.is_none());
+        let MultiRaftCmd::InsertCustomRows {
+            rows_json: logged_rows_json,
+            ..
+        } = proposed_cmd_at(&leader, rows_idx)
+        else {
+            panic!("expected InsertCustomRows");
+        };
+        assert!(
+            !logged_rows_json.contains("__tdb_esc_"),
+            "legacy InsertCustomRows must never emit escaped keys: {logged_rows_json}"
+        );
+        let raw_rows = json::parse(&logged_rows_json).unwrap();
+        assert_eq!(
+            raw_rows.as_array().unwrap()[0].get("f"),
+            Some(&JsonValue::Null)
+        );
+        assert_eq!(
+            raw_rows.as_array().unwrap()[0]
+                .get("meta")
+                .and_then(JsonValue::as_object)
+                .and_then(|m| m.get(&literal_tag_key)),
+            Some(&JsonValue::String("7ff0000000000000".into()))
+        );
+
+        commit_through(&leader, rows_idx);
+        assert!(leader.status().unwrap().active_features.is_empty());
+
+        // Pre-activation apply must keep literal `\0__tdb_f64_bits` as a JSON object, NEVER Float.
+        let stored_spans = db.get_trace_spans_hydrated_by_str(&tid.to_hex()).unwrap();
+        assert_eq!(
+            stored_spans[0]
+                .attributes
+                .get("literal_obj")
+                .and_then(JsonValue::as_object)
+                .and_then(|m| m.get(&literal_tag_key)),
+            Some(&JsonValue::String("7ff0000000000000".into()))
+        );
+        let qr = db.query("SELECT id, f, meta FROM mr_nf_legacy ORDER BY id").unwrap();
+        assert_eq!(qr.rows[0][1], JsonValue::Null);
+        assert_eq!(
+            qr.rows[0][2]
+                .as_object()
+                .and_then(|m| m.get(&literal_tag_key)),
+            Some(&JsonValue::String("7ff0000000000000".into()))
+        );
+
+        // Snapshot taken before activation must emit pure canonical JSON and install literally.
+        let snap_idx = leader.force_compact_snapshot().unwrap();
+        let (term, manifest, snap_term) = {
+            let rt = leader.runtime.lock().unwrap();
+            (
+                rt.node.current_term,
+                SnapshotStreamManifest::try_from_bytes(&rt.node.snapshot_data)
+                    .expect("stream snapshot manifest"),
+                rt.node.snapshot_term,
+            )
+        };
+        let chunks_dir = PathBuf::from(&manifest.chunks_dir);
+        let snap_db = span_parts_db(&dir.join("snap_legacy"));
+        let mut peers = HashMap::new();
+        peers.insert(1u64, "127.0.0.1:19981".to_string());
+        let snap_follower = ShardRaftGroup::open(ShardRaftConfig::new(
+            0,
+            2,
+            "127.0.0.1:0",
+            peers,
+            dir.join("snap_legacy").join("raft"),
+            snap_db.clone(),
+        ))
+        .unwrap();
+        for seq in 0..manifest.chunk_count {
+            let disk = fs::read(chunks_dir.join(format!("chunk_{seq:06}.bin"))).unwrap();
+            let bytes =
+                decrypt_snapshot_chunk_from_disk(0, manifest.applied_index, seq, &disk, None)
+                    .unwrap();
+            let chunk_json = stream_chunk_json(&bytes);
+            let chunk_text = chunk_json.to_canonical_string();
+            assert!(
+                !chunk_text.contains("__tdb_esc_"),
+                "legacy snapshot chunk {seq} must never emit escaped keys"
+            );
+            assert!(
+                chunk_json
+                    .get("active_features")
+                    .and_then(JsonValue::as_object)
+                    .is_none_or(|af| !af.contains_key(NON_FINITE_FLOAT_FEATURE)),
+                "legacy snapshot chunk {seq} must not mark non_finite_float_v1 active"
+            );
+            let req = InstallSnapshotReq {
+                term,
+                leader_id: 1,
+                last_included_index: snap_idx,
+                last_included_term: snap_term,
+                data: bytes,
+            };
+            let is_done = seq + 1 == manifest.chunk_count;
+            assert!(
+                snap_follower
+                    .handle_install_snapshot_chunk(&req, seq, manifest.chunk_count, is_done)
+                    .unwrap()
+                    .success
+            );
+        }
+        let installed_spans = snap_db.get_trace_spans_hydrated_by_str(&tid.to_hex()).unwrap();
+        assert_eq!(
+            installed_spans[0]
+                .attributes
+                .get("literal_obj")
+                .and_then(JsonValue::as_object)
+                .and_then(|m| m.get(&literal_tag_key)),
+            Some(&JsonValue::String("7ff0000000000000".into()))
+        );
+        let installed_qr = snap_db
+            .query("SELECT id, f, meta FROM mr_nf_legacy ORDER BY id")
+            .unwrap();
+        assert_eq!(
+            installed_qr.rows[0][2]
+                .as_object()
+                .and_then(|m| m.get(&literal_tag_key)),
+            Some(&JsonValue::String("7ff0000000000000".into()))
+        );
+
+        // Once peer 3 upgrades and `non_finite_float_v1` activates, a subsequent downgrade of
+        // peer 3 causes the leader to withhold both entries and snapshots (capability probe only).
+        set_peer_caps(&leader, 3, Some(advertised_capabilities()));
+        let act_span_idx = propose_spans(&leader, std::slice::from_ref(&span));
+        assert_eq!(
+            proposed_cmd_at(&leader, act_span_idx - 1),
+            MultiRaftCmd::ActivateFeature {
+                feature: NON_FINITE_FLOAT_FEATURE.to_string(),
+            }
+        );
+        commit_through(&leader, act_span_idx);
+        set_peer_caps(&leader, 3, Some(caps_without_features()));
+        let probe = expect_capability_probe(leader.next_peer_rpc(3));
+        assert!(probe.entries.is_empty());
+        assert_eq!(probe.leader_commit, 0);
+
+        // `preserve_downgrade = true` keeps canonical JSON even when all peers advertise the feature.
+        let held_dir = temp_dir("mr_nf_preserve_downgrade");
+        let held_db = span_parts_db(&held_dir);
+        let held_leader = span_parts_leader(&held_dir, held_db.clone(), true);
+        set_peer_caps(&held_leader, 2, Some(advertised_capabilities()));
+        set_peer_caps(&held_leader, 3, Some(advertised_capabilities()));
+        let held_idx = propose_spans(&held_leader, std::slice::from_ref(&span));
+        assert!(held_leader.runtime.lock().unwrap().non_finite_float_proposed.is_none());
+        let MultiRaftCmd::IngestSpanBatch {
+            spans_json: held_json,
+            ..
+        } = proposed_cmd_at(&held_leader, held_idx)
+        else {
+            panic!("expected IngestSpanBatch");
+        };
+        assert!(!held_json.contains("__tdb_esc_"));
+        commit_through(&held_leader, held_idx);
+        assert!(held_leader.status().unwrap().active_features.is_empty());
+
+        drop(held_leader);
+        drop(held_db);
+        let _ = fs::remove_dir_all(&held_dir);
+        drop(snap_follower);
+        drop(snap_db);
+        drop(leader);
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn strict_write_values_at_apply_level_1_keeps_legacy_non_nullable_float_coercion() {
+        use crate::cluster::apply_level::{ApplyLevelScope, LEVEL_NON_NULLABLE_FLOAT_CHECKS};
+
+        let dir = temp_dir("mr_strict_lvl1_nf_float");
+        let db = span_parts_db(&dir);
+        db.query(
+            "CREATE TABLE t_strict_nf (id UInt64, f64 Float64, f32 Float32) \
+             ENGINE = MergeTree ORDER BY id",
+        )
+        .unwrap();
+
+        // Direct local statements refuse NULL in non-Nullable Float64 and Float32.
+        assert!(db.query("INSERT INTO t_strict_nf VALUES (1, NULL, 1.0)").is_err());
+        assert!(db.query("INSERT INTO t_strict_nf VALUES (1, 1.0, NULL)").is_err());
+        db.query("INSERT INTO t_strict_nf VALUES (1, 1.5, 2.5)").unwrap();
+        assert!(
+            db.query("ALTER TABLE t_strict_nf UPDATE f64 = NULL WHERE id = 1")
+                .is_err()
+        );
+        assert!(
+            db.query("ALTER TABLE t_strict_nf UPDATE f32 = NULL WHERE id = 1")
+                .is_err()
+        );
+
+        // Under replicated apply at apply_level = 1 WITH strict_write_values = true (matching
+        // `dev` strict-stamped entries), NULL into non-Nullable Float64/Float32 is accepted on
+        // both INSERT and UPDATE.
+        {
+            let _scope = ScopedRaftApplyEntry::enter(0, 10);
+            set_current_raft_apply_strict_write_values(true);
+            let _level = ApplyLevelScope::enter(1);
+            assert!(strict_write_values_apply());
+            db.query_as_role_replicated_apply(
+                "INSERT INTO t_strict_nf VALUES (2, NULL, NULL)",
+                None,
+            )
+            .expect("apply_level=1 with strict_write_values=true must keep legacy INSERT behavior");
+            db.query_as_role_replicated_apply(
+                "ALTER TABLE t_strict_nf UPDATE f64 = NULL, f32 = NULL WHERE id = 1",
+                None,
+            )
+            .expect("apply_level=1 with strict_write_values=true must keep legacy UPDATE behavior");
+        }
+
+        // Under replicated apply at apply_level = LEVEL_NON_NULLABLE_FLOAT_CHECKS (level 2),
+        // NULL into non-Nullable Float64/Float32 is refused on both INSERT and UPDATE.
+        db.query("INSERT INTO t_strict_nf VALUES (4, 9.0, 8.0)").unwrap();
+        {
+            let _scope = ScopedRaftApplyEntry::enter(0, 11);
+            set_current_raft_apply_strict_write_values(false);
+            let _level = ApplyLevelScope::enter(LEVEL_NON_NULLABLE_FLOAT_CHECKS);
+            assert!(
+                db.query_as_role_replicated_apply(
+                    "INSERT INTO t_strict_nf VALUES (3, NULL, 1.0)",
+                    None,
+                )
+                .is_err(),
+                "apply_level=2 must refuse NULL in non-Nullable Float64 INSERT"
+            );
+            assert!(
+                db.query_as_role_replicated_apply(
+                    "ALTER TABLE t_strict_nf UPDATE f64 = NULL WHERE id = 4",
+                    None,
+                )
+                .is_err(),
+                "apply_level=2 must refuse NULL in non-Nullable Float64 UPDATE"
+            );
+        }
+
+        // End-to-end Raft follower apply of strict-stamped level-1 ExecuteDdl entries.
+        let raft_db = span_parts_db(&dir.join("raft_node"));
+        let mut peers = HashMap::new();
+        peers.insert(1u64, "127.0.0.1:19981".to_string());
+        let follower = ShardRaftGroup::open(ShardRaftConfig::new(
+            0,
+            2,
+            "127.0.0.1:0",
+            peers,
+            dir.join("raft_node").join("raft"),
+            raft_db.clone(),
+        ))
+        .unwrap();
+        let ae = AppendEntriesReq {
+            term: 1,
+            leader_id: 1,
+            prev_log_index: 0,
+            prev_log_term: 0,
+            entries: vec![
+                RaftLogEntry {
+                    index: 1,
+                    term: 1,
+                    command: MultiRaftCmd::execute_ddl(
+                        1,
+                        "CREATE TABLE t_raft_strict (id UInt64, f64 Float64, f32 Float32) \
+                         ENGINE = MergeTree ORDER BY id"
+                            .into(),
+                        None,
+                    )
+                    .to_log_bytes_issued(1, None, false, true, false),
+                },
+                RaftLogEntry {
+                    index: 2,
+                    term: 1,
+                    command: MultiRaftCmd::execute_ddl(
+                        1,
+                        "INSERT INTO t_raft_strict VALUES (1, 1.5, 2.5), (2, NULL, NULL)".into(),
+                        None,
+                    )
+                    .to_log_bytes_issued(1, None, false, true, false),
+                },
+                RaftLogEntry {
+                    index: 3,
+                    term: 1,
+                    command: MultiRaftCmd::execute_ddl(
+                        1,
+                        "ALTER TABLE t_raft_strict UPDATE f64 = NULL, f32 = NULL WHERE id = 1"
+                            .into(),
+                        None,
+                    )
+                    .to_log_bytes_issued(1, None, false, true, false),
+                },
+            ],
+            leader_commit: 3,
+        };
+        let (resp, should_apply) = follower.handle_append_entries_deferred(&ae).unwrap();
+        assert!(resp.success && should_apply);
+        follower.apply_committed().unwrap();
+        assert_eq!(follower.status().unwrap().last_applied, 3);
+        let qr = raft_db
+            .query("SELECT id, f64, f32 FROM t_raft_strict ORDER BY id")
+            .unwrap();
+        assert_eq!(qr.rows.len(), 2);
+        assert_eq!(qr.rows[0][1], JsonValue::Null);
+        assert_eq!(qr.rows[0][2], JsonValue::Null);
+        assert_eq!(qr.rows[1][1], JsonValue::Null);
+        assert_eq!(qr.rows[1][2], JsonValue::Null);
+
+        drop(follower);
+        drop(raft_db);
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn replicated_sql_non_finite_float_evaluation_follows_apply_level() {
+        use crate::cluster::apply_level::{ApplyLevelScope, LEVEL_NON_NULLABLE_FLOAT_CHECKS};
+
+        let dir = temp_dir("mr_sql_nf_apply_level");
+        let db = span_parts_db(&dir);
+        db.query(
+            "CREATE TABLE t_sql_nf (id UInt64, a Nullable(Float64), b Nullable(Float32)) \
+             ENGINE = MergeTree ORDER BY id",
+        )
+        .unwrap();
+
+        // At apply_level = 1, replicated SQL preserves legacy NULL evaluation & rejects unary `+`.
+        {
+            let _scope = ScopedRaftApplyEntry::enter(0, 20);
+            let _level = ApplyLevelScope::enter(1);
+            let qr = db
+                .query_as_role_replicated_apply(
+                    "SELECT inf, -inf, nan, toFloat64('inf'), toFloat32('-inf'), \
+                     accurateCastOrNull('nan', 'Float64'), toFloat64OrNull('inf'), \
+                     CAST('inf' AS Float64) + 1.0",
+                    None,
+                )
+                .unwrap();
+            assert_eq!(qr.rows.len(), 1);
+            for (idx, cell) in qr.rows[0].iter().enumerate() {
+                assert_eq!(
+                    *cell,
+                    JsonValue::Null,
+                    "apply_level=1 column {idx} must preserve legacy NULL"
+                );
+            }
+            assert!(
+                db.query_as_role_replicated_apply("SELECT +inf", None)
+                    .is_err(),
+                "apply_level=1 must reject unary `+` matching legacy parser"
+            );
+            db.query_as_role_replicated_apply(
+                "INSERT INTO t_sql_nf VALUES (1, inf, toFloat32('-inf'))",
+                None,
+            )
+            .unwrap();
+        }
+        let lvl1_row = db
+            .query("SELECT id, a, b FROM t_sql_nf WHERE id = 1")
+            .unwrap();
+        assert_eq!(lvl1_row.rows[0][1], JsonValue::Null);
+        assert_eq!(lvl1_row.rows[0][2], JsonValue::Null);
+
+        // At apply_level = 2 (LEVEL_NON_NULLABLE_FLOAT_CHECKS), replicated SQL produces exact IEEE
+        // non-finite floats matching direct local queries.
+        {
+            let _scope = ScopedRaftApplyEntry::enter(0, 21);
+            let _level = ApplyLevelScope::enter(LEVEL_NON_NULLABLE_FLOAT_CHECKS);
+            let qr = db
+                .query_as_role_replicated_apply(
+                    "SELECT inf, -inf, nan, +inf, toFloat64('inf'), toFloat32('-inf'), \
+                     accurateCastOrNull('nan', 'Float64'), toFloat64OrNull('inf'), inf + 1.0",
+                    None,
+                )
+                .unwrap();
+            assert_eq!(qr.rows.len(), 1);
+            let row = &qr.rows[0];
+            assert_eq!(row[0].as_f64().unwrap().to_bits(), f64::INFINITY.to_bits());
+            assert_eq!(row[1].as_f64().unwrap().to_bits(), f64::NEG_INFINITY.to_bits());
+            assert!(row[2].as_f64().unwrap().is_nan());
+            assert_eq!(row[3].as_f64().unwrap().to_bits(), f64::INFINITY.to_bits());
+            assert_eq!(row[4].as_f64().unwrap().to_bits(), f64::INFINITY.to_bits());
+            assert_eq!(row[5].as_f64().unwrap().to_bits(), f64::NEG_INFINITY.to_bits());
+            assert!(row[6].as_f64().unwrap().is_nan());
+            assert_eq!(row[7].as_f64().unwrap().to_bits(), f64::INFINITY.to_bits());
+            assert_eq!(row[8].as_f64().unwrap().to_bits(), f64::INFINITY.to_bits());
+            db.query_as_role_replicated_apply(
+                "INSERT INTO t_sql_nf VALUES (2, inf, toFloat32('-inf'))",
+                None,
+            )
+            .unwrap();
+        }
+        let lvl2_row = db
+            .query("SELECT id, a, b FROM t_sql_nf WHERE id = 2")
+            .unwrap();
+        assert_eq!(
+            lvl2_row.rows[0][1].as_f64().unwrap().to_bits(),
+            f64::INFINITY.to_bits()
+        );
+        assert_eq!(
+            lvl2_row.rows[0][2].as_f64().unwrap().to_bits(),
+            f64::NEG_INFINITY.to_bits()
+        );
+
+        // Direct local query also evaluates non-finite floats.
+        let direct = db.query("SELECT +inf, -inf, nan, inf + 1.0").unwrap();
+        assert_eq!(
+            direct.rows[0][0].as_f64().unwrap().to_bits(),
+            f64::INFINITY.to_bits()
+        );
+        assert_eq!(
+            direct.rows[0][1].as_f64().unwrap().to_bits(),
+            f64::NEG_INFINITY.to_bits()
+        );
+        assert!(direct.rows[0][2].as_f64().unwrap().is_nan());
+        assert_eq!(
+            direct.rows[0][3].as_f64().unwrap().to_bits(),
+            f64::INFINITY.to_bits()
+        );
+
+        // `Span::from_json` `attrs_number` non-finite parsing AND `format_cell` NaN text also
+        // follow apply level (level 1 matches legacy release; level 2 & standalone use new rules).
+        db.query("CREATE TABLE t_nan_text (id Int64, f Float64) ENGINE = MergeTree ORDER BY id")
+            .unwrap();
+        db.query("INSERT INTO t_nan_text VALUES (1, nan)").unwrap();
+        let span_attrs_num_json = json::parse(
+            r#"{"name":"attrs_num_gate","attrs_number":{"a":"inf","b":"NaN","c":"infinity","d":"-Infinity","z":"3.5"}}"#,
+        )
+        .unwrap();
+        {
+            let _scope = ScopedRaftApplyEntry::enter(0, 22);
+            let _level = ApplyLevelScope::enter(1);
+            let sp = Span::from_json(&span_attrs_num_json).unwrap();
+            assert_eq!(sp.attributes.get("a"), Some(&JsonValue::String("inf".into())));
+            assert_eq!(sp.attributes.get("b"), Some(&JsonValue::String("NaN".into())));
+            assert_eq!(
+                sp.attributes.get("c"),
+                Some(&JsonValue::String("infinity".into()))
+            );
+            assert_eq!(
+                sp.attributes.get("d"),
+                Some(&JsonValue::String("-Infinity".into()))
+            );
+            assert_eq!(sp.attributes.get("z"), Some(&JsonValue::Float(3.5)));
+            assert_eq!(
+                crate::query::executor::format_cell(&JsonValue::Float(f64::NAN)),
+                "NaN"
+            );
+            let cast_qr = db
+                .query_as_role_replicated_apply("SELECT CAST(CAST('nan' AS Float64) AS String)", None)
+                .unwrap();
+            assert_eq!(cast_qr.rows[0][0], JsonValue::String("NaN".into()));
+            let nan_txt = db
+                .query_as_role_replicated_apply(
+                    "SELECT f || '' AS s, f LIKE 'NaN' AS l, match(toString(f), '^NaN$') AS r \
+                     FROM t_nan_text",
+                    None,
+                )
+                .unwrap();
+            assert_eq!(
+                nan_txt.rows,
+                vec![vec![
+                    JsonValue::String("NaN".into()),
+                    JsonValue::Bool(true),
+                    JsonValue::Bool(true),
+                ]]
+            );
+        }
+        {
+            let _scope = ScopedRaftApplyEntry::enter(0, 23);
+            let _level = ApplyLevelScope::enter(LEVEL_NON_NULLABLE_FLOAT_CHECKS);
+            let sp = Span::from_json(&span_attrs_num_json).unwrap();
+            assert_eq!(
+                sp.attributes["a"].as_f64().unwrap().to_bits(),
+                f64::INFINITY.to_bits()
+            );
+            assert!(sp.attributes["b"].as_f64().unwrap().is_nan());
+            assert_eq!(
+                sp.attributes["c"].as_f64().unwrap().to_bits(),
+                f64::INFINITY.to_bits()
+            );
+            assert_eq!(
+                sp.attributes["d"].as_f64().unwrap().to_bits(),
+                f64::NEG_INFINITY.to_bits()
+            );
+            assert_eq!(
+                crate::query::executor::format_cell(&JsonValue::Float(f64::NAN)),
+                "nan"
+            );
+            let cast_qr = db
+                .query_as_role_replicated_apply("SELECT CAST(nan AS String)", None)
+                .unwrap();
+            assert_eq!(cast_qr.rows[0][0], JsonValue::String("nan".into()));
+        }
+        let sp_direct = Span::from_json(&span_attrs_num_json).unwrap();
+        assert_eq!(
+            sp_direct.attributes["a"].as_f64().unwrap().to_bits(),
+            f64::INFINITY.to_bits()
+        );
+        assert!(sp_direct.attributes["b"].as_f64().unwrap().is_nan());
+        assert_eq!(
+            sp_direct.attributes["c"].as_f64().unwrap().to_bits(),
+            f64::INFINITY.to_bits()
+        );
+        assert_eq!(
+            sp_direct.attributes["d"].as_f64().unwrap().to_bits(),
+            f64::NEG_INFINITY.to_bits()
+        );
+        assert_eq!(
+            crate::query::executor::format_cell(&JsonValue::Float(f64::NAN)),
+            "nan"
+        );
+
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn multiraft_level1_morsel_workers_inherit_apply_level() {
+        use crate::cluster::apply_level::{
+            ApplyLevelScope, LEVEL_NON_NULLABLE_FLOAT_CHECKS, apply_semantics_at_least,
+        };
+
+        let dir = temp_dir("mr_nf_morsel_apply_level");
+        let db = TrajectDb::open(crate::DbConfig::new(&dir)).unwrap();
+        let tid1 = TraceId::new_random();
+        db.ingest_span(Span {
+            trace_id: tid1,
+            span_id: SpanId::new_random(),
+            name: "inf".into(),
+            start_ns: 1_760_000_000_000_000_000,
+            end_ns: 1_760_000_000_001_000_000,
+            ..Span::default()
+        })
+        .unwrap();
+        db.flush().unwrap();
+        let tid2 = TraceId::new_random();
+        db.ingest_span(Span {
+            trace_id: tid2,
+            span_id: SpanId::new_random(),
+            name: "inf".into(),
+            start_ns: 1_760_000_001_000_000_000,
+            end_ns: 1_760_000_001_001_000_000,
+            ..Span::default()
+        })
+        .unwrap();
+        db.flush().unwrap();
+
+        {
+            let _scope = ScopedRaftApplyEntry::enter(0, 1);
+            let _level = ApplyLevelScope::enter(1);
+            let flags = crate::query::morsel::run_scoped_map(4, 8, |_| {
+                apply_semantics_at_least(LEVEL_NON_NULLABLE_FLOAT_CHECKS)
+            });
+            assert!(
+                flags.iter().all(|f| !*f),
+                "morsel workers must inherit level 1 apply semantics: {flags:?}"
+            );
+            let qr = db
+                .query_as_role_replicated_apply(
+                    "SELECT span_id FROM spans WHERE isInfinite(toFloat64(name))",
+                    None,
+                )
+                .unwrap();
+            assert_eq!(
+                qr.rows.len(),
+                0,
+                "level-1 replicated apply over multiple span segments must evaluate toFloat64('inf') as NULL"
+            );
+        }
+
+        // Outside replicated apply, both segments match.
+        let direct = db
+            .query("SELECT span_id FROM spans WHERE isInfinite(toFloat64(name))")
+            .unwrap();
+        assert_eq!(direct.rows.len(), 2);
+
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn multiraft_apply_local_http_write_otlp_span_activates_feature_and_snapshots_losslessly() {
+        fn pb_varint(mut v: u64, out: &mut Vec<u8>) {
+            loop {
+                let mut b = (v & 0x7f) as u8;
+                v >>= 7;
+                if v != 0 {
+                    b |= 0x80;
+                }
+                out.push(b);
+                if v == 0 {
+                    break;
+                }
+            }
+        }
+        fn pb_len(field: u32, payload: &[u8], out: &mut Vec<u8>) {
+            pb_varint(((field as u64) << 3) | 2, out);
+            pb_varint(payload.len() as u64, out);
+            out.extend_from_slice(payload);
+        }
+        fn pb_fixed64(field: u32, val: u64, out: &mut Vec<u8>) {
+            pb_varint(((field as u64) << 3) | 1, out);
+            out.extend_from_slice(&val.to_le_bytes());
+        }
+        fn pb_kv_double(key: &str, val: f64) -> Vec<u8> {
+            let mut any_val = Vec::new();
+            pb_fixed64(4, val.to_bits(), &mut any_val);
+            let mut kv = Vec::new();
+            pb_len(1, key.as_bytes(), &mut kv);
+            pb_len(2, &any_val, &mut kv);
+            kv
+        }
+
+        let dir = temp_dir("mr_http_otlp_nf_snap");
+        let leader_db = span_parts_db(&dir.join("leader"));
+        let leader = span_parts_leader(&dir.join("leader"), leader_db.clone(), false);
+        set_peer_caps(&leader, 2, Some(advertised_capabilities()));
+        set_peer_caps(&leader, 3, Some(advertised_capabilities()));
+
+        let tid = TraceId::new_random();
+        let sid = SpanId::new_random();
+        let nan_payload = f64::from_bits(0x7ff8_0000_0000_cafe);
+
+        let mut span_pb = Vec::new();
+        pb_len(1, &tid.0, &mut span_pb);
+        pb_len(2, &sid.0, &mut span_pb);
+        pb_len(5, b"http_otlp_nf_span", &mut span_pb);
+        pb_fixed64(7, 1_760_000_000_000_000_000, &mut span_pb);
+        pb_fixed64(8, 1_760_000_000_001_000_000, &mut span_pb);
+        pb_len(9, &pb_kv_double("pos_inf", f64::INFINITY), &mut span_pb);
+        pb_len(9, &pb_kv_double("neg_inf", f64::NEG_INFINITY), &mut span_pb);
+        pb_len(9, &pb_kv_double("nan_p", nan_payload), &mut span_pb);
+
+        let mut scope_spans = Vec::new();
+        pb_len(2, &span_pb, &mut scope_spans);
+        let mut resource_spans = Vec::new();
+        pb_len(2, &scope_spans, &mut resource_spans);
+        let mut otlp_pb = Vec::new();
+        pb_len(1, &resource_spans, &mut otlp_pb);
+
+        let mut headers = BTreeMap::new();
+        headers.insert("content-type".into(), "application/x-protobuf".into());
+        let http_cmd = MultiRaftCmd::ApplyLocalHttpWrite {
+            fencing_term: 0,
+            method: "POST".into(),
+            path: "/v1/traces".into(),
+            query: String::new(),
+            body_b64: crate::codec::base64::base64_encode(&otlp_pb),
+            headers,
+            auth_token: None,
+            principal: None,
+        };
+        let (idx, _, _) = leader.propose_cmd_local(http_cmd, None).unwrap().unwrap();
+        assert_eq!(
+            proposed_cmd_at(&leader, idx - 1),
+            MultiRaftCmd::ActivateFeature {
+                feature: NON_FINITE_FLOAT_FEATURE.to_string(),
+            },
+            "ApplyLocalHttpWrite OTLP span write with non-finite floats must activate non_finite_float_v1"
+        );
+        commit_through(&leader, idx);
+        assert_eq!(
+            leader.status().unwrap().active_features,
+            vec![NON_FINITE_FLOAT_FEATURE.to_string()]
+        );
+
+        let snap_idx = leader.force_compact_snapshot().unwrap();
+        assert!(snap_idx >= idx);
+        let (term, manifest, snap_term) = {
+            let rt = leader.runtime.lock().unwrap();
+            (
+                rt.node.current_term,
+                SnapshotStreamManifest::try_from_bytes(&rt.node.snapshot_data)
+                    .expect("stream snapshot manifest"),
+                rt.node.snapshot_term,
+            )
+        };
+        let chunks_dir = PathBuf::from(&manifest.chunks_dir);
+        let follower_db = span_parts_db(&dir.join("follower"));
+        let mut peers = HashMap::new();
+        peers.insert(1u64, "127.0.0.1:19981".to_string());
+        let follower = ShardRaftGroup::open(ShardRaftConfig::new(
+            0,
+            2,
+            "127.0.0.1:0",
+            peers,
+            dir.join("follower").join("raft"),
+            follower_db.clone(),
+        ))
+        .unwrap();
+        for seq in 0..manifest.chunk_count {
+            let disk = fs::read(chunks_dir.join(format!("chunk_{seq:06}.bin"))).unwrap();
+            let bytes =
+                decrypt_snapshot_chunk_from_disk(0, manifest.applied_index, seq, &disk, None)
+                    .unwrap();
+            let req = InstallSnapshotReq {
+                term,
+                leader_id: 1,
+                last_included_index: snap_idx,
+                last_included_term: snap_term,
+                data: bytes,
+            };
+            let is_done = seq + 1 == manifest.chunk_count;
+            assert!(
+                follower
+                    .handle_install_snapshot_chunk(&req, seq, manifest.chunk_count, is_done)
+                    .unwrap()
+                    .success
+            );
+        }
+        assert_eq!(
+            follower.status().unwrap().active_features,
+            vec![NON_FINITE_FLOAT_FEATURE.to_string()]
+        );
+        let installed = follower_db
+            .get_trace_spans_hydrated_by_str(&tid.to_hex())
+            .unwrap();
+        assert_eq!(installed.len(), 1);
+        assert_eq!(
+            installed[0].attributes["pos_inf"].as_f64().unwrap().to_bits(),
+            f64::INFINITY.to_bits()
+        );
+        assert_eq!(
+            installed[0].attributes["neg_inf"].as_f64().unwrap().to_bits(),
+            f64::NEG_INFINITY.to_bits()
+        );
+        assert_eq!(
+            installed[0].attributes["nan_p"].as_f64().unwrap().to_bits(),
+            nan_payload.to_bits()
+        );
+
+        drop(follower);
+        drop(follower_db);
+        drop(leader);
+        drop(leader_db);
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
 
 /// Routed replication of non-legacy Raft ops, and how the router reads propose refusals.
@@ -38551,5 +40034,307 @@ mod routed_replication_tests {
         node.set_partitioned(false);
         node.stop();
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn multiraft_preserves_non_finite_floats_in_spans_and_custom_rows() {
+        let dir = temp_dir("multiraft_non_finite_floats");
+        let db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("db"))).unwrap());
+        db.query(
+            "CREATE TABLE mr_nf (\
+                id Int64, \
+                f Float64, \
+                arr Array(Float64), \
+                mp Map(String, Float64)\
+             ) ENGINE = MergeTree ORDER BY id",
+        )
+        .unwrap();
+
+        let nan_payload_pos = f64::from_bits(0x7ff8_0000_0000_cafe);
+        let nan_payload_neg = f64::from_bits(0xfff8_0000_0000_beef);
+
+        let tid = TraceId::new_random();
+        let sid = SpanId::new_random();
+        let mut attrs = BTreeMap::new();
+        attrs.insert("pos_inf".into(), JsonValue::Float(f64::INFINITY));
+        attrs.insert("neg_inf".into(), JsonValue::Float(f64::NEG_INFINITY));
+        attrs.insert("nan_p".into(), JsonValue::Float(nan_payload_pos));
+        attrs.insert("nan_n".into(), JsonValue::Float(nan_payload_neg));
+        attrs.insert(
+            "arr_f".into(),
+            JsonValue::Array(vec![
+                JsonValue::Float(f64::INFINITY),
+                JsonValue::Float(f64::NEG_INFINITY),
+                JsonValue::Float(nan_payload_pos),
+            ]),
+        );
+        let span = Span {
+            trace_id: tid,
+            span_id: sid,
+            name: "mr_nf_span".into(),
+            start_ns: 1_760_000_000_000_000_000,
+            end_ns: 1_760_000_000_001_000_000,
+            attributes: attrs,
+            ..Span::default()
+        };
+
+        // 1. Direct wire round-trip of MultiRaftCmd::from_spans.
+        let span_cmd = MultiRaftCmd::from_spans(1, std::slice::from_ref(&span));
+        let span_cmd_rt = MultiRaftCmd::from_bytes(&span_cmd.to_bytes()).unwrap();
+        let MultiRaftCmd::IngestSpanBatch { spans_json, .. } = span_cmd_rt else {
+            panic!("expected IngestSpanBatch");
+        };
+        let parsed_spans = MultiRaftCmd::parse_spans_json(&spans_json).unwrap();
+        assert_eq!(parsed_spans.len(), 1);
+        assert_eq!(
+            parsed_spans[0].attributes["pos_inf"].as_f64().unwrap().to_bits(),
+            f64::INFINITY.to_bits()
+        );
+        assert_eq!(
+            parsed_spans[0].attributes["neg_inf"].as_f64().unwrap().to_bits(),
+            f64::NEG_INFINITY.to_bits()
+        );
+        assert_eq!(
+            parsed_spans[0].attributes["nan_p"].as_f64().unwrap().to_bits(),
+            nan_payload_pos.to_bits()
+        );
+        assert_eq!(
+            parsed_spans[0].attributes["nan_n"].as_f64().unwrap().to_bits(),
+            nan_payload_neg.to_bits()
+        );
+
+        // 2. Propose & apply both IngestSpanBatch and InsertCustomRows through a ShardRaftGroup.
+        let leader = ShardRaftGroup::open(ShardRaftConfig::new(
+            0,
+            1,
+            "127.0.0.1:0",
+            HashMap::new(),
+            dir.join("n1"),
+            db.clone(),
+        ))
+        .unwrap();
+        let _ = leader.trigger_election().unwrap();
+        leader.apply_committed().unwrap();
+
+        leader
+            .propose_cmd_local(MultiRaftCmd::from_spans(0, std::slice::from_ref(&span)), None)
+            .unwrap()
+            .unwrap();
+
+        let mut ct_row = BTreeMap::new();
+        ct_row.insert("id".into(), JsonValue::Int(1));
+        ct_row.insert("f".into(), JsonValue::Float(nan_payload_pos));
+        ct_row.insert(
+            "arr".into(),
+            JsonValue::Array(vec![
+                JsonValue::Float(f64::INFINITY),
+                JsonValue::Float(f64::NEG_INFINITY),
+                JsonValue::Float(nan_payload_neg),
+            ]),
+        );
+        let mut mp = BTreeMap::new();
+        mp.insert("inf".into(), JsonValue::Float(f64::INFINITY));
+        mp.insert("nan".into(), JsonValue::Float(nan_payload_pos));
+        ct_row.insert("mp".into(), JsonValue::Object(mp));
+        let rows_json = JsonValue::Array(vec![JsonValue::Object(ct_row)]).to_internal_string();
+
+        leader
+            .propose_cmd_local(
+                MultiRaftCmd::insert_custom_rows(0, "mr_nf".into(), rows_json, None),
+                None,
+            )
+            .unwrap()
+            .unwrap();
+        leader.apply_committed().unwrap();
+
+        let stored_spans = db.get_trace_spans_hydrated_by_str(&tid.to_hex()).unwrap();
+        assert_eq!(stored_spans.len(), 1);
+        assert_eq!(
+            stored_spans[0].attributes["pos_inf"].as_f64().unwrap().to_bits(),
+            f64::INFINITY.to_bits()
+        );
+        assert_eq!(
+            stored_spans[0].attributes["nan_p"].as_f64().unwrap().to_bits(),
+            nan_payload_pos.to_bits()
+        );
+
+        let qr = db.query("SELECT id, f, arr, mp FROM mr_nf ORDER BY id").unwrap();
+        assert_eq!(qr.rows.len(), 1);
+        assert_eq!(qr.rows[0][1].as_f64().unwrap().to_bits(), nan_payload_pos.to_bits());
+        let arr = qr.rows[0][2].as_array().unwrap();
+        assert_eq!(arr[0].as_f64().unwrap().to_bits(), f64::INFINITY.to_bits());
+        assert_eq!(arr[1].as_f64().unwrap().to_bits(), f64::NEG_INFINITY.to_bits());
+        assert_eq!(arr[2].as_f64().unwrap().to_bits(), nan_payload_neg.to_bits());
+        let mp_out = qr.rows[0][3].as_object().unwrap();
+        assert_eq!(mp_out["inf"].as_f64().unwrap().to_bits(), f64::INFINITY.to_bits());
+        assert_eq!(mp_out["nan"].as_f64().unwrap().to_bits(), nan_payload_pos.to_bits());
+
+        drop(leader);
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn router_non_finite_float_follows_live_activation_state_not_stale_cache() {
+        let nf_span = || {
+            let mut attrs = BTreeMap::new();
+            attrs.insert("pos_inf".into(), JsonValue::Float(f64::INFINITY));
+            Span {
+                trace_id: TraceId::new_random(),
+                span_id: SpanId::new_random(),
+                name: "router_nf".into(),
+                attributes: attrs,
+                ..Span::default()
+            }
+        };
+        let status_json = |node_id: u64,
+                           role: &str,
+                           apply_level: u32,
+                           ops: &[String],
+                           active_features: &[&str]| {
+            let mut m = BTreeMap::new();
+            m.insert("shard_id".into(), JsonValue::Int(0));
+            m.insert("node_id".into(), JsonValue::Int(node_id as i64));
+            m.insert("role".into(), JsonValue::String(role.into()));
+            m.insert(
+                "protocol_version".into(),
+                JsonValue::Int(i64::from(ROUTED_REPLICATION_PROTOCOL_VERSION)),
+            );
+            m.insert("apply_level".into(), JsonValue::Int(i64::from(apply_level)));
+            m.insert(
+                "supported_ops".into(),
+                JsonValue::Array(ops.iter().cloned().map(JsonValue::String).collect()),
+            );
+            m.insert(
+                "active_features".into(),
+                JsonValue::Array(
+                    active_features
+                        .iter()
+                        .map(|s| JsonValue::String((*s).into()))
+                        .collect(),
+                ),
+            );
+            JsonValue::Object(m).to_canonical_string()
+        };
+
+        // Case A: Stale negative capability cache is bypassed by live `/status`; upgraded leader
+        // receives lossless internal float encoding (`\u0000__tdb_f64_bits`).
+        let received_a: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let recv_a_bg = received_a.clone();
+        let upgraded_status = status_json(
+            1,
+            "LEADER",
+            1,
+            &advertised_capabilities(),
+            &[NON_FINITE_FLOAT_FEATURE],
+        );
+        let (addr_a, stop_a) = spawn_raft_stub(move |line, body| {
+            if line.contains("/status") {
+                return (200, upgraded_status.clone());
+            }
+            if line.contains("/propose") {
+                recv_a_bg.lock().unwrap().push(body.to_string());
+                return (200, COMMITTED.to_string());
+            }
+            (404, r#"{"error":"not found"}"#.into())
+        });
+        let router_a = two_replica_router(&addr_a, "127.0.0.1:1");
+        // Seed a stale legacy cache lacking `non_finite_float_v1`.
+        router_a
+            .tracker()
+            .update_replica_supported_ops(0, &addr_a, all_ops());
+        router_a
+            .propose_span_batch_quorum(0, vec![nf_span()], Duration::from_secs(3))
+            .unwrap();
+        let bodies_a = received_a.lock().unwrap().clone();
+        assert_eq!(bodies_a.len(), 1);
+        assert!(
+            bodies_a[0].contains("__tdb_f64_bits"),
+            "upgraded leader must receive lossless internal float encoding despite stale cache: {}",
+            bodies_a[0]
+        );
+        assert!(router_a.tracker().shard_non_finite_float_activated(0));
+        stop_a.store(true, Ordering::Release);
+
+        // Case B: Once the group has activated `non_finite_float_v1` (observed on sibling
+        // replica 2), proposing to a legacy leader (replica 1 without `non_finite_float_v1`)
+        // MUST refuse cleanly and send ZERO downgraded `/propose` RPCs.
+        let legacy_proposes = Arc::new(AtomicUsize::new(0));
+        let legacy_proposes_bg = legacy_proposes.clone();
+        let legacy_leader_status = status_json(1, "LEADER", 1, &all_ops(), &[]);
+        let (legacy_addr, stop_legacy) = spawn_raft_stub(move |line, _| {
+            if line.contains("/status") {
+                return (200, legacy_leader_status.clone());
+            }
+            if line.contains("/propose") {
+                legacy_proposes_bg.fetch_add(1, Ordering::SeqCst);
+                return (200, COMMITTED.to_string());
+            }
+            (404, r#"{"error":"not found"}"#.into())
+        });
+        let activated_follower_status = status_json(
+            2,
+            "FOLLOWER",
+            1,
+            &advertised_capabilities(),
+            &[NON_FINITE_FLOAT_FEATURE],
+        );
+        let (activated_addr, stop_activated) = spawn_raft_stub(move |line, _| {
+            if line.contains("/status") {
+                return (200, activated_follower_status.clone());
+            }
+            (404, r#"{"error":"not found"}"#.into())
+        });
+        let router_b = two_replica_router(&legacy_addr, &activated_addr);
+        let err_b = router_b
+            .propose_span_batch_quorum(0, vec![nf_span()], Duration::from_secs(3))
+            .expect_err("router must refuse rather than silently downgrade after activation");
+        assert!(
+            err_b.to_string().contains(NON_FINITE_FLOAT_FEATURE),
+            "unexpected refusal: {err_b}"
+        );
+        assert_eq!(
+            legacy_proposes.load(Ordering::SeqCst),
+            0,
+            "legacy leader must never receive a downgraded propose after shard activation"
+        );
+        stop_legacy.store(true, Ordering::Release);
+        stop_activated.store(true, Ordering::Release);
+
+        // Case C: Pre-activation mixed-version shard (all replicas pre-activation, legacy leader):
+        // router downgrades to canonical JSON (`null`, no internal tags) cleanly.
+        let received_c: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let recv_c_bg = received_c.clone();
+        let pre_act_leader = status_json(1, "LEADER", 1, &all_ops(), &[]);
+        let (pre_a, stop_pre_a) = spawn_raft_stub(move |line, body| {
+            if line.contains("/status") {
+                return (200, pre_act_leader.clone());
+            }
+            if line.contains("/propose") {
+                recv_c_bg.lock().unwrap().push(body.to_string());
+                return (200, COMMITTED.to_string());
+            }
+            (404, r#"{"error":"not found"}"#.into())
+        });
+        let pre_act_follower = status_json(2, "FOLLOWER", 1, &advertised_capabilities(), &[]);
+        let (pre_b, stop_pre_b) = spawn_raft_stub(move |line, _| {
+            if line.contains("/status") {
+                return (200, pre_act_follower.clone());
+            }
+            (404, r#"{"error":"not found"}"#.into())
+        });
+        let router_c = two_replica_router(&pre_a, &pre_b);
+        router_c
+            .propose_span_batch_quorum(0, vec![nf_span()], Duration::from_secs(3))
+            .unwrap();
+        let bodies_c = received_c.lock().unwrap().clone();
+        assert_eq!(bodies_c.len(), 1);
+        assert!(
+            !bodies_c[0].contains("__tdb_f64_bits") && !bodies_c[0].contains("__tdb_esc_"),
+            "pre-activation legacy leader must receive canonical JSON: {}",
+            bodies_c[0]
+        );
+        stop_pre_a.store(true, Ordering::Release);
+        stop_pre_b.store(true, Ordering::Release);
     }
 }

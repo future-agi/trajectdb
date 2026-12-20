@@ -16,6 +16,8 @@ mod custom_table_delete_rows_and_cleanup;
 mod custom_table_recovery_fail_closed;
 #[path = "e2e_backup_tape_and_query_regressions.rs"]
 mod e2e_backup_tape_and_query_regressions;
+#[path = "e2e_non_finite_float_preservation.rs"]
+mod e2e_non_finite_float_preservation;
 #[path = "e2e_object_store_timed_publisher.rs"]
 mod e2e_object_store_timed_publisher;
 #[path = "e2e_remote_ctseg_mount_round_trips.rs"]

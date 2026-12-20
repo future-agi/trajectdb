@@ -133,7 +133,7 @@ fn tsv_row(row: &[JsonValue], types: &[String]) -> String {
                     b.to_string()
                 }
             }
-            other => escape_tsv(&other.to_canonical_string()),
+            other => escape_tsv(&other.to_tsv_string()),
         })
         .collect();
     let mut line = cells.join("\t");

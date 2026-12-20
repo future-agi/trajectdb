@@ -8612,7 +8612,7 @@ fn format_clickhouse_tsv_rows(rows: &[Vec<JsonValue>], col_types: &[String], out
                     Some(date) => escape_clickhouse_tsv(&date),
                     None => i.to_string(),
                 },
-                JsonValue::Float(f) => format!("{f}"),
+                JsonValue::Float(f) => crate::codec::json::format_f64_shortest(*f),
                 JsonValue::Bool(b) => {
                     if col_types
                         .get(idx)
@@ -8624,7 +8624,7 @@ fn format_clickhouse_tsv_rows(rows: &[Vec<JsonValue>], col_types: &[String], out
                     }
                 }
                 other => {
-                    escape_clickhouse_tsv(&sanitize_public_json(other).to_canonical_string())
+                    escape_clickhouse_tsv(&sanitize_public_json(other).to_tsv_string())
                 }
             })
             .collect();

@@ -1066,7 +1066,7 @@ pub fn escape_csv_cell(v: &JsonValue) -> String {
         JsonValue::Null => String::new(),
         JsonValue::Bool(b) => b.to_string(),
         JsonValue::Int(i) => i.to_string(),
-        JsonValue::Float(f) => format!("{f}"),
+        JsonValue::Float(f) => crate::codec::json::format_f64_shortest(*f),
         JsonValue::String(x) => x.clone(),
         other => other.to_canonical_string(),
     };

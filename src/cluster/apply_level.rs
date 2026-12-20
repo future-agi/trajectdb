@@ -28,7 +28,7 @@
 //! | Level | Meaning |
 //! |-------|---------|
 //! | 1 | The apply semantics of this release. Inside a Multi-Raft entry, the checks listed for level 2 keep their earlier, permissive behaviour, except that an SQL entry whose leader stamped it with `strict_write_values` (every peer advertised that capability) gets the value checks of a direct statement: undecodable `Array`, `Tuple` and `Map` text is refused, and so is a `Vector(N)` value that does not hold `N` finite numbers. A dataset write is checked strictly at apply only when the leader marks the payload with `_tdb_raft_strict_version`. A migration record or rollback whose statement fails with a deterministic error is recorded as the entry's outcome on every replica, which keeps applying ([`LEVEL_MIGRATION_STATEMENT_ERRORS`], `TRA-15`). |
-//! | 2 | Reserved; no build defines it yet. An entry at level 2 applies the current single-node semantics for exact fractional interval multipliers and the calendar INTERVAL error ([`LEVEL_EXACT_INTERVAL_MULTIPLIER`]), NULL and nonnumeric INTERVAL counts ([`LEVEL_INTERVAL_COUNT_CHECKS`]), function-name checks in computed columns and analytics operands ([`LEVEL_ADDED_FUNCTION_CHECKS`]), the group key and aggregate argument check of an incremental materialized view body ([`LEVEL_MV_BODY_CHECKS`]), strict container text for `Array`, `Tuple` and `Map` columns ([`LEVEL_STRICT_CONTAINER_TEXT`]), the numeric index of an `IN (subquery)` set for a declared column operand in DML ([`LEVEL_IN_SUBQUERY_DECLARED_OPERAND_INDEX`]), skipping an empty regular expression match that starts where the previous match ended ([`LEVEL_REGEX_ADJACENT_EMPTY_MATCH_SKIP`]), and the `not_found` error class on a ClickHouse HTTP insert into a table that does not exist ([`LEVEL_CLICKHOUSE_INSERT_MISSING_TABLE_CLASS`]). |
+//! | 2 | Reserved; no build defines it yet. An entry at level 2 applies the current single-node semantics for exact fractional interval multipliers and the calendar INTERVAL error ([`LEVEL_EXACT_INTERVAL_MULTIPLIER`]), NULL and nonnumeric INTERVAL counts ([`LEVEL_INTERVAL_COUNT_CHECKS`]), function-name checks in computed columns and analytics operands ([`LEVEL_ADDED_FUNCTION_CHECKS`]), the group key and aggregate argument check of an incremental materialized view body ([`LEVEL_MV_BODY_CHECKS`]), strict container text for `Array`, `Tuple` and `Map` columns ([`LEVEL_STRICT_CONTAINER_TEXT`]), non-Nullable `Float32`/`Float64` NULL refusal ([`LEVEL_NON_NULLABLE_FLOAT_CHECKS`]), the numeric index of an `IN (subquery)` set for a declared column operand in DML ([`LEVEL_IN_SUBQUERY_DECLARED_OPERAND_INDEX`]), skipping an empty regular expression match that starts where the previous match ended ([`LEVEL_REGEX_ADJACENT_EMPTY_MATCH_SKIP`]), and the `not_found` error class on a ClickHouse HTTP insert into a table that does not exist ([`LEVEL_CLICKHOUSE_INSERT_MISSING_TABLE_CLASS`]). |
 //!
 //! The leader stamps the shard's recorded level. Rules for later levels:
 //!
@@ -97,6 +97,14 @@ pub const LEVEL_MV_BODY_CHECKS: u32 = 2;
 /// `strict_write_values` (every peer advertised that capability) is checked the same way.
 pub const LEVEL_STRICT_CONTAINER_TEXT: u32 = 2;
 
+/// First level at which Multi-Raft apply refuses `NULL` in non-Nullable `Float32`/`Float64`
+/// columns on inserted and updated rows and adopts IEEE-754 non-finite float SQL evaluation
+/// semantics (`inf`/`nan` identifiers, unary `+`, `toFloat*`/cast, and non-finite arithmetic).
+/// Below it (even when `strict_write_values` is stamped), committed replicated entries keep the
+/// earlier permissive coercion and legacy `NULL` float evaluation during rolling upgrades and log
+/// replay.
+pub const LEVEL_NON_NULLABLE_FLOAT_CHECKS: u32 = 2;
+
 /// First level at which Multi-Raft apply builds the numeric index of an `IN (subquery)` set for a
 /// declared column operand of a DML statement, as a direct statement does: an `Int64` 500 then
 /// matches the text '500.0', and a `String` '500' matches the number 500. Below it, apply builds
@@ -148,6 +156,11 @@ pub struct ApplyLevelScope {
 impl ApplyLevelScope {
     pub fn enter(level: u32) -> Self {
         let prev = CURRENT_APPLY_LEVEL.with(|c| c.replace(Some(level)));
+        Self { prev }
+    }
+
+    pub(crate) fn enter_opt(level: Option<u32>) -> Self {
+        let prev = CURRENT_APPLY_LEVEL.with(|c| c.replace(level));
         Self { prev }
     }
 }
@@ -231,6 +244,12 @@ fn scoped_apply_level() -> Option<u32> {
     CURRENT_APPLY_LEVEL.with(|c| c.get()).or_else(|| {
         crate::cluster::multi_raft::current_raft_apply_entry().map(|_| APPLY_LEVEL_UNSTAMPED)
     })
+}
+
+/// Snapshot the calling thread's apply level so scoped worker pool threads can re-enter it via
+/// [`ApplyLevelScope::enter_opt`] and evaluate replicated-entry semantics identically.
+pub(crate) fn scoped_apply_level_for_worker() -> Option<u32> {
+    scoped_apply_level()
 }
 
 /// Apply level of the Multi-Raft entry applied on this thread, or [`APPLY_LEVEL_MAX`] outside

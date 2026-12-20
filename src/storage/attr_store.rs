@@ -1179,6 +1179,7 @@ enum TypedVal {
     Float(f64),
     Bool(bool),
     Str(String),
+    Json(JsonValue),
 }
 
 impl ShreddedAttrBlock {
@@ -1323,6 +1324,11 @@ impl ShreddedAttrBlock {
                         forms[0] = Some(if *b { "true".into() } else { "false".into() });
                         1
                     }
+                    TypedVal::Json(_) => {
+                        key_val_ok = false;
+                        trigram_ok = false;
+                        continue;
+                    }
                 };
 
                 for v_low in forms.into_iter().take(form_count).flatten() {
@@ -1420,7 +1426,7 @@ impl ShreddedAttrBlock {
             } else {
                 let tail_entries = entries
                     .into_iter()
-                    .map(|(r, v)| (r, typed_to_json(&v).to_canonical_string()))
+                    .map(|(r, v)| (r, typed_to_json(&v).to_internal_string()))
                     .collect();
                 tail_map.insert(key, tail_entries);
             }
@@ -2519,7 +2525,11 @@ fn flatten_typed(
         JsonValue::Object(map) => {
             unindexed_val_keys.insert(prefix.to_ascii_lowercase());
             if depth >= MAX_ATTR_NESTING_DEPTH {
-                Some(TypedVal::Str(val.to_canonical_string()))
+                if val.contains_non_finite_float() {
+                    Some(TypedVal::Json(val.clone()))
+                } else {
+                    Some(TypedVal::Str(val.to_canonical_string()))
+                }
             } else {
                 for (k, v) in map {
                     if *emitted >= MAX_ATTR_KEYS_PER_SPAN {
@@ -2542,7 +2552,11 @@ fn flatten_typed(
         }
         JsonValue::Array(_) => {
             unindexed_val_keys.insert(prefix.to_ascii_lowercase());
-            Some(TypedVal::Str(val.to_canonical_string()))
+            if val.contains_non_finite_float() {
+                Some(TypedVal::Json(val.clone()))
+            } else {
+                Some(TypedVal::Str(val.to_canonical_string()))
+            }
         }
     };
     if let Some(value) = scalar {
@@ -2586,6 +2600,7 @@ fn typed_to_json(v: &TypedVal) -> JsonValue {
         TypedVal::Float(f) => JsonValue::Float(*f),
         TypedVal::Bool(b) => JsonValue::Bool(*b),
         TypedVal::Str(s) => JsonValue::String(s.clone()),
+        TypedVal::Json(j) => j.clone(),
     }
 }
 
@@ -2600,6 +2615,7 @@ fn encode_subcolumn(entries: &[(u32, TypedVal)]) -> Option<(AttrZoneMap, Vec<u8>
         TypedVal::Float(_) => AttrColType::Float64,
         TypedVal::Bool(_) => AttrColType::Bool,
         TypedVal::Str(_) => AttrColType::String,
+        TypedVal::Json(_) => return None,
     };
 
     let row_ids: Vec<u64> = entries.iter().map(|(r, _)| *r as u64).collect();
@@ -2625,6 +2641,7 @@ fn encode_subcolumn(entries: &[(u32, TypedVal)]) -> Option<(AttrZoneMap, Vec<u8>
             encode_i64_column_with_profile(&vals, CompressionProfile::Fast)
         }
         AttrColType::Float64 => {
+            let mut all_finite = true;
             let vals: Vec<f64> = entries
                 .iter()
                 .map(|(_, v)| {
@@ -2632,11 +2649,19 @@ fn encode_subcolumn(entries: &[(u32, TypedVal)]) -> Option<(AttrZoneMap, Vec<u8>
                         TypedVal::Float(f) => *f,
                         _ => unreachable!("single type checked above"),
                     };
-                    min_num = Some(min_num.map_or(f, |m| m.min(f)));
-                    max_num = Some(max_num.map_or(f, |m| m.max(f)));
+                    if f.is_finite() {
+                        min_num = Some(min_num.map_or(f, |m| m.min(f)));
+                        max_num = Some(max_num.map_or(f, |m| m.max(f)));
+                    } else {
+                        all_finite = false;
+                    }
                     f
                 })
                 .collect();
+            if !all_finite {
+                min_num = None;
+                max_num = None;
+            }
             encode_f64_column_with_profile(&vals, CompressionProfile::Fast)
         }
         AttrColType::Bool => {
@@ -2959,7 +2984,7 @@ fn decode_tail_bucket_slice(comp: &[u8], target_key: &str) -> Result<DecodedAttr
                 let s = std::str::from_utf8(&raw[pos..vend])
                     .map_err(|e| DbError::Corruption(e.to_string()))?;
                 pos = vend;
-                let jv = json::parse(s).unwrap_or_else(|_| JsonValue::String(s.to_string()));
+                let jv = json::parse_internal(s).unwrap_or_else(|_| JsonValue::String(s.to_string()));
                 map.insert(r, jv);
             }
             break;

@@ -557,7 +557,7 @@ impl SubcolumnarAttrStore {
             let end = (start + tile_rows).min(n);
             tile_raw.clear();
             for map in residual_rows[start..end].iter().flatten() {
-                let s = JsonValue::Object(map.clone()).to_canonical_string();
+                let s = JsonValue::Object(map.clone()).to_internal_string();
                 let b = s.as_bytes();
                 varint::encode_u64(b.len() as u64, &mut tile_raw);
                 tile_raw.extend_from_slice(b);
@@ -984,7 +984,7 @@ impl SubcolumnarAttrStore {
                 let json_str = std::str::from_utf8(&raw[pos..send])
                     .map_err(|e| DbError::Corruption(format!("SHRD01 invalid utf8 residual: {e}")))?;
                 pos = send;
-                if let Ok(JsonValue::Object(map)) = json::parse(json_str)
+                if let Ok(JsonValue::Object(map)) = json::parse_internal(json_str)
                     && let Some(rv) = map.get(key)
                     && eval_json_attr_pred(rv, op, val)
                 {
@@ -1047,7 +1047,7 @@ impl SubcolumnarAttrStore {
                     let s = std::str::from_utf8(&raw[pos..send]).map_err(|e| {
                         DbError::Corruption(format!("SHRD01 invalid utf8 residual: {e}"))
                     })?;
-                    let parsed = json::parse(s).map_err(|e| {
+                    let parsed = json::parse_internal(s).map_err(|e| {
                         DbError::Corruption(format!("SHRD01 corrupt residual JSON: {e}"))
                     })?;
                     if let JsonValue::Object(rmap) = parsed {
@@ -1131,7 +1131,7 @@ impl SubcolumnarAttrStore {
                     DbError::Corruption(format!("SHRD01 invalid utf8 residual: {e}"))
                 })?;
                 pos = send;
-                let parsed = json::parse(s)
+                let parsed = json::parse_internal(s)
                     .map_err(|e| DbError::Corruption(format!("SHRD01 corrupt residual JSON: {e}")))?;
                 if let JsonValue::Object(rmap) = parsed {
                     for (k, v) in rmap {

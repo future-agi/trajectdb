@@ -5970,7 +5970,12 @@ fn coerce_f64(val: &JsonValue) -> JsonValue {
             .trim()
             .parse::<f64>()
             .ok()
-            .filter(|f| f.is_finite())
+            .filter(|f| {
+                f.is_finite()
+                    || crate::cluster::apply_level::apply_semantics_at_least(
+                        crate::cluster::apply_level::LEVEL_NON_NULLABLE_FLOAT_CHECKS,
+                    )
+            })
             .map(JsonValue::Float)
             .unwrap_or_else(|| val.clone()),
         other => other.clone(),
@@ -6172,7 +6177,10 @@ pub fn eval_default_expr(expr: &str) -> JsonValue {
         return JsonValue::Int(i);
     }
     if let Ok(f) = trimmed.parse::<f64>()
-        && f.is_finite()
+        && (f.is_finite()
+            || crate::cluster::apply_level::apply_semantics_at_least(
+                crate::cluster::apply_level::LEVEL_NON_NULLABLE_FLOAT_CHECKS,
+            ))
     {
         return JsonValue::Float(f);
     }
@@ -8458,10 +8466,29 @@ impl CustomColDef {
 
     /// Validate before the permissive read-time coercion can turn bad
     /// elements into NULLs. Both WAL and bulk inserts prepare complete batches.
-    fn prepare_insert_value(&self, value: &JsonValue) -> Result<JsonValue> {
+    fn prepare_insert_value_with_options(
+        &self,
+        value: &JsonValue,
+        enforce_non_nullable_float: bool,
+    ) -> Result<JsonValue> {
+        let nullable = self.col_type.is_nullable();
         let mut ty = &self.col_type;
         while let CustomColType::Nullable(inner) | CustomColType::LowCardinality(inner) = ty {
             ty = inner;
+        }
+        if enforce_non_nullable_float
+            && !nullable
+            && matches!(ty, CustomColType::Float32 | CustomColType::Float64)
+        {
+            let coerced = self.col_type.coerce_value(value);
+            if matches!(coerced, JsonValue::Null) {
+                return Err(DbError::InvalidArgument(format!(
+                    "cannot insert NULL into non-Nullable column '{}' of type {}",
+                    self.name,
+                    self.col_type.to_ch_type_str()
+                )));
+            }
+            return Ok(coerced);
         }
         let CustomColType::Vector(dim) = ty else {
             return Ok(self.col_type.coerce_value(value));
@@ -8498,11 +8525,12 @@ impl CustomColDef {
         Ok(JsonValue::Array(elements))
     }
 
-    /// The insert-time value check of [`Self::prepare_insert_value`], whose only refusals are
-    /// for `Vector(N)` values, for a caller that judges a value without storing it, such as a
-    /// coordinator that checks a migration before sending it to the replicas.
+    /// The insert-time value check of [`Self::prepare_insert_value_with_options`], whose only
+    /// refusals are for `Vector(N)` values, for a caller that judges a value without storing it,
+    /// such as a coordinator that checks a migration before sending it to the replicas.
     pub(crate) fn check_insert_value(&self, value: &JsonValue) -> Result<()> {
-        self.prepare_insert_value(value).map(|_| ())
+        self.prepare_insert_value_with_options(value, false)
+            .map(|_| ())
     }
 
     /// TRA-308: refuse a caller-supplied string that an `Array`, `Tuple` or `Map` column would
@@ -10165,13 +10193,13 @@ impl CustomTablesRemoteManifest {
     }
 
     pub fn to_json_bytes(&self) -> Vec<u8> {
-        self.to_json().to_canonical_string().into_bytes()
+        self.to_json().to_internal_string().into_bytes()
     }
 
     pub fn from_json_bytes(bytes: &[u8]) -> Result<Self> {
         let s = std::str::from_utf8(bytes)
             .map_err(|e| DbError::Corruption(format!("remote ctseg manifest utf8: {e}")))?;
-        let v = json::parse(s)?;
+        let v = json::parse_internal(s)?;
         let version = v.get("version").and_then(|x| x.as_u64()).unwrap_or(1) as u32;
         if version != Self::CURRENT_VERSION {
             return Err(DbError::Corruption(format!(
@@ -13272,7 +13300,7 @@ impl CustomTableStore {
             for col in &state.schema.columns {
                 if let Some(value) = row.get(&col.name) {
                     // Only `Vector(N)` (also inside `Nullable`/`LowCardinality`) can fail here.
-                    col.prepare_insert_value(value)?;
+                    col.prepare_insert_value_with_options(value, false)?;
                 }
             }
         }
@@ -29524,14 +29552,27 @@ impl CustomTableStore {
         let mut root = BTreeMap::new();
         root.insert("version".into(), JsonValue::Int(2));
         root.insert("tables".into(), JsonValue::Array(entries));
-        Ok(JsonValue::Object(root).to_canonical_string().into_bytes())
+        Ok(JsonValue::Object(root).to_internal_string().into_bytes())
     }
 
     /// Hydrate custom tables from bytes produced by [`Self::export_state_bytes`],
     /// writing rows directly into compressed `.ctseg` segments on disk.
     pub fn import_state_bytes(&self, bytes: &[u8]) -> Result<()> {
+        self.import_state_bytes_with_internal_floats(bytes, true)
+    }
+
+    /// [`Self::import_state_bytes`], choosing whether internal non-finite float tags are decoded.
+    pub fn import_state_bytes_with_internal_floats(
+        &self,
+        bytes: &[u8],
+        use_internal_floats: bool,
+    ) -> Result<()> {
         let text = std::str::from_utf8(bytes).map_err(|e| DbError::Corruption(e.to_string()))?;
-        let parsed = json::parse(text)?;
+        let parsed = if use_internal_floats {
+            json::parse_internal(text)?
+        } else {
+            json::parse(text)?
+        };
         type ImportedTableState = (CustomTableSchema, u64, Vec<StoredRow>, Vec<(String, usize)>);
         let mut imported: Vec<ImportedTableState> = Vec::new();
         if let Some(arr) = parsed.get("tables").and_then(|x| x.as_array()) {
@@ -29654,6 +29695,20 @@ impl CustomTableStore {
     pub fn stream_snapshot_chunks<F>(
         &self,
         target_chunk_bytes: usize,
+        emit: F,
+    ) -> Result<()>
+    where
+        F: FnMut(String) -> Result<()>,
+    {
+        self.stream_snapshot_chunks_with_internal_floats(target_chunk_bytes, true, emit)
+    }
+
+    /// [`Self::stream_snapshot_chunks`], choosing whether non-finite floats use lossless internal
+    /// JSON tags (`use_internal_floats = true`) or legacy canonical RFC-8259 JSON (`false`).
+    pub fn stream_snapshot_chunks_with_internal_floats<F>(
+        &self,
+        target_chunk_bytes: usize,
+        use_internal_floats: bool,
         mut emit: F,
     ) -> Result<()>
     where
@@ -29705,11 +29760,13 @@ impl CustomTableStore {
             hdr.insert("v".into(), JsonValue::Int(2));
             hdr.insert("reset".into(), JsonValue::Bool(true));
             hdr.insert("schemas".into(), JsonValue::Array(schema_entries));
-            (
-                names,
-                header_schemas,
-                JsonValue::Object(hdr).to_canonical_string(),
-            )
+            let hdr_json = JsonValue::Object(hdr);
+            let header_chunk = if use_internal_floats {
+                hdr_json.to_internal_string()
+            } else {
+                hdr_json.to_canonical_string()
+            };
+            (names, header_schemas, header_chunk)
         };
         emit(header_chunk)?;
 
@@ -29792,7 +29849,12 @@ impl CustomTableStore {
             let mut cur_count = 0usize;
 
             let mut push_row = |row: &StoredRow| -> Result<()> {
-                let row_str = row.to_json().to_canonical_string();
+                let row_json = row.to_json();
+                let row_str = if use_internal_floats {
+                    row_json.to_internal_string()
+                } else {
+                    row_json.to_canonical_string()
+                };
                 let sep_len = usize::from(cur_count > 0);
                 if cur_count > 0 && cur_buf.len() + sep_len + row_str.len() + 2 > budget {
                     cur_buf.push_str("]}");
@@ -29860,8 +29922,22 @@ impl CustomTableStore {
     /// Incrementally import a single bounded custom-table snapshot chunk produced by
     /// [`Self::stream_snapshot_chunks`] without holding the full table store in RAM.
     pub fn import_snapshot_chunk_bytes(&self, bytes: &[u8]) -> Result<()> {
+        self.import_snapshot_chunk_bytes_with_internal_floats(bytes, true)
+    }
+
+    /// [`Self::import_snapshot_chunk_bytes`], choosing whether internal non-finite float tags are
+    /// decoded (`use_internal_floats = true`) or parsed canonically (`false`).
+    pub fn import_snapshot_chunk_bytes_with_internal_floats(
+        &self,
+        bytes: &[u8],
+        use_internal_floats: bool,
+    ) -> Result<()> {
         let text = std::str::from_utf8(bytes).map_err(|e| DbError::Corruption(e.to_string()))?;
-        let parsed = json::parse(text)?;
+        let parsed = if use_internal_floats {
+            json::parse_internal(text)?
+        } else {
+            json::parse(text)?
+        };
         let is_reset = parsed
             .get("reset")
             .and_then(|x| x.as_bool())
@@ -30673,14 +30749,17 @@ fn normalize_mutated_row(
     let strict = crate::cluster::apply_level::apply_semantics_at_least(
         crate::cluster::apply_level::LEVEL_STRICT_CONTAINER_TEXT,
     ) || crate::cluster::multi_raft::strict_write_values_apply();
+    let enforce_non_nullable_float = crate::cluster::apply_level::apply_semantics_at_least(
+        crate::cluster::apply_level::LEVEL_NON_NULLABLE_FLOAT_CHECKS,
+    );
     for col in &schema.columns {
         if let Some(existing) = row.get(&col.name) {
             let changed = original.get(&col.name) != Some(existing);
             if strict && changed {
                 col.reject_undecodable_container_text(existing)?;
             }
-            let coerced = if strict && changed {
-                col.prepare_insert_value(existing)?
+            let coerced = if (strict || enforce_non_nullable_float) && changed {
+                col.prepare_insert_value_with_options(existing, enforce_non_nullable_float)?
             } else {
                 col.col_type.coerce_value(existing)
             };
@@ -30735,7 +30814,7 @@ fn write_table_manifest(
     manifest: &TableManifest,
     key_ring: Option<&KeyRing>,
 ) -> Result<()> {
-    let payload = manifest.to_json().to_canonical_string();
+    let payload = manifest.to_json().to_internal_string();
     let out_bytes: Vec<u8> = if let Some(kr) = key_ring.filter(|k| k.has_master_key()) {
         let aad = format!("ct:manifest:v1:{table_name}");
         kr.encrypt(aad.as_bytes(), payload.as_bytes())?
@@ -30769,7 +30848,7 @@ fn read_table_manifest(
     };
     let text = std::str::from_utf8(&json_bytes)
         .map_err(|e| DbError::Corruption(format!("manifest.json invalid UTF-8: {e}")))?;
-    let val = json::parse(text)?;
+    let val = json::parse_internal(text)?;
     TableManifest::from_json(&val)
 }
 
@@ -33487,7 +33566,7 @@ fn decode_catalog_root(raw_bytes: &[u8], key_ring: Option<&KeyRing>) -> Result<J
     };
     let raw = std::str::from_utf8(json_bytes)
         .map_err(|e| DbError::Corruption(format!("custom_tables catalog.json invalid UTF-8: {e}")))?;
-    json::parse(raw)
+    json::parse_internal(raw)
 }
 
 #[allow(clippy::type_complexity)]
@@ -33797,7 +33876,7 @@ fn encode_json_column_with_profile(
         if matches!(v, JsonValue::Null) {
             buf.extend_from_slice(&0u32.to_le_bytes());
         } else {
-            let s = v.to_canonical_string();
+            let s = v.to_internal_string();
             let b = s.as_bytes();
             buf.extend_from_slice(&(b.len() as u32).to_le_bytes());
             buf.extend_from_slice(b);
@@ -33991,7 +34070,7 @@ fn encode_shredded_rows_v2(
             }
         } else {
             for &mv in bucket {
-                vals.push(std::borrow::Cow::Owned(mv.to_canonical_string()));
+                vals.push(std::borrow::Cow::Owned(mv.to_internal_string()));
             }
         }
 
@@ -34698,7 +34777,7 @@ impl<'a> ParsedMapShredded<'a> {
         if self.all_values_str {
             Ok(JsonValue::String(s.to_string()))
         } else {
-            json::parse(s)
+            json::parse_internal(s)
         }
     }
 
@@ -38628,7 +38707,7 @@ fn encode_extra_column(extras: &[BTreeMap<String, JsonValue>]) -> Vec<u8> {
         if m.is_empty() {
             buf.extend_from_slice(&0u32.to_le_bytes());
         } else {
-            let s = JsonValue::Object(m.clone()).to_canonical_string();
+            let s = JsonValue::Object(m.clone()).to_internal_string();
             let b = s.as_bytes();
             buf.extend_from_slice(&(b.len() as u32).to_le_bytes());
             buf.extend_from_slice(b);
@@ -38938,7 +39017,7 @@ fn decode_column_block(raw: &[u8], row_count: usize, is_extra: bool) -> Result<D
                         }
                         let s = std::str::from_utf8(&body[pos..pos + len])
                             .map_err(|e| DbError::Corruption(e.to_string()))?;
-                        let val = json::parse(s)?;
+                        let val = json::parse_internal(s)?;
                         match val {
                             JsonValue::Object(m) => out.push(m),
                             _ => out.push(BTreeMap::new()),
@@ -38964,7 +39043,7 @@ fn decode_column_block(raw: &[u8], row_count: usize, is_extra: bool) -> Result<D
                         }
                         let s = std::str::from_utf8(&body[pos..pos + len])
                             .map_err(|e| DbError::Corruption(e.to_string()))?;
-                        out.push(json::parse(s)?);
+                        out.push(json::parse_internal(s)?);
                         pos += len;
                     }
                 }
@@ -42478,7 +42557,7 @@ fn decompress_ctseg_slice_verified(
 #[derive(Clone, Copy)]
 enum CtColParseKind {
     Int { min: i64, max: i64 },
-    Float { is_f32: bool },
+    Float { is_f32: bool, nullable: bool },
     Bool,
     Str,
 }
@@ -42548,8 +42627,14 @@ impl CtJsonColPlan {
                     min: 0,
                     max: i64::MAX,
                 },
-                CustomColType::Float32 => CtColParseKind::Float { is_f32: true },
-                CustomColType::Float64 => CtColParseKind::Float { is_f32: false },
+                CustomColType::Float32 => CtColParseKind::Float {
+                    is_f32: true,
+                    nullable: col.col_type.is_nullable(),
+                },
+                CustomColType::Float64 => CtColParseKind::Float {
+                    is_f32: false,
+                    nullable: col.col_type.is_nullable(),
+                },
                 CustomColType::Bool => CtColParseKind::Bool,
                 CustomColType::String => CtColParseKind::Str,
                 _ => return None,
@@ -43256,6 +43341,12 @@ fn parse_ndjson_chunk_columnar(
                     let already_seen = row_seen[c_idx];
                     match cur.try_consume_null() {
                         Ok(true) => {
+                            if matches!(
+                                plan.kinds[c_idx],
+                                CtColParseKind::Float { nullable: false, .. }
+                            ) {
+                                return CtChunkParseOutcome::Fallback;
+                            }
                             cols[c_idx].set_explicit_null(row_idx, already_seen);
                             row_seen[c_idx] = true;
                         }
@@ -43281,7 +43372,7 @@ fn parse_ndjson_chunk_columnar(
                                     return CtChunkParseOutcome::SyntaxErr(lineno, e.to_string());
                                 }
                             },
-                            CtColParseKind::Float { is_f32 } => match cur.parse_f64_val(is_f32) {
+                            CtColParseKind::Float { is_f32, .. } => match cur.parse_f64_val(is_f32) {
                                 Ok(v) => {
                                     let CtTypedColBuf::Float64 { vals, nulls, .. } =
                                         &mut cols[c_idx]
@@ -53025,7 +53116,7 @@ fn decode_column_block_selected(
                         if want {
                             let s = std::str::from_utf8(&body[pos..pos + len])
                                 .map_err(|e| DbError::Corruption(e.to_string()))?;
-                            let val = json::parse(s)?;
+                            let val = json::parse_internal(s)?;
                             match val {
                                 JsonValue::Object(m) => out.push(m),
                                 _ => out.push(BTreeMap::new()),
@@ -53058,7 +53149,7 @@ fn decode_column_block_selected(
                         if want {
                             let s = std::str::from_utf8(&body[pos..pos + len])
                                 .map_err(|e| DbError::Corruption(e.to_string()))?;
-                            out.push(json::parse(s)?);
+                            out.push(json::parse_internal(s)?);
                         }
                         pos += len;
                     }
@@ -54009,7 +54100,7 @@ fn filter_json_lines_block(
                 let s = std::str::from_utf8(&body[pos..pos + len])
                     .map_err(|e| DbError::Corruption(e.to_string()))?;
                 pos += len;
-                let val = json::parse(s)?;
+                let val = json::parse_internal(s)?;
                 if ops.iter().all(|op| op.matches_json(&val)) {
                     next.push(i);
                     if early_limit == Some(next.len()) {
@@ -54043,7 +54134,7 @@ fn filter_json_lines_block(
                 if active {
                     let s = std::str::from_utf8(&body[pos..pos + len])
                         .map_err(|e| DbError::Corruption(e.to_string()))?;
-                    let val = json::parse(s)?;
+                    let val = json::parse_internal(s)?;
                     if ops.iter().all(|op| op.matches_json(&val)) {
                         next.push(i);
                         if early_limit == Some(next.len()) {
@@ -100647,7 +100738,7 @@ fn read_snapshot_file(path: &Path) -> Result<(Vec<StoredRow>, u64)> {
         )));
     }
     let text = std::str::from_utf8(payload).map_err(|e| DbError::Corruption(e.to_string()))?;
-    let parsed = json::parse(text)?;
+    let parsed = json::parse_internal(text)?;
     let next_seq = hdr_next_seq
         .or_else(|| parsed.get("next_seq").and_then(|x| x.as_u64()))
         .unwrap_or(1);
@@ -100685,6 +100776,9 @@ fn coerce_custom_rows_for_schema(
     let check_container_text = crate::cluster::apply_level::apply_semantics_at_least(
         crate::cluster::apply_level::LEVEL_STRICT_CONTAINER_TEXT,
     ) || crate::cluster::multi_raft::strict_write_values_apply();
+    let enforce_non_nullable_float = crate::cluster::apply_level::apply_semantics_at_least(
+        crate::cluster::apply_level::LEVEL_NON_NULLABLE_FLOAT_CHECKS,
+    );
     let mut out = Vec::with_capacity(rows.len());
     for mut row in rows {
         if !schema.allow_extra_columns {
@@ -100695,14 +100789,17 @@ fn coerce_custom_rows_for_schema(
                 if check_container_text {
                     col.reject_undecodable_container_text(existing)?;
                 }
-                let coerced = col.prepare_insert_value(existing)?;
+                let coerced =
+                    col.prepare_insert_value_with_options(existing, enforce_non_nullable_float)?;
                 row.insert(col.name.clone(), coerced);
             } else if let Some(ref expr) = col.default_expr {
                 let raw = eval_default_expr(expr);
-                let coerced = col.prepare_insert_value(&raw)?;
+                let coerced =
+                    col.prepare_insert_value_with_options(&raw, enforce_non_nullable_float)?;
                 row.insert(col.name.clone(), coerced);
             } else if let Some(ref def) = col.default_value {
-                let coerced = col.prepare_insert_value(def)?;
+                let coerced =
+                    col.prepare_insert_value_with_options(def, enforce_non_nullable_float)?;
                 row.insert(col.name.clone(), coerced);
             } else if col.col_type.is_nullable() {
                 row.insert(col.name.clone(), JsonValue::Null);
@@ -100755,6 +100852,81 @@ fn strict_container_text_follows_the_entry_apply_level() {
         assert!(
             coerce_custom_rows_for_schema(&schema, rows()).is_err(),
             "an entry at the adopting level is checked like a direct insert"
+        );
+    });
+}
+
+#[cfg(test)]
+#[test]
+fn non_nullable_float_null_refusal_follows_the_entry_apply_level() {
+    use crate::cluster::apply_level::{ApplyLevelScope, LEVEL_NON_NULLABLE_FLOAT_CHECKS};
+    let schema = CustomTableSchema::new(
+        "apply_level_non_nullable_float",
+        vec![
+            CustomColDef::new("id", CustomColType::UInt64),
+            CustomColDef::new("score", CustomColType::Float64),
+            CustomColDef::new("score32", CustomColType::Float32),
+        ],
+        CustomTableEngine::MergeTree,
+        vec!["id".into()],
+    );
+    let declared: HashSet<String> = schema.columns.iter().map(|c| c.name.clone()).collect();
+    let rows = || {
+        vec![CustomRow::from([
+            ("id".into(), JsonValue::Int(1)),
+            ("score".into(), JsonValue::Null),
+            ("score32".into(), JsonValue::Null),
+        ])]
+    };
+    let original = CustomRow::from([
+        ("id".into(), JsonValue::Int(1)),
+        ("score".into(), JsonValue::Float(1.5)),
+        ("score32".into(), JsonValue::Float(2.5)),
+    ]);
+    let update_null = || {
+        let mut row = CustomRow::from([
+            ("id".into(), JsonValue::Int(1)),
+            ("score".into(), JsonValue::Null),
+            ("score32".into(), JsonValue::Null),
+        ]);
+        normalize_mutated_row(&mut row, &original, &schema, &declared)
+    };
+    assert!(
+        coerce_custom_rows_for_schema(&schema, rows()).is_err(),
+        "a direct insert refuses NULL in non-Nullable Float64/Float32"
+    );
+    assert!(
+        update_null().is_err(),
+        "a direct update refuses NULL in non-Nullable Float64/Float32"
+    );
+    crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 12, || {
+        assert!(
+            coerce_custom_rows_for_schema(&schema, rows()).is_ok(),
+            "an unstamped entry keeps permissive coercion"
+        );
+        assert!(
+            update_null().is_ok(),
+            "an unstamped update keeps permissive coercion"
+        );
+        {
+            let _level = ApplyLevelScope::enter(LEVEL_NON_NULLABLE_FLOAT_CHECKS - 1);
+            assert!(
+                coerce_custom_rows_for_schema(&schema, rows()).is_ok(),
+                "an entry below the adopting level keeps permissive coercion"
+            );
+            assert!(
+                update_null().is_ok(),
+                "an update below the adopting level keeps permissive coercion"
+            );
+        }
+        let _level = ApplyLevelScope::enter(LEVEL_NON_NULLABLE_FLOAT_CHECKS);
+        assert!(
+            coerce_custom_rows_for_schema(&schema, rows()).is_err(),
+            "an entry at the adopting level refuses NULL in non-Nullable Float64/Float32"
+        );
+        assert!(
+            update_null().is_err(),
+            "an update at the adopting level refuses NULL in non-Nullable Float64/Float32"
         );
     });
 }
@@ -100845,7 +101017,7 @@ fn encode_wal_batch_rows_json(
                 first.insert("raft_op_count".into(), JsonValue::Int(ocnt as i64));
             }
         }
-        let payload = JsonValue::Array(items).to_canonical_string().into_bytes();
+        let payload = JsonValue::Array(items).to_internal_string().into_bytes();
         return Ok((payload, false));
     }
     let kr = key_ring.ok_or_else(|| {
@@ -100860,7 +101032,7 @@ fn encode_wal_batch_rows_json(
             // Seal EVERY NamedKey column (including explicit/omitted `null`) so an attacker
             // can never strip a NamedKey field from a WAL frame to silently turn PII into NULL!
             let val = row_data.get(col_name).unwrap_or(&JsonValue::Null);
-            let pt = val.to_canonical_string().into_bytes();
+            let pt = val.to_internal_string().into_bytes();
             let aad = wal_named_col_aad(table_name, col_id, r.write_seq, key_name);
             let ct = kr.encrypt_named(key_name, &aad, &pt)?;
             let mut env = BTreeMap::new();
@@ -100889,7 +101061,7 @@ fn encode_wal_batch_rows_json(
     }
     Ok((
         JsonValue::Array(sealed_rows)
-            .to_canonical_string()
+            .to_internal_string()
             .into_bytes(),
         true,
     ))
@@ -100963,7 +101135,7 @@ fn decode_wal_frame_rows(
     };
 
     let text = std::str::from_utf8(json_bytes).map_err(|e| DbError::Corruption(e.to_string()))?;
-    let parsed = json::parse(text)?;
+    let parsed = json::parse_internal(text)?;
     let Some(arr) = parsed.as_array() else {
         return Err(DbError::Corruption(
             "WAL frame payload is not a JSON array".into(),
@@ -101036,7 +101208,7 @@ fn decode_wal_frame_rows(
                 let pt = kr.decrypt_named(key_name, &aad, &ct)?;
                 let pt_str =
                     std::str::from_utf8(&pt).map_err(|e| DbError::Corruption(e.to_string()))?;
-                let unsealed_val = json::parse(pt_str)?;
+                let unsealed_val = json::parse_internal(pt_str)?;
                 row_data.insert(col_name.to_string(), unsealed_val);
                 changed = true;
             }

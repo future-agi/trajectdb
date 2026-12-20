@@ -15919,7 +15919,7 @@ fn route_clickhouse_jsoneachrow_insert(
                                 );
                             }
                             if allow_direct_multiraft && !rows.is_empty() {
-                                let rjson = JsonValue::Array(rows).to_canonical_string();
+                                let rjson = JsonValue::Array(rows).to_internal_string();
                                 let rows_cmd =
                                     crate::cluster::multi_raft::MultiRaftCmd::insert_custom_rows_with_op_id(
                                         0,

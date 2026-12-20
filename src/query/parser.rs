@@ -6843,6 +6843,17 @@ impl Parser<'_> {
             self.leave_depth();
             return Ok(Expr::UnaryNeg(Box::new(inner?)));
         }
+        if matches!(self.peek(), Token::Plus)
+            && crate::cluster::apply_level::apply_semantics_at_least(
+                crate::cluster::apply_level::LEVEL_NON_NULLABLE_FLOAT_CHECKS,
+            )
+        {
+            self.advance();
+            self.enter_depth()?;
+            let inner = self.parse_unary();
+            self.leave_depth();
+            return inner;
+        }
         self.parse_postfix()
     }
 

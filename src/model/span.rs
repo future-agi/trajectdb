@@ -530,7 +530,7 @@ fn write_inline_messages(messages: &[ChatMessage], out: &mut Vec<u8>) {
         for (index, msg) in messages.iter().enumerate() {
             if let Some(parts) = &msg.parts {
                 varint::encode_u64(index as u64, out);
-                write_str(&JsonValue::Array(parts.to_vec()).to_canonical_string(), out);
+                write_str(&JsonValue::Array(parts.to_vec()).to_internal_string(), out);
             }
         }
     }
@@ -575,7 +575,7 @@ fn read_inline_messages(data: &[u8]) -> Result<Vec<ChatMessage>> {
             if index >= count || messages[index as usize].parts.is_some() {
                 return Err(DbError::Codec("invalid inline parts index".into()));
             }
-            let JsonValue::Array(parts) = json::parse(&read_str(data, &mut pos)?)? else {
+            let JsonValue::Array(parts) = json::parse_internal(&read_str(data, &mut pos)?)? else {
                 return Err(DbError::Codec("invalid inline parts array".into()));
             };
             messages[index as usize].parts = Some(Arc::from(parts));
@@ -1128,10 +1128,10 @@ impl Span {
         for t in &self.tags {
             write_str(t, &mut out);
         }
-        let attrs_json = JsonValue::Object(self.attributes.clone()).to_canonical_string();
+        let attrs_json = JsonValue::Object(self.attributes.clone()).to_internal_string();
         write_str(&attrs_json, &mut out);
         let events_json =
-            JsonValue::Array(self.events.iter().map(|e| e.to_json()).collect()).to_canonical_string();
+            JsonValue::Array(self.events.iter().map(|e| e.to_json()).collect()).to_internal_string();
         write_str(&events_json, &mut out);
         match &self.embedding {
             Some(emb) => {
@@ -1234,7 +1234,7 @@ impl Span {
         let attributes = if attrs_str.is_empty() || attrs_str == "{}" {
             BTreeMap::new()
         } else {
-            json::parse(&attrs_str)?
+            json::parse_internal(&attrs_str)?
                 .as_object()
                 .cloned()
                 .unwrap_or_default()
@@ -1243,7 +1243,7 @@ impl Span {
         let events = if events_str.is_empty() || events_str == "[]" {
             Vec::new()
         } else {
-            json::parse(&events_str)?
+            json::parse_internal(&events_str)?
                 .as_array()
                 .map(|a| a.iter().filter_map(SpanEvent::from_json).collect())
                 .unwrap_or_default()
@@ -1721,16 +1721,19 @@ impl Span {
             }
         }
         if let Some(obj) = v.get("attrs_number").and_then(|x| x.as_object()) {
+            let allow_nf = crate::cluster::apply_level::apply_semantics_at_least(
+                crate::cluster::apply_level::LEVEL_NON_NULLABLE_FLOAT_CHECKS,
+            );
             for (k, val) in obj {
                 if !matches!(val, JsonValue::Null) && !s.attributes.contains_key(k) {
                     let nv = match val {
                         JsonValue::Int(i) => JsonValue::Int(*i),
-                        JsonValue::Float(f) if f.is_finite() => JsonValue::Float(*f),
+                        JsonValue::Float(f) if allow_nf || f.is_finite() => JsonValue::Float(*f),
                         JsonValue::String(st) => {
                             if let Ok(i) = st.trim().parse::<i64>() {
                                 JsonValue::Int(i)
                             } else if let Ok(f) = st.trim().parse::<f64>()
-                                && f.is_finite()
+                                && (allow_nf || f.is_finite())
                             {
                                 JsonValue::Float(f)
                             } else {

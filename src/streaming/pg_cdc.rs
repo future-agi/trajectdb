@@ -12539,11 +12539,21 @@ impl PgMirrorRunner {
         let mut row: CustomRow = BTreeMap::new();
         for (col, val) in rel.columns.iter().zip(tuple.iter()) {
             let jv = match val {
-                PgTupleCol::Null => JsonValue::Null,
+                PgTupleCol::Null => {
+                    if is_tombstone && matches!(col.type_oid, 700 | 701) {
+                        JsonValue::Float(0.0)
+                    } else {
+                        JsonValue::Null
+                    }
+                }
                 PgTupleCol::Text(s) => pg_text_value_to_json(col.type_oid, s),
                 PgTupleCol::UnchangedToast => {
                     if is_tombstone {
-                        JsonValue::Null
+                        if matches!(col.type_oid, 700 | 701) {
+                            JsonValue::Float(0.0)
+                        } else {
+                            JsonValue::Null
+                        }
                     } else if let Some(existing) = prev_row
                         .and_then(|p| p.get(&col.name))
                         .filter(|v| !matches!(v, JsonValue::Null))
@@ -18408,6 +18418,130 @@ mod tests {
                 "{label}"
             );
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pg_mirror_delete_tombstone_succeeds_on_not_null_float_table() {
+        let dir = std::env::temp_dir().join(format!(
+            "trajectdb_pg_mirror_not_null_float_del_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Arc::new(TrajectDb::open(crate::DbConfig::new(dir.join("db"))).unwrap());
+        let ddl = build_create_mirror_table_ddl(
+            "pg_nf_del",
+            &[
+                ("id".into(), 20, false),
+                ("score".into(), 701, false),
+                ("weight".into(), 700, false),
+            ],
+            &["id".into()],
+            PgCdcCompatColumns::default(),
+        )
+        .unwrap();
+        db.query(&ddl).unwrap();
+
+        let sink: Arc<dyn PgCdcSink> = Arc::new(LocalTrajectDbSink::new(db.clone()));
+        let mut cfg = PgMirrorConfig::new(
+            "127.0.0.1",
+            1,
+            "postgres",
+            "u",
+            "p",
+            "slot_nf_del",
+            "pub_nf_del",
+            dir.join("ck.pgcd"),
+        );
+        cfg.network_policy = NetworkEndpointPolicy {
+            allow_private_endpoints_for_test: true,
+        };
+        let runner = PgMirrorRunner::new(cfg, sink).unwrap();
+
+        let rel = PgRelation {
+            rel_id: 3001,
+            namespace: "public".into(),
+            name: "pg_nf_del".into(),
+            replica_identity: b'd',
+            columns: vec![
+                PgRelationColumn {
+                    is_key: true,
+                    name: "id".into(),
+                    type_oid: 20,
+                    type_mod: -1,
+                },
+                PgRelationColumn {
+                    is_key: false,
+                    name: "score".into(),
+                    type_oid: 701,
+                    type_mod: -1,
+                },
+                PgRelationColumn {
+                    is_key: false,
+                    name: "weight".into(),
+                    type_oid: 700,
+                    type_mod: -1,
+                },
+            ],
+        };
+
+        let mut live_row = runner
+            .build_row_from_tuple(
+                &rel,
+                &[
+                    PgTupleCol::Text("1".into()),
+                    PgTupleCol::Text("3.5".into()),
+                    PgTupleCol::Text("1.25".into()),
+                ],
+                None,
+                false,
+            )
+            .unwrap();
+        live_row.insert(
+            PgCdcCompatColumns::default().version_col().into(),
+            JsonValue::Int(1),
+        );
+        live_row.insert(
+            PgCdcCompatColumns::default().is_deleted_col().into(),
+            JsonValue::Int(0),
+        );
+        db.custom_tables()
+            .insert_rows("pg_nf_del", vec![live_row])
+            .unwrap();
+        assert_eq!(
+            db.query("SELECT count() FROM pg_nf_del").unwrap().rows,
+            vec![vec![JsonValue::Int(1)]]
+        );
+
+        // Key-only DELETE old_tuple (non-key NOT NULL real/double precision columns arrive as Null).
+        let mut tomb = runner
+            .build_tombstone_from_tuple(
+                &rel,
+                &[
+                    PgTupleCol::Text("1".into()),
+                    PgTupleCol::Null,
+                    PgTupleCol::Null,
+                ],
+            )
+            .unwrap();
+        tomb.insert(
+            PgCdcCompatColumns::default().version_col().into(),
+            JsonValue::Int(2),
+        );
+        tomb.insert(
+            PgCdcCompatColumns::default().is_deleted_col().into(),
+            JsonValue::Int(1),
+        );
+        db.custom_tables()
+            .insert_rows("pg_nf_del", vec![tomb])
+            .expect("DELETE tombstone on NOT NULL float table must succeed");
+        assert_eq!(
+            db.query("SELECT count() FROM pg_nf_del FINAL").unwrap().rows,
+            vec![vec![JsonValue::Int(0)]],
+            "tombstoned row must disappear under ReplacingMergeTree FINAL"
+        );
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
