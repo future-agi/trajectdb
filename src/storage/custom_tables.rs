@@ -39,7 +39,7 @@ use crate::crypto::aead::{is_aead_envelope, validate_named_key_name, zeroize_byt
 use crate::crypto::crc32c::crc32c;
 use crate::error::{DbError, Result};
 use crate::model::ids::{now_unix_nanos, TraceId};
-use crate::model::span::parse_timestamp_str_to_ns;
+use crate::model::span::{epoch_i64_to_ns, epoch_u64_to_ns, parse_timestamp_str_to_ns};
 use crate::query::morsel::{run_scoped_limited, run_scoped_map};
 use crate::storage::learned_index::PgmIndex;
 use crate::storage::object_store::{ByteRange, ObjectStore};
@@ -6388,11 +6388,15 @@ impl ZoneMapRange {
                         false
                     }
                 }
-                ZoneMapRange::Float { min, max } => t
-                    .parse::<f64>()
-                    .ok()
-                    .filter(|f| f.is_finite())
-                    .is_none_or(|v| v >= *min && v <= *max),
+                ZoneMapRange::Float { min, max } => {
+                    if is_temporal {
+                        return true;
+                    }
+                    t.parse::<f64>()
+                        .ok()
+                        .filter(|f| f.is_finite())
+                        .is_none_or(|v| v >= *min && v <= *max)
+                }
             },
             CtColPred::InStr(_, list) => {
                 if list.is_empty() {
@@ -6473,11 +6477,15 @@ impl ZoneMapRange {
                         false
                     }
                 }
-                ZoneMapRange::Float { max, .. } => t
-                    .parse::<f64>()
-                    .ok()
-                    .filter(|f| f.is_finite())
-                    .is_none_or(|v| *max >= v),
+                ZoneMapRange::Float { max, .. } => {
+                    if is_temporal {
+                        return true;
+                    }
+                    t.parse::<f64>()
+                        .ok()
+                        .filter(|f| f.is_finite())
+                        .is_none_or(|v| *max >= v)
+                }
             },
             CtColPred::GtStr(_, t) => match self {
                 ZoneMapRange::Str { max, .. } => {
@@ -6510,11 +6518,15 @@ impl ZoneMapRange {
                         false
                     }
                 }
-                ZoneMapRange::Float { max, .. } => t
-                    .parse::<f64>()
-                    .ok()
-                    .filter(|f| f.is_finite())
-                    .is_none_or(|v| *max > v),
+                ZoneMapRange::Float { max, .. } => {
+                    if is_temporal {
+                        return true;
+                    }
+                    t.parse::<f64>()
+                        .ok()
+                        .filter(|f| f.is_finite())
+                        .is_none_or(|v| *max > v)
+                }
             },
             CtColPred::LteStr(_, t) => match self {
                 ZoneMapRange::Str { min, .. } => {
@@ -6547,11 +6559,15 @@ impl ZoneMapRange {
                         false
                     }
                 }
-                ZoneMapRange::Float { min, .. } => t
-                    .parse::<f64>()
-                    .ok()
-                    .filter(|f| f.is_finite())
-                    .is_none_or(|v| *min <= v),
+                ZoneMapRange::Float { min, .. } => {
+                    if is_temporal {
+                        return true;
+                    }
+                    t.parse::<f64>()
+                        .ok()
+                        .filter(|f| f.is_finite())
+                        .is_none_or(|v| *min <= v)
+                }
             },
             CtColPred::LtStr(_, t) => match self {
                 ZoneMapRange::Str { min, .. } => {
@@ -6584,11 +6600,15 @@ impl ZoneMapRange {
                         false
                     }
                 }
-                ZoneMapRange::Float { min, .. } => t
-                    .parse::<f64>()
-                    .ok()
-                    .filter(|f| f.is_finite())
-                    .is_none_or(|v| *min < v),
+                ZoneMapRange::Float { min, .. } => {
+                    if is_temporal {
+                        return true;
+                    }
+                    t.parse::<f64>()
+                        .ok()
+                        .filter(|f| f.is_finite())
+                        .is_none_or(|v| *min < v)
+                }
             },
             CtColPred::EqNum(_, target) => {
                 if target.is_nan() {
@@ -6784,11 +6804,16 @@ impl ZoneMapRange {
                             .is_none_or(|v| !(*min == *max && *min == v))
                     }
                 }
-                ZoneMapRange::Float { min, max } => target
-                    .parse::<f64>()
-                    .ok()
-                    .filter(|f| f.is_finite())
-                    .is_none_or(|v| !(*min == *max && *min == v)),
+                ZoneMapRange::Float { min, max } => {
+                    if is_temporal {
+                        return true;
+                    }
+                    target
+                        .parse::<f64>()
+                        .ok()
+                        .filter(|f| f.is_finite())
+                        .is_none_or(|v| !(*min == *max && *min == v))
+                }
             },
             CtColPred::NotEqNum(_, target) => {
                 if target.is_nan() {
@@ -7204,7 +7229,8 @@ impl ZoneMapRange {
                     }
                 }
                 ZoneMapRange::Float { min, max } => {
-                    !min.is_nan()
+                    !is_temporal
+                        && !min.is_nan()
                         && !max.is_nan()
                         && t.parse::<f64>()
                             .ok()
@@ -7244,7 +7270,8 @@ impl ZoneMapRange {
                     }
                 }
                 ZoneMapRange::Float { min, max } => {
-                    !min.is_nan()
+                    !is_temporal
+                        && !min.is_nan()
                         && !max.is_nan()
                         && t.parse::<f64>()
                             .ok()
@@ -7284,7 +7311,8 @@ impl ZoneMapRange {
                     }
                 }
                 ZoneMapRange::Float { min, max } => {
-                    !min.is_nan()
+                    !is_temporal
+                        && !min.is_nan()
                         && !max.is_nan()
                         && t.parse::<f64>()
                             .ok()
@@ -7324,7 +7352,8 @@ impl ZoneMapRange {
                     }
                 }
                 ZoneMapRange::Float { min, max } => {
-                    !min.is_nan()
+                    !is_temporal
+                        && !min.is_nan()
                         && !max.is_nan()
                         && t.parse::<f64>()
                             .ok()
@@ -7368,7 +7397,8 @@ impl ZoneMapRange {
                     }
                 }
                 ZoneMapRange::Float { min, max } => {
-                    !min.is_nan()
+                    !is_temporal
+                        && !min.is_nan()
                         && !max.is_nan()
                         && *min == *max
                         && t.parse::<f64>()
@@ -7409,7 +7439,8 @@ impl ZoneMapRange {
                     }
                 }
                 ZoneMapRange::Float { min, max } => {
-                    !min.is_nan()
+                    !is_temporal
+                        && !min.is_nan()
                         && !max.is_nan()
                         && t.parse::<f64>()
                             .ok()
@@ -22728,9 +22759,15 @@ impl CustomTableStore {
             let (a_surviving, b_surviving): (Vec<usize>, Vec<usize>) =
                 if seg.is_remote() && a_ok && b_ok {
                     let cap_pin = ct_worker_cap_to_pin();
+                    let legacy_epoch =
+                        crate::cluster::apply_level::capture_legacy_epoch_datetime_compare();
                     let (a_res, b_res): (Result<Vec<usize>>, Result<Vec<usize>>) =
                         std::thread::scope(|scope| {
                             let b_handle = scope.spawn(|| -> Result<Vec<usize>> {
+                                let _epoch_guard =
+                                    crate::cluster::apply_level::LegacyEpochCompareScope::enter(
+                                        legacy_epoch,
+                                    );
                                 with_ct_worker_cap_pin(cap_pin, || -> Result<Vec<usize>> {
                                     let mut b_file = seg.open_reader()?;
                                     let mut b_cache: HashMap<u32, Arc<Vec<u8>>> = HashMap::new();
@@ -47054,30 +47091,6 @@ fn parse_temporal_str_ns_for_zm(s: &str) -> Option<i64> {
 }
 
 #[inline]
-fn epoch_u64_to_ns(u: u64) -> Option<u64> {
-    if u == 0 {
-        Some(0)
-    } else if u < 10_000_000_000 {
-        u.checked_mul(1_000_000_000)
-    } else if u < 10_000_000_000_000 {
-        u.checked_mul(1_000_000)
-    } else if u < 10_000_000_000_000_000 {
-        u.checked_mul(1_000)
-    } else {
-        Some(u)
-    }
-}
-
-#[inline]
-fn epoch_i64_to_ns(v: i64) -> Option<u64> {
-    if v < 0 {
-        None
-    } else {
-        epoch_u64_to_ns(v as u64)
-    }
-}
-
-#[inline]
 fn epoch_f64_to_ns(f: f64) -> Option<u64> {
     if !f.is_finite() || f < 0.0 {
         return None;
@@ -49097,54 +49110,64 @@ enum CompiledPredOp<'a> {
         as_i64: Option<i64>,
         as_f64: Option<f64>,
         as_ts_ns: Option<u64>,
+        scale_epoch: bool,
     },
     NotEqStr {
         target: &'a str,
         as_i64: Option<i64>,
         as_f64: Option<f64>,
         as_ts_ns: Option<u64>,
+        scale_epoch: bool,
     },
     InStrSmall {
         targets: &'a [String],
         ts_ns_targets: Option<Vec<u64>>,
+        scale_epoch: bool,
     },
     InStrSet {
         targets: CtFastHashSet<&'a [u8]>,
         raw_targets: &'a [String],
         ts_ns_targets: Option<CtFastHashSet<u64>>,
+        scale_epoch: bool,
     },
     NotInStrSmall {
         targets: &'a [String],
         ts_ns_targets: Option<Vec<u64>>,
+        scale_epoch: bool,
     },
     NotInStrSet {
         targets: CtFastHashSet<&'a [u8]>,
         raw_targets: &'a [String],
         ts_ns_targets: Option<CtFastHashSet<u64>>,
+        scale_epoch: bool,
     },
     GteStr {
         target: &'a str,
         as_i64: Option<i64>,
         as_f64: Option<f64>,
         as_ts_ns: Option<u64>,
+        scale_epoch: bool,
     },
     LteStr {
         target: &'a str,
         as_i64: Option<i64>,
         as_f64: Option<f64>,
         as_ts_ns: Option<u64>,
+        scale_epoch: bool,
     },
     GtStr {
         target: &'a str,
         as_i64: Option<i64>,
         as_f64: Option<f64>,
         as_ts_ns: Option<u64>,
+        scale_epoch: bool,
     },
     LtStr {
         target: &'a str,
         as_i64: Option<i64>,
         as_f64: Option<f64>,
         as_ts_ns: Option<u64>,
+        scale_epoch: bool,
     },
     Like(CompiledLike<'a>),
     Text {
@@ -49317,6 +49340,7 @@ fn f64_max_i64_lt(f: f64) -> Option<i64> {
 
 impl<'a> CompiledPredOp<'a> {
     fn from_pred(pred: &'a CtColPred, is_temporal: bool) -> Self {
+        let scale_epoch = crate::cluster::apply_level::epoch_datetime_compare_active();
         let parse_ts = |t: &str| -> Option<u64> {
             if is_temporal {
                 parse_timestamp_str_to_ns(t)
@@ -49337,12 +49361,14 @@ impl<'a> CompiledPredOp<'a> {
                 as_i64: t.parse::<i64>().ok(),
                 as_f64: t.parse::<f64>().ok().filter(|f| !f.is_nan()),
                 as_ts_ns: parse_ts(t),
+                scale_epoch,
             },
             CtColPred::NotEqStr(_, t) => CompiledPredOp::NotEqStr {
                 target: t.as_str(),
                 as_i64: t.parse::<i64>().ok(),
                 as_f64: t.parse::<f64>().ok().filter(|f| !f.is_nan()),
                 as_ts_ns: parse_ts(t),
+                scale_epoch,
             },
             CtColPred::InStr(_, list) => {
                 if list.len() > 8 {
@@ -49361,6 +49387,7 @@ impl<'a> CompiledPredOp<'a> {
                         targets: set,
                         raw_targets: list.as_slice(),
                         ts_ns_targets,
+                        scale_epoch,
                     }
                 } else {
                     let ts_ns_targets = if is_temporal {
@@ -49375,6 +49402,7 @@ impl<'a> CompiledPredOp<'a> {
                     CompiledPredOp::InStrSmall {
                         targets: list.as_slice(),
                         ts_ns_targets,
+                        scale_epoch,
                     }
                 }
             }
@@ -49397,6 +49425,7 @@ impl<'a> CompiledPredOp<'a> {
                         targets: set,
                         raw_targets: list.as_slice(),
                         ts_ns_targets,
+                        scale_epoch,
                     }
                 } else {
                     let ts_ns_targets = if is_temporal {
@@ -49411,6 +49440,7 @@ impl<'a> CompiledPredOp<'a> {
                     CompiledPredOp::NotInStrSmall {
                         targets: list.as_slice(),
                         ts_ns_targets,
+                        scale_epoch,
                     }
                 }
             }
@@ -49419,24 +49449,28 @@ impl<'a> CompiledPredOp<'a> {
                 as_i64: t.parse::<i64>().ok(),
                 as_f64: t.parse::<f64>().ok().filter(|f| !f.is_nan()),
                 as_ts_ns: parse_ts(t),
+                scale_epoch,
             },
             CtColPred::LteStr(_, t) => CompiledPredOp::LteStr {
                 target: t.as_str(),
                 as_i64: t.parse::<i64>().ok(),
                 as_f64: t.parse::<f64>().ok().filter(|f| !f.is_nan()),
                 as_ts_ns: parse_ts(t),
+                scale_epoch,
             },
             CtColPred::GtStr(_, t) => CompiledPredOp::GtStr {
                 target: t.as_str(),
                 as_i64: t.parse::<i64>().ok(),
                 as_f64: t.parse::<f64>().ok().filter(|f| !f.is_nan()),
                 as_ts_ns: parse_ts(t),
+                scale_epoch,
             },
             CtColPred::LtStr(_, t) => CompiledPredOp::LtStr {
                 target: t.as_str(),
                 as_i64: t.parse::<i64>().ok(),
                 as_f64: t.parse::<f64>().ok().filter(|f| !f.is_nan()),
                 as_ts_ns: parse_ts(t),
+                scale_epoch,
             },
             CtColPred::Like {
                 pattern,
@@ -49476,6 +49510,7 @@ impl<'a> CompiledPredOp<'a> {
                     as_i64: s.parse::<i64>().ok(),
                     as_f64: s.parse::<f64>().ok().filter(|f| !f.is_nan()),
                     as_ts_ns: parse_ts(s),
+                    scale_epoch,
                 },
                 _ => CompiledPredOp::IsNotNull,
             },
@@ -49692,6 +49727,7 @@ impl<'a> CompiledPredOp<'a> {
             CompiledPredOp::InStrSmall {
                 targets,
                 ts_ns_targets,
+                ..
             } => {
                 if targets.iter().any(|t| bytes == t.as_bytes()) {
                     return true;
@@ -49723,6 +49759,7 @@ impl<'a> CompiledPredOp<'a> {
             CompiledPredOp::NotInStrSmall {
                 targets,
                 ts_ns_targets,
+                ..
             } => {
                 if targets.iter().any(|t| bytes == t.as_bytes()) {
                     return false;
@@ -49992,12 +50029,30 @@ impl<'a> CompiledPredOp<'a> {
                 as_i64,
                 as_f64,
                 as_ts_ns,
+                scale_epoch,
             } => match val {
                 RawScalarRef::Int(v) => {
-                    as_i64.is_some_and(|ti| v == ti)
-                        || as_ts_ns.is_some_and(|t_ns| epoch_i64_to_ns(v) == Some(t_ns))
+                    if *scale_epoch {
+                        if let Some(t_ns) = as_ts_ns {
+                            epoch_i64_to_ns(v).map(i128::from).unwrap_or(i128::from(v))
+                                == i128::from(*t_ns)
+                        } else {
+                            as_i64.is_some_and(|ti| v == ti)
+                        }
+                    } else {
+                        as_i64.is_some_and(|ti| v == ti)
+                            || as_ts_ns.is_some_and(|t_ns| epoch_i64_to_ns(v) == Some(t_ns))
+                    }
                 }
-                RawScalarRef::Float(f) => as_f64.is_some_and(|tf| f == tf),
+                RawScalarRef::Float(f) => {
+                    if *scale_epoch
+                        && let Some(t_ns) = as_ts_ns
+                    {
+                        epoch_f64_to_ns(f) == Some(*t_ns)
+                    } else {
+                        as_f64.is_some_and(|tf| f == tf)
+                    }
+                }
                 RawScalarRef::Bool(b) => (if b { "true" } else { "false" }) == *target,
                 RawScalarRef::Str(_) => unreachable!(),
             },
@@ -50006,9 +50061,15 @@ impl<'a> CompiledPredOp<'a> {
                 as_i64,
                 as_f64,
                 as_ts_ns,
+                scale_epoch,
             } => match val {
                 RawScalarRef::Int(v) => {
-                    if let Some(ti) = as_i64 {
+                    if *scale_epoch
+                        && let Some(t_ns) = as_ts_ns
+                    {
+                        epoch_i64_to_ns(v).map(i128::from).unwrap_or(i128::from(v))
+                            != i128::from(*t_ns)
+                    } else if let Some(ti) = as_i64 {
                         v != *ti
                     } else if let Some(tf) = as_f64 {
                         cmp_i64_f64(v, *tf) != Some(Ordering::Equal)
@@ -50018,13 +50079,22 @@ impl<'a> CompiledPredOp<'a> {
                         true
                     }
                 }
-                RawScalarRef::Float(f) => as_f64.is_none_or(|tf| f != tf),
+                RawScalarRef::Float(f) => {
+                    if *scale_epoch
+                        && let Some(t_ns) = as_ts_ns
+                    {
+                        epoch_f64_to_ns(f) != Some(*t_ns)
+                    } else {
+                        as_f64.is_none_or(|tf| f != tf)
+                    }
+                }
                 RawScalarRef::Bool(b) => (if b { "true" } else { "false" }) != *target,
                 RawScalarRef::Str(_) => unreachable!(),
             },
             CompiledPredOp::InStrSmall {
                 targets,
                 ts_ns_targets,
+                scale_epoch,
             } => match val {
                 RawScalarRef::Int(v) => {
                     let mut buf = [0u8; 24];
@@ -50034,9 +50104,15 @@ impl<'a> CompiledPredOp<'a> {
                             epoch_i64_to_ns(v).is_some_and(|rns| ts.contains(&rns))
                         })
                 }
-                RawScalarRef::Float(f) => targets
-                    .iter()
-                    .any(|t| t.parse::<f64>().ok().is_some_and(|tf| f == tf)),
+                RawScalarRef::Float(f) => {
+                    targets
+                        .iter()
+                        .any(|t| t.parse::<f64>().ok().is_some_and(|tf| f == tf))
+                        || (*scale_epoch
+                            && ts_ns_targets.as_ref().is_some_and(|ts| {
+                                epoch_f64_to_ns(f).is_some_and(|rns| ts.contains(&rns))
+                            }))
+                }
                 RawScalarRef::Bool(b) => {
                     let s = if b { "true" } else { "false" };
                     targets.iter().any(|t| t.as_str() == s)
@@ -50047,6 +50123,7 @@ impl<'a> CompiledPredOp<'a> {
                 targets,
                 raw_targets,
                 ts_ns_targets,
+                scale_epoch,
             } => match val {
                 RawScalarRef::Int(v) => {
                     let mut buf = [0u8; 24];
@@ -50056,9 +50133,15 @@ impl<'a> CompiledPredOp<'a> {
                             epoch_i64_to_ns(v).is_some_and(|rns| ts.contains(&rns))
                         })
                 }
-                RawScalarRef::Float(f) => raw_targets
-                    .iter()
-                    .any(|t| t.parse::<f64>().ok().is_some_and(|tf| f == tf)),
+                RawScalarRef::Float(f) => {
+                    raw_targets
+                        .iter()
+                        .any(|t| t.parse::<f64>().ok().is_some_and(|tf| f == tf))
+                        || (*scale_epoch
+                            && ts_ns_targets.as_ref().is_some_and(|ts| {
+                                epoch_f64_to_ns(f).is_some_and(|rns| ts.contains(&rns))
+                            }))
+                }
                 RawScalarRef::Bool(b) => {
                     targets.contains(if b { b"true".as_slice() } else { b"false".as_slice() })
                 }
@@ -50067,6 +50150,7 @@ impl<'a> CompiledPredOp<'a> {
             CompiledPredOp::NotInStrSmall {
                 targets,
                 ts_ns_targets,
+                scale_epoch,
             } => match val {
                 RawScalarRef::Int(v) => {
                     let mut buf = [0u8; 24];
@@ -50076,9 +50160,15 @@ impl<'a> CompiledPredOp<'a> {
                             epoch_i64_to_ns(v).is_none_or(|rns| !ts.contains(&rns))
                         })
                 }
-                RawScalarRef::Float(f) => !targets
-                    .iter()
-                    .any(|t| t.parse::<f64>().ok().is_some_and(|tf| f == tf)),
+                RawScalarRef::Float(f) => {
+                    !targets
+                        .iter()
+                        .any(|t| t.parse::<f64>().ok().is_some_and(|tf| f == tf))
+                        && (!*scale_epoch
+                            || ts_ns_targets.as_ref().is_none_or(|ts| {
+                                epoch_f64_to_ns(f).is_none_or(|rns| !ts.contains(&rns))
+                            }))
+                }
                 RawScalarRef::Bool(b) => {
                     let s = if b { "true" } else { "false" };
                     !targets.iter().any(|t| t.as_str() == s)
@@ -50089,6 +50179,7 @@ impl<'a> CompiledPredOp<'a> {
                 targets,
                 raw_targets,
                 ts_ns_targets,
+                scale_epoch,
             } => match val {
                 RawScalarRef::Int(v) => {
                     let mut buf = [0u8; 24];
@@ -50098,9 +50189,15 @@ impl<'a> CompiledPredOp<'a> {
                             epoch_i64_to_ns(v).is_none_or(|rns| !ts.contains(&rns))
                         })
                 }
-                RawScalarRef::Float(f) => !raw_targets
-                    .iter()
-                    .any(|t| t.parse::<f64>().ok().is_some_and(|tf| f == tf)),
+                RawScalarRef::Float(f) => {
+                    !raw_targets
+                        .iter()
+                        .any(|t| t.parse::<f64>().ok().is_some_and(|tf| f == tf))
+                        && (!*scale_epoch
+                            || ts_ns_targets.as_ref().is_none_or(|ts| {
+                                epoch_f64_to_ns(f).is_none_or(|rns| !ts.contains(&rns))
+                            }))
+                }
                 RawScalarRef::Bool(b) => {
                     !targets.contains(if b { b"true".as_slice() } else { b"false".as_slice() })
                 }
@@ -50110,14 +50207,32 @@ impl<'a> CompiledPredOp<'a> {
                 as_i64,
                 as_f64,
                 as_ts_ns,
+                scale_epoch,
                 ..
             } => match val {
                 RawScalarRef::Int(v) => {
-                    as_i64.is_some_and(|ti| v >= ti)
-                        || as_ts_ns
-                            .is_some_and(|t_ns| epoch_i64_to_ns(v).is_some_and(|rns| rns >= t_ns))
+                    if *scale_epoch {
+                        if let Some(t_ns) = as_ts_ns {
+                            epoch_i64_to_ns(v).map(i128::from).unwrap_or(i128::from(v))
+                                >= i128::from(*t_ns)
+                        } else {
+                            as_i64.is_some_and(|ti| v >= ti)
+                        }
+                    } else {
+                        as_i64.is_some_and(|ti| v >= ti)
+                            || as_ts_ns
+                                .is_some_and(|t_ns| epoch_i64_to_ns(v).is_some_and(|rns| rns >= t_ns))
+                    }
                 }
-                RawScalarRef::Float(f) => as_f64.is_some_and(|tf| f >= tf),
+                RawScalarRef::Float(f) => {
+                    if *scale_epoch
+                        && let Some(t_ns) = as_ts_ns
+                    {
+                        epoch_f64_to_ns(f).is_some_and(|rns| rns >= *t_ns)
+                    } else {
+                        as_f64.is_some_and(|tf| f >= tf)
+                    }
+                }
                 RawScalarRef::Bool(_) => false,
                 RawScalarRef::Str(_) => unreachable!(),
             },
@@ -50125,14 +50240,32 @@ impl<'a> CompiledPredOp<'a> {
                 as_i64,
                 as_f64,
                 as_ts_ns,
+                scale_epoch,
                 ..
             } => match val {
                 RawScalarRef::Int(v) => {
-                    as_i64.is_some_and(|ti| v <= ti)
-                        || as_ts_ns
-                            .is_some_and(|t_ns| epoch_i64_to_ns(v).is_some_and(|rns| rns <= t_ns))
+                    if *scale_epoch {
+                        if let Some(t_ns) = as_ts_ns {
+                            epoch_i64_to_ns(v).map(i128::from).unwrap_or(i128::from(v))
+                                <= i128::from(*t_ns)
+                        } else {
+                            as_i64.is_some_and(|ti| v <= ti)
+                        }
+                    } else {
+                        as_i64.is_some_and(|ti| v <= ti)
+                            || as_ts_ns
+                                .is_some_and(|t_ns| epoch_i64_to_ns(v).is_some_and(|rns| rns <= t_ns))
+                    }
                 }
-                RawScalarRef::Float(f) => as_f64.is_some_and(|tf| f <= tf),
+                RawScalarRef::Float(f) => {
+                    if *scale_epoch
+                        && let Some(t_ns) = as_ts_ns
+                    {
+                        epoch_f64_to_ns(f).is_some_and(|rns| rns <= *t_ns)
+                    } else {
+                        as_f64.is_some_and(|tf| f <= tf)
+                    }
+                }
                 RawScalarRef::Bool(_) => false,
                 RawScalarRef::Str(_) => unreachable!(),
             },
@@ -50140,14 +50273,32 @@ impl<'a> CompiledPredOp<'a> {
                 as_i64,
                 as_f64,
                 as_ts_ns,
+                scale_epoch,
                 ..
             } => match val {
                 RawScalarRef::Int(v) => {
-                    as_i64.is_some_and(|ti| v > ti)
-                        || as_ts_ns
-                            .is_some_and(|t_ns| epoch_i64_to_ns(v).is_some_and(|rns| rns > t_ns))
+                    if *scale_epoch {
+                        if let Some(t_ns) = as_ts_ns {
+                            epoch_i64_to_ns(v).map(i128::from).unwrap_or(i128::from(v))
+                                > i128::from(*t_ns)
+                        } else {
+                            as_i64.is_some_and(|ti| v > ti)
+                        }
+                    } else {
+                        as_i64.is_some_and(|ti| v > ti)
+                            || as_ts_ns
+                                .is_some_and(|t_ns| epoch_i64_to_ns(v).is_some_and(|rns| rns > t_ns))
+                    }
                 }
-                RawScalarRef::Float(f) => as_f64.is_some_and(|tf| f > tf),
+                RawScalarRef::Float(f) => {
+                    if *scale_epoch
+                        && let Some(t_ns) = as_ts_ns
+                    {
+                        epoch_f64_to_ns(f).is_some_and(|rns| rns > *t_ns)
+                    } else {
+                        as_f64.is_some_and(|tf| f > tf)
+                    }
+                }
                 RawScalarRef::Bool(_) => false,
                 RawScalarRef::Str(_) => unreachable!(),
             },
@@ -50155,14 +50306,32 @@ impl<'a> CompiledPredOp<'a> {
                 as_i64,
                 as_f64,
                 as_ts_ns,
+                scale_epoch,
                 ..
             } => match val {
                 RawScalarRef::Int(v) => {
-                    as_i64.is_some_and(|ti| v < ti)
-                        || as_ts_ns
-                            .is_some_and(|t_ns| epoch_i64_to_ns(v).is_some_and(|rns| rns < t_ns))
+                    if *scale_epoch {
+                        if let Some(t_ns) = as_ts_ns {
+                            epoch_i64_to_ns(v).map(i128::from).unwrap_or(i128::from(v))
+                                < i128::from(*t_ns)
+                        } else {
+                            as_i64.is_some_and(|ti| v < ti)
+                        }
+                    } else {
+                        as_i64.is_some_and(|ti| v < ti)
+                            || as_ts_ns
+                                .is_some_and(|t_ns| epoch_i64_to_ns(v).is_some_and(|rns| rns < t_ns))
+                    }
                 }
-                RawScalarRef::Float(f) => as_f64.is_some_and(|tf| f < tf),
+                RawScalarRef::Float(f) => {
+                    if *scale_epoch
+                        && let Some(t_ns) = as_ts_ns
+                    {
+                        epoch_f64_to_ns(f).is_some_and(|rns| rns < *t_ns)
+                    } else {
+                        as_f64.is_some_and(|tf| f < tf)
+                    }
+                }
                 RawScalarRef::Bool(_) => false,
                 RawScalarRef::Str(_) => unreachable!(),
             },

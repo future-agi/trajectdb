@@ -2009,8 +2009,8 @@ fn parse_span_time(row: &JsonValue, fields: &[&str]) -> Result<Option<u64>> {
 /// - Numeric epoch seconds / milliseconds / microseconds / nanoseconds (JSON number or numeric string)
 pub fn parse_timestamp_to_ns(v: &JsonValue) -> Option<u64> {
     match v {
-        JsonValue::Int(i) if *i >= 0 => scale_epoch_u64_to_ns(*i as u64),
-        JsonValue::Float(f) if f.is_finite() && *f >= 0.0 => scale_epoch_f64_to_ns(*f),
+        JsonValue::Int(i) => epoch_i64_to_ns(*i),
+        JsonValue::Float(f) => epoch_f64_to_ns(*f),
         JsonValue::String(s) => parse_timestamp_str_to_ns(s),
         _ => None,
     }
@@ -2038,10 +2038,10 @@ pub fn parse_timestamp_str_to_ns(raw: &str) -> Option<u64> {
             }
             // Sub-millisecond/microsecond decimal epoch fallback
             let f = s.parse::<f64>().ok()?;
-            return scale_epoch_f64_to_ns(f);
+            return epoch_f64_to_ns(f);
         } else {
             let u = s.parse::<u64>().ok()?;
-            return scale_epoch_u64_to_ns(u);
+            return epoch_u64_to_ns(u);
         }
     }
 
@@ -2173,7 +2173,13 @@ fn parse_raw_ns_or_timestamp(val: &JsonValue) -> Option<u64> {
     }
 }
 
-fn scale_epoch_u64_to_ns(u: u64) -> Option<u64> {
+/// Single canonical magnitude-based epoch scaler using exact integer arithmetic (`checked_mul`).
+///
+/// Maps epoch seconds (`< 10^10`), milliseconds (`< 10^13`), microseconds (`< 10^16`), and
+/// nanoseconds (`>= 10^16`) to Unix nanoseconds. Shared across direct evaluation, pushdown,
+/// vectorized attribute predicates, `IN` lists / `IN (subquery)`, and custom-table scans.
+#[inline]
+pub(crate) fn epoch_u64_to_ns(u: u64) -> Option<u64> {
     if u == 0 {
         Some(0)
     } else if u < 10_000_000_000 {
@@ -2191,7 +2197,21 @@ fn scale_epoch_u64_to_ns(u: u64) -> Option<u64> {
     }
 }
 
-fn scale_epoch_f64_to_ns(f: f64) -> Option<u64> {
+/// Exact signed-integer epoch scaler delegating non-negative values to [`epoch_u64_to_ns`].
+#[inline]
+pub(crate) fn epoch_i64_to_ns(v: i64) -> Option<u64> {
+    if v < 0 {
+        None
+    } else {
+        epoch_u64_to_ns(v as u64)
+    }
+}
+
+/// Float epoch scaler matching the baseline `(f * scale).round()` formula across apply levels
+/// so `parse_span_time`, `bulk_convert`, decimal ms/us string parsing, and temporal zone-map/top-k
+/// paths produce identical nanoseconds on every build.
+#[inline]
+pub(crate) fn epoch_f64_to_ns(f: f64) -> Option<u64> {
     if !(0.0..u64::MAX as f64).contains(&f) {
         return None;
     }
@@ -2205,6 +2225,37 @@ fn scale_epoch_f64_to_ns(f: f64) -> Option<u64> {
         Some((f * 1e3).round() as u64)
     } else {
         Some(f.round() as u64)
+    }
+}
+
+/// Scale a numeric `JsonValue` epoch value to Unix nanoseconds using [`epoch_i64_to_ns`] or
+/// [`epoch_f64_to_ns`].
+#[inline]
+pub(crate) fn epoch_json_to_ns(v: &JsonValue) -> Option<u64> {
+    match v {
+        JsonValue::Int(i) => epoch_i64_to_ns(*i),
+        JsonValue::Float(f) => epoch_f64_to_ns(*f),
+        _ => None,
+    }
+}
+
+/// Compare a numeric `JsonValue` epoch value against an exact Unix-nanosecond timestamp.
+/// Integers scale via exact integer arithmetic (never `f64`); negative integers compare unscaled
+/// in `i128` space. Returns `None` for non-numeric values or negative/non-finite floats.
+#[inline]
+pub(crate) fn cmp_epoch_json_with_ns(
+    number: &JsonValue,
+    ts_ns: u64,
+) -> Option<std::cmp::Ordering> {
+    match number {
+        JsonValue::Int(i) => {
+            let lhs = epoch_i64_to_ns(*i).map(i128::from).unwrap_or(i128::from(*i));
+            Some(lhs.cmp(&i128::from(ts_ns)))
+        }
+        JsonValue::Float(f) => {
+            epoch_f64_to_ns(*f).map(|lhs| i128::from(lhs).cmp(&i128::from(ts_ns)))
+        }
+        _ => None,
     }
 }
 

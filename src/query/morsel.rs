@@ -420,7 +420,10 @@ where
     // Pool workers evaluate custom-table aggregates for the caller, so they inherit whether the
     // caller applies a replicated log entry (see `ct_int_expr_legacy`).
     let legacy = crate::storage::custom_tables::ct_int_expr_legacy();
+    let legacy_epoch = crate::cluster::apply_level::capture_legacy_epoch_datetime_compare();
     ScopedWorkerPool::global().run_scoped(num_tasks, |idx| {
+        let _epoch_guard =
+            crate::cluster::apply_level::LegacyEpochCompareScope::enter(legacy_epoch);
         crate::storage::custom_tables::with_ct_int_expr_legacy(legacy, || f(idx))
     });
 }
@@ -436,7 +439,12 @@ where
 {
     // Same inheritance as `run_scoped`.
     let legacy = crate::storage::custom_tables::ct_int_expr_legacy();
-    let task = |idx: usize| crate::storage::custom_tables::with_ct_int_expr_legacy(legacy, || f(idx));
+    let legacy_epoch = crate::cluster::apply_level::capture_legacy_epoch_datetime_compare();
+    let task = |idx: usize| {
+        let _epoch_guard =
+            crate::cluster::apply_level::LegacyEpochCompareScope::enter(legacy_epoch);
+        crate::storage::custom_tables::with_ct_int_expr_legacy(legacy, || f(idx))
+    };
     let cpu_pool = ScopedWorkerPool::global();
     if max_workers > cpu_pool.worker_count.saturating_add(1)
         && num_tasks > cpu_pool.worker_count.saturating_add(1)
