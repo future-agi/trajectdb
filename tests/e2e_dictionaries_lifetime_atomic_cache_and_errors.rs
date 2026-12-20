@@ -1300,3 +1300,191 @@ fn describe_table_dictionary_and_coordinator_sql_insert_into_dictionary() {
         vec![vec!["0".to_string(), "0".to_string()]]
     );
 }
+
+#[test]
+fn multi_raft_two_replica_table_dictionary_no_unreplicated_refresh_divergence() {
+    let dir = make_temp_dir("mr_two_rep_table_dict");
+    let bin = env!("CARGO_BIN_EXE_trajectdb");
+
+    let http1 = format!("127.0.0.1:{}", free_port());
+    let raft1 = format!("127.0.0.1:{}", free_port());
+    let http2 = format!("127.0.0.1:{}", free_port());
+    let raft2 = format!("127.0.0.1:{}", free_port());
+    let peers = format!("1={raft1},2={raft2}");
+
+    let spawn_replica = |name: &str, node_id: &str, http_addr: &str, raft_addr: &str| {
+        let child = Command::new(bin)
+            .args([
+                "serve",
+                "--bind",
+                http_addr,
+                "--data",
+                Path::new(&dir.0).join(name).to_str().unwrap(),
+                "--multi-raft-shard-id",
+                "0",
+                "--multi-raft-node-id",
+                node_id,
+                "--multi-raft-bind",
+                raft_addr,
+                "--multi-raft-peers",
+                &peers,
+                "--multi-raft-heartbeat-ms",
+                "40",
+                "--multi-raft-election-timeout-ms",
+                "160",
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn Multi-Raft replica");
+        ChildGuard(child)
+    };
+
+    let _r1 = spawn_replica("rep1", "1", &http1, &raft1);
+    let _r2 = spawn_replica("rep2", "2", &http2, &raft2);
+    wait_ready(&http1);
+    wait_ready(&http2);
+
+    let coord_addr = format!("127.0.0.1:{}", free_port());
+    let mr_spec = format!("0=1@http://{http1}|{raft1}+2@http://{http2}|{raft2}");
+    let _coord = ChildGuard(
+        Command::new(bin)
+            .args([
+                "coordinator",
+                "--bind",
+                &coord_addr,
+                "--multi-raft-shards",
+                &mr_spec,
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn Multi-Raft coordinator"),
+    );
+    wait_ready(&coord_addr);
+
+    // Wait for Raft leader election and create source + destination tables.
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let mut ready = false;
+    while Instant::now() < deadline {
+        let (st, _) = http_sql(
+            &coord_addr,
+            "CREATE TABLE mr_src (id String, v String) ENGINE = MergeTree() ORDER BY id",
+            &[],
+        );
+        if st == 200 {
+            ready = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(120));
+    }
+    assert!(ready, "Multi-Raft 2-replica shard failed to elect leader");
+
+    let (st, body) = http_sql(
+        &coord_addr,
+        "CREATE TABLE mr_dst (id String, v String) ENGINE = MergeTree() ORDER BY id",
+        &[],
+    );
+    assert_eq!(st, 200, "CREATE TABLE mr_dst: {body}");
+    let (st, body) = http_sql(
+        &coord_addr,
+        "INSERT INTO mr_src VALUES ('k1', 'v1')",
+        &[],
+    );
+    assert_eq!(st, 200, "INSERT k1 into mr_src: {body}");
+    let (st, body) = http_sql(
+        &coord_addr,
+        "CREATE DICTIONARY mr_dict (id String, v String DEFAULT 'unset') PRIMARY KEY id \
+         SOURCE(CLICKHOUSE(TABLE 'mr_src')) LAYOUT(HASHED()) LIFETIME(1)",
+        &[],
+    );
+    assert_eq!(st, 200, "CREATE DICTIONARY mr_dict: {body}");
+    let (st, body) = http_sql(
+        &coord_addr,
+        "INSERT INTO mr_src VALUES ('k2', 'v2')",
+        &[],
+    );
+    assert_eq!(st, 200, "INSERT k2 into mr_src: {body}");
+
+    // Confirm both replicas have applied mr_dict and both mr_src rows before testing expiry.
+    for addr in [&http1, &http2] {
+        let sync_deadline = Instant::now() + Duration::from_secs(10);
+        let mut synced = false;
+        while Instant::now() < sync_deadline {
+            let (st_d, body_d) = http_sql(addr, "SELECT dictGet('mr_dict', 'v', 'k1')", &[]);
+            let (st_c, body_c) = http_sql(addr, "SELECT count() FROM mr_src", &[]);
+            if st_d == 200
+                && query_rows_from_json(&body_d) == vec![vec!["v1".to_string()]]
+                && st_c == 200
+                && query_rows_from_json(&body_c) == vec![vec!["2".to_string()]]
+            {
+                synced = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(80));
+        }
+        assert!(synced, "replica {addr} did not apply mr_dict and mr_src rows");
+    }
+
+    // Wait past LIFETIME(1), then query replica 1 ONLY. Multi-Raft replicas must NOT refresh
+    // table dictionaries outside replicated Raft commands.
+    thread::sleep(Duration::from_millis(1500));
+    let (st, body) = http_sql(&http1, "SELECT dictGet('mr_dict', 'v', 'k2')", &[]);
+    assert_eq!(st, 200, "replica 1 dictGet after expiry: {body}");
+    assert_eq!(
+        query_rows_from_json(&body),
+        vec![vec!["unset".to_string()]],
+        "replica 1 must not auto-refresh table dictionary outside Raft"
+    );
+
+    // Replicated write referencing dictGet must store identical rows on BOTH replicas.
+    let (st, body) = http_sql(
+        &coord_addr,
+        "INSERT INTO mr_dst VALUES ('k2', dictGet('mr_dict', 'v', 'k2'))",
+        &[],
+    );
+    assert_eq!(st, 200, "replicated INSERT with dictGet: {body}");
+
+    // Wait briefly for follower catch-up and compare both replicas directly.
+    let expected_dst = vec![vec!["k2".to_string(), "unset".to_string()]];
+    for addr in [&http1, &http2] {
+        let catchup_deadline = Instant::now() + Duration::from_secs(10);
+        let mut matched = false;
+        let mut last_body = String::new();
+        while Instant::now() < catchup_deadline {
+            let (st, body) = http_sql(addr, "SELECT id, v FROM mr_dst ORDER BY id", &[]);
+            if st == 200 && query_rows_from_json(&body) == expected_dst {
+                matched = true;
+                break;
+            }
+            last_body = body;
+            thread::sleep(Duration::from_millis(100));
+        }
+        assert!(
+            matched,
+            "replica {addr} diverged or failed to apply mr_dst: {last_body}"
+        );
+    }
+
+    // Explicit replicated RELOAD DICTIONARY updates BOTH replicas identically.
+    let (st, body) = http_sql(&coord_addr, "RELOAD DICTIONARY mr_dict", &[]);
+    assert_eq!(st, 200, "RELOAD DICTIONARY mr_dict: {body}");
+    for addr in [&http1, &http2] {
+        let catchup_deadline = Instant::now() + Duration::from_secs(10);
+        let mut matched = false;
+        let mut last_body = String::new();
+        while Instant::now() < catchup_deadline {
+            let (st, body) = http_sql(addr, "SELECT dictGet('mr_dict', 'v', 'k2')", &[]);
+            if st == 200 && query_rows_from_json(&body) == vec![vec!["v2".to_string()]] {
+                matched = true;
+                break;
+            }
+            last_body = body;
+            thread::sleep(Duration::from_millis(100));
+        }
+        assert!(
+            matched,
+            "replica {addr} did not apply RELOAD DICTIONARY mr_dict: {last_body}"
+        );
+    }
+}

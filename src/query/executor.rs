@@ -9586,15 +9586,40 @@ pub(crate) fn execute_statement_inner(
                                         caller.tenant_scope.as_deref(),
                                         caller.is_admin,
                                     )?;
+                                    reloaded += 1;
                                 } else {
-                                    reload_table_dict_with_def_scope(db, &d, &target_tbl)?;
+                                    match reload_table_dict_with_def_scope(db, &d, &target_tbl, true) {
+                                        Ok(_) => reloaded += 1,
+                                        Err(
+                                            DbError::PermissionDenied(_)
+                                            | DbError::NotFound(_)
+                                            | DbError::InvalidArgument(_)
+                                            | DbError::PayloadTooLarge(_)
+                                            | DbError::Json(_),
+                                        ) => continue,
+                                        Err(e) => return Err(e),
+                                    }
                                 }
                             }
                             _ => {
-                                let _ = db.dictionaries().reload_dictionary(&d.name);
+                                if legacy_apply {
+                                    let _ = db.dictionaries().reload_dictionary(&d.name);
+                                    reloaded += 1;
+                                } else {
+                                    match db.dictionaries().reload_dictionary(&d.name) {
+                                        Ok(_) => reloaded += 1,
+                                        Err(
+                                            DbError::PermissionDenied(_)
+                                            | DbError::NotFound(_)
+                                            | DbError::InvalidArgument(_)
+                                            | DbError::PayloadTooLarge(_)
+                                            | DbError::Json(_),
+                                        ) => continue,
+                                        Err(e) => return Err(e),
+                                    }
+                                }
                             }
                         }
-                        reloaded += 1;
                     }
                     Ok(ok_status_res("SYSTEM RELOAD DICTIONARIES", reloaded, start))
                 }
@@ -43376,27 +43401,41 @@ fn record_dict_lookup_error(ctx: &EvalContext, err: DbError) {
 }
 
 /// Reload a table-backed dictionary using strictly its own stored creator/owner scope (never the
-/// invoking reader's or invoking admin's role, tenant, or RLS filters).
+/// invoking reader's or invoking admin's role, tenant, or RLS filters). Legacy definitions that
+/// predate refresh-scope tracking (no `refresh_*`, `owner_role`, or `tenant_scope`) are refused so
+/// automatic or bulk reloads never widen an admin creator's RLS-filtered rows.
 fn reload_table_dict_with_def_scope(
     db: &TrajectDb,
     def: &DictionaryDef,
     target_tbl: &str,
+    explicit_reload: bool,
 ) -> Result<usize> {
-    let use_admin = def.refresh_is_admin == Some(true)
-        || (def.refresh_is_admin.is_none()
-            && def.owner_role.is_none()
-            && def.tenant_scope.is_none()
-            && def.refresh_role.is_none()
-            && def.refresh_rls_filters.is_empty());
-    if use_admin {
-        return db.dictionaries().reload_dictionary_from_table_with_rls(
-            &def.name,
-            db.custom_tables(),
-            None,
-            None,
-            &[],
-            true,
-        );
+    if def.refresh_is_admin == Some(true) {
+        return if explicit_reload {
+            db.dictionaries().reload_dictionary_from_table_with_rls(
+                &def.name,
+                db.custom_tables(),
+                None,
+                None,
+                &[],
+                true,
+            )
+        } else {
+            db.dictionaries().reload_dictionary_from_table_with_rls_auto(
+                &def.name,
+                db.custom_tables(),
+                None,
+                None,
+                &[],
+                true,
+            )
+        };
+    }
+    if !def.can_auto_refresh_table() {
+        return Err(DbError::PermissionDenied(format!(
+            "dictionary '{}' has no recorded creator refresh scope; run explicit RELOAD DICTIONARY or CREATE OR REPLACE DICTIONARY",
+            def.name
+        )));
     }
     let reload_role = def.owner_role.as_deref().or(def.refresh_role.as_deref());
     let reload_tenant = def.tenant_scope.as_deref().or(def.refresh_tenant.as_deref());
@@ -43415,14 +43454,25 @@ fn reload_table_dict_with_def_scope(
     } else {
         def.refresh_rls_filters.clone()
     };
-    db.dictionaries().reload_dictionary_from_table_with_rls(
-        &def.name,
-        db.custom_tables(),
-        reload_role,
-        reload_tenant,
-        &rls_pairs,
-        false,
-    )
+    if explicit_reload {
+        db.dictionaries().reload_dictionary_from_table_with_rls(
+            &def.name,
+            db.custom_tables(),
+            reload_role,
+            reload_tenant,
+            &rls_pairs,
+            false,
+        )
+    } else {
+        db.dictionaries().reload_dictionary_from_table_with_rls_auto(
+            &def.name,
+            db.custom_tables(),
+            reload_role,
+            reload_tenant,
+            &rls_pairs,
+            false,
+        )
+    }
 }
 
 /// Automatically refresh an expired `CLICKHOUSE(TABLE ...)` dictionary on lookup when its
@@ -43455,7 +43505,7 @@ fn maybe_auto_refresh_table_dict_in_db(db: &TrajectDb, dict_name: &str) {
         db.dictionaries().mark_auto_refresh_failed(dict_name);
         return;
     };
-    if reload_table_dict_with_def_scope(db, &def, &target_tbl).is_err() {
+    if reload_table_dict_with_def_scope(db, &def, &target_tbl, false).is_err() {
         db.dictionaries().mark_auto_refresh_failed(dict_name);
     }
 }

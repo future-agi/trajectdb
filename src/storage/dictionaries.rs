@@ -682,6 +682,12 @@ pub struct DictionaryDef {
     /// `Some(true)` if the creator had unfiltered admin scope at CREATE time; `Some(false)` if
     /// creator role/tenant/RLS scoping must be applied on refresh; `None` for legacy definitions.
     pub(crate) refresh_is_admin: Option<bool>,
+    /// `true` when this `JsonFile` dictionary was created through a path that requires a non-empty
+    /// `allowed_file_dirs` allowlist (e.g. SQL `CREATE DICTIONARY ... FILE(...)` or embedded
+    /// creation while an allowlist was active). Preserved across restarts so removing the allowlist
+    /// fails closed on reload/refresh without breaking un-allowlisted embedded `DictionaryStore`
+    /// usage.
+    pub(crate) require_file_allowlist: bool,
 }
 
 impl DictionaryDef {
@@ -711,7 +717,20 @@ impl DictionaryDef {
             refresh_tenant: None,
             refresh_rls_filters: Vec::new(),
             refresh_is_admin: None,
+            require_file_allowlist: false,
         }
+    }
+
+    /// Whether a `Table`-backed dictionary carries a recorded creator/owner refresh scope safe
+    /// for automatic `LIFETIME` refresh. Legacy definitions persisted before refresh-scope
+    /// tracking have no `refresh_*`, `owner_role`, or `tenant_scope` metadata, so their creator's
+    /// RLS filters are unknown and automatic refresh must not widen their rows.
+    pub(crate) fn can_auto_refresh_table(&self) -> bool {
+        self.refresh_is_admin.is_some()
+            || self.owner_role.is_some()
+            || self.tenant_scope.is_some()
+            || self.refresh_role.is_some()
+            || !self.refresh_rls_filters.is_empty()
     }
 
     pub(crate) fn with_refresh_scope(
@@ -940,6 +959,9 @@ impl DictionaryDef {
         if let Some(is_adm) = self.refresh_is_admin {
             m.insert("refresh_is_admin".into(), JsonValue::Bool(is_adm));
         }
+        if self.require_file_allowlist {
+            m.insert("require_file_allowlist".into(), JsonValue::Bool(true));
+        }
         JsonValue::Object(m)
     }
 
@@ -1028,6 +1050,10 @@ impl DictionaryDef {
             JsonValue::Bool(b) => Some(*b),
             _ => None,
         });
+        let require_file_allowlist = matches!(
+            v.get("require_file_allowlist"),
+            Some(JsonValue::Bool(true))
+        );
         Ok(Self {
             name,
             layout,
@@ -1045,6 +1071,7 @@ impl DictionaryDef {
             refresh_tenant,
             refresh_rls_filters,
             refresh_is_admin,
+            require_file_allowlist,
         })
     }
 }
@@ -1059,9 +1086,13 @@ struct LoadedDictionary {
     key_columns: HashMap<String, Vec<String>>,
     /// In-memory epoch second of the last failed automatic LIFETIME refresh (prevents per-row retry storms).
     last_failed_refresh_epoch_secs: u64,
+    /// Monotonic version bumped ONLY when the dictionary definition is created, replaced, or
+    /// imported so an in-flight reload/refresh never overwrites a newer `CREATE OR REPLACE`.
+    def_version: u64,
     /// Monotonic version bumped on every committed mutation (CREATE OR REPLACE, RELOAD, upsert,
-    /// import) so a slower overlapping scan never overwrites newer state or definitions.
-    version: u64,
+    /// import) so an auto-refresh yields to concurrent updates and an explicit RELOAD rescans on
+    /// conflict instead of returning stale rows.
+    data_version: u64,
 }
 
 impl LoadedDictionary {
@@ -1078,7 +1109,8 @@ impl LoadedDictionary {
             entries: HashMap::new(),
             key_columns: HashMap::new(),
             last_failed_refresh_epoch_secs: 0,
-            version: 0,
+            def_version: 0,
+            data_version: 0,
         }
     }
 
@@ -1447,6 +1479,9 @@ pub struct DictionaryStore {
     next_dict_version: AtomicU64,
     /// Set of dictionary names with an in-flight automatic `LIFETIME` refresh (prevents stampedes).
     refresh_in_flight: Mutex<HashSet<String>>,
+    /// Fallback serialization lock acquired only on retry when an explicit `RELOAD DICTIONARY`
+    /// collides with another concurrent reload/refresh (never blocks readers).
+    reload_serialize: Mutex<()>,
     #[cfg(test)]
     reload_before_install_hook: Mutex<Option<ReloadHook>>,
 }
@@ -1523,6 +1558,7 @@ impl DictionaryStore {
             next_expiry_epoch_secs: AtomicU64::new(u64::MAX),
             next_dict_version: AtomicU64::new(1),
             refresh_in_flight: Mutex::new(HashSet::new()),
+            reload_serialize: Mutex::new(()),
             #[cfg(test)]
             reload_before_install_hook: Mutex::new(None),
         };
@@ -1552,12 +1588,12 @@ impl DictionaryStore {
     fn recompute_next_expiry_locked(&self, guard: &HashMap<String, LoadedDictionary>) {
         let mut earliest = u64::MAX;
         for d in guard.values() {
-            if d.def.lifetime_secs > 0
-                && matches!(
-                    d.def.source,
-                    DictionarySource::Table(_) | DictionarySource::JsonFile(_)
-                )
-            {
+            let refreshable = match d.def.source {
+                DictionarySource::Table(_) => d.def.can_auto_refresh_table(),
+                DictionarySource::JsonFile(_) => true,
+                DictionarySource::Inline => false,
+            };
+            if d.def.lifetime_secs > 0 && refreshable {
                 let due = d.def.last_loaded_epoch_secs.saturating_add(d.def.lifetime_secs);
                 let effective = if d.last_failed_refresh_epoch_secs > 0 {
                     due.max(d.last_failed_refresh_epoch_secs.saturating_add(1))
@@ -1645,6 +1681,7 @@ impl DictionaryStore {
         let guard = self.dicts.read().ok()?;
         let loaded = guard.get(dict_name)?;
         if matches!(loaded.def.source, DictionarySource::Table(_))
+            && loaded.def.can_auto_refresh_table()
             && loaded.is_expired()
             && loaded.last_failed_refresh_epoch_secs < now_secs
         {
@@ -1864,6 +1901,7 @@ impl DictionaryStore {
                 }
                 let canon = validate_dict_file_path(path, &allowed, true)?;
                 load_json_file_bounded(&canon, &mut loaded)?;
+                loaded.def.require_file_allowlist = true;
                 let now = now_unix_nanos();
                 loaded.def.last_reloaded_ns = now;
                 loaded.def.last_loaded_epoch_secs = now / 1_000_000_000;
@@ -1895,7 +1933,9 @@ impl DictionaryStore {
         {
             return Ok(false);
         }
-        loaded.version = self.alloc_version();
+        let ver = self.alloc_version();
+        loaded.def_version = ver;
+        loaded.data_version = ver;
         self.persist_dict_file(&loaded)?;
         guard.insert(loaded.def.name.clone(), loaded);
         self.recompute_next_expiry_locked(&guard);
@@ -1915,6 +1955,7 @@ impl DictionaryStore {
         let mut loaded = LoadedDictionary::new(def);
         if let DictionarySource::JsonFile(ref path) = loaded.def.source.clone() {
             let allowed = self.allowed_file_dirs()?;
+            loaded.def.require_file_allowlist = !allowed.is_empty();
             if path.exists() || !allowed.is_empty() {
                 let canon = validate_dict_file_path(path, &allowed, !allowed.is_empty())?;
                 load_json_file_bounded(&canon, &mut loaded)?;
@@ -1934,7 +1975,9 @@ impl DictionaryStore {
                 loaded.def.name
             )));
         }
-        loaded.version = self.alloc_version();
+        let ver = self.alloc_version();
+        loaded.def_version = ver;
+        loaded.data_version = ver;
         self.persist_dict_file(&loaded)?;
         guard.insert(loaded.def.name.clone(), loaded);
         self.recompute_next_expiry_locked(&guard);
@@ -2008,7 +2051,7 @@ impl DictionaryStore {
         loaded.def.last_reloaded_ns = now;
         loaded.def.last_loaded_epoch_secs = now / 1_000_000_000;
         loaded.last_failed_refresh_epoch_secs = 0;
-        loaded.version = self.alloc_version();
+        loaded.data_version = self.alloc_version();
         self.persist_dict_file(loaded)?;
         self.recompute_next_expiry_locked(&guard);
         self.bump_generation();
@@ -2063,7 +2106,7 @@ impl DictionaryStore {
         let Some(_in_flight) = self.try_begin_auto_refresh(dict_name) else {
             return;
         };
-        if self.reload_dictionary(dict_name).is_err() {
+        if self.reload_dictionary_auto(dict_name).is_err() {
             self.mark_auto_refresh_failed(dict_name);
         }
     }
@@ -2231,38 +2274,94 @@ impl DictionaryStore {
 
     /// Reload a dictionary (`RELOAD DICTIONARY`).
     ///
-    /// - `JsonFile(path)`: validates allowlist + `is_file()` + `MAX_DICT_FILE_BYTES`
-    ///   and reads/parses the file **OUTSIDE** the store write lock before swapping
-    ///   atomically (P0 #8)!
+    /// - `JsonFile(path)`: validates allowlist (when required by the dictionary or configured) +
+    ///   `is_file()` + `MAX_DICT_FILE_BYTES` and reads/parses the file **OUTSIDE** the store write
+    ///   lock before swapping atomically (P0 #8)!
     /// - `Inline` / `Table`: updates reload timestamp.
     pub fn reload_dictionary(&self, dict_name: &str) -> Result<usize> {
+        self.reload_dictionary_inner(dict_name, true)
+    }
+
+    /// Background `LIFETIME` auto-refresh variant of [`Self::reload_dictionary`]. Yields without
+    /// installing when a concurrent mutation commits first so stale refreshes never overwrite
+    /// explicit reloads or `CREATE OR REPLACE`.
+    pub(crate) fn reload_dictionary_auto(&self, dict_name: &str) -> Result<usize> {
+        self.reload_dictionary_inner(dict_name, false)
+    }
+
+    fn reload_dictionary_inner(
+        &self,
+        dict_name: &str,
+        retry_on_data_conflict: bool,
+    ) -> Result<usize> {
+        const MAX_RELOAD_CAS_RETRIES: usize = 8;
         self.ensure_writable()?;
-        let (def_snapshot, start_version) = {
-            let guard = self
-                .dicts
-                .read()
-                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-            guard
-                .get(dict_name)
-                .map(|d| (d.def.clone(), d.version))
-                .ok_or_else(|| DbError::NotFound(format!("dictionary '{dict_name}' not found")))?
-        };
-
-        if let DictionarySource::JsonFile(ref path) = def_snapshot.source {
-            let allowed = self.allowed_file_dirs()?;
-            if allowed.is_empty() {
-                return Err(DbError::PermissionDenied(
-                    "FILE dictionary reload rejected: no allowed_file_dirs configured".into(),
-                ));
+        let mut serialize_guard = None;
+        for attempt in 0..=MAX_RELOAD_CAS_RETRIES {
+            if attempt > 0 && serialize_guard.is_none() {
+                serialize_guard = Some(
+                    self.reload_serialize
+                        .lock()
+                        .map_err(|e| DbError::LockPoisoned(e.to_string()))?,
+                );
             }
-            let canon = validate_dict_file_path(path, &allowed, true)?;
-            let mut fresh = LoadedDictionary::new(def_snapshot);
-            load_json_file_bounded(&canon, &mut fresh)?;
-            let now = now_unix_nanos();
-            fresh.def.last_reloaded_ns = now;
-            fresh.def.last_loaded_epoch_secs = now / 1_000_000_000;
+            let (def_snapshot, start_def_version, start_data_version) = {
+                let guard = self
+                    .dicts
+                    .read()
+                    .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                guard
+                    .get(dict_name)
+                    .map(|d| (d.def.clone(), d.def_version, d.data_version))
+                    .ok_or_else(|| {
+                        DbError::NotFound(format!("dictionary '{dict_name}' not found"))
+                    })?
+            };
 
-            self.run_reload_before_install_hook(dict_name);
+            if let DictionarySource::JsonFile(ref path) = def_snapshot.source {
+                let allowed = self.allowed_file_dirs()?;
+                let require_allowlist =
+                    def_snapshot.require_file_allowlist || !allowed.is_empty();
+                if require_allowlist && allowed.is_empty() {
+                    return Err(DbError::PermissionDenied(
+                        "FILE dictionary reload rejected: no allowed_file_dirs configured".into(),
+                    ));
+                }
+                let canon = validate_dict_file_path(path, &allowed, require_allowlist)?;
+                let mut fresh = LoadedDictionary::new(def_snapshot);
+                load_json_file_bounded(&canon, &mut fresh)?;
+                let now = now_unix_nanos();
+                fresh.def.last_reloaded_ns = now;
+                fresh.def.last_loaded_epoch_secs = now / 1_000_000_000;
+
+                self.run_reload_before_install_hook(dict_name);
+
+                let mut guard = self
+                    .dicts
+                    .write()
+                    .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                let loaded = guard.get_mut(dict_name).ok_or_else(|| {
+                    DbError::NotFound(format!("dictionary '{dict_name}' not found"))
+                })?;
+                if loaded.def_version != start_def_version {
+                    return Ok(loaded.entries.len());
+                }
+                if loaded.data_version != start_data_version {
+                    if !retry_on_data_conflict {
+                        return Ok(loaded.entries.len());
+                    }
+                    drop(guard);
+                    continue;
+                }
+                fresh.def_version = start_def_version;
+                fresh.data_version = self.alloc_version();
+                self.persist_dict_file(&fresh)?;
+                let count = fresh.entries.len();
+                *loaded = fresh;
+                self.recompute_next_expiry_locked(&guard);
+                self.bump_generation();
+                return Ok(count);
+            }
 
             let mut guard = self
                 .dicts
@@ -2271,38 +2370,26 @@ impl DictionaryStore {
             let loaded = guard
                 .get_mut(dict_name)
                 .ok_or_else(|| DbError::NotFound(format!("dictionary '{dict_name}' not found")))?;
-            if loaded.version != start_version {
+            if loaded.def_version != start_def_version {
                 return Ok(loaded.entries.len());
             }
-            fresh.version = self.alloc_version();
-            self.persist_dict_file(&fresh)?;
-            let count = fresh.entries.len();
-            *loaded = fresh;
+            if loaded.data_version != start_data_version && !retry_on_data_conflict {
+                return Ok(loaded.entries.len());
+            }
+            let now = now_unix_nanos();
+            loaded.def.last_reloaded_ns = now;
+            loaded.def.last_loaded_epoch_secs = now / 1_000_000_000;
+            loaded.last_failed_refresh_epoch_secs = 0;
+            loaded.data_version = self.alloc_version();
+            self.persist_dict_file(loaded)?;
+            let count = loaded.entries.len();
             self.recompute_next_expiry_locked(&guard);
             self.bump_generation();
             return Ok(count);
         }
-
-        let mut guard = self
-            .dicts
-            .write()
-            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-        let loaded = guard
-            .get_mut(dict_name)
-            .ok_or_else(|| DbError::NotFound(format!("dictionary '{dict_name}' not found")))?;
-        if loaded.version != start_version {
-            return Ok(loaded.entries.len());
-        }
-        let now = now_unix_nanos();
-        loaded.def.last_reloaded_ns = now;
-        loaded.def.last_loaded_epoch_secs = now / 1_000_000_000;
-        loaded.last_failed_refresh_epoch_secs = 0;
-        loaded.version = self.alloc_version();
-        self.persist_dict_file(loaded)?;
-        let count = loaded.entries.len();
-        self.recompute_next_expiry_locked(&guard);
-        self.bump_generation();
-        Ok(count)
+        Err(DbError::Conflict(format!(
+            "concurrent mutation while reloading dictionary '{dict_name}'; retry"
+        )))
     }
 
     /// Reload a `DictionarySource::Table(table_name)` dictionary from a
@@ -2347,63 +2434,136 @@ impl DictionaryStore {
         rls_filters: &[(String, String)],
         is_admin: bool,
     ) -> Result<usize> {
-        self.ensure_writable()?;
-        let (def_snapshot, table_name, start_version) = {
-            let guard = self
-                .dicts
-                .read()
-                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-            let loaded = guard
-                .get(dict_name)
-                .ok_or_else(|| DbError::NotFound(format!("dictionary '{dict_name}' not found")))?;
-            let tname = match &loaded.def.source {
-                DictionarySource::Table(t) => t.clone(),
-                _ => {
-                    return Err(DbError::InvalidArgument(format!(
-                        "dictionary '{dict_name}' is not backed by a Table source"
-                    )));
-                }
-            };
-            (loaded.def.clone(), tname, loaded.version)
-        };
-
-        let resolved_table = custom_tables.sql_table_name(&table_name).ok_or_else(|| {
-            DbError::NotFound(format!(
-                "source table '{table_name}' for dictionary '{dict_name}' not found"
-            ))
-        })?;
-
-        // Scan and build fresh dictionary OUTSIDE store write lock!
-        let mut fresh = LoadedDictionary::new(def_snapshot);
-        populate_loaded_dict_from_table(
-            &mut fresh,
-            &resolved_table,
+        self.reload_dictionary_from_table_with_rls_inner(
+            dict_name,
             custom_tables,
             caller_role,
             tenant_filter,
             rls_filters,
             is_admin,
-        )?;
+            true,
+        )
+    }
 
-        self.run_reload_before_install_hook(dict_name);
+    /// Background `LIFETIME` auto-refresh variant of
+    /// [`Self::reload_dictionary_from_table_with_rls`]. Yields without installing when a
+    /// concurrent mutation commits first.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn reload_dictionary_from_table_with_rls_auto(
+        &self,
+        dict_name: &str,
+        custom_tables: &CustomTableStore,
+        caller_role: Option<&str>,
+        tenant_filter: Option<&str>,
+        rls_filters: &[(String, String)],
+        is_admin: bool,
+    ) -> Result<usize> {
+        self.reload_dictionary_from_table_with_rls_inner(
+            dict_name,
+            custom_tables,
+            caller_role,
+            tenant_filter,
+            rls_filters,
+            is_admin,
+            false,
+        )
+    }
 
-        let mut guard = self
-            .dicts
-            .write()
-            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-        let loaded = guard
-            .get_mut(dict_name)
-            .ok_or_else(|| DbError::NotFound(format!("dictionary '{dict_name}' not found")))?;
-        if loaded.version != start_version {
-            return Ok(loaded.entries.len());
+    #[allow(clippy::too_many_arguments)]
+    fn reload_dictionary_from_table_with_rls_inner(
+        &self,
+        dict_name: &str,
+        custom_tables: &CustomTableStore,
+        caller_role: Option<&str>,
+        tenant_filter: Option<&str>,
+        rls_filters: &[(String, String)],
+        is_admin: bool,
+        retry_on_data_conflict: bool,
+    ) -> Result<usize> {
+        const MAX_RELOAD_CAS_RETRIES: usize = 8;
+        self.ensure_writable()?;
+        let mut serialize_guard = None;
+        for attempt in 0..=MAX_RELOAD_CAS_RETRIES {
+            if attempt > 0 && serialize_guard.is_none() {
+                serialize_guard = Some(
+                    self.reload_serialize
+                        .lock()
+                        .map_err(|e| DbError::LockPoisoned(e.to_string()))?,
+                );
+            }
+            let (def_snapshot, table_name, start_def_version, start_data_version) = {
+                let guard = self
+                    .dicts
+                    .read()
+                    .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                let loaded = guard.get(dict_name).ok_or_else(|| {
+                    DbError::NotFound(format!("dictionary '{dict_name}' not found"))
+                })?;
+                let tname = match &loaded.def.source {
+                    DictionarySource::Table(t) => t.clone(),
+                    _ => {
+                        return Err(DbError::InvalidArgument(format!(
+                            "dictionary '{dict_name}' is not backed by a Table source"
+                        )));
+                    }
+                };
+                (
+                    loaded.def.clone(),
+                    tname,
+                    loaded.def_version,
+                    loaded.data_version,
+                )
+            };
+
+            let resolved_table = custom_tables.sql_table_name(&table_name).ok_or_else(|| {
+                DbError::NotFound(format!(
+                    "source table '{table_name}' for dictionary '{dict_name}' not found"
+                ))
+            })?;
+
+            // Scan and build fresh dictionary OUTSIDE store write lock!
+            let mut fresh = LoadedDictionary::new(def_snapshot);
+            populate_loaded_dict_from_table(
+                &mut fresh,
+                &resolved_table,
+                custom_tables,
+                caller_role,
+                tenant_filter,
+                rls_filters,
+                is_admin,
+            )?;
+
+            self.run_reload_before_install_hook(dict_name);
+
+            let mut guard = self
+                .dicts
+                .write()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            let loaded = guard
+                .get_mut(dict_name)
+                .ok_or_else(|| DbError::NotFound(format!("dictionary '{dict_name}' not found")))?;
+            if loaded.def_version != start_def_version {
+                return Ok(loaded.entries.len());
+            }
+            if loaded.data_version != start_data_version {
+                if !retry_on_data_conflict {
+                    return Ok(loaded.entries.len());
+                }
+                drop(guard);
+                continue;
+            }
+            fresh.def_version = start_def_version;
+            fresh.data_version = self.alloc_version();
+            self.persist_dict_file(&fresh)?;
+            let count = fresh.entries.len();
+            *loaded = fresh;
+            self.recompute_next_expiry_locked(&guard);
+            self.bump_generation();
+            return Ok(count);
         }
-        fresh.version = self.alloc_version();
-        self.persist_dict_file(&fresh)?;
-        let count = fresh.entries.len();
-        *loaded = fresh;
-        self.recompute_next_expiry_locked(&guard);
-        self.bump_generation();
-        Ok(count)
+        Err(DbError::Conflict(format!(
+            "concurrent mutation while reloading dictionary '{dict_name}'; retry"
+        )))
     }
 
     /// List all registered dictionary definitions sorted by name.
@@ -2536,7 +2696,9 @@ impl DictionaryStore {
     /// Replace every loaded dictionary with `fresh` and rewrite the dictionary files.
     fn install_imported(&self, mut fresh: HashMap<String, LoadedDictionary>) -> Result<()> {
         for loaded in fresh.values_mut() {
-            loaded.version = self.alloc_version();
+            let ver = self.alloc_version();
+            loaded.def_version = ver;
+            loaded.data_version = ver;
         }
         let mut guard = self
             .dicts
@@ -2944,19 +3106,20 @@ mod state_parts_tests {
 }
 
 #[cfg(test)]
-mod r2_regression_tests {
+mod dictionary_semantics_tests {
     use super::*;
     use crate::cluster::apply_level::{ApplyLevelScope, LEVEL_DICTIONARY_LOOKUP_ERRORS};
     use crate::cluster::multi_raft::with_raft_apply_entry_for_test;
     use crate::security::{GrantedRole, RlsPolicy, RoleDef};
     use crate::{DbConfig, TrajectDb};
-    use std::sync::mpsc;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::{Barrier, mpsc};
     use std::thread;
     use std::time::Duration;
 
     fn temp_dir(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
-            "tdb_dict_r2_{tag}_{}",
+            "tdb_dict_sem_{tag}_{}",
             crate::model::ids::SpanId::new_random().to_hex()
         ));
         let _ = fs::remove_dir_all(&dir);
@@ -2967,6 +3130,25 @@ mod r2_regression_tests {
     fn role(name: &str, is_superuser: bool, can_admin: bool, can_write: bool) -> GrantedRole {
         let mut allowed_tables = HashSet::new();
         allowed_tables.insert("*".to_string());
+        GrantedRole::from(RoleDef {
+            role_name: name.to_string(),
+            is_superuser,
+            can_write,
+            can_admin,
+            allowed_tables,
+            api_key: None,
+            created_ns: 0,
+        })
+    }
+
+    fn role_with_tables(
+        name: &str,
+        is_superuser: bool,
+        can_admin: bool,
+        can_write: bool,
+        tables: &[&str],
+    ) -> GrantedRole {
+        let allowed_tables: HashSet<String> = tables.iter().map(|t| (*t).to_string()).collect();
         GrantedRole::from(RoleDef {
             role_name: name.to_string(),
             is_superuser,
@@ -2998,8 +3180,8 @@ mod r2_regression_tests {
     }
 
     #[test]
-    fn r2_a1_admin_with_rls_refresh_preserves_rls_across_other_admin_and_restart() {
-        let dir = temp_dir("a1_admin_rls");
+    fn admin_with_rls_refresh_preserves_rls_and_legacy_admin_dict_skips_auto_refresh() {
+        let dir = temp_dir("admin_rls");
         {
             let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
             db.create_role(role("adm", false, true, true)).unwrap();
@@ -3040,6 +3222,11 @@ mod r2_regression_tests {
                 vec![vec![JsonValue::Int(1), JsonValue::Int(0), JsonValue::Int(0)]]
             );
         }
+        // Write a legacy v1.12.0-format admin dictionary file (no refresh_* keys, no owner_role,
+        // no tenant_scope) representing a dictionary created by `adm` with policy region='us'.
+        let legacy_json = r#"{"version":1,"def":{"name":"d_legacy","layout":"HASHED","primary_keys":["id"],"attributes":[{"name":"v","type":"String","default":""}],"source":{"kind":"Table","table":"src"},"lifetime_secs":1,"created_ns":1,"last_reloaded_ns":1,"last_loaded_epoch_secs":1},"rows":[{"id":"k_us","v":"u1"}]}"#;
+        fs::write(dir.join("dictionaries").join("d_legacy.json"), legacy_json).unwrap();
+
         {
             let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
             let res = db
@@ -3052,13 +3239,53 @@ mod r2_regression_tests {
                 res.rows,
                 vec![vec![JsonValue::Int(1), JsonValue::Int(0), JsonValue::Int(0)]]
             );
+
+            // Expired legacy admin dictionary must NOT auto-refresh at full admin scope.
+            let leg_res = db
+                .query_as_role(
+                    "SELECT dictHas('d_legacy', 'k_us'), dictHas('d_legacy', 'k_eu'), dictHas('d_legacy', 'k_eu2')",
+                    Some("super_reader"),
+                )
+                .unwrap();
+            assert_eq!(
+                leg_res.rows,
+                vec![vec![JsonValue::Int(1), JsonValue::Int(0), JsonValue::Int(0)]]
+            );
+
+            // Bulk SYSTEM RELOAD DICTIONARIES must also not widen the legacy admin dictionary.
+            db.query_as_role("SYSTEM RELOAD DICTIONARIES", Some("super_reader"))
+                .unwrap();
+            let leg_after_sys = db
+                .query_as_role(
+                    "SELECT dictHas('d_legacy', 'k_us'), dictHas('d_legacy', 'k_eu')",
+                    Some("super_reader"),
+                )
+                .unwrap();
+            assert_eq!(
+                leg_after_sys.rows,
+                vec![vec![JsonValue::Int(1), JsonValue::Int(0)]]
+            );
+        }
+        // Verify after restart that no disallowed rows were persisted.
+        {
+            let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+            let leg_restart = db
+                .query_as_role(
+                    "SELECT dictHas('d_legacy', 'k_us'), dictHas('d_legacy', 'k_eu')",
+                    Some("super_reader"),
+                )
+                .unwrap();
+            assert_eq!(
+                leg_restart.rows,
+                vec![vec![JsonValue::Int(1), JsonValue::Int(0)]]
+            );
         }
         let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
-    fn r2_a2_role_owned_refresh_never_uses_triggering_reader_tenant() {
-        let dir = temp_dir("a2_owner_tenant");
+    fn role_owned_refresh_never_uses_triggering_reader_tenant() {
+        let dir = temp_dir("owner_tenant");
         {
             let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
             db.create_role(role("owner", false, false, true)).unwrap();
@@ -3122,8 +3349,10 @@ mod r2_regression_tests {
     }
 
     #[test]
-    fn r2_a3_and_b2_multi_raft_skips_outside_apply_and_level_1_refreshes_json_file() {
-        let dir = temp_dir("a3_b2_file_apply");
+    fn multi_raft_member_skips_table_and_file_auto_refresh_and_level1_file_parity() {
+        // 1. JsonFile dictionary on a Multi-Raft member: skipped outside apply and at level 2,
+        //    refreshed at level 1 for upgrade parity.
+        let dir = temp_dir("mr_file_table_apply");
         let src_file = dir.join("fd.json");
         fs::write(&src_file, r#"[{"id":"k1","v":"old"}]"#).unwrap();
 
@@ -3174,13 +3403,109 @@ mod r2_regression_tests {
                 Some(DictValue::String("new".into()))
             );
         });
+
+        // 2. Table-backed dictionary across two Multi-Raft replica stores: direct reads after
+        //    expiry on one replica must NOT refresh outside Raft, so subsequent replicated writes
+        //    referencing dictGet stay identical on both replicas.
+        let rep1_dir = temp_dir("mr_tbl_rep1");
+        let rep2_dir = temp_dir("mr_tbl_rep2");
+        let db1 = TrajectDb::open(DbConfig::new(&rep1_dir)).unwrap();
+        let db2 = TrajectDb::open(DbConfig::new(&rep2_dir)).unwrap();
+        db1.dictionaries().set_multi_raft_member(true);
+        db2.dictionaries().set_multi_raft_member(true);
+
+        let setup_stmts = [
+            "CREATE TABLE src (id String, v String) ENGINE = MergeTree() ORDER BY id",
+            "CREATE TABLE dst (id String, v String) ENGINE = MergeTree() ORDER BY id",
+            "INSERT INTO src VALUES ('k1', 'v1')",
+            "CREATE DICTIONARY td (id String, v String DEFAULT 'unset') PRIMARY KEY id \
+             SOURCE(CLICKHOUSE(TABLE 'src')) LAYOUT(HASHED()) LIFETIME(1)",
+            "INSERT INTO src VALUES ('k2', 'v2')",
+        ];
+        for (idx, sql) in setup_stmts.iter().enumerate() {
+            for db in [&db1, &db2] {
+                with_raft_apply_entry_for_test(0, (idx + 1) as u64, || {
+                    let _l1 = ApplyLevelScope::enter(1);
+                    db.query_as_role(sql, None).unwrap();
+                });
+            }
+        }
+
+        // Expire td on replica 1 only and hit every read surface outside Raft apply.
+        backdate_dict(db1.dictionaries(), "td", 10);
+        assert!(!db1.dictionaries().has_any_expired_refreshable_dict());
+        assert!(db1.dictionaries().expired_table_dict_def("td").is_none());
+        let read_r1 = db1
+            .query_as_role("SELECT dictGet('td', 'v', 'k2'), dictHas('td', 'k2')", None)
+            .unwrap();
+        assert_eq!(
+            read_r1.rows,
+            vec![vec![JsonValue::String("unset".into()), JsonValue::Int(0)]]
+        );
+        let _ = db1.query_as_role("SHOW DICTIONARIES", None).unwrap();
+        let _ = db1
+            .query_as_role("SELECT name FROM system.dictionaries", None)
+            .unwrap();
+        assert_eq!(
+            db1.query_as_role("SELECT dictHas('td', 'k2')", None)
+                .unwrap()
+                .rows,
+            vec![vec![JsonValue::Int(0)]]
+        );
+
+        // Apply replicated INSERT referencing dictGet at both level 1 and level 2 on both replicas.
+        for db in [&db1, &db2] {
+            with_raft_apply_entry_for_test(0, 10, || {
+                let _l1 = ApplyLevelScope::enter(1);
+                db.query_as_role("INSERT INTO dst VALUES ('l1', dictGet('td', 'v', 'k2'))", None)
+                    .unwrap();
+            });
+            with_raft_apply_entry_for_test(0, 11, || {
+                let _l2 = ApplyLevelScope::enter(LEVEL_DICTIONARY_LOOKUP_ERRORS);
+                db.query_as_role("INSERT INTO dst VALUES ('l2', dictGet('td', 'v', 'k2'))", None)
+                    .unwrap();
+            });
+        }
+        let rows1 = db1
+            .query_as_role("SELECT id, v FROM dst ORDER BY id", None)
+            .unwrap()
+            .rows;
+        let rows2 = db2
+            .query_as_role("SELECT id, v FROM dst ORDER BY id", None)
+            .unwrap()
+            .rows;
+        assert_eq!(
+            rows1,
+            vec![
+                vec![JsonValue::String("l1".into()), JsonValue::String("unset".into())],
+                vec![JsonValue::String("l2".into()), JsonValue::String("unset".into())],
+            ]
+        );
+        assert_eq!(rows1, rows2);
+
+        // Explicit replicated RELOAD updates both replicas identically.
+        for db in [&db1, &db2] {
+            with_raft_apply_entry_for_test(0, 12, || {
+                let _l2 = ApplyLevelScope::enter(LEVEL_DICTIONARY_LOOKUP_ERRORS);
+                db.query_as_role("RELOAD DICTIONARY td", None).unwrap();
+            });
+            assert_eq!(
+                db.query_as_role("SELECT dictGet('td', 'v', 'k2')", None)
+                    .unwrap()
+                    .rows,
+                vec![vec![JsonValue::String("v2".into())]]
+            );
+        }
+
         let _ = fs::remove_dir_all(dir);
+        let _ = fs::remove_dir_all(rep1_dir);
+        let _ = fs::remove_dir_all(rep2_dir);
     }
 
     #[test]
-    fn r2_a4_and_b4_reload_cas_never_reverts_or_replace_or_newer_reload() {
-        // A4: slow reload racing CREATE OR REPLACE.
-        let dir = temp_dir("a4_b4_cas");
+    fn reload_cas_preserves_or_replace_and_explicit_reload_beats_stale_refresh_both_orders() {
+        // 1. Slow reload racing CREATE OR REPLACE must never reinstall the replaced definition.
+        let dir = temp_dir("reload_cas");
         let db = Arc::new(TrajectDb::open(DbConfig::new(&dir)).unwrap());
         db.query_as_role(
             "CREATE TABLE s1 (id String, v Int64) ENGINE = MergeTree() ORDER BY id",
@@ -3237,7 +3562,7 @@ mod r2_regression_tests {
             .unwrap();
         assert_eq!(r.rows, vec![vec![JsonValue::Int(-5)]]);
 
-        // B4: slow reload scanning v1 racing newer acknowledged RELOAD scanning v2.
+        // 2. Order 1: explicit RELOAD installs v2 (999) before slow auto-refresh (200) commits.
         let (p2_tx, p2_rx) = mpsc::channel();
         let (rel2_tx, rel2_rx) = mpsc::channel();
         let rel2_rx = Arc::new(Mutex::new(rel2_rx));
@@ -3252,7 +3577,14 @@ mod r2_regression_tests {
 
         let db_bg2 = Arc::clone(&db);
         let t2 = thread::spawn(move || {
-            db_bg2.dictionaries().reload_dictionary_from_table("rd", db_bg2.custom_tables())
+            db_bg2.dictionaries().reload_dictionary_from_table_with_rls_auto(
+                "rd",
+                db_bg2.custom_tables(),
+                None,
+                None,
+                &[],
+                true,
+            )
         });
         p2_rx.recv_timeout(Duration::from_secs(5)).unwrap();
         db.dictionaries().set_reload_before_install_hook(None);
@@ -3267,23 +3599,149 @@ mod r2_regression_tests {
             .unwrap();
         assert_eq!(r2.rows, vec![vec![JsonValue::Int(999)]]);
 
+        // 3. Order 2 (Table): slow auto-refresh A scans stale 999 and pauses; client inserts 1234
+        //    and starts explicit RELOAD B which scans 1234 and pauses; A installs FIRST, then B
+        //    sees the version bump, rescans, and installs 1234 before returning 200.
+        let (a_paused_tx, a_paused_rx) = mpsc::channel();
+        let (b_paused_tx, b_paused_rx) = mpsc::channel();
+        let (a_rel_tx, a_rel_rx) = mpsc::channel();
+        let (b_rel_tx, b_rel_rx) = mpsc::channel();
+        let a_rel_rx = Arc::new(Mutex::new(a_rel_rx));
+        let b_rel_rx = Arc::new(Mutex::new(b_rel_rx));
+        let hook_seq = Arc::new(AtomicUsize::new(0));
+        let hook_seq_c = Arc::clone(&hook_seq);
+        db.dictionaries().set_reload_before_install_hook(Some(Arc::new(move |name| {
+            if name == "rd" {
+                let n = hook_seq_c.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    let _ = a_paused_tx.send(());
+                    let _ = a_rel_rx.lock().unwrap().recv_timeout(Duration::from_secs(5));
+                } else if n == 1 {
+                    let _ = b_paused_tx.send(());
+                    let _ = b_rel_rx.lock().unwrap().recv_timeout(Duration::from_secs(5));
+                }
+            }
+        })));
+
+        let db_a = Arc::clone(&db);
+        let t_a = thread::spawn(move || {
+            db_a.dictionaries().reload_dictionary_from_table_with_rls_auto(
+                "rd",
+                db_a.custom_tables(),
+                None,
+                None,
+                &[],
+                true,
+            )
+        });
+        a_paused_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        db.query_as_role("INSERT INTO s2 VALUES ('2', 1234)", None).unwrap();
+        let db_b = Arc::clone(&db);
+        let t_b = thread::spawn(move || db_b.query_as_role("RELOAD DICTIONARY rd", None));
+        b_paused_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        db.dictionaries().set_reload_before_install_hook(None);
+
+        // Release stale auto-refresh A first so it bumps data_version with 999.
+        let _ = a_rel_tx.send(());
+        t_a.join().unwrap().unwrap();
+        // Now release explicit RELOAD B; it must rescan and install 1234.
+        let _ = b_rel_tx.send(());
+        t_b.join().unwrap().unwrap();
+
+        let r_order2 = db
+            .query_as_role("SELECT dictGetInt64('rd', 'v', '2')", None)
+            .unwrap();
+        assert_eq!(r_order2.rows, vec![vec![JsonValue::Int(1234)]]);
+
+        // 4. Order 2 (JsonFile): stale auto-refresh installs v1 before explicit RELOAD retries v2.
+        let fpath = dir.join("race_file.json");
+        fs::write(&fpath, r#"[{"id":"k1","v":"v1"}]"#).unwrap();
+        db.dictionaries()
+            .create_dictionary(
+                DictionaryDef::new(
+                    "rf",
+                    DictionaryLayout::Hashed,
+                    vec!["id".into()],
+                    vec![DictionaryAttrDef::new(
+                        "v",
+                        DictionaryAttrType::String,
+                        DictValue::String(String::new()),
+                    )],
+                    DictionarySource::JsonFile(fpath.clone()),
+                    60,
+                ),
+                false,
+            )
+            .unwrap();
+
+        let (fa_p_tx, fa_p_rx) = mpsc::channel();
+        let (fb_p_tx, fb_p_rx) = mpsc::channel();
+        let (fa_r_tx, fa_r_rx) = mpsc::channel();
+        let (fb_r_tx, fb_r_rx) = mpsc::channel();
+        let fa_r_rx = Arc::new(Mutex::new(fa_r_rx));
+        let fb_r_rx = Arc::new(Mutex::new(fb_r_rx));
+        let fseq = Arc::new(AtomicUsize::new(0));
+        let fseq_c = Arc::clone(&fseq);
+        db.dictionaries().set_reload_before_install_hook(Some(Arc::new(move |name| {
+            if name == "rf" {
+                let n = fseq_c.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    let _ = fa_p_tx.send(());
+                    let _ = fa_r_rx.lock().unwrap().recv_timeout(Duration::from_secs(5));
+                } else if n == 1 {
+                    let _ = fb_p_tx.send(());
+                    let _ = fb_r_rx.lock().unwrap().recv_timeout(Duration::from_secs(5));
+                }
+            }
+        })));
+
+        let db_fa = Arc::clone(&db);
+        let t_fa = thread::spawn(move || db_fa.dictionaries().reload_dictionary_auto("rf"));
+        fa_p_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        fs::write(&fpath, r#"[{"id":"k1","v":"v2"}]"#).unwrap();
+        let db_fb = Arc::clone(&db);
+        let t_fb = thread::spawn(move || db_fb.dictionaries().reload_dictionary("rf"));
+        fb_p_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        db.dictionaries().set_reload_before_install_hook(None);
+
+        let _ = fa_r_tx.send(());
+        t_fa.join().unwrap().unwrap();
+        let _ = fb_r_tx.send(());
+        t_fb.join().unwrap().unwrap();
+        assert_eq!(
+            db.dictionaries()
+                .dict_get("rf", "v", &DictKey::single("k1"))
+                .unwrap(),
+            Some(DictValue::String("v2".into()))
+        );
+
         drop(db);
         let reopened = TrajectDb::open(DbConfig::new(&dir)).unwrap();
         let def_after = reopened.dictionaries().get_dictionary("rd").unwrap().unwrap();
         assert_eq!(def_after.source, DictionarySource::Table("s2".into()));
         let r3 = reopened
             .query_as_role(
-                "SELECT dictGetInt64('rd', 'v', 'missing'), dictGetInt64('rd', 'v', '2')",
+                "SELECT dictGetInt64('rd', 'v', 'missing'), dictGetInt64('rd', 'v', '2'), \
+                 dictGet('rf', 'v', 'k1')",
                 None,
             )
             .unwrap();
-        assert_eq!(r3.rows, vec![vec![JsonValue::Int(-5), JsonValue::Int(999)]]);
+        assert_eq!(
+            r3.rows,
+            vec![vec![
+                JsonValue::Int(-5),
+                JsonValue::Int(1234),
+                JsonValue::String("v2".into()),
+            ]]
+        );
         let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
-    fn r2_a5_a9_a10_level1_parity_and_worker_context_forwarding() {
-        let dir = temp_dir("a5_a9_a10");
+    fn replicated_apply_level1_parity_level2_errors_and_worker_context_forwarding() {
+        let dir = temp_dir("apply_level_parity");
         let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
         db.query_as_role(
             "CREATE TABLE bad_src (id String, v Int64) ENGINE = MergeTree() ORDER BY id",
@@ -3295,7 +3753,7 @@ mod r2_regression_tests {
         with_raft_apply_entry_for_test(0, 10, || {
             let _l1 = ApplyLevelScope::enter(1);
 
-            // A5(b): LIFETIME(MIN 1 MAX 2) stores 2 at level 1.
+            // LIFETIME(MIN 1 MAX 2) keeps the earlier last-literal parsing (2) at level 1.
             db.query_as_role(
                 "CREATE DICTIONARY d_life (id String, v Int64 DEFAULT 0) PRIMARY KEY id \
                  LAYOUT(HASHED()) LIFETIME(MIN 1 MAX 2)",
@@ -3307,7 +3765,7 @@ mod r2_regression_tests {
                 2
             );
 
-            // A5(a2): failed plain CREATE installs empty def at level 1 so retry hits already exists.
+            // Failed plain CREATE installs the empty definition at level 1 so retry hits already exists.
             assert!(
                 db.query_as_role(
                     "CREATE DICTIONARY d_fail (id String, v Int64 DEFAULT 0) PRIMARY KEY id \
@@ -3326,7 +3784,7 @@ mod r2_regression_tests {
                 .unwrap_err();
             assert!(retry_err.to_string().to_ascii_lowercase().contains("already exists"));
 
-            // A5(c): RELOAD over missing source succeeds at level 1.
+            // RELOAD over a missing source table succeeds at level 1.
             db.query_as_role(
                 "CREATE DICTIONARY d_miss (id String, v Int64 DEFAULT 0) PRIMARY KEY id \
                  SOURCE(CLICKHOUSE(TABLE 'no_such_tbl')) LAYOUT(HASHED()) LIFETIME(0)",
@@ -3335,37 +3793,55 @@ mod r2_regression_tests {
             .unwrap();
             assert!(db.query_as_role("RELOAD DICTIONARY d_miss", None).is_ok());
 
-            // A5(e): Int64 coercion of Float(1.5) keeps String("1.5") at level 1.
+            // Int64 coercion of Float(1.5) keeps String("1.5") at level 1.
             assert_eq!(
                 DictionaryAttrType::Int64.coerce(&JsonValue::Float(1.5)),
                 DictValue::String("1.5".into())
             );
 
-            // A5(d): DEFAULT eval errors are ignored at level 1.
+            // DEFAULT expressions that record an eval error (1 = 'not_a_number') are ignored at
+            // level 1, and DEFAULT values use raw DictValue::from_json rather than attr_type.coerce.
             db.query_as_role(
-                "CREATE DICTIONARY d_def (id String, v String DEFAULT dictGet('no_dict', 'a', 'k'), \
+                "CREATE DICTIONARY d_def (id String, bad_cmp Bool DEFAULT (1 = 'not_a_number'), \
+                 num_from_str Int64 DEFAULT '42', str_from_int String DEFAULT 7, \
                  ts DateTime64(3) DEFAULT 0) PRIMARY KEY id LAYOUT(HASHED()) LIFETIME(0)",
                 None,
             )
             .unwrap();
+            let d_def_meta = db.dictionaries().get_dictionary("d_def").unwrap().unwrap();
+            let num_attr = d_def_meta
+                .attributes
+                .iter()
+                .find(|a| a.name == "num_from_str")
+                .unwrap();
+            let str_attr = d_def_meta
+                .attributes
+                .iter()
+                .find(|a| a.name == "str_from_int")
+                .unwrap();
+            assert_eq!(num_attr.default_value, DictValue::String("42".into()));
+            assert_eq!(str_attr.default_value, DictValue::Int64(7));
+
             db.dictionaries()
                 .upsert_rows(
                     "d_def",
                     vec![BTreeMap::from([
                         ("id".into(), DictValue::String("k1".into())),
-                        ("v".into(), DictValue::String("ok".into())),
+                        ("bad_cmp".into(), DictValue::Bool(false)),
+                        ("num_from_str".into(), DictValue::Int64(1)),
+                        ("str_from_int".into(), DictValue::String("ok".into())),
                         ("ts".into(), DictValue::String("2026-04-19 12:34:56.789".into())),
                     ])],
                 )
                 .unwrap();
 
-            // A5(f): dictGetDateTime keeps raw as_i64().unwrap_or(0) at level 1.
+            // dictGetDateTime keeps raw as_i64().unwrap_or(0) at level 1.
             let dt_r = db
                 .query_as_role("SELECT dictGetDateTime('d_def', 'ts', 'k1')", None)
                 .unwrap();
             assert_eq!(dt_r.rows, vec![vec![JsonValue::Int(0)]]);
 
-            // A5(a): failed CREATE OR REPLACE installs empty def at level 1.
+            // Failed CREATE OR REPLACE installs the empty definition at level 1.
             assert!(
                 db.query_as_role(
                     "CREATE OR REPLACE DICTIONARY d_def (id String, v Int64 DEFAULT 0) PRIMARY KEY id \
@@ -3376,7 +3852,7 @@ mod r2_regression_tests {
             );
             assert_eq!(db.dictionaries().entry_count("d_def").unwrap(), 0);
 
-            // A10: unknown dictionary returns silent fallbacks at level 1.
+            // Unknown dictionary returns silent fallbacks at level 1.
             let r = db
                 .query_as_role(
                     "SELECT dictGet('no_dict', 'a', 'k'), dictHas('no_dict', 'k'), \
@@ -3394,19 +3870,31 @@ mod r2_regression_tests {
                 ]]
             );
 
-            // A9: scoped pool workers inherit apply level and in-apply flag.
+            // Scoped pool workers must run on a real helper thread (forced by a 2-thread barrier)
+            // and inherit apply level and in-apply flag.
+            let caller_tid = thread::current().id();
+            let barrier = Arc::new(Barrier::new(2));
             let worker_flags = crate::query::morsel::run_scoped_map(2, 2, |_| {
+                barrier.wait();
                 (
                     crate::cluster::apply_level::dict_apply_semantics_at_least(
                         LEVEL_DICTIONARY_LOOKUP_ERRORS,
                     ),
                     crate::cluster::apply_level::dict_in_replicated_apply(),
+                    thread::current().id() != caller_tid,
                 )
             });
-            assert_eq!(worker_flags, vec![(false, true), (false, true)]);
+            assert!(
+                worker_flags.iter().any(|(_, _, is_worker)| *is_worker),
+                "expected at least one task to run on a scoped pool helper thread"
+            );
+            for (at_least_l2, in_apply, _) in worker_flags {
+                assert!(!at_least_l2);
+                assert!(in_apply);
+            }
         });
 
-        // A10: level 2 surfaces errors on all four lookup functions.
+        // Level 2 surfaces errors on all four lookup functions and on invalid DEFAULT expressions.
         with_raft_apply_entry_for_test(0, 11, || {
             let _l2 = ApplyLevelScope::enter(LEVEL_DICTIONARY_LOOKUP_ERRORS);
             for q in [
@@ -3417,9 +3905,43 @@ mod r2_regression_tests {
             ] {
                 assert!(db.query_as_role(q, None).is_err(), "{q} must error at level 2");
             }
+            assert!(
+                db.query_as_role(
+                    "CREATE DICTIONARY d_def_err_l2 (id String, bad_cmp Bool DEFAULT (1 = 'not_a_number')) \
+                     PRIMARY KEY id LAYOUT(HASHED()) LIFETIME(0)",
+                    None,
+                )
+                .is_err(),
+                "DEFAULT eval error must fail at level 2"
+            );
+            db.query_as_role(
+                "CREATE DICTIONARY d_def_coerce_l2 (id String, num_from_str Int64 DEFAULT '42', \
+                 str_from_int String DEFAULT 7) PRIMARY KEY id LAYOUT(HASHED()) LIFETIME(0)",
+                None,
+            )
+            .unwrap();
+            let l2_meta = db
+                .dictionaries()
+                .get_dictionary("d_def_coerce_l2")
+                .unwrap()
+                .unwrap();
+            assert_eq!(l2_meta.attributes[0].default_value, DictValue::Int64(42));
+            assert_eq!(
+                l2_meta.attributes[1].default_value,
+                DictValue::String("7".into())
+            );
         });
 
-        // Outside apply: LIFETIME(MIN 1 MAX 2) stores 1, and Float(1.5) coerces to Int64(1).
+        // Outside apply: LIFETIME(MIN 1 MAX 2) stores 1, Float(1.5) coerces to Int64(1),
+        // and invalid DEFAULT expressions fail.
+        assert!(
+            db.query_as_role(
+                "CREATE DICTIONARY d_def_err_dir (id String, bad_cmp Bool DEFAULT (1 = 'not_a_number')) \
+                 PRIMARY KEY id LAYOUT(HASHED()) LIFETIME(0)",
+                None,
+            )
+            .is_err()
+        );
         db.query_as_role(
             "CREATE DICTIONARY d_life_dir (id String, v Int64 DEFAULT 0) PRIMARY KEY id \
              LAYOUT(HASHED()) LIFETIME(MIN 1 MAX 2)",
@@ -3438,8 +3960,8 @@ mod r2_regression_tests {
     }
 
     #[test]
-    fn r2_a6_legacy_dev_datetime_fixture_and_non_datetime_attributes() {
-        let dir = temp_dir("a6_legacy_dt");
+    fn legacy_datetime_fixture_precision_inference_and_non_datetime_attributes() {
+        let dir = temp_dir("legacy_dt");
         let dict_dir = dir.join("dictionaries");
         fs::create_dir_all(&dict_dir).unwrap();
         // Exact legacy format written by older builds: "type":"DateTime64(6)" without
@@ -3478,7 +4000,7 @@ mod r2_regression_tests {
         drop(db);
 
         // Explicit DateTime64(6) must not be downgraded to 3 even if rows have .789.
-        let dir2 = temp_dir("a6_explicit_dt6");
+        let dir2 = temp_dir("explicit_dt6");
         {
             let db2 = TrajectDb::open(DbConfig::new(&dir2)).unwrap();
             db2.query_as_role(
@@ -3510,13 +4032,14 @@ mod r2_regression_tests {
     }
 
     #[test]
-    fn r2_a7_empty_allowlist_fails_closed_on_reload_and_replicated_create_file_is_deterministic() {
-        let dir = temp_dir("a7_allowlist");
+    fn file_allowlist_enforced_for_sql_dicts_and_preserved_for_embedded_store() {
+        let dir = temp_dir("allowlist_sql");
         let allow_dir = dir.join("allowed");
         fs::create_dir_all(&allow_dir).unwrap();
         let src_file = allow_dir.join("d.json");
         fs::write(&src_file, r#"[{"id":"k1","v":"initial"}]"#).unwrap();
 
+        // 1. SQL-created FILE dictionary fails closed across restart when allowlist is removed.
         {
             let mut cfg = DbConfig::new(&dir);
             cfg.dictionary_allowed_file_dirs = vec![allow_dir.clone()];
@@ -3539,16 +4062,81 @@ mod r2_regression_tests {
                 db.query_as_role("RELOAD DICTIONARY fd", None),
                 Err(DbError::PermissionDenied(_))
             ));
-            let _ = db.query_as_role("SYSTEM RELOAD DICTIONARIES", None);
+            assert!(db.query_as_role("SYSTEM RELOAD DICTIONARIES", None).is_ok());
             let r = db
                 .query_as_role("SELECT dictGet('fd', 'v', 'k1')", None)
                 .unwrap();
             assert_eq!(r.rows, vec![vec![JsonValue::String("initial".into())]]);
         }
 
-        // Replicated CREATE FILE gives identical error on replicas with different allowlists.
-        let r_a_dir = temp_dir("a7_rep_a");
-        let r_b_dir = temp_dir("a7_rep_b");
+        // 2. Embedded DictionaryStore::create_dictionary(JsonFile) with empty allowlist keeps
+        //    working for store.reload_dictionary, SQL RELOAD DICTIONARY, LIFETIME auto-refresh,
+        //    and reopen with an empty allowlist.
+        let emb_dir = temp_dir("allowlist_embedded");
+        let emb_file = emb_dir.join("emb.json");
+        fs::write(&emb_file, r#"[{"id":"k1","v":"e1"}]"#).unwrap();
+        {
+            let db = TrajectDb::open(DbConfig::new(&emb_dir)).unwrap();
+            db.dictionaries()
+                .create_dictionary(
+                    DictionaryDef::new(
+                        "emb_fd",
+                        DictionaryLayout::Hashed,
+                        vec!["id".into()],
+                        vec![DictionaryAttrDef::new(
+                            "v",
+                            DictionaryAttrType::String,
+                            DictValue::String(String::new()),
+                        )],
+                        DictionarySource::JsonFile(emb_file.clone()),
+                        1,
+                    ),
+                    false,
+                )
+                .unwrap();
+
+            fs::write(&emb_file, r#"[{"id":"k1","v":"e2"}]"#).unwrap();
+            assert_eq!(db.dictionaries().reload_dictionary("emb_fd").unwrap(), 1);
+            assert_eq!(
+                db.dictionaries()
+                    .dict_get("emb_fd", "v", &DictKey::single("k1"))
+                    .unwrap(),
+                Some(DictValue::String("e2".into()))
+            );
+
+            fs::write(&emb_file, r#"[{"id":"k1","v":"e3"}]"#).unwrap();
+            db.query_as_role("RELOAD DICTIONARY emb_fd", None).unwrap();
+            assert_eq!(
+                db.query_as_role("SELECT dictGet('emb_fd', 'v', 'k1')", None)
+                    .unwrap()
+                    .rows,
+                vec![vec![JsonValue::String("e3".into())]]
+            );
+
+            fs::write(&emb_file, r#"[{"id":"k1","v":"e4"}]"#).unwrap();
+            backdate_dict(db.dictionaries(), "emb_fd", 10);
+            assert_eq!(
+                db.query_as_role("SELECT dictGet('emb_fd', 'v', 'k1')", None)
+                    .unwrap()
+                    .rows,
+                vec![vec![JsonValue::String("e4".into())]]
+            );
+        }
+        {
+            fs::write(&emb_file, r#"[{"id":"k1","v":"e5"}]"#).unwrap();
+            let db = TrajectDb::open(DbConfig::new(&emb_dir)).unwrap();
+            db.query_as_role("RELOAD DICTIONARY emb_fd", None).unwrap();
+            assert_eq!(
+                db.query_as_role("SELECT dictGet('emb_fd', 'v', 'k1')", None)
+                    .unwrap()
+                    .rows,
+                vec![vec![JsonValue::String("e5".into())]]
+            );
+        }
+
+        // 3. Replicated CREATE FILE gives identical error on replicas with different allowlists.
+        let r_a_dir = temp_dir("allowlist_rep_a");
+        let r_b_dir = temp_dir("allowlist_rep_b");
         let mut cfg_a = DbConfig::new(&r_a_dir);
         cfg_a.dictionary_allowed_file_dirs = vec![allow_dir.clone()];
         let db_a = TrajectDb::open(cfg_a).unwrap();
@@ -3567,16 +4155,20 @@ mod r2_regression_tests {
         assert_eq!(err_a, err_b);
 
         let _ = fs::remove_dir_all(dir);
+        let _ = fs::remove_dir_all(emb_dir);
         let _ = fs::remove_dir_all(r_a_dir);
         let _ = fs::remove_dir_all(r_b_dir);
     }
 
     #[test]
-    fn r2_b1_system_reload_dictionaries_skips_dangling_and_preserves_admin_dict_rows() {
-        let dir = temp_dir("b1_sys_reload");
+    fn system_reload_dictionaries_skips_dangling_dropped_role_and_revoked_select() {
+        let dir = temp_dir("sys_reload");
         let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
         db.create_role(role("adm_rls", false, true, true)).unwrap();
-        db.create_policy(policy("p_us", "src_c", "adm_rls", "region", "us")).unwrap();
+        db.create_role(role("r_drop", false, false, true)).unwrap();
+        db.create_role(role_with_tables("r_revoke", false, false, true, &["src_r"]))
+            .unwrap();
+        db.create_policy(policy("p_us", "src_e", "adm_rls", "region", "us")).unwrap();
 
         db.query_as_role(
             "CREATE TABLE src_a (id String, v String) ENGINE = MergeTree() ORDER BY id",
@@ -3584,16 +4176,23 @@ mod r2_regression_tests {
         )
         .unwrap();
         db.query_as_role(
-            "CREATE TABLE src_c (id String, v String, region String) ENGINE = MergeTree() ORDER BY id",
+            "CREATE TABLE src_r (id String, v String) ENGINE = MergeTree() ORDER BY id",
+            None,
+        )
+        .unwrap();
+        db.query_as_role(
+            "CREATE TABLE src_e (id String, v String, region String) ENGINE = MergeTree() ORDER BY id",
             None,
         )
         .unwrap();
         db.query_as_role("INSERT INTO src_a VALUES ('a1', 'v1')", None).unwrap();
+        db.query_as_role("INSERT INTO src_r VALUES ('r1', 'rv1')", None).unwrap();
         db.query_as_role(
-            "INSERT INTO src_c VALUES ('cu', 'u1', 'us'), ('ce', 'e1', 'eu')",
+            "INSERT INTO src_e VALUES ('eu1', 'e1', 'eu'), ('us1', 'u1', 'us')",
             None,
         )
         .unwrap();
+
         db.query_as_role(
             "CREATE DICTIONARY a_ok (id String, v String DEFAULT '') PRIMARY KEY id \
              SOURCE(CLICKHOUSE(TABLE 'src_a')) LAYOUT(HASHED()) LIFETIME(0)",
@@ -3607,43 +4206,93 @@ mod r2_regression_tests {
         )
         .unwrap();
         db.query_as_role(
-            "CREATE DICTIONARY c_ok (id String, v String DEFAULT '') PRIMARY KEY id \
-             SOURCE(CLICKHOUSE(TABLE 'src_c')) LAYOUT(HASHED()) LIFETIME(0)",
+            "CREATE DICTIONARY c_dropped_role (id String, v String DEFAULT '') PRIMARY KEY id \
+             SOURCE(CLICKHOUSE(TABLE 'src_r')) LAYOUT(HASHED()) LIFETIME(0)",
+            Some("r_drop"),
+        )
+        .unwrap();
+        db.query_as_role(
+            "CREATE DICTIONARY d_revoked_select (id String, v String DEFAULT '') PRIMARY KEY id \
+             SOURCE(CLICKHOUSE(TABLE 'src_r')) LAYOUT(HASHED()) LIFETIME(0)",
+            Some("r_revoke"),
+        )
+        .unwrap();
+        db.query_as_role(
+            "CREATE DICTIONARY e_ok (id String, v String DEFAULT '') PRIMARY KEY id \
+             SOURCE(CLICKHOUSE(TABLE 'src_e')) LAYOUT(HASHED()) LIFETIME(0)",
             None,
         )
         .unwrap();
-        db.query_as_role("INSERT INTO src_a VALUES ('a2', 'v2')", None).unwrap();
-        db.query_as_role("INSERT INTO src_c VALUES ('ce2', 'e2', 'eu')", None).unwrap();
 
-        // Direct SYSTEM RELOAD DICTIONARIES must not abort at b_dangling and must keep eu rows.
-        assert!(db.query_as_role("SYSTEM RELOAD DICTIONARIES", Some("adm_rls")).is_ok());
+        // Drop r_drop and revoke SELECT on src_r from r_revoke so both role-owned dictionaries
+        // fail owner-scope lookup inside SYSTEM RELOAD DICTIONARIES.
+        db.drop_role("r_drop").unwrap();
+        db.query_as_role("REVOKE SELECT ON src_r FROM r_revoke", None)
+            .unwrap();
+        assert!(db.query_as_role("SELECT * FROM src_r", Some("r_revoke")).is_err());
+
+        db.query_as_role("INSERT INTO src_a VALUES ('a2', 'v2')", None).unwrap();
+        db.query_as_role("INSERT INTO src_r VALUES ('r2', 'rv2')", None).unwrap();
+        db.query_as_role("INSERT INTO src_e VALUES ('eu2', 'e2', 'eu')", None).unwrap();
+
+        // Direct SYSTEM RELOAD DICTIONARIES must skip dangling, dropped-role, and revoked-SELECT
+        // dictionaries without aborting the loop, and reload both a_ok and e_ok (preserving eu).
+        db.query_as_role("SYSTEM RELOAD DICTIONARIES", Some("adm_rls"))
+            .unwrap();
         let r = db
             .query_as_role(
-                "SELECT dictHas('a_ok', 'a2'), dictHas('c_ok', 'ce'), dictHas('c_ok', 'ce2')",
+                "SELECT dictHas('a_ok', 'a2'), dictHas('e_ok', 'eu1'), dictHas('e_ok', 'eu2'), \
+                 dictHas('c_dropped_role', 'r1'), dictHas('c_dropped_role', 'r2'), \
+                 dictHas('d_revoked_select', 'r1'), dictHas('d_revoked_select', 'r2')",
                 None,
             )
             .unwrap();
         assert_eq!(
             r.rows,
-            vec![vec![JsonValue::Int(1), JsonValue::Int(1), JsonValue::Int(1)]]
+            vec![vec![
+                JsonValue::Int(1),
+                JsonValue::Int(1),
+                JsonValue::Int(1),
+                JsonValue::Int(1),
+                JsonValue::Int(0),
+                JsonValue::Int(1),
+                JsonValue::Int(0),
+            ]]
+        );
+
+        // Level-2 apply path also skips dropped/revoked owners without aborting the loop.
+        db.query_as_role("INSERT INTO src_e VALUES ('eu3', 'e3', 'eu')", None).unwrap();
+        with_raft_apply_entry_for_test(0, 4, || {
+            let _l2 = ApplyLevelScope::enter(LEVEL_DICTIONARY_LOOKUP_ERRORS);
+            db.query_as_role("SYSTEM RELOAD DICTIONARIES", Some("adm_rls"))
+                .unwrap();
+        });
+        assert_eq!(
+            db.query_as_role("SELECT dictHas('e_ok', 'eu3')", None)
+                .unwrap()
+                .rows,
+            vec![vec![JsonValue::Int(1)]]
         );
 
         // Level-1 apply parity.
-        db.query_as_role("INSERT INTO src_c VALUES ('ce3', 'e3', 'eu')", None).unwrap();
+        db.query_as_role("INSERT INTO src_e VALUES ('eu4', 'e4', 'eu')", None).unwrap();
         with_raft_apply_entry_for_test(0, 5, || {
             let _l1 = ApplyLevelScope::enter(1);
-            assert!(db.query_as_role("SYSTEM RELOAD DICTIONARIES", Some("adm_rls")).is_ok());
+            db.query_as_role("SYSTEM RELOAD DICTIONARIES", Some("adm_rls"))
+                .unwrap();
         });
-        let r2 = db
-            .query_as_role("SELECT dictHas('c_ok', 'ce3')", None)
-            .unwrap();
-        assert_eq!(r2.rows, vec![vec![JsonValue::Int(1)]]);
+        assert_eq!(
+            db.query_as_role("SELECT dictHas('e_ok', 'eu4')", None)
+                .unwrap()
+                .rows,
+            vec![vec![JsonValue::Int(1)]]
+        );
         let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
-    fn r2_b3_describe_table_builtin_not_shadowed_by_dictionary() {
-        let dir = temp_dir("b3_describe_shadow");
+    fn describe_table_builtin_not_shadowed_by_dictionary() {
+        let dir = temp_dir("describe_shadow");
         let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
         let baseline_spans = db.query_as_role("DESCRIBE TABLE spans", None).unwrap().rows;
         let baseline_traces = db.query_as_role("DESCRIBE TABLE traces", None).unwrap().rows;
