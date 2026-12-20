@@ -171,6 +171,8 @@ mod similar_to_filtered;
 mod span_ingest_validation;
 #[path = "statement_function_validation.rs"]
 mod statement_function_validation;
+#[path = "streaming_export_memory_budget.rs"]
+mod streaming_export_memory_budget;
 #[path = "tra195_create_retry.rs"]
 mod tra195_create_retry;
 #[path = "tra287_mv_ingest.rs"]

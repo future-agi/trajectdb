@@ -6232,9 +6232,129 @@ fn is_already_compressed_or_sse_content_type(ct: &str) -> bool {
         || base.starts_with("video/")
 }
 
+/// Text-like chunked bodies (ClickHouse TSV/CSV/NDJSON/JSON and `Native` blocks, REST SQL JSON)
+/// that keep `Accept-Encoding` compression while they stream. Arrow IPC, Parquet and SSE bodies
+/// are left as they were.
+fn is_compressible_stream_content_type(ct: &str) -> bool {
+    let base = ct.split(';').next().unwrap_or(ct).trim().to_ascii_lowercase();
+    (base.starts_with("text/") && base != "text/event-stream")
+        || base == "application/json"
+        || base == "application/x-ndjson"
+        || base == "application/octet-stream"
+}
+
+enum StreamEncoder {
+    Gzip(flate2::write::GzEncoder<Vec<u8>>),
+    Zstd(zstd::stream::write::Encoder<'static, Vec<u8>>),
+}
+
+/// Incrementally compresses a chunked response. Every input chunk is sync-flushed, so the
+/// client can decode each emitted chunk as soon as it arrives and memory stays one chunk wide.
+struct CompressedChunkStream {
+    inner: ChunkStream,
+    enc: Option<StreamEncoder>,
+}
+
+impl Iterator for CompressedChunkStream {
+    type Item = Result<Vec<u8>>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            self.enc.as_ref()?;
+            match self.inner.next() {
+                Some(Ok(chunk)) => {
+                    let out = match self.enc.as_mut()? {
+                        StreamEncoder::Gzip(g) => g
+                            .write_all(&chunk)
+                            .and_then(|_| g.flush())
+                            .map(|_| std::mem::take(g.get_mut())),
+                        StreamEncoder::Zstd(z) => z
+                            .write_all(&chunk)
+                            .and_then(|_| z.flush())
+                            .map(|_| std::mem::take(z.get_mut())),
+                    };
+                    match out {
+                        Ok(bytes) if bytes.is_empty() => continue,
+                        Ok(bytes) => return Some(Ok(bytes)),
+                        Err(e) => {
+                            self.enc = None;
+                            return Some(Err(crate::error::DbError::Io(e)));
+                        }
+                    }
+                }
+                Some(Err(e)) => {
+                    self.enc = None;
+                    return Some(Err(e));
+                }
+                None => {
+                    let tail = match self.enc.take()? {
+                        StreamEncoder::Gzip(g) => g.finish(),
+                        StreamEncoder::Zstd(z) => z.finish(),
+                    };
+                    return match tail {
+                        Ok(bytes) if bytes.is_empty() => None,
+                        Ok(bytes) => Some(Ok(bytes)),
+                        Err(e) => Some(Err(crate::error::DbError::Io(e))),
+                    };
+                }
+            }
+        }
+    }
+}
+
+fn maybe_compress_http_stream(resp: &mut HttpResponse, enc: HttpResponseEncoding) {
+    if !(200..300).contains(&resp.status)
+        || resp.status == 204
+        || !is_compressible_stream_content_type(resp.content_type)
+        || resp
+            .extra_headers
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case("content-encoding"))
+    {
+        return;
+    }
+    let Some(inner) = resp.stream.take() else {
+        return;
+    };
+    let encoder = match enc {
+        HttpResponseEncoding::Gzip => StreamEncoder::Gzip(flate2::write::GzEncoder::new(
+            Vec::new(),
+            flate2::Compression::fast(),
+        )),
+        HttpResponseEncoding::Zstd => match zstd::stream::write::Encoder::new(Vec::new(), 3) {
+            Ok(z) => StreamEncoder::Zstd(z),
+            Err(_) => {
+                resp.stream = Some(inner);
+                return;
+            }
+        },
+    };
+    resp.stream = Some(Box::new(CompressedChunkStream {
+        inner,
+        enc: Some(encoder),
+    }));
+    resp.extra_headers
+        .push(("Content-Encoding".into(), enc.header_value().into()));
+    if let Some((_, vary_val)) = resp
+        .extra_headers
+        .iter_mut()
+        .find(|(k, _)| k.eq_ignore_ascii_case("vary"))
+    {
+        if !vary_val.to_ascii_lowercase().contains("accept-encoding") {
+            vary_val.push_str(", Accept-Encoding");
+        }
+    } else {
+        resp.extra_headers
+            .push(("Vary".into(), "Accept-Encoding".into()));
+    }
+}
+
 fn maybe_compress_http_response(resp: &mut HttpResponse, enc: HttpResponseEncoding) {
-    if resp.stream.is_some()
-        || resp.body.len() < MIN_COMPRESS_RESPONSE_BYTES
+    if resp.stream.is_some() {
+        maybe_compress_http_stream(resp, enc);
+        return;
+    }
+    if resp.body.len() < MIN_COMPRESS_RESPONSE_BYTES
         || resp.status == 204
         || resp.status == 304
         || is_already_compressed_or_sse_content_type(resp.content_type)

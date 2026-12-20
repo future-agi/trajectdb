@@ -8,6 +8,61 @@
 use std::collections::BTreeMap;
 
 use crate::codec::json::JsonValue;
+use crate::server::http::HttpResponse;
+
+/// Row-count threshold above which ClickHouse HTTP responses switch from buffered encoding to
+/// bounded-chunk `Transfer-Encoding: chunked` streaming.
+pub(crate) const CH_HTTP_STREAM_ROW_THRESHOLD: usize = 1024;
+
+/// Byte-size threshold above which ClickHouse HTTP responses switch to chunked streaming even
+/// when the row count is small (e.g. a few multi-megabyte text rows).
+pub(crate) const CH_HTTP_STREAM_BYTE_THRESHOLD: usize = 256 * 1024;
+
+/// Rows emitted per HTTP chunk for text/JSON formats.
+const CH_HTTP_TEXT_CHUNK_ROWS: usize = 256;
+
+/// Rows emitted per binary ClickHouse `FORMAT Native` block chunk.
+const CH_HTTP_NATIVE_CHUNK_ROWS: usize = 1024;
+
+/// Decide whether a result set should stream in bounded HTTP chunks rather than allocating a
+/// single monolithic encoded response buffer.
+pub(crate) fn should_stream_rows(rows: &[Vec<JsonValue>]) -> bool {
+    // A replicated log entry keeps the buffered reply, so apply never reads a streamed body.
+    if crate::query::executor::QueryExecutionContext::scan_budget_exempt() {
+        return false;
+    }
+    if rows.len() > CH_HTTP_STREAM_ROW_THRESHOLD {
+        return true;
+    }
+    let mut approx_bytes = 0usize;
+    for r in rows {
+        for cell in r {
+            approx_bytes = approx_bytes
+                .saturating_add(crate::query::spill::estimate_json_bytes(cell));
+            if approx_bytes > CH_HTTP_STREAM_BYTE_THRESHOLD {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Strip internal raw-ID attributes before public serialization.
+pub(crate) fn sanitize_public_cell(v: &JsonValue) -> std::borrow::Cow<'_, JsonValue> {
+    if let JsonValue::Object(map) = v
+        && map
+            .keys()
+            .any(|k| crate::model::ids::is_internal_raw_id_attr(k))
+    {
+        let cleaned: BTreeMap<String, JsonValue> = map
+            .iter()
+            .filter(|(k, _)| !crate::model::ids::is_internal_raw_id_attr(k))
+            .map(|(k, val)| (k.clone(), val.clone()))
+            .collect();
+        return std::borrow::Cow::Owned(JsonValue::Object(cleaned));
+    }
+    std::borrow::Cow::Borrowed(v)
+}
 
 /// ClickHouse `UNKNOWN_FORMAT` exception code.
 pub(crate) const CH_ERR_UNKNOWN_FORMAT: i32 = 73;
@@ -108,7 +163,7 @@ fn typed_cell(v: &JsonValue, col_type: Option<&str>) -> JsonValue {
     {
         return JsonValue::Int(i64::from(*b));
     }
-    v.clone()
+    sanitize_public_cell(v).into_owned()
 }
 
 fn tsv_row(row: &[JsonValue], types: &[String]) -> String {
@@ -133,12 +188,224 @@ fn tsv_row(row: &[JsonValue], types: &[String]) -> String {
                     b.to_string()
                 }
             }
-            other => escape_tsv(&other.to_canonical_string()),
+            other => escape_tsv(&sanitize_public_cell(other).to_canonical_string()),
         })
         .collect();
     let mut line = cells.join("\t");
     line.push('\n');
     line
+}
+
+fn csv_row(row: &[JsonValue], types: &[String]) -> String {
+    let mut line = row
+        .iter()
+        .enumerate()
+        .map(|(idx, v)| {
+            let cell = typed_cell(v, types.get(idx).map(String::as_str));
+            crate::security::escape_csv_cell(&cell)
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    line.push('\n');
+    line
+}
+
+fn header_prefix_for_format(canon: &str, columns: &[String], types: &[String]) -> String {
+    let mut out = String::new();
+    let json_arr = |items: &[String]| -> String {
+        let mut s = JsonValue::Array(items.iter().cloned().map(JsonValue::String).collect())
+            .to_canonical_string();
+        s.push('\n');
+        s
+    };
+    match canon {
+        "TabSeparatedWithNames" if !columns.is_empty() => {
+            out.push_str(
+                &columns
+                    .iter()
+                    .map(|c| escape_tsv(c))
+                    .collect::<Vec<_>>()
+                    .join("\t"),
+            );
+            out.push('\n');
+        }
+        "TabSeparatedWithNamesAndTypes" if !columns.is_empty() => {
+            out.push_str(
+                &columns
+                    .iter()
+                    .map(|c| escape_tsv(c))
+                    .collect::<Vec<_>>()
+                    .join("\t"),
+            );
+            out.push('\n');
+            out.push_str(
+                &types
+                    .iter()
+                    .map(|t| escape_tsv(t))
+                    .collect::<Vec<_>>()
+                    .join("\t"),
+            );
+            out.push('\n');
+        }
+        "CSVWithNames" => {
+            out.push_str(
+                &columns
+                    .iter()
+                    .map(|c| crate::security::escape_csv_cell(&JsonValue::String(c.clone())))
+                    .collect::<Vec<_>>()
+                    .join(","),
+            );
+            out.push('\n');
+        }
+        "JSONEachRowWithNamesAndTypes" | "JSONCompactEachRowWithNamesAndTypes"
+            if !columns.is_empty() =>
+        {
+            out.push_str(&json_arr(columns));
+            out.push_str(&json_arr(types));
+        }
+        "JSONCompactEachRowWithNames" if !columns.is_empty() => {
+            out.push_str(&json_arr(columns));
+        }
+        _ => {}
+    }
+    out
+}
+
+/// Stream positional rows in bounded HTTP chunks (`Transfer-Encoding: chunked`) for all
+/// row-oriented ClickHouse HTTP formats and multi-block `Native`. Never builds a monolithic
+/// response buffer. Returns `None` for formats handled specially by the caller (`JSON`,
+/// `JSONCompact`, `Pretty`, or unknown).
+pub(crate) fn stream_positional_rows(
+    canon: &'static str,
+    columns: Vec<String>,
+    rows: Vec<Vec<JsonValue>>,
+    types: Vec<String>,
+) -> Option<HttpResponse> {
+    if canon == "Native" {
+        // Resolve wire column types once so every emitted Native block carries the exact same
+        // schema header, then stream in bounded 1024-row blocks without duplicating row buffers.
+        let mut rows = rows;
+        for r in &mut rows {
+            for v in r.iter_mut() {
+                if let JsonValue::Object(map) = v
+                    && map
+                        .keys()
+                        .any(|k| crate::model::ids::is_internal_raw_id_attr(k))
+                {
+                    map.retain(|k, _| !crate::model::ids::is_internal_raw_id_attr(k));
+                }
+            }
+        }
+        let col_specs = crate::server::clickhouse_tcp::resolve_http_native_col_specs(
+            &columns,
+            &rows,
+            &types,
+        );
+        let mut iter = rows.into_iter();
+        let mut emitted_any = false;
+        let stream = std::iter::from_fn(move || {
+            let mut batch: Vec<Vec<JsonValue>> = Vec::with_capacity(CH_HTTP_NATIVE_CHUNK_ROWS);
+            for r in iter.by_ref() {
+                batch.push(r);
+                if batch.len() >= CH_HTTP_NATIVE_CHUNK_ROWS {
+                    break;
+                }
+            }
+            if batch.is_empty() {
+                if !emitted_any {
+                    emitted_any = true;
+                    return Some(Ok(crate::server::clickhouse_tcp::encode_http_native_chunk(
+                        &col_specs,
+                        &[],
+                    )));
+                }
+                return None;
+            }
+            emitted_any = true;
+            Some(Ok(crate::server::clickhouse_tcp::encode_http_native_chunk(
+                &col_specs,
+                &batch,
+            )))
+        });
+        return Some(HttpResponse::chunked(
+            200,
+            "application/octet-stream",
+            Box::new(stream),
+        ));
+    }
+
+    let content_type = match canon {
+        "TabSeparated" | "TabSeparatedWithNames" | "TabSeparatedWithNamesAndTypes" => {
+            "text/tab-separated-values; charset=utf-8"
+        }
+        "CSV" | "CSVWithNames" => "text/csv; charset=utf-8",
+        "JSONEachRow"
+        | "JSONStringsEachRow"
+        | "JSONEachRowWithNamesAndTypes"
+        | "JSONCompactEachRow"
+        | "JSONCompactEachRowWithNames"
+        | "JSONCompactEachRowWithNamesAndTypes" => "application/x-ndjson; charset=utf-8",
+        _ => return None,
+    };
+
+    let mut header = header_prefix_for_format(canon, &columns, &types);
+    let mut rows_iter = rows.into_iter();
+    let stream = std::iter::from_fn(move || {
+        let mut buf = if !header.is_empty() {
+            std::mem::take(&mut header)
+        } else {
+            String::new()
+        };
+        let mut n = 0usize;
+        for r in rows_iter.by_ref() {
+            match canon {
+                "TabSeparated" | "TabSeparatedWithNames" | "TabSeparatedWithNamesAndTypes" => {
+                    buf.push_str(&tsv_row(&r, &types));
+                }
+                "CSV" | "CSVWithNames" => {
+                    buf.push_str(&csv_row(&r, &types));
+                }
+                "JSONEachRow" | "JSONEachRowWithNamesAndTypes" => {
+                    let mut rm = BTreeMap::new();
+                    for (idx, (c, v)) in columns.iter().zip(r).enumerate() {
+                        rm.insert(c.clone(), typed_cell(&v, types.get(idx).map(String::as_str)));
+                    }
+                    buf.push_str(&JsonValue::Object(rm).to_canonical_string());
+                    buf.push('\n');
+                }
+                "JSONStringsEachRow" => {
+                    let sanitized: Vec<JsonValue> = r
+                        .iter()
+                        .map(|v| sanitize_public_cell(v).into_owned())
+                        .collect();
+                    buf.push_str(&json_strings_row_line(&columns, &sanitized, &types));
+                }
+                "JSONCompactEachRow"
+                | "JSONCompactEachRowWithNames"
+                | "JSONCompactEachRowWithNamesAndTypes" => {
+                    let arr = JsonValue::Array(
+                        r.iter()
+                            .enumerate()
+                            .map(|(idx, v)| typed_cell(v, types.get(idx).map(String::as_str)))
+                            .collect(),
+                    );
+                    buf.push_str(&arr.to_canonical_string());
+                    buf.push('\n');
+                }
+                _ => {}
+            }
+            n += 1;
+            if n >= CH_HTTP_TEXT_CHUNK_ROWS {
+                break;
+            }
+        }
+        if buf.is_empty() {
+            None
+        } else {
+            Some(Ok(buf.into_bytes()))
+        }
+    });
+    Some(HttpResponse::chunked(200, content_type, Box::new(stream)))
 }
 
 /// Encode a merged (positional-row) result in one of the formats the cluster coordinator does not
@@ -249,24 +516,12 @@ pub(crate) fn encode_positional_rows(
                 res.render_ascii().into_bytes(),
             ))
         }
-        "Native" => {
-            let row_maps: Vec<crate::server::clickhouse_tcp::RowMap> = rows
-                .iter()
-                .map(|r| {
-                    let mut rm = crate::server::clickhouse_tcp::RowMap::new();
-                    for (c, v) in columns.iter().zip(r.iter()) {
-                        rm.insert(c.clone(), v.clone());
-                    }
-                    rm
-                })
-                .collect();
-            Some((
-                "application/octet-stream",
-                crate::server::clickhouse_tcp::encode_http_native_block_with_hints(
-                    columns, &row_maps, types,
-                ),
-            ))
-        }
+        "Native" => Some((
+            "application/octet-stream",
+            crate::server::clickhouse_tcp::encode_http_native_block_rows_with_hints(
+                columns, rows, types,
+            ),
+        )),
         _ => None,
     }
 }

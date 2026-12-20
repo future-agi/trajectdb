@@ -5085,6 +5085,53 @@ pub fn encode_http_native_block(cols: &[String], rows: &[RowMap]) -> Vec<u8> {
     encode_http_native_block_with_hints(cols, rows, &[])
 }
 
+/// Resolve ClickHouse Native wire column specs once for a positional row set so multi-block
+/// chunked streaming encodes every block with identical wire types.
+pub(crate) fn resolve_http_native_col_specs(
+    cols: &[String],
+    rows: &[Vec<JsonValue>],
+    type_hints: &[String],
+) -> Vec<(String, ChType)> {
+    cols.iter()
+        .enumerate()
+        .map(|(i, name)| {
+            let hint = type_hints.get(i).map(String::as_str);
+            (
+                name.clone(),
+                resolve_column_ch_type(name, hint, rows, i, false),
+            )
+        })
+        .collect()
+}
+
+/// Encode a single positional-row slice as a ClickHouse HTTP `FORMAT Native` (`rev = 0`) block
+/// using pre-resolved `col_specs`.
+pub(crate) fn encode_http_native_chunk(
+    col_specs: &[(String, ChType)],
+    rows: &[Vec<JsonValue>],
+) -> Vec<u8> {
+    let cap = rows
+        .len()
+        .saturating_mul(col_specs.len())
+        .saturating_mul(16)
+        .min(4 * 1024 * 1024)
+        .saturating_add(64);
+    let mut out = Vec::with_capacity(cap);
+    let _ = write_block_uncompressed(&mut out, 0, col_specs, rows);
+    out
+}
+
+/// Encode positional rows directly as a ClickHouse HTTP `FORMAT Native` (`rev = 0`) block without
+/// allocating an intermediate `Vec<RowMap>`.
+pub(crate) fn encode_http_native_block_rows_with_hints(
+    cols: &[String],
+    rows: &[Vec<JsonValue>],
+    type_hints: &[String],
+) -> Vec<u8> {
+    let col_specs = resolve_http_native_col_specs(cols, rows, type_hints);
+    encode_http_native_chunk(&col_specs, rows)
+}
+
 /// Schema-aware ClickHouse HTTP `FORMAT Native` encoder using declared column type hints when
 /// available (`TRA-36`), matching Native TCP `:9000` wire types identically.
 pub fn encode_http_native_block_with_hints(
@@ -5100,20 +5147,7 @@ pub fn encode_http_native_block_with_hints(
                 .collect()
         })
         .collect();
-    let col_specs: Vec<(String, ChType)> = cols
-        .iter()
-        .enumerate()
-        .map(|(i, name)| {
-            let hint = type_hints.get(i).map(String::as_str);
-            (
-                name.clone(),
-                resolve_column_ch_type(name, hint, &row_vecs, i, false),
-            )
-        })
-        .collect();
-    let mut out = Vec::with_capacity(rows.len().saturating_mul(cols.len()).saturating_mul(16) + 64);
-    let _ = write_block_uncompressed(&mut out, 0, &col_specs, &row_vecs);
-    out
+    encode_http_native_block_rows_with_hints(cols, &row_vecs, type_hints)
 }
 
 /// Decode one or more concatenated ClickHouse HTTP `FORMAT Native` (`rev = 0`) binary columnar

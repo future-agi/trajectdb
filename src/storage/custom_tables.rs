@@ -15191,6 +15191,83 @@ impl CustomTableStore {
         needed_cols: Option<&[String]>,
         limit: Option<usize>,
     ) -> Result<Vec<CustomRow>> {
+        self.read_rows_filtered_with_final_ctx(table, apply_final, preds, needed_cols, limit, None)
+            .map(|(rows, _)| rows)
+    }
+
+    /// Budget-aware variant of [`Self::read_rows_filtered_with_final`]. Enforces `qctx` deadline,
+    /// cancellation, and `max_query_memory_bytes` incrementally as rows are decoded across
+    /// segments and memtable. Returns `(rows, charged_bytes)` where the caller owns `charged_bytes`
+    /// and must release it when `rows` are dropped or consumed.
+    pub(crate) fn read_rows_filtered_with_final_ctx(
+        &self,
+        table: &str,
+        apply_final: bool,
+        preds: &[CtColPred],
+        needed_cols: Option<&[String]>,
+        limit: Option<usize>,
+        qctx: Option<&crate::query::executor::QueryExecutionContext>,
+    ) -> Result<(Vec<CustomRow>, usize)> {
+        self.read_rows_filtered_with_final_rls_ctx(
+            table,
+            apply_final,
+            preds,
+            needed_cols,
+            limit,
+            qctx,
+            None,
+        )
+    }
+
+    /// RLS-aware variant of [`Self::read_rows_filtered_with_final_ctx`]. When `rls_scope` is
+    /// `Some`, pre-decode table/segment row-count checks are skipped, invisible rows are filtered
+    /// before memory charging (or after LWW dedup on `need_lww` tables), and budget errors never
+    /// disclose hidden row or byte counts.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn read_rows_filtered_with_final_rls_ctx(
+        &self,
+        table: &str,
+        apply_final: bool,
+        preds: &[CtColPred],
+        needed_cols: Option<&[String]>,
+        limit: Option<usize>,
+        qctx: Option<&crate::query::executor::QueryExecutionContext>,
+        rls_scope: Option<&CtRlsScope<'_>>,
+    ) -> Result<(Vec<CustomRow>, usize)> {
+        let rls_skip_predecode = rls_scope.is_some();
+        let rls_row_filter = rls_scope.and_then(|s| s.row_filter);
+        let res = self.read_rows_filtered_with_final_inner_ctx(
+            table,
+            apply_final,
+            preds,
+            needed_cols,
+            limit,
+            qctx,
+            rls_skip_predecode,
+            rls_row_filter,
+        );
+        if rls_scope.is_some() {
+            res.map_err(redact_ct_budget_err)
+        } else {
+            res
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn read_rows_filtered_with_final_inner_ctx(
+        &self,
+        table: &str,
+        apply_final: bool,
+        preds: &[CtColPred],
+        needed_cols: Option<&[String]>,
+        limit: Option<usize>,
+        qctx: Option<&crate::query::executor::QueryExecutionContext>,
+        rls_skip_predecode: bool,
+        rls_row_filter: Option<&(dyn Fn(&CustomRow) -> bool + Sync)>,
+    ) -> Result<(Vec<CustomRow>, usize)> {
+        let budget_exempt = crate::query::executor::QueryExecutionContext::scan_budget_exempt();
+        let mut total_charge = CtMemoryChargeGuard::new_with_exempt(qctx, budget_exempt);
+        total_charge.check()?;
         let guard = self.tables.get(table)?;
         let state = &*guard;
         check_state_healthy(state)?;
@@ -15211,7 +15288,7 @@ impl CustomTableStore {
         validate_table_read_access(state, read_check_names.as_ref(), kr.as_ref())?;
         verify_tde_access_on_segments(&state.segments, &state.schema, kr.as_ref())?;
         if limit == Some(0) {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), 0));
         }
 
         let need_lww = apply_final
@@ -15235,7 +15312,7 @@ impl CustomTableStore {
                         .total_segments_pruned
                         .fetch_add(total_segs, AtomicOrdering::Relaxed);
                 }
-                return Ok(Vec::new());
+                return Ok((Vec::new(), 0));
             };
 
             let keep_col_ids: HashSet<u32> = state
@@ -15268,17 +15345,70 @@ impl CustomTableStore {
                     }
                     active_segs.push(seg);
                 }
-                if active_segs.len() >= 2 {
-                    let workers = ct_worker_count().min(active_segs.len());
+                if preds.is_empty()
+                    && !rls_skip_predecode
+                    && let Some(qc) = qctx
+                    && qc.max_memory_bytes > 0
+                    && !budget_exempt
+                {
+                    let total_rows: usize = active_segs
+                        .iter()
+                        .map(|s| s.row_count as usize)
+                        .fold(state.memtable.len(), usize::saturating_add);
+                    let out_col_count = state
+                        .schema
+                        .columns
+                        .iter()
+                        .filter(|c| proj_set.as_ref().is_none_or(|req| req.contains(&c.name)))
+                        .count();
+                    let min_bytes = total_rows.saturating_mul(min_custom_row_bytes(out_col_count));
+                    let cur = qc.used_bytes.load(AtomicOrdering::Relaxed);
+                    let projected_total = cur.saturating_add(min_bytes);
+                    if projected_total > qc.max_memory_bytes {
+                        return Err(DbError::ResourceExhausted(format!(
+                            "query exceeded max_query_memory_bytes budget before decoding \
+                             {total_rows} rows ({projected_total} > {} bytes)",
+                            qc.max_memory_bytes
+                        )));
+                    }
+                }
+                let bypass_block_cache = qctx.is_some_and(|qc| {
+                    qc.max_memory_bytes > 0
+                        && qc.max_memory_bytes <= DEFAULT_CTSEG_BLOCK_CACHE_BYTES
+                        && !budget_exempt
+                });
+                let bc_ref = if bypass_block_cache {
+                    None
+                } else {
+                    Some(self.block_cache.as_ref())
+                };
+                let budget_workers = qctx
+                    .filter(|qc| qc.max_memory_bytes > 0 && !budget_exempt)
+                    .map(|qc| (qc.max_memory_bytes / (16 * 1024 * 1024)).max(1));
+                let max_workers = budget_workers
+                    .map_or_else(ct_worker_count, |bw| ct_worker_count().min(bw))
+                    .min(active_segs.len());
+                if active_segs.len() >= 2 && max_workers >= 2 {
+                    let workers = max_workers;
                     let segs_ref = active_segs.as_slice();
                     let schema_ref = &state.schema;
                     let plan_ref = &pred_plan;
                     let keep_ref = &keep_col_ids;
                     let proj_ref = proj_set.as_ref();
                     let kr_ref = kr.as_ref();
-                    let bc_ref = Some(self.block_cache.as_ref());
-                    let per_seg: Vec<Result<(Vec<CustomRow>, u64)>> =
+                    let abort = AtomicBool::new(false);
+                    let abort_ref = &abort;
+                    let per_seg: Vec<Result<(Vec<CustomRow>, u64, usize)>> =
                         run_scoped_map(workers, segs_ref.len(), |i| {
+                            if abort_ref.load(AtomicOrdering::Relaxed) {
+                                return Ok((Vec::new(), 0, 0));
+                            }
+                            if let Some(qc) = qctx
+                                && let Err(e) = qc.check()
+                            {
+                                abort_ref.store(true, AtomicOrdering::Relaxed);
+                                return Err(e);
+                            }
                             let seg = segs_ref[i];
                             let mut file = seg.open_reader()?;
                             let mut raw_cache: HashMap<u32, Arc<Vec<u8>>> = HashMap::new();
@@ -15297,9 +15427,9 @@ impl CustomTableStore {
                                 bc_ref,
                             )?;
                             if surviving.is_empty() {
-                                return Ok((Vec::new(), local_sk));
+                                return Ok((Vec::new(), local_sk, 0));
                             }
-                            let seg_rows = read_segment_rows_selected(
+                            let (seg_rows, seg_charged) = read_segment_rows_selected_ctx(
                                 &mut file,
                                 seg,
                                 schema_ref,
@@ -15309,16 +15439,49 @@ impl CustomTableStore {
                                 &mut raw_cache,
                                 kr_ref,
                                 bc_ref,
+                                qctx,
+                                budget_exempt,
+                                Some(abort_ref),
+                                rls_skip_predecode,
+                                rls_row_filter,
                             )?;
-                            Ok((seg_rows.into_iter().map(|(_, r)| r).collect(), local_sk))
+                            if abort_ref.load(AtomicOrdering::Relaxed) {
+                                if seg_charged > 0
+                                    && let Some(qc) = qctx
+                                {
+                                    qc.release_memory(seg_charged);
+                                }
+                                return Ok((Vec::new(), local_sk, 0));
+                            }
+                            Ok((
+                                seg_rows.into_iter().map(|(_, r)| r).collect(),
+                                local_sk,
+                                seg_charged,
+                            ))
                         });
+                    let mut first_err: Option<DbError> = None;
                     for res in per_seg {
-                        let (seg_rows, sk) = res?;
-                        pgm_tiles_skipped = pgm_tiles_skipped.saturating_add(sk);
-                        out.extend(seg_rows);
+                        match res {
+                            Ok((seg_rows, sk, seg_charged)) => {
+                                total_charge.absorb(seg_charged);
+                                if first_err.is_none() {
+                                    pgm_tiles_skipped = pgm_tiles_skipped.saturating_add(sk);
+                                    out.extend(seg_rows);
+                                }
+                            }
+                            Err(e) => {
+                                if first_err.is_none() {
+                                    first_err = Some(e);
+                                }
+                            }
+                        }
+                    }
+                    if let Some(err) = first_err {
+                        return Err(err);
                     }
                 } else {
                     for seg in active_segs {
+                        total_charge.check()?;
                         let mut file = seg.open_reader()?;
                         let mut raw_cache: HashMap<u32, Arc<Vec<u8>>> = HashMap::new();
                         let surviving = filter_segment_surviving_rows_plan(
@@ -15332,12 +15495,12 @@ impl CustomTableStore {
                             None,
                             Some(&mut pgm_tiles_skipped),
                             kr.as_ref(),
-                            Some(self.block_cache.as_ref()),
+                            bc_ref,
                         )?;
                         if surviving.is_empty() {
                             continue;
                         }
-                        let seg_rows = read_segment_rows_selected(
+                        let (seg_rows, seg_charged) = read_segment_rows_selected_ctx(
                             &mut file,
                             seg,
                             &state.schema,
@@ -15346,8 +15509,14 @@ impl CustomTableStore {
                             false,
                             &mut raw_cache,
                             kr.as_ref(),
-                            Some(self.block_cache.as_ref()),
+                            bc_ref,
+                            qctx,
+                            budget_exempt,
+                            None,
+                            rls_skip_predecode,
+                            rls_row_filter,
                         )?;
+                        total_charge.absorb(seg_charged);
                         out.reserve(seg_rows.len());
                         for (_, row) in seg_rows {
                             out.push(row);
@@ -15361,6 +15530,7 @@ impl CustomTableStore {
                     {
                         break;
                     }
+                    total_charge.check()?;
                     if seg.row_count == 0 {
                         continue;
                     }
@@ -15398,7 +15568,7 @@ impl CustomTableStore {
                     {
                         surviving.truncate(rem);
                     }
-                    let seg_rows = read_segment_rows_selected(
+                    let (seg_rows, seg_charged) = read_segment_rows_selected_ctx(
                         &mut file,
                         seg,
                         &state.schema,
@@ -15408,7 +15578,13 @@ impl CustomTableStore {
                         &mut raw_cache,
                         kr.as_ref(),
                         Some(self.block_cache.as_ref()),
+                        qctx,
+                        budget_exempt,
+                        None,
+                        rls_skip_predecode,
+                        rls_row_filter,
                     )?;
+                    total_charge.absorb(seg_charged);
                     out.reserve(seg_rows.len());
                     for (_, row) in seg_rows {
                         out.push(row);
@@ -15436,7 +15612,8 @@ impl CustomTableStore {
                     .fetch_add(pgm_tiles_skipped, AtomicOrdering::Relaxed);
             }
 
-            for mr in &state.memtable {
+            let mut mem_pending = 0usize;
+            for (mem_i, mr) in state.memtable.iter().enumerate() {
                 if let Some(lim) = limit
                     && out.len() >= lim
                 {
@@ -15447,13 +15624,25 @@ impl CustomTableStore {
                 {
                     continue;
                 }
-                out.push(materialize_memtable_row_owned(
-                    mr,
-                    &state.schema,
-                    proj_set.as_ref(),
-                ));
+                let row = materialize_memtable_row_owned(mr, &state.schema, proj_set.as_ref());
+                if let Some(rf) = rls_row_filter
+                    && !rf(&row)
+                {
+                    continue;
+                }
+                if qctx.is_some() {
+                    mem_pending = mem_pending.saturating_add(estimate_custom_row_bytes(&row));
+                    if (mem_i + 1).is_multiple_of(256) {
+                        total_charge.reserve(mem_pending)?;
+                        mem_pending = 0;
+                    }
+                }
+                out.push(row);
             }
-            return Ok(out);
+            if mem_pending > 0 {
+                total_charge.reserve(mem_pending)?;
+            }
+            return Ok((out, total_charge.disarm()));
         }
 
         // Uncompacted LWW path (`ReplacingMergeTree` / `SummingMergeTree` / `CollapsingMergeTree`
@@ -15472,7 +15661,7 @@ impl CustomTableStore {
                     .total_segments_pruned
                     .fetch_add(total_segs, AtomicOrdering::Relaxed);
             }
-            return Ok(Vec::new());
+            return Ok((Vec::new(), 0));
         }
 
         let order_by_low: HashSet<String> = state
@@ -15503,10 +15692,10 @@ impl CustomTableStore {
         }
 
         let Some(pre_plan) = compile_ct_pred_plan(&state.schema, &pre_preds) else {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), 0));
         };
         let Some(post_plan) = compile_ct_pred_plan(&state.schema, &post_preds) else {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), 0));
         };
 
         let lww_materialize_set: Option<HashSet<String>> = proj_set.as_ref().map(|proj| {
@@ -15541,6 +15730,7 @@ impl CustomTableStore {
         let mut combined: Vec<StoredRow> = Vec::new();
         let mut pgm_tiles_skipped = 0u64;
         for seg in &state.segments {
+            total_charge.check()?;
             if seg.row_count == 0 {
                 continue;
             }
@@ -15566,7 +15756,7 @@ impl CustomTableStore {
             if surviving.is_empty() {
                 continue;
             }
-            let seg_rows = read_segment_rows_selected(
+            let (seg_rows, seg_charged) = read_segment_rows_selected_ctx(
                 &mut file,
                 seg,
                 &state.schema,
@@ -15576,7 +15766,13 @@ impl CustomTableStore {
                 &mut raw_cache,
                 kr.as_ref(),
                 Some(self.block_cache.as_ref()),
+                qctx,
+                budget_exempt,
+                None,
+                rls_skip_predecode,
+                None,
             )?;
+            total_charge.absorb(seg_charged);
             combined.reserve(seg_rows.len());
             for (wseq, row) in seg_rows {
                 combined.push(StoredRow {
@@ -15606,20 +15802,34 @@ impl CustomTableStore {
                 .fetch_add(pgm_tiles_skipped, AtomicOrdering::Relaxed);
         }
 
-        for mr in &state.memtable {
+        let mut mem_pending = 0usize;
+        for (mem_i, mr) in state.memtable.iter().enumerate() {
             if !pre_plan.is_empty() && !memtable_row_matches_plan(mr, &state.schema, &pre_plan) {
                 continue;
             }
-            combined.push(materialize_memtable_row(
+            let stored = materialize_memtable_row(
                 mr,
                 &state.schema,
                 lww_materialize_set.as_ref(),
-            ));
+            );
+            if qctx.is_some() {
+                mem_pending = mem_pending.saturating_add(estimate_custom_row_bytes(&stored.data));
+                if (mem_i + 1).is_multiple_of(256) {
+                    total_charge.reserve(mem_pending)?;
+                    mem_pending = 0;
+                }
+            }
+            combined.push(stored);
+        }
+        if mem_pending > 0 {
+            total_charge.reserve(mem_pending)?;
         }
 
         let resolved = resolve_engine_final(&combined, &state.schema, &state.col_types).0;
+        drop(combined);
         let out_cap = limit.map_or(resolved.len(), |lim| resolved.len().min(lim));
         let mut out = Vec::with_capacity(out_cap);
+        let mut kept_bytes = 0usize;
         for row in resolved {
             if let Some(lim) = limit
                 && out.len() >= lim
@@ -15631,20 +15841,30 @@ impl CustomTableStore {
             {
                 continue;
             }
+            if let Some(rf) = rls_row_filter
+                && !rf(&row.data)
+            {
+                continue;
+            }
             let owned = Arc::try_unwrap(row.data).unwrap_or_else(|a| (*a).clone());
-            if let Some(ref proj) = proj_set {
+            let final_row = if let Some(ref proj) = proj_set {
                 let mut projected = CustomRow::new();
                 for col in proj {
                     if let Some(v) = owned.get(col) {
                         projected.insert(col.clone(), v.clone());
                     }
                 }
-                out.push(projected);
+                projected
             } else {
-                out.push(owned);
+                owned
+            };
+            if qctx.is_some() {
+                kept_bytes = kept_bytes.saturating_add(estimate_custom_row_bytes(&final_row));
             }
+            out.push(final_row);
         }
-        Ok(out)
+        total_charge.release_excess(kept_bytes);
+        Ok((out, total_charge.disarm()))
     }
 
     /// Zero-`RowMap` columnar filter + `ORDER BY <order_col> [DESC|ASC] LIMIT <limit>` +
@@ -15668,6 +15888,34 @@ impl CustomTableStore {
         desc: bool,
         limit: usize,
     ) -> Result<Vec<CustomRow>> {
+        self.read_rows_filtered_topk_ctx(
+            table,
+            apply_final,
+            preds,
+            needed_cols,
+            order_col,
+            desc,
+            limit,
+            None,
+        )
+        .map(|(rows, _)| rows)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn read_rows_filtered_topk_ctx(
+        &self,
+        table: &str,
+        apply_final: bool,
+        preds: &[CtColPred],
+        needed_cols: Option<&[String]>,
+        order_col: &str,
+        desc: bool,
+        limit: usize,
+        qctx: Option<&crate::query::executor::QueryExecutionContext>,
+    ) -> Result<(Vec<CustomRow>, usize)> {
+        let budget_exempt = crate::query::executor::QueryExecutionContext::scan_budget_exempt();
+        let mut total_charge = CtMemoryChargeGuard::new_with_exempt(qctx, budget_exempt);
+        total_charge.check()?;
         let guard = self.tables.get(table)?;
         let state = &*guard;
         check_state_healthy(state)?;
@@ -15676,7 +15924,7 @@ impl CustomTableStore {
             let kr = self.key_ring_clone();
             validate_table_read_access(state, None, kr.as_ref())?;
             verify_tde_access_on_segments(&state.segments, &state.schema, kr.as_ref())?;
-            return Ok(Vec::new());
+            return Ok((Vec::new(), 0));
         }
 
         let need_lww = apply_final
@@ -15703,13 +15951,15 @@ impl CustomTableStore {
                 }
                 v
             });
-            let mut rows = self.read_rows_filtered_with_final(
+            let (mut rows, scan_charged) = self.read_rows_filtered_with_final_ctx(
                 table,
                 apply_final,
                 preds,
                 ext_needed.as_deref(),
                 None,
+                qctx,
             )?;
+            total_charge.absorb(scan_charged);
             let mut keyed: Vec<(TopKKey, usize)> = rows
                 .iter()
                 .enumerate()
@@ -15739,14 +15989,20 @@ impl CustomTableStore {
             });
             let _ = ext_needed.take();
             let mut out = Vec::with_capacity(keyed.len());
+            let mut kept_bytes = 0usize;
             for (_, idx) in keyed {
                 let mut row = std::mem::take(&mut rows[idx]);
                 if strip_order_col {
                     row.remove(&order_canonical_name);
                 }
+                if qctx.is_some() {
+                    kept_bytes = kept_bytes.saturating_add(estimate_custom_row_bytes(&row));
+                }
                 out.push(row);
             }
-            return Ok(out);
+            drop(rows);
+            total_charge.release_excess(kept_bytes);
+            return Ok((out, total_charge.disarm()));
         }
 
         let ord_idx = order_col_idx.unwrap();
@@ -15781,7 +16037,7 @@ impl CustomTableStore {
                     .total_segments_pruned
                     .fetch_add(total_segs, AtomicOrdering::Relaxed);
             }
-            return Ok(Vec::new());
+            return Ok((Vec::new(), 0));
         };
         let empty_order_by: HashSet<String> = HashSet::new();
         let mut pruned_segs = 0u64;
@@ -15875,10 +16131,23 @@ impl CustomTableStore {
                     .total_segments_pruned
                     .fetch_add(pruned_segs, AtomicOrdering::Relaxed);
             }
-            return Ok(rows);
+            if qctx.is_some() {
+                let mut pending = 0usize;
+                for (i, row) in rows.iter().enumerate() {
+                    pending = pending.saturating_add(estimate_custom_row_bytes(row));
+                    if (i + 1).is_multiple_of(256) {
+                        total_charge.reserve(pending)?;
+                        pending = 0;
+                    }
+                }
+                if pending > 0 {
+                    total_charge.reserve(pending)?;
+                }
+            }
+            return Ok((rows, total_charge.disarm()));
         }
 
-        let mut heap: BinaryHeap<TopKHeapItem> = BinaryHeap::with_capacity(limit + 1);
+        let mut heap: BinaryHeap<TopKHeapItem> = BinaryHeap::with_capacity(limit.min(4096) + 1);
         let mut keep_for_phase1: HashSet<u32> = HashSet::with_capacity(1);
         keep_for_phase1.insert(ord_def.col_id);
 
@@ -16273,7 +16542,7 @@ impl CustomTableStore {
                             run_ct_workers(workers, |_| {
                                 let mut local_heap = seed_ref
                                     .cloned()
-                                    .unwrap_or_else(|| BinaryHeap::with_capacity(limit + 1));
+                                    .unwrap_or_else(|| BinaryHeap::with_capacity(limit.min(4096) + 1));
                                 let mut cursor = CtTileStrCursor::new_empty();
                                 loop {
                                     let t = next_t_ref.fetch_add(1, AtomicOrdering::Relaxed);
@@ -16675,7 +16944,7 @@ impl CustomTableStore {
                                     let worker_heaps: Vec<BinaryHeap<TopKHeapItem>> =
                                         run_ct_workers(workers, |_| {
                                             let mut local_heap: BinaryHeap<TopKHeapItem> =
-                                                BinaryHeap::with_capacity(limit + 1);
+                                                BinaryHeap::with_capacity(limit.min(4096) + 1);
                                             let mut cursor = CtTileStrCursor::new_empty();
                                             let mut ts_cache: Option<([u8; 16], u64)> = None;
                                             loop {
@@ -17265,7 +17534,7 @@ impl CustomTableStore {
                     run_ct_workers(workers, |_| {
                         let mut local_heap: BinaryHeap<TopKHeapItem> = seed_ref
                             .cloned()
-                            .unwrap_or_else(|| BinaryHeap::with_capacity(limit + 1));
+                            .unwrap_or_else(|| BinaryHeap::with_capacity(limit.min(4096) + 1));
                         let mut local_saved: HashMap<usize, Arc<Vec<u8>>> = HashMap::new();
                         let mut local_pruned = 0u64;
                         loop {
@@ -17388,7 +17657,7 @@ impl CustomTableStore {
         }
 
         if heap.is_empty() {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), 0));
         }
 
         // Drain Top-K heap into exact final sorted order (best first!).
@@ -17414,7 +17683,7 @@ impl CustomTableStore {
             if let Some(ord_raw) = saved_ord_blocks.remove(&seg_idx) {
                 raw_cache.insert(ord_def.col_id, ord_raw);
             }
-            let decoded = read_segment_rows_selected(
+            let (decoded, seg_charged) = read_segment_rows_selected_ctx(
                 &mut file,
                 seg,
                 &state.schema,
@@ -17424,23 +17693,41 @@ impl CustomTableStore {
                 &mut raw_cache,
                 kr.as_ref(),
                 Some(self.block_cache.as_ref()),
+                qctx,
+                budget_exempt,
+                None,
+                false,
+                None,
             )?;
+            total_charge.absorb(seg_charged);
             for ((_, row), (_, out_pos)) in decoded.into_iter().zip(pairs) {
                 slots[out_pos] = Some(row);
             }
         }
 
+        let mut mem_pending = 0usize;
         for (out_pos, w) in winners.iter().enumerate() {
             if let TopKLoc::Memtable(mem_idx) = w.loc {
-                slots[out_pos] = Some(materialize_memtable_row_owned(
+                let row = materialize_memtable_row_owned(
                     &state.memtable[mem_idx],
                     &state.schema,
                     proj_set.as_ref(),
-                ));
+                );
+                if qctx.is_some() {
+                    mem_pending = mem_pending.saturating_add(estimate_custom_row_bytes(&row));
+                    if (out_pos + 1).is_multiple_of(256) {
+                        total_charge.reserve(mem_pending)?;
+                        mem_pending = 0;
+                    }
+                }
+                slots[out_pos] = Some(row);
             }
         }
+        if mem_pending > 0 {
+            total_charge.reserve(mem_pending)?;
+        }
 
-        Ok(slots.into_iter().flatten().collect())
+        Ok((slots.into_iter().flatten().collect(), total_charge.disarm()))
     }
 
     /// Generalized multi-column zero-`RowMap` Top-K pushdown scan (`ORDER BY c1 [ASC|DESC] [NULLS FIRST|LAST], ... LIMIT k`,
@@ -17463,17 +17750,41 @@ impl CustomTableStore {
         order_by: &[(String, bool, Option<bool>)],
         limit: usize,
     ) -> Result<Vec<CustomRow>> {
+        self.read_rows_filtered_topk_multi_ctx(
+            table,
+            apply_final,
+            preds,
+            needed_cols,
+            order_by,
+            limit,
+            None,
+        )
+        .map(|(rows, _)| rows)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn read_rows_filtered_topk_multi_ctx(
+        &self,
+        table: &str,
+        apply_final: bool,
+        preds: &[CtColPred],
+        needed_cols: Option<&[String]>,
+        order_by: &[(String, bool, Option<bool>)],
+        limit: usize,
+        qctx: Option<&crate::query::executor::QueryExecutionContext>,
+    ) -> Result<(Vec<CustomRow>, usize)> {
         if order_by.is_empty() {
-            return self.read_rows_filtered_with_final(
+            return self.read_rows_filtered_with_final_ctx(
                 table,
                 apply_final,
                 preds,
                 needed_cols,
                 Some(limit),
+                qctx,
             );
         }
         if order_by.len() == 1 && order_by[0].2.is_none() {
-            return self.read_rows_filtered_topk(
+            return self.read_rows_filtered_topk_ctx(
                 table,
                 apply_final,
                 preds,
@@ -17481,9 +17792,13 @@ impl CustomTableStore {
                 &order_by[0].0,
                 order_by[0].1,
                 limit,
+                qctx,
             );
         }
 
+        let budget_exempt = crate::query::executor::QueryExecutionContext::scan_budget_exempt();
+        let mut total_charge = CtMemoryChargeGuard::new_with_exempt(qctx, budget_exempt);
+        total_charge.check()?;
         let guard = self.tables.get(table)?;
         let state = &*guard;
 
@@ -17491,7 +17806,7 @@ impl CustomTableStore {
             let kr = self.key_ring_clone();
             validate_table_read_access(state, None, kr.as_ref())?;
             verify_tde_access_on_segments(&state.segments, &state.schema, kr.as_ref())?;
-            return Ok(Vec::new());
+            return Ok((Vec::new(), 0));
         }
 
         let need_lww = apply_final
@@ -17528,13 +17843,15 @@ impl CustomTableStore {
                 }
                 v
             });
-            let mut rows = self.read_rows_filtered_with_final(
+            let (mut rows, scan_charged) = self.read_rows_filtered_with_final_ctx(
                 table,
                 apply_final,
                 preds,
                 ext_needed.as_deref(),
                 None,
+                qctx,
             )?;
+            total_charge.absorb(scan_charged);
             let mut keyed: Vec<(Vec<TopKKey>, usize)> = rows
                 .iter()
                 .enumerate()
@@ -17573,14 +17890,20 @@ impl CustomTableStore {
                 })
                 .collect();
             let mut out = Vec::with_capacity(keyed.len());
+            let mut kept_bytes = 0usize;
             for (_, idx) in keyed {
                 let mut row = std::mem::take(&mut rows[idx]);
                 for cname in &strip_cols {
                     row.remove(cname.as_str());
                 }
+                if qctx.is_some() {
+                    kept_bytes = kept_bytes.saturating_add(estimate_custom_row_bytes(&row));
+                }
                 out.push(row);
             }
-            return Ok(out);
+            drop(rows);
+            total_charge.release_excess(kept_bytes);
+            return Ok((out, total_charge.disarm()));
         }
 
         let ord_indices: Vec<usize> = ord_col_indices.into_iter().map(Option::unwrap).collect();
@@ -17624,7 +17947,7 @@ impl CustomTableStore {
                     .total_segments_pruned
                     .fetch_add(total_segs, AtomicOrdering::Relaxed);
             }
-            return Ok(Vec::new());
+            return Ok((Vec::new(), 0));
         };
 
         let empty_order_by: HashSet<String> = HashSet::new();
@@ -17672,7 +17995,7 @@ impl CustomTableStore {
             (Some(ka), Some(kb)) => cmp_topk_key_dir(ka, kb, desc0, nf0).then_with(|| a.0.cmp(&b.0)),
         });
 
-        let mut heap: BinaryHeap<MultiTopKHeapItem> = BinaryHeap::with_capacity(limit + 1);
+        let mut heap: BinaryHeap<MultiTopKHeapItem> = BinaryHeap::with_capacity(limit.min(4096) + 1);
         let mut keep_for_phase1: HashSet<u32> = HashSet::with_capacity(ord_defs.len());
         for od in &ord_defs {
             keep_for_phase1.insert(od.col_id);
@@ -17911,7 +18234,7 @@ impl CustomTableStore {
                         None
                     };
                     let mut local_k0_heap: BinaryHeap<MultiTopKKey0> =
-                        BinaryHeap::with_capacity(limit + 1);
+                        BinaryHeap::with_capacity(limit.min(4096) + 1);
                     if let Some(ref th) = p0_thresh {
                         local_k0_heap.push(MultiTopKKey0 {
                             key: th.clone(),
@@ -18588,7 +18911,7 @@ impl CustomTableStore {
                 )> = run_ct_workers(workers, |_| {
                     let mut local_heap: BinaryHeap<MultiTopKHeapItem> = seed_ref
                         .cloned()
-                        .unwrap_or_else(|| BinaryHeap::with_capacity(limit + 1));
+                        .unwrap_or_else(|| BinaryHeap::with_capacity(limit.min(4096) + 1));
                     let mut local_saved: HashMap<usize, SavedOrdColBlocks> = HashMap::new();
                     let mut local_pruned = 0u64;
                     loop {
@@ -18712,7 +19035,7 @@ impl CustomTableStore {
         }
 
         if heap.is_empty() {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), 0));
         }
 
         let mut winners: Vec<MultiTopKHeapItem> = heap.into_vec();
@@ -18737,7 +19060,7 @@ impl CustomTableStore {
                     raw_cache.insert(cid, raw);
                 }
             }
-            let decoded = read_segment_rows_selected(
+            let (decoded, seg_charged) = read_segment_rows_selected_ctx(
                 &mut file,
                 seg,
                 &state.schema,
@@ -18747,23 +19070,41 @@ impl CustomTableStore {
                 &mut raw_cache,
                 kr.as_ref(),
                 Some(self.block_cache.as_ref()),
+                qctx,
+                budget_exempt,
+                None,
+                false,
+                None,
             )?;
+            total_charge.absorb(seg_charged);
             for ((_, row), (_, out_pos)) in decoded.into_iter().zip(pairs) {
                 slots[out_pos] = Some(row);
             }
         }
 
+        let mut mem_pending = 0usize;
         for (out_pos, w) in winners.iter().enumerate() {
             if let TopKLoc::Memtable(mem_idx) = w.loc {
-                slots[out_pos] = Some(materialize_memtable_row_owned(
+                let row = materialize_memtable_row_owned(
                     &state.memtable[mem_idx],
                     &state.schema,
                     proj_set.as_ref(),
-                ));
+                );
+                if qctx.is_some() {
+                    mem_pending = mem_pending.saturating_add(estimate_custom_row_bytes(&row));
+                    if (out_pos + 1).is_multiple_of(256) {
+                        total_charge.reserve(mem_pending)?;
+                        mem_pending = 0;
+                    }
+                }
+                slots[out_pos] = Some(row);
             }
         }
+        if mem_pending > 0 {
+            total_charge.reserve(mem_pending)?;
+        }
 
-        Ok(slots.into_iter().flatten().collect())
+        Ok((slots.into_iter().flatten().collect(), total_charge.disarm()))
     }
 
     /// Zero-deep-clone scan returning `Vec<Arc<CustomRow>>` seamlessly across
@@ -23306,7 +23647,19 @@ impl CustomTableStore {
         preds: &[CtColPred],
         col_names: &[String],
     ) -> Result<Option<CtTypedColumnarTable>> {
-        self.load_typed_columns_filtered_impl(table, apply_final, preds, col_names, None)
+        self.load_typed_columns_filtered_impl(table, apply_final, preds, col_names, None, None)
+            .map(|opt| opt.map(|(t, _)| t))
+    }
+
+    pub(crate) fn load_typed_columns_filtered_ctx(
+        &self,
+        table: &str,
+        apply_final: bool,
+        preds: &[CtColPred],
+        col_names: &[String],
+        qctx: Option<&crate::query::executor::QueryExecutionContext>,
+    ) -> Result<Option<(CtTypedColumnarTable, usize)>> {
+        self.load_typed_columns_filtered_impl(table, apply_final, preds, col_names, None, qctx)
     }
 
     /// Co-partitioned shard-local variant of [`Self::load_typed_columns_filtered`]: scans ONLY
@@ -23326,7 +23679,9 @@ impl CustomTableStore {
             preds,
             col_names,
             Some(seg_indices),
+            None,
         )
+        .map(|opt| opt.map(|(t, _)| t))
     }
 
     fn load_typed_columns_filtered_impl(
@@ -23336,7 +23691,10 @@ impl CustomTableStore {
         preds: &[CtColPred],
         col_names: &[String],
         seg_indices: Option<&[usize]>,
-    ) -> Result<Option<CtTypedColumnarTable>> {
+        qctx: Option<&crate::query::executor::QueryExecutionContext>,
+    ) -> Result<Option<(CtTypedColumnarTable, usize)>> {
+        let mut total_charge = CtMemoryChargeGuard::new(qctx);
+        total_charge.check()?;
         let guard = self.tables.get(table)?;
         let state = &*guard;
         check_state_healthy(state)?;
@@ -23429,10 +23787,13 @@ impl CustomTableStore {
                     .total_segments_pruned
                     .fetch_add(total_segs, AtomicOrdering::Relaxed);
             }
-            return Ok(Some(CtTypedColumnarTable {
-                row_count: 0,
-                cols: empty_template,
-            }));
+            return Ok(Some((
+                CtTypedColumnarTable {
+                    row_count: 0,
+                    cols: empty_template,
+                },
+                0,
+            )));
         };
 
         let empty_order_by: HashSet<String> = HashSet::new();
@@ -23506,6 +23867,9 @@ impl CustomTableStore {
                 if part.row_count == 0 {
                     continue;
                 }
+                if qctx.is_some() {
+                    total_charge.reserve(part.estimated_bytes())?;
+                }
                 if let Some(ref mut dst) = combined {
                     if !dst.append_table(part) {
                         return Ok(None);
@@ -23514,10 +23878,13 @@ impl CustomTableStore {
                     combined = Some(part);
                 }
             }
-            return Ok(Some(combined.unwrap_or(CtTypedColumnarTable {
-                row_count: 0,
-                cols: empty_template,
-            })));
+            return Ok(Some((
+                combined.unwrap_or(CtTypedColumnarTable {
+                    row_count: 0,
+                    cols: empty_template,
+                }),
+                total_charge.disarm(),
+            )));
         }
 
         // Fast path: 1 active segment and empty memtable -> zero cross-segment merging!
@@ -23541,6 +23908,9 @@ impl CustomTableStore {
             else {
                 return Ok(None);
             };
+            if qctx.is_some() {
+                total_charge.reserve(tbl.estimated_bytes())?;
+            }
             state
                 .last_scan_zm_tiles_skipped
                 .store(zm_tiles_skipped, AtomicOrdering::Relaxed);
@@ -23568,7 +23938,7 @@ impl CustomTableStore {
                     .total_pgm_tiles_skipped
                     .fetch_add(pgm_tiles_skipped, AtomicOrdering::Relaxed);
             }
-            return Ok(Some(tbl));
+            return Ok(Some((tbl, total_charge.disarm())));
         }
 
         // Multi-segment + memtable path: extract active segments IN PARALLEL across CPU threads,
@@ -23648,6 +24018,9 @@ impl CustomTableStore {
                 if part.row_count == 0 {
                     continue;
                 }
+                if qctx.is_some() {
+                    total_charge.reserve(part.estimated_bytes())?;
+                }
                 if let Some(ref mut dst) = combined {
                     if !dst.append_table(part) {
                         return Ok(None);
@@ -23658,6 +24031,7 @@ impl CustomTableStore {
             }
         } else {
             for seg in &active_segs {
+                total_charge.check()?;
                 let Some(part) = extract_segment_typed_table(
                     seg,
                     &state.schema,
@@ -23678,6 +24052,9 @@ impl CustomTableStore {
                 if part.row_count == 0 {
                     continue;
                 }
+                if qctx.is_some() {
+                    total_charge.reserve(part.estimated_bytes())?;
+                }
                 if let Some(ref mut dst) = combined {
                     if !dst.append_table(part) {
                         return Ok(None);
@@ -23694,7 +24071,8 @@ impl CustomTableStore {
                 .iter()
                 .map(|&ci| state.schema.columns[ci].name.as_str())
                 .collect();
-            for row in &state.memtable {
+            let pre_bytes = combined.as_ref().map_or(0, CtTypedColumnarTable::estimated_bytes);
+            for (mi, row) in state.memtable.iter().enumerate() {
                 if !pred_plan.is_empty()
                     && !memtable_row_matches_plan(row, &state.schema, &pred_plan)
                 {
@@ -23706,6 +24084,16 @@ impl CustomTableStore {
                 });
                 if !dst.append_memtable_row(row, &out_actual_names) {
                     return Ok(None);
+                }
+                if qctx.is_some() && (mi + 1).is_multiple_of(1024) {
+                    total_charge.check()?;
+                }
+            }
+            if qctx.is_some() {
+                let post_bytes = combined.as_ref().map_or(0, CtTypedColumnarTable::estimated_bytes);
+                let delta = post_bytes.saturating_sub(pre_bytes);
+                if delta > 0 {
+                    total_charge.reserve(delta)?;
                 }
             }
         }
@@ -23738,10 +24126,13 @@ impl CustomTableStore {
                 .fetch_add(zm_tiles_skipped, AtomicOrdering::Relaxed);
         }
 
-        Ok(Some(combined.unwrap_or(CtTypedColumnarTable {
-            row_count: 0,
-            cols: empty_template,
-        })))
+        Ok(Some((
+            combined.unwrap_or(CtTypedColumnarTable {
+                row_count: 0,
+                cols: empty_template,
+            }),
+            total_charge.disarm(),
+        )))
     }
 
     /// v1.12.0 Streaming Fact-Table Join Probe API: streams filtered `.ctseg` tiles directly to
@@ -57713,6 +58104,185 @@ fn filter_segment_surviving_rows_plan(
     Ok(kept)
 }
 
+/// Chunk size for incremental custom-table segment row materialization when a query memory budget
+/// is active, keeping per-column decoded scratch buffers strictly bounded.
+const CT_ROW_DECODE_CHUNK: usize = 4096;
+
+/// Upper bound on whole-column re-parse passes per segment during chunked row decoding.
+const CT_ROW_DECODE_MAX_PASSES: usize = 8;
+
+/// External heap bytes owned by a [`JsonValue`] that is already stored inline inside a
+/// `BTreeMap` leaf node or `Vec<JsonValue>`.
+fn estimate_json_heap_bytes(v: &JsonValue) -> usize {
+    match v {
+        JsonValue::Null | JsonValue::Bool(_) | JsonValue::Int(_) | JsonValue::Float(_) => 0,
+        JsonValue::String(s) => {
+            if s.is_empty() {
+                0
+            } else {
+                s.len().saturating_add(24).max(32)
+            }
+        }
+        JsonValue::Array(a) => {
+            if a.is_empty() {
+                0
+            } else {
+                a.len()
+                    .saturating_mul(std::mem::size_of::<JsonValue>())
+                    .saturating_add(
+                        a.iter()
+                            .map(estimate_json_heap_bytes)
+                            .fold(0usize, usize::saturating_add),
+                    )
+            }
+        }
+        JsonValue::Object(m) => estimate_custom_row_bytes(m),
+    }
+}
+
+/// Estimate live heap + BTree node bytes of one materialized [`CustomRow`].
+///
+/// Accounts for Rust's `BTreeMap<String, JsonValue>` (`B = 6`, `CAPACITY = 11`) leaf node
+/// allocation plus external heap buffers for keys, strings, arrays, and nested objects.
+/// Always >= [`min_custom_row_bytes`] for `row.len()`.
+pub(crate) fn estimate_custom_row_bytes(row: &CustomRow) -> usize {
+    let n = row.len();
+    let leaf_node_bytes = (16usize
+        + 11usize.saturating_mul(
+            std::mem::size_of::<String>().saturating_add(std::mem::size_of::<JsonValue>()),
+        ))
+    .saturating_add(24);
+    let tree_bytes = if n == 0 {
+        0
+    } else if n <= 11 {
+        leaf_node_bytes
+    } else {
+        n.div_ceil(8).saturating_mul(leaf_node_bytes)
+    };
+    let mut bytes = 32usize.saturating_add(tree_bytes);
+    for (k, v) in row {
+        let key_heap = if k.is_empty() {
+            0
+        } else {
+            k.len().saturating_add(24).max(32)
+        };
+        bytes = bytes
+            .saturating_add(key_heap)
+            .saturating_add(estimate_json_heap_bytes(v));
+    }
+    bytes
+}
+
+/// Conservative lower bound on live heap + BTree node bytes of a materialized [`CustomRow`] with
+/// `out_col_count` columns. Always strictly <= [`estimate_custom_row_bytes`], used to fail fast
+/// before reading/decoding a huge segment that cannot fit in `max_query_memory_bytes`.
+#[inline]
+fn min_custom_row_bytes(out_col_count: usize) -> usize {
+    32usize.saturating_add(out_col_count.saturating_mul(48))
+}
+
+/// RAII memory-budget charge guard for custom-table scans. Releases any bytes it reserved on
+/// early error/drop unless ownership is explicitly transferred via [`Self::disarm`].
+/// Optional row-level visibility scope for custom-table scans. When present, pre-decode
+/// row-count checks are skipped, `ResourceExhausted` messages are redacted to avoid disclosing
+/// hidden row or byte counts, and `row_filter` (when provided) drops invisible rows before
+/// memory charging on non-LWW scans (and after LWW deduplication on LWW scans).
+pub(crate) struct CtRlsScope<'a> {
+    pub(crate) row_filter: Option<&'a (dyn Fn(&CustomRow) -> bool + Sync)>,
+}
+
+#[inline]
+fn redact_ct_budget_err(err: DbError) -> DbError {
+    match err {
+        DbError::ResourceExhausted(_) => {
+            DbError::ResourceExhausted("query exceeded max_query_memory_bytes budget".into())
+        }
+        other => other,
+    }
+}
+
+struct CtMemoryChargeGuard<'a> {
+    qctx: Option<&'a crate::query::executor::QueryExecutionContext>,
+    charged: usize,
+    exempt: bool,
+}
+
+impl<'a> CtMemoryChargeGuard<'a> {
+    fn new(qctx: Option<&'a crate::query::executor::QueryExecutionContext>) -> Self {
+        Self::new_with_exempt(
+            qctx,
+            crate::query::executor::QueryExecutionContext::scan_budget_exempt(),
+        )
+    }
+
+    fn new_with_exempt(
+        qctx: Option<&'a crate::query::executor::QueryExecutionContext>,
+        exempt: bool,
+    ) -> Self {
+        Self {
+            qctx,
+            charged: 0,
+            exempt,
+        }
+    }
+
+    #[inline]
+    fn check(&self) -> Result<()> {
+        if let Some(qc) = self.qctx {
+            qc.check()?;
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn reserve(&mut self, bytes: usize) -> Result<()> {
+        if let Some(qc) = self.qctx {
+            // Replicated apply is exempt: only cancellation and the deadline are checked.
+            if self.exempt {
+                return qc.check();
+            }
+            qc.reserve_memory(bytes)?;
+            if qc.max_memory_bytes > 0 {
+                self.charged = self.charged.saturating_add(bytes);
+            }
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn absorb(&mut self, bytes: usize) {
+        self.charged = self.charged.saturating_add(bytes);
+    }
+
+    #[inline]
+    fn release_excess(&mut self, keep_bytes: usize) {
+        if self.charged > keep_bytes {
+            let diff = self.charged - keep_bytes;
+            if let Some(qc) = self.qctx {
+                qc.release_memory(diff);
+            }
+            self.charged = keep_bytes;
+        }
+    }
+
+    #[inline]
+    fn disarm(mut self) -> usize {
+        let b = self.charged;
+        self.charged = 0;
+        b
+    }
+}
+
+impl Drop for CtMemoryChargeGuard<'_> {
+    fn drop(&mut self) {
+        if self.charged > 0
+            && let Some(qc) = self.qctx
+        {
+            qc.release_memory(self.charged);
+        }
+    }
+}
+
 /// Phase 3: Materialize ONLY `surviving` rows and ONLY `required_names` columns
 /// from an already-open `.ctseg` segment, reusing any cached raw blocks from Phase 1.
 #[allow(clippy::too_many_arguments)]
@@ -57727,13 +58297,61 @@ fn read_segment_rows_selected(
     key_ring: Option<&KeyRing>,
     block_cache: Option<&CtBlockCache>,
 ) -> Result<Vec<(u64, CustomRow)>> {
+    let (rows, _) = read_segment_rows_selected_ctx(
+        file,
+        seg,
+        schema,
+        surviving,
+        required_names,
+        need_write_seq,
+        raw_cache,
+        key_ring,
+        block_cache,
+        None,
+        false,
+        None,
+        false,
+        None,
+    )?;
+    Ok(rows)
+}
+
+/// Budget-aware Phase 3 row materializer. When `qctx` carries a memory budget (and
+/// `!budget_exempt`), validates a sound lower bound before disk reads (unless
+/// `rls_skip_predecode` is set), decodes `surviving` in bounded [`CT_ROW_DECODE_CHUNK`]-row
+/// batches, applies optional `rls_row_filter` before charging, and charges each row
+/// incrementally so oversized scans fail cleanly before allocating unbounded RAM. Returns
+/// `(rows, charged_bytes)` where the caller owns `charged_bytes`.
+#[allow(clippy::too_many_arguments)]
+fn read_segment_rows_selected_ctx(
+    file: &mut CtsegReader,
+    seg: &CtsegMeta,
+    schema: &CustomTableSchema,
+    surviving: &[usize],
+    required_names: Option<&HashSet<String>>,
+    need_write_seq: bool,
+    raw_cache: &mut HashMap<u32, Arc<Vec<u8>>>,
+    key_ring: Option<&KeyRing>,
+    block_cache: Option<&CtBlockCache>,
+    qctx: Option<&crate::query::executor::QueryExecutionContext>,
+    budget_exempt: bool,
+    abort: Option<&AtomicBool>,
+    rls_skip_predecode: bool,
+    rls_row_filter: Option<&(dyn Fn(&CustomRow) -> bool + Sync)>,
+) -> Result<(Vec<(u64, CustomRow)>, usize)> {
     let row_count = seg.row_count as usize;
     if row_count == 0 || surviving.is_empty() {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), 0));
     }
+    if abort.is_some_and(|a| a.load(AtomicOrdering::Relaxed)) {
+        return Ok((Vec::new(), 0));
+    }
+    let mut charge = CtMemoryChargeGuard::new_with_exempt(qctx, budget_exempt);
+    charge.check()?;
 
     let declared_names: HashSet<&str> = schema.columns.iter().map(|c| c.name.as_str()).collect();
     let mut req_col_ids: Vec<u32> = Vec::new();
+    let mut out_col_count = 0usize;
     let mut need_extra = false;
     let mut need_seq = need_write_seq;
 
@@ -57744,6 +58362,7 @@ fn read_segment_rows_selected(
         {
             continue;
         }
+        out_col_count += 1;
         if schema
             .col_cleared_before_seq
             .get(&col.col_id)
@@ -57782,12 +58401,45 @@ fn read_segment_rows_selected(
         }
     }
 
+    // Fail fast BEFORE reading raw segment blocks from disk if even the minimum possible
+    // `CustomRow` footprint for `surviving.len()` rows already exceeds the remaining query budget.
+    // Skip when RLS applies so invisible rows never cause cross-tenant disclosure or false refusal.
+    if !rls_skip_predecode
+        && let Some(qc) = qctx
+        && qc.max_memory_bytes > 0
+        && !budget_exempt
+    {
+        let min_bytes = surviving
+            .len()
+            .saturating_mul(min_custom_row_bytes(out_col_count));
+        let cur = qc.used_bytes.load(AtomicOrdering::Relaxed);
+        let projected_total = cur.saturating_add(min_bytes);
+        if projected_total > qc.max_memory_bytes {
+            if let Some(a) = abort {
+                a.store(true, AtomicOrdering::Relaxed);
+            }
+            return Err(DbError::ResourceExhausted(format!(
+                "query exceeded max_query_memory_bytes budget before decoding \
+                 {} rows ({projected_total} > {} bytes)",
+                surviving.len(),
+                qc.max_memory_bytes
+            )));
+        }
+    }
+
     if need_seq && seg.cols_by_id.contains_key(&WRITE_SEQ_COL_ID) {
         req_col_ids.push(WRITE_SEQ_COL_ID);
     }
     if need_extra {
         req_col_ids.push(EXTRA_COL_ID);
     }
+
+    let tight_budget = qctx.is_some_and(|qc| {
+        qc.max_memory_bytes > 0
+            && qc.max_memory_bytes <= DEFAULT_CTSEG_BLOCK_CACHE_BYTES
+            && !budget_exempt
+    });
+    let effective_block_cache = if tight_budget { None } else { block_cache };
 
     // Derive active tile bitmask from `surviving` so payload columns skip Zstd frames
     // for all tiles with 0 surviving rows!
@@ -57817,34 +58469,8 @@ fn read_segment_rows_selected(
         raw_cache,
         schema,
         key_ring,
-        block_cache,
+        effective_block_cache,
     )?;
-
-    let write_seqs: Option<Vec<u64>> = if need_seq {
-        raw_cache
-            .get(&WRITE_SEQ_COL_ID)
-            .map(|raw| decode_column_block_selected(raw, row_count, surviving, false))
-            .transpose()?
-            .and_then(|d| match d {
-                DecodedColumn::U64(v) => Some(v),
-                _ => None,
-            })
-    } else {
-        None
-    };
-
-    let mut extras_vec: Option<Vec<BTreeMap<String, JsonValue>>> = if need_extra {
-        raw_cache
-            .get(&EXTRA_COL_ID)
-            .map(|raw| decode_column_block_selected(raw, row_count, surviving, true))
-            .transpose()?
-            .and_then(|d| match d {
-                DecodedColumn::Extra(v) => Some(v),
-                _ => None,
-            })
-    } else {
-        None
-    };
 
     let mut cols_to_decode: Vec<(u32, &[u8], bool)> = Vec::with_capacity(req_col_ids.len());
     for col in &schema.columns {
@@ -57869,144 +58495,222 @@ fn read_segment_rows_selected(
         }
     }
 
-    // Parallel wide-row column extraction (`Q23`: `SELECT *` across 105 ClickBench columns!):
-    // when >= 8 columns are materialized, decode and extract across `ct_worker_count()` cores!
-    let mut json_cols: HashMap<u32, (Vec<JsonValue>, bool)> =
-        HashMap::with_capacity(cols_to_decode.len());
-    let wide_workers = ct_worker_count();
-    if (cols_to_decode.len() >= 8 || (cols_to_decode.len() >= 3 && surviving.len() >= 256))
-        && wide_workers >= 2
+    // Each chunk re-parses the whole raw column block, so the chunk grows with the row count to
+    // keep the decode at most `CT_ROW_DECODE_MAX_PASSES` passes over a segment.
+    let chunk_size = if qctx.is_some_and(|q| q.max_memory_bytes > 0)
+        && !budget_exempt
+        && surviving.len() > CT_ROW_DECODE_CHUNK
     {
-        let cols_ref = cols_to_decode.as_slice();
-        let results = run_scoped_map(
-            wide_workers.min(cols_ref.len()),
-            cols_ref.len(),
-            |idx| -> Result<(u32, Option<Vec<JsonValue>>, bool)> {
-                let (cid, raw, needs_coerce) = cols_ref[idx];
-                match decode_column_block_selected_cached(
+        surviving
+            .len()
+            .div_ceil(CT_ROW_DECODE_MAX_PASSES)
+            .clamp(CT_ROW_DECODE_CHUNK, CT_TILE_ROWS)
+    } else {
+        surviving.len()
+    };
+    let mut out = Vec::with_capacity(surviving.len().min(CT_ROW_DECODE_CHUNK));
+    let wide_workers = if tight_budget { 1 } else { ct_worker_count() };
+
+    for chunk in surviving.chunks(chunk_size) {
+        if abort.is_some_and(|a| a.load(AtomicOrdering::Relaxed)) {
+            return Ok((Vec::new(), 0));
+        }
+        if let Err(e) = charge.check() {
+            if let Some(a) = abort {
+                a.store(true, AtomicOrdering::Relaxed);
+            }
+            return Err(e);
+        }
+
+        let write_seqs: Option<Vec<u64>> = if need_seq {
+            raw_cache
+                .get(&WRITE_SEQ_COL_ID)
+                .map(|raw| decode_column_block_selected(raw, row_count, chunk, false))
+                .transpose()?
+                .and_then(|d| match d {
+                    DecodedColumn::U64(v) => Some(v),
+                    _ => None,
+                })
+        } else {
+            None
+        };
+
+        let mut extras_vec: Option<Vec<BTreeMap<String, JsonValue>>> = if need_extra {
+            raw_cache
+                .get(&EXTRA_COL_ID)
+                .map(|raw| decode_column_block_selected(raw, row_count, chunk, true))
+                .transpose()?
+                .and_then(|d| match d {
+                    DecodedColumn::Extra(v) => Some(v),
+                    _ => None,
+                })
+        } else {
+            None
+        };
+
+        // Parallel wide-row column extraction (`Q23`: `SELECT *` across 105 ClickBench columns!):
+        // when >= 8 columns are materialized, decode and extract across `ct_worker_count()` cores!
+        let mut json_cols: HashMap<u32, (Vec<JsonValue>, bool)> =
+            HashMap::with_capacity(cols_to_decode.len());
+        if (cols_to_decode.len() >= 8 || (cols_to_decode.len() >= 3 && chunk.len() >= 256))
+            && wide_workers >= 2
+        {
+            let cols_ref = cols_to_decode.as_slice();
+            let results = run_scoped_map(
+                wide_workers.min(cols_ref.len()),
+                cols_ref.len(),
+                |idx| -> Result<(u32, Option<Vec<JsonValue>>, bool)> {
+                    let (cid, raw, needs_coerce) = cols_ref[idx];
+                    match decode_column_block_selected_cached(
+                        raw,
+                        row_count,
+                        chunk,
+                        false,
+                        effective_block_cache,
+                        seg,
+                        schema,
+                        cid,
+                        key_ring,
+                    )? {
+                        DecodedColumn::Json(v) => Ok((cid, Some(v), needs_coerce)),
+                        _ => Ok((cid, None, needs_coerce)),
+                    }
+                },
+            );
+            for res in results {
+                let (cid, v_opt, needs_coerce) = res?;
+                if let Some(v) = v_opt {
+                    json_cols.insert(cid, (v, needs_coerce));
+                }
+            }
+        } else {
+            for &(cid, raw, needs_coerce) in &cols_to_decode {
+                if let DecodedColumn::Json(v) = decode_column_block_selected_cached(
                     raw,
                     row_count,
-                    surviving,
+                    chunk,
                     false,
-                    block_cache,
+                    effective_block_cache,
                     seg,
                     schema,
                     cid,
                     key_ring,
                 )? {
-                    DecodedColumn::Json(v) => Ok((cid, Some(v), needs_coerce)),
-                    _ => Ok((cid, None, needs_coerce)),
+                    json_cols.insert(cid, (v, needs_coerce));
                 }
-            },
-        );
-        for res in results {
-            let (cid, v_opt, needs_coerce) = res?;
-            if let Some(v) = v_opt {
-                json_cols.insert(cid, (v, needs_coerce));
             }
         }
-    } else {
-        for (cid, raw, needs_coerce) in cols_to_decode {
-            if let DecodedColumn::Json(v) = decode_column_block_selected_cached(
-                raw,
-                row_count,
-                surviving,
-                false,
-                block_cache,
-                seg,
-                schema,
-                cid,
-                key_ring,
-            )? {
-                json_cols.insert(cid, (v, needs_coerce));
-            }
-        }
-    }
 
-    // Reconstruct 100% lossless JSON objects by merging promoted typed sub-columns back into
-    // their parent residual `JsonValue::Object`s.
-    for (parent_cid, subcols) in &jshred_parents {
-        let mut decoded_subs: Vec<(&str, Vec<JsonValue>)> = Vec::with_capacity(subcols.len());
-        for (path, scid) in subcols {
-            if let Some((vals, _)) = json_cols.remove(scid) {
-                decoded_subs.push((path.as_str(), vals));
+        // Reconstruct 100% lossless JSON objects by merging promoted typed sub-columns back into
+        // their parent residual `JsonValue::Object`s.
+        for (parent_cid, subcols) in &jshred_parents {
+            let mut decoded_subs: Vec<(&str, Vec<JsonValue>)> = Vec::with_capacity(subcols.len());
+            for (path, scid) in subcols {
+                if let Some((vals, _)) = json_cols.remove(scid) {
+                    decoded_subs.push((path.as_str(), vals));
+                }
             }
-        }
-        if let Some((parent_vals, _)) = json_cols.get_mut(parent_cid) {
-            for (path, mut sub_vals) in decoded_subs {
-                for (pv, sv) in parent_vals.iter_mut().zip(sub_vals.iter_mut()) {
-                    if let JsonValue::Object(map) = pv
-                        && !matches!(sv, JsonValue::Null)
-                    {
-                        let taken = std::mem::replace(sv, JsonValue::Null);
-                        merge_jshred_val_into_obj(map, path, taken);
+            if let Some((parent_vals, _)) = json_cols.get_mut(parent_cid) {
+                for (path, mut sub_vals) in decoded_subs {
+                    for (pv, sv) in parent_vals.iter_mut().zip(sub_vals.iter_mut()) {
+                        if let JsonValue::Object(map) = pv
+                            && !matches!(sv, JsonValue::Null)
+                        {
+                            let taken = std::mem::replace(sv, JsonValue::Null);
+                            merge_jshred_val_into_obj(map, path, taken);
+                        }
                     }
                 }
             }
         }
-    }
 
-    let mut out = Vec::with_capacity(surviving.len());
-    for (k, &row_idx) in surviving.iter().enumerate() {
-        let wseq = write_seqs
-            .as_ref()
-            .and_then(|v| v.get(k).copied())
-            .unwrap_or(seg.min_write_seq.saturating_add(row_idx as u64));
-        let mut extra_map = extras_vec
-            .as_mut()
-            .map(|v| std::mem::take(&mut v[k]))
-            .unwrap_or_default();
+        let mut pending_bytes = 0usize;
+        for (k, &row_idx) in chunk.iter().enumerate() {
+            let wseq = write_seqs
+                .as_ref()
+                .and_then(|v| v.get(k).copied())
+                .unwrap_or(seg.min_write_seq.saturating_add(row_idx as u64));
+            let mut extra_map = extras_vec
+                .as_mut()
+                .map(|v| std::mem::take(&mut v[k]))
+                .unwrap_or_default();
 
-        let mut row = CustomRow::new();
-        for col in &schema.columns {
-            if let Some(req) = required_names
-                && !req.contains(&col.name)
-            {
-                continue;
-            }
-            let cleared = schema
-                .col_cleared_before_seq
-                .get(&col.col_id)
-                .is_some_and(|&cutoff| wseq < cutoff);
-            if cleared {
-                extra_map.remove(&col.name);
-                row.insert(col.name.clone(), col.materialize_default());
-                continue;
-            }
-            if let Some((vals, needs_coerce)) = json_cols.get_mut(&col.col_id) {
-                let raw_val = std::mem::replace(&mut vals[k], JsonValue::Null);
-                let final_val = if *needs_coerce {
-                    col.col_type.coerce_value(&raw_val)
-                } else {
-                    raw_val
-                };
-                row.insert(col.name.clone(), final_val);
-                extra_map.remove(&col.name);
-            } else if let Some(promoted) = extra_map.remove(&col.name) {
-                let coerced = col.col_type.coerce_value(&promoted);
-                row.insert(col.name.clone(), coerced);
-            } else {
-                row.insert(col.name.clone(), col.materialize_default());
-            }
-        }
-
-        if schema.allow_extra_columns {
-            for (ek, ev) in extra_map {
-                if declared_names.contains(ek.as_str()) {
-                    continue;
-                }
+            let mut row = CustomRow::new();
+            for col in &schema.columns {
                 if let Some(req) = required_names
-                    && !req.contains(&ek)
+                    && !req.contains(&col.name)
                 {
                     continue;
                 }
-                row.insert(ek, ev);
+                let cleared = schema
+                    .col_cleared_before_seq
+                    .get(&col.col_id)
+                    .is_some_and(|&cutoff| wseq < cutoff);
+                if cleared {
+                    extra_map.remove(&col.name);
+                    row.insert(col.name.clone(), col.materialize_default());
+                    continue;
+                }
+                if let Some((vals, needs_coerce)) = json_cols.get_mut(&col.col_id) {
+                    let raw_val = std::mem::replace(&mut vals[k], JsonValue::Null);
+                    let final_val = if *needs_coerce {
+                        col.col_type.coerce_value(&raw_val)
+                    } else {
+                        raw_val
+                    };
+                    row.insert(col.name.clone(), final_val);
+                    extra_map.remove(&col.name);
+                } else if let Some(promoted) = extra_map.remove(&col.name) {
+                    let coerced = col.col_type.coerce_value(&promoted);
+                    row.insert(col.name.clone(), coerced);
+                } else {
+                    row.insert(col.name.clone(), col.materialize_default());
+                }
             }
-        }
 
-        out.push((wseq, row));
+            if schema.allow_extra_columns {
+                for (ek, ev) in extra_map {
+                    if declared_names.contains(ek.as_str()) {
+                        continue;
+                    }
+                    if let Some(req) = required_names
+                        && !req.contains(&ek)
+                    {
+                        continue;
+                    }
+                    row.insert(ek, ev);
+                }
+            }
+
+            if let Some(rf) = rls_row_filter
+                && !rf(&row)
+            {
+                continue;
+            }
+            if qctx.is_some() {
+                pending_bytes = pending_bytes.saturating_add(estimate_custom_row_bytes(&row));
+                if (k + 1).is_multiple_of(256) {
+                    if let Err(e) = charge.reserve(pending_bytes) {
+                        if let Some(a) = abort {
+                            a.store(true, AtomicOrdering::Relaxed);
+                        }
+                        return Err(e);
+                    }
+                    pending_bytes = 0;
+                }
+            }
+            out.push((wseq, row));
+        }
+        if pending_bytes > 0
+            && let Err(e) = charge.reserve(pending_bytes)
+        {
+            if let Some(a) = abort {
+                a.store(true, AtomicOrdering::Relaxed);
+            }
+            return Err(e);
+        }
     }
-    Ok(out)
+    Ok((out, charge.disarm()))
 }
 
 fn memtable_row_resolve_target<'a>(
@@ -94327,7 +95031,7 @@ fn scan_custom_table_bm25_inner(
         }
     }
 
-    let mut heap: BinaryHeap<Bm25HeapEntry> = BinaryHeap::with_capacity(limit + 1);
+    let mut heap: BinaryHeap<Bm25HeapEntry> = BinaryHeap::with_capacity(limit.min(4096) + 1);
     for cand in all_cands {
         let mut score = 0.0f64;
         if cand.dl > 0 && avgdl > 0.0 {
@@ -95167,6 +95871,43 @@ impl CtTypedCol {
 }
 
 impl CtTypedColumnarTable {
+    pub(crate) fn estimated_bytes(&self) -> usize {
+        self.cols
+            .iter()
+            .map(|c| match c {
+                CtTypedCol::Int64 { vals, nulls } => {
+                    vals.len()
+                        .saturating_mul(8)
+                        .saturating_add(nulls.as_ref().map_or(0, Vec::len))
+                }
+                CtTypedCol::Float64 { vals, nulls } => {
+                    vals.len()
+                        .saturating_mul(8)
+                        .saturating_add(nulls.as_ref().map_or(0, Vec::len))
+                }
+                CtTypedCol::Bool { vals, nulls } => {
+                    vals.len().saturating_add(nulls.as_ref().map_or(0, Vec::len))
+                }
+                CtTypedCol::DictStr { dict, codes } => codes
+                    .len()
+                    .saturating_mul(4)
+                    .saturating_add(
+                        dict.iter()
+                            .map(|s| 24usize.saturating_add(s.len()))
+                            .fold(0usize, usize::saturating_add),
+                    ),
+                CtTypedCol::PlainStr {
+                    data,
+                    offsets,
+                    nulls,
+                } => data
+                    .len()
+                    .saturating_add(offsets.len().saturating_mul(std::mem::size_of::<usize>()))
+                    .saturating_add(nulls.as_ref().map_or(0, Vec::len)),
+            })
+            .fold(0usize, usize::saturating_add)
+    }
+
     fn append_table(&mut self, other: CtTypedColumnarTable) -> bool {
         if other.row_count == 0 {
             return true;

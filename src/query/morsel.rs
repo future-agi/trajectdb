@@ -417,8 +417,9 @@ pub fn run_scoped<F>(num_tasks: usize, f: F)
 where
     F: Fn(usize) + Sync,
 {
-    // Pool workers evaluate custom-table aggregates for the caller, so they inherit whether the
-    // caller applies a replicated log entry (see `ct_int_expr_legacy`).
+    // Pool workers evaluate custom-table aggregates and segment scans for the caller, so they
+    // inherit whether the caller applies a replicated log entry (see `ct_int_expr_legacy`, which
+    // also governs `QueryExecutionContext::scan_budget_exempt`).
     let legacy = crate::storage::custom_tables::ct_int_expr_legacy();
     ScopedWorkerPool::global().run_scoped(num_tasks, |idx| {
         crate::storage::custom_tables::with_ct_int_expr_legacy(legacy, || f(idx))
