@@ -1989,6 +1989,99 @@ fn redact_rls_budget_err(err: DbError) -> DbError {
     }
 }
 
+/// Evaluate `policies` against a columnar `(cols, vals)` row with the same
+/// lookup and SQL three-valued semantics as [`row_satisfies_rls`], allowing
+/// static materialized-view scans to filter rows before allocating `RowMap`s or
+/// reserving query memory.
+fn slice_row_satisfies_rls(
+    cols: &[String],
+    vals: &[JsonValue],
+    policies: &[RlsPolicy],
+) -> bool {
+    let n = cols.len().min(vals.len());
+    let cols = &cols[..n];
+    let vals = &vals[..n];
+    let attrs_idx = cols.iter().rposition(|c| c == "attributes");
+    policies.iter().all(|pol| {
+        let direct = cols
+            .iter()
+            .rposition(|c| c == &pol.filter_column)
+            .map(|idx| &vals[idx]);
+        let val = direct.or_else(|| {
+            attrs_idx
+                .and_then(|ai| vals[ai].as_object())
+                .and_then(|m| {
+                    m.get(&pol.filter_column).or_else(|| {
+                        m.iter()
+                            .find(|(k, _)| k.eq_ignore_ascii_case(&pol.filter_column))
+                            .map(|(_, v)| v)
+                    })
+                })
+        });
+        val.is_some_and(|v| rls_value_matches(v, &pol.filter_value))
+    })
+}
+
+/// Evaluate `policies` against a `RowMap` using post-alias column names
+/// (`aliases` paired 1:1 with `old_cols`), matching
+/// `rename_rowmaps_with_column_aliases` + [`row_satisfies_rls`] without
+/// charging filtered-out rows.
+fn row_satisfies_rls_aliased(
+    row: &BTreeMap<String, JsonValue>,
+    old_cols: &[String],
+    aliases: &[String],
+    policies: &[RlsPolicy],
+) -> bool {
+    let lookup_old = |old_c: &str| -> Option<&JsonValue> {
+        row.get(old_c).or_else(|| {
+            row.iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(old_c))
+                .map(|(_, v)| v)
+        })
+    };
+    let lookup_aliased = |target: &str| -> Option<&JsonValue> {
+        let idx = aliases.iter().rposition(|a| a == target)?;
+        Some(lookup_old(&old_cols[idx]).unwrap_or(&JsonValue::Null))
+    };
+    policies.iter().all(|pol| {
+        lookup_aliased(&pol.filter_column)
+            .or_else(|| {
+                lookup_aliased("attributes")
+                    .and_then(|a| a.as_object())
+                    .and_then(|m| {
+                        m.get(&pol.filter_column).or_else(|| {
+                            m.iter()
+                                .find(|(k, _)| k.eq_ignore_ascii_case(&pol.filter_column))
+                                .map(|(_, v)| v)
+                        })
+                    })
+            })
+            .is_some_and(|v| rls_value_matches(v, &pol.filter_value))
+    })
+}
+
+/// Returns `true` when `active_role` is a non-superuser role with at least one
+/// active row-level security policy, used on the `ResourceExhausted` error path
+/// to keep query budget error messages independent of filtered rows.
+fn role_has_any_rls_policy(db: &TrajectDb, active_role: Option<&str>) -> bool {
+    let Some(role_name) = active_role else {
+        return false;
+    };
+    let Ok(guard) = db.inner.read() else {
+        return false;
+    };
+    let Ok(Some(role)) = guard.get_role_effective(role_name) else {
+        return false;
+    };
+    if role.is_superuser {
+        return false;
+    }
+    guard.all_policies_effective().is_ok_and(|pols| {
+        pols.iter()
+            .any(|p| p.role_name.eq_ignore_ascii_case(role_name))
+    })
+}
+
 /// Push exact `String`-column RLS equality policies into `ct_preds` so invisible rows are
 /// eliminated inside the columnar scan before decoding, counting, or memory-budget charging.
 /// Post-scan RLS retention remains active as defense in depth.
@@ -28276,6 +28369,35 @@ fn decorrelate_where_subqueries(
 #[allow(clippy::too_many_arguments)]
 fn execute_select_with_ctes_depth(
     db: &TrajectDb,
+    stmt: Box<SelectStmt>,
+    ctes: &CteMap,
+    start: Instant,
+    active_role: Option<&str>,
+    session_id: &str,
+    qctx: &QueryExecutionContext,
+    depth: usize,
+) -> Result<Box<QueryResult>> {
+    match execute_select_with_ctes_depth_inner(
+        db,
+        stmt,
+        ctes,
+        start,
+        active_role,
+        session_id,
+        qctx,
+        depth,
+    ) {
+        Err(err @ DbError::ResourceExhausted(_)) if role_has_any_rls_policy(db, active_role) => {
+            Err(redact_rls_budget_err(err))
+        }
+        other => other,
+    }
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn execute_select_with_ctes_depth_inner(
+    db: &TrajectDb,
     mut stmt: Box<SelectStmt>,
     ctes: &CteMap,
     start: Instant,
@@ -28465,8 +28587,24 @@ fn execute_select_leaf_boxed(
     qctx: &QueryExecutionContext,
     depth: usize,
 ) -> Result<Box<QueryResult>> {
-    let res = execute_select_leaf_inner(db, *stmt, ctes, start, active_role, session_id, qctx, depth)?;
-    Ok(Box::new(res))
+    let mut redact_budget_errs = false;
+    let res = execute_select_leaf_inner(
+        db,
+        *stmt,
+        ctes,
+        start,
+        active_role,
+        session_id,
+        qctx,
+        depth,
+        &mut redact_budget_errs,
+    );
+    let res = if redact_budget_errs {
+        res.map_err(redact_rls_budget_err)
+    } else {
+        res
+    };
+    Ok(Box::new(res?))
 }
 
 fn numeric_type_name(name: &str) -> bool {
@@ -28662,6 +28800,7 @@ fn execute_select_leaf_inner(
     session_id: &str,
     qctx: &QueryExecutionContext,
     depth: usize,
+    redact_budget_errs: &mut bool,
 ) -> Result<QueryResult> {
     qctx.check()?;
     // `attrs_string['k']` and the other span attribute subscripts read a custom source's own
@@ -29174,6 +29313,9 @@ fn execute_select_leaf_inner(
                         span_rls_policies.push(p);
                     }
                 }
+            }
+            if !rls_policies.is_empty() || !span_rls_policies.is_empty() {
+                *redact_budget_errs = true;
             }
         }
         // Global catalog tables (`datasets`, `generations`) lack per-row project columns:
@@ -32288,7 +32430,6 @@ fn execute_select_leaf_inner(
     let mut lake_external_table_name: Option<String> = None;
     let mut lake_resolved_auth: Option<(String, bool)> = None;
     let mut scan_scratch = QueryScratch::new_scan(qctx);
-    let mut redact_budget_errs = false;
     let (default_cols, source_rows): (Vec<String>, Vec<RowMap>) = if need_spans {
         match &stmt.from {
             TableRef::Spans => {
@@ -35002,7 +35143,7 @@ fn execute_select_leaf_inner(
                         Some(qctx),
                     )?
                 } else if rls_applies_to_custom {
-                    redact_budget_errs = true;
+                    *redact_budget_errs = true;
                     push_rls_ct_preds(
                         &schema,
                         &rls_policies,
@@ -35130,9 +35271,36 @@ fn execute_select_leaf_inner(
                     (Vec::new(), Vec::new())
                 } else {
                     let cols = mv.columns.clone();
-                    let mut rows = Vec::with_capacity(mv.rows.len().min(4096));
+                    if !rls_policies.is_empty()
+                        && !stmt.from_column_aliases.is_empty()
+                        && stmt.from_column_aliases.len() != cols.len()
+                    {
+                        return Err(DbError::InvalidArgument(format!(
+                            "table alias specifies {} column alias(es) but table returned {} column(s)",
+                            stmt.from_column_aliases.len(),
+                            cols.len()
+                        )));
+                    }
+                    let effective_rls_cols: &[String] = if !stmt.from_column_aliases.is_empty() {
+                        &stmt.from_column_aliases
+                    } else {
+                        &cols
+                    };
+                    let mut rows = Vec::with_capacity(if rls_policies.is_empty() {
+                        mv.rows.len().min(4096)
+                    } else {
+                        0
+                    });
                     let mut pending_mv = 0usize;
                     for (i, vals) in mv.rows.into_iter().enumerate() {
+                        if !rls_policies.is_empty()
+                            && !slice_row_satisfies_rls(effective_rls_cols, &vals, &rls_policies)
+                        {
+                            if (i + 1).is_multiple_of(1024) {
+                                qctx.check()?;
+                            }
+                            continue;
+                        }
                         let mut r = BTreeMap::new();
                         for (c, v) in cols.iter().zip(vals) {
                             r.insert(c.clone(), v);
@@ -35140,11 +35308,11 @@ fn execute_select_leaf_inner(
                         pending_mv = pending_mv.saturating_add(
                             crate::storage::custom_tables::estimate_custom_row_bytes(&r),
                         );
-                        if (i + 1).is_multiple_of(256) {
+                        rows.push(r);
+                        if rows.len().is_multiple_of(256) {
                             scan_scratch.reserve(pending_mv)?;
                             pending_mv = 0;
                         }
-                        rows.push(r);
                     }
                     if pending_mv > 0 {
                         scan_scratch.reserve(pending_mv)?;
@@ -35156,19 +35324,65 @@ fn execute_select_leaf_inner(
                     prepare_user_predicate(&mut stmt.where_clause, &ut.columns)?;
                 }
                 let cols: Vec<String> = ut.columns.into_iter().map(|c| c.name).collect();
-                let mut pending_ut = 0usize;
-                for (i, r) in ut.rows.iter().enumerate() {
-                    pending_ut = pending_ut
-                        .saturating_add(crate::storage::custom_tables::estimate_custom_row_bytes(r));
-                    if (i + 1).is_multiple_of(256) {
-                        scan_scratch.reserve(pending_ut)?;
-                        pending_ut = 0;
+                let kept_rows = if rls_policies.is_empty() {
+                    let mut pending_ut = 0usize;
+                    for (i, r) in ut.rows.iter().enumerate() {
+                        pending_ut = pending_ut.saturating_add(
+                            crate::storage::custom_tables::estimate_custom_row_bytes(r),
+                        );
+                        if (i + 1).is_multiple_of(256) {
+                            scan_scratch.reserve(pending_ut)?;
+                            pending_ut = 0;
+                        }
                     }
-                }
-                if pending_ut > 0 {
-                    scan_scratch.reserve(pending_ut)?;
-                }
-                (cols, ut.rows)
+                    if pending_ut > 0 {
+                        scan_scratch.reserve(pending_ut)?;
+                    }
+                    ut.rows
+                } else {
+                    if !stmt.from_column_aliases.is_empty()
+                        && stmt.from_column_aliases.len() != cols.len()
+                    {
+                        return Err(DbError::InvalidArgument(format!(
+                            "table alias specifies {} column alias(es) but table returned {} column(s)",
+                            stmt.from_column_aliases.len(),
+                            cols.len()
+                        )));
+                    }
+                    let mut kept = Vec::new();
+                    let mut pending_ut = 0usize;
+                    for (i, r) in ut.rows.into_iter().enumerate() {
+                        let visible = if stmt.from_column_aliases.is_empty() {
+                            row_satisfies_rls(&r, &rls_policies)
+                        } else {
+                            row_satisfies_rls_aliased(
+                                &r,
+                                &cols,
+                                &stmt.from_column_aliases,
+                                &rls_policies,
+                            )
+                        };
+                        if !visible {
+                            if (i + 1).is_multiple_of(1024) {
+                                qctx.check()?;
+                            }
+                            continue;
+                        }
+                        pending_ut = pending_ut.saturating_add(
+                            crate::storage::custom_tables::estimate_custom_row_bytes(&r),
+                        );
+                        kept.push(r);
+                        if kept.len().is_multiple_of(256) {
+                            scan_scratch.reserve(pending_ut)?;
+                            pending_ut = 0;
+                        }
+                    }
+                    if pending_ut > 0 {
+                        scan_scratch.reserve(pending_ut)?;
+                    }
+                    kept
+                };
+                (cols, kept_rows)
             } else {
                 let lake_cat = db.external_lake_catalog()?;
                 let lake_exists = lake_cat
@@ -36121,7 +36335,7 @@ fn execute_select_leaf_inner(
                             r_declared_by_low.contains_key(&p.filter_column.to_ascii_lowercase())
                         })));
             let (mut r_rows, r_charged) = if r_rls_applies {
-                redact_budget_errs = true;
+                *redact_budget_errs = true;
                 push_rls_ct_preds(
                     &r_schema,
                     &r_rls_policies,
@@ -36621,7 +36835,7 @@ fn execute_select_leaf_inner(
     } else if streamed_where_applied && stmt.joins.is_empty() && stmt.array_joins.is_empty() {
         stmt.where_clause = None;
     }
-    let res = finish_select_with_scratch(
+    finish_select_with_scratch(
         stmt,
         default_cols,
         source_rows,
@@ -36630,12 +36844,7 @@ fn execute_select_leaf_inner(
         start,
         Some(qctx),
         Some(&mut scan_scratch),
-    );
-    if redact_budget_errs {
-        res.map_err(redact_rls_budget_err)
-    } else {
-        res
-    }
+    )
 }
 
 fn qualify_source_row(row: &mut RowMap, alias: &str) {

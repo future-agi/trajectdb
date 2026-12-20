@@ -1025,6 +1025,292 @@ fn rls_custom_table_predecode_and_budget_do_not_leak_other_tenant_rows() {
     assert_eq!(String::from_utf8_lossy(&body_ch_w).lines().count(), 0);
 }
 
+#[test]
+fn rls_static_mv_and_user_table_do_not_charge_hidden_rows_or_disclose_budget_bytes() {
+    let dir = make_temp_dir("rls_mv_ut_budget");
+
+    // Populate user tables and static materialized views under default budget.
+    {
+        let mut init_cfg = DbConfig::new(&dir.0);
+        init_cfg.enable_query_cache = false;
+        let db = TrajectDb::open(init_cfg).unwrap();
+
+        db.query("CREATE TABLE ut_shared (id INT, project_id TEXT, payload TEXT)")
+            .unwrap();
+        let pad_a = "a".repeat(512);
+        let mut shared_rows = Vec::with_capacity(1_008);
+        for id in 0..1_000i64 {
+            let mut row = BTreeMap::new();
+            row.insert("id".into(), JsonValue::Int(id));
+            row.insert("project_id".into(), JsonValue::String("A".into()));
+            row.insert("payload".into(), JsonValue::String(format!("{id:06}:{pad_a}")));
+            shared_rows.push(row);
+        }
+        for id in 900_000..900_008i64 {
+            let mut row = BTreeMap::new();
+            row.insert("id".into(), JsonValue::Int(id));
+            row.insert("project_id".into(), JsonValue::String("B".into()));
+            row.insert("payload".into(), JsonValue::String(format!("b:{id}")));
+            shared_rows.push(row);
+        }
+        db.insert_into_table("ut_shared", shared_rows).unwrap();
+        db.query("CREATE MATERIALIZED VIEW mv_shared AS SELECT id, project_id, payload FROM ut_shared")
+            .unwrap();
+
+        // Second static MV where tenant B itself exceeds the 256 KiB budget, verifying
+        // that over-budget errors are redacted (no total/max byte figures).
+        db.query("CREATE TABLE ut_big_b (id INT, project_id TEXT, payload TEXT)")
+            .unwrap();
+        let pad_b = "b".repeat(512);
+        let mut big_b_rows = Vec::with_capacity(1_000);
+        for id in 0..500i64 {
+            let mut row = BTreeMap::new();
+            row.insert("id".into(), JsonValue::Int(id));
+            row.insert("project_id".into(), JsonValue::String("A".into()));
+            row.insert("payload".into(), JsonValue::String(format!("a:{id:04}:{pad_a}")));
+            big_b_rows.push(row);
+        }
+        for id in 10_000..10_500i64 {
+            let mut row = BTreeMap::new();
+            row.insert("id".into(), JsonValue::Int(id));
+            row.insert("project_id".into(), JsonValue::String("B".into()));
+            row.insert("payload".into(), JsonValue::String(format!("b:{id:05}:{pad_b}")));
+            big_b_rows.push(row);
+        }
+        db.insert_into_table("ut_big_b", big_b_rows).unwrap();
+        db.query("CREATE MATERIALIZED VIEW mv_big_b AS SELECT id, project_id, payload FROM ut_big_b")
+            .unwrap();
+
+        let allowed = HashSet::from([
+            "ut_shared".to_string(),
+            "mv_shared".to_string(),
+            "ut_big_b".to_string(),
+            "mv_big_b".to_string(),
+        ]);
+        db.create_role(RoleDef {
+            role_name: "role_b_wildcard".into(),
+            is_superuser: false,
+            can_write: false,
+            can_admin: false,
+            allowed_tables: allowed.clone(),
+            api_key: Some("k_role_b_mv_wild".into()),
+            created_ns: 1,
+        })
+        .unwrap();
+        db.create_policy(RlsPolicy {
+            policy_name: "role_b_wild_all".into(),
+            table_name: "*".into(),
+            role_name: "role_b_wildcard".into(),
+            filter_column: "project_id".into(),
+            filter_value: "B".into(),
+            created_ns: 1,
+        })
+        .unwrap();
+
+        db.create_role(RoleDef {
+            role_name: "role_b_named".into(),
+            is_superuser: false,
+            can_write: false,
+            can_admin: false,
+            allowed_tables: allowed,
+            api_key: Some("k_role_b_mv_named".into()),
+            created_ns: 1,
+        })
+        .unwrap();
+        for tbl in ["ut_shared", "mv_shared", "ut_big_b", "mv_big_b"] {
+            db.create_policy(RlsPolicy {
+                policy_name: format!("role_b_only_{tbl}"),
+                table_name: tbl.into(),
+                role_name: "role_b_named".into(),
+                filter_column: "project_id".into(),
+                filter_value: "B".into(),
+                created_ns: 1,
+            })
+            .unwrap();
+        }
+    }
+
+    // Reopen under a tight 256 KiB budget: all 1,008 rows exceed 256 KiB (~1.4 MiB),
+    // while tenant B's 8 visible rows (~8 KiB) fit comfortably.
+    let mut cfg = DbConfig::new(&dir.0);
+    cfg.enable_query_cache = false;
+    cfg.max_query_memory_bytes = 256 * 1024;
+    let db = TrajectDb::open(cfg).unwrap();
+
+    // Unscoped admin query over all 1,008 static MV rows must still enforce the 256 KiB budget.
+    let admin_err = db
+        .query("SELECT * FROM mv_shared")
+        .expect_err("unscoped admin SELECT * FROM mv_shared must exceed 256 KiB budget");
+    assert!(
+        matches!(admin_err, DbError::ResourceExhausted(_)),
+        "expected ResourceExhausted for admin MV scan, got: {admin_err:?}"
+    );
+
+    let assert_redacted = |ctx: &str, msg: &str| {
+        assert!(
+            msg.contains("query exceeded max_query_memory_bytes budget"),
+            "{ctx}: expected budget error message, got: {msg}"
+        );
+        assert!(
+            !msg.contains(" > ") && !msg.contains("262144") && !msg.contains("bytes)"),
+            "{ctx}: RLS budget error must not include byte totals/limits: {msg}"
+        );
+    };
+
+    for role in ["role_b_wildcard", "role_b_named"] {
+        // Static MV read must succeed for tenant B without charging hidden tenant-A rows.
+        let mv_res = db
+            .query_as_role("SELECT * FROM mv_shared", Some(role))
+            .unwrap_or_else(|e| panic!("{role}: SELECT * FROM mv_shared must succeed: {e}"));
+        assert_eq!(mv_res.rows.len(), 8, "{role}: expected 8 visible MV rows");
+        assert!(
+            mv_res
+                .rows
+                .iter()
+                .all(|r| r[1] == JsonValue::String("B".into())),
+            "{role}: MV returned non-B row"
+        );
+
+        // Static MV with column aliases must also filter before charging.
+        let alias_res = db
+            .query_as_role(
+                "SELECT id, project_id, payload FROM mv_shared AS m(id, project_id, payload)",
+                Some(role),
+            )
+            .unwrap_or_else(|e| panic!("{role}: aliased MV read must succeed: {e}"));
+        assert_eq!(alias_res.rows.len(), 8);
+
+        // Static MV on JOIN right side must also filter before charging.
+        let join_res = db
+            .query_as_role(
+                "SELECT a.id, m.project_id FROM ut_shared AS a JOIN mv_shared AS m ON a.id = m.id",
+                Some(role),
+            )
+            .unwrap_or_else(|e| panic!("{role}: JOIN mv_shared must succeed: {e}"));
+        assert_eq!(join_res.rows.len(), 8);
+
+        // Sibling path: user table read must also filter before charging.
+        let ut_res = db
+            .query_as_role("SELECT * FROM ut_shared", Some(role))
+            .unwrap_or_else(|e| panic!("{role}: SELECT * FROM ut_shared must succeed: {e}"));
+        assert_eq!(ut_res.rows.len(), 8, "{role}: expected 8 visible user-table rows");
+
+        // Over-budget visible MV scan must fail with a redacted ResourceExhausted error.
+        let mv_err = db
+            .query_as_role("SELECT * FROM mv_big_b", Some(role))
+            .expect_err("visible 500-row MV scan must exceed 256 KiB budget");
+        assert!(
+            matches!(mv_err, DbError::ResourceExhausted(_)),
+            "{role}: expected ResourceExhausted, got: {mv_err:?}"
+        );
+        assert_redacted(&format!("{role} mv_big_b"), &mv_err.to_string());
+
+        // Over-budget visible user-table scan must also be redacted.
+        let ut_err = db
+            .query_as_role("SELECT * FROM ut_big_b", Some(role))
+            .expect_err("visible 500-row user-table scan must exceed 256 KiB budget");
+        assert!(
+            matches!(ut_err, DbError::ResourceExhausted(_)),
+            "{role}: expected ResourceExhausted, got: {ut_err:?}"
+        );
+        assert_redacted(&format!("{role} ut_big_b"), &ut_err.to_string());
+
+        // Over-budget set operation must also be redacted.
+        let union_err = db
+            .query_as_role(
+                "SELECT * FROM mv_big_b UNION ALL SELECT * FROM mv_shared",
+                Some(role),
+            )
+            .expect_err("over-budget UNION ALL must fail");
+        assert!(
+            matches!(union_err, DbError::ResourceExhausted(_)),
+            "{role}: expected ResourceExhausted for UNION ALL, got: {union_err:?}"
+        );
+        assert_redacted(&format!("{role} UNION ALL"), &union_err.to_string());
+    }
+
+    // Verify HTTP REST and ClickHouse HTTP endpoints as well for wildcard and named RLS roles.
+    let mut http_cfg = HttpServerConfig::new("127.0.0.1:0");
+    http_cfg.workers = 2;
+    let http = spawn_server_with_config(db, http_cfg).unwrap();
+
+    for (label, key) in [
+        ("wildcard", "k_role_b_mv_wild"),
+        ("named", "k_role_b_mv_named"),
+    ] {
+        let auth = [("X-API-Key", key)];
+
+        let (st_ok, _, body_ok, _) = http_call_with_headers(
+            &http.addr,
+            "POST",
+            "/api/v1/query",
+            &auth,
+            br#"{"query":"SELECT * FROM mv_shared"}"#,
+        );
+        assert_eq!(
+            st_ok,
+            200,
+            "{label} REST SELECT * FROM mv_shared must succeed, body={}",
+            String::from_utf8_lossy(&body_ok)
+        );
+        let parsed = json::parse(std::str::from_utf8(&body_ok).unwrap()).expect("valid JSON");
+        assert_eq!(parsed.get("row_count").and_then(|v| v.as_i64()), Some(8));
+
+        let (st_ch_ok, _, body_ch_ok, _) = http_call_with_headers(
+            &http.addr,
+            "POST",
+            "/",
+            &auth,
+            b"SELECT * FROM mv_shared FORMAT TabSeparated",
+        );
+        assert_eq!(
+            st_ch_ok,
+            200,
+            "{label} CH SELECT * FROM mv_shared must succeed, body={}",
+            String::from_utf8_lossy(&body_ch_ok)
+        );
+        assert_eq!(String::from_utf8_lossy(&body_ch_ok).lines().count(), 8);
+
+        let (st_over, _, body_over, _) = http_call_with_headers(
+            &http.addr,
+            "POST",
+            "/api/v1/query",
+            &auth,
+            br#"{"query":"SELECT * FROM mv_big_b"}"#,
+        );
+        assert_eq!(
+            st_over,
+            429,
+            "{label} REST over-budget MV must return 429, body={}",
+            String::from_utf8_lossy(&body_over)
+        );
+        assert_redacted(
+            &format!("{label} REST mv_big_b"),
+            &String::from_utf8_lossy(&body_over),
+        );
+
+        let (_, hdrs_ch_over, body_ch_over, _) = http_call_with_headers(
+            &http.addr,
+            "POST",
+            "/",
+            &auth,
+            b"SELECT * FROM mv_big_b FORMAT TabSeparated",
+        );
+        assert_eq!(
+            hdrs_ch_over
+                .get("x-clickhouse-exception-code")
+                .map(String::as_str),
+            Some("241"),
+            "{label} CH over-budget MV must return code 241, body={}",
+            String::from_utf8_lossy(&body_ch_over)
+        );
+        assert_redacted(
+            &format!("{label} CH mv_big_b"),
+            &String::from_utf8_lossy(&body_ch_over),
+        );
+    }
+}
+
 fn populate_two_million_row_table(db: &TrajectDb, table: &str) {
     use std::fmt::Write as _;
 
