@@ -323,7 +323,9 @@ fn only_candidate_winners_consume_the_query_budget() -> Result<()> {
 fn broad_reads_charge_distinct_links_even_without_versions() -> Result<()> {
     let dir = Dir::default();
     let mut cfg = DbConfig::new(&dir.0);
-    cfg.max_query_memory_bytes = 8192;
+    // 100 projected 32-byte score names reserve 8,800 B for owner_su, while 100 distinct
+    // trace links reserve 14,400 B for tenant_reader (even under LIMIT 1).
+    cfg.max_query_memory_bytes = 12 * 1024;
     let db = TrajectDb::open(cfg)?;
     let ids: Vec<_> = (1..=100).map(|b| TraceId([b; 16])).collect();
     db.ingest_spans(ids.iter().map(|&id| {
