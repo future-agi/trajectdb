@@ -35622,8 +35622,8 @@ impl TrajectDb {
                 map.reserve(retained_spans.max(cand_traces.len()).min(1_048_576));
                 for ((seg, loaded), was_matched) in segments
                     .iter()
-                    .zip(loaded_segs.into_iter())
-                    .zip(matched_pass1.into_iter())
+                    .zip(loaded_segs)
+                    .zip(matched_pass1)
                 {
                     if let Some(ctx) = caller_qctx {
                         ctx.check()?;

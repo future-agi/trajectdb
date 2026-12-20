@@ -11688,7 +11688,7 @@ mod tests {
         rows_raw.extend_from_slice(&sp_enc);
 
         let sections: Vec<(String, Vec<u8>)> = vec![
-            ("zonemap".into(), base_seg.zonemap.encode()),
+            ("zonemap".into(), lz4::compress(&base_seg.zonemap.encode())),
             ("rows".into(), lz4::compress(&rows_raw)),
         ];
         let mut file_buf = Vec::new();
