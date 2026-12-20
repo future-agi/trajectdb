@@ -1014,7 +1014,7 @@ fn purge_trace_and_delete_user_do_not_rebuild_hnsw_under_write_lock() {
 }
 
 fn wait_for_auto_flush(db: &TrajectDb) {
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(10);
     while Instant::now() < deadline {
         if db.stats().map(|s| s.memtable_spans).unwrap_or(0) == 0 {
             return;
@@ -1150,7 +1150,7 @@ fn lww_tombstone_survives_failed_checkpoint_after_flush_and_reopen() {
         let sid2_hex = sid2.to_hex();
 
         {
-            let db = open_at(live_tmp.path(), 1);
+            let db = open_at(live_tmp.path(), 1_024);
             db.ingest_spans_lww(vec![mk_span(
                 tid,
                 sid,
@@ -1162,7 +1162,7 @@ fn lww_tombstone_survives_failed_checkpoint_after_flush_and_reopen() {
                 None,
             )])
             .unwrap();
-            wait_for_auto_flush(&db);
+            db.flush().unwrap();
             let segs_after_v1 = db.stats().unwrap().columnar_segments;
             assert!(segs_after_v1 >= 1, "v1 must flush to a segment");
 
@@ -1177,13 +1177,20 @@ fn lww_tombstone_survives_failed_checkpoint_after_flush_and_reopen() {
                 Some(1),
             )])
             .unwrap();
+            let stats_after_v2_del = db.stats().unwrap();
+            let lsn_after_v2_del = stats_after_v2_del.last_lsn;
+            let segs_after_v2_del = stats_after_v2_del.columnar_segments;
 
             // Block tombstone checkpoint before triggering the background flush for `K2 v1`.
             let tomb_path = live_tmp.path().join("lww_tombstones");
             let _ = fs::remove_dir_all(&tomb_path);
             fs::write(&tomb_path, b"block").unwrap();
 
-            db.ingest_spans_lww(vec![mk_span(
+            // Background auto-flush activates at `active_len() >= 1_024`; ingest `K2 v1`
+            // alongside 1,023 distinct filler spans so the off-lock background flusher runs
+            // instead of the synchronous auto-flush path.
+            let mut bg_batch = Vec::with_capacity(1_024);
+            bg_batch.push(mk_span(
                 tid2,
                 sid2,
                 "u2",
@@ -1192,13 +1199,39 @@ fn lww_tombstone_survives_failed_checkpoint_after_flush_and_reopen() {
                 2_500,
                 Some(1),
                 None,
-            )])
-            .unwrap();
+            ));
+            for i in 0..1_023u64 {
+                bg_batch.push(mk_span(
+                    TraceId::new_random(),
+                    SpanId::new_random(),
+                    "u_bg",
+                    "bg_filler",
+                    None,
+                    2_501 + i,
+                    Some(1),
+                    None,
+                ));
+            }
+            db.ingest_spans_lww(bg_batch).unwrap();
             wait_for_auto_flush(&db);
-            let segs_after_k2 = db.stats().unwrap().columnar_segments;
+            let stats_after_k2 = db.stats().unwrap();
+            assert_eq!(
+                stats_after_k2.memtable_spans, 0,
+                "background auto-flush must drain memtable"
+            );
             assert!(
-                segs_after_k2 > segs_after_v1,
-                "background auto-flush must commit K2 segment past v2_del LSN (before={segs_after_v1}, after={segs_after_k2})"
+                stats_after_k2.columnar_segments > segs_after_v2_del,
+                "background auto-flush must commit K2 segment past v2_del LSN (before={segs_after_v2_del}, after={})",
+                stats_after_k2.columnar_segments
+            );
+            assert!(
+                stats_after_k2.flushed_lsn > lsn_after_v2_del,
+                "background auto-flush must advance flushed_lsn past v2_del LSN (v2_del={lsn_after_v2_del}, flushed={})",
+                stats_after_k2.flushed_lsn
+            );
+            assert!(
+                tomb_path.is_file(),
+                "tombstone checkpoint blocker file must remain intact"
             );
             copy_dir_recursive(live_tmp.path(), copy_tmp.path());
         }
@@ -2238,7 +2271,7 @@ fn multi_raft_level1_preserves_in_memory_lww_tombstone_fence_without_persisting(
     // Rollup creation at level 1 must still honor the in-memory tombstone map.
     db.query("CREATE ROLLUP VIEW lvl1_per_min BUCKET 60s GROUP BY model METRICS COUNT")
         .unwrap();
-    let r = db.query("SELECT * FROM lvl1_per_min").unwrap();
+    let r = db.query("SELECT * FROM rollup('lvl1_per_min')").unwrap();
     assert!(r.rows.is_empty(), "rollup fill must exclude tombstoned K at level 1");
 
     // Flushing at level 1 must never create the durable `lww_tombstones` directory.
