@@ -38989,7 +38989,7 @@ mod routed_replication_tests {
         // coordinator-minted x-trajectdb-iceberg-table-uuid header as shard 0 records the exact
         // same table-uuid across all 6 replicas on both shards, so assert-table-uuid succeeds
         // on both shards.
-        let open_shard1_replica = |sub: &str, node_id: u64, peer_id: u64| -> ShardRaftGroup {
+        let open_shard1_replica = |sub: &str, node_id: u64, peer_id: u64| -> Arc<ShardRaftGroup> {
             use crate::cluster::apply_level::{encode_apply_level_state, APPLY_LEVEL_STATE_FILE};
             let base = dir.join(sub);
             let db = Arc::new(TrajectDb::open(DbConfig::new(base.join(format!("db_{node_id}")))).unwrap());
