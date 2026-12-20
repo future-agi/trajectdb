@@ -8381,10 +8381,27 @@ pub(crate) fn execute_statement_inner(
             };
             let mut populated_rows = 0usize;
             if !populate {
-                let _ = db.mv_catalog().create_mv_with_status_at_step(
+                // An unpopulated spans MV created after spans already exist missed historical rows
+                // and their LWW versions, so a count-only check can never prove value equality.
+                let initial_coverage_valid = if def.source_table == MvSourceTable::Spans {
+                    if let Some(s3) = db.stateless_s3() {
+                        s3.list_active_segments().is_ok_and(|segs| segs.is_empty())
+                    } else {
+                        db.inner.read().is_ok_and(|g| {
+                            g.span_memtable.is_empty()
+                                && g.flushing_span_memtable.is_empty()
+                                && !g.columnar.has_pending_cold()
+                                && g.columnar.segments.iter().all(|s| s.zonemap.row_count == 0)
+                        })
+                    }
+                } else {
+                    true
+                };
+                let _ = db.mv_catalog().create_mv_with_coverage_at_step(
                     def.clone(),
                     if_not_exists,
                     mv_raft_step,
+                    initial_coverage_valid,
                 )?;
             } else if !already_exists
                 && let Some(mut build) = db.mv_catalog().begin_population_at_step(

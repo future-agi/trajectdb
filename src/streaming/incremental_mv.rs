@@ -1115,7 +1115,10 @@ impl MetricState {
             (MetricState::UniqHll(hll), CompiledMetric::UniqHll(field)) => {
                 if let Some(h) = field.hash_span(span) {
                     hll.insert_hash(h);
-                    Some(1.0)
+                    // Store a deterministic 52-bit exact finite fingerprint (>= 2.0) in the
+                    // existing `Option<f64>` slot so identical equal-version retries stay
+                    // no-ops without altering the `RLWW02` binary format.
+                    Some(((h >> 12) + 2) as f64)
                 } else {
                     None
                 }
@@ -1795,6 +1798,57 @@ impl CompiledRollupView {
         }
     }
 
+    fn preview_matches_seen(
+        &self,
+        st: &ViewMutableState,
+        span: &Span,
+        bucket_start_ns: u64,
+        prev: &RollupSeenRecord,
+        key_scratch: &mut Vec<u8>,
+    ) -> bool {
+        let filtered_out = self.filters.iter().any(|f| !f.matches(span))
+            || st
+                .retained_from_bucket_ns
+                .is_some_and(|rf| bucket_start_ns < rf);
+        if filtered_out {
+            return prev.group_key.is_empty() && prev.contribs.is_empty();
+        }
+        if prev.bucket_start_ns != bucket_start_ns || self.metrics.len() != prev.contribs.len() {
+            return false;
+        }
+        self.encode_group_key(span, key_scratch);
+        if key_scratch.as_slice() != prev.group_key.as_ref() {
+            return false;
+        }
+        for (cm, prev_c) in self.metrics.iter().zip(prev.contribs.iter()) {
+            let cur_c = match cm {
+                CompiledMetric::Count => Some(1.0),
+                CompiledMetric::Sum(f)
+                | CompiledMetric::Min(f)
+                | CompiledMetric::Max(f)
+                | CompiledMetric::Avg(f)
+                | CompiledMetric::QuantileDDSketch { field: f, .. } => f.extract(span),
+                CompiledMetric::UniqHll(field) => {
+                    field.hash_span(span).map(|h| ((h >> 12) + 2) as f64)
+                }
+            };
+            // Pre-upgrade `UniqHll` records stored `Some(1.0)` while this build stores exact
+            // 52-bit fingerprints (`>= 2.0`), so `a.to_bits() == b.to_bits()` naturally fails
+            // closed on legacy `Some(1.0)` records whenever a changed write reaches the rollup
+            // (identical retries of stored pre-upgrade spans are filtered by `spans_logically_equal`
+            // in `TrajectDb` before feeding rollups).
+            let same = match (cur_c, *prev_c) {
+                (Some(a), Some(b)) => (a == 0.0 && b == 0.0) || a.to_bits() == b.to_bits(),
+                (None, None) => true,
+                _ => false,
+            };
+            if !same {
+                return false;
+            }
+        }
+        true
+    }
+
     #[inline(always)]
     fn ingest_one_locked(
         &self,
@@ -1806,6 +1860,9 @@ impl CompiledRollupView {
         let in_ver = span.lww_version();
         let in_del = span.is_lww_deleted();
         let bucket_start_ns = (span.start_ns / self.def.time_bucket_ns) * self.def.time_bucket_ns;
+        let allow_equal_ver_replace = crate::cluster::apply_level::apply_semantics_at_least(
+            crate::cluster::apply_level::LEVEL_EQUAL_VERSION_SPAN_REPLACE,
+        );
 
         // Latest bucket of the record this span replaces and of the versions that record
         // replaced, if any. Once a record is replaced, every exit below records the new
@@ -1815,10 +1872,25 @@ impl CompiledRollupView {
         if let Some(ref lk) = lww_key
             && let Some(prev) = st.seen.get(lk).cloned()
         {
-            if in_ver == prev.version && in_del == prev.is_deleted {
+            let incoming_rank = usize::from(allow_equal_ver_replace || in_del);
+            if !lww_winner_replaces(
+                prev.version,
+                prev.is_deleted,
+                0,
+                in_ver,
+                in_del,
+                incoming_rank,
+            ) {
                 return;
             }
-            if !lww_winner_replaces(prev.version, prev.is_deleted, 0, in_ver, in_del, 0) {
+            if in_ver == prev.version && in_del && prev.is_deleted {
+                return;
+            }
+            if in_ver == prev.version
+                && !in_del
+                && !prev.is_deleted
+                && self.preview_matches_seen(st, span, bucket_start_ns, &prev, key_scratch)
+            {
                 return;
             }
             replaced_bucket = Some(prev.bucket_start_ns.max(prev.reclaim_bucket_ns));
@@ -3539,6 +3611,105 @@ impl IncrementalRollupEngine {
             self.save_failures
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         })
+    }
+
+    /// Return indices in `spans` for which every matching rollup view already holds a live
+    /// `RollupSeenRecord` at the exact same `span.lww_version()`.
+    pub(crate) fn spans_with_live_seen_in_all_rollups(&self, spans: &[Span]) -> HashSet<usize> {
+        let mut eligible: HashSet<usize> = spans
+            .iter()
+            .enumerate()
+            .filter_map(|(i, sp)| (is_trackable(sp) && !sp.is_lww_deleted()).then_some(i))
+            .collect();
+        if eligible.is_empty() {
+            return eligible;
+        }
+        let views: Vec<Arc<CompiledRollupView>> = {
+            let Ok(reg) = self.registry.read() else {
+                return HashSet::new();
+            };
+            reg.views.values().cloned().collect()
+        };
+        if views.is_empty() {
+            return HashSet::new();
+        }
+        let raw_keys: Vec<Option<Vec<u8>>> = spans
+            .iter()
+            .map(|sp| is_trackable(sp).then(|| encode_rollup_lww_key(sp)))
+            .collect();
+        for view in &views {
+            let Ok(st) = view.state.read() else {
+                return HashSet::new();
+            };
+            let bucket_ns = view.def.time_bucket_ns;
+            eligible.retain(|&idx| {
+                let sp = &spans[idx];
+                if !view.def.tenant_id.is_empty() && sp.routing_tenant() != view.def.tenant_id {
+                    return true;
+                }
+                let bstart = (sp.start_ns / bucket_ns) * bucket_ns;
+                let filtered_out = view.filters.iter().any(|f| !f.matches(sp))
+                    || st
+                        .retained_from_bucket_ns
+                        .is_some_and(|rf| bstart < rf);
+                if filtered_out {
+                    return true;
+                }
+                let Some(ref k) = raw_keys[idx] else {
+                    return false;
+                };
+                st.seen
+                    .get(k)
+                    .is_some_and(|rec| !rec.is_deleted && rec.version == sp.lww_version())
+            });
+            if eligible.is_empty() {
+                return eligible;
+            }
+        }
+        eligible
+    }
+
+    /// Test helper: rewrite every `UniqHll` contribution slot in `seen` for `spans` to the
+    /// pre-upgrade `Some(1.0)` sentinel so upgrade/restart behavior can be tested end-to-end.
+    #[cfg(test)]
+    pub(crate) fn downgrade_hll_seen_records_to_pre_upgrade(
+        &self,
+        tenant_id: &str,
+        view_name: &str,
+        spans: &[Span],
+    ) -> usize {
+        let view = {
+            let Ok(reg) = self.registry.read() else {
+                return 0;
+            };
+            let Some(v) = reg.views.get(&(tenant_id.to_string(), view_name.to_string())) else {
+                return 0;
+            };
+            Arc::clone(v)
+        };
+        let hll_slots: Vec<usize> = view
+            .metrics
+            .iter()
+            .enumerate()
+            .filter_map(|(i, cm)| matches!(cm, CompiledMetric::UniqHll(_)).then_some(i))
+            .collect();
+        let Ok(mut st) = view.state.write() else {
+            return 0;
+        };
+        let mut downgraded = 0usize;
+        for sp in spans {
+            let lk = encode_rollup_lww_key(sp);
+            if let Some(mut rec) = st.seen.get(&lk).cloned() {
+                for &slot in &hll_slots {
+                    if rec.contribs.get(slot).is_some_and(Option::is_some) {
+                        rec.contribs[slot] = Some(1.0);
+                    }
+                }
+                st.seen.insert(lk, rec);
+                downgraded += 1;
+            }
+        }
+        downgraded
     }
 
     /// [`Self::save_snapshot`] with the payload cap and the inline record budget as
@@ -6040,5 +6211,92 @@ mod aggregate_page_tests {
         eng.finish_backfill_needing_rebuild(&fill).unwrap();
         assert_eq!(count_and_sum(&eng, "v"), (2, 5.0));
         assert!(!eng.has_views_needing_rebuild());
+    }
+
+    #[test]
+    fn identical_equal_version_retry_keeps_hll_rollup_readable_and_changed_write_marks_stale() {
+        let eng = IncrementalRollupEngine::new();
+        let mut hll_def = def("rv_hll", Vec::new());
+        hll_def.metrics = vec![
+            RollupMetricSpec::count(),
+            RollupMetricSpec::sum("cost_usd"),
+            RollupMetricSpec::uniq_hll("user_id"),
+            RollupMetricSpec::min("cost_usd"),
+            RollupMetricSpec::max("cost_usd"),
+        ];
+        eng.create_view(hll_def).unwrap();
+
+        let mut sp1 = span(1, 0, "m", 10.0, 7);
+        sp1.user_id = "alice".into();
+        let mut sp2 = span(2, 0, "m", 25.0, 7);
+        sp2.user_id = "bob".into();
+        eng.ingest_batch(&[sp1.clone(), sp2]).unwrap();
+
+        // Identical equal-version retry MUST be a strict no-op: HLL rollup stays readable and exact.
+        for _ in 0..3 {
+            eng.ingest_batch(std::slice::from_ref(&sp1)).unwrap();
+        }
+        let qr = eng
+            .query_rollup("rv_hll", "", None, &[])
+            .expect("identical retry must not mark HLL rollup stale");
+        assert_eq!(qr.rows.len(), 1);
+        assert_eq!(qr.rows[0].count("count"), Some(2));
+        assert!((qr.rows[0].sum("sum_cost_usd").unwrap() - 35.0).abs() < 1e-9);
+        assert_eq!(qr.rows[0].uniq("uniq_user_id"), Some(2));
+        assert!((qr.rows[0].min("min_cost_usd").unwrap() - 10.0).abs() < 1e-9);
+        assert!((qr.rows[0].max("max_cost_usd").unwrap() - 25.0).abs() < 1e-9);
+
+        // A genuinely changed equal-version write (different user_id) retracts and marks stale.
+        let mut sp1_changed = sp1;
+        sp1_changed.user_id = "charlie".into();
+        eng.ingest_batch(&[sp1_changed]).unwrap();
+        assert!(
+            eng.query_rollup("rv_hll", "", None, &[]).is_err(),
+            "changed equal-version write on HLL metric must invalidate stale non-retractable rollup"
+        );
+    }
+
+    #[test]
+    fn pre_upgrade_dev_hll_rollup_detects_changed_user_id_after_restart() {
+        let dir = TempDir::new("preupgrade_hll_change");
+        let mut sp1 = span(1, 0, "m", 10.0, 7);
+        sp1.user_id = "alice".into();
+        let mut sp2 = span(2, 0, "m", 25.0, 7);
+        sp2.user_id = "bob".into();
+
+        {
+            let eng = IncrementalRollupEngine::new();
+            let mut hll_def = def("rv_hll", Vec::new());
+            hll_def.metrics = vec![
+                RollupMetricSpec::count(),
+                RollupMetricSpec::sum("cost_usd"),
+                RollupMetricSpec::uniq_hll("user_id"),
+            ];
+            eng.create_view(hll_def).unwrap();
+            eng.ingest_batch(&[sp1.clone(), sp2]).unwrap();
+
+            // Simulate pre-upgrade on-disk `RLWW02` record where `UniqHll` stored `Some(1.0)`.
+            let v = view(&eng, "rv_hll");
+            let lk = encode_rollup_lww_key(&sp1);
+            {
+                let mut st = v.state.write().unwrap();
+                let mut rec = st.seen.get(&lk).expect("sp1 seen record").clone();
+                rec.contribs[2] = Some(1.0);
+                st.seen.insert(lk, rec);
+            }
+            eng.save_snapshot(&dir.snapshot(), None).unwrap();
+        }
+
+        // Reload snapshot after upgrade and apply an equal-version write that changes ONLY
+        // `user_id` ("alice" -> "charlie") while keeping group, bucket, count, and sum identical:
+        // legacy `Some(1.0)` must fail closed and mark the HLL rollup stale (never serve stale HLL!).
+        let loaded = IncrementalRollupEngine::load_snapshot(&dir.snapshot(), None).unwrap();
+        let mut sp1_changed = sp1;
+        sp1_changed.user_id = "charlie".into();
+        loaded.ingest_batch(&[sp1_changed]).unwrap();
+        assert!(
+            loaded.query_rollup("rv_hll", "", None, &[]).is_err(),
+            "changed user_id on pre-upgrade HLL span must invalidate stale rollup"
+        );
     }
 }

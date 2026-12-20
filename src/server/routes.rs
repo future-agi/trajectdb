@@ -8174,6 +8174,272 @@ pub(crate) fn clickhouse_http_handler_sql(req: &HttpRequest) -> Option<String> {
     Some(strip_trailing_clickhouse_format(&sql).0)
 }
 
+/// Extracted LWW span batch from an HTTP write request for Multi-Raft pre-propose gating.
+pub(crate) struct ExtractedHttpLwwSpans {
+    pub spans: Vec<Span>,
+    pub write_policies: Vec<crate::security::RlsPolicy>,
+}
+
+/// Extract LWW-routed spans and effective write RLS policies from an HTTP write request using the
+/// exact same decompression and ClickHouse/REST/edge-sync parsers as `handle_clickhouse_http`,
+/// `handle_ingest_spans_impl`, and `handle_edge_sync_push`.
+///
+/// Every returned span list corresponds to a request that the apply handler routes through
+/// `ingest_spans_lww*` / `ingest_spans_dedup*`, so every live row in the returned batch (whether
+/// it carries an explicit `_version` or defaults to version `0`) is subject to the Multi-Raft
+/// level-1 equal-version gate.
+///
+/// Fails closed with `Err(...)` if a targeted ClickHouse/REST/edge-sync span insert has an invalid
+/// `Content-Encoding`, non-UTF-8 text, malformed Native/JSONEachRow/JSON payload, or invalid
+/// span/scope, so malformed writes can never bypass the Multi-Raft level-1 equal-version gate.
+pub(crate) fn extract_http_lww_spans_for_raft_propose(
+    db: &TrajectDb,
+    req: &HttpRequest,
+    principal: &AuthenticatedPrincipal,
+) -> crate::error::Result<Option<ExtractedHttpLwwSpans>> {
+    use crate::error::DbError;
+
+    if !req.method.eq_ignore_ascii_case("POST") {
+        return Ok(None);
+    }
+
+    let is_rest_spans = req.path == "/api/v1/spans" || req.path == "/api/v1/spans/batch";
+    let is_ch_root = req.path == "/";
+    let is_edge_sync = req.path == "/api/v1/edge/sync";
+    if !is_rest_spans && !is_ch_root && !is_edge_sync {
+        return Ok(None);
+    }
+    if is_rest_spans {
+        let dedup = parse_query_param(&req.query, "dedup_span_id")
+            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+        if !dedup {
+            return Ok(None);
+        }
+    }
+
+    if is_edge_sync {
+        if !principal.can_write {
+            return Err(DbError::PermissionDenied(
+                "forbidden: role lacks edge sync privileges".into(),
+            ));
+        }
+        if req.body.len() > MAX_EDGE_SYNC_BODY_BYTES {
+            return Err(DbError::InvalidArgument(
+                "edge sync request body exceeds 32 MiB safety cap".into(),
+            ));
+        }
+        let body_str = std::str::from_utf8(&req.body)
+            .map_err(|e| DbError::InvalidArgument(format!("invalid utf8 body: {e}")))?;
+        let val = json::parse(body_str)?;
+        let Some(mode) = val.get("mode").and_then(|v| v.as_str()) else {
+            return Err(DbError::InvalidArgument(
+                "missing required string field 'mode' ('manifest' or 'push')".into(),
+            ));
+        };
+        if mode == "manifest" {
+            return Ok(None);
+        }
+        if mode != "push" {
+            return Err(DbError::InvalidArgument(format!(
+                "unsupported edge sync mode '{mode}' (expected 'manifest' or 'push')"
+            )));
+        }
+        let Some(arr) = val.get("spans").and_then(|v| v.as_array()) else {
+            return Ok(None);
+        };
+        if arr.is_empty() {
+            return Ok(None);
+        }
+        if arr.len() > MAX_EDGE_SYNC_SPANS {
+            return Err(DbError::InvalidArgument(format!(
+                "push exceeds maximum {MAX_EDGE_SYNC_SPANS} spans per request"
+            )));
+        }
+        db.check_span_write_rbac(principal.resolved_role.as_deref())?;
+        let span_exts = db.builtin_table_extensions("spans");
+        let mut spans = Vec::with_capacity(arr.len());
+        for item in arr {
+            let norm = normalize_edge_sync_span_json(item);
+            let mut sp = Span::from_json(&norm)?;
+            apply_span_builtin_extensions_with_exts(&span_exts, &norm, &mut sp);
+            spans.push(sp);
+        }
+        let write_policies = if principal.is_superuser {
+            Vec::new()
+        } else {
+            let role = principal.resolved_role.as_deref();
+            db.validate_span_write_scope(&mut spans, role)?;
+            db.resolve_span_write_rls_policies(role)?
+        };
+        return Ok(Some(ExtractedHttpLwwSpans {
+            spans,
+            write_policies,
+        }));
+    }
+
+    let body_cow: std::borrow::Cow<'_, [u8]> = if let Some(ce) = req.headers.get("content-encoding")
+    {
+        let decompressed = crate::server::http::decompress_http_request_body(
+            &req.body,
+            ce,
+            crate::server::http::MAX_DECOMPRESSED_HTTP_BODY_BYTES,
+        )
+        .map_err(|(_, msg)| DbError::InvalidArgument(msg))?;
+        std::borrow::Cow::Owned(decompressed)
+    } else {
+        std::borrow::Cow::Borrowed(req.body.as_slice())
+    };
+    let body_bytes = body_cow.as_ref();
+
+    if is_rest_spans {
+        let lww_scope = requested_lww_scope(parse_query_param(&req.query, "lww_scope"), principal)
+            .map_err(DbError::PermissionDenied)?;
+        let body_str = std::str::from_utf8(body_bytes)
+            .map_err(|e| DbError::InvalidArgument(format!("invalid utf8 body: {e}")))?;
+        let mut val = json::parse(body_str)?;
+        let span_exts = db.builtin_table_extensions("spans");
+        let mut spans = Vec::new();
+        if let JsonValue::Array(ref mut arr) = val {
+            spans.reserve(arr.len());
+            for item in arr.iter_mut() {
+                strip_spoofed_internal_raw_id_attrs(item);
+                let mut sp = Span::from_json(item)?;
+                apply_span_builtin_extensions_with_exts(&span_exts, item, &mut sp);
+                spans.push(sp);
+            }
+        } else if let JsonValue::Object(ref mut obj) = val
+            && let Some(JsonValue::Array(arr)) = obj.get_mut("spans")
+        {
+            spans.reserve(arr.len());
+            for item in arr.iter_mut() {
+                strip_spoofed_internal_raw_id_attrs(item);
+                let mut sp = Span::from_json(item)?;
+                apply_span_builtin_extensions_with_exts(&span_exts, item, &mut sp);
+                spans.push(sp);
+            }
+        } else {
+            strip_spoofed_internal_raw_id_attrs(&mut val);
+            let mut sp = Span::from_json(&val)?;
+            apply_span_builtin_extensions_with_exts(&span_exts, &val, &mut sp);
+            spans.push(sp);
+        }
+        if spans.is_empty() {
+            return Ok(None);
+        }
+        let write_policies = if let Some(scope_raw) = lww_scope.as_deref() {
+            let policies = crate::engine::parse_lww_scope(scope_raw)?;
+            crate::engine::stamp_span_lww_scope(&mut spans, &policies)?;
+            policies
+        } else if principal.is_superuser {
+            Vec::new()
+        } else {
+            let role = principal.resolved_role.as_deref();
+            db.validate_span_write_scope(&mut spans, role)?;
+            db.resolve_span_write_rls_policies(role)?
+        };
+        return Ok(Some(ExtractedHttpLwwSpans {
+            spans,
+            write_policies,
+        }));
+    }
+
+    let q_param = parse_query_param(&req.query, "query").unwrap_or_default();
+    let Some(parsed_insert) = parse_clickhouse_http_insert(&q_param, body_bytes) else {
+        return Ok(None);
+    };
+    let (resolved_target, _) = resolve_clickhouse_http_insert_target(
+        db,
+        &parsed_insert.target,
+        &parsed_insert.table_name,
+    );
+    if !matches!(resolved_target, Some(ClickHouseHttpInsertTarget::Spans)) {
+        return Ok(None);
+    }
+    let ch_lww_scope = requested_lww_scope(
+        parsed_insert
+            .lww_scope
+            .or_else(|| parse_query_param(&req.query, "lww_scope")),
+        principal,
+    )
+    .map_err(DbError::PermissionDenied)?;
+
+    let span_exts = db.builtin_table_extensions("spans");
+    let mut spans = Vec::new();
+    match parsed_insert.format {
+        ClickHouseHttpInsertFormat::Native => {
+            let (decoded_cols, mut decoded_rows) =
+                crate::server::clickhouse_tcp::decode_http_native_blocks(
+                    parsed_insert.payload_bytes,
+                )?;
+            remap_native_rows_to_explicit_cols(
+                &decoded_cols,
+                &parsed_insert.explicit_cols,
+                &mut decoded_rows,
+            );
+            spans.reserve(decoded_rows.len());
+            for mut row_map in decoded_rows {
+                strip_spoofed_internal_raw_id_attrs_map(&mut row_map);
+                let v = JsonValue::Object(row_map);
+                let mut sp = Span::from_json(&v)?;
+                apply_span_builtin_extensions_with_exts(&span_exts, &v, &mut sp);
+                spans.push(sp);
+            }
+        }
+        ClickHouseHttpInsertFormat::JsonEachRow => {
+            let body_ndjson = std::str::from_utf8(parsed_insert.payload_bytes)
+                .map_err(|e| {
+                    DbError::InvalidArgument(format!("JSONEachRow body is not valid UTF-8: {e}"))
+                })?
+                .trim();
+            let combined_ndjson: std::borrow::Cow<'_, str> =
+                match parsed_insert.inline_ndjson.as_deref() {
+                    None => std::borrow::Cow::Borrowed(body_ndjson),
+                    Some(trailing) if body_ndjson.is_empty() => {
+                        std::borrow::Cow::Owned(trailing.to_string())
+                    }
+                    Some(trailing) => {
+                        std::borrow::Cow::Owned(format!("{trailing}\n{body_ndjson}"))
+                    }
+                };
+            for line in combined_ndjson.lines() {
+                let l = line.trim();
+                if l.is_empty() {
+                    continue;
+                }
+                let mut v = json::parse(l)?;
+                strip_spoofed_internal_raw_id_attrs(&mut v);
+                let mut sp = Span::from_json(&v)?;
+                apply_span_builtin_extensions_with_exts(&span_exts, &v, &mut sp);
+                spans.push(sp);
+            }
+        }
+    }
+    let has_lww = spans.iter().any(|sp| {
+        sp.attributes.contains_key("_version")
+            || sp.attributes.contains_key("_peerdb_version")
+            || sp.attributes.contains_key("is_deleted")
+            || sp.attributes.contains_key("_peerdb_is_deleted")
+    });
+    if !has_lww || spans.is_empty() {
+        return Ok(None);
+    }
+    let write_policies = if let Some(scope_raw) = ch_lww_scope.as_deref() {
+        let policies = crate::engine::parse_lww_scope(scope_raw)?;
+        crate::engine::stamp_span_lww_scope(&mut spans, &policies)?;
+        policies
+    } else if principal.is_superuser {
+        Vec::new()
+    } else {
+        let role = principal.resolved_role.as_deref();
+        db.validate_span_write_scope(&mut spans, role)?;
+        db.resolve_span_write_rls_policies(role)?
+    };
+    Ok(Some(ExtractedHttpLwwSpans {
+        spans,
+        write_policies,
+    }))
+}
+
 fn strip_spoofed_internal_raw_id_attrs_map(map: &mut BTreeMap<String, JsonValue>) {
     map.retain(|k, _| !crate::model::ids::is_internal_raw_id_attr(k));
     for val in map.values_mut() {

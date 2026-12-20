@@ -2229,8 +2229,13 @@ impl MvGroupEntry {
 struct SeenSpanRecord {
     version: u64,
     is_deleted: bool,
+    /// `true` when `contribs` carries exact contributions / deterministic fingerprints for ALL
+    /// aggregate variants (encoded in `flags` bit 1; pre-upgrade `dev` builds wrote bit 1 = 0 and
+    /// left non-retractable `Min`/`Max`/`Uniq`/`Quantile`/`ArgMin`/`ArgMax` slots as `None`).
+    has_full_contribs: bool,
     group_key: String,
-    /// Per-aggregate reversible contribution (`Some(val)` for Sum/Avg, `Some(1.0)` for Count).
+    /// Per-aggregate contribution (`Some(val)` for Sum/Avg/Quantile, `Some(1.0)` for Count, or
+    /// deterministic 52-bit fingerprint for Min/Max/Uniq/ArgMin/ArgMax).
     contribs: Vec<Option<f64>>,
 }
 
@@ -2251,6 +2256,7 @@ impl SeenSpanRecord {
         Some(Self {
             version,
             is_deleted,
+            has_full_contribs: false,
             group_key,
             contribs,
         })
@@ -2258,7 +2264,8 @@ impl SeenSpanRecord {
 
     fn encode_bin(&self, out: &mut Vec<u8>) {
         out.extend_from_slice(&self.version.to_le_bytes());
-        out.push(u8::from(self.is_deleted));
+        let flags = u8::from(self.is_deleted) | if self.has_full_contribs { 2 } else { 0 };
+        out.push(flags);
         let gk = self.group_key.as_bytes();
         out.extend_from_slice(&(gk.len() as u32).to_le_bytes());
         out.extend_from_slice(gk);
@@ -2291,6 +2298,7 @@ impl SeenSpanRecord {
         let version = u64::from_le_bytes(ver_b.try_into().unwrap());
         let flags = take(1, pos)?[0];
         let is_deleted = (flags & 1) != 0;
+        let has_full_contribs = (flags & 2) != 0;
         let gk_len = u32::from_le_bytes(take(4, pos)?.try_into().unwrap()) as usize;
         let gk_bytes = take(gk_len, pos)?;
         let group_key = std::str::from_utf8(gk_bytes)
@@ -2310,6 +2318,7 @@ impl SeenSpanRecord {
         Ok(Self {
             version,
             is_deleted,
+            has_full_contribs,
             group_key,
             contribs,
         })
@@ -3464,7 +3473,15 @@ impl LoadedMv {
         prev: &SeenSpanRecord,
         touched_groups: &mut HashSet<String>,
     ) {
-        if prev.is_deleted || prev.group_key.is_empty() {
+        let allow_global_retraction = crate::cluster::apply_level::apply_semantics_at_least(
+            crate::cluster::apply_level::LEVEL_GLOBAL_MV_RETRACTION,
+        );
+        let no_group_to_retract = if allow_global_retraction {
+            prev.group_key.is_empty() && prev.contribs.is_empty()
+        } else {
+            prev.group_key.is_empty()
+        };
+        if prev.is_deleted || no_group_to_retract {
             return;
         }
         self.has_retraction = true;
@@ -3579,6 +3596,9 @@ impl LoadedMv {
         });
 
         let mut retracted_prior = false;
+        let allow_equal_ver_replace = crate::cluster::apply_level::apply_semantics_at_least(
+            crate::cluster::apply_level::LEVEL_EQUAL_VERSION_SPAN_REPLACE,
+        );
         if let Some(ref key_bytes) = lww_key_bytes
             && let Some(prev) = self
                 .seen_store
@@ -3587,16 +3607,35 @@ impl LoadedMv {
                 .or_else(|| prefetched_seen.get(key_bytes))
                 .cloned()
         {
-            // Identical (version, is_deleted) retry -> strictly idempotent skip!
-            if incoming_ver == prev.version && incoming_del == prev.is_deleted {
+            // Lower version, live arriving at equal version after tombstone, or a Multi-Raft
+            // entry below `LEVEL_EQUAL_VERSION_SPAN_REPLACE` at equal version -> ignore stale!
+            let incoming_rank = usize::from(allow_equal_ver_replace || incoming_del);
+            if !lww_winner_replaces(
+                prev.version,
+                prev.is_deleted,
+                0,
+                incoming_ver,
+                incoming_del,
+                incoming_rank,
+            ) {
                 return false;
             }
-            // Lower version or live arriving at equal version after tombstone -> ignore stale!
-            if !lww_winner_replaces(prev.version, prev.is_deleted, 0, incoming_ver, incoming_del, 0)
+            if incoming_ver == prev.version && incoming_del && prev.is_deleted {
+                // Identical duplicate tombstone -> strictly idempotent no-op.
+                return false;
+            }
+            if incoming_ver == prev.version
+                && !incoming_del
+                && !prev.is_deleted
+                && self.preview_matches_seen(accessor, &prev)
             {
+                // Identical live retry at equal version with identical group & aggregate inputs
+                // -> strictly idempotent no-op (avoids redundant WAL deltas, never double-counts
+                // non-retractable aggregates, and preserves `has_retraction == false`).
                 return false;
             }
-            // Winning higher version or tombstone: retract prior reversible contributions first!
+            // Winning higher version, equal-version rewrite, or tombstone: retract prior
+            // reversible contributions first!
             self.retract_seen_record(&prev, touched_groups);
             retracted_prior = true;
         }
@@ -3612,6 +3651,7 @@ impl LoadedMv {
                 let rec = SeenSpanRecord {
                     version: incoming_ver,
                     is_deleted: true,
+                    has_full_contribs: true,
                     group_key: String::new(),
                     contribs: Vec::new(),
                 };
@@ -3628,6 +3668,7 @@ impl LoadedMv {
                 let rec = SeenSpanRecord {
                     version: incoming_ver,
                     is_deleted: false,
+                    has_full_contribs: true,
                     group_key: canon_key,
                     contribs,
                 };
@@ -3641,6 +3682,7 @@ impl LoadedMv {
                 let rec = SeenSpanRecord {
                     version: incoming_ver,
                     is_deleted: false,
+                    has_full_contribs: true,
                     group_key: String::new(),
                     contribs: Vec::new(),
                 };
@@ -3692,6 +3734,7 @@ impl LoadedMv {
             let rec = SeenSpanRecord {
                 version: incoming_ver,
                 is_deleted: false,
+                has_full_contribs: true,
                 group_key: canon_key,
                 contribs,
             };
@@ -3702,6 +3745,7 @@ impl LoadedMv {
             let rec = SeenSpanRecord {
                 version: incoming_ver,
                 is_deleted: false,
+                has_full_contribs: true,
                 group_key: String::new(),
                 contribs: Vec::new(),
             };
@@ -3738,11 +3782,63 @@ impl LoadedMv {
         let rec = SeenSpanRecord {
             version: version_ns,
             is_deleted: true,
+            has_full_contribs: true,
             group_key: String::new(),
             contribs: Vec::new(),
         };
         self.seen_store.insert_mem(key_bytes.clone(), rec.clone());
         touched_seen.push((key_bytes, rec));
+        true
+    }
+
+    /// Pure read-only check of whether `row` produces the exact same group key and aggregate
+    /// inputs/contributions already recorded in `prev` (without mutating `self.groups`).
+    fn preview_matches_seen(&self, row: &dyn RowAccessor, prev: &SeenSpanRecord) -> bool {
+        if !row.matches_mv_scope(&self.def) {
+            return prev.group_key.is_empty() && prev.contribs.is_empty();
+        }
+        if let Some(ref filter) = self.def.where_filter
+            && !filter.eval(row)
+        {
+            return prev.group_key.is_empty() && prev.contribs.is_empty();
+        }
+        let mut canon_parts = Vec::with_capacity(self.def.group_by_keys.len());
+        for gk in &self.def.group_by_keys {
+            canon_parts.push(extract_group_key(gk, row).to_canonical_string());
+        }
+        let canon_key = canon_parts.join("\x1f");
+        if canon_key != prev.group_key || self.def.aggregates.len() != prev.contribs.len() {
+            return false;
+        }
+        for (spec, prev_c) in self.def.aggregates.iter().zip(prev.contribs.iter()) {
+            let cur_c = if let Some(ref cond) = spec.condition
+                && !cond.eval(row)
+            {
+                None
+            } else {
+                preview_aggregate_contrib(spec, row)
+            };
+            let is_non_retractable = !matches!(
+                spec.func,
+                MvAggregateFunc::Count | MvAggregateFunc::Sum | MvAggregateFunc::Avg
+            );
+            // Pre-upgrade records (`!prev.has_full_contribs`) did not store fingerprints for
+            // non-retractable aggregates (`Min`/`Max`/`Uniq`/`Quantile`/`ArgMin`/`ArgMax`), so
+            // `preview_matches_seen` cannot prove those inputs are unchanged on its own: fail
+            // closed here (identical retries of stored pre-upgrade spans are already filtered by
+            // `spans_logically_equal` in `TrajectDb` before feeding MVs).
+            if !prev.has_full_contribs && is_non_retractable {
+                return false;
+            }
+            let same = match (cur_c, *prev_c) {
+                (Some(a), Some(b)) => (a == 0.0 && b == 0.0) || a.to_bits() == b.to_bits(),
+                (None, None) => true,
+                _ => false,
+            };
+            if !same {
+                return false;
+            }
+        }
         true
     }
 
@@ -5209,6 +5305,16 @@ impl MaterializedViewCatalog {
         if_not_exists: bool,
         raft_step: Option<(u32, u64, u32)>,
     ) -> Result<bool> {
+        self.create_mv_with_coverage_at_step(def, if_not_exists, raft_step, true)
+    }
+
+    pub(crate) fn create_mv_with_coverage_at_step(
+        &self,
+        def: MaterializedViewDef,
+        if_not_exists: bool,
+        raft_step: Option<(u32, u64, u32)>,
+        initial_coverage_valid: bool,
+    ) -> Result<bool> {
         Self::validate_definition(&def)?;
         let _io = self.io_lock.lock().map_err(|e| DbError::LockPoisoned(e.to_string()))?;
         let _scores = self.score_io.lock().map_err(|e| DbError::LockPoisoned(e.to_string()))?;
@@ -5240,6 +5346,9 @@ impl MaterializedViewCatalog {
         drop(guard);
         let is_spans_mv = def.source_table == MvSourceTable::Spans;
         let mut loaded = LoadedMv::new(def);
+        if is_spans_mv {
+            loaded.coverage_valid = initial_coverage_valid;
+        }
         if let Some((sid, ridx, step)) = raft_step {
             loaded.record_raft_step(sid, ridx, step);
         }
@@ -5251,7 +5360,12 @@ impl MaterializedViewCatalog {
         guard.insert(loaded);
         self.update_source_counts(&guard);
         if is_spans_mv {
-            self.span_coverage_valid.store(true, AtomicOrdering::Release);
+            let span_cov = guard
+                .views
+                .values()
+                .any(|mv| mv.def.source_table == MvSourceTable::Spans && mv.coverage_valid);
+            self.span_coverage_valid
+                .store(span_cov, AtomicOrdering::Release);
         }
         Ok(true)
     }
@@ -6138,9 +6252,179 @@ impl MaterializedViewCatalog {
         Ok(())
     }
 
+    /// Return indices in `spans` for which every matching loaded `Spans` MV already holds a live
+    /// `SeenSpanRecord` at the exact same `span.lww_version()`. Conservative: returns false for a
+    /// span if any matching MV uses `ARRAY JOIN` expansion, has a corrupt state, or encounters a
+    /// seen-SST read error.
+    pub(crate) fn spans_with_live_seen_in_all_mvs(
+        &self,
+        spans: &[Span],
+        kr: Option<&KeyRing>,
+    ) -> HashSet<usize> {
+        let mut eligible: HashSet<usize> = spans
+            .iter()
+            .enumerate()
+            .filter_map(|(i, sp)| {
+                ((sp.trace_id != TraceId::ZERO || sp.span_id != SpanId::ZERO)
+                    && !sp.is_lww_deleted())
+                    .then_some(i)
+            })
+            .collect();
+        if eligible.is_empty() {
+            return eligible;
+        }
+        let span_mv_names: Vec<String> = {
+            let Ok(guard) = self.mvs.read() else {
+                return HashSet::new();
+            };
+            guard
+                .views
+                .iter()
+                .filter(|(_, mv)| mv.def.source_table == MvSourceTable::Spans)
+                .map(|(name, _)| name.clone())
+                .collect()
+        };
+        if span_mv_names.is_empty() {
+            return HashSet::new();
+        }
+        let raw_keys: Vec<Option<Vec<u8>>> = spans
+            .iter()
+            .map(|sp| {
+                (sp.trace_id != TraceId::ZERO || sp.span_id != SpanId::ZERO)
+                    .then(|| encode_span_lww_key(sp))
+            })
+            .collect();
+        for name in &span_mv_names {
+            let (to_check, lookup, has_array_join, corrupt) = {
+                let Ok(guard) = self.mvs.read() else {
+                    return HashSet::new();
+                };
+                let Some(mv) = guard.views.get(name) else {
+                    continue;
+                };
+                let mut keys_for_mv = Vec::new();
+                let mut matching_indices = Vec::new();
+                for &idx in &eligible {
+                    if mv.def.span_matches_live_scope(&spans[idx]) {
+                        matching_indices.push(idx);
+                        if let Some(ref k) = raw_keys[idx] {
+                            keys_for_mv.push(k.clone());
+                        }
+                    }
+                }
+                if matching_indices.is_empty() {
+                    continue;
+                }
+                let has_aj = !mv.def.const_array_joins.is_empty();
+                let corrupt = mv.state_corrupt;
+                let lookup = if has_aj || corrupt {
+                    None
+                } else {
+                    Some(mv.seen_store.lookup_keys(&keys_for_mv))
+                };
+                (matching_indices, lookup, has_aj, corrupt)
+            };
+            if has_array_join || corrupt {
+                for idx in to_check {
+                    eligible.remove(&idx);
+                }
+                if eligible.is_empty() {
+                    return eligible;
+                }
+                continue;
+            }
+            let Ok(prefetched) = lookup.expect("lookup constructed").read(kr) else {
+                for idx in to_check {
+                    eligible.remove(&idx);
+                }
+                if eligible.is_empty() {
+                    return eligible;
+                }
+                continue;
+            };
+            let Ok(guard) = self.mvs.read() else {
+                return HashSet::new();
+            };
+            let Some(mv) = guard.views.get(name) else {
+                continue;
+            };
+            for idx in to_check {
+                let Some(ref k) = raw_keys[idx] else {
+                    eligible.remove(&idx);
+                    continue;
+                };
+                let in_ver = spans[idx].lww_version();
+                let seen_ok = mv
+                    .seen_store
+                    .mem
+                    .get(k)
+                    .or_else(|| prefetched.get(k))
+                    .is_some_and(|rec| !rec.is_deleted && rec.version == in_ver);
+                if !seen_ok {
+                    eligible.remove(&idx);
+                }
+            }
+            if eligible.is_empty() {
+                return eligible;
+            }
+        }
+        eligible
+    }
+
     /// Sub-millisecond pre-aggregated read of an MV by its MV name or `TO <target_table>` name.
     pub fn query_mv_rows(&self, mv_or_target_name: &str) -> Result<Vec<MvRow>> {
         self.query_mv_rows_scoped(mv_or_target_name, None, true)
+    }
+
+    /// Test helper: downgrade in-memory `SeenSpanRecord`s for `mv_name` to pre-upgrade format
+    /// (`has_full_contribs = false` and `None` in every non-retractable aggregate slot) and
+    /// checkpoint the downgraded SST to disk so restart/upgrade paths can be exercised end-to-end.
+    #[cfg(test)]
+    pub(crate) fn downgrade_seen_records_to_pre_upgrade(&self, mv_name: &str) -> Result<usize> {
+        let count = {
+            let mut guard = self
+                .mvs
+                .write()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            let mv = guard
+                .views
+                .get_mut(mv_name)
+                .ok_or_else(|| DbError::NotFound(format!("materialized view '{mv_name}' not found")))?;
+            let non_retractable: Vec<bool> = mv
+                .def
+                .aggregates
+                .iter()
+                .map(|a| {
+                    !matches!(
+                        a.func,
+                        MvAggregateFunc::Count | MvAggregateFunc::Sum | MvAggregateFunc::Avg
+                    )
+                })
+                .collect();
+            let mut n = 0usize;
+            for rec in mv.seen_store.mem.values_mut() {
+                rec.has_full_contribs = false;
+                for (slot, &is_nr) in rec.contribs.iter_mut().zip(non_retractable.iter()) {
+                    if is_nr {
+                        *slot = None;
+                    }
+                }
+                n += 1;
+            }
+            n
+        };
+        self.checkpoint_one(mv_name, None)?;
+        Ok(count)
+    }
+
+    /// Test helper: inspect whether `mv_name` currently has `has_retraction` set.
+    #[cfg(test)]
+    pub(crate) fn mv_has_retraction(&self, mv_name: &str) -> bool {
+        self.mvs
+            .read()
+            .ok()
+            .and_then(|g| g.views.get(mv_name).map(|v| v.has_retraction))
+            .unwrap_or(false)
     }
 
     /// Tenant-RLS-aware pre-aggregated read of an MV (P0 #6 / P0 #7):
@@ -7806,8 +8090,92 @@ fn extract_group_key(gk: &MvGroupKey, row: &dyn RowAccessor) -> JsonValue {
     }
 }
 
-/// Update one aggregate state and return its reversible numeric contribution
-/// (`Some(1.0)` for Count, `Some(n)` for Sum/Avg) for LWW retraction tracking.
+/// Deterministic 52-bit exact finite `f64` fingerprint (`>= 2.0`) stored in `SeenSpanRecord.contribs`
+/// for non-retractable aggregates (`Min`/`Max`/`Uniq`/`ArgMin`/`ArgMax`) so identical equal-version
+/// retries are detected as strict no-ops without changing the `SeenSpanRecord` wire layout.
+fn blake3_fingerprint_f64(bytes: &[u8]) -> f64 {
+    let digest = crate::crypto::blake3::hash(bytes);
+    let raw = u64::from_le_bytes(digest[..8].try_into().unwrap());
+    ((raw >> 12) + 2) as f64
+}
+
+fn encode_scalar_for_fingerprint(scalar: &AggregateScalar, out: &mut Vec<u8>) {
+    match scalar {
+        AggregateScalar::Int(i) => {
+            out.push(1);
+            out.extend_from_slice(&i.to_le_bytes());
+        }
+        AggregateScalar::Float(f) => {
+            out.push(2);
+            let bits = if *f == 0.0 {
+                0.0f64.to_bits()
+            } else {
+                f.to_bits()
+            };
+            out.extend_from_slice(&bits.to_le_bytes());
+        }
+        AggregateScalar::String(s) => {
+            out.push(3);
+            out.extend_from_slice(&(s.len() as u32).to_le_bytes());
+            out.extend_from_slice(s.as_bytes());
+        }
+    }
+}
+
+fn scalar_fingerprint_f64(scalar: &AggregateScalar) -> f64 {
+    let mut buf = Vec::with_capacity(24);
+    encode_scalar_for_fingerprint(scalar, &mut buf);
+    blake3_fingerprint_f64(&buf)
+}
+
+fn arg_pair_fingerprint_f64(val: &AggregateScalar, arg: &AggregateScalar) -> f64 {
+    let mut buf = Vec::with_capacity(48);
+    encode_scalar_for_fingerprint(val, &mut buf);
+    encode_scalar_for_fingerprint(arg, &mut buf);
+    blake3_fingerprint_f64(&buf)
+}
+
+/// Pure read-only preview matching [`update_aggregate_state`]'s exact contribution / fingerprint.
+fn preview_aggregate_contrib(spec: &MvAggregateSpec, row: &dyn RowAccessor) -> Option<f64> {
+    match &spec.func {
+        MvAggregateFunc::Count => {
+            if matches!(spec.expr.trim(), "" | "*" | "1")
+                || eval_mv_expr(&spec.expr, row)
+                    .is_some_and(|v| !matches!(v, JsonValue::Null))
+            {
+                Some(1.0)
+            } else {
+                None
+            }
+        }
+        MvAggregateFunc::Sum
+        | MvAggregateFunc::Avg
+        | MvAggregateFunc::Quantile(_)
+        | MvAggregateFunc::Quantiles(_) => eval_mv_expr(&spec.expr, row).and_then(|v| v.as_f64()),
+        MvAggregateFunc::Min | MvAggregateFunc::Max => eval_mv_expr(&spec.expr, row)
+            .and_then(|v| AggregateScalar::from_json(&v))
+            .map(|s| scalar_fingerprint_f64(&s)),
+        MvAggregateFunc::Uniq => eval_mv_expr(&spec.expr, row).and_then(|v| {
+            if matches!(v, JsonValue::Null) {
+                return None;
+            }
+            let key_str = match v {
+                JsonValue::String(s) => s,
+                other => other.to_canonical_string(),
+            };
+            Some(blake3_fingerprint_f64(key_str.as_bytes()))
+        }),
+        MvAggregateFunc::ArgMax { arg_expr } | MvAggregateFunc::ArgMin { arg_expr } => {
+            let val = eval_mv_expr(&spec.expr, row).and_then(|v| AggregateScalar::from_json(&v))?;
+            let arg = eval_mv_expr(arg_expr, row).and_then(|v| AggregateScalar::from_json(&v))?;
+            Some(arg_pair_fingerprint_f64(&val, &arg))
+        }
+    }
+}
+
+/// Update one aggregate state and return its contribution (`Some(1.0)` for Count, `Some(n)` for
+/// Sum/Avg/Quantile, or a deterministic input fingerprint for Min/Max/Uniq/ArgMin/ArgMax) for
+/// LWW retraction and identical-retry detection.
 fn update_aggregate_state(
     spec: &MvAggregateSpec,
     state: &mut AggregateState,
@@ -7842,7 +8210,9 @@ fn update_aggregate_state(
             if let Some(scalar) = eval_mv_expr(&spec.expr, row)
                 .and_then(|v| AggregateScalar::from_json(&v))
             {
+                let fp = scalar_fingerprint_f64(&scalar);
                 st.add(scalar);
+                return Some(fp);
             }
             None
         }
@@ -7850,7 +8220,9 @@ fn update_aggregate_state(
             if let Some(scalar) = eval_mv_expr(&spec.expr, row)
                 .and_then(|v| AggregateScalar::from_json(&v))
             {
+                let fp = scalar_fingerprint_f64(&scalar);
                 st.add(scalar);
+                return Some(fp);
             }
             None
         }
@@ -7862,13 +8234,16 @@ fn update_aggregate_state(
                     JsonValue::String(s) => s,
                     other => other.to_canonical_string(),
                 };
+                let fp = blake3_fingerprint_f64(key_str.as_bytes());
                 st.add(&key_str);
+                return Some(fp);
             }
             None
         }
         AggregateState::Quantile(st) => {
             if let Some(n) = eval_mv_expr(&spec.expr, row).and_then(|v| v.as_f64()) {
                 st.add(n);
+                return Some(n);
             }
             None
         }
@@ -7879,7 +8254,9 @@ fn update_aggregate_state(
                 let arg = eval_mv_expr(arg_expr, row)
                     .and_then(|v| AggregateScalar::from_json(&v));
                 if let (Some(v), Some(a)) = (val, arg) {
+                    let fp = arg_pair_fingerprint_f64(&v, &a);
                     st.add(v, a);
+                    return Some(fp);
                 }
             }
             None
@@ -7891,7 +8268,9 @@ fn update_aggregate_state(
                 let arg = eval_mv_expr(arg_expr, row)
                     .and_then(|v| AggregateScalar::from_json(&v));
                 if let (Some(v), Some(a)) = (val, arg) {
+                    let fp = arg_pair_fingerprint_f64(&v, &a);
                     st.add(v, a);
+                    return Some(fp);
                 }
             }
             None
@@ -7960,6 +8339,316 @@ mod tests {
         };
         assert!(scope(true));
         assert!(!scope(false));
+    }
+
+    #[test]
+    fn equal_version_span_rewrite_retracts_and_replaces_while_identical_retry_is_noop() {
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_mv_eqver_unit_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let cat = MaterializedViewCatalog::open(&dir).unwrap();
+        let def = MaterializedViewDef::new(
+            "mv_eqver",
+            MvSourceTable::Spans,
+            None,
+            vec![MvGroupKey::Column("name".into())],
+            None,
+            vec![
+                MvAggregateSpec::new("cnt", MvAggregateFunc::Count, "*"),
+                MvAggregateSpec::new("sum_cost", MvAggregateFunc::Sum, "cost_usd"),
+            ],
+        );
+        cat.create_mv(def, false).unwrap();
+
+        let tid = TraceId::new_random();
+        let sid = SpanId::new_random();
+        let make = |name: &str, cost: f64, ver: i64, del: bool| {
+            let mut sp = Span {
+                trace_id: tid,
+                span_id: sid,
+                name: name.to_string(),
+                cost_usd: cost,
+                kind: SpanKind::Llm,
+                status: SpanStatus::Ok,
+                start_ns: 1_770_000_000_000_000_000,
+                end_ns: 1_770_000_000_001_000_000,
+                ..Span::default()
+            };
+            sp.attributes.insert("_version".into(), JsonValue::Int(ver));
+            if del {
+                sp.attributes.insert("is_deleted".into(), JsonValue::Int(1));
+            }
+            sp
+        };
+
+        assert_eq!(cat.on_spans_ingested(&[make("c_first", 10.0, 7, false)]).unwrap(), 1);
+        // Exact identical retry at equal version -> 0 updates, no retraction flag.
+        assert_eq!(cat.on_spans_ingested(&[make("c_first", 10.0, 7, false)]).unwrap(), 0);
+        // Equal-version rewrite changing group and sum -> retracts c_first, applies c_second.
+        assert_eq!(cat.on_spans_ingested(&[make("c_second", 25.0, 7, false)]).unwrap(), 1);
+        let rows = cat.query_mv_rows("mv_eqver").unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].group_keys["name"].as_str(), Some("c_second"));
+        assert_eq!(rows[0].values["cnt"].as_u64(), Some(1));
+        assert!((rows[0].values["sum_cost"].as_f64().unwrap() - 25.0).abs() < 1e-9);
+
+        // Equal-version tombstone beats live row; equal-version live after tombstone is ignored.
+        assert_eq!(cat.on_spans_ingested(&[make("c_tomb", 0.0, 7, true)]).unwrap(), 1);
+        assert!(cat.query_mv_rows("mv_eqver").unwrap().is_empty());
+        assert_eq!(cat.on_spans_ingested(&[make("c_ghost", 99.0, 7, false)]).unwrap(), 0);
+        assert!(cat.query_mv_rows("mv_eqver").unwrap().is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn identical_retry_preserves_non_retractable_mvs_and_global_mv_retraction_follows_apply_level() {
+        use crate::cluster::apply_level::{
+            ApplyLevelScope, LEVEL_EQUAL_VERSION_SPAN_REPLACE, LEVEL_GLOBAL_MV_RETRACTION,
+        };
+
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_mv_nonretract_global_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let cat = MaterializedViewCatalog::open(&dir).unwrap();
+
+        // 1. Non-retractable MV (quantile / min / max / uniq / argMax / argMin):
+        //    identical retries at equal version MUST be strict no-ops (zero double-counting,
+        //    `has_retraction == false`).
+        cat.create_mv(
+            MaterializedViewDef::new(
+                "mv_nonretract",
+                MvSourceTable::Spans,
+                None,
+                vec![MvGroupKey::Column("model".into())],
+                None,
+                vec![
+                    MvAggregateSpec::new("cnt", MvAggregateFunc::Count, "*"),
+                    MvAggregateSpec::new("sum_cost", MvAggregateFunc::Sum, "cost_usd"),
+                    MvAggregateSpec::new("min_cost", MvAggregateFunc::Min, "cost_usd"),
+                    MvAggregateSpec::new("max_cost", MvAggregateFunc::Max, "cost_usd"),
+                    MvAggregateSpec::new("uniq_u", MvAggregateFunc::Uniq, "user_id"),
+                    MvAggregateSpec::new("p50_cost", MvAggregateFunc::Quantile(0.5), "cost_usd"),
+                    MvAggregateSpec::new(
+                        "top_name",
+                        MvAggregateFunc::ArgMax {
+                            arg_expr: "cost_usd".into(),
+                        },
+                        "name",
+                    ),
+                ],
+            ),
+            false,
+        )
+        .unwrap();
+
+        let tid = TraceId::new_random();
+        let s1_id = SpanId::new_random();
+        let s2_id = SpanId::new_random();
+        let s3_id = SpanId::new_random();
+        let make = |sid: SpanId, name: &str, user: &str, cost: f64, ver: i64| {
+            let mut sp = Span {
+                trace_id: tid,
+                span_id: sid,
+                model: "gpt-4o".into(),
+                name: name.into(),
+                user_id: user.into(),
+                cost_usd: cost,
+                kind: SpanKind::Llm,
+                status: SpanStatus::Ok,
+                start_ns: 1_770_000_000_000_000_000,
+                end_ns: 1_770_000_000_001_000_000,
+                ..Span::default()
+            };
+            sp.attributes.insert("_version".into(), JsonValue::Int(ver));
+            sp
+        };
+
+        let sp1 = make(s1_id, "low", "u1", 10.0, 7);
+        let sp2 = make(s2_id, "mid", "u2", 100.0, 7);
+        let sp3 = make(s3_id, "high", "u3", 200.0, 7);
+        assert_eq!(cat.on_spans_ingested(&[sp1.clone(), sp2, sp3]).unwrap(), 3);
+
+        // Retry `sp1` five times identically: if DDSketch double-counted it, p50 would collapse
+        // from ~100.0 down to ~10.0 and `has_retraction` would flip true.
+        for _ in 0..5 {
+            assert_eq!(cat.on_spans_ingested(std::slice::from_ref(&sp1)).unwrap(), 0);
+        }
+        {
+            let guard = cat.mvs.read().unwrap();
+            assert!(
+                !guard.views["mv_nonretract"].has_retraction,
+                "identical retry on non-retractable MV must not set has_retraction"
+            );
+        }
+        let rows = cat.query_mv_rows("mv_nonretract").unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].values["cnt"].as_u64(), Some(3));
+        assert!((rows[0].values["sum_cost"].as_f64().unwrap() - 310.0).abs() < 1e-9);
+        assert!((rows[0].values["min_cost"].as_f64().unwrap() - 10.0).abs() < 1e-9);
+        assert!((rows[0].values["max_cost"].as_f64().unwrap() - 200.0).abs() < 1e-9);
+        assert_eq!(rows[0].values["uniq_u"].as_u64(), Some(3));
+        let p50 = rows[0].values["p50_cost"].as_f64().unwrap();
+        assert!(
+            p50 > 80.0 && p50 < 120.0,
+            "identical retries must not double-count quantile sketch (got p50={p50})"
+        );
+        assert_eq!(rows[0].values["top_name"].as_str(), Some("high"));
+
+        // A genuinely changed equal-version write DOES update and retract.
+        assert_eq!(
+            cat.on_spans_ingested(&[make(s1_id, "low_upd", "u4", 50.0, 7)])
+                .unwrap(),
+            1
+        );
+        let rows = cat.query_mv_rows("mv_nonretract").unwrap();
+        assert_eq!(rows[0].values["cnt"].as_u64(), Some(3));
+        assert!((rows[0].values["sum_cost"].as_f64().unwrap() - 350.0).abs() < 1e-9);
+
+        // 2. Global (no GROUP BY) MV retraction follows `LEVEL_GLOBAL_MV_RETRACTION`:
+        cat.create_mv(
+            MaterializedViewDef::new(
+                "mv_global",
+                MvSourceTable::Spans,
+                None,
+                Vec::new(),
+                None,
+                vec![
+                    MvAggregateSpec::new("cnt", MvAggregateFunc::Count, "*"),
+                    MvAggregateSpec::new("sum_cost", MvAggregateFunc::Sum, "cost_usd"),
+                ],
+            ),
+            false,
+        )
+        .unwrap();
+        let g_sid = SpanId::new_random();
+        assert_eq!(
+            cat.on_spans_ingested(&[make(g_sid, "g1", "u1", 10.0, 1)])
+                .unwrap(),
+            2
+        );
+        // Below `LEVEL_GLOBAL_MV_RETRACTION`: preserves level-1 early return on empty group_key.
+        {
+            let _lvl = ApplyLevelScope::enter(LEVEL_GLOBAL_MV_RETRACTION - 1);
+            assert_eq!(
+                cat.on_spans_ingested(&[make(g_sid, "g2", "u1", 20.0, 2)])
+                    .unwrap(),
+                2
+            );
+        }
+        let g_rows = cat.query_mv_rows("mv_global").unwrap();
+        assert_eq!(g_rows[0].values["cnt"].as_u64(), Some(2));
+        assert!((g_rows[0].values["sum_cost"].as_f64().unwrap() - 30.0).abs() < 1e-9);
+
+        // At `LEVEL_GLOBAL_MV_RETRACTION` / `LEVEL_EQUAL_VERSION_SPAN_REPLACE`: retracts cleanly.
+        {
+            let _lvl =
+                ApplyLevelScope::enter(LEVEL_GLOBAL_MV_RETRACTION.max(LEVEL_EQUAL_VERSION_SPAN_REPLACE));
+            assert_eq!(
+                cat.on_spans_ingested(&[make(g_sid, "g2_eq", "u1", 40.0, 2)])
+                    .unwrap(),
+                2
+            );
+        }
+        let g_rows = cat.query_mv_rows("mv_global").unwrap();
+        assert_eq!(g_rows[0].values["cnt"].as_u64(), Some(2));
+        assert!((g_rows[0].values["sum_cost"].as_f64().unwrap() - 50.0).abs() < 1e-9);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pre_upgrade_dev_mv_nonretractable_change_fails_closed_after_restart() {
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_mv_preupgrade_change_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let tid = TraceId::new_random();
+        let s1_id = SpanId::new_random();
+        let make = |sid: SpanId, user: &str, cost: f64| {
+            let mut sp = Span {
+                trace_id: tid,
+                span_id: sid,
+                model: "gpt-4o".into(),
+                user_id: user.into(),
+                cost_usd: cost,
+                kind: SpanKind::Llm,
+                status: SpanStatus::Ok,
+                start_ns: 1_770_000_000_000_000_000,
+                end_ns: 1_770_000_000_001_000_000,
+                ..Span::default()
+            };
+            sp.attributes.insert("_version".into(), JsonValue::Int(7));
+            sp
+        };
+        let sp1 = make(s1_id, "u1", 10.0);
+
+        {
+            let cat = MaterializedViewCatalog::open(&dir).unwrap();
+            // MV with ONLY non-retractable aggregates (no Sum/Avg): if a legacy record's `None`
+            // slot were treated as unconditionally equal, a real equal-version change to `cost_usd`
+            // or `user_id` would be silently hidden!
+            cat.create_mv(
+                MaterializedViewDef::new(
+                    "mv_preupgrade",
+                    MvSourceTable::Spans,
+                    None,
+                    vec![MvGroupKey::Column("model".into())],
+                    None,
+                    vec![
+                        MvAggregateSpec::new("cnt", MvAggregateFunc::Count, "*"),
+                        MvAggregateSpec::new("min_cost", MvAggregateFunc::Min, "cost_usd"),
+                        MvAggregateSpec::new("max_cost", MvAggregateFunc::Max, "cost_usd"),
+                        MvAggregateSpec::new("uniq_u", MvAggregateFunc::Uniq, "user_id"),
+                    ],
+                ),
+                false,
+            )
+            .unwrap();
+            assert_eq!(cat.on_spans_ingested(&[sp1]).unwrap(), 1);
+
+            // Simulate pre-upgrade on-disk `SeenSpanRecord` format: flags bit 1 = 0
+            // (`has_full_contribs = false`) and `None` in every non-retractable contrib slot,
+            // then checkpoint to SST on disk.
+            {
+                let mut guard = cat.mvs.write().unwrap();
+                let mv = guard.views.get_mut("mv_preupgrade").unwrap();
+                for rec in mv.seen_store.mem.values_mut() {
+                    rec.has_full_contribs = false;
+                    for slot in rec.contribs.iter_mut().skip(1) {
+                        *slot = None;
+                    }
+                }
+            }
+            cat.checkpoint_one("mv_preupgrade", None).unwrap();
+        }
+
+        // Reopen after upgrade and apply a genuinely CHANGED equal-version write (cost_usd: 10 ->
+        // 50, user_id: u1 -> u2): must NOT be hidden as a no-op; must set `has_retraction = true`
+        // (disqualifying stale min/max/uniq from transparent rewrite) and update max_cost.
+        let reopened = MaterializedViewCatalog::open(&dir).unwrap();
+        assert_eq!(
+            reopened
+                .on_spans_ingested(&[make(s1_id, "u2", 50.0)])
+                .unwrap(),
+            1,
+            "changed equal-version write on pre-upgrade non-retractable MV must not be skipped"
+        );
+        {
+            let guard = reopened.mvs.read().unwrap();
+            assert!(
+                guard.views["mv_preupgrade"].has_retraction,
+                "changed equal-version write on pre-upgrade non-retractable MV must set has_retraction"
+            );
+        }
+        let rows = reopened.query_mv_rows("mv_preupgrade").unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].values["cnt"].as_u64(), Some(1));
+        assert!((rows[0].values["max_cost"].as_f64().unwrap() - 50.0).abs() < 1e-9);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

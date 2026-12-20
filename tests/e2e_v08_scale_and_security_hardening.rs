@@ -1160,14 +1160,25 @@ fn test_6_ingest_spans_lww_and_dedup_versions_and_tombstones() {
         assert_eq!(qr.rows[0][0].as_str(), Some("s1_new"));
         assert_eq!(qr.rows[1][0].as_str(), Some("s2_peerdb_new"));
 
-        // 2. Identical replay (v2) & stale update (v1) -> 0 applied!
+        // 2a. Strictly stale update (v1 < v2) -> 0 applied, existing v2 row intact.
         let stale_applied = db
+            .ingest_spans_lww(vec![make_ver_span(t1, s1, "s1_stale", "_version", 1, None)])
+            .unwrap();
+        assert_eq!(stale_applied, 0);
+
+        // 2b. Equal-version live rewrite (v2 == v2) beats earlier live row (later-write-wins via
+        // `lww_winner_replaces`), while stale v1 in the same batch is dropped -> 1 applied.
+        let eq_ver_applied = db
             .ingest_spans_lww(vec![
                 make_ver_span(t1, s1, "s1_replay", "_version", 2, None),
                 make_ver_span(t1, s1, "s1_stale", "_version", 1, None),
             ])
             .unwrap();
-        assert_eq!(stale_applied, 0);
+        assert_eq!(eq_ver_applied, 1);
+        let qr_eq = db
+            .query("SELECT name FROM spans WHERE name = 's1_replay'")
+            .unwrap();
+        assert_eq!(qr_eq.rows.len(), 1);
 
         // 3. Memtable live update via `ingest_spans_dedup` (v3 beats v2 in memtable!)
         let upd_ids = db

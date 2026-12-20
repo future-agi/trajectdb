@@ -107,9 +107,20 @@ impl TrajectDb {
                     rec.tier = tier;
                 }
             }
+            let had_unreconciled_lww = db.lww_read_dedup_needed.load(Ordering::Acquire);
             clear_lww_dedup_if_fully_reconciled(&db, report.fully_reconciled && full_still_valid);
+            let cleared_unreconciled_lww =
+                had_unreconciled_lww && !db.lww_read_dedup_needed.load(Ordering::Acquire);
             db.data_generation.fetch_add(1, Ordering::Release);
             db.tier_manager.save()?;
+            drop(db);
+            drop(_gate);
+            // If compaction reconciled unreconciled LWW rows (from direct `ingest_spans`, WAL
+            // shipping, PITR, or crash replay), a count-only MV coverage check can no longer prove
+            // value equality against the compacted base rows.
+            if cleared_unreconciled_lww && self.mv_catalog.has_spans_mvs() {
+                self.mv_catalog.invalidate_span_coverage();
+            }
             return Ok(report.compacted);
         }
         Err(DbError::Storage(
