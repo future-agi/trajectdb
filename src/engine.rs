@@ -24300,6 +24300,30 @@ impl TrajectDb {
         )
     }
 
+    pub(crate) fn query_in_clickhouse_database_cancellable(
+        &self,
+        sql: &str,
+        role: Option<&str>,
+        session_id: &str,
+        database: Option<&str>,
+        cancel: Arc<AtomicBool>,
+    ) -> Result<QueryResult> {
+        let _restore = ThreadRoleRestoreGuard::save(self.instance_id);
+        let normalized = role.map(|r| r.to_ascii_lowercase());
+        self.query_inner_with_cancel_and_context_dialect(
+            sql,
+            normalized.as_deref(),
+            session_id,
+            Some(cancel),
+            false,
+            true,
+            database,
+            None,
+            false,
+            crate::query::lexer::SqlDialect::ClickHouse,
+        )
+    }
+
     /// Execute a SQL/ATQL query with an external cooperative cancellation flag (used by PGwire
     /// `CancelRequest` and HTTP disconnect cancellation) enforcing live deadline & memory budgets!
     pub fn query_with_cancel(

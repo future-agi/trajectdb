@@ -2686,6 +2686,19 @@ impl ClickHouseTcpHandler for OidcAwareClickHouseHandler {
         self.inner.execute_query_in_database(sql, principal, session_id, database)
     }
 
+    fn execute_query_in_database_cancellable(
+        &self,
+        sql: &str,
+        principal: &AuthenticatedPrincipal,
+        session_id: &str,
+        database: &str,
+        cancel: Arc<AtomicBool>,
+    ) -> Result<QueryResult> {
+        self.inner.execute_query_in_database_cancellable(
+            sql, principal, session_id, database, cancel,
+        )
+    }
+
     fn column_types_hint(&self, res: &QueryResult, sql_hint: Option<&str>) -> Vec<String> {
         self.inner.column_types_hint(res, sql_hint)
     }

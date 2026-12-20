@@ -14,6 +14,7 @@ Most [REST failures](https://github.com/future-agi/trajectdb/blob/main/src/serve
 | 409 | A matching idempotency reservation can be pending | Wait and retry the same request and key on the same node. |
 | 413 | A [size limit](../interfaces/http-rest-api.md#limits) was exceeded | Reduce the batch size. |
 | 429, 503 | Throttling, busy query workers, draining or unavailable service | Back off and reduce concurrency. A persistent failure needs operator attention. |
+| 499 | Cancelled query (client disconnect or `KILL QUERY`) | Confirm the caller still needs the result before resubmitting. |
 | 500 | Internal failure | Inspect the message and server logs before retrying. |
 | 502 | Upstream error | Retry transient upstream failures after checking the operation. |
 

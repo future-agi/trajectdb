@@ -12362,7 +12362,7 @@ impl CoordinatorClickHouseHandler {
         database: &str,
     ) -> Result<crate::query::executor::QueryResult> {
         if cancelled.load(Ordering::Acquire) {
-            return Err(DbError::QueryExec("Query was cancelled".into()));
+            return Err(DbError::QueryCancelled("Query was cancelled".into()));
         }
         let _operation = self.state.admit_operation()?;
         let (synthetic_req, fwd_hdrs) =
@@ -12435,7 +12435,7 @@ impl CoordinatorClickHouseHandler {
             Err((status, msg)) => Err(match status {
                 401 | 403 => DbError::PermissionDenied(msg),
                 404 => DbError::NotFound(msg),
-                499 => DbError::QueryExec(msg),
+                499 => DbError::QueryCancelled(msg),
                 _ => DbError::InvalidArgument(msg),
             }),
         }
@@ -12757,6 +12757,20 @@ impl crate::server::clickhouse_tcp::ClickHouseTcpHandler for CoordinatorClickHou
         database: &str,
     ) -> Result<crate::query::executor::QueryResult> {
         self.execute_in_database(sql, principal, self.cancel_flag.as_ref(), database)
+    }
+
+    fn execute_query_in_database_cancellable(
+        &self,
+        sql: &str,
+        principal: &crate::engine::AuthenticatedPrincipal,
+        _session_id: &str,
+        database: &str,
+        cancel: Arc<AtomicBool>,
+    ) -> Result<crate::query::executor::QueryResult> {
+        if self.cancel_flag.load(Ordering::Acquire) {
+            cancel.store(true, Ordering::Release);
+        }
+        self.execute_in_database(sql, principal, cancel.as_ref(), database)
     }
 
     fn describe_insert_target(
