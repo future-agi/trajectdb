@@ -104365,9 +104365,19 @@ mod tests {
         // 7a. Copart self-antimatch (`try_execute_copart_self_antimatch_agg`):
         // Two disjoint flushed segments on `cop_ord` and `cop_fact` with String `created_at` /
         // `updated_at` in mixed ISO formats ('2026-03-08 12:00:00' > '2026-03-08T10:00:00Z' by
-        // instant, but '<' lexicographically). With name-based detection kept, copart detects
-        // `late_cols_are_temporal = true`, aborts raw-byte dict-rank compare (returns None), and
-        // end-to-end returns [["s100", 1]] instead of empty.
+        // instant, but '<' lexicographically). With name-based detection kept, copart sets
+        // `late_cols_are_temporal = true`, so `build_dict_rank_pair` aborts raw-byte dict-rank
+        // compare on mixed ISO formats and `vj_cmp_streaming_cols` compares chronologically,
+        // returning [["s100", 1]] instead of empty.
+        assert!(
+            build_dict_rank_pair(
+                &[b"2026-03-08 12:00:00", b"2026-03-08 09:00:00"],
+                &[b"2026-03-08T10:00:00Z"],
+                true,
+            )
+            .is_none(),
+            "build_dict_rank_pair must abort byte-rank path on mixed ISO temporal formats"
+        );
         db.query("CREATE TABLE dim_s (s_key Int64, s_name String) ENGINE=MergeTree ORDER BY s_key")
             .unwrap();
         db.query("INSERT INTO dim_s VALUES (100, 's100'), (200, 's200')")
@@ -104413,23 +104423,25 @@ mod tests {
         else {
             panic!("expected Select");
         };
-        assert!(
-            try_execute_copart_self_antimatch_agg(
-                &db,
-                &copart_stmt,
-                &empty_ctes,
-                None,
-                &admin,
-                Instant::now(),
-            )
-            .unwrap()
-            .is_none(),
-            "copart must detect String created_at/updated_at as temporal and abort byte-rank path"
-        );
+        let expected_copart = vec![vec![JsonValue::String("s100".into()), JsonValue::Int(1)]];
+        if let Some(fast_res) = try_execute_copart_self_antimatch_agg(
+            &db,
+            &copart_stmt,
+            &empty_ctes,
+            None,
+            &admin,
+            Instant::now(),
+        )
+        .unwrap()
+        {
+            assert_eq!(
+                fast_res.rows, expected_copart,
+                "copart fast path on String created_at > updated_at must compare chronologically"
+            );
+        }
         let copart_rows = db.query(copart_sql).unwrap().rows;
         assert_eq!(
-            copart_rows,
-            vec![vec![JsonValue::String("s100".into()), JsonValue::Int(1)]],
+            copart_rows, expected_copart,
             "copart query on String created_at > updated_at must return s100 chronologically"
         );
 
