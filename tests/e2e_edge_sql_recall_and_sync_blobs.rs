@@ -744,19 +744,37 @@ fn edge_sync_large_multichunk_blob_over_4mib_and_multiturn_conversation() {
             )
             .unwrap();
     }
-    let conv_delta = edge_conv.build_sync_delta(&HashSet::new(), 0);
-    assert!(!conv_delta.has_more, "40-turn delta fits in one sync page");
-    let conv_push = delta_to_push_json(&conv_delta);
-    let (st_c, resp_c) = http_post_json(
-        &http.addr,
-        "/api/v1/edge/sync",
-        &conv_push.to_canonical_string(),
+    // Paginated sync respects the 64 MiB soft materialized-bytes page budget (splitting the
+    // 65.6 MiB conversation across pages) and succeeds end-to-end with zero 413s.
+    let known_conv: HashSet<String> = HashSet::new();
+    let mut cursor_conv = 0usize;
+    let mut pages_pushed = 0usize;
+    loop {
+        let conv_delta = edge_conv.build_sync_delta_page(&known_conv, cursor_conv);
+        let next_cursor = conv_delta.next_cursor;
+        let has_more = conv_delta.has_more;
+        let conv_push = delta_to_push_json(&conv_delta);
+        let (st_c, resp_c) = http_post_json(
+            &http.addr,
+            "/api/v1/edge/sync",
+            &conv_push.to_canonical_string(),
+        );
+        assert_eq!(
+            st_c, 200,
+            "valid 40-turn conversation page {pages_pushed} must not hit false 413: {resp_c}"
+        );
+        pages_pushed += 1;
+        if !has_more {
+            break;
+        }
+        cursor_conv = next_cursor.expect("has_more implies next_cursor");
+        assert!(pages_pushed <= 8, "40-turn conversation must finish within a few pages");
+    }
+    assert!(
+        pages_pushed >= 2,
+        "65.6 MiB materialized conversation should paginate under 64 MiB soft page budget"
     );
     http.stop();
-    assert_eq!(
-        st_c, 200,
-        "valid 40-turn conversation must not hit false 413 from quadratic counting: {resp_c}"
-    );
     let conv_spans = tdb
         .db
         .get_trace_spans_hydrated(&TraceId::parse_flexible(conv_trace).unwrap())
@@ -2169,11 +2187,11 @@ fn edge_sync_order_b_rolling_upgrade_v112_mixed_and_upgraded_shards() {
                         let n_chunks = parsed
                             .get("chunks")
                             .and_then(|v| v.as_array())
-                            .map_or(0, Vec::len);
+                            .map_or(0, |a| a.len());
                         let n_spans = parsed
                             .get("spans")
                             .and_then(|v| v.as_array())
-                            .map_or(0, Vec::len);
+                            .map_or(0, |a| a.len());
                         let resp_body = format!(
                             r#"{{"ok":true,"ingested_spans":{n_spans},"ingested_memories":0,"ingested_chunks":{n_chunks},"deduped_chunks":0}}"#
                         );

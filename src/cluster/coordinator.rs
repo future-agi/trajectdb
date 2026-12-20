@@ -8177,7 +8177,8 @@ fn route_edge_sync_push(
     // coordinators); when resolving blobs send in causal order: chunks -> cross-shard recipe chunk
     // copies -> verified recipes -> verified Merkle nodes -> memories/spans -> rebalance copies.
     // (shard, endpoints, body, is_rebalance_copy, ignore_counts)
-    let mut jobs: Vec<(u32, Vec<String>, Vec<u8>, bool, bool)> = Vec::new();
+    type EdgeSyncShardJob = (u32, Vec<String>, Vec<u8>, bool, bool);
+    let mut jobs: Vec<EdgeSyncShardJob> = Vec::new();
     if !resolve_blobs_on_coord {
         for (sid, part) in &parts {
             let Some(eps) = endpoints_by_shard.get(sid) else {
@@ -8192,8 +8193,8 @@ fn route_edge_sync_push(
             ));
         }
     } else {
-        let mut chunk_jobs: Vec<(u32, Vec<String>, Vec<u8>, bool, bool)> = Vec::new();
-        let mut data_jobs: Vec<(u32, Vec<String>, Vec<u8>, bool, bool)> = Vec::new();
+        let mut chunk_jobs: Vec<EdgeSyncShardJob> = Vec::new();
+        let mut data_jobs: Vec<EdgeSyncShardJob> = Vec::new();
         for (sid, part) in &parts {
             let Some(eps) = endpoints_by_shard.get(sid) else {
                 return HttpResponse::error_json(500, &format!("shard {sid} left the ring"));
