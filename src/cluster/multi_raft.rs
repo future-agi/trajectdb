@@ -32159,7 +32159,7 @@ mod tests {
         ))?;
         let _ = group.trigger_election()?;
         group.apply_committed()?;
-        assert_eq!(group.apply_level(), APPLY_LEVEL_UNSTAMPED);
+        assert_eq!(group.apply_level(), crate::cluster::apply_level::APPLY_LEVEL_UNSTAMPED);
 
         let assert_refused = |err: DbError, sid: SpanId, label: &str| {
             let hex = sid.to_hex();
@@ -32376,7 +32376,7 @@ mod tests {
             ))?;
             let _ = group.trigger_election()?;
             group.apply_committed()?;
-            assert_eq!(group.apply_level(), APPLY_LEVEL_UNSTAMPED);
+            assert_eq!(group.apply_level(), crate::cluster::apply_level::APPLY_LEVEL_UNSTAMPED);
 
             for name in ["first_live_copy", "second_live_copy"] {
                 let body = format!(
