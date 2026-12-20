@@ -310,14 +310,23 @@ impl ScopedWorkerPool {
             return;
         }
 
-        // Helper threads do not share the caller's thread-locals. When a custom-table worker cap
-        // override (or a test cap) is active, carry the caller's resolved cap over to every task
-        // so nested `ct_worker_count()` calls agree with the caller. In the default configuration
-        // nothing is pinned and `f` runs unwrapped.
-        match crate::storage::custom_tables::ct_worker_cap_to_pin() {
-            None => self.dispatch_to_helpers(eff_workers, num_tasks, f),
-            Some(cap) => self.dispatch_to_helpers(eff_workers, num_tasks, |task_idx| {
+        // Helper threads do not share the caller's thread-locals. Forward only dedicated
+        // per-feature flags (and optional custom-table worker cap) so pool workers agree with
+        // the caller during replicated apply without carrying whole-context state.
+        let legacy_array_temporal = crate::query::executor::array_temporal_norm_legacy_to_pin();
+        let cap_opt = crate::storage::custom_tables::ct_worker_cap_to_pin();
+        match (cap_opt, legacy_array_temporal) {
+            (None, false) => self.dispatch_to_helpers(eff_workers, num_tasks, f),
+            (Some(cap), false) => self.dispatch_to_helpers(eff_workers, num_tasks, |task_idx| {
                 crate::storage::custom_tables::with_pinned_ct_worker_cap(cap, || f(task_idx))
+            }),
+            (None, true) => self.dispatch_to_helpers(eff_workers, num_tasks, |task_idx| {
+                crate::query::executor::with_pinned_array_temporal_norm_legacy(|| f(task_idx))
+            }),
+            (Some(cap), true) => self.dispatch_to_helpers(eff_workers, num_tasks, |task_idx| {
+                crate::storage::custom_tables::with_pinned_ct_worker_cap(cap, || {
+                    crate::query::executor::with_pinned_array_temporal_norm_legacy(|| f(task_idx))
+                })
             }),
         }
     }

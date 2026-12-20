@@ -48,7 +48,7 @@ pub use tee_attestation::{
     TDX_QUOTE_V4_SIGNED_LEN, TDX_TDATTR_DEBUG, TEE_ATTESTATION_DOMAIN,
 };
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::Path;
@@ -1186,7 +1186,339 @@ fn reject_opened_symlink(file: &File) -> Result<()> {
     Ok(())
 }
 
-/// Write query rows to CSV or JSONL file (`COPY ... TO`), strictly confined inside `allowed_dir` with `O_NOFOLLOW`.
+/// Target column kind used by `COPY ... FROM` to parse text cells strictly by column type
+/// instead of guessing types from cell text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CopyColKind {
+    Int,
+    Float,
+    Numeric,
+    Bool,
+    Text,
+    Json,
+}
+
+impl CopyColKind {
+    pub fn from_type_str(raw: &str) -> Self {
+        let mut s = raw.trim();
+        loop {
+            if let Some(inner) = strip_copy_type_wrapper(s, "NULLABLE") {
+                s = inner.trim();
+            } else if let Some(inner) = strip_copy_type_wrapper(s, "LOWCARDINALITY") {
+                s = inner.trim();
+            } else {
+                break;
+            }
+        }
+        let up = s.to_ascii_uppercase();
+        if up.ends_with("[]") {
+            return Self::Json;
+        }
+        let base = up.split('(').next().unwrap_or(&up).trim();
+        match base {
+            "INT" | "INTEGER" | "INT2" | "INT4" | "INT8" | "INT16" | "INT32" | "INT64"
+            | "INT128" | "SMALLINT" | "BIGINT" | "TINYINT" | "UINT8" | "UINT16" | "UINT32"
+            | "UINT64" | "UINT128" => Self::Int,
+            "FLOAT" | "DOUBLE" | "DOUBLE PRECISION" | "REAL" | "FLOAT4" | "FLOAT8"
+            | "FLOAT32" | "FLOAT64" => Self::Float,
+            "NUMERIC" | "DECIMAL" => Self::Numeric,
+            "BOOL" | "BOOLEAN" => Self::Bool,
+            "JSON" | "JSONB" | "DYNAMIC" | "ARRAY" | "MAP" | "TUPLE" | "OBJECT" | "VECTOR" => {
+                Self::Json
+            }
+            _ => Self::Text,
+        }
+    }
+}
+
+fn strip_copy_type_wrapper<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    let plen = prefix.len();
+    if s.len() > plen + 1
+        && s.is_char_boundary(plen)
+        && s[..plen].eq_ignore_ascii_case(prefix)
+        && s.as_bytes()[plen] == b'('
+        && s.ends_with(')')
+    {
+        Some(&s[plen + 1..s.len() - 1])
+    } else {
+        None
+    }
+}
+
+fn escape_copy_csv_str(s: &str) -> String {
+    if s.is_empty()
+        || s.contains(',')
+        || s.contains('"')
+        || s.contains('\n')
+        || s.contains('\r')
+    {
+        format!("\"{}\"", s.replace('"', "\"\""))
+    } else {
+        s.to_string()
+    }
+}
+
+fn escape_copy_csv_cell(v: &JsonValue) -> String {
+    match v {
+        JsonValue::Null => String::new(),
+        JsonValue::Bool(b) => b.to_string(),
+        JsonValue::Int(i) => i.to_string(),
+        JsonValue::Float(f) => format!("{f}"),
+        JsonValue::String(x) => escape_copy_csv_str(x),
+        other => escape_copy_csv_str(&other.to_canonical_string()),
+    }
+}
+
+fn escape_tsv_str(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '\t' => out.push_str("\\t"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn unescape_tsv_str(s: &str, line_no: usize) -> Result<String> {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            match chars.next() {
+                Some('\\') => out.push('\\'),
+                Some('t') => out.push('\t'),
+                Some('n') => out.push('\n'),
+                Some('r') => out.push('\r'),
+                Some('b') => out.push('\u{0008}'),
+                Some('f') => out.push('\u{000C}'),
+                Some('v') => out.push('\u{000B}'),
+                Some(other) => out.push(other),
+                None => {
+                    return Err(DbError::InvalidArgument(format!(
+                        "COPY TSV parse error at line {line_no}: trailing bare backslash"
+                    )));
+                }
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    Ok(out)
+}
+
+struct CsvField {
+    value: String,
+    quoted: bool,
+}
+
+/// Parse an RFC 4180 CSV document into `(1-based start line, fields)` records, preserving
+/// quoted empty strings vs unquoted NULLs and embedded newlines inside quoted fields.
+fn parse_csv_records(text: &str) -> Result<Vec<(usize, Vec<CsvField>)>> {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let mut chars = text.chars().peekable();
+    let mut line_no = 1usize;
+    let mut records = Vec::new();
+
+    while chars.peek().is_some() {
+        let rec_start_line = line_no;
+        let mut fields = Vec::new();
+        loop {
+            let field_start_line = line_no;
+            if chars.peek() == Some(&'"') {
+                chars.next();
+                let mut val = String::new();
+                let mut closed = false;
+                while let Some(c) = chars.next() {
+                    if c == '"' {
+                        if chars.peek() == Some(&'"') {
+                            chars.next();
+                            val.push('"');
+                        } else {
+                            closed = true;
+                            break;
+                        }
+                    } else {
+                        if c == '\n' {
+                            line_no += 1;
+                        }
+                        val.push(c);
+                    }
+                }
+                if !closed {
+                    return Err(DbError::InvalidArgument(format!(
+                        "COPY CSV parse error at line {field_start_line}: unterminated quoted field"
+                    )));
+                }
+                fields.push(CsvField {
+                    value: val,
+                    quoted: true,
+                });
+                match chars.peek().copied() {
+                    Some(',') => {
+                        chars.next();
+                        continue;
+                    }
+                    Some('\r') => {
+                        chars.next();
+                        if chars.peek() == Some(&'\n') {
+                            chars.next();
+                        }
+                        line_no += 1;
+                        break;
+                    }
+                    Some('\n') => {
+                        chars.next();
+                        line_no += 1;
+                        break;
+                    }
+                    None => break,
+                    Some(other) => {
+                        return Err(DbError::InvalidArgument(format!(
+                            "COPY CSV parse error at line {line_no}: unexpected character '{other}' after closing quote"
+                        )));
+                    }
+                }
+            } else {
+                let mut val = String::new();
+                let mut ended_with_comma = false;
+                while let Some(c) = chars.next() {
+                    match c {
+                        ',' => {
+                            ended_with_comma = true;
+                            break;
+                        }
+                        '\r' => {
+                            if chars.peek() == Some(&'\n') {
+                                chars.next();
+                            }
+                            line_no += 1;
+                            break;
+                        }
+                        '\n' => {
+                            line_no += 1;
+                            break;
+                        }
+                        '"' => {
+                            return Err(DbError::InvalidArgument(format!(
+                                "COPY CSV parse error at line {line_no}: unexpected quote inside unquoted field"
+                            )));
+                        }
+                        other => val.push(other),
+                    }
+                }
+                fields.push(CsvField {
+                    value: val,
+                    quoted: false,
+                });
+                if ended_with_comma {
+                    continue;
+                }
+                break;
+            }
+        }
+        records.push((rec_start_line, fields));
+    }
+
+    Ok(records)
+}
+
+fn parse_copy_cell_by_kind(
+    col: &str,
+    raw: &str,
+    is_null: bool,
+    kind: Option<CopyColKind>,
+    line_no: usize,
+) -> Result<JsonValue> {
+    if is_null {
+        return Ok(JsonValue::Null);
+    }
+    match kind {
+        Some(CopyColKind::Text) | None => Ok(JsonValue::String(raw.to_string())),
+        Some(CopyColKind::Int) => {
+            let t = raw.trim();
+            t.parse::<i64>().map(JsonValue::Int).map_err(|_| {
+                DbError::InvalidArgument(format!(
+                    "COPY parse error at line {line_no} column '{col}': invalid integer '{raw}'"
+                ))
+            })
+        }
+        Some(CopyColKind::Float) => {
+            let t = raw.trim();
+            match t.to_ascii_lowercase().as_str() {
+                "nan" => Ok(JsonValue::String("NaN".into())),
+                "inf" | "+inf" | "infinity" | "+infinity" => Ok(JsonValue::String("Infinity".into())),
+                "-inf" | "-infinity" => Ok(JsonValue::String("-Infinity".into())),
+                _ => match t.parse::<f64>() {
+                    Ok(f) if f.is_nan() => Ok(JsonValue::String("NaN".into())),
+                    Ok(f) if f == f64::INFINITY => Ok(JsonValue::String("Infinity".into())),
+                    Ok(f) if f == f64::NEG_INFINITY => Ok(JsonValue::String("-Infinity".into())),
+                    Ok(f) => Ok(JsonValue::Float(f)),
+                    Err(_) => Err(DbError::InvalidArgument(format!(
+                        "COPY parse error at line {line_no} column '{col}': invalid float '{raw}'"
+                    ))),
+                },
+            }
+        }
+        Some(CopyColKind::Numeric) => {
+            let t = raw.trim();
+            let lower = t.to_ascii_lowercase();
+            if lower == "nan" {
+                return Ok(JsonValue::String("NaN".into()));
+            }
+            if matches!(lower.as_str(), "inf" | "+inf" | "infinity" | "+infinity") {
+                return Ok(JsonValue::String("Infinity".into()));
+            }
+            if matches!(lower.as_str(), "-inf" | "-infinity") {
+                return Ok(JsonValue::String("-Infinity".into()));
+            }
+            let body = t.strip_prefix(['+', '-']).unwrap_or(t);
+            let (mantissa, exp_ok) = match body.split_once(['e', 'E']) {
+                Some((m, e)) => {
+                    let e_body = e.strip_prefix(['+', '-']).unwrap_or(e);
+                    (m, !e_body.is_empty() && e_body.bytes().all(|b| b.is_ascii_digit()))
+                }
+                None => (body, true),
+            };
+            let mant_ok = match mantissa.split_once('.') {
+                Some((int_p, frac_p)) => {
+                    (!int_p.is_empty() || !frac_p.is_empty())
+                        && int_p.bytes().all(|b| b.is_ascii_digit())
+                        && frac_p.bytes().all(|b| b.is_ascii_digit())
+                }
+                None => !mantissa.is_empty() && mantissa.bytes().all(|b| b.is_ascii_digit()),
+            };
+            if !(exp_ok && mant_ok) {
+                return Err(DbError::InvalidArgument(format!(
+                    "COPY parse error at line {line_no} column '{col}': invalid numeric '{raw}'"
+                )));
+            }
+            if !t.contains(['.', 'e', 'E'])
+                && let Ok(i) = t.parse::<i64>()
+            {
+                return Ok(JsonValue::Int(i));
+            }
+            Ok(JsonValue::String(t.to_string()))
+        }
+        Some(CopyColKind::Bool) => match raw.trim().to_ascii_lowercase().as_str() {
+            "true" | "t" | "1" | "yes" | "y" | "on" => Ok(JsonValue::Bool(true)),
+            "false" | "f" | "0" | "no" | "n" | "off" => Ok(JsonValue::Bool(false)),
+            _ => Err(DbError::InvalidArgument(format!(
+                "COPY parse error at line {line_no} column '{col}': invalid boolean '{raw}'"
+            ))),
+        },
+        Some(CopyColKind::Json) => json::parse(raw).map_err(|e| {
+            DbError::InvalidArgument(format!(
+                "COPY parse error at line {line_no} column '{col}': invalid JSON: {e}"
+            ))
+        }),
+    }
+}
+
+/// Write query rows to CSV, TSV, or JSONL file (`COPY ... TO`), strictly confined inside `allowed_dir` with `O_NOFOLLOW`.
 pub fn write_copy_file(
     path: impl AsRef<Path>,
     allowed_dir: &Path,
@@ -1206,36 +1538,44 @@ pub fn write_copy_file(
                 writeln!(f, "{}", JsonValue::Object(m).to_canonical_string())?;
             }
         }
-        "TSV" | "TABSEPARATED" => {
-            writeln!(f, "{}", columns.join("\t"))?;
+        "TSV" | "TABSEPARATED" | "TABSEPARATEDWITHNAMES" => {
+            writeln!(
+                f,
+                "{}",
+                columns
+                    .iter()
+                    .map(|c| escape_tsv_str(c))
+                    .collect::<Vec<_>>()
+                    .join("\t")
+            )?;
             for r in rows {
                 let line: Vec<String> = r
                     .iter()
                     .map(|v| match v {
                         JsonValue::Null => "\\N".into(),
-                        JsonValue::String(s) => s.replace(['\t', '\n'], " "),
+                        JsonValue::String(s) => escape_tsv_str(s),
                         JsonValue::Int(i) => i.to_string(),
                         JsonValue::Float(fl) => format!("{fl}"),
                         JsonValue::Bool(b) => b.to_string(),
-                        other => other.to_canonical_string(),
+                        other => escape_tsv_str(&other.to_canonical_string()),
                     })
                     .collect();
                 writeln!(f, "{}", line.join("\t"))?;
             }
         }
         _ => {
-            // CSV with header
+            // CSV with header; empty strings are quoted ("") so unquoted empty fields unambiguously represent NULL.
             writeln!(
                 f,
                 "{}",
                 columns
                     .iter()
-                    .map(|c| escape_csv_cell(&JsonValue::String(c.clone())))
+                    .map(|c| escape_copy_csv_str(c))
                     .collect::<Vec<_>>()
                     .join(",")
             )?;
             for r in rows {
-                let line: Vec<String> = r.iter().map(escape_csv_cell).collect();
+                let line: Vec<String> = r.iter().map(escape_copy_csv_cell).collect();
                 writeln!(f, "{}", line.join(","))?;
             }
         }
@@ -1244,52 +1584,128 @@ pub fn write_copy_file(
     Ok(rows.len())
 }
 
-/// Read rows from a CSV or JSONL file (`COPY ... FROM`), strictly confined inside `allowed_dir`.
+/// Read rows from a CSV, TSV, or JSONL file (`COPY ... FROM`), strictly confined inside `allowed_dir`.
 pub fn read_copy_file(
     path: impl AsRef<Path>,
     allowed_dir: &Path,
     format: &str,
 ) -> Result<Vec<BTreeMap<String, JsonValue>>> {
+    read_copy_file_with_schema(path, allowed_dir, format, &[])
+}
+
+/// Schema-aware `COPY ... FROM` reader: parses CSV, TSV, and JSONL according to target column
+/// types, preserves empty strings vs NULL and multiline CSV values, and rejects malformed input
+/// with the failing 1-based line number.
+pub fn read_copy_file_with_schema(
+    path: impl AsRef<Path>,
+    allowed_dir: &Path,
+    format: &str,
+    schema: &[(String, CopyColKind)],
+) -> Result<Vec<BTreeMap<String, JsonValue>>> {
     let safe_path = validate_copy_path(path.as_ref(), allowed_dir)?;
     let mut text = String::new();
     std::io::Read::read_to_string(&mut open_copy_read_nofollow(&safe_path)?, &mut text)?;
+    let schema_map: HashMap<String, (&str, CopyColKind)> = schema
+        .iter()
+        .map(|(name, kind)| (name.to_ascii_lowercase(), (name.as_str(), *kind)))
+        .collect();
     let mut out = Vec::new();
     match format.to_ascii_uppercase().as_str() {
         "JSONL" | "NDJSON" | "JSONEACHROW" => {
-            for line in text.lines() {
+            for (idx, line) in text.lines().enumerate() {
+                let line_no = idx + 1;
                 let l = line.trim();
                 if l.is_empty() {
                     continue;
                 }
-                if let JsonValue::Object(m) = json::parse(l)? {
-                    out.push(m);
+                let parsed = json::parse(l).map_err(|e| {
+                    DbError::InvalidArgument(format!(
+                        "COPY JSONL parse error at line {line_no}: {e}"
+                    ))
+                })?;
+                match parsed {
+                    JsonValue::Object(m) => out.push(m),
+                    _ => {
+                        return Err(DbError::InvalidArgument(format!(
+                            "COPY JSONL parse error at line {line_no}: expected JSON object"
+                        )));
+                    }
                 }
             }
         }
-        _ => {
-            let mut lines = text.lines().filter(|l| !l.trim().is_empty());
-            let Some(header_line) = lines.next() else {
+        "TSV" | "TABSEPARATED" | "TABSEPARATEDWITHNAMES" => {
+            let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
+            let mut lines = text.lines().enumerate();
+            let Some((_, header_line)) = lines.next() else {
                 return Ok(out);
             };
-            let headers = parse_csv_line(header_line);
-            for line in lines {
-                let vals = parse_csv_line(line);
+            let header_line = header_line.strip_suffix('\r').unwrap_or(header_line);
+            let mut headers = Vec::new();
+            for raw_h in header_line.split('\t') {
+                let h = unescape_tsv_str(raw_h, 1)?;
+                let low = h.trim().to_ascii_lowercase();
+                if let Some(&(canon, kind)) = schema_map.get(&low) {
+                    headers.push((canon.to_string(), Some(kind)));
+                } else {
+                    headers.push((h.trim().to_string(), None));
+                }
+            }
+            for (idx, raw_line) in lines {
+                let line_no = idx + 1;
+                let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+                let raw_fields: Vec<&str> = line.split('\t').collect();
+                if raw_fields.len() != headers.len() {
+                    return Err(DbError::InvalidArgument(format!(
+                        "COPY TSV parse error at line {line_no}: expected {} fields, got {}",
+                        headers.len(),
+                        raw_fields.len()
+                    )));
+                }
                 let mut m = BTreeMap::new();
-                for (h, v) in headers.iter().zip(vals.iter()) {
-                    let parsed = if v.is_empty() {
+                for ((col_name, kind), raw_field) in headers.iter().zip(raw_fields.iter()) {
+                    let val = if *raw_field == "\\N" {
                         JsonValue::Null
-                    } else if v.eq_ignore_ascii_case("true") {
-                        JsonValue::Bool(true)
-                    } else if v.eq_ignore_ascii_case("false") {
-                        JsonValue::Bool(false)
-                    } else if let Ok(i) = v.parse::<i64>() {
-                        JsonValue::Int(i)
-                    } else if let Ok(fl) = v.parse::<f64>() {
-                        JsonValue::Float(fl)
                     } else {
-                        JsonValue::String(v.clone())
+                        let unescaped = unescape_tsv_str(raw_field, line_no)?;
+                        parse_copy_cell_by_kind(col_name, &unescaped, false, *kind, line_no)?
                     };
-                    m.insert(h.trim().to_string(), parsed);
+                    m.insert(col_name.clone(), val);
+                }
+                out.push(m);
+            }
+        }
+        _ => {
+            let records = parse_csv_records(&text)?;
+            let mut rec_iter = records.into_iter();
+            let Some((_, header_fields)) = rec_iter.next() else {
+                return Ok(out);
+            };
+            let headers: Vec<(String, Option<CopyColKind>)> = header_fields
+                .into_iter()
+                .map(|f| {
+                    let trimmed = f.value.trim();
+                    let low = trimmed.to_ascii_lowercase();
+                    if let Some(&(canon, kind)) = schema_map.get(&low) {
+                        (canon.to_string(), Some(kind))
+                    } else {
+                        (trimmed.to_string(), None)
+                    }
+                })
+                .collect();
+            for (line_no, fields) in rec_iter {
+                if fields.len() != headers.len() {
+                    return Err(DbError::InvalidArgument(format!(
+                        "COPY CSV parse error at line {line_no}: expected {} fields, got {}",
+                        headers.len(),
+                        fields.len()
+                    )));
+                }
+                let mut m = BTreeMap::new();
+                for ((col_name, kind), field) in headers.iter().zip(fields.iter()) {
+                    let is_null = !field.quoted && field.value.is_empty();
+                    let val =
+                        parse_copy_cell_by_kind(col_name, &field.value, is_null, *kind, line_no)?;
+                    m.insert(col_name.clone(), val);
                 }
                 out.push(m);
             }

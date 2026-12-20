@@ -33,7 +33,10 @@ use crate::query::expr_vm::{compile_expr, VmColumnBatch, VmType, VM_BATCH_SIZE};
 use crate::query::morsel::{ParallelMorselHashJoin, UNMATCHED_ROW_SENTINEL};
 use crate::query::namespace::implicit_alias;
 use crate::query::planner::{build_select_plan, row_group_may_match, segment_may_match, PushdownHints};
-use crate::security::{read_copy_file, write_copy_file, RlsPolicy, RoleDef};
+use crate::security::{
+    read_copy_file_with_schema, validate_copy_path, write_copy_file, CopyColKind, RlsPolicy,
+    RoleDef,
+};
 use crate::storage::columnar_seg::ColumnarSegment;
 use crate::storage::custom_tables::{
     AddColumnPosition, ColumnEncryption, CtAggExpr, CtColCmpOp, CtColPred, CtIntSet, CtStrSet,
@@ -5964,6 +5967,7 @@ pub(crate) fn execute_statement_inner(
                             prepare_relational_comparisons(&mut where_clause, &tbl.columns)?;
                             let mut count = 0usize;
                             let mut next_rows = Vec::with_capacity(tbl.rows.len());
+                            let mut modified_indices = Vec::new();
                             for row in &tbl.rows {
                                 if !rls_policies.is_empty() && !row_satisfies_rls(row, &rls_policies) {
                                     next_rows.push(row.clone());
@@ -5980,7 +5984,16 @@ pub(crate) fn execute_statement_inner(
                                         if let Some(err) = ctx.take_eval_error() {
                                             return Err(err);
                                         }
-                                        next_row.insert(col.clone(), val);
+                                        let canon_col = if crate::storage::relations::relational_type_coercion_enabled() {
+                                            tbl.columns
+                                                .iter()
+                                                .find(|c| c.name.eq_ignore_ascii_case(col))
+                                                .map(|c| c.name.clone())
+                                                .unwrap_or_else(|| col.clone())
+                                        } else {
+                                            col.clone()
+                                        };
+                                        next_row.insert(canon_col, val);
                                     }
                                     if !rls_policies.is_empty()
                                         && !row_satisfies_rls(&next_row, &rls_policies)
@@ -5989,13 +6002,14 @@ pub(crate) fn execute_statement_inner(
                                             "updated row violates row-level security policy for table '{table}'"
                                         )));
                                     }
+                                    modified_indices.push(next_rows.len());
                                     next_rows.push(next_row);
                                     count += 1;
                                 } else {
                                     next_rows.push(row.clone());
                                 }
                             }
-                            tbl.rows = next_rows;
+                            tbl.validate_and_replace_rows(next_rows, &modified_indices)?;
                             Ok(count)
                         })?;
                         affected += updated;
@@ -6383,6 +6397,7 @@ pub(crate) fn execute_statement_inner(
                 prepare_user_predicate(&mut where_clause, &tbl.columns)?;
                 let mut count = 0usize;
                 let mut next_rows = Vec::with_capacity(tbl.rows.len());
+                let mut modified_indices = Vec::new();
                 for row in &tbl.rows {
                     if !rls_policies.is_empty() && !row_satisfies_rls(row, &rls_policies) {
                         next_rows.push(row.clone());
@@ -6402,7 +6417,16 @@ pub(crate) fn execute_statement_inner(
                             if let Some(err) = ctx.take_eval_error() {
                                 return Err(err);
                             }
-                            next_row.insert(col.clone(), val);
+                            let canon_col = if crate::storage::relations::relational_type_coercion_enabled() {
+                                tbl.columns
+                                    .iter()
+                                    .find(|c| c.name.eq_ignore_ascii_case(col))
+                                    .map(|c| c.name.clone())
+                                    .unwrap_or_else(|| col.clone())
+                            } else {
+                                col.clone()
+                            };
+                            next_row.insert(canon_col, val);
                         }
                         if !rls_policies.is_empty() && !row_satisfies_rls(&next_row, &rls_policies)
                         {
@@ -6410,13 +6434,14 @@ pub(crate) fn execute_statement_inner(
                                 "updated row violates row-level security policy for table '{table}'"
                             )));
                         }
+                        modified_indices.push(next_rows.len());
                         next_rows.push(next_row);
                         count += 1;
                     } else {
                         next_rows.push(row.clone());
                     }
                 }
-                tbl.rows = next_rows;
+                tbl.validate_and_replace_rows(next_rows, &modified_indices)?;
                 Ok(count)
             })?;
             db.bump_data_generation();
@@ -7030,8 +7055,46 @@ pub(crate) fn execute_statement_inner(
             format,
         } => {
             let allowed_dir = db.copy_allowed_dir()?;
-            let imported_rows = read_copy_file(&path, &allowed_dir, &format)?;
-            let count = db.insert_into_table_in(session_id, &table, imported_rows)?;
+            validate_copy_path(std::path::Path::new(&path), &allowed_dir)?;
+            let count = if let Some(actual_name) = resolve_custom_table_name(db, &table) {
+                let schema = db.custom_tables().describe_table(&actual_name)?;
+                let col_schema: Vec<(String, CopyColKind)> = schema
+                    .columns
+                    .iter()
+                    .map(|c| (c.name.clone(), custom_col_type_to_copy_kind(&c.col_type)))
+                    .collect();
+                let imported_rows =
+                    read_copy_file_with_schema(&path, &allowed_dir, &format, &col_schema)?;
+                let n = db.insert_custom_rows_as_role_in(
+                    &actual_name,
+                    qctx.active_database.as_deref(),
+                    imported_rows,
+                    active_role,
+                )?;
+                db.bump_data_generation();
+                n
+            } else {
+                let loaded_table = {
+                    let guard = db
+                        .inner
+                        .read()
+                        .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                    load_effective_table_in(&guard, session_id, &table.to_ascii_lowercase())?
+                };
+                let tbl = loaded_table.ok_or_else(|| {
+                    DbError::NotFound(format!("table '{table}' not found"))
+                })?;
+                let col_schema: Vec<(String, CopyColKind)> = tbl
+                    .columns
+                    .iter()
+                    .map(|c| (c.name.clone(), CopyColKind::from_type_str(&c.col_type)))
+                    .collect();
+                let imported_rows =
+                    read_copy_file_with_schema(&path, &allowed_dir, &format, &col_schema)?;
+                let n = db.insert_into_table_in(session_id, &table, imported_rows)?;
+                db.bump_data_generation();
+                n
+            };
             Ok(QueryResult {
                 columns: vec!["table".into(), "format".into(), "rows_imported".into()],
                 rows: vec![vec![
@@ -28281,6 +28344,32 @@ fn execute_select_leaf_boxed(
     Ok(Box::new(res))
 }
 
+fn custom_col_type_to_copy_kind(ct: &CustomColType) -> CopyColKind {
+    match unwrap_custom_col_type(ct) {
+        CustomColType::Int8
+        | CustomColType::Int16
+        | CustomColType::Int32
+        | CustomColType::Int64
+        | CustomColType::Int128
+        | CustomColType::UInt8
+        | CustomColType::UInt16
+        | CustomColType::UInt32
+        | CustomColType::UInt64
+        | CustomColType::UInt128 => CopyColKind::Int,
+        CustomColType::Float32 | CustomColType::Float64 | CustomColType::Decimal { .. } => {
+            CopyColKind::Float
+        }
+        CustomColType::Bool => CopyColKind::Bool,
+        CustomColType::Array(_)
+        | CustomColType::Map(_, _)
+        | CustomColType::Tuple(_)
+        | CustomColType::Json
+        | CustomColType::Dynamic
+        | CustomColType::Vector(_) => CopyColKind::Json,
+        _ => CopyColKind::Text,
+    }
+}
+
 fn numeric_type_name(name: &str) -> bool {
     CustomColType::parse_ch_type(name)
         .is_ok_and(|ty| ct_col_cmp_family(unwrap_custom_col_type(&ty)) == Some(1))
@@ -40226,30 +40315,75 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
                 }
                 let arr_v = eval_expr(&args[0], row, ctx);
                 let elem_v = eval_expr(&args[1], row, ctx);
-                let target_s = format_cell(&elem_v).to_lowercase();
-                JsonValue::Bool(json_array_contains(&arr_v, &target_s))
+                if array_temporal_normalization_enabled() {
+                    let kind = array_elem_temporal_kind(&args[0], &args[1..2], ctx);
+                    JsonValue::Bool(json_array_contains_value(&arr_v, &elem_v, kind))
+                } else {
+                    let target_s = format_cell(&elem_v).to_lowercase();
+                    JsonValue::Bool(json_array_contains(&arr_v, &target_s))
+                }
             }
             "HAS_ANY" | "HASANY" => {
                 if args.len() < 2 {
                     return JsonValue::Bool(false);
                 }
                 let arr_v = eval_expr(&args[0], row, ctx);
-                let hit = args[1..].iter().any(|a| {
-                    let tv = format_cell(&eval_expr(a, row, ctx)).to_lowercase();
-                    json_array_contains(&arr_v, &tv)
-                });
-                JsonValue::Bool(hit)
+                if array_temporal_normalization_enabled() {
+                    let kind = array_elem_temporal_kind(&args[0], &args[1..], ctx);
+                    let hit = if args.len() == 2 {
+                        let second = eval_expr(&args[1], row, ctx);
+                        if let JsonValue::Array(needles) = second {
+                            needles
+                                .iter()
+                                .any(|n| json_array_contains_value(&arr_v, n, kind))
+                        } else {
+                            json_array_contains_value(&arr_v, &second, kind)
+                        }
+                    } else {
+                        args[1..].iter().any(|a| {
+                            let tv = eval_expr(a, row, ctx);
+                            json_array_contains_value(&arr_v, &tv, kind)
+                        })
+                    };
+                    JsonValue::Bool(hit)
+                } else {
+                    let hit = args[1..].iter().any(|a| {
+                        let tv = format_cell(&eval_expr(a, row, ctx)).to_lowercase();
+                        json_array_contains(&arr_v, &tv)
+                    });
+                    JsonValue::Bool(hit)
+                }
             }
             "HAS_ALL" | "HASALL" => {
                 if args.len() < 2 {
                     return JsonValue::Bool(false);
                 }
                 let arr_v = eval_expr(&args[0], row, ctx);
-                let hit = args[1..].iter().all(|a| {
-                    let tv = format_cell(&eval_expr(a, row, ctx)).to_lowercase();
-                    json_array_contains(&arr_v, &tv)
-                });
-                JsonValue::Bool(hit)
+                if array_temporal_normalization_enabled() {
+                    let kind = array_elem_temporal_kind(&args[0], &args[1..], ctx);
+                    let hit = if args.len() == 2 {
+                        let second = eval_expr(&args[1], row, ctx);
+                        if let JsonValue::Array(needles) = second {
+                            needles
+                                .iter()
+                                .all(|n| json_array_contains_value(&arr_v, n, kind))
+                        } else {
+                            json_array_contains_value(&arr_v, &second, kind)
+                        }
+                    } else {
+                        args[1..].iter().all(|a| {
+                            let tv = eval_expr(a, row, ctx);
+                            json_array_contains_value(&arr_v, &tv, kind)
+                        })
+                    };
+                    JsonValue::Bool(hit)
+                } else {
+                    let hit = args[1..].iter().all(|a| {
+                        let tv = format_cell(&eval_expr(a, row, ctx)).to_lowercase();
+                        json_array_contains(&arr_v, &tv)
+                    });
+                    JsonValue::Bool(hit)
+                }
             }
             "ANY_ATTR_CONTAINS" | "SEARCH_ALL_ATTRS" => {
                 let Some(arg) = args.first() else {
@@ -41248,11 +41382,18 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
                 }
                 let items = json_to_array_elements(&eval_expr(&args[0], row, ctx));
                 let target = eval_expr(&args[1], row, ctx);
-                let pos = items
-                    .iter()
-                    .position(|el| compare_json_total(el, &target) == Ordering::Equal)
-                    .map(|i| (i + 1) as i64)
-                    .unwrap_or(0);
+                let pos = if array_temporal_normalization_enabled() {
+                    let kind = array_elem_temporal_kind(&args[0], &args[1..2], ctx);
+                    items
+                        .iter()
+                        .position(|el| array_elem_equals_strict(el, &target, kind))
+                } else {
+                    items
+                        .iter()
+                        .position(|el| compare_json_total(el, &target) == Ordering::Equal)
+                }
+                .map(|i| (i + 1) as i64)
+                .unwrap_or(0);
                 JsonValue::Int(pos)
             }
             "COUNTEQUAL" => {
@@ -41261,10 +41402,18 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
                 }
                 let items = json_to_array_elements(&eval_expr(&args[0], row, ctx));
                 let target = eval_expr(&args[1], row, ctx);
-                let cnt = items
-                    .iter()
-                    .filter(|el| compare_json_total(el, &target) == Ordering::Equal)
-                    .count();
+                let cnt = if array_temporal_normalization_enabled() {
+                    let kind = array_elem_temporal_kind(&args[0], &args[1..2], ctx);
+                    items
+                        .iter()
+                        .filter(|el| array_elem_equals_strict(el, &target, kind))
+                        .count()
+                } else {
+                    items
+                        .iter()
+                        .filter(|el| compare_json_total(el, &target) == Ordering::Equal)
+                        .count()
+                };
                 JsonValue::Int(cnt as i64)
             }
             "MAP" => {
@@ -45873,6 +46022,200 @@ fn compute_width_bucket(v: f64, lo: f64, hi: f64, nb: i64) -> i64 {
     }
     let frac = (v - lo) / (hi - lo);
     ((frac * nb as f64).floor() as i64 + 1).clamp(1, nb)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ArrayTemporalKind {
+    None,
+    Date,
+    DateTime,
+}
+
+thread_local! {
+    /// Dedicated per-thread flag disabling temporal normalization in array membership and search
+    /// functions (`has`, `hasAll`, `hasAny`, `indexOf`, `countEqual`) on pool workers dispatched
+    /// from a replicated apply below `LEVEL_ARRAY_TEMPORAL_NORMALIZATION`.
+    static WORKER_LEGACY_ARRAY_TEMPORAL_NORM: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+pub(crate) fn array_temporal_norm_legacy_to_pin() -> bool {
+    WORKER_LEGACY_ARRAY_TEMPORAL_NORM.with(|c| c.get())
+        || crate::cluster::apply_level::replicated_apply_below(
+            crate::cluster::apply_level::LEVEL_ARRAY_TEMPORAL_NORMALIZATION,
+        )
+}
+
+pub(crate) fn with_pinned_array_temporal_norm_legacy<R>(f: impl FnOnce() -> R) -> R {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            WORKER_LEGACY_ARRAY_TEMPORAL_NORM.with(|c| c.set(self.0));
+        }
+    }
+    let _restore = Restore(WORKER_LEGACY_ARRAY_TEMPORAL_NORM.with(|c| c.replace(true)));
+    f()
+}
+
+fn array_temporal_normalization_enabled() -> bool {
+    !array_temporal_norm_legacy_to_pin()
+}
+
+fn expr_temporal_kind(expr: &Expr) -> Option<ArrayTemporalKind> {
+    match expr {
+        Expr::Function { name, args } => match name.to_ascii_uppercase().as_str() {
+            "TODATE" | "TODATE32" | "TODAY" | "YESTERDAY" | "TOSTARTOFDAY" => {
+                Some(ArrayTemporalKind::Date)
+            }
+            "TODATETIME" | "TODATETIME64" | "NOW" | "NOW64" => Some(ArrayTemporalKind::DateTime),
+            "ARRAY" => args.iter().find_map(expr_temporal_kind),
+            _ => None,
+        },
+        Expr::Cast { target_type, .. } => {
+            let ct = CustomColType::parse_ch_type(target_type).ok()?;
+            match unwrap_custom_col_type(&ct) {
+                CustomColType::Date | CustomColType::Date32 => Some(ArrayTemporalKind::Date),
+                CustomColType::DateTime(_)
+                | CustomColType::DateTime64(_)
+                | CustomColType::DateTime64Tz(_, _) => Some(ArrayTemporalKind::DateTime),
+                CustomColType::Array(inner) => match unwrap_custom_col_type(inner) {
+                    CustomColType::Date | CustomColType::Date32 => Some(ArrayTemporalKind::Date),
+                    CustomColType::DateTime(_)
+                    | CustomColType::DateTime64(_)
+                    | CustomColType::DateTime64Tz(_, _) => Some(ArrayTemporalKind::DateTime),
+                    _ => None,
+                },
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+fn array_elem_temporal_kind(
+    arr_expr: &Expr,
+    needle_exprs: &[Expr],
+    ctx: &EvalContext,
+) -> ArrayTemporalKind {
+    if let Some(arr_ty) = resolve_subscript_expr_type(arr_expr, ctx)
+        && let CustomColType::Array(elem_ty) = unwrap_custom_col_type(&arr_ty)
+    {
+        match unwrap_custom_col_type(elem_ty) {
+            CustomColType::Date | CustomColType::Date32 => return ArrayTemporalKind::Date,
+            CustomColType::DateTime(_)
+            | CustomColType::DateTime64(_)
+            | CustomColType::DateTime64Tz(_, _) => return ArrayTemporalKind::DateTime,
+            _ => {}
+        }
+    }
+    for expr in needle_exprs {
+        if let Some(k) = expr_temporal_kind(expr) {
+            return k;
+        }
+    }
+    ArrayTemporalKind::None
+}
+
+fn normalize_temporal_value_ns(v: &JsonValue, kind: ArrayTemporalKind) -> Option<i64> {
+    if kind == ArrayTemporalKind::None {
+        return None;
+    }
+    match v {
+        JsonValue::Int(i) => match kind {
+            ArrayTemporalKind::Date => {
+                let abs_i = i.unsigned_abs();
+                if abs_i >= 1_000_000_000_000 {
+                    Some(trunc_ns_fixed(*i, 86_400_000_000_000))
+                } else if abs_i >= 100_000_000 {
+                    Some(i.div_euclid(86_400).saturating_mul(86_400_000_000_000))
+                } else {
+                    Some(i.saturating_mul(86_400_000_000_000))
+                }
+            }
+            ArrayTemporalKind::DateTime => Some(scale_epoch_int_to_ns(*i)),
+            ArrayTemporalKind::None => None,
+        },
+        JsonValue::String(s) if looks_like_iso_datetime(s) => {
+            let ns = value_to_unix_ns(v)?;
+            match kind {
+                ArrayTemporalKind::Date => Some(trunc_ns_fixed(ns, 86_400_000_000_000)),
+                ArrayTemporalKind::DateTime => Some(ns),
+                ArrayTemporalKind::None => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+fn temporal_values_equal(a: &JsonValue, b: &JsonValue, kind: ArrayTemporalKind) -> Option<bool> {
+    if kind != ArrayTemporalKind::None {
+        if let (Some(an), Some(bn)) = (
+            normalize_temporal_value_ns(a, kind),
+            normalize_temporal_value_ns(b, kind),
+        ) {
+            return Some(an == bn);
+        }
+        return None;
+    }
+    match (a, b) {
+        (JsonValue::Int(i), JsonValue::String(s)) | (JsonValue::String(s), JsonValue::Int(i))
+            if looks_like_iso_datetime(s) =>
+        {
+            let s_ns = value_to_unix_ns(&JsonValue::String(s.clone()))?;
+            let i_ns = scale_epoch_int_to_ns(*i);
+            Some(i_ns == s_ns)
+        }
+        _ => None,
+    }
+}
+
+fn array_elem_equals_strict(item: &JsonValue, target: &JsonValue, kind: ArrayTemporalKind) -> bool {
+    if let Some(eq) = temporal_values_equal(item, target, kind) {
+        return eq;
+    }
+    compare_json_total(item, target) == Ordering::Equal
+}
+
+fn array_elem_equals_has(
+    item: &JsonValue,
+    target: &JsonValue,
+    target_low: &str,
+    kind: ArrayTemporalKind,
+) -> bool {
+    if let Some(eq) = temporal_values_equal(item, target, kind) {
+        return eq;
+    }
+    format_cell(item).to_lowercase() == target_low
+}
+
+fn json_array_contains_value(
+    arr_v: &JsonValue,
+    target: &JsonValue,
+    kind: ArrayTemporalKind,
+) -> bool {
+    let target_low = format_cell(target).to_lowercase();
+    match arr_v {
+        JsonValue::Array(items) => items
+            .iter()
+            .any(|it| array_elem_equals_has(it, target, &target_low, kind)),
+        JsonValue::String(s) => {
+            if let Ok(JsonValue::Array(items)) = crate::codec::json::parse(s) {
+                return items
+                    .iter()
+                    .any(|it| array_elem_equals_has(it, target, &target_low, kind));
+            }
+            s.split(',').any(|p| {
+                let cleaned = p.trim().trim_matches('"');
+                if let Some(eq) =
+                    temporal_values_equal(&JsonValue::String(cleaned.to_string()), target, kind)
+                {
+                    return eq;
+                }
+                cleaned.to_lowercase() == target_low
+            })
+        }
+        _ => false,
+    }
 }
 
 fn json_array_contains(arr_v: &JsonValue, target_low: &str) -> bool {
@@ -102659,6 +103002,64 @@ mod tests {
         assert_eq!(marked("adopted"), vec![1], "an entry at the adopting level");
         mark("direct");
         assert_eq!(marked("direct"), vec![1], "a direct UPDATE");
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn array_temporal_normalization_follows_the_entry_apply_level() {
+        use crate::cluster::apply_level::{ApplyLevelScope, LEVEL_ARRAY_TEMPORAL_NORMALIZATION};
+
+        let dir = test_temp_dir("apply_level_array_temporal");
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        db.query("CREATE TABLE arr_dates (id Int64, d Array(Date)) ENGINE = MergeTree ORDER BY id")
+            .unwrap();
+        db.query("INSERT INTO arr_dates VALUES (1, ['2024-01-01', '2024-01-02'])")
+            .unwrap();
+
+        let eval_has = || {
+            db.query("SELECT has(d, toDate('2024-01-02')) FROM arr_dates")
+                .unwrap()
+                .rows[0][0]
+                .clone()
+        };
+
+        assert_eq!(eval_has(), JsonValue::Bool(true), "direct query normalizes temporal array");
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 41, || {
+            assert_eq!(eval_has(), JsonValue::Bool(false), "unstamped entry keeps legacy comparison");
+            {
+                let _below = ApplyLevelScope::enter(LEVEL_ARRAY_TEMPORAL_NORMALIZATION - 1);
+                assert_eq!(eval_has(), JsonValue::Bool(false), "below adopting level");
+                // Prove a distinct ScopedWorkerPool helper thread receives the legacy flag.
+                let caller_tid = std::thread::current().id();
+                let pool = crate::query::morsel::ScopedWorkerPool::global();
+                assert!(pool.worker_count() >= 1);
+                let barrier = std::sync::Barrier::new(2);
+                let helper_saw_legacy = std::sync::atomic::AtomicBool::new(false);
+                let helper_distinct = std::sync::atomic::AtomicBool::new(false);
+                pool.run_scoped_limited(2, 2, |_| {
+                    let tid = std::thread::current().id();
+                    if tid != caller_tid {
+                        helper_distinct.store(true, std::sync::atomic::Ordering::Relaxed);
+                        helper_saw_legacy.store(
+                            !array_temporal_normalization_enabled(),
+                            std::sync::atomic::Ordering::Relaxed,
+                        );
+                    }
+                    barrier.wait();
+                });
+                assert!(helper_distinct.load(std::sync::atomic::Ordering::Relaxed));
+                assert!(helper_saw_legacy.load(std::sync::atomic::Ordering::Relaxed));
+            }
+            {
+                let _adopted = ApplyLevelScope::enter(LEVEL_ARRAY_TEMPORAL_NORMALIZATION);
+                assert_eq!(eval_has(), JsonValue::Bool(true), "at adopting level");
+            }
+        });
+        {
+            let _migration = crate::engine::ReplicatedApplyGuard::enter(0);
+            assert_eq!(eval_has(), JsonValue::Bool(false), "migration outside Raft keeps legacy comparison");
+        }
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
     }
