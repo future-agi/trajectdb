@@ -1720,4 +1720,23 @@ fn pgwire_epoch_boundary_timestamp_casts_and_p78_ns_roundtrip() {
     assert!(pg_cast_80.error.is_none(), "PG cast 1980/1970 error: {:?}", pg_cast_80.error);
     assert_eq!(pg_cell_str(&pg_cast_80.rows[0][0]), "1980-01-01 00:00:00");
     assert_eq!(pg_cell_str(&pg_cast_80.rows[0][1]), "1970-02-01 00:00:00");
+
+    // Near-epoch ISO string parsing via toDateTime64 / toDateTime / parseDateTime64BestEffort
+    // must return exact Unix nanoseconds without rescaling < 1e16 ns values.
+    let near_epoch = rest_query_rows(
+        &http.addr,
+        "SELECT toDateTime64('1970-01-01 00:00:01', 7), \
+                toDateTime64('1970-02-01 00:00:00', 7), \
+                toDateTime('1970-01-01 00:00:01'), \
+                parseDateTime64BestEffort('1970-01-01 00:00:01', 7), \
+                parseDateTime64BestEffort('1970-02-01 00:00:00', 7), \
+                toDateTime64(toDateTime64('1970-01-01 00:00:01.123456789', 9), 7)",
+    );
+    assert_eq!(near_epoch.len(), 1);
+    assert_eq!(near_epoch[0][0].as_i64(), Some(1_000_000_000));
+    assert_eq!(near_epoch[0][1].as_i64(), Some(2_678_400_000_000_000));
+    assert_eq!(near_epoch[0][2].as_i64(), Some(1_000_000_000));
+    assert_eq!(near_epoch[0][3].as_i64(), Some(1_000_000_000));
+    assert_eq!(near_epoch[0][4].as_i64(), Some(2_678_400_000_000_000));
+    assert_eq!(near_epoch[0][5].as_i64(), Some(1_123_456_700));
 }

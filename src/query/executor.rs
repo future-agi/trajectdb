@@ -41359,6 +41359,12 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
                 let v = eval_expr(a, row, ctx);
                 let ns_opt = if let Some(ct) = expr_effective_temporal_type(a, row, ctx) {
                     temporal_value_to_unix_ns_for_col(&v, ct)
+                } else if !ctx.is_legacy_temporal_eval() && expr_returns_unix_ns(a) {
+                    match &v {
+                        JsonValue::Int(i) => Some(*i),
+                        JsonValue::Float(f) if f.is_finite() => Some(*f as i64),
+                        _ => value_to_unix_ns(&v),
+                    }
                 } else {
                     match &v {
                         JsonValue::Null => None,
@@ -41368,6 +41374,14 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
                                 Some((*f * 1e9) as i64)
                             } else {
                                 Some(*f as i64)
+                            }
+                        }
+                        JsonValue::String(s) if !ctx.is_legacy_temporal_eval() => {
+                            let t = s.trim();
+                            if let Ok(i) = t.parse::<i64>() {
+                                Some(normalize_epoch_to_ns(i))
+                            } else {
+                                parse_iso_str_to_unix_ns_signed(t)
                             }
                         }
                         _ => value_to_unix_ns(&v).map(normalize_epoch_to_ns),
@@ -41397,7 +41411,34 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
                     return JsonValue::Null;
                 };
                 let v = eval_expr(a, row, ctx);
-                let Some(ns) = value_to_unix_ns(&v).map(normalize_epoch_to_ns) else {
+                let ns_opt = if ctx.is_legacy_temporal_eval() {
+                    value_to_unix_ns(&v).map(normalize_epoch_to_ns)
+                } else if let Some(ct) = expr_effective_temporal_type(a, row, ctx) {
+                    temporal_value_to_unix_ns_for_col(&v, ct)
+                } else if expr_returns_unix_ns(a) {
+                    match &v {
+                        JsonValue::Int(i) => Some(*i),
+                        JsonValue::Float(f) if f.is_finite() => Some(*f as i64),
+                        _ => value_to_unix_ns(&v),
+                    }
+                } else {
+                    match &v {
+                        JsonValue::Int(i) => Some(normalize_epoch_to_ns(*i)),
+                        JsonValue::Float(f) if f.is_finite() => {
+                            Some(normalize_epoch_to_ns(*f as i64))
+                        }
+                        JsonValue::String(s) => {
+                            let t = s.trim();
+                            if let Ok(i) = t.parse::<i64>() {
+                                Some(normalize_epoch_to_ns(i))
+                            } else {
+                                parse_iso_str_to_unix_ns_signed(t)
+                            }
+                        }
+                        _ => None,
+                    }
+                };
+                let Some(ns) = ns_opt else {
                     return JsonValue::Null;
                 };
                 let prec = args
@@ -46126,6 +46167,12 @@ fn expr_returns_unix_ns(expr: &Expr) -> bool {
                     | "FROMUNIXTIMESTAMP64MILLI"
                     | "FROMUNIXTIMESTAMP64NANO"
                     | "FROMUNIXTIMESTAMP"
+                    | "TODATETIME64"
+                    | "TODATETIME"
+                    | "PARSEDATETIME64BESTEFFORT"
+                    | "PARSEDATETIME64BESTEFFORTORNULL"
+                    | "PARSEDATETIMEBESTEFFORT"
+                    | "PARSEDATETIMEBESTEFFORTORNULL"
                     | "NOW"
                     | "NOW64"
                     | "DATE_TRUNC"
