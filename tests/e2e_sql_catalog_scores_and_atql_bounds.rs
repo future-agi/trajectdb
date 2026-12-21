@@ -16,6 +16,7 @@ use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::time::{Duration, Instant};
 
+use trajectdb::cluster::apply_level::ApplyLevelScope;
 use trajectdb::codec::json::JsonValue;
 use trajectdb::error::DbError;
 use trajectdb::model::eval::{EvalScore, ScoreSource};
@@ -162,7 +163,7 @@ fn nan_float64_comparisons_match_ieee_direct_and_wrapped() {
             vec![1, 3, 7, 8],
             "{phase}: a NOT BETWEEN 0 AND 10"
         );
-        // Projection-level IEEE evaluation.
+        // Projection-level IEEE evaluation, val_eq_sql callers, and Int64 > 2^53 precision.
         let proj = db
             .query("SELECT k, a != a, a = a, a != b FROM fc WHERE k IN (1, 3, 6) ORDER BY k")
             .unwrap();
@@ -175,6 +176,56 @@ fn nan_float64_comparisons_match_ieee_direct_and_wrapped() {
         assert_eq!(proj.rows[2][1], JsonValue::Bool(false)); // k=6: 3 != 3
         assert_eq!(proj.rows[2][2], JsonValue::Bool(true)); // k=6: 3 = 3
         assert_eq!(proj.rows[2][3], JsonValue::Bool(false)); // k=6: 3 != 3
+
+        let nullif_case = db
+            .query(
+                "SELECT k, NULLIF(a, a) IS NULL, CASE a WHEN b THEN 1 ELSE 0 END \
+                 FROM fc WHERE k IN (1, 3, 6) ORDER BY k",
+            )
+            .unwrap();
+        assert_eq!(nullif_case.rows[0][1], JsonValue::Bool(false)); // NULLIF(nan, nan) = nan (not NULL)
+        assert_eq!(nullif_case.rows[1][1], JsonValue::Bool(false)); // NULLIF(nan, nan) = nan (not NULL)
+        assert_eq!(nullif_case.rows[1][2], JsonValue::Int(0)); // CASE nan WHEN nan -> no match
+        assert_eq!(nullif_case.rows[2][1], JsonValue::Bool(true)); // NULLIF(3, 3) = NULL
+        assert_eq!(nullif_case.rows[2][2], JsonValue::Int(1)); // CASE 3 WHEN 3 -> match
+    }
+
+    // Exact Int64 (> 2^53) vs Float64 column-to-column comparison (no f64 rounding).
+    db.query("CREATE TABLE ifc (k Int64, iv Int64, fv Float64) ENGINE = MergeTree ORDER BY k")
+        .unwrap();
+    let big_i = (1i64 << 53) + 1;
+    let big_f = (1i64 << 53) as f64;
+    db.custom_tables()
+        .insert_rows(
+            "ifc",
+            vec![
+                BTreeMap::from([
+                    ("k".into(), JsonValue::Int(1)),
+                    ("iv".into(), JsonValue::Int(big_i)),
+                    ("fv".into(), JsonValue::Float(big_f)),
+                ]),
+                BTreeMap::from([
+                    ("k".into(), JsonValue::Int(2)),
+                    ("iv".into(), JsonValue::Int(big_i)),
+                    ("fv".into(), JsonValue::Float(f64::NAN)),
+                ]),
+            ],
+        )
+        .unwrap();
+    for phase in ["memtable", "flushed"] {
+        if phase == "flushed" {
+            db.custom_tables().flush_all().unwrap();
+        }
+        assert_eq!(
+            db.query("SELECT k FROM ifc WHERE iv > fv ORDER BY k").unwrap().rows,
+            vec![vec![JsonValue::Int(1)]],
+            "{phase}: (2^53 + 1) > 2^53.0 must be exact"
+        );
+        assert_eq!(
+            db.query("SELECT k FROM ifc WHERE iv != fv ORDER BY k").unwrap().rows,
+            vec![vec![JsonValue::Int(1)], vec![JsonValue::Int(2)]],
+            "{phase}: Int64 != Float64(NaN) must match"
+        );
     }
 }
 
@@ -187,9 +238,9 @@ fn trace_forensics_honor_query_memory_and_deadline_budgets() {
     let root_sid = SpanId::new_random();
     let now = 1_770_000_000_000_000_000u64;
 
-    let seed_dir = |data_dir: &std::path::Path| {
+    let seed_dir = |data_dir: &std::path::Path, big_children: u32| {
         let db = TrajectDb::open(DbConfig::new(data_dir)).unwrap();
-        let mut batch = Vec::with_capacity(6_004);
+        let mut batch = Vec::with_capacity(big_children as usize + 4);
         batch.push(Span {
             trace_id: big_tid,
             span_id: root_sid,
@@ -198,10 +249,10 @@ fn trace_forensics_honor_query_memory_and_deadline_budgets() {
             status: SpanStatus::Ok,
             step_index: 0,
             start_ns: now,
-            end_ns: now + 6_000_000,
+            end_ns: now + u64::from(big_children) * 1_000,
             ..Span::default()
         });
-        for i in 1..=6_000u32 {
+        for i in 1..=big_children {
             batch.push(Span {
                 trace_id: big_tid,
                 span_id: SpanId::new_random(),
@@ -249,11 +300,11 @@ fn trace_forensics_honor_query_memory_and_deadline_budgets() {
         db.ingest_spans(batch).unwrap();
         db.flush().unwrap();
     };
-    seed_dir(&dir_mem.0);
-    seed_dir(&dir_time.0);
+    seed_dir(&dir_mem.0, 6_000);
+    seed_dir(&dir_time.0, 35_000);
 
-    // 1. Tight memory budget (2 MiB): 6k-span trace MUST fail with ResourceExhausted / 429,
-    //    while the 3-span control trace succeeds with 200.
+    // 1. Tight memory budget (2 MiB): 6k-span trace MUST fail with ResourceExhausted / 429
+    //    without persisting any replay checkpoint, while the 3-span control trace succeeds.
     {
         let mut cfg = DbConfig::new(&dir_mem.0);
         cfg.max_query_memory_bytes = 2 * 1024 * 1024;
@@ -276,12 +327,18 @@ fn trace_forensics_honor_query_memory_and_deadline_budgets() {
             matches!(err_tl, DbError::ResourceExhausted(_)),
             "expected ResourceExhausted for SHOW TIMELINE, got {err_tl:?}"
         );
+        let cps_before = db.stats().unwrap().checkpoints_count;
         let err_rep = db
             .query(&format!("REPLAY '{big_hex}' FROM STEP 3"))
             .expect_err("REPLAY must reject oversized trace under memory budget");
         assert!(
             matches!(err_rep, DbError::ResourceExhausted(_)),
             "expected ResourceExhausted for REPLAY, got {err_rep:?}"
+        );
+        assert_eq!(
+            db.stats().unwrap().checkpoints_count,
+            cps_before,
+            "rejected SQL REPLAY must not persist a checkpoint"
         );
 
         // Small control trace succeeds on SQL.
@@ -294,6 +351,8 @@ fn trace_forensics_honor_query_memory_and_deadline_budgets() {
             db.query(&format!("REPLAY '{small_hex}' FROM STEP 1")).unwrap().rows.len(),
             1
         );
+        let cps_after_small = db.stats().unwrap().checkpoints_count;
+        assert_eq!(cps_after_small, cps_before + 1);
 
         // REST routes honor the exact same budget and return 429 (200 for small trace).
         let srv = spawn_server_with_config(db.clone(), HttpServerConfig::new("127.0.0.1:0")).unwrap();
@@ -306,6 +365,11 @@ fn trace_forensics_honor_query_memory_and_deadline_budgets() {
         assert_eq!(st, 429, "GET /timeline must return 429, got {st}: {body}");
         let (st, body) = http_request(&addr, "POST", &format!("/api/v1/replay/{big_hex}/3"), "");
         assert_eq!(st, 429, "POST /replay must return 429, got {st}: {body}");
+        assert_eq!(
+            db.stats().unwrap().checkpoints_count,
+            cps_after_small,
+            "rejected REST REPLAY must not persist a checkpoint"
+        );
 
         let (st, _) = http_request(&addr, "GET", &format!("/api/v1/traces/{small_hex}/tree"), "");
         assert_eq!(st, 200);
@@ -321,39 +385,69 @@ fn trace_forensics_honor_query_memory_and_deadline_budgets() {
         drop(srv);
     }
 
-    // 2. Tight wall-clock deadline (0 ms): immediate cancellation returns Timeout / 504.
+    // 2. Non-zero wall-clock deadline (25 ms): the 3-span control trace succeeds on all SQL and
+    //    REST paths (proving dispatch runs normally), while the 35k-span trace is cancelled
+    //    mid-execution with Timeout / 504 without persisting any checkpoint.
     {
         let mut cfg = DbConfig::new(&dir_time.0);
         cfg.max_query_memory_bytes = 256 * 1024 * 1024;
-        cfg.max_query_ms = Some(0);
+        cfg.max_query_ms = Some(25);
         let db = TrajectDb::open(cfg).unwrap();
         let big_hex = big_tid.to_hex();
-        std::thread::sleep(Duration::from_millis(2));
+        let small_hex = small_tid.to_hex();
+
+        // Non-vacuous control: small trace MUST succeed under the same 25 ms deadline.
+        assert_eq!(db.query(&format!("SHOW TREE '{small_hex}'")).unwrap().rows.len(), 1);
+        assert_eq!(
+            db.query(&format!("SHOW TIMELINE '{small_hex}'")).unwrap().rows.len(),
+            3
+        );
+        assert_eq!(
+            db.query(&format!("REPLAY '{small_hex}' FROM STEP 1")).unwrap().rows.len(),
+            1
+        );
+        let cps_before_timeout = db.stats().unwrap().checkpoints_count;
 
         let err_tree = db
             .query(&format!("SHOW TREE '{big_hex}'"))
-            .expect_err("SHOW TREE must enforce max_query_ms");
+            .expect_err("SHOW TREE must enforce non-zero max_query_ms mid-execution");
         assert!(
             matches!(err_tree, DbError::Timeout(_)),
             "expected Timeout for SHOW TREE, got {err_tree:?}"
         );
         let err_tl = db
             .query(&format!("SHOW TIMELINE '{big_hex}'"))
-            .expect_err("SHOW TIMELINE must enforce max_query_ms");
+            .expect_err("SHOW TIMELINE must enforce non-zero max_query_ms mid-execution");
         assert!(
             matches!(err_tl, DbError::Timeout(_)),
             "expected Timeout for SHOW TIMELINE, got {err_tl:?}"
         );
         let err_rep = db
             .query(&format!("REPLAY '{big_hex}' FROM STEP 3"))
-            .expect_err("REPLAY must enforce max_query_ms");
+            .expect_err("REPLAY must enforce non-zero max_query_ms mid-execution");
         assert!(
             matches!(err_rep, DbError::Timeout(_)),
             "expected Timeout for REPLAY, got {err_rep:?}"
         );
+        assert_eq!(
+            db.stats().unwrap().checkpoints_count,
+            cps_before_timeout,
+            "timed-out SQL REPLAY must not persist a checkpoint"
+        );
 
         let srv = spawn_server_with_config(db.clone(), HttpServerConfig::new("127.0.0.1:0")).unwrap();
         let addr = srv.addr.clone();
+
+        // Small control trace succeeds on REST under the same 25 ms deadline.
+        let (st, _) = http_request(&addr, "GET", &format!("/api/v1/traces/{small_hex}/tree"), "");
+        assert_eq!(st, 200);
+        let (st, _) = http_request(
+            &addr,
+            "GET",
+            &format!("/api/v1/traces/{small_hex}/timeline"),
+            "",
+        );
+        assert_eq!(st, 200);
 
         let t0 = Instant::now();
         let (st, body) = http_request(&addr, "GET", &format!("/api/v1/traces/{big_hex}/tree"), "");
@@ -366,6 +460,11 @@ fn trace_forensics_honor_query_memory_and_deadline_budgets() {
         );
         let (st, body) = http_request(&addr, "POST", &format!("/api/v1/replay/{big_hex}/3"), "");
         assert_eq!(st, 504, "POST /replay must return 504 on timeout, got {st}: {body}");
+        assert_eq!(
+            db.stats().unwrap().checkpoints_count,
+            cps_before_timeout,
+            "timed-out REST REPLAY must not persist a checkpoint"
+        );
         assert!(
             t0.elapsed() < Duration::from_secs(5),
             "timed-out forensics routes must return promptly"
@@ -892,7 +991,9 @@ fn attribute_catalog_mixed_types_and_lww_tombstones_match_rls() {
         check_stage("after_optimize", 180);
     }
 
-    // 4. Reopen (restart) and confirm both k.mixed and live counts persist identically.
+    // 4. Reopen (restart) and confirm both k.mixed and live counts persist identically, AND that
+    //    after OPTIMIZE on a versioned store unscoped attribute_catalog takes the SA02 metadata
+    //    fast path (succeeds even under a tiny 4 KiB memory budget that would fail a span scan).
     {
         let db = TrajectDb::open(DbConfig::new(&dir.0)).unwrap();
         let admin = snapshot_catalog(&db, None);
@@ -901,6 +1002,14 @@ fn attribute_catalog_mixed_types_and_lww_tombstones_match_rls() {
         assert_eq!(admin.get("k.int"), Some(&("INT64".to_string(), 180)));
         assert_eq!(admin.get("k.mixed"), Some(&("STRING".to_string(), 180)));
         assert!(!admin.contains_key("is_deleted"));
+    }
+    {
+        let mut cfg = DbConfig::new(&dir.0);
+        cfg.max_query_memory_bytes = 4 * 1024;
+        let db = TrajectDb::open(cfg).unwrap();
+        let admin = snapshot_catalog(&db, None);
+        assert_eq!(admin.get("k.int"), Some(&("INT64".to_string(), 180)));
+        assert_eq!(admin.get("k.mixed"), Some(&("STRING".to_string(), 180)));
     }
 
     // 5. Non-LWW mixed-type table (no _version at all): fast unscoped path must still list
@@ -1093,4 +1202,158 @@ fn users_and_conversations_avg_score_excludes_boolean_scores() {
     db.flush().unwrap();
     check("flushed", None);
     check("flushed", Some("role_sc"));
+}
+
+#[test]
+fn apply_level_2_gates_nan_rollup_scores_and_exact_counts() {
+    let dir = TempDir::new("apply_level2_gates");
+    let db = TrajectDb::open(DbConfig::new(&dir.0)).unwrap();
+    let now = 1_770_000_000_000_000_000u64;
+
+    // 1. NaN comparison apply-level gate (level 1 legacy vs level 2 IEEE).
+    db.query("CREATE TABLE nf (k Int64, a Float64, b Float64) ENGINE = MergeTree ORDER BY k")
+        .unwrap();
+    db.custom_tables()
+        .insert_rows(
+            "nf",
+            vec![
+                BTreeMap::from([
+                    ("k".into(), JsonValue::Int(1)),
+                    ("a".into(), JsonValue::Float(f64::NAN)),
+                    ("b".into(), JsonValue::Float(1.0)),
+                ]),
+                BTreeMap::from([
+                    ("k".into(), JsonValue::Int(2)),
+                    ("a".into(), JsonValue::Float(f64::NAN)),
+                    ("b".into(), JsonValue::Float(f64::NAN)),
+                ]),
+                BTreeMap::from([
+                    ("k".into(), JsonValue::Int(3)),
+                    ("a".into(), JsonValue::Float(2.0)),
+                    ("b".into(), JsonValue::Float(1.0)),
+                ]),
+            ],
+        )
+        .unwrap();
+
+    // Level 1 keeps legacy wrapped total-order comparison (NaN == NaN, NaN > 1.0) and legacy
+    // direct a != b dropping NaN rows.
+    {
+        let _lvl1 = ApplyLevelScope::enter(1);
+        let wrapped_gt: Vec<i64> = db
+            .query("SELECT k FROM nf WHERE coalesce(a, a) > coalesce(b, b) ORDER BY k")
+            .unwrap()
+            .rows
+            .into_iter()
+            .map(|r| r[0].as_i64().unwrap())
+            .collect();
+        assert_eq!(wrapped_gt, vec![1, 3], "level-1 keeps legacy wrapped NaN > 1.0");
+        let direct_neq: Vec<i64> = db
+            .query("SELECT k FROM nf WHERE a != b ORDER BY k")
+            .unwrap()
+            .rows
+            .into_iter()
+            .map(|r| r[0].as_i64().unwrap())
+            .collect();
+        assert_eq!(direct_neq, vec![3], "level-1 keeps legacy direct a != b");
+    }
+    // Level 2 activates IEEE NaN rules on both paths.
+    {
+        let _lvl2 = ApplyLevelScope::enter(2);
+        let wrapped_gt: Vec<i64> = db
+            .query("SELECT k FROM nf WHERE coalesce(a, a) > coalesce(b, b) ORDER BY k")
+            .unwrap()
+            .rows
+            .into_iter()
+            .map(|r| r[0].as_i64().unwrap())
+            .collect();
+        assert_eq!(wrapped_gt, vec![3], "level-2 uses IEEE NaN > 1.0");
+        let direct_neq: Vec<i64> = db
+            .query("SELECT k FROM nf WHERE a != b ORDER BY k")
+            .unwrap()
+            .rows
+            .into_iter()
+            .map(|r| r[0].as_i64().unwrap())
+            .collect();
+        assert_eq!(direct_neq, vec![1, 2, 3], "level-2 uses IEEE a != b");
+    }
+
+    // 2. Numeric-only rollup scores apply-level gate (level 1 effective_numeric vs level 2 value_num).
+    let t_bool = TraceId::new_random();
+    db.ingest_span(Span {
+        trace_id: t_bool,
+        span_id: SpanId::new_random(),
+        name: "root".into(),
+        user_id: "u_bool".into(),
+        session_id: "s_bool".into(),
+        start_ns: now,
+        end_ns: now + 1_000,
+        ..Span::default()
+    })
+    .unwrap();
+    db.put_score(EvalScore {
+        score_id: "sb1".into(),
+        trace_id: t_bool,
+        span_id: None,
+        name: "pass_check".into(),
+        value_num: None,
+        value_bool: Some(true),
+        value_cat: None,
+        source: ScoreSource::LlmJudge,
+        evaluator_version: "v1".into(),
+        rationale: String::new(),
+        experiment_id: String::new(),
+        dataset_item_id: String::new(),
+        created_ns: now,
+        version_ns: now,
+    })
+    .unwrap();
+
+    // 3. Exact distinct rollup counts apply-level gate (level 1 HLL vs level 2 exact).
+    let mut batch = Vec::with_capacity(1_200);
+    for i in 0..1_200u64 {
+        batch.push(Span {
+            trace_id: TraceId::new_random(),
+            span_id: SpanId::new_random(),
+            name: "op".into(),
+            user_id: "u_heavy".into(),
+            session_id: format!("sess-{}", i % 600),
+            start_ns: now + i * 1_000,
+            end_ns: now + i * 1_000 + 50,
+            ..Span::default()
+        });
+    }
+    db.ingest_spans(batch).unwrap();
+    db.flush().unwrap();
+
+    {
+        let _lvl1 = ApplyLevelScope::enter(1);
+        let r_bool = db
+            .query("SELECT avg_score, score_count FROM users WHERE user_id = 'u_bool'")
+            .unwrap();
+        assert_eq!(r_bool.rows[0][0], JsonValue::Float(1.0), "level-1 keeps effective_numeric");
+        assert_eq!(r_bool.rows[0][1], JsonValue::Int(1));
+
+        let r_heavy = db
+            .query("SELECT trace_count, conversation_count FROM users WHERE user_id = 'u_heavy'")
+            .unwrap();
+        // Level-1 uses HLL above 512 (deterministic estimate, distinct from exact 1200/600 or at least
+        // exercises the HLL branch without error).
+        let tc = r_heavy.rows[0][0].as_i64().unwrap();
+        assert!((1100..=1300).contains(&tc), "level-1 HLL estimate sanity: {tc}");
+    }
+    {
+        let _lvl2 = ApplyLevelScope::enter(2);
+        let r_bool = db
+            .query("SELECT avg_score, score_count FROM users WHERE user_id = 'u_bool'")
+            .unwrap();
+        assert_eq!(r_bool.rows[0][0], JsonValue::Null, "level-2 excludes boolean score from avg");
+        assert_eq!(r_bool.rows[0][1], JsonValue::Int(0));
+
+        let r_heavy = db
+            .query("SELECT trace_count, conversation_count FROM users WHERE user_id = 'u_heavy'")
+            .unwrap();
+        assert_eq!(r_heavy.rows[0][0], JsonValue::Int(1200));
+        assert_eq!(r_heavy.rows[0][1], JsonValue::Int(600));
+    }
 }

@@ -261,14 +261,14 @@ Live metadata catalog of every shredded attribute key observed across `.tseg` `S
 | `min_num` | `Float64` | Global minimum numeric value (for numeric attributes) |
 | `max_num` | `Float64` | Global maximum numeric value (for numeric attributes) |
 
-Local queries without span policies use shredded `SA02` metadata. With span RLS, the catalog computes statistics from visible spans, including local memtable rows. Project and organization policies can skip unrelated segments; a segment containing multiple tenants still requires row checks. Stateless manifests do not include project membership, so discovery checks every active remote segment header. Version resolution can consult trace indexes in other segments for updates or deletions, then replay discovery if a candidate was superseded.
+Local queries without span policies use `SA02` metadata (including overflow and mixed-type keys from the shared tail) once segments are reconciled and free of soft deletions; while unreconciled LWW updates or delete tombstones are present before compaction, unscoped local queries resolve live versions across segments and memtable so counts exclude superseded versions and tombstones. With span RLS, the catalog computes statistics from visible spans, including local memtable rows. Project and organization policies can skip unrelated segments; a segment containing multiple tenants still requires row checks. Stateless manifests do not include project membership, so discovery checks every active remote segment header. Version resolution can consult trace indexes in other segments for updates or deletions, then replay discovery if a candidate was superseded.
 
-**Tenant catalog memory.** Deduplication counts against `max_query_memory_bytes` (default 256 MiB). For canonical span IDs in one tenant scope on a 64-bit server, the approximate reservations are:
+**Catalog memory.** Deduplication counts against `max_query_memory_bytes` (default 256 MiB). For canonical span IDs in one tenant scope on a 64-bit server, the approximate reservations are:
 
 | Read path | Reservation |
 | :--- | :--- |
-| Local, no version resolution | 64 bytes per distinct visible span key |
-| Versioned local or any stateless read under span RLS | 128 bytes per distinct visible candidate key plus 2 bytes per candidate row, including duplicates |
+| Local under span RLS, no version resolution | 64 bytes per distinct visible span key |
+| Versioned local (unreconciled LWW before compaction, or under span RLS) or any stateless read under span RLS | 128 bytes per distinct visible candidate key plus 2 bytes per candidate row, including duplicates |
 | Additional check for hidden updates or deletions | 48 bytes per distinct candidate trace when not all sources were fully visible |
 
 Other tenant scopes and noncanonical span IDs use full keys, including their strings. Attribute names, statistics and segment bookkeeping also consume budget. The row group being decoded also counts while in use: its compressed frame, its decompressed size and the current span. For example, two million distinct versioned candidates on separate traces can exceed 256 MiB when a second check is needed. SQL returns a budget error rather than partial counts. Autocomplete builds the catalog **before** filtering suggestions, so reducing `prefix` matches or `limit` cannot prevent this error. The HTTP endpoint returns 429 for a query budget error and 504 for an execution deadline error; the MCP tool sets `result.isError` to `true`.

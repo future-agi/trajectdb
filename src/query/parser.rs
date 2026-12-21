@@ -546,6 +546,24 @@ impl Parser<'_> {
         ))
     }
 
+    fn parse_optional_branch_clause(&mut self) -> Result<(Option<crate::storage::iceberg_catalog::IcebergReadTarget>, Option<String>)> {
+        if self.peek_kw("AS") && self.peek_kw_at(1, "OF") && self.peek_kw_at(2, "BRANCH") {
+            self.advance(); // AS
+            self.advance(); // OF
+            self.advance(); // BRANCH
+            let b = self.expect_str_or_ident()?;
+            crate::storage::branching::validate_branch_name(&b)?;
+            return Ok((None, Some(b)));
+        }
+        if self.peek_kw("BRANCH") && matches!(self.peek_at(1), Token::StringLit(_) | Token::Ident(_)) {
+            self.advance(); // BRANCH
+            let b = self.expect_str_or_ident()?;
+            crate::storage::branching::validate_branch_name(&b)?;
+            return Ok((None, Some(b)));
+        }
+        Ok((self.parse_optional_time_travel()?, None))
+    }
+
     fn expect_bounded_usize(&mut self, label: &str, min: usize, max: usize) -> Result<usize> {
         let neg = if matches!(self.peek(), Token::Minus) {
             self.advance();
@@ -983,6 +1001,12 @@ impl Parser<'_> {
         if self.eat_kw("INSERT") {
             self.expect_kw("INTO")?;
             let (database, table) = self.parse_db_and_table_ident()?;
+            let mut branch: Option<String> = None;
+            if self.eat_kw("BRANCH") {
+                let b = self.expect_str_or_ident()?;
+                crate::storage::branching::validate_branch_name(&b)?;
+                branch = Some(b);
+            }
             let mut columns = Vec::new();
             if matches!(self.peek(), Token::LParen) {
                 self.advance();
@@ -1023,11 +1047,17 @@ impl Parser<'_> {
                     break;
                 }
             }
+            if branch.is_none() && self.eat_kw("BRANCH") {
+                let b = self.expect_str_or_ident()?;
+                crate::storage::branching::validate_branch_name(&b)?;
+                branch = Some(b);
+            }
             return Ok(Statement::InsertInto {
                 database,
                 table,
                 columns,
                 values,
+                branch,
             });
         }
         if self.eat_kw("UPDATE") {
@@ -2802,23 +2832,31 @@ impl Parser<'_> {
             from_alias,
             from_column_aliases,
             time_travel,
+            branch,
         ) = if has_from {
             let (tbl, raw) = self.parse_table_ref_with_raw()?;
             let mut is_final = self.eat_kw("FINAL");
-            let mut time_travel = self.parse_optional_time_travel()?;
+            let (mut time_travel, mut branch) = self.parse_optional_branch_clause()?;
             let alias = self.parse_optional_alias()?;
             let col_aliases = if alias.is_some() {
                 self.parse_optional_column_aliases()?
             } else {
                 Vec::new()
             };
-            if time_travel.is_none() {
-                time_travel = self.parse_optional_time_travel()?;
+            if time_travel.is_none() && branch.is_none() {
+                let (tt, br) = self.parse_optional_branch_clause()?;
+                time_travel = tt;
+                branch = br;
+            } else if branch.is_none() && self.peek_kw("BRANCH") && matches!(self.peek_at(1), Token::StringLit(_) | Token::Ident(_)) {
+                self.advance();
+                let b = self.expect_str_or_ident()?;
+                crate::storage::branching::validate_branch_name(&b)?;
+                branch = Some(b);
             }
             if self.eat_kw("FINAL") {
                 is_final = true;
             }
-            (tbl, raw, is_final, alias, col_aliases, time_travel)
+            (tbl, raw, is_final, alias, col_aliases, time_travel, branch)
         } else {
             (
                 TableRef::MaterializedView("__dual__".into()),
@@ -2826,6 +2864,7 @@ impl Parser<'_> {
                 false,
                 None,
                 Vec::new(),
+                None,
                 None,
             )
         };
@@ -3191,6 +3230,7 @@ impl Parser<'_> {
             from_alias,
             from_column_aliases,
             time_travel,
+            branch,
             joins,
             array_joins,
             sample,
@@ -3445,6 +3485,7 @@ impl Parser<'_> {
                         from_alias: None,
                         from_column_aliases: Vec::new(),
                         time_travel: None,
+                        branch: None,
                         joins: Vec::new(),
                         array_joins: Vec::new(),
                         sample: None,
@@ -3552,6 +3593,9 @@ impl Parser<'_> {
                 || self.peek_kw_at(1, "ANTI")
                 || self.peek_kw_at(1, "ASOF"))
         {
+            return Ok(None);
+        }
+        if self.peek_kw("BRANCH") && matches!(self.peek_at(1), Token::StringLit(_) | Token::Ident(_)) {
             return Ok(None);
         }
         if let Token::Ident(s) = self.peek()
@@ -3809,6 +3853,7 @@ impl Parser<'_> {
                                 from_alias: None,
                                 from_column_aliases: Vec::new(),
                                 time_travel: None,
+                                branch: None,
                                 joins: Vec::new(),
                                 array_joins: Vec::new(),
                                 sample: None,
@@ -4288,15 +4333,13 @@ impl Parser<'_> {
         Ok(out)
     }
 
-    /// Target type of `expr::type` and `CAST(expr AS type)`. Besides what
-    /// [`Self::parse_clickhouse_type`] reads, accept the PostgreSQL names spelled with several
-    /// words, which drivers send as bind casts (SQLAlchemy's asyncpg dialect writes
-    /// `$1::timestamp with time zone`, `TRA-225`): `double precision`, `character varying[(n)]`
-    /// and `timestamp|time [(p)] with|without time zone`, the names PGwire Describe also reads
-    /// whole. Each comes back in a spelling that `CustomColType::parse_ch_type` reads, so the
-    /// cast also evaluates; `time` stays unsupported there, as it is in its one-word form. DDL
-    /// column types do not use this.
-    fn parse_cast_target_type(&mut self) -> Result<String> {
+    /// Parse a SQL / ClickHouse column or cast type expression.
+    /// Besides what [`Self::parse_clickhouse_type`] reads, accept standard multi-word PostgreSQL
+    /// type names: `double precision`, `character varying[(n)]`, and
+    /// `timestamp|time [(p)] with|without time zone`. Each comes back in a spelling that
+    /// `CustomColType::parse_ch_type` reads (`time` stays unsupported there, as in its one-word
+    /// form). Shared by `CREATE TABLE`, `ALTER TABLE`, `CREATE DICTIONARY`, `CAST`, and `::`.
+    fn parse_sql_column_type(&mut self) -> Result<String> {
         let ty = self.parse_clickhouse_type()?;
         let upper = ty.to_ascii_uppercase();
         let base = upper.split('(').next().unwrap_or("").trim_end().to_string();
@@ -4351,6 +4394,24 @@ impl Parser<'_> {
                 })
             }
             _ => Ok(ty),
+        }
+    }
+
+    /// Target type of `expr::type` and `CAST(expr AS type)`.
+    fn parse_cast_target_type(&mut self) -> Result<String> {
+        self.parse_sql_column_type()
+    }
+
+    /// Column type for DDL (`CREATE`/`ALTER`/`DICTIONARY`): below `LEVEL_ORDER_BY_WINDOW_EVAL`
+    /// on replicated apply, restrict to the earlier single-token grammar so older followers never
+    /// diverge on multi-word SQL type spellings.
+    fn parse_ddl_column_type(&mut self) -> Result<String> {
+        if crate::cluster::apply_level::replicated_apply_below(
+            crate::cluster::apply_level::LEVEL_ORDER_BY_WINDOW_EVAL,
+        ) {
+            self.parse_clickhouse_type()
+        } else {
+            self.parse_sql_column_type()
         }
     }
 
@@ -4579,7 +4640,7 @@ impl Parser<'_> {
             let mut columns = Vec::new();
             while !matches!(self.peek(), Token::RParen | Token::Eof) {
                 let col_name = self.expect_str_or_ident()?;
-                let ch_type = self.parse_clickhouse_type()?;
+                let ch_type = self.parse_ddl_column_type()?;
                 let mut default_expr = None;
                 let mut comment = None;
                 loop {
@@ -4765,7 +4826,7 @@ impl Parser<'_> {
                     continue;
                 }
                 let col_name = self.expect_str_or_ident()?;
-                let raw_type = self.parse_clickhouse_type()?;
+                let raw_type = self.parse_ddl_column_type()?;
                 let mut primary_key = false;
                 let mut not_null = false;
                 let mut default_expr: Option<Expr> = None;
@@ -5594,7 +5655,7 @@ impl Parser<'_> {
                     let _ = self.eat_kw("COLUMN");
                     let if_not_exists = self.parse_if_not_exists()?;
                     let col_name = self.expect_str_or_ident()?;
-                    let ch_type = self.parse_clickhouse_type()?;
+                    let ch_type = self.parse_ddl_column_type()?;
                     let mut primary_key = false;
                     let mut not_null = false;
                     let mut default_expr: Option<Expr> = None;
@@ -5763,7 +5824,7 @@ impl Parser<'_> {
                     let _ = self.eat_kw("COLUMN");
                     let if_exists = self.parse_if_exists()?;
                     let name = self.expect_str_or_ident()?;
-                    let ch_type = self.parse_clickhouse_type()?;
+                    let ch_type = self.parse_ddl_column_type()?;
                     let mut default_expr: Option<Expr> = None;
                     let mut materialized_expr: Option<Expr> = None;
                     let mut alias_expr: Option<Expr> = None;

@@ -76,7 +76,7 @@ use crate::crypto::tls::{MaybeTlsStream, TlsClientConfig};
 use crate::engine::TrajectDb;
 use crate::error::{DbError, Result};
 use crate::model::ids::now_unix_nanos;
-use crate::storage::custom_tables::CustomRow;
+use crate::storage::custom_tables::{CtColPred, CustomColType, CustomRow};
 use crate::storage::object_store::ObjectStore;
 use crate::streaming::{
     connect_validated_stream, load_sealed_envelope, parse_host_port, save_sealed_envelope,
@@ -355,9 +355,9 @@ pub struct PgMirrorConfig {
     /// Optional periodic idle-slot `pg_logical_emit_message` heartbeat interval to safely advance
     /// `confirmed_flush_lsn` and reclaim `pg_wal` on low-traffic publications.
     pub heartbeat_interval: Option<Duration>,
-    /// Maximum cached rows in the in-memory bounded TOAST hydration cache (default `4096`).
+    /// Maximum cached rows in the in-memory bounded TOAST hydration cache (default `65536`).
     pub toast_cache_max_entries: usize,
-    /// Maximum cached bytes in the in-memory bounded TOAST hydration cache (default `32 MiB`).
+    /// Maximum cached bytes in the in-memory bounded TOAST hydration cache (default `64 MiB`).
     pub toast_cache_max_bytes: usize,
     /// Row-level poison-pill error policy (`FailClosed` default or `DeadLetter`).
     pub error_policy: PgCdcErrorPolicy,
@@ -462,8 +462,8 @@ impl PgMirrorConfig {
             tx_spill_threshold_bytes: None,
             max_tx_spill_bytes: 4 * 1024 * 1024 * 1024, // 4 GiB spill ceiling
             heartbeat_interval: None,
-            toast_cache_max_entries: 4096,
-            toast_cache_max_bytes: 32 * 1024 * 1024,
+            toast_cache_max_entries: 65_536,
+            toast_cache_max_bytes: 64 * 1024 * 1024,
             error_policy: PgCdcErrorPolicy::FailClosed,
             checkpoint_path: checkpoint_path.into(),
             allow_rebootstrap_on_missing_checkpoint: false,
@@ -1809,6 +1809,10 @@ pub enum PgReplFrame {
 pub struct PgWireClient {
     stream: Option<MaybeTlsStream>,
     timeout: Duration,
+    cur_read_timeout: Option<Duration>,
+    read_buf: Vec<u8>,
+    read_pos: usize,
+    read_end: usize,
     backend_key: Option<(i32, i32)>,
     server_version_num: u32,
     copy_out_aborted: bool,
@@ -1882,6 +1886,10 @@ impl PgWireClient {
         let mut client = Self {
             stream: Some(stream),
             timeout: cfg.socket_timeout,
+            cur_read_timeout: Some(cfg.socket_timeout),
+            read_buf: vec![0u8; 64 * 1024],
+            read_pos: 0,
+            read_end: 0,
             backend_key: None,
             server_version_num: 0,
             copy_out_aborted: false,
@@ -1910,6 +1918,8 @@ impl PgWireClient {
     /// `BackendKeyData` so the backend aborts any in-progress `COPY OUT` without draining.
     pub fn cancel_and_abort(&mut self, cfg: &PgMirrorConfig) {
         self.copy_out_aborted = true;
+        self.read_pos = 0;
+        self.read_end = 0;
         let _ = self.stream.take();
         if let Some((pid, secret)) = self.backend_key.take() {
             let cancel_timeout = cfg.socket_timeout.min(Duration::from_secs(2));
@@ -2146,9 +2156,76 @@ impl PgWireClient {
         Ok(())
     }
 
+    fn set_operation_timeout(&mut self, dur: Duration) {
+        self.timeout = dur;
+        if let Some(s) = self.stream.as_mut() {
+            let _ = s.set_read_timeout(Some(dur));
+            let _ = s.set_write_timeout(Some(dur));
+            self.cur_read_timeout = Some(dur);
+        }
+    }
+
+    fn set_read_timeout_if_needed(&mut self, dur: Duration) -> Result<()> {
+        if self.cur_read_timeout != Some(dur) {
+            let _ = self.stream_mut()?.set_read_timeout(Some(dur));
+            self.cur_read_timeout = Some(dur);
+        }
+        Ok(())
+    }
+
+    fn read_exact_buffered(&mut self, mut dst: &mut [u8]) -> Result<()> {
+        let avail = self.read_end.saturating_sub(self.read_pos);
+        if avail > 0 {
+            let take = avail.min(dst.len());
+            dst[..take].copy_from_slice(&self.read_buf[self.read_pos..self.read_pos + take]);
+            self.read_pos += take;
+            dst = &mut dst[take..];
+            if self.read_pos == self.read_end {
+                self.read_pos = 0;
+                self.read_end = 0;
+            }
+            if dst.is_empty() {
+                return Ok(());
+            }
+        }
+        self.set_read_timeout_if_needed(self.timeout)?;
+        if dst.len() >= self.read_buf.len() {
+            self.stream_mut()?.read_exact(dst)?;
+            return Ok(());
+        }
+        while !dst.is_empty() {
+            let stream = self.stream.as_mut().ok_or_else(|| {
+                DbError::Http("PostgreSQL connection is closed/aborted".into())
+            })?;
+            match stream.read(&mut self.read_buf) {
+                Ok(0) => {
+                    return Err(DbError::Io(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "PostgreSQL connection closed (EOF)",
+                    )));
+                }
+                Ok(n) => {
+                    let take = n.min(dst.len());
+                    dst[..take].copy_from_slice(&self.read_buf[..take]);
+                    dst = &mut dst[take..];
+                    if take < n {
+                        self.read_pos = take;
+                        self.read_end = n;
+                    } else {
+                        self.read_pos = 0;
+                        self.read_end = 0;
+                    }
+                }
+                Err(ref e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(DbError::Io(e)),
+            }
+        }
+        Ok(())
+    }
+
     fn read_backend_msg(&mut self) -> Result<(u8, Vec<u8>)> {
         let mut hdr = [0u8; 5];
-        self.stream_mut()?.read_exact(&mut hdr)?;
+        self.read_exact_buffered(&mut hdr)?;
         let tag = hdr[0];
         let total_len = u32::from_be_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]) as usize;
         if total_len < 4 {
@@ -2165,53 +2242,50 @@ impl PgWireClient {
         }
         let mut body = vec![0u8; body_len];
         if body_len > 0 {
-            self.stream_mut()?.read_exact(&mut body)?;
+            self.read_exact_buffered(&mut body)?;
         }
         Ok((tag, body))
     }
 
     fn read_backend_msg_poll(&mut self, poll_timeout: Duration) -> Result<Option<(u8, Vec<u8>)>> {
-        let timeout = self.timeout;
-        let max_message_bytes = self.max_message_bytes;
-        let stream = self.stream_mut()?;
-        let _ = stream.set_read_timeout(Some(poll_timeout));
-        let mut hdr = [0u8; 5];
-        let mut read_n = 0usize;
-        while read_n < 5 {
-            match stream.read(&mut hdr[read_n..]) {
-                Ok(0) => {
-                    let _ = stream.set_read_timeout(Some(timeout));
-                    return Err(DbError::Http(
-                        "PostgreSQL replication connection closed (EOF)".into(),
-                    ));
-                }
-                Ok(n) => {
-                    read_n += n;
-                    if read_n < 5 {
-                        // Mid-header: switch back to full socket timeout so partial frames finish cleanly.
-                        let _ = stream.set_read_timeout(Some(timeout));
+        if self.read_pos == self.read_end {
+            self.read_pos = 0;
+            self.read_end = 0;
+            self.set_read_timeout_if_needed(poll_timeout)?;
+            loop {
+                let stream = self.stream.as_mut().ok_or_else(|| {
+                    DbError::Http("PostgreSQL connection is closed/aborted".into())
+                })?;
+                match stream.read(&mut self.read_buf) {
+                    Ok(0) => {
+                        let _ = self.set_read_timeout_if_needed(self.timeout);
+                        return Err(DbError::Http(
+                            "PostgreSQL replication connection closed (EOF)".into(),
+                        ));
                     }
-                }
-                Err(ref e) if e.kind() == io::ErrorKind::Interrupted => {
-                    continue;
-                }
-                Err(e)
-                    if read_n == 0
-                        && matches!(
+                    Ok(n) => {
+                        self.read_pos = 0;
+                        self.read_end = n;
+                        break;
+                    }
+                    Err(ref e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(e)
+                        if matches!(
                             e.kind(),
                             io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
                         ) =>
-                {
-                    let _ = stream.set_read_timeout(Some(timeout));
-                    return Ok(None);
-                }
-                Err(e) => {
-                    let _ = stream.set_read_timeout(Some(timeout));
-                    return Err(DbError::Io(e));
+                    {
+                        return Ok(None);
+                    }
+                    Err(e) => {
+                        let _ = self.set_read_timeout_if_needed(self.timeout);
+                        return Err(DbError::Io(e));
+                    }
                 }
             }
         }
-        let _ = stream.set_read_timeout(Some(timeout));
+        let mut hdr = [0u8; 5];
+        self.read_exact_buffered(&mut hdr)?;
         let tag = hdr[0];
         let total_len = u32::from_be_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]) as usize;
         if total_len < 4 {
@@ -2220,14 +2294,15 @@ impl PgWireClient {
             )));
         }
         let body_len = total_len - 4;
-        if body_len > max_message_bytes {
+        if body_len > self.max_message_bytes {
             return Err(DbError::PayloadTooLarge(format!(
-                "PostgreSQL wire frame body {body_len} bytes exceeds max {max_message_bytes}"
+                "PostgreSQL wire frame body {body_len} bytes exceeds max {}",
+                self.max_message_bytes
             )));
         }
         let mut body = vec![0u8; body_len];
         if body_len > 0 {
-            stream.read_exact(&mut body)?;
+            self.read_exact_buffered(&mut body)?;
         }
         Ok(Some((tag, body)))
     }
@@ -4165,6 +4240,26 @@ impl PgCdcSink for LocalTrajectDbSink {
             return Ok(None);
         }
         validate_pg_ident(target_table, "target_table")?;
+        // Fast path: query CustomTableStore directly with pushed-down order_by predicates,
+        // avoiding SQL formatting + parser + planner overhead on every TOAST hydration miss.
+        let store = self.db.custom_tables();
+        if let Some(resolved) = store.resolve_table_name(target_table)
+            && let Ok(schema) = store.describe_table(&resolved)
+            && let Some(preds) = build_direct_pk_preds(&schema, pk_filters)
+        {
+            let rows = store.read_rows_filtered_with_final(
+                &resolved,
+                true,
+                &preds,
+                None,
+                Some(1),
+            )?;
+            let Some(map) = rows.into_iter().next() else {
+                return Ok(None);
+            };
+            verify_fetched_row_pk(target_table, pk_filters, &map)?;
+            return Ok(Some(map));
+        }
         let where_clause = build_pk_where_clause(pk_filters, false)?;
         let sql = format!("SELECT * FROM `{target_table}` FINAL WHERE {where_clause} LIMIT 1");
         let res = self.db.query(&sql)?;
@@ -4252,7 +4347,8 @@ impl PgCdcSink for LocalTrajectDbSink {
 }
 
 /// Remote HTTP/HTTPS sink posting DDL + gzip-compressed `FORMAT JSONEachRow` batches directly to
-/// a TrajectDB Coordinator (`:4318`) with automatic retries on transient 502/503/504 responses.
+/// a TrajectDB Coordinator (`:4318`) with persistent HTTP/1.1 keep-alive connection reuse and
+/// automatic retries on transient 502/503/504 responses.
 #[derive(Clone)]
 pub struct RemoteHttpTrajectDbSink {
     pub host: String,
@@ -4264,6 +4360,7 @@ pub struct RemoteHttpTrajectDbSink {
     pub network_policy: NetworkEndpointPolicy,
     pub timeout: Duration,
     pub max_retries: usize,
+    keepalive_conn: Arc<Mutex<Option<MaybeTlsStream>>>,
 }
 
 impl RemoteHttpTrajectDbSink {
@@ -4302,6 +4399,7 @@ impl RemoteHttpTrajectDbSink {
             network_policy,
             timeout: Duration::from_secs(30),
             max_retries: 4,
+            keepalive_conn: Arc::new(Mutex::new(None)),
         })
     }
 
@@ -4373,17 +4471,8 @@ impl RemoteHttpTrajectDbSink {
         idempotency_key: Option<&str>,
         force_writer_read: bool,
     ) -> Result<(u16, String)> {
-        let mut stream = connect_validated_stream(
-            &self.host,
-            self.port,
-            self.use_tls,
-            Some(&self.host),
-            self.tls_config.as_ref(),
-            self.timeout,
-            &self.network_policy,
-        )?;
         let mut req = format!(
-            "POST {path_and_query} HTTP/1.1\r\nHost: {}:{}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n",
+            "POST {path_and_query} HTTP/1.1\r\nHost: {}:{}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: keep-alive\r\n",
             self.host,
             self.port,
             body.len()
@@ -4407,29 +4496,347 @@ impl RemoteHttpTrajectDbSink {
         req.push_str("\r\n");
         let mut wire = req.into_bytes();
         wire.extend_from_slice(body);
-        stream.write_all(&wire)?;
-        stream.flush()?;
 
-        let mut raw = Vec::new();
-        let mut buf = [0u8; 8192];
-        loop {
-            match stream.read(&mut buf) {
-                Ok(0) => break,
-                Ok(n) => {
-                    if raw.len().saturating_add(n) > MAX_SINK_HTTP_RESPONSE_BYTES {
-                        return Err(DbError::PayloadTooLarge(format!(
-                            "TrajectDB HTTP sink response exceeded {} bytes",
-                            MAX_SINK_HTTP_RESPONSE_BYTES
-                        )));
-                    }
-                    raw.extend_from_slice(&buf[..n]);
+        let mut pooled = self
+            .keepalive_conn
+            .lock()
+            .ok()
+            .and_then(|mut g| g.take());
+
+        for reused in [true, false] {
+            let mut stream = if reused {
+                let Some(s) = pooled.take() else {
+                    continue;
+                };
+                s
+            } else {
+                connect_validated_stream(
+                    &self.host,
+                    self.port,
+                    self.use_tls,
+                    Some(&self.host),
+                    self.tls_config.as_ref(),
+                    self.timeout,
+                    &self.network_policy,
+                )?
+            };
+
+            if let Err(e) = stream.write_all(&wire).and_then(|()| stream.flush()) {
+                if reused {
+                    continue;
                 }
-                Err(ref e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                Err(e) => return Err(DbError::Io(e)),
+                return Err(DbError::Io(e));
+            }
+            match read_http_response_from_stream(&mut stream) {
+                Ok((status, resp_body, can_keepalive)) => {
+                    if can_keepalive && let Ok(mut g) = self.keepalive_conn.lock() {
+                        *g = Some(stream);
+                    }
+                    return Ok((status, resp_body));
+                }
+                Err(HttpStreamReadError::ClosedBeforeResponse) if reused => {
+                    // Server closed the idle keep-alive socket before reading our request; dial fresh.
+                    continue;
+                }
+                Err(HttpStreamReadError::Other(e)) => return Err(e),
+                Err(HttpStreamReadError::ClosedBeforeResponse) => {
+                    return Err(DbError::Http(
+                        "truncated HTTP response from TrajectDB sink".into(),
+                    ));
+                }
             }
         }
-        decode_http_response(&raw)
+        Err(DbError::Http("TrajectDB HTTP sink failed".into()))
     }
+}
+
+fn build_direct_pk_preds(
+    schema: &crate::storage::custom_tables::CustomTableSchema,
+    pk_filters: &[(String, JsonValue)],
+) -> Option<Vec<CtColPred>> {
+    let mut preds = Vec::with_capacity(pk_filters.len());
+    for (col_name, val) in pk_filters {
+        let col = schema
+            .columns
+            .iter()
+            .find(|c| c.name.eq_ignore_ascii_case(col_name))?;
+        let mut inner = &col.col_type;
+        while let CustomColType::Nullable(b) | CustomColType::LowCardinality(b) = inner {
+            inner = b;
+        }
+        match (inner, val) {
+            (
+                CustomColType::String | CustomColType::FixedString(_) | CustomColType::Uuid,
+                JsonValue::String(s),
+            ) => {
+                preds.push(CtColPred::EqStr(col.name.clone(), s.clone()));
+            }
+            (
+                CustomColType::Int8
+                | CustomColType::Int16
+                | CustomColType::Int32
+                | CustomColType::Int64
+                | CustomColType::UInt8
+                | CustomColType::UInt16
+                | CustomColType::UInt32
+                | CustomColType::UInt64,
+                JsonValue::Int(n),
+            ) if n.unsigned_abs() <= (1u64 << 53) => {
+                preds.push(CtColPred::EqNum(col.name.clone(), *n as f64));
+            }
+            (CustomColType::Float32 | CustomColType::Float64, JsonValue::Float(f))
+                if f.is_finite() =>
+            {
+                preds.push(CtColPred::EqNum(col.name.clone(), *f));
+            }
+            (CustomColType::Float32 | CustomColType::Float64, JsonValue::Int(n))
+                if n.unsigned_abs() <= (1u64 << 53) =>
+            {
+                preds.push(CtColPred::EqNum(col.name.clone(), *n as f64));
+            }
+            _ => return None,
+        }
+    }
+    Some(preds)
+}
+
+enum HttpStreamReadError {
+    ClosedBeforeResponse,
+    Other(DbError),
+}
+
+fn read_http_response_from_stream(
+    stream: &mut MaybeTlsStream,
+) -> std::result::Result<(u16, String, bool), HttpStreamReadError> {
+    let mut raw = Vec::new();
+    let mut buf = [0u8; 8192];
+
+    let read_more =
+        |stream: &mut MaybeTlsStream, raw: &mut Vec<u8>, buf: &mut [u8; 8192]| -> std::result::Result<usize, HttpStreamReadError> {
+            loop {
+                match stream.read(buf) {
+                    Ok(0) => return Ok(0),
+                    Ok(n) => {
+                        if raw.len().saturating_add(n) > MAX_SINK_HTTP_RESPONSE_BYTES {
+                            return Err(HttpStreamReadError::Other(DbError::PayloadTooLarge(
+                                format!(
+                                    "TrajectDB HTTP sink response exceeded {} bytes",
+                                    MAX_SINK_HTTP_RESPONSE_BYTES
+                                ),
+                            )));
+                        }
+                        raw.extend_from_slice(&buf[..n]);
+                        return Ok(n);
+                    }
+                    Err(ref e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(e) => {
+                        if raw.is_empty()
+                            && matches!(
+                                e.kind(),
+                                io::ErrorKind::ConnectionReset
+                                    | io::ErrorKind::BrokenPipe
+                                    | io::ErrorKind::ConnectionAborted
+                                    | io::ErrorKind::UnexpectedEof
+                            )
+                        {
+                            return Err(HttpStreamReadError::ClosedBeforeResponse);
+                        }
+                        return Err(HttpStreamReadError::Other(DbError::Io(e)));
+                    }
+                }
+            }
+        };
+
+    // 1. Parse HTTP status & headers, skipping any 1xx interim blocks (e.g. `100 Continue`).
+    let mut offset = 0usize;
+    let (status, is_chunked, content_length, explicit_keepalive, body_start) = loop {
+        let rel_split = loop {
+            if let Some(rem) = raw.get(offset..)
+                && let Some(pos) = rem.windows(4).position(|w| w == b"\r\n\r\n")
+            {
+                break pos;
+            }
+            let n = read_more(stream, &mut raw, &mut buf)?;
+            if n == 0 {
+                if raw.is_empty() {
+                    return Err(HttpStreamReadError::ClosedBeforeResponse);
+                }
+                return Err(HttpStreamReadError::Other(DbError::Http(
+                    "malformed HTTP response from TrajectDB sink".into(),
+                )));
+            }
+        };
+        let head = std::str::from_utf8(&raw[offset..offset + rel_split]).map_err(|_| {
+            HttpStreamReadError::Other(DbError::Http("non-UTF-8 HTTP response headers".into()))
+        })?;
+        let status: u16 = head
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|c| c.parse().ok())
+            .ok_or_else(|| {
+                HttpStreamReadError::Other(DbError::Http(format!(
+                    "missing HTTP status line: {head}"
+                )))
+            })?;
+        let next_off = offset + rel_split + 4;
+        if (100..200).contains(&status) {
+            offset = next_off;
+            continue;
+        }
+        let mut is_chunked = false;
+        let mut content_length: Option<usize> = None;
+        let mut saw_keepalive = false;
+        let mut saw_close = false;
+        for line in head.lines().skip(1) {
+            if let Some((k, v)) = line.split_once(':') {
+                let key = k.trim();
+                if key.eq_ignore_ascii_case("transfer-encoding")
+                    && v.to_ascii_lowercase()
+                        .split(',')
+                        .any(|tok| tok.trim() == "chunked")
+                {
+                    is_chunked = true;
+                } else if key.eq_ignore_ascii_case("content-length")
+                    && let Ok(len) = v.trim().parse::<usize>()
+                {
+                    content_length = Some(len);
+                } else if key.eq_ignore_ascii_case("connection") {
+                    for tok in v.split(',') {
+                        let t = tok.trim();
+                        if t.eq_ignore_ascii_case("keep-alive") {
+                            saw_keepalive = true;
+                        } else if t.eq_ignore_ascii_case("close") {
+                            saw_close = true;
+                        }
+                    }
+                }
+            }
+        }
+        break (
+            status,
+            is_chunked,
+            content_length,
+            saw_keepalive && !saw_close,
+            next_off,
+        );
+    };
+
+    if is_chunked {
+        let mut out = Vec::new();
+        let mut pos = body_start;
+        loop {
+            // Read until CRLF terminating the chunk-size line.
+            let crlf = loop {
+                if let Some(p) = raw[pos..].windows(2).position(|w| w == b"\r\n") {
+                    break p;
+                }
+                let n = read_more(stream, &mut raw, &mut buf)?;
+                if n == 0 {
+                    return Err(HttpStreamReadError::Other(DbError::Http(
+                        "malformed chunked HTTP response: missing chunk size CRLF".into(),
+                    )));
+                }
+            };
+            let size_line = std::str::from_utf8(&raw[pos..pos + crlf]).map_err(|_| {
+                HttpStreamReadError::Other(DbError::Http(
+                    "non-UTF-8 HTTP chunk size line".into(),
+                ))
+            })?;
+            let hex_size = size_line.split(';').next().unwrap_or("").trim();
+            let chunk_len = usize::from_str_radix(hex_size, 16).map_err(|_| {
+                HttpStreamReadError::Other(DbError::Http(format!(
+                    "invalid HTTP chunk size '{hex_size}'"
+                )))
+            })?;
+            pos += crlf + 2;
+            if chunk_len == 0 {
+                // Consume optional trailer headers and final CRLF.
+                loop {
+                    while raw.len().saturating_sub(pos) < 2 {
+                        let n = read_more(stream, &mut raw, &mut buf)?;
+                        if n == 0 {
+                            return Err(HttpStreamReadError::Other(DbError::Http(
+                                "truncated chunked HTTP response trailer".into(),
+                            )));
+                        }
+                    }
+                    if &raw[pos..pos + 2] == b"\r\n" {
+                        pos += 2;
+                        break;
+                    }
+                    let trailer_crlf = loop {
+                        if let Some(p) = raw[pos..].windows(2).position(|w| w == b"\r\n") {
+                            break p;
+                        }
+                        let n = read_more(stream, &mut raw, &mut buf)?;
+                        if n == 0 {
+                            return Err(HttpStreamReadError::Other(DbError::Http(
+                                "truncated chunked HTTP response trailer".into(),
+                            )));
+                        }
+                    };
+                    pos += trailer_crlf + 2;
+                }
+                let can_keepalive = explicit_keepalive && pos == raw.len();
+                return Ok((
+                    status,
+                    String::from_utf8_lossy(&out).into_owned(),
+                    can_keepalive,
+                ));
+            }
+            if out.len().saturating_add(chunk_len) > MAX_SINK_HTTP_RESPONSE_BYTES {
+                return Err(HttpStreamReadError::Other(DbError::PayloadTooLarge(
+                    "decoded chunked HTTP response exceeded max response cap".into(),
+                )));
+            }
+            let needed = pos.saturating_add(chunk_len).saturating_add(2);
+            while raw.len() < needed {
+                let n = read_more(stream, &mut raw, &mut buf)?;
+                if n == 0 {
+                    return Err(HttpStreamReadError::Other(DbError::Http(
+                        "truncated chunked HTTP response body".into(),
+                    )));
+                }
+            }
+            out.extend_from_slice(&raw[pos..pos + chunk_len]);
+            pos += chunk_len;
+            if &raw[pos..pos + 2] != b"\r\n" {
+                return Err(HttpStreamReadError::Other(DbError::Http(
+                    "missing CRLF after HTTP chunk payload".into(),
+                )));
+            }
+            pos += 2;
+        }
+    }
+
+    if let Some(cl) = content_length {
+        if cl > MAX_SINK_HTTP_RESPONSE_BYTES {
+            return Err(HttpStreamReadError::Other(DbError::PayloadTooLarge(
+                format!(
+                    "TrajectDB HTTP sink response exceeded {} bytes",
+                    MAX_SINK_HTTP_RESPONSE_BYTES
+                ),
+            )));
+        }
+        let target_len = body_start.saturating_add(cl);
+        while raw.len() < target_len {
+            let n = read_more(stream, &mut raw, &mut buf)?;
+            if n == 0 {
+                return Err(HttpStreamReadError::Other(DbError::Http(
+                    "truncated HTTP response body from TrajectDB sink".into(),
+                )));
+            }
+        }
+        let can_keepalive = explicit_keepalive && raw.len() == target_len;
+        let body = String::from_utf8_lossy(&raw[body_start..target_len]).into_owned();
+        return Ok((status, body, can_keepalive));
+    }
+
+    // No Content-Length and not chunked: read until EOF; connection cannot be reused.
+    while read_more(stream, &mut raw, &mut buf)? > 0 {}
+    let body = String::from_utf8_lossy(&raw[body_start..]).into_owned();
+    Ok((status, body, false))
 }
 
 fn validate_http_header_value(val: &str, label: &str) -> Result<()> {
@@ -6435,14 +6842,44 @@ impl InFlightTx {
     }
 }
 
+/// Conservative check for whether a PostgreSQL column OID can ever be TOASTed (`'u'` in pgoutput).
+/// Known fixed-width inline scalar types are never TOASTed by PostgreSQL; all variable-length,
+/// composite, array, or unknown OIDs are conservatively treated as toastable.
+fn pg_oid_is_toastable(type_oid: u32) -> bool {
+    !matches!(
+        type_oid,
+        16   // bool
+        | 18 // "char"
+        | 20 // int8
+        | 21 // int2
+        | 23 // int4
+        | 26 // oid
+        | 700 // float4
+        | 701 // float8
+        | 1082 // date
+        | 1083 // time
+        | 1114 // timestamp
+        | 1184 // timestamptz
+        | 1186 // interval
+        | 1266 // timetz
+        | 2950 // uuid
+    )
+}
+
+fn rel_has_toastable_cols(rel: &PgRelation) -> bool {
+    rel.columns.iter().any(|c| pg_oid_is_toastable(c.type_oid))
+}
+
 /// Bounded in-memory hot-row cache accelerating `'u'` unchanged-TOAST hydrations (O(1) hit,
-/// strict entry & byte caps, exact invalidation on `Delete` and `Truncate`).
+/// strict entry & byte caps, generation-guarded FIFO eviction so hot re-writes never suffer
+/// stale-entry eviction or unbounded queue growth, exact invalidation on `Delete` and `Truncate`).
 struct ToastRowCache {
     max_entries: usize,
     max_bytes: usize,
     cur_bytes: usize,
-    map: HashMap<(String, String), (CustomRow, usize)>,
-    order: VecDeque<(String, String)>,
+    next_gen: u64,
+    map: HashMap<(String, String), (CustomRow, usize, u64)>,
+    order: VecDeque<((String, String), u64)>,
 }
 
 impl ToastRowCache {
@@ -6451,6 +6888,7 @@ impl ToastRowCache {
             max_entries,
             max_bytes,
             cur_bytes: 0,
+            next_gen: 1,
             map: HashMap::new(),
             order: VecDeque::new(),
         }
@@ -6459,7 +6897,7 @@ impl ToastRowCache {
     fn get(&self, target_table: &str, pk_key: &str) -> Option<&CustomRow> {
         self.map
             .get(&(target_table.to_string(), pk_key.to_string()))
-            .map(|(r, _)| r)
+            .map(|(r, _, _)| r)
     }
 
     fn put(&mut self, target_table: &str, pk_key: String, row: CustomRow) {
@@ -6475,31 +6913,46 @@ impl ToastRowCache {
             return;
         }
         let k = (target_table.to_string(), pk_key);
-        if let Some((_, old_est)) = self.map.remove(&k) {
+        if let Some((_, old_est, _)) = self.map.remove(&k) {
             self.cur_bytes = self.cur_bytes.saturating_sub(old_est);
         }
         while (self.map.len() >= self.max_entries || self.cur_bytes + est > self.max_bytes)
-            && let Some(evict_k) = self.order.pop_front()
+            && let Some((evict_k, evict_gen)) = self.order.pop_front()
         {
-            if let Some((_, eb)) = self.map.remove(&evict_k) {
+            if self
+                .map
+                .get(&evict_k)
+                .is_some_and(|(_, _, cur_gen)| *cur_gen == evict_gen)
+                && let Some((_, eb, _)) = self.map.remove(&evict_k)
+            {
                 self.cur_bytes = self.cur_bytes.saturating_sub(eb);
             }
         }
+        let entry_gen = self.next_gen;
+        self.next_gen = self.next_gen.wrapping_add(1);
         self.cur_bytes += est;
-        self.map.insert(k.clone(), (row, est));
-        self.order.push_back(k);
+        self.map.insert(k.clone(), (row, est, entry_gen));
+        self.order.push_back((k, entry_gen));
+        if self.order.len() > self.map.len().saturating_mul(2).saturating_add(64) {
+            let map_ref = &self.map;
+            self.order.retain(|(ek, eg)| {
+                map_ref
+                    .get(ek)
+                    .is_some_and(|(_, _, cur_gen)| *cur_gen == *eg)
+            });
+        }
     }
 
     fn remove(&mut self, target_table: &str, pk_key: &str) {
         let k = (target_table.to_string(), pk_key.to_string());
-        if let Some((_, eb)) = self.map.remove(&k) {
+        if let Some((_, eb, _)) = self.map.remove(&k) {
             self.cur_bytes = self.cur_bytes.saturating_sub(eb);
         }
     }
 
     fn invalidate_table(&mut self, target_table: &str) {
         let mut freed = 0usize;
-        self.map.retain(|(t, _), (_, eb)| {
+        self.map.retain(|(t, _), (_, eb, _)| {
             if t == target_table {
                 freed = freed.saturating_add(*eb);
                 false
@@ -6508,17 +6961,251 @@ impl ToastRowCache {
             }
         });
         self.cur_bytes = self.cur_bytes.saturating_sub(freed);
-        self.order.retain(|(t, _)| t != target_table);
+        self.order.retain(|((t, _), _)| t != target_table);
     }
 
     fn rename_column(&mut self, target_table: &str, old_name: &str, new_name: &str) {
-        for ((t, _), (row, _)) in &mut self.map {
+        for ((t, _), (row, _, _)) in &mut self.map {
             if t == target_table
                 && let Some(v) = row.remove(old_name)
             {
                 row.insert(new_name.to_string(), v);
             }
         }
+    }
+}
+
+/// O(1) index over committed-but-unflushed `pending_batches` for unchanged-TOAST hydration.
+#[derive(Default)]
+struct PendingToastIndex {
+    entries: HashMap<(String, String), Option<CustomRow>>,
+    truncated_tables: HashSet<String>,
+}
+
+impl PendingToastIndex {
+    fn record_ops(&mut self, ops: &[BufferedTxOp], toastable_targets: &HashSet<String>) {
+        for op in ops {
+            match op {
+                BufferedTxOp::Upsert {
+                    target_table,
+                    pk_values,
+                    row,
+                    ..
+                } => {
+                    if toastable_targets.contains(target_table) {
+                        self.entries.insert(
+                            (target_table.clone(), pk_canonical_key(pk_values)),
+                            Some(row.clone()),
+                        );
+                    }
+                }
+                BufferedTxOp::Delete {
+                    target_table,
+                    pk_values,
+                    ..
+                } => {
+                    if toastable_targets.contains(target_table) {
+                        self.entries.insert(
+                            (target_table.clone(), pk_canonical_key(pk_values)),
+                            None,
+                        );
+                    }
+                }
+                BufferedTxOp::Truncate { target_table, .. } => {
+                    self.entries.retain(|(t, _), _| t != target_table);
+                    self.truncated_tables.insert(target_table.clone());
+                }
+            }
+        }
+    }
+
+    /// Returns `Some(Some(row))` on live pending upsert, `Some(None)` on pending delete/truncate,
+    /// or `None` if `(target_table, pk_key)` was not touched in the current pending micro-batch.
+    fn lookup(&self, target_table: &str, pk_key: &str) -> Option<Option<&CustomRow>> {
+        if let Some(entry) = self
+            .entries
+            .get(&(target_table.to_string(), pk_key.to_string()))
+        {
+            return Some(entry.as_ref());
+        }
+        if self.truncated_tables.contains(target_table) {
+            return Some(None);
+        }
+        None
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.truncated_tables.clear();
+    }
+}
+
+/// Per-table row batcher used by `flush_committed_batches` and `flush_spilled_tx`.
+/// Coalesces interleaved multi-table WAL transactions into one bounded chunk per table while
+/// preserving exact commit order within each table and strict barriers around `TRUNCATE`.
+struct PerTableRowStager {
+    max_chunk_rows: usize,
+    max_chunk_bytes: usize,
+    max_total_bytes: usize,
+    tables: Vec<(String, Vec<CustomRow>, usize)>,
+    index: HashMap<String, usize>,
+    total_bytes: usize,
+}
+
+impl PerTableRowStager {
+    fn new(max_chunk_rows: usize, max_chunk_bytes: usize) -> Self {
+        let max_chunk_rows = max_chunk_rows.max(1);
+        let max_chunk_bytes = max_chunk_bytes.max(1024);
+        let max_total_bytes = max_chunk_bytes.saturating_mul(4).max(16 * 1024 * 1024);
+        Self {
+            max_chunk_rows,
+            max_chunk_bytes,
+            max_total_bytes,
+            tables: Vec::new(),
+            index: HashMap::new(),
+            total_bytes: 0,
+        }
+    }
+
+    fn push<F>(
+        &mut self,
+        target_table: String,
+        row: CustomRow,
+        row_est: usize,
+        flush_table: &mut F,
+    ) -> Result<()>
+    where
+        F: FnMut(&str, Vec<CustomRow>) -> Result<()>,
+    {
+        let idx = if let Some(&existing) = self.index.get(&target_table) {
+            existing
+        } else {
+            let new_idx = self.tables.len();
+            self.index.insert(target_table.clone(), new_idx);
+            self.tables.push((target_table, Vec::new(), 0));
+            new_idx
+        };
+
+        let table_full = {
+            let (_, ref rows, bytes) = self.tables[idx];
+            !rows.is_empty()
+                && (rows.len() >= self.max_chunk_rows
+                    || bytes.saturating_add(row_est) > self.max_chunk_bytes)
+        };
+        if table_full {
+            let (tbl, taken, bytes) = {
+                let entry = &mut self.tables[idx];
+                let taken = std::mem::take(&mut entry.1);
+                let bytes = entry.2;
+                entry.2 = 0;
+                (entry.0.clone(), taken, bytes)
+            };
+            self.total_bytes = self.total_bytes.saturating_sub(bytes);
+            if !taken.is_empty() {
+                flush_table(&tbl, taken)?;
+            }
+        } else if self.total_bytes > 0
+            && self.total_bytes.saturating_add(row_est) > self.max_total_bytes
+            && let Some((largest_idx, _)) = self
+                .tables
+                .iter()
+                .enumerate()
+                .filter(|(_, (_, rows, _))| !rows.is_empty())
+                .max_by_key(|(_, (_, _, b))| *b)
+        {
+            let (tbl, taken, bytes) = {
+                let entry = &mut self.tables[largest_idx];
+                let taken = std::mem::take(&mut entry.1);
+                let bytes = entry.2;
+                entry.2 = 0;
+                (entry.0.clone(), taken, bytes)
+            };
+            self.total_bytes = self.total_bytes.saturating_sub(bytes);
+            if !taken.is_empty() {
+                flush_table(&tbl, taken)?;
+            }
+        }
+
+        let entry = &mut self.tables[idx];
+        entry.1.push(row);
+        entry.2 = entry.2.saturating_add(row_est);
+        self.total_bytes = self.total_bytes.saturating_add(row_est);
+        Ok(())
+    }
+
+    fn flush_all<F>(&mut self, flush_table: &mut F) -> Result<()>
+    where
+        F: FnMut(&str, Vec<CustomRow>) -> Result<()>,
+    {
+        for (tbl, rows, _) in self.tables.drain(..) {
+            if !rows.is_empty() {
+                flush_table(&tbl, rows)?;
+            }
+        }
+        self.index.clear();
+        self.total_bytes = 0;
+        Ok(())
+    }
+}
+
+struct CachedRelInfo {
+    full_key: String,
+    target_table: String,
+    mirrored: bool,
+}
+
+/// Shared monotonic WAL lag tracker synchronized between `run_replication_loop` and the
+/// background streaming WAL lag sampler thread (`pg_current_wal_lsn()` / `pg_last_wal_replay_lsn()`).
+struct StreamingLagTracker {
+    confirmed_lsn: AtomicU64,
+    server_wal_end: AtomicU64,
+    update_mu: Mutex<()>,
+}
+
+impl StreamingLagTracker {
+    fn new(confirmed_lsn: u64, initial_wal_end: u64) -> Self {
+        Self {
+            confirmed_lsn: AtomicU64::new(confirmed_lsn),
+            server_wal_end: AtomicU64::new(initial_wal_end.max(confirmed_lsn)),
+            update_mu: Mutex::new(()),
+        }
+    }
+
+    fn current_wal_end(&self) -> u64 {
+        self.server_wal_end.load(Ordering::Acquire)
+    }
+
+    fn observe_server_wal_end(&self, wal_end: u64) -> u64 {
+        if wal_end == 0 {
+            return self.server_wal_end.load(Ordering::Acquire);
+        }
+        self.server_wal_end
+            .fetch_max(wal_end, Ordering::AcqRel)
+            .max(wal_end)
+    }
+
+    fn record_and_publish(
+        &self,
+        metrics: &PgMirrorMetrics,
+        server_wal_end: u64,
+        confirmed_lsn: u64,
+        max_lag_alert: Option<u64>,
+    ) -> (u64, u64) {
+        let _guard = self.update_mu.lock().ok();
+        let eff_confirmed = if confirmed_lsn > 0 {
+            self.confirmed_lsn
+                .fetch_max(confirmed_lsn, Ordering::AcqRel)
+                .max(confirmed_lsn)
+        } else {
+            self.confirmed_lsn.load(Ordering::Acquire)
+        };
+        let eff_wal_end = self
+            .server_wal_end
+            .fetch_max(server_wal_end.max(eff_confirmed), Ordering::AcqRel)
+            .max(server_wal_end)
+            .max(eff_confirmed);
+        metrics.update_lag(eff_wal_end, eff_confirmed, max_lag_alert);
+        (eff_wal_end, eff_confirmed)
     }
 }
 
@@ -7788,12 +8475,9 @@ impl PgMirrorRunner {
                 self.save_checkpoint_opts(&ck, false)?;
             }
         }
-        // Snapshot SQL connection no longer needed during streaming!
-        sql_conn.terminate();
-
         // 6. Start continuous `pgoutput` logical replication from durable `confirmed_flush_lsn`!
         let start_lsn = ck.confirmed_flush_lsn;
-        repl_conn.start_replication_with_options(
+        if let Err(e) = repl_conn.start_replication_with_options(
             &self.cfg.slot_name,
             start_lsn,
             &self.cfg.publication_name,
@@ -7801,23 +8485,38 @@ impl PgMirrorRunner {
             self.cfg.pgoutput_streaming,
             self.cfg.pgoutput_two_phase,
             self.cfg.pgoutput_messages || self.cfg.heartbeat_interval.is_some(),
-        )?;
+        ) {
+            sql_conn.terminate();
+            repl_conn.terminate();
+            return Err(e);
+        }
         entered_streaming.store(true, Ordering::Release);
         self.metrics.ready.store(true, Ordering::Release);
 
-        let stream_res = self.run_replication_loop(&mut repl_conn, &mut ck, shutdown);
+        // Keep `sql_conn` alive for the streaming WAL lag sampler so `trajectdb_pg_mirror_wal_lag_bytes`
+        // and `trajectdb_pg_mirror_lag_alert_active` track PostgreSQL's true server WAL end rather than
+        // only the logical walsender's decode position.
+        let stream_res = self.with_streaming_lag_sampler(
+            ck.confirmed_flush_lsn,
+            server_xlogpos,
+            Some(sql_conn),
+            shutdown,
+            |lag_tracker, eff_shutdown| {
+                self.run_replication_loop(&mut repl_conn, &mut ck, lag_tracker, eff_shutdown)
+            },
+        );
         self.metrics.ready.store(false, Ordering::Release);
         repl_conn.terminate();
         stream_res
     }
 
-    /// Query `pg_current_wal_lsn()` on a separate short SQL connection to update WAL lag metrics
-    /// and enforce `max_slot_lag_hard_abort_bytes` while COPY/backfill blocks before streaming.
-    fn sample_wal_lag_from_pg(&self, confirmed_flush_lsn: u64) -> Result<Option<u64>> {
-        let mut conn = PgWireClient::connect(&self.cfg, false)?;
-        let res = conn.simple_query("SELECT pg_current_wal_lsn()::text");
-        conn.terminate();
-        let sets = res?;
+    /// Query PostgreSQL's current WAL end LSN (`pg_current_wal_lsn()` on a primary, or
+    /// `pg_last_wal_replay_lsn()` on a standby in recovery) on an existing SQL connection.
+    fn query_server_wal_end_on_conn(conn: &mut PgWireClient) -> Result<Option<u64>> {
+        let sets = conn.simple_query(
+            "SELECT CASE WHEN pg_is_in_recovery() THEN pg_last_wal_replay_lsn()::text \
+             ELSE pg_current_wal_lsn()::text END",
+        )?;
         let Some(lsn_str) = sets
             .first()
             .and_then(|r| r.rows.first())
@@ -7826,7 +8525,18 @@ impl PgMirrorRunner {
         else {
             return Ok(None);
         };
-        let wal_end = parse_pg_lsn(lsn_str)?;
+        Ok(Some(parse_pg_lsn(lsn_str)?))
+    }
+
+    /// Query `pg_current_wal_lsn()` on a separate short SQL connection to update WAL lag metrics
+    /// and enforce `max_slot_lag_hard_abort_bytes` while COPY/backfill blocks before streaming.
+    fn sample_wal_lag_from_pg(&self, confirmed_flush_lsn: u64) -> Result<Option<u64>> {
+        let mut conn = PgWireClient::connect(&self.cfg, false)?;
+        let res = Self::query_server_wal_end_on_conn(&mut conn);
+        conn.terminate();
+        let Some(wal_end) = res? else {
+            return Ok(None);
+        };
         self.metrics.update_lag(
             wal_end.max(confirmed_flush_lsn),
             confirmed_flush_lsn,
@@ -7930,6 +8640,171 @@ impl PgMirrorRunner {
                 }
             });
             let res = f(&combined_shutdown);
+            stop.store(true, Ordering::Release);
+            let _ = sampler.join();
+            res
+        });
+
+        if let Some(fatal_err) = hard_abort_err.into_inner().ok().flatten() {
+            return Err(fatal_err);
+        }
+        body_res
+    }
+
+    /// Run `f` (the live logical replication loop) while a scoped background thread periodically
+    /// samples PostgreSQL's real WAL end (`pg_current_wal_lsn()` / `pg_last_wal_replay_lsn()`),
+    /// reusing a single SQL connection so `/metrics` WAL lag gauges and lag alerts reflect actual
+    /// slot backlog during streaming even when PostgreSQL's logical walsender reports only its
+    /// decode position in `XLogData` / `Keepalive` frames.
+    fn with_streaming_lag_sampler<T, F>(
+        &self,
+        initial_confirmed_lsn: u64,
+        floor_wal_end: u64,
+        initial_sql_conn: Option<PgWireClient>,
+        shutdown: &AtomicBool,
+        f: F,
+    ) -> Result<T>
+    where
+        F: FnOnce(&StreamingLagTracker, &AtomicBool) -> Result<T>,
+    {
+        let initial_wal_end = initial_confirmed_lsn
+            .max(self.metrics.server_wal_end_lsn.load(Ordering::Acquire))
+            .max(floor_wal_end);
+        let tracker = StreamingLagTracker::new(initial_confirmed_lsn, initial_wal_end);
+        tracker.record_and_publish(
+            &self.metrics,
+            initial_wal_end,
+            initial_confirmed_lsn,
+            self.cfg.max_slot_lag_bytes,
+        );
+
+        let stop = AtomicBool::new(false);
+        let hard_abort_err: Mutex<Option<DbError>> = Mutex::new(None);
+        let combined_shutdown = AtomicBool::new(shutdown.load(Ordering::Acquire));
+        let interval = self
+            .cfg
+            .status_interval
+            .clamp(Duration::from_millis(100), Duration::from_secs(10));
+
+        let body_res = std::thread::scope(|s| {
+            let stop_ref = &stop;
+            let hard_err_ref = &hard_abort_err;
+            let combined_ref = &combined_shutdown;
+            let tracker_ref = &tracker;
+            let sampler_timeout = self.cfg.socket_timeout.min(Duration::from_secs(1));
+            let sampler = s.spawn(move || {
+                let mut sql_conn = initial_sql_conn;
+                if let Some(c) = sql_conn.as_mut() {
+                    c.set_operation_timeout(sampler_timeout);
+                }
+                let mut last_sample = Instant::now() - interval;
+                let mut last_warn: Option<(String, Instant)> = None;
+                while !stop_ref.load(Ordering::Acquire) {
+                    if shutdown.load(Ordering::Acquire) {
+                        combined_ref.store(true, Ordering::Release);
+                        break;
+                    }
+                    if last_sample.elapsed() >= interval {
+                        last_sample = Instant::now();
+                        let sample_res: Result<Option<u64>> = match sql_conn.take() {
+                            Some(mut c) => match Self::query_server_wal_end_on_conn(&mut c) {
+                                Ok(v) => {
+                                    sql_conn = Some(c);
+                                    Ok(v)
+                                }
+                                Err(e) if is_fatal_cdc_error(&e) => {
+                                    c.terminate();
+                                    Err(e)
+                                }
+                                Err(_) => {
+                                    c.terminate();
+                                    if stop_ref.load(Ordering::Acquire) {
+                                        break;
+                                    }
+                                    match PgWireClient::connect(&self.cfg, false) {
+                                        Ok(mut fresh) => {
+                                            fresh.set_operation_timeout(sampler_timeout);
+                                            let r = Self::query_server_wal_end_on_conn(&mut fresh);
+                                            if r.is_ok() {
+                                                sql_conn = Some(fresh);
+                                            } else {
+                                                fresh.terminate();
+                                            }
+                                            r
+                                        }
+                                        Err(ce) => Err(ce),
+                                    }
+                                }
+                            },
+                            None => {
+                                if stop_ref.load(Ordering::Acquire) {
+                                    break;
+                                }
+                                match PgWireClient::connect(&self.cfg, false) {
+                                    Ok(mut fresh) => {
+                                        fresh.set_operation_timeout(sampler_timeout);
+                                        let r = Self::query_server_wal_end_on_conn(&mut fresh);
+                                        if r.is_ok() {
+                                            sql_conn = Some(fresh);
+                                        } else {
+                                            fresh.terminate();
+                                        }
+                                        r
+                                    }
+                                    Err(ce) => Err(ce),
+                                }
+                            }
+                        };
+                        if stop_ref.load(Ordering::Acquire) {
+                            break;
+                        }
+                        match sample_res {
+                            Ok(Some(measured_wal_end)) => {
+                                let (eff_wal_end, eff_confirmed) = tracker_ref.record_and_publish(
+                                    &self.metrics,
+                                    measured_wal_end,
+                                    0,
+                                    self.cfg.max_slot_lag_bytes,
+                                );
+                                if let Err(e) =
+                                    self.check_slot_lag_circuit_breaker(eff_wal_end, eff_confirmed)
+                                {
+                                    if let Ok(mut g) = hard_err_ref.lock() {
+                                        *g = Some(e);
+                                    }
+                                    combined_ref.store(true, Ordering::Release);
+                                    break;
+                                }
+                            }
+                            Ok(None) => {}
+                            Err(e) if is_fatal_cdc_error(&e) => {
+                                if let Ok(mut g) = hard_err_ref.lock() {
+                                    *g = Some(e);
+                                }
+                                combined_ref.store(true, Ordering::Release);
+                                break;
+                            }
+                            Err(e) => {
+                                let msg = redact_error_secrets(&e.to_string());
+                                let emit = last_warn.as_ref().is_none_or(|(prev, at)| {
+                                    *prev != msg || at.elapsed() >= Duration::from_secs(60)
+                                });
+                                if emit {
+                                    eprintln!(
+                                        "[WARN] pg-mirror: WAL lag sample during streaming failed ({msg}); lag gauges keep the last reading"
+                                    );
+                                    last_warn = Some((msg, Instant::now()));
+                                }
+                            }
+                        }
+                    }
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+                if let Some(c) = sql_conn {
+                    c.terminate();
+                }
+            });
+            let res = f(&tracker, &combined_shutdown);
             stop.store(true, Ordering::Release);
             let _ = sampler.join();
             res
@@ -9378,9 +10253,12 @@ impl PgMirrorRunner {
         &self,
         repl_conn: &mut PgWireClient,
         ck: &mut PgMirrorCheckpoint,
+        lag_tracker: &StreamingLagTracker,
         shutdown: &AtomicBool,
     ) -> Result<()> {
         let mut relations: HashMap<u32, PgRelation> = HashMap::new();
+        let mut rel_infos: HashMap<u32, CachedRelInfo> = HashMap::new();
+        let mut toastable_targets: HashSet<String> = HashSet::new();
         // Cached layouts of mirrored tables that use a reserved metadata column name.
         let mut reserved_layouts: HashSet<u32> = HashSet::new();
         let mut cur_tx = InFlightTx::default();
@@ -9395,6 +10273,7 @@ impl PgMirrorRunner {
             self.cfg.toast_cache_max_bytes,
         );
         let mut pending_batches: Vec<(u64, i64, Vec<BufferedTxOp>)> = Vec::new();
+        let mut pending_toast_index = PendingToastIndex::default();
         let mut pending_rows = 0usize;
         let mut last_flush = Instant::now();
         let mut last_status_sent = Instant::now();
@@ -9403,15 +10282,6 @@ impl PgMirrorRunner {
         let mut highest_received_lsn = ck.confirmed_flush_lsn;
         let mut highest_applied_lsn = ck.confirmed_flush_lsn.max(ck.applied_end_lsn);
         let mut last_acked_lsn = ck.confirmed_flush_lsn;
-        // TRA-373: start from the highest server WAL end already measured (the post-COPY or
-        // post-backfill `pg_current_wal_lsn()` reading, or an earlier session's last value), not
-        // from `confirmed_flush_lsn`. A logical walsender's keepalive `wal_end` is its decode
-        // position, which starts at the slot's `confirmed_flush_lsn`, so seeding with that resets
-        // the gauges to lag 0 at the first keepalive while the slot still retains the measured
-        // backlog. The server's WAL end only grows, so this stays a lower bound of the real one.
-        let mut last_server_wal_end = ck
-            .confirmed_flush_lsn
-            .max(self.metrics.server_wal_end_lsn.load(Ordering::Acquire));
 
         let min_prepare_hold = |preps: &HashMap<String, InFlightTx>| -> Option<u64> {
             preps.values().map(|tx| tx.prepare_hold_lsn.max(1)).min()
@@ -9455,13 +10325,11 @@ impl PgMirrorRunner {
                     payload,
                     ..
                 }) => {
-                    if wal_end > last_server_wal_end {
-                        last_server_wal_end = wal_end;
-                    }
+                    let eff_wal_end = lag_tracker.observe_server_wal_end(wal_end);
                     // Observe the hard slot-lag circuit breaker during active XLogData bursts (not
                     // only on idle Keepalives) and keep the walsender alive during long uncommitted
                     // transactions by repeating only already-acknowledged `last_acked_lsn`.
-                    self.check_slot_lag_circuit_breaker(last_server_wal_end, last_acked_lsn)?;
+                    self.check_slot_lag_circuit_breaker(eff_wal_end, last_acked_lsn)?;
                     xlog_frames_since_status = xlog_frames_since_status.wrapping_add(1);
                     if xlog_frames_since_status.is_multiple_of(128)
                         && last_status_sent.elapsed() >= self.cfg.status_interval
@@ -9475,8 +10343,9 @@ impl PgMirrorRunner {
                         self.metrics
                             .keepalives_sent_total
                             .fetch_add(1, Ordering::Relaxed);
-                        self.metrics.update_lag(
-                            last_server_wal_end,
+                        lag_tracker.record_and_publish(
+                            &self.metrics,
+                            eff_wal_end,
                             last_acked_lsn,
                             self.cfg.max_slot_lag_bytes,
                         );
@@ -9664,11 +10533,12 @@ impl PgMirrorRunner {
                                         repl_conn,
                                         &mut pending_batches,
                                         ck,
-                                        last_server_wal_end,
+                                        lag_tracker,
                                         min_prepare_hold(&prepared_txs),
                                         &mut highest_applied_lsn,
                                         &mut last_acked_lsn,
                                     )?;
+                                    pending_toast_index.clear();
                                     pending_rows = 0;
                                     last_flush = Instant::now();
                                     last_status_sent = Instant::now();
@@ -9761,6 +10631,21 @@ impl PgMirrorRunner {
                             let mirrored = allowed_filter
                                 .as_ref()
                                 .is_none_or(|f| f.contains(&full_key));
+                            let rel_id = rel.rel_id;
+                            let target_table = self
+                                .cfg
+                                .destination_table_name(&rel.namespace, &rel.name);
+                            if mirrored && rel_has_toastable_cols(&rel) {
+                                toastable_targets.insert(target_table.clone());
+                            }
+                            rel_infos.insert(
+                                rel_id,
+                                CachedRelInfo {
+                                    full_key,
+                                    target_table,
+                                    mirrored,
+                                },
+                            );
                             self.cache_relation(
                                 &mut relations,
                                 &mut reserved_layouts,
@@ -9777,32 +10662,33 @@ impl PgMirrorRunner {
                                     "received pgoutput INSERT for unknown relation OID {rel_id} without preceding Relation ('R') message"
                                 ))
                             })?;
-                            let full_key = format!("{}.{}", rel.namespace, rel.name);
-                            if allowed_filter
-                                .as_ref()
-                                .is_some_and(|f| !f.contains(&full_key))
-                            {
+                            let rel_info = rel_infos.get(&rel_id).ok_or_else(|| {
+                                DbError::Corruption(format!(
+                                    "received pgoutput INSERT for uncached relation OID {rel_id}"
+                                ))
+                            })?;
+                            if !rel_info.mirrored {
                                 continue;
                             }
+                            let full_key = rel_info.full_key.as_str();
                             let top_xid = active_stream_xid.unwrap_or(cur_tx.xid);
-                            if is_covered_by_backfill_snapshot(ck, &full_key, top_xid, wal_start) {
+                            if is_covered_by_backfill_snapshot(ck, full_key, top_xid, wal_start) {
                                 continue;
                             }
                             if reserved_layouts.contains(&rel_id) {
                                 self.check_cached_relation_layout(rel)?;
                             }
-                            let target =
-                                self.cfg.destination_table_name(&rel.namespace, &rel.name);
+                            let target = rel_info.target_table.as_str();
                             let op_res = (|| -> Result<BufferedTxOp> {
-                                let pk_cols = self.pk_columns_for_rel(rel, ck)?;
+                                let pk_cols = self.pk_columns_for_rel_key(rel, full_key, ck)?;
                                 let pk_values = extract_pk_values(rel, &pk_cols, &tuple)?;
                                 let row = self.build_row_from_tuple(rel, &tuple, None, false)?;
                                 Ok(BufferedTxOp::Upsert {
-                                    target_table: target.clone(),
+                                    target_table: target.to_string(),
                                     pk_values,
                                     row,
                                     is_insert: true,
-                                    source_key: Some(full_key.clone()),
+                                    source_key: Some(full_key.to_string()),
                                 })
                             })();
                             let tx_target = if let Some(sx) = active_stream_xid {
@@ -9822,7 +10708,7 @@ impl PgMirrorRunner {
                                         e,
                                         wal_start,
                                         tx_target.xid,
-                                        &full_key,
+                                        full_key,
                                         "INSERT",
                                     )?;
                                 }
@@ -9841,22 +10727,23 @@ impl PgMirrorRunner {
                                     "received pgoutput UPDATE for unknown relation OID {rel_id} without preceding Relation ('R') message"
                                 ))
                             })?;
-                            let full_key = format!("{}.{}", rel.namespace, rel.name);
-                            if allowed_filter
-                                .as_ref()
-                                .is_some_and(|f| !f.contains(&full_key))
-                            {
+                            let rel_info = rel_infos.get(&rel_id).ok_or_else(|| {
+                                DbError::Corruption(format!(
+                                    "received pgoutput UPDATE for uncached relation OID {rel_id}"
+                                ))
+                            })?;
+                            if !rel_info.mirrored {
                                 continue;
                             }
+                            let full_key = rel_info.full_key.as_str();
                             let top_xid = active_stream_xid.unwrap_or(cur_tx.xid);
-                            if is_covered_by_backfill_snapshot(ck, &full_key, top_xid, wal_start) {
+                            if is_covered_by_backfill_snapshot(ck, full_key, top_xid, wal_start) {
                                 continue;
                             }
                             if reserved_layouts.contains(&rel_id) {
                                 self.check_cached_relation_layout(rel)?;
                             }
-                            let target =
-                                self.cfg.destination_table_name(&rel.namespace, &rel.name);
+                            let target = rel_info.target_table.as_str();
                             let tx_target = if let Some(sx) = active_stream_xid {
                                 streaming_txs
                                     .entry(sx)
@@ -9869,7 +10756,9 @@ impl PgMirrorRunner {
                             let hold = min_prepare_hold(&prepared_txs);
                             let keepalive_ack = safe_ack_lsn(ck.confirmed_flush_lsn, hold, last_acked_lsn);
                             let upd_res = (|| -> std::result::Result<(Option<BufferedTxOp>, BufferedTxOp), UpdateError> {
-                                let pk_cols = self.pk_columns_for_rel(rel, ck).map_err(UpdateError::Row)?;
+                                let pk_cols = self
+                                    .pk_columns_for_rel_key(rel, full_key, ck)
+                                    .map_err(UpdateError::Row)?;
                                 let is_pk_change = old_tuple.as_ref().is_some_and(|(_, old_cols)| {
                                     pk_changed(rel, &pk_cols, old_cols, &new_tuple)
                                 });
@@ -9880,15 +10769,15 @@ impl PgMirrorRunner {
                                     .any(|c| matches!(c, PgTupleCol::UnchangedToast));
                                 let prev_row = if has_unchanged_toast {
                                     self.hydrate_unchanged_toast(
-                                        &target,
+                                        target,
                                         rel,
                                         &pk_cols,
                                         old_tuple.as_ref().map(|(f, cols)| (*f, cols.as_slice())),
                                         &new_tuple,
                                         is_pk_change,
                                         tx_target,
-                                        &pending_batches,
-                                        &toast_cache,
+                                        &pending_toast_index,
+                                        &mut toast_cache,
                                         Some((repl_conn, keepalive_ack, &mut last_status_sent)),
                                     )?
                                 } else {
@@ -9904,10 +10793,10 @@ impl PgMirrorRunner {
                                         self.build_tombstone_from_tuple(rel, old_cols).map_err(UpdateError::Row)?;
                                     self.metrics.pk_changes_total.fetch_add(1, Ordering::Relaxed);
                                     Some(BufferedTxOp::Delete {
-                                        target_table: target.clone(),
+                                        target_table: target.to_string(),
                                         pk_values: old_pk_values,
                                         row: old_row,
-                                        source_key: Some(full_key.clone()),
+                                        source_key: Some(full_key.to_string()),
                                     })
                                 } else {
                                     None
@@ -9924,11 +10813,11 @@ impl PgMirrorRunner {
                                     )
                                     .map_err(UpdateError::Row)?;
                                 let upsert_op = BufferedTxOp::Upsert {
-                                    target_table: target.clone(),
+                                    target_table: target.to_string(),
                                     pk_values: new_pk_values,
                                     row,
                                     is_insert: false,
-                                    source_key: Some(full_key.clone()),
+                                    source_key: Some(full_key.to_string()),
                                 };
                                 Ok((del_op, upsert_op))
                             })();
@@ -9947,7 +10836,7 @@ impl PgMirrorRunner {
                                         e,
                                         wal_start,
                                         tx_xid,
-                                        &full_key,
+                                        full_key,
                                         "UPDATE",
                                     )?;
                                 }
@@ -9964,22 +10853,23 @@ impl PgMirrorRunner {
                                     "received pgoutput DELETE for unknown relation OID {rel_id} without preceding Relation ('R') message"
                                 ))
                             })?;
-                            let full_key = format!("{}.{}", rel.namespace, rel.name);
-                            if allowed_filter
-                                .as_ref()
-                                .is_some_and(|f| !f.contains(&full_key))
-                            {
+                            let rel_info = rel_infos.get(&rel_id).ok_or_else(|| {
+                                DbError::Corruption(format!(
+                                    "received pgoutput DELETE for uncached relation OID {rel_id}"
+                                ))
+                            })?;
+                            if !rel_info.mirrored {
                                 continue;
                             }
+                            let full_key = rel_info.full_key.as_str();
                             let top_xid = active_stream_xid.unwrap_or(cur_tx.xid);
-                            if is_covered_by_backfill_snapshot(ck, &full_key, top_xid, wal_start) {
+                            if is_covered_by_backfill_snapshot(ck, full_key, top_xid, wal_start) {
                                 continue;
                             }
                             if reserved_layouts.contains(&rel_id) {
                                 self.check_cached_relation_layout(rel)?;
                             }
-                            let target =
-                                self.cfg.destination_table_name(&rel.namespace, &rel.name);
+                            let target = rel_info.target_table.as_str();
                             let tx_target = if let Some(sx) = active_stream_xid {
                                 streaming_txs
                                     .entry(sx)
@@ -9990,14 +10880,14 @@ impl PgMirrorRunner {
                             let eff_subxid = stream_subxid.unwrap_or(tx_target.xid);
                             let tx_xid = tx_target.xid;
                             let del_res = (|| -> Result<BufferedTxOp> {
-                                let pk_cols = self.pk_columns_for_rel(rel, ck)?;
+                                let pk_cols = self.pk_columns_for_rel_key(rel, full_key, ck)?;
                                 let pk_values = extract_pk_values(rel, &pk_cols, &old_tuple)?;
                                 let row = self.build_tombstone_from_tuple(rel, &old_tuple)?;
                                 Ok(BufferedTxOp::Delete {
-                                    target_table: target,
+                                    target_table: target.to_string(),
                                     pk_values,
                                     row,
-                                    source_key: Some(full_key.clone()),
+                                    source_key: Some(full_key.to_string()),
                                 })
                             })();
                             match del_res {
@@ -10009,7 +10899,7 @@ impl PgMirrorRunner {
                                         e,
                                         wal_start,
                                         tx_xid,
-                                        &full_key,
+                                        full_key,
                                         "DELETE",
                                     )?;
                                 }
@@ -10031,31 +10921,31 @@ impl PgMirrorRunner {
                             };
                             let eff_subxid = stream_subxid.unwrap_or(tx_target.xid);
                             for rid in rel_ids {
-                                let rel = relations.get(&rid).ok_or_else(|| {
-                                    DbError::Corruption(format!(
+                                if !relations.contains_key(&rid) {
+                                    return Err(DbError::Corruption(format!(
                                         "received pgoutput TRUNCATE for unknown relation OID {rid} without preceding Relation ('R') message"
+                                    )));
+                                }
+                                let rel_info = rel_infos.get(&rid).ok_or_else(|| {
+                                    DbError::Corruption(format!(
+                                        "received pgoutput TRUNCATE for uncached relation OID {rid}"
                                     ))
                                 })?;
-                                let full_key = format!("{}.{}", rel.namespace, rel.name);
-                                if allowed_filter
-                                    .as_ref()
-                                    .is_some_and(|f| !f.contains(&full_key))
-                                {
+                                if !rel_info.mirrored {
                                     continue;
                                 }
+                                let full_key = rel_info.full_key.as_str();
                                 let top_xid = active_stream_xid.unwrap_or(tx_target.xid);
-                                if is_covered_by_backfill_snapshot(ck, &full_key, top_xid, wal_start)
+                                if is_covered_by_backfill_snapshot(ck, full_key, top_xid, wal_start)
                                 {
                                     continue;
                                 }
-                                let target =
-                                    self.cfg.destination_table_name(&rel.namespace, &rel.name);
                                 self.push_tx_op_sub(
                                     tx_target,
                                     eff_subxid,
                                     BufferedTxOp::Truncate {
-                                        target_table: target,
-                                        source_key: Some(full_key),
+                                        target_table: rel_info.target_table.clone(),
+                                        source_key: Some(rel_info.full_key.clone()),
                                     },
                                 )?;
                             }
@@ -10081,11 +10971,12 @@ impl PgMirrorRunner {
                                         repl_conn,
                                         &mut pending_batches,
                                         ck,
-                                        last_server_wal_end,
+                                        lag_tracker,
                                         min_prepare_hold(&prepared_txs),
                                         &mut highest_applied_lsn,
                                         &mut last_acked_lsn,
                                     )?;
+                                    pending_toast_index.clear();
                                     pending_rows = 0;
                                 }
                                 if effective_end <= ck.confirmed_flush_lsn {
@@ -10098,11 +10989,12 @@ impl PgMirrorRunner {
                                     commit_ms,
                                     repl_conn,
                                     ck,
-                                    last_server_wal_end,
+                                    lag_tracker,
                                     min_prepare_hold(&prepared_txs),
                                     &mut highest_applied_lsn,
                                     &mut last_acked_lsn,
                                     &mut toast_cache,
+                                    &toastable_targets,
                                 )?;
                                 cur_tx.reset();
                                 last_flush = Instant::now();
@@ -10114,22 +11006,25 @@ impl PgMirrorRunner {
                             if effective_end <= ck.confirmed_flush_lsn {
                                 continue;
                             }
-                            update_toast_cache_from_ops(&mut toast_cache, &ops);
+                            update_toast_cache_from_ops(&mut toast_cache, &ops, &toastable_targets);
+                            pending_toast_index.record_ops(&ops, &toastable_targets);
                             pending_rows += ops.len();
                             pending_batches.push((effective_end, commit_ms, ops));
 
                             if pending_rows >= self.cfg.flush_max_rows
+                                || pending_batches.len() >= self.cfg.flush_max_rows
                                 || last_flush.elapsed() >= self.cfg.flush_interval
                             {
                                 self.flush_committed_batches(
                                     repl_conn,
                                     &mut pending_batches,
                                     ck,
-                                    last_server_wal_end,
+                                    lag_tracker,
                                     min_prepare_hold(&prepared_txs),
                                     &mut highest_applied_lsn,
                                     &mut last_acked_lsn,
                                 )?;
+                                pending_toast_index.clear();
                                 pending_rows = 0;
                                 last_flush = Instant::now();
                                 last_status_sent = Instant::now();
@@ -10142,7 +11037,7 @@ impl PgMirrorRunner {
                             ..
                         } => {
                             // Fail closed when STREAM COMMIT arrives without a preceding
-                            // STREAM START transaction buffer (`TRA-5`): never commit 0 rows!
+                            // STREAM START transaction buffer: never commit 0 rows!
                             let Some(mut tx) = streaming_txs.remove(&xid) else {
                                 return Err(DbError::Corruption(format!(
                                     "received pgoutput STREAM COMMIT for unknown streaming xid {xid} at LSN {} (no matching STREAM START in session; failing closed to prevent silent data loss)",
@@ -10180,11 +11075,12 @@ impl PgMirrorRunner {
                                         repl_conn,
                                         &mut pending_batches,
                                         ck,
-                                        last_server_wal_end,
+                                        lag_tracker,
                                         min_prepare_hold(&prepared_txs),
                                         &mut highest_applied_lsn,
                                         &mut last_acked_lsn,
                                     )?;
+                                    pending_toast_index.clear();
                                     pending_rows = 0;
                                 }
                                 if effective_end <= ck.confirmed_flush_lsn {
@@ -10197,11 +11093,12 @@ impl PgMirrorRunner {
                                     commit_ms,
                                     repl_conn,
                                     ck,
-                                    last_server_wal_end,
+                                    lag_tracker,
                                     min_prepare_hold(&prepared_txs),
                                     &mut highest_applied_lsn,
                                     &mut last_acked_lsn,
                                     &mut toast_cache,
+                                    &toastable_targets,
                                 )?;
                                 last_flush = Instant::now();
                                 last_status_sent = Instant::now();
@@ -10211,22 +11108,25 @@ impl PgMirrorRunner {
                             if effective_end <= ck.confirmed_flush_lsn {
                                 continue;
                             }
-                            update_toast_cache_from_ops(&mut toast_cache, &ops);
+                            update_toast_cache_from_ops(&mut toast_cache, &ops, &toastable_targets);
+                            pending_toast_index.record_ops(&ops, &toastable_targets);
                             pending_rows += ops.len();
                             pending_batches.push((effective_end, commit_ms, ops));
 
                             if pending_rows >= self.cfg.flush_max_rows
+                                || pending_batches.len() >= self.cfg.flush_max_rows
                                 || last_flush.elapsed() >= self.cfg.flush_interval
                             {
                                 self.flush_committed_batches(
                                     repl_conn,
                                     &mut pending_batches,
                                     ck,
-                                    last_server_wal_end,
+                                    lag_tracker,
                                     min_prepare_hold(&prepared_txs),
                                     &mut highest_applied_lsn,
                                     &mut last_acked_lsn,
                                 )?;
+                                pending_toast_index.clear();
                                 pending_rows = 0;
                                 last_flush = Instant::now();
                                 last_status_sent = Instant::now();
@@ -10238,7 +11138,7 @@ impl PgMirrorRunner {
                             gid,
                             ..
                         } => {
-                            // Fail closed when COMMIT PREPARED arrives for an unknown gid (`TRA-5`):
+                            // Fail closed when COMMIT PREPARED arrives for an unknown gid:
                             // never silently commit 0 rows, advance LSN, or bump committed metric!
                             let Some(mut tx) = take_prepared(&mut prepared_txs, &gid) else {
                                 return Err(DbError::Corruption(format!(
@@ -10277,11 +11177,12 @@ impl PgMirrorRunner {
                                         repl_conn,
                                         &mut pending_batches,
                                         ck,
-                                        last_server_wal_end,
+                                        lag_tracker,
                                         min_prepare_hold(&prepared_txs),
                                         &mut highest_applied_lsn,
                                         &mut last_acked_lsn,
                                     )?;
+                                    pending_toast_index.clear();
                                     pending_rows = 0;
                                 }
                                 if effective_end <= ck.confirmed_flush_lsn {
@@ -10294,11 +11195,12 @@ impl PgMirrorRunner {
                                     commit_ms,
                                     repl_conn,
                                     ck,
-                                    last_server_wal_end,
+                                    lag_tracker,
                                     min_prepare_hold(&prepared_txs),
                                     &mut highest_applied_lsn,
                                     &mut last_acked_lsn,
                                     &mut toast_cache,
+                                    &toastable_targets,
                                 )?;
                                 last_flush = Instant::now();
                                 last_status_sent = Instant::now();
@@ -10308,22 +11210,25 @@ impl PgMirrorRunner {
                             if effective_end <= ck.confirmed_flush_lsn {
                                 continue;
                             }
-                            update_toast_cache_from_ops(&mut toast_cache, &ops);
+                            update_toast_cache_from_ops(&mut toast_cache, &ops, &toastable_targets);
+                            pending_toast_index.record_ops(&ops, &toastable_targets);
                             pending_rows += ops.len();
                             pending_batches.push((effective_end, commit_ms, ops));
 
                             if pending_rows >= self.cfg.flush_max_rows
+                                || pending_batches.len() >= self.cfg.flush_max_rows
                                 || last_flush.elapsed() >= self.cfg.flush_interval
                             {
                                 self.flush_committed_batches(
                                     repl_conn,
                                     &mut pending_batches,
                                     ck,
-                                    last_server_wal_end,
+                                    lag_tracker,
                                     min_prepare_hold(&prepared_txs),
                                     &mut highest_applied_lsn,
                                     &mut last_acked_lsn,
                                 )?;
+                                pending_toast_index.clear();
                                 pending_rows = 0;
                                 last_flush = Instant::now();
                                 last_status_sent = Instant::now();
@@ -10354,16 +11259,18 @@ impl PgMirrorRunner {
                                         .duration_since(UNIX_EPOCH)
                                         .map(|d| d.as_millis() as i64)
                                         .unwrap_or(0);
+                                    lag_tracker.observe_server_wal_end(lsn);
                                     pending_batches.push((lsn, now_ms, Vec::new()));
                                     self.flush_committed_batches(
                                         repl_conn,
                                         &mut pending_batches,
                                         ck,
-                                        last_server_wal_end.max(lsn),
+                                        lag_tracker,
                                         min_prepare_hold(&prepared_txs),
                                         &mut highest_applied_lsn,
                                         &mut last_acked_lsn,
                                     )?;
+                                    pending_toast_index.clear();
                                     pending_rows = 0;
                                     last_flush = Instant::now();
                                     last_status_sent = Instant::now();
@@ -10378,34 +11285,34 @@ impl PgMirrorRunner {
                     reply_requested,
                     ..
                 }) => {
-                    if wal_end > last_server_wal_end {
-                        last_server_wal_end = wal_end;
-                    }
+                    let eff_wal_end = lag_tracker.observe_server_wal_end(wal_end);
                     let hold = min_prepare_hold(&prepared_txs);
                     if !pending_batches.is_empty() {
                         self.flush_committed_batches(
                             repl_conn,
                             &mut pending_batches,
                             ck,
-                            last_server_wal_end,
+                            lag_tracker,
                             hold,
                             &mut highest_applied_lsn,
                             &mut last_acked_lsn,
                         )?;
+                        pending_toast_index.clear();
                         pending_rows = 0;
                         last_flush = Instant::now();
                     }
                     // Check hard slot-lag circuit breaker BEFORE advancing on idle keepalive so a
                     // sudden WAL surge past `max_slot_lag_hard_abort_bytes` still trips cleanly.
                     let pre_ack_lsn = safe_ack_lsn(ck.confirmed_flush_lsn, hold, last_acked_lsn);
-                    self.metrics.update_lag(
-                        last_server_wal_end,
+                    let (cur_wal_end, cur_ack) = lag_tracker.record_and_publish(
+                        &self.metrics,
+                        eff_wal_end,
                         pre_ack_lsn,
                         self.cfg.max_slot_lag_bytes,
                     );
-                    self.check_slot_lag_circuit_breaker(last_server_wal_end, pre_ack_lsn)?;
+                    self.check_slot_lag_circuit_breaker(cur_wal_end, cur_ack)?;
 
-                    // TRA-30: When completely idle (no pending committed batches, no in-flight
+                    // When completely idle (no pending committed batches, no in-flight
                     // non-streamed TX, no in-flight pgoutput v2+ streamed TXs, and no pending 2PC
                     // prepared TXs), persist keepalive `wal_end` to the checkpoint and then
                     // acknowledge it so an idle publication never pins `pg_wal` on PG 15+.
@@ -10426,8 +11333,9 @@ impl PgMirrorRunner {
 
                     let ack_lsn = safe_ack_lsn(ck.confirmed_flush_lsn, hold, last_acked_lsn);
                     if advanced_from_keepalive {
-                        self.metrics.update_lag(
-                            last_server_wal_end,
+                        lag_tracker.record_and_publish(
+                            &self.metrics,
+                            eff_wal_end,
                             ack_lsn,
                             self.cfg.max_slot_lag_bytes,
                         );
@@ -10451,11 +11359,12 @@ impl PgMirrorRunner {
                             repl_conn,
                             &mut pending_batches,
                             ck,
-                            last_server_wal_end,
+                            lag_tracker,
                             hold,
                             &mut highest_applied_lsn,
                             &mut last_acked_lsn,
                         )?;
+                        pending_toast_index.clear();
                     }
                     if shutdown.load(Ordering::Acquire) {
                         if let Err(e) = self.save_checkpoint_opts(ck, true) {
@@ -10471,6 +11380,10 @@ impl PgMirrorRunner {
                 }
                 None => {
                     // Poll timeout: flush micro-batch if due, emit optional idle heartbeat, or send standby status.
+                    self.check_slot_lag_circuit_breaker(
+                        lag_tracker.current_wal_end(),
+                        last_acked_lsn,
+                    )?;
                     let hold = min_prepare_hold(&prepared_txs);
                     if !pending_batches.is_empty()
                         && last_flush.elapsed() >= self.cfg.flush_interval
@@ -10479,11 +11392,12 @@ impl PgMirrorRunner {
                             repl_conn,
                             &mut pending_batches,
                             ck,
-                            last_server_wal_end,
+                            lag_tracker,
                             hold,
                             &mut highest_applied_lsn,
                             &mut last_acked_lsn,
                         )?;
+                        pending_toast_index.clear();
                         pending_rows = 0;
                         last_flush = Instant::now();
                         last_status_sent = Instant::now();
@@ -10595,11 +11509,12 @@ impl PgMirrorRunner {
                 repl_conn,
                 &mut pending_batches,
                 ck,
-                last_server_wal_end,
+                lag_tracker,
                 hold,
                 &mut highest_applied_lsn,
                 &mut last_acked_lsn,
             )?;
+            pending_toast_index.clear();
         }
         if let Err(e) = self.save_checkpoint_opts(ck, true) {
             self.metrics.record_error(format!(
@@ -10712,7 +11627,7 @@ impl PgMirrorRunner {
         repl_conn: &mut PgWireClient,
         pending: &mut Vec<(u64, i64, Vec<BufferedTxOp>)>,
         ck: &mut PgMirrorCheckpoint,
-        server_wal_end: u64,
+        lag_tracker: &StreamingLagTracker,
         prepare_hold_lsn: Option<u64>,
         highest_applied_lsn: &mut u64,
         last_acked_lsn: &mut u64,
@@ -10734,36 +11649,28 @@ impl PgMirrorRunner {
         let mut del_count = 0u64;
         let mut trunc_count = 0u64;
 
-        // Group consecutive non-truncate rows per table in bounded chunks (both rows & bytes)
-        // while preserving strict ordering around TRUNCATE and staying well under the 64 MiB HTTP cap!
+        // Group non-truncate rows per destination table in bounded chunks (rows & bytes) across
+        // interleaved multi-table transactions while preserving exact commit order within each
+        // table and strict barriers around TRUNCATE.
         let max_chunk_rows = self.cfg.snapshot_batch_rows.max(1);
         let max_chunk_bytes = self
             .cfg
             .snapshot_batch_bytes
             .clamp(64 * 1024, 8 * 1024 * 1024);
-        let mut staged: Vec<(String, Vec<CustomRow>)> = Vec::new();
-        let mut staged_rows = 0usize;
-        let mut staged_bytes = 0usize;
-        let flush_staged = |staged: &mut Vec<(String, Vec<CustomRow>)>,
-                            staged_rows: &mut usize,
-                            staged_bytes: &mut usize|
-         -> Result<()> {
-            let trunc_epoch = self.truncate_epoch.load(Ordering::Acquire);
-            for (tbl, rows) in staged.drain(..) {
-                if rows.is_empty() {
-                    continue;
-                }
-                let ik = build_cdc_chunk_idempotency_key(
-                    "wal",
-                    &self.cfg.slot_name,
-                    &tbl,
-                    trunc_epoch,
-                    &rows,
-                );
-                self.sink.insert_rows(&tbl, rows, &ik)?;
+        let mut stager = PerTableRowStager::new(max_chunk_rows, max_chunk_bytes);
+        let mut flush_table = |tbl: &str, rows: Vec<CustomRow>| -> Result<()> {
+            if rows.is_empty() {
+                return Ok(());
             }
-            *staged_rows = 0;
-            *staged_bytes = 0;
+            let trunc_epoch = self.truncate_epoch.load(Ordering::Acquire);
+            let ik = build_cdc_chunk_idempotency_key(
+                "wal",
+                &self.cfg.slot_name,
+                tbl,
+                trunc_epoch,
+                &rows,
+            );
+            self.sink.insert_rows(tbl, rows, &ik)?;
             Ok(())
         };
 
@@ -10798,12 +11705,6 @@ impl PgMirrorRunner {
                             acc.saturating_add(k.len())
                                 .saturating_add(estimate_json_value_bytes(v))
                         });
-                        if staged_rows > 0
-                            && (staged_rows >= max_chunk_rows
-                                || staged_bytes.saturating_add(row_est) > max_chunk_bytes)
-                        {
-                            flush_staged(&mut staged, &mut staged_rows, &mut staged_bytes)?;
-                        }
                         row.insert(ver_col.to_string(), JsonValue::Int(version));
                         row.insert(del_col.to_string(), JsonValue::Int(0));
                         row.insert(sync_col.to_string(), JsonValue::String(synced_str.clone()));
@@ -10812,15 +11713,7 @@ impl PgMirrorRunner {
                         } else {
                             upd_count += 1;
                         }
-                        if let Some((last_tbl, last_rows)) = staged.last_mut()
-                            && *last_tbl == target_table
-                        {
-                            last_rows.push(row);
-                        } else {
-                            staged.push((target_table, vec![row]));
-                        }
-                        staged_rows += 1;
-                        staged_bytes = staged_bytes.saturating_add(row_est);
+                        stager.push(target_table, row, row_est, &mut flush_table)?;
                     }
                     BufferedTxOp::Delete {
                         target_table,
@@ -10831,32 +11724,18 @@ impl PgMirrorRunner {
                             acc.saturating_add(k.len())
                                 .saturating_add(estimate_json_value_bytes(v))
                         });
-                        if staged_rows > 0
-                            && (staged_rows >= max_chunk_rows
-                                || staged_bytes.saturating_add(row_est) > max_chunk_bytes)
-                        {
-                            flush_staged(&mut staged, &mut staged_rows, &mut staged_bytes)?;
-                        }
                         row.insert(ver_col.to_string(), JsonValue::Int(version));
                         row.insert(del_col.to_string(), JsonValue::Int(1));
                         row.insert(sync_col.to_string(), JsonValue::String(synced_str.clone()));
                         del_count += 1;
-                        if let Some((last_tbl, last_rows)) = staged.last_mut()
-                            && *last_tbl == target_table
-                        {
-                            last_rows.push(row);
-                        } else {
-                            staged.push((target_table, vec![row]));
-                        }
-                        staged_rows += 1;
-                        staged_bytes = staged_bytes.saturating_add(row_est);
+                        stager.push(target_table, row, row_est, &mut flush_table)?;
                     }
                     BufferedTxOp::Truncate {
                         target_table,
                         source_key,
                     } => {
                         // Flush all writes preceding TRUNCATE first so ordering is strictly preserved!
-                        flush_staged(&mut staged, &mut staged_rows, &mut staged_bytes)?;
+                        stager.flush_all(&mut flush_table)?;
                         self.apply_truncate_op(
                             ck,
                             &target_table,
@@ -10870,7 +11749,7 @@ impl PgMirrorRunner {
             }
         }
         // Step 1: Durably write all staged rows to TrajectDB.
-        flush_staged(&mut staged, &mut staged_rows, &mut staged_bytes)?;
+        stager.flush_all(&mut flush_table)?;
         let _ = max_end_lsn;
 
         // Step 2: Atomically fsync local `PGCD01` checkpoint BEFORE acknowledging PostgreSQL!
@@ -10933,8 +11812,9 @@ impl PgMirrorRunner {
                 .replication_lag_ms
                 .store((now_ms - last_commit_ms).max(0), Ordering::Release);
         }
-        self.metrics.update_lag(
-            server_wal_end.max(ack_lsn),
+        lag_tracker.record_and_publish(
+            &self.metrics,
+            ack_lsn,
             ack_lsn,
             self.cfg.max_slot_lag_bytes,
         );
@@ -10954,11 +11834,12 @@ impl PgMirrorRunner {
         commit_ms: i64,
         repl_conn: &mut PgWireClient,
         ck: &mut PgMirrorCheckpoint,
-        server_wal_end: u64,
+        lag_tracker: &StreamingLagTracker,
         prepare_hold_lsn: Option<u64>,
         highest_applied_lsn: &mut u64,
         last_acked_lsn: &mut u64,
         toast_cache: &mut ToastRowCache,
+        toastable_targets: &HashSet<String>,
     ) -> Result<()> {
         let ver_col = self.cfg.compat_columns.version_col();
         let del_col = self.cfg.compat_columns.is_deleted_col();
@@ -11062,55 +11943,11 @@ impl PgMirrorRunner {
             *chunk_ordinal = cur_ordinal.saturating_add(1);
             let coalesced = coalesce_tx_ops_by_pk(std::mem::take(chunk_ops));
             *chunk_bytes = 0;
-            let mut staged: Vec<(String, Vec<CustomRow>)> = Vec::new();
-            for op in coalesced {
-                match op {
-                    BufferedTxOp::Upsert {
-                        target_table,
-                        mut row,
-                        is_insert,
-                        ..
-                    } => {
-                        row.insert(ver_col.to_string(), JsonValue::Int(version));
-                        row.insert(del_col.to_string(), JsonValue::Int(0));
-                        row.insert(sync_col.to_string(), JsonValue::String(synced_str.clone()));
-                        if is_insert {
-                            *ins_count += 1;
-                        } else {
-                            *upd_count += 1;
-                        }
-                        if let Some((last_tbl, last_rows)) = staged.last_mut()
-                            && *last_tbl == target_table
-                        {
-                            last_rows.push(row);
-                        } else {
-                            staged.push((target_table, vec![row]));
-                        }
-                    }
-                    BufferedTxOp::Delete {
-                        target_table,
-                        mut row,
-                        ..
-                    } => {
-                        row.insert(ver_col.to_string(), JsonValue::Int(version));
-                        row.insert(del_col.to_string(), JsonValue::Int(1));
-                        row.insert(sync_col.to_string(), JsonValue::String(synced_str.clone()));
-                        *del_count += 1;
-                        if let Some((last_tbl, last_rows)) = staged.last_mut()
-                            && *last_tbl == target_table
-                        {
-                            last_rows.push(row);
-                        } else {
-                            staged.push((target_table, vec![row]));
-                        }
-                    }
-                    BufferedTxOp::Truncate { .. } => {}
-                }
-            }
             let trunc_epoch = self.truncate_epoch.load(Ordering::Acquire);
-            for (tbl, rows) in staged {
+            let mut stager = PerTableRowStager::new(max_chunk_rows, max_chunk_bytes);
+            let mut flush_table = |tbl: &str, rows: Vec<CustomRow>| -> Result<()> {
                 if rows.is_empty() {
-                    continue;
+                    return Ok(());
                 }
                 // Scope the spill chunk key by (end_lsn, chunk_ordinal, first_frame, last_frame)
                 // in addition to row content so a PK flip-flopping A -> B -> A across chunks never
@@ -11119,13 +11956,55 @@ impl PgMirrorRunner {
                 let ik = build_cdc_scoped_chunk_idempotency_key(
                     "spill",
                     &self.cfg.slot_name,
-                    &tbl,
+                    tbl,
                     trunc_epoch,
                     Some((end_lsn, cur_ordinal, first_frame, last_frame)),
                     &rows,
                 );
-                self.sink.insert_rows(&tbl, rows, &ik)?;
+                self.sink.insert_rows(tbl, rows, &ik)?;
+                Ok(())
+            };
+            for op in coalesced {
+                match op {
+                    BufferedTxOp::Upsert {
+                        target_table,
+                        mut row,
+                        is_insert,
+                        ..
+                    } => {
+                        let row_est = row.iter().fold(64usize, |acc, (k, v)| {
+                            acc.saturating_add(k.len())
+                                .saturating_add(estimate_json_value_bytes(v))
+                        });
+                        row.insert(ver_col.to_string(), JsonValue::Int(version));
+                        row.insert(del_col.to_string(), JsonValue::Int(0));
+                        row.insert(sync_col.to_string(), JsonValue::String(synced_str.clone()));
+                        if is_insert {
+                            *ins_count += 1;
+                        } else {
+                            *upd_count += 1;
+                        }
+                        stager.push(target_table, row, row_est, &mut flush_table)?;
+                    }
+                    BufferedTxOp::Delete {
+                        target_table,
+                        mut row,
+                        ..
+                    } => {
+                        let row_est = row.iter().fold(64usize, |acc, (k, v)| {
+                            acc.saturating_add(k.len())
+                                .saturating_add(estimate_json_value_bytes(v))
+                        });
+                        row.insert(ver_col.to_string(), JsonValue::Int(version));
+                        row.insert(del_col.to_string(), JsonValue::Int(1));
+                        row.insert(sync_col.to_string(), JsonValue::String(synced_str.clone()));
+                        *del_count += 1;
+                        stager.push(target_table, row, row_est, &mut flush_table)?;
+                    }
+                    BufferedTxOp::Truncate { .. } => {}
+                }
             }
+            stager.flush_all(&mut flush_table)?;
             Ok(())
         };
 
@@ -11143,7 +12022,9 @@ impl PgMirrorRunner {
                     row,
                     ..
                 } => {
-                    toast_cache.put(target_table, pk_canonical_key(pk_values), row.clone());
+                    if toastable_targets.contains(target_table) {
+                        toast_cache.put(target_table, pk_canonical_key(pk_values), row.clone());
+                    }
                 }
                 BufferedTxOp::Delete {
                     target_table,
@@ -11281,8 +12162,9 @@ impl PgMirrorRunner {
                 .replication_lag_ms
                 .store((now_ms - commit_ms).max(0), Ordering::Release);
         }
-        self.metrics.update_lag(
-            server_wal_end.max(ack_lsn),
+        lag_tracker.record_and_publish(
+            &self.metrics,
+            ack_lsn,
             ack_lsn,
             self.cfg.max_slot_lag_bytes,
         );
@@ -12337,12 +13219,23 @@ impl PgMirrorRunner {
         )))
     }
 
+    #[cfg(test)]
     fn pk_columns_for_rel(&self, rel: &PgRelation, ck: &PgMirrorCheckpoint) -> Result<Vec<String>> {
         let key = format!("{}.{}", rel.namespace, rel.name);
-        if let Some(meta) = ck.tables.get(&key)
+        self.pk_columns_for_rel_key(rel, &key, ck)
+            .map(std::borrow::Cow::into_owned)
+    }
+
+    fn pk_columns_for_rel_key<'a>(
+        &self,
+        rel: &PgRelation,
+        key: &str,
+        ck: &'a PgMirrorCheckpoint,
+    ) -> Result<std::borrow::Cow<'a, [String]>> {
+        if let Some(meta) = ck.tables.get(key)
             && !meta.pk_columns.is_empty()
         {
-            return Ok(meta.pk_columns.clone());
+            return Ok(std::borrow::Cow::Borrowed(meta.pk_columns.as_slice()));
         }
         if rel.replica_identity == b'f' {
             return Err(DbError::InvalidArgument(format!(
@@ -12356,7 +13249,7 @@ impl PgMirrorRunner {
             .map(|c| c.name.clone())
             .collect();
         if !from_rel.is_empty() {
-            Ok(from_rel)
+            Ok(std::borrow::Cow::Owned(from_rel))
         } else {
             Err(DbError::InvalidArgument(format!(
                 "PostgreSQL relation '{key}' has no PRIMARY KEY or unique REPLICA IDENTITY columns"
@@ -12374,8 +13267,8 @@ impl PgMirrorRunner {
         new_tuple: &[PgTupleCol],
         is_pk_change: bool,
         cur_tx: &mut InFlightTx,
-        pending_batches: &[(u64, i64, Vec<BufferedTxOp>)],
-        toast_cache: &ToastRowCache,
+        pending_toast_index: &PendingToastIndex,
+        toast_cache: &mut ToastRowCache,
         mut repl_keepalive: Option<(&mut PgWireClient, u64, &mut Instant)>,
     ) -> std::result::Result<Option<CustomRow>, UpdateError> {
         // Fast path 1: REPLICA IDENTITY FULL supplied full old tuple with all unchanged TOAST values.
@@ -12465,38 +13358,19 @@ impl PgMirrorRunner {
             return Ok(in_tx_match);
         }
 
-        // Fast path 3: scan committed-but-unflushed micro-batches in reverse!
-        for (_, _, batch_ops) in pending_batches.iter().rev() {
-            for op in batch_ops.iter().rev() {
-                match op {
-                    BufferedTxOp::Truncate { target_table: t, .. } if t == target_table => {
-                        return Ok(None);
-                    }
-                    BufferedTxOp::Delete {
-                        target_table: t,
-                        pk_values,
-                        ..
-                    } if t == target_table && *pk_values == pk_filters => {
-                        return Ok(None);
-                    }
-                    BufferedTxOp::Upsert {
-                        target_table: t,
-                        pk_values,
-                        row,
-                        ..
-                    } if t == target_table && *pk_values == pk_filters => {
-                        self.metrics
-                            .toast_hydrations_total
-                            .fetch_add(1, Ordering::Relaxed);
-                        return Ok(Some(row.clone()));
-                    }
-                    _ => {}
-                }
+        // Fast path 3: O(1) lookup over committed-but-unflushed micro-batches.
+        let pk_key = pk_canonical_key(&pk_filters);
+        if let Some(pending_match) = pending_toast_index.lookup(target_table, &pk_key) {
+            if let Some(row) = pending_match {
+                self.metrics
+                    .toast_hydrations_total
+                    .fetch_add(1, Ordering::Relaxed);
+                return Ok(Some(row.clone()));
             }
+            return Ok(None);
         }
 
         // Fast path 4: O(1) bounded in-memory hot-row TOAST cache (zero sink SQL round-trip!).
-        let pk_key = pk_canonical_key(&pk_filters);
         if let Some(cached) = toast_cache.get(target_table, &pk_key) {
             self.metrics
                 .toast_cache_hits_total
@@ -12512,7 +13386,8 @@ impl PgMirrorRunner {
             .sink
             .fetch_latest_row_by_pk(target_table, &pk_filters)
             .map_err(UpdateError::Row)?;
-        if fetched.is_some() {
+        if let Some(ref row) = fetched {
+            toast_cache.put(target_table, pk_key, row.clone());
             self.metrics
                 .toast_hydrations_total
                 .fetch_add(1, Ordering::Relaxed);
@@ -13380,7 +14255,11 @@ fn build_cdc_chunk_idempotency_key(
     build_cdc_scoped_chunk_idempotency_key(prefix, slot_name, target_table, truncate_epoch, None, rows)
 }
 
-fn update_toast_cache_from_ops(cache: &mut ToastRowCache, ops: &[BufferedTxOp]) {
+fn update_toast_cache_from_ops(
+    cache: &mut ToastRowCache,
+    ops: &[BufferedTxOp],
+    toastable_targets: &HashSet<String>,
+) {
     for op in ops {
         match op {
             BufferedTxOp::Upsert {
@@ -13389,7 +14268,9 @@ fn update_toast_cache_from_ops(cache: &mut ToastRowCache, ops: &[BufferedTxOp]) 
                 row,
                 ..
             } => {
-                cache.put(target_table, pk_canonical_key(pk_values), row.clone());
+                if toastable_targets.contains(target_table) {
+                    cache.put(target_table, pk_canonical_key(pk_values), row.clone());
+                }
             }
             BufferedTxOp::Delete {
                 target_table,
@@ -13986,6 +14867,9 @@ fn pk_canonical_key(pk_values: &[(String, JsonValue)]) -> String {
 /// Coalesce duplicate `(target_table, pk_values)` DML ops within each non-`TRUNCATE` segment
 /// of a single committed PostgreSQL transaction, keeping strictly the final operation per PK.
 fn coalesce_tx_ops_by_pk(ops: Vec<BufferedTxOp>) -> Vec<BufferedTxOp> {
+    if ops.len() <= 1 {
+        return ops;
+    }
     let mut result: Vec<BufferedTxOp> = Vec::with_capacity(ops.len());
     let mut seg_ops: Vec<Option<BufferedTxOp>> = Vec::new();
     let mut seg_index: HashMap<(String, String), usize> = HashMap::new();
@@ -14423,6 +15307,335 @@ mod tests {
         runner
             .check_cached_relation_layout(&relations[&12])
             .expect("a clean layout is accepted");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_pg_cdc_replication_loop_refuses_uncovered_dml_after_covered_reserved_relation() {
+        use std::net::{TcpListener, TcpStream};
+        use std::sync::mpsc;
+
+        fn push_xlog_frame(wire: &mut Vec<u8>, wal_start: u64, wal_end: u64, payload: &[u8]) {
+            wire.push(b'd');
+            wire.extend_from_slice(&((25 + payload.len() + 4) as u32).to_be_bytes());
+            wire.push(b'w');
+            wire.extend_from_slice(&wal_start.to_be_bytes());
+            wire.extend_from_slice(&wal_end.to_be_bytes());
+            wire.extend_from_slice(&0i64.to_be_bytes());
+            wire.extend_from_slice(payload);
+        }
+
+        fn encode_begin(final_lsn: u64, xid: u32) -> Vec<u8> {
+            let mut out = vec![b'B'];
+            out.extend_from_slice(&final_lsn.to_be_bytes());
+            out.extend_from_slice(&0i64.to_be_bytes());
+            out.extend_from_slice(&xid.to_be_bytes());
+            out
+        }
+
+        fn encode_commit(end_lsn: u64) -> Vec<u8> {
+            let mut out = vec![b'C', 0u8];
+            out.extend_from_slice(&end_lsn.to_be_bytes());
+            out.extend_from_slice(&end_lsn.to_be_bytes());
+            out.extend_from_slice(&0i64.to_be_bytes());
+            out
+        }
+
+        fn encode_relation(
+            rel_id: u32,
+            namespace: &str,
+            name: &str,
+            cols: &[(bool, &str, u32)],
+        ) -> Vec<u8> {
+            let mut out = vec![b'R'];
+            out.extend_from_slice(&rel_id.to_be_bytes());
+            out.extend_from_slice(namespace.as_bytes());
+            out.push(0);
+            out.extend_from_slice(name.as_bytes());
+            out.push(0);
+            out.push(b'd');
+            out.extend_from_slice(&(cols.len() as u16).to_be_bytes());
+            for &(is_key, col_name, type_oid) in cols {
+                out.push(u8::from(is_key));
+                out.extend_from_slice(col_name.as_bytes());
+                out.push(0);
+                out.extend_from_slice(&type_oid.to_be_bytes());
+                out.extend_from_slice(&(-1i32).to_be_bytes());
+            }
+            out
+        }
+
+        fn push_tuple(out: &mut Vec<u8>, vals: &[&str]) {
+            out.extend_from_slice(&(vals.len() as u16).to_be_bytes());
+            for val in vals {
+                out.push(b't');
+                out.extend_from_slice(&(val.len() as i32).to_be_bytes());
+                out.extend_from_slice(val.as_bytes());
+            }
+        }
+
+        fn encode_insert(rel_id: u32, vals: &[&str]) -> Vec<u8> {
+            let mut out = vec![b'I'];
+            out.extend_from_slice(&rel_id.to_be_bytes());
+            out.push(b'N');
+            push_tuple(&mut out, vals);
+            out
+        }
+
+        fn encode_update(rel_id: u32, vals: &[&str]) -> Vec<u8> {
+            let mut out = vec![b'U'];
+            out.extend_from_slice(&rel_id.to_be_bytes());
+            out.push(b'N');
+            push_tuple(&mut out, vals);
+            out
+        }
+
+        fn encode_delete(rel_id: u32, vals: &[&str]) -> Vec<u8> {
+            let mut out = vec![b'D'];
+            out.extend_from_slice(&rel_id.to_be_bytes());
+            out.push(b'K');
+            push_tuple(&mut out, vals);
+            out
+        }
+
+        fn make_loop_checkpoint() -> PgMirrorCheckpoint {
+            let mut ck = PgMirrorCheckpoint {
+                slot_name: "slot_loop_reserved".into(),
+                publication_name: "pub_loop_reserved".into(),
+                confirmed_flush_lsn: 100,
+                applied_end_lsn: 100,
+                snapshot_complete: true,
+                ..PgMirrorCheckpoint::default()
+            };
+            ck.tables.insert(
+                "public.covered_events".into(),
+                PgMirroredTableMeta {
+                    schema: "public".into(),
+                    pg_table: "covered_events".into(),
+                    target_table: "covered_events".into(),
+                    pk_columns: vec!["id".into()],
+                    columns: vec![
+                        ("id".into(), 20, false),
+                        ("source_is_deleted".into(), 20, true),
+                    ],
+                    snapshot_completed: true,
+                    snapshot_rows: 1,
+                },
+            );
+            // Snapshot covers xid 100 (`xmin == 101`, `xmax == 101`) and does not cover xid 101.
+            ck.backfill_snapshots.insert(
+                "public.covered_events".into(),
+                PgBackfillSnapshot {
+                    xmin: 101,
+                    xmax: 101,
+                    xip: Vec::new(),
+                    wal_lsn: 500,
+                },
+            );
+            ck
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_pg_cdc_loop_covered_reserved_{}_{}",
+            std::process::id(),
+            now_unix_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let reserved_rel = encode_relation(
+            12,
+            "public",
+            "covered_events",
+            &[(true, "id", 20), (false, "_peerdb_is_deleted", 20)],
+        );
+        let clean_rel = encode_relation(
+            12,
+            "public",
+            "covered_events",
+            &[(true, "id", 20), (false, "source_is_deleted", 20)],
+        );
+
+        // 1. Covered tx 100 caches a reserved-name Relation and its covered DML is skipped.
+        //    Then uncovered tx 101 sends INSERT, UPDATE, or DELETE without a new Relation:
+        //    run_replication_loop must refuse every uncovered DML arm before writing to the sink.
+        for (label, uncovered_dml) in [
+            ("INSERT", encode_insert(12, &["2", "1"])),
+            ("UPDATE", encode_update(12, &["2", "1"])),
+            ("DELETE", encode_delete(12, &["2", "1"])),
+        ] {
+            let sink = Arc::new(DdlRecordingSink::default());
+            let mut cfg = PgMirrorConfig::new(
+                "127.0.0.1",
+                5432,
+                "postgres",
+                "u",
+                "p",
+                "slot_loop_reserved",
+                "pub_loop_reserved",
+                dir.join(format!("ck_{label}.pgcd")),
+            );
+            cfg.flush_max_rows = 1;
+            cfg.flush_interval = Duration::from_secs(60);
+            let runner = PgMirrorRunner::new(cfg, sink.clone()).unwrap();
+            let mut ck = make_loop_checkpoint();
+            let shutdown = AtomicBool::new(false);
+
+            let mut wire = Vec::new();
+            // Covered transaction (xid 100): reserved-name Relation + covered Insert + Commit.
+            push_xlog_frame(&mut wire, 150, 200, &encode_begin(200, 100));
+            push_xlog_frame(&mut wire, 160, 200, &reserved_rel);
+            push_xlog_frame(&mut wire, 170, 200, &encode_insert(12, &["1", "0"]));
+            push_xlog_frame(&mut wire, 200, 200, &encode_commit(200));
+            // Uncovered transaction (xid 101): DML reuses cached reserved-name Relation 12.
+            push_xlog_frame(&mut wire, 250, 300, &encode_begin(300, 101));
+            push_xlog_frame(&mut wire, 260, 300, &uncovered_dml);
+            push_xlog_frame(&mut wire, 300, 300, &encode_commit(300));
+
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let (done_tx, done_rx) = mpsc::channel::<()>();
+            let srv = std::thread::spawn(move || {
+                let (mut server_tcp, _) = listener.accept().unwrap();
+                server_tcp.write_all(&wire).unwrap();
+                server_tcp.flush().unwrap();
+                let _ = done_rx.recv_timeout(Duration::from_secs(5));
+            });
+
+            let client_tcp = TcpStream::connect(addr).unwrap();
+            let mut repl_conn = PgWireClient {
+                stream: Some(MaybeTlsStream::Plain(client_tcp)),
+                timeout: Duration::from_secs(5),
+                cur_read_timeout: None,
+                read_buf: vec![0u8; 64 * 1024],
+                read_pos: 0,
+                read_end: 0,
+                backend_key: None,
+                server_version_num: 170_000,
+                copy_out_aborted: false,
+                max_message_bytes: MAX_PG_WIRE_FRAME_BYTES,
+                max_copy_row_bytes: MAX_PG_COPY_LINE_BYTES,
+            };
+            let lag_tracker = StreamingLagTracker::new(ck.confirmed_flush_lsn, ck.confirmed_flush_lsn);
+
+            let err = runner
+                .run_replication_loop(&mut repl_conn, &mut ck, &lag_tracker, &shutdown)
+                .expect_err("uncovered DML using a covered reserved-name Relation must fail");
+            let _ = done_tx.send(());
+            srv.join().unwrap();
+
+            assert!(
+                matches!(err, DbError::InvalidArgument(_)),
+                "{label}: expected InvalidArgument, got {err:?}"
+            );
+            assert!(
+                err.to_string().contains("public.covered_events"),
+                "{label}: error must name table, got {err}"
+            );
+            assert!(
+                err.to_string().contains("_peerdb_is_deleted"),
+                "{label}: error must name reserved column, got {err}"
+            );
+            assert!(
+                sink.ddl.lock().unwrap().is_empty(),
+                "{label}: no destination DDL before rejection"
+            );
+            assert!(
+                sink.rows.lock().unwrap().is_empty(),
+                "{label}: no rows must be written before rejection"
+            );
+            assert!(
+                ck.confirmed_flush_lsn < 300,
+                "{label}: checkpoint must not advance past the refused transaction"
+            );
+        }
+
+        // 2. When a clean Relation supersedes the covered reserved-name Relation before uncovered
+        //    DML, run_replication_loop skips the covered DML and applies the uncovered DML.
+        let sink = Arc::new(DdlRecordingSink::default());
+        let mut cfg = PgMirrorConfig::new(
+            "127.0.0.1",
+            5432,
+            "postgres",
+            "u",
+            "p",
+            "slot_loop_reserved",
+            "pub_loop_reserved",
+            dir.join("ck_clean_replacement.pgcd"),
+        );
+        cfg.flush_max_rows = 1;
+        cfg.flush_interval = Duration::from_secs(60);
+        let runner = PgMirrorRunner::new(cfg, sink.clone()).unwrap();
+        let mut ck = make_loop_checkpoint();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let shutdown_srv = Arc::clone(&shutdown);
+
+        let mut wire = Vec::new();
+        // Covered transaction (xid 100): historic reserved-name Relation + covered Insert + Commit.
+        push_xlog_frame(&mut wire, 150, 200, &encode_begin(200, 100));
+        push_xlog_frame(&mut wire, 160, 200, &reserved_rel);
+        push_xlog_frame(&mut wire, 170, 200, &encode_insert(12, &["1", "0"]));
+        push_xlog_frame(&mut wire, 200, 200, &encode_commit(200));
+        // Uncovered transaction (xid 101): clean Relation clears the reserved mark, then Insert.
+        push_xlog_frame(&mut wire, 250, 300, &encode_begin(300, 101));
+        push_xlog_frame(&mut wire, 255, 300, &clean_rel);
+        push_xlog_frame(&mut wire, 260, 300, &encode_insert(12, &["2", "7"]));
+        push_xlog_frame(&mut wire, 300, 300, &encode_commit(300));
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = std::thread::spawn(move || {
+            let (mut server_tcp, _) = listener.accept().unwrap();
+            server_tcp
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            server_tcp.write_all(&wire).unwrap();
+            server_tcp.flush().unwrap();
+            // Wait for the client's StandbyStatusUpdate acknowledging flush_lsn >= 300.
+            loop {
+                let mut status_frame = [0u8; 39];
+                server_tcp.read_exact(&mut status_frame).unwrap();
+                assert_eq!(status_frame[0], b'd');
+                assert_eq!(status_frame[5], b'r');
+                let flush_lsn = u64::from_be_bytes(status_frame[14..22].try_into().unwrap());
+                if flush_lsn >= 300 {
+                    break;
+                }
+            }
+            shutdown_srv.store(true, Ordering::Release);
+            let _ = server_tcp.write_all(&[b'c', 0, 0, 0, 4]);
+            let _ = server_tcp.flush();
+        });
+
+        let client_tcp = TcpStream::connect(addr).unwrap();
+        let mut repl_conn = PgWireClient {
+            stream: Some(MaybeTlsStream::Plain(client_tcp)),
+            timeout: Duration::from_secs(5),
+            cur_read_timeout: None,
+            read_buf: vec![0u8; 64 * 1024],
+            read_pos: 0,
+            read_end: 0,
+            backend_key: None,
+            server_version_num: 170_000,
+            copy_out_aborted: false,
+            max_message_bytes: MAX_PG_WIRE_FRAME_BYTES,
+            max_copy_row_bytes: MAX_PG_COPY_LINE_BYTES,
+        };
+        let lag_tracker = StreamingLagTracker::new(ck.confirmed_flush_lsn, ck.confirmed_flush_lsn);
+
+        runner
+            .run_replication_loop(&mut repl_conn, &mut ck, &lag_tracker, &shutdown)
+            .expect("clean Relation replacing a covered reserved-name Relation must succeed");
+        srv.join().unwrap();
+
+        assert_eq!(ck.confirmed_flush_lsn, 300);
+        let written = sink.rows.lock().unwrap();
+        assert_eq!(written.len(), 1, "only uncovered tx 101 must be applied");
+        assert_eq!(written[0].0, "covered_events");
+        assert_eq!(written[0].1.len(), 1);
+        let row = &written[0].1[0];
+        assert_eq!(row.get("id"), Some(&JsonValue::Int(2)));
+        assert_eq!(row.get("source_is_deleted"), Some(&JsonValue::Int(7)));
+        assert_eq!(row.get("_peerdb_is_deleted"), Some(&JsonValue::Int(0)));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -18409,5 +19622,139 @@ mod tests {
             );
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn per_table_row_stager_coalesces_interleaved_tables_and_preserves_order() {
+        let mut stager = PerTableRowStager::new(100, 1024 * 1024);
+        let mut flushed: Vec<(String, Vec<i64>)> = Vec::new();
+        let mut flush_fn = |tbl: &str, rows: Vec<CustomRow>| -> Result<()> {
+            let ids: Vec<i64> = rows
+                .iter()
+                .map(|r| r.get("id").and_then(|v| v.as_i64()).unwrap())
+                .collect();
+            flushed.push((tbl.to_string(), ids));
+            Ok(())
+        };
+
+        // Interleave 4 tables across 40 rows (10 rows per table).
+        for i in 0..40i64 {
+            let tbl = format!("t{}", i % 4);
+            let mut row = CustomRow::new();
+            row.insert("id".into(), JsonValue::Int(i));
+            stager.push(tbl, row, 64, &mut flush_fn).unwrap();
+        }
+        stager.flush_all(&mut flush_fn).unwrap();
+
+        assert_eq!(
+            flushed.len(),
+            4,
+            "interleaved rows across 4 tables must flush in 4 batched calls, not 40"
+        );
+        assert_eq!(flushed[0].0, "t0");
+        assert_eq!(flushed[0].1, vec![0, 4, 8, 12, 16, 20, 24, 28, 32, 36]);
+        assert_eq!(flushed[1].0, "t1");
+        assert_eq!(flushed[1].1, vec![1, 5, 9, 13, 17, 21, 25, 29, 33, 37]);
+        assert_eq!(flushed[2].0, "t2");
+        assert_eq!(flushed[2].1, vec![2, 6, 10, 14, 18, 22, 26, 30, 34, 38]);
+        assert_eq!(flushed[3].0, "t3");
+        assert_eq!(flushed[3].1, vec![3, 7, 11, 15, 19, 23, 27, 31, 35, 39]);
+
+        // Verify per-table chunk row cap flushes only the full table without fragmenting others.
+        let mut flushed2: Vec<(String, Vec<i64>)> = Vec::new();
+        let mut flush_fn2 = |tbl: &str, rows: Vec<CustomRow>| -> Result<()> {
+            let ids: Vec<i64> = rows
+                .iter()
+                .map(|r| r.get("id").and_then(|v| v.as_i64()).unwrap())
+                .collect();
+            flushed2.push((tbl.to_string(), ids));
+            Ok(())
+        };
+        let mut small = PerTableRowStager::new(3, 1024 * 1024);
+        for i in 0..5i64 {
+            let mut r_a = CustomRow::new();
+            r_a.insert("id".into(), JsonValue::Int(i));
+            small.push("a".into(), r_a, 64, &mut flush_fn2).unwrap();
+            let mut r_b = CustomRow::new();
+            r_b.insert("id".into(), JsonValue::Int(100 + i));
+            small.push("b".into(), r_b, 64, &mut flush_fn2).unwrap();
+        }
+        small.flush_all(&mut flush_fn2).unwrap();
+        assert_eq!(
+            flushed2,
+            vec![
+                ("a".to_string(), vec![0, 1, 2]),
+                ("b".to_string(), vec![100, 101, 102]),
+                ("a".to_string(), vec![3, 4]),
+                ("b".to_string(), vec![103, 104]),
+            ]
+        );
+    }
+
+    #[test]
+    fn toast_row_cache_generation_guard_prevents_stale_eviction_and_queue_leak() {
+        let mut cache = ToastRowCache::new(3, 1024 * 1024);
+        let mk = |v: i64| {
+            let mut r = CustomRow::new();
+            r.insert("v".into(), JsonValue::Int(v));
+            r
+        };
+
+        // Repeatedly overwrite key "1" before inserting "2", "3", "4".
+        cache.put("t", "1".into(), mk(10));
+        for v in 11..=200 {
+            cache.put("t", "1".into(), mk(v));
+        }
+        assert!(
+            cache.order.len() <= 128,
+            "order queue must stay compacted instead of leaking stale entries: len={}",
+            cache.order.len()
+        );
+        cache.put("t", "2".into(), mk(20));
+        cache.put("t", "3".into(), mk(30));
+        // Key "1" was updated most recently before "2" and "3"; inserting "4" should evict "1"
+        // only when its live generation reaches the front, NOT prematurely when updating "1" again!
+        cache.put("t", "1".into(), mk(201));
+        cache.put("t", "4".into(), mk(40));
+        assert_eq!(
+            cache.get("t", "1").and_then(|r| r.get("v")),
+            Some(&JsonValue::Int(201)),
+            "freshly re-inserted hot key must not be evicted by stale queue entries"
+        );
+        assert!(cache.get("t", "2").is_none(), "oldest live key '2' should be evicted");
+        assert_eq!(cache.get("t", "3").and_then(|r| r.get("v")), Some(&JsonValue::Int(30)));
+        assert_eq!(cache.get("t", "4").and_then(|r| r.get("v")), Some(&JsonValue::Int(40)));
+    }
+
+    #[test]
+    fn streaming_lag_tracker_keeps_true_wal_end_when_decode_position_lags() {
+        const MIB: u64 = 1024 * 1024;
+        let metrics = PgMirrorMetrics::default();
+        let tracker = StreamingLagTracker::new(0x1000, 0x1000);
+        let cap = Some(64 * MIB);
+
+        // Background sampler observes server WAL end 100 MiB ahead of confirmed_flush_lsn.
+        let (wal_end, confirmed) =
+            tracker.record_and_publish(&metrics, 0x1000 + 100 * MIB, 0, cap);
+        assert_eq!(wal_end, 0x1000 + 100 * MIB);
+        assert_eq!(confirmed, 0x1000);
+        assert_eq!(metrics.wal_lag_bytes.load(Ordering::Acquire), 100 * MIB);
+        assert!(metrics.lag_alert_active.load(Ordering::Acquire));
+
+        // Logical walsender reports a low decode-position wal_end and flushes 4 MiB of WAL.
+        let decode_wal_end = tracker.observe_server_wal_end(0x1000 + 4 * MIB);
+        assert_eq!(decode_wal_end, 0x1000 + 100 * MIB);
+        tracker.record_and_publish(&metrics, 0x1000 + 4 * MIB, 0x1000 + 4 * MIB, cap);
+        assert_eq!(
+            metrics.wal_lag_bytes.load(Ordering::Acquire),
+            96 * MIB,
+            "low logical walsender decode position must not reset wal_lag_bytes to 0"
+        );
+        assert!(metrics.lag_alert_active.load(Ordering::Acquire));
+
+        // Catching up to server WAL end clears lag and alert.
+        tracker.record_and_publish(&metrics, 0x1000 + 100 * MIB, 0x1000 + 100 * MIB, cap);
+        assert_eq!(metrics.wal_lag_bytes.load(Ordering::Acquire), 0);
+        assert!(!metrics.lag_alert_active.load(Ordering::Acquire));
     }
 }
