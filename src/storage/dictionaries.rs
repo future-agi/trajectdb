@@ -207,6 +207,48 @@ impl DictionaryAttrType {
             },
         }
     }
+
+    /// Decode an already-persisted or snapshot-imported JSON value verbatim without re-coercing
+    /// stored rows or defaults under level-2 rules.
+    pub(crate) fn decode_persisted_value(&self, v: &JsonValue) -> DictValue {
+        if matches!(v, JsonValue::Null) {
+            return DictValue::Null;
+        }
+        match self {
+            DictionaryAttrType::Nullable(inner) => inner.decode_persisted_value(v),
+            DictionaryAttrType::UInt64 => match v {
+                JsonValue::Int(i) if *i >= 0 => DictValue::UInt64(*i as u64),
+                JsonValue::String(s) => s
+                    .parse::<u64>()
+                    .map(DictValue::UInt64)
+                    .unwrap_or_else(|_| DictValue::String(s.clone())),
+                other => DictValue::from_json(other),
+            },
+            _ => DictValue::from_json(v),
+        }
+    }
+}
+
+/// Normalize a stored attribute value on read when level-2 semantics apply: unwraps legacy
+/// nested JSON-encoded string quotes on `DateTime64` attributes without mutating persisted or
+/// snapshot-imported rows at open or import time.
+pub(crate) fn normalize_attr_value_for_read(
+    attr_type: &DictionaryAttrType,
+    val: DictValue,
+) -> DictValue {
+    if attr_type.is_datetime()
+        && !crate::cluster::apply_level::dict_replicated_apply_below(
+            crate::cluster::apply_level::LEVEL_DICTIONARY_LOOKUP_ERRORS,
+        )
+        && let DictValue::String(ref s) = val
+    {
+        let clean = unwrap_legacy_quoted_str(s);
+        if let Ok(i) = clean.trim().parse::<i64>() {
+            return DictValue::Int64(i);
+        }
+        return DictValue::String(clean);
+    }
+    val
 }
 
 /// Unwrap legacy nested JSON-encoded string layers (e.g. `"\"2026-04-19 12:34:56.789\""`
@@ -257,111 +299,6 @@ pub(crate) fn parse_datetime_precision(raw: &str) -> Option<u8> {
         return Some(0);
     }
     None
-}
-
-/// Returns `true` when `raw` is the ambiguous default string written by older builds for all
-/// `DateTime` / `DateTime64(p)` attributes (`"DateTime64(6)"` or `"Nullable(DateTime64(6))"`).
-fn is_legacy_ambiguous_datetime_type(raw: &str) -> bool {
-    let mut s = raw.trim();
-    if s.len() > 10 && s[..8].eq_ignore_ascii_case("nullable") {
-        let rest = s[8..].trim();
-        if rest.starts_with('(') && rest.ends_with(')') {
-            s = rest[1..rest.len() - 1].trim();
-        }
-    }
-    s.eq_ignore_ascii_case("DateTime64(6)")
-}
-
-/// Infer fractional second precision (`0..=9`) from an unwrapped timestamp string such as
-/// `"2026-04-19 12:34:56.789"`, `"2026-04-19T12:34:56Z"`, or `"2026-04-19 12:34:56"`.
-fn parse_datetime_frac_digits(raw: &str) -> Option<u8> {
-    let s = raw.trim();
-    let bytes = s.as_bytes();
-    if bytes.len() < 19
-        || !bytes[0..4].iter().all(u8::is_ascii_digit)
-        || bytes[4] != b'-'
-        || !bytes[5..7].iter().all(u8::is_ascii_digit)
-        || bytes[7] != b'-'
-        || !bytes[8..10].iter().all(u8::is_ascii_digit)
-        || !matches!(bytes[10], b' ' | b'T' | b't')
-        || !bytes[11..13].iter().all(u8::is_ascii_digit)
-        || bytes[13] != b':'
-        || !bytes[14..16].iter().all(u8::is_ascii_digit)
-        || bytes[16] != b':'
-        || !bytes[17..19].iter().all(u8::is_ascii_digit)
-    {
-        return None;
-    }
-    let rest = &s[19..];
-    if let Some(after_dot) = rest.strip_prefix('.') {
-        let frac_len = after_dot
-            .bytes()
-            .take_while(u8::is_ascii_digit)
-            .count();
-        Some((frac_len.min(9)) as u8)
-    } else {
-        Some(0)
-    }
-}
-
-/// Infer epoch precision (`0`, `3`, `6`, `9`) from a stored integer timestamp magnitude.
-fn infer_epoch_int_precision(val: i64) -> Option<u8> {
-    let abs = val.unsigned_abs();
-    if abs == 0 {
-        None
-    } else if abs < 100_000_000_000 {
-        Some(0)
-    } else if abs < 100_000_000_000_000 {
-        Some(3)
-    } else if abs < 100_000_000_000_000_000 {
-        Some(6)
-    } else {
-        Some(9)
-    }
-}
-
-fn infer_legacy_datetime_precisions(loaded: &mut LoadedDictionary) {
-    for attr in &mut loaded.def.attributes {
-        if !attr.attr_type.is_datetime() || attr.datetime_precision_explicit {
-            continue;
-        }
-        let mut str_prec: Option<u8> = None;
-        let mut int_prec: Option<u8> = None;
-        let mut inspect = |val: &DictValue| match val {
-            DictValue::String(s) => {
-                let clean = unwrap_legacy_quoted_str(s);
-                if let Some(p) = parse_datetime_frac_digits(&clean) {
-                    str_prec = Some(str_prec.map_or(p, |cur| cur.max(p)));
-                } else if let Ok(i) = clean.trim().parse::<i64>()
-                    && let Some(p) = infer_epoch_int_precision(i)
-                {
-                    int_prec = Some(int_prec.map_or(p, |cur| cur.max(p)));
-                }
-            }
-            DictValue::Int64(i) => {
-                if let Some(p) = infer_epoch_int_precision(*i) {
-                    int_prec = Some(int_prec.map_or(p, |cur| cur.max(p)));
-                }
-            }
-            DictValue::UInt64(u) => {
-                if let Ok(i) = i64::try_from(*u)
-                    && let Some(p) = infer_epoch_int_precision(i)
-                {
-                    int_prec = Some(int_prec.map_or(p, |cur| cur.max(p)));
-                }
-            }
-            _ => {}
-        };
-        for row in loaded.entries.values() {
-            if let Some(val) = row.get(&attr.name) {
-                inspect(val);
-            }
-        }
-        inspect(&attr.default_value);
-        if let Some(p) = str_prec.or(int_prec) {
-            attr.datetime_precision = Some(p);
-        }
-    }
 }
 
 /// Typed value stored in or returned from a ClickHouse dictionary.
@@ -492,11 +429,9 @@ pub struct DictionaryAttrDef {
     pub name: String,
     pub attr_type: DictionaryAttrType,
     pub default_value: DictValue,
-    /// Declared fractional precision (`0..=9`) for `DateTime` (`0`) / `DateTime64(p)` attributes.
+    /// Declared fractional precision (`0..=9`) for `DateTime` (`0`) / `DateTime64(p)` attributes,
+    /// derived strictly from the attribute definition (never from loaded rows).
     pub(crate) datetime_precision: Option<u8>,
-    /// `true` when `datetime_precision` came from an explicit declaration or persisted metadata
-    /// (as opposed to the ambiguous `"DateTime64(6)"` string written by older builds).
-    pub(crate) datetime_precision_explicit: bool,
 }
 
 impl DictionaryAttrDef {
@@ -511,14 +446,12 @@ impl DictionaryAttrDef {
             attr_type,
             default_value,
             datetime_precision,
-            datetime_precision_explicit: false,
         }
     }
 
     pub(crate) fn with_ch_type_str(mut self, raw_type: &str) -> Self {
         if self.attr_type.is_datetime() {
             self.datetime_precision = parse_datetime_precision(raw_type).or(Some(6));
-            self.datetime_precision_explicit = true;
         }
         self
     }
@@ -568,27 +501,24 @@ impl DictionaryAttrDef {
             .and_then(|x| x.as_str())
             .unwrap_or("String");
         let attr_type = DictionaryAttrType::parse(type_str)?;
-        let (datetime_precision, datetime_precision_explicit) = if attr_type.is_datetime() {
+        let datetime_precision = if attr_type.is_datetime() {
             if let Some(p) = v.get("datetime_precision").and_then(|x| x.as_u64()) {
-                (Some((p.min(9)) as u8), true)
+                Some((p.min(9)) as u8)
             } else {
-                let prec = parse_datetime_precision(type_str).or(Some(6));
-                let explicit = !is_legacy_ambiguous_datetime_type(type_str);
-                (prec, explicit)
+                parse_datetime_precision(type_str).or(Some(6))
             }
         } else {
-            (None, false)
+            None
         };
         let default_value = v
             .get("default")
-            .map(|dv| attr_type.coerce(dv))
+            .map(|dv| attr_type.decode_persisted_value(dv))
             .unwrap_or(DictValue::Null);
         Ok(Self {
             name,
             attr_type,
             default_value,
             datetime_precision,
-            datetime_precision_explicit,
         })
     }
 }
@@ -1259,6 +1189,47 @@ impl LoadedDictionary {
         JsonValue::Object(root)
     }
 
+    /// Insert an already-persisted or snapshot-imported row verbatim without re-coercing
+    /// stored attribute values under level-2 rules.
+    fn insert_persisted_row(&mut self, map: &BTreeMap<String, JsonValue>) -> Result<()> {
+        let mut pk_vals = Vec::with_capacity(self.def.primary_keys.len());
+        for pk in &self.def.primary_keys {
+            let v = map.get(pk).ok_or_else(|| {
+                DbError::InvalidArgument(format!(
+                    "row for dictionary '{}' missing primary key column '{pk}'",
+                    self.def.name
+                ))
+            })?;
+            pk_vals.push(DictValue::from_json(v).to_key_string());
+        }
+        let dict_key = if pk_vals.len() == 1 {
+            DictKey::Single(pk_vals[0].clone())
+        } else {
+            DictKey::Complex(pk_vals.clone())
+        };
+        let canonical = self.canonicalize_lookup_key(&dict_key)?;
+
+        let mut attrs = HashMap::with_capacity(self.def.attributes.len());
+        for attr in &self.def.attributes {
+            let val = match map.get(&attr.name) {
+                Some(JsonValue::Null) => {
+                    if attr.attr_type.is_nullable() {
+                        DictValue::Null
+                    } else {
+                        attr.default_value.clone()
+                    }
+                }
+                Some(v) => attr.attr_type.decode_persisted_value(v),
+                None => attr.default_value.clone(),
+            };
+            attrs.insert(attr.name.clone(), val);
+        }
+
+        self.entries.insert(canonical.clone(), attrs);
+        self.key_columns.insert(canonical, pk_vals);
+        Ok(())
+    }
+
     fn from_persisted_json(v: &JsonValue) -> Result<Self> {
         let def_val = v
             .get("def")
@@ -1268,12 +1239,10 @@ impl LoadedDictionary {
         if let Some(arr) = v.get("rows").and_then(|x| x.as_array()) {
             for item in arr {
                 if let JsonValue::Object(map) = item {
-                    let row = json_object_to_dict_row(map);
-                    loaded.upsert_row(&row)?;
+                    loaded.insert_persisted_row(map)?;
                 }
             }
         }
-        infer_legacy_datetime_precisions(&mut loaded);
         Ok(loaded)
     }
 }
@@ -1346,8 +1315,7 @@ impl DictStateImport {
             })?;
             for item in rows {
                 if let JsonValue::Object(map) = item {
-                    let row = json_object_to_dict_row(map);
-                    loaded.upsert_row(&row)?;
+                    loaded.insert_persisted_row(map)?;
                 }
             }
         }
@@ -2072,21 +2040,34 @@ impl DictionaryStore {
     }
 
     /// Auto-refresh a `JsonFile` dictionary outside locks if its `LIFETIME` TTL expired.
-    /// Level-1 replicated apply retains the earlier behavior of refreshing on expiry; level 2+
-    /// skips refresh inside apply for determinism. Outside apply on a Multi-Raft replica, refresh
-    /// is always skipped so replicas never diverge.
+    /// Level-1, unstamped, and level-less `ReplicatedApplyGuard` (migration) statements retain
+    /// the earlier synchronous reload on every expired lookup; level 2+ replicated apply skips
+    /// refresh for determinism. Outside apply on a Multi-Raft replica, refresh is always skipped
+    /// so replicas never diverge.
     pub(crate) fn maybe_auto_refresh_file(&self, dict_name: &str) {
         if self.is_read_only() {
             return;
         }
         let in_apply = crate::cluster::apply_level::dict_in_replicated_apply();
         if in_apply {
-            if crate::cluster::apply_level::dict_apply_semantics_at_least(
+            if crate::cluster::apply_level::dict_replicated_apply_below(
                 crate::cluster::apply_level::LEVEL_DICTIONARY_LOOKUP_ERRORS,
             ) {
-                return;
+                let needs_refresh = {
+                    let Ok(guard) = self.dicts.read() else {
+                        return;
+                    };
+                    guard.get(dict_name).is_some_and(|d| {
+                        matches!(d.def.source, DictionarySource::JsonFile(_)) && d.is_expired()
+                    })
+                };
+                if needs_refresh {
+                    let _ = self.reload_dictionary(dict_name);
+                }
             }
-        } else if self.is_multi_raft_member() {
+            return;
+        }
+        if self.is_multi_raft_member() {
             return;
         }
         let now_secs = now_unix_nanos() / 1_000_000_000;
@@ -2155,11 +2136,11 @@ impl DictionaryStore {
                 "cross-tenant read denied for dictionary '{dict_name}'"
             )));
         }
-        if !loaded.attr_index.contains_key(attr_name) {
-            return Err(DbError::NotFound(format!(
+        let attr_idx = *loaded.attr_index.get(attr_name).ok_or_else(|| {
+            DbError::NotFound(format!(
                 "attribute '{attr_name}' not found in dictionary '{dict_name}'"
-            )));
-        }
+            ))
+        })?;
         let canon = loaded.canonicalize_lookup_key(key)?;
         if !is_admin
             && let Some(ct) = caller_tenant
@@ -2167,10 +2148,12 @@ impl DictionaryStore {
         {
             return Ok(None);
         }
+        let attr_type = &loaded.def.attributes[attr_idx].attr_type;
         Ok(loaded
             .entries
             .get(&canon)
-            .and_then(|row| row.get(attr_name).cloned()))
+            .and_then(|row| row.get(attr_name).cloned())
+            .map(|v| normalize_attr_value_for_read(attr_type, v)))
     }
 
     /// ClickHouse `dictGetOrDefault(dict_name, attr_name, key, default)`.
@@ -2223,11 +2206,13 @@ impl DictionaryStore {
             ))
         })?;
         let canon = loaded.canonicalize_lookup_key(key)?;
-        Ok(loaded
+        let attr = &loaded.def.attributes[attr_idx];
+        let val = loaded
             .entries
             .get(&canon)
             .and_then(|row| row.get(attr_name).cloned())
-            .unwrap_or_else(|| loaded.def.attributes[attr_idx].default_value.clone()))
+            .unwrap_or_else(|| attr.default_value.clone());
+        Ok(normalize_attr_value_for_read(&attr.attr_type, val))
     }
 
     /// ClickHouse `dictHas(dict_name, key)` — returns `true` iff `key` exists in dictionary.
@@ -4003,12 +3988,14 @@ mod dictionary_semantics_tests {
         let dir = temp_dir("legacy_dt");
         let dict_dir = dir.join("dictionaries");
         fs::create_dir_all(&dict_dir).unwrap();
-        // Exact legacy format written by older builds: "type":"DateTime64(6)" without
-        // "datetime_precision", and nested JSON-quoted string timestamps.
-        let legacy_json = r#"{"version":1,"def":{"name":"ts_dict","layout":"HASHED","primary_keys":["id"],"attributes":[{"name":"ts3","type":"DateTime64(6)","default":0},{"name":"ts0","type":"DateTime64(6)","default":0},{"name":"epoch_i","type":"Int64","default":0},{"name":"epoch_s","type":"String","default":""}],"source":{"kind":"Inline"},"lifetime_secs":0,"created_ns":1,"last_reloaded_ns":1,"last_loaded_epoch_secs":1},"rows":[{"id":"e1","ts3":"\"2026-04-19 12:34:56.789\"","ts0":"\"2026-04-19 12:34:56\"","epoch_i":1776602096,"epoch_s":"1776602096"}]}"#;
+        // Exact legacy format written by older builds: no "datetime_precision" field and nested
+        // JSON-quoted string timestamps. Precision must come strictly and deterministically from
+        // the declared attribute definition, never by inspecting loaded rows.
+        let legacy_json = r#"{"version":1,"def":{"name":"ts_dict","layout":"HASHED","primary_keys":["id"],"attributes":[{"name":"ts6_legacy","type":"DateTime64(6)","default":0},{"name":"ts3","type":"DateTime64(3)","default":0},{"name":"ts0","type":"DateTime","default":0},{"name":"epoch_i","type":"Int64","default":0},{"name":"epoch_s","type":"String","default":""}],"source":{"kind":"Inline"},"lifetime_secs":0,"created_ns":1,"last_reloaded_ns":1,"last_loaded_epoch_secs":1},"rows":[{"id":"e1","ts6_legacy":"\"2026-04-19 12:34:56.789\"","ts3":"\"2026-04-19 12:34:56.789\"","ts0":"\"2026-04-19 12:34:56\"","epoch_i":1776602096,"epoch_s":"1776602096"}]}"#;
         fs::write(dict_dir.join("ts_dict.json"), legacy_json).unwrap();
 
         let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        assert_eq!(db.dictionaries().attr_datetime_precision("ts_dict", "ts6_legacy"), Some(6));
         assert_eq!(db.dictionaries().attr_datetime_precision("ts_dict", "ts3"), Some(3));
         assert_eq!(db.dictionaries().attr_datetime_precision("ts_dict", "ts0"), Some(0));
         assert_eq!(db.dictionaries().attr_datetime_precision("ts_dict", "epoch_i"), None);
@@ -4016,7 +4003,8 @@ mod dictionary_semantics_tests {
 
         let r = db
             .query_as_role(
-                "SELECT dictGetDateTime('ts_dict', 'ts3', 'e1'), \
+                "SELECT dictGetDateTime('ts_dict', 'ts6_legacy', 'e1'), \
+                 dictGetDateTime('ts_dict', 'ts3', 'e1'), \
                  toYear(dictGetDateTime('ts_dict', 'ts3', 'e1')), \
                  dictGetDateTime('ts_dict', 'ts0', 'e1'), \
                  dictGetDateTime('ts_dict', 'epoch_i', 'e1'), \
@@ -4028,6 +4016,7 @@ mod dictionary_semantics_tests {
         assert_eq!(
             r.rows,
             vec![vec![
+                JsonValue::Int(1_776_602_096_789_000),
                 JsonValue::Int(1_776_602_096_789),
                 JsonValue::Int(2026),
                 JsonValue::Int(1_776_602_096),
@@ -4038,7 +4027,42 @@ mod dictionary_semantics_tests {
         );
         drop(db);
 
-        // Explicit DateTime64(6) must not be downgraded to 3 even if rows have .789.
+        // Two replicas opening the same legacy DateTime64(6) definition at different log points
+        // (Replica A with 0 rows at load time and row added later; Replica B with a .789 row
+        // already persisted) must agree on precision 6 and return identical dictGetDateTime values.
+        let rep_a_dir = temp_dir("legacy_dt_rep_a");
+        let rep_b_dir = temp_dir("legacy_dt_rep_b");
+        fs::create_dir_all(rep_a_dir.join("dictionaries")).unwrap();
+        fs::create_dir_all(rep_b_dir.join("dictionaries")).unwrap();
+        let def_only_json = r#"{"version":1,"def":{"name":"dt_det","layout":"HASHED","primary_keys":["id"],"attributes":[{"name":"ts","type":"DateTime64(6)","default":0}],"source":{"kind":"Inline"},"lifetime_secs":0,"created_ns":1,"last_reloaded_ns":1,"last_loaded_epoch_secs":1},"rows":[]}"#;
+        let with_ms_row_json = r#"{"version":1,"def":{"name":"dt_det","layout":"HASHED","primary_keys":["id"],"attributes":[{"name":"ts","type":"DateTime64(6)","default":0}],"source":{"kind":"Inline"},"lifetime_secs":0,"created_ns":1,"last_reloaded_ns":1,"last_loaded_epoch_secs":1},"rows":[{"id":"e1","ts":"\"2026-04-19 12:34:56.789\""}]}"#;
+        fs::write(rep_a_dir.join("dictionaries").join("dt_det.json"), def_only_json).unwrap();
+        fs::write(rep_b_dir.join("dictionaries").join("dt_det.json"), with_ms_row_json).unwrap();
+        {
+            let db_a = TrajectDb::open(DbConfig::new(&rep_a_dir)).unwrap();
+            db_a.dictionaries()
+                .upsert_rows(
+                    "dt_det",
+                    vec![BTreeMap::from([
+                        ("id".into(), DictValue::String("e1".into())),
+                        ("ts".into(), DictValue::String("2026-04-19 12:34:56.789".into())),
+                    ])],
+                )
+                .unwrap();
+            let db_b = TrajectDb::open(DbConfig::new(&rep_b_dir)).unwrap();
+            assert_eq!(db_a.dictionaries().attr_datetime_precision("dt_det", "ts"), Some(6));
+            assert_eq!(db_b.dictionaries().attr_datetime_precision("dt_det", "ts"), Some(6));
+            let ra = db_a
+                .query_as_role("SELECT dictGetDateTime('dt_det', 'ts', 'e1')", None)
+                .unwrap();
+            let rb = db_b
+                .query_as_role("SELECT dictGetDateTime('dt_det', 'ts', 'e1')", None)
+                .unwrap();
+            assert_eq!(ra.rows, vec![vec![JsonValue::Int(1_776_602_096_789_000)]]);
+            assert_eq!(ra.rows, rb.rows);
+        }
+
+        // Explicit DateTime64(6) keeps precision 6 across reopen even if rows have .789.
         let dir2 = temp_dir("explicit_dt6");
         {
             let db2 = TrajectDb::open(DbConfig::new(&dir2)).unwrap();
@@ -4067,6 +4091,8 @@ mod dictionary_semantics_tests {
             assert_eq!(r.rows, vec![vec![JsonValue::Int(1_776_602_096_789_000)]]);
         }
         let _ = fs::remove_dir_all(dir);
+        let _ = fs::remove_dir_all(rep_a_dir);
+        let _ = fs::remove_dir_all(rep_b_dir);
         let _ = fs::remove_dir_all(dir2);
     }
 
@@ -4173,7 +4199,9 @@ mod dictionary_semantics_tests {
             );
         }
 
-        // 3. Replicated CREATE FILE gives identical error on replicas with different allowlists.
+        // 3. Level-2 replicated CREATE FILE gives identical deterministic InvalidArgument on
+        //    replicas with different allowlists; level-1 and unstamped entries keep dev's local
+        //    file creation behavior.
         let r_a_dir = temp_dir("allowlist_rep_a");
         let r_b_dir = temp_dir("allowlist_rep_b");
         let mut cfg_a = DbConfig::new(&r_a_dir);
@@ -4185,13 +4213,50 @@ mod dictionary_semantics_tests {
              SOURCE(FILE(PATH '{}')) LAYOUT(HASHED()) LIFETIME(0)",
             src_file.display()
         );
-        let err_a = with_raft_apply_entry_for_test(0, 1, || db_a.query_as_role(&sql, None))
-            .unwrap_err()
-            .to_string();
-        let err_b = with_raft_apply_entry_for_test(0, 1, || db_b.query_as_role(&sql, None))
-            .unwrap_err()
-            .to_string();
-        assert_eq!(err_a, err_b);
+        let err_a = with_raft_apply_entry_for_test(0, 1, || {
+            let _l2 = ApplyLevelScope::enter(LEVEL_DICTIONARY_LOOKUP_ERRORS);
+            db_a.query_as_role(&sql, None)
+        })
+        .unwrap_err();
+        let err_b = with_raft_apply_entry_for_test(0, 1, || {
+            let _l2 = ApplyLevelScope::enter(LEVEL_DICTIONARY_LOOKUP_ERRORS);
+            db_b.query_as_role(&sql, None)
+        })
+        .unwrap_err();
+        assert!(
+            matches!(err_a, DbError::InvalidArgument(_)),
+            "expected deterministic InvalidArgument at level 2, got {err_a:?}"
+        );
+        assert!(
+            matches!(err_b, DbError::InvalidArgument(_)),
+            "expected deterministic InvalidArgument at level 2, got {err_b:?}"
+        );
+        assert_eq!(err_a.to_string(), err_b.to_string());
+
+        // Level-1 and unstamped replicated entries preserve dev's local FILE dictionary creation.
+        with_raft_apply_entry_for_test(0, 2, || {
+            let _l1 = ApplyLevelScope::enter(1);
+            db_a.query_as_role(&sql, None)
+        })
+        .unwrap();
+        assert_eq!(
+            db_a.query_as_role("SELECT dictGet('rep_fd', 'v', 'k1')", None)
+                .unwrap()
+                .rows,
+            vec![vec![JsonValue::String("replaced".into())]]
+        );
+        let sql_unstamped = format!(
+            "CREATE DICTIONARY rep_fd_unstamped (id String, v String DEFAULT '') PRIMARY KEY id \
+             SOURCE(FILE(PATH '{}')) LAYOUT(HASHED()) LIFETIME(0)",
+            src_file.display()
+        );
+        with_raft_apply_entry_for_test(0, 3, || db_a.query_as_role(&sql_unstamped, None)).unwrap();
+        assert_eq!(
+            db_a.query_as_role("SELECT dictGet('rep_fd_unstamped', 'v', 'k1')", None)
+                .unwrap()
+                .rows,
+            vec![vec![JsonValue::String("replaced".into())]]
+        );
 
         let _ = fs::remove_dir_all(dir);
         let _ = fs::remove_dir_all(emb_dir);
@@ -5220,6 +5285,222 @@ mod dictionary_semantics_tests {
                 .unwrap()
                 .rows,
             vec![vec![JsonValue::String("ov3".into())]]
+        );
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn level1_restart_and_snapshot_import_preserve_stored_values_without_level2_recoercion() {
+        let dir_open = temp_dir("l1_restart_preserve");
+        let dir_snap = temp_dir("l1_snap_preserve");
+        let dir_parts = temp_dir("l1_parts_preserve");
+        fs::create_dir_all(dir_open.join("dictionaries")).unwrap();
+
+        // Persisted dictionary holding level-1 / legacy stored values that level-2 `coerce` would
+        // rewrite: nested JSON-quoted DateTime64 row & default, string Int64 row ("42"), and
+        // float Int64 default (1.5).
+        let persisted_dict = r#"{"version":1,"def":{"name":"l1_dict","layout":"HASHED","primary_keys":["id"],"attributes":[{"name":"ts","type":"DateTime64(3)","datetime_precision":3,"default":"\"2026-04-19 00:00:00.000\""},{"name":"n","type":"Int64","default":1.5}],"source":{"kind":"Inline"},"lifetime_secs":0,"created_ns":1,"last_reloaded_ns":1,"last_loaded_epoch_secs":1},"rows":[{"id":"k1","ts":"\"2026-04-19 12:34:56.789\"","n":"42"}]}"#;
+        fs::write(dir_open.join("dictionaries").join("l1_dict.json"), persisted_dict).unwrap();
+
+        // 1. Store open (no ApplyLevelScope) must preserve stored values verbatim.
+        let store_open = DictionaryStore::open(&dir_open).unwrap();
+        // 2. Single-document snapshot import (no ApplyLevelScope) must preserve stored values.
+        let export_bytes = store_open.export_state_bytes().unwrap();
+        let store_snap = DictionaryStore::open(&dir_snap).unwrap();
+        store_snap.import_state_bytes(&export_bytes).unwrap();
+        // 3. Streaming snapshot parts import (no ApplyLevelScope) must preserve stored values.
+        let mut defs_doc = None;
+        let mut row_parts = Vec::new();
+        store_open
+            .export_state_parts(64 * 1024, |part| {
+                match part {
+                    DictStateExportPart::Defs(d) => defs_doc = Some(d),
+                    DictStateExportPart::Part(p) => row_parts.push(p),
+                }
+                Ok(())
+            })
+            .unwrap();
+        let mut importer = DictStateImport::begin(defs_doc.unwrap().as_bytes()).unwrap();
+        for p in &row_parts {
+            importer.add_part(p.as_bytes()).unwrap();
+        }
+        let store_parts = DictionaryStore::open(&dir_parts).unwrap();
+        store_parts.finish_state_import(importer).unwrap();
+
+        for (label, store) in [
+            ("open", &store_open),
+            ("import_state_bytes", &store_snap),
+            ("DictStateImport", &store_parts),
+        ] {
+            let def = store.get_dictionary("l1_dict").unwrap().unwrap();
+            assert_eq!(
+                def.attributes[0].default_value,
+                DictValue::String("\"2026-04-19 00:00:00.000\"".into()),
+                "{label}: DateTime64 default must not be rewritten on load"
+            );
+            assert_eq!(
+                def.attributes[1].default_value,
+                DictValue::Float64(1.5),
+                "{label}: Int64 float default must not be coerced on load"
+            );
+
+            // Under level-1 replicated apply, stored values are returned verbatim (dev parity).
+            with_raft_apply_entry_for_test(0, 41, || {
+                let _l1 = ApplyLevelScope::enter(1);
+                assert_eq!(
+                    store.dict_get("l1_dict", "ts", &DictKey::single("k1")).unwrap(),
+                    Some(DictValue::String("\"2026-04-19 12:34:56.789\"".into())),
+                    "{label}: level-1 read must see raw stored DateTime64 string"
+                );
+                assert_eq!(
+                    store.dict_get("l1_dict", "n", &DictKey::single("k1")).unwrap(),
+                    Some(DictValue::String("42".into())),
+                    "{label}: level-1 read must see raw stored Int64 string"
+                );
+            });
+
+            // Re-exporting still preserves the exact stored values verbatim.
+            let reexported = String::from_utf8(store.export_state_bytes().unwrap()).unwrap();
+            assert!(
+                reexported.contains(r#""n":"42""#),
+                "{label}: re-export must preserve stored string '42': {reexported}"
+            );
+            assert!(
+                reexported.contains(r#""ts":"\"2026-04-19 12:34:56.789\"""#),
+                "{label}: re-export must preserve stored DateTime64 string: {reexported}"
+            );
+
+            // Level-2 / direct read unwraps legacy nested DateTime64 quotes on the fly without
+            // mutating the persisted state.
+            assert_eq!(
+                store.dict_get("l1_dict", "ts", &DictKey::single("k1")).unwrap(),
+                Some(DictValue::String("2026-04-19 12:34:56.789".into())),
+                "{label}: direct read unwraps legacy DateTime64 quotes"
+            );
+        }
+
+        let _ = fs::remove_dir_all(dir_open);
+        let _ = fs::remove_dir_all(dir_snap);
+        let _ = fs::remove_dir_all(dir_parts);
+    }
+
+    #[test]
+    fn level1_and_levelless_replicated_apply_file_lifetime_refresh_matches_dev() {
+        let dir = temp_dir("l1_file_lifetime");
+        let file_path = dir.join("items.json");
+        fs::write(&file_path, r#"[{"id":"k1","v":"v1"}]"#).unwrap();
+
+        let store = DictionaryStore::open(&dir).unwrap();
+        store.set_multi_raft_member(true);
+        store
+            .create_dictionary(
+                DictionaryDef::new(
+                    "f_ttl",
+                    DictionaryLayout::Hashed,
+                    vec!["id".into()],
+                    vec![DictionaryAttrDef::new(
+                        "v",
+                        DictionaryAttrType::String,
+                        DictValue::String(String::new()),
+                    )],
+                    DictionarySource::JsonFile(file_path.clone()),
+                    1,
+                ),
+                false,
+            )
+            .unwrap();
+
+        // 1. Level-1 replicated apply: simulate a failed refresh in the current second, then
+        //    immediately restore the file with v2. Level-1 must still reload synchronously on the
+        //    next expired lookup (no failed-refresh backoff, matching dev).
+        fs::write(&file_path, "not valid json").unwrap();
+        backdate_dict(&store, "f_ttl", 10);
+        with_raft_apply_entry_for_test(0, 51, || {
+            let _l1 = ApplyLevelScope::enter(1);
+            assert_eq!(
+                store.dict_get("f_ttl", "v", &DictKey::single("k1")).unwrap(),
+                Some(DictValue::String("v1".into()))
+            );
+        });
+        fs::write(&file_path, r#"[{"id":"k1","v":"v2"}]"#).unwrap();
+        with_raft_apply_entry_for_test(0, 52, || {
+            let _l1 = ApplyLevelScope::enter(1);
+            assert_eq!(
+                store.dict_get("f_ttl", "v", &DictKey::single("k1")).unwrap(),
+                Some(DictValue::String("v2".into()))
+            );
+        });
+
+        // 2. Level-less ReplicatedApplyGuard (migration statement): must also keep dev's
+        //    synchronous refresh on expired lookup instead of skipping.
+        fs::write(&file_path, r#"[{"id":"k1","v":"v3"}]"#).unwrap();
+        backdate_dict(&store, "f_ttl", 10);
+        {
+            let _guard = crate::engine::ReplicatedApplyGuard::enter(0);
+            assert_eq!(
+                store.dict_get("f_ttl", "v", &DictKey::single("k1")).unwrap(),
+                Some(DictValue::String("v3".into()))
+            );
+        }
+
+        // 3. Level-2 replicated apply: refresh must be suppressed for determinism.
+        fs::write(&file_path, r#"[{"id":"k1","v":"v4"}]"#).unwrap();
+        backdate_dict(&store, "f_ttl", 10);
+        with_raft_apply_entry_for_test(0, 53, || {
+            let _l2 = ApplyLevelScope::enter(LEVEL_DICTIONARY_LOOKUP_ERRORS);
+            assert_eq!(
+                store.dict_get("f_ttl", "v", &DictKey::single("k1")).unwrap(),
+                Some(DictValue::String("v3".into()))
+            );
+        });
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn level2_replicated_reload_dictionary_missing_source_table_returns_deterministic_invalid_argument() {
+        let dir = temp_dir("l2_reload_missing_tbl");
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        db.query_as_role(
+            "CREATE TABLE src_drop (id String, v String) ENGINE = MergeTree() ORDER BY id",
+            None,
+        )
+        .unwrap();
+        db.query_as_role("INSERT INTO src_drop VALUES ('k1', 'v1')", None)
+            .unwrap();
+        db.query_as_role(
+            "CREATE DICTIONARY d_drop (id String, v String DEFAULT '') PRIMARY KEY id \
+             SOURCE(CLICKHOUSE(TABLE 'src_drop')) LAYOUT(HASHED()) LIFETIME(0)",
+            None,
+        )
+        .unwrap();
+        db.query_as_role("DROP TABLE src_drop", None).unwrap();
+
+        // Direct call keeps NotFound (404).
+        let direct_err = db.query_as_role("RELOAD DICTIONARY d_drop", None).unwrap_err();
+        assert!(
+            matches!(direct_err, DbError::NotFound(_)),
+            "expected direct RELOAD DICTIONARY missing table to return NotFound, got {direct_err:?}"
+        );
+
+        // Level-1 replicated apply keeps dev behavior (returns Ok without failing).
+        with_raft_apply_entry_for_test(0, 61, || {
+            let _l1 = ApplyLevelScope::enter(1);
+            db.query_as_role("RELOAD DICTIONARY d_drop", None)
+        })
+        .unwrap();
+
+        // Level-2 replicated apply returns deterministic InvalidArgument so followers record the
+        // error identically instead of halting apply on NotFound.
+        let l2_err = with_raft_apply_entry_for_test(0, 62, || {
+            let _l2 = ApplyLevelScope::enter(LEVEL_DICTIONARY_LOOKUP_ERRORS);
+            db.query_as_role("RELOAD DICTIONARY d_drop", None)
+        })
+        .unwrap_err();
+        assert!(
+            matches!(l2_err, DbError::InvalidArgument(ref m) if m.contains("src_drop") && m.contains("not found")),
+            "expected deterministic InvalidArgument in level-2 replicated apply, got {l2_err:?}"
         );
 
         let _ = fs::remove_dir_all(dir);

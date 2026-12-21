@@ -28,7 +28,7 @@
 //! | Level | Meaning |
 //! |-------|---------|
 //! | 1 | The baseline apply semantics used before a shard adopts level 2 (including during a mixed-version rolling upgrade from `v1.12.0` or while `TRAJECTDB_RAFT_PRESERVE_DOWNGRADE` is set). Inside a Multi-Raft entry, the checks listed for level 2 keep their earlier, permissive behaviour, except that an SQL entry whose leader stamped it with `strict_write_values` (every peer advertised that capability) gets the value checks of a direct statement: undecodable `Array`, `Tuple` and `Map` text is refused, and so is a `Vector(N)` value that does not hold `N` finite numbers. A dataset write is checked strictly at apply only when the leader marks the payload with `_tdb_raft_strict_version`. A migration record or rollback whose statement fails with a deterministic error is recorded as the entry's outcome on every replica, which keeps applying ([`LEVEL_MIGRATION_STATEMENT_ERRORS`]). |
-//! | 2 | Adopted automatically by a shard leader via a replicated `adopt_apply_level` entry once the leader has applied its no-op for the current term, every voting peer in the group has reported support for level 2 in the current term (without an unconfirmed RPC failure), and `TRAJECTDB_RAFT_PRESERVE_DOWNGRADE` is off. An entry at level 2 applies the current single-node semantics for exact fractional interval multipliers and the calendar INTERVAL error ([`LEVEL_EXACT_INTERVAL_MULTIPLIER`]), NULL and nonnumeric INTERVAL counts ([`LEVEL_INTERVAL_COUNT_CHECKS`]), function-name checks in computed columns and analytics operands ([`LEVEL_ADDED_FUNCTION_CHECKS`]), the group key and aggregate argument check of an incremental materialized view body ([`LEVEL_MV_BODY_CHECKS`]), strict container text for `Array`, `Tuple` and `Map` columns ([`LEVEL_STRICT_CONTAINER_TEXT`]), the numeric index of an `IN (subquery)` set for a declared column operand in DML ([`LEVEL_IN_SUBQUERY_DECLARED_OPERAND_INDEX`]), strict SQL three-valued NULL semantics for multi-column tuple `IN`/`NOT IN` and tuple equality ([`LEVEL_TUPLE_IN_3VL`]), unprojected window evaluation in `ORDER BY` and rejecting `SELECT DISTINCT ... ORDER BY <unprojected window>` ([`LEVEL_ORDER_BY_WINDOW_EVAL`]), coercing `'DOUBLE PRECISION'` in `JSONExtract` / `JSONExtractKeysAndValues` ([`LEVEL_DOUBLE_PRECISION_JSON_COERCE`]), skipping an empty regular expression match that starts where the previous match ended ([`LEVEL_REGEX_ADJACENT_EMPTY_MATCH_SKIP`]), the `not_found` error class on a ClickHouse HTTP insert into a table that does not exist ([`LEVEL_CLICKHOUSE_INSERT_MISSING_TABLE_CLASS`]), a halt, instead of a recorded client error, on a node-local span payload failure or a span `DELETE` over detached cold segments ([`LEVEL_REPLICATED_NODE_LOCAL_HALT`]), filling omitted non-`Nullable` custom-table columns without an explicit `DEFAULT` with their ClickHouse type default ([`LEVEL_OMITTED_NON_NULLABLE_TYPE_DEFAULTS`]), and dictionary lookup errors, atomic table-backed `CREATE [OR REPLACE] DICTIONARY`, `LIFETIME(MIN a MAX b)`, `RELOAD DICTIONARY` missing-source errors and legacy scope stamping, scoped `SYSTEM RELOAD DICTIONARIES` (skips per-dictionary errors on direct calls and deterministic data, ownership, and cross-tenant denials in replicated apply), default/value coercion, `dictGetDateTime` precision coercion, and suppressing file dictionary auto-refresh during apply ([`LEVEL_DICTIONARY_LOOKUP_ERRORS`]). |
+//! | 2 | Adopted automatically by a shard leader via a replicated `adopt_apply_level` entry once the leader has applied its no-op for the current term, every voting peer in the group has reported support for level 2 in the current term (without an unconfirmed RPC failure), and `TRAJECTDB_RAFT_PRESERVE_DOWNGRADE` is off. An entry at level 2 applies the current single-node semantics for exact fractional interval multipliers and the calendar INTERVAL error ([`LEVEL_EXACT_INTERVAL_MULTIPLIER`]), NULL and nonnumeric INTERVAL counts ([`LEVEL_INTERVAL_COUNT_CHECKS`]), function-name checks in computed columns and analytics operands ([`LEVEL_ADDED_FUNCTION_CHECKS`]), the group key and aggregate argument check of an incremental materialized view body ([`LEVEL_MV_BODY_CHECKS`]), strict container text for `Array`, `Tuple` and `Map` columns ([`LEVEL_STRICT_CONTAINER_TEXT`]), the numeric index of an `IN (subquery)` set for a declared column operand in DML ([`LEVEL_IN_SUBQUERY_DECLARED_OPERAND_INDEX`]), strict SQL three-valued NULL semantics for multi-column tuple `IN`/`NOT IN` and tuple equality ([`LEVEL_TUPLE_IN_3VL`]), unprojected window evaluation in `ORDER BY` and rejecting `SELECT DISTINCT ... ORDER BY <unprojected window>` ([`LEVEL_ORDER_BY_WINDOW_EVAL`]), coercing `'DOUBLE PRECISION'` in `JSONExtract` / `JSONExtractKeysAndValues` ([`LEVEL_DOUBLE_PRECISION_JSON_COERCE`]), skipping an empty regular expression match that starts where the previous match ended ([`LEVEL_REGEX_ADJACENT_EMPTY_MATCH_SKIP`]), the `not_found` error class on a ClickHouse HTTP insert into a table that does not exist ([`LEVEL_CLICKHOUSE_INSERT_MISSING_TABLE_CLASS`]), a halt, instead of a recorded client error, on a node-local span payload failure or a span `DELETE` over detached cold segments ([`LEVEL_REPLICATED_NODE_LOCAL_HALT`]), filling omitted non-`Nullable` custom-table columns without an explicit `DEFAULT` with their ClickHouse type default ([`LEVEL_OMITTED_NON_NULLABLE_TYPE_DEFAULTS`]), memory-budgeted untruncated `range()` evaluation ([`LEVEL_RANGE_UNTRUNCATED`]), halting Multi-Raft apply on `DbError::QueryCancelled` / HTTP 499 `cancelled` ([`LEVEL_QUERY_CANCELLED_HALTS_APPLY`]), no derived-subquery merging or scalar fast paths for a SELECT that contains a row-multiplying function such as `arrayJoin` ([`LEVEL_ARRAY_JOIN_DERIVED_NO_MERGE`]), and dictionary lookup errors, refusing replicated `FILE`-source `CREATE [OR REPLACE] DICTIONARY`, atomic table-backed `CREATE [OR REPLACE] DICTIONARY`, `LIFETIME(MIN a MAX b)`, deterministic `RELOAD DICTIONARY` missing-source errors and legacy scope stamping, scoped `SYSTEM RELOAD DICTIONARIES` (skips per-dictionary errors on direct calls and deterministic data, ownership, and cross-tenant denials in replicated apply), default/value coercion, precision-aware `dictGetDateTime`, and suppressing file dictionary auto-refresh during apply ([`LEVEL_DICTIONARY_LOOKUP_ERRORS`]). |
 //!
 //! The leader stamps the shard's recorded level. Rules for later levels:
 //!
@@ -148,14 +148,33 @@ pub const LEVEL_REPLICATED_NODE_LOCAL_HALT: u32 = 2;
 /// explicit `DEFAULT` keep the earlier behaviour so mixed-version replicas store identical rows.
 pub const LEVEL_OMITTED_NON_NULLABLE_TYPE_DEFAULTS: u32 = 2;
 
+/// First level at which Multi-Raft apply uses memory-budgeted untruncated `range()` evaluation
+/// instead of the legacy silent 100,000-element truncation. Below it, replicated apply preserves
+/// the 100,000-element cap so mixed-version replicas write identical rows.
+pub const LEVEL_RANGE_UNTRUNCATED: u32 = 2;
+
+/// First level at which Multi-Raft apply (direct and local HTTP write) halts on
+/// `DbError::QueryCancelled` / HTTP 499 / `X-TrajectDB-Error-Class: cancelled` instead of
+/// recording a `QueryExec` / client error and advancing. Below it, replicated apply keeps the
+/// legacy advancing behavior.
+pub const LEVEL_QUERY_CANCELLED_HALTS_APPLY: u32 = 2;
+
+/// First level at which Multi-Raft apply refuses to merge derived subqueries or trigger scalar
+/// fast-paths when a SELECT contains a row-multiplying function (`arrayJoin`, `unnest`, etc.).
+/// Below it, replicated apply preserves the earlier planner behaviour for mixed-version parity.
+pub const LEVEL_ARRAY_JOIN_DERIVED_NO_MERGE: u32 = 2;
+
 /// First level at which Multi-Raft apply adopts the updated dictionary semantics:
 /// - lookup errors from `dictGet*`, `dictHas`, `dictGetOrDefault`, and `dictGetOrNull`
 ///   (unknown dictionary, unknown attribute, unparseable `FLAT` UInt64 key, or wrong key arity)
 ///   instead of returning `0` / default / `NULL`, as a direct query does;
+/// - refusing `CREATE [OR REPLACE] DICTIONARY ... SOURCE(FILE(...))` inside replicated apply
+///   with a deterministic `InvalidArgument` error (also refused pre-log in `ExecuteDdl` propose);
 /// - atomic pre-load of table-backed `CREATE [OR REPLACE] DICTIONARY`;
 /// - `LIFETIME(MIN a MAX b)` choosing the minimum positive value instead of the last literal;
-/// - `RELOAD DICTIONARY` returning `NotFound` when a table source is missing and stamping
-///   verified creator refresh scope onto legacy definitions that lacked one;
+/// - `RELOAD DICTIONARY` returning deterministic `InvalidArgument` inside replicated apply (and
+///   `NotFound` on direct calls) when a table source is missing, and stamping verified creator
+///   refresh scope onto legacy definitions that lacked one;
 /// - `SYSTEM RELOAD DICTIONARIES` reloading each dictionary under its own stored scope (or admin
 ///   scope for unambiguous legacy admin dictionaries without RLS policies on the source table),
 ///   skipping per-dictionary errors on direct calls and skipping deterministic data/format errors
@@ -167,10 +186,12 @@ pub const LEVEL_OMITTED_NON_NULLABLE_TYPE_DEFAULTS: u32 = 2;
 ///   (`Io`/`LockPoisoned` and non-deterministic follower `PermissionDenied`/`NotFound` halt apply;
 ///   `Conflict` halts on the `ExecuteDdl` path and is recorded as a 409 outcome on HTTP replay);
 /// - `DEFAULT` expression error propagation and type coercion on dictionary creation;
-/// - updated `Int64` and `DateTime64` row value coercion and precision-aware `dictGetDateTime`;
+/// - updated `Int64` and `DateTime64` row value coercion and deterministic definition-driven
+///   `dictGetDateTime` precision;
 /// - skipping automatic `JsonFile` dictionary refresh inside apply so replicas stay deterministic.
 ///
-/// Below it, replicated apply keeps the earlier behavior for all of these.
+/// Below it, replicated apply keeps the earlier behavior for all of these (including synchronous
+/// expired-lookup `JsonFile` refresh and local `CREATE DICTIONARY ... SOURCE(FILE)`).
 pub const LEVEL_DICTIONARY_LOOKUP_ERRORS: u32 = 2;
 
 /// First level at which Multi-Raft apply records a migration record or rollback whose statement
@@ -211,6 +232,12 @@ std::thread_local! {
     /// separate from `CURRENT_APPLY_LEVEL` and `in_replicated_apply` so no unrelated apply-level
     /// gate on pool workers changes at level 1.
     static WORKER_LEGACY_PAYLOAD_CLASSIFIER: Cell<bool> = const { Cell::new(false) };
+    /// Worker-side flag forwarding only `range()` level-1 truncation onto scoped morsel workers
+    /// so no unrelated apply-level gate on worker threads changes at level 1.
+    static WORKER_LEGACY_RANGE_TRUNCATE: Cell<bool> = const { Cell::new(false) };
+    /// Worker-side flag forwarding only "skip eval memory budget during replicated apply" onto
+    /// scoped morsel workers so node-local `max_query_memory_bytes` never diverges replicas.
+    static WORKER_SKIP_EVAL_BUDGET: Cell<bool> = const { Cell::new(false) };
 }
 
 /// Snapshot of the calling thread's dedicated worker-forwarded flags for propagation into scoped
@@ -354,6 +381,53 @@ pub(crate) fn with_worker_apply_level_state<R>(
         prev_legacy_classifier: WORKER_LEGACY_PAYLOAD_CLASSIFIER
             .with(|c| c.replace(state.legacy_payload_classifier)),
     };
+    f()
+}
+
+/// Returns `true` when `range()` must apply its legacy 100,000-element truncation (either on the
+/// applying thread below [`LEVEL_RANGE_UNTRUNCATED`], or on a scoped worker-pool thread executing
+/// a task for such a caller).
+pub(crate) fn legacy_range_truncate_active() -> bool {
+    if replicated_apply_below(LEVEL_RANGE_UNTRUNCATED) {
+        return true;
+    }
+    WORKER_LEGACY_RANGE_TRUNCATE.with(Cell::get)
+}
+
+/// Run `f` with this worker thread's [`legacy_range_truncate_active`] flag set to `legacy`,
+/// restoring the previous value afterwards (also on unwind).
+pub(crate) fn with_worker_legacy_range_truncate<R>(legacy: bool, f: impl FnOnce() -> R) -> R {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            WORKER_LEGACY_RANGE_TRUNCATE.with(|c| c.set(self.0));
+        }
+    }
+    let _restore = Restore(WORKER_LEGACY_RANGE_TRUNCATE.with(|c| c.replace(legacy)));
+    f()
+}
+
+/// Returns `true` when eval memory budget checks must be skipped because this thread (or its
+/// scoped worker-pool caller) is applying a replicated Multi-Raft log entry.
+pub(crate) fn skip_eval_budget_active() -> bool {
+    if crate::engine::in_replicated_apply()
+        || crate::cluster::multi_raft::current_raft_apply_entry().is_some()
+    {
+        return true;
+    }
+    WORKER_SKIP_EVAL_BUDGET.with(Cell::get)
+}
+
+/// Run `f` with this worker thread's [`skip_eval_budget_active`] flag set to `skip`,
+/// restoring the previous value afterwards (also on unwind).
+pub(crate) fn with_worker_skip_eval_budget<R>(skip: bool, f: impl FnOnce() -> R) -> R {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            WORKER_SKIP_EVAL_BUDGET.with(|c| c.set(self.0));
+        }
+    }
+    let _restore = Restore(WORKER_SKIP_EVAL_BUDGET.with(|c| c.replace(skip)));
     f()
 }
 

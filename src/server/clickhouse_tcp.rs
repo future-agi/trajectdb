@@ -281,6 +281,19 @@ pub trait ClickHouseTcpHandler: Send + Sync + 'static {
         self.execute_query_in_session(sql, principal, session_id)
     }
 
+    /// Cooperative cancellation variant of [`Self::execute_query_in_database`] used when watching
+    /// for ClickHouse Native TCP `Client::Cancel` packets during active query execution.
+    fn execute_query_in_database_cancellable(
+        &self,
+        sql: &str,
+        principal: &AuthenticatedPrincipal,
+        session_id: &str,
+        database: &str,
+        _cancel: Arc<AtomicBool>,
+    ) -> crate::error::Result<QueryResult> {
+        self.execute_query_in_database(sql, principal, session_id, database)
+    }
+
     /// Return schema-aware ClickHouse column type hints for 0-row SELECT header blocks.
     fn column_types_hint(&self, res: &QueryResult, sql_hint: Option<&str>) -> Vec<String> {
         res.clickhouse_column_types(sql_hint)
@@ -451,6 +464,48 @@ impl ClickHouseTcpHandler for LocalDbClickHouseHandler {
             principal.resolved_role.as_deref(),
             session_id,
             (!database.eq_ignore_ascii_case("default")).then_some(database),
+        )
+    }
+
+    fn execute_query_in_database_cancellable(
+        &self,
+        sql: &str,
+        principal: &AuthenticatedPrincipal,
+        session_id: &str,
+        database: &str,
+        cancel: Arc<AtomicBool>,
+    ) -> crate::error::Result<QueryResult> {
+        let gov: &crate::server::QueryConcurrencyGovernor = match self.governor.as_deref() {
+            Some(g) => g,
+            None => crate::server::global_query_governor(),
+        };
+        let Some(_permit) =
+            gov.acquire_for_sql_timeout_with_cancel(sql, self.governor_timeout, Some(&cancel))
+        else {
+            if cancel.load(Ordering::Acquire) {
+                return Err(DbError::QueryCancelled("Query was cancelled".into()));
+            }
+            return Err(DbError::ResourceExhausted(
+                "too many simultaneous queries; retry shortly".into(),
+            ));
+        };
+        if cancel.load(Ordering::Acquire) {
+            return Err(DbError::QueryCancelled("Query was cancelled".into()));
+        }
+        if self.db.is_multi_raft_replica_guard()
+            && !crate::query::executor::is_read_only_sql_allow_parse_err(sql)
+        {
+            return Err(DbError::PermissionDenied(
+                "multi-raft replica rejects direct external writes; route writes through the coordinator / Raft leader".into(),
+            ));
+        }
+        let _audit = crate::engine::audit::AuditRequest::enter(principal);
+        self.db.query_in_clickhouse_database_cancellable(
+            sql,
+            principal.resolved_role.as_deref(),
+            session_id,
+            (!database.eq_ignore_ascii_case("default")).then_some(database),
+            cancel,
         )
     }
 
@@ -817,6 +872,15 @@ impl TcpTransport {
             TcpTransport::Tls(t) => t.get_ref().set_write_timeout(dur),
         }
     }
+
+    #[cfg(unix)]
+    fn raw_fd(&self) -> i32 {
+        use std::os::fd::AsRawFd;
+        match self {
+            TcpTransport::Plain(s) => s.as_raw_fd(),
+            TcpTransport::Tls(t) => t.get_ref().as_raw_fd(),
+        }
+    }
 }
 
 impl Read for TcpTransport {
@@ -871,6 +935,180 @@ impl BufferedTransport {
 
     fn set_write_timeout(&self, dur: Option<Duration>) -> io::Result<()> {
         self.inner.set_write_timeout(dur)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CancelPoll {
+    Pending,
+    Cancelled,
+    Disconnected,
+    OtherBytes,
+    Unsupported,
+}
+
+trait ClickHouseTransport: Read + Write {
+    fn supports_cancel_poll(&self) -> bool {
+        false
+    }
+
+    #[cfg(unix)]
+    fn cancel_poll_raw_fd(&self) -> Option<i32> {
+        None
+    }
+
+    #[cfg(unix)]
+    fn has_buffered_input(&self) -> bool {
+        false
+    }
+
+    fn poll_client_cancel(&mut self, _timeout: Duration) -> CancelPoll {
+        CancelPoll::Unsupported
+    }
+
+    fn restore_read_timeout(&self, _timeout: Option<Duration>) {}
+}
+
+#[cfg(unix)]
+mod unix_cancel_wake {
+    use std::ffi::c_void;
+
+    use crate::server::http::poll_sys::{POLLERR, POLLHUP, POLLIN, PollFd, poll_fds};
+
+    unsafe extern "C" {
+        fn pipe(fds: *mut i32) -> i32;
+        fn write(fd: i32, buf: *const c_void, count: usize) -> isize;
+        fn close(fd: i32) -> i32;
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(super) enum PollOutcome {
+        Done,
+        SocketReadable,
+        Timeout,
+    }
+
+    pub(super) struct WakePipe {
+        read_fd: i32,
+        write_fd: i32,
+    }
+
+    impl WakePipe {
+        pub(super) fn new() -> Option<Self> {
+            let mut fds = [-1i32; 2];
+            // SAFETY: `fds` is a valid 2-element array for POSIX `pipe(2)`.
+            if unsafe { pipe(fds.as_mut_ptr()) } == 0 {
+                Some(Self {
+                    read_fd: fds[0],
+                    write_fd: fds[1],
+                })
+            } else {
+                None
+            }
+        }
+
+        pub(super) fn write_fd(&self) -> i32 {
+            self.write_fd
+        }
+
+        pub(super) fn wait_ready(&self, sock_fd: i32, timeout_ms: i32) -> PollOutcome {
+            let mut fds = [
+                PollFd {
+                    fd: sock_fd,
+                    events: POLLIN,
+                    revents: 0,
+                },
+                PollFd {
+                    fd: self.read_fd,
+                    events: POLLIN,
+                    revents: 0,
+                },
+            ];
+            let Ok(ready) = poll_fds(&mut fds, timeout_ms) else {
+                return PollOutcome::Timeout;
+            };
+            if ready == 0 {
+                return PollOutcome::Timeout;
+            }
+            if (fds[1].revents & (POLLIN | POLLHUP | POLLERR)) != 0 {
+                return PollOutcome::Done;
+            }
+            if (fds[0].revents & (POLLIN | POLLHUP | POLLERR)) != 0 {
+                return PollOutcome::SocketReadable;
+            }
+            PollOutcome::Timeout
+        }
+    }
+
+    impl Drop for WakePipe {
+        fn drop(&mut self) {
+            // SAFETY: `read_fd` and `write_fd` are owned exclusively by this `WakePipe`, which is
+            // dropped strictly after the scoped query worker thread has joined.
+            unsafe {
+                let _ = close(self.read_fd);
+                let _ = close(self.write_fd);
+            }
+        }
+    }
+
+    pub(super) fn signal_fd(write_fd: i32) {
+        let byte = [1u8];
+        // SAFETY: `write_fd` stays open until `WakePipe::drop` after the worker thread joins.
+        unsafe {
+            let _ = write(write_fd, byte.as_ptr().cast::<c_void>(), 1);
+        }
+    }
+}
+
+impl ClickHouseTransport for BufferedTransport {
+    fn supports_cancel_poll(&self) -> bool {
+        true
+    }
+
+    #[cfg(unix)]
+    fn cancel_poll_raw_fd(&self) -> Option<i32> {
+        Some(self.inner.raw_fd())
+    }
+
+    #[cfg(unix)]
+    fn has_buffered_input(&self) -> bool {
+        self.read_pos < self.read_len
+    }
+
+    fn poll_client_cancel(&mut self, timeout: Duration) -> CancelPoll {
+        if self.read_pos < self.read_len {
+            if self.read_buf[self.read_pos] == CLIENT_CANCEL as u8 {
+                self.read_pos += 1;
+                return CancelPoll::Cancelled;
+            }
+            return CancelPoll::OtherBytes;
+        }
+        let _ = self.inner.set_read_timeout(Some(timeout));
+        match self.inner.read(&mut self.read_buf) {
+            Ok(0) => CancelPoll::Disconnected,
+            Ok(n) => {
+                self.read_pos = 0;
+                self.read_len = n;
+                if self.read_buf[0] == CLIENT_CANCEL as u8 {
+                    self.read_pos = 1;
+                    CancelPoll::Cancelled
+                } else {
+                    CancelPoll::OtherBytes
+                }
+            }
+            Err(ref e)
+                if e.kind() == io::ErrorKind::WouldBlock
+                    || e.kind() == io::ErrorKind::TimedOut
+                    || e.kind() == io::ErrorKind::Interrupted =>
+            {
+                CancelPoll::Pending
+            }
+            Err(_) => CancelPoll::Disconnected,
+        }
+    }
+
+    fn restore_read_timeout(&self, timeout: Option<Duration>) {
+        let _ = self.inner.set_read_timeout(timeout);
     }
 }
 
@@ -2152,7 +2390,13 @@ fn handle_connection(
                 io.flush()?;
                 Ok(false)
             }
-            CLIENT_QUERY => handle_query_packet(&mut io, handler.as_ref(), &mut session, &cfg),
+            CLIENT_QUERY => handle_query_packet_with_shutdown(
+                &mut io,
+                handler.as_ref(),
+                &mut session,
+                &cfg,
+                Some(&shutdown),
+            ),
             other => {
                 write_exception(
                     &mut io,
@@ -2388,11 +2632,23 @@ fn drain_external_tables<R: Read>(
 }
 
 /// Returns `Ok(true)` to keep the connection open, `Ok(false)` to close cleanly (e.g. auth revoked).
-fn handle_query_packet<RW: Read + Write>(
+#[cfg(test)]
+fn handle_query_packet<RW: ClickHouseTransport>(
     io: &mut RW,
     handler: &dyn ClickHouseTcpHandler,
     session: &mut SessionState,
     cfg: &ClickHouseTcpConfig,
+) -> io::Result<bool> {
+    handle_query_packet_with_shutdown(io, handler, session, cfg, None)
+}
+
+/// Returns `Ok(true)` to keep the connection open, `Ok(false)` to close cleanly (e.g. auth revoked).
+fn handle_query_packet_with_shutdown<RW: ClickHouseTransport>(
+    io: &mut RW,
+    handler: &dyn ClickHouseTcpHandler,
+    session: &mut SessionState,
+    cfg: &ClickHouseTcpConfig,
+    shutdown: Option<&AtomicBool>,
 ) -> io::Result<bool> {
     let start = Instant::now();
     let parsed = read_query_packet(io, session.rev, cfg)?;
@@ -2668,16 +2924,184 @@ fn handle_query_packet<RW: Read + Write>(
         return Ok(true);
     }
 
-    // Execute query via backend handler with real RBAC/RLS role enforcement and per-connection session isolation.
-    let res = match handler.execute_query_in_database(
-        &sql, &session.principal, &session.session_id, &session.database,
-    ) {
-        Ok(r) => {
-            crate::server::http::record_query_duration(start.elapsed());
-            r
+    // Execute query via backend handler with real RBAC/RLS role enforcement, per-connection
+    // session isolation, and concurrent Client::Cancel packet monitoring!
+    let mut client_disconnected = false;
+    let exec_res = if io.supports_cancel_poll() {
+        #[cfg(unix)]
+        let wake_pipe = unix_cancel_wake::WakePipe::new();
+        #[cfg(unix)]
+        let wake_write_fd = wake_pipe
+            .as_ref()
+            .map(unix_cancel_wake::WakePipe::write_fd);
+
+        struct NotifyDoneOnDrop {
+            signal: Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+            #[cfg(unix)]
+            wake_fd: Option<i32>,
         }
+        impl Drop for NotifyDoneOnDrop {
+            fn drop(&mut self) {
+                let (lock, cv) = &*self.signal;
+                if let Ok(mut done) = lock.lock() {
+                    *done = true;
+                }
+                cv.notify_all();
+                #[cfg(unix)]
+                if let Some(fd) = self.wake_fd {
+                    unix_cancel_wake::signal_fd(fd);
+                }
+            }
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        let done_signal = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+        let cancel_w = Arc::clone(&cancel);
+        let done_w = Arc::clone(&done_signal);
+        let sql_ref = sql.as_str();
+        let principal_ref = &session.principal;
+        let session_id_ref = session.session_id.as_str();
+        let database_ref = session.database.as_str();
+        std::thread::scope(|scope| {
+            let worker = match thread::Builder::new()
+                .name("trajectdb-chtcp-exec".into())
+                .stack_size(8 * 1024 * 1024)
+                .spawn_scoped(scope, move || {
+                    let _done_guard = NotifyDoneOnDrop {
+                        signal: done_w,
+                        #[cfg(unix)]
+                        wake_fd: wake_write_fd,
+                    };
+                    crate::server::set_thread_wait_class(crate::server::WaitClass::PerConnection);
+                    handler.execute_query_in_database_cancellable(
+                        sql_ref,
+                        principal_ref,
+                        session_id_ref,
+                        database_ref,
+                        cancel_w,
+                    )
+                }) {
+                Ok(h) => h,
+                Err(err) => {
+                    return Err(DbError::Io(err));
+                }
+            };
+            let is_done = |wait: Duration| -> bool {
+                let (lock, cv) = &*done_signal;
+                let Ok(guard) = lock.lock() else {
+                    return true;
+                };
+                if *guard {
+                    return true;
+                }
+                if wait.is_zero() {
+                    return false;
+                }
+                let Ok((g, _)) = cv.wait_timeout(guard, wait) else {
+                    return true;
+                };
+                *g
+            };
+            let mut stop_polling = false;
+            let mut touched_timeout = false;
+
+            #[cfg(unix)]
+            let used_event_poll = if let (Some(sock_fd), Some(pipe)) =
+                (io.cancel_poll_raw_fd(), wake_pipe.as_ref())
+            {
+                while !is_done(Duration::ZERO) {
+                    if shutdown.is_some_and(|sd| sd.load(Ordering::Acquire)) {
+                        cancel.store(true, Ordering::Release);
+                        let _ = is_done(Duration::from_millis(50));
+                        continue;
+                    }
+                    if stop_polling {
+                        let _ = is_done(Duration::from_millis(50));
+                        continue;
+                    }
+                    if !io.has_buffered_input() {
+                        match pipe.wait_ready(sock_fd, 50) {
+                            unix_cancel_wake::PollOutcome::Done => break,
+                            unix_cancel_wake::PollOutcome::Timeout => continue,
+                            unix_cancel_wake::PollOutcome::SocketReadable => {}
+                        }
+                    }
+                    touched_timeout = true;
+                    match io.poll_client_cancel(Duration::from_millis(2)) {
+                        CancelPoll::Pending => {}
+                        CancelPoll::Cancelled => {
+                            cancel.store(true, Ordering::Release);
+                            stop_polling = true;
+                        }
+                        CancelPoll::Disconnected => {
+                            client_disconnected = true;
+                            cancel.store(true, Ordering::Release);
+                            stop_polling = true;
+                        }
+                        CancelPoll::OtherBytes | CancelPoll::Unsupported => {
+                            stop_polling = true;
+                        }
+                    }
+                }
+                true
+            } else {
+                false
+            };
+
+            #[cfg(not(unix))]
+            let used_event_poll = false;
+
+            if !used_event_poll && !is_done(Duration::from_millis(5)) {
+                while !is_done(Duration::ZERO) {
+                    if shutdown.is_some_and(|sd| sd.load(Ordering::Acquire)) {
+                        cancel.store(true, Ordering::Release);
+                        let _ = is_done(Duration::from_millis(10));
+                        continue;
+                    }
+                    if stop_polling {
+                        let _ = is_done(Duration::from_millis(10));
+                        continue;
+                    }
+                    touched_timeout = true;
+                    match io.poll_client_cancel(Duration::from_millis(10)) {
+                        CancelPoll::Pending => {}
+                        CancelPoll::Cancelled => {
+                            cancel.store(true, Ordering::Release);
+                            stop_polling = true;
+                        }
+                        CancelPoll::Disconnected => {
+                            client_disconnected = true;
+                            cancel.store(true, Ordering::Release);
+                            stop_polling = true;
+                        }
+                        CancelPoll::OtherBytes | CancelPoll::Unsupported => {
+                            stop_polling = true;
+                        }
+                    }
+                }
+            }
+            if touched_timeout {
+                io.restore_read_timeout(Some(cfg.read_timeout));
+            }
+            match worker.join() {
+                Ok(r) => r,
+                Err(_) => Err(DbError::QueryExec("query worker thread panicked".into())),
+            }
+        })
+    } else {
+        handler.execute_query_in_database(
+            &sql,
+            &session.principal,
+            &session.session_id,
+            &session.database,
+        )
+    };
+    crate::server::http::record_query_duration(start.elapsed());
+    if client_disconnected {
+        return Ok(false);
+    }
+    let res = match exec_res {
+        Ok(r) => r,
         Err(e) => {
-            crate::server::http::record_query_duration(start.elapsed());
             let code = map_db_error_to_clickhouse_code(&e);
             write_exception(io, code, &e.to_string())?;
             io.flush()?;
@@ -7524,6 +7948,7 @@ fn map_db_error_to_clickhouse_code(err: &DbError) -> i32 {
             }
         }
         DbError::Timeout(_) => CH_ERR_TIMEOUT_EXCEEDED,
+        DbError::QueryCancelled(_) => CH_ERR_QUERY_WAS_CANCELLED,
         DbError::ResourceExhausted(msg) => {
             let low = msg.to_ascii_lowercase();
             if low.contains("simultaneous") || low.contains("concurren") {
@@ -8603,6 +9028,8 @@ mod tests {
             Ok(())
         }
     }
+
+    impl ClickHouseTransport for Duplex {}
 
     /// Authenticates every caller as a superuser and counts the queries and inserts that reach it,
     /// answering each with an error.

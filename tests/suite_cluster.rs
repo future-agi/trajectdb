@@ -40,6 +40,8 @@ mod e2e_coordinator_distributed_agg_merge;
 mod e2e_mixed_version_matrix;
 #[path = "e2e_multiraft_apply_hydration_and_cold_halt.rs"]
 mod e2e_multiraft_apply_hydration_and_cold_halt;
+#[path = "e2e_pg_mirror_pub_filters_and_ddl_recovery.rs"]
+mod e2e_pg_mirror_pub_filters_and_ddl_recovery;
 #[path = "e2e_pg_mirror_streaming_throughput_and_wal_lag.rs"]
 mod e2e_pg_mirror_streaming_throughput_and_wal_lag;
 #[path = "e2e_tra100_multiraft_auth_before_decompression.rs"]

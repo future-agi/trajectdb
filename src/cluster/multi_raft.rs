@@ -4959,6 +4959,13 @@ impl AppliedEntryError {
             DbError::InvalidArgument(m) => Some(Self::InvalidArgument(m.clone())),
             DbError::QueryParse(m) => Some(Self::QueryParse(m.clone())),
             DbError::QueryExec(m) => Some(Self::QueryExec(m.clone())),
+            DbError::QueryCancelled(m)
+                if !crate::cluster::apply_level::apply_semantics_at_least(
+                    crate::cluster::apply_level::LEVEL_QUERY_CANCELLED_HALTS_APPLY,
+                ) =>
+            {
+                Some(Self::QueryExec(m.clone()))
+            }
             DbError::NotFound(m) => Some(Self::NotFound(m.clone())),
             DbError::PermissionDenied(m) => Some(Self::PermissionDenied(m.clone())),
             DbError::PayloadTooLarge(m) => Some(Self::PayloadTooLarge(m.clone())),
@@ -5801,6 +5808,16 @@ fn classify_local_http_write_response(
             body_str.as_deref().unwrap_or("")
         )));
     }
+    if resp.status == 499
+        && crate::cluster::apply_level::apply_semantics_at_least(
+            crate::cluster::apply_level::LEVEL_QUERY_CANCELLED_HALTS_APPLY,
+        )
+    {
+        return Err(DbError::Storage(format!(
+            "Multi-Raft LocalHttpWrite {method} {path} was cancelled locally (HTTP 499): {}",
+            body_str.as_deref().unwrap_or("")
+        )));
+    }
     if let Some(ref cls) = err_class {
         match cls.as_str() {
             "deterministic_client" => {
@@ -5822,6 +5839,17 @@ fn classify_local_http_write_response(
             // `storage_io` is the migration routes' class for `Storage` and `Io` errors.
             "storage" | "storage_full" | "io" | "storage_io" | "corruption" | "lock_poisoned"
             | "upstream_http" | "internal" | "node_local" | "timeout" => {
+                return Err(DbError::Storage(format!(
+                    "Multi-Raft LocalHttpWrite {method} {path} failed with node-local error class '{cls}' (HTTP {}): {}",
+                    resp.status,
+                    body_str.as_deref().unwrap_or("")
+                )));
+            }
+            "cancelled"
+                if crate::cluster::apply_level::apply_semantics_at_least(
+                    crate::cluster::apply_level::LEVEL_QUERY_CANCELLED_HALTS_APPLY,
+                ) =>
+            {
                 return Err(DbError::Storage(format!(
                     "Multi-Raft LocalHttpWrite {method} {path} failed with node-local error class '{cls}' (HTTP {}): {}",
                     resp.status,
@@ -6609,6 +6637,13 @@ impl ShardRaftGroup {
         self.runtime
             .lock()
             .map(|rt| rt.active_apply_level)
+            .unwrap_or(0)
+    }
+
+    fn effective_apply_level(&self) -> u32 {
+        self.runtime
+            .lock()
+            .map(|rt| rt.effective_apply_level())
             .unwrap_or(0)
     }
 
@@ -10688,6 +10723,37 @@ impl ShardRaftGroup {
                     return Err(DbError::NotFound(format!("database '{clean}' not found")));
                 }
             }
+            Statement::CreateDictionary {
+                source: crate::query::ast::ClickHouseDictSourceSpec::JsonFile(_),
+                ..
+            } => {
+                if self.effective_apply_level()
+                    >= crate::cluster::apply_level::LEVEL_DICTIONARY_LOOKUP_ERRORS
+                {
+                    return Err(DbError::InvalidArgument(
+                        "FILE dictionary source is not supported in replicated Multi-Raft mode; use INLINE or a replicated table source".into(),
+                    ));
+                }
+            }
+            Statement::ReloadDictionary { name } => {
+                if self.effective_apply_level()
+                    >= crate::cluster::apply_level::LEVEL_DICTIONARY_LOOKUP_ERRORS
+                    && self.leader_ready_for_catalog_check()?
+                    && let Some(def) = self.db.dictionaries().get_dictionary(name)?
+                    && let crate::storage::dictionaries::DictionarySource::Table(ref tbl) =
+                        def.source
+                    && self.db.custom_tables().sql_table_name(tbl).is_none()
+                    && self
+                        .db
+                        .custom_tables()
+                        .ensure_not_unavailable(tbl, "RELOAD DICTIONARY")
+                        .is_ok()
+                {
+                    return Err(DbError::InvalidArgument(format!(
+                        "source table '{tbl}' for dictionary '{name}' not found"
+                    )));
+                }
+            }
             Statement::DropDictionary {
                 name,
                 if_exists: false,
@@ -11020,11 +11086,19 @@ impl ShardRaftGroup {
         // leadership check, so a follower still answers `NotLeader`. Committing it would make
         // every replica fail it at apply, and that failure halts apply instead of being recorded.
         let mut writes_spans = false;
+        let mut file_dict_create = false;
         match &mut cmd {
             MultiRaftCmd::ExecuteDdl {
                 sql, caller_role, ..
             } => {
                 let stmt = crate::query::parser::parse_query(sql)?;
+                file_dict_create = matches!(
+                    stmt,
+                    crate::query::ast::Statement::CreateDictionary {
+                        source: crate::query::ast::ClickHouseDictSourceSpec::JsonFile(_),
+                        ..
+                    }
+                );
                 compaction_stmt = crate::query::executor::compaction_statement_cleanup(&stmt);
                 erasure = is_erasure_statement(&stmt);
                 // Fail closed at leader propose time on unknown `caller_role` so replicas never
@@ -11733,6 +11807,13 @@ impl ShardRaftGroup {
             // stamped compaction op. Also mark the owner the leader resolved, after its capability
             // check passed above. An owned entry keeps the strict value stamp like any other entry.
             let stamp_level = rt.effective_apply_level();
+            if file_dict_create
+                && stamp_level >= crate::cluster::apply_level::LEVEL_DICTIONARY_LOOKUP_ERRORS
+            {
+                return Err(DbError::InvalidArgument(
+                    "FILE dictionary source is not supported in replicated Multi-Raft mode; use INLINE or a replicated table source".into(),
+                ));
+            }
             let cmd_bytes = stamped.to_log_bytes_issued(
                 stamp_level,
                 issuer,
@@ -33926,6 +34007,60 @@ mod tests {
                 "X-TrajectDB-Error-Class: {cls} must halt follower apply"
             );
         }
+        // Both direct apply and HTTP 499 / `cancelled` error class gate halting behind
+        // LEVEL_QUERY_CANCELLED_HALTS_APPLY so level-1 replicated entries keep legacy advancing semantics.
+        let r499 = HttpResponse::error_json(499, "Query cancelled: query cancelled by client request")
+            .with_header("X-TrajectDB-Error-Class", "cancelled");
+        let r_cls_cancelled = HttpResponse::error_json(400, "local cancel")
+            .with_header("X-TrajectDB-Error-Class", "cancelled");
+        {
+            let _l1 = crate::cluster::apply_level::ApplyLevelScope::enter(
+                crate::cluster::apply_level::APPLY_LEVEL_UNSTAMPED,
+            );
+            assert!(
+                classify_local_http_write_response("POST", "/api/v1/query", &r499, (true, true, true), false)
+                    .is_ok(),
+                "level-1 HTTP 499 cancelled preserves legacy advancing semantics"
+            );
+            assert!(
+                classify_local_http_write_response("POST", "/api/v1/query", &r_cls_cancelled, (true, true, true), false)
+                    .is_ok(),
+                "level-1 X-TrajectDB-Error-Class: cancelled preserves legacy advancing semantics"
+            );
+            assert!(
+                matches!(
+                    AppliedEntryError::from_apply_error(
+                        &DbError::QueryCancelled("client cancel".into()),
+                        false
+                    ),
+                    Some(AppliedEntryError::QueryExec(_))
+                ),
+                "level-1 direct apply preserves legacy QueryExec recording"
+            );
+        }
+        {
+            let _l2 = crate::cluster::apply_level::ApplyLevelScope::enter(
+                crate::cluster::apply_level::LEVEL_QUERY_CANCELLED_HALTS_APPLY,
+            );
+            assert!(
+                classify_local_http_write_response("POST", "/api/v1/query", &r499, (true, true, true), false)
+                    .is_err(),
+                "level-2 HTTP 499 cancelled must halt apply instead of advancing"
+            );
+            assert!(
+                classify_local_http_write_response("POST", "/api/v1/query", &r_cls_cancelled, (true, true, true), false)
+                    .is_err(),
+                "level-2 X-TrajectDB-Error-Class: cancelled must halt apply"
+            );
+            assert!(
+                AppliedEntryError::from_apply_error(
+                    &DbError::QueryCancelled("client cancel".into()),
+                    false
+                )
+                .is_none(),
+                "level-2 direct apply halts on QueryCancelled"
+            );
+        }
         let r_det_400 = HttpResponse::error_json(400, "Query parse error: syntax")
             .with_header("X-TrajectDB-Error-Class", "deterministic_client");
         assert!(
@@ -34309,6 +34444,129 @@ mod tests {
                 )
                 .is_ok_and(|r| r.is_ok())
         );
+        drop(group);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_leader_refuses_level2_file_dict_create_and_missing_table_reload_before_propose() {
+        let admin_token = "dict-l2-admin";
+        let (dir, db, group) = elected_leader_with_admin_key("dict_l2_leader", admin_token);
+        let file_path = dir.join("d.json");
+        fs::write(&file_path, r#"[{"id":"k1","v":"v1"}]"#).unwrap();
+        let file_esc = file_path.to_string_lossy().replace('\'', "''");
+        let file_create_sql = format!(
+            "CREATE DICTIONARY d_file (id String, v String DEFAULT '') PRIMARY KEY id \
+             SOURCE(FILE(PATH '{file_esc}')) LAYOUT(HASHED()) LIFETIME(0)"
+        );
+
+        // At level 1 (default before adoption), FILE dictionary CREATE is NOT refused by the
+        // level-2 gate so mixed-version groups preserve dev behavior.
+        assert_eq!(group.apply_level(), crate::cluster::apply_level::APPLY_LEVEL_MIN);
+        let l1_res = group.propose_cmd_local(
+            MultiRaftCmd::ExecuteDdl {
+                sql: file_create_sql.clone(),
+                caller_role: None,
+                fencing_term: 0,
+            },
+            None,
+        );
+        assert!(
+            l1_res.is_ok_and(|r| r.is_ok()),
+            "level-1 ExecuteDdl CREATE DICTIONARY SOURCE(FILE) must not be refused before log"
+        );
+
+        // Advance shard to apply level 2 and mark the level-1 entry applied so catalog precheck runs.
+        {
+            let mut rt = group.runtime.lock().unwrap();
+            let last = rt.node.last_log_index();
+            rt.node.commit_index = last;
+            rt.node.last_applied = last;
+            rt.persisted_applied_index = last;
+            rt.last_catalog_change_index = last;
+        }
+        group
+            .record_active_apply_level(crate::cluster::apply_level::LEVEL_DICTIONARY_LOOKUP_ERRORS)
+            .unwrap();
+        assert_eq!(
+            group.apply_level(),
+            crate::cluster::apply_level::LEVEL_DICTIONARY_LOOKUP_ERRORS
+        );
+
+        // At level 2, FILE dictionary CREATE is refused before entering the log with deterministic
+        // InvalidArgument.
+        let before_file = group.runtime.lock().unwrap().node.last_log_index();
+        let l2_file_err = group
+            .propose_cmd_local(
+                MultiRaftCmd::ExecuteDdl {
+                    sql: file_create_sql,
+                    caller_role: None,
+                    fencing_term: 0,
+                },
+                None,
+            )
+            .unwrap_err();
+        assert!(
+            matches!(l2_file_err, DbError::InvalidArgument(ref m) if m.contains("FILE dictionary source is not supported")),
+            "expected deterministic InvalidArgument pre-log refusal, got {l2_file_err:?}"
+        );
+        assert_eq!(
+            group.runtime.lock().unwrap().node.last_log_index(),
+            before_file,
+            "refused level-2 FILE CREATE DICTIONARY must not enter the log"
+        );
+        assert!(
+            AppliedEntryError::from_apply_error(&l2_file_err, false).is_some(),
+            "InvalidArgument refusal must be recorded on followers, never halting apply"
+        );
+
+        // Create a table-backed dictionary, drop its source table, wait for leader apply, and
+        // confirm level-2 ExecuteDdl RELOAD DICTIONARY is refused before entering the log.
+        db.query_as_role(
+            "CREATE TABLE t_src_precheck (id String, v String) ENGINE = MergeTree() ORDER BY id",
+            None,
+        )
+        .unwrap();
+        db.query_as_role(
+            "CREATE DICTIONARY d_tbl_precheck (id String, v String DEFAULT '') PRIMARY KEY id \
+             SOURCE(CLICKHOUSE(TABLE 't_src_precheck')) LAYOUT(HASHED()) LIFETIME(0)",
+            None,
+        )
+        .unwrap();
+        db.query_as_role("DROP TABLE t_src_precheck", None).unwrap();
+        {
+            let mut rt = group.runtime.lock().unwrap();
+            let last = rt.node.last_log_index();
+            rt.node.commit_index = last;
+            rt.node.last_applied = last;
+            rt.persisted_applied_index = last;
+            rt.last_catalog_change_index = last;
+        }
+        let before_reload = group.runtime.lock().unwrap().node.last_log_index();
+        let l2_reload_err = group
+            .propose_cmd_local(
+                MultiRaftCmd::ExecuteDdl {
+                    sql: "RELOAD DICTIONARY d_tbl_precheck".to_string(),
+                    caller_role: None,
+                    fencing_term: 0,
+                },
+                None,
+            )
+            .unwrap_err();
+        assert!(
+            matches!(l2_reload_err, DbError::InvalidArgument(ref m) if m.contains("t_src_precheck") && m.contains("not found")),
+            "expected deterministic InvalidArgument pre-log refusal for missing source table, got {l2_reload_err:?}"
+        );
+        assert_eq!(
+            group.runtime.lock().unwrap().node.last_log_index(),
+            before_reload,
+            "refused level-2 RELOAD DICTIONARY must not enter the log"
+        );
+        assert!(
+            AppliedEntryError::from_apply_error(&l2_reload_err, false).is_some(),
+            "InvalidArgument refusal must be recorded on followers, never halting apply"
+        );
+
         drop(group);
         let _ = fs::remove_dir_all(&dir);
     }

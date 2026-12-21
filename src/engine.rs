@@ -24308,6 +24308,30 @@ impl TrajectDb {
         )
     }
 
+    pub(crate) fn query_in_clickhouse_database_cancellable(
+        &self,
+        sql: &str,
+        role: Option<&str>,
+        session_id: &str,
+        database: Option<&str>,
+        cancel: Arc<AtomicBool>,
+    ) -> Result<QueryResult> {
+        let _restore = ThreadRoleRestoreGuard::save(self.instance_id);
+        let normalized = role.map(|r| r.to_ascii_lowercase());
+        self.query_inner_with_cancel_and_context_dialect(
+            sql,
+            normalized.as_deref(),
+            session_id,
+            Some(cancel),
+            false,
+            true,
+            database,
+            None,
+            false,
+            crate::query::lexer::SqlDialect::ClickHouse,
+        )
+    }
+
     /// Execute a SQL/ATQL query with an external cooperative cancellation flag (used by PGwire
     /// `CancelRequest` and HTTP disconnect cancellation) enforcing live deadline & memory budgets!
     pub fn query_with_cancel(
@@ -34998,7 +35022,7 @@ impl ShreddedKeyRecord {
 /// Builds before this one reused the short id for a colliding trace. While a replicated log
 /// entry is applied the short id is kept as before, so replicas on old and new builds store the
 /// same id for a committed promotion; the collision rule applies to local promotions only.
-fn promoted_trace_item_id(tid: &TraceId, taken: &mut HashSet<String>) -> String {
+pub(crate) fn promoted_trace_item_id(tid: &TraceId, taken: &mut HashSet<String>) -> String {
     let hex = tid.to_hex();
     let mut item_id = format!("trace_{}", &hex[..12]);
     let replicated = crate::engine::in_replicated_apply()
