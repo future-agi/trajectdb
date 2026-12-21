@@ -19478,11 +19478,31 @@ fn is_torn_owned_keys_delta_prefix(tail: &[u8]) -> bool {
     if !tail.starts_with(b"+\"") {
         return false;
     }
-    let mut escaped = false;
     let body = &tail[2..];
+    // Allow either valid UTF-8 or a multi-byte UTF-8 sequence truncated at EOF (`error_len() == None`),
+    // while rejecting invalid UTF-8 bytes inside the payload.
+    if let Err(err) = std::str::from_utf8(body)
+        && err.error_len().is_some()
+    {
+        return false;
+    }
+    let mut escaped = false;
+    let mut unicode_hex_remaining: u8 = 0;
     for (idx, &b) in body.iter().enumerate() {
+        if unicode_hex_remaining > 0 {
+            if !b.is_ascii_hexdigit() {
+                return false;
+            }
+            unicode_hex_remaining -= 1;
+            continue;
+        }
         if escaped {
             escaped = false;
+            match b {
+                b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't' => {}
+                b'u' => unicode_hex_remaining = 4,
+                _ => return false,
+            }
             continue;
         }
         if b == b'\\' {
@@ -19490,6 +19510,8 @@ fn is_torn_owned_keys_delta_prefix(tail: &[u8]) -> bool {
         } else if b == b'"' {
             // Only a final closing quote (truncated right before `\n`) is a valid prefix.
             return idx + 1 == body.len();
+        } else if b < 0x20 {
+            return false;
         }
     }
     true
@@ -19521,23 +19543,25 @@ fn append_owned_keys_delta(
         }
         // If a legacy single-envelope file exists on disk, upgrade it to `OKD1` framing once
         // before appending delta frames so every subsequent delta stays O(delta). If an empty
-        // 0-byte file exists, write frame 0 atomically so frame 0 is never torn.
-        {
+        // 0-byte file exists, write frame 0 atomically so frame 0 is never torn. Close the read
+        // handle before any atomic rename so Windows does not reject replacing an open file.
+        let (prefix, n) = {
             let mut prefix = [0u8; 4];
             let mut existing = fs::File::open(path)?;
             let n = existing.read(&mut prefix)?;
-            if n == 0 {
-                let mut plain = buf.into_bytes();
-                let frame = seal_owned_keys_frame(shard_id, &mut plain, kr)?;
-                return atomic_write_file(path, &frame);
+            (prefix, n)
+        };
+        if n == 0 {
+            let mut plain = buf.into_bytes();
+            let frame = seal_owned_keys_frame(shard_id, &mut plain, kr)?;
+            return atomic_write_file(path, &frame);
+        }
+        if &prefix[..n] != OWNED_KEYS_ENC_FRAME_MAGIC {
+            let mut merged = load_owned_keys(path, shard_id, Some(kr))?.unwrap_or_default();
+            for k in added {
+                merged.insert(k.clone());
             }
-            if &prefix[..n] != OWNED_KEYS_ENC_FRAME_MAGIC {
-                let mut merged = load_owned_keys(path, shard_id, Some(kr))?.unwrap_or_default();
-                for k in added {
-                    merged.insert(k.clone());
-                }
-                return persist_owned_keys(path, shard_id, &merged, Some(kr));
-            }
+            return persist_owned_keys(path, shard_id, &merged, Some(kr));
         }
         let mut plain = buf.into_bytes();
         let frame = seal_owned_keys_frame(shard_id, &mut plain, kr)?;
@@ -42583,6 +42607,11 @@ mod routed_replication_tests {
                 }
                 _ => unreachable!(),
             }
+            assert_eq!(
+                has_sibling_shard_dir(&db_dir.join("multi_raft"), 0),
+                stale_case == "populated_raft_state",
+                "has_sibling_shard_dir must detect populated Raft state only (stale_case={stale_case})"
+            );
             let db = Arc::new(TrajectDb::open(DbConfig::new(&db_dir)).unwrap());
             let node = MultiRaftClusterNode::spawn(
                 MultiRaftNodeConfig::new(1, "127.0.0.1:0", &db_dir).with_shared_db(false),
@@ -42710,6 +42739,9 @@ mod routed_replication_tests {
             b"+\"",
             b"+\"7:mem_ab",
             b"+\"7:mem\\\"esc",
+            b"+\"7:mem\\",
+            b"+\"7:mem\\u00",
+            b"+\"7:caf\xc3",
             b"+\"7:a\"",
         ] {
             fs::write(&path, torn_first).unwrap();
@@ -42740,13 +42772,29 @@ mod routed_replication_tests {
         );
         drop(g_first);
 
-        // Mid-file, trailing-garbage, and non-delta no-newline corruption must still fail closed.
+        // Encrypted append onto an existing 0-byte owned_keys.state must atomically write frame 0
+        // after closing the probe handle (Windows-safe rename).
+        let enc_zero_path = shard_dir.join("owned_keys_enc_zero.state");
+        fs::write(&enc_zero_path, b"").unwrap();
+        let kr = KeyRing::new(1, [0x5Au8; 32]);
+        append_owned_keys_delta(&enc_zero_path, 0, &["7:enc_first".to_string()], Some(&kr))
+            .unwrap();
+        assert_eq!(
+            load_owned_keys(&enc_zero_path, 0, Some(&kr)).unwrap(),
+            Some(HashSet::from(["7:enc_first".to_string()]))
+        );
+
+        // Mid-file, trailing-garbage, and non-delta/malformed no-newline corruption must still fail closed.
         let corrupt_path = shard_dir.join("owned_keys_corrupt.state");
         for corrupt_bytes in [
             b"\"7:a\"\nnot_json\n\"7:b\"\n" as &[u8],
             b"\"7:a\"\nnot_json",
             b"not_json",
             b"+\"7:bad\"trailing",
+            b"+\"7:caf\xffx",
+            b"+\"7:mem\x00x",
+            b"+\"7:mem\\x",
+            b"+\"7:mem\\u00zz",
         ] {
             fs::write(&corrupt_path, corrupt_bytes).unwrap();
             assert!(
