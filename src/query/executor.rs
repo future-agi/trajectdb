@@ -5970,6 +5970,7 @@ pub(crate) fn execute_statement_inner(
                         let updated = db.mutate_user_table_in(session_id, &table, |tbl| {
                             prepare_relational_comparisons(&mut where_clause, &tbl.columns)?;
                             let mut count = 0usize;
+                            let mut stmt_now_ns: Option<i128> = None;
                             let mut next_rows = Vec::with_capacity(tbl.rows.len());
                             for row in &tbl.rows {
                                 if !rls_policies.is_empty() && !row_satisfies_rls(row, &rls_policies) {
@@ -5987,8 +5988,7 @@ pub(crate) fn execute_statement_inner(
                                         );
                                     let allow_wall_clock =
                                         crate::cluster::apply_level::forwarded_apply_level()
-                                            .is_none()
-                                            && !crate::engine::in_replicated_apply();
+                                            .is_none();
                                     let mut next_row = row.clone();
                                     for (col, expr) in &assignments {
                                         let mut val = eval_expr(expr, row, &ctx);
@@ -6001,11 +6001,12 @@ pub(crate) fn execute_statement_inner(
                                                 .iter()
                                                 .find(|c| c.name.eq_ignore_ascii_case(col))
                                             && let Some(norm) =
-                                                crate::storage::custom_tables::validate_and_normalize_temporal_value_for_type_name(
+                                                crate::storage::custom_tables::validate_and_normalize_temporal_value_for_type_name_at(
                                                     &cdef.name,
                                                     &cdef.col_type,
                                                     &val,
                                                     allow_wall_clock,
+                                                    &mut stmt_now_ns,
                                                 )?
                                         {
                                             val = norm;
@@ -6413,6 +6414,7 @@ pub(crate) fn execute_statement_inner(
             let updated = db.mutate_user_table_in(session_id, &table, |tbl| {
                 prepare_user_predicate(&mut where_clause, &tbl.columns)?;
                 let mut count = 0usize;
+                let mut stmt_now_ns: Option<i128> = None;
                 let mut next_rows = Vec::with_capacity(tbl.rows.len());
                 for row in &tbl.rows {
                     if !rls_policies.is_empty() && !row_satisfies_rls(row, &rls_policies) {
@@ -6432,8 +6434,7 @@ pub(crate) fn execute_statement_inner(
                                 crate::cluster::apply_level::LEVEL_STRICT_TEMPORAL_VALUES,
                             );
                         let allow_wall_clock =
-                            crate::cluster::apply_level::forwarded_apply_level().is_none()
-                                && !crate::engine::in_replicated_apply();
+                            crate::cluster::apply_level::forwarded_apply_level().is_none();
                         let mut next_row = row.clone();
                         for (col, expr) in &assignments {
                             let mut val = eval_expr(expr, row, &ctx);
@@ -6446,11 +6447,12 @@ pub(crate) fn execute_statement_inner(
                                     .iter()
                                     .find(|c| c.name.eq_ignore_ascii_case(col))
                                 && let Some(norm) =
-                                    crate::storage::custom_tables::validate_and_normalize_temporal_value_for_type_name(
+                                    crate::storage::custom_tables::validate_and_normalize_temporal_value_for_type_name_at(
                                         &cdef.name,
                                         &cdef.col_type,
                                         &val,
                                         allow_wall_clock,
+                                        &mut stmt_now_ns,
                                     )?
                             {
                                 val = norm;
@@ -40783,9 +40785,7 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
                             Ok(crate::storage::custom_tables::ParsedTemporal::RelativeKeyword(
                                 kw,
                             )) => {
-                                if crate::cluster::apply_level::forwarded_apply_level().is_some()
-                                    || crate::engine::in_replicated_apply()
-                                {
+                                if crate::cluster::apply_level::forwarded_apply_level().is_some() {
                                     ctx.record_eval_error(DbError::InvalidArgument(
                                         REPLICATED_VOLATILE_FUNCTION_MSG.into(),
                                     ));
@@ -44390,9 +44390,7 @@ pub(crate) fn eval_cast_value(v: JsonValue, target_type: &str) -> Result<JsonVal
                             }));
                         }
                         Ok(crate::storage::custom_tables::ParsedTemporal::RelativeKeyword(kw)) => {
-                            if crate::cluster::apply_level::forwarded_apply_level().is_some()
-                                || crate::engine::in_replicated_apply()
-                            {
+                            if crate::cluster::apply_level::forwarded_apply_level().is_some() {
                                 return Err(DbError::InvalidArgument(
                                     REPLICATED_VOLATILE_FUNCTION_MSG.into(),
                                 ));
@@ -44446,9 +44444,7 @@ pub(crate) fn eval_cast_value(v: JsonValue, target_type: &str) -> Result<JsonVal
                         }));
                     }
                     Ok(crate::storage::custom_tables::ParsedTemporal::RelativeKeyword(kw)) => {
-                        if crate::cluster::apply_level::forwarded_apply_level().is_some()
-                            || crate::engine::in_replicated_apply()
-                        {
+                        if crate::cluster::apply_level::forwarded_apply_level().is_some() {
                             return Err(DbError::InvalidArgument(
                                 REPLICATED_VOLATILE_FUNCTION_MSG.into(),
                             ));
@@ -44682,8 +44678,7 @@ fn validate_expr_functions_depth(
                 ) {
                     match crate::storage::custom_tables::parse_strict_temporal_detailed(s) {
                         Ok(crate::storage::custom_tables::ParsedTemporal::RelativeKeyword(_))
-                            if crate::cluster::apply_level::forwarded_apply_level().is_some()
-                                || crate::engine::in_replicated_apply() =>
+                            if crate::cluster::apply_level::forwarded_apply_level().is_some() =>
                         {
                             return Err(DbError::InvalidArgument(
                                 REPLICATED_VOLATILE_FUNCTION_MSG.into(),

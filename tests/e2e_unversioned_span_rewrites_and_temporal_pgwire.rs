@@ -1219,29 +1219,57 @@ fn test_malformed_temporal_strings_rejected_in_casts_pgwire_binds_and_inserts() 
         "repeated binary PGwire reads of a row inserted with 'now'/'today' must never drift"
     );
 
-    // A legacy level-1 row storing raw literal 'now' must NOT fabricate the read-time clock on
-    // binary PGwire read.
+    // Multi-row direct INSERT resolves 'now' with ONE single statement-level timestamp.
+    db.query("INSERT INTO mt_temp VALUES (25, 'today', 'now'), (26, 'today', 'now')")
+        .unwrap();
+    let multi_now = db
+        .query("SELECT id, d, ts FROM mt_temp WHERE id IN (25, 26) ORDER BY id")
+        .unwrap();
+    assert_eq!(multi_now.rows.len(), 2);
+    assert_eq!(
+        multi_now.rows[0][2], multi_now.rows[1][2],
+        "multi-row INSERT must materialize 'now' to one statement-level timestamp"
+    );
+
+    // A legacy level-1 row storing raw literal 'today'/'now' must NOT fabricate the read-time
+    // clock on binary PGwire read for either column individually.
     {
         let _l1 = trajectdb::cluster::apply_level::ApplyLevelScope::enter(1);
         db.query("INSERT INTO pg_temp VALUES (22, 'today', 'now', '1 day')").unwrap();
     }
-    let legacy_now_bin = pg_parse_bind_describe_portal(
+    let legacy_d_bin = pg_parse_bind_describe_portal(
         &mut s,
-        "SELECT d, ts FROM pg_temp WHERE id = 22",
+        "SELECT d FROM pg_temp WHERE id = 22",
         &[],
         &[],
-        &[1, 1],
+        &[1],
         true,
     );
     assert!(
-        legacy_now_bin.error_code.is_some()
-            || legacy_now_bin.rows.is_empty()
-            || (legacy_now_bin.rows[0][0].as_ref().map(Vec::len) != Some(4)
-                && legacy_now_bin.rows[0][1].as_ref().map(Vec::len) != Some(8)),
+        legacy_d_bin.error_code.is_some()
+            || legacy_d_bin.rows.is_empty()
+            || legacy_d_bin.rows[0][0].as_ref().map(Vec::len) != Some(4),
+        "binary PGwire read must never fabricate read-time clock for legacy stored literal 'today': {:?} {:?} {:?}",
+        legacy_d_bin.error_code,
+        legacy_d_bin.error_msg,
+        legacy_d_bin.rows
+    );
+    let legacy_ts_bin = pg_parse_bind_describe_portal(
+        &mut s,
+        "SELECT ts FROM pg_temp WHERE id = 22",
+        &[],
+        &[],
+        &[1],
+        true,
+    );
+    assert!(
+        legacy_ts_bin.error_code.is_some()
+            || legacy_ts_bin.rows.is_empty()
+            || legacy_ts_bin.rows[0][0].as_ref().map(Vec::len) != Some(8),
         "binary PGwire read must never fabricate read-time clock for legacy stored literal 'now': {:?} {:?} {:?}",
-        legacy_now_bin.error_code,
-        legacy_now_bin.error_msg,
-        legacy_now_bin.rows
+        legacy_ts_bin.error_code,
+        legacy_ts_bin.error_msg,
+        legacy_ts_bin.rows
     );
 
     // Basic-ISO '20240115' INSERT into a Date column must round-trip as '2024-01-15' (PG days

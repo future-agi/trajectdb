@@ -86,17 +86,18 @@ impl UserTable {
         let strict_temporal = crate::cluster::apply_level::apply_semantics_at_least_forwarded(
             crate::cluster::apply_level::LEVEL_STRICT_TEMPORAL_VALUES,
         );
-        let allow_wall_clock = crate::cluster::apply_level::forwarded_apply_level().is_none()
-            && !crate::engine::in_replicated_apply();
+        let allow_wall_clock = crate::cluster::apply_level::forwarded_apply_level().is_none();
+        let mut stmt_now_ns: Option<i128> = None;
         for col in &self.columns {
             if strict_temporal
                 && let Some(cur) = row.get(&col.name)
                 && let Some(norm) =
-                    crate::storage::custom_tables::validate_and_normalize_temporal_value_for_type_name(
+                    crate::storage::custom_tables::validate_and_normalize_temporal_value_for_type_name_at(
                         &col.name,
                         &col.col_type,
                         cur,
                         allow_wall_clock,
+                        &mut stmt_now_ns,
                     )?
             {
                 row.insert(col.name.clone(), norm);

@@ -10706,7 +10706,11 @@ impl ShardRaftGroup {
                 // below does not materialize (e.g. in `DELETE ... WHERE`, or `today()`) would give
                 // each replica its own value (TRA-290). Refuse it here, before the log; committed
                 // entries from older leaders still apply unchanged.
-                let materialized = rewrite_volatile_sql_calls(sql);
+                let materialized = rewrite_volatile_sql_calls_for_db(
+                    &self.db,
+                    sql,
+                    crate::query::lexer::SqlDialect::Standard,
+                );
                 if crate::query::parser::parse_query(&materialized).is_ok_and(|s| {
                     crate::query::executor::replicated_write_evaluates_volatile_function(&s)
                 }) {
@@ -11146,18 +11150,25 @@ impl ShardRaftGroup {
                 if let Some(new_body) = ch_jsoneachrow_body {
                     *body_b64 = crate::codec::base64::base64_encode(&new_body);
                 } else if method.eq_ignore_ascii_case("POST")
+                    && path == "/api/v1/admin/migrations/record"
+                    && let Some(new_body) =
+                        materialize_migration_temporal_keywords_body(&self.db, &auth_req.body)
+                {
+                    *body_b64 = crate::codec::base64::base64_encode(&new_body);
+                } else if method.eq_ignore_ascii_case("POST")
                     && path == "/api/v1/query"
                     && let Ok(raw_str) = std::str::from_utf8(&auth_req.body)
                 {
                     // Materialize volatile SQL calls (`now()`, `now64(...)`, `generateUUIDv4()`)
-                    // in INSERT/UPDATE/ALTER-UPDATE payloads once on the leader before proposing,
-                    // skipping quoted text as the replica's dialect lexes it.
+                    // and bare temporal-column keywords (`'now'`, `'today'`, `'tomorrow'`,
+                    // `'yesterday'`) in INSERT/UPDATE/ALTER-UPDATE payloads once on the leader
+                    // before proposing, skipping quoted text as the replica's dialect lexes it.
                     let dialect = replicated_request_sql_dialect(&auth_req);
                     if let Ok(JsonValue::Object(mut obj)) = json::parse(raw_str) {
                         let mut changed = false;
                         for key in ["query", "sql"] {
                             if let Some(JsonValue::String(s)) = obj.get(key) {
-                                let rw = rewrite_volatile_sql_calls_with_dialect(s, dialect);
+                                let rw = rewrite_volatile_sql_calls_for_db(&self.db, s, dialect);
                                 if rw != *s {
                                     obj.insert(key.into(), JsonValue::String(rw));
                                     changed = true;
@@ -11170,7 +11181,7 @@ impl ShardRaftGroup {
                             );
                         }
                     } else {
-                        let rw = rewrite_volatile_sql_calls_with_dialect(raw_str, dialect);
+                        let rw = rewrite_volatile_sql_calls_for_db(&self.db, raw_str, dialect);
                         if rw != raw_str {
                             *body_b64 = crate::codec::base64::base64_encode(rw.as_bytes());
                         }
@@ -17615,6 +17626,7 @@ fn find_update_keyword_end(sql: &str, dialect: crate::query::lexer::SqlDialect) 
 }
 
 /// [`rewrite_volatile_sql_calls_with_dialect`] for Standard-dialect SQL (the `ExecuteDdl` path).
+#[cfg(test)]
 pub(crate) fn rewrite_volatile_sql_calls(sql: &str) -> String {
     rewrite_volatile_sql_calls_with_dialect(sql, crate::query::lexer::SqlDialect::Standard)
 }
@@ -17750,6 +17762,571 @@ pub(crate) fn rewrite_volatile_sql_calls_with_dialect(
         }
     }
     out
+}
+
+/// Look up declared `(column_name, Option<TemporalColKind>)` for a custom table or relational
+/// `UserTable` so the leader rewriter materializes bare `'now'`/`'today'`/`'tomorrow'`/`'yesterday'`
+/// ONLY for temporal columns and never touches `String` columns.
+fn lookup_table_temporal_columns(
+    db: &TrajectDb,
+    table: &str,
+) -> Option<Vec<(String, Option<crate::storage::custom_tables::TemporalColKind>)>> {
+    use crate::storage::custom_tables::temporal_kind_for_type_name;
+    let (_, bare) = crate::query::namespace::split_name(table, "default");
+    if let Ok(tables) = db.custom_tables().list_tables()
+        && let Some(schema) = tables.into_iter().find(|t| t.name.eq_ignore_ascii_case(bare))
+    {
+        return Some(
+            schema
+                .columns
+                .iter()
+                .map(|c| {
+                    (
+                        c.name.clone(),
+                        temporal_kind_for_type_name(&c.col_type.to_ch_type_str()),
+                    )
+                })
+                .collect(),
+        );
+    }
+    if let Ok(utables) = db.list_user_tables()
+        && let Some(ut) = utables.into_iter().find(|t| t.name.eq_ignore_ascii_case(bare))
+    {
+        return Some(
+            ut.columns
+                .iter()
+                .map(|c| (c.name.clone(), temporal_kind_for_type_name(&c.col_type)))
+                .collect(),
+        );
+    }
+    None
+}
+
+fn format_materialized_temporal_keyword(
+    kw: crate::storage::custom_tables::RelativeTemporalKeyword,
+    kind: crate::storage::custom_tables::TemporalColKind,
+    utc_ns_now: i128,
+) -> String {
+    let ((y, m, d), utc_ns) = kw.resolve_at(utc_ns_now);
+    match kind {
+        crate::storage::custom_tables::TemporalColKind::Date => format!("'{y:04}-{m:02}-{d:02}'"),
+        crate::storage::custom_tables::TemporalColKind::Timestamp => {
+            format!(
+                "'{}'",
+                crate::storage::custom_tables::format_utc_ns_iso_micros(utc_ns)
+            )
+        }
+    }
+}
+
+fn skip_sql_ws_and_comments(s: &str, mut i: usize) -> usize {
+    let bytes = s.as_bytes();
+    while i < bytes.len() {
+        if bytes[i].is_ascii_whitespace() {
+            i += 1;
+        } else if bytes[i] == b'-' && i + 1 < bytes.len() && bytes[i + 1] == b'-' {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+        } else if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            if i + 1 < bytes.len() {
+                i += 2;
+            }
+        } else {
+            break;
+        }
+    }
+    i
+}
+
+fn parse_bare_single_quoted_relative_keyword(
+    lit: &str,
+) -> Option<crate::storage::custom_tables::RelativeTemporalKeyword> {
+    if lit.len() < 2 || !lit.starts_with('\'') || !lit.ends_with('\'') {
+        return None;
+    }
+    let inner = &lit[1..lit.len() - 1];
+    match crate::storage::custom_tables::parse_strict_temporal_detailed(inner) {
+        Ok(crate::storage::custom_tables::ParsedTemporal::RelativeKeyword(kw)) => Some(kw),
+        _ => None,
+    }
+}
+
+/// Find the byte offset immediately after the first top-level occurrence of ASCII keyword `kw`
+/// outside quotes and comments.
+fn find_top_level_keyword_end(
+    sql: &str,
+    start: usize,
+    kw: &str,
+    dialect: crate::query::lexer::SqlDialect,
+) -> Option<usize> {
+    let bytes = sql.as_bytes();
+    let mut i = start;
+    let mut depth = 0usize;
+    while i < bytes.len() {
+        if let Some((end, _)) = sql_quoted_span_end(sql, i, dialect) {
+            i = end;
+            continue;
+        }
+        if bytes[i] == b'-' && i + 1 < bytes.len() && bytes[i + 1] == b'-' {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            if i + 1 < bytes.len() {
+                i += 2;
+            }
+            continue;
+        }
+        match bytes[i] {
+            b'(' => {
+                depth += 1;
+                i += 1;
+            }
+            b')' => {
+                depth = depth.saturating_sub(1);
+                i += 1;
+            }
+            b if b.is_ascii_alphabetic() || b == b'_' => {
+                let s0 = i;
+                while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                    i += 1;
+                }
+                if depth == 0 && sql[s0..i].eq_ignore_ascii_case(kw) {
+                    return Some(i);
+                }
+            }
+            _ => {
+                let ch = sql[i..].chars().next().unwrap();
+                i += ch.len_utf8();
+            }
+        }
+    }
+    None
+}
+
+fn rewrite_insert_values_temporal_keywords(
+    sql: &str,
+    slot_kinds: &[Option<crate::storage::custom_tables::TemporalColKind>],
+    utc_ns_now: i128,
+    dialect: crate::query::lexer::SqlDialect,
+) -> String {
+    let Some(values_end) = find_top_level_keyword_end(sql, 0, "VALUES", dialect) else {
+        return sql.to_string();
+    };
+    let mut out = String::with_capacity(sql.len() + 64);
+    out.push_str(&sql[..values_end]);
+    let s = &sql[values_end..];
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    let mut depth = 0usize;
+    let mut slot = 0usize;
+    let mut slot_start = true;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_whitespace() {
+            out.push(bytes[i] as char);
+            i += 1;
+            continue;
+        }
+        if bytes[i] == b'-' && i + 1 < bytes.len() && bytes[i + 1] == b'-' {
+            let s0 = i;
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            out.push_str(&s[s0..i]);
+            continue;
+        }
+        if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            let s0 = i;
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            if i + 1 < bytes.len() {
+                i += 2;
+            }
+            out.push_str(&s[s0..i]);
+            continue;
+        }
+        if let Some((end, _)) = sql_quoted_span_end(s, i, dialect) {
+            let tok = &s[i..end];
+            let next_non_ws = skip_sql_ws_and_comments(s, end);
+            let ends_slot = bytes
+                .get(next_non_ws)
+                .is_some_and(|&b| b == b',' || b == b')');
+            if depth == 1
+                && slot_start
+                && ends_slot
+                && let Some(Some(kind)) = slot_kinds.get(slot)
+                && let Some(kw) = parse_bare_single_quoted_relative_keyword(tok)
+            {
+                out.push_str(&format_materialized_temporal_keyword(kw, *kind, utc_ns_now));
+                slot_start = false;
+                i = end;
+                continue;
+            }
+            out.push_str(tok);
+            slot_start = false;
+            i = end;
+            continue;
+        }
+        match bytes[i] {
+            b'(' => {
+                depth += 1;
+                if depth == 1 {
+                    slot = 0;
+                    slot_start = true;
+                } else {
+                    slot_start = false;
+                }
+                out.push('(');
+                i += 1;
+            }
+            b')' => {
+                depth = depth.saturating_sub(1);
+                slot_start = false;
+                out.push(')');
+                i += 1;
+            }
+            b',' => {
+                if depth == 1 {
+                    slot += 1;
+                    slot_start = true;
+                }
+                out.push(',');
+                i += 1;
+            }
+            _ => {
+                let ch = s[i..].chars().next().unwrap();
+                out.push(ch);
+                slot_start = false;
+                i += ch.len_utf8();
+            }
+        }
+    }
+    out
+}
+
+fn rewrite_update_assignments_temporal_keywords(
+    sql: &str,
+    assign_start: usize,
+    col_map: &HashMap<String, crate::storage::custom_tables::TemporalColKind>,
+    utc_ns_now: i128,
+    dialect: crate::query::lexer::SqlDialect,
+) -> String {
+    let mut out = String::with_capacity(sql.len() + 64);
+    out.push_str(&sql[..assign_start]);
+    let s = &sql[assign_start..];
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    let mut depth = 0usize;
+    let mut expect_lhs = true;
+    let mut current_kind: Option<crate::storage::custom_tables::TemporalColKind> = None;
+    let mut after_eq = false;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_whitespace() {
+            out.push(bytes[i] as char);
+            i += 1;
+            continue;
+        }
+        if bytes[i] == b'-' && i + 1 < bytes.len() && bytes[i + 1] == b'-' {
+            let s0 = i;
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            out.push_str(&s[s0..i]);
+            continue;
+        }
+        if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            let s0 = i;
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            if i + 1 < bytes.len() {
+                i += 2;
+            }
+            out.push_str(&s[s0..i]);
+            continue;
+        }
+        if let Some((end, _)) = sql_quoted_span_end(s, i, dialect) {
+            let tok = &s[i..end];
+            if depth == 0 && expect_lhs && (tok.starts_with('"') || tok.starts_with('`')) {
+                let unquoted = &tok[1..tok.len() - 1];
+                current_kind = col_map.get(&unquoted.to_ascii_lowercase()).copied();
+                expect_lhs = false;
+                out.push_str(tok);
+                i = end;
+                continue;
+            }
+            if depth == 0 && after_eq {
+                let next = skip_sql_ws_and_comments(s, end);
+                let ends_rhs = next >= bytes.len()
+                    || matches!(bytes[next], b',' | b';')
+                    || s[next..]
+                        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                        .next()
+                        .is_some_and(|w| {
+                            w.eq_ignore_ascii_case("where")
+                                || w.eq_ignore_ascii_case("returning")
+                                || w.eq_ignore_ascii_case("settings")
+                        });
+                if ends_rhs
+                    && let Some(kind) = current_kind
+                    && let Some(kw) = parse_bare_single_quoted_relative_keyword(tok)
+                {
+                    out.push_str(&format_materialized_temporal_keyword(kw, kind, utc_ns_now));
+                    after_eq = false;
+                    current_kind = None;
+                    i = end;
+                    continue;
+                }
+                after_eq = false;
+            }
+            out.push_str(tok);
+            i = end;
+            continue;
+        }
+        match bytes[i] {
+            b'(' => {
+                depth += 1;
+                after_eq = false;
+                out.push('(');
+                i += 1;
+            }
+            b')' => {
+                depth = depth.saturating_sub(1);
+                after_eq = false;
+                out.push(')');
+                i += 1;
+            }
+            b'=' if depth == 0 && !after_eq => {
+                after_eq = true;
+                expect_lhs = false;
+                out.push('=');
+                i += 1;
+            }
+            b',' if depth == 0 => {
+                expect_lhs = true;
+                after_eq = false;
+                current_kind = None;
+                out.push(',');
+                i += 1;
+            }
+            b';' if depth == 0 => {
+                out.push_str(&s[i..]);
+                break;
+            }
+            b if b.is_ascii_alphabetic() || b == b'_' => {
+                let s0 = i;
+                while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                    i += 1;
+                }
+                let ident = &s[s0..i];
+                if depth == 0
+                    && (ident.eq_ignore_ascii_case("where")
+                        || ident.eq_ignore_ascii_case("returning")
+                        || ident.eq_ignore_ascii_case("settings"))
+                {
+                    out.push_str(&s[s0..]);
+                    break;
+                }
+                if depth == 0 && expect_lhs {
+                    current_kind = col_map.get(&ident.to_ascii_lowercase()).copied();
+                    expect_lhs = false;
+                } else {
+                    after_eq = false;
+                }
+                out.push_str(ident);
+            }
+            _ => {
+                let ch = s[i..].chars().next().unwrap();
+                out.push(ch);
+                after_eq = false;
+                i += ch.len_utf8();
+            }
+        }
+    }
+    out
+}
+
+/// Leader-side volatile SQL rewriter that runs [`rewrite_volatile_sql_calls_with_dialect`] and
+/// additionally materializes bare PostgreSQL wall-clock keywords (`'now'`, `'today'`, `'tomorrow'`,
+/// `'yesterday'`) assigned to declared temporal columns (`Date`, `Date32`, `DateTime`,
+/// `DateTime64`, `TIMESTAMP`, `TIMESTAMPTZ`) in `INSERT`, `UPDATE`, and `ALTER TABLE ... UPDATE`
+/// statements using ONE statement-level UTC timestamp before Raft replication.
+pub(crate) fn rewrite_volatile_sql_calls_for_db(
+    db: &TrajectDb,
+    sql: &str,
+    dialect: crate::query::lexer::SqlDialect,
+) -> String {
+    use crate::query::ast::{AlterTableAction, Expr, Literal, Statement};
+    use crate::storage::custom_tables::{
+        current_utc_nanos_for_temporal, parse_strict_temporal_detailed, ParsedTemporal,
+        TemporalColKind,
+    };
+
+    let base = rewrite_volatile_sql_calls_with_dialect(sql, dialect);
+    let Ok(stmt) = crate::query::parser::parse_query_with_dialect(&base, dialect) else {
+        return base;
+    };
+    let is_rel_kw = |expr: &Expr| -> bool {
+        matches!(
+            expr,
+            Expr::Literal(Literal::Str(s))
+                if matches!(parse_strict_temporal_detailed(s), Ok(ParsedTemporal::RelativeKeyword(_)))
+        )
+    };
+    match stmt {
+        Statement::InsertInto {
+            table,
+            columns,
+            values,
+            ..
+        } => {
+            let Some(schema_cols) = lookup_table_temporal_columns(db, &table) else {
+                return base;
+            };
+            let slot_kinds: Vec<Option<TemporalColKind>> = if columns.is_empty() {
+                schema_cols.iter().map(|(_, k)| *k).collect()
+            } else {
+                columns
+                    .iter()
+                    .map(|c| {
+                        schema_cols
+                            .iter()
+                            .find(|(n, _)| n.eq_ignore_ascii_case(c))
+                            .and_then(|(_, k)| *k)
+                    })
+                    .collect()
+            };
+            let needs_rewrite = values.iter().any(|row| {
+                row.iter()
+                    .enumerate()
+                    .any(|(j, expr)| slot_kinds.get(j).copied().flatten().is_some() && is_rel_kw(expr))
+            });
+            if !needs_rewrite {
+                return base;
+            }
+            let now_ns = current_utc_nanos_for_temporal();
+            rewrite_insert_values_temporal_keywords(&base, &slot_kinds, now_ns, dialect)
+        }
+        Statement::UpdateTable {
+            table, assignments, ..
+        } => {
+            let Some(schema_cols) = lookup_table_temporal_columns(db, &table) else {
+                return base;
+            };
+            let col_map: HashMap<String, TemporalColKind> = schema_cols
+                .into_iter()
+                .filter_map(|(n, k)| k.map(|kind| (n.to_ascii_lowercase(), kind)))
+                .collect();
+            let needs_rewrite = assignments
+                .iter()
+                .any(|(c, e)| col_map.contains_key(&c.to_ascii_lowercase()) && is_rel_kw(e));
+            if !needs_rewrite {
+                return base;
+            }
+            let Some(set_end) = find_top_level_keyword_end(&base, 0, "SET", dialect) else {
+                return base;
+            };
+            let now_ns = current_utc_nanos_for_temporal();
+            rewrite_update_assignments_temporal_keywords(&base, set_end, &col_map, now_ns, dialect)
+        }
+        Statement::AlterTable { table, actions, .. } => {
+            let Some(schema_cols) = lookup_table_temporal_columns(db, &table) else {
+                return base;
+            };
+            let col_map: HashMap<String, TemporalColKind> = schema_cols
+                .into_iter()
+                .filter_map(|(n, k)| k.map(|kind| (n.to_ascii_lowercase(), kind)))
+                .collect();
+            let needs_rewrite = actions.iter().any(|a| {
+                matches!(
+                    a,
+                    AlterTableAction::Update { assignments, .. }
+                        if assignments
+                            .iter()
+                            .any(|(c, e)| col_map.contains_key(&c.to_ascii_lowercase()) && is_rel_kw(e))
+                )
+            });
+            if !needs_rewrite {
+                return base;
+            }
+            let Some(upd_end) = find_update_keyword_end(&base, dialect) else {
+                return base;
+            };
+            let now_ns = current_utc_nanos_for_temporal();
+            rewrite_update_assignments_temporal_keywords(&base, upd_end, &col_map, now_ns, dialect)
+        }
+        _ => base,
+    }
+}
+
+/// Materialize bare temporal wall-clock keywords inside `POST /api/v1/admin/migrations/record`
+/// JSON bodies once on the leader before Raft replication.
+fn materialize_migration_temporal_keywords_body(db: &TrajectDb, body: &[u8]) -> Option<Vec<u8>> {
+    let raw = std::str::from_utf8(body).ok()?;
+    let JsonValue::Object(mut obj) = json::parse(raw).ok()? else {
+        return None;
+    };
+    let mut changed = false;
+    if let Some(JsonValue::Array(arr)) = obj.get_mut("statements") {
+        for item in arr.iter_mut() {
+            if let JsonValue::String(s) = item {
+                let rw = rewrite_volatile_sql_calls_for_db(
+                    db,
+                    s,
+                    crate::query::lexer::SqlDialect::Standard,
+                );
+                if rw != *s {
+                    *s = rw;
+                    changed = true;
+                }
+            }
+        }
+    }
+    if let Some(JsonValue::String(sql_str)) = obj.get("sql").cloned() {
+        let stmts = crate::storage::migrations::split_sql_statements(&sql_str);
+        if !stmts.is_empty() {
+            let mut rebuilt = Vec::with_capacity(stmts.len());
+            let mut sql_changed = false;
+            for piece in &stmts {
+                let rw = rewrite_volatile_sql_calls_for_db(
+                    db,
+                    piece,
+                    crate::query::lexer::SqlDialect::Standard,
+                );
+                if rw != *piece {
+                    sql_changed = true;
+                }
+                rebuilt.push(rw);
+            }
+            if sql_changed {
+                obj.insert("sql".into(), JsonValue::String(rebuilt.join(";\n")));
+                changed = true;
+            }
+        }
+    }
+    if changed {
+        Some(JsonValue::Object(obj).to_canonical_string().into_bytes())
+    } else {
+        None
+    }
 }
 
 /// Body of a replayed ClickHouse `INSERT INTO <custom table> FORMAT JSONEachRow` with every
@@ -30951,49 +31528,141 @@ mod tests {
             );
         }
 
-        // Wall-clock keywords ('now'/'today'/'tomorrow'/'yesterday') in CAST, DATE/TIMESTAMP
-        // literals, or bare temporal column writes MUST be refused deterministically both before
-        // the log and at level-2 apply time so replicas never store wall-clock-dependent values
-        // or literal 'now' text.
+        // Wall-clock keywords in explicit CAST / DATE literals are refused before the log,
+        // while bare temporal-column writes ('now'/'today') are accepted and materialized ONCE on
+        // the leader into concrete ISO dates/timestamps (matching `now()`), leaving String columns
+        // untouched and succeeding on BOTH custom tables and relational tables at level 1 & level 2.
         for propose_sql in [
             "ALTER TABLE tt2 UPDATE ts = CAST('now' AS DateTime) WHERE id = 1",
             "ALTER TABLE tt2 UPDATE d = DATE 'today' WHERE id = 1",
             "UPDATE rel_tt2 SET d = CAST('today' AS Date) WHERE id = 1",
-            "INSERT INTO tt2 VALUES (9, 'today', 'now', '2024-01-15T10:00:00Z')",
-            "UPDATE tt2 SET ts = 'now' WHERE id = 1",
         ] {
             let err = group2
                 .propose_cmd_local(MultiRaftCmd::execute_ddl(0, propose_sql.into(), None), None)
                 .unwrap_err();
             assert!(
                 matches!(err, DbError::InvalidArgument(ref m) if m.contains("non-deterministic")),
-                "volatile temporal literal '{propose_sql}' must be refused before log: {err:?}"
+                "volatile CAST/DATE literal '{propose_sql}' must be refused before log: {err:?}"
             );
         }
+
+        // Leader-side materialization for bare 'now'/'today' in temporal columns (custom +
+        // relational tables, INSERT + UPDATE + ALTER UPDATE, preserving String columns).
+        let rw_ct_ins = rewrite_volatile_sql_calls_for_db(
+            &db2,
+            "INSERT INTO tt2 VALUES (9, 'today', 'now', '2024-01-15T10:00:00Z')",
+            crate::query::lexer::SqlDialect::Standard,
+        );
+        assert!(
+            !rw_ct_ins.contains("'today'") && !rw_ct_ins.contains("'now'"),
+            "leader must materialize bare 'today'/'now' in custom-table INSERT: {rw_ct_ins}"
+        );
+        let rw_ct_upd = rewrite_volatile_sql_calls_for_db(
+            &db2,
+            "UPDATE tt2 SET ts = 'now' WHERE id = 1",
+            crate::query::lexer::SqlDialect::Standard,
+        );
+        assert!(
+            !rw_ct_upd.contains("'now'"),
+            "leader must materialize bare 'now' in custom-table UPDATE: {rw_ct_upd}"
+        );
+        let rw_rel_ins = rewrite_volatile_sql_calls_for_db(
+            &db2,
+            "INSERT INTO rel_tt2 VALUES (9, 'today', 'now', 'tomorrow', '1 day')",
+            crate::query::lexer::SqlDialect::Standard,
+        );
+        assert!(
+            !rw_rel_ins.contains("'today'")
+                && !rw_rel_ins.contains("'now'")
+                && !rw_rel_ins.contains("'tomorrow'"),
+            "leader must materialize bare keywords in relational INSERT: {rw_rel_ins}"
+        );
+        // Proposing bare 'now'/'today' to a Multi-Raft leader must NOT return
+        // REPLICATED_VOLATILE_FUNCTION_MSG (neither on ExecuteDdl nor InsertCustomRows).
+        for bare_sql in [
+            "INSERT INTO tt2 VALUES (9, 'today', 'now', '2024-01-15T10:00:00Z')",
+            "UPDATE tt2 SET ts = 'now' WHERE id = 1",
+            "INSERT INTO rel_tt2 VALUES (9, 'today', 'now', '2024-01-15T10:00:00Z', '1 day')",
+            "UPDATE rel_tt2 SET tz = 'now' WHERE id = 1",
+        ] {
+            let res = group2.propose_cmd_local(MultiRaftCmd::execute_ddl(0, bare_sql.into(), None), None);
+            assert!(
+                !matches!(res, Err(DbError::InvalidArgument(_))),
+                "leader must accept and materialize bare temporal keyword '{bare_sql}' instead of refusing: {res:?}"
+            );
+        }
+        // Single-node migration (`query_in_session_replicated_apply`, ReplicatedApplyGuard with no
+        // Raft entry) MUST accept bare 'today'/'now' and store concrete ISO values (same statement
+        // timestamp across multi-row INSERT).
+        db2.query_in_session_replicated_apply(
+            "INSERT INTO tt2 VALUES \
+             (90, 'today', 'now', '2024-01-15T10:00:00Z'), \
+             (91, 'today', 'now', '2024-01-15T10:00:00Z')",
+            None,
+            "default",
+        )?;
+        let mig_rows = db2
+            .query("SELECT id, d, ts FROM tt2 WHERE id IN (90, 91) ORDER BY id")?
+            .rows;
+        assert_eq!(mig_rows.len(), 2);
+        let mig_d = mig_rows[0][1].as_str().unwrap();
+        let mig_ts0 = mig_rows[0][2].as_str().unwrap();
+        let mig_ts1 = mig_rows[1][2].as_str().unwrap();
+        assert_ne!(mig_d, "today");
+        assert_ne!(mig_ts0, "now");
+        assert_eq!(
+            mig_ts0, mig_ts1,
+            "multi-row migration INSERT must resolve 'now' with one statement-level timestamp"
+        );
+        db2.query("ALTER TABLE tt2 DELETE WHERE id IN (90, 91)")?;
+
+        // Direct single-node migration on relational table also succeeds and materializes.
+        db2.query_in_session_replicated_apply(
+            "INSERT INTO rel_tt2 VALUES (90, 'today', 'now', 'yesterday', '1 day')",
+            None,
+            "default",
+        )?;
+        let rel_mig = db2.query("SELECT d, ts, tz FROM rel_tt2 WHERE id = 90")?.rows;
+        assert_ne!(rel_mig[0][0].as_str(), Some("today"));
+        assert_ne!(rel_mig[0][1].as_str(), Some("now"));
+        assert_ne!(rel_mig[0][2].as_str(), Some("yesterday"));
+        db2.query("DELETE FROM rel_tt2 WHERE id = 90")?;
+
+        // Verify leader-materialized SQL applies identically at level 2!
+        let mat_ok = group2.apply_single_entry(&entry_l2(13, &rw_ct_ins), false)?;
+        assert!(
+            mat_ok.apply_error.is_none(),
+            "leader-materialized level-2 entry must apply cleanly: {:?}",
+            mat_ok.apply_error
+        );
+        db2.query("ALTER TABLE tt2 DELETE WHERE id = 9")?;
+
+        // Raw un-materialized wall-clock entries injected directly into level-2 apply (bypassing
+        // the leader) MUST still be refused deterministically without consulting SystemTime::now().
         for (idx, apply_sql) in [
-            (13u64, "ALTER TABLE tt2 UPDATE ts = CAST('now' AS DateTime) WHERE id = 1"),
-            (14u64, "ALTER TABLE tt2 UPDATE d = DATE 'today' WHERE id = 1"),
-            (15u64, "UPDATE rel_tt2 SET d = CAST('tomorrow' AS Date) WHERE id = 1"),
-            (16u64, "INSERT INTO tt2 VALUES (9, 'today', 'now', '2024-01-15T10:00:00Z')"),
-            (17u64, "UPDATE tt2 SET ts = 'now' WHERE id = 1"),
+            (14u64, "ALTER TABLE tt2 UPDATE ts = CAST('now' AS DateTime) WHERE id = 1"),
+            (15u64, "ALTER TABLE tt2 UPDATE d = DATE 'today' WHERE id = 1"),
+            (16u64, "UPDATE rel_tt2 SET d = CAST('tomorrow' AS Date) WHERE id = 1"),
+            (17u64, "INSERT INTO tt2 VALUES (9, 'today', 'now', '2024-01-15T10:00:00Z')"),
+            (18u64, "UPDATE tt2 SET ts = 'now' WHERE id = 1"),
             (
-                18u64,
+                19u64,
                 "INSERT INTO rel_tt2 VALUES (9, 'today', 'now', '2024-01-15T10:00:00Z', '1 day')",
             ),
-            (19u64, "UPDATE rel_tt2 SET tz = 'now' WHERE id = 1"),
+            (20u64, "UPDATE rel_tt2 SET tz = 'now' WHERE id = 1"),
         ] {
             let outcome = group2.apply_single_entry(&entry_l2(idx, apply_sql), false)?;
             let err_msg = format!("{:?}", outcome.apply_error);
             assert!(
                 outcome.apply_error.is_some() && err_msg.contains("non-deterministic"),
-                "level-2 apply must deterministically refuse wall-clock literal '{apply_sql}', got: {err_msg}"
+                "raw un-materialized level-2 apply must deterministically refuse '{apply_sql}', got: {err_msg}"
             );
         }
         // Basic-ISO '20240115' written into a Date column at level 2 normalizes deterministically
         // to canonical '2024-01-15' (never Int(20240115) epoch days).
         let iso_basic_ok = group2.apply_single_entry(
             &entry_l2(
-                20,
+                21,
                 "INSERT INTO tt2 VALUES (3, '20240115', '2024-01-15T10:00:00Z', '2024-01-15T10:00:00Z')",
             ),
             false,
@@ -31010,6 +31679,24 @@ mod tests {
         );
         // Remove the extra control row so the final table equality check stays exact.
         db2.query("ALTER TABLE tt2 DELETE WHERE id = 3")?;
+
+        // Verify String column holding 'now' is NEVER rewritten by leader materializer.
+        db2.query(
+            "CREATE TABLE tt_str (id Int64, ts DateTime64(6), note String) ENGINE=MergeTree ORDER BY id",
+        )?;
+        let rw_str = rewrite_volatile_sql_calls_for_db(
+            &db2,
+            "INSERT INTO tt_str VALUES (1, 'now', 'now')",
+            crate::query::lexer::SqlDialect::Standard,
+        );
+        assert!(
+            rw_str.ends_with(", 'now')"),
+            "leader materializer must leave 'now' inside String column untouched: {rw_str}"
+        );
+        assert!(
+            !rw_str.starts_with("INSERT INTO tt_str VALUES (1, 'now',"),
+            "leader materializer must materialize 'now' inside DateTime64 column: {rw_str}"
+        );
 
         // Verify exact stored rows on both level-2 tables (control rows persisted, bad rows rejected).
         assert_eq!(

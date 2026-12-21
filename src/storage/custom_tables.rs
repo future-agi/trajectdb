@@ -8546,13 +8546,15 @@ impl CustomColDef {
     }
 
     /// Validate and normalize a value written into a temporal column at write time.
-    /// Direct non-replicated writes resolve wall-clock keywords (`'now'`, `'today'`, `'tomorrow'`,
-    /// `'yesterday'`) once into concrete ISO values; replicated apply refuses them deterministically.
+    /// Direct non-replicated writes and single-node migrations resolve wall-clock keywords
+    /// (`'now'`, `'today'`, `'tomorrow'`, `'yesterday'`) once per statement into concrete ISO
+    /// values; genuine Multi-Raft apply refuses un-materialized keywords deterministically.
     /// Basic-ISO 8-digit dates (`'20240115'`) on `Date`/`Date32` columns are normalized to
     /// `'YYYY-MM-DD'` before numeric coercion so they never turn into epoch-day integers.
-    pub fn validate_and_normalize_temporal_value(
+    pub fn validate_and_normalize_temporal_value_at(
         &self,
         value: &JsonValue,
+        stmt_now_ns: &mut Option<i128>,
     ) -> Result<Option<JsonValue>> {
         let mut ty = &self.col_type;
         while let CustomColType::Nullable(inner) | CustomColType::LowCardinality(inner) = ty {
@@ -8566,13 +8568,13 @@ impl CustomColDef {
                 | CustomColType::DateTime64(_)
                 | CustomColType::DateTime64Tz(_, _)
         ) {
-            let allow_wall_clock = crate::cluster::apply_level::forwarded_apply_level().is_none()
-                && !crate::engine::in_replicated_apply();
-            return validate_and_normalize_temporal_value_for_type_name(
+            let allow_wall_clock = crate::cluster::apply_level::forwarded_apply_level().is_none();
+            return validate_and_normalize_temporal_value_for_type_name_at(
                 &self.name,
                 &self.col_type.to_ch_type_str(),
                 value,
                 allow_wall_clock,
+                stmt_now_ns,
             );
         }
         Ok(None)
@@ -13525,16 +13527,41 @@ impl CustomTableStore {
                     .map(|e| (c.name.as_str(), &c.col_type, e))
             })
             .collect();
-        if dynamic_cols.is_empty() {
+        let temporal_cols: Vec<(&str, TemporalColKind)> = state
+            .schema
+            .columns
+            .iter()
+            .filter_map(|c| {
+                temporal_kind_for_type_name(&c.col_type.to_ch_type_str())
+                    .map(|kind| (c.name.as_str(), kind))
+            })
+            .collect();
+        if dynamic_cols.is_empty() && temporal_cols.is_empty() {
             return Ok(false);
         }
         let mut changed = false;
+        let mut batch_now_ns: Option<i128> = None;
         for row in rows {
             for &(col_name, col_type, expr) in &dynamic_cols {
                 if !row.contains_key(col_name) {
                     let raw = eval_default_expr(expr);
                     let coerced = col_type.coerce_value(&raw);
                     row.insert(col_name.to_string(), coerced);
+                    changed = true;
+                }
+            }
+            for &(col_name, kind) in &temporal_cols {
+                if let Some(JsonValue::String(s)) = row.get(col_name)
+                    && let Ok(ParsedTemporal::RelativeKeyword(kw)) =
+                        parse_strict_temporal_detailed(s)
+                {
+                    let now_ns = *batch_now_ns.get_or_insert_with(current_utc_nanos_ct);
+                    let ((y, m, d), utc_ns) = kw.resolve_at(now_ns);
+                    let materialized = match kind {
+                        TemporalColKind::Date => format!("{y:04}-{m:02}-{d:02}"),
+                        TemporalColKind::Timestamp => format_utc_ns_iso_micros(utc_ns),
+                    };
+                    row.insert(col_name.to_string(), JsonValue::String(materialized));
                     changed = true;
                 }
             }
@@ -30748,6 +30775,7 @@ fn normalize_mutated_row(
     let strict_temporal = crate::cluster::apply_level::apply_semantics_at_least_forwarded(
         crate::cluster::apply_level::LEVEL_STRICT_TEMPORAL_VALUES,
     );
+    let mut stmt_now_ns: Option<i128> = None;
     for col in &schema.columns {
         if let Some(existing) = row.get(&col.name) {
             let changed = original.get(&col.name) != Some(existing);
@@ -30756,7 +30784,9 @@ fn normalize_mutated_row(
             }
             let normalized_temporal;
             let effective = if strict_temporal && changed {
-                if let Some(norm) = col.validate_and_normalize_temporal_value(existing)? {
+                if let Some(norm) =
+                    col.validate_and_normalize_temporal_value_at(existing, &mut stmt_now_ns)?
+                {
                     normalized_temporal = norm;
                     &normalized_temporal
                 } else {
@@ -71821,8 +71851,7 @@ pub(crate) enum RelativeTemporalKeyword {
 }
 
 impl RelativeTemporalKeyword {
-    pub(crate) fn resolve_wall_clock(self) -> ((i64, u32, u32), i128) {
-        let utc_ns_now = current_utc_nanos_ct();
+    pub(crate) fn resolve_at(self, utc_ns_now: i128) -> ((i64, u32, u32), i128) {
         match self {
             Self::Now => {
                 let days = (utc_ns_now.div_euclid(86_400_000_000_000i128)) as i64;
@@ -71842,6 +71871,52 @@ impl RelativeTemporalKeyword {
             }
         }
     }
+
+    pub(crate) fn resolve_wall_clock(self) -> ((i64, u32, u32), i128) {
+        self.resolve_at(current_utc_nanos_ct())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TemporalColKind {
+    Date,
+    Timestamp,
+}
+
+pub(crate) fn temporal_kind_for_type_name(col_type: &str) -> Option<TemporalColKind> {
+    let mut ty = col_type.trim();
+    while let Some(inner) = ty
+        .strip_prefix("Nullable(")
+        .or_else(|| ty.strip_prefix("nullable("))
+        .or_else(|| ty.strip_prefix("LowCardinality("))
+        .or_else(|| ty.strip_prefix("lowcardinality("))
+        .and_then(|rest| rest.strip_suffix(')'))
+    {
+        ty = inner.trim();
+    }
+    let low = ty.to_ascii_lowercase();
+    if matches!(low.as_str(), "date" | "date32") {
+        Some(TemporalColKind::Date)
+    } else if matches!(
+        low.as_str(),
+        "timestamp"
+            | "timestamptz"
+            | "timestamp with time zone"
+            | "timestamp without time zone"
+            | "datetime"
+    ) || low.starts_with("timestamp(")
+        || low.starts_with("timestamptz(")
+        || low.starts_with("datetime(")
+        || low.starts_with("datetime64")
+    {
+        Some(TemporalColKind::Timestamp)
+    } else {
+        None
+    }
+}
+
+pub(crate) fn current_utc_nanos_for_temporal() -> i128 {
+    current_utc_nanos_ct()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -72834,31 +72909,44 @@ pub(crate) fn format_utc_ns_iso_micros(utc_ns: i128) -> String {
     format!("{y:04}-{m:02}-{d:02}T{hh:02}:{mm:02}:{ss:02}.{rem_micros:06}Z")
 }
 
-/// Validate a value written into a temporal column (by SQL type name string) for replicated-write
-/// pre-checks (where wall-clock keywords are refused deterministically).
+/// Validate a value written into a temporal column (by SQL type name string) for leader and
+/// coordinator schema pre-checks. Wall-clock keywords (`'now'`, `'today'`, `'tomorrow'`,
+/// `'yesterday'`) are accepted as valid temporal syntax here because the leader materializes them
+/// into concrete ISO dates/timestamps before proposing into the Raft log (matching `now()`).
 pub(crate) fn validate_temporal_value_for_type_name(
     col_name: &str,
     col_type: &str,
     val: &JsonValue,
 ) -> Result<()> {
-    validate_and_normalize_temporal_value_for_type_name(col_name, col_type, val, false).map(|_| ())
+    let mut dummy_now = Some(0i128);
+    validate_and_normalize_temporal_value_for_type_name_at(
+        col_name,
+        col_type,
+        val,
+        true,
+        &mut dummy_now,
+    )
+    .map(|_| ())
 }
 
 /// Validate and optionally normalize a value written into a temporal column (by SQL type name
 /// string) for both ClickHouse-style custom tables and PostgreSQL-style relational `UserTable`s.
 ///
-/// - When `allow_wall_clock_resolve` is `true` (direct non-replicated writes), PostgreSQL
-///   wall-clock keywords (`'now'`, `'today'`, `'tomorrow'`, `'yesterday'`) are resolved once at
-///   write time into concrete ISO date/timestamp strings so stored rows never drift on reads.
-/// - When `allow_wall_clock_resolve` is `false` (replicated writes/apply), wall-clock keywords
-///   are refused deterministically with [`crate::query::executor::REPLICATED_VOLATILE_FUNCTION_MSG`].
+/// - When `allow_wall_clock_resolve` is `true` (direct non-replicated writes and single-node
+///   migrations), PostgreSQL wall-clock keywords (`'now'`, `'today'`, `'tomorrow'`, `'yesterday'`)
+///   are resolved using a single statement-level timestamp (`stmt_now_ns`) into concrete ISO
+///   date/timestamp strings so stored rows never drift on reads.
+/// - When `allow_wall_clock_resolve` is `false` (genuine Multi-Raft apply), un-materialized
+///   wall-clock keywords are refused deterministically with
+///   [`crate::query::executor::REPLICATED_VOLATILE_FUNCTION_MSG`].
 /// - Basic-ISO 8-digit dates (`'YYYYMMDD'`, e.g. `'20240115'`) on `Date`/`Date32` columns are
 ///   normalized to `'YYYY-MM-DD'` so downstream integer coercion never treats them as epoch days.
-pub(crate) fn validate_and_normalize_temporal_value_for_type_name(
+pub(crate) fn validate_and_normalize_temporal_value_for_type_name_at(
     col_name: &str,
     col_type: &str,
     val: &JsonValue,
     allow_wall_clock_resolve: bool,
+    stmt_now_ns: &mut Option<i128>,
 ) -> Result<Option<JsonValue>> {
     if matches!(val, JsonValue::Null) {
         return Ok(None);
@@ -72885,7 +72973,8 @@ pub(crate) fn validate_and_normalize_temporal_value_for_type_name(
                             crate::query::executor::REPLICATED_VOLATILE_FUNCTION_MSG.into(),
                         ));
                     }
-                    let ((y, m, d), _) = kw.resolve_wall_clock();
+                    let now_ns = *stmt_now_ns.get_or_insert_with(current_utc_nanos_ct);
+                    let ((y, m, d), _) = kw.resolve_at(now_ns);
                     Ok(Some(JsonValue::String(format!("{y:04}-{m:02}-{d:02}"))))
                 }
                 Ok(ParsedTemporal::DateTime {
@@ -72942,7 +73031,8 @@ pub(crate) fn validate_and_normalize_temporal_value_for_type_name(
                                 crate::query::executor::REPLICATED_VOLATILE_FUNCTION_MSG.into(),
                             ));
                         }
-                        let (_, utc_ns) = kw.resolve_wall_clock();
+                        let now_ns = *stmt_now_ns.get_or_insert_with(current_utc_nanos_ct);
+                        let (_, utc_ns) = kw.resolve_at(now_ns);
                         Ok(Some(JsonValue::String(format_utc_ns_iso_micros(utc_ns))))
                     }
                     Ok(ParsedTemporal::DateTime { utc_ns, .. }) => {
@@ -101995,6 +102085,7 @@ fn coerce_custom_rows_for_schema(
     let check_temporal_values = crate::cluster::apply_level::apply_semantics_at_least_forwarded(
         crate::cluster::apply_level::LEVEL_STRICT_TEMPORAL_VALUES,
     );
+    let mut stmt_now_ns: Option<i128> = None;
     let mut out = Vec::with_capacity(rows.len());
     for mut row in rows {
         if !schema.allow_extra_columns {
@@ -102007,7 +102098,9 @@ fn coerce_custom_rows_for_schema(
                 }
                 let normalized_temporal;
                 let effective = if check_temporal_values {
-                    if let Some(norm) = col.validate_and_normalize_temporal_value(existing)? {
+                    if let Some(norm) =
+                        col.validate_and_normalize_temporal_value_at(existing, &mut stmt_now_ns)?
+                    {
                         normalized_temporal = norm;
                         &normalized_temporal
                     } else {
