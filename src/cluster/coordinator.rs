@@ -17803,9 +17803,9 @@ fn scatter_gather_clickhouse(
             return JsonValue::String(dt);
         }
         if let JsonValue::Bool(b) = v
-            && ch_col_types
-                .get(idx)
-                .is_some_and(|t| t.eq_ignore_ascii_case("UInt8"))
+            && ch_col_types.get(idx).is_some_and(|t| {
+                t.eq_ignore_ascii_case("UInt8") || t.eq_ignore_ascii_case("Nullable(UInt8)")
+            })
         {
             return JsonValue::Int(i64::from(b));
         }
@@ -17905,9 +17905,10 @@ fn scatter_gather_clickhouse(
                         }) {
                             JsonValue::String(dt)
                         } else if let JsonValue::Bool(b) = v
-                            && types_owned
-                                .get(idx)
-                                .is_some_and(|t| t.eq_ignore_ascii_case("UInt8"))
+                            && types_owned.get(idx).is_some_and(|t| {
+                                t.eq_ignore_ascii_case("UInt8")
+                                    || t.eq_ignore_ascii_case("Nullable(UInt8)")
+                            })
                         {
                             JsonValue::Int(i64::from(b))
                         } else {
