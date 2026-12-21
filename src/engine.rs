@@ -3148,7 +3148,7 @@ pub struct TrajectDb {
     /// Wrapped in [`ZeroizingKey`] so raw key material is volatile-zeroized on Drop (RT1-P1-2).
     proof_attestation_key: Arc<RwLock<Option<ZeroizingKey>>>,
     /// Bounded per-tenant Merkle tree & flushed-segments baseline cache for `PROVE TRACE`,
-    /// validated strictly against immutable segment fingerprints + `.tdv` revision pointers and
+    /// validated strictly against immutable segment fingerprints + segment `(cache_fingerprint, deleted_row_count, DV Arc pointer)` signatures and
     /// quiescent `data_generation`. Lock order: NEVER acquired while holding `self.inner`.
     proof_tree_cache: Arc<Mutex<ProofTreeCache>>,
     /// Persistent Hybrid Post-Quantum (`ML-DSA-65 + Ed25519`) cluster attestation signing keypair
