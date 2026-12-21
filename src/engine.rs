@@ -1916,15 +1916,16 @@ impl SpanWriteSource {
                         estimated = true;
                     }
                 }
-                if mark_auto_estimated && span_is_auto_priceable(span) {
-                    span.cost_provenance = if estimated {
+                if mark_auto_estimated {
+                    span.cost_provenance = if !span_is_auto_priceable(span) {
+                        CostProvenance::ExplicitLevel2
+                    } else if estimated {
                         CostProvenance::AutoEstimated
                     } else {
                         CostProvenance::OmittedLevel2
                     };
                 }
             } else if mark_auto_estimated
-                && span_is_auto_priceable(span)
                 && span.cost_provenance != CostProvenance::AutoEstimated
             {
                 span.cost_provenance = CostProvenance::ExplicitLevel2;

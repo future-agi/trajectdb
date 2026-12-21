@@ -630,26 +630,20 @@ pub fn span_cost_matches_pre_level2_estimate(span: &Span) -> bool {
 /// Returns `true` when an equal-`_version` MV/rollup update with matching preview still requires
 /// checking whether the view reads `cost_usd` so replicas with different `auto_cost_estimation`
 /// settings reach identical `has_retraction` and HLL rollup outcomes on unfiltered views
-/// (including threshold/conditional aggregates such as `countIfState(cost_usd > 5.0)`) for both
-/// post-level-2 and pre-level-2 rows.
+/// (including threshold/conditional aggregates such as `countIfState(cost_usd > 5.0)`, token-count
+/// rewrites, and non-auto-priceable rewrites) for both post-level-2 and pre-level-2 rows.
+///
+/// At apply level 2, every live span receives a non-`Legacy` provenance (`AutoEstimated`,
+/// `OmittedLevel2`, or `ExplicitLevel2` — including non-auto-priceable spans), so the only pair
+/// guaranteed to carry identical stored and incoming `cost_usd` across `auto_on` and `auto_off`
+/// replicas is `(ExplicitLevel2, ExplicitLevel2)`. `(Legacy, Legacy)` is unreachable at level 2
+/// and kept `false` for direct unit-level MV/rollup callers outside engine ingest.
 pub fn view_cost_provenance_needs_independence_check(prev: CostProvenance, span: &Span) -> bool {
-    let cur = span.cost_provenance;
-    if prev == cur {
-        return false;
-    }
-    match (prev, cur) {
-        // Any provenance transition involving a `Legacy` pre-level-2 record on an auto-priceable
-        // span can hide a replica-dependent stored cost (`E_v1` / `E_1120` vs `0.0`) or incoming
-        // cost (`E_v2` vs `0.0`), so threshold/conditional aggregates (`countIfState(cost_usd > 5)`)
-        // may match preview on one replica (`f(E) == f(X)`) while mismatching on another
-        // (`f(0) != f(X)`). Force retraction whenever the view reads `cost_usd`.
-        (CostProvenance::Legacy, _) | (_, CostProvenance::Legacy) => span_is_auto_priceable(span),
-        // Any post-level-2 provenance transition (`AutoEstimated` / `OmittedLevel2` <->
-        // `ExplicitLevel2` or `AutoEstimated` <-> `OmittedLevel2`): always force retraction when
-        // the view reads `cost_usd` so `f(E_v2) == f(X)` vs `f(0) != f(X)` stays identical across
-        // `auto_on` and `auto_off` replicas.
-        _ => true,
-    }
+    !matches!(
+        (prev, span.cost_provenance),
+        (CostProvenance::ExplicitLevel2, CostProvenance::ExplicitLevel2)
+            | (CostProvenance::Legacy, CostProvenance::Legacy)
+    )
 }
 
 fn write_inline_messages(messages: &[ChatMessage], out: &mut Vec<u8>) {

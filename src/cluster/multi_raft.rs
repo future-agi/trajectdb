@@ -38222,6 +38222,195 @@ mod tests {
             drop(db_off);
         }
 
+        // Subcase 6: Non-auto-priceable rewrites (`tokens = 0`) and token-count rewrites of
+        // auto-priceable omitted rows across `auto_on` vs `auto_off` at level 2:
+        // - `post_l2_zero_tokens_omit`: post-level-2 omitted `gpt-4o` (3M input -> `7.5` / `0.0`)
+        //   rewritten at equal version by non-auto-priceable (`tokens = 0`, `cost = 0.0`) ->
+        //   `sumState`, `minState`, `countIfState(cost_usd > 5.0)`, and `rv_cost_hll` all retract
+        //   or invalidate identically on BOTH replicas, while `mv_no_cost` stays clean.
+        // - `pre_l2_zero_tokens_explicit`: pre-level-2 omitted `gpt-4o` (3M input -> `7.5` / `0.0`,
+        //   `Legacy`) rewritten at equal version by non-auto-priceable (`tokens = 0`, explicit `6.0`)
+        //   -> `countIfState(cost_usd > 5.0)` sets `has_retraction == true` identically on BOTH!
+        // - `post_l2_token_change_omit`: post-level-2 omitted `gpt-4o` (3M -> 2.4M input, still
+        //   omitting `cost_usd = 0.0`) -> `sumState`/`minState`/`rv_cost_hll` retract/invalidate
+        //   identically on BOTH replicas (`7.5 -> 6.0` on `auto_on`, `0.0 -> 0.0` on `auto_off`).
+        for case in [
+            "post_l2_zero_tokens_omit",
+            "pre_l2_zero_tokens_explicit",
+            "post_l2_token_change_omit",
+        ] {
+            type ReplicaHandle = (Arc<TrajectDb>, Arc<ShardRaftGroup>);
+            let open_one = |side: &str, auto_cost: bool| -> Result<ReplicaHandle> {
+                let base = dir.join(format!("{case}_{side}"));
+                let mut cfg = DbConfig::new(base.join("db"));
+                cfg.auto_cost_estimation = auto_cost;
+                cfg.auto_sketch_embeddings = false;
+                cfg.async_secondary_indexing = false;
+                let db = Arc::new(TrajectDb::open(cfg)?);
+                let mut rcfg = ShardRaftConfig::new(
+                    0,
+                    1,
+                    "127.0.0.1:0",
+                    HashMap::new(),
+                    base.join("raft"),
+                    Arc::clone(&db),
+                );
+                rcfg.preserve_downgrade = true;
+                let grp = ShardRaftGroup::open(rcfg)?;
+                db.query(
+                    "CREATE MATERIALIZED VIEW mv_nap_sum ENGINE = AggregatingMergeTree() \
+                     ORDER BY model AS SELECT model, countState() AS cnt, \
+                     sumState(cost_usd) AS sum_c, minState(cost_usd) AS min_c \
+                     FROM spans GROUP BY model",
+                )?;
+                db.query(
+                    "CREATE MATERIALIZED VIEW mv_nap_thresh ENGINE = AggregatingMergeTree() \
+                     ORDER BY model AS SELECT model, countIfState(cost_usd > 5.0) AS high_c \
+                     FROM spans GROUP BY model",
+                )?;
+                db.query(
+                    "CREATE MATERIALIZED VIEW mv_nap_no_cost ENGINE = AggregatingMergeTree() \
+                     ORDER BY model AS SELECT model, countState() AS cnt, \
+                     uniqState(user_id) AS u FROM spans GROUP BY model",
+                )?;
+                db.create_rollup_view(RollupViewDef {
+                    name: "rv_nap_hll".into(),
+                    tenant_id: String::new(),
+                    time_bucket_ns: 60_000_000_000,
+                    group_by_fields: vec!["model".into()],
+                    where_filters: Vec::new(),
+                    metrics: vec![
+                        RollupMetricSpec::count(),
+                        RollupMetricSpec::sum("cost_usd"),
+                        RollupMetricSpec::uniq_hll("user_id"),
+                    ],
+                    max_groups_per_view: 100,
+                    created_ns: 0,
+                })?;
+                Ok((db, grp))
+            };
+            let (db_on, grp_on) = open_one("auto_on", true)?;
+            let (db_off, grp_off) = open_one("auto_off", false)?;
+
+            let tid = TraceId::new_random();
+            let sid = SpanId::new_random();
+            let make_tok = |in_tok: u64, cost_usd: f64| {
+                let mut sp = Span {
+                    trace_id: tid,
+                    span_id: sid,
+                    name: "nap_op".into(),
+                    model: "gpt-4o".into(),
+                    user_id: "u1".into(),
+                    input_tokens: in_tok,
+                    output_tokens: 0,
+                    cost_usd,
+                    start_ns: 1_770_000_000_000_000_000,
+                    end_ns: 1_770_000_000_001_000_000,
+                    ..Span::default()
+                };
+                sp.attributes.insert("_version".into(), JsonValue::Int(7));
+                sp.attributes.insert("is_deleted".into(), JsonValue::Int(0));
+                sp
+            };
+            let apply_both = |entry: &RaftLogEntry| -> Result<()> {
+                assert!(grp_on.apply_single_entry(entry, false)?.apply_error.is_none());
+                assert!(grp_off.apply_single_entry(entry, false)?.apply_error.is_none());
+                Ok(())
+            };
+
+            match case {
+                "post_l2_zero_tokens_omit" => {
+                    apply_both(&RaftLogEntry {
+                        index: 1,
+                        term: 1,
+                        command: MultiRaftCmd::AdoptApplyLevel {
+                            level: LEVEL_EQUAL_VERSION_SPAN_REPLACE,
+                        }
+                        .to_log_bytes(LEVEL_EQUAL_VERSION_SPAN_REPLACE),
+                    })?;
+                    apply_both(&RaftLogEntry {
+                        index: 2,
+                        term: 1,
+                        command: MultiRaftCmd::from_spans(1, &[make_tok(3_000_000, 0.0)])
+                            .to_log_bytes(LEVEL_EQUAL_VERSION_SPAN_REPLACE),
+                    })?;
+                    apply_both(&RaftLogEntry {
+                        index: 3,
+                        term: 1,
+                        command: MultiRaftCmd::from_spans(1, &[make_tok(0, 0.0)])
+                            .to_log_bytes(LEVEL_EQUAL_VERSION_SPAN_REPLACE),
+                    })?;
+                }
+                "pre_l2_zero_tokens_explicit" => {
+                    apply_both(&RaftLogEntry {
+                        index: 1,
+                        term: 1,
+                        command: MultiRaftCmd::from_spans(1, &[make_tok(3_000_000, 0.0)])
+                            .to_log_bytes(APPLY_LEVEL_UNSTAMPED),
+                    })?;
+                    apply_both(&RaftLogEntry {
+                        index: 2,
+                        term: 1,
+                        command: MultiRaftCmd::AdoptApplyLevel {
+                            level: LEVEL_EQUAL_VERSION_SPAN_REPLACE,
+                        }
+                        .to_log_bytes(LEVEL_EQUAL_VERSION_SPAN_REPLACE),
+                    })?;
+                    apply_both(&RaftLogEntry {
+                        index: 3,
+                        term: 1,
+                        command: MultiRaftCmd::from_spans(1, &[make_tok(0, 6.0)])
+                            .to_log_bytes(LEVEL_EQUAL_VERSION_SPAN_REPLACE),
+                    })?;
+                }
+                _ => {
+                    apply_both(&RaftLogEntry {
+                        index: 1,
+                        term: 1,
+                        command: MultiRaftCmd::AdoptApplyLevel {
+                            level: LEVEL_EQUAL_VERSION_SPAN_REPLACE,
+                        }
+                        .to_log_bytes(LEVEL_EQUAL_VERSION_SPAN_REPLACE),
+                    })?;
+                    apply_both(&RaftLogEntry {
+                        index: 2,
+                        term: 1,
+                        command: MultiRaftCmd::from_spans(1, &[make_tok(3_000_000, 0.0)])
+                            .to_log_bytes(LEVEL_EQUAL_VERSION_SPAN_REPLACE),
+                    })?;
+                    apply_both(&RaftLogEntry {
+                        index: 3,
+                        term: 1,
+                        command: MultiRaftCmd::from_spans(1, &[make_tok(2_400_000, 0.0)])
+                            .to_log_bytes(LEVEL_EQUAL_VERSION_SPAN_REPLACE),
+                    })?;
+                }
+            }
+
+            for (label, db) in [("auto_on", &db_on), ("auto_off", &db_off)] {
+                assert!(
+                    db.mv_catalog().mv_has_retraction("mv_nap_sum"),
+                    "{case}/{label}: mv_nap_sum must set has_retraction identically on BOTH"
+                );
+                assert!(
+                    db.mv_catalog().mv_has_retraction("mv_nap_thresh"),
+                    "{case}/{label}: mv_nap_thresh must set has_retraction identically on BOTH"
+                );
+                assert!(
+                    !db.mv_catalog().mv_has_retraction("mv_nap_no_cost"),
+                    "{case}/{label}: mv_nap_no_cost must keep has_retraction == false on BOTH"
+                );
+                assert!(
+                    db.query_rollup_view("rv_nap_hll", "", None, None).is_err(),
+                    "{case}/{label}: rv_nap_hll must invalidate identically on BOTH"
+                );
+            }
+            drop(grp_on);
+            drop(grp_off);
+            drop(db_on);
+            drop(db_off);
+        }
+
         let _ = fs::remove_dir_all(dir);
         Ok(())
     }
