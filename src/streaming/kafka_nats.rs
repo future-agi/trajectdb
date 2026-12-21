@@ -39,6 +39,19 @@ pub const MAX_KAFKA_FRAME_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_KAFKA_ARRAY_LEN: usize = 100_000;
 /// Hard upper bound on records decoded from a single Kafka RecordBatch.
 pub const MAX_KAFKA_RECORDS_PER_BATCH: usize = 100_000;
+/// Legacy per-batch decompression cap constant (64 MiB), retained for API compatibility.
+///
+/// The consumer fetch path ([`decode_record_batches_from`]) now stream-decodes RecordBatch v2
+/// payloads record by record without buffering an entire decompressed batch in memory, bounded by
+/// [`MAX_KAFKA_FRAME_BYTES`] (16 MiB) per returned record and
+/// [`MAX_KAFKA_DECOMPRESSED_FETCH_BYTES`] (128 MiB) of total decompression work per fetch.
+pub const MAX_KAFKA_DECOMPRESSED_BATCH_BYTES: usize = 64 * 1024 * 1024;
+/// Upper bound on total decompression work (bytes) done for one consumer fetch (128 MiB).
+/// When reached after at least one record was decoded, the fetch returns the records so far and
+/// the next poll resumes after them. A single batch whose decompressed prefix before emitting a
+/// record (e.g., skipping committed records below `min_offset` or a zero-record bomb) exceeds
+/// this limit fails with `PayloadTooLarge` and stalls the partition (`stalled: true`).
+pub const MAX_KAFKA_DECOMPRESSED_FETCH_BYTES: usize = 128 * 1024 * 1024;
 
 /// Hard upper bound on a single NATS control line (64 KiB).
 pub const MAX_NATS_LINE_BYTES: usize = 64 * 1024;
@@ -50,6 +63,7 @@ pub const MAX_NATS_NON_DATA_FRAMES: usize = 64;
 /// Binary magic header for durable offset checkpoint & stream source state (`TSOF01`).
 pub const OFFSET_STORE_MAGIC: &[u8; 6] = b"TSOF01";
 const OFFSET_STORE_AAD: &[u8] = b"trajectdb.streaming.offsets.v1";
+const GENERATIONS_STORE_AAD: &[u8] = b"trajectdb.streaming.generations.v1";
 
 /// Kafka `ListOffsets` timestamp sentinel for earliest available offset.
 pub const KAFKA_OFFSET_EARLIEST: i64 = -2;
@@ -633,6 +647,769 @@ pub fn decode_record_batches(raw: &[u8]) -> Result<Vec<KafkaRecord>> {
     Ok(out)
 }
 
+/// Decode Kafka `Fetch` partition record bytes for a consumer that resumes at `min_offset`.
+///
+/// Unlike [`decode_record_batches`], RecordBatch v2 payloads are stream-decoded record by record
+/// without buffering the entire decompressed batch in memory. Once returned records reach
+/// [`MAX_KAFKA_RECORDS_PER_BATCH`] records or [`MAX_KAFKA_FRAME_BYTES`] bytes (or total
+/// decompression work reaches [`MAX_KAFKA_DECOMPRESSED_FETCH_BYTES`]), decoding stops and returns
+/// what it has. The caller commits up to the last returned offset and fetches again from the next
+/// one. Records below `min_offset` (the start of a batch the broker re-sends) are skipped without
+/// heap allocation and do not count toward the returned-record budget.
+///
+/// Decompression-bomb safety and remaining limits: peak returned-record memory is capped at
+/// [`MAX_KAFKA_FRAME_BYTES`] (16 MiB), and total decompression work per call is capped at
+/// [`MAX_KAFKA_DECOMPRESSED_FETCH_BYTES`] (128 MiB). A single record above
+/// [`MAX_KAFKA_FRAME_BYTES`], a zero-record compressed bomb exceeding
+/// [`MAX_KAFKA_DECOMPRESSED_FETCH_BYTES`], or a single batch whose decompressed prefix before
+/// emitting the next record exceeds [`MAX_KAFKA_DECOMPRESSED_FETCH_BYTES`] fails with
+/// `PayloadTooLarge` and stalls that partition (`stalled: true` in source status).
+pub fn decode_record_batches_from(raw: &[u8], min_offset: i64) -> Result<Vec<KafkaRecord>> {
+    decode_record_batches_resumable(raw, min_offset).map(|(records, _)| records)
+}
+
+/// [`decode_record_batches_from`] plus the number of records skipped below `min_offset`.
+fn decode_record_batches_resumable(raw: &[u8], min_offset: i64) -> Result<(Vec<KafkaRecord>, usize)> {
+    let mut budget = ResumableDecodeBudget {
+        min_offset,
+        out: Vec::new(),
+        emitted_bytes: 0,
+        decompressed_work: 0,
+        skipped_below_min: 0,
+    };
+    let mut pos = 0usize;
+    while pos < raw.len() {
+        if raw.len() - pos < 12 {
+            if pos > 0 {
+                break;
+            }
+            return Err(DbError::Corruption("truncated Kafka batch header".into()));
+        }
+        let first_offset = i64::from_be_bytes(raw[pos..pos + 8].try_into().unwrap());
+        let len_i32 = i32::from_be_bytes(raw[pos + 8..pos + 12].try_into().unwrap());
+        if len_i32 < 0 {
+            return Err(DbError::Corruption(format!(
+                "negative Kafka batch/message length {len_i32}"
+            )));
+        }
+        let entry_len = 12usize
+            .checked_add(len_i32 as usize)
+            .ok_or_else(|| DbError::Corruption("Kafka batch length overflow".into()))?;
+        if pos + entry_len > raw.len() {
+            // Per Kafka Fetch spec, a trailing partial batch truncated by max_bytes is ignored.
+            if pos > 0 {
+                break;
+            }
+            return Err(DbError::Corruption(format!(
+                "truncated Kafka batch payload: need {entry_len} bytes, have {}",
+                raw.len() - pos
+            )));
+        }
+        if entry_len < 17 {
+            return Err(DbError::Corruption(
+                "Kafka batch/message too short to contain magic byte".into(),
+            ));
+        }
+        let entry = &raw[pos..pos + entry_len];
+        let more = match raw[pos + 16] {
+            2 => decode_record_batch_v2_resumable(first_offset, entry, &mut budget)?,
+            magic @ (0 | 1) => {
+                decode_message_set_entry_resumable(first_offset, magic, entry, &mut budget)?
+            }
+            other => {
+                return Err(DbError::Corruption(format!(
+                    "unsupported Kafka record magic byte {other}"
+                )));
+            }
+        };
+        if !more {
+            break;
+        }
+        pos += entry_len;
+    }
+    Ok((budget.out, budget.skipped_below_min))
+}
+
+struct ResumableDecodeBudget {
+    min_offset: i64,
+    out: Vec<KafkaRecord>,
+    emitted_bytes: usize,
+    decompressed_work: usize,
+    skipped_below_min: usize,
+}
+
+impl ResumableDecodeBudget {
+    /// Returns `Ok(false)` when the record does not fit in this fetch and decoding must stop;
+    /// errors only when the record could never fit (nothing has been returned yet).
+    fn admit(&mut self, record_bytes: usize) -> Result<bool> {
+        let fits = self.out.len() < MAX_KAFKA_RECORDS_PER_BATCH
+            && self.emitted_bytes.saturating_add(record_bytes) <= MAX_KAFKA_FRAME_BYTES;
+        if fits {
+            self.emitted_bytes = self.emitted_bytes.saturating_add(record_bytes);
+            return Ok(true);
+        }
+        if self.out.is_empty() {
+            return Err(DbError::PayloadTooLarge(format!(
+                "single Kafka record ({record_bytes} bytes) exceeds MAX_KAFKA_FRAME_BYTES"
+            )));
+        }
+        Ok(false)
+    }
+}
+
+/// Chunked streaming reader for Xerial-framed Kafka Snappy payloads (`\x82SNAPPY\x00`).
+struct XerialSnappyReader<'a> {
+    src: &'a [u8],
+    pos: usize,
+    buf: Vec<u8>,
+    read_pos: usize,
+    max_bytes: usize,
+    emitted: usize,
+    done: bool,
+    exceeded: bool,
+}
+
+impl<'a> XerialSnappyReader<'a> {
+    fn new(src: &'a [u8], max_bytes: usize) -> Self {
+        Self {
+            src,
+            pos: 16, // 8B magic + 4B version + 4B compat
+            buf: Vec::new(),
+            read_pos: 0,
+            max_bytes,
+            emitted: 0,
+            done: false,
+            exceeded: false,
+        }
+    }
+
+    fn load_next_chunk(&mut self) -> io::Result<bool> {
+        if self.done || self.pos >= self.src.len() {
+            self.done = true;
+            return Ok(false);
+        }
+        if self.pos + 4 > self.src.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "truncated Kafka Xerial Snappy chunk length",
+            ));
+        }
+        let clen = u32::from_be_bytes(self.src[self.pos..self.pos + 4].try_into().unwrap()) as usize;
+        self.pos += 4;
+        if self.pos.checked_add(clen).is_none_or(|end| end > self.src.len()) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "truncated Kafka Xerial Snappy chunk payload",
+            ));
+        }
+        self.buf.clear();
+        let rem = self.max_bytes.saturating_sub(self.emitted);
+        match decompress_snappy_block(&self.src[self.pos..self.pos + clen], &mut self.buf, rem) {
+            Ok(()) => {
+                self.emitted = self.emitted.saturating_add(self.buf.len());
+                self.pos += clen;
+                self.read_pos = 0;
+                Ok(true)
+            }
+            Err(DbError::PayloadTooLarge(m)) => {
+                self.exceeded = true;
+                Err(io::Error::new(io::ErrorKind::InvalidData, m))
+            }
+            Err(e) => Err(io::Error::new(io::ErrorKind::InvalidData, e.to_string())),
+        }
+    }
+}
+
+impl Read for XerialSnappyReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        while self.read_pos >= self.buf.len() {
+            if !self.load_next_chunk()? {
+                return Ok(0);
+            }
+        }
+        let avail = &self.buf[self.read_pos..];
+        let n = avail.len().min(buf.len());
+        buf[..n].copy_from_slice(&avail[..n]);
+        self.read_pos += n;
+        Ok(n)
+    }
+}
+
+/// Block-by-block streaming reader for standard LZ4 Frame Format (`0x184D2204`) payloads.
+/// Keeps only the current block (plus a 64 KiB history window for dependent blocks) in RAM.
+struct Lz4FrameReader<'a> {
+    src: &'a [u8],
+    pos: usize,
+    b_indep: bool,
+    has_block_checksum: bool,
+    has_content_checksum: bool,
+    buf: Vec<u8>,
+    read_pos: usize,
+    max_bytes: usize,
+    emitted: usize,
+    done: bool,
+    exceeded: bool,
+}
+
+impl<'a> Lz4FrameReader<'a> {
+    fn new(src: &'a [u8], max_bytes: usize) -> Result<Self> {
+        if src.len() < 7 || src[..4] != [0x04, 0x22, 0x4D, 0x18] {
+            return Err(DbError::Codec("invalid Kafka LZ4 frame magic".into()));
+        }
+        let flg = src[4];
+        let version = (flg >> 6) & 0x03;
+        if version != 1 {
+            return Err(DbError::Codec(format!("unsupported LZ4 frame version {version}")));
+        }
+        let b_indep = (flg & 0x20) != 0;
+        let has_block_checksum = (flg & 0x10) != 0;
+        let has_content_size = (flg & 0x08) != 0;
+        let has_content_checksum = (flg & 0x04) != 0;
+        let has_dict_id = (flg & 0x01) != 0;
+        let mut pos = 6usize;
+        if has_content_size {
+            if pos + 8 > src.len() {
+                return Err(DbError::Codec("truncated LZ4 frame content size".into()));
+            }
+            let csize = u64::from_le_bytes(src[pos..pos + 8].try_into().unwrap());
+            if csize > max_bytes as u64 {
+                return Err(DbError::PayloadTooLarge(
+                    "Kafka LZ4 frame declared content size exceeds MAX_KAFKA_DECOMPRESSED_FETCH_BYTES"
+                        .into(),
+                ));
+            }
+            pos += 8;
+        }
+        if has_dict_id {
+            if pos + 4 > src.len() {
+                return Err(DbError::Codec("truncated LZ4 frame dict id".into()));
+            }
+            pos += 4;
+        }
+        if pos >= src.len() {
+            return Err(DbError::Codec("truncated LZ4 frame header checksum".into()));
+        }
+        pos += 1; // HC byte
+        Ok(Self {
+            src,
+            pos,
+            b_indep,
+            has_block_checksum,
+            has_content_checksum,
+            buf: Vec::new(),
+            read_pos: 0,
+            max_bytes,
+            emitted: 0,
+            done: false,
+            exceeded: false,
+        })
+    }
+
+    fn load_next_block(&mut self) -> io::Result<bool> {
+        if self.done {
+            return Ok(false);
+        }
+        if self.pos + 4 > self.src.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "truncated LZ4 frame block header",
+            ));
+        }
+        let raw_blk_size = u32::from_le_bytes(self.src[self.pos..self.pos + 4].try_into().unwrap());
+        self.pos += 4;
+        if raw_blk_size == 0 {
+            if self.has_content_checksum && self.pos + 4 > self.src.len() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "truncated LZ4 frame content checksum",
+                ));
+            }
+            self.done = true;
+            return Ok(false);
+        }
+        let uncompressed = (raw_blk_size & 0x8000_0000) != 0;
+        let blk_len = (raw_blk_size & 0x7fff_ffff) as usize;
+        if self.pos.checked_add(blk_len).is_none_or(|e| e > self.src.len()) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "truncated LZ4 frame block payload",
+            ));
+        }
+        let blk = &self.src[self.pos..self.pos + blk_len];
+        self.pos += blk_len;
+        if self.has_block_checksum {
+            if self.pos + 4 > self.src.len() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "truncated LZ4 frame block checksum",
+                ));
+            }
+            self.pos += 4;
+        }
+        if self.b_indep {
+            self.buf.clear();
+        } else {
+            let keep_drop = self.buf.len().saturating_sub(65_535);
+            if keep_drop > 0 {
+                self.buf.drain(..keep_drop);
+            }
+        }
+        let prefix_len = self.buf.len();
+        let rem = self.max_bytes.saturating_sub(self.emitted);
+        if uncompressed {
+            if blk.len() > rem {
+                self.exceeded = true;
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "Kafka LZ4 batch exceeded MAX_KAFKA_DECOMPRESSED_FETCH_BYTES",
+                ));
+            }
+            self.buf.extend_from_slice(blk);
+        } else {
+            let cap = prefix_len.saturating_add(rem);
+            match decompress_lz4_raw_block(blk, &mut self.buf, cap) {
+                Ok(()) => {}
+                Err(DbError::PayloadTooLarge(m)) => {
+                    self.exceeded = true;
+                    return Err(io::Error::new(io::ErrorKind::InvalidData, m));
+                }
+                Err(e) => return Err(io::Error::new(io::ErrorKind::InvalidData, e.to_string())),
+            }
+        }
+        let produced = self.buf.len() - prefix_len;
+        self.emitted = self.emitted.saturating_add(produced);
+        self.read_pos = prefix_len;
+        Ok(true)
+    }
+}
+
+impl Read for Lz4FrameReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        while self.read_pos >= self.buf.len() {
+            if !self.load_next_block()? {
+                return Ok(0);
+            }
+        }
+        let avail = &self.buf[self.read_pos..];
+        let n = avail.len().min(buf.len());
+        buf[..n].copy_from_slice(&avail[..n]);
+        self.read_pos += n;
+        Ok(n)
+    }
+}
+
+enum KafkaBatchStream<'a> {
+    Raw(io::Cursor<&'a [u8]>),
+    Gzip(Box<flate2::read::GzDecoder<&'a [u8]>>),
+    SnappyXerial(XerialSnappyReader<'a>),
+    SnappyRaw(io::Cursor<Vec<u8>>),
+    Lz4(Lz4FrameReader<'a>),
+    Zstd(zstd::stream::read::Decoder<'static, io::BufReader<&'a [u8]>>),
+}
+
+impl KafkaBatchStream<'_> {
+    fn is_exceeded(&self) -> bool {
+        match self {
+            Self::Lz4(r) => r.exceeded,
+            Self::SnappyXerial(r) => r.exceeded,
+            _ => false,
+        }
+    }
+}
+
+impl Read for KafkaBatchStream<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Self::Raw(r) => r.read(buf),
+            Self::Gzip(r) => r.read(buf),
+            Self::SnappyXerial(r) => r.read(buf),
+            Self::SnappyRaw(r) => r.read(buf),
+            Self::Lz4(r) => r.read(buf),
+            Self::Zstd(r) => r.read(buf),
+        }
+    }
+}
+
+struct BoundedCountingReader<'a, 'b> {
+    inner: KafkaBatchStream<'a>,
+    decompressed_work: &'b mut usize,
+    limit: usize,
+    exceeded: bool,
+    is_compressed: bool,
+}
+
+impl BoundedCountingReader<'_, '_> {
+    fn is_exceeded(&self) -> bool {
+        self.exceeded || self.inner.is_exceeded()
+    }
+}
+
+impl Read for BoundedCountingReader<'_, '_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if !self.is_compressed {
+            return self.inner.read(buf);
+        }
+        let rem = self.limit.saturating_sub(*self.decompressed_work);
+        if rem == 0 {
+            let mut probe = [0u8; 1];
+            let n = self.inner.read(&mut probe)?;
+            if n == 0 {
+                return Ok(0);
+            }
+            self.exceeded = true;
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Kafka batch decompression exceeded MAX_KAFKA_DECOMPRESSED_FETCH_BYTES",
+            ));
+        }
+        let max_read = buf.len().min(rem);
+        let n = self.inner.read(&mut buf[..max_read])?;
+        *self.decompressed_work = self.decompressed_work.saturating_add(n);
+        Ok(n)
+    }
+}
+
+#[inline]
+fn read_byte_tracked(r: &mut BoundedCountingReader<'_, '_>) -> Result<u8> {
+    let mut b = [0u8; 1];
+    match r.read_exact(&mut b) {
+        Ok(()) => Ok(b[0]),
+        Err(e) if r.is_exceeded() => Err(DbError::PayloadTooLarge(e.to_string())),
+        Err(e) => Err(DbError::Codec(format!("unexpected EOF reading Kafka stream: {e}"))),
+    }
+}
+
+fn read_varint_i32_tracked(
+    r: &mut BoundedCountingReader<'_, '_>,
+    bytes_read: &mut usize,
+) -> Result<i32> {
+    let mut u: u32 = 0;
+    let mut shift: u32 = 0;
+    loop {
+        let b = read_byte_tracked(r)?;
+        *bytes_read += 1;
+        if shift >= 32 || (shift == 28 && (b & 0x7F) > 0x0F) {
+            return Err(DbError::Codec("Kafka varint i32 overflow".into()));
+        }
+        u |= ((b & 0x7F) as u32) << shift;
+        if (b & 0x80) == 0 {
+            return Ok(((u >> 1) as i32) ^ (-((u & 1) as i32)));
+        }
+        shift += 7;
+    }
+}
+
+fn read_varlong_i64_tracked(
+    r: &mut BoundedCountingReader<'_, '_>,
+    bytes_read: &mut usize,
+) -> Result<i64> {
+    let mut u: u64 = 0;
+    let mut shift: u32 = 0;
+    loop {
+        let b = read_byte_tracked(r)?;
+        *bytes_read += 1;
+        if shift >= 64 || (shift == 63 && (b & 0x7F) > 1) {
+            return Err(DbError::Codec("Kafka varlong i64 overflow".into()));
+        }
+        u |= ((b & 0x7F) as u64) << shift;
+        if (b & 0x80) == 0 {
+            return Ok(((u >> 1) as i64) ^ (-((u & 1) as i64)));
+        }
+        shift += 7;
+    }
+}
+
+fn skip_exact_bytes(r: &mut impl Read, mut remaining: usize) -> io::Result<()> {
+    let mut scratch = [0u8; 8192];
+    while remaining > 0 {
+        let chunk = remaining.min(scratch.len());
+        let n = r.read(&mut scratch[..chunk])?;
+        if n == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "unexpected EOF skipping Kafka record body",
+            ));
+        }
+        remaining -= n;
+    }
+    Ok(())
+}
+
+/// Returns `Ok(true)` when decoding may continue with the next batch.
+fn decode_record_batch_v2_resumable(
+    base_offset: i64,
+    entry: &[u8],
+    budget: &mut ResumableDecodeBudget,
+) -> Result<bool> {
+    if entry.len() < 61 {
+        return Err(DbError::Corruption(format!(
+            "Kafka RecordBatch v2 shorter than 61B header ({}B)",
+            entry.len()
+        )));
+    }
+    let stored_crc = u32::from_be_bytes(entry[17..21].try_into().unwrap());
+    let crc_region = &entry[21..];
+    let actual_crc = crc32c(crc_region);
+    if actual_crc != stored_crc {
+        return Err(DbError::Corruption(format!(
+            "Kafka RecordBatch v2 CRC32C mismatch: expected {stored_crc:#010x}, got {actual_crc:#010x}"
+        )));
+    }
+    let mut r = KafkaWireReader::new(crc_region);
+    let attributes = r.read_i16()?;
+    let last_offset_delta = r.read_i32()?;
+    let base_timestamp = r.read_i64()?;
+    let _max_timestamp = r.read_i64()?;
+    let _producer_id = r.read_i64()?;
+    let _producer_epoch = r.read_i16()?;
+    let _base_sequence = r.read_i32()?;
+    let records_count = r.read_i32()?;
+    if records_count < 0 {
+        return Err(DbError::Corruption(format!(
+            "invalid Kafka RecordBatch v2 recordsCount {records_count}"
+        )));
+    }
+    // Control batches (commit/abort markers, bit 5) contain no user data. A batch whose last
+    // offset is below the resume point was fully consumed earlier: skip it without decompressing.
+    if (attributes & 0x0020) != 0 {
+        return Ok(true);
+    }
+    if base_offset.saturating_add(i64::from(last_offset_delta.max(0))) < budget.min_offset {
+        budget.skipped_below_min = budget.skipped_below_min.saturating_add(records_count as usize);
+        return Ok(true);
+    }
+    let raw_records = &crc_region[r.pos()..];
+    let codec = attributes & 0x0007;
+    let rem_work = MAX_KAFKA_DECOMPRESSED_FETCH_BYTES.saturating_sub(budget.decompressed_work);
+    if codec != 0 && rem_work == 0 {
+        if budget.out.is_empty() {
+            return Err(DbError::PayloadTooLarge(
+                "Kafka fetch exceeded MAX_KAFKA_DECOMPRESSED_FETCH_BYTES before any record".into(),
+            ));
+        }
+        return Ok(false);
+    }
+    const XERIAL_MAGIC: [u8; 8] = [0x82, b'S', b'N', b'A', b'P', b'P', b'Y', 0x00];
+    let stream = match codec {
+        0 => KafkaBatchStream::Raw(io::Cursor::new(raw_records)),
+        1 => KafkaBatchStream::Gzip(Box::new(flate2::read::GzDecoder::new(raw_records))),
+        2 if raw_records.len() >= 16 && raw_records[..8] == XERIAL_MAGIC => {
+            KafkaBatchStream::SnappyXerial(XerialSnappyReader::new(raw_records, rem_work))
+        }
+        2 => match decompress_kafka_snappy(raw_records, rem_work) {
+            Ok(buf) => KafkaBatchStream::SnappyRaw(io::Cursor::new(buf)),
+            Err(DbError::PayloadTooLarge(_)) if !budget.out.is_empty() => return Ok(false),
+            Err(e) => return Err(e),
+        },
+        3 => match Lz4FrameReader::new(raw_records, rem_work) {
+            Ok(lz4) => KafkaBatchStream::Lz4(lz4),
+            Err(DbError::PayloadTooLarge(_)) if !budget.out.is_empty() => return Ok(false),
+            Err(e) => return Err(e),
+        },
+        4 => {
+            let dec = zstd::stream::read::Decoder::new(raw_records)
+                .map_err(|e| DbError::Codec(format!("Kafka Zstd init failed: {e}")))?;
+            KafkaBatchStream::Zstd(dec)
+        }
+        other => {
+            return Err(DbError::Codec(format!(
+                "unsupported Kafka RecordBatch v2 compression codec {other}"
+            )));
+        }
+    };
+    let mut reader = BoundedCountingReader {
+        inner: stream,
+        decompressed_work: &mut budget.decompressed_work,
+        limit: MAX_KAFKA_DECOMPRESSED_FETCH_BYTES,
+        exceeded: false,
+        is_compressed: codec != 0,
+    };
+
+    if records_count == 0 && codec != 0 {
+        // Drain compressed zero-record batch so bomb caps still apply.
+        let mut scratch = [0u8; 8192];
+        loop {
+            match reader.read(&mut scratch) {
+                Ok(0) => break,
+                Ok(_) => {}
+                Err(e) if reader.is_exceeded() => {
+                    if !budget.out.is_empty() {
+                        return Ok(false);
+                    }
+                    return Err(DbError::PayloadTooLarge(e.to_string()));
+                }
+                Err(e) => {
+                    return Err(DbError::Codec(format!(
+                        "Kafka compressed empty batch decode failed: {e}"
+                    )));
+                }
+            }
+        }
+        return Ok(true);
+    }
+
+    budget.out.reserve((records_count as usize).min(4096));
+    for _ in 0..records_count {
+        let mut _len_bytes = 0usize;
+        let rec_len = match read_varint_i32_tracked(&mut reader, &mut _len_bytes) {
+            Ok(v) => v,
+            Err(DbError::PayloadTooLarge(_)) if !budget.out.is_empty() => return Ok(false),
+            Err(e) => return Err(e),
+        };
+        if rec_len <= 0 {
+            return Err(DbError::Corruption(format!(
+                "corrupt Kafka v2 record length {rec_len}"
+            )));
+        }
+        let rec_len_u = rec_len as usize;
+        let mut hdr_bytes = 0usize;
+        let _rec_attrs = match read_byte_tracked(&mut reader) {
+            Ok(v) => {
+                hdr_bytes += 1;
+                v
+            }
+            Err(DbError::PayloadTooLarge(_)) if !budget.out.is_empty() => return Ok(false),
+            Err(e) => return Err(e),
+        };
+        let ts_delta = match read_varlong_i64_tracked(&mut reader, &mut hdr_bytes) {
+            Ok(v) => v,
+            Err(DbError::PayloadTooLarge(_)) if !budget.out.is_empty() => return Ok(false),
+            Err(e) => return Err(e),
+        };
+        let offset_delta = match read_varint_i32_tracked(&mut reader, &mut hdr_bytes) {
+            Ok(v) => v,
+            Err(DbError::PayloadTooLarge(_)) if !budget.out.is_empty() => return Ok(false),
+            Err(e) => return Err(e),
+        };
+        if hdr_bytes > rec_len_u {
+            return Err(DbError::Corruption(format!(
+                "corrupt Kafka v2 record length {rec_len}: header exceeds body ({hdr_bytes} > {rec_len_u})"
+            )));
+        }
+        let rem_body = rec_len_u - hdr_bytes;
+        let offset = base_offset.saturating_add(i64::from(offset_delta));
+        if offset < budget.min_offset {
+            if let Err(e) = skip_exact_bytes(&mut reader, rem_body) {
+                if reader.is_exceeded() {
+                    if !budget.out.is_empty() {
+                        return Ok(false);
+                    }
+                    return Err(DbError::PayloadTooLarge(e.to_string()));
+                }
+                return Err(DbError::Corruption(format!(
+                    "truncated Kafka v2 record body while skipping: {e}"
+                )));
+            }
+            budget.skipped_below_min += 1;
+            continue;
+        }
+        let fits = budget.out.len() < MAX_KAFKA_RECORDS_PER_BATCH
+            && budget.emitted_bytes.saturating_add(rec_len_u) <= MAX_KAFKA_FRAME_BYTES;
+        if !fits {
+            if budget.out.is_empty() {
+                return Err(DbError::PayloadTooLarge(format!(
+                    "single Kafka record ({rec_len_u} bytes) exceeds MAX_KAFKA_FRAME_BYTES"
+                )));
+            }
+            return Ok(false);
+        }
+        budget.emitted_bytes = budget.emitted_bytes.saturating_add(rec_len_u);
+        let mut body_tail = vec![0u8; rem_body];
+        if rem_body > 0
+            && let Err(e) = reader.read_exact(&mut body_tail)
+        {
+            if reader.is_exceeded() {
+                if !budget.out.is_empty() {
+                    return Ok(false);
+                }
+                return Err(DbError::PayloadTooLarge(e.to_string()));
+            }
+            return Err(DbError::Corruption(format!(
+                "truncated Kafka v2 record body: {e}"
+            )));
+        }
+        let mut r_rec = KafkaWireReader::new(&body_tail);
+        let key_len = r_rec.read_varint_i32()?;
+        let key = if key_len < 0 {
+            None
+        } else {
+            let kl = key_len as usize;
+            if kl > r_rec.remaining() {
+                return Err(DbError::Corruption("Kafka v2 record key out of bounds".into()));
+            }
+            Some(r_rec.take(kl)?.to_vec())
+        };
+        let val_len = r_rec.read_varint_i32()?;
+        let value = if val_len < 0 {
+            None
+        } else {
+            let vl = val_len as usize;
+            if vl > r_rec.remaining() {
+                return Err(DbError::Corruption("Kafka v2 record value out of bounds".into()));
+            }
+            Some(r_rec.take(vl)?.to_vec())
+        };
+        let headers_count = r_rec.read_varint_i32()?;
+        if headers_count < 0 || (headers_count as usize) > 1024 {
+            return Err(DbError::Corruption(format!(
+                "invalid Kafka v2 record headersCount {headers_count}"
+            )));
+        }
+        let hc = headers_count as usize;
+        let mut headers = Vec::with_capacity(hc.min(r_rec.remaining()));
+        for _ in 0..hc {
+            let hkl = r_rec.read_varint_i32()?;
+            if hkl < 0 || (hkl as usize) > r_rec.remaining() {
+                return Err(DbError::Corruption("Kafka v2 header key out of bounds".into()));
+            }
+            let hk_bytes = r_rec.take(hkl as usize)?;
+            let hkey = std::str::from_utf8(hk_bytes)
+                .map_err(|e| DbError::Codec(format!("invalid UTF-8 Kafka header key: {e}")))?
+                .to_string();
+            let hvl = r_rec.read_varint_i32()?;
+            let hval = if hvl < 0 {
+                None
+            } else {
+                if (hvl as usize) > r_rec.remaining() {
+                    return Err(DbError::Corruption("Kafka v2 header value out of bounds".into()));
+                }
+                Some(r_rec.take(hvl as usize)?.to_vec())
+            };
+            headers.push(KafkaRecordHeader {
+                key: hkey,
+                value: hval,
+            });
+        }
+        budget.out.push(KafkaRecord {
+            offset,
+            timestamp_ms: base_timestamp.saturating_add(ts_delta),
+            key,
+            value,
+            headers,
+        });
+    }
+    Ok(true)
+}
+
+/// Returns `Ok(true)` when decoding may continue with the next entry.
+fn decode_message_set_entry_resumable(
+    offset: i64,
+    magic: u8,
+    entry: &[u8],
+    budget: &mut ResumableDecodeBudget,
+) -> Result<bool> {
+    if offset < budget.min_offset {
+        budget.skipped_below_min += 1;
+        return Ok(true);
+    }
+    if !budget.admit(entry.len())? {
+        return Ok(false);
+    }
+    let (mut records, mut bytes) = (0usize, 0usize);
+    decode_message_set_v0_v1_entry(offset, magic, entry, &mut budget.out, &mut records, &mut bytes)?;
+    Ok(true)
+}
+
 fn decode_record_batch_v2_entry(
     base_offset: i64,
     entry: &[u8],
@@ -1210,12 +1987,41 @@ fn decompress_lz4_raw_block(blk: &[u8], out: &mut Vec<u8>, max_bytes: usize) -> 
     Ok(())
 }
 
+/// Registration & stream-incarnation identity bound into deterministic span/trace IDs for
+/// id-less stream messages.
+///
+/// - Retries within one registration (same generation, stream epoch, and target) produce
+///   identical IDs, so at-least-once redelivery stays idempotent.
+/// - `DELETE` + re-registration of the same `source_id`, a target change on re-POST, or a
+///   detected NATS JetStream stream delete/recreate produces a new scope so new messages never
+///   collide with rows written for an earlier registration or stream incarnation.
+/// - Kafka sources currently fix `stream_epoch` to `0` and do not automatically detect topic
+///   delete/recreate; re-POST a target change or `DELETE` + re-POST to advance `registration_gen`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct StreamIdScope<'a> {
+    pub registration_gen: u64,
+    pub stream_epoch: u64,
+    pub target: &'a str,
+}
+
+fn push_stream_id_scope(buf: &mut Vec<u8>, scope: Option<StreamIdScope<'_>>) {
+    // Legacy sources loaded from pre-generation catalogs keep their original IDs until
+    // re-registered or recreated.
+    let Some(scope) = scope else { return };
+    buf.extend_from_slice(b"\0reg\0");
+    buf.extend_from_slice(&scope.registration_gen.to_le_bytes());
+    buf.extend_from_slice(&scope.stream_epoch.to_le_bytes());
+    buf.extend_from_slice(&(scope.target.len() as u64).to_le_bytes());
+    buf.extend_from_slice(scope.target.as_bytes());
+}
+
 fn derive_deterministic_stream_span_id(
     domain: &[u8],
     source_id: &str,
     partition: i32,
     seq_or_offset: u64,
     sub_idx: usize,
+    scope: Option<StreamIdScope<'_>>,
 ) -> crate::model::ids::SpanId {
     let mut buf = Vec::with_capacity(domain.len() + source_id.len() + 24);
     buf.extend_from_slice(domain);
@@ -1225,6 +2031,7 @@ fn derive_deterministic_stream_span_id(
     buf.extend_from_slice(&partition.to_le_bytes());
     buf.extend_from_slice(&seq_or_offset.to_le_bytes());
     buf.extend_from_slice(&(sub_idx as u64).to_le_bytes());
+    push_stream_id_scope(&mut buf, scope);
     let digest = crate::crypto::blake3::hash(&buf);
     let mut id_bytes = [0u8; 8];
     id_bytes.copy_from_slice(&digest[..8]);
@@ -1240,6 +2047,7 @@ fn derive_deterministic_stream_trace_id(
     partition: i32,
     seq_or_offset: u64,
     sub_idx: usize,
+    scope: Option<StreamIdScope<'_>>,
 ) -> crate::model::ids::TraceId {
     let mut buf = Vec::with_capacity(domain.len() + source_id.len() + 24);
     buf.extend_from_slice(domain);
@@ -1249,6 +2057,7 @@ fn derive_deterministic_stream_trace_id(
     buf.extend_from_slice(&partition.to_le_bytes());
     buf.extend_from_slice(&seq_or_offset.to_le_bytes());
     buf.extend_from_slice(&(sub_idx as u64).to_le_bytes());
+    push_stream_id_scope(&mut buf, scope);
     let digest = crate::crypto::blake3::hash(&buf);
     let mut id_bytes = [0u8; 16];
     id_bytes.copy_from_slice(&digest[..16]);
@@ -1430,7 +2239,11 @@ pub struct KafkaFetchResponse {
     pub error_code: i16,
     pub high_watermark: i64,
     pub last_stable_offset: i64,
+    /// Records at or after the requested `fetch_offset`, bounded per fetch (see
+    /// [`decode_record_batches_from`]); fetch again from the next offset for the rest.
     pub records: Vec<KafkaRecord>,
+    /// Records the broker re-sent from before `fetch_offset` (start of a batch), skipped.
+    pub records_below_fetch_offset: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1791,9 +2604,13 @@ impl KafkaWireClient {
                             req.topic, req.partition
                         )));
                     }
-                    let records = match record_bytes {
-                        Some(ref raw) if !raw.is_empty() => decode_record_batches(raw)?,
-                        _ => Vec::new(),
+                    // Resume inside the fetched batches and never stall on large compressed
+                    // fetches: see `decode_record_batches_from`.
+                    let (records, records_below_fetch_offset) = match record_bytes {
+                        Some(ref raw) if !raw.is_empty() => {
+                            decode_record_batches_resumable(raw, req.fetch_offset)?
+                        }
+                        _ => (Vec::new(), 0),
                     };
                     return Ok(KafkaFetchResponse {
                         throttle_time_ms,
@@ -1803,6 +2620,7 @@ impl KafkaWireClient {
                         high_watermark,
                         last_stable_offset,
                         records,
+                        records_below_fetch_offset,
                     });
                 }
             }
@@ -2104,6 +2922,16 @@ pub struct JetStreamPubAck {
     pub duplicate: bool,
 }
 
+/// Subset of NATS JetStream `$JS.API.STREAM.INFO.<stream>` metadata used to detect
+/// stream deletion and recreation under the same stream name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JetStreamStreamInfo {
+    pub created: Option<String>,
+    pub created_ns: Option<u64>,
+    pub first_seq: u64,
+    pub last_seq: u64,
+}
+
 /// Parsed JetStream acknowledgement metadata from `$JS.ACK.<stream>.<consumer>...` reply subject.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct JetStreamMsgMeta {
@@ -2152,6 +2980,14 @@ impl NatsMessage {
             }
         }
         None
+    }
+
+    /// Broker store timestamp (Unix nanos) from the `$JS.ACK...` reply subject, if present.
+    pub fn jetstream_timestamp_ns(&self) -> Option<u64> {
+        let rest = self.reply_to.as_deref()?.strip_prefix("$JS.ACK.")?;
+        let parts: Vec<&str> = rest.split('.').collect();
+        let offset = if parts.len() >= 9 { 2 } else { 0 };
+        parts.get(offset + 5)?.parse::<u64>().ok().filter(|&ts| ts > 0)
     }
 }
 
@@ -2975,6 +3811,160 @@ impl NatsJetStreamClient {
     pub fn nak_reply(&mut self, reply_to: &str) -> Result<()> {
         self.publish(reply_to, None, b"-NAK")
     }
+
+    /// Best-effort `$JS.API.STREAM.INFO.<stream>` probe with a bounded timeout.
+    ///
+    /// Returns `Ok(None)` cleanly if the server does not respond within `probe_timeout`,
+    /// returns a 4xx/503 status (e.g., JetStream API disabled or stream absent), or returns
+    /// an unrecognized payload.
+    pub fn jetstream_stream_info_optional(
+        &mut self,
+        stream: &str,
+        probe_timeout: Duration,
+    ) -> Result<Option<JetStreamStreamInfo>> {
+        validate_jetstream_ident("stream", stream)?;
+        let inbox = Self::next_inbox();
+        let sid = self.subscribe(&inbox, None)?;
+        let req_subject = format!("$JS.API.STREAM.INFO.{stream}");
+        self.publish(&req_subject, Some(&inbox), b"{}")?;
+
+        let deadline = Instant::now() + self.timeout.min(probe_timeout);
+        let mut non_matching = 0usize;
+        while Instant::now() < deadline {
+            match self.next_message_with_deadline(deadline)? {
+                None => break,
+                Some(msg) => {
+                    if msg.sid != sid {
+                        non_matching += 1;
+                        if non_matching > MAX_NATS_NON_DATA_FRAMES {
+                            break;
+                        }
+                        continue;
+                    }
+                    let _ = self.unsubscribe(&sid, None);
+                    if msg.status_code.is_some_and(|c| c >= 400) || msg.payload.is_empty() {
+                        return Ok(None);
+                    }
+                    let Ok(text) = std::str::from_utf8(&msg.payload) else {
+                        return Ok(None);
+                    };
+                    let Ok(val) = json::parse(text) else {
+                        return Ok(None);
+                    };
+                    if val.get("error").is_some() {
+                        return Ok(None);
+                    }
+                    let created = val
+                        .get("created")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.to_string());
+                    let state = val.get("state");
+                    if created.is_none() && state.is_none() {
+                        return Ok(None);
+                    }
+                    let created_ns = created.as_deref().and_then(parse_rfc3339_nanos);
+                    let first_seq = state
+                        .and_then(|s| s.get("first_seq"))
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0);
+                    let last_seq = state
+                        .and_then(|s| s.get("last_seq"))
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0);
+                    return Ok(Some(JetStreamStreamInfo {
+                        created,
+                        created_ns,
+                        first_seq,
+                        last_seq,
+                    }));
+                }
+            }
+        }
+        let _ = self.unsubscribe(&sid, None);
+        Ok(None)
+    }
+}
+
+/// Parse an RFC3339 / RFC3339Nano timestamp (as emitted by NATS JetStream `created`) into
+/// Unix nanoseconds.
+fn parse_rfc3339_nanos(ts: &str) -> Option<u64> {
+    let s = ts.trim();
+    let (date_part, rest) = s.split_once('T').or_else(|| s.split_once('t'))?;
+    let (time_part, tz_offset_secs): (&str, i64) =
+        if let Some(t) = rest.strip_suffix('Z').or_else(|| rest.strip_suffix('z')) {
+            (t, 0)
+        } else {
+            let tz_idx = rest.rfind(['+', '-'])?;
+            if tz_idx < 8 {
+                return None;
+            }
+            let sign: i64 = if rest.as_bytes()[tz_idx] == b'+' { 1 } else { -1 };
+            let (oh_str, om_str) = rest[tz_idx + 1..].split_once(':')?;
+            let oh: i64 = oh_str.parse().ok()?;
+            let om: i64 = om_str.parse().ok()?;
+            if !(0..=23).contains(&oh) || !(0..=59).contains(&om) {
+                return None;
+            }
+            (&rest[..tz_idx], sign * (oh * 3600 + om * 60))
+        };
+    let mut dp = date_part.split('-');
+    let year: i64 = dp.next()?.parse().ok()?;
+    let mon: i64 = dp.next()?.parse().ok()?;
+    let day: i64 = dp.next()?.parse().ok()?;
+    if dp.next().is_some() {
+        return None;
+    }
+    let (hms_part, frac_opt) = match time_part.split_once('.') {
+        Some((hms, frac)) => (hms, Some(frac)),
+        None => (time_part, None),
+    };
+    let mut tp = hms_part.split(':');
+    let hour: i64 = tp.next()?.parse().ok()?;
+    let min: i64 = tp.next()?.parse().ok()?;
+    let sec: i64 = tp.next()?.parse().ok()?;
+    if tp.next().is_some()
+        || year < 1970
+        || !(1..=12).contains(&mon)
+        || !(1..=31).contains(&day)
+        || !(0..=23).contains(&hour)
+        || !(0..=59).contains(&min)
+        || !(0..=60).contains(&sec)
+    {
+        return None;
+    }
+    let nanos: u64 = match frac_opt {
+        None => 0,
+        Some(frac) => {
+            if frac.is_empty() || !frac.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            let mut n = 0u64;
+            let mut digits = 0usize;
+            for b in frac.bytes().take(9) {
+                n = n * 10 + u64::from(b - b'0');
+                digits += 1;
+            }
+            for _ in digits..9 {
+                n *= 10;
+            }
+            n
+        }
+    };
+    let y = year - if mon <= 2 { 1 } else { 0 };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = mon + if mon > 2 { -3 } else { 9 };
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    let total_secs = days
+        .checked_mul(86_400)?
+        .checked_add(hour * 3600 + min * 60 + sec)?
+        .checked_sub(tz_offset_secs)?;
+    u64::try_from(total_secs)
+        .ok()?
+        .checked_mul(1_000_000_000)?
+        .checked_add(nanos)
 }
 
 fn parse_nats_headers(raw: &[u8]) -> Result<(Option<u16>, BTreeMap<String, String>)> {
@@ -3219,11 +4209,37 @@ pub struct PartitionCheckpoint {
     pub last_skipped_offset: Option<u64>,
     pub last_skipped_ns: u64,
     pub last_decode_error: Option<String>,
+    /// Newest broker store timestamp (Unix nanos) among committed messages (NATS JetStream).
+    /// Within one stream, sequences grow with time, so an already-committed sequence arriving
+    /// with a newer timestamp means the stream was deleted and recreated.
+    pub last_source_ts_ns: u64,
+    /// Monotonic incarnation counter incremented whenever a stream delete/recreate is detected
+    /// under the same source registration, scoping deterministic IDs away from deleted streams.
+    pub stream_epoch: u64,
+    /// Last observed NATS JetStream stream creation timestamp (`STREAM.INFO.created`), if any.
+    pub stream_created: Option<String>,
+    /// Last observed NATS JetStream `STREAM.INFO.state.first_seq`, if known and non-zero.
+    pub stream_first_seq: Option<u64>,
 }
 
 const MAX_OUT_OF_ORDER_SEEN: usize = 65_536;
 
 impl PartitionCheckpoint {
+    /// Highest committed sequence/offset recorded in this checkpoint (accounting for out-of-order
+    /// sequences above `next_offset`).
+    pub fn highest_committed_seq(&self) -> u64 {
+        let contig = self.next_offset.saturating_sub(1);
+        self.out_of_order_seen
+            .last()
+            .copied()
+            .map_or(contig, |hi| hi.max(contig))
+    }
+
+    /// Returns `true` iff `seq` has not yet been committed under this checkpoint.
+    pub fn should_process_seq(&self, seq: u64) -> bool {
+        seq >= self.next_offset && !self.out_of_order_seen.contains(&seq)
+    }
+
     pub fn to_json(&self) -> JsonValue {
         let mut m = BTreeMap::new();
         m.insert("next_offset".into(), JsonValue::Int(self.next_offset as i64));
@@ -3243,6 +4259,20 @@ impl PartitionCheckpoint {
         }
         if let Some(error) = &self.last_decode_error {
             m.insert("last_decode_error".into(), JsonValue::String(error.clone()));
+        }
+        if self.last_source_ts_ns > 0 {
+            m.insert("last_source_ts_ns".into(), JsonValue::Int(self.last_source_ts_ns as i64));
+        }
+        if self.stream_epoch > 0 {
+            m.insert("stream_epoch".into(), JsonValue::Int(self.stream_epoch as i64));
+        }
+        if let Some(ref created) = self.stream_created {
+            m.insert("stream_created".into(), JsonValue::String(created.clone()));
+        }
+        if let Some(first_seq) = self.stream_first_seq
+            && first_seq > 0
+        {
+            m.insert("stream_first_seq".into(), JsonValue::Int(first_seq as i64));
         }
         if !self.out_of_order_seen.is_empty() {
             m.insert(
@@ -3295,6 +4325,13 @@ impl PartitionCheckpoint {
             last_skipped_offset: v.get("last_skipped_offset").and_then(JsonValue::as_u64),
             last_skipped_ns: v.get("last_skipped_ns").and_then(JsonValue::as_u64).unwrap_or(0),
             last_decode_error: v.get("last_decode_error").and_then(JsonValue::as_str).map(str::to_owned),
+            last_source_ts_ns: v.get("last_source_ts_ns").and_then(JsonValue::as_u64).unwrap_or(0),
+            stream_epoch: v.get("stream_epoch").and_then(JsonValue::as_u64).unwrap_or(0),
+            stream_created: v.get("stream_created").and_then(JsonValue::as_str).map(str::to_owned),
+            stream_first_seq: v
+                .get("stream_first_seq")
+                .and_then(JsonValue::as_u64)
+                .filter(|&s| s > 0),
         })
     }
 }
@@ -3352,6 +4389,10 @@ impl OffsetCheckpointStore {
                 last_skipped_offset: None,
                 last_skipped_ns: 0,
                 last_decode_error: None,
+                last_source_ts_ns: 0,
+                stream_epoch: 0,
+                stream_created: None,
+                stream_first_seq: None,
             });
         if candidate_next > entry.next_offset {
             entry.next_offset = candidate_next;
@@ -3380,6 +4421,32 @@ impl OffsetCheckpointStore {
         records_delta: u64,
         last_timestamp_ns: u64,
     ) -> u64 {
+        self.commit_sequence_with_metadata(
+            source_id,
+            partition,
+            seq,
+            initial_base,
+            records_delta,
+            last_timestamp_ns,
+            0,
+            None,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn commit_sequence_with_metadata(
+        &mut self,
+        source_id: &str,
+        partition: i32,
+        seq: u64,
+        initial_base: u64,
+        records_delta: u64,
+        last_timestamp_ns: u64,
+        source_ts_ns: u64,
+        stream_created: Option<&str>,
+        stream_first_seq: Option<u64>,
+    ) -> u64 {
         let now = now_unix_nanos();
         let entry = self
             .checkpoints
@@ -3394,6 +4461,10 @@ impl OffsetCheckpointStore {
                 last_skipped_offset: None,
                 last_skipped_ns: 0,
                 last_decode_error: None,
+                last_source_ts_ns: 0,
+                stream_epoch: 0,
+                stream_created: None,
+                stream_first_seq: None,
             });
         if seq == entry.next_offset {
             entry.next_offset = entry.next_offset.saturating_add(1);
@@ -3414,9 +4485,96 @@ impl OffsetCheckpointStore {
         if last_timestamp_ns > entry.last_timestamp_ns {
             entry.last_timestamp_ns = last_timestamp_ns;
         }
+        if source_ts_ns > entry.last_source_ts_ns {
+            entry.last_source_ts_ns = source_ts_ns;
+        }
+        if let Some(created) = stream_created {
+            entry.stream_created = Some(created.to_string());
+        }
+        if let Some(first_seq) = stream_first_seq.filter(|&s| s > 0) {
+            entry.stream_first_seq = Some(first_seq);
+        }
         entry.records_consumed = entry.records_consumed.saturating_add(records_delta);
         entry.updated_ns = now;
         entry.next_offset
+    }
+
+    /// Pin observed NATS JetStream `STREAM.INFO` metadata onto an existing checkpoint without
+    /// advancing `next_offset` or `records_consumed`.
+    pub(crate) fn pin_stream_metadata(
+        &mut self,
+        source_id: &str,
+        partition: i32,
+        stream_created: Option<&str>,
+        stream_first_seq: Option<u64>,
+    ) -> bool {
+        let Some(entry) = self.checkpoints.get_mut(&(source_id.to_string(), partition)) else {
+            return false;
+        };
+        let mut changed = false;
+        if let Some(created) = stream_created
+            && entry.stream_created.as_deref() != Some(created)
+        {
+            entry.stream_created = Some(created.to_string());
+            changed = true;
+        }
+        if let Some(first_seq) = stream_first_seq.filter(|&s| s > 0)
+            && entry.stream_first_seq != Some(first_seq)
+        {
+            entry.stream_first_seq = Some(first_seq);
+            changed = true;
+        }
+        changed
+    }
+
+    /// Reset a NATS JetStream partition checkpoint after detecting stream delete & recreate
+    /// under the same stream name, advancing `stream_epoch` so new sequences `1..N` are
+    /// processed cleanly and never collide with deterministic IDs from the deleted stream.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn reset_for_recreated_stream(
+        &mut self,
+        source_id: &str,
+        partition: i32,
+        stream_created: Option<String>,
+    ) -> u64 {
+        self.reset_for_recreated_stream_with_meta(source_id, partition, stream_created, None, 0)
+    }
+
+    pub(crate) fn reset_for_recreated_stream_with_meta(
+        &mut self,
+        source_id: &str,
+        partition: i32,
+        stream_created: Option<String>,
+        stream_first_seq: Option<u64>,
+        min_prev_epoch: u64,
+    ) -> u64 {
+        let now = now_unix_nanos();
+        let entry = self
+            .checkpoints
+            .entry((source_id.to_string(), partition))
+            .or_insert_with(|| PartitionCheckpoint {
+                next_offset: 1,
+                last_timestamp_ns: 0,
+                records_consumed: 0,
+                updated_ns: now,
+                out_of_order_seen: BTreeSet::new(),
+                skipped_count: 0,
+                last_skipped_offset: None,
+                last_skipped_ns: 0,
+                last_decode_error: None,
+                last_source_ts_ns: 0,
+                stream_epoch: 0,
+                stream_created: None,
+                stream_first_seq: None,
+            });
+        entry.next_offset = 1;
+        entry.out_of_order_seen.clear();
+        entry.last_source_ts_ns = 0;
+        entry.stream_epoch = entry.stream_epoch.max(min_prev_epoch).saturating_add(1);
+        entry.stream_created = stream_created;
+        entry.stream_first_seq = stream_first_seq.filter(|&s| s > 0);
+        entry.updated_ns = now;
+        entry.stream_epoch
     }
 
     /// Explicitly set `next_offset` (e.g., reset or initial cursor seeding).
@@ -3435,6 +4593,10 @@ impl OffsetCheckpointStore {
                 last_skipped_offset: None,
                 last_skipped_ns: 0,
                 last_decode_error: None,
+                last_source_ts_ns: 0,
+                stream_epoch: 0,
+                stream_created: None,
+                stream_first_seq: None,
             });
         entry.next_offset = next_offset;
         entry.out_of_order_seen.retain(|&s| s >= next_offset);
@@ -3560,6 +4722,39 @@ pub enum StreamSourceKind {
 }
 
 impl StreamSourceKind {
+    /// Canonical target identity used to detect target changes on source re-registration
+    /// and to scope deterministic span/trace IDs for id-less stream messages.
+    ///
+    /// Deliberately excludes consumer identity (`consumer_group` for Kafka, `consumer` for
+    /// NATS JetStream) so re-POSTing a source that only changes consumer identity preserves its
+    /// checkpoint, registration generation, and deterministic ID scope instead of replaying.
+    pub fn target_key(&self) -> String {
+        match self {
+            Self::Kafka {
+                brokers,
+                topic,
+                ..
+            } => {
+                let mut sorted: Vec<&str> = brokers.iter().map(|b| b.trim()).collect();
+                sorted.sort_unstable();
+                sorted.dedup();
+                format!("kafka\0{}\0{topic}", sorted.join(","))
+            }
+            Self::NatsJetStream {
+                addr,
+                stream,
+                subject_filter,
+                ..
+            } => {
+                format!(
+                    "nats_jetstream\0{}\0{stream}\0{}",
+                    addr.trim(),
+                    subject_filter.as_deref().unwrap_or("")
+                )
+            }
+        }
+    }
+
     pub fn contains_secrets(&self) -> bool {
         match self {
             Self::Kafka { sasl_plain, .. } => sasl_plain.is_some(),
@@ -4007,20 +5202,274 @@ pub struct NatsPollBatch {
     pub highest_stream_seq: Option<u64>,
 }
 
+fn generations_sidecar_path(catalog_path: &Path) -> std::path::PathBuf {
+    let stem = catalog_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("stream_sources");
+    let file_name = if stem == "stream_sources" {
+        "stream_generations.tsof".to_string()
+    } else {
+        format!("{stem}.generations.tsof")
+    };
+    catalog_path.with_file_name(file_name)
+}
+
+#[derive(Debug, Clone, Default)]
+struct SidecarRegEntry {
+    registration_gen: u64,
+    created_ns: u64,
+    target_key: String,
+}
+
+#[derive(Debug, Clone, Default)]
+struct SidecarEpochEntry {
+    stream_epoch: u64,
+    stream_created: Option<String>,
+    stream_first_seq: Option<u64>,
+    next_offset: Option<u64>,
+    updated_ns: Option<u64>,
+    target_key: String,
+}
+
+/// Companion sealed file persisted alongside `stream_sources.tsof` so monotonic registration
+/// generations and per-partition stream epochs survive a rollback round trip to v1.12.0 (which
+/// ignores and drops unknown fields when rewriting `stream_sources.tsof`).
+#[derive(Debug, Clone, Default)]
+struct StreamGenerationsSidecar {
+    next_registration_gen: u64,
+    registrations: BTreeMap<String, SidecarRegEntry>,
+    stream_epochs: BTreeMap<(String, i32), SidecarEpochEntry>,
+}
+
+impl StreamGenerationsSidecar {
+    fn to_json(&self) -> JsonValue {
+        let mut root = BTreeMap::new();
+        root.insert(
+            "kind".into(),
+            JsonValue::String("stream_generations_v1".into()),
+        );
+        root.insert(
+            "next_registration_gen".into(),
+            JsonValue::Int(self.next_registration_gen as i64),
+        );
+        let mut regs = BTreeMap::new();
+        for (sid, entry) in &self.registrations {
+            let mut m = BTreeMap::new();
+            m.insert(
+                "registration_gen".into(),
+                JsonValue::Int(entry.registration_gen as i64),
+            );
+            m.insert("created_ns".into(), JsonValue::Int(entry.created_ns as i64));
+            m.insert("target_key".into(), JsonValue::String(entry.target_key.clone()));
+            regs.insert(sid.clone(), JsonValue::Object(m));
+        }
+        root.insert("registrations".into(), JsonValue::Object(regs));
+        let mut epochs = Vec::with_capacity(self.stream_epochs.len());
+        for ((sid, part), entry) in &self.stream_epochs {
+            let mut m = BTreeMap::new();
+            m.insert("source_id".into(), JsonValue::String(sid.clone()));
+            m.insert("partition".into(), JsonValue::Int(*part as i64));
+            m.insert(
+                "stream_epoch".into(),
+                JsonValue::Int(entry.stream_epoch as i64),
+            );
+            if let Some(ref created) = entry.stream_created {
+                m.insert("stream_created".into(), JsonValue::String(created.clone()));
+            }
+            if let Some(first_seq) = entry.stream_first_seq
+                && first_seq > 0
+            {
+                m.insert("stream_first_seq".into(), JsonValue::Int(first_seq as i64));
+            }
+            if let Some(next_offset) = entry.next_offset {
+                m.insert("next_offset".into(), JsonValue::Int(next_offset as i64));
+            }
+            if let Some(updated_ns) = entry.updated_ns {
+                m.insert("updated_ns".into(), JsonValue::Int(updated_ns as i64));
+            }
+            m.insert("target_key".into(), JsonValue::String(entry.target_key.clone()));
+            epochs.push(JsonValue::Object(m));
+        }
+        root.insert("stream_epochs".into(), JsonValue::Array(epochs));
+        JsonValue::Object(root)
+    }
+
+    fn from_json(v: &JsonValue) -> Result<Self> {
+        let mut registrations = BTreeMap::new();
+        let mut max_gen = 0u64;
+        if let Some(obj) = v.get("registrations").and_then(JsonValue::as_object) {
+            for (sid, entry) in obj {
+                if let Some(reg_gen) = entry.get("registration_gen").and_then(JsonValue::as_u64)
+                    && reg_gen > 0
+                {
+                    max_gen = max_gen.max(reg_gen);
+                    registrations.insert(
+                        sid.clone(),
+                        SidecarRegEntry {
+                            registration_gen: reg_gen,
+                            created_ns: entry
+                                .get("created_ns")
+                                .and_then(JsonValue::as_u64)
+                                .unwrap_or(0),
+                            target_key: entry
+                                .get("target_key")
+                                .and_then(JsonValue::as_str)
+                                .unwrap_or("")
+                                .to_string(),
+                        },
+                    );
+                }
+            }
+        }
+        let mut stream_epochs = BTreeMap::new();
+        if let Some(arr) = v.get("stream_epochs").and_then(JsonValue::as_array) {
+            for item in arr {
+                let Some(sid) = item.get("source_id").and_then(JsonValue::as_str) else {
+                    continue;
+                };
+                let Some(part) = item.get("partition").and_then(JsonValue::as_i64) else {
+                    continue;
+                };
+                stream_epochs.insert(
+                    (sid.to_string(), part as i32),
+                    SidecarEpochEntry {
+                        stream_epoch: item
+                            .get("stream_epoch")
+                            .and_then(JsonValue::as_u64)
+                            .unwrap_or(0),
+                        stream_created: item
+                            .get("stream_created")
+                            .and_then(JsonValue::as_str)
+                            .map(str::to_owned),
+                        stream_first_seq: item
+                            .get("stream_first_seq")
+                            .and_then(JsonValue::as_u64)
+                            .filter(|&s| s > 0),
+                        next_offset: item.get("next_offset").and_then(JsonValue::as_u64),
+                        updated_ns: item.get("updated_ns").and_then(JsonValue::as_u64),
+                        target_key: item
+                            .get("target_key")
+                            .and_then(JsonValue::as_str)
+                            .unwrap_or("")
+                            .to_string(),
+                    },
+                );
+            }
+        }
+        let next_registration_gen = v
+            .get("next_registration_gen")
+            .and_then(JsonValue::as_u64)
+            .unwrap_or(1)
+            .max(max_gen.saturating_add(1))
+            .max(1);
+        Ok(Self {
+            next_registration_gen,
+            registrations,
+            stream_epochs,
+        })
+    }
+
+    fn encode(&self, keyring: Option<&KeyRing>) -> Result<Vec<u8>> {
+        let raw = self.to_json().to_canonical_string().into_bytes();
+        crate::streaming::encode_sealed_envelope(
+            OFFSET_STORE_MAGIC,
+            GENERATIONS_STORE_AAD,
+            &raw,
+            keyring,
+            false,
+        )
+    }
+
+    fn load_from_path(path: &Path, keyring: Option<&KeyRing>) -> Result<Self> {
+        let raw = load_sealed_envelope(
+            path,
+            OFFSET_STORE_MAGIC,
+            GENERATIONS_STORE_AAD,
+            keyring,
+            MAX_STREAMING_STATE_FILE_BYTES,
+        )?;
+        let s = std::str::from_utf8(&raw).map_err(|e| {
+            DbError::Corruption(format!("invalid UTF-8 in stream generations sidecar: {e}"))
+        })?;
+        let val = json::parse(s)?;
+        Self::from_json(&val)
+    }
+}
+
 /// Catalog managing configured Kafka/NATS JetStream ingestion sources together with their
 /// durable KMS-encrypted [`OffsetCheckpointStore`].
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct StreamSourceCatalog {
     sources: BTreeMap<String, Arc<StreamSourceDef>>,
+    /// Persisted monotonic registration generation per active `source_id`.
+    /// Preserved across same-target updates (including consumer-only changes); incremented on
+    /// target changes and on `DELETE` + re-registration so id-less deterministic IDs never
+    /// collide with prior registrations under the same `source_id`.
+    registrations: BTreeMap<String, u64>,
+    next_registration_gen: u64,
+    /// Monotonic high-water mark for per-partition `stream_epoch` so recreated-stream epochs
+    /// are never reused even across checkpoint resets or rollback round trips to v1.12.0.
+    stream_epoch_hwm: BTreeMap<(String, i32), u64>,
     // Runtime failures belong to the exact registration and partition. Keep
     // them under the catalog lock, never under a second lock in reverse order.
     poll_errors: BTreeMap<(String, i32), String>,
     checkpoints: OffsetCheckpointStore,
 }
 
+impl Default for StreamSourceCatalog {
+    fn default() -> Self {
+        Self {
+            sources: BTreeMap::new(),
+            registrations: BTreeMap::new(),
+            next_registration_gen: 1,
+            stream_epoch_hwm: BTreeMap::new(),
+            poll_errors: BTreeMap::new(),
+            checkpoints: OffsetCheckpointStore::new(),
+        }
+    }
+}
+
 impl StreamSourceCatalog {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    fn allocate_registration_gen(&mut self) -> u64 {
+        let reg_gen = self.next_registration_gen.max(1);
+        self.next_registration_gen = reg_gen.saturating_add(1);
+        reg_gen
+    }
+
+    /// Persisted monotonic registration generation for `source_id` (`None` only for legacy
+    /// catalogs loaded before registration generations existed).
+    pub fn registration_gen(&self, source_id: &str) -> Option<u64> {
+        self.registrations.get(source_id).copied()
+    }
+
+    /// Next monotonic registration generation that will be assigned on new/re-targeted source
+    /// registration.
+    pub fn next_registration_gen(&self) -> u64 {
+        self.next_registration_gen
+    }
+
+    /// Build an isolated single-source worker catalog for off-lock polling while preserving
+    /// the persisted registration generation and checkpoints from `self`.
+    pub(crate) fn spawn_poll_worker(&self, id: &str, def: StreamSourceDef) -> Result<Self> {
+        let mut worker = Self::new();
+        worker.register_source(def)?;
+        if let Some(reg_gen) = self.registrations.get(id).copied() {
+            worker.registrations.insert(id.to_string(), reg_gen);
+        } else {
+            worker.registrations.remove(id);
+        }
+        for ((sid, part), &epoch) in &self.stream_epoch_hwm {
+            if sid == id {
+                worker.stream_epoch_hwm.insert((sid.clone(), *part), epoch);
+            }
+        }
+        worker.merge_source_checkpoints(id, &self.checkpoints);
+        Ok(worker)
     }
 
     pub fn register_source(&mut self, def: StreamSourceDef) -> Result<()> {
@@ -4033,21 +5482,33 @@ impl StreamSourceCatalog {
         allow_private_runtime: bool,
     ) -> Result<()> {
         def.validate_with_runtime_policy(allow_private_runtime)?;
-        if let Some(existing) = self.sources.get(&def.source_id)
-            && existing.tenant_id != def.tenant_id
-        {
-            return Err(DbError::PermissionDenied(format!(
-                "stream source '{}' already exists under a different tenant",
-                def.source_id
-            )));
-        }
+        let target_changed = if let Some(existing) = self.sources.get(&def.source_id) {
+            if existing.tenant_id != def.tenant_id {
+                return Err(DbError::PermissionDenied(format!(
+                    "stream source '{}' already exists under a different tenant",
+                    def.source_id
+                )));
+            }
+            existing.kind.target_key() != def.kind.target_key()
+        } else {
+            true
+        };
         self.poll_errors.retain(|(id, _), _| id != &def.source_id);
+        if target_changed {
+            // Reset any stale checkpoint from a previous target and advance the monotonic
+            // registration generation so the new target ingests from scratch without colliding
+            // with deterministic IDs from the earlier target or registration.
+            self.checkpoints.remove_source(&def.source_id);
+            let reg_gen = self.allocate_registration_gen();
+            self.registrations.insert(def.source_id.clone(), reg_gen);
+        }
         self.sources.insert(def.source_id.clone(), Arc::new(def));
         Ok(())
     }
 
     pub fn remove_source(&mut self, source_id: &str) -> bool {
         let removed = self.sources.remove(source_id).is_some();
+        self.registrations.remove(source_id);
         self.poll_errors.retain(|(id, _), _| id != source_id);
         self.checkpoints.remove_source(source_id);
         removed
@@ -4161,6 +5622,17 @@ impl StreamSourceCatalog {
             ),
         );
         root.insert("checkpoints".into(), checkpoints.to_json());
+        root.insert(
+            "next_registration_gen".into(),
+            JsonValue::Int(self.next_registration_gen as i64),
+        );
+        if !self.registrations.is_empty() {
+            let mut regs = BTreeMap::new();
+            for (sid, &reg_gen) in &self.registrations {
+                regs.insert(sid.clone(), JsonValue::Int(reg_gen as i64));
+            }
+            root.insert("source_registrations".into(), JsonValue::Object(regs));
+        }
         JsonValue::Object(root)
     }
 
@@ -4174,6 +5646,78 @@ impl StreamSourceCatalog {
         self.save_to_path_with_checkpoints(path, keyring, &self.checkpoints, || Ok(()))
     }
 
+    fn build_generations_sidecar(
+        &self,
+        checkpoints: &OffsetCheckpointStore,
+    ) -> StreamGenerationsSidecar {
+        let mut registrations = BTreeMap::new();
+        for (sid, &reg_gen) in &self.registrations {
+            if let Some(def) = self.sources.get(sid) {
+                registrations.insert(
+                    sid.clone(),
+                    SidecarRegEntry {
+                        registration_gen: reg_gen,
+                        created_ns: def.created_ns,
+                        target_key: def.kind.target_key(),
+                    },
+                );
+            }
+        }
+        let mut stream_epochs = BTreeMap::new();
+        for ((sid, part), &epoch) in &self.stream_epoch_hwm {
+            if epoch > 0 {
+                let target_key = self
+                    .sources
+                    .get(sid)
+                    .map(|d| d.kind.target_key())
+                    .unwrap_or_default();
+                stream_epochs.insert(
+                    (sid.clone(), *part),
+                    SidecarEpochEntry {
+                        stream_epoch: epoch,
+                        stream_created: None,
+                        stream_first_seq: None,
+                        next_offset: None,
+                        updated_ns: None,
+                        target_key,
+                    },
+                );
+            }
+        }
+        for ((sid, part), cp) in checkpoints.all() {
+            let target_key = self
+                .sources
+                .get(sid)
+                .map(|d| d.kind.target_key())
+                .unwrap_or_default();
+            let entry = stream_epochs
+                .entry((sid.clone(), *part))
+                .or_insert_with(|| SidecarEpochEntry {
+                    stream_epoch: 0,
+                    stream_created: None,
+                    stream_first_seq: None,
+                    next_offset: None,
+                    updated_ns: None,
+                    target_key: target_key.clone(),
+                });
+            entry.stream_epoch = entry.stream_epoch.max(cp.stream_epoch);
+            if cp.stream_created.is_some() {
+                entry.stream_created = cp.stream_created.clone();
+            }
+            if cp.stream_first_seq.is_some() {
+                entry.stream_first_seq = cp.stream_first_seq;
+            }
+            entry.next_offset = Some(cp.next_offset);
+            entry.updated_ns = Some(cp.updated_ns);
+            entry.target_key = target_key;
+        }
+        StreamGenerationsSidecar {
+            next_registration_gen: self.next_registration_gen,
+            registrations,
+            stream_epochs,
+        }
+    }
+
     pub(crate) fn save_to_path_with_checkpoints(
         &self,
         path: &Path,
@@ -4182,6 +5726,16 @@ impl StreamSourceCatalog {
         before_publish: impl FnOnce() -> Result<()>,
     ) -> Result<()> {
         let has_secrets = self.contains_secrets();
+        if has_secrets && keyring.is_none() {
+            return Err(DbError::PermissionDenied(
+                "refusing to persist plaintext credentials without a KMS KeyRing".into(),
+            ));
+        }
+        // Encode the companion generation/epoch high-water mark sidecar before publishing so
+        // encoding errors fail closed prior to broker +ACKs, then persist it strictly AFTER the
+        // catalog rename succeeds so a failed +ACK or mid-publish crash never leaves a newer
+        // sidecar ahead of the catalog.
+        let sidecar_bytes = self.build_generations_sidecar(checkpoints).encode(keyring)?;
         let mut raw = self
             .to_json_inner_with_checkpoints(keyring.is_some(), checkpoints)
             .to_canonical_string()
@@ -4198,7 +5752,15 @@ impl StreamSourceCatalog {
         if has_secrets {
             zeroize_bytes(&mut raw);
         }
-        res
+        res?;
+        let sidecar_path = generations_sidecar_path(path);
+        if let Err(err) = crate::streaming::write_atomic_0600(&sidecar_path, &sidecar_bytes) {
+            eprintln!(
+                "[trajectdb][streaming] warning: failed to update stream generations sidecar '{}': {err}",
+                sidecar_path.display()
+            );
+        }
+        Ok(())
     }
 
     /// Load and verify a catalog persisted by [`Self::save_to_path`].
@@ -4222,12 +5784,132 @@ impl StreamSourceCatalog {
                     sources.insert(def.source_id.clone(), Arc::new(def));
                 }
             }
-            let checkpoints = match val.get("checkpoints") {
+            let mut checkpoints = match val.get("checkpoints") {
                 Some(cp) => OffsetCheckpointStore::from_json(cp)?,
                 None => OffsetCheckpointStore::new(),
             };
+            let mut registrations = BTreeMap::new();
+            let mut max_gen = 0u64;
+            if let Some(obj) = val
+                .get("source_registrations")
+                .and_then(|x| x.as_object())
+            {
+                for (sid, v) in obj {
+                    if let Some(reg_gen) = v.as_u64()
+                        && reg_gen > 0
+                    {
+                        max_gen = max_gen.max(reg_gen);
+                        registrations.insert(sid.clone(), reg_gen);
+                    }
+                }
+            }
+            let file_has_next_gen = val.get("next_registration_gen").is_some();
+            let mut next_registration_gen = val
+                .get("next_registration_gen")
+                .and_then(|x| x.as_u64())
+                .unwrap_or(1)
+                .max(max_gen.saturating_add(1))
+                .max(1);
+            let mut stream_epoch_hwm = BTreeMap::new();
+            for ((sid, part), cp) in checkpoints.all() {
+                if cp.stream_epoch > 0 {
+                    stream_epoch_hwm.insert((sid.clone(), *part), cp.stream_epoch);
+                }
+            }
+
+            let sidecar_path = generations_sidecar_path(path);
+            let loaded_sidecar = if sidecar_path.exists() {
+                match StreamGenerationsSidecar::load_from_path(&sidecar_path, keyring) {
+                    Ok(sc) => Some(sc),
+                    Err(err) => {
+                        // Treat an unreadable, plaintext-under-TDE, or retired-key sidecar as
+                        // absent with a warning so rollback/key-rotation transitions never block
+                        // database open.
+                        eprintln!(
+                            "[trajectdb][streaming] warning: ignoring unreadable stream generations sidecar '{}': {err}",
+                            sidecar_path.display()
+                        );
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+            if let Some(sc) = loaded_sidecar {
+                next_registration_gen = next_registration_gen.max(sc.next_registration_gen);
+                for (sid, def) in &sources {
+                    if !registrations.contains_key(sid)
+                        && let Some(entry) = sc.registrations.get(sid)
+                    {
+                        if entry.created_ns == def.created_ns
+                            && entry.target_key == def.kind.target_key()
+                        {
+                            registrations.insert(sid.clone(), entry.registration_gen);
+                            next_registration_gen =
+                                next_registration_gen.max(entry.registration_gen.saturating_add(1));
+                        } else {
+                            // Source was re-registered or retargeted while rolled back on v1.12.0;
+                            // assign a fresh monotonic generation so IDs never collide with prior runs.
+                            let fresh = next_registration_gen.max(1);
+                            next_registration_gen = fresh.saturating_add(1);
+                            registrations.insert(sid.clone(), fresh);
+                        }
+                    }
+                }
+                for ((sid, part), ep) in &sc.stream_epochs {
+                    if ep.stream_epoch > 0 {
+                        stream_epoch_hwm
+                            .entry((sid.clone(), *part))
+                            .and_modify(|e| *e = (*e).max(ep.stream_epoch))
+                            .or_insert(ep.stream_epoch);
+                    }
+                    if let Some(cp) = checkpoints.checkpoints.get_mut(&(sid.clone(), *part)) {
+                        let target_matches = sources
+                            .get(sid)
+                            .is_some_and(|d| d.kind.target_key() == ep.target_key);
+                        // Always restore `stream_epoch` when the source still targets the same
+                        // stream so a v1.12.0 rollback round trip (which drops `stream_epoch` and
+                        // may advance `next_offset`/`updated_ns`) never reverts a recreated stream
+                        // back to epoch 0 and reuses the deleted stream's deterministic IDs.
+                        //
+                        // Only backfill stream identity metadata (`stream_created`,
+                        // `stream_first_seq`) when the sidecar entry matches this exact catalog
+                        // checkpoint (same target, next_offset, updated_ns, and compatible epoch);
+                        // otherwise leave `stream_created` unset so the first poll re-verifies
+                        // identity against STREAM.INFO.
+                        let checkpoint_matches = ep.next_offset == Some(cp.next_offset)
+                            && cp.updated_ns > 0
+                            && ep.updated_ns == Some(cp.updated_ns)
+                            && (cp.stream_epoch == 0 || cp.stream_epoch == ep.stream_epoch);
+                        if target_matches {
+                            cp.stream_epoch = cp.stream_epoch.max(ep.stream_epoch);
+                            if checkpoint_matches {
+                                if cp.stream_created.is_none() {
+                                    cp.stream_created = ep.stream_created.clone();
+                                }
+                                if cp.stream_first_seq.is_none() {
+                                    cp.stream_first_seq = ep.stream_first_seq;
+                                }
+                            }
+                        }
+                    }
+                }
+            } else if !file_has_next_gen && (!sources.is_empty() || !checkpoints.all().is_empty()) {
+                // No usable sidecar and no `next_registration_gen` (e.g., rolled back to v1.12.0
+                // from a build without the sidecar, or sidecar unreadable after TDE/key rotation):
+                // seed a monotonic floor from wall-clock millis so future registrations never
+                // reuse small sequential generation numbers.
+                let millis_floor = ((now_unix_nanos() / 1_000_000) << 16)
+                    .min((i64::MAX / 2) as u64)
+                    .max(1);
+                next_registration_gen = next_registration_gen.max(millis_floor);
+            }
+
             Ok(Self {
                 sources,
+                registrations,
+                next_registration_gen,
+                stream_epoch_hwm,
                 checkpoints,
                 poll_errors: BTreeMap::new(),
             })
@@ -4240,6 +5922,12 @@ impl StreamSourceCatalog {
     pub fn merge_source_checkpoints(&mut self, source_id: &str, other: &OffsetCheckpointStore) {
         for ((sid, part), cp) in other.all() {
             if sid == source_id {
+                if cp.stream_epoch > 0 {
+                    self.stream_epoch_hwm
+                        .entry((sid.clone(), *part))
+                        .and_modify(|e| *e = (*e).max(cp.stream_epoch))
+                        .or_insert(cp.stream_epoch);
+                }
                 self.checkpoints
                     .checkpoints
                     .insert((sid.clone(), *part), cp.clone());
@@ -4356,9 +6044,18 @@ impl StreamSourceCatalog {
         let resp = client.fetch(&req)?;
 
         let mut spans = Vec::new();
-        let mut duplicates_skipped = 0usize;
+        let mut duplicates_skipped = resp.records_below_fetch_offset;
         let mut highest_offset: Option<u64> = None;
         let mut highest_ts_ns: u64 = 0;
+
+        let target_key = def.kind.target_key();
+        let id_scope = self
+            .registration_gen(source_id)
+            .map(|registration_gen| StreamIdScope {
+                registration_gen,
+                stream_epoch: 0,
+                target: &target_key,
+            });
 
         let mut failures = DecodeFailures::default();
         for rec in &resp.records {
@@ -4394,6 +6091,7 @@ impl StreamSourceCatalog {
                             partition,
                             off,
                             sub_idx,
+                            id_scope,
                         );
                     }
                     if !had_explicit_trace || sp.trace_id == crate::model::ids::TraceId::ZERO {
@@ -4403,6 +6101,7 @@ impl StreamSourceCatalog {
                             partition,
                             off,
                             sub_idx,
+                            id_scope,
                         );
                     }
                     if sp.start_ns > highest_ts_ns {
@@ -4534,20 +6233,193 @@ impl StreamSourceCatalog {
         let mut client = NatsJetStreamClient::connect(&cfg, tls_cfg)?;
         let msgs = client.jetstream_pull_batch(stream, consumer, batch, expires_ns, false)?;
 
+        // Clone checkpoints upfront so stream delete/recreate detection can stage a clean
+        // checkpoint reset + stream_epoch bump without mutating `self.checkpoints` before
+        // Phase 2 ingest and Phase 3 persist/+ACK succeed.
+        //
+        // Legacy v1.12.0 checkpoints lack `stream_created` (and `last_source_ts_ns`). Treat them
+        // as unverified: probe `STREAM.INFO` on first use and compare `created`, `first_seq`,
+        // `last_seq`, and `updated_ns` (bounded by a clock-skew guard) before trusting them.
+        const LEGACY_CLOCK_SKEW_TOLERANCE_NS: u64 = 5_000_000_000;
+        let mut staged_checkpoints = self.checkpoints.clone();
+        let mut probed_stream_created: Option<String> = None;
+        let mut probed_stream_first_seq: Option<u64> = None;
+        let mut recreated = false;
+        let mut legacy_meta_pinned = false;
+        let mut probe_err: Option<String> = None;
+        if let Some(cp) = self.checkpoints.get(source_id, 0) {
+            let is_legacy_unverified = cp.stream_created.is_none();
+            let now_ns = now_unix_nanos();
+            let mut has_suspected_dup = false;
+            let mut recreated_by_ts = false;
+            for msg in &msgs {
+                if let Some(meta) = msg.jetstream_meta()
+                    && !cp.should_process_seq(meta.stream_seq)
+                {
+                    has_suspected_dup = true;
+                    if let Some(ts) = msg.jetstream_timestamp_ns() {
+                        if cp.last_source_ts_ns > 0 && ts > cp.last_source_ts_ns {
+                            recreated_by_ts = true;
+                            break;
+                        }
+                        if is_legacy_unverified
+                            && cp.last_source_ts_ns == 0
+                            && cp.updated_ns > 0
+                            && ts > cp.updated_ns
+                            && ts <= now_ns.saturating_add(LEGACY_CLOCK_SKEW_TOLERANCE_NS)
+                        {
+                            recreated_by_ts = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            recreated = recreated_by_ts;
+            if (has_suspected_dup || is_legacy_unverified) && !recreated {
+                const STREAM_INFO_PROBE_CAP: Duration = Duration::from_millis(2_000);
+                let probe_res =
+                    client.jetstream_stream_info_optional(stream, STREAM_INFO_PROBE_CAP);
+                let mut probe_failure_reason: Option<String> = None;
+                match probe_res {
+                    Ok(Some(info)) => {
+                        let created_changed = cp.stream_created.as_deref().is_some_and(|prev| {
+                            info.created.as_deref().is_some_and(|cur| cur != prev)
+                        });
+                        // Only treat `STREAM.INFO.created > last_source_ts_ns` as proof of a newly
+                        // created stream when no prior `stream_created` was recorded AND at least one
+                        // message in this batch carries a timestamp at or after `created_ns` (confirming
+                        // `created` and message timestamps share a consistent clock, not clock skew).
+                        let created_after_last_msg = cp.stream_created.is_none()
+                            && info.created_ns.is_some_and(|c_ns| {
+                                cp.last_source_ts_ns > 0
+                                    && c_ns > cp.last_source_ts_ns
+                                    && msgs.iter().any(|m| {
+                                        m.jetstream_timestamp_ns()
+                                            .is_some_and(|msg_ts| msg_ts >= c_ns)
+                                    })
+                            });
+                        // Legacy v1.12.0 checkpoint: no `stream_created` and no `last_source_ts_ns`.
+                        // Compare `STREAM.INFO.created` against the wall-clock `updated_ns` saved by
+                        // v1.12.0, guarding against a broker clock running ahead of local wall clock.
+                        let created_after_legacy_updated = is_legacy_unverified
+                            && cp.last_source_ts_ns == 0
+                            && cp.updated_ns > 0
+                            && info.created_ns.is_some_and(|c_ns| {
+                                c_ns > cp.updated_ns
+                                    && c_ns <= now_ns.saturating_add(LEGACY_CLOCK_SKEW_TOLERANCE_NS)
+                                    && (msgs.is_empty()
+                                        || msgs.iter().any(|m| {
+                                            m.jetstream_timestamp_ns()
+                                                .is_some_and(|msg_ts| msg_ts >= c_ns)
+                                        }))
+                            });
+                        let first_seq_regressed = cp
+                            .stream_first_seq
+                            .is_some_and(|prev| info.first_seq > 0 && info.first_seq < prev);
+                        let last_seq_regressed =
+                            info.last_seq > 0 && info.last_seq < cp.highest_committed_seq();
+                        probed_stream_created = info.created;
+                        probed_stream_first_seq = (info.first_seq > 0).then_some(info.first_seq);
+                        if created_changed
+                            || created_after_last_msg
+                            || created_after_legacy_updated
+                            || first_seq_regressed
+                            || last_seq_regressed
+                        {
+                            recreated = true;
+                        } else if is_legacy_unverified && probed_stream_created.is_some() {
+                            legacy_meta_pinned = staged_checkpoints.pin_stream_metadata(
+                                source_id,
+                                0,
+                                probed_stream_created.as_deref(),
+                                probed_stream_first_seq,
+                            );
+                        } else if is_legacy_unverified
+                            && has_suspected_dup
+                            && probed_stream_created.is_none()
+                        {
+                            probe_failure_reason = Some(
+                                "STREAM.INFO response omitted stream creation timestamp".into(),
+                            );
+                        }
+                    }
+                    Ok(None) if has_suspected_dup => {
+                        probe_failure_reason = Some(
+                            "STREAM.INFO probe timed out, failed, or returned incomplete metadata"
+                                .into(),
+                        );
+                    }
+                    Err(e) if has_suspected_dup => {
+                        probe_failure_reason = Some(e.to_string());
+                    }
+                    Ok(None) | Err(_) => {}
+                }
+                if let Some(reason) = probe_failure_reason {
+                    for m in &msgs {
+                        if m.reply_to.is_some() {
+                            let _ = client.nak(m);
+                        }
+                    }
+                    let _ = client.ping();
+                    probe_err = Some(format!(
+                        "cannot verify target identity for NATS stream '{stream}' before acknowledging suspected duplicates: {reason}"
+                    ));
+                }
+            }
+            if probe_err.is_none() && recreated {
+                let min_epoch = self
+                    .stream_epoch_hwm
+                    .get(&(source_id.to_string(), 0))
+                    .copied()
+                    .unwrap_or(0);
+                staged_checkpoints.reset_for_recreated_stream_with_meta(
+                    source_id,
+                    0,
+                    probed_stream_created.clone(),
+                    probed_stream_first_seq,
+                    min_epoch,
+                );
+            }
+        }
+        if let Some(msg) = probe_err {
+            self.set_poll_error(source_id, 0, Some(msg.clone()));
+            return Err(DbError::Timeout(msg));
+        }
+
+        let stream_epoch = staged_checkpoints
+            .get(source_id, 0)
+            .map_or(0, |cp| cp.stream_epoch);
+        let target_key = def.kind.target_key();
+        let id_scope = match (self.registration_gen(source_id), stream_epoch) {
+            (Some(registration_gen), epoch) => Some(StreamIdScope {
+                registration_gen,
+                stream_epoch: epoch,
+                target: &target_key,
+            }),
+            (None, 0) => None,
+            (None, epoch) => Some(StreamIdScope {
+                registration_gen: 0,
+                stream_epoch: epoch,
+                target: &target_key,
+            }),
+        };
+
         // Stage successful messages and terminal dispositions separately.
         let mut failures = DecodeFailures::default();
         let mut term_replies = Vec::new();
         let mut spans = Vec::new();
         let mut duplicates_skipped = 0usize;
         let mut seen_in_batch: BTreeSet<u64> = BTreeSet::new();
-        let mut seqs_to_commit: Vec<(u64, u64, u64)> = Vec::new();
+        let mut seqs_to_commit: Vec<(u64, u64, u64, u64)> = Vec::new();
         let mut ack_replies: Vec<String> = Vec::new();
         let mut highest_seq: Option<u64> = None;
 
         for msg in &msgs {
             let stream_seq = msg.jetstream_meta().map(|m| m.stream_seq);
+            let msg_source_ts_ns = msg.jetstream_timestamp_ns().unwrap_or(0);
             let is_duplicate = stream_seq.is_some_and(|seq| {
-                !self.checkpoints.should_process(source_id, 0, seq) || !seen_in_batch.insert(seq)
+                !staged_checkpoints.should_process(source_id, 0, seq)
+                    || !seen_in_batch.insert(seq)
             });
             if is_duplicate {
                 duplicates_skipped += 1;
@@ -4576,6 +6448,7 @@ impl StreamSourceCatalog {
                                     0,
                                     seq,
                                     sub_idx,
+                                    id_scope,
                                 );
                             }
                             if !had_explicit_trace
@@ -4587,6 +6460,7 @@ impl StreamSourceCatalog {
                                     0,
                                     seq,
                                     sub_idx,
+                                    id_scope,
                                 );
                             }
                         }
@@ -4599,7 +6473,7 @@ impl StreamSourceCatalog {
                         ack_replies.push(reply.clone());
                     }
                     if let Some(seq) = stream_seq {
-                        seqs_to_commit.push((seq, n_spans, msg_highest_ts_ns));
+                        seqs_to_commit.push((seq, n_spans, msg_highest_ts_ns, msg_source_ts_ns));
                         highest_seq = Some(highest_seq.map_or(seq, |c| c.max(seq)));
                     }
                 }
@@ -4609,7 +6483,7 @@ impl StreamSourceCatalog {
                         return Err(error);
                     };
                     failures.record(seq, def.payload_format, error)?;
-                    seqs_to_commit.push((seq, 0, 0));
+                    seqs_to_commit.push((seq, 0, 0, msg_source_ts_ns));
                     highest_seq = Some(highest_seq.map_or(seq, |c| c.max(seq)));
                     term_replies.push(reply.clone());
                 }
@@ -4627,11 +6501,20 @@ impl StreamSourceCatalog {
             return Err(e);
         }
 
-        // Phase 3: Stage checkpoint updates on a cloned OffsetCheckpointStore, send +ACKs + PING,
-        // persist to disk, and commit staged checkpoints to self.checkpoints ONLY AFTER all succeed.
-        let mut staged_checkpoints = self.checkpoints.clone();
-        for &(seq, n_spans, msg_ts_ns) in &seqs_to_commit {
-            staged_checkpoints.commit_sequence(source_id, 0, seq, 1, n_spans, msg_ts_ns);
+        // Phase 3: Commit staged checkpoint updates, send +ACKs + PING, persist to disk, and
+        // install staged checkpoints into self.checkpoints ONLY AFTER all succeed.
+        for &(seq, n_spans, msg_ts_ns, msg_source_ts_ns) in &seqs_to_commit {
+            staged_checkpoints.commit_sequence_with_metadata(
+                source_id,
+                0,
+                seq,
+                1,
+                n_spans,
+                msg_ts_ns,
+                msg_source_ts_ns,
+                probed_stream_created.as_deref(),
+                probed_stream_first_seq,
+            );
         }
 
         failures.apply(&mut staged_checkpoints, source_id, 0);
@@ -4648,13 +6531,22 @@ impl StreamSourceCatalog {
             }
             Ok(())
         };
-        if seqs_to_commit.is_empty() {
+        if seqs_to_commit.is_empty() && !recreated && !legacy_meta_pinned {
             acknowledge()?;
         } else {
             persist(self, &staged_checkpoints, &mut acknowledge)?;
+            if let Some(cp) = staged_checkpoints.get(source_id, 0)
+                && cp.stream_epoch > 0
+            {
+                self.stream_epoch_hwm
+                    .entry((source_id.to_string(), 0))
+                    .and_modify(|e| *e = (*e).max(cp.stream_epoch))
+                    .or_insert(cp.stream_epoch);
+            }
             self.checkpoints = staged_checkpoints;
         }
 
+        self.set_poll_error(source_id, 0, None);
         Ok(NatsPollBatch {
             source_id: source_id.to_string(),
             stream: stream.clone(),
@@ -4665,5 +6557,714 @@ impl StreamSourceCatalog {
             acked_count,
             highest_stream_seq: highest_seq,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn compress_lz4_frame_for_test(raw: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(64 + raw.len() / 8);
+        out.extend_from_slice(&[0x04, 0x22, 0x4D, 0x18]);
+        out.push(0x60); // version=01, B.Indep=1
+        out.push(0x70); // max block size 4 MiB
+        out.push(0x73); // HC
+        for chunk in raw.chunks(4 * 1024 * 1024) {
+            let mut blk = Vec::new();
+            let mut table = [usize::MAX; 4096];
+            let mut anchor = 0usize;
+            let mut pos = 0usize;
+            while pos + 12 <= chunk.len() {
+                let v = u32::from_le_bytes(chunk[pos..pos + 4].try_into().unwrap());
+                let h = (v.wrapping_mul(2_654_435_761) >> 20) as usize;
+                let cand = table[h];
+                table[h] = pos;
+                if cand != usize::MAX
+                    && pos > cand
+                    && pos - cand <= 65_535
+                    && chunk[cand..cand + 4] == chunk[pos..pos + 4]
+                {
+                    let mut mlen = 4usize;
+                    let limit = chunk.len().saturating_sub(5);
+                    while pos + mlen < limit && chunk[cand + mlen] == chunk[pos + mlen] {
+                        mlen += 1;
+                    }
+                    let lit = &chunk[anchor..pos];
+                    let lit_len = lit.len();
+                    let m_extra = mlen - 4;
+                    let token = ((lit_len.min(15) as u8) << 4) | (m_extra.min(15) as u8);
+                    blk.push(token);
+                    if lit_len >= 15 {
+                        let mut rem = lit_len - 15;
+                        while rem >= 255 {
+                            blk.push(255);
+                            rem -= 255;
+                        }
+                        blk.push(rem as u8);
+                    }
+                    blk.extend_from_slice(lit);
+                    blk.extend_from_slice(&((pos - cand) as u16).to_le_bytes());
+                    if m_extra >= 15 {
+                        let mut rem = m_extra - 15;
+                        while rem >= 255 {
+                            blk.push(255);
+                            rem -= 255;
+                        }
+                        blk.push(rem as u8);
+                    }
+                    pos += mlen;
+                    anchor = pos;
+                } else {
+                    pos += 1;
+                }
+            }
+            let lit = &chunk[anchor..];
+            let lit_len = lit.len();
+            blk.push((lit_len.min(15) as u8) << 4);
+            if lit_len >= 15 {
+                let mut rem = lit_len - 15;
+                while rem >= 255 {
+                    blk.push(255);
+                    rem -= 255;
+                }
+                blk.push(rem as u8);
+            }
+            blk.extend_from_slice(lit);
+            if blk.len() < chunk.len() {
+                out.extend_from_slice(&(blk.len() as u32).to_le_bytes());
+                out.extend_from_slice(&blk);
+            } else {
+                let hdr = (chunk.len() as u32) | 0x8000_0000;
+                out.extend_from_slice(&hdr.to_le_bytes());
+                out.extend_from_slice(chunk);
+            }
+        }
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out
+    }
+
+    fn build_compressed_v2_batch_raw(
+        base_offset: i64,
+        records_count: i32,
+        last_offset_delta: i32,
+        codec: u8,
+        raw_records: &[u8],
+    ) -> Vec<u8> {
+        let compressed = match codec {
+            0 => raw_records.to_vec(),
+            1 => compress_kafka_gzip(raw_records).unwrap(),
+            3 => compress_lz4_frame_for_test(raw_records),
+            4 => zstd::stream::encode_all(raw_records, 3).unwrap(),
+            _ => unreachable!(),
+        };
+        let mut crc_region = KafkaWireWriter::with_capacity(40 + compressed.len());
+        crc_region.write_i16(i16::from(codec & 0x07));
+        crc_region.write_i32(last_offset_delta);
+        crc_region.write_i64(1_700_000_000_000);
+        crc_region.write_i64(1_700_000_000_000);
+        crc_region.write_i64(-1);
+        crc_region.write_i16(-1);
+        crc_region.write_i32(-1);
+        crc_region.write_i32(records_count);
+        crc_region.write_raw(&compressed);
+        let crc_bytes = crc_region.into_bytes();
+        let checksum = crc32c(&crc_bytes);
+        let batch_len = (9 + crc_bytes.len()) as i32;
+        let mut out = KafkaWireWriter::with_capacity(21 + crc_bytes.len());
+        out.write_i64(base_offset);
+        out.write_i32(batch_len);
+        out.write_i32(0);
+        out.write_i8(2);
+        out.write_u32(checksum);
+        out.write_raw(&crc_bytes);
+        out.into_bytes()
+    }
+
+    fn encode_v2_record_wire(offset_delta: i32, value: &[u8]) -> Vec<u8> {
+        let mut body = KafkaWireWriter::with_capacity(value.len() + 16);
+        body.write_i8(0);
+        body.write_varlong_i64(0);
+        body.write_varint_i32(offset_delta);
+        body.write_varint_i32(-1);
+        body.write_varint_i32(value.len() as i32);
+        body.write_raw(value);
+        body.write_varint_i32(0);
+        let body_bytes = body.into_bytes();
+        let mut rec = KafkaWireWriter::with_capacity(body_bytes.len() + 8);
+        rec.write_varint_i32(body_bytes.len() as i32);
+        rec.write_raw(&body_bytes);
+        rec.into_bytes()
+    }
+
+    #[test]
+    fn test_decode_record_batches_from_resumes_large_zstd_gzip_lz4_batches() {
+        let padding = "x".repeat(8_200);
+        for codec in [1u8, 3u8, 4u8] {
+            let mut wire = Vec::new();
+            let batches = 30i64;
+            let per_batch = 100i64;
+            for b in 0..batches {
+                let mut raw_recs = Vec::new();
+                for j in 0..per_batch {
+                    let off = b * per_batch + j;
+                    let val = format!("{{\"name\":\"s_{off}\",\"pad\":\"{padding}\"}}");
+                    raw_recs.extend_from_slice(&encode_v2_record_wire(j as i32, val.as_bytes()));
+                }
+                wire.extend_from_slice(&build_compressed_v2_batch_raw(
+                    b * per_batch,
+                    per_batch as i32,
+                    (per_batch - 1) as i32,
+                    codec,
+                    &raw_recs,
+                ));
+            }
+            assert!(
+                wire.len() < 1024 * 1024,
+                "codec {codec}: compressed wire {}B should fit under 1 MiB",
+                wire.len()
+            );
+            // Strict single-shot decoder still enforces the 16 MiB cap.
+            assert!(matches!(
+                decode_record_batches(&wire),
+                Err(DbError::PayloadTooLarge(_))
+            ));
+            // Resumable consumer decoder drains all 3,000 records across bounded chunks.
+            let mut cursor = 0i64;
+            let mut total = 0usize;
+            let mut chunks = 0usize;
+            while cursor < batches * per_batch {
+                let got = decode_record_batches_from(&wire, cursor).unwrap();
+                assert!(!got.is_empty(), "codec {codec}: must make progress at {cursor}");
+                for rec in &got {
+                    assert_eq!(rec.offset, cursor);
+                    cursor += 1;
+                    total += 1;
+                }
+                chunks += 1;
+                assert!(chunks <= 4);
+            }
+            assert_eq!(total, 3_000);
+            assert!(chunks >= 2, "codec {codec}: expected chunked progress");
+        }
+    }
+
+    #[test]
+    fn test_decode_record_batches_from_resumes_150k_small_records_zstd_and_lz4() {
+        let total_records = 150_000i64;
+        for codec in [3u8, 4u8] {
+            let mut wire = Vec::new();
+            let per_batch = 1_000i64;
+            for b in 0..(total_records / per_batch) {
+                let mut raw_recs = Vec::new();
+                for j in 0..per_batch {
+                    raw_recs.extend_from_slice(&encode_v2_record_wire(j as i32, br#"{"name":"m"}"#));
+                }
+                wire.extend_from_slice(&build_compressed_v2_batch_raw(
+                    b * per_batch,
+                    per_batch as i32,
+                    (per_batch - 1) as i32,
+                    codec,
+                    &raw_recs,
+                ));
+            }
+            assert!(
+                wire.len() < 1024 * 1024,
+                "codec {codec}: 150k compressed wire {}B should fit under 1 MiB",
+                wire.len()
+            );
+            let p1 = decode_record_batches_from(&wire, 0).unwrap();
+            assert_eq!(p1.len(), MAX_KAFKA_RECORDS_PER_BATCH);
+            assert_eq!(p1.first().unwrap().offset, 0);
+            assert_eq!(p1.last().unwrap().offset, 99_999);
+            let p2 = decode_record_batches_from(&wire, 100_000).unwrap();
+            assert_eq!(p2.len(), 50_000);
+            assert_eq!(p2.first().unwrap().offset, 100_000);
+            assert_eq!(p2.last().unwrap().offset, 149_999);
+        }
+    }
+
+    #[test]
+    fn test_decode_record_batches_from_streams_single_batch_over_64_mib() {
+        // Single valid compressed RecordBatch v2 decompressing to ~70 MiB (> 64 MiB old cap,
+        // <= 128 MiB per-fetch cap) drains completely across bounded <= 16 MiB fetches.
+        let padding = "p".repeat(10_000);
+        let records = 7_000i32;
+        let mut raw_recs = Vec::with_capacity(records as usize * 10_050);
+        for j in 0..records {
+            let val = format!("{{\"name\":\"big_{j}\",\"pad\":\"{padding}\"}}");
+            raw_recs.extend_from_slice(&encode_v2_record_wire(j, val.as_bytes()));
+        }
+        assert!(
+            raw_recs.len() > MAX_KAFKA_DECOMPRESSED_BATCH_BYTES,
+            "fixture must exceed 64 MiB ({}B)",
+            raw_recs.len()
+        );
+        assert!(raw_recs.len() < MAX_KAFKA_DECOMPRESSED_FETCH_BYTES);
+
+        for codec in [1u8, 3u8, 4u8] {
+            let wire = build_compressed_v2_batch_raw(0, records, records - 1, codec, &raw_recs);
+            assert!(
+                wire.len() < 1024 * 1024,
+                "codec {codec}: compressed wire {}B should fit under 1 MiB",
+                wire.len()
+            );
+            let mut cursor = 0i64;
+            let mut total = 0usize;
+            let mut chunks = 0usize;
+            while cursor < i64::from(records) {
+                let got = decode_record_batches_from(&wire, cursor).unwrap();
+                assert!(!got.is_empty(), "codec {codec}: must make forward progress at {cursor}");
+                for rec in &got {
+                    assert_eq!(rec.offset, cursor);
+                    cursor += 1;
+                    total += 1;
+                }
+                chunks += 1;
+                assert!(chunks <= 8, "codec {codec}: too many chunks ({chunks})");
+            }
+            assert_eq!(total, records as usize);
+            assert!(chunks >= 4, "codec {codec}: expected chunked streaming");
+        }
+    }
+
+    #[test]
+    fn test_decode_record_batches_from_blocks_decompression_bomb() {
+        // 1. Single valid-header record decompressing to 65 MiB (> MAX_KAFKA_FRAME_BYTES).
+        let huge_val = vec![b'z'; MAX_KAFKA_DECOMPRESSED_BATCH_BYTES + 1024 * 1024];
+        let huge_rec = encode_v2_record_wire(0, &huge_val);
+        let single_bomb = build_compressed_v2_batch_raw(0, 1, 0, 4, &huge_rec);
+        assert!(single_bomb.len() < 64 * 1024);
+        assert!(matches!(
+            decode_record_batches_from(&single_bomb, 0),
+            Err(DbError::PayloadTooLarge(_))
+        ));
+
+        // 2. Multi-batch zero-record bomb exceeding MAX_KAFKA_DECOMPRESSED_FETCH_BYTES.
+        let one_mib = vec![0u8; 1024 * 1024];
+        let empty_batch = build_compressed_v2_batch_raw(0, 0, 10, 4, &one_mib);
+        let mut multi_bomb = Vec::new();
+        for _ in 0..140 {
+            multi_bomb.extend_from_slice(&empty_batch);
+        }
+        assert!(matches!(
+            decode_record_batches_from(&multi_bomb, 0),
+            Err(DbError::PayloadTooLarge(_))
+        ));
+    }
+
+    #[test]
+    fn test_parse_rfc3339_nanos_and_checkpoint_stream_recreate_roundtrip() {
+        assert_eq!(parse_rfc3339_nanos("1970-01-01T00:00:00Z"), Some(0));
+        assert_eq!(
+            parse_rfc3339_nanos("1970-01-01T00:00:01.5Z"),
+            Some(1_500_000_000)
+        );
+        assert_eq!(
+            parse_rfc3339_nanos("1970-01-01T01:00:00.000000042+01:00"),
+            Some(42)
+        );
+        let t1 = parse_rfc3339_nanos("2026-04-12T10:00:00.123456789Z").unwrap();
+        let t2 = parse_rfc3339_nanos("2026-04-12T10:00:01.123456789Z").unwrap();
+        assert_eq!(t2 - t1, 1_000_000_000);
+
+        let mut store = OffsetCheckpointStore::new();
+        for seq in 1..=5u64 {
+            store.commit_sequence_with_metadata(
+                "s1",
+                0,
+                seq,
+                1,
+                1,
+                100 + seq,
+                1_000 + seq,
+                Some("2026-04-12T10:00:00Z"),
+                Some(1),
+            );
+        }
+        let cp = store.get("s1", 0).unwrap();
+        assert_eq!(cp.next_offset, 6);
+        assert_eq!(cp.last_source_ts_ns, 1_005);
+        assert_eq!(cp.stream_epoch, 0);
+        assert_eq!(cp.stream_created.as_deref(), Some("2026-04-12T10:00:00Z"));
+        assert_eq!(cp.stream_first_seq, Some(1));
+        assert_eq!(cp.highest_committed_seq(), 5);
+
+        let epoch = store.reset_for_recreated_stream("s1", 0, Some("2026-04-12T10:05:00Z".into()));
+        assert_eq!(epoch, 1);
+        let roundtrip = OffsetCheckpointStore::from_json(&store.to_json()).unwrap();
+        let cp2 = roundtrip.get("s1", 0).unwrap();
+        assert_eq!(cp2.next_offset, 1);
+        assert_eq!(cp2.last_source_ts_ns, 0);
+        assert_eq!(cp2.stream_epoch, 1);
+        assert_eq!(cp2.stream_created.as_deref(), Some("2026-04-12T10:05:00Z"));
+    }
+
+    #[test]
+    fn test_catalog_registration_gen_persistence_and_target_change_reset() {
+        let mk_nats = |stream: &str, timeout_ms: u64| StreamSourceDef {
+            source_id: "src_1".into(),
+            tenant_id: "acme".into(),
+            org_id: None,
+            payload_format: PayloadFormat::Auto,
+            kind: StreamSourceKind::NatsJetStream {
+                addr: "127.0.0.1:4222".into(),
+                stream: stream.into(),
+                consumer: "c1".into(),
+                subject_filter: None,
+                auth_token: None,
+                username: None,
+                password: None,
+                use_tls: false,
+                tls_server_name: None,
+                timeout_ms,
+                allow_private_endpoints_for_test: true,
+            },
+            enabled: true,
+            created_ns: 1,
+        };
+
+        let mut cat = StreamSourceCatalog::new();
+        cat.register_source(mk_nats("STREAM_A", 3_000)).unwrap();
+        assert_eq!(cat.registration_gen("src_1"), Some(1));
+        assert_eq!(cat.next_registration_gen(), 2);
+        cat.checkpoints_mut().commit_sequence("src_1", 0, 1, 1, 1, 10);
+        assert_eq!(cat.checkpoints().next_offset("src_1", 0), Some(2));
+
+        // Same-target update preserves checkpoint and registration_gen.
+        cat.register_source(mk_nats("STREAM_A", 5_000)).unwrap();
+        assert_eq!(cat.registration_gen("src_1"), Some(1));
+        assert_eq!(cat.checkpoints().next_offset("src_1", 0), Some(2));
+
+        // Target change resets checkpoint and increments registration_gen.
+        cat.register_source(mk_nats("STREAM_B", 5_000)).unwrap();
+        assert_eq!(cat.registration_gen("src_1"), Some(2));
+        assert_eq!(cat.checkpoints().next_offset("src_1", 0), None);
+
+        // DELETE + persist + reload preserves monotonic next_registration_gen.
+        assert!(cat.remove_source("src_1"));
+        assert_eq!(cat.registration_gen("src_1"), None);
+        assert_eq!(cat.next_registration_gen(), 3);
+
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_stream_reg_gen_{}_{}",
+            std::process::id(),
+            now_unix_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("stream_sources.tsof");
+        cat.save_to_path(&path, None).unwrap();
+        let mut reloaded = StreamSourceCatalog::load_from_path(&path, None).unwrap();
+        assert_eq!(reloaded.next_registration_gen(), 3);
+        reloaded.register_source(mk_nats("STREAM_B", 5_000)).unwrap();
+        assert_eq!(reloaded.registration_gen("src_1"), Some(3));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Deterministic ID scoping: same scope => identical IDs; different gen/epoch/target => distinct IDs.
+        let s_a = StreamIdScope {
+            registration_gen: 1,
+            stream_epoch: 0,
+            target: "nats_jetstream\x00127.0.0.1:4222\0STREAM_A\0",
+        };
+        let s_b = StreamIdScope {
+            registration_gen: 2,
+            stream_epoch: 0,
+            target: "nats_jetstream\x00127.0.0.1:4222\0STREAM_A\0",
+        };
+        let s_epoch = StreamIdScope {
+            registration_gen: 1,
+            stream_epoch: 1,
+            target: "nats_jetstream\x00127.0.0.1:4222\0STREAM_A\0",
+        };
+        let id1 = derive_deterministic_stream_span_id(b"tdb-nats-span-v1", "src_1", 0, 1, 0, Some(s_a));
+        let id1_retry = derive_deterministic_stream_span_id(b"tdb-nats-span-v1", "src_1", 0, 1, 0, Some(s_a));
+        let id2 = derive_deterministic_stream_span_id(b"tdb-nats-span-v1", "src_1", 0, 1, 0, Some(s_b));
+        let id3 = derive_deterministic_stream_span_id(b"tdb-nats-span-v1", "src_1", 0, 1, 0, Some(s_epoch));
+        assert_eq!(id1, id1_retry);
+        assert_ne!(id1, id2);
+        assert_ne!(id1, id3);
+        assert_ne!(id2, id3);
+    }
+
+    #[test]
+    fn test_consumer_only_repost_preserves_checkpoint_and_generation() {
+        let mut cat = StreamSourceCatalog::new();
+        let mk_kafka = |cg: &str| StreamSourceDef {
+            source_id: "k1".into(),
+            tenant_id: "acme".into(),
+            org_id: None,
+            payload_format: PayloadFormat::Auto,
+            kind: StreamSourceKind::Kafka {
+                brokers: vec!["127.0.0.1:9092".into()],
+                topic: "spans".into(),
+                partitions: vec![0],
+                consumer_group: cg.into(),
+                sasl_plain: None,
+                use_tls: false,
+                tls_server_name: None,
+                timeout_ms: 3_000,
+                allow_private_endpoints_for_test: true,
+            },
+            enabled: true,
+            created_ns: 10,
+        };
+        cat.register_source(mk_kafka("cg_old")).unwrap();
+        let g1 = cat.registration_gen("k1");
+        cat.checkpoints_mut().commit_offset("k1", 0, 42, 43, 100);
+        // Changing only consumer_group keeps checkpoint and registration_gen intact.
+        cat.register_source(mk_kafka("cg_new")).unwrap();
+        assert_eq!(cat.registration_gen("k1"), g1);
+        assert_eq!(cat.checkpoints().next_offset("k1", 0), Some(43));
+
+        let mk_nats = |consumer: &str| StreamSourceDef {
+            source_id: "n1".into(),
+            tenant_id: "acme".into(),
+            org_id: None,
+            payload_format: PayloadFormat::Auto,
+            kind: StreamSourceKind::NatsJetStream {
+                addr: "127.0.0.1:4222".into(),
+                stream: "ORDERS".into(),
+                consumer: consumer.into(),
+                subject_filter: Some("orders.>".into()),
+                auth_token: None,
+                username: None,
+                password: None,
+                use_tls: false,
+                tls_server_name: None,
+                timeout_ms: 3_000,
+                allow_private_endpoints_for_test: true,
+            },
+            enabled: true,
+            created_ns: 11,
+        };
+        cat.register_source(mk_nats("c_old")).unwrap();
+        let n_gen = cat.registration_gen("n1");
+        cat.checkpoints_mut().commit_sequence("n1", 0, 1, 1, 1, 200);
+        // Changing only NATS consumer keeps checkpoint and registration_gen intact.
+        cat.register_source(mk_nats("c_new")).unwrap();
+        assert_eq!(cat.registration_gen("n1"), n_gen);
+        assert_eq!(cat.checkpoints().next_offset("n1", 0), Some(2));
+    }
+
+    #[test]
+    fn test_v112_rollback_roundtrip_preserves_generations_and_epochs() {
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_stream_rollback_{}_{}",
+            std::process::id(),
+            now_unix_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("stream_sources.tsof");
+
+        let mk_nats = |stream: &str, created_ns: u64| StreamSourceDef {
+            source_id: "src_rb".into(),
+            tenant_id: "acme".into(),
+            org_id: None,
+            payload_format: PayloadFormat::Auto,
+            kind: StreamSourceKind::NatsJetStream {
+                addr: "127.0.0.1:4222".into(),
+                stream: stream.into(),
+                consumer: "c1".into(),
+                subject_filter: None,
+                auth_token: None,
+                username: None,
+                password: None,
+                use_tls: false,
+                tls_server_name: None,
+                timeout_ms: 3_000,
+                allow_private_endpoints_for_test: true,
+            },
+            enabled: true,
+            created_ns,
+        };
+
+        let mut cat = StreamSourceCatalog::new();
+        cat.register_source(mk_nats("STREAM_A", 100)).unwrap();
+        cat.checkpoints_mut().commit_sequence_with_metadata(
+            "src_rb",
+            0,
+            1,
+            1,
+            1,
+            50,
+            500,
+            Some("2026-04-12T10:00:00Z"),
+            Some(1),
+        );
+        let ep = cat.checkpoints_mut().reset_for_recreated_stream_with_meta(
+            "src_rb",
+            0,
+            Some("2026-04-12T10:05:00Z".into()),
+            Some(1),
+            0,
+        );
+        assert_eq!(ep, 1);
+        cat.register_source(mk_nats("STREAM_B", 200)).unwrap();
+        assert_eq!(cat.registration_gen("src_rb"), Some(2));
+        cat.checkpoints_mut().commit_sequence_with_metadata(
+            "src_rb",
+            0,
+            1,
+            1,
+            1,
+            60,
+            600,
+            Some("2026-04-12T10:06:00Z"),
+            Some(1),
+        );
+        cat.checkpoints_mut().reset_for_recreated_stream_with_meta(
+            "src_rb",
+            0,
+            Some("2026-04-12T10:07:00Z".into()),
+            Some(1),
+            0,
+        );
+        let saved_cp = cat.checkpoints().get("src_rb", 0).unwrap().clone();
+        cat.save_to_path(&path, None).unwrap();
+        assert!(generations_sidecar_path(&path).exists());
+
+        // 1. Exact rollback round trip (v1.12.0 strips unknown fields while keeping next_offset
+        //    and updated_ns): sidecar restores registration_gen, next_registration_gen,
+        //    stream_epoch, stream_created, and stream_first_seq.
+        let write_v112 = |next_offset: u64, updated_ns: u64, kr: Option<&KeyRing>| {
+            let mut v112_root = BTreeMap::new();
+            v112_root.insert("kind".into(), JsonValue::String("stream_catalog_v1".into()));
+            v112_root.insert(
+                "sources".into(),
+                JsonValue::Array(vec![mk_nats("STREAM_B", 200).to_json_inner(false)]),
+            );
+            let mut v112_cp = BTreeMap::new();
+            v112_cp.insert("next_offset".into(), JsonValue::Int(next_offset as i64));
+            v112_cp.insert("last_timestamp_ns".into(), JsonValue::Int(60));
+            v112_cp.insert("records_consumed".into(), JsonValue::Int(4));
+            v112_cp.insert("updated_ns".into(), JsonValue::Int(updated_ns as i64));
+            let mut v112_entry = BTreeMap::new();
+            v112_entry.insert("source_id".into(), JsonValue::String("src_rb".into()));
+            v112_entry.insert("partition".into(), JsonValue::Int(0));
+            v112_entry.insert("checkpoint".into(), JsonValue::Object(v112_cp));
+            v112_root.insert(
+                "checkpoints".into(),
+                JsonValue::Array(vec![JsonValue::Object(v112_entry)]),
+            );
+            let v112_raw = JsonValue::Object(v112_root).to_canonical_string().into_bytes();
+            save_sealed_envelope(&path, OFFSET_STORE_MAGIC, OFFSET_STORE_AAD, &v112_raw, kr, false)
+                .unwrap();
+        };
+
+        write_v112(saved_cp.next_offset, saved_cp.updated_ns, None);
+        let mut rolled_forward = StreamSourceCatalog::load_from_path(&path, None).unwrap();
+        assert_eq!(rolled_forward.registration_gen("src_rb"), Some(2));
+        assert_eq!(rolled_forward.next_registration_gen(), 3);
+        let cp = rolled_forward.checkpoints().get("src_rb", 0).unwrap();
+        assert_eq!(cp.stream_epoch, 1);
+        assert_eq!(cp.stream_created.as_deref(), Some("2026-04-12T10:07:00Z"));
+        assert_eq!(cp.stream_first_seq, Some(1));
+        rolled_forward.remove_source("src_rb");
+        rolled_forward.register_source(mk_nats("STREAM_B", 300)).unwrap();
+        assert_eq!(rolled_forward.registration_gen("src_rb"), Some(3));
+
+        // 2. Diverged checkpoint on the same target (e.g., v1.12.0 advanced
+        //    next_offset/updated_ns, or sidecar was ahead of a legacy checkpoint): sidecar still
+        //    preserves monotonic generations, stream_epoch_hwm, and cp.stream_epoch (so new
+        //    messages on the recreated stream never collide with epoch-0 IDs), while MUST NOT
+        //    backfill stream_created/stream_first_seq onto the mismatched checkpoint.
+        write_v112(501, 1_000, None);
+        let diverged = StreamSourceCatalog::load_from_path(&path, None).unwrap();
+        assert_eq!(diverged.registration_gen("src_rb"), Some(2));
+        assert_eq!(diverged.next_registration_gen(), 3);
+        assert_eq!(diverged.stream_epoch_hwm.get(&("src_rb".into(), 0)), Some(&1));
+        let dcp = diverged.checkpoints().get("src_rb", 0).unwrap();
+        assert_eq!(dcp.stream_epoch, 1);
+        assert!(dcp.stream_created.is_none());
+        assert!(dcp.stream_first_seq.is_none());
+
+        // 2b. Retargeted source during v1.12.0 rollback (different target stream): sidecar MUST
+        //     NOT copy the old stream's epoch/metadata onto the new target's checkpoint, and must
+        //     assign a fresh monotonic registration_gen.
+        {
+            let mut retarget_root = BTreeMap::new();
+            retarget_root.insert("kind".into(), JsonValue::String("stream_catalog_v1".into()));
+            retarget_root.insert(
+                "sources".into(),
+                JsonValue::Array(vec![mk_nats("STREAM_C", 200).to_json_inner(false)]),
+            );
+            let mut retarget_cp = BTreeMap::new();
+            retarget_cp.insert("next_offset".into(), JsonValue::Int(10));
+            retarget_cp.insert("last_timestamp_ns".into(), JsonValue::Int(60));
+            retarget_cp.insert("records_consumed".into(), JsonValue::Int(9));
+            retarget_cp.insert("updated_ns".into(), JsonValue::Int(2_000));
+            let mut retarget_entry = BTreeMap::new();
+            retarget_entry.insert("source_id".into(), JsonValue::String("src_rb".into()));
+            retarget_entry.insert("partition".into(), JsonValue::Int(0));
+            retarget_entry.insert("checkpoint".into(), JsonValue::Object(retarget_cp));
+            retarget_root.insert(
+                "checkpoints".into(),
+                JsonValue::Array(vec![JsonValue::Object(retarget_entry)]),
+            );
+            let raw = JsonValue::Object(retarget_root)
+                .to_canonical_string()
+                .into_bytes();
+            save_sealed_envelope(&path, OFFSET_STORE_MAGIC, OFFSET_STORE_AAD, &raw, None, false)
+                .unwrap();
+            let retargeted = StreamSourceCatalog::load_from_path(&path, None).unwrap();
+            assert_eq!(retargeted.registration_gen("src_rb"), Some(3));
+            let rcp = retargeted.checkpoints().get("src_rb", 0).unwrap();
+            assert_eq!(rcp.stream_epoch, 0);
+            assert!(rcp.stream_created.is_none());
+            assert!(rcp.stream_first_seq.is_none());
+        }
+
+        // 3. Failing `before_publish` leaves the sidecar untouched on disk.
+        let sidecar_before = std::fs::read(generations_sidecar_path(&path)).unwrap();
+        let mut advanced_cp = cat.checkpoints().clone();
+        advanced_cp.reset_for_recreated_stream_with_meta(
+            "src_rb",
+            0,
+            Some("2026-04-12T10:09:00Z".into()),
+            Some(1),
+            0,
+        );
+        let staged_err = cat.save_to_path_with_checkpoints(&path, None, &advanced_cp, || {
+            Err(DbError::Io(std::io::Error::other("simulated ACK failure")))
+        });
+        assert!(staged_err.is_err());
+        assert_eq!(
+            std::fs::read(generations_sidecar_path(&path)).unwrap(),
+            sidecar_before,
+            "sidecar must not be published before catalog rename / before_publish succeeds"
+        );
+
+        // 4. Plaintext sidecar while a KMS KeyRing is configured: load succeeds, ignores sidecar,
+        //    and applies the monotonic wall-clock floor.
+        let kr1 = KeyRing::new(1, [0x11; 32]);
+        write_v112(saved_cp.next_offset, saved_cp.updated_ns, Some(&kr1));
+        let plain_loaded = StreamSourceCatalog::load_from_path(&path, Some(&kr1)).unwrap();
+        assert!(plain_loaded.next_registration_gen() > 1_000_000);
+        assert!(plain_loaded.checkpoints().get("src_rb", 0).unwrap().stream_created.is_none());
+
+        // 5. Sidecar sealed under a retired KMS kid: load succeeds, ignores sidecar, and applies
+        //    the monotonic wall-clock floor.
+        cat.save_to_path(&path, Some(&kr1)).unwrap();
+        let kr2 = KeyRing::new(2, [0x22; 32]);
+        write_v112(saved_cp.next_offset, saved_cp.updated_ns, Some(&kr2));
+        let retired_loaded = StreamSourceCatalog::load_from_path(&path, Some(&kr2)).unwrap();
+        assert!(retired_loaded.next_registration_gen() > 1_000_000);
+        assert!(
+            retired_loaded
+                .checkpoints()
+                .get("src_rb", 0)
+                .unwrap()
+                .stream_created
+                .is_none()
+        );
+
+        // 6. Even if the sidecar is absent on a v1.12.0 catalog, next_registration_gen jumps to a
+        //    high wall-clock floor so small sequential generations (1, 2, 3) are never reused.
+        let _ = std::fs::remove_file(generations_sidecar_path(&path));
+        write_v112(5, 1_000, None);
+        let floor_loaded = StreamSourceCatalog::load_from_path(&path, None).unwrap();
+        assert!(floor_loaded.next_registration_gen() > 1_000_000);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

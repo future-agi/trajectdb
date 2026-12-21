@@ -7,6 +7,7 @@
        accept explicitly with readers.auditEphemeral. */}}
 {{- $persistence := .Values.readers.persistence | default dict -}}
 {{- $readerPersist := dig "enabled" true $persistence -}}
+{{- $readerStartupProbe := .Values.readers.startupProbe | default dict -}}
 {{- if and (not $readerPersist) (not .Values.readers.auditEphemeral) -}}
 {{- fail "readers.persistence.enabled=false keeps each reader's audit ledger in a pod emptyDir that is lost on restart; set readers.auditEphemeral=true to accept that, or keep readers.persistence.enabled=true" -}}
 {{- end -}}
@@ -200,8 +201,8 @@ spec:
             httpGet:
               path: /healthz
               port: 8081
-            periodSeconds: {{ .Values.readers.startupProbe.periodSeconds | default 5 }}
-            failureThreshold: {{ .Values.readers.startupProbe.failureThreshold | default 60 }}
+            periodSeconds: {{ $readerStartupProbe.periodSeconds | default 5 }}
+            failureThreshold: {{ $readerStartupProbe.failureThreshold | default 60 }}
           readinessProbe:
             httpGet:
               path: /readyz
