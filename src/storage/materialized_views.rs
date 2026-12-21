@@ -201,6 +201,25 @@ impl MvGroupKey {
         }
     }
 
+    /// Return the underlying source column name when this group key directly projects a single
+    /// source column or span attribute (without arbitrary expression aliasing).
+    pub fn direct_source_column(&self) -> Option<&str> {
+        match self {
+            MvGroupKey::Column(c) => {
+                let t = c.trim().trim_matches('`');
+                if t.is_empty() || t.contains('(') || t.contains(char::is_whitespace) {
+                    return None;
+                }
+                Some(t.rsplit('.').next().unwrap_or(t).trim_matches('`'))
+            }
+            MvGroupKey::Attribute { key, .. } => {
+                let k = key.trim();
+                (!k.is_empty()).then_some(k)
+            }
+            MvGroupKey::TimeBucket { .. } | MvGroupKey::Expr { .. } => None,
+        }
+    }
+
     pub fn to_json(&self) -> JsonValue {
         let mut m = BTreeMap::new();
         match self {
@@ -741,6 +760,70 @@ pub struct MaterializedViewDef {
 }
 
 impl MaterializedViewDef {
+    /// Return `true` if any group key, `WHERE` filter, aggregate expression/condition, or
+    /// RLS filter of this view reads source column `col_name` (case-insensitive).
+    pub fn references_column(&self, col_name: &str) -> bool {
+        let target = col_name.trim().trim_matches('`');
+        if target.is_empty() {
+            return false;
+        }
+        let ignored: Vec<&str> = self
+            .const_array_joins
+            .iter()
+            .map(|(alias, _)| alias.as_str())
+            .collect();
+        for gk in &self.group_by_keys {
+            match gk {
+                MvGroupKey::Column(c) => {
+                    if mv_expr_references_column(c, target, &ignored) {
+                        return true;
+                    }
+                }
+                MvGroupKey::TimeBucket { column, .. } => {
+                    if mv_expr_references_column(column, target, &ignored) {
+                        return true;
+                    }
+                }
+                MvGroupKey::Attribute { key, .. } => {
+                    if key.eq_ignore_ascii_case(target) {
+                        return true;
+                    }
+                }
+                MvGroupKey::Expr { expr, .. } => {
+                    if mv_expr_references_column(expr, target, &ignored) {
+                        return true;
+                    }
+                }
+            }
+        }
+        if let Some(ref flt) = self.where_filter
+            && mv_filter_references_column(flt, target, &ignored)
+        {
+            return true;
+        }
+        for agg in &self.aggregates {
+            if mv_expr_references_column(&agg.expr, target, &ignored) {
+                return true;
+            }
+            if let Some(ref cond) = agg.condition
+                && mv_filter_references_column(cond, target, &ignored)
+            {
+                return true;
+            }
+            match &agg.func {
+                MvAggregateFunc::ArgMax { arg_expr } | MvAggregateFunc::ArgMin { arg_expr }
+                    if mv_expr_references_column(arg_expr, target, &ignored) =>
+                {
+                    return true;
+                }
+                _ => {}
+            }
+        }
+        self.rls_filters
+            .iter()
+            .any(|(col, _)| col.eq_ignore_ascii_case(target))
+    }
+
     pub fn new(
         name: impl Into<String>,
         source_table: MvSourceTable,
@@ -5382,6 +5465,33 @@ impl MaterializedViewCatalog {
         self.populations.active(&source) || self.mvs.read().map_or(true, |g| g.count(&source) > 0)
     }
 
+    /// Return sorted names of all registered incremental materialized views sourcing custom table
+    /// `table_name` that reference `col_name`.
+    pub fn views_referencing_custom_column(
+        &self,
+        table_name: &str,
+        col_name: &str,
+    ) -> Result<Vec<String>> {
+        if !self.has_mvs() {
+            return Ok(Vec::new());
+        }
+        let guard = self
+            .mvs
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        let mut out: Vec<String> = guard
+            .views
+            .values()
+            .filter(|m| {
+                matches!(&m.def.source_table, MvSourceTable::Custom(src) if src.eq_ignore_ascii_case(table_name))
+                    && m.def.references_column(col_name)
+            })
+            .map(|m| m.def.name.clone())
+            .collect();
+        out.sort();
+        Ok(out)
+    }
+
     fn update_source_counts(&self, registry: &MvRegistry) {
         self.span_count.store(registry.count(&MvSourceTable::Spans), AtomicOrdering::Release);
         self.score_count.store(registry.count(&MvSourceTable::Scores), AtomicOrdering::Release);
@@ -7154,6 +7264,142 @@ impl RowAccessor for CustomRowAccessor<'_> {
         }
         self.0.get(field).cloned()
     }
+}
+
+fn mv_filter_references_column(flt: &MvFilter, target: &str, ignored: &[&str]) -> bool {
+    match flt {
+        MvFilter::IsNotNull(field)
+        | MvFilter::IsNotEmpty(field)
+        | MvFilter::Equals { field, .. }
+        | MvFilter::NotEquals { field, .. }
+        | MvFilter::GreaterThan { field, .. }
+        | MvFilter::GreaterOrEqual { field, .. }
+        | MvFilter::LessThan { field, .. }
+        | MvFilter::LessOrEqual { field, .. } => mv_expr_references_column(field, target, ignored),
+        MvFilter::And(items) | MvFilter::Or(items) => items
+            .iter()
+            .any(|item| mv_filter_references_column(item, target, ignored)),
+        MvFilter::Not(inner) => mv_filter_references_column(inner, target, ignored),
+    }
+}
+
+fn mv_expr_references_column(expr: &str, target: &str, ignored: &[&str]) -> bool {
+    let bytes = expr.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    while i < len {
+        let b = bytes[i];
+        // Skip single- and double-quoted string literals.
+        if b == b'\'' || b == b'"' {
+            let q = b;
+            i += 1;
+            while i < len {
+                if bytes[i] == b'\\' && i + 1 < len {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == q {
+                    if i + 1 < len && bytes[i + 1] == q {
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        // Backtick-quoted identifier (possibly qualified: `tbl`.`col` or tbl.`col`).
+        if b == b'`' {
+            let start = i + 1;
+            i += 1;
+            while i < len && bytes[i] != b'`' {
+                i += 1;
+            }
+            let ident = &expr[start..i];
+            if i < len {
+                i += 1;
+            }
+            // If immediately followed by `.`, this was a table qualifier; inspect the next token.
+            let mut look = i;
+            while look < len && bytes[look].is_ascii_whitespace() {
+                look += 1;
+            }
+            if look < len && bytes[look] == b'.' {
+                continue;
+            }
+            let col = ident.rsplit('.').next().unwrap_or(ident);
+            if !ignored.iter().any(|a| a.eq_ignore_ascii_case(col))
+                && col.eq_ignore_ascii_case(target)
+            {
+                return true;
+            }
+            continue;
+        }
+        // Unquoted identifier (including optional `table.col` qualifier).
+        if b.is_ascii_alphabetic() || b == b'_' {
+            let start = i;
+            i += 1;
+            while i < len
+                && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'.')
+            {
+                i += 1;
+            }
+            let raw_ident = &expr[start..i];
+            // Skip function names (immediately followed by `(`) and table prefixes before `.` + backtick.
+            let mut look = i;
+            while look < len && bytes[look].is_ascii_whitespace() {
+                look += 1;
+            }
+            if look < len && (bytes[look] == b'(' || (raw_ident.ends_with('.') && bytes[look] == b'`')) {
+                continue;
+            }
+            if matches!(
+                raw_ident.to_ascii_uppercase().as_str(),
+                "AND"
+                    | "OR"
+                    | "NOT"
+                    | "IS"
+                    | "NULL"
+                    | "TRUE"
+                    | "FALSE"
+                    | "INTERVAL"
+                    | "SECOND"
+                    | "SECONDS"
+                    | "MINUTE"
+                    | "MINUTES"
+                    | "HOUR"
+                    | "HOURS"
+                    | "DAY"
+                    | "DAYS"
+                    | "WEEK"
+                    | "WEEKS"
+                    | "MONTH"
+                    | "MONTHS"
+                    | "QUARTER"
+                    | "QUARTERS"
+                    | "YEAR"
+                    | "YEARS"
+            ) {
+                continue;
+            }
+            let col = raw_ident
+                .trim_end_matches('.')
+                .rsplit('.')
+                .next()
+                .unwrap_or(raw_ident);
+            if !col.is_empty()
+                && !ignored.iter().any(|a| a.eq_ignore_ascii_case(col))
+                && col.eq_ignore_ascii_case(target)
+            {
+                return true;
+            }
+            continue;
+        }
+        i += 1;
+    }
+    false
 }
 
 /// Evaluate a nested ClickHouse MV expression against a [`Span`] (P0 #13).

@@ -10959,6 +10959,7 @@ pub struct CustomTableStore {
     remote_prefix: RwLock<Option<String>>,
     mounted_epoch: AtomicU64,
     key_ring: RwLock<Option<KeyRing>>,
+    key_ring_gen: AtomicU64,
     require_master_for_named_keys: std::sync::atomic::AtomicBool,
     /// `true` on a Multi-Raft replica: a compaction run outside a Raft log entry (a migration
     /// file, an offline CLI command, a node-local publish) only merges and sorts segments, so it
@@ -11906,6 +11907,7 @@ impl CustomTableStore {
             remote_prefix: RwLock::new(None),
             mounted_epoch: AtomicU64::new(0),
             key_ring: RwLock::new(key_ring),
+            key_ring_gen: AtomicU64::new(0),
             require_master_for_named_keys: std::sync::atomic::AtomicBool::new(false),
             multi_raft_member: std::sync::atomic::AtomicBool::new(false),
             catalog_log,
@@ -12529,6 +12531,7 @@ impl CustomTableStore {
             remote_prefix: RwLock::new(Some(clean_prefix)),
             mounted_epoch: AtomicU64::new(epoch),
             key_ring: RwLock::new(key_ring),
+            key_ring_gen: AtomicU64::new(0),
             require_master_for_named_keys: std::sync::atomic::AtomicBool::new(false),
             multi_raft_member: std::sync::atomic::AtomicBool::new(false),
             tables: ct_registry::Registry::new(tables),
@@ -12593,6 +12596,13 @@ impl CustomTableStore {
                 })
                 .collect()
         };
+
+        #[cfg(test)]
+        REMOTE_REFRESH_PREPARE_IO.with(|hook| {
+            if let Some(cb) = hook.take() {
+                cb();
+            }
+        });
 
         let has_master = kr.as_ref().is_some_and(|k| k.has_master_key());
         let mut new_tables: HashMap<String, TableState> =
@@ -12820,40 +12830,118 @@ impl CustomTableStore {
 
     /// Attach or replace the active KMS [`KeyRing`] (for whole-DB TDE and named per-column keys).
     pub fn set_key_ring(&self, key_ring: Option<KeyRing>) {
-        // Security fail-closed: hold `tables.write()` across BOTH the key_ring swap AND
-        // `block_cache.clear()` so no concurrent reader can repopulate `block_cache` with
-        // blocks decrypted under the previous key!
+        struct PendingPgmLoad {
+            table_name: String,
+            table_uuid: String,
+            seg_id: u64,
+            path: PathBuf,
+            row_count: u64,
+            cols_by_id: HashMap<u32, CtsegColEntry>,
+            tde_encrypted: bool,
+        }
+
+        // Hold `tables.write()` strictly across the in-memory key_ring swap, generation bump,
+        // and `block_cache.clear()` so no concurrent reader can repopulate `block_cache` with
+        // blocks decrypted under the previous key, while keeping all `.pgm` sidecar disk I/O
+        // off-lock.
         let master_kr = key_ring.as_ref().filter(|kr| kr.has_master_key()).cloned();
-        if let Ok(mut tables) = self.tables.write() {
+        let (kr_gen, pending_pgms) = if let Ok(tables) = self.tables.write() {
             if let Ok(mut g) = self.key_ring.write() {
                 *g = key_ring;
             }
+            let next_gen = self.key_ring_gen.fetch_add(1, AtomicOrdering::AcqRel) + 1;
             self.block_cache.clear();
-            // Lazily decrypt & attach any encrypted `<seg>.pgm` sidecars that were skipped before
-            // `set_key_ring` was called (e.g. post-open keyring attachment).
-            if let Some(ref kr) = master_kr {
-                for state in tables.values_mut() {
-                    let tname = state.schema.name.clone();
-                    for seg in &mut state.segments {
+            let mut pending = Vec::new();
+            if master_kr.is_some() {
+                for state in tables.values() {
+                    for seg in &state.segments {
                         if seg.pgm_index.is_none() && !seg.is_remote() {
-                            seg.pgm_index = try_load_ctseg_pgm_sidecar(
-                                &seg.path,
-                                &tname,
-                                seg.seg_id,
-                                seg.row_count,
-                                &seg.cols_by_id,
-                                seg.tde_encrypted,
-                                Some(kr),
-                            );
+                            pending.push(PendingPgmLoad {
+                                table_name: state.schema.name.clone(),
+                                table_uuid: state.schema.table_uuid.clone(),
+                                seg_id: seg.seg_id,
+                                path: seg.path.clone(),
+                                row_count: seg.row_count,
+                                cols_by_id: seg.cols_by_id.clone(),
+                                tde_encrypted: seg.tde_encrypted,
+                            });
                         }
                     }
                 }
             }
+            (next_gen, pending)
         } else {
             if let Ok(mut g) = self.key_ring.write() {
                 *g = key_ring;
             }
+            let next_gen = self.key_ring_gen.fetch_add(1, AtomicOrdering::AcqRel) + 1;
             self.block_cache.clear();
+            (next_gen, Vec::new())
+        };
+
+        // Lazily load & decrypt any encrypted `<seg>.pgm` sidecars completely off `tables.write()`,
+        // then attach them per table while verifying the key ring generation and segment identity.
+        if let Some(ref kr) = master_kr
+            && !pending_pgms.is_empty()
+        {
+            #[cfg(test)]
+            SET_KEY_RING_PGM_IO.with(|hook| {
+                if let Some(cb) = hook.take() {
+                    cb();
+                }
+            });
+            let mut loaded_by_table: HashMap<(String, String), Vec<(u64, CtsegPgmIndex)>> =
+                HashMap::new();
+            for item in pending_pgms {
+                if self.key_ring_gen.load(AtomicOrdering::Acquire) != kr_gen {
+                    return;
+                }
+                if let Some(pgm) = try_load_ctseg_pgm_sidecar(
+                    &item.path,
+                    &item.table_name,
+                    item.seg_id,
+                    item.row_count,
+                    &item.cols_by_id,
+                    item.tde_encrypted,
+                    Some(kr),
+                ) {
+                    loaded_by_table
+                        .entry((item.table_name, item.table_uuid))
+                        .or_default()
+                        .push((item.seg_id, pgm));
+                }
+            }
+            for ((tname, table_uuid), items) in loaded_by_table {
+                if self.key_ring_gen.load(AtomicOrdering::Acquire) != kr_gen {
+                    break;
+                }
+                let Ok(lease) = self.tables.lease(&tname, false) else {
+                    continue;
+                };
+                let Ok(mut edit) = lease.edit(&tname) else {
+                    continue;
+                };
+                if self.key_ring_gen.load(AtomicOrdering::Acquire) != kr_gen
+                    || edit.schema.table_uuid != table_uuid
+                {
+                    edit.discard();
+                    continue;
+                }
+                let mut attached = false;
+                for (seg_id, pgm) in items {
+                    if let Some(seg) = edit
+                        .segments
+                        .iter_mut()
+                        .find(|s| s.seg_id == seg_id && s.pgm_index.is_none() && !s.is_remote())
+                    {
+                        seg.pgm_index = Some(pgm);
+                        attached = true;
+                    }
+                }
+                if !attached {
+                    edit.discard();
+                }
+            }
         }
     }
 
@@ -12932,32 +13020,282 @@ impl CustomTableStore {
                     .into(),
             ));
         }
-        let mut guard = self
-            .tables
-            .write()
-            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+
+        #[derive(PartialEq, Eq)]
+        struct TdeTableVersion {
+            table_uuid: String,
+            schema_version: u64,
+            next_seq: u64,
+            flushed_through_seq: u64,
+            next_seg_id: u64,
+            memtable_len: usize,
+            seg_count: usize,
+        }
+        impl TdeTableVersion {
+            fn of(st: &TableState) -> Self {
+                Self {
+                    table_uuid: st.schema.table_uuid.clone(),
+                    schema_version: st.schema.schema_version,
+                    next_seq: st.next_seq,
+                    flushed_through_seq: st.flushed_through_seq,
+                    next_seg_id: st.next_seg_id,
+                    memtable_len: st.memtable.len(),
+                    seg_count: st.segments.len(),
+                }
+            }
+        }
+        struct TdeTableSnap {
+            version: TdeTableVersion,
+            clean_deduped: bool,
+            rows: Vec<StoredRow>,
+        }
+        struct TdeStagedTable {
+            version: TdeTableVersion,
+            state: TableState,
+        }
+
+        let start_kr_gen = self.key_ring_gen.load(AtomicOrdering::Acquire);
         let old_kr = self.key_ring_clone();
-        let mut snapshots: Vec<(String, Vec<StoredRow>, bool)> = Vec::with_capacity(guard.len());
-        for (tname, state_ref) in guard.iter() {
-            let rows = read_all_rows_evolved_locked(state_ref, true, old_kr.as_ref())?;
-            snapshots.push((tname.clone(), rows, state_ref.clean_deduped));
+
+        // Phase 1: Read every existing table under `ddl` (`maintenance.read()`), keeping
+        // store-wide `tables.write()` unheld across segment reads.
+        let mut ddl = Some(self.tables.ddl()?);
+        if self.has_interrupted_rename() {
+            return Err(DbError::Corruption(
+                "refusing the TDE upgrade while a RENAME TABLE whose file moves did not finish holds a table unavailable; resolve the paths its error names, then restart"
+                    .into(),
+            ));
+        }
+        let initial_slots = ddl.as_ref().unwrap().slots()?;
+        let mut snapshots: Vec<(String, TdeTableSnap)> = Vec::with_capacity(initial_slots.len());
+        for (tname, slot) in &initial_slots {
+            let Some(snap) = slot.snapshot()? else {
+                continue;
+            };
+            let rows = read_all_rows_evolved_locked(&snap, true, old_kr.as_ref())?;
+            snapshots.push((
+                tname.clone(),
+                TdeTableSnap {
+                    version: TdeTableVersion::of(&snap),
+                    clean_deduped: snap.clean_deduped,
+                    rows,
+                },
+            ));
         }
         #[cfg(test)]
         if let Some(hook) = TDE_UPGRADE_TABLES_READ.with(|slot| slot.borrow_mut().take()) {
             hook();
         }
+
         let ring = enable_master()?;
-        self.block_cache.clear();
-        if let Ok(mut kr_guard) = self.key_ring.write() {
-            *kr_guard = Some(ring.clone());
-        }
-        for (tname, rows, was_clean) in snapshots {
-            if let Some(state) = guard.get_mut(&tname) {
-                self.replace_all_data_locked(&tname, state, &rows, was_clean)?;
+
+        let run_uid = generate_table_uuid();
+        let stage_cleanup = TempDirCleanup::new(
+            self.root_dir
+                .join(format!(".populate-ct-tde-stage-{run_uid}.tmp")),
+        );
+        let trash_cleanup = TempDirCleanup::new(
+            self.root_dir
+                .join(format!(".populate-ct-tde-trash-{run_uid}.tmp")),
+        );
+        fs::create_dir_all(stage_cleanup.path())?;
+        fs::create_dir_all(trash_cleanup.path())?;
+
+        let stage_table = |tname: &str,
+                           state_base: &TableState,
+                           rows: &[StoredRow],
+                           was_clean: bool|
+         -> Result<TdeStagedTable> {
+            let stage_dir = stage_cleanup.path().join(tname);
+            let stage_wal = stage_cleanup.path().join(format!("{tname}.wal"));
+            remove_dir_if_exists(&stage_dir)?;
+            remove_file_if_exists(&stage_wal)?;
+            let mut staged_state = state_base.clone();
+            self.replace_all_data_in_dir_with_keyring(
+                tname,
+                &stage_dir,
+                false,
+                &mut staged_state,
+                rows,
+                was_clean,
+                None,
+                Some(&ring),
+            )?;
+            init_wal_file(&stage_wal)?;
+            relocate_table_segments(&mut staged_state, &self.table_dir(tname));
+            staged_state.retired_files.clear();
+            Ok(TdeStagedTable {
+                version: TdeTableVersion::of(state_base),
+                state: staged_state,
+            })
+        };
+
+        // Phase 2: Stage re-encrypted segments, manifests, and WALs off `tables.write()`.
+        let mut staged: HashMap<String, TdeStagedTable> = HashMap::with_capacity(snapshots.len());
+        #[cfg(test)]
+        let mut rewrite_hook_fired = false;
+        for (tname, snap_info) in snapshots {
+            #[cfg(test)]
+            if !rewrite_hook_fired {
+                rewrite_hook_fired = true;
+                TDE_UPGRADE_REWRITE_IO.with(|hook| {
+                    if let Some(cb) = hook.take() {
+                        cb();
+                    }
+                });
             }
+            let Some(slot) = ddl.as_ref().unwrap().find(&tname, false)? else {
+                continue;
+            };
+            let Some(cur) = slot.snapshot()? else {
+                continue;
+            };
+            let (rows, was_clean) = if TdeTableVersion::of(&cur) != snap_info.version {
+                let fresh_rows = read_all_rows_evolved_locked(&cur, true, old_kr.as_ref())?;
+                (fresh_rows, cur.clean_deduped)
+            } else {
+                (snap_info.rows, snap_info.clean_deduped)
+            };
+            let state_base = (*cur).clone();
+            drop(cur);
+            let entry = stage_table(&tname, &state_base, &rows, was_clean)?;
+            staged.insert(tname, entry);
         }
-        if !guard.is_empty() || self.root_dir.join("catalog.json").exists() {
-            self.persist_catalog_locked(&guard)?;
+        #[cfg(test)]
+        if !rewrite_hook_fired {
+            TDE_UPGRADE_REWRITE_IO.with(|hook| {
+                if let Some(cb) = hook.take() {
+                    cb();
+                }
+            });
+        }
+        drop(ddl.take());
+
+        // Phase 3: Atomically swap staged files and in-memory states under a brief `tables.write()`.
+        // If a concurrent write advanced any table between releasing `ddl` and taking `tables.write()`,
+        // re-stage only the affected table(s) off-lock and retry.
+        let mut trash_idx = 0usize;
+        let has_tables = {
+            const MAX_SWAP_ATTEMPTS: usize = 64;
+            let mut attempt = 0usize;
+            loop {
+                attempt += 1;
+                let mismatch: Option<(Vec<String>, Vec<String>)> = {
+                    let mut guard = self
+                        .tables
+                        .write()
+                        .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                    if self.has_interrupted_rename() {
+                        return Err(DbError::Corruption(
+                            "refusing the TDE upgrade while a RENAME TABLE whose file moves did not finish holds a table unavailable; resolve the paths its error names, then restart"
+                                .into(),
+                        ));
+                    }
+                    if self.key_ring_gen.load(AtomicOrdering::Acquire) != start_kr_gen {
+                        return Err(DbError::Conflict(
+                            "key ring changed concurrently during TDE upgrade".into(),
+                        ));
+                    }
+                    let mut to_restage = Vec::new();
+                    for (tname, cur) in guard.iter() {
+                        let cur_ver = TdeTableVersion::of(cur);
+                        let matches = staged.get(tname).is_some_and(|st| st.version == cur_ver);
+                        if !matches {
+                            to_restage.push(tname.clone());
+                        }
+                    }
+                    let mut to_drop = Vec::new();
+                    for tname in staged.keys() {
+                        if !guard.contains_key(tname) {
+                            to_drop.push(tname.clone());
+                        }
+                    }
+                    if to_restage.is_empty() && to_drop.is_empty() {
+                        let mut new_tables = HashMap::with_capacity(staged.len());
+                        for (tname, item) in staged.drain() {
+                            move_path_aside_if_exists(
+                                &self.snap_path(&tname),
+                                trash_cleanup.path(),
+                                &format!("old_{trash_idx}"),
+                            )?;
+                            trash_idx += 1;
+                            move_path_aside_if_exists(
+                                &self.wal_path(&tname),
+                                trash_cleanup.path(),
+                                &format!("old_{trash_idx}"),
+                            )?;
+                            trash_idx += 1;
+                            move_path_aside_if_exists(
+                                &self.table_dir(&tname),
+                                trash_cleanup.path(),
+                                &format!("old_{trash_idx}"),
+                            )?;
+                            trash_idx += 1;
+                            fs::rename(stage_cleanup.path().join(&tname), self.table_dir(&tname))?;
+                            fs::rename(
+                                stage_cleanup.path().join(format!("{tname}.wal")),
+                                self.wal_path(&tname),
+                            )?;
+                            new_tables.insert(tname, item.state);
+                        }
+                        self.block_cache.clear();
+                        if let Ok(mut kr_guard) = self.key_ring.write() {
+                            *kr_guard = Some(ring.clone());
+                        }
+                        self.key_ring_gen.fetch_add(1, AtomicOrdering::AcqRel);
+                        let any_tables = !new_tables.is_empty();
+                        *guard = new_tables;
+                        drop(guard);
+                        break any_tables;
+                    }
+                    Some((to_restage, to_drop))
+                };
+
+                if attempt >= MAX_SWAP_ATTEMPTS {
+                    return Err(DbError::Conflict(
+                        "TDE upgrade could not quiesce concurrent table writes after repeated retries"
+                            .into(),
+                    ));
+                }
+                if let Some((to_restage, to_drop)) = mismatch {
+                    for tname in to_drop {
+                        staged.remove(&tname);
+                        let _ = remove_dir_if_exists(&stage_cleanup.path().join(&tname));
+                        let _ = remove_file_if_exists(
+                            &stage_cleanup.path().join(format!("{tname}.wal")),
+                        );
+                    }
+                    let retry_ddl = self.tables.ddl()?;
+                    for tname in to_restage {
+                        let Some(slot) = retry_ddl.find(&tname, false)? else {
+                            staged.remove(&tname);
+                            let _ = remove_dir_if_exists(&stage_cleanup.path().join(&tname));
+                            let _ = remove_file_if_exists(
+                                &stage_cleanup.path().join(format!("{tname}.wal")),
+                            );
+                            continue;
+                        };
+                        let Some(cur) = slot.snapshot()? else {
+                            continue;
+                        };
+                        let fresh_rows = read_all_rows_evolved_locked(&cur, true, old_kr.as_ref())?;
+                        let was_clean = cur.clean_deduped;
+                        let state_base = (*cur).clone();
+                        drop(cur);
+                        let entry = stage_table(&tname, &state_base, &fresh_rows, was_clean)?;
+                        staged.insert(tname, entry);
+                    }
+                }
+            }
+        };
+
+        // Phase 4: Sync directory renames, remove moved-aside old files, and checkpoint the
+        // encrypted catalog completely off `tables.write()`.
+        sync_dir_entries(&self.root_dir)?;
+        drop(trash_cleanup);
+        drop(stage_cleanup);
+        if has_tables || self.root_dir.join("catalog.json").exists() {
+            self.persist_catalog_under_ddl()?;
         }
         Ok(ring)
     }
@@ -15023,24 +15361,73 @@ impl CustomTableStore {
         }
     }
 
-    /// Flush all custom table memtables and hold the store's write lock across
-    /// `f`, guaranteeing a point-in-time consistent snapshot for hot backups
-    /// with zero concurrent flushes, compactions, or DDL races.
+    /// Flush all custom table memtables and hold per-table write/DDL locks and
+    /// read pins across `f`, guaranteeing a point-in-time consistent snapshot
+    /// for hot backups with zero concurrent flushes, compactions, or DDL races
+    /// without holding the store-wide maintenance write lock.
     pub fn with_consistent_snapshot_lock<F, R>(&self, f: F) -> Result<R>
     where
         F: FnOnce() -> Result<R>,
     {
-        let mut guard = self
-            .tables
-            .write()
-            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-        let names: Vec<String> = guard.keys().cloned().collect();
-        for name in names {
-            if let Some(state) = guard.get_mut(&name) {
-                self.flush_state_locked(&name, state, true)?;
+        // Phase 1: Pre-flush memtables per table off `tables.write()` and `ddl` so heavy
+        // segment I/O never stalls reads/writes on unrelated tables.
+        let mut recorded = false;
+        #[cfg(test)]
+        let mut hook_fired = false;
+        self.tables.flush_all(|name, slot| {
+            #[cfg(test)]
+            if !hook_fired && !slot.current()?.memtable.is_empty() {
+                hook_fired = true;
+                SNAPSHOT_LOCK_PREFLUSH_IO.with(|hook| {
+                    if let Some(cb) = hook.take() {
+                        cb();
+                    }
+                });
+            }
+            recorded |= self.flush_slot(name, slot)?;
+            Ok(())
+        })?;
+        #[cfg(test)]
+        if !hook_fired {
+            SNAPSHOT_LOCK_PREFLUSH_IO.with(|hook| {
+                if let Some(cb) = hook.take() {
+                    cb();
+                }
+            });
+        }
+        if recorded {
+            self.checkpoint_catalog_after_flush_record()?;
+        }
+
+        // Phase 2: Acquire `ddl` (`maintenance.read()` + DDL mutex) and per-table write locks
+        // in sorted order, flush any rows appended after Phase 1, pin every table's published
+        // state so retired segments stay live during `f`, checkpoint the catalog, and execute
+        // `f` while readers (`SELECT`) remain completely unblocked.
+        let ddl = self.tables.ddl()?;
+        if self.has_interrupted_rename() {
+            return Err(DbError::Corruption(
+                "refusing a custom table catalog checkpoint while a RENAME TABLE whose file moves did not finish holds a table unavailable; resolve the paths its error names, then restart"
+                    .into(),
+            ));
+        }
+        let slots = ddl.slots()?;
+        let mut locks = Vec::with_capacity(slots.len());
+        for (name, slot) in &slots {
+            locks.push((name.as_str(), slot, slot.lock(name)?));
+        }
+        for (name, slot, lock) in &locks {
+            if !slot.current()?.memtable.is_empty() {
+                slot.update_locked(lock, |state| self.flush_state_locked(name, state, true))?;
             }
         }
-        self.persist_catalog_locked(&guard)?;
+        let mut pins = Vec::with_capacity(locks.len());
+        for (_, slot, _) in &locks {
+            if let Some(pin) = slot.snapshot()? {
+                pins.push(pin);
+            }
+        }
+        let refs: Vec<&TableState> = pins.iter().map(|p| &**p).collect();
+        self.persist_catalog_from_refs(refs)?;
         f()
     }
 
@@ -27339,14 +27726,20 @@ impl CustomTableStore {
     ///   a missing directory (a corrupt catalog entry, an unfinished rename), before any file is
     ///   touched;
     /// - otherwise clear the holds that guard a missing directory ([`MISSING_TABLE_DIR_REASON`])
-    ///   and remove those tables' leftover WAL and legacy snapshot files. The snapshot is the
-    ///   authoritative state and carries the rows such a hold protects.
+    ///   and move those tables' leftover WAL and legacy snapshot files aside into `trash_dir`
+    ///   so unlinking happens after the write lock is released. The snapshot is the authoritative
+    ///   state and carries the rows such a hold protects.
     ///
-    /// An install deletes the old tables' files before it writes the new catalog, so a crash in
+    /// An install moves the old tables' files out before it writes the new catalog, so a crash in
     /// between leaves the old catalog naming tables whose directories are gone. Without this, the
     /// holds placed at the next open would refuse every later install, and the node could not
     /// catch up without manual repair.
-    fn clear_missing_dir_holds_for_reset(&self, op: &str) -> Result<()> {
+    fn clear_missing_dir_holds_for_reset_into(
+        &self,
+        op: &str,
+        trash_dir: &Path,
+        trash_idx: &mut usize,
+    ) -> Result<()> {
         let mut unavail = self
             .corrupt_unavailable_tables
             .write()
@@ -27363,14 +27756,28 @@ impl CustomTableStore {
                 kept.join(", ")
             )));
         }
+        let mut names: Vec<String> = Vec::with_capacity(unavail.len());
         for (key, (_, raw_entry)) in unavail.iter() {
             let name = raw_entry
                 .get("name")
                 .and_then(|x| x.as_str())
                 .unwrap_or(key.as_str());
             validate_identifier(name)?;
-            remove_file_if_exists(&self.wal_path(name))?;
-            remove_file_if_exists(&self.snap_path(name))?;
+            names.push(name.to_string());
+        }
+        for name in &names {
+            move_path_aside_if_exists(
+                &self.wal_path(name),
+                trash_dir,
+                &format!("held_{}", *trash_idx),
+            )?;
+            *trash_idx += 1;
+            move_path_aside_if_exists(
+                &self.snap_path(name),
+                trash_dir,
+                &format!("held_{}", *trash_idx),
+            )?;
+            *trash_idx += 1;
         }
         unavail.clear();
         Ok(())
@@ -29856,66 +30263,171 @@ impl CustomTableStore {
             }
         }
 
-        let mut guard = self
-            .tables
-            .write()
-            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-        // Refused, before any file is touched, while a table is held for any reason other than
-        // a missing directory; those holds are cleared, since this state replaces every table.
-        self.clear_missing_dir_holds_for_reset("import_state_bytes")?;
+        self.ensure_snapshot_install_allowed("import_state_bytes")?;
 
-        // Clean up files of previously existing tables.
-        let old_names: Vec<String> = guard.keys().cloned().collect();
-        for old_name in old_names {
-            remove_file_if_exists(&self.snap_path(&old_name))?;
-            remove_file_if_exists(&self.wal_path(&old_name))?;
-            remove_dir_if_exists(&self.table_dir(&old_name))?;
-        }
-        // The old catalog still names the deleted tables until `persist_catalog_locked` below.
-        crate::fault_hooks::crash_point("custom_tables_reset_after_deletes");
-
-        let mut new_tables = HashMap::new();
-        let kr = self.key_ring_clone();
-        for (schema, next_seq, rows, applied_op_ids) in imported {
-            let name = schema.name.clone();
-            let table_dir = self.table_dir(&name);
-            remove_dir_if_exists(&table_dir)?;
-            fs::create_dir_all(&table_dir)?;
-
-            let mut segments = Vec::new();
-            let mut next_seg_id = 1u64;
-            if !rows.is_empty() {
-                let seg_path = ctseg_path_in(&table_dir, next_seg_id);
-                let meta =
-                    write_ctseg_file(&seg_path, next_seg_id, &schema, &rows, next_seq, kr.as_ref())?;
-                segments.push(meta);
-                next_seg_id += 1;
-            }
-            let clean_snap = !schema.engine.has_final_merge_semantics() || segments.is_empty();
-            let mut table_state = TableState::new(
-                schema,
-                Vec::new(),
-                segments,
-                next_seg_id,
-                next_seq,
-                next_seq,
-                clean_snap,
-                0,
-                WAL_HEADER_LEN as u64,
+        const MAX_KEY_RETRIES: usize = 16;
+        for attempt in 0..MAX_KEY_RETRIES {
+            let kr_gen = self.key_ring_gen.load(AtomicOrdering::Acquire);
+            let kr = self.key_ring_clone();
+            let run_uid = generate_table_uuid();
+            let stage_cleanup = TempDirCleanup::new(
+                self.root_dir
+                    .join(format!(".populate-ct-import-stage-{run_uid}.tmp")),
             );
-            for (op_id, op_cnt) in applied_op_ids {
-                table_state.record_applied_op_id(op_id, op_cnt);
+            let trash_cleanup = TempDirCleanup::new(
+                self.root_dir
+                    .join(format!(".populate-ct-import-trash-{run_uid}.tmp")),
+            );
+            fs::create_dir_all(stage_cleanup.path())?;
+            fs::create_dir_all(trash_cleanup.path())?;
+
+            // Stage all imported table directories, segments, manifests, and WALs off-lock.
+            let mut new_tables = HashMap::with_capacity(imported.len());
+            for (schema, next_seq, rows, applied_op_ids) in &imported {
+                let name = schema.name.clone();
+                let stage_table_dir = stage_cleanup.path().join(&name);
+                let stage_wal = stage_cleanup.path().join(format!("{name}.wal"));
+                remove_dir_if_exists(&stage_table_dir)?;
+                remove_file_if_exists(&stage_wal)?;
+                fs::create_dir_all(&stage_table_dir)?;
+
+                let mut segments = Vec::new();
+                let mut next_seg_id = 1u64;
+                if !rows.is_empty() {
+                    let seg_path = ctseg_path_in(&stage_table_dir, next_seg_id);
+                    let meta = write_ctseg_file(
+                        &seg_path,
+                        next_seg_id,
+                        schema,
+                        rows,
+                        *next_seq,
+                        kr.as_ref(),
+                    )?;
+                    segments.push(meta);
+                    next_seg_id += 1;
+                }
+                let clean_snap = !schema.engine.has_final_merge_semantics() || segments.is_empty();
+                let mut table_state = TableState::new(
+                    schema.clone(),
+                    Vec::new(),
+                    segments,
+                    next_seg_id,
+                    *next_seq,
+                    *next_seq,
+                    clean_snap,
+                    0,
+                    WAL_HEADER_LEN as u64,
+                );
+                for (op_id, op_cnt) in applied_op_ids {
+                    table_state.record_applied_op_id(op_id.clone(), *op_cnt);
+                }
+                let manifest = table_state.manifest_with_raft_step(None);
+                write_table_manifest(&stage_table_dir, &name, &manifest, kr.as_ref())?;
+                init_wal_file(&stage_wal)?;
+                relocate_table_segments(&mut table_state, &self.table_dir(&name));
+
+                new_tables.insert(name, table_state);
             }
-            let manifest = table_state.manifest_with_raft_step(None);
-            write_table_manifest(&table_dir, &name, &manifest, kr.as_ref())?;
-            init_wal_file(&self.wal_path(&name))?;
 
-            new_tables.insert(name, table_state);
+            #[cfg(test)]
+            IMPORT_STATE_STAGE_IO.with(|hook| {
+                if let Some(cb) = hook.take() {
+                    cb();
+                }
+            });
+
+            let swapped = {
+                let mut guard = self
+                    .tables
+                    .write()
+                    .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                if self.key_ring_gen.load(AtomicOrdering::Acquire) != kr_gen {
+                    false
+                } else {
+                    let mut trash_idx = 0usize;
+                    // Refused, before any file is touched, while a table is held for any reason
+                    // other than a missing directory; those holds are cleared, moving leftover
+                    // WAL/snap files aside to unlink off-lock.
+                    self.clear_missing_dir_holds_for_reset_into(
+                        "import_state_bytes",
+                        trash_cleanup.path(),
+                        &mut trash_idx,
+                    )?;
+
+                    // Move files of previously existing tables aside via fast O(1) rename.
+                    let old_names: Vec<String> = guard.keys().cloned().collect();
+                    for old_name in &old_names {
+                        move_path_aside_if_exists(
+                            &self.snap_path(old_name),
+                            trash_cleanup.path(),
+                            &format!("old_{trash_idx}"),
+                        )?;
+                        trash_idx += 1;
+                        move_path_aside_if_exists(
+                            &self.wal_path(old_name),
+                            trash_cleanup.path(),
+                            &format!("old_{trash_idx}"),
+                        )?;
+                        trash_idx += 1;
+                        move_path_aside_if_exists(
+                            &self.table_dir(old_name),
+                            trash_cleanup.path(),
+                            &format!("old_{trash_idx}"),
+                        )?;
+                        trash_idx += 1;
+                    }
+                    for name in new_tables.keys() {
+                        if !guard.contains_key(name) {
+                            move_path_aside_if_exists(
+                                &self.table_dir(name),
+                                trash_cleanup.path(),
+                                &format!("old_{trash_idx}"),
+                            )?;
+                            trash_idx += 1;
+                            move_path_aside_if_exists(
+                                &self.wal_path(name),
+                                trash_cleanup.path(),
+                                &format!("old_{trash_idx}"),
+                            )?;
+                            trash_idx += 1;
+                            move_path_aside_if_exists(
+                                &self.snap_path(name),
+                                trash_cleanup.path(),
+                                &format!("old_{trash_idx}"),
+                            )?;
+                            trash_idx += 1;
+                        }
+                    }
+                    // The old catalog still names the deleted tables until the catalog checkpoint below.
+                    crate::fault_hooks::crash_point("custom_tables_reset_after_deletes");
+
+                    for name in new_tables.keys() {
+                        fs::rename(stage_cleanup.path().join(name), self.table_dir(name))?;
+                        fs::rename(
+                            stage_cleanup.path().join(format!("{name}.wal")),
+                            self.wal_path(name),
+                        )?;
+                    }
+
+                    *guard = new_tables;
+                    self.block_cache.clear();
+                    true
+                }
+            };
+
+            if swapped {
+                sync_dir_entries(&self.root_dir)?;
+                drop(trash_cleanup);
+                drop(stage_cleanup);
+                self.persist_catalog_under_ddl()?;
+                return Ok(());
+            }
+            if attempt + 1 >= MAX_KEY_RETRIES {
+                return Err(DbError::Conflict(
+                    "key ring changed concurrently during import_state_bytes".into(),
+                ));
+            }
         }
-
-        *guard = new_tables;
-        self.block_cache.clear();
-        self.persist_catalog_locked(&guard)?;
         Ok(())
     }
 
@@ -30204,50 +30716,148 @@ impl CustomTableStore {
                 let applied_op_ids = Self::decode_applied_op_ids_json(item);
                 new_schemas.push((schema, next_seq, applied_op_ids));
             }
-            let mut guard = self
-                .tables
-                .write()
-                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-            // Refused, before any file is touched, while a table is held for any reason other
-            // than a missing directory.
-            self.clear_missing_dir_holds_for_reset("import_snapshot_chunk_bytes")?;
-            let old_names: Vec<String> = guard.keys().cloned().collect();
-            for old_name in old_names {
-                remove_file_if_exists(&self.snap_path(&old_name))?;
-                remove_file_if_exists(&self.wal_path(&old_name))?;
-                remove_dir_if_exists(&self.table_dir(&old_name))?;
-            }
-            // The old catalog still names the deleted tables until `persist_catalog_locked` below.
-            crate::fault_hooks::crash_point("custom_tables_reset_after_deletes");
-            let mut new_tables = HashMap::new();
-            let kr = self.key_ring_clone();
-            for (schema, next_seq, applied_op_ids) in new_schemas {
-                let name = schema.name.clone();
-                let table_dir = self.table_dir(&name);
-                remove_dir_if_exists(&table_dir)?;
-                fs::create_dir_all(&table_dir)?;
-                let mut table_state = TableState::new(
-                    schema,
-                    Vec::new(),
-                    Vec::new(),
-                    1,
-                    next_seq,
-                    next_seq,
-                    true,
-                    0,
-                    WAL_HEADER_LEN as u64,
+            self.ensure_snapshot_install_allowed("import_snapshot_chunk_bytes")?;
+
+            const MAX_KEY_RETRIES: usize = 16;
+            for attempt in 0..MAX_KEY_RETRIES {
+                let kr_gen = self.key_ring_gen.load(AtomicOrdering::Acquire);
+                let kr = self.key_ring_clone();
+                let run_uid = generate_table_uuid();
+                let stage_cleanup = TempDirCleanup::new(
+                    self.root_dir
+                        .join(format!(".populate-ct-import-stage-{run_uid}.tmp")),
                 );
-                for (op_id, op_cnt) in applied_op_ids {
-                    table_state.record_applied_op_id(op_id, op_cnt);
+                let trash_cleanup = TempDirCleanup::new(
+                    self.root_dir
+                        .join(format!(".populate-ct-import-trash-{run_uid}.tmp")),
+                );
+                fs::create_dir_all(stage_cleanup.path())?;
+                fs::create_dir_all(trash_cleanup.path())?;
+
+                // Pre-stage all new table directories, manifests, and WALs off-lock.
+                let mut new_tables = HashMap::with_capacity(new_schemas.len());
+                for (schema, next_seq, applied_op_ids) in &new_schemas {
+                    let name = schema.name.clone();
+                    let stage_table_dir = stage_cleanup.path().join(&name);
+                    let stage_wal = stage_cleanup.path().join(format!("{name}.wal"));
+                    remove_dir_if_exists(&stage_table_dir)?;
+                    remove_file_if_exists(&stage_wal)?;
+                    fs::create_dir_all(&stage_table_dir)?;
+                    let mut table_state = TableState::new(
+                        schema.clone(),
+                        Vec::new(),
+                        Vec::new(),
+                        1,
+                        *next_seq,
+                        *next_seq,
+                        true,
+                        0,
+                        WAL_HEADER_LEN as u64,
+                    );
+                    for (op_id, op_cnt) in applied_op_ids {
+                        table_state.record_applied_op_id(op_id.clone(), *op_cnt);
+                    }
+                    let manifest = table_state.manifest_with_raft_step(None);
+                    write_table_manifest(&stage_table_dir, &name, &manifest, kr.as_ref())?;
+                    init_wal_file(&stage_wal)?;
+                    new_tables.insert(name, table_state);
                 }
-                let manifest = table_state.manifest_with_raft_step(None);
-                write_table_manifest(&table_dir, &name, &manifest, kr.as_ref())?;
-                init_wal_file(&self.wal_path(&name))?;
-                new_tables.insert(name, table_state);
+
+                #[cfg(test)]
+                IMPORT_CHUNK_RESET_STAGE_IO.with(|hook| {
+                    if let Some(cb) = hook.take() {
+                        cb();
+                    }
+                });
+
+                let swapped = {
+                    let mut guard = self
+                        .tables
+                        .write()
+                        .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                    if self.key_ring_gen.load(AtomicOrdering::Acquire) != kr_gen {
+                        false
+                    } else {
+                        let mut trash_idx = 0usize;
+                        // Refused, before any file is touched, while a table is held for any reason
+                        // other than a missing directory.
+                        self.clear_missing_dir_holds_for_reset_into(
+                            "import_snapshot_chunk_bytes",
+                            trash_cleanup.path(),
+                            &mut trash_idx,
+                        )?;
+                        let old_names: Vec<String> = guard.keys().cloned().collect();
+                        for old_name in &old_names {
+                            move_path_aside_if_exists(
+                                &self.snap_path(old_name),
+                                trash_cleanup.path(),
+                                &format!("old_{trash_idx}"),
+                            )?;
+                            trash_idx += 1;
+                            move_path_aside_if_exists(
+                                &self.wal_path(old_name),
+                                trash_cleanup.path(),
+                                &format!("old_{trash_idx}"),
+                            )?;
+                            trash_idx += 1;
+                            move_path_aside_if_exists(
+                                &self.table_dir(old_name),
+                                trash_cleanup.path(),
+                                &format!("old_{trash_idx}"),
+                            )?;
+                            trash_idx += 1;
+                        }
+                        for name in new_tables.keys() {
+                            if !guard.contains_key(name) {
+                                move_path_aside_if_exists(
+                                    &self.table_dir(name),
+                                    trash_cleanup.path(),
+                                    &format!("old_{trash_idx}"),
+                                )?;
+                                trash_idx += 1;
+                                move_path_aside_if_exists(
+                                    &self.wal_path(name),
+                                    trash_cleanup.path(),
+                                    &format!("old_{trash_idx}"),
+                                )?;
+                                trash_idx += 1;
+                                move_path_aside_if_exists(
+                                    &self.snap_path(name),
+                                    trash_cleanup.path(),
+                                    &format!("old_{trash_idx}"),
+                                )?;
+                                trash_idx += 1;
+                            }
+                        }
+                        // The old catalog still names the deleted tables until the catalog checkpoint below.
+                        crate::fault_hooks::crash_point("custom_tables_reset_after_deletes");
+
+                        for name in new_tables.keys() {
+                            fs::rename(stage_cleanup.path().join(name), self.table_dir(name))?;
+                            fs::rename(
+                                stage_cleanup.path().join(format!("{name}.wal")),
+                                self.wal_path(name),
+                            )?;
+                        }
+                        *guard = new_tables;
+                        self.block_cache.clear();
+                        true
+                    }
+                };
+
+                if swapped {
+                    sync_dir_entries(&self.root_dir)?;
+                    drop(trash_cleanup);
+                    drop(stage_cleanup);
+                    self.persist_catalog_under_ddl()?;
+                    break;
+                }
+                if attempt + 1 >= MAX_KEY_RETRIES {
+                    return Err(DbError::Conflict(
+                        "key ring changed concurrently during import_snapshot_chunk_bytes".into(),
+                    ));
+                }
             }
-            *guard = new_tables;
-            self.block_cache.clear();
-            self.persist_catalog_locked(&guard)?;
         }
 
         if let Some(table_name) = parsed.get("table").and_then(|x| x.as_str()) {
@@ -30571,35 +31181,49 @@ impl CustomTableStore {
     /// write. Errors are logged, not returned: the rows are already durable in the directory, and
     /// a table whose record was not written gets it at its next flush.
     pub fn record_unrecorded_flushes(&self) {
-        let mut guard = match self.tables.write() {
-            Ok(guard) => guard,
-            Err(err) => {
-                eprintln!(
-                    "[trajectdb] WARN: custom table catalog records of earlier flushes were not checked at open: {err}"
-                );
-                return;
-            }
-        };
         let mut recorded = false;
-        for st in guard.values_mut() {
-            if st.catalog_records_flush || st.flushed_through_seq <= 1 {
-                continue;
+        let scan_res = self.tables.flush_all(|name, slot| {
+            let cur = slot.current()?;
+            if cur.catalog_records_flush || cur.flushed_through_seq <= 1 {
+                return Ok(());
             }
-            match self.persist_entry(st, None) {
+            drop(cur);
+            let mut edit = slot.edit(name)?;
+            if edit.catalog_records_flush || edit.flushed_through_seq <= 1 {
+                edit.discard();
+                return Ok(());
+            }
+            #[cfg(test)]
+            RECORD_UNRECORDED_FLUSH_IO.with(|hook| {
+                if let Some(cb) = hook.take() {
+                    cb();
+                }
+            });
+            match self.persist_entry(&edit, None) {
                 Ok(()) => {
-                    st.catalog_records_flush = true;
+                    edit.catalog_records_flush = true;
                     recorded = true;
                 }
-                Err(err) => eprintln!(
-                    "[trajectdb] WARN: custom table '{}' holds rows flushed into its directory that its catalog entry does not record, and the record could not be written at open ({err}); it is retried at the next flush",
-                    st.schema.name
-                ),
+                Err(err) => {
+                    edit.discard();
+                    eprintln!(
+                        "[trajectdb] WARN: custom table '{}' holds rows flushed into its directory that its catalog entry does not record, and the record could not be written at open ({err}); it is retried at the next flush",
+                        name
+                    );
+                }
             }
+            Ok(())
+        });
+        if let Err(err) = scan_res {
+            eprintln!(
+                "[trajectdb] WARN: custom table catalog records of earlier flushes were not checked at open: {err}"
+            );
+            return;
         }
         if recorded
             && self.catalog_log.has_pending()
             && !self.has_interrupted_rename()
-            && let Err(err) = self.persist_catalog_locked(&guard)
+            && let Err(err) = self.fold_catalog(false)
         {
             eprintln!(
                 "[trajectdb] WARN: custom table catalog checkpoint after recording earlier flushes failed; the records are durable and a later checkpoint folds them: {err}"
@@ -30610,16 +31234,6 @@ impl CustomTableStore {
     /// Atomically replace all segments + memtable of `table` with `rows` in a
     /// single new `.ctseg` (or 0 segments if `rows` is empty), update manifest,
     /// remove old `.ctseg` files, and reset `.wal`.
-    fn replace_all_data_locked(
-        &self,
-        table: &str,
-        state: &mut TableState,
-        rows: &[StoredRow],
-        mark_clean_deduped: bool,
-    ) -> Result<()> {
-        self.replace_all_data_locked_with_raft_step(table, state, rows, mark_clean_deduped, None)
-    }
-
     fn replace_all_data_locked_with_raft_step(
         &self,
         table: &str,
@@ -30642,8 +31256,8 @@ impl CustomTableStore {
 
     /// [`Self::replace_all_data_locked_with_raft_step`] writing the segments and manifest into
     /// `table_dir`. With `reset_wal_and_snap` false the table's `.wal` and `.snap` paths are left
-    /// untouched, so an encrypted RENAME can stage a copy outside the table's paths (an empty
-    /// WAL is created on the first append).
+    /// untouched, so an encrypted RENAME or TDE upgrade can stage a copy outside the table's paths
+    /// (an empty WAL is created on the first append or installed at swap time).
     #[allow(clippy::too_many_arguments)]
     fn replace_all_data_in_dir_locked(
         &self,
@@ -30656,8 +31270,32 @@ impl CustomTableStore {
         raft_step: Option<(u32, u64, u32)>,
     ) -> Result<()> {
         let kr = self.key_ring_clone();
+        self.replace_all_data_in_dir_with_keyring(
+            table,
+            table_dir,
+            reset_wal_and_snap,
+            state,
+            rows,
+            mark_clean_deduped,
+            raft_step,
+            kr.as_ref(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn replace_all_data_in_dir_with_keyring(
+        &self,
+        table: &str,
+        table_dir: &Path,
+        reset_wal_and_snap: bool,
+        state: &mut TableState,
+        rows: &[StoredRow],
+        mark_clean_deduped: bool,
+        raft_step: Option<(u32, u64, u32)>,
+        kr: Option<&KeyRing>,
+    ) -> Result<()> {
         if !rows.is_empty() {
-            validate_schema_write_keys(&state.schema, kr.as_ref())?;
+            validate_schema_write_keys(&state.schema, kr)?;
         }
         let table_dir = table_dir.to_path_buf();
         fs::create_dir_all(&table_dir)?;
@@ -30704,7 +31342,7 @@ impl CustomTableStore {
                             &state.schema,
                             slice,
                             state.next_seq,
-                            kr.as_ref(),
+                            kr,
                             self.compression_profile(),
                         ) {
                             Ok(m) => m,
@@ -30734,7 +31372,7 @@ impl CustomTableStore {
                         &state.schema,
                         slice,
                         state.next_seq,
-                        kr.as_ref(),
+                        kr,
                         self.compression_profile(),
                     ) {
                         Ok(m) => m,
@@ -30762,7 +31400,7 @@ impl CustomTableStore {
         new_manifest.flushed_through_seq = state.next_seq;
         new_manifest.clean_deduped = effective_clean;
         if let Err(err) =
-            write_table_manifest(&table_dir, &state.schema.name, &new_manifest, kr.as_ref())
+            write_table_manifest(&table_dir, &state.schema.name, &new_manifest, kr)
         {
             for p in &written_paths {
                 remove_ctseg_and_sidecars(p);
@@ -30893,7 +31531,37 @@ impl CustomTableStore {
         self.catalog_log.append(&state.schema.name, previous, Some(JsonValue::Object(item)), kr.as_ref())
     }
 
+    /// Write a full `catalog.json` checkpoint (and remove folded `.ddl` records) under `ddl`
+    /// and sorted per-table locks without acquiring the store-wide `tables.write()` maintenance
+    /// lock. Readers (`SELECT`) remain completely unblocked throughout.
+    fn persist_catalog_under_ddl(&self) -> Result<()> {
+        let ddl = self.tables.ddl()?;
+        if self.has_interrupted_rename() {
+            return Err(DbError::Corruption(
+                "refusing a custom table catalog checkpoint while a RENAME TABLE whose file moves did not finish holds a table unavailable; resolve the paths its error names, then restart"
+                    .into(),
+            ));
+        }
+        let slots = ddl.slots()?;
+        let mut locks = Vec::with_capacity(slots.len());
+        for (name, slot) in &slots {
+            locks.push((slot, slot.lock(name)?));
+        }
+        let mut snaps = Vec::with_capacity(locks.len());
+        for (slot, _) in &locks {
+            snaps.push(slot.current()?);
+        }
+        let refs: Vec<&TableState> = snaps.iter().map(Arc::as_ref).collect();
+        self.persist_catalog_from_refs(refs)
+    }
+
+    #[cfg(test)]
     fn persist_catalog_locked(&self, tables: &HashMap<String, TableState>) -> Result<()> {
+        let refs: Vec<&TableState> = tables.values().collect();
+        self.persist_catalog_from_refs(refs)
+    }
+
+    fn persist_catalog_from_refs(&self, mut sorted: Vec<&TableState>) -> Result<()> {
         // A full checkpoint folds every pending catalog record, including that of a rename
         // whose file moves did not finish; the next open needs that record.
         if self.has_interrupted_rename() {
@@ -30902,7 +31570,6 @@ impl CustomTableStore {
                     .into(),
             ));
         }
-        let mut sorted: Vec<&TableState> = tables.values().collect();
         sorted.sort_by(|a, b| a.schema.name.cmp(&b.schema.name));
         let mut entries = Vec::with_capacity(sorted.len());
         for st in sorted {
@@ -30931,6 +31598,36 @@ impl CustomTableStore {
         self.catalog_log.checkpoint(
             &self.root_dir.join("catalog.json"), root, b"ct:catalog:v1", self.key_ring_clone().as_ref(),
         )
+    }
+}
+
+/// RAII cleanup guard for temporary staging/trash directories under `custom_tables/`.
+/// Always declared outside any `tables.write()` scope so recursive unlinks run off-lock.
+struct TempDirCleanup(Option<PathBuf>);
+
+impl TempDirCleanup {
+    fn new(path: PathBuf) -> Self {
+        Self(Some(path))
+    }
+
+    fn path(&self) -> &Path {
+        self.0.as_deref().expect("temp dir path still active")
+    }
+}
+
+impl Drop for TempDirCleanup {
+    fn drop(&mut self) {
+        if let Some(p) = self.0.take() {
+            let _ = remove_dir_if_exists(&p);
+        }
+    }
+}
+
+fn move_path_aside_if_exists(src: &Path, trash_dir: &Path, trash_name: &str) -> Result<()> {
+    match fs::rename(src, trash_dir.join(trash_name)) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(DbError::Io(e)),
     }
 }
 
@@ -102517,6 +103214,15 @@ thread_local! {
     /// Runs on this thread after `fold_catalog` folded the pending catalog records into
     /// `catalog.json` (`TRA-283`).
     static CATALOG_FOLDED: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+    /// Off-lock I/O pause hooks used to verify that whole-store maintenance operations do not
+    /// block unrelated custom table reads or writes during file or object-store I/O.
+    static REMOTE_REFRESH_PREPARE_IO: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+    static SET_KEY_RING_PGM_IO: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+    static TDE_UPGRADE_REWRITE_IO: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+    static SNAPSHOT_LOCK_PREFLUSH_IO: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+    static IMPORT_STATE_STAGE_IO: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+    static IMPORT_CHUNK_RESET_STAGE_IO: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+    static RECORD_UNRECORDED_FLUSH_IO: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
 }
 
 fn append_wal_batch(
@@ -102943,11 +103649,14 @@ pub(crate) fn scrub_custom_tables_dir(
             ));
             continue;
         }
-        // A RENAME TABLE staging directory (`.rename-<table>`) and a path that a replicated
-        // RENAME moved aside (`<path>.orphan.<unix-ns>`) are not tables of this name: their
-        // files are bound to another table name, so checking them under this one would report
-        // corruption that is not there.
-        if fname.starts_with(".rename-") || fname.contains(".orphan.") {
+        // A RENAME TABLE staging directory (`.rename-<table>`), temporary staging/trash
+        // directories (`.populate-*`), and a path that a replicated RENAME moved aside
+        // (`<path>.orphan.<unix-ns>`) are not tables of this name: their files are bound to
+        // another table name or lifecycle, so checking them here would report false corruption.
+        if fname.starts_with(".rename-")
+            || fname.starts_with(".populate-")
+            || fname.contains(".orphan.")
+        {
             continue;
         }
         if path.is_file() {
@@ -116695,6 +117404,467 @@ mod scan_perf_tests {
             }
         }
         drop(store);
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod maintenance_io_concurrency_tests {
+    use super::*;
+    use crate::storage::object_store::InMemoryObjectStore;
+    use std::{sync::mpsc, thread, time::Duration};
+
+    const HANG: Duration = Duration::from_secs(30);
+
+    fn scratch_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "ct_maint_io_{tag}_{}_{}",
+            std::process::id(),
+            generate_table_uuid()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn id_schema(name: &str) -> CustomTableSchema {
+        CustomTableSchema::new(
+            name,
+            vec![CustomColDef::new("id", CustomColType::Int64)],
+            CustomTableEngine::MergeTree,
+            vec!["id".into()],
+        )
+    }
+
+    fn id_row(id: i64) -> CustomRow {
+        CustomRow::from([("id".into(), JsonValue::Int(id))])
+    }
+
+    fn has_temp_staging_dirs(data_dir: &Path) -> bool {
+        let ct_dir = data_dir.join("custom_tables");
+        let Ok(rd) = fs::read_dir(&ct_dir) else {
+            return false;
+        };
+        rd.flatten().any(|e| {
+            e.file_name()
+                .to_str()
+                .is_some_and(|n| n.starts_with(".populate-"))
+        })
+    }
+
+    fn assert_unrelated_rw_completes(store: &Arc<CustomTableStore>, table: &str, new_id: i64) -> usize {
+        assert!(
+            !store.tables.maintenance_locked(),
+            "whole-store maintenance write lock must not be held during off-lock I/O"
+        );
+        let s = Arc::clone(store);
+        let tname = table.to_string();
+        let (done_tx, done_rx) = mpsc::channel();
+        let worker = thread::spawn(move || {
+            let inserted = s.insert_rows(&tname, vec![id_row(new_id)]).unwrap();
+            assert_eq!(inserted, 1);
+            let rows = s.scan_rows(&tname, false).unwrap();
+            done_tx.send(rows.len()).unwrap();
+        });
+        let count = done_rx
+            .recv_timeout(HANG)
+            .expect("INSERT and SELECT on unrelated table must complete while I/O is paused");
+        worker.join().unwrap();
+        count
+    }
+
+    #[test]
+    fn prepare_remote_refresh_io_does_not_block_unrelated_table_rw() {
+        let dir = scratch_dir("remote_refresh");
+        let writer = CustomTableStore::open(dir.join("writer")).unwrap();
+        writer.create_table(id_schema("remote_a"), false).unwrap();
+        writer
+            .insert_rows("remote_a", vec![id_row(1), id_row(2)])
+            .unwrap();
+        writer.flush_all().unwrap();
+        let obj: Arc<dyn ObjectStore> = Arc::new(InMemoryObjectStore::new());
+        writer
+            .publish_to_object_store(obj.as_ref(), "tenant", 1)
+            .unwrap();
+        drop(writer);
+
+        let store = Arc::new(CustomTableStore::open(dir.join("local")).unwrap());
+        store.create_table(id_schema("other"), false).unwrap();
+        store.insert_rows("other", vec![id_row(10)]).unwrap();
+
+        let (entered, wait) = mpsc::channel();
+        let (release, resume) = mpsc::channel();
+        let s = Arc::clone(&store);
+        let obj_ref = Arc::clone(&obj);
+        let refresh = thread::spawn(move || {
+            REMOTE_REFRESH_PREPARE_IO.with(|hook| {
+                hook.replace(Some(Box::new(move || {
+                    entered.send(()).unwrap();
+                    resume.recv_timeout(HANG + HANG).unwrap();
+                })));
+            });
+            let staged = s
+                .prepare_remote_refresh(&obj_ref, "tenant", None)
+                .unwrap()
+                .expect("epoch 1 refresh staged");
+            assert!(s.commit_remote_refresh(staged));
+        });
+
+        wait.recv_timeout(HANG).unwrap();
+        let unrelated_rows = assert_unrelated_rw_completes(&store, "other", 11);
+        assert_eq!(unrelated_rows, 2);
+        release.send(()).unwrap();
+        refresh.join().unwrap();
+
+        assert_eq!(store.mounted_epoch(), 1);
+        assert_eq!(store.scan_rows("remote_a", false).unwrap().len(), 2);
+        drop(store);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn pgm_indexed_segments(store: &CustomTableStore, table: &str) -> usize {
+        store
+            .tables
+            .get(table)
+            .unwrap()
+            .segments
+            .iter()
+            .filter(|s| s.pgm_index.is_some())
+            .count()
+    }
+
+    #[test]
+    fn set_key_ring_pgm_io_does_not_block_unrelated_table_rw() {
+        let dir = scratch_dir("set_key_ring_pgm");
+        let kr = KeyRing::new(1, [42u8; 32]);
+        let store = Arc::new(CustomTableStore::open_with_keyring(&dir, Some(kr.clone())).unwrap());
+        store.create_table(id_schema("a"), false).unwrap();
+        store.create_table(id_schema("b"), false).unwrap();
+
+        let n = CTSEG_PGM_MIN_ROWS;
+        let ids: Vec<i64> = (0..n as i64).collect();
+        store
+            .ingest_columnar_segment_no_wal(
+                "a",
+                n,
+                vec![("id".into(), BulkColumnInput::Int64 { values: ids, null_bm: None })],
+            )
+            .unwrap();
+        assert_eq!(pgm_indexed_segments(&store, "a"), 1);
+        store.insert_rows("b", vec![id_row(1)]).unwrap();
+
+        // Clear the loaded in-memory PGM handle so `set_key_ring` must reload & decrypt it from disk.
+        {
+            let lease = store.tables.lease("a", false).unwrap();
+            let mut edit = lease.edit("a").unwrap();
+            for seg in &mut edit.segments {
+                seg.pgm_index = None;
+            }
+        }
+        assert_eq!(pgm_indexed_segments(&store, "a"), 0);
+
+        let (entered, wait) = mpsc::channel();
+        let (release, resume) = mpsc::channel();
+        let s = Arc::clone(&store);
+        let kr_clone = kr.clone();
+        let rekey = thread::spawn(move || {
+            SET_KEY_RING_PGM_IO.with(|hook| {
+                hook.replace(Some(Box::new(move || {
+                    entered.send(()).unwrap();
+                    resume.recv_timeout(HANG + HANG).unwrap();
+                })));
+            });
+            s.set_key_ring(Some(kr_clone));
+        });
+
+        wait.recv_timeout(HANG).unwrap();
+        let unrelated_rows = assert_unrelated_rw_completes(&store, "b", 2);
+        assert_eq!(unrelated_rows, 2);
+        release.send(()).unwrap();
+        rekey.join().unwrap();
+
+        assert_eq!(pgm_indexed_segments(&store, "a"), 1);
+        assert_eq!(store.scan_rows("b", false).unwrap().len(), 2);
+        drop(store);
+        let reopened = CustomTableStore::open_with_keyring(&dir, Some(kr)).unwrap();
+        assert_eq!(pgm_indexed_segments(&reopened, "a"), 1);
+        assert_eq!(reopened.scan_rows("b", false).unwrap().len(), 2);
+        drop(reopened);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn upgrade_to_tde_key_ring_io_does_not_block_unrelated_table_rw() {
+        let dir = scratch_dir("tde_upgrade");
+        let store = Arc::new(CustomTableStore::open(&dir).unwrap());
+        store.create_table(id_schema("a"), false).unwrap();
+        store.create_table(id_schema("b"), false).unwrap();
+        store.insert_rows("a", vec![id_row(1), id_row(2)]).unwrap();
+        store.insert_rows("b", vec![id_row(10)]).unwrap();
+        store.flush_all().unwrap();
+
+        let kr = KeyRing::new(1, [77u8; 32]);
+        let (entered, wait) = mpsc::channel();
+        let (release, resume) = mpsc::channel();
+        let s = Arc::clone(&store);
+        let kr_for_upgrade = kr.clone();
+        let upgrader = thread::spawn(move || {
+            TDE_UPGRADE_REWRITE_IO.with(|hook| {
+                hook.replace(Some(Box::new(move || {
+                    entered.send(()).unwrap();
+                    resume.recv_timeout(HANG + HANG).unwrap();
+                })));
+            });
+            s.upgrade_to_tde_key_ring(move || Ok(kr_for_upgrade)).unwrap()
+        });
+
+        wait.recv_timeout(HANG).unwrap();
+        let unrelated_rows = assert_unrelated_rw_completes(&store, "b", 11);
+        assert_eq!(unrelated_rows, 2);
+        release.send(()).unwrap();
+        let _ = upgrader.join().unwrap();
+
+        assert!(!has_temp_staging_dirs(&dir));
+        assert_eq!(store.scan_rows("a", false).unwrap().len(), 2);
+        assert_eq!(store.scan_rows("b", false).unwrap().len(), 2);
+        for tbl in ["a", "b"] {
+            for part in store.check_table(tbl).unwrap() {
+                assert!(part.passed, "{tbl}/{}: {}", part.part_name, part.message);
+            }
+        }
+        drop(store);
+
+        assert!(
+            CustomTableStore::open(&dir).is_err(),
+            "reopening an upgraded TDE store without a master key ring must fail closed"
+        );
+        let reopened = CustomTableStore::open_with_keyring(&dir, Some(kr)).unwrap();
+        assert_eq!(reopened.scan_rows("a", false).unwrap().len(), 2);
+        let b_ids: Vec<i64> = reopened
+            .scan_rows("b", false)
+            .unwrap()
+            .into_iter()
+            .map(|r| r["id"].as_i64().unwrap())
+            .collect();
+        assert_eq!(b_ids, vec![10, 11]);
+        drop(reopened);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn with_consistent_snapshot_lock_preflush_io_does_not_block_unrelated_table_rw() {
+        let dir = scratch_dir("snapshot_lock");
+        let store = Arc::new(CustomTableStore::open(&dir).unwrap());
+        store.create_table(id_schema("a"), false).unwrap();
+        store.create_table(id_schema("b"), false).unwrap();
+        // Leave rows unflushed in memtable so Phase 1 pre-flush runs disk I/O.
+        store.insert_rows("a", vec![id_row(1), id_row(2)]).unwrap();
+        store.insert_rows("b", vec![id_row(10)]).unwrap();
+
+        let (entered, wait) = mpsc::channel();
+        let (release, resume) = mpsc::channel();
+        let s = Arc::clone(&store);
+        let snap_thread = thread::spawn(move || {
+            SNAPSHOT_LOCK_PREFLUSH_IO.with(|hook| {
+                hook.replace(Some(Box::new(move || {
+                    entered.send(()).unwrap();
+                    resume.recv_timeout(HANG + HANG).unwrap();
+                })));
+            });
+            let s_inner = Arc::clone(&s);
+            s.with_consistent_snapshot_lock(move || {
+                assert!(
+                    !s_inner.tables.maintenance_locked(),
+                    "snapshot callback must not hold whole-store maintenance write lock"
+                );
+                Ok(42usize)
+            })
+            .unwrap()
+        });
+
+        wait.recv_timeout(HANG).unwrap();
+        let unrelated_rows = assert_unrelated_rw_completes(&store, "b", 11);
+        assert_eq!(unrelated_rows, 2);
+        release.send(()).unwrap();
+        assert_eq!(snap_thread.join().unwrap(), 42);
+
+        // Also verify SELECT on any table completes while paused inside the snapshot callback itself.
+        let (cb_entered, cb_wait) = mpsc::channel();
+        let (cb_release, cb_resume) = mpsc::channel();
+        let s2 = Arc::clone(&store);
+        let cb_thread = thread::spawn(move || {
+            s2.with_consistent_snapshot_lock(move || {
+                cb_entered.send(()).unwrap();
+                cb_resume.recv_timeout(HANG + HANG).unwrap();
+                Ok(())
+            })
+            .unwrap();
+        });
+        cb_wait.recv_timeout(HANG).unwrap();
+        assert!(!store.tables.maintenance_locked());
+        let reader_store = Arc::clone(&store);
+        let (read_tx, read_rx) = mpsc::channel();
+        let reader = thread::spawn(move || {
+            read_tx
+                .send(reader_store.scan_rows("b", false).unwrap().len())
+                .unwrap();
+        });
+        assert_eq!(read_rx.recv_timeout(HANG), Ok(2));
+        cb_release.send(()).unwrap();
+        reader.join().unwrap();
+        cb_thread.join().unwrap();
+
+        drop(store);
+        let reopened = CustomTableStore::open(&dir).unwrap();
+        assert_eq!(reopened.scan_rows("a", false).unwrap().len(), 2);
+        assert_eq!(reopened.scan_rows("b", false).unwrap().len(), 2);
+        drop(reopened);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn import_state_bytes_staging_io_does_not_block_unrelated_table_rw() {
+        let dir = scratch_dir("import_state");
+        let src = CustomTableStore::open(dir.join("src")).unwrap();
+        src.create_table(id_schema("imported_tbl"), false).unwrap();
+        src.insert_rows("imported_tbl", vec![id_row(100), id_row(200)])
+            .unwrap();
+        let bytes = src.export_state_bytes().unwrap();
+        drop(src);
+
+        let dst_dir = dir.join("dst");
+        let dst = Arc::new(CustomTableStore::open(&dst_dir).unwrap());
+        dst.create_table(id_schema("other"), false).unwrap();
+        dst.insert_rows("other", vec![id_row(1)]).unwrap();
+
+        let (entered, wait) = mpsc::channel();
+        let (release, resume) = mpsc::channel();
+        let d = Arc::clone(&dst);
+        let importer = thread::spawn(move || {
+            IMPORT_STATE_STAGE_IO.with(|hook| {
+                hook.replace(Some(Box::new(move || {
+                    entered.send(()).unwrap();
+                    resume.recv_timeout(HANG + HANG).unwrap();
+                })));
+            });
+            d.import_state_bytes(&bytes).unwrap();
+        });
+
+        wait.recv_timeout(HANG).unwrap();
+        let unrelated_rows = assert_unrelated_rw_completes(&dst, "other", 2);
+        assert_eq!(unrelated_rows, 2);
+        release.send(()).unwrap();
+        importer.join().unwrap();
+
+        assert!(!has_temp_staging_dirs(&dst_dir));
+        assert!(dst.tables.lookup("other", false).unwrap().is_none());
+        assert_eq!(dst.scan_rows("imported_tbl", false).unwrap().len(), 2);
+        drop(dst);
+        let reopened = CustomTableStore::open(&dst_dir).unwrap();
+        assert_eq!(reopened.scan_rows("imported_tbl", false).unwrap().len(), 2);
+        drop(reopened);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn import_snapshot_chunk_reset_staging_io_does_not_block_unrelated_table_rw() {
+        let dir = scratch_dir("import_chunk_reset");
+        let src = CustomTableStore::open(dir.join("src")).unwrap();
+        src.create_table(id_schema("imported_tbl"), false).unwrap();
+        src.insert_rows("imported_tbl", vec![id_row(100), id_row(200)])
+            .unwrap();
+        let mut chunks = Vec::new();
+        src.stream_snapshot_chunks(64 * 1024, |c| {
+            chunks.push(c);
+            Ok(())
+        })
+        .unwrap();
+        assert!(chunks.len() >= 2);
+        drop(src);
+
+        let dst_dir = dir.join("dst");
+        let dst = Arc::new(CustomTableStore::open(&dst_dir).unwrap());
+        dst.create_table(id_schema("other"), false).unwrap();
+        dst.insert_rows("other", vec![id_row(1)]).unwrap();
+
+        let (entered, wait) = mpsc::channel();
+        let (release, resume) = mpsc::channel();
+        let d = Arc::clone(&dst);
+        let reset_chunk = chunks[0].clone();
+        let importer = thread::spawn(move || {
+            IMPORT_CHUNK_RESET_STAGE_IO.with(|hook| {
+                hook.replace(Some(Box::new(move || {
+                    entered.send(()).unwrap();
+                    resume.recv_timeout(HANG + HANG).unwrap();
+                })));
+            });
+            d.import_snapshot_chunk_bytes(reset_chunk.as_bytes())
+                .unwrap();
+        });
+
+        wait.recv_timeout(HANG).unwrap();
+        let unrelated_rows = assert_unrelated_rw_completes(&dst, "other", 2);
+        assert_eq!(unrelated_rows, 2);
+        release.send(()).unwrap();
+        importer.join().unwrap();
+
+        for chunk in &chunks[1..] {
+            dst.import_snapshot_chunk_bytes(chunk.as_bytes()).unwrap();
+        }
+        assert!(!has_temp_staging_dirs(&dst_dir));
+        assert!(dst.tables.lookup("other", false).unwrap().is_none());
+        assert_eq!(dst.scan_rows("imported_tbl", false).unwrap().len(), 2);
+        drop(dst);
+        let reopened = CustomTableStore::open(&dst_dir).unwrap();
+        assert_eq!(reopened.scan_rows("imported_tbl", false).unwrap().len(), 2);
+        drop(reopened);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn record_unrecorded_flushes_io_does_not_block_unrelated_table_rw() {
+        let dir = scratch_dir("record_unrecorded");
+        let store = Arc::new(CustomTableStore::open(&dir).unwrap());
+        store.create_table(id_schema("a"), false).unwrap();
+        store.create_table(id_schema("b"), false).unwrap();
+        store.insert_rows("a", vec![id_row(1), id_row(2)]).unwrap();
+        store.flush_table("a").unwrap();
+        store.insert_rows("b", vec![id_row(10)]).unwrap();
+
+        // Simulate a flushed table whose catalog entry has not yet recorded its flushed sequence.
+        {
+            let lease = store.tables.lease("a", false).unwrap();
+            let mut edit = lease.edit("a").unwrap();
+            edit.catalog_records_flush = false;
+        }
+
+        let (entered, wait) = mpsc::channel();
+        let (release, resume) = mpsc::channel();
+        let s = Arc::clone(&store);
+        let recorder = thread::spawn(move || {
+            RECORD_UNRECORDED_FLUSH_IO.with(|hook| {
+                hook.replace(Some(Box::new(move || {
+                    entered.send(()).unwrap();
+                    resume.recv_timeout(HANG + HANG).unwrap();
+                })));
+            });
+            s.record_unrecorded_flushes();
+        });
+
+        wait.recv_timeout(HANG).unwrap();
+        let unrelated_rows = assert_unrelated_rw_completes(&store, "b", 11);
+        assert_eq!(unrelated_rows, 2);
+        release.send(()).unwrap();
+        recorder.join().unwrap();
+
+        assert!(store.tables.get("a").unwrap().catalog_records_flush);
+        assert_eq!(store.catalog_log.pending_count(), 0);
+        drop(store);
+        let reopened = CustomTableStore::open(&dir).unwrap();
+        assert!(reopened.tables.get("a").unwrap().catalog_records_flush);
+        assert_eq!(reopened.scan_rows("a", false).unwrap().len(), 2);
+        assert_eq!(reopened.scan_rows("b", false).unwrap().len(), 2);
+        drop(reopened);
         let _ = fs::remove_dir_all(&dir);
     }
 }

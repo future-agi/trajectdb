@@ -251,8 +251,8 @@ fn validate_pg_cdc_metadata_names<'a>(
 }
 
 /// Restrict catalog queries to real, non-dropped attributes without excluding generated columns.
-/// Generated source columns still occupy names in the snapshot target and must be checked against
-/// the CDC metadata names before any writes begin.
+/// Generated source columns must be checked against the CDC metadata names and evaluated against
+/// publication support before any writes begin.
 fn pg_cdc_attribute_predicate(schema: &str, pg_table: &str) -> String {
     format!(
         "n.nspname = '{schema}' AND c.relname = '{pg_table}' AND a.attnum > 0 AND NOT a.attisdropped",
@@ -266,6 +266,32 @@ fn pg_cdc_attribute_query(schema: &str, pg_table: &str, projection: &str) -> Str
         "SELECT {projection} FROM pg_attribute a JOIN pg_class c ON a.attrelid = c.oid JOIN pg_namespace n ON c.relnamespace = n.oid WHERE {predicate} ORDER BY a.attnum",
         projection = projection,
         predicate = pg_cdc_attribute_predicate(schema, pg_table),
+    )
+}
+
+fn pg_cdc_live_attnums_query(
+    schema: &str,
+    pg_table: &str,
+    include_stored_generated: bool,
+) -> String {
+    let generated_filter = if include_stored_generated {
+        "a.attgenerated IN ('', 's')"
+    } else {
+        "a.attgenerated = ''"
+    };
+    format!(
+        concat!(
+            "SELECT a.attname, a.attnum::bigint ",
+            "FROM pg_attribute a ",
+            "JOIN pg_class c ON a.attrelid = c.oid ",
+            "JOIN pg_namespace n ON c.relnamespace = n.oid ",
+            "WHERE n.nspname = '{schema}' AND c.relname = '{pg_table}' ",
+            "  AND a.attnum > 0 AND NOT a.attisdropped AND {generated_filter} ",
+            "ORDER BY a.attnum"
+        ),
+        schema = schema,
+        pg_table = pg_table,
+        generated_filter = generated_filter,
     )
 }
 
@@ -7392,6 +7418,30 @@ fn is_missing_pg15_pub_filter_col_error(err: &DbError) -> bool {
     msg.contains("attnames") || msg.contains("rowfilter")
 }
 
+/// Detect whether `publication_name` publishes stored generated columns (`pg_publication.pubgencols = 's'`).
+/// PostgreSQL 17 and earlier never publish generated columns over `pgoutput`.
+fn fetch_publication_publishes_stored_generated_on_conn(
+    sql_conn: &mut PgWireClient,
+    publication_name: &str,
+) -> bool {
+    if sql_conn.server_version_num() < 180_000 {
+        return false;
+    }
+    let escaped = publication_name.replace('\'', "''");
+    let q = format!("SELECT pubgencols::text FROM pg_publication WHERE pubname = '{escaped}'");
+    match sql_conn.simple_query(&q) {
+        Ok(res) => {
+            res.first()
+                .and_then(|r| r.rows.first())
+                .and_then(|row| row.first())
+                .and_then(|v| v.as_deref())
+                .map(str::trim)
+                == Some("s")
+        }
+        Err(_) => false,
+    }
+}
+
 fn parse_pg_pub_attnames(raw: &str) -> Result<BTreeSet<String>> {
     let val = json::parse(raw).map_err(|e| {
         DbError::Storage(format!(
@@ -7533,6 +7583,9 @@ pub struct PgMirrorRunner {
     pub_filters_supported: AtomicBool,
     /// Cached PostgreSQL 15+ publication column lists and row filters keyed by `"schema.table"`.
     pub_table_filters: Mutex<BTreeMap<String, PgPublicationTableFilter>>,
+    /// True when the connected PostgreSQL 18+ publication publishes stored generated columns
+    /// (`pg_publication.pubgencols = 's'`).
+    pub_publishes_stored_generated: AtomicBool,
     /// Tracks whether the DLQ table has already been created lazily.
     dlq_initialized: AtomicBool,
     /// True when the connected PostgreSQL server exposes full `pg_publication.oid` catalog columns
@@ -7661,6 +7714,7 @@ impl PgMirrorRunner {
             introspected_ddl_cache: Mutex::new(BTreeMap::new()),
             pub_filters_supported: AtomicBool::new(true),
             pub_table_filters: Mutex::new(BTreeMap::new()),
+            pub_publishes_stored_generated: AtomicBool::new(false),
             dlq_initialized: AtomicBool::new(false),
             pg_catalog_available: AtomicBool::new(false),
             checkpoint_loaded: AtomicBool::new(checkpoint_loaded),
@@ -9347,6 +9401,24 @@ impl PgMirrorRunner {
         validate_pg_cdc_metadata_names(schema, pg_table, names, self.cfg.compat_columns)
     }
 
+    fn refresh_publishes_stored_generated_on_conn(&self, sql_conn: &mut PgWireClient) -> bool {
+        if sql_conn.server_version_num() < 180_000 {
+            self.pub_publishes_stored_generated
+                .store(false, Ordering::Release);
+            return false;
+        }
+        if !self.pg_catalog_available.load(Ordering::Acquire) {
+            return self.pub_publishes_stored_generated.load(Ordering::Acquire);
+        }
+        let publishes = fetch_publication_publishes_stored_generated_on_conn(
+            sql_conn,
+            &self.cfg.publication_name,
+        );
+        self.pub_publishes_stored_generated
+            .store(publishes, Ordering::Release);
+        publishes
+    }
+
     fn ensure_publication_and_resolve_tables(
         &self,
         sql_conn: &mut PgWireClient,
@@ -9405,6 +9477,8 @@ impl PgMirrorRunner {
                 ))?;
             }
         }
+
+        self.refresh_publishes_stored_generated_on_conn(sql_conn);
 
         let out = if !self.cfg.tables.is_empty() {
             let mut out = Vec::with_capacity(self.cfg.tables.len());
@@ -9629,6 +9703,7 @@ impl PgMirrorRunner {
     ) -> Result<PgMirroredTableMeta> {
         validate_pg_ident(schema, "schema")?;
         validate_pg_ident(pg_table, "pg_table")?;
+        let publishes_stored_generated = self.refresh_publishes_stored_generated_on_conn(sql_conn);
         let cols_q = pg_cdc_attribute_query(
             schema,
             pg_table,
@@ -9641,6 +9716,7 @@ impl PgMirrorRunner {
             .and_then(|f| f.published_columns);
         let mut columns = Vec::new();
         let mut attribute_names = Vec::new();
+        let mut unsupported_generated_cols = Vec::new();
         let mut ddl_state = PgTableColumnDdlState::default();
         if let Some(first) = cols_res.first() {
             for row in &first.rows {
@@ -9654,14 +9730,15 @@ impl PgMirrorRunner {
                     continue;
                 }
                 attribute_names.push(name.to_string());
-                // Generated attributes must participate in the reserved-name check, but remain
-                // excluded from the mirrored schema until generated-column replication is handled.
-                // They are skipped before identifier validation, as they were before this check.
-                let is_generated = row
+                let attgenerated = row
                     .get(5)
                     .and_then(|x| x.as_deref())
-                    .is_some_and(|value| !value.is_empty());
-                if is_generated {
+                    .map(str::trim)
+                    .unwrap_or("");
+                if !attgenerated.is_empty()
+                    && !(attgenerated == "s" && publishes_stored_generated)
+                {
+                    unsupported_generated_cols.push(name.to_string());
                     continue;
                 }
                 validate_pg_ident(name, "column")?;
@@ -9698,6 +9775,12 @@ impl PgMirrorRunner {
             attribute_names.iter().map(String::as_str),
             self.cfg.compat_columns,
         )?;
+        if !unsupported_generated_cols.is_empty() {
+            let cols_display = unsupported_generated_cols.join(", ");
+            return Err(DbError::InvalidArgument(format!(
+                "PostgreSQL table '{schema}.{pg_table}' has unpublished generated column(s) [{cols_display}] that PostgreSQL logical replication does not publish on this server/publication; exclude them with a PostgreSQL 15+ publication column list (for example, FOR TABLE {schema}.{pg_table} (<regular columns>)), enable publish_generated_columns = stored on PostgreSQL 18+ for stored generated columns, or materialize them as regular columns"
+            )));
+        }
         if !ddl_state.is_empty()
             && let Ok(mut cache) = self.introspected_ddl_cache.lock()
         {
@@ -12790,19 +12873,8 @@ impl PgMirrorRunner {
     ) -> Result<BTreeMap<String, i16>> {
         validate_pg_ident(schema, "schema")?;
         validate_pg_ident(pg_table, "pg_table")?;
-        let q = format!(
-            concat!(
-                "SELECT a.attname, a.attnum::bigint ",
-                "FROM pg_attribute a ",
-                "JOIN pg_class c ON a.attrelid = c.oid ",
-                "JOIN pg_namespace n ON c.relnamespace = n.oid ",
-                "WHERE n.nspname = '{schema}' AND c.relname = '{pg_table}' ",
-                "  AND a.attnum > 0 AND NOT a.attisdropped AND a.attgenerated = '' ",
-                "ORDER BY a.attnum"
-            ),
-            schema = schema,
-            pg_table = pg_table
-        );
+        let publishes_stored_generated = self.refresh_publishes_stored_generated_on_conn(sql_conn);
+        let q = pg_cdc_live_attnums_query(schema, pg_table, publishes_stored_generated);
         let sets = sql_conn.simple_query(&q)?;
         let mut out = BTreeMap::new();
         if let Some(first) = sets.first() {
@@ -16142,8 +16214,16 @@ mod tests {
         }
         assert!(
             introspection.contains("a.attgenerated"),
-            "introspection must identify generated attributes so it can validate then skip them"
+            "introspection must identify generated attributes to validate publication support"
         );
+
+        let attnums_regular = pg_cdc_live_attnums_query("public", "events", false);
+        assert!(attnums_regular.contains("AND a.attgenerated = ''"));
+        assert!(!attnums_regular.contains("IN ('', 's')"));
+
+        let attnums_with_stored = pg_cdc_live_attnums_query("public", "events", true);
+        assert!(attnums_with_stored.contains("AND a.attgenerated IN ('', 's')"));
+        assert!(!attnums_with_stored.contains("a.attgenerated = ''"));
     }
 
     #[test]
@@ -20400,5 +20480,606 @@ mod tests {
             build_pg_count_sql("public", "t", Some("(region = 'eu'::text)")),
             "SELECT COUNT(*) FROM \"public\".\"t\" WHERE ((region = 'eu'::text))"
         );
+    }
+
+    enum MockSqlReply {
+        Rows(Vec<Vec<Option<String>>>),
+        CopyOut(Vec<String>),
+        Error(&'static str, &'static str),
+        CommandOk,
+    }
+
+    fn write_mock_pg_frame(stream: &mut std::net::TcpStream, tag: u8, payload: &[u8]) {
+        let len = (payload.len() + 4) as u32;
+        stream.write_all(&[tag]).unwrap();
+        stream.write_all(&len.to_be_bytes()).unwrap();
+        stream.write_all(payload).unwrap();
+    }
+
+    fn spawn_mock_pg_sql_client<F>(
+        server_version_num: u32,
+        mut handler: F,
+    ) -> (PgWireClient, std::thread::JoinHandle<()>)
+    where
+        F: FnMut(&str) -> MockSqlReply + Send + 'static,
+    {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = std::thread::spawn(move || {
+            let (mut srv, _) = listener.accept().unwrap();
+            srv.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut hdr = [0u8; 5];
+            while srv.read_exact(&mut hdr).is_ok() {
+                let tag = hdr[0];
+                let total_len = u32::from_be_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]) as usize;
+                let body_len = total_len.saturating_sub(4);
+                let mut body = vec![0u8; body_len];
+                if body_len > 0 && srv.read_exact(&mut body).is_err() {
+                    break;
+                }
+                if tag == b'X' {
+                    break;
+                }
+                if tag != b'Q' {
+                    continue;
+                }
+                let sql =
+                    String::from_utf8_lossy(body.strip_suffix(&[0]).unwrap_or(&body)).into_owned();
+                match handler(&sql) {
+                    MockSqlReply::Rows(rows) => {
+                        for row in rows {
+                            let mut payload = Vec::new();
+                            payload.extend_from_slice(&(row.len() as u16).to_be_bytes());
+                            for cell in row {
+                                match cell {
+                                    Some(val) => {
+                                        payload
+                                            .extend_from_slice(&(val.len() as i32).to_be_bytes());
+                                        payload.extend_from_slice(val.as_bytes());
+                                    }
+                                    None => {
+                                        payload.extend_from_slice(&(-1i32).to_be_bytes());
+                                    }
+                                }
+                            }
+                            write_mock_pg_frame(&mut srv, b'D', &payload);
+                        }
+                        write_mock_pg_frame(&mut srv, b'C', b"SELECT 0\0");
+                        write_mock_pg_frame(&mut srv, b'Z', b"I");
+                    }
+                    MockSqlReply::CopyOut(lines) => {
+                        write_mock_pg_frame(&mut srv, b'H', &[0, 0, 0]);
+                        for line in lines {
+                            let mut data = line.into_bytes();
+                            data.push(b'\n');
+                            write_mock_pg_frame(&mut srv, b'd', &data);
+                        }
+                        write_mock_pg_frame(&mut srv, b'c', &[]);
+                        write_mock_pg_frame(&mut srv, b'C', b"COPY 1\0");
+                        write_mock_pg_frame(&mut srv, b'Z', b"I");
+                    }
+                    MockSqlReply::Error(code, msg) => {
+                        let mut payload = Vec::new();
+                        payload.push(b'S');
+                        payload.extend_from_slice(b"ERROR\0");
+                        payload.push(b'C');
+                        payload.extend_from_slice(code.as_bytes());
+                        payload.push(0);
+                        payload.push(b'M');
+                        payload.extend_from_slice(msg.as_bytes());
+                        payload.push(0);
+                        payload.push(0);
+                        write_mock_pg_frame(&mut srv, b'E', &payload);
+                        write_mock_pg_frame(&mut srv, b'Z', b"I");
+                    }
+                    MockSqlReply::CommandOk => {
+                        write_mock_pg_frame(&mut srv, b'C', b"OK\0");
+                        write_mock_pg_frame(&mut srv, b'Z', b"I");
+                    }
+                }
+                srv.flush().unwrap();
+            }
+        });
+        let client_tcp = std::net::TcpStream::connect(addr).unwrap();
+        let client = PgWireClient {
+            stream: Some(MaybeTlsStream::Plain(client_tcp)),
+            timeout: Duration::from_secs(5),
+            cur_read_timeout: None,
+            read_buf: vec![0u8; 64 * 1024],
+            read_pos: 0,
+            read_end: 0,
+            backend_key: None,
+            server_version_num,
+            copy_out_aborted: false,
+            max_message_bytes: MAX_PG_WIRE_FRAME_BYTES,
+            max_copy_row_bytes: MAX_PG_COPY_LINE_BYTES,
+        };
+        (client, handle)
+    }
+
+    fn pg_attr_row(
+        name: &str,
+        oid: &str,
+        nullable: &str,
+        typmod: &str,
+        attnum: &str,
+        attgenerated: &str,
+    ) -> Vec<Option<String>> {
+        vec![
+            Some(name.to_string()),
+            Some(oid.to_string()),
+            Some(nullable.to_string()),
+            Some(typmod.to_string()),
+            Some(attnum.to_string()),
+            Some(attgenerated.to_string()),
+        ]
+    }
+
+    #[test]
+    fn test_fetch_publication_publishes_stored_generated_on_conn() {
+        // PostgreSQL 17 and earlier never publish generated columns and issue no catalog query.
+        let pg17_queries = Arc::new(Mutex::new(Vec::<String>::new()));
+        let pg17_q = Arc::clone(&pg17_queries);
+        let (mut conn17, srv17) = spawn_mock_pg_sql_client(170_000, move |sql| {
+            pg17_q.lock().unwrap().push(sql.to_string());
+            MockSqlReply::Rows(vec![vec![Some("s".to_string())]])
+        });
+        assert!(!fetch_publication_publishes_stored_generated_on_conn(
+            &mut conn17,
+            "pub_gen"
+        ));
+        conn17.terminate();
+        srv17.join().unwrap();
+        assert!(pg17_queries.lock().unwrap().is_empty());
+
+        // PostgreSQL 18 with pubgencols = 's' returns true.
+        let pg18_queries = Arc::new(Mutex::new(Vec::<String>::new()));
+        let pg18_q = Arc::clone(&pg18_queries);
+        let (mut conn18_s, srv18_s) = spawn_mock_pg_sql_client(180_000, move |sql| {
+            pg18_q.lock().unwrap().push(sql.to_string());
+            MockSqlReply::Rows(vec![vec![Some("s".to_string())]])
+        });
+        assert!(fetch_publication_publishes_stored_generated_on_conn(
+            &mut conn18_s,
+            "pub_gen"
+        ));
+        conn18_s.terminate();
+        srv18_s.join().unwrap();
+        assert_eq!(
+            pg18_queries.lock().unwrap().as_slice(),
+            ["SELECT pubgencols::text FROM pg_publication WHERE pubname = 'pub_gen'"]
+        );
+
+        // PostgreSQL 18 with pubgencols = 'n', absent row, or query error returns false.
+        let (mut conn18_n, srv18_n) = spawn_mock_pg_sql_client(180_000, |_| {
+            MockSqlReply::Rows(vec![vec![Some("n".to_string())]])
+        });
+        assert!(!fetch_publication_publishes_stored_generated_on_conn(
+            &mut conn18_n,
+            "pub_gen"
+        ));
+        conn18_n.terminate();
+        srv18_n.join().unwrap();
+
+        let (mut conn18_empty, srv18_empty) =
+            spawn_mock_pg_sql_client(180_000, |_| MockSqlReply::Rows(Vec::new()));
+        assert!(!fetch_publication_publishes_stored_generated_on_conn(
+            &mut conn18_empty,
+            "pub_gen"
+        ));
+        conn18_empty.terminate();
+        srv18_empty.join().unwrap();
+
+        let (mut conn18_err, srv18_err) = spawn_mock_pg_sql_client(180_000, |_| {
+            MockSqlReply::Error("42703", "column \"pubgencols\" does not exist")
+        });
+        assert!(!fetch_publication_publishes_stored_generated_on_conn(
+            &mut conn18_err,
+            "pub_gen"
+        ));
+        conn18_err.terminate();
+        srv18_err.join().unwrap();
+    }
+
+    #[test]
+    fn test_generated_columns_fail_closed_when_unpublished_and_allow_column_list() {
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_pg_cdc_gencols_unpub_{}_{}",
+            std::process::id(),
+            now_unix_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 1. PostgreSQL 17 table with stored generated column `b` fails closed with no DDL.
+        let sink17 = Arc::new(DdlRecordingSink::default());
+        let cfg17 = PgMirrorConfig::new(
+            "127.0.0.1",
+            5432,
+            "postgres",
+            "u",
+            "p",
+            "slot_gen17",
+            "pub_gen17",
+            dir.join("ck17.pgcd"),
+        );
+        let runner17 = PgMirrorRunner::new(cfg17, sink17.clone()).unwrap();
+        let (mut conn17, srv17) = spawn_mock_pg_sql_client(170_000, |sql| {
+            if sql.contains("FROM pg_attribute") {
+                MockSqlReply::Rows(vec![
+                    pg_attr_row("id", "20", "f", "-1", "1", ""),
+                    pg_attr_row("a", "20", "f", "-1", "2", ""),
+                    pg_attr_row("b", "20", "t", "-1", "3", "s"),
+                ])
+            } else {
+                MockSqlReply::Rows(Vec::new())
+            }
+        });
+        let err17 = runner17
+            .introspect_and_create_table(&mut conn17, "public", "orders")
+            .expect_err("PG 17 stored generated column must fail closed");
+        conn17.terminate();
+        srv17.join().unwrap();
+        assert!(matches!(err17, DbError::InvalidArgument(_)), "got {err17:?}");
+        assert!(is_fatal_cdc_error(&err17));
+        let msg17 = err17.to_string();
+        assert!(msg17.contains("public.orders"), "{msg17}");
+        assert!(msg17.contains("b"), "{msg17}");
+        assert!(msg17.contains("publication column list"), "{msg17}");
+        assert!(msg17.contains("publish_generated_columns = stored"), "{msg17}");
+        assert!(
+            sink17.ddl.lock().unwrap().is_empty(),
+            "failed introspection must not create target table"
+        );
+
+        // 2. PostgreSQL 18 with pubgencols = 'n' also fails closed with no DDL.
+        let sink18_n = Arc::new(DdlRecordingSink::default());
+        let cfg18_n = PgMirrorConfig::new(
+            "127.0.0.1",
+            5432,
+            "postgres",
+            "u",
+            "p",
+            "slot_gen18n",
+            "pub_gen18n",
+            dir.join("ck18n.pgcd"),
+        );
+        let runner18_n = PgMirrorRunner::new(cfg18_n, sink18_n.clone()).unwrap();
+        runner18_n.pg_catalog_available.store(true, Ordering::Release);
+        let (mut conn18_n, srv18_n) = spawn_mock_pg_sql_client(180_000, |sql| {
+            if sql.contains("pubgencols") {
+                MockSqlReply::Rows(vec![vec![Some("n".to_string())]])
+            } else if sql.contains("FROM pg_attribute") {
+                MockSqlReply::Rows(vec![
+                    pg_attr_row("id", "20", "f", "-1", "1", ""),
+                    pg_attr_row("a", "20", "f", "-1", "2", ""),
+                    pg_attr_row("b", "20", "t", "-1", "3", "s"),
+                ])
+            } else {
+                MockSqlReply::Rows(Vec::new())
+            }
+        });
+        let err18_n = runner18_n
+            .introspect_and_create_table(&mut conn18_n, "public", "orders")
+            .expect_err("PG 18 pubgencols='n' generated column must fail closed");
+        conn18_n.terminate();
+        srv18_n.join().unwrap();
+        assert!(
+            matches!(err18_n, DbError::InvalidArgument(_)),
+            "got {err18_n:?}"
+        );
+        let msg18_n = err18_n.to_string();
+        assert!(msg18_n.contains("public.orders") && msg18_n.contains("b"), "{msg18_n}");
+        assert!(sink18_n.ddl.lock().unwrap().is_empty());
+
+        // 3. PG 15+ publication column list excluding generated column `b` succeeds cleanly.
+        let sink_cl = Arc::new(DdlRecordingSink::default());
+        let cfg_cl = PgMirrorConfig::new(
+            "127.0.0.1",
+            5432,
+            "postgres",
+            "u",
+            "p",
+            "slot_gen_cl",
+            "pub_gen_cl",
+            dir.join("ck_cl.pgcd"),
+        );
+        let runner_cl = PgMirrorRunner::new(cfg_cl, sink_cl.clone()).unwrap();
+        runner_cl.pub_table_filters.lock().unwrap().insert(
+            "public.orders".to_string(),
+            PgPublicationTableFilter {
+                published_columns: Some(BTreeSet::from(["id".to_string(), "a".to_string()])),
+                row_filter: None,
+            },
+        );
+        let (mut conn_cl, srv_cl) = spawn_mock_pg_sql_client(170_000, |sql| {
+            if sql.contains("FROM pg_attribute") {
+                MockSqlReply::Rows(vec![
+                    pg_attr_row("id", "20", "f", "-1", "1", ""),
+                    pg_attr_row("a", "20", "f", "-1", "2", ""),
+                    pg_attr_row("b", "20", "t", "-1", "3", "s"),
+                ])
+            } else if sql.contains("relreplident") {
+                MockSqlReply::Rows(vec![vec![Some("d".to_string())]])
+            } else if sql.contains("indisprimary") {
+                MockSqlReply::Rows(vec![vec![Some("id".to_string())]])
+            } else {
+                MockSqlReply::Rows(Vec::new())
+            }
+        });
+        let meta_cl = runner_cl
+            .introspect_and_create_table(&mut conn_cl, "public", "orders")
+            .expect("publication column list omitting generated column must succeed");
+        conn_cl.terminate();
+        srv_cl.join().unwrap();
+        assert_eq!(
+            meta_cl.columns,
+            vec![("id".to_string(), 20, false), ("a".to_string(), 20, false)]
+        );
+        let ddl_cl = sink_cl.ddl.lock().unwrap();
+        assert!(!ddl_cl.is_empty());
+        assert!(ddl_cl[0].contains("`id`") && ddl_cl[0].contains("`a`"));
+        assert!(!ddl_cl[0].contains("`b`"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_generated_columns_pg18_stored_included_virtual_rejected_and_attnums_tracked() {
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_pg_cdc_gencols_pg18_{}_{}",
+            std::process::id(),
+            now_unix_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 1. PG 18 with pubgencols = 's' mirrors stored generated column `b` in DDL,
+        //    meta.columns, snapshot COPY column list, copied rows, and live attnum tracking.
+        let sink = Arc::new(DdlRecordingSink::default());
+        let cfg = PgMirrorConfig::new(
+            "127.0.0.1",
+            5432,
+            "postgres",
+            "u",
+            "p",
+            "slot_gen18s",
+            "pub_gen18s",
+            dir.join("ck18s.pgcd"),
+        );
+        let runner = PgMirrorRunner::new(cfg, sink.clone()).unwrap();
+        runner.pg_catalog_available.store(true, Ordering::Release);
+
+        let seen_sql = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen_sql_srv = Arc::clone(&seen_sql);
+        let (mut conn, srv) = spawn_mock_pg_sql_client(180_000, move |sql| {
+            seen_sql_srv.lock().unwrap().push(sql.to_string());
+            if sql.contains("pubgencols") {
+                MockSqlReply::Rows(vec![vec![Some("s".to_string())]])
+            } else if sql.contains("a.attgenerated") && sql.contains("a.atttypid") {
+                MockSqlReply::Rows(vec![
+                    pg_attr_row("id", "20", "f", "-1", "1", ""),
+                    pg_attr_row("a", "20", "f", "-1", "2", ""),
+                    pg_attr_row("b", "20", "t", "-1", "3", "s"),
+                ])
+            } else if sql.contains("a.attgenerated IN ('', 's')") {
+                MockSqlReply::Rows(vec![
+                    vec![Some("id".to_string()), Some("1".to_string())],
+                    vec![Some("a".to_string()), Some("2".to_string())],
+                    vec![Some("b".to_string()), Some("3".to_string())],
+                ])
+            } else if sql.contains("relreplident") {
+                MockSqlReply::Rows(vec![vec![Some("d".to_string())]])
+            } else if sql.contains("indisprimary") {
+                MockSqlReply::Rows(vec![vec![Some("id".to_string())]])
+            } else if sql.starts_with("COPY ") {
+                MockSqlReply::CopyOut(vec!["1\t5\t10".to_string()])
+            } else {
+                MockSqlReply::CommandOk
+            }
+        });
+
+        let mut ck = PgMirrorCheckpoint {
+            slot_name: "slot_gen18s".into(),
+            publication_name: "pub_gen18s".into(),
+            ..PgMirrorCheckpoint::default()
+        };
+        let shutdown = AtomicBool::new(false);
+        runner
+            .run_initial_snapshot(
+                &mut conn,
+                &[("public".to_string(), "orders".to_string())],
+                0x2000,
+                "snap_1",
+                &mut ck,
+                &shutdown,
+            )
+            .expect("PG 18 pubgencols='s' snapshot with stored generated column must succeed");
+
+        let live_attnums = runner
+            .fetch_live_pg_column_attnums_on_conn(&mut conn, "public", "orders")
+            .expect("live attnums query must succeed");
+        conn.terminate();
+        srv.join().unwrap();
+
+        let meta = ck.tables.get("public.orders").expect("table in checkpoint");
+        assert_eq!(
+            meta.columns,
+            vec![
+                ("id".to_string(), 20, false),
+                ("a".to_string(), 20, false),
+                ("b".to_string(), 20, true),
+            ]
+        );
+        let ddl = sink.ddl.lock().unwrap();
+        assert!(
+            ddl[0].contains("`b` Nullable(Int64)"),
+            "target CREATE TABLE DDL must include stored generated column: {}",
+            ddl[0]
+        );
+        let queries = seen_sql.lock().unwrap();
+        assert!(
+            queries.iter().any(|q| {
+                q == "COPY (SELECT \"id\", \"a\", \"b\" FROM \"public\".\"orders\") TO STDOUT (FORMAT text)"
+            }),
+            "snapshot COPY must include stored generated column `b`, got: {queries:?}"
+        );
+        assert!(
+            queries
+                .iter()
+                .any(|q| q.contains("AND a.attgenerated IN ('', 's')")),
+            "live attnum lookup must include stored generated columns on PG 18 pubgencols='s'"
+        );
+        let written = sink.rows.lock().unwrap();
+        assert_eq!(written.len(), 1);
+        assert_eq!(written[0].1.len(), 1);
+        assert_eq!(written[0].1[0].get("id"), Some(&JsonValue::Int(1)));
+        assert_eq!(written[0].1[0].get("a"), Some(&JsonValue::Int(5)));
+        assert_eq!(written[0].1[0].get("b"), Some(&JsonValue::Int(10)));
+        assert_eq!(live_attnums.get("b"), Some(&3));
+        assert_eq!(
+            runner
+                .introspected_ddl_cache
+                .lock()
+                .unwrap()
+                .get("public.orders")
+                .and_then(|st| st.attnums.get("b")),
+            Some(&3)
+        );
+
+        // 2. PG 18 with pubgencols = 's' still fails closed on virtual ('v') generated columns.
+        let sink_v = Arc::new(DdlRecordingSink::default());
+        let cfg_v = PgMirrorConfig::new(
+            "127.0.0.1",
+            5432,
+            "postgres",
+            "u",
+            "p",
+            "slot_gen18v",
+            "pub_gen18v",
+            dir.join("ck18v.pgcd"),
+        );
+        let runner_v = PgMirrorRunner::new(cfg_v, sink_v.clone()).unwrap();
+        runner_v.pg_catalog_available.store(true, Ordering::Release);
+        let (mut conn_v, srv_v) = spawn_mock_pg_sql_client(180_000, |sql| {
+            if sql.contains("pubgencols") {
+                MockSqlReply::Rows(vec![vec![Some("s".to_string())]])
+            } else if sql.contains("FROM pg_attribute") {
+                MockSqlReply::Rows(vec![
+                    pg_attr_row("id", "20", "f", "-1", "1", ""),
+                    pg_attr_row("a", "20", "f", "-1", "2", ""),
+                    pg_attr_row("b", "20", "t", "-1", "3", "s"),
+                    pg_attr_row("v", "20", "t", "-1", "4", "v"),
+                ])
+            } else {
+                MockSqlReply::Rows(Vec::new())
+            }
+        });
+        let err_v = runner_v
+            .introspect_and_create_table(&mut conn_v, "public", "orders")
+            .expect_err("PG 18 virtual generated column must fail closed");
+        conn_v.terminate();
+        srv_v.join().unwrap();
+        assert!(matches!(err_v, DbError::InvalidArgument(_)), "got {err_v:?}");
+        let msg_v = err_v.to_string();
+        assert!(msg_v.contains("public.orders") && msg_v.contains("[v]"), "{msg_v}");
+        assert!(sink_v.ddl.lock().unwrap().is_empty());
+
+        // 3. Unknown non-empty attgenerated values are conservatively rejected as unsupported.
+        let sink_u = Arc::new(DdlRecordingSink::default());
+        let cfg_u = PgMirrorConfig::new(
+            "127.0.0.1",
+            5432,
+            "postgres",
+            "u",
+            "p",
+            "slot_gen18u",
+            "pub_gen18u",
+            dir.join("ck18u.pgcd"),
+        );
+        let runner_u = PgMirrorRunner::new(cfg_u, sink_u.clone()).unwrap();
+        runner_u.pg_catalog_available.store(true, Ordering::Release);
+        let (mut conn_u, srv_u) = spawn_mock_pg_sql_client(180_000, |sql| {
+            if sql.contains("pubgencols") {
+                MockSqlReply::Rows(vec![vec![Some("s".to_string())]])
+            } else if sql.contains("FROM pg_attribute") {
+                MockSqlReply::Rows(vec![
+                    pg_attr_row("id", "20", "f", "-1", "1", ""),
+                    pg_attr_row("u", "20", "t", "-1", "2", "x"),
+                ])
+            } else {
+                MockSqlReply::Rows(Vec::new())
+            }
+        });
+        let err_u = runner_u
+            .introspect_and_create_table(&mut conn_u, "public", "orders")
+            .expect_err("unknown attgenerated value must fail closed");
+        conn_u.terminate();
+        srv_u.join().unwrap();
+        assert!(matches!(err_u, DbError::InvalidArgument(_)), "got {err_u:?}");
+        assert!(err_u.to_string().contains("[u]"), "{err_u}");
+        assert!(sink_u.ddl.lock().unwrap().is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_generated_columns_reserved_metadata_names_still_rejected_first() {
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_pg_cdc_gencols_reserved_{}_{}",
+            std::process::id(),
+            now_unix_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        for (label, version, catalog_available) in [
+            ("pg17", 170_000u32, false),
+            ("pg18_stored", 180_000u32, true),
+        ] {
+            let sink = Arc::new(DdlRecordingSink::default());
+            let cfg = PgMirrorConfig::new(
+                "127.0.0.1",
+                5432,
+                "postgres",
+                "u",
+                "p",
+                format!("slot_{label}"),
+                format!("pub_{label}"),
+                dir.join(format!("ck_{label}.pgcd")),
+            );
+            let runner = PgMirrorRunner::new(cfg, sink.clone()).unwrap();
+            runner
+                .pg_catalog_available
+                .store(catalog_available, Ordering::Release);
+            let (mut conn, srv) = spawn_mock_pg_sql_client(version, |sql| {
+                if sql.contains("pubgencols") {
+                    MockSqlReply::Rows(vec![vec![Some("s".to_string())]])
+                } else if sql.contains("FROM pg_attribute") {
+                    MockSqlReply::Rows(vec![
+                        pg_attr_row("id", "20", "f", "-1", "1", ""),
+                        pg_attr_row("_peerdb_version", "20", "t", "-1", "2", "s"),
+                    ])
+                } else {
+                    MockSqlReply::Rows(Vec::new())
+                }
+            });
+            let err = runner
+                .introspect_and_create_table(&mut conn, "public", "orders")
+                .expect_err("reserved metadata name on generated column must be rejected");
+            conn.terminate();
+            srv.join().unwrap();
+            assert!(
+                matches!(err, DbError::InvalidArgument(_)),
+                "{label}: got {err:?}"
+            );
+            let msg = err.to_string();
+            assert!(
+                msg.contains("public.orders")
+                    && msg.contains("_peerdb_version")
+                    && msg.contains("reserved for PeerDB pg-mirror metadata"),
+                "{label}: expected reserved-name error first, got: {msg}"
+            );
+            assert!(sink.ddl.lock().unwrap().is_empty(), "{label}: no DDL");
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

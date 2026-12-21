@@ -262,6 +262,14 @@ impl TrajectDb {
                 &stage.0.join("vectors.thnsw"),
                 keys.as_ref(),
             )?;
+            let mut staged_partition_files: Vec<String> = Vec::with_capacity(rebuilt.vector_partitions.len());
+            for (&dim, part) in &rebuilt.vector_partitions {
+                if !part.is_empty() {
+                    let fname = vector_partition_filename(dim);
+                    save_secondary_vector_index(part, &stage.0.join(&fname), keys.as_ref())?;
+                    staged_partition_files.push(fname);
+                }
+            }
             // The rebuilt sketches follow the current sketch input rule.
             fs::write(
                 stage.0.join(SKETCH_INPUT_STAMP_FILE),
@@ -396,38 +404,58 @@ impl TrajectDb {
                 Ordering::Relaxed,
             );
             // Updated spans whose vector the IVF index cannot return stay scored from HNSW or the
-            // explicit-vector sidecar (not only HNSW), also after compaction removes their old
+            // matching per-dimension HNSW partition, also after compaction removes their old
             // vector from the file. Erased spans are dropped first, since a linked record can keep
             // a vector under their ID in HNSW.
             let carried_delta = std::mem::take(&mut indexes.ivf_delta);
-            let carried_vectors = std::mem::take(&mut indexes.ivf_delta_vectors);
             let mut ivf_delta_tenants = std::mem::take(&mut indexes.ivf_delta_tenants);
-            let (ivf_delta, ivf_delta_vectors) = super::ivf_delta::retain_after_rebuild(
+            let carried_overflowed = indexes.ivf_delta_overflowed;
+            let remote_dim = load_remote_ivf_descriptor_dim(&root, keys.as_ref());
+            let ivf_delta = super::ivf_delta::retain_after_rebuild_with_partitions(
                 carried_delta,
-                carried_vectors,
                 &erased,
                 &traces,
                 next_ivf.as_deref(),
+                remote_dim,
                 &rebuilt.vector,
+                &rebuilt.vector_partitions,
                 false,
             );
             super::ivf_delta::prune_tenants(&mut ivf_delta_tenants, &ivf_delta);
+            let ivf_delta_overflowed =
+                carried_overflowed && (next_ivf.is_some() || remote_dim.is_some());
             let old = std::mem::replace(
                 &mut *indexes,
                 SecondaryIndexes {
                     fulltext: rebuilt.fulltext,
                     fulltext_complete: rebuilt.complete,
                     vector: rebuilt.vector,
+                    vector_partitions: rebuilt.vector_partitions,
+                    vector_partition_dims: rebuilt.vector_partition_dims,
+                    compression_profile: db.config.compression_profile,
+                    remote_ivf_dim: remote_dim,
                     ivf_vector: next_ivf,
                     ivf_covered_segments: coverage,
                     sketches_current: true,
                     ivf_delta,
-                    ivf_delta_vectors,
                     ivf_delta_tenants,
+                    ivf_delta_overflowed,
+                    ivf_delta_dirty: false,
                     dirty: true,
                 },
             );
             db.data_generation.fetch_add(1, Ordering::Release);
+            // Publish staged partition files and remove any stale ones before updating watermark.
+            for fname in &staged_partition_files {
+                fs::rename(stage.0.join(fname), dir.join(fname))?;
+            }
+            prune_stale_vector_partition_files(&dir, &indexes.vector_partitions);
+            let _ = save_ivf_delta_for_indexes(
+                &root,
+                &indexes,
+                watermark,
+                keys.as_ref(),
+            );
             // The watermark must never advance ahead of either backing file.
             for file in [
                 "fulltext.tidx",
@@ -439,6 +467,7 @@ impl TrajectDb {
             }
             crate::storage::kernel_io::sync_dir(dir)?;
             indexes.dirty = false;
+            indexes.ivf_delta_dirty = false;
             drop(indexes);
             drop(db);
             drop(_gate);

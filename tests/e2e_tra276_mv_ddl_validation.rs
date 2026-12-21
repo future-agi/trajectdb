@@ -584,3 +584,146 @@ fn migrations_dir_refuses_every_view_body_the_query_path_refuses() {
         );
     }
 }
+
+#[test]
+fn custom_table_mv_rename_column_guard() {
+    use trajectdb::error::DbError;
+
+    let dir = TempDirGuard::new("tdb_mv_rename_guard");
+    let db = TrajectDb::open(DbConfig::new(&dir.0)).expect("open db");
+
+    db.query(
+        "CREATE TABLE events (category String, value Float64, extra String) \
+         ENGINE = MergeTree ORDER BY category",
+    )
+    .expect("create events");
+    db.query(
+        "CREATE TABLE events_agg_target (category String, total AggregateFunction(sum, Float64)) \
+         ENGINE = AggregatingMergeTree ORDER BY category",
+    )
+    .expect("create target");
+    db.query("INSERT INTO events VALUES ('x', 1.0, 'a')")
+        .expect("insert initial row");
+    db.query(
+        "CREATE MATERIALIZED VIEW events_agg TO events_agg_target POPULATE AS \
+         SELECT category, sumState(value) AS total FROM events GROUP BY category",
+    )
+    .expect("create incremental mv");
+
+    let before = db
+        .query("SELECT category, sumMerge(total) AS total FROM events_agg_target GROUP BY category ORDER BY category")
+        .expect("query initial mv");
+    assert_eq!(before.rows.len(), 1);
+    assert_eq!(before.rows[0][0], JsonValue::String("x".into()));
+    assert!((before.rows[0][1].as_f64().unwrap() - 1.0).abs() < 1e-9);
+
+    // Renaming a referenced group-key column must fail with InvalidArgument naming the MV.
+    let err_key = db
+        .query("ALTER TABLE events RENAME COLUMN category TO category2")
+        .expect_err("renaming referenced group key column must fail");
+    assert!(
+        matches!(err_key, DbError::InvalidArgument(_)),
+        "expected InvalidArgument, got {err_key:?}"
+    );
+    let err_key_msg = err_key.to_string();
+    assert!(
+        err_key_msg.contains("events_agg") && err_key_msg.contains("category"),
+        "error must name the dependent MV and column, got: {err_key_msg}"
+    );
+
+    // Renaming a referenced aggregate-argument column must also fail naming the MV.
+    let err_agg = db
+        .query("ALTER TABLE events RENAME COLUMN value TO value2")
+        .expect_err("renaming referenced aggregate argument column must fail");
+    assert!(
+        matches!(err_agg, DbError::InvalidArgument(_)),
+        "expected InvalidArgument, got {err_agg:?}"
+    );
+    assert!(
+        err_agg.to_string().contains("events_agg"),
+        "error must name events_agg, got: {err_agg}"
+    );
+
+    // Subsequent inserts still feed the MV accurately with no NULL group keys.
+    db.query("INSERT INTO events VALUES ('y', 2.5, 'b')")
+        .expect("insert second row");
+    let after_insert = db
+        .query("SELECT category, sumMerge(total) AS total FROM events_agg_target GROUP BY category ORDER BY category")
+        .expect("query mv after insert");
+    assert_eq!(after_insert.rows.len(), 2);
+    assert_eq!(after_insert.rows[0][0], JsonValue::String("x".into()));
+    assert!((after_insert.rows[0][1].as_f64().unwrap() - 1.0).abs() < 1e-9);
+    assert_eq!(after_insert.rows[1][0], JsonValue::String("y".into()));
+    assert!((after_insert.rows[1][1].as_f64().unwrap() - 2.5).abs() < 1e-9);
+
+    // Renaming an unreferenced column succeeds cleanly.
+    db.query("ALTER TABLE events RENAME COLUMN extra TO extra2")
+        .expect("renaming unreferenced column must succeed");
+    db.query("INSERT INTO events VALUES ('x', 3.0, 'c')")
+        .expect("insert after unreferenced rename");
+    let after_unreferenced = db
+        .query("SELECT category, sumMerge(total) AS total FROM events_agg_target GROUP BY category ORDER BY category")
+        .expect("query mv after unreferenced rename");
+    assert_eq!(after_unreferenced.rows.len(), 2);
+    assert_eq!(after_unreferenced.rows[0][0], JsonValue::String("x".into()));
+    assert!((after_unreferenced.rows[0][1].as_f64().unwrap() - 4.0).abs() < 1e-9);
+    assert_eq!(after_unreferenced.rows[1][0], JsonValue::String("y".into()));
+    assert!((after_unreferenced.rows[1][1].as_f64().unwrap() - 2.5).abs() < 1e-9);
+
+    // IF EXISTS on a missing column stays a clean no-op; without IF EXISTS returns NotFound.
+    db.query("ALTER TABLE events RENAME COLUMN IF EXISTS nonexistent TO other")
+        .expect("IF EXISTS missing column should be a no-op");
+    let err_missing = db
+        .query("ALTER TABLE events RENAME COLUMN nonexistent TO other")
+        .expect_err("missing column without IF EXISTS must fail");
+    assert!(
+        matches!(err_missing, DbError::NotFound(_)),
+        "expected NotFound, got {err_missing:?}"
+    );
+
+    // After dropping the dependent MV, renaming the column succeeds cleanly.
+    db.query("DROP MATERIALIZED VIEW events_agg")
+        .expect("drop events_agg");
+    db.query("ALTER TABLE events RENAME COLUMN category TO category2")
+        .expect("rename after dropping dependent MV must succeed");
+}
+
+#[test]
+fn custom_table_mv_rename_column_guard_apply_level_parity() {
+    use trajectdb::cluster::apply_level::{
+        ApplyLevelScope, LEVEL_MV_RENAME_COLUMN_GUARD, replicated_apply_below,
+    };
+    use trajectdb::error::DbError;
+
+    let dir = TempDirGuard::new("tdb_mv_rename_level");
+    let db = TrajectDb::open(DbConfig::new(&dir.0)).expect("open db");
+
+    db.query(
+        "CREATE TABLE events_lvl (category String, value Float64) \
+         ENGINE = MergeTree ORDER BY category",
+    )
+    .expect("create events_lvl");
+    db.query(
+        "CREATE MATERIALIZED VIEW events_lvl_agg TO events_lvl_target POPULATE AS \
+         SELECT category, sumState(value) AS total FROM events_lvl GROUP BY category",
+    )
+    .expect("create mv");
+
+    // Level 2 enforces the dependency guard.
+    {
+        let _lvl2 = ApplyLevelScope::enter(2);
+        assert!(!replicated_apply_below(LEVEL_MV_RENAME_COLUMN_GUARD));
+        let err = db
+            .query("ALTER TABLE events_lvl RENAME COLUMN category TO category2")
+            .expect_err("level 2 must reject renaming referenced column");
+        assert!(matches!(err, DbError::InvalidArgument(_)));
+    }
+
+    // Level 1 preserves pre-guard replicated apply behavior.
+    {
+        let _lvl1 = ApplyLevelScope::enter(1);
+        assert!(replicated_apply_below(LEVEL_MV_RENAME_COLUMN_GUARD));
+        db.query("ALTER TABLE events_lvl RENAME COLUMN category TO category2")
+            .expect("level 1 must preserve legacy rename behavior");
+    }
+}

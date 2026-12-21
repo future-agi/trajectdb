@@ -63,12 +63,14 @@
 //! - its `last_apply_error` starts with `index=<applied + 1> ` and names
 //!   `unknown MultiRaftCmd op 'routed_replication_barrier'`, and its `apply_error_count` is at
 //!   least 1;
-//! - its commit index is its applied index plus 1 (its log ends at the barrier, and the request
-//!   that brought the barrier committed it) and at most the leader's commit index. The commit
-//!   index need only be above the applied index for a replica that ran the candidate before a
-//!   rollback, which may hold later entries it stored then, and under a previous-build leader
-//!   (one that a rollback left on the previous build), which sends every entry after the
-//!   barrier and commits them on the halted replica too;
+//! - its commit index is strictly above its applied index (`committed > applied`) and at most
+//!   the leader's commit index. Under rules (a)–(c) of `log_entry_goes_on_legacy_action`, a
+//!   candidate leader sends baseline legacy-op entries (rule a), committed barriers (rule b), and
+//!   entries proposed by a previous-build leader without post-1.12.0 envelope keys (rule c) on
+//!   the legacy action, so entries matching (a) or (c) after the barrier (as well as entries
+//!   stored before a rollback or sent by a previous-build leader) can legitimately advance the
+//!   halted replica's commit index past `applied + 1` while its applied index stays halted at the
+//!   barrier;
 //! - it answers `/readyz` with 503.
 //!
 //! Silent, under a candidate leader, only for a replica that the barrier cannot have reached,
@@ -1347,9 +1349,6 @@ struct Cluster {
     /// check or run the candidate since, so it may lag silently (see the top of this file): it
     /// may have applied the current term's routed-replication barrier on the candidate.
     rollback_lag: Vec<bool>,
-    /// Per replica, whether it was rolled back from the candidate and has not run the candidate
-    /// since. Such a replica may hold entries past a barrier that it stored on the candidate.
-    rolled_back: Vec<bool>,
     /// Per shard, whether every replica of the shard has ever been up on the candidate at the
     /// same time (the earliest point at which voter-gated adoption may advance `apply_level`).
     all_upgraded_seen: Vec<bool>,
@@ -1384,7 +1383,6 @@ impl Cluster {
             procs: (0..n).map(|_| None).collect(),
             builds: vec![Build::Previous; n],
             rollback_lag: vec![false; n],
-            rolled_back: vec![false; n],
             all_upgraded_seen: vec![previous == candidate; shards],
             coord_addr: loopback_addr(),
             coord: None,
@@ -1607,21 +1605,15 @@ impl Cluster {
 
     /// Whether running replica `r`, with status `st`, has halted at a routed-replication
     /// barrier: it runs the previous build, which is a different binary from the candidate, and
-    /// its apply stopped at the entry after its applied index with [`BARRIER_HALT_ERROR`]. The
-    /// request that brought the barrier also committed it, and nothing after it reaches such a
-    /// replica from a candidate leader, so its commit index is its applied index plus 1. The
-    /// commit index need only be above the applied index in two cases. A replica that was rolled
-    /// back may hold later entries that it stored on the candidate, and an empty AppendEntries
-    /// after them can commit them. A `leader` on the previous build (a rollback can leave one in
-    /// charge) sends every entry after the barrier and commits them on the halted replica too.
-    fn halted_at_barrier(
-        &self,
-        r: usize,
-        st: &JsonValue,
-        applied: u64,
-        committed: u64,
-        leader: usize,
-    ) -> bool {
+    /// its apply stopped at the entry after its applied index with [`BARRIER_HALT_ERROR`]. Under
+    /// rules (a)–(c) of `log_entry_goes_on_legacy_action`, a candidate leader sends baseline
+    /// legacy-op entries (rule a), committed barriers (rule b), and entries proposed by a
+    /// previous-build leader (rule c) on the legacy action; entries matching (a) or (c) after the
+    /// barrier (as well as entries stored before a rollback or sent by a previous-build leader)
+    /// can advance the halted replica's commit index past `applied + 1`, so any
+    /// `committed > applied` (bounded by `committed <= leader_commit` in
+    /// [`Self::converged_index`]) is accepted while apply remains halted at `applied + 1`.
+    fn halted_at_barrier(&self, r: usize, st: &JsonValue, applied: u64, committed: u64) -> bool {
         if self.previous == self.candidate || self.builds[r] != Build::Previous {
             return false;
         }
@@ -1633,12 +1625,7 @@ impl Cluster {
             .get("apply_error_count")
             .and_then(JsonValue::as_u64)
             .unwrap_or(0);
-        let commit_ok = if self.rolled_back[r] || self.builds[leader] == Build::Previous {
-            committed > applied
-        } else {
-            committed == applied + 1
-        };
-        commit_ok
+        committed > applied
             && error_count >= 1
             && last_error.starts_with(&format!("index={} ", applied + 1))
             && last_error.contains(BARRIER_HALT_ERROR)
@@ -1670,7 +1657,7 @@ impl Cluster {
             if committed > commit {
                 return None;
             }
-            let halted = self.halted_at_barrier(r, &st, applied, committed, leader);
+            let halted = self.halted_at_barrier(r, &st, applied, committed);
             if !halted {
                 if !self.silent_lag_allowed(r, &st, leader, &leader_st) || applied != committed {
                     return None;
@@ -1724,11 +1711,11 @@ impl Cluster {
                 Instant::now() < deadline,
                 "{label}: the running replicas of shard {shard} did not reach one applied index \
                  (only a previous-build replica may stay below it, with no change for \
-                 {LAG_HOLD:?}: halted at a routed-replication barrier with its commit index one \
-                 above its applied index and `{BARRIER_HALT_ERROR}` at that index, or, under a \
-                 candidate leader and after a rollback or when it needs a snapshot, with its \
-                 commit index equal to its applied index, no apply error and an \
-                 apply_error_count of 0): {}",
+                 {LAG_HOLD:?}: halted at a routed-replication barrier with its commit index above \
+                 its applied index, at most the leader's commit index, and `{BARRIER_HALT_ERROR}` \
+                 at `applied + 1`, or, under a candidate leader and after a rollback or when it \
+                 needs a snapshot, with its commit index equal to its applied index, no apply \
+                 error and an apply_error_count of 0): {}",
                 self.describe_shard(shard)
             );
             thread::sleep(Duration::from_millis(50));
@@ -2202,14 +2189,12 @@ impl Cluster {
         match step {
             Step::Restart { replica, build } => {
                 // A rollback: the replica may have applied the current term's barrier on the
-                // candidate, and it may hold entries past a barrier that it stored there.
+                // candidate.
                 let was_candidate = self.builds[replica] == Build::Candidate;
                 if build == Build::Previous && was_candidate {
                     self.rollback_lag[replica] = true;
-                    self.rolled_back[replica] = true;
                 } else if build == Build::Candidate {
                     self.rollback_lag[replica] = false;
-                    self.rolled_back[replica] = false;
                 }
                 self.stop_replica(replica);
                 self.spawn_replica(replica, build);
@@ -2228,7 +2213,6 @@ impl Cluster {
             Step::Rejoin { replica, build } => {
                 if build == Build::Candidate {
                     self.rollback_lag[replica] = false;
-                    self.rolled_back[replica] = false;
                 }
                 self.spawn_replica(replica, build);
                 self.wait_replica_healthy(replica);

@@ -63,9 +63,18 @@ pub const KAFKA_API_LIST_OFFSETS: i16 = 2;
 pub const KAFKA_API_METADATA: i16 = 3;
 pub const KAFKA_API_OFFSET_COMMIT: i16 = 8;
 pub const KAFKA_API_OFFSET_FETCH: i16 = 9;
+pub const KAFKA_API_FIND_COORDINATOR: i16 = 10;
 pub const KAFKA_API_SASL_HANDSHAKE: i16 = 17;
 pub const KAFKA_API_API_VERSIONS: i16 = 18;
 pub const KAFKA_API_SASL_AUTHENTICATE: i16 = 36;
+
+// Kafka coordinator protocol error codes
+const KAFKA_ERR_COORDINATOR_LOAD_IN_PROGRESS: i16 = 14;
+const KAFKA_ERR_COORDINATOR_NOT_AVAILABLE: i16 = 15;
+const KAFKA_ERR_NOT_COORDINATOR: i16 = 16;
+
+const KAFKA_COORDINATOR_MAX_ATTEMPTS: usize = 5;
+const KAFKA_COORDINATOR_BACKOFF_MS: [u64; 4] = [100, 150, 250, 400];
 
 static NATS_INBOX_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -1371,6 +1380,13 @@ pub struct KafkaBrokerInfo {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KafkaCoordinator {
+    pub node_id: i32,
+    pub host: String,
+    pub port: i32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KafkaPartitionMeta {
     pub error_code: i16,
     pub partition_index: i32,
@@ -1813,6 +1829,49 @@ impl KafkaWireClient {
         )))
     }
 
+    /// `FindCoordinator` (API key `10`, v0) — discover the consumer group coordinator broker.
+    pub fn find_coordinator(&mut self, group_id: &str) -> Result<KafkaCoordinator> {
+        self.find_coordinator_with_code(group_id).map_err(|(_, e)| e)
+    }
+
+    pub(crate) fn find_coordinator_with_code(
+        &mut self,
+        group_id: &str,
+    ) -> std::result::Result<KafkaCoordinator, (Option<i16>, DbError)> {
+        let mut w = KafkaWireWriter::new();
+        w.write_string(group_id).map_err(|e| (None, e))?;
+
+        let resp = self
+            .send_rpc(KAFKA_API_FIND_COORDINATOR, 0, w.as_slice(), false)
+            .map_err(|e| (None, e))?;
+        let mut r = KafkaWireReader::new(&resp);
+        let error_code = r.read_i16().map_err(|e| (None, e))?;
+        if error_code != 0 {
+            return Err((
+                Some(error_code),
+                DbError::Http(format!(
+                    "Kafka FindCoordinator error_code={error_code} for group '{group_id}'"
+                )),
+            ));
+        }
+        let node_id = r.read_i32().map_err(|e| (None, e))?;
+        let host = r.read_string().map_err(|e| (None, e))?;
+        let port = r.read_i32().map_err(|e| (None, e))?;
+        if host.trim().is_empty() || port <= 0 || u16::try_from(port).is_err() {
+            return Err((
+                None,
+                DbError::Codec(format!(
+                    "Kafka FindCoordinator returned invalid endpoint '{host}:{port}'"
+                )),
+            ));
+        }
+        Ok(KafkaCoordinator {
+            node_id,
+            host,
+            port,
+        })
+    }
+
     /// `OffsetCommit` (API key `8`, v2).
     pub fn offset_commit(
         &mut self,
@@ -1822,40 +1881,60 @@ impl KafkaWireClient {
         committed_offset: i64,
         metadata: Option<&str>,
     ) -> Result<()> {
+        self.offset_commit_with_code(group_id, topic, partition, committed_offset, metadata)
+            .map_err(|(_, e)| e)
+    }
+
+    pub(crate) fn offset_commit_with_code(
+        &mut self,
+        group_id: &str,
+        topic: &str,
+        partition: i32,
+        committed_offset: i64,
+        metadata: Option<&str>,
+    ) -> std::result::Result<(), (Option<i16>, DbError)> {
         let mut w = KafkaWireWriter::new();
-        w.write_string(group_id)?;
+        w.write_string(group_id).map_err(|e| (None, e))?;
         w.write_i32(-1); // generation_id (-1 for standalone commit)
-        w.write_string("")?; // member_id
+        w.write_string("").map_err(|e| (None, e))?; // member_id
         w.write_i64(-1); // retention_time_ms
         w.write_i32(1); // 1 topic
-        w.write_string(topic)?;
+        w.write_string(topic).map_err(|e| (None, e))?;
         w.write_i32(1); // 1 partition
         w.write_i32(partition);
         w.write_i64(committed_offset);
-        w.write_nullable_string(metadata)?;
+        w.write_nullable_string(metadata).map_err(|e| (None, e))?;
 
-        let resp = self.send_rpc(KAFKA_API_OFFSET_COMMIT, 2, w.as_slice(), false)?;
+        let resp = self
+            .send_rpc(KAFKA_API_OFFSET_COMMIT, 2, w.as_slice(), false)
+            .map_err(|e| (None, e))?;
         let mut r = KafkaWireReader::new(&resp);
-        let t_count = r.read_array_len()?;
+        let t_count = r.read_array_len().map_err(|e| (None, e))?;
         for _ in 0..t_count {
-            let t_name = r.read_string()?;
-            let p_count = r.read_array_len()?;
+            let t_name = r.read_string().map_err(|e| (None, e))?;
+            let p_count = r.read_array_len().map_err(|e| (None, e))?;
             for _ in 0..p_count {
-                let p_idx = r.read_i32()?;
-                let error_code = r.read_i16()?;
+                let p_idx = r.read_i32().map_err(|e| (None, e))?;
+                let error_code = r.read_i16().map_err(|e| (None, e))?;
                 if t_name == topic && p_idx == partition {
                     if error_code != 0 {
-                        return Err(DbError::Http(format!(
-                            "Kafka OffsetCommit error_code={error_code}"
-                        )));
+                        return Err((
+                            Some(error_code),
+                            DbError::Http(format!(
+                                "Kafka OffsetCommit error_code={error_code}"
+                            )),
+                        ));
                     }
                     return Ok(());
                 }
             }
         }
-        Err(DbError::NotFound(format!(
-            "Kafka OffsetCommit missing response for {topic}[{partition}]"
-        )))
+        Err((
+            None,
+            DbError::NotFound(format!(
+                "Kafka OffsetCommit missing response for {topic}[{partition}]"
+            )),
+        ))
     }
 
     /// `OffsetFetch` (API key `9`, v1). Returns `partition -> committed_offset` (`-1` if none).
@@ -1865,32 +1944,47 @@ impl KafkaWireClient {
         topic: &str,
         partitions: &[i32],
     ) -> Result<BTreeMap<i32, i64>> {
+        self.offset_fetch_with_code(group_id, topic, partitions)
+            .map_err(|(_, e)| e)
+    }
+
+    pub(crate) fn offset_fetch_with_code(
+        &mut self,
+        group_id: &str,
+        topic: &str,
+        partitions: &[i32],
+    ) -> std::result::Result<BTreeMap<i32, i64>, (Option<i16>, DbError)> {
         let mut w = KafkaWireWriter::new();
-        w.write_string(group_id)?;
+        w.write_string(group_id).map_err(|e| (None, e))?;
         w.write_i32(1); // 1 topic
-        w.write_string(topic)?;
+        w.write_string(topic).map_err(|e| (None, e))?;
         w.write_i32(partitions.len() as i32);
         for &p in partitions {
             w.write_i32(p);
         }
 
-        let resp = self.send_rpc(KAFKA_API_OFFSET_FETCH, 1, w.as_slice(), false)?;
+        let resp = self
+            .send_rpc(KAFKA_API_OFFSET_FETCH, 1, w.as_slice(), false)
+            .map_err(|e| (None, e))?;
         let mut r = KafkaWireReader::new(&resp);
         let mut out = BTreeMap::new();
-        let t_count = r.read_array_len()?;
+        let t_count = r.read_array_len().map_err(|e| (None, e))?;
         for _ in 0..t_count {
-            let t_name = r.read_string()?;
-            let p_count = r.read_array_len()?;
+            let t_name = r.read_string().map_err(|e| (None, e))?;
+            let p_count = r.read_array_len().map_err(|e| (None, e))?;
             for _ in 0..p_count {
-                let p_idx = r.read_i32()?;
-                let offset = r.read_i64()?;
-                let _meta = r.read_nullable_string()?;
-                let error_code = r.read_i16()?;
+                let p_idx = r.read_i32().map_err(|e| (None, e))?;
+                let offset = r.read_i64().map_err(|e| (None, e))?;
+                let _meta = r.read_nullable_string().map_err(|e| (None, e))?;
+                let error_code = r.read_i16().map_err(|e| (None, e))?;
                 if t_name == topic {
                     if error_code != 0 {
-                        return Err(DbError::Http(format!(
-                            "Kafka OffsetFetch error_code={error_code} for {topic}[{p_idx}]"
-                        )));
+                        return Err((
+                            Some(error_code),
+                            DbError::Http(format!(
+                                "Kafka OffsetFetch error_code={error_code} for {topic}[{p_idx}]"
+                            )),
+                        ));
                     }
                     out.insert(p_idx, offset);
                 }
@@ -2048,6 +2142,255 @@ impl KafkaWireClient {
             )));
         }
         Ok(())
+    }
+}
+
+#[inline]
+fn is_retryable_coordinator_error(code: i16) -> bool {
+    matches!(
+        code,
+        KAFKA_ERR_COORDINATOR_LOAD_IN_PROGRESS
+            | KAFKA_ERR_COORDINATOR_NOT_AVAILABLE
+            | KAFKA_ERR_NOT_COORDINATOR
+    )
+}
+
+fn normalize_kafka_host(host: &str) -> String {
+    let trimmed = host.trim();
+    let unbracketed = trimmed
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(trimmed);
+    unbracketed.to_ascii_lowercase()
+}
+
+fn format_kafka_host_port(host: &str, port: u16) -> String {
+    let trimmed = host.trim();
+    let unbracketed = trimmed
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(trimmed);
+    if unbracketed.contains(':') {
+        format!("[{unbracketed}]:{port}")
+    } else {
+        format!("{unbracketed}:{port}")
+    }
+}
+
+struct CoordinatorConnectCtx<'a> {
+    brokers: &'a [String],
+    base_cfg: &'a KafkaClientConfig,
+    tls_cfg: Option<&'a TlsClientConfig>,
+}
+
+fn find_coordinator_with_retries(
+    bootstrap_client: &mut KafkaWireClient,
+    ctx: &CoordinatorConnectCtx<'_>,
+    group_id: &str,
+) -> Result<KafkaCoordinator> {
+    let mut last_err: Option<DbError> = None;
+    for attempt in 0..KAFKA_COORDINATOR_MAX_ATTEMPTS {
+        match bootstrap_client.find_coordinator_with_code(group_id) {
+            Ok(coord) => return Ok(coord),
+            Err((Some(code), err)) if is_retryable_coordinator_error(code) => {
+                last_err = Some(err);
+            }
+            Err((Some(_), err)) => return Err(err),
+            Err((None, err)) => {
+                last_err = Some(err);
+                let mut found_retryable = false;
+                for alt_broker in ctx.brokers.iter().skip(1) {
+                    let mut alt_cfg = ctx.base_cfg.clone();
+                    alt_cfg.broker = alt_broker.clone();
+                    match KafkaWireClient::connect(&alt_cfg, ctx.tls_cfg) {
+                        Ok(mut alt_client) => {
+                            match alt_client.find_coordinator_with_code(group_id) {
+                                Ok(coord) => return Ok(coord),
+                                Err((Some(code), e)) if is_retryable_coordinator_error(code) => {
+                                    last_err = Some(e);
+                                    found_retryable = true;
+                                }
+                                Err((Some(_), e)) => return Err(e),
+                                Err((None, e)) => {
+                                    last_err = Some(e);
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            last_err = Some(e);
+                        }
+                    }
+                }
+                if !found_retryable
+                    && !matches!(
+                        last_err,
+                        Some(DbError::Io(_) | DbError::Timeout(_) | DbError::Http(_))
+                    )
+                    && let Some(err) = last_err
+                {
+                    return Err(err);
+                }
+                if attempt + 1 < KAFKA_COORDINATOR_MAX_ATTEMPTS
+                    && let Ok(reconnected) = KafkaWireClient::connect(ctx.base_cfg, ctx.tls_cfg)
+                {
+                    *bootstrap_client = reconnected;
+                }
+            }
+        }
+        if attempt + 1 < KAFKA_COORDINATOR_MAX_ATTEMPTS {
+            let delay = KAFKA_COORDINATOR_BACKOFF_MS
+                [attempt.min(KAFKA_COORDINATOR_BACKOFF_MS.len() - 1)];
+            std::thread::sleep(Duration::from_millis(delay));
+        }
+    }
+    Err(last_err.unwrap_or_else(|| {
+        DbError::Http(format!(
+            "Kafka FindCoordinator failed for group '{group_id}' after {KAFKA_COORDINATOR_MAX_ATTEMPTS} attempts"
+        ))
+    }))
+}
+
+struct KafkaCoordinatorSession {
+    base_endpoint: (String, u16),
+    dedicated: Option<((String, u16), KafkaWireClient)>,
+    uses_bootstrap: Option<bool>,
+}
+
+impl KafkaCoordinatorSession {
+    fn new(base_cfg: &KafkaClientConfig) -> Result<Self> {
+        let (host, port) = parse_host_port(&base_cfg.broker, Some(9092))?;
+        Ok(Self {
+            base_endpoint: (normalize_kafka_host(&host), port),
+            dedicated: None,
+            uses_bootstrap: None,
+        })
+    }
+
+    fn ensure_connected(
+        &mut self,
+        bootstrap_client: &mut KafkaWireClient,
+        ctx: &CoordinatorConnectCtx<'_>,
+        group_id: &str,
+        force_refresh: bool,
+    ) -> Result<()> {
+        if !force_refresh && self.uses_bootstrap.is_some() {
+            return Ok(());
+        }
+        let coord = find_coordinator_with_retries(bootstrap_client, ctx, group_id)?;
+        let coord_port = u16::try_from(coord.port).map_err(|_| {
+            DbError::Codec(format!(
+                "Kafka FindCoordinator returned out-of-range port {}",
+                coord.port
+            ))
+        })?;
+        let endpoint = (normalize_kafka_host(&coord.host), coord_port);
+        if endpoint == self.base_endpoint {
+            self.dedicated = None;
+            self.uses_bootstrap = Some(true);
+            return Ok(());
+        }
+        if let Some((ref cur_ep, _)) = self.dedicated
+            && *cur_ep == endpoint
+        {
+            self.uses_bootstrap = Some(false);
+            return Ok(());
+        }
+        let mut coord_cfg = ctx.base_cfg.clone();
+        coord_cfg.broker = format_kafka_host_port(&coord.host, coord_port);
+        let coord_client = KafkaWireClient::connect(&coord_cfg, ctx.tls_cfg)?;
+        self.dedicated = Some((endpoint, coord_client));
+        self.uses_bootstrap = Some(false);
+        Ok(())
+    }
+
+    fn client_mut<'a>(
+        &'a mut self,
+        bootstrap_client: &'a mut KafkaWireClient,
+    ) -> &'a mut KafkaWireClient {
+        if self.uses_bootstrap == Some(false)
+            && let Some((_, ref mut coord_client)) = self.dedicated
+        {
+            return coord_client;
+        }
+        bootstrap_client
+    }
+
+    fn offset_fetch_with_retry(
+        &mut self,
+        bootstrap_client: &mut KafkaWireClient,
+        ctx: &CoordinatorConnectCtx<'_>,
+        group_id: &str,
+        topic: &str,
+        partitions: &[i32],
+    ) -> Result<BTreeMap<i32, i64>> {
+        let mut force_refresh = false;
+        let mut last_err: Option<DbError> = None;
+        for attempt in 0..KAFKA_COORDINATOR_MAX_ATTEMPTS {
+            self.ensure_connected(bootstrap_client, ctx, group_id, force_refresh)?;
+            match self
+                .client_mut(bootstrap_client)
+                .offset_fetch_with_code(group_id, topic, partitions)
+            {
+                Ok(offsets) => return Ok(offsets),
+                Err((Some(code), err)) if is_retryable_coordinator_error(code) => {
+                    last_err = Some(err);
+                    force_refresh = true;
+                    if attempt + 1 < KAFKA_COORDINATOR_MAX_ATTEMPTS {
+                        let delay = KAFKA_COORDINATOR_BACKOFF_MS
+                            [attempt.min(KAFKA_COORDINATOR_BACKOFF_MS.len() - 1)];
+                        std::thread::sleep(Duration::from_millis(delay));
+                    }
+                }
+                Err((_, err)) => return Err(err),
+            }
+        }
+        Err(last_err.unwrap_or_else(|| {
+            DbError::Http(format!(
+                "Kafka OffsetFetch failed for group '{group_id}' after {KAFKA_COORDINATOR_MAX_ATTEMPTS} attempts"
+            ))
+        }))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn offset_commit_with_retry(
+        &mut self,
+        bootstrap_client: &mut KafkaWireClient,
+        ctx: &CoordinatorConnectCtx<'_>,
+        group_id: &str,
+        topic: &str,
+        partition: i32,
+        committed_offset: i64,
+        metadata: Option<&str>,
+    ) -> Result<()> {
+        let mut force_refresh = false;
+        let mut last_err: Option<DbError> = None;
+        for attempt in 0..KAFKA_COORDINATOR_MAX_ATTEMPTS {
+            self.ensure_connected(bootstrap_client, ctx, group_id, force_refresh)?;
+            match self.client_mut(bootstrap_client).offset_commit_with_code(
+                group_id,
+                topic,
+                partition,
+                committed_offset,
+                metadata,
+            ) {
+                Ok(()) => return Ok(()),
+                Err((Some(code), err)) if is_retryable_coordinator_error(code) => {
+                    last_err = Some(err);
+                    force_refresh = true;
+                    if attempt + 1 < KAFKA_COORDINATOR_MAX_ATTEMPTS {
+                        let delay = KAFKA_COORDINATOR_BACKOFF_MS
+                            [attempt.min(KAFKA_COORDINATOR_BACKOFF_MS.len() - 1)];
+                        std::thread::sleep(Duration::from_millis(delay));
+                    }
+                }
+                Err((_, err)) => return Err(err),
+            }
+        }
+        Err(last_err.unwrap_or_else(|| {
+            DbError::Http(format!(
+                "Kafka OffsetCommit failed for group '{group_id}' after {KAFKA_COORDINATOR_MAX_ATTEMPTS} attempts"
+            ))
+        }))
     }
 }
 
@@ -4336,14 +4679,26 @@ impl StreamSourceCatalog {
             allow_private_endpoints_for_test: *allow_private_endpoints_for_test,
         };
         let mut client = KafkaWireClient::connect(&cfg, tls_cfg)?;
+        let coord_ctx = CoordinatorConnectCtx {
+            brokers,
+            base_cfg: &cfg,
+            tls_cfg,
+        };
+        let mut coordinator = KafkaCoordinatorSession::new(&cfg)?;
 
         let fetch_offset = match self.checkpoints.next_offset(source_id, partition) {
             Some(off) => off as i64,
             None => {
                 // Propagate `OffsetFetch` errors fail-closed (never silently reset to EARLIEST on
-                // broker/network errors — `TRA-4`); only fall back to EARLIEST when the group has
-                // no committed offset (`-1` / absent).
-                let fetched = client.offset_fetch(consumer_group, topic, &[partition])?;
+                // broker/network errors); only fall back to EARLIEST when the group has no
+                // committed offset (`-1` / absent).
+                let fetched = coordinator.offset_fetch_with_retry(
+                    &mut client,
+                    &coord_ctx,
+                    consumer_group,
+                    topic,
+                    &[partition],
+                )?;
                 match fetched.get(&partition).copied() {
                     Some(off) if off >= 0 => off,
                     _ => client.list_offsets(topic, partition, KAFKA_OFFSET_EARLIEST)?,
@@ -4427,7 +4782,15 @@ impl StreamSourceCatalog {
             );
             failures.apply(&mut staged_checkpoints, source_id, partition);
             persist(self, &staged_checkpoints, &mut || {
-                client.offset_commit(consumer_group, topic, partition, next_off as i64, Some("trajectdb"))
+                coordinator.offset_commit_with_retry(
+                    &mut client,
+                    &coord_ctx,
+                    consumer_group,
+                    topic,
+                    partition,
+                    next_off as i64,
+                    Some("trajectdb"),
+                )
             })?;
             self.checkpoints = staged_checkpoints;
         }

@@ -255,6 +255,7 @@ impl AuditLoggerInner {
         )?;
         self.anchored_count = self.next_seq - 1;
         self.anchored_head.clone_from(&self.head_hash);
+        self.checkpoints_written = self.checkpoints_written.saturating_add(1);
         Ok(())
     }
 }

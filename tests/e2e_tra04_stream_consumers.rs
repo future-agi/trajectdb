@@ -28,7 +28,8 @@ use trajectdb::codec::json::{self, JsonValue};
 use trajectdb::codec::protobuf::ProtoWriter;
 use trajectdb::model::ids::{SpanId, TraceId};
 use trajectdb::streaming::kafka_nats::{
-    KafkaProduceRecord, KafkaWireReader, KafkaWireWriter, PayloadFormat, StreamSourceCatalog,
+    KAFKA_API_FIND_COORDINATOR, KafkaClientConfig, KafkaCoordinator, KafkaProduceRecord,
+    KafkaWireClient, KafkaWireReader, KafkaWireWriter, PayloadFormat, StreamSourceCatalog,
     StreamSourceDef, StreamSourceKind, encode_record_batch_v2_with_codec,
 };
 use trajectdb::streaming::{
@@ -186,7 +187,9 @@ struct MockKafkaState {
 fn spawn_multi_part_mock_kafka(state: Arc<MockKafkaState>) -> (String, thread::JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
-    let addr = listener.local_addr().unwrap().to_string();
+    let local_addr = listener.local_addr().unwrap();
+    let addr = local_addr.to_string();
+    let local_port = i32::from(local_addr.port());
     let handle = thread::spawn(move || {
         while !state.stop.load(Ordering::Acquire) {
             match listener.accept() {
@@ -212,6 +215,14 @@ fn spawn_multi_part_mock_kafka(state: Arc<MockKafkaState>) -> (String, thread::J
                         let mut w = KafkaWireWriter::new();
                         w.write_i32(corr_id);
                         match api_key {
+                            KAFKA_API_FIND_COORDINATOR => {
+                                // FindCoordinator v0
+                                let _group = r.read_string().unwrap();
+                                w.write_i16(0);
+                                w.write_i32(1);
+                                w.write_string("127.0.0.1").unwrap();
+                                w.write_i32(local_port);
+                            }
                             9 => {
                                 // OffsetFetch v1
                                 let _group = r.read_string().unwrap();
@@ -1137,4 +1148,726 @@ fn tra04_real_kafka_and_nats_brokers_drive_the_shipped_serve_binary() {
         .status()
         .expect("spawn Python for tests/support/stream_brokers.py");
     assert!(status.success(), "stream_brokers.py failed: {status}");
+}
+
+#[test]
+fn kafka_consumer_discovers_coordinator_before_offset_fetch_and_commit() {
+    use trajectdb::{DbConfig, TrajectDb};
+
+    struct GatedCoordinatorState {
+        topic: String,
+        part_batches: Mutex<PartBatchMap>,
+        committed: Mutex<HashMap<i32, i64>>,
+        fetched_offsets: Mutex<Vec<i64>>,
+        find_coordinator_called: AtomicBool,
+        find_coordinator_count: AtomicUsize,
+        stop: AtomicBool,
+    }
+
+    let mk_single_batch = |offset: i64, name: &str, start_ns: u64| -> (i64, Vec<u8>, i64) {
+        let payload = format!(
+            r#"{{"name":"{name}","start_ns":{start_ns},"end_ns":{}}}"#,
+            start_ns + 100
+        );
+        let batch = encode_record_batch_v2_with_codec(
+            offset,
+            &[KafkaProduceRecord {
+                key: None,
+                value: Some(payload.into_bytes()),
+                timestamp_ms: None,
+                headers: Vec::new(),
+            }],
+            0,
+        )
+        .unwrap();
+        (offset, batch, offset + 1)
+    };
+
+    let state = Arc::new(GatedCoordinatorState {
+        topic: "coord-single-topic".into(),
+        part_batches: Mutex::new(HashMap::from([(
+            0i32,
+            vec![
+                mk_single_batch(0, "coord_span_0", 1_700_000_000_000_000_100),
+                mk_single_batch(1, "coord_span_1", 1_700_000_000_000_000_300),
+            ],
+        )])),
+        committed: Mutex::new(HashMap::new()),
+        fetched_offsets: Mutex::new(Vec::new()),
+        find_coordinator_called: AtomicBool::new(false),
+        find_coordinator_count: AtomicUsize::new(0),
+        stop: AtomicBool::new(false),
+    });
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let local_addr = listener.local_addr().unwrap();
+    let addr = local_addr.to_string();
+    let local_port = i32::from(local_addr.port());
+    let st_bg = Arc::clone(&state);
+    let broker_thread = thread::spawn(move || {
+        let mut workers = Vec::new();
+        while !st_bg.stop.load(Ordering::Acquire) {
+            match listener.accept() {
+                Ok((mut sock, _)) => {
+                    let st = Arc::clone(&st_bg);
+                    workers.push(thread::spawn(move || {
+                        let _ = sock.set_nonblocking(false);
+                        let _ = sock.set_read_timeout(Some(Duration::from_millis(200)));
+                        while !st.stop.load(Ordering::Acquire) {
+                            let mut len_buf = [0u8; 4];
+                            match sock.read_exact(&mut len_buf) {
+                                Ok(()) => {}
+                                Err(ref e)
+                                    if e.kind() == std::io::ErrorKind::WouldBlock
+                                        || e.kind() == std::io::ErrorKind::TimedOut =>
+                                {
+                                    continue;
+                                }
+                                Err(_) => break,
+                            }
+                            let frame_len = u32::from_be_bytes(len_buf) as usize;
+                            let mut body = vec![0u8; frame_len];
+                            if sock.read_exact(&mut body).is_err() {
+                                break;
+                            }
+                            let mut r = KafkaWireReader::new(&body);
+                            let api_key = r.read_i16().unwrap();
+                            let _api_ver = r.read_i16().unwrap();
+                            let corr_id = r.read_i32().unwrap();
+                            let _client_id = r.read_nullable_string().unwrap();
+
+                            let mut w = KafkaWireWriter::new();
+                            w.write_i32(corr_id);
+                            match api_key {
+                                KAFKA_API_FIND_COORDINATOR => {
+                                    let _group = r.read_string().unwrap();
+                                    st.find_coordinator_called.store(true, Ordering::Release);
+                                    st.find_coordinator_count.fetch_add(1, Ordering::AcqRel);
+                                    w.write_i16(0);
+                                    w.write_i32(1);
+                                    w.write_string("127.0.0.1").unwrap();
+                                    w.write_i32(local_port);
+                                }
+                                9 => {
+                                    let _group = r.read_string().unwrap();
+                                    let _tc = r.read_array_len().unwrap();
+                                    let _tn = r.read_string().unwrap();
+                                    let _pc = r.read_array_len().unwrap();
+                                    let pidx = r.read_i32().unwrap();
+                                    let (cur, err_code) =
+                                        if !st.find_coordinator_called.load(Ordering::Acquire) {
+                                            (-1, 16i16)
+                                        } else {
+                                            let cur = st
+                                                .committed
+                                                .lock()
+                                                .unwrap()
+                                                .get(&pidx)
+                                                .copied()
+                                                .unwrap_or(-1);
+                                            (cur, 0i16)
+                                        };
+                                    w.write_i32(1);
+                                    w.write_string(&st.topic).unwrap();
+                                    w.write_i32(1);
+                                    w.write_i32(pidx);
+                                    w.write_i64(cur);
+                                    w.write_nullable_string(None).unwrap();
+                                    w.write_i16(err_code);
+                                }
+                                2 => {
+                                    let _rep = r.read_i32().unwrap();
+                                    let _tc = r.read_array_len().unwrap();
+                                    let _tn = r.read_string().unwrap();
+                                    let _pc = r.read_array_len().unwrap();
+                                    let pidx = r.read_i32().unwrap();
+                                    w.write_i32(1);
+                                    w.write_string(&st.topic).unwrap();
+                                    w.write_i32(1);
+                                    w.write_i32(pidx);
+                                    w.write_i16(0);
+                                    w.write_i64(-1);
+                                    w.write_i64(0);
+                                }
+                                1 => {
+                                    let _rep = r.read_i32().unwrap();
+                                    let _mw = r.read_i32().unwrap();
+                                    let _mb = r.read_i32().unwrap();
+                                    let _maxb = r.read_i32().unwrap();
+                                    let _iso = r.read_i8().unwrap();
+                                    let _tc = r.read_array_len().unwrap();
+                                    let _tn = r.read_string().unwrap();
+                                    let _pc = r.read_array_len().unwrap();
+                                    let pidx = r.read_i32().unwrap();
+                                    let fetch_off = r.read_i64().unwrap();
+                                    st.fetched_offsets.lock().unwrap().push(fetch_off);
+
+                                    let mut rec_bytes = Vec::new();
+                                    let mut hwm = 0i64;
+                                    if let Some(batches) =
+                                        st.part_batches.lock().unwrap().get(&pidx)
+                                    {
+                                        for (base_off, b, end_off) in batches {
+                                            hwm = hwm.max(*end_off);
+                                            if *base_off >= fetch_off {
+                                                rec_bytes.extend_from_slice(b);
+                                            }
+                                        }
+                                    }
+                                    w.write_i32(0);
+                                    w.write_i32(1);
+                                    w.write_string(&st.topic).unwrap();
+                                    w.write_i32(1);
+                                    w.write_i32(pidx);
+                                    w.write_i16(0);
+                                    w.write_i64(hwm);
+                                    w.write_i64(hwm);
+                                    w.write_i32(0);
+                                    w.write_nullable_bytes(if rec_bytes.is_empty() {
+                                        None
+                                    } else {
+                                        Some(&rec_bytes)
+                                    })
+                                    .unwrap();
+                                }
+                                8 => {
+                                    let _group = r.read_string().unwrap();
+                                    let _gen = r.read_i32().unwrap();
+                                    let _mem = r.read_string().unwrap();
+                                    let _ret = r.read_i64().unwrap();
+                                    let _tc = r.read_array_len().unwrap();
+                                    let _tn = r.read_string().unwrap();
+                                    let _pc = r.read_array_len().unwrap();
+                                    let pidx = r.read_i32().unwrap();
+                                    let off = r.read_i64().unwrap();
+                                    let _meta = r.read_nullable_string().unwrap();
+                                    let err_code =
+                                        if !st.find_coordinator_called.load(Ordering::Acquire) {
+                                            16i16
+                                        } else {
+                                            st.committed.lock().unwrap().insert(pidx, off);
+                                            0i16
+                                        };
+                                    w.write_i32(1);
+                                    w.write_string(&st.topic).unwrap();
+                                    w.write_i32(1);
+                                    w.write_i32(pidx);
+                                    w.write_i16(err_code);
+                                }
+                                _ => break,
+                            }
+                            let resp_bytes = w.into_bytes();
+                            let mut framed = Vec::with_capacity(4 + resp_bytes.len());
+                            framed.extend_from_slice(&(resp_bytes.len() as u32).to_be_bytes());
+                            framed.extend_from_slice(&resp_bytes);
+                            if sock.write_all(&framed).is_err() {
+                                break;
+                            }
+                        }
+                    }));
+                }
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+        for w in workers {
+            let _ = w.join();
+        }
+    });
+
+    let make_def = |broker_addr: &str| StreamSourceDef {
+        source_id: "coord_single_src".into(),
+        tenant_id: "acme".into(),
+        org_id: None,
+        payload_format: PayloadFormat::TrajectJson,
+        kind: StreamSourceKind::Kafka {
+            brokers: vec![broker_addr.to_string()],
+            topic: "coord-single-topic".into(),
+            partitions: vec![0],
+            consumer_group: "cg-coord-single".into(),
+            sasl_plain: None,
+            use_tls: false,
+            tls_server_name: None,
+            timeout_ms: 3000,
+            allow_private_endpoints_for_test: true,
+        },
+        enabled: true,
+        created_ns: 1,
+    };
+
+    let dir = TempDirGuard::new("coord_single");
+    {
+        let db = TrajectDb::open(DbConfig::new(&dir.0)).unwrap();
+        db.set_allow_private_stream_brokers(true);
+        db.register_stream_source(make_def(&addr)).unwrap();
+
+        let summary = db.poll_stream_sources_once().unwrap();
+        assert!(summary.errors.is_empty(), "poll errors: {:?}", summary.errors);
+        assert_eq!(summary.spans_ingested, 2);
+        assert!(state.find_coordinator_count.load(Ordering::Acquire) >= 1);
+        assert_eq!(state.committed.lock().unwrap().get(&0), Some(&2));
+
+        let sources = db.list_stream_sources(None).unwrap();
+        assert_eq!(sources.len(), 1);
+        assert_eq!(sources[0].get("stalled").and_then(JsonValue::as_bool), Some(false));
+        assert_eq!(sources[0].get("last_error"), Some(&JsonValue::Null));
+        let p0 = &sources[0].get("partition_status").unwrap().as_array().unwrap()[0];
+        assert_eq!(p0.get("stalled").and_then(JsonValue::as_bool), Some(false));
+        assert_eq!(p0.get("last_error"), Some(&JsonValue::Null));
+        assert_eq!(p0.get("next_offset").and_then(JsonValue::as_i64), Some(2));
+    }
+
+    // Produce a third record and reopen with cleared local stream state so the fresh consumer
+    // must discover the coordinator, fetch the broker-committed offset (2), and resume without
+    // re-reading offsets 0..2.
+    state
+        .part_batches
+        .lock()
+        .unwrap()
+        .get_mut(&0)
+        .unwrap()
+        .push(mk_single_batch(2, "coord_span_2", 1_700_000_000_000_000_500));
+    let _ = fs::remove_file(dir.0.join("streaming").join("stream_sources.tsof"));
+    state.find_coordinator_called.store(false, Ordering::Release);
+    state.fetched_offsets.lock().unwrap().clear();
+
+    let db2 = TrajectDb::open(DbConfig::new(&dir.0)).unwrap();
+    db2.set_allow_private_stream_brokers(true);
+    db2.register_stream_source(make_def(&addr)).unwrap();
+
+    let summary2 = db2.poll_stream_sources_once().unwrap();
+    assert!(summary2.errors.is_empty(), "reopen poll errors: {:?}", summary2.errors);
+    assert_eq!(summary2.spans_ingested, 1);
+    assert_eq!(state.fetched_offsets.lock().unwrap().as_slice(), &[2]);
+    assert_eq!(state.committed.lock().unwrap().get(&0), Some(&3));
+    let sources2 = db2.list_stream_sources(None).unwrap();
+    assert_eq!(sources2[0].get("stalled").and_then(JsonValue::as_bool), Some(false));
+    assert_eq!(sources2[0].get("last_error"), Some(&JsonValue::Null));
+    let cnt2 = db2.query("SELECT COUNT(*) FROM spans").unwrap();
+    assert_eq!(cnt2.rows[0][0], JsonValue::Int(3));
+
+    // Poll again WITH an existing local checkpoint (skips OffsetFetch) and verify FindCoordinator
+    // is still invoked before OffsetCommit.
+    state
+        .part_batches
+        .lock()
+        .unwrap()
+        .get_mut(&0)
+        .unwrap()
+        .push(mk_single_batch(3, "coord_span_3", 1_700_000_000_000_000_700));
+    state.find_coordinator_called.store(false, Ordering::Release);
+    state.fetched_offsets.lock().unwrap().clear();
+
+    let summary3 = db2.poll_stream_sources_once().unwrap();
+    assert!(summary3.errors.is_empty(), "checkpointed poll errors: {:?}", summary3.errors);
+    assert_eq!(summary3.spans_ingested, 1);
+    assert!(state.find_coordinator_called.load(Ordering::Acquire));
+    assert_eq!(state.fetched_offsets.lock().unwrap().as_slice(), &[3]);
+    assert_eq!(state.committed.lock().unwrap().get(&0), Some(&4));
+    let sources3 = db2.list_stream_sources(None).unwrap();
+    assert_eq!(sources3[0].get("stalled").and_then(JsonValue::as_bool), Some(false));
+    assert_eq!(sources3[0].get("last_error"), Some(&JsonValue::Null));
+    let cnt3 = db2.query("SELECT COUNT(*) FROM spans").unwrap();
+    assert_eq!(cnt3.rows[0][0], JsonValue::Int(4));
+
+    state.stop.store(true, Ordering::Release);
+    broker_thread.join().unwrap();
+}
+
+#[test]
+fn kafka_consumer_routes_offsets_to_remote_coordinator_and_retries_load_in_progress() {
+    use trajectdb::{DbConfig, TrajectDb};
+
+    let topic = "remote-coord-topic".to_string();
+    let rec0 = KafkaProduceRecord {
+        key: None,
+        value: Some(
+            br#"{"name":"remote_span_0","start_ns":1700000000000001000,"end_ns":1700000000000001100}"#
+                .to_vec(),
+        ),
+        timestamp_ms: None,
+        headers: Vec::new(),
+    };
+    let rec1 = KafkaProduceRecord {
+        key: None,
+        value: Some(
+            br#"{"name":"remote_span_1","start_ns":1700000000000001200,"end_ns":1700000000000001300}"#
+                .to_vec(),
+        ),
+        timestamp_ms: None,
+        headers: Vec::new(),
+    };
+    let batch_bytes = encode_record_batch_v2_with_codec(0, &[rec0, rec1], 0).unwrap();
+
+    // Broker #2: group coordinator (returns COORDINATOR_LOAD_IN_PROGRESS=14 once on OffsetFetch
+    // and once on OffsetCommit, then succeeds on retry).
+    let coord_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    coord_listener.set_nonblocking(true).unwrap();
+    let coord_addr = coord_listener.local_addr().unwrap();
+    let coord_port = i32::from(coord_addr.port());
+
+    let coord_committed = Arc::new(Mutex::new(HashMap::<i32, i64>::new()));
+    let coord_fetch_calls = Arc::new(AtomicUsize::new(0));
+    let coord_commit_calls = Arc::new(AtomicUsize::new(0));
+    let stop = Arc::new(AtomicBool::new(false));
+
+    let coord_topic = topic.clone();
+    let coord_committed_bg = Arc::clone(&coord_committed);
+    let coord_fetch_bg = Arc::clone(&coord_fetch_calls);
+    let coord_commit_bg = Arc::clone(&coord_commit_calls);
+    let stop_coord = Arc::clone(&stop);
+    let coord_thread = thread::spawn(move || {
+        let mut workers = Vec::new();
+        while !stop_coord.load(Ordering::Acquire) {
+            match coord_listener.accept() {
+                Ok((mut sock, _)) => {
+                    let topic_c = coord_topic.clone();
+                    let committed_c = Arc::clone(&coord_committed_bg);
+                    let fetch_c = Arc::clone(&coord_fetch_bg);
+                    let commit_c = Arc::clone(&coord_commit_bg);
+                    let stop_c = Arc::clone(&stop_coord);
+                    workers.push(thread::spawn(move || {
+                        let _ = sock.set_nonblocking(false);
+                        let _ = sock.set_read_timeout(Some(Duration::from_millis(200)));
+                        while !stop_c.load(Ordering::Acquire) {
+                            let mut len_buf = [0u8; 4];
+                            match sock.read_exact(&mut len_buf) {
+                                Ok(()) => {}
+                                Err(ref e)
+                                    if e.kind() == std::io::ErrorKind::WouldBlock
+                                        || e.kind() == std::io::ErrorKind::TimedOut =>
+                                {
+                                    continue;
+                                }
+                                Err(_) => break,
+                            }
+                            let frame_len = u32::from_be_bytes(len_buf) as usize;
+                            let mut body = vec![0u8; frame_len];
+                            if sock.read_exact(&mut body).is_err() {
+                                break;
+                            }
+                            let mut r = KafkaWireReader::new(&body);
+                            let api_key = r.read_i16().unwrap();
+                            let _api_ver = r.read_i16().unwrap();
+                            let corr_id = r.read_i32().unwrap();
+                            let _client_id = r.read_nullable_string().unwrap();
+
+                            let mut w = KafkaWireWriter::new();
+                            w.write_i32(corr_id);
+                            match api_key {
+                                KAFKA_API_FIND_COORDINATOR => {
+                                    let _group = r.read_string().unwrap();
+                                    w.write_i16(0);
+                                    w.write_i32(2);
+                                    w.write_string("127.0.0.1").unwrap();
+                                    w.write_i32(coord_port);
+                                }
+                                9 => {
+                                    let _group = r.read_string().unwrap();
+                                    let _tc = r.read_array_len().unwrap();
+                                    let _tn = r.read_string().unwrap();
+                                    let _pc = r.read_array_len().unwrap();
+                                    let pidx = r.read_i32().unwrap();
+                                    let attempt = fetch_c.fetch_add(1, Ordering::AcqRel);
+                                    let (cur, err_code) = if attempt == 0 {
+                                        (-1, 14i16)
+                                    } else {
+                                        let cur = committed_c
+                                            .lock()
+                                            .unwrap()
+                                            .get(&pidx)
+                                            .copied()
+                                            .unwrap_or(-1);
+                                        (cur, 0i16)
+                                    };
+                                    w.write_i32(1);
+                                    w.write_string(&topic_c).unwrap();
+                                    w.write_i32(1);
+                                    w.write_i32(pidx);
+                                    w.write_i64(cur);
+                                    w.write_nullable_string(None).unwrap();
+                                    w.write_i16(err_code);
+                                }
+                                8 => {
+                                    let _group = r.read_string().unwrap();
+                                    let _gen = r.read_i32().unwrap();
+                                    let _mem = r.read_string().unwrap();
+                                    let _ret = r.read_i64().unwrap();
+                                    let _tc = r.read_array_len().unwrap();
+                                    let _tn = r.read_string().unwrap();
+                                    let _pc = r.read_array_len().unwrap();
+                                    let pidx = r.read_i32().unwrap();
+                                    let off = r.read_i64().unwrap();
+                                    let _meta = r.read_nullable_string().unwrap();
+                                    let attempt = commit_c.fetch_add(1, Ordering::AcqRel);
+                                    let err_code = if attempt == 0 {
+                                        14i16
+                                    } else {
+                                        committed_c.lock().unwrap().insert(pidx, off);
+                                        0i16
+                                    };
+                                    w.write_i32(1);
+                                    w.write_string(&topic_c).unwrap();
+                                    w.write_i32(1);
+                                    w.write_i32(pidx);
+                                    w.write_i16(err_code);
+                                }
+                                _ => break,
+                            }
+                            let resp_bytes = w.into_bytes();
+                            let mut framed = Vec::with_capacity(4 + resp_bytes.len());
+                            framed.extend_from_slice(&(resp_bytes.len() as u32).to_be_bytes());
+                            framed.extend_from_slice(&resp_bytes);
+                            if sock.write_all(&framed).is_err() {
+                                break;
+                            }
+                        }
+                    }));
+                }
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+        for w in workers {
+            let _ = w.join();
+        }
+    });
+
+    // Broker #1: bootstrap/data broker (returns NOT_COORDINATOR=16 on OffsetFetch/OffsetCommit,
+    // serves Fetch/ListOffsets, and directs FindCoordinator to Broker #2 after one transient 15).
+    let boot_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    boot_listener.set_nonblocking(true).unwrap();
+    let boot_addr = boot_listener.local_addr().unwrap().to_string();
+
+    let boot_find_calls = Arc::new(AtomicUsize::new(0));
+    let boot_offset_calls = Arc::new(AtomicUsize::new(0));
+    let boot_find_bg = Arc::clone(&boot_find_calls);
+    let boot_offset_bg = Arc::clone(&boot_offset_calls);
+    let stop_boot = Arc::clone(&stop);
+    let boot_topic = topic.clone();
+    let boot_batch = batch_bytes.clone();
+    let boot_thread = thread::spawn(move || {
+        let mut workers = Vec::new();
+        while !stop_boot.load(Ordering::Acquire) {
+            match boot_listener.accept() {
+                Ok((mut sock, _)) => {
+                    let topic_c = boot_topic.clone();
+                    let batch_c = boot_batch.clone();
+                    let find_c = Arc::clone(&boot_find_bg);
+                    let off_c = Arc::clone(&boot_offset_bg);
+                    let stop_c = Arc::clone(&stop_boot);
+                    workers.push(thread::spawn(move || {
+                        let _ = sock.set_nonblocking(false);
+                        let _ = sock.set_read_timeout(Some(Duration::from_millis(200)));
+                        while !stop_c.load(Ordering::Acquire) {
+                            let mut len_buf = [0u8; 4];
+                            match sock.read_exact(&mut len_buf) {
+                                Ok(()) => {}
+                                Err(ref e)
+                                    if e.kind() == std::io::ErrorKind::WouldBlock
+                                        || e.kind() == std::io::ErrorKind::TimedOut =>
+                                {
+                                    continue;
+                                }
+                                Err(_) => break,
+                            }
+                            let frame_len = u32::from_be_bytes(len_buf) as usize;
+                            let mut body = vec![0u8; frame_len];
+                            if sock.read_exact(&mut body).is_err() {
+                                break;
+                            }
+                            let mut r = KafkaWireReader::new(&body);
+                            let api_key = r.read_i16().unwrap();
+                            let _api_ver = r.read_i16().unwrap();
+                            let corr_id = r.read_i32().unwrap();
+                            let _client_id = r.read_nullable_string().unwrap();
+
+                            let mut w = KafkaWireWriter::new();
+                            w.write_i32(corr_id);
+                            match api_key {
+                                KAFKA_API_FIND_COORDINATOR => {
+                                    let _group = r.read_string().unwrap();
+                                    let call_idx = find_c.fetch_add(1, Ordering::AcqRel);
+                                    if call_idx == 0 {
+                                        w.write_i16(15);
+                                        w.write_i32(-1);
+                                        w.write_string("").unwrap();
+                                        w.write_i32(-1);
+                                    } else {
+                                        w.write_i16(0);
+                                        w.write_i32(2);
+                                        w.write_string("127.0.0.1").unwrap();
+                                        w.write_i32(coord_port);
+                                    }
+                                }
+                                9 => {
+                                    let _group = r.read_string().unwrap();
+                                    let _tc = r.read_array_len().unwrap();
+                                    let _tn = r.read_string().unwrap();
+                                    let _pc = r.read_array_len().unwrap();
+                                    let pidx = r.read_i32().unwrap();
+                                    off_c.fetch_add(1, Ordering::AcqRel);
+                                    w.write_i32(1);
+                                    w.write_string(&topic_c).unwrap();
+                                    w.write_i32(1);
+                                    w.write_i32(pidx);
+                                    w.write_i64(-1);
+                                    w.write_nullable_string(None).unwrap();
+                                    w.write_i16(16);
+                                }
+                                8 => {
+                                    let _group = r.read_string().unwrap();
+                                    let _gen = r.read_i32().unwrap();
+                                    let _mem = r.read_string().unwrap();
+                                    let _ret = r.read_i64().unwrap();
+                                    let _tc = r.read_array_len().unwrap();
+                                    let _tn = r.read_string().unwrap();
+                                    let _pc = r.read_array_len().unwrap();
+                                    let pidx = r.read_i32().unwrap();
+                                    let _off = r.read_i64().unwrap();
+                                    let _meta = r.read_nullable_string().unwrap();
+                                    off_c.fetch_add(1, Ordering::AcqRel);
+                                    w.write_i32(1);
+                                    w.write_string(&topic_c).unwrap();
+                                    w.write_i32(1);
+                                    w.write_i32(pidx);
+                                    w.write_i16(16);
+                                }
+                                2 => {
+                                    let _rep = r.read_i32().unwrap();
+                                    let _tc = r.read_array_len().unwrap();
+                                    let _tn = r.read_string().unwrap();
+                                    let _pc = r.read_array_len().unwrap();
+                                    let pidx = r.read_i32().unwrap();
+                                    w.write_i32(1);
+                                    w.write_string(&topic_c).unwrap();
+                                    w.write_i32(1);
+                                    w.write_i32(pidx);
+                                    w.write_i16(0);
+                                    w.write_i64(-1);
+                                    w.write_i64(0);
+                                }
+                                1 => {
+                                    let _rep = r.read_i32().unwrap();
+                                    let _mw = r.read_i32().unwrap();
+                                    let _mb = r.read_i32().unwrap();
+                                    let _maxb = r.read_i32().unwrap();
+                                    let _iso = r.read_i8().unwrap();
+                                    let _tc = r.read_array_len().unwrap();
+                                    let _tn = r.read_string().unwrap();
+                                    let _pc = r.read_array_len().unwrap();
+                                    let pidx = r.read_i32().unwrap();
+                                    let fetch_off = r.read_i64().unwrap();
+                                    w.write_i32(0);
+                                    w.write_i32(1);
+                                    w.write_string(&topic_c).unwrap();
+                                    w.write_i32(1);
+                                    w.write_i32(pidx);
+                                    w.write_i16(0);
+                                    w.write_i64(2);
+                                    w.write_i64(2);
+                                    w.write_i32(0);
+                                    w.write_nullable_bytes(if fetch_off == 0 {
+                                        Some(&batch_c)
+                                    } else {
+                                        None
+                                    })
+                                    .unwrap();
+                                }
+                                _ => break,
+                            }
+                            let resp_bytes = w.into_bytes();
+                            let mut framed = Vec::with_capacity(4 + resp_bytes.len());
+                            framed.extend_from_slice(&(resp_bytes.len() as u32).to_be_bytes());
+                            framed.extend_from_slice(&resp_bytes);
+                            if sock.write_all(&framed).is_err() {
+                                break;
+                            }
+                        }
+                    }));
+                }
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+        for w in workers {
+            let _ = w.join();
+        }
+    });
+
+    let dir = TempDirGuard::new("coord_two_broker");
+    let db = TrajectDb::open(DbConfig::new(&dir.0)).unwrap();
+    db.set_allow_private_stream_brokers(true);
+    db.register_stream_source(StreamSourceDef {
+        source_id: "remote_coord_src".into(),
+        tenant_id: "acme".into(),
+        org_id: None,
+        payload_format: PayloadFormat::TrajectJson,
+        kind: StreamSourceKind::Kafka {
+            brokers: vec![boot_addr.clone()],
+            topic,
+            partitions: vec![0],
+            consumer_group: "cg-remote-coord".into(),
+            sasl_plain: None,
+            use_tls: false,
+            tls_server_name: None,
+            timeout_ms: 3000,
+            allow_private_endpoints_for_test: true,
+        },
+        enabled: true,
+        created_ns: 1,
+    })
+    .unwrap();
+
+    let summary = db.poll_stream_sources_once().unwrap();
+    assert!(summary.errors.is_empty(), "remote coord poll errors: {:?}", summary.errors);
+    assert_eq!(summary.spans_ingested, 2);
+    assert_eq!(
+        boot_offset_calls.load(Ordering::Acquire),
+        0,
+        "OffsetFetch/OffsetCommit must route to coordinator broker #2, never bootstrap broker #1"
+    );
+    assert!(boot_find_calls.load(Ordering::Acquire) >= 3);
+    assert_eq!(coord_fetch_calls.load(Ordering::Acquire), 2);
+    assert_eq!(coord_commit_calls.load(Ordering::Acquire), 2);
+    assert_eq!(coord_committed.lock().unwrap().get(&0), Some(&2));
+
+    let sources = db.list_stream_sources(None).unwrap();
+    assert_eq!(sources.len(), 1);
+    assert_eq!(sources[0].get("stalled").and_then(JsonValue::as_bool), Some(false));
+    assert_eq!(sources[0].get("last_error"), Some(&JsonValue::Null));
+
+    let cnt = db.query("SELECT COUNT(*) FROM spans").unwrap();
+    assert_eq!(cnt.rows[0][0], JsonValue::Int(2));
+
+    // Verify direct KafkaWireClient::find_coordinator RPC against bootstrap broker #1.
+    let mut direct_client = KafkaWireClient::connect(
+        &KafkaClientConfig {
+            broker: boot_addr,
+            allow_private_endpoints_for_test: true,
+            ..Default::default()
+        },
+        None,
+    )
+    .unwrap();
+    let coord = direct_client.find_coordinator("cg-remote-coord").unwrap();
+    assert_eq!(
+        coord,
+        KafkaCoordinator {
+            node_id: 2,
+            host: "127.0.0.1".into(),
+            port: coord_port,
+        }
+    );
+
+    stop.store(true, Ordering::Release);
+    boot_thread.join().unwrap();
+    coord_thread.join().unwrap();
 }

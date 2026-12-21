@@ -24,6 +24,8 @@ pub(super) struct Built {
     pub fulltext: FullTextIndex,
     pub complete: bool,
     pub vector: HnswIndex,
+    pub vector_partitions: BTreeMap<usize, HnswIndex>,
+    pub vector_partition_dims: HashMap<(TraceId, SpanId), usize>,
     pub excluded: HashSet<[u8; 24]>,
 }
 
@@ -67,6 +69,8 @@ impl Sources {
             fulltext: FullTextIndex::new(),
             complete: !self.disabled && !self.segments.iter().any(|s| s.is_cold_remote()),
             vector: HnswIndex::new(self.dim, DistanceMetric::Cosine),
+            vector_partitions: BTreeMap::new(),
+            vector_partition_dims: HashMap::new(),
             excluded: HashSet::new(),
         };
         out.vector.set_compression_profile(self.profile);
@@ -102,11 +106,14 @@ impl Sources {
             }
             return;
         }
-        out.complete &= index_span_with_handle(
+        out.complete &= index_span_with_handle_partitioned(
             sp,
             &self.merkle,
             &mut out.fulltext,
             &mut out.vector,
+            &mut out.vector_partitions,
+            &mut out.vector_partition_dims,
+            self.profile,
             self.auto_sketch,
         );
     }

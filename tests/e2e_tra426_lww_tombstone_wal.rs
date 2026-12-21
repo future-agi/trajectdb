@@ -624,3 +624,150 @@ fn tra426_stats_unchanged_across_reopen_flush_and_second_reopen() {
     drop(db);
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn lww_absent_key_and_soft_deleted_floors_survive_graceful_flush_and_reopen() {
+    let dir = make_temp_dir("graceful_flush_floor");
+    let (absent_tid, absent_sid) = (TraceId::new_random(), SpanId::new_random());
+    let (live_tid, live_sid) = (TraceId::new_random(), SpanId::new_random());
+    let (soft_tid, soft_sid) = (TraceId::new_random(), SpanId::new_random());
+    {
+        let db = TrajectDb::open(cfg(&dir)).unwrap();
+        // Seed one live span and one span that will be soft-deleted in a flushed segment.
+        assert_eq!(
+            db.ingest_spans_lww(vec![
+                lww_span(live_tid, live_sid, "keep_live", 1, false),
+                lww_span(soft_tid, soft_sid, "soft_v5", 5, false),
+            ])
+            .unwrap(),
+            2
+        );
+        db.flush().unwrap();
+        // Absent-key LWW delete and soft-delete on a plain store (no span MVs or rollups),
+        // followed by a graceful flush that advances the WAL checkpoint past both tombstones.
+        assert_eq!(
+            db.ingest_spans_lww(vec![
+                lww_span(absent_tid, absent_sid, "absent_v10_del", 10, true),
+                lww_span(soft_tid, soft_sid, "soft_v12_del", 12, true),
+            ])
+            .unwrap(),
+            2
+        );
+        // Trigger another live write + graceful flush so WAL segments containing the tombstones
+        // are checkpointed and pruned, matching a graceful SIGTERM shutdown.
+        assert_eq!(
+            db.ingest_spans_lww(vec![lww_span(live_tid, live_sid, "keep_live_v2", 2, false)])
+                .unwrap(),
+            1
+        );
+        db.flush().unwrap();
+    }
+
+    let db = TrajectDb::open(cfg(&dir)).unwrap();
+    assert_eq!(names_for_trace(&db, live_tid), vec!["keep_live_v2".to_string()]);
+    assert!(names_for_trace(&db, absent_tid).is_empty());
+    assert!(names_for_trace(&db, soft_tid).is_empty());
+    assert_eq!(
+        db.ingest_spans_lww(vec![
+            lww_span(absent_tid, absent_sid, "absent_v9_stale", 9, false),
+            lww_span(absent_tid, absent_sid, "absent_v10_stale", 10, false),
+            lww_span(soft_tid, soft_sid, "soft_v11_stale", 11, false),
+        ])
+        .unwrap(),
+        0,
+        "stale live writes at or below flushed delete floors must stay rejected after graceful flush + reopen"
+    );
+    assert!(names_for_trace(&db, absent_tid).is_empty());
+    assert!(names_for_trace(&db, soft_tid).is_empty());
+
+    // Strictly higher live versions supersede the persisted delete floors cleanly.
+    assert_eq!(
+        db.ingest_spans_lww(vec![
+            lww_span(absent_tid, absent_sid, "absent_v11_live", 11, false),
+            lww_span(soft_tid, soft_sid, "soft_v13_live", 13, false),
+        ])
+        .unwrap(),
+        2
+    );
+    assert_eq!(
+        names_for_trace(&db, absent_tid),
+        vec!["absent_v11_live".to_string()]
+    );
+    assert_eq!(
+        names_for_trace(&db, soft_tid),
+        vec!["soft_v13_live".to_string()]
+    );
+    db.flush().unwrap();
+    drop(db);
+
+    // Reopen again: superseded delete floors must not hide the newer live spans.
+    let db2 = TrajectDb::open(cfg(&dir)).unwrap();
+    assert_eq!(
+        names_for_trace(&db2, absent_tid),
+        vec!["absent_v11_live".to_string()]
+    );
+    assert_eq!(
+        names_for_trace(&db2, soft_tid),
+        vec!["soft_v13_live".to_string()]
+    );
+    drop(db2);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn lww_winning_delete_replicates_to_http_follower_without_views() {
+    let leader_dir = make_temp_dir("http_leader");
+    let follower_dir = make_temp_dir("http_follower");
+    let leader = TrajectDb::open(cfg(&leader_dir)).unwrap();
+    let follower = TrajectDb::open(cfg(&follower_dir)).unwrap();
+
+    let (k_tid, k_sid) = (TraceId::new_random(), SpanId::new_random());
+    let (live_tid, live_sid) = (TraceId::new_random(), SpanId::new_random());
+    assert_eq!(
+        leader
+            .ingest_spans_lww(vec![
+                lww_span(k_tid, k_sid, "k_v19", 19, false),
+                lww_span(live_tid, live_sid, "live_v1", 1, false),
+            ])
+            .unwrap(),
+        2
+    );
+    assert_eq!(
+        leader
+            .ingest_spans_lww(vec![lww_span(k_tid, k_sid, "k_v20_deleted", 20, true)])
+            .unwrap(),
+        1
+    );
+
+    let http_srv = trajectdb::server::http::spawn_server(leader.clone(), "127.0.0.1:0", 2)
+        .expect("spawn http");
+    let url = format!("http://{}", http_srv.addr);
+    let applied = follower.replicate_from_leader(&url).unwrap();
+    assert!(applied >= 3);
+    assert!(
+        names_for_trace(&follower, k_tid).is_empty(),
+        "HTTP follower must hide LWW-deleted span on a plain store"
+    );
+    assert_eq!(
+        names_for_trace(&follower, live_tid),
+        vec!["live_v1".to_string()]
+    );
+    // Follower flushes and reopens: delete floor stays durable.
+    follower.flush().unwrap();
+    drop(follower);
+    http_srv.stop();
+
+    let follower2 = TrajectDb::open(cfg(&follower_dir)).unwrap();
+    assert!(names_for_trace(&follower2, k_tid).is_empty());
+    assert_eq!(
+        follower2
+            .ingest_spans_lww(vec![lww_span(k_tid, k_sid, "k_v19_stale", 19, false)])
+            .unwrap(),
+        0,
+        "HTTP follower must keep the delete floor across flush + reopen"
+    );
+    drop(follower2);
+    drop(leader);
+    let _ = fs::remove_dir_all(&leader_dir);
+    let _ = fs::remove_dir_all(&follower_dir);
+}

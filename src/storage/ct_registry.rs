@@ -74,7 +74,9 @@ impl Slot {
             .store(true, std::sync::atomic::Ordering::Release);
     }
 
-    fn snapshot(self: &Arc<Self>) -> Result<Option<Snapshot>> {
+    /// Pin the slot's published state. Callers must already hold a maintenance read gate
+    /// (for example via [`Ddl`] or [`Registry::lookup`]).
+    pub(super) fn snapshot(self: &Arc<Self>) -> Result<Option<Snapshot>> {
         let published = self.published.read().map_err(poison)?;
         let Some(state) = published.as_ref() else {
             return Ok(None);
@@ -341,7 +343,7 @@ impl Registry {
         }
         Ok(Maintenance {
             registry: self,
-            _gate: gate,
+            _gate: Some(gate),
             states,
         })
     }
@@ -349,7 +351,7 @@ impl Registry {
 
 pub(super) struct Maintenance<'a> {
     registry: &'a Registry,
-    _gate: RwLockWriteGuard<'a, ()>,
+    _gate: Option<RwLockWriteGuard<'a, ()>>,
     states: HashMap<String, TableState>,
 }
 impl Deref for Maintenance<'_> {
@@ -366,10 +368,9 @@ impl DerefMut for Maintenance<'_> {
 impl Drop for Maintenance<'_> {
     fn drop(&mut self) {
         let mut names = Index::default();
+        let mut retired = Vec::new();
         for (name, mut state) in self.states.drain() {
-            for p in state.retired_files.drain(..) {
-                remove_ctseg_and_sidecars(&p);
-            }
+            retired.append(&mut state.retired_files);
             names.insert(name, state, &self.registry.writes);
         }
         *self
@@ -378,6 +379,11 @@ impl Drop for Maintenance<'_> {
             .write()
             .unwrap_or_else(|e| e.into_inner()) = names;
         bump(&self.registry.writes);
+        // Release the whole-store maintenance write gate before unlinking any retired files.
+        drop(self._gate.take());
+        for p in retired {
+            remove_ctseg_and_sidecars(&p);
+        }
     }
 }
 
@@ -395,6 +401,19 @@ impl Ddl<'_> {
             .map_err(poison)?
             .find(name, fold)
             .cloned())
+    }
+    pub fn slots(&self) -> Result<Vec<(String, Arc<Slot>)>> {
+        let mut out: Vec<(String, Arc<Slot>)> = self
+            .registry
+            .names
+            .read()
+            .map_err(poison)?
+            .exact
+            .iter()
+            .map(|(name, slot)| (name.clone(), slot.clone()))
+            .collect();
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        Ok(out)
     }
     pub fn insert(&self, name: String, state: TableState) -> Result<()> {
         self.registry
@@ -460,6 +479,18 @@ impl Slot {
             _lock: writer,
             state: Some((*self.current()?).clone()),
         })
+    }
+    /// Mutate and immediately publish the slot's state while the caller already holds
+    /// [`Slot::lock`].
+    pub fn update_locked<T>(
+        &self,
+        _locks: &(MutexGuard<'_, ()>, MutexGuard<'_, ()>),
+        f: impl FnOnce(&mut TableState) -> Result<T>,
+    ) -> Result<T> {
+        let mut staged = (*self.current()?).clone();
+        let value = f(&mut staged)?;
+        self.publish(staged);
+        Ok(value)
     }
     pub fn rewrite<T>(
         &self,
@@ -572,6 +603,12 @@ pub(super) struct Edit<'a> {
     _lock: (MutexGuard<'a, ()>, MutexGuard<'a, ()>),
     state: Option<TableState>,
 }
+impl Edit<'_> {
+    /// Drop this edit without publishing changes or advancing the write counter.
+    pub fn discard(mut self) {
+        self.state = None;
+    }
+}
 impl Deref for Edit<'_> {
     type Target = TableState;
     fn deref(&self) -> &TableState {
@@ -585,7 +622,9 @@ impl DerefMut for Edit<'_> {
 }
 impl Drop for Edit<'_> {
     fn drop(&mut self) {
-        self.slot.publish(self.state.take().unwrap());
+        if let Some(state) = self.state.take() {
+            self.slot.publish(state);
+        }
     }
 }
 
@@ -727,5 +766,45 @@ mod tests {
         let mut initial = HashMap::new();
         initial.insert("t_wal".to_string(), replayed);
         assert_eq!(Registry::new(initial).write_count(), 1);
+    }
+
+    #[test]
+    fn edit_discard_leaves_state_and_write_count_unchanged() {
+        let mut initial = HashMap::new();
+        initial.insert("t_a".to_string(), test_state("t_a"));
+        let registry = Registry::new(initial);
+        let before = registry.write_count();
+        let lease = registry.lease("t_a", false).unwrap();
+        {
+            let mut edit = lease.edit("t_a").unwrap();
+            edit.next_seq = 999;
+            edit.discard();
+        }
+        assert_eq!(registry.write_count(), before);
+        assert_eq!(lease.current().unwrap().next_seq, 1);
+    }
+
+    #[test]
+    fn maintenance_drop_unlinks_retired_files_and_releases_gate() {
+        let dir = std::env::temp_dir().join(format!(
+            "ct_reg_maint_drop_{}_{}",
+            std::process::id(),
+            super::super::now_unix_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let retired = dir.join("seg_000001.ctseg");
+        std::fs::write(&retired, b"retired").unwrap();
+
+        let mut initial = HashMap::new();
+        initial.insert("t_a".to_string(), test_state("t_a"));
+        let registry = Registry::new(initial);
+        {
+            let mut maint = registry.write().unwrap();
+            assert!(registry.maintenance_locked());
+            maint.get_mut("t_a").unwrap().retired_files.push(retired.clone());
+        }
+        assert!(!registry.maintenance_locked());
+        assert!(!retired.exists(), "retired segment must be removed on maintenance drop");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

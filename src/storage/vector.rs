@@ -342,6 +342,10 @@ impl HnswIndex {
         self.dim
     }
 
+    pub fn live_ids(&self) -> impl Iterator<Item = (TraceId, SpanId)> + '_ {
+        self.lookup.keys().copied()
+    }
+
     /// Retrieve the bit-exact full-precision `f32` vector for `node_id` if stored.
     /// Returns `None` for legacy v1/v2 `.thnsw` nodes that predate `TV01` lossless persistence.
     pub fn get_exact_vector(&self, node_id: u32) -> Option<&[f32]> {
@@ -522,7 +526,7 @@ impl HnswIndex {
             let mut reranked: Vec<Candidate> = shortlist
                 .into_iter()
                 .map(|(_, id)| Candidate {
-                    dist: OrdF32(self.dist_to_node(&query, id)),
+                    dist: OrdF32(self.exact_dist_to_node(&query, id)),
                     id,
                 })
                 .collect();
@@ -533,6 +537,48 @@ impl HnswIndex {
                 .map(|c| {
                     let node = &self.nodes[c.id as usize];
                     let similarity = (1.0 - c.dist.0).clamp(-1.0, 1.0);
+                    VectorHit {
+                        node_id: c.id,
+                        trace_id: node.trace_id,
+                        span_id: node.span_id,
+                        distance: c.dist.0,
+                        similarity,
+                    }
+                })
+                .collect();
+        }
+
+        // Exact scan for small graphs where RaBitQ is not active (e.g. low-dimensional
+        // explicit embedding partitions or non-cosine metrics): guarantees 100% recall
+        // and exact full-precision distances even after many updates or deletions.
+        if q_rabitq.is_none() && self.nodes.len() <= 32_768 {
+            let mut best: BinaryHeap<Candidate> = BinaryHeap::with_capacity(k + 1);
+            for (idx, _node) in self.nodes.iter().enumerate() {
+                let id = idx as u32;
+                if self.deleted_nodes.contains(&id) {
+                    continue;
+                }
+                let dist = OrdF32(self.exact_dist_to_node(&query, id));
+                if best.len() < k {
+                    best.push(Candidate { dist, id });
+                } else if let Some(worst) = best.peek()
+                    && dist < worst.dist
+                {
+                    best.pop();
+                    best.push(Candidate { dist, id });
+                }
+            }
+            let mut sorted: Vec<Candidate> = best.into_vec();
+            sorted.sort_by_key(|c| c.dist);
+            return sorted
+                .into_iter()
+                .map(|c| {
+                    let node = &self.nodes[c.id as usize];
+                    let similarity = match self.metric {
+                        DistanceMetric::Cosine => (1.0 - c.dist.0).clamp(-1.0, 1.0),
+                        DistanceMetric::L2 => 1.0 / (1.0 + c.dist.0),
+                        DistanceMetric::Dot => -c.dist.0,
+                    };
                     VectorHit {
                         node_id: c.id,
                         trace_id: node.trace_id,
@@ -719,6 +765,33 @@ impl HnswIndex {
     fn dist_to_node(&self, query: &[f32], node_id: u32) -> f32 {
         let target = &self.nodes[node_id as usize].vector;
         distance_sq8(query, target, self.metric)
+    }
+
+    fn exact_dist_to_node(&self, query: &[f32], node_id: u32) -> f32 {
+        let Some(raw) = self.get_exact_vector(node_id) else {
+            return self.dist_to_node(query, node_id);
+        };
+        match self.metric {
+            DistanceMetric::Cosine => {
+                let sim = cosine_similarity(query, raw);
+                (1.0 - sim).max(0.0)
+            }
+            DistanceMetric::L2 => {
+                let mut sum = 0.0f32;
+                for (&a, &b) in query.iter().zip(raw.iter()) {
+                    let d = a - b;
+                    sum += d * d;
+                }
+                sum.sqrt()
+            }
+            DistanceMetric::Dot => {
+                let mut dot = 0.0f32;
+                for (&a, &b) in query.iter().zip(raw.iter()) {
+                    dot += a * b;
+                }
+                -dot
+            }
+        }
     }
 
     /// Serialize HNSW graph to `.thnsw` (v3 `THN3`) bytes in RAM with LZ4 graph + optional
