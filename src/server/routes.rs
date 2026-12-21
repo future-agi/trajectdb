@@ -24633,6 +24633,9 @@ mod edge_sync_tests {
         assert!(WEB_UI_HTML.contains("data-wf-toggle="));
         assert!(WEB_UI_HTML.contains("data-wf-select="));
         assert!(WEB_UI_HTML.contains("WF_MAX_RENDER_LIMIT"));
+        assert!(WEB_UI_HTML.contains("WF_MAX_ANOMALY_CHIPS"));
+        assert!(WEB_UI_HTML.contains("anomalies.slice(0, WF_MAX_ANOMALY_CHIPS)"));
+        assert!(WEB_UI_HTML.contains("attrs.slice(0, WF_MAX_RENDER_LIMIT)"));
         assert!(WEB_UI_HTML.contains("cacheRenderLimit"));
         assert!(WEB_UI_HTML.contains("steps.slice(0, effectiveLimit)"));
         assert!(WEB_UI_HTML.contains("data-wf-action=\"cache-more\""));

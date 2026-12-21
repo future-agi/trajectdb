@@ -3407,6 +3407,61 @@ pub(crate) fn pre_check_container_text_for_columns(
     Ok(())
 }
 
+/// Deterministic check (using only replicated RBAC roles and RLS policies, with zero
+/// node-local OIDC config dependence) for whether `active_role` is tenant-scoped or
+/// policy-restricted on built-in SQL `INSERT` into `table` (canonical `"spans"` or `"scores"`).
+pub(crate) fn role_restricted_for_builtin_sql_insert(
+    db: &TrajectDb,
+    active_role: Option<&str>,
+    table: &str,
+    canonical: &str,
+) -> Result<bool> {
+    let Some(role_name) = active_role else {
+        return Ok(false);
+    };
+    let guard = db
+        .inner
+        .read()
+        .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+    let Some(role) = guard.get_role_effective(role_name)? else {
+        return Ok(false);
+    };
+    if role.is_superuser {
+        return Ok(false);
+    }
+    let norm_tbl = table
+        .trim()
+        .trim_matches('"')
+        .trim_matches('`')
+        .to_ascii_lowercase();
+    let base_tbl = norm_tbl
+        .strip_prefix("public.")
+        .or_else(|| norm_tbl.strip_prefix("default."))
+        .unwrap_or(&norm_tbl);
+    for p in guard.all_policies_effective()? {
+        if !p.role_name.eq_ignore_ascii_case(role_name) {
+            continue;
+        }
+        if p.table_name == "*"
+            || p.table_name == canonical
+            || p.table_name == base_tbl
+            || p.table_name == norm_tbl
+        {
+            return Ok(true);
+        }
+        if p.table_name == "spans" {
+            let col_low = p.filter_column.trim().to_ascii_lowercase();
+            if matches!(
+                col_low.as_str(),
+                "tenant_id" | "project_id" | "org_id" | "workspace_id" | "customer_id" | "user_id"
+            ) {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
 /// Check table-level RBAC grants AND fetch all Row-Level Security (RLS) policies for DML (`INSERT`/`UPDATE`/`DELETE`).
 fn check_dml_table_and_rls(
     db: &TrajectDb,
@@ -6486,15 +6541,14 @@ pub(crate) fn execute_statement_inner(
                 ensure_custom_table_available_for_sql(db, &table, "INSERT")?;
                 return Err(DbError::NotFound(format!("table '{database}.{table}' not found")));
             }
-            if let Some(canonical) = builtin_canonical
-                && (caller.tenant_scope.is_some()
-                    || !rls_policies.is_empty()
-                    || !check_dml_table_and_rls(db, active_role, canonical)?.is_empty())
-            {
-                return Err(DbError::PermissionDenied(format!(
-                    "SQL INSERT INTO built-in table '{table}' is not available to a tenant-scoped or \
-                     policy-restricted role; write spans and scores through the ingest API"
-                )));
+            if let Some(canonical) = builtin_canonical {
+                let _ = check_dml_table_and_rls(db, active_role, canonical)?;
+                if role_restricted_for_builtin_sql_insert(db, active_role, &table, canonical)? {
+                    return Err(DbError::PermissionDenied(format!(
+                        "SQL INSERT INTO built-in table '{table}' is not available to a tenant-scoped or \
+                         policy-restricted role; write spans and scores through the ingest API"
+                    )));
+                }
             }
             let is_builtin_spans = if legacy_builtin_insert {
                 table.eq_ignore_ascii_case("spans")
@@ -6597,7 +6651,9 @@ pub(crate) fn execute_statement_inner(
                     spans.push(span);
                 }
                 let span_count = spans.len();
-                let staged = if let Some(br) = eff_branch
+                let staged = if legacy_builtin_insert {
+                    false
+                } else if let Some(br) = eff_branch
                     && br != crate::storage::branching::MAIN_BRANCH
                 {
                     db.stage_tx_builtin_write_in(
@@ -103598,6 +103654,7 @@ fn ensure_tx_writable_if_mutating(
     let is_staged_relational_op = match stmt {
         Statement::CreateTable { name, .. } => !name.eq_ignore_ascii_case("traces"),
         Statement::InsertInto { table, .. } => {
+            let legacy_builtin_insert = crate::cluster::apply_level::replicated_apply_below(2);
             let is_dict = db
                 .dictionaries()
                 .get_dictionary(table)
@@ -103610,10 +103667,14 @@ fn ensure_tx_writable_if_mutating(
                     .ok()
                     .flatten()
                     .is_some();
-            // Built-in span/score inserts and relational `UserTable` inserts are both staged in
-            // `TransactionState` until `COMMIT` (and discarded cleanly on `ROLLBACK` / savepoint
-            // rollback). Custom columnar `.ctseg` tables and dictionaries remain non-transactional.
-            resolve_custom_table_name(db, table).is_none() && !is_dict
+            // At apply level >= 2 (and outside replicated apply), built-in span/score inserts and
+            // relational `UserTable` inserts are both staged in `TransactionState` until `COMMIT`
+            // (and discarded cleanly on `ROLLBACK` / savepoint rollback). Level-1 replicated apply
+            // keeps the baseline `spans` refusal (`0A000`). Custom columnar `.ctseg` tables and
+            // dictionaries remain non-transactional at all levels.
+            (!legacy_builtin_insert || !table.eq_ignore_ascii_case("spans"))
+                && resolve_custom_table_name(db, table).is_none()
+                && !is_dict
         }
         Statement::UpdateTable { table, .. } | Statement::DeleteFrom { table, .. } => {
             !table.eq_ignore_ascii_case("spans")

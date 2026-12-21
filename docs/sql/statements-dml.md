@@ -405,7 +405,7 @@ ROLLBACK TO SAVEPOINT sp1;
 COMMIT;
 ```
 
-Use a stateful session. Stateless HTTP rejects transaction commands with `SQLSTATE 0A000`. Writes to custom tables, dictionaries and built-ins are outside relational transactions. This local CLI example uses a fresh embedded directory for a transaction and a savepoint.
+Use a stateful session. Stateless HTTP rejects transaction commands with `SQLSTATE 0A000`. SQL `INSERT INTO` built-in `spans` and `scores` tables (and their aliases) is staged inside explicit transactions (`COMMIT` persists once, `ROLLBACK` and `ROLLBACK TO SAVEPOINT` discard staged rows, gated at apply level 2 on Multi-Raft); writes to custom `.ctseg` tables, dictionaries, and non-insert mutations on built-ins (`DELETE`, `UPDATE`, `ALTER`) remain outside relational transactions and fail closed with `SQLSTATE 0A000`. This local CLI example uses a fresh embedded directory for a transaction and a savepoint.
 
 <!-- test -->
 ```bash

@@ -10631,21 +10631,11 @@ impl ShardRaftGroup {
         };
 
         let is_known_builtin_or_non_custom = |name: &str| -> Result<bool> {
-            let low = name
-                .trim()
-                .trim_matches('"')
-                .trim_matches('`')
-                .to_ascii_lowercase();
-            let base = low
-                .strip_prefix("public.")
-                .or_else(|| low.strip_prefix("default."))
-                .unwrap_or(&low);
-            if crate::storage::custom_tables::is_reserved_table_name(base)
+            let low = name.trim().to_ascii_lowercase();
+            if crate::storage::custom_tables::is_reserved_table_name(&low)
                 || matches!(
-                    base,
-                    "tracer_observation_span_v2"
-                        | "tracer_eval_logger"
-                        | "memories"
+                    low.as_str(),
+                    "memories"
                         | "datasets"
                         | "media_assets"
                         | "media_tracks"
@@ -10896,81 +10886,65 @@ impl ShardRaftGroup {
                 if self.db.custom_tables().resolve_table_name(table).is_some() {
                     self.db.custom_tables().check_table_database(table, eff_db)?;
                 } else {
-                    let norm_tbl = table
-                        .trim()
-                        .trim_matches('"')
-                        .trim_matches('`')
-                        .to_ascii_lowercase();
-                    let base_tbl = norm_tbl
-                        .strip_prefix("public.")
-                        .or_else(|| norm_tbl.strip_prefix("default."))
-                        .unwrap_or(&norm_tbl);
-                    let builtin_canonical = match base_tbl {
-                        "spans"
-                        | "observations"
-                        | "tracer_observation_span"
-                        | "tracer_observation_span_v2" => Some("spans"),
-                        "scores" | "annotations" | "tracer_eval_logger" => Some("scores"),
-                        _ => None,
-                    };
-                    if let Some(canonical) = builtin_canonical {
-                        let role_is_restricted = if let Some(rn) = active_role {
-                            let guard = self
-                                .db
-                                .inner
-                                .read()
-                                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-                            let is_su = guard
-                                .get_role_effective(rn)?
-                                .is_some_and(|r| r.is_superuser);
-                            if is_su {
-                                false
-                            } else {
-                                let oidc_col = self
-                                    .db
-                                    .oidc_verifier()
-                                    .config_snapshot()
-                                    .map(|c| c.tenant_rls_column.trim().to_ascii_lowercase())
-                                    .filter(|s| !s.is_empty());
-                                guard.all_policies_effective()?.into_iter().any(|p| {
-                                    if !p.role_name.eq_ignore_ascii_case(rn) {
-                                        return false;
-                                    }
-                                    if p.table_name == "*"
-                                        || p.table_name == canonical
-                                        || p.table_name == base_tbl
-                                        || p.table_name == norm_tbl
-                                    {
-                                        return true;
-                                    }
-                                    if p.table_name == "spans" {
-                                        let col_low = p.filter_column.trim().to_ascii_lowercase();
-                                        return matches!(
-                                            col_low.as_str(),
-                                            "tenant_id"
-                                                | "project_id"
-                                                | "org_id"
-                                                | "workspace_id"
-                                                | "customer_id"
-                                                | "user_id"
-                                        ) || oidc_col.as_deref() == Some(col_low.as_str());
-                                    }
-                                    false
-                                })
-                            }
-                        } else {
-                            false
-                        };
-                        if role_is_restricted {
-                            return Err(DbError::PermissionDenied(format!(
-                                "SQL INSERT INTO built-in table '{table}' is not available to a tenant-scoped or \
-                                 policy-restricted role; write spans and scores through the ingest API"
+                    let group_apply_level = self
+                        .runtime
+                        .lock()
+                        .map(|rt| rt.effective_apply_level())
+                        .unwrap_or(crate::cluster::apply_level::APPLY_LEVEL_MIN);
+                    if group_apply_level < 2 {
+                        if !eff_db.eq_ignore_ascii_case("default") {
+                            return Err(DbError::NotFound(format!(
+                                "table '{eff_db}.{table}' not found"
                             )));
                         }
-                    } else if !is_known_builtin_or_non_custom(table)? {
-                        return Err(DbError::NotFound(format!(
-                            "table '{table}' does not exist"
-                        )));
+                        if !is_known_builtin_or_non_custom(table)? {
+                            return Err(DbError::NotFound(format!(
+                                "table '{table}' does not exist"
+                            )));
+                        }
+                    } else {
+                        let norm_tbl = table
+                            .trim()
+                            .trim_matches('"')
+                            .trim_matches('`')
+                            .to_ascii_lowercase();
+                        let base_tbl = norm_tbl
+                            .strip_prefix("public.")
+                            .or_else(|| norm_tbl.strip_prefix("default."))
+                            .unwrap_or(&norm_tbl);
+                        let builtin_canonical = match base_tbl {
+                            "spans"
+                            | "observations"
+                            | "tracer_observation_span"
+                            | "tracer_observation_span_v2" => Some("spans"),
+                            "scores" | "annotations" | "tracer_eval_logger" => Some("scores"),
+                            _ => None,
+                        };
+                        let is_builtin_db = eff_db.eq_ignore_ascii_case("default")
+                            || (eff_db.eq_ignore_ascii_case("public")
+                                && builtin_canonical.is_some());
+                        if !is_builtin_db {
+                            return Err(DbError::NotFound(format!(
+                                "table '{eff_db}.{table}' not found"
+                            )));
+                        }
+                        if let Some(canonical) = builtin_canonical {
+                            if crate::query::executor::role_restricted_for_builtin_sql_insert(
+                                &self.db,
+                                active_role,
+                                table,
+                                canonical,
+                            )? {
+                                return Err(DbError::PermissionDenied(format!(
+                                    "SQL INSERT INTO built-in table '{table}' is not available to a tenant-scoped or \
+                                     policy-restricted role; write spans and scores through the ingest API"
+                                )));
+                            }
+                        } else if !is_known_builtin_or_non_custom(table)? {
+                            return Err(DbError::NotFound(format!(
+                                "table '{table}' does not exist"
+                            )));
+                        }
                     }
                 }
             }
@@ -42686,6 +42660,8 @@ mod routed_replication_tests {
         ))
         .unwrap();
         let _ = leader.trigger_election().unwrap();
+        leader.apply_committed().unwrap();
+        assert!(leader.maybe_propose_apply_level_adoption().unwrap());
 
         let scoped_rp = ReplicatedPrincipal {
             actor: "scoped_w".into(),
@@ -42892,6 +42868,257 @@ mod routed_replication_tests {
         assert_eq!(
             sp_a.rows, sp_b.rows,
             "replicas must derive identical trace_id/span_id/start_ns for non-string span ID columns"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn multiraft_level1_tx_and_precheck_parity_and_oidc_independence() {
+        use crate::security::enterprise::OidcConfig;
+        use crate::security::{hash_api_key, RoleDef};
+        use std::collections::HashSet;
+
+        let dir = std::env::temp_dir().join(format!(
+            "trajectdb_mr_l1_tx_oidc_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let mk_role = |name: &str, key: &str| {
+            let mut allowed = HashSet::new();
+            allowed.insert("*".into());
+            RoleDef {
+                role_name: name.into(),
+                is_superuser: false,
+                can_write: true,
+                can_admin: false,
+                allowed_tables: allowed,
+                api_key: Some(hash_api_key(key)),
+                created_ns: 1,
+            }
+        };
+
+        let admin_rp = ReplicatedPrincipal {
+            actor: "admin".into(),
+            resolved_role: None,
+            is_admin: true,
+            is_superuser: true,
+            can_write: true,
+            tenant_scopes: Vec::new(),
+            unscoped_single_tenant: false,
+            auth_method: "api_key".into(),
+        };
+
+        // 1. Level-1 explicit-transaction `BEGIN; INSERT INTO spans ...; COMMIT` inside a
+        //    replicated migration MUST fail with `0A000` (matching dev, 0 spans committed),
+        //    whereas level-2 stages and commits the row cleanly.
+        let tx_mig_body = r#"{"version":"m_tx_spans","statements":["BEGIN","INSERT INTO spans (trace_id, span_id, name) VALUES ('0102030405060708090a0b0c0d0e0f10', '0000000000000011', 'tx_span')","COMMIT"]}"#;
+        for (label, apply_level, expected_spans) in [("lvl1_tx", 1u32, 0i64), ("lvl2_tx", 2u32, 1i64)]
+        {
+            let db = Arc::new(TrajectDb::open(DbConfig::new(dir.join(label))).unwrap());
+            let mut cfg = ShardRaftConfig::new(
+                0,
+                2,
+                "127.0.0.1:0",
+                HashMap::from([(1u64, "127.0.0.1:19997".to_string())]),
+                dir.join(format!("{label}_raft")),
+                db.clone(),
+            );
+            cfg.apply_level_max_override = Some(apply_level);
+            let group = ShardRaftGroup::open(cfg).unwrap();
+            let entry = RaftLogEntry {
+                index: 1,
+                term: 1,
+                command: MultiRaftCmd::ApplyLocalHttpWrite {
+                    fencing_term: 1,
+                    method: "POST".into(),
+                    path: "/api/v1/admin/migrations/record".into(),
+                    query: String::new(),
+                    body_b64: base64_encode(tx_mig_body.as_bytes()),
+                    headers: BTreeMap::new(),
+                    auth_token: None,
+                    principal: Some(admin_rp.clone()),
+                }
+                .to_log_bytes(apply_level),
+            };
+            let ae = AppendEntriesReq {
+                term: 1,
+                leader_id: 1,
+                prev_log_index: 0,
+                prev_log_term: 0,
+                entries: vec![entry],
+                leader_commit: 1,
+            };
+            let (resp, should_apply) = group.handle_append_entries_deferred(&ae).unwrap();
+            assert!(resp.success && should_apply);
+            group.apply_committed().unwrap();
+            assert_eq!(
+                db.query("SELECT COUNT(*) FROM spans").unwrap().rows[0][0].as_i64(),
+                Some(expected_spans),
+                "{label}: unexpected committed span count"
+            );
+        }
+
+        // 2. Level-1 leader pre-check refuses level-2 built-in INSERT aliases before propose.
+        let l1_leader_db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("l1_leader_db"))).unwrap());
+        let mut l1_cfg = ShardRaftConfig::new(
+            0,
+            1,
+            "127.0.0.1:0",
+            HashMap::new(),
+            dir.join("l1_leader_raft"),
+            l1_leader_db.clone(),
+        );
+        l1_cfg.apply_level_max_override = Some(1);
+        let l1_leader = ShardRaftGroup::open(l1_cfg).unwrap();
+        let _ = l1_leader.trigger_election().unwrap();
+        l1_leader.apply_committed().unwrap();
+        assert!(!l1_leader.maybe_propose_apply_level_adoption().unwrap());
+        let mk_admin_query = |sql: &str| {
+            let body = format!(r#"{{"query":"{sql}"}}"#);
+            MultiRaftCmd::ApplyLocalHttpWrite {
+                fencing_term: 0,
+                method: "POST".into(),
+                path: "/api/v1/query".into(),
+                query: String::new(),
+                body_b64: base64_encode(body.as_bytes()),
+                headers: BTreeMap::new(),
+                auth_token: None,
+                principal: Some(admin_rp.clone()),
+            }
+        };
+        for l1_bad in [
+            "INSERT INTO tracer_observation_span_v2 (trace_id, span_id, name) VALUES ('0102030405060708090a0b0c0d0e0f10', '0000000000000001', 'a')",
+            "INSERT INTO tracer_eval_logger (trace_id, name, value) VALUES ('0102030405060708090a0b0c0d0e0f10', 'acc', 0.9)",
+            "INSERT INTO public.spans (trace_id, span_id, name) VALUES ('0102030405060708090a0b0c0d0e0f10', '0000000000000002', 'b')",
+        ] {
+            let err = l1_leader
+                .propose_cmd_local(mk_admin_query(l1_bad), None)
+                .expect_err("level-1 leader must refuse level-2 built-in INSERT alias before propose");
+            assert!(
+                matches!(err, DbError::NotFound(_)),
+                "expected NotFound for `{l1_bad}` at level 1, got {err:?}"
+            );
+        }
+
+        // 3. Level-2 leader pre-check still refuses non-INSERT DML on `tracer_observation_span_v2`
+        //    and `tracer_eval_logger` before propose (never admitting follower-halting NotFound).
+        let l2_leader_db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("l2_leader_db"))).unwrap());
+        let l2_leader = ShardRaftGroup::open(ShardRaftConfig::new(
+            0,
+            1,
+            "127.0.0.1:0",
+            HashMap::new(),
+            dir.join("l2_leader_raft"),
+            l2_leader_db.clone(),
+        ))
+        .unwrap();
+        let _ = l2_leader.trigger_election().unwrap();
+        l2_leader.apply_committed().unwrap();
+        assert!(l2_leader.maybe_propose_apply_level_adoption().unwrap());
+        for bad_dml in [
+            "DELETE FROM tracer_observation_span_v2 WHERE name = 'x'",
+            "DELETE FROM tracer_eval_logger WHERE name = 'x'",
+            "UPDATE tracer_observation_span_v2 SET name = 'y' WHERE name = 'x'",
+        ] {
+            let err = l2_leader
+                .propose_cmd_local(mk_admin_query(bad_dml), None)
+                .expect_err("level-2 leader must refuse non-INSERT DML on built-in aliases");
+            assert!(
+                matches!(err, DbError::NotFound(_)),
+                "expected NotFound for `{bad_dml}`, got {err:?}"
+            );
+        }
+
+        // 4. Level-2 `INSERT INTO scores` MUST NOT depend on node-local OIDC `tenant_rls_column`:
+        //    a role with a `spans` policy on a custom non-tenant column gets identical outcomes on
+        //    replicas with differing local OIDC configs.
+        let oidc_a_db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("oidc_a_db"))).unwrap());
+        let oidc_b_db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("oidc_b_db"))).unwrap());
+        for db in [&oidc_a_db, &oidc_b_db] {
+            db.create_role(mk_role("oidc_col_w", "k_oidc_col_w")).unwrap();
+            db.query("CREATE POLICY p_custom ON spans FOR oidc_col_w USING custom_oidc_col = 'v1'")
+                .unwrap();
+        }
+        let mut oidc_cfg = OidcConfig::new("https://issuer.example", "trajectdb");
+        oidc_cfg.allowed_algs = vec!["HS256".into()];
+        oidc_cfg.hs256_secret = Some("super-secret-test-key-0123456789abcdef".into());
+        oidc_cfg.tenant_claim = "custom_oidc_col".into();
+        oidc_cfg.tenant_rls_column = "custom_oidc_col".into();
+        oidc_b_db.configure_oidc(oidc_cfg).unwrap();
+
+        let custom_rp = ReplicatedPrincipal {
+            actor: "oidc_col_w".into(),
+            resolved_role: Some("oidc_col_w".into()),
+            is_admin: false,
+            is_superuser: false,
+            can_write: true,
+            tenant_scopes: Vec::new(),
+            unscoped_single_tenant: false,
+            auth_method: "api_key".into(),
+        };
+        let score_entry = RaftLogEntry {
+            index: 1,
+            term: 1,
+            command: MultiRaftCmd::ApplyLocalHttpWrite {
+                fencing_term: 1,
+                method: "POST".into(),
+                path: "/api/v1/query".into(),
+                query: String::new(),
+                body_b64: base64_encode(
+                    br#"{"query":"INSERT INTO scores (trace_id, name, value) VALUES ('3132333435363738393a3b3c3d3e3f40', 'oidc_indep', 0.9)"}"#,
+                ),
+                headers: BTreeMap::new(),
+                auth_token: None,
+                principal: Some(custom_rp),
+            }
+            .to_log_bytes(2),
+        };
+        let rep_oidc_a = ShardRaftGroup::open(ShardRaftConfig::new(
+            0,
+            2,
+            "127.0.0.1:0",
+            HashMap::from([(1u64, "127.0.0.1:19998".to_string())]),
+            dir.join("oidc_a_raft"),
+            oidc_a_db.clone(),
+        ))
+        .unwrap();
+        let rep_oidc_b = ShardRaftGroup::open(ShardRaftConfig::new(
+            0,
+            3,
+            "127.0.0.1:0",
+            HashMap::from([(1u64, "127.0.0.1:19998".to_string())]),
+            dir.join("oidc_b_raft"),
+            oidc_b_db.clone(),
+        ))
+        .unwrap();
+        for group in [&rep_oidc_a, &rep_oidc_b] {
+            let ae = AppendEntriesReq {
+                term: 1,
+                leader_id: 1,
+                prev_log_index: 0,
+                prev_log_term: 0,
+                entries: vec![score_entry.clone()],
+                leader_commit: 1,
+            };
+            let (resp, should_apply) = group.handle_append_entries_deferred(&ae).unwrap();
+            assert!(resp.success && should_apply);
+            group.apply_committed().unwrap();
+        }
+        let rows_a = oidc_a_db
+            .query("SELECT score_id, created_ns FROM scores")
+            .unwrap()
+            .rows;
+        let rows_b = oidc_b_db
+            .query("SELECT score_id, created_ns FROM scores")
+            .unwrap()
+            .rows;
+        assert_eq!(rows_a.len(), 1);
+        assert_eq!(
+            rows_a, rows_b,
+            "level-2 SQL INSERT INTO scores must not diverge across replicas with different local OIDC configs"
         );
 
         let _ = fs::remove_dir_all(&dir);

@@ -726,6 +726,9 @@ fn rest_dataset_promote_selectors_respect_validation_and_rls_scope() {
     assert!(html.contains("data-wf-mode=\"json\""));
     assert!(html.contains("cacheRenderLimit"));
     assert!(html.contains("steps.slice(0, effectiveLimit)"));
+    assert!(html.contains("WF_MAX_ANOMALY_CHIPS"));
+    assert!(html.contains("anomalies.slice(0, WF_MAX_ANOMALY_CHIPS)"));
+    assert!(html.contains("attrs.slice(0, WF_MAX_RENDER_LIMIT)"));
     assert!(!html.contains("<h3>Execution Tree &amp; Critical Path</h3><pre>"));
 
     drop(db);
