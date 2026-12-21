@@ -37,7 +37,7 @@ flowchart LR
 
 ## 2. Migration File Naming, Ordering & Checksums
 
-`discover_migrations(dir)` scans all `*.sql` files in the target directory:
+`discover_migrations(dir)` scans forward `*.sql` files in the target directory while ignoring rollback `*.down.sql` files (case-insensitive):
 
 1. **Naming Convention:** Use zero-padded numeric prefixes followed by a descriptive snake_case name, e.g. `001_create_databases.sql`, `002_spans_v2.sql`, `028_trajectory_items.sql`.
 2. **Duplicate Prefix Handling:** Many real-world ClickHouse repositories accumulate parallel PRs that share a numeric prefix (for example, `021_dashboard_attr_rollup.sql` and `021_session_and_user_projections.sql`). TrajectDB uses the **full filename stem** (e.g., `021_dashboard_attr_rollup` and `021_session_and_user_projections`) as the unique `version` key and orders files lexicographically, so duplicate numeric prefixes never collide or silently overwrite each other.
