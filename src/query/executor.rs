@@ -20648,17 +20648,63 @@ pub(crate) fn is_volatile_function_name(name: &str) -> bool {
     )
 }
 
+fn is_volatile_temporal_literal_str(s: &str) -> bool {
+    matches!(
+        s.trim().to_ascii_lowercase().as_str(),
+        "now" | "today" | "tomorrow" | "yesterday"
+    )
+}
+
+fn is_temporal_cast_target(target_type: &str) -> bool {
+    let mut ty = target_type.trim();
+    while let Some(inner) = ty
+        .strip_prefix("Nullable(")
+        .or_else(|| ty.strip_prefix("nullable("))
+        .or_else(|| ty.strip_prefix("LowCardinality("))
+        .or_else(|| ty.strip_prefix("lowcardinality("))
+        .and_then(|rest| rest.strip_suffix(')'))
+    {
+        ty = inner.trim();
+    }
+    let low = ty.to_ascii_lowercase();
+    matches!(
+        low.as_str(),
+        "date"
+            | "date32"
+            | "datetime"
+            | "timestamp"
+            | "timestamptz"
+            | "timestamp with time zone"
+            | "timestamp without time zone"
+    ) || low.starts_with("datetime(")
+        || low.starts_with("datetime64")
+        || low.starts_with("timestamp(")
+        || low.starts_with("timestamptz(")
+}
+
 fn expr_contains_volatile_function(expr: &Expr) -> bool {
     match expr {
         Expr::Function { name, args } => {
-            is_volatile_function_name(name) || args.iter().any(expr_contains_volatile_function)
+            is_volatile_function_name(name)
+                || (matches!(name.as_str(), "DATE_LIT" | "TIMESTAMP_LIT")
+                    && args.first().is_some_and(|a| {
+                        matches!(a, Expr::Literal(Literal::Str(s)) if is_volatile_temporal_literal_str(s))
+                    }))
+                || args.iter().any(expr_contains_volatile_function)
+        }
+        Expr::Cast {
+            expr: e,
+            target_type,
+        } => {
+            (is_temporal_cast_target(target_type)
+                && matches!(e.as_ref(), Expr::Literal(Literal::Str(s)) if is_volatile_temporal_literal_str(s)))
+                || expr_contains_volatile_function(e)
         }
         Expr::Binary { left, right, .. } => {
             expr_contains_volatile_function(left) || expr_contains_volatile_function(right)
         }
         Expr::Not(e)
         | Expr::UnaryNeg(e)
-        | Expr::Cast { expr: e, .. }
         | Expr::IsNull { expr: e, .. }
         | Expr::CountDistinct(e)
         | Expr::InList { expr: e, .. }
@@ -40721,6 +40767,22 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
                     ) && let JsonValue::String(ref s) = raw
                     {
                         match crate::storage::custom_tables::parse_strict_temporal_detailed(s) {
+                            Ok(crate::storage::custom_tables::ParsedTemporal::RelativeKeyword(
+                                kw,
+                            )) => {
+                                if crate::cluster::apply_level::forwarded_apply_level().is_some()
+                                    || crate::engine::in_replicated_apply()
+                                {
+                                    ctx.record_eval_error(DbError::InvalidArgument(
+                                        REPLICATED_VOLATILE_FUNCTION_MSG.into(),
+                                    ));
+                                    return JsonValue::Null;
+                                }
+                                if lit == "DATE_LIT" {
+                                    let ((y, m, d), _) = kw.resolve_wall_clock();
+                                    return JsonValue::String(format!("{y:04}-{m:02}-{d:02}"));
+                                }
+                            }
                             Ok(parsed) => {
                                 if lit == "DATE_LIT" {
                                     return match parsed {
@@ -40735,6 +40797,9 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
                                         } else {
                                             "-infinity".into()
                                         }),
+                                        crate::storage::custom_tables::ParsedTemporal::RelativeKeyword(_) => {
+                                            unreachable!()
+                                        }
                                     };
                                 }
                             }
@@ -44183,6 +44248,23 @@ pub fn sql_function_kind(name: &str, window: bool) -> Option<&'static str> {
     }
 }
 
+/// Test helper evaluating a `DATE_LIT` / `TIMESTAMP_LIT` expression via `eval_expr` and surfacing
+/// any recorded evaluation error so worker-thread tests verify literal handling directly.
+#[cfg(test)]
+pub(crate) fn eval_temporal_literal_for_test(lit_fn: &str, raw: &str) -> Result<JsonValue> {
+    let expr = Expr::Function {
+        name: lit_fn.to_string(),
+        args: vec![Expr::Literal(Literal::Str(raw.to_string()))],
+    };
+    let row = RowMap::new();
+    let ctx = EvalContext::default();
+    let val = eval_expr(&expr, &row, &ctx);
+    if let Some(err) = ctx.take_eval_error() {
+        return Err(err);
+    }
+    Ok(val)
+}
+
 /// Shared SQL `CAST(expr AS T)` / `expr::T` evaluator backed by `CustomColType::parse_ch_type`.
 pub(crate) fn eval_cast_value(v: JsonValue, target_type: &str) -> Result<JsonValue> {
     let strict_temporal = crate::cluster::apply_level::apply_semantics_at_least_forwarded(
@@ -44294,6 +44376,17 @@ pub(crate) fn eval_cast_value(v: JsonValue, target_type: &str) -> Result<JsonVal
                                 "-infinity".into()
                             }));
                         }
+                        Ok(crate::storage::custom_tables::ParsedTemporal::RelativeKeyword(kw)) => {
+                            if crate::cluster::apply_level::forwarded_apply_level().is_some()
+                                || crate::engine::in_replicated_apply()
+                            {
+                                return Err(DbError::InvalidArgument(
+                                    REPLICATED_VOLATILE_FUNCTION_MSG.into(),
+                                ));
+                            }
+                            let ((y, m, d), _) = kw.resolve_wall_clock();
+                            return Ok(JsonValue::String(format!("{y:04}-{m:02}-{d:02}")));
+                        }
                         Err(crate::storage::custom_tables::TemporalParseError::OutOfRange) => {
                             return Err(DbError::InvalidArgument(format!(
                                 "date/time field value out of range: '{s}'"
@@ -44338,6 +44431,19 @@ pub(crate) fn eval_cast_value(v: JsonValue, target_type: &str) -> Result<JsonVal
                         } else {
                             "-infinity".into()
                         }));
+                    }
+                    Ok(crate::storage::custom_tables::ParsedTemporal::RelativeKeyword(kw)) => {
+                        if crate::cluster::apply_level::forwarded_apply_level().is_some()
+                            || crate::engine::in_replicated_apply()
+                        {
+                            return Err(DbError::InvalidArgument(
+                                REPLICATED_VOLATILE_FUNCTION_MSG.into(),
+                            ));
+                        }
+                        let (_, utc_ns) = kw.resolve_wall_clock();
+                        return Ok(i64::try_from(utc_ns)
+                            .map(JsonValue::Int)
+                            .unwrap_or_else(|_| JsonValue::String(s.clone())));
                     }
                     Err(crate::storage::custom_tables::TemporalParseError::OutOfRange) => {
                         return Err(DbError::InvalidArgument(format!(
@@ -44558,14 +44664,26 @@ fn validate_expr_functions_depth(
                 && args.len() == 1
                 && let Expr::Literal(Literal::Str(s)) = &args[0]
             {
-                let valid = if crate::cluster::apply_level::apply_semantics_at_least_forwarded(
+                if crate::cluster::apply_level::apply_semantics_at_least_forwarded(
                     crate::cluster::apply_level::LEVEL_STRICT_TEMPORAL_VALUES,
                 ) {
-                    crate::storage::custom_tables::parse_strict_temporal_detailed(s).is_ok()
-                } else {
-                    parse_iso_date_ymd(s).is_some()
-                };
-                if !valid {
+                    match crate::storage::custom_tables::parse_strict_temporal_detailed(s) {
+                        Ok(crate::storage::custom_tables::ParsedTemporal::RelativeKeyword(_))
+                            if crate::cluster::apply_level::forwarded_apply_level().is_some()
+                                || crate::engine::in_replicated_apply() =>
+                        {
+                            return Err(DbError::InvalidArgument(
+                                REPLICATED_VOLATILE_FUNCTION_MSG.into(),
+                            ));
+                        }
+                        Ok(_) => {}
+                        Err(_) => {
+                            return Err(DbError::InvalidArgument(format!(
+                                "invalid DATE literal {s}"
+                            )));
+                        }
+                    }
+                } else if parse_iso_date_ymd(s).is_none() {
                     return Err(DbError::InvalidArgument(format!("invalid DATE literal {s}")));
                 }
             }
@@ -68517,8 +68635,9 @@ fn try_execute_vectorized_ctseg_join_agg(
             }
         }
         if parallel_leaves.len() >= 2 {
-            // Spawned loaders resolve the custom-table worker cap like this thread does.
+            // Spawned loaders resolve the custom-table worker cap and apply level like this thread.
             let cap_pin = crate::storage::custom_tables::ct_worker_cap_to_pin();
+            let fwd_level = crate::cluster::apply_level::forwarded_apply_level();
             let loaded_res: Vec<(usize, Result<Option<CtTypedColumnarTable>>)> =
                 std::thread::scope(|s| {
                     let handles: Vec<_> = parallel_leaves
@@ -68528,7 +68647,12 @@ fn try_execute_vectorized_ctseg_join_agg(
                             s.spawn(move || {
                                 let loaded = crate::storage::custom_tables::with_ct_worker_cap_pin(
                                     cap_pin,
-                                    || load_fn(u, &u_preds),
+                                    || {
+                                        crate::cluster::apply_level::with_forwarded_apply_level(
+                                            fwd_level,
+                                            || load_fn(u, &u_preds),
+                                        )
+                                    },
                                 );
                                 (u, loaded)
                             })

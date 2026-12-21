@@ -30658,8 +30658,12 @@ mod tests {
 
     /// Temporal strictness is gated solely on `LEVEL_STRICT_TEMPORAL_VALUES` (level 2):
     /// a level-1 Multi-Raft entry keeps permissive temporal semantics EVEN when stamped with
-    /// `strict_write_values` (which only enables container/vector checks at level 1), while a
-    /// level-2 entry enforces strict temporal validation across INSERT, UPDATE, CAST, and WHERE.
+    /// `strict_write_values` (which only enables container/vector checks at level 1) across BOTH
+    /// MergeTree custom tables and relational `UserTable`s (`relations.rs`), `TIMESTAMPTZ`,
+    /// `INTERVAL`, plain `UPDATE`, and `ALTER TABLE ... UPDATE`, with exact stored-value equality.
+    /// At level 2, valid control entries succeed with exact stored values, malformed entries are
+    /// refused with temporal syntax/range errors, and wall-clock keywords (`'now'`, `'today'`,
+    /// `'tomorrow'`, `'yesterday'`) are deterministically refused before the log and at apply.
     #[test]
     fn temporal_strictness_follows_apply_level_not_strict_write_values_stamp() -> Result<()> {
         use crate::cluster::apply_level::LEVEL_STRICT_TEMPORAL_VALUES;
@@ -30668,11 +30672,53 @@ mod tests {
         let group1 = purge_test_group(&dir1)?;
         let db1 = &group1.db;
         db1.query(
-            "CREATE TABLE tt (id Int64, d Date, ts DateTime64(6), vals Array(Int64), note String) \
-             ENGINE=MergeTree ORDER BY id",
+            "CREATE TABLE tt (id Int64, d Date, ts DateTime64(6), tz DateTime64(6, 'UTC'), \
+             vals Array(Int64), note String) ENGINE=MergeTree ORDER BY id",
         )?;
         db1.query(
-            "INSERT INTO tt VALUES (1, '2024-01-15', '2024-01-15T10:00:00Z', [1], 'bad_arr')",
+            "INSERT INTO tt VALUES (1, '2024-01-15', '2024-01-15T10:00:00Z', \
+             '2024-01-15 10:00:00 Europe/Paris', [1], 'bad_arr')",
+        )?;
+        // Relational UserTable (exercises `src/storage/relations.rs` and `UPDATE` on UserTable).
+        db1.create_table_in(
+            "default",
+            "rel_tt",
+            vec![
+                crate::storage::relations::ColumnDef {
+                    name: "id".into(),
+                    col_type: "INT".into(),
+                    primary_key: true,
+                    not_null: true,
+                },
+                crate::storage::relations::ColumnDef {
+                    name: "d".into(),
+                    col_type: "DATE".into(),
+                    primary_key: false,
+                    not_null: false,
+                },
+                crate::storage::relations::ColumnDef {
+                    name: "ts".into(),
+                    col_type: "TIMESTAMP".into(),
+                    primary_key: false,
+                    not_null: false,
+                },
+                crate::storage::relations::ColumnDef {
+                    name: "tz".into(),
+                    col_type: "TIMESTAMPTZ".into(),
+                    primary_key: false,
+                    not_null: false,
+                },
+                crate::storage::relations::ColumnDef {
+                    name: "iv".into(),
+                    col_type: "INTERVAL".into(),
+                    primary_key: false,
+                    not_null: false,
+                },
+            ],
+        )?;
+        db1.query(
+            "INSERT INTO rel_tt VALUES (1, '2024-01-15', '2024-01-15T10:00:00Z', \
+             '2024-01-15 10:00:00 Europe/Paris', '1 day')",
         )?;
 
         let stamped_l1 = |index: u64, sql: &str| RaftLogEntry {
@@ -30698,46 +30744,143 @@ mod tests {
             bad_arr.apply_error
         );
 
-        // Level-1 stamped entries MUST keep permissive temporal writes & updates (parity with dev).
-        let l1_ins = group1.apply_single_entry(
-            &stamped_l1(
-                2,
-                "INSERT INTO tt VALUES (2, '2024-99-99', 'not-a-timestamp', [2], 'ok')",
+        // Level-1 stamped entries MUST keep permissive temporal INSERT, plain UPDATE, and
+        // ALTER TABLE ... UPDATE across BOTH custom and relational tables (including TIMESTAMPTZ
+        // and INTERVAL).
+        for (idx, sql) in [
+            (
+                2u64,
+                "INSERT INTO tt VALUES (2, '2024-99-99', 'not-a-timestamp', \
+                 'not-a-timestamptz', [2], 'ok')",
             ),
-            false,
-        )?;
-        assert!(
-            l1_ins.apply_error.is_none(),
-            "level-1 stamped entry must allow permissive temporal INSERT: {:?}",
-            l1_ins.apply_error
-        );
-        let l1_upd = group1.apply_single_entry(
-            &stamped_l1(
-                3,
-                "ALTER TABLE tt UPDATE ts = 'legacy-ts' WHERE id = 1 AND ts >= 'not-a-timestamp'",
+            (
+                3u64,
+                "UPDATE tt SET d = 'legacy-date', ts = 'legacy-ts', tz = 'legacy-tz' WHERE id = 1",
             ),
-            false,
-        )?;
-        assert!(
-            l1_upd.apply_error.is_none(),
-            "level-1 stamped entry must allow permissive temporal UPDATE/WHERE: {:?}",
-            l1_upd.apply_error
+            (
+                4u64,
+                "ALTER TABLE tt UPDATE ts = 'legacy-alt-ts' \
+                 WHERE id = 2 AND ts >= 'not-a-timestamp'",
+            ),
+            (
+                5u64,
+                "INSERT INTO rel_tt VALUES (2, '2024-99-99', 'not-a-timestamp', \
+                 'not-a-timestamptz', 'not-an-interval')",
+            ),
+            (
+                6u64,
+                "UPDATE rel_tt SET d = 'bad-rel-date', ts = 'bad-rel-ts', \
+                 tz = 'bad-rel-tz', iv = 'not-an-interval' WHERE id = 1",
+            ),
+        ] {
+            let outcome = group1.apply_single_entry(&stamped_l1(idx, sql), false)?;
+            assert!(
+                outcome.apply_error.is_none(),
+                "level-1 stamped entry must stay permissive for '{sql}': {:?}",
+                outcome.apply_error
+            );
+        }
+
+        // Verify exact stored-value equality (not just row count) on BOTH tables.
+        let ct_rows = db1.query("SELECT id, d, ts, tz FROM tt ORDER BY id")?.rows;
+        assert_eq!(
+            ct_rows,
+            vec![
+                vec![
+                    JsonValue::Int(1),
+                    JsonValue::String("legacy-date".into()),
+                    JsonValue::String("legacy-ts".into()),
+                    JsonValue::String("legacy-tz".into()),
+                ],
+                vec![
+                    JsonValue::Int(2),
+                    JsonValue::String("2024-99-99".into()),
+                    JsonValue::String("legacy-alt-ts".into()),
+                    JsonValue::String("not-a-timestamptz".into()),
+                ],
+            ]
         );
-        assert_eq!(db1.query("SELECT id FROM tt ORDER BY id")?.rows.len(), 2);
+        let rel_rows = db1
+            .query("SELECT id, d, ts, tz, iv FROM rel_tt ORDER BY id")?
+            .rows;
+        assert_eq!(
+            rel_rows,
+            vec![
+                vec![
+                    JsonValue::Int(1),
+                    JsonValue::String("bad-rel-date".into()),
+                    JsonValue::String("bad-rel-ts".into()),
+                    JsonValue::String("bad-rel-tz".into()),
+                    JsonValue::String("not-an-interval".into()),
+                ],
+                vec![
+                    JsonValue::Int(2),
+                    JsonValue::String("2024-99-99".into()),
+                    JsonValue::String("not-a-timestamp".into()),
+                    JsonValue::String("not-a-timestamptz".into()),
+                    JsonValue::String("not-an-interval".into()),
+                ],
+            ]
+        );
         drop(group1);
         let _ = fs::remove_dir_all(dir1);
 
-        // At level 2 (without even needing strict_write_values), malformed temporal writes,
-        // updates, and WHERE literals are refused.
+        // At level 2 (without even needing strict_write_values): valid control entries succeed
+        // with exact stored values, malformed temporal entries fail with temporal syntax/range
+        // errors, and wall-clock special keywords ('now'/'today') are refused deterministically.
         let dir2 = temp_dir("temporal_apply_level2");
         let db2 = Arc::new(TrajectDb::open(DbConfig::new(dir2.join("db")))?);
         let mut cfg2 = ShardRaftConfig::new(7, 1, "127.0.0.1:0", HashMap::new(), &dir2, db2.clone());
         cfg2.apply_level_max_override = Some(LEVEL_STRICT_TEMPORAL_VALUES);
         let group2 = ShardRaftGroup::open(cfg2)?;
         db2.query(
-            "CREATE TABLE tt2 (id Int64, d Date, ts DateTime64(6)) ENGINE=MergeTree ORDER BY id",
+            "CREATE TABLE tt2 (id Int64, d Date, ts DateTime64(6), tz DateTime64(6, 'UTC')) \
+             ENGINE=MergeTree ORDER BY id",
         )?;
-        db2.query("INSERT INTO tt2 VALUES (1, '2024-01-15', '2024-01-15T10:00:00Z')")?;
+        db2.query(
+            "INSERT INTO tt2 VALUES (1, '2024-01-15', '2024-01-15T10:00:00Z', \
+             '2024-01-15 10:00:00 Europe/Paris')",
+        )?;
+        db2.create_table_in(
+            "default",
+            "rel_tt2",
+            vec![
+                crate::storage::relations::ColumnDef {
+                    name: "id".into(),
+                    col_type: "INT".into(),
+                    primary_key: true,
+                    not_null: true,
+                },
+                crate::storage::relations::ColumnDef {
+                    name: "d".into(),
+                    col_type: "DATE".into(),
+                    primary_key: false,
+                    not_null: false,
+                },
+                crate::storage::relations::ColumnDef {
+                    name: "ts".into(),
+                    col_type: "TIMESTAMP".into(),
+                    primary_key: false,
+                    not_null: false,
+                },
+                crate::storage::relations::ColumnDef {
+                    name: "tz".into(),
+                    col_type: "TIMESTAMPTZ".into(),
+                    primary_key: false,
+                    not_null: false,
+                },
+                crate::storage::relations::ColumnDef {
+                    name: "iv".into(),
+                    col_type: "INTERVAL".into(),
+                    primary_key: false,
+                    not_null: false,
+                },
+            ],
+        )?;
+        db2.query(
+            "INSERT INTO rel_tt2 VALUES (1, '2024-01-15', '2024-01-15T10:00:00Z', \
+             '2024-01-15 10:00:00 Europe/Paris', '1 day')",
+        )?;
 
         let entry_l2 = |index: u64, sql: &str| RaftLogEntry {
             index,
@@ -30749,34 +30892,140 @@ mod tests {
             }
             .to_log_bytes_issued(LEVEL_STRICT_TEMPORAL_VALUES, None, false, false, false),
         };
-        for (idx, bad_sql) in [
-            (1u64, "INSERT INTO tt2 VALUES (2, '2024-99-99', '2024-01-15T10:00:00Z')"),
-            (2u64, "INSERT INTO tt2 VALUES (3, '2024-01-15', 'not-a-timestamp')"),
-            (3u64, "ALTER TABLE tt2 UPDATE ts = 'not-a-timestamp' WHERE id = 1"),
+
+        // Valid level-2 control entries (proves level-2 path works cleanly on valid inputs).
+        for (idx, good_sql) in [
             (
-                4u64,
-                "ALTER TABLE tt2 UPDATE d = '2024-01-16' WHERE ts >= 'not-a-timestamp'",
+                1u64,
+                "INSERT INTO tt2 VALUES (2, '2024-02-29', '2024-01-15 10:00:00 Europe/Paris', \
+                 '2024-06-15 10:00:00 Asia/Dubai')",
             ),
+            (2u64, "UPDATE tt2 SET d = '2024-03-01' WHERE id = 2"),
+            (
+                3u64,
+                "INSERT INTO rel_tt2 VALUES (2, '2024-02-29', \
+                 '2024-01-15 10:00:00 Europe/Paris', '2024-06-15 10:00:00 Asia/Dubai', \
+                 '1 day 02:03:04')",
+            ),
+            (4u64, "UPDATE rel_tt2 SET iv = '2 hours' WHERE id = 2"),
         ] {
-            let outcome = group2.apply_single_entry(&entry_l2(idx, bad_sql), false)?;
+            let outcome = group2.apply_single_entry(&entry_l2(idx, good_sql), false)?;
             assert!(
-                outcome.apply_error.is_some(),
-                "level-2 entry must refuse malformed temporal SQL '{bad_sql}'"
+                outcome.apply_error.is_none(),
+                "valid level-2 control entry '{good_sql}' must succeed: {:?}",
+                outcome.apply_error
             );
         }
+
+        // Malformed level-2 entries must be refused with temporal syntax/range errors.
+        for (idx, bad_sql) in [
+            (
+                5u64,
+                "INSERT INTO tt2 VALUES (3, '2024-99-99', '2024-01-15T10:00:00Z', '2024-01-15T10:00:00Z')",
+            ),
+            (
+                6u64,
+                "INSERT INTO tt2 VALUES (4, '2024-01-15', 'not-a-timestamp', '2024-01-15T10:00:00Z')",
+            ),
+            (7u64, "UPDATE tt2 SET tz = '2024-01-15 10:00:00 Europe/Nowhere' WHERE id = 1"),
+            (8u64, "ALTER TABLE tt2 UPDATE ts = 'not-a-timestamp' WHERE id = 1"),
+            (
+                9u64,
+                "ALTER TABLE tt2 UPDATE d = '2024-01-16' WHERE ts >= 'not-a-timestamp'",
+            ),
+            (
+                10u64,
+                "INSERT INTO rel_tt2 VALUES (3, '2024-01-15', '2024-01-15T10:00:00Z', \
+                 '2024-01-15T10:00:00Z', 'not-an-interval')",
+            ),
+            (11u64, "UPDATE rel_tt2 SET iv = 'not-an-interval' WHERE id = 1"),
+            (12u64, "UPDATE rel_tt2 SET tz = 'not-a-timestamptz' WHERE id = 1"),
+        ] {
+            let outcome = group2.apply_single_entry(&entry_l2(idx, bad_sql), false)?;
+            let err_msg = format!("{:?}", outcome.apply_error);
+            assert!(
+                outcome.apply_error.is_some()
+                    && (err_msg.contains("invalid input syntax")
+                        || err_msg.contains("out of range")),
+                "level-2 entry must refuse malformed temporal SQL '{bad_sql}' with temporal error, got: {err_msg}"
+            );
+        }
+
+        // Wall-clock keywords ('now'/'today') in CAST or DATE/TIMESTAMP literals MUST be refused
+        // deterministically both at proposal time and at level-2 apply time so replicas never
+        // diverge on wall clock.
+        for propose_sql in [
+            "ALTER TABLE tt2 UPDATE ts = CAST('now' AS DateTime) WHERE id = 1",
+            "ALTER TABLE tt2 UPDATE d = DATE 'today' WHERE id = 1",
+            "UPDATE rel_tt2 SET d = CAST('today' AS Date) WHERE id = 1",
+        ] {
+            let err = group2
+                .propose_cmd_local(MultiRaftCmd::execute_ddl(0, propose_sql.into(), None), None)
+                .unwrap_err();
+            assert!(
+                matches!(err, DbError::InvalidArgument(ref m) if m.contains("non-deterministic")),
+                "volatile temporal literal '{propose_sql}' must be refused before log: {err:?}"
+            );
+        }
+        for (idx, apply_sql) in [
+            (13u64, "ALTER TABLE tt2 UPDATE ts = CAST('now' AS DateTime) WHERE id = 1"),
+            (14u64, "ALTER TABLE tt2 UPDATE d = DATE 'today' WHERE id = 1"),
+            (15u64, "UPDATE rel_tt2 SET d = CAST('tomorrow' AS Date) WHERE id = 1"),
+        ] {
+            let outcome = group2.apply_single_entry(&entry_l2(idx, apply_sql), false)?;
+            let err_msg = format!("{:?}", outcome.apply_error);
+            assert!(
+                outcome.apply_error.is_some() && err_msg.contains("non-deterministic"),
+                "level-2 apply must deterministically refuse wall-clock literal '{apply_sql}', got: {err_msg}"
+            );
+        }
+
+        // Verify exact stored rows on both level-2 tables (control rows persisted, bad rows rejected).
         assert_eq!(
-            db2.query("SELECT id FROM tt2 ORDER BY id")?.rows.len(),
-            1,
-            "refused level-2 entries must not insert rows"
+            db2.query("SELECT id, d, ts, tz FROM tt2 ORDER BY id")?.rows,
+            vec![
+                vec![
+                    JsonValue::Int(1),
+                    JsonValue::String("2024-01-15".into()),
+                    JsonValue::String("2024-01-15T10:00:00Z".into()),
+                    JsonValue::String("2024-01-15 10:00:00 Europe/Paris".into()),
+                ],
+                vec![
+                    JsonValue::Int(2),
+                    JsonValue::String("2024-03-01".into()),
+                    JsonValue::String("2024-01-15 10:00:00 Europe/Paris".into()),
+                    JsonValue::String("2024-06-15 10:00:00 Asia/Dubai".into()),
+                ],
+            ]
+        );
+        assert_eq!(
+            db2.query("SELECT id, d, ts, tz, iv FROM rel_tt2 ORDER BY id")?.rows,
+            vec![
+                vec![
+                    JsonValue::Int(1),
+                    JsonValue::String("2024-01-15".into()),
+                    JsonValue::String("2024-01-15T10:00:00Z".into()),
+                    JsonValue::String("2024-01-15 10:00:00 Europe/Paris".into()),
+                    JsonValue::String("1 day".into()),
+                ],
+                vec![
+                    JsonValue::Int(2),
+                    JsonValue::String("2024-02-29".into()),
+                    JsonValue::String("2024-01-15 10:00:00 Europe/Paris".into()),
+                    JsonValue::String("2024-06-15 10:00:00 Asia/Dubai".into()),
+                    JsonValue::String("2 hours".into()),
+                ],
+            ]
         );
         drop(group2);
         let _ = fs::remove_dir_all(dir2);
         Ok(())
     }
 
-    /// `ApplyLevelScope::enter(1)` preserves level-1 cast and `toStartOfMinute` `GROUP BY`
-    /// parity with dev (including rejecting `CAST(... AS INTERVAL)`), while level 2 enables
-    /// strict temporal casts and interval cast validation.
+    /// `ApplyLevelScope::enter(1)` preserves exact dev parity for discriminating casts
+    /// (`CAST('1700000000' AS DateTime)`, `' UTC'`, `':60'`, basic-ISO `'20240101T000000'`,
+    /// `CAST('1 day' AS INTERVAL)`) and `toStartOfMinute` over `String` columns, while level 2
+    /// enables strict temporal casts, extended forms, and interval cast validation.
     #[test]
     fn temporal_casts_and_to_start_of_minute_group_by_parity_at_level1_vs_level2() -> Result<()> {
         use crate::cluster::apply_level::{ApplyLevelScope, LEVEL_STRICT_TEMPORAL_VALUES};
@@ -30789,38 +31038,93 @@ mod tests {
         db.query(
             "INSERT INTO t_min VALUES \
              (1, '2024-01-15T10:01:12Z'), \
-             (2, '2024-01-15T10:01:49Z'), \
-             (3, '2024-01-15T10:02:05Z')",
+             (2, '2024-01-15 10:00:00 UTC'), \
+             (3, '2024-01-15 10:00:60'), \
+             (4, '20240101T000000')",
         )?;
 
+        // Level 1: exact parity with dev on every discriminating input.
         with_raft_apply_entry_for_test(0, 21, || -> Result<()> {
             let _l1 = ApplyLevelScope::enter(1);
+            // Dev returns the Unix-epoch timestamp for integer string `'1700000000'`.
             assert_eq!(
-                db.query("SELECT CAST('not-a-timestamp' AS DateTime)")?.rows[0][0],
-                JsonValue::Null,
-                "level-1 CAST(... AS DateTime) must return NULL on malformed text"
+                db.query("SELECT CAST('1700000000' AS DateTime)")?.rows[0][0],
+                JsonValue::Int(1_700_000_000),
+                "level-1 CAST('1700000000' AS DateTime) must keep dev timestamp parity"
             );
-            assert_eq!(
-                db.query("SELECT CAST('2024-99-99' AS Date)")?.rows[0][0],
-                JsonValue::Null,
-                "level-1 CAST(... AS Date) must return NULL on malformed date"
-            );
+            // Dev returns NULL for `' UTC'`, leap second `':60'`, basic-ISO `'20240101T000000'`,
+            // and malformed strings.
+            for expr in [
+                "CAST('2024-01-15 10:00:00 UTC' AS DateTime)",
+                "CAST('2024-01-15 10:00:60' AS DateTime)",
+                "CAST('20240101T000000' AS DateTime)",
+                "CAST('not-a-timestamp' AS DateTime)",
+                "CAST('2024-99-99' AS Date)",
+            ] {
+                assert_eq!(
+                    db.query(&format!("SELECT {expr}"))?.rows[0][0],
+                    JsonValue::Null,
+                    "level-1 `{expr}` must return NULL as on dev"
+                );
+            }
             assert!(
                 db.query("SELECT CAST('1 day' AS INTERVAL)").is_err(),
                 "level-1 CAST(... AS INTERVAL) must stay unsupported as on dev"
             );
-            let grouped = db.query(
+            // `toStartOfMinute` directly over String values with `' UTC'`, `':60'`, and basic-ISO
+            // buckets those 3 into NULL (dev parity) and keeps `'2024-01-15T10:01:12Z'` in its minute.
+            let grouped_str = db.query(
+                "SELECT toStartOfMinute(ts) AS m, count() FROM t_min GROUP BY m ORDER BY m",
+            )?;
+            let mut by_bucket: BTreeMap<Option<i64>, i64> = BTreeMap::new();
+            for r in &grouped_str.rows {
+                by_bucket.insert(r[0].as_i64(), r[1].as_i64().unwrap());
+            }
+            assert_eq!(
+                by_bucket.get(&None),
+                Some(&3),
+                "level-1 toStartOfMinute over String must bucket ' UTC', ':60', and basic-ISO to NULL: {:?}",
+                grouped_str.rows
+            );
+            assert_eq!(
+                by_bucket.get(&Some(1_705_312_860_000_000_000)),
+                Some(&1),
+                "level-1 toStartOfMinute must bucket ISO-Z string into minute 10:01: {:?}",
+                grouped_str.rows
+            );
+            // Same via CAST(ts AS DateTime): 3 NULL + 1 minute bucket.
+            let grouped_cast = db.query(
                 "SELECT toStartOfMinute(CAST(ts AS DateTime)) AS m, count() \
                  FROM t_min GROUP BY m ORDER BY m",
             )?;
-            assert_eq!(grouped.rows.len(), 2, "expected 2 minute buckets: {:?}", grouped.rows);
-            assert_eq!(grouped.rows[0][1], JsonValue::Int(2));
-            assert_eq!(grouped.rows[1][1], JsonValue::Int(1));
+            let mut cast_buckets: BTreeMap<Option<i64>, i64> = BTreeMap::new();
+            for r in &grouped_cast.rows {
+                cast_buckets.insert(r[0].as_i64(), r[1].as_i64().unwrap());
+            }
+            assert_eq!(cast_buckets.get(&None), Some(&3));
+            assert_eq!(cast_buckets.get(&Some(1_705_312_860_000_000_000)), Some(&1));
             Ok(())
         })?;
 
+        // Level 2: strict validation + full ISO/PG forms (`' UTC'`, `':60'`, basic-ISO, INTERVAL).
         with_raft_apply_entry_for_test(0, 22, || -> Result<()> {
             let _l2 = ApplyLevelScope::enter(LEVEL_STRICT_TEMPORAL_VALUES);
+            assert_eq!(
+                db.query("SELECT CAST('1700000000' AS DateTime)")?.rows[0][0],
+                JsonValue::Int(1_700_000_000)
+            );
+            assert_eq!(
+                db.query("SELECT CAST('2024-01-15 10:00:00 UTC' AS DateTime)")?.rows[0][0],
+                JsonValue::Int(1_705_312_800_000_000_000)
+            );
+            assert_eq!(
+                db.query("SELECT CAST('2024-01-15 10:00:60' AS DateTime)")?.rows[0][0],
+                JsonValue::Int(1_705_312_860_000_000_000)
+            );
+            assert_eq!(
+                db.query("SELECT CAST('20240101T000000' AS DateTime)")?.rows[0][0],
+                JsonValue::Int(1_704_067_200_000_000_000)
+            );
             assert!(db.query("SELECT CAST('not-a-timestamp' AS DateTime)").is_err());
             assert!(db.query("SELECT CAST('2024-99-99' AS Date)").is_err());
             assert_eq!(
@@ -30828,6 +31132,20 @@ mod tests {
                 JsonValue::String("1 day".into())
             );
             assert!(db.query("SELECT CAST('not-an-interval' AS INTERVAL)").is_err());
+            // At level 2, CAST(ts AS DateTime) parses all 4 rows -> 3 non-NULL minute buckets
+            // (2024-01-01 00:00, 2024-01-15 10:00, and 2024-01-15 10:01 with 2 rows: 10:00:60 + 10:01:12).
+            let grouped_l2 = db.query(
+                "SELECT toStartOfMinute(CAST(ts AS DateTime)) AS m, count() \
+                 FROM t_min GROUP BY m ORDER BY m",
+            )?;
+            let mut l2_buckets: BTreeMap<Option<i64>, i64> = BTreeMap::new();
+            for r in &grouped_l2.rows {
+                l2_buckets.insert(r[0].as_i64(), r[1].as_i64().unwrap());
+            }
+            assert_eq!(l2_buckets.get(&None), None, "no NULL buckets at level 2: {l2_buckets:?}");
+            assert_eq!(l2_buckets.get(&Some(1_704_067_200_000_000_000)), Some(&1));
+            assert_eq!(l2_buckets.get(&Some(1_705_312_800_000_000_000)), Some(&1));
+            assert_eq!(l2_buckets.get(&Some(1_705_312_860_000_000_000)), Some(&2));
             Ok(())
         })?;
 
@@ -30837,115 +31155,286 @@ mod tests {
     }
 
     /// `morsel::run_scoped`, `run_scoped_limited`, and `run_scoped_map` forward the caller's
-    /// apply level to pool worker threads so parallel SQL queries under level-1 apply keep
-    /// level-1 temporal semantics on every worker.
+    /// apply level to ACTUAL pool helper threads (proven via `ThreadId != caller_tid`) for
+    /// `CAST(...)`, `TIMESTAMP 'not-a-ts'`, `DATE '2024-13-01'`, and wall-clock refusal, and
+    /// 4-worker parallel flushed SQL queries match unflushed memtable rows at level 1.
     #[test]
     fn morsel_workers_inherit_forwarded_apply_level_for_temporal_checks() -> Result<()> {
         use crate::cluster::apply_level::{
             apply_semantics_at_least_forwarded, ApplyLevelScope, LEVEL_STRICT_TEMPORAL_VALUES,
         };
-        use crate::query::executor::eval_cast_value;
+        use crate::query::executor::{eval_cast_value, eval_temporal_literal_for_test};
         use std::sync::atomic::{AtomicUsize, Ordering as AOrd};
+        use std::time::{Duration, Instant};
 
-        // 1. Direct unit verification across all three scoped worker pool entry points.
+        assert!(
+            crate::query::morsel::ScopedWorkerPool::global().worker_count() >= 1,
+            "scoped worker pool must have at least one helper thread"
+        );
+        let caller_tid = std::thread::current().id();
+        // Hold the caller thread's first task briefly until at least one pool helper thread has
+        // entered the closure (bounded wait so we can never deadlock under load).
+        let wait_for_helper = |helper_hits: &AtomicUsize| {
+            let deadline = Instant::now() + Duration::from_millis(500);
+            while helper_hits.load(AOrd::Acquire) == 0 && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        };
+
+        // 1. Direct verification on PROVEN helper threads (`tid != caller_tid`) across all three
+        //    pool entry points (`run_scoped`, `run_scoped_limited`, `run_scoped_map`), evaluating
+        //    CAST, `TIMESTAMP 'not-a-ts'`, and `DATE '2024-13-01'`.
         with_raft_apply_entry_for_test(0, 31, || {
             let _l1 = ApplyLevelScope::enter(1);
-            let scoped_strict = AtomicUsize::new(0);
-            crate::query::morsel::run_scoped(16, |_| {
-                if apply_semantics_at_least_forwarded(LEVEL_STRICT_TEMPORAL_VALUES) {
-                    scoped_strict.fetch_add(1, AOrd::Relaxed);
-                }
-                assert_eq!(
-                    eval_cast_value(JsonValue::String("not-a-timestamp".into()), "DateTime")
-                        .unwrap(),
-                    JsonValue::Null
-                );
-            });
-            assert_eq!(scoped_strict.load(AOrd::Relaxed), 0);
 
-            let lim_strict = AtomicUsize::new(0);
-            crate::query::morsel::run_scoped_limited(4, 16, |_| {
-                if apply_semantics_at_least_forwarded(LEVEL_STRICT_TEMPORAL_VALUES) {
-                    lim_strict.fetch_add(1, AOrd::Relaxed);
+            let scoped_helpers = AtomicUsize::new(0);
+            let scoped_bad = AtomicUsize::new(0);
+            crate::query::morsel::run_scoped(8, |_| {
+                let is_helper = std::thread::current().id() != caller_tid;
+                if is_helper {
+                    scoped_helpers.fetch_add(1, AOrd::AcqRel);
+                } else {
+                    wait_for_helper(&scoped_helpers);
                 }
-            });
-            assert_eq!(lim_strict.load(AOrd::Relaxed), 0);
-
-            let mapped = crate::query::morsel::run_scoped_map(4, 16, |_| {
-                (
-                    apply_semantics_at_least_forwarded(LEVEL_STRICT_TEMPORAL_VALUES),
-                    eval_cast_value(JsonValue::String("1 day".into()), "INTERVAL").is_ok(),
-                )
+                let ok = !apply_semantics_at_least_forwarded(LEVEL_STRICT_TEMPORAL_VALUES)
+                    && eval_cast_value(JsonValue::String("not-a-timestamp".into()), "DateTime")
+                        .ok()
+                        == Some(JsonValue::Null)
+                    && eval_temporal_literal_for_test("TIMESTAMP_LIT", "not-a-ts").ok()
+                        == Some(JsonValue::String("not-a-ts".into()))
+                    && eval_temporal_literal_for_test("DATE_LIT", "2024-13-01").ok()
+                        == Some(JsonValue::Null);
+                if !ok {
+                    scoped_bad.fetch_add(1, AOrd::Relaxed);
+                }
             });
             assert!(
-                mapped.iter().all(|&(strict, iv_ok)| !strict && !iv_ok),
-                "all level-1 workers must observe level-1 semantics: {mapped:?}"
+                scoped_helpers.load(AOrd::Acquire) >= 1,
+                "run_scoped must actually execute on at least one helper thread"
+            );
+            assert_eq!(scoped_bad.load(AOrd::Relaxed), 0);
+
+            let lim_helpers = AtomicUsize::new(0);
+            let lim_bad = AtomicUsize::new(0);
+            crate::query::morsel::run_scoped_limited(4, 8, |_| {
+                let is_helper = std::thread::current().id() != caller_tid;
+                if is_helper {
+                    lim_helpers.fetch_add(1, AOrd::AcqRel);
+                } else {
+                    wait_for_helper(&lim_helpers);
+                }
+                let ok = !apply_semantics_at_least_forwarded(LEVEL_STRICT_TEMPORAL_VALUES)
+                    && eval_temporal_literal_for_test("TIMESTAMP_LIT", "not-a-ts").is_ok()
+                    && eval_temporal_literal_for_test("DATE_LIT", "2024-13-01").is_ok();
+                if !ok {
+                    lim_bad.fetch_add(1, AOrd::Relaxed);
+                }
+            });
+            assert!(
+                lim_helpers.load(AOrd::Acquire) >= 1,
+                "run_scoped_limited must actually execute on at least one helper thread"
+            );
+            assert_eq!(lim_bad.load(AOrd::Relaxed), 0);
+
+            let map_helpers = AtomicUsize::new(0);
+            let mapped = crate::query::morsel::run_scoped_map(4, 8, |_| {
+                let is_helper = std::thread::current().id() != caller_tid;
+                if is_helper {
+                    map_helpers.fetch_add(1, AOrd::AcqRel);
+                } else {
+                    wait_for_helper(&map_helpers);
+                }
+                (
+                    is_helper,
+                    apply_semantics_at_least_forwarded(LEVEL_STRICT_TEMPORAL_VALUES),
+                    eval_cast_value(JsonValue::String("1 day".into()), "INTERVAL").is_ok(),
+                    eval_temporal_literal_for_test("TIMESTAMP_LIT", "not-a-ts").is_ok(),
+                    eval_temporal_literal_for_test("DATE_LIT", "2024-13-01").is_ok(),
+                )
+            });
+            let helper_rows: Vec<_> = mapped.iter().copied().filter(|r| r.0).collect();
+            assert!(
+                !helper_rows.is_empty(),
+                "run_scoped_map must execute on at least one helper thread"
+            );
+            assert!(
+                helper_rows
+                    .iter()
+                    .all(|&(_, strict, iv_ok, ts_ok, date_ok)| !strict
+                        && !iv_ok
+                        && ts_ok
+                        && date_ok),
+                "all level-1 helper threads must keep level-1 semantics: {helper_rows:?}"
             );
         });
 
         with_raft_apply_entry_for_test(0, 32, || {
             let _l2 = ApplyLevelScope::enter(LEVEL_STRICT_TEMPORAL_VALUES);
-            let mapped = crate::query::morsel::run_scoped_map(4, 16, |_| {
+            let map_helpers = AtomicUsize::new(0);
+            let mapped = crate::query::morsel::run_scoped_map(4, 8, |_| {
+                let is_helper = std::thread::current().id() != caller_tid;
+                if is_helper {
+                    map_helpers.fetch_add(1, AOrd::AcqRel);
+                } else {
+                    wait_for_helper(&map_helpers);
+                }
                 (
+                    is_helper,
                     apply_semantics_at_least_forwarded(LEVEL_STRICT_TEMPORAL_VALUES),
                     eval_cast_value(JsonValue::String("not-a-timestamp".into()), "DateTime")
                         .is_err(),
+                    eval_temporal_literal_for_test("TIMESTAMP_LIT", "not-a-ts").is_err(),
+                    eval_temporal_literal_for_test("DATE_LIT", "2024-13-01").is_err(),
+                    // Level-2 workers must also deterministically refuse wall-clock keywords.
+                    eval_cast_value(JsonValue::String("now".into()), "DateTime").is_err(),
+                    eval_temporal_literal_for_test("DATE_LIT", "today").is_err(),
                 )
             });
+            let helper_rows: Vec<_> = mapped.iter().copied().filter(|r| r.0).collect();
             assert!(
-                mapped.iter().all(|&(strict, refused)| strict && refused),
-                "all level-2 workers must enforce strict temporal checks: {mapped:?}"
+                !helper_rows.is_empty(),
+                "level-2 run_scoped_map must execute on at least one helper thread"
+            );
+            assert!(
+                helper_rows.iter().all(
+                    |&(_, strict, cast_err, ts_err, date_err, now_err, today_err)| strict
+                        && cast_err
+                        && ts_err
+                        && date_err
+                        && now_err
+                        && today_err
+                ),
+                "all level-2 helper threads must enforce strict temporal & determinism checks: {helper_rows:?}"
             );
         });
 
-        // 2. Forced-worker parallel MergeTree e2e SQL query (multiple flushed segments + rows).
+        // 2. Forced 4-worker parallel SQL e2e comparing flushed segments vs unflushed memtable
+        //    rows for BOTH custom tables and multi-segment `spans` (which routes WHERE CAST and
+        //    TIMESTAMP literals directly through `parallel_decode_segments_fast_rows` ->
+        //    `morsel::run_scoped_map`).
         let dir = temp_dir("morsel_worker_temporal_e2e");
         let db = TrajectDb::open(DbConfig::new(dir.join("db")))?;
-        db.query(
-            "CREATE TABLE t_par_ts (id Int64, grp Int64, raw_ts String) \
-             ENGINE=MergeTree ORDER BY id",
-        )?;
-        for seg_idx in 0..4i64 {
-            let mut vals = Vec::with_capacity(2000);
-            for j in 0..2000i64 {
-                let id = seg_idx * 2000 + j;
-                let grp = id % 4;
-                let raw = if j == 1000 {
-                    "'not-a-timestamp'"
-                } else {
-                    "'2024-01-15T10:00:00Z'"
-                };
-                vals.push(format!("({id}, {grp}, {raw})"));
+        for tbl in ["t_par_flushed", "t_par_unflushed"] {
+            db.query(&format!(
+                "CREATE TABLE {tbl} (id Int64, grp Int64, raw_ts String) \
+                 ENGINE=MergeTree ORDER BY id"
+            ))?;
+            for seg_idx in 0..4i64 {
+                let mut vals = Vec::with_capacity(2000);
+                for j in 0..2000i64 {
+                    let id = seg_idx * 2000 + j;
+                    let grp = id % 4;
+                    let raw = if j == 1000 {
+                        "'not-a-timestamp'"
+                    } else if j == 1001 {
+                        "'not-a-ts'"
+                    } else {
+                        "'2024-01-15T10:00:00Z'"
+                    };
+                    vals.push(format!("({id}, {grp}, {raw})"));
+                }
+                db.query(&format!("INSERT INTO {tbl} VALUES {}", vals.join(", ")))?;
+                if tbl == "t_par_flushed" {
+                    db.custom_tables().flush_table(tbl)?;
+                }
             }
-            db.query(&format!("INSERT INTO t_par_ts VALUES {}", vals.join(", ")))?;
-            db.custom_tables().flush_table("t_par_ts")?;
         }
 
-        let sql = "SELECT grp, count() FROM t_par_ts \
-                   WHERE CAST(raw_ts AS DateTime) IS NULL GROUP BY grp ORDER BY grp";
-        let l1_res = with_raft_apply_entry_for_test(0, 33, || {
-            let _l1 = ApplyLevelScope::enter(1);
-            db.query(sql)
+        // Also seed 4 flushed segments on `spans` (plus a second DB with the same spans unflushed)
+        // so `parallel_decode_segments_fast_rows` -> `morsel::run_scoped_map` executes `WHERE`
+        // predicates containing `CAST(...)` and `TIMESTAMP 'not-a-ts'` across 4 workers.
+        let dir_unflushed_spans = temp_dir("morsel_worker_temporal_spans_unflushed");
+        let db_unflushed_spans =
+            TrajectDb::open(DbConfig::new(dir_unflushed_spans.join("db")))?;
+        for seg_idx in 0..4u64 {
+            let mut batch = Vec::with_capacity(64);
+            for j in 0..64u64 {
+                let tid = crate::model::ids::TraceId((1000 + seg_idx as u128).to_be_bytes());
+                let sid = crate::model::ids::SpanId((seg_idx * 100 + j + 1).to_be_bytes());
+                let name = if j == 0 {
+                    "not-a-timestamp"
+                } else if j == 1 {
+                    "not-a-ts"
+                } else {
+                    "2024-01-15T10:00:00Z"
+                };
+                let start_ns = 1_700_000_000_000_000_000u64 + j * 1_000;
+                batch.push(crate::Span {
+                    trace_id: tid,
+                    span_id: sid,
+                    name: name.into(),
+                    start_ns,
+                    end_ns: start_ns + 100,
+                    ..crate::Span::default()
+                });
+            }
+            db.ingest_spans(batch.clone())?;
+            db.flush()?;
+            db_unflushed_spans.ingest_spans(batch)?;
+        }
+
+        crate::storage::custom_tables::with_ct_worker_cap_for_test(4, || -> Result<()> {
+            for query_tpl in [
+                "SELECT grp, count() FROM {tbl} WHERE CAST(raw_ts AS DateTime) IS NULL GROUP BY grp ORDER BY grp",
+                "SELECT grp, count() FROM {tbl} WHERE raw_ts = TIMESTAMP 'not-a-ts' GROUP BY grp ORDER BY grp",
+            ] {
+                let q_flushed = query_tpl.replace("{tbl}", "t_par_flushed");
+                let q_unflushed = query_tpl.replace("{tbl}", "t_par_unflushed");
+                let (flushed_l1, unflushed_l1) =
+                    with_raft_apply_entry_for_test(0, 33, || -> Result<_> {
+                        let _l1 = ApplyLevelScope::enter(1);
+                        Ok((db.query(&q_flushed)?, db.query(&q_unflushed)?))
+                    })?;
+                assert_eq!(
+                    flushed_l1.rows, unflushed_l1.rows,
+                    "4-worker flushed level-1 query must match unflushed rows for `{query_tpl}`"
+                );
+                let total: i64 = flushed_l1.rows.iter().filter_map(|r| r[1].as_i64()).sum();
+                assert!(total >= 4, "expected matching rows for `{query_tpl}`: {:?}", flushed_l1.rows);
+
+                let flushed_l2 = with_raft_apply_entry_for_test(0, 34, || {
+                    let _l2 = ApplyLevelScope::enter(LEVEL_STRICT_TEMPORAL_VALUES);
+                    db.query(&q_flushed)
+                });
+                assert!(
+                    flushed_l2.is_err(),
+                    "level-2 4-worker query must refuse `{q_flushed}`"
+                );
+            }
+
+            // Multi-segment `spans` parallel decode (`morsel::run_scoped_map`) vs unflushed spans.
+            for spans_sql in [
+                "SELECT count() FROM spans WHERE CAST(name AS DateTime) IS NULL",
+                "SELECT count() FROM spans WHERE name = TIMESTAMP 'not-a-ts'",
+            ] {
+                let (flushed_l1, unflushed_l1) =
+                    with_raft_apply_entry_for_test(0, 35, || -> Result<_> {
+                        let _l1 = ApplyLevelScope::enter(1);
+                        Ok((db.query(spans_sql)?, db_unflushed_spans.query(spans_sql)?))
+                    })?;
+                assert_eq!(
+                    flushed_l1.rows, unflushed_l1.rows,
+                    "parallel flushed spans must match unflushed spans at level 1 for `{spans_sql}`"
+                );
+                assert!(
+                    flushed_l1.rows[0][0].as_i64().unwrap_or(0) >= 4,
+                    "expected >= 4 matches for `{spans_sql}`: {:?}",
+                    flushed_l1.rows
+                );
+                let flushed_l2 = with_raft_apply_entry_for_test(0, 36, || {
+                    let _l2 = ApplyLevelScope::enter(LEVEL_STRICT_TEMPORAL_VALUES);
+                    db.query(spans_sql)
+                });
+                assert!(
+                    flushed_l2.is_err(),
+                    "level-2 parallel spans query must refuse `{spans_sql}`"
+                );
+            }
+            Ok(())
         })?;
-        let total_nulls: i64 = l1_res
-            .rows
-            .iter()
-            .filter_map(|r| r[1].as_i64())
-            .sum();
-        assert_eq!(
-            total_nulls, 4,
-            "level-1 parallel workers must evaluate CAST('not-a-timestamp' AS DateTime) to NULL"
-        );
 
-        let l2_res = with_raft_apply_entry_for_test(0, 34, || {
-            let _l2 = ApplyLevelScope::enter(LEVEL_STRICT_TEMPORAL_VALUES);
-            db.query(sql)
-        });
-        assert!(
-            l2_res.is_err(),
-            "level-2 parallel workers must refuse malformed timestamp cast"
-        );
-
+        drop(db_unflushed_spans);
+        let _ = fs::remove_dir_all(dir_unflushed_spans);
         drop(db);
         let _ = fs::remove_dir_all(dir);
         Ok(())

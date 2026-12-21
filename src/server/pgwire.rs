@@ -2360,6 +2360,11 @@ fn parse_pg_date_to_pg_days(v: &JsonValue) -> Option<i32> {
                 Ok(crate::storage::custom_tables::ParsedTemporal::Infinity(pos)) => {
                     return Some(if pos { i32::MAX } else { i32::MIN });
                 }
+                Ok(crate::storage::custom_tables::ParsedTemporal::RelativeKeyword(kw)) => {
+                    let ((year, month, day), _) = kw.resolve_wall_clock();
+                    let unix_days = civil_to_unix_days(year, month as i64, day as i64)?;
+                    return i32::try_from(unix_days - PG_EPOCH_UNIX_DAYS).ok();
+                }
                 Err(_) => {}
             }
             // Legacy compatibility: rows written by earlier releases may carry a `YYYY-MM-DD`
@@ -2417,6 +2422,11 @@ fn parse_pg_timestamp_to_pg_micros(v: &JsonValue) -> Option<i64> {
                 }
                 Ok(crate::storage::custom_tables::ParsedTemporal::Infinity(pos)) => {
                     return Some(if pos { i64::MAX } else { i64::MIN });
+                }
+                Ok(crate::storage::custom_tables::ParsedTemporal::RelativeKeyword(kw)) => {
+                    let (_, utc_ns) = kw.resolve_wall_clock();
+                    let unix_micros = utc_ns.div_euclid(1_000);
+                    return i64::try_from(unix_micros - PG_EPOCH_UNIX_MICROS as i128).ok();
                 }
                 Err(_) => {}
             }
@@ -3032,6 +3042,10 @@ fn decode_pg_param_to_sql_literal(
                 }) => return Ok(format!("'{y:04}-{m:02}-{d:02}'")),
                 Ok(crate::storage::custom_tables::ParsedTemporal::Infinity(pos)) => {
                     return Ok(if pos { "'infinity'" } else { "'-infinity'" }.to_string());
+                }
+                Ok(crate::storage::custom_tables::ParsedTemporal::RelativeKeyword(kw)) => {
+                    let ((y, m, d), _) = kw.resolve_wall_clock();
+                    return Ok(format!("'{y:04}-{m:02}-{d:02}'"));
                 }
                 Err(crate::storage::custom_tables::TemporalParseError::OutOfRange) => {
                     return Err((
@@ -7920,6 +7934,10 @@ fn eval_pg_scalar_probe_expr(
                         } else {
                             "-infinity".into()
                         })
+                    }
+                    Ok(crate::storage::custom_tables::ParsedTemporal::RelativeKeyword(kw)) => {
+                        let ((y, m, d), _) = kw.resolve_wall_clock();
+                        JsonValue::String(format!("{y:04}-{m:02}-{d:02}"))
                     }
                     Err(_) => return None,
                 }

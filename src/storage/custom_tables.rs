@@ -22757,24 +22757,31 @@ impl CustomTableStore {
             let (a_surviving, b_surviving): (Vec<usize>, Vec<usize>) =
                 if seg.is_remote() && a_ok && b_ok {
                     let cap_pin = ct_worker_cap_to_pin();
+                    let fwd_level = crate::cluster::apply_level::forwarded_apply_level();
                     let (a_res, b_res): (Result<Vec<usize>>, Result<Vec<usize>>) =
                         std::thread::scope(|scope| {
                             let b_handle = scope.spawn(|| -> Result<Vec<usize>> {
-                                with_ct_worker_cap_pin(cap_pin, || -> Result<Vec<usize>> {
-                                    let mut b_file = seg.open_reader()?;
-                                    let mut b_cache: HashMap<u32, Arc<Vec<u8>>> = HashMap::new();
-                                    filter_segment_surviving_rows_plan(
-                                        &mut b_file,
-                                        seg,
-                                        schema_ref,
-                                        b_preds,
-                                        b_plan_ref,
-                                        &empty_keep,
-                                        &mut b_cache,
-                                        None,
-                                        None,
-                                        kr_ref,
-                                        bc_ref,
+                                with_ct_worker_cap_pin(cap_pin, || {
+                                    crate::cluster::apply_level::with_forwarded_apply_level(
+                                        fwd_level,
+                                        || -> Result<Vec<usize>> {
+                                            let mut b_file = seg.open_reader()?;
+                                            let mut b_cache: HashMap<u32, Arc<Vec<u8>>> =
+                                                HashMap::new();
+                                            filter_segment_surviving_rows_plan(
+                                                &mut b_file,
+                                                seg,
+                                                schema_ref,
+                                                b_preds,
+                                                b_plan_ref,
+                                                &empty_keep,
+                                                &mut b_cache,
+                                                None,
+                                                None,
+                                                kr_ref,
+                                                bc_ref,
+                                            )
+                                        },
                                     )
                                 })
                             });
@@ -64360,21 +64367,27 @@ fn execute_segment_ctidx_agg(
         let mut prefetched_blocks: HashMap<u32, Arc<Vec<u8>>> =
             HashMap::with_capacity(prefetch_cids.len());
         let cap_pin = ct_worker_cap_to_pin();
+        let fwd_level = crate::cluster::apply_level::forwarded_apply_level();
         let (doc_ids_res, prefetch_res): (Result<Vec<u32>>, Result<()>) =
             std::thread::scope(|scope| {
                 let prefetch_handle = scope.spawn(|| -> Result<()> {
-                    with_ct_worker_cap_pin(cap_pin, || -> Result<()> {
-                        let mut pfile = seg.open_reader()?;
-                        read_ctseg_raw_blocks_selective(
-                            &mut pfile,
-                            seg,
-                            &prefetch_cids,
-                            None,
-                            row_count,
-                            &mut prefetched_blocks,
-                            schema,
-                            key_ring,
-                            block_cache,
+                    with_ct_worker_cap_pin(cap_pin, || {
+                        crate::cluster::apply_level::with_forwarded_apply_level(
+                            fwd_level,
+                            || -> Result<()> {
+                                let mut pfile = seg.open_reader()?;
+                                read_ctseg_raw_blocks_selective(
+                                    &mut pfile,
+                                    seg,
+                                    &prefetch_cids,
+                                    None,
+                                    row_count,
+                                    &mut prefetched_blocks,
+                                    schema,
+                                    key_ring,
+                                    block_cache,
+                                )
+                            },
                         )
                     })
                 });
@@ -71752,6 +71765,42 @@ pub(crate) enum TemporalParseError {
     OutOfRange,
 }
 
+/// Wall-clock-relative PostgreSQL temporal special keywords (`'now'`, `'today'`, `'tomorrow'`,
+/// `'yesterday'`). Kept distinct in [`ParsedTemporal`] so validation and replicated-apply checks
+/// remain 100% deterministic without reading the host clock, while direct single-node statements
+/// and client-facing wire decoders resolve them via [`Self::resolve_wall_clock`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RelativeTemporalKeyword {
+    Now,
+    Today,
+    Tomorrow,
+    Yesterday,
+}
+
+impl RelativeTemporalKeyword {
+    pub(crate) fn resolve_wall_clock(self) -> ((i64, u32, u32), i128) {
+        let utc_ns_now = current_utc_nanos_ct();
+        match self {
+            Self::Now => {
+                let days = (utc_ns_now.div_euclid(86_400_000_000_000i128)) as i64;
+                (civil_from_days_ct(days), utc_ns_now)
+            }
+            Self::Today | Self::Tomorrow | Self::Yesterday => {
+                let mut days = (utc_ns_now.div_euclid(86_400_000_000_000i128)) as i64;
+                match self {
+                    Self::Tomorrow => days += 1,
+                    Self::Yesterday => days -= 1,
+                    _ => {}
+                }
+                (
+                    civil_from_days_ct(days),
+                    (days as i128) * 86_400_000_000_000i128,
+                )
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ParsedTemporal {
     /// Exact calendar date `(year, month, day)` as written (pre-timezone conversion) and exact
@@ -71764,6 +71813,9 @@ pub(crate) enum ParsedTemporal {
     },
     /// PostgreSQL special value `'infinity'` (`true`) or `'-infinity'` (`false`).
     Infinity(bool),
+    /// PostgreSQL wall-clock-relative special keyword (`'now'`, `'today'`, `'tomorrow'`,
+    /// `'yesterday'`).
+    RelativeKeyword(RelativeTemporalKeyword),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -72060,97 +72112,51 @@ fn resolve_local_offset(
 }
 
 impl TzifZone {
-    fn parse(bytes: &[u8]) -> Option<Self> {
-        if bytes.len() < 44 || &bytes[0..4] != b"TZif" {
+    fn parse_embedded_line(line: &str) -> Option<Self> {
+        let mut parts = line.splitn(4, '|');
+        if parts.next()? != "Z" {
             return None;
         }
-        let version = bytes[4];
-        let rd_u32 = |off: usize| -> Option<usize> {
-            let b: [u8; 4] = bytes.get(off..off + 4)?.try_into().ok()?;
-            Some(u32::from_be_bytes(b) as usize)
-        };
-        let isut1 = rd_u32(20)?;
-        let isstd1 = rd_u32(24)?;
-        let leap1 = rd_u32(28)?;
-        let time1 = rd_u32(32)?;
-        let type1 = rd_u32(36)?;
-        let char1 = rd_u32(40)?;
-        let (off, timecnt, typecnt, charcnt, leapcnt, isstdcnt, isutcnt, is_64) =
-            if version >= b'2' {
-                let v1_body = time1
-                    .checked_mul(5)?
-                    .checked_add(type1.checked_mul(6)?)?
-                    .checked_add(char1)?
-                    .checked_add(leap1.checked_mul(8)?)?
-                    .checked_add(isstd1)?
-                    .checked_add(isut1)?;
-                let v2_hdr = 44usize.checked_add(v1_body)?;
-                if bytes.get(v2_hdr..v2_hdr + 4) != Some(b"TZif") || bytes.len() < v2_hdr + 44 {
+        let types_str = parts.next()?;
+        let footer_str = parts.next()?;
+        let trans_str = parts.next()?;
+        let mut types = Vec::new();
+        for tok in types_str.split(',') {
+            if tok.is_empty() {
+                continue;
+            }
+            let (ut_s, dst_s) = tok.split_once(':')?;
+            let utoff: i64 = ut_s.parse().ok()?;
+            let is_dst = match dst_s {
+                "1" => true,
+                "0" => false,
+                _ => return None,
+            };
+            types.push(TzifType { utoff, is_dst });
+        }
+        if types.is_empty() {
+            return None;
+        }
+        let mut transitions = Vec::new();
+        let mut type_idxs = Vec::new();
+        let mut acc = 0i64;
+        if !trans_str.is_empty() {
+            for tok in trans_str.split(',') {
+                let (delta_s, idx_s) = tok.split_once(':')?;
+                let delta: i64 = delta_s.parse().ok()?;
+                let idx: u8 = idx_s.parse().ok()?;
+                if (idx as usize) >= types.len() {
                     return None;
                 }
-                (
-                    v2_hdr + 44,
-                    rd_u32(v2_hdr + 32)?,
-                    rd_u32(v2_hdr + 36)?,
-                    rd_u32(v2_hdr + 40)?,
-                    rd_u32(v2_hdr + 28)?,
-                    rd_u32(v2_hdr + 24)?,
-                    rd_u32(v2_hdr + 20)?,
-                    true,
-                )
-            } else {
-                (44, time1, type1, char1, leap1, isstd1, isut1, false)
-            };
-        if typecnt == 0 || typecnt > 256 {
-            return None;
-        }
-        let mut pos = off;
-        let mut transitions = Vec::with_capacity(timecnt);
-        if is_64 {
-            for _ in 0..timecnt {
-                let b: [u8; 8] = bytes.get(pos..pos + 8)?.try_into().ok()?;
-                transitions.push(i64::from_be_bytes(b));
-                pos += 8;
-            }
-        } else {
-            for _ in 0..timecnt {
-                let b: [u8; 4] = bytes.get(pos..pos + 4)?.try_into().ok()?;
-                transitions.push(i32::from_be_bytes(b) as i64);
-                pos += 4;
+                acc = acc.checked_add(delta)?;
+                transitions.push(acc);
+                type_idxs.push(idx);
             }
         }
-        let type_idxs = bytes.get(pos..pos + timecnt)?.to_vec();
-        pos += timecnt;
-        let mut types = Vec::with_capacity(typecnt);
-        for _ in 0..typecnt {
-            let ut_b: [u8; 4] = bytes.get(pos..pos + 4)?.try_into().ok()?;
-            let is_dst = *bytes.get(pos + 4)? != 0;
-            types.push(TzifType {
-                utoff: i32::from_be_bytes(ut_b) as i64,
-                is_dst,
-            });
-            pos += 6;
-        }
-        if type_idxs.iter().any(|&idx| (idx as usize) >= types.len()) {
-            return None;
-        }
-        let leap_sz = if is_64 { 12 } else { 8 };
-        let trailing = charcnt
-            .checked_add(leapcnt.checked_mul(leap_sz)?)?
-            .checked_add(isstdcnt)?
-            .checked_add(isutcnt)?;
-        pos = pos.checked_add(trailing)?;
-        let posix_footer = if is_64 && pos < bytes.len() {
-            let rem = &bytes[pos..];
-            if rem.len() >= 2 && rem[0] == b'\n' && rem[rem.len() - 1] == b'\n' {
-                std::str::from_utf8(&rem[1..rem.len() - 1])
-                    .ok()
-                    .and_then(PosixTz::parse)
-            } else {
-                None
-            }
-        } else {
+        let posix_footer = if footer_str.is_empty() {
             None
+        } else {
+            PosixTz::parse(footer_str)
         };
         let initial_type = types
             .iter()
@@ -72186,104 +72192,50 @@ impl TzifZone {
     }
 }
 
-fn find_zoneinfo_roots() -> Vec<PathBuf> {
-    let mut roots = Vec::new();
-    if let Ok(tzdir) = std::env::var("TZDIR")
-        && !tzdir.is_empty()
-    {
-        let p = PathBuf::from(tzdir);
-        if p.is_dir() {
-            roots.push(p);
-        }
-    }
-    for cand in [
-        "/usr/share/zoneinfo",
-        "/var/db/timezone/zoneinfo",
-        "/usr/lib/zoneinfo",
-        "/etc/zoneinfo",
-    ] {
-        let p = PathBuf::from(cand);
-        if p.is_dir() && !roots.contains(&p) {
-            roots.push(p);
-        }
-    }
-    roots
+/// Deterministic, compiled-in IANA TZDB (tzdata 2026f slim, public domain).
+/// Resolves every IANA zone name identically across Linux, macOS, Windows, minimal containers,
+/// and all Raft replicas with zero dependency on host `/usr/share/zoneinfo` or `TZDIR`.
+const EMBEDDED_IANA_TZDB_RAW: &str = include_str!("iana_tzdb.txt");
+
+struct EmbeddedIanaTzdb {
+    zones: Vec<TzifZone>,
+    /// Sorted `(lowercase_iana_name, zone_idx)` pairs for O(log N) lookup.
+    by_name: Vec<(&'static str, usize)>,
 }
 
-fn is_safe_iana_path(tz: &str) -> bool {
-    if tz.is_empty() || tz.len() > 128 || tz.starts_with('/') || tz.ends_with('/') {
-        return false;
-    }
-    let parts: Vec<&str> = tz.split('/').collect();
-    if parts.len() > 4 {
-        return false;
-    }
-    parts.iter().all(|seg| {
-        !seg.is_empty()
-            && *seg != "."
-            && *seg != ".."
-            && seg
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'+' | b'.'))
+fn embedded_iana_tzdb() -> &'static EmbeddedIanaTzdb {
+    static DB: std::sync::OnceLock<EmbeddedIanaTzdb> = std::sync::OnceLock::new();
+    DB.get_or_init(|| {
+        let mut zones = Vec::with_capacity(384);
+        let mut by_name = Vec::with_capacity(640);
+        for line in EMBEDDED_IANA_TZDB_RAW.lines() {
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            if line.starts_with("Z|") {
+                if let Some(z) = TzifZone::parse_embedded_line(line) {
+                    zones.push(z);
+                }
+            } else if let Some(rest) = line.strip_prefix("N|")
+                && let Some((name, id_s)) = rest.split_once('|')
+                && let Ok(id) = id_s.parse::<usize>()
+                && id < zones.len()
+            {
+                by_name.push((name, id));
+            }
+        }
+        by_name.sort_unstable_by(|a, b| a.0.cmp(b.0));
+        EmbeddedIanaTzdb { zones, by_name }
     })
 }
 
-fn resolve_zoneinfo_file_ci(root: &Path, tz: &str) -> Option<PathBuf> {
-    let direct = root.join(tz);
-    if direct.is_file() {
-        return Some(direct);
-    }
-    let mut cur = root.to_path_buf();
-    for seg in tz.split('/') {
-        let exact = cur.join(seg);
-        if exact.exists() {
-            cur = exact;
-            continue;
-        }
-        let rd = fs::read_dir(&cur).ok()?;
-        let mut matched = None;
-        for entry in rd.flatten() {
-            let fname = entry.file_name();
-            if fname.to_string_lossy().eq_ignore_ascii_case(seg) {
-                matched = Some(entry.path());
-                break;
-            }
-        }
-        cur = matched?;
-    }
-    cur.is_file().then_some(cur)
-}
-
-fn load_tzif_zone(tz: &str) -> Option<Arc<TzifZone>> {
-    if !is_safe_iana_path(tz) {
-        return None;
-    }
-    type TzCacheMap = RwLock<HashMap<String, Option<Arc<TzifZone>>>>;
-    static TZ_CACHE: std::sync::OnceLock<TzCacheMap> = std::sync::OnceLock::new();
-    let cache = TZ_CACHE.get_or_init(|| RwLock::new(HashMap::new()));
-    let key = tz.to_ascii_lowercase();
-    if let Ok(g) = cache.read()
-        && let Some(cached) = g.get(&key)
-    {
-        return cached.clone();
-    }
-    let mut parsed: Option<Arc<TzifZone>> = None;
-    for root in find_zoneinfo_roots() {
-        if let Some(path) = resolve_zoneinfo_file_ci(&root, tz)
-            && let Ok(bytes) = fs::read(&path)
-            && let Some(zone) = TzifZone::parse(&bytes)
-        {
-            parsed = Some(Arc::new(zone));
-            break;
-        }
-    }
-    if let Ok(mut g) = cache.write() {
-        if g.len() >= 1024 {
-            g.clear();
-        }
-        g.insert(key, parsed.clone());
-    }
-    parsed
+fn load_embedded_iana_zone(lower_tz: &str) -> Option<&'static TzifZone> {
+    let db = embedded_iana_tzdb();
+    let pos = db
+        .by_name
+        .binary_search_by(|(name, _)| (*name).cmp(lower_tz))
+        .ok()?;
+    db.zones.get(db.by_name[pos].1)
 }
 
 fn parse_named_tz_offset_secs(
@@ -72331,15 +72283,11 @@ fn parse_named_tz_offset_secs(
     if let Some(off) = fixed {
         return Some(off);
     }
-    // Resolve IANA zone names against the system TZif database (exact historical + POSIX DST).
-    // Unknown names such as `Europe/Nowhere` are rejected rather than silently mapped to UTC.
-    if (tz.contains('/')
-        || matches!(
-            low.as_str(),
-            "est5edt" | "cst6cdt" | "mst7mdt" | "pst8pdt" | "met"
-        ))
-        && let Some(zone) = load_tzif_zone(tz)
-    {
+    // Resolve every IANA zone name deterministically from the compiled-in IANA TZDB
+    // (exact historical transitions + POSIX DST footer; zero host tzdata dependency, identical
+    // on Windows, macOS, Linux, and across all Raft replicas). Unknown names such as
+    // `Europe/Nowhere` return `None` -> SQLSTATE `22007`.
+    if let Some(zone) = load_embedded_iana_zone(&low) {
         let local_secs = days_from_civil_ct(y, mo, d) * 86_400 + h * 3600 + mi * 60 + sec;
         return Some(zone.offset_for_local(y, local_secs));
     }
@@ -72380,30 +72328,22 @@ pub(crate) fn parse_strict_temporal_detailed(
         });
     }
     if t.eq_ignore_ascii_case("now") {
-        let utc_ns = current_utc_nanos_ct();
-        let days = (utc_ns.div_euclid(86_400_000_000_000i128)) as i64;
-        return Ok(ParsedTemporal::DateTime {
-            local_ymd: civil_from_days_ct(days),
-            utc_ns,
-            has_time: true,
-        });
+        return Ok(ParsedTemporal::RelativeKeyword(RelativeTemporalKeyword::Now));
     }
-    if t.eq_ignore_ascii_case("today")
-        || t.eq_ignore_ascii_case("tomorrow")
-        || t.eq_ignore_ascii_case("yesterday")
-    {
-        let utc_ns_now = current_utc_nanos_ct();
-        let mut days = (utc_ns_now.div_euclid(86_400_000_000_000i128)) as i64;
-        if t.eq_ignore_ascii_case("tomorrow") {
-            days += 1;
-        } else if t.eq_ignore_ascii_case("yesterday") {
-            days -= 1;
-        }
-        return Ok(ParsedTemporal::DateTime {
-            local_ymd: civil_from_days_ct(days),
-            utc_ns: (days as i128) * 86_400_000_000_000i128,
-            has_time: false,
-        });
+    if t.eq_ignore_ascii_case("today") {
+        return Ok(ParsedTemporal::RelativeKeyword(
+            RelativeTemporalKeyword::Today,
+        ));
+    }
+    if t.eq_ignore_ascii_case("tomorrow") {
+        return Ok(ParsedTemporal::RelativeKeyword(
+            RelativeTemporalKeyword::Tomorrow,
+        ));
+    }
+    if t.eq_ignore_ascii_case("yesterday") {
+        return Ok(ParsedTemporal::RelativeKeyword(
+            RelativeTemporalKeyword::Yesterday,
+        ));
     }
     if t.eq_ignore_ascii_case("infinity") || t.eq_ignore_ascii_case("+infinity") {
         return Ok(ParsedTemporal::Infinity(true));
@@ -104077,7 +104017,7 @@ mod tests {
                 CustomColDef::new("UserID", CustomColType::Int64),
                 CustomColDef::new("ClientIP", CustomColType::Int32),
                 CustomColDef::new("EventTime", CustomColType::Int64),
-                CustomColDef::new("EventTimeStr", CustomColType::String),
+                CustomColDef::new("EventTimeStr", CustomColType::DateTime64(6)),
                 CustomColDef::new("SearchEngineID", CustomColType::Int16),
                 CustomColDef::new("AdvEngineID", CustomColType::Int16),
                 CustomColDef::new(
@@ -104121,7 +104061,7 @@ mod tests {
 
         // 2013-07-14 20:38:47 UTC = 1_373_834_327 (minute = 38, minute_ns = 1_373_834_280_000_000_000)
         // 2013-07-14 20:39:10 UTC = 1_373_834_350 (minute = 39, minute_ns = 1_373_834_340_000_000_000)
-        let batch = vec![
+        let valid_batch = vec![
             make_row(
                 62,
                 1001,
@@ -104170,20 +104110,34 @@ mod tests {
                 "https://example.org/b",
                 Some("not_a_url"),
             ),
-            make_row(
-                99,
-                1003,
-                700,
-                1_373_834_355,
-                "2013-07-14 20:39:99", // malformed -> NULL minute!
-                0,
-                0,
-                "other",
-                "https://other.org/c",
-                None,
-            ),
         ];
-        store.insert_rows("hits_keys", batch).unwrap();
+        let legacy_malformed_row = make_row(
+            99,
+            1003,
+            700,
+            1_373_834_355,
+            "2013-07-14 20:39:99", // malformed -> NULL minute!
+            0,
+            0,
+            "other",
+            "https://other.org/c",
+            None,
+        );
+        store.insert_rows("hits_keys", valid_batch).unwrap();
+        // Direct strict insert into DateTime64(6) refuses the malformed second `:99`, while a
+        // legacy level-1 row stored in the DateTime64(6) column still hashes to the NULL minute.
+        assert!(
+            store
+                .insert_rows("hits_keys", vec![legacy_malformed_row.clone()])
+                .is_err(),
+            "strict DateTime64(6) insert must refuse malformed '2013-07-14 20:39:99'"
+        );
+        {
+            let _l1 = crate::cluster::apply_level::ApplyLevelScope::enter(1);
+            store
+                .insert_rows("hits_keys", vec![legacy_malformed_row])
+                .unwrap();
+        }
         store.flush_table("hits_keys").unwrap();
 
         // Q18: (UserID, EXTRACT(MINUTE FROM EventTime), SearchPhrase), COUNT(*) + Top-K
@@ -104416,6 +104370,115 @@ mod tests {
         assert_eq!(q42_smap.get(&None), Some(&1));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn embedded_iana_tzdb_parses_all_zones_and_resolves_deterministically() {
+        let db = embedded_iana_tzdb();
+        assert_eq!(
+            db.by_name.len(),
+            597,
+            "all 597 IANA zone names must be compiled in (zero host tzdata dependency)"
+        );
+        assert_eq!(db.zones.len(), 344, "all 344 unique slim zones must parse");
+        for (idx, z) in db.zones.iter().enumerate() {
+            assert!(
+                z.posix_footer.is_some(),
+                "zone {idx} must have a parsed POSIX footer for future years"
+            );
+        }
+        // Historical + future DST checks across diverse IANA rules (Windows/host-independent).
+        assert_eq!(
+            parse_named_tz_offset_secs("Europe/Paris", 2024, 1, 15, 10, 0, 0),
+            Some(3600)
+        );
+        assert_eq!(
+            parse_named_tz_offset_secs("europe/paris", 2050, 7, 15, 10, 0, 0),
+            Some(7200)
+        );
+        assert_eq!(
+            parse_named_tz_offset_secs("Asia/Dubai", 2024, 1, 15, 10, 0, 0),
+            Some(4 * 3600)
+        );
+        assert_eq!(
+            parse_named_tz_offset_secs("America/Sao_Paulo", 2024, 1, 15, 10, 0, 0),
+            Some(-3 * 3600)
+        );
+        // 2005 (pre-2007 US DST rule: March 20 is EST = -5h) vs 2024 (March 20 is EDT = -4h).
+        assert_eq!(
+            parse_named_tz_offset_secs("America/New_York", 2005, 3, 20, 12, 0, 0),
+            Some(-5 * 3600)
+        );
+        assert_eq!(
+            parse_named_tz_offset_secs("America/New_York", 2024, 3, 20, 12, 0, 0),
+            Some(-4 * 3600)
+        );
+        // America/Mexico_City abolished DST in Oct 2022.
+        assert_eq!(
+            parse_named_tz_offset_secs("America/Mexico_City", 2022, 7, 15, 12, 0, 0),
+            Some(-5 * 3600)
+        );
+        assert_eq!(
+            parse_named_tz_offset_secs("America/Mexico_City", 2024, 7, 15, 12, 0, 0),
+            Some(-6 * 3600)
+        );
+        // Half-hour / 45-minute / unusual transition-hour POSIX rules.
+        assert_eq!(
+            parse_named_tz_offset_secs("Australia/Lord_Howe", 2025, 1, 15, 12, 0, 0),
+            Some(11 * 3600)
+        );
+        assert_eq!(
+            parse_named_tz_offset_secs("Australia/Lord_Howe", 2025, 7, 15, 12, 0, 0),
+            Some(10 * 3600 + 1800)
+        );
+        assert_eq!(
+            parse_named_tz_offset_secs("Pacific/Chatham", 2025, 1, 15, 12, 0, 0),
+            Some(13 * 3600 + 2700)
+        );
+        assert_eq!(
+            parse_named_tz_offset_secs("Europe/Dublin", 2025, 7, 15, 12, 0, 0),
+            Some(3600)
+        );
+        assert_eq!(
+            parse_named_tz_offset_secs("EST5EDT", 2024, 7, 15, 12, 0, 0),
+            Some(-4 * 3600)
+        );
+        assert_eq!(
+            parse_named_tz_offset_secs("IST", 2024, 1, 15, 12, 0, 0),
+            Some(2 * 3600)
+        );
+        // Unknown zone must be rejected (SQLSTATE 22007), never mapped to UTC.
+        assert_eq!(
+            parse_named_tz_offset_secs("Europe/Nowhere", 2024, 1, 15, 10, 0, 0),
+            None
+        );
+        assert_eq!(
+            parse_strict_temporal_detailed("2024-01-15 10:00:00 Europe/Nowhere"),
+            Err(TemporalParseError::Syntax)
+        );
+        // Relative keywords parse purely without calling wall clock.
+        assert_eq!(
+            parse_strict_temporal_detailed("now"),
+            Ok(ParsedTemporal::RelativeKeyword(RelativeTemporalKeyword::Now))
+        );
+        assert_eq!(
+            parse_strict_temporal_detailed("TODAY"),
+            Ok(ParsedTemporal::RelativeKeyword(
+                RelativeTemporalKeyword::Today
+            ))
+        );
+        assert_eq!(
+            parse_strict_temporal_detailed("tomorrow"),
+            Ok(ParsedTemporal::RelativeKeyword(
+                RelativeTemporalKeyword::Tomorrow
+            ))
+        );
+        assert_eq!(
+            parse_strict_temporal_detailed("yesterday"),
+            Ok(ParsedTemporal::RelativeKeyword(
+                RelativeTemporalKeyword::Yesterday
+            ))
+        );
     }
 
     #[test]
