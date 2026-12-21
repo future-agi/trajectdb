@@ -42150,6 +42150,51 @@ mod route_fence_cutover_tests {
         assert_ne!(u0_2, u0, "re-created table must receive a fresh uuid");
         assert_eq!(u0_2, u1_2, "re-created uuid must match across shards");
 
+        // Idempotency-Key produces a deterministic shared table-uuid across shards on retry.
+        let idem_body = r#"{"name":"idem_t","schema":{"type":"struct","fields":[{"id":1,"name":"id","type":"long","required":true}]}}"#;
+        let (st_i1, body_i1) = send(
+            "POST",
+            "/v1/namespaces/acme/tables",
+            Some(("Idempotency-Key", "iceberg-create-idem-1")),
+            idem_body,
+        );
+        assert_eq!(st_i1, 200, "{body_i1}");
+        let read_uuid_of = |db: &crate::engine::TrajectDb, tbl: &str| -> String {
+            let (st, val) = db.iceberg_catalog().load_table("acme", tbl);
+            assert_eq!(st, 200, "{val:?}");
+            val.get("metadata")
+                .and_then(|m| m.get("table-uuid"))
+                .and_then(|v| v.as_str())
+                .unwrap()
+                .to_string()
+        };
+        let ui0 = read_uuid_of(&db0, "idem_t");
+        let ui1 = read_uuid_of(&db1, "idem_t");
+        assert_eq!(ui0, ui1, "idempotent create must assign same uuid on both shards");
+        assert_eq!(
+            send(
+                "DELETE",
+                "/v1/namespaces/acme/tables/idem_t?purgeRequested=true",
+                None,
+                "",
+            )
+            .0,
+            204
+        );
+        let (st_i2, body_i2) = send(
+            "POST",
+            "/v1/namespaces/acme/tables",
+            Some(("Idempotency-Key", "iceberg-create-idem-1")),
+            idem_body,
+        );
+        assert_eq!(st_i2, 200, "{body_i2}");
+        assert_eq!(
+            read_uuid_of(&db0, "idem_t"),
+            ui0,
+            "same Idempotency-Key must deterministically reproduce the same table-uuid"
+        );
+        assert_eq!(read_uuid_of(&db1, "idem_t"), ui0);
+
         drop(coord);
         srv0.stop();
         srv1.stop();

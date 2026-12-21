@@ -38985,6 +38985,110 @@ mod routed_replication_tests {
             );
         }
 
+        // Level 2 incomplete local purge returns 500 tagged storage_io, halting ONLY the
+        // faulted replica while persisting pending_purges; once the local I/O fault clears,
+        // replaying the exact same committed entry finishes the purge cleanly with 204.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            unsafe extern "C" {
+                fn geteuid() -> u32;
+            }
+            // SAFETY: `geteuid` has no preconditions and cannot fail.
+            if unsafe { geteuid() } != 0 {
+                let (st_lro, body_lro) = apply_proposed(mk_write(
+                    "POST",
+                    "/v1/namespaces/acme/tables",
+                    "",
+                    br#"{"name":"local_ro_t","schema":{"type":"struct","fields":[{"id":1,"name":"id","type":"long","required":true}]}}"#,
+                ));
+                assert_eq!(st_lro, 200, "{body_lro}");
+                let f1_tbl_loc = f1
+                    .db
+                    .iceberg_catalog()
+                    .load_table("acme", "local_ro_t")
+                    .1
+                    .get("metadata")
+                    .and_then(|m| m.get("location"))
+                    .and_then(|v| v.as_str())
+                    .unwrap()
+                    .to_string();
+                let f1_tbl_dir = PathBuf::from(
+                    crate::storage::iceberg::file_uri_local_path(
+                        f1_tbl_loc.strip_prefix("file://").unwrap_or(&f1_tbl_loc),
+                    ),
+                );
+                let f1_data_dir = f1_tbl_dir.join("data");
+                fs::create_dir_all(&f1_data_dir).unwrap();
+                let f1_stuck = f1_data_dir.join("stuck.parquet");
+                fs::write(&f1_stuck, b"replica-stuck").unwrap();
+                fs::set_permissions(&f1_data_dir, fs::Permissions::from_mode(0o555)).unwrap();
+
+                let (idx, entry_term, _) = leader
+                    .propose_cmd_local(
+                        mk_write(
+                            "DELETE",
+                            "/v1/namespaces/acme/tables/local_ro_t",
+                            "purgeRequested=true",
+                            b"",
+                        ),
+                        None,
+                    )
+                    .unwrap()
+                    .unwrap();
+                let entry = leader
+                    .runtime
+                    .lock()
+                    .unwrap()
+                    .node
+                    .log
+                    .iter()
+                    .find(|e| e.index == idx)
+                    .cloned()
+                    .unwrap();
+                assert_eq!(entry.term, entry_term);
+                let lo = leader.apply_single_entry(&entry, true).unwrap();
+                assert!(lo.apply_error.is_none(), "leader purge must succeed: {:?}", lo.apply_error);
+                assert_eq!(lo.http_response.as_ref().map(|(s, _)| *s), Some(204));
+                {
+                    let mut rt = leader.runtime.lock().unwrap();
+                    if rt.node.commit_index < idx {
+                        rt.node.commit_index = idx;
+                    }
+                    if rt.node.last_applied < idx {
+                        rt.node.last_applied = idx;
+                    }
+                    if rt.persisted_applied_index < idx {
+                        rt.persisted_applied_index = idx;
+                    }
+                }
+                let o2 = f2.apply_single_entry(&entry, false).unwrap();
+                assert!(o2.apply_error.is_none(), "healthy follower f2 must succeed: {:?}", o2.apply_error);
+
+                let o1_res = f1.apply_single_entry(&entry, false);
+                // Restore permissions before asserting so cleanup always succeeds.
+                fs::set_permissions(&f1_data_dir, fs::Permissions::from_mode(0o755)).unwrap();
+                assert!(
+                    o1_res.is_err(),
+                    "faulted follower f1 must halt apply (Err) on 500 storage_io incomplete purge"
+                );
+                assert!(f1_stuck.exists(), "stuck file must remain until local fault clears");
+
+                // Replay the exact same committed Raft entry on f1 after local permissions recover.
+                let o1_ok = f1.apply_single_entry(&entry, false).unwrap();
+                assert!(
+                    o1_ok.apply_error.is_none(),
+                    "replaying committed purge on f1 after local fault clears must succeed: {:?}",
+                    o1_ok.apply_error
+                );
+                assert!(!f1_stuck.exists(), "replay must delete stuck file on f1");
+                assert_eq!(
+                    f1.db.iceberg_catalog().load_table("acme", "local_ro_t").0,
+                    404
+                );
+            }
+        }
+
         // Cross-shard coordinator UUID propagation: shard 1 (3 replicas) receiving the same
         // coordinator-minted x-trajectdb-iceberg-table-uuid header as shard 0 records the exact
         // same table-uuid across all 6 replicas on both shards, so assert-table-uuid succeeds
