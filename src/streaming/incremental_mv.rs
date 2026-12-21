@@ -1860,9 +1860,8 @@ impl CompiledRollupView {
         let in_ver = span.lww_version();
         let in_del = span.is_lww_deleted();
         let bucket_start_ns = (span.start_ns / self.def.time_bucket_ns) * self.def.time_bucket_ns;
-        let allow_equal_ver_replace = crate::cluster::apply_level::apply_semantics_at_least(
-            crate::cluster::apply_level::LEVEL_EQUAL_VERSION_SPAN_REPLACE,
-        );
+        let allow_equal_ver_replace =
+            crate::cluster::apply_level::equal_version_span_replace_active();
 
         // Latest bucket of the record this span replaces and of the versions that record
         // replaced, if any. Once a record is replaced, every exit below records the new

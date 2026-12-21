@@ -3473,9 +3473,8 @@ impl LoadedMv {
         prev: &SeenSpanRecord,
         touched_groups: &mut HashSet<String>,
     ) {
-        let allow_global_retraction = crate::cluster::apply_level::apply_semantics_at_least(
-            crate::cluster::apply_level::LEVEL_GLOBAL_MV_RETRACTION,
-        );
+        let allow_global_retraction =
+            crate::cluster::apply_level::global_mv_retraction_active();
         let no_group_to_retract = if allow_global_retraction {
             prev.group_key.is_empty() && prev.contribs.is_empty()
         } else {
@@ -3596,9 +3595,8 @@ impl LoadedMv {
         });
 
         let mut retracted_prior = false;
-        let allow_equal_ver_replace = crate::cluster::apply_level::apply_semantics_at_least(
-            crate::cluster::apply_level::LEVEL_EQUAL_VERSION_SPAN_REPLACE,
-        );
+        let allow_equal_ver_replace =
+            crate::cluster::apply_level::equal_version_span_replace_active();
         if let Some(ref key_bytes) = lww_key_bytes
             && let Some(prev) = self
                 .seen_store

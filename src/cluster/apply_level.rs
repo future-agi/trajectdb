@@ -223,6 +223,10 @@ std::thread_local! {
     /// Worker-side flag forwarding only "skip eval memory budget during replicated apply" onto
     /// scoped morsel workers so node-local `max_query_memory_bytes` never diverges replicas.
     static WORKER_SKIP_EVAL_BUDGET: Cell<bool> = const { Cell::new(false) };
+    /// Narrow open-time WAL replay flag set ONLY when replaying pre-level-2 Multi-Raft MVs and
+    /// rollups so PR #36's equal-version and global-MV retraction gates preserve level-1 parity
+    /// without entering a broad `ApplyLevelScope` (which would affect unrelated level-2 gates).
+    static LEGACY_EQVER_VIEW_REPLAY: Cell<bool> = const { Cell::new(false) };
 }
 
 /// Snapshot of the calling thread's dedicated worker-forwarded flags for propagation into scoped
@@ -367,6 +371,46 @@ pub(crate) fn with_worker_apply_level_state<R>(
             .with(|c| c.replace(state.legacy_payload_classifier)),
     };
     f()
+}
+
+/// Narrow RAII guard for open-time MV/rollup WAL replay on a Multi-Raft database whose recorded
+/// apply level is below `LEVEL_EQUAL_VERSION_SPAN_REPLACE`. Unlike [`ApplyLevelScope`], this
+/// guard does NOT set `CURRENT_APPLY_LEVEL` or affect any unrelated apply-level gate; it is
+/// consulted solely by [`equal_version_span_replace_active`] and [`global_mv_retraction_active`].
+pub(crate) struct LegacyEqverViewReplayGuard {
+    prev: bool,
+}
+
+impl LegacyEqverViewReplayGuard {
+    pub(crate) fn enter(active: bool) -> Self {
+        let prev = LEGACY_EQVER_VIEW_REPLAY.with(|c| c.replace(active));
+        Self { prev }
+    }
+}
+
+impl Drop for LegacyEqverViewReplayGuard {
+    fn drop(&mut self) {
+        LEGACY_EQVER_VIEW_REPLAY.with(|c| c.set(self.prev));
+    }
+}
+
+/// `true` when equal-`_version` live span replacement is active (standalone, direct writes,
+/// level-2+ Multi-Raft entries, and level-2+ open-time WAL replay). `false` inside Multi-Raft
+/// entries below [`LEVEL_EQUAL_VERSION_SPAN_REPLACE`] or during open-time level-1 view replay.
+#[inline]
+pub(crate) fn equal_version_span_replace_active() -> bool {
+    !LEGACY_EQVER_VIEW_REPLAY.with(Cell::get)
+        && apply_semantics_at_least(LEVEL_EQUAL_VERSION_SPAN_REPLACE)
+}
+
+/// `true` when global (no `GROUP BY`) incremental materialized view retraction is active
+/// (standalone, direct writes, level-2+ Multi-Raft entries, and level-2+ open-time WAL replay).
+/// `false` inside Multi-Raft entries below [`LEVEL_GLOBAL_MV_RETRACTION`] or during open-time
+/// level-1 view replay.
+#[inline]
+pub(crate) fn global_mv_retraction_active() -> bool {
+    !LEGACY_EQVER_VIEW_REPLAY.with(Cell::get)
+        && apply_semantics_at_least(LEVEL_GLOBAL_MV_RETRACTION)
 }
 
 /// Returns `true` when `range()` must apply its legacy 100,000-element truncation (either on the
@@ -911,5 +955,51 @@ mod tests {
                 "an unstamped entry must record migration statement errors"
             );
         });
+    }
+
+    /// Open-time level-1 view replay uses [`LegacyEqverViewReplayGuard`], which disables ONLY
+    /// equal-version span replace and global MV retraction without setting `CURRENT_APPLY_LEVEL`
+    /// or flipping any unrelated level-2 gate (matching dev's unscoped open-time replay).
+    #[test]
+    fn legacy_eqver_view_replay_guard_does_not_set_broad_apply_level_scope() {
+        assert_eq!(scoped_apply_level(), None);
+        assert!(equal_version_span_replace_active());
+        assert!(global_mv_retraction_active());
+        assert!(!legacy_payload_hydration_classifier_active());
+        assert!(apply_semantics_at_least(LEVEL_EXACT_INTERVAL_MULTIPLIER));
+        assert!(!replicated_apply_below(LEVEL_EXACT_INTERVAL_MULTIPLIER));
+
+        {
+            let _guard = LegacyEqverViewReplayGuard::enter(true);
+            assert_eq!(
+                scoped_apply_level(),
+                None,
+                "narrow replay guard must never enter a broad ApplyLevelScope"
+            );
+            assert!(
+                !legacy_payload_hydration_classifier_active(),
+                "unrelated payload hydration classifier must stay untouched during open-time replay"
+            );
+            assert!(
+                apply_semantics_at_least(LEVEL_EXACT_INTERVAL_MULTIPLIER),
+                "unrelated level-2 gates must keep dev replay semantics"
+            );
+            assert!(
+                !replicated_apply_below(LEVEL_EXACT_INTERVAL_MULTIPLIER),
+                "replicated_apply_below must remain false for unrelated gates"
+            );
+            assert!(
+                !equal_version_span_replace_active(),
+                "equal-version span replace must obey legacy level-1 semantics under guard"
+            );
+            assert!(
+                !global_mv_retraction_active(),
+                "global MV retraction must obey legacy level-1 semantics under guard"
+            );
+        }
+
+        assert_eq!(scoped_apply_level(), None);
+        assert!(equal_version_span_replace_active());
+        assert!(global_mv_retraction_active());
     }
 }

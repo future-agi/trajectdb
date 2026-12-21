@@ -3219,9 +3219,10 @@ pub struct TrajectDb {
     /// Cached lowest Multi-Raft apply level observed on this database (`u32::MAX` = standalone /
     /// none recorded yet).
     raft_apply_level: Arc<std::sync::atomic::AtomicU32>,
-    /// Serializes Multi-Raft apply-level transitions so pre-adoption MV/rollup checkpoints and
-    /// `raft_apply_level.state` persistence never race across shards sharing one database.
-    raft_apply_level_lock: Arc<Mutex<()>>,
+    /// Serializes Multi-Raft apply-level transitions and tracks each attached shard's apply level
+    /// (`shard_id -> level`) so `raft_apply_level.state` always persists the exact minimum across
+    /// all shards sharing this database.
+    raft_apply_level_shards: Arc<Mutex<BTreeMap<u32, u32>>>,
     /// Number of matching ingest batches applied to rollup views since last `.timv` checkpoint.
     rollup_batches_since_checkpoint: Arc<AtomicUsize>,
     /// Serializes `.timv` saves so each one subtracts only the batches it counted before
@@ -5412,10 +5413,11 @@ impl TrajectDb {
             || mv_replay_invalidated_spans
             || columnar.has_deferred_gdpr_purges()
             || mv_catalog.has_legacy_invalidated_spans()?;
-        // Open-time WAL replay must honour the database's recorded Multi-Raft apply level so a
-        // crashed replica replays under the exact same semantics as live applies and its peers.
-        let _replay_apply_level_scope =
-            replay_apply_level.map(crate::cluster::apply_level::ApplyLevelScope::enter);
+        // Open-time WAL replay must honour the database's recorded Multi-Raft apply level ONLY for
+        // equal-version live replacement and global MV retraction, without entering a broad
+        // `ApplyLevelScope` that would flip unrelated level-2 gates away from dev's replay rules.
+        let _legacy_eqver_view_replay_guard =
+            crate::cluster::apply_level::LegacyEqverViewReplayGuard::enter(!allow_replay_eqver);
         let replay_ingest_flags = IngestPrepFlags {
             enable_pii_redaction: config.enable_pii_redaction,
             auto_cost_estimation: config.auto_cost_estimation,
@@ -5438,6 +5440,7 @@ impl TrajectDb {
                             &seen_ok,
                             &merkle.read_handle(),
                             replay_ingest_flags,
+                            replay_apply_level.is_some(),
                         );
                     }
                 }
@@ -5485,6 +5488,7 @@ impl TrajectDb {
                         &seen_ok,
                         &merkle.read_handle(),
                         replay_ingest_flags,
+                        replay_apply_level.is_some(),
                     );
                 }
             }
@@ -5513,7 +5517,7 @@ impl TrajectDb {
                 }
             }
         }
-        drop(_replay_apply_level_scope);
+        drop(_legacy_eqver_view_replay_guard);
 
         let cached_triggers = eval_lsm.all_triggers().unwrap_or_default();
         let tivf_path = idx_dir.join("vectors.tivf");
@@ -6120,7 +6124,7 @@ impl TrajectDb {
             raft_apply_level: Arc::new(std::sync::atomic::AtomicU32::new(
                 replay_apply_level.unwrap_or(u32::MAX),
             )),
-            raft_apply_level_lock: Arc::new(Mutex::new(())),
+            raft_apply_level_shards: Arc::new(Mutex::new(BTreeMap::new())),
             rollup_batches_since_checkpoint: Arc::new(AtomicUsize::new(usize::from(
                 rollup_replay_unsaved,
             ))),
@@ -9759,33 +9763,42 @@ impl TrajectDb {
         Ok(())
     }
 
-    /// Persist the current Multi-Raft apply level applied to this database so open-time WAL replay
-    /// reproduces the shard's exact apply semantics even when the Raft directory lives outside
-    /// `data_dir` (and advances cleanly when a shard adopts a higher apply level).
+    /// Record `shard_id`'s current Multi-Raft apply level and persist the lowest level across all
+    /// shards sharing this database to `raft_apply_level.state` whenever that minimum changes (so
+    /// open-time WAL replay matches the shard's exact apply semantics even when the Raft directory
+    /// lives outside `data_dir`, without rewriting the file on unchanged opens).
     ///
-    /// Before persisting a higher level, checkpoints the MV catalog and rollup engine and advances
-    /// both replay watermarks to the current WAL tip so no pre-adoption record is replayed under
-    /// the higher level on restart. Propagates all I/O errors so replicated apply halts cleanly
-    /// instead of silently diverging.
-    pub(crate) fn note_raft_apply_level(&self, level: u32) -> Result<()> {
-        let _guard = self
-            .raft_apply_level_lock
+    /// Before persisting a higher minimum level, checkpoints the MV catalog and rollup engine and
+    /// advances both replay watermarks to the current WAL tip so no pre-adoption record is replayed
+    /// under the higher level on restart. Propagates all I/O errors so replicated apply halts
+    /// cleanly instead of silently diverging.
+    pub(crate) fn note_raft_apply_level(&self, shard_id: u32, level: u32) -> Result<()> {
+        let mut shards = self
+            .raft_apply_level_shards
             .lock()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-        let prev = self.raft_apply_level.load(Ordering::Acquire);
-        if prev != u32::MAX && level <= prev {
+        let prev_shard = shards.get(&shard_id).copied();
+        let prev_min = self.raft_apply_level.load(Ordering::Acquire);
+        let new_min = shards
+            .iter()
+            .filter(|(sid, _)| **sid != shard_id)
+            .map(|(_, &l)| l)
+            .fold(level, u32::min);
+        if prev_shard == Some(level) && prev_min == new_min {
             return Ok(());
         }
-        if !self.read_only {
-            let needs_view_barrier = (prev != u32::MAX && level > prev)
-                || (prev == u32::MAX && level > crate::cluster::apply_level::APPLY_LEVEL_MIN);
+        if !self.read_only && new_min != prev_min {
+            let needs_view_barrier = (prev_min != u32::MAX && new_min > prev_min)
+                || (prev_min == u32::MAX
+                    && new_min > crate::cluster::apply_level::APPLY_LEVEL_MIN);
             if needs_view_barrier {
                 self.checkpoint_views_to_wal_tip_for_apply_level()?;
             }
-            let content = crate::cluster::apply_level::encode_apply_level_state(level);
+            let content = crate::cluster::apply_level::encode_apply_level_state(new_min);
             write_watermark_atomic(&self.raft_apply_level_path, &content)?;
         }
-        self.raft_apply_level.store(level, Ordering::Release);
+        shards.insert(shard_id, level);
+        self.raft_apply_level.store(new_min, Ordering::Release);
         Ok(())
     }
 
@@ -27370,6 +27383,7 @@ impl TrajectDb {
             &merkle,
             SpanWriteSource::Versioned,
             self.ingest_flags,
+            true,
         )
         .unwrap_or(false)
     }
@@ -27536,6 +27550,8 @@ impl TrajectDb {
             }
         }
 
+        let replicated_cost_mode = in_replicated_apply()
+            || crate::cluster::multi_raft::current_raft_apply_entry().is_some();
         // Only skip when the incoming span matches the current winning stored span and no earlier
         // span in the same batch has already altered that key's state.
         let mut mutated_in_batch: HashSet<SpanLwwKey> = HashSet::new();
@@ -27554,6 +27570,7 @@ impl TrajectDb {
                     &merkle_handle,
                     source,
                     self.ingest_flags,
+                    replicated_cost_mode,
                 )?
             } else {
                 false
@@ -27707,6 +27724,7 @@ impl TrajectDb {
                                             &merkle,
                                             SpanWriteSource::Versioned,
                                             self.ingest_flags,
+                                            true,
                                         )?
                                     {
                                         entry.max_ver_all_identical = false;
@@ -27795,6 +27813,7 @@ impl TrajectDb {
                                         &merkle_handle,
                                         SpanWriteSource::Versioned,
                                         self.ingest_flags,
+                                        true,
                                     )?
                                 {
                                     entry.max_ver_all_identical = false;
@@ -27836,6 +27855,7 @@ impl TrajectDb {
                             &merkle_handle,
                             SpanWriteSource::Versioned,
                             self.ingest_flags,
+                            true,
                         )?,
                         None => false,
                     };
@@ -28268,6 +28288,9 @@ impl TrajectDb {
                                             &merkle,
                                             source,
                                             self.ingest_flags,
+                                            in_replicated_apply()
+                                                || crate::cluster::multi_raft::current_raft_apply_entry()
+                                                    .is_some(),
                                         )?
                                     {
                                         entry.max_ver_all_identical = false;
@@ -28388,6 +28411,9 @@ impl TrajectDb {
                                         &merkle_handle,
                                         source,
                                         self.ingest_flags,
+                                        in_replicated_apply()
+                                            || crate::cluster::multi_raft::current_raft_apply_entry()
+                                                .is_some(),
                                     )?
                                 {
                                     entry.max_ver_all_identical = false;
@@ -28506,6 +28532,9 @@ impl TrajectDb {
                                     &merkle_handle,
                                     source,
                                     self.ingest_flags,
+                                    in_replicated_apply()
+                                        || crate::cluster::multi_raft::current_raft_apply_entry()
+                                            .is_some(),
                                 )?,
                                 None => false,
                             };
@@ -30499,6 +30528,7 @@ fn filter_identical_replay_spans(
     seen_ok: &HashSet<usize>,
     merkle: &crate::storage::merkle_dag::MerkleReadHandle,
     flags: IngestPrepFlags,
+    replicated_cost_mode: bool,
 ) -> Vec<Span> {
     use crate::storage::columnar_seg::ColMask;
 
@@ -30551,6 +30581,7 @@ fn filter_identical_replay_spans(
                                 merkle,
                                 SpanWriteSource::StoredRow,
                                 flags,
+                                replicated_cost_mode,
                             )
                             .unwrap_or(false)
                         {
@@ -30631,6 +30662,7 @@ fn filter_identical_replay_spans(
                                 merkle,
                                 SpanWriteSource::StoredRow,
                                 flags,
+                                replicated_cost_mode,
                             )
                             .unwrap_or(false)
                         })
@@ -41629,6 +41661,7 @@ fn spans_logically_equal(
     merkle: &crate::storage::merkle_dag::MerkleReadHandle,
     source: SpanWriteSource,
     flags: IngestPrepFlags,
+    replicated_cost_mode: bool,
 ) -> Result<bool> {
     if existing.trace_id != incoming.trace_id
         || existing.span_id != incoming.span_id
@@ -41691,23 +41724,55 @@ fn spans_logically_equal(
     }
 
     // Normalize auto-estimated cost when the caller omitted `cost_usd`.
-    let mut incoming_cost = incoming.cost_usd;
-    if source != SpanWriteSource::StoredRow
-        && flags.auto_cost_estimation
-        && incoming_cost == 0.0
-        && !incoming.model.is_empty()
-        && !incoming.is_lww_deleted()
-    {
-        incoming_cost = estimate_cost_usd(
-            &incoming.model,
-            incoming.input_tokens,
-            incoming.output_tokens,
-            incoming.cache_read_tokens,
-            incoming.cache_write_tokens,
-            incoming.reasoning_tokens,
-        );
-    }
-    if !f64_bit_equal(existing.cost_usd, incoming_cost) {
+    // In replicated apply / Multi-Raft paths (`replicated_cost_mode`), NEVER depend on the
+    // node-local `flags.auto_cost_estimation` config: normalize BOTH `existing.cost_usd` and
+    // `incoming.cost_usd` deterministically through the pure pricing function `estimate_cost_usd`
+    // so two replicas with opposite `auto_cost_estimation` settings (even across restarts or
+    // snapshots) ALWAYS reach the exact same identical-vs-replace decision.
+    let (existing_cost, incoming_cost) = if replicated_cost_mode {
+        if !incoming.model.is_empty() && !incoming.is_lww_deleted() {
+            let est = estimate_cost_usd(
+                &incoming.model,
+                incoming.input_tokens,
+                incoming.output_tokens,
+                incoming.cache_read_tokens,
+                incoming.cache_write_tokens,
+                incoming.reasoning_tokens,
+            );
+            let ex_c = if f64_bit_equal(existing.cost_usd, 0.0) {
+                est
+            } else {
+                existing.cost_usd
+            };
+            let in_c = if f64_bit_equal(incoming.cost_usd, 0.0) {
+                est
+            } else {
+                incoming.cost_usd
+            };
+            (ex_c, in_c)
+        } else {
+            (existing.cost_usd, incoming.cost_usd)
+        }
+    } else {
+        let mut inc_c = incoming.cost_usd;
+        if source != SpanWriteSource::StoredRow
+            && flags.auto_cost_estimation
+            && inc_c == 0.0
+            && !incoming.model.is_empty()
+            && !incoming.is_lww_deleted()
+        {
+            inc_c = estimate_cost_usd(
+                &incoming.model,
+                incoming.input_tokens,
+                incoming.output_tokens,
+                incoming.cache_read_tokens,
+                incoming.cache_write_tokens,
+                incoming.reasoning_tokens,
+            );
+        }
+        (existing.cost_usd, inc_c)
+    };
+    if !f64_bit_equal(existing_cost, incoming_cost) {
         return Ok(false);
     }
 

@@ -6194,6 +6194,9 @@ pub struct ShardRaftGroup {
     apply_level_max_override: Option<u32>,
     /// [`ShardRaftConfig::preserve_downgrade`].
     preserve_downgrade: bool,
+    /// Highest apply level already noted on `self.db` for this shard, so `apply_single_entry`
+    /// avoids taking any mutex on the hot path when the entry's apply level has not increased.
+    noted_db_apply_level: std::sync::atomic::AtomicU32,
 }
 
 /// Public alias matching TiKV/CockroachDB Multi-Raft terminology.
@@ -6245,7 +6248,7 @@ impl ShardRaftGroup {
                 raft_node.last_log_index() == 0 && raft_node.snapshot_index == 0,
             )?,
         };
-        cfg.db.note_raft_apply_level(active_apply_level)?;
+        cfg.db.note_raft_apply_level(cfg.shard_id, active_apply_level)?;
 
         let fencing_guard = Arc::new(FencingGuard::open(Some(
             persist_dir.join("fencing_guard.json"),
@@ -6452,6 +6455,7 @@ impl ShardRaftGroup {
             catalog_order: RwLock::new(()),
             apply_level_max_override: cfg.apply_level_max_override,
             preserve_downgrade: cfg.preserve_downgrade,
+            noted_db_apply_level: std::sync::atomic::AtomicU32::new(active_apply_level),
         }))
     }
 
@@ -7948,7 +7952,9 @@ impl ShardRaftGroup {
                 // snapshot state into the DB or committing Raft snapshot metadata so disk state
                 // can never hold higher-level snapshot state with a lower recorded apply level.
                 if snap_apply_level > rt.active_apply_level {
-                    self.db.note_raft_apply_level(snap_apply_level)?;
+                    self.db.note_raft_apply_level(self.shard_id, snap_apply_level)?;
+                    self.noted_db_apply_level
+                        .fetch_max(snap_apply_level, Ordering::AcqRel);
                     persist_apply_level(&self.persist_dir, snap_apply_level)?;
                 }
                 // 3. Reconcile ONLY this shard's owned traces in local TrajectDb atomically under
@@ -8248,7 +8254,10 @@ impl ShardRaftGroup {
             // snapshot state into the DB or committing Raft snapshot metadata so disk state
             // can never hold higher-level snapshot state with a lower recorded apply level.
             if session.apply_level > rt.active_apply_level {
-                self.db.note_raft_apply_level(session.apply_level)?;
+                self.db
+                    .note_raft_apply_level(self.shard_id, session.apply_level)?;
+                self.noted_db_apply_level
+                    .fetch_max(session.apply_level, Ordering::AcqRel);
                 persist_apply_level(&self.persist_dir, session.apply_level)?;
             }
 
@@ -9171,7 +9180,12 @@ impl ShardRaftGroup {
         // its TTL cutoff and delete-row rule from the entry.
         let _apply_level =
             crate::cluster::apply_level::ApplyLevelScope::enter(envelope.apply_level);
-        self.db.note_raft_apply_level(envelope.apply_level)?;
+        if envelope.apply_level > self.noted_db_apply_level.load(Ordering::Acquire) {
+            self.db
+                .note_raft_apply_level(self.shard_id, envelope.apply_level)?;
+            self.noted_db_apply_level
+                .fetch_max(envelope.apply_level, Ordering::AcqRel);
+        }
         let _semantics_level = ScopedRaftApplySemanticsLevel::enter(envelope.semantics_level);
         // Image and edge-sync owners are recorded only for entries the leader marked.
         let _owner_resolved = ScopedRaftApplyOwnerResolved::enter(envelope.owner_resolved);
@@ -9566,7 +9580,8 @@ impl ShardRaftGroup {
         // persisting the higher apply level to either `raft_apply_level.state` or
         // `apply_level.state`, so open-time WAL replay never replays pre-adoption records under
         // the higher level. Any local I/O failure propagates and halts apply cleanly.
-        self.db.note_raft_apply_level(level)?;
+        self.db.note_raft_apply_level(self.shard_id, level)?;
+        self.noted_db_apply_level.fetch_max(level, Ordering::AcqRel);
         persist_apply_level(&self.persist_dir, level)?;
         let mut rt = self
             .runtime
@@ -35399,6 +35414,249 @@ mod tests {
 
         drop(group2);
         drop(db2);
+        let _ = fs::remove_dir_all(dir);
+        Ok(())
+    }
+
+    /// Regression test: at apply level 2, equal-`_version` retries that omit `cost_usd` MUST
+    /// produce the exact same identical-vs-replace decision on replicas with opposite node-local
+    /// `auto_cost_estimation` configs (`true` vs `false`), including identical MV `has_retraction`,
+    /// `uniq`/`min`/`max` aggregates, and readable HLL rollups (zero node-local config divergence).
+    #[test]
+    fn level2_replicated_equal_version_omitted_cost_retry_is_independent_of_auto_cost_estimation()
+    -> Result<()> {
+        use crate::cluster::apply_level::{
+            encode_apply_level_state, APPLY_LEVEL_STATE_FILE, LEVEL_EQUAL_VERSION_SPAN_REPLACE,
+        };
+        use crate::streaming::incremental_mv::{RollupMetricSpec, RollupViewDef};
+
+        let dir = temp_dir("l2_eqver_auto_cost_independent");
+        let open_replica = |tag: &str, auto_cost: bool| -> Result<(Arc<TrajectDb>, Arc<ShardRaftGroup>)> {
+            let db_dir = dir.join(format!("db_{tag}"));
+            let raft_dir = dir.join(format!("raft_{tag}"));
+            let persist_dir = raft_dir.join("multi_raft").join("shard_0");
+            fs::create_dir_all(&persist_dir)?;
+            fs::write(
+                persist_dir.join(APPLY_LEVEL_STATE_FILE),
+                encode_apply_level_state(LEVEL_EQUAL_VERSION_SPAN_REPLACE),
+            )?;
+            let mut db_cfg = DbConfig::new(&db_dir);
+            db_cfg.auto_cost_estimation = auto_cost;
+            db_cfg.auto_sketch_embeddings = false;
+            db_cfg.async_secondary_indexing = false;
+            let db = Arc::new(TrajectDb::open(db_cfg)?);
+            let group = ShardRaftGroup::open(ShardRaftConfig::new(
+                0,
+                1,
+                "127.0.0.1:0",
+                HashMap::new(),
+                raft_dir,
+                Arc::clone(&db),
+            ))?;
+            // Create a non-retractable MV (`minState`/`maxState` over `cost_usd`) + an HLL rollup
+            // view on both replicas so any spurious equal-version replacement sets
+            // `has_retraction == true` and invalidates the HLL rollup.
+            db.query(
+                "CREATE MATERIALIZED VIEW mv_cost_det ENGINE = AggregatingMergeTree() ORDER BY model \
+                 AS SELECT model, countState() AS cnt, minState(cost_usd) AS min_cost, \
+                 maxState(cost_usd) AS max_cost FROM spans GROUP BY model",
+            )?;
+            db.create_rollup_view(RollupViewDef {
+                name: "rv_cost_hll".into(),
+                tenant_id: String::new(),
+                time_bucket_ns: 60_000_000_000,
+                group_by_fields: vec!["model".into()],
+                where_filters: Vec::new(),
+                metrics: vec![
+                    RollupMetricSpec::count(),
+                    RollupMetricSpec::sum("cost_usd"),
+                    RollupMetricSpec::uniq_hll("user_id"),
+                ],
+                max_groups_per_view: 100,
+                created_ns: 0,
+            })?;
+            Ok((db, group))
+        };
+
+        let (db_auto_on, grp_on) = open_replica("auto_on", true)?;
+        let (db_auto_off, grp_off) = open_replica("auto_off", false)?;
+
+        let tid = TraceId::new_random();
+        let sid = SpanId::new_random();
+        let make_span = |cost_usd: f64, user_id: &str| {
+            let mut sp = Span {
+                trace_id: tid,
+                span_id: sid,
+                name: "llm_call".into(),
+                model: "gpt-4o".into(),
+                user_id: user_id.into(),
+                input_tokens: 1_000,
+                output_tokens: 500,
+                cost_usd,
+                start_ns: 1_770_000_000_000_000_000,
+                end_ns: 1_770_000_000_001_000_000,
+                ..Span::default()
+            };
+            sp.attributes.insert("_version".into(), JsonValue::Int(7));
+            sp.attributes.insert("is_deleted".into(), JsonValue::Int(0));
+            sp
+        };
+
+        let apply_both = |index: u64, sp: Span| -> Result<()> {
+            let entry = RaftLogEntry {
+                index,
+                term: 1,
+                command: MultiRaftCmd::from_spans(1, &[sp])
+                    .to_log_bytes(LEVEL_EQUAL_VERSION_SPAN_REPLACE),
+            };
+            let o1 = grp_on.apply_single_entry(&entry, false)?;
+            let o2 = grp_off.apply_single_entry(&entry, false)?;
+            assert!(o1.apply_error.is_none());
+            assert!(o2.apply_error.is_none());
+            Ok(())
+        };
+
+        // 1. Initial write omits `cost_usd` (`0.0`) with known model + tokens.
+        //    `auto_on` stores estimated cost (> 0.0); `auto_off` stores `0.0`.
+        apply_both(1, make_span(0.0, "u1"))?;
+        assert!(db_auto_on.get_trace_spans(&tid)?[0].cost_usd > 0.0);
+        assert_eq!(db_auto_off.get_trace_spans(&tid)?[0].cost_usd, 0.0);
+
+        // 2. Identical equal-`_version` retry omitting `cost_usd`: BOTH replicas MUST treat it as
+        //    a strict no-op (zero retraction on MV, HLL rollup remains readable on BOTH).
+        apply_both(2, make_span(0.0, "u1"))?;
+        // 3. Even a write supplying the exact auto-estimated price on a replica with opposite
+        //    `auto_cost_estimation` config produces the exact same decision on BOTH replicas!
+        let est_price = db_auto_on.get_trace_spans(&tid)?[0].cost_usd;
+        apply_both(3, make_span(est_price, "u1"))?;
+
+        for (label, db) in [("auto_on", &db_auto_on), ("auto_off", &db_auto_off)] {
+            assert!(
+                !db.mv_catalog().mv_has_retraction("mv_cost_det"),
+                "{label}: identical omitted-cost retry must not trigger MV retraction"
+            );
+            let mv_rows = db.mv_catalog().query_mv_rows("mv_cost_det")?;
+            assert_eq!(mv_rows.len(), 1);
+            assert_eq!(mv_rows[0].values["cnt"].as_u64(), Some(1), "{label}: cnt");
+            let hll = db
+                .query_rollup_view("rv_cost_hll", "", None, None)
+                .unwrap_or_else(|e| {
+                    panic!("{label}: HLL rollup must stay readable after identical retry: {e}")
+                });
+            assert_eq!(hll.rows.len(), 1);
+            let cnt_col = hll
+                .columns
+                .iter()
+                .position(|c| c == "count")
+                .expect("count col");
+            let uniq_col = hll
+                .columns
+                .iter()
+                .position(|c| c == "uniq_user_id")
+                .expect("uniq_user_id col");
+            assert_eq!(hll.rows[0][cnt_col].as_u64(), Some(1), "{label}: rollup count");
+            assert_eq!(hll.rows[0][uniq_col].as_u64(), Some(1), "{label}: rollup uniq");
+        }
+
+        // 4. An actually changed explicit `cost_usd` + `user_id` at equal `_version` MUST trigger
+        //    replacement identically on BOTH replicas (MV `has_retraction == true`, HLL rollup
+        //    invalidated, stored `cost_usd == 42.0`).
+        apply_both(4, make_span(42.0, "u2"))?;
+        for (label, db) in [("auto_on", &db_auto_on), ("auto_off", &db_auto_off)] {
+            assert!(
+                db.mv_catalog().mv_has_retraction("mv_cost_det"),
+                "{label}: changed explicit cost_usd must replace identically on both replicas"
+            );
+            assert!(
+                db.query_rollup_view("rv_cost_hll", "", None, None).is_err(),
+                "{label}: changed explicit cost_usd must invalidate HLL rollup identically"
+            );
+            assert!(
+                (db.get_trace_spans(&tid)?[0].cost_usd - 42.0).abs() < 1e-9,
+                "{label}: stored cost_usd must be 42.0"
+            );
+        }
+
+        drop(grp_on);
+        drop(grp_off);
+        drop(db_auto_on);
+        drop(db_auto_off);
+        let _ = fs::remove_dir_all(dir);
+        Ok(())
+    }
+
+    /// Regression test for multi-shard `note_raft_apply_level`: when two shards share one
+    /// `TrajectDb` with external Raft directories (shard 0 at level 2, shard 1 at level 1),
+    /// `raft_apply_level.state` MUST persist their minimum (`1`) until shard 1 also adopts
+    /// level 2, then advance to `2`.
+    #[test]
+    fn multi_shard_note_raft_apply_level_persists_exact_minimum() -> Result<()> {
+        use crate::cluster::apply_level::{
+            encode_apply_level_state, load_apply_level_state, APPLY_LEVEL_MAX,
+            APPLY_LEVEL_STATE_FILE, APPLY_LEVEL_UNSTAMPED,
+        };
+
+        let dir = temp_dir("multi_shard_min_apply_level");
+        let db_dir = dir.join("db");
+        let r0_dir = dir.join("raft_0");
+        let r1_dir = dir.join("raft_1");
+        fs::create_dir_all(r0_dir.join("multi_raft").join("shard_0"))?;
+        fs::write(
+            r0_dir
+                .join("multi_raft")
+                .join("shard_0")
+                .join(APPLY_LEVEL_STATE_FILE),
+            encode_apply_level_state(APPLY_LEVEL_MAX),
+        )?;
+        let db = Arc::new(TrajectDb::open(DbConfig::new(&db_dir))?);
+        let state_path = db_dir.join("raft_apply_level.state");
+
+        // Shard 0 opens at level 2 -> `raft_apply_level.state` = 2.
+        let g0 = ShardRaftGroup::open(ShardRaftConfig::new(
+            0,
+            1,
+            "127.0.0.1:0",
+            HashMap::new(),
+            r0_dir,
+            Arc::clone(&db),
+        ))?;
+        assert_eq!(load_apply_level_state(&state_path)?, Some(APPLY_LEVEL_MAX));
+
+        // Shard 1 opens at level 1 on the SAME DB -> minimum drops to 1!
+        let g1 = ShardRaftGroup::open(ShardRaftConfig::new(
+            1,
+            1,
+            "127.0.0.1:0",
+            HashMap::new(),
+            r1_dir,
+            Arc::clone(&db),
+        ))?;
+        assert_eq!(
+            load_apply_level_state(&state_path)?,
+            Some(APPLY_LEVEL_UNSTAMPED),
+            "attaching a level-1 shard to a DB with a level-2 shard must persist minimum level 1"
+        );
+
+        // Shard 1 adopts level 2 -> minimum across both shards advances to 2!
+        let adopt = RaftLogEntry {
+            index: 1,
+            term: 1,
+            command: MultiRaftCmd::AdoptApplyLevel {
+                level: APPLY_LEVEL_MAX,
+            }
+            .to_log_bytes(APPLY_LEVEL_UNSTAMPED),
+        };
+        let o = g1.apply_single_entry(&adopt, false)?;
+        assert!(o.apply_error.is_none());
+        assert_eq!(
+            load_apply_level_state(&state_path)?,
+            Some(APPLY_LEVEL_MAX),
+            "once all shards on the DB are at level 2, persisted minimum must advance to 2"
+        );
+
+        drop(g0);
+        drop(g1);
+        drop(db);
         let _ = fs::remove_dir_all(dir);
         Ok(())
     }
