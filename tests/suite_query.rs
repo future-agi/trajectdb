@@ -6,6 +6,8 @@ mod clickhouse_native;
 #[path = "support/require.rs"]
 mod require;
 
+#[path = "e2e_clickhouse_tuple_function_types.rs"]
+mod e2e_clickhouse_tuple_function_types;
 #[path = "e2e_dictionaries_lifetime_atomic_cache_and_errors.rs"]
 mod e2e_dictionaries_lifetime_atomic_cache_and_errors;
 #[path = "e2e_ivf_delta_tenant_isolation.rs"]

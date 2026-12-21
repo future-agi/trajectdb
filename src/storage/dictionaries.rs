@@ -2673,11 +2673,17 @@ impl DictionaryStore {
                 )
             };
 
-            let resolved_table = custom_tables.sql_table_name(&table_name).ok_or_else(|| {
-                DbError::NotFound(format!(
-                    "source table '{table_name}' for dictionary '{dict_name}' not found"
-                ))
-            })?;
+            let resolved_table = if crate::cluster::apply_level::dict_replicated_apply_below(
+                crate::cluster::apply_level::LEVEL_DICTIONARY_LOOKUP_ERRORS,
+            ) {
+                table_name.clone()
+            } else {
+                custom_tables.sql_table_name(&table_name).ok_or_else(|| {
+                    DbError::NotFound(format!(
+                        "source table '{table_name}' for dictionary '{dict_name}' not found"
+                    ))
+                })?
+            };
 
             // Scan and build fresh dictionary OUTSIDE store write lock!
             let mut fresh = LoadedDictionary::new(def_snapshot);
@@ -4043,7 +4049,7 @@ mod dictionary_semantics_tests {
             let worker_flags = crate::query::morsel::run_scoped_map(2, 2, |_| {
                 barrier.wait();
                 (
-                    crate::cluster::apply_level::dict_apply_semantics_at_least(
+                    !crate::cluster::apply_level::dict_replicated_apply_below(
                         LEVEL_DICTIONARY_LOOKUP_ERRORS,
                     ),
                     crate::cluster::apply_level::dict_in_replicated_apply(),
@@ -6268,5 +6274,181 @@ mod dictionary_semantics_tests {
         let _ = fs::remove_dir_all(dir_a);
         let _ = fs::remove_dir_all(dir_b);
         let _ = fs::remove_dir_all(dir_ll);
+    }
+
+    /// Below `LEVEL_DICTIONARY_LOOKUP_ERRORS` (level 1 and level-less `ReplicatedApplyGuard`),
+    /// table-source dictionary reloads must preserve `v1.12.0`'s exact-case table lookup so a
+    /// case-mismatched `TABLE 'SRC_CASE'` fails with `NotFound`, while level 2+ resolves
+    /// case-insensitively.
+    #[test]
+    fn level1_and_levelless_table_source_reload_preserves_exact_case_lookup() {
+        let dir = temp_dir("l1_ll_case_reload");
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        db.query_as_role(
+            "CREATE TABLE src_case (id String, v String) ENGINE = MergeTree() ORDER BY id",
+            None,
+        )
+        .unwrap();
+        db.query_as_role("INSERT INTO src_case VALUES ('k1', 'v1')", None)
+            .unwrap();
+
+        // 1. Level-1 replicated apply: CREATE and RELOAD with mismatched case must return NotFound.
+        let l1_create_err = with_raft_apply_entry_for_test(0, 81, || {
+            let _l1 = ApplyLevelScope::enter(1);
+            db.query_as_role(
+                "CREATE DICTIONARY d_l1_case (id String, v String DEFAULT '') PRIMARY KEY id \
+                 SOURCE(CLICKHOUSE(TABLE 'SRC_CASE')) LAYOUT(HASHED()) LIFETIME(0)",
+                None,
+            )
+        })
+        .unwrap_err();
+        assert!(
+            matches!(l1_create_err, DbError::NotFound(_)),
+            "expected level-1 case-mismatched CREATE DICTIONARY reload to return NotFound, got {l1_create_err:?}"
+        );
+        let l1_reload_err = with_raft_apply_entry_for_test(0, 82, || {
+            let _l1 = ApplyLevelScope::enter(1);
+            db.query_as_role("RELOAD DICTIONARY d_l1_case", None)
+        })
+        .unwrap_err();
+        assert!(
+            matches!(l1_reload_err, DbError::NotFound(_)),
+            "expected level-1 case-mismatched RELOAD DICTIONARY to return NotFound, got {l1_reload_err:?}"
+        );
+
+        // 2. Level-less ReplicatedApplyGuard: CREATE and RELOAD with mismatched case also return NotFound.
+        {
+            let _guard = crate::engine::ReplicatedApplyGuard::enter(0);
+            let ll_create_err = db
+                .query_as_role(
+                    "CREATE DICTIONARY d_ll_case (id String, v String DEFAULT '') PRIMARY KEY id \
+                     SOURCE(CLICKHOUSE(TABLE 'SRC_CASE')) LAYOUT(HASHED()) LIFETIME(0)",
+                    None,
+                )
+                .unwrap_err();
+            assert!(
+                matches!(ll_create_err, DbError::NotFound(_)),
+                "expected level-less case-mismatched CREATE DICTIONARY reload to return NotFound, got {ll_create_err:?}"
+            );
+            let ll_reload_err = db
+                .query_as_role("RELOAD DICTIONARY d_ll_case", None)
+                .unwrap_err();
+            assert!(
+                matches!(ll_reload_err, DbError::NotFound(_)),
+                "expected level-less case-mismatched RELOAD DICTIONARY to return NotFound, got {ll_reload_err:?}"
+            );
+        }
+
+        // 3. Level-2 replicated apply resolves case-insensitively for both CREATE and RELOAD.
+        with_raft_apply_entry_for_test(0, 83, || {
+            let _l2 = ApplyLevelScope::enter(LEVEL_DICTIONARY_LOOKUP_ERRORS);
+            db.query_as_role(
+                "CREATE DICTIONARY d_l2_case (id String, v String DEFAULT '') PRIMARY KEY id \
+                 SOURCE(CLICKHOUSE(TABLE 'SRC_CASE')) LAYOUT(HASHED()) LIFETIME(0)",
+                None,
+            )?;
+            db.query_as_role("RELOAD DICTIONARY d_l1_case", None)
+        })
+        .unwrap();
+        assert_eq!(
+            db.query_as_role("SELECT dictGetString('d_l2_case', 'v', 'k1')", None)
+                .unwrap()
+                .rows,
+            vec![vec![JsonValue::String("v1".into())]]
+        );
+        assert_eq!(
+            db.query_as_role("SELECT dictGetString('d_l1_case', 'v', 'k1')", None)
+                .unwrap()
+                .rows,
+            vec![vec![JsonValue::String("v1".into())]]
+        );
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    /// Under a level-less `ReplicatedApplyGuard` (no `ApplyLevelScope`), `dictGet*`, `dictHas`,
+    /// `dictGetOrDefault`, and `dictGetOrNull` on a missing dictionary or attribute must keep
+    /// baseline `dev` default/NULL return semantics instead of raising lookup errors.
+    #[test]
+    fn levelless_replicated_apply_dict_lookups_keep_dev_defaults_and_null() {
+        let dir = temp_dir("ll_dict_lookup_defaults");
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        db.query_as_role(
+            "CREATE DICTIONARY d_ll_ok (id String, v String DEFAULT '') PRIMARY KEY id \
+             LAYOUT(HASHED()) LIFETIME(0)",
+            None,
+        )
+        .unwrap();
+        db.query_as_role("INSERT INTO d_ll_ok VALUES ('k1', 'v1')", None)
+            .unwrap();
+
+        {
+            let _guard = crate::engine::ReplicatedApplyGuard::enter(0);
+            let missing_dict = db
+                .query_as_role(
+                    "SELECT dictGet('missing_dict', 'v', 'k1'), \
+                            dictGetString('missing_dict', 'v', 'k1'), \
+                            dictHas('missing_dict', 'k1'), \
+                            dictGetOrDefault('missing_dict', 'v', 'k1', 'fb'), \
+                            dictGetOrNull('missing_dict', 'v', 'k1')",
+                    None,
+                )
+                .unwrap();
+            assert_eq!(
+                missing_dict.rows,
+                vec![vec![
+                    JsonValue::Null,
+                    JsonValue::String(String::new()),
+                    JsonValue::Int(0),
+                    JsonValue::String("fb".into()),
+                    JsonValue::Null,
+                ]]
+            );
+
+            let missing_attr = db
+                .query_as_role(
+                    "SELECT dictGet('d_ll_ok', 'no_attr', 'k1'), \
+                            dictGetString('d_ll_ok', 'no_attr', 'k1'), \
+                            dictGetOrDefault('d_ll_ok', 'no_attr', 'k1', 'fb2'), \
+                            dictGetOrNull('d_ll_ok', 'no_attr', 'k1')",
+                    None,
+                )
+                .unwrap();
+            assert_eq!(
+                missing_attr.rows,
+                vec![vec![
+                    JsonValue::Null,
+                    JsonValue::String(String::new()),
+                    JsonValue::String("fb2".into()),
+                    JsonValue::Null,
+                ]]
+            );
+        }
+
+        // Non-vacuous counter-check: direct calls return NotFound and level-2 apply returns InvalidArgument.
+        for sql in [
+            "SELECT dictGetString('missing_dict', 'v', 'k1')",
+            "SELECT dictHas('missing_dict', 'k1')",
+            "SELECT dictGetOrDefault('missing_dict', 'v', 'k1', 'fb')",
+            "SELECT dictGetOrNull('missing_dict', 'v', 'k1')",
+            "SELECT dictGetString('d_ll_ok', 'no_attr', 'k1')",
+            "SELECT dictGetOrDefault('d_ll_ok', 'no_attr', 'k1', 'fb2')",
+            "SELECT dictGetOrNull('d_ll_ok', 'no_attr', 'k1')",
+        ] {
+            assert!(
+                matches!(db.query_as_role(sql, None), Err(DbError::NotFound(_))),
+                "direct query must return NotFound for: {sql}"
+            );
+            let l2_res = with_raft_apply_entry_for_test(0, 84, || {
+                let _l2 = ApplyLevelScope::enter(LEVEL_DICTIONARY_LOOKUP_ERRORS);
+                db.query_as_role(sql, None)
+            });
+            assert!(
+                matches!(l2_res, Err(DbError::InvalidArgument(_))),
+                "level-2 replicated apply must return InvalidArgument for: {sql}, got {l2_res:?}"
+            );
+        }
+
+        let _ = fs::remove_dir_all(dir);
     }
 }
