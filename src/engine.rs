@@ -1584,6 +1584,8 @@ pub(crate) struct DbInner {
     pub(crate) ephemeral_policies: HashMap<String, RlsPolicy>,
     /// Fail-closed mask when a reader refresh could not enumerate durable roles to revoke CLI keys.
     pub(crate) ephemeral_cli_roles_masked: bool,
+    /// Shared monotonic `spans` clear epoch for secondary index rebuild filtering.
+    pub(crate) span_clear_epoch: Arc<AtomicU64>,
 }
 
 impl DbInner {
@@ -2564,6 +2566,11 @@ impl BuiltinColumnExtension {
 struct BuiltinExtensionsState {
     tables: BTreeMap<String, Vec<BuiltinColumnExtension>>,
     clear_epochs: BTreeMap<String, u64>,
+    /// Per-shard Multi-Raft `(raft_index, step, prev_epoch, next_epoch)` history for `spans`
+    /// `CLEAR COLUMN` transitions, kept sorted by `(raft_index, step)` so crash-replay of an
+    /// earlier Raft entry after a later `CLEAR COLUMN` persisted `table_clear_epochs` stamps
+    /// spans with the exact epoch active at that entry's log position.
+    span_clear_raft_history: BTreeMap<u32, Vec<(u64, u32, u64, u64)>>,
 }
 
 const BUILTIN_SCHEMA_EXTENSIONS_FILE: &str = "builtin_schema_extensions.json";
@@ -2707,9 +2714,74 @@ fn serialize_builtin_schema_extensions(state: &BuiltinExtensionsState) -> Vec<u8
             root.insert("table_clear_epochs".into(), JsonValue::Object(ep_obj));
         }
     }
+    if !state.span_clear_raft_history.is_empty() {
+        let mut hist_obj = BTreeMap::new();
+        for (&sid, entries) in &state.span_clear_raft_history {
+            if entries.is_empty() {
+                continue;
+            }
+            let arr = entries
+                .iter()
+                .map(|&(ridx, step, prev_ep, next_ep)| {
+                    JsonValue::Array(vec![
+                        JsonValue::Int(ridx as i64),
+                        JsonValue::Int(step as i64),
+                        JsonValue::Int(prev_ep as i64),
+                        JsonValue::Int(next_ep as i64),
+                    ])
+                })
+                .collect();
+            hist_obj.insert(sid.to_string(), JsonValue::Array(arr));
+        }
+        if !hist_obj.is_empty() {
+            root.insert(
+                "span_clear_raft_history".into(),
+                JsonValue::Object(hist_obj),
+            );
+        }
+    }
     JsonValue::Object(root)
         .to_canonical_string()
         .into_bytes()
+}
+
+fn parse_span_clear_raft_history(parsed: &JsonValue) -> BTreeMap<u32, Vec<(u64, u32, u64, u64)>> {
+    let mut out = BTreeMap::new();
+    let Some(hist_obj) = parsed
+        .get("span_clear_raft_history")
+        .and_then(|v| v.as_object())
+    else {
+        return out;
+    };
+    for (sid_str, arr_val) in hist_obj {
+        let Ok(sid) = sid_str.parse::<u32>() else {
+            continue;
+        };
+        let Some(arr) = arr_val.as_array() else {
+            continue;
+        };
+        let mut entries = Vec::with_capacity(arr.len());
+        for item in arr {
+            let Some(parts) = item.as_array() else {
+                continue;
+            };
+            if parts.len() == 4
+                && let (Some(ridx), Some(step), Some(prev_ep), Some(next_ep)) = (
+                    parts[0].as_u64(),
+                    parts[1].as_u64(),
+                    parts[2].as_u64(),
+                    parts[3].as_u64(),
+                )
+            {
+                entries.push((ridx, step as u32, prev_ep, next_ep));
+            }
+        }
+        entries.sort_by_key(|&(ridx, step, _, _)| (ridx, step));
+        if !entries.is_empty() {
+            out.insert(sid, entries);
+        }
+    }
+    out
 }
 
 fn load_builtin_schema_extensions(storage_root: &Path) -> Result<BuiltinExtensionsState> {
@@ -2763,6 +2835,7 @@ fn load_builtin_schema_extensions(storage_root: &Path) -> Result<BuiltinExtensio
             }
         }
     }
+    out.span_clear_raft_history = parse_span_clear_raft_history(&parsed);
     Ok(out)
 }
 
@@ -4350,6 +4423,7 @@ impl TrajectDb {
                             &mut fulltext,
                             &mut vector,
                             config.auto_sketch_embeddings,
+                            initial_span_clear_epoch,
                         );
                         if !span_complete {
                             fulltext_complete = false;
@@ -4887,6 +4961,7 @@ impl TrajectDb {
                                 &mut fulltext,
                                 &mut vector,
                                 config.auto_sketch_embeddings,
+                                initial_span_clear_epoch,
                             );
                             if !span_complete {
                                 fulltext_complete = false;
@@ -5387,6 +5462,7 @@ impl TrajectDb {
                             &mut fulltext,
                             &mut vector,
                             config.auto_sketch_embeddings,
+                            initial_span_clear_epoch,
                         );
                         if !span_complete {
                             fulltext_complete = false;
@@ -5402,6 +5478,7 @@ impl TrajectDb {
                         &mut fulltext,
                         &mut vector,
                         config.auto_sketch_embeddings,
+                        initial_span_clear_epoch,
                     );
                     if !span_complete {
                         fulltext_complete = false;
@@ -5758,6 +5835,7 @@ impl TrajectDb {
             ephemeral_revoked_roles: HashSet::new(),
             ephemeral_policies: HashMap::new(),
             ephemeral_cli_roles_masked: false,
+            span_clear_epoch: span_clear_epoch.clone(),
             config,
                 wal,
                 merkle,
@@ -7612,8 +7690,27 @@ impl TrajectDb {
                     })
                     .or_insert((ridx, step));
             }
+            let prev_raft_hist = if canonical == "spans" && next_epoch.is_some() {
+                raft_step.map(|(sid, _, _)| (sid, guard.span_clear_raft_history.get(&sid).cloned()))
+            } else {
+                None
+            };
             if let Some(ep) = next_epoch {
                 guard.clear_epochs.insert(canonical.to_string(), ep);
+                if canonical == "spans"
+                    && let Some((sid, ridx, step)) = raft_step
+                {
+                    let entries = guard.span_clear_raft_history.entry(sid).or_default();
+                    if let Some(existing) = entries
+                        .iter_mut()
+                        .find(|(ci, cs, _, _)| *ci == ridx && *cs == step)
+                    {
+                        *existing = (ridx, step, prev_table_epoch, ep);
+                    } else {
+                        entries.push((ridx, step, prev_table_epoch, ep));
+                        entries.sort_by_key(|&(ci, cs, _, _)| (ci, cs));
+                    }
+                }
             }
             match persist_builtin_schema_extensions(&self.storage_root, &guard) {
                 Ok(bytes) => {
@@ -7631,6 +7728,16 @@ impl TrajectDb {
                         guard
                             .clear_epochs
                             .insert(canonical.to_string(), prev_table_epoch);
+                    }
+                    if let Some((sid, old_entries)) = prev_raft_hist {
+                        match old_entries {
+                            Some(v) => {
+                                guard.span_clear_raft_history.insert(sid, v);
+                            }
+                            None => {
+                                guard.span_clear_raft_history.remove(&sid);
+                            }
+                        }
                     }
                     if let Some(ext) = guard
                         .tables
@@ -7724,6 +7831,7 @@ impl TrajectDb {
                 }
             }
         }
+        next_state.span_clear_raft_history = parse_span_clear_raft_history(&parsed);
         let next_span_epoch = next_state.clear_epochs.get("spans").copied().unwrap_or(0);
         let persisted_bytes = {
             let mut guard = self
@@ -7739,6 +7847,43 @@ impl TrajectDb {
         self.sync_stateless_builtin_extensions_bytes(&persisted_bytes)?;
         self.bump_data_generation();
         Ok(())
+    }
+
+    /// Return the deterministic `spans` write epoch for the currently executing write or
+    /// Multi-Raft apply entry. Outside replicated apply this returns the live `span_clear_epoch`;
+    /// inside a Multi-Raft apply entry `(shard_id, raft_index, step)`, it resolves the exact
+    /// epoch active at that log position using the persisted `span_clear_raft_history` so
+    /// crash-replay of an entry before a later persisted `CLEAR COLUMN` never stamps the later
+    /// clear's epoch.
+    #[inline]
+    fn write_epoch_for_current_apply(&self) -> u64 {
+        let live = self.span_clear_epoch.load(Ordering::Acquire);
+        if live == 0 {
+            return 0;
+        }
+        let Some((sid, ridx, step)) = crate::cluster::multi_raft::peek_raft_apply_step() else {
+            return live;
+        };
+        let Ok(guard) = self.builtin_extensions.read() else {
+            return live;
+        };
+        let Some(history) = guard.span_clear_raft_history.get(&sid) else {
+            return live;
+        };
+        if let Some(&(_, _, _, next_ep)) = history
+            .iter()
+            .rev()
+            .find(|&&(ci, cs, _, _)| (ci, cs) < (ridx, step))
+        {
+            return next_ep;
+        }
+        if let Some(&(_, _, prev_ep, _)) = history
+            .iter()
+            .find(|&&(ci, cs, _, _)| (ci, cs) >= (ridx, step))
+        {
+            return prev_ep;
+        }
+        live
     }
 
     /// Export all logical databases as deterministic JSON for Multi-Raft snapshot replication.
@@ -11063,7 +11208,7 @@ impl TrajectDb {
                 crate::cluster::apply_level::LEVEL_SPANS_CLEAR_COLUMN_WRITE_EPOCH,
             )
         {
-            let clear_epoch = self.span_clear_epoch.load(Ordering::Acquire);
+            let clear_epoch = self.write_epoch_for_current_apply();
             for sp in &mut prepared_spans {
                 sp.stamp_write_epoch(clear_epoch);
             }
@@ -20565,6 +20710,7 @@ impl TrajectDb {
                                 fulltext,
                                 vector,
                                 auto_sketch,
+                                self.span_clear_epoch.load(Ordering::Acquire),
                             );
                             if !span_complete {
                                 *fulltext_complete = false;
@@ -27394,7 +27540,7 @@ impl TrajectDb {
                         crate::cluster::apply_level::LEVEL_SPANS_CLEAR_COLUMN_WRITE_EPOCH,
                     );
                 let clear_epoch = if stamp_epoch {
-                    self.span_clear_epoch.load(Ordering::Acquire)
+                    self.write_epoch_for_current_apply()
                 } else {
                     0
                 };
@@ -37916,6 +38062,12 @@ impl TrajectDb {
                 self.ingest_spans_lww_inner(spans, &write_policies, SpanWriteSource::Versioned)?;
             return Ok(live_ids);
         }
+        if !crate::cluster::apply_level::legacy_spans_clear_epoch_active() {
+            let clear_epoch = self.write_epoch_for_current_apply();
+            for sp in &mut spans {
+                sp.stamp_write_epoch(clear_epoch);
+            }
+        }
         let ids: Vec<(TraceId, SpanId)> = spans.iter().map(|s| (s.trace_id, s.span_id)).collect();
         self.branches.write_spans_to_branch(branch, tenant_id, spans)?;
         self.bump_data_generation();
@@ -40636,8 +40788,16 @@ fn index_span_into_secondary(
     fulltext: &mut FullTextIndex,
     vector: &mut HnswIndex,
     auto_sketch: bool,
+    span_clear_epoch: u64,
 ) -> bool {
-    index_span_with_handle(sp, &merkle.read_handle(), fulltext, vector, auto_sketch)
+    index_span_with_handle(
+        sp,
+        &merkle.read_handle(),
+        fulltext,
+        vector,
+        auto_sketch,
+        span_clear_epoch,
+    )
 }
 
 fn index_span_with_handle(
@@ -40646,6 +40806,7 @@ fn index_span_with_handle(
     fulltext: &mut FullTextIndex,
     vector: &mut HnswIndex,
     auto_sketch: bool,
+    span_clear_epoch: u64,
 ) -> bool {
     let need_ft = fulltext.doc_count() < MAX_INMEM_FULLTEXT_DOCS;
     let has_explicit_emb = sp.embedding.is_some();
@@ -40806,10 +40967,16 @@ fn index_span_with_handle(
     // attribute or FastCDC payload is skipped or truncated so BM25/MATCHES runs exact evaluation.
     let mut json_paths = Vec::new();
     if need_ft {
+        let skip_attr = |k: &str, v: &JsonValue| -> bool {
+            k == crate::model::span::ATTR_RLS_TENANT_SCOPE
+                || (span_clear_epoch > 0
+                    && k == crate::model::ids::ATTR_WRITE_EPOCH
+                    && v.as_u64().is_some_and(|e| e > 0 && e <= span_clear_epoch))
+        };
         let visible_attr_count = sp
             .attributes
-            .keys()
-            .filter(|k| k.as_str() != crate::model::span::ATTR_RLS_TENANT_SCOPE)
+            .iter()
+            .filter(|(k, v)| !skip_attr(k.as_str(), v))
             .count();
         if visible_attr_count > 64 {
             ft_complete = false;
@@ -40818,7 +40985,7 @@ fn index_span_with_handle(
         for (k, v) in sp
             .attributes
             .iter()
-            .filter(|(k, _)| k.as_str() != crate::model::span::ATTR_RLS_TENANT_SCOPE)
+            .filter(|(k, v)| !skip_attr(k.as_str(), v))
             .take(64)
         {
             if jp_bytes >= MAX_SECONDARY_TEXT_BYTES_PER_SPAN {
@@ -47786,6 +47953,126 @@ mod tests {
         assert_eq!(qr.rows[0][0].as_i64().unwrap(), 100);
 
         drop(db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_spans_clear_epoch_raft_crash_replay_determinism() {
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_clear_epoch_raft_replay_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+
+        // 1. Simulate `[Ingest @ idx 10, CLEAR @ idx 11]` where `CLEAR @ idx 11` persisted
+        //    `builtin_schema_extensions.json` with `epoch = 1` before a crash that lost idx 10
+        //    and the Raft applied watermark.
+        {
+            let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+            let mut ext = BuiltinColumnExtension::new("cc", CustomColType::Int64);
+            ext.default_value = Some(JsonValue::Int(7));
+            db.alter_builtin_add_column("spans", ext, false, None)
+                .unwrap();
+            crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 11, || {
+                let _lvl = crate::cluster::apply_level::ApplyLevelScope::enter(2);
+                db.alter_builtin_clear_column("spans", "cc", false, None)
+                    .unwrap();
+            });
+        }
+
+        // 2. Reopen DB (span_clear_epoch loads as 1 from builtin_schema_extensions.json).
+        let db2 = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        assert_eq!(db2.span_clear_epoch.load(Ordering::Acquire), 1);
+
+        let tid = TraceId::new_random();
+        let t0 = now_unix_nanos();
+        let mut sp_before = Span {
+            trace_id: tid,
+            span_id: SpanId::new_random(),
+            name: "before_clear".into(),
+            kind: SpanKind::Agent,
+            start_ns: t0,
+            end_ns: t0 + 1_000,
+            ..Default::default()
+        };
+        sp_before.attributes.insert("cc".into(), JsonValue::Int(101));
+        let before_sid = sp_before.span_id.to_hex();
+
+        let mut sp_after = Span {
+            trace_id: tid,
+            span_id: SpanId::new_random(),
+            name: "after_clear".into(),
+            kind: SpanKind::Agent,
+            start_ns: t0 + 2_000,
+            end_ns: t0 + 3_000,
+            ..Default::default()
+        };
+        sp_after.attributes.insert("cc".into(), JsonValue::Int(202));
+        let after_sid = sp_after.span_id.to_hex();
+
+        // Replay `IngestSpanBatch @ idx 10` (strictly before `CLEAR @ idx 11`): must stamp epoch 0!
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 10, || {
+            let _lvl = crate::cluster::apply_level::ApplyLevelScope::enter(2);
+            db2.ingest_spans_lww(vec![sp_before]).unwrap();
+        });
+        // Replay `CLEAR @ idx 11` (idempotent no-op via cleared_raft_steps).
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 11, || {
+            let _lvl = crate::cluster::apply_level::ApplyLevelScope::enter(2);
+            db2.alter_builtin_clear_column("spans", "cc", false, None)
+                .unwrap();
+        });
+        // Apply `IngestSpanBatch @ idx 12` (after `CLEAR @ idx 11`): must stamp epoch 1!
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 12, || {
+            let _lvl = crate::cluster::apply_level::ApplyLevelScope::enter(2);
+            db2.ingest_spans_lww(vec![sp_after]).unwrap();
+        });
+
+        let stored = db2.get_trace_spans_hydrated(&tid).unwrap();
+        let stored_before = stored
+            .iter()
+            .find(|s| s.span_id.to_hex() == before_sid)
+            .unwrap();
+        let stored_after = stored
+            .iter()
+            .find(|s| s.span_id.to_hex() == after_sid)
+            .unwrap();
+        assert_eq!(
+            stored_before.write_epoch(),
+            0,
+            "replayed span at Raft idx 10 before CLEAR @ idx 11 must be stamped with epoch 0"
+        );
+        assert_eq!(
+            stored_after.write_epoch(),
+            1,
+            "span at Raft idx 12 after CLEAR @ idx 11 must be stamped with epoch 1"
+        );
+
+        let before_val = db2
+            .query(&format!(
+                "SELECT cc FROM spans WHERE span_id = '{before_sid}'"
+            ))
+            .unwrap()
+            .rows[0][0]
+            .as_i64()
+            .unwrap();
+        let after_val = db2
+            .query(&format!(
+                "SELECT cc FROM spans WHERE span_id = '{after_sid}'"
+            ))
+            .unwrap()
+            .rows[0][0]
+            .as_i64()
+            .unwrap();
+        assert_eq!(
+            before_val, 7,
+            "replayed span at idx 10 must remain masked to DEFAULT 7 by CLEAR @ idx 11"
+        );
+        assert_eq!(
+            after_val, 202,
+            "span at idx 12 must retain value 202 after CLEAR @ idx 11"
+        );
+
+        drop(db2);
         let _ = fs::remove_dir_all(&dir);
     }
 }

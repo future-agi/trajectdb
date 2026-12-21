@@ -2251,3 +2251,108 @@ fn test_level1_parallel_workers_and_internal_json_preserve_write_epoch_attr() {
     );
     assert_eq!(l2_c0, 0);
 }
+
+#[test]
+fn test_spans_clear_column_restart_secondary_index_and_branch_writes() {
+    let dir = TempDirGuard::new("clear_col_restart_bm25_and_branch");
+    let db_path = dir.0.join("db");
+
+    // 1. Open single-node DB, ADD COLUMN cc DEFAULT 7, CLEAR COLUMN cc (epoch = 1),
+    //    ingest a span `'alpha'` whose visible fields contain no '1' token at all,
+    //    and write a span `'branch_span'` with cc = 42 to non-main branch `'dev_b'`.
+    let tid = TraceId::from_hex("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa").unwrap();
+    let alpha_sid = SpanId::from_hex("bbbbbbbbbbbbbbbb").unwrap();
+    let branch_sid = SpanId::from_hex("cccccccccccccccc").unwrap();
+    let t0 = now_unix_nanos().saturating_sub(5_000_000_000);
+    {
+        let db = TrajectDb::open(DbConfig::new(&db_path)).unwrap();
+        db.query("ALTER TABLE spans ADD COLUMN cc Int64 DEFAULT 7")
+            .unwrap();
+        db.query("ALTER TABLE spans CLEAR COLUMN cc").unwrap();
+
+        let mut alpha = Span {
+            trace_id: tid,
+            span_id: alpha_sid,
+            name: "alpha".into(),
+            kind: SpanKind::Agent,
+            start_ns: t0,
+            end_ns: t0 + 2_000,
+            step_index: 0,
+            output_text: "hello world".into(),
+            ..Default::default()
+        };
+        alpha
+            .attributes
+            .insert("tag".into(), JsonValue::String("beta".into()));
+        db.ingest_spans(vec![alpha]).unwrap();
+        db.flush().unwrap();
+
+        // Live ingest must not index stamped `__trajectdb_write_epoch = 1`.
+        assert_eq!(
+            db.search_fulltext("1", 10).unwrap().len(),
+            0,
+            "live search_fulltext('1') must not match stamped __trajectdb_write_epoch"
+        );
+        assert_eq!(
+            query_count(
+                &db,
+                "SELECT count() FROM spans WHERE name = 'alpha' AND MATCHES '1'"
+            ),
+            0,
+            "live MATCHES '1' must not match stamped __trajectdb_write_epoch"
+        );
+
+        // Non-main branch write after CLEAR COLUMN must stamp current epoch and stay visible.
+        db.create_branch("dev_b", Some("main"), "default", "clear epoch branch test")
+            .unwrap();
+        let mut br_sp = Span {
+            trace_id: tid,
+            span_id: branch_sid,
+            name: "branch_span".into(),
+            kind: SpanKind::Agent,
+            start_ns: t0 + 4_000,
+            end_ns: t0 + 6_000,
+            ..Default::default()
+        };
+        br_sp.attributes.insert("cc".into(), JsonValue::Int(42));
+        db.write_spans_to_branch("dev_b", "default", vec![br_sp])
+            .unwrap();
+
+        assert_eq!(
+            query_count(
+                &db,
+                "SELECT cc FROM spans BRANCH 'dev_b' WHERE name = 'branch_span'"
+            ),
+            42,
+            "non-main branch span written after CLEAR COLUMN must keep cc = 42 before restart"
+        );
+    }
+
+    // 2. Reopen/restart DB: secondary index rebuild (`index_span_with_handle`) must STILL skip
+    //    stamped `__trajectdb_write_epoch = 1`, and branch catalog reload must preserve the
+    //    stamped epoch on `'branch_span'`.
+    {
+        let db = TrajectDb::open(DbConfig::new(&db_path)).unwrap();
+        assert_eq!(
+            db.search_fulltext("1", 10).unwrap().len(),
+            0,
+            "post-restart search_fulltext('1') must not match stamped __trajectdb_write_epoch"
+        );
+        assert_eq!(
+            query_count(
+                &db,
+                "SELECT count() FROM spans WHERE name = 'alpha' AND MATCHES '1'"
+            ),
+            0,
+            "post-restart MATCHES '1' must not match stamped __trajectdb_write_epoch"
+        );
+        assert_eq!(
+            query_count(
+                &db,
+                "SELECT cc FROM spans BRANCH 'dev_b' WHERE name = 'branch_span'"
+            ),
+            42,
+            "non-main branch span written after CLEAR COLUMN must keep cc = 42 after restart"
+        );
+    }
+}

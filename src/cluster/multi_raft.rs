@@ -689,6 +689,29 @@ pub(crate) fn current_raft_apply_step() -> Option<(u32, u64, u32)> {
     })
 }
 
+/// Peek the current `(shard_id, raft_index, step_ordinal)` without mutating step counters.
+/// Inside a [`ScopedRaftApplyStatement`], reflects the active `(stmt_idx, action_idx)` slot even
+/// before `next_raft_apply_step()` is called; outside a statement scope (e.g. `IngestSpanBatch`),
+/// returns the current `CURRENT_RAFT_APPLY_STEP` (0 when no earlier step ran in this entry).
+pub(crate) fn peek_raft_apply_step() -> Option<(u32, u64, u32)> {
+    CURRENT_RAFT_APPLY_ENTRY.with(|c| {
+        c.get().map(|(shard_id, raft_index)| {
+            let step = if IN_RAFT_APPLY_STATEMENT.with(|f| f.get()) {
+                let stmt_idx = CURRENT_RAFT_APPLY_STMT_INDEX.with(|s| s.get()).max(1);
+                let action_idx = CURRENT_RAFT_APPLY_ACTION_INDEX
+                    .with(|a| a.get())
+                    .clamp(1, RAFT_APPLY_STATEMENT_STRIDE - 1);
+                stmt_idx
+                    .saturating_mul(RAFT_APPLY_STATEMENT_STRIDE)
+                    .saturating_add(action_idx)
+            } else {
+                CURRENT_RAFT_APPLY_STEP.with(|s| s.get())
+            };
+            (shard_id, raft_index, step)
+        })
+    })
+}
+
 struct ScopedRaftApplyEntry {
     prev_entry: Option<(u32, u64)>,
     prev_step: u32,

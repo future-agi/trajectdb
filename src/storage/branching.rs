@@ -435,7 +435,7 @@ fn eval_numeric_value(e: &EvalRecord) -> Option<f64> {
 }
 
 fn span_to_catalog_json(span: &SpanRecord) -> JsonValue {
-    let mut obj = match span.to_json() {
+    let mut obj = match span.to_internal_json() {
         JsonValue::Object(m) => m,
         _ => BTreeMap::new(),
     };
@@ -459,7 +459,7 @@ fn parse_opt_hash256(v: &JsonValue, key: &str) -> Result<Option<Hash256>> {
 }
 
 fn span_from_catalog_json(v: &JsonValue) -> Result<SpanRecord> {
-    let mut span = Span::from_json(v)?;
+    let mut span = Span::from_internal_json(v)?;
     span.context_dag_head = parse_opt_hash256(v, "context_dag_head")?;
     if let Some(depth) = v.get("context_depth").and_then(|x| x.as_u64()) {
         span.context_depth = depth as u32;

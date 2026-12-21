@@ -18,6 +18,7 @@ pub(super) struct Sources {
     dim: usize,
     profile: crate::codec::compress::CompressionProfile,
     collect_exclusions: bool,
+    span_clear_epoch: u64,
 }
 
 pub(super) struct Built {
@@ -59,6 +60,7 @@ impl Sources {
             dim: db.config.vector_dim,
             profile: db.config.compression_profile,
             collect_exclusions: db.indexes.read().is_ok_and(|idx| idx.ivf_vector.is_some()),
+            span_clear_epoch: db.span_clear_epoch.load(Ordering::Acquire),
         }
     }
 
@@ -108,6 +110,7 @@ impl Sources {
             &mut out.fulltext,
             &mut out.vector,
             self.auto_sketch,
+            self.span_clear_epoch,
         );
     }
 
