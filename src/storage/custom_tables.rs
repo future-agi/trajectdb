@@ -58194,7 +58194,7 @@ pub(crate) struct CtRlsScope<'a> {
 #[inline]
 fn redact_ct_budget_err(err: DbError) -> DbError {
     match err {
-        DbError::ResourceExhausted(_) => {
+        DbError::ResourceExhausted(ref msg) if msg.contains("max_query_memory_bytes") => {
             DbError::ResourceExhausted("query exceeded max_query_memory_bytes budget".into())
         }
         other => other,

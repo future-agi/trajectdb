@@ -1982,11 +1982,43 @@ pub(crate) fn rls_value_matches(value: &JsonValue, expected: &str) -> bool {
 #[inline]
 fn redact_rls_budget_err(err: DbError) -> DbError {
     match err {
-        DbError::ResourceExhausted(_) => {
+        DbError::ResourceExhausted(ref msg) if msg.contains("max_query_memory_bytes") => {
             DbError::ResourceExhausted("query exceeded max_query_memory_bytes budget".into())
         }
         other => other,
     }
+}
+
+fn has_ci_duplicate_cols(cols: &[String]) -> bool {
+    for (i, a) in cols.iter().enumerate() {
+        if cols[i + 1..].iter().any(|b| a.eq_ignore_ascii_case(b)) {
+            return true;
+        }
+    }
+    false
+}
+
+fn rename_single_row_with_column_aliases(
+    row: &RowMap,
+    old_cols: &[String],
+    aliases: &[String],
+) -> RowMap {
+    let mut src = row.clone();
+    let mut renamed = BTreeMap::new();
+    for (old_c, new_c) in old_cols.iter().zip(aliases.iter()) {
+        let val = src
+            .remove(old_c)
+            .or_else(|| {
+                let key = src
+                    .keys()
+                    .find(|k| k.eq_ignore_ascii_case(old_c))
+                    .cloned()?;
+                src.remove(&key)
+            })
+            .unwrap_or(JsonValue::Null);
+        renamed.insert(new_c.clone(), val);
+    }
+    renamed
 }
 
 /// Evaluate `policies` against a columnar `(cols, vals)` row with the same
@@ -2022,6 +2054,28 @@ fn slice_row_satisfies_rls(
     })
 }
 
+/// Evaluate `policies` against an aliased columnar `(cols, vals)` row matching
+/// `rename_rowmaps_with_column_aliases` + [`row_satisfies_rls`] exactly, including
+/// duplicate source column names where the first alias consumes the key and later
+/// duplicates resolve to `NULL`.
+fn aliased_slice_row_satisfies_rls(
+    cols: &[String],
+    aliases: &[String],
+    vals: &[JsonValue],
+    policies: &[RlsPolicy],
+    cols_have_ci_dups: bool,
+) -> bool {
+    if !cols_have_ci_dups {
+        return slice_row_satisfies_rls(aliases, vals, policies);
+    }
+    let mut row = BTreeMap::new();
+    for (c, v) in cols.iter().zip(vals.iter()) {
+        row.insert(c.clone(), v.clone());
+    }
+    let renamed = rename_single_row_with_column_aliases(&row, cols, aliases);
+    row_satisfies_rls(&renamed, policies)
+}
+
 /// Evaluate `policies` against a `RowMap` using post-alias column names
 /// (`aliases` paired 1:1 with `old_cols`), matching
 /// `rename_rowmaps_with_column_aliases` + [`row_satisfies_rls`] without
@@ -2031,7 +2085,12 @@ fn row_satisfies_rls_aliased(
     old_cols: &[String],
     aliases: &[String],
     policies: &[RlsPolicy],
+    cols_have_ci_dups: bool,
 ) -> bool {
+    if cols_have_ci_dups {
+        let renamed = rename_single_row_with_column_aliases(row, old_cols, aliases);
+        return row_satisfies_rls(&renamed, policies);
+    }
     let lookup_old = |old_c: &str| -> Option<&JsonValue> {
         row.get(old_c).or_else(|| {
             row.iter()
@@ -35299,11 +35358,9 @@ fn execute_select_leaf_inner(
                             cols.len()
                         )));
                     }
-                    let effective_rls_cols: &[String] = if !stmt.from_column_aliases.is_empty() {
-                        &stmt.from_column_aliases
-                    } else {
-                        &cols
-                    };
+                    let mv_cols_have_dups = !rls_policies.is_empty()
+                        && !stmt.from_column_aliases.is_empty()
+                        && has_ci_duplicate_cols(&cols);
                     let mut rows = Vec::with_capacity(if rls_policies.is_empty() {
                         mv.rows.len().min(4096)
                     } else {
@@ -35311,9 +35368,20 @@ fn execute_select_leaf_inner(
                     });
                     let mut pending_mv = 0usize;
                     for (i, vals) in mv.rows.into_iter().enumerate() {
-                        if !rls_policies.is_empty()
-                            && !slice_row_satisfies_rls(effective_rls_cols, &vals, &rls_policies)
-                        {
+                        let visible = if rls_policies.is_empty() {
+                            true
+                        } else if stmt.from_column_aliases.is_empty() {
+                            slice_row_satisfies_rls(&cols, &vals, &rls_policies)
+                        } else {
+                            aliased_slice_row_satisfies_rls(
+                                &cols,
+                                &stmt.from_column_aliases,
+                                &vals,
+                                &rls_policies,
+                                mv_cols_have_dups,
+                            )
+                        };
+                        if !visible {
                             if (i + 1).is_multiple_of(1024) {
                                 qctx.check()?;
                             }
@@ -35367,6 +35435,8 @@ fn execute_select_leaf_inner(
                             cols.len()
                         )));
                     }
+                    let ut_cols_have_dups =
+                        !stmt.from_column_aliases.is_empty() && has_ci_duplicate_cols(&cols);
                     let mut kept = Vec::new();
                     let mut pending_ut = 0usize;
                     for (i, r) in ut.rows.into_iter().enumerate() {
@@ -35378,6 +35448,7 @@ fn execute_select_leaf_inner(
                                 &cols,
                                 &stmt.from_column_aliases,
                                 &rls_policies,
+                                ut_cols_have_dups,
                             )
                         };
                         if !visible {
@@ -48273,11 +48344,11 @@ fn execute_projection_with_source_scratch(
             }
         }
         if proj_scratch.is_some() {
-            let mut rb = 24usize.saturating_add(
-                vals.iter()
-                    .map(crate::query::spill::estimate_json_bytes)
-                    .fold(0usize, usize::saturating_add),
-            );
+            let mut rb = vals
+                .iter()
+                .map(crate::query::spill::estimate_json_bytes)
+                .fold(0usize, usize::saturating_add)
+                .max(std::mem::size_of::<Vec<JsonValue>>());
             if !out.is_empty() {
                 rb = rb.saturating_add(crate::storage::custom_tables::estimate_custom_row_bytes(&out));
             }
@@ -108130,6 +108201,115 @@ mod tests {
 
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn redact_rls_budget_err_only_rewrites_memory_budget_errors() {
+        let budget_err = DbError::ResourceExhausted(
+            "query exceeded max_query_memory_bytes budget (98304 > 65536 bytes)".into(),
+        );
+        assert!(matches!(
+            redact_rls_budget_err(budget_err),
+            DbError::ResourceExhausted(ref m) if m == "query exceeded max_query_memory_bytes budget"
+        ));
+
+        let predecode_err = DbError::ResourceExhausted(
+            "query exceeded max_query_memory_bytes budget before decoding 5000 rows (100000 > 4096 bytes)"
+                .into(),
+        );
+        assert!(matches!(
+            redact_rls_budget_err(predecode_err),
+            DbError::ResourceExhausted(ref m) if m == "query exceeded max_query_memory_bytes budget"
+        ));
+
+        let fanin_err = DbError::ResourceExhausted(
+            "scatter-gather fan-in exceeded max_fanin_bytes (128 > 64)".into(),
+        );
+        assert!(matches!(
+            redact_rls_budget_err(fanin_err),
+            DbError::ResourceExhausted(ref m)
+                if m == "scatter-gather fan-in exceeded max_fanin_bytes (128 > 64)"
+        ));
+
+        let retry_err =
+            DbError::ResourceExhausted("payload visibility changed during scan; retry".into());
+        assert!(matches!(
+            redact_rls_budget_err(retry_err),
+            DbError::ResourceExhausted(ref m)
+                if m == "payload visibility changed during scan; retry"
+        ));
+
+        let invalid = DbError::InvalidArgument("bad syntax".into());
+        assert!(matches!(
+            redact_rls_budget_err(invalid),
+            DbError::InvalidArgument(ref m) if m == "bad syntax"
+        ));
+    }
+
+    #[test]
+    fn aliased_mv_rls_prefilter_matches_rename_on_duplicate_column_names() {
+        let pol = vec![RlsPolicy {
+            policy_name: "p_tenant".into(),
+            table_name: "dup_mv".into(),
+            role_name: "reader".into(),
+            filter_column: "tenant".into(),
+            filter_value: "acme".into(),
+            created_ns: 0,
+        }];
+        let cols = vec!["dup".to_string(), "dup".to_string()];
+        assert!(has_ci_duplicate_cols(&cols));
+
+        // Case 1: second duplicate column aliased to RLS column -> rename removes "dup" on the
+        // first alias and assigns NULL to the second alias, so the row must NOT match.
+        let aliases_second = vec!["first_alias".to_string(), "tenant".to_string()];
+        let vals_both_acme = vec![
+            JsonValue::String("acme".into()),
+            JsonValue::String("acme".into()),
+        ];
+        let mut dev_cols = cols.clone();
+        let mut dev_row = BTreeMap::new();
+        for (c, v) in cols.iter().zip(vals_both_acme.iter()) {
+            dev_row.insert(c.clone(), v.clone());
+        }
+        let mut dev_rows = vec![dev_row.clone()];
+        rename_rowmaps_with_column_aliases(&mut dev_cols, &mut dev_rows, &aliases_second, "mv")
+            .unwrap();
+        let dev_visible = row_satisfies_rls(&dev_rows[0], &pol);
+        assert!(!dev_visible);
+        assert_eq!(
+            aliased_slice_row_satisfies_rls(&cols, &aliases_second, &vals_both_acme, &pol, true),
+            dev_visible
+        );
+        assert_eq!(
+            row_satisfies_rls_aliased(&dev_row, &cols, &aliases_second, &pol, true),
+            dev_visible
+        );
+
+        // Case 2: first duplicate column aliased to RLS column -> last-wins BTreeMap stores
+        // "acme" under "dup", first alias consumes it, so the row MUST match.
+        let aliases_first = vec!["tenant".to_string(), "second_alias".to_string()];
+        let vals_last_acme = vec![
+            JsonValue::String("globex".into()),
+            JsonValue::String("acme".into()),
+        ];
+        let mut dev_cols2 = cols.clone();
+        let mut dev_row2 = BTreeMap::new();
+        for (c, v) in cols.iter().zip(vals_last_acme.iter()) {
+            dev_row2.insert(c.clone(), v.clone());
+        }
+        let mut dev_rows2 = vec![dev_row2.clone()];
+        rename_rowmaps_with_column_aliases(&mut dev_cols2, &mut dev_rows2, &aliases_first, "mv")
+            .unwrap();
+        let dev_visible2 = row_satisfies_rls(&dev_rows2[0], &pol);
+        assert!(dev_visible2);
+        assert_eq!(
+            aliased_slice_row_satisfies_rls(&cols, &aliases_first, &vals_last_acme, &pol, true),
+            dev_visible2
+        );
+        assert_eq!(
+            row_satisfies_rls_aliased(&dev_row2, &cols, &aliases_first, &pol, true),
+            dev_visible2
+        );
     }
 }
 #[cfg(test)]
