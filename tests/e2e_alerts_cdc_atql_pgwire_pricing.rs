@@ -1132,7 +1132,19 @@ fn test_atql_diff_kv_cache_loops_and_merkle_budget_errors() {
     let base_diff = db
         .query(&format!("DIFF TRAJECTORIES '{pass_tid}' VS '{fail_tid}'"))
         .unwrap();
-    assert_eq!(base_diff.rows.len(), 1);
+    assert_eq!(
+        base_diff.columns,
+        vec!["op", "step_a", "step_b", "label_a", "label_b", "detail"]
+    );
+    assert!(
+        base_diff.rows.len() >= 11,
+        "expected LCS step-by-step rows for 11-span traces, got {}",
+        base_diff.rows.len()
+    );
+    let base_merkle_diff = db
+        .query(&format!("DIFF TRAJECTORY '{pass_tid}' AND '{fail_tid}'"))
+        .unwrap();
+    assert_eq!(base_merkle_diff.rows.len(), 1);
     let base_merkle = db
         .query(&format!(
             "SELECT MERKLE_LCA('{pass_tid}', '{fail_tid}') AS lca, DIVERGENCE_POINT('{pass_tid}', '{fail_tid}') AS dp, MERKLE_PREFIX_SHARE('{pass_tid}', '{fail_tid}') AS ps"
@@ -1178,11 +1190,16 @@ fn test_atql_diff_kv_cache_loops_and_merkle_budget_errors() {
     }
     db.flush().unwrap();
 
-    // All 4 queries MUST still succeed with identical results under the 2 MiB budget!
+    // All queries MUST still succeed with identical results under the 2 MiB budget!
     let after_diff = db
         .query(&format!("DIFF TRAJECTORIES '{pass_tid}' VS '{fail_tid}'"))
         .expect("DIFF TRAJECTORIES must use trace-indexed lookups, not full scan");
     assert_eq!(after_diff.rows, base_diff.rows);
+
+    let after_merkle_diff = db
+        .query(&format!("DIFF TRAJECTORY '{pass_tid}' AND '{fail_tid}'"))
+        .expect("DIFF TRAJECTORY must use trace-indexed lookups, not full scan");
+    assert_eq!(after_merkle_diff.rows, base_merkle_diff.rows);
 
     let after_merkle = db
         .query(&format!(

@@ -13356,6 +13356,10 @@ impl CustomTableStore {
             .ok().flatten()
     }
 
+    pub(crate) fn sql_table_name_checked(&self, table: &str) -> Result<Option<String>> {
+        self.with_sql_schema(table, |schema| schema.map(|s| s.name.clone()))
+    }
+
     /// Legacy tables and built-ins have no catalog database and live in `default`.
     /// Never fall through to one of them on a custom-table namespace mismatch.
     pub(crate) fn check_table_database(&self, table: &str, database: &str) -> Result<()> {

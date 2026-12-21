@@ -1670,21 +1670,24 @@ fn attribute_catalog_bounded_lww_and_post_compaction_fast_path() {
 
 #[test]
 fn diff_trajectories_lcs_enforces_query_bounds() {
+    // Part 1 (non-vacuous vs base): 2 x 350 spans with empty output_text charge only
+    // 700 * 512 B = 358,400 B (~350 KiB) during span loading, which fits under a 512 KiB budget
+    // (so base Merkle DIFF TRAJECTORIES succeeds). At HEAD, LCS DP allocates a 351 x 351 table
+    // (~962 KiB) in eval::diff::diff_trajectories_with_ctx and must fail with ResourceExhausted.
     let dir = TempDir::new("diff_lcs_bounds");
     let mut cfg = DbConfig::new(&dir.0);
-    cfg.max_query_memory_bytes = 64 * 1024;
+    cfg.max_query_memory_bytes = 512 * 1024;
     let db = TrajectDb::open(cfg).unwrap();
     let now = 1_750_000_000_000_000_000u64;
     let tid_a = TraceId::new_random();
     let tid_b = TraceId::new_random();
-    let mut spans = Vec::with_capacity(500);
+    let mut spans = Vec::with_capacity(700);
     for (tid, tag) in [(tid_a, "a"), (tid_b, "b")] {
-        for i in 0..250u64 {
+        for i in 0..350u64 {
             spans.push(Span {
                 trace_id: tid,
                 span_id: SpanId::new_random(),
                 name: format!("step-{tag}-{i}"),
-                output_text: "x".repeat(256),
                 start_ns: now + i * 1_000,
                 end_ns: now + i * 1_000 + 50,
                 ..Span::default()
@@ -1692,19 +1695,66 @@ fn diff_trajectories_lcs_enforces_query_bounds() {
         }
     }
     db.ingest_spans(spans).unwrap();
-    let sql = format!("DIFF TRAJECTORIES '{}' VS '{}'", tid_a.to_hex(), tid_b.to_hex());
+    let sql = format!(
+        "DIFF TRAJECTORIES '{}' VS '{}'",
+        tid_a.to_hex(),
+        tid_b.to_hex()
+    );
     let err = db
         .query(&sql)
-        .expect_err("DIFF TRAJECTORIES must enforce max_query_memory_bytes");
+        .expect_err("LCS DP matrix reservation must fail under 512 KiB budget");
     assert!(
         matches!(err, DbError::ResourceExhausted(_)),
-        "expected ResourceExhausted, got {err:?}"
+        "expected ResourceExhausted from LCS DP budget, got {err:?}"
+    );
+
+    // Part 2: Linear-memory LCS path (m * n = 250,000 > 200,000) honors cooperative cancellation.
+    let spans_a: Vec<Span> = (0..500u64)
+        .map(|i| Span {
+            trace_id: tid_a,
+            span_id: SpanId::new_random(),
+            name: format!("sa-{i}"),
+            start_ns: now + i * 1_000,
+            end_ns: now + i * 1_000 + 50,
+            ..Span::default()
+        })
+        .collect();
+    let spans_b: Vec<Span> = (0..500u64)
+        .map(|i| Span {
+            trace_id: tid_b,
+            span_id: SpanId::new_random(),
+            name: format!("sb-{i}"),
+            start_ns: now + i * 1_000,
+            end_ns: now + i * 1_000 + 50,
+            ..Span::default()
+        })
+        .collect();
+    let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let cancelled_ctx =
+        trajectdb::query::executor::QueryExecutionContext::new(None, 0, Some(cancel));
+    let cerr = trajectdb::eval::diff::diff_trajectories_with_ctx(
+        tid_a,
+        spans_a,
+        tid_b,
+        spans_b,
+        Some(&cancelled_ctx),
+    )
+    .expect_err("linear-memory LCS must honor cancellation");
+    assert!(
+        matches!(cerr, DbError::QueryCancelled(_)),
+        "expected QueryCancelled, got {cerr:?}"
     );
 }
 
 #[test]
 fn dictionary_file_source_allowlist_flag_and_security_gates() {
     let bin = env!("CARGO_BIN_EXE_trajectdb");
+    let sql_escape_path = |p: &std::path::Path| -> String {
+        p.display()
+            .to_string()
+            .replace('\\', "\\\\")
+            .replace('\'', "''")
+    };
 
     // AC1: `trajectdb serve --help` documents `--dictionary-allowed-file-dirs`.
     let help = std::process::Command::new(bin)
@@ -1755,7 +1805,11 @@ fn dictionary_file_source_allowlist_flag_and_security_gates() {
     };
 
     let keys_file = dir.0.join("keys.txt");
-    std::fs::write(&keys_file, "admin:adm_key_594\nwriter:wrt_key_594\n").unwrap();
+    std::fs::write(
+        &keys_file,
+        "admin:adm_key_dict_file\nwriter:wrt_key_dict_file\n",
+    )
+    .unwrap();
 
     // Reserve an ephemeral port.
     let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1787,7 +1841,7 @@ fn dictionary_file_source_allowlist_flag_and_security_gates() {
             let _ = self.0.wait();
         }
     }
-    let _guard = KillChild(child);
+    let srv_guard = KillChild(child);
 
     // Wait for /healthz.
     let deadline = Instant::now() + Duration::from_secs(15);
@@ -1833,17 +1887,17 @@ fn dictionary_file_source_allowlist_flag_and_security_gates() {
     };
 
     // Grant non-admin writer role SQL write access so the denial specifically tests FILE admin gate.
-    let _ = authed_sql("adm_key_594", "CREATE ROLE writer");
-    let _ = authed_sql("adm_key_594", "GRANT ALL ON * TO writer");
+    let _ = authed_sql("adm_key_dict_file", "CREATE ROLE writer");
+    let _ = authed_sql("adm_key_dict_file", "GRANT ALL ON * TO writer");
 
     // AC2: Admin CREATE DICTIONARY ... SOURCE(FILE(...)) succeeds with 200 and dictGetFloat64 returns 1.5.
     let create_ok = format!(
         "CREATE DICTIONARY df (k String, v Float64 DEFAULT -1) PRIMARY KEY k SOURCE(FILE(PATH '{}' FORMAT 'JSONEachRow')) LAYOUT(HASHED()) LIFETIME(MIN 1 MAX 2)",
-        good_file.display()
+        sql_escape_path(&good_file)
     );
-    let (st, body) = authed_sql("adm_key_594", &create_ok);
+    let (st, body) = authed_sql("adm_key_dict_file", &create_ok);
     assert_eq!(st, 200, "admin FILE dictionary create failed: {body}");
-    let (st_get, body_get) = authed_sql("adm_key_594", "SELECT dictGetFloat64('df','v','k1')");
+    let (st_get, body_get) = authed_sql("adm_key_dict_file", "SELECT dictGetFloat64('df','v','k1')");
     assert_eq!(st_get, 200, "dictGetFloat64 failed: {body_get}");
     assert!(
         body_get.contains("1.5"),
@@ -1853,17 +1907,17 @@ fn dictionary_file_source_allowlist_flag_and_security_gates() {
     // AC3a: Non-admin gets 403.
     let create_non_admin = format!(
         "CREATE DICTIONARY df_nonadmin (k String, v Float64 DEFAULT -1) PRIMARY KEY k SOURCE(FILE(PATH '{}' FORMAT 'JSONEachRow')) LAYOUT(HASHED()) LIFETIME(0)",
-        good_file.display()
+        sql_escape_path(&good_file)
     );
-    let (st_na, body_na) = authed_sql("wrt_key_594", &create_non_admin);
+    let (st_na, body_na) = authed_sql("wrt_key_dict_file", &create_non_admin);
     assert_eq!(st_na, 403, "non-admin FILE dictionary must return 403: {body_na}");
 
     // AC3b: Path outside allowed_file_dirs refused with 403.
     let create_out = format!(
         "CREATE DICTIONARY df_out (k String, v Float64 DEFAULT -1) PRIMARY KEY k SOURCE(FILE(PATH '{}' FORMAT 'JSONEachRow')) LAYOUT(HASHED()) LIFETIME(0)",
-        outside_file.display()
+        sql_escape_path(&outside_file)
     );
-    let (st_out, body_out) = authed_sql("adm_key_594", &create_out);
+    let (st_out, body_out) = authed_sql("adm_key_dict_file", &create_out);
     assert_eq!(st_out, 403, "outside-allowlist FILE dictionary must return 403: {body_out}");
 
     // AC3c: FIFO refused with 403.
@@ -1871,21 +1925,33 @@ fn dictionary_file_source_allowlist_flag_and_security_gates() {
     {
         let create_fifo = format!(
             "CREATE DICTIONARY df_fifo (k String, v Float64 DEFAULT -1) PRIMARY KEY k SOURCE(FILE(PATH '{}' FORMAT 'JSONEachRow')) LAYOUT(HASHED()) LIFETIME(0)",
-            fifo_path.display()
+            sql_escape_path(&fifo_path)
         );
-        let (st_fifo, body_fifo) = authed_sql("adm_key_594", &create_fifo);
+        let (st_fifo, body_fifo) = authed_sql("adm_key_dict_file", &create_fifo);
         assert_eq!(st_fifo, 403, "FIFO FILE dictionary must return 403: {body_fifo}");
     }
 
     // AC3d: File > 32 MiB refused.
     let create_huge = format!(
         "CREATE DICTIONARY df_huge (k String, v Float64 DEFAULT -1) PRIMARY KEY k SOURCE(FILE(PATH '{}' FORMAT 'JSONEachRow')) LAYOUT(HASHED()) LIFETIME(0)",
-        huge_file.display()
+        sql_escape_path(&huge_file)
     );
-    let (st_huge, body_huge) = authed_sql("adm_key_594", &create_huge);
+    let (st_huge, body_huge) = authed_sql("adm_key_dict_file", &create_huge);
     assert!(
         st_huge == 413 || st_huge == 400 || st_huge == 403,
         "oversized (>32 MiB) FILE dictionary must be refused, got {st_huge}: {body_huge}"
+    );
+
+    // Stop server and reopen data_dir WITHOUT --dictionary-allowed-file-dirs:
+    // unsetting the flag disables FILE dictionary reloads too (fails closed).
+    drop(srv_guard);
+    let reopened = TrajectDb::open(DbConfig::new(&data_dir)).unwrap();
+    let reload_err = reopened
+        .query("RELOAD DICTIONARY df")
+        .expect_err("RELOAD DICTIONARY on FILE source must fail closed when allowlist is unset");
+    assert!(
+        matches!(reload_err, DbError::PermissionDenied(_)),
+        "expected PermissionDenied on unset allowlist reload, got {reload_err:?}"
     );
 }
 

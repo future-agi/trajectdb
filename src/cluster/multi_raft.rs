@@ -10733,6 +10733,14 @@ impl ShardRaftGroup {
                     return Err(DbError::NotFound(format!("database '{clean}' not found")));
                 }
             }
+            Statement::CreateDictionary {
+                source: crate::query::ast::ClickHouseDictSourceSpec::JsonFile(_),
+                ..
+            } => {
+                return Err(DbError::InvalidArgument(
+                    "FILE dictionary source is not supported in replicated Multi-Raft mode; use INLINE or a replicated table source".into(),
+                ));
+            }
             Statement::DropDictionary {
                 name,
                 if_exists: false,
@@ -10746,22 +10754,33 @@ impl ShardRaftGroup {
                 }
             }
             Statement::ReloadDictionary { name } => {
-                if self.leader_ready_for_catalog_check()?
-                    && self.apply_level()
-                        >= crate::cluster::apply_level::LEVEL_DICT_MISSING_SOURCE_RELOAD
-                {
+                if self.leader_ready_for_catalog_check()? {
                     let dicts = self.db.dictionaries();
-                    if let Some(def) = dicts.get_dictionary(name)?
-                        && let crate::storage::dictionaries::DictionarySource::Table(ref tbl) =
-                            def.source
-                        && self.db.custom_tables().sql_table_name(tbl).is_none()
-                    {
-                        self.db
-                            .custom_tables()
-                            .ensure_not_unavailable(tbl, "RELOAD DICTIONARY")?;
-                        return Err(DbError::NotFound(format!(
-                            "source table '{tbl}' for dictionary '{name}' does not exist"
-                        )));
+                    if let Some(def) = dicts.get_dictionary(name)? {
+                        match def.source {
+                            crate::storage::dictionaries::DictionarySource::JsonFile(_) => {
+                                return Err(DbError::InvalidArgument(
+                                    "FILE dictionary source is not supported in replicated Multi-Raft mode; use INLINE or a replicated table source".into(),
+                                ));
+                            }
+                            crate::storage::dictionaries::DictionarySource::Table(ref tbl)
+                                if self.apply_level()
+                                    >= crate::cluster::apply_level::LEVEL_DICT_MISSING_SOURCE_RELOAD
+                                    && self
+                                        .db
+                                        .custom_tables()
+                                        .sql_table_name_checked(tbl)?
+                                        .is_none() =>
+                            {
+                                self.db
+                                    .custom_tables()
+                                    .ensure_not_unavailable(tbl, "RELOAD DICTIONARY")?;
+                                return Err(DbError::NotFound(format!(
+                                    "source table '{tbl}' for dictionary '{name}' does not exist"
+                                )));
+                            }
+                            _ => {}
+                        }
                     }
                 }
             }

@@ -4089,6 +4089,7 @@ impl TrajectDb {
             &storage_root,
             key_ring.clone(),
         )?);
+        dictionaries.set_require_file_allowlist(true);
         if !config.dictionary_allowed_file_dirs.is_empty() {
             dictionaries.set_allowed_file_dirs(config.dictionary_allowed_file_dirs.clone())?;
         }
@@ -22725,6 +22726,17 @@ impl TrajectDb {
         target_step: u32,
         qctx: &QueryExecutionContext,
     ) -> Result<ReplayPlan> {
+        // Replicated Multi-Raft apply (`ApplyLocalHttpWrite` for `REPLAY`) must not diverge
+        // across replicas based on each node's local `max_query_ms` / `max_query_memory_bytes`.
+        let replicated_apply = in_replicated_apply()
+            || crate::cluster::multi_raft::current_raft_apply_entry().is_some();
+        let unbounded_qctx;
+        let qctx = if replicated_apply {
+            unbounded_qctx = QueryExecutionContext::default();
+            &unbounded_qctx
+        } else {
+            qctx
+        };
         qctx.check()?;
         let remote = self
             .stateless_s3()

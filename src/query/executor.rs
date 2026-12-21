@@ -10755,7 +10755,14 @@ pub(crate) fn execute_statement_inner(
                     db.dictionaries().reload_dictionary(&name)?
                 }
                 DictionarySource::Table(tbl) => {
-                    if let Some(target_tbl) = resolve_custom_table_name(db, tbl) {
+                    let legacy_reload =
+                        crate::cluster::apply_level::legacy_dict_missing_source_reload_active();
+                    let resolved = if legacy_reload {
+                        resolve_custom_table_name(db, tbl)
+                    } else {
+                        db.custom_tables().sql_table_name_checked(tbl)?
+                    };
+                    if let Some(target_tbl) = resolved {
                         let rls = check_table_and_rls(db, active_role, &target_tbl, false)?;
                         let rls_pairs: Vec<(String, String)> = rls
                             .iter()
@@ -10771,19 +10778,18 @@ pub(crate) fn execute_statement_inner(
                             &rls_pairs,
                             caller.is_admin && rls_pairs.is_empty(),
                         )?
-                    } else if crate::cluster::apply_level::legacy_dict_missing_source_reload_active()
-                    {
+                    } else if legacy_reload {
                         db.dictionaries().reload_dictionary(&name)?
                     } else {
-                        ensure_custom_table_available_for_sql(db, tbl, "RELOAD DICTIONARY")?;
-                        let msg =
-                            format!("source table '{tbl}' for dictionary '{name}' does not exist");
-                        if crate::engine::in_replicated_apply()
-                            || crate::cluster::multi_raft::current_raft_apply_entry().is_some()
-                        {
-                            return Err(DbError::InvalidArgument(msg));
-                        }
-                        return Err(DbError::NotFound(msg));
+                        // Check unavailable/corrupt-catalog holds unconditionally (including inside
+                        // replicated apply) so a follower with a node-local corrupt catalog halts
+                        // with Corruption, and return NotFound so a follower missing the table
+                        // locally halts rather than advancing past a committed reload.
+                        db.custom_tables()
+                            .ensure_not_unavailable(tbl, "RELOAD DICTIONARY")?;
+                        return Err(DbError::NotFound(format!(
+                            "source table '{tbl}' for dictionary '{name}' does not exist"
+                        )));
                     }
                 }
                 _ => db.dictionaries().reload_dictionary(&name)?,

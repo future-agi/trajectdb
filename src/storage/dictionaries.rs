@@ -1044,6 +1044,9 @@ pub struct DictionaryStore {
     key_ring: RwLock<Option<KeyRing>>,
     /// When `true`, rejects all mutating dictionary operations (stateless read-only replica guard).
     read_only: AtomicBool,
+    /// When `true` (always enabled on `TrajectDb` / server instances), `FILE` dictionary reloads
+    /// and `LIFETIME` auto-refreshes fail closed whenever `allowed_file_dirs` is empty.
+    require_file_allowlist: AtomicBool,
 }
 
 impl DictionaryStore {
@@ -1097,7 +1100,15 @@ impl DictionaryStore {
             dicts: RwLock::new(dicts),
             key_ring: RwLock::new(key_ring),
             read_only: AtomicBool::new(false),
+            require_file_allowlist: AtomicBool::new(false),
         })
+    }
+
+    /// Require a non-empty `allowed_file_dirs` allowlist for all `FILE` dictionary reloads and
+    /// `LIFETIME` auto-refreshes (enabled on all `TrajectDb` / server instances so removing
+    /// `--dictionary-allowed-file-dirs` disables `FILE` sources completely).
+    pub fn set_require_file_allowlist(&self, required: bool) {
+        self.require_file_allowlist.store(required, Ordering::Release);
     }
 
     /// Enable or disable read-only replica mode on this dictionary store.
@@ -1243,6 +1254,13 @@ impl DictionaryStore {
                     "FILE dictionary source requires admin privileges".into(),
                 ));
             }
+            if crate::engine::in_replicated_apply()
+                || crate::cluster::multi_raft::current_raft_apply_entry().is_some()
+            {
+                return Err(DbError::PermissionDenied(
+                    "FILE dictionary source rejected: no allowed_file_dirs configured".into(),
+                ));
+            }
             let allowed = self.allowed_file_dirs()?;
             if allowed.is_empty() {
                 return Err(DbError::PermissionDenied(
@@ -1386,7 +1404,15 @@ impl DictionaryStore {
 
     /// Auto-refresh a `JsonFile` dictionary outside locks if its `LIFETIME` TTL expired.
     fn maybe_auto_refresh_file(&self, dict_name: &str) {
-        if self.is_read_only() {
+        if self.is_read_only()
+            || crate::engine::in_replicated_apply()
+            || crate::cluster::multi_raft::current_raft_apply_entry().is_some()
+        {
+            return;
+        }
+        if self.require_file_allowlist.load(Ordering::Acquire)
+            && self.allowed_file_dirs().map_or(true, |a| a.is_empty())
+        {
             return;
         }
         let needs_refresh = {
@@ -1583,8 +1609,22 @@ impl DictionaryStore {
         };
 
         if let DictionarySource::JsonFile(ref path) = def_snapshot.source {
+            if crate::engine::in_replicated_apply()
+                || crate::cluster::multi_raft::current_raft_apply_entry().is_some()
+            {
+                return Err(DbError::PermissionDenied(
+                    "FILE dictionary source rejected: no allowed_file_dirs configured".into(),
+                ));
+            }
             let allowed = self.allowed_file_dirs()?;
-            let canon = validate_dict_file_path(path, &allowed, !allowed.is_empty())?;
+            let require_allowlist = self.require_file_allowlist.load(Ordering::Acquire);
+            if require_allowlist && allowed.is_empty() {
+                return Err(DbError::PermissionDenied(
+                    "FILE dictionary source rejected: no allowed_file_dirs configured".into(),
+                ));
+            }
+            let canon =
+                validate_dict_file_path(path, &allowed, require_allowlist || !allowed.is_empty())?;
             let mut fresh = LoadedDictionary::new(def_snapshot);
             load_json_file_bounded(&canon, &mut fresh)?;
             let now = now_unix_nanos();
