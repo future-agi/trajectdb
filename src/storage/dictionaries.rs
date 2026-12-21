@@ -2442,6 +2442,35 @@ impl DictionaryStore {
             rls_filters,
             is_admin,
             true,
+            false,
+        )
+    }
+
+    /// Explicit SQL `RELOAD DICTIONARY` for a `Table`-backed dictionary.
+    ///
+    /// When `stamp_legacy_refresh_scope` is `true` and the definition predates refresh-scope
+    /// tracking (`!def.can_auto_refresh_table()`), persists the caller's verified refresh scope so
+    /// subsequent `SYSTEM RELOAD DICTIONARIES` and `LIFETIME` auto-refreshes honor that scope.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn reload_dictionary_from_table_with_rls_stamping(
+        &self,
+        dict_name: &str,
+        custom_tables: &CustomTableStore,
+        caller_role: Option<&str>,
+        tenant_filter: Option<&str>,
+        rls_filters: &[(String, String)],
+        is_admin: bool,
+        stamp_legacy_refresh_scope: bool,
+    ) -> Result<usize> {
+        self.reload_dictionary_from_table_with_rls_inner(
+            dict_name,
+            custom_tables,
+            caller_role,
+            tenant_filter,
+            rls_filters,
+            is_admin,
+            true,
+            stamp_legacy_refresh_scope,
         )
     }
 
@@ -2466,6 +2495,7 @@ impl DictionaryStore {
             rls_filters,
             is_admin,
             false,
+            false,
         )
     }
 
@@ -2479,6 +2509,7 @@ impl DictionaryStore {
         rls_filters: &[(String, String)],
         is_admin: bool,
         retry_on_data_conflict: bool,
+        stamp_legacy_refresh_scope: bool,
     ) -> Result<usize> {
         const MAX_RELOAD_CAS_RETRIES: usize = 8;
         self.ensure_writable()?;
@@ -2532,6 +2563,14 @@ impl DictionaryStore {
                 rls_filters,
                 is_admin,
             )?;
+            if stamp_legacy_refresh_scope && !fresh.def.can_auto_refresh_table() {
+                fresh.def = fresh.def.with_refresh_scope(
+                    caller_role.map(str::to_string),
+                    tenant_filter.map(str::to_string),
+                    rls_filters.to_vec(),
+                    is_admin && rls_filters.is_empty(),
+                );
+            }
 
             self.run_reload_before_install_hook(dict_name);
 
@@ -4320,6 +4359,356 @@ mod dictionary_semantics_tests {
             db.query_as_role("DESCRIBE TABLE traces", Some("r2")).unwrap().rows,
             baseline_traces
         );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn legacy_admin_dict_without_rls_reloads_and_explicit_reload_stamps_rls_scope() {
+        // Part A: legacy v1.12.0 admin/embedded table dictionary with no admin RLS policies on the
+        // source table (even when a non-admin role has RLS on that table) is reloaded by bulk
+        // SYSTEM RELOAD DICTIONARIES on both the direct path and level-2 apply.
+        let dir_plain = temp_dir("legacy_plain_sys_reload");
+        {
+            let db = TrajectDb::open(DbConfig::new(&dir_plain)).unwrap();
+            db.create_role(role("non_admin_reader", false, false, false))
+                .unwrap();
+            db.create_policy(policy(
+                "p_non_admin",
+                "src_plain",
+                "non_admin_reader",
+                "region",
+                "us",
+            ))
+            .unwrap();
+            db.query_as_role(
+                "CREATE TABLE src_plain (id String, v String, region String) ENGINE = MergeTree() ORDER BY id",
+                None,
+            )
+            .unwrap();
+            db.query_as_role(
+                "INSERT INTO src_plain VALUES ('k1', 'v1', 'us'), ('k2', 'v2', 'eu')",
+                None,
+            )
+            .unwrap();
+        }
+        let legacy_plain_json = r#"{"version":1,"def":{"name":"d_legacy_plain","layout":"HASHED","primary_keys":["id"],"attributes":[{"name":"v","type":"String","default":""}],"source":{"kind":"Table","table":"src_plain"},"lifetime_secs":0,"created_ns":1,"last_reloaded_ns":1,"last_loaded_epoch_secs":1},"rows":[{"id":"k1","v":"v1"}]}"#;
+        fs::create_dir_all(dir_plain.join("dictionaries")).unwrap();
+        fs::write(
+            dir_plain.join("dictionaries").join("d_legacy_plain.json"),
+            legacy_plain_json,
+        )
+        .unwrap();
+        {
+            let db = TrajectDb::open(DbConfig::new(&dir_plain)).unwrap();
+            assert_eq!(
+                db.query_as_role("SELECT dictHas('d_legacy_plain', 'k2')", None)
+                    .unwrap()
+                    .rows,
+                vec![vec![JsonValue::Int(0)]]
+            );
+            db.query_as_role("SYSTEM RELOAD DICTIONARIES", None)
+                .unwrap();
+            assert_eq!(
+                db.query_as_role("SELECT dictGet('d_legacy_plain', 'v', 'k2')", None)
+                    .unwrap()
+                    .rows,
+                vec![vec![JsonValue::String("v2".into())]]
+            );
+
+            db.query_as_role(
+                "INSERT INTO src_plain VALUES ('k3', 'v3', 'apac')",
+                None,
+            )
+            .unwrap();
+            with_raft_apply_entry_for_test(0, 21, || {
+                let _l2 = ApplyLevelScope::enter(LEVEL_DICTIONARY_LOOKUP_ERRORS);
+                db.query_as_role("SYSTEM RELOAD DICTIONARIES", None)
+                    .unwrap();
+            });
+            assert_eq!(
+                db.query_as_role("SELECT dictGet('d_legacy_plain', 'v', 'k3')", None)
+                    .unwrap()
+                    .rows,
+                vec![vec![JsonValue::String("v3".into())]]
+            );
+        }
+        let _ = fs::remove_dir_all(dir_plain);
+
+        // Part B: legacy v1.12.0 admin dictionary on a table with an admin RLS policy is NOT
+        // widened by SYSTEM RELOAD DICTIONARIES, keeps level-1 RELOAD non-stamping parity, and
+        // becomes safely reloadable by SYSTEM RELOAD and LIFETIME auto-refresh once explicit
+        // RELOAD DICTIONARY stamps the creator's verified RLS scope.
+        let dir_rls = temp_dir("legacy_rls_stamp");
+        {
+            let db = TrajectDb::open(DbConfig::new(&dir_rls)).unwrap();
+            db.create_role(role("adm_us", false, true, true)).unwrap();
+            db.create_role(role("super_adm", true, true, true)).unwrap();
+            db.create_policy(policy("p_adm_us", "src_rls", "adm_us", "region", "us"))
+                .unwrap();
+            db.query_as_role(
+                "CREATE TABLE src_rls (id String, v String, region String) ENGINE = MergeTree() ORDER BY id",
+                Some("super_adm"),
+            )
+            .unwrap();
+            db.query_as_role(
+                "INSERT INTO src_rls VALUES ('k_us', 'u1', 'us'), ('k_us2', 'u2', 'us'), ('k_eu2', 'e2', 'eu')",
+                Some("super_adm"),
+            )
+            .unwrap();
+        }
+        let legacy_rls_json = r#"{"version":1,"def":{"name":"d_legacy_rls","layout":"HASHED","primary_keys":["id"],"attributes":[{"name":"v","type":"String","default":""}],"source":{"kind":"Table","table":"src_rls"},"lifetime_secs":1,"created_ns":1,"last_reloaded_ns":1,"last_loaded_epoch_secs":1},"rows":[{"id":"k_us","v":"u1"}]}"#;
+        fs::create_dir_all(dir_rls.join("dictionaries")).unwrap();
+        fs::write(
+            dir_rls.join("dictionaries").join("d_legacy_rls.json"),
+            legacy_rls_json,
+        )
+        .unwrap();
+        {
+            let db = TrajectDb::open(DbConfig::new(&dir_rls)).unwrap();
+            // Superuser bulk reload must not widen the ambiguous legacy dictionary.
+            db.query_as_role("SYSTEM RELOAD DICTIONARIES", Some("super_adm"))
+                .unwrap();
+            assert_eq!(
+                db.query_as_role(
+                    "SELECT dictHas('d_legacy_rls', 'k_us'), dictHas('d_legacy_rls', 'k_us2'), dictHas('d_legacy_rls', 'k_eu2')",
+                    Some("super_adm"),
+                )
+                .unwrap()
+                .rows,
+                vec![vec![JsonValue::Int(1), JsonValue::Int(0), JsonValue::Int(0)]]
+            );
+
+            // Level-1 apply preserves dev behavior and does not stamp refresh scope.
+            with_raft_apply_entry_for_test(0, 22, || {
+                let _l1 = ApplyLevelScope::enter(1);
+                db.query_as_role("RELOAD DICTIONARY d_legacy_rls", Some("adm_us"))
+                    .unwrap();
+            });
+            assert!(
+                !db.dictionaries()
+                    .get_dictionary("d_legacy_rls")
+                    .unwrap()
+                    .unwrap()
+                    .can_auto_refresh_table()
+            );
+
+            // Direct explicit RELOAD DICTIONARY as adm_us reloads under RLS AND stamps scope.
+            db.query_as_role("RELOAD DICTIONARY d_legacy_rls", Some("adm_us"))
+                .unwrap();
+            let stamped = db
+                .dictionaries()
+                .get_dictionary("d_legacy_rls")
+                .unwrap()
+                .unwrap();
+            assert!(stamped.can_auto_refresh_table());
+            assert_eq!(stamped.refresh_is_admin, Some(false));
+            assert_eq!(stamped.refresh_role.as_deref(), Some("adm_us"));
+            assert_eq!(
+                db.query_as_role(
+                    "SELECT dictHas('d_legacy_rls', 'k_us2'), dictHas('d_legacy_rls', 'k_eu2')",
+                    Some("super_adm"),
+                )
+                .unwrap()
+                .rows,
+                vec![vec![JsonValue::Int(1), JsonValue::Int(0)]]
+            );
+
+            // Bulk SYSTEM RELOAD DICTIONARIES as super_adm now reloads under adm_us's stamped RLS.
+            db.query_as_role(
+                "INSERT INTO src_rls VALUES ('k_us3', 'u3', 'us'), ('k_eu3', 'e3', 'eu')",
+                Some("super_adm"),
+            )
+            .unwrap();
+            db.query_as_role("SYSTEM RELOAD DICTIONARIES", Some("super_adm"))
+                .unwrap();
+            assert_eq!(
+                db.query_as_role(
+                    "SELECT dictHas('d_legacy_rls', 'k_us3'), dictHas('d_legacy_rls', 'k_eu3')",
+                    Some("super_adm"),
+                )
+                .unwrap()
+                .rows,
+                vec![vec![JsonValue::Int(1), JsonValue::Int(0)]]
+            );
+
+            // LIFETIME auto-refresh also runs under the stamped RLS scope.
+            db.query_as_role(
+                "INSERT INTO src_rls VALUES ('k_us4', 'u4', 'us'), ('k_eu4', 'e4', 'eu')",
+                Some("super_adm"),
+            )
+            .unwrap();
+            backdate_dict(db.dictionaries(), "d_legacy_rls", 10);
+            assert_eq!(
+                db.query_as_role(
+                    "SELECT dictHas('d_legacy_rls', 'k_us4'), dictHas('d_legacy_rls', 'k_eu4')",
+                    Some("super_adm"),
+                )
+                .unwrap()
+                .rows,
+                vec![vec![JsonValue::Int(1), JsonValue::Int(0)]]
+            );
+        }
+        // Stamped scope and RLS-filtered rows persist across restart.
+        {
+            let db = TrajectDb::open(DbConfig::new(&dir_rls)).unwrap();
+            assert!(
+                db.dictionaries()
+                    .get_dictionary("d_legacy_rls")
+                    .unwrap()
+                    .unwrap()
+                    .can_auto_refresh_table()
+            );
+            assert_eq!(
+                db.query_as_role(
+                    "SELECT dictHas('d_legacy_rls', 'k_us4'), dictHas('d_legacy_rls', 'k_eu4')",
+                    Some("super_adm"),
+                )
+                .unwrap()
+                .rows,
+                vec![vec![JsonValue::Int(1), JsonValue::Int(0)]]
+            );
+        }
+        let _ = fs::remove_dir_all(dir_rls);
+    }
+
+    #[test]
+    fn system_reload_dictionaries_skips_io_and_conflict_errors() {
+        let dir = temp_dir("sys_reload_io_conflict");
+        let conflict_file = dir.join("a_conflict.json");
+        let unreadable_file = dir.join("a_unreadable.json");
+        let healthy_file = dir.join("z_healthy.json");
+        fs::write(&conflict_file, r#"[{"id":"c1","v":"orig"}]"#).unwrap();
+        fs::write(&unreadable_file, r#"[{"id":"u1","v":"orig"}]"#).unwrap();
+        fs::write(&healthy_file, r#"[{"id":"h1","v":"v1"}]"#).unwrap();
+
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        db.dictionaries()
+            .set_allowed_file_dirs(vec![dir.clone()])
+            .unwrap();
+
+        db.query_as_role(
+            "CREATE TABLE z_src (id String, v String) ENGINE = MergeTree() ORDER BY id",
+            None,
+        )
+        .unwrap();
+        db.query_as_role("INSERT INTO z_src VALUES ('t1', 'tv1')", None)
+            .unwrap();
+
+        let conflict_esc = conflict_file.to_string_lossy().replace('\'', "''");
+        let unreadable_esc = unreadable_file.to_string_lossy().replace('\'', "''");
+        let healthy_esc = healthy_file.to_string_lossy().replace('\'', "''");
+
+        db.query_as_role(
+            &format!(
+                "CREATE DICTIONARY a_conflict (id String, v String DEFAULT '') PRIMARY KEY id \
+                 SOURCE(FILE(PATH '{conflict_esc}' FORMAT 'JSONEachRow')) LAYOUT(HASHED()) LIFETIME(0)"
+            ),
+            None,
+        )
+        .unwrap();
+        db.query_as_role(
+            &format!(
+                "CREATE DICTIONARY a_unreadable (id String, v String DEFAULT '') PRIMARY KEY id \
+                 SOURCE(FILE(PATH '{unreadable_esc}' FORMAT 'JSONEachRow')) LAYOUT(HASHED()) LIFETIME(0)"
+            ),
+            None,
+        )
+        .unwrap();
+        db.query_as_role(
+            &format!(
+                "CREATE DICTIONARY z_healthy_file (id String, v String DEFAULT '') PRIMARY KEY id \
+                 SOURCE(FILE(PATH '{healthy_esc}' FORMAT 'JSONEachRow')) LAYOUT(HASHED()) LIFETIME(0)"
+            ),
+            None,
+        )
+        .unwrap();
+        db.query_as_role(
+            "CREATE DICTIONARY z_healthy_tbl (id String, v String DEFAULT '') PRIMARY KEY id \
+             SOURCE(CLICKHOUSE(TABLE 'z_src')) LAYOUT(HASHED()) LIFETIME(0)",
+            None,
+        )
+        .unwrap();
+
+        // Force deterministic DbError::Conflict on every reload attempt of `a_conflict`.
+        let dicts_arc = Arc::clone(db.dictionaries());
+        db.dictionaries()
+            .set_reload_before_install_hook(Some(Arc::new(move |name: &str| {
+                if name == "a_conflict" {
+                    let mut row = BTreeMap::new();
+                    row.insert("id".to_string(), DictValue::String("c1".into()));
+                    row.insert("v".to_string(), DictValue::String("bumped".into()));
+                    let _ = dicts_arc.upsert_rows("a_conflict", vec![row]);
+                }
+            })));
+        assert!(matches!(
+            db.dictionaries().reload_dictionary("a_conflict"),
+            Err(DbError::Conflict(_))
+        ));
+
+        // On non-root Unix, chmod 000 makes File::open fail with DbError::Io (EACCES) after
+        // canonicalize/metadata succeed.
+        #[cfg(unix)]
+        let mut made_unreadable = false;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&unreadable_file, fs::Permissions::from_mode(0o000)).unwrap();
+            if File::open(&unreadable_file).is_err() {
+                made_unreadable = true;
+                assert!(matches!(
+                    db.dictionaries().reload_dictionary("a_unreadable"),
+                    Err(DbError::Io(_))
+                ));
+            }
+        }
+
+        // Update both healthy dictionaries and verify SYSTEM RELOAD DICTIONARIES does not abort.
+        fs::write(&healthy_file, r#"[{"id":"h1","v":"v2"}]"#).unwrap();
+        db.query_as_role("INSERT INTO z_src VALUES ('t2', 'tv2')", None)
+            .unwrap();
+        db.query_as_role("SYSTEM RELOAD DICTIONARIES", None)
+            .unwrap();
+        assert_eq!(
+            db.query_as_role(
+                "SELECT dictGet('z_healthy_file', 'v', 'h1'), dictGet('z_healthy_tbl', 'v', 't2')",
+                None,
+            )
+            .unwrap()
+            .rows,
+            vec![vec![
+                JsonValue::String("v2".into()),
+                JsonValue::String("tv2".into()),
+            ]]
+        );
+
+        // Same non-aborting behavior at level 2.
+        fs::write(&healthy_file, r#"[{"id":"h1","v":"v3"}]"#).unwrap();
+        db.query_as_role("INSERT INTO z_src VALUES ('t3', 'tv3')", None)
+            .unwrap();
+        with_raft_apply_entry_for_test(0, 23, || {
+            let _l2 = ApplyLevelScope::enter(LEVEL_DICTIONARY_LOOKUP_ERRORS);
+            db.query_as_role("SYSTEM RELOAD DICTIONARIES", None)
+                .unwrap();
+        });
+        assert_eq!(
+            db.query_as_role(
+                "SELECT dictGet('z_healthy_file', 'v', 'h1'), dictGet('z_healthy_tbl', 'v', 't3')",
+                None,
+            )
+            .unwrap()
+            .rows,
+            vec![vec![
+                JsonValue::String("v3".into()),
+                JsonValue::String("tv3".into()),
+            ]]
+        );
+
+        db.dictionaries().set_reload_before_install_hook(None);
+        #[cfg(unix)]
+        if made_unreadable {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&unreadable_file, fs::Permissions::from_mode(0o644));
+        }
         let _ = fs::remove_dir_all(dir);
     }
 }

@@ -97,7 +97,12 @@ OVERRIDES = {
               "exit-on-storage-fault": "On for Multi-Raft replicas, otherwise off. `TRAJECTDB_EXIT_ON_STORAGE_FAULT=0` turns it off",
               "workers": "16", "bind": "127.0.0.1:4318", "data": "./trajectdb_data",
               "node-id": "POD_NAME, HOSTNAME, then node-0. With --object-store-primary, the first start saves it to object_store_node_id under --data and reuses it",
-              "compression-profile": "balanced"},
+              "compression-profile": "balanced",
+              "iceberg-refresh-interval-secs": "Unset (scheduled refresh off)",
+              "iceberg-refresh-target": "Unset",
+              "iceberg-refresh-table": "spans",
+              "iceberg-refresh-query": "SELECT * FROM spans",
+              "iceberg-refresh-object-store": "false"},
     "reader": {"workers": "16", "bind": "127.0.0.1:4318", "data": "Temporary directory",
                "node-id": "POD_NAME, HOSTNAME, then reader-0"},
     "roles": {"node-id": "POD_NAME, HOSTNAME, then node-0. With --object-store-primary, an ID saved to object_store_node_id under --data is read, never written"},
@@ -837,7 +842,7 @@ Offline evidence verification requires a trusted public key. The `reader` comman
 | `TRAJECTDB_HEDGE_MIN_MS`, `TRAJECTDB_HEDGE_MAX_MS` | [`HedgeConfig::from_env`](https://github.com/future-agi/trajectdb/blob/main/src/storage/object_store.rs) defaults to 180 and 1,500 ms. The minimum is at least 1 ms and the maximum cannot fall below it. |
 | `TRAJECTDB_HEDGE_MAX_RATIO_PCT` | Default 15 percent concurrent hedge budget, capped at 100 percent. |
 | `TRAJECTDB_DISABLE_IO_URING` | Set to `1` to disable [Linux io_uring](https://github.com/future-agi/trajectdb/blob/main/src/storage/io_uring_io.rs). |
-| `TRAJECTDB_RAFT_PRESERVE_DOWNGRADE` | Set to `1` or `true` on every shard node to keep Multi-Raft leaders from activating [replicated-entry features](../operations/upgrades.md#replicated-entry-features), so shard groups keep writing entries that the previous release applies the same way. It does not undo an activation. |
+| `TRAJECTDB_RAFT_PRESERVE_DOWNGRADE` | Set to `1` or `true` on every shard node to keep Multi-Raft leaders from activating [replicated-entry features](../operations/upgrades.md#replicated-entry-features) or adopting higher [Multi-Raft apply levels](../operations/upgrades.md#order), so shard groups stay at apply level 1 and keep writing entries that the previous release applies the same way. It does not undo an activation or adoption. |
 
 ## Other environment inputs {#environment}
 
@@ -877,6 +882,7 @@ LIMITS = [
     ("engine", "MAX_INMEM_FULLTEXT_DOCS", "Hot full-text index", "documents", "An incomplete index can require a scan."),
     ("engine", "MAX_AUTO_SKETCH_HNSW_NODES", "Automatic sketch index", "nodes", "Automatic indexing stops. Explicit vectors have separate behavior."),
     ("storage/materialized_views", "SEEN_MEM_SPILL_THRESHOLD", "Materialized view seen spans", "entries", "Spill to sorted storage, not a fixed deduplication window."),
+    ("storage/iceberg", "ICEBERG_SEEN_CACHE_CAP", "Iceberg refresh seen fingerprints", "entries", "Fails incremental ticks cleanly before export once 65,536 unpruned entries are reached (~64 B RAM / 16 B disk per row); narrow the query or use a plain FROM spans incremental query so flushed entries prune below the WAL watermark."),
     ("engine", "max_query_ms", "Query deadline", "ms", "Cooperative cancellation at a deadline check."),
     ("engine", "max_query_memory_bytes", "Query memory budget", "MiB", "Accounted operators can fail. This is not an RSS cap."),
     ("cluster/coordinator", "max_fanin_bytes", "Coordinator fan-in", "MiB", "Reduce the gathered result or review --max-fanin-mb."),

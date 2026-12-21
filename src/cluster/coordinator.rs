@@ -629,6 +629,9 @@ pub struct CoordinatorConfig {
     pub client_tls: Option<TlsClientConfig>,
     /// Dedicated inter-shard mutual-TLS (mTLS) client config using `connect_tls_client`.
     pub mtls_client: Option<TlsClientConfig>,
+    /// Optional shared cluster peer secret (`--raft-peer-token` / `TRAJECTDB_RAFT_PEER_TOKEN`)
+    /// authenticating coordinator-to-shard `/api/v1/internal/dremel/query` calls.
+    pub internal_peer_token: Option<String>,
     /// Dedicated mTLS client config for polling Raft `/topology` endpoints using the Raft CA
     /// (isolated from the shard-mesh CA and external client CA). Falls back to `client_tls` if unset.
     pub raft_client_tls: Option<TlsClientConfig>,
@@ -761,6 +764,7 @@ impl CoordinatorConfig {
             server_tls: None,
             client_tls: None,
             mtls_client: None,
+            internal_peer_token: None,
             raft_client_tls: None,
             control_plane: None,
             multi_raft_router: None,
@@ -1212,6 +1216,7 @@ pub struct CoordinatorState {
     pub(crate) origin_policy: crate::server::http::HttpOriginPolicy,
     pub client_tls: Option<TlsClientConfig>,
     pub mtls_client: Option<TlsClientConfig>,
+    pub internal_peer_token: Option<String>,
     pub raft_client_tls: Option<TlsClientConfig>,
     pub control_plane: Option<Arc<NetworkedRaftNode>>,
     pub multi_raft_router: Option<Arc<ShardLeaderRouter>>,
@@ -1320,6 +1325,8 @@ pub struct CoordinatorState {
     dual_writes_total: AtomicU64,
     warm_query_latency: LockFreeLatencyHistogram,
     cold_query_latency: LockFreeLatencyHistogram,
+    /// Bounded in-memory ClickHouse HTTP session `readonly` state (`?session_id=...`).
+    ch_http_sessions: crate::server::ch_http_format::ClickHouseHttpSessionStore,
 }
 
 const COORD_QUERY_CACHE_MAX_ENTRIES: usize = 256;
@@ -3283,6 +3290,7 @@ pub fn spawn_coordinator_with_config(
         origin_policy,
         client_tls: cfg.client_tls,
         mtls_client: cfg.mtls_client,
+        internal_peer_token: cfg.internal_peer_token,
         raft_client_tls: cfg.raft_client_tls,
         control_plane: cfg.control_plane,
         multi_raft_router: cfg.multi_raft_router,
@@ -3354,6 +3362,7 @@ pub fn spawn_coordinator_with_config(
         dual_writes_total: AtomicU64::new(0),
         warm_query_latency: LockFreeLatencyHistogram::new(),
         cold_query_latency: LockFreeLatencyHistogram::new(),
+        ch_http_sessions: crate::server::ch_http_format::ClickHouseHttpSessionStore::default(),
     });
     if state.readers_headless_dns.is_some() {
         let _ = state.refresh_readers_from_dns();
@@ -4368,6 +4377,10 @@ fn serve_single_coord_request(
         && conn.requests_served < MAX_KEEPALIVE_REQUESTS;
 
     let mut req = parsed.req;
+    // Strip internal coordinator-to-shard headers at the coordinator HTTP listener edge so
+    // external clients can never spoof or forward them.
+    req.headers.remove("x-trajectdb-internal-dremel");
+    req.headers.remove("x-trajectdb-cluster-token");
     conn.note_request(&req);
     let cors_origin = match state.origin_policy.validate_request(&req) {
         Err(mut reject_resp) => {
@@ -5697,6 +5710,7 @@ fn try_route_sql_insert(
         table,
         columns,
         values,
+        ..
     }) = crate::query::parser::parse_query_with_dialect(sql_text, sql_dialect)
     else {
         return None;
@@ -6150,6 +6164,7 @@ fn extract_fwd_headers(req: &HttpRequest) -> Vec<(String, String)> {
         "x-clickhouse-key",
         "x-clickhouse-user",
         "x-clickhouse-database",
+        "x-clickhouse-readonly",
         "idempotency-key",
         "content-type",
         "x-trajectdb-trace-id",
@@ -6158,6 +6173,7 @@ fn extract_fwd_headers(req: &HttpRequest) -> Vec<(String, String)> {
         "x-trajectdb-max-staleness",
         "x-trajectdb-read-only",
         "x-trajectdb-sql-dialect",
+        "x-trajectdb-branch",
     ] {
         if let Some(v) = req.headers.get(k) {
             if k == "x-clickhouse-key" || k == "x-api-key" || k == "authorization" {
@@ -6198,16 +6214,11 @@ fn derive_shard_headers(fwd_hdrs: &[(String, String)], shard_id: u32) -> Vec<(St
 }
 
 fn coord_request_is_read_only(req: &HttpRequest) -> bool {
-    req.headers
-        .get("x-trajectdb-read-only")
-        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+    crate::server::ch_http_format::request_clickhouse_readonly_mode(req).is_active()
 }
 
 fn fwd_hdrs_is_read_only(fwd_hdrs: &[(String, String)]) -> bool {
-    fwd_hdrs.iter().any(|(k, v)| {
-        k.eq_ignore_ascii_case("x-trajectdb-read-only")
-            && matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes")
-    })
+    crate::server::ch_http_format::fwd_hdrs_clickhouse_readonly_mode(fwd_hdrs).is_active()
 }
 
 fn is_sql_readonly_statement(stmt: &crate::query::ast::Statement) -> bool {
@@ -6380,9 +6391,12 @@ fn is_write_request(req: &HttpRequest) -> bool {
 
 fn dispatch_coordinator(state: &CoordinatorState, req: &HttpRequest) -> HttpResponse {
     let mut fwd_hdrs = extract_fwd_headers(req);
-    // Fanout rebuilds the request path, so carry the validated URL database as a header.
+    // Fanout rebuilds the request path, so carry the validated URL database and ClickHouse
+    // `readonly` setting as headers for shard-level defense-in-depth.
     if matches!(req.path.as_str(), "/" | "/api/v1/query")
-        && (!req.query.is_empty() || req.headers.contains_key("x-clickhouse-database"))
+        && (!req.query.is_empty()
+            || req.headers.contains_key("x-clickhouse-database")
+            || req.headers.contains_key("x-clickhouse-readonly"))
     {
         match crate::server::routes::resolve_clickhouse_http_database(req) {
             Ok((database, true)) => {
@@ -6391,6 +6405,31 @@ fn dispatch_coordinator(state: &CoordinatorState, req: &HttpRequest) -> HttpResp
             }
             Ok(_) => {}
             Err(msg) => return HttpResponse::error_json(400, &msg),
+        }
+        match crate::server::ch_http_format::parse_request_clickhouse_readonly(req) {
+            Ok(req_ro) => {
+                if let Some(ro_val) = req_ro.mode.as_header_value() {
+                    fwd_hdrs.retain(|(k, _)| !k.eq_ignore_ascii_case("x-clickhouse-readonly"));
+                    fwd_hdrs.push(("x-clickhouse-readonly".into(), ro_val.into()));
+                    if !fwd_hdrs
+                        .iter()
+                        .any(|(k, _)| k.eq_ignore_ascii_case("x-trajectdb-read-only"))
+                    {
+                        fwd_hdrs.push(("x-trajectdb-read-only".into(), "1".into()));
+                    }
+                }
+            }
+            Err(msg) => {
+                if req.path == "/" {
+                    return coord_clickhouse_error(
+                        400,
+                        crate::server::clickhouse_tcp::CH_ERR_BAD_ARGUMENTS,
+                        &msg,
+                        "TabSeparated",
+                    );
+                }
+                return HttpResponse::error_json(400, &msg);
+            }
         }
     }
     if !state.admin_api_key_hashes.is_empty() && state.check_coord_admin_auth(req) {
@@ -6468,7 +6507,9 @@ fn dispatch_coordinator(state: &CoordinatorState, req: &HttpRequest) -> HttpResp
         let is_sql_route = is_ro_sql_or_export_post
             || (req.method == "GET"
                 && (req.path == "/api/v1/query" || (req.path == "/" && !req.query.is_empty())));
-        if is_sql_route && sql_request_is_mutating(req) {
+        // ClickHouse HTTP `/` enforces `readonly=1` / `readonly=2`, `SET`, inline `SETTINGS`,
+        // and session settings inside `scatter_gather_clickhouse` with ClickHouse error code 164.
+        if req.path != "/" && is_sql_route && sql_request_is_mutating(req) {
             return HttpResponse::error_json(
                 403,
                 "read-only request: only read-only SQL statements are permitted",
@@ -6481,6 +6522,7 @@ fn dispatch_coordinator(state: &CoordinatorState, req: &HttpRequest) -> HttpResp
         ("GET", "/health") | ("GET", "/healthz") => {
             HttpResponse::json(200, r#"{"status":"ok","role":"coordinator"}"#.into())
                 .with_header("X-TrajectDB-Read-Only-Support", "1")
+                .with_header("X-TrajectDB-Internal-Dremel", "1")
         }
         ("GET", "/readyz") => match state.check_readiness() {
             Ok(()) => HttpResponse::json(200, r#"{"status":"ready","role":"coordinator"}"#.into()),
@@ -6632,6 +6674,7 @@ fn dispatch_coordinator(state: &CoordinatorState, req: &HttpRequest) -> HttpResp
         | ("POST", "/api/v1/admin/scrub")
         | ("POST", "/api/v1/admin/vacuum")
         | ("POST", "/api/v1/admin/retention")
+        | ("POST", "/api/v1/admin/retention/policy")
         | ("POST", "/api/v1/security/kms/rotate") => broadcast_write_all_shards(state, req, &fwd_hdrs),
         ("POST", "/api/v1/security/oidc") => broadcast_oidc_settings(state, req, &fwd_hdrs),
         ("POST", "/api/v1/datasets/promote") => {
@@ -6673,6 +6716,7 @@ fn dispatch_coordinator(state: &CoordinatorState, req: &HttpRequest) -> HttpResp
         | ("GET", "/api/v1/system/capabilities")
         | ("GET", "/api/v1/admin/scrub")
         | ("GET", "/api/v1/admin/tiers")
+        | ("GET", "/api/v1/admin/retention/policy")
         | ("GET", "/api/v1/admin/queries")
         | ("GET", "/api/v1/security/attestation-key")
         | ("GET", "/api/v1/security/compliance-report")
@@ -7125,6 +7169,51 @@ fn dispatch_coordinator(state: &CoordinatorState, req: &HttpRequest) -> HttpResp
                     &req.body,
                     &fwd_hdrs,
                 );
+            }
+            if req.method == "POST"
+                && segs.len() == 5
+                && segs[0] == "api"
+                && segs[1] == "v1"
+                && segs[2] == "branches"
+                && segs[4] == "spans"
+            {
+                return route_span_write(state, req, &fwd_hdrs);
+            }
+            if req.method == "GET"
+                && segs.len() == 6
+                && segs[0] == "api"
+                && segs[1] == "v1"
+                && segs[2] == "branches"
+                && segs[4] == "traces"
+            {
+                let decoded_tid = crate::server::routes::url_decode_path_segment(segs[5]);
+                let key = canonical_shard_key(&decoded_tid);
+                return forward_to_key_shard(
+                    state,
+                    &key,
+                    "GET",
+                    &full_target_path(req),
+                    &req.body,
+                    &fwd_hdrs,
+                );
+            }
+            // Listing a branch's spans and the Iceberg export schedules have no declared routing
+            // class yet (they are in `route_classes::DEDICATED_ROUTES`). They keep the behaviour
+            // they had before routing classes: a read goes to the first shard and a write is
+            // broadcast to every shard.
+            if segs.len() >= 4
+                && segs[0] == "api"
+                && segs[1] == "v1"
+                && ((segs.len() == 5
+                    && segs[2] == "branches"
+                    && segs[4] == "spans"
+                    && matches!(req.method.as_str(), "GET" | "HEAD"))
+                    || (segs.len() <= 5 && segs[2] == "iceberg" && segs[3] == "schedules"))
+            {
+                if matches!(req.method.as_str(), "GET" | "HEAD") {
+                    return forward_read_to_first_shard(state, req, &fwd_hdrs);
+                }
+                return broadcast_write_all_shards(state, req, &fwd_hdrs);
             }
             // Routes with a declared routing class (keyed, split, scatter, node-local, reference
             // or refused); see `crate::cluster::route_classes`.
@@ -8084,6 +8173,52 @@ fn scatter_gather_json_array_list(
 
 /// Parallel multi-shard span batch router with per-shard deterministic `Idempotency-Key`
 /// and structured partial-failure reporting!
+fn extract_span_branch_target(req: &HttpRequest, body_val: Option<&JsonValue>) -> Option<String> {
+    let trimmed = req.path.trim_matches('/');
+    let segs: Vec<&str> = if trimmed.is_empty() {
+        Vec::new()
+    } else {
+        trimmed.split('/').collect()
+    };
+    let from_path = if segs.len() == 5
+        && segs[0] == "api"
+        && segs[1] == "v1"
+        && segs[2] == "branches"
+        && segs[4] == "spans"
+    {
+        Some(crate::server::routes::url_decode_path_segment(segs[3]))
+    } else {
+        None
+    };
+    from_path
+        .or_else(|| parse_query_param(&req.query, "branch"))
+        .or_else(|| req.headers.get("x-trajectdb-branch").cloned())
+        .or_else(|| {
+            body_val
+                .and_then(|v| v.get("branch").or_else(|| v.get("branch_name")))
+                .and_then(|b| b.as_str())
+                .map(ToString::to_string)
+        })
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty() && s != crate::storage::branching::MAIN_BRANCH)
+}
+
+fn with_optional_branch_header(
+    fwd_hdrs: &[(String, String)],
+    branch: Option<&str>,
+) -> Vec<(String, String)> {
+    let Some(br) = branch else {
+        return fwd_hdrs.to_vec();
+    };
+    let mut out: Vec<(String, String)> = fwd_hdrs
+        .iter()
+        .filter(|(k, _)| !k.eq_ignore_ascii_case("x-trajectdb-branch"))
+        .cloned()
+        .collect();
+    out.push(("x-trajectdb-branch".into(), br.to_string()));
+    out
+}
+
 fn route_span_write(
     state: &CoordinatorState,
     req: &HttpRequest,
@@ -8096,6 +8231,8 @@ fn route_span_write(
         return HttpResponse::error_json(400, "invalid JSON");
     };
 
+    let branch_target = extract_span_branch_target(req, Some(&val));
+    let span_fwd_hdrs = with_optional_branch_header(fwd_hdrs, branch_target.as_deref());
     let mut spans: Vec<JsonValue> = if let Some(arr) = val.as_array() {
         arr.to_vec()
     } else if let Some(arr) = val.get("spans").and_then(|v| v.as_array()) {
@@ -8138,7 +8275,8 @@ fn route_span_write(
         }
         spans = parsed_spans.iter().map(|sp| sp.to_internal_json()).collect();
     }
-    let allow_direct_multiraft = state.can_use_direct_multiraft_write(req, span_caller_role.as_deref());
+    let allow_direct_multiraft = branch_target.is_none()
+        && state.can_use_direct_multiraft_write(req, span_caller_role.as_deref());
     // A scope is stamped on the spans above and carried as data only when the coordinator
     // proposes the batch itself. A shard handling a forwarded or whole-request write would see
     // the batch without it, so refuse every other path before anything is written.
@@ -8212,6 +8350,7 @@ fn route_span_write(
         .map(|(sid, (eps, is_dual, batch))| (sid, eps, is_dual, batch))
         .collect();
 
+    let span_fwd_hdrs_ref = span_fwd_hdrs.as_slice();
     type ShardWriteOutcome = (u32, bool, usize, Result<(u16, Vec<u8>)>);
     let outcomes: Vec<ShardWriteOutcome> = thread::scope(|scope| {
         let handles: Vec<_> = shard_jobs
@@ -8275,7 +8414,7 @@ fn route_span_write(
                         let payload = JsonValue::Array(batch.clone())
                             .to_canonical_string()
                             .into_bytes();
-                        let sh_hdrs = derive_shard_headers(fwd_hdrs, sid);
+                        let sh_hdrs = derive_shard_headers(span_fwd_hdrs_ref, sid);
                         let path = if is_dual {
                             "/api/v1/spans/batch?dedup_span_id=1"
                         } else {
@@ -8290,7 +8429,7 @@ fn route_span_write(
                     let payload = JsonValue::Array(batch.clone())
                         .to_canonical_string()
                         .into_bytes();
-                    let sh_hdrs = derive_shard_headers(fwd_hdrs, sid);
+                    let sh_hdrs = derive_shard_headers(span_fwd_hdrs_ref, sid);
                     let path = if is_dual {
                         "/api/v1/spans/batch?dedup_span_id=1"
                     } else {
@@ -8330,7 +8469,7 @@ fn route_span_write(
     let outcomes = if dual_write_target.is_none()
         && outcomes.iter().any(|(_, _, _, res)| is_stale_route_reply(res))
     {
-        resend_stale_refused_span_batches(state, &shard_jobs, outcomes, fwd_hdrs)
+        resend_stale_refused_span_batches(state, &shard_jobs, outcomes, span_fwd_hdrs_ref)
     } else {
         outcomes
     };
@@ -13244,6 +13383,7 @@ fn execute_scatter_gather_sql_cancellable(
         extra_req_obj,
         fwd_hdrs,
         0,
+        false,
         cancelled,
     )?;
     if let Some(ck) = cache_key
@@ -13274,6 +13414,7 @@ fn execute_scatter_gather_sql_depth(
     extra_req_obj: Option<JsonValue>,
     fwd_hdrs: &[(String, String)],
     subquery_depth: usize,
+    allow_mv_state: bool,
 ) -> std::result::Result<MergedQueryResult, (u16, String)> {
     execute_scatter_gather_sql_depth_cancellable(
         state,
@@ -13281,8 +13422,31 @@ fn execute_scatter_gather_sql_depth(
         extra_req_obj,
         fwd_hdrs,
         subquery_depth,
+        allow_mv_state,
         None,
     )
+}
+
+fn is_legacy_dremel_mv_state_unsupported_err(code: u16, msg: &str) -> bool {
+    matches!(code, 401 | 403 | 404)
+        || (code == 400
+            && msg
+                .to_ascii_lowercase()
+                .contains("unknown sql function __mv_state_merge__"))
+}
+
+fn is_definite_legacy_dremel_route_error(code: u16, msg: &str) -> bool {
+    if code == 404 {
+        return true;
+    }
+    let low = msg.to_ascii_lowercase();
+    if code == 400 && low.contains("unknown sql function __mv_state_merge__") {
+        return true;
+    }
+    code == 403
+        && (low.contains("mutating http endpoints are not permitted")
+            || low.contains("cannot access post /api/v1/internal/dremel/query")
+            || low.contains("route not found"))
 }
 
 fn execute_scatter_gather_sql_depth_cancellable(
@@ -13291,6 +13455,30 @@ fn execute_scatter_gather_sql_depth_cancellable(
     extra_req_obj: Option<JsonValue>,
     fwd_hdrs: &[(String, String)],
     subquery_depth: usize,
+    allow_mv_state: bool,
+    cancelled: Option<&AtomicBool>,
+) -> std::result::Result<MergedQueryResult, (u16, String)> {
+    execute_scatter_gather_sql_depth_cancellable_ex(
+        state,
+        sql_text,
+        extra_req_obj,
+        fwd_hdrs,
+        subquery_depth,
+        allow_mv_state,
+        true,
+        cancelled,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_scatter_gather_sql_depth_cancellable_ex(
+    state: &CoordinatorState,
+    sql_text: &str,
+    extra_req_obj: Option<JsonValue>,
+    fwd_hdrs: &[(String, String)],
+    subquery_depth: usize,
+    allow_mv_state: bool,
+    allow_internal_mv_state_merge: bool,
     cancelled: Option<&AtomicBool>,
 ) -> std::result::Result<MergedQueryResult, (u16, String)> {
     const MAX_DERIVED_SUBQUERY_DEPTH: usize = 8;
@@ -13307,10 +13495,7 @@ fn execute_scatter_gather_sql_depth_cancellable(
     state.scatter_queries.fetch_add(1, Ordering::Relaxed);
     let sql_dialect = sql_dialect_from_headers(fwd_hdrs);
     let parsed_stmt = crate::query::parser::parse_query_with_dialect(sql_text, sql_dialect).ok();
-    let req_read_only = fwd_hdrs.iter().any(|(k, v)| {
-        k.eq_ignore_ascii_case("x-trajectdb-read-only")
-            && matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes")
-    });
+    let req_read_only = fwd_hdrs_is_read_only(fwd_hdrs);
     if req_read_only && !sql_text.trim().is_empty() {
         let allowed = match parsed_stmt.as_ref() {
             Some(stmt) => crate::query::executor::is_read_only_sql_stmt(stmt),
@@ -13325,6 +13510,15 @@ fn execute_scatter_gather_sql_depth_cancellable(
     }
     if let Some(target) = parsed_stmt.as_ref().and_then(first_unsupported_cast_target) {
         return Err((400, format!("unsupported CAST target type '{target}'")));
+    }
+    if parsed_stmt
+        .as_ref()
+        .is_some_and(stmt_contains_internal_dremel_agg)
+    {
+        return Err((
+            400,
+            "internal distributed merge function cannot be called directly in user SQL".into(),
+        ));
     }
     let explain_mode = match parsed_stmt.as_ref() {
         Some(crate::query::ast::Statement::Explain(inner)) if is_sql_readonly_statement(inner) => {
@@ -13399,10 +13593,16 @@ fn execute_scatter_gather_sql_depth_cancellable(
         Some(crate::query::ast::Statement::Select(sel)) => Some(sel),
         _ => None,
     };
-    if let Some(ref sel) = parsed_select
-        && let Err(e) = crate::query::executor::validate_constant_regexes_in_select_pub(sel)
-    {
-        return Err((400, e.to_string()));
+    if let Some(ref sel) = parsed_select {
+        if select_contains_internal_dremel_agg(sel) {
+            return Err((
+                400,
+                "unknown SQL function __MV_STATE_MERGE__".into(),
+            ));
+        }
+        if let Err(e) = crate::query::executor::validate_constant_regexes_in_select_pub(sel) {
+            return Err((400, e.to_string()));
+        }
     }
 
     // Determine canonical project/trace affinity key for BLAKE3 HRW NVMe cache routing on readers.
@@ -13495,6 +13695,7 @@ fn execute_scatter_gather_sql_depth_cancellable(
                 fwd_hdrs,
                 start,
                 subquery_depth,
+                allow_mv_state,
             );
         }
         if let Some(ref mut sel) = parsed_select {
@@ -13524,6 +13725,7 @@ fn execute_scatter_gather_sql_depth_cancellable(
                     fwd_hdrs,
                     start,
                     subquery_depth,
+                    allow_mv_state,
                 );
             }
             // Distributed Arrow IPC Shuffle Exchange:
@@ -13533,14 +13735,17 @@ fn execute_scatter_gather_sql_depth_cancellable(
             // 2. Cross-shard `users` & `conversations` (`sessions`) full accumulator shuffle + post-merge SQL!
             let has_agg_or_gb = !sel.group_by.is_empty()
                 || !sel.group_by_exprs.is_empty()
+                || sel.having.is_some()
                 || sel.projections.iter().any(|p| match p {
                     crate::query::ast::SelectItem::Expr { expr, .. } => expr_contains_any_agg(expr),
                     _ => false,
                 });
             let colocated_join = is_trace_colocated_join(sel)
                 && !select_has_any_subquery(sel)
-                && !select_has_unmergeable_cross_shard_ops(sel)
-                && (!has_agg_or_gb || build_dremel_plan_with_dialect(sql_text, sel, sql_dialect).is_some());
+                && !select_has_unmergeable_cross_shard_ops_ex(sel, allow_mv_state)
+                && (!has_agg_or_gb
+                    || build_dremel_plan_with_dialect_ex(sql_text, sel, sql_dialect, allow_mv_state)
+                        .is_some());
             let can_shuffle_join =
                 !sel.joins.is_empty() && !colocated_join && !select_has_any_subquery(sel);
             let can_shuffle_entity = can_shuffle_virtual_entity(state, &shards[0].1, sel, fwd_hdrs);
@@ -13607,10 +13812,10 @@ fn execute_scatter_gather_sql_depth_cancellable(
                     elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
                 });
             }
-            if select_has_unmergeable_cross_shard_ops(sel) {
+            if select_has_unmergeable_cross_shard_ops_ex(sel, allow_mv_state) {
                 return Err((
                     400,
-                    "distributed scatter-gather rejects non-associative cross-shard WINDOW/SUBQUERY/CTE/ROLLUP (route by trace_id or query COUNT/COUNT(DISTINCT)/SUM/MIN/MAX/AVG/STDDEV/VAR/P50..P99/COUNT_IF/CASE/DISTINCT/HAVING/JOIN)".into(),
+                    "distributed scatter-gather rejects non-associative cross-shard WINDOW/SUBQUERY/CTE/ROLLUP or unsupported distributed aggregate (route by trace_id or use a mergeable aggregate)".into(),
                 ));
             }
         } else if !is_read_only_select && !sql_text.is_empty() {
@@ -13637,7 +13842,13 @@ fn execute_scatter_gather_sql_depth_cancellable(
         && !colocated_trace_gb_topk
         && let Some(ref sel) = parsed_select
     {
-        build_dremel_plan_with_dialect(sql_text, sel, sql_dialect)
+        build_dremel_plan_with_dialect_full(
+            sql_text,
+            sel,
+            sql_dialect,
+            allow_mv_state,
+            allow_internal_mv_state_merge,
+        )
     } else {
         None
     };
@@ -13735,14 +13946,15 @@ fn execute_scatter_gather_sql_depth_cancellable(
             .iter()
             .any(|p| matches!(p, crate::query::ast::SelectItem::Wildcard))
     {
+        let mut all_simple_or_non_agg = true;
         let col_kinds: Vec<DremelAggKind> = sel
             .projections
             .iter()
             .map(|proj| match proj {
                 crate::query::ast::SelectItem::Expr {
-                    expr: crate::query::ast::Expr::Function { name, .. },
+                    expr: crate::query::ast::Expr::Function { name, args },
                     ..
-                } => match name.as_str() {
+                } if !args.iter().any(expr_contains_any_agg) => match name.as_str() {
                     "COUNT" | "COUNT_IF" | "COUNTIF" => DremelAggKind::Count,
                     "SUM" | "SUM_IF" | "SUMIF" => DremelAggKind::Sum,
                     "MIN" | "MINIF" | "MIN_IF" | "MINORNULL" => DremelAggKind::Min,
@@ -13751,16 +13963,33 @@ fn execute_scatter_gather_sql_depth_cancellable(
                     "ANYLAST" | "ANY_LAST" | "ANYLASTIF" | "ANY_LAST_IF" => {
                         DremelAggKind::AnyLastVal
                     }
-                    _ => DremelAggKind::GroupKey,
+                    _ => {
+                        if expr_contains_any_agg(&crate::query::ast::Expr::Function {
+                            name: name.clone(),
+                            args: args.clone(),
+                        }) {
+                            all_simple_or_non_agg = false;
+                        }
+                        DremelAggKind::GroupKey
+                    }
                 },
-                _ => DremelAggKind::GroupKey,
+                crate::query::ast::SelectItem::Expr { expr, .. } => {
+                    if expr_contains_any_agg(expr) {
+                        all_simple_or_non_agg = false;
+                    }
+                    DremelAggKind::GroupKey
+                }
+                _ => {
+                    all_simple_or_non_agg = false;
+                    DremelAggKind::GroupKey
+                }
             })
             .collect();
         let has_agg = col_kinds.iter().any(|k| !matches!(k, DremelAggKind::GroupKey));
         let is_grouped_or_scalar = !sel.group_by.is_empty()
             || !sel.group_by_exprs.is_empty()
             || col_kinds.iter().all(|k| !matches!(k, DremelAggKind::GroupKey));
-        if has_agg && is_grouped_or_scalar {
+        if all_simple_or_non_agg && has_agg && is_grouped_or_scalar {
             Some(col_kinds)
         } else {
             None
@@ -13768,6 +13997,29 @@ fn execute_scatter_gather_sql_depth_cancellable(
     } else {
         None
     };
+
+    // Fail-closed invariant: NEVER silently concatenate per-shard partial aggregate or GROUP BY
+    // rows across multiple shards if neither Dremel nor simple associative merge planned the query!
+    if shards.len() > 1
+        && !colocated_trace_gb_topk
+        && dremel_plan.is_none()
+        && simple_agg_col_kinds.is_none()
+        && let Some(ref sel) = parsed_select
+    {
+        let needs_merge = !sel.group_by.is_empty()
+            || !sel.group_by_exprs.is_empty()
+            || sel.having.is_some()
+            || sel.projections.iter().any(|p| match p {
+                crate::query::ast::SelectItem::Expr { expr, .. } => expr_contains_any_agg(expr),
+                _ => false,
+            });
+        if needs_merge {
+            return Err((
+                400,
+                "distributed scatter-gather cannot merge this aggregate or GROUP BY query across shards (fail-closed)".into(),
+            ));
+        }
+    }
 
     let rewritten_sql = if let Some(ref plan) = dremel_plan {
         Some(plan.map_sql.clone())
@@ -13822,8 +14074,22 @@ fn execute_scatter_gather_sql_depth_cancellable(
     };
 
     let body = {
-        let mut req_obj = extra_req_obj;
-        let final_sql = rewritten_sql.as_deref().unwrap_or(sql_text);
+        let mut req_obj = extra_req_obj.clone();
+        let base_final_sql = rewritten_sql.as_deref().unwrap_or(sql_text);
+        // Derived-table inner subqueries using ClickHouse `*State` combinators must be wrapped
+        // as a subquery when forwarded to shards so shard-side validation allows `*State` while
+        // keeping standalone client-submitted top-level `*State` queries strictly rejected.
+        let wrapped_mv_state_sql = if allow_mv_state
+            && parsed_select.as_ref().is_some_and(select_contains_mv_state)
+        {
+            Some(format!(
+                "SELECT * FROM ({}) AS __tdb_mv_sub",
+                base_final_sql.trim().trim_end_matches(';')
+            ))
+        } else {
+            None
+        };
+        let final_sql = wrapped_mv_state_sql.as_deref().unwrap_or(base_final_sql);
         if let Some(JsonValue::Object(ref mut m)) = req_obj {
             if m.contains_key("query") {
                 m.insert("query".into(), JsonValue::String(final_sql.to_string()));
@@ -13838,10 +14104,24 @@ fn execute_scatter_gather_sql_depth_cancellable(
         }
     };
 
+    let use_internal_dremel_route = dremel_plan
+        .as_ref()
+        .is_some_and(|p| p.uses_internal_mv_state_merge);
+    let shard_query_path = if use_internal_dremel_route {
+        "/api/v1/internal/dremel/query"
+    } else {
+        "/api/v1/query"
+    };
     let per_shard_cap = state.max_fanin_bytes;
     let fanin_bytes = AtomicU64::new(0);
     let max_fanin = state.max_fanin_bytes as u64;
-    let shard_hdrs = build_internal_tdbr_headers(fwd_hdrs);
+    let mut shard_hdrs = build_internal_tdbr_headers(fwd_hdrs);
+    if use_internal_dremel_route {
+        shard_hdrs.push(("X-TrajectDB-Internal-Dremel".into(), "1".into()));
+        if let Some(ref tok) = state.internal_peer_token {
+            shard_hdrs.push(("X-TrajectDB-Cluster-Token".into(), tok.clone()));
+        }
+    }
     let predecode_kinds: Option<&[DremelAggKind]> = dremel_plan.as_ref().and_then(|p| {
         if p.map_kinds
             .iter()
@@ -13991,7 +14271,7 @@ fn execute_scatter_gather_sql_depth_cancellable(
                     state,
                     rep,
                     "POST",
-                    "/api/v1/query",
+                    shard_query_path,
                     &body,
                     &reader_hdrs,
                     per_shard_cap,
@@ -14084,12 +14364,19 @@ fn execute_scatter_gather_sql_depth_cancellable(
                         reader_hit = Some((c, rb));
                         break;
                     }
-                    Ok((400 | 404, _resp_hdrs, rb)) => {
+                    Ok((c @ (400 | 404), _resp_hdrs, rb)) => {
                         // Fail-closed multi-shard reader miss (e.g., shard not mounted on this
                         // reader): try next reader, fall back to owning shard writer if allowed,
                         // or return 503 under ReadRoutingPolicy::ReadersOnly!
+                        // Preserve 404 when calling `/api/v1/internal/dremel/query` so a legacy
+                        // reader pod triggers mixed-version fallback cleanly.
+                        let err_code = if use_internal_dremel_route && c == 404 {
+                            404
+                        } else {
+                            503
+                        };
                         last_reader_err = Some((
-                            503,
+                            err_code,
                             format!(
                                 "reader pod does not serve target shard {shard_id}: {}",
                                 String::from_utf8_lossy(&rb)
@@ -14144,7 +14431,7 @@ fn execute_scatter_gather_sql_depth_cancellable(
                     state,
                     writer_eps,
                     "POST",
-                    "/api/v1/query",
+                    shard_query_path,
                     &body,
                     &eff_hdrs,
                     is_read_only_select,
@@ -14170,7 +14457,7 @@ fn execute_scatter_gather_sql_depth_cancellable(
                 state,
                 writer_eps,
                 "POST",
-                "/api/v1/query",
+                shard_query_path,
                 &body,
                 &eff_hdrs,
                 is_read_only_select,
@@ -14264,6 +14551,54 @@ fn execute_scatter_gather_sql_depth_cancellable(
         return Err((499, "Query was cancelled".into()));
     }
     results.sort_by_key(|(idx, _, _)| *idx);
+
+    // Mixed-version rolling-upgrade compatibility: if one or more legacy shards/readers do not
+    // implement `/api/v1/internal/dremel/query` (`__MV_STATE_MERGE__`) — answering 404, 403 (e.g.
+    // role-scoped or `X-TrajectDB-Read-Only: 1` caller rejected before route dispatch on older
+    // shards), 401, or 400 `unknown SQL function __MV_STATE_MERGE__` — automatically replan
+    // associative `*Merge` queries (`count*Merge*`, `sum*Merge*`, `min*Merge*`, `max*Merge*`)
+    // onto standard `/api/v1/query` (which still enforces the caller's exact auth/RBAC/read-only
+    // checks), or fail closed with HTTP 501 for non-associative `*Merge` on legacy shards!
+    if use_internal_dremel_route
+        && allow_internal_mv_state_merge
+        && results.iter().any(|(_, _, r)| {
+            matches!(
+                r,
+                Err((code, msg)) if is_legacy_dremel_mv_state_unsupported_err(*code, msg)
+            )
+        })
+    {
+        if parsed_select.as_ref().is_some_and(|sel| {
+            build_dremel_plan_with_dialect_full(sql_text, sel, sql_dialect, allow_mv_state, false)
+                .is_some()
+        }) {
+            drop(_read_guard);
+            return execute_scatter_gather_sql_depth_cancellable_ex(
+                state,
+                sql_text,
+                extra_req_obj,
+                fwd_hdrs,
+                subquery_depth,
+                allow_mv_state,
+                false,
+                cancelled,
+            );
+        }
+        if results.iter().any(|(_, _, r)| {
+            matches!(
+                r,
+                Err((code, msg)) if is_definite_legacy_dremel_route_error(*code, msg)
+            )
+        }) {
+            return Err((
+                501,
+                "distributed non-associative *Merge aggregate requires all shards to support \
+                 /api/v1/internal/dremel/query (__MV_STATE_MERGE__); upgrade legacy shards or \
+                 readers before running this query across shards"
+                    .into(),
+            ));
+        }
+    }
 
     // Distributed `EXPLAIN` / `EXPLAIN ANALYZE` / `EXPLAIN ESTIMATE` cross-shard aggregation!
     if let Some(emode) = explain_mode
@@ -14474,6 +14809,9 @@ fn execute_scatter_gather_sql_depth_cancellable(
         };
         if plan.numeric.invalid.load(Ordering::Relaxed) {
             return Err((400, crate::query::executor::invalid_numeric_comparison().to_string()));
+        }
+        if let Some(err) = plan.merge_error.get() {
+            return Err((502, err.clone()));
         }
         columns = final_cols;
         out_rows
@@ -15682,9 +16020,11 @@ fn route_clickhouse_jsoneachrow_insert_inner(
     skip_dict_lookup: bool,
 ) -> HttpResponse {
     if coord_request_is_read_only(req) || fwd_hdrs_is_read_only(fwd_hdrs) {
-        return HttpResponse::error_json(
+        return coord_clickhouse_error(
             403,
-            "read-only request: ClickHouse INSERT statements are not permitted",
+            crate::server::clickhouse_tcp::CH_ERR_READONLY,
+            "Cannot execute INSERT query in read-only mode (READONLY)",
+            "JSONEachRow",
         );
     }
     let raw_target_clean = header_part[12..]
@@ -16581,16 +16921,106 @@ fn route_clickhouse_jsoneachrow_insert_inner(
 /// ClickHouse-compatible HTTP SQL interface across the distributed cluster (`GET /?query=...` or `POST /`).
 /// Supports both streaming `INSERT INTO <table> FORMAT JSONEachRow` shard routing (spans & scores)
 /// AND distributed scatter-gather `SELECT ...` queries across all shards!
+fn coord_clickhouse_error(
+    status: u16,
+    code: i32,
+    msg: &str,
+    format_name: &str,
+) -> HttpResponse {
+    let body = if msg.starts_with("Code: ") {
+        if msg.ends_with('\n') {
+            msg.to_string()
+        } else {
+            format!("{msg}\n")
+        }
+    } else {
+        format!("Code: {code}. DB::Exception: {msg}\n")
+    };
+    HttpResponse::bytes(status, "text/plain; charset=utf-8", body.into_bytes())
+        .with_header("X-ClickHouse-Exception-Code", code.to_string())
+        .with_header("X-ClickHouse-Format", format_name)
+}
+
 fn scatter_gather_clickhouse(
     state: &CoordinatorState,
     req: &HttpRequest,
     fwd_hdrs: &[(String, String)],
 ) -> HttpResponse {
-    let q_param = parse_query_param(&req.query, "query").unwrap_or_default();
+    use crate::server::ch_http_format::{
+        apply_inline_settings_readonly, check_clickhouse_readonly_sql,
+        parse_clickhouse_set_statement, parse_request_clickhouse_readonly,
+        resolve_clickhouse_session_key, resolve_effective_readonly, ClickHouseReadOnlyMode,
+        ParsedClickHouseSet,
+    };
+    use crate::server::clickhouse_tcp::{
+        CH_ERR_ACCESS_DENIED, CH_ERR_BAD_ARGUMENTS, CH_ERR_READONLY,
+    };
 
-    // Fast-path: ClickHouse `INSERT INTO <table> ... FORMAT JSONEachRow`
+    let q_param = parse_query_param(&req.query, "query").unwrap_or_default();
+    let default_format = parse_query_param(&req.query, "default_format")
+        .or_else(|| req.headers.get("x-clickhouse-format").cloned())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "TabSeparated".into());
+    let default_fmt_canon =
+        crate::server::ch_http_format::canonical_clickhouse_format_name(&default_format)
+            .unwrap_or("TabSeparated");
+
+    let req_ro = match parse_request_clickhouse_readonly(req) {
+        Ok(r) => r,
+        Err(msg) => {
+            return coord_clickhouse_error(400, CH_ERR_BAD_ARGUMENTS, &msg, default_fmt_canon);
+        }
+    };
+    let actor_key = CoordinatorState::extract_coord_auth_token(req)
+        .map(|tok| crate::codec::base64::hex_encode(&blake3::hash(tok.as_bytes())))
+        .unwrap_or_else(|| "anonymous".to_string());
+    let ch_session_key = resolve_clickhouse_session_key(req, &actor_key);
+    let session_ro = ch_session_key
+        .as_deref()
+        .map(|k| state.ch_http_sessions.get_readonly(k))
+        .unwrap_or(ClickHouseReadOnlyMode::Off);
+    let mut effective_ro = match resolve_effective_readonly(req_ro, session_ro) {
+        Ok(mode) => mode,
+        Err(msg) => {
+            return coord_clickhouse_error(403, CH_ERR_READONLY, msg, default_fmt_canon);
+        }
+    };
+    let mut is_clickhouse_readonly = req_ro.explicit_readonly_setting || session_ro.is_active();
+
+    // Fast-path: ClickHouse `INSERT INTO <table> ... FORMAT Native | JSONEachRow`
     // (supports `?query=INSERT INTO ... FORMAT JSONEachRow` + NDJSON body, multi-line body, OR inline body!)
     if req.method == "POST" {
+        if let Some((ins_fmt, inline_ro)) =
+            crate::server::routes::clickhouse_http_insert_readonly_info(&q_param, &req.body)
+        {
+            if let Some(raw_ro) = inline_ro {
+                match ClickHouseReadOnlyMode::parse_value(&raw_ro) {
+                    Ok(m) => {
+                        if m.is_active() {
+                            is_clickhouse_readonly = true;
+                        }
+                        effective_ro = effective_ro.strictest(m);
+                    }
+                    Err(msg) => {
+                        return coord_clickhouse_error(400, CH_ERR_BAD_ARGUMENTS, &msg, ins_fmt);
+                    }
+                }
+            }
+            if effective_ro.is_active() {
+                let (code, msg) = if is_clickhouse_readonly {
+                    (
+                        CH_ERR_READONLY,
+                        "Cannot execute INSERT query in read-only mode (READONLY)",
+                    )
+                } else {
+                    (
+                        CH_ERR_ACCESS_DENIED,
+                        "read-only request: write and DDL statements are not permitted",
+                    )
+                };
+                return coord_clickhouse_error(403, code, msg, ins_fmt);
+            }
+        }
         let body_str = match std::str::from_utf8(&req.body) {
             Ok(s) => s,
             Err(_) => {
@@ -16619,6 +17049,20 @@ fn scatter_gather_clickhouse(
                     b"Code: 516. DB::Exception: Authentication failed: valid API key required\n"
                         .to_vec(),
                 );
+            }
+            if effective_ro.is_active() {
+                let (code, msg) = if is_clickhouse_readonly {
+                    (
+                        CH_ERR_READONLY,
+                        "Cannot execute INSERT query in read-only mode (READONLY)",
+                    )
+                } else {
+                    (
+                        CH_ERR_ACCESS_DENIED,
+                        "read-only request: write and DDL statements are not permitted",
+                    )
+                };
+                return coord_clickhouse_error(403, code, msg, "JSONEachRow");
             }
             // The coordinator routes these rows without a span write's `lww_scope`, so refuse
             // one instead of storing the rows without it.
@@ -16666,13 +17110,11 @@ fn scatter_gather_clickhouse(
             }
         }
     }
-    let mut format = parse_query_param(&req.query, "default_format")
-        .or_else(|| req.headers.get("x-clickhouse-format").cloned())
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| "TabSeparated".into());
+    let mut format = default_format;
 
-    // Strip optional trailing `FORMAT <fmt>` ClickHouse clause BEFORE substituting parameter values!
-    let (stripped_sql, trailing_fmt) = strip_trailing_clickhouse_format(&sql);
+    // Strip optional trailing `FORMAT <fmt>` / `SETTINGS ...` ClickHouse clause BEFORE substituting parameter values!
+    let (stripped_sql, trailing_fmt, trailing_settings) =
+        crate::server::routes::strip_trailing_clickhouse_format_and_settings(&sql);
     sql = stripped_sql;
     if let Some(tf) = trailing_fmt {
         format = tf;
@@ -16688,6 +17130,157 @@ fn scatter_gather_clickhouse(
             )
             .with_header("X-ClickHouse-Format", "TabSeparated");
     };
+
+    if sql.trim().is_empty() {
+        return HttpResponse::error_json(400, "empty ClickHouse HTTP query");
+    }
+
+    if trailing_settings
+        .iter()
+        .any(|a| a.key.eq_ignore_ascii_case("readonly"))
+    {
+        is_clickhouse_readonly = true;
+    }
+    effective_ro = match apply_inline_settings_readonly(effective_ro, &trailing_settings) {
+        Ok(mode) => mode,
+        Err((status, code, msg)) => {
+            let eff_code = if status == 403 && !is_clickhouse_readonly {
+                CH_ERR_ACCESS_DENIED
+            } else {
+                code
+            };
+            return coord_clickhouse_error(status, eff_code, &msg, canon_fmt);
+        }
+    };
+
+    let ro_code = if is_clickhouse_readonly {
+        CH_ERR_READONLY
+    } else {
+        CH_ERR_ACCESS_DENIED
+    };
+
+    match parse_clickhouse_set_statement(&sql) {
+        ParsedClickHouseSet::NotSet => {}
+        ParsedClickHouseSet::TrajectDbSet | ParsedClickHouseSet::MalformedOrMulti => {
+            if effective_ro.is_active() {
+                let msg = if is_clickhouse_readonly {
+                    "Cannot modify settings in read-only mode (READONLY)"
+                } else {
+                    "read-only request: write and DDL statements are not permitted"
+                };
+                return coord_clickhouse_error(403, ro_code, msg, canon_fmt);
+            }
+            if req.method == "GET" {
+                return coord_clickhouse_error(
+                    405,
+                    CH_ERR_ACCESS_DENIED,
+                    "HTTP GET queries are read-only; use HTTP POST for state-changing SQL statements",
+                    canon_fmt,
+                );
+            }
+        }
+        ParsedClickHouseSet::Settings(assignments) => {
+            if !state.check_coord_auth(req) {
+                return HttpResponse::bytes(
+                    401,
+                    "text/plain; charset=utf-8",
+                    b"Code: 516. DB::Exception: Authentication failed: valid API key required\n"
+                        .to_vec(),
+                );
+            }
+            if req.method == "GET" {
+                if effective_ro.is_active() {
+                    let msg = if is_clickhouse_readonly {
+                        "Cannot modify settings in read-only mode (READONLY)"
+                    } else {
+                        "read-only request: write and DDL statements are not permitted"
+                    };
+                    return coord_clickhouse_error(403, ro_code, msg, canon_fmt);
+                }
+                return coord_clickhouse_error(
+                    405,
+                    CH_ERR_ACCESS_DENIED,
+                    "HTTP GET queries are read-only; use HTTP POST for state-changing SQL statements",
+                    canon_fmt,
+                );
+            }
+            match effective_ro {
+                ClickHouseReadOnlyMode::Strict => {
+                    let msg = if is_clickhouse_readonly {
+                        "Cannot modify settings in read-only mode (READONLY)"
+                    } else {
+                        "read-only request: write and DDL statements are not permitted"
+                    };
+                    return coord_clickhouse_error(403, ro_code, msg, canon_fmt);
+                }
+                ClickHouseReadOnlyMode::AllowSettings => {
+                    if assignments
+                        .iter()
+                        .any(|a| a.key.eq_ignore_ascii_case("readonly"))
+                    {
+                        return coord_clickhouse_error(
+                            403,
+                            CH_ERR_READONLY,
+                            "Cannot modify 'readonly' setting in read-only mode (READONLY)",
+                            canon_fmt,
+                        );
+                    }
+                    return HttpResponse::bytes(200, "text/plain; charset=utf-8", Vec::new())
+                        .with_header("X-ClickHouse-Format", canon_fmt);
+                }
+                ClickHouseReadOnlyMode::Off => {
+                    // Under `readonly=0`, only intercept explicit `SET readonly = ...` statements
+                    // (which latch onto `?session_id=`); leave other `SET` statements to the SQL parser.
+                    if assignments
+                        .iter()
+                        .any(|a| a.key.eq_ignore_ascii_case("readonly"))
+                    {
+                        let mut new_ro = ClickHouseReadOnlyMode::Off;
+                        for a in &assignments {
+                            if a.key.eq_ignore_ascii_case("readonly") {
+                                match ClickHouseReadOnlyMode::parse_value(&a.value) {
+                                    Ok(m) => new_ro = new_ro.strictest(m),
+                                    Err(msg) => {
+                                        return coord_clickhouse_error(
+                                            400,
+                                            CH_ERR_BAD_ARGUMENTS,
+                                            &msg,
+                                            canon_fmt,
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                        if new_ro.is_active()
+                            && let Some(ref sk) = ch_session_key
+                        {
+                            state.ch_http_sessions.record_readonly(sk, new_ro);
+                        }
+                        return HttpResponse::bytes(200, "text/plain; charset=utf-8", Vec::new())
+                            .with_header("X-ClickHouse-Format", canon_fmt);
+                    }
+                }
+            }
+        }
+    }
+
+    if effective_ro.is_active() {
+        if let Err(msg) = check_clickhouse_readonly_sql(&sql) {
+            let eff_msg = if is_clickhouse_readonly {
+                msg
+            } else {
+                "read-only request: write and DDL statements are not permitted"
+            };
+            return coord_clickhouse_error(403, ro_code, eff_msg, canon_fmt);
+        }
+    } else if req.method == "GET" && check_clickhouse_readonly_sql(&sql).is_err() {
+        return coord_clickhouse_error(
+            405,
+            CH_ERR_ACCESS_DENIED,
+            "HTTP GET queries are read-only; use HTTP POST for state-changing SQL statements",
+            canon_fmt,
+        );
+    }
 
     // Substitute ClickHouse HTTP `?param_<name>=<val>` into `{name:Type}` and `%(name)s` safely!
     let ch_params = extract_clickhouse_query_params(&req.query);
@@ -16707,12 +17300,43 @@ fn scatter_gather_clickhouse(
         return HttpResponse::error_json(400, "empty ClickHouse HTTP query");
     }
 
+    if effective_ro.is_active()
+        && let Err(msg) = check_clickhouse_readonly_sql(&sql)
+    {
+        let eff_msg = if is_clickhouse_readonly {
+            msg
+        } else {
+            "read-only request: write and DDL statements are not permitted"
+        };
+        return coord_clickhouse_error(403, ro_code, eff_msg, canon_fmt);
+    } else if !effective_ro.is_active()
+        && req.method == "GET"
+        && check_clickhouse_readonly_sql(&sql).is_err()
+    {
+        return coord_clickhouse_error(
+            405,
+            CH_ERR_ACCESS_DENIED,
+            "HTTP GET queries are read-only; use HTTP POST for state-changing SQL statements",
+            canon_fmt,
+        );
+    }
+
     let mut ch_fwd_hdrs = fwd_hdrs.to_vec();
     if !ch_fwd_hdrs
         .iter()
         .any(|(k, _)| k.eq_ignore_ascii_case("x-trajectdb-sql-dialect"))
     {
         ch_fwd_hdrs.push(("X-TrajectDB-Sql-Dialect".into(), "clickhouse".into()));
+    }
+    if let Some(ro_val) = effective_ro.as_header_value() {
+        ch_fwd_hdrs.retain(|(k, _)| !k.eq_ignore_ascii_case("x-clickhouse-readonly"));
+        ch_fwd_hdrs.push(("x-clickhouse-readonly".into(), ro_val.into()));
+        if !ch_fwd_hdrs
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case("x-trajectdb-read-only"))
+        {
+            ch_fwd_hdrs.push(("x-trajectdb-read-only".into(), "1".into()));
+        }
     }
     let fwd_hdrs = &ch_fwd_hdrs;
 
@@ -16742,6 +17366,9 @@ fn scatter_gather_clickhouse(
 
     let merged = match execute_scatter_gather_sql(state, &sql, None, fwd_hdrs) {
         Ok(m) => m,
+        Err((403, msg)) if effective_ro.is_active() => {
+            return coord_clickhouse_error(403, ro_code, &msg, canon_fmt);
+        }
         Err((code, msg)) => {
             return HttpResponse::bytes(
                 code,
@@ -20592,6 +21219,9 @@ fn route_otlp_write(
     {
         return HttpResponse::error_json(code, &msg);
     }
+    let otlp_branch_target = extract_span_branch_target(req, None);
+    let otlp_fwd_hdrs = with_optional_branch_header(fwd_hdrs, otlp_branch_target.as_deref());
+    let otlp_fwd_hdrs_ref = otlp_fwd_hdrs.as_slice();
     let lww_scope = match state.requested_span_lww_scope(req) {
         Ok(scope) => scope,
         Err((code, msg)) => return HttpResponse::error_json(code, &msg),
@@ -20601,8 +21231,8 @@ fn route_otlp_write(
     {
         return HttpResponse::error_json(400, &e.to_string());
     }
-    let allow_direct_multiraft =
-        state.can_use_direct_multiraft_write(req, otlp_caller_role.as_deref());
+    let allow_direct_multiraft = otlp_branch_target.is_none()
+        && state.can_use_direct_multiraft_write(req, otlp_caller_role.as_deref());
     // As for native span writes: the stamped scope survives only when the coordinator proposes
     // the batch itself, so refuse every other path before anything is written.
     let proposes_directly = state.multi_raft_router.is_some() && allow_direct_multiraft;
@@ -20695,7 +21325,7 @@ fn route_otlp_write(
                             JsonValue::Array(batch.iter().map(|s| s.to_json()).collect())
                                 .to_canonical_string()
                                 .into_bytes();
-                        let sh_hdrs = derive_shard_headers(fwd_hdrs, sid);
+                        let sh_hdrs = derive_shard_headers(otlp_fwd_hdrs_ref, sid);
                         let path = if is_dual {
                             "/api/v1/spans/batch?dedup_span_id=1"
                         } else {
@@ -20709,7 +21339,7 @@ fn route_otlp_write(
                     let payload = JsonValue::Array(batch.iter().map(|s| s.to_json()).collect())
                         .to_canonical_string()
                         .into_bytes();
-                    let sh_hdrs = derive_shard_headers(fwd_hdrs, sid);
+                    let sh_hdrs = derive_shard_headers(otlp_fwd_hdrs_ref, sid);
                     let path = if is_dual {
                         "/api/v1/spans/batch?dedup_span_id=1"
                     } else {
@@ -20933,157 +21563,217 @@ fn expr_has_unmergeable_agg(e: &crate::query::ast::Expr) -> bool {
     }
 }
 
-fn is_dremel_leaf_agg_name(name: &str) -> bool {
+fn is_mv_merge_agg_name(name: &str) -> bool {
     matches!(
         name,
-        "COUNT"
-            | "SUM"
-            | "SUMORNULL"
-            | "SUMORNULLIF"
-            | "SUMIFORNULL"
-            | "SUMKAHAN"
-            | "SUMKAHANIF"
-            | "SUMARRAY"
-            | "SUMFOREACH"
+        "COUNTMERGE"
+            | "COUNTIFMERGE"
+            | "COUNTMERGEIF"
             | "SUMMERGE"
             | "SUMIFMERGE"
-            | "COUNTARRAY"
-            | "COUNTFOREACH"
-            | "COUNTMERGE"
-            | "COUNTIFMERGE"
-            | "MIN"
-            | "MAX"
-            | "MINIF"
-            | "MIN_IF"
-            | "MINORNULL"
-            | "MINORNULLIF"
-            | "MINIFORNULL"
-            | "MINARRAY"
-            | "MINFOREACH"
+            | "SUMMERGEIF"
+            | "AVGMERGE"
+            | "AVGIFMERGE"
             | "MINMERGE"
             | "MINIFMERGE"
-            | "MAXIF"
-            | "MAX_IF"
-            | "MAXORNULL"
-            | "MAXORNULLIF"
-            | "MAXIFORNULL"
-            | "MAXARRAY"
-            | "MAXFOREACH"
             | "MAXMERGE"
             | "MAXIFMERGE"
-            | "AVG"
-            | "AVGORNULL"
-            | "AVGORNULLIF"
-            | "AVGIFORNULL"
-            | "AVGARRAY"
-            | "AVGFOREACH"
-            | "COUNT_IF"
-            | "COUNTIF"
-            | "SUM_IF"
-            | "SUMIF"
-            | "AVG_IF"
-            | "AVGIF"
-            | "UNIQ"
-            | "UNIQIF"
-            | "UNIQ_IF"
-            | "UNIQCOMBINEDIF"
-            | "UNIQCOMBINED64IF"
-            | "UNIQHLL12IF"
-            | "UNIQARRAY"
-            | "UNIQEXACT"
-            | "UNIQ_EXACT"
-            | "UNIQEXACTIF"
-            | "UNIQ_EXACT_IF"
-            | "UNIQCOMBINED"
-            | "UNIQCOMBINED64"
-            | "UNIQHLL12"
-            | "P25"
-            | "P50"
-            | "P75"
-            | "P90"
-            | "P95"
-            | "P99"
-            | "MEDIAN"
-            | "QUANTILE"
-            | "PERCENTILE_DISC_ASC"
-            | "PERCENTILE_DISC_DESC"
-            | "QUANTILEEXACT"
-            | "QUANTILETDIGEST"
-            | "QUANTILEIF"
-            | "QUANTILE_IF"
-            | "QUANTILEEXACTIF"
-            | "QUANTILETDIGESTIF"
-            | "QUANTILEEXACTWEIGHTED"
-            | "QUANTILEEXACTWEIGHTEDIF"
-            | "QUANTILES"
-            | "QUANTILESEXACT"
-            | "QUANTILESTDIGEST"
-            | "QUANTILESIF"
-            | "QUANTILES_IF"
-            | "QUANTILESEXACTIF"
-            | "QUANTILESTDIGESTIF"
-            | "QUANTILESEXACTWEIGHTED"
-            | "QUANTILESEXACTWEIGHTEDIF"
-            | "STDDEV"
-            | "STDDEVPOP"
-            | "STDDEV_POP"
-            | "STDDEVSAMP"
-            | "STDDEV_SAMP"
-            | "VAR"
-            | "VARPOP"
-            | "VAR_POP"
-            | "VARSAMP"
-            | "VAR_SAMP"
-            | "VARIANCE"
-            | "CORR"
-            | "COVARPOP"
-            | "COVAR_POP"
-            | "COVARSAMP"
-            | "COVAR_SAMP"
-            | "PASS_AT_K"
-            | "PASS_POW_K"
-            | "ANY"
-            | "ANYLAST"
-            | "ANY_LAST"
-            | "ANYHEAVY"
-            | "ANYIF"
-            | "ANY_IF"
-            | "ANYLASTIF"
-            | "ANY_LAST_IF"
-            | "ARGMAX"
-            | "ARG_MAX"
-            | "ARGMIN"
-            | "ARG_MIN"
-            | "ARGMAXIF"
-            | "ARG_MAX_IF"
-            | "ARGMINIF"
-            | "ARG_MIN_IF"
-            | "GROUPARRAY"
-            | "GROUP_ARRAY"
-            | "ARRAY_AGG"
-            | "GROUPARRAYIF"
-            | "GROUP_ARRAY_IF"
-            | "GROUPARRAYSORTED"
-            | "GROUP_ARRAY_SORTED"
-            | "GROUPARRAYSORTEDIF"
-            | "GROUP_ARRAY_SORTED_IF"
-            | "GROUPARRAYSORTEDFOREACH"
-            | "GROUP_ARRAY_SORTED_FOR_EACH"
-            | "GROUPARRAYARRAY"
-            | "GROUPARRAYARRAYIF"
-            | "GROUPUNIQARRAY"
-            | "GROUP_UNIQ_ARRAY"
-            | "GROUPUNIQARRAYIF"
-            | "GROUP_UNIQ_ARRAY_IF"
-            | "GROUPUNIQARRAYARRAY"
-            | "GROUPUNIQARRAYARRAYIF"
-            | "STRING_AGG"
-            | "GROUP_CONCAT"
-            | "TOPK"
-            | "TOP_K"
-            | "TOPKIF"
-            | "TOP_K_IF"
+            | "UNIQMERGE"
+            | "UNIQIFMERGE"
+            | "UNIQEXACTMERGE"
+            | "UNIQEXACTIFMERGE"
+            | "QUANTILEMERGE"
+            | "QUANTILESMERGE"
+            | "QUANTILETDIGESTMERGE"
+            | "QUANTILESTDIGESTMERGE"
+            | "QUANTILEEXACTMERGE"
+            | "QUANTILESEXACTMERGE"
+            | "QUANTILEIFMERGE"
+            | "QUANTILEEXACTIFMERGE"
+            | "ARGMAXMERGE"
+            | "ARG_MAX_MERGE"
+            | "ARGMAXIFMERGE"
+            | "ARGMINMERGE"
+            | "ARG_MIN_MERGE"
+            | "ARGMINIFMERGE"
     )
+}
+
+fn is_quantile_merge_agg_name(name: &str) -> bool {
+    matches!(
+        name,
+        "QUANTILEMERGE"
+            | "QUANTILESMERGE"
+            | "QUANTILETDIGESTMERGE"
+            | "QUANTILESTDIGESTMERGE"
+            | "QUANTILEEXACTMERGE"
+            | "QUANTILESEXACTMERGE"
+            | "QUANTILEIFMERGE"
+            | "QUANTILEEXACTIFMERGE"
+    )
+}
+
+fn is_dremel_leaf_agg_name_ex(name: &str, allow_mv_state: bool) -> bool {
+    is_dremel_leaf_agg_name(name)
+        || (allow_mv_state && crate::query::executor::is_mv_state_function(name))
+}
+
+fn is_dremel_leaf_agg_name(name: &str) -> bool {
+    is_mv_merge_agg_name(name)
+        || matches!(
+            name,
+            "COUNT"
+                | "SUM"
+                | "SUM_DISTINCT"
+                | "SUM_DISTINCT_IF"
+                | "SUMORNULL"
+                | "SUMORNULLIF"
+                | "SUMIFORNULL"
+                | "SUMKAHAN"
+                | "SUMKAHANIF"
+                | "SUMARRAY"
+                | "SUMFOREACH"
+                | "COUNTARRAY"
+                | "COUNTFOREACH"
+                | "MIN"
+                | "MAX"
+                | "MINIF"
+                | "MIN_IF"
+                | "MINORNULL"
+                | "MINORNULLIF"
+                | "MINIFORNULL"
+                | "MINARRAY"
+                | "MINFOREACH"
+                | "MAXIF"
+                | "MAX_IF"
+                | "MAXORNULL"
+                | "MAXORNULLIF"
+                | "MAXIFORNULL"
+                | "MAXARRAY"
+                | "MAXFOREACH"
+                | "AVG"
+                | "AVG_DISTINCT"
+                | "AVG_DISTINCT_IF"
+                | "AVGORNULL"
+                | "AVGORNULLIF"
+                | "AVGIFORNULL"
+                | "AVGARRAY"
+                | "AVGFOREACH"
+                | "COUNT_IF"
+                | "COUNTIF"
+                | "SUM_IF"
+                | "SUMIF"
+                | "AVG_IF"
+                | "AVGIF"
+                | "UNIQ"
+                | "UNIQIF"
+                | "UNIQ_IF"
+                | "UNIQCOMBINEDIF"
+                | "UNIQCOMBINED64IF"
+                | "UNIQHLL12IF"
+                | "UNIQARRAY"
+                | "UNIQEXACT"
+                | "UNIQ_EXACT"
+                | "UNIQEXACTIF"
+                | "UNIQ_EXACT_IF"
+                | "UNIQCOMBINED"
+                | "UNIQCOMBINED64"
+                | "UNIQHLL12"
+                | "HLL_SKETCH"
+                | "DDSKETCH"
+                | "EXACT_DISTINCT_SET"
+                | "TOPK_COUNTS"
+                | "WEIGHTED_PAIRS"
+                | "P25"
+                | "P50"
+                | "P75"
+                | "P90"
+                | "P95"
+                | "P99"
+                | "MEDIAN"
+                | "QUANTILE"
+                | "PERCENTILE_DISC_ASC"
+                | "PERCENTILE_DISC_DESC"
+                | "QUANTILEEXACT"
+                | "QUANTILETDIGEST"
+                | "QUANTILEIF"
+                | "QUANTILE_IF"
+                | "QUANTILEEXACTIF"
+                | "QUANTILETDIGESTIF"
+                | "QUANTILEEXACTWEIGHTED"
+                | "QUANTILEEXACTWEIGHTEDIF"
+                | "QUANTILES"
+                | "QUANTILESEXACT"
+                | "QUANTILESTDIGEST"
+                | "QUANTILESIF"
+                | "QUANTILES_IF"
+                | "QUANTILESEXACTIF"
+                | "QUANTILESTDIGESTIF"
+                | "QUANTILESEXACTWEIGHTED"
+                | "QUANTILESEXACTWEIGHTEDIF"
+                | "STDDEV"
+                | "STDDEVPOP"
+                | "STDDEV_POP"
+                | "STDDEVSAMP"
+                | "STDDEV_SAMP"
+                | "VAR"
+                | "VARPOP"
+                | "VAR_POP"
+                | "VARSAMP"
+                | "VAR_SAMP"
+                | "VARIANCE"
+                | "CORR"
+                | "COVARPOP"
+                | "COVAR_POP"
+                | "COVARSAMP"
+                | "COVAR_SAMP"
+                | "PASS_AT_K"
+                | "PASS_POW_K"
+                | "PASS_TOTAL"
+                | "PASS_COUNT"
+                | "ANY"
+                | "ANYLAST"
+                | "ANY_LAST"
+                | "ANYHEAVY"
+                | "ANYIF"
+                | "ANY_IF"
+                | "ANYLASTIF"
+                | "ANY_LAST_IF"
+                | "ARGMAX"
+                | "ARG_MAX"
+                | "ARGMIN"
+                | "ARG_MIN"
+                | "ARGMAXIF"
+                | "ARG_MAX_IF"
+                | "ARGMINIF"
+                | "ARG_MIN_IF"
+                | "GROUPARRAY"
+                | "GROUP_ARRAY"
+                | "ARRAY_AGG"
+                | "GROUPARRAYIF"
+                | "GROUP_ARRAY_IF"
+                | "GROUPARRAYSORTED"
+                | "GROUP_ARRAY_SORTED"
+                | "GROUPARRAYSORTEDIF"
+                | "GROUP_ARRAY_SORTED_IF"
+                | "GROUPARRAYSORTEDFOREACH"
+                | "GROUP_ARRAY_SORTED_FOR_EACH"
+                | "GROUPARRAYARRAY"
+                | "GROUPARRAYARRAYIF"
+                | "GROUPUNIQARRAY"
+                | "GROUP_UNIQ_ARRAY"
+                | "GROUPUNIQARRAYIF"
+                | "GROUP_UNIQ_ARRAY_IF"
+                | "GROUPUNIQARRAYARRAY"
+                | "GROUPUNIQARRAYARRAYIF"
+                | "STRING_AGG"
+                | "STRING_AGG_DISTINCT"
+                | "GROUP_CONCAT"
+                | "TOPK"
+                | "TOP_K"
+                | "TOPKIF"
+                | "TOP_K_IF"
+        )
 }
 
 fn is_dremel_post_scalar_fn(name: &str) -> bool {
@@ -21174,44 +21864,51 @@ fn post_scalar_args_supported(name: &str, args: &[crate::query::ast::Expr]) -> b
         || (args.len() == 3 && crate::query::executor::is_date_add_unit(&args[0]))
 }
 
+#[cfg(test)]
 fn having_expr_supported(e: &crate::query::ast::Expr) -> bool {
-    having_expr_supported_strict(e)
+    having_expr_supported_strict(e, false)
 }
 
-fn having_expr_supported_strict(e: &crate::query::ast::Expr) -> bool {
+fn having_expr_supported_strict(e: &crate::query::ast::Expr, allow_mv_state: bool) -> bool {
     use crate::query::ast::Expr;
-    if !dremel_expr_supported(e) {
+    if !dremel_expr_supported_ex(e, allow_mv_state) {
         return false;
     }
     match e {
         Expr::Function { name, args } => {
-            if is_dremel_leaf_agg_name(name.as_str()) {
+            if is_dremel_leaf_agg_name_ex(name.as_str(), allow_mv_state) {
                 true
             } else {
                 is_dremel_post_scalar_fn(name.as_str())
-                    && args.iter().all(having_expr_supported_strict)
+                    && args
+                        .iter()
+                        .all(|a| having_expr_supported_strict(a, allow_mv_state))
                     && post_scalar_args_supported(name.as_str(), args)
             }
         }
         Expr::Binary { left, op, right } => {
-            // `max(d) + INTERVAL 1 MONTH`: the interval is shifted after the merge (`TRA-87`).
+            // `max(d) + INTERVAL 1 MONTH`: the interval is shifted after the merge.
             if let Some(shift) = crate::query::executor::interval_shift(left, *op, right) {
-                return shift.operands().into_iter().all(having_expr_supported_strict);
+                return shift
+                    .operands()
+                    .into_iter()
+                    .all(|a| having_expr_supported_strict(a, allow_mv_state));
             }
-            having_expr_supported_strict(left) && having_expr_supported_strict(right)
+            having_expr_supported_strict(left, allow_mv_state)
+                && having_expr_supported_strict(right, allow_mv_state)
         }
         Expr::UnaryNeg(x)
         | Expr::Not(x)
         | Expr::Cast { expr: x, .. }
         | Expr::IsNull { expr: x, .. }
         | Expr::InList { expr: x, .. }
-        | Expr::NotInList { expr: x, .. } => having_expr_supported_strict(x),
+        | Expr::NotInList { expr: x, .. } => having_expr_supported_strict(x, allow_mv_state),
         Expr::Between {
             expr, low, high, ..
         } => {
-            having_expr_supported_strict(expr)
-                && having_expr_supported_strict(low)
-                && having_expr_supported_strict(high)
+            having_expr_supported_strict(expr, allow_mv_state)
+                && having_expr_supported_strict(low, allow_mv_state)
+                && having_expr_supported_strict(high, allow_mv_state)
         }
         Expr::Case {
             operand,
@@ -21220,27 +21917,34 @@ fn having_expr_supported_strict(e: &crate::query::ast::Expr) -> bool {
         } => {
             operand
                 .as_deref()
-                .is_none_or(having_expr_supported_strict)
-                && branches
-                    .iter()
-                    .all(|(c, v)| having_expr_supported_strict(c) && having_expr_supported_strict(v))
+                .is_none_or(|o| having_expr_supported_strict(o, allow_mv_state))
+                && branches.iter().all(|(c, v)| {
+                    having_expr_supported_strict(c, allow_mv_state)
+                        && having_expr_supported_strict(v, allow_mv_state)
+                })
                 && else_expr
                     .as_deref()
-                    .is_none_or(having_expr_supported_strict)
+                    .is_none_or(|el| having_expr_supported_strict(el, allow_mv_state))
         }
         _ => true,
     }
 }
 
-/// Returns true if `e` contains ANY aggregate function (even associative ones like COUNT/SUM/MIN/MAX).
+/// Returns true if `e` contains ANY aggregate or `*State` function known to the SQL engine.
+/// Consulting `executor::is_known_agg_function` + `executor::is_mv_state_function` guarantees
+/// fail-closed behavior: no aggregate can silently fall through to raw per-shard concatenation.
 fn expr_contains_any_agg(e: &crate::query::ast::Expr) -> bool {
     use crate::query::ast::Expr;
     match e {
         Expr::CountDistinct(_) | Expr::Window { .. } => true,
         Expr::Function { name, args } => {
-            is_dremel_leaf_agg_name(name.as_str())
+            let up = name.to_ascii_uppercase();
+            crate::query::executor::is_known_agg_function(up.as_str())
+                || crate::query::executor::is_mv_state_function(up.as_str())
+                || crate::query::executor::is_internal_dremel_agg_function(up.as_str())
+                || is_dremel_leaf_agg_name(up.as_str())
                 || matches!(
-                    name.as_str(),
+                    up.as_str(),
                     "HLL_SKETCH"
                         | "DDSKETCH"
                         | "PERCENTILE"
@@ -21256,7 +21960,12 @@ fn expr_contains_any_agg(e: &crate::query::ast::Expr) -> bool {
         Expr::UnaryNeg(x)
         | Expr::Not(x)
         | Expr::Cast { expr: x, .. }
-        | Expr::IsNull { expr: x, .. } => expr_contains_any_agg(x),
+        | Expr::IsNull { expr: x, .. }
+        | Expr::InList { expr: x, .. }
+        | Expr::NotInList { expr: x, .. }
+        | Expr::Lambda { body: x, .. }
+        | Expr::InSubquery { expr: x, .. }
+        | Expr::NotInSubquery { expr: x, .. } => expr_contains_any_agg(x),
         Expr::Between {
             expr, low, high, ..
         } => expr_contains_any_agg(expr) || expr_contains_any_agg(low) || expr_contains_any_agg(high),
@@ -21271,6 +21980,180 @@ fn expr_contains_any_agg(e: &crate::query::ast::Expr) -> bool {
                     .any(|(c, v)| expr_contains_any_agg(c) || expr_contains_any_agg(v))
                 || else_expr.as_deref().is_some_and(expr_contains_any_agg)
         }
+        _ => false,
+    }
+}
+
+fn expr_contains_mv_state(e: &crate::query::ast::Expr) -> bool {
+    use crate::query::ast::Expr;
+    match e {
+        Expr::Function { name, args } => {
+            crate::query::executor::is_mv_state_function(name.to_ascii_uppercase().as_str())
+                || args.iter().any(expr_contains_mv_state)
+        }
+        Expr::Binary { left, right, .. } => {
+            expr_contains_mv_state(left) || expr_contains_mv_state(right)
+        }
+        Expr::UnaryNeg(x)
+        | Expr::Not(x)
+        | Expr::Cast { expr: x, .. }
+        | Expr::IsNull { expr: x, .. }
+        | Expr::InList { expr: x, .. }
+        | Expr::NotInList { expr: x, .. }
+        | Expr::CountDistinct(x)
+        | Expr::Lambda { body: x, .. } => expr_contains_mv_state(x),
+        Expr::Between {
+            expr, low, high, ..
+        } => expr_contains_mv_state(expr) || expr_contains_mv_state(low) || expr_contains_mv_state(high),
+        Expr::Case {
+            operand,
+            branches,
+            else_expr,
+        } => {
+            operand.as_deref().is_some_and(expr_contains_mv_state)
+                || branches
+                    .iter()
+                    .any(|(c, v)| expr_contains_mv_state(c) || expr_contains_mv_state(v))
+                || else_expr.as_deref().is_some_and(expr_contains_mv_state)
+        }
+        _ => false,
+    }
+}
+
+fn select_contains_mv_state(sel: &crate::query::ast::SelectStmt) -> bool {
+    sel.projections.iter().any(|p| match p {
+        crate::query::ast::SelectItem::Expr { expr, .. } => expr_contains_mv_state(expr),
+        _ => false,
+    }) || sel.having.as_ref().is_some_and(expr_contains_mv_state)
+        || sel.order_by.iter().any(|ob| ob.expr.as_ref().is_some_and(expr_contains_mv_state))
+}
+
+fn expr_contains_internal_dremel_agg(e: &crate::query::ast::Expr) -> bool {
+    use crate::query::ast::Expr;
+    match e {
+        Expr::Function { name, args } => {
+            crate::query::executor::is_internal_dremel_agg_function(
+                name.to_ascii_uppercase().as_str(),
+            ) || args.iter().any(expr_contains_internal_dremel_agg)
+        }
+        Expr::Binary { left, right, .. } => {
+            expr_contains_internal_dremel_agg(left) || expr_contains_internal_dremel_agg(right)
+        }
+        Expr::UnaryNeg(x)
+        | Expr::Not(x)
+        | Expr::Cast { expr: x, .. }
+        | Expr::IsNull { expr: x, .. }
+        | Expr::InList { expr: x, .. }
+        | Expr::NotInList { expr: x, .. }
+        | Expr::CountDistinct(x)
+        | Expr::Lambda { body: x, .. } => expr_contains_internal_dremel_agg(x),
+        Expr::Between {
+            expr, low, high, ..
+        } => {
+            expr_contains_internal_dremel_agg(expr)
+                || expr_contains_internal_dremel_agg(low)
+                || expr_contains_internal_dremel_agg(high)
+        }
+        Expr::Case {
+            operand,
+            branches,
+            else_expr,
+        } => {
+            operand.as_deref().is_some_and(expr_contains_internal_dremel_agg)
+                || branches.iter().any(|(c, v)| {
+                    expr_contains_internal_dremel_agg(c) || expr_contains_internal_dremel_agg(v)
+                })
+                || else_expr.as_deref().is_some_and(expr_contains_internal_dremel_agg)
+        }
+        Expr::InSubquery { expr, subquery } | Expr::NotInSubquery { expr, subquery } => {
+            expr_contains_internal_dremel_agg(expr) || select_contains_internal_dremel_agg(subquery)
+        }
+        Expr::Exists(sub) | Expr::ScalarSubquery(sub) => select_contains_internal_dremel_agg(sub),
+        Expr::Window {
+            args,
+            partition_by_exprs,
+            order_by,
+            ..
+        } => {
+            args.iter().any(expr_contains_internal_dremel_agg)
+                || partition_by_exprs.iter().any(expr_contains_internal_dremel_agg)
+                || order_by
+                    .iter()
+                    .any(|ob| ob.expr.as_ref().is_some_and(expr_contains_internal_dremel_agg))
+        }
+        _ => false,
+    }
+}
+
+fn select_contains_internal_dremel_agg(sel: &crate::query::ast::SelectStmt) -> bool {
+    let from_sub = matches!(&sel.from, crate::query::ast::TableRef::Subquery(sub) if select_contains_internal_dremel_agg(sub));
+    from_sub
+        || sel
+            .ctes
+            .iter()
+            .any(|c| select_contains_internal_dremel_agg(&c.query))
+        || sel.joins.iter().any(|j| {
+            matches!(&j.table, crate::query::ast::TableRef::Subquery(sub) if select_contains_internal_dremel_agg(sub))
+                || j.on.as_ref().is_some_and(expr_contains_internal_dremel_agg)
+        })
+        || sel.projections.iter().any(|p| match p {
+            crate::query::ast::SelectItem::Expr { expr, .. } => {
+                expr_contains_internal_dremel_agg(expr)
+            }
+            _ => false,
+        })
+        || sel
+            .where_clause
+            .as_ref()
+            .is_some_and(expr_contains_internal_dremel_agg)
+        || sel
+            .group_by_exprs
+            .iter()
+            .any(expr_contains_internal_dremel_agg)
+        || sel.having.as_ref().is_some_and(expr_contains_internal_dremel_agg)
+        || sel
+            .order_by
+            .iter()
+            .any(|ob| ob.expr.as_ref().is_some_and(expr_contains_internal_dremel_agg))
+        || sel
+            .set_ops
+            .iter()
+            .any(|(_, s)| select_contains_internal_dremel_agg(s))
+}
+
+fn stmt_contains_internal_dremel_agg(stmt: &crate::query::ast::Statement) -> bool {
+    use crate::query::ast::Statement;
+    match stmt {
+        Statement::Select(sel) => select_contains_internal_dremel_agg(sel),
+        Statement::SetOp {
+            left,
+            right,
+            order_by,
+            ..
+        } => {
+            stmt_contains_internal_dremel_agg(left)
+                || stmt_contains_internal_dremel_agg(right)
+                || order_by
+                    .iter()
+                    .any(|ob| ob.expr.as_ref().is_some_and(expr_contains_internal_dremel_agg))
+        }
+        Statement::Explain(inner)
+        | Statement::ExplainAnalyze(inner)
+        | Statement::ExplainEstimate(inner) => stmt_contains_internal_dremel_agg(inner),
+        _ => false,
+    }
+}
+
+fn stmt_contains_mv_state(stmt: &crate::query::ast::Statement) -> bool {
+    use crate::query::ast::Statement;
+    match stmt {
+        Statement::Select(sel) => select_contains_mv_state(sel),
+        Statement::SetOp { left, right, .. } => {
+            stmt_contains_mv_state(left) || stmt_contains_mv_state(right)
+        }
+        Statement::Explain(inner)
+        | Statement::ExplainAnalyze(inner)
+        | Statement::ExplainEstimate(inner) => stmt_contains_mv_state(inner),
         _ => false,
     }
 }
@@ -21461,6 +22344,13 @@ fn is_trace_colocated_group_by_topk(sel: &crate::query::ast::SelectStmt) -> bool
 }
 
 fn select_has_unmergeable_cross_shard_ops(sel: &crate::query::ast::SelectStmt) -> bool {
+    select_has_unmergeable_cross_shard_ops_ex(sel, false)
+}
+
+fn select_has_unmergeable_cross_shard_ops_ex(
+    sel: &crate::query::ast::SelectStmt,
+    allow_mv_state: bool,
+) -> bool {
     if (!sel.joins.is_empty() && !is_trace_colocated_join(sel))
         || !sel.ctes.is_empty()
         || sel.with_rollup
@@ -21469,7 +22359,7 @@ fn select_has_unmergeable_cross_shard_ops(sel: &crate::query::ast::SelectStmt) -
         return true;
     }
     if let Some(ref hav) = sel.having
-        && !having_expr_supported(hav)
+        && !having_expr_supported_strict(hav, allow_mv_state)
     {
         return true;
     }
@@ -21500,7 +22390,7 @@ fn select_has_unmergeable_cross_shard_ops(sel: &crate::query::ast::SelectStmt) -
             if expr_has_unmergeable_agg(expr) {
                 return true;
             }
-            if expr_contains_any_agg(expr) && !dremel_expr_supported(expr) {
+            if expr_contains_any_agg(expr) && !dremel_expr_supported_ex(expr, allow_mv_state) {
                 return true;
             }
         }
@@ -21554,7 +22444,7 @@ fn select_has_unmergeable_cross_shard_ops(sel: &crate::query::ast::SelectStmt) -
     false
 }
 
-fn dremel_expr_supported(e: &crate::query::ast::Expr) -> bool {
+fn dremel_expr_supported_ex(e: &crate::query::ast::Expr, allow_mv_state: bool) -> bool {
     use crate::query::ast::{BinOp, Expr};
     match e {
         Expr::Literal(_) | Expr::Column(_) | Expr::JsonExtract { .. } => true,
@@ -21562,22 +22452,26 @@ fn dremel_expr_supported(e: &crate::query::ast::Expr) -> bool {
             !expr_contains_any_agg(inner) && format_expr_sql(inner).is_some()
         }
         Expr::Function { name, args } => {
-            if is_dremel_leaf_agg_name(name.as_str()) {
+            if is_dremel_leaf_agg_name_ex(name.as_str(), allow_mv_state) {
                 args.iter()
                     .all(|a| !expr_contains_any_agg(a) && format_expr_sql(a).is_some())
             } else if expr_contains_any_agg(e) {
                 is_dremel_post_scalar_fn(name.as_str())
-                    && args.iter().all(dremel_expr_supported)
+                    && args
+                        .iter()
+                        .all(|a| dremel_expr_supported_ex(a, allow_mv_state))
                     && post_scalar_args_supported(name.as_str(), args)
             } else {
                 format_expr_sql(e).is_some()
             }
         }
         Expr::Binary { left, op, right } => {
-            // A date shift resolves its date and interval operands after the merge, so an
-            // aggregate count (`INTERVAL(max(k), 'month')`) is supported (`TRA-87`).
+            // A date shift resolves its date and interval operands after the merge.
             if let Some(shift) = crate::query::executor::interval_shift(left, *op, right) {
-                return shift.operands().into_iter().all(dremel_expr_supported);
+                return shift
+                    .operands()
+                    .into_iter()
+                    .all(|a| dremel_expr_supported_ex(a, allow_mv_state));
             }
             matches!(
                 op,
@@ -21603,28 +22497,37 @@ fn dremel_expr_supported(e: &crate::query::ast::Expr) -> bool {
                     | BinOp::IRegex
                     | BinOp::NotRegex
                     | BinOp::NotIRegex
-            ) && dremel_expr_supported(left)
-                && dremel_expr_supported(right)
+            ) && dremel_expr_supported_ex(left, allow_mv_state)
+                && dremel_expr_supported_ex(right, allow_mv_state)
         }
         Expr::UnaryNeg(x)
         | Expr::Not(x)
         | Expr::Cast { expr: x, .. }
         | Expr::IsNull { expr: x, .. }
         | Expr::InList { expr: x, .. }
-        | Expr::NotInList { expr: x, .. } => dremel_expr_supported(x),
+        | Expr::NotInList { expr: x, .. } => dremel_expr_supported_ex(x, allow_mv_state),
         Expr::Between {
             expr, low, high, ..
-        } => dremel_expr_supported(expr) && dremel_expr_supported(low) && dremel_expr_supported(high),
+        } => {
+            dremel_expr_supported_ex(expr, allow_mv_state)
+                && dremel_expr_supported_ex(low, allow_mv_state)
+                && dremel_expr_supported_ex(high, allow_mv_state)
+        }
         Expr::Case {
             operand,
             branches,
             else_expr,
         } => {
-            operand.as_deref().is_none_or(dremel_expr_supported)
-                && branches
-                    .iter()
-                    .all(|(c, v)| dremel_expr_supported(c) && dremel_expr_supported(v))
-                && else_expr.as_deref().is_none_or(dremel_expr_supported)
+            operand
+                .as_deref()
+                .is_none_or(|o| dremel_expr_supported_ex(o, allow_mv_state))
+                && branches.iter().all(|(c, v)| {
+                    dremel_expr_supported_ex(c, allow_mv_state)
+                        && dremel_expr_supported_ex(v, allow_mv_state)
+                })
+                && else_expr
+                    .as_deref()
+                    .is_none_or(|el| dremel_expr_supported_ex(el, allow_mv_state))
         }
         _ => false,
     }
@@ -21837,6 +22740,440 @@ enum ForEachOp {
     Sorted { limit: Option<usize> },
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum DistinctValKey {
+    Null,
+    Bool(bool),
+    Int(i64),
+    FloatBits(u64),
+    Str(String),
+}
+
+fn distinct_val_key(v: &JsonValue) -> DistinctValKey {
+    match v {
+        JsonValue::Null => DistinctValKey::Null,
+        JsonValue::Bool(b) => DistinctValKey::Bool(*b),
+        JsonValue::Int(i) => DistinctValKey::Int(*i),
+        JsonValue::Float(f) => {
+            if f.is_nan() {
+                DistinctValKey::FloatBits(f64::NAN.to_bits())
+            } else if *f == 0.0 {
+                DistinctValKey::Int(0)
+            } else if f.is_finite()
+                && f.fract() == 0.0
+                && *f >= (i64::MIN as f64)
+                && *f < 9_223_372_036_854_775_808.0
+                && ((*f as i64) as f64) == *f
+            {
+                DistinctValKey::Int(*f as i64)
+            } else {
+                DistinctValKey::FloatBits(f.to_bits())
+            }
+        }
+        JsonValue::String(s) => DistinctValKey::Str(s.clone()),
+        other => DistinctValKey::Str(other.to_canonical_string()),
+    }
+}
+
+enum MvStateAcc {
+    Empty,
+    Mv(Box<crate::storage::materialized_views::AggregateState>),
+    ChAvg {
+        sum: f64,
+        cnt: i64,
+    },
+    ChUniq {
+        vals: Vec<JsonValue>,
+        seen: HashSet<DistinctValKey>,
+    },
+    ChArgExtreme {
+        want_max: bool,
+        key: Option<JsonValue>,
+        val: JsonValue,
+    },
+    ChQuantileVals(Vec<f64>),
+    ScalarIntSum(i64),
+    ScalarMin(JsonValue),
+    ScalarMax(JsonValue),
+    ScalarFirst(JsonValue),
+    Error(String),
+}
+
+impl MvStateAcc {
+    fn error_message(&self) -> Option<&str> {
+        match self {
+            MvStateAcc::Error(msg) => Some(msg.as_str()),
+            _ => None,
+        }
+    }
+
+    fn from_json(v: &JsonValue) -> Self {
+        if matches!(v, JsonValue::Null) {
+            return MvStateAcc::Empty;
+        }
+        let JsonValue::Object(m) = v else {
+            return MvStateAcc::Error(format!(
+                "corrupt MV partial state: expected object or null, got {}",
+                v.to_canonical_string()
+            ));
+        };
+        if let Some(inner) = m.get("__tdb_mv_state__") {
+            return match crate::storage::materialized_views::AggregateState::from_json(inner) {
+                Ok(s) => MvStateAcc::Mv(Box::new(s)),
+                Err(e) => MvStateAcc::Error(format!("corrupt MV partial state: {e}")),
+            };
+        }
+        if let Some(kind_v) = m.get("__ch_state__") {
+            let Some(kind) = kind_v.as_str() else {
+                return MvStateAcc::Error("corrupt CH partial state: non-string kind".into());
+            };
+            match kind {
+                "avg" => {
+                    let Some(sum) = m.get("sum").and_then(|x| x.as_f64()) else {
+                        return MvStateAcc::Error("corrupt CH avg partial state: invalid sum".into());
+                    };
+                    let Some(cnt) = m.get("cnt").and_then(|x| x.as_i64()) else {
+                        return MvStateAcc::Error("corrupt CH avg partial state: invalid cnt".into());
+                    };
+                    return MvStateAcc::ChAvg { sum, cnt };
+                }
+                "uniqSet" => {
+                    let Some(JsonValue::Array(items)) = m.get("items") else {
+                        return MvStateAcc::Error(
+                            "corrupt CH uniqSet partial state: invalid items".into(),
+                        );
+                    };
+                    let mut vals = Vec::new();
+                    let mut seen = HashSet::new();
+                    for it in items {
+                        if !matches!(it, JsonValue::Null) && seen.insert(distinct_val_key(it)) {
+                            vals.push(it.clone());
+                        }
+                    }
+                    return MvStateAcc::ChUniq { vals, seen };
+                }
+                "argMax" | "argMin" => {
+                    let want_max = kind == "argMax";
+                    let key = m
+                        .get("key")
+                        .filter(|k| !matches!(k, JsonValue::Null))
+                        .cloned();
+                    let val = m.get("val").cloned().unwrap_or(JsonValue::Null);
+                    return MvStateAcc::ChArgExtreme { want_max, key, val };
+                }
+                "quantileVals" => {
+                    let Some(JsonValue::Array(arr)) = m.get("vals") else {
+                        return MvStateAcc::Error(
+                            "corrupt CH quantileVals partial state: invalid vals".into(),
+                        );
+                    };
+                    let mut vals = Vec::with_capacity(arr.len());
+                    for x in arr {
+                        let Some(f) = x.as_f64() else {
+                            return MvStateAcc::Error(
+                                "corrupt CH quantileVals partial state: non-numeric entry".into(),
+                            );
+                        };
+                        vals.push(f);
+                    }
+                    return MvStateAcc::ChQuantileVals(vals);
+                }
+                other => {
+                    return MvStateAcc::Error(format!(
+                        "unsupported CH partial state kind '{other}'"
+                    ));
+                }
+            }
+        }
+        if let Some(skind_v) = m.get("__tdb_scalar_merge__") {
+            let Some(skind) = skind_v.as_str() else {
+                return MvStateAcc::Error(
+                    "corrupt scalar merge partial state: non-string kind".into(),
+                );
+            };
+            let val = m.get("v").cloned().unwrap_or(JsonValue::Null);
+            return match skind {
+                "int_sum" => match val {
+                    JsonValue::Null => MvStateAcc::ScalarIntSum(0),
+                    other => match other.as_i64() {
+                        Some(i) => MvStateAcc::ScalarIntSum(i),
+                        None => MvStateAcc::Error(
+                            "corrupt scalar int_sum partial state: non-integer value".into(),
+                        ),
+                    },
+                },
+                "min" => MvStateAcc::ScalarMin(val),
+                "max" => MvStateAcc::ScalarMax(val),
+                "first" => MvStateAcc::ScalarFirst(val),
+                other => MvStateAcc::Error(format!(
+                    "unsupported scalar merge partial state kind '{other}'"
+                )),
+            };
+        }
+        MvStateAcc::Error("corrupt MV partial state: unrecognized state object".into())
+    }
+
+    fn merge_from(&mut self, incoming: MvStateAcc) {
+        if matches!(self, MvStateAcc::Error(_)) {
+            return;
+        }
+        if matches!(incoming, MvStateAcc::Error(_)) {
+            *self = incoming;
+            return;
+        }
+        if matches!(incoming, MvStateAcc::Empty) {
+            return;
+        }
+        if matches!(self, MvStateAcc::Empty) {
+            *self = incoming;
+            return;
+        }
+        let mut merge_err: Option<String> = None;
+        match (&mut *self, incoming) {
+            (MvStateAcc::Mv(a), MvStateAcc::Mv(b)) => {
+                if let Err(e) = a.merge(&b) {
+                    merge_err = Some(format!("failed to merge MV partial states: {e}"));
+                }
+            }
+            (
+                MvStateAcc::ChAvg { sum, cnt },
+                MvStateAcc::ChAvg { sum: s2, cnt: c2 },
+            ) => {
+                *sum += s2;
+                *cnt = cnt.saturating_add(c2);
+            }
+            (
+                MvStateAcc::ChUniq { vals, seen },
+                MvStateAcc::ChUniq { vals: v2, .. },
+            ) => {
+                for it in v2 {
+                    if !matches!(it, JsonValue::Null) && seen.insert(distinct_val_key(&it)) {
+                        vals.push(it);
+                    }
+                }
+            }
+            (
+                MvStateAcc::ChArgExtreme {
+                    want_max: w1,
+                    key,
+                    val,
+                },
+                MvStateAcc::ChArgExtreme {
+                    want_max: w2,
+                    key: cand_key,
+                    val: v2,
+                },
+            ) if *w1 == w2 => {
+                if let Some(cand_k) = cand_key {
+                    let take = match key {
+                        None => true,
+                        Some(bk) => {
+                            let ord = cell_sort_cmp(&cand_k, bk);
+                            if *w1 {
+                                ord == std::cmp::Ordering::Greater
+                            } else {
+                                ord == std::cmp::Ordering::Less
+                            }
+                        }
+                    };
+                    if take {
+                        *key = Some(cand_k);
+                        *val = v2;
+                    }
+                }
+            }
+            (MvStateAcc::ChQuantileVals(a), MvStateAcc::ChQuantileVals(b)) => {
+                a.extend(b);
+            }
+            (MvStateAcc::ScalarIntSum(a), MvStateAcc::ScalarIntSum(b)) => {
+                *a = a.saturating_add(b);
+            }
+            (MvStateAcc::ScalarMin(a), MvStateAcc::ScalarMin(b)) => {
+                if matches!(a, JsonValue::Null)
+                    || (!matches!(b, JsonValue::Null)
+                        && cell_sort_cmp(&b, a) == std::cmp::Ordering::Less)
+                {
+                    *a = b;
+                }
+            }
+            (MvStateAcc::ScalarMax(a), MvStateAcc::ScalarMax(b)) => {
+                if matches!(a, JsonValue::Null)
+                    || (!matches!(b, JsonValue::Null)
+                        && cell_sort_cmp(&b, a) == std::cmp::Ordering::Greater)
+                {
+                    *a = b;
+                }
+            }
+            (MvStateAcc::ScalarFirst(a), MvStateAcc::ScalarFirst(b)) => {
+                if matches!(a, JsonValue::Null) && !matches!(b, JsonValue::Null) {
+                    *a = b;
+                }
+            }
+            (lhs, _) => {
+                *lhs = MvStateAcc::Error(
+                    "mismatched MV partial state kinds across shards".into(),
+                );
+            }
+        }
+        if let Some(err) = merge_err {
+            *self = MvStateAcc::Error(err);
+        }
+    }
+
+    fn to_wire_json(&self) -> JsonValue {
+        match self {
+            MvStateAcc::Empty | MvStateAcc::Error(_) => JsonValue::Null,
+            MvStateAcc::Mv(st) => {
+                let mut m = BTreeMap::new();
+                m.insert("__tdb_mv_state__".into(), st.to_json());
+                JsonValue::Object(m)
+            }
+            MvStateAcc::ChAvg { sum, cnt } => {
+                let mut m = BTreeMap::new();
+                m.insert("__ch_state__".into(), JsonValue::String("avg".into()));
+                m.insert("sum".into(), JsonValue::Float(*sum));
+                m.insert("cnt".into(), JsonValue::Int(*cnt));
+                JsonValue::Object(m)
+            }
+            MvStateAcc::ChUniq { vals, .. } => {
+                let mut m = BTreeMap::new();
+                m.insert("__ch_state__".into(), JsonValue::String("uniqSet".into()));
+                m.insert("items".into(), JsonValue::Array(vals.clone()));
+                JsonValue::Object(m)
+            }
+            MvStateAcc::ChArgExtreme { want_max, key, val } => {
+                let mut m = BTreeMap::new();
+                m.insert(
+                    "__ch_state__".into(),
+                    JsonValue::String(if *want_max { "argMax" } else { "argMin" }.into()),
+                );
+                m.insert("val".into(), val.clone());
+                m.insert("key".into(), key.clone().unwrap_or(JsonValue::Null));
+                JsonValue::Object(m)
+            }
+            MvStateAcc::ChQuantileVals(vals) => {
+                let mut m = BTreeMap::new();
+                m.insert(
+                    "__ch_state__".into(),
+                    JsonValue::String("quantileVals".into()),
+                );
+                m.insert(
+                    "vals".into(),
+                    JsonValue::Array(vals.iter().map(|&f| JsonValue::Float(f)).collect()),
+                );
+                JsonValue::Object(m)
+            }
+            MvStateAcc::ScalarIntSum(v) => JsonValue::Int(*v),
+            MvStateAcc::ScalarMin(v) | MvStateAcc::ScalarMax(v) | MvStateAcc::ScalarFirst(v) => {
+                v.clone()
+            }
+        }
+    }
+
+    fn finalize_for_merge(&self, merge_fn: &str, q_params: &[f64]) -> JsonValue {
+        match self {
+            MvStateAcc::Error(_) => JsonValue::Null,
+            MvStateAcc::Empty => match merge_fn {
+                "COUNTMERGE" | "COUNTIFMERGE" | "COUNTMERGEIF" | "UNIQMERGE"
+                | "UNIQIFMERGE" | "UNIQEXACTMERGE" | "UNIQEXACTIFMERGE" => JsonValue::Int(0),
+                "SUMMERGE" | "SUMIFMERGE" | "SUMMERGEIF" => JsonValue::Float(0.0),
+                _ => JsonValue::Null,
+            },
+            MvStateAcc::Mv(st) => {
+                if is_quantile_merge_agg_name(merge_fn)
+                    && !q_params.is_empty()
+                    && let crate::storage::materialized_views::AggregateState::Quantile(qs) =
+                        st.as_ref()
+                {
+                    let norm_p = |q: f64| if q > 1.0 { q / 100.0 } else { q }.clamp(0.0, 1.0);
+                    let is_multi = matches!(
+                        merge_fn,
+                        "QUANTILESTDIGESTMERGE" | "QUANTILESMERGE" | "QUANTILESEXACTMERGE"
+                    );
+                    if q_params.len() == 1 && !is_multi {
+                        return qs
+                            .quantile(norm_p(q_params[0]))
+                            .map(JsonValue::Float)
+                            .unwrap_or(JsonValue::Null);
+                    }
+                    return JsonValue::Array(
+                        q_params
+                            .iter()
+                            .map(|&p| {
+                                qs.quantile(norm_p(p))
+                                    .map(JsonValue::Float)
+                                    .unwrap_or(JsonValue::Null)
+                            })
+                            .collect(),
+                    );
+                }
+                st.finalize()
+            }
+            MvStateAcc::ChAvg { sum, cnt } => {
+                if *cnt == 0 {
+                    JsonValue::Null
+                } else {
+                    JsonValue::Float(*sum / (*cnt as f64))
+                }
+            }
+            MvStateAcc::ChUniq { vals, .. } => JsonValue::Int(vals.len() as i64),
+            MvStateAcc::ChArgExtreme { val, .. } => val.clone(),
+            MvStateAcc::ChQuantileVals(all_vals) => {
+                let qs: Vec<f64> = if q_params.is_empty() {
+                    vec![0.5]
+                } else {
+                    q_params.to_vec()
+                };
+                let as_pct = |q: f64| if q <= 1.0 { q * 100.0 } else { q };
+                let as_level = crate::eval::stats::quantile_exact_ch_level;
+                let is_multi = matches!(
+                    merge_fn,
+                    "QUANTILESTDIGESTMERGE" | "QUANTILESMERGE" | "QUANTILESEXACTMERGE"
+                );
+                let is_ch_exact = matches!(
+                    merge_fn,
+                    "QUANTILEEXACTMERGE" | "QUANTILESEXACTMERGE" | "QUANTILEEXACTIFMERGE"
+                );
+                if !is_multi && qs.len() == 1 {
+                    return if all_vals.is_empty() {
+                        JsonValue::Null
+                    } else if is_ch_exact {
+                        JsonValue::Float(crate::eval::stats::quantile_exact_ch_at_level(
+                            all_vals,
+                            as_level(qs[0]),
+                        ))
+                    } else {
+                        JsonValue::Float(crate::eval::stats::percentile(all_vals, as_pct(qs[0])))
+                    };
+                }
+                JsonValue::Array(
+                    qs.into_iter()
+                        .map(|q| {
+                            if all_vals.is_empty() {
+                                JsonValue::Null
+                            } else if is_ch_exact {
+                                JsonValue::Float(crate::eval::stats::quantile_exact_ch_at_level(
+                                    all_vals,
+                                    as_level(q),
+                                ))
+                            } else {
+                                JsonValue::Float(crate::eval::stats::percentile(
+                                    all_vals,
+                                    as_pct(q),
+                                ))
+                            }
+                        })
+                        .collect(),
+                )
+            }
+            MvStateAcc::ScalarIntSum(v) => JsonValue::Int(*v),
+            MvStateAcc::ScalarMin(v) | MvStateAcc::ScalarMax(v) | MvStateAcc::ScalarFirst(v) => {
+                v.clone()
+            }
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 enum DremelAggKind {
     GroupKey,
@@ -21849,6 +23186,11 @@ enum DremelAggKind {
     Hll,
     /// Exact union of shard key sets. HLL decoding is reserved for legacy shard responses.
     ExactDistinct,
+    /// Unbounded exact distinct values (preserving typed `JsonValue`) for `SUM(DISTINCT)`,
+    /// `AVG(DISTINCT)`, `STRING_AGG(DISTINCT)`, and `EXACT_DISTINCT_SET`.
+    ExactUniqValues,
+    /// Partial `AggregateState` / `__ch_state__` / scalar fallback state merge for `*Merge` & `*State`.
+    MvStateMerge,
     DdSketch,
     /// Exact weighted `(value, weight)` histogram merge for `quantileExactWeighted*`.
     WeightedPairs,
@@ -21858,7 +23200,7 @@ enum DremelAggKind {
     ArgExtreme { ord_idx: usize, want_max: bool },
     /// Exact distributed `GROUPARRAY`/`GROUPARRAYIF`/`STRING_AGG` concatenation (bounded).
     ArrayConcat { limit: Option<usize> },
-    /// Exact unbounded array concatenation for distributed `PERCENTILE_DISC` (>100k per group, `TRA-57`).
+    /// Exact unbounded array concatenation for distributed `PERCENTILE_DISC` (>100k per group).
     ExactUnboundedArray,
     /// Exact distributed `GROUPARRAYSORTED`/`GROUPARRAYSORTEDIF` global sorted top-N merge.
     ArraySorted { limit: Option<usize> },
@@ -21885,6 +23227,11 @@ enum DremelAcc {
         set: HashSet<String>,
         hll: Option<Box<HllSketch>>,
     },
+    ExactUniqValues {
+        vals: Vec<JsonValue>,
+        seen: HashSet<DistinctValKey>,
+    },
+    MvState(MvStateAcc),
     Dd(Box<DdSketch>),
     WeightedPairs(BTreeMap<u64, (f64, f64)>),
     ChanVar {
@@ -21947,6 +23294,22 @@ impl DremelAcc {
                     hll: None,
                 },
             },
+            DremelAggKind::ExactUniqValues => {
+                let mut vals = Vec::new();
+                let mut seen = HashSet::new();
+                if let JsonValue::Array(arr) = v {
+                    for item in arr {
+                        if matches!(item, JsonValue::Null) {
+                            continue;
+                        }
+                        if seen.insert(distinct_val_key(&item)) {
+                            vals.push(item);
+                        }
+                    }
+                }
+                DremelAcc::ExactUniqValues { vals, seen }
+            }
+            DremelAggKind::MvStateMerge => DremelAcc::MvState(MvStateAcc::from_json(&v)),
             DremelAggKind::DdSketch => {
                 let sk = v
                     .as_str()
@@ -22171,6 +23534,11 @@ impl DremelAcc {
                 set: HashSet::new(),
                 hll: None,
             },
+            DremelAggKind::ExactUniqValues => DremelAcc::ExactUniqValues {
+                vals: Vec::new(),
+                seen: HashSet::new(),
+            },
+            DremelAggKind::MvStateMerge => DremelAcc::MvState(MvStateAcc::Empty),
             DremelAggKind::DdSketch => DremelAcc::Dd(Box::new(DdSketch::new(0.01))),
             DremelAggKind::WeightedPairs => DremelAcc::WeightedPairs(BTreeMap::new()),
             DremelAggKind::ChanVar { .. } => DremelAcc::ChanVar {
@@ -22225,6 +23593,8 @@ impl DremelAcc {
                 Some(h) => JsonValue::Int(h.estimate() as i64),
                 None => JsonValue::Int(set.len() as i64),
             },
+            DremelAcc::ExactUniqValues { vals, .. } => JsonValue::Array(vals.clone()),
+            DremelAcc::MvState(ms) => ms.to_wire_json(),
             DremelAcc::Dd(d) => JsonValue::String(d.to_wire_b64()),
             DremelAcc::WeightedPairs(m) => JsonValue::Array(
                 m.values()
@@ -22265,6 +23635,8 @@ impl DremelAcc {
                 Some(h) => JsonValue::Int(h.estimate() as i64),
                 None => JsonValue::Int(set.len() as i64),
             },
+            DremelAcc::ExactUniqValues { vals, .. } => JsonValue::Array(vals),
+            DremelAcc::MvState(ms) => ms.to_wire_json(),
             DremelAcc::Dd(d) => JsonValue::String(d.to_wire_b64()),
             DremelAcc::WeightedPairs(m) => JsonValue::Array(
                 m.into_values()
@@ -22308,6 +23680,33 @@ enum FinalColSpec {
     HllCount {
         name: String,
         map_idx: usize,
+    },
+    HllSketch {
+        name: String,
+        map_idx: usize,
+    },
+    SumOrZero {
+        name: String,
+        map_idx: usize,
+    },
+    SumDistinct {
+        name: String,
+        map_idx: usize,
+    },
+    AvgDistinct {
+        name: String,
+        map_idx: usize,
+    },
+    StringJoinDistinct {
+        name: String,
+        map_idx: usize,
+        sep: String,
+    },
+    MvStateMerge {
+        name: String,
+        map_idx: usize,
+        merge_fn: String,
+        q_params: Vec<f64>,
     },
     Quantile {
         name: String,
@@ -22395,6 +23794,12 @@ impl FinalColSpec {
             FinalColSpec::Direct { name, .. }
             | FinalColSpec::Avg { name, .. }
             | FinalColSpec::HllCount { name, .. }
+            | FinalColSpec::HllSketch { name, .. }
+            | FinalColSpec::SumOrZero { name, .. }
+            | FinalColSpec::SumDistinct { name, .. }
+            | FinalColSpec::AvgDistinct { name, .. }
+            | FinalColSpec::StringJoinDistinct { name, .. }
+            | FinalColSpec::MvStateMerge { name, .. }
             | FinalColSpec::Quantile { name, .. }
             | FinalColSpec::Quantiles { name, .. }
             | FinalColSpec::Variance { name, .. }
@@ -22431,6 +23836,8 @@ struct NumericComparisons {
 
 struct DremelPlan {
     numeric: NumericComparisons,
+    merge_error: std::sync::OnceLock<String>,
+    uses_internal_mv_state_merge: bool,
     map_sql: String,
     map_kinds: Vec<DremelAggKind>,
     final_specs: Vec<FinalColSpec>,
@@ -22440,6 +23847,7 @@ struct DremelPlan {
     /// Lookup from canonical group-key expression SQL / alias -> `map_idx` for post-agg expressions.
     group_key_map: Vec<(String, usize)>,
     has_group_by: bool,
+    allow_mv_state: bool,
     late_payload: Option<LatePayloadPass>,
     sql_dialect: crate::query::lexer::SqlDialect,
 }
@@ -22878,6 +24286,8 @@ fn canonical_agg_fn_name(name: &str) -> String {
         "ANY_LAST" => "ANYLAST".into(),
         "ANY_LAST_IF" => "ANYLASTIF".into(),
         "GROUP_CONCAT" => "STRING_AGG".into(),
+        "ARG_MAX_MERGE" => "ARGMAXMERGE".into(),
+        "ARG_MIN_MERGE" => "ARGMINMERGE".into(),
         _ => up,
     }
 }
@@ -23018,6 +24428,8 @@ fn register_dremel_leaf_agg(
     map_dedup: &mut HashMap<String, usize>,
     having_aggs: &mut Vec<(String, FinalColSpec)>,
     sql_dialect: crate::query::lexer::SqlDialect,
+    allow_mv_state: bool,
+    allow_internal_mv_state_merge: bool,
 ) -> Option<FinalColSpec> {
     use crate::query::ast::{Expr, Literal};
     let format_expr_sql = |e: &Expr| format_expr_sql_with_dialect(e, sql_dialect);
@@ -23204,6 +24616,9 @@ fn register_dremel_leaf_agg(
                     Expr::Literal(Literal::Int(i)) => *i as f64,
                     _ => return None,
                 };
+                if !q_raw.is_finite() || !(0.0..=100.0).contains(&q_raw) {
+                    return None;
+                }
                 let level = crate::eval::stats::quantile_exact_ch_level(q_raw);
                 let arg_sql = format_expr_sql(&args[1])?;
                 let arg_key = canonical_expr_key(&args[1])?;
@@ -23233,6 +24648,9 @@ fn register_dremel_leaf_agg(
                     Expr::Literal(Literal::Int(i)) => *i as f64,
                     _ => return None,
                 };
+                if !q_raw.is_finite() || !(0.0..=100.0).contains(&q_raw) {
+                    return None;
+                }
                 let q_pct = if q_raw <= 1.0 { q_raw * 100.0 } else { q_raw };
                 let arg_sql = format_expr_sql(&args[1])?;
                 let arg_key = canonical_expr_key(&args[1])?;
@@ -23297,6 +24715,9 @@ fn register_dremel_leaf_agg(
                         Expr::Literal(Literal::Int(i)) => *i as f64,
                         _ => return None,
                     };
+                    if !q_raw.is_finite() || !(0.0..=100.0).contains(&q_raw) {
+                        return None;
+                    }
                     levels.push(crate::eval::stats::quantile_exact_ch_level(q_raw));
                 }
                 let val_arg = args.last()?;
@@ -23330,6 +24751,9 @@ fn register_dremel_leaf_agg(
                         Expr::Literal(Literal::Int(i)) => *i as f64,
                         _ => return None,
                     };
+                    if !q_raw.is_finite() || !(0.0..=100.0).contains(&q_raw) {
+                        return None;
+                    }
                     q_pcts.push(if q_raw <= 1.0 { q_raw * 100.0 } else { q_raw });
                 }
                 let val_arg = args.last()?;
@@ -23361,6 +24785,9 @@ fn register_dremel_leaf_agg(
                     Expr::Literal(Literal::Int(i)) => *i as f64,
                     _ => return None,
                 };
+                if !q_raw.is_finite() || !(0.0..=100.0).contains(&q_raw) {
+                    return None;
+                }
                 let level = crate::eval::stats::quantile_exact_ch_level(q_raw);
                 let val_sql = format_expr_sql(&args[1])?;
                 let cond_sql = format_expr_sql(&args[2])?;
@@ -23396,6 +24823,9 @@ fn register_dremel_leaf_agg(
                     Expr::Literal(Literal::Int(i)) => *i as f64,
                     _ => return None,
                 };
+                if !q_raw.is_finite() || !(0.0..=100.0).contains(&q_raw) {
+                    return None;
+                }
                 let q_pct = if q_raw <= 1.0 { q_raw * 100.0 } else { q_raw };
                 let val_sql = format_expr_sql(&args[1])?;
                 let cond_sql = format_expr_sql(&args[2])?;
@@ -23431,6 +24861,9 @@ fn register_dremel_leaf_agg(
                         Expr::Literal(Literal::Int(i)) => *i as f64,
                         _ => return None,
                     };
+                    if !q_raw.is_finite() || !(0.0..=100.0).contains(&q_raw) {
+                        return None;
+                    }
                     levels.push(crate::eval::stats::quantile_exact_ch_level(q_raw));
                 }
                 let val_arg = &args[args.len() - 2];
@@ -23471,6 +24904,9 @@ fn register_dremel_leaf_agg(
                         Expr::Literal(Literal::Int(i)) => *i as f64,
                         _ => return None,
                     };
+                    if !q_raw.is_finite() || !(0.0..=100.0).contains(&q_raw) {
+                        return None;
+                    }
                     q_pcts.push(if q_raw <= 1.0 { q_raw * 100.0 } else { q_raw });
                 }
                 let val_arg = &args[args.len() - 2];
@@ -23703,13 +25139,11 @@ fn register_dremel_leaf_agg(
                 let val_arg = args.first()?;
                 let val_sql = format_expr_sql(val_arg)?;
                 let val_key = canonical_expr_key(val_arg)?;
-                let sep = args
-                    .get(1)
-                    .and_then(|a| match a {
-                        Expr::Literal(Literal::Str(s)) => Some(s.clone()),
-                        _ => None,
-                    })
-                    .unwrap_or_else(|| ",".into());
+                let sep = match args.get(1) {
+                    None => ",".into(),
+                    Some(Expr::Literal(Literal::Str(s))) => s.clone(),
+                    Some(_) => return None,
+                };
                 let map_idx = push_or_reuse_map_item(
                     format!("sagg:{val_key}"),
                     format!("GROUPARRAY({val_sql}) AS __tdb_sagg_{seq}"),
@@ -23727,6 +25161,346 @@ fn register_dremel_leaf_agg(
                     && !having_aggs.iter().any(|(k, _)| k == &key)
                 {
                     having_aggs.push((key, spec.clone()));
+                }
+                Some(spec)
+            }
+            "STRING_AGG_DISTINCT" => {
+                if args.is_empty() || args.len() > 2 {
+                    return None;
+                }
+                let val_arg = args.first()?;
+                let val_sql = format_expr_sql(val_arg)?;
+                let val_key = canonical_expr_key(val_arg)?;
+                let sep = match args.get(1) {
+                    None => ",".into(),
+                    Some(Expr::Literal(Literal::Str(s))) => s.clone(),
+                    Some(_) => return None,
+                };
+                let map_idx = push_or_reuse_map_item(
+                    format!("uvals:{val_key}"),
+                    format!("GROUPUNIQARRAY({val_sql}) AS __tdb_saggd_{seq}"),
+                    DremelAggKind::ExactUniqValues,
+                    map_items,
+                    map_kinds,
+                    map_dedup,
+                );
+                let spec = FinalColSpec::StringJoinDistinct {
+                    name: col_name,
+                    map_idx,
+                    sep,
+                };
+                if let Some(key) = normalize_agg_key(name, args)
+                    && !having_aggs.iter().any(|(k, _)| k == &key)
+                {
+                    having_aggs.push((key, spec.clone()));
+                }
+                Some(spec)
+            }
+            "SUM_DISTINCT" | "SUM_DISTINCT_IF" | "AVG_DISTINCT" | "AVG_DISTINCT_IF" => {
+                let is_if = name.ends_with("_IF");
+                let is_avg = name.starts_with("AVG");
+                if args.len() != if is_if { 2 } else { 1 } {
+                    return None;
+                }
+                let val_sql = format_expr_sql(&args[0])?;
+                let val_key = canonical_expr_key(&args[0])?;
+                let (dedup_key, sql_item) = if is_if {
+                    let cond_sql = format_expr_sql(&args[1])?;
+                    let cond_key = canonical_expr_key(&args[1])?;
+                    (
+                        format!("uvals_if:{val_key}:{cond_key}"),
+                        format!("GROUPUNIQARRAYIF({val_sql}, {cond_sql}) AS __tdb_distif_{seq}"),
+                    )
+                } else {
+                    (
+                        format!("uvals:{val_key}"),
+                        format!("GROUPUNIQARRAY({val_sql}) AS __tdb_dist_{seq}"),
+                    )
+                };
+                let map_idx = push_or_reuse_map_item(
+                    dedup_key,
+                    sql_item,
+                    DremelAggKind::ExactUniqValues,
+                    map_items,
+                    map_kinds,
+                    map_dedup,
+                );
+                let spec = if is_avg {
+                    FinalColSpec::AvgDistinct {
+                        name: col_name,
+                        map_idx,
+                    }
+                } else {
+                    FinalColSpec::SumDistinct {
+                        name: col_name,
+                        map_idx,
+                    }
+                };
+                if let Some(key) = normalize_agg_key(name, args)
+                    && !having_aggs.iter().any(|(k, _)| k == &key)
+                {
+                    having_aggs.push((key, spec.clone()));
+                }
+                Some(spec)
+            }
+            "PASS_TOTAL" | "PASS_COUNT" => {
+                if args.len() != 1 {
+                    return None;
+                }
+                let arg_sql = format_expr_sql(&args[0])?;
+                let arg_key = canonical_expr_key(&args[0])?;
+                let prefix = if name == "PASS_TOTAL" { "pk_tot" } else { "pk_pass" };
+                let map_idx = push_or_reuse_map_item(
+                    format!("{prefix}:{arg_key}"),
+                    format!("{name}({arg_sql}) AS __tdb_{prefix}_{seq}"),
+                    DremelAggKind::Count,
+                    map_items,
+                    map_kinds,
+                    map_dedup,
+                );
+                let spec = FinalColSpec::Direct {
+                    name: col_name,
+                    map_idx,
+                };
+                if let Some(key) = normalize_agg_key(name, args)
+                    && !having_aggs.iter().any(|(k, _)| k == &key)
+                {
+                    having_aggs.push((key, spec.clone()));
+                }
+                Some(spec)
+            }
+            "HLL_SKETCH" => {
+                if args.len() != 1 {
+                    return None;
+                }
+                let arg_sql = format_expr_sql(&args[0])?;
+                let arg_key = canonical_expr_key(&args[0])?;
+                let map_idx = push_or_reuse_map_item(
+                    format!("hll:{arg_key}"),
+                    format!("HLL_SKETCH({arg_sql}) AS __tdb_hll_{seq}"),
+                    DremelAggKind::Hll,
+                    map_items,
+                    map_kinds,
+                    map_dedup,
+                );
+                let spec = FinalColSpec::HllSketch {
+                    name: col_name,
+                    map_idx,
+                };
+                if let Some(key) = normalize_agg_key(name, args)
+                    && !having_aggs.iter().any(|(k, _)| k == &key)
+                {
+                    having_aggs.push((key, spec.clone()));
+                }
+                Some(spec)
+            }
+            "DDSKETCH" => {
+                if args.len() != 1 {
+                    return None;
+                }
+                let arg_sql = format_expr_sql(&args[0])?;
+                let arg_key = canonical_expr_key(&args[0])?;
+                let map_idx = push_or_reuse_map_item(
+                    format!("dds:{arg_key}"),
+                    format!("DDSKETCH({arg_sql}) AS __tdb_dds_{seq}"),
+                    DremelAggKind::DdSketch,
+                    map_items,
+                    map_kinds,
+                    map_dedup,
+                );
+                let spec = FinalColSpec::Direct {
+                    name: col_name,
+                    map_idx,
+                };
+                if let Some(key) = normalize_agg_key(name, args)
+                    && !having_aggs.iter().any(|(k, _)| k == &key)
+                {
+                    having_aggs.push((key, spec.clone()));
+                }
+                Some(spec)
+            }
+            "EXACT_DISTINCT_SET" | "TOPK_COUNTS" | "WEIGHTED_PAIRS" => {
+                let expr_sql = format_expr_sql(expr)?;
+                let agg_key = normalize_agg_key(name, args)?;
+                let kind = match name.as_str() {
+                    "EXACT_DISTINCT_SET" => {
+                        if args.is_empty() || args.len() > 2 {
+                            return None;
+                        }
+                        DremelAggKind::ExactUniqValues
+                    }
+                    "TOPK_COUNTS" => {
+                        if args.is_empty() || args.len() > 2 {
+                            return None;
+                        }
+                        DremelAggKind::FreqMap
+                    }
+                    _ => {
+                        if args.len() < 2 || args.len() > 3 {
+                            return None;
+                        }
+                        DremelAggKind::WeightedPairs
+                    }
+                };
+                let map_idx = push_or_reuse_map_item(
+                    format!("rawagg:{agg_key}"),
+                    format!("{expr_sql} AS __tdb_raw_{seq}"),
+                    kind,
+                    map_items,
+                    map_kinds,
+                    map_dedup,
+                );
+                let spec = FinalColSpec::Direct {
+                    name: col_name,
+                    map_idx,
+                };
+                if !having_aggs.iter().any(|(k, _)| k == &agg_key) {
+                    having_aggs.push((agg_key, spec.clone()));
+                }
+                Some(spec)
+            }
+            _ if is_mv_merge_agg_name(name.as_str()) => {
+                let is_merge_if = name.ends_with("MERGEIF");
+                let (eff_args, cond_opt) = if is_merge_if {
+                    if args.len() < 2 {
+                        return None;
+                    }
+                    (&args[..args.len() - 1], args.last())
+                } else {
+                    (args.as_slice(), None)
+                };
+                let is_q = is_quantile_merge_agg_name(name.as_str());
+                let (q_params, col_arg) = if is_q && eff_args.len() >= 2 {
+                    let mut qs = Vec::with_capacity(eff_args.len() - 1);
+                    for p in &eff_args[..eff_args.len() - 1] {
+                        let q_raw = match p {
+                            Expr::Literal(Literal::Float(f)) => *f,
+                            Expr::Literal(Literal::Int(i)) => *i as f64,
+                            _ => return None,
+                        };
+                        if !q_raw.is_finite() || !(0.0..=100.0).contains(&q_raw) {
+                            return None;
+                        }
+                        qs.push(q_raw);
+                    }
+                    (qs, eff_args.last()?)
+                } else if eff_args.len() == 1 {
+                    (Vec::new(), &eff_args[0])
+                } else {
+                    return None;
+                };
+                if !allow_internal_mv_state_merge {
+                    // Legacy mixed-version fallback: only associative plain-leaf `*Merge`
+                    // combinators can be reduced safely from native shard `*Merge` outputs.
+                    let (kind, use_sum_or_zero) = match name.as_str() {
+                        "COUNTMERGE" | "COUNTIFMERGE" | "COUNTMERGEIF" => {
+                            (DremelAggKind::Count, false)
+                        }
+                        "SUMMERGE" | "SUMIFMERGE" | "SUMMERGEIF" => (DremelAggKind::Sum, true),
+                        "MINMERGE" | "MINIFMERGE" => (DremelAggKind::Min, false),
+                        "MAXMERGE" | "MAXIFMERGE" => (DremelAggKind::Max, false),
+                        _ => return None,
+                    };
+                    let expr_sql = format_expr_sql(expr)?;
+                    let agg_key = normalize_agg_key(name, args)?;
+                    let map_idx = push_or_reuse_map_item(
+                        format!("mvm_legacy:{agg_key}"),
+                        format!("{expr_sql} AS __tdb_mvm_{seq}"),
+                        kind,
+                        map_items,
+                        map_kinds,
+                        map_dedup,
+                    );
+                    let spec = if use_sum_or_zero {
+                        FinalColSpec::SumOrZero {
+                            name: col_name,
+                            map_idx,
+                        }
+                    } else {
+                        FinalColSpec::Direct {
+                            name: col_name,
+                            map_idx,
+                        }
+                    };
+                    if !having_aggs.iter().any(|(k, _)| k == &agg_key) {
+                        having_aggs.push((agg_key, spec.clone()));
+                    }
+                    return Some(spec);
+                }
+                let col_sql = format_expr_sql(col_arg)?;
+                let col_key = canonical_expr_key(col_arg)?;
+                let (dedup_key, sql_item) = if let Some(cond) = cond_opt {
+                    let cond_sql = format_expr_sql(cond)?;
+                    let cond_key = canonical_expr_key(cond)?;
+                    (
+                        format!("mvm:{name}:{col_key}:{cond_key}"),
+                        format!(
+                            "__MV_STATE_MERGE__('{name}', {col_sql}, {cond_sql}) AS __tdb_mvm_{seq}"
+                        ),
+                    )
+                } else {
+                    (
+                        format!("mvm:{name}:{col_key}"),
+                        format!("__MV_STATE_MERGE__('{name}', {col_sql}) AS __tdb_mvm_{seq}"),
+                    )
+                };
+                let map_idx = push_or_reuse_map_item(
+                    dedup_key,
+                    sql_item,
+                    DremelAggKind::MvStateMerge,
+                    map_items,
+                    map_kinds,
+                    map_dedup,
+                );
+                let spec = FinalColSpec::MvStateMerge {
+                    name: col_name,
+                    map_idx,
+                    merge_fn: name.clone(),
+                    q_params,
+                };
+                if let Some(key) = normalize_agg_key(name, args)
+                    && !having_aggs.iter().any(|(k, _)| k == &key)
+                {
+                    having_aggs.push((key, spec.clone()));
+                }
+                Some(spec)
+            }
+            _ if allow_mv_state && crate::query::executor::is_mv_state_function(name.as_str()) => {
+                let expr_sql = format_expr_sql(expr)?;
+                let agg_key = normalize_agg_key(name, args)?;
+                let (kind, use_sum_or_zero) = match name.as_str() {
+                    "COUNTSTATE" | "COUNTIFSTATE" | "COUNTSTATEIF" => (DremelAggKind::Count, false),
+                    "SUMSTATE" | "SUMIFSTATE" | "SUMSTATEIF" => (DremelAggKind::Sum, true),
+                    "MINSTATE" | "MINIFSTATE" | "MINSTATEIF" => (DremelAggKind::Min, false),
+                    "MAXSTATE" | "MAXIFSTATE" | "MAXSTATEIF" => (DremelAggKind::Max, false),
+                    _ => (DremelAggKind::MvStateMerge, false),
+                };
+                let sql_item = if let Some(al) = alias_opt {
+                    format!("{expr_sql} AS {al}")
+                } else {
+                    format!("{expr_sql} AS __tdb_st_{seq}")
+                };
+                let map_idx = push_or_reuse_map_item(
+                    format!("mvst:{agg_key}"),
+                    sql_item,
+                    kind,
+                    map_items,
+                    map_kinds,
+                    map_dedup,
+                );
+                let spec = if use_sum_or_zero {
+                    FinalColSpec::SumOrZero {
+                        name: col_name,
+                        map_idx,
+                    }
+                } else {
+                    FinalColSpec::Direct {
+                        name: col_name,
+                        map_idx,
+                    }
+                };
+                if !having_aggs.iter().any(|(k, _)| k == &agg_key) {
+                    having_aggs.push((agg_key, spec.clone()));
                 }
                 Some(spec)
             }
@@ -23889,6 +25663,9 @@ fn register_dremel_leaf_agg(
                     Expr::Literal(Literal::Int(i)) => *i as f64,
                     _ => return None,
                 };
+                if !q_raw.is_finite() || !(0.0..=100.0).contains(&q_raw) {
+                    return None;
+                }
                 let q_frac = if q_raw > 1.0 { q_raw / 100.0 } else { q_raw }.clamp(0.0, 1.0);
                 let val_sql = format_expr_sql(&args[1])?;
                 let w_sql = format_expr_sql(&args[2])?;
@@ -23941,6 +25718,9 @@ fn register_dremel_leaf_agg(
                         Expr::Literal(Literal::Int(i)) => *i as f64,
                         _ => return None,
                     };
+                    if !q_raw.is_finite() || !(0.0..=100.0).contains(&q_raw) {
+                        return None;
+                    }
                     q_fracs.push(if q_raw > 1.0 { q_raw / 100.0 } else { q_raw }.clamp(0.0, 1.0));
                 }
                 let val_arg = &args[args.len() - tail];
@@ -24215,23 +25995,27 @@ fn register_dremel_leaf_agg(
                 }
                 Some(spec)
             }
-            "COUNT" | "COUNTARRAY" | "COUNTMERGE" | "COUNTIFMERGE" | "SUM" | "SUMORNULL"
-            | "SUMORNULLIF" | "SUMIFORNULL" | "SUMKAHAN" | "SUMKAHANIF" | "SUMARRAY"
-            | "SUMMERGE" | "SUMIFMERGE" | "MIN" | "MAX" | "MINIF" | "MIN_IF" | "MINORNULL"
-            | "MINORNULLIF" | "MINIFORNULL" | "MINARRAY" | "MINMERGE" | "MINIFMERGE" | "MAXIF"
-            | "MAX_IF" | "MAXORNULL" | "MAXORNULLIF" | "MAXIFORNULL" | "MAXARRAY" | "MAXMERGE"
-            | "MAXIFMERGE" | "COUNT_IF" | "COUNTIF" | "SUM_IF" | "SUMIF" | "ANY" | "ANYLAST"
-            | "ANY_LAST" | "ANYHEAVY" | "ANYIF" | "ANY_IF" | "ANYLASTIF" | "ANY_LAST_IF" => {
-                let expr_sql = format_expr_sql(expr)?;
+            "COUNT" | "COUNTARRAY" | "SUM" | "SUMORNULL" | "SUMORNULLIF" | "SUMIFORNULL"
+            | "SUMKAHAN" | "SUMKAHANIF" | "SUMARRAY" | "MIN" | "MAX" | "MINIF" | "MIN_IF"
+            | "MINORNULL" | "MINORNULLIF" | "MINIFORNULL" | "MINARRAY" | "MAXIF" | "MAX_IF"
+            | "MAXORNULL" | "MAXORNULLIF" | "MAXIFORNULL" | "MAXARRAY" | "COUNT_IF" | "COUNTIF"
+            | "SUM_IF" | "SUMIF" | "ANY" | "ANYLAST" | "ANY_LAST" | "ANYHEAVY" | "ANYIF"
+            | "ANY_IF" | "ANYLASTIF" | "ANY_LAST_IF" => {
+                let is_sum_if_zero = matches!(name.as_str(), "SUM_IF" | "SUMIF");
+                let is_sum_kahan_if = name == "SUMKAHANIF";
+                let expr_sql = if is_sum_if_zero && args.len() == 2 {
+                    let val_sql = format_expr_sql(&args[0])?;
+                    let cond_sql = format_expr_sql(&args[1])?;
+                    format!("SUMORNULLIF({val_sql}, {cond_sql})")
+                } else {
+                    format_expr_sql(expr)?
+                };
                 let kind = match name.as_str() {
-                    "COUNT" | "COUNT_IF" | "COUNTIF" | "COUNTARRAY" | "COUNTMERGE"
-                    | "COUNTIFMERGE" => DremelAggKind::Count,
+                    "COUNT" | "COUNT_IF" | "COUNTIF" | "COUNTARRAY" => DremelAggKind::Count,
                     "SUM" | "SUM_IF" | "SUMIF" | "SUMORNULL" | "SUMORNULLIF" | "SUMIFORNULL"
-                    | "SUMKAHAN" | "SUMKAHANIF" | "SUMARRAY" | "SUMMERGE" | "SUMIFMERGE" => {
-                        DremelAggKind::Sum
-                    }
+                    | "SUMKAHAN" | "SUMKAHANIF" | "SUMARRAY" => DremelAggKind::Sum,
                     "MIN" | "MINIF" | "MIN_IF" | "MINORNULL" | "MINORNULLIF" | "MINIFORNULL"
-                    | "MINARRAY" | "MINMERGE" | "MINIFMERGE" => DremelAggKind::Min,
+                    | "MINARRAY" => DremelAggKind::Min,
                     "ANY" | "ANYHEAVY" | "ANYIF" | "ANY_IF" => DremelAggKind::AnyVal,
                     "ANYLAST" | "ANY_LAST" | "ANYLASTIF" | "ANY_LAST_IF" => {
                         DremelAggKind::AnyLastVal
@@ -24249,6 +26033,13 @@ fn register_dremel_leaf_agg(
                         }
                     }
                     "SUM" => format!("sum:{}", canonical_expr_key(args.first()?)?),
+                    "SUM_IF" | "SUMIF" if args.len() == 2 => {
+                        format!(
+                            "sumornullif:{}:{}",
+                            canonical_expr_key(&args[0])?,
+                            canonical_expr_key(&args[1])?
+                        )
+                    }
                     _ => format!("leaf:{}", normalize_agg_key(name, args)?),
                 };
                 let sql_item = if let Some(al) = alias_opt {
@@ -24264,9 +26055,16 @@ fn register_dremel_leaf_agg(
                     map_kinds,
                     map_dedup,
                 );
-                let spec = FinalColSpec::Direct {
-                    name: col_name,
-                    map_idx,
+                let spec = if (is_sum_if_zero && args.len() == 2) || is_sum_kahan_if {
+                    FinalColSpec::SumOrZero {
+                        name: col_name,
+                        map_idx,
+                    }
+                } else {
+                    FinalColSpec::Direct {
+                        name: col_name,
+                        map_idx,
+                    }
                 };
                 if let Some(key) = normalize_agg_key(name, args)
                     && !having_aggs.iter().any(|(k, _)| k == &key)
@@ -24281,6 +26079,7 @@ fn register_dremel_leaf_agg(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn collect_dremel_expr_leaves(
     e: &crate::query::ast::Expr,
     map_items: &mut Vec<String>,
@@ -24288,6 +26087,8 @@ fn collect_dremel_expr_leaves(
     map_dedup: &mut HashMap<String, usize>,
     having_aggs: &mut Vec<(String, FinalColSpec)>,
     sql_dialect: crate::query::lexer::SqlDialect,
+    allow_mv_state: bool,
+    allow_internal_mv_state_merge: bool,
 ) -> Option<()> {
     use crate::query::ast::Expr;
     match e {
@@ -24303,11 +26104,13 @@ fn collect_dremel_expr_leaves(
                     map_dedup,
                     having_aggs,
                     sql_dialect,
+                    allow_mv_state,
+                    allow_internal_mv_state_merge,
                 )?;
             }
             Some(())
         }
-        Expr::Function { name, args } if is_dremel_leaf_agg_name(name.as_str()) => {
+        Expr::Function { name, args } if is_dremel_leaf_agg_name_ex(name.as_str(), allow_mv_state) => {
             let key = normalize_agg_key(name, args)?;
             if !having_aggs.iter().any(|(k, _)| k == &key) {
                 register_dremel_leaf_agg(
@@ -24319,6 +26122,8 @@ fn collect_dremel_expr_leaves(
                     map_dedup,
                     having_aggs,
                     sql_dialect,
+                    allow_mv_state,
+                    allow_internal_mv_state_merge,
                 )?;
             }
             Some(())
@@ -24332,6 +26137,8 @@ fn collect_dremel_expr_leaves(
                     map_dedup,
                     having_aggs,
                     sql_dialect,
+                    allow_mv_state,
+                    allow_internal_mv_state_merge,
                 )?;
             }
             Some(())
@@ -24344,6 +26151,8 @@ fn collect_dremel_expr_leaves(
                 map_dedup,
                 having_aggs,
                 sql_dialect,
+                allow_mv_state,
+                allow_internal_mv_state_merge,
             )?;
             collect_dremel_expr_leaves(
                 right,
@@ -24352,6 +26161,8 @@ fn collect_dremel_expr_leaves(
                 map_dedup,
                 having_aggs,
                 sql_dialect,
+                allow_mv_state,
+                allow_internal_mv_state_merge,
             )
         }
         Expr::Not(x)
@@ -24366,6 +26177,8 @@ fn collect_dremel_expr_leaves(
             map_dedup,
             having_aggs,
             sql_dialect,
+            allow_mv_state,
+            allow_internal_mv_state_merge,
         ),
         Expr::Between {
             expr, low, high, ..
@@ -24377,6 +26190,8 @@ fn collect_dremel_expr_leaves(
                 map_dedup,
                 having_aggs,
                 sql_dialect,
+                allow_mv_state,
+                allow_internal_mv_state_merge,
             )?;
             collect_dremel_expr_leaves(
                 low,
@@ -24385,6 +26200,8 @@ fn collect_dremel_expr_leaves(
                 map_dedup,
                 having_aggs,
                 sql_dialect,
+                allow_mv_state,
+                allow_internal_mv_state_merge,
             )?;
             collect_dremel_expr_leaves(
                 high,
@@ -24393,6 +26210,8 @@ fn collect_dremel_expr_leaves(
                 map_dedup,
                 having_aggs,
                 sql_dialect,
+                allow_mv_state,
+                allow_internal_mv_state_merge,
             )
         }
         Expr::Case {
@@ -24408,6 +26227,8 @@ fn collect_dremel_expr_leaves(
                     map_dedup,
                     having_aggs,
                     sql_dialect,
+                    allow_mv_state,
+                    allow_internal_mv_state_merge,
                 )?;
             }
             for (c, v) in branches {
@@ -24418,6 +26239,8 @@ fn collect_dremel_expr_leaves(
                     map_dedup,
                     having_aggs,
                     sql_dialect,
+                    allow_mv_state,
+                    allow_internal_mv_state_merge,
                 )?;
                 collect_dremel_expr_leaves(
                     v,
@@ -24426,6 +26249,8 @@ fn collect_dremel_expr_leaves(
                     map_dedup,
                     having_aggs,
                     sql_dialect,
+                    allow_mv_state,
+                    allow_internal_mv_state_merge,
                 )?;
             }
             if let Some(el) = else_expr {
@@ -24436,6 +26261,8 @@ fn collect_dremel_expr_leaves(
                     map_dedup,
                     having_aggs,
                     sql_dialect,
+                    allow_mv_state,
+                    allow_internal_mv_state_merge,
                 )?;
             }
             Some(())
@@ -24644,13 +26471,29 @@ fn detect_late_payload_plan(
 }
 
 fn build_dremel_plan(sql_text: &str, sel: &crate::query::ast::SelectStmt) -> Option<DremelPlan> {
-    build_dremel_plan_with_dialect(sql_text, sel, crate::query::lexer::SqlDialect::Standard)
+    build_dremel_plan_with_dialect_ex(
+        sql_text,
+        sel,
+        crate::query::lexer::SqlDialect::Standard,
+        false,
+    )
 }
 
-fn build_dremel_plan_with_dialect(
+fn build_dremel_plan_with_dialect_ex(
     sql_text: &str,
     sel: &crate::query::ast::SelectStmt,
     sql_dialect: crate::query::lexer::SqlDialect,
+    allow_mv_state: bool,
+) -> Option<DremelPlan> {
+    build_dremel_plan_with_dialect_full(sql_text, sel, sql_dialect, allow_mv_state, true)
+}
+
+fn build_dremel_plan_with_dialect_full(
+    sql_text: &str,
+    sel: &crate::query::ast::SelectStmt,
+    sql_dialect: crate::query::lexer::SqlDialect,
+    allow_mv_state: bool,
+    allow_internal_mv_state_merge: bool,
 ) -> Option<DremelPlan> {
     use crate::query::ast::{Expr, SelectItem};
     let has_group_by = !sel.group_by.is_empty() || !sel.group_by_exprs.is_empty();
@@ -24687,15 +26530,22 @@ fn build_dremel_plan_with_dialect(
     } else {
         false
     };
+    let has_any_agg_proj = sel.projections.iter().any(|p| match p {
+        SelectItem::Expr { expr, .. } => expr_contains_any_agg(expr),
+        _ => false,
+    });
     let needs_dremel = sel.having.is_some()
         || has_unprojected_gb
+        || (has_group_by && !has_any_agg_proj)
+        || (allow_mv_state && select_contains_mv_state(sel))
         || sel.projections.iter().any(|p| match p {
             SelectItem::Expr { expr, .. } => match expr {
                 Expr::CountDistinct(_) => true,
                 Expr::Function { name, .. } => {
-                    (is_dremel_leaf_agg_name(name.as_str())
+                    (is_dremel_leaf_agg_name_ex(name.as_str(), allow_mv_state)
                         && !matches!(name.as_str(), "COUNT" | "SUM" | "MIN" | "MAX"))
-                        || (!is_dremel_leaf_agg_name(name.as_str()) && expr_contains_any_agg(expr))
+                        || (!is_dremel_leaf_agg_name_ex(name.as_str(), allow_mv_state)
+                            && expr_contains_any_agg(expr))
                 }
                 other => expr_contains_any_agg(other),
             },
@@ -24741,9 +26591,18 @@ fn build_dremel_plan_with_dialect(
             &mut map_dedup,
             &mut having_aggs,
             sql_dialect,
+            allow_mv_state,
+            allow_internal_mv_state_merge,
         ) {
             final_specs.push(spec);
         } else if expr_contains_any_agg(expr) {
+            // Fail-closed: if a leaf aggregate function was NOT handled by `register_dremel_leaf_agg`
+            // (e.g. bad argument shape or unsupported aggregate), do NOT pretend it's a post-scalar!
+            if let Expr::Function { name, .. } = expr
+                && is_dremel_leaf_agg_name_ex(name.as_str(), allow_mv_state)
+            {
+                return None;
+            }
             // Post-aggregate expression (e.g. `CASE WHEN count() = 0 THEN 0.0 ELSE ... END`,
             // `avg(sc.value_num) * 100.0`, `COALESCE(P95(latency_ms), 0.0)`, `COUNT_IF(...) / greatest(count(), 1)`)
             collect_dremel_expr_leaves(
@@ -24753,6 +26612,8 @@ fn build_dremel_plan_with_dialect(
                 &mut map_dedup,
                 &mut having_aggs,
                 sql_dialect,
+                allow_mv_state,
+                allow_internal_mv_state_merge,
             )?;
             final_specs.push(FinalColSpec::PostExpr {
                 name: col_name,
@@ -24842,6 +26703,8 @@ fn build_dremel_plan_with_dialect(
             &mut map_dedup,
             &mut having_aggs,
             sql_dialect,
+            allow_mv_state,
+            allow_internal_mv_state_merge,
         )?;
     }
 
@@ -24851,6 +26714,7 @@ fn build_dremel_plan_with_dialect(
         format!(" GROUP BY {}", gb_sql_items.join(", "))
     };
     let map_sql = format!("SELECT {} {from_where_slice}{gb_clause}", map_items.join(", "));
+    let uses_internal_mv_state_merge = map_sql.contains("__MV_STATE_MERGE__(");
     let late_payload = late_payload_info.and_then(|(group_col_sql, group_out_idx, _)| {
         if deferred_payload_cols.is_empty() {
             None
@@ -24868,6 +26732,8 @@ fn build_dremel_plan_with_dialect(
             sources: crate::query::executor::ComparisonSources::for_select(sel),
             ..Default::default()
         },
+        merge_error: std::sync::OnceLock::new(),
+        uses_internal_mv_state_merge,
         map_sql,
         map_kinds,
         final_specs,
@@ -24875,6 +26741,7 @@ fn build_dremel_plan_with_dialect(
         having_aggs,
         group_key_map,
         has_group_by,
+        allow_mv_state,
         late_payload,
         sql_dialect,
     })
@@ -25181,8 +27048,20 @@ pub enum CoordinatorQueryPlanKind {
 pub fn validate_coordinator_multi_shard_sql(
     sql_text: &str,
 ) -> std::result::Result<CoordinatorQueryPlanKind, String> {
+    validate_coordinator_multi_shard_sql_depth(sql_text, false)
+}
+
+fn validate_coordinator_multi_shard_sql_depth(
+    sql_text: &str,
+    allow_mv_state: bool,
+) -> std::result::Result<CoordinatorQueryPlanKind, String> {
     let stmt = crate::query::parser::parse_query(sql_text)
         .map_err(|e| format!("SQL parse error: {e}"))?;
+    if stmt_contains_internal_dremel_agg(&stmt) {
+        return Err(
+            "internal distributed merge function cannot be called directly in user SQL".into(),
+        );
+    }
     let parsed_opt = Some(stmt.clone());
     if is_single_shard_metadata_sql(sql_text, &parsed_opt) {
         return Ok(CoordinatorQueryPlanKind::SingleShardMetadata);
@@ -25222,7 +27101,13 @@ pub fn validate_coordinator_multi_shard_sql(
         crate::query::ast::Statement::Stats => {
             Ok(CoordinatorQueryPlanKind::SimpleScatterGather { distinct: false })
         }
-        crate::query::ast::Statement::SetOp { .. } => {
+        crate::query::ast::Statement::SetOp { left, right, .. } => {
+            if !allow_mv_state && (stmt_contains_mv_state(&left) || stmt_contains_mv_state(&right))
+            {
+                return Err(
+                    "distributed scatter-gather rejects top-level *State combinators inside set operations".into(),
+                );
+            }
             Ok(CoordinatorQueryPlanKind::SimpleScatterGather { distinct: false })
         }
         crate::query::ast::Statement::Select(sel) => {
@@ -25230,21 +27115,35 @@ pub fn validate_coordinator_multi_shard_sql(
                 return Err(NODE_METADATA_SHARDED_SUBQUERY_MSG.into());
             }
             if can_exec_derived_subquery(&sel) {
+                if !allow_mv_state && select_contains_mv_state(&sel) {
+                    return Err(
+                        "distributed scatter-gather rejects top-level *State combinators".into(),
+                    );
+                }
+                validate_derived_outer_aggs(&sel).map_err(|(_, msg)| msg)?;
                 let inner_sql = extract_derived_subquery_sql(sql_text)
                     .ok_or_else(|| "failed to extract derived-table subquery SQL".to_string())?;
-                validate_coordinator_multi_shard_sql(&inner_sql)?;
+                validate_coordinator_multi_shard_sql_depth(&inner_sql, true)?;
                 return Ok(CoordinatorQueryPlanKind::DerivedSubquery);
             }
             let has_agg_or_gb = !sel.group_by.is_empty()
                 || !sel.group_by_exprs.is_empty()
+                || sel.having.is_some()
                 || sel.projections.iter().any(|p| match p {
                     crate::query::ast::SelectItem::Expr { expr, .. } => expr_contains_any_agg(expr),
                     _ => false,
                 });
             let colocated_join = is_trace_colocated_join(&sel)
                 && !select_has_any_subquery(&sel)
-                && !select_has_unmergeable_cross_shard_ops(&sel)
-                && (!has_agg_or_gb || build_dremel_plan(sql_text, &sel).is_some());
+                && !select_has_unmergeable_cross_shard_ops_ex(&sel, allow_mv_state)
+                && (!has_agg_or_gb
+                    || build_dremel_plan_with_dialect_ex(
+                        sql_text,
+                        &sel,
+                        crate::query::lexer::SqlDialect::Standard,
+                        allow_mv_state,
+                    )
+                    .is_some());
             let can_shuffle_join =
                 !sel.joins.is_empty() && !colocated_join && !select_has_any_subquery(&sel);
             if can_shuffle_join {
@@ -25264,20 +27163,73 @@ pub fn validate_coordinator_multi_shard_sql(
             if can_shuffle_entity {
                 return Ok(CoordinatorQueryPlanKind::ShuffleEntity);
             }
-            if select_has_unmergeable_cross_shard_ops(&sel) {
+            if select_has_unmergeable_cross_shard_ops_ex(&sel, allow_mv_state) {
                 return Err(
-                    "distributed scatter-gather rejects non-associative cross-shard WINDOW/SUBQUERY/CTE/ROLLUP".into(),
+                    "distributed scatter-gather rejects non-associative cross-shard WINDOW/SUBQUERY/CTE/ROLLUP or unsupported distributed aggregate".into(),
                 );
             }
             if is_trace_colocated_group_by_topk(&sel) {
                 return Ok(CoordinatorQueryPlanKind::ColocatedTraceGroupByTopK);
             }
-            if let Some(plan) = build_dremel_plan(sql_text, &sel) {
+            if let Some(plan) = build_dremel_plan_with_dialect_ex(
+                sql_text,
+                &sel,
+                crate::query::lexer::SqlDialect::Standard,
+                allow_mv_state,
+            ) {
                 crate::query::parser::parse_query(&plan.map_sql)
                     .map_err(|e| format!("Dremel map_sql parse error ({e}): {}", plan.map_sql))?;
                 return Ok(CoordinatorQueryPlanKind::DremelMapReduce {
                     map_sql: plan.map_sql,
                 });
+            }
+            // Mirror live fail-closed invariant: if the query has aggregates or GROUP BY and
+            // neither Dremel nor simple associative merge accepts it, reject it.
+            if has_agg_or_gb {
+                let all_simple = !sel
+                    .projections
+                    .iter()
+                    .any(|p| matches!(p, crate::query::ast::SelectItem::Wildcard))
+                    && sel.projections.iter().all(|p| match p {
+                        crate::query::ast::SelectItem::Expr {
+                            expr: crate::query::ast::Expr::Function { name, args },
+                            ..
+                        } if !args.iter().any(expr_contains_any_agg) => {
+                            matches!(
+                                name.as_str(),
+                                "COUNT" | "COUNT_IF" | "COUNTIF" | "SUM" | "SUM_IF" | "SUMIF"
+                                    | "MIN" | "MINIF" | "MIN_IF" | "MINORNULL" | "MAX" | "MAXIF"
+                                    | "MAX_IF" | "MAXORNULL" | "ANY" | "ANYHEAVY" | "ANYIF"
+                                    | "ANY_IF" | "ANYLAST" | "ANY_LAST" | "ANYLASTIF"
+                                    | "ANY_LAST_IF"
+                            ) || !expr_contains_any_agg(&crate::query::ast::Expr::Function {
+                                name: name.clone(),
+                                args: args.clone(),
+                            })
+                        }
+                        crate::query::ast::SelectItem::Expr { expr, .. } => {
+                            !expr_contains_any_agg(expr)
+                        }
+                        _ => false,
+                    });
+                let has_simple_agg = sel.projections.iter().any(|p| match p {
+                    crate::query::ast::SelectItem::Expr {
+                        expr: crate::query::ast::Expr::Function { name, .. },
+                        ..
+                    } => matches!(
+                        name.as_str(),
+                        "COUNT" | "COUNT_IF" | "COUNTIF" | "SUM" | "SUM_IF" | "SUMIF" | "MIN"
+                            | "MINIF" | "MIN_IF" | "MINORNULL" | "MAX" | "MAXIF" | "MAX_IF"
+                            | "MAXORNULL" | "ANY" | "ANYHEAVY" | "ANYIF" | "ANY_IF" | "ANYLAST"
+                            | "ANY_LAST" | "ANYLASTIF" | "ANY_LAST_IF"
+                    ),
+                    _ => false,
+                });
+                if !(all_simple && has_simple_agg) {
+                    return Err(
+                        "distributed scatter-gather cannot merge this aggregate or GROUP BY query across shards (fail-closed)".into(),
+                    );
+                }
             }
             Ok(CoordinatorQueryPlanKind::SimpleScatterGather {
                 distinct: sel.distinct,
@@ -25809,6 +27761,27 @@ fn merge_row_into_dremel_acc_cells(
                             }
                         }
                     }
+                }
+            }
+            DremelAggKind::ExactUniqValues => {
+                if let (
+                    DremelAcc::ExactUniqValues { vals, seen },
+                    JsonValue::Array(src),
+                ) = (&mut acc[ci], incoming)
+                {
+                    for item in src {
+                        if matches!(item, JsonValue::Null) {
+                            continue;
+                        }
+                        if seen.insert(distinct_val_key(item)) {
+                            vals.push(item.clone());
+                        }
+                    }
+                }
+            }
+            DremelAggKind::MvStateMerge => {
+                if let DremelAcc::MvState(dst) = &mut acc[ci] {
+                    dst.merge_from(MvStateAcc::from_json(incoming));
                 }
             }
             DremelAggKind::PebayCov {
@@ -27875,10 +29848,18 @@ fn eval_final_spec_guarded(
         return JsonValue::Null;
     }
     let out = match spec {
-        FinalColSpec::Direct { map_idx, .. } => acc
-            .get(*map_idx)
-            .map(DremelAcc::to_final_json)
-            .unwrap_or(JsonValue::Null),
+        FinalColSpec::Direct { map_idx, .. } => match acc.get(*map_idx) {
+            Some(DremelAcc::MvState(ms)) => {
+                if let Some(err) = ms.error_message() {
+                    let _ = plan.merge_error.set(err.to_string());
+                    JsonValue::Null
+                } else {
+                    ms.to_wire_json()
+                }
+            }
+            Some(a) => a.to_final_json(),
+            None => JsonValue::Null,
+        },
         FinalColSpec::Avg {
             sum_idx, cnt_idx, ..
         } => {
@@ -27899,6 +29880,135 @@ fn eval_final_spec_guarded(
         FinalColSpec::HllCount { map_idx, .. } => match acc.get(*map_idx) {
             Some(DremelAcc::Hll(h)) => JsonValue::Int(h.estimate() as i64),
             _ => JsonValue::Int(0),
+        },
+        FinalColSpec::HllSketch { map_idx, .. } => match acc.get(*map_idx) {
+            Some(DremelAcc::Hll(h)) => JsonValue::String(h.to_wire_b64()),
+            _ => JsonValue::String(HllSketch::new().to_wire_b64()),
+        },
+        FinalColSpec::SumOrZero { map_idx, .. } => match acc.get(*map_idx) {
+            Some(a) => {
+                let v = a.to_final_json();
+                if matches!(v, JsonValue::Null) {
+                    JsonValue::Float(0.0)
+                } else {
+                    v
+                }
+            }
+            None => JsonValue::Float(0.0),
+        },
+        FinalColSpec::SumDistinct { map_idx, .. } => match acc.get(*map_idx) {
+            Some(DremelAcc::ExactUniqValues { vals, .. }) => {
+                let mut int_sum: i128 = 0;
+                let mut float_sum: f64 = 0.0;
+                let mut has_float = false;
+                let mut any = false;
+                for v in vals {
+                    match v {
+                        JsonValue::Int(i) => {
+                            any = true;
+                            if has_float {
+                                float_sum += *i as f64;
+                            } else {
+                                int_sum += *i as i128;
+                            }
+                        }
+                        JsonValue::Float(f) => {
+                            any = true;
+                            if !has_float {
+                                float_sum = int_sum as f64;
+                                has_float = true;
+                            }
+                            float_sum += *f;
+                        }
+                        JsonValue::Bool(b) => {
+                            any = true;
+                            let iv = i128::from(*b);
+                            if has_float {
+                                float_sum += iv as f64;
+                            } else {
+                                int_sum += iv;
+                            }
+                        }
+                        other => {
+                            if let Some(f) = other.as_f64() {
+                                any = true;
+                                if !has_float {
+                                    float_sum = int_sum as f64;
+                                    has_float = true;
+                                }
+                                float_sum += f;
+                            }
+                        }
+                    }
+                }
+                if !any {
+                    JsonValue::Null
+                } else if !has_float {
+                    if int_sum >= i64::MIN as i128 && int_sum <= i64::MAX as i128 {
+                        JsonValue::Int(int_sum as i64)
+                    } else {
+                        JsonValue::Float(int_sum as f64)
+                    }
+                } else {
+                    JsonValue::Float(float_sum)
+                }
+            }
+            _ => JsonValue::Null,
+        },
+        FinalColSpec::AvgDistinct { map_idx, .. } => match acc.get(*map_idx) {
+            Some(DremelAcc::ExactUniqValues { vals, .. }) => {
+                let mut sum = 0.0f64;
+                let mut cnt = 0u64;
+                for v in vals {
+                    if let Some(f) = v.as_f64() {
+                        sum += f;
+                        cnt += 1;
+                    }
+                }
+                if cnt == 0 {
+                    JsonValue::Null
+                } else {
+                    JsonValue::Float(sum / (cnt as f64))
+                }
+            }
+            _ => JsonValue::Null,
+        },
+        FinalColSpec::StringJoinDistinct { map_idx, sep, .. } => match acc.get(*map_idx) {
+            Some(DremelAcc::ExactUniqValues { vals, .. }) => {
+                let mut seen: HashSet<String> = HashSet::new();
+                let mut parts: Vec<String> = Vec::new();
+                for v in vals {
+                    if matches!(v, JsonValue::Null) {
+                        continue;
+                    }
+                    let s = json_val_to_string(v);
+                    if seen.insert(s.clone()) {
+                        parts.push(s);
+                    }
+                }
+                if parts.is_empty() {
+                    JsonValue::Null
+                } else {
+                    JsonValue::String(parts.join(sep))
+                }
+            }
+            _ => JsonValue::Null,
+        },
+        FinalColSpec::MvStateMerge {
+            map_idx,
+            merge_fn,
+            q_params,
+            ..
+        } => match acc.get(*map_idx) {
+            Some(DremelAcc::MvState(ms)) => {
+                if let Some(err) = ms.error_message() {
+                    let _ = plan.merge_error.set(err.to_string());
+                    JsonValue::Null
+                } else {
+                    ms.finalize_for_merge(merge_fn, q_params)
+                }
+            }
+            _ => MvStateAcc::Empty.finalize_for_merge(merge_fn, q_params),
         },
         FinalColSpec::Quantile { map_idx, q_pct, .. } => match acc.get(*map_idx) {
             Some(DremelAcc::Dd(d)) if !d.is_empty() => {
@@ -28590,7 +30700,7 @@ fn eval_having_val_guarded(
             })
             .unwrap_or(JsonValue::Null),
         Expr::Function { name, args } => {
-            if is_dremel_leaf_agg_name(name.as_str()) {
+            if is_dremel_leaf_agg_name_ex(name.as_str(), plan.allow_mv_state) {
                 return normalize_agg_key(name, args)
                     .and_then(|key| {
                         plan.having_aggs
@@ -28876,6 +30986,7 @@ fn execute_distributed_set_op(
     fwd_hdrs: &[(String, String)],
     start: Instant,
     subquery_depth: usize,
+    allow_mv_state: bool,
 ) -> std::result::Result<MergedQueryResult, (u16, String)> {
     use crate::query::ast::SetOpKind;
     let sql_dialect = sql_dialect_from_headers(fwd_hdrs);
@@ -29059,6 +31170,7 @@ fn execute_distributed_set_op(
             None,
             fwd_hdrs,
             subquery_depth + 1,
+            allow_mv_state,
         )?;
         total_shards = total_shards.max(b_res.shards_queried);
         total_scanned += b_res.segments_scanned;
@@ -29826,15 +31938,408 @@ fn exact_sorted_quantile_ch(sorted: &[f64], q_frac: f64) -> JsonValue {
     JsonValue::Float(sorted[idx])
 }
 
+fn is_derived_outer_agg_supported(upper: &str, arg_count: usize) -> bool {
+    match upper {
+        "COUNT"
+        | "COUNT_IF"
+        | "COUNTIF"
+        | "SUM"
+        | "SUMORNULL"
+        | "SUMKAHAN"
+        | "SUM_IF"
+        | "SUMIF"
+        | "SUMKAHANIF"
+        | "SUMORNULLIF"
+        | "SUMIFORNULL"
+        | "AVG"
+        | "AVGORNULL"
+        | "AVG_IF"
+        | "AVGIF"
+        | "AVGORNULLIF"
+        | "AVGIFORNULL"
+        | "MIN"
+        | "MAX"
+        | "MINORNULL"
+        | "MAXORNULL"
+        | "MINIF"
+        | "MIN_IF"
+        | "MINORNULLIF"
+        | "MINIFORNULL"
+        | "MAXIF"
+        | "MAX_IF"
+        | "MAXORNULLIF"
+        | "MAXIFORNULL"
+        | "STDDEV"
+        | "STDDEVPOP"
+        | "STDDEV_POP"
+        | "STDDEVSAMP"
+        | "STDDEV_SAMP"
+        | "VAR"
+        | "VARPOP"
+        | "VAR_POP"
+        | "VARSAMP"
+        | "VAR_SAMP"
+        | "VARIANCE"
+        | "UNIQ"
+        | "UNIQEXACT"
+        | "UNIQ_EXACT"
+        | "UNIQCOMBINED"
+        | "UNIQCOMBINED64"
+        | "UNIQHLL12"
+        | "UNIQIF"
+        | "UNIQ_IF"
+        | "UNIQEXACTIF"
+        | "UNIQ_EXACT_IF"
+        | "UNIQCOMBINEDIF"
+        | "UNIQCOMBINED64IF"
+        | "UNIQHLL12IF"
+        | "P25"
+        | "P50"
+        | "P75"
+        | "P90"
+        | "P95"
+        | "P99"
+        | "MEDIAN"
+        | "PASS_AT_K"
+        | "PASS_POW_K"
+        | "PASS_TOTAL"
+        | "PASS_COUNT"
+        | "SUM_DISTINCT"
+        | "SUM_DISTINCT_IF"
+        | "AVG_DISTINCT"
+        | "AVG_DISTINCT_IF"
+        | "STRING_AGG"
+        | "GROUP_CONCAT"
+        | "STRING_AGG_DISTINCT"
+        | "ARGMAX"
+        | "ARG_MAX"
+        | "ARGMIN"
+        | "ARG_MIN"
+        | "ARGMAXIF"
+        | "ARG_MAX_IF"
+        | "ARGMINIF"
+        | "ARG_MIN_IF"
+        | "GROUPARRAY"
+        | "GROUP_ARRAY"
+        | "ARRAY_AGG"
+        | "GROUPARRAYIF"
+        | "GROUP_ARRAY_IF"
+        | "GROUPUNIQARRAY"
+        | "GROUP_UNIQ_ARRAY"
+        | "GROUPUNIQARRAYIF"
+        | "GROUP_UNIQ_ARRAY_IF"
+        | "GROUPARRAYSORTED"
+        | "GROUP_ARRAY_SORTED"
+        | "GROUPARRAYSORTEDIF"
+        | "GROUP_ARRAY_SORTED_IF"
+        | "ANY"
+        | "ANYHEAVY"
+        | "ANYIF"
+        | "ANY_IF"
+        | "ANYLAST"
+        | "ANY_LAST"
+        | "ANYLASTIF"
+        | "ANY_LAST_IF" => true,
+        "QUANTILE" | "QUANTILEEXACT" | "QUANTILETDIGEST" => arg_count >= 1,
+        "PERCENTILE_DISC_ASC" | "PERCENTILE_DISC_DESC" | "QUANTILES" | "QUANTILESEXACT"
+        | "QUANTILESTDIGEST" => arg_count >= 2,
+        "QUANTILEEXACTIF" | "QUANTILESEXACTIF" => arg_count >= 3,
+        _ => is_mv_merge_agg_name(upper),
+    }
+}
+
+fn validate_const_quantile_level(
+    e: &crate::query::ast::Expr,
+    allow_percent: bool,
+    allow_null: bool,
+    fn_name: &str,
+) -> std::result::Result<Option<f64>, (u16, String)> {
+    use crate::query::ast::{Expr, Literal};
+    if allow_null && matches!(e, Expr::Literal(Literal::Null)) {
+        return Ok(None);
+    }
+    let q = match e {
+        Expr::Literal(Literal::Float(f)) => *f,
+        Expr::Literal(Literal::Int(i)) => *i as f64,
+        Expr::UnaryNeg(inner) => match inner.as_ref() {
+            Expr::Literal(Literal::Float(f)) => -*f,
+            Expr::Literal(Literal::Int(i)) => -(*i as f64),
+            _ => {
+                return Err((
+                    400,
+                    format!("{fn_name} level must be a numeric literal"),
+                ));
+            }
+        },
+        _ => {
+            return Err((
+                400,
+                format!("{fn_name} level must be a numeric literal"),
+            ));
+        }
+    };
+    let max_val = if allow_percent { 100.0 } else { 1.0 };
+    if !q.is_finite() || !(0.0..=max_val).contains(&q) {
+        return Err((
+            400,
+            format!("{fn_name} level {q} out of range [0.0, {max_val:.1}]"),
+        ));
+    }
+    Ok(Some(q))
+}
+
+fn validate_derived_outer_agg_args(
+    name: &str,
+    upper: &str,
+    args: &[crate::query::ast::Expr],
+) -> std::result::Result<(), (u16, String)> {
+    match upper {
+        "QUANTILE" | "QUANTILEEXACT" | "QUANTILETDIGEST" if args.len() >= 2 => {
+            validate_const_quantile_level(&args[0], true, false, name)?;
+        }
+        "PERCENTILE_DISC_ASC" | "PERCENTILE_DISC_DESC" if args.len() >= 2 => {
+            validate_const_quantile_level(&args[0], false, true, "PERCENTILE_DISC")?;
+        }
+        "QUANTILES" | "QUANTILESEXACT" | "QUANTILESTDIGEST" if args.len() >= 2 => {
+            for lvl in &args[..args.len() - 1] {
+                validate_const_quantile_level(lvl, true, false, name)?;
+            }
+        }
+        "QUANTILEEXACTIF" if args.len() >= 3 => {
+            validate_const_quantile_level(&args[0], true, false, name)?;
+        }
+        "QUANTILESEXACTIF" if args.len() >= 3 => {
+            for lvl in &args[..args.len() - 2] {
+                validate_const_quantile_level(lvl, true, false, name)?;
+            }
+        }
+        _ if is_quantile_merge_agg_name(upper) => {
+            let eff_args = if upper.ends_with("MERGEIF") && args.len() >= 2 {
+                &args[..args.len() - 1]
+            } else {
+                args
+            };
+            if eff_args.len() >= 2 {
+                for lvl in &eff_args[..eff_args.len() - 1] {
+                    validate_const_quantile_level(lvl, true, false, name)?;
+                }
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn validate_derived_outer_aggs_expr(
+    e: &crate::query::ast::Expr,
+    depth: usize,
+) -> std::result::Result<(), (u16, String)> {
+    use crate::query::ast::Expr;
+    if depth > 64 {
+        return Ok(());
+    }
+    match e {
+        Expr::Function { name, args } => {
+            let upper = name.to_ascii_uppercase();
+            if is_dremel_leaf_agg_name(upper.as_str())
+                || crate::query::executor::is_known_agg_function(upper.as_str())
+                || crate::query::executor::is_mv_state_function(upper.as_str())
+            {
+                if !is_derived_outer_agg_supported(upper.as_str(), args.len()) {
+                    return Err((
+                        400,
+                        format!("derived-table query does not support outer aggregate function '{name}'"),
+                    ));
+                }
+                validate_derived_outer_agg_args(name, upper.as_str(), args)?;
+            }
+            for a in args {
+                validate_derived_outer_aggs_expr(a, depth + 1)?;
+            }
+            Ok(())
+        }
+        Expr::CountDistinct(inner) | Expr::UnaryNeg(inner) | Expr::Not(inner) => {
+            validate_derived_outer_aggs_expr(inner, depth + 1)
+        }
+        Expr::IsNull { expr, .. } | Expr::Cast { expr, .. } => {
+            validate_derived_outer_aggs_expr(expr, depth + 1)
+        }
+        Expr::InList { expr, .. } | Expr::NotInList { expr, .. } => {
+            validate_derived_outer_aggs_expr(expr, depth + 1)
+        }
+        Expr::Between {
+            expr, low, high, ..
+        } => {
+            validate_derived_outer_aggs_expr(expr, depth + 1)?;
+            validate_derived_outer_aggs_expr(low, depth + 1)?;
+            validate_derived_outer_aggs_expr(high, depth + 1)
+        }
+        Expr::Binary { left, right, .. } => {
+            validate_derived_outer_aggs_expr(left, depth + 1)?;
+            validate_derived_outer_aggs_expr(right, depth + 1)
+        }
+        Expr::Case {
+            operand,
+            branches,
+            else_expr,
+        } => {
+            if let Some(op) = operand {
+                validate_derived_outer_aggs_expr(op, depth + 1)?;
+            }
+            for (c, v) in branches {
+                validate_derived_outer_aggs_expr(c, depth + 1)?;
+                validate_derived_outer_aggs_expr(v, depth + 1)?;
+            }
+            if let Some(el) = else_expr {
+                validate_derived_outer_aggs_expr(el, depth + 1)?;
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+fn validate_derived_outer_aggs(
+    sel: &crate::query::ast::SelectStmt,
+) -> std::result::Result<(), (u16, String)> {
+    for p in &sel.projections {
+        if let crate::query::ast::SelectItem::Expr { expr, .. } = p {
+            validate_derived_outer_aggs_expr(expr, 0)?;
+        }
+    }
+    if let Some(ref hav) = sel.having {
+        validate_derived_outer_aggs_expr(hav, 0)?;
+    }
+    for ob in &sel.order_by {
+        if let Some(ref expr) = ob.expr {
+            validate_derived_outer_aggs_expr(expr, 0)?;
+        }
+    }
+    Ok(())
+}
+
 fn eval_derived_leaf_agg(
     name: &str,
     args: &[crate::query::ast::Expr],
     group: &[&[JsonValue]],
     ctx: &DerivedEvalCtx<'_>,
+) -> std::result::Result<JsonValue, (u16, String)> {
+    use crate::query::ast::Expr;
+    let upper = name.to_ascii_uppercase();
+    if !is_derived_outer_agg_supported(upper.as_str(), args.len()) {
+        return Err((
+            400,
+            format!("derived-table query does not support outer aggregate function '{name}'"),
+        ));
+    }
+    validate_derived_outer_agg_args(name, upper.as_str(), args)?;
+    if is_mv_merge_agg_name(upper.as_str()) {
+        let is_merge_if = upper.ends_with("MERGEIF");
+        let (eff_args, filtered_group): (&[Expr], Vec<&[JsonValue]>) = if is_merge_if
+            && args.len() >= 2
+        {
+            let cond = args.last().unwrap();
+            let fg: Vec<&[JsonValue]> = group
+                .iter()
+                .copied()
+                .filter(|r| json_val_is_truthy(&eval_derived_row_expr(cond, r, ctx, 0)))
+                .collect();
+            (&args[..args.len() - 1], fg)
+        } else {
+            (args, group.to_vec())
+        };
+        let is_q = is_quantile_merge_agg_name(upper.as_str());
+        let (q_params, col_arg): (Vec<f64>, Option<&Expr>) = if is_q && eff_args.len() >= 2 {
+            let mut qs = Vec::with_capacity(eff_args.len() - 1);
+            for p in &eff_args[..eff_args.len() - 1] {
+                if let Some(q) = validate_const_quantile_level(p, true, false, name)? {
+                    qs.push(q);
+                }
+            }
+            (qs, eff_args.last())
+        } else {
+            (Vec::new(), eff_args.first())
+        };
+        let Some(col_e) = col_arg else {
+            return Ok(MvStateAcc::Empty.finalize_for_merge(&upper, &q_params));
+        };
+        if filtered_group.is_empty() {
+            return Ok(MvStateAcc::Empty.finalize_for_merge(&upper, &q_params));
+        }
+        let cell_vals: Vec<JsonValue> = filtered_group
+            .iter()
+            .map(|r| eval_derived_row_expr(col_e, r, ctx, 0))
+            .collect();
+        if cell_vals.iter().any(|v| {
+            matches!(
+                v,
+                JsonValue::Object(m)
+                    if m.contains_key("__ch_state__") || m.contains_key("__tdb_mv_state__")
+            )
+        }) {
+            let mut acc = MvStateAcc::Empty;
+            for v in &cell_vals {
+                acc.merge_from(MvStateAcc::from_json(v));
+            }
+            if let Some(err) = acc.error_message() {
+                return Err((400, err.to_string()));
+            }
+            return Ok(acc.finalize_for_merge(&upper, &q_params));
+        }
+        let val = match upper.as_str() {
+            "COUNTMERGE" | "COUNTIFMERGE" | "COUNTMERGEIF" | "UNIQMERGE" | "UNIQIFMERGE"
+            | "UNIQEXACTMERGE" | "UNIQEXACTIFMERGE" => {
+                let total: i64 = cell_vals.iter().filter_map(|v| v.as_i64()).sum();
+                JsonValue::Int(total)
+            }
+            "SUMMERGE" | "SUMIFMERGE" | "SUMMERGEIF" => {
+                let total: f64 = cell_vals.iter().filter_map(|v| v.as_f64()).sum();
+                JsonValue::Float(total)
+            }
+            "AVGMERGE" | "AVGIFMERGE" => {
+                let mut sum = 0.0f64;
+                let mut cnt = 0u64;
+                for v in &cell_vals {
+                    if let Some(f) = v.as_f64() {
+                        sum += f;
+                        cnt += 1;
+                    }
+                }
+                if cnt == 0 {
+                    JsonValue::Null
+                } else {
+                    JsonValue::Float(sum / (cnt as f64))
+                }
+            }
+            "MINMERGE" | "MINIFMERGE" | "ARGMINMERGE" | "ARG_MIN_MERGE" | "ARGMINIFMERGE" => {
+                cell_vals
+                    .into_iter()
+                    .filter(|v| !matches!(v, JsonValue::Null))
+                    .min_by(cell_sort_cmp)
+                    .unwrap_or(JsonValue::Null)
+            }
+            "MAXMERGE" | "MAXIFMERGE" | "ARGMAXMERGE" | "ARG_MAX_MERGE" | "ARGMAXIFMERGE" => {
+                cell_vals
+                    .into_iter()
+                    .filter(|v| !matches!(v, JsonValue::Null))
+                    .max_by(cell_sort_cmp)
+                    .unwrap_or(JsonValue::Null)
+            }
+            _ => cell_vals.into_iter().next().unwrap_or(JsonValue::Null),
+        };
+        return Ok(val);
+    }
+    Ok(eval_derived_leaf_agg_inner(&upper, args, group, ctx))
+}
+
+fn eval_derived_leaf_agg_inner(
+    upper: &str,
+    args: &[crate::query::ast::Expr],
+    group: &[&[JsonValue]],
+    ctx: &DerivedEvalCtx<'_>,
 ) -> JsonValue {
     use crate::query::ast::{Expr, Literal};
-    let upper = name.to_ascii_uppercase();
-    match upper.as_str() {
+    match upper {
         "COUNT" => {
             if args.is_empty() || matches!(args.first(), Some(Expr::Column(c)) if c == "*") {
                 JsonValue::Int(group.len() as i64)
@@ -29863,7 +32368,7 @@ fn eval_derived_leaf_agg(
                 .count();
             JsonValue::Int(cnt as i64)
         }
-        "SUM" => {
+        "SUM" | "SUMORNULL" | "SUMKAHAN" => {
             let Some(arg) = args.first() else {
                 return JsonValue::Null;
             };
@@ -29943,7 +32448,7 @@ fn eval_derived_leaf_agg(
                 JsonValue::Null
             }
         }
-        "AVG" => {
+        "AVG" | "AVGORNULL" => {
             let Some(arg) = args.first() else {
                 return JsonValue::Null;
             };
@@ -29961,7 +32466,7 @@ fn eval_derived_leaf_agg(
                 JsonValue::Float(sum / (cnt as f64))
             }
         }
-        "AVG_IF" | "AVGIF" => {
+        "AVG_IF" | "AVGIF" | "AVGORNULLIF" | "AVGIFORNULL" => {
             let (Some(val_e), Some(cond_e)) = (args.first(), args.get(1)) else {
                 return JsonValue::Null;
             };
@@ -29982,11 +32487,11 @@ fn eval_derived_leaf_agg(
                 JsonValue::Float(sum / (cnt as f64))
             }
         }
-        "MIN" | "MAX" => {
+        "MIN" | "MAX" | "MINORNULL" | "MAXORNULL" => {
             let Some(arg) = args.first() else {
                 return JsonValue::Null;
             };
-            let want_ord = if upper == "MIN" {
+            let want_ord = if upper.starts_with("MIN") {
                 std::cmp::Ordering::Less
             } else {
                 std::cmp::Ordering::Greater
@@ -29994,6 +32499,31 @@ fn eval_derived_leaf_agg(
             let mut best: Option<JsonValue> = None;
             for r in group {
                 let v = eval_derived_row_expr(arg, r, ctx, 0);
+                if matches!(v, JsonValue::Null) {
+                    continue;
+                }
+                if best.as_ref().is_none_or(|b| cell_sort_cmp(&v, b) == want_ord) {
+                    best = Some(v);
+                }
+            }
+            best.unwrap_or(JsonValue::Null)
+        }
+        "MINIF" | "MIN_IF" | "MINORNULLIF" | "MINIFORNULL" | "MAXIF" | "MAX_IF"
+        | "MAXORNULLIF" | "MAXIFORNULL" => {
+            let (Some(val_e), Some(cond_e)) = (args.first(), args.get(1)) else {
+                return JsonValue::Null;
+            };
+            let want_ord = if upper.starts_with("MIN") {
+                std::cmp::Ordering::Less
+            } else {
+                std::cmp::Ordering::Greater
+            };
+            let mut best: Option<JsonValue> = None;
+            for r in group {
+                if !json_val_is_truthy(&eval_derived_row_expr(cond_e, r, ctx, 0)) {
+                    continue;
+                }
+                let v = eval_derived_row_expr(val_e, r, ctx, 0);
                 if matches!(v, JsonValue::Null) {
                     continue;
                 }
@@ -30021,7 +32551,7 @@ fn eval_derived_leaf_agg(
                 }
             }
             let is_sample = matches!(
-                upper.as_str(),
+                upper,
                 "STDDEVSAMP" | "STDDEV_SAMP" | "VARSAMP" | "VAR_SAMP"
             );
             if cnt == 0 || (is_sample && cnt < 2) {
@@ -30034,21 +32564,38 @@ fn eval_derived_leaf_agg(
                 };
                 let var = (m2 / denom).max(0.0);
                 let is_std = matches!(
-                    upper.as_str(),
+                    upper,
                     "STDDEV" | "STDDEVPOP" | "STDDEV_POP" | "STDDEVSAMP" | "STDDEV_SAMP"
                 );
                 JsonValue::Float(if is_std { var.sqrt() } else { var })
             }
         }
-        "UNIQ" | "UNIQEXACT" | "UNIQCOMBINED" | "UNIQCOMBINED64" | "UNIQHLL12" => {
+        "UNIQ" | "UNIQEXACT" | "UNIQ_EXACT" | "UNIQCOMBINED" | "UNIQCOMBINED64" | "UNIQHLL12" => {
             let Some(arg) = args.first() else {
                 return JsonValue::Int(0);
             };
-            let mut uniq: HashSet<String> = HashSet::new();
+            let mut uniq: HashSet<DistinctValKey> = HashSet::new();
             for r in group {
                 let v = eval_derived_row_expr(arg, r, ctx, 0);
                 if !matches!(v, JsonValue::Null) {
-                    uniq.insert(v.to_canonical_string());
+                    uniq.insert(distinct_val_key(&v));
+                }
+            }
+            JsonValue::Int(uniq.len() as i64)
+        }
+        "UNIQIF" | "UNIQ_IF" | "UNIQEXACTIF" | "UNIQ_EXACT_IF" | "UNIQCOMBINEDIF"
+        | "UNIQCOMBINED64IF" | "UNIQHLL12IF" => {
+            let (Some(val_e), Some(cond_e)) = (args.first(), args.get(1)) else {
+                return JsonValue::Int(0);
+            };
+            let mut uniq: HashSet<DistinctValKey> = HashSet::new();
+            for r in group {
+                if !json_val_is_truthy(&eval_derived_row_expr(cond_e, r, ctx, 0)) {
+                    continue;
+                }
+                let v = eval_derived_row_expr(val_e, r, ctx, 0);
+                if !matches!(v, JsonValue::Null) {
+                    uniq.insert(distinct_val_key(&v));
                 }
             }
             JsonValue::Int(uniq.len() as i64)
@@ -30057,7 +32604,7 @@ fn eval_derived_leaf_agg(
             let Some(arg) = args.first() else {
                 return JsonValue::Null;
             };
-            let q_frac = match upper.as_str() {
+            let q_frac = match upper {
                 "P25" => 0.25,
                 "P50" | "MEDIAN" => 0.50,
                 "P75" => 0.75,
@@ -30071,7 +32618,7 @@ fn eval_derived_leaf_agg(
                 .filter(|f| f.is_finite())
                 .collect();
             vals.sort_by(|a, b| a.total_cmp(b));
-            if name == "QUANTILEEXACT" {
+            if upper == "QUANTILEEXACT" {
                 exact_sorted_quantile_ch(&vals, q_frac)
             } else {
                 exact_sorted_quantile(&vals, q_frac)
@@ -30097,14 +32644,14 @@ fn eval_derived_leaf_agg(
                 .filter(|f| f.is_finite())
                 .collect();
             vals.sort_by(|a, b| a.total_cmp(b));
-            if name == "QUANTILEEXACT" {
+            if upper == "QUANTILEEXACT" {
                 exact_sorted_quantile_ch(&vals, q_frac)
             } else {
                 exact_sorted_quantile(&vals, q_frac)
             }
         }
         "PERCENTILE_DISC_ASC" | "PERCENTILE_DISC_DESC" if args.len() >= 2 => {
-            let desc = name == "PERCENTILE_DISC_DESC";
+            let desc = upper == "PERCENTILE_DISC_DESC";
             let p_raw = match &args[0] {
                 Expr::Literal(Literal::Float(f)) => *f,
                 Expr::Literal(Literal::Int(i)) => *i as f64,
@@ -30153,7 +32700,7 @@ fn eval_derived_leaf_agg(
                 .filter(|f| f.is_finite())
                 .collect();
             vals.sort_by(|a, b| a.total_cmp(b));
-            let use_ch_exact = name == "QUANTILESEXACT";
+            let use_ch_exact = upper == "QUANTILESEXACT";
             JsonValue::Array(
                 q_fracs
                     .into_iter()
@@ -30213,9 +32760,13 @@ fn eval_derived_leaf_agg(
                     .collect(),
             )
         }
-        "PASS_AT_K" | "PASS_POW_K" => {
+        "PASS_AT_K" | "PASS_POW_K" | "PASS_TOTAL" | "PASS_COUNT" => {
             let Some(arg) = args.first() else {
-                return JsonValue::Float(0.0);
+                return if matches!(upper, "PASS_TOTAL" | "PASS_COUNT") {
+                    JsonValue::Int(0)
+                } else {
+                    JsonValue::Float(0.0)
+                };
             };
             let k = args
                 .get(1)
@@ -30227,14 +32778,33 @@ fn eval_derived_leaf_agg(
             let mut n = 0usize;
             let mut c = 0usize;
             for r in group {
-                let v = eval_derived_row_expr(arg, r, ctx, 0);
-                if matches!(v, JsonValue::Null) {
-                    continue;
+                match eval_derived_row_expr(arg, r, ctx, 0) {
+                    JsonValue::Bool(b) => {
+                        n += 1;
+                        if b {
+                            c += 1;
+                        }
+                    }
+                    JsonValue::Float(f) => {
+                        n += 1;
+                        if f >= 0.5 {
+                            c += 1;
+                        }
+                    }
+                    JsonValue::Int(i) => {
+                        n += 1;
+                        if i > 0 {
+                            c += 1;
+                        }
+                    }
+                    _ => {}
                 }
-                n += 1;
-                if json_val_is_truthy(&v) {
-                    c += 1;
-                }
+            }
+            if upper == "PASS_TOTAL" {
+                return JsonValue::Int(n as i64);
+            }
+            if upper == "PASS_COUNT" {
+                return JsonValue::Int(c as i64);
             }
             let val = if upper == "PASS_POW_K" {
                 crate::eval::stats::pass_pow_k(n, c, k)
@@ -30243,11 +32813,223 @@ fn eval_derived_leaf_agg(
             };
             JsonValue::Float(val)
         }
-        "ANY" | "ANYHEAVY" => {
+        "SUM_DISTINCT" | "SUM_DISTINCT_IF" => {
+            let is_if = upper == "SUM_DISTINCT_IF";
+            let Some(val_e) = args.first() else {
+                return JsonValue::Null;
+            };
+            if is_if && args.len() < 2 {
+                return JsonValue::Null;
+            }
+            let mut seen: HashSet<DistinctValKey> = HashSet::new();
+            let mut int_sum: i128 = 0;
+            let mut float_sum: f64 = 0.0;
+            let mut has_float = false;
+            let mut any = false;
+            for r in group {
+                if is_if && !json_val_is_truthy(&eval_derived_row_expr(&args[1], r, ctx, 0)) {
+                    continue;
+                }
+                let v = eval_derived_row_expr(val_e, r, ctx, 0);
+                if matches!(v, JsonValue::Null) || !seen.insert(distinct_val_key(&v)) {
+                    continue;
+                }
+                match v {
+                    JsonValue::Int(i) => {
+                        any = true;
+                        if has_float {
+                            float_sum += i as f64;
+                        } else {
+                            int_sum += i as i128;
+                        }
+                    }
+                    JsonValue::Float(f) => {
+                        any = true;
+                        if !has_float {
+                            float_sum = int_sum as f64;
+                            has_float = true;
+                        }
+                        float_sum += f;
+                    }
+                    other => {
+                        if let Some(f) = other.as_f64() {
+                            any = true;
+                            if !has_float {
+                                float_sum = int_sum as f64;
+                                has_float = true;
+                            }
+                            float_sum += f;
+                        }
+                    }
+                }
+            }
+            if !any {
+                JsonValue::Null
+            } else if !has_float {
+                if int_sum >= i64::MIN as i128 && int_sum <= i64::MAX as i128 {
+                    JsonValue::Int(int_sum as i64)
+                } else {
+                    JsonValue::Float(int_sum as f64)
+                }
+            } else {
+                JsonValue::Float(float_sum)
+            }
+        }
+        "AVG_DISTINCT" | "AVG_DISTINCT_IF" => {
+            let is_if = upper == "AVG_DISTINCT_IF";
+            let Some(val_e) = args.first() else {
+                return JsonValue::Null;
+            };
+            if is_if && args.len() < 2 {
+                return JsonValue::Null;
+            }
+            let mut seen: HashSet<DistinctValKey> = HashSet::new();
+            let mut sum = 0.0f64;
+            let mut cnt = 0u64;
+            for r in group {
+                if is_if && !json_val_is_truthy(&eval_derived_row_expr(&args[1], r, ctx, 0)) {
+                    continue;
+                }
+                let v = eval_derived_row_expr(val_e, r, ctx, 0);
+                if matches!(v, JsonValue::Null) {
+                    continue;
+                }
+                if let Some(f) = v.as_f64()
+                    && seen.insert(distinct_val_key(&v))
+                {
+                    sum += f;
+                    cnt += 1;
+                }
+            }
+            if cnt == 0 {
+                JsonValue::Null
+            } else {
+                JsonValue::Float(sum / (cnt as f64))
+            }
+        }
+        "STRING_AGG" | "GROUP_CONCAT" | "STRING_AGG_DISTINCT" => {
+            let is_distinct = upper == "STRING_AGG_DISTINCT";
+            let Some(val_e) = args.first() else {
+                return if is_distinct {
+                    JsonValue::Null
+                } else {
+                    JsonValue::String(String::new())
+                };
+            };
+            let sep = args
+                .get(1)
+                .and_then(|a| match a {
+                    Expr::Literal(Literal::Str(s)) => Some(s.clone()),
+                    _ => group
+                        .first()
+                        .map(|r| json_val_to_string(&eval_derived_row_expr(a, r, ctx, 0))),
+                })
+                .unwrap_or_else(|| ",".into());
+            let mut seen: HashSet<String> = HashSet::new();
+            let mut parts: Vec<String> = Vec::new();
+            for r in group {
+                let v = eval_derived_row_expr(val_e, r, ctx, 0);
+                if matches!(v, JsonValue::Null) {
+                    continue;
+                }
+                let s = json_val_to_string(&v);
+                if !is_distinct || seen.insert(s.clone()) {
+                    parts.push(s);
+                }
+            }
+            if is_distinct && parts.is_empty() {
+                JsonValue::Null
+            } else {
+                JsonValue::String(parts.join(&sep))
+            }
+        }
+        "ARGMAX" | "ARG_MAX" | "ARGMIN" | "ARG_MIN" | "ARGMAXIF" | "ARG_MAX_IF" | "ARGMINIF"
+        | "ARG_MIN_IF" => {
+            let is_if = upper.ends_with("IF");
+            let want_max = upper.contains("MAX");
+            if args.len() < if is_if { 3 } else { 2 } {
+                return JsonValue::Null;
+            }
+            let mut best_ord: Option<JsonValue> = None;
+            let mut best_val = JsonValue::Null;
+            for r in group {
+                if is_if && !json_val_is_truthy(&eval_derived_row_expr(&args[2], r, ctx, 0)) {
+                    continue;
+                }
+                let ord_v = eval_derived_row_expr(&args[1], r, ctx, 0);
+                if matches!(ord_v, JsonValue::Null) {
+                    continue;
+                }
+                let val_v = eval_derived_row_expr(&args[0], r, ctx, 0);
+                let take = match &best_ord {
+                    None => true,
+                    Some(bo) => {
+                        let cmp = cell_sort_cmp(&ord_v, bo);
+                        if want_max {
+                            cmp == std::cmp::Ordering::Greater
+                        } else {
+                            cmp == std::cmp::Ordering::Less
+                        }
+                    }
+                };
+                if take {
+                    best_ord = Some(ord_v);
+                    best_val = val_v;
+                }
+            }
+            best_val
+        }
+        "GROUPARRAY" | "GROUP_ARRAY" | "ARRAY_AGG" | "GROUPARRAYIF" | "GROUP_ARRAY_IF"
+        | "GROUPUNIQARRAY" | "GROUP_UNIQ_ARRAY" | "GROUPUNIQARRAYIF" | "GROUP_UNIQ_ARRAY_IF"
+        | "GROUPARRAYSORTED" | "GROUP_ARRAY_SORTED" | "GROUPARRAYSORTEDIF"
+        | "GROUP_ARRAY_SORTED_IF" => {
+            let is_if = upper.ends_with("IF");
+            let is_uniq = upper.contains("UNIQ");
+            let is_sorted = upper.contains("SORTED");
+            let Some(val_e) = args.first() else {
+                return JsonValue::Array(Vec::new());
+            };
+            if is_if && args.len() < 2 {
+                return JsonValue::Array(Vec::new());
+            }
+            let lim = args.get(if is_if { 2 } else { 1 }).and_then(|a| match a {
+                Expr::Literal(Literal::Int(i)) if *i >= 0 => Some(*i as usize),
+                _ => None,
+            });
+            let mut seen: HashSet<DistinctValKey> = HashSet::new();
+            let mut vals: Vec<JsonValue> = Vec::new();
+            for r in group {
+                if is_if && !json_val_is_truthy(&eval_derived_row_expr(&args[1], r, ctx, 0)) {
+                    continue;
+                }
+                let v = eval_derived_row_expr(val_e, r, ctx, 0);
+                if matches!(v, JsonValue::Null) {
+                    continue;
+                }
+                if !is_uniq || seen.insert(distinct_val_key(&v)) {
+                    vals.push(v);
+                }
+            }
+            if is_sorted {
+                vals.sort_by(cell_sort_cmp);
+            }
+            if let Some(n) = lim {
+                vals.truncate(n);
+            }
+            JsonValue::Array(vals)
+        }
+        "ANY" | "ANYHEAVY" | "ANYIF" | "ANY_IF" => {
+            let is_if = upper.ends_with("IF");
             let Some(arg) = args.first() else {
                 return JsonValue::Null;
             };
+            if is_if && args.len() < 2 {
+                return JsonValue::Null;
+            }
             for r in group {
+                if is_if && !json_val_is_truthy(&eval_derived_row_expr(&args[1], r, ctx, 0)) {
+                    continue;
+                }
                 let v = eval_derived_row_expr(arg, r, ctx, 0);
                 if !matches!(v, JsonValue::Null) {
                     return v;
@@ -30255,11 +33037,18 @@ fn eval_derived_leaf_agg(
             }
             JsonValue::Null
         }
-        "ANYLAST" => {
+        "ANYLAST" | "ANY_LAST" | "ANYLASTIF" | "ANY_LAST_IF" => {
+            let is_if = upper.ends_with("IF");
             let Some(arg) = args.first() else {
                 return JsonValue::Null;
             };
+            if is_if && args.len() < 2 {
+                return JsonValue::Null;
+            }
             for r in group.iter().rev() {
+                if is_if && !json_val_is_truthy(&eval_derived_row_expr(&args[1], r, ctx, 0)) {
+                    continue;
+                }
                 let v = eval_derived_row_expr(arg, r, ctx, 0);
                 if !matches!(v, JsonValue::Null) {
                     return v;
@@ -30286,14 +33075,14 @@ fn eval_derived_group_expr(
     ctx: &DerivedEvalCtx<'_>,
     active_projs: &mut HashSet<usize>,
     depth: usize,
-) -> JsonValue {
+) -> std::result::Result<JsonValue, (u16, String)> {
     use crate::query::ast::Expr;
     let numeric = &ctx.numeric;
     if depth > 64 {
-        return JsonValue::Null;
+        return Ok(JsonValue::Null);
     }
     match e {
-        Expr::Literal(lit) => eval_literal_json(lit),
+        Expr::Literal(lit) => Ok(eval_literal_json(lit)),
         Expr::CountDistinct(inner) => {
             let mut uniq: HashSet<String> = HashSet::new();
             for r in group {
@@ -30302,7 +33091,7 @@ fn eval_derived_group_expr(
                     uniq.insert(v.to_canonical_string());
                 }
             }
-            JsonValue::Int(uniq.len() as i64)
+            Ok(JsonValue::Int(uniq.len() as i64))
         }
         Expr::Column(c) => {
             // Prefer aggregate outer projection alias (e.g. `HAVING avg_val > 1.0`),
@@ -30318,10 +33107,10 @@ fn eval_derived_group_expr(
                 return val;
             }
             if let Some(col_idx) = resolve_derived_col_idx(c, ctx.from_alias, ctx.in_cols) {
-                return group
+                return Ok(group
                     .first()
                     .and_then(|r| r.get(col_idx).cloned())
-                    .unwrap_or(JsonValue::Null);
+                    .unwrap_or(JsonValue::Null));
             }
             if let Some((idx, (_, pe))) = ctx
                 .outer_projs
@@ -30334,29 +33123,33 @@ fn eval_derived_group_expr(
                 active_projs.remove(&idx);
                 return val;
             }
-            JsonValue::Null
+            Ok(JsonValue::Null)
         }
-        Expr::JsonExtract { .. } => group
+        Expr::JsonExtract { .. } => Ok(group
             .first()
             .map(|r| eval_derived_row_expr(e, r, ctx, depth + 1))
-            .unwrap_or(JsonValue::Null),
+            .unwrap_or(JsonValue::Null)),
         Expr::Function { name, args } => {
-            if is_dremel_leaf_agg_name(name.as_str()) {
+            let upper = name.to_ascii_uppercase();
+            if is_dremel_leaf_agg_name(upper.as_str())
+                || crate::query::executor::is_known_agg_function(upper.as_str())
+                || crate::query::executor::is_mv_state_function(upper.as_str())
+            {
                 return eval_derived_leaf_agg(name, args, group, ctx);
             }
             if name.eq_ignore_ascii_case("IF") && args.len() >= 3 {
-                let cond = eval_derived_group_expr(&args[0], group, ctx, active_projs, depth + 1);
+                let cond = eval_derived_group_expr(&args[0], group, ctx, active_projs, depth + 1)?;
                 return if json_val_is_truthy(&cond) {
                     eval_derived_group_expr(&args[1], group, ctx, active_projs, depth + 1)
                 } else {
                     eval_derived_group_expr(&args[2], group, ctx, active_projs, depth + 1)
                 };
             }
-            let eval_args: Vec<JsonValue> = args
-                .iter()
-                .map(|a| eval_derived_group_expr(a, group, ctx, active_projs, depth + 1))
-                .collect();
-            eval_dremel_scalar_fn(&name.to_ascii_uppercase(), args, eval_args)
+            let mut eval_args: Vec<JsonValue> = Vec::with_capacity(args.len());
+            for a in args {
+                eval_args.push(eval_derived_group_expr(a, group, ctx, active_projs, depth + 1)?);
+            }
+            Ok(eval_dremel_scalar_fn(&upper, args, eval_args))
         }
         Expr::Case {
             operand,
@@ -30364,11 +33157,16 @@ fn eval_derived_group_expr(
             else_expr,
         } => {
             if let Some(op) = operand {
-                let ov = eval_derived_group_expr(op, group, ctx, active_projs, depth + 1);
+                let ov = eval_derived_group_expr(op, group, ctx, active_projs, depth + 1)?;
                 if !matches!(ov, JsonValue::Null) {
                     for (when_expr, val) in branches {
-                        let wv =
-                            eval_derived_group_expr(when_expr, group, ctx, active_projs, depth + 1);
+                        let wv = eval_derived_group_expr(
+                            when_expr,
+                            group,
+                            ctx,
+                            active_projs,
+                            depth + 1,
+                        )?;
                         if !matches!(wv, JsonValue::Null)
                             && predicate_cmp(&ov, &wv, numeric, Some((op, when_expr)))
                                 == Some(std::cmp::Ordering::Equal)
@@ -30385,7 +33183,7 @@ fn eval_derived_group_expr(
                 }
             } else {
                 for (cond, val) in branches {
-                    let cv = eval_derived_group_expr(cond, group, ctx, active_projs, depth + 1);
+                    let cv = eval_derived_group_expr(cond, group, ctx, active_projs, depth + 1)?;
                     if json_val_is_truthy(&cv) {
                         return eval_derived_group_expr(val, group, ctx, active_projs, depth + 1);
                     }
@@ -30393,12 +33191,12 @@ fn eval_derived_group_expr(
             }
             match else_expr {
                 Some(el) => eval_derived_group_expr(el, group, ctx, active_projs, depth + 1),
-                None => JsonValue::Null,
+                None => Ok(JsonValue::Null),
             }
         }
         Expr::Cast { expr, target_type } => {
-            let v = eval_derived_group_expr(expr, group, ctx, active_projs, depth + 1);
-            eval_dremel_cast(v, target_type)
+            let v = eval_derived_group_expr(expr, group, ctx, active_projs, depth + 1)?;
+            Ok(eval_dremel_cast(v, target_type))
         }
         Expr::Between {
             expr,
@@ -30406,25 +33204,25 @@ fn eval_derived_group_expr(
             high,
             negated,
         } => {
-            let v = eval_derived_group_expr(expr, group, ctx, active_projs, depth + 1);
-            let lo = eval_derived_group_expr(low, group, ctx, active_projs, depth + 1);
-            let hi = eval_derived_group_expr(high, group, ctx, active_projs, depth + 1);
+            let v = eval_derived_group_expr(expr, group, ctx, active_projs, depth + 1)?;
+            let lo = eval_derived_group_expr(low, group, ctx, active_projs, depth + 1)?;
+            let hi = eval_derived_group_expr(high, group, ctx, active_projs, depth + 1)?;
             if matches!(v, JsonValue::Null)
                 || matches!(lo, JsonValue::Null)
                 || matches!(hi, JsonValue::Null)
             {
-                return JsonValue::Null;
+                return Ok(JsonValue::Null);
             }
             let lower = predicate_cmp(&v, &lo, numeric, None);
             let upper = predicate_cmp(&v, &hi, numeric, None);
             let inside = lower != Some(std::cmp::Ordering::Less)
                 && upper != Some(std::cmp::Ordering::Greater);
-            JsonValue::Bool(if *negated { !inside } else { inside })
+            Ok(JsonValue::Bool(if *negated { !inside } else { inside }))
         }
         Expr::InList { expr, list } => {
-            let v = eval_derived_group_expr(expr, group, ctx, active_projs, depth + 1);
+            let v = eval_derived_group_expr(expr, group, ctx, active_projs, depth + 1)?;
             if matches!(v, JsonValue::Null) {
-                return JsonValue::Null;
+                return Ok(JsonValue::Null);
             }
             let found = list.iter().any(|lit| {
                 let lv = eval_literal_json(lit);
@@ -30432,12 +33230,12 @@ fn eval_derived_group_expr(
                     && predicate_cmp(&v, &lv, numeric, Some((expr, expr)))
                         == Some(std::cmp::Ordering::Equal)
             });
-            JsonValue::Bool(found)
+            Ok(JsonValue::Bool(found))
         }
         Expr::NotInList { expr, list } => {
-            let v = eval_derived_group_expr(expr, group, ctx, active_projs, depth + 1);
+            let v = eval_derived_group_expr(expr, group, ctx, active_projs, depth + 1)?;
             if matches!(v, JsonValue::Null) {
-                return JsonValue::Null;
+                return Ok(JsonValue::Null);
             }
             let found = list.iter().any(|lit| {
                 let lv = eval_literal_json(lit);
@@ -30445,37 +33243,52 @@ fn eval_derived_group_expr(
                     && predicate_cmp(&v, &lv, numeric, Some((expr, expr)))
                         == Some(std::cmp::Ordering::Equal)
             });
-            JsonValue::Bool(!found)
+            Ok(JsonValue::Bool(!found))
         }
-        Expr::UnaryNeg(x) => match eval_derived_group_expr(x, group, ctx, active_projs, depth + 1) {
+        Expr::UnaryNeg(x) => match eval_derived_group_expr(x, group, ctx, active_projs, depth + 1)? {
             // Int64 negation wraps (`-i64::MIN == i64::MIN`), as on a single node (`TRA-164`).
-            JsonValue::Int(i) => JsonValue::Int(i.wrapping_neg()),
-            JsonValue::Float(f) => JsonValue::Float(-f),
-            _ => JsonValue::Null,
+            JsonValue::Int(i) => Ok(JsonValue::Int(i.wrapping_neg())),
+            JsonValue::Float(f) => Ok(JsonValue::Float(-f)),
+            _ => Ok(JsonValue::Null),
         },
-        Expr::Not(x) => match eval_derived_group_expr(x, group, ctx, active_projs, depth + 1) {
-            JsonValue::Bool(b) => JsonValue::Bool(!b),
-            _ => JsonValue::Null,
+        Expr::Not(x) => match eval_derived_group_expr(x, group, ctx, active_projs, depth + 1)? {
+            JsonValue::Bool(b) => Ok(JsonValue::Bool(!b)),
+            _ => Ok(JsonValue::Null),
         },
         Expr::IsNull { expr, negated } => {
             let is_n = matches!(
-                eval_derived_group_expr(expr, group, ctx, active_projs, depth + 1),
+                eval_derived_group_expr(expr, group, ctx, active_projs, depth + 1)?,
                 JsonValue::Null
             );
-            JsonValue::Bool(if *negated { !is_n } else { is_n })
+            Ok(JsonValue::Bool(if *negated { !is_n } else { is_n }))
         }
         Expr::Binary { left, op, right } => {
             // Calendar date shifts over derived groups (`TRA-87`); see `eval_having_val_guarded`.
             if let Some(shift) = crate::query::executor::interval_shift(left, *op, right) {
-                return shift
-                    .eval(|arg| eval_derived_group_expr(arg, group, ctx, active_projs, depth + 1))
+                let mut shift_err: Option<(u16, String)> = None;
+                let out = shift
+                    .eval(|arg| {
+                        match eval_derived_group_expr(arg, group, ctx, active_projs, depth + 1) {
+                            Ok(v) => v,
+                            Err(e) => {
+                                if shift_err.is_none() {
+                                    shift_err = Some(e);
+                                }
+                                JsonValue::Null
+                            }
+                        }
+                    })
                     .unwrap_or(JsonValue::Null);
+                if let Some(err) = shift_err {
+                    return Err(err);
+                }
+                return Ok(out);
             }
-            let lv = eval_derived_group_expr(left, group, ctx, active_projs, depth + 1);
-            let rv = eval_derived_group_expr(right, group, ctx, active_projs, depth + 1);
-            eval_derived_binop(*op, lv, rv, numeric, (left, right), ctx.like_escape)
+            let lv = eval_derived_group_expr(left, group, ctx, active_projs, depth + 1)?;
+            let rv = eval_derived_group_expr(right, group, ctx, active_projs, depth + 1)?;
+            Ok(eval_derived_binop(*op, lv, rv, numeric, (left, right), ctx.like_escape))
         }
-        _ => JsonValue::Null,
+        _ => Ok(JsonValue::Null),
     }
 }
 
@@ -30506,6 +33319,7 @@ fn eval_select_over_derived_table_with_dialect(
     sql_dialect: crate::query::lexer::SqlDialect,
 ) -> DerivedTableResult {
     use crate::query::ast::{Expr, Literal, SelectItem};
+    validate_derived_outer_aggs(sel)?;
     let from_alias = sel.from_alias.as_deref();
 
     let has_group_by = !sel.group_by.is_empty() || !sel.group_by_exprs.is_empty();
@@ -30659,7 +33473,7 @@ fn eval_select_over_derived_table_with_dialect(
         for grp in groups.into_values() {
             if let Some(ref hav) = sel.having {
                 let mut active = HashSet::new();
-                if !json_val_is_truthy(&eval_derived_group_expr(hav, &grp, ctx, &mut active, 0)) {
+                if !json_val_is_truthy(&eval_derived_group_expr(hav, &grp, ctx, &mut active, 0)?) {
                     continue;
                 }
             }
@@ -30677,52 +33491,50 @@ fn eval_select_over_derived_table_with_dialect(
                     SelectItem::Expr { expr, .. } => {
                         let mut active = HashSet::new();
                         active.insert(proj_cursor);
-                        vals.push(eval_derived_group_expr(expr, &grp, ctx, &mut active, 0));
+                        vals.push(eval_derived_group_expr(expr, &grp, ctx, &mut active, 0)?);
                         proj_cursor += 1;
                     }
                 }
             }
-            let sort_keys: Vec<JsonValue> = sel
-                .order_by
-                .iter()
-                .map(|ob| {
-                    if let Some(Expr::Literal(Literal::Int(ord))) = &ob.expr
-                        && *ord >= 1
-                        && (*ord as usize) <= vals.len()
-                    {
-                        return vals[(*ord - 1) as usize].clone();
-                    }
-                    if let Some(idx) = out_cols
+            let mut sort_keys: Vec<JsonValue> = Vec::with_capacity(sel.order_by.len());
+            for ob in &sel.order_by {
+                let key = if let Some(Expr::Literal(Literal::Int(ord))) = &ob.expr
+                    && *ord >= 1
+                    && (*ord as usize) <= vals.len()
+                {
+                    vals[(*ord - 1) as usize].clone()
+                } else if let Some(idx) = out_cols
+                    .iter()
+                    .position(|c| c.eq_ignore_ascii_case(&ob.column))
+                {
+                    vals[idx].clone()
+                } else if let Some(ob_sql) = ob
+                    .expr
+                    .as_ref()
+                    .and_then(format_expr_sql)
+                    .map(|s| s.to_ascii_lowercase())
+                    && let Some(idx) = proj_expr_sqls
                         .iter()
-                        .position(|c| c.eq_ignore_ascii_case(&ob.column))
-                    {
-                        return vals[idx].clone();
-                    }
-                    if let Some(ob_sql) = ob
-                        .expr
-                        .as_ref()
-                        .and_then(format_expr_sql)
-                        .map(|s| s.to_ascii_lowercase())
-                        && let Some(idx) = proj_expr_sqls
-                            .iter()
-                            .position(|pe| pe.as_deref() == Some(ob_sql.as_str()))
-                        && idx < vals.len()
-                    {
-                        return vals[idx].clone();
-                    }
+                        .position(|pe| pe.as_deref() == Some(ob_sql.as_str()))
+                    && idx < vals.len()
+                {
+                    vals[idx].clone()
+                } else {
                     let mut active = HashSet::new();
                     if let Some(ref e) = ob.expr {
-                        return eval_derived_group_expr(e, &grp, ctx, &mut active, 0);
+                        eval_derived_group_expr(e, &grp, ctx, &mut active, 0)?
+                    } else {
+                        eval_derived_group_expr(
+                            &Expr::Column(ob.column.clone()),
+                            &grp,
+                            ctx,
+                            &mut active,
+                            0,
+                        )?
                     }
-                    eval_derived_group_expr(
-                        &Expr::Column(ob.column.clone()),
-                        &grp,
-                        ctx,
-                        &mut active,
-                        0,
-                    )
-                })
-                .collect();
+                };
+                sort_keys.push(key);
+            }
             rows_with_sort.push((vals, sort_keys));
         }
     }
@@ -30779,7 +33591,17 @@ fn execute_derived_subquery_select(
     fwd_hdrs: &[(String, String)],
     start: Instant,
     subquery_depth: usize,
+    allow_mv_state: bool,
 ) -> std::result::Result<MergedQueryResult, (u16, String)> {
+    if select_contains_internal_dremel_agg(outer_sel) {
+        return Err((400, "unknown SQL function __MV_STATE_MERGE__".into()));
+    }
+    if !allow_mv_state && select_contains_mv_state(outer_sel) {
+        return Err((
+            400,
+            "top-level SELECT cannot return unmerged *State aggregate (wrap with *Merge)".into(),
+        ));
+    }
     // `outer_sel` was parsed with this same header-derived dialect (see the caller's
     // `parse_query_with_dialect`), so the outer `LIKE` must use the same default escape.
     let sql_dialect = sql_dialect_from_headers(fwd_hdrs);
@@ -30795,6 +33617,7 @@ fn execute_derived_subquery_select(
         None,
         fwd_hdrs,
         subquery_depth + 1,
+        true,
     )?;
     let inner_rows_pos =
         MergedQueryResult::take_positional_rows(&inner_res.columns, inner_res.rows);
@@ -35199,33 +38022,7 @@ fn substitute_clickhouse_params(
 }
 
 fn strip_trailing_clickhouse_format(sql: &str) -> (String, Option<String>) {
-    let trimmed = sql.trim_end().trim_end_matches(';').trim_end();
-    let bytes = trimmed.as_bytes();
-    let mut end = bytes.len();
-    while end > 0 && !bytes[end - 1].is_ascii_whitespace() {
-        end -= 1;
-    }
-    let fmt_token = &trimmed[end..];
-    if fmt_token.is_empty()
-        || !fmt_token
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
-    {
-        return (sql.to_string(), None);
-    }
-    let before_fmt = trimmed[..end].trim_end();
-    let mut kw_start = before_fmt.len();
-    let bf_bytes = before_fmt.as_bytes();
-    while kw_start > 0 && !bf_bytes[kw_start - 1].is_ascii_whitespace() {
-        kw_start -= 1;
-    }
-    if before_fmt[kw_start..].eq_ignore_ascii_case("FORMAT") && kw_start > 0 {
-        return (
-            before_fmt[..kw_start].trim_end().to_string(),
-            Some(fmt_token.to_string()),
-        );
-    }
-    (sql.to_string(), None)
+    crate::server::routes::strip_trailing_clickhouse_format(sql)
 }
 
 #[cfg(test)]
@@ -42095,5 +44892,134 @@ mod route_fence_cutover_tests {
         assert!(seen[0].contains(r#""trace_id":"aa""#) && seen[0].contains(r#""trace_id":"bb""#));
         assert!(!seen[0].contains(r#""trace_id":"cc""#));
         drop(coord);
+    }
+
+    #[test]
+    fn coordinator_mv_state_acc_errors_and_fail_closed_validation() {
+        // 1. Corrupt and unknown partial states must surface MvStateAcc::Error rather than dropping.
+        let corrupt_scalar = MvStateAcc::from_json(&JsonValue::Int(42));
+        assert!(
+            corrupt_scalar.error_message().is_some(),
+            "non-object partial state must error"
+        );
+
+        let unknown_ch = MvStateAcc::from_json(
+            &json::parse(r#"{"__ch_state__":"unknownKind"}"#).unwrap(),
+        );
+        assert!(
+            unknown_ch.error_message().is_some(),
+            "unknown __ch_state__ kind must error"
+        );
+
+        let bad_avg = MvStateAcc::from_json(
+            &json::parse(r#"{"__ch_state__":"avg","sum":"oops","cnt":1}"#).unwrap(),
+        );
+        assert!(
+            bad_avg.error_message().is_some(),
+            "corrupt CH avg partial state must error"
+        );
+
+        // 2. Mismatched partial state kinds across shards must error when merged.
+        let mut avg_acc = MvStateAcc::from_json(
+            &json::parse(r#"{"__ch_state__":"avg","sum":10.0,"cnt":2}"#).unwrap(),
+        );
+        assert!(avg_acc.error_message().is_none());
+        let uniq_acc = MvStateAcc::from_json(
+            &json::parse(r#"{"__ch_state__":"uniqSet","items":["a","b"]}"#).unwrap(),
+        );
+        avg_acc.merge_from(uniq_acc);
+        assert!(
+            avg_acc.error_message().is_some(),
+            "merging mismatched CH state kinds must error"
+        );
+
+        // 3. Offline multi-shard validator rejects direct internal merge calls and top-level *State in SetOps.
+        assert!(
+            validate_coordinator_multi_shard_sql(
+                "SELECT __MV_STATE_MERGE__('AVGMERGE', k) FROM traces"
+            )
+            .is_err(),
+            "direct __MV_STATE_MERGE__ must be rejected"
+        );
+        assert!(
+            validate_coordinator_multi_shard_sql(
+                "SELECT avgState(duration_ms) FROM traces UNION ALL SELECT avgState(duration_ms) FROM traces"
+            )
+            .is_err(),
+            "top-level *State inside UNION ALL must be rejected"
+        );
+
+        // 4. Derived-table outer evaluator fails closed (HTTP 400) on unimplemented outer aggregates,
+        //    including over 0 input rows.
+        let cols = vec!["a".to_string(), "b".to_string()];
+        let empty_rows: Vec<Vec<JsonValue>> = Vec::new();
+        for sql in [
+            "SELECT corr(a, b) FROM t",
+            "SELECT covarPop(a, b) FROM t",
+            "SELECT topK(2)(a) FROM t",
+            "SELECT sumArray(a) FROM t",
+            "SELECT groupArrayArray(a) FROM t",
+            "SELECT quantile(a)(b) FROM t",
+            "SELECT quantile(-0.1)(b) FROM t",
+            "SELECT quantile(150)(b) FROM t",
+            "SELECT quantileExact(a)(b) FROM t",
+            "SELECT quantiles(a, 0.5)(b) FROM t",
+            "SELECT PERCENTILE_DISC(1.5) WITHIN GROUP (ORDER BY b) FROM t",
+            "SELECT PERCENTILE_DISC(-0.1) WITHIN GROUP (ORDER BY b) FROM t",
+            "SELECT PERCENTILE_DISC(a) WITHIN GROUP (ORDER BY b) FROM t",
+        ] {
+            let crate::query::ast::Statement::Select(sel) =
+                crate::query::parser::parse_query(sql).unwrap()
+            else {
+                panic!("expected SELECT for {sql}");
+            };
+            let res = eval_select_over_derived_table(&sel, &cols, &empty_rows);
+            assert!(
+                matches!(res, Err((400, _))),
+                "derived outer query `{sql}` must fail closed with HTTP 400, got {res:?}"
+            );
+        }
+
+        // 5. Legacy mixed-version Dremel fallback replans associative *Merge onto native shard
+        //    SQL without `__MV_STATE_MERGE__` and declines non-associative *Merge.
+        let assoc_sql =
+            "SELECT model, countMerge(c) AS c, sumMerge(s) AS s, minMerge(mn) AS mn, maxMerge(mx) AS mx FROM mv_t GROUP BY model";
+        let crate::query::ast::Statement::Select(assoc_sel) =
+            crate::query::parser::parse_query(assoc_sql).unwrap()
+        else {
+            panic!("expected SELECT");
+        };
+        let legacy_plan = build_dremel_plan_with_dialect_full(
+            assoc_sql,
+            &assoc_sel,
+            crate::query::lexer::SqlDialect::Standard,
+            false,
+            false,
+        )
+        .expect("associative *Merge must have a legacy fallback plan");
+        assert!(
+            !legacy_plan.uses_internal_mv_state_merge
+                && !legacy_plan.map_sql.contains("__MV_STATE_MERGE__"),
+            "legacy fallback map_sql must not emit __MV_STATE_MERGE__: {}",
+            legacy_plan.map_sql
+        );
+
+        let non_assoc_sql = "SELECT avgMerge(a) AS a FROM mv_t";
+        let crate::query::ast::Statement::Select(non_assoc_sel) =
+            crate::query::parser::parse_query(non_assoc_sql).unwrap()
+        else {
+            panic!("expected SELECT");
+        };
+        assert!(
+            build_dremel_plan_with_dialect_full(
+                non_assoc_sql,
+                &non_assoc_sel,
+                crate::query::lexer::SqlDialect::Standard,
+                false,
+                false,
+            )
+            .is_none(),
+            "non-associative avgMerge must not produce a legacy plan without __MV_STATE_MERGE__"
+        );
     }
 }

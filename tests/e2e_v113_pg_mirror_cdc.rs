@@ -873,6 +873,13 @@ fn test_02_mock_pg_two_phase_flush_before_ack_failover_reconnect_and_security_gu
                                 } else {
                                     let _ = send_simple_rows(&mut s, &["slot_name"], &[], "SELECT 0");
                                 }
+                            } else if sql.contains("pg_current_wal_lsn") {
+                                let _ = send_simple_rows(
+                                    &mut s,
+                                    &["pg_current_wal_lsn"],
+                                    &[vec![Some("0/100")]],
+                                    "SELECT 1",
+                                );
                             } else if sql == "IDENTIFY_SYSTEM" {
                                 let _ = send_simple_rows(
                                     &mut s,
@@ -1556,6 +1563,13 @@ fn test_04_mock_pg_redteam_scram_bypass_cleartext_keepalive_truncate_replay_copy
                                     let _ = send_simple_rows(&mut s, &["pubname"], &[vec![Some("rt_pub")]], "SELECT 1");
                                 } else if sql.contains("FROM pg_replication_slots") {
                                     let _ = send_simple_rows(&mut s, &["slot_name"], &[vec![Some("rt_slot")]], "SELECT 1");
+                                } else if sql.contains("pg_current_wal_lsn") {
+                                    let _ = send_simple_rows(
+                                        &mut s,
+                                        &["pg_current_wal_lsn"],
+                                        &[vec![Some("0/100")]],
+                                        "SELECT 1",
+                                    );
                                 } else if sql == "IDENTIFY_SYSTEM" {
                                     let _ = send_simple_rows(
                                         &mut s,
@@ -2375,7 +2389,7 @@ fn test_06_coordinator_tombstone_broadcast_x_ch_db_forwarding_and_remote_sink_40
                 let resp = match idx {
                     0 => "HTTP/1.1 409 Conflict\r\nContent-Length: 9\r\nConnection: close\r\n\r\nin-flight",
                     1 => "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nOK 1\n",
-                    2 => "HTTP/1.1 200 OK\r\nContent-Length: 19\r\nConnection: close\r\n\r\n{\"id\":1,\"v\":\"ok\"}\n",
+                    2 => "HTTP/1.1 200 OK\r\nContent-Length: 18\r\nConnection: close\r\n\r\n{\"id\":1,\"v\":\"ok\"}\n",
                     3 => "HTTP/1.1 200 OK\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"cnt\":42}\n",
                     _ => "HTTP/1.1 200 OK\r\nContent-Length: 14\r\nConnection: close\r\n\r\n{\"other\":123}\n",
                 };
