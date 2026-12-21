@@ -629,7 +629,8 @@ pub fn span_cost_matches_pre_level2_estimate(span: &Span) -> bool {
 
 /// Returns `true` when an equal-`_version` MV/rollup update with matching preview still requires
 /// checking whether the view reads `cost_usd` so replicas with different `auto_cost_estimation`
-/// settings reach identical `has_retraction` and HLL rollup outcomes on unfiltered views for both
+/// settings reach identical `has_retraction` and HLL rollup outcomes on unfiltered views
+/// (including threshold/conditional aggregates such as `countIfState(cost_usd > 5.0)`) for both
 /// post-level-2 and pre-level-2 rows.
 pub fn view_cost_provenance_needs_independence_check(prev: CostProvenance, span: &Span) -> bool {
     let cur = span.cost_provenance;
@@ -637,54 +638,17 @@ pub fn view_cost_provenance_needs_independence_check(prev: CostProvenance, span:
         return false;
     }
     match (prev, cur) {
-        (CostProvenance::AutoEstimated, CostProvenance::OmittedLevel2)
-        | (CostProvenance::OmittedLevel2, CostProvenance::AutoEstimated)
-        | (
-            CostProvenance::AutoEstimated | CostProvenance::OmittedLevel2,
-            CostProvenance::ExplicitLevel2,
-        )
-        | (
-            CostProvenance::ExplicitLevel2,
-            CostProvenance::AutoEstimated | CostProvenance::OmittedLevel2,
-        ) => true,
-        (CostProvenance::Legacy, CostProvenance::ExplicitLevel2) => {
-            span_cost_matches_pre_level2_estimate(span)
-        }
-        (
-            CostProvenance::Legacy,
-            CostProvenance::AutoEstimated | CostProvenance::OmittedLevel2,
-        ) => {
-            if !span_is_auto_priceable(span) {
-                return false;
-            }
-            let v1 = crate::model::pricing::estimate_cost_usd_v1(
-                &span.model,
-                span.input_tokens,
-                span.output_tokens,
-                span.cache_read_tokens,
-                span.cache_write_tokens,
-                span.reasoning_tokens,
-            );
-            let v1120 = crate::model::pricing::estimate_cost_usd_v1120(
-                &span.model,
-                span.input_tokens,
-                span.output_tokens,
-                span.cache_read_tokens,
-                span.cache_write_tokens,
-                span.reasoning_tokens,
-            );
-            let v2 = crate::model::pricing::estimate_cost_usd(
-                &span.model,
-                span.input_tokens,
-                span.output_tokens,
-                span.cache_read_tokens,
-                span.cache_write_tokens,
-                span.reasoning_tokens,
-            );
-            !f64_cost_bit_equal(v1, v2) || !f64_cost_bit_equal(v1120, v2)
-        }
-        (_, CostProvenance::Legacy) => true,
-        _ => false,
+        // Any provenance transition involving a `Legacy` pre-level-2 record on an auto-priceable
+        // span can hide a replica-dependent stored cost (`E_v1` / `E_1120` vs `0.0`) or incoming
+        // cost (`E_v2` vs `0.0`), so threshold/conditional aggregates (`countIfState(cost_usd > 5)`)
+        // may match preview on one replica (`f(E) == f(X)`) while mismatching on another
+        // (`f(0) != f(X)`). Force retraction whenever the view reads `cost_usd`.
+        (CostProvenance::Legacy, _) | (_, CostProvenance::Legacy) => span_is_auto_priceable(span),
+        // Any post-level-2 provenance transition (`AutoEstimated` / `OmittedLevel2` <->
+        // `ExplicitLevel2` or `AutoEstimated` <-> `OmittedLevel2`): always force retraction when
+        // the view reads `cost_usd` so `f(E_v2) == f(X)` vs `f(0) != f(X)` stays identical across
+        // `auto_on` and `auto_off` replicas.
+        _ => true,
     }
 }
 

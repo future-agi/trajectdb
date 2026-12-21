@@ -578,15 +578,53 @@ pub(crate) fn lookup_pricing_v1(model: &str) -> Option<ModelPricing> {
     None
 }
 
-/// Built-in pricing table matching the earlier `v1.12.0` release (before `gpt-4.1-nano` /
-/// `gpt-5-nano` tiers and `cache_write_tokens` uncached-input deduction were added).
+/// Built-in pricing table matching the earlier `v1.12.0` release verbatim (before `gpt-4.1-nano`
+/// / `gpt-5-nano` tiers, `-mini`/`-nano` rejection, and `cache_write_tokens` uncached-input
+/// deduction were added). Preserves `v1.12.0`'s exact family ordering (`claude` before `gpt`) and
+/// exact mini substrings (`gpt-4o-mini`, `gpt-4.1-mini`, `gpt-5-mini`).
 pub(crate) fn lookup_pricing_v1120(model: &str) -> Option<ModelPricing> {
     let m = model.to_ascii_lowercase();
     if m.is_empty() {
         return None;
     }
+    if m.contains("claude-4-opus") || m.contains("claude-opus-4") {
+        return Some(ModelPricing {
+            input_per_million: 15.0,
+            cache_read_per_million: 1.5,
+            cache_write_per_million: 18.75,
+            output_per_million: 75.0,
+            reasoning_per_million: 75.0,
+        });
+    }
+    if m.contains("claude-4-sonnet")
+        || m.contains("claude-sonnet-4")
+        || m.contains("claude-3-7-sonnet")
+        || m.contains("claude-3.7-sonnet")
+        || m.contains("claude-3-5-sonnet")
+        || m.contains("claude-3.5-sonnet")
+    {
+        return Some(ModelPricing {
+            input_per_million: 3.0,
+            cache_read_per_million: 0.30,
+            cache_write_per_million: 3.75,
+            output_per_million: 15.0,
+            reasoning_per_million: 15.0,
+        });
+    }
+    if m.contains("claude") && m.contains("haiku") {
+        return Some(ModelPricing {
+            input_per_million: 0.80,
+            cache_read_per_million: 0.08,
+            cache_write_per_million: 1.0,
+            output_per_million: 4.0,
+            reasoning_per_million: 4.0,
+        });
+    }
     if m.contains("gpt-4o") || m.contains("gpt-4.1") || m.contains("gpt-5") {
-        let (input, cached, output) = if m.contains("mini") {
+        let (input, cached, output) = if m.contains("gpt-4o-mini")
+            || m.contains("gpt-4.1-mini")
+            || m.contains("gpt-5-mini")
+        {
             (0.15, 0.075, 0.60)
         } else {
             (2.50, 1.25, 10.0)
