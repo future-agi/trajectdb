@@ -12809,50 +12809,61 @@ impl CoordinatorClickHouseHandler {
         let Some(tbl) = table_hint else {
             return res.clickhouse_column_types(sql_hint);
         };
-        if crate::server::clickhouse_tcp::default_insert_schema_for_table(&tbl, &[]).is_some() {
-            return res.clickhouse_column_types(sql_hint);
-        }
-        // Validate every identifier segment strictly (never interpolate untrusted
-        // SQL into admin DESCRIBE) and preserve optional database qualifier.
-        let parts: Vec<&str> = tbl
-            .split('.')
-            .map(|p| p.trim().trim_matches(|c| c == '`' || c == '"'))
-            .collect();
-        if parts.is_empty()
-            || parts.len() > 2
-            || parts.iter().any(|p| {
-                p.is_empty()
-                    || !p
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-            })
-        {
-            return res.clickhouse_column_types(sql_hint);
-        }
-        let describe_target = parts
-            .iter()
-            .map(|p| format!("`{p}`"))
-            .collect::<Vec<_>>()
-            .join(".");
-        let describe_sql = format!("DESCRIBE TABLE {describe_target}");
-        if let Ok(merged) = execute_scatter_gather_sql(&self.state, &describe_sql, None, fwd_hdrs) {
-            let mut schema_cols: Vec<(String, String)> = Vec::new();
-            for row in MergedQueryResult::take_positional_rows(&merged.columns, merged.rows) {
-                if let (Some(JsonValue::String(name)), Some(JsonValue::String(ty_str))) =
-                    (row.first(), row.get(1))
-                {
-                    schema_cols.push((name.clone(), ty_str.clone()));
-                }
-            }
-            if !schema_cols.is_empty() {
-                return res.clickhouse_column_types_with_table_schema(
-                    sql_hint,
-                    &tbl,
-                    &schema_cols,
-                );
-            }
+        if let Some(schema_cols) = describe_custom_table_schema(&self.state, &tbl, fwd_hdrs) {
+            return res.clickhouse_column_types_with_table_schema(
+                sql_hint,
+                &tbl,
+                &schema_cols,
+            );
         }
         res.clickhouse_column_types(sql_hint)
+    }
+}
+
+fn describe_custom_table_schema(
+    state: &CoordinatorState,
+    tbl: &str,
+    fwd_hdrs: &[(String, String)],
+) -> Option<Vec<(String, String)>> {
+    if crate::server::clickhouse_tcp::default_insert_schema_for_table(tbl, &[]).is_some() {
+        return None;
+    }
+    // Validate every identifier segment strictly (never interpolate untrusted
+    // SQL into admin DESCRIBE) and preserve optional database qualifier.
+    let parts: Vec<&str> = tbl
+        .split('.')
+        .map(|p| p.trim().trim_matches(|c| c == '`' || c == '"'))
+        .collect();
+    if parts.is_empty()
+        || parts.len() > 2
+        || parts.iter().any(|p| {
+            p.is_empty()
+                || !p
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        })
+    {
+        return None;
+    }
+    let describe_target = parts
+        .iter()
+        .map(|p| format!("`{p}`"))
+        .collect::<Vec<_>>()
+        .join(".");
+    let describe_sql = format!("DESCRIBE TABLE {describe_target}");
+    let merged = execute_scatter_gather_sql(state, &describe_sql, None, fwd_hdrs).ok()?;
+    let mut schema_cols: Vec<(String, String)> = Vec::new();
+    for row in MergedQueryResult::take_positional_rows(&merged.columns, merged.rows) {
+        if let (Some(JsonValue::String(name)), Some(JsonValue::String(ty_str))) =
+            (row.first(), row.get(1))
+        {
+            schema_cols.push((name.clone(), ty_str.clone()));
+        }
+    }
+    if schema_cols.is_empty() {
+        None
+    } else {
+        Some(schema_cols)
     }
 }
 
@@ -17567,24 +17578,46 @@ fn scatter_gather_clickhouse(
 
     let row_count = merged.rows.len() as i64;
     let rows_pos = MergedQueryResult::take_positional_rows(&merged.columns, merged.rows);
-    let (_, ch_expr_types) = crate::query::executor::extract_sql_column_type_hints_pub(Some(&sql));
-    let ch_col_types: Vec<String> = merged
-        .columns
-        .iter()
-        .map(|c| {
-            ch_expr_types
-                .get(c)
-                .or_else(|| ch_expr_types.get(&c.to_ascii_lowercase()))
-                .cloned()
-                .unwrap_or_else(|| "String".into())
-        })
-        .collect();
+    let (table_hint, ch_expr_types) =
+        crate::query::executor::extract_sql_column_type_hints_pub(Some(&sql));
+    let ch_col_types: Vec<String> = if let Some(ref tbl) = table_hint
+        && let Some(schema_cols) = describe_custom_table_schema(state, tbl, fwd_hdrs)
+    {
+        let sample = crate::query::executor::QueryResult {
+            columns: merged.columns.clone(),
+            rows: rows_pos.iter().take(64).cloned().collect(),
+            elapsed_ms: merged.elapsed_ms,
+            segments_scanned: 0,
+            segments_pruned: 0,
+            text_output: None,
+            extra_json: None,
+        };
+        sample.clickhouse_column_types_with_table_schema(Some(&sql), tbl, &schema_cols)
+    } else {
+        merged
+            .columns
+            .iter()
+            .map(|c| {
+                ch_expr_types
+                    .get(c)
+                    .or_else(|| ch_expr_types.get(&c.to_ascii_lowercase()))
+                    .cloned()
+                    .unwrap_or_else(|| "String".into())
+            })
+            .collect()
+    };
     let ch_cell = |v: JsonValue, idx: usize| -> JsonValue {
         if let Some(date) = ch_col_types
             .get(idx)
             .and_then(|t| crate::server::clickhouse_tcp::ch_date_text_cell(&v, t))
         {
             return JsonValue::String(date);
+        }
+        if let Some(dt) = ch_col_types
+            .get(idx)
+            .and_then(|t| crate::server::clickhouse_tcp::ch_datetime_json_text_cell(&v, t))
+        {
+            return JsonValue::String(dt);
         }
         if let JsonValue::Bool(b) = v
             && ch_col_types
@@ -17684,6 +17717,10 @@ fn scatter_gather_clickhouse(
                             .and_then(|t| crate::server::clickhouse_tcp::ch_date_text_cell(&v, t))
                         {
                             JsonValue::String(date)
+                        } else if let Some(dt) = types_owned.get(idx).and_then(|t| {
+                            crate::server::clickhouse_tcp::ch_datetime_json_text_cell(&v, t)
+                        }) {
+                            JsonValue::String(dt)
                         } else if let JsonValue::Bool(b) = v
                             && types_owned
                                 .get(idx)

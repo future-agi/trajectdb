@@ -9,8 +9,8 @@ fn small_openai_tiers() {
         ("gpt-5-nano", 0.05, 0.005, 0.40),
         ("openai/gpt-5-nano-2025-08-07", 0.05, 0.005, 0.40),
         ("gpt-4o-mini", 0.15, 0.075, 0.60),
-        ("gpt-4.1-mini", 0.15, 0.075, 0.60),
-        ("gpt-5-mini", 0.15, 0.075, 0.60),
+        ("gpt-4.1-mini", 0.40, 0.10, 1.60),
+        ("gpt-5-mini", 0.25, 0.025, 2.00),
     ] {
         let price = lookup_pricing(name).unwrap();
         assert_eq!(price.input_per_million, input, "{name}");
@@ -25,12 +25,12 @@ fn small_openai_tiers() {
 
 #[test]
 fn other_tiers_unchanged() {
-    for name in ["gpt-4.1", "gpt-5", "gpt-4o"] {
-        assert!((estimate_cost_usd(name, 1_000_000, 100_000, 0, 0, 0) - 3.5).abs() < 1e-9);
-    }
-    for name in ["gpt-4.1-mini", "gpt-4o-mini", "gpt-5-mini"] {
-        assert!((estimate_cost_usd(name, 1_000_000, 100_000, 0, 0, 0) - 0.21).abs() < 1e-9);
-    }
+    assert!((estimate_cost_usd("gpt-4o", 1_000_000, 100_000, 0, 0, 0) - 3.5).abs() < 1e-9);
+    assert!((estimate_cost_usd("gpt-4.1", 1_000_000, 100_000, 0, 0, 0) - 2.8).abs() < 1e-9);
+    assert!((estimate_cost_usd("gpt-5", 1_000_000, 100_000, 0, 0, 0) - 2.25).abs() < 1e-9);
+    assert!((estimate_cost_usd("gpt-4o-mini", 1_000_000, 100_000, 0, 0, 0) - 0.21).abs() < 1e-9);
+    assert!((estimate_cost_usd("gpt-4.1-mini", 1_000_000, 100_000, 0, 0, 0) - 0.56).abs() < 1e-9);
+    assert!((estimate_cost_usd("gpt-5-mini", 1_000_000, 100_000, 0, 0, 0) - 0.45).abs() < 1e-9);
     assert!(
         (estimate_cost_usd("claude-3-7-sonnet", 100_000, 10_000, 80_000, 0, 0) - 0.234).abs()
             < 1e-9
@@ -51,9 +51,9 @@ const TOKENS_OUT: u64 = 100_000;
 /// that carries `gen_ai.usage.cost_usd` = 0.5; `native` is a gpt-5-nano span sent to
 /// `POST /api/v1/spans`.
 const EXPECTED_COSTS: [(&str, f64); 9] = [
-    ("gpt-4.1", 3.5),
-    ("gpt-5", 3.5),
-    ("gpt-4.1-mini", 0.21),
+    ("gpt-4.1", 2.8),
+    ("gpt-5", 2.25),
+    ("gpt-4.1-mini", 0.56),
     ("gpt-4o-mini", 0.21),
     ("gpt-4.1-nano", 0.14),
     ("gpt-5-nano", 0.09),
