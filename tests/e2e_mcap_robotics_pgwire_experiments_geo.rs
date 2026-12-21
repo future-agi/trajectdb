@@ -1689,9 +1689,9 @@ fn mcap_legacy_0x0a_data_end_and_apply_level_gate() {
         assert_eq!(resp.status, 201, "{}", String::from_utf8_lossy(&resp.body));
     }
 
-    // 4. Real Multi-Raft shard at apply level 1 stamps `mcap_spec_decode` and applies both
-    //    spec 0x0F DataEnd and linked-block LZ4 (B.Indep=0) uploads with HTTP 201 without
-    //    halting apply.
+    // 4. Real Multi-Raft shard held at apply level 1 (`preserve_downgrade = true`) stamps
+    //    `mcap_spec_decode` and applies both spec 0x0F DataEnd and linked-block LZ4 (B.Indep=0)
+    //    uploads with HTTP 201 without halting apply.
     {
         use std::sync::Arc;
         use trajectdb::cluster::multi_raft::{
@@ -1701,17 +1701,23 @@ fn mcap_legacy_0x0a_data_end_and_apply_level_gate() {
         assert!(MULTI_RAFT_SUPPORTED_OPS.contains(&MCAP_SPEC_DECODE_CAPABILITY));
         let mr_dir = TempDir::new("mcap_multiraft_spec_decode");
         let mr_db = Arc::new(TrajectDb::open(DbConfig::new(mr_dir.0.join("db"))).unwrap());
-        let group = ShardRaftGroup::open(ShardRaftConfig::new(
+        let mut scfg = ShardRaftConfig::new(
             0,
             1,
             "127.0.0.1:0",
             HashMap::new(),
             mr_dir.0.join("raft"),
             Arc::clone(&mr_db),
-        ))
-        .expect("open single-node ShardRaftGroup");
+        );
+        scfg.preserve_downgrade = true;
+        let group = ShardRaftGroup::open(scfg).expect("open single-node ShardRaftGroup");
         group.trigger_election().expect("elect leader");
         group.apply_committed().expect("apply election noop");
+        assert_eq!(
+            group.status().unwrap().apply_level,
+            1,
+            "preserve_downgrade must keep the shard at apply level 1 so the stamped level-1 MCAP path is exercised"
+        );
         for (label, payload) in [
             ("spec 0x0F DataEnd", &spec_0f_bytes),
             ("linked-block LZ4", &linked_mcap),
@@ -1848,12 +1854,19 @@ fn sensor_frame_numeric_strings_and_apply_level_gate() {
             .unwrap();
         assert_eq!(jp_bad.len(), 2);
 
-        // Persisted frames with null decoded via decode_bin must STILL preserve positional null!
-        let persisted = br#"{"joint_positions":[0.5,null,1.5],"ee_pose":[0.1,null,0.3,0,0,0,1]}"#;
-        let sf = SensorFrame::decode_bin(persisted).unwrap();
-        assert_eq!(sf.joint_positions.len(), 3);
-        assert!(sf.joint_positions[1].is_nan());
-        assert!(sf.ee_pose[1].is_nan());
+        // Unmarked persisted frames (dev / level-1 rows) decode with legacy drop-and-shift
+        // semantics matching v1.12.0; frames carrying `"nan_positional":true` preserve NaN slots!
+        let legacy_persisted =
+            br#"{"joint_positions":[0.5,null,1.5],"ee_pose":[0.1,null,0.3,0,0,0,1]}"#;
+        let sf_legacy = SensorFrame::decode_bin(legacy_persisted).unwrap();
+        assert_eq!(sf_legacy.joint_positions, vec![0.5_f32, 1.5_f32]);
+        assert_eq!(sf_legacy.ee_pose[1], 0.0);
+
+        let marked_persisted = br#"{"nan_positional":true,"joint_positions":[0.5,null,1.5],"ee_pose":[0.1,null,0.3,0,0,0,1]}"#;
+        let sf_marked = SensorFrame::decode_bin(marked_persisted).unwrap();
+        assert_eq!(sf_marked.joint_positions.len(), 3);
+        assert!(sf_marked.joint_positions[1].is_nan());
+        assert!(sf_marked.ee_pose[1].is_nan());
     }
 
     // 3. Level-2 Multi-Raft apply enforces positional null preservation and element validation.
@@ -2372,5 +2385,605 @@ fn rl_signal_tenant_scope_filter_respects_apply_level() {
             "direct RL signal with tenant_scopes=['{marker}'] must resolve trace tenant: {}",
             String::from_utf8_lossy(&direct_resp.body)
         );
+    }
+}
+
+// ============================================================================
+// Test 12: SensorFrame WAL replay & follower WAL apply parity (unmarked legacy
+//          vs marked strict positional-NaN)
+// ============================================================================
+
+#[test]
+fn sensor_frame_wal_replay_preserves_level1_parity_and_level2_marker() {
+    use trajectdb::storage::wal::{SyncMode, WalEntry, WalRecordType, WriteAheadLog};
+
+    let dir = TempDir::new("sensor_wal_replay_parity");
+    let tid = TraceId::new_random();
+    let unmarked_payload = format!(
+        r#"{{"frame_id":"legacy_null","embodiment_id":"r0","episode_id":"ep_legacy_wal","trace_id":"{}","step_index":0,"timestamp_ns":1000,"joint_positions":[1.0,null,2.0],"ee_pose":[0.1,null,0.3,0,0,0,1]}}"#,
+        tid.to_hex()
+    );
+    let marked_payload = format!(
+        r#"{{"nan_positional":true,"frame_id":"strict_null","embodiment_id":"r0","episode_id":"ep_strict_wal","trace_id":"{}","step_index":0,"timestamp_ns":2000,"joint_positions":[1.0,null,2.0],"ee_pose":[0.1,null,0.3,0,0,0,1]}}"#,
+        tid.to_hex()
+    );
+
+    // 1. Seed a DB with:
+    //    - a level-1 HTTP frame whose numeric overflow (1e39) and string "NaN" serialize as null
+    //      without a marker (exact v1.12.0 behaviour),
+    //    - a direct/level-2 HTTP frame with positional null (stamped `"nan_positional":true`),
+    //    - and raw WAL SensorFrame records (one unmarked `[1.0,null,2.0]`, one marked).
+    {
+        let db = TrajectDb::open(DbConfig::new(&dir.0)).expect("open db");
+        {
+            let _lvl1 = ApplyLevelScope::enter(LEVEL_SENSOR_FRAME_NULL_ALIGNMENT - 1);
+            let r_l1 = handle_request(
+                &db,
+                &HttpRequest {
+                    method: "POST".into(),
+                    path: "/api/v1/robotics/frames".into(),
+                    query: String::new(),
+                    headers: HashMap::new(),
+                    body: br#"{"episode_id":"ep_l1_overflow","frame_id":"f_ovf","joint_positions":[1.0,1e39,2.0]}"#.to_vec(),
+                },
+            );
+            assert_eq!(r_l1.status, 201);
+        }
+        let r_strict = handle_request(
+            &db,
+            &HttpRequest {
+                method: "POST".into(),
+                path: "/api/v1/robotics/frames".into(),
+                query: String::new(),
+                headers: HashMap::new(),
+                body: br#"{"episode_id":"ep_direct_null","frame_id":"f_dir","joint_positions":[1.0,null,2.0]}"#.to_vec(),
+            },
+        );
+        assert_eq!(r_strict.status, 201);
+    }
+
+    // Append raw unmarked and marked SensorFrame records directly to the WAL before reopening.
+    {
+        let (mut wal, _, _) = WriteAheadLog::open(dir.0.join("wal"), 64 * 1024 * 1024, SyncMode::Always)
+            .expect("open wal");
+        wal.append(WalRecordType::SensorFrame, unmarked_payload.as_bytes())
+            .expect("append unmarked sensor frame");
+        wal.append(WalRecordType::SensorFrame, marked_payload.as_bytes())
+            .expect("append marked sensor frame");
+    }
+
+    // 2. Reopen DB (triggering open-time WAL replay) and verify exact parity:
+    //    - unmarked WAL record replays as `[1.0, 2.0]` (2 elements, identical to v1.12.0),
+    //    - level-1 `1e39` overflow frame replays as `[1.0, 2.0]` (identical to v1.12.0),
+    //    - marked WAL record and direct/level-2 frame keep `[1.0, null, 2.0]` (3 elements).
+    let step0_field = |ep: &JsonValue, key: &str| -> Vec<JsonValue> {
+        ep.get("steps")
+            .and_then(JsonValue::as_array)
+            .expect("steps array")[0]
+            .get(key)
+            .and_then(JsonValue::as_array)
+            .expect("step field array")
+            .to_vec()
+    };
+    let reopened = TrajectDb::open(DbConfig::new(&dir.0)).expect("reopen db");
+    let legacy_ep = reopened.export_lerobot_episode("ep_legacy_wal").unwrap();
+    let legacy_state = step0_field(&legacy_ep, "observation.state");
+    assert_eq!(
+        legacy_state,
+        vec![JsonValue::Float(1.0), JsonValue::Float(2.0)],
+        "unmarked WAL record must replay as [1.0, 2.0] matching v1.12.0"
+    );
+    let legacy_pose = step0_field(&legacy_ep, "observation.ee_pose");
+    assert_eq!(legacy_pose[1], JsonValue::Float(0.0));
+
+    let l1_ep = reopened.export_lerobot_episode("ep_l1_overflow").unwrap();
+    let l1_state = step0_field(&l1_ep, "observation.state");
+    assert_eq!(
+        l1_state,
+        vec![JsonValue::Float(1.0), JsonValue::Float(2.0)],
+        "level-1 overflow frame must replay as [1.0, 2.0] matching v1.12.0"
+    );
+
+    for ep_name in ["ep_strict_wal", "ep_direct_null"] {
+        let ep = reopened.export_lerobot_episode(ep_name).unwrap();
+        let state = step0_field(&ep, "observation.state");
+        assert_eq!(
+            state,
+            vec![JsonValue::Float(1.0), JsonValue::Null, JsonValue::Float(2.0)],
+            "{ep_name} must preserve positional null across WAL replay"
+        );
+    }
+
+    // 3. Follower WAL shipping (`apply_replicated_wal_entries`, where `in_replicated_apply()` is
+    //    true) must ALSO preserve both behaviours identically!
+    let follower_dir = TempDir::new("sensor_wal_follower_parity");
+    let follower = TrajectDb::open(DbConfig::new(&follower_dir.0)).expect("open follower db");
+    let entries = vec![
+        WalEntry {
+            lsn: 1,
+            record_type: WalRecordType::SensorFrame,
+            payload: unmarked_payload.into_bytes(),
+        },
+        WalEntry {
+            lsn: 2,
+            record_type: WalRecordType::SensorFrame,
+            payload: marked_payload.into_bytes(),
+        },
+    ];
+    assert_eq!(follower.apply_replicated_wal_entries(entries).unwrap(), 2);
+    let f_legacy = follower.export_lerobot_episode("ep_legacy_wal").unwrap();
+    assert_eq!(
+        step0_field(&f_legacy, "observation.state"),
+        vec![JsonValue::Float(1.0), JsonValue::Float(2.0)]
+    );
+    let f_strict = follower.export_lerobot_episode("ep_strict_wal").unwrap();
+    assert_eq!(
+        step0_field(&f_strict, "observation.state"),
+        vec![JsonValue::Float(1.0), JsonValue::Null, JsonValue::Float(2.0)]
+    );
+}
+
+// ============================================================================
+// Test 13: Multi-Raft level-2 leader-stamped trace-tenant geo-residency
+//          determinism across replicas (scores, RL signals, memories, media)
+// ============================================================================
+
+#[test]
+fn multiraft_level2_geo_trace_tenant_stamping_is_replica_deterministic() {
+    use std::net::TcpListener;
+    use std::sync::Arc;
+    use std::time::Instant;
+    use trajectdb::cluster::multi_raft::{
+        MultiRaftClusterNode, MultiRaftCmd, MultiRaftNodeConfig, ShardRaftConfig,
+    };
+    use trajectdb::cluster::raft::RaftRole;
+
+    let free_addr = || {
+        let l = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+        let addr = l.local_addr().unwrap().to_string();
+        drop(l);
+        addr
+    };
+    let open_eu_geo_db = |path: &std::path::Path| {
+        let mut cfg = DbConfig::new(path).with_geo_default_deny_unregistered(true);
+        cfg.region_id = Some("eu-west-1".into());
+        let db = TrajectDb::open(cfg).expect("open geo db");
+        let eu = RegionId::new("eu-west-1").unwrap();
+        db.set_geo_residency_policy(
+            GeoResidencyPolicy::strict_pinned("eu-corp", eu.clone(), vec![eu]).unwrap(),
+        )
+        .unwrap();
+        Arc::new(db)
+    };
+
+    let dir = TempDir::new("multiraft_l2_geo_determinism");
+    let addrs: Vec<(u64, String)> = vec![(1, free_addr()), (2, free_addr()), (3, free_addr())];
+    let mut nodes: Vec<Arc<MultiRaftClusterNode>> = Vec::new();
+    let mut dbs: Vec<Arc<TrajectDb>> = Vec::new();
+
+    for &(node_id, ref addr) in &addrs {
+        let node_dir = dir.0.join(format!("node_{node_id}"));
+        let db_dir = dir.0.join(format!("db_{node_id}"));
+        let db = open_eu_geo_db(&db_dir);
+        let mut ncfg = MultiRaftNodeConfig::new(node_id, addr, &node_dir);
+        ncfg.heartbeat_ms = 35;
+        ncfg.election_timeout_ms = 240;
+        let node = MultiRaftClusterNode::spawn(ncfg).expect("spawn cluster node");
+        let peers: HashMap<u64, String> = addrs
+            .iter()
+            .filter(|&&(id, _)| id != node_id)
+            .map(|(id, a)| (*id, a.clone()))
+            .collect();
+        let mut scfg = ShardRaftConfig::new(
+            0,
+            node_id,
+            node.addr().to_string(),
+            peers,
+            node_dir,
+            Arc::clone(&db),
+        );
+        scfg.heartbeat_ms = 35;
+        scfg.election_timeout_ms = 240;
+        node.add_shard_with_config(scfg).expect("attach shard 0");
+        nodes.push(node);
+        dbs.push(db);
+    }
+
+    // Wait for leader election AND automatic level-2 adoption across all 3 replicas.
+    let deadline = Instant::now() + Duration::from_secs(12);
+    let leader_idx = loop {
+        assert!(Instant::now() < deadline, "timed out waiting for level-2 leader");
+        let mut found = None;
+        for (i, n) in nodes.iter().enumerate() {
+            if let Ok(st) = n.shard_status(0)
+                && st.role == RaftRole::Leader
+                && st.apply_level == 2
+            {
+                found = Some(i);
+                break;
+            }
+        }
+        if let Some(li) = found {
+            break li;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    };
+    let leader_group = nodes[leader_idx].shard_group(0).expect("leader shard");
+    let follower_indices: Vec<usize> = (0..nodes.len()).filter(|&i| i != leader_idx).collect();
+
+    let mk_span = |tid: TraceId, org: &str, name: &str| {
+        let mut attrs = BTreeMap::new();
+        attrs.insert("org_id".into(), JsonValue::String(org.into()));
+        Span {
+            trace_id: tid,
+            span_id: SpanId::new_random(),
+            name: name.into(),
+            kind: SpanKind::Llm,
+            status: SpanStatus::Ok,
+            start_ns: now_unix_nanos(),
+            end_ns: now_unix_nanos() + 1_000,
+            attributes: attrs,
+            ..Span::default()
+        }
+    };
+
+    // Intentionally create divergent node-local state across leader vs followers:
+    // - `eu_tid`: exists ONLY on the leader (followers have ZERO spans and empty cache for it,
+    //   simulating detached cold segments / cache miss / S3 error on followers).
+    // - `missing_tid`: absent on leader, but PRESENT and cached as `eu-corp` on BOTH followers!
+    // - `deleted_tid`: ingested on leader (warming leader's `trace_tenant_cache` with `eu-corp`!)
+    //   and then purged on leader while STILL cached as `eu-corp` on both followers!
+    // - `contested_tid`: belongs to BOTH `eu-corp` and `us-corp` on leader, while followers only
+    //   see `eu-corp`!
+    let eu_tid = TraceId::new_random();
+    let missing_tid = TraceId::new_random();
+    let deleted_tid = TraceId::new_random();
+    let contested_tid = TraceId::new_random();
+
+    dbs[leader_idx]
+        .ingest_spans(vec![
+            mk_span(eu_tid, "eu-corp", "leader_eu"),
+            mk_span(deleted_tid, "eu-corp", "leader_del"),
+        ])
+        .unwrap();
+    dbs[leader_idx].flush().unwrap();
+    dbs[leader_idx].purge_trace(&deleted_tid).unwrap();
+    // Contested trace on leader: one eu-corp span + one us-corp span (written with US policy
+    // bypassed only via direct span seed? Wait: use eu-corp + eu-corp-2 both pinned to eu-west-1
+    // so both spans ingest cleanly in eu-west-1 while still contesting the trace across 2 tenants!).
+    let eu_reg = RegionId::new("eu-west-1").unwrap();
+    for db in &dbs {
+        db.set_geo_residency_policy(
+            GeoResidencyPolicy::strict_pinned("eu-corp-b", eu_reg.clone(), vec![eu_reg.clone()])
+                .unwrap(),
+        )
+        .unwrap();
+    }
+    dbs[leader_idx]
+        .ingest_spans(vec![
+            mk_span(contested_tid, "eu-corp", "leader_c1"),
+            mk_span(contested_tid, "eu-corp-b", "leader_c2"),
+        ])
+        .unwrap();
+    dbs[leader_idx].flush().unwrap();
+
+    for &fi in &follower_indices {
+        dbs[fi]
+            .ingest_spans(vec![
+                mk_span(missing_tid, "eu-corp", "follower_stale_missing"),
+                mk_span(deleted_tid, "eu-corp", "follower_stale_deleted"),
+                mk_span(contested_tid, "eu-corp", "follower_uncontested"),
+            ])
+            .unwrap();
+    }
+
+    let propose_and_wait = |cmd: MultiRaftCmd| {
+        let (idx, term, spans) = leader_group
+            .propose_cmd_local(cmd, None)
+            .expect("propose_cmd_local")
+            .expect("leader accepted");
+        let receipt = leader_group
+            .wait_for_commit(idx, term, spans, Duration::from_secs(8))
+            .expect("wait_for_commit");
+        // Wait until all 3 replicas apply up to `receipt.index` without halting.
+        let wait_dl = Instant::now() + Duration::from_secs(8);
+        loop {
+            let all_caught_up = nodes.iter().all(|n| {
+                n.shard_status(0).is_ok_and(|st| {
+                    assert!(
+                        st.last_apply_error.is_none(),
+                        "replica halted unexpectedly: {:?}",
+                        st.last_apply_error
+                    );
+                    st.last_applied >= receipt.index
+                })
+            });
+            if all_caught_up {
+                break;
+            }
+            assert!(
+                Instant::now() < wait_dl,
+                "timed out waiting for replicas to apply index {}",
+                receipt.index
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        receipt
+    };
+
+    let http_cmd = |path: &str, body: String| MultiRaftCmd::ApplyLocalHttpWrite {
+        fencing_term: 0,
+        method: "POST".into(),
+        path: path.into(),
+        query: String::new(),
+        body_b64: trajectdb::codec::base64::base64_encode(body.as_bytes()),
+        headers: BTreeMap::new(),
+        auth_token: None,
+        principal: None,
+    };
+
+    // 1. All 4 paths with `eu_tid` (known ONLY on leader, absent on followers!) MUST succeed on
+    //    leader AND replicate + store identically on BOTH followers!
+    let sc_eu = EvalScore {
+        score_id: "sc_mr_eu".into(),
+        trace_id: eu_tid,
+        span_id: None,
+        name: "acc".into(),
+        value_num: Some(0.95),
+        value_bool: None,
+        value_cat: None,
+        source: ScoreSource::Heuristic,
+        evaluator_version: "v1".into(),
+        rationale: String::new(),
+        experiment_id: String::new(),
+        dataset_item_id: String::new(),
+        created_ns: now_unix_nanos(),
+        version_ns: now_unix_nanos(),
+    };
+    let _r_score_eu = propose_and_wait(MultiRaftCmd::IngestScoreBatch {
+        fencing_term: 0,
+        scores_json: JsonValue::Array(vec![sc_eu.to_json()]).to_canonical_string(),
+        caller_role: None,
+        tenant_scope: None,
+    });
+
+    let r_rl_eu = propose_and_wait(http_cmd(
+        "/api/v1/rl/signals",
+        format!(r#"{{"signal_id":"rl_mr_eu","trace_id":"{}","outcome_reward":1.0}}"#, eu_tid.to_hex()),
+    ));
+    assert_eq!(r_rl_eu.http_status, Some(201), "{r_rl_eu:?}");
+
+    let r_mem_eu = propose_and_wait(http_cmd(
+        "/api/v1/memories",
+        format!(r#"{{"memory_id":"mem_mr_eu","content":"eu mem","source_trace_id":"{}"}}"#, eu_tid.to_hex()),
+    ));
+    assert_eq!(r_mem_eu.http_status, Some(201), "{r_mem_eu:?}");
+
+    let r_img_eu = propose_and_wait(http_cmd(
+        "/api/v1/media/image",
+        format!(
+            r#"{{"width":1,"height":1,"pixel_format":"gray8","pixels_b64":"AA==","trace_id":"{}"}}"#,
+            eu_tid.to_hex()
+        ),
+    ));
+    assert_eq!(r_img_eu.http_status, Some(201), "{r_img_eu:?}");
+
+    // 2. Verify EVERY replica (leader AND both followers!) has the EXACT SAME stored rows for
+    //    `eu_tid`, even though BOTH followers had ZERO spans and empty cache for `eu_tid`!
+    for (idx, db) in dbs.iter().enumerate() {
+        let scores = db.query("SELECT score_id FROM scores ORDER BY score_id").unwrap();
+        let score_ids: Vec<String> = scores
+            .rows
+            .iter()
+            .filter_map(|r| r.first().and_then(JsonValue::as_str).map(str::to_string))
+            .collect();
+        assert_eq!(
+            score_ids,
+            vec!["sc_mr_eu".to_string()],
+            "replica {idx} diverged on scores: {score_ids:?}"
+        );
+
+        let rls = db.query("SELECT signal_id FROM rl_signals ORDER BY signal_id").unwrap();
+        let rl_ids: Vec<String> = rls
+            .rows
+            .iter()
+            .filter_map(|r| r.first().and_then(JsonValue::as_str).map(str::to_string))
+            .collect();
+        assert_eq!(
+            rl_ids,
+            vec!["rl_mr_eu".to_string()],
+            "replica {idx} diverged on rl_signals: {rl_ids:?}"
+        );
+
+        let mems = db.query("SELECT memory_id FROM memories ORDER BY memory_id").unwrap();
+        let mem_ids: Vec<String> = mems
+            .rows
+            .iter()
+            .filter_map(|r| r.first().and_then(JsonValue::as_str).map(str::to_string))
+            .collect();
+        assert_eq!(
+            mem_ids,
+            vec!["mem_mr_eu".to_string()],
+            "replica {idx} diverged on memories: {mem_ids:?}"
+        );
+
+        let media = db.query("SELECT trace_id FROM media_assets ORDER BY trace_id").unwrap();
+        let media_tids: Vec<String> = media
+            .rows
+            .iter()
+            .filter_map(|r| r.first().and_then(JsonValue::as_str).map(str::to_string))
+            .collect();
+        assert_eq!(
+            media_tids,
+            vec![eu_tid.to_hex()],
+            "replica {idx} diverged on media_assets: {media_tids:?}"
+        );
+    }
+
+    // 3. Now verify leader-stamped denials on `missing_tid`, `deleted_tid` (leader had stale
+    //    `trace_tenant_cache` entry before `purge_trace`!), and `contested_tid` (followers only
+    //    saw `eu-corp`!): leader MUST deny all 4 paths, AND followers MUST NEVER store any denied
+    //    row (zero silent divergence even though followers have warm local EU cache + spans!).
+    for (tag, tid) in [
+        ("missing", missing_tid),
+        ("deleted", deleted_tid),
+        ("contested", contested_tid),
+    ] {
+        let sc_deny = EvalScore {
+            score_id: format!("sc_mr_{tag}"),
+            trace_id: tid,
+            span_id: None,
+            name: "acc".into(),
+            value_num: Some(0.1),
+            value_bool: None,
+            value_cat: None,
+            source: ScoreSource::Heuristic,
+            evaluator_version: "v1".into(),
+            rationale: String::new(),
+            experiment_id: String::new(),
+            dataset_item_id: String::new(),
+            created_ns: now_unix_nanos(),
+            version_ns: now_unix_nanos(),
+        };
+        let (idx, term, spans) = leader_group
+            .propose_cmd_local(
+                MultiRaftCmd::IngestScoreBatch {
+                    fencing_term: 0,
+                    scores_json: JsonValue::Array(vec![sc_deny.to_json()]).to_canonical_string(),
+                    caller_role: None,
+                    tenant_scope: None,
+                },
+                None,
+            )
+            .expect("propose denied score")
+            .expect("leader accepted");
+        let sc_res = leader_group.wait_for_commit(idx, term, spans, Duration::from_secs(8));
+        assert!(
+            matches!(sc_res, Err(trajectdb::DbError::PermissionDenied(_))),
+            "IngestScoreBatch for {tag} must be denied with PermissionDenied: {sc_res:?}"
+        );
+
+        let (idx, term, spans) = leader_group
+            .propose_cmd_local(
+                http_cmd(
+                    "/api/v1/rl/signals",
+                    format!(
+                        r#"{{"signal_id":"rl_mr_{tag}","trace_id":"{}","outcome_reward":0.5}}"#,
+                        tid.to_hex()
+                    ),
+                ),
+                None,
+            )
+            .expect("propose rl")
+            .expect("leader accepted");
+        let rl_rec = leader_group
+            .wait_for_commit(idx, term, spans, Duration::from_secs(8))
+            .expect("wait_for_commit rl");
+        assert_eq!(
+            rl_rec.http_status,
+            Some(403),
+            "RL signal for {tag} must be denied 403: {rl_rec:?}"
+        );
+
+        let (idx, term, spans) = leader_group
+            .propose_cmd_local(
+                http_cmd(
+                    "/api/v1/memories",
+                    format!(
+                        r#"{{"memory_id":"mem_mr_{tag}","content":"denied {tag}","source_trace_id":"{}"}}"#,
+                        tid.to_hex()
+                    ),
+                ),
+                None,
+            )
+            .expect("propose mem")
+            .expect("leader accepted");
+        let mem_rec = leader_group
+            .wait_for_commit(idx, term, spans, Duration::from_secs(8))
+            .expect("wait_for_commit mem");
+        assert_eq!(
+            mem_rec.http_status,
+            Some(403),
+            "memory for {tag} must be denied 403: {mem_rec:?}"
+        );
+
+        let (idx, term, spans) = leader_group
+            .propose_cmd_local(
+                http_cmd(
+                    "/api/v1/media/image",
+                    format!(
+                        r#"{{"width":1,"height":1,"pixel_format":"gray8","pixels_b64":"AQ==","trace_id":"{}"}}"#,
+                        tid.to_hex()
+                    ),
+                ),
+                None,
+            )
+            .expect("propose img")
+            .expect("leader accepted");
+        let img_rec = leader_group
+            .wait_for_commit(idx, term, spans, Duration::from_secs(8))
+            .expect("wait_for_commit img");
+        assert_eq!(
+            img_rec.http_status,
+            Some(403),
+            "media/image for {tag} must be denied 403: {img_rec:?}"
+        );
+    }
+
+    // Give followers a brief window to receive/attempt the denied entries and verify ZERO denied
+    // rows were written on ANY replica (leader OR followers with warm local EU caches!).
+    std::thread::sleep(Duration::from_millis(250));
+    for (idx, db) in dbs.iter().enumerate() {
+        let scores = db.query("SELECT score_id FROM scores ORDER BY score_id").unwrap();
+        let score_ids: Vec<String> = scores
+            .rows
+            .iter()
+            .filter_map(|r| r.first().and_then(JsonValue::as_str).map(str::to_string))
+            .collect();
+        assert_eq!(
+            score_ids,
+            vec!["sc_mr_eu".to_string()],
+            "replica {idx} stored a denied score: {score_ids:?}"
+        );
+
+        let rls = db.query("SELECT signal_id FROM rl_signals ORDER BY signal_id").unwrap();
+        let rl_ids: Vec<String> = rls
+            .rows
+            .iter()
+            .filter_map(|r| r.first().and_then(JsonValue::as_str).map(str::to_string))
+            .collect();
+        assert_eq!(
+            rl_ids,
+            vec!["rl_mr_eu".to_string()],
+            "replica {idx} stored a denied rl_signal: {rl_ids:?}"
+        );
+
+        let mems = db.query("SELECT memory_id FROM memories ORDER BY memory_id").unwrap();
+        let mem_ids: Vec<String> = mems
+            .rows
+            .iter()
+            .filter_map(|r| r.first().and_then(JsonValue::as_str).map(str::to_string))
+            .collect();
+        assert_eq!(
+            mem_ids,
+            vec!["mem_mr_eu".to_string()],
+            "replica {idx} stored a denied memory: {mem_ids:?}"
+        );
+
+        let media = db.query("SELECT trace_id FROM media_assets ORDER BY trace_id").unwrap();
+        let media_tids: Vec<String> = media
+            .rows
+            .iter()
+            .filter_map(|r| r.first().and_then(JsonValue::as_str).map(str::to_string))
+            .collect();
+        assert_eq!(
+            media_tids,
+            vec![eu_tid.to_hex()],
+            "replica {idx} stored a denied media asset: {media_tids:?}"
+        );
+    }
+
+    for n in nodes {
+        n.stop();
     }
 }

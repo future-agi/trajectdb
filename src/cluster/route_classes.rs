@@ -133,6 +133,12 @@ pub const DEDICATED_ROUTES: &[(&str, &str)] = &[
     ("GET", "/api/v1/robotics/episodes/{id}/lerobot"),
     ("GET", "/api/v1/admin/migrations"),
     ("POST", "/api/v1/admin/migrations/record"),
+    ("POST", "/api/v1/branches/{id}/spans"),
+    ("GET", "/api/v1/branches/{id}/spans"),
+    ("GET", "/api/v1/branches/{id}/traces/{id}"),
+    ("GET", "/api/v1/iceberg/schedules"),
+    ("POST", "/api/v1/iceberg/schedules"),
+    ("DELETE", "/api/v1/iceberg/schedules/{id}"),
 ];
 
 const MERKLE_REASON: &str = "Merkle-DAG analyses count shared DAG nodes, rank across every \

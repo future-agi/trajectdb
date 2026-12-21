@@ -5366,6 +5366,76 @@ impl CustomColType {
         }
     }
 
+    /// ClickHouse zero/type default value used when an `INSERT` omits a non-`Nullable` column
+    /// that declares no `DEFAULT` expression or literal.
+    pub fn type_default_value(&self) -> JsonValue {
+        match self {
+            CustomColType::Nullable(_) | CustomColType::Dynamic | CustomColType::Variant(_) => {
+                JsonValue::Null
+            }
+            CustomColType::LowCardinality(inner) => inner.type_default_value(),
+            CustomColType::Int8
+            | CustomColType::Int16
+            | CustomColType::Int32
+            | CustomColType::Int64
+            | CustomColType::Int128
+            | CustomColType::UInt8
+            | CustomColType::UInt16
+            | CustomColType::UInt32
+            | CustomColType::UInt64
+            | CustomColType::UInt128 => JsonValue::Int(0),
+            CustomColType::Float32
+            | CustomColType::Float64
+            | CustomColType::Decimal { .. } => JsonValue::Float(0.0),
+            CustomColType::Bool => JsonValue::Bool(false),
+            CustomColType::String
+            | CustomColType::FixedString(_)
+            | CustomColType::AggregateFunction(_) => JsonValue::String(String::new()),
+            CustomColType::Uuid => {
+                JsonValue::String("00000000-0000-0000-0000-000000000000".to_string())
+            }
+            CustomColType::Date | CustomColType::Date32 => {
+                JsonValue::String("1970-01-01".to_string())
+            }
+            CustomColType::DateTime(_) => {
+                JsonValue::String("1970-01-01 00:00:00".to_string())
+            }
+            CustomColType::DateTime64(p) | CustomColType::DateTime64Tz(p, _) => {
+                let p = (*p).min(9) as usize;
+                if p == 0 {
+                    JsonValue::String("1970-01-01 00:00:00".to_string())
+                } else {
+                    JsonValue::String(format!("1970-01-01 00:00:00.{}", "0".repeat(p)))
+                }
+            }
+            CustomColType::IPv4 => JsonValue::String("0.0.0.0".to_string()),
+            CustomColType::IPv6 => JsonValue::String("::".to_string()),
+            CustomColType::Enum8(entries) => entries
+                .iter()
+                .min_by_key(|(_, code)| *code)
+                .map(|(k, _)| JsonValue::String(k.clone()))
+                .unwrap_or_else(|| JsonValue::String(String::new())),
+            CustomColType::Enum16(entries) => entries
+                .iter()
+                .min_by_key(|(_, code)| *code)
+                .map(|(k, _)| JsonValue::String(k.clone()))
+                .unwrap_or_else(|| JsonValue::String(String::new())),
+            CustomColType::Array(_) => JsonValue::Array(Vec::new()),
+            CustomColType::Map(_, _) | CustomColType::Json => JsonValue::Object(BTreeMap::new()),
+            CustomColType::Tuple(elems) => {
+                JsonValue::Array(elems.iter().map(Self::type_default_value).collect())
+            }
+            CustomColType::Vector(dim) => {
+                JsonValue::Array(vec![JsonValue::Float(0.0); *dim])
+            }
+            CustomColType::SimpleAggregateFunction(spec) => split_top_level_comma(spec)
+                .get(1)
+                .and_then(|ty| Self::parse_ch_type(ty.trim()).ok())
+                .map(|inner| inner.type_default_value())
+                .unwrap_or_else(|| JsonValue::String(String::new())),
+        }
+    }
+
     fn zone_map_kind(&self) -> Option<ZoneMapKind> {
         match self {
             CustomColType::Nullable(inner) | CustomColType::LowCardinality(inner) => {
@@ -42501,11 +42571,16 @@ struct CtJsonColPlan {
 
 impl CtJsonColPlan {
     fn build(schema: &CustomTableSchema) -> Option<Self> {
+        let fill_omitted_type_defaults = !crate::cluster::apply_level::replicated_apply_below(
+            crate::cluster::apply_level::LEVEL_OMITTED_NON_NULLABLE_TYPE_DEFAULTS,
+        );
         let mut kinds = Vec::with_capacity(schema.columns.len());
         let mut defaults = Vec::with_capacity(schema.columns.len());
         let mut col_names = Vec::with_capacity(schema.columns.len());
         for col in &schema.columns {
             if col.default_expr.is_some()
+                || col.materialized_expr.is_some()
+                || col.alias_expr.is_some()
                 || crate::model::ids::is_internal_raw_id_attr(&col.name)
             {
                 return None;
@@ -42555,7 +42630,18 @@ impl CtJsonColPlan {
                 _ => return None,
             };
             let def = match &col.default_value {
-                None => CtTypedDefault::OmittedNull,
+                None => {
+                    if fill_omitted_type_defaults && !col.col_type.is_nullable() {
+                        match kind {
+                            CtColParseKind::Int { .. } => CtTypedDefault::Int(0),
+                            CtColParseKind::Float { .. } => CtTypedDefault::Float(0.0),
+                            CtColParseKind::Bool => CtTypedDefault::Bool(false),
+                            CtColParseKind::Str => CtTypedDefault::Str(Vec::new()),
+                        }
+                    } else {
+                        CtTypedDefault::OmittedNull
+                    }
+                }
                 Some(dv) => {
                     let coerced = col.col_type.coerce_value(dv);
                     match (kind, coerced) {
@@ -100685,6 +100771,9 @@ fn coerce_custom_rows_for_schema(
     let check_container_text = crate::cluster::apply_level::apply_semantics_at_least(
         crate::cluster::apply_level::LEVEL_STRICT_CONTAINER_TEXT,
     ) || crate::cluster::multi_raft::strict_write_values_apply();
+    let fill_omitted_type_defaults = !crate::cluster::apply_level::replicated_apply_below(
+        crate::cluster::apply_level::LEVEL_OMITTED_NON_NULLABLE_TYPE_DEFAULTS,
+    );
     let mut out = Vec::with_capacity(rows.len());
     for mut row in rows {
         if !schema.allow_extra_columns {
@@ -100706,11 +100795,106 @@ fn coerce_custom_rows_for_schema(
                 row.insert(col.name.clone(), coerced);
             } else if col.col_type.is_nullable() {
                 row.insert(col.name.clone(), JsonValue::Null);
+            } else if fill_omitted_type_defaults
+                && col.materialized_expr.is_none()
+                && col.alias_expr.is_none()
+            {
+                row.insert(col.name.clone(), col.col_type.type_default_value());
             }
         }
         out.push(row);
     }
     Ok(out)
+}
+
+/// Omitted non-`Nullable` columns without an explicit `DEFAULT` receive their ClickHouse type
+/// default on a direct insert and inside a Multi-Raft entry stamped at the adopting apply level,
+/// and stay omitted inside an entry stamped below it (an unstamped entry or replicated migration
+/// included) so mixed-version replicas store identical rows. Explicit `JsonValue::Null` values
+/// (such as `pg-mirror` DELETE tombstones) are preserved as-is.
+#[cfg(test)]
+#[test]
+fn omitted_non_nullable_type_defaults_follow_the_entry_apply_level() {
+    use crate::cluster::apply_level::{
+        ApplyLevelScope, LEVEL_OMITTED_NON_NULLABLE_TYPE_DEFAULTS,
+    };
+    let schema = CustomTableSchema::new(
+        "apply_level_omitted_defaults",
+        vec![
+            CustomColDef::new("id", CustomColType::Int64),
+            CustomColDef::new("s", CustomColType::String),
+            CustomColDef::new("n", CustomColType::Int64),
+            CustomColDef::new("f", CustomColType::Float64),
+            CustomColDef::new("b", CustomColType::Bool),
+            CustomColDef::new("d", CustomColType::Date),
+            CustomColDef::new("ts", CustomColType::DateTime64(3)),
+            CustomColDef::new("arr", CustomColType::Array(Box::new(CustomColType::Int64))),
+            CustomColDef::new(
+                "mp",
+                CustomColType::Map(Box::new(CustomColType::String), Box::new(CustomColType::Int64)),
+            ),
+            CustomColDef::new("opt", CustomColType::Nullable(Box::new(CustomColType::String))),
+            CustomColDef::new("def_n", CustomColType::Int64).with_default(JsonValue::Int(7)),
+        ],
+        CustomTableEngine::MergeTree,
+        vec!["id".into()],
+    );
+    let omitted_rows = || vec![CustomRow::from([("id".into(), JsonValue::Int(1))])];
+
+    let direct = coerce_custom_rows_for_schema(&schema, omitted_rows()).unwrap();
+    let r = &direct[0];
+    assert_eq!(r.get("s"), Some(&JsonValue::String(String::new())));
+    assert_eq!(r.get("n"), Some(&JsonValue::Int(0)));
+    assert_eq!(r.get("f"), Some(&JsonValue::Float(0.0)));
+    assert_eq!(r.get("b"), Some(&JsonValue::Bool(false)));
+    assert_eq!(r.get("d"), Some(&JsonValue::String("1970-01-01".into())));
+    assert_eq!(
+        r.get("ts"),
+        Some(&JsonValue::String("1970-01-01 00:00:00.000".into()))
+    );
+    assert_eq!(r.get("arr"), Some(&JsonValue::Array(Vec::new())));
+    assert_eq!(r.get("mp"), Some(&JsonValue::Object(BTreeMap::new())));
+    assert_eq!(r.get("opt"), Some(&JsonValue::Null));
+    assert_eq!(r.get("def_n"), Some(&JsonValue::Int(7)));
+
+    // Explicit NULL (e.g. pg-mirror DELETE tombstone) is preserved untouched.
+    let tombstone = coerce_custom_rows_for_schema(
+        &schema,
+        vec![CustomRow::from([
+            ("id".into(), JsonValue::Int(2)),
+            ("s".into(), JsonValue::Null),
+            ("n".into(), JsonValue::Null),
+        ])],
+    )
+    .unwrap();
+    assert_eq!(tombstone[0].get("s"), Some(&JsonValue::Null));
+    assert_eq!(tombstone[0].get("n"), Some(&JsonValue::Null));
+
+    // Replicated migration outside Raft keeps legacy omission until the level is adopted.
+    {
+        let _migration = crate::engine::ReplicatedApplyGuard::enter(0);
+        let mig = coerce_custom_rows_for_schema(&schema, omitted_rows()).unwrap();
+        assert_eq!(mig[0].get("s"), None);
+        assert_eq!(mig[0].get("n"), None);
+        assert_eq!(mig[0].get("opt"), Some(&JsonValue::Null));
+    }
+
+    crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 11, || {
+        let unstamped = coerce_custom_rows_for_schema(&schema, omitted_rows()).unwrap();
+        assert_eq!(unstamped[0].get("s"), None);
+        assert_eq!(unstamped[0].get("n"), None);
+        {
+            let _level = ApplyLevelScope::enter(LEVEL_OMITTED_NON_NULLABLE_TYPE_DEFAULTS - 1);
+            let below = coerce_custom_rows_for_schema(&schema, omitted_rows()).unwrap();
+            assert_eq!(below[0].get("s"), None);
+            assert_eq!(below[0].get("n"), None);
+        }
+        let _level = ApplyLevelScope::enter(LEVEL_OMITTED_NON_NULLABLE_TYPE_DEFAULTS);
+        let adopted = coerce_custom_rows_for_schema(&schema, omitted_rows()).unwrap();
+        assert_eq!(adopted[0].get("s"), Some(&JsonValue::String(String::new())));
+        assert_eq!(adopted[0].get("n"), Some(&JsonValue::Int(0)));
+        assert_eq!(adopted[0].get("opt"), Some(&JsonValue::Null));
+    });
 }
 
 /// Undecodable `Array` text is refused on a direct insert and inside a Multi-Raft entry stamped

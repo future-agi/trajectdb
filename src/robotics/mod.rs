@@ -260,12 +260,39 @@ impl SensorFrame {
     }
 
     pub fn encode_bin(&self) -> Vec<u8> {
-        self.to_json().to_canonical_string().into_bytes()
+        let strict_positional = !crate::cluster::apply_level::replicated_apply_below(
+            crate::cluster::apply_level::LEVEL_SENSOR_FRAME_NULL_ALIGNMENT,
+        );
+        self.encode_bin_with_marker(strict_positional)
+    }
+
+    /// Encode this frame for WAL/EvalLSM storage, attaching `"nan_positional": true` only when
+    /// `nan_positional` is set (direct writes and Multi-Raft level >= 2). Unmarked records
+    /// written at level 1 or by earlier releases decode with legacy drop-and-shift semantics so
+    /// WAL replay, follower WAL apply, and reads match earlier releases identically.
+    pub(crate) fn encode_bin_with_marker(&self, nan_positional: bool) -> Vec<u8> {
+        let mut v = self.to_json();
+        if nan_positional
+            && let JsonValue::Object(ref mut m) = v
+        {
+            m.insert("nan_positional".into(), JsonValue::Bool(true));
+        }
+        v.to_canonical_string().into_bytes()
     }
 
     pub fn decode_bin(data: &[u8]) -> Result<Self> {
+        Self::decode_bin_with_marker(data).map(|(frame, _)| frame)
+    }
+
+    pub(crate) fn decode_bin_with_marker(data: &[u8]) -> Result<(Self, bool)> {
         let s = std::str::from_utf8(data).map_err(|e| DbError::Codec(e.to_string()))?;
-        Self::from_json_with_mode(&json::parse(s)?, true)
+        let v = json::parse(s)?;
+        let nan_positional = v
+            .get("nan_positional")
+            .and_then(JsonValue::as_bool)
+            .unwrap_or(false);
+        let frame = Self::from_json_with_mode(&v, nan_positional)?;
+        Ok((frame, nan_positional))
     }
 }
 
