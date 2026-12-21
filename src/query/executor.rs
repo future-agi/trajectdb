@@ -5985,9 +5985,13 @@ pub(crate) fn execute_statement_inner(
                                         crate::cluster::apply_level::apply_semantics_at_least_forwarded(
                                             crate::cluster::apply_level::LEVEL_STRICT_TEMPORAL_VALUES,
                                         );
+                                    let allow_wall_clock =
+                                        crate::cluster::apply_level::forwarded_apply_level()
+                                            .is_none()
+                                            && !crate::engine::in_replicated_apply();
                                     let mut next_row = row.clone();
                                     for (col, expr) in &assignments {
-                                        let val = eval_expr(expr, row, &ctx);
+                                        let mut val = eval_expr(expr, row, &ctx);
                                         if let Some(err) = ctx.take_eval_error() {
                                             return Err(err);
                                         }
@@ -5996,12 +6000,15 @@ pub(crate) fn execute_statement_inner(
                                                 .columns
                                                 .iter()
                                                 .find(|c| c.name.eq_ignore_ascii_case(col))
+                                            && let Some(norm) =
+                                                crate::storage::custom_tables::validate_and_normalize_temporal_value_for_type_name(
+                                                    &cdef.name,
+                                                    &cdef.col_type,
+                                                    &val,
+                                                    allow_wall_clock,
+                                                )?
                                         {
-                                            crate::storage::custom_tables::validate_temporal_value_for_type_name(
-                                                &cdef.name,
-                                                &cdef.col_type,
-                                                &val,
-                                            )?;
+                                            val = norm;
                                         }
                                         next_row.insert(col.clone(), val);
                                     }
@@ -6424,9 +6431,12 @@ pub(crate) fn execute_statement_inner(
                             crate::cluster::apply_level::apply_semantics_at_least_forwarded(
                                 crate::cluster::apply_level::LEVEL_STRICT_TEMPORAL_VALUES,
                             );
+                        let allow_wall_clock =
+                            crate::cluster::apply_level::forwarded_apply_level().is_none()
+                                && !crate::engine::in_replicated_apply();
                         let mut next_row = row.clone();
                         for (col, expr) in &assignments {
-                            let val = eval_expr(expr, row, &ctx);
+                            let mut val = eval_expr(expr, row, &ctx);
                             if let Some(err) = ctx.take_eval_error() {
                                 return Err(err);
                             }
@@ -6435,12 +6445,15 @@ pub(crate) fn execute_statement_inner(
                                     .columns
                                     .iter()
                                     .find(|c| c.name.eq_ignore_ascii_case(col))
+                                && let Some(norm) =
+                                    crate::storage::custom_tables::validate_and_normalize_temporal_value_for_type_name(
+                                        &cdef.name,
+                                        &cdef.col_type,
+                                        &val,
+                                        allow_wall_clock,
+                                    )?
                             {
-                                crate::storage::custom_tables::validate_temporal_value_for_type_name(
-                                    &cdef.name,
-                                    &cdef.col_type,
-                                    &val,
-                                )?;
+                                val = norm;
                             }
                             next_row.insert(col.clone(), val);
                         }

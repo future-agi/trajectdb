@@ -2360,12 +2360,8 @@ fn parse_pg_date_to_pg_days(v: &JsonValue) -> Option<i32> {
                 Ok(crate::storage::custom_tables::ParsedTemporal::Infinity(pos)) => {
                     return Some(if pos { i32::MAX } else { i32::MIN });
                 }
-                Ok(crate::storage::custom_tables::ParsedTemporal::RelativeKeyword(kw)) => {
-                    let ((year, month, day), _) = kw.resolve_wall_clock();
-                    let unix_days = civil_to_unix_days(year, month as i64, day as i64)?;
-                    return i32::try_from(unix_days - PG_EPOCH_UNIX_DAYS).ok();
-                }
-                Err(_) => {}
+                // Never fabricate the read-time wall clock for stored relative keyword text.
+                Ok(crate::storage::custom_tables::ParsedTemporal::RelativeKeyword(_)) | Err(_) => {}
             }
             // Legacy compatibility: rows written by earlier releases may carry a `YYYY-MM-DD`
             // prefix followed by arbitrary trailing text.
@@ -2423,12 +2419,8 @@ fn parse_pg_timestamp_to_pg_micros(v: &JsonValue) -> Option<i64> {
                 Ok(crate::storage::custom_tables::ParsedTemporal::Infinity(pos)) => {
                     return Some(if pos { i64::MAX } else { i64::MIN });
                 }
-                Ok(crate::storage::custom_tables::ParsedTemporal::RelativeKeyword(kw)) => {
-                    let (_, utc_ns) = kw.resolve_wall_clock();
-                    let unix_micros = utc_ns.div_euclid(1_000);
-                    return i64::try_from(unix_micros - PG_EPOCH_UNIX_MICROS as i128).ok();
-                }
-                Err(_) => {}
+                // Never fabricate the read-time wall clock for stored relative keyword text.
+                Ok(crate::storage::custom_tables::ParsedTemporal::RelativeKeyword(_)) | Err(_) => {}
             }
             // Legacy compatibility: rows written by earlier releases may carry a
             // `YYYY-MM-DD HH:MM:SS[...]` prefix followed by arbitrary trailing text.
@@ -3065,6 +3057,11 @@ fn decode_pg_param_to_sql_literal(
             let text = std::str::from_utf8(raw)
                 .map_err(|_| ("22007", "invalid UTF-8 in timestamp parameter".to_string()))?;
             match crate::storage::custom_tables::parse_strict_temporal_detailed(text) {
+                Ok(crate::storage::custom_tables::ParsedTemporal::RelativeKeyword(kw)) => {
+                    let (_, utc_ns) = kw.resolve_wall_clock();
+                    let iso = crate::storage::custom_tables::format_utc_ns_iso_micros(utc_ns);
+                    return Ok(format!("'{iso}'"));
+                }
                 Ok(_) => {}
                 Err(crate::storage::custom_tables::TemporalParseError::OutOfRange) => {
                     return Err((
@@ -7943,10 +7940,15 @@ fn eval_pg_scalar_probe_expr(
                 }
             }
             OID_TIMESTAMP | OID_TIMESTAMPTZ => {
-                if crate::storage::custom_tables::parse_strict_temporal_detailed(&s).is_ok() {
-                    JsonValue::String(s)
-                } else {
-                    return None;
+                match crate::storage::custom_tables::parse_strict_temporal_detailed(&s) {
+                    Ok(crate::storage::custom_tables::ParsedTemporal::RelativeKeyword(kw)) => {
+                        let (_, utc_ns) = kw.resolve_wall_clock();
+                        JsonValue::String(
+                            crate::storage::custom_tables::format_utc_ns_iso_micros(utc_ns),
+                        )
+                    }
+                    Ok(_) => JsonValue::String(s),
+                    Err(_) => return None,
                 }
             }
             OID_INTERVAL => {

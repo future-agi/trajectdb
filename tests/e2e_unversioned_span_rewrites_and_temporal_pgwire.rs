@@ -1165,6 +1165,160 @@ fn test_malformed_temporal_strings_rejected_in_casts_pgwire_binds_and_inserts() 
         "Describe('P') of prepared INSERT must not execute without Execute"
     );
 
+    // Direct 'now'/'today' writes resolve ONCE at write time into concrete ISO date/timestamp
+    // values (never stored as literal 'now' and never advancing with the read-time clock on
+    // repeated binary PGwire reads).
+    db.query("INSERT INTO mt_temp VALUES (20, 'today', 'now')").unwrap();
+    db.query("INSERT INTO pg_temp VALUES (20, 'today', 'now', '1 day')").unwrap();
+    let mt_now_txt = db.query("SELECT d, ts FROM mt_temp WHERE id = 20").unwrap();
+    let stored_d = mt_now_txt.rows[0][0].as_str().expect("stored Date string");
+    let stored_ts = mt_now_txt.rows[0][1].as_str().expect("stored DateTime64 string");
+    assert_ne!(stored_d, "today", "direct Date insert must resolve 'today' at write time");
+    assert_ne!(stored_ts, "now", "direct DateTime64 insert must resolve 'now' at write time");
+    assert!(stored_d.len() == 10 && stored_d.as_bytes()[4] == b'-', "unexpected stored date: {stored_d}");
+    assert!(stored_ts.ends_with('Z') && stored_ts.contains('T'), "unexpected stored ts: {stored_ts}");
+
+    let pg_now_txt = db.query("SELECT d, ts FROM pg_temp WHERE id = 20").unwrap();
+    assert_ne!(pg_now_txt.rows[0][0].as_str(), Some("today"));
+    assert_ne!(pg_now_txt.rows[0][1].as_str(), Some("now"));
+
+    // PGwire typed TIMESTAMP/TIMESTAMPTZ/DATE binds for 'now'/'today' also resolve at write time.
+    let bind_now_ins = pg_parse_bind_describe_portal(
+        &mut s,
+        "INSERT INTO mt_temp VALUES (21, $1, $2)",
+        &[1082u32, 1184u32],
+        &[Some(b"today"), Some(b"now")],
+        &[],
+        true,
+    );
+    assert_eq!(bind_now_ins.error_code, None, "{:?}", bind_now_ins.error_msg);
+    let bind_now_txt = db.query("SELECT d, ts FROM mt_temp WHERE id = 21").unwrap();
+    assert_ne!(bind_now_txt.rows[0][1].as_str(), Some("now"));
+
+    // Repeated binary PGwire reads separated by 25ms must return the EXACT same microsecond value
+    // (proving read-time wall clock is never fabricated).
+    let read_now_bin = |conn: &mut TcpStream| -> (i32, i64) {
+        let r = pg_parse_bind_describe_portal(
+            conn,
+            "SELECT d, ts FROM mt_temp WHERE id = 20",
+            &[],
+            &[],
+            &[1, 1],
+            true,
+        );
+        assert_eq!(r.error_code, None, "{:?}", r.error_msg);
+        let d_days = i32::from_be_bytes(r.rows[0][0].as_ref().unwrap().as_slice().try_into().unwrap());
+        let ts_us = i64::from_be_bytes(r.rows[0][1].as_ref().unwrap().as_slice().try_into().unwrap());
+        (d_days, ts_us)
+    };
+    let first_read = read_now_bin(&mut s);
+    std::thread::sleep(std::time::Duration::from_millis(25));
+    let second_read = read_now_bin(&mut s);
+    assert_eq!(
+        first_read, second_read,
+        "repeated binary PGwire reads of a row inserted with 'now'/'today' must never drift"
+    );
+
+    // A legacy level-1 row storing raw literal 'now' must NOT fabricate the read-time clock on
+    // binary PGwire read.
+    {
+        let _l1 = trajectdb::cluster::apply_level::ApplyLevelScope::enter(1);
+        db.query("INSERT INTO pg_temp VALUES (22, 'today', 'now', '1 day')").unwrap();
+    }
+    let legacy_now_bin = pg_parse_bind_describe_portal(
+        &mut s,
+        "SELECT d, ts FROM pg_temp WHERE id = 22",
+        &[],
+        &[],
+        &[1, 1],
+        true,
+    );
+    assert!(
+        legacy_now_bin.error_code.is_some()
+            || legacy_now_bin.rows.is_empty()
+            || (legacy_now_bin.rows[0][0].as_ref().map(Vec::len) != Some(4)
+                && legacy_now_bin.rows[0][1].as_ref().map(Vec::len) != Some(8)),
+        "binary PGwire read must never fabricate read-time clock for legacy stored literal 'now': {:?} {:?} {:?}",
+        legacy_now_bin.error_code,
+        legacy_now_bin.error_msg,
+        legacy_now_bin.rows
+    );
+
+    // Basic-ISO '20240115' INSERT into a Date column must round-trip as '2024-01-15' (PG days
+    // 8780, never epoch-day Int(20240115)) across BOTH PGwire (literal + OID_DATE bind) and
+    // ClickHouse HTTP (JSONEachRow + TabSeparated).
+    let pg_iso_ins = pg_simple(
+        &mut s,
+        "INSERT INTO mt_temp VALUES (30, '20240115', '2024-01-15T10:00:00Z')",
+    );
+    assert_eq!(pg_iso_ins.error_code, None, "{:?}", pg_iso_ins.error_msg);
+    let pg_iso_bind = pg_parse_bind_describe_portal(
+        &mut s,
+        "INSERT INTO mt_temp VALUES (31, $1, '2024-01-15T10:00:00Z')",
+        &[1082u32],
+        &[Some(b"20240115")],
+        &[],
+        true,
+    );
+    assert_eq!(pg_iso_bind.error_code, None, "{:?}", pg_iso_bind.error_msg);
+
+    let ch_ins = trajectdb::server::routes::handle_request(
+        &db,
+        &trajectdb::server::http::HttpRequest {
+            method: "POST".into(),
+            path: "/".into(),
+            query: "query=INSERT%20INTO%20mt_temp%20FORMAT%20JSONEachRow".into(),
+            headers: std::collections::HashMap::new(),
+            body: b"{\"id\":32,\"d\":\"20240115\",\"ts\":\"2024-01-15T10:00:00Z\"}\n".to_vec(),
+        },
+    );
+    assert_eq!(
+        ch_ins.status,
+        200,
+        "ClickHouse HTTP JSONEachRow basic-ISO Date INSERT failed: {}",
+        String::from_utf8_lossy(&ch_ins.body)
+    );
+    let ch_sel = trajectdb::server::routes::handle_request(
+        &db,
+        &trajectdb::server::http::HttpRequest {
+            method: "POST".into(),
+            path: "/".into(),
+            query: "query=SELECT%20d%20FROM%20mt_temp%20WHERE%20id%20IN%20(30,%2031,%2032)%20ORDER%20BY%20id%20FORMAT%20TabSeparated".into(),
+            headers: std::collections::HashMap::new(),
+            body: Vec::new(),
+        },
+    );
+    assert_eq!(ch_sel.status, 200, "{}", String::from_utf8_lossy(&ch_sel.body));
+    assert_eq!(
+        String::from_utf8_lossy(&ch_sel.body).trim(),
+        "2024-01-15\n2024-01-15\n2024-01-15",
+        "ClickHouse HTTP SELECT must round-trip basic-ISO '20240115' as '2024-01-15'"
+    );
+    let pg_iso_txt = pg_simple(&mut s, "SELECT d FROM mt_temp WHERE id IN (30, 31, 32) ORDER BY id");
+    assert_eq!(pg_iso_txt.error_code, None, "{:?}", pg_iso_txt.error_msg);
+    assert_eq!(
+        pg_iso_txt.rows,
+        vec![
+            vec![Some(b"2024-01-15".to_vec())],
+            vec![Some(b"2024-01-15".to_vec())],
+            vec![Some(b"2024-01-15".to_vec())],
+        ]
+    );
+    let pg_iso_bin = pg_parse_bind_describe_portal(
+        &mut s,
+        "SELECT d FROM mt_temp WHERE id IN (30, 31, 32) ORDER BY id",
+        &[],
+        &[],
+        &[1],
+        true,
+    );
+    assert_eq!(pg_iso_bin.error_code, None, "{:?}", pg_iso_bin.error_msg);
+    assert_eq!(pg_iso_bin.rows.len(), 3);
+    for row in &pg_iso_bin.rows {
+        let days = i32::from_be_bytes(row[0].as_ref().unwrap().as_slice().try_into().unwrap());
+        assert_eq!(days, 8780, "binary PGwire DATE for '20240115' must equal 2024-01-15 (8780 PG days)");
+    }
+
     drop(s);
     pg.stop();
     drop(db);

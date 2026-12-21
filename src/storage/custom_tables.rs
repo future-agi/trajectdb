@@ -8521,6 +8521,8 @@ impl CustomColDef {
 
     /// Reject malformed date or timestamp strings (and non-scalar values) written into a
     /// temporal column (`Date`, `Date32`, `DateTime`, `DateTime64`, `DateTime64Tz`).
+    /// Used by replicated-write leader pre-checks, so wall-clock keywords (`'now'`, `'today'`,
+    /// `'tomorrow'`, `'yesterday'`) are also rejected before entering the Raft log.
     pub fn reject_invalid_temporal_value(&self, value: &JsonValue) -> Result<()> {
         let mut ty = &self.col_type;
         while let CustomColType::Nullable(inner) | CustomColType::LowCardinality(inner) = ty {
@@ -8541,6 +8543,39 @@ impl CustomColDef {
             )?;
         }
         Ok(())
+    }
+
+    /// Validate and normalize a value written into a temporal column at write time.
+    /// Direct non-replicated writes resolve wall-clock keywords (`'now'`, `'today'`, `'tomorrow'`,
+    /// `'yesterday'`) once into concrete ISO values; replicated apply refuses them deterministically.
+    /// Basic-ISO 8-digit dates (`'20240115'`) on `Date`/`Date32` columns are normalized to
+    /// `'YYYY-MM-DD'` before numeric coercion so they never turn into epoch-day integers.
+    pub fn validate_and_normalize_temporal_value(
+        &self,
+        value: &JsonValue,
+    ) -> Result<Option<JsonValue>> {
+        let mut ty = &self.col_type;
+        while let CustomColType::Nullable(inner) | CustomColType::LowCardinality(inner) = ty {
+            ty = inner;
+        }
+        if matches!(
+            ty,
+            CustomColType::Date
+                | CustomColType::Date32
+                | CustomColType::DateTime(_)
+                | CustomColType::DateTime64(_)
+                | CustomColType::DateTime64Tz(_, _)
+        ) {
+            let allow_wall_clock = crate::cluster::apply_level::forwarded_apply_level().is_none()
+                && !crate::engine::in_replicated_apply();
+            return validate_and_normalize_temporal_value_for_type_name(
+                &self.name,
+                &self.col_type.to_ch_type_str(),
+                value,
+                allow_wall_clock,
+            );
+        }
+        Ok(None)
     }
 
     fn materialize_default(&self) -> JsonValue {
@@ -30719,13 +30754,21 @@ fn normalize_mutated_row(
             if strict && changed {
                 col.reject_undecodable_container_text(existing)?;
             }
-            if strict_temporal && changed {
-                col.reject_invalid_temporal_value(existing)?;
-            }
-            let coerced = if strict && changed {
-                col.prepare_insert_value(existing)?
+            let normalized_temporal;
+            let effective = if strict_temporal && changed {
+                if let Some(norm) = col.validate_and_normalize_temporal_value(existing)? {
+                    normalized_temporal = norm;
+                    &normalized_temporal
+                } else {
+                    existing
+                }
             } else {
-                col.col_type.coerce_value(existing)
+                existing
+            };
+            let coerced = if strict && changed {
+                col.prepare_insert_value(effective)?
+            } else {
+                col.col_type.coerce_value(effective)
             };
             row.insert(col.name.clone(), coerced);
         }
@@ -72776,15 +72819,49 @@ pub(crate) fn is_valid_interval_str(raw: &str) -> bool {
     saw_component
 }
 
-/// Validate a value written into a temporal column (by SQL type name string) for both
-/// ClickHouse-style custom tables and PostgreSQL-style relational `UserTable`s.
+/// Format a UTC Unix timestamp in nanoseconds as a canonical ISO-8601 UTC string with
+/// microsecond precision (`YYYY-MM-DDTHH:MM:SS.ffffffZ`).
+pub(crate) fn format_utc_ns_iso_micros(utc_ns: i128) -> String {
+    let total_micros = utc_ns.div_euclid(1_000);
+    let total_secs = total_micros.div_euclid(1_000_000);
+    let rem_micros = total_micros.rem_euclid(1_000_000) as u32;
+    let days = total_secs.div_euclid(86_400) as i64;
+    let sod = total_secs.rem_euclid(86_400) as u32;
+    let (y, m, d) = civil_from_days_ct(days);
+    let hh = sod / 3600;
+    let mm = (sod % 3600) / 60;
+    let ss = sod % 60;
+    format!("{y:04}-{m:02}-{d:02}T{hh:02}:{mm:02}:{ss:02}.{rem_micros:06}Z")
+}
+
+/// Validate a value written into a temporal column (by SQL type name string) for replicated-write
+/// pre-checks (where wall-clock keywords are refused deterministically).
 pub(crate) fn validate_temporal_value_for_type_name(
     col_name: &str,
     col_type: &str,
     val: &JsonValue,
 ) -> Result<()> {
+    validate_and_normalize_temporal_value_for_type_name(col_name, col_type, val, false).map(|_| ())
+}
+
+/// Validate and optionally normalize a value written into a temporal column (by SQL type name
+/// string) for both ClickHouse-style custom tables and PostgreSQL-style relational `UserTable`s.
+///
+/// - When `allow_wall_clock_resolve` is `true` (direct non-replicated writes), PostgreSQL
+///   wall-clock keywords (`'now'`, `'today'`, `'tomorrow'`, `'yesterday'`) are resolved once at
+///   write time into concrete ISO date/timestamp strings so stored rows never drift on reads.
+/// - When `allow_wall_clock_resolve` is `false` (replicated writes/apply), wall-clock keywords
+///   are refused deterministically with [`crate::query::executor::REPLICATED_VOLATILE_FUNCTION_MSG`].
+/// - Basic-ISO 8-digit dates (`'YYYYMMDD'`, e.g. `'20240115'`) on `Date`/`Date32` columns are
+///   normalized to `'YYYY-MM-DD'` so downstream integer coercion never treats them as epoch days.
+pub(crate) fn validate_and_normalize_temporal_value_for_type_name(
+    col_name: &str,
+    col_type: &str,
+    val: &JsonValue,
+    allow_wall_clock_resolve: bool,
+) -> Result<Option<JsonValue>> {
     if matches!(val, JsonValue::Null) {
-        return Ok(());
+        return Ok(None);
     }
     let mut ty = col_type.trim();
     while let Some(inner) = ty
@@ -72799,10 +72876,34 @@ pub(crate) fn validate_temporal_value_for_type_name(
     let low = ty.to_ascii_lowercase();
     if matches!(low.as_str(), "date" | "date32") {
         match val {
-            JsonValue::Int(_) => Ok(()),
-            JsonValue::Float(f) if f.is_finite() => Ok(()),
+            JsonValue::Int(_) => Ok(None),
+            JsonValue::Float(f) if f.is_finite() => Ok(None),
             JsonValue::String(s) => match parse_strict_temporal_detailed(s) {
-                Ok(_) => Ok(()),
+                Ok(ParsedTemporal::RelativeKeyword(kw)) => {
+                    if !allow_wall_clock_resolve {
+                        return Err(DbError::InvalidArgument(
+                            crate::query::executor::REPLICATED_VOLATILE_FUNCTION_MSG.into(),
+                        ));
+                    }
+                    let ((y, m, d), _) = kw.resolve_wall_clock();
+                    Ok(Some(JsonValue::String(format!("{y:04}-{m:02}-{d:02}"))))
+                }
+                Ok(ParsedTemporal::DateTime {
+                    local_ymd: (y, m, d),
+                    ..
+                }) => {
+                    let tr = s.trim();
+                    let is_basic_iso8 = tr.len() == 8 && tr.bytes().all(|b| b.is_ascii_digit());
+                    if is_basic_iso8
+                        || tr.eq_ignore_ascii_case("epoch")
+                        || tr.eq_ignore_ascii_case("allballs")
+                    {
+                        Ok(Some(JsonValue::String(format!("{y:04}-{m:02}-{d:02}"))))
+                    } else {
+                        Ok(None)
+                    }
+                }
+                Ok(ParsedTemporal::Infinity(_)) => Ok(None),
                 Err(TemporalParseError::OutOfRange) => Err(DbError::InvalidArgument(format!(
                     "column '{col_name}' of type {col_type}: date/time field value out of range: '{s}'"
                 ))),
@@ -72827,15 +72928,31 @@ pub(crate) fn validate_temporal_value_for_type_name(
         || low.starts_with("datetime64")
     {
         match val {
-            JsonValue::Int(_) => Ok(()),
-            JsonValue::Float(f) if f.is_finite() => Ok(()),
+            JsonValue::Int(_) => Ok(None),
+            JsonValue::Float(f) if f.is_finite() => Ok(None),
             JsonValue::String(s) => {
                 // ClickHouse accepts signed integer Unix-epoch strings into DateTime / DateTime64.
                 if s.trim().parse::<i64>().is_ok() {
-                    return Ok(());
+                    return Ok(None);
                 }
                 match parse_strict_temporal_detailed(s) {
-                    Ok(_) => Ok(()),
+                    Ok(ParsedTemporal::RelativeKeyword(kw)) => {
+                        if !allow_wall_clock_resolve {
+                            return Err(DbError::InvalidArgument(
+                                crate::query::executor::REPLICATED_VOLATILE_FUNCTION_MSG.into(),
+                            ));
+                        }
+                        let (_, utc_ns) = kw.resolve_wall_clock();
+                        Ok(Some(JsonValue::String(format_utc_ns_iso_micros(utc_ns))))
+                    }
+                    Ok(ParsedTemporal::DateTime { utc_ns, .. }) => {
+                        if s.trim().eq_ignore_ascii_case("allballs") {
+                            Ok(Some(JsonValue::String(format_utc_ns_iso_micros(utc_ns))))
+                        } else {
+                            Ok(None)
+                        }
+                    }
+                    Ok(ParsedTemporal::Infinity(_)) => Ok(None),
                     Err(TemporalParseError::OutOfRange) => Err(DbError::InvalidArgument(format!(
                         "column '{col_name}' of type {col_type}: date/time field value out of range: '{s}'"
                     ))),
@@ -72850,7 +72967,7 @@ pub(crate) fn validate_temporal_value_for_type_name(
         }
     } else if low == "interval" || low.starts_with("interval ") || low.starts_with("interval(") {
         match val {
-            JsonValue::String(s) if is_valid_interval_str(s) => Ok(()),
+            JsonValue::String(s) if is_valid_interval_str(s) => Ok(None),
             JsonValue::String(s) => Err(DbError::InvalidArgument(format!(
                 "column '{col_name}' of type {col_type}: invalid input syntax for type interval: '{s}'"
             ))),
@@ -72859,7 +72976,7 @@ pub(crate) fn validate_temporal_value_for_type_name(
             ))),
         }
     } else {
-        Ok(())
+        Ok(None)
     }
 }
 
@@ -101888,10 +102005,18 @@ fn coerce_custom_rows_for_schema(
                 if check_container_text {
                     col.reject_undecodable_container_text(existing)?;
                 }
-                if check_temporal_values {
-                    col.reject_invalid_temporal_value(existing)?;
-                }
-                let coerced = col.prepare_insert_value(existing)?;
+                let normalized_temporal;
+                let effective = if check_temporal_values {
+                    if let Some(norm) = col.validate_and_normalize_temporal_value(existing)? {
+                        normalized_temporal = norm;
+                        &normalized_temporal
+                    } else {
+                        existing
+                    }
+                } else {
+                    existing
+                };
+                let coerced = col.prepare_insert_value(effective)?;
                 row.insert(col.name.clone(), coerced);
             } else if let Some(ref expr) = col.default_expr {
                 let raw = eval_default_expr(expr);

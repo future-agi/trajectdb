@@ -86,20 +86,27 @@ impl UserTable {
         let strict_temporal = crate::cluster::apply_level::apply_semantics_at_least_forwarded(
             crate::cluster::apply_level::LEVEL_STRICT_TEMPORAL_VALUES,
         );
+        let allow_wall_clock = crate::cluster::apply_level::forwarded_apply_level().is_none()
+            && !crate::engine::in_replicated_apply();
         for col in &self.columns {
+            if strict_temporal
+                && let Some(cur) = row.get(&col.name)
+                && let Some(norm) =
+                    crate::storage::custom_tables::validate_and_normalize_temporal_value_for_type_name(
+                        &col.name,
+                        &col.col_type,
+                        cur,
+                        allow_wall_clock,
+                    )?
+            {
+                row.insert(col.name.clone(), norm);
+            }
             let val = row.get(&col.name).unwrap_or(&JsonValue::Null);
             if (col.not_null || col.primary_key) && matches!(val, JsonValue::Null) {
                 return Err(DbError::InvalidArgument(format!(
                     "NOT NULL / PRIMARY KEY constraint violated on '{}.{}'",
                     self.name, col.name
                 )));
-            }
-            if strict_temporal {
-                crate::storage::custom_tables::validate_temporal_value_for_type_name(
-                    &col.name,
-                    &col.col_type,
-                    val,
-                )?;
             }
             if col.primary_key {
                 let dup = self

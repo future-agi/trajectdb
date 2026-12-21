@@ -30951,13 +30951,16 @@ mod tests {
             );
         }
 
-        // Wall-clock keywords ('now'/'today') in CAST or DATE/TIMESTAMP literals MUST be refused
-        // deterministically both at proposal time and at level-2 apply time so replicas never
-        // diverge on wall clock.
+        // Wall-clock keywords ('now'/'today'/'tomorrow'/'yesterday') in CAST, DATE/TIMESTAMP
+        // literals, or bare temporal column writes MUST be refused deterministically both before
+        // the log and at level-2 apply time so replicas never store wall-clock-dependent values
+        // or literal 'now' text.
         for propose_sql in [
             "ALTER TABLE tt2 UPDATE ts = CAST('now' AS DateTime) WHERE id = 1",
             "ALTER TABLE tt2 UPDATE d = DATE 'today' WHERE id = 1",
             "UPDATE rel_tt2 SET d = CAST('today' AS Date) WHERE id = 1",
+            "INSERT INTO tt2 VALUES (9, 'today', 'now', '2024-01-15T10:00:00Z')",
+            "UPDATE tt2 SET ts = 'now' WHERE id = 1",
         ] {
             let err = group2
                 .propose_cmd_local(MultiRaftCmd::execute_ddl(0, propose_sql.into(), None), None)
@@ -30971,6 +30974,13 @@ mod tests {
             (13u64, "ALTER TABLE tt2 UPDATE ts = CAST('now' AS DateTime) WHERE id = 1"),
             (14u64, "ALTER TABLE tt2 UPDATE d = DATE 'today' WHERE id = 1"),
             (15u64, "UPDATE rel_tt2 SET d = CAST('tomorrow' AS Date) WHERE id = 1"),
+            (16u64, "INSERT INTO tt2 VALUES (9, 'today', 'now', '2024-01-15T10:00:00Z')"),
+            (17u64, "UPDATE tt2 SET ts = 'now' WHERE id = 1"),
+            (
+                18u64,
+                "INSERT INTO rel_tt2 VALUES (9, 'today', 'now', '2024-01-15T10:00:00Z', '1 day')",
+            ),
+            (19u64, "UPDATE rel_tt2 SET tz = 'now' WHERE id = 1"),
         ] {
             let outcome = group2.apply_single_entry(&entry_l2(idx, apply_sql), false)?;
             let err_msg = format!("{:?}", outcome.apply_error);
@@ -30979,6 +30989,27 @@ mod tests {
                 "level-2 apply must deterministically refuse wall-clock literal '{apply_sql}', got: {err_msg}"
             );
         }
+        // Basic-ISO '20240115' written into a Date column at level 2 normalizes deterministically
+        // to canonical '2024-01-15' (never Int(20240115) epoch days).
+        let iso_basic_ok = group2.apply_single_entry(
+            &entry_l2(
+                20,
+                "INSERT INTO tt2 VALUES (3, '20240115', '2024-01-15T10:00:00Z', '2024-01-15T10:00:00Z')",
+            ),
+            false,
+        )?;
+        assert!(
+            iso_basic_ok.apply_error.is_none(),
+            "level-2 basic-ISO Date insert must succeed: {:?}",
+            iso_basic_ok.apply_error
+        );
+        assert_eq!(
+            db2.query("SELECT d FROM tt2 WHERE id = 3")?.rows,
+            vec![vec![JsonValue::String("2024-01-15".into())]],
+            "basic-ISO '20240115' must normalize to '2024-01-15' in Date column"
+        );
+        // Remove the extra control row so the final table equality check stays exact.
+        db2.query("ALTER TABLE tt2 DELETE WHERE id = 3")?;
 
         // Verify exact stored rows on both level-2 tables (control rows persisted, bad rows rejected).
         assert_eq!(
