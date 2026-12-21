@@ -13914,6 +13914,12 @@ fn push_ct_cmp_pred(
         ) => match val {
             JsonValue::String(s) => {
                 if is_timestamp_col_name(&col)
+                    && (s.contains('T')
+                        || s.contains('t')
+                        || s.ends_with('Z')
+                        || s.ends_with('z')
+                        || s.contains('+')
+                        || s.get(11..).is_some_and(|rest| rest.contains('-')))
                     && crate::model::span::parse_timestamp_str_to_ns(s).is_some()
                 {
                     return false;

@@ -3649,6 +3649,8 @@ mod tests {
                         current_apply_level(),
                         crate::storage::custom_tables::legacy_ct_temporal_apply(),
                     ));
+                } else {
+                    std::thread::sleep(std::time::Duration::from_millis(2));
                 }
             });
         });
