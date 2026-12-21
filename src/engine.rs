@@ -29,7 +29,8 @@ use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::Instant;
 
 use crate::cluster::geo_replication::{
-    GeoResidencyPolicy, GeoResidencyRegistry, RegionId, WanReplicationMesh,
+    GeoResidencyPolicy, GeoResidencyRegistry, RegionId, WanOutboundScrubFilter, WanReplicationMesh,
+    WanSpanDeleteTarget,
 };
 use crate::codec::arrow_parquet::{
     encode_arrow_ipc_stream, encode_zstd_parquet_bytes, write_zstd_parquet_file,
@@ -62,7 +63,7 @@ use crate::memory::{recall_memories, MemoryRecord};
 use crate::model::eval::{DatasetItem, DatasetSnapshot, EvalScore, Experiment};
 use crate::model::ids::{now_unix_nanos, Hash256, SpanId, TraceId};
 use crate::model::pii::{redact_pii, redact_span_pii};
-use crate::model::pricing::estimate_cost_usd;
+use crate::model::pricing::{estimate_cost_usd, estimate_cost_usd_v1};
 use crate::model::rl::{DpoPair, GrpoGroup, PolicyGeneration, RlSignal};
 use crate::model::span::{ChatMessage, Span, SpanKind, SpanLwwKey, SpanStatus, inline_identity_attr};
 use crate::multimodal::{
@@ -133,8 +134,8 @@ use crate::storage::nvme_cache_ring::{
     CachingObjectStore, NvmeCacheConfig, NvmeCacheStats, NvmeDiskCache, DEFAULT_NVME_CACHE_MAX_BYTES,
 };
 use crate::storage::columnar_seg::{
-    AnalyticalProjection, ColumnarSegment, ColumnarStore, SpanUserMatch, DEFAULT_MAX_CACHED_ZONEMAPS,
-    DEFAULT_MAX_MMAP_SEGMENTS,
+    AnalyticalProjection, ColumnarSegment, ColumnarStore, RemoteSegmentSwapEntry, SpanUserMatch,
+    SwapRemoteSegmentsOutcome, DEFAULT_MAX_CACHED_ZONEMAPS, DEFAULT_MAX_MMAP_SEGMENTS,
 };
 use crate::storage::custom_tables::{
     CustomColType, CustomPartInfo, CustomTableStore, TableCheckPartReport,
@@ -180,7 +181,9 @@ use crate::storage::wal::{
     read_pitr_history, read_pitr_history_from, SyncMode, WalEntry, WalRecordType,
     WalRecoveryReport, WriteAheadLog,
 };
-use crate::streaming::cdc_sink::{CdcSinkDef, CdcSinkManager};
+use crate::streaming::cdc_sink::{
+    CdcDlqReplayResult, CdcOp, CdcRecord, CdcSinkDef, CdcSinkManager, CdcUnlockedDeliveryOutcome,
+};
 use crate::streaming::incremental_mv::{
     IncrementalRollupEngine, RollupBackfill, RollupMetricValue, RollupQueryRequest,
     RollupViewDef, SavedSnapshotHash,
@@ -1850,20 +1853,43 @@ enum SpanWriteSource {
 
 impl SpanWriteSource {
     fn estimate_missing_cost(self, flags: IngestPrepFlags, span: &mut Span) {
+        let use_v1 = crate::cluster::apply_level::replicated_apply_below(
+            crate::cluster::apply_level::LEVEL_PER_MODEL_PRICING,
+        );
+        self.estimate_missing_cost_with_mode(flags, span, use_v1);
+    }
+
+    fn estimate_missing_cost_with_mode(
+        self,
+        flags: IngestPrepFlags,
+        span: &mut Span,
+        use_v1: bool,
+    ) {
         if self != Self::StoredRow
             && flags.auto_cost_estimation
             && span.cost_usd == 0.0
             && !span.model.is_empty()
             && !span.is_lww_deleted()
         {
-            span.cost_usd = estimate_cost_usd(
-                &span.model,
-                span.input_tokens,
-                span.output_tokens,
-                span.cache_read_tokens,
-                span.cache_write_tokens,
-                span.reasoning_tokens,
-            );
+            span.cost_usd = if use_v1 {
+                estimate_cost_usd_v1(
+                    &span.model,
+                    span.input_tokens,
+                    span.output_tokens,
+                    span.cache_read_tokens,
+                    span.cache_write_tokens,
+                    span.reasoning_tokens,
+                )
+            } else {
+                estimate_cost_usd(
+                    &span.model,
+                    span.input_tokens,
+                    span.output_tokens,
+                    span.cache_read_tokens,
+                    span.cache_write_tokens,
+                    span.reasoning_tokens,
+                )
+            };
         }
     }
 }
@@ -2216,6 +2242,9 @@ mod build_info_tests;
 mod legacy_key_file_tests;
 #[cfg(test)]
 mod lww_scope_tests;
+
+#[cfg(test)]
+mod wan_erasure_race_tests;
 
 impl AuthLookupCache {
     fn build(
@@ -2974,6 +3003,34 @@ pub struct StreamPollSummary {
     pub errors: Vec<(String, String)>,
 }
 
+/// Telemetry summary returned by a single [`TrajectDb::drain_cdc_sinks_once`] cycle.
+#[derive(Debug, Clone, Default)]
+pub struct CdcSinkDrainSummary {
+    pub records_drained: usize,
+    pub batches_delivered: usize,
+    pub records_delivered: usize,
+    pub failed_batches: usize,
+    pub dlq_enqueued: usize,
+    pub errors: Vec<(String, String)>,
+}
+
+/// Bounded in-memory per-sink outbox capacity for queued outbound CDC span records.
+const MAX_CDC_OUTBOX_RECORDS_PER_SINK: usize = 65_536;
+
+/// Per-sink bounded outbox queue paired with its own wakeup condvar so a busy or stalled sink
+/// never blocks or wakes healthy sinks.
+#[derive(Default)]
+struct CdcSinkOutboxQueue {
+    queue: Mutex<VecDeque<CdcRecord>>,
+    cv: std::sync::Condvar,
+}
+
+/// Registry of per-sink outbound CDC queues keyed by `sink_id`.
+type CdcOutboxRegistry = Mutex<BTreeMap<String, Arc<CdcSinkOutboxQueue>>>;
+
+/// Registry of per-sink delivery/DLQ serialization locks keyed by `sink_id`.
+type CdcSinkDeliveryLocks = Mutex<BTreeMap<String, Arc<Mutex<()>>>>;
+
 /// Optional hook invoked by `slice_media_track_raw_capped` right after decoding its first chunk
 /// (used by concurrency tests to verify `DbInner`'s read lock has already been released).
 static MEDIA_SLICE_FIRST_CHUNK_HOOK: Mutex<Option<Arc<dyn Fn() + Send + Sync>>> = Mutex::new(None);
@@ -3128,6 +3185,9 @@ pub struct TrajectDb {
     audit_logger: Arc<AuditLogger>,
     media_acl: Arc<MediaAclStore>,
     kms_manager: Arc<RwLock<Option<Arc<KmsEnvelopeManager>>>>,
+    /// True when `DbConfig` supplied a static key ring or raw encryption key at open time
+    /// (as opposed to a `KeyRing` bootstrapped from a `KmsEnvelopeManager`).
+    static_key_ring_configured: bool,
     kms_vault_lock: Arc<Mutex<()>>,
     mv_catalog: Arc<crate::storage::materialized_views::MaterializedViewCatalog>,
     dictionaries: Arc<crate::storage::dictionaries::DictionaryStore>,
@@ -3241,6 +3301,25 @@ pub struct TrajectDb {
     stream_source_edits: Arc<Mutex<()>>,
     /// Persisted outbound CDC sink catalog, cursors, and DLQ (`<storage_root>/streaming/cdc_sinks.tcdc`).
     cdc_sinks: Arc<RwLock<CdcSinkManager>>,
+    /// Lock-free ~1 ns fast-path flag indicating whether at least one outbound CDC sink is enabled.
+    has_enabled_cdc_sinks: Arc<AtomicBool>,
+    /// Monotonic outbound CDC record sequence counter initialized above persisted sink cursors/DLQ.
+    cdc_sink_seq: Arc<AtomicU64>,
+    /// Per-sink bounded post-commit outbound CDC record queues with per-sink wakeup condvars.
+    cdc_outbox: Arc<CdcOutboxRegistry>,
+    /// Wakeup signal for the outbound CDC sink supervisor (sink register/drop and shutdown).
+    cdc_worker_signal: Arc<(Mutex<u64>, std::sync::Condvar)>,
+    /// Cumulative count of records evicted because a slow sink filled its per-sink outbox.
+    cdc_outbox_dropped_records: Arc<AtomicU64>,
+    /// Per-sink serialization locks so each sink's delivery and DLQ replay stay ordered without
+    /// blocking unrelated sinks.
+    cdc_sink_delivery_locks: Arc<CdcSinkDeliveryLocks>,
+    /// Set when in-memory CDC delivery counters/cursors advanced while the TDE keyring was locked
+    /// so the next unlocked drain, replay, or flush persists them to `cdc_sinks.tcdc`.
+    cdc_sinks_dirty: Arc<AtomicBool>,
+    /// Shutdown cancellation flag for in-flight HTTP `POST /api/v1/streaming/cdc-sinks/{id}/replay-dlq`
+    /// requests so graceful shutdown never blocks on black-holed downstream targets.
+    http_cdc_replay_cancel: Arc<AtomicBool>,
     /// Fail-closed Zero-ETL external Parquet & Iceberg v2 lakehouse sandbox policy.
     external_access_policy: Arc<RwLock<ExternalAccessPolicy>>,
     /// Persisted tenant-isolated KMS-encrypted `TEXT01` external lakehouse table catalog (`<storage_root>/external_tables.text01`).
@@ -3282,6 +3361,9 @@ pub struct TrajectDb {
     raft_checkpoint: Arc<OnceLock<RaftCheckpointState>>,
     /// Latest mounted remote `ObjectStoreManifest` epoch (0 when local-only or empty).
     reader_manifest_epoch: Arc<AtomicU64>,
+    /// Highest manifest epoch for which full manifest state (columnar segments, remote Eval
+    /// LSM SSTs, and remote custom tables) has been synchronized.
+    full_refresh_manifest_epoch: Arc<AtomicU64>,
     /// `created_ns` timestamp of the latest mounted remote `ObjectStoreManifest` (for lag metric).
     reader_manifest_created_ns: Arc<AtomicU64>,
     /// Total failed remote manifest refresh attempts (exposed via Prometheus).
@@ -3320,6 +3402,10 @@ pub struct TrajectDb {
     /// `_data_dir_lock` so dropping the last `TrajectDb` handle cleanly stops the background
     /// thread BEFORE releasing `.trajectdb.lock`!).
     auto_tenant_compactor: Option<Arc<AutoTenantCompactorHandle>>,
+    /// Background manifest tailer for live writable `object_store_primary` shards (declared
+    /// strictly BEFORE `_data_dir_lock` so dropping the last `TrajectDb` handle cleanly stops
+    /// and joins the thread BEFORE releasing `.trajectdb.lock` and ephemeral dirs).
+    _primary_manifest_tailer: Option<Arc<PrimaryManifestTailerHandle>>,
     /// Declared strictly BEFORE `_data_dir_lock` so dropping the final `TrajectDb` handle drains
     /// any in-flight background flush thread BEFORE releasing `.trajectdb.lock`!
     _bg_flush_drain: Arc<BgFlushDrainGuard>,
@@ -3399,6 +3485,363 @@ impl Drop for EphemeralDirsGuard {
             let _ = fs::remove_dir_all(dir);
         }
     }
+}
+
+struct PrimaryManifestTailerHandle {
+    stop: Arc<(Mutex<bool>, std::sync::Condvar)>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl PrimaryManifestTailerHandle {
+    #[allow(clippy::too_many_arguments)]
+    fn spawn(
+        poll_interval: std::time::Duration,
+        prefix_label: String,
+        weak_inner: std::sync::Weak<RwLock<DbInner>>,
+        weak_refresh: std::sync::Weak<Mutex<()>>,
+        weak_tde: std::sync::Weak<RwLock<()>>,
+        weak_publish: std::sync::Weak<Mutex<()>>,
+        weak_epoch: std::sync::Weak<AtomicU64>,
+        weak_created_ns: std::sync::Weak<AtomicU64>,
+        weak_errors: std::sync::Weak<AtomicU64>,
+    ) -> Result<Self> {
+        let stop = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+        let stop_bg = Arc::clone(&stop);
+        let interval = poll_interval.max(std::time::Duration::from_millis(10));
+        let thread = std::thread::Builder::new()
+            .name("trajectdb-primary-manifest-tailer".into())
+            .spawn(move || {
+                let mut last_warn_at: Option<std::time::Instant> = None;
+                let (lock, cvar) = &*stop_bg;
+                loop {
+                    {
+                        let guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+                        let (guard, _) = cvar
+                            .wait_timeout_while(guard, interval, |stopped| !*stopped)
+                            .unwrap_or_else(|p| p.into_inner());
+                        if *guard {
+                            break;
+                        }
+                    }
+                    let (
+                        Some(inner),
+                        Some(manifest_refresh_lock),
+                        Some(tde_transition_lock),
+                        Some(s3_publish_lock),
+                        Some(reader_manifest_epoch),
+                        Some(reader_manifest_created_ns),
+                        Some(reader_refresh_errors_total),
+                    ) = (
+                        weak_inner.upgrade(),
+                        weak_refresh.upgrade(),
+                        weak_tde.upgrade(),
+                        weak_publish.upgrade(),
+                        weak_epoch.upgrade(),
+                        weak_created_ns.upgrade(),
+                        weak_errors.upgrade(),
+                    )
+                    else {
+                        break;
+                    };
+                    if let Err(e) = refresh_primary_manifest_if_newer(
+                        &inner,
+                        &manifest_refresh_lock,
+                        &tde_transition_lock,
+                        &s3_publish_lock,
+                        &reader_manifest_epoch,
+                        &reader_manifest_created_ns,
+                        &reader_refresh_errors_total,
+                    ) && last_warn_at
+                        .is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(30))
+                    {
+                        eprintln!(
+                            "[trajectdb-primary-manifest-tailer] prefix='{prefix_label}' manifest refresh error: {e}"
+                        );
+                        last_warn_at = Some(std::time::Instant::now());
+                    }
+                }
+            })
+            .map_err(DbError::Io)?;
+        Ok(Self {
+            stop,
+            thread: Some(thread),
+        })
+    }
+}
+
+impl Drop for PrimaryManifestTailerHandle {
+    fn drop(&mut self) {
+        let (lock, cvar) = &*self.stop;
+        if let Ok(mut stopped) = lock.lock() {
+            *stopped = true;
+            cvar.notify_all();
+        }
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+type OpenedManifestRemote = (
+    Option<Arc<crate::storage::catalog_v3::CatalogV3>>,
+    Vec<RemoteSegmentSwapEntry>,
+);
+
+type OpenedManifestRemoteWithSkipped = (
+    Option<Arc<crate::storage::catalog_v3::CatalogV3>>,
+    Vec<RemoteSegmentSwapEntry>,
+    HashSet<String>,
+);
+
+fn open_manifest_remote_segments_and_catalog(
+    store: &Arc<dyn ObjectStore>,
+    manifest: &crate::storage::compactor::ObjectStoreManifest,
+    seg_dir: &Path,
+    key_ring: &Option<KeyRing>,
+    existing_remote_keys: &HashSet<String>,
+) -> Result<OpenedManifestRemote> {
+    let (cat, segs, _) = open_manifest_remote_segments_and_catalog_excluding(
+        store,
+        manifest,
+        seg_dir,
+        key_ring,
+        existing_remote_keys,
+        None,
+    )?;
+    Ok((cat, segs))
+}
+
+fn open_manifest_remote_segments_and_catalog_excluding(
+    store: &Arc<dyn ObjectStore>,
+    manifest: &crate::storage::compactor::ObjectStoreManifest,
+    seg_dir: &Path,
+    key_ring: &Option<KeyRing>,
+    existing_remote_keys: &HashSet<String>,
+    skip_keys: Option<&HashSet<String>>,
+) -> Result<OpenedManifestRemoteWithSkipped> {
+    let new_catalog_v3 = if let Some(ref cat_root_key) = manifest.catalog_v3_root_key {
+        Some(Arc::new(crate::storage::catalog_v3::CatalogV3::open(
+            store.clone(),
+            cat_root_key,
+            key_ring.clone(),
+            crate::storage::catalog_v3::DEFAULT_MAX_CACHED_LEAVES,
+        )?))
+    } else {
+        None
+    };
+
+    let all_manifest_segs = manifest.all_segments(store.as_ref())?;
+    let mut swap_plan: Vec<Option<RemoteSegmentSwapEntry>> =
+        (0..all_manifest_segs.len()).map(|_| None).collect();
+    let mut skipped_present: HashSet<String> = HashSet::new();
+    let mut to_fetch: Vec<(usize, &crate::storage::compactor::ManifestSegmentEntry)> = Vec::new();
+    for (i, entry) in all_manifest_segs.iter().enumerate() {
+        if skip_keys.is_some_and(|sk| sk.contains(&entry.object_key)) {
+            skipped_present.insert(entry.object_key.clone());
+        } else if existing_remote_keys.contains(&entry.object_key) {
+            swap_plan[i] = Some(RemoteSegmentSwapEntry::KeepExisting(
+                entry.object_key.clone(),
+            ));
+        } else {
+            to_fetch.push((i, entry));
+        }
+    }
+    if !to_fetch.is_empty() {
+        let workers = to_fetch.len().clamp(1, 16);
+        let opened: Vec<Result<(usize, Arc<ColumnarSegment>)>> =
+            crate::query::morsel::run_scoped_map(workers, to_fetch.len(), |wi| {
+                let (idx, entry) = to_fetch[wi];
+                let seg = ColumnarSegment::open_remote_with_keyring(
+                    ColumnarStore::remote_placeholder_path(
+                        seg_dir,
+                        &entry.filename,
+                        &entry.object_key,
+                    ),
+                    entry.object_key.clone(),
+                    entry.file_size_bytes,
+                    store.clone(),
+                    key_ring.clone(),
+                )?;
+                Ok((idx, Arc::new(seg)))
+            });
+        for item in opened {
+            let (idx, seg) = item?;
+            swap_plan[idx] = Some(RemoteSegmentSwapEntry::New(seg));
+        }
+    }
+    Ok((
+        new_catalog_v3,
+        swap_plan.into_iter().flatten().collect(),
+        skipped_present,
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn refresh_primary_manifest_if_newer(
+    inner: &RwLock<DbInner>,
+    manifest_refresh_lock: &Mutex<()>,
+    tde_transition_lock: &RwLock<()>,
+    s3_publish_lock: &Mutex<()>,
+    reader_manifest_epoch: &AtomicU64,
+    reader_manifest_created_ns: &AtomicU64,
+    reader_refresh_errors_total: &AtomicU64,
+) -> Result<bool> {
+    let _refresh_guard = match manifest_refresh_lock.try_lock() {
+        Ok(g) => g,
+        Err(std::sync::TryLockError::WouldBlock) => return Ok(false),
+        Err(std::sync::TryLockError::Poisoned(e)) => {
+            return Err(DbError::LockPoisoned(e.to_string()));
+        }
+    };
+
+    // Fast pre-check without holding writer locks so idle polls never contend with flushes,
+    // erasures, or key rotations.
+    let (pre_store, pre_prefix, pre_key_ring) = {
+        let db = inner
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        let Some(store) = db.cold_store.clone() else {
+            return Ok(false);
+        };
+        (
+            store,
+            db.config.object_store_prefix.clone(),
+            db.columnar.key_ring_clone(),
+        )
+    };
+    let pre_res = crate::storage::compactor::ManifestCatalog::new(pre_store, &pre_prefix)
+        .with_key_ring(pre_key_ring)
+        .load_latest();
+    let pre_latest = match pre_res {
+        Ok(v) => v,
+        Err(e) => {
+            reader_refresh_errors_total.fetch_add(1, Ordering::Relaxed);
+            return Err(e);
+        }
+    };
+    let Some(pre_manifest) = pre_latest else {
+        return Ok(false);
+    };
+    if pre_manifest.epoch <= reader_manifest_epoch.load(Ordering::Acquire) {
+        return Ok(false);
+    }
+
+    // Acquire writer serialization locks non-blockingly in strict lock order:
+    // `manifest_refresh_lock -> tde_transition_lock -> s3_publish_lock -> inner`.
+    // If a flush, erasure, or key rotation is in progress, defer until the next poll tick so
+    // an in-flight publish is never observed half-committed.
+    let _tde_guard = match tde_transition_lock.try_read() {
+        Ok(g) => g,
+        Err(std::sync::TryLockError::WouldBlock) => return Ok(false),
+        Err(std::sync::TryLockError::Poisoned(e)) => {
+            return Err(DbError::LockPoisoned(e.to_string()));
+        }
+    };
+    let _publish_guard = match s3_publish_lock.try_lock() {
+        Ok(g) => g,
+        Err(std::sync::TryLockError::WouldBlock) => return Ok(false),
+        Err(std::sync::TryLockError::Poisoned(e)) => {
+            return Err(DbError::LockPoisoned(e.to_string()));
+        }
+    };
+
+    let (store, prefix, seg_dir, key_ring, existing_remote_keys, merkle_handle, has_remote_merkle) = {
+        let db = inner
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        let Some(store) = db.cold_store.clone() else {
+            return Ok(false);
+        };
+        let prefix = db.config.object_store_prefix.clone();
+        let seg_dir = db.columnar.dir().to_path_buf();
+        let key_ring = db.columnar.key_ring_clone();
+        let existing_remote_keys: HashSet<String> = db
+            .columnar
+            .segments
+            .iter()
+            .filter_map(|seg| seg.remote_key.clone())
+            .collect();
+        let mh = db.merkle.read_handle();
+        let has_rm = mh.has_remote_store();
+        (
+            store,
+            prefix,
+            seg_dir,
+            key_ring,
+            existing_remote_keys,
+            mh,
+            has_rm,
+        )
+    };
+
+    let res = (|| -> Result<bool> {
+        let current_epoch = reader_manifest_epoch.load(Ordering::Acquire);
+        let catalog = crate::storage::compactor::ManifestCatalog::new(store.clone(), &prefix)
+            .with_key_ring(key_ring.clone());
+        let Some(manifest) = catalog.load_latest()? else {
+            return Ok(false);
+        };
+        if manifest.epoch <= current_epoch {
+            return Ok(false);
+        }
+
+        // Phase 1 (no `inner` write lock held — ingest keeps flowing freely).
+        if has_remote_merkle {
+            merkle_handle.spawn_remote_pack_dir_prewarm();
+        }
+        let (new_catalog_v3, swap_plan) = open_manifest_remote_segments_and_catalog(
+            &store,
+            &manifest,
+            &seg_dir,
+            &key_ring,
+            &existing_remote_keys,
+        )?;
+
+        // Phase 2 (brief write lock): swap remote segments against live handles while preserving
+        // all locally flushed unpublished segments and any concurrent LWW deletion vectors,
+        // leaving writer-owned `eval_lsm` and `custom_tables` untouched.
+        let mut db = inner
+            .write()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        if manifest.epoch <= reader_manifest_epoch.load(Ordering::Acquire) {
+            return Ok(false);
+        }
+        let SwapRemoteSegmentsOutcome::Swapped { mounted_new } = db.columnar.swap_remote_segments(
+            swap_plan,
+            &existing_remote_keys,
+            manifest.next_segment_id,
+            manifest.flushed_lsn,
+        ) else {
+            // A concurrent remote purge or removal structurally modified mounted remote keys while
+            // Phase 1 prepared off-lock; defer to the next poll tick without advancing the epoch.
+            return Ok(false);
+        };
+        if !has_remote_merkle {
+            db.merkle.attach_remote_store(store.clone(), &prefix);
+            db.merkle.spawn_remote_pack_dir_prewarm();
+        }
+        if mounted_new
+            && (db.memtable_has_lww_attrs()
+                || !db.lww_tombstones.is_empty()
+                || store_may_hold_lww_rows(&db.columnar))
+        {
+            set_lww_dedup_needed_durable(&db);
+        }
+        db.catalog_v3 = new_catalog_v3;
+        db.merkle.invalidate_visibility();
+        reader_manifest_epoch.store(manifest.epoch, Ordering::Release);
+        reader_manifest_created_ns.store(manifest.created_ns, Ordering::Release);
+        db.data_generation.fetch_add(1, Ordering::Relaxed);
+        if let Ok(mut qc) = db.query_cache.lock() {
+            qc.clear();
+        }
+        Ok(true)
+    })();
+
+    if res.is_err() {
+        reader_refresh_errors_total.fetch_add(1, Ordering::Relaxed);
+    }
+    res
 }
 
 impl TrajectDb {
@@ -3562,6 +4005,7 @@ impl TrajectDb {
         };
 
         let mut key_ring = config.resolved_key_ring();
+        let static_key_ring_configured = key_ring.is_some();
         if let Some(ref kr) = key_ring {
             config.key_ring = Some(kr.clone());
             config.encryption_key = None;
@@ -3579,7 +4023,7 @@ impl TrajectDb {
                 std::time::Duration::from_secs(config.kms_cache_ttl_secs.max(1)),
             )?);
             if let Some(ref kr) = key_ring {
-                mgr.attach_keyring(kr.clone())?;
+                mgr.attach_external_keyring(kr.clone())?;
             } else {
                 let kr = mgr.bootstrap_keyring()?;
                 config.key_ring = Some(kr.clone());
@@ -3652,8 +4096,11 @@ impl TrajectDb {
             IcebergRefreshScheduler::open(&storage_root)?
         });
         let iceberg_worker_wakeup = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
-        let streaming_alerts =
-            Arc::new(StreamingAlertEngine::open(&storage_root, key_ring.clone())?);
+        let streaming_alerts = Arc::new(StreamingAlertEngine::open_with_mode(
+            &storage_root,
+            key_ring.clone(),
+            read_only,
+        )?);
         let flight_policies = Arc::new(RwLock::new(Vec::new()));
         let shredded_keys = Arc::new(RwLock::new(load_shredded_keys_file(
             &storage_root,
@@ -3776,11 +4223,14 @@ impl TrajectDb {
         }));
 
         let cdc_sinks_path = streaming_dir.join("cdc_sinks.tcdc");
-        let cdc_sinks = Arc::new(RwLock::new(if cdc_sinks_path.exists() {
+        let initial_cdc_mgr = if cdc_sinks_path.exists() {
             CdcSinkManager::load_from_path(&cdc_sinks_path, key_ring.as_ref())?
         } else {
             CdcSinkManager::default()
-        }));
+        };
+        let initial_has_cdc_sinks = initial_cdc_mgr.has_enabled_sinks();
+        let initial_cdc_seq = initial_cdc_mgr.max_seen_seq();
+        let cdc_sinks = Arc::new(RwLock::new(initial_cdc_mgr));
 
         let external_access_policy = Arc::new(RwLock::new(
             config
@@ -5683,6 +6133,11 @@ impl TrajectDb {
             }
         };
         let bus_hwm_path = (!config.read_only).then_some(cdc_hwm_path);
+        let spawn_primary_manifest_tailer =
+            !read_only && config.object_store_primary && effective_cold_store.is_some();
+        let primary_manifest_poll_interval =
+            std::time::Duration::from_millis(config.manifest_poll_interval_ms.max(10));
+        let primary_prefix_label = config.object_store_prefix.clone();
         let inner_arc = Arc::new(RwLock::new(DbInner {
             wal_purges: Mutex::default(),
             cold_store: effective_cold_store,
@@ -5962,6 +6417,26 @@ impl TrajectDb {
         } else {
             None
         };
+        let reader_manifest_epoch = Arc::new(AtomicU64::new(initial_manifest_epoch));
+        let full_refresh_manifest_epoch = Arc::new(AtomicU64::new(initial_manifest_epoch));
+        let reader_manifest_created_ns = Arc::new(AtomicU64::new(initial_manifest_created_ns));
+        let reader_refresh_errors_total = Arc::new(AtomicU64::new(0));
+        let manifest_refresh_lock = Arc::new(Mutex::new(()));
+        let primary_manifest_tailer = if spawn_primary_manifest_tailer {
+            Some(Arc::new(PrimaryManifestTailerHandle::spawn(
+                primary_manifest_poll_interval,
+                primary_prefix_label,
+                Arc::downgrade(&inner_arc),
+                Arc::downgrade(&manifest_refresh_lock),
+                Arc::downgrade(&tde_transition_lock),
+                Arc::downgrade(&s3_publish_lock),
+                Arc::downgrade(&reader_manifest_epoch),
+                Arc::downgrade(&reader_manifest_created_ns),
+                Arc::downgrade(&reader_refresh_errors_total),
+            )?))
+        } else {
+            None
+        };
         let mut opened = Self {
             instance_id,
             inner: inner_arc,
@@ -5989,6 +6464,7 @@ impl TrajectDb {
             audit_logger,
             media_acl,
             kms_manager,
+            static_key_ring_configured,
             kms_vault_lock: Arc::new(Mutex::new(())),
             mv_catalog,
             dictionaries,
@@ -6039,6 +6515,14 @@ impl TrajectDb {
             stream_poll_lock: Arc::new(Mutex::new(())),
             stream_source_edits: Arc::new(Mutex::new(())),
             cdc_sinks,
+            has_enabled_cdc_sinks: Arc::new(AtomicBool::new(initial_has_cdc_sinks)),
+            cdc_sink_seq: Arc::new(AtomicU64::new(initial_cdc_seq)),
+            cdc_outbox: Arc::new(Mutex::new(BTreeMap::new())),
+            cdc_worker_signal: Arc::new((Mutex::new(0), std::sync::Condvar::new())),
+            cdc_outbox_dropped_records: Arc::new(AtomicU64::new(0)),
+            cdc_sink_delivery_locks: Arc::new(Mutex::new(BTreeMap::new())),
+            cdc_sinks_dirty: Arc::new(AtomicBool::new(false)),
+            http_cdc_replay_cancel: Arc::new(AtomicBool::new(false)),
             external_access_policy,
             external_lake_catalog,
             migrations,
@@ -6058,13 +6542,14 @@ impl TrajectDb {
             multi_raft_replica_guard: Arc::new(AtomicBool::new(false)),
             multi_raft_apply_halted: Arc::new(AtomicBool::new(false)),
             raft_checkpoint: Arc::new(raft_checkpoint),
-            reader_manifest_epoch: Arc::new(AtomicU64::new(initial_manifest_epoch)),
-            reader_manifest_created_ns: Arc::new(AtomicU64::new(initial_manifest_created_ns)),
-            reader_refresh_errors_total: Arc::new(AtomicU64::new(0)),
+            reader_manifest_epoch,
+            full_refresh_manifest_epoch,
+            reader_manifest_created_ns,
+            reader_refresh_errors_total,
             vector_index_fallback_total: Arc::new(AtomicU64::new(0)),
             last_mounted_eval_keys: Arc::new(Mutex::new(initial_mounted_eval_keys)),
             cli_reconciled_roles: Arc::new(Mutex::new(None)),
-            manifest_refresh_lock: Arc::new(Mutex::new(())),
+            manifest_refresh_lock,
             // A read-only store, or one whose root is removed when it closes, keeps no fence.
             route_fence: Arc::new(crate::server::route_fence::RouteFence::new(
                 (!read_only
@@ -6084,6 +6569,7 @@ impl TrajectDb {
             iceberg_worker_wakeup: iceberg_worker_wakeup.clone(),
             _iceberg_refresh_worker: None,
             auto_tenant_compactor,
+            _primary_manifest_tailer: primary_manifest_tailer,
             _bg_flush_drain: bg_flush_drain,
             _data_dir_lock: data_dir_lock,
             _ephemeral_dirs: Arc::new(EphemeralDirsGuard(ephemeral_dirs_to_clean)),
@@ -9658,6 +10144,24 @@ impl TrajectDb {
             .manifest_refresh_lock
             .lock()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        let _tde_guard = if !self.read_only {
+            Some(
+                self.tde_transition_lock
+                    .read()
+                    .map_err(|e| DbError::LockPoisoned(e.to_string()))?,
+            )
+        } else {
+            None
+        };
+        let _publish_guard = if !self.read_only {
+            Some(
+                self.s3_publish_lock
+                    .lock()
+                    .map_err(|e| DbError::LockPoisoned(e.to_string()))?,
+            )
+        } else {
+            None
+        };
         let (
             store,
             prefix,
@@ -9665,7 +10169,7 @@ impl TrajectDb {
             eval_dir,
             eval_flush_bytes,
             key_ring,
-            existing_remote,
+            mut existing_remote_keys,
             merkle_handle,
             has_remote_merkle,
         ) = {
@@ -9682,12 +10186,12 @@ impl TrajectDb {
             let eval_dir = self.storage_root.join("eval_lsm");
             let eval_flush_bytes = db.config.eval_lsm_flush_bytes;
             let key_ring = db.columnar.key_ring_clone();
-            let mut existing_remote: HashMap<String, Arc<ColumnarSegment>> = HashMap::new();
-            for seg in &db.columnar.segments {
-                if let Some(ref rk) = seg.remote_key {
-                    existing_remote.insert(rk.clone(), Arc::clone(seg));
-                }
-            }
+            let existing_remote_keys: HashSet<String> = db
+                .columnar
+                .segments
+                .iter()
+                .filter_map(|seg| seg.remote_key.clone())
+                .collect();
             let mh = db.merkle.read_handle();
             let has_rm = mh.has_remote_store();
             (
@@ -9697,270 +10201,252 @@ impl TrajectDb {
                 eval_dir,
                 eval_flush_bytes,
                 key_ring,
-                existing_remote,
+                existing_remote_keys,
                 mh,
                 has_rm,
             )
         };
 
         let res = (|| -> Result<bool> {
-            let current_epoch = self.reader_manifest_epoch.load(Ordering::Acquire);
-            let catalog = crate::storage::compactor::ManifestCatalog::new(store.clone(), &prefix)
-                .with_key_ring(key_ring.clone());
-            let previous = self.raft_checkpoint.get().filter(|_| self.read_only);
-            let latest = catalog.load_latest().inspect_err(|err| {
-                if matches!(err, DbError::Corruption(_)) && let Some(state) = previous {
-                    state.rejected.store(true, Ordering::Release);
+            for _attempt in 0..4 {
+                let current_epoch = self.full_refresh_manifest_epoch.load(Ordering::Acquire);
+                let catalog =
+                    crate::storage::compactor::ManifestCatalog::new(store.clone(), &prefix)
+                        .with_key_ring(key_ring.clone());
+                let previous = self.raft_checkpoint.get().filter(|_| self.read_only);
+                let latest = catalog.load_latest().inspect_err(|err| {
+                    if matches!(err, DbError::Corruption(_))
+                        && let Some(state) = previous
+                    {
+                        state.rejected.store(true, Ordering::Release);
+                    }
+                })?;
+                let Some(manifest) = latest else {
+                    return Ok(false);
+                };
+                if manifest.epoch <= current_epoch {
+                    return Ok(false);
                 }
-            })?;
-            let Some(manifest) = latest else {
-                return Ok(false);
-            };
-            if manifest.epoch <= current_epoch {
-                return Ok(false);
-            }
 
-            if let Some(state) = previous {
-                state.checkpoint().validate_successor(manifest.raft_checkpoint)
-                    .inspect_err(|_| state.rejected.store(true, Ordering::Release))?;
-            }
-
-            // Phase 1 (ZERO DB write lock held!):
-            // 1a. Prewarm MerkleDagStore pack directory via single-flight `RemotePackRefreshGate`.
-            if has_remote_merkle {
-                merkle_handle.spawn_remote_pack_dir_prewarm();
-            }
-
-            // 1b. Fetch 2-level `CatalogV3` root off-lock (if published).
-            let new_catalog_v3 = if let Some(ref cat_root_key) = manifest.catalog_v3_root_key {
-                Some(Arc::new(crate::storage::catalog_v3::CatalogV3::open(
-                    store.clone(),
-                    cat_root_key,
-                    key_ring.clone(),
-                    crate::storage::catalog_v3::DEFAULT_MAX_CACHED_LEAVES,
-                )?))
-            } else {
-                None
-            };
-
-            // 1c. Diff manifest segments against already-mounted remote segments and open ONLY
-            //     newly added `.tseg` footers / `.tidx` handles in parallel via `ScopedWorkerPool`.
-            let all_manifest_segs = manifest.all_segments(store.as_ref())?;
-            let mut mounted_remote: Vec<Option<Arc<ColumnarSegment>>> =
-                vec![None; all_manifest_segs.len()];
-            let mut to_fetch: Vec<(usize, &crate::storage::compactor::ManifestSegmentEntry)> =
-                Vec::new();
-            for (i, entry) in all_manifest_segs.iter().enumerate() {
-                if let Some(reuse) = existing_remote.get(&entry.object_key) {
-                    mounted_remote[i] = Some(Arc::clone(reuse));
-                } else {
-                    to_fetch.push((i, entry));
+                if let Some(state) = previous {
+                    state
+                        .checkpoint()
+                        .validate_successor(manifest.raft_checkpoint)
+                        .inspect_err(|_| state.rejected.store(true, Ordering::Release))?;
                 }
-            }
-            if !to_fetch.is_empty() {
-                let workers = to_fetch.len().clamp(1, 16);
-                let opened: Vec<Result<(usize, Arc<ColumnarSegment>)>> =
-                    crate::query::morsel::run_scoped_map(workers, to_fetch.len(), |wi| {
-                        let (idx, entry) = to_fetch[wi];
-                        let seg = ColumnarSegment::open_remote_with_keyring(
-                            seg_dir.join(&entry.filename),
-                            entry.object_key.clone(),
-                            entry.file_size_bytes,
-                            store.clone(),
-                            key_ring.clone(),
-                        )?;
-                        Ok((idx, Arc::new(seg)))
-                    });
-                for item in opened {
-                    let (idx, seg) = item?;
-                    mounted_remote[idx] = Some(seg);
-                }
-            }
-            let new_remote_segs: Vec<Arc<ColumnarSegment>> =
-                mounted_remote.into_iter().flatten().collect();
 
-            // 1d. Detect Eval LSM `.tsst` changes and prepare/validate ALL remote Eval SST handles
-            //     completely off-lock BEFORE acquiring `self.inner.write()` so Phase 2 commits
-            //     atomically with zero split-brain or stale `query_cache`!
-            let new_eval_keys: HashSet<String> = manifest
-                .eval_ssts
-                .iter()
-                .map(|e| e.object_key.clone())
-                .collect();
-            let prev_eval_keys = self
-                .last_mounted_eval_keys
-                .lock()
-                .map_err(|e| DbError::LockPoisoned(e.to_string()))?
-                .clone();
-            let eval_ssts_changed = prev_eval_keys != new_eval_keys;
-            let mut staged_ro_eval_lsm: Option<EvalLsmStore> = None;
-            if eval_ssts_changed {
-                let new_evals: Vec<&crate::storage::compactor::ManifestEvalSstEntry> = manifest
+                // Phase 1 (ZERO DB write lock held!):
+                // 1a. Prewarm MerkleDagStore pack directory via single-flight `RemotePackRefreshGate`.
+                if has_remote_merkle {
+                    merkle_handle.spawn_remote_pack_dir_prewarm();
+                }
+
+                // 1b-1c. Fetch 2-level `CatalogV3` root and open newly added `.tseg` footers /
+                //        `.tidx` handles off-lock in parallel via `ScopedWorkerPool`.
+                let (new_catalog_v3, swap_plan) = open_manifest_remote_segments_and_catalog(
+                    &store,
+                    &manifest,
+                    &seg_dir,
+                    &key_ring,
+                    &existing_remote_keys,
+                )?;
+
+                // 1d. Detect Eval LSM `.tsst` changes and prepare/validate ALL remote Eval SST
+                //     handles completely off-lock BEFORE acquiring `self.inner.write()` so Phase 2
+                //     commits atomically with zero split-brain or stale `query_cache`!
+                let new_eval_keys: HashSet<String> = manifest
                     .eval_ssts
                     .iter()
-                    .filter(|e| !prev_eval_keys.contains(&e.object_key) && e.file_size_bytes > 0)
+                    .map(|e| e.object_key.clone())
                     .collect();
-                if !new_evals.is_empty() {
-                    let ew = new_evals.len().clamp(1, 8);
-                    let _ = crate::query::morsel::run_scoped_map(ew, new_evals.len(), |i| {
-                        let e = new_evals[i];
-                        let tail = e.file_size_bytes.min(64 * 1024);
-                        let start = e.file_size_bytes.saturating_sub(tail);
-                        let _ = store.get_range(&e.object_key, start, e.file_size_bytes - 1);
+                let prev_eval_keys = self
+                    .last_mounted_eval_keys
+                    .lock()
+                    .map_err(|e| DbError::LockPoisoned(e.to_string()))?
+                    .clone();
+                let eval_ssts_changed = prev_eval_keys != new_eval_keys;
+                let mut staged_ro_eval_lsm: Option<EvalLsmStore> = None;
+                if eval_ssts_changed {
+                    let new_evals: Vec<&crate::storage::compactor::ManifestEvalSstEntry> = manifest
+                        .eval_ssts
+                        .iter()
+                        .filter(|e| {
+                            !prev_eval_keys.contains(&e.object_key) && e.file_size_bytes > 0
+                        })
+                        .collect();
+                    if !new_evals.is_empty() {
+                        let ew = new_evals.len().clamp(1, 8);
+                        let _ = crate::query::morsel::run_scoped_map(ew, new_evals.len(), |i| {
+                            let e = new_evals[i];
+                            let tail = e.file_size_bytes.min(64 * 1024);
+                            let start = e.file_size_bytes.saturating_sub(tail);
+                            let _ = store.get_range(&e.object_key, start, e.file_size_bytes - 1);
+                        });
+                    }
+                    if self.read_only {
+                        let mut staged = EvalLsmStore::open_with_keyring(
+                            &eval_dir,
+                            eval_flush_bytes,
+                            key_ring.clone(),
+                        )?;
+                        staged.mount_remote_ssts(&manifest.eval_ssts, store.clone())?;
+                        staged_ro_eval_lsm = Some(staged);
+                    } else {
+                        // Pre-validate every remote `.tsst` footer, CRC, and KMS decryption off-lock!
+                        let validate_dir = std::env::temp_dir().join(format!(
+                            "tdb_eval_stage_{}_{}",
+                            self.instance_id,
+                            now_unix_nanos()
+                        ));
+                        let mut validator = EvalLsmStore::open_with_keyring(
+                            &validate_dir,
+                            eval_flush_bytes,
+                            key_ring.clone(),
+                        )?;
+                        let vres = validator.mount_remote_ssts(&manifest.eval_ssts, store.clone());
+                        let _ = fs::remove_dir_all(&validate_dir);
+                        vres?;
+                    }
+                }
+
+                // 1e. Refresh remote `.ctseg` custom tables off-lock AFTER all span/catalog/eval
+                //     artifacts have been validated!
+                // Phase 1 (off-lock!): prepare remote `.ctseg` custom-table refresh without holding
+                // `custom_tables.tables.write()` or `self.inner.write()`; installed infallibly in Phase 2!
+                let clean_prefix = prefix.trim_matches('/');
+                let latest_ct_key = if clean_prefix.is_empty() {
+                    "custom_tables/_latest".to_string()
+                } else {
+                    format!("{clean_prefix}/custom_tables/_latest")
+                };
+                let should_refresh_ct = manifest.custom_tables_manifest_key.is_some()
+                    || self.custom_tables.mounted_epoch() > 0
+                    || (self.read_only && store.exists(&latest_ct_key).unwrap_or(false));
+                let staged_custom_tables = if should_refresh_ct {
+                    self.custom_tables.prepare_remote_refresh(
+                        &store,
+                        &prefix,
+                        manifest.custom_tables_manifest_key.as_deref(),
+                    )?
+                } else {
+                    None
+                };
+
+                // Phase 2 (microsecond write lock!): atomically install refreshed state & invalidate cache!
+                let mut db = self
+                    .inner
+                    .write()
+                    .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                if manifest.epoch <= self.full_refresh_manifest_epoch.load(Ordering::Acquire) {
+                    return Ok(false);
+                }
+                if !db
+                    .columnar
+                    .can_swap_remote_segments(&swap_plan, &existing_remote_keys)
+                {
+                    existing_remote_keys = db
+                        .columnar
+                        .segments
+                        .iter()
+                        .filter_map(|seg| seg.remote_key.clone())
+                        .collect();
+                    drop(db);
+                    continue;
+                }
+                // For writable nodes where `eval_lsm` may have local memtable/SSTs, execute
+                // `mount_remote_ssts` FIRST before mutating any other field so any error aborts cleanly
+                // with zero split-brain; for read-only replicas `staged_ro_eval_lsm` swaps infallibly!
+                if eval_ssts_changed && staged_ro_eval_lsm.is_none() {
+                    db.eval_lsm
+                        .mount_remote_ssts(&manifest.eval_ssts, store.clone())?;
+                }
+
+                // The new role catalog and CLI overlay must agree before either
+                // is installed. Publish the combined cache only once below.
+                if let Some(staged) = staged_ro_eval_lsm {
+                    let cli = self.plan_reader_roles(&db, &staged);
+                    let latch_exists = self.storage_root.join("cli_auth_latched").exists();
+                    db.eval_lsm = staged;
+                    match cli {
+                        Ok(Some((plan, has_configured))) => {
+                            plan.install_reader(&mut db, latch_exists, has_configured)
+                        }
+                        Ok(None) => {}
+                        Err(error) => self.revoke_reader_cli_roles(&mut db, &error),
+                    }
+                } else if eval_ssts_changed && self.read_only {
+                    let cli = self.plan_reader_roles(&db, &db.eval_lsm);
+                    let latch_exists = self.storage_root.join("cli_auth_latched").exists();
+                    match cli {
+                        Ok(Some((plan, has_configured))) => {
+                            plan.install_reader(&mut db, latch_exists, has_configured)
+                        }
+                        Ok(None) => {}
+                        Err(error) => self.revoke_reader_cli_roles(&mut db, &error),
+                    }
+                }
+                if let Some(staged_ct) = staged_custom_tables {
+                    let _ = self.custom_tables.commit_remote_refresh(staged_ct);
+                }
+                if !has_remote_merkle {
+                    db.merkle.attach_remote_store(store.clone(), &prefix);
+                    db.merkle.spawn_remote_pack_dir_prewarm();
+                }
+                let SwapRemoteSegmentsOutcome::Swapped { mounted_new } =
+                    db.columnar.swap_remote_segments(
+                        swap_plan,
+                        &existing_remote_keys,
+                        manifest.next_segment_id,
+                        manifest.flushed_lsn,
+                    )
+                else {
+                    unreachable!("can_swap_remote_segments verified under the same write lock");
+                };
+                if mounted_new
+                    && (db.memtable_has_lww_attrs()
+                        || !db.lww_tombstones.is_empty()
+                        || store_may_hold_lww_rows(&db.columnar))
+                {
+                    if self.read_only {
+                        db.lww_read_dedup_needed.store(true, Ordering::Release);
+                    } else {
+                        set_lww_dedup_needed_durable(&db);
+                    }
+                }
+                db.catalog_v3 = new_catalog_v3;
+                db.merkle.invalidate_visibility();
+                if eval_ssts_changed {
+                    if let Ok(mut guard) = self.last_mounted_eval_keys.lock() {
+                        *guard = new_eval_keys;
+                    }
+                    self.rebuild_auth_cache_locked(&db);
+                }
+                if self.read_only && let Some(cp) = manifest.raft_checkpoint {
+                    let state = self.raft_checkpoint.get_or_init(|| {
+                        RaftCheckpointState::with_captured(
+                            cp.shard_id,
+                            cp.applied_index,
+                            cp.captured_ns,
+                        )
                     });
+                    state.applied_index.store(cp.applied_index, Ordering::Release);
+                    state.captured_ns.store(cp.captured_ns, Ordering::Release);
+                    // Re-enable only after a valid, non-regressing replacement has been installed.
+                    state.rejected.store(false, Ordering::Release);
                 }
-                if self.read_only {
-                    let mut staged = EvalLsmStore::open_with_keyring(
-                        &eval_dir,
-                        eval_flush_bytes,
-                        key_ring.clone(),
-                    )?;
-                    staged.mount_remote_ssts(&manifest.eval_ssts, store.clone())?;
-                    staged_ro_eval_lsm = Some(staged);
-                } else {
-                    // Pre-validate every remote `.tsst` footer, CRC, and KMS decryption off-lock!
-                    let validate_dir = std::env::temp_dir().join(format!(
-                        "tdb_eval_stage_{}_{}",
-                        self.instance_id,
-                        now_unix_nanos()
-                    ));
-                    let mut validator = EvalLsmStore::open_with_keyring(
-                        &validate_dir,
-                        eval_flush_bytes,
-                        key_ring.clone(),
-                    )?;
-                    let vres = validator.mount_remote_ssts(&manifest.eval_ssts, store.clone());
-                    let _ = fs::remove_dir_all(&validate_dir);
-                    vres?;
+                self.reader_manifest_epoch
+                    .fetch_max(manifest.epoch, Ordering::AcqRel);
+                self.full_refresh_manifest_epoch
+                    .fetch_max(manifest.epoch, Ordering::AcqRel);
+                self.reader_manifest_created_ns
+                    .store(manifest.created_ns, Ordering::Release);
+                db.data_generation.fetch_add(1, Ordering::Relaxed);
+                if let Ok(mut qc) = db.query_cache.lock() {
+                    qc.clear();
                 }
+                return Ok(true);
             }
-
-            // 1e. Refresh remote `.ctseg` custom tables off-lock AFTER all span/catalog/eval
-            //     artifacts have been validated!
-            // Phase 1 (off-lock!): prepare remote `.ctseg` custom-table refresh without holding
-            // `custom_tables.tables.write()` or `self.inner.write()`; installed infallibly in Phase 2!
-            let clean_prefix = prefix.trim_matches('/');
-            let latest_ct_key = if clean_prefix.is_empty() {
-                "custom_tables/_latest".to_string()
-            } else {
-                format!("{clean_prefix}/custom_tables/_latest")
-            };
-            let should_refresh_ct = manifest.custom_tables_manifest_key.is_some()
-                || self.custom_tables.mounted_epoch() > 0
-                || (self.read_only && store.exists(&latest_ct_key).unwrap_or(false));
-            let staged_custom_tables = if should_refresh_ct {
-                self.custom_tables.prepare_remote_refresh(
-                    &store,
-                    &prefix,
-                    manifest.custom_tables_manifest_key.as_deref(),
-                )?
-            } else {
-                None
-            };
-
-            // Phase 2 (microsecond write lock!): atomically install refreshed state & invalidate cache!
-            let mut db = self
-                .inner
-                .write()
-                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-            if manifest.epoch <= self.reader_manifest_epoch.load(Ordering::Acquire) {
-                return Ok(false);
-            }
-            // For writable nodes where `eval_lsm` may have local memtable/SSTs, execute
-            // `mount_remote_ssts` FIRST before mutating any other field so any error aborts cleanly
-            // with zero split-brain; for read-only replicas `staged_ro_eval_lsm` swaps infallibly!
-            if eval_ssts_changed && staged_ro_eval_lsm.is_none() {
-                db.eval_lsm
-                    .mount_remote_ssts(&manifest.eval_ssts, store.clone())?;
-            }
-
-            // The new role catalog and CLI overlay must agree before either
-            // is installed. Publish the combined cache only once below.
-            if let Some(staged) = staged_ro_eval_lsm {
-                let cli = self.plan_reader_roles(&db, &staged);
-                let latch_exists = self.storage_root.join("cli_auth_latched").exists();
-                db.eval_lsm = staged;
-                match cli {
-                    Ok(Some((plan, has_configured))) => {
-                        plan.install_reader(&mut db, latch_exists, has_configured)
-                    }
-                    Ok(None) => {}
-                    Err(error) => self.revoke_reader_cli_roles(&mut db, &error),
-                }
-            } else if eval_ssts_changed && self.read_only {
-                let cli = self.plan_reader_roles(&db, &db.eval_lsm);
-                let latch_exists = self.storage_root.join("cli_auth_latched").exists();
-                match cli {
-                    Ok(Some((plan, has_configured))) => {
-                        plan.install_reader(&mut db, latch_exists, has_configured)
-                    }
-                    Ok(None) => {}
-                    Err(error) => self.revoke_reader_cli_roles(&mut db, &error),
-                }
-            }
-            if let Some(staged_ct) = staged_custom_tables {
-                let _ = self.custom_tables.commit_remote_refresh(staged_ct);
-            }
-            if !has_remote_merkle {
-                db.merkle.attach_remote_store(store.clone(), &prefix);
-                db.merkle.spawn_remote_pack_dir_prewarm();
-            }
-            let before_ids: HashSet<(u64, PathBuf)> = db
-                .columnar
-                .segments
-                .iter()
-                .map(|s| (s.zonemap.segment_id, s.path.clone()))
-                .collect();
-            let local_hot: Vec<Arc<ColumnarSegment>> = db
-                .columnar
-                .segments
-                .iter()
-                .filter(|s| s.remote_key.is_none())
-                .cloned()
-                .collect();
-            let mut combined = new_remote_segs;
-            combined.extend(local_hot);
-            let mounted_new = combined
-                .iter()
-                .any(|s| !before_ids.contains(&(s.zonemap.segment_id, s.path.clone())));
-            db.columnar.segments = combined;
-            if mounted_new
-                && (db.memtable_has_lww_attrs()
-                    || !db.lww_tombstones.is_empty()
-                    || store_may_hold_lww_rows(&db.columnar))
-            {
-                if self.read_only {
-                    db.lww_read_dedup_needed.store(true, Ordering::Release);
-                } else {
-                    set_lww_dedup_needed_durable(&db);
-                }
-            }
-            db.catalog_v3 = new_catalog_v3;
-            db.merkle.invalidate_visibility();
-            if eval_ssts_changed {
-                if let Ok(mut guard) = self.last_mounted_eval_keys.lock() {
-                    *guard = new_eval_keys;
-                }
-                self.rebuild_auth_cache_locked(&db);
-            }
-            if self.read_only && let Some(cp) = manifest.raft_checkpoint {
-                let state = self.raft_checkpoint.get_or_init(|| {
-                    RaftCheckpointState::with_captured(cp.shard_id, cp.applied_index, cp.captured_ns)
-                });
-                state.applied_index.store(cp.applied_index, Ordering::Release);
-                state.captured_ns.store(cp.captured_ns, Ordering::Release);
-                // Re-enable only after a valid, non-regressing replacement has been installed.
-                state.rejected.store(false, Ordering::Release);
-            }
-            self.reader_manifest_epoch
-                .store(manifest.epoch, Ordering::Release);
-            self.reader_manifest_created_ns
-                .store(manifest.created_ns, Ordering::Release);
-            db.data_generation.fetch_add(1, Ordering::Relaxed);
-            if let Ok(mut qc) = db.query_cache.lock() {
-                qc.clear();
-            }
-            Ok(true)
+            Ok(false)
         })();
 
         if let Err(ref e) = res {
@@ -10256,29 +10742,69 @@ impl TrajectDb {
         hydrate_divergence: bool,
         active_role: Option<&str>,
     ) -> Result<crate::query::merkle_diff::MerkleBranchDiff> {
+        self.diff_trajectories_merkle_with_ctx(trace_a, trace_b, hydrate_divergence, active_role, None)
+    }
+
+    /// Trace-indexed O(common_prefix) Merkle-DAG counterfactual branch diff between two traces
+    /// with strict RBAC/RLS enforcement and cooperative query budget/deadline checks.
+    pub(crate) fn diff_trajectories_merkle_with_ctx(
+        &self,
+        trace_a: &str,
+        trace_b: &str,
+        hydrate_divergence: bool,
+        active_role: Option<&str>,
+        qctx: Option<&QueryExecutionContext>,
+    ) -> Result<crate::query::merkle_diff::MerkleBranchDiff> {
         let tid_a = TraceId::parse_flexible(trace_a)
             .map_err(|e| DbError::InvalidArgument(format!("invalid trace_a '{trace_a}': {e}")))?;
         let tid_b = TraceId::parse_flexible(trace_b)
             .map_err(|e| DbError::InvalidArgument(format!("invalid trace_b '{trace_b}': {e}")))?;
         let (span_pols, mut merkle_handle) = self.resolve_span_rbac_and_rls(active_role)?;
-        let scan_filter = SpanScanFilter {
-            rls_policies: if span_pols.is_empty() {
-                None
-            } else {
-                Some(span_pols.as_slice())
-            },
-            ..Default::default()
+        let default_limits = {
+            let db = self
+                .inner
+                .read()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            (db.config.max_query_ms, db.config.max_query_memory_bytes)
         };
-        let all_spans = self.scan_spans_bounded(&scan_filter)?;
-        let mut spans_a: Vec<Span> = all_spans
-            .iter()
-            .filter(|s| s.trace_id == tid_a)
-            .cloned()
-            .collect();
-        let mut spans_b: Vec<Span> = all_spans
-            .into_iter()
-            .filter(|s| s.trace_id == tid_b)
-            .collect();
+        let owned_ctx;
+        let effective_qctx = match qctx {
+            Some(ctx) => ctx,
+            None => {
+                owned_ctx = QueryExecutionContext::new(default_limits.0, default_limits.1, None);
+                &owned_ctx
+            }
+        };
+        effective_qctx.check()?;
+
+        // Fetch ONLY the two target traces via trace-indexed / Bloom-pruned lookups
+        // instead of scanning every span in the store.
+        let mut spans_a = self.get_trace_spans(&tid_a)?;
+        effective_qctx.check()?;
+        let mut spans_b = if tid_b == tid_a {
+            spans_a.clone()
+        } else {
+            self.get_trace_spans(&tid_b)?
+        };
+        effective_qctx.check()?;
+
+        if !span_pols.is_empty() {
+            spans_a.retain(|sp| span_matches_rls_policies(sp, &span_pols));
+            spans_b.retain(|sp| span_matches_rls_policies(sp, &span_pols));
+        }
+
+        // Enforce query memory budget on the loaded trace spans.
+        let mut scratch = crate::query::executor::QueryScratch::new(effective_qctx);
+        for sp in spans_a.iter().chain(spans_b.iter()) {
+            effective_qctx.check()?;
+            let bytes = if self.is_stateless_s3() {
+                crate::storage::stateless_ingest::span_memory_bytes(sp).saturating_add(160)
+            } else {
+                512usize.saturating_add(sp.output_text.len())
+            };
+            scratch.reserve(bytes)?;
+        }
+
         if self.is_stateless_s3() {
             merkle_handle.index_inline_prompts(spans_a.iter_mut().chain(&mut spans_b), hydrate_divergence);
         }
@@ -10315,7 +10841,9 @@ impl TrajectDb {
                 .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
             inner.eval_lsm.all_scores()?
         };
+        let project_filter = project_id.filter(|p| !p.is_empty());
         let scan_filter = SpanScanFilter {
+            project_id: project_filter,
             rls_policies: if span_pols.is_empty() {
                 None
             } else {
@@ -10324,16 +10852,6 @@ impl TrajectDb {
             ..Default::default()
         };
         let mut spans = self.scan_spans_bounded(&scan_filter)?;
-        if let Some(pid) = project_id
-            && !pid.is_empty()
-        {
-            spans.retain(|s| {
-                s.attributes
-                    .get("project_id")
-                    .and_then(|v| v.as_str())
-                    .is_some_and(|p| p == pid)
-            });
-        }
         if self.is_stateless_s3() {
             merkle_handle.index_inline_prompts(&mut spans, hydrate_top_k > 0);
         }
@@ -10366,7 +10884,9 @@ impl TrajectDb {
         qctx: Option<&QueryExecutionContext>,
     ) -> Result<crate::query::kv_telemetry::KvCacheTelemetryReport> {
         let (span_pols, mut merkle_handle) = self.resolve_span_rbac_and_rls(active_role)?;
+        let project_filter = project_id.filter(|p| !p.is_empty());
         let scan_filter = SpanScanFilter {
+            project_id: project_filter,
             rls_policies: if span_pols.is_empty() {
                 None
             } else {
@@ -10376,16 +10896,6 @@ impl TrajectDb {
             ..Default::default()
         };
         let mut spans = self.scan_spans_bounded(&scan_filter)?;
-        if let Some(pid) = project_id
-            && !pid.is_empty()
-        {
-            spans.retain(|s| {
-                s.attributes
-                    .get("project_id")
-                    .and_then(|v| v.as_str())
-                    .is_some_and(|p| p == pid)
-            });
-        }
         if self.is_stateless_s3() {
             merkle_handle.index_inline_prompts(&mut spans, cfg.hydrate_cliff_samples);
         }
@@ -10412,7 +10922,9 @@ impl TrajectDb {
         qctx: Option<&QueryExecutionContext>,
     ) -> Result<crate::query::kv_telemetry::AgentLoopReport> {
         let (span_pols, _merkle_handle) = self.resolve_span_rbac_and_rls(active_role)?;
+        let project_filter = project_id.filter(|p| !p.is_empty());
         let scan_filter = SpanScanFilter {
+            project_id: project_filter,
             rls_policies: if span_pols.is_empty() {
                 None
             } else {
@@ -10421,17 +10933,7 @@ impl TrajectDb {
             qctx,
             ..Default::default()
         };
-        let mut spans = self.scan_spans_bounded(&scan_filter)?;
-        if let Some(pid) = project_id
-            && !pid.is_empty()
-        {
-            spans.retain(|s| {
-                s.attributes
-                    .get("project_id")
-                    .and_then(|v| v.as_str())
-                    .is_some_and(|p| p == pid)
-            });
-        }
+        let spans = self.scan_spans_bounded(&scan_filter)?;
         Ok(crate::query::kv_telemetry::detect_agent_loops(&spans, cfg))
     }
 
@@ -10610,6 +11112,11 @@ impl TrajectDb {
         let skip_ft = self.indexer.fulltext_full.load(Ordering::Relaxed);
         let skip_vec_sketch = self.indexer.vector_full.load(Ordering::Relaxed);
         let now_ns_batch = now_unix_nanos();
+        // Capture replicated apply level on the caller thread before any `std::thread::scope`
+        // worker fan-out, because `CURRENT_APPLY_LEVEL` is thread-local.
+        let use_v1_pricing = crate::cluster::apply_level::replicated_apply_below(
+            crate::cluster::apply_level::LEVEL_PER_MODEL_PRICING,
+        );
 
         const MAX_BATCH_JSON_PATHS: usize = 16_384;
         const MAX_SPAN_JSON_PATHS: usize = 32;
@@ -10634,7 +11141,7 @@ impl TrajectDb {
                 pii_cnt += redact_span_pii(&mut sp);
             }
 
-            source.estimate_missing_cost(flags, &mut sp);
+            source.estimate_missing_cost_with_mode(flags, &mut sp, use_v1_pricing);
 
             let mut wi: Option<IndexWorkItem> = None;
             if !is_stateless {
@@ -10970,6 +11477,9 @@ impl TrajectDb {
                     let _ = self.streaming_alerts.evaluate_event(&ev);
                 }
             }
+            if self.cdc_outbox_enabled() {
+                self.enqueue_cdc_spans(&prepared_spans);
+            }
             self.record_span_training_hints(&prepared_spans);
             // Once the published bundle lists the segments its rollup snapshot holds, rollup
             // totals are no longer saved or published per batch: a replacement pod restores
@@ -11009,25 +11519,25 @@ impl TrajectDb {
             {
                 eprintln!("[trajectdb] post-commit stateless catalog sync error (spans already accepted): {e}");
             }
-            // The WAN stream applies peer records through the engine while it holds its state
-            // lock, so its state lock is never taken while an engine lock or gate is held.
-            // A checkpoint excludes span writers, and a late-fed batch takes the rollup guard
-            // to save, so both also run after this batch's guards drop. The rollup guard was
-            // released above.
+            // Stage the committed batch before releasing the shared flush gate so any subsequent
+            // erasure that acquires the exclusive gate orders strictly after this batch in the
+            // WAN outbound stream. The stream state lock itself is taken only after engine locks
+            // drop. Only `Append` flushes here; `Versioned` callers hold `dedup_import_lock` and
+            // flush once that lock is released.
+            let stage_wan = matches!(
+                source,
+                SpanWriteSource::Append | SpanWriteSource::Versioned
+            ) && self.wan_feed_enabled();
+            if stage_wan {
+                self.stage_wan_lww_feed(prepared_spans);
+            }
             drop(flush_read);
             drop(cut);
             // A stateless node has no local WAL to rebuild a lost WAN tail from, so the
             // already-redacted spans are queued (and synced to a durable outbound log) before
             // the ingest is acknowledged.
-            if !already_lww_reconciled
-                && self.wan_feed_enabled()
-                && let Some(mesh) = self.attached_wan_mesh()
-                && let Err(e) = mesh.enqueue_local_spans(&prepared_spans)
-            {
-                eprintln!(
-                    "[trajectdb] WAN replication enqueue error (stateless S3 spans already accepted; {} span(s) in this batch may not reach peers): {e}",
-                    prepared_spans.len()
-                );
+            if stage_wan && !already_lww_reconciled {
+                self.flush_wan_feed();
             }
             let publish_snapshot = if checkpoint_due {
                 !self.publish_stateless_rollup_checkpoint() && !covered
@@ -11043,7 +11553,11 @@ impl TrajectDb {
         // Capture a copy for outbound WAN replication AFTER Phase 1 preparation (ID/timestamp
         // assignment and PII redaction) so raw unredacted PII is never replicated over WAN. The
         // same gate as the stateless branch: never queued during replicated or Multi-Raft apply.
-        let wan_outbound_spans = if !already_lww_reconciled && self.wan_feed_enabled() {
+        let wan_outbound_spans = if matches!(
+            source,
+            SpanWriteSource::Append | SpanWriteSource::Versioned
+        ) && self.wan_feed_enabled()
+        {
             Some(prepared_spans.clone())
         } else {
             None
@@ -11068,6 +11582,15 @@ impl TrajectDb {
                     .map(|sp| StreamingEvent::from_span(span_tenant_id(sp).as_ref(), sp))
                     .collect(),
             )
+        } else {
+            None
+        };
+
+        // Fast-path (~1 ns atomic check when no outbound CDC sinks are enabled or on Multi-Raft
+        // replicas): capture redacted spans BEFORE Merkle offload clears inline text payloads,
+        // then enqueue post-commit!
+        let cdc_sink_spans: Option<Vec<Span>> = if self.cdc_outbox_enabled() {
+            Some(prepared_spans.clone())
         } else {
             None
         };
@@ -11471,6 +11994,21 @@ impl TrajectDb {
             let _ = self.streaming_alerts.evaluate_batch(events);
         }
 
+        // Stage committed spans before releasing the shared flush barrier so concurrent
+        // erasures (which take the exclusive flush barrier) order strictly after this batch.
+        // Only `Append` flushes here; `Versioned` callers still hold `dedup_import_lock` and
+        // flush once that lock is released.
+        let flush_wan = if let Some(wan_spans) = wan_outbound_spans {
+            self.stage_wan_lww_feed(wan_spans);
+            !already_lww_reconciled
+        } else {
+            false
+        };
+
+        if let Some(ref spans) = cdc_sink_spans {
+            self.enqueue_cdc_spans(spans);
+        }
+
         // Release shared flush barrier BEFORE checking flush thresholds!
         drop(flush_read_guard);
 
@@ -11487,15 +12025,9 @@ impl TrajectDb {
         }
 
         // The local write is already committed, so a WAN queueing failure must not fail the
-        // ingest; report it instead of dropping it silently (`TRA-85`).
-        if let Some(wan_spans) = wan_outbound_spans
-            && let Some(mesh) = self.attached_wan_mesh()
-            && let Err(e) = mesh.enqueue_local_spans(&wan_spans)
-        {
-            eprintln!(
-                "[trajectdb] WAN replication enqueue error (local spans already accepted={accepted}; {} span(s) in this batch may not reach peers): {e}",
-                wan_spans.len()
-            );
+        // ingest; report it instead of dropping it silently.
+        if flush_wan {
+            self.flush_wan_feed();
         }
 
         Ok(out)
@@ -16822,7 +17354,10 @@ impl TrajectDb {
         // Bloom. Check before anything is logged.
         verify_legacy_segment_crcs(&db.columnar.segments)?;
         let retry = self.mv_catalog.span_rebuild_pending();
-        let remote_removed = self.begin_user_erasure(&mut db, user_id)?;
+        let wan_feed_on = self.wan_feed_enabled();
+        let mut wan_targets: Vec<WanSpanDeleteTarget> = Vec::new();
+        let remote_removed =
+            self.begin_user_erasure(&mut db, user_id, wan_feed_on.then_some(&mut wan_targets))?;
         if score_bound == 0 {
             // Preserve deferred cold purge on read failure when no score links are needed.
             let purge_lsn = db.wal.append(WalRecordType::GdprPurgeUser, &wal_payload)?;
@@ -16837,9 +17372,19 @@ impl TrajectDb {
         for sp in &mem_spans {
             if target.matches(sp) {
                 ivf_excluded_ids.insert(pack_ivf_id(sp.trace_id, sp.span_id));
+                if wan_feed_on
+                    && let Some(t) = WanSpanDeleteTarget::from_span(sp)
+                {
+                    wan_targets.push(t);
+                }
             }
         }
-        let plan = plan_user_segment_deletes(&db.columnar, target, &mut ivf_excluded_ids)?;
+        let plan = plan_user_segment_deletes(
+            &db.columnar,
+            target,
+            &mut ivf_excluded_ids,
+            wan_feed_on.then_some(&mut wan_targets),
+        )?;
         let mut lsm_deleted = 0usize;
         // Raw score keys erased below, retracted from score MVs after the inner lock is
         // released (`TRA-310`).
@@ -16922,6 +17467,14 @@ impl TrajectDb {
         let rebuild_res = self.complete_span_erasure(&db, mem_removed + seg_removed, retry)
             .and(rebuild_res);
         self.clear_rebalance_export_snapshots();
+        if wan_feed_on {
+            self.stage_wan_erasure(
+                WanOutboundScrubFilter::User {
+                    user_id: user_id.to_string(),
+                },
+                wan_targets,
+            );
+        }
 
         let mut m = BTreeMap::new();
         m.insert("user_id".into(), JsonValue::String(user_id.into()));
@@ -16949,7 +17502,11 @@ impl TrajectDb {
             .map(|_| ());
         let rebuild_res = rebuild_res.and(mv_res);
         drop(_flush_write_guard);
+        drop(_mv_erasure);
         drop(_s3_pub);
+        if wan_feed_on {
+            self.flush_wan_feed();
+        }
         self.clear_rebalance_export_snapshots();
         let audit_outcome = if rebuild_res.is_ok() { "success" } else { "partial_index_error" };
         let _ = self.audit_logger.log_event(
@@ -17044,20 +17601,45 @@ impl TrajectDb {
             db.columnar.ensure_tape_purges_ready()?;
         }
         let retry = self.mv_catalog.span_rebuild_pending();
+        let wan_feed_on = self.wan_feed_enabled();
         if self.stateless_s3.is_some() {
+            let mut wan_targets: Vec<WanSpanDeleteTarget> = Vec::new();
             let removed = self.begin_span_erasure(&db, |span| {
                 if !rls_policies.is_empty() && !span_matches_rls_policies(span, rls_policies) {
                     return Ok(false);
                 }
-                let Some(wc) = where_clause else {
-                    return Ok(true);
+                let matched = match where_clause {
+                    None => true,
+                    Some(wc) => {
+                        restore_stateless_inline_payloads(span);
+                        crate::query::executor::eval_where_on_span_with_ctx_checked(
+                            wc, span, eval_ctx,
+                        )?
+                    }
                 };
-                restore_stateless_inline_payloads(span);
-                crate::query::executor::eval_where_on_span_with_ctx_checked(wc, span, eval_ctx)
+                if matched
+                    && wan_feed_on
+                    && let Some(t) = WanSpanDeleteTarget::from_span(span)
+                {
+                    wan_targets.push(t);
+                }
+                Ok(matched)
             })?;
             db.data_generation.fetch_add(1, Ordering::Relaxed);
             self.clear_rebalance_export_snapshots();
-            self.complete_span_erasure(&db, removed, retry)?;
+            if wan_feed_on && !wan_targets.is_empty() {
+                let keys = wan_targets.iter().map(|t| t.lww_key.clone()).collect();
+                self.stage_wan_erasure(WanOutboundScrubFilter::SpanKeys { keys }, wan_targets);
+            }
+            let erase_res = self.complete_span_erasure(&db, removed, retry);
+            drop(db);
+            drop(_flush_write_guard);
+            drop(_mv_erasure);
+            drop(_s3_pub);
+            if wan_feed_on {
+                self.flush_wan_feed();
+            }
+            erase_res?;
             return Ok(removed);
         }
         // TRA-80: a live erasure must not skip a legacy segment on an unverified zonemap or
@@ -17115,6 +17697,8 @@ impl TrajectDb {
         // Fast-path: simple `user_id = '...'` or `trace_id = '...'` without RLS skips full span decode!
         let mut ivf_excluded_ids: HashSet<[u8; 24]> = HashSet::new();
         let mut ivf_excluded_traces: HashSet<TraceId> = HashSet::new();
+        let mut wan_targets: Vec<WanSpanDeleteTarget> = Vec::new();
+        let mut wan_scrub_trace: Option<TraceId> = None;
         let removed = if rls_policies.is_empty()
             && let Some(wc) = where_clause
             && let Some(simple_uid) = extract_simple_col_eq_str(wc, "user_id")
@@ -17123,6 +17707,7 @@ impl TrajectDb {
                 &db.columnar,
                 SpanUserMatch::column(&simple_uid),
                 &mut ivf_excluded_ids,
+                wan_feed_on.then_some(&mut wan_targets),
             )?;
             log_span_delete(&mut db, &delete_user_selector(&simple_uid))?;
             record_ivf_exclusions_durable(
@@ -17147,6 +17732,10 @@ impl TrajectDb {
             let mut set = HashSet::new();
             set.insert(tid);
             ivf_excluded_traces.insert(tid);
+            wan_scrub_trace = Some(tid);
+            if wan_feed_on {
+                collect_wan_targets_for_traces(&db.columnar, &set, &mut wan_targets)?;
+            }
             let mut payload = [DELETE_TRACE; 17];
             payload[1..].copy_from_slice(&tid.0);
             log_span_delete(&mut db, &payload)?;
@@ -17210,6 +17799,15 @@ impl TrajectDb {
                                     }
                                 }
                             }
+                            if wan_feed_on {
+                                seg.visit_live_span_bytes(|_, row| {
+                                    let sp = Span::decode_bin(row)?;
+                                    if let Some(t) = WanSpanDeleteTarget::from_span(&sp) {
+                                        wan_targets.push(t);
+                                    }
+                                    Ok(())
+                                })?;
+                            }
                             if self.branches.is_segment_pinned(sid) {
                                 let live_row_ids = (0..n)
                                     .filter(|&i| !seg.is_row_deleted(i))
@@ -17227,6 +17825,12 @@ impl TrajectDb {
                         seg.visit_live_span_bytes(|idx, row| {
                             if delete_all {
                                 plan.ids.insert(*span_row_id(row)?);
+                                if wan_feed_on {
+                                    let sp = Span::decode_bin(row)?;
+                                    if let Some(t) = WanSpanDeleteTarget::from_span(&sp) {
+                                        wan_targets.push(t);
+                                    }
+                                }
                                 cold_removed += 1;
                                 return Ok(());
                             }
@@ -17261,6 +17865,11 @@ impl TrajectDb {
                                 }
                             }
                             plan.add_row(pack_ivf_id(sp.trace_id, sp.span_id), row);
+                            if wan_feed_on
+                                && let Some(t) = WanSpanDeleteTarget::from_span(&sp)
+                            {
+                                wan_targets.push(t);
+                            }
                             if cold {
                                 cold_removed += 1;
                             } else {
@@ -17336,8 +17945,25 @@ impl TrajectDb {
             );
             db.data_generation.fetch_add(1, Ordering::Relaxed);
         }
+        if wan_feed_on && (!wan_targets.is_empty() || wan_scrub_trace.is_some()) {
+            let scrub = match wan_scrub_trace {
+                Some(trace_id) => WanOutboundScrubFilter::Trace { trace_id },
+                None => WanOutboundScrubFilter::SpanKeys {
+                    keys: wan_targets.iter().map(|t| t.lww_key.clone()).collect(),
+                },
+            };
+            self.stage_wan_erasure(scrub, wan_targets);
+        }
         self.clear_rebalance_export_snapshots();
-        self.complete_span_erasure(&db, removed, retry)?;
+        let erase_res = self.complete_span_erasure(&db, removed, retry);
+        drop(db);
+        drop(_flush_write_guard);
+        drop(_mv_erasure);
+        drop(_s3_pub);
+        if wan_feed_on {
+            self.flush_wan_feed();
+        }
+        erase_res?;
         rebuild_res?;
         Ok(removed)
     }
@@ -17608,7 +18234,18 @@ impl TrajectDb {
             && keys.iter().any(|(key, _)| key.starts_with(crate::storage::eval_lsm::SCORE_NS_PREFIX));
         let wal_payload = encode_gdpr_wal_payload(ver, &hex, &keys)?;
         let retry = self.mv_catalog.span_rebuild_pending();
-        let remote_removed = self.begin_span_erasure(&db, |sp| Ok(sp.trace_id == *trace_id))?;
+        let wan_feed_on = snapshot_keys.is_none() && self.wan_feed_enabled();
+        let mut wan_targets: Vec<WanSpanDeleteTarget> = Vec::new();
+        let remote_removed = self.begin_span_erasure(&db, |sp| {
+            let matched = sp.trace_id == *trace_id;
+            if matched
+                && wan_feed_on
+                && let Some(t) = WanSpanDeleteTarget::from_span(sp)
+            {
+                wan_targets.push(t);
+            }
+            Ok(matched)
+        })?;
         let purge_lsn = db.wal.append(WalRecordType::GdprPurgeTrace, &wal_payload)?;
         // A torn ledger append is cut on reopen only while retained WAL holds its record.
         db.wal.sync_pending()?;
@@ -17616,6 +18253,14 @@ impl TrajectDb {
 
         let mut tset = HashSet::new();
         tset.insert(*trace_id);
+        if wan_feed_on {
+            for sp in db.span_memtable.spans_for_trace(trace_id) {
+                if let Some(t) = WanSpanDeleteTarget::from_span(&sp) {
+                    wan_targets.push(t);
+                }
+            }
+            collect_wan_targets_for_traces(&db.columnar, &tset, &mut wan_targets)?;
+        }
         record_ivf_exclusions_durable(
             &db.config.data_dir,
             &HashSet::new(),
@@ -17655,6 +18300,14 @@ impl TrajectDb {
         );
         db.data_generation.fetch_add(1, Ordering::Relaxed);
         self.clear_rebalance_export_snapshots();
+        if wan_feed_on {
+            self.stage_wan_erasure(
+                WanOutboundScrubFilter::Trace {
+                    trace_id: *trace_id,
+                },
+                wan_targets,
+            );
+        }
         let seg_removed = seg_removed + remote_removed;
         let erase_res = self.complete_span_erasure(&db, mem_removed + seg_removed, retry);
         drop(db);
@@ -17669,10 +18322,19 @@ impl TrajectDb {
                 .on_score_deletes(&purged_score_deletes)
                 .map(|_| ())
         };
-        erase_res?;
-        if scores_changed {
-            self.sync_stateless_scores_state()?;
+        let stateless_score_res = if erase_res.is_ok() && scores_changed {
+            self.sync_stateless_scores_state()
+        } else {
+            Ok(())
+        };
+        drop(_flush_write_guard);
+        drop(_mv_erasure);
+        drop(_s3_pub);
+        if wan_feed_on {
+            self.flush_wan_feed();
         }
+        erase_res?;
+        stateless_score_res?;
         rebuild_res?;
         mv_res?;
 
@@ -18221,7 +18883,11 @@ impl TrajectDb {
             if keyring.has_master_key() {
                 self.tde_required.store(true, Ordering::Release);
             }
-            mgr.attach_keyring(keyring)?;
+            if self.static_key_ring_configured {
+                mgr.attach_external_keyring(keyring)?;
+            } else {
+                mgr.attach_keyring(keyring)?;
+            }
         }
         let mut guard = self
             .kms_manager
@@ -18247,6 +18913,19 @@ impl TrajectDb {
                 "KMS key rotation requires a configured persistent KMS provider (`--kms-provider` or `set_kms_provider`); refusing to generate an ephemeral in-memory master key".into(),
             ));
         };
+        if mgr.has_external_keyring()? {
+            let _ = self.audit_logger.log_event(
+                actor,
+                "admin",
+                "*",
+                "kms.rotate",
+                "static_key_ring_configured",
+                "deny",
+            );
+            return Err(DbError::InvalidArgument(
+                "KMS key rotation is not supported when a static key ring (such as --kms-key-file, --kms-key-env, TRAJECTDB_KMS_KEYS, or DbConfig::key_ring/encryption_key) is configured; use two-stage static ring rotation instead".into(),
+            ));
+        }
         let _tde_guard = self
             .tde_transition_lock
             .write()
@@ -20680,7 +21359,7 @@ impl TrajectDb {
                             &HashSet::new(),
                             db.config.resolved_key_ring().as_ref(),
                         )?;
-                        self.begin_user_erasure(&mut db, uid)?;
+                        self.begin_user_erasure(&mut db, uid, None)?;
                         let wal_lsn = purge.append_on_follower(&mut db, &entry, target)?;
                         if pending_score_deletes {
                             // Make the score keys durable before erasing their span links.
@@ -24319,6 +24998,30 @@ impl TrajectDb {
         )
     }
 
+    pub(crate) fn query_in_clickhouse_database_cancellable(
+        &self,
+        sql: &str,
+        role: Option<&str>,
+        session_id: &str,
+        database: Option<&str>,
+        cancel: Arc<AtomicBool>,
+    ) -> Result<QueryResult> {
+        let _restore = ThreadRoleRestoreGuard::save(self.instance_id);
+        let normalized = role.map(|r| r.to_ascii_lowercase());
+        self.query_inner_with_cancel_and_context_dialect(
+            sql,
+            normalized.as_deref(),
+            session_id,
+            Some(cancel),
+            false,
+            true,
+            database,
+            None,
+            false,
+            crate::query::lexer::SqlDialect::ClickHouse,
+        )
+    }
+
     /// Execute a SQL/ATQL query with an external cooperative cancellation flag (used by PGwire
     /// `CancelRequest` and HTTP disconnect cancellation) enforcing live deadline & memory budgets!
     pub fn query_with_cancel(
@@ -24351,6 +25054,25 @@ impl TrajectDb {
         cancel: Option<Arc<AtomicBool>>,
         read_only_request: bool,
     ) -> Result<QueryResult> {
+        self.query_with_cancel_pg_dialect_and_mode_in_database(
+            sql,
+            explicit_role,
+            session_id,
+            cancel,
+            read_only_request,
+            None,
+        )
+    }
+
+    pub(crate) fn query_with_cancel_pg_dialect_and_mode_in_database(
+        &self,
+        sql: &str,
+        explicit_role: Option<&str>,
+        session_id: &str,
+        cancel: Option<Arc<AtomicBool>>,
+        read_only_request: bool,
+        active_database: Option<&str>,
+    ) -> Result<QueryResult> {
         self.query_inner_with_cancel_and_context_dialect_filter_and_ro(
             sql,
             explicit_role,
@@ -24358,7 +25080,7 @@ impl TrajectDb {
             cancel,
             true,
             true,
-            None,
+            active_database,
             None,
             true,
             crate::query::lexer::SqlDialect::Standard,
@@ -25377,6 +26099,12 @@ impl TrajectDb {
         let sst_entries: Vec<crate::storage::compactor::ManifestEvalSstEntry> =
             uploaded_ssts.iter().map(|(e, _)| e.clone()).collect();
 
+        // Capture the currently mounted manifest epoch while holding `s3_publish_lock` so we
+        // can detect if an external compactor or writer committed a manifest before our CAS
+        // base. If so, we reconcile the compacted remote segment set instead of advancing
+        // `reader_manifest_epoch` past unmounted external commits.
+        let mounted_epoch = self.reader_manifest_epoch.load(Ordering::Acquire);
+
         // 2c. Upload local `.tseg` + `.tidx` in parallel & commit S3 CAS manifest off-lock!
         // Read before listing the tables: every custom-table change this counts is visible in
         // the list below (`TRA-392`).
@@ -25388,7 +26116,7 @@ impl TrajectDb {
             .unwrap_or(false);
         let mut plan = ctx.columnar_plan;
         plan.raft_publish = checkpoint.map(|cp| (cp, has_custom_tables));
-        let uploaded_columnar = match plan.upload_and_commit_cas(&ctx.writer_id, &sst_entries) {
+        let mut uploaded_columnar = match plan.upload_and_commit_cas(&ctx.writer_id, &sst_entries) {
             Ok(u) => u,
             Err(e) => {
                 if let Ok(mut db) = self.inner.write() {
@@ -25401,6 +26129,13 @@ impl TrajectDb {
                 return Err(e);
             }
         };
+        let col_manifest = uploaded_columnar.committed_manifest.take();
+        let col_committed_epoch = col_manifest.as_ref().map(|m| m.epoch).unwrap_or(0);
+        let mut external_manifest_advanced = col_manifest
+            .as_ref()
+            .is_some_and(|m| m.parent_epoch != mounted_epoch);
+        let mut final_manifest: Option<crate::storage::compactor::ObjectStoreManifest> =
+            col_manifest;
 
         // 2d. Publish custom tables (`.ctseg` + `.pgm` + manifest) off-lock and atomically
         //     record `custom_tables_manifest_key` in `ObjectStoreManifest` via CAS!
@@ -25415,6 +26150,11 @@ impl TrajectDb {
                 .is_some_and(|m| m.custom_tables_manifest_key.is_some())
         };
         if needs_ct_publish {
+            let expected_ct_parent = if col_committed_epoch > 0 {
+                col_committed_epoch
+            } else {
+                mounted_epoch
+            };
             let mut committed_ct = false;
             for _attempt in 0..16 {
                 let base = manifest_catalog
@@ -25462,10 +26202,10 @@ impl TrajectDb {
                         next.epoch,
                         &ct_manifest_key,
                     );
-                    self.reader_manifest_epoch
-                        .store(next.epoch, Ordering::Release);
-                    self.reader_manifest_created_ns
-                        .store(next.created_ns, Ordering::Release);
+                    if next.parent_epoch != expected_ct_parent {
+                        external_manifest_advanced = true;
+                    }
+                    final_manifest = Some(next);
                     committed_ct = true;
                     break;
                 }
@@ -25487,13 +26227,72 @@ impl TrajectDb {
             // before the listing is published (`TRA-392`).
             self.custom_tables
                 .mark_published_generation(ct_writes_before_list);
-            if uploaded_columnar.epoch > 0 {
-                self.reader_manifest_epoch
-                    .store(uploaded_columnar.epoch, Ordering::Release);
-                self.reader_manifest_created_ns
-                    .store(now_unix_nanos(), Ordering::Release);
-            }
         }
+
+        // If our CAS built on top of an external manifest commit (such as external compaction),
+        // prepare the newly added remote segments off-lock now so Phase 3 swaps out retired keys
+        // atomically before advancing `reader_manifest_epoch`. If off-lock open fails transiently,
+        // `reader_manifest_epoch` stays at `mounted_epoch` so the background tailer retries.
+        let uploaded_key_paths = uploaded_columnar.uploaded_key_paths();
+        let prepared_reconcile = if external_manifest_advanced
+            && let Some(ref manifest) = final_manifest
+        {
+            let snap = self.inner.read().ok().map(|db| {
+                let seg_dir = db.columnar.dir().to_path_buf();
+                let key_ring = db.columnar.key_ring_clone();
+                let existing_remote_keys: HashSet<String> = db
+                    .columnar
+                    .segments
+                    .iter()
+                    .filter_map(|seg| seg.remote_key.clone())
+                    .collect();
+                let mh = db.merkle.read_handle();
+                let has_rm = mh.has_remote_store();
+                (seg_dir, key_ring, existing_remote_keys, mh, has_rm)
+            });
+            if let Some((
+                seg_dir,
+                key_ring,
+                existing_remote_keys,
+                merkle_handle,
+                has_remote_merkle,
+            )) = snap
+            {
+                if has_remote_merkle {
+                    merkle_handle.spawn_remote_pack_dir_prewarm();
+                }
+                let uploaded_keys: HashSet<String> = uploaded_key_paths
+                    .iter()
+                    .map(|(k, _)| k.clone())
+                    .collect();
+                match open_manifest_remote_segments_and_catalog_excluding(
+                    &ctx.store,
+                    manifest,
+                    &seg_dir,
+                    &key_ring,
+                    &existing_remote_keys,
+                    Some(&uploaded_keys),
+                ) {
+                    Ok((new_catalog_v3, swap_plan, skipped_present)) => Some((
+                        new_catalog_v3,
+                        swap_plan,
+                        existing_remote_keys,
+                        skipped_present,
+                        has_remote_merkle,
+                    )),
+                    Err(e) => {
+                        eprintln!(
+                            "[trajectdb] off-lock manifest reconcile after flush deferred to tailer: {e}"
+                        );
+                        None
+                    }
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
 
         // Every span at or below `ctx.target_lsn` was evaluated for alerts before phase 1 took
         // the flush gate, so its alert LWW dedup record is in memory: move it to disk before
@@ -25515,9 +26314,98 @@ impl TrajectDb {
             db.flush_errors_total.fetch_add(1, Ordering::Relaxed);
             return Err(e);
         }
-        if let Err(e) = db.eval_lsm.mark_ssts_published(&uploaded_ssts, ctx.store) {
+        if let Err(e) = db
+            .eval_lsm
+            .mark_ssts_published(&uploaded_ssts, ctx.store.clone())
+        {
             db.flush_errors_total.fetch_add(1, Ordering::Relaxed);
             return Err(e);
+        }
+        if !uploaded_ssts.is_empty()
+            && let Ok(mut guard) = self.last_mounted_eval_keys.lock()
+        {
+            for (entry, _) in &uploaded_ssts {
+                guard.insert(entry.object_key.clone());
+            }
+        }
+        if !external_manifest_advanced {
+            if let Some(ref manifest) = final_manifest {
+                self.reader_manifest_epoch
+                    .fetch_max(manifest.epoch, Ordering::AcqRel);
+                self.full_refresh_manifest_epoch
+                    .fetch_max(manifest.epoch, Ordering::AcqRel);
+                self.reader_manifest_created_ns
+                    .store(manifest.created_ns, Ordering::Release);
+            }
+        } else if let (
+            Some(manifest),
+            Some((
+                new_catalog_v3,
+                mut swap_plan,
+                mut expected_remote_keys,
+                skipped_present,
+                has_remote_merkle,
+            )),
+        ) = (final_manifest, prepared_reconcile)
+        {
+            let mut all_uploaded_accounted = true;
+            for (obj_key, orig_path) in &uploaded_key_paths {
+                if db
+                    .columnar
+                    .segments
+                    .iter()
+                    .any(|s| s.remote_key.as_deref() == Some(obj_key.as_str()))
+                {
+                    expected_remote_keys.insert(obj_key.clone());
+                    if skipped_present.contains(obj_key) {
+                        swap_plan.push(RemoteSegmentSwapEntry::KeepExisting(obj_key.clone()));
+                    }
+                } else if skipped_present.contains(obj_key) {
+                    if db
+                        .columnar
+                        .segments
+                        .iter()
+                        .any(|s| s.remote_key.is_none() && s.path == *orig_path)
+                    {
+                        // Concurrent soft-delete kept the local segment; `swap_remote_segments`
+                        // preserves all unpublished local segments intact.
+                    } else {
+                        all_uploaded_accounted = false;
+                        break;
+                    }
+                }
+            }
+            if all_uploaded_accounted
+                && let SwapRemoteSegmentsOutcome::Swapped { mounted_new } =
+                    db.columnar.swap_remote_segments(
+                        swap_plan,
+                        &expected_remote_keys,
+                        manifest.next_segment_id,
+                        manifest.flushed_lsn,
+                    )
+            {
+                if !has_remote_merkle {
+                    db.merkle.attach_remote_store(ctx.store.clone(), &ctx.prefix);
+                    db.merkle.spawn_remote_pack_dir_prewarm();
+                }
+                if mounted_new
+                    && (db.memtable_has_lww_attrs()
+                        || !db.lww_tombstones.is_empty()
+                        || store_may_hold_lww_rows(&db.columnar))
+                {
+                    set_lww_dedup_needed_durable(&db);
+                }
+                db.catalog_v3 = new_catalog_v3;
+                db.merkle.invalidate_visibility();
+                self.reader_manifest_epoch
+                    .fetch_max(manifest.epoch, Ordering::AcqRel);
+                self.reader_manifest_created_ns
+                    .store(manifest.created_ns, Ordering::Release);
+                db.data_generation.fetch_add(1, Ordering::Relaxed);
+                if let Ok(mut qc) = db.query_cache.lock() {
+                    qc.clear();
+                }
+            }
         }
         // Keep the WAL while rollups hold batches the saved snapshot lacks, as local mode does:
         // open-time replay feeds them back into the rollups (`TRA-282`).
@@ -26922,9 +27810,9 @@ impl TrajectDb {
             && self.attached_wan_mesh().is_some()
     }
 
-    /// Hold committed LWW winners (live versions and tombstones) for the WAN stream. Called
-    /// while `dedup_import_lock` is held, so the order matches the commit order; it never waits
-    /// on the stream state.
+    /// Hold committed span writes (live versions and LWW tombstones) for the WAN stream. Called
+    /// while the shared or exclusive `memtable_flush_gate` is held, so live writes, tombstones,
+    /// and erasures linearize in exact commit order; it never waits on the stream state.
     fn stage_wan_lww_feed(&self, spans: Vec<Span>) {
         if spans.is_empty() {
             return;
@@ -26934,10 +27822,22 @@ impl TrajectDb {
         }
     }
 
-    /// Stamp and queue the staged LWW winners before the write is acknowledged,
-    /// after `dedup_import_lock` is released. The local write is already committed, so a
-    /// queueing failure is reported, not returned.
-    fn flush_wan_lww_feed(&self) {
+    /// Hold a committed local erasure for the WAN stream. Called while the exclusive flush gate
+    /// is held, so erasures and writes linearize in exact commit order; never waits on stream state.
+    fn stage_wan_erasure(
+        &self,
+        scrub: WanOutboundScrubFilter,
+        deletes: Vec<WanSpanDeleteTarget>,
+    ) {
+        if let Some(mesh) = self.attached_wan_mesh() {
+            mesh.stage_local_erasure(scrub, deletes);
+        }
+    }
+
+    /// Stamp and queue all staged local span changes and erasures before the write is acknowledged,
+    /// after all engine locks have been dropped. The local write is already committed, so a
+    /// queueing failure is reported rather than returned.
+    fn flush_wan_feed(&self) {
         if in_replicated_apply()
             || crate::cluster::multi_raft::current_raft_apply_entry().is_some()
             || crate::cluster::geo_replication::wan_feed_suppressed()
@@ -26948,9 +27848,16 @@ impl TrajectDb {
             && let Err(e) = mesh.flush_staged_local_spans()
         {
             eprintln!(
-                "[trajectdb] WAN replication enqueue error (LWW changes already committed; they may not reach peers): {e}"
+                "[trajectdb] WAN replication enqueue error (local changes already committed; they may not reach peers): {e}"
             );
         }
+    }
+
+    /// Stamp and queue the staged LWW winners before the write is acknowledged,
+    /// after `dedup_import_lock` is released. The local write is already committed, so a
+    /// queueing failure is reported, not returned.
+    fn flush_wan_lww_feed(&self) {
+        self.flush_wan_feed();
     }
 
     /// Role-scoped LWW span ingest (`TRA-13`): resolves the writer's span RLS policies,
@@ -27156,7 +28063,10 @@ impl TrajectDb {
             if always_insert.is_empty() {
                 return Ok((Vec::new(), 0));
             }
-            return Ok((self.ingest_spans_internal(always_insert, source)?, 0));
+            let inserted = self.ingest_spans_internal(always_insert, source)?;
+            #[cfg(test)]
+            wan_erasure_race_tests::pause_after_lww_live_commit(self);
+            return Ok((inserted, 0));
         }
 
         // True Stateless S3 Server Mode: bypass local WAL and local disk memtable completely!
@@ -27272,6 +28182,7 @@ impl TrajectDb {
                     rollup_guard.is_none() && self.has_rollup_views.load(Ordering::Acquire);
                 let has_mvs = self.mv_catalog.has_spans_mvs();
                 let alerts = self.streaming_alerts.has_active_rules();
+                let cdc_sinks = self.cdc_outbox_enabled();
                 // The synchronous writer only borrows the batch. Buffered ingest
                 // takes ownership, so keep a feed only when there are consumers.
                 let mut feed = if source == SpanWriteSource::Stream || s3_eng.config().durability
@@ -27280,18 +28191,26 @@ impl TrajectDb {
                     s3_eng.ingest_sync_ref(&spans_to_commit)?;
                     spans_to_commit
                 } else {
-                    let feed = if has_mvs || rollup_guard.is_some() || late_rollups || alerts {
-                        spans_to_commit.clone()
-                    } else {
-                        Vec::new()
-                    };
+                    let feed =
+                        if has_mvs || rollup_guard.is_some() || late_rollups || alerts || cdc_sinks
+                        {
+                            spans_to_commit.clone()
+                        } else {
+                            Vec::new()
+                        };
                     s3_eng.ingest(spans_to_commit)?;
                     feed
                 };
                 #[cfg(test)]
                 stateless_rollup_checkpoint_tests::pause_after_commit(self);
-                // Committed: stage for WAN peers before any later step can fail.
+                // Committed under `_flush_read`: stage for WAN peers before releasing the shared
+                // flush gate (and before any later step can fail) so concurrent erasures order
+                // strictly after this commit.
+                // Committed: stage for WAN peers and outbound CDC sinks before any later step can fail.
                 self.stage_wan_lww_feed(wan_feed);
+                if cdc_sinks {
+                    self.enqueue_cdc_spans(&feed);
+                }
                 if has_mvs {
                     self.mv_catalog.on_spans_ingested(&feed)?;
                 }
@@ -27667,28 +28586,21 @@ impl TrajectDb {
                 );
             }
         }
-        // Winning live versions and tombstones for WAN peers. Each part is staged as soon as it
-        // is committed (live versions here, tombstones once logged below), still under
-        // `dedup_import_lock`, so an error later in this call cannot drop the feed for changes
-        // already stored: a retry of the same version is skipped as a duplicate and would never
-        // be queued.
+        // Winning live versions are staged for WAN peers inside `ingest_spans_internal` while
+        // the shared `memtable_flush_gate` is still held, so any concurrent erasure (which takes
+        // the exclusive flush gate) orders strictly after this commit in the WAN outbound stream.
+        // Winning tombstones are staged in Phase 5b below while `_flush_write_guard` is held, so
+        // an error later in this call cannot drop the feed for changes already stored: a retry of
+        // the same version is skipped as a duplicate and would never be queued.
         let wan_feed_on = source == SpanWriteSource::Versioned && self.wan_feed_enabled();
-        let mut wan_live: Vec<Span> = if wan_feed_on {
-            live_to_insert.clone()
-        } else {
-            Vec::new()
-        };
         let inserted_ids = if live_to_insert.is_empty() {
             Vec::new()
         } else {
-            self.ingest_spans_internal(live_to_insert, source)?
+            let ids = self.ingest_spans_internal(live_to_insert, source)?;
+            #[cfg(test)]
+            wan_erasure_race_tests::pause_after_lww_live_commit(self);
+            ids
         };
-        // Rows without a span id get their ids during ingest; ship them under the same ids.
-        for (sp, (trace_id, span_id)) in wan_live.iter_mut().zip(inserted_ids.iter()) {
-            sp.trace_id = *trace_id;
-            sp.span_id = *span_id;
-        }
-        self.stage_wan_lww_feed(wan_live);
 
         // Phase 5b: Apply tombstones and prune superseded older copies under a single write lock.
         let need_cleanup = !live_updates_to_prune.is_empty()
@@ -27990,8 +28902,9 @@ impl TrajectDb {
                         return Err(e);
                     }
                 };
-                // Logged tombstones are committed whatever happens below: stage them for WAN
-                // peers now. Staging only takes the stream's staging queue, never its state.
+                // Logged tombstones are committed under `_flush_write_guard` whatever happens
+                // below: stage them for WAN peers while the exclusive flush gate is held.
+                // Staging only takes the stream's staging queue, never its state.
                 if wan_feed_on {
                     self.stage_wan_lww_feed(tomb_spans.clone());
                 }
@@ -30690,6 +31603,7 @@ fn plan_user_segment_deletes<'a>(
     columnar: &ColumnarStore,
     target: SpanUserMatch<'a>,
     out: &mut HashSet<[u8; 24]>,
+    mut wan_targets: Option<&mut Vec<WanSpanDeleteTarget>>,
 ) -> Result<UserSegmentDeletes<'a>> {
     use crate::storage::columnar_seg::ColMask;
     let mut plan = UserSegmentDeletes {
@@ -30730,6 +31644,15 @@ fn plan_user_segment_deletes<'a>(
                     out.insert(pack_ivf_id(tids[i], sids[i]));
                 }
             }
+            if let Some(out_wan) = wan_targets.as_deref_mut()
+                && !matching.is_empty()
+            {
+                for sp in seg.read_spans_at_rows(&matching)? {
+                    if let Some(t) = WanSpanDeleteTarget::from_span(&sp) {
+                        out_wan.push(t);
+                    }
+                }
+            }
         }
         if check_legacy {
             // Verify original types and alias precedence; shredded mixed columns can be lossy.
@@ -30743,6 +31666,11 @@ fn plan_user_segment_deletes<'a>(
                 if target.matches(&sp) {
                     matching.push(row as u32);
                     out.insert(pack_ivf_id(sp.trace_id, sp.span_id));
+                    if let Some(out_wan) = wan_targets.as_deref_mut()
+                        && let Some(t) = WanSpanDeleteTarget::from_span(&sp)
+                    {
+                        out_wan.push(t);
+                    }
                 }
             })?;
             if visited != candidates.len() {
@@ -30763,6 +31691,45 @@ fn plan_user_segment_deletes<'a>(
         }
     }
     Ok(plan)
+}
+
+/// Collect compact WAN delete targets for every live span in `columnar` whose `trace_id` is in
+/// `target_set` (covering both local and cold segments).
+fn collect_wan_targets_for_traces(
+    columnar: &ColumnarStore,
+    target_set: &HashSet<TraceId>,
+    out: &mut Vec<WanSpanDeleteTarget>,
+) -> Result<()> {
+    use crate::storage::columnar_seg::ColMask;
+    let mut cm = ColMask::default();
+    cm.add(ColMask::TRACE_ID);
+    for seg in &columnar.segments {
+        let n = seg.zonemap.row_count as usize;
+        if n == 0
+            || seg.live_row_count() == 0
+            || !target_set.iter().any(|t| seg.zonemap.may_match_trace(t))
+        {
+            continue;
+        }
+        let proj = seg.read_projected_columns(cm)?;
+        let Some(ref tids) = proj.trace_ids else {
+            continue;
+        };
+        let mut matching: Vec<u32> = Vec::new();
+        for (i, tid) in tids.iter().enumerate().take(n) {
+            if !seg.is_row_deleted(i) && target_set.contains(tid) {
+                matching.push(i as u32);
+            }
+        }
+        if !matching.is_empty() {
+            for sp in seg.read_spans_at_rows(&matching)? {
+                if let Some(t) = WanSpanDeleteTarget::from_span(&sp) {
+                    out.push(t);
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Resolve links under the purge write guard, before any span disappears. The IVF
@@ -34108,6 +35075,7 @@ fn entity_matches_rls_policies(
 #[derive(Default)]
 pub(crate) struct SpanScanFilter<'a> {
     pub experiment_ids: Option<&'a HashSet<String>>,
+    pub project_id: Option<&'a str>,
     pub status: Option<SpanStatus>,
     pub min_start_ns: Option<u64>,
     pub max_start_ns: Option<u64>,
@@ -34143,6 +35111,12 @@ impl TrajectDb {
                     }
                     if let Some(eids) = filter.experiment_ids
                         && !eids.iter().any(|e| seg.zonemap.may_match_experiment(e))
+                    {
+                        return false;
+                    }
+                    if let Some(pid) = filter.project_id
+                        && !pid.is_empty()
+                        && !seg.zonemap.may_match_project(pid)
                     {
                         return false;
                     }
@@ -34210,6 +35184,16 @@ impl TrajectDb {
             }
             if let Some(eids) = filter.experiment_ids
                 && !eids.contains(&sp.experiment_id)
+            {
+                return false;
+            }
+            if let Some(pid) = filter.project_id
+                && !pid.is_empty()
+                && sp
+                    .attributes
+                    .get("project_id")
+                    .and_then(|v| v.as_str())
+                    != Some(pid)
             {
                 return false;
             }
@@ -34566,6 +35550,7 @@ fn detect_existing_tde_files(storage_root: &Path) -> bool {
         storage_root.join("cluster").join("geo_residency.tgeo"),
         storage_root.join("streaming").join("incremental_mvs.timv"),
         storage_root.join("streaming").join("stream_sources.tsof"),
+        storage_root.join("streaming").join("stream_generations.tsof"),
         storage_root.join("streaming").join("cdc_sinks.tcdc"),
         storage_root.join("external_tables.text01"),
     ] {
@@ -35004,7 +35989,7 @@ impl ShreddedKeyRecord {
 /// Builds before this one reused the short id for a colliding trace. While a replicated log
 /// entry is applied the short id is kept as before, so replicas on old and new builds store the
 /// same id for a committed promotion; the collision rule applies to local promotions only.
-fn promoted_trace_item_id(tid: &TraceId, taken: &mut HashSet<String>) -> String {
+pub(crate) fn promoted_trace_item_id(tid: &TraceId, taken: &mut HashSet<String>) -> String {
     let hex = tid.to_hex();
     let mut item_id = format!("trace_{}", &hex[..12]);
     let replicated = crate::engine::in_replicated_apply()
@@ -42587,7 +43572,7 @@ impl TrajectDb {
     /// Poll all enabled registrations once. Snapshot the catalog before broker
     /// I/O, then report outcomes only if the same registration is still live.
     pub fn poll_stream_sources_once(&self) -> Result<StreamPollSummary> {
-        use crate::streaming::kafka_nats::{StreamSourceCatalog, StreamSourceKind};
+        use crate::streaming::kafka_nats::StreamSourceKind;
 
         if self.read_only || self.is_multi_raft_replica_guard() {
             return Ok(StreamPollSummary::default());
@@ -42610,17 +43595,15 @@ impl TrajectDb {
                     }
                 }
             }
-            let mut worker = StreamSourceCatalog::new();
             let parts: &[i32] = match &original.kind {
                 StreamSourceKind::Kafka { partitions, .. } if !partitions.is_empty() => partitions,
                 _ => &[0],
             };
-            let registration = worker.register_source(def);
-            worker.merge_source_checkpoints(id, snapshot.checkpoints());
+            let mut worker_res = snapshot.spawn_poll_worker(id, def);
             for &part in parts {
-                let result = match (&registration, &original.kind) {
+                let result = match (&mut worker_res, &original.kind) {
                     (Err(e), _) => Err(DbError::InvalidArgument(e.to_string())),
-                    (_, StreamSourceKind::Kafka { .. }) => {
+                    (Ok(worker), StreamSourceKind::Kafka { .. }) => {
                         worker.poll_kafka_staged(
                             id, part, 1024 * 1024, None, true,
                             |spans| self.ingest_stream_batch(spans),
@@ -42632,7 +43615,7 @@ impl TrajectDb {
                             }
                         })
                     }
-                    (_, StreamSourceKind::NatsJetStream { .. }) => {
+                    (Ok(worker), StreamSourceKind::NatsJetStream { .. }) => {
                         worker.poll_nats_staged(
                             id, 256, 200_000_000, None,
                             |spans| self.ingest_stream_batch(spans),
@@ -42724,20 +43707,27 @@ impl TrajectDb {
     pub fn register_cdc_sink(&self, def: CdcSinkDef) -> Result<()> {
         self.ensure_writable()?;
         def.validate()?;
-        let _tde_guard = self
-            .tde_transition_lock
-            .read()
-            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-        let kr = self.require_unlocked_tde_keyring()?;
-        let path = self.cdc_sinks_path();
-        let mut mgr = self
-            .cdc_sinks
-            .write()
-            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-        let mut next = mgr.clone();
-        next.register_sink(def)?;
-        next.save_to_path(&path, kr.as_ref())?;
-        *mgr = next;
+        {
+            let _tde_guard = self
+                .tde_transition_lock
+                .read()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            let kr = self.require_unlocked_tde_keyring()?;
+            let path = self.cdc_sinks_path();
+            let mut mgr = self
+                .cdc_sinks
+                .write()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            let mut next = mgr.clone();
+            next.register_sink(def)?;
+            next.save_to_path_bounded(&path, kr.as_ref())?;
+            let has_enabled = next.has_enabled_sinks();
+            *mgr = next;
+            self.cdc_sinks_dirty.store(false, Ordering::Release);
+            self.has_enabled_cdc_sinks
+                .store(has_enabled, Ordering::Release);
+        }
+        self.notify_cdc_sink_worker();
         Ok(())
     }
 
@@ -42769,36 +43759,1023 @@ impl TrajectDb {
         is_superuser: bool,
     ) -> Result<bool> {
         self.ensure_writable()?;
+        let removed = {
+            let _tde_guard = self
+                .tde_transition_lock
+                .read()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            let kr = self.require_unlocked_tde_keyring()?;
+            let path = self.cdc_sinks_path();
+            let mut mgr = self
+                .cdc_sinks
+                .write()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            let clean_tenant = tenant_id.trim();
+            if let Some(existing) = mgr.get_sink(id) {
+                let authorized = if is_superuser {
+                    clean_tenant.is_empty() || existing.def.tenant_id == clean_tenant
+                } else {
+                    !clean_tenant.is_empty() && existing.def.tenant_id == clean_tenant
+                };
+                if !authorized {
+                    return Err(DbError::PermissionDenied(format!(
+                        "tenant '{clean_tenant}' is not authorized to drop CDC sink '{id}'"
+                    )));
+                }
+            }
+            let mut next = mgr.clone();
+            let removed = next.remove_sink(id);
+            if removed {
+                next.save_to_path_bounded(&path, kr.as_ref())?;
+                let has_enabled = next.has_enabled_sinks();
+                *mgr = next;
+                self.cdc_sinks_dirty.store(false, Ordering::Release);
+                self.has_enabled_cdc_sinks
+                    .store(has_enabled, Ordering::Release);
+            }
+            removed
+        };
+        if removed {
+            if let Ok(mut queues) = self.cdc_outbox.lock()
+                && let Some(removed_q) = queues.remove(id)
+            {
+                removed_q.cv.notify_all();
+            }
+            if let Ok(mut locks) = self.cdc_sink_delivery_locks.lock() {
+                locks.remove(id);
+            }
+            self.notify_cdc_sink_worker();
+        }
+        Ok(removed)
+    }
+
+    #[inline]
+    fn cdc_outbox_enabled(&self) -> bool {
+        self.has_enabled_cdc_sinks.load(Ordering::Acquire)
+            && !in_replicated_apply()
+            && !self.is_multi_raft_replica_guard()
+    }
+
+    fn cdc_sink_lock(&self, sink_id: &str) -> Result<Arc<Mutex<()>>> {
+        let mut locks = self
+            .cdc_sink_delivery_locks
+            .lock()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        Ok(locks
+            .entry(sink_id.to_string())
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone())
+    }
+
+    fn cdc_sink_outbox_queue(&self, sink_id: &str) -> Result<Arc<CdcSinkOutboxQueue>> {
+        let mut queues = self
+            .cdc_outbox
+            .lock()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        Ok(queues.entry(sink_id.to_string()).or_default().clone())
+    }
+
+    fn requeue_cdc_records_front(&self, sink_id: &str, records: Vec<CdcRecord>) {
+        if records.is_empty() {
+            return;
+        }
+        if let Ok(sink_q) = self.cdc_sink_outbox_queue(sink_id)
+            && let Ok(mut q) = sink_q.queue.lock()
+        {
+            for rec in records.into_iter().rev() {
+                if q.len() >= MAX_CDC_OUTBOX_RECORDS_PER_SINK {
+                    q.pop_back();
+                    self.cdc_outbox_dropped_records
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+                q.push_front(rec);
+            }
+        }
+    }
+
+    /// Post-commit enqueue of redacted spans into per-sink bounded outbound CDC outboxes.
+    /// Sequence numbers are assigned inside the outbox registry lock immediately before
+    /// pushing so every sink's queue stays strictly monotonically ordered under concurrency.
+    fn enqueue_cdc_spans(&self, spans: &[Span]) {
+        if spans.is_empty() || !self.cdc_outbox_enabled() {
+            return;
+        }
+        let targets: Vec<(String, String)> = {
+            let Ok(mgr) = self.cdc_sinks.read() else {
+                return;
+            };
+            mgr.enabled_sink_snapshots()
+                .into_iter()
+                .map(|s| (s.sink_id, s.tenant_id))
+                .collect()
+        };
+        if targets.is_empty() {
+            return;
+        }
+        let mut records: Vec<CdcRecord> = spans
+            .iter()
+            .map(|sp| {
+                let op = if span_is_deleted(sp) {
+                    CdcOp::Delete
+                } else {
+                    CdcOp::Insert
+                };
+                CdcRecord::from_span(0, op, sp)
+            })
+            .collect();
+
+        let mut to_notify: Vec<Arc<CdcSinkOutboxQueue>> = Vec::with_capacity(targets.len());
+        if let Ok(mut registry) = self.cdc_outbox.lock() {
+            for rec in &mut records {
+                rec.seq = self.cdc_sink_seq.fetch_add(1, Ordering::Relaxed) + 1;
+            }
+            for (sink_id, tenant_id) in &targets {
+                let sink_q = registry.entry(sink_id.clone()).or_default().clone();
+                if let Ok(mut q) = sink_q.queue.lock() {
+                    let mut dropped_here = 0u64;
+                    let mut pushed_here = false;
+                    for rec in &records {
+                        if !tenant_id.is_empty() && rec.tenant_id != *tenant_id {
+                            continue;
+                        }
+                        if q.len() >= MAX_CDC_OUTBOX_RECORDS_PER_SINK {
+                            q.pop_front();
+                            dropped_here += 1;
+                        }
+                        q.push_back(rec.clone());
+                        pushed_here = true;
+                    }
+                    if dropped_here > 0 {
+                        let total = self
+                            .cdc_outbox_dropped_records
+                            .fetch_add(dropped_here, Ordering::Relaxed)
+                            + dropped_here;
+                        if total == dropped_here || total % 1000 < dropped_here {
+                            eprintln!(
+                                "[trajectdb][cdc-sink] sink '{sink_id}' outbox full (cap {MAX_CDC_OUTBOX_RECORDS_PER_SINK}); evicted {dropped_here} oldest record(s) (cumulative_dropped={total})"
+                            );
+                        }
+                    }
+                    if pushed_here {
+                        to_notify.push(sink_q.clone());
+                    }
+                }
+            }
+        }
+        for sink_q in to_notify {
+            sink_q.cv.notify_one();
+        }
+    }
+
+    fn notify_all_cdc_sink_queues(&self) {
+        let queues: Vec<Arc<CdcSinkOutboxQueue>> = self
+            .cdc_outbox
+            .lock()
+            .map(|reg| reg.values().cloned().collect())
+            .unwrap_or_default();
+        for q in queues {
+            q.cv.notify_all();
+        }
+    }
+
+    /// Wake the background outbound CDC sink supervisor and all per-sink delivery workers
+    /// (e.g., on sink registration/removal or graceful shutdown).
+    pub fn notify_cdc_sink_worker(&self) {
+        let (lock, cv) = &*self.cdc_worker_signal;
+        if let Ok(mut epoch) = lock.lock() {
+            *epoch = epoch.wrapping_add(1);
+        }
+        cv.notify_all();
+        self.notify_all_cdc_sink_queues();
+    }
+
+    /// Signal any in-flight HTTP `POST /api/v1/streaming/cdc-sinks/{id}/replay-dlq` calls to
+    /// stop promptly (called at the start of graceful shutdown before `http_handle.stop()`).
+    pub fn cancel_cdc_dlq_replays(&self) {
+        self.http_cdc_replay_cancel.store(true, Ordering::Release);
+    }
+
+    /// Drain queued outbound CDC span records and deliver batches to all enabled sinks
+    /// (Webhook, Kafka, NATS) off-lock, persisting updated cursors, stats, and DLQ entries.
+    pub fn drain_cdc_sinks_once(&self) -> Result<CdcSinkDrainSummary> {
+        self.drain_cdc_sinks_once_with_cancel(None)
+    }
+
+    /// Cancel-aware outbound CDC drain across all enabled sinks, acquiring only per-sink locks
+    /// and running each sink's drain independently.
+    pub(crate) fn drain_cdc_sinks_once_with_cancel(
+        &self,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<CdcSinkDrainSummary> {
+        if self.read_only {
+            return Ok(CdcSinkDrainSummary::default());
+        }
+        let sink_ids: Vec<String> = {
+            let mgr = self
+                .cdc_sinks
+                .read()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            mgr.enabled_sink_snapshots()
+                .into_iter()
+                .map(|s| s.sink_id)
+                .collect()
+        };
+        if sink_ids.is_empty() {
+            if let Ok(mut queues) = self.cdc_outbox.lock() {
+                queues.clear();
+            }
+            return Ok(CdcSinkDrainSummary::default());
+        }
+        if sink_ids.len() == 1 {
+            return self.drain_single_cdc_sink_once(&sink_ids[0], cancel);
+        }
+        let results: Vec<Result<CdcSinkDrainSummary>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = sink_ids
+                .iter()
+                .map(|sid| scope.spawn(move || self.drain_single_cdc_sink_once(sid, cancel)))
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| {
+                    h.join().unwrap_or_else(|_| {
+                        Err(DbError::Storage("CDC sink worker panicked".into()))
+                    })
+                })
+                .collect()
+        });
+        let mut combined = CdcSinkDrainSummary::default();
+        for res in results {
+            let part = res?;
+            combined.records_drained = combined.records_drained.saturating_add(part.records_drained);
+            combined.batches_delivered = combined
+                .batches_delivered
+                .saturating_add(part.batches_delivered);
+            combined.records_delivered = combined
+                .records_delivered
+                .saturating_add(part.records_delivered);
+            combined.failed_batches = combined.failed_batches.saturating_add(part.failed_batches);
+            combined.dlq_enqueued = combined.dlq_enqueued.saturating_add(part.dlq_enqueued);
+            combined.errors.extend(part.errors);
+        }
+        Ok(combined)
+    }
+
+    /// Drain queued outbound CDC records for a single sink using only that sink's serialization
+    /// lock so a slow or unreachable target never stalls healthy sinks. When `cancel` is raised
+    /// mid-pass, any drained-but-unattempted chunks are persisted to the sink's durable DLQ
+    /// rather than discarded.
+    pub(crate) fn drain_single_cdc_sink_once(
+        &self,
+        sink_id: &str,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<CdcSinkDrainSummary> {
+        if self.read_only {
+            return Ok(CdcSinkDrainSummary::default());
+        }
+        let is_cancelled = || cancel.is_some_and(|c| c.load(Ordering::Acquire));
+        let sink_lock = self.cdc_sink_lock(sink_id)?;
+        let _delivery_guard = sink_lock
+            .lock()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+
+        let mut summary = CdcSinkDrainSummary::default();
+        while !is_cancelled() {
+            // Verify TDE keyring is unlocked BEFORE popping records from the outbox; if an earlier
+            // delivery succeeded just before a keyring lock, flush the dirty catalog now.
+            {
+                let _tde_guard = self
+                    .tde_transition_lock
+                    .read()
+                    .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                let kr = self.require_unlocked_tde_keyring()?;
+                if self.cdc_sinks_dirty.load(Ordering::Acquire) {
+                    let path = self.cdc_sinks_path();
+                    let mut mgr = self
+                        .cdc_sinks
+                        .write()
+                        .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                    mgr.save_to_path_bounded(&path, kr.as_ref())?;
+                    self.cdc_sinks_dirty.store(false, Ordering::Release);
+                }
+            }
+            let Some(snap) = self
+                .cdc_sinks
+                .read()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?
+                .enabled_sink_snapshot(sink_id)
+            else {
+                break;
+            };
+            let sink_q = {
+                let reg = self
+                    .cdc_outbox
+                    .lock()
+                    .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                reg.get(sink_id).cloned()
+            };
+            let Some(sink_q) = sink_q else {
+                break;
+            };
+            let drained: Vec<CdcRecord> = {
+                let mut q = sink_q
+                    .queue
+                    .lock()
+                    .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                if q.is_empty() {
+                    break;
+                }
+                let take = q.len().min(4096);
+                q.drain(..take).collect()
+            };
+            summary.records_drained = summary.records_drained.saturating_add(drained.len());
+
+            let eligible: Vec<CdcRecord> = drained
+                .into_iter()
+                .filter(|r| {
+                    (snap.tenant_id.is_empty() || r.tenant_id == snap.tenant_id)
+                        && r.seq > snap.last_delivered_seq
+                })
+                .collect();
+            if eligible.is_empty() {
+                continue;
+            }
+
+            let mut outcomes = Vec::new();
+            for chunk in eligible.chunks(snap.batch_size.max(1)) {
+                if is_cancelled() {
+                    // Never silently discard already-drained chunks on graceful shutdown:
+                    // record them as deferred outcomes so they persist into the durable DLQ.
+                    let batch_start_seq = chunk.iter().map(|r| r.seq).min().unwrap_or(0);
+                    let batch_end_seq = chunk.iter().map(|r| r.seq).max().unwrap_or(0);
+                    outcomes.push(CdcUnlockedDeliveryOutcome {
+                        delivery_id: format!(
+                            "cdc-{}-{:x}-shutdown-{}",
+                            snap.sink_id,
+                            now_unix_nanos(),
+                            outcomes.len()
+                        ),
+                        sink_id: snap.sink_id.clone(),
+                        tenant_id: snap.tenant_id.clone(),
+                        batch_start_seq,
+                        batch_end_seq,
+                        records: chunk.to_vec(),
+                        delivered: false,
+                        attempts: 0,
+                        http_status: None,
+                        last_error: Some("delivery deferred to DLQ on graceful shutdown".into()),
+                    });
+                    continue;
+                }
+                let outcome = match CdcSinkManager::deliver_snapshot_batch_unlocked(
+                    &snap, chunk, None, cancel,
+                ) {
+                    Ok(o) => o,
+                    Err(e) => {
+                        let batch_start_seq = chunk.iter().map(|r| r.seq).min().unwrap_or(0);
+                        let batch_end_seq = chunk.iter().map(|r| r.seq).max().unwrap_or(0);
+                        CdcUnlockedDeliveryOutcome {
+                            delivery_id: format!(
+                                "cdc-{}-{:x}-err-{}",
+                                snap.sink_id,
+                                now_unix_nanos(),
+                                outcomes.len()
+                            ),
+                            sink_id: snap.sink_id.clone(),
+                            tenant_id: snap.tenant_id.clone(),
+                            batch_start_seq,
+                            batch_end_seq,
+                            records: chunk.to_vec(),
+                            delivered: false,
+                            attempts: 1,
+                            http_status: None,
+                            last_error: Some(e.to_string()),
+                        }
+                    }
+                };
+                outcomes.push(outcome);
+            }
+
+            if !outcomes.is_empty() {
+                // Acquire locks in the exact same order as `register_cdc_sink` and
+                // `drop_cdc_sink_with_role` (`tde_transition_lock.read()` -> `cdc_sinks.write()`)
+                // and persist inside the write lock so concurrent catalog mutations are never lost.
+                let _tde_guard = self
+                    .tde_transition_lock
+                    .read()
+                    .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                let kr = match self.require_unlocked_tde_keyring() {
+                    Ok(kr) => kr,
+                    Err(e) => {
+                        // Apply ALL outcomes (both delivered batches and failed batches -> DLQ)
+                        // in memory and set `cdc_sinks_dirty = true` so the next unlocked drain,
+                        // replay, or shutdown persists them to `cdc_sinks.tcdc`. Applying failed
+                        // chunks to the in-memory DLQ instead of re-queuing them behind an
+                        // advanced `last_delivered_seq` prevents cursor-skip record loss.
+                        if let Ok(mut mgr) = self.cdc_sinks.write() {
+                            let mut changed = false;
+                            for outcome in outcomes {
+                                if mgr.apply_delivery_outcome(outcome).is_some() {
+                                    changed = true;
+                                }
+                            }
+                            if changed {
+                                self.cdc_sinks_dirty.store(true, Ordering::Release);
+                            }
+                        }
+                        return Err(e);
+                    }
+                };
+                let path = self.cdc_sinks_path();
+                let mut mgr = self
+                    .cdc_sinks
+                    .write()
+                    .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                let mut changed = false;
+                for outcome in outcomes {
+                    let delivered = outcome.delivered;
+                    let count = outcome.records.len();
+                    let sid = outcome.sink_id.clone();
+                    let err_msg = outcome.last_error.clone();
+                    if let Some(report) = mgr.apply_delivery_outcome(outcome) {
+                        changed = true;
+                        if delivered {
+                            summary.batches_delivered += 1;
+                            summary.records_delivered += count;
+                        } else {
+                            summary.failed_batches += 1;
+                            if report.dlq_enqueued {
+                                summary.dlq_enqueued += 1;
+                            }
+                            if let Some(msg) = err_msg {
+                                summary.errors.push((sid, msg));
+                            }
+                        }
+                    }
+                }
+                if changed || self.cdc_sinks_dirty.load(Ordering::Acquire) {
+                    match mgr.save_to_path_bounded(&path, kr.as_ref()) {
+                        Ok(()) => {
+                            self.cdc_sinks_dirty.store(false, Ordering::Release);
+                        }
+                        Err(e) => {
+                            self.cdc_sinks_dirty.store(true, Ordering::Release);
+                            summary
+                                .errors
+                                .push(("cdc_sinks.tcdc".into(), format!("persist failed: {e}")));
+                        }
+                    }
+                }
+            }
+        }
+        Ok(summary)
+    }
+
+    /// Persist any remaining queued outbox records for `sink_id` into its durable DLQ during
+    /// graceful shutdown (subject to DLQ entry/byte caps) so committed spans survive clean
+    /// restarts without waiting on outbound network sockets.
+    pub(crate) fn flush_cdc_sink_outbox_to_dlq(&self, sink_id: &str) -> Result<usize> {
+        if self.read_only {
+            return Ok(0);
+        }
+        let sink_lock = self.cdc_sink_lock(sink_id)?;
+        let _delivery_guard = sink_lock
+            .lock()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        let Some(snap) = self
+            .cdc_sinks
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?
+            .enabled_sink_snapshot(sink_id)
+        else {
+            return Ok(0);
+        };
+        let drained: Vec<CdcRecord> = {
+            let sink_q = {
+                let reg = self
+                    .cdc_outbox
+                    .lock()
+                    .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                reg.get(sink_id).cloned()
+            };
+            if let Some(sink_q) = sink_q {
+                let mut q = sink_q
+                    .queue
+                    .lock()
+                    .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                q.drain(..).collect()
+            } else {
+                Vec::new()
+            }
+        };
+        if drained.is_empty() && !self.cdc_sinks_dirty.load(Ordering::Acquire) {
+            return Ok(0);
+        }
+
         let _tde_guard = self
             .tde_transition_lock
             .read()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-        let kr = self.require_unlocked_tde_keyring()?;
+        let kr = match self.require_unlocked_tde_keyring() {
+            Ok(kr) => kr,
+            Err(e) => {
+                self.requeue_cdc_records_front(sink_id, drained);
+                return Err(e);
+            }
+        };
         let path = self.cdc_sinks_path();
         let mut mgr = self
             .cdc_sinks
             .write()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-        let clean_tenant = tenant_id.trim();
-        if let Some(existing) = mgr.get_sink(id) {
-            let authorized = if is_superuser {
-                clean_tenant.is_empty() || existing.def.tenant_id == clean_tenant
-            } else {
-                !clean_tenant.is_empty() && existing.def.tenant_id == clean_tenant
+        let Some(live_snap) = mgr.enabled_sink_snapshot(sink_id) else {
+            return Ok(0);
+        };
+        let eligible: Vec<CdcRecord> = drained
+            .into_iter()
+            .filter(|r| {
+                (live_snap.tenant_id.is_empty() || r.tenant_id == live_snap.tenant_id)
+                    && r.seq > live_snap.last_delivered_seq
+            })
+            .collect();
+        let mut persisted_records = 0usize;
+        let mut changed = false;
+        for (idx, chunk) in eligible.chunks(snap.batch_size.max(1)).enumerate() {
+            let batch_start_seq = chunk.iter().map(|r| r.seq).min().unwrap_or(0);
+            let batch_end_seq = chunk.iter().map(|r| r.seq).max().unwrap_or(0);
+            let outcome = CdcUnlockedDeliveryOutcome {
+                delivery_id: format!(
+                    "cdc-{}-{:x}-shutdown-flush-{idx}",
+                    live_snap.sink_id,
+                    now_unix_nanos()
+                ),
+                sink_id: live_snap.sink_id.clone(),
+                tenant_id: live_snap.tenant_id.clone(),
+                batch_start_seq,
+                batch_end_seq,
+                records: chunk.to_vec(),
+                delivered: false,
+                attempts: 0,
+                http_status: None,
+                last_error: Some("queued at graceful shutdown; persisted to DLQ for replay".into()),
             };
-            if !authorized {
-                return Err(DbError::PermissionDenied(format!(
-                    "tenant '{clean_tenant}' is not authorized to drop CDC sink '{id}'"
-                )));
+            if mgr.apply_delivery_outcome(outcome).is_some() {
+                changed = true;
+                persisted_records = persisted_records.saturating_add(chunk.len());
             }
         }
-        let mut next = mgr.clone();
-        let removed = next.remove_sink(id);
-        if removed {
-            next.save_to_path(&path, kr.as_ref())?;
-            *mgr = next;
+        if changed || self.cdc_sinks_dirty.load(Ordering::Acquire) {
+            mgr.save_to_path_bounded(&path, kr.as_ref())?;
+            self.cdc_sinks_dirty.store(false, Ordering::Release);
         }
-        Ok(removed)
+        Ok(persisted_records)
+    }
+
+    /// Re-attempt delivery of all DLQ entries for `sink_id` off-lock (using only that sink's
+    /// serialization lock so other sinks never block it) and persist updated state.
+    pub fn replay_cdc_sink_dlq(&self, sink_id: &str) -> Result<(usize, usize)> {
+        self.replay_cdc_sink_dlq_with_cancel(sink_id, Some(&self.http_cdc_replay_cancel), None)
+    }
+
+    /// HTTP-bounded DLQ replay: polls the per-sink lock in 10 ms slices with shutdown cancellation
+    /// and a wall-clock deadline (`max_query_ms` clamped to 1 s..=60 s, default 60 s). Across
+    /// Webhook, Kafka, and NATS targets, each attempt enforces the remaining overall wall-clock
+    /// deadline across TCP connect, TLS handshake, protocol auth/handshake, writes, and reads,
+    /// checking cancellation before/after connect, between retries/entries, and in 50 ms I/O
+    /// slices during TLS handshake, writes, and reads.
+    pub fn replay_cdc_sink_dlq_http(&self, sink_id: &str) -> Result<(usize, usize)> {
+        let budget_ms = self
+            .inner
+            .read()
+            .ok()
+            .and_then(|g| g.config.max_query_ms)
+            .unwrap_or(60_000)
+            .clamp(1_000, 60_000);
+        let deadline = Instant::now() + std::time::Duration::from_millis(budget_ms);
+        self.replay_cdc_sink_dlq_with_cancel(
+            sink_id,
+            Some(&self.http_cdc_replay_cancel),
+            Some(deadline),
+        )
+    }
+
+    /// Cancel- and deadline-aware DLQ replay for a single sink. Remaining unattempted entries
+    /// stay untouched in the durable DLQ if cancelled or timed out.
+    pub fn replay_cdc_sink_dlq_with_cancel(
+        &self,
+        sink_id: &str,
+        cancel: Option<&AtomicBool>,
+        deadline: Option<Instant>,
+    ) -> Result<(usize, usize)> {
+        self.ensure_writable()?;
+        self.replay_single_cdc_sink_dlq(sink_id, cancel, deadline)
+    }
+
+    /// Re-attempt delivery of all DLQ entries across all enabled sinks off-lock and persist.
+    pub fn replay_all_cdc_sink_dlqs_once(&self) -> Result<(usize, usize)> {
+        self.replay_all_cdc_sink_dlqs_once_with_cancel(None)
+    }
+
+    pub(crate) fn replay_all_cdc_sink_dlqs_once_with_cancel(
+        &self,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<(usize, usize)> {
+        if self.read_only {
+            return Ok((0, 0));
+        }
+        let sink_ids: Vec<String> = {
+            let mgr = self
+                .cdc_sinks
+                .read()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            mgr.enabled_sink_snapshots()
+                .into_iter()
+                .map(|s| s.sink_id)
+                .collect()
+        };
+        let mut total_ok = 0usize;
+        let mut total_rem = 0usize;
+        for sid in sink_ids {
+            if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+                break;
+            }
+            let (ok, rem) = self.replay_single_cdc_sink_dlq(&sid, cancel, None)?;
+            total_ok = total_ok.saturating_add(ok);
+            total_rem = total_rem.saturating_add(rem);
+        }
+        Ok((total_ok, total_rem))
+    }
+
+    fn replay_single_cdc_sink_dlq(
+        &self,
+        sink_id: &str,
+        cancel: Option<&AtomicBool>,
+        deadline: Option<Instant>,
+    ) -> Result<(usize, usize)> {
+        let is_cancelled = || cancel.is_some_and(|c| c.load(Ordering::Acquire));
+        let deadline_reached = || deadline.is_some_and(|d| Instant::now() >= d);
+        if is_cancelled() {
+            return Err(DbError::QueryCancelled(
+                "CDC DLQ replay cancelled during shutdown".into(),
+            ));
+        }
+        if deadline_reached() {
+            return Err(DbError::Timeout(
+                "CDC DLQ replay exceeded request deadline".into(),
+            ));
+        }
+        let sink_lock = self.cdc_sink_lock(sink_id)?;
+        let _delivery_guard = if cancel.is_some() || deadline.is_some() {
+            loop {
+                if is_cancelled() {
+                    return Err(DbError::QueryCancelled(
+                        "CDC DLQ replay cancelled during shutdown".into(),
+                    ));
+                }
+                if deadline_reached() {
+                    return Err(DbError::Timeout(
+                        "CDC DLQ replay exceeded request deadline".into(),
+                    ));
+                }
+                match sink_lock.try_lock() {
+                    Ok(guard) => break guard,
+                    Err(std::sync::TryLockError::WouldBlock) => {
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                    }
+                    Err(std::sync::TryLockError::Poisoned(e)) => {
+                        return Err(DbError::LockPoisoned(e.to_string()));
+                    }
+                }
+            }
+        } else {
+            sink_lock
+                .lock()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?
+        };
+        {
+            let _tde_guard = self
+                .tde_transition_lock
+                .read()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            let kr = self.require_unlocked_tde_keyring()?;
+            if self.cdc_sinks_dirty.load(Ordering::Acquire) {
+                let path = self.cdc_sinks_path();
+                let mut mgr = self
+                    .cdc_sinks
+                    .write()
+                    .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                mgr.save_to_path_bounded(&path, kr.as_ref())?;
+                self.cdc_sinks_dirty.store(false, Ordering::Release);
+            }
+        }
+        let pending = {
+            let mgr = self
+                .cdc_sinks
+                .read()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            mgr.snapshot_dlq_for_replay(Some(sink_id))?
+        };
+        if pending.is_empty() {
+            return Ok((0, 0));
+        }
+        let mut results = Vec::new();
+        let mut interrupted_cancel = false;
+        let mut interrupted_timeout = false;
+        for (entry, target) in pending {
+            if is_cancelled() {
+                interrupted_cancel = true;
+                break;
+            }
+            if deadline_reached() {
+                interrupted_timeout = true;
+                break;
+            }
+            let (ok, attempts, http_status, err) = match CdcSinkManager::replay_dlq_entry_unlocked(
+                &entry, &target, None, cancel, deadline,
+            ) {
+                Ok(r) => r,
+                Err(e) => (false, 1, None, Some(e.to_string())),
+            };
+            if !ok && is_cancelled() {
+                interrupted_cancel = true;
+                break;
+            }
+            if !ok && deadline_reached() {
+                interrupted_timeout = true;
+                break;
+            }
+            results.push(CdcDlqReplayResult {
+                sink_id: entry.sink_id,
+                tenant_id: entry.tenant_id,
+                delivery_id: entry.delivery_id,
+                ok,
+                attempts,
+                http_status,
+                last_error: err,
+            });
+        }
+        let mut replayed_ok = 0usize;
+        let mut remaining_failed = 0usize;
+        if !results.is_empty() {
+            let _tde_guard = self
+                .tde_transition_lock
+                .read()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            let kr = match self.require_unlocked_tde_keyring() {
+                Ok(kr) => kr,
+                Err(e) => {
+                    if let Ok(mut mgr) = self.cdc_sinks.write() {
+                        let mut applied = false;
+                        for res in results {
+                            if res.ok && mgr.apply_dlq_replay_result(res) {
+                                applied = true;
+                            }
+                        }
+                        if applied {
+                            self.cdc_sinks_dirty.store(true, Ordering::Release);
+                        }
+                    }
+                    return Err(e);
+                }
+            };
+            let path = self.cdc_sinks_path();
+            let mut mgr = self
+                .cdc_sinks
+                .write()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            let mut changed = false;
+            for res in results {
+                let ok = res.ok;
+                if mgr.apply_dlq_replay_result(res) {
+                    changed = true;
+                    if ok {
+                        replayed_ok += 1;
+                    } else {
+                        remaining_failed += 1;
+                    }
+                }
+            }
+            if changed || self.cdc_sinks_dirty.load(Ordering::Acquire) {
+                mgr.save_to_path_bounded(&path, kr.as_ref())?;
+                self.cdc_sinks_dirty.store(false, Ordering::Release);
+            }
+        }
+        if interrupted_cancel {
+            return Err(DbError::QueryCancelled(
+                "CDC DLQ replay cancelled during shutdown".into(),
+            ));
+        }
+        if interrupted_timeout {
+            return Err(DbError::Timeout(
+                "CDC DLQ replay exceeded request deadline".into(),
+            ));
+        }
+        Ok((replayed_ok, remaining_failed))
+    }
+
+    /// Spawn the background outbound CDC sink supervisor for `trajectdb serve` and `quickstart`.
+    /// Each enabled sink runs on its own independent worker thread with its own outbox condvar
+    /// and serialization lock so a slow or unreachable target never stalls healthy sinks. On
+    /// graceful `shutdown`, every per-sink worker exits promptly and persists remaining queued
+    /// records to the durable DLQ so committed spans survive clean restarts.
+    pub fn spawn_cdc_sink_worker(
+        &self,
+        shutdown: Arc<AtomicBool>,
+    ) -> std::thread::JoinHandle<()> {
+        let db = self.clone();
+        std::thread::Builder::new()
+            .name("trajectdb-cdc-sinks".into())
+            .spawn(move || {
+                let mut workers: BTreeMap<String, (Arc<AtomicBool>, std::thread::JoinHandle<()>)> =
+                    BTreeMap::new();
+                let mut observed_gen = db
+                    .cdc_worker_signal
+                    .0
+                    .lock()
+                    .map(|g| *g)
+                    .unwrap_or(0);
+
+                while !shutdown.load(Ordering::Acquire) {
+                    let enabled_ids: BTreeSet<String> = db
+                        .cdc_sinks
+                        .read()
+                        .map(|m| {
+                            m.enabled_sink_snapshots()
+                                .into_iter()
+                                .map(|s| s.sink_id)
+                                .collect()
+                        })
+                        .unwrap_or_default();
+
+                    let removed_ids: Vec<String> = workers
+                        .keys()
+                        .filter(|id| !enabled_ids.contains(*id))
+                        .cloned()
+                        .collect();
+                    for sid in removed_ids {
+                        if let Some((stop, handle)) = workers.remove(&sid) {
+                            stop.store(true, Ordering::Release);
+                            db.notify_all_cdc_sink_queues();
+                            let _ = handle.join();
+                        }
+                    }
+
+                    for sid in enabled_ids {
+                        if workers.contains_key(&sid) {
+                            continue;
+                        }
+                        let Ok(sink_q) = db.cdc_sink_outbox_queue(&sid) else {
+                            continue;
+                        };
+                        let sink_stop = Arc::new(AtomicBool::new(false));
+                        let stop_for_worker = sink_stop.clone();
+                        let worker_db = db.clone();
+                        let worker_sid = sid.clone();
+                        let short_id: String = sid.chars().take(28).collect();
+                        let thread_name = format!("tdb-cdc-{short_id}");
+                        if let Ok(handle) = std::thread::Builder::new()
+                            .name(thread_name)
+                            .spawn(move || {
+                                let mut last_err_log =
+                                    Instant::now() - std::time::Duration::from_secs(60);
+                                let mut last_dlq_retry = Instant::now();
+                                let mut dlq_backoff_secs = 2u64;
+                                while !stop_for_worker.load(Ordering::Acquire) {
+                                    match worker_db.drain_single_cdc_sink_once(
+                                        &worker_sid,
+                                        Some(&stop_for_worker),
+                                    ) {
+                                        Ok(summary) => {
+                                            if !summary.errors.is_empty()
+                                                && last_err_log.elapsed()
+                                                    >= std::time::Duration::from_secs(10)
+                                            {
+                                                last_err_log = Instant::now();
+                                                for (sink, err) in &summary.errors {
+                                                    eprintln!(
+                                                        "[trajectdb][cdc-sink] sink '{sink}': {err}"
+                                                    );
+                                                }
+                                            }
+                                            if summary.dlq_enqueued > 0 {
+                                                dlq_backoff_secs = 2;
+                                            }
+                                        }
+                                        Err(e) => {
+                                            if last_err_log.elapsed()
+                                                >= std::time::Duration::from_secs(10)
+                                            {
+                                                last_err_log = Instant::now();
+                                                eprintln!(
+                                                    "[trajectdb][cdc-sink] sink '{worker_sid}' drain error: {e}"
+                                                );
+                                            }
+                                        }
+                                    }
+
+                                    let has_dlq = worker_db
+                                        .cdc_sinks
+                                        .read()
+                                        .map(|m| m.has_dlq_entries_for(&worker_sid))
+                                        .unwrap_or(false);
+                                    if has_dlq
+                                        && !stop_for_worker.load(Ordering::Acquire)
+                                        && last_dlq_retry.elapsed()
+                                            >= std::time::Duration::from_secs(dlq_backoff_secs)
+                                    {
+                                        last_dlq_retry = Instant::now();
+                                        match worker_db.replay_single_cdc_sink_dlq(
+                                            &worker_sid,
+                                            Some(&stop_for_worker),
+                                            None,
+                                        ) {
+                                            Ok((ok, rem)) => {
+                                                if ok > 0 {
+                                                    dlq_backoff_secs = 2;
+                                                } else if rem > 0 {
+                                                    dlq_backoff_secs =
+                                                        (dlq_backoff_secs * 2).min(15);
+                                                }
+                                            }
+                                            Err(DbError::QueryCancelled(_))
+                                                if stop_for_worker.load(Ordering::Acquire) => {}
+                                            Err(e) => {
+                                                dlq_backoff_secs = (dlq_backoff_secs * 2).min(15);
+                                                if last_err_log.elapsed()
+                                                    >= std::time::Duration::from_secs(10)
+                                                {
+                                                    last_err_log = Instant::now();
+                                                    eprintln!(
+                                                        "[trajectdb][cdc-sink] sink '{worker_sid}' DLQ replay error: {e}"
+                                                    );
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    if let Ok(q) = sink_q.queue.lock()
+                                        && q.is_empty()
+                                        && !stop_for_worker.load(Ordering::Acquire)
+                                    {
+                                        let _ = sink_q.cv.wait_timeout(
+                                            q,
+                                            std::time::Duration::from_millis(200),
+                                        );
+                                    }
+                                }
+                                if let Err(e) =
+                                    worker_db.flush_cdc_sink_outbox_to_dlq(&worker_sid)
+                                {
+                                    eprintln!(
+                                        "[trajectdb][cdc-sink] sink '{worker_sid}' shutdown DLQ flush error: {e}"
+                                    );
+                                }
+                            })
+                        {
+                            workers.insert(sid, (sink_stop, handle));
+                        }
+                    }
+
+                    let (lock, cv) = &*db.cdc_worker_signal;
+                    if let Ok(epoch) = lock.lock() {
+                        if *epoch == observed_gen && !shutdown.load(Ordering::Acquire) {
+                            let (guard, _) = cv
+                                .wait_timeout(epoch, std::time::Duration::from_millis(200))
+                                .unwrap_or_else(|e| e.into_inner());
+                            observed_gen = *guard;
+                        } else {
+                            observed_gen = *epoch;
+                        }
+                    }
+                }
+
+                for (stop, _) in workers.values() {
+                    stop.store(true, Ordering::Release);
+                }
+                db.notify_all_cdc_sink_queues();
+                for (_, handle) in workers.into_values() {
+                    let _ = handle.join();
+                }
+                // Flush any remaining queued records for enabled sinks (including sinks registered
+                // right before shutdown whose worker thread had not yet started).
+                let remaining_ids: Vec<String> = db
+                    .cdc_sinks
+                    .read()
+                    .map(|m| {
+                        m.enabled_sink_snapshots()
+                            .into_iter()
+                            .map(|s| s.sink_id)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                for sid in remaining_ids {
+                    if let Err(e) = db.flush_cdc_sink_outbox_to_dlq(&sid) {
+                        eprintln!(
+                            "[trajectdb][cdc-sink] sink '{sid}' final shutdown DLQ flush error: {e}"
+                        );
+                    }
+                }
+            })
+            .expect("spawn trajectdb-cdc-sinks thread")
     }
 
     /// Return aggregate outbound CDC sink telemetry and DLQ summary (ZERO secrets exposed).
@@ -42830,7 +44807,30 @@ impl TrajectDb {
             "failed_deliveries".into(),
             JsonValue::Int(total_failed as i64),
         );
+        let dlq_records: usize = mgr.dlq().iter().map(|e| e.records.len()).sum();
         m.insert("dlq_depth".into(), JsonValue::Int(mgr.dlq().len() as i64));
+        m.insert("dlq_records".into(), JsonValue::Int(dlq_records as i64));
+        m.insert("dlq_bytes".into(), JsonValue::Int(mgr.dlq_bytes() as i64));
+        m.insert(
+            "dlq_max_entries".into(),
+            JsonValue::Int(mgr.max_dlq_entries() as i64),
+        );
+        m.insert(
+            "dlq_max_bytes".into(),
+            JsonValue::Int(mgr.max_dlq_bytes() as i64),
+        );
+        m.insert(
+            "dlq_evicted_entries".into(),
+            JsonValue::Int(mgr.dlq_evicted_entries() as i64),
+        );
+        m.insert(
+            "dlq_evicted_records".into(),
+            JsonValue::Int(mgr.dlq_evicted_records() as i64),
+        );
+        m.insert(
+            "outbox_dropped_records".into(),
+            JsonValue::Int(self.cdc_outbox_dropped_records.load(Ordering::Relaxed) as i64),
+        );
         m.insert(
             "sinks".into(),
             JsonValue::Array(sinks.into_iter().map(|s| s.to_json()).collect()),
@@ -43149,6 +45149,14 @@ impl TrajectDb {
     /// Return the currently attached [`WanReplicationMesh`], if WAN replication is active.
     pub fn attached_wan_mesh(&self) -> Option<Arc<WanReplicationMesh>> {
         self.wan_mesh.read().ok().and_then(|g| g.clone())
+    }
+
+    /// Detach any attached [`WanReplicationMesh`], breaking the `TrajectDb <-> WanReplicationMesh`
+    /// reference cycle so both the database lock and WAN listener shut down cleanly.
+    pub fn detach_wan_mesh(&self) {
+        if let Ok(mut g) = self.wan_mesh.write() {
+            *g = None;
+        }
     }
 
     pub fn geo_replication_status(&self) -> Result<JsonValue> {
@@ -47658,6 +49666,263 @@ mod tests {
         let qr = db.query("SELECT COUNT(*) FROM spans").unwrap();
         assert_eq!(qr.rows[0][0].as_i64().unwrap(), 100);
 
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cdc_locked_keyring_partial_delivery_preserves_failed_chunk_in_dlq() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_cdc_lock_partial_{}_{}",
+            std::process::id(),
+            now_unix_nanos()
+        ));
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        listener.set_nonblocking(true).unwrap();
+
+        let stop_srv = Arc::new(AtomicBool::new(false));
+        let req_idx = Arc::new(AtomicUsize::new(0));
+        let fail_first_only = Arc::new(AtomicBool::new(true));
+        let tde_for_srv = db.tde_required.clone();
+        let stop_flag = stop_srv.clone();
+        let idx_flag = req_idx.clone();
+        let fail_flag = fail_first_only.clone();
+
+        let srv = std::thread::spawn(move || {
+            while !stop_flag.load(Ordering::Acquire) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+                        let mut buf = Vec::new();
+                        let mut tmp = [0u8; 4096];
+                        let mut hdr_end = None;
+                        let mut content_len = 0usize;
+                        loop {
+                            match stream.read(&mut tmp) {
+                                Ok(0) => break,
+                                Ok(n) => {
+                                    buf.extend_from_slice(&tmp[..n]);
+                                    if hdr_end.is_none()
+                                        && let Some(pos) =
+                                            buf.windows(4).position(|w| w == b"\r\n\r\n")
+                                    {
+                                        hdr_end = Some(pos + 4);
+                                        let hs = String::from_utf8_lossy(&buf[..pos]);
+                                        for line in hs.lines() {
+                                            if let Some((k, v)) = line.split_once(':')
+                                                && k.trim().eq_ignore_ascii_case("content-length")
+                                            {
+                                                content_len = v.trim().parse().unwrap_or(0);
+                                            }
+                                        }
+                                    }
+                                    if let Some(he) = hdr_end
+                                        && buf.len() >= he + content_len
+                                    {
+                                        break;
+                                    }
+                                }
+                                Err(_) => break,
+                            }
+                        }
+                        let n = idx_flag.fetch_add(1, Ordering::AcqRel);
+                        if n == 0 && fail_flag.load(Ordering::Acquire) {
+                            // Chunk 1 (seqs 1..=50): non-retryable 400 failure.
+                            let _ = stream.write_all(
+                                b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            );
+                        } else {
+                            if n == 1 {
+                                // Chunk 2 (seqs 51..=100): lock TDE keyring before commit step!
+                                tde_for_srv.store(true, Ordering::Release);
+                            }
+                            let _ = stream.write_all(
+                                b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                            );
+                        }
+                        let _ = stream.flush();
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        db.register_cdc_sink(CdcSinkDef {
+            sink_id: "cs_lock".into(),
+            tenant_id: String::new(),
+            target: crate::streaming::cdc_sink::CdcSinkTarget::Webhook {
+                url: format!("http://{addr}/cdc"),
+                hmac_secret: None,
+                headers: BTreeMap::new(),
+                secret_headers: BTreeMap::new(),
+                timeout_ms: 2_000,
+                max_retries: 0,
+                initial_backoff_ms: 10,
+                allow_private_endpoints_for_test: true,
+            },
+            batch_size: 50,
+            enabled: true,
+            created_ns: now_unix_nanos(),
+        })
+        .unwrap();
+
+        let spans: Vec<Span> = (1..=100u64)
+            .map(|i| Span {
+                trace_id: TraceId((i as u128).to_be_bytes()),
+                span_id: SpanId(i.to_be_bytes()),
+                name: format!("lock_partial_{i}"),
+                kind: SpanKind::Llm,
+                model: "gpt-4o".into(),
+                start_ns: 1_760_900_000_000_000_000 + i * 1_000,
+                end_ns: 1_760_900_000_001_000_000 + i * 1_000,
+                ..Default::default()
+            })
+            .collect();
+        db.ingest_spans(spans).unwrap();
+
+        let drain_err = db
+            .drain_cdc_sinks_once()
+            .expect_err("locked TDE keyring at commit must return PermissionDenied");
+        assert!(matches!(drain_err, DbError::PermissionDenied(_)));
+        assert!(db.cdc_sinks_dirty.load(Ordering::Acquire));
+
+        let stats_locked = db.cdc_sink_stats().unwrap();
+        assert_eq!(
+            stats_locked
+                .get("delivered_records")
+                .and_then(|v| v.as_u64()),
+            Some(50),
+            "chunk 2 delivered outcome must be preserved: {stats_locked:?}"
+        );
+        assert_eq!(
+            stats_locked.get("dlq_depth").and_then(|v| v.as_u64()),
+            Some(1),
+            "chunk 1 failed outcome must land in DLQ instead of cursor-skipped outbox: {stats_locked:?}"
+        );
+        assert_eq!(
+            stats_locked.get("dlq_records").and_then(|v| v.as_u64()),
+            Some(50)
+        );
+
+        // Unlock keyring and drain once to persist the dirty catalog cleanly to disk.
+        db.tde_required.store(false, Ordering::Release);
+        let _ = db.drain_cdc_sinks_once().unwrap();
+        assert!(!db.cdc_sinks_dirty.load(Ordering::Acquire));
+        drop(db);
+
+        // Reopen and verify both chunk 2 delivered count and chunk 1 DLQ entry persisted, then replay DLQ.
+        let reopened = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        let stats_reopened = reopened.cdc_sink_stats().unwrap();
+        assert_eq!(
+            stats_reopened
+                .get("delivered_records")
+                .and_then(|v| v.as_u64()),
+            Some(50)
+        );
+        assert_eq!(
+            stats_reopened.get("dlq_records").and_then(|v| v.as_u64()),
+            Some(50)
+        );
+        fail_first_only.store(false, Ordering::Release);
+        let (replayed_ok, rem) = reopened.replay_cdc_sink_dlq("cs_lock").unwrap();
+        assert_eq!((replayed_ok, rem), (1, 0));
+        assert_eq!(
+            reopened
+                .cdc_sink_stats()
+                .unwrap()
+                .get("delivered_records")
+                .and_then(|v| v.as_u64()),
+            Some(100)
+        );
+
+        stop_srv.store(true, Ordering::Release);
+        let _ = srv.join();
+        drop(reopened);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cdc_replay_dlq_cancels_and_times_out_while_sink_lock_held() {
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_cdc_lock_cancel_{}_{}",
+            std::process::id(),
+            now_unix_nanos()
+        ));
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        db.register_cdc_sink(CdcSinkDef {
+            sink_id: "cs_busy".into(),
+            tenant_id: String::new(),
+            target: crate::streaming::cdc_sink::CdcSinkTarget::Webhook {
+                url: "http://127.0.0.1:9/unused".into(),
+                hmac_secret: None,
+                headers: BTreeMap::new(),
+                secret_headers: BTreeMap::new(),
+                timeout_ms: 5_000,
+                max_retries: 0,
+                initial_backoff_ms: 10,
+                allow_private_endpoints_for_test: true,
+            },
+            batch_size: 10,
+            enabled: true,
+            created_ns: now_unix_nanos(),
+        })
+        .unwrap();
+
+        // Hold the per-sink serialization lock on this thread to simulate a long worker pass.
+        let lock = db.cdc_sink_lock("cs_busy").unwrap();
+        let _held = lock.lock().unwrap();
+
+        // 1. Deadline expires promptly while waiting for the lock.
+        let t_dl = Instant::now();
+        let err_dl = db
+            .replay_cdc_sink_dlq_with_cancel(
+                "cs_busy",
+                None,
+                Some(Instant::now() + std::time::Duration::from_millis(80)),
+            )
+            .expect_err("replay waiting on held sink lock must respect deadline");
+        assert!(matches!(err_dl, DbError::Timeout(_)));
+        assert!(t_dl.elapsed() < std::time::Duration::from_millis(400));
+
+        // 2. Shutdown cancel interrupts HTTP replay waiting on the held sink lock promptly.
+        let started = Arc::new(std::sync::Barrier::new(2));
+        let started_bg = Arc::clone(&started);
+        let db_replay = db.clone();
+        let h = std::thread::spawn(move || {
+            started_bg.wait();
+            let t0 = Instant::now();
+            let res = db_replay.replay_cdc_sink_dlq_http("cs_busy");
+            (res, t0.elapsed())
+        });
+        started.wait();
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        let t_cancel = Instant::now();
+        db.cancel_cdc_dlq_replays();
+        let (res, total_elapsed) = h.join().unwrap();
+        let after_cancel = t_cancel.elapsed();
+        assert!(
+            matches!(res, Err(DbError::QueryCancelled(_))),
+            "expected QueryCancelled, got {res:?}"
+        );
+        assert!(
+            total_elapsed >= std::time::Duration::from_millis(40),
+            "expected replay to enter the try_lock wait loop before cancel, total_elapsed={total_elapsed:?}"
+        );
+        assert!(
+            after_cancel < std::time::Duration::from_millis(1_000),
+            "HTTP replay cancel while sink lock held took {after_cancel:?} after cancel"
+        );
+
+        drop(_held);
         drop(db);
         let _ = fs::remove_dir_all(&dir);
     }

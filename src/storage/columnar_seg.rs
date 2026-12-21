@@ -6569,6 +6569,7 @@ impl OffLockColumnarPublishPlan {
         if no_uploads && !matches!(self.raft_publish, Some((_, false))) {
             return Ok(UploadedColumnarPublish {
                 has_custom_tables: false,
+                committed_manifest: None,
                 store: self.store,
                 next_id: self.next_id,
                 epoch: 0,
@@ -6598,12 +6599,16 @@ impl OffLockColumnarPublishPlan {
             }
         };
 
+        let has_custom_tables = committed.custom_tables_manifest_key.is_some();
+        let epoch = if no_uploads { 0 } else { committed.epoch };
+        let committed_manifest = if no_uploads { None } else { Some(committed) };
         Ok(UploadedColumnarPublish {
-            has_custom_tables: committed.custom_tables_manifest_key.is_some(),
+            has_custom_tables,
+            committed_manifest,
             store: self.store,
             next_id: self.next_id,
             // A checkpoint-only CAS needs no local MANIFEST rewrite or fsync.
-            epoch: if no_uploads { 0 } else { committed.epoch },
+            epoch,
             uploaded: self.staged,
             fully_deleted_paths: self.fully_deleted_paths,
         })
@@ -6613,11 +6618,46 @@ impl OffLockColumnarPublishPlan {
 /// Phase 2 receipt handed back to `ColumnarStore::commit_offlock_publish` under a brief write lock.
 pub struct UploadedColumnarPublish {
     pub(crate) has_custom_tables: bool,
+    pub(crate) committed_manifest: Option<crate::storage::compactor::ObjectStoreManifest>,
     store: Arc<dyn ObjectStore>,
     next_id: u64,
     pub epoch: u64,
     uploaded: Vec<StagedLocalUpload>,
     fully_deleted_paths: Vec<PathBuf>,
+}
+
+impl UploadedColumnarPublish {
+    /// Object keys and original local paths of all local segments uploaded in this publish batch.
+    pub(crate) fn uploaded_key_paths(&self) -> Vec<(String, PathBuf)> {
+        self.uploaded
+            .iter()
+            .map(|u| (u.entry.object_key.clone(), u.orig_path.clone()))
+            .collect()
+    }
+}
+
+/// Desired remote segment slot for [`ColumnarStore::swap_remote_segments`].
+///
+/// Reused remote keys are resolved from the live `self.segments` slice under the exclusive write
+/// lock rather than snapshotting `Arc<ColumnarSegment>` handles off-lock, so concurrent in-place
+/// soft-deletes (`.tdv` / `deletion_vec` updates) are never overwritten by stale `Arc` clones.
+pub(crate) enum RemoteSegmentSwapEntry {
+    /// Reuse the live mounted remote segment with this `object_key`.
+    KeepExisting(String),
+    /// Mount a newly opened remote segment, preferring an already-mounted live handle if the
+    /// same `remote_key` is already present in `self.segments`.
+    New(Arc<ColumnarSegment>),
+}
+
+/// Outcome of [`ColumnarStore::swap_remote_segments`].
+pub(crate) enum SwapRemoteSegmentsOutcome {
+    /// Remote segments were atomically swapped. `mounted_new` is `true` iff at least one remote
+    /// segment not previously mounted was installed.
+    Swapped { mounted_new: bool },
+    /// The set of mounted remote keys changed structurally while remote handles were prepared
+    /// off-lock (for example, a concurrent cold purge retired or replaced a remote segment).
+    /// `self.segments` was left untouched so the caller can retry or defer to the next refresh.
+    ConcurrentRemoteMutation,
 }
 
 mod hot_merge;
@@ -8254,7 +8294,11 @@ impl ColumnarStore {
                             }
                             let (idx, entry) = to_fetch_ref[work_idx];
                             match ColumnarSegment::open_remote_with_keyring(
-                                dir_ref.join(&entry.filename),
+                                ColumnarStore::remote_placeholder_path(
+                                    dir_ref,
+                                    &entry.filename,
+                                    &entry.object_key,
+                                ),
                                 entry.object_key.clone(),
                                 entry.file_size_bytes,
                                 store_ref.clone(),
@@ -10247,6 +10291,180 @@ impl ColumnarStore {
     /// (used before flushing pending local memtable rows ahead of tape-segment registration).
     pub fn reserve_segment_id_past(&mut self, sid: u64) {
         self.next_segment_id = self.next_segment_id.max(sid.saturating_add(1));
+    }
+
+    /// Derive a collision-free local placeholder path for a remote object-store segment while
+    /// preserving the `seg_<id>_` prefix required for AEAD segment-ID inference.
+    /// Prefers the nonce-bearing basename of `object_key` so a remote segment created by an
+    /// external compactor at the same numeric `segment_id` as a local unpublished `.tseg` never
+    /// collides with that local file on `self.path.exists()`, `.tdv`, or drop-unlink checks.
+    pub(crate) fn remote_placeholder_path(
+        dir: &Path,
+        filename: &str,
+        object_key: &str,
+    ) -> PathBuf {
+        let key_base = object_key.rsplit('/').next().unwrap_or(filename);
+        let expected_id = infer_seg_id_from_path(Path::new(filename));
+        let key_base_usable = !key_base.is_empty()
+            && key_base.ends_with(".tseg")
+            && !key_base.contains(['/', '\\'])
+            && key_base != "."
+            && key_base != ".."
+            && (expected_id.is_none()
+                || infer_seg_id_from_path(Path::new(key_base)) == expected_id);
+        let candidate = if key_base_usable {
+            dir.join(key_base)
+        } else {
+            dir.join(filename)
+        };
+        if candidate.exists() {
+            let digest = crate::crypto::blake3::hash(object_key.as_bytes());
+            let hex = crate::codec::base64::hex_encode(&digest[..8]);
+            let stem = filename.strip_suffix(".tseg").unwrap_or(filename);
+            dir.join(format!("{stem}_remote_{hex}.tseg"))
+        } else {
+            candidate
+        }
+    }
+
+    /// Check under the exclusive store lock whether every `KeepExisting` key in `plan` is still
+    /// mounted and the live set of mounted remote keys matches `expected_remote_keys`.
+    pub(crate) fn can_swap_remote_segments(
+        &self,
+        plan: &[RemoteSegmentSwapEntry],
+        expected_remote_keys: &std::collections::HashSet<String>,
+    ) -> bool {
+        use std::collections::HashSet;
+
+        let mut live_remote_keys: HashSet<&str> = HashSet::with_capacity(expected_remote_keys.len());
+        for seg in &self.segments {
+            if let Some(ref rk) = seg.remote_key {
+                if !expected_remote_keys.contains(rk) {
+                    return false;
+                }
+                live_remote_keys.insert(rk.as_str());
+            }
+        }
+        if live_remote_keys.len() != expected_remote_keys.len() {
+            return false;
+        }
+        plan.iter().all(|entry| match entry {
+            RemoteSegmentSwapEntry::KeepExisting(key) => live_remote_keys.contains(key.as_str()),
+            RemoteSegmentSwapEntry::New(_) => true,
+        })
+    }
+
+    /// Replace mounted remote segments while preserving every locally flushed unpublished
+    /// segment (`remote_key.is_none()`), resolving reused remote keys against the live
+    /// `self.segments` handles under the write lock (so concurrent LWW deletion-vector updates are
+    /// never overwritten by stale off-lock `Arc` snapshots), advancing `next_segment_id` and
+    /// `remote_manifest_max_lsn`, and updating `lazy_catalog` so retired remote segments do not
+    /// linger.
+    pub(crate) fn swap_remote_segments(
+        &mut self,
+        plan: Vec<RemoteSegmentSwapEntry>,
+        expected_remote_keys: &std::collections::HashSet<String>,
+        manifest_next_segment_id: u64,
+        manifest_flushed_lsn: u64,
+    ) -> SwapRemoteSegmentsOutcome {
+        use std::collections::HashSet;
+
+        let mut live_remote_by_key: HashMap<String, Arc<ColumnarSegment>> =
+            HashMap::with_capacity(expected_remote_keys.len());
+        for seg in &self.segments {
+            if let Some(ref rk) = seg.remote_key {
+                if !expected_remote_keys.contains(rk) {
+                    return SwapRemoteSegmentsOutcome::ConcurrentRemoteMutation;
+                }
+                live_remote_by_key.insert(rk.clone(), Arc::clone(seg));
+            }
+        }
+        if live_remote_by_key.len() != expected_remote_keys.len() {
+            return SwapRemoteSegmentsOutcome::ConcurrentRemoteMutation;
+        }
+
+        let mut new_remote: Vec<Arc<ColumnarSegment>> = Vec::with_capacity(plan.len());
+        for entry in plan {
+            match entry {
+                RemoteSegmentSwapEntry::KeepExisting(key) => {
+                    let Some(live_seg) = live_remote_by_key.get(&key) else {
+                        return SwapRemoteSegmentsOutcome::ConcurrentRemoteMutation;
+                    };
+                    new_remote.push(Arc::clone(live_seg));
+                }
+                RemoteSegmentSwapEntry::New(seg) => {
+                    if let Some(live_seg) = seg
+                        .remote_key
+                        .as_deref()
+                        .and_then(|k| live_remote_by_key.get(k))
+                    {
+                        new_remote.push(Arc::clone(live_seg));
+                    } else {
+                        new_remote.push(seg);
+                    }
+                }
+            }
+        }
+
+        let before_keys: HashSet<(u64, PathBuf, Option<String>)> = self
+            .segments
+            .iter()
+            .map(|s| (s.zonemap.segment_id, s.path.clone(), s.remote_key.clone()))
+            .collect();
+        let old_remote_ids: HashSet<u64> = self
+            .segments
+            .iter()
+            .filter(|s| s.remote_key.is_some())
+            .map(|s| s.zonemap.segment_id)
+            .collect();
+        let local_hot: Vec<Arc<ColumnarSegment>> = self
+            .segments
+            .iter()
+            .filter(|s| s.remote_key.is_none())
+            .cloned()
+            .collect();
+        let local_hot_ids: HashSet<u64> = local_hot
+            .iter()
+            .map(|s| s.zonemap.segment_id)
+            .collect();
+
+        let mut new_remote_ids: HashSet<u64> = HashSet::with_capacity(new_remote.len());
+        let mut next_seg_id = self.next_segment_id.max(manifest_next_segment_id);
+        let mut remote_max_lsn = self.remote_manifest_max_lsn.max(manifest_flushed_lsn);
+        for seg in &new_remote {
+            new_remote_ids.insert(seg.zonemap.segment_id);
+            next_seg_id = next_seg_id.max(seg.zonemap.segment_id.saturating_add(1));
+            remote_max_lsn = remote_max_lsn.max(seg.zonemap.max_lsn);
+        }
+
+        let mut catalog_dirty = false;
+        for old_id in &old_remote_ids {
+            if !new_remote_ids.contains(old_id) && !local_hot_ids.contains(old_id) {
+                self.record_catalog_remove(*old_id);
+                catalog_dirty = true;
+            }
+        }
+        let mut mounted_new = false;
+        for seg in &new_remote {
+            if !before_keys.contains(&(seg.zonemap.segment_id, seg.path.clone(), seg.remote_key.clone()))
+            {
+                mounted_new = true;
+                if !local_hot_ids.contains(&seg.zonemap.segment_id) {
+                    self.record_catalog_insert(&seg.zonemap);
+                    catalog_dirty = true;
+                }
+            }
+        }
+        if catalog_dirty && let Some(ref cat) = self.lazy_catalog {
+            let _ = cat.sync();
+        }
+
+        let mut combined = new_remote;
+        combined.extend(local_hot);
+        self.segments = combined;
+        self.next_segment_id = next_seg_id;
+        self.remote_manifest_max_lsn = remote_max_lsn;
+        SwapRemoteSegmentsOutcome::Swapped { mounted_new }
     }
 
     /// Re-attach a `.tseg` segment restored from cold storage or `.ttape` archive into active queryable storage!
