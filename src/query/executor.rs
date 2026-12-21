@@ -103360,6 +103360,126 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn copy_from_non_finite_floats_follow_entry_apply_level() {
+        use crate::cluster::apply_level::{ApplyLevelScope, LEVEL_RELATIONAL_TYPE_COERCION};
+
+        let dir = test_temp_dir("apply_level_copy_non_finite");
+        let exports_dir = dir.join("exports");
+        std::fs::create_dir_all(&exports_dir).unwrap();
+        let nf_csv = exports_dir.join("nf.csv");
+        std::fs::write(&nf_csv, "id,x\n1,NaN\n2,inf\n3,-inf\n4,1.5\n").unwrap();
+
+        let open_db = || {
+            let mut cfg = DbConfig::new(&dir);
+            cfg.copy_allowed_dir = Some(exports_dir.clone());
+            TrajectDb::open(cfg).unwrap()
+        };
+        let db = open_db();
+
+        db.query("CREATE TABLE nf_lvl1 (id INT PRIMARY KEY, x FLOAT)")
+            .unwrap();
+        db.query("CREATE TABLE nf_mig (id INT PRIMARY KEY, x FLOAT)")
+            .unwrap();
+        db.query("CREATE TABLE nf_lvl2 (id INT PRIMARY KEY, x FLOAT)")
+            .unwrap();
+        db.query("CREATE TABLE nf_direct (id INT PRIMARY KEY, x FLOAT)")
+            .unwrap();
+
+        // 1. Level-1 replicated apply: matches earlier releases (NaN/+inf/-inf persist as NULL).
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 53, || {
+            let _below = ApplyLevelScope::enter(LEVEL_RELATIONAL_TYPE_COERCION - 1);
+            db.query(&format!(
+                "COPY nf_lvl1 FROM '{}' (FORMAT CSV)",
+                nf_csv.display()
+            ))
+            .unwrap();
+        });
+        assert_eq!(
+            db.query("SELECT id, x FROM nf_lvl1 ORDER BY id")
+                .unwrap()
+                .rows,
+            vec![
+                vec![JsonValue::Int(1), JsonValue::Null],
+                vec![JsonValue::Int(2), JsonValue::Null],
+                vec![JsonValue::Int(3), JsonValue::Null],
+                vec![JsonValue::Int(4), JsonValue::Float(1.5)],
+            ]
+        );
+        assert_eq!(
+            db.query("SELECT COUNT(*) FROM nf_lvl1 WHERE x IS NULL")
+                .unwrap()
+                .rows,
+            vec![vec![JsonValue::Int(3)]]
+        );
+
+        // 2. Migration replay guard: same legacy NULL behavior.
+        {
+            let _mig = crate::engine::ReplicatedApplyGuard::enter(0);
+            db.query(&format!(
+                "COPY nf_mig FROM '{}' (FORMAT CSV)",
+                nf_csv.display()
+            ))
+            .unwrap();
+        }
+        assert_eq!(
+            db.query("SELECT id, x FROM nf_mig ORDER BY id")
+                .unwrap()
+                .rows,
+            vec![
+                vec![JsonValue::Int(1), JsonValue::Null],
+                vec![JsonValue::Int(2), JsonValue::Null],
+                vec![JsonValue::Int(3), JsonValue::Null],
+                vec![JsonValue::Int(4), JsonValue::Float(1.5)],
+            ]
+        );
+
+        // 3. Level-2 replicated apply and direct execution: preserve IEEE NaN/+Infinity/-Infinity.
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 54, || {
+            let _adopted = ApplyLevelScope::enter(LEVEL_RELATIONAL_TYPE_COERCION);
+            db.query(&format!(
+                "COPY nf_lvl2 FROM '{}' (FORMAT CSV)",
+                nf_csv.display()
+            ))
+            .unwrap();
+        });
+        db.query(&format!(
+            "COPY nf_direct FROM '{}' (FORMAT CSV)",
+            nf_csv.display()
+        ))
+        .unwrap();
+
+        drop(db);
+        let db = open_db();
+        assert_eq!(
+            db.query("SELECT COUNT(*) FROM nf_lvl1 WHERE x IS NULL")
+                .unwrap()
+                .rows,
+            vec![vec![JsonValue::Int(3)]]
+        );
+        for tbl in ["nf_lvl2", "nf_direct"] {
+            let rows = db
+                .query(&format!("SELECT id, x FROM {tbl} ORDER BY id"))
+                .unwrap()
+                .rows;
+            assert_eq!(rows.len(), 4, "{tbl}");
+            assert!(matches!(rows[0][1], JsonValue::Float(f) if f.is_nan()), "{tbl}: {:?}", rows[0]);
+            assert_eq!(rows[1][1], JsonValue::Float(f64::INFINITY), "{tbl}");
+            assert_eq!(rows[2][1], JsonValue::Float(f64::NEG_INFINITY), "{tbl}");
+            assert_eq!(rows[3][1], JsonValue::Float(1.5), "{tbl}");
+            assert_eq!(
+                db.query(&format!("SELECT COUNT(*) FROM {tbl} WHERE x IS NULL"))
+                    .unwrap()
+                    .rows,
+                vec![vec![JsonValue::Int(0)]],
+                "{tbl}"
+            );
+        }
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// TRA-337: the `VecPred` copy of a `MATCHES` / `SIMILAR TO` hit set is charged to the query
     /// memory budget, except while a replicated log entry is applied.
     #[test]

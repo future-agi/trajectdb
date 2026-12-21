@@ -233,6 +233,91 @@ fn pg_ext(
     resp
 }
 
+/// Extended query using `Describe('S')` (server-prepared statement, as used by `pgx`, `asyncpg`,
+/// and `pgjdbc`), optionally followed by `Describe('P')`.
+fn pg_ext_with_describe_stmt(
+    stream: &mut TcpStream,
+    stmt_name: &str,
+    sql: &str,
+    result_fmts: &[i16],
+    send_describe_portal: bool,
+) -> (Vec<(String, u32, i16)>, PgResp) {
+    let mut parse = Vec::new();
+    parse.extend_from_slice(stmt_name.as_bytes());
+    parse.push(0);
+    parse.extend_from_slice(sql.as_bytes());
+    parse.push(0);
+    parse.extend_from_slice(&0u16.to_be_bytes());
+    pg_write_msg(stream, b'P', &parse);
+
+    let mut desc_s = Vec::new();
+    desc_s.push(b'S');
+    desc_s.extend_from_slice(stmt_name.as_bytes());
+    desc_s.push(0);
+    pg_write_msg(stream, b'D', &desc_s);
+    pg_write_msg(stream, b'S', &[]);
+    stream.flush().unwrap();
+
+    let mut stmt_cols = Vec::new();
+    loop {
+        let (tag, body) = pg_read_msg(stream);
+        match tag {
+            b'T' => stmt_cols = pg_parse_row_desc(&body),
+            b'E' => {
+                let (c, m) = pg_extract_err(&body);
+                panic!("Describe('S') failed for `{sql}`: {c} {m}");
+            }
+            b'Z' => break,
+            _ => {}
+        }
+    }
+
+    let mut bind = Vec::new();
+    bind.push(0); // unnamed portal
+    bind.extend_from_slice(stmt_name.as_bytes());
+    bind.push(0);
+    bind.extend_from_slice(&0u16.to_be_bytes()); // param formats
+    bind.extend_from_slice(&0u16.to_be_bytes()); // param values
+    bind.extend_from_slice(&(result_fmts.len() as u16).to_be_bytes());
+    for &f in result_fmts {
+        bind.extend_from_slice(&f.to_be_bytes());
+    }
+    pg_write_msg(stream, b'B', &bind);
+    if send_describe_portal {
+        pg_write_msg(stream, b'D', b"P\0");
+    }
+    pg_write_msg(stream, b'E', &[0, 0, 0, 0, 0]);
+    pg_write_msg(stream, b'S', &[]);
+    stream.flush().unwrap();
+
+    let mut resp = PgResp {
+        cols: Vec::new(),
+        rows: Vec::new(),
+        command_tag: String::new(),
+        error_code: None,
+        error_msg: None,
+    };
+    loop {
+        let (tag, body) = pg_read_msg(stream);
+        match tag {
+            b'T' => resp.cols = pg_parse_row_desc(&body),
+            b'D' => resp.rows.push(pg_parse_data_row(&body)),
+            b'C' => {
+                resp.command_tag =
+                    String::from_utf8_lossy(body.strip_suffix(&[0]).unwrap_or(&body)).to_string();
+            }
+            b'E' => {
+                let (c, m) = pg_extract_err(&body);
+                resp.error_code = Some(c);
+                resp.error_msg = Some(m);
+            }
+            b'Z' => break,
+            _ => {}
+        }
+    }
+    (stmt_cols, resp)
+}
+
 fn cell_text(cell: &Option<Vec<u8>>) -> Option<String> {
     cell.as_ref()
         .map(|b| String::from_utf8_lossy(b).to_string())
@@ -750,6 +835,85 @@ fn pgwire_multidimensional_arrays_binary_and_text_roundtrip() {
     assert_eq!(
         std::str::from_utf8(&tok_bin.rows[1][0].as_ref().unwrap()[1..]).unwrap(),
         "[[\"x\"],[]]"
+    );
+
+    // 6. Server-prepared statements using Describe('S') (with and without Describe('P'), as used
+    //    by pgx, asyncpg, and pgjdbc) must announce JSONB (3802) for nested Array(Array(...))
+    //    columns and succeed in binary mode for rectangular, jagged, empty-inner, and [[]] rows.
+    for (idx, (sql, expected_rows)) in [
+        (
+            "SELECT mat FROM nd_arrs WHERE id = 1",
+            vec!["[[10,20],[30,40]]"],
+        ),
+        (
+            "SELECT mat FROM nd_arrs WHERE id = 3",
+            vec!["[[1,2],[3]]"],
+        ),
+        (
+            "SELECT mat FROM nd_arrs WHERE id = 4",
+            vec!["[[1,2],[]]"],
+        ),
+        ("SELECT mat FROM nd_arrs WHERE id = 5", vec!["[[]]"]),
+        (
+            "SELECT mat FROM nd_arrs WHERE id IN (1, 3, 4) ORDER BY id",
+            vec!["[[10,20],[30,40]]", "[[1,2],[3]]", "[[1,2],[]]"],
+        ),
+        (
+            "SELECT toks FROM nd_tokens ORDER BY id",
+            vec!["[[\"a\",\"b\"],[\"c\"]]", "[[\"x\"],[]]"],
+        ),
+        (
+            "SELECT ARRAY[ARRAY[1, 2], ARRAY[3]]",
+            vec!["[[1,2],[3]]"],
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        for send_desc_p in [false, true] {
+            let sname = format!("nd_s_{idx}_{}", u8::from(send_desc_p));
+            let (stmt_cols, resp) =
+                pg_ext_with_describe_stmt(&mut conn, &sname, sql, &[1], send_desc_p);
+            assert_eq!(
+                resp.error_code, None,
+                "Describe('S') binary SELECT failed (desc_p={send_desc_p}) for `{sql}`: {:?}",
+                resp.error_msg
+            );
+            assert_eq!(
+                stmt_cols[0].1, 3802,
+                "Describe('S') must advertise JSONB (3802) for nested array `{sql}`"
+            );
+            if send_desc_p {
+                assert_eq!(
+                    resp.cols[0].1, 3802,
+                    "Describe('P') must also advertise JSONB (3802) for nested array `{sql}`"
+                );
+            }
+            assert_eq!(resp.rows.len(), expected_rows.len(), "{sql}");
+            for (r, exp) in resp.rows.iter().zip(expected_rows.iter()) {
+                let raw = r[0].as_ref().expect("non-null binary JSONB cell");
+                assert_eq!(raw[0], 1u8, "binary JSONB version byte for `{sql}`");
+                assert_eq!(std::str::from_utf8(&raw[1..]).unwrap(), *exp, "{sql}");
+            }
+        }
+    }
+
+    // SELECT * over nd_arrs with Describe('S') and no Describe('P') must also encode mat & cube as JSONB.
+    let (star_cols, star_resp) = pg_ext_with_describe_stmt(
+        &mut conn,
+        "nd_star_s",
+        "SELECT * FROM nd_arrs WHERE id IN (1, 3, 4) ORDER BY id",
+        &[1, 1, 1],
+        false,
+    );
+    assert_eq!(star_resp.error_code, None, "{:?}", star_resp.error_msg);
+    assert_eq!(star_cols[0].1, 20);
+    assert_eq!(star_cols[1].1, 3802);
+    assert_eq!(star_cols[2].1, 3802);
+    assert_eq!(star_resp.rows.len(), 3);
+    assert_eq!(
+        std::str::from_utf8(&star_resp.rows[1][1].as_ref().unwrap()[1..]).unwrap(),
+        "[[1,2],[3]]"
     );
 
     drop(conn);

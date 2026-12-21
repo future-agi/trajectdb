@@ -235,9 +235,11 @@ impl UserTable {
                 .map(|r| JsonValue::Object(r.clone()))
                 .collect(),
         );
-        let non_finite = json::collect_non_finite_floats(&rows_val);
-        if !non_finite.is_empty() {
-            m.insert("non_finite_floats".into(), JsonValue::Array(non_finite));
+        if relational_type_coercion_enabled() {
+            let non_finite = json::collect_non_finite_floats(&rows_val);
+            if !non_finite.is_empty() {
+                m.insert("non_finite_floats".into(), JsonValue::Array(non_finite));
+            }
         }
         m.insert("rows".into(), rows_val);
         m.insert("next_rowid".into(), JsonValue::Int(self.next_rowid as i64));
@@ -262,7 +264,9 @@ impl UserTable {
             .get("rows")
             .cloned()
             .unwrap_or_else(|| JsonValue::Array(Vec::new()));
-        if let Some(nf) = v.get("non_finite_floats").and_then(|x| x.as_array()) {
+        if relational_type_coercion_enabled()
+            && let Some(nf) = v.get("non_finite_floats").and_then(|x| x.as_array())
+        {
             json::restore_non_finite_floats(&mut rows_val, nf);
         }
         let mut rows = Vec::new();
@@ -946,6 +950,113 @@ mod tests {
         let mut mig = make_tbl();
         mig.validate_and_insert(row(JsonValue::Int(1i64 << 40), JsonValue::String("legacy".into()))).unwrap();
         assert_eq!(mig.rows.len(), 1);
+    }
+
+    #[test]
+    fn relational_non_finite_float_persistence_follows_entry_apply_level() {
+        use crate::cluster::apply_level::{ApplyLevelScope, LEVEL_RELATIONAL_TYPE_COERCION};
+
+        let make_tbl = || {
+            let mut tbl = UserTable::new(
+                "nf_rel".into(),
+                vec![
+                    ColumnDef {
+                        name: "id".into(),
+                        col_type: "INT".into(),
+                        primary_key: true,
+                        not_null: true,
+                    },
+                    ColumnDef {
+                        name: "x".into(),
+                        col_type: "FLOAT".into(),
+                        primary_key: false,
+                        not_null: false,
+                    },
+                ],
+            );
+            for (id, val) in [
+                (1, JsonValue::Float(f64::NAN)),
+                (2, JsonValue::Float(f64::INFINITY)),
+                (3, JsonValue::Float(f64::NEG_INFINITY)),
+                (4, JsonValue::Float(1.5)),
+            ] {
+                let mut m = BTreeMap::new();
+                m.insert("id".into(), JsonValue::Int(id));
+                m.insert("x".into(), val);
+                tbl.rows.push(m);
+            }
+            tbl
+        };
+
+        // Direct encoding writes the non_finite_floats side list and restores IEEE specials.
+        let direct_bytes = make_tbl().encode_bin();
+        assert!(
+            std::str::from_utf8(&direct_bytes)
+                .unwrap()
+                .contains("non_finite_floats")
+        );
+        let direct_reloaded = UserTable::decode_bin(&direct_bytes).unwrap();
+        assert!(matches!(direct_reloaded.rows[0]["x"], JsonValue::Float(f) if f.is_nan()));
+        assert_eq!(direct_reloaded.rows[1]["x"], JsonValue::Float(f64::INFINITY));
+        assert_eq!(direct_reloaded.rows[2]["x"], JsonValue::Float(f64::NEG_INFINITY));
+        assert_eq!(direct_reloaded.rows[3]["x"], JsonValue::Float(1.5));
+
+        // Inside Multi-Raft apply: level 1 omits and ignores the side list (matching earlier
+        // releases that serialize non-finite floats as JSON null), while level 2 preserves them.
+        let mut lvl1_bytes = Vec::new();
+        let mut lvl2_bytes = Vec::new();
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 32, || {
+            {
+                let _below = ApplyLevelScope::enter(LEVEL_RELATIONAL_TYPE_COERCION - 1);
+                lvl1_bytes = make_tbl().encode_bin();
+                assert!(
+                    !std::str::from_utf8(&lvl1_bytes)
+                        .unwrap()
+                        .contains("non_finite_floats"),
+                    "level-1 encode_bin must omit non_finite_floats"
+                );
+                // Even if given a level-2 blob, level-1 from_json must not restore the side list.
+                let from_direct_at_lvl1 = UserTable::decode_bin(&direct_bytes).unwrap();
+                assert_eq!(from_direct_at_lvl1.rows[0]["x"], JsonValue::Null);
+                assert_eq!(from_direct_at_lvl1.rows[1]["x"], JsonValue::Null);
+                assert_eq!(from_direct_at_lvl1.rows[2]["x"], JsonValue::Null);
+                assert_eq!(from_direct_at_lvl1.rows[3]["x"], JsonValue::Float(1.5));
+            }
+            {
+                let _adopted = ApplyLevelScope::enter(LEVEL_RELATIONAL_TYPE_COERCION);
+                lvl2_bytes = make_tbl().encode_bin();
+                assert!(
+                    std::str::from_utf8(&lvl2_bytes)
+                        .unwrap()
+                        .contains("non_finite_floats"),
+                    "level-2 encode_bin must write non_finite_floats"
+                );
+            }
+        });
+
+        // Subsequent direct reads see NULL for the level-1 bytes and IEEE specials for level-2.
+        let reloaded_lvl1 = UserTable::decode_bin(&lvl1_bytes).unwrap();
+        assert_eq!(reloaded_lvl1.rows[0]["x"], JsonValue::Null);
+        assert_eq!(reloaded_lvl1.rows[1]["x"], JsonValue::Null);
+        assert_eq!(reloaded_lvl1.rows[2]["x"], JsonValue::Null);
+        assert_eq!(reloaded_lvl1.rows[3]["x"], JsonValue::Float(1.5));
+
+        let reloaded_lvl2 = UserTable::decode_bin(&lvl2_bytes).unwrap();
+        assert!(matches!(reloaded_lvl2.rows[0]["x"], JsonValue::Float(f) if f.is_nan()));
+        assert_eq!(reloaded_lvl2.rows[1]["x"], JsonValue::Float(f64::INFINITY));
+        assert_eq!(reloaded_lvl2.rows[2]["x"], JsonValue::Float(f64::NEG_INFINITY));
+        assert_eq!(reloaded_lvl2.rows[3]["x"], JsonValue::Float(1.5));
+
+        // Migration replay guard also omits non_finite_floats.
+        let mig_bytes = {
+            let _mig = crate::engine::ReplicatedApplyGuard::enter(0);
+            make_tbl().encode_bin()
+        };
+        let reloaded_mig = UserTable::decode_bin(&mig_bytes).unwrap();
+        assert_eq!(reloaded_mig.rows[0]["x"], JsonValue::Null);
+        assert_eq!(reloaded_mig.rows[1]["x"], JsonValue::Null);
+        assert_eq!(reloaded_mig.rows[2]["x"], JsonValue::Null);
+        assert_eq!(reloaded_mig.rows[3]["x"], JsonValue::Float(1.5));
     }
 
     #[test]
